@@ -1,0 +1,46 @@
+[package]
+name = "litshop"
+version = "0.1.0"
+edition = "2021"
+description = "Local-first literature workbench"
+publish = false
+license-file = "LICENSE"
+
+[workspace]
+resolver = "2"
+members = ["crates/litshop-research", "crates/litshop-core", "crates/litshop-index-native", "crates/litshop-external", "crates/litshop-import", "crates/litshop-sync", "crates/litshop-sync-native", "crates/litshop-plugins", "crates/litshop-mcp", "crates/litshop-gui", "crates/litshop-capture", "crates/litshop-citations", "crates/litshop-plugin-host", "crates/litshop-pdf", "crates/litshop-media", "crates/litshop-publication"]
+default-members = ["."]
+exclude = ["crates/litshop-gui/vendor/xattr", "crates/litshop-gui/vendor/gpui"]
+
+[workspace.package]
+license-file = "LICENSE"
+
+[dependencies]
+anyhow = "1"
+clap = { version = "4", features = ["derive", "env"] }
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+tempfile = "3"
+litshop-core = { path = "crates/litshop-core" }
+litshop-index-native = { path = "crates/litshop-index-native" }
+litshop-external = { path = "crates/litshop-external" }
+litshop-import = { path = "crates/litshop-import" }
+litshop-sync = { path = "crates/litshop-sync" }
+litshop-sync-native = { path = "crates/litshop-sync-native" }
+litshop-plugins = { path = "crates/litshop-plugins" }
+litshop-mcp = { path = "crates/litshop-mcp" }
+litshop-capture = { path = "crates/litshop-capture" }
+litshop-citations = { path = "crates/litshop-citations" }
+litshop-plugin-host = { path = "crates/litshop-plugin-host" }
+litshop-pdf = { path = "crates/litshop-pdf" }
+litshop-media = { path = "crates/litshop-media" }
+
+[profile.release]
+lto = "thin"
+strip = "debuginfo"
+
+[patch.crates-io]
+xattr = { path = "crates/litshop-gui/vendor/xattr" }
+
+gpui = { path = "crates/litshop-gui/vendor/gpui" }

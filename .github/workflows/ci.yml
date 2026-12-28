@@ -1,0 +1,93 @@
+name: Rust build and test
+on: [push, pull_request, workflow_dispatch]
+jobs:
+  headless:
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest]
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.101.0'
+      - run: cargo test --locked -p litshop-core -p litshop-external -p litshop-import -p litshop-sync -p litshop-sync-native -p litshop-plugins -p litshop-mcp -p litshop-capture -p litshop-citations -p litshop-plugin-host -p litshop-pdf -p litshop-publication -p litshop-media -p litshop
+      - run: cargo test --locked -p litshop-plugins --features test-agent
+  windows-gpui:
+    needs: headless
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.101.0'
+      - shell: pwsh
+        run: ./scripts/build-windows.ps1
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: python scripts/verify-windows-manifest.py target/release/litshop-gui.exe --cli target/release/litshop.exe
+      - run: python -m unittest discover -s scripts/tests
+      - run: python scripts/test-windows-visible-ui-smoke.py
+      - run: python -m pip install Pillow==11.3.0
+      - name: Exercise exact MSVC GUI on interactive native Windows
+        run: python scripts/windows-visible-ui-smoke.py --exe target/release/litshop-gui.exe --cli target/release/litshop.exe --out windows-ui-evidence --dedicated-desktop
+      - name: Preserve native release UI evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-ui-evidence
+          path: |
+            windows-ui-evidence/ui-smoke.json
+            windows-ui-evidence/*.png
+            windows-ui-evidence/*.ocr.json
+            windows-ui-evidence/*.log
+      - shell: pwsh
+        run: |
+          ./scripts/install-pdfium-windows.ps1
+          ./scripts/install-mpv-windows.ps1
+          ./scripts/test-windows.ps1
+      - name: Package only verified exact executables
+        run: python scripts/package-windows-verified.py --exe target/release/litshop-gui.exe --cli target/release/litshop.exe --evidence windows-ui-evidence/ui-smoke.json --out verified-windows-release.zip
+      - name: Upload verified exact Windows release
+        uses: actions/upload-artifact@v4
+        with:
+          name: verified-windows-release
+          path: verified-windows-release.zip
+          if-no-files-found: error
+  windows-gpui-debug:
+    needs: headless
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          toolchain: '1.101.0'
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - run: cargo build --locked -p litshop-gui -p litshop
+      - run: python scripts/verify-windows-manifest.py target/debug/litshop-gui.exe --cli target/debug/litshop.exe
+      - run: python -m unittest discover -s scripts/tests
+      - run: python scripts/test-windows-visible-ui-smoke.py
+      - run: python -m pip install Pillow==11.3.0
+      - name: Exercise portable debug GUI on interactive native Windows
+        run: python scripts/windows-visible-ui-smoke.py --exe target/debug/litshop-gui.exe --cli target/debug/litshop.exe --out windows-debug-ui-evidence --dedicated-desktop
+      - name: Package only verified exact debug executables
+        run: python scripts/package-windows-verified.py --exe target/debug/litshop-gui.exe --cli target/debug/litshop.exe --evidence windows-debug-ui-evidence/ui-smoke.json --out verified-windows-debug.zip
+      - name: Upload verified exact Windows debug
+        uses: actions/upload-artifact@v4
+        with:
+          name: verified-windows-debug
+          path: verified-windows-debug.zip
+          if-no-files-found: error
+      - name: Preserve native debug UI evidence
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: windows-debug-ui-evidence
+          path: |
+            windows-debug-ui-evidence/ui-smoke.json
+            windows-debug-ui-evidence/*.png
+            windows-debug-ui-evidence/*.ocr.json
+            windows-debug-ui-evidence/*.log

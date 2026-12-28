@@ -1,0 +1,1240 @@
+use super::*;
+use gpui::{AnyElement, MouseButton, Pixels, Point, canvas, img, rgba};
+
+/// Only use a deliberately retained exact authored RGBA after validation.
+/// Legacy annotations keep the existing default opacity.
+fn reviewed_external_rgba(anchor: &serde_json::Value) -> Option<[u8; 4]> {
+    let values = anchor.get("external_rgba")?.as_array()?;
+    if values.len() != 4 {
+        return None;
+    }
+    let mut rgba = [0u8; 4];
+    for (output, input) in rgba.iter_mut().zip(values) {
+        *output = u8::try_from(input.as_u64()?).ok()?;
+    }
+    (rgba[3] > 0).then_some(rgba)
+}
+
+impl Workbench {
+    pub(super) fn open_pdf(
+        &mut self,
+        attachment_id: String,
+        delta_id: Option<String>,
+        page: u32,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        self.open_pdf_checked(attachment_id, delta_id, page, None, cx)
+    }
+    pub(super) fn open_pdf_checked(
+        &mut self,
+        attachment_id: String,
+        delta_id: Option<String>,
+        page: u32,
+        expected: Option<(u64, Option<String>)>,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let unit_id = self.selected_id()?;
+        let tab_part = format!("pdf:{}", delta_id.as_deref().unwrap_or("original"));
+        self.prepare_reader_open(&unit_id, &attachment_id, &tab_part)?;
+        if !self.reader_comment_input.read(cx).value().trim().is_empty() {
+            return Err(anyhow!("{}",crate::i18n::text("reader-label.reader.pending-draft")));
+        }
+        self.start_job(
+            crate::i18n::text("reader-label.reader.open-verifying"),
+            false,
+            move |lib, _| {
+                let item = lib.load(&unit_id)?;
+                let a = item
+                    .attachments
+                    .iter()
+                    .find(|a| a.id == attachment_id)
+                    .context("缺失原始附件")?;
+                if let Some((version, sha256)) = expected.as_ref() {
+                    anyhow::ensure!(
+                        *version == a.version && sha256.as_ref().is_none_or(|sha| *sha == a.sha256),
+                        "PDF 搜索来源属于不同原件版本，请重建索引"
+                    );
+                }
+                let (path, name,sha256,bytes) = if let Some(delta) = delta_id.as_ref() {
+                    let d = item
+                        .deltas
+                        .iter()
+                        .find(|d| &d.id == delta && d.attachment_id == attachment_id)
+                        .context("显示版本不属于当前 PDF")?;
+                    (
+                        lib.verified_delta_path(&unit_id, delta)?,
+                        crate::i18n::format_text("dynamic.reader.external-version",&[("name",format!("{}",d.file_name))]),d.sha256.clone(),d.size,
+                    )
+                } else {
+                    (
+                        lib.verified_attachment_path(&unit_id, &attachment_id)?,
+                        a.file_name.clone(),a.sha256.clone(),a.size,
+                    )
+                };
+                let source = reader::Source {
+                    unit_id,
+                    attachment_id,
+                    attachment_version: a.version,
+                    delta_id,
+                    path,
+                    display_name: name,sha256,bytes,
+                };
+                let mut outcome = jobs::Outcome::message(crate::i18n::text("reader-label.reader.rendering"));
+                outcome.reader = Some((source, page));
+                Ok(outcome)
+            },
+            cx,
+        )
+    }
+    pub(super) fn launch_reader(
+        &mut self,
+        source: reader::Source,
+        page: u32,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        if self.reader_worker.is_none() {
+            self.reader_worker = Some(reader::Worker::start()?);
+        }
+        self.reader_serial = self.reader_serial.wrapping_add(1);
+        let mut viewer = reader::Reader::new(source, page, self.reader_serial);
+        if let Some(reader_tabs::Location {
+            cursor: reader_tabs::Cursor::Pdf { zoom, offset_milli,.. },
+            ..
+        }) = self.tabs.pending_location.as_ref()
+        {
+            viewer.zoom_percent = *zoom;
+            viewer.restore_fraction=*offset_milli;
+            viewer.fit_pending=false;viewer.auto_fit=false;
+        }
+        let weak=cx.weak_entity();let open_serial=viewer.open_serial;
+        viewer.list.set_scroll_handler(move|event,_,app|{
+            // GPUI 0.2 reports the pre-scroll range while holding its list borrow. Read exact
+            // committed logical top after dispatch; never reenter ListState in this handler.
+            let len=event.visible_range.len().max(1);let weak=weak.clone();
+            app.defer(move|app|{let _=weak.update(app,|this,cx|{
+                let Some(r)=this.reader.as_ref().filter(|r|r.open_serial==open_serial)else{return;};
+                let start=r.list.logical_scroll_top().item_ix;let end=start.saturating_add(len+1).min(r.pages as usize);
+                this.reader_viewport_scrolled(start..end,cx);
+            });});
+        });
+        let weak=cx.weak_entity();
+        viewer.thumbnail_list.set_scroll_handler(move|_,_,app|{
+            let weak=weak.clone();app.defer(move|app|{let _=weak.update(app,|this,cx|{
+                let Some(r)=this.reader.as_ref().filter(|r|r.open_serial==open_serial)else{return;};
+                let first=r.thumbnail_list.logical_scroll_top().item_ix as u32+1;let _=this.request_reader_thumbnails(first,cx);
+            });});
+        });
+        let fit_pending=viewer.fit_pending;
+        self.reader = Some(viewer);
+        if !fit_pending{self.request_page(page,cx)?;}
+        self.finish_reader_open();
+        Ok(())
+    }
+    /// Called from the native window render before composing the reader.
+    /// Default opens at actual available fit width; tab revisit retains reviewed zoom.
+    pub(super) fn reader_fit_initial(&mut self,window:&Window,cx:&mut Context<Self>){
+        let Some(r)=self.reader.as_mut() else{return;};
+        if !r.fit_pending || r.loading||r.selection.is_some()||r.region_loading||!self.reader_comment_input.read(cx).value().trim().is_empty(){return;}
+        let width=(f32::from(window.bounds().size.width)-40.-if r.sidebar_open{240.}else{0.}-if r.right_open{356.}else{0.}).max(220.);
+        let page=r.visible_page;let fraction=(f32::from(r.list.logical_scroll_top().offset_in_item)/r.page_size(page).1.max(1.)).clamp(0.,1.);
+        let desired=((width/620.*100.).floor() as u32).clamp(35,250);
+        let changed=r.zoom_percent!=desired;
+        r.zoom_percent=desired;r.fit_pending=false;
+        if changed&&r.pages>0{r.list.reset(r.pages as usize);r.list.scroll_to(gpui::ListOffset{item_ix:(page-1) as usize,offset_in_item:px(fraction*r.page_size(page).1)});}
+        if let Err(e)=self.request_viewport_page(page,false,cx){self.report(Err(e),"");}
+    }
+    fn request_page(&mut self,page:u32,cx:&mut Context<Self>)->Result<()>{
+        anyhow::ensure!(!self.ocr_editing,"{}",crate::i18n::text("reader-label.reader.ocr-draft"));
+        anyhow::ensure!(self.reader_comment_input.read(cx).value().trim().is_empty(),"{}",crate::i18n::text("reader-label.reader.save-annotation"));
+        let r=self.reader.as_mut().context(crate::i18n::text("reader-label.reader.no-pdf"))?;
+        anyhow::ensure!(!r.loading,"{}",crate::i18n::text("reader-label.reader.render-pending"));
+        let page=if r.pages>0{page.clamp(1,r.pages)}else{page.max(1)};
+        r.clear_selection();r.visible_page=page;r.jump_to(page);
+        self.request_viewport_page(page,false,cx)
+    }
+    fn request_viewport_page(&mut self,page:u32,preserve_active:bool,cx:&mut Context<Self>)->Result<()>{
+        let r=self.reader.as_mut().context(crate::i18n::text("reader-label.reader.no-pdf"))?;
+        if r.loading{r.requested_visible=Some(page);return Ok(());}
+        if r.pages>0 && r.image_for(page).is_some() && (preserve_active||r.text_ready.contains(&(page,r.zoom_percent))){
+            if !preserve_active{r.show_cached(page);r.visible_page=page;}
+            cx.notify();return Ok(());
+        }
+        self.reader_serial=self.reader_serial.wrapping_add(1);
+        let serial=self.reader_serial;r.viewport_request_serial=serial;
+        if !preserve_active{r.serial=serial;}
+        let cancel=litshop_pdf::ViewportCancellation::default();
+        let job=reader::Job::Viewport{source:r.source.clone(),inspected:r.viewport_source.clone(),page,width:(r.logical_width().round() as u32).clamp(256,4096),geometry_needed:!r.geometry.contains_key(&page),thumbnails:false,cancel:cancel.clone()};
+        let receiver=self.reader_worker.as_ref().context(crate::i18n::text("reader-label.reader.worker-off"))?.submit(job)?;
+        r.loading=true;r.active_viewport_cancel=Some(cancel);r.error=None;
+        cx.spawn(async move |weak,cx|{
+            let outcome=receiver.await.map_err(|_|anyhow!("{}",crate::i18n::text("reader-label.reader.worker-closed"))).and_then(|r|r);
+            let _=weak.update(cx,|this,cx|{
+                let mut pending=None;let mut thumbs=None;let mut outline=false;
+                if let Some(r)=this.reader.as_mut().filter(|r|r.viewport_request_serial==serial){
+                    r.loading=false;r.active_viewport_cancel=None;
+                    match outcome{
+                        Ok(reader::Reply::Viewport(reply))=>{if let Err(e)=r.accept_viewport(reply,preserve_active){r.error=Some(format!("{e:#}"));}},
+                        Ok(_)=>r.error=Some("PDF 页面响应无效".into()),
+                        Err(e)=>r.error=Some(format!("{e:#}")),
+                    }
+                    pending=r.requested_visible.take();
+                    if r.sidebar_open&&r.sidebar_tab==reader::ReaderSidebar::Thumbnails{thumbs=Some(r.visible_page.saturating_sub(2).max(1));}
+                    outline=r.sidebar_open&&r.sidebar_tab==reader::ReaderSidebar::Outline;
+                }
+                if let Some(p)=pending{let preserve=this.reader.as_ref().is_some_and(|r|r.selection.is_some()||r.drag_start.is_some())||!this.reader_comment_input.read(cx).value().trim().is_empty();let _=this.request_viewport_page(p,preserve,cx);}
+                else if let Some(p)=thumbs{let _=this.request_reader_thumbnails(p,cx);}
+                else if outline{let _=this.request_reader_outline(cx);}
+                cx.notify();
+            });
+        }).detach();
+        Ok(())
+    }
+    fn reader_viewport_scrolled(&mut self,range:std::ops::Range<usize>,cx:&mut Context<Self>){
+        let Some(r)=self.reader.as_mut()else{return;};
+        if r.pages==0||range.is_empty(){return;}
+        let visible=(range.start as u32+1).min(r.pages);
+        r.visible_page=visible;
+        let active=r.page;r.page_bounds_map.retain(|p,_|p.abs_diff(visible)<=12||*p==active);
+        let draft=r.selection.is_some()||r.drag_start.is_some()||r.region_loading||!self.reader_comment_input.read(cx).value().trim().is_empty();
+        if !draft && !r.loading && r.image_for(visible).is_some(){r.show_cached(visible);}
+        let missing=if !draft&&!r.text_ready.contains(&(visible,r.zoom_percent)){Some(visible)}else{range.take(8).map(|i|i as u32+1).find(|&p|p<=r.pages&&r.image_for(p).is_none())};
+        if let Some(p)=missing{let _=self.request_viewport_page(p,draft||p!=visible,cx);}
+        cx.notify();
+    }
+    fn request_reader_thumbnails(&mut self,page:u32,cx:&mut Context<Self>)->Result<()>{
+        let r=self.reader.as_mut().context(crate::i18n::text("reader-label.reader.no-pdf"))?;
+        if !r.sidebar_open||r.sidebar_tab!=reader::ReaderSidebar::Thumbnails{return Ok(());}
+        if r.loading||r.thumb_loading{r.requested_thumb=Some(page);return Ok(());}
+        let Some(identity)=r.viewport_source.clone()else{return Ok(());};
+        let Some(start)=(page.max(1)..=page.saturating_add(5).min(r.pages)).find(|p|!r.thumb_cache.contains_key(p))else{return Ok(());};
+        self.reader_serial=self.reader_serial.wrapping_add(1);let serial=self.reader_serial;r.thumb_request_serial=serial;
+        let cancel=litshop_pdf::ViewportCancellation::default();
+        let job=reader::Job::Viewport{source:r.source.clone(),inspected:Some(identity),page:start,width:150,geometry_needed:false,thumbnails:true,cancel:cancel.clone()};
+        let receiver=self.reader_worker.as_ref().context(crate::i18n::text("reader-label.reader.worker-off"))?.submit(job)?;
+        r.thumb_loading=true;r.thumb_cancel=Some(cancel);
+        cx.spawn(async move|weak,cx|{let result=receiver.await;
+            let _=weak.update(cx,|this,cx|{
+                let mut pending=None;
+                if let Some(r)=this.reader.as_mut().filter(|r|r.thumb_request_serial==serial){r.thumb_loading=false;r.thumb_cancel=None;pending=r.requested_thumb.take();
+                    match result{Ok(Ok(reader::Reply::Viewport(reply)))=>{if let Err(e)=r.accept_viewport(reply,true){r.error=Some(format!("{e:#}"));}},Ok(Err(e))=>r.error=Some(format!("{e:#}")),_=>{}}
+                }
+                if let Some(p)=pending{let _=this.request_reader_thumbnails(p,cx);}
+                let _=this.request_reader_outline(cx);cx.notify();
+            });
+        }).detach();Ok(())
+    }
+    /// Schedule one native outline read for the exact current PDF source.
+    /// Deferred while page/thumbnail work is active; callbacks check both
+    /// open-tab and per-request serial plus the complete exact source proof.
+    fn request_reader_outline(&mut self,cx:&mut Context<Self>)->Result<()>{
+        let r=self.reader.as_mut().context(crate::i18n::text("reader-label.reader.no-pdf"))?;
+        if !r.sidebar_open||r.sidebar_tab!=reader::ReaderSidebar::Outline||r.outline.is_some()||r.outline_loading||r.loading||r.thumb_loading{return Ok(());}
+        let Some(identity)=r.viewport_source.clone()else{return Ok(());};
+        self.reader_serial=self.reader_serial.wrapping_add(1);
+        let serial=self.reader_serial;let open_serial=r.open_serial;
+        let cancel=litshop_pdf::ViewportCancellation::default();
+        let job=reader::Job::Outline{source:r.source.clone(),inspected:identity.clone(),cancel:cancel.clone()};
+        let receiver=match self.reader_worker.as_ref().context(crate::i18n::text("reader-label.reader.worker-off"))?.submit(job){
+            Ok(v)=>v,Err(e)=>{r.outline_error=Some(format!("{e:#}"));return Ok(());}
+        };
+        r.outline_request_serial=serial;r.outline_loading=true;r.outline_cancel=Some(cancel);r.outline_error=None;
+        cx.spawn(async move|weak,cx|{
+            let result=receiver.await;
+            let _=weak.update(cx,|this,cx|{
+                if let Some(r)=this.reader.as_mut().filter(|r|r.open_serial==open_serial&&r.outline_request_serial==serial&&r.viewport_source.as_ref()==Some(&identity)&&r.source.sha256==identity.sha256&&r.source.bytes==identity.bytes){
+                    r.outline_loading=false;r.outline_cancel=None;
+                    match result{
+                        Ok(Ok(reader::Reply::Outline(outline))) if outline.source==identity=>{
+                            r.outline=Some(outline);r.outline_error=None;r.outline_collapsed.clear();r.outline_row_limit=100;
+                        }
+                        Ok(Err(e))=>r.outline_error=Some(format!("{e:#}")),
+                        _=>r.outline_error=Some(crate::i18n::text("reader.outline.invalid-reply").into()),
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();Ok(())
+    }
+    fn show_reader_sidebar_tab(&mut self,tab:reader::ReaderSidebar,cx:&mut Context<Self>){
+        if let Some(r)=self.reader.as_mut(){
+            if tab!=reader::ReaderSidebar::Outline{r.cancel_outline();}
+            r.sidebar_tab=tab;
+            let page=r.visible_page.saturating_sub(2).max(1);
+            if tab==reader::ReaderSidebar::Thumbnails{let _=self.request_reader_thumbnails(page,cx);}
+            if tab==reader::ReaderSidebar::Outline{let _=self.request_reader_outline(cx);}
+        }
+        cx.notify();
+    }
+    fn jump_reader_outline(&mut self,node:u32,cx:&mut Context<Self>)->Result<()>{
+        anyhow::ensure!(!self.ocr_editing,"{}",crate::i18n::text("reader-label.reader.ocr-draft"));
+        anyhow::ensure!(self.reader_comment_input.read(cx).value().trim().is_empty(),"{}",crate::i18n::text("reader-label.reader.save-annotation"));
+        // Resolve the node against the exact current native outline; never
+        // accept a raw page/URL supplied by an event. Freshly recheck source
+        // bytes before jumping even if the destination raster is cached.
+        let r=self.reader.as_mut().context(crate::i18n::text("reader-label.reader.no-pdf"))?;
+        anyhow::ensure!(!r.loading&&!r.outline_loading,"{}",crate::i18n::text("reader-label.reader.render-pending"));
+        let o=r.outline.as_ref().context(crate::i18n::text("reader.outline.invalid-reply"))?;
+        anyhow::ensure!(r.viewport_source.as_ref()==Some(&o.source)&&r.source.sha256==o.source.sha256&&r.source.bytes==o.source.bytes,"{}",crate::i18n::text("reader.outline.invalid-reply"));
+        let e=o.entries.get(node as usize).filter(|e|e.id==node).context(crate::i18n::text("reader.outline.invalid-reply"))?;
+        let litshop_pdf::OutlineDestination::Local{page,point,rect,..}=&e.destination else{return Ok(());};
+        anyhow::ensure!(*page>=1&&*page<=r.pages,"{}",crate::i18n::text("reader.outline.invalid-reply"));
+        let page=*page;
+        let fraction=point.map(|p|p[1]).or_else(||rect.map(|p|p[1])).filter(|y|y.is_finite()&&(0.0..=1.0).contains(y)).unwrap_or(0.);
+        let identity=o.source.clone();
+        self.reader_serial=self.reader_serial.wrapping_add(1);
+        let serial=self.reader_serial;let open_serial=r.open_serial;let viewport_serial=r.viewport_request_serial;let visible_before=r.visible_page;
+        let cancel=litshop_pdf::ViewportCancellation::default();
+        let job=reader::Job::VerifyOutlineNavigation{source:r.source.clone(),inspected:identity.clone(),page,cancel:cancel.clone()};
+        let receiver=self.reader_worker.as_ref().context(crate::i18n::text("reader-label.reader.worker-off"))?.submit(job)?;
+        r.outline_request_serial=serial;r.outline_loading=true;r.outline_cancel=Some(cancel);r.outline_error=None;
+        cx.spawn(async move|weak,cx|{
+            let result=receiver.await;
+            let _=weak.update(cx,|this,cx|{
+                let mut verified=false;
+                if let Some(r)=this.reader.as_mut().filter(|r|r.open_serial==open_serial&&r.outline_request_serial==serial&&r.viewport_source.as_ref()==Some(&identity)){
+                    r.outline_loading=false;r.outline_cancel=None;
+                    match result{
+                        Ok(Ok(reader::Reply::OutlineNavigation(actual,ordinal))) if actual==identity&&ordinal==page=>verified=r.viewport_request_serial==viewport_serial&&r.visible_page==visible_before,
+                        Ok(Err(e))=>{r.outline=None;r.outline_error=Some(format!("{e:#}"));},
+                        _=>{r.outline=None;r.outline_error=Some(crate::i18n::text("reader.outline.invalid-reply").into());},
+                    }
+                }
+                if verified{
+                    // Recheck current draft and render guards after async read.
+                    match this.request_page(page,cx){
+                        Ok(())=>{if let Some(r)=this.reader.as_mut(){r.list.scroll_to(gpui::ListOffset{item_ix:(page-1) as usize,offset_in_item:px(fraction*r.page_size(page).1)});}},
+                        Err(e)=>this.report(Err(e),""),
+                    }
+                }
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();Ok(())
+    }
+    fn change_page(&mut self, delta: i32, cx: &mut Context<Self>) -> Result<()> {
+        let current = self.reader.as_ref().context(crate::i18n::text("reader-label.reader.no-pdf"))?.visible_page;
+        self.request_page(current.saturating_add_signed(delta).max(1), cx)
+    }
+    fn change_zoom(&mut self, delta: i32, cx: &mut Context<Self>) -> Result<()> {
+        let r = self.reader.as_mut().context(crate::i18n::text("reader-label.reader.no-pdf"))?;
+        if r.loading {
+            return Err(anyhow!("{}",crate::i18n::text("reader-label.reader.render-wait")));
+        }
+        r.auto_fit=false;r.fit_pending=false;
+        let before = r.zoom_percent;
+        let page = r.visible_page;
+        let previous_height=r.page_size(page).1;
+        let old_offset=f32::from(r.list.logical_scroll_top().offset_in_item);
+        r.zoom_percent = r.zoom_percent.saturating_add_signed(delta).clamp(35, 250);
+        if r.zoom_percent == before {
+            return Ok(());
+        }
+        r.list.reset(r.pages as usize);
+        let new_height=r.page_size(page).1;
+        let fraction=(old_offset/previous_height.max(1.)).clamp(0.,1.);
+        r.list.scroll_to(gpui::ListOffset{item_ix:(page-1) as usize,offset_in_item:px(fraction*new_height)});
+        if let Err(e) = self.request_viewport_page(page,false,cx) {
+            if let Some(r) = self.reader.as_mut() {
+                r.zoom_percent = before;
+            }
+            return Err(e);
+        }
+        Ok(())
+    }
+    pub(super) fn focus_reader_rect(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let r = self.reader.as_mut().context(crate::i18n::text("reader-label.reader.no-pdf"))?;
+        anyhow::ensure!(!r.loading, "{}",crate::i18n::text("reader-label.reader.wait-render"));
+        anyhow::ensure!(
+            self.reader_comment_input.read(cx).value().trim().is_empty(),
+            "请先保存或清空阅读批注草稿"
+        );
+        if !r.select_region {
+            r.clear_selection();
+            r.select_region = true;
+            r.annotation_kind="square".into();
+        }
+        if let Some(rect) = r.selection {
+            self.reader_rect_input.update(cx, |s, cx| {
+                s.set_value(reader::format_percent_rect(rect), window, cx)
+            });
+        }
+        self.reader_rect_input
+            .update(cx, |s, cx| s.focus(window, cx));
+        cx.notify();
+        Ok(())
+    }
+    pub(super) fn apply_reader_rect(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        anyhow::ensure!(
+            !self.services.open && !self.rich_visible,
+            "请返回 PDF 阅读器"
+        );
+        anyhow::ensure!(
+            self.reader_comment_input.read(cx).value().trim().is_empty(),
+            "请先保存或清空阅读批注草稿"
+        );
+        let rect = reader::parse_percent_rect(self.reader_rect_input.read(cx).value().as_ref())?;
+        self.reader
+            .as_mut()
+            .context(crate::i18n::text("reader-label.reader.no-pdf"))?
+            .set_region(rect)?;
+        cx.notify();
+        Ok(())
+    }
+    pub(super) fn adjust_reader_rect(
+        &mut self,
+        dx: f32,
+        dy: f32,
+        resize: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.reader_comment_input.read(cx).value().trim().is_empty(),
+            "请先保存或清空阅读批注草稿"
+        );
+        let r = self.reader.as_mut().context(crate::i18n::text("reader-label.reader.no-pdf"))?;
+        anyhow::ensure!(r.select_region, "{}",crate::i18n::text("reader-label.reader.switch-region"));
+        let rect = reader::adjust_rect(r.selection.context(crate::i18n::text("reader-label.reader.select-region"))?, dx, dy, resize)?;
+        r.set_region(rect)?;
+        self.reader_rect_input.update(cx, |s, cx| {
+            s.set_value(reader::format_percent_rect(rect), window, cx)
+        });
+        cx.notify();
+        Ok(())
+    }
+    fn begin_region(&mut self, page:u32,position: Point<Pixels>, cx: &mut Context<Self>) {
+        if !self.reader_comment_input.read(cx).value().trim().is_empty() {
+            return;
+        }
+        if let Some(r) = self.reader.as_mut().filter(|r| !r.loading) {
+            // Color toolbar overlays the same paper surface. A click there must not
+            // begin a new selection and discard the quotation before saving it.
+            if page==r.page && !r.select_region && !r.region_loading && r.drag_start.is_none() && !r.selected_text.trim().is_empty(){
+                if let (Some(rect),Some(bounds))=(r.selection,r.page_bounds()){
+                    let(w,h)=r.page_size(page);let x=(rect[0]*w).min((w-188.).max(0.));let y=(rect[3]*h+8.).min((h-64.).max(0.));
+                    let local_x=f32::from(position.x-bounds.origin.x);let local_y=f32::from(position.y-bounds.origin.y);
+                    if local_x>=x && local_x<=x+188. && local_y>=y && local_y<=y+72.{return;}
+                }
+            }
+            if !r.show_cached(page){return;}
+            if let Some(point) = r.page_position(position, true) {
+                r.clear_selection();
+                r.drag_start = Some(point);
+                cx.notify();
+            }
+        }
+    }
+    fn drag_region(&mut self, position: Point<Pixels>, cx: &mut Context<Self>) {
+        if let Some(r) = self.reader.as_mut() {
+            if let (Some(start), Some(end)) = (r.drag_start, r.page_position(position, false)) {
+                r.selection = reader::drag_rect(start, end).or_else(|| {
+                    if r.select_region
+                        || ((start[0] - end[0]).abs() + (start[1] - end[1]).abs()) < 0.002
+                    {
+                        return None;
+                    }
+                    let x0 = start[0].min(end[0]).min(0.998);
+                    let y0 = start[1].min(end[1]).min(0.998);
+                    Some([
+                        x0,
+                        y0,
+                        start[0].max(end[0]).max(x0 + 0.002).min(1.),
+                        start[1].max(end[1]).max(y0 + 0.002).min(1.),
+                    ])
+                });
+                r.selection_rects = if r.select_region {
+                    r.selection.into_iter().collect()
+                } else {
+                    vec![]
+                };
+                cx.notify();
+            }
+        }
+    }
+    fn end_region(&mut self, position: Point<Pixels>, window: &mut Window, cx: &mut Context<Self>) {
+        self.drag_region(position, cx);
+        let Some(r) = self.reader.as_mut() else {
+            return;
+        };
+        let Some(start) = r.drag_start.take() else {
+            return;
+        };
+        let Some(end) = r.page_position(position, false) else {
+            return;
+        };
+        let Some(rect) = r.selection else {
+            cx.notify();
+            return;
+        };
+        if r.select_region {
+            if let Err(e) = r.set_region(rect) {
+                self.report(Err(e), "");
+            } else {
+                self.reader_rect_input.update(cx, |s, cx| {
+                    s.set_value(reader::format_percent_rect(rect), window, cx)
+                });
+                self.report(Ok(()), crate::i18n::text("status.full-page-rectangle-selected-capture-a-snapshot-or-extract-text-on-request"));
+            }
+        } else if let Err(e) = self.extract_selection_text(rect, start, end, false, cx) {
+            self.report(Err(e), "");
+        }
+        cx.notify();
+    }
+    fn extract_numeric_region_text(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        let r = self.reader.as_ref().context(crate::i18n::text("reader-label.reader.no-pdf"))?;
+        anyhow::ensure!(r.select_region, "{}",crate::i18n::text("reader-label.reader.select-region"));
+        let rect = r.selection.context(crate::i18n::text("reader-label.reader.select-region"))?;
+        self.extract_selection_text(rect, [rect[0], rect[1]], [rect[2], rect[3]], true, cx)
+    }
+    fn extract_selection_text(
+        &mut self,
+        rect: reader::Rect,
+        start: [f32; 2],
+        end: [f32; 2],
+        region: bool,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let r = self.reader.as_mut().context(crate::i18n::text("reader-label.reader.no-pdf"))?;
+        anyhow::ensure!(!r.loading && !r.region_loading, "请等待页面或文字提取完成");
+        let serial = r.serial;
+        let token = r.selection_token;
+        let job = reader::Job::Select {
+            source:r.source.clone(),
+            page: r.page,
+            rect,
+            start,
+            end,
+            region,
+        };
+        let result = self
+            .reader_worker
+            .as_ref()
+            .context(crate::i18n::text("reader-label.reader.worker-off"))
+            .and_then(|w| w.submit(job));
+        match result {
+            Ok(receiver) => {
+                r.region_loading = true;
+                cx.spawn(async move |weak, cx| {
+                    let outcome = receiver
+                        .await
+                        .map_err(|_| anyhow!("PDF 文本选区任务已取消"))
+                        .and_then(|r| r);
+                    let _ = weak.update(cx, |this, cx| {
+                        if let Some(r) = this
+                            .reader
+                            .as_mut()
+                            .filter(|r| r.serial == serial && r.selection_token == token)
+                        {
+                            r.region_loading = false;
+                            match outcome {
+                                Ok(reader::Reply::Region(anchor)) => {
+                                    if !region {
+                                        r.selection = Some(anchor.rect);
+                                        r.selection_rects = anchor.effective_rects().to_vec();
+                                    }
+                                    r.selected_text = anchor.quote.unwrap_or_default();
+                                }
+                                Ok(_) => r.error = Some("选区返回了错误的响应类型".into()),
+                                Err(e) => {
+                                    if !region {
+                                        r.selection = None;
+                                        r.selection_rects.clear();
+                                    }
+                                    r.error = Some(crate::i18n::format_text("dynamic.reader.selection-text-error",&[("error",format!("{e:#}"))]));
+                                }
+                            }
+                            cx.notify();
+                        }
+                    });
+                })
+                .detach();
+            }
+            Err(e) => r.error = Some(format!("{e:#}")),
+        }
+        cx.notify();
+        Ok(())
+    }
+    fn reader_annotation(&mut self, cx: &mut Context<Self>, window: &mut Window) -> Result<()> {
+        let r = self.reader.as_ref().context(crate::i18n::text("reader-label.reader.no-pdf"))?;
+        if r.loading || r.region_loading {
+            return Err(anyhow!("请等待页面或文本选区完成"));
+        }
+        let comment = self.reader_comment_input.read(cx).value().to_string();
+        let text = r.selected_text.clone();
+        let rect = r.selection;
+        if rect.is_none() && comment.trim().is_empty() {
+            return Err(anyhow!("请先拖动选区或输入批注内容"));
+        }
+        let source = r.source.clone();
+        let page = r.page;
+        let kind = if rect.is_none() {
+            "comment".to_owned()
+        } else {
+            r.annotation_kind.clone()
+        };
+        let rects = if matches!(kind.as_str(), "highlight" | "underline" | "strikeout") {
+            r.selection_rects.clone()
+        } else {
+            rect.into_iter().collect::<Vec<_>>()
+        };
+        let color = format!("#{:06X}", r.annotation_color);
+        let anchor = serde_json::json!({
+            "source":"pdf-reader","coordinate_space":"normalized-visible-top-left-v1",
+            "rect":rect,"rects":rects,"delta_id":source.delta_id,"quote":text
+        });
+        self.lib_mut()?.add_annotation(
+            &source.unit_id,
+            AnnotationInput {
+                attachment_id: source.attachment_id,
+                kind,
+                text,
+                comment,
+                page: Some(page - 1),
+                timestamp_ms: None,
+                anchor,
+                color: Some(color),
+            },
+        )?;
+        self.reader_comment_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.refresh()
+    }
+    fn note_from_selection(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+        let r = self.reader.as_ref().context(crate::i18n::text("reader-label.reader.no-pdf"))?;
+        if r.selected_text.trim().is_empty() {
+            return Err(anyhow!("{}",crate::i18n::text("reader-label.reader.no-selection-text")));
+        }
+        let source = r.source.clone();
+        let reference = serde_json::json!({"item_id":source.unit_id,"attachment_id":source.attachment_id,
+            "page":r.page,"rect":r.selection,"delta_id":source.delta_id});
+        let prior = self.note_input.read(cx).value().to_string();
+        let excerpt = format!(
+            "{}\n\n> {}\n\n[来源：{} · 第 {} 页]\n\n```lit-source\n{}\n```",
+            prior,
+            r.selected_text.replace('\n', "\n> "),
+            source.display_name,
+            r.page,
+            reference
+        );
+        self.note_input
+            .update(cx, |s, cx| s.set_value(excerpt, window, cx));
+        Ok(())
+    }
+    /// Save an explicitly selected PDF region as a new native note with an
+    /// independent PNG resource and exact original-version source locator.
+    /// The display is never written back to either original or saved PDF.
+    fn note_from_region_image(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        let r = self.reader.as_ref().context(crate::i18n::text("reader-label.reader.no-pdf"))?;
+        anyhow::ensure!(
+            r.select_region && !r.loading && !r.region_loading,
+            "{}",crate::i18n::text("reader-label.reader.region-select")
+        );
+        let rect = r.selection.context(crate::i18n::text("reader-label.reader.choose-screenshot"))?;
+        let source = r.source.clone();
+        let page = r.page;
+        let width = r.render_width().clamp(600, 2400);
+        self.start_job(crate::i18n::text("reader-label.reader.screenshot-job"),false,move|lib,control|{
+            use litshop_pdf::notes::{BlockContent,NoteBlock,NoteDocument,SourceLink};
+            let item=lib.load(&source.unit_id)?;
+            anyhow::ensure!(!item.deleted,"文献已删除");
+            let attachment=item.attachments.iter().find(|a|a.id==source.attachment_id && a.version==source.attachment_version).context("PDF 原始版本已变化；重新打开")?;
+            let (path,expected_hash)=if let Some(id)=source.delta_id.as_ref(){
+                let delta=item.deltas.iter().find(|d|&d.id==id && d.attachment_id==source.attachment_id && d.attachment_version==source.attachment_version).context("外部展示版本不再匹配原附件")?;
+                (lib.verified_delta_path(&source.unit_id,id)?,delta.sha256.clone())
+            }else{(lib.verified_attachment_path(&source.unit_id,&source.attachment_id)?,attachment.sha256.clone())};
+            let runtime=env::var_os("LIT_PDFIUM_PATH").map(PathBuf::from);
+            let pdf=litshop_pdf::PdfEngine::bind(runtime.as_deref())?;
+            control.report(crate::i18n::text("reader-label.reader.screenshot-progress"));
+            let capture=pdf.capture_region(&path,page,rect,width,true)?;
+            anyhow::ensure!(capture.source_sha256==expected_hash,"截图源身份不匹配；未修改笔记或 PDF");
+            let temp=tempfile::tempdir()?;
+            let mut image=NoteBlock::paragraph("");
+            let resource_id=image.id.to_string();
+            let output=temp.path().join(format!("{resource_id}.png"));
+            capture.image.write_png(&output)?;
+            anyhow::ensure!(std::fs::metadata(&output)?.len()<=16*1024*1024,"截图大于 16 MiB，缩小选择区域后再试");
+            let mut locator=SourceLink::new(source.unit_id.clone(),format!("{} · 第 {page} 页 · 图像区域",source.display_name));
+            locator.attachment_id=Some(source.attachment_id.clone());
+            locator.attachment_version=Some(source.attachment_version);
+            locator.delta_id=source.delta_id.clone();
+            locator.page=Some(page);
+            locator.anchor=Some(capture.anchor);
+            image.content=BlockContent::Image{resource_id:resource_id.clone(),alt:format!("{} · 第 {page} 页区域截图，{} × {} px",source.display_name,capture.image.width,capture.image.height),source:Some(locator)};
+            let mut note=NoteDocument::new(format!("PDF 区域截图 · 第 {page} 页"));
+            note.revision=1;
+            note.blocks=vec![image,NoteBlock::paragraph(format!("独立区域截图；PDF SHA-256：{}；以页面宽 {} px 渲染，采样范围 [{},{},{},{}]，包含原文件自带批注，不包含工作台独立覆盖层。",expected_hash,capture.page_width,capture.pixel_rect[0],capture.pixel_rect[1],capture.pixel_rect[2],capture.pixel_rect[3]))];
+            note.validate()?;
+            let markdown=note.to_markdown()?;
+            let value=serde_json::to_value(&note)?;
+            let id=lib.add_structured_note(&source.unit_id,&value,&markdown,&[litshop_core::NoteResourceInput{resource_id,path:output}])?;
+            Ok(jobs::Outcome::message(crate::i18n::format_text("dynamic.reader.region-note-saved",&[("id",format!("{id}"))])))
+        },cx)
+    }
+    fn pdf_search(&mut self, query: String, cx: &mut Context<Self>) -> Result<()> {
+        let r = self.reader.as_mut().context(crate::i18n::text("reader-label.reader.no-pdf"))?;
+        if r.search_loading || r.loading {
+            return Err(anyhow!("{}",crate::i18n::text("reader-label.reader.worker-busy")));
+        }
+        if query.trim().is_empty() {
+            r.search_hits.clear();
+            return Ok(());
+        }
+        let source = r.source.clone();
+        let serial = r.open_serial;
+        let job = reader::Job::Search {
+            source:source.clone(),
+            query,
+        };
+        let receiver = self
+            .reader_worker
+            .as_ref()
+            .context(crate::i18n::text("reader-label.reader.worker-off"))?
+            .submit(job)?;
+        r.search_loading = true;
+        cx.spawn(async move |weak, cx| {
+            let outcome = receiver
+                .await
+                .map_err(|_| anyhow!("PDF 搜索任务已取消"))
+                .and_then(|r| r);
+            let _ = weak.update(cx, |this, cx| {
+                if let Some(r) = this.reader.as_mut().filter(|r|r.open_serial==serial&&r.source_matches(&source)) {
+                    r.search_loading = false;
+                    match outcome {
+                        Ok(reader::Reply::Search(hits)) => r.search_hits = hits,
+                        Ok(_) => r.error = Some("阅读后台返回了非搜索结果".into()),
+                        Err(e) => r.error = Some(format!("{e:#}")),
+                    }
+                    if r.serial == serial {
+                        cx.notify();
+                    } else {
+                        cx.notify();
+                    }
+                }
+            });
+        })
+        .detach();
+        Ok(())
+    }
+    fn export_annotated(&mut self, mut output: PathBuf, cx: &mut Context<Self>) -> Result<()> {
+        let r = self.reader.as_mut().context(crate::i18n::text("reader-label.reader.no-pdf"))?;
+        if r.loading || r.exporting {
+            return Err(anyhow!("阅读后台正在执行任务"));
+        }
+        if !output
+            .extension()
+            .and_then(|s| s.to_str())
+            .is_some_and(|s| s.eq_ignore_ascii_case("pdf"))
+        {
+            output.set_extension("pdf");
+        }
+        if output.exists() {
+            return Err(anyhow!("请选择新文件，不能覆盖已有 PDF"));
+        }
+        let parent = output.parent().context("无效导出路径")?.canonicalize()?;
+        if parent.starts_with(self.root.join("units").canonicalize()?) {
+            return Err(anyhow!("禁止将导出文件直接写入不可变文献目录"));
+        }
+        let item = self.item.as_ref().filter(|item| item.id == r.source.unit_id)
+            .context(crate::i18n::text("reader-label.reader.export-source-changed"))?;
+        let mut annotations = Vec::new();
+        let mut omitted = 0usize;
+        for a in &item.annotations {
+            if a.attachment_id != r.source.attachment_id
+                || a.attachment_version != r.source.attachment_version {
+                continue;
+            }
+            match a.anchor.get("delta_id") {
+                None | Some(serde_json::Value::Null) if r.source.delta_id.is_none() => {},
+                Some(serde_json::Value::String(delta))
+                    if r.source.delta_id.as_deref() == Some(delta.as_str()) => {},
+                None | Some(serde_json::Value::Null | serde_json::Value::String(_)) => continue,
+                Some(_) => { omitted += 1; continue; }
+            }
+            match litshop_pdf::project_stored_annotation(
+                &a.kind, a.page, a.timestamp_ms, &a.anchor, a.color.as_deref(),
+                &a.text, &a.comment,
+            ) {
+                Ok(annotation) => annotations.push(annotation),
+                Err(_) => omitted += 1,
+            }
+        }
+        if annotations.is_empty() {
+            return Err(anyhow!("{}", crate::i18n::format_text(
+                "dynamic.reader.no-exportable-annotations",
+                &[("omitted", omitted.to_string())],
+            )));
+        }
+        let path = r.source.clone();
+        let open_serial=r.open_serial;
+        let receiver = self
+            .reader_worker
+            .as_ref()
+            .context(crate::i18n::text("reader-label.reader.worker-off"))?
+            .submit(reader::Job::Export {
+                source:path.clone(),
+                output,
+                annotations,
+            })?;
+        r.exporting = true;
+        cx.spawn(async move |weak, cx| {
+            let result = receiver
+                .await
+                .map_err(|_| anyhow!("导出任务已中断"))
+                .and_then(|r| r);
+            let _ = weak.update(cx, |this, cx| {
+                if let Some(r) = this.reader.as_mut().filter(|r|r.open_serial==open_serial&&r.source_matches(&path)) {
+                    r.exporting = false;
+                }
+                match result {
+                    Ok(reader::Reply::Exported(report)) => this.report(
+                        Ok(()),
+                        if omitted == 0 {
+                            crate::i18n::format_text("dynamic.reader.annotated-pdf-exported",&[("count",report.annotations_written.to_string()),("path",report.output.display().to_string())])
+                        } else {
+                            crate::i18n::format_text("dynamic.reader.annotated-pdf-partial",&[("count",report.annotations_written.to_string()),("omitted",omitted.to_string()),("path",report.output.display().to_string())])
+                        },
+                    ),
+                    Ok(_) => this.report(Err(anyhow!("PDF 后台返回非导出结果")), ""),
+                    Err(e) => this.report(Err(e), ""),
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+        Ok(())
+    }
+
+    fn render_continuous_page(&mut self,ix:usize,cx:&mut Context<Self>)->AnyElement{
+        use crate::design_system as ds;
+        let page=ix as u32+1;
+        let Some(r)=self.reader.as_mut()else{return div().into_any_element();};
+        let (w,h)=r.page_size(page);
+        let bounds=r.page_bounds_map.entry(page).or_insert_with(||std::rc::Rc::new(std::cell::Cell::new(None))).clone();
+        let image=r.image_for(page).cloned();
+        let mut paper=div().id(("pdf-paper",page as usize)).relative().w(px(w)).h(px(h)).flex_shrink_0().bg(rgb(0xffffff)).shadow_sm();
+        if let Some(image)=image{
+            paper=paper.child(img(image.image).w(px(w)).h(px(h)));
+            let ann=self.item.as_ref().into_iter().flat_map(|m|m.annotations.iter()).filter(|a|
+                a.attachment_id==r.source.attachment_id&&a.attachment_version==r.source.attachment_version&&a.page==Some(page-1)
+                &&a.anchor.get("delta_id").and_then(|v|v.as_str())==r.source.delta_id.as_deref());
+            let overlay=|rect:reader::Rect,color:u32,kind:&str|{
+                let mut x=div().absolute().left(px(rect[0]*w)).top(px(rect[1]*h)).w(px((rect[2]-rect[0])*w)).h(px((rect[3]-rect[1])*h));
+                if kind=="underline"{x=x.border_b_2().border_color(rgba(color|0xff));}
+                else if kind=="strikeout"{x=x.child(div().absolute().top(px((rect[3]-rect[1])*h/2.)).h(px(2.)).w_full().bg(rgba(color|0xff)));}
+                else if matches!(kind,"square"|"region"){x=x.border_2().border_color(rgba(color|0xff));}
+                else{x=x.bg(rgba(color));}
+                x
+            };
+            paper=paper.children(ann.flat_map(|a|{let color=reviewed_external_rgba(&a.anchor).map(u32::from_be_bytes)
+                .or_else(||a.color.as_deref().and_then(|s|u32::from_str_radix(s.trim_start_matches('#'),16).ok()).map(|c|(c<<8)|0x60)).unwrap_or(0xF6CB3860);
+                reader::rects_from_anchor(&a.anchor).into_iter().map(move|rect|(rect,color,a.kind.as_str()))}).map(|(rect,color,kind)|overlay(rect,color,kind)))
+                .children(r.search_hits.iter().filter(|a|a.page==page).flat_map(|a|a.rects.iter().copied()).filter(|rect|reader::valid_rect(*rect)).map(|rect|overlay(rect,0x26B6BD60,"highlight")))
+                .children((r.page==page).then(||if r.selection_rects.is_empty(){r.selection.into_iter().collect::<Vec<_>>()}else{r.selection_rects.clone()}).into_iter().flatten().map(|rect|overlay(rect,0x4488FF70,"highlight")))
+                .child(div().id(("pdf-hit",page as usize)).absolute().top(px(0.)).left(px(0.)).w(px(w)).h(px(h)).block_mouse_except_scroll()
+                    .child(canvas(move|b,_,_|bounds.set(Some(b)),|_,_,_,_|{}).absolute().top(px(0.)).left(px(0.)).w(px(w)).h(px(h)))
+                    .on_mouse_down(MouseButton::Left,cx.listener(move|this,event:&gpui::MouseDownEvent,_,cx|this.begin_region(page,event.position,cx)))
+                    .on_mouse_move(cx.listener(|this,event:&gpui::MouseMoveEvent,_,cx|this.drag_region(event.position,cx)))
+                    .on_mouse_up(MouseButton::Left,cx.listener(|this,event:&gpui::MouseUpEvent,window,cx|this.end_region(event.position,window,cx)))
+                    .on_mouse_up_out(MouseButton::Left,cx.listener(|this,event:&gpui::MouseUpEvent,window,cx|this.end_region(event.position,window,cx))));
+            // Native selection palette, explicit color click saves independent annotation, no PDF rewrite.
+            if r.page==page && !r.region_loading && !r.select_region && r.drag_start.is_none() {
+                if let Some(rect)=r.selection.filter(|_|!r.selected_text.trim().is_empty()){
+                    let x=(rect[0]*w).min((w-188.).max(0.));let y=(rect[3]*h+8.).min((h-64.).max(0.));
+                    paper=paper.child(div().id(("selection-palette",page as usize)).block_mouse_except_scroll().absolute().left(px(x)).top(px(y)).w(px(188.)).bg(rgb(0xffffff)).border_1().border_color(rgb(0xBBBBBB)).rounded_md().shadow_md().p_1().flex().flex_col().gap_1()
+                        .child(div().flex().gap_1().items_center().justify_center().children([0xFFD400,0xFF6666,0x5FB236,0x2EA8E5,0xA28AE5,0xE56EEE,0xF19837,0xAAAAAA].into_iter().enumerate().map(|(i,color)|div().id(("palette",i)).size(px(17.)).rounded_sm().cursor_pointer().bg(rgb(color)).on_click(cx.listener(move|this,_,window,cx|{
+                            if let Some(r)=this.reader.as_mut(){r.annotation_color=color;}
+                            let res=this.reader_annotation(cx,window);if res.is_ok(){if let Some(r)=this.reader.as_mut(){r.clear_selection();}}
+                            this.report(res,crate::i18n::text("status.independent-pdf-annotation-saved"));cx.notify();
+                        })))))
+                        .child(div().flex().gap_1().items_center().justify_center()
+                            .child(button("palette-highlight",crate::i18n::action("palette-highlight")).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.annotation_kind="highlight".into();}cx.notify();})))
+                            .child(button("palette-underline",crate::i18n::action("palette-underline")).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.annotation_kind="underline".into();}cx.notify();})))
+                            .child(ds::action("palette-excerpt","quote",crate::i18n::action("palette-excerpt"),false).on_click(cx.listener(|this,_,window,cx|{let res=this.note_from_selection(window,cx);this.report(res,crate::i18n::text("status.excerpt-and-source-added-to-note-draft"));cx.notify();})))));   
+                }
+            }
+        }else{paper=paper.child(div().size_full().flex().items_center().justify_center().text_sm().text_color(rgb(MUTED)).child(format!("{page}")));}
+        div().w_full().h(px(h+16.)).flex().justify_center().items_start().pt(px(8.)).child(paper).into_any_element()
+    }
+    fn render_thumbnail(&mut self,ix:usize,cx:&mut Context<Self>)->AnyElement{
+        let page=ix as u32+1;let Some(r)=self.reader.as_ref()else{return div().into_any_element();};
+        let active=r.visible_page==page;
+        let im=r.thumb_cache.get(&page).cloned();
+        let ratio=im.as_ref().map(|i|i.height as f32/i.width as f32).or_else(||r.geometry.get(&page).map(|g|g.height_points/g.width_points)).unwrap_or(1.414).clamp(0.2,5.);
+        div().w_full().flex().flex_col().items_center().py_2().gap_1().child(div().id(("pdf-thumb",page as usize)).w(px(124.)).h(px((120.*ratio).min(300.)+4.)).rounded_sm().border_2().border_color(rgb(if active{0x8AB4F8}else{0xF0F0F0})).bg(rgb(0xffffff)).cursor_pointer()
+            .children(im.map(|im|img(im.image).w(px(120.)).h(px((120.*ratio).min(300.)))))
+            .on_click(cx.listener(move|this,_,_,cx|{let res=this.request_page(page,cx);if let Err(e)=res{this.report(Err(e),"");}cx.notify();})))
+            .child(div().text_xs().child(page.to_string())).into_any_element()
+    }
+    fn render_reader_outline(&self,cx:&mut Context<Self>)->AnyElement{
+        let Some(r)=self.reader.as_ref()else{return div().into_any_element();};
+        let mut body=div().id("reader-outline-list").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_1().px_1();
+        if r.outline_loading{return body.child(muted(crate::i18n::text("reader.outline.loading"))).into_any_element();}
+        if let Some(error)=r.outline_error.as_ref(){
+            return body.child(muted(crate::i18n::text("reader.outline.failed")))
+                .child(muted(display_untrusted(error,240)))
+                .child(button("pdf-outline-retry",crate::i18n::action("pdf-outline-retry")).on_click(cx.listener(|this,_,_,cx|{let result=this.request_reader_outline(cx);this.report(result,"");cx.notify();}))).into_any_element();
+        }
+        let Some(outline)=r.outline.as_ref()else{return body.child(muted(crate::i18n::text("reader.outline.pending"))).into_any_element();};
+        if !outline.complete{body=body.child(muted(crate::i18n::text("reader.outline.incomplete")));}
+        if outline.entries.is_empty(){return body.child(muted(crate::i18n::text("reader.outline.empty"))).into_any_element();}
+        let rows=r.visible_outline_entries();let count=rows.len();
+        body=body.children(rows.into_iter().take(r.outline_row_limit).map(|(i,has_child)|{
+            let e=&outline.entries[i];let id=e.id;
+            let collapsed=r.outline_collapsed.contains(&id);
+            let title=e.title.as_deref().map(|s|display_untrusted(s,256)).unwrap_or_else(||crate::i18n::text(if e.title_omitted{"reader.outline.title-omitted"}else{"reader.outline.untitled"}).into());
+            let local=match &e.destination{litshop_pdf::OutlineDestination::Local{page,..}=>Some(*page),_=>None};
+            let heading=matches!(&e.destination,litshop_pdf::OutlineDestination::Inert{reason:litshop_pdf::OutlineInertReason::NoDestination});
+            let caret=if collapsed{"▸"}else{"▾"};
+            let mut row=div().flex().items_center().gap_1().pl(px(4.+(e.depth.min(7) as f32)*10.)).pr_1().h(px(25.))
+                .children(has_child.then(||div().id(("reader-outline-toggle",id as usize)).w(px(16.)).flex_shrink_0().cursor_pointer().child(caret).on_click(cx.listener(move|this,_,_,cx|{
+                    if let Some(r)=this.reader.as_mut(){if !r.outline_collapsed.remove(&id){r.outline_collapsed.insert(id);}}cx.notify();
+                }))))
+                .children((!has_child).then(||div().w(px(16.)).flex_shrink_0()));
+            if let Some(page)=local{
+                let tip=title.clone();
+                row=row.child(div().id(("reader-outline-jump",id as usize)).flex_1().min_w_0().flex().items_center().gap_1().cursor_pointer().text_xs()
+                    .text_color(rgb(if r.visible_page==page{ACCENT}else{0x202124}))
+                    .child(div().flex_1().min_w_0().truncate().child(title))
+                    .child(div().flex_shrink_0().text_color(rgb(MUTED)).child(page.to_string()))
+                    .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
+                    .on_click(cx.listener(move|this,_,_,cx|{let result=this.jump_reader_outline(id,cx);this.report(result,"");cx.notify();})));
+            }else{
+                let tip=format!("{}\n{}",title,crate::i18n::text("reader.outline.inert"));
+                row=row.child(div().id(("reader-outline-inert",id as usize)).flex_1().min_w_0().flex().items_center().gap_1().text_xs().text_color(rgb(MUTED))
+                    .child(div().flex_1().min_w_0().truncate().child(title))
+                    .children((!heading).then(||div().flex_shrink_0().child(crate::i18n::compact("reader.outline.inert"))))
+                    .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx)));
+            }
+            row
+        }));
+        body.children((count>r.outline_row_limit).then(||button("pdf-outline-more",crate::i18n::action("pdf-outline-more")).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.outline_row_limit=r.outline_row_limit.saturating_add(100).min(litshop_pdf::outline::OUTLINE_MAX_NODES as usize);}cx.notify();})))).into_any_element()
+    }
+    fn step_annotated_page(&mut self, serial: u64, forward: bool, cx: &mut Context<Self>) -> Result<()> {
+        let target = self.reader.as_ref().filter(|r| r.open_serial == serial && !r.sidebar_ann_page_only)
+            .and_then(|r| self.item.as_ref().map(|m| {
+                let query = self.reader_annotation_search_input.read(cx).value();
+                let rows = reader::sidebar_annotations(&r.source, &m.id, &m.annotations, query.as_ref(), None);
+                let (previous, next) = reader::sidebar_neighbor_pages(&rows, r.pages, r.visible_page);
+                if forward { next } else { previous }
+            })).flatten();
+        if let Some(page) = target { self.request_page(page, cx)?; }
+        Ok(())
+    }
+    fn jump_reader_annotation(&mut self, serial: u64, id: &str, cx: &mut Context<Self>) -> Result<()> {
+        let target = self.reader.as_ref().filter(|r| r.open_serial == serial).and_then(|r| {
+            let m = self.item.as_ref()?;
+            let query = self.reader_annotation_search_input.read(cx).value();
+            let rows = reader::sidebar_annotations(&r.source, &m.id, &m.annotations, query.as_ref(),
+                r.sidebar_ann_page_only.then_some(r.visible_page));
+            let a = rows.into_iter().find(|a| a.id == id)?;
+            Some((reader::sidebar_page(a, r.pages)?, reader::sidebar_anchor_fraction(a)))
+        });
+        if let Some((page, fraction)) = target {
+            self.request_page(page, cx)?;
+            if let Some(r) = self.reader.as_mut().filter(|r| r.open_serial == serial) {
+                r.list.scroll_to(gpui::ListOffset { item_ix: (page - 1) as usize, offset_in_item: px(fraction * r.page_size(page).1) });
+            }
+        }
+        Ok(())
+    }
+    fn render_reader_sidebar(&self,cx:&mut Context<Self>)->Div{
+        use crate::design_system as ds;
+        let Some(r)=self.reader.as_ref()else{return div();};
+        let mut panel=div().w(px(240.)).h_full().flex_shrink_0().border_r_1().border_color(rgb(BORDER)).bg(rgb(ds::SIDEBAR)).flex().flex_col()
+            .child(div().flex().items_center().gap_1().h(px(40.)).px_1()
+                .child(ds::action("pdf-thumbs","grid",crate::i18n::action("pdf-thumbs"),false).bg(rgb(if r.sidebar_tab==reader::ReaderSidebar::Thumbnails{ds::SELECTED}else{ds::SIDEBAR})).on_click(cx.listener(|this,_,_,cx|this.show_reader_sidebar_tab(reader::ReaderSidebar::Thumbnails,cx))))
+                .child(ds::action("pdf-annotations","note",crate::i18n::action("pdf-annotations"),false).bg(rgb(if r.sidebar_tab==reader::ReaderSidebar::Annotations{ds::SELECTED}else{ds::SIDEBAR})).on_click(cx.listener(|this,_,_,cx|this.show_reader_sidebar_tab(reader::ReaderSidebar::Annotations,cx))))
+                .child(ds::action("pdf-outline","bookmark",crate::i18n::action("pdf-outline"),false).bg(rgb(if r.sidebar_tab==reader::ReaderSidebar::Outline{ds::SELECTED}else{ds::SIDEBAR})).on_click(cx.listener(|this,_,_,cx|this.show_reader_sidebar_tab(reader::ReaderSidebar::Outline,cx)))));
+        if r.sidebar_tab==reader::ReaderSidebar::Thumbnails{
+            panel=panel.child(gpui::list(r.thumbnail_list.clone(),cx.processor(|this:&mut Workbench,i,_,cx|this.render_thumbnail(i,cx))).flex_1().min_h_0());
+        }else if r.sidebar_tab==reader::ReaderSidebar::Outline{
+            panel=panel.child(self.render_reader_outline(cx));
+        }else{
+            let query=self.reader_annotation_search_input.read(cx).value();
+            let page=r.sidebar_ann_page_only.then_some(r.visible_page);
+            let annotations=self.item.as_ref().map(|m|reader::sidebar_annotations(&r.source,&m.id,&m.annotations,query.as_ref(),page)).unwrap_or_default();
+            let count=annotations.len();
+            let (previous, next) = reader::sidebar_neighbor_pages(&annotations, r.pages, r.visible_page);
+            let can_step = !r.sidebar_ann_page_only && !r.loading && !self.ocr_editing
+                && self.reader_comment_input.read(cx).value().trim().is_empty();
+            let serial = r.open_serial;
+            panel=panel.child(div().flex().items_center().gap_1().px_1()
+                .child(div().flex_1().min_w_0().child(Input::new(&self.reader_annotation_search_input)))
+                .child(button("reader-ann-clear",crate::i18n::action("reader-ann-clear")).on_click(cx.listener(|this,_,window,cx|{
+                    this.reader_annotation_search_input.update(cx,|s,cx|s.set_value("",window,cx));cx.notify();
+                }))))
+                .child(div().flex().items_center().gap_1().px_1()
+                    .child(ds::action("reader-ann-page-only","filter",crate::i18n::action("reader-ann-page-only"),false)
+                        .bg(rgb(if r.sidebar_ann_page_only{ds::SELECTED}else{ds::SIDEBAR}))
+                        .on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.sidebar_ann_page_only=!r.sidebar_ann_page_only;r.sidebar_ann_limit=100;}cx.notify();})))
+                    .child(div().flex_1().text_xs().text_color(rgb(MUTED)).child(count.to_string()))
+                    .child(if can_step && previous.is_some() {
+                        ds::chat_action("reader-ann-previous-page","chevron-left",crate::i18n::action("reader-ann-previous-page"),true)
+                            .on_click(cx.listener(move|this,_,_,cx|{let result=this.step_annotated_page(serial,false,cx);this.report(result,"");cx.notify();}))
+                    } else {
+                        ds::chat_action("reader-ann-previous-page","chevron-left",crate::i18n::action("reader-ann-previous-page"),false)
+                    })
+                    .child(if can_step && next.is_some() {
+                        ds::chat_action("reader-ann-next-page","chevron-right",crate::i18n::action("reader-ann-next-page"),true)
+                            .on_click(cx.listener(move|this,_,_,cx|{let result=this.step_annotated_page(serial,true,cx);this.report(result,"");cx.notify();}))
+                    } else {
+                        ds::chat_action("reader-ann-next-page","chevron-right",crate::i18n::action("reader-ann-next-page"),false)
+                    }));
+            panel=panel.child(div().id("reader-side-annotations").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_1().px_1()
+                .children((count==0).then(||muted(crate::i18n::text(if query.trim().is_empty()&&page.is_none(){"reader.empty-annotations"}else{"reader.no-results"}))))
+                .children(annotations.into_iter().take(r.sidebar_ann_limit).enumerate().map(|(i,a)|{
+                    let p=reader::sidebar_page(a,r.pages);
+                    let id=a.id.clone();let serial=r.open_serial;
+                    let mut card=div().border_1().border_color(rgb(BORDER)).bg(rgb(0xffffff)).rounded_md().p_2().flex().flex_col().gap_1();
+                    card=card.child(div().flex().items_center().gap_1().child(ds::icon("highlight",0xE5B832,14.))
+                        .child(div().flex_1().text_sm().child(p.map(|p|format!("{} {p}",crate::i18n::text("text-page"))).unwrap_or_else(||crate::i18n::text("text-annotations").into())))
+                        .child(ds::action(("reader-ann-more",i),"more",crate::i18n::action("reader-ann-more"),false).on_click(cx.listener(move|this,_,_,cx|{
+                            if this.reader.as_ref().is_some_and(|r|r.open_serial==serial){this.desktop.inspector=crate::desktop_ui::Inspector::Annotations;if let Some(r)=this.reader.as_mut(){r.right_open=true;r.fit_pending=r.auto_fit;}}cx.notify();
+                        }))));
+                    if p.is_some(){
+                        card=card.child(div().id(("reader-ann-jump",i)).text_xs().cursor_pointer().child(display_untrusted(if a.text.is_empty(){&a.comment}else{&a.text},400)).on_click(cx.listener(move|this,_,_,cx|{
+                            let result=this.jump_reader_annotation(serial,&id,cx);this.report(result,"");cx.notify();
+                        })));
+                    }else{card=card.child(div().text_xs().child(display_untrusted(&a.text,400)));}
+                    card.children((!a.comment.is_empty()&&(!a.text.is_empty()||p.is_none())).then(||div().text_xs().text_color(rgb(MUTED)).child(display_untrusted(&a.comment,200))))
+                }))
+                .children((count>r.sidebar_ann_limit).then(||button("reader-annotations-more",crate::i18n::action("reader-annotations-more")).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.sidebar_ann_limit=r.sidebar_ann_limit.saturating_add(100);}cx.notify();})))));
+
+        }
+        panel
+    }
+
+    pub(super) fn render_reader(&self, cx: &mut Context<Self>) -> AnyElement {
+        let Some(r) = self.reader.as_ref() else {
+            return div().into_any_element();
+        };
+        let page=r.visible_page; let pages=r.pages;
+        use crate::design_system as ds;
+        let toolbar=div().flex().flex_col().bg(rgb(0xF7F7F7)).border_b_1().border_color(rgb(BORDER))
+            .child(div().h(px(41.)).items_center().flex().gap_1().px_1()
+                .child(ds::action("reader-sidebar","layout",crate::i18n::action("reader-sidebar"),false).bg(rgb(if r.sidebar_open{ds::SELECTED}else{ds::APP_BG})).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.sidebar_open=!r.sidebar_open;r.fit_pending=r.auto_fit;let p=r.visible_page;if !r.sidebar_open{r.cancel_outline();}let _=this.request_reader_thumbnails(p,cx);let _=this.request_reader_outline(cx);}cx.notify();})))
+                .child(button("reader-zoom-out",crate::i18n::action("reader-zoom-out")).on_click(cx.listener(|this,_,_,cx|{let res=this.change_zoom(-15,cx);if let Err(e)=res{this.report(Err(e),"");}cx.notify();})))
+                .child(button("reader-zoom-in",crate::i18n::action("reader-zoom-in")).on_click(cx.listener(|this,_,_,cx|{let res=this.change_zoom(15,cx);if let Err(e)=res{this.report(Err(e),"");}cx.notify();})))
+                .child(ds::action("reader-fit","expand",crate::i18n::action("reader-fit"),false).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.auto_fit=true;r.fit_pending=true;}cx.notify();})))
+                .child(ds::action("reader-prev","chevron-left",crate::i18n::action("reader-prev"),false).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.change_page(-1,cx){this.report(Err(e),"");}cx.notify();})))
+                .child(ds::action("reader-next","chevron-right",crate::i18n::action("reader-next"),false).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.change_page(1,cx){this.report(Err(e),"");}cx.notify();})))
+                .child(div().w(px(52.)).child(Input::new(&self.reader_page_input)))
+                .child(ds::action("reader-jump","check",crate::i18n::action("reader-jump"),false).on_click(cx.listener(|this,_,_,cx|{let page=this.reader_page_input.read(cx).value().trim().parse::<u32>().context("页码无效");let res=page.and_then(|p|this.request_page(p,cx));if let Err(e)=res{this.report(Err(e),"");}cx.notify();})))
+                .child(div().text_xs().text_color(rgb(MUTED)).child(format!("{page} / {pages}")))
+                .child(div().flex_1())
+                .child(ds::action("reader-highlight","highlight",crate::i18n::action("reader-highlight"),false).bg(rgb(if !r.select_region&&r.annotation_kind=="highlight"{ds::SELECTED}else{ds::APP_BG})).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.select_region=false;r.annotation_kind="highlight".into();}cx.notify();})))
+                .child(ds::action("reader-comment","note",crate::i18n::action("reader-comment"),false).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.composer_open=!r.composer_open;}cx.notify();})))
+                .child(ds::action("selection-mode","expand",crate::i18n::action("selection-mode"),false).bg(rgb(if r.select_region{ds::SELECTED}else{ds::APP_BG})).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.select_region=!r.select_region;r.annotation_kind=if r.select_region{"square"}else{"highlight"}.into();r.clear_selection();}cx.notify();})))
+                .child(div().flex_1())
+                .child(ds::action("reader-agent","quote",crate::i18n::action("agent.selection"),false).on_click(cx.listener(|this,_,window,cx|{let source=this.reader.as_ref().map(|r|r.selected_text.clone()).unwrap_or_default();if let Err(e)=crate::agent_ui::open_floating_agent_window_with_control(source,this.root.clone(),window,this.native_research_host(),this.research_context(),cx){this.report(Err(e),"");}cx.notify();})))
+                .child(ds::action("reader-search-toggle","search",crate::i18n::action("reader-search-toggle"),false).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.search_open=!r.search_open;}cx.notify();})))
+                .child(ds::action("reader-tools-toggle","more",crate::i18n::action("reader-tools-toggle"),false).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.tools_expanded=!r.tools_expanded;}cx.notify();})))
+                .child(ds::action("reader-right-toggle","info",crate::i18n::action("reader-right-toggle"),false).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.right_open=!r.right_open;r.fit_pending=r.auto_fit;}this.desktop.inspector=crate::desktop_ui::Inspector::Info;cx.notify();}))))
+            .children((r.search_open || r.tools_expanded || r.search_loading).then(|| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .child(div().flex_1().child(Input::new(&self.reader_search_input)))
+                    .child(
+                        button("reader-search", crate::i18n::action("reader-search")).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                let query = this.reader_search_input.read(cx).value().to_string();
+                                let res = this.pdf_search(query, cx);
+                                if let Err(e) = res {
+                                    this.report(Err(e), "");
+                                }
+                                cx.notify();
+                            },
+                        )),
+                    )
+                    .child(
+                        button(
+                            "reader-index",
+                            crate::i18n::action("reader-index"),
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let res = this.start_reader_pdf_index(false, cx);
+                            if let Err(e) = res {
+                                this.report(Err(e), "");
+                            }
+                            cx.notify();
+                        })),
+                    )
+            }))
+            .children(r.tools_expanded.then(|| {
+                card()
+                    .child(muted(crate::i18n::text("reader.ocr-trust")))
+                    .child(muted(match &self.ocr_exe {
+                        Some(path)=>format!("{}: {}",crate::i18n::text("reader.ocr-trusted-path"),path.display()),
+                        None=>crate::i18n::text("reader.ocr-untrusted").into(),
+                    }))
+                    .child(div().flex().gap_1().items_center()
+                        .child(div().flex_1().child(Input::new(&self.ocr_program)))
+                        .child(button("ocr-trust-path",crate::i18n::action("ocr-trust-path")).on_click(cx.listener(|this,_,_,cx|{
+                            let path=PathBuf::from(this.ocr_program.read(cx).value().trim());
+                            let result=this.trust_ocr_program(path);
+                            this.report(result,crate::i18n::text("status.trusted-for-this-session-runs-only-on-explicit-ocr-request"));
+                            cx.notify();
+                        }))))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .items_center()
+                            .child(
+                                button(
+                                    "ocr-choose",
+                                    if self.ocr_exe.is_some() {
+                                        crate::i18n::action("ocr-choose-replace")
+                                    } else {
+                                        crate::i18n::action("ocr-choose")
+                                    },
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        if let Err(e) = this.choose_ocr(cx) {
+                                            this.report(Err(e), "");
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                            .child(div().w(px(130.)).child(Input::new(&self.ocr_languages)))
+                            .child(button("ocr-entire", crate::i18n::action("ocr-entire")).on_click(cx.listener(
+                                |this, _, _, cx| {
+                                    if let Err(e) = this.start_reader_pdf_index(true, cx) {
+                                        this.report(Err(e), "");
+                                    }
+                                    cx.notify();
+                                },
+                            )))
+                            .child(button("ocr-review", crate::i18n::action("ocr-review")).on_click(
+                                cx.listener(|this, _, _, cx| {
+                                    if let Err(e) = this.review_ocr_page(cx) {
+                                        this.report(Err(e), "");
+                                    }
+                                    cx.notify();
+                                }),
+                            )),
+                    )
+            }))
+            .children((r.tools_expanded&&r.source.delta_id.is_none()&&self.job.is_none()).then(||{
+                let target=(r.source.unit_id.clone(),r.source.attachment_id.clone(),r.source.attachment_version);
+                let reviewed=self.pdf_index_reset_review.as_ref()==Some(&target);
+                div().flex().flex_col().gap_1()
+                    .child(button("review-reader-pdf-reset",crate::i18n::action("review-reader-pdf-reset")).on_click(cx.listener(move|this,_,_,cx|{
+                        this.pdf_index_reset_review=Some(target.clone());cx.notify();
+                    })))
+                    .children(reviewed.then(||div().p_2().bg(rgb(0xFFF6D9)).flex().flex_col().gap_1()
+                        .child(muted(crate::i18n::text("ui.reader-ui.remove-only-derived-page-receipts-and-continuation-cursor-for-this-origi")))
+                        .child(div().flex().gap_2()
+                            .child(button("cancel-reader-pdf-reset",crate::i18n::action("cancel-reader-pdf-reset")).on_click(cx.listener(|this,_,_,cx|{this.pdf_index_reset_review=None;cx.notify();})))
+                            .child(button("confirm-reader-pdf-reset",crate::i18n::action("confirm-reader-pdf-reset")).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.reset_reader_pdf_index(cx){this.report(Err(e),"");}cx.notify();}))))))
+            }))
+            .children(self.render_ocr_review(cx))
+            .children(
+                (r.tools_expanded || r.exporting).then(|| {
+                    div()
+                        .flex()
+                        .flex_wrap()
+                        .gap_1()
+                        .child(
+                            button(
+                                "annotated-export",
+                                if r.exporting {
+                                    crate::i18n::action("annotated-export-export")
+                                } else {
+                                    crate::i18n::action("annotated-export")
+                                },
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(path) = FileDialog::new()
+                                    .add_filter("PDF", &["pdf"])
+                                    .set_file_name("annotated.pdf")
+                                    .save_file()
+                                {
+                                    if let Err(e) = this.export_annotated(path, cx) {
+                                        this.report(Err(e), "");
+                                    }
+                                    cx.notify();
+                                }
+                            })),
+                        )
+                }),
+            );
+
+        let results = if r.search_hits.is_empty() {
+            muted(if r.search_loading {
+                crate::i18n::text("reader.search-running")
+            } else {
+                crate::i18n::text("reader.no-results")
+            })
+            .into_any_element()
+        } else {
+            div()
+                .id("pdf-search-results")
+                .max_h(px(145.))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap_1()
+                .children(r.search_hits.iter().take(200).enumerate().map(|(i, hit)| {
+                    let p = hit.page;
+                    button(
+                        SharedString::from(format!("reader-hit-{i}")),
+                        crate::i18n::data(format!(
+                            "{} {p}: {}",
+                            crate::i18n::text("text-page"),hit.text.chars().take(90).collect::<String>()
+                        )),
+                    )
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        let res = this.request_page(p, cx);
+                        if let Err(e) = res {
+                            this.report(Err(e), "");
+                        }
+                        cx.notify();
+                    }))
+                }))
+                .into_any_element()
+        };
+        div().flex_1().min_w_0().h_full().flex().flex_col().bg(rgb(BG))
+            .child(toolbar)
+            .children(r.error.as_ref().map(|e|div().p_2().text_color(rgb(0xB42318)).child(e.clone())))
+             .children((r.loading && r.viewport_source.is_none()).then(||muted(crate::i18n::text("ui.reader-ui.loading-page-in-the-background"))))
+            .child(div().flex().flex_1().min_h_0().min_w_0()
+                .children(r.sidebar_open.then(||self.render_reader_sidebar(cx)))
+                .child(div().id("pdf-horizontal").flex_1().min_w_0().min_h_0().overflow_x_scroll().flex().child(gpui::list(r.list.clone(),cx.processor(|this:&mut Workbench,i,_,cx|this.render_continuous_page(i,cx))).flex_1().min_h_0().min_w(px(r.logical_width()+24.)))))
+            .children((r.composer_open||r.select_region||!self.reader_comment_input.read(cx).value().trim().is_empty()).then(||div().border_t_1().border_color(rgb(BORDER)).p_1().bg(rgb(0xffffff)).flex().flex_col().gap_1()
+                .children(r.select_region.then(||div().flex().flex_col().gap_1()
+                    .child(div().flex().gap_1().items_center().child(div().flex_1().min_w_0().child(Input::new(&self.reader_rect_input)))
+                        .child(button("reader-rect-apply",crate::i18n::action("reader-rect-apply")).on_click(cx.listener(|this,_,_,cx|{let res=this.apply_reader_rect(cx);this.report(res,crate::i18n::text("status.exact-full-page-percentage-region-selected"));cx.notify();})))
+                        .children((r.selection.is_some()&&!r.region_loading).then(||button("reader-region-extract",crate::i18n::action("reader-region-extract")).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.extract_numeric_region_text(cx){this.report(Err(e),"");}cx.notify();})))))))
+                .children(r.selection.filter(|_|r.select_region).map(|rect|muted(format!("{}: {} %",crate::i18n::compact("selection-mode"),reader::format_percent_rect(rect)))))
+                .children((r.selection.is_some()||r.region_loading).then(||div().id("selected-quote").max_h(px(90.)).overflow_y_scroll()
+                    .child(if r.region_loading{crate::i18n::text("reader.selection-loading").to_owned()}else if r.selected_text.is_empty(){if r.select_region{crate::i18n::text("reader.selection-area").to_owned()}else{crate::i18n::text("reader.selection-empty").to_owned()}}else{r.selected_text.clone()})))
+                .child(Input::new(&self.reader_comment_input))
+                .child(div().flex().flex_wrap().gap_1()
+                    .child(crate::design_system::action("reader-annotation","highlight",crate::i18n::action("reader-annotation"),true).on_click(cx.listener(|this,_,window,cx|{
+                        let res=this.reader_annotation(cx,window);this.report(res,crate::i18n::text("status.independent-pdf-annotation-saved"));cx.notify();
+                    })))
+                    .child(crate::design_system::action("reader-excerpt","quote",crate::i18n::action("reader-excerpt"),true).on_click(cx.listener(|this,_,window,cx|{
+                        let res=this.note_from_selection(window,cx);this.report(res,crate::i18n::text("status.excerpt-and-source-added-to-note-draft"));cx.notify();
+                    })))
+                    .children((r.select_region && r.selection.is_some() && !r.loading && !r.region_loading && self.job.is_none()).then(||button("reader-area-image-note",crate::i18n::action("reader-area-image-note")).on_click(cx.listener(|this,_,_,cx|{
+                        if let Err(e)=this.note_from_region_image(cx){this.report(Err(e),"");}cx.notify();
+                    }))))
+                    .child(crate::design_system::action("reader-clear","close",crate::i18n::action("reader-clear"),true).on_click(cx.listener(|this,_,window,cx|{
+                        if let Some(r)=this.reader.as_mut(){r.clear_selection();}
+                        this.reader_comment_input.update(cx,|s,cx|s.set_value("",window,cx));cx.notify();
+                    }))))
+                ))
+            .children((r.search_open||r.search_loading).then_some(results))
+            .into_any_element()
+    }
+}

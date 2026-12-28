@@ -1,0 +1,1655 @@
+//! Native desktop shell. UI owns only a disposable, revision-keyed display
+//! cache; immutable manifests remain authoritative and all operations use
+//! existing reviewed workflows. Table rows are virtualized.
+use super::*;
+use crate::design_system as ds;
+use gpui_component::{
+    Icon, Sizable,
+    button::{Button, ButtonVariants},
+    menu::{ContextMenuExt, DropdownMenu, PopupMenuItem},
+};
+use std::collections::BTreeMap;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum Inspector {
+    Info,
+    Abstract,
+    Attachments,
+    Notes,
+    Annotations,
+    Tags,
+    Related,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum ServiceTab {
+    General,
+    Sync,
+    Recovery,
+    Security,
+    Plugins,
+    Citations,
+    Capture,
+    Agent,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum SortColumn {
+    Title,
+    Creator,
+    Year,
+    Publication,
+    ItemType,
+    Attachments,
+}
+#[derive(Clone, Default)]
+struct CellData {
+    creator: String,
+    year: String,
+    publication: String,
+    attachment_count: usize,
+    kind: String,
+}
+impl CellData {
+    fn from_desktop(m: &litshop_core::DesktopItemRow) -> Self {
+        Self {
+            creator: m.creators.iter().find(|s| !s.trim().is_empty()).cloned().unwrap_or_default(),
+            year: m.year.map(|y| y.to_string()).unwrap_or_default(),
+            publication: m.publication.clone().unwrap_or_default(),
+            attachment_count: m.attachment_count,
+            kind: m.item_type.clone().unwrap_or_default(),
+        }
+    }
+    fn from(m: &UnitManifest) -> Self {
+        Self {
+            creator: m.metadata.creators.first().cloned().unwrap_or_default(),
+            year: m
+                .metadata
+                .date
+                .as_deref()
+                .unwrap_or("")
+                .chars()
+                .take(4)
+                .collect(),
+            publication: m.metadata.publication.clone().unwrap_or_default(),
+            attachment_count: m.attachments.len(),
+            kind: m.metadata.item_type.clone().unwrap_or_default(),
+        }
+    }
+}
+pub struct DesktopState {
+    pub details: bool,
+    pub menu_open: bool,
+    pub new_open: bool,
+    pub filter_open: bool,
+    pub extra_columns: bool,
+    pub show_diagnostics: bool,
+    pub reader_sidebar: bool,
+    pub inspector_visible: bool,
+    pub inspector: Inspector,
+    pub quick_note: bool,
+    pub(crate) evidence_receipt_open: Option<crate::evidence_receipt_model::ReceiptKey>,
+    pub(crate) evidence_verification_epoch: u64,
+    pub(crate) evidence_verification_pending: Option<crate::evidence_receipt_model::ReceiptKey>,
+    pub(crate) evidence_verification: Option<(crate::evidence_receipt_model::ReceiptKey, Option<Vec<&'static str>>)>,
+    pub rich_block_tools: bool,
+    pub service_tab: ServiceTab,
+    revisions: BTreeMap<String, u64>,
+    cells: BTreeMap<String, (u64, Option<CellData>)>,
+    epoch: u64,
+    pending: bool,
+    sort: SortColumn,
+    desc: bool,
+}
+impl Default for DesktopState {
+    fn default() -> Self {
+        Self {
+            details: false,
+            menu_open: false,
+            new_open: false,
+            filter_open: false,
+            extra_columns: false,
+            show_diagnostics: false,
+            reader_sidebar: false,
+            inspector_visible: true,
+            inspector: Inspector::Info,
+            quick_note: false,
+            evidence_receipt_open: None,
+            evidence_verification_epoch: 0,
+            evidence_verification_pending: None,
+            evidence_verification: None,
+            rich_block_tools: false,
+            service_tab: ServiceTab::Sync,
+            revisions: BTreeMap::new(),
+            cells: BTreeMap::new(),
+            epoch: 0,
+            pending: false,
+            sort: SortColumn::Title,
+            desc: false,
+        }
+    }
+}
+impl DesktopState {
+    pub fn native_sort(&self) -> litshop_core::DesktopSort {
+        use litshop_core::{DesktopSort, DesktopSortDirection, DesktopSortField};
+        DesktopSort {
+            field: match self.sort {
+                SortColumn::Title | SortColumn::Publication => DesktopSortField::Title,
+                SortColumn::Creator => DesktopSortField::Creator,
+                SortColumn::Year => DesktopSortField::Year,
+                SortColumn::ItemType => DesktopSortField::ItemType,
+                SortColumn::Attachments => DesktopSortField::AttachmentStatus,
+            },
+            direction: if self.desc { DesktopSortDirection::Descending } else { DesktopSortDirection::Ascending },
+        }
+    }
+    pub fn normalize_native_sort(&mut self) {
+        if self.sort == SortColumn::Publication {
+            self.sort = SortColumn::Title;
+            self.desc = false;
+        }
+    }
+    pub(crate) fn invalidate_evidence_receipt(&mut self) {
+        self.evidence_verification_epoch=self.evidence_verification_epoch.wrapping_add(1);
+        self.evidence_verification=None;
+        self.evidence_receipt_open=None;
+        // Retain the running task marker until completion to bound disk reads.
+    }
+    pub fn replace_page(&mut self, items: &[litshop_core::DesktopItemRow]) {
+        self.invalidate_evidence_receipt();
+        self.epoch = self.epoch.wrapping_add(1);
+        self.pending = false;
+        self.revisions.clear();
+        self.cells.clear();
+        self.extend_page(items);
+    }
+    pub fn extend_page(&mut self, items: &[litshop_core::DesktopItemRow]) {
+        self.revisions.extend(items.iter().map(|i| (i.id.clone(), i.revision)));
+        self.cells.extend(items.iter().map(|i| (i.id.clone(), (i.revision, Some(CellData::from_desktop(i))))));
+    }
+    fn cell(&self, id: &str, rev: u64) -> Option<&CellData> {
+        self.cells
+            .get(id)
+            .filter(|(r, _)| *r == rev)
+            .and_then(|(_, c)| c.as_ref())
+    }
+}
+
+pub const NOTE_PAGE_SIZE: usize = 100;
+
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub enum NoteFilter {
+    #[default]
+    All,
+    Plain,
+    Rich,
+    Evidence,
+}
+impl NoteFilter {
+    fn label(self) -> &'static str {
+        match self {
+            Self::All => "note-filter-all",
+            Self::Plain => "note-filter-plain",
+            Self::Rich => "note-filter-rich",
+            Self::Evidence => "note-filter-evidence",
+        }
+    }
+    fn accepts(self, note: &litshop_core::Note) -> bool {
+        match self {
+            Self::All => true,
+            Self::Plain => note.document.is_none(),
+            Self::Rich => note.document.is_some(),
+            Self::Evidence => note.evidence.is_some(),
+        }
+    }
+}
+
+impl Workbench {
+    pub fn note_filter_menu(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let weak = cx.weak_entity();
+        Button::new("note-filter-menu")
+            .icon(Icon::empty().path("lit/icons/filter.svg"))
+            .label(crate::i18n::compact(self.note_filter.label()))
+            .small().ghost()
+            .dropdown_menu(move |menu, _, _| {
+                let mut menu = menu;
+                for mode in [NoteFilter::All, NoteFilter::Plain, NoteFilter::Rich, NoteFilter::Evidence] {
+                    let weak = weak.clone();
+                    menu = menu.item(PopupMenuItem::new(crate::i18n::compact(mode.label())).on_click(move |_, _, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            this.note_filter = mode;
+                            this.note_list_limit = NOTE_PAGE_SIZE;
+                            cx.notify();
+                        });
+                    }));
+                }
+                menu
+            }).into_any_element()
+    }
+}
+
+/// Full note text, rather than truncated preview; preserve manifest order.
+pub fn filtered_note_page<'a>(notes: &'a [litshop_core::Note], query: &str, limit: usize, mode: NoteFilter, reverse: bool) -> (usize, Vec<&'a litshop_core::Note>) {
+    let query = query.trim().to_lowercase();
+    let mut count = 0;
+    let mut page = Vec::new();
+    for index in 0..notes.len() {
+        let note = &notes[if reverse { notes.len() - 1 - index } else { index }];
+        if mode.accepts(note) && (query.is_empty() || note.text.to_lowercase().contains(&query)) {
+            count += 1;
+            if page.len() < limit { page.push(note); }
+        }
+    }
+    (count, page)
+}
+
+/// Reject stale rows even when the same note ID or revision is reused.
+pub fn note_list_binding_matches(
+    selected: Option<&str>, displayed: &UnitManifest, live: &UnitManifest,
+    unit: &str, revision: u64, note_id: &str, digest: &str,
+) -> bool {
+    selected == Some(unit) && !displayed.deleted && displayed.id == unit
+        && displayed.revision == revision && displayed == live
+        && displayed.notes.iter().any(|note| note.id == note_id && note.sha256 == digest)
+}
+
+#[cfg(test)]
+mod note_filter_tests {
+    use super::*;
+
+    fn note(id: usize, text: &str) -> litshop_core::Note {
+        litshop_core::Note {
+            id: id.to_string(), text: text.to_owned(), relative_path: String::new(),
+            sha256: String::new(), size: text.len() as u64, document: None,
+            resources: Vec::new(), evidence: None,
+        }
+    }
+
+    #[test]
+    fn stale_note_rows_reject_other_unit_revision_hash_and_live_changes() -> Result<()> {
+        let temporary = tempfile::tempdir()?;
+        let mut lib = Library::open(temporary.path())?;
+        let id = lib.create("Research")?;
+        lib.add_note(&id, "first note")?;
+        let shown = lib.load(&id)?;
+        let n = &shown.notes[0];
+        let check = |selected, live: &UnitManifest, revision, hash: &str| {
+            note_list_binding_matches(selected, &shown, live, &id, revision, &n.id, hash)
+        };
+        assert!(check(Some(id.as_str()), &shown, shown.revision, &n.sha256));
+        assert!(!check(Some("other"), &shown, shown.revision, &n.sha256));
+        assert!(!check(Some(id.as_str()), &shown, shown.revision+1, &n.sha256));
+        assert!(!check(Some(id.as_str()), &shown, shown.revision, "wrong digest"));
+        lib.add_note(&id, "new live note")?;
+        let live = lib.load(&id)?;
+        assert!(!check(Some(id.as_str()), &live, shown.revision, &n.sha256));
+        let mut changed = shown.clone();
+        changed.notes[0].text = "same revision but different manifest".into();
+        assert!(!check(Some(id.as_str()), &changed, shown.revision, &n.sha256));
+        Ok(())
+    }
+
+    #[test]
+    fn searches_entire_text_preserves_order_and_counts_all_pages() {
+        let mut notes = vec![note(0, "unrelated")];
+        for i in 1..=220 {
+            notes.push(note(i, &(String::from("title\n") + &"other\n".repeat(10) + "实验 ÉVIDENCE")));
+        }
+        let (count, first) = filtered_note_page(&notes, "  évidence  ", NOTE_PAGE_SIZE, NoteFilter::All, false);
+        assert_eq!(count, 220);
+        assert_eq!(first.len(), 100);
+        assert_eq!(first[0].id, "1");
+        assert_eq!(first[99].id, "100");
+        let (count, next) = filtered_note_page(&notes, "实验", 200, NoteFilter::All, false);
+        assert_eq!(count, 220);
+        assert_eq!(next[199].id, "200");
+        assert_eq!(filtered_note_page(&notes, "missing", 100, NoteFilter::All, false).0, 0);
+        assert_eq!(filtered_note_page(&notes, "  ", 100, NoteFilter::All, false).0, 221);
+        assert_eq!(filtered_note_page(&notes, "实验", 0, NoteFilter::All, false).1.len(), 0);
+        let (count, reverse) = filtered_note_page(&notes, "实验", 100, NoteFilter::Plain, true);
+        assert_eq!(count, 220);
+        assert_eq!(reverse.first().unwrap().id, "220");
+        assert_eq!(reverse.last().unwrap().id, "121");
+        assert_eq!(filtered_note_page(&notes, "实验", 100, NoteFilter::Rich, false).0, 0);
+        assert_eq!(filtered_note_page(&notes, "实验", 100, NoteFilter::Evidence, false).0, 0);
+        // Projection fixture deliberately exercises type dispatch independently
+        // of receipt/document creation and validation in Core.
+        notes[1].document = Some(litshop_core::StoredFile {
+            relative_path: String::new(), sha256: String::new(), size: 0
+        });
+        notes[2].evidence = Some(litshop_core::EvidenceNoteReceipt {
+            format_version: 2, reviewed_note_sha256: String::new(),
+            uncertainty: "fixture".into(), sources: vec![]
+        });
+        let ids = |mode| filtered_note_page(&notes, "实验", 100, mode, false).1.into_iter().map(|n| n.id.clone()).collect::<Vec<_>>();
+        assert_eq!(ids(NoteFilter::Rich), vec!["1"]);
+        assert_eq!(ids(NoteFilter::Evidence), vec!["2"]);
+        assert_eq!(filtered_note_page(&notes, "实验", 100, NoteFilter::Plain, false).0, 219);
+    }
+}
+
+pub fn note_preview(markdown: &str) -> (String, String) {
+    let mut lines = markdown.lines().filter(|line| !line.trim().is_empty());
+    let title = lines
+        .next()
+        .unwrap_or("未命名笔记")
+        .trim_start_matches('#')
+        .trim()
+        .chars()
+        .take(90)
+        .collect();
+    let mut body = String::new();
+    for line in lines.take(8) {
+        let mut line = line.trim_start_matches(['#', '>', ' ']).to_string();
+        // Only the human label belongs in a compact preview; the typed editor retains exact URI.
+        while let Some(start) = line.find("](lit://") {
+            let Some(relative_end) = line[start + 2..].find(')') else {
+                line.truncate(start);
+                break;
+            };
+            let end = start + 2 + relative_end;
+            line.replace_range(start..=end, "");
+            if let Some(l) = line[..start].rfind('[') {
+                line.remove(l);
+            }
+        }
+        if !body.is_empty() {
+            body.push(' ')
+        }
+        body.push_str(&line);
+    }
+    (title, body.chars().take(190).collect())
+}
+fn localized_item_type(kind:&str)->String{
+    crate::i18n::item_type_label(kind).map(str::to_owned).unwrap_or_else(||display_untrusted(kind,80))
+}
+fn cell_text(value: &str) -> String {
+    if value.trim().is_empty() {
+        "—".into()
+    } else {
+        display_untrusted(value, 300)
+    }
+}
+fn field(label: &'static str, value: impl Into<SharedString>) -> Div {
+    div().flex().items_start().gap_2().min_h(px(23.))
+        .child(div().w(px(94.)).flex_shrink_0().text_right().text_sm().text_color(rgb(ds::MUTED)).child(crate::i18n::metadata_label(label)))
+        .child(div().flex_1().min_w_0().text_sm().text_color(rgb(ds::INK)).child(value.into()))
+}
+fn small_badge(icon: &'static str, text: impl Into<SharedString>) -> Div {
+    div()
+        .flex()
+        .items_center()
+        .gap_1()
+        .text_xs()
+        .text_color(rgb(ds::MUTED))
+        .child(ds::icon(icon, ds::MUTED, 13.))
+        .child(text.into())
+}
+
+impl Workbench {
+    fn desktop_expected(&self) -> Vec<(String, u64)> {
+        if let Some(hits) = &self.search_hits {
+            let mut seen = BTreeSet::new();
+            hits.iter()
+                .filter(|h| seen.insert(h.item_id.clone()))
+                .map(|h| (h.item_id.clone(), h.revision))
+                .collect()
+        } else {
+            self.rows
+                .iter()
+                .filter_map(|(id, _)| Some((id.clone(), *self.desktop.revisions.get(id)?)))
+                .collect()
+        }
+    }
+    pub fn schedule_desktop_cells(&mut self, cx: &mut Context<Self>) {
+        if self.desktop.pending || self.job.is_some() || self.library.is_none() {
+            return;
+        }
+        let expected = self
+            .desktop_expected()
+            .into_iter()
+            .filter(|(id, rev)| self.desktop.cells.get(id).is_none_or(|(r, _)| r != rev))
+            .take(100)
+            .collect::<Vec<_>>();
+        if expected.is_empty() {
+            return;
+        }
+        let root = self.root.clone();
+        let epoch = self.desktop.epoch;
+        let input = expected.clone();
+        self.desktop.pending = true;
+        let task = cx.background_executor().spawn(async move {
+            let reader = litshop_core::LibraryReader::open(root)?;
+            let batch = reader.load_many_exact(&input, None, None)?;
+            Ok::<_, anyhow::Error>(
+                batch
+                    .into_iter()
+                    .map(|m| (m.id.clone(), m.revision, CellData::from(&m)))
+                    .collect::<Vec<_>>(),
+            )
+        });
+        cx.spawn(async move |weak, cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this, cx| {
+                if this.desktop.epoch != epoch {
+                    return;
+                }
+                this.desktop.pending = false;
+                match result {
+                    Ok(rows) => {
+                        for (id, rev, data) in rows {
+                            this.desktop.cells.insert(id, (rev, Some(data)));
+                        }
+                    }
+                    Err(_) => {
+                        for (id, rev) in expected {
+                            this.desktop.cells.insert(id, (rev, None));
+                        }
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
+    }
+
+    fn desktop_show_library(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        anyhow::ensure!(self.guard_switch(cx), "请先保存或关闭当前操作");
+        self.trash.close();
+        self.services.open = false;
+        self.organization.management = false;
+        self.close_active_view();
+        self.close_note_backlinks();
+        self.note_source_view = None;
+        self.desktop.details = false;
+        self.desktop.menu_open = false;
+        self.desktop.inspector_visible = true;
+        self.desktop.inspector = Inspector::Info;
+        Ok(())
+    }
+    fn desktop_reset_search(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+        self.desktop_show_library(cx)?;
+        for input in [
+            &self.filter_input,
+            &self.query_tags,
+            &self.query_collections,
+            &self.query_creators,
+        ] {
+            input.update(cx, |s, cx| s.set_value("", window, cx));
+        }
+        self.query_limit
+            .update(cx, |s, cx| s.set_value("500", window, cx));
+        self.search_generation = self.search_generation.wrapping_add(1);
+        self.search_pending = false;
+        self.search_hits = None;
+        self.search_kinds.clear();
+        self.search_literal_phrase = false;
+        self.stable_org.active_collection = None;
+        self.stable_org.active_saved = None;
+        self.typed_query_baseline = None;
+        self.refresh_rows()
+    }
+
+    pub(super) fn desktop_app_menu(&self, cx: &mut Context<Self>) -> Div {
+        // The shared workspace header owns height and separator; menus are
+        // composited next to the brand slot above both Library and Chat.
+        let mut bar=div().h_full().flex_1().min_w_0().flex().items_center().px_1();
+        // Native menus route existing reviewed actions; no ambient operations.
+        for (i,(label,entries)) in [
+            (crate::i18n::text("text.file"),vec![(crate::i18n::text("text.new-literature-item"),0u8),(crate::i18n::text("text.import-literature-package"),1),(crate::i18n::text("text.export-literature-package"),2),(crate::i18n::text("text.import-from-zotero"),3),(crate::i18n::text("text.library-configuration"),4)]),
+            (crate::i18n::text("text.edit"),vec![(crate::i18n::text("text.find"),5),(crate::i18n::text("text.advanced-search"),6),(crate::i18n::text("text.batch-edit"),7),(crate::i18n::text("text.settings"),8)]),
+            (crate::i18n::text("text.view"),vec![(crate::i18n::text("text.library"),9),(crate::i18n::text("text.toggle-inspector"),10),(crate::i18n::text("text.more-default-columns"),11),(crate::i18n::text("text.toggle-reader-navigation"),12)]),
+            (crate::i18n::text("text.tools"),vec![(crate::i18n::text("text.synchronization"),13),(crate::i18n::text("text.backup-and-recovery"),14),(crate::i18n::text("text.plugins"),15),(crate::i18n::text("text.mcp-authorization"),16),(crate::i18n::text("text.citations"),17),(crate::i18n::text("text.literature-capture"),18),(crate::i18n::text("workspace.research"),22),(crate::i18n::text("agent.floating"),23),(crate::i18n::text("agent.config"),19),(crate::i18n::text("text.advanced-operations"),20)]),
+            (crate::i18n::text("text.help"),vec![(crate::i18n::text("text.about-litshop"),21)]),
+        ].into_iter().enumerate() {
+            let weak=cx.weak_entity();
+            bar=bar.child(Button::new(("lit-app-menu",i)).label(label).ghost().small().dropdown_menu(move |menu,_,_|{
+                let mut menu=menu;
+                for (title,op) in entries.iter().copied() {
+                    let weak=weak.clone();
+                    menu=menu.item(PopupMenuItem::new(title).on_click(move|_,window,cx|{
+                        let _=weak.update(cx,|this,cx|{
+                            // Menu commands that operate on the library first
+                            // reveal its existing view; no hidden mutations or
+                            // draft disposal when issuing commands from Chat.
+                            if !matches!(op,21 | 22 | 23) {
+                                this.show_workspace(crate::WorkbenchMode::Library,window,cx);
+                            }
+                            let result:Result<()>=match op {
+                                0=>{this.desktop.new_open=true;Ok(())},
+                                1=>this.open_package_panel(package_ui::PackageMode::Import,window,cx),
+                                2=>this.open_export_panel(window,cx),
+                                3=>this.open_package_panel(package_ui::PackageMode::Zotero,window,cx),
+                                4=>{this.profiles.show=!this.profiles.show;Ok(())},
+                                5=>{use gpui::Focusable as _;this.filter_input.read(cx).focus_handle(cx).focus(window);Ok(())},
+                                6=>{this.desktop.filter_open=true;this.search_advanced_open=true;Ok(())},
+                                7=>{this.desktop.filter_open=true;this.batch_panel_open=true;Ok(())},
+                                8|13..=19=>{this.trash.close();this.services.open=true;this.desktop.service_tab=match op{8=>ServiceTab::General,14=>ServiceTab::Recovery,15=>ServiceTab::Plugins,16=>ServiceTab::Security,17=>ServiceTab::Citations,18=>ServiceTab::Capture,19=>ServiceTab::Agent,_=>ServiceTab::Sync};Ok(())},
+                                9=>this.desktop_show_library(cx),
+                                10=>{this.desktop.inspector_visible=!this.desktop.inspector_visible;Ok(())},
+                                11=>{this.desktop.extra_columns=!this.desktop.extra_columns;Ok(())},
+                                12=>{this.desktop.reader_sidebar=!this.desktop.reader_sidebar;Ok(())},
+                                22=>{this.show_workspace(crate::WorkbenchMode::Chat,window,cx);Ok(())},
+                                23=>crate::agent_ui::open_floating_agent_window_with_control(String::new(),this.root.clone(),window,this.native_research_host(),this.research_context(),cx),
+                                20=>{this.desktop.menu_open=!this.desktop.menu_open;Ok(())},
+                                _=>{MessageDialog::new().set_title("litshop").set_description("litshop").show();Ok(())},
+                            };
+                            if let Err(e)=result{this.report(Err(e),"");}
+                            cx.notify();
+                        });
+                    }));
+                }
+                menu
+            }));
+        }
+        bar
+    }
+
+    pub fn render_desktop_toolbar(&self, reading: bool, cx: &mut Context<Self>) -> Div {
+        let new_weak = cx.weak_entity();
+        let new_menu = Button::new("desktop-new-menu")
+            .icon(Icon::empty().path("lit/icons/add.svg"))
+            
+            .ghost()
+            .small()
+            .dropdown_menu(move |menu, _, _| {
+                let a = new_weak.clone();
+                let b = new_weak.clone();
+                let c = new_weak.clone();
+                menu.item(PopupMenuItem::new(crate::i18n::text("text.new-literature-item")).on_click(move |_, _, cx| {
+                    let _ = a.update(cx, |this, cx| {
+                        this.desktop.new_open = true;
+                        cx.notify();
+                    });
+                }))
+                .item(
+                    PopupMenuItem::new(crate::i18n::text("text.new-research-note")).on_click(move |_, window, cx| {
+                        let _ = b.update(cx, |this, cx| {
+                            this.desktop.inspector = Inspector::Notes;
+                            this.desktop.inspector_visible = true;
+                            if let Err(e) = this.open_rich_note(None, window, cx) {
+                                this.report(Err(e), "");
+                            }
+                            cx.notify();
+                        });
+                    }),
+                )
+                .item(
+                    PopupMenuItem::new(crate::i18n::text("text.new-manage-collections")).on_click(move |_, _, cx| {
+                        let _ = c.update(cx, |this, cx| {
+                            this.organization.management = true;
+                            this.services.open = false;
+                            cx.notify();
+                        });
+                    }),
+                )
+            });
+        let import_weak = cx.weak_entity();
+        let import_menu = Button::new("desktop-import-menu")
+            .icon(Icon::empty().path("lit/icons/import.svg"))
+            
+            .ghost()
+            .small()
+            .dropdown_menu(move |menu, _, _| {
+                let a = import_weak.clone();
+                let b = import_weak.clone();
+
+                menu.item(
+                    PopupMenuItem::new(crate::i18n::text("text.import-lit-package")).on_click(move |_, window, cx| {
+                        let _ = a.update(cx, |this, cx| {
+                            if let Err(e) =
+                                this.open_package_panel(package_ui::PackageMode::Import, window, cx)
+                            {
+                                this.report(Err(e), "");
+                            }
+                            cx.notify();
+                        });
+                    }),
+                )
+                .item(
+                    PopupMenuItem::new(crate::i18n::text("text.initialize-from-zotero")).on_click(move |_, window, cx| {
+                        let _ = b.update(cx, |this, cx| {
+                            if let Err(e) = this.open_package_panel(package_ui::PackageMode::Zotero, window, cx) {
+                                this.report(Err(e), "");
+                            }
+                            cx.notify();
+                        });
+                    }),
+                )
+            });
+        let export_weak = cx.weak_entity();
+        let export_menu = Button::new("desktop-export-menu")
+            .icon(Icon::empty().path("lit/icons/export.svg"))
+            
+            .ghost()
+            .small()
+            .dropdown_menu(move |menu, _, _| {
+                let a = export_weak.clone();
+                let b = export_weak.clone();
+                menu.item(
+                    PopupMenuItem::new(crate::i18n::text("text.export-selected-lit-literature")).on_click(move |_, window, cx| {
+                        let _ = a.update(cx, |this, cx| {
+                            if let Err(e) = this.open_export_panel(window, cx) {
+                                this.report(Err(e), "");
+                            }
+                            cx.notify();
+                        });
+                    }),
+                )
+                .item(
+                    PopupMenuItem::new(crate::i18n::text("text.citations-and-interchange")).on_click(move |_, _, cx| {
+                        let _ = b.update(cx, |this, cx| {
+                            this.services.open = true;
+                            this.desktop.service_tab = ServiceTab::Citations;
+                            cx.notify();
+                        });
+                    }),
+                )
+            });
+        let weak = cx.weak_entity();
+        let menu = Button::new("desktop-more-menu")
+            .icon(Icon::empty().path("lit/icons/more.svg"))
+            
+            .ghost()
+            .small()
+            .dropdown_menu(move |menu, _, _| {
+                let w1 = weak.clone();
+                let w2 = weak.clone();
+                let w3 = weak.clone();
+                let w4 = weak.clone();
+                let w5 = weak.clone();
+                let w6 = weak.clone();
+                menu.item(PopupMenuItem::new(crate::i18n::text("text.library-configuration")).on_click(move |_, _, cx| {
+                    let _ = w1.update(cx, |this, cx| {
+                        this.profiles.show = !this.profiles.show;
+                        cx.notify();
+                    });
+                }))
+                .item(
+                    PopupMenuItem::new(crate::i18n::text("text.local-data-directory")).on_click(move |_, _, cx| {
+                        let _ = w2.update(cx, |this, cx| {
+                            cx.open_with_system(&this.root);
+                        });
+                    }),
+                )
+                .separator()
+                .item(PopupMenuItem::new(crate::i18n::text("text.advanced-operations")).on_click(move |_, _, cx| {
+                    let _ = w3.update(cx, |this, cx| {
+                        this.desktop.menu_open = !this.desktop.menu_open;
+                        cx.notify();
+                    });
+                }))
+                .item(
+                    PopupMenuItem::new(crate::i18n::text("text.full-text-index-and-diagnostics")).on_click(move |_, _, cx| {
+                        let _ = w4.update(cx, |this, cx| {
+                            this.desktop.service_tab = ServiceTab::Recovery;
+                            this.services.open = true;
+                            this.desktop.show_diagnostics = true;
+                            cx.notify();
+                        });
+                    }),
+                )
+                .item(
+                    PopupMenuItem::new(crate::i18n::text("text.batch-editing-and-classification")).on_click(move |_, _, cx| {
+                        let _ = w5.update(cx, |this, cx| {
+                            this.desktop.filter_open = true;
+                            this.batch_panel_open = true;
+                            cx.notify();
+                        });
+                    }),
+                )
+                .item(PopupMenuItem::new(crate::i18n::text("text.trash")).on_click(move |_, _, cx| {
+                    let _ = w6.update(cx, |this, cx| {
+                        if let Err(e) = this.open_trash(cx) {
+                            this.report(Err(e), "");
+                        }
+                        cx.notify();
+                    });
+                }))
+            });
+        let bar = div()
+            .h(px(ds::TOOLBAR_HEIGHT)).flex_shrink_0().bg(rgb(0xF7F7F7))
+            .border_b_1().border_color(rgb(ds::LINE)).flex().items_center().gap_1()
+            .children((!reading).then(|| div().w(px(ds::LEFT_WIDTH)).flex_shrink_0().flex().items_center().justify_between().px_2().border_r_1().border_color(rgb(ds::LINE))
+                .child(ds::action("desktop-collection-add-bar","folder-add",crate::i18n::action("desktop-collection-add-bar"),false).on_click(cx.listener(|this,_,_,cx|{this.organization.management=true;cx.notify();})))
+                .child(ds::action("desktop-collection-search-bar","search",crate::i18n::action("desktop-collection-search-bar"),false).on_click(cx.listener(|this,_,_,cx|{this.desktop.filter_open=true;this.search_advanced_open=true;cx.notify();})))))
+            .child(new_menu)
+            .child(import_menu)
+            .child(export_menu)
+            .child(ds::action("desktop-attach-bar","attachment",crate::i18n::action("desktop-attach-bar"),false).on_click(cx.listener(|this,_,_,cx|{if let Some(paths)=FileDialog::new().pick_files(){if let Err(e)=this.add_attachments(paths,cx){this.report(Err(e),"");}cx.notify();}})))
+            .child(ds::action("desktop-note-bar","note",crate::i18n::action("desktop-note-bar"),false).on_click(cx.listener(|this,_,window,cx|{if let Err(e)=this.open_rich_note(None,window,cx){this.report(Err(e),"");}cx.notify();})))
+            .child(ds::action("desktop-agent","quote",crate::i18n::action("agent.floating"),false).on_click(cx.listener(|this,_,window,cx|{if let Err(e)=crate::agent_ui::open_floating_agent_window_with_control(String::new(),this.root.clone(),window,this.native_research_host(),this.research_context(),cx){this.report(Err(e),"");}cx.notify();})))
+            .child(div().flex_1())
+            .children((!self.desktop.filter_open).then(|| {
+                div()
+                    .w(px(252.))
+                    .flex_shrink_0()
+                    .child(Input::new(&self.filter_input))
+            }))
+            .child(
+                ds::action("desktop-search", "search", crate::i18n::action("desktop-search"), false).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        if !this.note_citation_picker {
+                            if !this.guard_switch(cx) {
+                                return;
+                            }
+                            this.close_active_view();
+                        }
+                        this.services.open = false;
+                        this.desktop.details = false;
+                        if let Err(e) = this.run_search(cx) {
+                            this.report(Err(e), "");
+                        }
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                ds::action("desktop-filter", "filter", crate::i18n::action("desktop-filter"), false).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.desktop.filter_open = !this.desktop.filter_open;
+                        this.search_advanced_open = this.desktop.filter_open;
+                        cx.notify();
+                    },
+                )),
+            )
+            .children(self.desktop.inspector_visible.then(||div().w(px(ds::INSPECTOR_WIDTH+36.-108.)).flex_shrink_0().h_full().border_l_1().border_color(rgb(ds::LINE))))
+            .children(reading.then(|| {
+                ds::action("desktop-reader-sidebar", "layout", crate::i18n::action("desktop-reader-sidebar"), false).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.desktop.reader_sidebar = !this.desktop.reader_sidebar;
+                        cx.notify();
+                    }),
+                )
+            }))
+            .child(
+                ds::action("desktop-inspector", "info", crate::i18n::action("desktop-inspector"), false).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.desktop.inspector_visible = !this.desktop.inspector_visible;
+                        cx.notify();
+                    }),
+                ),
+            )
+            .children(
+                self.index_status
+                    .as_ref()
+                    .filter(|s| !s.complete || !s.source_coverage_complete)
+                    .map(|_| {
+                        ds::action("desktop-index-warning", "warning", crate::i18n::action("desktop-index-warning"), false)
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.services.open = true;
+                                this.desktop.service_tab = ServiceTab::Recovery;
+                                this.desktop.show_diagnostics = true;
+                                cx.notify();
+                            }))
+                    }),
+            )
+            .child(menu);
+        div().flex().flex_col().flex_shrink_0()
+            .child(div().h(px(36.)).bg(rgb(0xF0F0F0)).border_b_1().border_color(rgb(ds::LINE)).flex().items_center().px_2().gap_1()
+                .child(ds::action("desktop-library","library",crate::i18n::action("desktop-library"),true).w(px(200.)).justify_start().bg(rgb(if reading{ds::SIDEBAR}else{ds::SURFACE})).border_1().border_color(rgb(ds::LINE)).on_click(cx.listener(|this,_,_,cx|{let r=this.desktop_show_library(cx);if let Err(e)=r{this.report(Err(e),"");}cx.notify();})))
+                .children(self.render_reader_tabs(cx))
+                .child(div().flex_1())
+                .child(ds::action("desktop-services","sync",crate::i18n::action("desktop-services"),false).on_click(cx.listener(|this,_,_,cx|{this.trash.close();this.services.open=true;this.desktop.service_tab=ServiceTab::Sync;cx.notify();}))))
+            .children((!reading&&!self.services.open).then_some(bar))
+    }
+
+    pub fn desktop_new_panel(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .bg(rgb(ds::SURFACE))
+            .border_b_1()
+            .border_color(rgb(ds::LINE))
+            .p_2()
+            .flex()
+            .items_center()
+            .gap_2()
+            .child(ds::icon("document", ds::ACCENT, 20.))
+            .child(div().text_sm().child(crate::i18n::text("ui.desktop-ui.new-literature-item")))
+            .child(div().flex_1().child(Input::new(&self.title_input)))
+            .child(
+                ds::action("desktop-create", "check", crate::i18n::action("desktop-create"), true).on_click(cx.listener(
+                    |this, _, window, cx| {
+                        if !this.guard_switch(cx) {
+                            return;
+                        }
+                        let title = this.title_input.read(cx).value().to_string();
+                        let r = this.create_item(&title);
+                        if r.is_ok() {
+                            this.title_input
+                                .update(cx, |s, cx| s.set_value("", window, cx));
+                            this.desktop.new_open = false;
+                            this.desktop.details = false;
+                        }
+                        this.report(r, crate::i18n::text("status.literature-item-created"));
+                        cx.notify();
+                    },
+                )),
+            )
+            .child(
+                ds::action("desktop-new-close", "close", crate::i18n::action("desktop-new-close"), false).on_click(cx.listener(
+                    |this, _, _, cx| {
+                        this.desktop.new_open = false;
+                        cx.notify();
+                    },
+                )),
+            )
+    }
+
+    pub fn desktop_filter_panel(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .bg(rgb(ds::SURFACE))
+            .border_b_1()
+            .border_color(rgb(ds::LINE))
+            .p_3()
+            .flex()
+            .gap_4()
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(ds::section_label(crate::i18n::text("text.search-and-filters")))
+                    .child(self.search_controls(cx)),
+            )
+            .child(
+                div()
+                    .w(px(285.))
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(ds::section_label(crate::i18n::text("text.batch-operations")))
+                    .child(
+                        div()
+                            .flex()
+                            .gap_1()
+                            .child(
+                                ds::action("desktop-batch-loaded", "check", crate::i18n::action("desktop-batch-loaded"), true)
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        let ids = if let Some(h) = &this.search_hits {
+                                            h.iter().map(|x| x.item_id.clone()).collect::<Vec<_>>()
+                                        } else {
+                                            this.rows.iter().map(|(id, _)| id.clone()).collect()
+                                        };
+                                        this.batch_selected.extend(ids);
+                                        this.batch_preview = None;
+                                        cx.notify();
+                                    })),
+                            )
+                            .child(
+                                ds::action("desktop-batch-clear", "close", crate::i18n::action("desktop-batch-clear"), true).on_click(
+                                    cx.listener(|this, _, _, cx| {
+                                        this.batch_selected.clear();
+                                        this.batch_preview = None;
+                                        cx.notify();
+                                    }),
+                                ),
+                            ),
+                    )
+                    .child(self.batch_controls(cx))
+                    .child(self.organization_panel(cx)),
+            )
+            .child(
+                ds::action("desktop-close-filter", "close", crate::i18n::action("desktop-close-filter"), false).on_click(
+                    cx.listener(|this, _, _, cx| {
+                        this.desktop.filter_open = false;
+                        cx.notify();
+                    }),
+                ),
+            )
+    }
+
+    pub fn render_desktop_navigation(&self, cx: &mut Context<Self>) -> Div {
+        div()
+            .w(px(ds::LEFT_WIDTH))
+            .flex_shrink_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(ds::SIDEBAR))
+            .border_r_1()
+            .border_color(rgb(ds::LINE))
+            .px_1().py_1().gap_1()
+            .child(
+                ds::action(
+                    "desktop-all",
+                    "library",
+                    crate::i18n::action("desktop-all"),
+                    true,
+                )
+                .justify_start()
+                .bg(rgb(
+                    if self.stable_org.active_collection.is_none()
+                        && self.search_hits.is_none()
+                        && !self.trash.open && !self.services.open
+                    {
+                        ds::SELECTED
+                    } else {
+                        ds::SIDEBAR
+                    },
+                ))
+                .on_click(cx.listener(|this, _, window, cx| {
+                    let r = this.desktop_reset_search(window, cx);
+                    if let Err(e) = r {
+                        this.report(Err(e), "");
+                    }
+                    cx.notify();
+                })),
+            )
+            .child(ds::divider())
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .id("desktop-collection-scroll")
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(self.stable_collection_tree(cx))
+                    .child(self.render_saved_search_sidebar(cx))
+                    .child(ds::action("desktop-trash","trash",crate::i18n::action("desktop-trash"),true).justify_start().on_click(cx.listener(|this,_,_,cx|{let r=if this.trash.open{this.trash.close();Ok(())}else{this.open_trash(cx)};if let Err(e)=r{this.report(Err(e),"");}cx.notify();}))),
+            )
+            .child(ds::divider())
+            .child(div().h(px(168.)).flex_shrink_0().flex().flex_col().gap_1()
+                .child(div().id("desktop-tag-scroll").overflow_y_scroll().flex_1().min_h_0().flex().flex_wrap().gap_1()
+                    .children(self.facets_tags.is_empty().then(||div().w_full().py_3().text_center().text_sm().text_color(rgb(ds::MUTED)).child(crate::i18n::text("ui.desktop-ui.no-tags"))))
+                    .children(self.facets_tags.iter().take(200).enumerate().map(|(i,t)|{
+                        let tag=t.value.clone();
+                        div().id(("desktop-tag",i)).text_xs().px_1().py_1().cursor_pointer().rounded_sm().hover(|s|s.bg(rgb(ds::HOVER))).child(display_untrusted(&t.value,80))
+                            .on_click(cx.listener(move|this,_,window,cx|{this.query_tags.update(cx,|s,cx|s.set_value(tag.clone(),window,cx));this.search_advanced_open=true;if let Err(e)=this.run_search(cx){this.report(Err(e),"");}cx.notify();}))
+                    })))
+                .child(div().flex().items_center().gap_1().child(div().flex_1().min_w_0().child(Input::new(&self.query_tags)))
+                    .child(ds::action("desktop-tag-search","filter",crate::i18n::action("desktop-tag-search"),false).on_click(cx.listener(|this,_,_,cx|{this.search_advanced_open=true;if let Err(e)=this.run_search(cx){this.report(Err(e),"");}cx.notify();})))))
+    }
+
+    fn desktop_row_order(&self) -> Vec<usize> {
+        let n = self.search_hits.as_ref().map_or(self.rows.len(), Vec::len);
+        let mut idx = (0..n).collect::<Vec<_>>();
+        // Whole-library/active collection pages are already globally ordered
+        // by the authoritative generation-bound desktop projection.
+        if self.search_hits.is_none() { return idx; }
+        let label = |i: usize| {
+            let (id, title, rev) = if let Some(h) = &self.search_hits {
+                let r = &h[i];
+                (&r.item_id, &r.title, r.revision)
+            } else {
+                let (id, t) = &self.rows[i];
+                (id, t, self.desktop.revisions.get(id).copied().unwrap_or(0))
+            };
+            let c = self.desktop.cell(id, rev);
+            match self.desktop.sort {
+                SortColumn::Title => title.to_lowercase(),
+                SortColumn::Creator => c.map(|c| c.creator.to_lowercase()).unwrap_or_default(),
+                SortColumn::Year => c.map(|c| c.year.clone()).unwrap_or_default(),
+                SortColumn::Publication => {
+                    c.map(|c| c.publication.to_lowercase()).unwrap_or_default()
+                }
+                SortColumn::ItemType => c.map(|c| c.kind.to_lowercase()).unwrap_or_default(),
+                SortColumn::Attachments => format!("{:020}", c.map_or(0, |c| c.attachment_count)),
+            }
+        };
+        idx.sort_by_cached_key(|i| label(*i));
+        if self.desktop.desc {
+            idx.reverse()
+        };
+        idx
+    }
+
+    fn desktop_sort_header(
+        &self,
+        c: SortColumn,
+        label: &str,
+        width: Option<f32>,
+        cx: &mut Context<Self>,
+    ) -> Stateful<Div> {
+        let sortable = c != SortColumn::Publication || self.search_hits.is_some();
+        let active = self.desktop.sort == c && sortable;
+        let full_label = crate::i18n::metadata_label(label);
+        let mut el = div()
+            .id(("desktop-sort", c as usize))
+            .h(px(31.))
+            .px_2()
+            .flex()
+            .items_center()
+            .gap_1()
+            .when(sortable, |el| el.cursor_pointer().hover(|s| s.bg(rgb(ds::HOVER))))
+            .text_xs()
+            .text_color(rgb(ds::MUTED))
+            .font_weight(gpui::FontWeight::SEMIBOLD)
+            .children((c != SortColumn::Attachments).then(|| full_label))
+            .children((c == SortColumn::Attachments).then(|| ds::icon("attachment",ds::MUTED,15.)))
+            .tooltip(move |window,cx| gpui_component::tooltip::Tooltip::new(full_label).build(window,cx))
+            .children(active.then(|| {
+                ds::icon(
+                    if self.desktop.desc {
+                        "chevron-down"
+                    } else {
+                        "sort"
+                    },
+                    ds::ACCENT,
+                    12.,
+                )
+            }))
+            .on_click(cx.listener(move |this, _, _, cx| {
+                if this.search_hits.is_none() && c == SortColumn::Publication { return; }
+                let old = (this.desktop.sort, this.desktop.desc);
+                if this.desktop.sort == c {
+                    this.desktop.desc = !this.desktop.desc;
+                } else {
+                    this.desktop.sort = c;
+                    this.desktop.desc = false;
+                }
+                if this.search_hits.is_none() {
+                    if let Err(e) = this.refresh_rows() {
+                        this.desktop.sort = old.0;
+                        this.desktop.desc = old.1;
+                        this.report(Err(e), "");
+                    }
+                }
+                cx.notify();
+            }));
+        el = if let Some(w) = width {
+            el.w(px(w)).flex_shrink_0()
+        } else {
+            el.flex_1().min_w_0()
+        };
+        el
+    }
+
+    pub fn render_desktop_table(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
+        let order = self.desktop_row_order();
+        let n = order.len();
+        let set_name = self
+            .stable_org
+            .state
+            .as_ref()
+            .and_then(|o| {
+                self.stable_org
+                    .active_collection
+                    .as_ref()
+                    .and_then(|id| o.collections.iter().find(|c| &c.id == id))
+            })
+            .map(|c| c.name.clone())
+            .unwrap_or_else(|| {
+                if self.search_hits.is_some() {
+                    "检索结果".into()
+                } else {
+                    "全部文献".into()
+                }
+            });
+        let mut view = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .bg(rgb(ds::SURFACE))
+            .children((self.desktop.pending || !self.batch_selected.is_empty() || self.search_hits.is_some()).then(||div().h(px(26.)).px_2().flex().items_center().gap_2().text_xs()
+                .child(set_name)
+                .children(self.desktop.pending.then(||muted(crate::i18n::text("ui.desktop-ui.loading"))))
+                .children((self.search_hits.is_some() && (self.desktop.sort!=SortColumn::Title || self.desktop.desc)).then(||muted(crate::i18n::text("ui.desktop-ui.current-result-order"))))
+                .children((!self.batch_selected.is_empty()).then(||muted(crate::i18n::format_text("dynamic.library.selected",&[("count",format!("{}",self.batch_selected.len()))]))))))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .h(px(30.))
+                    .flex_shrink_0()
+                    .bg(rgb(ds::APP_BG))
+                    .border_t_1()
+                    .border_b_1()
+                    .border_color(rgb(ds::LINE))
+                    .children(self.batch_panel_open.then(||div().w(px(32.)).flex_shrink_0()))
+                    .child(self.desktop_sort_header(SortColumn::Title, "标题", None, cx))
+                    .child(self.desktop_sort_header(SortColumn::Creator, "作者", Some(170.), cx))
+                    .children(self.desktop.extra_columns.then(||self.desktop_sort_header(SortColumn::Year, "年份", Some(62.), cx)))
+                    .children(self.desktop.extra_columns.then(||self.desktop_sort_header(SortColumn::Publication,"来源",Some(138.),cx)))
+                    .children(self.desktop.extra_columns.then(||self.desktop_sort_header(SortColumn::ItemType,"类型",Some(85.),cx)))
+                    .child(self.desktop_sort_header(
+                        SortColumn::Attachments,
+                        "附件",
+                        Some(50.),
+                        cx,
+                    )),
+            );
+        if n == 0 {
+            view = view.child(
+                div()
+                    .flex_1()
+                    .flex()
+                    .flex_col()
+                    .justify_center()
+                    .items_center()
+                    .gap_2()
+                    .child(ds::icon("library", ds::MUTED, 46.))
+                    .child(heading(if self.search_pending {
+                        "检索中"
+                    } else {
+                        "没有文献"
+                    }))
+                    ,
+            );
+        } else {
+            view = view.child(
+                uniform_list(
+                    "desktop-literature-table",
+                    n,
+                    cx.processor(
+                        move |this: &mut Workbench, range: std::ops::Range<usize>, _, cx| {
+                            range
+                                .filter_map(|pos| {
+                                    let ix = *order.get(pos)?;
+                                    let (id, title, rev, hit) = if let Some(hits) =
+                                        &this.search_hits
+                                    {
+                                        let h = hits.get(ix)?;
+                                        (
+                                            h.item_id.clone(),
+                                            h.title.clone(),
+                                            h.revision,
+                                            Some(h.clone()),
+                                        )
+                                    } else {
+                                        let (id, t) = this.rows.get(ix)?;
+                                        (
+                                            id.clone(),
+                                            t.clone(),
+                                            this.desktop.revisions.get(id).copied().unwrap_or(0),
+                                            None,
+                                        )
+                                    };
+                                    let data = this.desktop.cell(&id, rev).cloned().or_else(|| {
+                                        this.item
+                                            .as_ref()
+                                            .filter(|m| m.id == id && m.revision == rev)
+                                            .map(CellData::from)
+                                    });
+                                    let active = this.selected.as_ref() == Some(&id);
+                                    let checked = this.batch_selected.contains(&id);
+                                    let check_id = id.clone();
+                                    let select_id = id.clone();
+                                    let context_id = id.clone();
+                                    let creator = data
+                                        .as_ref()
+                                        .map(|c| cell_text(&c.creator))
+                                        .unwrap_or_else(|| "…".into());
+                                    let year = data
+                                        .as_ref()
+                                        .map(|c| cell_text(&c.year))
+                                        .unwrap_or_else(|| "…".into());
+                                    let publication = data
+                                        .as_ref()
+                                        .map(|c| cell_text(&c.publication))
+                                        .unwrap_or_else(|| "…".into());
+                                    let count = data
+                                        .as_ref()
+                                        .map(|c| c.attachment_count.to_string())
+                                        .unwrap_or_else(|| "…".into());
+                                    let details = hit.as_ref().map(|h| {
+                                        format!(
+                                            "{} · {}",
+                                            format!("{:?}", h.kind),
+                                            display_untrusted(&h.snippet, 90)
+                                        )
+                                    });
+                                    // A literature unit can contain PDF, HTML, video,
+                                    // notes and annotations; not a single file/type icon.
+                                    let icon = "lit-unit";
+                                    let title_cell = div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .flex()
+                                        .items_center()
+                                        .gap_2()
+                                        .px_2()
+                                        .overflow_hidden()
+                                        .child(ds::icon(
+                                            icon,
+                                            if active { 0xFFFFFF } else { ds::ACCENT },
+                                            16.,
+                                        ))
+                                        .child(
+                                            div()
+                                                .flex_1()
+                                                .min_w_0()
+                                                .overflow_hidden()
+                                                .child(
+                                                    div()
+                                                        .text_sm()
+                                                        .text_color(rgb(if active {0xFFFFFF}else{ds::INK}))
+                                                        .truncate()
+                                                        .child(display_untrusted(&title, 500)),
+                                                )
+                                                .children(details.map(|x| {
+                                                    div()
+                                                        .text_xs()
+                                                        .text_color(rgb(ds::MUTED))
+                                                        .whitespace_nowrap()
+                                                        .overflow_hidden()
+                                                        .child(x)
+                                                })),
+                                        );
+                                    let col = |value: String, w: f32| {
+                                        div()
+                                            .w(px(w))
+                                            .flex_shrink_0()
+                                            .px_2()
+                                            .text_sm()
+                                            .text_color(rgb(if active {0xFFFFFF}else{ds::INK}))
+                                            .truncate()
+                                            .child(value)
+                                    };
+                                    Some(
+                                        div()
+                                            .id(("desktop-row", ix))
+                                            .w_full()
+                                            .tab_index(0)
+                                            .h(px(ds::ROW_HEIGHT))
+                                            .flex()
+                                            .items_center()
+                                            .rounded_sm().cursor_pointer()
+                                            .bg(rgb(if active {
+                                                ds::ACCENT
+                                            } else if pos % 2 == 0 {
+                                                ds::SURFACE
+                                            } else {
+                                                0xF1F1F1
+                                            }))
+                                            .hover(|s| s.bg(rgb(if active {ds::ACCENT}else{ds::ACCENT_HOVER})))
+                                            .focus(|s| {
+                                                s.bg(rgb(if active {ds::ACCENT}else{ds::SELECTED}))
+                                                    .border_color(rgb(ds::ACCENT))
+                                            })
+                                            .children(this.batch_panel_open.then(||
+                                                div()
+                                                    .w(px(32.))
+                                                    .flex_shrink_0()
+                                                    .flex()
+                                                    .justify_center()
+                                                    .child(
+                                                        div()
+                                                            .id(("desktop-batch", ix))
+                                                            .w(px(15.))
+                                                            .h(px(15.))
+                                                            .rounded_sm()
+                                                            .border_1()
+                                                            .border_color(rgb(if checked {
+                                                                ds::ACCENT
+                                                            } else {
+                                                                0xB8C1C7
+                                                            }))
+                                                            .bg(rgb(if checked {
+                                                                ds::ACCENT
+                                                            } else {
+                                                                ds::SURFACE
+                                                            }))
+                                                            .flex()
+                                                            .items_center()
+                                                            .justify_center()
+                                                            .children(checked.then(|| {
+                                                                ds::icon("check", 0xffffff, 13.)
+                                                            }))
+                                                            .on_click(cx.listener(
+                                                                move |this, _, _, cx| {
+                                                                    if !this
+                                                                        .batch_selected
+                                                                        .insert(check_id.clone())
+                                                                    {
+                                                                        this.batch_selected
+                                                                            .remove(&check_id);
+                                                                    }
+                                                                    this.batch_preview = None;
+                                                                    cx.stop_propagation();
+                                                                    cx.notify();
+                                                                },
+                                                            )),
+                                                    ),
+                                            ))
+                                            .child(title_cell)
+                                            .child(col(creator, 170.))
+                                            .children(this.desktop.extra_columns.then(||col(year,62.)))
+                                            .children(this.desktop.extra_columns.then(||col(publication,138.)))
+                                            .children(this.desktop.extra_columns.then(||col(data.as_ref().map(|c| localized_item_type(&c.kind)).unwrap_or_else(|| "…".into()),85.)))
+                                            .child(
+                                                div()
+                                                    .w(px(50.))
+                                                    .flex_shrink_0()
+                                                    .px_2()
+                                                    .flex()
+                                                    .items_center()
+                                                    .gap_1()
+                                                    .text_xs()
+                                                    .text_color(rgb(ds::MUTED))
+                                                    .text_color(rgb(if active {0xffffff}else{ds::MUTED}))
+                                                    .children((count!="0").then(||ds::icon("attachment",if active{0xffffff}else{ds::MUTED},14.))),
+                                            )
+                                            .on_click(cx.listener(
+                                                move |this, event: &gpui::ClickEvent, _, cx| {
+                                                    if this.selected.as_ref() != Some(&select_id)
+                                                        || this.trash.open
+                                                    {
+                                                        if !this.guard_switch(cx) {
+                                                            return;
+                                                        }
+                                                        if let Err(e) =
+                                                            this.select(select_id.clone())
+                                                        {
+                                                            this.report(Err(e), "");
+                                                            cx.notify();
+                                                            return;
+                                                        }
+                                                    }
+                                                    this.desktop.inspector_visible = true;
+                                                    if let Some(h) = hit.as_ref() {
+                                                        this.navigate_hit(h, cx);
+                                                    } else if event.click_count() >= 2 {
+                                                        if let Some(a) = this
+                                                            .item
+                                                            .as_ref()
+                                                            .and_then(|m| m.attachments.first())
+                                                            .cloned()
+                                                        {
+                                                            if let Err(e) =
+                                                                this.desktop_open_attachment(a, cx)
+                                                            {
+                                                                this.report(Err(e), "");
+                                                            }
+                                                        } else {
+                                                            this.desktop.details = true;
+                                                        }
+                                                    }
+                                                    cx.notify();
+                                                },
+                                            ))
+                                            .context_menu({
+                                                let weak=cx.weak_entity();
+                                                move|menu,_,_|{
+                                                    let w=weak.clone();let id=context_id.clone();
+                                                    let w2=weak.clone();let id2=context_id.clone();
+                                                    let w3=weak.clone();let id3=context_id.clone();
+                                                    menu.item(PopupMenuItem::new(crate::i18n::text("text.open-attachment")).on_click(move|_,_,cx|{let _=w.update(cx,|this,cx|{
+                                                        if this.selected.as_ref()!=Some(&id){if !this.guard_switch(cx){return}if let Err(e)=this.select(id.clone()){this.report(Err(e),"");return}}
+                                                        if let Some(a)=this.item.as_ref().and_then(|m|m.attachments.first()).cloned(){if let Err(e)=this.desktop_open_attachment(a,cx){this.report(Err(e),"");}}else{this.desktop.details=true;}cx.notify();
+                                                    });}))
+                                                    .item(PopupMenuItem::new(crate::i18n::text("text.edit-and-history")).on_click(move|_,_,cx|{let _=w2.update(cx,|this,cx|{
+                                                        if this.selected.as_ref()!=Some(&id2){if !this.guard_switch(cx){return}if let Err(e)=this.select(id2.clone()){this.report(Err(e),"");return}}
+                                                        this.desktop.details=true;this.desktop.inspector_visible=true;cx.notify();
+                                                    });}))
+                                                    .item(PopupMenuItem::new(crate::i18n::text("text.toggle-batch-selection")).on_click(move|_,_,cx|{let _=w3.update(cx,|this,cx|{if !this.batch_selected.insert(id3.clone()){this.batch_selected.remove(&id3);}this.batch_preview=None;cx.notify();});}))
+                                                }
+                                            }),
+                                    )
+                                })
+                                .collect::<Vec<_>>()
+                        },
+                    ),
+                )
+                .w_full()
+                .flex_1()
+                .min_h_0(),
+            );
+        }
+        view.children(
+            (self.search_hits.is_none() && self.rows_next.is_some()).then(|| {
+                div().flex().justify_center().p_2().child(
+                    ds::action(
+                        "desktop-load-more",
+                        "chevron-down",
+                        crate::i18n::action("desktop-load-more"),
+                        true,
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        if let Err(e) = this.load_more_rows() {
+                            this.report(Err(e), "");
+                        }
+                        cx.notify();
+                    })),
+                )
+            }),
+        )
+        .into_any_element()
+    }
+
+    pub fn desktop_inspector_tabs(&self, _cx: &mut Context<Self>) -> Div {
+        div().h(px(1.)).bg(rgb(ds::LINE))
+    }
+    pub fn desktop_inspector_rail(&self,cx:&mut Context<Self>)->Div {
+        div().w(px(36.)).flex_shrink_0().h_full().bg(rgb(ds::SIDEBAR)).border_l_1().border_color(rgb(ds::LINE)).flex().flex_col().items_center().gap_1().py_1()
+            .child(ds::action("inspector-visibility","layout",crate::i18n::action("inspector-visibility"),false).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.right_open=!r.right_open;r.fit_pending=r.auto_fit;}else{this.desktop.inspector_visible=!this.desktop.inspector_visible;}cx.notify();})))
+            .children([
+                (Inspector::Info,"info",crate::i18n::text("text-information"),0x327BD0),
+                (Inspector::Abstract,"document",crate::i18n::text("text.abstract"),0x6AA3D7),
+                (Inspector::Attachments,"attachment",crate::i18n::text("text.attachments"),0x58A775),
+                (Inspector::Notes,"note",crate::i18n::text("text-notes"),0xE5A23B),
+                (Inspector::Annotations,"highlight",crate::i18n::text("text-annotations"),0xC79B43),
+                (Inspector::Tags,"bookmark",crate::i18n::text("text.tags"),0xDC825A),
+                (Inspector::Related,"link",crate::i18n::text("text-related"),0xC89277),
+            ].into_iter().enumerate().map(|(i,(tab,icon,label,color))|{
+                div().id(("desktop-inspector-rail",i)).tab_index(0).size(px(30.)).flex().items_center().justify_center().cursor_pointer().rounded_sm()
+                    .bg(rgb(if self.desktop.inspector==tab && self.reader.as_ref().map_or(self.desktop.inspector_visible,|r|r.right_open){ds::SELECTED}else{ds::SIDEBAR}))
+                    .hover(|s|s.bg(rgb(ds::HOVER)))
+                    .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(label).build(window,cx))
+                    .child(ds::icon(icon,color,18.))
+                    .on_click(cx.listener(move|this,_,_,cx|{this.desktop.inspector=tab;if let Some(r)=this.reader.as_mut(){r.right_open=true;}else{this.desktop.inspector_visible=true;}cx.notify();}))
+            }))
+    }
+
+    fn desktop_open_attachment(
+        &mut self,
+        a: litshop_core::Attachment,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        if a.media_type == "application/pdf" {
+            self.desktop.inspector = Inspector::Annotations;
+            self.open_pdf(a.id, None, 1, cx)
+        } else if a.media_type == "application/epub+zip"
+            || a.file_name.to_lowercase().ends_with(".epub")
+        {
+            self.open_publication(a.id, a.file_name, true, cx)
+        } else if a.media_type == "text/html"
+            || a.file_name.to_lowercase().ends_with(".html")
+            || a.file_name.to_lowercase().ends_with(".htm")
+        {
+            self.open_publication(a.id, a.file_name, false, cx)
+        } else if a.media_type.starts_with("audio/") || a.media_type.starts_with("video/") {
+            self.open_media(a.id, a.file_name, cx)
+        } else {
+            self.open_attachment(a.id, cx)
+        }
+    }
+
+    pub fn render_desktop_inspector(&self, cx: &mut Context<Self>) -> Div {
+        let mut out=div().w(px(ds::INSPECTOR_WIDTH)).flex_shrink_0().h_full().flex().flex_col().bg(rgb(ds::SIDEBAR)).border_l_1().border_color(rgb(ds::LINE));
+        let Some(m)=&self.item else {
+            return out.child(div().flex_1().flex().items_center().justify_center().text_sm().child(format!("{} {}",self.rows_total,crate::i18n::text(if self.rows_total==1{"footer.item"}else{"footer.items"}))));
+        };
+        out=out.child(div().px_3().py_2().border_b_1().border_color(rgb(ds::LINE)).text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(display_untrusted(&m.title,220)));
+        let mut body = div()
+            .id("desktop-inspector-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_1().px_2().py_1();
+        if self.desktop.inspector == Inspector::Annotations {
+            body = body
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(heading(crate::i18n::format_text("dynamic.library.annotations",&[("count",format!("{}",m.annotations.len()))])))
+                        .child(
+                            ds::action("desktop-annotation-details", "more", crate::i18n::action("desktop-annotation-details"), false)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    this.desktop.details = true;
+                                    this.close_active_view();
+                                    cx.notify();
+                                })),
+                        ),
+                )
+                .children(m.annotations.iter().map(|a| {
+                    let target = litshop_core::NoteLinkTarget {
+                        unit_id: m.id.clone(),
+                        attachment_id: None,
+                        attachment_version: None,
+                        annotation_id: Some(a.id.clone()),
+                        block_id: None,
+                    };
+                    div()
+                        .p_2()
+                        .rounded_md()
+                        .bg(rgb(ds::APP_BG))
+                        .flex()
+                        .flex_col()
+                        .gap_1()
+                        .child(small_badge(
+                            "highlight",
+                            a.page
+                                .map(|p| crate::i18n::format_text("dynamic.reader.page",&[("page",format!("{}",p + 1))]))
+                                .unwrap_or_else(|| "未定位".into()),
+                        ))
+                        .child(div().text_sm().child(display_untrusted(&a.text, 600)))
+                        .child(muted(display_untrusted(&a.comment, 300)))
+                        .child(
+                            div()
+                                .flex()
+                                .gap_1()
+                                .child(self.annotation_record_buttons(m, a, cx))
+                                .child(
+                                    ds::action(
+                                        SharedString::from(format!(
+                                            "desktop-backlink-ann-{}",
+                                            a.id
+                                        )),
+                                        "backlink",
+                                        crate::i18n::action("desktop-backlink-ann"),
+                                        false,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            let r = this.open_note_backlinks(target.clone(), cx);
+                                            this.report(r, crate::i18n::text("status.verifying"));
+                                            cx.notify();
+                                        },
+                                    )),
+                                ),
+                        )
+                }));
+        } else if self.desktop.inspector==Inspector::Attachments {
+            body=body
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .child(ds::section_label(crate::i18n::text("text.attachments")))
+                        .child(
+                            ds::action("desktop-add-attachment", "add", crate::i18n::action("desktop-add-attachment"), false)
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if let Some(paths) =
+                                        FileDialog::new().set_title(crate::i18n::text("dialog.desktop-ui.add-attachments")).pick_files()
+                                    {
+                                        if let Err(e) = this.add_attachments(paths, cx) {
+                                            this.report(Err(e), "");
+                                        }
+                                        cx.notify();
+                                    }
+                                })),
+                        ),
+                )
+                .children(m.attachments.iter().map(|a| {
+                    let attachment = a.clone();
+                    div()
+                        .id(SharedString::from(format!("desktop-attach-{}", a.id)))
+                        .p_2()
+                        .rounded_md()
+                        .bg(rgb(ds::SURFACE))
+                        .flex()
+                        .items_center()
+                        .gap_2()
+                        .cursor_pointer()
+                        .hover(|s| s.bg(rgb(ds::ACCENT_HOVER)))
+                        .child(ds::icon(
+                            if a.media_type == "application/pdf" {
+                                "pdf"
+                            } else {
+                                "attachment"
+                            },
+                            ds::ACCENT,
+                            19.,
+                        ))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .overflow_hidden()
+                                .text_sm()
+                                .child(display_untrusted(&a.file_name, 180))
+                                .child(
+                                    div()
+                                        .text_xs()
+                                        .text_color(rgb(ds::MUTED))
+                                        .child(format!("{:.1} KiB", a.size as f64 / 1024.)),
+                                ),
+                        )
+                        .child(ds::icon("chevron-right", ds::MUTED, 14.))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Err(e) = this.desktop_open_attachment(attachment.clone(), cx) {
+                                this.report(Err(e), "");
+                            }
+                            cx.notify();
+                        }))
+                }))
+;
+        } else if self.desktop.inspector==Inspector::Abstract {
+            body=body.child(ds::section_label(crate::i18n::text("text.abstract")))
+                .child(div().px_1().text_sm().child(display_untrusted(m.metadata.abstract_text.as_deref().unwrap_or(""),12000)))
+                .child(ds::action("edit-abstract","info",crate::i18n::action("edit-abstract"),false).on_click(cx.listener(|this,_,_,cx|{this.desktop.details=true;this.close_active_view();cx.notify();})));
+        } else if self.desktop.inspector==Inspector::Tags {
+            body=body.child(ds::section_label(crate::i18n::text("text.tags")))
+                .children(m.metadata.tags.iter().map(|t|div().px_1().py_1().text_sm().child(display_untrusted(t,80))))
+                .child(ds::action("edit-tags","add",crate::i18n::action("edit-tags"),false).on_click(cx.listener(|this,_,_,cx|{this.desktop.details=true;this.close_active_view();cx.notify();})));
+        } else if self.desktop.inspector==Inspector::Related {
+            body=body.child(self.related_card(m,cx));
+        } else if self.metadata_editor_is_open_for(&m.id) {
+            // Inline field editor stays in the information pane; empty fields
+            // become editable only after explicit selection from Add.
+            body = body.child(self.metadata_card(m, cx));
+        } else {
+            let values = litshop_citations::bibliographic_field_values(m);
+            let mut rows: Vec<(&'static str, String)> = Vec::new();
+            if let Some(kind) = m.metadata.item_type.as_deref().filter(|s| !s.trim().is_empty()) {
+                rows.push(("类型", localized_item_type(kind)));
+            }
+            rows.push(("标题", display_untrusted(&m.title, 600)));
+            rows.extend(m.metadata.creators.iter().filter(|a| !a.trim().is_empty()).map(|a| ("作者", display_untrusted(a, 300))));
+            for (label, value) in [
+                ("出版物", m.metadata.publication.as_deref()),
+                ("日期", m.metadata.date.as_deref()),
+                ("DOI", m.metadata.doi.as_deref()),
+                ("网址", m.metadata.url.as_deref()),
+            ] {
+                if let Some(value) = value.filter(|v| !v.trim().is_empty()) {
+                    rows.push((label, display_untrusted(value, 600)));
+                }
+            }
+            rows.extend(crate::workbench_ui::BIB_FIELDS.into_iter().filter_map(|(key, label)| {
+                values.get(&key).filter(|value| !value.trim().is_empty()).map(|value| (label, display_untrusted(value, 600)))
+            }));
+            body = body.child(div().flex().items_center().justify_between()
+                .child(ds::section_label(crate::i18n::text("text.information")))
+                .child(div().flex().items_center().gap_1()
+                    .child(self.metadata_add_dropdown(m, cx))
+                    .child(ds::action("desktop-details", "info", crate::i18n::action("desktop-details"), false).on_click(cx.listener(|this, _, window, cx| {
+                        if let Err(e) = this.open_metadata_editor(window, cx) { this.report(Err(e), ""); }
+                        cx.notify();
+                    })))))
+                .children(rows.into_iter().filter(|(_, value)| !value.trim().is_empty()).map(|(label, value)| field(label, value)))
+                .child(ds::divider())
+                .child(div().flex().gap_1().child(ds::action("desktop-more-record","clock",crate::i18n::action("desktop-more-record"),false).on_click(cx.listener(|this,_,_,cx|{this.desktop.details=true;this.close_active_view();cx.notify();})))
+                    .child(ds::action("desktop-backlinks","backlink",crate::i18n::action("desktop-backlinks"),false).on_click(cx.listener(|this,_,_,cx|{if let Some(unit)=this.selected.clone(){let r=this.open_note_backlinks(litshop_core::NoteLinkTarget{unit_id:unit,attachment_id:None,attachment_version:None,annotation_id:None,block_id:None},cx);this.report(r,"");}cx.notify();}))))
+                .children(self.desktop.show_diagnostics.then(||field("文献 UUID",m.id.clone())));
+        }
+        out = out.child(body);
+        out
+    }
+}

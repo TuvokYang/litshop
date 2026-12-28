@@ -1,0 +1,11 @@
+{
+  "detected":"journalArticle",
+  "items":[{
+    "title":"Fixture article","item_type":"journalArticle",
+    "fields":{"DOI":"10.1234/fixture","url":"https://example.org/paper"},
+    "creators":[{"given":"Jane","family":"Doe","literal":false,"role":"author"}],
+    "tags":[{"name":"fixture","automatic":false}],"notes":["Offline fixture note"],
+    "attachments":[{"title":"PDF proposal","url":"https://example.org/paper.pdf","mime_type":"application/pdf","snapshot":false}],
+    "relations":[]
+  }],"warnings":[]
+}

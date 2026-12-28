@@ -1,0 +1,12 @@
+[package]
+license-file.workspace = true
+name = "litshop-index-native"
+version = "0.1.0"
+edition = "2021"
+description = "Shared native reader-to-Core source indexing adapter"
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+litshop-core = { path = "../litshop-core" }
+litshop-pdf = { path = "../litshop-pdf" }

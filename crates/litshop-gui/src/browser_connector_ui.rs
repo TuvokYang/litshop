@@ -1,0 +1,32 @@
+//! Browser capture preferences. All mutations dispatch to the existing single
+//! native library owner job, never a second writer.
+use super::*;use gpui::ClipboardItem;
+pub(super) struct BrowserConnectorUi{port:Entity<InputState>,service:Option<litshop_capture::OwnerConnector>,token:Option<String>}
+impl BrowserConnectorUi{
+ pub(super) fn new(window:&mut Window,cx:&mut Context<Workbench>)->Self{Self{port:cx.new(|cx|InputState::new(window,cx).default_value("17653")),service:None,token:None}}
+ pub(super) fn stop(&mut self){if let Some(service)=&self.service{service.stop();}self.token=None;}
+}
+impl Workbench{
+ fn start_browser_connector(&mut self,cx:&mut Context<Self>)->Result<()>{
+  self.lib()?;anyhow::ensure!(self.browser_connector.service.is_none(),crate::i18n::text("status.browser-connector-wait-stop"));anyhow::ensure!(self.job.is_none(),crate::i18n::text("status.browser-connector-library-busy"));
+  let port=self.browser_connector.port.read(cx).value().trim().parse::<u16>().ok().filter(|p|*p>=1024).context(crate::i18n::text("status.browser-connector-invalid-port"))?;
+  // Existing OS-backed CSPRNG. Ephemeral token, not a sync encryption key.
+  let token=litshop_sync::generate_key().iter().map(|b|format!("{b:02x}")).collect::<String>();let service=litshop_capture::OwnerConnector::start(self.lib()?.root(),port,&token)?;
+  self.browser_connector.service=Some(service);self.browser_connector.token=Some(token);self.report(Ok(()),crate::i18n::format_text("dynamic.browser-connector-listening",&[("port",port.to_string())]));let executor=cx.background_executor().clone();
+  cx.spawn(async move|weak,cx|loop{executor.timer(Duration::from_millis(100)).await;let keep=weak.update(cx,|this,cx|this.poll_browser_connector(cx));if !matches!(keep,Ok(true)){break}}).detach();Ok(())
+ }
+ pub(super) fn stop_browser_connector(&mut self){if self.browser_connector.service.is_some(){self.browser_connector.stop();self.report(Ok(()),crate::i18n::text("status.browser-connector-stopping"));}}
+ fn poll_browser_connector(&mut self,cx:&mut Context<Self>)->bool{
+  let Some(service)=self.browser_connector.service.as_ref() else{return false};if service.finished(){self.browser_connector.stop();self.browser_connector.service=None;self.report(Ok(()),crate::i18n::text("status.browser-connector-stopped"));cx.notify();return false}
+  if let Some(request)=service.try_capture(){if !service.running(){request.reject("connector stopped before capture");}else if self.job.is_some()||self.library.is_none(){request.reject("native library owner busy; retry same capture operation");}else{let result=self.start_job(crate::i18n::text("status.browser-connector-capturing"),false,move|lib,_|{let _id=request.execute(lib)?;Ok(jobs::Outcome::message(crate::i18n::text("status.browser-connector-captured")))},cx);if let Err(e)=result{self.report(Err(e),"");}}cx.notify();}true
+ }
+ pub(super) fn render_browser_connector(&self,cx:&mut Context<Self>)->Div{
+  let state=&self.browser_connector;let running=state.service.as_ref().is_some_and(|s|s.running());let stopping=state.service.is_some()&&!running;let status=match(state.service.as_ref(),running){(Some(s),true)=>crate::i18n::format_text("dynamic.browser-connector-listening",&[("port",s.port().to_string())]),(Some(_),false)=>crate::i18n::text("status.browser-connector-stopping").to_owned(),_=>crate::i18n::text("status.browser-connector-stopped").to_owned()};
+  crate::services_ui::pref_group(crate::i18n::text("text.browser-connector"))
+  .child(div().flex().items_center().gap_2().child(div().w(px(95.)).text_sm().child(crate::i18n::text("text.browser-connector-port"))).child(div().w(px(112.)).child(Input::new(&state.port).disabled(state.service.is_some())))
+  .children(state.service.is_none().then(||crate::services_ui::pref_button("browser-connector-start",crate::i18n::action("browser-connector-start")).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.start_browser_connector(cx){this.report(Err(e),"");}cx.notify();}))))
+  .children(running.then(||crate::services_ui::pref_button("browser-connector-stop",crate::i18n::action("browser-connector-stop")).on_click(cx.listener(|this,_,_,cx|{this.stop_browser_connector();cx.notify();})))) .child(muted(status)))
+  .children(state.token.as_ref().filter(|_|running).map(|token|div().flex().items_center().gap_2().child(div().w(px(95.)).text_sm().child(crate::i18n::text("text.browser-connector-token"))).child(div().flex_1().min_w_0().flex().flex_col().text_xs().child(token[..32].to_owned()).child(token[32..].to_owned())).child(crate::services_ui::pref_button("browser-connector-copy",crate::i18n::action("browser-connector-copy")).on_click(cx.listener(|this,_,_,cx|{if let Some(token)=this.browser_connector.token.as_ref(){cx.write_to_clipboard(ClipboardItem::new_string(token.clone()));this.report(Ok(()),crate::i18n::text("status.browser-connector-token-copied"));cx.notify();}})))))
+  .children((running&&self.job.is_some()).then(||muted(crate::i18n::text("status.browser-connector-library-busy")))) .children((!stopping).then(||div().id("browser-connector-instructions-tip").flex().items_center().gap_1().child(design_system::icon("info",MUTED,13.)).child(muted(crate::i18n::text("ui.browser-connector-brief"))).tooltip(|window,cx|gpui_component::tooltip::Tooltip::new(crate::i18n::text("ui.browser-connector-instructions")).build(window,cx))))
+ }
+}

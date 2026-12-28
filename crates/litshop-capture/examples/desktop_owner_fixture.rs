@@ -1,0 +1,4 @@
+//! Test harness only: retain the existing native writer while serving the
+//! real desktop owner connector, not an installed GUI or toolbar.
+use anyhow::{Context,Result,ensure};use litshop_capture::OwnerConnector;use litshop_core::Library;use std::{env,path::PathBuf,thread,time::Duration};
+fn main()->Result<()>{let args=env::args_os().skip(1).collect::<Vec<_>>();ensure!(args.len()==4&&args[0]=="--library"&&args[2]=="--port","fixture usage: --library PATH --port PORT");let root=PathBuf::from(&args[1]);let port=args[3].to_str().context("invalid port")?.parse::<u16>()?;let token=env::var("LIT_CONNECTOR_TOKEN").context("fixture token required")?;let mut owner=Library::open(root)?;let connector=OwnerConnector::start(owner.root(),port,&token)?;while connector.running(){if let Some(event)=connector.try_capture(){let _=event.execute(&mut owner);}else{thread::sleep(Duration::from_millis(10));}}connector.stop();Ok(())}

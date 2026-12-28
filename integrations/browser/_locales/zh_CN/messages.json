@@ -1,0 +1,191 @@
+{
+  "extensionName": {
+    "message": "Lit 文献采集"
+  },
+  "extensionDescription": {
+    "message": "将文献、可访问 PDF 全文和离线资料保存到本地文献库。"
+  },
+  "actionTitle": {
+    "message": "保存到 Lit"
+  },
+  "commandDescription": {
+    "message": "打开 Lit 文献采集"
+  },
+  "popupTitle": {
+    "message": "Lit 文献采集"
+  },
+  "subtitle": {
+    "message": "文献保存在本地，无需云账号。"
+  },
+  "portLabel": {
+    "message": "端口"
+  },
+  "tokenLabel": {
+    "message": "令牌"
+  },
+  "tokenPlaceholder": {
+    "message": "至少 32 个随机字符"
+  },
+  "rememberLabel": {
+    "message": "在本设备记住令牌"
+  },
+  "pdfLabel": {
+    "message": "下载可访问 PDF 全文"
+  },
+  "offlineLabel": {
+    "message": "保存离线网页"
+  },
+  "saveButton": {
+    "message": "保存"
+  },
+  "checkButton": {
+    "message": "连接"
+  },
+  "forgetButton": {
+    "message": "忘记"
+  },
+  "recoverButton": {
+    "message": "恢复"
+  },
+  "discardButton": {
+    "message": "丢弃"
+  },
+  "pendingHint": {
+    "message": "上次保存可能已完成，请先检查。"
+  },
+  "saved": {
+    "message": "已保存 $1"
+  },
+  "savedRecovered": {
+    "message": "已恢复上次保存 $1"
+  },
+  "pdfSaved": {
+    "message": "PDF 全文已保存"
+  },
+  "pdfUnavailable": {
+    "message": "PDF 不可访问，已保存文献元数据"
+  },
+  "resourceOmissions": {
+    "message": "$1 个资源不可访问、已省略或隐藏"
+  },
+  "status01": {
+    "message": "连接端口无效"
+  },
+  "status02": {
+    "message": "请输入至少 32 个 URL 安全字符的随机令牌"
+  },
+  "status03": {
+    "message": "连接器响应过大"
+  },
+  "status04": {
+    "message": "连接器响应缺失"
+  },
+  "status05": {
+    "message": "连接器响应无效"
+  },
+  "status06": {
+    "message": "当前连接器不支持安全恢复，请更新桌面软件。"
+  },
+  "status07": {
+    "message": "上次采集属于其他文献库，请恢复原连接或明确丢弃重试记录。"
+  },
+  "status08": {
+    "message": "无效重试记录已移除，文献库未改变。"
+  },
+  "status09": {
+    "message": "上次保存可能已完成，请先检查再采集其他页面。"
+  },
+  "status10": {
+    "message": "采集重试标识无效"
+  },
+  "status11": {
+    "message": "没有待检查的采集。"
+  },
+  "status12": {
+    "message": "检查期间文献库或操作标识已变更"
+  },
+  "status13": {
+    "message": "上次尚未提交，请再次保存同一页面及选中文本。"
+  },
+  "status14": {
+    "message": "上次采集已删除或与现有文献冲突，未创建新文献。可明确丢弃重试记录。"
+  },
+  "status15": {
+    "message": "无法验证上次保存状态。"
+  },
+  "status16": {
+    "message": "正在检查本地连接…"
+  },
+  "status17": {
+    "message": "已连接，请先检查上次保存。"
+  },
+  "status18": {
+    "message": "已连接。"
+  },
+  "status19": {
+    "message": "已移除浏览器中保存的令牌，文献库和重试记录未改变。"
+  },
+  "status20": {
+    "message": "丢弃本地重试记录？不会删除任何已保存文献，下次保存将创建新采集。"
+  },
+  "status21": {
+    "message": "已丢弃重试记录，文献库未改变。"
+  },
+  "status22": {
+    "message": "正在采集当前页面…"
+  },
+  "status23": {
+    "message": "此页面无法采集"
+  },
+  "status24": {
+    "message": "浏览器未返回页面内容"
+  },
+  "status25": {
+    "message": "请更新桌面连接器以支持 PDF 全文采集"
+  },
+  "status26": {
+    "message": "页面、选中文本或资源已变化，未创建新文献。请检查上次保存或明确丢弃重试记录。"
+  },
+  "status27": {
+    "message": "正在保存文献单元…"
+  },
+  "status28": {
+    "message": "无法验证保存标识，请检查上次保存再提交。"
+  },
+  "status29": {
+    "message": "无法读取重试记录，未执行采集。请重新打开插件重试。"
+  },
+  "status30": {
+    "message": "采集前页面已跳转，请在目标页面重新打开插件。"
+  },
+  "status31": {
+    "message": "采集期间页面已跳转，请在目标页面重新打开插件。"
+  },
+  "status32": {
+    "message": "令牌验证失败"
+  },
+  "captureWireLimit": {
+    "message": "采集内容超过连接器请求大小限制"
+  },
+  "ambiguousArticles": {
+    "message": "发现多篇文献，请打开目标文献后保存。"
+  },
+  "articlePickerLabel": {
+    "message": "文献"
+  },
+  "chooseArticle": {
+    "message": "选择文献"
+  },
+  "chooseArticleHint": {
+    "message": "选择文献后保存。"
+  },
+  "articleChanged": {
+    "message": "文献列表已变化，请重新打开插件。"
+  },
+  "articlePdfLabel": {
+    "message": "附加所选 PDF"
+  },
+  "articlePdfUnavailable": {
+    "message": "PDF 不可用。取消勾选后仅保存元数据。"
+  }
+}

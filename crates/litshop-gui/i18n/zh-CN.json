@@ -1,0 +1,7156 @@
+{
+  "research.scope.library": {
+    "compact": "全库",
+    "full": "全部当前文献"
+  },
+  "research.scope.selected": {
+    "compact": "所选",
+    "full": "仅授权当前所选文献"
+  },
+  "research.scope.collection": {
+    "compact": "集合",
+    "full": "仅授权当前稳定集合内文献"
+  },
+  "research.scope.unavailable": {
+    "compact": "范围",
+    "full": "当前选择无可授权文献，请明确选择范围"
+  },
+  "research.scope.review": {
+    "compact": "权限",
+    "full": "文献工具授权范围"
+  },
+  "research.write.job": {
+    "compact": "写入",
+    "full": "研究写入"
+  },
+  "research.write.committed": {
+    "compact": "完成",
+    "full": "研究写入成功"
+  },
+  "research.write.review": {
+    "compact": "审核",
+    "full": "研究写入确认"
+  },
+  "research.write.warning": {
+    "compact": "核对",
+    "full": "核对完整变更后确认。拒绝不会修改文献。"
+  },
+  "research.write.wait": {
+    "compact": "等待",
+    "full": "等待文献库"
+  },
+  "research.write.confirm": {
+    "compact": "确认",
+    "full": "确认本次研究写入"
+  },
+  "research.none": {
+    "compact": "无权",
+    "full": "不授权文献工具"
+  },
+  "research.native-read": {
+    "compact": "原读",
+    "full": "原生工具 · 文献只读"
+  },
+  "research.native-write": {
+    "compact": "原写",
+    "full": "原生工具 · 文献读写申请"
+  },
+  "research.xml-read": {
+    "compact": "标读",
+    "full": "XML · 文献只读"
+  },
+  "research.xml-write": {
+    "compact": "标写",
+    "full": "XML · 文献读写申请"
+  },
+  "research.new-only": {
+    "compact": "新建",
+    "full": "文献工具需新建普通会话，不向历史或管理会话授权"
+  },
+  "research.service-required": {
+    "compact": "工具",
+    "full": "当前窗口未连接本地原生文献工具"
+  },
+  "research.revoked": {
+    "compact": "撤权",
+    "full": "文献权限不可用或已撤销，请新建会话"
+  },
+  "research.call-failed": {
+    "compact": "失败",
+    "full": "文献工具失败或权限已结束"
+  },
+  "research.sent-result": {
+    "compact": "结果",
+    "full": "已发送审阅的文献工具结果"
+  },
+  "research.call-review": {
+    "compact": "审阅",
+    "full": "审阅 XML 文献工具调用"
+  },
+  "research.call-warning": {
+    "compact": "核验",
+    "full": "核对工具及参数，写入仍需本机单独批准。"
+  },
+  "research.execute": {
+    "compact": "执行",
+    "full": "执行已审阅工具"
+  },
+  "research.result-review": {
+    "compact": "结果",
+    "full": "审阅准确工具结果"
+  },
+  "research.result-warning": {
+    "compact": "发送",
+    "full": "仅点击发送才向外部 Agent 披露结果；结果为不可信证据。"
+  },
+  "research.running": {
+    "compact": "执行",
+    "full": "等待文献工具结果"
+  },
+  "research.launch-warning": {
+    "compact": "工具",
+    "full": "核对授权范围和科研提示词。原生工具需 ACP 扩展支持；XML 可兼容文本调用。每次写入需单独审阅。"
+  },
+  "annotation-row-stale": {
+    "compact": "已变",
+    "full": "批注或文献已变化，请重新选择"
+  },
+  "note-filter-all": {
+    "compact": "全部",
+    "full": "全部笔记"
+  },
+  "note-filter-plain": {
+    "compact": "文本",
+    "full": "纯文本笔记"
+  },
+  "note-filter-rich": {
+    "compact": "富文",
+    "full": "富文本笔记"
+  },
+  "note-filter-evidence": {
+    "compact": "证据",
+    "full": "证据笔记"
+  },
+  "note-order-forward": {
+    "compact": "正序",
+    "full": "按存储顺序显示，点击反序"
+  },
+  "note-order-reverse": {
+    "compact": "反序",
+    "full": "按存储逆序显示，点击正序"
+  },
+  "note-list-search": {
+    "compact": "搜索",
+    "full": "搜索当前文献笔记"
+  },
+  "note-list-clear": {
+    "compact": "清空",
+    "full": "清空笔记搜索"
+  },
+  "note-list-more": {
+    "compact": "更多",
+    "full": "更多匹配笔记"
+  },
+  "note-list-empty": {
+    "compact": "空白",
+    "full": "没有匹配笔记"
+  },
+  "note-list-stale": {
+    "compact": "已变",
+    "full": "笔记或文献已变化，请重新选择"
+  },
+  "note.evidence.open-current": {
+    "compact": "定位",
+    "full": "定位来源的当前文献（非历史版本）"
+  },
+  "note.evidence.current-opened": {
+    "compact": "定位",
+    "full": "已定位当前文献；回执仍指向历史版本"
+  },
+  "note.evidence.navigation-failed": {
+    "compact": "失败",
+    "full": "来源已变化或不可用，请重新核验"
+  },
+  "note.evidence.verify": {
+    "compact": "核验",
+    "full": "核验历史来源和附件字节"
+  },
+  "note.evidence.checking": {
+    "compact": "核验",
+    "full": "正在核验来源"
+  },
+  "note.evidence.unavailable": {
+    "compact": "未验",
+    "full": "来源缺失或不可访问，未核验"
+  },
+  "note.evidence.not-requested": {
+    "compact": "跳过",
+    "full": "未请求附件，未核验"
+  },
+  "note.evidence.checked": {
+    "compact": "完成",
+    "full": "上次核验 · 仅来源字节"
+  },
+  "note.evidence.check-failed": {
+    "compact": "失败",
+    "full": "核验不可用"
+  },
+  "note.evidence.verified": {
+    "compact": "匹配",
+    "full": "来源字节匹配"
+  },
+  "note.evidence.unverified": {
+    "compact": "未验",
+    "full": "来源未通过核验"
+  },
+  "note.evidence.limited": {
+    "compact": "超限",
+    "full": "超出核验预算"
+  },
+  "note.evidence.show": {
+    "compact": "回执",
+    "full": "展开证据回执"
+  },
+  "note.evidence.hide": {
+    "compact": "收起",
+    "full": "收起证据回执"
+  },
+  "note.evidence.recorded": {
+    "compact": "回执",
+    "full": "证据回执"
+  },
+  "note.evidence.not-rechecked": {
+    "compact": "历史",
+    "full": "历史来源 · 未复核"
+  },
+  "note.evidence.invalid": {
+    "compact": "无效",
+    "full": "回执不可用或笔记绑定已变化"
+  },
+  "note.evidence.source": {
+    "compact": "来源",
+    "full": "记录来源"
+  },
+  "note.evidence.source-revision": {
+    "compact": "修订",
+    "full": "记录来源修订"
+  },
+  "note.evidence.note-digest": {
+    "compact": "校验",
+    "full": "审阅笔记 SHA-256"
+  },
+  "mcp.mutation.evidence-note": {
+    "compact": "证据",
+    "full": "新增证据笔记（来源已核验，解读未经认证）"
+  },
+  "mcp.review.evidence-note": {
+    "compact": "证据",
+    "full": "证据笔记"
+  },
+  "mcp.review.source-count": {
+    "compact": "数量",
+    "full": "来源回执数"
+  },
+  "mcp.review.note-text": {
+    "compact": "笔记",
+    "full": "拟写笔记（完整文本）"
+  },
+  "mcp.review.uncertainty": {
+    "compact": "限制",
+    "full": "不确定性（完整文本）"
+  },
+  "mcp.review.source-kind": {
+    "compact": "来源",
+    "full": "来源类型"
+  },
+  "mcp.review.source-receipt": {
+    "compact": "回执",
+    "full": "来源回执"
+  },
+  "mcp.review.evidence-source-note": {
+    "compact": "笔记",
+    "full": "已有笔记"
+  },
+  "mcp.review.evidence-source-annotation": {
+    "compact": "批注",
+    "full": "批注"
+  },
+  "mcp.review.evidence-source-attachment": {
+    "compact": "附件",
+    "full": "原始 UTF-8 文本附件"
+  },
+  "mcp.review.note-id": {
+    "compact": "编号",
+    "full": "笔记 ID"
+  },
+  "mcp.review.annotation-id": {
+    "compact": "编号",
+    "full": "批注 ID"
+  },
+  "mcp.review.annotation-comment": {
+    "compact": "评论",
+    "full": "批注评论（非选中文本）"
+  },
+  "mcp.review.attachment-version": {
+    "compact": "版本",
+    "full": "附件版本"
+  },
+  "mcp.review.byte-offset": {
+    "compact": "偏移",
+    "full": "UTF-8 字节偏移"
+  },
+  "mcp.review.byte-length": {
+    "compact": "长度",
+    "full": "UTF-8 字节长度"
+  },
+  "mcp.review.quote": {
+    "compact": "引文",
+    "full": "已核验引文（完整文本）"
+  },
+  "mcp.review.quote-digest": {
+    "compact": "校验",
+    "full": "引文 SHA-256"
+  },
+  "mcp.review.target-fingerprint": {
+    "compact": "目标",
+    "full": "目标清单 SHA-256"
+  },
+  "mcp.review.manifest-fingerprint": {
+    "compact": "清单",
+    "full": "清单指纹 SHA-256"
+  },
+  "acp-cancel": {
+    "compact": "取消",
+    "full": "取消"
+  },
+  "acp-load-source": {
+    "compact": "载入",
+    "full": "载入来源"
+  },
+  "acp-run": {
+    "compact": "运行",
+    "full": "运行"
+  },
+  "add-files": {
+    "compact": "附件",
+    "full": "添加原始附件"
+  },
+  "add-record": {
+    "compact": "导入",
+    "full": "导入"
+  },
+  "add-related": {
+    "compact": "链接",
+    "full": "从 UUID / 勾选文献添加链接"
+  },
+  "advanced-search-toggle": {
+    "compact": "展开",
+    "full": "展开高级筛选"
+  },
+  "advanced-search-toggle-collapse": {
+    "compact": "收起",
+    "full": "收起高级筛选"
+  },
+  "annotate": {
+    "compact": "批注",
+    "full": "独立批注"
+  },
+  "annotated-export": {
+    "compact": "导出",
+    "full": "导出带定位批注 PDF"
+  },
+  "annotated-export-export": {
+    "compact": "导出",
+    "full": "正在导出…"
+  },
+  "annotation-backlinks": {
+    "compact": "引用",
+    "full": "查看引用此批注的笔记"
+  },
+  "append-list-item": {
+    "compact": "新增",
+    "full": "新增列表条目"
+  },
+  "append-service-output": {
+    "compact": "写入",
+    "full": "写入草稿"
+  },
+  "apply-batch": {
+    "compact": "确认",
+    "full": "确认应用此计划"
+  },
+  "apply-block-edit": {
+    "compact": "应用",
+    "full": "应用当前文字"
+  },
+  "apply-code-language": {
+    "compact": "保存",
+    "full": "保存语言标签"
+  },
+  "apply-conflict": {
+    "compact": "确认",
+    "full": "确认选择并仅提交本机合并"
+  },
+  "approve-mutation": {
+    "compact": "确认",
+    "full": "确认此修改"
+  },
+  "approve-organization-candidate": {
+    "compact": "审阅",
+    "full": "明确批准当前完整候选"
+  },
+  "approve-organization-candidate-approve": {
+    "compact": "批准",
+    "full": "✓ 已明确批准候选",
+    "selected": true
+  },
+  "approve-reviewed-plugin-run": {
+    "compact": "确认",
+    "full": "确认此次严格沙箱运行"
+  },
+  "backup-restore-destination": {
+    "compact": "恢复",
+    "full": "恢复至"
+  },
+  "batch-review-row": {
+    "compact": "详情",
+    "full": "查看原/新标签及分类"
+  },
+  "batch-toggle": {
+    "compact": "批选",
+    "full": "批量选择"
+  },
+  "bib-import": {
+    "compact": "导入",
+    "full": "导入文献交换文件"
+  },
+  "block-delete": {
+    "compact": "移除",
+    "full": "删除块"
+  },
+  "block-down": {
+    "compact": "下移",
+    "full": "↓"
+  },
+  "block-up": {
+    "compact": "上移",
+    "full": "↑"
+  },
+  "browser-connector-copy": {
+    "compact": "复制",
+    "full": "复制当前会话令牌"
+  },
+  "browser-connector-start": {
+    "compact": "启动",
+    "full": "启动浏览器连接器"
+  },
+  "browser-connector-stop": {
+    "compact": "停止",
+    "full": "停止连接器，已认领的原子采集可完成"
+  },
+  "cancel-annotation-review": {
+    "compact": "关闭",
+    "full": "关闭审阅"
+  },
+  "cancel-batch-review": {
+    "compact": "取消",
+    "full": "取消审阅"
+  },
+  "cancel-conflict": {
+    "compact": "关闭",
+    "full": "关闭预览（保留候选）"
+  },
+  "cancel-history-restore": {
+    "compact": "取消",
+    "full": "取消"
+  },
+  "cancel-job": {
+    "compact": "取消",
+    "full": "请求取消"
+  },
+  "cancel-mcp-prepare": {
+    "compact": "取消",
+    "full": "取消此准备"
+  },
+  "cancel-plaintext-reset": {
+    "compact": "保留",
+    "full": "保留现有进度"
+  },
+  "cancel-plugin-menu-consent": {
+    "compact": "拒绝",
+    "full": "拒绝；不执行"
+  },
+  "cancel-reader-pdf-reset": {
+    "compact": "保留",
+    "full": "保留已提交页"
+  },
+  "cancel-review-plugin": {
+    "compact": "取消",
+    "full": "取消"
+  },
+  "cancel-reviewed-plugin-run": {
+    "compact": "取消",
+    "full": "取消；不运行"
+  },
+  "catalog-inspect": {
+    "compact": "读取",
+    "full": "读取"
+  },
+  "catalog-preview": {
+    "compact": "认证",
+    "full": "认证元数据"
+  },
+  "catalog-recover-all": {
+    "compact": "恢复",
+    "full": "恢复"
+  },
+  "catalog-unit": {
+    "compact": "恢复",
+    "full": "确认恢复"
+  },
+  "catalog-unit-restore": {
+    "compact": "恢复",
+    "full": "确认恢复删除标记历史"
+  },
+  "choice-adopt-base": {
+    "compact": "基准",
+    "full": "采用共同基准"
+  },
+  "choice-adopt-local": {
+    "compact": "本地",
+    "full": "采用本地"
+  },
+  "choice-adopt-remote": {
+    "compact": "远端",
+    "full": "采用远端"
+  },
+  "choice-annotation": {
+    "compact": "批注",
+    "full": "批注"
+  },
+  "choice-attachment": {
+    "compact": "附件",
+    "full": "附件"
+  },
+  "choice-both": {
+    "compact": "两者",
+    "full": "两者"
+  },
+  "choice-both-both": {
+    "compact": "两者",
+    "full": "保留两者"
+  },
+  "choice-caption-text": {
+    "compact": "字幕",
+    "full": "字幕时间段"
+  },
+  "choice-captions": {
+    "compact": "字幕",
+    "full": "字幕"
+  },
+  "choice-epub": {
+    "compact": "章节",
+    "full": "电子书"
+  },
+  "choice-epub-text": {
+    "compact": "章节",
+    "full": "EPUB 章节正文"
+  },
+  "choice-files": {
+    "compact": "附件",
+    "full": "原始附件"
+  },
+  "choice-fulltext": {
+    "compact": "全文",
+    "full": "全文"
+  },
+  "choice-html-text": {
+    "compact": "网页",
+    "full": "HTML 语义正文"
+  },
+  "choice-keep": {
+    "compact": "保留",
+    "full": "保留"
+  },
+  "choice-local": {
+    "compact": "本地",
+    "full": "本地"
+  },
+  "choice-local-local": {
+    "compact": "本地",
+    "full": "采用本地定义"
+  },
+  "choice-metadata": {
+    "compact": "信息",
+    "full": "元数据"
+  },
+  "choice-notes": {
+    "compact": "笔记",
+    "full": "笔记"
+  },
+  "choice-pdf": {
+    "compact": "页文",
+    "full": "PDF 页"
+  },
+  "choice-pdf-pdf": {
+    "compact": "页文",
+    "full": "PDF 页面"
+  },
+  "choice-pdf-text": {
+    "compact": "正文",
+    "full": "PDF 正文"
+  },
+  "choice-plain-text": {
+    "compact": "文本",
+    "full": "纯文本片段"
+  },
+  "choice-remote": {
+    "compact": "远端",
+    "full": "远端"
+  },
+  "choice-remote-remote": {
+    "compact": "远端",
+    "full": "采用远端定义"
+  },
+  "choice-sources": {
+    "compact": "来源",
+    "full": "语义来源"
+  },
+  "choice-text": {
+    "compact": "文本",
+    "full": "纯文本"
+  },
+  "choice-title": {
+    "compact": "标题",
+    "full": "标题"
+  },
+  "choice-web": {
+    "compact": "网页",
+    "full": "网页"
+  },
+  "citation-native": {
+    "compact": "内置",
+    "full": "使用内置 CSL"
+  },
+  "citation-pick-pandoc": {
+    "compact": "选择",
+    "full": "选择并信任本机 Pandoc"
+  },
+  "citation-picker-next": {
+    "compact": "后组",
+    "full": "下一组"
+  },
+  "citation-picker-prev": {
+    "compact": "前组",
+    "full": "上一组"
+  },
+  "citation-trust-path": {
+    "compact": "授权",
+    "full": "确认信任此绝对路径"
+  },
+  "clear-annotation": {
+    "compact": "取消",
+    "full": "取消草稿"
+  },
+  "clear-batch": {
+    "compact": "清空",
+    "full": "清空选择"
+  },
+  "clear-note": {
+    "compact": "清空",
+    "full": "清空草稿"
+  },
+  "clear-provider-result": {
+    "compact": "清空",
+    "full": "清除字段快照"
+  },
+  "clear-search": {
+    "compact": "全部",
+    "full": "显示全部文献"
+  },
+  "close-citation-picker": {
+    "compact": "返回",
+    "full": "取消返回草稿"
+  },
+  "close-media": {
+    "compact": "返回",
+    "full": "返回文献"
+  },
+  "close-note-backlinks": {
+    "compact": "返回",
+    "full": "返回原工作区"
+  },
+  "close-org": {
+    "compact": "返回",
+    "full": "返回文献"
+  },
+  "close-pub": {
+    "compact": "返回",
+    "full": "返回文献"
+  },
+  "close-reader-tab": {
+    "compact": "关闭",
+    "full": "×"
+  },
+  "close-search-source": {
+    "compact": "返回",
+    "full": "返回文献"
+  },
+  "close-services": {
+    "compact": "关闭",
+    "full": "关闭设置"
+  },
+  "collections-toggle": {
+    "compact": "分类",
+    "full": "+ 旧分类路径"
+  },
+  "collections-toggle-folders": {
+    "compact": "分类",
+    "full": "− 旧分类路径"
+  },
+  "confirm-annotation-review": {
+    "compact": "导入",
+    "full": "确认导入新增批注"
+  },
+  "confirm-history-restore": {
+    "compact": "恢复",
+    "full": "确认生成新恢复修订"
+  },
+  "confirm-install-plugin": {
+    "compact": "安装",
+    "full": "确认摘要并安装"
+  },
+  "confirm-plaintext-reset": {
+    "compact": "重建",
+    "full": "确认重新构建派生索引"
+  },
+  "confirm-plugin-menu-consent": {
+    "compact": "授权",
+    "full": "明确确认此次严格沙箱授权"
+  },
+  "confirm-reader-pdf-reset": {
+    "compact": "重置",
+    "full": "确认重置此 PDF 页索引"
+  },
+  "conflict-first-unresolved": {
+    "compact": "跳转",
+    "full": "跳到未选择项"
+  },
+  "conflict-next-page": {
+    "compact": "后组",
+    "full": "下一组冲突"
+  },
+  "conflict-prev-page": {
+    "compact": "前组",
+    "full": "上一组冲突"
+  },
+  "continue-pdf-index": {
+    "compact": "继续",
+    "full": "继续 PDF（首个任务，最多8批）"
+  },
+  "continue-plaintext-index": {
+    "compact": "继续",
+    "full": "继续纯文本（最多16批）"
+  },
+  "continue-semantic-index": {
+    "compact": "继续",
+    "full": "继续语义来源（最多4批）"
+  },
+  "coordinator-abandon": {
+    "compact": "解除",
+    "full": "解除…"
+  },
+  "coordinator-approve-merge": {
+    "compact": "校验",
+    "full": "核验合并"
+  },
+  "coordinator-approve-merge-revoke": {
+    "compact": "撤销",
+    "full": "撤销批准"
+  },
+  "coordinator-cancel-abandon": {
+    "compact": "取消",
+    "full": "取消"
+  },
+  "coordinator-confirm-abandon": {
+    "compact": "解除",
+    "full": "解除"
+  },
+  "coordinator-preview": {
+    "compact": "预览",
+    "full": "预览"
+  },
+  "coordinator-preview-sync": {
+    "compact": "同步",
+    "full": "同步"
+  },
+  "coordinator-resume": {
+    "compact": "继续",
+    "full": "继续"
+  },
+  "coordinator-run": {
+    "compact": "同步",
+    "full": "执行已审阅的同步计划"
+  },
+  "coordinator-stage": {
+    "compact": "合并",
+    "full": "合并…"
+  },
+  "copy-conflict-identities": {
+    "compact": "复制",
+    "full": "复制确切版本身份"
+  },
+  "copy-definition-conflict": {
+    "compact": "复制",
+    "full": "复制确切值"
+  },
+  "copy-key": {
+    "compact": "复制",
+    "full": "复制"
+  },
+  "copy-note-source-block": {
+    "compact": "复制",
+    "full": "复制当前块文字"
+  },
+  "copy-organization-merged-candidate": {
+    "compact": "复制",
+    "full": "复制完整候选 JSON（供复核）"
+  },
+  "copy-organization-snapshot": {
+    "compact": "复制",
+    "full": "复制完整 JSON"
+  },
+  "copy-pub": {
+    "compact": "复制",
+    "full": "复制本段文字"
+  },
+  "copy-search-source": {
+    "compact": "复制",
+    "full": "复制原文片段"
+  },
+  "copy-service-output": {
+    "compact": "复制",
+    "full": "复制"
+  },
+  "create-empty-folder": {
+    "compact": "新建",
+    "full": "新建分类占位"
+  },
+  "csl-list": {
+    "compact": "样式",
+    "full": "列出内置样式"
+  },
+  "dav-cancel-new": {
+    "compact": "取消",
+    "full": "取消"
+  },
+  "dav-confirm-new": {
+    "compact": "创建",
+    "full": "创建"
+  },
+  "dav-connect": {
+    "compact": "连接",
+    "full": "连接"
+  },
+  "dav-new": {
+    "compact": "新建",
+    "full": "新建…"
+  },
+  "delta-open": {
+    "compact": "阅读",
+    "full": "内置阅读该版本"
+  },
+  "delta-review": {
+    "compact": "审阅",
+    "full": "审阅批注分离"
+  },
+  "deny-mutation": {
+    "compact": "拒绝",
+    "full": "拒绝"
+  },
+  "desktop-add-attachment": {
+    "compact": "附件",
+    "full": "添加附件"
+  },
+  "desktop-all": {
+    "compact": "文献",
+    "full": "我的文献库"
+  },
+  "desktop-annotation-details": {
+    "compact": "编辑",
+    "full": "编辑及更多"
+  },
+  "desktop-attach-bar": {
+    "compact": "附件",
+    "full": "添加附件"
+  },
+  "desktop-backlink-ann": {
+    "compact": "引用",
+    "full": "反向引用"
+  },
+  "desktop-backlinks": {
+    "compact": "反引",
+    "full": "查看文献反向引用"
+  },
+  "desktop-batch-clear": {
+    "compact": "清空",
+    "full": "清除"
+  },
+  "desktop-batch-loaded": {
+    "compact": "全选",
+    "full": "勾选已加载"
+  },
+  "desktop-close-filter": {
+    "compact": "关闭",
+    "full": "关闭筛选"
+  },
+  "desktop-collection-add-bar": {
+    "compact": "新建",
+    "full": "新建集合"
+  },
+  "desktop-collection-search-bar": {
+    "compact": "筛选",
+    "full": "筛选集合"
+  },
+  "desktop-create": {
+    "compact": "创建",
+    "full": "创建"
+  },
+  "desktop-details": {
+    "compact": "编辑",
+    "full": "编辑书目信息"
+  },
+  "desktop-filter": {
+    "compact": "筛选",
+    "full": "筛选"
+  },
+  "desktop-index-warning": {
+    "compact": "索引",
+    "full": "正文覆盖未完成"
+  },
+  "desktop-inspector": {
+    "compact": "详情",
+    "full": "显示 / 隐藏检查器"
+  },
+  "desktop-library": {
+    "compact": "文献",
+    "full": "我的文献库"
+  },
+  "desktop-load-more": {
+    "compact": "更多",
+    "full": "更多"
+  },
+  "desktop-more-record": {
+    "compact": "历史",
+    "full": "查看历史与恢复"
+  },
+  "desktop-new-close": {
+    "compact": "取消",
+    "full": "取消"
+  },
+  "desktop-note-bar": {
+    "compact": "新建",
+    "full": "新建笔记"
+  },
+  "desktop-reader-sidebar": {
+    "compact": "导航",
+    "full": "阅读导航栏"
+  },
+  "desktop-search": {
+    "compact": "搜索",
+    "full": "搜索"
+  },
+  "desktop-services": {
+    "compact": "同步",
+    "full": "同步"
+  },
+  "desktop-tag-search": {
+    "compact": "筛选",
+    "full": "按标签筛选"
+  },
+  "desktop-trash": {
+    "compact": "回收",
+    "full": "回收站"
+  },
+  "detach-inline-source": {
+    "compact": "解绑",
+    "full": "移除完整来源链接（保留文字）"
+  },
+  "detail-back": {
+    "compact": "返回",
+    "full": "← 文献列表"
+  },
+  "dialog.backup-ui.after-verifying-the-full-backup-recovery-may-advance-units-and-or": {
+    "compact": "审阅",
+    "full": "验证全部备份后安全恢复可推进单元与组织定义；同 ID 分歧保留为冲突，本机独有单元不删除。"
+  },
+  "dialog.backup-ui.choose-a-new-independent-library-directory-that-does-not-yet-exis": {
+    "compact": "审阅",
+    "full": "选择新的独立文献库目录路径（必须不存在）"
+  },
+  "dialog.backup-ui.choose-a-new-nonexistent-directory-for-the-complete-library-backu": {
+    "compact": "审阅",
+    "full": "选择尚不存在的完整文献库备份目录路径"
+  },
+  "dialog.backup-ui.choose-an-existing-backup-directory": {
+    "compact": "审阅",
+    "full": "选择已有备份目录"
+  },
+  "dialog.backup-ui.choose-the-saved-complete-library-backup-directory": {
+    "compact": "审阅",
+    "full": "选择已保存的完整库备份目录"
+  },
+  "dialog.desktop-ui.add-attachments": {
+    "compact": "审阅",
+    "full": "添加附件"
+  },
+  "dialog.main.choose-a-snapshot-directory-for-one-web-page-all-files-in-it-will": {
+    "compact": "审阅",
+    "full": "选择专用于单个网页的快照目录（会保存该目录全部文件）"
+  },
+  "dialog.main.choose-a-zotero-data-directory-read-only-conversion": {
+    "compact": "审阅",
+    "full": "选择 Zotero 数据目录（只读转换）"
+  },
+  "dialog.main.choose-attachments-to-save-with-this-literature-item": {
+    "compact": "审阅",
+    "full": "选择要保存到该文献单元的附件"
+  },
+  "dialog.main.choose-the-new-file-saved-by-the-external-pdf-reader": {
+    "compact": "审阅",
+    "full": "选择外部 PDF 阅读器另存的新文件"
+  },
+  "dialog.main.enable-mcp-write-request-mode": {
+    "compact": "审阅",
+    "full": "启用 MCP 写入申请模式？"
+  },
+  "dialog.main.even-after-granting-write-scope-every-change-must-be-reviewed-and": {
+    "compact": "审阅",
+    "full": "授予写入范围后，每次修改仍必须在本应用查看具体差异并确认。默认只读。"
+  },
+  "dialog.main.revoke-all-clients-access-and-ongoing-refresh-permissions": {
+    "compact": "审阅",
+    "full": "确认撤销所有客户端的访问与持续刷新许可？"
+  },
+  "dialog.main.revoke-mcp-authorization": {
+    "compact": "审阅",
+    "full": "撤销 MCP 授权"
+  },
+  "dialog.ocr-ui.authorize-the-local-ocr-executable": {
+    "compact": "审阅",
+    "full": "授权本机 OCR 可执行程序"
+  },
+  "dialog.ocr-ui.choose-a-trusted-local-tesseract-ocr-executable": {
+    "compact": "审阅",
+    "full": "选择可信的本机 Tesseract OCR 可执行文件"
+  },
+  "dialog.ocr-ui.discard-the-current-unsaved-ocr-correction": {
+    "compact": "审阅",
+    "full": "放弃当前未保存的 OCR 修正？"
+  },
+  "dialog.ocr-ui.reset-the-manual-ocr-correction-for-this-page": {
+    "compact": "审阅",
+    "full": "重置本页人工 OCR 修正？"
+  },
+  "dialog.organization.remove-this-local-saved-search": {
+    "compact": "审阅",
+    "full": "移除本机已保存搜索？"
+  },
+  "dialog.organization.replace-this-saved-search": {
+    "compact": "审阅",
+    "full": "替换此已保存搜索？"
+  },
+  "dialog.package-ui.choose-an-independent-literature-unit-directory": {
+    "compact": "审阅",
+    "full": "选择独立文献单元目录"
+  },
+  "dialog.plugin-ui.choose-a-local-plugin-package-installation-does-not-run-it": {
+    "compact": "审阅",
+    "full": "选择本机插件包，不自动运行"
+  },
+  "dialog.plugin-ui.explicitly-authorize-execution-of-the-trusted-plugin-code": {
+    "compact": "审阅",
+    "full": "明确授权运行可信插件代码？"
+  },
+  "dialog.plugin-ui.uninstall-this-local-plugin-version": {
+    "compact": "审阅",
+    "full": "移除本机插件？"
+  },
+  "dialog.profiles-ui.choose-an-independent-library-directory-an-empty-directory-can-cr": {
+    "compact": "审阅",
+    "full": "选择独立文献库目录，空目录可创建新库"
+  },
+  "dialog.profiles-ui.only-the-path-entry-is-removed-library-files-literature-configura": {
+    "compact": "审阅",
+    "full": "仅删除路径记录，不删除文献库文件、文献、配置或历史。"
+  },
+  "dialog.profiles-ui.remove-this-entry-from-the-local-library-list": {
+    "compact": "审阅",
+    "full": "从本机文献库列表移除此记录？"
+  },
+  "dialog.rich-ui.choose-note-images-to-save-as-independent-resources": {
+    "compact": "审阅",
+    "full": "选择笔记图片（将保存独立资源）"
+  },
+  "dialog.rich-ui.delete-the-entire-draft-table-column": {
+    "compact": "审阅",
+    "full": "删除整列？"
+  },
+  "dialog.rich-ui.delete-the-entire-draft-table-row": {
+    "compact": "审阅",
+    "full": "删除整行？"
+  },
+  "dialog.rich-ui.delete-the-last-draft-list-item": {
+    "compact": "审阅",
+    "full": "删除最后一个列表条目？"
+  },
+  "dialog.rich-ui.delete-the-selected-draft-note-block": {
+    "compact": "审阅",
+    "full": "删除所选笔记块？"
+  },
+  "dialog.rich-ui.discard-the-unsaved-draft": {
+    "compact": "审阅",
+    "full": "放弃未保存草稿？"
+  },
+  "dialog.rich-ui.export-a-self-contained-static-html-note-no-remote-requests-or-sc": {
+    "compact": "审阅",
+    "full": "导出自包含静态 HTML 笔记（无远程请求或脚本）"
+  },
+  "dialog.rich-ui.formatting-and-source-information-remain-in-draft-history-previou": {
+    "compact": "审阅",
+    "full": "条目内格式和来源将在草稿历史中保留，保存后可恢复旧版本。"
+  },
+  "dialog.rich-ui.import-local-markdown-into-a-new-draft": {
+    "compact": "审阅",
+    "full": "导入本机 Markdown 到新草稿"
+  },
+  "dialog.rich-ui.keep-the-visible-text-only-original-links-or-sources-remain-in-dr": {
+    "compact": "审阅",
+    "full": "仅保留可见文字。原链接或来源仍存在草稿撤销及已保存历史中。"
+  },
+  "dialog.rich-ui.merge-into-the-preceding-paragraph": {
+    "compact": "审阅",
+    "full": "合并到上一段？"
+  },
+  "dialog.rich-ui.remove-link-or-source-metadata-from-the-selection": {
+    "compact": "审阅",
+    "full": "移除选区的链接/来源元数据？"
+  },
+  "dialog.rich-ui.replace-the-current-new-draft-with-the-imported-markdown": {
+    "compact": "审阅",
+    "full": "将导入的 Markdown 替换当前新草稿？"
+  },
+  "dialog.rich-ui.saved-note-revisions-and-resources-remain-unchanged": {
+    "compact": "审阅",
+    "full": "已保存的笔记修订与资源不受影响。"
+  },
+  "dialog.rich-ui.the-legacy-source-has-no-attachment-version-identifier": {
+    "compact": "审阅",
+    "full": "旧来源没有附件版本标识"
+  },
+  "dialog.rich-ui.the-preceding-paragraph-keeps-its-id-the-merged-paragraph-s-id-an": {
+    "compact": "审阅",
+    "full": "保留上一段 ID；被合并段落的 ID 与内容仍在历史修订，不覆盖旧历史。"
+  },
+  "dialog.rich-ui.the-source-annotation-is-absent-from-the-current-revision": {
+    "compact": "审阅",
+    "full": "来源批注已不在当前修订"
+  },
+  "dialog.rich-ui.this-legacy-citation-can-only-locate-the-current-attachment-versi": {
+    "compact": "审阅",
+    "full": "此旧引用只能定位到该附件当前版本。继续？"
+  },
+  "dialog.rich-ui.you-can-still-open-the-exact-saved-attachment-version-and-coordin": {
+    "compact": "审阅",
+    "full": "仍可打开来源已保存的精确附件版本与坐标；是否继续？"
+  },
+  "dialog.services-ui.allow-mcp-write-requests": {
+    "compact": "审阅",
+    "full": "允许 MCP 申请写入？"
+  },
+  "dialog.services-ui.approve-the-exact-organization-merge-candidate": {
+    "compact": "审阅",
+    "full": "明确批准当前组织合并候选？"
+  },
+  "dialog.services-ui.choose-a-local-pandoc-executable-you-trust": {
+    "compact": "审阅",
+    "full": "选择自己信任的本机 Pandoc 可执行文件"
+  },
+  "dialog.services-ui.confirm-external-acp-agent-execution": {
+    "compact": "审阅",
+    "full": "ACP 外部执行确认"
+  },
+  "dialog.services-ui.confirm-this-authenticated-snapshot-the-preview-is-revalidated-at": {
+    "compact": "审阅",
+    "full": "确认选择此已认证快照；同步提交时重新验证预览，旧定义保留在历史。"
+  },
+  "dialog.services-ui.every-change-still-requires-reviewing-its-exact-difference-and-co": {
+    "compact": "审阅",
+    "full": "每次修改仍须在本应用审阅具体差异并确认。"
+  },
+  "dialog.services-ui.the-integrity-check-uses-this-session-s-webdav-connection-and-key": {
+    "compact": "审阅",
+    "full": "巡检使用本次会话的 WebDAV 和密钥，并读取认证目录中的所有确切引用（含最后删除版本）。可能消耗较多带宽和时间；不修改远端、不自动修复。"
+  },
+  "dialog.stable-organization.restore-collection-and-saved-search-definitions-as-a-new-revision": {
+    "compact": "审阅",
+    "full": "恢复分类与保存搜索定义为新修订，保留当前定义历史；不会覆盖文献原件。成员依旧指向稳定 ID。"
+  },
+  "dialog.stable-organization.restore-the-selected-organization-revision": {
+    "compact": "审阅",
+    "full": "恢复指定组织历史版本？"
+  },
+  "discard-ocr-correction": {
+    "compact": "取消",
+    "full": "取消修正"
+  },
+  "discard-record-edit": {
+    "compact": "取消",
+    "full": "放弃编辑"
+  },
+  "drop-empty-folder": {
+    "compact": "移除",
+    "full": "删除本机占位"
+  },
+  "dynamic-label.active": {
+    "compact": "状态",
+    "full": "活动"
+  },
+  "dynamic-label.due": {
+    "compact": "状态",
+    "full": "已到期"
+  },
+  "dynamic-label.index-coverage-explanation": {
+    "compact": "状态",
+    "full": "范围完整仅指原生解析器已支持的索引范围；不是音视频转录完整性保证。派生索引不替代原件。"
+  },
+  "dynamic-label.index-coverage-loaded": {
+    "compact": "状态",
+    "full": "已读取当前文献原件覆盖报告"
+  },
+  "dynamic-label.index-rebuilt": {
+    "compact": "状态",
+    "full": "派生索引已重建；支持的原件正文完整"
+  },
+  "dynamic-label.index-warning": {
+    "compact": "状态",
+    "full": "索引已处理所有文献，但存在解析或完整性警告；全文不能宣称完整。"
+  },
+  "dynamic-label.index-warning-short": {
+    "compact": "状态",
+    "full": "部分文献索引解析或校验降级；全文搜索结果可能不完整。请查看警告后手动重建。"
+  },
+  "dynamic-label.missing": {
+    "compact": "状态",
+    "full": "缺失"
+  },
+  "dynamic-label.native-citations": {
+    "compact": "状态",
+    "full": "当前引擎：内置 Rust CSL（默认，不启动外部程序）"
+  },
+  "dynamic-label.no-success": {
+    "compact": "状态",
+    "full": "尚无成功记录"
+  },
+  "dynamic-label.none": {
+    "compact": "状态",
+    "full": "无"
+  },
+  "dynamic-label.not-due": {
+    "compact": "状态",
+    "full": "未到期"
+  },
+  "dynamic-label.not-located": {
+    "compact": "状态",
+    "full": "未定位"
+  },
+  "dynamic-label.not-selected": {
+    "compact": "状态",
+    "full": "未选中"
+  },
+  "dynamic-label.organization-missing": {
+    "compact": "状态",
+    "full": "缺失（无法推断空分类、改名和保存搜索）"
+  },
+  "dynamic-label.plugin-citations": {
+    "compact": "状态",
+    "full": " + 引用导出"
+  },
+  "dynamic-label.plugin-context": {
+    "compact": "状态",
+    "full": " + 本次已保存界面快照"
+  },
+  "dynamic-label.present": {
+    "compact": "状态",
+    "full": "存在"
+  },
+  "dynamic-label.review-cleared": {
+    "compact": "状态",
+    "full": "已审阅或无冲突"
+  },
+  "dynamic-label.review-pending": {
+    "compact": "状态",
+    "full": "仍待审阅"
+  },
+  "dynamic-label.tombstone": {
+    "compact": "状态",
+    "full": "删除标记历史"
+  },
+  "dynamic-label.verified": {
+    "compact": "状态",
+    "full": "已认证"
+  },
+  "dynamic.acp.draft": {
+    "compact": "详情",
+    "full": "【待人工校验的 AI 草稿】\n{text}\n\n停止原因：{reason}\n仅基于用户显式提供的 [S1]；引用未自动验证。"
+  },
+  "dynamic.acp.local-location": {
+    "compact": "详情",
+    "full": "本机载入时定位（不传给 Agent；编辑后请自行核对）：{location}"
+  },
+  "dynamic.annotation.external-page": {
+    "compact": "详情",
+    "full": "外部页 {page} → {target} · {type} · {location}"
+  },
+  "dynamic.annotation.merge-progress": {
+    "compact": "详情",
+    "full": "独立批注 {current}/{total}"
+  },
+  "dynamic.annotation.merge-result": {
+    "compact": "详情",
+    "full": "新增 {added} 条、已有 {skipped} 条、失败 {failed} 条、未处理 {remaining} 条；完整外部显示版本保留。{errors}"
+  },
+  "dynamic.annotation.merge-review": {
+    "compact": "详情",
+    "full": "差异 {difference} · 新增候选 {added} · 修改已有 {modified} · 移除已有 {removed}。原件及完整外部版本均保留；不覆盖已有批注。"
+  },
+  "dynamic.annotation.original-page": {
+    "compact": "详情",
+    "full": "原件页 {page}"
+  },
+  "dynamic.annotation.original-page-type": {
+    "compact": "详情",
+    "full": "原页 {page} · {type}"
+  },
+  "dynamic.annotation.page-mapping": {
+    "compact": "详情",
+    "full": "唯一页面映射 {mapped}（批注元数据已验证 {verified}）；未映射原页 {original}，外部页 {external}。"
+  },
+  "dynamic.annotation.page-remap": {
+    "compact": "详情",
+    "full": "原页 {original} → 外部页 {external} · {type}"
+  },
+  "dynamic.backlink.index": {
+    "compact": "详情",
+    "full": "反向引用索引 {state} · {items} 文献 / {notes} 笔记 / {edges} 条边；本页 {hits} 条核验引用"
+  },
+  "dynamic.backlink.note-occurrence": {
+    "compact": "详情",
+    "full": "笔记版本 {revision} · 引用 #{occurrence}"
+  },
+  "dynamic.backlink.range": {
+    "compact": "详情",
+    "full": "当前筛选结果 {start}–{end} / {total}"
+  },
+  "dynamic.backlink.results": {
+    "compact": "详情",
+    "full": "{count} 条结果 · {method} · {status}"
+  },
+  "dynamic.backlink.scan": {
+    "compact": "详情",
+    "full": "本页 {hits} 条已核验引用，扫描 {items} 条文献 / {notes} 个结构化笔记；{status}"
+  },
+  "dynamic.backlink.source": {
+    "compact": "详情",
+    "full": "文献 {id} · 修订 {revision} · 笔记 {note} · 块 {block}"
+  },
+  "dynamic.backlink.target": {
+    "compact": "详情",
+    "full": "目标文献 {id} · {status}"
+  },
+  "dynamic.backup.exported": {
+    "compact": "详情",
+    "full": "备份已完整导出并校验：{count} 个独立文献"
+  },
+  "dynamic.backup.new-library": {
+    "compact": "详情",
+    "full": "新库目录：{path}"
+  },
+  "dynamic.backup.organization-conflict": {
+    "compact": "详情",
+    "full": "组织冲突：{error}"
+  },
+  "dynamic.backup.restore-conflicts": {
+    "compact": "详情",
+    "full": "恢复存在部分冲突（未覆盖）：{summary}"
+  },
+  "dynamic.backup.verified": {
+    "compact": "详情",
+    "full": "备份校验通过：{count} 个文献单元"
+  },
+  "dynamic.browser-connector-listening": {
+    "compact": "连接",
+    "full": "监听 127.0.0.1:{port}"
+  },
+  "dynamic.citation.external": {
+    "compact": "详情",
+    "full": "当前引擎：本次会话明确选择的外部 Pandoc：{path}"
+  },
+  "dynamic.common.days-ago": {
+    "compact": "详情",
+    "full": "{days} 天前"
+  },
+  "dynamic.common.revision": {
+    "compact": "详情",
+    "full": "修订 {revision}"
+  },
+  "dynamic.common.seconds": {
+    "compact": "详情",
+    "full": "{seconds} 秒"
+  },
+  "dynamic.external.copy-refused": {
+    "compact": "详情",
+    "full": "{message}；未打开非只读或不一致副本，请创建新会话。"
+  },
+  "dynamic.external.monitor-not-resumed": {
+    "compact": "详情",
+    "full": "{message}；未恢复监测。"
+  },
+  "dynamic.external.monitor-resumed": {
+    "compact": "详情",
+    "full": "{message}；已明确恢复另存目录监测。"
+  },
+  "dynamic.external.readonly-copy": {
+    "compact": "详情",
+    "full": "独立只读副本：{path}"
+  },
+  "dynamic.external.readonly-open": {
+    "compact": "详情",
+    "full": "{message}；打开只读副本，修改须另存。"
+  },
+  "dynamic.external.readonly-warning": {
+    "compact": "详情",
+    "full": "；只读副本警告：{warning}"
+  },
+  "dynamic.import.discovered": {
+    "compact": "详情",
+    "full": "发现 {count} 篇条目，尚未导入"
+  },
+  "dynamic.import.preview": {
+    "compact": "详情",
+    "full": "{count} 条待导入；预览前 5 条："
+  },
+  "dynamic.index.byte-cursor": {
+    "compact": "详情",
+    "full": "文献 {id} / 附件 {attachment} v{version}：{current} / {total} 字节"
+  },
+  "dynamic.index.coverage-continuation": {
+    "compact": "详情",
+    "full": "继续标记：{next}\n"
+  },
+  "dynamic.index.coverage-detail": {
+    "compact": "详情",
+    "full": "说明：{detail}\n"
+  },
+  "dynamic.index.coverage-more": {
+    "compact": "详情",
+    "full": "  其余 {count} 个范围省略；可用命令行完整导出。\n"
+  },
+  "dynamic.index.coverage-title": {
+    "compact": "详情",
+    "full": "{title} · 原件级索引覆盖"
+  },
+  "dynamic.index.coverage-warning": {
+    "compact": "详情",
+    "full": "索引原件范围警告：{warning}"
+  },
+  "dynamic.index.incomplete": {
+    "compact": "详情",
+    "full": "元数据已就绪；全文搜索暂不完整：{pending} / {total} 文献待索引"
+  },
+  "dynamic.index.located-source": {
+    "compact": "详情",
+    "full": "已定位来源 {kind}：{snippet}"
+  },
+  "dynamic.index.locator-invalid": {
+    "compact": "详情",
+    "full": "无效来源定位字段：{name}"
+  },
+  "dynamic.index.locator-missing": {
+    "compact": "详情",
+    "full": "来源定位字段缺失：{name}"
+  },
+  "dynamic.index.more-pdf-cursors": {
+    "compact": "详情",
+    "full": "另外 {count} 项；可打开指定 PDF 单独继续；OCR 原策略通过全库续传保留"
+  },
+  "dynamic.index.more-semantic-cursors": {
+    "compact": "详情",
+    "full": "另外 {count} 项；每次只继续首个语义来源"
+  },
+  "dynamic.index.more-text-cursors": {
+    "compact": "详情",
+    "full": "另外 {count} 项；每次只继续首个来源"
+  },
+  "dynamic.index.ocr-strategy": {
+    "compact": "策略",
+    "full": "OCR {languages} · {dpi}dpi · 本机会话需重新授权"
+  },
+  "dynamic.index.pdf-cursor": {
+    "compact": "详情",
+    "full": "文献 {id} / 附件 {attachment} v{version}：下次第 {page} / {total} 页 · {strategy}"
+  },
+  "dynamic.index.pdf-cursors": {
+    "compact": "详情",
+    "full": "{count} 个已认证 PDF 任务；扫描或未证明空白页仍待 OCR。未启动的 PDF 请在原件阅读器建立页游标。"
+  },
+  "dynamic.index.pending-sources": {
+    "compact": "详情",
+    "full": "{text} 个纯文本、{semantic} 个语义来源、{pdf} 个已启动 PDF 任务可续传；尚未启动的 PDF 可打开原件建立页游标。"
+  },
+  "dynamic.index.plaintext-paused": {
+    "compact": "详情",
+    "full": "已暂停：保留 {committed} 次已提交派生索引，{pending} 个来源待续传；可关闭后重新打开继续。"
+  },
+  "dynamic.index.plaintext-progress": {
+    "compact": "详情",
+    "full": "纯文本索引 {current}/{total} 字节 · 已提交 {committed} 批（取消将在当前批提交后生效）"
+  },
+  "dynamic.index.plaintext-result": {
+    "compact": "详情",
+    "full": "此次完成 {committed} 个有界批次，{pending} 个来源待续传；已提交进度可跨重启。"
+  },
+  "dynamic.index.progress": {
+    "compact": "详情",
+    "full": "索引：{pending} 项待完成 / {total} 项"
+  },
+  "dynamic.index.rebuild-result": {
+    "compact": "详情",
+    "full": "派生索引重建结束；{text} 个纯文本、{semantic} 个语义来源、{pdf} 个 PDF 任务待续传。原件及历史不变。{warning}"
+  },
+  "dynamic.index.scan-complete": {
+    "compact": "详情",
+    "full": "派生索引完成扫描；{pending} 项待索引、{warnings} 条警告；正文覆盖需进一步检查"
+  },
+  "dynamic.index.semantic-cursor": {
+    "compact": "详情",
+    "full": "文献 {id} / 附件 {attachment} v{version}：{kind} · {position}"
+  },
+  "dynamic.index.semantic-cursors": {
+    "compact": "详情",
+    "full": "{count} 个已认证语义游标（HTML / EPUB / 字幕）"
+  },
+  "dynamic.index.semantic-paused": {
+    "compact": "详情",
+    "full": "语义索引已暂停：保留 {committed} 次已提交批，{pending} 个语义来源待续传。"
+  },
+  "dynamic.index.semantic-progress": {
+    "compact": "详情",
+    "full": "语义索引 {kind} · {position} · 已提交 {committed} 批（取消将在当前批提交后生效）"
+  },
+  "dynamic.index.semantic-result": {
+    "compact": "详情",
+    "full": "完成 {committed} 个有界语义批，{pending} 个语义来源待续传；已提交进度可跨重启。"
+  },
+  "dynamic.index.source-warnings": {
+    "compact": "详情",
+    "full": "存在 {count} 条原件/索引警告，请查看故障；不得宣称完整。"
+  },
+  "dynamic.index.text-cursors": {
+    "compact": "详情",
+    "full": "{count} 个已认证游标；完成状态以最新原件版本为准"
+  },
+  "dynamic.index.validation-error": {
+    "compact": "详情",
+    "full": "索引验证：{error}"
+  },
+  "dynamic.index.verified-bytes": {
+    "compact": "详情",
+    "full": "已核验原件 v{version} · UTF-8 字节 {start}–{end}"
+  },
+  "dynamic.index.verified-window": {
+    "compact": "详情",
+    "full": "已核验原件 v{version} · 索引段 {start}–{end}；当前仅显示命中附近原文 UTF-8 字节 {from}–{to}"
+  },
+  "dynamic.library.default-path-error": {
+    "compact": "错误",
+    "full": "无法确定文献库位置：{error}。请指定文献库路径。"
+  },
+  "dynamic.library.add-failed": {
+    "compact": "详情",
+    "full": "添加失败：{path}"
+  },
+  "dynamic.library.annotations": {
+    "compact": "详情",
+    "full": "批注 · {count}"
+  },
+  "dynamic.library.attachment-location": {
+    "compact": "详情",
+    "full": "附件：{label}；PDF 页码从 1 开始或填写媒体时间（秒），可留空。"
+  },
+  "dynamic.library.authors": {
+    "compact": "详情",
+    "full": "作者：{creators}"
+  },
+  "dynamic.library.current": {
+    "compact": "详情",
+    "full": "当前库：{path}"
+  },
+  "dynamic.library.detail-summary": {
+    "compact": "详情",
+    "full": "修订 {revision}  ·  {attachments} 个原始附件  ·  {annotations} 条批注"
+  },
+  "dynamic.library.file-page": {
+    "compact": "详情",
+    "full": "{name} · 第 {page} 页"
+  },
+  "dynamic.library.file-size": {
+    "compact": "详情",
+    "full": "{name} · {bytes} 字节"
+  },
+  "dynamic.library.note-id": {
+    "compact": "详情",
+    "full": "笔记 · {id}"
+  },
+  "dynamic.library.processed": {
+    "compact": "详情",
+    "full": "已处理 {count} 条文献记录"
+  },
+  "dynamic.library.saved-search": {
+    "compact": "详情",
+    "full": "保存搜索「{name}」"
+  },
+  "dynamic.library.selected": {
+    "compact": "详情",
+    "full": "已选 {count}"
+  },
+  "dynamic.library.size-type": {
+    "compact": "详情",
+    "full": "{bytes} 字节 · {type}"
+  },
+  "dynamic.library.unit-id": {
+    "compact": "详情",
+    "full": "文献单元 {id}"
+  },
+  "dynamic.maintenance.copied": {
+    "compact": "完成",
+    "full": "已复制 {count} 个元数据对象；未删除。"
+  },
+  "dynamic.maintenance.copy-confirm": {
+    "compact": "整理",
+    "full": "已审阅 {count} 个元数据对象；仅复制并验证，不删除。"
+  },
+  "dynamic.maintenance.copy-summary": {
+    "compact": "整理",
+    "full": "小对象 {count} · 原件分片 {media} · 历史 {revisions} · 预计容器 {packs}"
+  },
+  "dynamic.maintenance.ready": {
+    "compact": "回收",
+    "full": "已验证历史 {revisions} · 待回收冗余副本 {count}"
+  },
+  "dynamic.maintenance.reclaim-confirm": {
+    "compact": "回收",
+    "full": "仅移除 {count} 个已审阅冗余副本；已验证历史 {revisions}。保留备份：{path}。"
+  },
+  "dynamic.maintenance.reclaim-summary": {
+    "compact": "回收",
+    "full": "冗余副本 {count} · {bytes} 字节；需独立备份。"
+  },
+  "dynamic.maintenance.reclaimed": {
+    "compact": "完成",
+    "full": "已回收 {count} 个已验证冗余副本。"
+  },
+  "dynamic.maintenance.verified": {
+    "compact": "完成",
+    "full": "独立验证 {count} 个历史版本。"
+  },
+  "dynamic.mcp.client-summary": {
+    "compact": "详情",
+    "full": "{name} · {id} · 有效授权 {grants} · 支持刷新：{refresh}"
+  },
+  "dynamic.mcp.current-port": {
+    "compact": "详情",
+    "full": "当前 127.0.0.1:{port}"
+  },
+  "dynamic.mcp.registrations": {
+    "compact": "详情",
+    "full": "本机客户端注册 · {count} 条"
+  },
+  "dynamic.media.playback": {
+    "compact": "详情",
+    "full": "{position} / {duration} 秒 · 音量 {volume}%"
+  },
+  "dynamic.metadata.item-revision": {
+    "compact": "详情",
+    "full": "文献 {id} · 修订 {revision}"
+  },
+  "dynamic.metadata.processed": {
+    "compact": "详情",
+    "full": "已处理 {count} 条文献元数据"
+  },
+  "dynamic.metadata.progress": {
+    "compact": "详情",
+    "full": "批量更新 {current} / {total}"
+  },
+  "dynamic.metadata.review-count": {
+    "compact": "详情",
+    "full": "{count} 条文献差异待确认。"
+  },
+  "dynamic.metadata.review-heading": {
+    "compact": "详情",
+    "full": "审阅 {count} 条批量元数据改动"
+  },
+  "dynamic.metadata.revision-id": {
+    "compact": "详情",
+    "full": "{title} · 修订 {revision} · {id}"
+  },
+  "dynamic.note.block-range": {
+    "compact": "详情",
+    "full": "块 {start}–{end} / {total}"
+  },
+  "dynamic.note.draft-save-error": {
+    "compact": "详情",
+    "full": "草稿暂不可保存：{error}"
+  },
+  "dynamic.note.draft-validation": {
+    "compact": "详情",
+    "full": "草稿校验：{error}"
+  },
+  "dynamic.note.edit-cell": {
+    "compact": "详情",
+    "full": "当前编辑第 {row} 行第 {column} 列；保存笔记时自动保存此格"
+  },
+  "dynamic.note.html-exported": {
+    "compact": "详情",
+    "full": "已导出自包含 HTML 至 {path}"
+  },
+  "dynamic.note.image-resource": {
+    "compact": "详情",
+    "full": "图片资源：{alt}"
+  },
+  "dynamic.note.item-note-revision": {
+    "compact": "详情",
+    "full": "文献修订 {item_revision} · 笔记修订 {note_revision}"
+  },
+  "dynamic.note.preview-truncated": {
+    "compact": "详情",
+    "full": "{text}\n… 预览截断；导出仍保留完整投影。"
+  },
+  "dynamic.note.save-hint": {
+    "compact": "详情",
+    "full": "{state} · Ctrl+S 保存"
+  },
+  "dynamic.note.source": {
+    "compact": "详情",
+    "full": "来源：{label}"
+  },
+  "dynamic.note.source-identity": {
+    "compact": "详情",
+    "full": "{title} · 文献修订 {item_revision} · 笔记修订 {note_revision} · 笔记 ID {note_id} · 块 {block}"
+  },
+  "dynamic.note.table-size": {
+    "compact": "详情",
+    "full": "结构表格：{columns} 列，{rows} 行数据；第 1 行是表头。读取/保存单元格支持竖线及换行，不解析分隔符。"
+  },
+  "dynamic.note.version-blocks": {
+    "compact": "详情",
+    "full": "版本 {revision} · {count} 个块"
+  },
+  "dynamic.ocr.executable-review": {
+    "compact": "详情",
+    "full": "{path}\n将运行该程序处理 PDF 渲染的图像；仅选择可信 Tesseract 安装。无外部 OCR 网络服务。"
+  },
+  "dynamic.ocr.page-status": {
+    "compact": "详情",
+    "full": "第 {page} 页 · {status}"
+  },
+  "dynamic.ocr.reset-review": {
+    "compact": "详情",
+    "full": "将移除当前修订 {revision} 的有效覆盖，创建新文献修订，保留历史纠正记录与原件。必要时重新执行本页 OCR。可通过文献历史修订恢复旧版本（包括该版本的其他数据）。"
+  },
+  "dynamic.organization.committed": {
+    "compact": "详情",
+    "full": "{message}已提交为新组织修订。"
+  },
+  "dynamic.organization.current": {
+    "compact": "详情",
+    "full": "当前分类：{collection}"
+  },
+  "dynamic.organization.destination": {
+    "compact": "详情",
+    "full": "移动目标：{destination}"
+  },
+  "dynamic.organization.more": {
+    "compact": "详情",
+    "full": "（另{count}项）"
+  },
+  "dynamic.organization.progress": {
+    "compact": "详情",
+    "full": "分类成员 {current}/{total}"
+  },
+  "dynamic.organization.read-failed": {
+    "compact": "详情",
+    "full": "组织配置读取失败；未自动覆盖：{error}"
+  },
+  "dynamic.organization.removed": {
+    "compact": "详情",
+    "full": "{name}（已移除）"
+  },
+  "dynamic.organization.review-items": {
+    "compact": "详情",
+    "full": "{count} 个文献的分类更改待确认；不删除原文献"
+  },
+  "dynamic.organization.review-membership": {
+    "compact": "详情",
+    "full": "{count} 项分类成员变更待确认"
+  },
+  "dynamic.organization.revision-count": {
+    "compact": "详情",
+    "full": "修订 {revision} · 分类 {collections} · 保存搜索 {searches}"
+  },
+  "dynamic.organization.revision-title": {
+    "compact": "详情",
+    "full": "{title} · 修订 {revision}"
+  },
+  "dynamic.organization.unrestored": {
+    "compact": "详情",
+    "full": "{name}（未恢复定义）"
+  },
+  "dynamic.organization.unrestored-id": {
+    "compact": "详情",
+    "full": "未恢复分类定义 {id}"
+  },
+  "dynamic.package.export-saved": {
+    "compact": "详情",
+    "full": "导出已保存文献：{title}"
+  },
+  "dynamic.package.exported": {
+    "compact": "详情",
+    "full": "文献包已导出：{path}"
+  },
+  "dynamic.package.restore-review": {
+    "compact": "详情",
+    "full": "当前修订 {current} → 从历史修订 {revision} 恢复为新修订：{title}；{attachments} 原附件、{notes} 笔记、{annotations} 批注。既有历史不覆盖。"
+  },
+  "dynamic.pdf.batch-failed": {
+    "compact": "详情",
+    "full": "本批未提交：{error}"
+  },
+  "dynamic.pdf.index-progress": {
+    "compact": "详情",
+    "full": "PDF 页索引 · 第 {page}/{total} 页 · 已提交 {committed} 批 / 当前 {ranges} 个覆盖范围；取消保留已提交页"
+  },
+  "dynamic.pdf.index-result": {
+    "compact": "详情",
+    "full": "{state}：已提交 {committed} 批 / 当前 {processed} 个覆盖范围；{pending} 个 PDF 任务待继续。已提交进度跨重启保留。{issue}"
+  },
+  "dynamic.pdf.read-progress": {
+    "compact": "详情",
+    "full": "PDF 正在读取第 {page}/{total} 页 · 已提交 {committed} 批"
+  },
+  "dynamic.plugin.catalog": {
+    "compact": "详情",
+    "full": "已核验安装摘要 {digest} · {count} 条插件声明"
+  },
+  "dynamic.plugin.catalog-digests": {
+    "compact": "详情",
+    "full": "安装摘要 {install} · 菜单目录摘要 {catalog}"
+  },
+  "dynamic.plugin.command": {
+    "compact": "详情",
+    "full": "插件命令：{label}"
+  },
+  "dynamic.plugin.command-id": {
+    "compact": "详情",
+    "full": "插件 {id} · 版本 {version} · 命令 {command} · {target}"
+  },
+  "dynamic.plugin.declaration": {
+    "compact": "详情",
+    "full": "插件声明 · {target} · {groups} · ID {id}"
+  },
+  "dynamic.plugin.exact-items": {
+    "compact": "详情",
+    "full": "{count} 个确切文献"
+  },
+  "dynamic.plugin.field": {
+    "compact": "详情",
+    "full": "插件字段 · {label}"
+  },
+  "dynamic.plugin.field-snapshot": {
+    "compact": "详情",
+    "full": "{plugin} · {version} · 已审阅修订的只读快照；不在滚动或选择时运行插件，不自动刷新。"
+  },
+  "dynamic.plugin.grant-digest": {
+    "compact": "详情",
+    "full": "一次性授权摘要 {digest} · 到期 Unix {expires} · 权限 {permissions}"
+  },
+  "dynamic.plugin.identity": {
+    "compact": "详情",
+    "full": "插件 ID {id} · 已核验安装内容 SHA256 {digest}"
+  },
+  "dynamic.plugin.installed": {
+    "compact": "详情",
+    "full": "已安装 {name}；未运行"
+  },
+  "dynamic.plugin.item-digest": {
+    "compact": "详情",
+    "full": "{id} · 修订 {revision} · SHA256 {digest}"
+  },
+  "dynamic.plugin.package-report": {
+    "compact": "详情",
+    "full": "{id} · SHA256 {digest} · 权限 {permissions} · 展开 {bytes} 字节 · 最大条目 {largest} · {files} 文件"
+  },
+  "dynamic.plugin.review-identity": {
+    "compact": "详情",
+    "full": "插件 {name} · ID {id} · 版本 {version}"
+  },
+  "dynamic.plugin.revision": {
+    "compact": "详情",
+    "full": "{id} · 修订 {revision}"
+  },
+  "dynamic.plugin.scope-count": {
+    "compact": "详情",
+    "full": "仅 {count} 个明确文献（{selected} 个选中文献 + {tabs} 个已保存阅读/笔记标签去重后）；严格 OS 沙箱，不提供未授权其他文献、原始本机目录、未保存草稿、网络或写入能力。"
+  },
+  "dynamic.plugin.scope-permissions": {
+    "compact": "详情",
+    "full": "权限：所选文献元数据、笔记与批注只读{context}{citations}。每条绑定所审阅的文献修订；执行前重新严验安装摘要和全部文献身份。无沙箱时拒绝，绝不自动回退。"
+  },
+  "dynamic.plugin.single-grant": {
+    "compact": "详情",
+    "full": "一次性授权 {digest}"
+  },
+  "dynamic.plugin.static-review": {
+    "compact": "详情",
+    "full": "静态审阅 {name} {version}"
+  },
+  "dynamic.plugin.trusted-confirm": {
+    "compact": "详情",
+    "full": "{id} {version}\n没有 OS 沙箱，Node 权限限制不能防止所有网络或系统访问。仅对你信任并审查过的代码授权。只读文献接口。"
+  },
+  "dynamic.plugin.verified": {
+    "compact": "详情",
+    "full": "已核验安装 SHA256 {digest}"
+  },
+  "dynamic.publication.chapter-block": {
+    "compact": "详情",
+    "full": "章节 {chapter}/{chapters} · 块 {start}–{end} / {total}"
+  },
+  "dynamic.publication.embedded-media": {
+    "compact": "详情",
+    "full": "内嵌媒体资源：{label} · {media_type} · {resource}（本版语义预览；不自动播放）"
+  },
+  "dynamic.publication.image": {
+    "compact": "详情",
+    "full": "图片：{alt}"
+  },
+  "dynamic.publication.toc-error": {
+    "compact": "详情",
+    "full": "目录无法解析：{error}；仍可逐章阅读。"
+  },
+  "dynamic.publication.toc-source": {
+    "compact": "详情",
+    "full": "目录来源 {source} · {count} 条"
+  },
+  "dynamic.publication.verified-block": {
+    "compact": "详情",
+    "full": "已核验原件 v{version} · 原生语义块 {block} UTF-8 字节 {start}–{end}"
+  },
+  "dynamic.publication.verified-window": {
+    "compact": "详情",
+    "full": "已核验原件 v{version} · 原生语义块 {block} 索引字节 {start}–{end}；当前仅显示命中附近原文字节 {from}–{to}"
+  },
+  "dynamic.reader.annotated-pdf-partial": {
+    "compact": "信息",
+    "full": "已导出 {count} 条；{omitted} 条不支持或未定位的批注仅保留于 .lit 文献单元。新 PDF：{path}"
+  },
+  "dynamic.reader.no-exportable-annotations": {
+    "compact": "信息",
+    "full": "没有可导出的定位批注（{omitted} 条不支持或未定位）。.lit 文献单元保留所有批注。"
+  },
+  "dynamic.reader.annotated-pdf-exported": {
+    "compact": "详情",
+    "full": "已导出带 {count} 条定位批注的新 PDF：{path}。原件校验未变化。"
+  },
+  "dynamic.reader.external-version": {
+    "compact": "详情",
+    "full": "{name}（外部完整展示版本）"
+  },
+  "dynamic.reader.page": {
+    "compact": "详情",
+    "full": "第 {page} 页"
+  },
+  "dynamic.reader.region-note-saved": {
+    "compact": "详情",
+    "full": "独立 PNG 截图和精确来源定位已保存为结构化笔记 {id}；原 PDF 未修改。"
+  },
+  "dynamic.reader.selection-text-error": {
+    "compact": "详情",
+    "full": "选区文字提取失败；无文字时可切换区域模式：{error}"
+  },
+  "dynamic.reader.text-unavailable": {
+    "compact": "详情",
+    "full": "文字不可用：{warning}"
+  },
+  "dynamic.record.annotation-edit": {
+    "compact": "详情",
+    "full": "批注 {id} · 文献修订 {revision} · 原件版本 {version}。仅修改文字与说明，定位、几何、颜色及来源完整保留。"
+  },
+  "dynamic.record.annotation-remove": {
+    "compact": "详情",
+    "full": "移除独立批注 {id}（可从文献历史恢复）"
+  },
+  "dynamic.record.commit-review": {
+    "compact": "详情",
+    "full": "文献修订 {revision}；提交时重验记录和修订。原件、不相关记录及历史不会覆写。"
+  },
+  "dynamic.record.new-comment": {
+    "compact": "详情",
+    "full": "新说明：{comment}"
+  },
+  "dynamic.record.new-note": {
+    "compact": "详情",
+    "full": "新笔记：{note}"
+  },
+  "dynamic.record.new-text": {
+    "compact": "详情",
+    "full": "新文字：{text}"
+  },
+  "dynamic.record.note-edit": {
+    "compact": "详情",
+    "full": "笔记 {id} · 文献修订 {revision}。独立保存，原件与此前历史不变。"
+  },
+  "dynamic.record.note-remove": {
+    "compact": "详情",
+    "full": "移除笔记 {id}（保留历史及资源，可按 UUID 查找恢复）"
+  },
+  "dynamic.record.note-restore": {
+    "compact": "详情",
+    "full": "从文献历史修订 {revision} 单独恢复笔记 {id}。保留当前其他记录和全部历史。"
+  },
+  "dynamic.record.old-comment": {
+    "compact": "详情",
+    "full": "原说明：{comment}"
+  },
+  "dynamic.record.old-note": {
+    "compact": "详情",
+    "full": "原笔记：{note}"
+  },
+  "dynamic.record.old-text": {
+    "compact": "详情",
+    "full": "原文字：{text}"
+  },
+  "dynamic.record.preview-truncated": {
+    "compact": "详情",
+    "full": "{text}…（预览截断）"
+  },
+  "dynamic.recovery.coverage-unavailable": {
+    "compact": "详情",
+    "full": "原件正文覆盖摘要不可用：{error}"
+  },
+  "dynamic.recovery.digests": {
+    "compact": "详情",
+    "full": "目录 SHA {catalog}\n存储 SHA {storage}\n父代 SHA {parent}\n历史清单 SHA {history}"
+  },
+  "dynamic.recovery.discovered-issue": {
+    "compact": "详情",
+    "full": "\n发现异常 {id}: {reason}"
+  },
+  "dynamic.recovery.discovery": {
+    "compact": "详情",
+    "full": "独立发现 {verified} 个已认证文献 · {unpublished} 个未提交 · {issues} 项异常；组织控制 {organization}。不代表旧全库原子快照。"
+  },
+  "dynamic.recovery.discovery-summary": {
+    "compact": "详情",
+    "full": "已认证 {verified} · 未提交 {unpublished} · 异常 {issues} · 组织控制 {organization}"
+  },
+  "dynamic.recovery.generation": {
+    "compact": "详情",
+    "full": "文献 {id} · 目录计划 {plan} · 存储代 {generation} · 父代 {parent}"
+  },
+  "dynamic.recovery.index-incomplete": {
+    "compact": "详情",
+    "full": "⚠ 原生索引未完整恢复：{warning}"
+  },
+  "dynamic.recovery.index-pending": {
+    "compact": "详情",
+    "full": "{count} 个文献等待原生索引"
+  },
+  "dynamic.recovery.index-warning": {
+    "compact": "详情",
+    "full": "\n原生派生索引警告：{warning}"
+  },
+  "dynamic.recovery.last-rebuild": {
+    "compact": "详情",
+    "full": "最近一次本机重建：{summary}"
+  },
+  "dynamic.recovery.ocr-unavailable": {
+    "compact": "详情",
+    "full": "OCR 未就绪：{error}"
+  },
+  "dynamic.recovery.organization-issue": {
+    "compact": "详情",
+    "full": "\n组织问题：{error}"
+  },
+  "dynamic.recovery.pdfium-unavailable": {
+    "compact": "详情",
+    "full": "PDFium 未就绪：{error}"
+  },
+  "dynamic.recovery.plan-files": {
+    "compact": "详情",
+    "full": "计划 {plan} · {files} 文件"
+  },
+  "dynamic.recovery.prepublish-progress": {
+    "compact": "详情",
+    "full": "发布前完整校验 {current}/{total}"
+  },
+  "dynamic.recovery.proof-summary": {
+    "compact": "详情",
+    "full": "只读修复证明：{revisions} 个历史修订，{objects} 个对象验证；未提交"
+  },
+  "dynamic.recovery.read-only-proof": {
+    "compact": "详情",
+    "full": "只读修复证明：此操作没有提交或删除任何远端对象。\n仅当旧客户端已独立隔离，且当前认证根、目录和历史证明在重新获取锁后完全匹配，才可显式维护修复。\n{proof}"
+  },
+  "dynamic.recovery.report-failed": {
+    "compact": "详情",
+    "full": "报告未保存：{error}"
+  },
+  "dynamic.recovery.report-path": {
+    "compact": "详情",
+    "full": "\n完整本机报告：{path}"
+  },
+  "dynamic.recovery.report-unsaved": {
+    "compact": "详情",
+    "full": "\n报告未保存：{error}"
+  },
+  "dynamic.recovery.unpublished": {
+    "compact": "详情",
+    "full": "\n未提交：{id}"
+  },
+  "dynamic.recovery.verified-counts": {
+    "compact": "详情",
+    "full": "认证 {revisions} 历史修订、{objects} 对象、{bytes} 密文字节；直连源 {direct} / {mapped}；旧原始对象存在 {present} / 缺失 {absent}；映射页 {pages}"
+  },
+  "dynamic.settings.read-failed": {
+    "compact": "详情",
+    "full": "配置读取失败（未覆盖）：{error}"
+  },
+  "dynamic.sync.authenticated-metadata": {
+    "compact": "详情",
+    "full": "认证目录元数据\n{title}\n文献 ID {id} · 修订 {revision} · {state}\n{attachments} 附件 · {notes} 笔记 · {annotations} 批注\n{metadata}"
+  },
+  "dynamic.sync.catalog-count": {
+    "compact": "详情",
+    "full": "目录 {catalog} · {count} 条"
+  },
+  "dynamic.sync.conflict-identities": {
+    "compact": "详情",
+    "full": "本地树 {local} · 远端计划 {remote}"
+  },
+  "dynamic.sync.detach-transaction": {
+    "compact": "详情",
+    "full": "事务 {tx}。只解除活动指针，保留证据和候选，不回滚已提交远端或本地版本。随后必须重新预览。"
+  },
+  "dynamic.sync.divergent-candidate": {
+    "compact": "详情",
+    "full": "分歧候选保留：{path}"
+  },
+  "dynamic.sync.exact-current": {
+    "compact": "详情",
+    "full": "文献 {id} 已是确切远端版本"
+  },
+  "dynamic.sync.first-remote": {
+    "compact": "详情",
+    "full": "独立远端首版已提交：{plan}；尚未发布全库目录"
+  },
+  "dynamic.sync.fulltext-rebuild": {
+    "compact": "详情",
+    "full": "{message}；PDF/OCR 全文可按需重建"
+  },
+  "dynamic.sync.incremental-recovery": {
+    "compact": "详情",
+    "full": "文献 {id} 已按确切父计划增量恢复；原件不重复下载"
+  },
+  "dynamic.sync.inspection-summary": {
+    "compact": "详情",
+    "full": "周期 {days} 天 · {state} · {last_success}；上次尝试 {attempt}（Unix 秒）· 上次检查目录 {catalog}"
+  },
+  "dynamic.sync.interval": {
+    "compact": "详情",
+    "full": "本机巡检间隔已设为 {days} 天；不会自动联网"
+  },
+  "dynamic.sync.item-recovered": {
+    "compact": "详情",
+    "full": "独立文献 {id} 已恢复，删除标记按原历史保留"
+  },
+  "dynamic.sync.organization-error": {
+    "compact": "详情",
+    "full": "组织定义：{error}"
+  },
+  "dynamic.sync.organization-review": {
+    "compact": "详情",
+    "full": "计划 {plan} · 分类定义 {collections} · 搜索定义 {searches}。这仅生成批准证明；点击全库同步确认提交后才按确切快照验证并发布。双方历史保留。"
+  },
+  "dynamic.sync.preview": {
+    "compact": "详情",
+    "full": "预览 {preview} · 远程目录 {catalog}"
+  },
+  "dynamic.sync.preview-limit": {
+    "compact": "详情",
+    "full": "元数据预览上限 16 MiB；完整文献恢复不受此预览限制：{name}"
+  },
+  "dynamic.sync.structure-error": {
+    "compact": "详情",
+    "full": "结构校验：{error}"
+  },
+  "dynamic.sync.superseded": {
+    "compact": "详情",
+    "full": "已被结构选择 {choice} 取代；无需再选"
+  },
+  "dynamic.sync.unknown-previous": {
+    "compact": "详情",
+    "full": "{label}: 未知旧版本（不等于空组织）"
+  },
+  "dynamic.sync.unresolved": {
+    "compact": "详情",
+    "full": "暂不可提交：尚有 {count} 项文献冲突缺少本机合并证明与推送批准，库级组织{state}。"
+  },
+  "dynamic.sync.v1-recovery": {
+    "compact": "详情",
+    "full": "文献 {id} 已按 V1 前缀校验恢复"
+  },
+  "dynamic.sync.v2-candidate": {
+    "compact": "详情",
+    "full": "V2 追加候选已保留：{path}"
+  },
+  "dynamic.sync.verified-remote": {
+    "compact": "详情",
+    "full": "远端目录已认证：{count} 条文献（包括删除标记）"
+  },
+  "dynamic.trash.current": {
+    "compact": "详情",
+    "full": "文献 {id} · 当前为删除标记"
+  },
+  "dynamic.trash.loaded": {
+    "compact": "详情",
+    "full": "已载入 {count} 项删除标记（最多100项一页）"
+  },
+  "dynamic.trash.restore-review": {
+    "compact": "详情",
+    "full": "当前删除修订 {current} → 活动历史 {history}。两个修订身份均绑定，确认时重新核验。"
+  },
+  "edit-abstract": {
+    "compact": "编辑",
+    "full": "编辑摘要"
+  },
+  "edit-annotation": {
+    "compact": "编辑",
+    "full": "编辑独立批注"
+  },
+  "edit-note": {
+    "compact": "编辑",
+    "full": "编辑笔记"
+  },
+  "edit-tags": {
+    "compact": "编辑",
+    "full": "编辑标签"
+  },
+  "epub-toc-toggle": {
+    "compact": "展开",
+    "full": "展开电子书目录"
+  },
+  "epub-toc-toggle-collapse": {
+    "compact": "收起",
+    "full": "收起电子书目录"
+  },
+  "export-lit": {
+    "compact": "导出",
+    "full": "导出完整 .lit"
+  },
+  "external-session": {
+    "compact": "外读",
+    "full": "外部只读/另存监测"
+  },
+  "feed-import": {
+    "compact": "导入",
+    "full": "导入"
+  },
+  "feed-lookup": {
+    "compact": "读取",
+    "full": "读取"
+  },
+  "field.abstract": {
+    "compact": "摘要",
+    "full": "摘要"
+  },
+  "field.arxiv": {
+    "compact": "标识",
+    "full": "arXiv"
+  },
+  "field.attachments": {
+    "compact": "附件",
+    "full": "附件"
+  },
+  "field.citation_key": {
+    "compact": "引键",
+    "full": "引用键"
+  },
+  "field.collections": {
+    "compact": "分类",
+    "full": "旧分类"
+  },
+  "field.creators": {
+    "compact": "作者",
+    "full": "作者"
+  },
+  "field.date": {
+    "compact": "日期",
+    "full": "日期"
+  },
+  "field.doi": {
+    "compact": "标识",
+    "full": "DOI"
+  },
+  "field.edition": {
+    "compact": "版次",
+    "full": "版次"
+  },
+  "field.isbn": {
+    "compact": "书号",
+    "full": "ISBN"
+  },
+  "field.issn": {
+    "compact": "刊号",
+    "full": "ISSN"
+  },
+  "field.issue": {
+    "compact": "期号",
+    "full": "期"
+  },
+  "field.item_type": {
+    "compact": "类型",
+    "full": "类型"
+  },
+  "field.journal_abbreviation": {
+    "compact": "缩写",
+    "full": "期刊缩写"
+  },
+  "field.language": {
+    "compact": "语言",
+    "full": "语言"
+  },
+  "field.page": {
+    "compact": "页码",
+    "full": "页码"
+  },
+  "field.pmid": {
+    "compact": "标识",
+    "full": "PMID"
+  },
+  "field.publication": {
+    "compact": "出版",
+    "full": "出版物"
+  },
+  "field.publisher": {
+    "compact": "出版",
+    "full": "出版社"
+  },
+  "field.publisher_place": {
+    "compact": "地点",
+    "full": "出版地"
+  },
+  "field.short_title": {
+    "compact": "简称",
+    "full": "简称"
+  },
+  "field.source": {
+    "compact": "来源",
+    "full": "来源"
+  },
+  "field.tags": {
+    "compact": "标签",
+    "full": "标签"
+  },
+  "field.title": {
+    "compact": "标题",
+    "full": "标题"
+  },
+  "field.url": {
+    "compact": "网址",
+    "full": "网址"
+  },
+  "field.uuid": {
+    "compact": "标识",
+    "full": "文献 UUID"
+  },
+  "field.volume": {
+    "compact": "卷号",
+    "full": "卷"
+  },
+  "field.year": {
+    "compact": "年份",
+    "full": "年份"
+  },
+  "filter-apply": {
+    "compact": "搜索",
+    "full": "搜索"
+  },
+  "filter-apply-searching": {
+    "compact": "检索",
+    "full": "检索中"
+  },
+  "footer.coverage-incomplete": {
+    "compact": "待补",
+    "full": "正文覆盖未完成"
+  },
+  "footer.index-ready": {
+    "compact": "就绪",
+    "full": "索引就绪"
+  },
+  "footer.indexing": {
+    "compact": "索引",
+    "full": "索引构建中"
+  },
+  "footer.item": {
+    "compact": "文献",
+    "full": "篇"
+  },
+  "footer.items": {
+    "compact": "文献",
+    "full": "篇"
+  },
+  "footer.library": {
+    "compact": "文献",
+    "full": "文献库"
+  },
+  "force-library-scrub": {
+    "compact": "巡检",
+    "full": "立即全库巡检"
+  },
+  "gate-confirm-repair": {
+    "compact": "确认",
+    "full": "明确提交此已审阅门控修复（不删除）"
+  },
+  "gate-old-client-attestation": {
+    "compact": "隔离",
+    "full": "我已独立隔离所有旧客户端和非协议写入者"
+  },
+  "gate-old-client-attestation-isolate": {
+    "compact": "隔离",
+    "full": "✓ 我已独立隔离旧客户端（再次点击取消）",
+    "selected": true
+  },
+  "gate-review-cancel": {
+    "compact": "取消",
+    "full": "放弃此证明（不写入）"
+  },
+  "hide-library-profiles": {
+    "compact": "关闭",
+    "full": "关闭"
+  },
+  "hide-note-history": {
+    "compact": "关闭",
+    "full": "关闭"
+  },
+  "history-note-id": {
+    "compact": "搜索",
+    "full": "按 UUID 查找历史或已移除笔记"
+  },
+  "import-package": {
+    "compact": "导入",
+    "full": "导入 .lit"
+  },
+  "independent-create-new-catalog": {
+    "compact": "创建",
+    "full": "确认创建全新认证库目录"
+  },
+  "independent-discover": {
+    "compact": "搜索",
+    "full": "查找"
+  },
+  "independent-recover": {
+    "compact": "恢复",
+    "full": "确认恢复已认证全部及重建索引"
+  },
+  "independent-recover-restore": {
+    "compact": "恢复",
+    "full": "明确恢复已认证部分"
+  },
+  "index-progress-close": {
+    "compact": "关闭",
+    "full": "关闭已完成进度"
+  },
+  "index-progress-collapse": {
+    "compact": "收起",
+    "full": "收起进度详情"
+  },
+  "index-progress-collapse-expand": {
+    "compact": "展开",
+    "full": "展开进度详情"
+  },
+  "inline-mark": {
+    "compact": "链接",
+    "full": "添加链接"
+  },
+  "insert-note-citation": {
+    "compact": "引用",
+    "full": "插入来源引用"
+  },
+  "inspect-plaintext-cursors": {
+    "compact": "读取",
+    "full": "读取续传进度"
+  },
+  "inspect-save": {
+    "compact": "检查",
+    "full": "检查副本与原件"
+  },
+  "inspector-visibility": {
+    "compact": "详情",
+    "full": "显示 / 隐藏详情"
+  },
+  "install-plugin": {
+    "compact": "安装",
+    "full": "安装 XPI"
+  },
+  "item-note-backlinks": {
+    "compact": "引用",
+    "full": "查看此文献的反向引用"
+  },
+  "item-type.article": {
+    "compact": "文章",
+    "full": "文章"
+  },
+  "item-type.audio": {
+    "compact": "音频",
+    "full": "音频"
+  },
+  "item-type.book": {
+    "compact": "书籍",
+    "full": "书籍"
+  },
+  "item-type.chapter": {
+    "compact": "章节",
+    "full": "书籍章节"
+  },
+  "item-type.conference-paper": {
+    "compact": "会议",
+    "full": "会议论文"
+  },
+  "item-type.dataset": {
+    "compact": "数据",
+    "full": "数据集"
+  },
+  "item-type.document": {
+    "compact": "文档",
+    "full": "文档"
+  },
+  "item-type.journal-article": {
+    "compact": "期刊",
+    "full": "期刊论文"
+  },
+  "item-type.literature": {
+    "compact": "文献",
+    "full": "文献"
+  },
+  "item-type.manuscript": {
+    "compact": "手稿",
+    "full": "手稿"
+  },
+  "item-type.patent": {
+    "compact": "专利",
+    "full": "专利"
+  },
+  "item-type.report": {
+    "compact": "报告",
+    "full": "报告"
+  },
+  "item-type.thesis": {
+    "compact": "论文",
+    "full": "学位论文"
+  },
+  "item-type.video": {
+    "compact": "视频",
+    "full": "视频"
+  },
+  "item-type.webpage": {
+    "compact": "网页",
+    "full": "网页"
+  },
+  "library-backup-export": {
+    "compact": "备份",
+    "full": "备份"
+  },
+  "library-backup-merge": {
+    "compact": "此库",
+    "full": "恢复到此库"
+  },
+  "library-backup-new": {
+    "compact": "新库",
+    "full": "恢复到新库"
+  },
+  "library-backup-verify": {
+    "compact": "校验",
+    "full": "校验"
+  },
+  "library-profiles": {
+    "compact": "配置",
+    "full": "文献库配置"
+  },
+  "list-plugins": {
+    "compact": "刷新",
+    "full": "刷新"
+  },
+  "literal-phrase-mode": {
+    "compact": "短语",
+    "full": "普通搜索 · 切换连续字面短语"
+  },
+  "literal-phrase-mode-phrase": {
+    "compact": "短语",
+    "full": "✓ 连续字面短语（保留空格）",
+    "selected": true
+  },
+  "load-dav-profile": {
+    "compact": "读取",
+    "full": "读取"
+  },
+  "lookup-metadata": {
+    "compact": "搜索",
+    "full": "查询公开元数据"
+  },
+  "maintenance.backing-up": {
+    "compact": "备份",
+    "full": "正在独立备份并验证全部历史…"
+  },
+  "maintenance.backup": {
+    "compact": "备份",
+    "full": "独立备份并验证完整文献历史"
+  },
+  "maintenance.check": {
+    "compact": "检查",
+    "full": "只读检查可整理元数据"
+  },
+  "maintenance.check-first": {
+    "compact": "检查",
+    "full": "请先检查并审阅当前文献。"
+  },
+  "maintenance.checking": {
+    "compact": "检查",
+    "full": "正在检查远端元数据…"
+  },
+  "maintenance.copy": {
+    "compact": "整理",
+    "full": "复制整理元数据，不删除原路径"
+  },
+  "maintenance.copying": {
+    "compact": "整理",
+    "full": "正在复制并验证元数据…"
+  },
+  "maintenance.details": {
+    "compact": "详情",
+    "full": "审阅精确对象、版本、路径和校验凭证"
+  },
+  "maintenance.empty": {
+    "compact": "完成",
+    "full": "暂无可执行的整理或回收；请查看详情。"
+  },
+  "maintenance.invalid": {
+    "compact": "异常",
+    "full": "验证结果不一致，保留数据并检查详情。"
+  },
+  "maintenance.isolate": {
+    "compact": "隔离",
+    "full": "确认所有不兼容或非协作旧设备已升级或隔离"
+  },
+  "maintenance.isolate-confirm": {
+    "compact": "隔离",
+    "full": "只有确认所有不兼容、非协作旧设备均已升级或隔离后才继续。"
+  },
+  "maintenance.isolate-required": {
+    "compact": "隔离",
+    "full": "先打开详情审阅对象，并明确确认旧设备已升级或隔离。"
+  },
+  "maintenance.new-backup": {
+    "compact": "备份",
+    "full": "请选择文献库之外、尚不存在的备份目录。"
+  },
+  "maintenance.open-backup": {
+    "compact": "备份",
+    "full": "请选择已有的独立历史备份目录。"
+  },
+  "maintenance.pending": {
+    "compact": "等待",
+    "full": "先完成待处理同步或后台任务。"
+  },
+  "maintenance.reclaim": {
+    "compact": "回收",
+    "full": "回收已验证的冗余副本"
+  },
+  "maintenance.reclaiming": {
+    "compact": "回收",
+    "full": "正在回收已审阅冗余副本…"
+  },
+  "maintenance.select": {
+    "compact": "选择",
+    "full": "请选择当前文献（不要使用诊断栏的其他文献 ID）。"
+  },
+  "maintenance.stale": {
+    "compact": "刷新",
+    "full": "文献、连接或远端状态已变化，请重新检查。"
+  },
+  "maintenance.verify": {
+    "compact": "验证",
+    "full": "打开已有独立备份并验证（可继续中断回收）"
+  },
+  "maintenance.verifying": {
+    "compact": "验证",
+    "full": "正在验证独立备份和当前版本…"
+  },
+  "mark-bold": {
+    "compact": "粗体",
+    "full": "B"
+  },
+  "mark-clear": {
+    "compact": "清空",
+    "full": "清除格式"
+  },
+  "mark-code": {
+    "compact": "代码",
+    "full": "<>"
+  },
+  "mark-italic": {
+    "compact": "斜体",
+    "full": "I"
+  },
+  "mark-strike": {
+    "compact": "删除",
+    "full": "S"
+  },
+  "mark-underline": {
+    "compact": "下划",
+    "full": "U"
+  },
+  "mcp-prompts-toggle": {
+    "compact": "提示",
+    "full": "内置 MCP 提示词（* 必填）"
+  },
+  "mcp.mutation.batch": {
+    "compact": "批量",
+    "full": "批量元数据变更"
+  },
+  "mcp.mutation.batch-model": {
+    "compact": "独立",
+    "full": "每篇独立提交；可能部分完成。中止仅停止未提交项，不撤销已提交修订。"
+  },
+  "mcp.mutation.attachment": {
+    "compact": "附件",
+    "full": "新增原始附件"
+  },
+  "mcp.mutation.trash": {
+    "compact": "回收",
+    "full": "移至回收站（保留原件与历史）"
+  },
+  "mcp-approve": {
+    "compact": "授权",
+    "full": "确认授权"
+  },
+  "mcp-audit": {
+    "compact": "审计",
+    "full": "审计"
+  },
+  "mcp-confirm-remove": {
+    "compact": "移除",
+    "full": "确认移除"
+  },
+  "mcp-deny": {
+    "compact": "拒绝",
+    "full": "拒绝"
+  },
+  "mcp-remove-cancel": {
+    "compact": "取消",
+    "full": "取消"
+  },
+  "mcp-review-remove": {
+    "compact": "移除",
+    "full": "移除"
+  },
+  "mcp-revoke-all": {
+    "compact": "撤销",
+    "full": "撤销全部"
+  },
+  "mcp-toggle": {
+    "compact": "启动",
+    "full": "启动 MCP"
+  },
+  "mcp-toggle-stop": {
+    "compact": "停止",
+    "full": "停止 MCP"
+  },
+  "mcp-write-mode": {
+    "compact": "只读",
+    "full": "只读模式"
+  },
+  "mcp-write-mode-readonly": {
+    "compact": "只读",
+    "full": "MCP 只读（默认）"
+  },
+  "mcp-write-mode-write": {
+    "compact": "写入",
+    "full": "逐次写入申请"
+  },
+  "mcp-write-mode-write-2": {
+    "compact": "写入",
+    "full": "MCP 可请求逐次写入"
+  },
+  "media": {
+    "compact": "播放",
+    "full": "内置媒体播放"
+  },
+  "media-mark": {
+    "compact": "保存",
+    "full": "保存当前位置批注"
+  },
+  "merge-paragraph": {
+    "compact": "合并",
+    "full": "合并上一段"
+  },
+  "meta-add-field": {
+    "compact": "添加",
+    "full": "添加书目字段"
+  },
+  "meta-bib-toggle": {
+    "compact": "展开",
+    "full": "展开专业书目字段（卷期页等）"
+  },
+  "meta-bib-toggle-collapse": {
+    "compact": "收起",
+    "full": "收起专业书目字段"
+  },
+  "meta-cancel": {
+    "compact": "取消",
+    "full": "放弃未提交元数据改动"
+  },
+  "meta-cancel-review": {
+    "compact": "返回",
+    "full": "返回元数据草稿"
+  },
+  "meta-confirm-review": {
+    "compact": "提交",
+    "full": "确认提交元数据改动"
+  },
+  "meta-edit": {
+    "compact": "编辑",
+    "full": "查看 / 编辑专业书目元数据"
+  },
+  "meta-save": {
+    "compact": "审阅",
+    "full": "审阅元数据改动"
+  },
+  "metadata-empty-value": {
+    "compact": "空值",
+    "full": "空"
+  },
+  "metadata-preview-truncated": {
+    "compact": "截断",
+    "full": "预览截断"
+  },
+  "metadata-review-empty": {
+    "compact": "无改",
+    "full": "无有效更改。"
+  },
+  "metadata-review-revision": {
+    "compact": "审阅",
+    "full": "修订 {revision}；提交时重新核验。"
+  },
+  "missing-choice": {
+    "compact": "未知",
+    "full": "缺少界面资源"
+  },
+  "modified": {
+    "compact": "登记",
+    "full": "登记另存版本"
+  },
+  "native-read": {
+    "compact": "阅读",
+    "full": "内置阅读"
+  },
+  "next-chapter": {
+    "compact": "后章",
+    "full": "下一章"
+  },
+  "next-chunk": {
+    "compact": "后段",
+    "full": "下一段"
+  },
+  "next-note-backlinks": {
+    "compact": "继续",
+    "full": "继续扫描"
+  },
+  "note-block-backlinks": {
+    "compact": "引用",
+    "full": "当前块反向引用"
+  },
+  "note-copy-link": {
+    "compact": "复制",
+    "full": "复制链接地址（不自动打开）"
+  },
+  "note-history": {
+    "compact": "历史",
+    "full": "笔记历史"
+  },
+  "note-image": {
+    "compact": "载入",
+    "full": "加载已授权本地图像预览"
+  },
+  "note-import-md": {
+    "compact": "导入",
+    "full": "导入 Markdown"
+  },
+  "note-next-page": {
+    "compact": "后组",
+    "full": "下一组"
+  },
+  "note-prev-page": {
+    "compact": "前组",
+    "full": "上一组"
+  },
+  "oauth.approved": {
+    "compact": "授权",
+    "full": "已确认 MCP 授权请求"
+  },
+  "oauth.approved-items": {
+    "compact": "文献",
+    "full": "授权时匹配文献数"
+  },
+  "oauth.callback": {
+    "compact": "回调",
+    "full": "完整回调地址"
+  },
+  "oauth.client-id": {
+    "compact": "标识",
+    "full": "客户端 ID"
+  },
+  "oauth.client-name": {
+    "compact": "客户",
+    "full": "客户端名称（自报，未经验证）"
+  },
+  "oauth.collection": {
+    "compact": "分类",
+    "full": "分类"
+  },
+  "oauth.collection-count": {
+    "compact": "分类",
+    "full": "分类数"
+  },
+  "oauth.collection-id": {
+    "compact": "标识",
+    "full": "原生 ID"
+  },
+  "oauth.collection-key": {
+    "compact": "精键",
+    "full": "精确键"
+  },
+  "oauth.collection-path": {
+    "compact": "路径",
+    "full": "完整路径"
+  },
+  "oauth.collection-status": {
+    "compact": "状态",
+    "full": "状态（原始值）"
+  },
+  "oauth.count-pending": {
+    "compact": "待定",
+    "full": "待确定"
+  },
+  "oauth.denied": {
+    "compact": "拒绝",
+    "full": "已拒绝 MCP 授权请求"
+  },
+  "oauth.expired": {
+    "compact": "失效",
+    "full": "授权请求已失效"
+  },
+  "oauth.heading": {
+    "compact": "授权",
+    "full": "MCP 访问申请"
+  },
+  "oauth.invalid-collection": {
+    "compact": "无效",
+    "full": "分类详情不匹配或过长"
+  },
+  "oauth.invalid-library": {
+    "compact": "路径",
+    "full": "文献库路径无法完整显示"
+  },
+  "oauth.library": {
+    "compact": "文库",
+    "full": "文献库路径"
+  },
+  "oauth.lifetime": {
+    "compact": "时限",
+    "full": "授权有效期（秒）"
+  },
+  "oauth.over-limit": {
+    "compact": "超限",
+    "full": "授权详情超出完整审阅范围"
+  },
+  "oauth.preparing": {
+    "compact": "核验",
+    "full": "正在核验 MCP 范围（尚未授权）"
+  },
+  "oauth.preparing-hint": {
+    "compact": "等待",
+    "full": "核验后再审阅授权；取消不影响其他授权。"
+  },
+  "oauth.original-attachments": {
+    "compact": "原件",
+    "full": "读取原始附件"
+  },
+  "oauth.original-attachments-allowed": {
+    "compact": "允许",
+    "full": "允许读取已授权文献的原始附件字节"
+  },
+  "oauth.original-attachments-denied": {
+    "compact": "禁止",
+    "full": "不允许读取原始附件字节"
+  },
+  "oauth.raw-scope": {
+    "compact": "权限",
+    "full": "完整 OAuth scope"
+  },
+  "oauth.read-only": {
+    "compact": "只读",
+    "full": "无（只读）"
+  },
+  "oauth.refresh": {
+    "compact": "刷新",
+    "full": "持续刷新"
+  },
+  "oauth.refresh-allowed": {
+    "compact": "允许",
+    "full": "允许明确授权的持续刷新"
+  },
+  "oauth.refresh-denied": {
+    "compact": "禁用",
+    "full": "仅短期访问"
+  },
+  "oauth.remaining": {
+    "compact": "剩余",
+    "full": "剩余"
+  },
+  "oauth.requested-writes": {
+    "compact": "写入",
+    "full": "请求的写入权限"
+  },
+  "oauth.resource": {
+    "compact": "资源",
+    "full": "资源"
+  },
+  "oauth.review-denied": {
+    "compact": "拒绝",
+    "full": "无法完整审阅，禁止授权"
+  },
+  "oauth.review-hint": {
+    "compact": "审阅",
+    "full": "仅授权可信客户端；写入仍须逐次确认。"
+  },
+  "oauth.scope": {
+    "compact": "范围",
+    "full": "授权范围"
+  },
+  "oauth.selected-collections": {
+    "compact": "分类",
+    "full": "指定分类（变更后重新核验）"
+  },
+  "oauth.verified": {
+    "compact": "核验",
+    "full": "已核验"
+  },
+  "oauth.whole-library": {
+    "compact": "整库",
+    "full": "整个文献库（授权期间的当前状态）"
+  },
+  "ocr-choose": {
+    "compact": "选择",
+    "full": "选择 Tesseract"
+  },
+  "ocr-choose-replace": {
+    "compact": "更换",
+    "full": "更换 Tesseract"
+  },
+  "ocr-edit": {
+    "compact": "编辑",
+    "full": "编辑并校正该页"
+  },
+  "ocr-entire": {
+    "compact": "索引",
+    "full": "建立 / 继续 OCR 页索引"
+  },
+  "ocr-review": {
+    "compact": "审阅",
+    "full": "审阅/修正本页索引"
+  },
+  "ocr-trust-path": {
+    "compact": "授权",
+    "full": "确认信任此绝对路径"
+  },
+  "open-backlink": {
+    "compact": "打开",
+    "full": "核验并查看来源块"
+  },
+  "open-conflict-candidate": {
+    "compact": "打开",
+    "full": "打开已认证候选目录"
+  },
+  "open-fulltext-report": {
+    "compact": "打开",
+    "full": "打开完整本机索引报告"
+  },
+  "open-independent-report": {
+    "compact": "打开",
+    "full": "打开完整本机恢复报告"
+  },
+  "open-library": {
+    "compact": "打开",
+    "full": "打开文献库目录"
+  },
+  "open-note-citation-picker": {
+    "compact": "引用",
+    "full": "插入文内来源引用"
+  },
+  "open-note-source-unit": {
+    "compact": "打开",
+    "full": "查看来源文献详情"
+  },
+  "open-other-library": {
+    "compact": "选择",
+    "full": "选择/新建独立库目录"
+  },
+  "open-readonly": {
+    "compact": "打开",
+    "full": "验证并打开只读副本"
+  },
+  "open-save": {
+    "compact": "打开",
+    "full": "打开另存目录"
+  },
+  "open-sync-review": {
+    "compact": "审阅",
+    "full": "审阅"
+  },
+  "org-merge-next": {
+    "compact": "后组",
+    "full": "下一组"
+  },
+  "org-merge-prev": {
+    "compact": "前组",
+    "full": "上一组"
+  },
+  "org-settings": {
+    "compact": "管理",
+    "full": "管理"
+  },
+  "org-settings-back": {
+    "compact": "返回",
+    "full": "返回"
+  },
+  "organization-merge-clear": {
+    "compact": "关闭",
+    "full": "关闭候选并清除批准"
+  },
+  "organization-merge-review": {
+    "compact": "审阅",
+    "full": "生成逐定义组织合并审阅"
+  },
+  "package-commit-export": {
+    "compact": "导出",
+    "full": "确认导出新 .lit 文件"
+  },
+  "package-commit-import": {
+    "compact": "导入",
+    "full": "确认校验并导入文献包"
+  },
+  "package-commit-recover": {
+    "compact": "恢复",
+    "full": "确认校验并恢复独立文献目录"
+  },
+  "package-path-browse": {
+    "compact": "浏览",
+    "full": "浏览文件/目录"
+  },
+  "package-path-cancel": {
+    "compact": "关闭",
+    "full": "关闭"
+  },
+  "palette-excerpt": {
+    "compact": "摘录",
+    "full": "摘录到笔记"
+  },
+  "palette-highlight": {
+    "compact": "高亮",
+    "full": "选区高亮批注"
+  },
+  "palette-underline": {
+    "compact": "下划",
+    "full": "选区下划线批注"
+  },
+  "paragraph-h1": {
+    "compact": "标题",
+    "full": "一级标题"
+  },
+  "paragraph-h2": {
+    "compact": "标题",
+    "full": "二级标题"
+  },
+  "paragraph-h3": {
+    "compact": "标题",
+    "full": "三级标题"
+  },
+  "paragraph-normal": {
+    "compact": "段落",
+    "full": "段落"
+  },
+  "pause-index": {
+    "compact": "继续",
+    "full": "继续自动补全"
+  },
+  "pause-index-pause": {
+    "compact": "暂停",
+    "full": "暂停自动补全"
+  },
+  "pdf-annotations": {
+    "compact": "批注",
+    "full": "浏览文献批注"
+  },
+  "pdf-outline": {
+    "compact": "目录",
+    "full": "浏览原 PDF 原生书签目录"
+  },
+  "pdf-outline-more": {
+    "compact": "更多",
+    "full": "显示下一组目录条目"
+  },
+  "pdf-outline-retry": {
+    "compact": "重试",
+    "full": "重试原 PDF 目录读取"
+  },
+  "pdf-thumbs": {
+    "compact": "缩略",
+    "full": "浏览文献缩略图"
+  },
+  "pick-acp-agent": {
+    "compact": "浏览",
+    "full": "浏览…"
+  },
+  "plain-copy-rich": {
+    "compact": "复制",
+    "full": "复制文本为结构化新笔记"
+  },
+  "play-toggle": {
+    "compact": "暂停",
+    "full": "暂停"
+  },
+  "play-toggle-play": {
+    "compact": "播放",
+    "full": "播放"
+  },
+  "plugin-citations": {
+    "compact": "审阅",
+    "full": "审阅所选文献、标签与引用导出"
+  },
+  "plugin-menu-discover": {
+    "compact": "审阅",
+    "full": "审阅并发现菜单"
+  },
+  "plugin-menu-load": {
+    "compact": "读取",
+    "full": "读取已发现菜单"
+  },
+  "plugin-review-command": {
+    "compact": "审阅",
+    "full": "审阅命令"
+  },
+  "plugin-review-provider": {
+    "compact": "审阅",
+    "full": "审阅字段计算"
+  },
+  "plugin-run": {
+    "compact": "运行",
+    "full": "运行（只读）"
+  },
+  "plugin-trust": {
+    "compact": "运行",
+    "full": "可信运行…"
+  },
+  "plugin-ui-context": {
+    "compact": "审阅",
+    "full": "审阅所选文献与保存标签"
+  },
+  "plugin-uninstall": {
+    "compact": "卸载",
+    "full": "卸载"
+  },
+  "prev-chapter": {
+    "compact": "前章",
+    "full": "上一章"
+  },
+  "prev-chunk": {
+    "compact": "前段",
+    "full": "上一段"
+  },
+  "preview-add-member": {
+    "compact": "预览",
+    "full": "预览将选中文献加入分类"
+  },
+  "preview-batch": {
+    "compact": "预览",
+    "full": "预览批量修改"
+  },
+  "preview-history": {
+    "compact": "预览",
+    "full": "预览"
+  },
+  "preview-remove-folder": {
+    "compact": "预览",
+    "full": "预览移除子树成员关系"
+  },
+  "preview-remove-member": {
+    "compact": "预览",
+    "full": "预览从此分类移除选中文献"
+  },
+  "preview-rename-folder": {
+    "compact": "预览",
+    "full": "预览子树重命名"
+  },
+  "profile-forget": {
+    "compact": "移除",
+    "full": "移除记录"
+  },
+  "profile-open": {
+    "compact": "打开",
+    "full": "打开独立窗口"
+  },
+  "pub-image": {
+    "compact": "图片",
+    "full": "显示已授权的本地图片"
+  },
+  "pub-link": {
+    "compact": "打开",
+    "full": "打开书内链接"
+  },
+  "quick-note-toggle": {
+    "compact": "笔记",
+    "full": "快速文本笔记"
+  },
+  "read-history-back": {
+    "compact": "后退",
+    "full": "← 历史"
+  },
+  "read-history-forward": {
+    "compact": "前进",
+    "full": "历史 →"
+  },
+  "read-pub": {
+    "compact": "阅读",
+    "full": "安全内置阅读"
+  },
+  "reader-ann-more": {
+    "compact": "编辑",
+    "full": "编辑当前批注"
+  },
+  "reader-annotation": {
+    "compact": "保存",
+    "full": "保存当前批注"
+  },
+  "reader-annotations-more": {
+    "compact": "更多",
+    "full": "更多批注"
+  },
+  "reader-area-image-note": {
+    "compact": "截图",
+    "full": "将选区截图保存为新结构化笔记"
+  },
+  "reader-clear": {
+    "compact": "清空",
+    "full": "清空选区或草稿"
+  },
+  "reader-close": {
+    "compact": "返回",
+    "full": "返回文献库"
+  },
+  "reader-comment": {
+    "compact": "批注",
+    "full": "创建或编辑批注"
+  },
+  "reader-excerpt": {
+    "compact": "摘录",
+    "full": "摘录选区到笔记"
+  },
+  "reader-fit": {
+    "compact": "适宽",
+    "full": "适合阅读窗口宽度"
+  },
+  "reader-highlight": {
+    "compact": "高亮",
+    "full": "创建高亮批注"
+  },
+  "reader-index": {
+    "compact": "索引",
+    "full": "建立 / 继续原生页索引"
+  },
+  "reader-jump": {
+    "compact": "跳转",
+    "full": "跳转到指定页码"
+  },
+  "reader-label.annotation.candidates-result": {
+    "compact": "状态",
+    "full": "批注候选已生成；仅可导入映射到未改变原件页面的新增标准批注，完整外部版本保留"
+  },
+  "reader-label.annotation.commit-job": {
+    "compact": "状态",
+    "full": "重新验证版本与候选 ID 后追加独立批注"
+  },
+  "reader-label.annotation.inspect-job": {
+    "compact": "状态",
+    "full": "检查外部 PDF 的独立批注候选"
+  },
+  "reader-label.annotation.unmapped": {
+    "compact": "状态",
+    "full": "未安全映射"
+  },
+  "reader-label.backlink.index-verified": {
+    "compact": "状态",
+    "full": "本机已验证反向索引"
+  },
+  "reader-label.backlink.open-job": {
+    "compact": "状态",
+    "full": "核验并打开精确来源笔记块"
+  },
+  "reader-label.backlink.partial": {
+    "compact": "状态",
+    "full": "部分"
+  },
+  "reader-label.backlink.ready": {
+    "compact": "状态",
+    "full": "就绪"
+  },
+  "reader-label.backlink.rebuild-job": {
+    "compact": "状态",
+    "full": "重建主 SQLite 的派生反向引用索引"
+  },
+  "reader-label.backlink.scan-complete": {
+    "compact": "状态",
+    "full": "扫描完毕"
+  },
+  "reader-label.backlink.scan-incomplete": {
+    "compact": "状态",
+    "full": "有缺失/不支持的来源，不能声称完整"
+  },
+  "reader-label.backlink.scan-job": {
+    "compact": "状态",
+    "full": "核验独立文献笔记并查找反向引用"
+  },
+  "reader-label.backlink.scan-next": {
+    "compact": "状态",
+    "full": "仍可继续扫描"
+  },
+  "reader-label.backlink.scan-progress": {
+    "compact": "状态",
+    "full": "按稳定文献和笔记身份分段核验原始 JSON、SHA-256 与来源坐标；不扫描外部网站"
+  },
+  "reader-label.backlink.segment-complete": {
+    "compact": "状态",
+    "full": "当前分段扫描已完整结束"
+  },
+  "reader-label.backlink.segment-incomplete": {
+    "compact": "状态",
+    "full": "来源有错误或不支持的结构；结果不完整"
+  },
+  "reader-label.backlink.segment-partial": {
+    "compact": "状态",
+    "full": "部分结果；请继续扫描，尚不能断言无其他引用"
+  },
+  "reader-label.backlink.source-verified": {
+    "compact": "状态",
+    "full": "逐源核验"
+  },
+  "reader-label.backlink.verified-result": {
+    "compact": "状态",
+    "full": "已核验精确保存的来源笔记与引用块；原草稿保留"
+  },
+  "reader-label.index.originals-verified": {
+    "compact": "状态",
+    "full": "已核验原件；派生覆盖可继续补全。"
+  },
+  "reader-label.index.read-resume-job": {
+    "compact": "状态",
+    "full": "读取已提交的纯文本及语义索引续传游标（只读）"
+  },
+  "reader-label.index.rebuild-job": {
+    "compact": "状态",
+    "full": "从保留原件重建派生索引；重新生成续传游标（不删除原件）"
+  },
+  "reader-label.index.semantic-resume-job": {
+    "compact": "状态",
+    "full": "续传 HTML / EPUB / 字幕语义索引；每步原子提交"
+  },
+  "reader-label.index.text-resume-job": {
+    "compact": "状态",
+    "full": "续传纯文本索引：每次只有一个原子派生提交"
+  },
+  "reader-label.media.verify-job": {
+    "compact": "状态",
+    "full": "验证媒体附件"
+  },
+  "reader-label.note.cell-first": {
+    "compact": "状态",
+    "full": "先读取指定单元格后编辑"
+  },
+  "reader-label.note.commit-job": {
+    "compact": "状态",
+    "full": "提交结构化笔记新修订"
+  },
+  "reader-label.note.draft-heading": {
+    "compact": "状态",
+    "full": "研究笔记 · 新草稿"
+  },
+  "reader-label.note.edit-heading": {
+    "compact": "状态",
+    "full": "研究笔记 · 编辑修订"
+  },
+  "reader-label.note.history-content-job": {
+    "compact": "状态",
+    "full": "读取历史笔记完整内容"
+  },
+  "reader-label.note.history-job": {
+    "compact": "状态",
+    "full": "读取笔记历史修订"
+  },
+  "reader-label.note.html-job": {
+    "compact": "状态",
+    "full": "构建无脚本的自包含 HTML 笔记"
+  },
+  "reader-label.note.image-job": {
+    "compact": "状态",
+    "full": "校验并解码已授权笔记图片"
+  },
+  "reader-label.note.located-result": {
+    "compact": "状态",
+    "full": "已定位来源笔记当前修订中的确切块；原草稿保留。"
+  },
+  "reader-label.note.saved": {
+    "compact": "状态",
+    "full": "已保存"
+  },
+  "reader-label.note.saved-result": {
+    "compact": "状态",
+    "full": "结构化笔记与 Markdown 投影已保存"
+  },
+  "reader-label.note.source-job": {
+    "compact": "状态",
+    "full": "定位来源笔记的当前稳定块 ID"
+  },
+  "reader-label.note.unsaved": {
+    "compact": "状态",
+    "full": "未保存草稿"
+  },
+  "reader-label.ocr.corrected-result": {
+    "compact": "状态",
+    "full": "人工修正已写入独立页文本索引；PDF 原件保持不变"
+  },
+  "reader-label.ocr.read-job": {
+    "compact": "状态",
+    "full": "读取已保存的页文本"
+  },
+  "reader-label.ocr.reset-job": {
+    "compact": "状态",
+    "full": "校验当前人工修订并重置 OCR 覆盖"
+  },
+  "reader-label.ocr.reset-result": {
+    "compact": "状态",
+    "full": "已创建新文献修订并重置本页人工纠正；历史保持可恢复。必要时重新 OCR。"
+  },
+  "reader-label.ocr.save-job": {
+    "compact": "状态",
+    "full": "保存人工修正页文本"
+  },
+  "reader-label.ocr.text-read": {
+    "compact": "状态",
+    "full": "页文本已读取，点击编辑可纠正 OCR/文本抽取错误"
+  },
+  "reader-label.pdf.already-complete": {
+    "compact": "状态",
+    "full": "此原始 PDF 已报告完整支持范围。如确需重新提取，请先审阅重置。"
+  },
+  "reader-label.pdf.index-job": {
+    "compact": "状态",
+    "full": "校验原始 PDF 并建立或继续持久页游标"
+  },
+  "reader-label.pdf.job-finished": {
+    "compact": "状态",
+    "full": "本次有界 PDF 任务结束"
+  },
+  "reader-label.pdf.native-policy": {
+    "compact": "状态",
+    "full": "原生策略"
+  },
+  "reader-label.pdf.paused": {
+    "compact": "状态",
+    "full": "已暂停"
+  },
+  "reader-label.pdf.policy-complete": {
+    "compact": "状态",
+    "full": "PDF 已完成当前核验策略覆盖。"
+  },
+  "reader-label.pdf.reset-job": {
+    "compact": "状态",
+    "full": "重置此 PDF 派生页收据和游标（保留原件及人工修正）"
+  },
+  "reader-label.pdf.reset-result": {
+    "compact": "状态",
+    "full": "此原始 PDF 的派生页索引已重置；原件、人工修正与历史保持不变。重新建立页索引即可继续。"
+  },
+  "reader-label.pdf.resume-job": {
+    "compact": "状态",
+    "full": "继续已认证 PDF 页收据游标"
+  },
+  "reader-label.pdf.unresolved": {
+    "compact": "状态",
+    "full": "仍有未解决页；原件未修改。若需 OCR，请重新授权本机运行库并以 OCR 策略继续。"
+  },
+  "reader-label.publication.chapter-job": {
+    "compact": "状态",
+    "full": "解析目标章节语义布局"
+  },
+  "reader-label.publication.image-job": {
+    "compact": "状态",
+    "full": "验证并解码选中的离线图片"
+  },
+  "reader-label.publication.link-job": {
+    "compact": "状态",
+    "full": "解析并验证 EPUB 内部链接，不访问网络"
+  },
+  "reader-label.publication.parse-job": {
+    "compact": "状态",
+    "full": "安全解析网页/电子书语义布局"
+  },
+  "reader-label.publication.toc-job": {
+    "compact": "状态",
+    "full": "验证并跳转 EPUB 书内目录目标"
+  },
+  "reader-label.reader.choose-screenshot": {
+    "compact": "状态",
+    "full": "先选择要截图的独立区域"
+  },
+  "reader-label.reader.export-source-changed": {
+    "compact": "信息",
+    "full": "阅读来源已变更，请重新打开 PDF 后导出。"
+  },
+  "reader-label.reader.no-pdf": {
+    "compact": "状态",
+    "full": "没有打开 PDF"
+  },
+  "reader-label.reader.no-selection-text": {
+    "compact": "状态",
+    "full": "该页选区没有提取到文字；可手动保存区域批注"
+  },
+  "reader-label.reader.ocr-draft": {
+    "compact": "状态",
+    "full": "先保存或取消 OCR 草稿"
+  },
+  "reader-label.reader.open-verifying": {
+    "compact": "状态",
+    "full": "校验 PDF 原始附件…"
+  },
+  "reader-label.reader.pending-draft": {
+    "compact": "状态",
+    "full": "请先保存或清空当前阅读批注草稿"
+  },
+  "reader-label.reader.region-select": {
+    "compact": "状态",
+    "full": "请切换到区域选择并完成拖选"
+  },
+  "reader-label.reader.render-pending": {
+    "compact": "状态",
+    "full": "页面正在渲染"
+  },
+  "reader-label.reader.render-wait": {
+    "compact": "状态",
+    "full": "页面正在渲染，请稍候"
+  },
+  "reader-label.reader.rendering": {
+    "compact": "状态",
+    "full": "PDF 已验证；正在由本地 PDFium 渲染。"
+  },
+  "reader-label.reader.save-annotation": {
+    "compact": "状态",
+    "full": "请先保存批注"
+  },
+  "reader-label.reader.screenshot-job": {
+    "compact": "状态",
+    "full": "验证 PDF 版本、渲染区域并保存独立结构化截图笔记"
+  },
+  "reader-label.reader.screenshot-progress": {
+    "compact": "状态",
+    "full": "提取原生区域像素；不会把工作台独立批注写入 PDF 或截图"
+  },
+  "reader-label.reader.select-region": {
+    "compact": "状态",
+    "full": "先选择矩形区域"
+  },
+  "reader-label.reader.switch-region": {
+    "compact": "状态",
+    "full": "请切换矩形区域模式"
+  },
+  "reader-label.reader.wait-render": {
+    "compact": "状态",
+    "full": "请等待页面渲染"
+  },
+  "reader-label.reader.worker-busy": {
+    "compact": "状态",
+    "full": "阅读后台忙，请稍候"
+  },
+  "reader-label.reader.worker-closed": {
+    "compact": "状态",
+    "full": "PDF 后台关闭"
+  },
+  "reader-label.reader.worker-off": {
+    "compact": "状态",
+    "full": "阅读后台未启动"
+  },
+  "reader-label.record.annotation-removed": {
+    "compact": "状态",
+    "full": "批注已从当前修订移除；此前历史及原始附件完整保留。"
+  },
+  "reader-label.record.annotation-updated": {
+    "compact": "状态",
+    "full": "独立批注已追加新修订，定位、颜色、原件及全部历史不变。"
+  },
+  "reader-label.record.commit-job": {
+    "compact": "状态",
+    "full": "提交精确审阅的独立记录修订"
+  },
+  "reader-label.record.note-removed": {
+    "compact": "状态",
+    "full": "笔记已从当前修订移除；历史、图片与引用仍保留，可根据笔记 UUID 单独恢复。"
+  },
+  "reader-label.record.note-restored": {
+    "compact": "状态",
+    "full": "指定历史笔记已恢复为新修订；其他当前资料不变。"
+  },
+  "reader-label.record.note-updated": {
+    "compact": "状态",
+    "full": "独立纯文本笔记已追加新修订；原件及此前版本不变。"
+  },
+  "reader-next": {
+    "compact": "下页",
+    "full": "下一页"
+  },
+  "reader-prev": {
+    "compact": "上页",
+    "full": "上一页"
+  },
+  "reader-rect-apply": {
+    "compact": "应用",
+    "full": "应用选区坐标"
+  },
+  "reader-region-extract": {
+    "compact": "提取",
+    "full": "提取选区文字"
+  },
+  "reader-retry": {
+    "compact": "刷新",
+    "full": "重新渲染"
+  },
+  "reader-right-toggle": {
+    "compact": "信息",
+    "full": "显示或隐藏阅读信息面板"
+  },
+  "reader-search": {
+    "compact": "搜索",
+    "full": "页内全文查找"
+  },
+  "reader-search-toggle": {
+    "compact": "搜索",
+    "full": "打开阅读全文查找"
+  },
+  "reader-sidebar": {
+    "compact": "侧栏",
+    "full": "显示或隐藏阅读侧栏"
+  },
+  "reader-tools-toggle": {
+    "compact": "工具",
+    "full": "显示或隐藏阅读工具"
+  },
+  "reader-tools-toggle-collapse": {
+    "compact": "收起",
+    "full": "收起工具"
+  },
+  "reader-zoom-in": {
+    "compact": "放大",
+    "full": "放大阅读页面"
+  },
+  "reader-zoom-out": {
+    "compact": "缩小",
+    "full": "缩小阅读页面"
+  },
+  "reader.annotation-search": {
+    "compact": "查找",
+    "full": "查找批注文字或评论"
+  },
+  "reader-ann-previous-page": {
+    "compact": "上页",
+    "full": "上一处匹配批注所在页"
+  },
+  "reader-ann-next-page": {
+    "compact": "下页",
+    "full": "下一处匹配批注所在页"
+  },
+  "reader-ann-clear": {
+    "compact": "清空",
+    "full": "清空批注搜索"
+  },
+  "reader-ann-page-only": {
+    "compact": "本页",
+    "full": "仅当前页批注"
+  },
+  "reader.empty-annotations": {
+    "compact": "批注",
+    "full": "无批注"
+  },
+  "reader.no-results": {
+    "compact": "结果",
+    "full": "无结果"
+  },
+  "reader.ocr-trust": {
+    "compact": "信任",
+    "full": "OCR · 仅运行信任的本机程序"
+  },
+  "reader.ocr-trusted-path": {
+    "compact": "路径",
+    "full": "本会话信任路径"
+  },
+  "reader.ocr-untrusted": {
+    "compact": "状态",
+    "full": "未信任 OCR 程序；原生 PDF 索引仍可继续。"
+  },
+  "reader.outline.empty": {
+    "compact": "空白",
+    "full": "原 PDF 未包含原生书签目录"
+  },
+  "reader.outline.failed": {
+    "compact": "错误",
+    "full": "未能核验或读取 PDF 原生目录，未使用缓存猜测"
+  },
+  "reader.outline.incomplete": {
+    "compact": "部分",
+    "full": "目录存在截断、循环或超限标题，以下是已核验部分条目"
+  },
+  "reader.outline.inert": {
+    "compact": "禁用",
+    "full": "此书签没有可验证的文档内页位置；外部操作已禁用"
+  },
+  "reader.outline.invalid-reply": {
+    "compact": "失效",
+    "full": "PDF 目录响应与当前已核验原件不一致，请重新打开"
+  },
+  "reader.outline.loading": {
+    "compact": "读取",
+    "full": "正在后台核验并读取 PDF 原生书签目录"
+  },
+  "reader.outline.pending": {
+    "compact": "等待",
+    "full": "等待原 PDF 来源核验完成后读取目录"
+  },
+  "reader.outline.title-omitted": {
+    "compact": "省略",
+    "full": "标题过长或不可安全显示，已省略"
+  },
+  "reader.outline.untitled": {
+    "compact": "无名",
+    "full": "原生书签无标题"
+  },
+  "reader.search-running": {
+    "compact": "搜索",
+    "full": "搜索…"
+  },
+  "reader.selection-area": {
+    "compact": "区域",
+    "full": "已选区域"
+  },
+  "reader.selection-empty": {
+    "compact": "文字",
+    "full": "无文字"
+  },
+  "reader.selection-loading": {
+    "compact": "提取",
+    "full": "正在提取选区文字…"
+  },
+  "rebuild-native-fulltext": {
+    "compact": "重建",
+    "full": "PDF/OCR 重建"
+  },
+  "rebuild-note-backlink-index": {
+    "compact": "重建",
+    "full": "重建反向索引"
+  },
+  "record-confirm": {
+    "compact": "确认",
+    "full": "确认提交此改动"
+  },
+  "record-review-cancel": {
+    "compact": "取消",
+    "full": "取消审阅"
+  },
+  "recover-directory": {
+    "compact": "导入",
+    "full": "导入目录"
+  },
+  "recovery-advanced-toggle": {
+    "compact": "高级",
+    "full": "高级"
+  },
+  "recovery-index-progress": {
+    "compact": "进度",
+    "full": "进度"
+  },
+  "refresh-library-profiles": {
+    "compact": "刷新",
+    "full": "刷新列表"
+  },
+  "refresh-mcp-grants": {
+    "compact": "刷新",
+    "full": "刷新"
+  },
+  "refresh-scrub-status": {
+    "compact": "读取",
+    "full": "读取状态"
+  },
+  "related-remove": {
+    "compact": "移除",
+    "full": "取消本机链接"
+  },
+  "remember-current-library": {
+    "compact": "记住",
+    "full": "记住当前库"
+  },
+  "remote-conflict-preview": {
+    "compact": "冲突",
+    "full": "冲突"
+  },
+  "remote-gate-repair-preview": {
+    "compact": "预览",
+    "full": "修复预览"
+  },
+  "remote-inspect": {
+    "compact": "检查",
+    "full": "检查"
+  },
+  "remote-pull": {
+    "compact": "恢复",
+    "full": "恢复单元"
+  },
+  "remote-push": {
+    "compact": "上传",
+    "full": "上传"
+  },
+  "remote-scrub": {
+    "compact": "校验",
+    "full": "校验"
+  },
+  "remote-storage-inspect": {
+    "compact": "状态",
+    "full": "状态"
+  },
+  "remove-annotation": {
+    "compact": "审阅",
+    "full": "审阅移除"
+  },
+  "remove-list-item": {
+    "compact": "移除",
+    "full": "删除末条"
+  },
+  "remove-note": {
+    "compact": "审阅",
+    "full": "审阅移除笔记"
+  },
+  "render-csl": {
+    "compact": "生成",
+    "full": "确认运行已选择的 Pandoc 生成引用"
+  },
+  "render-csl-render": {
+    "compact": "生成",
+    "full": "生成引用与参考文献"
+  },
+  "reopen-library": {
+    "compact": "重开",
+    "full": "重新打开库"
+  },
+  "repair-index": {
+    "compact": "重建",
+    "full": "重建索引"
+  },
+  "rerun-active-saved": {
+    "compact": "搜索",
+    "full": "重新运行确切保存查询"
+  },
+  "reset-ocr-correction": {
+    "compact": "重置",
+    "full": "重置当前人工修订（保留历史）"
+  },
+  "restart-note-backlinks": {
+    "compact": "刷新",
+    "full": "重新核验"
+  },
+  "restore-history": {
+    "compact": "恢复",
+    "full": "恢复"
+  },
+  "restore-revision": {
+    "compact": "审阅",
+    "full": "审阅恢复修订"
+  },
+  "restore-rich-draft": {
+    "compact": "返回",
+    "full": "返回保留的笔记草稿"
+  },
+  "resume-save": {
+    "compact": "恢复",
+    "full": "验证并恢复监测"
+  },
+  "return-from-note-source": {
+    "compact": "返回",
+    "full": "返回保留草稿"
+  },
+  "return-from-note-source-back": {
+    "compact": "返回",
+    "full": "返回反向引用列表"
+  },
+  "review-delete-unit": {
+    "compact": "审阅",
+    "full": "审阅移入本地回收站"
+  },
+  "review-plaintext-reset": {
+    "compact": "审阅",
+    "full": "审阅重置派生索引"
+  },
+  "review-reader-pdf-reset": {
+    "compact": "审阅",
+    "full": "审阅重置此 PDF 派生页索引"
+  },
+  "review-record-edit": {
+    "compact": "审阅",
+    "full": "审阅改动"
+  },
+  "revoke-mcp": {
+    "compact": "撤销",
+    "full": "撤销"
+  },
+  "rich-block-tools": {
+    "compact": "工具",
+    "full": "块工具"
+  },
+  "rich-cancel": {
+    "compact": "取消",
+    "full": "放弃未保存草稿"
+  },
+  "rich-copy": {
+    "compact": "复制",
+    "full": "复制普通 Markdown"
+  },
+  "rich-export": {
+    "compact": "导出",
+    "full": "另存普通 Markdown"
+  },
+  "rich-html": {
+    "compact": "导出",
+    "full": "导出自包含 HTML"
+  },
+  "rich-lossless-copy": {
+    "compact": "复制",
+    "full": "复制保留结构 Markdown"
+  },
+  "rich-new": {
+    "compact": "新建",
+    "full": "新建结构化笔记"
+  },
+  "rich-preview-toggle": {
+    "compact": "展开",
+    "full": "展开 Markdown 投影"
+  },
+  "rich-preview-toggle-collapse": {
+    "compact": "收起",
+    "full": "收起 Markdown 投影"
+  },
+  "rich-redo": {
+    "compact": "重做",
+    "full": "重做草稿结构"
+  },
+  "rich-save-close": {
+    "compact": "完成",
+    "full": "保存并关闭"
+  },
+  "rich-save-continue": {
+    "compact": "保存",
+    "full": "保存并继续 Ctrl+S"
+  },
+  "rich-share": {
+    "compact": "分享",
+    "full": "复制或导出笔记"
+  },
+  "rich-undo": {
+    "compact": "撤销",
+    "full": "撤销草稿结构"
+  },
+  "save-annotation": {
+    "compact": "保存",
+    "full": "保存批注"
+  },
+  "save-dav-profile": {
+    "compact": "保存",
+    "full": "保存"
+  },
+  "save-note": {
+    "compact": "保存",
+    "full": "保存笔记"
+  },
+  "save-note-save": {
+    "compact": "保存",
+    "full": "保存修订"
+  },
+  "save-ocr-correction": {
+    "compact": "保存",
+    "full": "保存人工修正版"
+  },
+  "save-scrub-period": {
+    "compact": "保存",
+    "full": "保存周期（天）"
+  },
+  "save-search-query": {
+    "compact": "保存",
+    "full": "保存当前条件"
+  },
+  "saved-cancel-plan": {
+    "compact": "取消",
+    "full": "取消审阅"
+  },
+  "saved-confirm-plan": {
+    "compact": "确认",
+    "full": "确认提交此定义"
+  },
+  "saved-remove": {
+    "compact": "移除",
+    "full": "移除"
+  },
+  "saved-sidebar-toggle": {
+    "compact": "搜索",
+    "full": "保存搜索"
+  },
+  "scrub-if-due": {
+    "compact": "巡检",
+    "full": "到期才巡检"
+  },
+  "seek-back": {
+    "compact": "后退",
+    "full": "后退 10 秒"
+  },
+  "seek-fwd": {
+    "compact": "前进",
+    "full": "前进 10 秒"
+  },
+  "select-external-annotation": {
+    "compact": "勾选",
+    "full": "勾选导入"
+  },
+  "select-external-annotation-selected": {
+    "compact": "已选",
+    "full": "✓ 已选",
+    "selected": true
+  },
+  "selected-tombstone-trash": {
+    "compact": "打开",
+    "full": "打开回收站"
+  },
+  "selection-mode": {
+    "compact": "区域",
+    "full": "切换区域选择"
+  },
+  "selection-mode-region": {
+    "compact": "区域",
+    "full": "区域选择"
+  },
+  "service-report-toggle": {
+    "compact": "报告",
+    "full": "报告"
+  },
+  "services-toggle": {
+    "compact": "服务",
+    "full": "研究服务"
+  },
+  "services-toggle-read": {
+    "compact": "阅读",
+    "full": "返回阅读"
+  },
+  "setting-field-0": {
+    "compact": "地址",
+    "full": "地址"
+  },
+  "setting-field-1": {
+    "compact": "用户",
+    "full": "用户名"
+  },
+  "setting-field-10": {
+    "compact": "标识",
+    "full": "公开标识符"
+  },
+  "setting-field-11": {
+    "compact": "订阅",
+    "full": "RSS / Atom feed URL"
+  },
+  "setting-field-12": {
+    "compact": "程序",
+    "full": "Agent 程序"
+  },
+  "setting-field-13": {
+    "compact": "参数",
+    "full": "参数（每行一个）"
+  },
+  "setting-field-14": {
+    "compact": "页码",
+    "full": "定位页码"
+  },
+  "setting-field-15": {
+    "compact": "来源",
+    "full": "将提交的来源（用户可检查）"
+  },
+  "setting-field-16": {
+    "compact": "问题",
+    "full": "问题或翻译指示"
+  },
+  "setting-field-2": {
+    "compact": "密码",
+    "full": "密码"
+  },
+  "setting-field-3": {
+    "compact": "类型",
+    "full": "类型"
+  },
+  "setting-field-4": {
+    "compact": "密钥",
+    "full": "旧库密钥"
+  },
+  "setting-field-5": {
+    "compact": "分片",
+    "full": "分片 MiB"
+  },
+  "setting-field-6": {
+    "compact": "文献",
+    "full": "文献 UUID"
+  },
+  "setting-field-7": {
+    "compact": "样式",
+    "full": "CSL 样式 ID"
+  },
+  "setting-field-8": {
+    "compact": "语言",
+    "full": "区域语言"
+  },
+  "setting-field-9": {
+    "compact": "路径",
+    "full": "本机 Pandoc 路径（输入不会立即执行）"
+  },
+  "settings-general": {
+    "compact": "通用",
+    "full": "通用设置"
+  },
+  "settings-language": {
+    "compact": "语言",
+    "full": "界面语言"
+  },
+  "settings-language-choose": {
+    "compact": "语言",
+    "full": "选择界面语言"
+  },
+  "settings-language-en": {
+    "compact": "英文",
+    "full": "English"
+  },
+  "settings-language-restart": {
+    "compact": "重启",
+    "full": "语言设置已保存，重启软件后生效。"
+  },
+  "settings-language-save-error": {
+    "compact": "错误",
+    "full": "无法保存语言设置"
+  },
+  "settings-language-zh": {
+    "compact": "中文",
+    "full": "简体中文"
+  },
+  "snapshot": {
+    "compact": "快照",
+    "full": "添加网页快照"
+  },
+  "source-copy-uri": {
+    "compact": "复制",
+    "full": "复制来源定位链接"
+  },
+  "source-coverage": {
+    "compact": "审阅",
+    "full": "正文覆盖检查（只读）"
+  },
+  "split-paragraph": {
+    "compact": "分段",
+    "full": "在光标处分段"
+  },
+  "stable-add-members": {
+    "compact": "预览",
+    "full": "预览加入所选文献"
+  },
+  "stable-cancel-members": {
+    "compact": "关闭",
+    "full": "关闭预览"
+  },
+  "stable-cancel-removal": {
+    "compact": "保留",
+    "full": "保留定义"
+  },
+  "stable-collapse": {
+    "compact": "切换",
+    "full": "展开/折叠集合"
+  },
+  "stable-confirm-members": {
+    "compact": "确认",
+    "full": "确认提交成员变更"
+  },
+  "stable-confirm-move": {
+    "compact": "移动",
+    "full": "确认移动选中分类"
+  },
+  "stable-confirm-removal": {
+    "compact": "移除",
+    "full": "确认移除定义"
+  },
+  "stable-history": {
+    "compact": "读取",
+    "full": "读取组织修订列表"
+  },
+  "stable-history-restore": {
+    "compact": "恢复",
+    "full": "恢复指定组织修订"
+  },
+  "stable-org-add-child": {
+    "compact": "新建",
+    "full": "新建所选子分类"
+  },
+  "stable-org-op": {
+    "compact": "新建",
+    "full": "新建顶层分类"
+  },
+  "stable-org-op-restore": {
+    "compact": "恢复",
+    "full": "恢复定义"
+  },
+  "stable-org-remove": {
+    "compact": "移除",
+    "full": "移除定义"
+  },
+  "stable-org-rename": {
+    "compact": "更名",
+    "full": "重命名"
+  },
+  "stable-pick-parent": {
+    "compact": "选择",
+    "full": "选择目标父分类"
+  },
+  "stable-pick-parent-close": {
+    "compact": "关闭",
+    "full": "关闭目标选择"
+  },
+  "stable-remove-members": {
+    "compact": "预览",
+    "full": "预览移除所选文献"
+  },
+  "stable-saved-create": {
+    "compact": "审阅",
+    "full": "审阅创建当前查询"
+  },
+  "stable-saved-remove": {
+    "compact": "审阅",
+    "full": "审阅移除所选"
+  },
+  "stable-saved-update": {
+    "compact": "审阅",
+    "full": "审阅更新所选"
+  },
+  "stable-target-root": {
+    "compact": "选择",
+    "full": "选择顶层"
+  },
+  "status.acp-draft-generated-review-required": {
+    "compact": "状态",
+    "full": "ACP 草稿已生成，需人工校验。"
+  },
+  "status.all-mcp-authorizations-revoked": {
+    "compact": "状态",
+    "full": "MCP 授权全部撤销"
+  },
+  "status.annotation-saved-independently-original-unchanged": {
+    "compact": "状态",
+    "full": "批注已独立保存，原件未修改"
+  },
+  "status.appended-to-note-draft-review-and-save": {
+    "compact": "状态",
+    "full": "已追加到笔记草稿，请人工核验并保存。"
+  },
+  "status.browser-connector-captured": {
+    "compact": "完成",
+    "full": "浏览器采集已保存。"
+  },
+  "status.browser-connector-capturing": {
+    "compact": "保存",
+    "full": "正在保存浏览器采集文献…"
+  },
+  "status.browser-connector-invalid-port": {
+    "compact": "端口",
+    "full": "请输入 1024–65535 的本机回环端口。"
+  },
+  "status.browser-connector-library-busy": {
+    "compact": "繁忙",
+    "full": "文献库正在执行后台操作，请稍后重试同一采集。"
+  },
+  "status.browser-connector-stopped": {
+    "compact": "离线",
+    "full": "浏览器连接器未启动。"
+  },
+  "status.browser-connector-stopping": {
+    "compact": "停止",
+    "full": "正在停止；已认领的原子采集可完成，其他采集拒绝。"
+  },
+  "status.browser-connector-token-copied": {
+    "compact": "复制",
+    "full": "已复制本次令牌，不自动保存。"
+  },
+  "status.browser-connector-wait-stop": {
+    "compact": "等待",
+    "full": "请等待上一连接器完全停止后再启动。"
+  },
+  "status.client-authorization-revoked": {
+    "compact": "状态",
+    "full": "客户端授权已撤销"
+  },
+  "status.client-registration-and-all-credentials-removed": {
+    "compact": "状态",
+    "full": "客户端注册及其全部凭证已移除"
+  },
+  "status.code-language-updated": {
+    "compact": "状态",
+    "full": "代码语言标签已更新"
+  },
+  "status.complete-organization-snapshot-copied": {
+    "compact": "状态",
+    "full": "完整组织快照已复制"
+  },
+  "status.configuration-refreshed": {
+    "compact": "状态",
+    "full": "配置已刷新"
+  },
+  "status.continuing-scan": {
+    "compact": "状态",
+    "full": "正在继续扫描"
+  },
+  "status.copied": {
+    "compact": "状态",
+    "full": "已复制"
+  },
+  "status.current-library-path-saved-locally": {
+    "compact": "状态",
+    "full": "已在本机记住当前库路径"
+  },
+  "status.draft-selection-formatting-updated": {
+    "compact": "状态",
+    "full": "已更新草稿选区格式"
+  },
+  "status.draft-source-updated": {
+    "compact": "状态",
+    "full": "已更新草稿来源"
+  },
+  "status.draft-step-redone": {
+    "compact": "状态",
+    "full": "已恢复草稿步骤"
+  },
+  "status.draft-step-undone": {
+    "compact": "状态",
+    "full": "已撤销草稿步骤"
+  },
+  "status.draft-structure-updated": {
+    "compact": "状态",
+    "full": "草稿结构已更新"
+  },
+  "status.draft-table-updated": {
+    "compact": "状态",
+    "full": "表格草稿已更新"
+  },
+  "status.draft-task-state-updated": {
+    "compact": "状态",
+    "full": "草稿任务状态已更新"
+  },
+  "status.draft-text-applied": {
+    "compact": "状态",
+    "full": "草稿文字已应用"
+  },
+  "status.exact-full-page-percentage-region-selected": {
+    "compact": "状态",
+    "full": "已选择确切整页百分比区域"
+  },
+  "status.excerpt-and-source-added-to-note-draft": {
+    "compact": "状态",
+    "full": "摘录与来源已加入笔记草稿。"
+  },
+  "status.full-page-rectangle-selected-capture-a-snapshot-or-extract-text-on-request": {
+    "compact": "状态",
+    "full": "已选择整页矩形区域；可独立截图或按需提取文字"
+  },
+  "status.imported-lit": {
+    "compact": "导入",
+    "full": "文献包已导入"
+  },
+  "status.importing-lit": {
+    "compact": "导入",
+    "full": "验证并导入 .lit 文献包…"
+  },
+  "status.independent-media-time-annotation-saved": {
+    "compact": "状态",
+    "full": "已保存独立媒体时间批注"
+  },
+  "status.independent-pdf-annotation-saved": {
+    "compact": "状态",
+    "full": "独立 PDF 批注已保存。"
+  },
+  "status.inline-source-citation-inserted-draft-not-yet-saved": {
+    "compact": "状态",
+    "full": "已插入独立文内来源引用，尚未保存草稿"
+  },
+  "status.library-opened": {
+    "compact": "打开",
+    "full": "文献库已打开"
+  },
+  "status.link-updated": {
+    "compact": "状态",
+    "full": "已更新链接"
+  },
+  "status.list-updated": {
+    "compact": "状态",
+    "full": "列表已更新"
+  },
+  "status.literature-item-created": {
+    "compact": "状态",
+    "full": "已创建文献"
+  },
+  "status.local-collection-placeholder-saved": {
+    "compact": "状态",
+    "full": "本机分类占位已保存"
+  },
+  "status.local-pandoc-selected-runs-only-when-rendering-is-requested": {
+    "compact": "状态",
+    "full": "已选择本机 Pandoc；仅点击渲染时运行。"
+  },
+  "status.local-placeholder-removed": {
+    "compact": "状态",
+    "full": "本机占位已删除"
+  },
+  "status.markdown-parsed-into-independent-draft-blocks": {
+    "compact": "状态",
+    "full": "Markdown 已解析为独立块草稿"
+  },
+  "status.markdown-saved-as-a-new-file-without-overwriting-an-existing-file": {
+    "compact": "状态",
+    "full": "Markdown 已另存，未覆盖现有文件"
+  },
+  "status.mcp-batch-receipt": {
+    "compact": "回执",
+    "full": "批量回执"
+  },
+  "status.mcp-batch-completed": {
+    "compact": "完成",
+    "full": "完成"
+  },
+  "status.mcp-batch-completed-equivalent": {
+    "compact": "等价",
+    "full": "完成（含等价证据）"
+  },
+  "status.mcp-batch-aborted": {
+    "compact": "中止",
+    "full": "中止"
+  },
+  "status.mcp-batch-nonterminal": {
+    "compact": "暂停",
+    "full": "未完成"
+  },
+  "status.mcp-batch-count-committed": {
+    "compact": "提交",
+    "full": "提交"
+  },
+  "status.mcp-batch-count-equivalent": {
+    "compact": "等价",
+    "full": "等价"
+  },
+  "status.mcp-batch-count-projection": {
+    "compact": "索引",
+    "full": "索引待处理记录"
+  },
+  "status.mcp-batch-count-conflict": {
+    "compact": "冲突",
+    "full": "冲突"
+  },
+  "status.mcp-batch-count-pending": {
+    "compact": "等待",
+    "full": "待处理"
+  },
+  "status.mcp-batch-count-aborted": {
+    "compact": "中止",
+    "full": "已中止待处理项"
+  },
+  "status.mcp-trash-rebuild": {
+    "compact": "重建",
+    "full": "修订已提交，本地索引需要重建"
+  },
+  "status.mcp-service-stopped": {
+    "compact": "状态",
+    "full": "MCP 服务已停止"
+  },
+  "status.mcp-write-request-denied": {
+    "compact": "状态",
+    "full": "MCP 写入申请已拒绝"
+  },
+  "status.monitoring-authorization-revoked-originals-saved-copies-and-versions-preserved": {
+    "compact": "状态",
+    "full": "授权监测已撤销；原件、另存文件和修改版本均保留。"
+  },
+  "status.note-saved": {
+    "compact": "状态",
+    "full": "笔记已保存"
+  },
+  "status.open-library": {
+    "compact": "打开",
+    "full": "打开文献库"
+  },
+  "status.open-warnings": {
+    "compact": "警告",
+    "full": "已打开；{count} 条索引警告。"
+  },
+  "status.paragraph-split": {
+    "compact": "状态",
+    "full": "已分段"
+  },
+  "status.paragraph-type-updated": {
+    "compact": "状态",
+    "full": "已更新段落类型"
+  },
+  "status.paragraphs-merged": {
+    "compact": "状态",
+    "full": "已合并段落"
+  },
+  "status.path-entry-removed-library-files-remain-intact": {
+    "compact": "状态",
+    "full": "路径记录已移除；文献库文件未删除"
+  },
+  "status.push-approval-revoked-remote-unchanged": {
+    "compact": "状态",
+    "full": "已撤销本次推送批准；没有修改远端"
+  },
+  "status.reading": {
+    "compact": "状态",
+    "full": "正在读取"
+  },
+  "status.rebuilding": {
+    "compact": "状态",
+    "full": "正在重建"
+  },
+  "status.rich-lossless-copy": {
+    "compact": "状态",
+    "full": "保留结构 Markdown 已复制，图片二进制请使用 HTML 或 .lit"
+  },
+  "status.rich-menu-stale": {
+    "compact": "状态",
+    "full": "笔记已变化，请重新打开菜单"
+  },
+  "status.saved-query-removed": {
+    "compact": "状态",
+    "full": "搜索条件已移除"
+  },
+  "status.scope-preparation-denied-no-access-granted-other-registrations-and-grants-unchanged": {
+    "compact": "状态",
+    "full": "已拒绝此范围准备；未授予访问，其他注册与许可不变。"
+  },
+  "status.search-criteria-saved": {
+    "compact": "状态",
+    "full": "已保存搜索条件"
+  },
+  "status.service-output-copied": {
+    "compact": "状态",
+    "full": "已复制服务输出。"
+  },
+  "status.settings-loaded": {
+    "compact": "状态",
+    "full": "已读取配置"
+  },
+  "status.settings-saved": {
+    "compact": "状态",
+    "full": "已保存配置"
+  },
+  "status.starting-mcp": {
+    "compact": "状态",
+    "full": "MCP 正在启动"
+  },
+  "status.stopping-mcp-service": {
+    "compact": "状态",
+    "full": "正在停止 MCP 服务…"
+  },
+  "status.trusted-for-this-session-runs-only-on-explicit-ocr-request": {
+    "compact": "状态",
+    "full": "本会话已信任；仅明确执行 OCR 时运行。"
+  },
+  "status.verifying": {
+    "compact": "状态",
+    "full": "正在核验"
+  },
+  "status.verifying-source-block": {
+    "compact": "状态",
+    "full": "正在核验来源块"
+  },
+  "stop-watch": {
+    "compact": "停止",
+    "full": "停止并撤销监测"
+  },
+  "sync-action-conflict": {
+    "compact": "冲突",
+    "full": "分歧冲突"
+  },
+  "sync-action-converged": {
+    "compact": "一致",
+    "full": "已一致"
+  },
+  "sync-action-pull": {
+    "compact": "下载",
+    "full": "待下载"
+  },
+  "sync-action-push": {
+    "compact": "上传",
+    "full": "待上传"
+  },
+  "sync-action-recover": {
+    "compact": "恢复",
+    "full": "待恢复缺失本机文献"
+  },
+  "sync-action-unchanged": {
+    "compact": "不变",
+    "full": "无变化"
+  },
+  "sync-advanced-toggle": {
+    "compact": "高级",
+    "full": "高级"
+  },
+  "sync-count-conflicts": {
+    "compact": "冲突",
+    "full": "冲突"
+  },
+  "sync-count-download": {
+    "compact": "下载",
+    "full": "下载"
+  },
+  "sync-count-items": {
+    "compact": "文献",
+    "full": "文献"
+  },
+  "sync-count-upload": {
+    "compact": "上传",
+    "full": "上传"
+  },
+  "sync-no-catalog": {
+    "compact": "恢复",
+    "full": "没有远端目录；旧库请先恢复。"
+  },
+  "sync-organization": {
+    "compact": "分类",
+    "full": "分类与保存搜索"
+  },
+  "sync-preview-heading": {
+    "compact": "预览",
+    "full": "同步预览"
+  },
+  "sync-review-back": {
+    "compact": "返回",
+    "full": "返回"
+  },
+  "sync-status-complete": {
+    "compact": "完成",
+    "full": "上次同步已完成"
+  },
+  "sync-status-none": {
+    "compact": "同步",
+    "full": "尚未同步"
+  },
+  "sync-status-pending": {
+    "compact": "待续",
+    "full": "有未完成同步"
+  },
+  "table-add-column": {
+    "compact": "新增",
+    "full": "新增列"
+  },
+  "table-add-row": {
+    "compact": "新增",
+    "full": "新增空行"
+  },
+  "table-delete-column": {
+    "compact": "移除",
+    "full": "删除该列"
+  },
+  "table-delete-row": {
+    "compact": "移除",
+    "full": "删除该行"
+  },
+  "table-read": {
+    "compact": "读取",
+    "full": "读取该格"
+  },
+  "table-save": {
+    "compact": "保存",
+    "full": "保存该格"
+  },
+  "template-heading": {
+    "compact": "标题",
+    "full": "标题"
+  },
+  "template-list": {
+    "compact": "列表",
+    "full": "列表"
+  },
+  "template-paragraph": {
+    "compact": "段落",
+    "full": "段落"
+  },
+  "template-quote": {
+    "compact": "引用",
+    "full": "引用"
+  },
+  "text-annotations": {
+    "compact": "批注",
+    "full": "批注"
+  },
+  "text-delete-revision": {
+    "compact": "修订",
+    "full": "删除修订"
+  },
+  "text-information": {
+    "compact": "信息",
+    "full": "信息"
+  },
+  "text-mcp": {
+    "compact": "授权",
+    "full": "MCP"
+  },
+  "text-notes": {
+    "compact": "笔记",
+    "full": "笔记"
+  },
+  "text-open-item": {
+    "compact": "打开",
+    "full": "打开文献"
+  },
+  "text-page": {
+    "compact": "页码",
+    "full": "页"
+  },
+  "text-related": {
+    "compact": "关联",
+    "full": "关联"
+  },
+  "text-removed-selection": {
+    "compact": "移除",
+    "full": "选中已移除"
+  },
+  "text-source": {
+    "compact": "来源",
+    "full": "来源"
+  },
+  "text.about-litshop": {
+    "compact": "关于",
+    "full": "关于 litshop"
+  },
+  "text.abstract": {
+    "compact": "摘要",
+    "full": "摘要"
+  },
+  "text.advanced-operations": {
+    "compact": "高级",
+    "full": "高级操作"
+  },
+  "text.advanced-search": {
+    "compact": "高级",
+    "full": "高级搜索"
+  },
+  "text.agent": {
+    "compact": "助手",
+    "full": "Agent"
+  },
+  "text.ai-assistant": {
+    "compact": "助手",
+    "full": "AI 助手"
+  },
+  "text.annotations": {
+    "compact": "批注",
+    "full": "批注"
+  },
+  "text.attachments": {
+    "compact": "附件",
+    "full": "附件"
+  },
+  "text.authorizations": {
+    "compact": "授权",
+    "full": "授权"
+  },
+  "text.backup-and-recovery": {
+    "compact": "恢复",
+    "full": "备份与恢复"
+  },
+  "text.batch-edit": {
+    "compact": "批量",
+    "full": "批量编辑"
+  },
+  "text.batch-editing-and-classification": {
+    "compact": "批量",
+    "full": "批量编辑 / 分类操作"
+  },
+  "text.batch-operations": {
+    "compact": "批量",
+    "full": "批量操作"
+  },
+  "text.browser-connector": {
+    "compact": "采集",
+    "full": "浏览器连接器"
+  },
+  "text.browser-connector-port": {
+    "compact": "端口",
+    "full": "本机端口"
+  },
+  "text.browser-connector-token": {
+    "compact": "令牌",
+    "full": "本次令牌"
+  },
+  "text.citation-styles": {
+    "compact": "样式",
+    "full": "引用样式"
+  },
+  "text.citations": {
+    "compact": "引用",
+    "full": "引用"
+  },
+  "text.citations-and-interchange": {
+    "compact": "引用",
+    "full": "引用及文献交换"
+  },
+  "text.code": {
+    "compact": "代码",
+    "full": "代码"
+  },
+  "text.collections": {
+    "compact": "集合",
+    "full": "集合"
+  },
+  "text.divider": {
+    "compact": "分隔",
+    "full": "分隔线"
+  },
+  "text.edit": {
+    "compact": "编辑",
+    "full": "编辑"
+  },
+  "text.edit-and-history": {
+    "compact": "编辑",
+    "full": "编辑与历史"
+  },
+  "text.empty-value": {
+    "compact": "空白",
+    "full": "未录入"
+  },
+  "text.export-literature-package": {
+    "compact": "导出",
+    "full": "导出文献包…"
+  },
+  "text.export-selected-lit-literature": {
+    "compact": "导出",
+    "full": "导出选中文献 .lit"
+  },
+  "text.file": {
+    "compact": "文件",
+    "full": "文件"
+  },
+  "text.find": {
+    "compact": "搜索",
+    "full": "查找"
+  },
+  "text.formula": {
+    "compact": "公式",
+    "full": "公式"
+  },
+  "text.full-text-index-and-diagnostics": {
+    "compact": "索引",
+    "full": "正文索引与诊断"
+  },
+  "text.help": {
+    "compact": "帮助",
+    "full": "帮助"
+  },
+  "text.history": {
+    "compact": "历史",
+    "full": "历史"
+  },
+  "text.image-resource": {
+    "compact": "图片",
+    "full": "图片资源"
+  },
+  "text.import-from-zotero": {
+    "compact": "导入",
+    "full": "从 Zotero 导入…"
+  },
+  "text.import-lit-package": {
+    "compact": "导入",
+    "full": "导入 .lit 文献包"
+  },
+  "text.import-literature-package": {
+    "compact": "导入",
+    "full": "导入文献包…"
+  },
+  "text.independent-literature-recovery": {
+    "compact": "恢复",
+    "full": "独立文献恢复"
+  },
+  "text.info": {
+    "compact": "信息",
+    "full": "信息"
+  },
+  "text.information": {
+    "compact": "信息",
+    "full": "信息"
+  },
+  "text.initialize-from-zotero": {
+    "compact": "导入",
+    "full": "从 Zotero 初始化"
+  },
+  "text.integrity-checks": {
+    "compact": "菜单",
+    "full": "巡检"
+  },
+  "text.legacy-encrypted-library": {
+    "compact": "加密",
+    "full": "加密旧库"
+  },
+  "text.library": {
+    "compact": "文献",
+    "full": "文献库"
+  },
+  "text.library-configuration": {
+    "compact": "配置",
+    "full": "文献库配置"
+  },
+  "text.literature-capture": {
+    "compact": "采集",
+    "full": "文献获取"
+  },
+  "text.local-backup": {
+    "compact": "备份",
+    "full": "本地备份"
+  },
+  "text.local-data-directory": {
+    "compact": "目录",
+    "full": "本机数据目录"
+  },
+  "text.local-index": {
+    "compact": "索引",
+    "full": "本地索引"
+  },
+  "text.maintenance": {
+    "compact": "维护",
+    "full": "维护"
+  },
+  "text.mcp": {
+    "compact": "授权",
+    "full": "MCP"
+  },
+  "text.mcp-authorization": {
+    "compact": "授权",
+    "full": "MCP 授权"
+  },
+  "text.metadata": {
+    "compact": "信息",
+    "full": "文献元数据"
+  },
+  "text.metadata-edit": {
+    "compact": "编辑",
+    "full": "编辑文献元数据"
+  },
+  "text.metadata-review": {
+    "compact": "审阅",
+    "full": "审阅本机元数据更改"
+  },
+  "text.more-default-columns": {
+    "compact": "列项",
+    "full": "更多 / 默认列"
+  },
+  "text.more-insert-options": {
+    "compact": "更多",
+    "full": "插入更多 ⌄"
+  },
+  "text.new-literature-item": {
+    "compact": "新建",
+    "full": "新建文献"
+  },
+  "text.new-manage-collections": {
+    "compact": "集合",
+    "full": "新建 / 管理集合"
+  },
+  "text.new-research-note": {
+    "compact": "笔记",
+    "full": "新建研究笔记"
+  },
+  "text.notes": {
+    "compact": "笔记",
+    "full": "笔记"
+  },
+  "text.numbered-list": {
+    "compact": "列表",
+    "full": "编号列表"
+  },
+  "text.open-attachment": {
+    "compact": "打开",
+    "full": "打开附件"
+  },
+  "text.pdf-source-excerpt": {
+    "compact": "摘录",
+    "full": "PDF 源摘录"
+  },
+  "text.plain-library": {
+    "compact": "普通",
+    "full": "普通库"
+  },
+  "text.plugins": {
+    "compact": "插件",
+    "full": "插件"
+  },
+  "text.reader-inline-citation": {
+    "compact": "引用",
+    "full": "阅读源文内引用"
+  },
+  "text.reader-source-link": {
+    "compact": "链接",
+    "full": "阅读源链接"
+  },
+  "text.related": {
+    "compact": "关联",
+    "full": "关联"
+  },
+  "text.remote-snapshot": {
+    "compact": "快照",
+    "full": "远端快照"
+  },
+  "text.search-and-filters": {
+    "compact": "检索",
+    "full": "检索与筛选"
+  },
+  "text.settings": {
+    "compact": "设置",
+    "full": "设置"
+  },
+  "text.synchronization": {
+    "compact": "同步",
+    "full": "同步"
+  },
+  "text.table": {
+    "compact": "表格",
+    "full": "表格"
+  },
+  "text.tags": {
+    "compact": "标签",
+    "full": "标签"
+  },
+  "text.task": {
+    "compact": "任务",
+    "full": "任务"
+  },
+  "text.toggle-batch-selection": {
+    "compact": "勾选",
+    "full": "勾选 / 取消批量选择"
+  },
+  "text.toggle-inspector": {
+    "compact": "详情",
+    "full": "显示 / 隐藏右侧栏"
+  },
+  "text.toggle-reader-navigation": {
+    "compact": "导航",
+    "full": "显示 / 隐藏阅读导航"
+  },
+  "text.tools": {
+    "compact": "工具",
+    "full": "工具"
+  },
+  "text.trash": {
+    "compact": "回收",
+    "full": "回收站"
+  },
+  "text.view": {
+    "compact": "视图",
+    "full": "视图"
+  },
+  "text.webdav": {
+    "compact": "同步",
+    "full": "WebDAV"
+  },
+  "toggle-advanced": {
+    "compact": "高级",
+    "full": "高级 JSON"
+  },
+  "toggle-advanced-back": {
+    "compact": "返回",
+    "full": "返回可视编辑"
+  },
+  "toggle-note-task": {
+    "compact": "切换",
+    "full": "切换任务完成状态"
+  },
+  "trash-cancel-delete": {
+    "compact": "保留",
+    "full": "保留活动文献"
+  },
+  "trash-cancel-restore": {
+    "compact": "保留",
+    "full": "保留删除标记"
+  },
+  "trash-close": {
+    "compact": "返回",
+    "full": "返回活动文献库"
+  },
+  "trash-confirm-delete": {
+    "compact": "回收",
+    "full": "确认移入本地回收站"
+  },
+  "trash-confirm-restore": {
+    "compact": "恢复",
+    "full": "确认恢复为新活动修订"
+  },
+  "trash-more": {
+    "compact": "载入",
+    "full": "加载下一批100项"
+  },
+  "trash-refresh": {
+    "compact": "刷新",
+    "full": "重新读取回收站"
+  },
+  "trash-review-older": {
+    "compact": "审阅",
+    "full": "审阅指定较早修订"
+  },
+  "trash-review-revision": {
+    "compact": "审阅",
+    "full": "审阅活动历史"
+  },
+  "tree-expand": {
+    "compact": "收起",
+    "full": "▾"
+  },
+  "tree-expand-expand": {
+    "compact": "展开",
+    "full": "▸"
+  },
+  "ui.annotation-merge-ui.append-only-selected-supported-new-annotations-existing-annotations-orig": {
+    "compact": "信息",
+    "full": "确认只追加勾选的可支持新增批注；不删除或覆盖已有批注、原件或完整外部版本。失败可重新审阅，按候选 ID 去重。"
+  },
+  "ui.annotation-merge-ui.changes-to-existing-annotations-review-only-never-overwrite-automaticall": {
+    "compact": "信息",
+    "full": "已有批注变化（仅审阅，永不自动合并覆盖）"
+  },
+  "ui.annotation-merge-ui.existing-annotations-removed-externally-review-only-keep-local-records": {
+    "compact": "信息",
+    "full": "已有批注在外部版本移除（仅审阅，不删除本地记录）"
+  },
+  "ui.annotation-merge-ui.review-annotations-separated-from-external-pdf": {
+    "compact": "信息",
+    "full": "外部 PDF 批注分离审阅"
+  },
+  "ui.browser-connector-brief": {
+    "compact": "帮助",
+    "full": "端口与令牌填入插件。"
+  },
+  "ui.browser-connector-instructions": {
+    "compact": "帮助",
+    "full": "在浏览器插件中填写相同端口和本次令牌。令牌只在本次启动有效，不自动保存。"
+  },
+  "ui.conflict-ui.merge-divergent-literature-records-choose-each-difference": {
+    "compact": "信息",
+    "full": "分歧文献语义合并 · 逐项选择"
+  },
+  "ui.conflict-ui.preview-truncated-the-complete-original-branches-remain-in-the-candidate": {
+    "compact": "信息",
+    "full": "⚠ 值预览已截断；完整原始分支保留在候选目录。请谨慎选择。"
+  },
+  "ui.desktop-ui.current-result-order": {
+    "compact": "信息",
+    "full": "当前结果排序"
+  },
+  "ui.desktop-ui.loading": {
+    "compact": "信息",
+    "full": "加载中…"
+  },
+  "ui.desktop-ui.new-literature-item": {
+    "compact": "信息",
+    "full": "新建文献"
+  },
+  "ui.desktop-ui.no-tags": {
+    "compact": "信息",
+    "full": "没有标签"
+  },
+  "ui.main.absolute-local-tesseract-path": {
+    "compact": "信息",
+    "full": "本机 Tesseract 绝对路径"
+  },
+  "ui.main.add-collections-to-selected-items": {
+    "compact": "信息",
+    "full": "批量添加分类"
+  },
+  "ui.main.add-tags-to-selected-items": {
+    "compact": "信息",
+    "full": "批量添加标签"
+  },
+  "ui.main.allow-only-a-client-you-recognize-and-trust-it-can-access-the-reviewed-s": {
+    "compact": "信息",
+    "full": "确认后此本机客户端可访问授权范围；写入申请仍须逐次在应用内确认具体差异。仅在你认识并信任客户端时允许。"
+  },
+  "ui.main.authorized-external-save-as-sessions": {
+    "compact": "信息",
+    "full": "授权外部 Save As 会话"
+  },
+  "ui.main.collections-semicolon-separated": {
+    "compact": "信息",
+    "full": "分类（分号分隔）"
+  },
+  "ui.main.confirm-removing-this-registration-and-every-credential-existing-client-": {
+    "compact": "信息",
+    "full": "明确确认移除此注册及其全部凭证；不能保留旧客户端令牌。"
+  },
+  "ui.main.create-an-item-import-a-complete-lit-unit-or-initialize-by-converting-a-": {
+    "compact": "信息",
+    "full": "新建文献、导入完整 .lit 文献单元，或从 Zotero 数据目录初始化转换。"
+  },
+  "ui.main.creators-semicolon-separated": {
+    "compact": "信息",
+    "full": "作者（分号分隔）"
+  },
+  "ui.main.edit-recognized-page-text": {
+    "compact": "信息",
+    "full": "编辑本页识别文本"
+  },
+  "ui.main.enter-literature-title": {
+    "compact": "信息",
+    "full": "输入文献标题"
+  },
+  "ui.main.existing-notes": {
+    "compact": "信息",
+    "full": "已有笔记"
+  },
+  "ui.main.externally-modified-versions": {
+    "compact": "信息",
+    "full": "外部修改版本"
+  },
+  "ui.main.find-in-pdf": {
+    "compact": "信息",
+    "full": "PDF 内查找"
+  },
+  "ui.main.historical-revision-number": {
+    "compact": "信息",
+    "full": "历史修订号"
+  },
+  "ui.main.history-and-recovery": {
+    "compact": "信息",
+    "full": "历史与恢复"
+  },
+  "ui.main.independent-annotation-text": {
+    "compact": "信息",
+    "full": "独立批注文字"
+  },
+  "ui.main.independent-annotations": {
+    "compact": "信息",
+    "full": "独立批注"
+  },
+  "ui.main.left-top-right-bottom-e-g-5-5-70-25": {
+    "compact": "信息",
+    "full": "左, 上, 右, 下（%，如 5,5,70,25）"
+  },
+  "ui.main.mcp-client-requests-access-to-this-library": {
+    "compact": "信息",
+    "full": "MCP 客户端请求访问本地文献库"
+  },
+  "ui.main.monitor-only-explicitly-authorized-save-as-directories-monitoring-resume": {
+    "compact": "信息",
+    "full": "只监测用户明确授权的另存目录。重新打开应用时先暂停；只有检查原件和会话后主动恢复，副本直接修改不会自动导入。"
+  },
+  "ui.main.new-independent-annotation": {
+    "compact": "信息",
+    "full": "新建独立批注"
+  },
+  "ui.main.original-materials": {
+    "compact": "信息",
+    "full": "原始资料"
+  },
+  "ui.main.originals-are-read-only-external-viewing-uses-an-independent-copy-save-e": {
+    "compact": "信息",
+    "full": "原件只读。外部查看使用独立副本，修改请另存为其他文件。HTML 和未知格式不直接启动外部程序。"
+  },
+  "ui.main.page-number": {
+    "compact": "信息",
+    "full": "页码"
+  },
+  "ui.main.pdf-page-or-media-time-seconds": {
+    "compact": "信息",
+    "full": "PDF 页码或媒体时间（秒）"
+  },
+  "ui.main.port": {
+    "compact": "信息",
+    "full": "端口"
+  },
+  "ui.main.read-only-revision-history": {
+    "compact": "信息",
+    "full": "只读历史入口"
+  },
+  "ui.main.research-notes": {
+    "compact": "信息",
+    "full": "研究笔记"
+  },
+  "ui.main.restore-from-trash-to-edit": {
+    "compact": "信息",
+    "full": "从回收站恢复后可编辑。"
+  },
+  "ui.main.restore-to-edit": {
+    "compact": "信息",
+    "full": "恢复后可编辑。"
+  },
+  "ui.main.search-literature-notes-and-annotations": {
+    "compact": "信息",
+    "full": "搜索文献"
+  },
+  "ui.main.selection-annotation-or-page-comment": {
+    "compact": "信息",
+    "full": "选区批注或页面评论"
+  },
+  "ui.main.stable-pdfs-in-authorized-save-as-folders-are-registered-as-complete-ind": {
+    "compact": "信息",
+    "full": "授权另存目录的稳定 PDF 自动登记为完整独立显示版本。切换版本不会改写原件；无法可靠剥离差异时使用完整版本。"
+  },
+  "ui.main.start-your-research": {
+    "compact": "信息",
+    "full": "开始你的研究"
+  },
+  "ui.main.tags-semicolon-separated": {
+    "compact": "信息",
+    "full": "标签"
+  },
+  "ui.main.the-derived-index-is-ready-but-some-original-text-coverage-is-incomplete": {
+    "compact": "信息",
+    "full": "派生索引投影已就绪，但部分原件正文覆盖未完成。可在单元详情打开『正文覆盖检查』；音视频不会自动推断转录。"
+  },
+  "ui.main.this-item-is-in-trash": {
+    "compact": "信息",
+    "full": "当前文献已移入回收站"
+  },
+  "ui.main.verify-current-literature-ids-and-collections-before-presenting-an-expli": {
+    "compact": "信息",
+    "full": "逐项核验当前文献身份和分类。完成后才显示可明确确认的授权请求；不自动授予任何访问。取消准备不会移除其他客户端注册或授权。"
+  },
+  "ui.main.verifying-mcp-scope-not-authorized": {
+    "compact": "信息",
+    "full": "正在验证 MCP 授权范围（尚未授权）"
+  },
+  "ui.main.write-a-new-note": {
+    "compact": "信息",
+    "full": "输入新的笔记…"
+  },
+  "ui.mcp-write-ui.confirm-after-the-background-write-finishes": {
+    "compact": "信息",
+    "full": "后台写任务完成后可确认"
+  },
+  "ui.mcp-write-ui.mcp-write-request-each-change-requires-approval": {
+    "compact": "信息",
+    "full": "MCP 具体修改申请（须逐次批准）"
+  },
+  "ui.media-ui.built-in-libmpv-playback-original-media-is-read-only-frames-decode-in-th": {
+    "compact": "信息",
+    "full": "内置 libmpv 播放，原媒体只读。每帧在后台解码，批注按毫秒独立保存。"
+  },
+  "ui.note-backlink-ui.backlinks-verified-structured-notes": {
+    "compact": "信息",
+    "full": "反向引用 · 已核验的结构化笔记"
+  },
+  "ui.note-backlink-ui.insert-inline-source-citation": {
+    "compact": "信息",
+    "full": "插入文内来源引用"
+  },
+  "ui.note-backlink-ui.plain-text-ordinary-markdown-links-and-unparsed-plugin-content-do-not-co": {
+    "compact": "信息",
+    "full": "纯文本、Markdown 中的普通链接或未解析插件内容不算作类型化来源引用。结果只用于本机；引用不改写原文。"
+  },
+  "ui.note-backlink-ui.use-search-collections-and-pagination-on-the-left-to-choose-a-result-her": {
+    "compact": "信息",
+    "full": "使用左侧检索/分类筛选与翻页，选择此处结果。保存的是稳定文献身份，不是猜测的 CSL 格式或页码；当前未保存笔记继续保留。"
+  },
+  "ui.ocr-ui.manual-correction-updates-only-independent-page-text-and-index-the-pdf-o": {
+    "compact": "信息",
+    "full": "人工修正只更新独立页文本/索引，不修改 PDF 原件；源版本及前一修订均验证。"
+  },
+  "ui.organization.collection-path-e-g-research-methods": {
+    "compact": "信息",
+    "full": "分类路径，如 研究/方法"
+  },
+  "ui.organization.empty-collection-placeholders-stay-local-membership-and-paths-are-stored": {
+    "compact": "信息",
+    "full": "空分类占位仅本机；成员与路径存于各文献，可随 .lit 和同步恢复。分类重命名/删除成员关系先预览，不删除文献。"
+  },
+  "ui.organization.manage-collection-tree": {
+    "compact": "信息",
+    "full": "分类树管理"
+  },
+  "ui.organization.name-for-the-saved-search": {
+    "compact": "信息",
+    "full": "保存当前搜索的名称"
+  },
+  "ui.organization.organization-and-saved-searches": {
+    "compact": "信息",
+    "full": "文献组织与保存搜索"
+  },
+  "ui.organization.related-literature-and-imported-references": {
+    "compact": "信息",
+    "full": "相关文献及迁移引用"
+  },
+  "ui.organization.related-literature-uuid": {
+    "compact": "信息",
+    "full": "相关文献 UUID"
+  },
+  "ui.organization.save-current-search-criteria-not-copies-of-results-local-configuration-r": {
+    "compact": "信息",
+    "full": "保存当前搜索条件，不复制搜索结果；本机配置，重新执行查询。"
+  },
+  "ui.organization.saved-searches": {
+    "compact": "信息",
+    "full": "保存搜索"
+  },
+  "ui.organization.select-a-collection-to-view-its-path-expand-to-see-children": {
+    "compact": "信息",
+    "full": "点击分类仅查看该路径，展开查看子分类。"
+  },
+  "ui.organization.store-independent-outgoing-references-in-this-item-s-metadata-successful": {
+    "compact": "信息",
+    "full": "在本单元的元数据中保存独立的出向文献引用。迁移解析成功的 Zotero 引用保留，不自动创建互为引用。"
+  },
+  "ui.package-ui.enter-a-complete-file-or-directory-path": {
+    "compact": "信息",
+    "full": "输入完整文件或目录路径"
+  },
+  "ui.package-ui.review-historical-restoration": {
+    "compact": "信息",
+    "full": "审阅历史恢复"
+  },
+  "ui.plaintext-index-ui.original-full-text-indexing-pdf-text-html-epub-and-subtitles-commit-atom": {
+    "compact": "信息",
+    "full": "原件正文索引 · PDF / 纯文本 / HTML / EPUB / 字幕按版本/SHA 原子分批；取消保留进度。"
+  },
+  "ui.plaintext-index-ui.reset-rebuilds-only-this-library-s-derived-search-indexes-previously-com": {
+    "compact": "信息",
+    "full": "重置仅重建此文献库全部派生搜索索引；已提交的纯文本、语义及 PDF 派生续传进度可能需要从原件重新提取；保留独立人工页文本修正。文献原件、笔记、批注、历史、远端均不修改。此操作可能耗时。是否确认？"
+  },
+  "ui.plugin-menu-ui.declarative-plugin-ui": {
+    "compact": "信息",
+    "full": "插件声明式菜单"
+  },
+  "ui.plugin-menu-ui.discover-plugin-ui-only-after-explicit-native-authorization-in-a-strict-": {
+    "compact": "信息",
+    "full": "仅原生明示授权后在严格沙箱发现菜单；不访问文献。菜单名称由插件提供，不代表应用内置可信功能。已发现命令每次重新审阅，绝不悬停执行。"
+  },
+  "ui.plugin-menu-ui.discovery-only-no-literature-read-access": {
+    "compact": "信息",
+    "full": "仅菜单发现，不读取文献"
+  },
+  "ui.plugin-menu-ui.no-verified-catalog-loaded-if-strict-isolation-is-unavailable-discovery-": {
+    "compact": "信息",
+    "full": "未加载可验证菜单；严格隔离不可用时不会自动发现或运行。"
+  },
+  "ui.plugin-menu-ui.only-the-exact-listed-revisions-are-authorized-reverify-catalog-digest-s": {
+    "compact": "信息",
+    "full": "仅明确列出的确切文献修订；运行前严格复验目录、摘要、选中项及根身份。命令可见性只在本次审阅后计算，不悬停运行。超时、篡改或缺少隔离均拒绝。"
+  },
+  "ui.plugin-menu-ui.only-ui-register-is-granted-start-an-isolated-plugin-and-publish-a-bound": {
+    "compact": "信息",
+    "full": "仅权限 ui:register；启动插件隔离进程，成功正常退出后发布有限声明式菜单。无文献读取、写入、网络、未保存草稿、输出授权。无严格 OS 沙箱即拒绝。"
+  },
+  "ui.plugin-menu-ui.review-declarative-plugin-ui-authorization": {
+    "compact": "信息",
+    "full": "审阅插件声明式菜单授权"
+  },
+  "ui.plugin-ui.confirmation-installs-only-the-exact-reviewed-digest-it-does-not-execute": {
+    "compact": "信息",
+    "full": "下方确认仅安装这份精确摘要，不运行代码。"
+  },
+  "ui.plugin-ui.default-quota-exceeded-explicit-extended-quota-approval-still-requires-s": {
+    "compact": "信息",
+    "full": "超过默认配额。明确批准扩展配额后仍只能使用严格沙箱；绝不自动回退。"
+  },
+  "ui.plugin-ui.exact-literature-items-allowed-for-reading": {
+    "compact": "信息",
+    "full": "允许读取的确切文献"
+  },
+  "ui.plugin-ui.plugin-management": {
+    "compact": "信息",
+    "full": "插件管理"
+  },
+  "ui.plugin-ui.review-one-time-plugin-authorization": {
+    "compact": "信息",
+    "full": "审阅一次性插件授权"
+  },
+  "ui.profiles-ui.each-window-opens-an-independent-rust-core-library-and-sync-state-passwo": {
+    "compact": "信息",
+    "full": "每个窗口独立打开一个 Rust Core 文献库及其同步状态。密码、密钥、授权和插件状态不跨库共享；列表只记名称与根路径。"
+  },
+  "ui.profiles-ui.local-library-profiles-independent-windows": {
+    "compact": "信息",
+    "full": "本机文献库配置 · 独立窗口"
+  },
+  "ui.publication-ui.offline-semantic-layout-of-headings-paragraphs-lists-link-markers-code-a": {
+    "compact": "信息",
+    "full": "离线语义排版：原生标题/段落/列表/链接标识/代码/图片；无脚本、CSS、浏览器或网络请求。仅明确点击并验证 EPUB 书内目标才跳转；外部链接保持惰性。"
+  },
+  "ui.reader-ui.loading-page-in-the-background": {
+    "compact": "信息",
+    "full": "正在后台加载新页面…"
+  },
+  "ui.reader-ui.local-ocr-skips-pages-with-sufficient-text-page-batches-commit-independe": {
+    "compact": "信息",
+    "full": "本机 OCR：跳过有足量文字的页面；页批独立提交并跨重启。改变语言/运行库可能重做不兼容页；续传原策略使用顶部 PDF 队列。原件只读。只授权自己信任的本机程序：它具有自身 OS 权限，不提供沙箱；输入路径不会执行。"
+  },
+  "ui.reader-ui.read-only-original-select-text-or-a-region-to-annotate": {
+    "compact": "信息",
+    "full": "原件只读 · 拖选文字或区域以批注"
+  },
+  "ui.reader-ui.remove-only-derived-page-receipts-and-continuation-cursor-for-this-origi": {
+    "compact": "信息",
+    "full": "仅移除此原始附件的派生页收据与续传游标。文献原件、历史、批注及独立人工修正不变。之后可重新建立页索引。"
+  },
+  "ui.reader-ui.whole-page-percentage-coordinates-enter-applies-ctrl-shift-r-focuses-ctr": {
+    "compact": "信息",
+    "full": "整页百分比坐标；Enter 应用。Ctrl+Shift+R 聚焦，Ctrl+Shift / Ctrl+Alt + 方向键移动 / 缩放 1%。"
+  },
+  "ui.records-ui.annotation-comment": {
+    "compact": "信息",
+    "full": "批注说明"
+  },
+  "ui.records-ui.description": {
+    "compact": "信息",
+    "full": "说明"
+  },
+  "ui.records-ui.full-historical-note-uuid": {
+    "compact": "信息",
+    "full": "历史笔记完整 UUID"
+  },
+  "ui.records-ui.independent-notes-and-annotations": {
+    "compact": "信息",
+    "full": "独立笔记与批注"
+  },
+  "ui.records-ui.review-independent-record-changes": {
+    "compact": "信息",
+    "full": "审阅独立记录改动"
+  },
+  "ui.records-ui.text": {
+    "compact": "信息",
+    "full": "文字"
+  },
+  "ui.rich-ui.advanced-structure-editing-must-preserve-note-id-base-revision-and-block": {
+    "compact": "信息",
+    "full": "高级结构编辑须保留笔记 ID、基准版本与块 ID。验证通过后保存关闭或返回视觉编辑。"
+  },
+  "ui.rich-ui.cell-content": {
+    "compact": "信息",
+    "full": "单元格内容"
+  },
+  "ui.rich-ui.code-language-optional": {
+    "compact": "信息",
+    "full": "代码语言（可空）"
+  },
+  "ui.rich-ui.column": {
+    "compact": "信息",
+    "full": "列"
+  },
+  "ui.rich-ui.dividers-have-no-editable-text": {
+    "compact": "信息",
+    "full": "分隔线没有可编辑文字。"
+  },
+  "ui.rich-ui.edit-current-block-text": {
+    "compact": "信息",
+    "full": "编辑当前块文字"
+  },
+  "ui.rich-ui.historical-content": {
+    "compact": "信息",
+    "full": "历史内容"
+  },
+  "ui.rich-ui.link-url-for-selected-text": {
+    "compact": "信息",
+    "full": "选中文本的链接 URL"
+  },
+  "ui.rich-ui.links-and-sources-remain-independent-formatting-does-not-change-source-l": {
+    "compact": "信息",
+    "full": "链接和来源保持独立；改变格式不会改写来源定位。"
+  },
+  "ui.rich-ui.markdown-projection-preview": {
+    "compact": "信息",
+    "full": "Markdown 投影预览"
+  },
+  "ui.rich-ui.note-history": {
+    "compact": "信息",
+    "full": "笔记历史"
+  },
+  "ui.rich-ui.note-task-running-in-the-background": {
+    "compact": "信息",
+    "full": "笔记后台任务执行中"
+  },
+  "ui.rich-ui.note-title": {
+    "compact": "信息",
+    "full": "笔记标题"
+  },
+  "ui.rich-ui.row": {
+    "compact": "信息",
+    "full": "行"
+  },
+  "ui.rich-ui.source-citations-retain-stable-block-ids-this-displays-the-block-s-curre": {
+    "compact": "信息",
+    "full": "来源引用保存稳定块 ID；此处显示该块在当前笔记版本中的内容，不声称是原引用日期的历史文字。"
+  },
+  "ui.rich-ui.source-note-current-revision-read-only": {
+    "compact": "信息",
+    "full": "来源笔记 · 只读当前修订"
+  },
+  "ui.rich-ui.the-draft-is-retained-resume-editing-after-completion-to-avoid-mixing-ch": {
+    "compact": "信息",
+    "full": "草稿已保留，任务完成后继续编辑；防止保存期间改动与版本混淆。"
+  },
+  "ui.services-ui.64-character-hexadecimal-encryption-key": {
+    "compact": "信息",
+    "full": "64 位十六进制加密密钥"
+  },
+  "ui.services-ui.absolute-path-to-trusted-acp-agent-executable": {
+    "compact": "信息",
+    "full": "可信 ACP Agent 可执行文件绝对路径"
+  },
+  "ui.services-ui.absolute-path-to-trusted-local-pandoc": {
+    "compact": "信息",
+    "full": "可信本机 Pandoc 可执行文件绝对路径"
+  },
+  "ui.services-ui.collections-and-saved-searches": {
+    "compact": "信息",
+    "full": "分类与保存搜索"
+  },
+  "ui.services-ui.commit-locally-only": {
+    "compact": "信息",
+    "full": "仅提交本机"
+  },
+  "ui.services-ui.configuration-changed-preview-again": {
+    "compact": "信息",
+    "full": "配置已变更，请重新预览。"
+  },
+  "ui.services-ui.create-an-independent-remote-library-the-server-can-read-files": {
+    "compact": "信息",
+    "full": "新建独立远端库，服务器可读取文件。"
+  },
+  "ui.services-ui.definition-by-definition-three-way-merge-collections-and-saved-searches": {
+    "compact": "信息",
+    "full": "逐定义候选 · 分类与保存搜索三方合并"
+  },
+  "ui.services-ui.doi-isbn-pmid-arxiv-known-identifier-links-supported": {
+    "compact": "信息",
+    "full": "DOI/ISBN/PMID/arXiv（支持已知标识链接）"
+  },
+  "ui.services-ui.explicitly-select-text-to-send-to-the-agent": {
+    "compact": "信息",
+    "full": "显式选择要发送给 Agent 的文本"
+  },
+  "ui.services-ui.external-pandoc-supports-in-text-citation-styles-with-numeric-english-pa": {
+    "compact": "信息",
+    "full": "外部 Pandoc 当前支持正文引文样式；页码定位仅支持英文数字形式。若使用定位，明确选择 en-US 或使用内置引擎；不自动替换区域设置。"
+  },
+  "ui.services-ui.generate-a-candidate-then-choose-base-local-or-remote-definitions-or-fie": {
+    "compact": "信息",
+    "full": "先生成候选，逐项选择基准、本地或远端定义/字段。新结构冲突会在重算后出现；即使没有字段冲突，也需查看并明确批准完整候选。"
+  },
+  "ui.services-ui.item-uuid-empty-current-selection": {
+    "compact": "信息",
+    "full": "文献 UUID（空=当前选中）"
+  },
+  "ui.services-ui.library-organization-sync-preview": {
+    "compact": "信息",
+    "full": "库级组织定义同步预览"
+  },
+  "ui.services-ui.local-merge-committed-not-uploaded": {
+    "compact": "信息",
+    "full": "本地合并已提交 · 尚未上传"
+  },
+  "ui.services-ui.one-argument-per-line-no-shell": {
+    "compact": "信息",
+    "full": "每行一个命令参数（不执行 shell）"
+  },
+  "ui.services-ui.organization-definitions-diverge-review-complete-snapshots-and-choose-th": {
+    "compact": "信息",
+    "full": "双方定义分歧。选择整份本地或远端组织定义；旧定义历史保留，文献原件不覆盖。先查看完整快照。"
+  },
+  "ui.services-ui.page-locator-optional": {
+    "compact": "信息",
+    "full": "定位页码（可选）"
+  },
+  "ui.services-ui.preview-required": {
+    "compact": "信息",
+    "full": "待重新预览"
+  },
+  "ui.services-ui.review-releasing-the-durable-sync-transaction": {
+    "compact": "信息",
+    "full": "审阅解除持久同步事务"
+  },
+  "ui.services-ui.rss-or-atom-url": {
+    "compact": "信息",
+    "full": "RSS 或 Atom URL"
+  },
+  "ui.services-ui.sync-conflict-local-review": {
+    "compact": "信息",
+    "full": "同步冲突 · 本机审阅"
+  },
+  "ui.services-ui.sync-preview": {
+    "compact": "信息",
+    "full": "同步预览"
+  },
+  "ui.services-ui.webdav-password-this-session-only": {
+    "compact": "信息",
+    "full": "WebDAV 密码（仅本次会话）"
+  },
+  "ui.services-ui.webdav-username": {
+    "compact": "信息",
+    "full": "WebDAV 用户名"
+  },
+  "ui.stable-organization.a-collection-cannot-move-into-itself-or-a-descendant": {
+    "compact": "信息",
+    "full": "不可将分类移动到自身或其后代。"
+  },
+  "ui.stable-organization.collection-name": {
+    "compact": "信息",
+    "full": "分类名称"
+  },
+  "ui.stable-organization.confirm-to-commit-each-new-revision-completed-changes-remain-on-cancella": {
+    "compact": "信息",
+    "full": "确认后逐项提交新修订；取消时保留已完成项目；每项版本仍将重新核验。"
+  },
+  "ui.stable-organization.library-saved-searches": {
+    "compact": "信息",
+    "full": "库级保存搜索"
+  },
+  "ui.stable-organization.no-collections-yet": {
+    "compact": "信息",
+    "full": "尚无集合"
+  },
+  "ui.stable-organization.organization-definition-history": {
+    "compact": "信息",
+    "full": "组织定义历史"
+  },
+  "ui.stable-organization.organization-not-loaded": {
+    "compact": "信息",
+    "full": "组织尚未加载"
+  },
+  "ui.stable-organization.organization-revision-number": {
+    "compact": "信息",
+    "full": "组织历史修订号"
+  },
+  "ui.stable-organization.review-collection-definition-removal": {
+    "compact": "信息",
+    "full": "移除分类定义审阅"
+  },
+  "ui.stable-organization.review-saved-search-definition": {
+    "compact": "信息",
+    "full": "审阅保存搜索定义"
+  },
+  "ui.stable-organization.saved-search-name": {
+    "compact": "信息",
+    "full": "保存搜索名称"
+  },
+  "ui.stable-organization.stable-library-collections-and-saved-searches": {
+    "compact": "信息",
+    "full": "库级稳定分类与保存搜索"
+  },
+  "ui.stable-organization.stable-uuids-stay-unchanged-selection-in-the-management-tree-does-not-ch": {
+    "compact": "信息",
+    "full": "稳定 UUID 保持不变；管理树选择不改变左侧当前筛选或批量选中文献。"
+  },
+  "ui.stable-organization.update-only-the-library-query-definition-literature-is-not-deleted-origi": {
+    "compact": "信息",
+    "full": "仅更新库级查询定义，不删除文献、不修改原件、不立即推送远端。"
+  },
+  "ui.sync-recovery-ui.abnormal-gate-repair-exact-proof-review": {
+    "compact": "信息",
+    "full": "异常门控修复 · 精确证明审阅"
+  },
+  "ui.sync-recovery-ui.configuration-or-literature-changed-the-old-proof-cannot-commit-preview-": {
+    "compact": "信息",
+    "full": "配置或文献已变更；旧证明不能提交，请重新预览。"
+  },
+  "ui.sync-recovery-ui.if-the-old-catalog-is-missing-a-new-one-can-be-created": {
+    "compact": "信息",
+    "full": "旧目录缺失时，可创建新目录。"
+  },
+  "ui.sync-recovery-ui.only-authenticated-gate3-root3-abnormal-gates-qualify-before-commit-reac": {
+    "compact": "信息",
+    "full": "限定已认证 gate3/root3 异常门控；提交前重新获取排他锁、认证当前目录/存储/历史和 ETag。只条件提交 DIRHEAD，不删除或搬运任何对象。禁止自动调用；旧客户端必须已由管理员独立隔离。"
+  },
+  "ui.trash-ui.another-historical-revision-number": {
+    "compact": "信息",
+    "full": "其他历史修订号"
+  },
+  "ui.trash-ui.confirm-restoration-as-a-new-active-item": {
+    "compact": "信息",
+    "full": "确认恢复为新的活动文献"
+  },
+  "ui.trash-ui.create-only-a-local-deletion-marker-remove-from-active-lists-and-normal-": {
+    "compact": "信息",
+    "full": "仅创建本地删除标记，从活动列表和普通搜索移除。所有原附件、笔记、批注与历史保留，可从回收站重新审阅恢复。未来同步须另行预览批准。本操作不会永久删除或立即同步。"
+  },
+  "ui.trash-ui.deletion-markers-and-historical-originals-stay-within-literature-units-n": {
+    "compact": "信息",
+    "full": "删除标记与历史原件保存在文献单元中，不是垃圾文件目录。本面板只读审阅，不开放普通编辑或批量修改。恢复活动历史会创建新修订，既有历史不覆盖。"
+  },
+  "ui.trash-ui.historical-deletion-marker-cannot-restore-directly": {
+    "compact": "信息",
+    "full": "历史删除标记，不可直接恢复"
+  },
+  "ui.trash-ui.most-recent-retained-revisions-up-to-20": {
+    "compact": "信息",
+    "full": "最近保留修订（最多20项）"
+  },
+  "ui.trash-ui.no-deleted-items-on-this-page": {
+    "compact": "信息",
+    "full": "此页没有已删除文献。"
+  },
+  "ui.trash-ui.restore-only-a-new-active-revision-of-this-item-later-history-remains-in": {
+    "compact": "信息",
+    "full": "仅恢复此文献新的活动版本；更晚历史仍保留，不自动上传。"
+  },
+  "ui.trash-ui.review-moving-to-trash": {
+    "compact": "信息",
+    "full": "审阅移入回收站"
+  },
+  "ui.trash-ui.trash-history-retained": {
+    "compact": "信息",
+    "full": "回收站 · 保留历史"
+  },
+  "ui.workbench-ui.complete-differences-for-selected-item": {
+    "compact": "信息",
+    "full": "选中条目完整差异"
+  },
+  "ui.workbench-ui.each-entry-binds-the-full-literature-uuid-and-original-revision-apply-on": {
+    "compact": "信息",
+    "full": "每条均绑定完整文献 UUID 和原修订；只应用审阅的标签与旧分类路径。任何已变更记录会单独拒绝，不覆盖原件或历史。未显示全部详细内容时，请选择条目查看原/新值。"
+  },
+  "ui.workbench-ui.for-books-and-other-publisher-based-types-publisher-and-native-publicati": {
+    "compact": "信息",
+    "full": "出版社在书籍等以出版社为原生出版物的类型中对应同一个字段；同时修改时专业出版社值优先。清空已导入书目字段会记录明确清空，不让旧导入值重新出现。其他原始导入字段保留。"
+  },
+  "ui.workbench-ui.new-collections": {
+    "compact": "信息",
+    "full": "新分类"
+  },
+  "ui.workbench-ui.new-tags": {
+    "compact": "信息",
+    "full": "新标签"
+  },
+  "ui.workbench-ui.no-effective-changes-confirmation-will-not-create-a-redundant-revision": {
+    "compact": "信息",
+    "full": "尚无有效更改；确认不会制造无意义修订。"
+  },
+  "ui.workbench-ui.original-collections": {
+    "compact": "信息",
+    "full": "原分类"
+  },
+  "ui.workbench-ui.original-tags": {
+    "compact": "信息",
+    "full": "原标签"
+  },
+  "ui.workbench-ui.result-limit": {
+    "compact": "信息",
+    "full": "查询结果上限"
+  },
+  "ui.workbench-ui.separate-creators-tags-and-legacy-collection-paths-with-semicolons-uncha": {
+    "compact": "信息",
+    "full": "作者、标签、旧分类路径使用分号分隔；未改变的字段原样保留。稳定分类由库级成员管理。网址与共享引用字段勿填账号、密码或访问凭据。任意导入原始字段不在此处暴露或改写。"
+  },
+  "verify-unit": {
+    "compact": "校验",
+    "full": "校验单元"
+  },
+  "view": {
+    "compact": "打开",
+    "full": "打开只读副本"
+  },
+  "volume-down": {
+    "compact": "音减",
+    "full": "音量 −"
+  },
+  "volume-up": {
+    "compact": "音增",
+    "full": "音量 +"
+  },
+  "zotero-import": {
+    "compact": "导入",
+    "full": "从 Zotero 初始化"
+  },
+  "agent.timeout": {
+    "compact": "时限",
+    "full": "超时（秒，1–3600）"
+  },
+  "agent.timeout-invalid": {
+    "compact": "错误",
+    "full": "超时必须是 1–3600 秒的整数"
+  },
+  "agent.close-chat": {
+    "compact": "关闭",
+    "full": "关闭当前会话"
+  },
+  "agent.close-warning": {
+    "compact": "关闭",
+    "full": "关闭会话将停止 Agent；未导出的对话记录会丢失。"
+  },
+  "agent.name": {
+    "compact": "助手",
+    "full": "Agent"
+  },
+  "agent.workspace": {
+    "compact": "助手",
+    "full": "Agent 工作台"
+  },
+  "agent.floating": {
+    "compact": "对话",
+    "full": "打开浮动 Agent 对话"
+  },
+  "agent.selection": {
+    "compact": "选文",
+    "full": "将所选文本复制到对话草稿（不会自动发送）"
+  },
+  "agent.config": {
+    "compact": "配置",
+    "full": "Agent 配置"
+  },
+  "agent.choose": {
+    "compact": "连接",
+    "full": "选择并连接 Agent"
+  },
+  "agent.new": {
+    "compact": "新建",
+    "full": "新建"
+  },
+  "agent.edit": {
+    "compact": "编辑",
+    "full": "编辑配置"
+  },
+  "agent.remove": {
+    "compact": "移除",
+    "full": "移除配置"
+  },
+  "agent.remove-confirm": {
+    "compact": "移除",
+    "full": "移除此设备配置？已连接会话不变。"
+  },
+  "agent.refresh": {
+    "compact": "刷新",
+    "full": "刷新配置"
+  },
+  "agent.profile-name": {
+    "compact": "名称",
+    "full": "名称"
+  },
+  "agent.program": {
+    "compact": "程序",
+    "full": "可执行程序"
+  },
+  "agent.browse": {
+    "compact": "浏览",
+    "full": "选择可执行程序"
+  },
+  "agent.args": {
+    "compact": "参数",
+    "full": "非秘密参数（每行一个；凭据使用环境变量名）"
+  },
+  "agent.cwd": {
+    "compact": "目录",
+    "full": "工作目录（可选）"
+  },
+  "agent.env-refs": {
+    "compact": "变量",
+    "full": "环境变量名（每行一个，可选）"
+  },
+  "agent.save": {
+    "compact": "保存",
+    "full": "保存配置"
+  },
+  "agent.back": {
+    "compact": "返回",
+    "full": "返回对话"
+  },
+  "agent.review": {
+    "compact": "审阅",
+    "full": "审阅 Agent 启动配置"
+  },
+  "agent.trust-warning": {
+    "compact": "警告",
+    "full": "仅运行可信程序。其拥有系统用户权限，可能访问磁盘和网络。"
+  },
+  "agent.connect": {
+    "compact": "连接",
+    "full": "批准并连接"
+  },
+  "agent.deny": {
+    "compact": "拒绝",
+    "full": "拒绝"
+  },
+  "agent.allow": {
+    "compact": "允许",
+    "full": "允许所选认证方式"
+  },
+  "agent.auth": {
+    "compact": "认证",
+    "full": "Agent 请求认证"
+  },
+  "workspace.research": {
+    "compact": "研究",
+    "full": "研究工作台"
+  },
+  "agent.chat": {
+    "compact": "对话",
+    "full": "对话"
+  },
+  "agent.you": {
+    "compact": "用户",
+    "full": "用户"
+  },
+  "agent.message": {
+    "compact": "消息",
+    "full": "输入消息"
+  },
+  "agent.cancelled": {
+    "compact": "取消",
+    "full": "已取消"
+  },
+  "agent.source": {
+    "compact": "材料",
+    "full": "手动材料（随下一条消息发送）"
+  },
+  "agent.clear": {
+    "compact": "清空",
+    "full": "清空材料"
+  },
+  "agent.send": {
+    "compact": "发送",
+    "full": "发送可见消息及材料"
+  },
+  "agent.cancel": {
+    "compact": "取消",
+    "full": "取消当前生成"
+  },
+  "agent.disconnect": {
+    "compact": "断开",
+    "full": "断开当前 Agent"
+  },
+  "agent.limit": {
+    "compact": "上限",
+    "full": "每个窗口最多 8 个对话。"
+  },
+  "agent.close-first": {
+    "compact": "断开",
+    "full": "请先断开当前 Agent。"
+  },
+  "agent.input-limit": {
+    "compact": "超限",
+    "full": "消息为空或超过字节限制。"
+  },
+  "agent.history-limit": {
+    "compact": "超限",
+    "full": "对话较长，请新建对话。"
+  },
+  "agent.opening": {
+    "compact": "连接",
+    "full": "正在连接"
+  },
+  "agent.ready": {
+    "compact": "就绪",
+    "full": "已连接"
+  },
+  "agent.running": {
+    "compact": "生成",
+    "full": "正在生成"
+  },
+  "agent.closing": {
+    "compact": "断开",
+    "full": "正在断开"
+  },
+  "agent.closed": {
+    "compact": "已断",
+    "full": "已断开"
+  },
+  "agent.failed": {
+    "compact": "失败",
+    "full": "连接失败"
+  },
+  "agent.history-save": {
+    "compact": "导出",
+    "full": "导出本地对话记录"
+  },
+  "agent.history-load": {
+    "compact": "载入",
+    "full": "载入已保存会话（不重新发送历史）"
+  },
+  "agent.history-resume": {
+    "compact": "继续",
+    "full": "恢复已保存会话（不重新发送历史）"
+  },
+  "agent.history-sensitive": {
+    "compact": "警告",
+    "full": "记录包含发送的材料、消息及回复。仅导出到受信任的本地位置，不覆盖已有文件。"
+  },
+  "agent.history-binding": {
+    "compact": "不符",
+    "full": "已保存会话与当前 Agent 配置或程序 SHA 不一致。"
+  },
+  "agent.history-cwd-required": {
+    "compact": "目录",
+    "full": "远端载入或继续需要最初配置的固定工作目录。临时目录会话仍可导出。"
+  },
+  "agent.history-truncated": {
+    "compact": "截断",
+    "full": "历史显示已截断。"
+  },
+  "agent.test": {
+    "compact": "测试",
+    "full": "测试连接：初始化并创建临时会话，然后断开"
+  },
+  "agent.test-ok": {
+    "compact": "成功",
+    "full": "连接测试通过，临时会话已请求断开。"
+  },
+  "agent.test-failed": {
+    "compact": "失败",
+    "full": "连接测试失败。"
+  },
+  "mcp.review.after": {
+    "compact": "新值",
+    "full": "新值"
+  },
+  "mcp.review.tags": {
+    "compact": "标签",
+    "full": "标签"
+  },
+  "mcp.review.attachment-id": {
+    "compact": "标识",
+    "full": "附件 ID"
+  },
+  "mcp.review.batch": {
+    "compact": "批次",
+    "full": "批次"
+  },
+  "mcp.review.status": {
+    "compact": "状态",
+    "full": "状态"
+  },
+  "mcp.review.invalid": {
+    "compact": "无效",
+    "full": "审阅不可用；请拒绝或重新申请。"
+  },
+  "mcp.review.current-revision": {
+    "compact": "当前",
+    "full": "当前修订"
+  },
+  "mcp.review.resume": {
+    "compact": "继续",
+    "full": "继续"
+  },
+  "mcp.review.attachment": {
+    "compact": "附件",
+    "full": "附件"
+  },
+  "mcp.review.apply": {
+    "compact": "提交",
+    "full": "提交"
+  },
+  "mcp.review.raw": {
+    "compact": "原文",
+    "full": "查看完整原文"
+  },
+  "mcp.review.abort": {
+    "compact": "中止",
+    "full": "中止"
+  },
+  "mcp.review.stage-id": {
+    "compact": "暂存",
+    "full": "暂存 ID"
+  },
+  "mcp.review.content-digest": {
+    "compact": "摘要",
+    "full": "文件 SHA-256"
+  },
+  "mcp.review.unit-id": {
+    "compact": "文献",
+    "full": "文献 ID"
+  },
+  "mcp.review.yes": {
+    "compact": "接受",
+    "full": "是"
+  },
+  "mcp.review.operation-id": {
+    "compact": "操作",
+    "full": "操作 ID"
+  },
+  "mcp.review.expected-revision": {
+    "compact": "预期",
+    "full": "预期修订"
+  },
+  "mcp.review.doi": {
+    "compact": "标识",
+    "full": "DOI"
+  },
+  "mcp.review.filename": {
+    "compact": "文件",
+    "full": "文件名"
+  },
+  "mcp.review.plan-digest": {
+    "compact": "计划",
+    "full": "计划 SHA-256"
+  },
+  "mcp.review.identity": {
+    "compact": "身份",
+    "full": "客户端"
+  },
+  "mcp.review.url": {
+    "compact": "链接",
+    "full": "URL"
+  },
+  "mcp.review.client-operation": {
+    "compact": "客户",
+    "full": "客户端操作 ID"
+  },
+  "mcp.review.size": {
+    "compact": "大小",
+    "full": "大小"
+  },
+  "mcp.review.after-digest": {
+    "compact": "目标",
+    "full": "目标清单 SHA-256"
+  },
+  "mcp.review.no": {
+    "compact": "否定",
+    "full": "否"
+  },
+  "mcp.review.document-count": {
+    "compact": "数量",
+    "full": "文献数"
+  },
+  "mcp.review.accept-equivalent": {
+    "compact": "等价",
+    "full": "接受等价证据"
+  },
+  "mcp.review.category": {
+    "compact": "分类",
+    "full": "分类"
+  },
+  "mcp.review.action": {
+    "compact": "操作",
+    "full": "操作"
+  },
+  "mcp.review.before-digest": {
+    "compact": "原始",
+    "full": "原始清单 SHA-256"
+  },
+  "mcp.review.unset": {
+    "compact": "空值",
+    "full": "未设置"
+  },
+  "mcp.review.date": {
+    "compact": "日期",
+    "full": "日期"
+  },
+  "mcp.review.abstract": {
+    "compact": "摘要",
+    "full": "摘要"
+  },
+  "mcp.review.client": {
+    "compact": "客户",
+    "full": "客户端（自报）"
+  },
+  "mcp.review.document": {
+    "compact": "文献",
+    "full": "文献"
+  },
+  "mcp.review.before": {
+    "compact": "原值",
+    "full": "原值"
+  },
+  "mcp.review.technical": {
+    "compact": "校验",
+    "full": "技术标识与校验"
+  },
+  "mcp.review.summary": {
+    "compact": "概要",
+    "full": "查看审阅概要"
+  },
+  "mcp.review.media-type": {
+    "compact": "类型",
+    "full": "媒体类型"
+  },
+  "mcp.review.title": {
+    "compact": "标题",
+    "full": "标题"
+  },
+  "mcp.review.publication": {
+    "compact": "出版",
+    "full": "出版物"
+  },
+  "agent.history-view": {
+    "compact": "查看",
+    "full": "查看本地记录，不连接 Agent"
+  },
+  "agent.history-cwd-changed": {
+    "compact": "目录",
+    "full": "原工作目录身份已改变或无法验证。历史仍可导出。"
+  },
+  "agent.history-local": {
+    "compact": "本地",
+    "full": "本地记录（只读）"
+  },
+  "agent.history-cwd-legacy": {
+    "compact": "旧档",
+    "full": "旧版历史缺少原工作目录证明，仅可本地导出。"
+  },
+  "reader-label.note.history-limited": {
+    "compact": "受限",
+    "full": "草稿历史已达上限"
+  },
+  "agent.managed": {
+    "compact": "独立",
+    "full": "为此次会话创建私有保留工作区"
+  },
+  "agent.managed-root": {
+    "compact": "目录",
+    "full": "选择已有的本地私有目录（0700），不得与文献库重叠"
+  },
+  "agent.managed-warning": {
+    "compact": "保留",
+    "full": "连接后才创建所示私有目录，关闭不删文件。恢复需要原工作区及再次确认。"
+  },
+  "agent.managed-history-required": {
+    "compact": "目录",
+    "full": "受管历史需要原始私有工作区及受支持的平台。"
+  },
+  "agent.managed-restore-root": {
+    "compact": "目录",
+    "full": "选择原始私有工作区根目录，而非会话子目录。"
+  },
+  "agent.managed-restore-warning": {
+    "compact": "恢复",
+    "full": "连接时独占所示保留工作区，仅接入原远程会话，不重发历史消息。"
+  },
+  "agent.draft": {
+    "compact": "草稿",
+    "full": "未连接草稿"
+  },
+  "agent.keep-chat": {
+    "compact": "上限",
+    "full": "保留一个已打开的会话，或关闭窗口。"
+  },
+  "agent.review-expired": {
+    "compact": "失效",
+    "full": "审阅已变化，请重新打开启动审阅。"
+  },
+  "agent.browse-folder": {
+    "compact": "浏览",
+    "full": "选择工作目录"
+  },
+  "agent.new-chat": {
+    "compact": "新建",
+    "full": "新建对话"
+  },
+  "agent.chats": {
+    "compact": "对话",
+    "full": "对话记录"
+  },
+  "agent.more": {
+    "compact": "更多",
+    "full": "更多对话操作"
+  },
+  "agent.collapse-sidebar": {
+    "compact": "收起",
+    "full": "收起对话侧栏"
+  },
+  "agent.expand-sidebar": {
+    "compact": "展开",
+    "full": "展开对话侧栏"
+  },
+  "agent.add-source": {
+    "compact": "材料",
+    "full": "添加对话材料"
+  },
+  "agent.empty-title": {
+    "compact": "开始",
+    "full": "开始新对话"
+  },
+  "agent.empty-hint": {
+    "compact": "提问",
+    "full": "选择 Agent，开始研究对话"
+  },
+  "agent.empty-ready": {
+    "compact": "提问",
+    "full": "输入问题，开始研究对话"
+  },
+  "agent.review-operation": {
+    "compact": "操作",
+    "full": "操作"
+  },
+  "agent.review-revision": {
+    "compact": "修订",
+    "full": "修订"
+  },
+  "agent.review-sha256": {
+    "compact": "校验",
+    "full": "SHA-256 文件校验"
+  },
+  "agent.review-remote-id": {
+    "compact": "会话",
+    "full": "远端会话 ID"
+  },
+  "agent.review-managed-path": {
+    "compact": "目录",
+    "full": "工作区"
+  },
+  "agent.review-managed-proof": {
+    "compact": "凭证",
+    "full": "管理工作区恢复凭证"
+  },
+  "agent.review-cwd-fingerprint": {
+    "compact": "标识",
+    "full": "工作目录指纹"
+  },
+  "agent.review-raw": {
+    "compact": "精确",
+    "full": "原始精确审阅内容"
+  },
+  "research.tools.review": {
+    "compact": "工具",
+    "full": "科研工具与提示词"
+  },
+  "package.zotero-path": {
+    "compact": "路径",
+    "full": "输入 Zotero 数据目录或 zotero.sqlite 的完整路径"
+  },
+  "package.zotero-snapshot": {
+    "compact": "快照",
+    "full": "读取 Zotero 快照"
+  },
+  "package.zotero-relations": {
+    "compact": "关联",
+    "full": "恢复文献关联"
+  },
+  "package.zotero-index": {
+    "compact": "索引",
+    "full": "重建索引"
+  },
+  "research.card.native": {
+    "compact": "原生",
+    "full": "原生文献工具"
+  },
+  "research.card.xml": {
+    "compact": "标记",
+    "full": "XML 文献工具"
+  },
+  "research.card.pending": {
+    "compact": "待审",
+    "full": "等待调用审阅"
+  },
+  "research.card.running": {
+    "compact": "执行",
+    "full": "本地工具执行中"
+  },
+  "research.card.review-result": {
+    "compact": "待发",
+    "full": "结果等待确认发送"
+  },
+  "research.card.returned": {
+    "compact": "返回",
+    "full": "结果已排队发送"
+  },
+  "research.card.denied": {
+    "compact": "拒绝",
+    "full": "未执行或未发送结果"
+  },
+  "research.card.uncertain": {
+    "compact": "未知",
+    "full": "结果未知，请核对当前状态"
+  },
+  "research.card.details": {
+    "compact": "详情",
+    "full": "展开或收起详情"
+  },
+  "research.card.limited": {
+    "compact": "上限",
+    "full": "部分详情超过本地显示上限"
+  },
+  "research.card.tool": {
+    "compact": "工具",
+    "full": "工具"
+  },
+  "research.card.call-id": {
+    "compact": "编号",
+    "full": "调用编号"
+  },
+  "research.card.arguments": {
+    "compact": "参数",
+    "full": "完整调用参数"
+  },
+  "research.card.result": {
+    "compact": "结果",
+    "full": "完整结果"
+  },
+  "research.card.wire": {
+    "compact": "协议",
+    "full": "查看或收起完整传输文本"
+  },
+  "research.card.native-local-only": {
+    "compact": "隐私",
+    "full": "原生工具仅显示本地状态和编号；原始参数和结果不复制到会话事件。写入变更另行审阅。"
+  },
+  "research.write.operation": {
+    "compact": "操作",
+    "full": "变更操作"
+  },
+  "research.write.item": {
+    "compact": "文献",
+    "full": "文献 ID"
+  },
+  "research.write.revision": {
+    "compact": "版本",
+    "full": "预期文献版本"
+  },
+  "research.write.before": {
+    "compact": "原值",
+    "full": "修改前（完整字段）"
+  },
+  "research.write.after": {
+    "compact": "变更",
+    "full": "申请变更（完整字段）"
+  },
+  "agent.settings.connection": {
+    "compact": "连接",
+    "full": "连接"
+  },
+  "agent.settings.capabilities": {
+    "compact": "能力",
+    "full": "能力"
+  },
+  "agent.settings.tools": {
+    "compact": "工具",
+    "full": "文献工具"
+  },
+  "agent.settings.prompt": {
+    "compact": "提示",
+    "full": "研究提示"
+  },
+  "agent.settings.advanced": {
+    "compact": "高级",
+    "full": "高级设置"
+  },
+  "agent.settings.logs": {
+    "compact": "日志",
+    "full": "测试日志"
+  },
+  "agent.settings.program-hint": {
+    "compact": "程序",
+    "full": "绝对路径"
+  },
+  "agent.settings.temp-workspace": {
+    "compact": "临时",
+    "full": "留空使用临时工作区"
+  },
+  "agent.settings.prompt-hint": {
+    "compact": "自订",
+    "full": "仅填写非敏感研究指令；连接前审阅"
+  },
+  "agent.settings.search": {
+    "compact": "搜索",
+    "full": "搜索 Agent"
+  },
+  "agent.settings.discard-title": {
+    "compact": "放弃",
+    "full": "放弃修改？"
+  },
+  "agent.settings.discard-warning": {
+    "compact": "放弃",
+    "full": "未保存的设置将丢失。"
+  },
+  "agent.settings.missing": {
+    "compact": "缺失",
+    "full": "配置已不存在，请刷新"
+  },
+  "agent.settings.copy": {
+    "compact": "复制",
+    "full": "复制配置"
+  },
+  "agent.settings.unsaved": {
+    "compact": "未存",
+    "full": "未保存"
+  },
+  "agent.settings.save-first": {
+    "compact": "保存",
+    "full": "请先保存或取消修改"
+  },
+  "agent.settings.stale": {
+    "compact": "变更",
+    "full": "配置已变更，请刷新并重新审阅"
+  },
+  "agent.settings.saved": {
+    "compact": "已存",
+    "full": "配置已保存"
+  },
+  "agent.settings.policy-denied": {
+    "compact": "拒绝",
+    "full": "此模式或范围超出 Agent 设置中的权限上限"
+  },
+  "agent.settings.disabled": {
+    "compact": "停用",
+    "full": "Agent 已停用"
+  },
+  "agent.settings.on": {
+    "compact": "启用",
+    "full": "启用"
+  },
+  "agent.settings.off": {
+    "compact": "停用",
+    "full": "停用"
+  },
+  "agent.settings.read": {
+    "compact": "读取",
+    "full": "只读"
+  },
+  "agent.settings.read-write": {
+    "compact": "读写",
+    "full": "读写，每次写入独立确认"
+  },
+  "agent.settings.both": {
+    "compact": "双模",
+    "full": "Native / XML"
+  },
+  "agent.settings.native": {
+    "compact": "原生",
+    "full": "Native ACP"
+  },
+  "agent.settings.xml": {
+    "compact": "文本",
+    "full": "XML"
+  },
+  "agent.settings.none": {
+    "compact": "无项",
+    "full": "不使用模板"
+  },
+  "agent.settings.deep-read": {
+    "compact": "精读",
+    "full": "文献精读"
+  },
+  "agent.settings.review-template": {
+    "compact": "综述",
+    "full": "文献综述"
+  },
+  "agent.settings.evidence": {
+    "compact": "证据",
+    "full": "提取证据"
+  },
+  "agent.settings.methods": {
+    "compact": "方法",
+    "full": "方法比较"
+  },
+  "agent.settings.gaps": {
+    "compact": "空白",
+    "full": "研究空白"
+  },
+  "agent.settings.verify": {
+    "compact": "核验",
+    "full": "引用核验"
+  },
+  "agent.settings.synthesis": {
+    "compact": "综合",
+    "full": "证据综合"
+  },
+  "agent.settings.tested": {
+    "compact": "已测",
+    "full": "连接测试通过"
+  },
+  "agent.settings.not-tested": {
+    "compact": "未测",
+    "full": "待测试"
+  },
+  "agent.settings.new-profile": {
+    "compact": "新增",
+    "full": "新建 Agent 配置"
+  },
+  "agent.settings.local-profiles": {
+    "compact": "本机",
+    "full": "本机配置"
+  },
+  "agent.settings.default": {
+    "compact": "默认",
+    "full": "首选 Agent"
+  },
+  "agent.settings.env-reference": {
+    "compact": "引用",
+    "full": "仅使用变量名"
+  },
+  "agent.settings.add-arg": {
+    "compact": "添加",
+    "full": "添加独立参数"
+  },
+  "agent.settings.add-env": {
+    "compact": "添加",
+    "full": "添加环境引用"
+  },
+  "agent.settings.env-example": {
+    "compact": "变量",
+    "full": "例如 AGENT_API_KEY（仅名称）"
+  },
+  "agent.settings.basic": {
+    "compact": "基本",
+    "full": "基本"
+  },
+  "agent.settings.enabled": {
+    "compact": "启用",
+    "full": "启用"
+  },
+  "agent.settings.protocol": {
+    "compact": "协议",
+    "full": "协议"
+  },
+  "agent.settings.stdio": {
+    "compact": "标准",
+    "full": "标准输入输出"
+  },
+  "agent.settings.launch": {
+    "compact": "启动",
+    "full": "启动"
+  },
+  "agent.settings.argv": {
+    "compact": "参数",
+    "full": "启动参数（独立参数，非秘钥）"
+  },
+  "agent.settings.env": {
+    "compact": "环境",
+    "full": "环境变量（名称引用）"
+  },
+  "agent.settings.supported": {
+    "compact": "支持",
+    "full": "已协商支持"
+  },
+  "agent.settings.unsupported": {
+    "compact": "不支",
+    "full": "未声明支持"
+  },
+  "agent.settings.native-capability": {
+    "compact": "原生",
+    "full": "原生文献工具"
+  },
+  "agent.settings.system-prompt": {
+    "compact": "系统",
+    "full": "系统提示"
+  },
+  "agent.settings.load-capability": {
+    "compact": "加载",
+    "full": "会话加载"
+  },
+  "agent.settings.resume-capability": {
+    "compact": "恢复",
+    "full": "会话恢复"
+  },
+  "agent.settings.auth-methods": {
+    "compact": "认证",
+    "full": "认证方法数"
+  },
+  "agent.settings.model": {
+    "compact": "模型",
+    "full": "当前模型"
+  },
+  "agent.settings.mode": {
+    "compact": "模式",
+    "full": "当前模式"
+  },
+  "agent.settings.probe-hint": {
+    "compact": "测试",
+    "full": "先运行连接测试，获取实际能力与选项"
+  },
+  "agent.settings.agent-default": {
+    "compact": "默认",
+    "full": "由 Agent 决定"
+  },
+  "agent.settings.current": {
+    "compact": "当前",
+    "full": "当前"
+  },
+  "agent.settings.unverified": {
+    "compact": "待验",
+    "full": "需要重新验证"
+  },
+  "agent.settings.options-none": {
+    "compact": "无项",
+    "full": "Agent 未返回可编辑会话选项"
+  },
+  "agent.settings.options-readonly": {
+    "compact": "只读",
+    "full": "Agent 未声明预检选项；仅显示会话状态"
+  },
+  "agent.settings.negotiated": {
+    "compact": "协商",
+    "full": "最近协商结果"
+  },
+  "agent.settings.config-options": {
+    "compact": "选项",
+    "full": "会话默认选项"
+  },
+  "agent.settings.tools-off": {
+    "compact": "停用",
+    "full": "文献工具已停用"
+  },
+  "agent.settings.confirm": {
+    "compact": "确认",
+    "full": "逐次确认"
+  },
+  "agent.settings.policy": {
+    "compact": "权限",
+    "full": "访问策略"
+  },
+  "agent.settings.access": {
+    "compact": "访问",
+    "full": "文献访问上限"
+  },
+  "agent.settings.transport": {
+    "compact": "方式",
+    "full": "工具调用方式"
+  },
+  "agent.settings.whole-library": {
+    "compact": "全库",
+    "full": "允许全库审阅"
+  },
+  "agent.settings.write-approval": {
+    "compact": "写入",
+    "full": "写入授权"
+  },
+  "agent.settings.permission-note": {
+    "compact": "授权",
+    "full": "这里只设上限，会话需另行确认范围，写入逐次确认。"
+  },
+  "agent.settings.catalogue": {
+    "compact": "目录",
+    "full": "可审阅文献工具"
+  },
+  "agent.settings.template": {
+    "compact": "模板",
+    "full": "科研模板"
+  },
+  "agent.settings.custom-prompt": {
+    "compact": "自订",
+    "full": "自定义提示"
+  },
+  "agent.settings.prompt-delivery": {
+    "compact": "注入",
+    "full": "提示注入"
+  },
+  "agent.settings.append": {
+    "compact": "追加",
+    "full": "追加系统提示"
+  },
+  "agent.settings.first-send": {
+    "compact": "首发",
+    "full": "首发显式发送"
+  },
+  "agent.settings.process": {
+    "compact": "进程",
+    "full": "进程"
+  },
+  "agent.settings.workspace": {
+    "compact": "目录",
+    "full": "工作区"
+  },
+  "agent.settings.temp": {
+    "compact": "临时",
+    "full": "临时工作区"
+  },
+  "agent.settings.fixed": {
+    "compact": "固定",
+    "full": "固定目录"
+  },
+  "agent.settings.security": {
+    "compact": "安全",
+    "full": "安全"
+  },
+  "agent.settings.launch-consent": {
+    "compact": "启动",
+    "full": "启动确认"
+  },
+  "agent.settings.secret-storage": {
+    "compact": "凭据",
+    "full": "密钥传递"
+  },
+  "agent.settings.reconnect": {
+    "compact": "重连",
+    "full": "重连"
+  },
+  "agent.settings.explicit": {
+    "compact": "手动",
+    "full": "显式重新连接"
+  },
+  "agent.settings.status": {
+    "compact": "状态",
+    "full": "状态"
+  },
+  "agent.settings.no-log": {
+    "compact": "暂无",
+    "full": "当前配置未测试"
+  },
+  "agent.settings.test-log": {
+    "compact": "测试",
+    "full": "连接测试"
+  },
+  "agent.settings.tool-empty": {
+    "compact": "工具",
+    "full": "当前模式和范围无已启用工具，请在 Agent 设置中选择。"
+  },
+  "agent.settings.tool-blocked": {
+    "compact": "受限",
+    "full": "当前总权限不可用"
+  },
+  "agent.settings.tool-note": {
+    "compact": "上限",
+    "full": "工具上限（非字段隔离）。每会话仍须授权；修改或创建条目时附带标签须启用标签工具。"
+  },
+  "agent.tool.search": {
+    "compact": "检索",
+    "full": "检索文献"
+  },
+  "agent.tool.item": {
+    "compact": "条目",
+    "full": "读取条目"
+  },
+  "agent.tool.excerpt": {
+    "compact": "摘录",
+    "full": "读取已验证摘录"
+  },
+  "agent.tool.attachment": {
+    "compact": "附件",
+    "full": "查看附件信息"
+  },
+  "agent.tool.attachment-text": {
+    "compact": "全文",
+    "full": "读取附件文本"
+  },
+  "agent.tool.note": {
+    "compact": "笔记",
+    "full": "添加笔记"
+  },
+  "agent.tool.tags": {
+    "compact": "标签",
+    "full": "修改标签"
+  },
+  "agent.tool.metadata": {
+    "compact": "信息",
+    "full": "修改条目信息"
+  },
+  "agent.tool.create": {
+    "compact": "创建",
+    "full": "创建文献条目"
+  },
+  "verification.title": {
+    "compact": "验证",
+    "full": "科研产物哈希验证"
+  },
+  "verification.workspace": {
+    "compact": "目录",
+    "full": "已获授权的工作目录"
+  },
+  "verification.input": {
+    "compact": "输入",
+    "full": "输入文件"
+  },
+  "verification.output": {
+    "compact": "输出",
+    "full": "输出文件"
+  },
+  "verification.method": {
+    "compact": "方法",
+    "full": "方法记录（非命令）"
+  },
+  "verification.receipt": {
+    "compact": "凭证",
+    "full": "凭证 ID"
+  },
+  "verification.digest": {
+    "compact": "摘要",
+    "full": "凭证 SHA-256"
+  },
+  "verification.paths": {
+    "compact": "路径",
+    "full": "每行填写一个工作目录内的相对文件路径"
+  },
+  "verification.warning": {
+    "compact": "说明",
+    "full": "只核对所选字节；不代表已执行代码、历史授权或科研正确性。"
+  },
+  "verification.committed": {
+    "compact": "保存",
+    "full": "哈希凭证已保存"
+  },
+  "verification.reverified": {
+    "compact": "复核",
+    "full": "凭证哈希在复核时一致"
+  },
+  "verification.copy": {
+    "compact": "复制",
+    "full": "复制凭证 ID 和 SHA-256"
+  },
+  "verification.back": {
+    "compact": "返回",
+    "full": "返回表单"
+  },
+  "verification.create": {
+    "compact": "创建",
+    "full": "创建哈希凭证"
+  },
+  "verification.reopen": {
+    "compact": "复核",
+    "full": "重新打开并复核凭证"
+  },
+  "verification.preview": {
+    "compact": "预览",
+    "full": "预览所选文件哈希"
+  },
+  "verification.approve": {
+    "compact": "确认",
+    "full": "确认当前哈希复核"
+  },
+  "verification.close": {
+    "compact": "关闭",
+    "full": "关闭验证面板"
+  },
+  "verification.absolute": {
+    "compact": "路径",
+    "full": "填写现有私有目录的绝对路径"
+  },
+  "verification.checking": {"compact": "校验", "full": "正在校验所选文件哈希"},
+  "verification.saving": {"compact": "保存", "full": "正在应用已批准的哈希复核"}
+}

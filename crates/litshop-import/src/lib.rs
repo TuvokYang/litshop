@@ -1,0 +1,2646 @@
+//! Zotero's on-disk schema is used *only as an input format*. No Zotero
+//! application code is run. The source is copied and verified, not opened by
+//! SQLite, so even WAL/shm and original attachment files are left untouched.
+mod note_html;
+mod source_scope;
+mod document_refs;
+pub use document_refs::{resolve_document_references, DocumentReferenceRequest};
+use anyhow::{anyhow, bail, Context, Result};
+use litshop_core::{
+    canonical_organization_snapshot, collection_membership_key,
+    identifier::{normalize_arxiv, normalize_doi, normalize_isbn, normalize_pmid},
+    AnnotationInput, CollectionDefinition, Library, Metadata,
+};
+use rusqlite::{Connection, OpenFlags};
+use serde::{Deserialize, Serialize};
+use serde_json::{json, Map, Value};
+use sha2::{Digest, Sha256};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
+use std::fs::{self, File};
+use std::io::{BufReader, Read};
+use std::path::{Component, Path, PathBuf};
+
+#[derive(Debug, Default, Clone, Serialize, Deserialize)]
+pub struct ImportReport {
+    pub imported_units: usize,
+    pub skipped_units: usize,
+    pub attachments: usize,
+    pub notes: usize,
+    pub annotations: usize,
+    #[serde(default)]
+    pub resolved_relations: usize,
+    #[serde(default)]
+    pub unresolved_relations: usize,
+    #[serde(default)]
+    pub skipped_deleted: usize,
+    #[serde(default)]
+    pub unsupported_records: usize,
+    #[serde(default)]
+    pub imported_collections: usize,
+    #[serde(default)]
+    pub unresolved_annotation_geometry: usize,
+    pub diagnostics: Vec<String>,
+}
+
+/// External linked roots are not inferred from Zotero DB or raw attachment
+/// paths. The user must supply directory roots explicitly; they are never
+/// included in the output metadata or shared library state.
+#[derive(Debug, Default, Clone)]
+pub struct ImportOptions {
+    pub linked_base: Option<PathBuf>,
+    pub approved_linked_roots: Vec<PathBuf>,
+}
+struct Source {
+    db: PathBuf,
+    root: PathBuf,
+    namespace: String,
+    linked_base: Option<PathBuf>,
+    approved_linked_roots: Vec<PathBuf>,
+}
+impl Source {
+    fn locate(input: &Path, options: &ImportOptions) -> Result<Self> {
+        let db = if input.is_dir() {
+            input.join("zotero.sqlite")
+        } else {
+            input.to_owned()
+        };
+        let db = db.canonicalize().context("locate Zotero sqlite database")?;
+        if !db.is_file() {
+            bail!("Zotero source is not a file")
+        }
+        let root = db
+            .parent()
+            .ok_or_else(|| anyhow!("source database has no parent"))?
+            .to_owned();
+        // Avoid embedding the user's absolute path or cloud account ID in exported units.
+        let namespace = hex::encode(Sha256::digest(db.to_string_lossy().as_bytes()));
+        let canonical_dir = |p: &Path| -> Result<PathBuf> {
+            let canonical = p
+                .canonicalize()
+                .context("explicit linked attachment directory unavailable")?;
+            if !canonical.is_dir() {
+                bail!("approved linked root must be a directory")
+            };
+            Ok(canonical)
+        };
+        let linked_base = options
+            .linked_base
+            .as_deref()
+            .map(canonical_dir)
+            .transpose()?;
+        let mut approved_linked_roots = options
+            .approved_linked_roots
+            .iter()
+            .map(|p| canonical_dir(p))
+            .collect::<Result<Vec<_>>>()?;
+        if let Some(base) = &linked_base {
+            if !approved_linked_roots.contains(base) {
+                approved_linked_roots.push(base.clone());
+            }
+        }
+        Ok(Self {
+            db,
+            root,
+            namespace,
+            linked_base,
+            approved_linked_roots,
+        })
+    }
+}
+fn hash(path: &Path) -> Result<String> {
+    let mut reader = BufReader::new(File::open(path)?);
+    let mut h = Sha256::new();
+    let mut buf = [0u8; 65536];
+    loop {
+        let n = reader.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        h.update(&buf[..n]);
+    }
+    Ok(hex::encode(h.finalize()))
+}
+fn sidecar(base: &Path, suffix: &str) -> PathBuf {
+    let mut p = base.as_os_str().to_os_string();
+    p.push(suffix);
+    PathBuf::from(p)
+}
+fn snapshot(source: &Source, temp: &Path) -> Result<PathBuf> {
+    let target = temp.join("snapshot.sqlite");
+    let wal = sidecar(&source.db, "-wal");
+    let target_wal = sidecar(&target, "-wal");
+    let journal = sidecar(&source.db, "-journal");
+    // A hot rollback journal must be resolved by the original application's SQLite.
+    if journal.exists() {
+        bail!("Zotero source has a rollback journal; close Zotero before importing")
+    }
+    let before = hash(&source.db)?;
+    let wal_before = if wal.exists() {
+        Some(hash(&wal)?)
+    } else {
+        None
+    };
+    fs::copy(&source.db, &target)?;
+    if wal_before.is_some() {
+        fs::copy(&wal, &target_wal)?;
+    }
+    let after = hash(&source.db)?;
+    let wal_after = if wal.exists() {
+        Some(hash(&wal)?)
+    } else {
+        None
+    };
+    if before != after
+        || before != hash(&target)?
+        || wal_before != wal_after
+        || journal.exists()
+        || match &wal_before {
+            Some(h) => *h != hash(&target_wal)?,
+            None => target_wal.exists(),
+        }
+    {
+        bail!("Zotero source changed while copying; close Zotero and retry. No destination items were written.");
+    }
+    Ok(target)
+}
+fn table(conn: &Connection, name: &str) -> Result<bool> {
+    let n: i64 = conn.query_row(
+        "SELECT count(*) FROM sqlite_master WHERE type IN ('table','view') AND name=?1",
+        [name],
+        |r| r.get(0),
+    )?;
+    Ok(n > 0)
+}
+fn column(conn: &Connection, table: &str, name: &str) -> Result<bool> {
+    // `table` values are constants selected inside this importer, never user input.
+    let mut stmt = conn.prepare(&format!("PRAGMA table_info({table})"))?;
+    let names = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(names.iter().any(|n| n == name))
+}
+#[derive(Clone, Debug)]
+struct LegacyItem {
+    id: i64,
+    library: i64,
+    key: String,
+    kind: String,
+    date_added: Option<String>,
+    date_modified: Option<String>,
+}
+fn items(conn: &Connection) -> Result<Vec<LegacyItem>> {
+    if !table(conn, "items")? {
+        bail!("Not a recognized Zotero database: items table missing")
+    }
+    let combined = table(conn, "itemTypesCombined")?;
+    let base = table(conn, "itemTypes")?;
+    if !combined && !base {
+        bail!("Not a recognized Zotero database: item types missing")
+    }
+    let (type_sql,kind_sql)=match(combined,base){(true,true)=>("LEFT JOIN itemTypesCombined tc ON tc.itemTypeID=i.itemTypeID LEFT JOIN itemTypes t ON t.itemTypeID=i.itemTypeID","coalesce(tc.typeName,t.typeName,'unknown')"),(true,false)=>("LEFT JOIN itemTypesCombined t ON t.itemTypeID=i.itemTypeID","coalesce(t.typeName,'unknown')"),_=>("LEFT JOIN itemTypes t ON t.itemTypeID=i.itemTypeID","coalesce(t.typeName,'unknown')")};
+    let deleted = if table(conn, "deletedItems")? {
+        "WHERE NOT EXISTS(SELECT 1 FROM deletedItems d WHERE d.itemID=i.itemID)"
+    } else {
+        ""
+    };
+    let added = if column(conn, "items", "dateAdded")? {
+        "i.dateAdded"
+    } else {
+        "NULL"
+    };
+    let modified = if column(conn, "items", "dateModified")? {
+        "i.dateModified"
+    } else {
+        "NULL"
+    };
+    let sql = format!("SELECT i.itemID,coalesce(i.libraryID,0),i.key,{kind_sql},{added},{modified} FROM items i {type_sql} {deleted} ORDER BY i.itemID");
+    let mut s = conn.prepare(&sql)?;
+    let rows = s
+        .query_map([], |r| {
+            Ok(LegacyItem {
+                id: r.get(0)?,
+                library: r.get(1)?,
+                key: r.get(2)?,
+                kind: r.get(3)?,
+                date_added: r.get(4)?,
+                date_modified: r.get(5)?,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+#[derive(Clone, Debug)]
+struct Note {
+    parent: Option<i64>,
+    text: String,
+    title: String,
+}
+#[derive(Clone, Debug)]
+struct Attachment {
+    parent: Option<i64>,
+    path: Option<String>,
+    mime: Option<String>,
+    link_mode: Option<i64>,
+    last_read: Option<i64>,
+    charset: Option<i64>,
+}
+#[derive(Clone, Debug)]
+struct Annotation {
+    parent: i64,
+    data: Value,
+}
+struct LegacyData {
+    items: Vec<LegacyItem>,
+    notes: HashMap<i64, Note>,
+    attachments: HashMap<i64, Attachment>,
+    annotations: HashMap<i64, Annotation>,
+}
+impl LegacyData {
+    fn read(conn: &Connection) -> Result<Self> {
+        let items = items(conn)?;
+        let mut notes = HashMap::new();
+        if table(conn, "itemNotes")? {
+            // Zotero 4 stored the source item relationship under sourceItemID.
+            let parent = if column(conn, "itemNotes", "parentItemID")? {
+                "parentItemID"
+            } else if column(conn, "itemNotes", "sourceItemID")? {
+                "sourceItemID"
+            } else {
+                "NULL"
+            };
+            let mut s = conn.prepare(&format!(
+                "SELECT itemID,{parent},coalesce(note,''),coalesce(title,'') FROM itemNotes"
+            ))?;
+            for row in s.query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    Note {
+                        parent: r.get(1)?,
+                        text: r.get(2)?,
+                        title: r.get(3)?,
+                    },
+                ))
+            })? {
+                let (id, n) = row?;
+                notes.insert(id, n);
+            }
+        }
+        let mut attachments = HashMap::new();
+        if table(conn, "itemAttachments")? {
+            let last_read = if column(conn, "itemAttachments", "lastRead")? {
+                "lastRead"
+            } else {
+                "NULL"
+            };
+            let charset = if column(conn, "itemAttachments", "charsetID")? {
+                "charsetID"
+            } else {
+                "NULL"
+            };
+            let parent = if column(conn, "itemAttachments", "parentItemID")? {
+                "parentItemID"
+            } else if column(conn, "itemAttachments", "sourceItemID")? {
+                "sourceItemID"
+            } else {
+                "NULL"
+            };
+            let mime = if column(conn, "itemAttachments", "contentType")? {
+                "contentType"
+            } else if column(conn, "itemAttachments", "mimeType")? {
+                "mimeType"
+            } else {
+                "NULL"
+            };
+            let mut s = conn.prepare(&format!("SELECT itemID,{parent},path,{mime},linkMode,{last_read},{charset} FROM itemAttachments"))?;
+            for row in s.query_map([], |r| {
+                Ok((
+                    r.get(0)?,
+                    Attachment {
+                        parent: r.get(1)?,
+                        path: r.get(2)?,
+                        mime: r.get(3)?,
+                        link_mode: r.get(4)?,
+                        last_read: r.get(5)?,
+                        charset: r.get(6)?,
+                    },
+                ))
+            })? {
+                let (id, a) = row?;
+                attachments.insert(id, a);
+            }
+        }
+        let mut annotations = HashMap::new();
+        if table(conn, "itemAnnotations")? {
+            // Explicit optional columns avoid version-dependent SELECT * layouts.
+            let candidates = [
+                "type",
+                "authorName",
+                "text",
+                "textNormalized",
+                "comment",
+                "commentNormalized",
+                "color",
+                "pageLabel",
+                "sortIndex",
+                "position",
+                "isExternal",
+            ];
+            let cols = candidates
+                .iter()
+                .map(|c| -> Result<String> {
+                    Ok(if column(conn, "itemAnnotations", c)? {
+                        (*c).to_owned()
+                    } else {
+                        "NULL".into()
+                    })
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let mut s = conn.prepare(&format!(
+                "SELECT itemID,parentItemID,{} FROM itemAnnotations",
+                cols.join(",")
+            ))?;
+            let rows = s.query_map([], |r| {
+                let mut data = Map::new();
+                for (i, k) in candidates.iter().enumerate() {
+                    data.insert((*k).to_owned(), read_value(r, i + 2)?);
+                }
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    Annotation {
+                        parent: r.get(1)?,
+                        data: Value::Object(data),
+                    },
+                ))
+            })?;
+            for row in rows {
+                let (id, ann) = row?;
+                annotations.insert(id, ann);
+            }
+        }
+        Ok(Self {
+            items,
+            notes,
+            attachments,
+            annotations,
+        })
+    }
+    fn parent(&self, id: i64) -> Option<i64> {
+        self.annotations
+            .get(&id)
+            .map(|a| a.parent)
+            .or_else(|| self.attachments.get(&id).and_then(|a| a.parent))
+            .or_else(|| self.notes.get(&id).and_then(|n| n.parent))
+    }
+    fn root(&self, id: i64, known: &BTreeMap<i64, i64>) -> Option<i64> {
+        let source_library = *known.get(&id)?;
+        let mut seen = BTreeSet::new();
+        let mut current = id;
+        loop {
+            if known.get(&current).copied() != Some(source_library) || !seen.insert(current) {
+                return None;
+            }
+            match self.parent(current) {
+                Some(p) => current = p,
+                None => return Some(current),
+            }
+        }
+    }
+}
+fn read_value(row: &rusqlite::Row<'_>, idx: usize) -> rusqlite::Result<Value> {
+    use rusqlite::types::ValueRef;
+    Ok(match row.get_ref(idx)? {
+        ValueRef::Null => Value::Null,
+        ValueRef::Integer(n) => json!(n),
+        ValueRef::Real(n) => json!(n),
+        ValueRef::Text(t) => json!(String::from_utf8_lossy(t)),
+        ValueRef::Blob(b) => json!({"encoding":"hex","data":hex::encode(b)}),
+    })
+}
+/// Inspect version-dependent metadata schema once per immutable source snapshot.
+/// Statement cache then avoids preparing/join-planning identical queries per item.
+struct MetadataReader<'a> {
+    conn: &'a Connection,
+    columns: BTreeMap<String, BTreeSet<String>>,
+    base_aliases: BTreeMap<String, BTreeMap<String, Vec<String>>>,
+}
+impl<'a> MetadataReader<'a> {
+    fn new(conn: &'a Connection) -> Result<Self> {
+        let mut columns = BTreeMap::new();
+        for name in [
+            "fields",
+            "fieldsCombined",
+            "itemTypes",
+            "itemTypesCombined",
+            "baseFieldMappings",
+            "baseFieldMappingsCombined",
+            "itemData",
+            "itemDataValues",
+            "itemCreators",
+            "creators",
+            "creatorTypes",
+            "creatorData",
+            "itemTags",
+            "tags",
+            "collectionItems",
+            "collections",
+            "itemRelations",
+            "relationPredicates",
+            "itemSeeAlso",
+        ] {
+            if table(conn, name)? {
+                let mut stmt = conn.prepare(&format!("PRAGMA table_info({name})"))?;
+                let values = stmt
+                    .query_map([], |r| r.get::<_, String>(1))?
+                    .collect::<rusqlite::Result<BTreeSet<_>>>()?;
+                columns.insert(name.to_owned(), values);
+            }
+        }
+        // Read the schema's declared base-field aliases once; never alter the
+        // source DB or assume all item kinds use the same physical field.
+        let mut base_aliases: BTreeMap<String, BTreeMap<String, Vec<String>>> = BTreeMap::new();
+        let mapping = if columns.contains_key("baseFieldMappingsCombined")
+            && columns.contains_key("fieldsCombined")
+            && columns.contains_key("itemTypesCombined")
+        {
+            Some((
+                "baseFieldMappingsCombined",
+                "fieldsCombined",
+                "itemTypesCombined",
+            ))
+        } else if columns.contains_key("baseFieldMappings")
+            && columns.contains_key("fields")
+            && columns.contains_key("itemTypes")
+        {
+            Some(("baseFieldMappings", "fields", "itemTypes"))
+        } else {
+            None
+        };
+        if let Some((mapping, fields, types)) = mapping {
+            let mut statement=conn.prepare(&format!("SELECT t.typeName,b.fieldName,f.fieldName FROM {mapping} m JOIN {types} t ON t.itemTypeID=m.itemTypeID JOIN {fields} b ON b.fieldID=m.baseFieldID JOIN {fields} f ON f.fieldID=m.fieldID ORDER BY t.typeName,b.fieldName,f.fieldName"))?;
+            for row in statement.query_map([], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                ))
+            })? {
+                let (kind, base, alias) = row?;
+                if base != alias {
+                    base_aliases
+                        .entry(kind)
+                        .or_default()
+                        .entry(base)
+                        .or_default()
+                        .push(alias);
+                }
+            }
+        }
+        conn.set_prepared_statement_cache_capacity(32);
+        Ok(Self {
+            conn,
+            columns,
+            base_aliases,
+        })
+    }
+    fn table(&self, name: &str) -> Result<bool> {
+        Ok(self.columns.contains_key(name))
+    }
+    fn column(&self, name: &str, column: &str) -> Result<bool> {
+        Ok(self
+            .columns
+            .get(name)
+            .is_some_and(|cols| cols.contains(column)))
+    }
+}
+fn fields(reader: &MetadataReader, id: i64) -> Result<Map<String, Value>> {
+    let conn = reader.conn;
+    let mut fields = Map::new();
+    let combined = reader.table("fieldsCombined")?;
+    let base = reader.table("fields")?;
+    if reader.table("itemData")? && reader.table("itemDataValues")? && (combined || base) {
+        let (joins,name)=match(combined,base){(true,true)=>("LEFT JOIN fieldsCombined fc ON fc.fieldID=d.fieldID LEFT JOIN fields f ON f.fieldID=d.fieldID","coalesce(fc.fieldName,f.fieldName,'unknown-field-' || d.fieldID)"),(true,false)=>("LEFT JOIN fieldsCombined f ON f.fieldID=d.fieldID","coalesce(f.fieldName,'unknown-field-' || d.fieldID)"),_=>("LEFT JOIN fields f ON f.fieldID=d.fieldID","coalesce(f.fieldName,'unknown-field-' || d.fieldID)")};
+        let mut s=conn.prepare_cached(&format!("SELECT {name},v.value FROM itemData d {joins} LEFT JOIN itemDataValues v ON v.valueID=d.valueID WHERE d.itemID=?1"))?;
+        for row in s.query_map([id], |r| Ok((r.get::<_, String>(0)?, read_value(r, 1)?)))? {
+            let (k, v) = row?;
+            fields.insert(k, v);
+        }
+    }
+    Ok(fields)
+}
+fn nonblank_field(fields: &Map<String, Value>, key: &str) -> Option<String> {
+    fields
+        .get(key)
+        .and_then(Value::as_str)
+        .filter(|v| !v.trim().is_empty())
+        .map(str::to_owned)
+}
+/// Keep only unambiguous aliases present on this exact source record. The
+/// underlying source names/values remain intact in the migration metadata.
+fn source_base_fields(
+    reader: &MetadataReader,
+    kind: &str,
+    fields: &Map<String, Value>,
+) -> BTreeMap<String, String> {
+    let mut aliases = BTreeMap::new();
+    if let Some(mapping) = reader.base_aliases.get(kind) {
+        for (base, candidates) in mapping {
+            if nonblank_field(fields, base).is_some() {
+                continue;
+            }
+            let mut present = candidates
+                .iter()
+                .filter_map(|name| nonblank_field(fields, name).map(|v| (name, v)));
+            if let Some((name, value)) = present.next() {
+                if present.all(|(_, other)| other == value) {
+                    aliases.insert(base.clone(), name.clone());
+                }
+            }
+        }
+    } else {
+        // Historical schemas can lack the mapping table. Use only the
+        // well-established type-specific base names, no arbitrary inference.
+        let fallback: &[(&str, &str)] = match kind {
+            "bookSection" => &[("publicationTitle", "bookTitle")],
+            "blogPost" => &[("publicationTitle", "blogTitle")],
+            "webpage" => &[("publicationTitle", "websiteTitle")],
+            "conferencePaper" => &[("publicationTitle", "proceedingsTitle")],
+            "dictionaryEntry" => &[("publicationTitle", "dictionaryTitle")],
+            "encyclopediaArticle" => &[("publicationTitle", "encyclopediaTitle")],
+            "forumPost" => &[("publicationTitle", "forumTitle")],
+            "case" => &[
+                ("date", "dateDecided"),
+                ("number", "docketNumber"),
+                ("authority", "court"),
+                ("pages", "firstPage"),
+                ("volume", "reporterVolume"),
+            ],
+            "patent" => &[
+                ("date", "issueDate"),
+                ("number", "patentNumber"),
+                ("authority", "issuingAuthority"),
+                ("originalDate", "priorityDate"),
+                ("status", "legalStatus"),
+            ],
+            "statute" => &[("date", "dateEnacted"), ("number", "publicLawNumber")],
+            "report" => &[
+                ("publisher", "institution"),
+                ("number", "reportNumber"),
+                ("type", "reportType"),
+            ],
+            "thesis" => &[("publisher", "university"), ("type", "thesisType")],
+            "computerProgram" => &[("publisher", "company")],
+            "dataset" => &[
+                ("publisher", "repository"),
+                ("place", "repositoryLocation"),
+                ("number", "identifier"),
+                ("medium", "format"),
+            ],
+            "preprint" => &[
+                ("publisher", "repository"),
+                ("number", "archiveID"),
+                ("type", "genre"),
+            ],
+            _ => &[],
+        };
+        for (base, alias) in fallback {
+            if nonblank_field(fields, base).is_none() && nonblank_field(fields, alias).is_some() {
+                aliases.insert((*base).into(), (*alias).into());
+            }
+        }
+    }
+    aliases
+}
+fn native_publication(
+    kind: &str,
+    fields: &Map<String, Value>,
+    base_aliases: &BTreeMap<String, String>,
+) -> (Option<String>, &'static str) {
+    let base = |key: &str| {
+        nonblank_field(fields, key).or_else(|| {
+            base_aliases
+                .get(key)
+                .and_then(|field| nonblank_field(fields, field))
+        })
+    };
+    let container = base("publicationTitle").or_else(|| match kind {
+        "case" => nonblank_field(fields, "reporter"),
+        "bill" | "statute" => nonblank_field(fields, "code"),
+        "audioRecording" | "podcast" => nonblank_field(fields, "seriesTitle"),
+        _ => None,
+    });
+    if container.is_some() {
+        return (container, "container-title");
+    }
+    let publisher = base("publisher");
+    if publisher.is_some() {
+        return (publisher, "publisher");
+    }
+    let dest = if matches!(
+        kind,
+        "book"
+            | "report"
+            | "thesis"
+            | "dataset"
+            | "computerProgram"
+            | "manuscript"
+            | "preprint"
+            | "standard"
+            | "film"
+            | "videoRecording"
+            | "audioRecording"
+            | "podcast"
+    ) {
+        "publisher"
+    } else {
+        "container-title"
+    };
+    (None, dest)
+}
+fn creators(reader: &MetadataReader, id: i64) -> Result<Vec<Value>> {
+    let conn = reader.conn;
+    if !reader.table("itemCreators")? || !reader.table("creators")? {
+        return Ok(vec![]);
+    }
+    let (join, kind) = if reader.table("creatorTypes")? {
+        (
+            "LEFT JOIN creatorTypes t ON t.creatorTypeID=ic.creatorTypeID",
+            "coalesce(t.creatorType,'unknown')",
+        )
+    } else {
+        ("", "CAST(ic.creatorTypeID AS TEXT)")
+    };
+    let (data_alias, data_join) = if reader.column("creators", "firstName")? {
+        ("c", "")
+    } else if reader.table("creatorData")? && reader.column("creators", "creatorDataID")? {
+        (
+            "cd",
+            "LEFT JOIN creatorData cd ON cd.creatorDataID=c.creatorDataID",
+        )
+    } else {
+        return Ok(vec![]);
+    };
+    let mut s=conn.prepare_cached(&format!("SELECT coalesce({data_alias}.firstName,''),coalesce({data_alias}.lastName,''),coalesce({data_alias}.fieldMode,0),{kind} FROM itemCreators ic JOIN creators c ON c.creatorID=ic.creatorID {data_join} {join} WHERE ic.itemID=?1 ORDER BY ic.orderIndex"))?;
+    let rows=s.query_map([id],|r|Ok(json!({"given":r.get::<_,String>(0)?,"family":r.get::<_,String>(1)?,"literal_name":r.get::<_,i64>(2)?!=0,"role":r.get::<_,String>(3)?})))?.collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+fn tags(reader: &MetadataReader, id: i64) -> Result<Vec<Value>> {
+    let conn = reader.conn;
+    if !reader.table("itemTags")? || !reader.table("tags")? {
+        return Ok(vec![]);
+    }
+    let tag_type = if reader.column("itemTags", "type")? {
+        "it.type"
+    } else if reader.column("tags", "type")? {
+        "t.type"
+    } else {
+        "0"
+    };
+    let mut s=conn.prepare_cached(&format!("SELECT t.name,coalesce({tag_type},0) FROM itemTags it JOIN tags t ON t.tagID=it.tagID WHERE it.itemID=?1 ORDER BY t.name"))?;
+    let rows = s
+        .query_map([id], |r| {
+            Ok(json!({"name":r.get::<_,String>(0)?,"automatic":r.get::<_,i64>(1)?!=0}))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok(rows)
+}
+fn collections(reader: &MetadataReader, id: i64) -> Result<Vec<Value>> {
+    let conn = reader.conn;
+    if !reader.table("collectionItems")? || !reader.table("collections")? {
+        return Ok(vec![]);
+    }
+    let order = if reader.column("collectionItems", "orderIndex")? {
+        "ci.orderIndex,c.collectionID"
+    } else {
+        "c.collectionID"
+    };
+    let mut s=conn.prepare_cached(&format!("SELECT c.collectionID,c.key,c.collectionName,c.parentCollectionID FROM collectionItems ci JOIN collections c ON c.collectionID=ci.collectionID WHERE ci.itemID=?1 ORDER BY {order}"))?;
+    let rows = s
+        .query_map([id], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    let mut out = Vec::new();
+    for (cid, key, name, mut parent) in rows {
+        let mut seen = BTreeSet::from([cid]);
+        let mut path = vec![name.clone()];
+        let mut parent_keys = vec![];
+        while let Some(p) = parent {
+            if !seen.insert(p) {
+                break;
+            }
+            let result=conn.query_row("SELECT key,collectionName,parentCollectionID FROM collections WHERE collectionID=?1",[p],|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,Option<i64>>(2)?)));
+            match result {
+                Ok((k, n, next)) => {
+                    parent_keys.push(k);
+                    path.push(n);
+                    parent = next;
+                }
+                Err(rusqlite::Error::QueryReturnedNoRows) => break,
+                Err(e) => return Err(e.into()),
+            }
+        }
+        path.reverse();
+        parent_keys.reverse();
+        out.push(json!({"source_id":cid,"source_key":key,"name":name,"path":path,"ancestor_keys":parent_keys}));
+    }
+    Ok(out)
+}
+/// Native collection IDs are deterministic within one source migration namespace
+/// (including the Zotero library ID). Existing destination definitions, even
+/// renamed/moved/deleted ones, are never overwritten on an initialization retry.
+fn native_collection_id(source: &Source, library: i64, key: &str) -> String {
+    let bytes = Sha256::digest(format!(
+        "lit-zotero-collection-v1:{}:{library}:{key}",
+        source.namespace
+    ));
+    let mut uuid = [0u8; 16];
+    uuid.copy_from_slice(&bytes[..16]);
+    uuid[6] = (uuid[6] & 0x0f) | 0x80; // RFC 9562 custom version 8 UUID
+    uuid[8] = (uuid[8] & 0x3f) | 0x80;
+    let h = hex::encode(uuid);
+    format!(
+        "{}-{}-{}-{}-{}",
+        &h[..8],
+        &h[8..12],
+        &h[12..16],
+        &h[16..20],
+        &h[20..]
+    )
+}
+
+/// Materialize even empty source collections without conflating them with local
+/// collections of equal names. One CAS organization publication is used, not a
+/// separate revision per folder. The old metadata path remains in migration
+/// evidence; rejected branches retain a legacy membership path.
+fn migrate_collections(
+    reader: &MetadataReader,
+    source: &Source,
+    library: &mut Library,
+    report: &mut ImportReport,
+) -> Result<BTreeMap<i64, (String, String)>> {
+    if !reader.table("collections")? {
+        return Ok(BTreeMap::new());
+    }
+    let lib = if reader.column("collections", "libraryID")? {
+        "coalesce(libraryID,0)"
+    } else {
+        "0"
+    };
+    let mut stmt = reader.conn.prepare(&format!(
+        "SELECT collectionID,key,collectionName,parentCollectionID,{lib} FROM collections ORDER BY collectionID"
+    ))?;
+    let rows = stmt
+        .query_map([], |r| {
+            Ok((
+                r.get::<_, i64>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, Option<i64>>(3)?,
+                r.get::<_, i64>(4)?,
+            ))
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    if rows.is_empty() {
+        return Ok(BTreeMap::new());
+    }
+    let before = library.organization_snapshot()?;
+    let mut proposed = before.clone();
+    let mut existing: BTreeMap<String, CollectionDefinition> = proposed
+        .collections
+        .iter()
+        .map(|c| (c.id.clone(), c.clone()))
+        .collect();
+    let other_ids: BTreeSet<_> = proposed
+        .saved_searches
+        .iter()
+        .map(|s| s.id.clone())
+        .collect();
+    let mut names: BTreeSet<_> = proposed
+        .collections
+        .iter()
+        .filter(|c| !c.deleted)
+        .map(|c| (c.parent_id.clone(), c.name.to_lowercase()))
+        .collect();
+    let mut source_to_native = BTreeMap::new();
+    let mut pending = rows;
+    let mut used_source_ids = BTreeSet::new();
+    // Every pass handles only nodes whose source parent is already known.
+    // Core also enforces 128 levels, and malformed/cyclic paths remain legacy.
+    for _ in 0..128 {
+        let mut next = Vec::new();
+        let mut progressed = false;
+        for row @ (sid, _, _, parent, lib) in pending {
+            let (_, key, raw, _, _) = &row;
+            let parent_id: Option<String> = match parent {
+                Some(p) => match source_to_native.get(&p) {
+                    Some(parent) => Some(String::clone(parent)),
+                    None => {
+                        next.push(row);
+                        continue;
+                    }
+                },
+                None => None,
+            };
+            let id = native_collection_id(source, lib, key);
+            if !used_source_ids.insert(id.clone()) {
+                report.diagnostics.push(format!(
+                    "collection {key}: duplicate source identity; retained as legacy path"
+                ));
+                continue;
+            }
+            if let Some(old) = existing.get(&id) {
+                if !old.deleted {
+                    source_to_native.insert(sid, id);
+                    progressed = true;
+                } else {
+                    report.diagnostics.push(format!(
+                        "collection {key}: destination definition was deleted; not restored"
+                    ));
+                }
+                continue;
+            }
+            if other_ids.contains(&id) {
+                report.diagnostics.push(format!(
+                    "collection {key}: destination ID collision; retained as legacy path"
+                ));
+                continue;
+            }
+            let mut name: String = raw
+                .trim()
+                .chars()
+                .map(|c| {
+                    if c.is_control() || c == '/' || c == '\\' {
+                        '�'
+                    } else {
+                        c
+                    }
+                })
+                .collect();
+            while name.len() > 400 {
+                name.pop();
+            }
+            if name.trim().is_empty() {
+                name = "Untitled Zotero collection".into();
+            }
+            name = name.trim().to_owned();
+            let base = name.clone();
+            let mut number = 1usize;
+            while names.contains(&(parent_id.clone(), name.to_lowercase())) {
+                name = format!("{base} [Zotero {}-{number}]", &id[..8]);
+                number += 1;
+            }
+            if name != *raw {
+                report.diagnostics.push(format!("collection {key}: native display name adapted; source name retained in item metadata"));
+            }
+            let def = CollectionDefinition {
+                id: id.clone(),
+                parent_id,
+                name,
+                deleted: false,
+            };
+            names.insert((def.parent_id.clone(), def.name.to_lowercase()));
+            existing.insert(id.clone(), def.clone());
+            proposed.collections.push(def);
+            source_to_native.insert(sid, id);
+            progressed = true;
+        }
+        pending = next;
+        if pending.is_empty() || !progressed {
+            break;
+        }
+    }
+    for (_, key, _, _, _) in pending {
+        report.diagnostics.push(format!("collection {key}: unavailable/deleted parent, cycle, or excessive depth; retained as legacy path"));
+    }
+    // The canonical validator rejects malformed parent graphs, too many folders,
+    // etc. Preserve all source memberships as plain paths rather than partially
+    // publishing an invalid organization.
+    match canonical_organization_snapshot(&proposed) {
+        Ok(snapshot) => {
+            report.imported_collections = snapshot.collections.len() - before.collections.len();
+            library.apply_organization_snapshot(&before, &snapshot)?;
+        }
+        Err(_) => {
+            report.diagnostics.push("Source collection organization exceeds native limits; collection paths retained without new definitions".into());
+            return Ok(BTreeMap::new());
+        }
+    }
+    let mut result = BTreeMap::new();
+    for (source_id, native_id) in source_to_native {
+        let mut parts = vec![];
+        let mut cursor = Some(native_id.as_str());
+        while let Some(id) = cursor {
+            let def = &existing[id];
+            parts.push(def.name.as_str());
+            cursor = def.parent_id.as_deref();
+        }
+        parts.reverse();
+        result.insert(source_id, (native_id.clone(), parts.join("/")));
+    }
+    Ok(result)
+}
+
+fn relations(reader: &MetadataReader, id: i64) -> Result<Vec<Value>> {
+    let conn = reader.conn;
+    let mut rows = Vec::new();
+    if reader.table("itemRelations")?
+        && reader.table("relationPredicates")?
+        && reader.column("relationPredicates", "predicate")?
+    {
+        let mut s=conn.prepare_cached("SELECT p.predicate,r.object FROM itemRelations r JOIN relationPredicates p ON p.predicateID=r.predicateID WHERE r.itemID=?1")?;
+        rows.extend(s.query_map([id],|r|Ok(json!({"predicate":r.get::<_,String>(0)?,"unresolved_legacy_target":r.get::<_,String>(1)?})))?.collect::<rusqlite::Result<Vec<_>>>()?);
+    }
+    if reader.table("itemSeeAlso")? && reader.column("itemSeeAlso", "linkedItemID")? {
+        let mut s=conn.prepare_cached("SELECT i.key,coalesce(i.libraryID,0) FROM itemSeeAlso a JOIN items i ON i.itemID=a.linkedItemID WHERE a.itemID=?1")?;
+        rows.extend(s.query_map([id],|r|Ok(json!({"predicate":"dc:relation","unresolved_legacy_target":{"legacy_item_key":r.get::<_,String>(0)?,"legacy_library_id":r.get::<_,i64>(1)?,"scope_status":"local_database_reference"}})))?.collect::<rusqlite::Result<Vec<_>>>()?);
+    }
+    Ok(rows)
+}
+/// Resolve PDF annotation coordinates only against the immutable staged original,
+/// not the user's external source or a modified display copy. Raw Zotero geometry
+/// survives regardless of runtime availability or support.
+fn normalize_annotation_geometry(
+    stage: &Library,
+    unit: &str,
+    attachment_id: &str,
+    ann: &mut Value,
+    engine: &mut Option<Result<litshop_pdf::PdfEngine>>,
+) -> Result<()> {
+    let pos = ann
+        .get("position")
+        .ok_or_else(|| anyhow!("no source position"))?;
+    let page = pos["pageIndex"]
+        .as_u64()
+        .and_then(|p| u32::try_from(p).ok())
+        .and_then(|p| p.checked_add(1))
+        .ok_or_else(|| anyhow!("invalid page index"))?;
+    if pos.get("paths").is_some() {
+        bail!("path/ink geometry is not representable as native rectangular annotation")
+    }
+    let rects = serde_json::from_value::<Vec<[f32; 4]>>(pos["rects"].clone())
+        .context("invalid or unavailable source rectangles")?;
+    if rects.is_empty() || rects.len() > 10_000 {
+        bail!("empty or excessive source rectangles")
+    }
+    let manifest = stage.load(unit)?;
+    let attachment = manifest
+        .attachments
+        .iter()
+        .find(|a| a.id == attachment_id)
+        .ok_or_else(|| anyhow!("staged source attachment missing"))?;
+    if attachment.media_type != "application/pdf" {
+        bail!("source attachment is not a PDF")
+    }
+    let path = stage.unit_path(unit)?.join(&attachment.relative_path);
+    let engine = engine
+        .get_or_insert_with(|| litshop_pdf::PdfEngine::bind(None))
+        .as_ref()
+        .map_err(|_| anyhow!("trusted PDFium runtime unavailable"))?;
+    let quote = ann.get("text").and_then(Value::as_str).map(str::to_owned);
+    let anchor = engine
+        .anchor_from_pdf_points(&path, page, &rects, quote)
+        .map_err(|_| {
+            anyhow!("source coordinates could not safely map to original PDF visible page")
+        })?;
+    ann["source"] = json!("zotero-import");
+    ann["coordinate_space"] = json!("normalized-visible-top-left-v1");
+    ann["rect"] = json!(anchor.rect);
+    ann["rects"] = json!(anchor.effective_rects());
+    ann["quote"] = json!(anchor.quote);
+    ann["geometry_status"] = json!("normalized");
+    Ok(())
+}
+
+fn safe_relative(s: &str) -> Result<PathBuf> {
+    let clean = s.replace('\\', "/");
+    if clean.contains(':') || clean.starts_with('/') || clean.is_empty() {
+        bail!("unsafe stored relative path")
+    }
+    let p = PathBuf::from(clean);
+    if p.components().any(|c| !matches!(c, Component::Normal(_))) {
+        bail!("invalid relative path")
+    };
+    Ok(p)
+}
+fn resolve_attachment(
+    source: &Source,
+    item: &LegacyItem,
+    attachment: &Attachment,
+) -> Result<Option<PathBuf>> {
+    let Some(path) = attachment.path.as_deref() else {
+        return Ok(None);
+    };
+    if path.is_empty() {
+        return Ok(None);
+    }
+    let candidate = if let Some(relative) = path.strip_prefix("storage:") {
+        let key = safe_relative(&item.key)?;
+        if key.components().count() != 1 {
+            bail!("invalid Zotero attachment key")
+        }
+        source
+            .root
+            .join("storage")
+            .join(key)
+            .join(safe_relative(relative)?)
+    } else if let Some(relative) = path.strip_prefix("attachments:") {
+        // Resolve this Zotero preference only when user supplied an explicit
+        // authorized base directory. Never infer it from the source DB.
+        let Some(base) = source.linked_base.as_ref() else {
+            return Ok(None);
+        };
+        base.join(safe_relative(relative)?)
+    } else {
+        let p = PathBuf::from(path);
+        if !p.is_absolute() {
+            return Ok(None);
+        };
+        p
+    };
+    let resolved = candidate
+        .canonicalize()
+        .with_context(|| format!("attachment {} is missing or unavailable", item.key))?;
+    if !resolved.starts_with(&source.root)
+        && !source
+            .approved_linked_roots
+            .iter()
+            .any(|root| resolved.starts_with(root))
+    {
+        bail!("linked attachment lies outside explicitly authorized source/linked directories")
+    }
+    if path.starts_with("attachments:")
+        && !source
+            .linked_base
+            .as_ref()
+            .is_some_and(|base| resolved.starts_with(base))
+    {
+        bail!("base-relative linked attachment escaped its approved directory");
+    }
+    if path.starts_with("storage:") {
+        let expected = source.root.join("storage").join(&item.key);
+        if expected.canonicalize().ok().as_ref() != Some(&expected)
+            || !resolved.starts_with(&expected)
+        {
+            bail!("managed attachment escaped its source storage directory")
+        }
+    }
+    if !resolved.is_file() {
+        bail!("attachment is not a regular file")
+    }
+    Ok(Some(resolved))
+}
+
+/// Verify every HTML snapshot resource remains stable during import, and never
+/// follow symlinks out of the Zotero-managed snapshot directory.
+fn snapshot_files(root: &Path) -> Result<BTreeMap<PathBuf, String>> {
+    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, String>) -> Result<()> {
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            let ty = entry.file_type()?;
+            let name = entry.file_name();
+            let name = name.to_string_lossy();
+            if name.starts_with(".zotero") || name == ".DS_Store" || name == "Thumbs.db" {
+                continue;
+            }
+            if ty.is_symlink() {
+                bail!("symbolic link inside Zotero HTML snapshot")
+            }
+            if ty.is_dir() {
+                walk(root, &path, out)?;
+            } else if ty.is_file() {
+                out.insert(path.strip_prefix(root)?.to_owned(), hash(&path)?);
+            } else {
+                bail!("nonregular file inside Zotero snapshot")
+            }
+        }
+        Ok(())
+    }
+    let mut out = BTreeMap::new();
+    walk(root, root, &mut out)?;
+    Ok(out)
+}
+
+fn title_from(item: &LegacyItem, f: &Map<String, Value>, data: &LegacyData) -> String {
+    for name in ["title", "caseName", "nameOfAct", "subject"] {
+        if let Some(t) = f
+            .get(name)
+            .and_then(Value::as_str)
+            .filter(|t| !t.trim().is_empty())
+        {
+            return t.to_owned();
+        }
+    }
+    if let Some(n) = data.notes.get(&item.id) {
+        if !n.title.trim().is_empty() {
+            return n.title.clone();
+        }
+    }
+    format!("Untitled {} ({})", item.kind, item.key)
+}
+fn provenance(source: &Source, item: &LegacyItem) -> Value {
+    json!({"namespace":source.namespace,"library":item.library,"key":item.key,"format":"zotero-sqlite"})
+}
+fn note_link_targets(text: &str, scopes: &source_scope::Scopes, source_library: i64) -> Vec<Value> {
+    if text.len() > 1024 * 1024 {
+        return vec![];
+    }
+    // Scraper only parses the fragment, never opens the URL. This decodes
+    // HTML entity-escaped ampersands in actual open-pdf href attributes.
+    let html = scraper::Html::parse_fragment(text);
+    let selector = scraper::Selector::parse("a[href]").unwrap();
+    let mut canonical = BTreeMap::<String, Value>::new();
+    for a in html.select(&selector) {
+        if let Some(target) = a
+            .value()
+            .attr("href")
+            .and_then(|uri| scopes.target(uri, source_library))
+        {
+            canonical.insert(target.to_string(), target);
+        }
+    }
+    let selector = scraper::Selector::parse("[data-citation]").unwrap();
+    for el in html.select(&selector) {
+        for uri in note_html::citation_uris(el) {
+            if let Some(target) = scopes.target(&uri, source_library) {
+                canonical.insert(target.to_string(), target);
+            }
+        }
+    }
+    canonical.into_values().collect()
+}
+#[derive(Clone, Debug)]
+struct NativeTarget {
+    unit: String,
+    internal: Option<String>,
+    kind: String,
+    source_library: i64,
+    source_attachment_key: Option<String>,
+    attachment_id: Option<String>,
+    attachment_version: Option<u64>,
+    page: Option<u32>,
+    anchor: Option<litshop_pdf::PdfAnchor>,
+}
+fn normalized_native_anchor(annotation: &litshop_core::Annotation) -> Option<litshop_pdf::PdfAnchor> {
+    if annotation.anchor["coordinate_space"] != "normalized-visible-top-left-v1" {
+        return None;
+    }
+    let page = annotation.page?.checked_add(1)?;
+    let rect = serde_json::from_value(annotation.anchor["rect"].clone()).ok()?;
+    let rects = serde_json::from_value(annotation.anchor["rects"].clone()).unwrap_or_default();
+    let anchor = litshop_pdf::PdfAnchor {
+        page,
+        rect,
+        rects,
+        quote: Some(annotation.text.clone()),
+        prefix: None,
+        suffix: None,
+    };
+    anchor.validate_geometry().ok()?;
+    Some(anchor)
+}
+fn has_legacy_references(meta: &Value) -> bool {
+    [
+        "relations",
+        "note_reference_links",
+        "annotation_reference_links",
+    ]
+    .iter()
+    .any(|f| meta[*f].as_array().is_some_and(|v| !v.is_empty()))
+        || ["unresolved_annotations", "legacy_children"]
+            .iter()
+            .any(|f| {
+                meta[*f]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                    .any(|v| v["relations"].as_array().is_some_and(|v| !v.is_empty()))
+            })
+}
+fn resolve_native_relations(library: &mut Library, namespace: &str) -> Result<(usize, usize)> {
+    let mut targets: BTreeMap<String, Vec<NativeTarget>> = BTreeMap::new();
+    let mut selected = Vec::new();
+    for summary in library.list()? {
+        let m = library.load(&summary.id)?;
+        let Some(source) = m
+            .metadata
+            .extra
+            .get("zotero_source")
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        else {
+            continue;
+        };
+        if source["namespace"].as_str() != Some(namespace) {
+            continue;
+        }
+
+        let root_key = source["key"].as_str().unwrap_or("");
+        let source_library = source["library"].as_i64().unwrap_or(0);
+        let standalone_child =
+            matches!(m.metadata.item_type.as_deref(), Some("attachment" | "note"));
+        if !root_key.is_empty() && !standalone_child {
+            targets
+                .entry(root_key.to_owned())
+                .or_default()
+                .push(NativeTarget {
+                    unit: m.id.clone(),
+                    internal: Some(m.id.clone()),
+                    kind: "literature_unit".into(),
+                    source_library,
+                    source_attachment_key: None,
+                    attachment_id: None,
+                    attachment_version: None,
+                    page: None,
+                    anchor: None,
+                });
+        }
+        if let Some(meta) = m
+            .metadata
+            .extra
+            .get("zotero_metadata")
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        {
+            if has_legacy_references(&meta) {
+                selected.push(m.id.clone());
+            }
+            for child in meta["legacy_children"].as_array().into_iter().flatten() {
+                let Some(key) = child["source_key"].as_str() else {
+                    continue;
+                };
+                if key == root_key && !standalone_child {
+                    continue;
+                }
+                let source_kind = child["source_kind"].as_str().unwrap_or("unknown");
+                let attachment = child
+                    .get("attachment")
+                    .and_then(|a| a.get("attachment_id"))
+                    .and_then(Value::as_str)
+                    .and_then(|id| m.attachments.iter().find(|a| a.id == id));
+                let note = child
+                    .get("note_id")
+                    .and_then(Value::as_str)
+                    .and_then(|id| m.notes.iter().find(|n| n.id == id));
+                let id = attachment
+                    .map(|a| a.id.clone())
+                    .or_else(|| note.map(|n| n.id.clone()));
+                targets
+                    .entry(key.to_owned())
+                    .or_default()
+                    .push(NativeTarget {
+                        unit: m.id.clone(),
+                        internal: id,
+                        kind: source_kind.to_owned(),
+                        source_library,
+                        source_attachment_key: None,
+                        attachment_id: attachment.map(|a| a.id.clone()),
+                        attachment_version: attachment.map(|a| a.version),
+                        page: None,
+                        anchor: None,
+                    });
+            }
+        }
+        for a in &m.annotations {
+            if let Some(key) = a.anchor.get("source_key").and_then(Value::as_str) {
+                if key != root_key {
+                    targets
+                        .entry(key.to_owned())
+                        .or_default()
+                        .push(NativeTarget {
+                            unit: m.id.clone(),
+                            internal: Some(a.id.clone()),
+                            kind: "annotation".into(),
+                            source_library,
+                            source_attachment_key: a
+                                .anchor
+                                .get("attachment_source_key")
+                                .and_then(Value::as_str)
+                                .map(str::to_owned),
+                            attachment_id: Some(a.attachment_id.clone()),
+                            attachment_version: Some(a.attachment_version),
+                            page: a.page.and_then(|p| p.checked_add(1)),
+                            anchor: normalized_native_anchor(a),
+                        });
+                }
+            }
+        }
+    }
+    let mut resolved = 0usize;
+    let mut unresolved = 0usize;
+    fn resolve_list(
+        list: Option<&mut Value>,
+        targets: &BTreeMap<String, Vec<NativeTarget>>,
+        resolved: &mut usize,
+        unresolved: &mut usize,
+        source_library: i64,
+    ) {
+        for r in list.and_then(Value::as_array_mut).into_iter().flatten() {
+            let target = r
+                .get("unresolved_legacy_target")
+                .cloned()
+                .unwrap_or(Value::Null);
+            let key = target.get("legacy_item_key").and_then(Value::as_str);
+            if let Some(k) = key {
+                let scope = target.get("scope_status").and_then(Value::as_str);
+                let local = matches!(
+                    scope,
+                    Some("resolved_local_scope" | "local_database_reference")
+                );
+                let historical_unscoped = scope.is_none();
+                if !local && !historical_unscoped {
+                    r["native_target"] = json!({"status":"unresolved_source_scope_or_locator"});
+                    *unresolved += 1;
+                    continue;
+                }
+                let scope_id = target["legacy_library_id"].as_i64();
+                let expected_attachment = target["legacy_attachment_key"].as_str();
+                let expected_kind = target["expected_kind"].as_str();
+                let expected_page = target["page"].as_u64().and_then(|p| u32::try_from(p).ok());
+                let found = targets
+                    .get(k)
+                    .into_iter()
+                    .flatten()
+                    .filter(|candidate| {
+                        (scope_id == Some(candidate.source_library)
+                            || historical_unscoped && candidate.source_library == source_library)
+                            && expected_attachment.is_none_or(|key| {
+                                candidate.source_attachment_key.as_deref() == Some(key)
+                            })
+                            && expected_kind.is_none_or(|kind| candidate.kind == kind)
+                            && expected_page.is_none_or(|page| {
+                                candidate.kind != "annotation" || candidate.page == Some(page)
+                            })
+                    })
+                    .collect::<Vec<_>>();
+                match found.as_slice() {
+                    [found] if found.internal.is_some() => {
+                        r["native_target"] = json!({"status":"resolved","unit_id":found.unit,"target_id":found.internal,"kind":found.kind,
+                            "attachment_id":found.attachment_id,"attachment_version":found.attachment_version,"page":found.page,"anchor":found.anchor});
+                        *resolved += 1;
+                    }
+                    [found] => {
+                        r["native_target"] = json!({"status":"metadata_only","unit_id":found.unit,"kind":found.kind});
+                        *unresolved += 1;
+                    }
+                    [] => {
+                        r["native_target"] = json!({"status":"missing_target"});
+                        *unresolved += 1;
+                    }
+                    _ => {
+                        r["native_target"] = json!({"status":"ambiguous_source_key"});
+                        *unresolved += 1;
+                    }
+                }
+            } else if target.get("external_uri").is_some() {
+                r["native_target"] = json!({"status":"external_link"});
+            } else {
+                r["native_target"] = json!({"status":"unrecognized_legacy_target"});
+                *unresolved += 1;
+            }
+        }
+    }
+    for id in selected {
+        let manifest = library.load(&id)?;
+        let mut md = manifest.metadata;
+        let source_library = md
+            .extra
+            .get("zotero_source")
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+            .and_then(|s| s["library"].as_i64())
+            .unwrap_or(0);
+        let Some(raw) = md.extra.get("zotero_metadata").cloned() else {
+            continue;
+        };
+        let mut meta: Value = serde_json::from_str(&raw)?;
+        resolve_list(
+            meta.get_mut("relations"),
+            &targets,
+            &mut resolved,
+            &mut unresolved,
+            source_library,
+        );
+        resolve_list(
+            meta.get_mut("note_reference_links"),
+            &targets,
+            &mut resolved,
+            &mut unresolved,
+            source_library,
+        );
+        for child in meta
+            .get_mut("legacy_children")
+            .and_then(Value::as_array_mut)
+            .into_iter()
+            .flatten()
+        {
+            resolve_list(
+                child.get_mut("relations"),
+                &targets,
+                &mut resolved,
+                &mut unresolved,
+                source_library,
+            );
+        }
+        for field in ["annotation_reference_links", "unresolved_annotations"] {
+            for ann in meta
+                .get_mut(field)
+                .and_then(Value::as_array_mut)
+                .into_iter()
+                .flatten()
+            {
+                resolve_list(
+                    ann.get_mut("relations"),
+                    &targets,
+                    &mut resolved,
+                    &mut unresolved,
+                    source_library,
+                );
+            }
+        }
+        project_note_links(library, &id, &mut meta)?;
+        let updated = serde_json::to_string(&meta)?;
+        if updated != raw {
+            md.extra.insert("zotero_metadata".into(), updated);
+            library.set_metadata(&id, md)?;
+        }
+    }
+    Ok((resolved, unresolved))
+}
+/// Convert a located inert run into an actual native typed citation only if the
+/// current immutable note document is still exactly the last importer projection.
+/// This supports retry after interruption without overwriting a user's later
+/// edits. Unresolved/unsupported locations remain visible inert labels.
+fn project_note_links(library: &mut Library, unit: &str, meta: &mut Value) -> Result<()> {
+    use litshop_pdf::notes::{BlockContent, Inline, InlineMarks, NoteDocument, SourceLink};
+    let Some(links) = meta.get("note_reference_links").and_then(Value::as_array) else {
+        return Ok(());
+    };
+    let mut by_note: BTreeMap<String, Vec<(usize, Value)>> = BTreeMap::new();
+    for (index, link) in links.iter().enumerate() {
+        if link.get("projection").is_some() && link["native_target"]["status"] == "resolved" {
+            if let Some(note) = link["native_note_id"].as_str() {
+                by_note
+                    .entry(note.to_owned())
+                    .or_default()
+                    .push((index, link.clone()));
+            }
+        }
+    }
+    for (note_id, links) in by_note {
+        let manifest = library.load(unit)?;
+        let Some(note) = manifest.notes.iter().find(|n| n.id == note_id) else {
+            continue;
+        };
+        let Some(expected) = meta["legacy_children"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .find(|child| child["note_id"].as_str() == Some(&note_id))
+            .and_then(|c| c["note_projection_document_sha256"].as_str())
+            .map(str::to_owned)
+        else {
+            continue;
+        };
+        if note.document.as_ref().is_none_or(|d| d.sha256 != expected) {
+            for (index, _) in links {
+                meta["note_reference_links"][index]["projection_status"] =
+                    json!("user_or_interrupted_document_changed");
+            }
+            continue;
+        }
+        let Some(raw) = library.load_note_document(unit, &note_id)? else {
+            continue;
+        };
+        let mut doc: NoteDocument = serde_json::from_value(raw)?;
+        let mut changed = false;
+        for (index, link) in links {
+            let target = &link["native_target"];
+            let projection = &link["projection"];
+            let Some(label) = projection["label"].as_str() else {
+                continue;
+            };
+            let Some(target_unit) = target["unit_id"].as_str() else {
+                continue;
+            };
+            let kind = target["kind"].as_str().unwrap_or("");
+            if !matches!(kind, "literature_unit" | "attachment" | "annotation") {
+                meta["note_reference_links"][index]["projection_status"] =
+                    json!("native_note_target_not_inline_addressable");
+                continue;
+            }
+            let attachment_id = target["attachment_id"].as_str().map(str::to_owned);
+            let page = target["page"]
+                .as_u64()
+                .or_else(|| link["unresolved_legacy_target"]["page"].as_u64())
+                .and_then(|p| u32::try_from(p).ok())
+                .filter(|_| attachment_id.is_some());
+            let anchor =
+                serde_json::from_value::<litshop_pdf::PdfAnchor>(target["anchor"].clone()).ok();
+            let source = SourceLink {
+                unit_id: target_unit.to_owned(),
+                attachment_id,
+                attachment_version: target["attachment_version"].as_u64(),
+                delta_id: None,
+                page,
+                timestamp_ms: None,
+                end_timestamp_ms: None,
+                chapter: None,
+                fragment: None,
+                annotation_id: if kind == "annotation" {
+                    target["target_id"].as_str().map(str::to_owned)
+                } else {
+                    None
+                },
+                block_id: None,
+                anchor,
+                label: label.to_owned(),
+            };
+            let Some(block_id) = projection["block_id"].as_str() else {
+                continue;
+            };
+            let Some(block) = doc.blocks.iter_mut().find(|b| b.id.to_string() == block_id) else {
+                continue;
+            };
+            if let Some(resource_id) = projection["image_resource_id"].as_str() {
+                // An image's provenance must identify an exact attachment or
+                // annotation. Generic item links are retained in legacy
+                // metadata but cannot establish the image's source locator.
+                if !matches!(kind, "attachment" | "annotation") || source.attachment_id.is_none() {
+                    meta["note_reference_links"][index]["projection_status"] =
+                        json!("image_source_not_attachment");
+                    continue;
+                }
+                let BlockContent::Image {
+                    resource_id: current_id,
+                    alt,
+                    source: current,
+                } = &mut block.content
+                else {
+                    meta["note_reference_links"][index]["projection_status"] =
+                        json!("projection_position_changed");
+                    continue;
+                };
+                if current_id != resource_id || alt != label {
+                    meta["note_reference_links"][index]["projection_status"] =
+                        json!("projection_position_changed");
+                    continue;
+                }
+                if current.as_ref() == Some(&source) {
+                    meta["note_reference_links"][index]["projection_status"] =
+                        json!("native_image_reference");
+                    continue;
+                }
+                if current.is_some() {
+                    meta["note_reference_links"][index]["projection_status"] =
+                        json!("projection_position_changed");
+                    continue;
+                }
+                *current = Some(source);
+                if doc.validate().is_err() {
+                    if let Some(block) =
+                        doc.blocks.iter_mut().find(|b| b.id.to_string() == block_id)
+                    {
+                        if let BlockContent::Image { source, .. } = &mut block.content {
+                            *source = None;
+                        }
+                    }
+                    meta["note_reference_links"][index]["projection_status"] =
+                        json!("unsupported_native_locator");
+                    continue;
+                }
+                meta["note_reference_links"][index]["projection_status"] =
+                    json!("native_image_reference");
+                changed = true;
+                continue;
+            }
+            let items = match &mut block.content {
+                BlockContent::Paragraph { content }
+                | BlockContent::Heading { content, .. }
+                | BlockContent::Quote { content, .. }
+                | BlockContent::Task { content, .. }
+                    if projection["list_item"].is_null() =>
+                {
+                    Some(content)
+                }
+                BlockContent::Bulleted { items } | BlockContent::Numbered { items } => projection
+                    ["list_item"]
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .and_then(|n| items.get_mut(n)),
+                _ => None,
+            };
+            let Some(run) = items.and_then(|v| {
+                projection["run"]
+                    .as_u64()
+                    .and_then(|n| usize::try_from(n).ok())
+                    .and_then(|n| v.get_mut(n))
+            }) else {
+                continue;
+            };
+            if run.source_ref() == Some(&source) {
+                meta["note_reference_links"][index]["projection_status"] =
+                    json!("native_reference");
+                continue;
+            }
+            // Do not overwrite another existing citation or unexpected text.
+            let exact = matches!(run.clone().set_marks(InlineMarks::default()),Inline::Text{text}|Inline::Code{text} if text.as_str()==label);
+            if !exact {
+                meta["note_reference_links"][index]["projection_status"] =
+                    json!("projection_position_changed");
+                continue;
+            }
+            let previous = run.clone();
+            *run = Inline::Citation { source }.add_marks(previous.marks());
+            if doc.validate().is_err() {
+                // The immutable projection remains authoritative on unsupported
+                // locator/geometry/IDs. Restore this in-memory run, not the note.
+                let block = doc
+                    .blocks
+                    .iter_mut()
+                    .find(|b| b.id.to_string() == block_id)
+                    .unwrap();
+                let items = match &mut block.content {
+                    BlockContent::Paragraph { content }
+                    | BlockContent::Heading { content, .. }
+                    | BlockContent::Quote { content, .. }
+                    | BlockContent::Task { content, .. } => content,
+                    BlockContent::Bulleted { items } | BlockContent::Numbered { items } => {
+                        &mut items[projection["list_item"].as_u64().unwrap() as usize]
+                    }
+                    _ => unreachable!(),
+                };
+                items[projection["run"].as_u64().unwrap() as usize] = previous;
+                meta["note_reference_links"][index]["projection_status"] =
+                    json!("unsupported_native_locator");
+                continue;
+            }
+            meta["note_reference_links"][index]["projection_status"] = json!("native_reference");
+            changed = true;
+        }
+        if changed {
+            let prior = doc.revision;
+            doc.revision = prior
+                .checked_add(1)
+                .ok_or_else(|| anyhow!("note revision overflow"))?;
+            let markdown = doc.to_markdown()?;
+            library.update_structured_note(
+                unit,
+                &note_id,
+                prior,
+                &serde_json::to_value(doc)?,
+                &markdown,
+                &[],
+            )?;
+            let updated = library.load(unit)?;
+            let digest = updated
+                .notes
+                .iter()
+                .find(|n| n.id == note_id)
+                .and_then(|n| n.document.as_ref())
+                .map(|d| d.sha256.clone())
+                .ok_or_else(|| anyhow!("updated native note missing"))?;
+            if let Some(child) = meta["legacy_children"]
+                .as_array_mut()
+                .into_iter()
+                .flatten()
+                .find(|c| c["note_id"].as_str() == Some(&note_id))
+            {
+                child["note_projection_document_sha256"] = json!(digest);
+            }
+        }
+    }
+    Ok(())
+}
+fn existing_sources(
+    library: &Library,
+    namespace: &str,
+) -> Result<(BTreeSet<(String, i64, String)>, bool)> {
+    let mut out = BTreeSet::new();
+    let mut has_references = false;
+    for item in library.list()? {
+        let m = library.load(&item.id)?;
+        if let Some(v) = m
+            .metadata
+            .extra
+            .get("zotero_source")
+            .and_then(|s| serde_json::from_str::<Value>(s).ok())
+        {
+            if let (Some(ns), Some(lib), Some(key)) = (
+                v.get("namespace").and_then(Value::as_str),
+                v.get("library").and_then(Value::as_i64),
+                v.get("key").and_then(Value::as_str),
+            ) {
+                out.insert((ns.to_owned(), lib, key.to_owned()));
+                if ns == namespace && !has_references {
+                    has_references = m
+                        .metadata
+                        .extra
+                        .get("zotero_metadata")
+                        .and_then(|s| serde_json::from_str::<Value>(s).ok())
+                        .as_ref()
+                        .is_some_and(has_legacy_references);
+                }
+            }
+        }
+    }
+    Ok((out, has_references))
+}
+/// Import a Zotero data directory or sqlite file into independent native units.
+/// The source is never modified. Existing migrated items are skipped by local
+/// source namespace + source library + item key. This is initialization, not sync.
+pub fn import_zotero(library: &mut Library, source: &Path) -> Result<ImportReport> {
+    import_zotero_with_options(library, source, &ImportOptions::default())
+}
+pub fn import_zotero_with_options(
+    library: &mut Library,
+    source: &Path,
+    options: &ImportOptions,
+) -> Result<ImportReport> {
+    import_zotero_with_progress(library, source, options, |_| Ok(()))
+}
+/// Observer is called at safe unit boundaries. It may cancel before another
+/// unit is published; previously committed independent units remain durable.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImportProgress {
+    Snapshot,
+    Units { done: usize, total: usize },
+    Relations,
+    Index,
+}
+pub fn import_zotero_with_progress(
+    library: &mut Library, source: &Path, options: &ImportOptions,
+    mut progress: impl FnMut(ImportProgress) -> Result<()>,
+) -> Result<ImportReport> {
+    progress(ImportProgress::Snapshot)?;
+    let source = Source::locate(source, options)?;
+    let temp = tempfile::tempdir().context("create private migration staging")?;
+    let db = snapshot(&source, temp.path()).context("create source snapshot")?;
+    let conn = Connection::open_with_flags(
+        db,
+        OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    let integrity: String = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+    if integrity != "ok" {
+        bail!("Zotero snapshot integrity check failed: {integrity}")
+    }
+    let data = LegacyData::read(&conn)?;
+    let reader = MetadataReader::new(&conn)?;
+    let scopes = source_scope::Scopes::read(&conn)?;
+    let known = data
+        .items
+        .iter()
+        .map(|i| (i.id, i.library))
+        .collect::<BTreeMap<_, _>>();
+    let mut groups: BTreeMap<i64, Vec<&LegacyItem>> = BTreeMap::new();
+    let mut report = ImportReport::default();
+    let mut geometry_engine: Option<Result<litshop_pdf::PdfEngine>> = None;
+    if table(&conn, "deletedItems")? {
+        report.skipped_deleted = conn.query_row("SELECT count(*) FROM deletedItems", [], |r| {
+            r.get::<_, i64>(0)
+        })? as usize;
+    }
+    for (table_name, label) in [
+        ("savedSearches", "saved searches"),
+        ("feeds", "Zotero feed subscriptions"),
+        ("annotations", "legacy Zotero annotation records"),
+        ("highlights", "legacy Zotero highlight records"),
+    ] {
+        if table(&conn, table_name)? {
+            let count = conn.query_row(&format!("SELECT count(*) FROM {table_name}"), [], |r| {
+                r.get::<_, i64>(0)
+            })? as usize;
+            if count > 0 {
+                report.unsupported_records += count;
+                report.diagnostics.push(format!("{count} {label} require manual migration (no native equivalent in this initialization importer)"));
+            }
+        }
+    }
+    for item in &data.items {
+        if let Some(root) = data.root(item.id, &known) {
+            groups.entry(root).or_default().push(item);
+        } else {
+            report.diagnostics.push(format!(
+                "{}: orphaned/deleted-parent, circular or cross-library relation; not auto-imported",
+                item.key
+            ));
+        }
+    }
+    let native_collections = migrate_collections(&reader, &source, library, &mut report)?;
+    let (existing, mut has_references) = existing_sources(library, &source.namespace)?;
+    let total = groups.len();
+    for (done, (root_id, members)) in groups.into_iter().enumerate() {
+        progress(ImportProgress::Units { done, total })?;
+        let root = members
+            .iter()
+            .find(|i| i.id == root_id)
+            .ok_or_else(|| anyhow!("root item unavailable"))?;
+        if existing.contains(&(source.namespace.clone(), root.library, root.key.clone())) {
+            report.skipped_units += 1;
+            continue;
+        }
+        if data.annotations.contains_key(&root.id) {
+            report
+                .diagnostics
+                .push(format!("{}: unattached annotation; skipped", root.key));
+            continue;
+        }
+        let f = fields(&reader, root.id)?;
+        let root_tags = tags(&reader, root.id)?;
+        let title = title_from(root, &f, &data);
+        // Metadata-only records need no scratch database. The native Core's
+        // single initial manifest/index commit publishes the same metadata and
+        // source provenance atomically. Rich records retain isolated per-unit
+        // staging and verification before destination publication.
+        let needs_staging = members.iter().any(|item| {
+            data.notes.contains_key(&item.id)
+                || data.attachments.contains_key(&item.id)
+                || data.annotations.contains_key(&item.id)
+        });
+        let working = if needs_staging {
+            Some(tempfile::tempdir_in(temp.path())?)
+        } else {
+            None
+        };
+        let mut staging = working
+            .as_ref()
+            .map(|dir| Library::open(dir.path()))
+            .transpose()?;
+        let native_id = staging
+            .as_mut()
+            .map(|stage| stage.create(&title))
+            .transpose()?;
+        let mut unit_notes = 0usize;
+        let mut unit_attachments = 0usize;
+        let mut unit_annotations = 0usize;
+        let mut missing = Vec::new();
+        let mut children = Vec::new();
+        let mut attachment_ids = HashMap::<i64, String>::new();
+        let mut unresolved_annotations = Vec::new();
+        let mut note_links: Vec<Value> = Vec::new();
+        let mut annotation_links: Vec<Value> = Vec::new();
+        let mut ordered_members = members.clone();
+        ordered_members.sort_by_key(|item| (data.notes.contains_key(&item.id), item.id));
+        for item in &ordered_members {
+            if data.annotations.contains_key(&item.id) {
+                continue;
+            }
+            let cf = if item.id == root.id {
+                f.clone()
+            } else {
+                fields(&reader, item.id)?
+            };
+            let mut child = json!({"source_key":item.key,"source_kind":item.kind,"created":item.date_added,"modified":item.date_modified,"source_parent_key":data.parent(item.id).and_then(|p|members.iter().find(|m|m.id==p).map(|m|m.key.as_str())),"fields":cf,"tags":if item.id == root.id {root_tags.clone()} else {tags(&reader, item.id)?}});
+            if item.id != root.id {
+                let mut child_rel = relations(&reader, item.id)?;
+                for r in &mut child_rel {
+                    scopes.relation(r, item.library);
+                }
+                child["relations"] = json!(child_rel);
+                child["creators"] = json!(creators(&reader, item.id)?);
+                child["collections"] = json!(collections(&reader, item.id)?);
+            }
+            if let Some(attachment) = data.attachments.get(&item.id) {
+                let staging = staging
+                    .as_mut()
+                    .ok_or_else(|| anyhow!("missing attachment staging"))?;
+                let native_id = native_id
+                    .as_deref()
+                    .ok_or_else(|| anyhow!("missing staged unit"))?;
+                let mut state = json!({"mime":attachment.mime,"source_link_mode":attachment.link_mode,"last_read":attachment.last_read,"charset_id":attachment.charset});
+                match if attachment.link_mode == Some(3) {
+                    Ok(None)
+                } else {
+                    resolve_attachment(&source, item, attachment)
+                } {
+                    Ok(Some(path)) => {
+                        // Preserve exact source bytes. A source attachment can change
+                        // independently of sqlite, so reject an inconsistent copy.
+                        let before = hash(&path)?;
+                        let old = staging.load(&native_id)?.attachments.len();
+                        let is_html = attachment
+                            .mime
+                            .as_deref()
+                            .is_some_and(|m| m == "text/html" || m == "application/xhtml+xml")
+                            || path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
+                                e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm")
+                            });
+                        // The parent directory is imported only for a Zotero-managed
+                        // snapshot, not an arbitrary parent of a linked HTML file.
+                        let can_snapshot = is_html
+                            && attachment
+                                .path
+                                .as_deref()
+                                .is_some_and(|s| s.starts_with("storage:"));
+                        if can_snapshot {
+                            let source_root = path.parent().unwrap();
+                            let tree_before = snapshot_files(source_root)?;
+                            let clean = tempfile::tempdir_in(temp.path())?;
+                            for (rel, expected) in &tree_before {
+                                let dest = clean.path().join(rel);
+                                fs::create_dir_all(dest.parent().unwrap())?;
+                                fs::copy(source_root.join(rel), &dest)?;
+                                if hash(&dest)? != *expected {
+                                    bail!("Zotero snapshot {} changed while copying", item.key)
+                                }
+                            }
+                            if tree_before != snapshot_files(source_root)? {
+                                bail!("Zotero snapshot {} changed while copying", item.key)
+                            }
+                            staging.add_snapshot(
+                                &native_id,
+                                &clean.path().join(path.file_name().unwrap()),
+                            )?;
+                        } else {
+                            staging.add_attachment(&native_id, &path)?;
+                        }
+                        let m = staging.load(&native_id)?;
+                        if before != hash(&path)? {
+                            bail!("Zotero attachment changed while importing {}; close Zotero and retry",item.key)
+                        }
+                        let native = m
+                            .attachments
+                            .get(old)
+                            .ok_or_else(|| anyhow!("attachment result missing"))?
+                            .id
+                            .clone();
+                        attachment_ids.insert(item.id, native.clone());
+                        state["attachment_id"] = json!(native);
+                        if m.attachments.get(old).unwrap().sha256 != before {
+                            bail!("Zotero attachment {} changed during copy", item.key)
+                        }
+                        state["sha256"] = json!(before);
+                        unit_attachments += 1;
+                    }
+                    Ok(None) if attachment.link_mode == Some(3) => {
+                        // Link-only Zotero attachments intentionally contain no local
+                        // file. Preserve the URI as metadata, never fetch it.
+                        state["status"] = json!("link_only");
+                        state["url"] = child["fields"]["url"].clone();
+                    }
+                    Ok(None) => {
+                        let reason = if attachment.path.is_none() {
+                            "no saved file (linked or missing)"
+                        } else {
+                            "unresolved attachment base directory or external path"
+                        };
+                        state["status"] = json!(reason);
+                        missing.push(format!("{}: {reason}", item.key));
+                    }
+                    Err(e) => {
+                        state["status"] = json!(e.to_string());
+                        missing.push(format!("{}: {e}", item.key));
+                    }
+                }
+                child["attachment"] = state;
+            }
+            if let Some(note) = data.notes.get(&item.id) {
+                let staging = staging
+                    .as_mut()
+                    .ok_or_else(|| anyhow!("missing note staging"))?;
+                let native_id = native_id
+                    .as_deref()
+                    .ok_or_else(|| anyhow!("missing staged unit"))?;
+                {
+                    // Only images that are actual child records of this source note,
+                    // successfully copied and hash-verified, can become note resources.
+                    // HTML src attributes have no authority to select files or URLs.
+                    let manifest = staging.load(native_id)?;
+                    let image_candidates: BTreeMap<String, (&litshop_core::Attachment, PathBuf)> =
+                        members
+                            .iter()
+                            .filter(|candidate| {
+                                data.attachments
+                                    .get(&candidate.id)
+                                    .is_some_and(|a| a.parent == Some(item.id))
+                            })
+                            .filter_map(|candidate| {
+                                let id = attachment_ids.get(&candidate.id)?;
+                                let attachment =
+                                    manifest.attachments.iter().find(|a| a.id == *id)?;
+                                if !matches!(
+                                    attachment.media_type.as_str(),
+                                    "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+                                ) || !candidate.key.bytes().all(|b| b.is_ascii_alphanumeric())
+                                {
+                                    return None;
+                                }
+                                Some((
+                                    candidate.key.clone(),
+                                    (attachment, PathBuf::from(&attachment.relative_path)),
+                                ))
+                            })
+                            .collect();
+                    let approved_images = image_candidates.keys().cloned().collect();
+                    let note_id = match note_html::convert(
+                        &note.title,
+                        &note.text,
+                        &approved_images,
+                    ) {
+                        Ok(converted) => {
+                            let markdown = converted.document.to_markdown()?;
+                            let document = serde_json::to_value(&converted.document)?;
+                            let root = staging.unit_path(native_id)?;
+                            let inputs = converted
+                                .used_images
+                                .iter()
+                                .map(|key| litshop_core::NoteResourceInput {
+                                    resource_id: key.clone(),
+                                    path: root.join(&image_candidates[key].1),
+                                })
+                                .collect::<Vec<_>>();
+                            let id = staging
+                                .add_structured_note(native_id, &document, &markdown, &inputs)?;
+                            let verified = staging.load(native_id)?;
+                            let stored = verified
+                                .notes
+                                .iter()
+                                .find(|n| n.id == id)
+                                .ok_or_else(|| anyhow!("structured note missing"))?;
+                            for resource in &stored.resources {
+                                if resource.sha256
+                                    != image_candidates[&resource.resource_id].0.sha256
+                                {
+                                    bail!("Zotero note embedded image changed during staging");
+                                }
+                            }
+                            // Exact original HTML survives independently of the editable
+                            // projection. It is never interpreted as executable content.
+                            child["source_note_html"] = json!(note.text);
+                            child["source_note_sha256"] =
+                                json!(hex::encode(Sha256::digest(note.text.as_bytes())));
+                            child["note_projection"] = json!("structured-inert-v1");
+                            child["note_projection_document_sha256"] =
+                                json!(stored.document.as_ref().map(|d| d.sha256.clone()));
+                            child["note_conversion_warnings"] = json!(converted.warnings);
+                            for link in converted.links {
+                                if let Some(target) = scopes.target(&link.uri, item.library) {
+                                    note_links.push(json!({"source_note_key":item.key,"native_note_id":id,
+                                        "unresolved_legacy_target":target,
+                                        "projection":{"block_id":link.block_id,"list_item":link.list_item,"run":link.run,"label":link.label,"image_resource_id":link.image_resource_id}}));
+                                }
+                            }
+                            id
+                        }
+                        Err(_) => {
+                            staging.add_note(native_id, &note.text)?;
+                            child["note_projection"] = json!("literal-original-fallback");
+                            missing.push(format!("{}: HTML note retained literally because it exceeds or cannot satisfy native conversion limits",item.key));
+                            staging
+                                .load(native_id)?
+                                .notes
+                                .last()
+                                .ok_or_else(|| anyhow!("note result missing"))?
+                                .id
+                                .clone()
+                        }
+                    };
+                    child["note_id"] = json!(note_id);
+                    unit_notes += 1;
+                    for target in note_link_targets(&note.text, &scopes, item.library) {
+                        if !note_links.iter().any(|link| {
+                            link["native_note_id"] == child["note_id"]
+                                && link["unresolved_legacy_target"] == target
+                        }) {
+                            note_links.push(json!({"source_note_key":item.key,"native_note_id":child["note_id"],"unresolved_legacy_target":target}));
+                        }
+                    }
+                }
+                child["note_format"] = json!("zotero-html");
+            }
+            if !data.annotations.contains_key(&item.id) {
+                children.push(child);
+            }
+        }
+        for item in &members {
+            if let Some(a) = data.annotations.get(&item.id) {
+                let mut ann = a.data.clone();
+                ann["source_key"] = json!(item.key);
+                ann["tags"] = json!(tags(&reader, item.id)?);
+                ann["created"] = json!(item.date_added);
+                ann["modified"] = json!(item.date_modified);
+                ann["fields"] = json!(fields(&reader, item.id)?);
+                ann["creators"] = json!(creators(&reader, item.id)?);
+                let mut annotation_relations = relations(&reader, item.id)?;
+                for relation in &mut annotation_relations {
+                    scopes.relation(relation, item.library);
+                }
+                ann["relations"] = json!(annotation_relations);
+                ann["attachment_source_key"] = json!(members
+                    .iter()
+                    .find(|x| x.id == a.parent)
+                    .map(|x| x.key.as_str()));
+                if let Some(position) = ann.get("position").and_then(Value::as_str) {
+                    if let Ok(p) = serde_json::from_str::<Value>(position) {
+                        ann["position"] = p;
+                    }
+                }
+                if let Some(id) = attachment_ids.get(&a.parent) {
+                    let staging = staging
+                        .as_mut()
+                        .ok_or_else(|| anyhow!("missing annotation staging"))?;
+                    let native_id = native_id
+                        .as_deref()
+                        .ok_or_else(|| anyhow!("missing staged unit"))?;
+                    ann["attachment_id"] = json!(id);
+                    let page = ann
+                        .get("position")
+                        .and_then(|p| p.get("pageIndex"))
+                        .and_then(Value::as_u64)
+                        .and_then(|n| u32::try_from(n).ok());
+                    let kind = match ann.get("type").and_then(Value::as_i64) {
+                        Some(1) => "highlight",
+                        Some(2) => "note",
+                        Some(3) => "image",
+                        Some(4) => "ink",
+                        Some(5) => "underline",
+                        Some(6) => "text",
+                        _ => "unknown",
+                    };
+                    if let Err(error) = normalize_annotation_geometry(
+                        staging,
+                        native_id,
+                        id,
+                        &mut ann,
+                        &mut geometry_engine,
+                    ) {
+                        ann["geometry_status"] = json!("unresolved");
+                        ann["geometry_diagnostic"] = json!(error.to_string());
+                        report.unresolved_annotation_geometry += 1;
+                        missing.push(format!(
+                            "{}: annotation geometry retained but not rendered ({error})",
+                            item.key
+                        ));
+                    }
+                    let input = AnnotationInput {
+                        attachment_id: id.clone(),
+                        kind: kind.to_owned(),
+                        text: ann
+                            .get("text")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        comment: ann
+                            .get("comment")
+                            .and_then(Value::as_str)
+                            .unwrap_or_default()
+                            .to_owned(),
+                        page,
+                        timestamp_ms: None,
+                        color: ann.get("color").and_then(Value::as_str).map(str::to_owned),
+                        anchor: ann,
+                    };
+                    staging.add_annotation(&native_id, input)?;
+                    let stored = staging.load(native_id)?;
+                    let native = stored
+                        .annotations
+                        .last()
+                        .ok_or_else(|| anyhow!("annotation result missing"))?;
+                    if native.anchor["relations"]
+                        .as_array()
+                        .is_some_and(|r| !r.is_empty())
+                    {
+                        annotation_links.push(json!({"source_annotation_key":item.key,"native_annotation_id":native.id,
+                            "relations":native.anchor["relations"]}));
+                    }
+                    unit_annotations += 1;
+                } else {
+                    ann["attachment_missing"] = json!(true);
+                    ann["geometry_status"] = json!("unresolved_missing_attachment");
+                    report.unresolved_annotation_geometry += 1;
+                    unresolved_annotations.push(ann);
+                    missing.push(format!("{}: annotation preserved in migration metadata; original attachment missing",item.key));
+                }
+            }
+        }
+        let mut rel = relations(&reader, root.id)?;
+        for r in &mut rel {
+            scopes.relation(r, root.library);
+        }
+        let creators_data = creators(&reader, root.id)?;
+        let tags_data = root_tags;
+        let collections_data = collections(&reader, root.id)?;
+        let str_field = |key: &str| f.get(key).and_then(Value::as_str).map(str::to_owned);
+        let mut extra = BTreeMap::new();
+        let mut reserved_source_fields = serde_json::Map::new();
+        for (k, v) in &f {
+            if matches!(
+                k.as_str(),
+                "lit_citation_field_overrides_v1"
+                    | "lit_citation_field_source_before_edit_v1"
+                    | "lit_source_date_display_v1"
+            ) {
+                // Unknown source schema names are evidence, not native edit authority.
+                reserved_source_fields.insert(k.clone(), v.clone());
+                continue;
+            }
+            extra.insert(
+                k.clone(),
+                v.as_str()
+                    .map(str::to_owned)
+                    .unwrap_or_else(|| v.to_string()),
+            );
+        }
+        let extra_field = |name: &str| {
+            str_field("extra").and_then(|s| {
+                s.lines().find_map(|line| {
+                    let (key, value) = line.split_once(':')?;
+                    (key.trim().eq_ignore_ascii_case(name) && !value.trim().is_empty())
+                        .then(|| value.trim().to_owned())
+                })
+            })
+        };
+        if let Some(raw) = str_field("citationKey")
+            .or_else(|| extra_field("Citation Key"))
+            .or_else(|| extra_field("CitationKey"))
+        {
+            extra.insert("source_citation_key".into(), raw.clone());
+            if !raw.is_empty()
+                && raw.len() <= 128
+                && raw
+                    .bytes()
+                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.'))
+            {
+                extra.insert("citationKey".into(), raw);
+            } else {
+                extra.remove("citationKey");
+                extra.insert(
+                    "citation_key_validation".into(),
+                    "invalid source key retained".into(),
+                );
+            }
+        }
+        let raw_doi = str_field("DOI").or_else(|| extra_field("DOI"));
+        let doi = raw_doi.as_deref().and_then(normalize_doi);
+        if let Some(raw) = raw_doi {
+            extra.insert("source_doi".into(), raw);
+            if let Some(v) = &doi {
+                extra.insert("DOI".into(), v.clone());
+            } else {
+                extra.remove("DOI");
+                extra.insert(
+                    "doi_validation".into(),
+                    "invalid source DOI retained".into(),
+                );
+            }
+        }
+        if let Some(raw) = str_field("ISBN").or_else(|| extra_field("ISBN")) {
+            let variants = raw
+                .split([';', ',', '\n'])
+                .filter_map(normalize_isbn)
+                .collect::<Vec<_>>();
+            extra.insert("source_isbn".into(), raw);
+            if let Some(v) = variants.first() {
+                extra.insert("ISBN".into(), v.clone());
+                extra.insert("isbn_variants".into(), serde_json::to_string(&variants)?);
+            } else {
+                extra.remove("ISBN");
+                extra.insert(
+                    "isbn_validation".into(),
+                    "invalid source ISBN retained".into(),
+                );
+            }
+        }
+        if let Some(raw) = str_field("PMID").or_else(|| extra_field("PMID")) {
+            extra.insert("source_pmid".into(), raw.clone());
+            if let Some(v) = normalize_pmid(&raw) {
+                extra.insert("PMID".into(), v);
+            } else {
+                extra.remove("PMID");
+                extra.insert(
+                    "pmid_validation".into(),
+                    "invalid source PMID retained".into(),
+                );
+            }
+        }
+        if let Some(raw) = str_field("arXiv").or_else(|| extra_field("arXiv")) {
+            extra.insert("source_arxiv".into(), raw.clone());
+            if let Some(v) = normalize_arxiv(&raw) {
+                extra.insert("arXiv".into(), v);
+            } else {
+                extra.remove("arXiv");
+                extra.insert(
+                    "arxiv_validation".into(),
+                    "invalid source arXiv ID retained".into(),
+                );
+            }
+        }
+        extra.insert(
+            "zotero_source".into(),
+            serde_json::to_string(&provenance(&source, root))?,
+        );
+        let mut migration_meta = json!({"created":root.date_added,"modified":root.date_modified,"creators":creators_data,"tags":tags_data,"collections":collections_data,"relations":rel,"legacy_children":children,"unresolved_annotations":unresolved_annotations,"note_reference_links":note_links,"annotation_reference_links":annotation_links,"migration_diagnostics":missing,"migration_complete":missing.is_empty()});
+        if !reserved_source_fields.is_empty() {
+            migration_meta["reserved_source_fields"] =
+                serde_json::Value::Object(reserved_source_fields);
+        }
+        has_references |= has_legacy_references(&migration_meta);
+        extra.insert(
+            "zotero_metadata".into(),
+            serde_json::to_string(&migration_meta)?,
+        );
+        let base_aliases = source_base_fields(&reader, &root.kind, &f);
+        let (publication, publication_field) = native_publication(&root.kind, &f, &base_aliases);
+        let date = nonblank_field(&f, "date").or_else(|| {
+            base_aliases
+                .get("date")
+                .and_then(|key| nonblank_field(&f, key))
+        });
+        extra.insert(
+            "zotero_base_fields".into(),
+            serde_json::to_string(&base_aliases)?,
+        );
+        extra.insert("zotero_base_type".into(), root.kind.clone());
+        extra.insert(
+            "zotero_native_publication_field".into(),
+            publication_field.into(),
+        );
+        let mut memberships = Vec::new();
+        for collection in &collections_data {
+            let source_id = collection["source_id"].as_i64();
+            if let Some((native_id, path)) = source_id.and_then(|sid| native_collections.get(&sid))
+            {
+                memberships.push(collection_membership_key(native_id)?);
+                extra.insert(format!("lit.collection.path/{native_id}"), path.clone());
+            } else {
+                memberships.push(
+                    collection["path"]
+                        .as_array()
+                        .into_iter()
+                        .flatten()
+                        .filter_map(Value::as_str)
+                        .collect::<Vec<_>>()
+                        .join(" / "),
+                );
+            }
+        }
+        let metadata = Metadata {
+            creators: creators_data
+                .iter()
+                .map(|c| {
+                    let given = c["given"].as_str().unwrap_or_default();
+                    let family = c["family"].as_str().unwrap_or_default();
+                    format!("{given} {family}").trim().to_owned()
+                })
+                .collect(),
+            tags: tags_data
+                .iter()
+                .filter_map(|t| t["name"].as_str().map(str::to_owned))
+                .collect(),
+            collections: memberships,
+            doi,
+            date,
+            publication,
+            item_type: Some(root.kind.clone()),
+            url: str_field("url"),
+            abstract_text: str_field("abstractNote"),
+            extra,
+        };
+        if let (Some(mut stage), Some(id)) = (staging, native_id) {
+            stage.set_metadata(&id, metadata)?;
+            stage.verify_unit(&id)?;
+            let unit_path = stage.unit_path(&id)?;
+            library
+                .recover_unit(&unit_path)
+                .with_context(|| format!("publish migrated unit {}", root.key))?;
+        } else {
+            library
+                .create_with_metadata(&title, metadata)
+                .with_context(|| format!("publish metadata-only migrated unit {}", root.key))?;
+        }
+        report.imported_units += 1;
+        report.attachments += unit_attachments;
+        report.notes += unit_notes;
+        report.annotations += unit_annotations;
+        report.diagnostics.extend(missing);
+    }
+    // A metadata-only source with no existing or newly imported links needs
+    // no second native manifest inventory. All source hashes/commit integrity
+    // and the final complete index reconstruction remain unchanged.
+    progress(ImportProgress::Units { done: total, total })?;
+    if has_references {
+        progress(ImportProgress::Relations)?;
+        let (resolved, unresolved) = resolve_native_relations(library, &source.namespace)?;
+        report.resolved_relations = resolved;
+        report.unresolved_relations = unresolved;
+    }
+    progress(ImportProgress::Index)?;
+    library.rebuild_index()?;
+    Ok(report)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn fixture(conn: &Connection) -> Result<()> {
+        // Minimal synthetic schema with the documented input table/column names.
+        // This is a test fixture, not Zotero's schema or any application code.
+        conn.execute_batch("CREATE TABLE items(itemID INTEGER PRIMARY KEY,libraryID INTEGER,itemTypeID INTEGER,key TEXT,dateAdded TEXT,dateModified TEXT);
+        CREATE TABLE itemTypes(itemTypeID INTEGER,typeName TEXT); CREATE TABLE itemTypesCombined(itemTypeID INTEGER,typeName TEXT);
+        INSERT INTO itemTypes VALUES(1,'journalArticle'),(2,'attachment'),(3,'note'),(4,'annotation');
+        INSERT INTO items VALUES (1,1,1,'ARTICLE1','2024','2025'),(2,1,2,'PDF00001','2024','2025'),(3,1,3,'NOTE0001','2024','2025'),(4,1,4,'ANN00001','2024','2025'),(5,1,2,'HTML0001','2024','2025'),(6,1,2,'MISSING1','2024','2025'),(7,1,3,'STANDAL1','2024','2025'),(8,1,1,'DELETED1','2024','2025');
+        CREATE TABLE deletedItems(itemID INTEGER); INSERT INTO deletedItems VALUES(8);
+        CREATE TABLE itemData(itemID INTEGER,fieldID INTEGER,valueID INTEGER);
+        CREATE TABLE itemDataValues(valueID INTEGER,value TEXT);
+        CREATE TABLE fields(fieldID INTEGER,fieldName TEXT); CREATE TABLE fieldsCombined(fieldID INTEGER,fieldName TEXT);
+        INSERT INTO fields VALUES(1,'title'),(2,'DOI'),(3,'publicationTitle'),(4,'ISBN'),(5,'extra');
+        INSERT INTO itemDataValues VALUES(1,'Study A'),(2,'https://doi.org/10.1000/EXAMPLE'),(3,'Journal A'),(4,'ISBN-10: 0-306-40615-2'),(5,'PMID: 000123
+arXiv: 2401.01234v2
+Citation Key: Doe2024'),(6,'Opaque schema field');
+        INSERT INTO itemData VALUES(1,1,1),(1,2,2),(1,3,3),(1,4,4),(1,5,5),(1,999,6);
+        CREATE TABLE itemNotes(itemID INTEGER,parentItemID INTEGER,note TEXT,title TEXT);
+        INSERT INTO itemNotes VALUES(3,1,'<p>note <a href=\"zotero://select/library/items/STANDAL1\">link</a></p>','Note'),(7,NULL,'<p>standalone</p>','Standalone');
+        CREATE TABLE itemAttachments(itemID INTEGER,parentItemID INTEGER,path TEXT,contentType TEXT,linkMode INTEGER);
+        INSERT INTO itemAttachments VALUES(2,1,'storage:source.pdf','application/pdf',0),(5,1,'storage:page.html','text/html',1),(6,1,'storage:missing.pdf','application/pdf',0);
+        CREATE TABLE itemAnnotations(itemID INTEGER,parentItemID INTEGER,type INTEGER,text TEXT,comment TEXT,color TEXT,position TEXT);
+        INSERT INTO itemAnnotations VALUES(4,2,1,'text','comment','#abcdef','{\"pageIndex\":0,\"rects\":[]}');
+        CREATE TABLE creators(creatorID INTEGER,firstName TEXT,lastName TEXT,fieldMode INTEGER);
+        CREATE TABLE itemCreators(itemID INTEGER,creatorID INTEGER,creatorTypeID INTEGER,orderIndex INTEGER);
+        CREATE TABLE creatorTypes(creatorTypeID INTEGER,creatorType TEXT);
+        INSERT INTO creators VALUES(1,'Alice','Example',0);INSERT INTO creatorTypes VALUES(1,'author');INSERT INTO itemCreators VALUES(1,1,1,0);
+        CREATE TABLE tags(tagID INTEGER,name TEXT); CREATE TABLE itemTags(itemID INTEGER,tagID INTEGER,type INTEGER);
+        INSERT INTO tags VALUES(1,'research'); INSERT INTO itemTags VALUES(1,1,0);
+        CREATE TABLE collections(collectionID INTEGER,key TEXT,collectionName TEXT,parentCollectionID INTEGER);
+        CREATE TABLE collectionItems(collectionID INTEGER,itemID INTEGER,orderIndex INTEGER);
+        INSERT INTO collections VALUES(1,'PARENT01','Parent',NULL),(2,'CHILD001','Child',1);
+        INSERT INTO collectionItems VALUES(2,1,0);
+        CREATE TABLE itemRelations(itemID INTEGER,predicateID INTEGER,object TEXT); CREATE TABLE relationPredicates(predicateID INTEGER,predicate TEXT);
+        INSERT INTO relationPredicates VALUES(1,'dc:relation');INSERT INTO itemRelations VALUES(1,1,'http://zotero.org/users/999/items/DELETED1'),(1,1,'http://zotero.org/users/999/items/STANDAL1');")?;
+        Ok(())
+    }
+    #[test]
+    fn progress_cancellation_keeps_committed_units_and_retry_is_idempotent() -> Result<()> {
+        let src=tempfile::tempdir()?;
+        let db=src.path().join("zotero.sqlite");
+        let conn=Connection::open(&db)?;
+        fixture(&conn)?;
+        // Two metadata-only independent units; no PDF/OCR dependency.
+        conn.execute_batch("DELETE FROM itemAttachments; DELETE FROM itemAnnotations; DELETE FROM itemNotes; DELETE FROM itemRelations; DELETE FROM items WHERE itemID<>1 AND itemID<>7; UPDATE items SET itemTypeID=1 WHERE itemID=7;")?;
+        drop(conn);
+        let before=hash(&db)?;
+        let dst=tempfile::tempdir()?;
+        let mut lib=Library::open(dst.path())?;
+        let mut phases=vec![];
+        let cancelled=import_zotero_with_progress(&mut lib,src.path(),&ImportOptions::default(),|phase|{
+            phases.push(phase);
+            if matches!(phase,ImportProgress::Units{done:1,..}) {bail!("owned cancellation");}
+            Ok(())
+        });
+        assert!(cancelled.is_err());assert_eq!(lib.list()?.len(),1);
+        assert_eq!(phases.first(),Some(&ImportProgress::Snapshot));
+        let mut retry_phases=vec![];
+        let report=import_zotero_with_progress(&mut lib,src.path(),&ImportOptions::default(),|phase|{retry_phases.push(phase);Ok(())})?;
+        assert_eq!(report.imported_units,1);assert_eq!(report.skipped_units,1);
+        assert_eq!(lib.list()?.len(),2);assert_eq!(retry_phases.last(),Some(&ImportProgress::Index));assert_eq!(hash(&db)?,before);
+        Ok(())
+    }
+    #[test]
+    fn read_only_wal_migration_self_contained_and_idempotent() -> Result<()> {
+        let src = tempfile::tempdir()?;
+        let db = src.path().join("zotero.sqlite");
+        let conn = Connection::open(&db)?;
+        let _: String = conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
+        conn.execute_batch("PRAGMA wal_autocheckpoint=0")?;
+        fixture(&conn)?;
+        // A crafted unknown source field name is inert migration evidence,
+        // not an instruction to manage/clear native citation fields.
+        conn.execute_batch("INSERT INTO fields VALUES(101,'lit_citation_field_overrides_v1'),(102,'lit_citation_field_source_before_edit_v1'); INSERT INTO itemDataValues VALUES(101,'[\"volume\"]'),(102,'{}'); INSERT INTO itemData VALUES(1,101,101),(1,102,102);")?;
+        let pdf = src.path().join("storage/PDF00001/source.pdf");
+        fs::create_dir_all(pdf.parent().unwrap())?;
+        fs::write(&pdf, b"%PDF-1.7\nsample")?;
+        let html = src.path().join("storage/HTML0001/page.html");
+        fs::create_dir_all(html.parent().unwrap().join("resources"))?;
+        fs::write(&html, b"<link rel=stylesheet href=resources/site.css>")?;
+        fs::write(html.parent().unwrap().join("resources/site.css"), b"body{}")?;
+        fs::write(html.parent().unwrap().join(".zotero-ft-cache"), b"cache")?;
+        let db_hash = hash(&db)?;
+        let wal = sidecar(&db, "-wal");
+        let wal_hash = hash(&wal)?;
+        let pdf_hash = hash(&pdf)?;
+        let dest = tempfile::tempdir()?;
+        let mut library = Library::open(dest.path())?;
+        let report = import_zotero(&mut library, src.path())?;
+        assert_eq!(report.imported_units, 2);
+        assert_eq!(report.attachments, 2);
+        assert_eq!(report.notes, 2);
+        assert_eq!(report.annotations, 1);
+        assert_eq!(report.diagnostics.len(), 2);
+        assert_eq!(report.unresolved_annotation_geometry, 1);
+        assert_eq!(report.skipped_deleted, 1);
+        assert_eq!(report.resolved_relations, 2);
+        assert_eq!(report.unresolved_relations, 1);
+        let article = library
+            .list()?
+            .into_iter()
+            .find(|i| i.title == "Study A")
+            .unwrap();
+        let m = library.load(&article.id)?;
+        assert_eq!(m.metadata.doi.as_deref(), Some("10.1000/example"));
+        assert_eq!(
+            m.metadata.extra["source_doi"],
+            "https://doi.org/10.1000/EXAMPLE"
+        );
+        assert_eq!(m.metadata.extra["ISBN"], "9780306406157");
+        assert_eq!(m.metadata.extra["PMID"], "123");
+        assert_eq!(m.metadata.extra["arXiv"], "2401.01234v2");
+        assert_eq!(m.metadata.extra["citationKey"], "Doe2024");
+        assert_eq!(m.metadata.extra["unknown-field-999"], "Opaque schema field");
+        assert!(!m
+            .metadata
+            .extra
+            .contains_key("lit_citation_field_overrides_v1"));
+        assert!(!m
+            .metadata
+            .extra
+            .contains_key("lit_citation_field_source_before_edit_v1"));
+        let original: Value = serde_json::from_str(&m.metadata.extra["zotero_metadata"])?;
+        assert_eq!(
+            original["reserved_source_fields"]["lit_citation_field_overrides_v1"],
+            "[\"volume\"]"
+        );
+        assert_eq!(m.metadata.creators, ["Alice Example"]);
+        assert_eq!(report.imported_collections, 2);
+        let native_id =
+            litshop_core::collection_id_from_membership(&m.metadata.collections[0]).unwrap();
+        assert_eq!(library.collection_path(native_id)?, "Parent/Child");
+        assert_eq!(
+            litshop_core::collection_path_hint(&m.metadata, native_id),
+            Some("Parent/Child")
+        );
+        let org_before = library.organization_snapshot()?;
+        assert_eq!(m.metadata.tags, ["research"]);
+        assert_eq!(m.annotations[0].page, Some(0));
+        assert_eq!(m.attachments[0].sha256, pdf_hash);
+        assert!(m.attachments[1]
+            .resources
+            .iter()
+            .any(|r| r.relative_path.ends_with("site.css")));
+        assert!(!m.attachments[1]
+            .resources
+            .iter()
+            .any(|r| r.relative_path.contains(".zotero")));
+        assert!(!m.metadata.extra["zotero_metadata"].contains("users/999"));
+        assert_eq!(hash(&db)?, db_hash);
+        assert_eq!(hash(&wal)?, wal_hash);
+        assert_eq!(hash(&pdf)?, pdf_hash);
+        let again = import_zotero(&mut library, src.path())?;
+        assert_eq!(again.imported_units, 0);
+        assert_eq!(again.skipped_units, 2);
+        assert_eq!(again.imported_collections, 0);
+        assert_eq!(library.organization_snapshot()?, org_before);
+        assert_eq!(library.list()?.len(), 2);
+        library.verify_unit(&article.id)?;
+        let archive = dest.path().join("study.lit");
+        library.export_lit(&article.id, &archive)?;
+        let other = tempfile::tempdir()?;
+        let mut recovered = Library::open(other.path())?;
+        let copied = recovered.import_lit(&archive)?;
+        assert_eq!(recovered.load(&copied)?.attachments.len(), 2);
+        Ok(())
+    }
+    #[test]
+    fn explicit_linked_base_import_preserves_source_and_denies_unapproved_files() -> Result<()> {
+        let src = tempfile::tempdir()?;
+        let external = tempfile::tempdir()?;
+        let pdf = external.path().join("paper.pdf");
+        std::fs::write(&pdf, b"%PDF-1.7 linked fixture")?;
+        let pdf_hash = hash(&pdf)?;
+        let db = src.path().join("zotero.sqlite");
+        let conn = Connection::open(&db)?;
+        conn.execute_batch("CREATE TABLE items(itemID INTEGER PRIMARY KEY,libraryID INTEGER,itemTypeID INTEGER,key TEXT);CREATE TABLE itemTypes(itemTypeID INTEGER,typeName TEXT);INSERT INTO itemTypes VALUES(1,'attachment');INSERT INTO items VALUES(1,1,1,'LINKED01');CREATE TABLE itemAttachments(itemID INTEGER,parentItemID INTEGER,path TEXT,contentType TEXT,linkMode INTEGER);INSERT INTO itemAttachments VALUES(1,NULL,'attachments:paper.pdf','application/pdf',2)")?;
+        drop(conn);
+        let db_hash = hash(&db)?;
+        let denied = tempfile::tempdir()?;
+        let mut denied = Library::open(denied.path())?;
+        let report = import_zotero(&mut denied, src.path())?;
+        assert_eq!(report.attachments, 0);
+        assert_eq!(report.diagnostics.len(), 1);
+        let approved = tempfile::tempdir()?;
+        let mut approved = Library::open(approved.path())?;
+        let report = import_zotero_with_options(
+            &mut approved,
+            src.path(),
+            &ImportOptions {
+                linked_base: Some(external.path().to_owned()),
+                approved_linked_roots: vec![],
+            },
+        )?;
+        assert_eq!(report.attachments, 1);
+        let item = approved.load(&approved.list()?[0].id)?;
+        assert_eq!(item.attachments[0].sha256, pdf_hash);
+        assert_eq!(hash(&db)?, db_hash);
+        assert_eq!(hash(&pdf)?, pdf_hash);
+        assert!(!item.metadata.extra["zotero_metadata"]
+            .contains(&external.path().to_string_lossy().to_string()));
+        approved.verify_unit(&item.id)?;
+        Ok(())
+    }
+    #[test]
+    fn invalid_relative_path_rejected() {
+        assert!(safe_relative("../private").is_err());
+        assert!(safe_relative("C:\\private").is_err());
+        assert!(safe_relative("/private").is_err());
+    }
+}

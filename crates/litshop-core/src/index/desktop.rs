@@ -1,0 +1,830 @@
+//! Local desktop typed metadata and exact global keyset ordering.
+use super::*;
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopSortField {
+    Title,
+    Creator,
+    Year,
+    ItemType,
+    AttachmentStatus,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum DesktopSortDirection {
+    Ascending,
+    Descending,
+}
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DesktopSort {
+    pub field: DesktopSortField,
+    pub direction: DesktopSortDirection,
+}
+impl Default for DesktopSort {
+    fn default() -> Self {
+        Self {
+            field: DesktopSortField::Title,
+            direction: DesktopSortDirection::Ascending,
+        }
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DesktopCursor {
+    pub generation: String,
+    pub sort: DesktopSort,
+    pub collection: Option<String>,
+    pub scope_revision: Option<u64>,
+    pub missing: bool,
+    pub key: String,
+    pub id: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DesktopItemRow {
+    pub id: String,
+    pub title: String,
+    pub revision: u64,
+    pub creators: Vec<String>,
+    pub date: Option<String>,
+    pub year: Option<i32>,
+    pub publication: Option<String>,
+    pub item_type: Option<String>,
+    pub attachment_count: usize,
+    pub note_count: usize,
+    pub annotation_count: usize,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct DesktopItemPage {
+    pub items: Vec<DesktopItemRow>,
+    pub next: Option<DesktopCursor>,
+}
+#[derive(Debug)]
+pub(super) struct Prepared {
+    row: DesktopItemRow,
+    sha: String,
+    title_key: String,
+    creator_key: Option<String>,
+    year_key: Option<String>,
+    type_key: Option<String>,
+    attachment_key: String,
+}
+impl Prepared {
+    pub(super) fn bytes(&self) -> usize {
+        self.row
+            .title
+            .len()
+            .saturating_add(
+                self.row
+                    .creators
+                    .iter()
+                    .map(|s| s.len() + 24)
+                    .sum::<usize>(),
+            )
+            .saturating_add(self.row.date.as_ref().map_or(0, String::len))
+            .saturating_add(self.row.publication.as_ref().map_or(0, String::len))
+            .saturating_add(self.row.item_type.as_ref().map_or(0, String::len))
+            .saturating_add(self.title_key.len())
+            .saturating_add(self.creator_key.as_ref().map_or(0, String::len))
+            .saturating_add(self.type_key.as_ref().map_or(0, String::len))
+            .saturating_add(512)
+    }
+}
+fn known_year(raw: &str) -> Option<i32> {
+    let b = raw.trim().as_bytes();
+    if !matches!(b.len(), 4 | 7 | 10) || !b[..4].iter().all(u8::is_ascii_digit) {
+        return None;
+    }
+    let year = std::str::from_utf8(&b[..4]).ok()?.parse::<i32>().ok()?;
+    if year == 0 {
+        return None;
+    }
+    if b.len() > 4 {
+        if b[4] != b'-' || !b[5..7].iter().all(u8::is_ascii_digit) {
+            return None;
+        }
+        let month = std::str::from_utf8(&b[5..7]).ok()?.parse::<u32>().ok()?;
+        if !(1..=12).contains(&month) {
+            return None;
+        }
+        if b.len() == 10 {
+            if b[7] != b'-' || !b[8..10].iter().all(u8::is_ascii_digit) {
+                return None;
+            }
+            let day = std::str::from_utf8(&b[8..10]).ok()?.parse::<u32>().ok()?;
+            let max = match month {
+                4 | 6 | 9 | 11 => 30,
+                2 if year % 4 == 0 && (year % 100 != 0 || year % 400 == 0) => 29,
+                2 => 28,
+                _ => 31,
+            };
+            if !(1..=max).contains(&day) {
+                return None;
+            }
+        }
+    }
+    Some(year)
+}
+fn key(s: &str) -> String {
+    s.trim().to_lowercase()
+}
+pub(super) fn prepare(m: &UnitManifest, sha: &str) -> Option<Prepared> {
+    if m.deleted {
+        return None;
+    }
+    let year = m.metadata.date.as_deref().and_then(known_year);
+    Some(Prepared {
+        row: DesktopItemRow {
+            id: m.id.clone(),
+            title: m.title.clone(),
+            revision: m.revision,
+            creators: m.metadata.creators.clone(),
+            date: m.metadata.date.clone(),
+            year,
+            publication: m.metadata.publication.clone(),
+            item_type: m.metadata.item_type.clone(),
+            attachment_count: m.attachments.len(),
+            note_count: m.notes.len(),
+            annotation_count: m.annotations.len(),
+        },
+        sha: sha.into(),
+        title_key: key(&m.title),
+        creator_key: m
+            .metadata
+            .creators
+            .iter()
+            .find(|s| !s.trim().is_empty())
+            .map(|s| key(s)),
+        year_key: year.map(|y| format!("{y:04}")),
+        type_key: m
+            .metadata
+            .item_type
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .map(key),
+        attachment_key: if m.attachments.is_empty() { "0" } else { "1" }.into(),
+    })
+}
+pub(super) fn install(db: &Connection) -> Result<()> {
+    db.execute_batch("
+        DROP TABLE IF EXISTS desktop_items;
+        CREATE TABLE desktop_items(unit_id TEXT PRIMARY KEY,revision INTEGER NOT NULL,manifest_sha256 TEXT NOT NULL,
+          title_key TEXT COLLATE BINARY NOT NULL,creator_missing INTEGER NOT NULL,creator_key TEXT COLLATE BINARY NOT NULL,
+          year_missing INTEGER NOT NULL,year_key TEXT COLLATE BINARY NOT NULL,type_missing INTEGER NOT NULL,type_key TEXT COLLATE BINARY NOT NULL,
+          attachment_key TEXT COLLATE BINARY NOT NULL,row_json TEXT NOT NULL);
+        CREATE INDEX desktop_title_order ON desktop_items(title_key,unit_id);
+        CREATE INDEX desktop_creator_order ON desktop_items(creator_missing,creator_key,unit_id);
+        CREATE INDEX desktop_year_order ON desktop_items(year_missing,year_key,unit_id);
+        CREATE INDEX desktop_type_order ON desktop_items(type_missing,type_key,unit_id);
+        CREATE INDEX desktop_attachment_order ON desktop_items(attachment_key,unit_id);
+    ")?;
+    // Shared transactional public seal observes mutations of exact local
+    // sort data as well. Desktop data never enters public search fields.
+    for (event, old, new) in [
+        ("INSERT", false, true),
+        ("DELETE", true, false),
+        ("UPDATE", true, true),
+    ] {
+        let touch = |side: &str| {
+            format!("INSERT INTO public_metadata_touched SELECT {side}.unit_id WHERE (SELECT tracking FROM public_metadata_state WHERE singleton=1)=1 AND NOT EXISTS(SELECT 1 FROM public_metadata_touched WHERE unit_id={side}.unit_id);")
+        };
+        db.execute_batch(&format!("CREATE TRIGGER desktop_items_{} AFTER {event} ON desktop_items BEGIN UPDATE public_metadata_state SET ready=0,attempted_generation='' WHERE singleton=1 AND (ready!=0 OR attempted_generation!='');{}{} END;",event.to_ascii_lowercase(),if old{touch("OLD")}else{String::new()},if new{touch("NEW")}else{String::new()}))?;
+    }
+    Ok(())
+}
+pub(super) fn schema_ok(db: &Connection) -> Result<bool> {
+    let n:u64=db.query_row("SELECT count(*) FROM sqlite_master WHERE (type='table' AND name='desktop_items') OR (type='index' AND name IN ('desktop_title_order','desktop_creator_order','desktop_year_order','desktop_type_order','desktop_attachment_order')) OR (type='trigger' AND name IN ('desktop_items_insert','desktop_items_update','desktop_items_delete'))",[],|r|r.get(0))?;
+    Ok(n == 9)
+}
+pub(super) fn write(db: &Connection, p: Option<&Prepared>, id: &str) -> Result<()> {
+    let Some(p) = p else {
+        return delete(db, id);
+    };
+    ensure!(p.row.id == id, "desktop row identity differs");
+    cached_execute(db,"INSERT INTO desktop_items(unit_id,revision,manifest_sha256,title_key,creator_missing,creator_key,year_missing,year_key,type_missing,type_key,attachment_key,row_json) VALUES(?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12) ON CONFLICT(unit_id) DO UPDATE SET revision=excluded.revision,manifest_sha256=excluded.manifest_sha256,title_key=excluded.title_key,creator_missing=excluded.creator_missing,creator_key=excluded.creator_key,year_missing=excluded.year_missing,year_key=excluded.year_key,type_missing=excluded.type_missing,type_key=excluded.type_key,attachment_key=excluded.attachment_key,row_json=excluded.row_json WHERE desktop_items.revision!=excluded.revision OR desktop_items.manifest_sha256!=excluded.manifest_sha256 OR desktop_items.row_json!=excluded.row_json OR desktop_items.title_key!=excluded.title_key OR desktop_items.creator_missing!=excluded.creator_missing OR desktop_items.creator_key!=excluded.creator_key OR desktop_items.year_missing!=excluded.year_missing OR desktop_items.year_key!=excluded.year_key OR desktop_items.type_missing!=excluded.type_missing OR desktop_items.type_key!=excluded.type_key OR desktop_items.attachment_key!=excluded.attachment_key",params![id,p.row.revision,p.sha,p.title_key,p.creator_key.is_none(),p.creator_key.as_deref().unwrap_or(""),p.year_key.is_none(),p.year_key.as_deref().unwrap_or(""),p.type_key.is_none(),p.type_key.as_deref().unwrap_or(""),p.attachment_key,serde_json::to_string(&p.row)?])?;
+    Ok(())
+}
+pub(super) fn delete(db: &Connection, id: &str) -> Result<()> {
+    cached_execute(db, "DELETE FROM desktop_items WHERE unit_id=?1", [id])?;
+    Ok(())
+}
+pub(super) fn verify_row(db: &Connection, m: &UnitManifest, sha: &str) -> Result<()> {
+    let p = prepare(m, sha).context("expected active desktop row")?;
+    let actual: (String,u64,String,String,bool,String,bool,String,bool,String,String)=db.query_row("SELECT row_json,revision,manifest_sha256,title_key,creator_missing,creator_key,year_missing,year_key,type_missing,type_key,attachment_key FROM desktop_items WHERE unit_id=?1",[&m.id],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?,r.get(10)?)))?;
+    ensure!(
+        serde_json::from_str::<DesktopItemRow>(&actual.0)? == p.row
+            && actual.1 == m.revision
+            && actual.2 == sha
+            && actual.3 == p.title_key
+            && actual.4 == p.creator_key.is_none()
+            && actual.5 == p.creator_key.unwrap_or_default()
+            && actual.6 == p.year_key.is_none()
+            && actual.7 == p.year_key.unwrap_or_default()
+            && actual.8 == p.type_key.is_none()
+            && actual.9 == p.type_key.unwrap_or_default()
+            && actual.10 == p.attachment_key,
+        "desktop sort row differs from native manifest"
+    );
+    Ok(())
+}
+// Small collections are cheaper to enumerate in their exact membership
+// primary-key order and then sort the bounded rows. Large collections keep
+// the existing global order-index traversal. The capped probe and the page
+// queries run in the same SQLite read snapshot as the verified projection.
+#[cfg(test)]
+thread_local! {
+    static TEST_MEDIUM_COLLECTION: std::cell::Cell<Option<bool>> = const { std::cell::Cell::new(None) };
+}
+fn medium_collection_override() -> Option<bool> {
+    #[cfg(test)]
+    if let Some(mode) = TEST_MEDIUM_COLLECTION.with(|v| v.get()) {
+        return Some(mode);
+    }
+    match std::env::var_os("LIT_DESKTOP_MEDIUM_COLLECTION").as_deref() {
+        Some(v) if v == std::ffi::OsStr::new("1") => Some(true),
+        Some(v) if v == std::ffi::OsStr::new("0") => Some(false),
+        _ => None,
+    }
+}
+/// Return (selective membership route, deferred JSON lookup). Keep legacy
+/// selection for already-small scopes and for small libraries; expand only
+/// for the measured low-density workload. Both probes stop at 65/257
+/// membership rows and never COUNT or scan an entire collection.
+fn collection_route(
+    db: &Connection,
+    membership_key: Option<&str>,
+    limit: usize,
+    unit_count: usize,
+) -> Result<(bool,bool)> {
+    if membership_key.is_none() {
+        return Ok((false,false));
+    }
+    if let Some(medium) = medium_collection_override() {
+        let sparse = sparse_collection_page_mode(db,membership_key,limit,medium)?;
+        return Ok((sparse,sparse&&medium));
+    }
+    adaptive_collection_route(db,membership_key,limit,unit_count)
+}
+fn adaptive_collection_route(
+    db: &Connection,
+    membership_key: Option<&str>,
+    limit: usize,
+    unit_count: usize,
+) -> Result<(bool,bool)> {
+    if sparse_collection_page_mode(db,membership_key,limit,false)? {
+        return Ok((true,false));
+    }
+    // Generation's count is already read in the same sealed snapshot.
+    // A threshold of 4096 against a maximum 256-member probe limits
+    // automatic expansion to at most 1/16 of total native units, with
+    // 64..256 rows/page. This is a performance hint only; query predicates
+    // and cursor validation remain the same on either route.
+    if membership_key.is_some() && unit_count >= 4096 && (64..=256).contains(&limit)
+        && sparse_collection_page_mode(db,membership_key,limit,true)? {
+        return Ok((true,true));
+    }
+    Ok((false,false))
+}
+fn sparse_collection_page_mode(
+    db: &Connection, membership_key: Option<&str>, limit: usize, medium: bool,
+) -> Result<bool> {
+    let Some(key)=membership_key else { return Ok(false); };
+    // Optional bounded medium collection selection; no full COUNT scan.
+    let cap = if medium { limit.saturating_mul(4).clamp(8,256) } else { limit.clamp(8,64) };
+    Ok(db.query_row(
+        "SELECT NOT EXISTS(SELECT 1 FROM public_metadata_membership WHERE raw_key=?1 LIMIT 1 OFFSET ?2)",
+        params![key, cap as u64],
+        |r| r.get(0),
+    )?)
+}
+
+fn page_group_query(
+    missing: &str,
+    key: &str,
+    idx: &str,
+    order: &str,
+    cmp: &str,
+    group: usize,
+    after: Option<&DesktopCursor>,
+    membership_key: Option<&str>,
+    sparse: bool,
+    deferred: bool,
+    remaining: usize,
+) -> (String, Vec<SqlValue>) {
+    let projection = format!("SELECT d.row_json,d.{key},d.unit_id,d.revision");
+    let mut args = Vec::new();
+    let mut sql = if let Some(c) = membership_key.filter(|_| sparse) {
+        // PK(raw_key,unit_id) proves uniqueness. CROSS JOIN fixes the
+        // selective membership->desktop PK lookup loop order.
+        args.push(SqlValue::Text(c.into()));
+        // Limit the exact membership-sorted keyset BEFORE fetching typed JSON.
+        // Both loops live inside one sealed SQLite read snapshot. The outer
+        // ORDER BY repeats the same key/id comparison, never input scan order.
+        if deferred {
+            format!("WITH selected AS MATERIALIZED (SELECT d.unit_id FROM public_metadata_membership cm CROSS JOIN desktop_items d ON d.unit_id=cm.unit_id WHERE cm.raw_key=? AND {missing}=?")
+        } else {
+            format!("{projection} FROM public_metadata_membership cm CROSS JOIN desktop_items d ON d.unit_id=cm.unit_id WHERE cm.raw_key=? AND {missing}=?")
+        }
+    } else {
+        format!("{projection} FROM desktop_items d INDEXED BY {idx} WHERE {missing}=?")
+    };
+    args.push(SqlValue::Integer(group as i64));
+    if let Some(c) = after.filter(|c| c.missing == (group == 1)) {
+        sql.push_str(&format!(" AND (d.{key},d.unit_id){cmp}(?,?)"));
+        args.extend([SqlValue::Text(c.key.clone()), SqlValue::Text(c.id.clone())]);
+    }
+    if let Some(c) = membership_key.filter(|_| !sparse) {
+        sql.push_str(" AND EXISTS(SELECT 1 FROM public_metadata_membership cm WHERE cm.unit_id=d.unit_id AND cm.raw_key=?)");
+        args.push(SqlValue::Text(c.into()));
+    }
+    sql.push_str(&format!(" ORDER BY d.{key} {order},d.unit_id {order} LIMIT ?"));
+    if sparse && deferred && membership_key.is_some() {
+        sql.push_str(&format!(") {projection} FROM selected s CROSS JOIN desktop_items d ON d.unit_id=s.unit_id ORDER BY d.{key} {order},d.unit_id {order}"));
+    }
+    args.push(SqlValue::Integer(remaining as i64));
+    (sql, args)
+}
+
+fn page(
+    db: &Connection,
+    root: &Path,
+    sort: DesktopSort,
+    collection: Option<&str>,
+    after: Option<&DesktopCursor>,
+    limit: usize,
+) -> Result<DesktopItemPage> {
+    ensure!((1..=1000).contains(&limit), "desktop page limit 1..1000");
+    ensure!(
+        collection
+            .is_none_or(|s| !s.is_empty() && s.len() <= 1024 && !s.chars().any(char::is_control)),
+        "invalid desktop collection scope"
+    );
+    with_search_snapshot(db, |db| {
+        let g = generation(db)?;
+        ensure!(
+            !g.dirty && public_metadata::ready(db)?,
+            "desktop projection unavailable"
+        );
+        let mark = read_marker(root)?;
+        ensure!(
+            mark.format == 1
+                && mark.generation == g.generation
+                && mark.units_identity == stat_identity(&root.join("units"), true)?,
+            "desktop projection marker differs"
+        );
+        let (scope_revision, membership_key) = if let Some(id) = collection {
+            validate_id(id)?;
+            let org = LibraryReader::open(root)?.organization()?;
+            ensure!(
+                org.collections.iter().any(|c| c.id == id && !c.deleted),
+                "desktop collection unavailable"
+            );
+            (Some(org.revision), Some(collection_membership_key(id)?))
+        } else {
+            (None, None)
+        };
+        if let Some(c) = after {
+            validate_id(&c.id)?;
+            ensure!(
+                c.generation == g.generation
+                    && c.sort == sort
+                    && c.collection.as_deref() == collection
+                    && c.scope_revision == scope_revision,
+                "desktop cursor stale; reload table"
+            );
+            ensure!(
+                c.key.len() <= MAX_JSON_BYTES as usize,
+                "desktop cursor key oversized"
+            );
+        }
+        let (missing, key, idx) = match sort.field {
+            DesktopSortField::Title => ("0", "title_key", "desktop_title_order"),
+            DesktopSortField::Creator => {
+                ("creator_missing", "creator_key", "desktop_creator_order")
+            }
+            DesktopSortField::Year => ("year_missing", "year_key", "desktop_year_order"),
+            DesktopSortField::ItemType => ("type_missing", "type_key", "desktop_type_order"),
+            DesktopSortField::AttachmentStatus => {
+                ("0", "attachment_key", "desktop_attachment_order")
+            }
+        };
+        let (order, cmp) = match sort.direction {
+            DesktopSortDirection::Ascending => ("ASC", ">"),
+            DesktopSortDirection::Descending => ("DESC", "<"),
+        };
+        if let Some(c) = after {
+            let sql=format!("SELECT {missing},{key} FROM desktop_items WHERE unit_id=?1 AND (?2 IS NULL OR EXISTS(SELECT 1 FROM public_metadata_membership cm WHERE cm.unit_id=desktop_items.unit_id AND cm.raw_key=?2))");
+            let actual: Option<(bool, String)> = db
+                .query_row(&sql, params![c.id, membership_key.as_deref()], |r| {
+                    Ok((r.get(0)?, r.get(1)?))
+                })
+                .optional()?;
+            ensure!(
+                actual == Some((c.missing, c.key.clone())),
+                "desktop cursor position differs"
+            );
+        }
+        let (sparse,deferred) = collection_route(db, membership_key.as_deref(), limit, g.unit_count)?;
+        let mut rows = Vec::<(DesktopItemRow, bool, String)>::new();
+        let mut decoded_bytes = 0usize;
+        let start = after.is_some_and(|c| c.missing) as usize;
+        for group in start..=1 {
+            if missing == "0" && group == 1 {
+                break;
+            }
+            let (sql, args) = page_group_query(
+                missing, key, idx, order, cmp, group, after,
+                membership_key.as_deref(), sparse, deferred, limit + 1 - rows.len(),
+            );
+            let mut q = db.prepare_cached(&sql)?;
+            let mut result = q.query(params_from_iter(args))?;
+            while let Some(r) = result.next()? {
+                let raw = r.get_ref(0)?.as_str()?;
+                decoded_bytes = decoded_bytes
+                    .checked_add(raw.len())
+                    .context("desktop page byte count overflow")?;
+                ensure!(
+                    decoded_bytes <= 64 * 1024 * 1024,
+                    "desktop page byte budget exceeded; request smaller page"
+                );
+                let row: DesktopItemRow = serde_json::from_str(raw)?;
+                ensure!(
+                    row.id == r.get::<_, String>(2)? && row.revision == r.get::<_, u64>(3)?,
+                    "desktop row identity differs"
+                );
+                rows.push((row, group == 1, r.get(1)?));
+            }
+            if rows.len() > limit {
+                break;
+            }
+        }
+        let has_more = rows.len() > limit;
+        rows.truncate(limit);
+        let next = if has_more {
+            rows.last().map(|(r, m, k)| DesktopCursor {
+                generation: g.generation.clone(),
+                sort,
+                collection: collection.map(str::to_string),
+                scope_revision,
+                missing: *m,
+                key: k.clone(),
+                id: r.id.clone(),
+            })
+        } else {
+            None
+        };
+        if let Some(rev) = scope_revision {
+            ensure!(
+                LibraryReader::open(root)?.organization()?.revision == rev,
+                "desktop collection scope changed during page"
+            );
+        }
+        Ok(DesktopItemPage {
+            items: rows.into_iter().map(|(r, _, _)| r).collect(),
+            next,
+        })
+    })
+}
+impl LibraryReader {
+    /// Local desktop-only typed global order. No raw-field MCP integration.
+    pub fn desktop_page(
+        &self,
+        sort: DesktopSort,
+        collection: Option<&str>,
+        after: Option<&DesktopCursor>,
+        limit: usize,
+    ) -> Result<DesktopItemPage> {
+        let db = read_only_db(&self.root)?;
+        page(&db, &self.root, sort, collection, after, limit)
+    }
+}
+impl Library {
+    pub fn desktop_page(
+        &self,
+        sort: DesktopSort,
+        collection: Option<&str>,
+        after: Option<&DesktopCursor>,
+        limit: usize,
+    ) -> Result<DesktopItemPage> {
+        page(&self.db, &self.root, sort, collection, after, limit)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    // Deterministic SQLite work diagnostic, not an end-to-end timing. The
+    // native authority/recovery oracle below exercises the actual page API.
+
+    #[test]
+    fn sparse_collection_page_uses_bounded_membership_primary_key_route() -> Result<()> {
+        use rusqlite::StatementStatus;
+        let db = open_db(Path::new(":memory:"))?;
+        let tx = db.unchecked_transaction()?;
+        for n in 0..8192 {
+            let id = format!("00000000-0000-4000-8000-{n:012x}");
+            let title_key = format!("title {n:06}");
+            let creator_key = (n % 17).to_string();
+            let year_key = (1900 + n % 100).to_string();
+            let type_key = (n % 5).to_string();
+            tx.execute(
+                "INSERT INTO desktop_items(unit_id,revision,manifest_sha256,title_key,creator_missing,creator_key,year_missing,year_key,type_missing,type_key,attachment_key,row_json)
+                 VALUES(?1,1,'sha',?2,?3,?4,?5,?6,?7,?8,?9,'{}')",
+                params![id,title_key,n%8==0,creator_key,n%5==0,year_key,n%3==0,type_key,(n%2).to_string()],
+            )?;
+            tx.execute("INSERT INTO public_metadata_membership VALUES('dense',?1)", [&id])?;
+            if n % 160 == 2 {
+                tx.execute("INSERT INTO public_metadata_membership VALUES('sparse',?1)", [&id])?;
+            }
+            if n % 40 == 3 {
+                tx.execute("INSERT INTO public_metadata_membership VALUES('medium',?1)", [&id])?;
+            }
+        }
+        tx.commit()?;
+        assert!(sparse_collection_page_mode(&db, Some("sparse"), 101,false)?);
+        assert!(sparse_collection_page_mode(&db, Some("empty"), 101,false)?);
+        assert!(!sparse_collection_page_mode(&db, Some("dense"), 101,false)?);
+        assert!(!sparse_collection_page_mode(&db, None, 101,false)?);
+        assert!(!sparse_collection_page_mode(&db,Some("medium"),100,false)?);
+        assert!(sparse_collection_page_mode(&db,Some("medium"),100,true)?);
+        assert!(!sparse_collection_page_mode(&db,Some("dense"),100,true)?);
+        assert_eq!(adaptive_collection_route(&db,Some("medium"),64,8192)?,(true,true));
+        assert_eq!(adaptive_collection_route(&db,Some("medium"),64,4095)?,(false,false));
+        assert_eq!(adaptive_collection_route(&db,Some("medium"),32,8192)?,(false,false));
+        assert_eq!(adaptive_collection_route(&db,Some("dense"),64,8192)?,(false,false));
+        assert_eq!(adaptive_collection_route(&db,Some("sparse"),64,8192)?,(true,false));
+        assert_eq!(adaptive_collection_route(&db,Some("empty"),64,8192)?,(true,false));
+        assert_eq!(adaptive_collection_route(&db,None,64,8192)?,(false,false));
+        for (field,key,idx) in [("0","title_key","desktop_title_order"),("creator_missing","creator_key","desktop_creator_order"),("year_missing","year_key","desktop_year_order"),("type_missing","type_key","desktop_type_order"),("0","attachment_key","desktop_attachment_order")]{
+            for (order,cmp) in [("ASC",">"),("DESC","<")]{
+                for group in 0..=1{
+                    if field=="0"&&group==1{continue}
+                    let read=|sparse|->Result<_>{
+                        let (sql,args)=page_group_query(field,key,idx,order,cmp,group,None,Some("medium"),sparse,true,101);
+                        let mut stmt=db.prepare(&sql)?;
+                        let rows=stmt.query_map(params_from_iter(args),|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,u64>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
+                        Ok((rows,stmt.get_status(StatementStatus::VmStep)))
+                    };
+                    let (global,g)=read(false)?;let (selective,l)=read(true)?;assert_eq!(global,selective);
+                    if key=="title_key"&&order=="ASC"{eprintln!("desktop_medium_sql_probe rows=8192 global_steps={g} membership_steps={l}");assert!(g>l);}
+                }
+            }
+        }
+        let read = |missing, key, idx, order, cmp, group, after: Option<&DesktopCursor>, sparse, remaining| -> Result<_> {
+            let (sql, args) = page_group_query(missing,key,idx,order,cmp,group,after,Some("sparse"),sparse,true,remaining);
+            let mut stmt = db.prepare(&sql)?;
+            let rows = stmt.query_map(params_from_iter(args), |r| Ok((
+                r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,u64>(3)?
+            )))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            Ok((rows, stmt.get_status(StatementStatus::VmStep)))
+        };
+        for (missing,key,idx) in [
+            ("0","title_key","desktop_title_order"),
+            ("creator_missing","creator_key","desktop_creator_order"),
+            ("year_missing","year_key","desktop_year_order"),
+            ("type_missing","type_key","desktop_type_order"),
+            ("0","attachment_key","desktop_attachment_order"),
+        ] {
+            for (order,cmp) in [("ASC",">"),("DESC","<")] {
+                for group in 0..=1 {
+                    if missing=="0" && group==1 { continue; }
+                    let (old,old_steps)=read(missing,key,idx,order,cmp,group,None,false,101)?;
+                    let (new,new_steps)=read(missing,key,idx,order,cmp,group,None,true,101)?;
+                    assert_eq!(old,new);
+                    if key=="title_key" && order=="ASC" {
+                        eprintln!("desktop_sparse_sql_probe items=8192 old_steps={old_steps} membership_steps={new_steps}");
+                        assert!(old_steps > new_steps * 10);
+                    }
+                    if let Some(row)=old.first() {
+                        let cursor=DesktopCursor{
+                            generation:String::new(),sort:DesktopSort::default(),collection:None,
+                            scope_revision:None,missing:group==1,key:row.1.clone(),id:row.2.clone(),
+                        };
+                        assert_eq!(
+                            read(missing,key,idx,order,cmp,group,Some(&cursor),false,7)?.0,
+                            read(missing,key,idx,order,cmp,group,Some(&cursor),true,7)?.0,
+                        );
+                    }
+                }
+            }
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn exact_global_desktop_order_cursor_scope_and_only_units_recovery() -> Result<()> {
+        let td = tempfile::tempdir()?;
+        let mut lib = Library::open(td.path().join("origin"))?;
+        let scope_id = lib.create_collection(lib.organization()?.revision, "scope", None)?;
+        let scope_key = collection_membership_key(&scope_id)?;
+        let samples = [
+            (
+                "中文",
+                vec!["", "张三", "A"],
+                Some("2020-02-29"),
+                Some("article"),
+                true,
+            ),
+            ("é", vec!["É", "a"], Some("2021-02-29"), None, true),
+            ("A", vec!["z", "A"], Some("1998"), Some("book"), true),
+            ("B", vec!["Z", "b"], Some("1998-12"), Some("book"), false),
+            ("C", vec![], None, Some("article"), true),
+            ("D", vec!["Ä"], Some("2022-13"), Some(""), true),
+            ("E", vec!["ä"], Some("2022-01-01"), Some("Book"), true),
+        ];
+        let mut ids = vec![];
+        for (title, creators, date, kind, scope) in samples {
+            let id = lib.create_with_metadata(
+                title,
+                Metadata {
+                    creators: creators.into_iter().map(str::to_string).collect(),
+                    date: date.map(str::to_string),
+                    item_type: kind.map(str::to_string),
+                    collections: if scope {
+                        vec![scope_key.clone()]
+                    } else {
+                        vec!["other".into()]
+                    },
+                    ..Default::default()
+                },
+            )?;
+            ids.push(id);
+        }
+        let attachment = td.path().join("attachment.txt");
+        fs::write(&attachment, "native text")?;
+        lib.add_attachment(&ids[0], &attachment)?;
+        let checked = |lib: &Library,
+                       sort: DesktopSort,
+                       collection: Option<&str>|
+         -> Result<Vec<DesktopItemRow>> {
+            let mut expected = lib
+                .list()?
+                .iter()
+                .map(|x| lib.load(&x.id))
+                .collect::<Result<Vec<_>>>()?;
+            if let Some(c) = collection {
+                expected.retain(|m| {
+                    m.metadata
+                        .collections
+                        .iter()
+                        .any(|x| x == &collection_membership_key(c).unwrap())
+                });
+            }
+            let to_key = |m: &UnitManifest| -> Option<String> {
+                match sort.field {
+                    DesktopSortField::Title => Some(m.title.trim().to_lowercase()),
+                    DesktopSortField::Creator => m
+                        .metadata
+                        .creators
+                        .iter()
+                        .find(|x| !x.trim().is_empty())
+                        .map(|x| x.trim().to_lowercase()),
+                    DesktopSortField::Year => match m.metadata.date.as_deref() {
+                        Some("2020-02-29") => Some("2020".into()),
+                        Some("1998" | "1998-12") => Some("1998".into()),
+                        Some("2022-01-01") => Some("2022".into()),
+                        _ => None,
+                    },
+                    DesktopSortField::ItemType => m
+                        .metadata
+                        .item_type
+                        .as_deref()
+                        .filter(|s| !s.trim().is_empty())
+                        .map(|s| s.trim().to_lowercase()),
+                    DesktopSortField::AttachmentStatus => {
+                        Some(if m.attachments.is_empty() { "0" } else { "1" }.into())
+                    }
+                }
+            };
+            expected.sort_by(|a, b| {
+                let (ka, kb) = (to_key(a), to_key(b));
+                ka.is_none().cmp(&kb.is_none()).then_with(|| {
+                    let order = ka.cmp(&kb).then(a.id.cmp(&b.id));
+                    if sort.direction == DesktopSortDirection::Ascending {
+                        order
+                    } else {
+                        order.reverse()
+                    }
+                })
+            });
+            let mut got = vec![];
+            let mut cursor = None;
+            loop {
+                let p = lib.desktop_page(sort, collection, cursor.as_ref(), 2)?;
+                got.extend(p.items);
+                let Some(c) = p.next else {
+                    break;
+                };
+                cursor = Some(c);
+            }
+            assert_eq!(
+                got.iter().map(|r| r.id.clone()).collect::<Vec<_>>(),
+                expected.iter().map(|m| m.id.clone()).collect::<Vec<_>>()
+            );
+            for (r, m) in got.iter().zip(expected) {
+                assert_eq!(
+                    (
+                        r.title.clone(),
+                        r.creators.clone(),
+                        r.date.clone(),
+                        r.attachment_count
+                    ),
+                    (
+                        m.title,
+                        m.metadata.creators,
+                        m.metadata.date,
+                        m.attachments.len()
+                    )
+                );
+            }
+            Ok(got)
+        };
+        for field in [
+            DesktopSortField::Title,
+            DesktopSortField::Creator,
+            DesktopSortField::Year,
+            DesktopSortField::ItemType,
+            DesktopSortField::AttachmentStatus,
+        ] {
+            for direction in [
+                DesktopSortDirection::Ascending,
+                DesktopSortDirection::Descending,
+            ] {
+                for scope in [None, Some(scope_id.as_str())] {
+                    checked(&lib, DesktopSort { field, direction }, scope)?;
+                }
+            }
+        }
+        let first = lib.desktop_page(
+            DesktopSort {
+                field: DesktopSortField::Creator,
+                direction: DesktopSortDirection::Ascending,
+            },
+            Some(scope_id.as_str()),
+            None,
+            2,
+        )?;
+        let cursor = first.next.unwrap();
+        lib.set_metadata(
+            &ids[3],
+            Metadata {
+                creators: vec!["new".into()],
+                collections: vec![scope_key.clone()],
+                ..Default::default()
+            },
+        )?;
+        assert!(lib
+            .desktop_page(cursor.sort, Some(scope_id.as_str()), Some(&cursor), 2)
+            .is_err());
+        let before_rename = lib
+            .desktop_page(cursor.sort, Some(&scope_id), None, 2)?
+            .next
+            .unwrap();
+        lib.rename_collection(lib.organization()?.revision, &scope_id, "renamed scope")?;
+        assert!(lib
+            .desktop_page(cursor.sort, Some(&scope_id), Some(&before_rename), 2)
+            .is_err());
+        checked(&lib, cursor.sort, Some(&scope_id))?;
+        assert!(lib
+            .desktop_page(cursor.sort, Some(&Uuid::new_v4().to_string()), None, 2)
+            .is_err());
+        lib.delete_collection(lib.organization()?.revision, &scope_id)?;
+        assert!(lib
+            .desktop_page(cursor.sort, Some(&scope_id), None, 2)
+            .is_err());
+        lib.restore_collection(lib.organization()?.revision, &scope_id)?;
+        lib.delete(&ids[2])?;
+        checked(&lib, cursor.sort, Some(scope_id.as_str()))?;
+        lib.verify_index()?;
+        lib.db.execute(
+            "UPDATE desktop_items SET creator_key='forged' WHERE unit_id=?1",
+            [&ids[0]],
+        )?;
+        assert!(lib.desktop_page(cursor.sort, None, None, 2).is_err());
+        assert!(lib.verify_index().is_err());
+        lib.refresh_projection(true)?;
+        lib.verify_index()?;
+        let fresh = td.path().join("recovered");
+        fs::create_dir_all(fresh.join("units"))?;
+        for id in lib.list_unit_ids()? {
+            let archive = td.path().join(format!("{id}.lit"));
+            lib.export_lit(&id, &archive)?;
+            // Import into separate native source first, then discard its
+            // disposable SQLite to prove unit-only reconstruction.
+            let mut imported = Library::open(&fresh)?;
+            imported.import_lit(&archive)?;
+        }
+        fs::remove_file(fresh.join("library.sqlite"))?;
+        for name in [
+            "library.sqlite-wal",
+            "library.sqlite-shm",
+            "index-projection.json",
+        ] {
+            let _ = fs::remove_file(fresh.join(name));
+        }
+        let recovered = Library::open(&fresh)?;
+        let original = checked(&lib, cursor.sort, None)?;
+        assert_eq!(checked(&recovered, cursor.sort, None)?, original);
+        recovered.verify_index()?;
+        Ok(())
+    }
+}

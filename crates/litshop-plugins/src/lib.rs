@@ -1,0 +1,172 @@
+//! Versioned, in-process first-party service contracts. An external agent is a
+//! separate, explicitly trusted process; it is NOT an OS-level sandbox.
+pub mod acp;
+pub mod acp_sessions;
+pub mod agent_profiles;
+#[cfg(target_os = "linux")]
+pub mod managed_workspace;
+// A Windows prerequisite, intentionally separate from the enabled Linux API.
+#[cfg(windows)]
+pub mod managed_workspace_windows;
+pub mod citation;
+
+use serde::{Deserialize, Serialize};
+
+pub const API_VERSION: u32 = 1;
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum Capability {
+    CitationExport,
+    CitationReference,
+    LiteratureDraft,
+    LanguageDraft,
+}
+
+/// Built-in, statically registered services. Unknown external manifests are not
+/// automatically installed, loaded or granted capabilities.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct PluginManifest {
+    pub id: String,
+    pub name: String,
+    pub version: String,
+    pub api_version: u32,
+    pub capabilities: Vec<Capability>,
+    /// An ACP service may send actual excerpts to a user-selected agent.
+    pub requires_external_agent: bool,
+}
+
+pub fn builtin_manifests() -> Vec<PluginManifest> {
+    [
+        (
+            "citation",
+            "Citation export and references",
+            vec![Capability::CitationExport, Capability::CitationReference],
+            false,
+        ),
+        (
+            "literature-ai",
+            "Literature summary drafts",
+            vec![Capability::LiteratureDraft],
+            true,
+        ),
+        (
+            "language",
+            "Language / translation drafts",
+            vec![Capability::LanguageDraft],
+            true,
+        ),
+    ]
+    .into_iter()
+    .map(
+        |(id, name, capabilities, requires_external_agent)| PluginManifest {
+            id: id.into(),
+            name: name.into(),
+            version: env!("CARGO_PKG_VERSION").into(),
+            api_version: API_VERSION,
+            capabilities,
+            requires_external_agent,
+        },
+    )
+    .collect()
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ServiceRequest {
+    pub api_version: u32,
+    pub request_id: String,
+    pub service: String,
+    pub method: String,
+    pub arguments: serde_json::Value,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceResponse {
+    pub api_version: u32,
+    pub request_id: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub result: Option<serde_json::Value>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<ServiceError>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ServiceError {
+    pub code: String,
+    pub message: String,
+}
+
+/// Explicitly registered pure citation methods. ACP invocation is intentionally
+/// not exposed through arbitrary JSON request arguments (which could otherwise
+/// spawn programs without an interactive trust decision).
+pub fn dispatch(request: ServiceRequest) -> ServiceResponse {
+    use citation::{CitationRecord, CitationStyle};
+    use serde_json::{from_value, json};
+    let request_id = request.request_id.clone();
+    let res: anyhow::Result<serde_json::Value> = (|| {
+        anyhow::ensure!(
+            request.api_version == API_VERSION,
+            "unsupported service API version"
+        );
+        anyhow::ensure!(
+            !request_id.is_empty() && request_id.len() <= 128,
+            "invalid request id"
+        );
+        anyhow::ensure!(
+            request.service == "citation",
+            "unknown or restricted service"
+        );
+        match request.method.as_str() {
+            "export_csl_json" | "export_ris" | "export_bibtex" => {
+                #[derive(Deserialize)]
+                struct Args {
+                    items: Vec<CitationRecord>,
+                }
+                let a: Args = from_value(request.arguments)?;
+                anyhow::ensure!(
+                    a.items.len() <= 10_000,
+                    "too many items for one export request"
+                );
+                let content = match request.method.as_str() {
+                    "export_csl_json" => citation::to_csl_json(&a.items)?,
+                    "export_ris" => citation::to_ris(&a.items)?,
+                    _ => citation::to_bibtex(&a.items)?,
+                };
+                Ok(json!({"content":content}))
+            }
+            "format_reference" => {
+                #[derive(Deserialize)]
+                struct Args {
+                    item: CitationRecord,
+                    style: CitationStyle,
+                }
+                let a: Args = from_value(request.arguments)?;
+                Ok(json!({"reference": citation::format_reference(&a.item, a.style)?}))
+            }
+            _ => anyhow::bail!("unknown citation method"),
+        }
+    })();
+    match res {
+        Ok(result) => ServiceResponse {
+            api_version: API_VERSION,
+            request_id,
+            result: Some(result),
+            error: None,
+        },
+        Err(error) => ServiceResponse {
+            api_version: API_VERSION,
+            request_id,
+            result: None,
+            error: Some(ServiceError {
+                code: "service_error".into(),
+                message: error.to_string(),
+            }),
+        },
+    }
+}
+
+pub mod research_xml;
+
+// Owner-reviewed research artifact receipts (no code execution).
+pub mod research_verification;

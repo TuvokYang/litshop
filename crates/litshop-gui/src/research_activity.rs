@@ -1,0 +1,74 @@
+//! Bounded local display projection. Never an authority or dispatch path.
+use litshop_plugins::acp::NativeResearchPhase;
+use serde_json::Value;
+const MAX_CARDS:usize=256;
+const MAX_TOTAL:usize=1024*1024;
+const MAX_VALUE:usize=32*1024;
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Origin {Native,Xml}
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum Phase {Pending,Running,ReviewResult,Returned,Denied,Uncertain}
+impl Phase {
+    pub fn key(self)->&'static str {match self{
+        Self::Pending=>"research.card.pending",Self::Running=>"research.card.running",
+        Self::ReviewResult=>"research.card.review-result",Self::Returned=>"research.card.returned",
+        Self::Denied=>"research.card.denied",Self::Uncertain=>"research.card.uncertain",
+    }}
+}
+#[derive(Debug)]
+pub struct Card {
+    pub anchor:usize,pub origin:Origin,pub id:String,pub name:String,pub phase:Phase,
+    pub arguments:Option<Value>,pub result:Option<Value>,pub limited:bool,pub expanded:bool,
+}
+#[derive(Default)]
+pub struct ActivityStore {pub cards:Vec<Card>,bytes:usize}
+impl ActivityStore {
+    fn retain(&mut self,value:&Value)->Option<Value>{
+        let size=serde_json::to_vec(value).ok()?.len();
+        if size>MAX_VALUE||self.bytes.saturating_add(size)>MAX_TOTAL{return None;}
+        self.bytes+=size;Some(value.clone())
+    }
+    pub fn native(&mut self,anchor:usize,id:String,name:String,phase:NativeResearchPhase){
+        let phase=match phase{NativeResearchPhase::Running=>Phase::Running,NativeResearchPhase::Returned=>Phase::Returned,NativeResearchPhase::DeniedOrUncertain=>Phase::Uncertain};
+        if let Some(c)=self.cards.iter_mut().find(|c|c.origin==Origin::Native&&c.id==id){
+            if c.phase==Phase::Running {c.phase=phase;} return;
+        }
+        if self.cards.len()<MAX_CARDS {
+            self.cards.push(Card{anchor,origin:Origin::Native,id,name,phase,arguments:None,result:None,limited:false,expanded:false});
+        }
+    }
+    pub fn xml(&mut self,anchor:usize,id:String,name:String,args:&Value)->Option<usize>{
+        if self.cards.len()>=MAX_CARDS{return None;}
+        let arguments=self.retain(args);let limited=arguments.is_none();
+        // If the exact args don't fit, keep the original message visible.
+        if limited {return None;}
+        let index=self.cards.len();
+        self.cards.push(Card{anchor,origin:Origin::Xml,id,name,phase:Phase::Pending,arguments,result:None,limited,expanded:false});
+        Some(index)
+    }
+    pub fn change(&mut self,index:Option<usize>,phase:Phase){if let Some(c)=index.and_then(|i|self.cards.get_mut(i)){c.phase=phase;}}
+    pub fn result(&mut self,index:Option<usize>,value:&Value){
+        if let Some(i)=index.filter(|i|*i<self.cards.len()){
+            let result=self.retain(value);let c=&mut self.cards[i];c.limited|=result.is_none();c.result=result;c.phase=Phase::ReviewResult;
+        }
+    }
+    pub fn finish_native(&mut self){for card in &mut self.cards{if card.origin==Origin::Native&&card.phase==Phase::Running{card.phase=Phase::Uncertain;}}}
+    pub fn hides(&self,index:usize)->bool{self.cards.iter().any(|c|c.origin==Origin::Xml&&c.anchor==index)}
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use serde_json::json;
+    #[test] fn native_is_status_only_and_missing_finish_is_uncertain(){
+        let mut s=ActivityStore::default();s.native(0,"id".into(),"search_library".into(),NativeResearchPhase::Running);
+        s.finish_native();assert_eq!(s.cards[0].phase,Phase::Uncertain);assert!(s.cards[0].arguments.is_none()&&s.cards[0].result.is_none());
+        assert!(!s.hides(0));
+    }
+    #[test] fn xml_exact_values_and_budget(){
+        let mut s=ActivityStore::default();let args=json!({"query":"a\u{202e}b","n":3});
+        let i=s.xml(2,"a".into(),"search_library".into(),&args);assert!(s.hides(2));assert_eq!(s.cards[0].arguments.as_ref(),Some(&args));
+        s.result(i,&json!({"content":"x".repeat(MAX_VALUE)}));assert!(s.cards[0].limited);assert!(s.cards[0].result.is_none());assert_eq!(s.cards[0].phase,Phase::ReviewResult);
+        assert!(s.xml(3,"b".into(),"search_library".into(),&json!("x".repeat(MAX_VALUE))).is_none());assert!(!s.hides(3));
+    }
+    #[test] fn native_cap_is_fixed(){let mut s=ActivityStore::default();for i in 0..300{s.native(0,i.to_string(),"get_item".into(),NativeResearchPhase::Running);}assert_eq!(s.cards.len(),256);}
+}

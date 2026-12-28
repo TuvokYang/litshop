@@ -1,0 +1,10 @@
+{
+  "version": "1.32.3",
+  "repository": {
+    "url": "git+https://github.com/modelcontextprotocol/typescript-sdk.git",
+    "type": "git"
+  },
+  "dist.integrity": "sha512-S6tReHTa9RR8WYYnofFPnLG4nqKWAQV6Oso4565HRMaPf0UwwMnfjM1SM+7wwVWhnleXTxuf0C1C6CAqUjE90w==",
+  "dist.shasum": "73120132ea2ebc6af8bc8520512a2ec7864fc1ef",
+  "dist.tarball": "https://registry.npmjs.org/@modelcontextprotocol/sdk/-/sdk-1.32.3.tgz"
+}

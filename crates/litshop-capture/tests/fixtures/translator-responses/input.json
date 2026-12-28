@@ -1,0 +1,37 @@
+{
+  "kind": "web",
+  "url": "https://example.invalid/article/42",
+  "document": {
+    "title": "Fixture article",
+    "selectors": {
+      "meta[name=\"citation_title\"]": [
+        {"text": "", "attributes": {"content": "Fixture article"}}
+      ]
+    }
+  },
+  "responses": {
+    "https://example.invalid/api?id=42": {
+      "status": 200,
+      "content_type": "application/json",
+      "body": "{\"title\":\"Independent snapshot evidence\",\"DOI\":\"HTTPS://doi.org/10.1234/SNAPSHOT\",\"journal\":\"Test Journal\",\"author\":\"Doe, Jane\"}"
+    },
+    "https://example.invalid/detail/42": {
+      "status": 200,
+      "content_type": "text/html",
+      "body": "<!doctype html><html><body>Original synthetic snapshot</body></html>",
+      "document": {
+        "title": "Detail fixture",
+        "selectors": {
+          "a.pdf": [
+            {"text": "PDF", "attributes": {"href": "/paper.pdf"}, "href": "https://example.invalid/paper.pdf"}
+          ]
+        }
+      }
+    },
+    "https://example.invalid/note/42": {
+      "status": 200,
+      "content_type": "text/plain",
+      "body": "Caller-supplied offline response note."
+    }
+  }
+}

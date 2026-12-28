@@ -1,0 +1,20 @@
+[package]
+license-file.workspace = true
+name = "litshop-research"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+anyhow = "1"
+litshop-core = { path = "../litshop-core" }
+litshop-pdf = { path = "../litshop-pdf" }
+litshop-publication = { path = "../litshop-publication" }
+serde = { version = "1", features = ["derive"] }
+tempfile = "3"
+serde_json = "1"
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+
+[dev-dependencies]
+litshop-plugins = { path = "../litshop-plugins" }

@@ -1,0 +1,20 @@
+[package]
+license-file.workspace = true
+name = "litshop-plugin-host"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+zip = { version = "2.6", default-features = false, features = ["deflate"] }
+tempfile = "3"
+url = "2"
+litshop-core = { path = "../litshop-core" }
+litshop-plugins = { path = "../litshop-plugins" }
+litshop-citations = { path = "../litshop-citations" }
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Security", "Win32_Security_Authorization", "Win32_Security_Isolation", "Win32_Storage_FileSystem", "Win32_System_Threading", "Win32_System_JobObjects", "Win32_System_Pipes"] }

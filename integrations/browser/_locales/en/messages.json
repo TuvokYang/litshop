@@ -1,0 +1,191 @@
+{
+  "extensionName": {
+    "message": "litshop Connector"
+  },
+  "extensionDescription": {
+    "message": "Save literature, accessible PDF full text and offline evidence into your local library."
+  },
+  "actionTitle": {
+    "message": "Save to litshop"
+  },
+  "commandDescription": {
+    "message": "Open litshop Connector"
+  },
+  "popupTitle": {
+    "message": "litshop"
+  },
+  "subtitle": {
+    "message": "Save literature to your local library. No cloud account."
+  },
+  "portLabel": {
+    "message": "Port"
+  },
+  "tokenLabel": {
+    "message": "Token"
+  },
+  "tokenPlaceholder": {
+    "message": "32+ random characters"
+  },
+  "rememberLabel": {
+    "message": "Remember token on this device"
+  },
+  "pdfLabel": {
+    "message": "Download accessible PDF"
+  },
+  "offlineLabel": {
+    "message": "Include offline page"
+  },
+  "saveButton": {
+    "message": "Save"
+  },
+  "checkButton": {
+    "message": "Connect"
+  },
+  "forgetButton": {
+    "message": "Forget"
+  },
+  "recoverButton": {
+    "message": "Recover"
+  },
+  "discardButton": {
+    "message": "Discard"
+  },
+  "pendingHint": {
+    "message": "An earlier save may have completed. Check before a new capture."
+  },
+  "saved": {
+    "message": "Saved $1"
+  },
+  "savedRecovered": {
+    "message": "Saved $1 (recovered earlier save)"
+  },
+  "pdfSaved": {
+    "message": "PDF saved"
+  },
+  "pdfUnavailable": {
+    "message": "PDF unavailable; metadata saved"
+  },
+  "resourceOmissions": {
+    "message": "$1 resources unavailable, omitted or redacted"
+  },
+  "status01": {
+    "message": "Invalid connector port"
+  },
+  "status02": {
+    "message": "A random connector token of 32+ URL-safe characters is required"
+  },
+  "status03": {
+    "message": "Connector response too large"
+  },
+  "status04": {
+    "message": "Connector response missing"
+  },
+  "status05": {
+    "message": "Invalid connector response"
+  },
+  "status06": {
+    "message": "This connector does not support safe capture recovery. Update the native program."
+  },
+  "status07": {
+    "message": "Earlier capture belongs to a different connector/library. Restore that connection or explicitly forget its retry record."
+  },
+  "status08": {
+    "message": "Invalid prior retry record removed; no library data changed."
+  },
+  "status09": {
+    "message": "Previous save may already be committed. Check it before saving a different page."
+  },
+  "status10": {
+    "message": "Invalid capture retry identity"
+  },
+  "status11": {
+    "message": "No earlier save to check."
+  },
+  "status12": {
+    "message": "Connector library or operation changed while checking status"
+  },
+  "status13": {
+    "message": "Earlier save is not committed. Save the same page/selection again to retry it."
+  },
+  "status14": {
+    "message": "Earlier capture identity is deleted or conflicts with another native unit. No new unit was created. You may explicitly forget this retry record."
+  },
+  "status15": {
+    "message": "Earlier save status could not be verified."
+  },
+  "status16": {
+    "message": "Checking local connector…"
+  },
+  "status17": {
+    "message": "Connected. Check previous save before another capture."
+  },
+  "status18": {
+    "message": "Connected."
+  },
+  "status19": {
+    "message": "Saved token removed from this browser. Library and retry record unchanged."
+  },
+  "status20": {
+    "message": "Forget this local retry record? It does not delete any saved literature unit. A later save is a distinct capture."
+  },
+  "status21": {
+    "message": "Retry record forgotten; no library data changed."
+  },
+  "status22": {
+    "message": "Collecting the active page…"
+  },
+  "status23": {
+    "message": "This page cannot be captured"
+  },
+  "status24": {
+    "message": "Browser returned no page"
+  },
+  "status25": {
+    "message": "Update the native connector for PDF capture"
+  },
+  "status26": {
+    "message": "The page, selection or resources changed since the earlier save. No new unit was created. Check the prior save or explicitly forget its retry record."
+  },
+  "status27": {
+    "message": "Saving literature unit…"
+  },
+  "status28": {
+    "message": "Save response identity could not be verified. Check previous save before resubmitting."
+  },
+  "status29": {
+    "message": "Cannot read connector recovery storage. No capture was attempted. Reopen the connector to retry."
+  },
+  "status30": {
+    "message": "The active page navigated before capture. Open the connector again on the intended page."
+  },
+  "status31": {
+    "message": "The active page navigated during capture. Open the connector again on the intended page."
+  },
+  "status32": {
+    "message": "authorization required"
+  },
+  "captureWireLimit": {
+    "message": "Capture exceeds connector request limit"
+  },
+  "ambiguousArticles": {
+    "message": "Multiple articles found. Open the intended article and save again."
+  },
+  "articlePickerLabel": {
+    "message": "Article"
+  },
+  "chooseArticle": {
+    "message": "Choose article"
+  },
+  "chooseArticleHint": {
+    "message": "Select an article, then Save."
+  },
+  "articleChanged": {
+    "message": "Article list changed. Open the connector again."
+  },
+  "articlePdfLabel": {
+    "message": "Include selected PDF"
+  },
+  "articlePdfUnavailable": {
+    "message": "Selected PDF unavailable. Uncheck PDF to save metadata only."
+  }
+}

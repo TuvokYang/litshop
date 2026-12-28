@@ -1,0 +1,14 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE PubmedArticleSet PUBLIC "-//NLM//DTD PubMedArticle, 1st January 2026//EN" "https://dtd.nlm.nih.gov/ncbi/pubmed/out/pubmed_260101.dtd">
+<PubmedArticleSet><PubmedArticle><MedlineCitation>
+<PMID Version="1">12345678</PMID>
+<Article PubModel="Print-Electronic"><Journal><ISSN IssnType="Electronic">1234-5678</ISSN><JournalIssue><Volume>12</Volume><Issue>3</Issue><PubDate><Year>2024</Year><Month>Feb</Month><Day>29</Day></PubDate></JournalIssue><Title>Synthetic Journal</Title><ISOAbbreviation>Synth J</ISOAbbreviation></Journal>
+<ArticleTitle>Independent <i>structured</i> PubMed &amp; identifier fixture</ArticleTitle><Pagination><MedlinePgn>12-17</MedlinePgn></Pagination><ELocationID EIdType="doi" ValidYN="Y">10.1234/Synthetic</ELocationID>
+<Abstract><AbstractText Label="BACKGROUND" NlmCategory="BACKGROUND">An independently authored <i>synthetic</i> abstract.</AbstractText><AbstractText Label="RESULTS" NlmCategory="RESULTS">Structured names &amp; dates preserved.</AbstractText></Abstract>
+<AuthorList CompleteYN="Y"><Author ValidYN="Y"><LastName>Doe</LastName><ForeName>Jane Alice</ForeName><Initials>JA</Initials><Suffix>Jr.</Suffix><Identifier Source="ORCID">0000-0000-0000-0000</Identifier><AffiliationInfo><Affiliation>Synthetic Institute</Affiliation><Identifier Source="ROR">https://ror.example.invalid/fixture</Identifier></AffiliationInfo></Author><Author ValidYN="Y"><CollectiveName>Independent Test Consortium</CollectiveName></Author><Author ValidYN="Y"><LastName>Li</LastName><Initials>Q</Initials></Author></AuthorList>
+<Language>eng</Language><GrantList><Grant><GrantID>TEST-GRANT</GrantID><Agency>Fixture Agency</Agency><Country>Fixture</Country></Grant></GrantList>
+<PublicationTypeList><PublicationType UI="D016428">Journal Article</PublicationType><PublicationType UI="D016449">Review</PublicationType></PublicationTypeList>
+<VernacularTitle>Synthetic translated title</VernacularTitle><ArticleDate DateType="Electronic"><Year>2024</Year><Month>01</Month><Day>12</Day></ArticleDate></Article>
+<KeywordList Owner="NOTNLM"><Keyword>identifier workflow</Keyword><Keyword>Compound, Named</Keyword></KeywordList>
+<MeshHeadingList><MeshHeading><DescriptorName UI="D000001">Synthetic Descriptor</DescriptorName></MeshHeading></MeshHeadingList>
+</MedlineCitation><PubmedData><PublicationStatus>ppublish</PublicationStatus><ArticleIdList><ArticleId IdType="pubmed">12345678</ArticleId><ArticleId IdType="doi">10.1234/synthetic</ArticleId><ArticleId IdType="pmc">PMC1234567</ArticleId></ArticleIdList></PubmedData></PubmedArticle></PubmedArticleSet>

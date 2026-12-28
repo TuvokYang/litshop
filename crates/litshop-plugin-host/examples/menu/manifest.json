@@ -1,0 +1,12 @@
+{
+  "manifest_version": 2,
+  "name": "Lit owned menu demo",
+  "version": "1.0.0",
+  "description": "Read only the explicitly reviewed selected literature titles.",
+  "lit_plugin": {
+    "id": "menu-demo@lit.local",
+    "entry": "bootstrap.ts",
+    "host_api_version": 1,
+    "permissions": ["ui:register", "bibliography:read"]
+  }
+}

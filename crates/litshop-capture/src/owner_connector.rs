@@ -1,0 +1,139 @@
+//! Bounded stoppable loopback capture adapter for the one existing desktop
+//! Library writer. Same capture/recovery contract as the standalone connector.
+use super::*;
+use std::{net::{TcpListener,TcpStream,Shutdown},sync::{Arc,Mutex,mpsc,atomic::{AtomicBool,AtomicU8,Ordering}},thread::{self,JoinHandle},time::Instant};
+const HEADER_MAX:usize=16*1024;
+const HEADER_TIMEOUT:Duration=Duration::from_secs(5);
+const BODY_TIMEOUT:Duration=Duration::from_secs(120);
+const CLAIM_TIMEOUT:Duration=Duration::from_secs(5);
+const REPLY_TIMEOUT:Duration=Duration::from_secs(170);
+const QUEUED:u8=0;const CLAIMED:u8=1;const CANCELLED:u8=2;const DONE:u8=3;
+struct Admission{running:AtomicBool,claim:Mutex<()>}
+impl Admission{
+ fn new()->Self{Self{running:AtomicBool::new(true),claim:Mutex::new(())}}
+ fn running(&self)->bool{self.running.load(Ordering::Acquire)}
+ fn stop(&self){let _lock=self.claim.lock().ok();self.running.store(false,Ordering::Release);}
+}
+struct StopOnDrop(Arc<Admission>);impl Drop for StopOnDrop{fn drop(&mut self){self.0.stop();}}
+/// Exactly the standalone native connector's canonical-root scope, never a path.
+pub fn capture_scope_for_root(path:&Path)->Result<String>{Ok(hex::encode(Sha256::digest(path.canonicalize()?.as_os_str().as_encoded_bytes())))}
+pub struct OwnerCapture{request:CaptureRequest,scope:String,admission:Arc<Admission>,state:Arc<AtomicU8>,expires:Instant,reply:mpsc::SyncSender<std::result::Result<String,String>>}
+impl OwnerCapture{
+ pub fn reject(self,reason:&str){if self.state.compare_exchange(QUEUED,CANCELLED,Ordering::AcqRel,Ordering::Acquire).is_ok(){let _=self.reply.try_send(Err(reason.to_owned()));}}
+ pub fn execute(self,library:&mut Library)->Result<String>{self.execute_inner(library,||{})}
+ fn execute_inner(self,library:&mut Library,on_claim:impl FnOnce())->Result<String>{
+  let claim_result=(||->Result<()>{
+   ensure!(capture_scope_for_root(library.root())?==self.scope,"connector library changed; capture not started");
+   let _lock=self.admission.claim.lock().map_err(|_|anyhow!("capture admission unavailable"))?;
+   ensure!(self.admission.running(),"connector stopped before capture");ensure!(Instant::now()<self.expires,"capture request expired before owner claim");
+   ensure!(self.state.compare_exchange(QUEUED,CLAIMED,Ordering::AcqRel,Ordering::Acquire).is_ok(),"capture cancelled before owner claim");Ok(())
+  })();
+  if let Err(e)=claim_result{let _=self.state.compare_exchange(QUEUED,CANCELLED,Ordering::AcqRel,Ordering::Acquire);let _=self.reply.try_send(Err(e.to_string()));return Err(e)}
+  // A claimed native atomic capture may finish after stop; durable UUID
+  // allows later recovery. No further request can cross the admission gate.
+  on_claim();let result=capture(library,self.request);self.state.store(DONE,Ordering::Release);
+  let response=result.as_ref().map(Clone::clone).map_err(|e|format!("capture rejected: {e:#}"));let _=self.reply.try_send(response);result
+ }
+}
+/// One listener, one fixed reader, bounded one-entry owner queue. Never opens
+/// a second native writer. Socket reads interrupt on stop or absolute deadline.
+pub struct OwnerConnector{admission:Arc<Admission>,events:mpsc::Receiver<OwnerCapture>,listener:JoinHandle<()>,worker:JoinHandle<()>,port:u16,scope:String}
+impl OwnerConnector{
+ pub fn start(root:&Path,port:u16,token:&str)->Result<Self>{
+  ensure!(valid_token(token),"connector token must contain 32–256 URL-safe characters");let root=root.canonicalize()?;let scope=capture_scope_for_root(&root)?;
+  let listener=TcpListener::bind((std::net::Ipv4Addr::LOCALHOST,port)).context("browser connector bind failed")?;listener.set_nonblocking(true)?;let port=listener.local_addr()?.port();
+  let (requests,request_rx)=mpsc::sync_channel::<TcpStream>(1);let(event_tx,events)=mpsc::sync_channel::<OwnerCapture>(1);let admission=Arc::new(Admission::new());let busy=Arc::new(AtomicBool::new(false));
+  let worker_admission=admission.clone();let worker_busy=busy.clone();let worker_scope=scope.clone();let token=token.to_owned();
+  let worker=thread::Builder::new().name("lit-browser-request".into()).spawn(move||{let _stop=StopOnDrop(worker_admission.clone());while let Ok(mut stream)=request_rx.recv(){if worker_admission.running(){let _=handle_stream(&mut stream,&token,port,&worker_scope,&root,&worker_admission,&event_tx);}let _=stream.shutdown(Shutdown::Both);worker_busy.store(false,Ordering::Release);}})?;
+  let accept_admission=admission.clone();let accept_busy=busy.clone();
+  let accept=thread::Builder::new().name("lit-browser-loopback".into()).spawn(move||{let _stop=StopOnDrop(accept_admission.clone());while accept_admission.running(){match listener.accept(){
+   Ok((mut stream,addr))=>{if !addr.ip().is_loopback()||stream.set_read_timeout(Some(Duration::from_millis(250))).is_err()||stream.set_write_timeout(Some(Duration::from_millis(250))).is_err(){let _=stream.shutdown(Shutdown::Both);continue}
+    if accept_busy.compare_exchange(false,true,Ordering::AcqRel,Ordering::Acquire).is_err(){let _=send_json(&mut stream,503,json!({"error":"connector busy; retry same capture operation"}),None);let _=stream.shutdown(Shutdown::Both);continue}
+    if requests.try_send(stream).is_err(){accept_busy.store(false,Ordering::Release);}
+   }
+   Err(e) if e.kind()==std::io::ErrorKind::WouldBlock=>thread::sleep(Duration::from_millis(20)),Err(_)=>break
+  }}});
+  let listener=match accept{Ok(h)=>h,Err(e)=>{admission.stop();return Err(e.into())}};Ok(Self{admission,events,listener,worker,port,scope})
+ }
+ pub fn port(&self)->u16{self.port}pub fn scope(&self)->&str{&self.scope}pub fn running(&self)->bool{self.admission.running()}
+ pub fn finished(&self)->bool{self.listener.is_finished()&&self.worker.is_finished()}
+ pub fn stop(&self){self.admission.stop();while let Ok(event)=self.events.try_recv(){event.reject("connector stopped before capture");}}
+ pub fn try_capture(&self)->Option<OwnerCapture>{self.events.try_recv().ok()}
+}
+impl Drop for OwnerConnector{fn drop(&mut self){self.stop();}}
+fn read_chunk(stream:&mut TcpStream,buf:&mut [u8],admission:&Admission,deadline:Instant)->Result<usize>{loop{ensure!(admission.running(),"connector stopped");ensure!(Instant::now()<deadline,"connector request timeout");match stream.read(buf){Ok(n)=>return Ok(n),Err(e) if matches!(e.kind(),std::io::ErrorKind::WouldBlock|std::io::ErrorKind::TimedOut|std::io::ErrorKind::Interrupted)=>{},Err(e)=>return Err(e.into())}}}
+struct Header{method:String,path:String,fields:BTreeMap<String,String>,prefix:Vec<u8>}
+fn read_header(stream:&mut TcpStream,admission:&Admission)->Result<Header>{
+ let deadline=Instant::now()+HEADER_TIMEOUT;let mut buf=Vec::new();let mut tmp=[0u8;4096];let end=loop{let n=read_chunk(stream,&mut tmp,admission,deadline)?;ensure!(n!=0,"incomplete HTTP headers");buf.extend_from_slice(&tmp[..n]);if let Some(at)=buf.windows(4).position(|s|s==b"\r\n\r\n"){ensure!(at+4<=HEADER_MAX,"HTTP headers exceed limit");break at+4}ensure!(buf.len()<=HEADER_MAX,"HTTP headers exceed limit");};
+ let header=std::str::from_utf8(&buf[..end-4])?;ensure!(header.bytes().all(|b|b==b'\r'||b==b'\n'||b==b'\t'||(0x20..=0x7e).contains(&b)),"non-ASCII HTTP header");let mut lines=header.split("\r\n");let line=lines.next().context("HTTP request line missing")?;let parts=line.split(' ').collect::<Vec<_>>();ensure!(parts.len()==3&&parts[2]=="HTTP/1.1"&&!parts[0].is_empty()&&parts[1].starts_with('/')&&!parts[1].contains(['\r','\n','\t']),"invalid HTTP request line");let mut fields=BTreeMap::new();
+ for line in lines{let(k,v)=line.split_once(':').context("invalid HTTP header")?;ensure!(!k.is_empty()&&k.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'),"invalid HTTP header name");let value=v.trim_matches([' ','\t']);ensure!(!value.contains(['\r','\n']),"invalid HTTP header value");ensure!(fields.len()<128,"too many HTTP headers");ensure!(fields.insert(k.to_ascii_lowercase(),value.to_owned()).is_none(),"duplicate HTTP header");}
+ Ok(Header{method:parts[0].to_owned(),path:parts[1].to_owned(),fields,prefix:buf[end..].to_vec()})
+}
+fn send_json(stream:&mut TcpStream,code:u16,body:Value,cors:Option<&str>)->Result<()>{
+ let reason=match code{200=>"OK",201=>"Created",204=>"No Content",400=>"Bad Request",401=>"Unauthorized",403=>"Forbidden",404=>"Not Found",405=>"Method Not Allowed",409=>"Conflict",413=>"Payload Too Large",415=>"Unsupported Media Type",422=>"Unprocessable Entity",_=>"Service Unavailable"};let bytes=if code==204{Vec::new()}else{serde_json::to_vec(&body)?};
+ write!(stream,"HTTP/1.1 {code} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n",bytes.len())?;
+ if let Some(cors)=cors{write!(stream,"Access-Control-Allow-Origin: {cors}\r\nAccess-Control-Allow-Methods: POST, GET, OPTIONS\r\nAccess-Control-Allow-Headers: Authorization, Content-Type\r\nAccess-Control-Allow-Private-Network: true\r\nVary: Origin\r\n")?;}
+ stream.write_all(b"\r\n")?;stream.write_all(&bytes)?;stream.flush()?;Ok(())
+}
+fn handle_stream(stream:&mut TcpStream,token:&str,port:u16,scope:&str,root:&Path,admission:&Arc<Admission>,events:&mpsc::SyncSender<OwnerCapture>)->Result<()>{
+ let header=match read_header(stream,admission){Ok(h)=>h,Err(_)=>return send_json(stream,400,json!({"error":"invalid or incomplete HTTP request"}),None)};let Header{method,path,fields,mut prefix}=header;let origin=fields.get("origin").map(String::as_str);let cors=origin.filter(|v|extension_origin(v));let host=format!("127.0.0.1:{port}");
+ if origin.is_some()&&cors.is_none()||fields.get("host").map(String::as_str)!=Some(host.as_str()){return send_json(stream,403,json!({"error":"origin or host denied"}),None)}
+ let status_id=path.strip_prefix("/v1/capture-status/").filter(|id|valid_capture_operation(id));if path!="/v1/capture"&&path!="/v1/status"&&status_id.is_none(){return send_json(stream,404,json!({"error":"not found"}),cors)}
+ // No chunked or ambiguous framing. Browser JSON fetch has concrete length.
+ if fields.contains_key("transfer-encoding")||fields.contains_key("expect"){return send_json(stream,400,json!({"error":"unsupported HTTP framing"}),cors)}
+ let length=match fields.get("content-length"){None=>0,Some(s) if !s.is_empty()&&s.bytes().all(|b|b.is_ascii_digit())=>match s.parse::<usize>(){Ok(n)=>n,Err(_)=>return send_json(stream,413,json!({"error":"capture request too large"}),cors)},_=>return send_json(stream,400,json!({"error":"invalid Content-Length"}),cors)};
+ if length as u64>MAX_REQUEST{return send_json(stream,413,json!({"error":"capture request too large"}),cors)}
+ if (method!="POST"&&(length!=0||!prefix.is_empty()))||prefix.len()>length{return send_json(stream,400,json!({"error":"invalid HTTP framing"}),cors)}
+ if !admission.running(){return send_json(stream,503,json!({"error":"connector stopped"}),cors)}
+ if method=="OPTIONS"&&cors.is_some(){return send_json(stream,204,json!({}),cors)}
+ if !fields.get("authorization").and_then(|s|s.strip_prefix("Bearer ")).is_some_and(|v|token_matches(token,v)){return send_json(stream,401,json!({"error":"authorization required"}),cors)}
+ if path=="/v1/status"&&method=="GET"{return send_json(stream,200,json!({"api_version":API_VERSION,"ready":true,"idempotent_capture":true,"capture_scope":scope,"pdf_capture":true,"max_pdf_bytes":MAX_PDF}),cors)}
+ if let Some(id)=status_id{if method!="GET"{return send_json(stream,405,json!({"error":"method not allowed"}),cors)}return match capture_operation_status(root,id){Ok(status)=>send_json(stream,200,json!({"api_version":API_VERSION,"operation_id":id,"capture_scope":scope,"status":status}),cors),Err(_)=>send_json(stream,503,json!({"error":"capture status cannot be determined safely"}),cors)}}
+ if path!="/v1/capture"||method!="POST"{return send_json(stream,405,json!({"error":"method not allowed"}),cors)}if !fields.get("content-type").is_some_and(|s|s.split(';').next()==Some("application/json")){return send_json(stream,415,json!({"error":"JSON required"}),cors)}if !fields.contains_key("content-length")||length==0{return send_json(stream,400,json!({"error":"Content-Length required"}),cors)}
+ let deadline=Instant::now()+BODY_TIMEOUT;let mut tmp=[0u8;65536];while prefix.len()<length{let remaining=(length-prefix.len()).min(tmp.len());let n=read_chunk(stream,&mut tmp[..remaining],admission,deadline)?;ensure!(n!=0,"incomplete capture payload");prefix.extend_from_slice(&tmp[..n]);}
+ let request=match serde_json::from_slice::<CaptureRequest>(&prefix){Ok(r)=>r,Err(_)=>return send_json(stream,400,json!({"error":"invalid capture payload"}),cors)};drop(prefix);
+ if request.api_version!=API_VERSION{return send_json(stream,409,json!({"error":"version mismatch","api_version":API_VERSION}),cors)}if request.expected_capture_scope.as_deref()!=Some(scope){return send_json(stream,409,json!({"error":"connector library changed; prior capture was not replayed"}),cors)}if !request.operation_id.as_deref().is_some_and(valid_capture_operation){return send_json(stream,400,json!({"error":"capture operation UUID required"}),cors)}
+ let(reply,answer)=mpsc::sync_channel(1);let state=Arc::new(AtomicU8::new(QUEUED));let expires=Instant::now()+CLAIM_TIMEOUT;if !admission.running(){return send_json(stream,503,json!({"error":"connector stopped"}),cors)}
+ if events.try_send(OwnerCapture{request,scope:scope.to_owned(),admission:admission.clone(),state:state.clone(),expires,reply}).is_err(){return send_json(stream,503,json!({"error":"native library owner busy or unavailable"}),cors)}
+ let deadline=Instant::now()+REPLY_TIMEOUT;loop{
+  if (!admission.running()||Instant::now()>=expires)&&state.compare_exchange(QUEUED,CANCELLED,Ordering::AcqRel,Ordering::Acquire).is_ok(){return send_json(stream,503,json!({"error":"capture cancelled or timed out before native owner claim"}),cors)}
+  match answer.recv_timeout(Duration::from_millis(100)){Ok(Ok(id))=>return send_json(stream,201,json!({"api_version":API_VERSION,"unit_id":id,"capture_scope":scope}),cors),Ok(Err(error))=>return send_json(stream,if state.load(Ordering::Acquire)==CANCELLED{503}else{422},json!({"error":error}),cors),Err(mpsc::RecvTimeoutError::Disconnected)=>return send_json(stream,503,json!({"error":"native library owner unavailable; check operation status"}),cors),Err(mpsc::RecvTimeoutError::Timeout) if Instant::now()>=deadline=>return send_json(stream,503,json!({"error":"capture response timed out; check operation status"}),cors),Err(mpsc::RecvTimeoutError::Timeout)=>{}}
+ }
+}
+#[cfg(test)]
+mod tests{
+ use super::*;
+ const TOKEN:&str="local_test_token_abcdefghijklmnopqrstuvwxyz_0123456789";const NEW_TOKEN:&str="local_test_token_restarted_abcdefghijklmnopqrstuvwxyz_0123456789";const ORIGIN:&str="chrome-extension://abcdefghijklmnopqrstuvwxyzabcdef";const ID:&str="c04ad34e-b662-4b7c-8f5a-12532bd7f40a";
+ fn client()->reqwest::blocking::Client{reqwest::blocking::Client::builder().no_proxy().timeout(Duration::from_secs(15)).build().unwrap()}
+ fn post(port:u16,token:&str,request:CaptureRequest)->JoinHandle<(u16,Value)>{let token=token.to_owned();thread::spawn(move||{let r=client().post(format!("http://127.0.0.1:{port}/v1/capture")).bearer_auth(token).header("Origin",ORIGIN).json(&request).send().unwrap();let status=r.status().as_u16();(status,r.json().unwrap())})}
+ fn get(port:u16,token:&str,path:&str)->Result<(u16,Value)>{let r=client().get(format!("http://127.0.0.1:{port}{path}")).bearer_auth(token).header("Origin",ORIGIN).send()?;let status=r.status().as_u16();Ok((status,r.json()?))}
+ fn ready_get(port:u16,token:&str,path:&str)->Result<(u16,Value)>{for _ in 0..100{if let Ok((status,data))=get(port,token,path){if status!=503{thread::sleep(Duration::from_millis(25));return Ok((status,data))}}thread::sleep(Duration::from_millis(20));}bail!("connector did not return idle status")}
+ fn next(service:&OwnerConnector)->Result<OwnerCapture>{let deadline=Instant::now()+Duration::from_secs(3);while Instant::now()<deadline{if let Some(event)=service.try_capture(){return Ok(event)}thread::sleep(Duration::from_millis(5));}bail!("native owner event not delivered")}
+ fn finished(service:&OwnerConnector)->Result<()>{let deadline=Instant::now()+Duration::from_secs(4);while Instant::now()<deadline{if service.finished(){return Ok(())}thread::sleep(Duration::from_millis(10));}bail!("connector stop did not release fixed workers")}
+ fn request(scope:&str,id:&str)->CaptureRequest{CaptureRequest{api_version:1,operation_id:Some(id.into()),expected_capture_scope:Some(scope.into()),title:"Self-authored browser owner fixture".into(),html:Some("<p>Evidence</p>".into()),selection:Some("Selected text".into()),metadata:json!({"DOI":"10.1234/owner"}),..Default::default()}}
+ #[test]fn existing_owner_capture_busy_wrong_scope_and_restart_retry()->Result<()>{
+  let tmp=tempfile::tempdir()?;let mut owner=Library::open(tmp.path().join("library"))?;let service=OwnerConnector::start(owner.root(),0,TOKEN)?;let port=service.port();let scope=service.scope().to_owned();assert!(Library::open(owner.root()).is_err());
+  let(status,info)=ready_get(port,TOKEN,"/v1/status")?;assert_eq!(status,200);assert_eq!(info["capture_scope"],scope);assert_eq!(info["pdf_capture"],true);
+  let cors=client().request(reqwest::Method::OPTIONS,format!("http://127.0.0.1:{port}/v1/capture")).header("Origin",ORIGIN).header("Access-Control-Request-Method","POST").header("Access-Control-Request-Headers","authorization,content-type").send()?;assert_eq!(cors.status().as_u16(),204);assert_eq!(cors.headers().get("access-control-allow-origin").unwrap(),ORIGIN);thread::sleep(Duration::from_millis(25));
+  assert_eq!(ready_get(port,"wrong-token","/v1/status")?.0,401);assert_eq!(post(port,TOKEN,request(&"f".repeat(64),ID)).join().unwrap().0,409);assert!(service.try_capture().is_none());assert!(owner.list()?.is_empty());
+  let submitted=request(&scope,ID);let c=post(port,TOKEN,submitted.clone());let event=next(&service)?;let busy=get(port,TOKEN,"/v1/status");assert!(busy.is_err()||busy.unwrap().0==503);assert!(service.try_capture().is_none());assert_eq!(event.execute(&mut owner)?,ID);let(code,result)=c.join().unwrap();assert_eq!(code,201);assert_eq!(result["unit_id"],ID);
+  let committed=owner.load(ID)?;assert_eq!(committed.notes[0].text,"Selected text");assert_eq!(committed.metadata.doi.as_deref(),Some("10.1234/owner"));assert_eq!(ready_get(port,TOKEN,&format!("/v1/capture-status/{ID}"))?.1["status"],"committed");
+  service.stop();finished(&service)?;drop(service);let restarted=OwnerConnector::start(owner.root(),port,NEW_TOKEN)?;assert_eq!(restarted.scope(),scope);assert_eq!(ready_get(port,TOKEN,"/v1/status")?.0,401);let replay=post(port,NEW_TOKEN,submitted);assert_eq!(next(&restarted)?.execute(&mut owner)?,ID);assert_eq!(replay.join().unwrap().0,201);assert_eq!(serde_json::to_value(owner.load(ID)?)?,serde_json::to_value(committed)?);assert_eq!(owner.list()?.len(),1);owner.verify_unit(ID)?;restarted.stop();finished(&restarted)?;Ok(())
+ }
+ #[test]fn stop_denies_queued_event_expired_event_and_changed_owner()->Result<()>{
+  let tmp=tempfile::tempdir()?;let mut owner=Library::open(tmp.path().join("library"))?;let mut other=Library::open(tmp.path().join("other"))?;let service=OwnerConnector::start(owner.root(),0,TOKEN)?;let port=service.port();let scope=service.scope().to_owned();let c=post(port,TOKEN,request(&scope,ID));let stale=next(&service)?;service.stop();assert!(stale.execute(&mut owner).is_err());assert_eq!(c.join().unwrap().0,503);finished(&service)?;drop(service);assert!(owner.list()?.is_empty());
+  let service=OwnerConnector::start(owner.root(),port,NEW_TOKEN)?;let c=post(port,NEW_TOKEN,request(&scope,ID));let wrong=next(&service)?;assert!(wrong.execute(&mut other).is_err());assert_eq!(c.join().unwrap().0,503);assert!(other.list()?.is_empty());let _=ready_get(port,NEW_TOKEN,"/v1/status")?;let c=post(port,NEW_TOKEN,request(&scope,ID));next(&service)?.reject("native library owner busy");assert_eq!(c.join().unwrap().0,503);let _=ready_get(port,NEW_TOKEN,"/v1/status")?;let c=post(port,NEW_TOKEN,request(&scope,ID));let expired=next(&service)?;assert_eq!(c.join().unwrap().0,503);assert!(expired.execute(&mut owner).is_err());assert!(owner.list()?.is_empty());service.stop();finished(&service)?;Ok(())
+ }
+ #[test]fn stop_after_claim_allows_only_that_durable_atomic_capture()->Result<()>{
+  let tmp=tempfile::tempdir()?;let owner=Library::open(tmp.path().join("library"))?;let service=OwnerConnector::start(owner.root(),0,TOKEN)?;let port=service.port();let scope=service.scope().to_owned();let req=request(&scope,ID);let c=post(port,TOKEN,req.clone());let event=next(&service)?;let(claimed,ack)=mpsc::sync_channel(1);let(resume,resume_rx)=mpsc::sync_channel(1);
+  let job=thread::spawn(move||{let mut writer=owner;let result=event.execute_inner(&mut writer,||{claimed.send(()).unwrap();resume_rx.recv().unwrap();});(writer,result)});ack.recv_timeout(Duration::from_secs(3))?;service.stop();resume.send(())?;let(mut owner,result)=job.join().map_err(|_|anyhow!("owner fixture panic"))?;assert_eq!(result?,ID);assert_eq!(c.join().unwrap().0,201);finished(&service)?;drop(service);let previous=owner.load(ID)?;
+  let restarted=OwnerConnector::start(owner.root(),port,NEW_TOKEN)?;assert_eq!(ready_get(port,NEW_TOKEN,&format!("/v1/capture-status/{ID}"))?.1["status"],"committed");let c=post(port,NEW_TOKEN,req);assert_eq!(next(&restarted)?.execute(&mut owner)?,ID);assert_eq!(c.join().unwrap().0,201);assert_eq!(serde_json::to_value(owner.load(ID)?)?,serde_json::to_value(previous)?);assert_eq!(owner.list()?.len(),1);restarted.stop();finished(&restarted)?;Ok(())
+ }
+ fn raw(port:u16,request:&str)->Result<String>{let mut s=TcpStream::connect((std::net::Ipv4Addr::LOCALHOST,port))?;s.set_read_timeout(Some(Duration::from_secs(2)))?;s.write_all(request.as_bytes())?;let mut data=String::new();let _=s.read_to_string(&mut data);Ok(data)}
+ #[test]fn strict_framing_and_slow_body_stop_releases_listener()->Result<()>{
+  let tmp=tempfile::tempdir()?;let owner=Library::open(tmp.path().join("library"))?;let service=OwnerConnector::start(owner.root(),0,TOKEN)?;let port=service.port();let host=format!("127.0.0.1:{port}");let _=ready_get(port,TOKEN,"/v1/status")?;
+  for headers in ["Content-Length: 1\r\nContent-Length: 2\r\n","Transfer-Encoding: chunked\r\n","Content-Length: x\r\n"]{let req=format!("POST /v1/capture HTTP/1.1\r\nHost: {host}\r\nAuthorization: Bearer {TOKEN}\r\n{headers}\r\n");assert!(raw(port,&req)?.starts_with("HTTP/1.1 400"));let _=ready_get(port,TOKEN,"/v1/status")?;}
+  let req=format!("GET /v1/status HTTP/1.1\r\nHost: outside.invalid\r\nAuthorization: Bearer {TOKEN}\r\n\r\n");assert!(raw(port,&req)?.starts_with("HTTP/1.1 403"));let _=ready_get(port,TOKEN,"/v1/status")?;let req=format!("GET /v1/status HTTP/1.1\r\nHost: {host}\r\nOrigin: https://outside.invalid\r\nAuthorization: Bearer {TOKEN}\r\n\r\n");assert!(raw(port,&req)?.starts_with("HTTP/1.1 403"));let _=ready_get(port,TOKEN,"/v1/status")?;
+  let mut stalled=TcpStream::connect((std::net::Ipv4Addr::LOCALHOST,port))?;stalled.write_all(format!("POST /v1/capture HTTP/1.1\r\nHost: {host}\r\nOrigin: {ORIGIN}\r\nAuthorization: Bearer {TOKEN}\r\nContent-Type: application/json\r\nContent-Length: 1000000\r\n\r\n{{").as_bytes())?;thread::sleep(Duration::from_millis(150));assert!(service.try_capture().is_none());let start=Instant::now();service.stop();finished(&service)?;assert!(start.elapsed()<Duration::from_secs(3));assert!(service.try_capture().is_none());drop(stalled);drop(service);let rebound=OwnerConnector::start(owner.root(),port,NEW_TOKEN)?;assert_eq!(ready_get(port,NEW_TOKEN,"/v1/status")?.0,200);assert!(owner.list()?.is_empty());rebound.stop();finished(&rebound)?;Ok(())
+ }
+}

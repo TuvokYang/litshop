@@ -1,0 +1,18 @@
+{
+  "record": {
+    "title": "Example research",
+    "authors": ["Jane Doe"],
+    "year": "2024",
+    "journal": "Journal of Tests",
+    "volume": "12",
+    "issue": "3",
+    "page": "10-20",
+    "doi": "10.1234/golden"
+  },
+  "styles": [
+    {"style":"apa","locale":"en-US","locator":"42","citation":"(Doe, 2024, p. 42)"},
+    {"style":"chicago-author-date","locale":"en-US","locator":"42","citation":"(Doe 2024, 42)"},
+    {"style":"ieee","locale":"en-US","locator":null,"citation":"[1]"},
+    {"style":"gb-7714-2015-numeric","locale":"zh-CN","locator":null,"citation":"[1]"}
+  ]
+}

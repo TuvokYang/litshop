@@ -1,0 +1,224 @@
+//! litshop native design system; independently authored embedded vector assets.
+use gpui::{div, px, rgb, svg, AssetSource, Div, ElementId, SharedString, Stateful, Styled, InteractiveElement, StatefulInteractiveElement, ParentElement};
+use gpui::prelude::FluentBuilder;
+use std::borrow::Cow;
+
+pub const APP_BG: u32 = 0xF5F5F5;
+pub const SURFACE: u32 = 0xFFFFFF;
+pub const SIDEBAR: u32 = 0xF0F0F0;
+pub const LINE: u32 = 0xD9D9D9;
+pub const INK: u32 = 0x303038;
+pub const MUTED: u32 = 0x707070;
+pub const ACCENT: u32 = 0x327BD0;
+pub const ACCENT_HOVER: u32 = 0xE8F0FA;
+pub const SELECTED: u32 = 0xD8D8D8;
+pub const DANGER: u32 = 0xB03A3A;
+pub const WARN: u32 = 0x905A14;
+pub const HOVER: u32 = 0xE5E5E5;
+pub const CONTROL_HEIGHT: f32 = 28.;
+pub const ROW_HEIGHT: f32 = 28.;
+pub const TOOLBAR_HEIGHT: f32 = 40.;
+pub const LEFT_WIDTH: f32 = 200.;
+pub const INSPECTOR_WIDTH: f32 = 320.;
+
+const ASSETS: &[(&str, &[u8])] = &[
+    ("lit/icons/agent.svg", include_bytes!("design/icons/agent.svg")),
+    ("lit/icons/app-mark.svg", include_bytes!("design/icons/app-mark.svg")),
+    ("lit/icons/chat.svg", include_bytes!("design/icons/chat.svg")),
+    ("lit/icons/compose.svg", include_bytes!("design/icons/compose.svg")),
+    ("lit/icons/copy.svg", include_bytes!("design/icons/copy.svg")),
+    ("lit/icons/disconnect.svg", include_bytes!("design/icons/disconnect.svg")),
+    ("lit/icons/download.svg", include_bytes!("design/icons/download.svg")),
+    ("lit/icons/history.svg", include_bytes!("design/icons/history.svg")),
+    ("lit/icons/message.svg", include_bytes!("design/icons/message.svg")),
+    ("lit/icons/panel-left.svg", include_bytes!("design/icons/panel-left.svg")),
+    ("lit/icons/panel-right.svg", include_bytes!("design/icons/panel-right.svg")),
+    ("lit/icons/research.svg", include_bytes!("design/icons/research.svg")),
+    ("lit/icons/popout.svg", include_bytes!("design/icons/popout.svg")),
+    ("lit/icons/send.svg", include_bytes!("design/icons/send.svg")),
+    ("lit/icons/sidebar.svg", include_bytes!("design/icons/sidebar.svg")),
+    ("lit/icons/stop.svg", include_bytes!("design/icons/stop.svg")),
+    ("lit/icons/upload.svg", include_bytes!("design/icons/upload.svg")),
+    ("lit/icons/add.svg", include_bytes!("design/icons/add.svg")),
+    ("lit/icons/attachment.svg", include_bytes!("design/icons/attachment.svg")),
+    ("lit/icons/backlink.svg", include_bytes!("design/icons/backlink.svg")),
+    ("lit/icons/book.svg", include_bytes!("design/icons/book.svg")),
+    ("lit/icons/bookmark.svg", include_bytes!("design/icons/bookmark.svg")),
+    ("lit/icons/check.svg", include_bytes!("design/icons/check.svg")),
+    ("lit/icons/chevron-down.svg", include_bytes!("design/icons/chevron-down.svg")),
+    ("lit/icons/chevron-left.svg", include_bytes!("design/icons/chevron-left.svg")),
+    ("lit/icons/chevron-right.svg", include_bytes!("design/icons/chevron-right.svg")),
+    ("lit/icons/clock.svg", include_bytes!("design/icons/clock.svg")),
+    ("lit/icons/close.svg", include_bytes!("design/icons/close.svg")),
+    ("lit/icons/collapse.svg", include_bytes!("design/icons/collapse.svg")),
+    ("lit/icons/document.svg", include_bytes!("design/icons/document.svg")),
+    ("lit/icons/lit-unit.svg", include_bytes!("design/icons/lit-unit.svg")),
+    ("lit/icons/expand.svg", include_bytes!("design/icons/expand.svg")),
+    ("lit/icons/export.svg", include_bytes!("design/icons/export.svg")),
+    ("lit/icons/filter.svg", include_bytes!("design/icons/filter.svg")),
+    ("lit/icons/folder.svg", include_bytes!("design/icons/folder.svg")),
+    ("lit/icons/folder-add.svg", include_bytes!("design/icons/folder-add.svg")),
+    ("lit/icons/grid.svg", include_bytes!("design/icons/grid.svg")),
+    ("lit/icons/highlight.svg", include_bytes!("design/icons/highlight.svg")),
+    ("lit/icons/import.svg", include_bytes!("design/icons/import.svg")),
+    ("lit/icons/info.svg", include_bytes!("design/icons/info.svg")),
+    ("lit/icons/layout.svg", include_bytes!("design/icons/layout.svg")),
+    ("lit/icons/library.svg", include_bytes!("design/icons/library.svg")),
+    ("lit/icons/link.svg", include_bytes!("design/icons/link.svg")),
+    ("lit/icons/list.svg", include_bytes!("design/icons/list.svg")),
+    ("lit/icons/more.svg", include_bytes!("design/icons/more.svg")),
+    ("lit/icons/note.svg", include_bytes!("design/icons/note.svg")),
+    ("lit/icons/pdf.svg", include_bytes!("design/icons/pdf.svg")),
+    ("lit/icons/plug.svg", include_bytes!("design/icons/plug.svg")),
+    ("lit/icons/quote.svg", include_bytes!("design/icons/quote.svg")),
+    ("lit/icons/redo.svg", include_bytes!("design/icons/redo.svg")),
+    ("lit/icons/refresh.svg", include_bytes!("design/icons/refresh.svg")),
+    ("lit/icons/search.svg", include_bytes!("design/icons/search.svg")),
+    ("lit/icons/settings.svg", include_bytes!("design/icons/settings.svg")),
+    ("lit/icons/shield.svg", include_bytes!("design/icons/shield.svg")),
+    ("lit/icons/sort.svg", include_bytes!("design/icons/sort.svg")),
+    ("lit/icons/sync.svg", include_bytes!("design/icons/sync.svg")),
+    ("lit/icons/trash.svg", include_bytes!("design/icons/trash.svg")),
+    ("lit/icons/undo.svg", include_bytes!("design/icons/undo.svg")),
+    ("lit/icons/warning.svg", include_bytes!("design/icons/warning.svg")),
+];
+
+/// Static assets only: no absolute paths, no filesystem access, no runtime downloads.
+pub struct DesignAssets;
+impl AssetSource for DesignAssets {
+    fn load(&self, path: &str) -> gpui::Result<Option<Cow<'static, [u8]>>> {
+        Ok(ASSETS.iter().find(|(name, _)| *name == path).map(|(_, bytes)| Cow::Borrowed(*bytes)))
+    }
+    fn list(&self, path: &str) -> gpui::Result<Vec<SharedString>> {
+        Ok(ASSETS.iter().filter(|(name, _)| name.starts_with(path)).map(|(name, _)| SharedString::from(*name)).collect())
+    }
+}
+
+pub fn icon(name: &'static str, color: u32, size: f32) -> gpui::Svg {
+    svg().path(SharedString::from(format!("lit/icons/{name}.svg")))
+        .size(px(size)).flex_shrink_0().text_color(rgb(color))
+}
+/// A compact native action with clear text where useful; secondary actions
+/// may be icon-only with the required tooltip and retained keyboard focus.
+pub fn action(
+    id: impl Into<ElementId>,
+    name: &'static str,
+    label: crate::i18n::ActionText,
+    show_label: bool,
+) -> Stateful<Div> {
+    let tip = label.full.clone();
+    let selected = label.selected;
+    let label = label.label;
+    let base = div().id(id).tab_index(0)
+        .h(px(CONTROL_HEIGHT)).min_w(px(CONTROL_HEIGHT))
+        .flex().items_center().justify_center().gap_1().px_2()
+        .rounded_md().cursor_pointer().text_sm().text_color(rgb(INK))
+        .when(selected,|el|el.bg(rgb(SELECTED)))
+        .hover(|s| s.bg(rgb(HOVER)))
+        .focus(|s| s.border_1().border_color(rgb(ACCENT)).bg(rgb(ACCENT_HOVER)))
+        .tooltip(move |window,cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
+        .child(icon(name, MUTED, 17.));
+    if show_label { base.child(label) } else { base }
+}
+/// Compact conversation controls share the same embedded icon system as the
+/// literature workbench. The full localized action remains the tooltip; enabled
+/// controls can be activated with mouse or the standard GPUI keyboard click.
+/// Call sites must not attach a click callback to a disabled control.
+pub fn chat_action(
+    id: impl Into<ElementId>,
+    name: &'static str,
+    label: crate::i18n::ActionText,
+    enabled: bool,
+) -> Stateful<Div> {
+    let tip = label.full;
+    let selected = label.selected;
+    let control = div().id(id)
+        .size(px(34.)).flex_shrink_0().flex().items_center().justify_center()
+        .rounded_md().border_1().border_color(rgb(SURFACE))
+        .tooltip(move |window,cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
+        .child(icon(name, if enabled { INK } else { 0xB6B6B6 }, 19.))
+        .when(selected && enabled, |el| el.bg(rgb(0xE8E8E8)));
+    if enabled {
+        control.tab_index(0).cursor_pointer()
+            .hover(|s| s.bg(rgb(0xF1F1F1)))
+            .focus(|s| s.border_color(rgb(ACCENT)).bg(rgb(ACCENT_HOVER)))
+    } else { control }
+}
+
+/// Distinguishes send/stop from inconspicuous secondary actions without adding
+/// another heading or long button label to the composer.
+pub fn chat_primary_action(
+    id: impl Into<ElementId>,
+    name: &'static str,
+    label: crate::i18n::ActionText,
+    enabled: bool,
+) -> Stateful<Div> {
+    let tip = label.full;
+    let control = div().id(id)
+        .size(px(34.)).flex_shrink_0().flex().items_center().justify_center()
+        .rounded_full().border_1()
+        .border_color(rgb(if enabled { 0x242424 } else { 0xDFDFDF }))
+        .bg(rgb(if enabled { 0x242424 } else { 0xDFDFDF }))
+        .tooltip(move |window,cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
+        .child(icon(name, if enabled { SURFACE } else { 0x999999 }, 19.));
+    if enabled {
+        control.tab_index(0).cursor_pointer()
+            .hover(|s| s.bg(rgb(0x444444)))
+            .focus(|s| s.border_color(rgb(ACCENT)).bg(rgb(0x444444)))
+    } else { control }
+}
+
+/// Top-level destinations retain their two-character/one-word labels because
+/// the icons alone should not be the only indication of application mode.
+pub fn nav_action(
+    id: impl Into<ElementId>,
+    name: &'static str,
+    label: crate::i18n::ActionText,
+) -> Stateful<Div> {
+    let tip = label.full;
+    let selected = label.selected;
+    let foreground = if selected { 0x202020 } else { MUTED };
+    div().id(id).tab_index(0).w(px(56.)).h(px(52.)).flex_shrink_0()
+        .flex().flex_col().items_center().justify_center().gap_1()
+        .rounded_lg().border_1().border_color(rgb(SIDEBAR))
+        .text_xs().text_color(rgb(foreground)).cursor_pointer()
+        .when(selected, |el| el.bg(rgb(0xE3E3E3)))
+        .hover(|s| s.bg(rgb(0xE9E9E9)))
+        .focus(|s| s.border_color(rgb(ACCENT)).bg(rgb(ACCENT_HOVER)))
+        .tooltip(move |window,cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
+        .child(icon(name, foreground, 20.))
+        .child(label.label)
+}
+
+pub fn section_label(label: impl Into<SharedString>) -> Div {
+    div().px_2().pt_3().pb_1().text_xs().font_weight(gpui::FontWeight::SEMIBOLD)
+        .text_color(rgb(MUTED)).child(label.into())
+}
+pub fn divider() -> Div { div().h(px(1.)).bg(rgb(LINE)).w_full().flex_shrink_0() }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn icon_bundle_is_unique_embedded_vector_only() {
+        let mut seen = std::collections::BTreeSet::new();
+        for (path,bytes) in ASSETS {
+            assert!(seen.insert(*path));
+            assert!(path.starts_with("lit/icons/") && path.ends_with(".svg"));
+            let text=std::str::from_utf8(bytes).unwrap();
+            assert!(text.contains("viewBox=\"0 0 24 24\"") && !text.contains("<script") && !text.contains("href="));
+        }
+        assert!(ASSETS.len()>=58);
+        let conversational = ["chat", "compose", "sidebar", "send", "stop",
+            "history", "disconnect", "popout", "copy", "download", "upload",
+            "message", "agent", "panel-left", "panel-right", "app-mark", "research"];
+        for name in conversational {
+            let path = format!("lit/icons/{name}.svg");
+            let bytes = DesignAssets.load(&path).unwrap().expect("embedded conversation icon");
+            let svg = std::str::from_utf8(&bytes).unwrap();
+            assert!(svg.contains("stroke-width=\"1.7\""));
+            assert!(svg.contains("currentColor"));
+        }
+        assert!(DesignAssets.load("../../etc/passwd").unwrap().is_none());
+    }
+}

@@ -1,0 +1,4 @@
+<?xml version="1.0" encoding="utf-8"?>
+<locale xmlns="http://purl.org/net/xbiblio/csl" version="1.0" xml:lang="en-US">
+  <terms><term name="page" form="short"><single>pg</single><multiple>pgs</multiple></term></terms>
+</locale>

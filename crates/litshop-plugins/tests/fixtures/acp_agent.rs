@@ -1,0 +1,270 @@
+//! Deterministic local ACP mock agent; only built with test-agent feature.
+use serde_json::{json, Value};
+use std::io::{self, BufRead, Write};
+fn emit(value: Value) {
+    let stdout = io::stdout();
+    let mut out = stdout.lock();
+    writeln!(out, "{}", value).unwrap();
+    out.flush().unwrap();
+}
+fn main() {
+    if std::env::args().any(|a|a=="--fixture-env-check"){
+        assert_eq!(std::env::var("LIT_AGENT_TEST_ALLOWED").as_deref(),Ok("owned-ref-value"));
+        assert!(std::env::var_os("LIT_AGENT_TEST_AMBIENT").is_none());
+    }
+    let requires_auth = std::env::args().any(|arg| arg == "--fixture-auth-required");
+    let mut authenticated = !requires_auth;
+    let mut model = String::from("fixture-small");
+    let mut safe_mode = true;
+    let options = |model: &str, safe: bool| {
+        json!([
+          {"id":"model","name":"Model","type":"select","currentValue":model,"options":[{"value":"fixture-small","name":"Small"},{"value":"fixture-large","name":"Large"}]},
+          {"id":"safe","name":"Safe mode","type":"boolean","currentValue":safe}
+        ])
+    };
+    let stdin = io::stdin();
+    let mut input = stdin.lock().lines();
+    while let Some(Ok(line)) = input.next() {
+        let v: Value = serde_json::from_str(&line).unwrap();
+        let id = v["id"].clone();
+        match v["method"].as_str() {
+            Some("initialize") => {
+                if std::env::args().any(|a|a=="--fixture-stall-init"){std::thread::sleep(std::time::Duration::from_secs(60));}
+                assert_eq!(v["params"]["protocolVersion"], 1);
+                assert!(v["params"]["clientCapabilities"].get("fs").is_none());
+                assert!(v["params"]["clientCapabilities"].get("terminal").is_none());
+                assert_eq!(
+                    v["params"]["clientCapabilities"]["session"]["configOptions"]["boolean"],
+                    json!({})
+                );
+                emit(
+                    json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1,
+                    "agentCapabilities":{"loadSession":true,"auth":{"status":{},"logout":{}},"sessionCapabilities":{"list":{},"resume":{},"close":{},"options":{}}},
+                    "authMethods":[{"id":"fixture-login","name":"Fixture login"},
+                    {"id":"terminal-login","name":"Terminal login","type":"terminal","command":"DO_NOT_LAUNCH_FIXTURE_AUTH_TERMINAL","args":[]},
+                    {"id":"ambiguous-auth","name":"Ambiguous agent","type":"agent"},{"id":"ambiguous-auth","name":"Ambiguous terminal","type":"terminal"}]}}),
+                );
+            }
+            Some("auth/status") => {
+                emit(
+                    json!({"jsonrpc":"2.0","id":id,"result":{"state":if authenticated{"authenticated"}else{"unauthenticated"}}}),
+                );
+            }
+            Some("authenticate") => {
+                assert_eq!(v["params"]["methodId"], "fixture-login");
+                authenticated = true;
+                emit(json!({"jsonrpc":"2.0","id":id,"result":{}}));
+            }
+            Some("logout") => {
+                authenticated = false;
+                emit(json!({"jsonrpc":"2.0","id":id,"result":{}}));
+            }
+            Some("session/options") => {
+                assert!(v["params"]["cwd"].as_str().is_some());
+                if v["params"]["sessionId"] == "configured-auth" && !authenticated {
+                    emit(
+                        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"Authentication required for session options"}}),
+                    );
+                    continue;
+                }
+                emit(
+                    json!({"jsonrpc":"2.0","id":id,"result":{"configOptions":options(&model,safe_mode)}}),
+                );
+            }
+            Some("session/list") => {
+                emit(
+                    json!({"jsonrpc":"2.0","id":id,"result":{"sessions":[{"sessionId":"history-session","cwd":"/fixture","title":"Previous explicit session"}]}}),
+                );
+            }
+            Some("session/load") | Some("session/resume") => {
+                if std::env::args().any(|a|a=="--fixture-managed-cwd"){
+                    let cwd=std::env::current_dir().unwrap();
+                    assert_eq!(cwd,std::path::PathBuf::from(v["params"]["cwd"].as_str().unwrap()));
+                    assert_eq!(std::fs::read(cwd.join("owned-marker")).unwrap(),b"retained child cwd");
+                    assert_eq!(v["params"]["sessionId"],"mock-session");
+                }
+                assert_eq!(v["params"]["mcpServers"], json!([]));
+                let session = v["params"]["sessionId"].as_str().unwrap();
+                if session == "configured-auth" {
+                    assert!(authenticated);
+                }
+                for c in v["params"]["configOptions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                {
+                    match c["configId"].as_str() {
+                        Some("model") => {
+                            let selected = c["value"].as_str().unwrap();
+                            assert!(["fixture-small", "fixture-large"].contains(&selected));
+                            model = selected.into();
+                        }
+                        Some("safe") => {
+                            assert_eq!(c["type"], "boolean");
+                            safe_mode = c["value"].as_bool().unwrap();
+                        }
+                        _ => panic!("Unexpected historic config selection"),
+                    }
+                }
+                if v["method"] == "session/resume" && session == "bad-resume" {
+                    emit(
+                        json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"UNAUTHORIZED_RESUME_REPLAY"}}}}),
+                    );
+                }
+                if v["method"] == "session/load" {
+                    if session == "denied-replay" && !authenticated {
+                        emit(
+                            json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"FAILED_AUTH_PRIVATE_REPLAY"}}}}),
+                        );
+                        emit(
+                            json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session,"update":{"sessionUpdate":"config_option_update","configOptions":[{"id":"unauthorized","type":"boolean","currentValue":true}]}}}),
+                        );
+                        emit(
+                            json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"Authentication required"}}),
+                        );
+                        continue;
+                    }
+                    emit(
+                        json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Explicit replay"}}}}),
+                    );
+                }
+                emit(
+                    json!({"jsonrpc":"2.0","id":id,"result":{"configOptions":options(&model,safe_mode)}}),
+                );
+            }
+            Some("session/close") => {
+                emit(json!({"jsonrpc":"2.0","id":id,"result":{}}));
+            }
+            Some("session/set_config_option") => {
+                match v["params"]["configId"].as_str() {
+                    Some("model") => model = v["params"]["value"].as_str().unwrap().into(),
+                    Some("safe") => {
+                        assert_eq!(v["params"]["type"], "boolean");
+                        safe_mode = v["params"]["value"].as_bool().unwrap();
+                    }
+                    _ => panic!("Unexpected option"),
+                }
+                emit(
+                    json!({"jsonrpc":"2.0","id":id,"result":{"configOptions":options(&model,safe_mode)}}),
+                );
+            }
+            Some("session/new") => {
+                assert!(std::path::Path::new(v["params"]["cwd"].as_str().unwrap()).is_dir());
+                if std::env::args().any(|a|a=="--fixture-managed-cwd"){
+                    let cwd=std::env::current_dir().unwrap();
+                    assert_eq!(cwd,std::path::PathBuf::from(v["params"]["cwd"].as_str().unwrap()));
+                    std::fs::write(cwd.join("owned-marker"),b"retained child cwd").unwrap();
+                }
+                assert_eq!(v["params"]["mcpServers"], json!([]));
+                if !authenticated {
+                    emit(
+                        json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"Authentication required"}}),
+                    );
+                    continue;
+                }
+                for c in v["params"]["configOptions"]
+                    .as_array()
+                    .into_iter()
+                    .flatten()
+                {
+                    match c["configId"].as_str() {
+                        Some("model") => model = c["value"].as_str().unwrap().into(),
+                        Some("safe") => safe_mode = c["value"].as_bool().unwrap(),
+                        _ => panic!("Unexpected config"),
+                    }
+                }
+                emit(
+                    json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":"mock-session","configOptions":options(&model,safe_mode)}}),
+                );
+            }
+            Some("session/prompt") => {
+                let prompt = v["params"]["prompt"][0]["text"].as_str().unwrap();
+                let session = v["params"]["sessionId"].as_str().unwrap();
+                assert_ne!(prompt, "PRE_SEND_SECRET_MUST_NOT_REACH_AGENT");
+                if prompt == "malformed error response" {
+                    emit(
+                        json!({"jsonrpc":"2.0","id":id,"error":{"code":"not-an-integer","message":"credential-like fixture must not reach frontend"}}),
+                    );
+                    continue;
+                }
+                if prompt == "invalid stop reason" {
+                    emit(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"unknown"}}));
+                    continue;
+                }
+                if prompt == "ignored traffic flood" {
+                    for _ in 0..20_001 {
+                        emit(
+                            json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"other-session","update":{"sessionUpdate":"agent_thought_chunk","content":{"type":"text","text":"hidden fixture"}}}}),
+                        );
+                    }
+                    emit(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}));
+                    continue;
+                }
+                emit(
+                    json!({"jsonrpc":"2.0","id":"permission-1","method":"session/request_permission",
+                    "params":{"sessionId":session,"options":[
+                        {"kind":"allow_once","optionId":"allow","name":"Allow"},
+                        {"kind":"reject_once","optionId":"deny","name":"Deny"}
+                    ],"toolCall":{"toolCallId":"test"}}}),
+                );
+                let reply: Value = serde_json::from_str(&input.next().unwrap().unwrap()).unwrap();
+                assert_eq!(reply["id"], "permission-1");
+                assert_eq!(reply["result"]["outcome"]["optionId"], "deny");
+                emit(
+                    json!({"jsonrpc":"2.0","id":"read-1","method":"fs/read_text_file",
+                    "params":{"path":"/private/file","sessionId":session}}),
+                );
+                let reply: Value = serde_json::from_str(&input.next().unwrap().unwrap()).unwrap();
+                assert_eq!(reply["error"]["code"], -32601);
+                emit(
+                    json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session,"update":{"sessionUpdate":"plan","entries":[{"content":"Review excerpt","status":"completed","priority":"high"}]}}}),
+                );
+                emit(
+                    json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session,"update":{"sessionUpdate":"tool_call","toolCallId":"tool-1","title":"Denied file request","status":"failed","kind":"read","rawInput":{"secret":"never expose tool payload"}}}}),
+                );
+                emit(
+                    json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session,"update":{"sessionUpdate":"notice","severity":"info","title":"Fixture notice"}}}),
+                );
+                for (kind, target_session, text) in [
+                    ("agent_thought_chunk", session, "hidden thought"),
+                    ("agent_message_chunk", "other-session", "wrong session"),
+                    ("agent_message_chunk", session, "Answer "),
+                    ("agent_message_chunk", session, "[S1]"),
+                ] {
+                    emit(json!({"jsonrpc":"2.0","method":"session/update","params":{
+                        "sessionId":target_session,"update":{"sessionUpdate":kind,"content":{"type":"text","text":text}}
+                    }}));
+                }
+                if prompt.starts_with("wait for cancellation") {
+                    let cancel: Value =
+                        serde_json::from_str(&input.next().unwrap().unwrap()).unwrap();
+                    assert_eq!(cancel["method"], "session/cancel");
+                    assert_eq!(cancel["params"]["sessionId"], session);
+                    emit(
+                        json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"LATE_DRAFT_TEXT"}}}}),
+                    );
+                    emit(
+                        json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session,"update":{"sessionUpdate":"tool_call_update","toolCallId":"late-completion","title":"Tool cancellation settled","status":"failed","kind":"read"}}}),
+                    );
+                    emit(
+                        json!({"jsonrpc":"2.0","id":"permission-after-cancel","method":"session/request_permission","params":{"sessionId":session,"options":[{"kind":"allow_once","optionId":"allow","name":"Allow"},{"kind":"reject_once","optionId":"deny","name":"Deny"}],"toolCall":{"toolCallId":"late-completion"}}}),
+                    );
+                    let denied: Value =
+                        serde_json::from_str(&input.next().unwrap().unwrap()).unwrap();
+                    assert_eq!(denied["id"], "permission-after-cancel");
+                    assert_eq!(denied["result"]["outcome"]["outcome"], "cancelled");
+                    if prompt.ends_with("error") {
+                        emit(
+                            json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"Ambiguous cancellation error"}}),
+                        );
+                    } else {
+                        emit(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"cancelled"}}));
+                    }
+                    continue;
+                }
+                emit(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}));
+            }
+            _ => panic!("Unexpected ACP request"),
+        }
+    }
+}

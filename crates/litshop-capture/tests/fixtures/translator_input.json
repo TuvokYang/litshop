@@ -1,0 +1,13 @@
+{
+  "kind": "web",
+  "url": "https://example.org/paper",
+  "document": {
+    "title": "Fixture article",
+    "text": "An explicitly projected offline document, no browser requests.",
+    "selectors": {
+      "meta[name=citation_title]": [{"text": "", "attributes": {"content": "Fixture article"}}],
+      "meta[name=citation_doi]": [{"text": "", "attributes": {"content": "10.1234/fixture"}}]
+    }
+  },
+  "selected_ids": []
+}

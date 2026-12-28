@@ -1,0 +1,2260 @@
+//! Native, self-contained literature units. SQLite is a disposable projection;
+//! immutable revision manifests and files under units/<UUID> are authoritative.
+use anyhow::{anyhow, bail, ensure, Context, Result};
+use fs2::FileExt;
+use rusqlite::{params, Connection};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File, OpenOptions},
+    io::{self, Read, Write},
+    path::{Path, PathBuf},
+};
+use uuid::Uuid;
+use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
+
+mod adoption;
+mod agent_source;
+pub use agent_source::{AgentSourceLocator, AgentSourceSelection, AgentSourceSnapshot};
+mod evidence_note;
+pub use evidence_note::{EvidenceNoteReceipt, VerifiedSourceReceipt, EvidenceSourceCheck, EvidenceVerificationReport};
+mod attachment_resources;
+mod attachment_ingest;
+pub use attachment_ingest::{AttachmentIngestPlan, AttachmentIngestResult, MAX_DIRECT_ATTACHMENT_BYTES, MAX_STAGED_ATTACHMENT_BYTES, original_attachment_media_type};
+pub use attachment_resources::{AttachmentResource, AttachmentRange, MAX_ATTACHMENT_RESOURCE_RANGE, MAX_ATTACHMENT_RESOURCE_SOURCE};
+mod library_location;
+pub use library_location::default_library_root;
+mod backup;
+pub use adoption::{AdoptMergedPreview, AdoptMergedResult};
+pub mod identifier;
+mod index;
+mod maintenance;
+mod metadata_ingest;
+mod metadata_edit_batch;
+pub use metadata_edit_batch::{MetadataEditState, MetadataEditTerminal, MetadataEditEntryStatus, MetadataEditBatchStatus, METADATA_EDIT_BATCH_MAX};
+#[cfg(test)]
+mod durable_resource_tests;
+pub use metadata_ingest::{new_metadata_batch_operation_id, MetadataBatchEntry, MetadataBatchEntryState, MetadataBatchOrigin, MetadataBatchReceipt, MetadataBatchRecord, MetadataBatchStatus, METADATA_BATCH_MAX_ITEMS, METADATA_BATCH_MAX_BYTES};
+mod organization;
+mod organization_merge;
+pub use organization::{
+    canonical_organization_snapshot, collection_id_from_membership, collection_membership_key,
+    collection_path_hint, inspect_organization_control, organization_content_digest,
+    CollectionDefinition, LibraryOrganization, OrganizationControlInfo,
+    OrganizationControlMergeRequest, OrganizationMergeAudit, OrganizationSnapshot,
+    SavedSearchDefinition,
+};
+pub use organization_merge::{
+    preview_organization_merge, preview_organization_merge_with_choices,
+    resolve_organization_merge, OrganizationConflict, OrganizationConflictKind,
+    OrganizationMergeChoice, OrganizationMergePreview,
+};
+mod semantic_merge;
+pub use semantic_merge::{
+    inspect_unit_head, unit_inventory_digest, MergeBaseSide, MergeBranch, UnitConflict,
+    UnitConflictKind, UnitMergeChoice, UnitMergePreview, UnitMergeResult,
+};
+pub mod ocr_corrections;
+mod rich_notes;
+mod note_backlinks;
+pub use note_backlinks::{BacklinkIndexReport,NoteLinkTarget, NoteBacklinkQuery, NoteBacklinkCursor, NoteBacklink, NoteBacklinkPage};
+pub use ocr_corrections::OcrCorrectionRecord;
+mod sparse;
+pub use sparse::VerificationCacheReport;
+mod unit_pack;
+pub use backup::{
+    verify_library_snapshot, LibraryRestoreReport, LibrarySnapshotCatalog, SnapshotUnit,
+};
+pub use index::{CurrentManifestWitness,DesktopSortField,DesktopSortDirection,DesktopSort,DesktopCursor,DesktopItemRow,DesktopItemPage,
+    public_item_url,
+    InitialProjectionProfile, IndexProfile, IndexRefresh, IndexStatus, ItemPage, DeletedItemPage, ListCursor, PageText, PdfIndexOptions, PdfIndexOcrOptions, PdfIndexCursor, PdfIndexProgress, PdfPageReceipt, PdfPageReceiptKind, SearchHit, SearchKind,
+    SearchQuery, PlaintextIndexCursor, PlaintextIndexProgress, SemanticIndexCursor, SemanticIndexProgress, SemanticPosition, SourceCoverage, SourceCoverageKind, SourceCoverageState, SourceCoverageRange, SourceCoverageSummary,
+};
+pub use maintenance::{
+    inspect_unit_directory, BatchMetadataReport, DuplicateGroup, FacetKind, FacetValue,
+    MergePreview, MergeReport, MetadataChange, MetadataPatch, UnitDirectoryInfo,
+};
+pub use rich_notes::{NoteHistoryEntry, NoteResource, NoteResourceInput};
+pub use unit_pack::{
+    inspect_unit_pack_directory, inspect_unit_pack_head, inspect_unit_pack_logical_inventory,
+    inspect_unit_pack_transport_inventory, unit_pack_inventory_digest, UNIT_HEAD_FILE,
+    UNIT_META_FILE,
+};
+
+pub const FORMAT_VERSION: u32 = 1;
+pub const UNIT_FORMAT_MAGIC: &str = "LIT-LITERATURE-UNIT";
+const MAX_PACKAGE_BYTES: u64 = 128 * 1024 * 1024 * 1024;
+const MAX_PACKAGE_ENTRIES: usize = 200_000;
+const MAX_JSON_BYTES: u64 = 64 * 1024 * 1024;
+
+#[derive(Debug, Clone, Serialize, Deserialize, Default, PartialEq, Eq)]
+#[serde(default)]
+pub struct Metadata {
+    pub creators: Vec<String>,
+    pub tags: Vec<String>,
+    pub collections: Vec<String>,
+    pub doi: Option<String>,
+    pub date: Option<String>,
+    pub publication: Option<String>,
+    pub item_type: Option<String>,
+    pub url: Option<String>,
+    pub abstract_text: Option<String>,
+    pub extra: BTreeMap<String, String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct StoredFile {
+    pub relative_path: String,
+    pub sha256: String,
+    pub size: u64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Attachment {
+    pub id: String,
+    pub file_name: String,
+    pub relative_path: String,
+    pub sha256: String,
+    pub size: u64,
+    pub media_type: String,
+    #[serde(default = "one")]
+    pub version: u64,
+    /// The files required for an offline HTML snapshot; includes the entry file.
+    #[serde(default)]
+    pub resources: Vec<StoredFile>,
+}
+fn one() -> u64 {
+    1
+}
+impl Attachment {
+    fn stored_file(&self) -> StoredFile {
+        StoredFile {
+            relative_path: self.relative_path.clone(),
+            sha256: self.sha256.clone(),
+            size: self.size,
+        }
+    }
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Note {
+    pub id: String,
+    pub text: String,
+    pub relative_path: String,
+    pub sha256: String,
+    pub size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub document: Option<StoredFile>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub resources: Vec<NoteResource>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub evidence: Option<EvidenceNoteReceipt>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct AnnotationInput {
+    pub attachment_id: String,
+    #[serde(default)]
+    pub kind: String,
+    pub text: String,
+    #[serde(default)]
+    pub comment: String,
+    #[serde(default)]
+    pub page: Option<u32>,
+    #[serde(default)]
+    pub timestamp_ms: Option<u64>,
+    #[serde(default)]
+    pub anchor: serde_json::Value,
+    #[serde(default)]
+    pub color: Option<String>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct Annotation {
+    pub id: String,
+    pub attachment_id: String,
+    pub attachment_version: u64,
+    pub kind: String,
+    pub text: String,
+    pub comment: String,
+    pub page: Option<u32>,
+    pub timestamp_ms: Option<u64>,
+    pub anchor: serde_json::Value,
+    pub color: Option<String>,
+    pub relative_path: String,
+    pub sha256: String,
+    pub size: u64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct Delta {
+    pub id: String,
+    pub attachment_id: String,
+    pub attachment_version: u64,
+    pub file_name: String,
+    pub relative_path: String,
+    pub sha256: String,
+    pub size: u64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+pub struct UnitManifest {
+    pub format_version: u32,
+    pub id: String,
+    pub title: String,
+    pub revision: u64,
+    pub parent_revision: Option<u64>,
+    #[serde(default)]
+    pub deleted: bool,
+    #[serde(default)]
+    pub metadata: Metadata,
+    #[serde(default)]
+    pub attachments: Vec<Attachment>,
+    #[serde(default)]
+    pub notes: Vec<Note>,
+    #[serde(default)]
+    pub annotations: Vec<Annotation>,
+    #[serde(default)]
+    pub deltas: Vec<Delta>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub merge_branches: Vec<MergeBranch>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub ocr_corrections: Vec<OcrCorrectionRecord>,
+}
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ItemSummary {
+    pub id: String,
+    pub title: String,
+    pub revision: u64,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct UnitHeader {
+    format: String,
+    format_version: u32,
+    id: String,
+}
+
+/// Concurrent read-only view of finalized unit manifests. Does not open SQLite,
+/// acquire the exclusive writer lock, or create files.
+pub struct LibraryReader {
+    root: PathBuf,
+}
+impl LibraryReader {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        let root = fs::canonicalize(path.as_ref())?;
+        checked_dir(&root.join("units"))?;
+        Ok(Self { root })
+    }
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+    pub fn load(&self, id: &str) -> Result<UnitManifest> {
+        let state = index::reader_db(&self.root)
+            .and_then(|db| index::projection_state(&db, id).ok().flatten());
+        index::load_current(&self.root, id, state)
+    }
+    pub fn list(&self) -> Result<Vec<ItemSummary>> {
+        self.search("")
+    }
+    pub fn search(&self, query: &str) -> Result<Vec<ItemSummary>> {
+        if let Some(db) = index::reader_db(&self.root) {
+            return index::search_items(&db, query);
+        }
+        let mut db = index::open_db(Path::new(":memory:"))?;
+        index::refresh_memory(&mut db, &self.root)?;
+        index::search_items(&db, query)
+    }
+}
+pub struct Library {
+    root: PathBuf,
+    db: Connection,
+    // Lock held for the entire lifetime, including index rebuilding. Never wait indefinitely.
+    _writer_lock: File,
+    warnings: Vec<String>,
+    last_refresh: IndexRefresh,
+}
+impl Library {
+    pub fn open(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_mode(path.as_ref(), false)
+    }
+    /// First actionable startup: project only metadata/facets of missing units.
+    /// Call complete_index_step in bounded batches; until then full-text results are incomplete.
+    pub fn open_metadata_ready(path: impl AsRef<Path>) -> Result<Self> {
+        Self::open_mode(path.as_ref(), true)
+    }
+    fn open_mode(path: &Path, metadata_only: bool) -> Result<Self> {
+        fs::create_dir_all(path)?;
+        let root = fs::canonicalize(path)?;
+        fs::create_dir_all(root.join("units"))?;
+        fs::create_dir_all(root.join("staging"))?;
+        checked_dir(&root.join("units"))?;
+        checked_dir(&root.join("staging"))?;
+        let lock = OpenOptions::new()
+            .create(true)
+            .read(true)
+            .write(true)
+            .truncate(false)
+            .open(root.join(".writer.lock"))?;
+        lock.try_lock_exclusive()
+            .context("Library is already in use by another writer")?;
+        let migrated = unit_pack::recover_migrations(&root)?;
+        let recovered = adoption::recover_pending(&root)?;
+        let dbpath = root.join("library.sqlite");
+        let mut db = open_index_recover(&dbpath)?;
+        if !recovered.is_empty() || !migrated.is_empty() {
+            let ids = recovered
+                .iter()
+                .map(|r| r.unit_id.clone())
+                .chain(migrated.into_iter())
+                .collect::<Vec<_>>();
+            if let Err(e) = index::invalidate_units(&db, &ids) {
+                if !index::is_corruption(&e) {
+                    return Err(e);
+                }
+                drop(db);
+                preserve_index(&dbpath)?;
+                db = index::open_db(&dbpath)?;
+                index::invalidate_units(&db, &ids)?;
+            }
+        }
+        let mut lib = Self {
+            root,
+            db,
+            _writer_lock: lock,
+            warnings: Vec::new(),
+            last_refresh: IndexRefresh::default(),
+        };
+        if let Err(e) = lib.open_index_refresh(metadata_only) {
+            if !index::is_corruption(&e) {
+                return Err(e);
+            }
+            // Drop SQLite handles before moving the damaged derived database (Windows).
+            lib.db = Connection::open_in_memory()?;
+            preserve_index(&dbpath)?;
+            lib.db = index::open_db(&dbpath)?;
+            lib.open_index_refresh(metadata_only)?;
+        }
+        adoption::finish_pending(&lib.root, &recovered)?;
+        for recovery in &recovered {
+            if !recovery.adopted {
+                lib.warnings.push(format!("canonical adoption for {} rolled back; staged evidence preserved in recovery/rolled-back",recovery.unit_id));
+            }
+        }
+        Ok(lib)
+    }
+
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+    pub fn warnings(&self) -> &[String] {
+        &self.warnings
+    }
+    pub fn last_index_refresh(&self) -> &IndexRefresh {
+        &self.last_refresh
+    }
+    pub fn unit_path(&self, id: &str) -> Result<PathBuf> {
+        validate_id(id)?;
+        let p = self.root.join("units").join(id);
+        checked_dir(&p)?;
+        Ok(p)
+    }
+
+    pub fn create(&mut self, title: &str) -> Result<String> {
+        self.create_with_metadata(title, Metadata::default())
+    }
+    pub fn create_with_metadata(&mut self, title: &str, metadata: Metadata) -> Result<String> {
+        self.create_with_metadata_and_id(title, metadata, &Uuid::new_v4().to_string())
+    }
+
+    /// Create a new, never-before-existing canonical unit identity. Intended
+    /// for a caller that already durably assigned an operation identity before
+    /// publication (e.g. an authenticated browser capture retry). It uses the
+    /// same immutable stage publication and exclusive library writer lock as
+    /// ordinary creation; it never edits, adopts or resurrects existing units.
+    pub fn create_with_metadata_and_id(
+        &mut self,
+        title: &str,
+        metadata: Metadata,
+        id: &str,
+    ) -> Result<String> {
+        validate_id(id)?;
+        let id = id.to_owned();
+        let target = self.root.join("units").join(&id);
+        let ensure_absent = || -> Result<()> {
+            match fs::symlink_metadata(&target) {
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+                Ok(_) => bail!("native unit identity already exists"),
+                Err(e) => Err(e.into()),
+            }
+        };
+        ensure_absent()?;
+        ensure!(!title.trim().is_empty(), "title cannot be empty");
+        ensure!(
+            !metadata.extra.keys().any(|k| k.starts_with("lit.merge/")),
+            "reserved metadata keys"
+        );
+        let stage = Stage::new(&self.root)?;
+        unit_pack::initialize(&stage.path)?;
+        let header = UnitHeader {
+            format: UNIT_FORMAT_MAGIC.into(),
+            format_version: FORMAT_VERSION,
+            id: id.clone(),
+        };
+        let mut raw = serde_json::to_vec_pretty(&header)?;
+        raw.push(b'\n');
+        store_bytes(&stage.path, "unit.json", &raw)?;
+        for subdir in ["attachments", "notes", "annotations", "changes"] {
+            fs::create_dir_all(stage.path.join(subdir))?;
+        }
+        let m = UnitManifest {
+            format_version: FORMAT_VERSION,
+            id: id.clone(),
+            title: title.trim().to_owned(),
+            revision: 1,
+            parent_revision: None,
+            deleted: false,
+            metadata,
+            attachments: Vec::new(),
+            notes: Vec::new(),
+            annotations: Vec::new(),
+            deltas: Vec::new(),
+            merge_branches: Vec::new(),
+            ocr_corrections: Vec::new(),
+        };
+        publish_revision(&stage.path, &m)?;
+        sync_tree_directories(&stage.path)?;
+        // Recheck the exact authority path under the writer lock before the
+        // immutable directory rename. A symlink/dangling link or tombstone
+        // is an existing identity, never a new local unit.
+        ensure_absent()?;
+        self.begin_mutation()?;
+        fs::rename(&stage.path, &target)?;
+        sync_dir(&self.root.join("units"))?;
+        self.project(&m)?;
+        Ok(id)
+    }
+
+    /// Indexed IDs of native units, including tombstones. The caller must verify each
+    /// unit inventory before transport; corrupt/blocked entries are not silently skipped.
+    pub fn list_unit_ids(&self) -> Result<Vec<String>> {
+        let status = self.index_status()?;
+        let derived_only = self.projection_has_only_verified_derived_source_warnings()?;
+        ensure!(
+            status.complete || derived_only,
+            "index projection incomplete; reconcile before syncing"
+        );
+        if !derived_only {
+            ensure!(
+                self.warnings.is_empty(),
+                "index contains blocked unit warnings; reconcile before syncing"
+            );
+        }
+        let ids = {
+            let mut stmt = self.db.prepare("SELECT id FROM unit_projection ORDER BY id")?;
+            let rows = stmt.query_map([], |r| r.get::<_, String>(0))?;
+            rows.collect::<rusqlite::Result<Vec<_>>>()?
+        };
+        if derived_only {
+            ensure!(
+                ids == self.list_authoritative_unit_ids_for_recovery()?,
+                "derived source warning with incomplete authoritative unit identity; reconcile before syncing"
+            );
+        }
+        Ok(ids)
+    }
+    pub fn list(&self) -> Result<Vec<ItemSummary>> {
+        let mut s = self
+            .db
+            .prepare("SELECT id,title,revision FROM items ORDER BY title COLLATE NOCASE,id")?;
+        let rows = s.query_map([], |r| {
+            Ok(ItemSummary {
+                id: r.get(0)?,
+                title: r.get(1)?,
+                revision: r.get(2)?,
+            })
+        })?;
+        Ok(rows.collect::<rusqlite::Result<Vec<_>>>()?)
+    }
+
+    /// Token-ranked and exact CJK fallback search over the native projection.
+    pub fn search(&self, query: &str) -> Result<Vec<ItemSummary>> {
+        index::search_items(&self.db, query)
+    }
+    pub fn load(&self, id: &str) -> Result<UnitManifest> {
+        index::load_current(&self.root, id, index::projection_state(&self.db, id)?)
+    }
+    /// Ordinary edits must never mutate a tombstoned current unit, even
+    /// by creating an uncommitted resource before the revision is rejected.
+    /// Explicit restore and authenticated merge use their own reviewed path.
+    fn load_live_for_edit(&self, id: &str) -> Result<UnitManifest> {
+        let m = self.load(id)?;
+        ensure!(!m.deleted, "unit is deleted; restore a historical revision before editing");
+        Ok(m)
+    }
+
+    /// Load an immutable historical revision.
+    pub fn load_revision(&self, id: &str, revision: u64) -> Result<UnitManifest> {
+        let unit = self.unit_path(id)?;
+        let m: UnitManifest = read_unit_json(&unit, &revision_path(revision))?;
+        ensure!(
+            m.id == id && m.revision == revision,
+            "historical manifest identity mismatch"
+        );
+        validate_manifest(&m)?;
+        Ok(m)
+    }
+    /// Soft deletion: preserve this unit and its retained history but remove it from active indexes.
+    pub fn delete(&mut self, id: &str) -> Result<()> {
+        let mut m = self.load(id)?;
+        if m.deleted {
+            return Ok(());
+        }
+        m.deleted = true;
+        self.commit(m)
+    }
+    /// Restore a historical state as a new immutable revision. Never deletes newer revisions.
+    pub fn restore_revision(&mut self, id: &str, revision: u64) -> Result<()> {
+        self.verify_unit(id)?;
+        let latest = self.load(id)?;
+        let mut m = self.load_revision(id, revision)?;
+        m.revision = latest.revision;
+        m.parent_revision = latest.parent_revision;
+        m.deleted = false;
+        m.merge_branches = latest.merge_branches;
+        self.commit(m)
+    }
+
+    pub fn set_metadata(&mut self, id: &str, metadata: Metadata) -> Result<()> {
+        let mut m = self.load_live_for_edit(id)?;
+        let receipts = |d: &Metadata| {
+            d.extra
+                .iter()
+                .filter(|(k, _)| k.starts_with("lit.merge/"))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        ensure!(
+            receipts(&m.metadata) == receipts(&metadata),
+            "reserved merge receipts cannot be changed"
+        );
+        m.metadata = metadata;
+        self.commit(m)
+    }
+    /// Atomically replace title/metadata at the expected native unit revision.
+    /// Used by versioned plugin calls to prevent split saves and stale writes.
+    pub fn set_item_fields(
+        &mut self,
+        id: &str,
+        expected_revision: u64,
+        title: Option<&str>,
+        metadata: Metadata,
+    ) -> Result<()> {
+        let mut m = self.load(id)?;
+        ensure!(
+            !m.deleted && m.revision == expected_revision,
+            "stale item revision"
+        );
+        let receipts = |d: &Metadata| {
+            d.extra
+                .iter()
+                .filter(|(k, _)| k.starts_with("lit.merge/"))
+                .map(|(k, v)| (k.clone(), v.clone()))
+                .collect::<BTreeMap<_, _>>()
+        };
+        ensure!(
+            receipts(&m.metadata) == receipts(&metadata),
+            "reserved merge receipts cannot be changed"
+        );
+        if let Some(title) = title {
+            ensure!(!title.trim().is_empty(), "title cannot be empty");
+            m.title = title.trim().into();
+        }
+        m.metadata = metadata;
+        self.commit(m)
+    }
+    pub fn set_title(&mut self, id: &str, title: &str) -> Result<()> {
+        ensure!(!title.trim().is_empty(), "title cannot be empty");
+        let mut m = self.load_live_for_edit(id)?;
+        m.title = title.trim().to_owned();
+        self.commit(m)
+    }
+    pub fn add_attachment(&mut self, id: &str, path: &Path) -> Result<()> {
+        let root = self.unit_path(id)?;
+        let mut m = self.load_live_for_edit(id)?;
+        let original_name = file_name(path)?;
+        let aid = Uuid::new_v4().to_string();
+        let relative_path = format!("attachments/{aid}-v1{}", safe_extension(path));
+        let f = store_file(&root, &relative_path, path)?;
+        m.attachments.push(Attachment {
+            id: aid,
+            file_name: original_name,
+            relative_path,
+            sha256: f.sha256,
+            size: f.size,
+            version: 1,
+            media_type: mime_guess::from_path(path)
+                .first_or_octet_stream()
+                .to_string(),
+            resources: Vec::new(),
+        });
+        self.commit(m)
+    }
+
+    /// Import a directory containing an index.html, preserving relative resource paths.
+    /// If given an HTML file with a parent folder, import that folder as its snapshot.
+    /// Callers must pass a dedicated snapshot directory rather than a broad user directory.
+    pub fn add_snapshot(&mut self, id: &str, path: &Path) -> Result<()> {
+        let mut m = self.load_live_for_edit(id)?;
+        let entry = if path.is_dir() {
+            path.join("index.html")
+        } else {
+            path.to_path_buf()
+        };
+        ensure!(entry.is_file(), "snapshot HTML entry is missing");
+        let source_root = entry
+            .parent()
+            .ok_or_else(|| anyhow!("snapshot has no parent directory"))?;
+        checked_dir(source_root)?;
+        let entry_name = file_name(&entry)?;
+        let prefix = format!("attachments/{}-v1", Uuid::new_v4());
+        let root = self.unit_path(id)?;
+        let mut source_files = Vec::new();
+        collect_source_files(source_root, source_root, &mut source_files)?;
+        ensure!(!source_files.is_empty(), "empty HTML snapshot");
+        ensure!(
+            source_files.len() <= MAX_PACKAGE_ENTRIES,
+            "too many snapshot files"
+        );
+        let mut resources = Vec::new();
+        for (rel, src) in source_files {
+            resources.push(store_file(&root, &format!("{prefix}/{rel}"), &src)?);
+        }
+        let relative_path = format!("{prefix}/{entry_name}");
+        let primary = resources
+            .iter()
+            .find(|f| f.relative_path == relative_path)
+            .ok_or_else(|| anyhow!("snapshot entry was not imported"))?
+            .clone();
+        m.attachments.push(Attachment {
+            id: prefix
+                .trim_start_matches("attachments/")
+                .trim_end_matches("-v1")
+                .to_owned(),
+            file_name: entry_name,
+            relative_path,
+            sha256: primary.sha256,
+            size: primary.size,
+            version: 1,
+            media_type: "text/html".into(),
+            resources,
+        });
+        self.commit(m)
+    }
+
+    pub fn add_note(&mut self, id: &str, text: &str) -> Result<()> {
+        let root = self.unit_path(id)?;
+        let mut m = self.load_live_for_edit(id)?;
+        let nid = Uuid::new_v4().to_string();
+        let f = store_bytes(&root, &format!("notes/{nid}.md"), text.as_bytes())?;
+        m.notes.push(Note {
+            id: nid,
+            text: text.to_owned(),
+            relative_path: f.relative_path,
+            sha256: f.sha256,
+            size: f.size,
+            document: None,
+            resources: vec![],
+            evidence: None,
+        });
+        self.commit(m)
+    }
+
+    pub fn update_note(&mut self, id: &str, note_id: &str, text: &str) -> Result<()> {
+        let root = self.unit_path(id)?;
+        let mut m = self.load_live_for_edit(id)?;
+        let note = m
+            .notes
+            .iter_mut()
+            .find(|n| n.id == note_id)
+            .ok_or_else(|| anyhow!("unknown note"))?;
+        ensure!(
+            note.document.is_none(),
+            "structured note requires update_structured_note"
+        );
+        let f = store_bytes(
+            &root,
+            &format!("notes/{note_id}-{}.md", Uuid::new_v4()),
+            text.as_bytes(),
+        )?;
+        if note.text != text { note.evidence = None; }
+        note.text = text.to_owned();
+        note.relative_path = f.relative_path;
+        note.sha256 = f.sha256;
+        note.size = f.size;
+        self.commit(m)
+    }
+
+    pub fn add_annotation(&mut self, id: &str, input: AnnotationInput) -> Result<()> {
+        let root = self.unit_path(id)?;
+        let mut m = self.load_live_for_edit(id)?;
+        let attachment = m
+            .attachments
+            .iter()
+            .find(|a| a.id == input.attachment_id)
+            .ok_or_else(|| anyhow!("unknown attachment"))?;
+        let aid = Uuid::new_v4().to_string();
+        let av = attachment.version;
+        let f = store_bytes(
+            &root,
+            &format!("annotations/{aid}.json"),
+            &serde_json::to_vec_pretty(&input)?,
+        )?;
+        m.annotations.push(Annotation {
+            id: aid,
+            attachment_id: input.attachment_id,
+            attachment_version: av,
+            kind: input.kind,
+            text: input.text,
+            comment: input.comment,
+            page: input.page,
+            timestamp_ms: input.timestamp_ms,
+            anchor: input.anchor,
+            color: input.color,
+            relative_path: f.relative_path,
+            sha256: f.sha256,
+            size: f.size,
+        });
+        self.commit(m)
+    }
+
+    /// Edit a stable annotation ID; write a new immutable annotation record.
+    pub fn update_annotation(
+        &mut self,
+        id: &str,
+        annotation_id: &str,
+        input: AnnotationInput,
+    ) -> Result<()> {
+        let root = self.unit_path(id)?;
+        let mut m = self.load(id)?;
+        ensure!(!m.deleted, "unit is deleted");
+        let av = m
+            .attachments
+            .iter()
+            .find(|a| a.id == input.attachment_id)
+            .ok_or_else(|| anyhow!("unknown attachment"))?
+            .version;
+        let index = m
+            .annotations
+            .iter()
+            .position(|a| a.id == annotation_id)
+            .ok_or_else(|| anyhow!("unknown annotation"))?;
+        let f = store_bytes(
+            &root,
+            &format!("annotations/{annotation_id}-{}.json", Uuid::new_v4()),
+            &serde_json::to_vec_pretty(&input)?,
+        )?;
+        m.annotations[index] = Annotation {
+            id: annotation_id.into(),
+            attachment_id: input.attachment_id,
+            attachment_version: av,
+            kind: input.kind,
+            text: input.text,
+            comment: input.comment,
+            page: input.page,
+            timestamp_ms: input.timestamp_ms,
+            anchor: input.anchor,
+            color: input.color,
+            relative_path: f.relative_path,
+            sha256: f.sha256,
+            size: f.size,
+        };
+        self.commit(m)
+    }
+    pub fn remove_annotation(&mut self, id: &str, annotation_id: &str) -> Result<()> {
+        let mut m = self.load(id)?;
+        ensure!(!m.deleted, "unit is deleted");
+        let len = m.annotations.len();
+        m.annotations.retain(|a| a.id != annotation_id);
+        ensure!(m.annotations.len() != len, "unknown annotation");
+        self.commit(m)
+    }
+    pub fn remove_note(&mut self, id: &str, note_id: &str) -> Result<()> {
+        let mut m = self.load(id)?;
+        ensure!(!m.deleted, "unit is deleted");
+        let len = m.notes.len();
+        m.notes.retain(|n| n.id != note_id);
+        ensure!(m.notes.len() != len, "unknown note");
+        self.commit(m)
+    }
+    /// Explicitly remove an attachment and its dependent current annotations/deltas.
+    /// All prior bytes and records remain in historical revisions.
+    pub fn remove_attachment(
+        &mut self,
+        id: &str,
+        attachment_id: &str,
+        include_dependents: bool,
+    ) -> Result<()> {
+        let mut m = self.load(id)?;
+        ensure!(!m.deleted, "unit is deleted");
+        ensure!(
+            m.attachments.iter().any(|a| a.id == attachment_id),
+            "unknown attachment"
+        );
+        if !include_dependents {
+            ensure!(
+                !m.annotations
+                    .iter()
+                    .any(|a| a.attachment_id == attachment_id)
+                    && !m.deltas.iter().any(|d| d.attachment_id == attachment_id)
+                    && !m
+                        .ocr_corrections
+                        .iter()
+                        .any(|c| c.attachment_id == attachment_id),
+                "attachment has dependents; explicit choice required"
+            );
+        } else {
+            m.annotations.retain(|a| a.attachment_id != attachment_id);
+            m.deltas.retain(|d| d.attachment_id != attachment_id);
+            m.ocr_corrections
+                .retain(|c| c.attachment_id != attachment_id);
+        }
+        m.attachments.retain(|a| a.id != attachment_id);
+        self.commit(m)
+    }
+
+    /// Record a separate display version or modification artifact. No PDF bytes are mutated or rewritten.
+    pub fn add_delta(&mut self, id: &str, attachment_id: &str, path: &Path) -> Result<()> {
+        let root = self.unit_path(id)?;
+        let mut m = self.load_live_for_edit(id)?;
+        let a = m
+            .attachments
+            .iter()
+            .find(|a| a.id == attachment_id)
+            .ok_or_else(|| anyhow!("unknown attachment"))?;
+        let did = Uuid::new_v4().to_string();
+        let f = store_file(
+            &root,
+            &format!("changes/{did}{}", safe_extension(path)),
+            path,
+        )?;
+        m.deltas.push(Delta {
+            id: did,
+            attachment_id: attachment_id.into(),
+            attachment_version: a.version,
+            file_name: file_name(path)?,
+            relative_path: f.relative_path,
+            sha256: f.sha256,
+            size: f.size,
+        });
+        self.commit(m)
+    }
+
+    /// Export a complete immutable history to a new .lit ZIP64 container.
+    /// Exports never silently overwrite an existing file.
+    pub fn export_lit(&self, id: &str, path: &Path) -> Result<()> {
+        ensure!(
+            path.extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("lit")),
+            "export requires .lit suffix"
+        );
+        let (parent_path, destination_path) = protected_unit_export_target(&self.root, path)?;
+        let parent = parent_path.as_path();
+        let path = destination_path.as_path();
+        let unit = self.unit_path(id)?;
+        let (_, logical) = verify_directory(&unit)?;
+        let inventory = if unit_pack::is_packed(&unit) {
+            unit_pack::physical_inventory(&unit, &logical, true)?
+        } else {
+            logical
+        };
+        let temp = parent.join(format!(".{}.lit.tmp", Uuid::new_v4()));
+        let result = (|| -> Result<()> {
+            let file = create_new(&temp)?;
+            let mut zip = ZipWriter::new(file);
+            let mut buffer = vec![0u8; 1024 * 1024];
+            for (rel, expected) in &inventory {
+                let mime = mime_guess::from_path(rel).first_or_octet_stream();
+                // Keep the compressed representation admissible under our own
+                // expanded-size/ratio limits even for highly repetitive text.
+                let ext = Path::new(rel)
+                    .extension()
+                    .and_then(|e| e.to_str())
+                    .unwrap_or("")
+                    .to_ascii_lowercase();
+                let compress = expected.size <= 64 * 1024 * 1024
+                    && (mime.type_().as_str() == "text"
+                        || matches!(
+                            ext.as_str(),
+                            "json"
+                                | "md"
+                                | "xml"
+                                | "svg"
+                                | "js"
+                                | "mjs"
+                                | "css"
+                                | "html"
+                                | "htm"
+                                | "yaml"
+                                | "yml"
+                                | "csv"
+                                | "toml"
+                        ));
+                let method = if compress {
+                    CompressionMethod::Deflated
+                } else {
+                    CompressionMethod::Stored
+                };
+                zip.start_file(
+                    rel,
+                    SimpleFileOptions::default()
+                        .compression_method(method)
+                        .large_file(true),
+                )?;
+                let mut input = unit_file_reader(&unit, rel)?.take(expected.size.saturating_add(
+                    if rel == UNIT_META_FILE || rel == UNIT_HEAD_FILE {
+                        0
+                    } else {
+                        1
+                    },
+                ));
+                let mut sha = Sha256::new();
+                let mut copied = 0u64;
+                loop {
+                    let n = input.read(&mut buffer)?;
+                    if n == 0 {
+                        break;
+                    }
+                    copied = copied
+                        .checked_add(n as u64)
+                        .ok_or_else(|| anyhow!("export size overflow"))?;
+                    ensure!(copied <= expected.size, "unit file changed during export");
+                    sha.update(&buffer[..n]);
+                    zip.write_all(&buffer[..n])?;
+                }
+                ensure!(
+                    copied == expected.size && hex::encode(sha.finalize()) == expected.sha256,
+                    "unit file changed during export"
+                );
+            }
+            zip.finish()?.sync_all()?;
+            ensure!(!path.exists(), "export destination already exists");
+            // Hard-link from a temporary file in the destination directory publishes atomically
+            // without ever replacing an existing destination. This is not a cross-unit link.
+            if fs::hard_link(&temp, path).is_err() {
+                let mut dest = create_new(path)?;
+                if let Err(err) =
+                    io::copy(&mut File::open(&temp)?, &mut dest).and_then(|_| dest.sync_all())
+                {
+                    drop(dest);
+                    let _ = fs::remove_file(path);
+                    return Err(err.into());
+                }
+            }
+            sync_dir(parent)?;
+            Ok(())
+        })();
+        let _ = fs::remove_file(&temp);
+        result
+    }
+
+    pub fn import_lit(&mut self, path: &Path) -> Result<String> {
+        self.import_lit_checked(path, None)
+    }
+    /// Verify and import a package only if its authenticated/expected unit identity agrees.
+    /// The expected ID must come from the caller's trusted commit or transport metadata.
+    pub fn import_lit_expected(&mut self, path: &Path, expected_id: &str) -> Result<String> {
+        validate_id(expected_id)?;
+        self.import_lit_checked(path, Some(expected_id))
+    }
+    fn import_lit_checked(&mut self, path: &Path, expected_id: Option<&str>) -> Result<String> {
+        let stage = Stage::new(&self.root)?;
+        let mut source = File::open(path)?;
+        let mut magic = [0u8; 4];
+        source
+            .read_exact(&mut magic)
+            .context("not a LIT file (truncated header)")?;
+        ensure!(&magic == b"PK\x03\x04", "not a LIT literature unit (expected ZIP local file header; legacy Microsoft Reader .lit is unsupported)");
+        drop(source);
+        let mut zip = ZipArchive::new(File::open(path)?)?;
+        ensure!(zip.len() <= MAX_PACKAGE_ENTRIES, "too many archive entries");
+        let mut total = 0u64;
+        let mut seen = BTreeSet::new();
+        let mut actual_files = BTreeSet::new();
+        for idx in 0..zip.len() {
+            let mut entry = zip.by_index(idx)?;
+            let raw = entry.name().to_string();
+            let is_dir = entry.is_dir();
+            let rel = if is_dir {
+                raw.strip_suffix('/').unwrap_or(&raw)
+            } else {
+                &raw
+            };
+            validate_relative(rel)?;
+            ensure!(
+                seen.insert(rel.to_lowercase()),
+                "duplicate ZIP entry: {rel}"
+            );
+            // No symlinks or device nodes even if the ZIP tries to mark an entry as such.
+            if let Some(mode) = entry.unix_mode() {
+                let kind = mode & 0o170000;
+                ensure!(
+                    kind == 0 || kind == 0o100000 || (is_dir && kind == 0o040000),
+                    "unsupported ZIP entry type"
+                );
+            }
+            let dest = stage.path.join(rel);
+            if is_dir {
+                fs::create_dir_all(&dest)?;
+                continue;
+            }
+            total = total
+                .checked_add(entry.size())
+                .ok_or_else(|| anyhow!("archive size overflow"))?;
+            ensure!(
+                total <= MAX_PACKAGE_BYTES,
+                "archive exceeds expanded size limit"
+            );
+            ensure!(
+                entry.size() <= 64 * 1024 * 1024
+                    || entry.size() / entry.compressed_size().max(1) <= 1000,
+                "archive compression ratio exceeds limit"
+            );
+            fs::create_dir_all(dest.parent().unwrap())?;
+            let mut file = create_new(&dest)?;
+            let limit = entry.size();
+            let copied = io::copy(&mut (&mut entry).take(limit.saturating_add(1)), &mut file)?;
+            ensure!(copied == limit, "archive entry size mismatch");
+            file.sync_all()?;
+            actual_files.insert(rel.to_owned());
+        }
+        let (latest, inventory) = verify_directory(&stage.path)?;
+        if let Some(expected_id) = expected_id {
+            ensure!(
+                latest.id == expected_id,
+                "package unit ID differs from expected remote identity"
+            );
+        }
+        let expected: BTreeSet<String> = if unit_pack::is_packed(&stage.path) {
+            unit_pack::physical_inventory(&stage.path, &inventory, true)?
+                .into_keys()
+                .collect()
+        } else {
+            inventory.keys().cloned().collect()
+        };
+        ensure!(
+            actual_files == expected,
+            "package contains undeclared or missing files"
+        );
+        self.install_stage(stage, latest, inventory)
+    }
+
+    /// Recover directly from an intact self-contained unit directory (or .lit via import_lit).
+    pub fn recover_unit(&mut self, path: &Path) -> Result<String> {
+        self.recover_unit_checked(path, None)
+    }
+    fn recover_unit_checked(&mut self, path: &Path, expected_id: Option<&str>) -> Result<String> {
+        let (latest, inventory) = verify_directory(path)?;
+        if let Some(id) = expected_id {
+            ensure!(latest.id == id, "unit identity mismatch");
+        }
+        let stage = Stage::new(&self.root)?;
+        if unit_pack::is_packed(path) {
+            unit_pack::copy_physical(path, &stage.path, &inventory)?;
+        } else {
+            for rel in inventory.keys() {
+                copy_unit_file(&stage.path, rel, path, rel)?;
+            }
+        }
+        let (stage_latest, stage_inventory) = verify_directory(&stage.path)?;
+        ensure!(
+            stage_latest == latest && stage_inventory == inventory,
+            "unit changed during recovery"
+        );
+        self.install_stage(stage, latest, inventory)
+    }
+
+    pub fn verify_unit(&self, id: &str) -> Result<()> {
+        let mut identities = BTreeMap::new();
+        let (m, files) =
+            directory_inventory_record(&self.unit_path(id)?, true, Some(&mut identities))?;
+        ensure!(m.id == id, "unit ID mismatch");
+        sparse::remember_verified(&self.root, id, &files, &identities);
+        Ok(())
+    }
+
+    /// Creates a disposable, read-only display copy; never exposes the original as writable.
+    pub fn open_readonly_attachment(
+        &self,
+        id: &str,
+        attachment_id: &str,
+        dir: &Path,
+    ) -> Result<PathBuf> {
+        let unit = self.unit_path(id)?;
+        let m = self.load(id)?;
+        let a = m
+            .attachments
+            .iter()
+            .find(|a| a.id == attachment_id)
+            .ok_or_else(|| anyhow!("attachment not found"))?;
+        ensure!(
+            a.resources.is_empty(),
+            "open HTML snapshot via isolated viewer; a single copy would omit resources"
+        );
+        // Output directories may be newly created; first protect the nearest
+        // existing canonical ancestor so no new path is created in authority.
+        let units = fs::canonicalize(self.root.join("units"))?;
+        ensure!(
+            !dir.components()
+                .any(|c| matches!(c, std::path::Component::ParentDir)),
+            "display directory must not contain parent traversal"
+        );
+        let mut ancestor = dir;
+        loop {
+            let candidate = if ancestor.as_os_str().is_empty() {
+                Path::new(".")
+            } else {
+                ancestor
+            };
+            match fs::symlink_metadata(candidate) {
+                Ok(_) => {
+                    ensure!(
+                        !fs::canonicalize(candidate)?.starts_with(&units),
+                        "display directory is inside authoritative units"
+                    );
+                    break;
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                    ancestor = ancestor
+                        .parent()
+                        .ok_or_else(|| anyhow!("display directory missing ancestor"))?
+                }
+                Err(e) => return Err(e.into()),
+            }
+        }
+        fs::create_dir_all(dir)?;
+        let dir = fs::canonicalize(dir)?;
+        checked_dir(&dir)?;
+        ensure!(
+            !dir.starts_with(&units),
+            "display directory is inside authoritative units"
+        );
+        let name = format!(
+            "{}{}",
+            Uuid::new_v4(),
+            safe_extension(Path::new(&a.file_name))
+        );
+        let target = dir.join(&name);
+        let original = checked_file(&unit, &a.relative_path)?;
+        let identity = unit_file_identity(&unit, &a.relative_path)?;
+        // Create exclusively before claiming ownership of the output. A
+        // random-name collision is not permission to replace/delete it.
+        let mut out = create_new(&target)?;
+        let result = (|| -> Result<()> {
+            // Verify exactly the bytes copied, rather than verifying the
+            // original in a separate earlier read then trusting a later copy.
+            let mut input = File::open(original)?;
+            let mut hash = Sha256::new();
+            let mut size = 0u64;
+            let mut buf = vec![0u8; 1024 * 1024];
+            loop {
+                let n = input.read(&mut buf)?;
+                if n == 0 {
+                    break;
+                }
+                size = size
+                    .checked_add(n as u64)
+                    .ok_or_else(|| anyhow!("display size overflow"))?;
+                ensure!(size <= a.size, "original attachment grew during copying");
+                hash.update(&buf[..n]);
+                out.write_all(&buf[..n])?;
+            }
+            out.sync_all()?;
+            ensure!(
+                size == a.size
+                    && hex::encode(hash.finalize()) == a.sha256
+                    && unit_file_identity(&unit, &a.relative_path)? == identity,
+                "original attachment changed or display checksum mismatch"
+            );
+            Ok(())
+        })();
+        drop(out);
+        if let Err(e) = result {
+            // Only remove the file successfully created exclusively above.
+            let _ = fs::remove_file(&target);
+            return Err(e);
+        }
+        let mut perm = fs::metadata(&target)?.permissions();
+        perm.set_readonly(true);
+        fs::set_permissions(&target, perm)?;
+        sync_dir(&dir)?;
+        Ok(target)
+    }
+
+    /// Rebuild the disposable projection from authority. Damaged units are reported and
+    /// healthy units still indexed, never overwritten or removed.
+    pub fn rebuild_index(&mut self) -> Result<()> {
+        self.last_refresh = index::refresh(&mut self.db, &self.root, true)?;
+        self.warnings = self.last_refresh.warnings.clone();
+        ensure!(
+            self.warnings.is_empty(),
+            "some units could not be indexed: {}",
+            self.warnings.join("; ")
+        );
+        Ok(())
+    }
+    fn open_index_refresh(&mut self, metadata_only: bool) -> Result<()> {
+        self.last_refresh = index::open_refresh(&mut self.db, &self.root, metadata_only)?;
+        self.warnings = self.last_refresh.warnings.clone();
+        Ok(())
+    }
+    fn begin_mutation(&mut self) -> Result<()> {
+        ensure!(
+            !adoption::has_pending(&self.root)?,
+            "pending canonical adoption; reopen library to recover"
+        );
+        index::begin_mutation(&mut self.db, &self.root)
+    }
+    fn refresh_index(&mut self) -> Result<()> {
+        self.last_refresh = index::refresh(&mut self.db, &self.root, false)?;
+        self.warnings = self.last_refresh.warnings.clone();
+        Ok(())
+    }
+    fn project(&mut self, m: &UnitManifest) -> Result<()> {
+        self.warnings=index::project(&self.db,m,&self.root)?;
+        Ok(())
+    }
+    fn commit(&mut self, mut m: UnitManifest) -> Result<()> {
+        let root = self.unit_path(&m.id)?;
+        let prior = self.load(&m.id)?;
+        ensure!(prior.revision == m.revision, "stale unit revision");
+        m.parent_revision = Some(m.revision);
+        m.revision = m
+            .revision
+            .checked_add(1)
+            .ok_or_else(|| anyhow!("revision overflow"))?;
+        validate_manifest(&m)?;
+        self.begin_mutation()?;
+        publish_revision(&root, &m)?;
+        #[cfg(test)] metadata_edit_batch::crash_point("authority_published");
+        self.project(&m)
+            .context("revision stored safely, SQLite projection needs rebuilding")
+    }
+
+    fn install_stage(
+        &mut self,
+        stage: Stage,
+        latest: UnitManifest,
+        inventory: BTreeMap<String, StoredFile>,
+    ) -> Result<String> {
+        let unit = self.root.join("units").join(&latest.id);
+        if unit.exists() {
+            let (current, existing) = verify_directory(&unit)?;
+            if existing == inventory {
+                self.begin_mutation()?;
+                self.project(&current)?;
+                return Ok(latest.id);
+            }
+            // An authenticated transport still may have an older/conflicting branch.
+            // Only a byte-identical prefix of the verified existing history may advance.
+            ensure!(
+                latest.revision > current.revision
+                    && existing
+                        .iter()
+                        .all(|(rel, f)| inventory.get(rel) == Some(f)),
+                "unit {} already exists with divergent or newer history; refusing to overwrite",
+                latest.id
+            );
+            self.begin_mutation()?;
+            let result = fast_forward_unit(
+                &unit,
+                &stage.path,
+                &current,
+                &latest,
+                &existing,
+                &inventory,
+                None,
+            );
+            if let Err(error) = result {
+                // A partial fast-forward can only commit a valid prefix (all resources first,
+                // then individual manifest renames). Refresh projection and preserve every file.
+                let _ = self.refresh_index();
+                return Err(error
+                    .context("fast-forward interrupted; any finalized revision is recoverable"));
+            }
+            self.project(&latest)?;
+            self.verify_unit(&latest.id)?;
+            return Ok(latest.id);
+        }
+        sync_tree_directories(&stage.path)?;
+        self.begin_mutation()?;
+        fs::rename(&stage.path, &unit)?;
+        sync_dir(&self.root.join("units"))?;
+        self.project(&latest)?;
+        self.verify_unit(&latest.id)?;
+        Ok(latest.id)
+    }
+}
+
+/// Fast-forward without replacing any existing bytes. Incoming and existing inventories
+/// have already been completely verified; incoming contains exactly the same earlier manifests.
+fn fast_forward_unit(
+    unit: &Path,
+    incoming: &Path,
+    current: &UnitManifest,
+    latest: &UnitManifest,
+    existing: &BTreeMap<String, StoredFile>,
+    inventory: &BTreeMap<String, StoredFile>,
+    receipt: Option<&sparse::VerifiedReceipt>,
+) -> Result<()> {
+    for (rel, expected) in inventory {
+        if existing.contains_key(rel) || rel.starts_with("revisions/") {
+            continue;
+        }
+        // A prior interrupted fast-forward might have written this immutable resource
+        // but not yet published a manifest. Reuse only a byte-identical regular file.
+        let staged = unit_pack::staging_rel(rel);
+        if unit.join(rel).exists() || (unit_pack::is_packed(unit) && unit.join(&staged).exists()) {
+            let actual = if unit.join(rel).exists() {
+                hash_file(&checked_file(unit, rel)?, rel)?
+            } else {
+                hash_file(&checked_file(unit, &staged)?, rel)?
+            };
+            ensure!(actual == *expected, "uncommitted resource collides: {rel}");
+        } else {
+            ensure!(
+                copy_unit_file(unit, rel, incoming, rel)? == *expected,
+                "copied resource mismatch"
+            );
+        }
+    }
+    if let Some(receipt) = receipt {
+        receipt.recheck(unit)?;
+    }
+    for rev in (current.revision + 1)..=latest.revision {
+        let rel = revision_path(rev);
+        let expected = inventory
+            .get(&rel)
+            .ok_or_else(|| anyhow!("missing incoming revision"))?;
+        if unit_pack::is_packed(unit) {
+            let bytes = read_unit_bytes(incoming, &rel, MAX_JSON_BYTES)?;
+            ensure!(
+                bytes.len() as u64 == expected.size
+                    && hex::encode(Sha256::digest(&bytes)) == expected.sha256,
+                "incoming revision changed"
+            );
+            let m: UnitManifest = serde_json::from_slice(&bytes)?;
+            validate_manifest(&m)?;
+            unit_pack::publish_revision_raw(unit, &m, bytes)?;
+            continue;
+        }
+        let parent = unit.join("revisions");
+        let temp = parent.join(format!(".staging-{}", Uuid::new_v4()));
+        fs::create_dir(&temp)?;
+        let result = (|| -> Result<()> {
+            let copied = copy_unit_file(&temp, "manifest.json", incoming, &rel)?;
+            ensure!(
+                copied.size == expected.size && copied.sha256 == expected.sha256,
+                "incoming revision changed"
+            );
+            sync_dir(&temp)?;
+            let final_dir = parent.join(format!("{rev:020}"));
+            ensure!(!final_dir.exists(), "immutable revision already exists");
+            fs::rename(&temp, &final_dir)?;
+            sync_dir(&parent)?;
+            Ok(())
+        })();
+        if result.is_err() {
+            let _ = fs::remove_dir_all(&temp);
+        }
+        result?;
+    }
+    Ok(())
+}
+
+fn preserve_index(path: &Path) -> Result<()> {
+    let root = path
+        .parent()
+        .ok_or_else(|| anyhow!("index path missing parent"))?;
+    let backup = root.join(format!("library.sqlite.corrupt-{}", Uuid::new_v4()));
+    fs::rename(path, &backup)?;
+    for suffix in ["-wal", "-shm", "-journal"] {
+        let old = root.join(format!("library.sqlite{suffix}"));
+        if old.exists() {
+            fs::rename(
+                old,
+                backup.with_file_name(format!(
+                    "{}{suffix}",
+                    backup.file_name().unwrap().to_string_lossy()
+                )),
+            )?;
+        }
+    }
+    sync_dir(root)?;
+    Ok(())
+}
+fn open_index_recover(path: &Path) -> Result<Connection> {
+    match index::open_db(path) {
+        Ok(db) => Ok(db),
+        Err(e) if path.exists() && index::is_corruption(&e) => {
+            preserve_index(path).context(format!("preserve corrupt projection: {e:#}"))?;
+            index::open_db(path)
+        }
+        Err(e) => Err(e),
+    }
+}
+
+struct Stage {
+    path: PathBuf,
+}
+impl Stage {
+    fn new(root: &Path) -> Result<Self> {
+        let path = root.join("staging").join(Uuid::new_v4().to_string());
+        fs::create_dir(&path)?;
+        Ok(Self { path })
+    }
+}
+impl Drop for Stage {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.path);
+    }
+}
+fn revision_path(rev: u64) -> String {
+    format!("revisions/{rev:020}/manifest.json")
+}
+
+fn publish_revision(unit: &Path, m: &UnitManifest) -> Result<()> {
+    validate_manifest(m)?;
+    if unit_pack::is_packed(unit) {
+        return unit_pack::publish_revision_raw(unit, m, unit_pack::serialize_manifest(m)?);
+    }
+    let parent = unit.join("revisions");
+    fs::create_dir_all(&parent)?;
+    let final_dir = parent.join(format!("{:020}", m.revision));
+    ensure!(!final_dir.exists(), "revision already present");
+    let tmp = parent.join(format!(".staging-{}", Uuid::new_v4()));
+    fs::create_dir(&tmp)?;
+    let result = (|| -> Result<()> {
+        write_json_new(&tmp.join("manifest.json"), m)?;
+        sync_dir(&tmp)?;
+        fs::rename(&tmp, &final_dir)?;
+        sync_dir(&parent)
+    })();
+    if result.is_err() {
+        let _ = fs::remove_dir_all(&tmp);
+    }
+    result
+}
+
+fn read_header(unit: &Path) -> Result<UnitHeader> {
+    checked_dir(unit)?;
+    let h: UnitHeader = read_unit_json(unit, "unit.json")?;
+    ensure!(h.format == UNIT_FORMAT_MAGIC, "not a LIT literature unit");
+    ensure!(
+        h.format_version == FORMAT_VERSION,
+        "unsupported unit format {}",
+        h.format_version
+    );
+    validate_id(&h.id)?;
+    Ok(h)
+}
+fn revisions(unit: &Path) -> Result<Vec<u64>> {
+    if unit_pack::is_packed(unit) {
+        return unit_pack::revisions(unit);
+    }
+    let dir = unit.join("revisions");
+    checked_dir(&dir)?;
+    let mut out = Vec::new();
+    for entry in fs::read_dir(dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        if name.starts_with(".staging-") {
+            continue;
+        }
+        ensure!(
+            entry.file_type()?.is_dir()
+                && !entry.file_type()?.is_symlink()
+                && name.len() == 20
+                && name.bytes().all(|b| b.is_ascii_digit()),
+            "unexpected revision directory entry"
+        );
+        let rev: u64 = name.parse()?;
+        ensure!(rev > 0, "invalid revision");
+        out.push(rev);
+    }
+    out.sort_unstable();
+    ensure!(!out.is_empty(), "unit has no committed revision");
+    for (i, n) in out.iter().enumerate() {
+        ensure!(*n == i as u64 + 1, "missing unit revision");
+    }
+    Ok(out)
+}
+fn validate_manifest(m: &UnitManifest) -> Result<()> {
+    ensure!(
+        m.format_version == FORMAT_VERSION,
+        "unsupported manifest format"
+    );
+    validate_id(&m.id)?;
+    ensure!(
+        m.revision > 0
+            && m.parent_revision
+                == if m.revision == 1 {
+                    None
+                } else {
+                    Some(m.revision - 1)
+                },
+        "invalid revision ancestry"
+    );
+    ensure!(!m.title.trim().is_empty(), "invalid empty title");
+    let mut ids = BTreeSet::new();
+    for a in &m.attachments {
+        validate_id(&a.id)?;
+        ensure!(ids.insert(a.id.clone()), "duplicate attachment ID");
+        ensure!(a.version > 0, "invalid attachment version");
+        validate_stored(&a.stored_file(), "attachments/")?;
+        for f in &a.resources {
+            validate_stored(f, "attachments/")?;
+        }
+    }
+    let mut note_ids = BTreeSet::new();
+    for n in &m.notes {
+        validate_id(&n.id)?;
+        ensure!(note_ids.insert(n.id.clone()), "duplicate note ID");
+        validate_stored(
+            &StoredFile {
+                relative_path: n.relative_path.clone(),
+                sha256: n.sha256.clone(),
+                size: n.size,
+            },
+            "notes/",
+        )?;
+        rich_notes::validate_note_manifest(n)?;
+        evidence_note::validate_receipt(n)?;
+        ensure!(
+            n.size == n.text.len() as u64
+                && n.sha256 == hex::encode(Sha256::digest(n.text.as_bytes())),
+            "note text integrity mismatch"
+        );
+    }
+    let mut ann_ids = BTreeSet::new();
+    for a in &m.annotations {
+        validate_id(&a.id)?;
+        ensure!(ann_ids.insert(a.id.clone()), "duplicate annotation ID");
+        ensure!(
+            m.attachments
+                .iter()
+                .any(|x| x.id == a.attachment_id && x.version == a.attachment_version),
+            "annotation references nonexistent attachment version"
+        );
+        validate_stored(
+            &StoredFile {
+                relative_path: a.relative_path.clone(),
+                sha256: a.sha256.clone(),
+                size: a.size,
+            },
+            "annotations/",
+        )?;
+    }
+    let mut delta_ids = BTreeSet::new();
+    for d in &m.deltas {
+        validate_id(&d.id)?;
+        ensure!(delta_ids.insert(d.id.clone()), "duplicate delta ID");
+        ensure!(
+            m.attachments
+                .iter()
+                .any(|x| x.id == d.attachment_id && x.version == d.attachment_version),
+            "delta references nonexistent attachment version"
+        );
+        validate_stored(
+            &StoredFile {
+                relative_path: d.relative_path.clone(),
+                sha256: d.sha256.clone(),
+                size: d.size,
+            },
+            "changes/",
+        )?;
+    }
+    semantic_merge::validate_merge_branches(m)?;
+    ocr_corrections::validate_corrections(m)?;
+    Ok(())
+}
+fn validate_stored(f: &StoredFile, prefix: &str) -> Result<()> {
+    validate_relative(&f.relative_path)?;
+    ensure!(
+        f.relative_path.starts_with(prefix),
+        "resource outside expected directory"
+    );
+    ensure!(
+        f.sha256.len() == 64
+            && f.sha256.bytes().all(|b| b.is_ascii_hexdigit())
+            && f.sha256 == f.sha256.to_ascii_lowercase(),
+        "invalid content checksum"
+    );
+    ensure!(f.size <= MAX_PACKAGE_BYTES, "resource exceeds maximum size");
+    Ok(())
+}
+fn collect_manifest_files(
+    m: &UnitManifest,
+    files: &mut BTreeMap<String, StoredFile>,
+) -> Result<()> {
+    let mut add = |f: StoredFile| -> Result<()> {
+        if let Some(old) = files.get(&f.relative_path) {
+            ensure!(
+                old == &f,
+                "immutable file metadata changed across revisions"
+            );
+        } else {
+            files.insert(f.relative_path.clone(), f);
+        }
+        Ok(())
+    };
+    for a in &m.attachments {
+        add(a.stored_file())?;
+        for f in &a.resources {
+            add(f.clone())?;
+        }
+    }
+    for n in &m.notes {
+        add(StoredFile {
+            relative_path: n.relative_path.clone(),
+            sha256: n.sha256.clone(),
+            size: n.size,
+        })?;
+        if let Some(document) = &n.document {
+            add(document.clone())?;
+        }
+        for resource in &n.resources {
+            add(resource.stored_file())?;
+        }
+    }
+    for a in &m.annotations {
+        add(StoredFile {
+            relative_path: a.relative_path.clone(),
+            sha256: a.sha256.clone(),
+            size: a.size,
+        })?;
+    }
+    for d in &m.deltas {
+        add(StoredFile {
+            relative_path: d.relative_path.clone(),
+            sha256: d.sha256.clone(),
+            size: d.size,
+        })?;
+    }
+    for branch in &m.merge_branches {
+        add(branch.archive.clone())?;
+    }
+    for correction in &m.ocr_corrections {
+        add(correction.stored_file())?;
+    }
+    Ok(())
+}
+/// Returns latest revision and the complete set of validated files (manifest + actual contents).
+fn verify_directory(unit: &Path) -> Result<(UnitManifest, BTreeMap<String, StoredFile>)> {
+    directory_inventory(unit, true)
+}
+fn directory_inventory(
+    unit: &Path,
+    full_verify: bool,
+) -> Result<(UnitManifest, BTreeMap<String, StoredFile>)> {
+    directory_inventory_record(unit, full_verify, None)
+}
+fn directory_inventory_record(
+    unit: &Path,
+    full_verify: bool,
+    mut identities: Option<&mut BTreeMap<String, String>>,
+) -> Result<(UnitManifest, BTreeMap<String, StoredFile>)> {
+    let packed = unit_pack::is_packed(unit);
+    if full_verify && packed {
+        unit_pack::verify_fresh(unit)?;
+    }
+    let h = read_header(unit)?;
+    let mut verifier = ProjectionVerifier::default();
+    let mut inventory = BTreeMap::new();
+    let mut latest = None;
+    let mut verified_branches = BTreeMap::<String, MergeBranch>::new();
+    let mut packed_paths = BTreeSet::from(["unit.json".to_owned()]);
+    let header = hash_unit_file(unit, "unit.json")?;
+    inventory.insert("unit.json".to_owned(), header);
+    for rev in revisions(unit)? {
+        let rel = revision_path(rev);
+        let m: UnitManifest = read_unit_json(unit, &rel)?;
+        validate_manifest(&m)?;
+        ensure!(
+            m.id == h.id && m.revision == rev,
+            "revision identity mismatch"
+        );
+        collect_manifest_files(&m, &mut inventory)?;
+        if unit_pack::is_packed(unit) {
+            unit_pack::validate_metadata_separation(&m)?;
+        }
+        packed_paths.insert(rel.clone());
+        packed_paths.extend(unit_pack::metadata_refs(&m).into_keys());
+        if full_verify {
+            verifier.verify(unit, &m, packed)?;
+        }
+        for old in verified_branches.values() {
+            ensure!(
+                m.merge_branches.iter().any(|b| b == old),
+                "immutable merge provenance disappeared from history"
+            );
+        }
+        for branch in &m.merge_branches {
+            if let Some(old) = verified_branches.get(&branch.remote_inventory_sha256) {
+                ensure!(
+                    old == branch,
+                    "immutable merge provenance changed across revisions"
+                );
+            } else {
+                ensure!(
+                    branch.merge_revision == m.revision,
+                    "merge provenance appeared outside its originating revision"
+                );
+                if full_verify {
+                    semantic_merge::verify_branch_record(unit, &m.id, branch)?;
+                }
+                verified_branches.insert(branch.remote_inventory_sha256.clone(), branch.clone());
+            }
+        }
+        inventory.insert(rel.clone(), hash_unit_file(unit, &rel)?);
+        latest = Some(m);
+    }
+    ensure!(
+        inventory.len() <= MAX_PACKAGE_ENTRIES,
+        "unit contains too many files"
+    );
+    let mut size = 0u64;
+    let mut check_paths = BTreeSet::new();
+    for (rel, expected) in &inventory {
+        ensure!(
+            check_paths.insert(rel.to_lowercase()),
+            "case-folded path collision"
+        );
+        size = size
+            .checked_add(expected.size)
+            .ok_or_else(|| anyhow!("unit size overflow"))?;
+        ensure!(size <= MAX_PACKAGE_BYTES, "unit exceeds package limit");
+        if full_verify {
+            let before = unit_file_identity(unit, rel)?;
+            let actual = hash_unit_file(unit, rel)?;
+            ensure!(actual == *expected, "checksum or size mismatch: {rel}");
+            ensure!(
+                unit_file_identity(unit, rel)? == before,
+                "file changed while verifying: {rel}"
+            );
+            if let Some(identities) = identities.as_deref_mut() {
+                identities.insert(rel.clone(), before);
+            }
+        } else {
+            ensure!(
+                unit_file_size(unit, rel)? == expected.size,
+                "file length mismatch: {rel}"
+            );
+        }
+    }
+    if unit_pack::is_packed(unit) {
+        ensure!(
+            unit_pack::record_paths(unit)? == packed_paths,
+            "packed record closure differs from logical manifests"
+        );
+    }
+    // Manifests contain an annotation text projection; check against separately stored
+    // annotation records to reject a contradictory repository.
+    let latest = latest.unwrap();
+    Ok((latest, inventory))
+}
+// Cache only repeated, immutable small sidecars within this single sequential
+// verification traversal. Every revision still compares its projection against
+// the verified record. Nothing survives across independent verification calls.
+#[derive(Default)]
+struct ProjectionVerifier {
+    annotations: BTreeMap<String, AnnotationInput>,
+    documents: BTreeMap<String, serde_json::Value>,
+    corrections: BTreeMap<String, StoredFile>,
+}
+impl ProjectionVerifier {
+    fn verify(&mut self, unit: &Path, m: &UnitManifest, packed: bool) -> Result<()> {
+        let ann_paths = m
+            .annotations
+            .iter()
+            .map(|a| a.relative_path.as_str())
+            .collect::<BTreeSet<_>>();
+        self.annotations
+            .retain(|p, _| ann_paths.contains(p.as_str()));
+        let docs = m
+            .notes
+            .iter()
+            .filter_map(|n| n.document.as_ref().map(|d| d.relative_path.as_str()))
+            .collect::<BTreeSet<_>>();
+        self.documents.retain(|p, _| docs.contains(p.as_str()));
+        let correction_paths = m
+            .ocr_corrections
+            .iter()
+            .map(|c| c.relative_path.as_str())
+            .collect::<BTreeSet<_>>();
+        self.corrections
+            .retain(|p, _| correction_paths.contains(p.as_str()));
+        for ann in &m.annotations {
+            if let Some(input) = self.annotations.get(&ann.relative_path) {
+                verify_annotation_projection(input, ann)?;
+            } else {
+                let input: AnnotationInput = read_unit_json(unit, &ann.relative_path)?;
+                verify_annotation_projection(&input, ann)?;
+                if ann.size <= 256 * 1024 && self.annotations.len() < 128 {
+                    self.annotations.insert(ann.relative_path.clone(), input);
+                }
+            }
+        }
+        // validate_manifest already verifies every correction's canonical body
+        // SHA against its projected fields. Compare the immutable file once.
+        for correction in &m.ocr_corrections {
+            let expected = correction.stored_file();
+            if self.corrections.get(&expected.relative_path) != Some(&expected) {
+                ocr_corrections::verify_correction_record_unit(unit, correction)?;
+                self.corrections
+                    .insert(expected.relative_path.clone(), expected);
+            }
+        }
+        for note in &m.notes {
+            if let Some(doc) = &note.document {
+                if let Some(data) = self.documents.get(&doc.relative_path) {
+                    rich_notes::verify_note_document_value(data, note)?;
+                } else {
+                    let data: serde_json::Value = read_unit_json(unit, &doc.relative_path)?;
+                    rich_notes::verify_note_document_value(&data, note)?;
+                    if doc.size <= 256 * 1024 && self.documents.len() < 128 {
+                        self.documents.insert(doc.relative_path.clone(), data);
+                    }
+                }
+            }
+            if packed {
+                // Fresh frame scanning already verifies the exact record bytes;
+                // compare the manifest text projection to the same declared hash.
+                ensure!(
+                    note.text.len() as u64 == note.size
+                        && hex::encode(Sha256::digest(note.text.as_bytes())) == note.sha256,
+                    "packed note text/body mismatch"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+fn verify_annotation_projection(input: &AnnotationInput, ann: &Annotation) -> Result<()> {
+    ensure!(
+        input.attachment_id == ann.attachment_id
+            && input.text == ann.text
+            && input.comment == ann.comment
+            && input.kind == ann.kind
+            && input.page == ann.page
+            && input.anchor == ann.anchor
+            && input.color == ann.color
+            && input.timestamp_ms == ann.timestamp_ms,
+        "annotation record and projection differ"
+    );
+    Ok(())
+}
+fn validate_id(id: &str) -> Result<()> {
+    let parsed = Uuid::parse_str(id)?;
+    ensure!(
+        parsed.to_string() == id,
+        "ID must use canonical lowercase UUID"
+    );
+    Ok(())
+}
+fn validate_relative(rel: &str) -> Result<()> {
+    ensure!(
+        !rel.is_empty() && rel.len() <= 4096 && !rel.starts_with('/') && !rel.contains('\\'),
+        "invalid relative path"
+    );
+    for c in rel.split('/') {
+        ensure!(
+            !c.is_empty()
+                && c != "."
+                && c != ".."
+                && !c.ends_with('.')
+                && !c.ends_with(' ')
+                && c.len() <= 255,
+            "invalid path component"
+        );
+        ensure!(
+            !c.chars().any(|x| x.is_control() || "<>:\"|?*".contains(x)),
+            "invalid character in path component"
+        );
+        let base = c.split('.').next().unwrap_or("").trim_end().to_uppercase();
+        ensure!(
+            ![
+                "CON", "PRN", "AUX", "NUL", "CONIN$", "CONOUT$", "COM¹", "COM²", "COM³", "LPT¹",
+                "LPT²", "LPT³", "COM1", "COM2", "COM3", "COM4", "COM5", "COM6", "COM7", "COM8",
+                "COM9", "LPT1", "LPT2", "LPT3", "LPT4", "LPT5", "LPT6", "LPT7", "LPT8", "LPT9"
+            ]
+            .contains(&base.as_str()),
+            "reserved device path"
+        );
+    }
+    Ok(())
+}
+fn reject_reparse(md: &fs::Metadata) -> Result<()> {
+    ensure!(!md.file_type().is_symlink(), "symlink in native unit path");
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        ensure!(
+            md.file_attributes() & 0x400 == 0,
+            "reparse point in native unit path"
+        );
+    }
+    Ok(())
+}
+fn checked_dir(p: &Path) -> Result<()> {
+    let md = fs::symlink_metadata(p)?;
+    reject_reparse(&md)?;
+    ensure!(
+        md.is_dir() && !md.file_type().is_symlink(),
+        "expected ordinary directory: {}",
+        p.display()
+    );
+    Ok(())
+}
+// Virtual authoritative metadata files retain original V1 bytes and logical hashes.
+fn read_unit_bytes(unit: &Path, rel: &str, limit: u64) -> Result<Vec<u8>> {
+    if let Some(bytes) = unit_pack::read(unit, rel)? {
+        ensure!(
+            bytes.len() as u64 <= limit,
+            "logical metadata exceeds read limit"
+        );
+        return Ok(bytes);
+    }
+    let f = File::open(checked_file(unit, rel)?)?;
+    ensure!(
+        f.metadata()?.len() <= limit,
+        "logical file exceeds read limit"
+    );
+    let mut bytes = Vec::new();
+    f.take(limit.saturating_add(1)).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() as u64 <= limit,
+        "logical file exceeds read limit"
+    );
+    Ok(bytes)
+}
+fn read_unit_json<T: serde::de::DeserializeOwned>(unit: &Path, rel: &str) -> Result<T> {
+    Ok(serde_json::from_slice(&read_unit_bytes(
+        unit,
+        rel,
+        MAX_JSON_BYTES,
+    )?)?)
+}
+fn unit_file_reader(unit: &Path, rel: &str) -> Result<Box<dyn Read>> {
+    if let Some(bytes) = unit_pack::read(unit, rel)? {
+        return Ok(Box::new(std::io::Cursor::new(bytes)));
+    }
+    Ok(Box::new(File::open(checked_file(unit, rel)?)?))
+}
+fn hash_unit_file(unit: &Path, rel: &str) -> Result<StoredFile> {
+    if let Some(stored) = unit_pack::stored(unit, rel)? {
+        return Ok(stored);
+    }
+    hash_file(&checked_file(unit, rel)?, rel)
+}
+fn unit_file_identity(unit: &Path, rel: &str) -> Result<String> {
+    if let Some(stored) = unit_pack::stored(unit, rel)? {
+        return Ok(format!("pack-record:{}:{}", stored.size, stored.sha256));
+    }
+    index::stat_identity(&checked_file(unit, rel)?, false)
+}
+fn unit_file_size(unit: &Path, rel: &str) -> Result<u64> {
+    if let Some(stored) = unit_pack::stored(unit, rel)? {
+        return Ok(stored.size);
+    }
+    Ok(fs::metadata(checked_file(unit, rel)?)?.len())
+}
+fn copy_unit_file(dest: &Path, dest_rel: &str, src: &Path, src_rel: &str) -> Result<StoredFile> {
+    store_stream(dest, dest_rel, unit_file_reader(src, src_rel)?)
+}
+fn protected_unit_export_target(root: &Path, path: &Path) -> Result<(PathBuf, PathBuf)> {
+    let supplied = path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let parent =
+        fs::canonicalize(supplied).context("export parent directory missing or inaccessible")?;
+    checked_dir(&parent)?;
+    let units = fs::canonicalize(root.join("units"))?;
+    ensure!(
+        !parent.starts_with(&units),
+        "export destination is inside authoritative library units"
+    );
+    let name = path
+        .file_name()
+        .ok_or_else(|| anyhow!("export destination requires a filename"))?;
+    let dest = parent.join(name);
+    match fs::symlink_metadata(&dest) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => {}
+        Err(e) => return Err(e.into()),
+        Ok(_) => bail!("export destination already exists"),
+    }
+    Ok((parent, dest))
+}
+fn checked_file(root: &Path, rel: &str) -> Result<PathBuf> {
+    validate_relative(rel)?;
+    checked_dir(root)?;
+    let mut p = root.to_path_buf();
+    let parts: Vec<_> = rel.split('/').collect();
+    for (i, part) in parts.iter().enumerate() {
+        p.push(part);
+        let md = fs::symlink_metadata(&p)?;
+        reject_reparse(&md)?;
+        if i + 1 == parts.len() {
+            ensure!(md.is_file(), "expected ordinary file");
+        } else {
+            ensure!(md.is_dir(), "expected ordinary directory");
+        }
+    }
+    Ok(p)
+}
+fn collect_source_files(root: &Path, dir: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<()> {
+    checked_dir(dir)?;
+    for entry in fs::read_dir(dir)? {
+        let ent = entry?;
+        let p = ent.path();
+        let md = fs::symlink_metadata(&p)?;
+        reject_reparse(&md)?;
+        let ft = md.file_type();
+        if ft.is_dir() {
+            collect_source_files(root, &p, out)?;
+        } else if ft.is_file() {
+            let rel = p
+                .strip_prefix(root)?
+                .components()
+                .map(|c| {
+                    c.as_os_str()
+                        .to_str()
+                        .ok_or_else(|| anyhow!("snapshot path is not UTF-8"))
+                })
+                .collect::<Result<Vec<_>>>()?
+                .join("/");
+            validate_relative(&rel)?;
+            out.push((rel, p));
+            ensure!(out.len() <= MAX_PACKAGE_ENTRIES, "too many snapshot files");
+        } else {
+            bail!("unsupported file type in snapshot");
+        }
+    }
+    Ok(())
+}
+fn file_name(path: &Path) -> Result<String> {
+    path.file_name()
+        .and_then(|s| s.to_str())
+        .map(str::to_owned)
+        .ok_or_else(|| anyhow!("file name is not UTF-8"))
+}
+fn safe_extension(path: &Path) -> String {
+    let ext = path.extension().and_then(|s| s.to_str()).unwrap_or("");
+    if !ext.is_empty() && ext.len() <= 16 && ext.bytes().all(|b| b.is_ascii_alphanumeric()) {
+        format!(".{}", ext.to_ascii_lowercase())
+    } else {
+        String::new()
+    }
+}
+fn hash_file(path: &Path, rel: &str) -> Result<StoredFile> {
+    let mut input = File::open(path)?;
+    let mut sha = Sha256::new();
+    let mut size = 0u64;
+    let mut buf = vec![0u8; 1024 * 1024];
+    loop {
+        let n = input.read(&mut buf)?;
+        if n == 0 {
+            break;
+        }
+        size = size
+            .checked_add(n as u64)
+            .ok_or_else(|| anyhow!("file too large"))?;
+        ensure!(size <= MAX_PACKAGE_BYTES, "file exceeds size limit");
+        sha.update(&buf[..n]);
+    }
+    Ok(StoredFile {
+        relative_path: rel.into(),
+        sha256: hex::encode(sha.finalize()),
+        size,
+    })
+}
+fn create_new(path: &Path) -> Result<File> {
+    Ok(OpenOptions::new()
+        .write(true)
+        .create_new(true)
+        .open(path)
+        .with_context(|| format!("create {}", path.display()))?)
+}
+fn store_file(root: &Path, rel: &str, source: &Path) -> Result<StoredFile> {
+    let md = fs::symlink_metadata(source)?;
+    ensure!(
+        md.is_file() && !md.file_type().is_symlink(),
+        "source must be an ordinary file"
+    );
+    ensure!(md.len() <= MAX_PACKAGE_BYTES, "source exceeds size limit");
+    let input = File::open(source)?;
+    store_stream(root, rel, input)
+}
+fn store_bytes(root: &Path, rel: &str, bytes: &[u8]) -> Result<StoredFile> {
+    store_stream(root, rel, bytes)
+}
+fn store_stream(root: &Path, rel: &str, input: impl Read) -> Result<StoredFile> {
+    if unit_pack::is_packed(root) && unit_pack::generated_metadata_path(rel) {
+        ensure!(
+            unit_pack::stored(root, rel)?.is_none(),
+            "immutable packed resource already exists"
+        );
+        let f = store_stream_physical(root, &unit_pack::staging_rel(rel), input)?;
+        return Ok(StoredFile {
+            relative_path: rel.into(),
+            sha256: f.sha256,
+            size: f.size,
+        });
+    }
+    store_stream_physical(root, rel, input)
+}
+/// Walk resource ancestors using the same no-reparse/type rule as native
+/// files. Every directory entry must be durable in its *parent* before
+/// descending. Even an already-existing ancestor may be an orphan left
+/// after a crash before its original parent sync; existence alone is not
+/// proof of durability. This operates under the caller's exclusive native
+/// writer/staging protocol, not an ambient attacker-controlled directory.
+fn durable_resource_parent(root: &Path, rel: &str) -> Result<(PathBuf, PathBuf)> {
+    validate_relative(rel)?;
+    checked_dir(root)?;
+    let mut parent = root.to_path_buf();
+    let parts = rel.split('/').collect::<Vec<_>>();
+    for c in &parts[..parts.len() - 1] {
+        let next = parent.join(c);
+        match fs::symlink_metadata(&next) {
+            Ok(_) => {}
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                fs::create_dir(&next)?;
+                durability_checkpoint("ancestor_created")?;
+            }
+            Err(e) => return Err(e.into()),
+        }
+        checked_dir(&next)?;
+        // Sync parent even for an already-visible child: it could be a
+        // directory from an interrupted operation, never acknowledged.
+        sync_dir(&parent)?;
+        durability_checkpoint("ancestor_parent_synced")?;
+        checked_dir(&next)?;
+        parent = next;
+    }
+    let target = parent.join(parts.last().unwrap());
+    Ok((parent, target))
+}
+fn require_resource_absent(path: &Path) -> Result<()> {
+    match fs::symlink_metadata(path) {
+        Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+        Err(e) => Err(e.into()),
+        Ok(_) => bail!("immutable resource already exists"),
+    }
+}
+// This checkpoint is compiled out of production. Tests use a separate
+// subprocess that parks at a real durability boundary, then OS-kill it.
+#[cfg(not(test))]
+#[inline(always)]
+fn durability_checkpoint(_point: &str) -> Result<()> {
+    Ok(())
+}
+#[cfg(test)]
+fn durability_checkpoint(point: &str) -> Result<()> {
+    if std::env::var("LIT_TEST_RESOURCE_DURABILITY_POINT")
+        .ok()
+        .as_deref()
+        == Some(point)
+    {
+        static SEEN: std::sync::atomic::AtomicUsize = std::sync::atomic::AtomicUsize::new(0);
+        let occurrence = std::env::var("LIT_TEST_RESOURCE_DURABILITY_OCCURRENCE")
+            .unwrap_or_else(|_| "1".into())
+            .parse::<usize>()?;
+        if SEEN.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1 != occurrence {
+            return Ok(());
+        }
+        let ready = std::env::var("LIT_TEST_RESOURCE_DURABILITY_READY")?;
+        let mut f = create_new(Path::new(&ready))?;
+        f.write_all(point.as_bytes())?;
+        f.sync_all()?;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(1));
+        }
+    }
+    Ok(())
+}
+fn store_stream_physical(root: &Path, rel: &str, mut input: impl Read) -> Result<StoredFile> {
+    let (parent, target) = durable_resource_parent(root, rel)?;
+    require_resource_absent(&target)?;
+    let temp = parent.join(format!(".staging-{}", Uuid::new_v4()));
+    let result = (|| -> Result<StoredFile> {
+        let mut out = create_new(&temp)?;
+        let mut sha = Sha256::new();
+        let mut size = 0u64;
+        let mut buf = vec![0u8; 1024 * 1024];
+        loop {
+            let n = input.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            size = size
+                .checked_add(n as u64)
+                .ok_or_else(|| anyhow!("input size overflow"))?;
+            ensure!(size <= MAX_PACKAGE_BYTES, "input exceeds size limit");
+            sha.update(&buf[..n]);
+            out.write_all(&buf[..n])?;
+        }
+        out.sync_all()?;
+        drop(out);
+        // Unique generated names under the writer lock. A crash before manifest publication
+        // can leave an unreferenced immutable file, never an incomplete committed revision.
+        checked_dir(&parent)?;
+        require_resource_absent(&target)?;
+        fs::rename(&temp, &target)?;
+        sync_dir(&parent)?;
+        durability_checkpoint("resource_file_parent_synced")?;
+        Ok(StoredFile {
+            relative_path: rel.into(),
+            sha256: hex::encode(sha.finalize()),
+            size,
+        })
+    })();
+    if result.is_err() {
+        let _ = fs::remove_file(&temp);
+    }
+    result
+}
+
+fn write_json_new(path: &Path, value: &impl Serialize) -> Result<()> {
+    let mut file = create_new(path)?;
+    let data = serde_json::to_vec_pretty(value)?;
+    ensure!(
+        data.len() as u64 + 1 <= MAX_JSON_BYTES,
+        "JSON manifest exceeds size limit"
+    );
+    file.write_all(&data)?;
+    file.write_all(b"\n")?;
+    file.sync_all()?;
+    Ok(())
+}
+fn read_json<T: serde::de::DeserializeOwned>(path: &Path) -> Result<T> {
+    let file = File::open(path)?;
+    ensure!(
+        file.metadata()?.len() <= MAX_JSON_BYTES,
+        "JSON exceeds size limit"
+    );
+    Ok(serde_json::from_reader(file)?)
+}
+fn sync_tree_directories(path: &Path) -> Result<()> {
+    for ent in fs::read_dir(path)? {
+        let ent = ent?;
+        if ent.file_type()?.is_dir() {
+            sync_tree_directories(&ent.path())?;
+        }
+    }
+    sync_dir(path)
+}
+#[cfg(unix)]
+fn sync_dir(path: &Path) -> Result<()> {
+    File::open(path)?.sync_all()?;
+    Ok(())
+}
+#[cfg(not(unix))]
+fn sync_dir(_path: &Path) -> Result<()> {
+    Ok(())
+}

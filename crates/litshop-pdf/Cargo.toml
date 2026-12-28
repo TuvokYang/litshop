@@ -1,0 +1,29 @@
+[package]
+license-file.workspace = true
+name = "litshop-pdf"
+version = "0.1.0"
+edition = "2021"
+description = "Native PDFium document reading, geometry, annotation export and version analysis"
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+lopdf = { version = "=0.48.0", default-features = false }
+pdfium-render = { version = "=0.9.8", default-features = false, features = ["pdfium_8179", "thread_safe"] }
+png = "=0.18.1"
+tempfile = "3"
+uuid = { version = "1", features = ["v4", "serde"] }
+roxmltree = "=0.21.3"
+litshop-publication = { path = "../litshop-publication" }
+
+pulldown-cmark = { version = "=0.13.3", default-features = false }
+
+# Static note HTML export (source-only math parser and bounded raster decode).
+latex2mathml = "=0.2.3"
+base64 = "=0.22.1"
+image = { version = "=0.25.10", default-features = false, features = ["png", "jpeg"] }
+
+[dev-dependencies]
+litshop-core = { path = "../litshop-core" }
