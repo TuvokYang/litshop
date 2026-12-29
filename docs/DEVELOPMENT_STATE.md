@@ -36,3 +36,11 @@ V106: project name and Cargo package names updated; locked Linux CLI/Core/resear
 - Default Windows x64 Cargo builds prepare pinned PDFium 8179 and LGPL libmpv 0.42.0 runtime files beside CLI/GUI output, with bounded HTTPS download, archive and member SHA-256 verification, safe extraction, cache reuse, notices and provenance. No mandatory PowerShell scripts or execution policy changes.
 - Direct Cargo is the normal build entry; optional CMD verifies exact PE subsystem fields. Installed Windows SDK x64 shader compiler discovery uses the actual SDK path/version. Main-only CI retains independent runtime and executable verification; no dev/feature workflows are enabled.
 - An explicitly selected custom DLL is local-use only; developer skip is explicit. Runtime verification does not establish native Windows execution or redistribution clearance.
+
+## 0.1.0-alpha.6 — literature tree, import responsiveness and location corrections
+
+- Main literature table: expand/collapse a unit to browse its attachment and note children; keyboard navigation, existing native readers/editors, revision-bound lazy loading.
+- Zotero import: compact modal, stable progress and fixed-height scrolling log; private per-unit destination-volume staging omits provisional search projections and redundant payload copy while retaining source byte checks, verified authority publication, full index reconstruction and retry behavior.
+- Windows caption glyphs use explicit SVG foreground colors; normal GUI subsystem and controlled close behavior are unchanged.
+- Verified persistent library preference is committed before activating the new location; stale source writers cannot operate on the previous library. An unavailable preference is presented as a recovery choice, never an implicit Documents fallback.
+- Native Windows runtime acceptance remains required.

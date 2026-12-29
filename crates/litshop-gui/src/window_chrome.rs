@@ -1,10 +1,12 @@
 //! Windows custom caption built from GPUI's existing non-client hitbox API.
 //! Native decorations are unchanged on Linux/macOS. The caption's interactive
 //! menus and buttons are never descendants of a drag hitbox.
+#[cfg(any(windows,test))]
+use crate::design_system as ds;
 #[cfg(windows)]
-use crate::{design_system as ds,i18n};
+use crate::i18n;
 use gpui::{div,px,Div,Pixels,SharedString,TitlebarOptions,Window};
-#[cfg(windows)]
+#[cfg(any(windows,test))]
 use gpui::{rgb,prelude::*};
 
 const CONTENT_HEIGHT:f32=34.0;
@@ -58,6 +60,21 @@ pub(super) fn drag_space(window:&Window)->Div{
 enum CaptionCommand{Minimize,ToggleMaximize,Close}
 #[cfg(any(windows,test))]
 impl CaptionCommand{
+    fn id(self)->&'static str{
+        match self{
+            Self::Minimize=>"caption-minimize",
+            Self::ToggleMaximize=>"caption-maximize",
+            Self::Close=>"caption-close",
+        }
+    }
+    fn icon_name(self,maximized:bool)->&'static str{
+        match self{
+            Self::Minimize=>"window-minimize",
+            Self::ToggleMaximize if maximized=>"window-restore",
+            Self::ToggleMaximize=>"window-maximize",
+            Self::Close=>"window-close",
+        }
+    }
     fn message(self,maximized:bool)->(u32,usize){
         // WM_SYSCOMMAND preserves normal maximize/restore state and extent.
         // WM_CLOSE goes through GPUI's registered on_window_should_close.
@@ -69,24 +86,35 @@ impl CaptionCommand{
     }
 }
 
+/// GPUI Svg::paint requires its own computed style.text.color. A color set
+/// only on the surrounding Div does not supply that value, and the SVG is
+/// skipped entirely. Apply both normal and hovered foreground to the glyph
+/// itself. Group hover follows the entire native-sized caption hitbox.
+#[cfg(any(windows,test))]
+fn caption_icon(command:CaptionCommand,maximized:bool)->gpui::Svg{
+    ds::icon(command.icon_name(maximized),ds::INK,17.)
+        .when(command==CaptionCommand::Close,|glyph|
+            glyph.group_hover(command.id(),|s|s.text_color(rgb(ds::SURFACE))))
+}
+
 #[cfg(windows)]
 fn caption_button(command:CaptionCommand,maximized:bool)->gpui::Stateful<Div>{
     use gpui::WindowControlArea;
-    let (id,icon,label,area)=match command{
-        CaptionCommand::Minimize=>("caption-minimize","window-minimize","window.caption.minimize",WindowControlArea::Min),
-        CaptionCommand::ToggleMaximize if maximized=>("caption-maximize","window-restore","window.caption.restore",WindowControlArea::Max),
-        CaptionCommand::ToggleMaximize=>("caption-maximize","window-maximize","window.caption.maximize",WindowControlArea::Max),
-        CaptionCommand::Close=>("caption-close","window-close","window.caption.close",WindowControlArea::Close),
+    let (label,area)=match command{
+        CaptionCommand::Minimize=>("window.caption.minimize",WindowControlArea::Min),
+        CaptionCommand::ToggleMaximize if maximized=>("window.caption.restore",WindowControlArea::Max),
+        CaptionCommand::ToggleMaximize=>("window.caption.maximize",WindowControlArea::Max),
+        CaptionCommand::Close=>("window.caption.close",WindowControlArea::Close),
     };
     let close=command==CaptionCommand::Close;
     let tooltip=i18n::text(label);
-    div().id(id).tab_index(0).w(px(44.)).h_full().flex_shrink_0()
+    div().group(command.id()).id(command.id()).tab_index(0).w(px(44.)).h_full().flex_shrink_0()
         .window_control_area(area)
-        .flex().items_center().justify_center().text_color(rgb(ds::INK))
-        .hover(move|s|if close{s.bg(rgb(0xC42B1C)).text_color(rgb(ds::SURFACE))}else{s.bg(rgb(0xD9D9D9))})
+        .flex().items_center().justify_center()
+        .hover(move|s|if close{s.bg(rgb(0xC42B1C))}else{s.bg(rgb(0xD9D9D9))})
         .focus(|s|s.border_1().border_color(rgb(ds::ACCENT)))
         .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tooltip).build(window,cx))
-        .child(gpui::svg().path(SharedString::from(format!("lit/icons/{icon}.svg"))).size(px(17.)))
+        .child(caption_icon(command,maximized))
         // GPUI's auto-focus mouse-down prevents the native default on
         // focusable Divs. Handle that click explicitly and suppress the
         // non-client mouse-up fallback, otherwise focusable native controls
@@ -183,6 +211,25 @@ mod tests{
         assert_eq!(CaptionCommand::ToggleMaximize.message(false),(0x0112,0xF030));
         assert_eq!(CaptionCommand::ToggleMaximize.message(true),(0x0112,0xF120));
         assert_eq!(CaptionCommand::Close.message(false),(0x0010,0));
+    }
+    #[test]
+    fn caption_glyphs_have_explicit_foreground_and_embedded_distinct_assets(){
+        use gpui::AssetSource;
+        let mut names=std::collections::BTreeSet::new();
+        for (command,maximized) in [(CaptionCommand::Minimize,false),
+            (CaptionCommand::ToggleMaximize,false),(CaptionCommand::ToggleMaximize,true),
+            (CaptionCommand::Close,false)]{
+            let name=command.icon_name(maximized);
+            assert!(names.insert(name));
+            let path=format!("lit/icons/{name}.svg");
+            let bytes=ds::DesignAssets.load(&path).unwrap().expect("embedded caption glyph");
+            let text=std::str::from_utf8(&bytes).unwrap();
+            assert!(text.contains("stroke=\"currentColor\"") && text.contains("<path " ));
+            let mut glyph=caption_icon(command,maximized);
+            // Directly test the property consumed by GPUI Svg::paint.
+            assert_eq!(glyph.text_style().as_ref().and_then(|style|style.color),
+                Some(gpui::Hsla::from(rgb(ds::INK))));
+        }
     }
     #[test]
     fn inset_excludes_native_resize_strip_at_multiple_dpi(){

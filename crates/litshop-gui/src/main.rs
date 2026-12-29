@@ -598,6 +598,10 @@ impl Workbench {
         self.begin_open_with(startup,None,cx);
     }
     fn begin_open_with(&mut self, startup: Option<PathBuf>, prepared:Option<Library>, cx: &mut Context<Self>) {
+        if let Err(error) = self.profiles.require_current() {
+            self.report(Err(error), "");
+            return;
+        }
         if self.job.is_some() || self.library.is_some() {
             return;
         }
@@ -645,6 +649,7 @@ impl Workbench {
         f: impl FnOnce(&mut Library, jobs::Control) -> Result<jobs::Outcome> + Send + 'static,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        self.profiles.require_current()?;
         if self.job.is_some() {
             return Err(anyhow!("文献库已有后台写任务，请等待完成"));
         }
@@ -1818,11 +1823,13 @@ impl Workbench {
         );
     }
     fn lib(&self) -> Result<&Library> {
+        self.profiles.require_current()?;
         self.library
             .as_ref()
             .ok_or_else(|| anyhow!("本地文献库尚未打开或后台写任务正在执行"))
     }
     fn lib_mut(&mut self) -> Result<&mut Library> {
+        self.profiles.require_current()?;
         self.library
             .as_mut()
             .ok_or_else(|| anyhow!("本地文献库尚未打开或后台写任务正在执行"))
@@ -2307,7 +2314,7 @@ impl Workbench {
         // Native review must never become invisible while an external caller
         // waits for explicit approval (or preparation cancellation).
         let mode = mode.reviewed(self.pending_native_review());
-        if mode == WorkbenchMode::Chat {
+        if mode == WorkbenchMode::Chat && self.profiles.superseded_target().is_none() {
             let context=self.research_context();
             if let Some(agent)=&self.embedded_agent {
                 agent.update(cx,|agent,cx|{agent.set_research_context(context);cx.notify();});
@@ -2376,8 +2383,8 @@ impl Workbench {
             .child(div().w(px(64.)).h_full().flex_shrink_0()
                 .flex().items_center().justify_center()
                 .child(design_system::icon("app-mark", design_system::ACCENT, 24.)))
-            .child(self.desktop_app_menu(cx))
-            .children((self.mode==WorkbenchMode::Library&&crate::file_picker::manual_available(window)).then(||button("manual-native-file-picker",crate::file_picker::manual_action()).on_click(cx.listener(|_,_,window,cx|{
+            .children(self.profiles.superseded_target().is_none().then(|| self.desktop_app_menu(cx)))
+            .children((self.profiles.superseded_target().is_none()&&self.mode==WorkbenchMode::Library&&crate::file_picker::manual_available(window)).then(||button("manual-native-file-picker",crate::file_picker::manual_action()).on_click(cx.listener(|_,_,window,cx|{
                 crate::file_picker::use_manual(window);cx.notify();
             }))))
             .children((self.mode==WorkbenchMode::Library&&crate::file_picker::active(window)).then(||button("cancel-native-file-picker",crate::i18n::ActionText{
@@ -2407,6 +2414,14 @@ impl Workbench {
 
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        if let Some(path) = self.profiles.superseded_target() {
+            let message = crate::i18n::format_text(
+                "library.transfer.superseded", &[("path", path.display().to_string())]);
+            let body = div().size_full().flex().flex_col()
+                .child(div().p_3().text_sm().text_color(rgb(0xB42318)).child(message))
+                .children((self.mode == WorkbenchMode::Chat).then(|| self.embedded_agent.clone()).flatten());
+            return self.workspace_shell(body, window, cx);
+        }
         // The normal library renderer owns native MCP review cards. Surface
         // them even when a request arrives while the conversation is active;
         // keep the existing conversation entity available for returning later.
@@ -3026,20 +3041,11 @@ fn main() -> ExitCode {
         Some(path) => (Ok(path), None),
         None => (default_library_root(), None),
     };
-    let root = match root_result {
-        Ok(root) => root,
-        Err(error) => {
-            eprintln!("{error:#}");
-            #[cfg(windows)]
-            gpui::write_windows_startup_diagnostic("library-path", &error);
-            MessageDialog::new()
-                .set_title("litshop")
-                .set_level(MessageLevel::Error)
-                .set_description(crate::i18n::format_text("dynamic.library.default-path-error", &[("error", format!("{error:#}"))]))
-                .show();
-            return ExitCode::FAILURE;
-        }
-    };
+    if let Err(error)=&root_result {
+        eprintln!("{error:#}");
+        #[cfg(windows)]
+        gpui::write_windows_startup_diagnostic("library-path", error);
+    }
     let startup_failed = Arc::new(AtomicBool::new(false));
     let failed = startup_failed.clone();
     Application::new().with_assets(design_system::DesignAssets).run(move |cx: &mut App| {
@@ -3048,7 +3054,11 @@ fn main() -> ExitCode {
         // component controls to it, independent of OS dark appearance.
         gpui_component::Theme::change(gpui_component::ThemeMode::Light, None, cx);
         gpui_component::set_locale(i18n::locale().component_tag());
-        let result = profiles_ui::open_library_window(root, startup, cx);
+        let result = match root_result {
+            Ok(root) => profiles_ui::open_library_window(root, startup, cx),
+            Err(error) => profiles_ui::open_library_recovery_window(
+                crate::i18n::format_text("dynamic.library.default-path-error", &[("error", format!("{error:#}"))]), startup, cx),
+        };
         if let Err(e) = result {
             eprintln!("Failed to open litshop: {e:#}");
             failed.store(true, Ordering::Relaxed);

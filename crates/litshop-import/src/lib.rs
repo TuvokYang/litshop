@@ -9,7 +9,7 @@ use anyhow::{anyhow, bail, Context, Result};
 use litshop_core::{
     canonical_organization_snapshot, collection_membership_key,
     identifier::{normalize_arxiv, normalize_doi, normalize_isbn, normalize_pmid},
-    AnnotationInput, CollectionDefinition, Library, Metadata,
+    AnnotationInput, CollectionDefinition, ImportUnitStage, Library, Metadata,
 };
 use rusqlite::{Connection, OpenFlags};
 use serde::{Deserialize, Serialize};
@@ -965,8 +965,7 @@ fn relations(reader: &MetadataReader, id: i64) -> Result<Vec<Value>> {
 /// not the user's external source or a modified display copy. Raw Zotero geometry
 /// survives regardless of runtime availability or support.
 fn normalize_annotation_geometry(
-    stage: &Library,
-    unit: &str,
+    stage: &ImportUnitStage,
     attachment_id: &str,
     ann: &mut Value,
     engine: &mut Option<Result<litshop_pdf::PdfEngine>>,
@@ -987,7 +986,7 @@ fn normalize_annotation_geometry(
     if rects.is_empty() || rects.len() > 10_000 {
         bail!("empty or excessive source rectangles")
     }
-    let manifest = stage.load(unit)?;
+    let manifest = stage.load()?;
     let attachment = manifest
         .attachments
         .iter()
@@ -996,7 +995,7 @@ fn normalize_annotation_geometry(
     if attachment.media_type != "application/pdf" {
         bail!("source attachment is not a PDF")
     }
-    let path = stage.unit_path(unit)?.join(&attachment.relative_path);
+    let path = stage.unit_path()?.join(&attachment.relative_path);
     let engine = engine
         .get_or_insert_with(|| litshop_pdf::PdfEngine::bind(None))
         .as_ref()
@@ -2068,19 +2067,11 @@ pub fn import_zotero_with_progress(
                 || data.attachments.contains_key(&item.id)
                 || data.annotations.contains_key(&item.id)
         });
-        let working = if needs_staging {
-            Some(tempfile::tempdir_in(temp.path())?)
+        let mut staging = if needs_staging {
+            Some(library.begin_import_unit(&title)?)
         } else {
             None
         };
-        let mut staging = working
-            .as_ref()
-            .map(|dir| Library::open(dir.path()))
-            .transpose()?;
-        let native_id = staging
-            .as_mut()
-            .map(|stage| stage.create(&title))
-            .transpose()?;
         let mut unit_notes = 0usize;
         let mut unit_attachments = 0usize;
         let mut unit_annotations = 0usize;
@@ -2115,9 +2106,6 @@ pub fn import_zotero_with_progress(
                 let staging = staging
                     .as_mut()
                     .ok_or_else(|| anyhow!("missing attachment staging"))?;
-                let native_id = native_id
-                    .as_deref()
-                    .ok_or_else(|| anyhow!("missing staged unit"))?;
                 let mut state = json!({"mime":attachment.mime,"source_link_mode":attachment.link_mode,"last_read":attachment.last_read,"charset_id":attachment.charset});
                 // A cancellation request can discard this unit's staging,
                 // but never interrupts a publication or claims a copy succeeded.
@@ -2152,7 +2140,7 @@ pub fn import_zotero_with_progress(
                         // Preserve exact source bytes. A source attachment can change
                         // independently of sqlite, so reject an inconsistent copy.
                         let before = hash(&path)?;
-                        let old = staging.load(&native_id)?.attachments.len();
+                        let old = staging.load()?.attachments.len();
                         let is_html = attachment
                             .mime
                             .as_deref()
@@ -2183,13 +2171,12 @@ pub fn import_zotero_with_progress(
                                 bail!("Zotero snapshot {} changed while copying", item.key)
                             }
                             staging.add_snapshot(
-                                &native_id,
                                 &clean.path().join(path.file_name().unwrap()),
                             )?;
                         } else {
-                            staging.add_attachment(&native_id, &path)?;
+                            staging.add_attachment(&path)?;
                         }
-                        let m = staging.load(&native_id)?;
+                        let m = staging.load()?;
                         if before != hash(&path)? {
                             bail!("Zotero attachment changed while importing {}; close Zotero and retry",item.key)
                         }
@@ -2245,14 +2232,11 @@ pub fn import_zotero_with_progress(
                 let staging = staging
                     .as_mut()
                     .ok_or_else(|| anyhow!("missing note staging"))?;
-                let native_id = native_id
-                    .as_deref()
-                    .ok_or_else(|| anyhow!("missing staged unit"))?;
                 {
                     // Only images that are actual child records of this source note,
                     // successfully copied and hash-verified, can become note resources.
                     // HTML src attributes have no authority to select files or URLs.
-                    let manifest = staging.load(native_id)?;
+                    let manifest = staging.load()?;
                     let image_candidates: BTreeMap<String, (&litshop_core::Attachment, PathBuf)> =
                         members
                             .iter()
@@ -2287,7 +2271,7 @@ pub fn import_zotero_with_progress(
                         Ok(converted) => {
                             let markdown = converted.document.to_markdown()?;
                             let document = serde_json::to_value(&converted.document)?;
-                            let root = staging.unit_path(native_id)?;
+                            let root = staging.unit_path()?;
                             let inputs = converted
                                 .used_images
                                 .iter()
@@ -2297,8 +2281,8 @@ pub fn import_zotero_with_progress(
                                 })
                                 .collect::<Vec<_>>();
                             let id = staging
-                                .add_structured_note(native_id, &document, &markdown, &inputs)?;
-                            let verified = staging.load(native_id)?;
+                                .add_structured_note(&document, &markdown, &inputs)?;
+                            let verified = staging.load()?;
                             let stored = verified
                                 .notes
                                 .iter()
@@ -2330,11 +2314,11 @@ pub fn import_zotero_with_progress(
                             id
                         }
                         Err(_) => {
-                            staging.add_note(native_id, &note.text)?;
+                            staging.add_note(&note.text)?;
                             child["note_projection"] = json!("literal-original-fallback");
                             missing.push(format!("{}: HTML note retained literally because it exceeds or cannot satisfy native conversion limits",item.key));
                             staging
-                                .load(native_id)?
+                                .load()?
                                 .notes
                                 .last()
                                 .ok_or_else(|| anyhow!("note result missing"))?
@@ -2393,9 +2377,6 @@ pub fn import_zotero_with_progress(
                     let staging = staging
                         .as_mut()
                         .ok_or_else(|| anyhow!("missing annotation staging"))?;
-                    let native_id = native_id
-                        .as_deref()
-                        .ok_or_else(|| anyhow!("missing staged unit"))?;
                     ann["attachment_id"] = json!(id);
                     let page = ann
                         .get("position")
@@ -2414,7 +2395,6 @@ pub fn import_zotero_with_progress(
                     let mut annotation_status = AnnotationProgressStatus::Converted;
                     if let Err(error) = normalize_annotation_geometry(
                         staging,
-                        native_id,
                         id,
                         &mut ann,
                         &mut geometry_engine,
@@ -2446,8 +2426,8 @@ pub fn import_zotero_with_progress(
                         color: ann.get("color").and_then(Value::as_str).map(str::to_owned),
                         anchor: ann,
                     };
-                    staging.add_annotation(&native_id, input)?;
-                    let stored = staging.load(native_id)?;
+                    staging.add_annotation(input)?;
+                    let stored = staging.load()?;
                     let native = stored
                         .annotations
                         .last()
@@ -2666,12 +2646,9 @@ pub fn import_zotero_with_progress(
             abstract_text: str_field("abstractNote"),
             extra,
         };
-        if let (Some(mut stage), Some(id)) = (staging, native_id) {
-            stage.set_metadata(&id, metadata)?;
-            stage.verify_unit(&id)?;
-            let unit_path = stage.unit_path(&id)?;
+        if let Some(stage) = staging {
             library
-                .recover_unit(&unit_path)
+                .publish_import_unit(stage, metadata)
                 .with_context(|| format!("publish migrated unit {}", root.key))?;
         } else {
             library

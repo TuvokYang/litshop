@@ -1,6 +1,6 @@
 # litshop — Rust 文献研究工作台
 
-**开发版本：0.1.0-alpha.5。** litshop 采用 MITNC-1.0 许可证；历史验证数据在源码仓库之外。请见 [开发状态](docs/DEVELOPMENT_STATE.md) 和 [更名与兼容性](docs/RENAME.md)。Windows 实机验收尚未完成。研究项目、文献关联及共享任务计划见 [研究项目](docs/STUDY_PROJECTS.md)。
+**开发版本：0.1.0-alpha.6。** litshop 采用 MITNC-1.0 许可证；历史验证数据在源码仓库之外。请见 [开发状态](docs/DEVELOPMENT_STATE.md) 和 [更名与兼容性](docs/RENAME.md)。Windows 实机验收尚未完成。研究项目、文献关联及共享任务计划见 [研究项目](docs/STUDY_PROJECTS.md)。
 
 > **Windows 交付门槛：** 每个开发版、修补版或正式构建必须用准确待交付的 EXE 在真实 Windows 桌面通过启动、检索、新增、保存及关闭重开验收。仅编译通过不算交付。详见 [Windows 交付验收](docs/WINDOWS_DELIVERY_GATE.md)。开发版必须区分 Windows 交叉构建与实机运行验收。
 
@@ -36,7 +36,7 @@ CMD 入口显式选择 x64 MSVC 目标，输出位于 `target\x86_64-pc-windows-
 默认新库：Windows 系统实际 Documents 目录（通常 `%USERPROFILE%\Documents\litshop`，支持重定向）、
 `$XDG_DATA_HOME/litshop/library` 或 `~/.local/share/litshop/library` (Linux)。
 已有旧版文献库时保留原有路径，不自动移动或覆盖。
-设置 `LIT_LIBRARY` 可指定其他位置；GUI 与 CLI 使用同一个默认解析器，显式路径优先。设备配置仍保存在 AppData。
+设置 `LIT_LIBRARY` 可覆盖默认位置；GUI 与 CLI 使用同一个默认解析器，显式路径优先。GUI 中选择新的目录时，若环境变量指向其他库，会明确提示先取消该变量并重启，避免下次启动又回到旧路径。设备配置仍保存在 AppData。
 若 Documents 已被 OneDrive 等云盘重定向，请选不受其他文件同步工具管理的本地文献库路径，避免多个同步机制同时写入 SQLite 和事务文件。
 原生库具有本地排他写锁，CLI 与 GUI 同时写时应收到明确错误；开发版不承诺多人协作。受控本机读取服务不会取得写锁；GUI 后台任务按写入队列调度。
 

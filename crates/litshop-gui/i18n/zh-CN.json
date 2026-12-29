@@ -4327,6 +4327,14 @@
     "compact": "保留",
     "full": "保留定义"
   },
+  "literature-tree-expand": {
+    "compact": "展开",
+    "full": "展开文献附件和笔记"
+  },
+  "literature-tree-collapse": {
+    "compact": "收起",
+    "full": "收起文献附件和笔记"
+  },
   "stable-collapse": {
     "compact": "切换",
     "full": "展开/折叠集合"
@@ -8025,7 +8033,47 @@
   },
   "library.transfer.default-failed": {
     "compact": "失败",
-    "full": "目标库已打开，但默认路径保存失败"
+    "full": "目标库已复制验证，但默认路径保存失败；原库仍在使用"
+  },
+  "library.transfer.env-override": {
+    "compact": "路径",
+    "full": "环境变量 LIT_LIBRARY 指定了其他文献库。请取消该变量并重启，再设置新的默认目录。"
+  },
+  "library.transfer.default-saved": {
+    "compact": "已设",
+    "full": "已将 {path} 设置为默认文献库。"
+  },
+  "library.transfer.superseded": {
+    "compact": "已切",
+    "full": "文献库已切换到 {path}。此旧窗口不再读写文献库，请在新窗口继续。"
+  },
+  "library.transfer.restart-target": {
+    "compact": "重启",
+    "full": "默认文献库已保存为 {path}，但新窗口打开失败。请重启 litshop。"
+  },
+  "library.transfer.external-active": {
+    "compact": "关闭",
+    "full": "请先结束或停止监控外部编辑，再变更文献库。"
+  },
+  "library.recovery.title": {
+    "compact": "选库",
+    "full": "无法打开默认文献库"
+  },
+  "library.recovery.hint": {
+    "compact": "选库",
+    "full": "请选择已有的 litshop 文献库。不会自动创建 Documents 库。若原配置损坏，可临时打开，原配置保留。"
+  },
+  "library.recovery.absolute": {
+    "compact": "目录",
+    "full": "请输入已有文献库的绝对路径。"
+  },
+  "library.recovery.save": {
+    "compact": "默认",
+    "full": "打开选定库并保存为默认位置"
+  },
+  "library.recovery.once": {
+    "compact": "临时",
+    "full": "仅本次打开选定库，不修改默认位置"
   },
   "library.transfer.path": {
     "compact": "目录",

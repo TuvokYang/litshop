@@ -22,6 +22,10 @@ pub struct Profiles {
     review: Option<LibraryTransferReview>,
     last_report: Option<LibraryRestoreReport>,
     notice: Option<String>,
+    // A successful handoff supersedes this source window. Preserve research
+    // and external-session UI if needed, but never let it reopen or mutate
+    // the old library after the selected location became authoritative.
+    superseded: Option<PathBuf>,
 }
 fn ordinary(meta: &std::fs::Metadata) -> bool {
     if meta.file_type().is_symlink() {
@@ -37,13 +41,13 @@ fn ordinary(meta: &std::fs::Metadata) -> bool {
     true
 }
 fn read_config() -> Result<Config> {
-    match profile_path() {
+    match profile_path()? {
         Some(path) => read_config_at(&path),
         None => Ok(Config::default()),
     }
 }
 fn persist_preferred(root: &Path) -> Result<Config> {
-    let path = profile_path().context("Local configuration directory unavailable")?;
+    let path = profile_path()?.context("Local configuration directory unavailable")?;
     persist_preferred_at(&path, root)
 }
 fn persist_preferred_at(path: &Path, root: &Path) -> Result<Config> {
@@ -93,9 +97,38 @@ fn persist_preferred_at(path: &Path, root: &Path) -> Result<Config> {
     {
         std::fs::File::open(dir)?.sync_all()?;
     }
-    Ok(cfg)
+    let saved = read_config_at(path)?;
+    anyhow::ensure!(
+        saved.preferred == cfg.preferred,
+        "Saved library location differs from the selected destination"
+    );
+    Ok(saved)
+}
+/// Explicit invocation overrides are useful for isolated libraries, but a
+/// preference cannot take effect on the next launch if the same environment
+/// still redirects it elsewhere. Reject before touching either library.
+fn check_environment_override(override_path: Option<PathBuf>, target: &Path) -> Result<()> {
+    if let Some(path) = override_path {
+        let actual = path.canonicalize().ok();
+        let selected = target.canonicalize().ok();
+        anyhow::ensure!(
+            path == target || (actual.is_some() && actual == selected),
+            "{}",
+            crate::i18n::text("library.transfer.env-override")
+        );
+    }
+    Ok(())
 }
 impl Profiles {
+    pub(super) fn superseded_target(&self) -> Option<&Path> {
+        self.superseded.as_deref()
+    }
+    pub(super) fn require_current(&self) -> Result<()> {
+        if let Some(path) = self.superseded_target() {
+            anyhow::bail!("{}", crate::i18n::format_text("library.transfer.superseded", &[("path", path.display().to_string())]));
+        }
+        Ok(())
+    }
     pub(super) fn transfer_active(&self) -> bool {
         self.active
     }
@@ -161,6 +194,7 @@ impl Profiles {
             review: None,
             last_report: None,
             notice: None,
+            superseded: None,
         }
     }
 }
@@ -199,6 +233,113 @@ fn open_library_window_with(
             cx.new(|cx| Root::new(view, window, cx))
         },
     )?;
+    cx.activate(true);
+    Ok(())
+}
+
+/// Recovery is only entered when default resolution failed. Never manufacture
+/// a replacement Documents library. The user may explicitly select a verified
+/// existing library, and either repair the stored preference or open it once
+/// (for example, when a corrupt configuration must be preserved).
+struct StartupLibraryRecovery {
+    original_error: String,
+    error: Option<String>,
+    input: Entity<InputState>,
+    startup: Option<PathBuf>,
+    busy: bool,
+}
+impl StartupLibraryRecovery {
+    fn open_selected(&mut self, persist: bool, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy || crate::file_picker::active(window) {
+            return;
+        }
+        let input = self.input.read(cx).value().to_string();
+        let path = PathBuf::from(input);
+        if !path.is_absolute() {
+            self.error = Some(crate::i18n::text("library.recovery.absolute").into());
+            cx.notify();
+            return;
+        }
+        self.busy = true;
+        self.error = None;
+        let task = cx.background_executor().spawn(async move {
+            let root = litshop_core::validate_existing_library_root(&path)?;
+            Library::open_metadata_ready(&root)
+        });
+        cx.spawn_in(window, async move |weak, cx| {
+            let result = task.await;
+            let _ = cx.update(|window, app| {
+                let _ = weak.update(app, |this, cx| {
+                    this.busy = false;
+                    let result = result.and_then(|lib| {
+                        let root = lib.root().to_owned();
+                        if persist {
+                            persist_preferred(&root)?;
+                        }
+                        open_library_window_with(root, this.startup.clone(), Some(lib), cx)
+                    });
+                    match result {
+                        Ok(()) => window.remove_window(),
+                        Err(error) => {this.error = Some(format!("{error:#}")); cx.notify();}
+                    }
+                });
+            });
+        }).detach();
+        cx.notify();
+    }
+}
+impl gpui::Render for StartupLibraryRecovery {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let picking = crate::file_picker::active(window);
+        div().size_full().bg(rgb(BG)).text_color(rgb(INK)).flex().flex_col().p_4().gap_3()
+            .child(heading(crate::i18n::text("library.recovery.title")))
+            .child(div().id("library-recovery-original-error").max_h(px(86.)).overflow_y_scroll()
+                .text_sm().text_color(rgb(0xB42318)).child(self.original_error.clone()))
+            .child(muted(crate::i18n::text("library.recovery.hint")))
+            .child(div().flex().items_center().gap_2()
+                .child(div().flex_1().min_w_0().child(Input::new(&self.input).disabled(self.busy || picking)))
+                .children((!self.busy && !picking).then(|| button("library-recovery-browse", crate::i18n::action("library.transfer.browse"))
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let request = crate::file_picker::Request::folder().title(crate::i18n::text("library.recovery.title"));
+                        if let Err(error) = crate::file_picker::request(request, window, cx, |this, result, window, cx| {
+                            match result {
+                                Ok(Some(paths)) if paths.len()==1 => {
+                                    match paths[0].to_str() {
+                                        Some(text) => {this.input.update(cx, |input,cx| input.set_value(text.to_owned(),window,cx)); this.error=None;}
+                                        None => this.error=Some(crate::i18n::text("library.recovery.absolute").into()),
+                                    }
+                                }
+                                Ok(_) => {}
+                                Err(error) => this.error=Some(format!("{error:#}")),
+                            }
+                            cx.notify();
+                        }) {this.error=Some(format!("{error:#}")); cx.notify();}
+                    })))))
+            .children(self.error.as_ref().map(|error|div().id("library-recovery-error").max_h(px(100.)).overflow_y_scroll()
+                .text_sm().text_color(rgb(0xB42318)).child(error.clone())))
+            .children(self.busy.then(||muted(crate::i18n::text("status.open-library"))))
+            .children((!self.busy && !picking).then(||div().flex().gap_2()
+                .child(button("library-recovery-save",crate::i18n::action("library.recovery.save"))
+                    .on_click(cx.listener(|this,_,window,cx|this.open_selected(true,window,cx))))
+                .child(button("library-recovery-once",crate::i18n::action("library.recovery.once"))
+                    .on_click(cx.listener(|this,_,window,cx|this.open_selected(false,window,cx))))))
+    }
+}
+pub(super) fn open_library_recovery_window(error: String, startup: Option<PathBuf>, cx: &mut App) -> Result<()> {
+    let bounds=Bounds::centered(None,size(px(720.),px(410.)),cx);
+    cx.open_window(WindowOptions{
+        window_bounds:Some(WindowBounds::Windowed(bounds)),
+        window_min_size:Some(size(px(540.),px(350.))),
+        titlebar:Some(TitlebarOptions {title:Some(crate::i18n::text("library.recovery.title").into()),appears_transparent:false,traffic_light_position:None}),
+        app_id:Some("org.litshop.desktop".into()),
+        ..Default::default()
+    },move|window,cx|{
+        let view=cx.new(|cx|{
+            let input=cx.new(|cx|InputState::new(window,cx).placeholder(crate::i18n::text("library.transfer.path")));
+            StartupLibraryRecovery{original_error:error,error:None,input,startup,busy:false}
+        });
+        cx.new(|cx|Root::new(view,window,cx))
+    })?;
     cx.activate(true);
     Ok(())
 }
@@ -279,8 +420,25 @@ impl Workbench {
             self.profiles.review.is_none(),
             "Cancel the previous library review first"
         );
+        self.profiles.require_current()?;
+        anyhow::ensure!(self.external_active.is_empty(), "{}", crate::i18n::text("library.transfer.external-active"));
         let entered = PathBuf::from(self.profiles.target.read(cx).value().to_string());
         let path = litshop_core::normalize_library_location(&entered)?;
+        check_environment_override(std::env::var_os("LIT_LIBRARY").map(PathBuf::from), &path)?;
+        // A user who started via an explicit path may choose that same
+        // directory to make it the default. No snapshot or merge is needed.
+        if path.canonicalize().ok().as_deref() == Some(self.lib()?.root()) {
+            let config = persist_preferred(self.lib()?.root())?;
+            self.profiles.config = config;
+            self.profiles.error = None;
+            let text = crate::i18n::format_text(
+                "library.transfer.default-saved",
+                &[("path", self.lib()?.root().display().to_string())],
+            );
+            self.profiles.notice = Some(text.clone());
+            self.report(Ok(()), text);
+            return Ok(());
+        }
         let text = path
             .to_str()
             .context("Target location cannot be represented as text")?
@@ -328,6 +486,11 @@ impl Workbench {
             self.guard_switch(cx),
             "Save or discard current drafts before changing libraries"
         );
+        self.profiles.require_current()?;
+        anyhow::ensure!(self.external_active.is_empty(), "{}", crate::i18n::text("library.transfer.external-active"));
+        if let Some(review) = self.profiles.review.as_ref() {
+            check_environment_override(std::env::var_os("LIT_LIBRARY").map(PathBuf::from), review.target())?;
+        }
         let review = self
             .profiles
             .review
@@ -358,22 +521,27 @@ impl Workbench {
         self.profiles.last_report = applied.report;
         if let Some(library) = applied.library {
             let root = library.root().to_owned();
-            // The Core target writer is transferred into the new window,
-            // not dropped and reopened. Old data is retained as a safety copy.
-            if let Err(e) = open_library_window_with(root.clone(), None, Some(library), cx) {
-                let notice = format!(
-                    "{}: {e:#}",
-                    crate::i18n::text("library.transfer.open-failed")
-                );
-                self.profiles.notice = Some(notice.clone());
-                self.report(Err(anyhow!(notice)), "");
-                return;
-            }
+            // Commit and verify the persistent preference BEFORE activating
+            // the target. A failed save must not present a target window that
+            // appears selected while the next startup goes back to Documents.
+            let config = match persist_preferred(&root) {
+                Ok(config) => config,
+                Err(e) => {
+                    let text = format!(
+                        "{}: {e:#}",
+                        crate::i18n::text("library.transfer.default-failed")
+                    );
+                    self.profiles.notice = Some(text.clone());
+                    self.report(Err(anyhow!(text)), "");
+                    return;
+                }
+            };
+            self.profiles.config = config;
+            self.profiles.error = None;
+            self.profiles.superseded = Some(root.clone());
             self.stop_browser_connector();
             self.stop_mcp();
             self.services.open = false;
-            // Revoke native research authority for the old copy, without
-            // deleting active conversation history or user drafts.
             let had_research = self.embedded_agent.is_some() || self.research_host.is_some();
             if let Some(agent) = self.embedded_agent.as_ref() {
                 agent.update(cx, |agent, cx| {
@@ -388,39 +556,36 @@ impl Workbench {
             if let Some(host) = self.research_host.take() {
                 host.revoke_all();
             }
-            match persist_preferred(&root) {
-                Ok(config) => {
-                    self.profiles.config = config;
-                    self.profiles.error = None;
-                    let text = crate::i18n::format_text(
-                        "library.transfer.opened",
-                        &[("path", root.display().to_string())],
-                    );
-                    self.profiles.notice = Some(text.clone());
-                    self.report(Ok(()), text);
-                    // Never discard an in-memory Agent workbench or external
-                    // editing session. Otherwise safely close the inactive
-                    // source window only after the new default is durable.
-                    if !had_research
-                        && self.external_active.is_empty()
-                        && !self.pending_native_review()
-                        && self.guard_switch(cx)
-                    {
-                        let owner = self.profiles.owner;
-                        cx.defer(move |cx| {
-                            let _ = owner.update(cx, |_, window, _| window.remove_window());
-                        });
-                    }
+            // Drop the old writer after committing the pointer. A retained
+            // research window can show its transcript, not continue writing
+            // unpublished changes into the old Documents library.
+            drop(self.library.take());
+            self.index_autocomplete = false;
+            self.picker_epoch = self.picker_epoch.wrapping_add(1);
+            let opened = open_library_window_with(root.clone(), None, Some(library), cx);
+            let text = match opened {
+                Ok(()) => crate::i18n::format_text(
+                    "library.transfer.opened", &[("path", root.display().to_string())]),
+                Err(ref e) => format!(
+                    "{}: {e:#}",
+                    crate::i18n::format_text("library.transfer.restart-target", &[("path", root.display().to_string())])
+                ),
+            };
+            self.profiles.notice = Some(text.clone());
+            if opened.is_ok() {
+                self.report(Ok(()), text);
+                if !had_research && self.external_active.is_empty() && !self.pending_native_review() {
+                    let owner = self.profiles.owner;
+                    cx.defer(move |cx| {
+                        let _ = owner.update(cx, |_, window, _| window.remove_window());
+                    });
                 }
-                Err(e) => {
-                    let text = format!(
-                        "{}: {e:#}",
-                        crate::i18n::text("library.transfer.default-failed")
-                    );
-                    self.profiles.notice = Some(text.clone());
-                    self.report(Err(anyhow!(text)), "");
-                }
+            } else {
+                // The verified destination remains the startup default.
+                // Keep this window visible with the exact restart path.
+                self.report(Err(anyhow!(text)), "");
             }
+            self.profiles.show = false;
         } else {
             // A compatible partial merge has completed, but reviewed or new
             // conflicts remain. The source stays active and default unchanged.
@@ -563,10 +728,52 @@ mod tests {
         let path = base.join("config").join("profiles.json");
         assert!(read_config_at(&path)?.preferred.is_none());
         assert!(persist_preferred_at(&path, &root)?.preferred.is_some());
-        assert_eq!(read_config_at(&path)?.preferred, Some(root));
+        assert_eq!(read_config_at(&path)?.preferred, Some(root.clone()));
+        assert_eq!(
+            litshop_core::preferred_library_root_at(&path)?,
+            Some(root.clone())
+        );
         std::fs::write(&path, b"invalid")?;
         assert!(persist_preferred_at(&path, &base.join("target")).is_err());
         assert_eq!(std::fs::read(&path)?, b"invalid");
         Ok(())
     }
+    #[test]
+    fn migrated_location_survives_reopen_and_old_data_is_unchanged() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let old = base.join("Documents").join("litshop");
+        let target = base.join("Chosen library");
+        let pointer = base.join("config").join("profiles.json");
+        let mut source = Library::open(&old)?;
+        let id = source.create("Original document")?;
+        persist_preferred_at(&pointer, source.root())?;
+        let before = std::fs::read(&pointer)?;
+        let review = LibraryTransferReview::prepare_location(&source, &target)?;
+        let transferred = review.apply(&source, true)?.library.context("target library")?;
+        assert_eq!(std::fs::read(&pointer)?, before);
+        persist_preferred_at(&pointer, transferred.root())?;
+        assert_eq!(litshop_core::preferred_library_root_at(&pointer)?, Some(transferred.root().to_owned()));
+        drop(transferred);
+        drop(source);
+        let reopened = Library::open(litshop_core::preferred_library_root_at(&pointer)?.unwrap())?;
+        assert_eq!(reopened.load(&id)?.title, "Original document");
+        let original = Library::open(&old)?;
+        assert_eq!(original.load(&id)?.title, "Original document");
+        Ok(())
+    }
+    #[test]
+    fn explicit_environment_override_cannot_silently_defeat_persistent_setting() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let old = temp.path().join("Documents").join("litshop");
+        let chosen = temp.path().join("Chosen library");
+        std::fs::create_dir_all(&old)?;
+        std::fs::create_dir_all(&chosen)?;
+        assert!(check_environment_override(Some(old.clone()), &chosen).is_err());
+        check_environment_override(None, &chosen)?;
+        check_environment_override(Some(chosen.clone()), &chosen)?;
+        check_environment_override(Some(chosen.canonicalize()?), &chosen)?;
+        Ok(())
+    }
+
 }

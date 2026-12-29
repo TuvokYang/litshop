@@ -4327,6 +4327,14 @@
     "compact": "Keep",
     "full": "Keep this collection definition"
   },
+  "literature-tree-expand": {
+    "compact": "Expand",
+    "full": "Expand literature attachments and notes"
+  },
+  "literature-tree-collapse": {
+    "compact": "Collapse",
+    "full": "Collapse literature attachments and notes"
+  },
   "stable-collapse": {
     "compact": "Toggle",
     "full": "Expand or collapse collection"
@@ -8025,7 +8033,47 @@
   },
   "library.transfer.default-failed": {
     "compact": "Failed",
-    "full": "Target opened; default location could not be saved"
+    "full": "Target verified, but saving the default location failed; the original remains active"
+  },
+  "library.transfer.env-override": {
+    "compact": "Path",
+    "full": "LIT_LIBRARY overrides the default library. Unset it and restart before selecting a different default location."
+  },
+  "library.transfer.default-saved": {
+    "compact": "Saved",
+    "full": "{path} is now the default library."
+  },
+  "library.transfer.superseded": {
+    "compact": "Moved",
+    "full": "Library switched to {path}. This old window no longer reads or writes the library; continue in the new window."
+  },
+  "library.transfer.restart-target": {
+    "compact": "Restart",
+    "full": "Default library saved as {path}, but opening its window failed. Restart litshop."
+  },
+  "library.transfer.external-active": {
+    "compact": "Close",
+    "full": "Finish or stop monitoring external editing sessions before changing the library."
+  },
+  "library.recovery.title": {
+    "compact": "Library",
+    "full": "Default library unavailable"
+  },
+  "library.recovery.hint": {
+    "compact": "Library",
+    "full": "Choose an existing litshop library. No Documents library will be created. Open once to preserve a damaged configuration."
+  },
+  "library.recovery.absolute": {
+    "compact": "Path",
+    "full": "Enter the absolute path to an existing library."
+  },
+  "library.recovery.save": {
+    "compact": "Default",
+    "full": "Open selected library and save as the default"
+  },
+  "library.recovery.once": {
+    "compact": "Once",
+    "full": "Open selected library once without changing the default"
   },
   "library.transfer.path": {
     "compact": "Target",
