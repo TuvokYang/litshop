@@ -1459,6 +1459,29 @@ impl Lease {
         };
         Ok((tx, intent, committed))
     }
+    pub(super) fn read_committed_artifact(&self,lease:&WorkspaceLease,id:Uuid,path:&RelativePath,sha:&str,max:usize)
+        ->Result<(MutationReceipt,WorkspaceRead,Option<Vec<u8>>)>{
+        let _g=self.gate()?;self.verify(lease)?;
+        let (tx,receipt,committed)=self.transaction_record(lease,id)?;
+        ensure!(committed&&receipt.target==path.as_str()&&receipt.after_sha256.as_deref()==Some(sha)&&
+            matches!(receipt.kind,MutationKind::Create|MutationKind::Replace|MutationKind::Restore),"artifact committed receipt mismatch");
+        let (parent,name)=self.parent(path)?;
+        let mut file=open_file(&parent,&name,false)?;
+        let (current,bytes)=capture_handle(&mut file,Some((0,max)))?;
+        ensure!(current.sha256==sha&&current.size==bytes.len() as u64,"artifact revision changed or exceeds bound");
+        let before=if receipt.kind==MutationKind::Replace{
+            let (previous,data)=capture(&tx,CONTENT,Some((0,max)))?;
+            ensure!(receipt.before_sha256.as_deref()==Some(previous.sha256.as_str()),"retained artifact digest mismatch");
+            (previous.size==data.len() as u64).then_some(data)
+        }else{None};
+        let (again_current,_)=capture_handle(&mut file,None)?;
+        ensure!(again_current==current,"artifact changed during retained revision read");
+        self.verify(lease)?;self.verify_parent(path,&parent)?;check_name(&file,&name)?;
+        ensure!(attrs(&file)?.0==current.id,"artifact file identity changed");
+        let (_,again,done)=self.transaction_record(lease,id)?;
+        ensure!(done&&again==receipt,"artifact committed receipt changed");
+        Ok((receipt,WorkspaceRead{path:path.as_str().into(),offset:0,bytes,total_bytes:current.size,sha256:current.sha256},before))
+    }
     pub(super) fn transactions(
         &self,
         lease: &WorkspaceLease,

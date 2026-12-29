@@ -33,6 +33,8 @@ fn update(session: &str, config: Value) {
     );
 }
 fn main() {
+    if std::env::args().any(|v|v=="--queue-lifecycle"){queue_lifecycle();return;}
+    if std::env::args().any(|v|v=="--queue-proof"){queue_proof();return;}
     if std::env::args().any(|v|v=="--legacy-config"){legacy();return;}
     if std::env::args().any(|v|v=="--restricted-config"){restricted();return;}
     let (mut model, mut thought, mut context) = (
@@ -197,6 +199,64 @@ fn restricted(){
             },
             Some("session/prompt")=>emit(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}})),
             _=>panic!("Unexpected restricted fixture RPC"),
+        }
+    }
+}
+
+
+fn queue_proof(){
+    let mut lines=io::stdin().lock().lines();
+    let model=|current:&str|json!([{"id":"model","name":"Model","category":"model","type":"select","currentValue":current,"options":[{"value":"a","name":"A"},{"value":"b","name":"B"}]}]);
+    while let Some(Ok(line))=lines.next(){
+        let req:Value=serde_json::from_str(&line).unwrap();let id=req["id"].clone();let p=&req["params"];
+        match req["method"].as_str(){
+            Some("initialize")=>emit(json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1,"agentCapabilities":{}}})),
+            Some("session/new")=>emit(json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":"queue-session","configOptions":model("a")}})),
+            Some("session/prompt")=>{
+                assert_eq!(p["sessionId"],"queue-session");
+                let text=p["prompt"][0]["text"].as_str().unwrap();
+                if text=="cancel-fixture"{
+                    let line=lines.next().unwrap().unwrap();let cancel:Value=serde_json::from_str(&line).unwrap();
+                    assert_eq!(cancel["method"],"session/cancel");assert_eq!(cancel["params"]["sessionId"],"queue-session");
+                    emit(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"cancelled"}}));continue;
+                }
+                thread::sleep(Duration::from_millis(250));
+                if text=="drift-fixture"{update("queue-session",model("b"));}
+                if text=="abnormal-fixture"{
+                    emit(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"max_tokens"}}));continue;
+                }
+                emit(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"queue-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":format!("ACK:{text}")}}}}));
+                emit(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"queue-session","update":{"sessionUpdate":"usage_update","used":11,"size":100}}}));
+                emit(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}));
+            },
+            _=>panic!("Unexpected queue fixture RPC: {}",req["method"]),
+        }
+    }
+}
+
+
+fn queue_lifecycle(){
+    let mut lines=io::stdin().lock().lines();let mut prompts=0usize;
+    while let Some(Ok(line))=lines.next(){
+        let req:Value=serde_json::from_str(&line).unwrap();let id=req["id"].clone();let p=&req["params"];
+        match req["method"].as_str(){
+            Some("initialize")=>emit(json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1,"agentCapabilities":{"_meta":{"litshop.researchTools":{"version":1}},"sessionCapabilities":{"systemPrompt":{}}}}})),
+            Some("session/new")=>emit(json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":"queue-lifecycle"}})),
+            Some("session/prompt")=>{
+                prompts+=1;assert!(prompts<=2);
+                assert_eq!(p["sessionId"],"queue-lifecycle");
+                let text=p["prompt"][0]["text"].as_str().unwrap();
+                assert_eq!(text,if prompts==1{"first lifecycle"}else{"queued lifecycle"});
+                let turn=p["_meta"]["litshop.researchTools"]["turnId"].as_str().unwrap();
+                thread::sleep(Duration::from_millis(250));
+                emit(json!({"jsonrpc":"2.0","id":"owned-complete","method":"_litshop/research/call","params":{"sessionId":"queue-lifecycle","turnId":turn,"callId":format!("complete-{prompts}"),"name":"complete","arguments":{"outcome":"completed","report":"fixture report","checklist":[{"item":"review","done":true}],"dependencies":[]}}}));
+                let r:Value=serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
+                assert_eq!(r["result"]["value"],json!({"report_recorded":true,"terminal":true,"success_verified":false}));
+                emit(json!({"jsonrpc":"2.0","id":"post-complete","method":"_litshop/research/list","params":{"sessionId":"queue-lifecycle","turnId":turn}}));
+                let r:Value=serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();assert!(r.get("error").is_some());
+                emit(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}));
+            },
+            _=>panic!("Unexpected lifecycle queue RPC: {}",req["method"]),
         }
     }
 }

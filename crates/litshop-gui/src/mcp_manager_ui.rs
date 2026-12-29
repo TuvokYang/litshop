@@ -1509,7 +1509,7 @@ impl McpManagerDialog {
             .small()
             .outline()
             .label(self.protocol.version())
-            .icon(gpui_component::Icon::empty().path("lit/icons/chevron-down.svg"))
+            .tooltip(self.protocol.version())
             .dropdown_menu(move |mut menu, _, _| {
                 for protocol in [McpProtocol::V2025_11_25, McpProtocol::V2026_07_28] {
                     let weak = weak.clone();
@@ -1531,7 +1531,7 @@ impl McpManagerDialog {
             .small()
             .outline()
             .label(i18n::text(self.route_choice.key()))
-            .icon(gpui_component::Icon::empty().path("lit/icons/chevron-down.svg"))
+            .tooltip(i18n::text(self.route_choice.key()))
             .dropdown_menu(move |mut menu, _, _| {
                 for choice in ROUTES {
                     let weak = weak.clone();

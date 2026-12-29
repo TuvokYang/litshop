@@ -77,7 +77,7 @@ impl AcpNativeTools {
         // Old literature-only callers retain their exact behavior. Workspace
         // calls must explicitly pass the current turn guard into the typed
         // dispatcher (in particular after a blocking owner approval).
-        ensure!(!definitions.iter().any(|d|d["name"].as_str().is_some_and(|n|crate::workspace_wire::is_workspace_tool(n)||crate::public_search_wire::is_public_search_tool(n)||crate::external_tool_wire::is_external_tool(n)||crate::todo_wire::is_todo_tool(n)||crate::reference_wire::is_reference_tool(n))),
+        ensure!(!definitions.iter().any(|d|d["name"].as_str().is_some_and(|n|crate::workspace_wire::is_workspace_tool(n)||crate::public_search_wire::is_public_search_tool(n)||crate::external_tool_wire::is_external_tool(n)||crate::todo_wire::is_todo_tool(n)||crate::reference_wire::is_reference_tool(n)||crate::lifecycle_wire::is_tool(n))),
             "Workspace, external and TODO tools require the guarded native dispatcher");
         Self::new_guarded(definitions,move |name,args,_guard|dispatch(name,args))
     }
@@ -115,6 +115,7 @@ pub struct AcpSessionSetup {
     system_prompt: Option<String>,
     guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     session_guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    lifecycle_renewal:Option<Arc<dyn Fn()->Result<()>+Send+Sync>>,
 }
 impl AcpSessionSetup {
     pub fn new(
@@ -128,7 +129,7 @@ impl AcpSessionSetup {
                 "Invalid bounded research prompt"
             );
         }
-        Ok(Self { native, system_prompt, guard: None, session_guard: None })
+        Ok(Self { native, system_prompt, guard: None, session_guard: None, lifecycle_renewal:None })
     }
 
     /// Compose guards instead of replacing an existing host revocation check.
@@ -156,6 +157,9 @@ impl AcpSessionSetup {
         }));
         self
     }
+    /// Owner-hosted lifecycle attempts can be renewed only by the reviewed
+    /// actor before a new prompt, never by a provider request.
+    pub fn with_lifecycle_renewal(mut self,renew:impl Fn()->Result<()>+Send+Sync+'static)->Self{self.lifecycle_renewal=Some(Arc::new(renew));self}
     pub(crate) fn session_authorized(&self) -> bool {
         self.session_guard.as_ref().is_none_or(|g| g())
     }
@@ -358,9 +362,56 @@ pub fn native_research_denied()->anyhow::Error{anyhow::Error::new(NativeResearch
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
 pub enum NativeResearchCountKind{Entries,Blocks,Pages}
-/// Non-content local receipt from a successful native dispatch. No raw
-/// query, title, path, credential, code, attachment, or response string is
-/// copied into session events. The result is still untrusted evidence.
+/// Bounded owner-local identity of a committed workspace artifact. Relative
+/// target only; no host path or file contents. The UI must recheck the live
+/// reviewed workspace and digest when opening this receipt.
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+pub struct WorkspaceArtifactReceipt {
+    pub project_id:String,
+    pub generation:u64,
+    pub receipt_id:String,
+    pub path:String,
+    pub sha256:String,
+    pub before_sha256:Option<String>,
+    pub kind:WorkspaceArtifactKind,
+}
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum WorkspaceArtifactKind { Create, Replace, Restore }
+impl WorkspaceArtifactReceipt {
+    pub fn from_committed_result(name:&str,value:&Value)->Option<Self>{
+        if value["source"]!="reviewed_study_workspace"||value["committed"]!=true{return None;}
+        let r=&value["receipt"];
+        let kind=match (name,r["kind"].as_str()?){
+            ("write_workspace_file","create")=>WorkspaceArtifactKind::Create,
+            ("write_workspace_file","replace")=>WorkspaceArtifactKind::Replace,
+            ("restore_workspace_file","restore")=>WorkspaceArtifactKind::Restore,
+            _=>return None,
+        };
+        fn canonical_uuid(v:&Value)->Option<String>{
+            let raw=v.as_str()?;let id=uuid::Uuid::parse_str(raw).ok()?;
+            (!id.is_nil()&&id.to_string()==raw).then(||raw.into())
+        }
+        fn digest(v:&Value)->Option<String>{
+            let raw=v.as_str()?;
+            (raw.len()==64&&raw.bytes().all(|c|c.is_ascii_digit()||(b'a'..=b'f').contains(&c))).then(||raw.into())
+        }
+        let project_id=canonical_uuid(&value["project_id"])?;
+        if canonical_uuid(&r["project_id"])?!=project_id{return None;}
+        let generation=value["generation"].as_u64().filter(|g|*g>0)?;
+        let receipt_id=canonical_uuid(&r["id"])?;
+        let path=r["target"].as_str()?;
+        if path.is_empty()||path.len()>1024||path.contains(['\\',':','\0'])||path.chars().any(char::is_control)
+            ||path.split('/').any(|p|p.is_empty()||p=="."||p==".."||p.eq_ignore_ascii_case(".litshop-workspace")){return None;}
+        let sha256=digest(&r["after_sha256"])?;
+        let before_sha256=if r["before_sha256"].is_null(){None}else{Some(digest(&r["before_sha256"])?)};
+        if (kind==WorkspaceArtifactKind::Replace)!=before_sha256.is_some(){return None;}
+        Some(Self{project_id,generation,receipt_id,path:path.into(),sha256,before_sha256,kind})
+    }
+}
+/// Non-content local receipt from a successful native dispatch. No raw query,
+/// host path, credential, code, attachment, or response content is copied.
+/// A committed workspace write carries only its bounded artifact identity.
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
 pub struct NativeResearchReceipt {
     pub result_bytes:usize,
@@ -370,6 +421,8 @@ pub struct NativeResearchReceipt {
     pub more_text:Option<bool>,
     pub tool_reported_error:bool,
     pub committed:Option<bool>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub artifact:Option<WorkspaceArtifactReceipt>,
 }
 impl NativeResearchReceipt{
     fn from_value(name:&str,value:&Value,result_bytes:usize)->Option<Self>{
@@ -394,10 +447,10 @@ impl NativeResearchReceipt{
         let more_text=if text_bytes.is_some(){value["eof"].as_bool().map(|eof|!eof)}else{None};
         let tool_reported_error=matches!(name,"call_reviewed_mcp_tool"|"read_reviewed_mcp_resource")&&value["tool_reported_error"].as_bool()==Some(true);
         let committed=match name{
-            "create_workspace_directory"|"write_workspace_file"|"delete_workspace_file"|"restore_workspace_file"|"add_item"|"add_note"|"update_tags"|"update_item"|"update_note_text"|"update_annotation_comment"=>value["committed"].as_bool(),
+            "create_workspace_directory"|"write_workspace_file"|"delete_workspace_file"|"restore_workspace_file"|"add_item"|"add_note"|"update_tags"|"update_item"|"update_note_text"|"update_annotation_comment"|"delete_item"=>value["committed"].as_bool(),
             _=>None,
         };
-        Some(Self{result_bytes,returned_entries,count_kind,text_bytes,more_text,tool_reported_error,committed})
+        Some(Self{result_bytes,returned_entries,count_kind,text_bytes,more_text,tool_reported_error,committed,artifact:WorkspaceArtifactReceipt::from_committed_result(name,value)})
     }
 }
 
@@ -563,8 +616,10 @@ pub struct AcpClient {
     setup_consumed: bool,
     native_calls: HashSet<String>,
     reference_terminal:Option<crate::reference_wire::ReferenceCommitReceipt>,
+    lifecycle_terminal:bool,
+    lifecycle_renewable:bool,
     account_quota: Option<crate::agent_telemetry::AccountQuota>,
-    gemini_0741_meta: bool,
+    turn_usage_provider: crate::agent_telemetry::TurnUsageProvider,
     research_config_policy: bool,
     ignored_saved_config_choices: usize,
 }
@@ -750,13 +805,26 @@ impl AcpClient {
             setup_consumed: false,
             native_calls: HashSet::new(),
             reference_terminal:None,
+            lifecycle_terminal:false,
+            lifecycle_renewable:false,
             account_quota: None,
             research_config_policy:false,
             ignored_saved_config_choices:0,
-            gemini_0741_meta: reviewed.and_then(|r|r.profile().managed_pin.as_ref()).is_some_and(|p|p.kind==crate::agent_catalog::AgentKind::Gemini && p.version=="0.74.1"),
+            turn_usage_provider: match reviewed.and_then(|r|r.profile().managed_pin.as_ref()){
+                Some(p) if p.kind==crate::agent_catalog::AgentKind::Gemini&&p.version=="0.74.1"=>crate::agent_telemetry::TurnUsageProvider::Gemini0741,
+                Some(p) if p.kind==crate::agent_catalog::AgentKind::Codex&&p.version=="2.18.0"=>crate::agent_telemetry::TurnUsageProvider::Codex2180,
+                _=>crate::agent_telemetry::TurnUsageProvider::Unknown,
+            },
         })
     }
 
+    /// A locally recorded terminal report is distinct from provider success.
+    pub fn lifecycle_completed(&self)->bool{self.lifecycle_terminal}
+    /// Local actor must first bind a fresh owner-reviewed attempt. Do not call
+    /// after cancellation, transport error or a non-end_turn provider reply.
+    pub fn renew_lifecycle_turn(&mut self)->Result<()> {
+        ensure!(self.lifecycle_terminal&&self.lifecycle_renewable&&!self.terminated&&self.session_setup.session_authorized(),"terminal attempt is not renewable");self.session_setup.lifecycle_renewal.as_ref().context("fresh owner attempt renewal unavailable")?()?;self.lifecycle_terminal=false;self.lifecycle_renewable=false;Ok(())
+    }
     pub fn workspace(&self) -> &Path {
         self.workspace.path()
     }
@@ -808,7 +876,7 @@ impl AcpClient {
             let response=(||->Result<Value>{
                 let active=active_session.context("Native tool outside active prompt")?;
                 let turn=active_turn.context("Native turn token required")?;
-                ensure!(!cancelled && Instant::now()<turn_deadline && !self.cancel.load(Ordering::Acquire) && self.sessions.contains(active)
+                ensure!(!self.lifecycle_terminal && !cancelled && Instant::now()<turn_deadline && !self.cancel.load(Ordering::Acquire) && self.sessions.contains(active)
                     && self.setup_consumed && self.session_setup.authorized() && research_capability(&self.capabilities),"Native tool authority unavailable");
                 let native=self.session_setup.native.as_ref().context("Native tools not authorized")?;
                 let p=request["params"].as_object().context("Native tool params required")?;
@@ -836,6 +904,7 @@ impl AcpClient {
                 if crate::external_tool_wire::is_external_tool(name){crate::external_tool_wire::validate(name,args).map_err(|_|native_research_denied())?;}
                 if crate::todo_wire::is_todo_tool(name){crate::todo_wire::parse(name,args).map_err(|_|native_research_denied())?;}
                 if crate::reference_wire::is_reference_tool(name){crate::reference_wire::parse(name,args).map_err(|_|native_research_denied())?;}
+                if crate::lifecycle_wire::is_tool(name){crate::lifecycle_wire::parse(name,args).map_err(|_|native_research_denied())?;}
                 // This callback may be checked inside the provider's exact
                 // project commit lock. Never take a project/session lock or
                 // do disk-backed authorization in the borrowed turn guard.
@@ -845,7 +914,10 @@ impl AcpClient {
                 if !grant_current() || !self.session_setup.authorized(){return Err(native_research_denied());}
                 let value=(native.dispatch)(name,args,&grant_current)?;
                 let result_bytes=serde_json::to_vec(&value)?.len();
-                if let Some(terminal)=crate::reference_wire::terminal_receipt(name,args,&value){
+                if crate::lifecycle_wire::terminal_receipt(name,args,&value){
+                    self.lifecycle_terminal=true;
+                    ensure!(grant_current()&&self.session_setup.authorized(),"Attempt report recorded locally; cancelled turn cannot send receipt");
+                }else if let Some(terminal)=crate::reference_wire::terminal_receipt(name,args,&value){
                     // Committed mutation closes the old generation: only
                     // this bounded terminal receipt may leave the dispatcher.
                     self.reference_terminal=Some(terminal);
@@ -1142,7 +1214,7 @@ impl AcpClient {
                     if cancellation_deadline.is_some() && result["stopReason"] != "cancelled" {
                         bail!("Agent returned an unexpected stop reason after cancellation");
                     }
-                    if let Ok(Some(usage))=crate::agent_telemetry::parse_turn_usage(&result,self.gemini_0741_meta) {
+                    if let Ok(Some(usage))=crate::agent_telemetry::parse_turn_usage_for_provider(&result,self.turn_usage_provider) {
                         on_event(AcpEvent::Telemetry{update:crate::agent_telemetry::TelemetryUpdate::Turn(usage)});
                     }
                 }
@@ -1782,7 +1854,7 @@ impl AcpClient {
         on_event: &mut dyn FnMut(AcpEvent),
     ) -> Result<PromptResult> {
         ensure!(
-            !self.terminated && self.initialized && self.sessions.contains(session_id),
+            !self.lifecycle_terminal && !self.terminated && self.initialized && self.sessions.contains(session_id),
             "Unknown or closed ACP session"
         );
         ensure!(
@@ -1812,6 +1884,7 @@ impl AcpClient {
         );
         // Retire this handle even after a remote error or protocol failure.
         // A late cancel from the previous UI task cannot cancel a new turn.
+        let cancelled_while_running=self.cancel.load(Ordering::Acquire);
         self.cancel = Arc::new(AtomicBool::new(false));
         if self.reference_terminal.is_some(){
             self.stop();
@@ -1819,8 +1892,15 @@ impl AcpClient {
             // before observing its receipt. Do not expose old agent drafts.
             return Ok(PromptResult{text:String::new(),stop_reason:"reference_committed".into()});
         }
+        // Retire a completed attempt without manufacturing a stop reason.
+        // The real provider reply (including error or cancellation) remains authoritative.
+        let authority_current=self.session_setup.session_authorized();
+        if self.lifecycle_terminal{
+            self.lifecycle_renewable=!cancelled_while_running&&authority_current&&exchanged.as_ref().is_ok_and(|(r,_)|r["stopReason"]=="end_turn");
+            if !self.lifecycle_renewable{self.stop();}
+        }
         let (result, text) = exchanged?;
-        ensure!(self.session_setup.session_authorized(),"Reviewed research session authority unavailable");
+        ensure!(authority_current,"Reviewed research session authority unavailable");
         let stop_reason = result["stopReason"]
             .as_str()
             .context("ACP response lacks stop reason")?

@@ -98,6 +98,83 @@ pub struct StudySnapshot {
     pub revision: u64,
     pub tasks: Vec<StudyTask>,
 }
+/// Read-only scheduler dashboard; latest attempt times come from the verified
+/// append-only journal, not the viewer clock. Invalidations remain visible.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+pub struct TaskTimeline {
+    pub created_ms: u64,
+    pub updated_ms: u64,
+    pub attempt_count: u64,
+    pub last_run:Option<String>,
+    pub last_agent:Option<AttemptAgentReceipt>,
+    pub claimed_ms: Option<u64>,
+    pub started_ms: Option<u64>,
+    pub ended_ms: Option<u64>,
+    pub invalidated_ms: Option<u64>,
+    pub checkpoints: u64,
+}
+impl TaskTimeline {
+    pub fn elapsed_ms(&self, now_ms: u64) -> Option<u64> {
+        let start=self.started_ms?;
+        Some(self.ended_ms.unwrap_or(now_ms).saturating_sub(start))
+    }
+}
+/// A TODO is a checklist item within one DAG task, not a schedulable node.
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum TodoStatus { Pending, Running, Done, Invalidated }
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+pub struct StudyTodo {
+    pub id:String,
+    pub task_id:String,
+    pub title:String,
+    pub status:TodoStatus,
+    pub revision:u64,
+    pub created_ms:u64,
+    pub updated_ms:u64,
+    pub started_ms:Option<u64>,
+    pub ended_ms:Option<u64>,
+    pub invalidated_ms:Option<u64>,
+}
+impl StudyTodo {
+    pub fn elapsed_ms(&self,now:u64)->Option<u64>{
+        Some(self.ended_ms.or(self.invalidated_ms).unwrap_or(now).saturating_sub(self.started_ms?))
+    }
+}
+/// Exact independently approved owner checklist operation.
+#[derive(Debug,Clone)]
+pub enum StudyTodoEdit {
+    Add{title:String},
+    Status{id:String,expected:u64,status:TodoStatus,reason:String},
+    Rename{id:String,expected:u64,title:String,reason:String},
+}
+pub const MAX_TODOS_PER_TASK:usize=256;
+pub const MAX_STUDY_TODOS:usize=16384;
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StudyDashboard {
+    pub schedule: StudySnapshot,
+    pub timelines: BTreeMap<String, TaskTimeline>,
+    pub todos: Vec<StudyTodo>,
+}
+impl StudyDashboard {
+    /// Exact active checklist fraction; no organizational child/task substitutes.
+    pub fn progress(&self) -> (usize, usize) { self.todo_progress(None) }
+    pub fn todo_progress(&self,task:Option<&str>)->(usize,usize){
+        let current=self.schedule.tasks.iter().filter(|t|t.status!=TaskStatus::Invalidated).map(|t|t.id.as_str()).collect::<BTreeSet<_>>();
+        self.todos.iter().filter(|t|t.status!=TodoStatus::Invalidated && current.contains(t.task_id.as_str()) && task.is_none_or(|id|t.task_id==id))
+            .fold((0,0),|(done,total),t|(done+usize::from(t.status==TodoStatus::Done),total+1))
+    }
+    pub fn task_progress(&self)->(usize,usize){
+        self.schedule.tasks.iter().filter(|t|t.status!=TaskStatus::Invalidated)
+            .fold((0,0),|(done,total),t|(done+usize::from(t.status==TaskStatus::Succeeded&&t.blocked_by.is_empty()),total+1))
+    }
+
+}
+/// Viewing never acquires the writer lease or recovers abandoned attempts.
+pub fn read_study_dashboard(control: &Path) -> Result<StudyDashboard> {
+    let view=StudyScheduleBinding::open(control)?.read(None)?;
+    Ok(view.state.dashboard())
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StudyClaim {
     pub task: StudyTask,
@@ -285,6 +362,21 @@ enum Action {
         id: String,
         run: String,
     },
+    Lifecycle{
+        id:String, run:String, index:u32,
+        event:crate::lifecycle_tools::LifecycleEvent,
+    },
+    TodoAdd {
+        id:String, task:String, expected_task:u64, run:Option<String>, title:String,
+    },
+    TodoStatus {
+        id:String, task:String, expected_task:u64, run:Option<String>,
+        expected:u64, status:TodoStatus, reason:String,
+    },
+    TodoRename {
+        id:String, task:String, expected_task:u64, run:Option<String>,
+        expected:u64, title:String, reason:String,
+    },
     Checkpoint {
         id: String,
         expected: u64,
@@ -305,6 +397,10 @@ impl Action {
             Self::Invalidate { id, .. } => (Some(id), "invalidate"),
             Self::Retry { id, .. } => (Some(id), "retry"),
             Self::Recover { id, .. } => (Some(id), "recover"),
+            Self::Lifecycle{id,..}=>(Some(id),"lifecycle"),
+            Self::TodoAdd{task,..}=>(Some(task),"todo_add"),
+            Self::TodoStatus{task,..}=>(Some(task),"todo_status"),
+            Self::TodoRename{task,..}=>(Some(task),"todo_rename"),
             Self::Checkpoint { id, .. } => (Some(id), "checkpoint"),
         }
     }
@@ -318,6 +414,8 @@ struct TaskRecord {
     created: u64,
     checkpoints: u64,
     last_checkpoint: Option<u64>,
+    timeline: TaskTimeline,
+    lifecycle_next:u32,
 }
 #[derive(Clone, Default)]
 struct Projection {
@@ -326,6 +424,7 @@ struct Projection {
     revision: u64,
     tasks: BTreeMap<String, TaskRecord>,
     runs: BTreeSet<String>,
+    todos:BTreeMap<String,StudyTodo>,
 }
 
 fn bounded(text: &str, limit: usize, empty: bool, field: &str) -> Result<()> {
@@ -529,6 +628,55 @@ impl Projection {
         f(record);
         record.task.revision = seq;
     }
+    fn dashboard(&self) -> StudyDashboard {
+        StudyDashboard { schedule:self.snapshot(), timelines:self.tasks.iter().map(|(id,record)|(id.clone(),record.timeline.clone())).collect(),
+            todos:{let mut v=self.todos.values().cloned().collect::<Vec<_>>();v.sort_by_key(|t|(t.created_ms,t.id.clone()));v} }
+    }
+    fn observe_time(&mut self, action:&Action,time:u64) {
+        match action{
+            Action::TodoAdd{id,..}=>{if let Some(t)=self.todos.get_mut(id){t.created_ms=time;t.updated_ms=time;}},
+            Action::TodoStatus{id,status,..}=>{if let Some(t)=self.todos.get_mut(id){
+                t.updated_ms=time;
+                match status{
+                    TodoStatus::Pending=>{t.started_ms=None;t.ended_ms=None;}
+                    TodoStatus::Running=>{t.started_ms=Some(time);t.ended_ms=None;}
+                    TodoStatus::Done=>t.ended_ms=Some(time),
+                    TodoStatus::Invalidated=>t.invalidated_ms=Some(time),
+                }
+            }},
+            Action::TodoRename{id,..}=>{if let Some(t)=self.todos.get_mut(id){t.updated_ms=time;}},
+            _=>{}
+        }
+        let (id,_)=action.parts();
+        let Some(record)=id.and_then(|id|self.tasks.get_mut(id)) else{return;};
+        let t=&mut record.timeline;
+        t.updated_ms=time;
+        match action {
+            Action::Add{..}=>t.created_ms=time,
+            Action::Claim{run,..}=>{
+                t.attempt_count+=1;t.claimed_ms=Some(time);t.started_ms=None;t.ended_ms=None;t.last_run=Some(run.clone());t.last_agent=None;
+            }
+            Action::Running{agent,..}=>{t.started_ms=Some(time);t.last_agent=agent.clone();}
+            Action::Finish{..}|Action::Recover{..}=>t.ended_ms=Some(time),
+            Action::Invalidate{..}=>t.invalidated_ms=Some(time),
+            Action::Checkpoint{..}=>t.checkpoints=record.checkpoints,
+            _=>{}
+        }
+    }
+
+    fn todo_task(&self,task:&str,expected:u64,run:&Option<String>)->Result<()>{
+        let t=&self.current(task,expected)?.task;
+        ensure!(t.status!=TaskStatus::Invalidated&&t.active_run==*run,"Checklist task or attempt changed");
+        Ok(())
+    }
+    fn todo_current(&self,id:&str,task:&str,expected:u64)->Result<&StudyTodo>{
+        let item=self.todos.get(id).context("Unknown checklist item")?;
+        ensure!(item.task_id==task&&item.revision==expected&&item.status!=TodoStatus::Invalidated,"Checklist item changed or invalidated");
+        Ok(item)
+    }
+    fn unresolved_todos(&self,task:&str)->bool{
+        self.todos.values().any(|t|t.task_id==task&&matches!(t.status,TodoStatus::Pending|TodoStatus::Running))
+    }
     fn apply(&mut self, seq: u64, action: &Action) -> Result<()> {
         ensure!(
             seq == self.revision + 1 && seq <= MAX_STUDY_EVENTS,
@@ -572,6 +720,8 @@ impl Projection {
                         created: seq,
                         checkpoints: 0,
                         last_checkpoint: None,
+                        timeline: TaskTimeline::default(),
+                        lifecycle_next:0,
                     },
                 );
             }
@@ -618,6 +768,7 @@ impl Projection {
                     r.task.status = TaskStatus::Claimed;
                     r.task.active_run = Some(run.clone());
                     r.consumed = dependencies.clone();
+                    r.lifecycle_next=0;
                 });
             }
             Action::Running { id, run, agent } => {
@@ -643,6 +794,7 @@ impl Projection {
                 );
                 bounded(output, MAX_TEXT, true, "task output")?;
                 if *status == TaskStatus::Succeeded {
+                    ensure!(!self.unresolved_todos(id),"Unfinished checklist items prevent task completion");
                     ensure!(
                         record.consumed == self.fences(id)?,
                         "Research dependencies changed during attempt"
@@ -703,6 +855,37 @@ impl Projection {
                     r.task.active_run = None;
                     r.consumed.clear();
                 });
+            }
+            Action::Lifecycle{id,run,index,event}=>{
+                let record=self.attempt(id,run)?;
+                ensure!(record.task.status==TaskStatus::Running&&record.lifecycle_next==*index&&*index<128,"Lifecycle event is stale or out of order");
+                ensure!(serde_json::to_vec(event)?.len()<=32*1024,"Lifecycle event exceeds journal budget");
+                self.tasks.get_mut(id).expect("checked task").lifecycle_next+=1;
+            }
+            Action::TodoAdd{id,task,expected_task,run,title}=>{
+                self.todo_task(task,*expected_task,run)?;
+                bounded(title,MAX_TITLE,false,"checklist item")?;
+                ensure!(valid_id(id)&&!self.todos.contains_key(id)&&self.todos.len()<MAX_STUDY_TODOS&&self.todos.values().filter(|x|x.task_id==*task).count()<MAX_TODOS_PER_TASK,"Checklist limit or duplicate ID");
+                self.todos.insert(id.clone(),StudyTodo{id:id.clone(),task_id:task.clone(),title:title.clone(),status:TodoStatus::Pending,revision:seq,created_ms:0,updated_ms:0,started_ms:None,ended_ms:None,invalidated_ms:None});
+            }
+            Action::TodoStatus{id,task,expected_task,run,expected,status,reason}=>{
+                self.todo_task(task,*expected_task,run)?;
+                let old=self.todo_current(id,task,*expected)?.status;
+                bounded(reason,MAX_TEXT,false,"checklist update reason")?;
+                ensure!(old!=*status && match(old,status){
+                    (_,TodoStatus::Invalidated)=>true,
+                    (TodoStatus::Pending,TodoStatus::Running|TodoStatus::Done)=>true,
+                    (TodoStatus::Running,TodoStatus::Pending|TodoStatus::Done)=>true,
+                    (TodoStatus::Done,TodoStatus::Pending)=>true,
+                    _=>false,
+                },"Invalid checklist transition");
+                let item=self.todos.get_mut(id).expect("checked item");item.status=*status;item.revision=seq;
+            }
+            Action::TodoRename{id,task,expected_task,run,expected,title,reason}=>{
+                self.todo_task(task,*expected_task,run)?;
+                self.todo_current(id,task,*expected)?;
+                bounded(title,MAX_TITLE,false,"checklist title")?;bounded(reason,MAX_TEXT,false,"checklist rename reason")?;
+                let item=self.todos.get_mut(id).expect("checked item");item.title=title.clone();item.revision=seq;
             }
             Action::Checkpoint {
                 id,
@@ -1113,6 +1296,7 @@ impl StudyStore {
                 "Research journal full; no history was removed"
             );
             let time = millis()?;
+            next.observe_time(&action,time);
             let digest = hash(seq, time, &previous, &body);
             head = Head {
                 seq,
@@ -1171,6 +1355,64 @@ impl StudyStore {
     pub fn snapshot(&self) -> Result<StudySnapshot> {
         self.healthy()?;
         Ok(self.state.snapshot())
+    }
+    pub fn dashboard(&self) -> Result<StudyDashboard> {
+        self.healthy()?;
+        Ok(self.state.dashboard())
+    }
+    /// Copy the exact attempt-local append-only control observations. The
+    /// scheduler is the sole writer; callbacks never modify the journal.
+    pub fn record_lifecycle(&mut self,id:&str,run:&str,snapshot:&crate::lifecycle_tools::LifecycleSnapshot)->Result<()>{
+        self.healthy()?;
+        ensure!(snapshot.binding.task.as_deref()==Some(id)&&snapshot.binding.attempt==run&&snapshot.binding.conversation==run,
+            "Lifecycle report belongs to another attempt");
+        let next=self.state.attempt(id,run)?.lifecycle_next as usize;
+        ensure!(next<=snapshot.events.len()&&snapshot.events.len()<=128,"Lifecycle history changed");
+        let actions=snapshot.events.iter().enumerate().skip(next).map(|(index,event)|Action::Lifecycle{id:id.into(),run:run.into(),index:index as u32,event:event.clone()}).collect::<Vec<_>>();
+        self.append(actions)
+    }
+    /// A lifecycle report is an untrusted proposal. Exact current checklist
+    /// and dependency IDs must match the journal; no model statement marks
+    /// items complete or authorizes the scheduler to dispatch successors.
+    pub fn validate_completion_claim(&self,task:&str,run:&str,checklist:&[(String,bool)],dependencies:&[(String,bool)])->Result<()>{
+        self.healthy()?;
+        let record=self.state.attempt(task,run)?;
+        ensure!(record.task.status==TaskStatus::Running,"Task is not running");
+        let expected=self.state.todos.values().filter(|item|item.task_id==task&&item.status!=TodoStatus::Invalidated)
+            .map(|item|(item.id.as_str(),item.status==TodoStatus::Done)).collect::<BTreeMap<_,_>>();
+        let reported=checklist.iter().map(|(id,done)|(id.as_str(),*done)).collect::<BTreeMap<_,_>>();
+        ensure!(reported.len()==checklist.len()&&reported==expected&&expected.values().all(|done|*done),
+            "Completion checklist differs or remains incomplete");
+        let expected_deps=record.task.dependencies.iter().map(|id|(id.as_str(),true)).collect::<BTreeMap<_,_>>();
+        let reported_deps=dependencies.iter().map(|(id,done)|(id.as_str(),*done)).collect::<BTreeMap<_,_>>();
+        ensure!(reported_deps.len()==dependencies.len()&&reported_deps==expected_deps&&record.consumed==self.state.fences(task)?,
+            "Completion dependency claim differs or is stale");
+        Ok(())
+    }
+    pub fn unresolved_todos(&self,task:&str)->Result<bool>{
+        self.healthy()?;self.state.task(task)?;Ok(self.state.unresolved_todos(task))
+    }
+    pub fn apply_owner_todo(&mut self,project:&StudyProject,expected_project:&ProjectSnapshot,expected_schedule:u64,task:&str,expected_task:u64,run:Option<String>,edit:StudyTodoEdit,guard:&dyn Fn()->bool)->Result<Option<String>>{
+        ensure!(self.root==project.root().join("schedule"),"Checklist review belongs to a different schedule");
+        project.try_with_reviewed_snapshot(expected_project,||match edit {
+            StudyTodoEdit::Add{title}=>self.add_todo(expected_schedule,task,expected_task,run,&title,guard).map(Some),
+            StudyTodoEdit::Status{id,expected,status,reason}=>self.set_todo_status(expected_schedule,task,expected_task,run,&id,expected,status,&reason,guard).map(|_|None),
+            StudyTodoEdit::Rename{id,expected,title,reason}=>self.rename_todo(expected_schedule,task,expected_task,run,&id,expected,&title,&reason,guard).map(|_|None),
+        })
+    }
+    pub fn add_todo(&mut self,expected_schedule:u64,task:&str,expected_task:u64,run:Option<String>,title:&str,guard:&dyn Fn()->bool)->Result<String>{
+        ensure!(self.head.seq==expected_schedule,"Checklist review expired");
+        let id=new_id();
+        self.append_guarded(vec![Action::TodoAdd{id:id.clone(),task:task.into(),expected_task,run,title:title.into()}],guard)?;
+        Ok(id)
+    }
+    pub fn set_todo_status(&mut self,expected_schedule:u64,task:&str,expected_task:u64,run:Option<String>,id:&str,expected:u64,status:TodoStatus,reason:&str,guard:&dyn Fn()->bool)->Result<()>{
+        ensure!(self.head.seq==expected_schedule,"Checklist review expired");
+        self.append_guarded(vec![Action::TodoStatus{id:id.into(),task:task.into(),expected_task,run,expected,status,reason:reason.into()}],guard)
+    }
+    pub fn rename_todo(&mut self,expected_schedule:u64,task:&str,expected_task:u64,run:Option<String>,id:&str,expected:u64,title:&str,reason:&str,guard:&dyn Fn()->bool)->Result<()>{
+        ensure!(self.head.seq==expected_schedule,"Checklist review expired");
+        self.append_guarded(vec![Action::TodoRename{id:id.into(),task:task.into(),expected_task,run,expected,title:title.into(),reason:reason.into()}],guard)
     }
     pub fn add_task(&mut self, spec: TaskSpec) -> Result<String> {
         let id = new_id();
@@ -1403,6 +1645,7 @@ fn load_projection(connection: &Connection) -> Result<(Projection, Head)> {
         state
             .apply(seq, &action)
             .with_context(|| format!("Invalid research journal transition at event {seq}"))?;
+        state.observe_time(&action,time);
         verified.seq = seq;
         verified.digest = digest;
         verified.bytes += body.len() as u64;
@@ -1963,6 +2206,75 @@ mod tests {
             .into_iter()
             .map(|t| (t.id, t.revision))
             .collect()
+    }
+    #[test]
+    fn dashboard_times_progress_and_readonly_live_owner_are_durable() {
+        let (dir,mut store)=setup();
+        let a=store.add_task(spec("A",&[])).unwrap();
+        let b=store.add_task(spec("B",&[&a])).unwrap();
+        let c=store.add_task(spec("C",&[])).unwrap();
+        let allowed=BTreeMap::from([(a.clone(),task(&store,&a).revision)]);
+        let run=store.claim_ready(1,&allowed).unwrap().remove(0);
+        store.mark_running(&a,&run.run_id).unwrap();
+        let active=read_study_dashboard(dir.path()).unwrap();
+        assert_eq!(active,store.dashboard().unwrap());
+        assert_eq!(active.task_progress(),(0,3));
+        assert!(active.timelines[&a].started_ms.is_some());
+        assert!(active.timelines[&a].ended_ms.is_none());
+        assert_eq!(active.timelines[&a].attempt_count,1);
+        store.finish(&a,&run.run_id,TaskStatus::Succeeded,"observed").unwrap();
+        store.invalidate(&c,task(&store,&c).revision,"superseded").unwrap();
+        let finished=store.dashboard().unwrap();
+        assert_eq!(finished.task_progress(),(1,2));
+        assert_eq!(finished.schedule.tasks.iter().find(|t|t.id==b).unwrap().blocked_by,Vec::<String>::new());
+        assert!(finished.timelines[&a].elapsed_ms(u64::MAX).is_some());
+        assert!(finished.timelines[&c].invalidated_ms.is_some());
+        drop(store);
+        let reopened=read_study_dashboard(dir.path()).unwrap();
+        assert_eq!(finished,reopened);
+    }
+    #[test]
+    fn checklist_is_distinct_append_only_revision_and_attempt_fenced() {
+        let (dir,mut store)=setup();
+        let task_id=store.add_task(spec("Task",&[])).unwrap();
+        let rev=task(&store,&task_id).revision;
+        let head=store.snapshot().unwrap().revision;
+        let todo=store.add_todo(head,&task_id,rev,None,"Inspect",&||true).unwrap();
+        assert_eq!(store.dashboard().unwrap().progress(),(0,1));
+        assert_eq!(task(&store,&task_id).revision,rev);
+        assert!(store.add_todo(head,&task_id,rev,None,"stale",&||true).is_err());
+        let other=store.add_todo(store.snapshot().unwrap().revision,&task_id,rev,None,"Obsolete",&||true).unwrap();
+        let other_rev=store.dashboard().unwrap().todos.iter().find(|t|t.id==other).unwrap().revision;
+        store.set_todo_status(store.snapshot().unwrap().revision,&task_id,rev,None,&other,other_rev,TodoStatus::Invalidated,"superseded",&||true).unwrap();
+        let allow=BTreeMap::from([(task_id.clone(),rev)]);
+        let run=store.claim_ready(1,&allow).unwrap().remove(0);
+        store.mark_running(&task_id,&run.run_id).unwrap();
+        let task_rev=task(&store,&task_id).revision;
+        let item_rev=store.dashboard().unwrap().todos.iter().find(|t|t.id==todo).unwrap().revision;
+        let schedule=store.snapshot().unwrap().revision;
+        assert!(store.set_todo_status(schedule,&task_id,task_rev,None,&todo,item_rev,TodoStatus::Done,"wrong run",&||true).is_err());
+        assert!(store.set_todo_status(schedule,&task_id,task_rev,Some(run.run_id.clone()),&todo,item_rev,TodoStatus::Done,"denied",&||false).is_err());
+        assert!(store.finish(&task_id,&run.run_id,TaskStatus::Succeeded,"too early").is_err());
+        assert!(store.validate_completion_claim(&task_id,&run.run_id,&[(todo.clone(),true)],&[]).is_err());
+        assert_eq!(store.snapshot().unwrap().revision,schedule);
+        store.set_todo_status(schedule,&task_id,task_rev,Some(run.run_id.clone()),&todo,item_rev,TodoStatus::Running,"owner start",&||true).unwrap();
+        let running=store.dashboard().unwrap();
+        let row=running.todos.iter().find(|t|t.id==todo).unwrap();
+        assert!(row.started_ms.is_some());
+        store.set_todo_status(running.schedule.revision,&task_id,task_rev,Some(run.run_id.clone()),&todo,row.revision,TodoStatus::Done,"verified",&||true).unwrap();
+        assert!(store.validate_completion_claim(&task_id,&run.run_id,&[],&[]).is_err());
+        assert!(store.validate_completion_claim(&task_id,&run.run_id,&[(todo.clone(),true),(todo.clone(),true)],&[]).is_err());
+        assert!(store.validate_completion_claim(&task_id,&run.run_id,&[(todo.clone(),true)],&[("fake".into(),true)]).is_err());
+        store.validate_completion_claim(&task_id,&run.run_id,&[(todo.clone(),true)],&[]).unwrap();
+        store.finish(&task_id,&run.run_id,TaskStatus::Succeeded,"complete").unwrap();
+        let done=store.dashboard().unwrap();
+        assert_eq!(done.progress(),(1,1));assert_eq!(done.task_progress(),(1,1));
+        assert_eq!(done.todos.len(),2);
+        assert!(done.todos.iter().find(|t|t.id==other).unwrap().invalidated_ms.is_some());
+        assert!(done.todos.iter().find(|t|t.id==todo).unwrap().elapsed_ms(u64::MAX).is_some());
+        let history=store.history(0,100).unwrap();
+        assert_eq!(history.iter().filter(|e|e.kind.starts_with("todo_")).count(),5);
+        drop(store);assert_eq!(done,read_study_dashboard(dir.path()).unwrap());
     }
     fn succeed(study: &mut StudyStore, claim: &StudyClaim, output: &str) {
         study.mark_running(&claim.task.id, &claim.run_id).unwrap();

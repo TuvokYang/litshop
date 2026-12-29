@@ -10,7 +10,8 @@ impl AgentWindow {
         let selected=c.mcp_selections.clone();
         let label:String=if selected.is_empty(){i18n::compact("research.mcp.scope").into()}else{format!("MCP ({})",selected.len())};
         let weak=cx.weak_entity();let id=c.id.clone();
-        Button::new("agent-mcp-grant").small().ghost().icon(gpui_component::Icon::empty().path("lit/icons/link.svg")).label(label)
+        // Label carries the action and selected count; no redundant icon.
+        Button::new("agent-mcp-grant").small().ghost().label(label).tooltip(i18n::text("research.mcp.scope"))
             .dropdown_menu(move|menu,_,_|{
                 let mut menu=menu;
                 let clear_weak=weak.clone();let clear_id=id.clone();

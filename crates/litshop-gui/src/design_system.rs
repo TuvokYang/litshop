@@ -52,6 +52,9 @@ const ASSETS: &[(&str, &[u8])] = &[
     ("lit/icons/close.svg", include_bytes!("design/icons/close.svg")),
     ("lit/icons/collapse.svg", include_bytes!("design/icons/collapse.svg")),
     ("lit/icons/document.svg", include_bytes!("design/icons/document.svg")),
+    ("lit/icons/code-file.svg", include_bytes!("design/icons/code-file.svg")),
+    ("lit/icons/vector-file.svg", include_bytes!("design/icons/vector-file.svg")),
+    ("lit/icons/diff.svg", include_bytes!("design/icons/diff.svg")),
     ("lit/icons/lit-unit.svg", include_bytes!("design/icons/lit-unit.svg")),
     ("lit/icons/expand.svg", include_bytes!("design/icons/expand.svg")),
     ("lit/icons/export.svg", include_bytes!("design/icons/export.svg")),
@@ -106,8 +109,9 @@ pub fn icon(name: &'static str, color: u32, size: f32) -> gpui::Svg {
     svg().path(SharedString::from(format!("lit/icons/{name}.svg")))
         .size(px(size)).flex_shrink_0().text_color(rgb(color))
 }
-/// A compact native action with clear text where useful; secondary actions
-/// may be icon-only with the required tooltip and retained keyboard focus.
+/// A compact native action uses exactly one visible affordance: text for a
+/// named action, or an icon for a toolbar action. Both retain the full tooltip
+/// and keyboard focus. Never put both inside an action button.
 pub fn action(
     id: impl Into<ElementId>,
     name: &'static str,
@@ -124,9 +128,8 @@ pub fn action(
         .when(selected,|el|el.bg(rgb(SELECTED)))
         .hover(|s| s.bg(rgb(HOVER)))
         .focus(|s| s.border_1().border_color(rgb(ACCENT)).bg(rgb(ACCENT_HOVER)))
-        .tooltip(move |window,cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
-        .child(icon(name, MUTED, 17.));
-    if show_label { base.child(label) } else { base }
+        .tooltip(move |window,cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx));
+    if show_label { base.child(label) } else { base.child(icon(name, MUTED, 17.)) }
 }
 /// Compact conversation controls share the same embedded icon system as the
 /// literature workbench. The full localized action remains the tooltip; enabled
@@ -176,8 +179,8 @@ pub fn chat_primary_action(
     } else { control }
 }
 
-/// Top-level destinations retain their two-character/one-word labels because
-/// the icons alone should not be the only indication of application mode.
+/// Icon-only top-level destination tab. Preserve the full localized tooltip,
+/// selected state and keyboard focus without a duplicate visible caption.
 pub fn nav_action(
     id: impl Into<ElementId>,
     name: &'static str,
@@ -195,7 +198,6 @@ pub fn nav_action(
         .focus(|s| s.border_color(rgb(ACCENT)).bg(rgb(ACCENT_HOVER)))
         .tooltip(move |window,cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
         .child(icon(name, foreground, 20.))
-        .child(label.label)
 }
 
 pub fn section_label(label: impl Into<SharedString>) -> Div {

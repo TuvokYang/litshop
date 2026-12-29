@@ -26,6 +26,7 @@ pub enum ToolId {
     ListItemChildren,
     UpdateNoteText,
     UpdateAnnotationComment,
+    DeleteItem,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolDomain {
@@ -121,6 +122,7 @@ impl ToolDescriptor {
                 if self.id==ToolId::GetAttachmentExcerpt{validate_range(args)?;}
             },
             ToolId::GetCitationMetadata|ToolId::ListItemChildren=>{canonical_unit_id(&args["id"])?;},
+            ToolId::DeleteItem=>{let id=canonical_unit_id(&args["id"])?;ensure!(id!=uuid::Uuid::nil().to_string(),"nil deletion ID");},
             ToolId::UpdateNoteText=>{canonical_unit_id(&args["id"])?;canonical_unit_id(&args["note_id"])?;},
             ToolId::UpdateAnnotationComment=>{canonical_unit_id(&args["id"])?;canonical_unit_id(&args["annotation_id"])?;canonical_unit_id(&args["attachment_id"])?;},
             ToolId::UpdateItem=>ensure!(object.len()>2,"no metadata fields provided"),
@@ -283,6 +285,8 @@ const REGISTRY:&[ToolDescriptor]=&[
         Notes,LiteratureWrite,ReviewedMutation,GrantedItems,&[ID,REVISION,field("note_id",text(36),true),field("note_sha256",FieldKind::Sha256,true),field("text",nonblank(65536),true)]),
     descriptor(UpdateAnnotationComment,"update_annotation_comment","Propose replacing only a current annotation comment. Exact annotation checksum and immutable attachment ID/version/SHA required. Owner confirmation; quoted text, geometry, page, source PDF and all other fields remain unchanged.",
         Notes,LiteratureWrite,ReviewedMutation,GrantedItems,&[ID,REVISION,field("annotation_id",text(36),true),field("annotation_sha256",FieldKind::Sha256,true),ATTACHMENT_ID,ATTACHMENT_VERSION,SHA,field("comment",nonblank(65536),true)]),
+    descriptor(DeleteItem,"delete_item","Propose moving exactly one live literature unit at its current revision to recoverable trash. Requires independent owner confirmation; preserves original attachments, notes, annotations and all immutable history. No permanent erasure or batch deletion.",
+        Metadata,LiteratureWrite,ReviewedMutation,GrantedItems,&[ID,REVISION]),
 ];
 
 /// Exact reviewed literature selection. No public capability constructor, no
@@ -337,7 +341,7 @@ mod tests{
     use super::*;
     #[test]
     fn registry_names_are_unique_and_frozen_legacy_order(){
-        let expected=["search_library","get_item","get_verified_excerpt","get_attachment_info","get_attachment_excerpt","add_note","update_tags","add_item","update_item","get_citation_metadata","export_bibliography","list_item_children","update_note_text","update_annotation_comment"];
+        let expected=["search_library","get_item","get_verified_excerpt","get_attachment_info","get_attachment_excerpt","add_note","update_tags","add_item","update_item","get_citation_metadata","export_bibliography","list_item_children","update_note_text","update_annotation_comment","delete_item"];
         assert_eq!(REGISTRY.iter().map(|d|d.name).collect::<Vec<_>>(),expected);
         assert_eq!(REGISTRY.iter().map(|d|d.id).collect::<BTreeSet<_>>().len(),expected.len());
         assert_eq!(REGISTRY.iter().map(|d|d.name).collect::<BTreeSet<_>>().len(),expected.len());

@@ -7935,6 +7935,10 @@
     "compact": "Children",
     "full": "List exact item children"
   },
+  "agent.tool.delete-item": {
+    "compact": "Trash",
+    "full": "Move literature to recoverable trash"
+  },
   "agent.tool.edit-note": {
     "compact": "Edit",
     "full": "Replace ordinary plain note text"
@@ -9055,6 +9059,62 @@
     "compact": "Yes",
     "full": "Confirm merging the current library into the selected target"
   },
+  "study.todo.add": {
+    "compact": "Add",
+    "full": "Add"
+  },
+  "study.todo.rename": {
+    "compact": "Rename",
+    "full": "Rename"
+  },
+  "study.todo.start": {
+    "compact": "Start",
+    "full": "Start"
+  },
+  "study.todo.done": {
+    "compact": "Complete",
+    "full": "Complete"
+  },
+  "study.todo.invalidate": {
+    "compact": "Invalidate",
+    "full": "Invalidate"
+  },
+  "study.todo.reopen": {
+    "compact": "Reopen",
+    "full": "Reopen"
+  },
+  "study.task.tool-calls": {
+    "compact": "Tools",
+    "full": "Tools"
+  },
+  "study.task.rounds": {
+    "compact": "Rounds",
+    "full": "Rounds"
+  },
+  "study.task.lifecycle": {
+    "compact": "Lifecycle",
+    "full": "Task lifecycle tools (complete, ask, progress)"
+  },
+  "study.task.started-at": {
+    "compact": "Started",
+    "full": "Started"
+  },
+  "study.task.ended-at": {
+    "compact": "Ended",
+    "full": "Ended"
+  },
+  "study.task.duration": {
+    "compact": "Duration",
+    "full": "Duration"
+  },
+  "study.task.invalidated-at": {
+    "compact": "Invalidated",
+    "full": "Invalidated"
+  },
+  "study.task.attempts": {
+    "compact": "Attempts",
+    "full": "Attempts"
+  },
   "study.task.board": {
     "compact": "Tasks",
     "full": "Research task board"
@@ -9738,5 +9798,184 @@
   "agent.context.unknown": {
     "compact": "Unknown",
     "full": "Unclassified"
+  },
+  "agent.metrics.read": {
+    "compact": "Read",
+    "full": "Fresh read tokens (excluding cache)"
+  },
+  "agent.metrics.write": {
+    "compact": "Write",
+    "full": "Output tokens"
+  },
+  "agent.metrics.read-cache": {
+    "compact": "Cached",
+    "full": "Cache-read tokens"
+  },
+  "agent.metrics.write-cache": {
+    "compact": "Cache",
+    "full": "Cache-write tokens"
+  },
+  "agent.metrics.input-total": {
+    "compact": "Input",
+    "full": "Total input tokens"
+  },
+  "agent.metrics.avg-tps": {
+    "compact": "Average",
+    "full": "Average TPS · output per wall-clock second"
+  },
+  "agent.metrics.max-tps": {
+    "compact": "Peak",
+    "full": "Peak measured TPS"
+  },
+  "agent.metrics.rpm": {
+    "compact": "RPM",
+    "full": "Observed model calls per minute"
+  },
+  "agent.metrics.cache-hit": {
+    "compact": "Hit",
+    "full": "Cache hit"
+  },
+  "agent.metrics.rounds": {
+    "compact": "Rounds",
+    "full": "Tool rounds"
+  },
+  "agent.metrics.model-calls": {
+    "compact": "Calls",
+    "full": "Observed model calls"
+  },
+  "agent.metrics.provider-tools": {
+    "compact": "Provider",
+    "full": "Provider tools (started / complete / failed / denied / unresolved)"
+  },
+  "agent.metrics.native-tools": {
+    "compact": "Native",
+    "full": "Native tools (started / complete / failed / denied / unresolved)"
+  },
+  "agent.queue.label": {
+    "compact": "Queue",
+    "full": "Queue this visible message"
+  },
+  "agent.queue.pending": {
+    "compact": "Queued",
+    "full": "Queued messages"
+  },
+  "agent.queue.after": {
+    "compact": "After",
+    "full": "Send after successful completion"
+  },
+  "agent.queue.paused": {
+    "compact": "Paused",
+    "full": "Queue paused; no automatic send"
+  },
+  "agent.queue.retained": {
+    "compact": "Retained",
+    "full": "Retained; not eligible for automatic send"
+  },
+  "agent.queue.remove": {
+    "compact": "Remove",
+    "full": "Remove the unsent queued message"
+  },
+  "agent.queue.resume": {
+    "compact": "Resume",
+    "full": "Resume queue at the current reviewed turn"
+  },
+  "agent.queue.uncertain": {
+    "compact": "Uncertain",
+    "full": "Delivery uncertain; never automatically resend"
+  },
+  "lifecycle.question": {"compact": "Question", "full": "Research Agent question"},
+  "lifecycle.question.other": {"compact": "Answer", "full": "Enter your own answer"},
+  "lifecycle.answer": {"compact": "Answer", "full": "Answer this question"},
+  "lifecycle.phase": {"compact": "Phase", "full": "Phase report"},
+  "lifecycle.complete": {"compact": "Report", "full": "Terminal report"},
+  "lifecycle.control": {"compact": "Workflow", "full": "Research lifecycle tools"},
+  "agent.metrics.reported-response": {
+    "compact": "Reported",
+    "full": "Reported response usage · scope unspecified"
+  },
+  "lifecycle.recovery.title": {"compact": "Retained", "full": "Interrupted question"},
+  "lifecycle.recovery.local": {"compact": "Local", "full": "Record locally only. Nothing is sent to the old Agent or grants authority."},
+  "lifecycle.recovery.record": {"compact": "Record", "full": "Record the local answer"},
+  "lifecycle.recovery.saved": {"compact": "Recorded", "full": "Answer recorded locally, not sent"},
+  "lifecycle.recovery.failed": {"compact": "Failed", "full": "Unable to read or save the retained receipt"},
+  "lifecycle.history": {"compact": "History", "full": "Research lifecycle history"},
+  "lifecycle.outcome.completed": {"compact": "Reported", "full": "Agent reported completion, not verified"},
+  "lifecycle.outcome.failed": {"compact": "Failed", "full": "Agent reported failure"},
+  "lifecycle.outcome.blocked": {"compact": "Blocked", "full": "Agent reported a blocker"},
+  "agent.archive.title": {
+    "compact": "History",
+    "full": "Conversation archive"
+  },
+  "agent.archive.completed": {
+    "compact": "Done",
+    "full": "Completed"
+  },
+  "agent.archive.interrupted": {
+    "compact": "Stopped",
+    "full": "Interrupted"
+  },
+  "agent.archive.uncertain": {
+    "compact": "Unknown",
+    "full": "No terminal receipt; completion is unconfirmed"
+  },
+  "agent.archive.turn": {
+    "compact": "Turn",
+    "full": "Turn"
+  },
+  "agent.archive.project": {
+    "compact": "Project",
+    "full": "Project"
+  },
+  "agent.archive.recorded": {
+    "compact": "Time",
+    "full": "Recorded time"
+  },
+  "agent.archive.state": {
+    "compact": "State",
+    "full": "State"
+  },
+  "agent.archive.model": {
+    "compact": "Model",
+    "full": "Model"
+  },
+  "agent.archive.elapsed": {
+    "compact": "Elapsed",
+    "full": "Elapsed"
+  },
+  "agent.archive.cost": {
+    "compact": "Cost",
+    "full": "Reported cumulative cost"
+  },
+  "agent.archive.receipt-unavailable": {
+    "compact": "Unknown",
+    "full": "No matching usage receipt available"
+  },
+  "agent.archive.request": {
+    "compact": "Request",
+    "full": "Request"
+  },
+  "agent.archive.response": {
+    "compact": "Response",
+    "full": "Response"
+  },
+  "agent.archive.loading": {
+    "compact": "Loading",
+    "full": "Loading archive"
+  },
+  "agent.archive.empty": {
+    "compact": "Empty",
+    "full": "No archived conversations"
+  },
+  "agent.archive.error": {
+    "compact": "Error",
+    "full": "Unable to read archive; refresh to retry"
+  },
+  "agent.archive.next": {
+    "compact": "Next",
+    "full": "Next archive page"
+  },
+  "agent.archive.persist-failed": {
+    "compact": "Archive",
+    "full": "Conversation archive could not be saved. Review history before continuing."
   }
 }

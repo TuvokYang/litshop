@@ -1,0 +1,120 @@
+//! Owner-scoped local research attempt state. No filesystem, network, execution,
+//! grants, task success transition, or model authority are available here.
+use anyhow::{ensure,Result};
+use litshop_plugins::{acp::native_research_denied,lifecycle_wire::{self,CompletionReport,LifecycleCall,OwnerAnswer,PhaseReport,QuestionRequest}};
+use serde::{Deserialize,Serialize};
+use serde_json::{json,Value};
+use std::{collections::BTreeSet,sync::{Arc,Mutex,atomic::{AtomicBool,Ordering}},time::{Duration,Instant}};
+
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LifecycleBinding{pub project:Option<String>,pub task:Option<String>,pub conversation:String,pub attempt:String}
+impl LifecycleBinding{pub fn ordinary(conversation:String,project:Option<String>)->Self{Self{project,task:None,conversation,attempt:uuid::Uuid::new_v4().to_string()}}
+pub(crate) fn valid(&self)->bool{
+    let bounded=|s:&str|!s.is_empty()&&s.len()<=128&&s.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-'));
+    bounded(&self.conversation)&&bounded(&self.attempt)&&self.project.as_deref().is_none_or(bounded)&&self.task.as_deref().is_none_or(bounded)&&(self.task.is_none()||self.project.is_some())
+}}
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(tag="kind",rename_all="snake_case",deny_unknown_fields)]
+pub enum LifecycleEvent { Phase{report:PhaseReport}, Question{review_id:String,request:QuestionRequest}, Answer{review_id:String,answer:OwnerAnswer}, QuestionDenied{review_id:String}, QuestionInterrupted{review_id:String}, Completion{report:CompletionReport} }
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct LifecycleSnapshot{pub binding:LifecycleBinding,pub events:Vec<LifecycleEvent>,pub completion:Option<CompletionReport>,pub pending_question:Option<String>,pub revoked:bool}
+/// This review is host-only; the owner result is returned to the same call.
+#[derive(Clone,Debug)]
+pub struct QuestionReview{pub binding:LifecycleBinding,pub review_id:String,pub request:QuestionRequest,pub deadline:Instant}
+type Reviewer=dyn Fn(QuestionReview,&dyn Fn()->bool)->Result<Option<OwnerAnswer>>+Send+Sync;
+struct State{journal:Option<crate::lifecycle_archive::AttemptJournal>,binding:LifecycleBinding,archived:Vec<LifecycleSnapshot>,events:Vec<LifecycleEvent>,completion:Option<CompletionReport>,pending:Option<String>,last_phase:bool}
+struct Shared{archive:Option<crate::lifecycle_archive::LifecycleArchive>,binding:LifecycleBinding,names:Vec<String>,definitions:Vec<Value>,revoked:AtomicBool,dispatch:Mutex<()>,state:Mutex<State>,review:Arc<Reviewer>}
+#[derive(Clone)]
+pub struct LifecycleLease(Arc<Shared>);
+impl LifecycleLease{
+    /// Caller must obtain explicit owner approval of this exact attempt/scope
+    /// and name set before construction. The profile ceiling is independent.
+    pub fn new(binding:LifecycleBinding,names:&BTreeSet<String>,reviewer:impl Fn(QuestionReview,&dyn Fn()->bool)->Result<Option<OwnerAnswer>>+Send+Sync+'static)->Result<Self>{
+        Self::construct(binding,names,None,reviewer)
+    }
+    pub fn new_durable(binding:LifecycleBinding,names:&BTreeSet<String>,archive:crate::lifecycle_archive::LifecycleArchive,reviewer:impl Fn(QuestionReview,&dyn Fn()->bool)->Result<Option<OwnerAnswer>>+Send+Sync+'static)->Result<Self>{
+        Self::construct(binding,names,Some(archive),reviewer)
+    }
+    fn construct(binding:LifecycleBinding,names:&BTreeSet<String>,archive:Option<crate::lifecycle_archive::LifecycleArchive>,reviewer:impl Fn(QuestionReview,&dyn Fn()->bool)->Result<Option<OwnerAnswer>>+Send+Sync+'static)->Result<Self>{
+        ensure!(binding.valid()&&!names.is_empty()&&names.iter().all(|n|lifecycle_wire::is_tool(n)),"invalid reviewed lifecycle binding or scope");
+        let definitions=names.iter().map(|n|lifecycle_wire::definition(n).expect("known tool")).collect();
+        let journal=archive.as_ref().map(|a|a.begin(binding.clone())).transpose()?;
+        Ok(Self(Arc::new(Shared{archive,binding:binding.clone(),names:names.iter().cloned().collect(),definitions,revoked:AtomicBool::new(false),dispatch:Mutex::new(()),state:Mutex::new(State{journal,binding,archived:Vec::new(),events:Vec::new(),completion:None,pending:None,last_phase:false}),review:Arc::new(reviewer)})))
+    }
+    pub fn binding(&self)->&LifecycleBinding{&self.0.binding}
+    pub fn current_binding(&self)->Result<LifecycleBinding>{Ok(self.0.state.lock().map_err(|_|native_research_denied())?.binding.clone())}
+    pub fn tool_names(&self)->&[String]{&self.0.names}
+    pub fn tool_definitions(&self)->&[Value]{&self.0.definitions}
+    pub fn is_live(&self)->bool{!self.0.revoked.load(Ordering::Acquire)}
+    pub(crate) fn try_dispatch(&self)->Result<std::sync::MutexGuard<'_,()>>{self.0.dispatch.try_lock().map_err(|_|native_research_denied())}
+    pub(crate) fn may_dispatch(&self)->bool{self.0.state.lock().map(|s|s.completion.is_none()&&s.pending.is_none()).unwrap_or(false)}
+    pub fn is_terminal(&self)->bool{self.0.state.lock().map(|s|s.completion.is_some()).unwrap_or(true)}
+    pub fn revoke(&self){self.0.revoked.store(true,Ordering::Release);}
+    fn snapshot_state(&self,s:&State)->LifecycleSnapshot{LifecycleSnapshot{binding:s.binding.clone(),events:s.events.clone(),completion:s.completion.clone(),pending_question:s.pending.clone(),revoked:!self.is_live()}}
+    fn persist(&self,s:&mut State)->Result<()>{if s.journal.is_some(){let next=self.snapshot_state(s);if let Err(e)=s.journal.as_mut().unwrap().persist(next){self.revoke();return Err(e);}}Ok(())}
+    pub fn snapshot(&self)->Result<LifecycleSnapshot>{let s=self.0.state.lock().map_err(|_|native_research_denied())?;Ok(self.snapshot_state(&s))}
+    pub fn archived_attempts(&self)->Result<Vec<LifecycleSnapshot>>{Ok(self.0.state.lock().map_err(|_|native_research_denied())?.archived.clone())}
+    /// Only an explicit owner-hosted ordinary conversation may renew a normally
+    /// completed attempt. Scheduler task bindings are not reusable.
+    pub fn renew_ordinary_attempt(&self)->Result<()>{self.renew_attempt(uuid::Uuid::new_v4().to_string())}
+    pub fn renew_attempt(&self,new_attempt:String)->Result<()> {
+        let _dispatch=self.try_dispatch()?;let mut s=self.0.state.lock().map_err(|_|native_research_denied())?;
+        let mut next=s.binding.clone();next.attempt=new_attempt;
+        ensure!(self.is_live()&&s.binding.task.is_none()&&s.completion.is_some()&&s.pending.is_none()&&next.valid()&&next!=s.binding&&s.archived.len()<128&&!s.archived.iter().any(|a|a.binding==next),"attempt renewal denied");
+        let journal=self.0.archive.as_ref().map(|a|a.begin(next.clone())).transpose()?;
+        let snapshot=LifecycleSnapshot{binding:s.binding.clone(),events:std::mem::take(&mut s.events),completion:s.completion.take(),pending_question:None,revoked:false};s.archived.push(snapshot);s.binding=next;s.journal=journal;s.last_phase=false;Ok(())
+    }
+    /// Interrupted question remains pending for local owner review/recovery.
+    /// Resolve exact retained request, without sending anything to a stale peer.
+    pub fn resolve_interrupted_question(&self,id:&str,answer:Option<OwnerAnswer>)->Result<()> {
+        let _dispatch=self.try_dispatch()?;let mut s=self.0.state.lock().map_err(|_|native_research_denied())?;
+        ensure!(s.pending.as_deref()==Some(id)&&matches!(s.events.last(),Some(LifecycleEvent::QuestionInterrupted{review_id}) if review_id==id),"no matching interrupted question");
+        let request=s.events.iter().rev().find_map(|e|if let LifecycleEvent::Question{review_id,request}=e{(review_id==id).then_some(request)}else{None}).ok_or_else(native_research_denied)?;
+        if let Some(a)=answer{a.validate(request)?;s.events.push(LifecycleEvent::Answer{review_id:id.into(),answer:a});}else{s.events.push(LifecycleEvent::QuestionDenied{review_id:id.into()});}s.pending=None;self.persist(&mut s)?;Ok(())
+    }
+    pub(crate) fn note_activity(&self){if let Ok(mut s)=self.0.state.lock(){if s.completion.is_none()&&s.pending.is_none(){s.last_phase=false;}}}
+    pub fn call(&self,name:&str,args:&Value,current:&dyn Fn()->bool)->Result<Value>{
+        let live=||self.is_live()&&current();
+        if !live()||!self.tool_names().iter().any(|n|n==name){return Err(native_research_denied());}
+        let call=lifecycle_wire::parse(name,args).map_err(|_|native_research_denied())?;
+        let mut state=self.0.state.lock().map_err(|_|native_research_denied())?;
+        if !live()||state.completion.is_some()||state.pending.is_some()||state.events.len()>=128{return Err(native_research_denied());}
+        match call{
+            LifecycleCall::Complete(report)=>{
+                if state.binding.task.is_none()&&report.checklist.is_empty(){return Err(native_research_denied());}
+                state.events.push(LifecycleEvent::Completion{report:report.clone()});state.completion=Some(report);self.persist(&mut state)?;
+                Ok(json!({"report_recorded":true,"terminal":true,"success_verified":false}))
+            }
+            LifecycleCall::Phase(report)=>{
+                if state.last_phase||state.events.iter().any(|e|matches!(e,LifecycleEvent::Phase{report:r} if r==&report)){return Err(native_research_denied());}
+                state.last_phase=true;state.events.push(LifecycleEvent::Phase{report});self.persist(&mut state)?;Ok(json!({"phase_recorded":true,"terminal":false}))
+            }
+            LifecycleCall::Ask(request)=>{
+                if state.events.len()>125||state.events.iter().any(|e|matches!(e,LifecycleEvent::Question{request:r,..} if r==&request)){return Err(native_research_denied());}
+                let review_id=uuid::Uuid::new_v4().to_string();let deadline=Instant::now()+Duration::from_secs(120);
+                let binding=state.binding.clone();state.pending=Some(review_id.clone());state.events.push(LifecycleEvent::Question{review_id:review_id.clone(),request:request.clone()});self.persist(&mut state)?;drop(state);
+                // The callback must observe the supplied guard and deadline;
+                // no controller/authority lock is held while the owner thinks.
+                let current_question=||live()&&Instant::now()<deadline;
+                let answer=(self.0.review)(QuestionReview{binding,review_id:review_id.clone(),request:request.clone(),deadline},&current_question);
+                let mut state=self.0.state.lock().map_err(|_|native_research_denied())?;
+                if state.pending.as_deref()!=Some(review_id.as_str()){return Err(native_research_denied());}
+                state.last_phase=false;
+                match answer{
+                    Ok(Some(answer)) if current_question()&&answer.validate(&request).is_ok()=>{state.pending=None;state.events.push(LifecycleEvent::Answer{review_id,answer:answer.clone()});self.persist(&mut state)?;Ok(json!({"owner_answer":answer,"grants_permission":false,"data_is_untrusted":true}))},
+                    Ok(None) if current_question()=>{state.pending=None;state.events.push(LifecycleEvent::QuestionDenied{review_id});self.persist(&mut state)?;Err(native_research_denied())},
+                    _=>{state.events.push(LifecycleEvent::QuestionInterrupted{review_id});self.persist(&mut state)?;Err(native_research_denied())},
+                }
+            }
+        }
+    }
+}
+#[cfg(test)]mod tests{use super::*;#[test]fn exact_attempt_and_terminal(){
+    let names=lifecycle_wire::TOOLS.iter().map(|s|s.to_string()).collect();let binding=LifecycleBinding{project:Some("project".into()),task:Some("task".into()),conversation:"conversation".into(),attempt:"attempt".into()};
+    let lease=LifecycleLease::new(binding.clone(),&names,|r,c|{assert!(c());assert_eq!(r.request.options.len(),2);Ok(Some(OwnerAnswer::Option{id:"a".into()}))}).unwrap();
+    let phase=json!({"phase":"read","report":"read A"});assert!(lease.call("phase_report",&phase,&||true).is_ok());assert!(lease.call("phase_report",&json!({"phase":"next","report":"spam"}),&||true).is_err());
+    let q=json!({"question":"choose","options":[{"id":"a","label":"A"},{"id":"b","label":"B"}]});assert!(lease.call("ask_question",&q,&||true).is_ok());assert!(lease.call("ask_question",&q,&||true).is_err());
+    let report=json!({"outcome":"blocked","report":"blocked","checklist":[{"item":"check","done":false}],"dependencies":[]});assert!(lease.call("complete",&report,&||true).is_ok());assert!(lease.is_terminal());assert!(lease.call("complete",&report,&||true).is_err());let s=lease.snapshot().unwrap();assert_eq!(s.binding,binding);assert!(!s.completion.unwrap().claimed_ready());
+}}

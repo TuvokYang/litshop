@@ -18,6 +18,7 @@ pub struct ResearchSessionLease {
     browser: Option<BrowserToolLease>,
     todo: Option<StudyTodoLease>,
     references: Option<StudyReferenceLease>,
+    lifecycle: Option<crate::lifecycle_tools::LifecycleLease>,
     definitions: Vec<Value>,
     names: Vec<String>,
 }
@@ -150,13 +151,35 @@ impl ResearchSessionLease {
             project,
             workspace,
             public_search,
-            outbound_mcp,browser,todo,references,
+            outbound_mcp,browser,todo,references,lifecycle:None,
             definitions,
             names,
         };
         ensure!(result.authorized(), "research consent no longer current");
         Ok(result)
     }
+
+    /// Add a separately approved attempt-local lifecycle grant; no expansion
+    /// of the existing tool authority or project scope is possible.
+    pub fn with_lifecycle(mut self, lease: crate::lifecycle_tools::LifecycleLease)->Result<Self>{
+        ensure!(self.lifecycle.is_none()&&lease.is_live()&&lease.binding().project.as_deref()==self.project_binding().map(|(id,_)|id),"lifecycle binding differs from reviewed project");
+        self.definitions.extend_from_slice(lease.tool_definitions());self.names.extend_from_slice(lease.tool_names());
+        ensure!(self.names.len()<=64&&self.names.iter().collect::<BTreeSet<_>>().len()==self.names.len()&&serde_json::to_vec(&self.definitions)?.len()<=128*1024,"lifecycle catalog exceeds budget");
+        self.lifecycle=Some(lease);Ok(self)
+    }
+    pub fn lifecycle_only(lease:crate::lifecycle_tools::LifecycleLease)->Result<Self>{
+        ensure!(lease.binding().project.is_none()&&lease.is_live(),"project-bound lifecycle requires reviewed project scope");
+        Ok(Self{literature:None,project:None,workspace:None,public_search:None,outbound_mcp:None,browser:None,todo:None,references:None,names:lease.tool_names().to_vec(),definitions:lease.tool_definitions().to_vec(),lifecycle:Some(lease)})
+    }
+    pub fn project_lifecycle_only(project:StudyToolLease,lease:crate::lifecycle_tools::LifecycleLease)->Result<Self>{
+        ensure!(lease.binding().project.as_deref()==Some(project.project_id())&&lease.is_live()&&project.is_live(),"lifecycle binding differs from reviewed project");
+        let mut names=project.tool_names().to_vec();names.extend_from_slice(lease.tool_names());
+        let mut definitions=project.tool_definitions().to_vec();definitions.extend_from_slice(lease.tool_definitions());
+        ensure!(names.len()<=64&&names.iter().collect::<BTreeSet<_>>().len()==names.len()&&serde_json::to_vec(&definitions)?.len()<=128*1024,"lifecycle catalog exceeds budget");
+        Ok(Self{literature:None,project:Some(project),workspace:None,public_search:None,outbound_mcp:None,browser:None,todo:None,references:None,names,definitions,lifecycle:Some(lease)})
+    }
+    pub fn lifecycle(&self)->Option<&crate::lifecycle_tools::LifecycleLease>{self.lifecycle.as_ref()}
+    pub fn lifecycle_terminal(&self)->bool{self.lifecycle.as_ref().is_some_and(crate::lifecycle_tools::LifecycleLease::is_terminal)}
 
     /// Local owner-only scope used to bind an approved scheduled TODO
     /// grant to the exact reviewed scope and starting journal revision.
@@ -190,6 +213,13 @@ impl ResearchSessionLease {
             .as_ref()
             .map(|l| l.authority.scope.details())
     }
+    /// Owner-only: no new registered tool or raw filesystem path. A stale
+    /// receipt cannot select another revision or widen the reviewed scope.
+    pub fn read_workspace_artifact(&self,receipt:litshop_plugins::acp::WorkspaceArtifactReceipt)
+        ->Result<crate::workspace_artifact::ArtifactSnapshot>{
+        self.workspace.as_ref().ok_or_else(||anyhow::anyhow!("workspace artifact unavailable"))?
+            .read_artifact(receipt,&||self.authorized())
+    }
     pub fn workspace_scope_details(&self) -> Option<Value> {
         self.workspace
             .as_ref()
@@ -216,6 +246,7 @@ impl ResearchSessionLease {
             && self.browser.as_ref().is_none_or(BrowserToolLease::is_live)
             && self.todo.as_ref().is_none_or(StudyTodoLease::is_live)
             && self.references.as_ref().is_none_or(StudyReferenceLease::is_live)
+            && self.lifecycle.as_ref().is_none_or(crate::lifecycle_tools::LifecycleLease::is_live)
     }
     /// Exact current grant guard used both before and after each dispatch;
     /// the transports must also check this before sending data.
@@ -230,6 +261,7 @@ impl ResearchSessionLease {
     }
 
     pub fn revoke(&self) -> Result<()> {
+        if let Some(lifecycle)=&self.lifecycle{lifecycle.revoke();}
         // Revoke workspace first: its pending owner callback must not
         // race a potentially blocking literature audit write.
         if let Some(search) = &self.public_search { search.revoke(); }
@@ -268,10 +300,13 @@ impl ResearchSessionLease {
         args: &Value,
         grant_current: &dyn Fn() -> bool,
     ) -> Result<Value> {
-        if !grant_current() || !self.names.iter().any(|n|n==name) || !self.authorized(){
+        let _dispatch=self.lifecycle.as_ref().map(|l|l.try_dispatch()).transpose()?;
+        if !grant_current() || self.lifecycle.as_ref().is_some_and(|l|!l.may_dispatch()) || !self.names.iter().any(|n|n==name) || !self.authorized(){
             return Err(litshop_plugins::acp::native_research_denied());
         }
-        let result = if let Some(lit) = self
+        let result = if let Some(lifecycle)=self.lifecycle.as_ref().filter(|l|l.tool_names().iter().any(|n|n==name)){
+            lifecycle.call(name,args,&||grant_current()&&self.authorized())?
+        } else if let Some(lit) = self
             .literature
             .as_ref()
             .filter(|l| l.tool_names().iter().any(|n| n == name))
@@ -313,6 +348,7 @@ impl ResearchSessionLease {
             grant_current() && self.authorized(),
             "research authority changed before result release"
         );
+        if !litshop_plugins::lifecycle_wire::is_tool(name){if let Some(lifecycle)=&self.lifecycle{lifecycle.note_activity();}}
         Ok(result)
     }
 }

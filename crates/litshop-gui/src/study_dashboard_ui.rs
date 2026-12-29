@@ -1,0 +1,267 @@
+//! Read-only dashboard layout. Dependency edges are derived from the verified
+//! scheduler projection; no node or edge can authorize dispatch.
+use super::*;
+use litshop_research::study_scheduler::{StudyDashboard,StudyTask,TaskStatus,TodoStatus};
+
+const CARD_W:f32=164.;
+const CARD_H:f32=224.;
+const X_STEP:f32=188.;
+const Y_STEP:f32=262.;
+const PAD:f32=12.;
+
+pub(super) fn task_color(status:TaskStatus)->u32{
+    match status{
+        TaskStatus::Succeeded=>0x278757,
+        TaskStatus::Failed=>0xC93C3C,
+        TaskStatus::Cancelled|TaskStatus::Interrupted|TaskStatus::Invalidated=>0x8A8A92,
+        TaskStatus::Running=>0x497FE7,
+        TaskStatus::Pending|TaskStatus::Claimed=>0xC99524,
+    }
+}
+fn status_key(status:TaskStatus)->&'static str{
+    match status{
+        TaskStatus::Pending=>"study.task.pending",
+        TaskStatus::Claimed=>"study.task.claimed",
+        TaskStatus::Running=>"study.task.running",
+        TaskStatus::Succeeded=>"study.task.succeeded",
+        TaskStatus::Failed=>"study.task.failed",
+        TaskStatus::Cancelled=>"study.task.cancelled",
+        TaskStatus::Interrupted=>"study.task.interrupted",
+        TaskStatus::Invalidated=>"study.task.invalidated",
+    }
+}
+fn now_ms()->u64{
+    std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).ok().and_then(|d|u64::try_from(d.as_millis()).ok()).unwrap_or_default()
+}
+fn timeline(d:&StudyDashboard,t:&StudyTask)->String{
+    let Some(time)=d.timelines.get(&t.id) else{return String::new()};
+    let mut items=Vec::new();
+    // Actual journal epoch milliseconds, not fabricated provider timestamps.
+    if let Some(start)=time.started_ms {items.push(format!("{} {}",i18n::text("study.task.started-at"),stamp(start)));}
+    if let Some(end)=time.ended_ms {items.push(format!("{} {}",i18n::text("study.task.ended-at"),stamp(end)));}
+    if let Some(ms)=time.elapsed_ms(now_ms()){items.push(format!("{} {:.2}s",i18n::text("study.task.duration"),ms as f64/1000.));}
+    if let Some(at)=time.invalidated_ms{items.push(format!("{} {}",i18n::text("study.task.invalidated-at"),stamp(at)));}
+    items.push(format!("{} {} · {} {}",i18n::text("study.task.attempts"),time.attempt_count,i18n::text("study.task.checkpoint"),time.checkpoints));
+    items.join(" · ")
+}
+fn stamp(ms:u64)->String{
+    chrono::DateTime::<chrono::Utc>::from_timestamp_millis(i64::try_from(ms).unwrap_or(i64::MAX))
+        .map(|d|d.with_timezone(&chrono::Local).format("%Y-%m-%d %H:%M:%S").to_string())
+        .unwrap_or_else(||ms.to_string())
+}
+/// Layered deterministic DAG coordinates, independent of parent hierarchy.
+fn positions(tasks:&[StudyTask])->BTreeMap<String,(f32,f32)>{
+    let mut indegree:BTreeMap<&str,usize>=tasks.iter().map(|t|(t.id.as_str(),t.dependencies.len())).collect();
+    let mut children=BTreeMap::<&str,Vec<&str>>::new();
+    let mut levels=BTreeMap::<&str,usize>::new();
+    for task in tasks{for dep in &task.dependencies{children.entry(dep).or_default().push(&task.id);}}
+    let mut ready:BTreeSet<&str>=indegree.iter().filter_map(|(id,n)|(*n==0).then_some(*id)).collect();
+    while let Some(id)=ready.pop_first(){
+        let level=*levels.entry(id).or_default();
+        for child in children.get(id).into_iter().flatten().copied(){
+            let n=indegree.get_mut(child).expect("verified dependency");
+            *n-=1;
+            let child_level=levels.entry(child).or_default();
+            *child_level=(*child_level).max(level+1);
+            if *n==0{ready.insert(child);}
+        }
+    }
+    let mut rows=BTreeMap::<usize,usize>::new();
+    tasks.iter().map(|task|{
+        let level=levels.get(task.id.as_str()).copied().unwrap_or_default();
+        let row=rows.entry(level).or_default();
+        let pos=(PAD+*row as f32*X_STEP,PAD+level as f32*Y_STEP);
+        *row+=1;(task.id.clone(),pos)
+    }).collect()
+}
+fn ring(done:usize,total:usize)->impl IntoElement{
+    gpui::canvas(|_,_,_|(),move|bounds,_,window,_|{
+        let cx=f32::from(bounds.origin.x)+13.;
+        let cy=f32::from(bounds.origin.y)+13.;
+        let draw=|window:&mut Window,fraction:f32,color:u32|{
+            if fraction<=0.{return;}
+            let mut path=gpui::PathBuilder::stroke(px(2.8));
+            let n=(fraction*48.).ceil().max(1.) as usize;
+            for i in 0..=n{
+                let a=-std::f32::consts::FRAC_PI_2+std::f32::consts::TAU*fraction*i as f32/n as f32;
+                let pt=gpui::point(px(cx+10.*a.cos()),px(cy+10.*a.sin()));
+                if i==0{path.move_to(pt)}else{path.line_to(pt)}
+            }
+            if let Ok(path)=path.build(){window.paint_path(path,rgb(color));}
+        };
+        draw(window,1.,0xE0E1E5);
+        if total>0{draw(window,done as f32/total as f32,0x278757)}
+    }).size(px(26.)).flex_shrink_0()
+}
+pub(in crate::agent_ui) fn render_task_todo(data:&StudyDashboard,task:Option<&str>,collapsed:bool,editable:bool,cx:&mut Context<AgentWindow>,toggle:impl Fn(&mut AgentWindow,&mut Context<AgentWindow>)+'static)->Div{
+    let items=data.todos.iter().filter(|item|task.is_none_or(|id|item.task_id==id)).collect::<Vec<_>>();
+    let (done,total)=data.todo_progress(task);
+    let task_id=task.map(str::to_owned);
+    let weak=cx.weak_entity();
+    div().w_full().flex().flex_col().gap_1().border_b_1().border_color(rgb(ds::LINE))
+        .child(div().id("study-todo-collapse").flex().items_center().gap_2().cursor_pointer().py_1()
+            .child(ds::icon(if collapsed{"chevron-right"}else{"chevron-down"},ds::MUTED,15.))
+            .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child("TODO"))
+            .child(ring(done,total)).child(muted(format!("{done}/{total}")))
+            .child(div().flex_1())
+            .children((editable&&task_id.is_some()).then(||ds::chat_action("study-todo-add","add",i18n::action("study.todo.add"),true)
+                .on_click(cx.listener(move|this,_,window,cx|{
+                    cx.stop_propagation();
+                    if let Some(id)=task_id.as_ref(){let r=this.open_checklist_dialog(id,super::super::study_scheduler_ui::ChecklistOperation::Add,window,cx);this.report(r,cx);}
+                }))))
+            .on_click(cx.listener(move|this,_,_,cx|toggle(this,cx))))
+        .children((!collapsed&&!items.is_empty()).then(||div().id("study-current-todos").max_h(px(220.)).overflow_y_scroll().flex().flex_col().gap_1()
+            .children(items.into_iter().map(|item|{
+                let invalid=item.status==TodoStatus::Invalidated;
+                let (color,key)=match item.status{
+                    TodoStatus::Pending=>(0xC99524,"study.task.pending"),
+                    TodoStatus::Running=>(0x497FE7,"study.task.running"),
+                    TodoStatus::Done=>(0x278757,"study.task.succeeded"),
+                    TodoStatus::Invalidated=>(0x8A8A92,"study.task.invalidated"),
+                };
+                let title=approval_visible(&item.title);
+                let item_owned=item.clone();let view=weak.clone();
+                let item_id=item.id.clone();
+                let mut details=Vec::new();
+                if let Some(start)=item.started_ms{details.push(format!("{} {}",i18n::text("study.task.started-at"),stamp(start)));}
+                if let Some(end)=item.ended_ms{details.push(format!("{} {}",i18n::text("study.task.ended-at"),stamp(end)));}
+                if let Some(ms)=item.elapsed_ms(now_ms()){details.push(format!("{} {:.2}s",i18n::text("study.task.duration"),ms as f64/1000.));}
+                if let Some(at)=item.invalidated_ms{details.push(format!("{} {}",i18n::text("study.task.invalidated-at"),stamp(at)));}
+                div().flex().flex_col().gap_1().py_1()
+                    .child(div().flex().items_center().gap_2().child(ds::icon("check",color,14.))
+                        .child(div().flex_1().min_w_0().text_sm().when(invalid,|el|el.text_color(rgb(ds::MUTED)).line_through()).child(title))
+                        .child(muted(i18n::compact(key)))
+                        .children((editable&&!invalid).then(||Button::new(SharedString::from(format!("todo-more-{item_id}"))).ghost().small()
+                            .child(ds::icon("more",ds::MUTED,16.)).tooltip(i18n::text("agent.more"))
+                            .dropdown_menu(move|menu,owner_window,_|{
+                                use super::super::study_scheduler_ui::{ChecklistOperation,todo_status_action};
+                                let owner=owner_window.window_handle();
+                                let item=item_owned.clone();
+                                let mut out=menu;
+                                let states=match item.status{TodoStatus::Pending=>vec![TodoStatus::Running,TodoStatus::Done],TodoStatus::Running=>vec![TodoStatus::Done,TodoStatus::Pending],TodoStatus::Done=>vec![TodoStatus::Pending],TodoStatus::Invalidated=>vec![]};
+                                for op in states.into_iter().map(|s|ChecklistOperation::Status(item.clone(),s)).chain([ChecklistOperation::Rename(item.clone()),ChecklistOperation::Status(item.clone(),TodoStatus::Invalidated)]){
+                                    let label=match &op{ChecklistOperation::Rename(_)=>"study.todo.rename",ChecklistOperation::Status(_,state)=>todo_status_action(*state),ChecklistOperation::Add=>"study.todo.add"};
+                                    let w=view.clone();let task=item.task_id.clone();
+                                    out=out.item(PopupMenuItem::new(i18n::text(label)).on_click(move|_,_,cx|{
+                                        // The menu can still own transient keyboard focus;
+                                        // open only after dismissal using the exact parent.
+                                        let w=w.clone();let task=task.clone();let op=op.clone();
+                                        cx.defer(move|cx|{
+                                            let _=owner.update(cx,|_,window,cx|{
+                                                window.activate_window();
+                                                cx.defer(move|cx|{
+                                                    let _=owner.update(cx,|_,window,cx|{let _=w.update(cx,|this,cx|{let r=this.open_checklist_dialog(&task,op,window,cx);this.report(r,cx);});});
+                                                });
+                                            });
+                                        });
+                                    }));
+                                }
+                                out
+                            }))))
+                    .children((!details.is_empty()).then(||div().pl_5().text_xs().text_color(rgb(ds::MUTED)).child(details.join(" · "))))
+            }))
+        ))
+}
+fn metric_lines(stats:&litshop_plugins::turn_telemetry::TurnStatistics)->Vec<(String,String)>{
+    let token=|n:Option<u64>|n.map(litshop_plugins::agent_telemetry::format_token_count).unwrap_or_else(||"—".into());
+    let number=|n:Option<f64>|n.map(|n|format!("{n:.2}")).unwrap_or_else(||"—".into());
+    let tokens=&stats.tokens;
+    let cache=stats.cache_hit_percent.map(|n|format!("{n:.2}%")).unwrap_or_else(||"—".into());
+    vec![
+        (i18n::compact("agent.live.input").into(),token(tokens.input_total)),(i18n::compact("agent.live.output").into(),token(tokens.write)),
+        (i18n::compact("agent.metrics.cache-hit").into(),cache),(i18n::compact("study.task.duration").into(),format!("{:.2}s",stats.elapsed_ms as f64/1000.)),
+        ("TPS".into(),number(stats.average_tps)),("RPM".into(),number(stats.rpm)),
+        (i18n::compact("study.task.tool-calls").into(),format!("{}/{}",stats.tools.native.started,stats.tools.provider.started)),
+        (i18n::compact("study.task.rounds").into(),stats.tools.rounds.map(|n|n.to_string()).unwrap_or_else(||"—".into()))
+    ]
+}
+fn metric_grid(rows:Vec<(String,String)>)->Div{
+    div().flex().flex_col().flex_shrink_0().gap(px(3.)).children(rows.chunks(2).map(|pair|{
+        div().flex().items_center().flex_shrink_0().gap_1().children(pair.iter().map(|(label,value)|{
+            div().flex_1().min_w_0().flex().flex_col().gap(px(0.))
+                .child(div().flex_shrink_0().text_xs().text_color(rgb(ds::MUTED)).child(label.clone()))
+                .child(div().flex_shrink_0().text_xs().text_color(rgb(ds::INK)).child(value.clone()))
+        }))
+    }))
+}
+fn speed_color(tps:Option<f64>)->u32{
+    // Color is merely a visualization of actual measured wall-turn TPS.
+    match tps{Some(v) if v>=60.=>0x8655CF,Some(v) if v>=20.=>0x1596B9,_=>0x497FE7}
+}
+pub(super) fn render_graph_body(data:Option<&StudyDashboard>,statistics:&BTreeMap<String,litshop_plugins::turn_telemetry::TurnStatistics>,_cx:&mut Context<AgentWindow>)->Div{
+    let mut shell=div().flex_1().min_w_0().min_h_0().h_full().flex().flex_col()
+        .children(data.map(|d|{let(done,total)=d.progress();div().flex().justify_end().items_center().gap_1().p_2().child(ring(done,total)).child(muted(format!("{done}/{total}")))}));
+    let Some(data)=data else{return shell.child(div().p_3().text_sm().text_color(rgb(ds::MUTED)).child(i18n::text("study.task.init-hint")));};
+    let points=positions(&data.schedule.tasks);
+    let card_heights=data.schedule.tasks.iter().map(|task|{
+        let has_todo=data.todos.iter().any(|item|item.task_id==task.id&&matches!(item.status,TodoStatus::Running|TodoStatus::Pending));
+        let height=if statistics.contains_key(&task.id){CARD_H}else if has_todo{92.}else{72.};
+        (task.id.clone(),height)
+    }).collect::<BTreeMap<_,_>>();
+    let width=points.values().map(|p|p.0+CARD_W+PAD).fold(390.,f32::max);
+    let height=points.iter().map(|(id,p)|p.1+card_heights[id]+PAD).fold(100.,f32::max);
+    let mut edges=Vec::new();
+    for task in &data.schedule.tasks{
+        for dep in &task.dependencies{
+            if let (Some(a),Some(z))=(points.get(dep),points.get(&task.id)){
+                edges.push((*a,*z,card_heights[dep],task.status==TaskStatus::Running));
+            }
+        }
+    }
+    let arrows=gpui::canvas(|_,_,_|(),move|b,_,window,_|{
+        if edges.iter().any(|edge|edge.3){window.request_animation_frame();}
+        let ox=f32::from(b.origin.x);let oy=f32::from(b.origin.y);
+        let p=|x:f32,y:f32|gpui::point(px(ox+x),px(oy+y));
+        for &(a,z,source_height,active) in &edges{
+            let x1=a.0+CARD_W/2.;let y1=a.1+source_height;let x2=z.0+CARD_W/2.;let y2=z.1;
+            let middle=(y1+y2)/2.;
+            let color=if active{
+                let t=(now_ms()%1200) as f32/1200.;
+                let green=(128.+45.*(t*std::f32::consts::TAU).sin()) as u32;
+                0x4500DA|(green<<8)
+            }else{0xB2B7C1};
+            let mut path=gpui::PathBuilder::stroke(px(if active{2.2}else{1.25}));
+            path.move_to(p(x1,y1));path.cubic_bezier_to(p(x2,y2-3.),p(x1,middle),p(x2,middle));
+            path.move_to(p(x2-4.,y2-9.));path.line_to(p(x2,y2-2.));path.line_to(p(x2+4.,y2-9.));
+            if let Ok(path)=path.build(){window.paint_path(path,rgb(color));}
+            if active{
+                let t=(now_ms()%1600) as f32/1600.;let u=1.-t;
+                let x=u*u*u*x1+3.*u*u*t*x1+3.*u*t*t*x2+t*t*t*x2;
+                let y=u*u*u*y1+3.*u*u*t*middle+3.*u*t*t*middle+t*t*t*(y2-3.);
+                let mut dot=gpui::PathBuilder::stroke(px(4.));
+                dot.move_to(p(x-0.5,y));dot.line_to(p(x+0.5,y));
+                if let Ok(dot)=dot.build(){window.paint_path(dot,rgb(0x4689E0));}
+            }
+        }
+    }).absolute().top(px(0.)).left(px(0.)).w(px(width)).h(px(height));
+    shell=shell.child(div().id("study-graph-scroll").min_h_0().flex_1().overflow_scroll()
+        .child(div().relative().w(px(width)).h(px(height)).child(arrows)
+            .children(data.schedule.tasks.iter().map(|task|{
+                let (x,y)=points[&task.id];
+                let stats=statistics.get(&task.id);
+                let color=if task.status==TaskStatus::Running{speed_color(stats.and_then(|s|s.average_tps))}else{task_color(task.status)};
+                let metrics=stats.map(metric_lines);
+                let todos=data.todos.iter().filter(|t|t.task_id==task.id).map(|t|{
+                    let mut detail=format!("{}: {:?}",approval_visible(&t.title),t.status);
+                    if let Some(ms)=t.started_ms{detail.push_str(&format!(" · {} {}",i18n::text("study.task.started-at"),stamp(ms)));}
+                    if let Some(ms)=t.ended_ms{detail.push_str(&format!(" · {} {}",i18n::text("study.task.ended-at"),stamp(ms)));}
+                    if let Some(ms)=t.invalidated_ms{detail.push_str(&format!(" · {} {}",i18n::text("study.task.invalidated-at"),stamp(ms)));}
+                    if let Some(ms)=t.elapsed_ms(now_ms()){detail.push_str(&format!(" · {} {:.2}s",i18n::text("study.task.duration"),ms as f64/1000.));}
+                    detail
+                }).collect::<Vec<_>>().join("\n");
+                let tip:SharedString=format!("{}\n{}\n{}\n{}\n{}\n{}",approval_visible(&task.title),timeline(data,task),approval_visible(&task.prompt),task.last_output.as_deref().map(approval_visible).unwrap_or_default(),todos,metrics.as_ref().map(|m|m.iter().map(|(k,v)|format!("{k} {v}")).collect::<Vec<_>>().join(" · ")).unwrap_or_default()).into();
+                let (done,total)=data.todo_progress(Some(&task.id));
+                let current=data.todos.iter().find(|item|item.task_id==task.id&&item.status==TodoStatus::Running)
+                    .or_else(||data.todos.iter().find(|item|item.task_id==task.id&&item.status==TodoStatus::Pending))
+                    .map(|item|approval_visible(&item.title));
+                div().id(SharedString::from(format!("study-graph-node-{}",task.id))).absolute().top(px(y)).left(px(x)).w(px(CARD_W)).h(px(card_heights[&task.id]))
+                    .flex().flex_col().gap_1().p_2().rounded_md().bg(rgb(ds::SURFACE)).border_1().border_color(rgb(color))
+                    .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
+                    .child(div().flex_shrink_0().text_sm().truncate().font_weight(gpui::FontWeight::SEMIBOLD).child(approval_visible(&task.title)))
+                    .child(div().flex_shrink_0().flex().items_center().gap_1().child(ring(done,total)).child(muted(format!("{done}/{total}"))).child(div().text_xs().text_color(rgb(color)).child(i18n::compact(status_key(task.status)))))
+                    .children(current.map(|todo|div().flex_shrink_0().text_xs().truncate().text_color(rgb(ds::MUTED)).child(todo)))
+                    .children(metrics.map(metric_grid))
+            }))
+        ));
+    shell
+}

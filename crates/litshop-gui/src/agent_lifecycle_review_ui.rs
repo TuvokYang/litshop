@@ -1,0 +1,123 @@
+//! Literal owner question review; no permission or tool authority comes from an answer.
+use super::*;
+use gpui_component::Disableable;
+use crate::owned_dialog::{self,DialogOwner,DialogSpec};
+use litshop_plugins::lifecycle_wire::{self,OwnerAnswer};
+use litshop_research::lifecycle_tools::{LifecycleBinding,LifecycleLease,QuestionReview,LifecycleEvent,LifecycleSnapshot};
+use litshop_research::lifecycle_archive::{LifecycleArchive,RetainedQuestion,RetainedAttempt};
+
+struct Pending{review:QuestionReview,live:Arc<AtomicBool>,reply:mpsc::SyncSender<Option<OwnerAnswer>>}
+pub(super) struct LifecycleQuestions{tx:mpsc::SyncSender<Pending>,rx:mpsc::Receiver<Pending>,pending:VecDeque<Pending>,gates:BTreeMap<String,Arc<AtomicBool>>,bindings:BTreeMap<String,LifecycleBinding>,retained:Vec<RetainedQuestion>,attempts:Vec<RetainedAttempt>,scan:Option<mpsc::Receiver<Result<(Vec<RetainedQuestion>,Vec<RetainedAttempt>)>>>,next_scan:Instant,recovery:Option<mpsc::Receiver<Result<LifecycleSnapshot>>>,notice:Option<&'static str>,notice_until:Option<Instant>,completion_notice:Option<(String,Instant)>,seen_completions:BTreeSet<String>}
+impl Default for LifecycleQuestions{fn default()->Self{let(tx,rx)=mpsc::sync_channel(4);Self{tx,rx,pending:VecDeque::new(),gates:BTreeMap::new(),bindings:BTreeMap::new(),retained:vec![],attempts:vec![],scan:None,next_scan:Instant::now(),recovery:None,notice:None,notice_until:None,completion_notice:None,seen_completions:BTreeSet::new()}}}
+fn current(p:&Pending)->bool{p.live.load(Ordering::Acquire)&&Instant::now()<p.review.deadline}
+impl LifecycleQuestions{
+    pub(super) fn lease(&mut self,binding:LifecycleBinding)->Result<LifecycleLease>{
+        let key=binding.conversation.clone();self.cancel(&key);let gate=Arc::new(AtomicBool::new(true));self.gates.insert(key.clone(),gate.clone());self.bindings.insert(key.clone(),binding.clone());let tx=self.tx.clone();
+        let names=lifecycle_wire::TOOLS.iter().map(|n|n.to_string()).collect();
+        let reviewer=move|review:QuestionReview,grant:&dyn Fn()->bool|{
+            anyhow::ensure!(review.binding.conversation==key&&gate.load(Ordering::Acquire)&&grant(),"question no longer current");
+            let (reply,rx)=mpsc::sync_channel(1);let live=Arc::new(AtomicBool::new(true));let deadline=review.deadline;
+            tx.try_send(Pending{review,live:live.clone(),reply}).map_err(|_|anyhow::anyhow!("question review queue unavailable"))?;
+            while gate.load(Ordering::Acquire)&&grant()&&Instant::now()<deadline{
+                match rx.recv_timeout(Duration::from_millis(50)){
+                    Ok(answer)=>{live.store(false,Ordering::Release);anyhow::ensure!(gate.load(Ordering::Acquire)&&grant()&&Instant::now()<deadline,"question interrupted");return Ok(answer);},
+                    Err(mpsc::RecvTimeoutError::Timeout)=>{},Err(mpsc::RecvTimeoutError::Disconnected)=>break,
+                }
+            }
+            live.store(false,Ordering::Release);anyhow::bail!("question interrupted")
+        };
+        if binding.task.is_some(){LifecycleLease::new(binding,&names,reviewer)}else{LifecycleLease::new_durable(binding,&names,LifecycleArchive::device_default()?,reviewer)}
+    }
+    pub(super) fn cancel(&mut self,id:&str){if let Some(g)=self.gates.remove(id){g.store(false,Ordering::Release);}self.bindings.remove(id);self.pending.retain(|p|p.review.binding.conversation!=id);self.next_scan=Instant::now()+Duration::from_millis(500);}
+    pub(super) fn prune_tasks(&mut self,active:impl Fn(&LifecycleBinding)->bool){let stale=self.bindings.iter().filter(|(_,b)|b.task.is_some()&&!active(b)).map(|(id,_)|id.clone()).collect::<Vec<_>>();for id in stale{self.cancel(&id);}}
+    pub(super) fn poll(&mut self)->bool{let mut changed=false;if self.completion_notice.as_ref().is_some_and(|(_,until)|Instant::now()>=*until){self.completion_notice=None;changed=true;}if self.notice_until.is_some_and(|t|Instant::now()>=t){self.notice=None;self.notice_until=None;changed=true;}
+        if let Some(rx)=&self.recovery{match rx.try_recv(){Ok(Ok(snapshot))=>{self.retained.retain(|q|q.binding!=snapshot.binding);self.recovery=None;self.notice=Some("lifecycle.recovery.saved");self.notice_until=Some(Instant::now()+Duration::from_secs(5));self.scan=None;self.next_scan=Instant::now();changed=true;},Ok(Err(_))|Err(mpsc::TryRecvError::Disconnected)=>{self.recovery=None;self.notice=Some("lifecycle.recovery.failed");self.notice_until=Some(Instant::now()+Duration::from_secs(8));self.scan=None;self.next_scan=Instant::now();changed=true;},Err(mpsc::TryRecvError::Empty)=>{}}}
+        if let Some(rx)=&self.scan{match rx.try_recv(){Ok(Ok((questions,attempts)))=>{changed|=self.retained!=questions||self.attempts!=attempts;self.retained=questions;self.attempts=attempts;self.scan=None;},Ok(Err(_))|Err(mpsc::TryRecvError::Disconnected)=>{self.scan=None;self.notice=Some("lifecycle.recovery.failed");self.notice_until=Some(Instant::now()+Duration::from_secs(8));changed=true;},Err(mpsc::TryRecvError::Empty)=>{}}}
+        if self.scan.is_none()&&Instant::now()>=self.next_scan{let(tx,rx)=mpsc::sync_channel(1);if std::thread::Builder::new().name("lifecycle-archive-view".into()).spawn(move||{let result=(||{if let Some(a)=LifecycleArchive::device_existing()?{Ok((a.pending_questions()?,a.retained_attempts()?))}else{Ok((vec![],vec![]))}})();let _=tx.send(result);}).is_ok(){self.scan=Some(rx);}self.next_scan=Instant::now()+Duration::from_secs(45);}
+while let Ok(p)=self.rx.try_recv(){if current(&p)&&self.gates.get(&p.review.binding.conversation).is_some_and(|g|g.load(Ordering::Acquire))&&self.pending.len()<4{self.pending.push_back(p);}changed=true;}let old=self.pending.len();self.pending.retain(current);changed||old!=self.pending.len()}
+    fn recover(&mut self,expected:RetainedQuestion,answer:Option<OwnerAnswer>,live:Option<LifecycleLease>)->Result<()>{
+        anyhow::ensure!(self.recovery.is_none(),"local question recovery in progress");if let Some(a)=&answer{a.validate(&expected.request)?;}
+        if live.is_none(){anyhow::ensure!(self.retained.contains(&expected),"retained question changed");}
+        let(tx,rx)=mpsc::sync_channel(1);std::thread::Builder::new().name("lifecycle-owner-recovery".into()).spawn(move||{let result=if let Some(l)=live{(||{anyhow::ensure!(l.current_binding()?==expected.binding,"question binding changed");l.resolve_interrupted_question(&expected.review_id,answer)?;l.snapshot()})()}else{(||LifecycleArchive::device_default()?.resolve(&expected,answer))()};let _=tx.send(result);})?;self.recovery=Some(rx);Ok(())
+    }
+    fn decide(&mut self,review:&QuestionReview,answer:Option<OwnerAnswer>)->Result<()>{let index=self.pending.iter().position(|p|p.review.review_id==review.review_id&&p.review.binding==review.binding&&current(p)).context("question expired")?;
+        if let Some(answer)=&answer{answer.validate(&review.request)?;}let p=self.pending.remove(index).unwrap();p.reply.try_send(answer).map_err(|_|anyhow::anyhow!("question interrupted"))?;Ok(())}
+}
+impl Drop for LifecycleQuestions{fn drop(&mut self){for g in self.gates.values(){g.store(false,Ordering::Release);}}}
+fn literal(text:&str)->String{super::agent_review_view::exact_json(&serde_json::Value::String(text.into()))}
+struct QuestionDialog{recovery:Option<RetainedQuestion>,owner:DialogOwner<AgentWindow>,review:QuestionReview,live:Arc<AtomicBool>,answer:Entity<InputState>,notice:Option<String>,selected:Option<String>}
+impl QuestionDialog{
+    fn new(owner:DialogOwner<AgentWindow>,review:QuestionReview,live:Arc<AtomicBool>,recovery:Option<RetainedQuestion>,window:&mut Window,cx:&mut Context<Self>)->Self{
+        if recovery.is_none(){let close=review.clone();let _=owner.on_closed(cx,move|this,_,cx|{let _=this.decide_lifecycle_question(&close,None);cx.notify();});}
+        let answer=cx.new(|cx|InputState::new(window,cx).multi_line(true).rows(2).placeholder(i18n::text("lifecycle.question.other")));
+        cx.observe(&answer,|_,_,cx|cx.notify()).detach();
+        let executor=cx.background_executor().clone();cx.spawn(async move|weak,cx|loop{executor.timer(Duration::from_millis(150)).await;let still=weak.update(cx,|this,cx|{cx.notify();this.current()});if !matches!(still,Ok(true)){break;}}).detach();
+        Self{recovery,owner,review,live,answer,notice:None,selected:None}
+    }
+    fn current(&self)->bool{self.live.load(Ordering::Acquire)&&Instant::now()<self.review.deadline}
+    fn decide(&mut self,answer:Option<OwnerAnswer>,window:&mut Window,cx:&mut Context<Self>){
+        if !self.current(){window.remove_window();return;}let review=self.review.clone();let recovery=self.recovery.clone();match self.owner.update_entity(cx,move|owner,cx|{let result=if let Some(expected)=recovery{owner.resolve_lifecycle_question(expected,answer)}else{owner.decide_lifecycle_question(&review,answer)};cx.notify();result}){Ok(Ok(()))=>window.remove_window(),_=>{self.notice=Some(i18n::text("workspace.review.expired").into());cx.notify();}};
+    }
+}
+impl Render for QuestionDialog{fn render(&mut self,_:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
+    let live=self.current();let text=self.answer.read(cx).value().to_string();let selected=self.selected.clone();let response=if !text.trim().is_empty(){Some(OwnerAnswer::Text{text})}else{selected.map(|id|OwnerAnswer::Option{id})};let enabled=live&&response.as_ref().is_some_and(|a|a.validate(&self.review.request).is_ok());
+    div().size_full().flex().flex_col().p_3().gap_2().bg(rgb(ds::SURFACE))
+      .child(heading(i18n::text(if self.recovery.is_some(){"lifecycle.recovery.title"}else{"lifecycle.question"})))
+      .children(self.recovery.is_some().then(||muted(i18n::text("lifecycle.recovery.local"))))
+      .child(div().text_xs().text_color(rgb(ds::MUTED)).child(format!("{} {} · {}",i18n::text("agent.chat"),self.review.binding.conversation,self.review.binding.attempt)))
+      .child(div().id("lifecycle-question-options").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_2()
+        .child(div().text_sm().child(literal(&self.review.request.question)))
+        .children(self.review.request.options.iter().enumerate().map(|(i,o)|{let id=o.id.clone();let chosen=self.selected.as_deref()==Some(id.as_str());let item=div().id(("lifecycle-choice",i)).tab_index(0).border_1().border_color(rgb(if chosen{ds::ACCENT}else{ds::LINE})).rounded_md().px_2().py_2().child(literal(&o.label));if live{item.cursor_pointer().hover(|s|s.bg(rgb(ds::HOVER))).on_click(cx.listener(move|this,_,window,cx|{this.selected=Some(id.clone());this.answer.update(cx,|a,cx|a.set_value("",window,cx));cx.notify();}))}else{item.opacity(0.5)}})))
+      .child(Input::new(&self.answer).disabled(!live))
+      .children(self.notice.as_ref().map(|s|muted(s.clone())))
+      .children((!live).then(||muted(i18n::text("workspace.review.expired"))))
+      .child(div().flex().justify_end().gap_2().child(button("lifecycle-deny",i18n::action("agent.deny")).on_click(cx.listener(|this,_,window,cx|this.decide(None,window,cx))))
+        .child(if enabled{button("lifecycle-answer",i18n::action(if self.recovery.is_some(){"lifecycle.recovery.record"}else{"lifecycle.answer"})).on_click(cx.listener(move|this,_,window,cx|{let text=this.answer.read(cx).value().to_string();let answer=if !text.trim().is_empty(){Some(OwnerAnswer::Text{text})}else{this.selected.clone().map(|id|OwnerAnswer::Option{id})};this.decide(answer,window,cx);}))}else{button("lifecycle-answer",i18n::action(if self.recovery.is_some(){"lifecycle.recovery.record"}else{"lifecycle.answer"})).opacity(0.45)}))
+}}
+impl AgentWindow{
+    fn lifecycle_question_current(&self,binding:&LifecycleBinding)->bool{
+        if binding.task.is_some(){return self.scheduler_ui.active_lifecycle_binding(binding);}
+        self.active==binding.conversation&&self.conversations.get(&binding.conversation).and_then(|c|c.research_lease.as_ref()).and_then(|l|l.lifecycle()).is_some_and(|l|l.is_live()&&l.current_binding().is_ok_and(|b|b==*binding))
+    }
+    fn decide_lifecycle_question(&mut self,review:&QuestionReview,answer:Option<OwnerAnswer>)->Result<()>{
+        anyhow::ensure!(self.lifecycle_question_current(&review.binding),"question scope changed");self.lifecycle_questions.decide(review,answer)
+    }
+    pub(super) fn render_lifecycle_question(&self,cx:&mut Context<Self>)->Option<Div>{let p=self.lifecycle_questions.pending.iter().find(|p|self.lifecycle_question_current(&p.review.binding)&&current(p))?;let review=p.review.clone();let live=p.live.clone();let deny=review.clone();Some(div().flex().items_center().gap_2().px_3().py_2().border_b_1().border_color(rgb(ds::LINE))
+        .child(div().flex_1().min_w_0().text_sm().truncate().child(literal(&review.request.question)))
+        .child(button("lifecycle-open",i18n::action("lifecycle.question")).on_click(cx.listener(move|this,_,window,cx|{let result=(||{anyhow::ensure!(this.lifecycle_question_current(&review.binding)&&live.load(Ordering::Acquire)&&Instant::now()<review.deadline,"question scope changed");owned_dialog::open(window,cx,DialogSpec::new(i18n::text("lifecycle.question"),620.,480.).min_size(420.,320.),{let review=review.clone();let live=live.clone();move|owner,window,cx|QuestionDialog::new(owner,review,live,None,window,cx)}).map(|_|())})();this.report(result,cx);})))
+        .child(button("lifecycle-refuse",i18n::action("agent.deny")).on_click(cx.listener(move|this,_,_,cx|{let result=this.decide_lifecycle_question(&deny,None);this.report(result,cx);}))))}
+    fn interrupted_live(&self)->Option<(RetainedQuestion,LifecycleLease)>{let l=self.conversations.get(&self.active)?.research_lease.as_ref()?.lifecycle()?.clone();let s=l.snapshot().ok()?;if s.binding.task.is_some(){return None;}let id=s.pending_question?;if !matches!(s.events.last(),Some(LifecycleEvent::QuestionInterrupted{review_id}) if review_id==&id){return None;}let request=s.events.iter().find_map(|e|match e{LifecycleEvent::Question{review_id,request} if review_id==&id=>Some(request.clone()),_=>None})?;Some((RetainedQuestion{binding:s.binding,review_id:id,request},l))}
+    fn resolve_lifecycle_question(&mut self,expected:RetainedQuestion,answer:Option<OwnerAnswer>)->Result<()>{let live=self.interrupted_live().and_then(|(q,l)|(q==expected).then_some(l));self.lifecycle_questions.recover(expected,answer,live)}
+    pub(super) fn render_lifecycle_recovery(&self,cx:&mut Context<Self>)->Option<Div>{
+        let expected=self.interrupted_live().map(|(q,_)|q).or_else(||self.lifecycle_questions.retained.first().cloned());
+        let notice=self.lifecycle_questions.notice;
+        if expected.is_none()&&notice.is_none(){return None;}
+        Some(div().flex().items_center().gap_2().px_3().py_1().border_b_1().border_color(rgb(ds::LINE))
+            .child(div().flex_1().min_w_0().text_xs().truncate().child(if let Some(q)=&expected{format!("{} · {}",i18n::text("lifecycle.recovery.title"),literal(&q.request.question))}else{notice.map(i18n::text).unwrap_or(i18n::text("lifecycle.history")).to_owned()}))
+            .children(expected.filter(|_|self.lifecycle_questions.recovery.is_none()).map(|expected|button("lifecycle-recovered-question",i18n::action("lifecycle.recovery.record")).on_click(cx.listener(move|this,_,window,cx|{let expected=expected.clone();let still=this.interrupted_live().is_some_and(|(q,_)|q==expected)||this.lifecycle_questions.retained.contains(&expected);let result=(||{anyhow::ensure!(still,"retained question changed");let review=QuestionReview{binding:expected.binding.clone(),review_id:expected.review_id.clone(),request:expected.request.clone(),deadline:Instant::now()+Duration::from_secs(180)};owned_dialog::open(window,cx,DialogSpec::new(i18n::text("lifecycle.recovery.title"),620.,480.).min_size(420.,320.),move|owner,window,cx|QuestionDialog::new(owner,review,Arc::new(AtomicBool::new(true)),Some(expected),window,cx)).map(|_|())})();this.report(result,cx);}))))
+            )
+    }
+    pub(super) fn open_lifecycle_history(&mut self,window:&mut Window,cx:&mut Context<Self>)->Result<()>{let rows=self.lifecycle_questions.attempts.clone();owned_dialog::open(window,cx,DialogSpec::new(i18n::text("lifecycle.history"),720.,540.).min_size(460.,320.),move|_,_,_|HistoryDialog{rows,selected:None,loading:None,notice:None}).map(|_|())}
+    pub(super) fn observe_lifecycle_completion(&mut self)->bool{
+        let Some(snapshot)=self.conversations.get(&self.active).and_then(|c|c.research_lease.as_ref()).and_then(|l|l.lifecycle()).and_then(|l|l.snapshot().ok()) else{return false};
+        if snapshot.completion.is_some()&&self.lifecycle_questions.seen_completions.insert(snapshot.binding.attempt.clone()) {self.lifecycle_questions.completion_notice=Some((snapshot.binding.attempt,Instant::now()+Duration::from_secs(4)));return true;}false
+    }
+    pub(super) fn render_lifecycle_progress(&self)->Option<Div>{let c=self.conversations.get(&self.active)?;let lease=c.research_lease.as_ref()?.lifecycle()?;let snap=lease.snapshot().ok()?;
+        let transient=self.lifecycle_questions.completion_notice.as_ref().is_some_and(|(id,until)|id==&snap.binding.attempt&&Instant::now()<*until);
+        if !c.busy&&!transient{return None;}
+        if snap.completion.is_some()&&!transient{return None;}
+let last=snap.events.iter().rev().find_map(|e|match e{LifecycleEvent::Phase{report}=>Some(("lifecycle.phase",&report.report)),LifecycleEvent::Completion{report}=>Some((match report.outcome{lifecycle_wire::CompletionOutcome::Completed=>"lifecycle.outcome.completed",lifecycle_wire::CompletionOutcome::Failed=>"lifecycle.outcome.failed",lifecycle_wire::CompletionOutcome::Blocked=>"lifecycle.outcome.blocked"},&report.report)),_=>None})?;let text=format!("{} · {}",i18n::text(last.0),literal(last.1));let tip=text.clone();Some(div().child(div().id("lifecycle-progress-summary").px_3().py_1().text_xs().text_color(rgb(ds::MUTED)).truncate().child(text).tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))))}
+}
+
+#[derive(Clone)]pub(super) struct LifecycleLaunch{pub binding:LifecycleBinding,pub mode:ResearchMode,pub prompt:String}
+pub(super) fn definitions()->Vec<serde_json::Value>{let mut names=lifecycle_wire::TOOLS.to_vec();names.sort_unstable();names.into_iter().filter_map(lifecycle_wire::definition).collect()}
+
+fn receipt_rows(snapshot:LifecycleSnapshot)->Vec<String>{let exact=super::agent_review_view::exact_json(&serde_json::to_value(snapshot).unwrap_or(serde_json::Value::Null));let mut rows=Vec::new();for line in exact.split('\n'){let mut row=String::new();let mut width=0;for c in line.chars(){let next=if c.is_ascii(){1}else{2};if width+next>74&&!row.is_empty(){rows.push(std::mem::take(&mut row));width=0;}row.push(c);width+=next;}rows.push(row);}rows}
+struct HistoryDialog{rows:Vec<RetainedAttempt>,selected:Option<Vec<String>>,loading:Option<mpsc::Receiver<Result<Vec<String>>>>,notice:Option<&'static str>}
+impl HistoryDialog{
+    fn read_receipt(&mut self,binding:LifecycleBinding,cx:&mut Context<Self>){if self.loading.is_some(){return;}let(tx,rx)=mpsc::sync_channel(1);if std::thread::Builder::new().name("lifecycle-receipt-read".into()).spawn(move||{let _=tx.send(LifecycleArchive::device_default().and_then(|a|a.inspect(&binding)).map(receipt_rows));}).is_err(){self.notice=Some("lifecycle.recovery.failed");cx.notify();return;}self.loading=Some(rx);self.notice=None;let executor=cx.background_executor().clone();cx.spawn(async move|weak,cx|loop{executor.timer(Duration::from_millis(80)).await;let result=weak.update(cx,|this,cx|{let Some(rx)=&this.loading else{return false;};match rx.try_recv(){Ok(Ok(s))=>{this.selected=Some(s);this.loading=None;cx.notify();false},Ok(Err(_))|Err(mpsc::TryRecvError::Disconnected)=>{this.notice=Some("lifecycle.recovery.failed");this.loading=None;cx.notify();false},Err(mpsc::TryRecvError::Empty)=>true}});if !matches!(result,Ok(true)){break;}}).detach();}
+}
+impl Render for HistoryDialog{fn render(&mut self,_:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
+    let content=if let Some(rows)=&self.selected{div().flex_1().min_h_0().child(gpui::uniform_list("lifecycle-receipt",rows.len(),cx.processor(|this:&mut Self,range:std::ops::Range<usize>,_,_|range.map(|i|div().h(px(20.)).w_full().font_family("monospace").text_xs().child(this.selected.as_ref().and_then(|rows|rows.get(i)).cloned().unwrap_or_default())).collect::<Vec<_>>())).size_full().min_h_0())}else{div().flex_1().min_h_0().child(div().id("lifecycle-history-list").h_full().overflow_y_scroll().flex().flex_col().gap_1().children(self.rows.iter().enumerate().map(|(i,r)|{let binding=r.binding.clone();let label=format!("{} · {} · {}",&binding.attempt[..8],r.event_count,i18n::text(match r.outcome{Some(lifecycle_wire::CompletionOutcome::Completed)=>"lifecycle.outcome.completed",Some(lifecycle_wire::CompletionOutcome::Failed)=>"lifecycle.outcome.failed",Some(lifecycle_wire::CompletionOutcome::Blocked)=>"lifecycle.outcome.blocked",None=>if r.question_pending{"lifecycle.recovery.title"}else{"lifecycle.history"}}));div().id(("lifecycle-history-row",i)).px_2().py_2().border_b_1().border_color(rgb(ds::LINE)).cursor_pointer().hover(|s|s.bg(rgb(ds::HOVER))).child(label).on_click(cx.listener(move|this,_,_,cx|this.read_receipt(binding.clone(),cx)))})))};
+    div().size_full().flex().flex_col().p_3().gap_2().child(heading(i18n::text("lifecycle.history"))).child(muted(i18n::text("lifecycle.recovery.local"))).children(self.notice.map(|k|muted(i18n::text(k)))).child(content).child(div().flex().justify_end().gap_2().children(self.selected.is_some().then(||button("lifecycle-history-back",i18n::action("agent.back")).on_click(cx.listener(|this,_,_,cx|{this.selected=None;cx.notify();})))).child(button("lifecycle-history-close",i18n::action("agent.cancel")).on_click(cx.listener(|_,_,window,_|window.remove_window()))))
+}}

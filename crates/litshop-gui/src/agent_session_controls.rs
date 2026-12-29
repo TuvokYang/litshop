@@ -56,21 +56,19 @@ fn choice_items(mut menu:PopupMenu,option:&AgentOptionView,id:&str,revision:u64,
     }
     menu
 }
-// Local, flat styling for the research composer/footer only. A subtle
-// filled surface and a constant border make button boundaries visible even
-// when idle. Do not change the app/theme or add shadows.
-const COMPOSER_CONTROL_BG:u32=0xEFF1F3;
-const COMPOSER_CONTROL_BORDER:u32=0xCCD1D7;
+// Toolbar controls have a transparent resting state; the composer shell is the only border.
+
 const COMPOSER_CONTROL_HOVER:u32=0xE2E6EA;
 const COMPOSER_CONTROL_ACTIVE:u32=0xD7DCE2;
 const COMPOSER_CONTROL_SIZE:f32=34.;
-fn flat_dropdown(id:impl Into<gpui::ElementId>,icon:&'static str,label:&str,tip:impl Into<SharedString>,enabled:bool,compact:bool,cx:&App)->Button{
-    use gpui_component::button::ButtonCustomVariant;
-    let variant=ButtonCustomVariant::new(cx)
-        .color(rgb(COMPOSER_CONTROL_BG).into()).border(rgb(COMPOSER_CONTROL_BORDER).into())
+fn flat_variant(cx:&App)->gpui_component::button::ButtonCustomVariant{
+    gpui_component::button::ButtonCustomVariant::new(cx)
+        .color(gpui::rgba(0x00000000).into()).border(gpui::rgba(0x00000000).into())
         .foreground(rgb(ds::INK).into()).hover(rgb(COMPOSER_CONTROL_HOVER).into())
-        .active(rgb(COMPOSER_CONTROL_ACTIVE).into()).shadow(false);
-    let button=Button::new(id).small().custom(variant).rounded(px(6.))
+        .active(rgb(COMPOSER_CONTROL_ACTIVE).into()).shadow(false)
+}
+fn flat_dropdown(id:impl Into<gpui::ElementId>,icon:&'static str,label:&str,tip:impl Into<SharedString>,enabled:bool,compact:bool,cx:&App)->Button{
+    let button=Button::new(id).small().custom(flat_variant(cx)).rounded(px(6.))
         .h(px(COMPOSER_CONTROL_SIZE)).min_w(px(COMPOSER_CONTROL_SIZE)).px_2()
         .tooltip(tip).disabled(!enabled);
     // Explicit child foreground avoids the component's generic red hover
@@ -81,7 +79,18 @@ fn flat_dropdown(id:impl Into<gpui::ElementId>,icon:&'static str,label:&str,tip:
         button.child(div().text_xs().text_color(rgb(if enabled{ds::INK}else{ds::MUTED})).child(label.to_owned()))
     }
 }
-fn direct_control(option:&AgentOptionView,index:usize,status:&SessionStatus,enabled:bool,compact:bool,weak:WeakEntity<AgentWindow>,cx:&App)->impl IntoElement{
+fn append_config_submenus(mut menu:PopupMenu,options:&[AgentOptionView],session:&str,revision:u64,weak:&WeakEntity<AgentWindow>,window:&mut Window,cx:&mut Context<PopupMenu>)->PopupMenu{
+    for option in options.iter().cloned(){
+        let title=format!("{} · {}",preview(&option.label,28),preview_visible(&exact_current(&option),20));
+        let id=session.to_owned();let weak=weak.clone();
+        menu=menu.submenu(title,window,cx,move|menu,_,_|choice_items(menu,&option,&id,revision,&weak));
+    }
+    menu
+}
+fn composer_primary(o:&AgentOptionView)->bool{
+    o.research_control_allowed()&&matches!(o.category.as_deref(),Some("model"|"thought_level"))
+}
+fn direct_control(option:&AgentOptionView,index:usize,status:&SessionStatus,enabled:bool,compact:bool,weak:WeakEntity<AgentWindow>,additional:Vec<AgentOptionView>,cx:&App)->impl IntoElement{
     let current=exact_current(option);
     let exact=match &option.current{ConfigValue::Boolean(v)=>v.to_string(),ConfigValue::Select(v)=>approval_visible(v)};
     let tip=format!("{} · {}\n{} = {}{}",approval_visible(&option.label),current,approval_visible(&option.id),exact,option.description.as_ref().map(|v|format!("\n{}",approval_visible(v))).unwrap_or_default());
@@ -89,13 +98,16 @@ fn direct_control(option:&AgentOptionView,index:usize,status:&SessionStatus,enab
     let icon=option_icon(option.category.as_deref());let option=option.clone();
     let text=preview_visible(&current,16);
     let button=flat_dropdown(SharedString::from(format!("live-acp-option-{}-{index}",status.local_id)),icon,&text,tip,enabled,compact,cx);
-    button.dropdown_menu_with_anchor(gpui::Corner::BottomLeft,move|menu,_,_|choice_items(menu,&option,&id,revision,&weak))
+    button.dropdown_menu_with_anchor(gpui::Corner::BottomLeft,move|menu,window,cx|{
+        let menu=choice_items(menu,&option,&id,revision,&weak);
+        append_config_submenus(menu,&additional,&id,revision,&weak,window,cx)
+    })
 }
-fn readonly_current(icon:&'static str,label:&'static str,value:&str,compact:bool)->gpui::Stateful<Div>{
+fn readonly_current(id:&'static str,icon:&'static str,label:&'static str,value:&str,compact:bool)->gpui::Stateful<Div>{
     let tip:SharedString=format!("{} · {}",i18n::text(label),approval_visible(value)).into();
-    div().id(SharedString::from(format!("live-acp-readonly-{icon}"))).min_w_0().flex().items_center().gap_1()
+    div().id(id).min_w_0().flex().items_center().gap_1()
         .h(px(COMPOSER_CONTROL_SIZE)).min_w(px(COMPOSER_CONTROL_SIZE)).px_2().justify_center().rounded(px(6.))
-        .border_1().border_color(rgb(COMPOSER_CONTROL_BORDER)).bg(rgb(COMPOSER_CONTROL_BG))
+
         .text_xs().text_color(rgb(ds::MUTED))
         .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
         .children(compact.then(||ds::icon(icon,ds::MUTED,15.)))
@@ -105,28 +117,29 @@ fn readonly_current(icon:&'static str,label:&'static str,value:&str,compact:bool
 /// sidebar and shell dimensions are subtracted before the composer width cap.
 pub(super) fn composer_is_compact(viewport:f32,embedded:bool,floating:bool,sidebar_collapsed:bool)->bool{
     let sidebar=if sidebar_collapsed{0.}else if floating{142.}else{228.};
-    (viewport-if embedded{64.}else{0.}-sidebar-48.).min(780.)<560.
+    (viewport-if embedded{64.}else{0.}-sidebar-48.).min(800.)<600.
 }
 pub(super) fn composer_action(id:impl Into<gpui::ElementId>,icon:&'static str,label:i18n::ActionText,enabled:bool,compact:bool)->gpui::Stateful<Div>{
     let tip=label.full;
     let control=div().id(id).h(px(COMPOSER_CONTROL_SIZE)).min_w(px(COMPOSER_CONTROL_SIZE)).flex_shrink_0().px_2().flex().items_center().justify_center().rounded(px(6.))
-        .border_1().border_color(rgb(COMPOSER_CONTROL_BORDER)).bg(rgb(if enabled{COMPOSER_CONTROL_BG}else{0xF5F6F7}))
+
         .text_xs().text_color(rgb(if enabled{ds::INK}else{ds::MUTED}))
         .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
         .children(compact.then(||ds::icon(icon,if enabled{ds::INK}else{ds::MUTED},17.)))
         .children((!compact).then_some(label.label));
-    if enabled{control.cursor_pointer().tab_index(0).hover(|s|s.bg(rgb(COMPOSER_CONTROL_HOVER))).active(|s|s.bg(rgb(COMPOSER_CONTROL_ACTIVE))).focus(|s|s.border_color(rgb(ds::ACCENT)))}else{control}
+    if enabled{control.cursor_pointer().tab_index(0).hover(|s|s.bg(rgb(COMPOSER_CONTROL_HOVER))).active(|s|s.bg(rgb(COMPOSER_CONTROL_ACTIVE))).focus(|s|s.bg(rgb(COMPOSER_CONTROL_HOVER)))}else{control}
+}
+pub(super) fn composer_profile(name:&str,compact:bool)->gpui::Stateful<Div>{
+    readonly_current("live-acp-profile","plug","agent.config",name,compact)
 }
 fn context_ratio(used:Option<u64>,size:Option<u64>)->Option<f32>{
     match (used,size){(Some(used),Some(size)) if size>0=>Some((used as f64/size as f64).clamp(0.,1.) as f32),_=>None}
 }
 fn display_number(value:Option<u64>)->String{
-    value.map(|v|v.to_string()).unwrap_or_else(||i18n::text("agent.live.unreported").into())
+    value.map(compact_number).unwrap_or_else(||i18n::text("agent.live.unreported").into())
 }
 fn compact_number(value:u64)->String{
-    if value>=1_000_000{format!("{:.1}M",value as f64/1_000_000.)}
-    else if value>=1000{format!("{:.1}k",value as f64/1000.)}
-    else{value.to_string()}
+    litshop_plugins::agent_telemetry::format_token_count(value)
 }
 /// A compact quota badge uses only one actual meter in provider order.
 /// It never subtracts percentages, divides used by limit, or invents units.
@@ -142,9 +155,9 @@ impl QuotaBadge{
     fn value(&self,compact:bool)->String{
         let unit_label=|unit:&str|if compact{preview(unit,8)}else{approval_visible(unit)};
         match &self.metric{
-            ReportedQuotaMetric::UsedPercent(p)=>format!("{} {p}%",i18n::compact("agent.live.used")),
-            ReportedQuotaMetric::Remaining{amount,unit}=>format!("{} {amount} {}",i18n::compact("agent.live.remaining"),unit_label(unit)),
-            ReportedQuotaMetric::Used{amount,unit}=>format!("{} {amount} {}",i18n::compact("agent.live.used"),unit_label(unit)),
+            ReportedQuotaMetric::UsedPercent(p)=>format!("{p:.0}%"),
+            ReportedQuotaMetric::Remaining{amount,unit}=>format!("{amount:.2} {}",unit_label(unit)),
+            ReportedQuotaMetric::Used{amount,unit}=>format!("{amount:.2} {}",unit_label(unit)),
         }
     }
     fn label(&self)->String{format!("{} · {} · {}",approval_visible(&self.pool),approval_visible(&self.meter),self.value(false))}
@@ -168,7 +181,7 @@ fn primary_quota_badge(quota:Option<&litshop_plugins::agent_telemetry::AccountQu
 #[derive(Clone,Default)]
 struct UsageDisplay{
     context_used:Option<u64>,context_size:Option<u64>,
-    turn_total:Option<u64>,model_total:Option<u64>,
+    turn_total:Option<u64>,model_total:Option<u64>,legacy_reported:bool,
     cost:Option<String>,details:Vec<String>,
     breakdown:Vec<(&'static str,Option<u64>)>,
 }
@@ -177,27 +190,21 @@ impl UsageDisplay{
         let missing=i18n::text("agent.live.unreported");
         [
             format!("{}: {} / {}",i18n::text("agent.live.context"),display_number(self.context_used),display_number(self.context_size)),
-            format!("{}: {}",i18n::text("agent.live.turn"),display_number(self.turn_total)),
+            format!("{}: {}",i18n::text(if self.legacy_reported{"agent.metrics.reported-response"}else{"agent.live.turn"}),display_number(self.turn_total)),
             format!("{}: {}",i18n::text("agent.live.model-call"),display_number(self.model_total)),
             format!("{}: {}",i18n::text("agent.live.cost"),self.cost.as_deref().unwrap_or(missing)),
         ].join("\n")
     }
-    fn render(&self,_compact:bool,session:String,cx:&mut Context<AgentWindow>)->gpui::Stateful<Div>{
+    fn render(&self,_compact:bool,session:String,cx:&mut Context<AgentWindow>)->impl IntoElement{
         let ratio=context_ratio(self.context_used,self.context_size);
-        let tip:SharedString=self.tooltip().into();
         let detail=self.clone();
-        div().id("live-acp-usage").size(px(COMPOSER_CONTROL_SIZE)).flex_shrink_0().flex().items_center().justify_center()
-            .cursor_pointer().tab_index(0).rounded_full().border_1().border_color(rgb(COMPOSER_CONTROL_BORDER)).bg(rgb(COMPOSER_CONTROL_BG))
-            .hover(|s|s.bg(rgb(COMPOSER_CONTROL_HOVER))).active(|s|s.bg(rgb(COMPOSER_CONTROL_ACTIVE))).focus(|s|s.border_color(rgb(ds::ACCENT)))
-            .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
-            .child(context_ring(ratio,22.))
-            .on_click(cx.listener(move|this,_,window,cx|{
-                if this.active!=session{return;}
-                let detail=detail.clone();
-                let result=crate::owned_dialog::open(window,cx,crate::owned_dialog::DialogSpec::new(i18n::text("agent.live.context"),500.,490.).min_size(420.,380.),
-                    move|_,_,_|ContextDetails{display:detail}).map(|_|());
-                this.report_live_action(&session,result,cx);
-            }))
+        let trigger=Button::new("live-acp-usage").small().custom(flat_variant(cx)).rounded(px(COMPOSER_CONTROL_SIZE/2.))
+            .size(px(COMPOSER_CONTROL_SIZE)).px_0().tooltip(i18n::text("agent.live.context")).child(context_ring(ratio,22.));
+        // Read-only, same-window anchored popup. Component supplies Escape,
+        // click-outside and focus restoration; no Back or close button.
+        gpui_component::popover::Popover::new(SharedString::from(format!("live-acp-context-{session}")))
+            .anchor(gpui::Corner::BottomRight).trigger(trigger).appearance(true).overlay_closable(true)
+            .content(move|_,_,_|context_detail(&detail))
     }
 
 }
@@ -223,35 +230,22 @@ fn context_ring(ratio:Option<f32>,size:f32)->impl IntoElement{
         if let Some(r)=ratio{draw(window,r,if r>=0.9{0xB45309}else{ds::ACCENT});}
     }).size(px(size)).flex_shrink_0()
 }
-struct ContextDetails{display:UsageDisplay}
-impl Render for ContextDetails{
-    fn render(&mut self,_:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
-        let d=&self.display;
-        let ratio=context_ratio(d.context_used,d.context_size);
-        div().size_full().min_h_0().flex().flex_col().p_3().gap_2().bg(rgb(ds::SURFACE))
-            .child(div().flex().items_center().gap_3().child(context_ring(ratio,44.))
-                .child(div().flex().flex_col().gap_1()
-                    .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(i18n::text("agent.live.context")))
-                    .child(div().text_lg().child(format!("{} / {}",display_number(d.context_used),display_number(d.context_size))))))
-            .child(div().id("live-acp-context-detail").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_1()
-                .children(d.breakdown.iter().map(|(key,value)|div().flex().items_center().gap_2().px_2().py_2().border_b_1().border_color(rgb(ds::LINE))
+fn context_detail(d:&UsageDisplay)->Div{
+    let ratio=context_ratio(d.context_used,d.context_size);
+    div().w(px(350.)).max_h(px(380.)).flex().flex_col().gap_2()
+        .child(div().flex().items_center().gap_3().child(context_ring(ratio,44.))
+            .child(div().flex().flex_col().gap_1()
+                .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(i18n::text("agent.live.context")))
+                .child(div().text_lg().child(format!("{} / {}",display_number(d.context_used),display_number(d.context_size))))))
+        .child(div().id("live-acp-context-detail").max_h(px(310.)).overflow_y_scroll().flex().flex_col().gap_1()
+            .children(d.breakdown.iter().enumerate().map(|(index,(key,value))| {
+                let exact=value.map(|v|v.to_string()).unwrap_or_else(||i18n::text("agent.live.unreported").into());
+                div().id(("agent-context-category",index)).flex().items_center().gap_2().px_2().py_2().border_b_1().border_color(rgb(ds::LINE))
+                    .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(exact.clone()).build(window,cx))
                     .child(div().flex_1().text_sm().child(i18n::text(key)))
-                    .child(div().text_sm().text_color(rgb(if value.is_some(){ds::INK}else{ds::MUTED})).child(display_number(*value)))))
-                .children(d.details.iter().skip(1).cloned().map(|row|div().text_xs().px_2().py_1().border_b_1().border_color(rgb(ds::LINE)).child(row))))
-            .child(div().flex().justify_end().child(ds::action("live-acp-context-close","close",i18n::action("agent.back"),true)
-                .on_click(cx.listener(|_,_,window,_|window.remove_window()))))
-    }
-}
-struct UsageDetails{title:&'static str,rows:Vec<String>}
-impl Render for UsageDetails{
-    fn render(&mut self,_:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
-        div().size_full().min_h_0().flex().flex_col().p_3().gap_2().bg(rgb(ds::SURFACE))
-            .child(div().flex().items_center().gap_2().child(ds::icon("info",ds::ACCENT,20.)).child(heading(i18n::text(self.title))))
-            .child(div().id("live-acp-usage-detail").flex_1().min_h_0().overflow_y_scroll().flex().flex_col()
-                .children(self.rows.iter().cloned().map(|row|div().text_sm().px_2().py_2().border_b_1().border_color(rgb(ds::LINE)).child(row))))
-            .child(div().flex().justify_end().child(ds::action("live-acp-usage-close","close",i18n::action("agent.back"),true)
-                .on_click(cx.listener(|_,_,window,_|window.remove_window()))))
-    }
+                    .child(div().text_sm().text_color(rgb(if value.is_some(){ds::INK}else{ds::MUTED})).child(display_number(*value)))
+            }))
+            .children(d.details.iter().skip(1).cloned().map(|row|div().text_xs().px_2().py_1().border_b_1().border_color(rgb(ds::LINE)).child(row))))
 }
 fn token_line(title:&str,counts:Option<&litshop_plugins::agent_telemetry::TokenUsage>)->String{
     let Some(counts)=counts else{return format!("{title}: {}",i18n::text("agent.live.unreported"));};
@@ -275,8 +269,8 @@ fn quota_lines(quota:Option<&litshop_plugins::agent_telemetry::AccountQuota>)->V
                 litshop_plugins::agent_telemetry::QuotaPoolState::Unavailable=>"agent.live.unavailable",
             })).unwrap_or(missing)));
         for m in &pool.meters{
-            let number=|v:Option<f64>|v.map(|x|x.to_string()).unwrap_or_else(||missing.into());
-            let percent=m.used_percent.map(|x|format!("{x}%")).unwrap_or_else(||missing.into());
+            let number=|v:Option<f64>|v.map(|x|format!("{x:.2}")).unwrap_or_else(||missing.into());
+            let percent=m.used_percent.map(|x|format!("{x:.0}%")).unwrap_or_else(||missing.into());
             let status=m.status.map(|s|i18n::compact(match s{
                 litshop_plugins::agent_telemetry::QuotaMeterStatus::Ok=>"agent.live.available",
                 litshop_plugins::agent_telemetry::QuotaMeterStatus::Warning=>"agent.live.warning",
@@ -312,17 +306,37 @@ fn usage_display(usage:&litshop_plugins::acp_sessions::SessionUsageSnapshot)->Us
     let mut display=UsageDisplay{
         context_used:context.map(|c|c.used),context_size:context.map(|c|c.size),
         turn_total:turn.map(|t|t.counts.total_tokens),model_total:model.map(|m|m.counts.total_tokens),
+        legacy_reported:turn.is_some_and(|t|t.source==litshop_plugins::agent_telemetry::TurnUsageSource::LegacyAcp),
         cost,details:vec![],
         breakdown:context_breakdown_rows(context),
     };
     display.details.push(format!("{}: {} / {}",i18n::text("agent.live.context"),display_number(display.context_used),display_number(display.context_size)));
-    display.details.push(token_line(i18n::text("agent.live.turn"),turn.map(|t|&t.counts)));
+    display.details.push(token_line(i18n::text(if display.legacy_reported{"agent.metrics.reported-response"}else{"agent.live.turn"}),turn.map(|t|&t.counts)));
     let model_title=model.and_then(|m|m.model.as_ref()).map(|name|format!("{} · {}",i18n::text("agent.live.model-call"),approval_visible(name))).unwrap_or_else(||i18n::text("agent.live.model-call").into());
     display.details.push(token_line(&model_title,model.map(|m|&m.counts)));
     let cumulative=context.and_then(|c|match &c.cumulative{CumulativeUsage::Reported(counts)=>Some(counts),_=>None});
     display.details.push(token_line(i18n::text("agent.live.cumulative"),cumulative));
     display.details.push(format!("{}: {}",i18n::text("agent.live.cost"),display.cost.as_deref().unwrap_or_else(||i18n::text("agent.live.unreported"))));
     display
+}
+fn append_turn_statistics(display:&mut UsageDisplay,stats:&litshop_plugins::turn_telemetry::TurnStatistics){
+    let tokens=&stats.tokens;
+    let token_rows=[
+        ("agent.metrics.read",tokens.read),("agent.metrics.write",tokens.write),
+        ("agent.metrics.read-cache",tokens.read_cache),("agent.metrics.write-cache",tokens.write_cache),
+        ("agent.metrics.input-total",tokens.input_total),
+    ];
+    display.details.extend(token_rows.iter().map(|(key,value)|format!("{}: {}",i18n::text(key),display_number(*value))));
+    let decimal=|v:Option<f64>|v.map(|v|format!("{v:.2}")).unwrap_or_else(||i18n::text("agent.live.unreported").into());
+    display.details.push(format!("{}: {}",i18n::text("agent.metrics.avg-tps"),decimal(stats.average_tps)));
+    display.details.push(format!("{}: {}",i18n::text("agent.metrics.max-tps"),decimal(stats.max_tps)));
+    display.details.push(format!("{}: {}",i18n::text("agent.metrics.rpm"),decimal(stats.rpm)));
+    display.details.push(format!("{}: {}",i18n::text("agent.metrics.cache-hit"),stats.cache_hit_percent.map(|v|format!("{v:.2}%")).unwrap_or_else(||i18n::text("agent.live.unreported").into())));
+    display.details.push(format!("{}: {}",i18n::text("agent.metrics.rounds"),display_number(stats.tools.rounds)));
+    display.details.push(format!("{}: {}",i18n::text("agent.metrics.model-calls"),stats.observed_model_calls));
+    for (key,counts) in [("agent.metrics.provider-tools",&stats.tools.provider),("agent.metrics.native-tools",&stats.tools.native)]{
+        display.details.push(format!("{}: {} / {} / {} / {} / {}",i18n::text(key),counts.started,counts.completed,counts.failed,counts.denied,counts.unresolved));
+    }
 }
 impl AgentWindow{
     pub(super) fn report_live_action(&mut self,id:&str,result:Result<()>,cx:&mut Context<Self>){
@@ -332,8 +346,10 @@ impl AgentWindow{
         cx.notify();
     }
     pub(super) fn render_live_session_usage(&self,status:&SessionStatus,compact:bool,cx:&mut Context<Self>)->Div{
+        let mut display=usage_display(&status.usage);
+        if let Some(stats)=status.turn_statistics.as_deref(){append_turn_statistics(&mut display,stats);}
         div().flex().items_center().gap_1().flex_shrink_0()
-            .child(usage_display(&status.usage).render(compact,status.local_id.clone(),cx))
+            .child(display.render(compact,status.local_id.clone(),cx))
     }
     pub(super) fn render_live_quota_badge(&self,status:&SessionStatus,compact:bool,cx:&mut Context<Self>)->Option<Div>{
         let quota=(!status.quota_pending).then(||status.usage.account_quota.as_ref()).flatten();
@@ -341,61 +357,86 @@ impl AgentWindow{
         let label=if status.quota_pending{Some(i18n::compact("agent.live.updating").to_owned())}else{primary.as_ref().map(|b|b.value(true))};
         if label.is_none()&&!status.supports_account_quota{return None;}
         let detail_label=primary.as_ref().map(QuotaBadge::label).or_else(||label.clone()).unwrap_or_else(||i18n::text("agent.live.quota").into());
-        let tip:SharedString=format!("{} · {}",i18n::text("agent.live.quota"),detail_label).into();
+        let tip=format!("{} · {}",i18n::text("agent.live.quota"),detail_label);
+        let supported=status.supports_account_quota;
+        let enabled=supported&&status.phase==SessionPhase::Ready&&status.active_turn.is_none()&&!status.config_pending&&!status.quota_pending;
+        let session=status.local_id.clone();
+        let weak=cx.weak_entity();
+        let details=if status.quota_pending{vec![i18n::text("agent.live.updating").into()]}else{quota_lines(quota)};
+        // No resting "Quota" label or updating word: an actual percentage
+        // is the only text badge; supported-but-unreported or amount-only
+        // quotas use the icon, with exact details on click.
+        let percent=primary.as_ref().and_then(|b|match &b.metric{
+            ReportedQuotaMetric::UsedPercent(p)=>Some(format!("{p:.0}%")),
+            _=>None,
+        });
+        let trigger=flat_dropdown("live-acp-quota","clock",percent.as_deref().unwrap_or(""),tip,true,percent.is_none(),cx);
+        Some(div().flex().items_center().flex_shrink_0()
+            .child(gpui_component::popover::Popover::new(SharedString::from(format!("live-acp-quota-{session}")))
+                .anchor(gpui::Corner::BottomRight).trigger(trigger).appearance(true).overlay_closable(true)
+                .content(move|_,_,_|{
+                    let weak=weak.clone();let id=session.clone();
+                    div().w(px(340.)).max_h(px(350.)).flex().flex_col().gap_2()
+                        .child(div().flex().items_center().justify_between()
+                            .child(heading(i18n::text("agent.live.quota")))
+                            .children(supported.then(||composer_action("live-acp-quota-refresh","refresh",i18n::action("agent.live.refresh-quota"),enabled,false)
+                                .when(enabled,|el|el.on_click(move|_,_,cx|{
+                                    let _=weak.update(cx,|agent,cx|{
+                                        if agent.active!=id{return;}
+                                        let result=agent.manager.refresh_account_quota(&id);
+                                        agent.report_live_action(&id,result,cx);
+                                    });
+                                })))))
+                        .child(div().id("live-acp-usage-detail").max_h(px(285.)).overflow_y_scroll().flex().flex_col()
+                            .children(details.iter().cloned().map(|row|div().text_sm().px_2().py_2().border_b_1().border_color(rgb(ds::LINE)).child(row))))
+                })))
+    }
+    /// Retain every allowed live context/speed/model-config choice even for
+    /// a provider without model/effort selectors, using the existing top
+    /// settings gear instead of inserting a generic bottom Options button.
+    pub(super) fn render_conversation_settings(&self,status:Option<&SessionStatus>,cx:&mut Context<Self>)->gpui::AnyElement{
+        let fallback=status.and_then(|s|{
+            let options=&s.negotiated.as_ref()?.options;
+            if options.iter().any(composer_primary){return None;}
+            let other=options.iter().filter(|o|o.research_control_allowed()).cloned().collect::<Vec<_>>();
+            (!other.is_empty()).then_some((s,other))
+        });
+        let Some((status,other))=fallback else{
+            return ds::chat_action("agent-config-open","settings",i18n::action("agent.config"),true).on_click(cx.listener(|this,_,window,cx|{
+                let result=this.open_settings(window,cx);this.report(result,cx);
+            })).into_any_element();
+        };
+        let weak=cx.weak_entity();let session=status.local_id.clone();let revision=status.config_revision;
         let enabled=status.phase==SessionPhase::Ready&&status.active_turn.is_none()&&!status.config_pending&&!status.quota_pending;
-        let session=status.local_id.clone();let refresh_id=session.clone();
-        let details=quota_lines(quota);
-        Some(div().flex().items_center().gap_1().flex_shrink_0()
-            .children(label.map(|label|div().id("live-acp-quota").h(px(COMPOSER_CONTROL_SIZE)).min_w(px(COMPOSER_CONTROL_SIZE)).flex().items_center().justify_center().gap_1().px_2().rounded(px(6.)).cursor_pointer().tab_index(0)
-                .border_1().border_color(rgb(COMPOSER_CONTROL_BORDER)).bg(rgb(COMPOSER_CONTROL_BG))
-                .text_xs().text_color(rgb(ds::INK)).hover(|s|s.bg(rgb(COMPOSER_CONTROL_HOVER))).active(|s|s.bg(rgb(COMPOSER_CONTROL_ACTIVE))).focus(|s|s.border_color(rgb(ds::ACCENT)))
-                .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
-                .children(compact.then(||ds::icon("clock",ds::MUTED,16.)))
-                .children((!compact).then(||format!("{} {}",i18n::compact("agent.live.quota"),label)))
-                .on_click(cx.listener(move|this,_,window,cx|{
-                    if this.active!=session{return;}
-                    let details=details.clone();
-                    let result=crate::owned_dialog::open(window,cx,crate::owned_dialog::DialogSpec::new(i18n::text("agent.live.quota"),520.,380.).min_size(420.,300.),
-                        move|_,_,_|UsageDetails{title:"agent.live.quota",rows:details}).map(|_|());
-                    this.report_live_action(&session,result,cx);
-                }))))
-            .children(status.supports_account_quota.then(||composer_action("live-acp-quota-refresh","refresh",i18n::action("agent.live.refresh-quota"),enabled,compact)
-                .when(enabled,|el|el.on_click(cx.listener(move|this,_,_,cx|{
-                    if this.active==refresh_id{let result=this.manager.refresh_account_quota(&refresh_id);this.report_live_action(&refresh_id,result,cx);}
-                }))))))
+        flat_dropdown("agent-config-open","settings","",i18n::text("agent.config"),true,true,cx)
+            .dropdown_menu(move|menu,window,cx|{
+                let w=weak.clone();
+                let menu=menu.item(PopupMenuItem::new(i18n::text("agent.config")).on_click(move|_,window,cx|{
+                    let _=w.update(cx,|agent,cx|{let result=agent.open_settings(window,cx);agent.report(result,cx);});
+                }));
+                if enabled{append_config_submenus(menu,&other,&session,revision,&weak,window,cx)}else{menu}
+            }).into_any_element()
     }
     pub(super) fn render_live_session_controls(&self,status:&SessionStatus,compact:bool,cx:&mut Context<Self>)->Div{
         let Some(negotiated)=status.negotiated.as_ref()else{return div()};
         let enabled=status.phase==SessionPhase::Ready&&status.active_turn.is_none()&&!status.config_pending&&!status.quota_pending;
         let mut indexed=negotiated.options.iter().enumerate().filter(|(_,o)|o.research_control_allowed()).collect::<Vec<_>>();
         indexed.sort_by_key(|(_,o)|option_priority(o.category.as_deref()));
-        // Two narrow primary controls, with every additional option still
-        // accessible via a single grouped menu. Wider composer has room for
-        // context and speed when explicitly provided by the peer.
-        let max_direct=2;
+        // Two actual primary controls; attach additional allowed settings to
+        // the first selector's menu. Never create a generic third button.
         let mut primary=Vec::new();let mut other=Vec::new();
         let mut categories=BTreeSet::new();
         for (i,option) in indexed{
             let priority=option_priority(option.category.as_deref());
-            if priority<2&&primary.len()<max_direct&&categories.insert(priority){primary.push((i,option));}
+            if composer_primary(option)&&categories.insert(priority){primary.push((i,option));}
             else{other.push(option.clone());}
         }
-        let has_model=negotiated.options.iter().any(|o|o.category.as_deref()==Some("model"));
-        let weak=cx.weak_entity();let id=status.local_id.clone();let revision=status.config_revision;
+        let has_model=primary.iter().any(|(_,o)|o.category.as_deref()==Some("model"));
+        let weak=cx.weak_entity();
         div().flex().min_w_0().items_center().gap_1()
-            .children((!has_model).then(||negotiated.current_model.as_ref().map(|v|readonly_current("agent","agent.settings.model",v,compact))).flatten())
-            .children(primary.into_iter().map(|(i,o)|direct_control(o,i,status,enabled,compact,weak.clone(),cx)))
-            .children((!other.is_empty()).then(||{
-                let button=flat_dropdown(SharedString::from(format!("live-acp-more-{}",status.local_id)),"settings",i18n::compact("agent.settings.config-options"),i18n::text("agent.settings.config-options"),enabled,compact,cx);
-                button.dropdown_menu_with_anchor(gpui::Corner::BottomLeft,move|mut menu,window,cx|{
-                    for option in other.iter().cloned(){
-                        let title=format!("{} · {}",preview(&option.label,28),preview_visible(&exact_current(&option),20));
-                        let id=id.clone();let weak=weak.clone();
-                        menu=menu.submenu(title,window,cx,move|menu,_,_|choice_items(menu,&option,&id,revision,&weak));
-                    }
-                    menu
-                })
-            }))
+            .children((!has_model).then(||negotiated.current_model.as_ref().map(|v|readonly_current("live-acp-readonly-model","agent","agent.settings.model",v,compact))).flatten())
+            .children(primary.into_iter().enumerate().map(|(pos,(i,o))|direct_control(o,i,status,enabled,compact,weak.clone(),if pos==0{other.clone()}else{vec![]},cx)))
+
     }
 }
 #[cfg(test)]
@@ -409,7 +450,7 @@ mod tests{
         assert_eq!(context_ratio(Some(1),Some(0)),None);
         assert_eq!(context_ratio(Some(1),None),None);
         assert_eq!(context_ratio(None,Some(100)),None);
-        assert_eq!(compact_number(1000),"1.0k");
+        assert_eq!(compact_number(1000),"1.00k");
         let empty=UsageDisplay::default();
         assert!(empty.tooltip().contains(i18n::text("agent.live.unreported")));
         assert!(!empty.tooltip().contains(i18n::text("agent.live.quota")));
@@ -424,12 +465,15 @@ mod tests{
         let rendered=usage_display(&usage);
         assert_eq!((rendered.context_used,rendered.context_size,rendered.model_total,rendered.turn_total),(Some(12),Some(80),Some(21),Some(42)));
         assert_eq!(rendered.cost.as_deref(),Some("0.25 USD"));
+        assert!(rendered.legacy_reported);
+        assert!(rendered.details.iter().any(|s|s.starts_with(i18n::text("agent.metrics.reported-response"))));
         assert_eq!(rendered.breakdown.iter().map(|(_,v)|*v).collect::<Vec<_>>(),vec![None,None,None,None,Some(12)]);
         let mut breakdown=usage.clone();
         breakdown.context.as_mut().unwrap().breakdown=Some(litshop_plugins::agent_telemetry::ContextBreakdown{tools:Some(0),conversation:Some(5),system_prompt:Some(2),mcp:None,unclassified:5});
         assert_eq!(usage_display(&breakdown).breakdown.iter().map(|(_,v)|*v).collect::<Vec<_>>(),vec![Some(0),Some(5),Some(2),None,Some(5)]);
         assert!(!rendered.details.iter().any(|s|s.starts_with(i18n::text("agent.live.quota"))));
-        assert!(rendered.details.iter().any(|s|s.contains("200")));
+        assert!(rendered.details.iter().any(|s|s.contains("0.20k")));
+        assert_eq!(compact_number(600),"0.60k");
     }
     #[test]
     fn quota_badge_uses_actual_first_metric_without_inference(){

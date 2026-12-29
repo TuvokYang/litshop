@@ -3,14 +3,61 @@
 //! separately for each ready attempt; independent tasks can run concurrently.
 use super::*;
 use crate::owned_dialog::{self, DialogOwner, DialogSpec};
+use gpui_component::Disableable;
 use litshop_research::{
     study_project::{ReferenceStatus, StudyAgentBinding, StudyProject, StudySnapshot as ProjectSnapshot},
-    study_scheduler::{StudyEvent, StudySnapshot, StudyStore, StudyTask, TaskSpec, TaskStatus},
+    study_scheduler::{StudyEvent, StudySnapshot, StudyStore, StudyTask, TaskSpec, TaskStatus, StudyTodo, StudyTodoEdit, TodoStatus},
 };
 #[path = "study_runner.rs"]
 mod study_runner;
 use study_runner::{StudyAttemptReview, StudyRunner};
 
+#[derive(Clone)]
+pub(super) enum ChecklistOperation { Add, Rename(StudyTodo), Status(StudyTodo,TodoStatus) }
+struct ChecklistDialog {
+    owner:DialogOwner<AgentWindow>, root:PathBuf, project:ProjectSnapshot, schedule:u64,
+    task:StudyTask, operation:ChecklistOperation,
+    text:Entity<InputState>, reason:Entity<InputState>, error:Option<String>,
+}
+impl Render for ChecklistDialog{
+    fn render(&mut self,_:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
+        let title=match &self.operation{
+            ChecklistOperation::Add=>i18n::text("study.todo.add"),
+            ChecklistOperation::Rename(_)=>i18n::text("study.todo.rename"),
+            ChecklistOperation::Status(_,state)=>i18n::text(todo_status_action(*state)),
+        };
+        let needs_title=matches!(self.operation,ChecklistOperation::Add|ChecklistOperation::Rename(_));
+        let needs_reason=!matches!(self.operation,ChecklistOperation::Add);
+        div().size_full().flex().flex_col().min_h_0().gap_3().p_4()
+            .child(heading(title))
+            .child(muted(approval_visible(&self.task.title)))
+            .children(match &self.operation { ChecklistOperation::Add=>None,ChecklistOperation::Rename(t)|ChecklistOperation::Status(t,_)=>Some(div().child(approval_visible(&t.title))) })
+            .children(needs_title.then(||Input::new(&self.text)))
+            .children(needs_reason.then(||Input::new(&self.reason)))
+            .children(self.error.as_ref().map(|e|div().text_sm().text_color(rgb(ds::DANGER)).child(approval_visible(e))))
+            .child(div().flex_1())
+            .child(div().flex().justify_end().gap_2()
+                .child(ds::action("todo-dialog-cancel","close",i18n::action("agent.cancel"),true).on_click(cx.listener(|_,_,w,_|w.remove_window())))
+                .child(ds::action("todo-dialog-apply","check",i18n::action("study.save"),true).on_click(cx.listener(|this,_,w,cx|{
+                    let text=this.text.read(cx).value().to_string();
+                    let reason=this.reason.read(cx).value().to_string();
+                    let edit=match &this.operation{
+                        ChecklistOperation::Add=>StudyTodoEdit::Add{title:text},
+                        ChecklistOperation::Rename(t)=>StudyTodoEdit::Rename{id:t.id.clone(),expected:t.revision,title:text,reason},
+                        ChecklistOperation::Status(t,status)=>StudyTodoEdit::Status{id:t.id.clone(),expected:t.revision,status:*status,reason},
+                    };
+                    let root=this.root.clone();let project=this.project.clone();let schedule=this.schedule;let task=this.task.clone();
+                    let result=this.owner.update_entity(cx,move|owner,cx|{
+                        let r=owner.scheduler_ui.apply_checklist(&root,&project,schedule,&task,edit);
+                        cx.notify();r
+                    }).and_then(|r|r);
+                    match result{Ok(())=>w.remove_window(),Err(e)=>{this.error=Some(format!("{e:#}"));cx.notify();}}
+                }))))
+    }
+}
+pub(super) fn todo_status_action(status:TodoStatus)->&'static str{
+    match status{TodoStatus::Pending=>"study.todo.reopen",TodoStatus::Running=>"study.todo.start",TodoStatus::Done=>"study.todo.done",TodoStatus::Invalidated=>"study.todo.invalidate"}
+}
 const PAGE: usize = 24;
 const HISTORY_PAGE: usize = 24;
 
@@ -26,7 +73,7 @@ fn scheduler_profile_choices(registry:&AgentRegistry,bindings:&[StudyAgentBindin
     if bindings.is_empty(){
         return registry.profiles.iter().filter(|p|eligible_task_profile(p,None))
             .map(|p|SchedulerProfileChoice{role:None,profile_id:p.id.clone(),revision:p.revision,
-                label:format!("{} · {}",p.name,p.id.chars().take(8).collect::<String>())}).collect();
+                label:p.name.clone()}).collect();
     }
     bindings.iter().filter_map(|binding|{
         let p=registry.profiles.iter().find(|p|eligible_task_profile(p,Some(binding)))?;
@@ -175,12 +222,19 @@ fn grant_options(form: &TaskGrantForm) -> Result<(ResearchMode, ResearchScopeCho
     ))
 }
 
+struct TaskComposer{revision:u64,input:Entity<InputState>,_subscription:gpui::Subscription}
+struct TaskArchive {
+    key:(String,String,Option<String>,TaskStatus),
+    rx:Option<mpsc::Receiver<Result<Vec<litshop_plugins::turn_transcript::TranscriptRecord>>>>,
+    records:Vec<litshop_plugins::turn_transcript::TranscriptRecord>,
+}
 struct PendingReview {
     task_id: String,
     revision: u64,
     profile: AgentProfile,
     role: Option<StudyAgentBinding>,
     profile_auth: bool,
+    lifecycle:bool,
     rx: mpsc::Receiver<Result<(AgentLaunchReview, Option<project_review::SessionReview>)>>,
 }
 
@@ -188,6 +242,7 @@ struct PendingReview {
 pub(super) struct SchedulerUi {
     root: Option<PathBuf>,
     project_name: String,
+    project_id:Option<String>,
     project_generation: u64,
     library: PathBuf,
     runner: Option<StudyRunner>,
@@ -207,11 +262,16 @@ pub(super) struct SchedulerUi {
     role_bindings: Vec<StudyAgentBinding>,
     role_id: Option<String>,
     profile_auth: bool,
+    lifecycle_control:bool,
     goal: Option<Entity<InputState>>,
     page: usize,
     history: Option<Vec<StudyEvent>>,
     history_after: u64,
     selected: Option<String>,
+    todo_collapsed: bool,
+    todo_clock:u64,
+    composers:BTreeMap<String,TaskComposer>,
+    archive:Option<TaskArchive>,
     error: Option<String>,
 }
 impl SchedulerUi {
@@ -226,6 +286,67 @@ impl SchedulerUi {
     }
     pub(super) fn is_open(&self) -> bool {
         self.root.is_some()
+    }
+    fn poll_archive(&mut self)->bool{
+        let Some(project)=self.project_id.clone()else{return false;};
+        let Some(task)=self.selected_task().cloned()else{return false;};
+        let run=self.runner.as_ref().and_then(|r|r.dashboard().ok()).and_then(|d|d.timelines.get(&task.id).and_then(|t|t.last_run.clone()));
+        let key=(project,task.id.clone(),run,task.status);
+        if self.archive.as_ref().is_none_or(|archive|archive.key!=key){
+            if let Some(old)=self.archive.as_mut().and_then(|a|a.rx.as_ref()){
+                match old.try_recv(){Ok(_)|Err(mpsc::TryRecvError::Disconnected)=>{},Err(mpsc::TryRecvError::Empty)=>return false}
+            }
+            let (tx,rx)=mpsc::channel();let request=key.clone();
+            let spawn=std::thread::Builder::new().name("study-task-transcript".into()).spawn(move||{
+                let result=(||{
+                    let store=litshop_plugins::turn_transcript::TurnTranscriptStore::default_device()?;
+                    let summaries=store.list_task(&request.0,&request.1,32)?;
+                    let mut rows=summaries.iter().rev().map(|s|store.read(&s.session_epoch,s.turn)).collect::<Result<Vec<_>>>()?;
+                    rows.retain(|r|r.start.scope.project_id.as_deref()==Some(request.0.as_str())&&r.start.scope.task_id.as_deref()==Some(request.1.as_str())&&r.start.scope.task_attempt_id.as_deref()==Some(r.start.local_id.as_str()));
+                    Ok(rows)
+                })();
+                let _=tx.send(result);
+            });
+            self.archive=Some(TaskArchive{key,rx:spawn.ok().map(|_|rx),records:Vec::new()});
+            return true;
+        }
+        let archive=self.archive.as_mut().unwrap();
+        let Some(rx)=archive.rx.as_ref()else{return false;};
+        match rx.try_recv(){
+            Ok(result)=>{archive.rx=None;archive.records=result.unwrap_or_default();true}
+            Err(mpsc::TryRecvError::Disconnected)=>{archive.rx=None;true}
+            Err(mpsc::TryRecvError::Empty)=>false,
+        }
+    }
+    pub(super) fn navigation_blocked(&self)->bool{
+        self.form.is_some()||self.mutation.is_some()||self.pending.is_some()||self.review.is_some()||self.grant_form.is_some()
+    }
+    pub(super) fn owns_project(&self,root:&std::path::Path)->bool{self.root.as_deref()==Some(root)}
+    pub(super) fn active_lifecycle_binding(&self,binding:&litshop_research::lifecycle_tools::LifecycleBinding)->bool{
+        self.runner.as_ref().is_some_and(|r|r.active_lifecycle_binding(binding))
+    }
+    pub(super) fn statistics_for(&self,root:&std::path::Path)->BTreeMap<String,litshop_plugins::turn_telemetry::TurnStatistics>{
+        if self.root.as_deref()!=Some(root){return BTreeMap::new();}
+        self.runner.as_ref().map(StudyRunner::task_statistics).unwrap_or_default()
+    }
+    pub(super) fn dashboard_for(&self,root:&std::path::Path)->Option<litshop_research::study_scheduler::StudyDashboard>{
+        if self.root.as_deref()!=Some(root){return None;}
+        self.runner.as_ref()?.dashboard().ok()
+    }
+    pub(super) fn tree_selection(&self,root:&std::path::Path)->Option<&str>{
+        (self.root.as_deref()==Some(root)).then(||self.selected.as_deref()).flatten()
+    }
+    pub(super) fn select_tree_task(&mut self,root:&std::path::Path,id:&str)->bool{
+        if self.root.as_deref()!=Some(root)||self.form.is_some()||self.mutation.is_some()||self.pending.is_some()||self.review.is_some()||self.grant_form.is_some(){return false;}
+        if self.snapshot.as_ref().is_some_and(|s|s.tasks.iter().any(|t|t.id==id)){
+            self.selected=Some(id.to_owned());self.history=None;true
+        }else{false}
+    }
+    fn apply_checklist(&mut self,root:&std::path::Path,expected_project:&ProjectSnapshot,schedule:u64,task:&StudyTask,edit:StudyTodoEdit)->Result<()>{
+        anyhow::ensure!(self.root.as_deref()==Some(root)&&self.project_generation==expected_project.generation,"Checklist review project changed");
+        let project=self.assert_project()?;
+        self.current_runner()?.apply_owner_todo(&project,expected_project,schedule,task,edit)?;
+        self.refresh()
     }
     fn active_count(&self) -> usize {
         self.runner.as_ref().map_or(0, StudyRunner::active_count)
@@ -284,6 +405,12 @@ impl SchedulerUi {
     pub(super) fn poll(&mut self) -> bool {
         let mut changed = false;
         if let Some(r) = &mut self.runner {
+            changed|=r.active_count()>0;
+            let second=std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH).map(|d|d.as_secs()).unwrap_or_default();
+            if second!=self.todo_clock{
+                self.todo_clock=second;
+                changed|=r.dashboard().is_ok_and(|d|d.todos.iter().any(|t|t.status==TodoStatus::Running));
+            }
             match r.poll() {
                 Ok(true) => {
                     let v = self.refresh();
@@ -331,9 +458,14 @@ impl SchedulerUi {
                     );
                     let registry_path=litshop_plugins::agent_profiles::default_registry_path()?;
                     if let Some(role)=p.role{
-                        review=review.with_agent_role(project,role,registry_path)?;
+                        review=review.with_agent_role(project.clone(),role,registry_path)?;
                     }else{
-                        review=review.with_saved_executor(project,registry_path)?;
+                        review=review.with_saved_executor(project.clone(),registry_path)?;
+                    }
+                    if p.lifecycle{
+                        let checklist=self.runner.as_ref().context("Study unavailable")?.dashboard()?.todos.into_iter()
+                            .filter(|t|t.task_id==p.task_id&&t.status!=TodoStatus::Invalidated).collect::<Vec<_>>();
+                        review=review.with_lifecycle(project,checklist)?;
                     }
                     if let Some(grant) = grant {
                         let binding = grant
@@ -394,6 +526,7 @@ impl SchedulerUi {
                 }
             }
         }
+        changed|=self.poll_archive();
         changed
     }
     pub(super) fn drain_finished_workspace_sessions(&mut self) -> Vec<String> {
@@ -581,9 +714,12 @@ impl AgentWindow {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
-        if self.project_navigation_blocked() || self.scheduler_ui.is_open() {
-            return;
+        if self.project_navigation_blocked()||self.scheduler_ui.navigation_blocked(){return;}
+        if self.scheduler_ui.owns_project(&root){self.expand_project_tree(&root);cx.notify();return;}
+        if self.scheduler_ui.is_open(){
+            if let Err(error)=self.scheduler_ui.close(){self.report(Err(error),cx);return;}
         }
+        self.expand_project_tree(&root);
         self.scheduler_ui = SchedulerUi {
             root: Some(root),
             project_name: name,
@@ -595,7 +731,9 @@ impl AgentWindow {
         };
         let result = (|| {
             let p = self.scheduler_ui.assert_project()?;
-            self.scheduler_ui.role_bindings=p.snapshot()?.agent_bindings.clone();
+            let snapshot=p.snapshot()?;
+            self.scheduler_ui.project_id=Some(snapshot.id.clone());
+            self.scheduler_ui.role_bindings=snapshot.agent_bindings.clone();
             let control = p.root().join("schedule");
             match std::fs::symlink_metadata(&control) {
                 Ok(_) => {
@@ -609,6 +747,49 @@ impl AgentWindow {
         })();
         self.scheduler_ui.report(result);
         cx.notify();
+    }
+    pub(super) fn ensure_task_composer(&mut self,window:&mut Window,cx:&mut Context<Self>){
+        let Some(task)=self.scheduler_ui.selected_task().cloned()else{return;};
+        if task.status!=TaskStatus::Pending{self.scheduler_ui.composers.remove(&task.id);return;}
+        if self.scheduler_ui.composers.get(&task.id).is_none_or(|c|c.revision!=task.revision){
+            let input=cx.new(|cx|InputState::new(window,cx).auto_grow(5,11).placeholder(i18n::text("agent.message")).default_value(task.prompt.clone()));
+            let subscription=cx.observe(&input,|_,_,cx|cx.notify());
+            self.scheduler_ui.composers.insert(task.id,TaskComposer{revision:task.revision,input,_subscription:subscription});
+        }
+    }
+    fn submit_task_composer(&mut self,tools:bool,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        let state=&mut self.scheduler_ui;
+        let task=state.selected_task().cloned().context("Select a task")?;
+        let draft=state.composers.get(&task.id).filter(|d|d.revision==task.revision).context("Task draft changed")?;
+        let prompt=draft.input.read(cx).value().to_string();
+        anyhow::ensure!(!prompt.trim().is_empty(),"Task prompt is empty");
+        if prompt!=task.prompt{
+            anyhow::ensure!(state.idle_edit(),"Cannot edit the plan while another attempt is active");
+            state.assert_project()?;
+            state.current_runner()?.store_mut()?.edit_task(&task.id,task.revision,TaskSpec{title:task.title,prompt,dependencies:task.dependencies,parent_id:task.parent_id})?;
+            state.refresh()?;
+        }
+        self.task_attempt_dialog(tools,window,cx)
+    }
+    pub(super) fn open_checklist_dialog(&mut self,task_id:&str,operation:ChecklistOperation,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        anyhow::ensure!(!self.project_navigation_blocked()&&self.scheduler_ui.form.is_none()&&self.scheduler_ui.mutation.is_none(),"Checklist review unavailable");
+        let project=self.scheduler_ui.assert_project()?;
+        let expected=project.snapshot()?;
+        let root=project.root().to_owned();
+        let dashboard=self.scheduler_ui.runner.as_ref().context("Schedule unavailable")?.dashboard()?;
+        let task=dashboard.schedule.tasks.iter().find(|t|t.id==task_id).cloned().context("Task changed")?;
+        anyhow::ensure!(task.status!=TaskStatus::Invalidated,"Invalidated task cannot change checklist");
+        if let ChecklistOperation::Rename(item)|ChecklistOperation::Status(item,_)=&operation{
+            anyhow::ensure!(dashboard.todos.contains(item)&&item.task_id==task.id&&item.status!=TodoStatus::Invalidated,"Checklist item changed");
+        }
+        let schedule=dashboard.schedule.revision;
+        let initial=match &operation{ChecklistOperation::Rename(item)=>item.title.clone(),_=>String::new()};
+        owned_dialog::open(window,cx,DialogSpec::new("TODO",480.,340.).min_size(400.,300.),move|owner,w,cx|ChecklistDialog{
+            owner,root,project:expected,schedule,task,operation,
+            text:cx.new(|cx|InputState::new(w,cx).placeholder(i18n::text("study.task.title")).default_value(initial)),
+            reason:cx.new(|cx|InputState::new(w,cx).placeholder(i18n::text("study.task.reason"))),error:None,
+        })?;
+        Ok(())
     }
     fn task_form(&mut self, edit: bool, window: &mut Window, cx: &mut Context<Self>) {
         let state = &mut self.scheduler_ui;
@@ -840,6 +1021,7 @@ impl AgentWindow {
             profile,
             role,
             profile_auth: state.profile_auth,
+            lifecycle:state.lifecycle_control,
             rx,
         });
         Ok(())
@@ -872,6 +1054,7 @@ impl AgentWindow {
                 .any(|p| p == review.launch().profile()),
             "Agent profile changed; review again"
         );
+        let lifecycle=review.lifecycle_definitions().is_some();
         if let Some(grant) = grant {
             let workspace = grant.owner_workspace()?.is_some();
             let todo = grant.has_todo();
@@ -883,9 +1066,10 @@ impl AgentWindow {
                 let reviewer = self.workspace_reviews.reviewer_for_session(&label);
                 let todo_reviewer = todo.then(|| self.workspace_reviews.external_reviewer_for_session(&label,"research.todo.action"));
                 let lease = grant.approve_with_todo_reviewer(self.research_control.as_ref(),Some(reviewer),None,None,None,todo_reviewer)?;
-                self.scheduler_ui
-                    .current_runner()?
-                    .approve_with_research(review, lease, true)
+                if lifecycle{
+                    let questions=&mut self.lifecycle_questions;
+                    self.scheduler_ui.current_runner()?.approve_with_lifecycle(review,Some(lease),true,|binding|questions.lease(binding))
+                }else{self.scheduler_ui.current_runner()?.approve_with_research(review,lease,true)}
             })();
             match result {
                 Ok(run) => {
@@ -902,8 +1086,11 @@ impl AgentWindow {
                     return Err(e);
                 }
             }
-        } else {
-            self.scheduler_ui.current_runner()?.approve(review, true)?;
+        } else if lifecycle {
+            let questions=&mut self.lifecycle_questions;
+            self.scheduler_ui.current_runner()?.approve_with_lifecycle(review,None,true,|binding|questions.lease(binding))?;
+        }else{
+            self.scheduler_ui.current_runner()?.approve(review,true)?;
         }
         self.scheduler_ui.refresh()
     }
@@ -917,31 +1104,9 @@ impl AgentWindow {
     }
     pub(super) fn render_scheduler_board(&self, cx: &mut Context<Self>) -> Div {
         let state = &self.scheduler_ui;
-        let can_close = state.active_count() == 0 && state.pending.is_none();
         let header = div()
-            .h(px(44.))
-            .flex_shrink_0()
-            .px_3()
-            .flex()
-            .items_center()
-            .gap_2()
-            .border_b_1()
-            .border_color(rgb(ds::LINE))
-            .child(
-                act(
-                    "task-board-back",
-                    "chevron-left",
-                    "study.task.back",
-                    can_close,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    let r = this.scheduler_ui.close();
-                    this.scheduler_ui.report(r);
-                    cx.notify();
-                })),
-            )
-            .child(heading(i18n::text("study.task.board")))
-            .child(muted(approval_visible(&state.project_name)))
+            .h(px(42.)).flex_shrink_0().px_3().flex().items_center().gap_2().border_b_1().border_color(rgb(ds::LINE))
+            .child(div().min_w_0().truncate().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(state.selected_task().map(|t|approval_visible(&t.title)).unwrap_or_else(||approval_visible(&state.project_name))))
             .child(div().flex_1())
             .children((state.active_count() > 0).then(|| {
                 muted(i18n::format_text(
@@ -1010,8 +1175,6 @@ impl AgentWindow {
     }
     fn render_task_list(&self, snap: &StudySnapshot, cx: &mut Context<Self>) -> Div {
         let state = &self.scheduler_ui;
-        let page = state.page;
-        let pages = snap.tasks.len().div_ceil(PAGE).max(1);
         let idle = state.idle_edit();
         let profiles=scheduler_profile_choices(&self.registry,&state.role_bindings);
         let chosen=profiles.iter().find(|p|p.role==state.role_id&&Some(&p.profile_id)==state.profile_id.as_ref())
@@ -1044,385 +1207,110 @@ impl AgentWindow {
                             this.scheduler_ui.role_id=choice.role.clone();
                             this.scheduler_ui.profile_id=Some(choice.profile_id.clone());
                             this.scheduler_ui.profile_auth=false;
+                            this.scheduler_ui.error=None;
                             cx.notify();
                         });
                     }));
                 }
                 m
             });
-        div()
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .px_3()
-                    .py_2()
-                    .flex()
-                    .items_center()
-                    .gap_2()
-                    .flex_wrap()
-                    .child(act("task-new", "add", "study.task.add", idle).on_click(
-                        cx.listener(|this, _, window, cx| this.task_form(false, window, cx)),
-                    ))
-                    .child(
-                        act("task-history", "history", "study.task.history", true).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                let r = this.scheduler_ui.load_history(0);
-                                this.scheduler_ui.report(r);
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                    .child(div().flex_1())
-                    .child(muted(i18n::text("study.task.cap")))
-                    .children([1usize, 2, 4].into_iter().map(|n| {
-                        ds::action(
-                            ("task-cap", n),
-                            "grid",
-                            i18n::selected(i18n::data(n.to_string()), cap == n),
-                            true,
-                        )
-                        .when(!idle, |d| d.opacity(0.4))
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if this.scheduler_ui.idle_edit() {
-                                let r = this
-                                    .scheduler_ui
-                                    .current_runner()
-                                    .and_then(|r| r.set_max_active(n));
-                                this.scheduler_ui.report(r);
-                                cx.notify();
-                            }
-                        }))
-                    }))
-                    .child(menu)
-                    .child(
-                        ds::action(
-                            "task-profile-auth",
-                            "shield",
-                            i18n::selected(i18n::action("study.task.auth"), state.profile_auth),
-                            true,
-                        )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            this.scheduler_ui.profile_auth = !this.scheduler_ui.profile_auth;
-                            cx.notify();
-                        })),
-                    ),
-            )
-            .child(
-                div()
-                    .px_3()
-                    .py_1()
-                    .min_w_0()
-                    .text_xs()
-                    .text_color(rgb(ds::MUTED))
-                    .child(format!(
-                        "{} · {} {}",
-                        approval_visible(&snap.title),
-                        i18n::text("study.task.revision"),
-                        snap.revision
-                    )),
-            )
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .flex()
-                    .child(
-                        div()
-                            .w(px(220.))
-                            .flex_shrink_0()
-                            .min_h_0()
-                            .flex()
-                            .flex_col()
-                            .border_r_1()
-                            .border_color(rgb(ds::LINE))
-                            .child(
-                                div()
-                                    .id("task-list")
-                                    .overflow_y_scroll()
-                                    .flex_1()
-                                    .min_h_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap_1()
-                                    .px_2()
-                                    .children(
-                                        snap.tasks
-                                            .iter()
-                                            .enumerate()
-                                            .skip(page * PAGE)
-                                            .take(PAGE)
-                                            .map(|(i, t)| {
-                                                let id = t.id.clone();
-                                                let active = state.selected.as_ref() == Some(&id);
-                                                div()
-                                                    .id(("task-row", i))
-                                                    .tab_index(0)
-                                                    .px_2()
-                                                    .py_2()
-                                                    .rounded_md()
-                                                    .cursor_pointer()
-                                                    .hover(|s| s.bg(rgb(0xEBECEE)))
-                                                    .when(active, |s| s.bg(rgb(0xE6E7E9)))
-                                                    .flex()
-                                                    .items_center()
-                                                    .gap_2()
-                                                    .child(ds::icon(
-                                                        status_icon(t.status),
-                                                        status_color(t.status),
-                                                        15.,
-                                                    ))
-                                                    .child(
-                                                        div()
-                                                            .min_w_0()
-                                                            .flex_1()
-                                                            .flex()
-                                                            .flex_col()
-                                                            .gap_1()
-                                                            .child(
-                                                                div().truncate().text_sm().child(
-                                                                    approval_visible(&t.title),
-                                                                ),
-                                                            )
-                                                            .child(
-                                                                div()
-                                                                    .text_xs()
-                                                                    .text_color(rgb(status_color(
-                                                                        t.status,
-                                                                    )))
-                                                                    .child(format!(
-                                                                        "{} · r{}",
-                                                                        i18n::compact(status_key(
-                                                                            t.status
-                                                                        )),
-                                                                        t.revision
-                                                                    )),
-                                                            ),
-                                                    )
-                                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                                        this.scheduler_ui.selected =
-                                                            Some(id.clone());
-                                                        cx.notify();
-                                                    }))
-                                            }),
-                                    ),
-                            )
-                            .children((pages > 1).then(|| {
-                                div()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .gap_2()
-                                    .child(
-                                        act(
-                                            "task-page-prev",
-                                            "chevron-left",
-                                            "study.previous",
-                                            page > 0,
-                                        )
-                                        .on_click(
-                                            cx.listener(|this, _, _, cx| {
-                                                this.scheduler_ui.page =
-                                                    this.scheduler_ui.page.saturating_sub(1);
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    )
-                                    .child(muted(format!("{}/{}", page + 1, pages)))
-                                    .child(
-                                        act(
-                                            "task-page-next",
-                                            "chevron-right",
-                                            "study.next",
-                                            page + 1 < pages,
-                                        )
-                                        .on_click(
-                                            cx.listener(move |this, _, _, cx| {
-                                                this.scheduler_ui.page =
-                                                    (this.scheduler_ui.page + 1).min(pages - 1);
-                                                cx.notify();
-                                            }),
-                                        ),
-                                    )
-                            })),
-                    )
-                    .child(
-                        state
-                            .selected_task()
-                            .map(|t| self.render_task_detail(t, snap, cx))
-                            .unwrap_or_else(|| {
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .child(muted(i18n::text("study.task.choose")))
-                            }),
-                    ),
-            )
+        let settings_weak=cx.weak_entity();
+        let lifecycle=state.lifecycle_control;let auth=state.profile_auth;
+        let settings=Button::new("task-board-menu").ghost().small().child(ds::icon("more",ds::MUTED,17.)).tooltip(i18n::text("agent.more"))
+            .dropdown_menu(move|menu,_,_|{
+                let w=settings_weak.clone();
+                let mut m=menu.item(PopupMenuItem::new(i18n::text("study.task.history")).on_click(move|_,_,cx|{let _=w.update(cx,|this,cx|{let r=this.scheduler_ui.load_history(0);this.scheduler_ui.report(r);cx.notify();});}));
+                for n in [1usize,2,4]{
+                    let w=settings_weak.clone();
+                    m=m.item(PopupMenuItem::new(format!("{}: {}{}",i18n::text("study.task.cap"),n,if cap==n{" ✓"}else{""})).disabled(!idle).on_click(move|_,_,cx|{let _=w.update(cx,|this,cx|{if this.scheduler_ui.idle_edit(){let r=this.scheduler_ui.current_runner().and_then(|r|r.set_max_active(n));this.scheduler_ui.report(r);cx.notify();}});}));
+                }
+                let w=settings_weak.clone();
+                m=m.item(PopupMenuItem::new(format!("{}{}",i18n::text("study.task.lifecycle"),if lifecycle{" ✓"}else{""})).disabled(!idle).on_click(move|_,_,cx|{let _=w.update(cx,|this,cx|{if this.scheduler_ui.idle_edit(){this.scheduler_ui.lifecycle_control=!this.scheduler_ui.lifecycle_control;cx.notify();}});}));
+                let w=settings_weak.clone();
+                m.item(PopupMenuItem::new(format!("{}{}",i18n::text("study.task.auth"),if auth{" ✓"}else{""})).disabled(!idle).on_click(move|_,_,cx|{let _=w.update(cx,|this,cx|{if this.scheduler_ui.idle_edit(){this.scheduler_ui.profile_auth=!this.scheduler_ui.profile_auth;cx.notify();}});}))
+            });
+        div().flex_1().min_h_0().min_w_0().flex().flex_col()
+            .child(div().px_3().py_1().flex().items_center().gap_2()
+                .child(ds::chat_action("task-new","add",i18n::action("study.task.add"),idle).on_click(cx.listener(|this,_,window,cx|this.task_form(false,window,cx))))
+                .child(div().flex_1()).child(menu).child(settings))
+            .children(state.runner.as_ref().and_then(|r|r.dashboard().ok()).map(|d|super::study_project_ui::dashboard::render_task_todo(
+                &d,state.selected.as_deref(),state.todo_collapsed,true,cx,|this,cx| {this.scheduler_ui.todo_collapsed=!this.scheduler_ui.todo_collapsed;cx.notify();}
+            )))
+            .child(state.selected_task().map(|t|self.render_task_detail(t,snap,cx))
+                .unwrap_or_else(||div().flex_1().min_w_0().flex().items_center().justify_center().child(muted(i18n::text("study.task.choose")))))
+
     }
-    fn render_task_detail(
-        &self,
-        t: &StudyTask,
-        snap: &StudySnapshot,
-        cx: &mut Context<Self>,
-    ) -> Div {
-        let state = &self.scheduler_ui;
-        let idle = state.idle_edit();
-        let task_id = t.id.clone();
-        let token = t.active_run.clone();
-        let revision = t.revision;
-        let can_run = state.selected_ready()
-            && state.active_count() < state.runner.as_ref().map_or(0, StudyRunner::max_active);
-        let deps = t
-            .dependencies
-            .iter()
-            .map(|id| {
-                let d = snap.tasks.iter().find(|t| &t.id == id);
-                format!(
-                    "{} · {}{}",
-                    d.map(|x| approval_visible(&x.title)).unwrap_or_default(),
-                    id,
-                    if t.blocked_by.contains(id) {
-                        " ⚠"
-                    } else {
-                        ""
-                    }
-                )
-            })
-            .collect::<Vec<_>>()
-            .join("\n");
-        div()
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .flex_wrap()
-                    .p_2()
-                    .border_b_1()
-                    .border_color(rgb(ds::LINE))
-                    .children((t.status == TaskStatus::Pending).then(|| {
-                        act("task-edit", "compose", "study.edit", idle).on_click(
-                            cx.listener(|this, _, window, cx| this.task_form(true, window, cx)),
-                        )
+    fn render_task_detail(&self,t:&StudyTask,snap:&StudySnapshot,cx:&mut Context<Self>)->Div{
+        let state=&self.scheduler_ui;let idle=state.idle_edit();
+        let can_run=state.selected_ready()&&state.active_count()<state.runner.as_ref().map_or(0,StudyRunner::max_active);
+        let task_id=t.id.clone();let token=t.active_run.clone();let task_status=t.status;
+        let archive=state.archive.as_ref().filter(|a|a.key.1==t.id).map(|a|a.records.as_slice()).unwrap_or_default();
+        let live=state.runner.as_ref().and_then(|r|r.live_task_text(&t.id));
+        let current_archive_complete=state.archive.as_ref().filter(|a|a.key.1==t.id).and_then(|a|a.key.2.as_ref())
+            .is_some_and(|run|archive.iter().any(|r|r.start.scope.task_attempt_id.as_ref()==Some(run)&&r.terminal.is_some()));
+        let deps=t.dependencies.iter().filter_map(|id|snap.tasks.iter().find(|p|&p.id==id).map(|p|approval_visible(&p.title))).collect::<Vec<_>>();
+        let weak=cx.weak_entity();
+        let action_menu=Button::new("task-more").small().ghost().child(ds::icon("more",ds::MUTED,16.)).tooltip(i18n::text("agent.more"))
+            .dropdown_menu(move|menu,_,_|{
+                let mut m=menu;
+                if task_status==TaskStatus::Pending{
+                    let w=weak.clone();m=m.item(PopupMenuItem::new(i18n::text("study.edit")).disabled(!idle).on_click(move|_,window,cx|{let _=w.update(cx,|this,cx|this.task_form(true,window,cx));}));
+                    let w=weak.clone();m=m.item(PopupMenuItem::new(i18n::text("study.task.cancel")).disabled(!idle).on_click(move|_,window,cx|{let _=w.update(cx,|this,cx|this.task_mutation(Mutation::Cancel,window,cx));}));
+                }
+                if matches!(task_status,TaskStatus::Succeeded|TaskStatus::Failed|TaskStatus::Cancelled|TaskStatus::Interrupted){
+                    let w=weak.clone();m=m.item(PopupMenuItem::new(i18n::text("study.task.retry")).disabled(!idle).on_click(move|_,window,cx|{let _=w.update(cx,|this,cx|this.task_mutation(Mutation::Retry,window,cx));}));
+                }
+                if !task_status.is_active()&&task_status!=TaskStatus::Invalidated{
+                    let w=weak.clone();m=m.item(PopupMenuItem::new(i18n::text("study.task.invalidate")).disabled(!idle).on_click(move|_,window,cx|{let _=w.update(cx,|this,cx|this.task_mutation(Mutation::Invalidate,window,cx));}));
+                }
+                m
+            });
+        let task_prompt=|text:String|div().w_full().flex().justify_end().child(div().max_w(px(700.)).bg(rgb(0xF0F1F3)).rounded_lg().px_3().py_2().text_sm().child(approval_visible(&text)));
+        let assistant_text=|text:String|div().w_full().min_w_0().flex().items_start().gap_2()
+            .child(ds::icon("agent",ds::MUTED,16.))
+            .child(div().flex_1().min_w_0().text_sm().child(approval_visible(&text)));
+        div().flex_1().min_h_0().min_w_0().flex().flex_col()
+            .child(div().flex().items_center().gap_2().px_3().py_1()
+                .child(div().text_xs().text_color(rgb(status_color(t.status))).child(i18n::compact(status_key(t.status))))
+                .children((!deps.is_empty()).then(||div().flex_1().min_w_0().text_xs().truncate().text_color(rgb(ds::MUTED)).child(format!("{} · {}",i18n::text("study.task.dependencies"),deps.join(", ")))))
+                .child(div().flex_1()).child(action_menu))
+            .child(div().id("task-dialogue-scroll").flex_1().min_h_0().min_w_0().overflow_y_scroll().flex().flex_col().items_center().p_3()
+                .child(div().max_w(px(800.)).w_full().flex().flex_col().gap_4()
+                    .children(archive.iter().map(|record|{
+                        let mut row=div().flex().flex_col().gap_3().child(task_prompt(record.start.user_text.clone()));
+                        if let Some(end)=&record.terminal{if !end.assistant_text.is_empty(){row=row.child(assistant_text(end.assistant_text.clone()));}}
+                        row
                     }))
-                    .children((t.status == TaskStatus::Pending).then(|| {
-                        act("task-run", "send", "study.task.run", can_run).on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                if can_run {
-                                    let r = this.task_attempt_dialog(false, window, cx);
-                                    this.scheduler_ui.report(r);
-                                    cx.notify();
-                                }
-                            },
-                        ))
-                    }))
-                    .children((t.status == TaskStatus::Pending).then(|| {
-                        act(
-                            "task-grant-run",
-                            "shield",
-                            "study.task.grant-tools",
-                            can_run,
-                        )
-                        .on_click(cx.listener(
-                            move |this, _, window, cx| {
-                                if can_run {
-                                    let result = this.task_attempt_dialog(true, window, cx);
-                                    this.scheduler_ui.report(result);
-                                    cx.notify();
-                                }
-                            },
-                        ))
-                    }))
-                    .children((t.status == TaskStatus::Pending).then(|| {
-                        act("task-cancel", "close", "study.task.cancel", idle).on_click(
-                            cx.listener(|this, _, window, cx| {
-                                this.task_mutation(Mutation::Cancel, window, cx)
-                            }),
-                        )
-                    }))
-                    .children(t.active_run.as_ref().map(|_| {
-                        act("task-stop", "close", "study.task.stop", true).on_click(cx.listener(
-                            move |this, _, _, cx| {
-                                if let Some(run) = token.as_ref() {
-                                    let r = this.task_cancel_active(&task_id, run);
-                                    this.scheduler_ui.report(r);
-                                    cx.notify();
-                                }
-                            },
-                        ))
-                    }))
-                    .children(
-                        matches!(
-                            t.status,
-                            TaskStatus::Succeeded
-                                | TaskStatus::Failed
-                                | TaskStatus::Cancelled
-                                | TaskStatus::Interrupted
-                        )
-                        .then(|| {
-                            act("task-retry", "refresh", "study.task.retry", idle).on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    this.task_mutation(Mutation::Retry, window, cx)
-                                }),
-                            )
-                        }),
-                    )
-                    .children(
-                        (!t.status.is_active() && t.status != TaskStatus::Invalidated).then(|| {
-                            act("task-invalidate", "warning", "study.task.invalidate", idle)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    this.task_mutation(Mutation::Invalidate, window, cx)
-                                }))
-                        }),
-                    ),
-            )
-            .child(
-                div()
-                    .id("task-detail-scroll")
-                    .overflow_y_scroll()
-                    .flex_1()
-                    .min_h_0()
-                    .min_w_0()
-                    .p_3()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(heading(approval_visible(&t.title)))
-                    .child(muted(format!(
-                        "{} · r{}",
-                        i18n::text(status_key(t.status)),
-                        revision
-                    )))
-                    .child(text_block("study.task.identifier", &t.id))
-                    .child(text_block("study.task.prompt", &t.prompt))
-                    .children(
-                        t.parent_id
-                            .as_ref()
-                            .map(|p| text_block("study.task.parent", p)),
-                    )
-                    .children(
-                        (!deps.is_empty()).then(|| text_block("study.task.dependencies", &deps)),
-                    )
-                    .children(
-                        (!t.blocked_by.is_empty()).then(|| muted(i18n::text("study.task.blocked"))),
-                    )
-                    .children(
-                        t.last_output
-                            .as_ref()
-                            .map(|o| text_block("study.task.output", o)),
-                    ),
-            )
+                    .children((t.status!=TaskStatus::Pending&&archive.is_empty()).then(||task_prompt(t.prompt.clone())))
+                    .children((!current_archive_complete).then(||live.clone()).flatten().map(assistant_text))
+                    .children((live.is_none()&&!current_archive_complete).then(||t.last_output.clone()).flatten().map(assistant_text))
+                    .children((!t.blocked_by.is_empty()).then(||muted(i18n::text("study.task.blocked"))))))
+            .children(state.composers.get(&t.id).filter(|c|c.revision==t.revision).map(|c|{
+                let draft=c.input.read(cx).value().to_string();
+                let ready=can_run&&!draft.trim().is_empty()&&(idle||draft==t.prompt);
+                div().w_full().flex_none().flex().flex_col().items_center().px_3().pb_3()
+                    .child(div().w_full().max_w(px(800.)).rounded_lg().border_1().border_color(rgb(ds::LINE)).bg(rgb(0xF5F5F6)).p_3().flex().flex_col()
+                        .child(div().flex().items_end().min_h(px(120.)).gap_1()
+                            .child(div().flex_1().min_w_0().child(Input::new(&c.input).appearance(false).disabled(!idle).w_full().min_h(px(120.))))
+                            .child(session_controls::composer_action("task-run","send",i18n::action("study.task.run"),ready,true).on_click(cx.listener(move|this,_,window,cx|{
+                                if ready{let r=this.submit_task_composer(false,window,cx);this.scheduler_ui.report(r);cx.notify();}
+                            }))))
+                        .child(div().h(px(34.)).flex_shrink_0().flex().items_center().gap_1()
+                            .child(session_controls::composer_action("task-grant-run","shield",i18n::action("study.task.grant-tools"),ready,true).on_click(cx.listener(move|this,_,window,cx|{
+                                if ready{let r=this.submit_task_composer(true,window,cx);this.scheduler_ui.report(r);cx.notify();}
+                            })))))
+            }))
+            .children(token.as_ref().map(|run|{
+                let run=run.clone();
+                div().w_full().flex_none().flex().flex_col().items_center().px_3().pb_3()
+                    .child(div().w_full().max_w(px(800.)).rounded_lg().border_1().border_color(rgb(ds::LINE)).bg(rgb(0xF5F5F6)).p_3().flex().flex_col()
+                        .child(div().min_h(px(120.)).flex().items_end().justify_end()
+                            .child(session_controls::composer_action("task-stop","stop",i18n::action("study.task.stop"),true,true).on_click(cx.listener(move|this,_,_,cx|{
+                                let r=this.task_cancel_active(&task_id,&run);this.scheduler_ui.report(r);cx.notify();
+                            }))))
+                        .child(div().h(px(34.)).flex_shrink_0()))
+            }))
+
     }
     fn render_task_form(&self, f: &TaskForm, cx: &mut Context<Self>) -> Div {
         let state = &self.scheduler_ui;
@@ -2361,6 +2249,9 @@ fn attempt_review_rows(r: &StudyAttemptReview) -> Vec<(bool, String)> {
             "study.task.tool-definitions",
             &serde_json::to_string_pretty(&scope.definitions).unwrap_or_default(),
         );
+    }
+    if let Some(definitions)=r.lifecycle_definitions(){
+        add("study.task.lifecycle",&serde_json::to_string_pretty(definitions).unwrap_or_default());
     }
     add("study.task.outbound", r.prompt());
     add(

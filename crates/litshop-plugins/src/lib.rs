@@ -2,13 +2,17 @@
 //! separate, explicitly trusted process; it is NOT an OS-level sandbox.
 pub mod acp;
 pub mod acp_sessions;
+pub mod acp_queue;
 pub mod agent_telemetry;
+pub mod turn_telemetry;
+pub mod turn_transcript;
 mod research_controls;
 pub mod agent_profiles;
 mod agent_home;
 mod workspace_wire;
 pub mod todo_wire;
 pub mod reference_wire;
+pub mod lifecycle_wire;
 mod public_search_wire;
 mod external_tool_wire;
 pub mod agent_catalog;

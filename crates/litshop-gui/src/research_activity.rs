@@ -112,7 +112,7 @@ mod tests {
     }
     #[test] fn native_receipts_are_bound_to_returned_native_card(){
         let mut s=ActivityStore::default();
-        let receipt=NativeResearchReceipt{result_bytes:123,returned_entries:Some(2),count_kind:Some(litshop_plugins::acp::NativeResearchCountKind::Entries),text_bytes:None,more_text:None,tool_reported_error:false,committed:None};
+        let receipt=NativeResearchReceipt{result_bytes:123,returned_entries:Some(2),count_kind:Some(litshop_plugins::acp::NativeResearchCountKind::Entries),text_bytes:None,more_text:None,tool_reported_error:false,committed:None,artifact:None};
         s.native(0,"id".into(),"search_library".into(),NativeResearchPhase::Running);
         s.native_receipt("id",receipt.clone());assert!(s.cards[0].receipt.is_none());
         s.native(0,"id".into(),"search_library".into(),NativeResearchPhase::Returned);

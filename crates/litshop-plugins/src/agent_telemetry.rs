@@ -33,9 +33,70 @@ pub struct TurnUsage {
 }
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum TurnUsageSource {
+    /// Older ACP response field had unspecified scope and cache semantics.
     LegacyAcp,
     Gemini0741,
+    Codex2180,
 }
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub(crate) enum TurnUsageProvider { Unknown, Gemini0741, Codex2180 }
+
+/// Four nonoverlapping canonical counters. Unknown is never replaced by a
+/// zero. input_total is the known inclusive denominator, not a fifth bucket.
+#[derive(Clone,Debug,Default,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CanonicalTokens {
+    pub read: Option<u64>,
+    pub write: Option<u64>,
+    pub read_cache: Option<u64>,
+    pub write_cache: Option<u64>,
+    pub input_total: Option<u64>,
+}
+impl CanonicalTokens {
+    pub fn inclusive(raw:&TokenUsage)->Self{
+        let read=raw.input_tokens.zip(raw.cached_read_tokens).zip(raw.cached_write_tokens)
+            .and_then(|((i,r),w)|i.checked_sub(r)?.checked_sub(w));
+        Self{read,write:raw.output_tokens,read_cache:raw.cached_read_tokens,write_cache:raw.cached_write_tokens,input_total:raw.input_tokens}
+    }
+    pub fn from_turn(raw:&TurnUsage)->Self{
+        match raw.source{
+            TurnUsageSource::Codex2180=>{
+                let c=&raw.counts;
+                let input_total=c.input_tokens.zip(c.cached_read_tokens).zip(c.cached_write_tokens)
+                    .and_then(|((i,r),w)|i.checked_add(r)?.checked_add(w));
+                // Explicitly documented fresh input + cache + generated output.
+                if input_total.zip(c.output_tokens).is_some_and(|(i,o)|i.checked_add(o)!=Some(c.total_tokens)){return Self::default();}
+                Self{read:c.input_tokens,write:c.output_tokens,read_cache:c.cached_read_tokens,write_cache:c.cached_write_tokens,input_total}
+            }
+            TurnUsageSource::Gemini0741=>{
+                let c=&raw.counts;
+                if c.input_tokens.zip(c.output_tokens).is_some_and(|(i,o)|i.checked_add(o)!=Some(c.total_tokens))
+                    ||c.input_tokens.zip(c.cached_read_tokens).is_some_and(|(i,r)|r>i){return Self::default();}
+                Self::inclusive(c)
+            },
+            TurnUsageSource::LegacyAcp=>Self::default(),
+        }
+    }
+    /// Sum only if every observed call reports a given category.
+    pub fn add_observed(&mut self,next:&Self){
+        let add=|a:Option<u64>,b:Option<u64>|a.zip(b).and_then(|(a,b)|a.checked_add(b));
+        self.read=add(self.read,next.read);self.write=add(self.write,next.write);
+        self.read_cache=add(self.read_cache,next.read_cache);self.write_cache=add(self.write_cache,next.write_cache);
+        self.input_total=add(self.input_total,next.input_total);
+    }
+    pub fn cache_hit_percent(&self)->Option<f64>{
+        let (cached,input)=self.read_cache.zip(self.input_total)?;
+        (input>0&&cached<=input).then(||cached as f64/input as f64*100.)
+    }
+}
+/// Exactly two decimals on scaled token counts; unscaled values are integers.
+pub fn format_token_count(value:u64)->String{
+    if value>=999_995{format!("{:.2}M",value as f64/1_000_000.)}
+    else if value>=10{format!("{:.2}k",value as f64/1_000.)}
+    else{value.to_string()}
+}
+pub fn format_quota_percent(value:f64)->String{format!("{value:.0}%")}
+pub fn format_decimal(value:f64)->String{format!("{value:.2}")}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ReportedCost {
     pub amount: f64,
@@ -174,9 +235,9 @@ fn opt_number(value: &Value, key: &str, max: f64, signed: bool) -> Result<Option
         )),
     }
 }
-fn tokens(value: &Value) -> Result<TokenUsage> {
+fn raw_tokens(value: &Value) -> Result<TokenUsage> {
     ensure!(value.is_object(), "Invalid token usage object");
-    let result = TokenUsage {
+    let raw=TokenUsage {
         total_tokens: count(&value["totalTokens"])?,
         input_tokens: opt_count(value, "inputTokens")?,
         output_tokens: opt_count(value, "outputTokens")?,
@@ -184,6 +245,12 @@ fn tokens(value: &Value) -> Result<TokenUsage> {
         cached_write_tokens: opt_count(value, "cachedWriteTokens")?,
         thought_tokens: opt_count(value, "thoughtTokens")?,
     };
+    ensure!(raw.input_tokens.is_none_or(|n|n<=raw.total_tokens)&&raw.output_tokens.is_none_or(|n|n<=raw.total_tokens),
+        "Reported input/output exceeds total");
+    Ok(raw)
+}
+fn tokens(value:&Value)->Result<TokenUsage>{
+    let result=raw_tokens(value)?;
     ensure!(
         result.input_tokens.is_none_or(|x| x <= result.total_tokens)
             && result
@@ -288,38 +355,41 @@ pub fn parse_model_call_usage(value: &Value) -> Result<ModelCallUsage> {
 /// The older draft prompt-response field differs from cumulativeUsage.
 /// Never add this to per-call measurements or cumulative totals.
 pub fn parse_turn_usage(value: &Value, gemini_0741: bool) -> Result<Option<TurnUsage>> {
-    if let Some(usage) = value.get("usage").filter(|x| !x.is_null()) {
+    parse_turn_usage_for_provider(value,if gemini_0741{TurnUsageProvider::Gemini0741}else{TurnUsageProvider::Unknown})
+}
+pub(crate) fn parse_turn_usage_for_provider(value:&Value,provider:TurnUsageProvider)->Result<Option<TurnUsage>>{
+    let source=match provider{TurnUsageProvider::Unknown=>TurnUsageSource::LegacyAcp,TurnUsageProvider::Gemini0741=>TurnUsageSource::Gemini0741,TurnUsageProvider::Codex2180=>TurnUsageSource::Codex2180};
+    if let Some(usage)=value.get("usage").filter(|v|!v.is_null()){
         bounded_payload(usage)?;
-        return Ok(Some(TurnUsage {
-            counts: tokens(usage)?,
-            source: TurnUsageSource::LegacyAcp,
-        }));
+        // Legacy response scope/semantics differ between providers. Preserve
+        // raw valid integers rather than applying the modern inclusive
+        // total equation to Codex's documented fresh-input response.
+        let counts=raw_tokens(usage)?;
+        return Ok(Some(TurnUsage{counts,source}));
+    }
+    // Exact managed Codex 2.18.0 sends this prompt total even for clients
+    // opted in to per-call usage; never add the two.
+    if provider==TurnUsageProvider::Codex2180{
+        if let Some(v)=value.pointer("/_meta/quota/token_count").filter(|v|!v.is_null()){
+            bounded_payload(v)?;
+            let counts=TokenUsage{
+                total_tokens:count(&v["totalTokens"])?,
+                input_tokens:opt_count(v,"inputTokens")?,output_tokens:opt_count(v,"outputTokens")?,
+                cached_read_tokens:opt_count(v,"cachedInputTokens")?,cached_write_tokens:opt_count(v,"cacheWriteInputTokens")?,
+                thought_tokens:opt_count(v,"reasoningOutputTokens")?,
+            };
+            return Ok(Some(TurnUsage{counts,source}));
+        }
     }
     // Only the exact reviewed managed Gemini 0.74.1 pin uses this fallback.
     // Despite the field name, these are tokens, not account quotas.
-    if gemini_0741 {
-        if let Some(v) = value
-            .pointer("/_meta/quota/token_count")
-            .filter(|v| !v.is_null())
-        {
+    if provider==TurnUsageProvider::Gemini0741{
+        if let Some(v)=value.pointer("/_meta/quota/token_count").filter(|v|!v.is_null()){
             bounded_payload(v)?;
-            let i = count(&v["input_tokens"])?;
-            let o = count(&v["output_tokens"])?;
-            let total = i
-                .checked_add(o)
-                .filter(|t| *t <= MAX_INTEGER)
-                .context("Token overflow")?;
-            return Ok(Some(TurnUsage {
-                counts: TokenUsage {
-                    total_tokens: total,
-                    input_tokens: Some(i),
-                    output_tokens: Some(o),
-                    cached_read_tokens: None,
-                    cached_write_tokens: None,
-                    thought_tokens: None,
-                },
-                source: TurnUsageSource::Gemini0741,
-            }));
+            let i=count(&v["input_tokens"])?;let o=count(&v["output_tokens"])?;
+            let total=i.checked_add(o).filter(|n|*n<=MAX_INTEGER).context("Token overflow")?;
+            return Ok(Some(TurnUsage{counts:TokenUsage{total_tokens:total,input_tokens:Some(i),
+                output_tokens:Some(o),cached_read_tokens:None,cached_write_tokens:None,thought_tokens:None},source}));
         }
     }
     Ok(None)
@@ -539,6 +609,42 @@ mod tests {
         value["used"]=json!(0);
         value["_meta"][CONTEXT_BREAKDOWN_EXTENSION]=json!({"version":1,"tools":0});
         assert_eq!(parse_context_usage_with_breakdown(&value,true).unwrap().breakdown.unwrap().unclassified,0);
+    }
+    #[test]
+    fn canonical_token_counters_only_use_documented_semantics() {
+        let call=parse_model_call_usage(&json!({"sessionUpdate":"token_usage","usage":{
+            "totalTokens":50,"inputTokens":40,"outputTokens":10,"cachedReadTokens":30,"cachedWriteTokens":0,"thoughtTokens":4
+        }})).unwrap();
+        let incl=CanonicalTokens::inclusive(&call.counts);
+        assert_eq!(incl,CanonicalTokens{read:Some(10),write:Some(10),read_cache:Some(30),write_cache:Some(0),input_total:Some(40)});
+        assert_eq!(incl.cache_hit_percent(),Some(75.));
+        let old=json!({"usage":{"totalTokens":50,"inputTokens":10,"outputTokens":10,"cachedReadTokens":30,"cachedWriteTokens":0,"thoughtTokens":4}});
+        let codex=parse_turn_usage_for_provider(&old,TurnUsageProvider::Codex2180).unwrap().unwrap();
+        assert_eq!(codex.counts.input_tokens,Some(10));
+        assert_eq!(CanonicalTokens::from_turn(&codex),incl);
+        let unverified=parse_turn_usage(&old,false).unwrap().unwrap();
+        assert_eq!(unverified.counts.cached_read_tokens,Some(30));
+        assert_eq!(CanonicalTokens::from_turn(&unverified),CanonicalTokens::default());
+        let meta=json!({"_meta":{"quota":{"token_count":{"totalTokens":50,"inputTokens":10,"cachedInputTokens":30,"cacheWriteInputTokens":0,"outputTokens":10,"reasoningOutputTokens":4}}}});
+        assert!(parse_turn_usage(&meta,false).unwrap().is_none());
+        let actual=parse_turn_usage_for_provider(&meta,TurnUsageProvider::Codex2180).unwrap().unwrap();
+        assert_eq!(CanonicalTokens::from_turn(&actual),incl);
+        let gemini=parse_turn_usage_for_provider(&json!({"usage":{"totalTokens":50,"inputTokens":40,"outputTokens":10,"cachedReadTokens":30,"thoughtTokens":15}}),TurnUsageProvider::Gemini0741).unwrap().unwrap();
+        let g=CanonicalTokens::from_turn(&gemini);
+        assert_eq!(g.read,None);assert_eq!(g.write,Some(10));assert_eq!(g.read_cache,Some(30));assert_eq!(g.write_cache,None);
+        assert_eq!(g.cache_hit_percent(),Some(75.));
+        assert_eq!(gemini.counts.thought_tokens,Some(15)); // raw Gemini candidate/think values remain separate
+        let mut aggregate=incl.clone();aggregate.add_observed(&g);
+        assert_eq!(aggregate.read,None);assert_eq!(aggregate.write,Some(20));assert_eq!(aggregate.write_cache,None);
+        assert_eq!(aggregate.input_total,Some(80));assert_eq!(aggregate.cache_hit_percent(),Some(75.));
+        assert_eq!(format_token_count(1500),"1.50k");
+        assert_eq!(format_token_count(600),"0.60k");
+        assert_eq!(format_token_count(1),"1");
+        assert_eq!(format_token_count(0),"0");
+        assert_eq!(format_token_count(1_250_000),"1.25M");
+        assert_eq!(format_token_count(999_995),"1.00M");
+        assert_eq!(format_quota_percent(42.4),"42%");
+        assert_eq!(format_decimal(12.2),"12.20");
     }
     #[test]
     fn usage_channels_are_separate_and_exact() {

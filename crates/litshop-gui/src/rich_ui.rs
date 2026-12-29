@@ -1938,8 +1938,8 @@ impl Workbench {
                     )),
                 )
                 .children(valid.then(|| {
-                    Button::new("rich-share").icon(Icon::empty().path("lit/icons/export.svg"))
-                        .label(crate::i18n::compact("rich-share")).ghost().small()
+                    Button::new("rich-share")
+                        .label(crate::i18n::compact("rich-share")).tooltip(crate::i18n::text("rich-share")).ghost().small()
                         .dropdown_menu(move |menu,_,_| {
                             [("rich-copy",0),("rich-lossless-copy",1),("rich-export",2),("rich-html",3)]
                                 .into_iter().fold(menu,|menu,(key,kind)| {
@@ -2060,7 +2060,8 @@ impl Workbench {
                     div().flex().items_center().gap_1()
                         .children([(0,"document",crate::i18n::action("template-paragraph")),(1,"document",crate::i18n::action("template-heading")),(2,"quote",crate::i18n::action("template-quote")),(7,"list",crate::i18n::action("template-list"))].into_iter().map(|(i,icon,label)|
                             crate::design_system::action(("rich-template",i as usize),icon,label,true).on_click(cx.listener(move|this,_,window,cx|{if let Err(e)=this.append_rich_template(i,window,cx){this.report(Err(e),"");}cx.notify();}))))
-                        .child(Button::new("rich-insert-dropdown").icon(Icon::empty().path("lit/icons/add.svg")).label(crate::i18n::compact("text.more-insert-options")).ghost().small()
+                        .child(Button::new("rich-insert-dropdown").label(crate::i18n::compact("text.more-insert-options"))
+                            .tooltip(crate::i18n::text("text.more-insert-options")).ghost().small()
                             .dropdown_menu(move|menu,_,_|{
                                 [(3,crate::i18n::text("text.task")),(4,crate::i18n::text("text.code")),(5,crate::i18n::text("text.formula")),(6,crate::i18n::text("text.table")),(8,crate::i18n::text("text.divider")),(9,crate::i18n::text("text.image-resource")),(10,crate::i18n::text("text.reader-source-link")),(11,crate::i18n::text("text.numbered-list")),(12,crate::i18n::text("text.pdf-source-excerpt")),(13,crate::i18n::text("text.reader-inline-citation"))].into_iter().fold(menu,|menu,(i,label)|{
                                     let this=weak.clone();menu.item(PopupMenuItem::new(label).on_click(move|_,window,cx|{let _=this.update(cx,|this,cx|{if let Err(e)=this.append_rich_template(i,window,cx){this.report(Err(e),"");}cx.notify();});}))

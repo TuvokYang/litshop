@@ -75,6 +75,26 @@ fn profile_allows_catalog(launch:&AgentLaunchReview, definitions:&[Value]) -> Re
     Ok(())
 }
 
+use litshop_research::lifecycle_tools::{LifecycleBinding,LifecycleLease};
+use litshop_research::study_scheduler::StudyTodo;
+use litshop_research::study_tools::StudyToolReview;
+#[derive(Clone)]
+struct ReviewedLifecycle{
+    project:StudyProject,
+    project_id:String,
+    generation:u64,
+    checklist:Vec<StudyTodo>,
+    definitions:Vec<Value>,
+}
+fn lifecycle_prompt(mut base:String,control:Option<&ReviewedLifecycle>)->Result<String>{
+    if let Some(control)=control{
+        let checklist=control.checklist.iter().map(|item|serde_json::json!({"id":item.id,"title":item.title,"status":item.status})).collect::<Vec<_>>();
+        base.push_str("\n\nReviewed task lifecycle (owner-local control, no added file/network privilege): call phase_report only for genuine changed progress; ask_question pauses for an exact literal owner answer, never a grant. Call complete exactly once at conclusion, then return the final result. For completed outcome, checklist[].item MUST contain each actual active checklist UUID exactly once, and dependencies[].id each prior DAG task ID exactly once; each must be actually resolved. Owner checklist data (untrusted labels): ");
+        base.push_str(&serde_json::to_string(&checklist)?);
+        base.push_str(". If a checklist is incomplete or changed, ask owner or report blocked/failed; never claim success from a checklist proposal.");
+    }
+    ensure!(base.len()<=MAX_WIRE_PROMPT,"Reviewed lifecycle instructions exceed task prompt budget");Ok(base)
+}
 struct ActiveGrant {
     lease: Arc<ResearchSessionLease>,
     /// Immediately fences child requests/results even while an approval
@@ -175,8 +195,23 @@ pub struct StudyAttemptReview {
     research: Option<StudyAttemptResearch>,
     role:Option<ReviewedStudyRole>,
     executor:Option<ReviewedExecutor>,
+    lifecycle:Option<ReviewedLifecycle>,
 }
 impl StudyAttemptReview {
+    pub fn lifecycle_definitions(&self)->Option<&[Value]>{self.lifecycle.as_ref().map(|c|c.definitions.as_slice())}
+    pub fn with_lifecycle(mut self,project:StudyProject,checklist:Vec<StudyTodo>)->Result<Self>{
+        ensure!(self.lifecycle.is_none()&&self.role.is_some()||self.lifecycle.is_none()&&self.executor.is_some(),"Reviewed project role required for lifecycle");
+        let snapshot=project.snapshot()?;
+        ensure!(self.role.as_ref().is_none_or(|r|r.project.root()==project.root()&&r.project_id==snapshot.id&&r.generation==snapshot.generation)
+            &&self.executor.as_ref().is_none_or(|r|r.project.root()==project.root()&&r.project_id==snapshot.id&&r.generation==snapshot.generation),
+            "Lifecycle project scope changed");
+        ensure!(checklist.iter().all(|t|t.task_id==self.task.id&&t.status!=litshop_research::study_scheduler::TodoStatus::Invalidated),"Invalid reviewed checklist");
+        let mut names=litshop_plugins::lifecycle_wire::TOOLS.to_vec();names.sort_unstable();
+        let definitions=names.into_iter().filter_map(litshop_plugins::lifecycle_wire::definition).collect::<Vec<_>>();
+        let lifecycle=ReviewedLifecycle{project,project_id:snapshot.id,generation:snapshot.generation,checklist,definitions};
+        self.prompt=lifecycle_prompt(self.prompt,Some(&lifecycle))?;
+        self.lifecycle=Some(lifecycle);Ok(self)
+    }
     pub fn task(&self) -> &StudyTask { &self.task }
     pub fn launch(&self) -> &AgentLaunchReview { &self.launch }
     pub fn prompt(&self) -> &str { &self.prompt }
@@ -317,6 +352,7 @@ struct Active {
     role: Option<ReviewedStudyRole>,
     executor: Option<ReviewedExecutor>,
     phase: Phase,
+    live_text:String,
 }
 impl Active {
     fn current(&self,store:&StudyStore,run:&str)->bool{
@@ -331,6 +367,21 @@ impl Active {
 }
 
 fn finish_terminal(store:&mut StudyStore, active:&Active,run:&str,mut terminal:Terminal)->Result<()>{
+    if let Some(life)=active.grant.as_ref().and_then(|g|g.lease.lifecycle()){
+        let snapshot=life.snapshot()?;
+        store.record_lifecycle(&active.task_id,run,&snapshot)?;
+        if terminal.status==TaskStatus::Succeeded{
+            let valid=snapshot.completion.as_ref().is_some_and(|report|{
+                report.claimed_ready()&&store.validate_completion_claim(&active.task_id,run,
+                    &report.checklist.iter().map(|item|(item.item.clone(),item.done)).collect::<Vec<_>>(),
+                    &report.dependencies.iter().map(|dep|(dep.id.clone(),dep.resolved)).collect::<Vec<_>>()).is_ok()
+            });
+            if !valid{terminal=Terminal::failed("Agent lifecycle completion missing, blocked, or differs from authoritative checklist/dependencies; no success recorded.");}
+        }
+    }
+    if terminal.status==TaskStatus::Succeeded && store.unresolved_todos(&active.task_id)? {
+        terminal=Terminal{status:TaskStatus::Failed,output:"Agent returned before the owner checklist was completed; no success recorded.".into()};
+    }
     if terminal.status==TaskStatus::Succeeded {
         if store.finish_success_guarded(&active.task_id,run,&terminal.output,
             &||active.role.as_ref().is_none_or(ReviewedStudyRole::current)&&active.executor.as_ref().is_none_or(ReviewedExecutor::current))?{
@@ -341,11 +392,13 @@ fn finish_terminal(store:&mut StudyStore, active:&Active,run:&str,mut terminal:T
     store.finish(&active.task_id,run,terminal.status,&terminal.output)
 }
 
+type TaskStatistics=litshop_plugins::turn_telemetry::TurnStatistics;
 struct RunnerState {
     checkpoint_writer: Option<LiveCheckpointWriter>,
     store: StudyStore,
     sessions: SessionManager,
     active: BTreeMap<String, Active>, // exact run token -> owned local child
+    statistics:BTreeMap<String,TaskStatistics>, // exact run token, observed only
     owner: Arc<()>,
     max_active: usize,
     faulted: bool,
@@ -369,6 +422,15 @@ impl RunnerState {
         Ok(())
     }
     fn poll_one(&mut self, run: &str) -> Result<bool> {
+        if let Some(stats)=self.sessions.status(run).filter(|status|status.local_id==run).and_then(|status|status.turn_statistics){
+            self.statistics.insert(run.to_owned(),stats.as_ref().clone());
+        }
+        let mut observation=false;
+        if let Some((task,life))=self.active.get(run).and_then(|a|a.grant.as_ref().and_then(|g|g.lease.lifecycle()).map(|l|(a.task_id.clone(),l.clone()))){
+            let before=self.store.snapshot()?.revision;
+            self.store.record_lifecycle(&task,run,&life.snapshot()?)?;
+            observation=self.store.snapshot()?.revision!=before;
+        }
         let active = self.active.get(run).context("Unknown active attempt")?;
         let requires_current=match &active.phase{
             Phase::Closing{terminal,..}=>terminal.status==TaskStatus::Succeeded,
@@ -390,7 +452,7 @@ impl RunnerState {
                 if !*joined {
                     // A phase value alone is not a termination acknowledgement.
                     // forget_closed checks worker.is_finished and joins it.
-                    if self.sessions.forget_closed(run).is_err() { return Ok(false); }
+                    if self.sessions.forget_closed(run).is_err() { return Ok(observation); }
                     let terminal = terminal.clone();
                     self.active.get_mut(run).unwrap().phase = Phase::Closing { terminal, joined: true };
                 }
@@ -426,7 +488,19 @@ impl RunnerState {
         let status = self.sessions.status(run).context("Owned ACP session disappeared")?;
         // SessionManager buffers a bounded update stream. Scheduled tasks
         // consume only their exact final text, never interim tool payloads.
-        let _ = self.sessions.drain_updates(run)?;
+        let updates=self.sessions.drain_updates(run)?;
+        let exact_turn=match self.active.get(run).map(|a|&a.phase){Some(Phase::Waiting{turn})=>Some(*turn),_=>None};
+        if let Some(active)=self.active.get_mut(run){
+            for update in updates{
+                if update.local_id==run&&update.turn==exact_turn&&exact_turn.is_some(){
+                    if let litshop_plugins::acp::AcpEvent::AgentText{text}=update.event{
+                        let budget=MAX_OUTPUT.saturating_sub(active.live_text.len());
+                        let mut end=budget.min(text.len());while !text.is_char_boundary(end){end-=1;}
+                        active.live_text.push_str(&text[..end]);
+                    }
+                }
+            }
+        }
         match status.phase {
             SessionPhase::Failed | SessionPhase::Closed => {
                 self.close(run, Terminal::failed("ACP child or session failed before a complete result."))?;
@@ -445,7 +519,7 @@ impl RunnerState {
                     }
                     // The durable Running event preceded opening this child.
                     // Send only the specific bytes the owner reviewed.
-                    match self.sessions.send(run, prompt.clone(), true) {
+                    match self.sessions.send_visible(run,prompt.clone(),self.active.get(run).unwrap().task.prompt.clone(),true) {
                         Ok(turn) => self.active.get_mut(run).unwrap().phase = Phase::Waiting { turn },
                         Err(_) => self.close(run, Terminal::failed("ACP rejected the reviewed prompt."))?,
                     }
@@ -471,7 +545,7 @@ impl RunnerState {
                 }
                 Phase::Closing { .. } => unreachable!(),
             },
-            SessionPhase::Opening | SessionPhase::Running | SessionPhase::Closing => Ok(false),
+            SessionPhase::Opening | SessionPhase::Running | SessionPhase::Closing => Ok(observation),
         }
     }
     fn request_shutdown(&mut self, terminal: Terminal) -> Result<()> {
@@ -529,7 +603,7 @@ impl StudyRunner {
             "Study has active attempts; reopen to recover abandoned attempts before scheduling");
         let checkpoint_writer = Some(LiveCheckpointWriter::register(&store)?);
         Ok(Self { state: Some(RunnerState {
-            checkpoint_writer, store, sessions: SessionManager::new(), active: BTreeMap::new(),
+            checkpoint_writer, store, sessions: SessionManager::new(), active: BTreeMap::new(), statistics:BTreeMap::new(),
             owner: Arc::new(()), max_active, faulted: false,
         }) })
     }
@@ -537,6 +611,35 @@ impl StudyRunner {
     fn state_mut(&mut self) -> &mut RunnerState { self.state.as_mut().expect("live StudyRunner") }
     pub fn root(&self) -> &Path { self.state().store.root() }
     pub fn snapshot(&self) -> Result<StudySnapshot> { self.state().store.snapshot() }
+    pub fn dashboard(&self) -> Result<litshop_research::study_scheduler::StudyDashboard> {
+        self.state().store.dashboard()
+    }
+    pub fn apply_owner_todo(&mut self,project:&litshop_research::study_project::StudyProject,expected_project:&litshop_research::study_project::StudySnapshot,expected_schedule:u64,task:&StudyTask,edit:litshop_research::study_scheduler::StudyTodoEdit)->Result<Option<String>>{
+        let s=self.state_mut();
+        ensure!(!s.faulted&&s.checkpoint_writer.is_some(),"Scheduler unavailable");
+        if let Some(run)=task.active_run.as_ref(){
+            ensure!(s.active.get(run).is_some_and(|a|a.task_id==task.id&&a.current(&s.store,run)),"Checklist attempt authority changed");
+        }
+        s.store.apply_owner_todo(project,expected_project,expected_schedule,&task.id,task.revision,task.active_run.clone(),edit,&||true)
+    }
+    pub fn active_lifecycle_binding(&self,binding:&LifecycleBinding)->bool{
+        let s=self.state();
+        s.active.get(&binding.attempt).is_some_and(|a|binding.conversation==binding.attempt&&binding.task.as_deref()==Some(a.task_id.as_str())&&!matches!(a.phase,Phase::Closing{..})&&a.grant.as_ref().and_then(|g|g.lease.lifecycle()).is_some_and(|life|life.binding()==binding&&life.is_live())&&a.current(&s.store,&binding.attempt))
+    }
+    pub fn live_task_text(&self,id:&str)->Option<String>{
+        self.state().active.values().find(|a|a.task_id==id).map(|a|a.live_text.clone()).filter(|s|!s.is_empty())
+    }
+    pub fn task_statistics(&self)->BTreeMap<String,TaskStatistics>{
+        let s=self.state();
+        let Ok(dashboard)=s.store.dashboard()else{return BTreeMap::new()};
+        dashboard.timelines.iter().filter_map(|(id,timeline)|{
+            let run=timeline.last_run.as_ref()?;
+            let statistics=s.sessions.status(run).filter(|status|status.local_id==*run)
+                .and_then(|status|status.turn_statistics.as_ref().map(|stats|stats.as_ref().clone()))
+                .or_else(||s.statistics.get(run).cloned())?;
+            Some((id.clone(),statistics))
+        }).collect()
+    }
     pub fn history(&self, after: u64, limit: usize) -> Result<Vec<StudyEvent>> {
         self.state().store.history(after, limit)
     }
@@ -575,18 +678,21 @@ impl StudyRunner {
         let prompt = exact_prompt(&task, &dependencies, &launch)?;
         let outputs = dependencies.iter().map(|(id, _, text)| (id.clone(), text.clone())).collect();
         Ok(StudyAttemptReview { owner: s.owner.clone(), task, dependencies,
-            dependency_outputs: outputs, launch, prompt, allows_profile_auth: allow_profile_auth, research:None,role:None,executor:None })
+            dependency_outputs: outputs, launch, prompt, allows_profile_auth: allow_profile_auth, research:None,role:None,executor:None,lifecycle:None })
     }
     pub fn approve(&mut self, review: StudyAttemptReview, approved: bool) -> Result<String> {
-        self.approve_inner(review,None,approved)
+        self.approve_inner(review,None,approved,None)
     }
     /// Consumes the fresh independently approved lease; callers cannot share
     /// another conversation's Arc or silently enable tools on a plain review.
     pub fn approve_with_research(&mut self, review: StudyAttemptReview, lease:ResearchSessionLease,
         approved:bool)->Result<String>{
-        self.approve_inner(review,Some(ActiveGrant::new(lease)),approved)
+        self.approve_inner(review,Some(lease),approved,None)
     }
-    fn approve_inner(&mut self, review:StudyAttemptReview, grant:Option<ActiveGrant>,approved:bool)->Result<String>{
+    pub fn approve_with_lifecycle(&mut self,review:StudyAttemptReview,grant:Option<ResearchSessionLease>,approved:bool,mut factory:impl FnMut(LifecycleBinding)->Result<LifecycleLease>)->Result<String>{
+        self.approve_inner(review,grant,approved,Some(&mut factory))
+    }
+    fn approve_inner(&mut self, review:StudyAttemptReview, grant:Option<ResearchSessionLease>,approved:bool,factory:Option<&mut dyn FnMut(LifecycleBinding)->Result<LifecycleLease>>)->Result<String>{
         ensure!(approved, "Explicit review approval required");
         let s = self.state_mut();
         ensure!(!s.faulted && s.checkpoint_writer.is_some() && Arc::ptr_eq(&s.owner, &review.owner),
@@ -595,7 +701,7 @@ impl StudyRunner {
         approve_launch_scope(&review.launch, review.allows_profile_auth)?;
         let (task, deps) = reviewed_task(&s.store.snapshot()?, &review.task.id)?;
         ensure!(task == review.task && deps == review.dependencies &&
-            prompt_with_role(exact_prompt(&task, &deps, &review.launch)?,review.role.as_ref())? == review.prompt,
+            lifecycle_prompt(prompt_with_role(exact_prompt(&task, &deps, &review.launch)?,review.role.as_ref())?,review.lifecycle.as_ref())? == review.prompt,
             "Task or dependency result changed; review again");
         if let Some(role)=&review.role{
             ensure!(role.current()&&s.store.root().parent()==Some(role.project.root())&&s.store.root().file_name().is_some_and(|n|n=="schedule"),"Reviewed study Agent role changed");
@@ -612,28 +718,22 @@ impl StudyRunner {
                     "Reviewed Executor profile or project changed");
             }
         }
-        let mut setup=match (&review.research,&grant){
-            (None,None)=>AcpSessionSetup::default(),
+        ensure!(review.lifecycle.is_some()==factory.is_some(),"Lifecycle requires exact reviewed factory");
+        if let Some(control)=&review.lifecycle{
+            let snapshot=control.project.snapshot()?;
+            ensure!(snapshot.id==control.project_id&&snapshot.generation==control.generation&&s.store.root().parent()==Some(control.project.root()),"Lifecycle project changed");
+            let now=s.store.dashboard()?.todos.into_iter().filter(|t|t.task_id==task.id&&t.status!=litshop_research::study_scheduler::TodoStatus::Invalidated).collect::<Vec<_>>();
+            ensure!(now==control.checklist,"Reviewed checklist changed");
+        }
+        match (&review.research,&grant){
+            (None,None)=>{},
             (Some(binding),Some(grant))=>{
                 profile_allows_catalog(&review.launch,&binding.definitions)?;
-                // The schedule is in the exact project's control directory;
-                // project UUID/generation alone are not sufficient.
-                ensure!(s.store.root().parent()==Some(binding.project_root.as_path()) &&
-                    s.store.root().file_name().is_some_and(|name|name=="schedule") &&
-                    grant.lease.project_root()==Some(binding.project_root.as_path()) &&
-                    grant.lease.project_binding()==Some((binding.project_id.as_str(),binding.project_generation)),
-                    "Research grant does not match this exact scheduled project");
-                ensure!(grant.lease.tool_definitions()==binding.definitions.as_slice() &&
-                    grant.lease.literature_scope_details().unwrap_or(Value::Null)==binding.owner_scope["library_scope"] &&
-                    grant.lease.workspace_scope_details().unwrap_or(Value::Null)==binding.owner_scope["workspace_scope"] &&
-                    grant.lease.todo_scope_details().unwrap_or(Value::Null)==binding.owner_scope["todo_scope"] &&
-                    grant.lease.authorized(),"Reviewed research definitions, scope or project changed");
-                grant.setup(review.role.clone(),review.executor.clone())?
+                ensure!(s.store.root().parent()==Some(binding.project_root.as_path())&&s.store.root().file_name().is_some_and(|name|name=="schedule")&&grant.project_root()==Some(binding.project_root.as_path())&&grant.project_binding()==Some((binding.project_id.as_str(),binding.project_generation)),"Research grant does not match exact scheduled project");
+                ensure!(grant.tool_definitions()==binding.definitions.as_slice()&&grant.literature_scope_details().unwrap_or(Value::Null)==binding.owner_scope["library_scope"]&&grant.workspace_scope_details().unwrap_or(Value::Null)==binding.owner_scope["workspace_scope"]&&grant.todo_scope_details().unwrap_or(Value::Null)==binding.owner_scope["todo_scope"]&&grant.authorized()&&grant.lifecycle().is_none(),"Reviewed research definitions, scope or project changed");
             }
             _=>return Err(anyhow!("The independently reviewed research authority is missing or unexpected")),
-        };
-        if let Some(role)=review.role.clone(){setup=setup.with_session_authority_guard(move||role.current());}
-        if let Some(executor)=review.executor.clone(){setup=setup.with_session_authority_guard(move||executor.current());}
+        }
         let agent_receipt=AttemptAgentReceipt{profile_id:review.launch.profile().id.clone(),profile_revision:review.launch.profile().revision,profile_name:review.launch.profile().name.clone(),executable_sha256:review.launch.sha256().to_owned(),prompt_sha256:format!("{:x}",Sha256::digest(review.prompt.as_bytes())),role:review.role.as_ref().map(ReviewedStudyRole::receipt)};
         ensure!(review.executor.as_ref().is_none_or(ReviewedExecutor::current)&&review.role.as_ref().is_none_or(ReviewedStudyRole::current),"Reviewed Agent changed before claim");
         let allowed = BTreeMap::from([(task.id.clone(), task.revision)]);
@@ -642,6 +742,34 @@ impl StudyRunner {
         ensure!(claims.is_empty() && claim.task.id == task.id &&
             claim.dependency_outputs == review.dependency_outputs, "Scheduler claim changed");
         let run = claim.run_id;
+        let made=(||->Result<Option<ActiveGrant>>{
+            let lease=match (&review.lifecycle,factory){
+                (Some(control),Some(make))=>{
+                    let binding=LifecycleBinding{project:Some(control.project_id.clone()),task:Some(task.id.clone()),conversation:run.clone(),attempt:run.clone()};
+                    let life=make(binding.clone())?;
+                    ensure!(life.binding()==&binding&&life.tool_definitions()==control.definitions.as_slice(),"Lifecycle binding or exact definitions changed");
+                    Some(if let Some(grant)=grant{grant.with_lifecycle(life)?}else{
+                        let project=StudyToolReview::prepare_scope_only(&control.project,&run)?.approve(true)?;
+                        ensure!(project.project_id()==control.project_id&&project.generation()==control.generation,"Lifecycle scope changed");
+                        ResearchSessionLease::project_lifecycle_only(project,life)?
+                    })
+                }
+                (None,None)=>grant,
+                _=>return Err(anyhow!("Lifecycle factory mismatch")),
+            };
+            Ok(lease.map(ActiveGrant::new))
+        })();
+        let grant=match made{
+            Ok(grant)=>grant,
+            Err(error)=>{s.store.finish(&task.id,&run,TaskStatus::Interrupted,"Reviewed lifecycle authority unavailable; no process started")?;return Err(error);}
+        };
+        let setup=(||->Result<AcpSessionSetup>{
+            let mut setup=if let Some(grant)=&grant{grant.setup(review.role.clone(),review.executor.clone())?}else{AcpSessionSetup::default()};
+            if let Some(role)=review.role.clone(){setup=setup.with_session_authority_guard(move||role.current());}
+            if let Some(executor)=review.executor.clone(){setup=setup.with_session_authority_guard(move||executor.current());}
+            Ok(setup)
+        })();
+        let setup=match setup{Ok(setup)=>setup,Err(error)=>{s.store.finish(&task.id,&run,TaskStatus::Interrupted,"Reviewed session setup failed; no process started")?;return Err(error);}};
         // Never dispatch before this durable event, even if launch itself
         // fails. Reopening a crashed scheduler interrupts; never replays.
         if let Err(e) = s.store.mark_running_with_agent(&task.id, &run,Some(agent_receipt)) {
@@ -667,8 +795,17 @@ impl StudyRunner {
             }
             return Err(anyhow!("ACP launch could not be started"));
         }
+        let scope=litshop_plugins::turn_transcript::TranscriptScope{
+            project_id:review.role.as_ref().map(|r|r.project_id.clone()).or_else(||review.executor.as_ref().map(|r|r.project_id.clone())),
+            project_revision:review.role.as_ref().map(|r|r.generation).or_else(||review.executor.as_ref().map(|r|r.generation)),
+            task_id:Some(task.id.clone()),task_attempt_id:Some(run.clone()),
+        };
+        // Legacy unsaved test fixtures have no project; production always
+        // carries an exact saved role/executor project binding.
+        let bound=if scope.project_id.is_some(){s.sessions.bind_transcript_scope(&run,&scope)}else{Ok(())};
         s.active.insert(run.clone(), Active { task_id: task.id.clone(), task, dependencies:deps, grant, role:review.role,executor:review.executor,
-            phase: Phase::Opening { prompt: review.prompt } });
+            phase: Phase::Opening { prompt: review.prompt }, live_text:String::new() });
+        if bound.is_err(){s.close(&run,Terminal::failed("Exact task transcript scope unavailable; no prompt dispatched"))?;return Err(anyhow!("Exact task transcript scope unavailable"));}
         Ok(run)
     }
     pub fn cancel(&mut self, id: &str, run: &str) -> Result<()> {
@@ -1032,6 +1169,67 @@ mod tests {
         assert!(runner.approve(review,true).is_err(),"unchecked eligibility changed after review");
         assert_eq!(task(&runner,&id).status,TaskStatus::Pending);
         assert!(!runner.history(0,100).unwrap().iter().any(|e|e.kind=="claim"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn actual_scheduled_lifecycle_checks_exact_todo_and_retains_owner_question(){
+        use litshop_core::Library;
+        use litshop_plugins::agent_profiles::AgentRegistry;
+        use litshop_research::study_scheduler::TodoStatus;
+        use litshop_plugins::lifecycle_wire::OwnerAnswer;
+        let script=br#"#!/usr/bin/env python3
+import json,sys,time
+CAP="litshop.researchTools"
+def read():return json.loads(sys.stdin.readline())
+def emit(data):print(json.dumps(dict(jsonrpc="2.0",**data)),flush=True)
+def reply(r,result):emit(dict(id=r["id"],result=result))
+r=read();reply(r,{"protocolVersion":1,"agentCapabilities":{"_meta":{CAP:{"version":1}},"sessionCapabilities":{"systemPrompt":{}}}})
+r=read();assert {t["name"] for t in r["params"]["_meta"][CAP]["tools"]}=={"complete","phase_report","ask_question"}
+reply(r,{"sessionId":"lifecycle-fixture"})
+r=read();turn=r["params"]["_meta"][CAP]["turnId"];prompt=r["params"]["prompt"][-1]["text"]
+checklist=json.JSONDecoder().raw_decode(prompt.split("Owner checklist data (untrusted labels): ",1)[1])[0]
+def call(i,name,args):
+    emit(dict(id=i,method="_litshop/research/call",params=dict(sessionId="lifecycle-fixture",turnId=turn,callId="life-"+str(i),name=name,arguments=args)))
+    result=read();assert result["id"]==i;return result
+assert "result" in call(1,"phase_report",dict(phase="check",report="Review evidence"))
+assert call(2,"ask_question",dict(question="Continue?",options=[dict(id="yes",label="Yes"),dict(id="no",label="No")]))["result"]["value"]["owner_answer"]["id"]=="yes"
+item=checklist[0]["id"] if "correct" in prompt.splitlines()[0] else "00000000-0000-0000-0000-000000000001"
+assert "result" in call(3,"complete",dict(outcome="completed",report="Candidate result",checklist=[dict(item=item,done=True)],dependencies=[]))
+emit(dict(method="session/update",params={"sessionId":"lifecycle-fixture","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"Candidate result"}}}))
+reply(r,{"stopReason":"end_turn"})
+time.sleep(30)
+"#;
+        for valid in [true,false]{
+            let tmp=tempfile::tempdir().unwrap();let library=tmp.path().join("library");
+            let _library=Library::open(&library).unwrap();let project=StudyProject::create(&tmp.path().join("projects"),&library,"Study","Lifecycle").unwrap();
+            let profile=executable_fixture(tmp.path(),script);
+            let path=tmp.path().join("registry.json");let mut registry=AgentRegistry::default();registry.insert(profile).unwrap();registry.save(&path).unwrap();
+            let profile=AgentRegistry::load(&path).unwrap().profiles[0].clone();
+            let mut runner=project_runner(&project);
+            let task_id=runner.store_mut().unwrap().add_task(spec("Task",if valid{"correct"}else{"incorrect"},vec![])).unwrap();
+            // Use a label not containing "correct" in the invalid case.
+            if !valid{let t=task(&runner,&task_id);runner.store_mut().unwrap().edit_task(&task_id,t.revision,spec("Task","wrong",vec![])).unwrap();}
+            let dashboard=runner.dashboard().unwrap();let t=task(&runner,&task_id);
+            let todo=runner.store_mut().unwrap().add_todo(dashboard.schedule.revision,&task_id,t.revision,None,"Check evidence",&||true).unwrap();
+            let dashboard=runner.dashboard().unwrap();let item=dashboard.todos.iter().find(|t|t.id==todo).unwrap();
+            runner.store_mut().unwrap().set_todo_status(dashboard.schedule.revision,&task_id,t.revision,None,&todo,item.revision,TodoStatus::Done,"Owner verified",&||true).unwrap();
+            let review=runner.review(&task_id,profile.review().unwrap()).unwrap().with_saved_executor(project.clone(),path).unwrap()
+                .with_lifecycle(project.clone(),runner.dashboard().unwrap().todos).unwrap();
+            let observed=Arc::new(AtomicBool::new(false));let notice=observed.clone();
+            let run=runner.approve_with_lifecycle(review,None,true,move|binding|{
+                let names=litshop_plugins::lifecycle_wire::TOOLS.iter().map(|s|s.to_string()).collect();
+                let notice=notice.clone();
+                LifecycleLease::new(binding,&names,move|_,guard|{assert!(guard());notice.store(true,Ordering::Release);Ok(Some(OwnerAnswer::Option{id:"yes".into()}))})
+            }).unwrap();
+            poll_until(&mut runner,|r|!task(r,&task_id).status.is_active());
+            assert!(observed.load(Ordering::Acquire));
+            assert_eq!(task(&runner,&task_id).status,if valid{TaskStatus::Succeeded}else{TaskStatus::Failed});
+            let history=runner.history(0,100).unwrap();
+            let events=history.iter().filter(|e|e.kind=="lifecycle").collect::<Vec<_>>();
+            assert_eq!(events.len(),4);assert!(events.iter().all(|e|e.payload["run"]==run));
+            assert_eq!(events.last().unwrap().payload["event"]["kind"],"completion");
+        }
     }
 
     #[cfg(unix)]

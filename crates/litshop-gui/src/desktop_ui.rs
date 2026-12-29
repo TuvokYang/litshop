@@ -325,8 +325,8 @@ impl Workbench {
     pub fn note_filter_menu(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
         let weak = cx.weak_entity();
         Button::new("note-filter-menu")
-            .icon(Icon::empty().path("lit/icons/filter.svg"))
             .label(crate::i18n::compact(self.note_filter.label()))
+            .tooltip(crate::i18n::text(self.note_filter.label()))
             .small().ghost()
             .dropdown_menu(move |menu, _, _| {
                 let mut menu = menu;
@@ -668,7 +668,7 @@ impl Workbench {
         let new_weak = cx.weak_entity();
         let new_menu = Button::new("desktop-new-menu")
             .icon(Icon::empty().path("lit/icons/add.svg"))
-            
+            .tooltip(format!("{} · {} · {}",crate::i18n::text("text.new-literature-item"),crate::i18n::text("text.new-research-note"),crate::i18n::text("text.new-manage-collections")))
             .ghost()
             .small()
             .dropdown_menu(move |menu, _, _| {
@@ -705,7 +705,7 @@ impl Workbench {
         let import_weak = cx.weak_entity();
         let import_menu = Button::new("desktop-import-menu")
             .icon(Icon::empty().path("lit/icons/import.svg"))
-            
+            .tooltip(format!("{} · {}",crate::i18n::text("text.import-lit-package"),crate::i18n::text("text.initialize-from-zotero")))
             .ghost()
             .small()
             .dropdown_menu(move |menu, _, _| {
@@ -738,7 +738,7 @@ impl Workbench {
         let export_weak = cx.weak_entity();
         let export_menu = Button::new("desktop-export-menu")
             .icon(Icon::empty().path("lit/icons/export.svg"))
-            
+            .tooltip(format!("{} · {}",crate::i18n::text("text.export-selected-lit-literature"),crate::i18n::text("text.citations-and-interchange")))
             .ghost()
             .small()
             .dropdown_menu(move |menu, _, _| {
@@ -766,7 +766,7 @@ impl Workbench {
         let weak = cx.weak_entity();
         let menu = Button::new("desktop-more-menu")
             .icon(Icon::empty().path("lit/icons/more.svg"))
-            
+            .tooltip(format!("{} · {} · {} · {} · {} · {}",crate::i18n::text("text.library-configuration"),crate::i18n::text("text.local-data-directory"),crate::i18n::text("text.advanced-operations"),crate::i18n::text("text.full-text-index-and-diagnostics"),crate::i18n::text("text.batch-editing-and-classification"),crate::i18n::text("text.trash")))
             .ghost()
             .small()
             .dropdown_menu(move |menu, _, _| {
@@ -829,7 +829,7 @@ impl Workbench {
                 .child(ds::action("desktop-collection-search-bar","search",crate::i18n::action("desktop-collection-search-bar"),false).on_click(cx.listener(|this,_,window,cx|{if let Err(e)=this.open_operation(OperationKind::Search,window,cx){this.report(Err(e),"");}cx.notify();})))))
             .child(new_menu)
             .child(import_menu)
-            .children((!reading).then(||ds::action("literature-online-search","download",crate::i18n::action("acquisition.open"),true)
+            .children((!reading).then(||ds::action("literature-online-search","download",crate::i18n::action("acquisition.open"),false)
                 .on_click(cx.listener(|this,_,window,cx|{
                     if let Err(error)=this.open_literature_search(window,cx){this.report(Err(error),"");}
                     cx.notify();

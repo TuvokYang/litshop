@@ -104,8 +104,20 @@ fn actual_workspace_acp_native_and_xml_share_exact_reviewed_authority()->Result<
     client.set_session_setup(AcpSessionSetup::new(Some(native),Some("Owned workspace fixture".into()))?
         .with_session_authority_guard(move||guard.authorized()))?;
     let session=client.new_session()?;
-    let turn=client.prompt(&session,&json!({"project_id":snapshot.id,"generation":snapshot.generation,"notes":evidence}).to_string())?;
+    let mut events=Vec::new();
+    let turn=client.prompt_with_events(&session,&json!({"project_id":snapshot.id,"generation":snapshot.generation,"notes":evidence}).to_string(),|event|events.push(event))?;
     ensure!(turn.text.contains("OWNED_WORKSPACE_VERIFIED"),"native ACP workspace turn not proven");
+    let artifacts=events.iter().filter_map(|e|match e{
+        litshop_plugins::acp::AcpEvent::NativeResearchReceipt{receipt,..}=>receipt.artifact.as_ref(),_=>None
+    }).collect::<Vec<_>>();
+    assert_eq!(artifacts.len(),2);
+    let created=artifacts.iter().find(|a|a.path=="results/a.txt").context("create artifact receipt missing")?;
+    assert!(lease.read_workspace_artifact((*created).clone()).is_err(),"deleted old artifact still opened");
+    let restored=artifacts.iter().find(|a|a.path=="results/restored.txt").context("restore artifact receipt missing")?;
+    let artifact=lease.read_workspace_artifact((*restored).clone())?;
+    assert_eq!(artifact.bytes(),b"fresh synthetic bytes");assert_eq!(artifact.change_mark(),None);
+    let serialized=serde_json::to_string(&artifacts)?;
+    assert!(!serialized.contains("fresh synthetic bytes")&&!serialized.contains(&project.workspace().to_string_lossy().to_string()));
     assert!(!project.workspace().join("results/a.txt").exists());
     assert!(!project.workspace().join("results/replay.txt").exists());
     assert!(!project.workspace().join("denied.txt").exists());

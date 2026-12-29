@@ -18,15 +18,15 @@ pub struct XmlToolCall {
     pub arguments: Value,
 }
 
-/// Supported subset intentionally excludes attachment upload, destructive
-/// trash, staged transfer and batch operations. Those have separate native
+/// Supported subset intentionally excludes attachment upload, permanent
+/// erasure, staged transfer and batch operations. Those have separate native
 /// review workflows; the XML adapter does not grant additional privileges.
 pub const XML_LITERATURE_TOOLS: &[&str] = &[
     "search_library", "get_item", "get_verified_excerpt",
     "get_attachment_info", "get_attachment_excerpt",
     "add_note", "update_item", "update_tags", "add_item",
     "get_citation_metadata","export_bibliography",
-    "list_item_children","update_note_text","update_annotation_comment",
+    "list_item_children","update_note_text","update_annotation_comment","delete_item",
 ];
 /// Complete static XML transport allowlist; actual review must still select
 /// exact names, and each call uses the same typed authority as ACP native.
@@ -41,11 +41,12 @@ pub const XML_RESEARCH_TOOLS: &[&str] = &[
     "call_reviewed_mcp_tool","read_reviewed_mcp_resource",
     "list_selected_browser_page","read_selected_browser_page",
     "get_citation_metadata","export_bibliography",
-    "list_item_children","update_note_text","update_annotation_comment",
+    "list_item_children","update_note_text","update_annotation_comment","delete_item",
     "list_study_tasks","get_study_task","list_study_task_history",
     "add_study_task","update_study_task","invalidate_study_task",
     "list_study_reference_candidates","link_study_reference","replace_study_reference",
     "list_study_task_checkpoints","append_study_task_checkpoint",
+    "complete","ask_question","phase_report",
 ];
 pub fn is_xml_research_tool(name: &str) -> bool { XML_RESEARCH_TOOLS.contains(&name) }
 
@@ -181,7 +182,7 @@ pub fn parse_tool_call(response: &str, allowed: &[&str]) -> Result<Option<XmlToo
     let allowed_keys: &[&str]=match name{
         "search_library"=>&["query"],
         "get_item"=>&["id"],
-        "get_citation_metadata"=>&["id","expected_revision"],
+        "get_citation_metadata"|"delete_item"=>&["id","expected_revision"],
         "export_bibliography"=>&["items","format"],
         "list_item_children"=>&["id","expected_revision","kind","offset","limit"],
         "update_note_text"=>&["id","expected_revision","note_id","note_sha256","text"],
@@ -201,9 +202,16 @@ pub fn parse_tool_call(response: &str, allowed: &[&str]) -> Result<Option<XmlToo
         "read_reviewed_mcp_resource"=>&["selection_id"],
         "list_selected_browser_page"=>&[],
         "read_selected_browser_page"=>&["offset","max_bytes"],
-        _=>crate::reference_wire::allowed_keys(name).or_else(||crate::todo_wire::allowed_keys(name)).or_else(||crate::workspace_wire::allowed_keys(name)).context("unsupported XML tool")?,
+        _=>crate::lifecycle_wire::allowed_keys(name).or_else(||crate::reference_wire::allowed_keys(name)).or_else(||crate::todo_wire::allowed_keys(name)).or_else(||crate::workspace_wire::allowed_keys(name)).context("unsupported XML tool")?,
     };
     ensure!(obj.keys().all(|key|allowed_keys.contains(&key.as_str())), "unknown XML tool argument property");
+    if name=="delete_item" {
+        let id=obj.get("id").and_then(Value::as_str).context("missing XML deletion item ID")?;
+        ensure!(uuid::Uuid::parse_str(id).is_ok_and(|u|!u.is_nil()&&u.to_string()==id),
+            "invalid canonical XML deletion item ID");
+        ensure!(obj.get("expected_revision").and_then(Value::as_u64).is_some_and(|r|r>0),
+            "missing or invalid XML deletion revision");
+    }
     // Mirror the restricted native schema's overlapping tags field. The
     // dispatcher independently repeats this test before native mutation review.
     ensure!(!matches!(name,"add_item"|"update_item")||!obj.contains_key("tags")||allowed.contains(&"update_tags"),"XML tag tool is not approved");
@@ -222,6 +230,7 @@ pub fn parse_tool_call(response: &str, allowed: &[&str]) -> Result<Option<XmlToo
     if crate::reference_wire::is_reference_tool(name){crate::reference_wire::parse(name,&arguments)?;}
     if crate::todo_wire::is_todo_tool(name){crate::todo_wire::parse(name,&arguments)?;}
     if crate::external_tool_wire::is_external_tool(name){crate::external_tool_wire::validate(name,&arguments)?;}
+    if crate::lifecycle_wire::is_tool(name){crate::lifecycle_wire::parse(name,&arguments)?;}
     Ok(Some(XmlToolCall{name:name.into(),id:id.into(),arguments}))
 }
 

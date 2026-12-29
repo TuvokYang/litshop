@@ -101,8 +101,8 @@ impl AgentWindow{
                             .child(div().text_xs().text_color(rgb(ds::MUTED)).child(i18n::compact(if default{"agent.settings.default"}else if p.enabled{"agent.settings.on"}else{"agent.settings.off"}))))
                         .on_click(cx.listener(move|this,_,window,cx|{let r=this.prepare_profile(Some(id.clone()),window,cx);this.report(r,cx);}))
                 }))
-                .children((edited.is_none()).then(||div().flex().items_center().gap_1().rounded_md().p_2().bg(rgb(0xE3ECFC))
-                    .child(ds::icon("compose",ds::ACCENT,18.)).child(div().truncate().text_sm().child(i18n::compact("agent.settings.new-profile"))))))
+                .children((edited.is_none()).then(||div().flex().items_center().rounded_md().p_2().bg(rgb(0xE3ECFC))
+                    .child(div().truncate().text_sm().child(i18n::compact("agent.settings.new-profile"))))))
             .child(div().flex().items_center().gap_1().child(ds::action("agent-profile-refresh","refresh",i18n::action("agent.refresh"),!is_compact)
                 .on_click(cx.listener(|this,_,window,cx|{let r=this.cancel_settings(window,cx);this.report(r,cx);}))));
         let test_ready=!dirty&&edited.is_some()&&self.form.enabled;

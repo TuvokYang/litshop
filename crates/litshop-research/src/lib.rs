@@ -7,12 +7,15 @@ pub mod study_tools;
 pub mod study_todo_tools;
 pub mod study_reference_tools;
 mod research_session;
+pub mod lifecycle_tools;
+pub mod lifecycle_archive;
 pub mod public_search;
 pub mod outbound_mcp;
 pub mod browser_tools;
 pub use research_session::ResearchSessionLease;
 pub mod study_workspace;
 pub mod study_workspace_tools;
+pub mod workspace_artifact;
 pub mod execution_availability;
 use tool_runtime::{ToolId,ToolSelection,LiteratureInvocation};
 mod scope;
@@ -154,6 +157,7 @@ enum ReadWitness {
     Source(AgentSourceSnapshot),
     AttachmentInfo(String,AgentAttachmentInfo),
     AttachmentExcerpt(String,AgentAttachmentSnapshot),
+    DeletedUnit(UnitManifest),
 }
 pub struct NativeResearchLease{authority:Arc<Authority>,defs:Vec<Value>,names:Vec<String>}
 impl NativeResearchLease{
@@ -194,6 +198,7 @@ impl NativeResearchLease{
                     ReadWitness::Source(s)=>{scope.ensure_id(&s.selection.unit_id)?;reader.revalidate_agent_source_exact(&s,approved,keys)?;}
                     ReadWitness::AttachmentInfo(id,s)=>{scope.ensure_id(&id)?;revalidate_attachment_info(&reader,&s,approved,keys)?;}
                     ReadWitness::AttachmentExcerpt(id,s)=>{scope.ensure_id(&id)?;revalidate_attachment_excerpt(&reader,&s,approved,keys)?;}
+                    ReadWitness::DeletedUnit(m)=>verify_deleted_receipt(&reader,&scope,&m)?,
                 }
             }
             ensure!(a.scope.effective(&reader)?.live_keys==scope.live_keys,"live collection scope changed before result release");
@@ -297,10 +302,11 @@ impl NativeResearchLease{
                     Ok((serde_json::to_value(&snapshot)?,vec![],Some(ReadWitness::AttachmentInfo(id,snapshot))))
                 }
             }
-            ToolId::AddNote|ToolId::UpdateTags|ToolId::UpdateItem|ToolId::AddItem|ToolId::UpdateNoteText|ToolId::UpdateAnnotationComment=>{
+            ToolId::AddNote|ToolId::UpdateTags|ToolId::UpdateItem|ToolId::AddItem|ToolId::UpdateNoteText|ToolId::UpdateAnnotationComment|ToolId::DeleteItem=>{
                 ensure!(a.write&&a.selection.contains(tool),"write not approved");
                 ensure!(!matches!(tool,ToolId::UpdateItem|ToolId::AddItem)||args.get("tags").is_none()||a.selection.contains(ToolId::UpdateTags),"tag replacement tool not approved");
                 let request=plan(a.clone(),&r,&scope,tool,args)?;
+                let deleted_witness=match &request.edit{Edit::Delete{tombstone}=>Some((**tombstone).clone()),_=>None};
                 let intended_id=request.id.clone();
                 let intended_revision=request.expected.map(|(r,_)|r.checked_add(1).context("revision overflow")).transpose()?.unwrap_or(1);
                 let result=(a.host.handler)(request)?;
@@ -313,6 +319,14 @@ impl NativeResearchLease{
                 // caller changed membership/revision again, fail closed;
                 // caller must inspect current state before retrying.
                 let after=a.scope.effective(&r)?;
+                if let Some(tombstone)=deleted_witness{
+                    ensure!(tombstone.id==id && result["deleted"]==true &&
+                        result["recoverable_revision"].as_u64()==tombstone.parent_revision,
+                        "native trash receipt differs");
+                    verify_deleted_receipt(&r,&after,&tombstone)?;
+                    return Ok((json!({"id":id,"revision":intended_revision,"committed":true,
+                        "deleted":true,"recoverable_revision":tombstone.parent_revision}),vec![],Some(ReadWitness::DeletedUnit(tombstone))));
+                }
                 let m=exact(&r,&after,&id)?;
                 ensure!(m.revision==intended_revision,"native write changed after commit");
                 Ok((json!({"id":m.id,"revision":m.revision,"committed":true}),vec![m],None))
@@ -329,6 +343,15 @@ fn exact(r:&LibraryReader,scope:&EffectiveScope<'_>,id:&str)->Result<UnitManifes
     let exact=rows.pop().context("item missing")?;
     ensure!(digest(&m)?==digest(&exact)?,"item changed while verifying current scope");
     Ok(exact)
+}
+// Only the tombstone created by this exact approved write can witness a
+// minimal receipt. It does not extend ordinary read authority into trash.
+fn verify_deleted_receipt(r:&LibraryReader,scope:&EffectiveScope<'_>,expected:&UnitManifest)->Result<()>{
+    scope.ensure_id(&expected.id)?;
+    ensure!(expected.deleted && scope.live_keys.as_ref().is_none_or(|keys|expected.metadata.collections.iter().any(|k|keys.contains(k))),
+        "deleted receipt outside reviewed scope");
+    ensure!(r.load(&expected.id)?==*expected,"deleted revision changed after write");
+    Ok(())
 }
 fn digest(m:&UnitManifest)->Result<[u8;32]>{Ok(Sha256::digest(serde_json::to_vec(m)?).into())}
 fn verify_current(r:&LibraryReader,scope:&EffectiveScope<'_>,ms:&[UnitManifest])->Result<()>{
@@ -350,7 +373,7 @@ fn project(m:&UnitManifest)->Value{
 fn string(a:&Value,k:&str,limit:usize)->Result<String>{let s=a[k].as_str().context("invalid text argument")?;ensure!(s.len()<=limit&&!s.contains('\0'),"invalid text length");Ok(s.to_owned())}
 fn positive(a:&Value,key:&str)->Result<u64>{let v=a[key].as_u64().context("invalid positive integer argument")?;ensure!(v>0,"integer must be positive");Ok(v)}
 fn tags(a:&Value)->Result<Vec<String>>{let list=a["tags"].as_array().context("invalid tags")?;ensure!(list.len()<=128,"tag count");list.iter().map(|v|{let s=v.as_str().context("invalid tag")?;ensure!(!s.trim().is_empty()&&s.len()<=256&&!s.chars().any(char::is_control),"invalid tag");Ok(s.to_owned())}).collect()}
-enum Edit{Note(String),NoteText{note_id:String,sha:String,text:String},AnnotationComment{annotation_id:String,annotation_sha:String,attachment_id:String,version:u64,sha:String,comment:String},Fields(Option<String>,Metadata),Create(String,Metadata)}
+enum Edit{Note(String),NoteText{note_id:String,sha:String,text:String},AnnotationComment{annotation_id:String,annotation_sha:String,attachment_id:String,version:u64,sha:String,comment:String},Fields(Option<String>,Metadata),Create(String,Metadata),Delete{tombstone:Box<UnitManifest>}}
 pub struct ResearchWriteRequest{authority:Arc<Authority>,tool:ToolId,id:Option<String>,expected:Option<(u64,[u8;32])>,edit:Edit,review:Value,deadline:Instant}
 impl ResearchWriteRequest{
     pub fn review(&self)->&Value{&self.review}
@@ -384,6 +407,9 @@ impl ResearchWriteRequest{
         a.host.audit(&a.id,self.tool.name(),"native_apply_approved")?;
         // The audit fsync may block. Repeat the exact current authority check
         // immediately afterward, before invoking the sole native writer.
+        // Deletion must preserve a verified recoverable unit, and this
+        // potentially expensive verification precedes the final scope/guard.
+        if matches!(&self.edit,Edit::Delete{..}){library.verify_unit(self.id.as_deref().context("review ID missing")?)?;}
         let final_scope=a.scope.effective(&reader)?;
         if let Some(id)=&self.id{
             final_scope.ensure_id(id)?;
@@ -401,6 +427,14 @@ impl ResearchWriteRequest{
             Edit::AnnotationComment{annotation_id,annotation_sha,attachment_id,version,sha,comment}=>{let id=self.id.context("review ID missing")?;let(rev,digest)=self.expected.context("review missing")?;library.update_reviewed_agent_annotation_comment(&id,rev,digest,&annotation_id,&annotation_sha,&attachment_id,version,&sha,&comment,&||review_current()&&!a.cancelled.load(Ordering::Acquire)&&Instant::now()<self.deadline&&a.check(*l).is_ok())?;id}
             Edit::Fields(title,meta)=>{let id=self.id.context("review ID missing")?;library.set_item_fields(&id,self.expected.unwrap().0,title.as_deref(),meta)?;id}
             Edit::Create(title,meta)=>library.create_with_metadata(&title,meta)?,
+            Edit::Delete{tombstone}=>{
+                let id=self.id.context("review ID missing")?;
+                library.delete(&id)?;
+                ensure!(library.load(&id)?==*tombstone,"trash write differs from reviewed revision");
+                a.host.audit(&a.id,self.tool.name(),"committed")?;
+                return Ok(json!({"id":id,"revision":tombstone.revision,"committed":true,
+                    "deleted":true,"recoverable_revision":tombstone.parent_revision}));
+            }
         };
         let m=library.load(&id)?;
         a.host.audit(&a.id,self.tool.name(),"committed")?;
@@ -426,6 +460,16 @@ fn plan(a:Arc<Authority>,r:&LibraryReader,scope:&EffectiveScope<'_>,tool:ToolId,
         ensure!(rev==m.revision,"stale item");
         let mut child_old=None;
         let edit=match tool{
+            ToolId::DeleteItem=>{
+                let mut tombstone=m.clone();
+                tombstone.parent_revision=Some(rev);
+                tombstone.revision=rev.checked_add(1).context("revision overflow")?;
+                tombstone.deleted=true;
+                child_old=Some(json!({"title":m.title,"revision":rev,"deleted":false,
+                    "doi":m.metadata.doi,"attachments":m.attachments.len(),"notes":m.notes.len(),
+                    "annotations":m.annotations.len()}));
+                Edit::Delete{tombstone:Box::new(tombstone)}
+            }
             ToolId::UpdateNoteText=>{
                 let note_id=string(args,"note_id",36)?;let sha=string(args,"note_sha256",64)?;let text=string(args,"text",65536)?;
                 let note=m.notes.iter().find(|n|n.id==note_id).context("note unavailable")?;
@@ -450,7 +494,10 @@ fn plan(a:Arc<Authority>,r:&LibraryReader,scope:&EffectiveScope<'_>,tool:ToolId,
         let mut old=json!({"title":m.title,"tags":m.metadata.tags,"doi":m.metadata.doi,"date":m.metadata.date,"publication":m.metadata.publication,"item_type":m.metadata.item_type,"abstract_text":m.metadata.abstract_text});
         old.as_object_mut().unwrap().retain(|k,_|args.get(k).is_some()||k=="title");
         if let Some(value)=child_old{old=value;}
-        let review=json!({"action":name,"id":id,"expected_revision":rev,"old":old,"new":args});
+        let review=if tool==ToolId::DeleteItem{
+            json!({"action":name,"id":id,"expected_revision":rev,"old":old,
+                "new":{"deleted":true,"recoverable_revision":rev,"permanent_erasure":false}})
+        }else{json!({"action":name,"id":id,"expected_revision":rev,"old":old,"new":args})};
         (Some(id),Some((rev,digest(&m)?)),edit,review)
     };
     ensure!(serde_json::to_vec(&review)?.len()<=CAP,"review too large");
@@ -471,6 +518,137 @@ mod tests{
         let mut lib=Library::open(&root)?;
         let id=lib.create_with_metadata("Native paper",Metadata{abstract_text:Some("原始摘要".into()),extra:std::collections::BTreeMap::from([("secret".into(),"/private/location".into())]),..Default::default()})?;
         Ok((tmp,Arc::new(Mutex::new(lib)),id,root))
+    }
+    #[test]
+    fn delete_item_requires_explicit_scoped_review_and_preserves_complete_history()->Result<()>{
+        use litshop_plugins::research_xml::parse_tool_call;
+        let (tmp,lib,id,root)=initialized()?;
+        let (private,original,source_path,source_bytes)={
+            let mut library=lib.lock().unwrap();
+            let private=library.create("Out of scope specimen")?;
+            let file=tmp.path().join("evidence.txt");fs::write(&file,b"original source payload")?;
+            library.add_attachment(&id,&file)?;
+            library.add_note(&id,"retained note")?;
+            let attachment_id=library.load(&id)?.attachments[0].id.clone();
+            library.add_annotation(&id,litshop_core::AnnotationInput{
+                attachment_id,kind:"highlight".into(),text:"quoted source".into(),comment:"retained comment".into(),
+                page:None,timestamp_ms:None,anchor:json!({}),color:None})?;
+            library.verify_unit(&id)?;
+            let original=library.load(&id)?;
+            let path=root.join("units").join(&id).join(&original.attachments[0].relative_path);
+            let bytes=fs::read(&path)?;
+            (private,original,path,bytes)
+        };
+        let rev=original.revision;
+        let approvals=Arc::new(AtomicBool::new(false));let approvals_inner=approvals.clone();
+        let reviews=Arc::new(std::sync::atomic::AtomicUsize::new(0));let reviews_inner=reviews.clone();
+        let stale=Arc::new(AtomicBool::new(false));let stale_inner=stale.clone();
+        let writer=lib.clone();
+        let host=ResearchHost::new(root.clone(),move|request|{
+            reviews_inner.fetch_add(1,Ordering::SeqCst);
+            let review=request.review();
+            assert_eq!(review["action"],"delete_item");
+            assert_eq!(review["old"]["deleted"],false);
+            assert_eq!(review["new"]["deleted"],true);
+            assert_eq!(review["new"]["permanent_erasure"],false);
+            assert_eq!(review["old"]["attachments"],1);
+            assert_eq!(review["old"]["notes"],1);
+            assert_eq!(review["old"]["annotations"],1);
+            if !approvals_inner.load(Ordering::SeqCst){return Err(litshop_plugins::acp::native_research_denied());}
+            request.apply_guarded(&mut writer.lock().unwrap(),&||!stale_inner.load(Ordering::SeqCst))
+        })?;
+        let names=BTreeSet::from(["get_item".to_owned(),"delete_item".to_owned()]);
+        let args=json!({"id":id,"expected_revision":rev});
+        let legacy=host.issue(host.prepare(true,"Legacy no delete")?,true)?;
+        assert!(!legacy.tool_names().iter().any(|n|n=="delete_item"));
+        assert!(legacy.call_tool("delete_item",&args).is_err());
+        assert!(host.prepare_restricted(false,"Read only",None,&names).is_err());
+        let scope=ResearchScopeRequest::SelectedItems{ids:BTreeSet::from([id.clone()])};
+        let lease=host.issue(host.prepare_restricted(true,"Delete review",Some(scope),&names)?,true)?;
+        assert!(lease.call_tool("delete_item",&json!({"id":private,"expected_revision":1})).is_err());
+        assert!(lease.call_tool("delete_item",&json!({"id":id,"expected_revision":rev-1})).is_err());
+        assert!(lease.call_tool("delete_item",&json!({"id":id,"expected_revision":rev,"permanent":true})).is_err());
+        assert_eq!(reviews.load(Ordering::SeqCst),0);
+        // Explicit refusal and expired final owner guard leave source untouched.
+        assert!(lease.call_tool("delete_item",&args).is_err());
+        approvals.store(true,Ordering::SeqCst);
+        stale.store(true,Ordering::SeqCst);
+        assert!(lease.call_tool("delete_item",&args).is_err());
+        assert_eq!(lib.lock().unwrap().load(&id)?,original);
+        stale.store(false,Ordering::SeqCst);
+        let xml=format!(r#"<tool_call name="delete_item" id="trash-1"><arguments>{{&quot;id&quot;:&quot;{id}&quot;,&quot;expected_revision&quot;:{rev}}}</arguments></tool_call>"#);
+        let parsed=parse_tool_call(&xml,&["delete_item"])?.context("missing XML deletion")?;
+        assert!(parse_tool_call(&xml,&["get_item"]).is_err());
+        let incomplete=r#"<tool_call name="delete_item" id="bad"><arguments>{&quot;id&quot;:&quot;bad&quot;}</arguments></tool_call>"#;
+        assert!(parse_tool_call(incomplete,&["delete_item"]).is_err());
+        assert_eq!(parsed.arguments,args);
+        let receipt=lease.call_tool(&parsed.name,&parsed.arguments)?;
+        assert_eq!(receipt,json!({"id":id,"revision":rev+1,"committed":true,"deleted":true,"recoverable_revision":rev}));
+        assert_eq!(reviews.load(Ordering::SeqCst),3);
+        assert!(lease.call_tool("delete_item",&args).is_err());
+        assert!(lease.call_tool("get_item",&json!({"id":id})).is_err());
+        let mut library=lib.lock().unwrap();
+        let mut expected=original.clone();expected.deleted=true;expected.parent_revision=Some(rev);expected.revision=rev+1;
+        assert_eq!(library.load(&id)?,expected);
+        assert_eq!(library.load_revision(&id,rev)?,original);
+        assert!(!library.load(&private)?.deleted);
+        assert_eq!(fs::read(&source_path)?,source_bytes);
+        library.verify_unit(&id)?;
+        library.rebuild_index()?;
+        assert!(library.list()?.iter().all(|m|m.id!=id));
+        assert!(library.list_deleted_page(None,32)?.items.iter().any(|m|m.id==id&&m.revision==rev+1));
+        library.restore_revision(&id,rev)?;
+        let restored=library.load(&id)?;
+        assert!(!restored.deleted);
+        assert_eq!(restored.revision,rev+2);
+        assert_eq!(restored.attachments,original.attachments);
+        assert_eq!(restored.notes,original.notes);
+        assert_eq!(restored.annotations,original.annotations);
+        assert_eq!(library.load_revision(&id,rev+1)?,expected);
+        assert_eq!(fs::read(&source_path)?,source_bytes);
+        library.rebuild_index()?;
+        assert!(library.list()?.iter().any(|m|m.id==id));
+        library.verify_unit(&id)?;
+        Ok(())
+    }
+    #[test]
+    fn delete_item_review_rechecks_live_collection_and_retains_membership()->Result<()>{
+        let (_tmp,lib,id,root)=initialized()?;
+        let (collection,key,rev)={
+            let mut library=lib.lock().unwrap();
+            let collection=library.create_collection(0,"Reviewed",None)?;
+            library.set_collection_membership(&id,1,&collection,true)?;
+            let key=litshop_core::collection_membership_key(&collection)?;
+            let rev=library.load(&id)?.revision;
+            (collection,key,rev)
+        };
+        let mutate=Arc::new(AtomicBool::new(true));let mutate_inner=mutate.clone();
+        let writer=lib.clone();let collection_copy=collection.clone();let id_copy=id.clone();
+        let host=ResearchHost::new(root,move|request|{
+            let mut library=writer.lock().unwrap();
+            if mutate_inner.load(Ordering::SeqCst){
+                let rev=library.load(&id_copy)?.revision;
+                library.set_collection_membership(&id_copy,rev,&collection_copy,false)?;
+            }
+            request.apply(&mut library)
+        })?;
+        let scope=ResearchScopeRequest::Collections{keys:BTreeSet::from([key.clone()])};
+        let names=BTreeSet::from(["delete_item".to_owned()]);
+        let lease=host.issue(host.prepare_restricted(true,"Collection trash",Some(scope),&names)?,true)?;
+        assert!(lease.call_tool("delete_item",&json!({"id":id,"expected_revision":rev})).is_err());
+        let rev={
+            let mut library=lib.lock().unwrap();
+            let m=library.load(&id)?;
+            assert!(!m.deleted);
+            library.set_collection_membership(&id,m.revision,&collection,true)?;
+            library.load(&id)?.revision
+        };
+        mutate.store(false,Ordering::SeqCst);
+        let result=lease.call_tool("delete_item",&json!({"id":id,"expected_revision":rev}))?;
+        assert_eq!(result["deleted"],true);
+        let m=lib.lock().unwrap().load(&id)?;
+        assert!(m.deleted&&m.metadata.collections.contains(&key));
+        Ok(())
     }
     #[test]
     fn native_and_xml_transport_share_exact_registry_and_writer_admission()->Result<()>{

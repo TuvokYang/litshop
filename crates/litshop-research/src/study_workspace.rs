@@ -378,6 +378,18 @@ impl WorkspaceLease {
             bail!("secure workspace operations unavailable")
         }
     }
+    /// Owner-only exact committed artifact read. The same confined handle
+    /// backend verifies the durable transaction and, for a replacement, its
+    /// retained original bytes. No history or host path is exposed to Agent.
+    pub(crate) fn read_committed_artifact(&self,id:Uuid,path:&RelativePath,sha:&str,max:usize)
+        ->Result<(MutationReceipt,WorkspaceRead,Option<Vec<u8>>)>{
+        self.allow(self.rights.read)?;valid_sha(sha)?;
+        ensure!((1..=MAX_READ_BYTES).contains(&max),"invalid artifact bound");
+        #[cfg(any(target_os="linux",windows))]
+        {self.inner.read_committed_artifact(self,id,path,sha,max)}
+        #[cfg(not(any(target_os="linux",windows)))]
+        {let _=(id,path,sha,max);bail!("secure workspace operations unavailable")}
+    }
     pub fn review_write(
         &self,
         path: &RelativePath,
@@ -1606,6 +1618,28 @@ mod linux {
                 Err(e) => return Err(e.into()),
             };
             Ok((tx, intent, committed))
+        }
+        pub(super) fn read_committed_artifact(&self,lease:&WorkspaceLease,id:Uuid,path:&RelativePath,sha:&str,max:usize)
+            ->Result<(MutationReceipt,WorkspaceRead,Option<Vec<u8>>)>{
+            let _gate=self.gate.lock().map_err(|_|anyhow!("workspace gate unavailable"))?;
+            self.verify(lease)?;
+            let (tx,receipt,committed)=self.transaction_record(lease,id)?;
+            ensure!(committed&&receipt.target==path.as_str()&&receipt.after_sha256.as_deref()==Some(sha)&&
+                matches!(receipt.kind,MutationKind::Create|MutationKind::Replace|MutationKind::Restore),"artifact committed receipt mismatch");
+            let (parent,name)=self.parent(path)?;
+            let (current,bytes)=capture(&parent,&name,Some((0,max)))?;
+            ensure!(current.sha256==sha&&current.size==bytes.len() as u64,"artifact revision changed or exceeds bound");
+            let before=if receipt.kind==MutationKind::Replace{
+                let (previous,data)=capture(&tx,CONTENT,Some((0,max)))?;
+                ensure!(receipt.before_sha256.as_deref()==Some(previous.sha256.as_str()),"retained artifact digest mismatch");
+                (previous.size==data.len() as u64).then_some(data)
+            }else{None};
+            let (again_current,_)=capture(&parent,&name,None)?;
+            ensure!(again_current==current,"artifact changed during retained revision read");
+            self.verify(lease)?;self.verify_parent(path,&parent)?;
+            let (_,again,done)=self.transaction_record(lease,id)?;
+            ensure!(done&&again==receipt,"artifact committed receipt changed");
+            Ok((receipt,WorkspaceRead{path:path.as_str().into(),offset:0,bytes,total_bytes:current.size,sha256:current.sha256},before))
         }
         pub(super) fn transactions(
             &self,

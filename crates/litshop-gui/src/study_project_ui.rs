@@ -5,6 +5,10 @@
 use super::*;
 use gpui_component::Disableable;
 use std::path::Path;
+use litshop_research::study_scheduler::{StudyDashboard, read_study_dashboard};
+use litshop_plugins::turn_telemetry::{TurnStatistics,TurnTelemetryRecord,TurnTelemetryStore};
+#[path="study_dashboard_ui.rs"]
+pub(super) mod dashboard;
 
 // The store is independent of the literature index; use the current
 // authoritative manifests only for explicit, selected owner actions.
@@ -23,12 +27,16 @@ struct ProjectRow {
     root: PathBuf,
     name: String,
     id: String,
+    dashboard: Option<StudyDashboard>,
+    statistics:BTreeMap<String,TurnStatistics>,
 }
 #[derive(Clone)]
 struct OpenProject {
     root: PathBuf,
     workspace: PathBuf,
     snapshot: StudySnapshot,
+    dashboard: Option<StudyDashboard>,
+    statistics:BTreeMap<String,TurnStatistics>,
 }
 
 enum ProjectReply {
@@ -72,6 +80,11 @@ pub(super) struct ProjectUi {
     project_page: usize,
     history_page: usize,
     expanded: Option<String>,
+    expanded_projects: BTreeSet<PathBuf>,
+    graph_project: Option<PathBuf>,
+    selected_tree_task: Option<String>,
+    open_task_requested:bool,
+    todo_collapsed: bool,
 }
 pub(super) enum AgentRoleOp{
     Declare{role:StudyAgentRole,name:String,profile:AgentProfile},
@@ -121,6 +134,8 @@ impl ProjectUi {
             root: project.root.clone(),
             name: project.snapshot.name.clone(),
             id: project.snapshot.id.to_string(),
+            dashboard: project.dashboard.clone(),
+            statistics:project.statistics.clone(),
         };
         if let Some(existing) = self.rows.iter_mut().find(|r| r.root == row.root) {
             *existing = row;
@@ -300,12 +315,34 @@ impl ProjectUi {
     }
 }
 
-fn opened(store: &StudyProject) -> Result<OpenProject> {
+fn matching_statistics(data:&StudyDashboard,records:&BTreeMap<String,TurnTelemetryRecord>)->BTreeMap<String,TurnStatistics>{
+    data.timelines.iter().filter_map(|(id,t)|{
+        let run=t.last_run.as_ref()?;let agent=t.last_agent.as_ref()?;let r=records.get(run)?;
+        (r.local_session_id==*run&&r.profile_id==agent.profile_id&&r.profile_revision==agent.profile_revision&&r.executable_sha256==agent.executable_sha256)
+            .then(||(id.clone(),r.statistics.clone()))
+    }).collect()
+}
+fn read_statistics(data:impl Iterator<Item=String>)->BTreeMap<String,TurnTelemetryRecord>{
+    let runs=data.take(4096).collect::<BTreeSet<_>>();
+    if runs.is_empty(){return BTreeMap::new()}
+    TurnTelemetryStore::default_device().and_then(|store|store.latest_for_sessions(&runs)).unwrap_or_default()
+}
+fn opened_without_stats(store:&StudyProject)->Result<OpenProject>{
     Ok(OpenProject {
         root: store.root().to_path_buf(),
         workspace: store.workspace().to_path_buf(),
         snapshot: store.snapshot()?,
+        dashboard: read_study_dashboard(&store.root().join("schedule")).ok(),
+        statistics:BTreeMap::new(),
     })
+}
+fn opened(store: &StudyProject) -> Result<OpenProject> {
+    let mut result=opened_without_stats(store)?;
+    if let Some(data)=result.dashboard.as_ref(){
+        let records=read_statistics(data.timelines.values().filter_map(|t|t.last_run.clone()));
+        result.statistics=matching_statistics(data,&records);
+    }
+    Ok(result)
 }
 fn catalog(library: &Path, active: Option<&Path>) -> Result<ProjectReply> {
     let base = default_project_base()?;
@@ -314,12 +351,14 @@ fn catalog(library: &Path, active: Option<&Path>) -> Result<ProjectReply> {
     let mut unavailable = 0;
     let mut selected = None;
     for root in paths {
-        match StudyProject::open(&root, library).and_then(|p| opened(&p)) {
+        match StudyProject::open(&root, library).and_then(|p| opened_without_stats(&p)) {
             Ok(project) => {
                 rows.push(ProjectRow {
                     root: project.root.clone(),
                     name: project.snapshot.name.clone(),
                     id: project.snapshot.id.to_string(),
+                    dashboard: project.dashboard.clone(),
+                    statistics:BTreeMap::new(),
                 });
                 if active.is_some_and(|p| p == project.root) {
                     selected = Some(project);
@@ -327,6 +366,13 @@ fn catalog(library: &Path, active: Option<&Path>) -> Result<ProjectReply> {
             }
             Err(_) => unavailable += 1,
         }
+    }
+    let records=read_statistics(rows.iter().filter_map(|r|r.dashboard.as_ref()).flat_map(|d|d.timelines.values().filter_map(|t|t.last_run.clone())));
+    for row in &mut rows{
+        if let Some(data)=&row.dashboard{row.statistics=matching_statistics(data,&records);}
+    }
+    if let Some(active)=selected.as_mut(){
+        if let Some(row)=rows.iter().find(|r|r.root==active.root){active.statistics=row.statistics.clone();}
     }
     rows.sort_by(|a, b| {
         a.name
@@ -342,14 +388,11 @@ fn catalog(library: &Path, active: Option<&Path>) -> Result<ProjectReply> {
 }
 fn mutation_reply(store: &StudyProject, result: Result<StudySnapshot>) -> Result<ProjectReply> {
     match result {
-        Ok(snapshot) => Ok(ProjectReply::Written {
-            project: OpenProject {
-                root: store.root().to_path_buf(),
-                workspace: store.workspace().to_path_buf(),
-                snapshot,
-            },
-            notice: None,
-        }),
+        Ok(snapshot) => {
+            let dashboard=read_study_dashboard(&store.root().join("schedule")).ok();
+            let statistics=dashboard.as_ref().map(|d|matching_statistics(d,&read_statistics(d.timelines.values().filter_map(|t|t.last_run.clone())))).unwrap_or_default();
+            Ok(ProjectReply::Written { project:OpenProject{root:store.root().to_path_buf(),workspace:store.workspace().to_path_buf(),snapshot,dashboard,statistics}, notice:None })
+        },
         Err(error) => {
             // A concurrent window or a stopped prefix may have advanced the
             // generation. Reload truthful state; never automatically submit a
@@ -554,57 +597,20 @@ impl AgentWindow {
         let blocked = blocked || self.managed_root_form.is_some() || self.verification.is_some();
         blocked
     }
-    fn show_projects(&mut self, cx: &mut Context<Self>) {
-        if self.project_navigation_blocked() {
-            return;
-        }
-        self.project_ui.open = true;
-        if !self.project_ui.loaded && !self.project_ui.busy() {
+    pub(super) fn ensure_project_catalog(&mut self) {
+        if !self.project_ui.loaded && !self.project_ui.busy() && self.project_ui.error.is_none() {
             let result = self.project_ui.refresh(self.library_root.clone());
             self.project_ui.report(result);
         }
-        cx.notify();
     }
-    pub(super) fn render_project_navigation(&self, cx: &mut Context<Self>) -> Div {
-        div()
-            .h(px(34.))
-            .flex_shrink_0()
-            .px_3()
-            .flex()
-            .items_center()
-            .gap_1()
-            .border_b_1()
-            .border_color(rgb(0xEEEEEF))
-            .bg(rgb(0xFAFAFB))
-            .child(
-                ds::action(
-                    "study-nav-projects",
-                    "folder",
-                    i18n::selected(i18n::action("study.projects"), self.project_ui.open),
-                    true,
-                )
-                .on_click(cx.listener(|this, _, _, cx| this.show_projects(cx))),
-            )
-            .child(
-                ds::action(
-                    "study-nav-conversations",
-                    "chat",
-                    i18n::selected(i18n::action("study.conversations"), !self.project_ui.open),
-                    true,
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if !this.project_navigation_blocked() && !this.scheduler_ui.is_open() {
-                        this.project_ui.open = false;
-                        cx.notify();
-                    }
-                })),
-            )
-            .child(div().flex_1().min_w_0())
-            .children(
-                self.project_ui
-                    .busy()
-                    .then(|| muted(i18n::text("study.busy"))),
-            )
+    pub(super) fn conversation_navigation_enabled(&self) -> bool {
+        !self.project_navigation_blocked() && !self.scheduler_ui.navigation_blocked()
+            && !self.project_ui.busy() && self.project_ui.form.is_none()
+    }
+    pub(super) fn leave_project_view(&mut self) {
+        self.project_ui.open = false;
+        self.project_ui.selected_tree_task=None;
+        self.project_ui.open_task_requested=false;
     }
     fn project_form(&mut self, edit: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.project_navigation_blocked()
@@ -628,6 +634,7 @@ impl AgentWindow {
         } else {
             (FormTarget::New, String::new(), String::new())
         };
+        self.project_ui.open = true;
         self.project_ui.form = Some(ProjectForm {
             target,
             name: input_hint(window, cx, 1, &name, i18n::text("study.name")),
@@ -724,49 +731,62 @@ impl AgentWindow {
                     ),
             )
     }
-    pub(super) fn render_study_projects(&self, narrow: bool, cx: &mut Context<Self>) -> Div {
-        if self.scheduler_ui.is_open(){return self.render_scheduler_board(cx);}
+    fn project_dashboard(&self, row: &ProjectRow)->Option<StudyDashboard> {
+        self.scheduler_ui.dashboard_for(&row.root).or_else(||row.dashboard.clone())
+    }
+    pub(super) fn render_research_graph_body(&self,cx:&mut Context<Self>)->Option<Div>{
+        let root=self.project_ui.graph_project.as_ref()?;
+        let row=self.project_ui.rows.iter().find(|r| &r.root==root)?;
+        let data=self.project_dashboard(row);
+        let mut stats=row.statistics.clone();
+        stats.extend(self.scheduler_ui.statistics_for(&row.root));
+        Some(dashboard::render_graph_body(data.as_ref(),&stats,cx))
+    }
+    pub(super) fn research_graph_title(&self)->Option<String>{
+        let root=self.project_ui.graph_project.as_ref()?;
+        self.project_ui.rows.iter().find(|r|&r.root==root).map(|r|r.name.clone())
+    }
+    pub(super) fn close_research_graph(&mut self){self.project_ui.graph_project=None;}
+    pub(super) fn expand_project_tree(&mut self,root:&Path){
+        self.project_ui.expanded_projects.insert(root.to_path_buf());
+    }
+    pub(super) fn refresh_project_tree(&mut self){
+        if !self.project_ui.busy(){
+            let r=self.project_ui.refresh(self.library_root.clone());self.project_ui.report(r);
+        }
+    }
+    pub(super) fn research_graph_open(&self)->bool{
+        self.project_ui.graph_project.is_some()
+    }
+    pub(super) fn render_project_sidebar(&self, cx: &mut Context<Self>) -> Div {
         let state = &self.project_ui;
-        let enabled = !state.busy() && state.form.is_none();
+        let enabled = self.conversation_navigation_enabled();
         let pages = state.rows.len().div_ceil(PROJECTS_PAGE).max(1);
         let page = state.project_page.min(pages - 1);
-        let side = div()
-            .w(px(if narrow { 160. } else { 220. }))
-            .h_full()
+        div()
+            .w_full()
             .flex_shrink_0()
             .min_h_0()
             .flex()
             .flex_col()
-            .bg(rgb(0xF7F7F8))
-            .border_r_1()
-            .border_color(rgb(0xEAEAEA))
-            .p_2()
-            .gap_2()
+            .gap_1()
             .child(
                 div()
                     .flex()
                     .items_center()
                     .gap_1()
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_sm()
-                            .font_weight(gpui::FontWeight::SEMIBOLD)
-                            .px_1()
-                            .child(i18n::text("study.projects")),
-                    )
+                    .child(div().flex_1().min_w_0())
                     .child(
                         compact(enabled, "study-new", "folder-add", "study.create").on_click(
-                            cx.listener(|this, _, window, cx| this.project_form(false, window, cx)),
+                            cx.listener(|this, _, window, cx| {
+                                if this.conversation_navigation_enabled() { this.project_form(false, window, cx); }
+                            }),
                         ),
                     )
                     .child(
                         compact(enabled, "study-reload", "refresh", "study.reload").on_click(
                             cx.listener(|this, _, _, cx| {
-                                if this.project_ui.busy()
-                                    || this.project_ui.form.is_some()
-                                    || this.project_navigation_blocked()
+                                if !this.conversation_navigation_enabled()
                                 {
                                     return;
                                 }
@@ -777,10 +797,10 @@ impl AgentWindow {
                         ),
                     ),
             )
-            .child(
+            .children((!state.rows.is_empty()).then(||
                 div()
                     .id("study-project-list")
-                    .flex_1()
+                    .max_h(px(320.))
                     .min_h_0()
                     .overflow_y_scroll()
                     .flex()
@@ -794,54 +814,71 @@ impl AgentWindow {
                             .skip(page * PROJECTS_PAGE)
                             .take(PROJECTS_PAGE)
                             .map(|(index, row)| {
-                                let root = row.root.clone();
-                                let active =
-                                    state.current.as_ref().is_some_and(|p| p.root == row.root);
-                                let title = approval_visible(&row.name);
-                                let tip: SharedString = format!("{}\n{}", title, row.id).into();
-                                div()
-                                    .id(("study-project-row", index))
-                                    .min_w_0()
-                                    .flex()
-                                    .items_center()
-                                    .gap_2()
-                                    .px_2()
-                                    .py_2()
-                                    .rounded_md()
-                                    .when(active, |d| d.bg(rgb(0xE6E7E9)))
-                                    .when(enabled, |d| {
-                                        d.tab_index(0)
-                                            .cursor_pointer()
-                                            .hover(|s| s.bg(rgb(0xEBECEE)))
-                                    })
-                                    .tooltip(move |window, cx| {
-                                        gpui_component::tooltip::Tooltip::new(tip.clone())
-                                            .build(window, cx)
-                                    })
-                                    .child(ds::icon(
-                                        "folder",
-                                        if active { ds::ACCENT } else { ds::MUTED },
-                                        17.,
-                                    ))
-                                    .child(
-                                        div().min_w_0().flex_1().truncate().text_sm().child(title),
-                                    )
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if this.project_ui.busy()
-                                            || this.project_ui.form.is_some()
-                                            || this.project_navigation_blocked()
-                                        {
-                                            return;
-                                        }
-                                        let result = this
-                                            .project_ui
-                                            .select(this.library_root.clone(), root.clone());
-                                        this.project_ui.report(result);
-                                        cx.notify();
+                                let root=row.root.clone();
+                                let root_select=root.clone();
+                                let root_toggle=root.clone();
+                                let root_graph=root.clone();
+                                let active=state.open && state.current.as_ref().is_some_and(|p|p.root==row.root);
+                                let expanded=state.expanded_projects.contains(&root);
+                                let graph=state.graph_project.as_ref()==Some(&root);
+                                let data=self.project_dashboard(row);
+                                let title=approval_visible(&row.name);
+                                let tip:SharedString=format!("{}\n{}",title,row.id).into();
+                                div().flex().flex_col().gap_1()
+                                    .child(div().flex().items_center().gap_1().rounded_md()
+                                        .when(active,|d|d.bg(rgb(0xE6E7E9)))
+                                        .child(compact(true,("study-tree-toggle",index),if expanded{"chevron-down"}else{"chevron-right"},"study.projects")
+                                            .on_click(cx.listener(move|this,_,_,cx|{
+                                                if !this.project_ui.expanded_projects.remove(&root_toggle){this.project_ui.expanded_projects.insert(root_toggle.clone());}
+                                                cx.notify();
+                                            })))
+                                        .child(div().id(("study-project-row",index)).flex_1().min_w_0().tab_index(0)
+                                            .flex().items_center().gap_1().cursor_pointer().px_1().py_1()
+                                            .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
+                                            .child(ds::icon("folder",if active{ds::ACCENT}else{ds::MUTED},16.))
+                                            .child(div().flex_1().min_w_0().truncate().text_sm().child(title))
+                                            .children(data.as_ref().map(|d|{let (done,total)=d.progress();muted(format!("{done}/{total}"))}))
+                                            .on_click(cx.listener(move|this,_,_,cx|{
+                                                if !this.conversation_navigation_enabled(){return;}
+                                                let r=this.project_ui.select(this.library_root.clone(),root_select.clone());
+                                                if r.is_ok(){this.project_ui.open=true;this.project_ui.selected_tree_task=None;this.project_ui.open_task_requested=false;}
+                                                this.project_ui.report(r);cx.notify();
+                                            })))
+                                        .child(compact(true,("study-tree-graph",index),"grid","study.task.board")
+                                            .when(graph,|el|el.bg(rgb(0xE4EDFA)))
+                                            .on_click(cx.listener(move|this,_,_,cx|{
+                                                this.project_ui.graph_project=Some(root_graph.clone());
+                                                this.select_research_graph_tab();
+                                                cx.notify();
+                                            }))))
+                                    .children(expanded.then(|| {
+                                        let tasks=data.as_ref().map(|d|d.schedule.tasks.as_slice()).unwrap_or_default();
+                                        div().flex().flex_col().pl_3().gap_1().children(tasks.iter().map(|t|{
+                                            let task_id=t.id.clone();let project_root=root.clone();
+                                            let chosen=active&&(state.selected_tree_task.as_ref()==Some(&task_id)||self.scheduler_ui.tree_selection(&root)==Some(task_id.as_str()));
+                                            let (done,total)=data.as_ref().map(|d|d.todo_progress(Some(&task_id))).unwrap_or_default();
+                                            div().id(SharedString::from(format!("study-tree-task-{}",task_id)))
+                                                .min_w_0().flex().items_center().gap_1().pl_2().py_1().rounded_md().cursor_pointer().tab_index(0)
+                                                .when(chosen,|d|d.bg(rgb(0xE6E7E9)))
+                                                .child(ds::icon("check",dashboard::task_color(t.status),13.))
+                                                .child(div().flex_1().min_w_0().truncate().text_sm().child(approval_visible(&t.title)))
+                                                .child(muted(format!("{done}/{total}")))
+                                                .on_click(cx.listener(move|this,_,_,cx|{
+                                                    if this.scheduler_ui.select_tree_task(&project_root,&task_id){
+                                                        if this.project_ui.current.as_ref().is_some_and(|p|p.root==project_root){
+                                                            this.project_ui.open=true;this.project_ui.selected_tree_task=Some(task_id.clone());cx.notify();return;
+                                                        }
+                                                    }
+                                                    if !this.conversation_navigation_enabled(){return;}
+                                                    let r=this.project_ui.select(this.library_root.clone(),project_root.clone());
+                                                    if r.is_ok(){this.project_ui.open=true;this.project_ui.selected_tree_task=Some(task_id.clone());this.project_ui.open_task_requested=true;}
+                                                    this.project_ui.report(r);cx.notify();
+                                                }))
+                                        }))
                                     }))
                             }),
                     ),
-            )
+            ))
             .children((pages > 1).then(|| {
                 div()
                     .flex()
@@ -888,11 +925,43 @@ impl AgentWindow {
                         "study.unavailable-count",
                         &[("count", state.unavailable.to_string())],
                     )))
-            }));
+            }))
+            .children(state.busy().then(|| muted(i18n::text("study.busy"))))
+            .children((!state.open).then(|| state.error.as_ref()).flatten().map(|error| {
+                div().text_xs().text_color(rgb(ds::DANGER)).child(approval_visible(error))
+            }))
+    }
+    pub(super) fn open_selected_task_if_requested(&mut self,window:&mut Window,cx:&mut Context<Self>){
+        if !self.project_ui.open_task_requested||self.project_ui.busy()||self.project_navigation_blocked(){return;}
+        self.project_ui.open_task_requested=false;
+        let Some(id)=self.project_ui.selected_tree_task.clone()else{return;};
+        let Some(project)=self.project_ui.current.as_ref()else{return;};
+        if !project.dashboard.as_ref().is_some_and(|d|d.schedule.tasks.iter().any(|t|t.id==id)){return;}
+        let root=project.root.clone();let name=project.snapshot.name.clone();let generation=project.snapshot.generation;
+        self.open_scheduler_board(root.clone(),name,generation,window,cx);
+        self.scheduler_ui.select_tree_task(&root,&id);
+    }
+    pub(super) fn render_study_projects(&self, cx: &mut Context<Self>) -> Div {
+        if self.project_ui.current.as_ref().is_some_and(|p|self.scheduler_ui.owns_project(&p.root)){return self.render_scheduler_board(cx);}
+        let state = &self.project_ui;
         let detail = if let Some(form) = &state.form {
             self.render_project_form(form, cx)
         } else if let Some(project) = &state.current {
-            self.render_project_detail(project, cx)
+            if let Some(task)=state.selected_tree_task.as_ref().and_then(|id| project.dashboard.as_ref().and_then(|d|d.schedule.tasks.iter().find(|t|&t.id==id))) {
+                let root=project.root.clone();let name=project.snapshot.name.clone();let generation=project.snapshot.generation;
+                let task_id=task.id.clone();
+                div().flex_1().min_w_0().min_h_0().flex().flex_col().p_3().gap_2()
+                    .child(dashboard::render_task_todo(project.dashboard.as_ref().unwrap(),Some(&task_id),state.todo_collapsed,false,cx,|this,cx|{this.project_ui.todo_collapsed=!this.project_ui.todo_collapsed;cx.notify();}))
+                    .child(heading(approval_visible(&task.title)))
+                    .child(div().text_sm().child(approval_visible(&task.prompt)))
+                    .children(task.last_output.as_ref().map(|output|div().text_sm().child(approval_visible(output))))
+                    .child(label_action(true,"study-tree-task-open","check","study.task.board").on_click(cx.listener(move|this,_,window,cx|{
+                        this.open_scheduler_board(root.clone(),name.clone(),generation,window,cx);
+                        this.scheduler_ui.select_tree_task(&root,&task_id);cx.notify();
+                    })))
+            }else{div().flex_1().min_w_0().min_h_0().flex().flex_col()
+                .children(project.dashboard.as_ref().map(|data|dashboard::render_task_todo(data,None,state.todo_collapsed,false,cx,|this,cx|{this.project_ui.todo_collapsed=!this.project_ui.todo_collapsed;cx.notify();})))
+                .child(self.render_project_detail(project,cx))}
         } else {
             div()
                 .flex_1()
@@ -921,7 +990,6 @@ impl AgentWindow {
             .min_w_0()
             .flex()
             .bg(rgb(ds::SURFACE))
-            .child(side)
             .child(
                 div()
                     .flex_1()

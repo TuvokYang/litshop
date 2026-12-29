@@ -734,8 +734,7 @@ fn action_control(
 ) -> Stateful<Div> {
     ds::action(id, icon, i18n::action(key), true).when(!enabled, |d| d.opacity(0.4))
 }
-/// Match the application's embedded SVG system. The entire control remains a
-/// library dropdown trigger, with compact left-aligned text and a clear caret.
+/// Compact left-aligned text-only dropdown trigger.
 fn chooser_button(id: &'static str, title: String, enabled: bool) -> Button {
     Button::new(id)
         .small()
@@ -750,10 +749,7 @@ fn chooser_button(id: &'static str, title: String, enabled: bool) -> Button {
                 .min_w_0()
                 .flex()
                 .items_center()
-                .justify_between()
-                .gap_2()
-                .child(div().flex_1().min_w_0().truncate().child(title))
-                .child(ds::icon("chevron-down", ds::MUTED, 13.)),
+                .child(div().flex_1().min_w_0().truncate().child(title)),
         )
 }
 

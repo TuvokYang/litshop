@@ -7935,6 +7935,10 @@
     "compact": "子项",
     "full": "分页查看文献子项"
   },
+  "agent.tool.delete-item": {
+    "compact": "删除",
+    "full": "将文献移入可恢复的回收站"
+  },
   "agent.tool.edit-note": {
     "compact": "改写",
     "full": "修改普通纯文本笔记"
@@ -9055,6 +9059,62 @@
     "compact": "同意",
     "full": "确认将当前库合并到所选目标库"
   },
+  "study.todo.add": {
+    "compact": "添加",
+    "full": "添加"
+  },
+  "study.todo.rename": {
+    "compact": "改名",
+    "full": "重命名"
+  },
+  "study.todo.start": {
+    "compact": "开始",
+    "full": "开始"
+  },
+  "study.todo.done": {
+    "compact": "完成",
+    "full": "完成"
+  },
+  "study.todo.invalidate": {
+    "compact": "失效",
+    "full": "失效"
+  },
+  "study.todo.reopen": {
+    "compact": "重开",
+    "full": "重开"
+  },
+  "study.task.tool-calls": {
+    "compact": "工具",
+    "full": "工具"
+  },
+  "study.task.rounds": {
+    "compact": "轮次",
+    "full": "轮次"
+  },
+  "study.task.lifecycle": {
+    "compact": "流程",
+    "full": "任务流程工具（完成、提问、进展）"
+  },
+  "study.task.started-at": {
+    "compact": "开始",
+    "full": "开始"
+  },
+  "study.task.ended-at": {
+    "compact": "结束",
+    "full": "结束"
+  },
+  "study.task.duration": {
+    "compact": "耗时",
+    "full": "耗时"
+  },
+  "study.task.invalidated-at": {
+    "compact": "失效",
+    "full": "失效"
+  },
+  "study.task.attempts": {
+    "compact": "尝试",
+    "full": "尝试次数"
+  },
   "study.task.board": {
     "compact": "任务",
     "full": "研究任务工作台"
@@ -9738,5 +9798,184 @@
   "agent.context.unknown": {
     "compact": "未知",
     "full": "未分类用量"
+  },
+  "agent.metrics.read": {
+    "compact": "读取",
+    "full": "读入词元（不含缓存）"
+  },
+  "agent.metrics.write": {
+    "compact": "输出",
+    "full": "输出词元"
+  },
+  "agent.metrics.read-cache": {
+    "compact": "缓存",
+    "full": "缓存读取词元"
+  },
+  "agent.metrics.write-cache": {
+    "compact": "写入",
+    "full": "缓存写入词元"
+  },
+  "agent.metrics.input-total": {
+    "compact": "输入",
+    "full": "输入总词元"
+  },
+  "agent.metrics.avg-tps": {
+    "compact": "均速",
+    "full": "平均 TPS（输出词元/经过时间）"
+  },
+  "agent.metrics.max-tps": {
+    "compact": "峰值",
+    "full": "实测峰值 TPS"
+  },
+  "agent.metrics.rpm": {
+    "compact": "频率",
+    "full": "每分钟观察到的模型调用"
+  },
+  "agent.metrics.cache-hit": {
+    "compact": "命中",
+    "full": "缓存命中率"
+  },
+  "agent.metrics.rounds": {
+    "compact": "轮次",
+    "full": "工具轮次"
+  },
+  "agent.metrics.model-calls": {
+    "compact": "调用",
+    "full": "观察到的模型调用次数"
+  },
+  "agent.metrics.provider-tools": {
+    "compact": "提供",
+    "full": "提供方工具（开始/完成/失败/拒绝/未决）"
+  },
+  "agent.metrics.native-tools": {
+    "compact": "原生",
+    "full": "原生工具（开始/完成/失败/拒绝/未决）"
+  },
+  "agent.queue.label": {
+    "compact": "待发",
+    "full": "将当前消息加入待发队列"
+  },
+  "agent.queue.pending": {
+    "compact": "待发",
+    "full": "待发消息"
+  },
+  "agent.queue.after": {
+    "compact": "完成",
+    "full": "成功完成后发送"
+  },
+  "agent.queue.paused": {
+    "compact": "暂停",
+    "full": "队列暂停，未自动发送"
+  },
+  "agent.queue.retained": {
+    "compact": "保留",
+    "full": "已保留，不能自动发送"
+  },
+  "agent.queue.remove": {
+    "compact": "移除",
+    "full": "移除未发送的待发消息"
+  },
+  "agent.queue.resume": {
+    "compact": "继续",
+    "full": "在当前已审核轮次恢复队列"
+  },
+  "agent.queue.uncertain": {
+    "compact": "未决",
+    "full": "发送结果未决；不会自动重发"
+  },
+  "lifecycle.question": {"compact": "提问", "full": "研究 Agent 提问"},
+  "lifecycle.question.other": {"compact": "回答", "full": "输入自己的回答"},
+  "lifecycle.answer": {"compact": "回答", "full": "回答当前问题"},
+  "lifecycle.phase": {"compact": "阶段", "full": "阶段报告"},
+  "lifecycle.complete": {"compact": "报告", "full": "终止报告"},
+  "lifecycle.control": {"compact": "流程", "full": "研究流程工具"},
+  "agent.metrics.reported-response": {
+    "compact": "报告",
+    "full": "返回的用量报告（统计范围未明确）"
+  },
+  "lifecycle.recovery.title": {"compact": "留存", "full": "中断的留存提问"},
+  "lifecycle.recovery.local": {"compact": "本地", "full": "仅记录到本地，不发送给旧 Agent，也不授予权限。"},
+  "lifecycle.recovery.record": {"compact": "记录", "full": "记录本地回答"},
+  "lifecycle.recovery.saved": {"compact": "已记", "full": "本地回答已记录，未发送"},
+  "lifecycle.recovery.failed": {"compact": "失败", "full": "留存记录读取或保存失败"},
+  "lifecycle.history": {"compact": "历史", "full": "研究流程历史"},
+  "lifecycle.outcome.completed": {"compact": "申报", "full": "Agent 申报完成，尚未验证"},
+  "lifecycle.outcome.failed": {"compact": "失败", "full": "Agent 申报失败"},
+  "lifecycle.outcome.blocked": {"compact": "阻塞", "full": "Agent 申报阻塞"},
+  "agent.archive.title": {
+    "compact": "记录",
+    "full": "研究对话记录"
+  },
+  "agent.archive.completed": {
+    "compact": "完成",
+    "full": "已完成"
+  },
+  "agent.archive.interrupted": {
+    "compact": "中断",
+    "full": "已中断"
+  },
+  "agent.archive.uncertain": {
+    "compact": "未知",
+    "full": "无结束回执，完成状态未知"
+  },
+  "agent.archive.turn": {
+    "compact": "轮次",
+    "full": "轮次"
+  },
+  "agent.archive.project": {
+    "compact": "项目",
+    "full": "项目"
+  },
+  "agent.archive.recorded": {
+    "compact": "时间",
+    "full": "记录时间"
+  },
+  "agent.archive.state": {
+    "compact": "状态",
+    "full": "状态"
+  },
+  "agent.archive.model": {
+    "compact": "模型",
+    "full": "模型"
+  },
+  "agent.archive.elapsed": {
+    "compact": "耗时",
+    "full": "耗时"
+  },
+  "agent.archive.cost": {
+    "compact": "费用",
+    "full": "已报告累计费用"
+  },
+  "agent.archive.receipt-unavailable": {
+    "compact": "未知",
+    "full": "无匹配的用量回执"
+  },
+  "agent.archive.request": {
+    "compact": "提问",
+    "full": "提问"
+  },
+  "agent.archive.response": {
+    "compact": "回复",
+    "full": "回复"
+  },
+  "agent.archive.loading": {
+    "compact": "加载",
+    "full": "正在加载记录"
+  },
+  "agent.archive.empty": {
+    "compact": "为空",
+    "full": "暂无研究对话记录"
+  },
+  "agent.archive.error": {
+    "compact": "错误",
+    "full": "无法读取记录，请刷新重试"
+  },
+  "agent.archive.next": {
+    "compact": "下页",
+    "full": "下一页"
+  },
+  "agent.archive.persist-failed": {
+    "compact": "记录",
+    "full": "研究对话记录保存失败，请先检查记录。"
   }
 }

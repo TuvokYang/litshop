@@ -669,6 +669,21 @@ impl StudyWorkspaceToolLease {
         self.current().is_ok()
     }
 
+    /// Owner-local artifact read, independent of transport message contents.
+    /// The exact live reviewed READ grant is still mandatory.
+    pub(crate) fn read_artifact(&self, receipt:litshop_plugins::acp::WorkspaceArtifactReceipt,
+        current:&dyn Fn()->bool)->Result<crate::workspace_artifact::ArtifactSnapshot>{
+        ensure!(self.selection.ids.contains(&ReadWorkspaceFile),"workspace artifact read denied");
+        ensure!(receipt.project_id==self.project_id()&&receipt.generation==self.generation(),"artifact project changed");
+        let path=RelativePath::new(receipt.path.clone())?;
+        let _gate=self.gate.try_lock().map_err(|_|anyhow!("workspace operation already active"))?;
+        ensure!(current(),"artifact authority unavailable");self.current()?;
+        let id=Uuid::parse_str(&receipt.receipt_id)?;
+        let (durable,read,before)=self.lease.read_committed_artifact(id,&path,&receipt.sha256,crate::workspace_artifact::MAX_ARTIFACT_BYTES)?;
+        let snapshot=crate::workspace_artifact::ArtifactSnapshot::checked_committed(receipt,durable,read,before)?;
+        self.current()?;ensure!(current(),"artifact authority changed");
+        Ok(snapshot)
+    }
     pub fn call_tool(&self, name: &str, args: &Value) -> Result<Value> {
         self.call_tool_guarded(name, args, &|| true)
     }
@@ -976,6 +991,37 @@ mod tests {
         }
         fn write_args(path: &str, expect: &str, encoding: &str, data: &str) -> Value {
             json!({"path":path,"expected_sha256":expect,"encoding":encoding,"data":data})
+        }
+        #[test]
+        fn workspace_artifact_actual_receipt_scope_revision_and_revoke() -> Result<()> {
+            use litshop_plugins::acp::WorkspaceArtifactReceipt;
+            let f=Fixture::new()?;
+            let names=["read_workspace_file","write_workspace_file"];
+            let workspace=f.tool_review(&names)?.approve(true,|_|Ok(true))?;
+            let project=StudyToolReview::prepare_scope_only(&f.project,"reviewed test")?.approve(true)?;
+            let lease=ResearchSessionLease::with_workspace(None,Some(project),Some(workspace))?;
+            let created=lease.call_tool("write_workspace_file",&write_args("plot.svg","missing","utf8","first"))?;
+            let receipt=WorkspaceArtifactReceipt::from_committed_result("write_workspace_file",&created).unwrap();
+            let first=lease.read_workspace_artifact(receipt.clone())?;
+            assert_eq!(first.bytes(),b"first");assert_eq!(first.change_mark(),Some("U"));
+            let second=lease.call_tool("write_workspace_file",&write_args("plot.svg",&receipt.sha256,"utf8","second"))?;
+            let second_receipt=WorkspaceArtifactReceipt::from_committed_result("write_workspace_file",&second).unwrap();
+            assert!(lease.read_workspace_artifact(receipt.clone()).is_err());
+            let next=lease.read_workspace_artifact(second_receipt.clone())?;
+            assert_eq!(next.bytes(),b"second");assert!(next.previous_matches(&first));assert_eq!(next.previous_bytes(),Some(b"first".as_slice()));assert_eq!(next.change_mark(),Some("M"));
+            let mut false_receipt=second_receipt.clone();false_receipt.receipt_id=uuid::Uuid::new_v4().to_string();assert!(lease.read_workspace_artifact(false_receipt).is_err());
+            let mut false_kind=second_receipt.clone();false_kind.kind=litshop_plugins::acp::WorkspaceArtifactKind::Create;assert!(lease.read_workspace_artifact(false_kind).is_err());
+            let mut foreign=second_receipt.clone();foreign.generation+=1;assert!(lease.read_workspace_artifact(foreign).is_err());
+            let mut traversal=second_receipt.clone();traversal.path="../plot.svg".into();assert!(lease.read_workspace_artifact(traversal).is_err());
+            let mut forged=second.clone();forged["committed"]=json!(false);
+            assert!(WorkspaceArtifactReceipt::from_committed_result("write_workspace_file",&forged).is_none());
+            assert!(WorkspaceArtifactReceipt::from_committed_result("call_reviewed_mcp_tool",&second).is_none());
+            lease.revoke()?;assert!(lease.read_workspace_artifact(second_receipt.clone()).is_err());drop(lease);
+            let workspace=f.tool_review(&["write_workspace_file"])?.approve(true,|_|Ok(true))?;
+            let project=StudyToolReview::prepare_scope_only(&f.project,"reviewed test")?.approve(true)?;
+            let no_read=ResearchSessionLease::with_workspace(None,Some(project),Some(workspace))?;
+            assert!(no_read.read_workspace_artifact(second_receipt).is_err());
+            Ok(())
         }
         #[test]
         fn workspace_provider_composite_actual_write_read_delete_restore() -> Result<()> {

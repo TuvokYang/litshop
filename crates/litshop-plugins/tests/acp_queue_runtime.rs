@@ -1,0 +1,131 @@
+#![cfg(feature="test-agent")]
+use litshop_plugins::{acp_sessions::{SessionManager,SessionPhase,SessionStatus},acp_queue::{QueueScope,QueueEntryState},agent_profiles::AgentProfile};
+use std::{path::PathBuf,time::{Instant,Duration},thread};
+
+fn wait(m:&SessionManager,id:&str,p:impl Fn(&SessionStatus)->bool)->SessionStatus{
+ let deadline=Instant::now()+Duration::from_secs(10);
+ loop{let s=m.status(id).unwrap();if p(&s){return s;}assert!(s.phase!=SessionPhase::Failed,"session failed: {s:?}");assert!(Instant::now()<deadline,"timed out: {s:?}");thread::sleep(Duration::from_millis(5));}
+}
+fn complete(m:&SessionManager,id:&str,turn:u64){
+ wait(m,id,|s|s.phase==SessionPhase::Ready&&s.completed_turn==Some(turn)&&s.active_turn.is_none());
+}
+fn profile()->AgentProfile{
+ let mut p=AgentProfile::new("Owned queue fixture".into(),PathBuf::from(env!("CARGO_BIN_EXE_lit-acp-runtime-fixture"))).unwrap();
+ p.args=vec!["--queue-proof".into()];p.timeout_seconds=10;p
+}
+fn start(m:&mut SessionManager,id:&str,root:&std::path::Path,scope:QueueScope){
+ m.open_new(id.into(),profile().review().unwrap(),vec![],true,|_|None).unwrap();
+ wait(m,id,|s|s.phase==SessionPhase::Ready);m.configure_queue(id,&root.join("queues"),scope).unwrap();
+}
+fn close(m:&mut SessionManager,id:&str){
+ m.close(id).unwrap();wait(m,id,|s|s.phase==SessionPhase::Closed);
+ let deadline=Instant::now()+Duration::from_secs(3);
+ while m.forget_closed(id).is_err(){assert!(Instant::now()<deadline);thread::sleep(Duration::from_millis(5));}
+}
+#[test]fn ordered_exact_completion_queue_replay_and_scope_drift(){
+ let root=tempfile::tempdir().unwrap();let mut m=SessionManager::new();let id="ordered";let scope=QueueScope{project_id:Some("project".into()),project_revision:Some(3),task_id:Some("task".into()),task_revision:Some(2)};
+ start(&mut m,id,root.path(),scope.clone());
+ let t=m.send(id,"first".into(),true).unwrap();
+ let a=m.enqueue_after(id,t,"queued-wire-1".into(),"visible-1".into(),true).unwrap();
+ let b=m.enqueue_after(id,t,"never-send".into(),"remove".into(),true).unwrap();
+ let c=m.enqueue_after(id,t,"queued-wire-2".into(),"visible-2".into(),true).unwrap();
+ m.remove_queued(id,&b.id).unwrap();
+ assert!(m.enqueue_after(id,t+1,"stale".into(),"stale".into(),true).is_err());
+ assert!(m.dispatch_queued_after(id,t,&scope).unwrap().is_none());
+ complete(&m,id,t);assert_eq!(m.last_turn(id).unwrap().result.text,"ACK:first");
+ assert!(m.send(id,"jump ahead".into(),true).is_err());
+ let mut drift=scope.clone();drift.project_revision=Some(4);
+ assert!(m.dispatch_queued_after(id,t,&drift).unwrap().is_none());
+ assert!(m.queue_status(id).unwrap().paused);
+ m.resume_queue(id,true).unwrap();
+ let d=m.dispatch_queued_after(id,t,&scope).unwrap().unwrap();assert_eq!(d.entry_id,a.id);assert_eq!(d.display,"visible-1");
+ assert!(m.dispatch_queued_after(id,t,&scope).unwrap().is_none());
+ complete(&m,id,d.turn);assert_eq!(m.last_turn(id).unwrap().result.text,"ACK:queued-wire-1");
+ let e=m.dispatch_queued_after(id,d.turn,&scope).unwrap().unwrap();assert_eq!(e.entry_id,c.id);
+ complete(&m,id,e.turn);assert_eq!(m.last_turn(id).unwrap().result.text,"ACK:queued-wire-2");
+ assert!(m.queue_status(id).unwrap().entries.is_empty());
+ assert!(m.dispatch_queued_after(id,e.turn,&scope).unwrap().is_none());
+ let history=m.history(id).unwrap();assert_eq!(history.turns.iter().map(|t|t.user_text.as_str()).collect::<Vec<_>>(),vec!["first","queued-wire-1","queued-wire-2"]);
+ close(&mut m,id);
+}
+#[test]fn pause_cancel_abnormal_and_exact_config_change_require_owner(){
+ let root=tempfile::tempdir().unwrap();let mut m=SessionManager::new();let id="pause";let scope=QueueScope::default();
+ start(&mut m,id,root.path(),scope.clone());
+ let t=m.send(id,"first".into(),true).unwrap();
+ let a=m.enqueue_after(id,t,"paused-wire".into(),"paused".into(),true).unwrap();m.pause_queue(id).unwrap();complete(&m,id,t);
+ assert!(m.dispatch_queued_after(id,t,&scope).unwrap().is_none());
+ assert!(m.resume_queue(id,false).is_err());m.resume_queue(id,true).unwrap();
+ let x=m.dispatch_queued_after(id,t,&scope).unwrap().unwrap();assert_eq!(x.entry_id,a.id);complete(&m,id,x.turn);
+ let t=m.send(id,"cancel-fixture".into(),true).unwrap();
+ let a=m.enqueue_after(id,t,"after-cancel".into(),"queued".into(),true).unwrap();
+ // Ensure the provider entered its cancellable prompt before cancel.
+ thread::sleep(Duration::from_millis(40));m.cancel(id,t).unwrap();complete(&m,id,t);
+ assert_eq!(m.last_turn(id).unwrap().result.stop_reason,"cancelled");
+ assert!(m.queue_status(id).unwrap().paused);assert!(m.dispatch_queued_after(id,t,&scope).unwrap().is_none());assert!(m.resume_queue(id,true).is_err());
+ let t=m.send(id,"restart boundary".into(),true).unwrap();m.resume_queue(id,true).unwrap();complete(&m,id,t);
+ let x=m.dispatch_queued_after(id,t,&scope).unwrap().unwrap();assert_eq!(x.entry_id,a.id);complete(&m,id,x.turn);
+ let t=m.send(id,"abnormal-fixture".into(),true).unwrap();let a=m.enqueue_after(id,t,"not after max".into(),"pending".into(),true).unwrap();complete(&m,id,t);
+ assert!(m.queue_status(id).unwrap().paused);assert!(m.dispatch_queued_after(id,t,&scope).unwrap().is_none());m.remove_queued(id,&a.id).unwrap();
+ let t=m.send(id,"drift-fixture".into(),true).unwrap();m.resume_queue(id,true).unwrap();
+ let a=m.enqueue_after(id,t,"old configuration".into(),"pending".into(),true).unwrap();complete(&m,id,t);
+ assert!(m.dispatch_queued_after(id,t,&scope).unwrap().is_none());assert!(m.queue_status(id).unwrap().paused);assert!(m.resume_queue(id,true).is_err());m.remove_queued(id,&a.id).unwrap();
+ close(&mut m,id);
+}
+#[test]fn prior_generation_pending_retained_not_automatically_replayed(){
+ let root=tempfile::tempdir().unwrap();let mut m=SessionManager::new();let id="restore";let scope=QueueScope::default();
+ start(&mut m,id,root.path(),scope.clone());
+ let t=m.send(id,"first".into(),true).unwrap();let a=m.enqueue_after(id,t,"old retained".into(),"visible".into(),true).unwrap();
+ complete(&m,id,t);close(&mut m,id);
+ start(&mut m,id,root.path(),scope.clone());
+ let q=m.queue_status(id).unwrap();assert!(q.paused);assert_eq!(q.entries[0].id,a.id);assert_eq!(q.entries[0].state,QueueEntryState::Retained);
+ let t=m.send(id,"fresh".into(),true).unwrap();m.resume_queue(id,true).unwrap();complete(&m,id,t);
+ assert!(m.dispatch_queued_after(id,t,&scope).unwrap().is_none());assert_eq!(m.history(id).unwrap().turns.len(),1);
+ m.remove_queued(id,&a.id).unwrap();close(&mut m,id);
+}
+
+
+#[test]fn actual_native_complete_requires_one_reviewed_queue_renewal(){
+ use litshop_plugins::acp::{AcpNativeTools,AcpSessionSetup};
+ use std::sync::{Arc,atomic::{AtomicUsize,Ordering}};
+ use serde_json::json;
+ let root=tempfile::tempdir().unwrap();let mut m=SessionManager::new();let id="lifecycle";let scope=QueueScope::default();
+ let mut profile=profile();profile.args=vec!["--queue-lifecycle".into()];
+ let calls=Arc::new(AtomicUsize::new(0));let renewals=Arc::new(AtomicUsize::new(0));let c=calls.clone();let r=renewals.clone();
+ let tools=AcpNativeTools::new_guarded(vec![litshop_plugins::lifecycle_wire::definition("complete").unwrap()],move|name,_,current|{
+  assert!(current());assert_eq!(name,"complete");assert_eq!(c.fetch_add(1,Ordering::SeqCst),r.load(Ordering::SeqCst));
+  Ok(json!({"report_recorded":true,"terminal":true,"success_verified":false}))
+ }).unwrap();
+ let r=renewals.clone();let setup=AcpSessionSetup::new(Some(tools),Some("Owned lifecycle fixture".into())).unwrap()
+  .with_lifecycle_renewal(move||{r.fetch_add(1,Ordering::SeqCst);Ok(())});
+ m.open_new_with_setup(id.into(),profile.review().unwrap(),vec![],setup,true,|_|None).unwrap();
+ wait(&m,id,|s|s.phase==SessionPhase::Ready);m.configure_queue(id,&root.path().join("queues"),scope.clone()).unwrap();
+ let t=m.send(id,"first lifecycle".into(),true).unwrap();
+ let a=m.enqueue_after(id,t,"queued lifecycle".into(),"reviewed display".into(),true).unwrap();
+ complete(&m,id,t);assert_eq!(calls.load(Ordering::SeqCst),1);assert_eq!(renewals.load(Ordering::SeqCst),0);
+ let d=m.dispatch_queued_after(id,t,&scope).unwrap().unwrap();assert_eq!(d.entry_id,a.id);
+ complete(&m,id,d.turn);assert_eq!(calls.load(Ordering::SeqCst),2);assert_eq!(renewals.load(Ordering::SeqCst),1);
+ assert!(m.queue_status(id).unwrap().entries.is_empty());close(&mut m,id);
+}
+
+#[test]fn actual_archive_exact_epoch_and_task_scope(){
+ use litshop_plugins::turn_transcript::{TranscriptScope,TurnTranscriptStore};
+ use litshop_plugins::turn_telemetry::TurnOutcome;
+ let mut m=SessionManager::new();
+ let id=uuid::Uuid::new_v4().to_string();
+ let scope=TranscriptScope{project_id:Some("archive-project".into()),project_revision:Some(7),task_id:Some("archive-task".into()),task_attempt_id:Some(id.clone())};
+ m.open_new(id.clone(),profile().review().unwrap(),vec![],true,|_|None).unwrap();
+ m.bind_transcript_scope(&id,&scope).unwrap();
+ wait(&m,&id,|s|s.phase==SessionPhase::Ready);
+ let epoch=m.status(&id).unwrap().session_epoch;
+ let t=m.send_visible(&id,"wire fixture".into(),"owner visible text".into(),true).unwrap();
+ let store=TurnTranscriptStore::default_device().unwrap();
+ let deadline=Instant::now()+Duration::from_secs(3);
+ loop{if let Ok(r)=store.read(&epoch,t){assert_eq!(r.start.user_text,"owner visible text");break}assert!(Instant::now()<deadline);thread::sleep(Duration::from_millis(5));}
+ assert!(m.bind_transcript_scope(&id,&TranscriptScope::default()).is_err());complete(&m,&id,t);
+ let r=store.read(&epoch,t).unwrap();assert_eq!(r.start.scope,scope);let end=r.terminal.unwrap();
+ assert_eq!(end.outcome,TurnOutcome::Completed);assert_eq!(end.assistant_text,"ACK:wire fixture");
+ assert_eq!(end.telemetry_id.as_deref(),m.status(&id).unwrap().last_turn_telemetry.as_ref().map(|r|r.id.as_str()));
+ close(&mut m,&id);drop(m);
+ let store=TurnTranscriptStore::default_device().unwrap();let list=store.list_attempt("archive-project","archive-task",&id,10).unwrap();
+ assert_eq!(list.len(),1);assert_eq!(list[0].session_epoch,epoch);assert_eq!(list[0].turn,t);
+}

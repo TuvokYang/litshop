@@ -89,6 +89,7 @@ fn default_library_root() -> Result<PathBuf> {
     litshop_core::default_library_root()
 }
 
+/// Text-only named dialog action. Use the design-system icon action for toolbars.
 fn button(id: impl Into<ElementId>, text: i18n::ActionText) -> Stateful<Div> {
     let tip=text.full;
     div()
