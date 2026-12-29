@@ -798,6 +798,23 @@ impl StudyProject {
         &self.workspace
     }
 
+    /// Prepare the review for this exact managed workspace only. The Agent
+    /// must not supply its own root, project control directory, or library
+    /// path. This grants no authority until a separate owner approval.
+    pub fn review_workspace(&self) -> Result<crate::study_workspace::WorkspaceRootReview> {
+        self.revalidate()?;
+        let snapshot = self.snapshot()?;
+        ensure!(
+            self.workspace == self.root.join(WORKSPACE_DIR),
+            "study workspace is not the managed child directory"
+        );
+        let id = Uuid::parse_str(&snapshot.id)?;
+        let review =
+            crate::study_workspace::WorkspaceRootReview::new(id, &self.workspace, &self.library)?;
+        self.revalidate()?;
+        Ok(review)
+    }
+
     /// Explicitly recheck the host-side directory boundary before delegating any
     /// separate workspace grant. Returning a path alone is not a sandbox.
     pub fn revalidate(&self) -> Result<()> {
@@ -1263,6 +1280,31 @@ mod tests {
             publication: Some("Example".into()),
             item_type: Some("journalArticle".into()),
         }
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn managed_workspace_review_binds_exact_workspace_and_rejects_replacement() -> Result<()> {
+        // Linux workspace review intentionally rejects /tmp's permissive
+        // ancestors, so use the same private current-directory fixture as
+        // the workspace-specific test suite.
+        let temp = tempfile::tempdir_in(std::env::current_dir()?)?;
+        let root = temp.path().canonicalize()?;
+        let library = root.join("library");
+        fs::create_dir(&library)?;
+        let project = StudyProject::create(&root.join("studies"), &library, "Bound", "")?;
+        let review = project.review_workspace()?;
+        assert_eq!(review.path(), project.workspace());
+        assert_eq!(review.literature_root(), library.as_path());
+        assert_eq!(review.project_id().to_string(), project.snapshot()?.id);
+        assert!(review
+            .approve(false, crate::study_workspace::WorkspaceRights::ALL)
+            .is_err());
+        assert!(!project.workspace().join(".litshop-workspace").exists());
+        fs::rename(project.workspace(), project.root().join("old-workspace"))?;
+        std::os::unix::fs::symlink(project.root(), project.workspace())?;
+        assert!(project.review_workspace().is_err());
+        Ok(())
     }
 
     #[test]
