@@ -1,6 +1,6 @@
 //! Actual native Core + coordinator + loopback WebDAV remote. Two isolated native
 //! libraries edit offline. No fake adapter or synthetic pre-approved merge proof.
-#[path = "../../lit-sync/tests/support/webdav.rs"]
+#[path = "../../litshop-sync/tests/support/webdav.rs"]
 mod fixture;
 use anyhow::{Context, Result};
 use fixture::Server;
@@ -637,6 +637,7 @@ fn native_packed_independent_units_recover_authoritative_index_without_catalog()
     let report =
         litshop_sync_native::recover_independent_units(&client, &mut c, &key, &discovery, false)?;
     assert!(report.index_verified && report.organization_restored && report.failures.is_empty());
+    assert!(report.historical_membership_evidence.is_none());
     assert!(!report.atomic_library_snapshot);
     assert_eq!(a.organization_snapshot()?, c.organization_snapshot()?);
     assert_eq!(
@@ -735,7 +736,127 @@ fn native_packed_independent_units_recover_authoritative_index_without_catalog()
     );
     assert_eq!(d.load(&id)?, a.load(&id)?);
     assert!(d.search("durableevidence")?.iter().any(|x| x.id == id));
+    assert!(d.organization_snapshot()?.collections.is_empty());
+    let evidence = missing.historical_membership_evidence.as_ref().context("missing independent membership evidence")?;
+    assert!(evidence.evidence_complete);
+    assert_eq!(evidence.verified_live_units, 1);
+    assert_eq!(evidence.verified_tombstones, 1);
+    assert_eq!(evidence.groups.len(), 1);
+    let group = &evidence.groups[&coll];
+    assert_eq!(group.member_count, 1);
+    assert_eq!(group.historical_path_counts, BTreeMap::from([("Stable collection".to_owned(),1)]));
+    assert_eq!(group.members_without_hint, 0);
+    assert_eq!(group.membership_key, litshop_core::collection_membership_key(&coll)?);
+    assert!(!evidence.groups.contains_key(&empty)); // no invented empty or renamed definitions
+    let filter = SearchQuery {collections:vec![group.membership_key.clone()],tags:vec!["packtag".into()],..Default::default()};
+    let expected = a.search_advanced(&filter)?;
+    assert!(expected.iter().any(|h|h.item_id==id));
+    assert_eq!(d.search_advanced(&filter)?,expected);
+    // The ordinary stable membership facet and tag are still searchable after
+    // destroying the derived index of the target without organization authority.
+    let root=d.root().to_owned();drop(d);
+    for name in ["library.sqlite","library.sqlite-wal","library.sqlite-shm","index-projection.json"] {
+        if root.join(name).exists(){fs::remove_file(root.join(name))?;}
+    }
+    if root.join("indexes").exists(){fs::remove_dir_all(root.join("indexes"))?;}
+    let d=Library::open(root)?;
+    d.verify_index()?;
+    assert_eq!(d.search_advanced(&filter)?,expected);
+    assert_eq!(d.load(&id)?,a.load(&id)?);
+    assert!(d.organization_snapshot()?.collections.is_empty());
     eprintln!("Actual packed independent recovery: {} items, organization control restored, no catalog, incremental bytes={} complete metadata+notes+HTML+correction/annotation queries, tombstone/source exact",report.restored.len(),after-before);
+    Ok(())
+}
+
+/// Independent ordinary-unit recovery preserves stable membership facets even
+/// when the current organization-definition authority is gone. Conflicting
+/// historical labels stay separate evidence, never an inferred current name.
+#[test]
+fn plaintext_ordinary_units_recover_historical_membership_without_catalog_or_control() -> Result<()> {
+    use litshop_core::{Metadata, SearchQuery};
+    use std::fs;
+    let server=Server::start();
+    {let mut s=server.state.lock().unwrap();s.fail_second=false;s.clean_listing=true;}
+    let temp=tempfile::tempdir()?;
+    let (writer, public)=DavClient::create_plaintext(&server.addr,None,None)?;
+    let options=SyncOptions::plaintext(public);
+    let mut source=Library::open(temp.path().join("source"))?;
+    let coll=source.create_collection(0,"Historical first name",None)?;
+    let empty=source.create_collection(source.organization()?.revision,"Never referenced",None)?;
+    let a=source.create_with_metadata("First recoverable chapter",Metadata{tags:vec!["recovery-tag".into()],..Default::default()})?;
+    source.set_collection_membership(&a,source.load(&a)?.revision,&coll,true)?;
+    source.rename_collection(source.organization()?.revision,&coll,"Historical later name")?;
+    let b=source.create_with_metadata("Second recoverable chapter",Metadata{tags:vec!["recovery-tag".into()],..Default::default()})?;
+    source.set_collection_membership(&b,source.load(&b)?.revision,&coll,true)?;
+    let tomb=source.create("Deleted member")?;
+    source.set_collection_membership(&tomb,source.load(&tomb)?.revision,&coll,true)?;
+    source.delete(&tomb)?;
+    let conflict=source.create("Remote member not overwritten")?;
+    source.set_collection_membership(&conflict,source.load(&conflict)?.revision,&coll,true)?;
+    let mut native=NativeSyncLibrary::new(&mut source)?;
+    let state=native.state_dir();
+    let plan=writer.preview_library_sync_with_metadata(&state,native.identity(),&public,&native.list_units()?,native.read_library_metadata()?.as_ref())?;
+    assert!(writer.execute_library_sync(&state,&options,&mut native,&plan,&[],None)?.baseline_updated);
+    drop(native);
+    assert!(writer.read_library_catalog(&public)?.unwrap().organization_control.is_some());
+    let prefix="/lit-plaintext-v1/";
+    let (remote_before,put_before,deletes_before,locks_before)={
+        let mut s=server.state.lock().unwrap();
+        let control=format!("{prefix}units/{}/",litshop_sync::ORGANIZATION_CONTROL_UNIT_ID);
+        s.files.retain(|path,_|!path.starts_with(&format!("{prefix}catalog/"))&&!path.starts_with(&control));
+        (s.files.clone(),s.put_body_bytes,s.delete_paths.len(),s.locks.clone())
+    };
+    let (reader,key)=DavClient::open_plaintext(&server.addr,None,None)?;
+    assert_eq!(key,public);
+    assert!(reader.read_library_catalog(&key)?.is_none());
+    let discovery=reader.list_remote_units(&key)?;
+    assert_eq!(discovery.units.len(),4);
+    assert!(discovery.organization_control.is_none()&&discovery.errors.is_empty()&&discovery.unpublished.is_empty());
+    let target_root=temp.path().join("target");
+    let mut target=Library::open(&target_root)?;
+    target.create_with_metadata_and_id("Preserve exact local conflict",Metadata::default(),&conflict)?;
+    target.add_note(&conflict,"Local independent edit")?;
+    let local=target.load(&conflict)?;
+    let report=litshop_sync_native::recover_independent_units(&reader,&mut target,&key,&discovery,true)?;
+    assert_eq!(report.restored.len(),3);
+    assert!(report.failures.contains_key(&conflict));
+    assert_eq!(target.load(&conflict)?,local);
+    assert!(!report.organization_restored&&report.organization_issue.is_some()&&report.index_verified);
+    assert!(target.organization_snapshot()?.collections.is_empty());
+    let e=report.historical_membership_evidence.as_ref().context("missing evidence")?;
+    assert!(e.evidence_complete);
+    assert_eq!(e.verified_live_units,2);assert_eq!(e.verified_tombstones,1);
+    assert_eq!(e.groups.len(),1);
+    let group=&e.groups[&coll];
+    assert_eq!(group.member_count,2);
+    assert_eq!(group.historical_path_counts,BTreeMap::from([
+        ("Historical first name".to_owned(),1),("Historical later name".to_owned(),1)]));
+    assert!(!e.groups.contains_key(&empty));
+    assert!(target.collection_members(&coll).is_err(),"do not invent authoritative definition");
+    let q=SearchQuery{collections:vec![group.membership_key.clone()],tags:vec!["recovery-tag".into()],..Default::default()};
+    let expected=source.search_advanced(&q)?;
+    assert_eq!(expected.len(),2);
+    assert_eq!(target.search_advanced(&q)?,expected);
+    drop(target);
+    for name in ["library.sqlite","library.sqlite-wal","library.sqlite-shm","index-projection.json"] {
+        let p=target_root.join(name);if p.exists(){fs::remove_file(p)?;}
+    }
+    if target_root.join("indexes").exists(){fs::remove_dir_all(target_root.join("indexes"))?;}
+    let mut target=Library::open(&target_root)?;
+    target.verify_index()?;
+    assert_eq!(target.search_advanced(&q)?,expected);
+    assert_eq!(target.load(&a)?,source.load(&a)?);
+    assert_eq!(target.load(&b)?,source.load(&b)?);
+    assert!(target.load(&tomb)?.deleted);
+    let repeat=litshop_sync_native::recover_independent_units(&reader,&mut target,&key,&discovery,true)?;
+    assert_eq!(repeat.restored.len(),0);
+    assert!(repeat.failures.contains_key(&conflict));
+    assert_eq!(repeat.historical_membership_evidence.as_ref(),Some(e));
+    assert_eq!(target.load(&conflict)?,local);
+    let s=server.state.lock().unwrap();
+    assert_eq!(s.files,remote_before);assert_eq!(s.put_body_bytes,put_before);
+    assert_eq!(s.delete_paths.len(),deletes_before);assert_eq!(s.locks,locks_before);
+    eprintln!("No-Catalog/control plaintext recovery: two exact historical labels for stable member facet; verified live+deleted, existing local branch retained, projection rebuilt from units, zero remote mutations.");
     Ok(())
 }
 

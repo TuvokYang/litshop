@@ -121,3 +121,40 @@ The explicit repair is separate from source-reclaim approvals:
 After gate4 is restored, an independent explicit direct-container reclaim
 and then ordinary manifest compaction/reclaim may be planned. These remain
 copy-first and exact approved backups/conditional duplicate removal only.
+
+### 只剩远端独立文献单元时
+
+普通远端文献并非一份不断重传的 ZIP，而是同一文献目录下的
+不可变清单、提交头、紧凑原生 `unit.meta` / `unit.head` 和所属附件
+分片。默认分片 64 MiB；分片跨不过文献单元。单篇导出的 `.lit`
+仍是完整可移交包。恢复从各自已提交的认证头读取，不要求全库
+Catalog、旧设备基线或任何本地 SQLite/索引。已提交头与分片校验缺一
+不可，丢失头而仅有孤立分片不能自动判断最终提交版本。
+
+`organization.control` 是独立、完整的组织定义历史权威单元，
+**不是全库索引或普通文献元数据的副本**；标准 native 同步会
+随已审阅的组织快照生成并发布它。它与普通单元一起完整存留时，
+当前分类树、空分类、保存搜索可独立恢复；没有它，普通文献的稳定
+成员 UUID、最近保留的路径提示及标签仍可用于重建、查询文献索引。
+但不能推断从未有成员的空分类、后续改名、父级变更或保存搜索。
+CLI 与 GUI 的完整恢复验收仍要求该定义权威。
+
+独立恢复报告在组织权威缺失/不兼容时增加
+`historical_membership_evidence`：仅根据本次已验证的普通活跃文献
+生成稳定分类 UUID、精确成员筛选键、成员数及历史路径计数。多个
+名称全部保留，绝不选某一个冒充当前定义；墓碑不计入活跃成员。
+报告的 `evidence_complete` 仅指这次成功恢复/已相同的普通文献证据
+是否完整，不代表该文献库或组织定义完整；过限提示、无法读取和
+冲突均明确可见。数据只在原有恢复报告中，不创建另一全库权威
+索引文件，也不向远端写入。按 `SearchQuery.collections` 的精确
+`lit-collection:<UUID>` 和标签可查询复原成员，无需先补造分类树。
+
+**防止遗失 Catalog 后的隐性丢失。** 新设备若读不到已提交 Catalog，
+普通同步预览和执行均须确认独立单元发现范围为空。若有已提交文献、
+组织控制、未提交上传或发现错误，拒绝自动创建新 Catalog，先执行
+独立恢复及显式审阅的 Catalog 重建。初次自动提交还会在 Catalog 锁
+内、条件 PUT 前再次核对全部独立当前头及其精确清单摘要，只允许这次
+已经批准的候选集合；并发新增或变更的头使事务保留待处理，不发布遗漏
+文献的新 Catalog。正常恢复已经持久化的同一事务仍按原候选执行。
+独立头本身不由全库 Catalog 锁全部串行化，因此不是独立头的全库原子
+快照；无法认证或未被发现的远端数据永远不能当成删除。

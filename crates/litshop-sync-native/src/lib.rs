@@ -1260,6 +1260,107 @@ impl litshop_sync::SyncLibrary for NativeSyncLibrary<'_> {
     }
 }
 
+/// Read-only evidence available from verified ordinary unit manifests when
+/// the independent organization-control authority is lost or incompatible.
+/// A historical path is not the current collection definition. In particular,
+/// a collection with no members, a subsequent rename, hierarchy changes and a
+/// saved search cannot be inferred from ordinary unit records.
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HistoricalMembershipGroup {
+    /// Exact stable collection facet, usable with SearchQuery.collections
+    /// even when the collection definition itself is not present.
+    pub membership_key: String,
+    pub member_count: u64,
+    /// Exact historical path hints and number of verified live members
+    /// carrying each hint. Several paths are evidence of ambiguity, not a
+    /// basis for selecting one as the current name.
+    pub historical_path_counts: BTreeMap<String, u64>,
+    pub members_without_hint: u64,
+    pub omitted_hint_members: u64,
+}
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct HistoricalMembershipEvidence {
+    pub verified_live_units: u64,
+    pub verified_tombstones: u64,
+    pub groups: BTreeMap<String, HistoricalMembershipGroup>,
+    /// Omitted membership observations due to the bounded report limit.
+    /// Included group totals remain exact for successfully read units.
+    pub omitted_memberships: u64,
+    pub unreadable_verified_units: Vec<String>,
+    /// True only when every successful ordinary unit and all its membership
+    /// hints could be represented. This never denotes restored organization.
+    pub evidence_complete: bool,
+}
+
+fn historical_memberships<'a>(
+    library: &Library,
+    verified_ids: impl Iterator<Item = &'a String>,
+) -> HistoricalMembershipEvidence {
+    // A single bounded diagnostic report, never another authoritative
+    // sidecar. Preserve exact strings; never silently truncate path labels.
+    const MAX_GROUPS: usize = 50_000;
+    const MAX_HINT_VALUES: usize = 16_384;
+    const MAX_HINT_BYTES: usize = 2 * 1024 * 1024;
+    const MAX_PATH_BYTES: usize = 4096;
+    let mut out = HistoricalMembershipEvidence::default();
+    let mut hint_values = 0usize;
+    let mut hint_bytes = 0usize;
+    let mut omitted_hints = false;
+    for id in verified_ids {
+        let manifest = match library.load(id) {
+            Ok(manifest) => manifest,
+            Err(_) => {
+                out.unreadable_verified_units.push(id.clone());
+                continue;
+            }
+        };
+        if manifest.deleted {
+            out.verified_tombstones += 1;
+            continue;
+        }
+        out.verified_live_units += 1;
+        let mut distinct = std::collections::BTreeSet::new();
+        for key in &manifest.metadata.collections {
+            let Some(id) = litshop_core::collection_id_from_membership(key) else {
+                continue; // legacy labels are already ordinary index facets
+            };
+            if !distinct.insert(id) {
+                continue;
+            }
+            if !out.groups.contains_key(id) && out.groups.len() >= MAX_GROUPS {
+                out.omitted_memberships += 1;
+                continue;
+            }
+            let group = out.groups.entry(id.into()).or_insert_with(||
+                HistoricalMembershipGroup {
+                    membership_key: key.clone(),
+                    ..Default::default()
+                });
+            group.member_count += 1;
+            match litshop_core::collection_path_hint(&manifest.metadata, id) {
+                None => group.members_without_hint += 1,
+                Some(path) if group.historical_path_counts.contains_key(path) => {
+                    *group.historical_path_counts.get_mut(path).expect("checked path") += 1;
+                }
+                Some(path) if path.len() <= MAX_PATH_BYTES
+                    && hint_values < MAX_HINT_VALUES
+                    && hint_bytes.saturating_add(path.len()) <= MAX_HINT_BYTES => {
+                    hint_values += 1;
+                    hint_bytes += path.len();
+                    group.historical_path_counts.insert(path.into(), 1);
+                }
+                Some(_) => {
+                    omitted_hints = true;
+                    group.omitted_hint_members += 1;
+                }
+            }
+        }
+    }
+    out.evidence_complete = out.omitted_memberships == 0 && !omitted_hints
+        && out.unreadable_verified_units.is_empty();
+    out
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct IndependentRecoveryReport {
     pub restored: Vec<String>,
@@ -1269,6 +1370,12 @@ pub struct IndependentRecoveryReport {
     pub discovery_errors: Vec<litshop_sync::RemoteUnitError>,
     pub organization_restored: bool,
     pub organization_issue: Option<String>,
+    /// Present only when organization authority could not be restored. These
+    /// are exact historical member hints, not recovered collection definitions.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub historical_membership_evidence: Option<HistoricalMembershipEvidence>,
+    /// Verification of the native item/source projection; separate from
+    /// organization_restored and completeness of the remote discovery.
     pub index_verified: bool,
     /// Structural integrity is not enough: derived source extraction warnings
     /// must remain visible and prevent a complete-index acceptance claim.
@@ -1495,6 +1602,7 @@ pub fn recover_independent_units(
         discovery_errors: discovery.errors.clone(),
         organization_restored: false,
         organization_issue: None,
+        historical_membership_evidence: None,
         index_verified: false,
         index_warnings: vec![],
         atomic_library_snapshot: false,
@@ -1688,6 +1796,11 @@ pub fn recover_independent_units(
             .push(format!("projection status: {error:#}")),
     }
     report.index_verified = report.index_warnings.is_empty();
+    if !report.organization_restored {
+        report.historical_membership_evidence = Some(historical_memberships(
+            library, report.restored.iter().chain(&report.unchanged),
+        ));
+    }
     Ok(report)
 }
 

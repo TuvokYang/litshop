@@ -71,8 +71,8 @@ pub struct State {
     pub head_active: usize,
     pub head_max_active: usize,
     pub ignore_probe_conditions: bool,
-    /// Synthetic positive discovery scenario; default retains the intentionally
-    /// malicious foreign listing used by the protocol's rejection regressions.
+    /// Ordinary positive discovery by default. Adversarial tests explicitly
+    /// disable this to append a malicious foreign listing.
     pub clean_listing: bool,
     /// Faults inside a successful HTTP 207 Depth:1 envelope.
     pub discovery_propstat_status: HashMap<String, u16>,
@@ -103,6 +103,7 @@ impl Server {
         let stop = Arc::new(AtomicBool::new(false));
         let state = Arc::new(Mutex::new(State {
             fail_second: true,
+            clean_listing: true,
             max_put_bytes: 10 * 1024 * 1024,
             ..State::default()
         }));

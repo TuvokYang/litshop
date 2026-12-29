@@ -2748,6 +2748,14 @@
     "compact": "详情",
     "full": "\n组织问题：{error}"
   },
+  "dynamic.recovery.membership-evidence": {
+    "compact": "详情",
+    "full": "\n历史分类：{items} 个已校验文献，{groups} 个成员分组。路径见报告，非当前定义。"
+  },
+  "recovery.membership-evidence-incomplete": {
+    "compact": "详情",
+    "full": "\n历史分类证据不完整，请查看本机报告。"
+  },
   "dynamic.recovery.pdfium-unavailable": {
     "compact": "详情",
     "full": "PDFium 未就绪：{error}"

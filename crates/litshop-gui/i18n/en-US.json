@@ -2748,6 +2748,14 @@
     "compact": "Info",
     "full": "\nOrganization issue: {error}"
   },
+  "dynamic.recovery.membership-evidence": {
+    "compact": "Info",
+    "full": "\nHistorical membership: {groups} groups from {items} verified live items. See report for hints; not current definitions."
+  },
+  "recovery.membership-evidence-incomplete": {
+    "compact": "Info",
+    "full": "\nMembership evidence incomplete; inspect the local report."
+  },
   "dynamic.recovery.pdfium-unavailable": {
     "compact": "Info",
     "full": "PDFium not ready: {error}"
