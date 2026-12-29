@@ -255,6 +255,61 @@ pub struct AcpConfigChoice {
     #[serde(rename = "type", skip_serializing_if = "Option::is_none")]
     pub kind: Option<String>,
 }
+/// Compatibility with the former ACP selection APIs. Only an exact valid
+/// provider list can select these methods; synthetic UI IDs never cross wire.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum LegacySelector { Model, Mode }
+impl LegacySelector {
+    pub fn local_id(self)-> &'static str { match self { Self::Model=>"__litshop_legacy_model",Self::Mode=>"__litshop_legacy_mode" } }
+    pub(crate) fn category(self)-> &'static str { match self { Self::Model=>"model",Self::Mode=>"mode" } }
+    fn fields(self)->(&'static str,&'static str,&'static str,&'static str,&'static str){
+        match self{
+            Self::Model=>("models","availableModels","currentModelId","modelId","session/set_model"),
+            Self::Mode=>("modes","availableModes","currentModeId","id","session/set_mode"),
+        }
+    }
+    fn disable(self,state:&mut Value){
+        let (root,list,..)=self.fields();
+        if let Some(obj)=state[root].as_object_mut(){obj.remove(list);}
+    }
+}
+pub(crate) fn bounded_config_id(value:&Value)->Option<&str>{
+    value.as_str().filter(|s|!s.is_empty()&&s.len()<=256&&!s.chars().any(char::is_control))
+}
+/// ACP v1 mode state and historical ACP v0.13.4 unstable model state.
+/// A modern declared list, including unknown or malformed options, prevents
+/// legacy fallback. A malformed/ambiguous legacy list is read-only.
+pub(crate) fn legacy_selection(state:&Value,selector:LegacySelector)->Option<(String,Vec<(String,String)>)>{
+    if !state["configOptions"].is_null()&&!state["configOptions"].as_array().is_some_and(Vec::is_empty){return None;}
+    let (root,list,current,id,_)=selector.fields();
+    let current=bounded_config_id(&state[root][current])?;
+    let rows=state[root][list].as_array().filter(|v|!v.is_empty()&&v.len()<=64)?;
+    let mut choices=Vec::new();
+    for row in rows{
+        let value=bounded_config_id(&row[id])?;
+        let name=bounded_config_id(&row["name"])?;
+        if choices.iter().any(|(v,_):&(String,String)|v==value){return None;}
+        choices.push((value.to_owned(),name.to_owned()));
+    }
+    choices.iter().any(|(v,_)|v==current).then(||(current.to_owned(),choices))
+}
+fn update_legacy_mode(state:&mut Value,mode:&str){
+    if state["modes"].is_null(){
+        // A mode notification alone is informational, not a list grant.
+        state["modes"]=json!({"currentModeId":mode});
+    }else if state["modes"].is_object(){
+        state["modes"]["currentModeId"]=json!(mode);
+        if legacy_selection(state,LegacySelector::Mode).is_none(){
+            LegacySelector::Mode.disable(state);
+        }
+    }
+}
+fn replace_session_config(state:&mut Value,options:Value){
+    state["configOptions"]=options;
+    // A live modern state update supersedes stale legacy lists even if
+    // the newly reported list is empty. Do not reconstruct old authority.
+    LegacySelector::Model.disable(state); LegacySelector::Mode.disable(state);
+}
 /// An explicit application-selected operation. Historic sessions are never
 /// resumed or replayed automatically.
 #[derive(Debug, Clone)]
@@ -384,6 +439,7 @@ pub enum AcpEvent {
     SessionInfo {
         title: Option<String>,
     },
+    Telemetry { update: crate::agent_telemetry::TelemetryUpdate },
 }
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AcpPlanEntry {
@@ -434,6 +490,10 @@ fn user_event(update: &Value) -> Option<AcpEvent> {
                 .and_then(Value::as_str)
                 .map(|v| v.chars().take(4096).collect()),
         },
+        "usage_update" => AcpEvent::Telemetry { update: crate::agent_telemetry::TelemetryUpdate::Context(
+            crate::agent_telemetry::parse_context_usage(update).ok()?) },
+        "token_usage" => AcpEvent::Telemetry { update: crate::agent_telemetry::TelemetryUpdate::ModelCall(
+            crate::agent_telemetry::parse_model_call_usage(update).ok()?) },
         "config_option_update" => {
             let options = update.get("configOptions")?.clone();
             if !options.is_array() || serde_json::to_vec(&options).ok()?.len() > 256 * 1024 {
@@ -442,7 +502,7 @@ fn user_event(update: &Value) -> Option<AcpEvent> {
             AcpEvent::ConfigOptions { options }
         }
         "current_mode_update" => AcpEvent::Mode {
-            mode_id: bounded(&update["currentModeId"], 256),
+            mode_id: bounded_config_id(&update["currentModeId"])?.to_owned(),
         },
         "session_info_update" => AcpEvent::SessionInfo {
             title: update
@@ -503,6 +563,8 @@ pub struct AcpClient {
     setup_consumed: bool,
     native_calls: HashSet<String>,
     reference_terminal:Option<crate::reference_wire::ReferenceCommitReceipt>,
+    account_quota: Option<crate::agent_telemetry::AccountQuota>,
+    gemini_0741_meta: bool,
 }
 
 impl AcpClient {
@@ -686,6 +748,8 @@ impl AcpClient {
             setup_consumed: false,
             native_calls: HashSet::new(),
             reference_terminal:None,
+            account_quota: None,
+            gemini_0741_meta: reviewed.and_then(|r|r.profile().managed_pin.as_ref()).is_some_and(|p|p.kind==crate::agent_catalog::AgentKind::Gemini && p.version=="0.74.1"),
         })
     }
 
@@ -960,6 +1024,8 @@ impl AcpClient {
                             }
                             return Ok((json!({"stopReason":"reference_committed"}),String::new()));
                         }
+                    } else if self.handle_connection_telemetry(&value, on_event) {
+                        // Account snapshots never enter historical replay.
                     } else if value["method"] == "session/update"
                         && session.is_some()
                         && value["params"]["sessionId"].as_str() == session
@@ -1004,6 +1070,11 @@ impl AcpClient {
                             if let AcpEvent::ConfigOptions { options } = &event {
                                 config_update = Some(options.clone());
                             }
+                            if let AcpEvent::Mode{mode_id}=&event {
+                                if let Some(state)=session.and_then(|id|self.session_states.get_mut(id)){
+                                    update_legacy_mode(state,mode_id);
+                                }
+                            }
                             on_event(event);
                         }
                     }
@@ -1028,6 +1099,19 @@ impl AcpClient {
                         cancellation_deadline.is_none(),
                         "Agent returned an error instead of confirming cancellation"
                     );
+                    // The rejection is for this RPC, not for earlier exact
+                    // session/update notifications. An idle/config reader may
+                    // already have acted on those independent notifications.
+                    // Synchronize the client's validation authority before
+                    // returning the reusable remote-error result. Attach
+                    // failures do not publish new session state.
+                    if !matches!(method, "session/load" | "session/resume" | "session/new") {
+                        if let (Some(session), Some(options)) = (session, config_update.take()) {
+                            if let Some(state) = self.session_states.get_mut(session) {
+                                replace_session_config(state,options);
+                            }
+                        }
+                    }
                     return Err(AcpRemoteError {
                         method: method.into(),
                         code,
@@ -1055,6 +1139,9 @@ impl AcpClient {
                     if cancellation_deadline.is_some() && result["stopReason"] != "cancelled" {
                         bail!("Agent returned an unexpected stop reason after cancellation");
                     }
+                    if let Ok(Some(usage))=crate::agent_telemetry::parse_turn_usage(&result,self.gemini_0741_meta) {
+                        on_event(AcpEvent::Telemetry{update:crate::agent_telemetry::TelemetryUpdate::Turn(usage)});
+                    }
                 }
                 if let Some(options) = config_update {
                     if matches!(method, "session/load" | "session/resume") {
@@ -1064,7 +1151,7 @@ impl AcpClient {
                         }
                     } else if let Some(id) = session {
                         if let Some(state) = self.session_states.get_mut(id) {
-                            state["configOptions"] = options;
+                            replace_session_config(state,options);
                         }
                     }
                 }
@@ -1085,7 +1172,7 @@ impl AcpClient {
     pub fn initialize(&mut self) -> Result<Value> {
         ensure!(!self.initialized, "ACP connection already initialized");
         let (result, _) = self.exchange("initialize", json!({
-            "protocolVersion":1,"clientCapabilities":{"session":{"notices":{},"configOptions":{"boolean":{}}},"_meta":{(RESEARCH_EXTENSION):{"version":1}}},
+            "protocolVersion":1,"clientCapabilities":{"session":{"notices":{},"configOptions":{"boolean":{}},"tokenUsage":{}},"_meta":{(RESEARCH_EXTENSION):{"version":1}}},
             "clientInfo":{"name":"litshop","title":"litshop","version":env!("CARGO_PKG_VERSION")}
         }), None, &mut |_| {})?;
         if result["protocolVersion"].as_u64() != Some(1) {
@@ -1187,6 +1274,7 @@ impl AcpClient {
                     .any(|m| m.id == method_id && m.kind == "agent"),
             "Authentication method not advertised or requires a separate unsupported terminal flow"
         );
+        self.account_quota=None;
         self.exchange(
             "authenticate",
             json!({"methodId":method_id}),
@@ -1194,6 +1282,102 @@ impl AcpClient {
             &mut |_| {},
         )?;
         Ok(())
+    }
+    /// Only the exact, documented connection-level quota capability, not a
+    /// provider name or arbitrary extension, enables this read-only request.
+    pub fn supports_account_quota(&self)->bool{
+        self.initialized&&!self.terminated&&crate::agent_telemetry::quota_advertised(&self.capabilities)
+    }
+    pub fn account_quota(&self)->Option<&crate::agent_telemetry::AccountQuota>{
+        if self.terminated {None} else {self.account_quota.as_ref()}
+    }
+    pub fn quota_status(&mut self)->Result<crate::agent_telemetry::AccountQuota>{
+        self.quota_status_inner(None,&mut |_|{})
+    }
+    pub fn quota_status_with_events(&mut self,id:&str,mut on_event:impl FnMut(AcpEvent))->Result<crate::agent_telemetry::AccountQuota>{
+        ensure!(self.sessions.contains(id),"Unknown ACP session");
+        self.quota_status_inner(Some(id),&mut on_event)
+    }
+    fn quota_status_inner(&mut self,session:Option<&str>,on_event:&mut dyn FnMut(AcpEvent))->Result<crate::agent_telemetry::AccountQuota>{
+        ensure!(self.supports_account_quota(),"Agent did not advertise account quota");
+        // A failed read is unknown, never old account data or a fabricated zero.
+        self.account_quota=None;
+        on_event(AcpEvent::Telemetry{update:crate::agent_telemetry::TelemetryUpdate::AccountQuota(None)});
+        let result=self.exchange_events("quota/status",json!({}),session,&mut |_|{},on_event).and_then(|(value,_)|
+            crate::agent_telemetry::parse_account_quota(&value));
+        self.account_quota=result.as_ref().ok().cloned();
+        result
+    }
+    fn handle_connection_telemetry(&mut self,value:&Value,on_event:&mut dyn FnMut(AcpEvent))->bool{
+        use crate::agent_telemetry::TelemetryUpdate;
+        match value["method"].as_str(){
+            Some("quota/status_update")=>{
+                if self.supports_account_quota(){
+                    self.account_quota=crate::agent_telemetry::parse_account_quota(&value["params"]).ok();
+                    on_event(AcpEvent::Telemetry{update:TelemetryUpdate::AccountQuota(self.account_quota.clone())});
+                }
+                true
+            },
+            Some("auth/status_update")=>{
+                // Do not expose raw account identity; any auth state change
+                // invalidates the previous account quota until a new snapshot.
+                if self.account_quota.take().is_some(){
+                    on_event(AcpEvent::Telemetry{update:TelemetryUpdate::AccountQuota(None)});
+                }
+                true
+            },
+            _=>false,
+        }
+    }
+    /// Drain only bounded queued messages while this exact session is idle.
+    /// No idle prompt/tool authorization, text replay, or unsolicited response.
+    pub fn drain_idle_events(&mut self,id:&str,on_event:impl FnMut(AcpEvent))->Result<()>{
+        self.drain_idle_events_bounded(id,on_event).map(|_|())
+    }
+    /// True only when the receiver was observed empty; a full batch may
+    /// leave queued config changes, so an idle CAS command must defer.
+    pub fn drain_idle_events_bounded(&mut self,id:&str,mut on_event:impl FnMut(AcpEvent))->Result<bool>{
+        ensure!(!self.terminated&&self.initialized&&self.sessions.contains(id),"Unknown or closed ACP session");
+        let result=(||{
+            let mut bytes=0usize;
+            for _ in 0..16 {
+                let line=match self.reader.try_recv(){
+                    Ok(ReadEvent::Line(line))=>line,
+                    Ok(ReadEvent::Failed(err))=>bail!("ACP transport: {err}"),
+                    Ok(ReadEvent::Eof)|Err(mpsc::TryRecvError::Disconnected)=>bail!("ACP transport disconnected"),
+                    Err(mpsc::TryRecvError::Empty)=>return Ok(true),
+                };
+                bytes=bytes.saturating_add(line.len());
+                ensure!(bytes<=2*1024*1024,"ACP idle update budget exceeded");
+                let value=crate::strict_json::decode(&line,crate::strict_json::JsonPolicy::Acp).context("Malformed idle ACP JSON-RPC")?;
+                ensure!(value.is_object()&&value["jsonrpc"]=="2.0"&&value["method"].as_str().is_some_and(|m|!m.is_empty()&&m.len()<=256)
+                    &&value.get("result").is_none()&&value.get("error").is_none(),"Unexpected idle ACP envelope");
+                if value.get("id").is_some(){
+                    self.reply_to_agent(&value,true,Instant::now(),None,None,&mut on_event)?;
+                    continue;
+                }
+                if self.handle_connection_telemetry(&value,&mut on_event){continue;}
+                if value["method"]!="session/update"||value["params"]["sessionId"].as_str()!=Some(id){continue;}
+                if let Some(event)=user_event(&value["params"]["update"]){
+                    match &event {
+                        AcpEvent::ConfigOptions{options}=>{
+                            if let Some(state)=self.session_states.get_mut(id){replace_session_config(state,options.clone());}
+                        },
+                        AcpEvent::Mode{mode_id}=>{
+                            if let Some(state)=self.session_states.get_mut(id){
+                                update_legacy_mode(state,mode_id);
+                            }
+                        },
+                        AcpEvent::Telemetry{..}=>{},
+                        _=>continue,
+                    }
+                    on_event(event);
+                }
+            }
+            Ok(false)
+        })();
+        if result.is_err(){self.stop();}
+        result
     }
     pub fn auth_status(&mut self) -> Result<Value> {
         ensure!(
@@ -1214,6 +1398,7 @@ impl AcpClient {
             self.capability("/auth/logout"),
             "Agent did not advertise logout"
         );
+        self.account_quota=None;
         self.exchange("logout", json!({}), None, &mut |_| {})?;
         self.sessions.clear();
         self.session_states.clear();
@@ -1358,6 +1543,9 @@ impl AcpClient {
         }
     }
     pub fn set_config_option(&mut self, id: &str, choice: AcpConfigChoice) -> Result<Value> {
+        self.set_config_option_with_events(id,choice, |_|{})
+    }
+    pub fn set_config_option_with_events(&mut self,id:&str,choice:AcpConfigChoice,mut on_event:impl FnMut(AcpEvent))->Result<Value>{
         ensure!(self.sessions.contains(id), "Unknown ACP session");
         let state = self
             .session_states
@@ -1366,15 +1554,55 @@ impl AcpClient {
         validate_config_choices(state, std::slice::from_ref(&choice))?;
         let mut params = serde_json::to_value(choice)?;
         params["sessionId"] = json!(id);
+        self.account_quota=None;
+        on_event(AcpEvent::Telemetry{update:crate::agent_telemetry::TelemetryUpdate::AccountQuota(None)});
         let (result, _) =
-            self.exchange("session/set_config_option", params, Some(id), &mut |_| {})?;
+            self.exchange_events("session/set_config_option", params, Some(id), &mut |_| {}, &mut on_event)?;
         ensure!(
             result["configOptions"].is_array(),
             "Agent returned invalid config option state"
         );
-        self.session_states.entry(id.into()).or_insert(json!({}))["configOptions"] =
-            result["configOptions"].clone();
+        replace_session_config(self.session_states.entry(id.into()).or_insert(json!({})),result["configOptions"].clone());
         Ok(result)
+    }
+    /// Explicit older-agent compatibility. The historical model method was
+    /// unstable, so -32601 disables this selector instead of trying guesses.
+    /// Success is the documented empty object (optionally _meta); a mode
+    /// notification during the exchange takes precedence over the request.
+    pub fn set_legacy_selection_with_events(&mut self,id:&str,selector:LegacySelector,value:&str,mut on_event:impl FnMut(AcpEvent))->Result<Value>{
+        let state=self.session_state(id).context("Unknown ACP session")?;
+        let (_,choices)=legacy_selection(state,selector).context("Legacy session selection not advertised")?;
+        ensure!(choices.iter().any(|(v,_)|v==value),"Legacy session value not advertised");
+        let (root,_,current,_,method)=selector.fields();
+        let param=match selector{LegacySelector::Model=>"modelId",LegacySelector::Mode=>"modeId"};
+        let mut params=json!({"sessionId":id});params[param]=json!(value);
+        self.account_quota=None;
+        on_event(AcpEvent::Telemetry{update:crate::agent_telemetry::TelemetryUpdate::AccountQuota(None)});
+        let mut mode_updated=false;
+        let reply=self.exchange_events(method,params,Some(id),&mut |_|{},&mut |event|{
+            if matches!(&event,AcpEvent::Mode{..}){mode_updated=true;}
+            on_event(event);
+        });
+        let result=match reply{
+            Ok((result,_))=>result,
+            Err(error)=>{
+                if error.downcast_ref::<AcpRemoteError>().is_some_and(|err|err.code==-32601){
+                    if let Some(state)=self.session_states.get_mut(id){selector.disable(state);}
+                }
+                return Err(error);
+            }
+        };
+        if !result.as_object().is_some_and(|obj|obj.keys().all(|k|k=="_meta"))
+            || !(result["_meta"].is_null()||result["_meta"].is_object()){
+            self.stop();bail!("Invalid legacy setter response");
+        }
+        let state=self.session_states.get_mut(id).context("ACP session closed")?;
+        // Explicit modern updates supersede old legacy authority. Do not
+        // claim a requested value if the provider changed the active mode.
+        if !(selector==LegacySelector::Mode&&mode_updated)&&legacy_selection(state,selector).is_some(){
+            state[root][current]=json!(value);
+        }
+        Ok(state.clone())
     }
     /// Explicit historic session attachment; no automatic replay or cross-agent
     /// identity assumption. Uses the current isolated workspace and no MCP servers.
@@ -1410,7 +1638,7 @@ impl AcpClient {
             Some(id),
             &mut |_| {},
             &mut |event| {
-                if !matches!(event, AcpEvent::Notice { .. }) {
+                if !matches!(event, AcpEvent::Notice { .. } | AcpEvent::Telemetry { .. }) {
                     replay.push(event);
                 }
             },

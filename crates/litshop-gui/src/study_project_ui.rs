@@ -10,7 +10,7 @@ use std::path::Path;
 // authoritative manifests only for explicit, selected owner actions.
 use litshop_research::study_project::{
     LiteratureSnapshot, ReferenceEvent, ReferenceStatus, StudyProject, StudyReference,
-    StudySnapshot, default_project_base, list_project_paths,
+    StudySnapshot, StudyAgentRole, default_project_base, list_project_paths,
 };
 
 const REFERENCES_PAGE: usize = 48;
@@ -67,12 +67,16 @@ pub(super) struct ProjectUi {
     form: Option<ProjectForm>,
     pending: Option<Pending>,
     generation: u64,
-    notice: Option<String>,
     error: Option<String>,
     reference_page: usize,
     project_page: usize,
     history_page: usize,
     expanded: Option<String>,
+}
+pub(super) enum AgentRoleOp{
+    Declare{role:StudyAgentRole,name:String,profile:AgentProfile},
+    Edit{id:String,role:StudyAgentRole,name:String,profile:AgentProfile},
+    Retire{id:String},
 }
 impl ProjectUi {
     pub(super) fn is_open(&self) -> bool {
@@ -88,6 +92,26 @@ impl ProjectUi {
         if self.busy() || self.form.is_some() { return None; }
         let current=self.current.as_ref()?;
         Some((&current.root,&current.snapshot))
+    }
+    pub(super) fn role_state(&self)->Option<(PathBuf,StudySnapshot,bool,Option<String>)>{
+        self.current.as_ref().map(|p|(p.root.clone(),p.snapshot.clone(),self.busy(),self.error.clone()))
+    }
+    pub(super) fn mutate_agent(&mut self,library:PathBuf,root:PathBuf,expected:u64,operation:AgentRoleOp)->Result<()>{
+        anyhow::ensure!(self.form.is_none()&&self.current.as_ref().is_some_and(|p|p.root==root&&p.snapshot.generation==expected),i18n::text("study.stale"));
+        self.launch(false,move||{
+            let store=StudyProject::open(&root,&library)?;
+            let valid_profile=|profile:&AgentProfile|->Result<()>{
+                let registry=AgentRegistry::load(&litshop_plugins::agent_profiles::default_registry_path()?)?;
+                anyhow::ensure!(registry.profiles.iter().any(|p|p==profile&&p.enabled),"{}",
+                    i18n::text("study.agent.profile-stale"));Ok(())
+            };
+            let result=match operation{
+                AgentRoleOp::Declare{role,name,profile}=>valid_profile(&profile).and_then(|_|store.declare_agent(expected,role,&name,&profile.id,&profile.name)),
+                AgentRoleOp::Edit{id,role,name,profile}=>valid_profile(&profile).and_then(|_|store.edit_agent(expected,&id,role,&name,&profile.id,&profile.name)),
+                AgentRoleOp::Retire{id}=>store.retire_agent(expected,&id),
+            };
+            mutation_reply(&store,result)
+        })
     }
     pub(super) fn busy(&self) -> bool {
         self.pending.is_some()
@@ -136,13 +160,11 @@ impl ProjectUi {
             rx,
         });
         self.error = None;
-        self.notice = None;
         Ok(())
     }
     fn report(&mut self, result: Result<()>) {
         if let Err(error) = result {
             self.error = Some(format!("{error:#}"));
-            self.notice = None;
         }
     }
     pub(super) fn poll(&mut self) -> bool {
@@ -195,9 +217,6 @@ impl ProjectUi {
                 // changes the generation. Show the actual committed snapshot
                 // and explicit error, not a success for the whole batch.
                 self.error = notice;
-                if self.error.is_none() {
-                    self.notice = Some(i18n::text("study.saved").into());
-                }
             }
             Err(error) => self.error = Some(format!("{error:#}")),
         }
@@ -615,7 +634,6 @@ impl AgentWindow {
             description: input_hint(window, cx, 5, &description, i18n::text("study.description")),
         });
         self.project_ui.error = None;
-        self.project_ui.notice = None;
         cx.notify();
     }
     fn project_action(
@@ -922,14 +940,6 @@ impl AgentWindow {
                             .text_sm()
                             .text_color(rgb(ds::DANGER))
                             .child(approval_visible(error))
-                    }))
-                    .children(state.notice.as_ref().map(|notice| {
-                        div()
-                            .px_3()
-                            .py_1()
-                            .text_xs()
-                            .text_color(rgb(ds::MUTED))
-                            .child(notice.clone())
                     })),
             )
     }
@@ -1041,7 +1051,7 @@ impl AgentWindow {
         let can_link = enabled && (1..=SELECTED_LIMIT).contains(&selected_count);
         let root = project.root.clone();
         let generation = snapshot.generation;
-        let workspace = approval_visible(&project.workspace.to_string_lossy());
+        let workspace = super::agent_review_view::path_review_text(&project.workspace.to_string_lossy());
         let workspace_tip: SharedString = workspace.clone().into();
         let total = snapshot.references.len();
         let pages = total.div_ceil(REFERENCES_PAGE).max(1);
@@ -1105,6 +1115,9 @@ impl AgentWindow {
                                         },
                                     )),
                             )
+                            .child(label_action(enabled,"study-agent-roles","agent","study.agent.title").on_click(cx.listener(move|this,_,window,cx|{
+                                if enabled {let r=this.open_study_agents(window,cx);this.report(r,cx);}
+                            })))
                             .child({let root=project.root.clone();let name=snapshot.name.clone();
                                 label_action(enabled,"study-task-board","check","study.task.board").on_click(cx.listener(move |this,_,window,cx| {
                                     if enabled {this.open_scheduler_board(root.clone(),name.clone(),generation,window,cx);}
@@ -1150,7 +1163,7 @@ impl AgentWindow {
                                 compact(true, "study-copy-workspace", "copy", "study.copy")
                                     .on_click(cx.listener({
                                         let workspace =
-                                            project.workspace.to_string_lossy().into_owned();
+                                            crate::path_display::visible_path(&project.workspace);
                                         move |_, _, _, cx| {
                                             cx.write_to_clipboard(gpui::ClipboardItem::new_string(
                                                 workspace.clone(),

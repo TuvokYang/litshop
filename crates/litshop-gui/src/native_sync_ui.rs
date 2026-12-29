@@ -159,7 +159,7 @@ pub fn recover_direct(
                             &offsets,
                             remote.transport.as_ref().unwrap().tombstone,
                         )
-                        .with_context(|| crate::i18n::format_text("dynamic.sync.v2-candidate",&[("path",format!("{}",dst.display()))]))?;
+                        .with_context(|| crate::i18n::format_text("dynamic.sync.v2-candidate",&[("path",crate::path_display::visible_path(&dst))]))?;
                     return Ok(crate::i18n::format_text("dynamic.sync.incremental-recovery",&[("id",format!("{id}"))]));
                 }
             }
@@ -174,7 +174,7 @@ pub fn recover_direct(
             );
             adapter
                 .apply_sparse(id, &dst, &inv, deleted)
-                .with_context(|| crate::i18n::format_text("dynamic.sync.divergent-candidate",&[("path",format!("{}",dst.display()))]))?;
+                .with_context(|| crate::i18n::format_text("dynamic.sync.divergent-candidate",&[("path",crate::path_display::visible_path(&dst))]))?;
             return Ok(crate::i18n::format_text("dynamic.sync.v1-recovery",&[("id",format!("{id}"))]));
         }
         // Keep both branches. A complete authenticated candidate is useful for
@@ -184,7 +184,7 @@ pub fn recover_direct(
         anyhow::ensure!(&actual == remote, "远端确切版本不匹配；候选保留");
         return Err(anyhow!(
             "本地不匹配远端确切父计划或存储布局不同；完整远端候选保留于 {}。请审阅分歧合并或使用全库协调器",
-            dst.display()
+            crate::path_display::visible_path(&dst)
         ));
     }
     let dst = inbox.join(format!("{id}-{}-full", remote.plan_id));
@@ -227,7 +227,7 @@ pub fn restore_catalog_entry(
         anyhow::ensure!(actual == expected, "认证目录版本不一致");
         return Err(anyhow!(
             "已有本地文献不同；未覆盖。完整认证目录候选保留于 {}；请使用冲突审阅",
-            dst.display()
+            crate::path_display::visible_path(&dst)
         ));
     }
     let dst = inbox.join(format!("{id}-{}-catalog-full", entry.plan_id));

@@ -1,6 +1,7 @@
 //! Concurrent, independently attached ACP conversations. A worker owns its
 //! child and isolated workspace. No automatic context transfer or replay.
-use crate::acp::{AcpAttach,AcpAuthMethod,AcpClient,AcpConfigChoice,AcpEvent,AcpSessionSetup,CancelHandle,PromptResult};
+use crate::acp::{AcpAttach,AcpAuthMethod,AcpClient,AcpConfigChoice,AcpEvent,AcpRemoteError,AcpSessionSetup,CancelHandle,PromptResult,LegacySelector};
+use crate::agent_telemetry::{AccountQuota,ContextUsage,CumulativeUsage,ModelCallUsage,TelemetryUpdate,TurnUsage};
 use crate::agent_profiles::{AgentLaunchReview,ConfigValue};
 use serde_json::Value;
 use anyhow::{ensure,Context,Result};
@@ -141,7 +142,10 @@ pub enum SessionPhase{Opening,Ready,Running,Closing,Closed,Failed}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct AgentOptionView {
     pub id:String,
+    pub legacy:Option<LegacySelector>,
     pub label:String,
+    pub category:Option<String>,
+    pub description:Option<String>,
     pub current:ConfigValue,
     pub values:Vec<(ConfigValue,String)>,
 }
@@ -161,10 +165,14 @@ pub struct NegotiatedCapabilities {
 fn bounded_label(v:&Value)->Option<String>{
     v.as_str().filter(|s|!s.is_empty()&&s.len()<=256&&!s.chars().any(char::is_control)).map(str::to_owned)
 }
-fn select_values(v:&Value,depth:usize,out:&mut Vec<(ConfigValue,String)>)->Option<()>{
-    if depth>4{return None;}
-    for row in v.as_array()?.iter(){
-        if let Some(nested)=row.get("options"){select_values(nested,depth+1,out)?;continue;}
+fn bounded_description(v:&Value)->Option<String>{
+    v.as_str().filter(|s|!s.is_empty()&&s.len()<=1024&&!s.chars().any(char::is_control)).map(str::to_owned)
+}
+fn flat_select_values(v:&Value,out:&mut Vec<(ConfigValue,String)>)->Option<()>{
+    for row in v.as_array()?{
+        // ACP v1 allows a flat array OR one layer of named groups,
+        // never mixed values/groups or recursively nested groups.
+        if row.get("options").is_some(){return None;}
         let value=ConfigValue::Select(bounded_label(&row["value"])?);
         let name=bounded_label(&row["name"])?;
         if out.len()>=64||out.iter().any(|(v,_)|v==&value){return None;}
@@ -172,44 +180,153 @@ fn select_values(v:&Value,depth:usize,out:&mut Vec<(ConfigValue,String)>)->Optio
     }
     Some(())
 }
+fn select_values(v:&Value)->Option<Vec<(ConfigValue,String)>>{
+    let rows=v.as_array()?;
+    if rows.is_empty()||rows.len()>64{return None;}
+    let grouped=rows.iter().any(|row|row.get("options").is_some());
+    let mut out=Vec::new();
+    if grouped {
+        let mut seen=std::collections::BTreeSet::new();
+        for group in rows{
+            if group.get("value").is_some()||!seen.insert(bounded_label(&group["group"])?) {return None;}
+            bounded_label(&group["name"])?;
+            flat_select_values(group.get("options")?,&mut out)?;
+        }
+    }else{flat_select_values(v,&mut out)?;}
+    (!out.is_empty()).then_some(out)
+}
+fn parse_config_options(value:&Value)->Vec<AgentOptionView>{
+    let Some(rows)=value.as_array().filter(|rows|rows.len()<=32)else{return vec![];};
+    let mut options=Vec::new();
+    for row in rows{
+        let Some(id)=bounded_label(&row["id"])else{continue};
+        // Ambiguous IDs never provide editable options.
+        if rows.iter().filter(|r|r["id"].as_str()==Some(id.as_str())).count()!=1{continue;}
+        let Some(label)=bounded_label(&row["name"])else{continue};
+        let (current,values)=match row["type"].as_str(){
+            Some("select")=>{
+                let Some(value)=bounded_label(&row["currentValue"])else{continue};
+                let current=ConfigValue::Select(value);
+                let Some(values)=select_values(&row["options"])else{continue};
+                if !values.iter().any(|(v,_)|v==&current){continue;}
+                (current,values)
+            }
+            Some("boolean")=>{
+                let Some(cur)=row["currentValue"].as_bool()else{continue};
+                if row.get("options").is_some(){continue;}
+                (ConfigValue::Boolean(cur),vec![(ConfigValue::Boolean(false),"false".into()),(ConfigValue::Boolean(true),"true".into())])
+            }
+            // An unknown kind is simply not a client-editable option, as
+            // required by ACP. No fabricated values or inferred categories.
+            _=>continue
+        };
+        options.push(AgentOptionView{id,legacy:None,label,category:bounded_label(&row["category"]),
+            description:bounded_description(&row["description"]),current,values});
+    }
+    options
+}
 impl NegotiatedCapabilities {
     fn from_attach(caps:&Value,state:&Value,auth_method_count:usize)->Self{
         let enabled=|path:&str|caps.pointer(path).is_some_and(|x|x.is_object()||x==true);
-        let mut options=Vec::new();
-        if let Some(rows)=state["configOptions"].as_array().filter(|rows|rows.len()<=32){
-            for row in rows{
-                let Some(id)=bounded_label(&row["id"])else{continue};
-                // Ambiguous IDs never provide editable options.
-                if rows.iter().filter(|r|r["id"].as_str()==Some(id.as_str())).count()!=1{continue;}
-                let label=bounded_label(&row["name"]).unwrap_or_else(||id.clone());
-                let (current,values)=match row["type"].as_str(){
-                    Some("select")=>{
-                        let Some(value)=bounded_label(&row["currentValue"])else{continue};
-                        let current=ConfigValue::Select(value);
-                        let mut values=Vec::new();
-                        if select_values(&row["options"],0,&mut values).is_none()||!values.iter().any(|(v,_)|v==&current){continue;}
-                        (current,values)
-                    }
-                    Some("boolean")=>{
-                        let Some(cur)=row["currentValue"].as_bool()else{continue};
-                        (ConfigValue::Boolean(cur),vec![(ConfigValue::Boolean(true),"true".into()),(ConfigValue::Boolean(false),"false".into())])
-                    }
-                    _=>continue
-                };
-                options.push(AgentOptionView{id,label,current,values});
-            }
-        }
-        Self{protocol_version:1,
+        let mut out=Self{protocol_version:1,
             native_research:caps.get("_meta").and_then(|m|m.get(crate::acp::RESEARCH_EXTENSION))==Some(&serde_json::json!({"version":1})),
             system_prompt:caps.pointer("/sessionCapabilities/systemPrompt").is_some_and(Value::is_object),
             load:enabled("/loadSession"),resume:enabled("/sessionCapabilities/resume"),
             option_defaults:enabled("/sessionCapabilities/options"),auth_method_count,
-            options,current_model:bounded_label(&state["models"]["currentModelId"]),
-            current_mode:bounded_label(&state["modes"]["currentModeId"])}
+            options:parse_config_options(&state["configOptions"]),
+            current_model:bounded_label(&state["models"]["currentModelId"]),
+            current_mode:bounded_label(&state["modes"]["currentModeId"])};
+        out.project_legacy(state);
+        out.suppress_duplicate_legacy();
+        out
+    }
+    fn project_legacy(&mut self,state:&Value){
+        for selector in [LegacySelector::Model,LegacySelector::Mode]{
+            if let Some((current,choices))=crate::acp::legacy_selection(state,selector){
+                self.options.push(AgentOptionView{
+                    id:selector.local_id().into(),legacy:Some(selector),
+                    label:match selector{LegacySelector::Model=>"Model",LegacySelector::Mode=>"Mode"}.into(),
+                    category:Some(selector.category().into()),description:None,
+                    current:ConfigValue::Select(current),
+                    values:choices.into_iter().map(|(id,label)|(ConfigValue::Select(id),label)).collect(),
+                });
+            }
+        }
+    }
+    fn with_legacy_state(&self,state:&Value)->Self{
+        let mut next=self.clone();
+        next.options=parse_config_options(&state["configOptions"]);
+        next.current_model=bounded_label(&state["models"]["currentModelId"]);
+        next.current_mode=bounded_label(&state["modes"]["currentModeId"]);
+        next.project_legacy(state);
+        next.suppress_duplicate_legacy();
+        next
+    }
+    fn with_mode(&self,mode_id:&str)->Self{
+        let mut next=self.clone();
+        let Some(id)=bounded_label(&Value::String(mode_id.to_owned()))else{return next;};
+        if let Some(index)=next.options.iter().position(|o|o.legacy==Some(LegacySelector::Mode)){
+            let value=ConfigValue::Select(id.clone());
+            if next.options[index].values.iter().any(|(v,_)|v==&value){
+                next.options[index].current=value;
+            }else{
+                next.options.remove(index);
+                next.current_mode=Some(id);
+            }
+        }else if !next.options.iter().any(|o|o.category.as_deref()==Some("mode")){
+            next.current_mode=Some(id);
+        }
+        next
+    }
+    fn suppress_duplicate_legacy(&mut self){
+        // Display each actual selection once; legacy choices are explicitly
+        // typed and never forwarded as modern config IDs.
+        if self.options.iter().any(|o|o.category.as_deref()==Some("model")){self.current_model=None;}
+        if self.options.iter().any(|o|o.category.as_deref()==Some("mode")){self.current_mode=None;}
+    }
+    fn with_options(&self,options:&Value)->Self{
+        let mut next=self.clone();
+        // Remember read-only last reported legacy selection when the
+        // provider supersedes the legacy list with modern options.
+        for option in &self.options{
+            if let ConfigValue::Select(id)=&option.current{
+                match option.legacy{
+                    Some(LegacySelector::Model)=>next.current_model=Some(id.clone()),
+                    Some(LegacySelector::Mode)=>next.current_mode=Some(id.clone()),
+                    None=>{},
+                }
+            }
+        }
+        next.options=parse_config_options(options);
+        next.suppress_duplicate_legacy();
+        next
     }
 }
+/// Actual provider-reported telemetry, connection/session local only.
+/// These values are never persisted in SavedConversation or added to a
+/// user prompt. No estimated quota, token count, or accumulated billing.
+#[derive(Clone,Debug,Default)]
+pub struct SessionUsageSnapshot{
+    pub context:Option<ContextUsage>,
+    pub model_call:Option<ModelCallUsage>,
+    pub turn:Option<TurnUsage>,
+    pub account_quota:Option<AccountQuota>,
+}
 #[derive(Clone,Debug)]
-pub struct SessionStatus{pub local_id:String,pub binding:SessionBinding,pub phase:SessionPhase,pub active_turn:Option<u64>,pub completed_turn:Option<u64>,pub remote_id:Option<String>,pub error:Option<String>,pub updates_truncated:bool,pub negotiated:Option<Arc<NegotiatedCapabilities>>}
+pub struct SessionStatus{
+    pub local_id:String,pub binding:SessionBinding,pub phase:SessionPhase,
+    pub active_turn:Option<u64>,pub completed_turn:Option<u64>,pub remote_id:Option<String>,
+    pub error:Option<String>,pub updates_truncated:bool,pub negotiated:Option<Arc<NegotiatedCapabilities>>,
+    /// Compare-and-set revision of the provider's full editable config state.
+    pub config_revision:u64,
+    /// Any runtime data change, including telemetry on an idle session.
+    pub runtime_revision:u64,
+    pub config_pending:bool,pub quota_pending:bool,
+    pub supports_account_quota:bool,
+    pub usage:Arc<SessionUsageSnapshot>,
+    /// Recoverable provider/configuration refusal; no arbitrary raw child error.
+    pub runtime_error:Option<String>,
+}
 #[derive(Clone,Debug)]
 pub struct SessionUpdate{pub local_id:String,pub turn:Option<u64>,pub event:AcpEvent}
 struct State{
@@ -221,7 +338,69 @@ struct State{
     #[cfg(target_os="linux")] verification_job:Option<Arc<VerificationJobState>>,
 }
 impl State{
+    fn runtime_changed(&mut self){
+        self.status.runtime_revision=self.status.runtime_revision.saturating_add(1);
+    }
+    fn config_changed(&mut self,next:NegotiatedCapabilities){
+        if self.status.negotiated.as_deref()==Some(&next){return;}
+        let selection_changed=self.status.negotiated.as_deref().is_none_or(|previous|{
+            previous.current_model!=next.current_model||previous.current_mode!=next.current_mode
+                ||previous.options.len()!=next.options.len()
+                ||previous.options.iter().any(|old|!next.options.iter().any(|new|new.id==old.id&&new.current==old.current&&new.legacy==old.legacy))
+        });
+        self.status.negotiated=Some(Arc::new(next));
+        self.status.config_revision=self.status.config_revision.saturating_add(1);
+        // Merely changing a display label or available list still invalidates
+        // stale menus. An actual selection change additionally invalidates
+        // measurements tied to the earlier model/config. Last completed turn
+        // usage is historical; a new prompt resets it separately.
+        if selection_changed{
+            let usage=Arc::make_mut(&mut self.status.usage);
+            usage.context=None;usage.model_call=None;usage.account_quota=None;
+        }
+        self.runtime_changed();
+    }
+    fn replace_config_options(&mut self,options:&Value){
+        if let Some(current)=self.status.negotiated.as_deref(){
+            self.config_changed(current.with_options(options));
+        }
+    }
+    fn accept_runtime_event(&mut self,event:&AcpEvent)->bool{
+        match event{
+            AcpEvent::ConfigOptions{options}=>self.replace_config_options(options),
+            AcpEvent::Mode{mode_id}=>{
+                if let Some(current)=self.status.negotiated.as_deref(){
+                    self.config_changed(current.with_mode(mode_id));
+                }
+            }
+            AcpEvent::Telemetry{update}=>{
+                let usage=Arc::make_mut(&mut self.status.usage);
+                match update{
+                    TelemetryUpdate::Context(context)=>{
+                        let mut context=context.clone();
+                        if matches!(&context.cumulative,CumulativeUsage::Unchanged){
+                            if let Some(previous)=&usage.context{context.cumulative=previous.cumulative.clone();}
+                        }
+                        usage.context=Some(context);
+                    }
+                    TelemetryUpdate::ModelCall(value)=>usage.model_call=Some(value.clone()),
+                    TelemetryUpdate::Turn(value)=>usage.turn=Some(value.clone()),
+                    TelemetryUpdate::AccountQuota(value)=>usage.account_quota=value.clone(),
+                }
+                self.runtime_changed();
+            }
+            _=>return false,
+        }
+        true
+    }
+    fn runtime_idle(&self)->bool{
+        self.status.phase==SessionPhase::Ready&&self.status.active_turn.is_none()
+            &&!self.status.config_pending&&!self.status.quota_pending
+    }
     fn event(&mut self,turn:Option<u64>,event:AcpEvent){
+        // Runtime configuration/usage is bounded typed state, not transcript
+        // text, raw JSON update backlog, or persistent conversation history.
+        if self.accept_runtime_event(&event){return;}
         let size=serde_json::to_vec(&event).map(|b|b.len()).unwrap_or(usize::MAX);
         if self.updates.len()>=MAX_EVENTS||size>MAX_EVENT_BYTES.saturating_sub(self.update_bytes){self.status.updates_truncated=true;return;}
         self.update_bytes+=size;
@@ -302,6 +481,8 @@ impl<T> Drop for VerificationJob<T>{fn drop(&mut self){self.state.cancel();}}
 #[cfg(target_os="linux")]
 type VerificationCommand=Box<dyn FnOnce(&LaunchGuard,&Arc<Mutex<State>>)+Send>;
 enum Command{Turn{turn:u64,text:String,wire:Option<String>},Close,
+    SetConfig{expected_revision:u64,choice:AcpConfigChoice,legacy:Option<LegacySelector>},
+    RefreshQuota,
     #[cfg(target_os="linux")] Verification(VerificationCommand),
 }
 struct Entry{shared:Arc<Mutex<State>>,tx:mpsc::SyncSender<Command>,worker:thread::JoinHandle<()>,
@@ -392,7 +573,8 @@ impl SessionManager{
         let history=saved.as_ref().map(|h|h.turns.clone()).unwrap_or_default();
         let next_turn=history.last().map_or(1,|t|t.turn.saturating_add(1));
         ensure!(next_turn<u64::MAX,"conversation turn limit");
-        let shared=Arc::new(Mutex::new(State{status:SessionStatus{local_id:local_id.clone(),binding,phase:SessionPhase::Opening,active_turn:None,completed_turn:history.last().map(|t|t.turn),remote_id:None,error:None,updates_truncated:false,negotiated:None},cancel:None,cancel_requested:false,next_turn,fallback_prompt:None,last_turn:history.last().cloned(),history:history.into(),history_truncated:saved.as_ref().is_some_and(|h|h.truncated),updates:VecDeque::new(),update_bytes:0,#[cfg(target_os="linux")] verification_job:None}));
+        let shared=Arc::new(Mutex::new(State{status:SessionStatus{local_id:local_id.clone(),binding,phase:SessionPhase::Opening,active_turn:None,completed_turn:history.last().map(|t|t.turn),remote_id:None,error:None,updates_truncated:false,negotiated:None,config_revision:0,runtime_revision:0,config_pending:false,quota_pending:false,
+            supports_account_quota:false,usage:Arc::new(SessionUsageSnapshot::default()),runtime_error:None},cancel:None,cancel_requested:false,next_turn,fallback_prompt:None,last_turn:history.last().cloned(),history:history.into(),history_truncated:saved.as_ref().is_some_and(|h|h.truncated),updates:VecDeque::new(),update_bytes:0,#[cfg(target_os="linux")] verification_job:None}));
         let (tx,rx)=mpsc::sync_channel(1);
         let worker_state=shared.clone();
         let guard=Arc::new(guard);
@@ -437,10 +619,147 @@ impl SessionManager{
                 let fallback=client.fallback_system_prompt().map(str::to_owned);
                 let managed=guard.bind_after_attach(&id)?;
                 {let mut s=worker_state.lock().unwrap();s.status.binding.managed=managed;if s.status.phase==SessionPhase::Closing{return Ok(())}s.status.remote_id=Some(id.clone());s.status.negotiated=Some(negotiated);s.fallback_prompt=fallback;s.status.phase=SessionPhase::Ready;s.cancel=Some(client.cancel_handle());
-                    if attached.replay_truncated{s.status.updates_truncated=true;}for event in attached.replay{s.event(None,event);}}
-                while let Ok(command)=rx.recv(){
+                    s.status.config_revision=1;s.status.supports_account_quota=client.supports_account_quota();
+                    Arc::make_mut(&mut s.status.usage).account_quota=client.account_quota().cloned();
+                    s.runtime_changed();
+                    if attached.replay_truncated{s.status.updates_truncated=true;}
+                    // The successful attach response has final config
+                    // precedence; never overwrite it with earlier replay.
+                    for event in attached.replay{if !matches!(event,AcpEvent::ConfigOptions{..}|AcpEvent::Mode{..}){s.event(None,event);}}}
+                let mut pending_command=None;
+                let mut queued_drain_batches=0usize;
+                loop{
+                    let command=if pending_command.is_some(){pending_command.take()}else{
+                        match rx.recv_timeout(std::time::Duration::from_millis(100)){
+                            Ok(command)=>Some(command),
+                            Err(mpsc::RecvTimeoutError::Timeout)=>None,
+                            Err(mpsc::RecvTimeoutError::Disconnected)=>break,
+                        }
+                    };
+                    if worker_state.lock().unwrap().status.phase==SessionPhase::Closing{break;}
+                    // Consume idle notifications before starting the next
+                    // command. Never knowingly send a stale config selection
+                    // or interpret queued idle text as the next prompt's text.
+                    // A flooding peer cannot indefinitely stall an accepted
+                    // command: bound successive drain batches and fail closed.
+                    let cb=worker_state.clone();
+                    let queue_empty=client.drain_idle_events_bounded(&id,move|event|{
+                        let mut s=cb.lock().unwrap();
+                        if s.status.phase!=SessionPhase::Closing{s.accept_runtime_event(&event);}
+                    })?;
+                    if !queue_empty{
+                        if command.is_some(){
+                            pending_command=command;
+                            queued_drain_batches+=1;
+                            ensure!(queued_drain_batches<=8,"ACP idle updates exceed queued-command budget");
+                        }
+                        continue;
+                    }
+                    queued_drain_batches=0;
+                    let Some(command)=command else{continue;};
                     match command{
                         Command::Close=>break,
+                        Command::SetConfig{expected_revision,choice,legacy}=>{
+                            {
+                                let mut s=worker_state.lock().unwrap();
+                                if s.status.phase==SessionPhase::Closing{break;}
+                                if !s.status.config_pending || s.status.phase!=SessionPhase::Ready
+                                    || s.status.active_turn.is_some() || s.status.config_revision!=expected_revision{
+                                    s.status.config_pending=false;
+                                    s.status.runtime_error=Some("Session configuration changed; choose again".into());
+                                    s.runtime_changed();continue;
+                                }
+                            }
+                            guard.verify(&review)?;
+                            let cb=worker_state.clone();
+                            let requested_id=choice.config_id.clone();
+                            let requested_value=choice.value.clone();
+                            let callback=move|event|{
+                                let mut s=cb.lock().unwrap();
+                                // Valid notifications are independent
+                                // provider updates and survive a remote
+                                // rejection. While pending, no choices can
+                                // be made. On success the complete response
+                                // still supersedes interim config options.
+                                if s.status.phase!=SessionPhase::Closing{
+                                    s.accept_runtime_event(&event);
+                                }
+                            };
+                            let result=if let Some(selector)=legacy{
+                                client.set_legacy_selection_with_events(&id,selector,requested_value.as_str().context("Legacy selection needs a string")?,callback)
+                            }else{client.set_config_option_with_events(&id,choice,callback)};
+                            let mut s=worker_state.lock().unwrap();
+                            s.cancel=Some(client.cancel_handle());
+                            s.status.config_pending=false;
+                            if s.status.phase==SessionPhase::Closing{break;}
+                            match result{
+                                Ok(response)=>{
+                                    if legacy.is_some(){
+                                        if let Some(caps)=s.status.negotiated.as_deref(){
+                                            let next=caps.with_legacy_state(&response);s.config_changed(next);
+                                        }
+                                    }else{s.replace_config_options(&response["configOptions"]);}
+                                    // The client cleared old quota before this RPC;
+                                    // only a freshly reported connection snapshot
+                                    // may have arrived during the request.
+                                    if let Some(quota)=client.account_quota().cloned(){
+                                        Arc::make_mut(&mut s.status.usage).account_quota=Some(quota);
+                                    }
+                                    let confirmed=s.status.negotiated.as_ref().is_some_and(|caps|caps.options.iter().any(|option|
+                                        option.id==requested_id && option.legacy==legacy && serde_json::to_value(&option.current).ok().as_ref()==Some(&requested_value)));
+                                    s.status.runtime_error=(!confirmed).then(||"Provider did not confirm the requested value; inspect current options".into());
+                                }
+                                Err(e) if e.is::<AcpRemoteError>()=>{
+                                    if legacy.is_some(){
+                                        if let (Some(caps),Some(state))=(s.status.negotiated.as_deref(),client.session_state(&id)){
+                                            let next=caps.with_legacy_state(state);s.config_changed(next);
+                                        }
+                                    }
+                                    s.status.runtime_error=Some("Provider rejected session configuration".into());
+                                }
+                                Err(_)=>{
+                                    s.status.runtime_error=Some("Session configuration failed; reconnect explicitly".into());
+                                    s.status.error=s.status.runtime_error.clone();s.status.phase=SessionPhase::Failed;
+                                    s.runtime_changed();break;
+                                }
+                            }
+                            s.runtime_changed();
+                        }
+                        Command::RefreshQuota=>{
+                            {
+                                let mut s=worker_state.lock().unwrap();
+                                if s.status.phase==SessionPhase::Closing{break;}
+                                if !s.status.quota_pending||s.status.phase!=SessionPhase::Ready||s.status.active_turn.is_some()||!s.status.supports_account_quota{
+                                    s.status.quota_pending=false;s.runtime_changed();continue;
+                                }
+                            }
+                            guard.verify(&review)?;
+                            let cb=worker_state.clone();
+                            let result=client.quota_status_with_events(&id,move|event|{
+                                let mut s=cb.lock().unwrap();
+                                if s.status.phase!=SessionPhase::Closing{s.accept_runtime_event(&event);}
+                            });
+                            let mut s=worker_state.lock().unwrap();
+                            s.cancel=Some(client.cancel_handle());s.status.quota_pending=false;
+                            if s.status.phase==SessionPhase::Closing{break;}
+                            match result{
+                                Ok(_)=>{Arc::make_mut(&mut s.status.usage).account_quota=client.account_quota().cloned();s.status.runtime_error=None;}
+                                // A rejected or malformed optional quota
+                                // *read* can leave the ACP session valid.
+                                // Preserve the conversation, never stale quota.
+                                Err(_) if client.session_state(&id).is_some()=>{
+                                    Arc::make_mut(&mut s.status.usage).account_quota=None;
+                                    s.status.runtime_error=Some("Provider quota unavailable".into());
+                                }
+                                Err(_)=>{
+                                    Arc::make_mut(&mut s.status.usage).account_quota=None;
+                                    s.status.runtime_error=Some("Quota request failed; reconnect explicitly".into());
+                                    s.status.error=s.status.runtime_error.clone();s.status.phase=SessionPhase::Failed;
+                                    s.runtime_changed();break;
+                                }
+                            }
+                            s.runtime_changed();
+                        }
                         #[cfg(target_os="linux")] Command::Verification(job)=>{job(&guard,&worker_state);if worker_state.lock().unwrap().status.phase==SessionPhase::Closing{break;}},
                         Command::Turn{turn,text,wire}=>{
                             let cb=worker_state.clone();
@@ -465,8 +784,10 @@ impl SessionManager{
                 Ok(())
             })();
             let mut s=worker_state.lock().unwrap();s.cancel=None;s.fallback_prompt=None;s.status.active_turn=None;
+            s.status.config_pending=false;s.status.quota_pending=false;
+            s.status.supports_account_quota=false;Arc::make_mut(&mut s.status.usage).account_quota=None;s.runtime_changed();
             if s.status.phase==SessionPhase::Closing{s.status.phase=SessionPhase::Closed;}
-            else if work.is_err(){s.status.error=Some("ACP process or session attach failed".into());s.status.phase=SessionPhase::Failed;}
+            else if work.is_err(){s.status.error=Some(if s.status.remote_id.is_some(){"ACP session operation failed; reconnect explicitly"}else{"ACP process or session attach failed"}.into());s.status.phase=SessionPhase::Failed;}
             else if s.status.phase!=SessionPhase::Failed{s.status.phase=SessionPhase::Closed;}
         })?;
         self.entries.insert(local_id,Entry{shared,tx,worker,#[cfg(target_os="linux")] guard:weak_guard});Ok(())
@@ -478,7 +799,7 @@ impl SessionManager{
     fn with_managed_verification<T>(&self,id:&str,op:impl FnOnce(&crate::managed_workspace::ManagedLease,&AgentLaunchReview)->Result<T>)->Result<T>{
         let entry=self.entries.get(id).context("unknown conversation")?;
         let state=entry.shared.lock().map_err(|_|anyhow::anyhow!("conversation lock unavailable"))?;
-        ensure!(state.status.phase==SessionPhase::Ready && state.status.active_turn.is_none() && state.verification_job.is_none() && !entry.worker.is_finished(),"managed conversation not ready");
+        ensure!(state.runtime_idle() && state.verification_job.is_none() && !entry.worker.is_finished(),"managed conversation not ready");
         let guard=entry.guard.upgrade().context("managed lease unavailable")?;
         let (lease,launch)=guard.managed.as_ref().context("managed workspace required")?;
         let proof=guard.proof.lock().map_err(|_|anyhow::anyhow!("managed registration lock unavailable"))?;
@@ -495,7 +816,7 @@ impl SessionManager{
         // and executable on its existing session worker.
         let entry=self.entries.get(id).context("unknown conversation")?;
         let state=entry.shared.lock().unwrap();
-        ensure!(state.status.phase==SessionPhase::Ready&&state.verification_job.is_none(),"managed conversation not ready");
+        ensure!(state.runtime_idle()&&state.verification_job.is_none(),"managed conversation not ready");
         let guard=entry.guard.upgrade().context("managed lease unavailable")?;
         Ok(guard.managed.as_ref().context("managed workspace required")?.0.path().to_owned())
     }
@@ -525,7 +846,7 @@ impl SessionManager{
     fn enqueue_verification<T:Send+'static>(&self,id:&str,op:impl FnOnce(&crate::managed_workspace::ManagedLease,&AgentLaunchReview,&Arc<Mutex<State>>,&Arc<VerificationJobState>)->Result<T>+Send+'static)->Result<VerificationJob<T>>{
         let entry=self.entries.get(id).context("unknown conversation")?;
         let mut s=entry.shared.lock().unwrap();
-        ensure!(s.status.phase==SessionPhase::Ready&&s.status.active_turn.is_none()&&s.status.binding.managed.is_some()&&s.verification_job.is_none()&&!entry.worker.is_finished(),"managed conversation not ready");
+        ensure!(s.runtime_idle()&&s.status.binding.managed.is_some()&&s.verification_job.is_none()&&!entry.worker.is_finished(),"managed conversation not ready");
         let token=Arc::new(VerificationJobState::default());
         let task=token.clone();
         let (send,receiver)=mpsc::sync_channel(1);
@@ -583,6 +904,49 @@ impl SessionManager{
             Ok((result.public_summary(lease,launch)?,result.receipt_sha256().to_owned()))
         })
     }
+    /// Explicit native UI selection on the exact current session. The
+    /// provider's current advertised list, not a saved profile or guessed
+    /// model name, is the sole value authority. No request is queued during a
+    /// prompt, another config/quota operation, verification or closing.
+    pub fn set_config_option(&self,id:&str,expected_config_revision:u64,option_id:&str,value:ConfigValue)->Result<()>{
+        let entry=self.entries.get(id).context("unknown conversation")?;
+        let mut s=entry.shared.lock().unwrap();
+        ensure!(s.runtime_idle()&&!entry.worker.is_finished(),"conversation is not idle and ready");
+        #[cfg(target_os="linux")] ensure!(s.verification_job.is_none(),"verification in progress");
+        ensure!(s.status.config_revision==expected_config_revision&&expected_config_revision>0&&expected_config_revision<u64::MAX,"stale session configuration");
+        let option=s.status.negotiated.as_ref().context("session capabilities unavailable")?.options.iter()
+            .find(|o|o.id==option_id).context("config option not advertised")?;
+        ensure!(option.values.iter().any(|(v,_)|v==&value),"config value not advertised");
+        if option.current==value{return Ok(());}
+        let legacy=option.legacy;
+        let (kind,value)=match value{
+            ConfigValue::Select(s)=>(None,serde_json::json!(s)),
+            ConfigValue::Boolean(b)=>(Some("boolean".into()),serde_json::json!(b)),
+        };
+        let choice=AcpConfigChoice{config_id:option_id.to_owned(),kind,value};
+        s.status.config_pending=true;s.status.runtime_error=None;s.runtime_changed();
+        if entry.tx.try_send(Command::SetConfig{expected_revision:expected_config_revision,choice,legacy}).is_err(){
+            s.status.config_pending=false;s.runtime_changed();anyhow::bail!("conversation worker unavailable");
+        }
+        Ok(())
+    }
+    /// Account quotas are available only if the current provider explicitly
+    /// negotiated the supported capability. Never poll or infer from tokens.
+    pub fn refresh_account_quota(&self,id:&str)->Result<()>{
+        let entry=self.entries.get(id).context("unknown conversation")?;
+        let mut s=entry.shared.lock().unwrap();
+        ensure!(s.runtime_idle()&&!entry.worker.is_finished(),"conversation is not idle and ready");
+        #[cfg(target_os="linux")] ensure!(s.verification_job.is_none(),"verification in progress");
+        ensure!(s.status.supports_account_quota,"provider account quota not advertised");
+        s.status.quota_pending=true;s.status.runtime_error=None;s.runtime_changed();
+        if entry.tx.try_send(Command::RefreshQuota).is_err(){
+            s.status.quota_pending=false;s.runtime_changed();anyhow::bail!("conversation worker unavailable");
+        }
+        // No previous account snapshot is presented as the result of the
+        // accepted refresh, even before the worker starts its request.
+        Arc::make_mut(&mut s.status.usage).account_quota=None;
+        Ok(())
+    }
     /// Send reviewed user text. Only if explicitly reviewed at attach, and
     /// only once for an agent without systemPrompt support, add the approved
     /// compatibility host-instructions envelope. Never add library data or
@@ -590,11 +954,13 @@ impl SessionManager{
     pub fn send(&self,id:&str,text:String,explicit_send_approved:bool)->Result<u64>{
         ensure!(explicit_send_approved&&!text.trim().is_empty()&&text.len()<=MAX_PROMPT,"explicit bounded turn approval required");
         let entry=self.entries.get(id).context("unknown conversation")?;let mut s=entry.shared.lock().unwrap();
-        ensure!(s.status.phase==SessionPhase::Ready,"conversation is not ready");
+        ensure!(s.runtime_idle(),"conversation is not idle and ready");
         #[cfg(target_os="linux")] ensure!(s.verification_job.is_none(),"verification in progress");
         let turn=s.next_turn;ensure!(turn<u64::MAX,"conversation turn limit");
         let wire=s.fallback_prompt.as_deref().map(|p|fallback_wire(p,&text)).transpose()?;
         s.next_turn+=1;s.cancel_requested=false;s.status.phase=SessionPhase::Running;s.status.active_turn=Some(turn);
+        {let usage=Arc::make_mut(&mut s.status.usage);usage.model_call=None;usage.turn=None;}
+        s.status.runtime_error=None;s.runtime_changed();
         if entry.tx.try_send(Command::Turn{turn,text,wire}).is_err(){s.status.phase=SessionPhase::Failed;s.status.active_turn=None;anyhow::bail!("conversation worker unavailable");}
         // Consume on accepted enqueue even if cancellation races delivery:
         // never retry an instruction after an uncertain send.
@@ -636,12 +1002,37 @@ impl Drop for SessionManager{fn drop(&mut self){for id in self.entries.keys(){le
 mod negotiated_tests {
     use super::*;
     #[test]
+    fn legacy_choices_are_exact_and_modern_options_supersede_them(){
+        let mut state=serde_json::json!({
+            "models":{"currentModelId":"a","availableModels":[{"modelId":"a","name":"A"},{"modelId":"b","name":"B"}]},
+            "modes":{"currentModeId":"review","availableModes":[{"id":"review","name":"Review"},{"id":"plan","name":"Plan"}]}
+        });
+        let caps=NegotiatedCapabilities::from_attach(&Value::Null,&state,0);
+        assert_eq!(caps.options.len(),2);
+        assert_eq!(caps.options[0].legacy,Some(LegacySelector::Model));
+        assert_eq!(caps.options[1].legacy,Some(LegacySelector::Mode));
+        assert!(caps.current_model.is_none()&&caps.current_mode.is_none());
+        let changed=caps.with_mode("plan");assert_eq!(changed.options[1].current,ConfigValue::Select("plan".into()));
+        let detached=changed.with_mode("unknown");assert_eq!(detached.options.len(),1);
+        assert_eq!(detached.current_mode.as_deref(),Some("unknown"));
+        let removed=caps.with_options(&serde_json::json!([]));assert!(removed.options.is_empty());
+        assert_eq!(removed.current_model.as_deref(),Some("a"));
+        state["models"]["availableModels"][1]["modelId"]=serde_json::json!("a");
+        let invalid=NegotiatedCapabilities::from_attach(&Value::Null,&state,0);
+        assert_eq!(invalid.options.len(),1);assert_eq!(invalid.current_model.as_deref(),Some("a"));
+        state["configOptions"]=serde_json::json!([{"type":"unknown"}]);
+        assert!(NegotiatedCapabilities::from_attach(&Value::Null,&state,0).options.is_empty());
+        state["configOptions"]=serde_json::json!([{"id":"__litshop_legacy_mode","name":"Modern","type":"boolean","currentValue":false}]);
+        let modern=NegotiatedCapabilities::from_attach(&Value::Null,&state,0);
+        assert_eq!(modern.options.len(),1);assert_eq!(modern.options[0].legacy,None);
+    }
+    #[test]
     fn only_bounded_real_advertised_options_are_projected(){
         let caps=serde_json::json!({"loadSession":true,"sessionCapabilities":{"options":{},"systemPrompt":{}},
             "_meta":{(crate::acp::RESEARCH_EXTENSION):{"version":1}}});
         let state=serde_json::json!({"models":{"currentModelId":"owned"},
             "configOptions":[
-                {"id":"model","name":"Model","type":"select","currentValue":"a","options":[{"group":"Local","options":[{"value":"a","name":"A"},{"value":"b","name":"B"}]}]},
+                {"id":"model","name":"Model","type":"select","currentValue":"a","options":[{"group":"Local","name":"Local","options":[{"value":"a","name":"A"},{"value":"b","name":"B"}]}]},
                 {"id":"safe","name":"Safe","type":"boolean","currentValue":true},
                 {"id":"other","type":"select","currentValue":"unknown","options":[{"value":"a","name":"A"}]},
                 {"id":"duplicate","type":"boolean","currentValue":true},

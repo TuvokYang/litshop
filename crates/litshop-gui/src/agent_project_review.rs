@@ -406,7 +406,7 @@ mod tests{
             }}]
         };
         StudySnapshot{id:"study".into(),name:"exact owner project".into(),description:"confidential metadata".into(),generation:3,
-            references:vec![reference("live",ReferenceStatus::Attached,"attached"),reference("gone",ReferenceStatus::Missing,"retained"),reference("detached",ReferenceStatus::Detached,"historical")]}
+            references:vec![reference("live",ReferenceStatus::Attached,"attached"),reference("gone",ReferenceStatus::Missing,"retained"),reference("detached",ReferenceStatus::Detached,"historical")],agent_bindings:vec![]}
     }
     #[test]
     fn exact_project_disclosure_distinguishes_metadata_current_history_and_live_scope(){

@@ -1,0 +1,173 @@
+//! Deterministic local provider configuration fixture only.
+use serde_json::{json, Value};
+use std::{
+    io::{self, BufRead, Write},
+    thread,
+    time::Duration,
+};
+fn emit(value: Value) {
+    let mut stdout = io::stdout().lock();
+    writeln!(stdout, "{value}").unwrap();
+    stdout.flush().unwrap();
+}
+fn options(model: &str, thought: &str, context: &str, speed: bool) -> Value {
+    let reasoning = if model == "large" {
+        json!([{"value":"medium","name":"Medium"},{"value":"max","name":"Maximum"}])
+    } else {
+        json!([{"value":"low","name":"Low"},{"value":"high","name":"High"}])
+    };
+    let context_options=if context=="2m" {json!([{"value":"1m","name":"1M"},{"value":"2m","name":"2M"}])}
+        else {json!([{"value":"200k","name":"200K"},{"value":"1m","name":"1M"}])};
+    json!([
+        {"id":"model","name":"Model","category":"model","type":"select","currentValue":model,
+            "options":[{"group":"local","name":"Local fixture","options":[{"value":"small","name":"Small"},{"value":"large","name":"Large"}]}]},
+        {"id":"thought","name":"Reasoning","category":"thought_level","type":"select","currentValue":thought,"options":reasoning},
+        {"id":"context","name":"Context size","category":"model_config","description":"Provider context window","type":"select","currentValue":context,
+            "options":context_options},
+        {"id":"speed","name":"Speed","category":"speed","type":"boolean","currentValue":speed}
+    ])
+}
+fn update(session: &str, config: Value) {
+    emit(
+        json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":session,"update":{"sessionUpdate":"config_option_update","configOptions":config}}}),
+    );
+}
+fn main() {
+    if std::env::args().any(|v|v=="--legacy-config"){legacy();return;}
+    let (mut model, mut thought, mut context) = (
+        String::from("small"),
+        String::from("low"),
+        String::from("200k"),
+    );
+    let mut speed = false;
+    let stdin = io::stdin();
+    for line in stdin.lock().lines() {
+        let req: Value = serde_json::from_str(&line.unwrap()).unwrap();
+        let id = req["id"].clone();
+        match req["method"].as_str() {
+            Some("initialize") => emit(
+                json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1,"agentCapabilities":{}}}),
+            ),
+            Some("session/new") => {
+                assert_eq!(req["params"]["mcpServers"], json!([]));
+                emit(
+                    json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":"runtime-session","configOptions":options(&model,&thought,&context,speed),
+                    "models":{"currentModelId":"deprecated-informational"},"modes":{"currentModeId":"legacy-mode"}}}),
+                );
+                // A foreign update is not an attached session's authority.
+                update("foreign-session", options("large", "max", "1m", true));
+                // Real unsolicited idle update, not a prompt or user action.
+                thread::sleep(Duration::from_millis(160));
+                thought = "high".into();
+                update(
+                    "runtime-session",
+                    options(&model, &thought, &context, speed),
+                );
+            }
+            Some("session/set_config_option") => {
+                assert_eq!(req["params"]["sessionId"], "runtime-session");
+                match req["params"]["configId"].as_str() {
+                    Some("model") => {
+                        assert_eq!(req["params"]["value"], "large");
+                        // Observable in-flight exclusive config operation.
+                        thread::sleep(Duration::from_millis(250));
+                        // Interim notification is superseded by complete result.
+                        update(
+                            "runtime-session",
+                            options(&model, &thought, &context, speed),
+                        );
+                        model = "large".into();
+                        thought = "max".into();
+                        context = "1m".into();
+                    }
+                    Some("speed") => {
+                        assert_eq!(req["params"]["type"], "boolean");
+                        speed = req["params"]["value"].as_bool().unwrap();
+                    }
+                    Some("context") => {
+                        if req["params"]["value"]=="200k" {
+                            // A separately authoritative update arrives while
+                            // rejecting the old request. The client must now
+                            // accept 2m and refuse the formerly advertised
+                            // 200k without waiting for another notification.
+                            let mut next=options(&model,&thought,&context,speed);
+                            next[2]["options"]=json!([{"value":"1m","name":"1M"},{"value":"2m","name":"2M"}]);
+                            update("runtime-session",next);
+                            emit(
+                                json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"Fixture option temporarily unavailable"}}),
+                            );
+                            continue;
+                        }
+                        assert_eq!(req["params"]["value"],"2m");
+                        context="2m".into();
+                    }
+                    _ => panic!("Unexpected/stale config option sent"),
+                }
+                emit(
+                    json!({"jsonrpc":"2.0","id":id,"result":{"configOptions":options(&model,&thought,&context,speed)}}),
+                );
+            }
+            Some("session/prompt") => {
+                assert_eq!(req["params"]["sessionId"], "runtime-session");
+                assert_eq!(model, "large");
+                assert!(speed);
+                thread::sleep(Duration::from_millis(280));
+                thought = "medium".into();
+                update(
+                    "runtime-session",
+                    options(&model, &thought, &context, speed),
+                );
+                emit(
+                    json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"runtime-session","update":{"sessionUpdate":"usage_update","used":17,"size":100,"cumulativeUsage":{"totalTokens":30}}}}),
+                );
+                emit(
+                    json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"runtime-session","update":{"sessionUpdate":"token_usage","usage":{"totalTokens":9}}}}),
+                );
+                emit(
+                    json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn","usage":{"totalTokens":9}}}),
+                );
+            }
+            Some("session/close") => emit(json!({"jsonrpc":"2.0","id":id,"result":{}})),
+            _ => panic!("Unexpected ACP runtime fixture request"),
+        }
+    }
+}
+
+fn legacy(){
+    let mut model="old";
+    let mut mode="review";
+    let mut model_calls=0usize;
+    for line in io::stdin().lock().lines(){
+        let req:Value=serde_json::from_str(&line.unwrap()).unwrap();
+        let id=req["id"].clone();
+        let p=&req["params"];
+        match req["method"].as_str(){
+            Some("initialize")=>emit(json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1,"agentCapabilities":{}}})),
+            Some("session/new")=>emit(json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":"legacy",
+                "models":{"currentModelId":model,"availableModels":[{"modelId":"old","name":"Old"},{"modelId":"new","name":"New"}]},
+                "modes":{"currentModeId":mode,"availableModes":[{"id":"review","name":"Review"},{"id":"plan","name":"Plan"},{"id":"chat","name":"Chat"}]}}})),
+            Some("session/set_model")=>{
+                assert_eq!(p.as_object().unwrap().len(),2);
+                assert_eq!(p["sessionId"],"legacy");
+                model_calls+=1;
+                if model_calls==1{
+                    assert_eq!(p["modelId"],"new");model="new";
+                    emit(json!({"jsonrpc":"2.0","id":id,"result":{}}));
+                }else{
+                    assert_eq!(model_calls,2);assert_eq!(p["modelId"],"old");
+                    emit(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method unavailable"}}));
+                }
+            },
+            Some("session/set_mode")=>{
+                assert_eq!(p.as_object().unwrap().len(),2);
+                assert_eq!(p["sessionId"],"legacy");
+                assert_eq!(p["modeId"],"plan");
+                mode="chat";
+                emit(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"foreign","update":{"sessionUpdate":"current_mode_update","currentModeId":"plan"}}}));
+                emit(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"legacy","update":{"sessionUpdate":"current_mode_update","currentModeId":mode}}}));
+                emit(json!({"jsonrpc":"2.0","id":id,"result":{}}));
+            },
+            _=>panic!("Unexpected legacy RPC: {}",req["method"]),
+        }
+    }
+}

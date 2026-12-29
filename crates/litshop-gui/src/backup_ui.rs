@@ -31,7 +31,7 @@ impl Workbench {
                     message: crate::i18n::format_text("dynamic.backup.exported",&[("count",format!("{}",catalog.units.len()))]),
                     service_output: Some(format!(
                         "备份目录：{}\\n目录 ID：{}\\n文献单元 {} · 组织历史文件 {}",
-                        dest.display(),
+                        crate::path_display::visible_path(&dest),
                         catalog.snapshot_id,
                         catalog.units.len(),
                         catalog.organization.len()
@@ -109,7 +109,7 @@ impl Workbench {
                 let output = format!(
                     "{}\\n{}",
                     dest.as_ref()
-                        .map(|p| crate::i18n::format_text("dynamic.backup.new-library",&[("path",format!("{}",p.display()))]))
+                        .map(|p| crate::i18n::format_text("dynamic.backup.new-library",&[("path",crate::path_display::visible_path(p))]))
                         .unwrap_or_default(),
                     serde_json::to_string_pretty(&report)?
                 );

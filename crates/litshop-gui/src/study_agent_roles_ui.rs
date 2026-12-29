@@ -1,0 +1,638 @@
+//! Local owner declarations, separate from provider discovery, launch review
+//! and native grants. An explicit saved profile identity is required.
+use super::*;
+use crate::owned_dialog::{self, DialogOwner, DialogSpec};
+use gpui_component::{
+    Sizable,
+    button::{Button, ButtonVariants},
+    menu::{DropdownMenu, PopupMenuItem},
+};
+use litshop_research::study_project::{StudyAgentBinding, StudyAgentRole, StudySnapshot};
+use study_project_ui::AgentRoleOp;
+
+pub(super) fn role_key(role: StudyAgentRole) -> &'static str {
+    match role {
+        StudyAgentRole::Coordinator => "study.agent.coordinator",
+        StudyAgentRole::Executor => "study.agent.executor",
+        StudyAgentRole::Verifier => "study.agent.verifier",
+        StudyAgentRole::Reviewer => "study.agent.reviewer",
+        StudyAgentRole::Custom => "study.agent.custom",
+    }
+}
+fn profile_label(profile: &AgentProfile) -> String {
+    format!(
+        "{} · {}",
+        approval_visible(&profile.name),
+        profile.id.chars().take(8).collect::<String>()
+    )
+}
+#[derive(Clone)]
+struct Draft {
+    id: Option<String>,
+    name: Entity<InputState>,
+    role: Option<StudyAgentRole>,
+    profile: Option<AgentProfile>,
+}
+struct StudyAgentsDialog {
+    owner: DialogOwner<AgentWindow>,
+    root: PathBuf,
+    snapshot: StudySnapshot,
+    registry: AgentRegistry,
+    draft: Option<Draft>,
+    draft_subscription: Option<gpui::Subscription>,
+    retire: Option<String>,
+    pending: bool,
+    error: Option<String>,
+}
+impl StudyAgentsDialog {
+    fn new(
+        owner: DialogOwner<AgentWindow>,
+        root: PathBuf,
+        snapshot: StudySnapshot,
+        registry: Result<AgentRegistry>,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let (registry, error) = match registry {
+            Ok(r) => (r, None),
+            Err(e) => (AgentRegistry::default(), Some(format!("{e:#}"))),
+        };
+        let executor = cx.background_executor().clone();
+        cx.spawn(async move |weak, cx| {
+            loop {
+                executor.timer(Duration::from_millis(100)).await;
+                if weak.update(cx, |this, cx| this.poll(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        Self {
+            owner,
+            root,
+            snapshot,
+            registry,
+            draft: None,
+            draft_subscription: None,
+            retire: None,
+            pending: false,
+            error,
+        }
+    }
+    fn poll(&mut self, cx: &mut Context<Self>) {
+        if !self.pending {
+            return;
+        }
+        let Some(owner) = self.owner.weak_entity().upgrade() else {
+            return;
+        };
+        let Some((root, snapshot, busy, error)) = owner.read(cx).project_ui.role_state() else {
+            return;
+        };
+        if root != self.root {
+            self.pending = false;
+            self.error = Some(i18n::text("study.stale").into());
+            cx.notify();
+            return;
+        }
+        if busy {
+            return;
+        }
+        self.pending = false;
+        self.snapshot = snapshot;
+        self.error = error;
+        if self.error.is_none() {
+            self.draft = None;
+            self.draft_subscription = None;
+            self.retire = None;
+        }
+        cx.notify();
+    }
+    fn refresh_profiles(&mut self, cx: &mut Context<Self>) {
+        if self.pending {
+            return;
+        }
+        match litshop_plugins::agent_profiles::default_registry_path()
+            .and_then(|path| AgentRegistry::load(&path))
+        {
+            Ok(r) => {
+                self.registry = r;
+                self.error = None;
+                if let Some(d) = self.draft.as_mut() {
+                    if let Some(p) = d.profile.as_ref() {
+                        if !self.registry.profiles.iter().any(|x| x == p && x.enabled) {
+                            d.profile = None;
+                        }
+                    }
+                }
+            }
+            Err(e) => {
+                self.error = Some(format!("{e:#}"));
+                self.registry = AgentRegistry::default();
+            }
+        }
+        cx.notify();
+    }
+    fn edit(&mut self, id: Option<String>, window: &mut Window, cx: &mut Context<Self>) {
+        if self.pending {
+            return;
+        }
+        let old = id.as_ref().and_then(|id| {
+            self.snapshot
+                .agent_bindings
+                .iter()
+                .find(|b| &b.id == id && !b.retired)
+        });
+        let name = old.map(|b| b.name.clone()).unwrap_or_default();
+        let role = old.map(|b| b.role);
+        let profile = old
+            .and_then(|b| {
+                self.registry
+                    .profiles
+                    .iter()
+                    .find(|p| p.id == b.profile_id && p.enabled)
+            })
+            .cloned();
+        let name = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(i18n::text("study.agent.name"))
+                .default_value(name)
+        });
+        self.draft_subscription = Some(cx.subscribe(&name, |_, _, event, cx| {
+            if matches!(event, gpui_component::input::InputEvent::Change) {
+                cx.notify();
+            }
+        }));
+        self.draft = Some(Draft {
+            id,
+            name,
+            role,
+            profile,
+        });
+        self.retire = None;
+        self.error = None;
+        cx.notify();
+    }
+    fn submit(&mut self, operation: AgentRoleOp, cx: &mut Context<Self>) {
+        if self.pending {
+            return;
+        }
+        let root = self.root.clone();
+        let generation = self.snapshot.generation;
+        let result = self
+            .owner
+            .update_entity(cx, move |this, cx| {
+                let r = this.project_ui.mutate_agent(
+                    this.library_root.clone(),
+                    root,
+                    generation,
+                    operation,
+                );
+                cx.notify();
+                r
+            })
+            .and_then(|r| r);
+        match result {
+            Ok(()) => {
+                self.pending = true;
+                self.error = None;
+            }
+            Err(e) => self.error = Some(format!("{e:#}")),
+        }
+        cx.notify();
+    }
+    fn save(&mut self, cx: &mut Context<Self>) {
+        let Some(d) = &self.draft else {
+            return;
+        };
+        let name = d.name.read(cx).value().trim().to_owned();
+        let (Some(role), Some(profile)) = (d.role, d.profile.clone()) else {
+            return;
+        };
+        if name.is_empty() {
+            return;
+        }
+        let operation = if let Some(id) = d.id.clone() {
+            AgentRoleOp::Edit {
+                id,
+                role,
+                name,
+                profile,
+            }
+        } else {
+            AgentRoleOp::Declare {
+                role,
+                name,
+                profile,
+            }
+        };
+        self.submit(operation, cx);
+    }
+    fn render_draft(&self, d: &Draft, cx: &mut Context<Self>) -> Div {
+        let weak = cx.weak_entity();
+        let role_menu = Button::new("study-role-kind")
+            .small()
+            .label(
+                d.role
+                    .map(role_key)
+                    .map(i18n::compact)
+                    .unwrap_or(i18n::compact("study.agent.role")),
+            )
+            .dropdown_menu(move |menu, _, _| {
+                let mut m = menu;
+                for role in StudyAgentRole::ALL {
+                    let w = weak.clone();
+                    m = m.item(PopupMenuItem::new(i18n::text(role_key(role))).on_click(
+                        move |_, _, cx| {
+                            let _ = w.update(cx, |this, cx| {
+                                if !this.pending {
+                                    if let Some(d) = this.draft.as_mut() {
+                                        d.role = Some(role);
+                                    }
+                                    cx.notify();
+                                }
+                            });
+                        },
+                    ));
+                }
+                m
+            });
+        let weak = cx.weak_entity();
+        let candidates = self
+            .registry
+            .profiles
+            .iter()
+            .filter(|p| p.enabled)
+            .cloned()
+            .collect::<Vec<_>>();
+        let profile_menu = Button::new("study-role-profile")
+            .small()
+            .label(
+                d.profile
+                    .as_ref()
+                    .map(profile_label)
+                    .unwrap_or_else(|| i18n::text("study.agent.choose-profile").into()),
+            )
+            .dropdown_menu(move |menu, _, _| {
+                let mut m = menu;
+                for profile in candidates.clone() {
+                    let w = weak.clone();
+                    m = m.item(PopupMenuItem::new(profile_label(&profile)).on_click(
+                        move |_, _, cx| {
+                            let _ = w.update(cx, |this, cx| {
+                                if !this.pending {
+                                    if let Some(d) = this.draft.as_mut() {
+                                        d.profile = Some(profile.clone());
+                                    }
+                                    cx.notify();
+                                }
+                            });
+                        },
+                    ));
+                }
+                m
+            });
+        let ready = !self.pending
+            && d.role.is_some()
+            && d.profile.is_some()
+            && !d.name.read(cx).value().trim().is_empty();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .p_3()
+            .rounded_md()
+            .border_1()
+            .border_color(rgb(ds::LINE))
+            .bg(rgb(ds::SURFACE))
+            .child(Input::new(&d.name))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(role_menu)
+                    .child(profile_menu),
+            )
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_1()
+                    .child(
+                        ds::action(
+                            "study-role-cancel",
+                            "close",
+                            i18n::action("study.cancel"),
+                            true,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if !this.pending {
+                                this.draft = None;
+                                this.draft_subscription = None;
+                                cx.notify();
+                            }
+                        })),
+                    )
+                    .child(
+                        ds::action(
+                            "study-role-save",
+                            "check",
+                            i18n::action("study.agent.save"),
+                            true,
+                        )
+                        .bg(rgb(ds::SELECTED))
+                        .when(!ready, |d| d.opacity(0.45))
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if ready {
+                                this.save(cx);
+                            }
+                        })),
+                    ),
+            )
+    }
+}
+impl Render for StudyAgentsDialog {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let editable = !self.pending && self.draft.is_none() && self.retire.is_none();
+        div()
+            .size_full()
+            .bg(rgb(ds::SURFACE))
+            .p_3()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(ds::icon("agent", ds::ACCENT, 22.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .truncate()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(approval_visible(&self.snapshot.name)),
+                    )
+                    .child(
+                        ds::action(
+                            "study-role-refresh",
+                            "refresh",
+                            i18n::action("agent.refresh"),
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| this.refresh_profiles(cx))),
+                    )
+                    .child(
+                        ds::action(
+                            "study-role-add",
+                            "add",
+                            i18n::action("study.agent.add"),
+                            true,
+                        )
+                        .when(!editable, |d| d.opacity(0.45))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if editable {
+                                this.edit(None, window, cx);
+                            }
+                        })),
+                    ),
+            )
+            .children(
+                self.registry
+                    .profiles
+                    .iter()
+                    .all(|p| !p.enabled)
+                    .then(|| muted(i18n::text("study.agent.no-profiles"))),
+            )
+            .children(self.draft.as_ref().map(|d| self.render_draft(d, cx)))
+            .children(
+                self.retire
+                    .as_ref()
+                    .and_then(|id| self.snapshot.agent_bindings.iter().find(|b| &b.id == id))
+                    .map(|binding| {
+                        let id = binding.id.clone();
+                        div()
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(ds::LINE))
+                            .p_2()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_sm().child(i18n::format_text(
+                                "study.agent.retire-review",
+                                &[("name", approval_visible(&binding.name))],
+                            )))
+                            .child(
+                                div()
+                                    .flex()
+                                    .justify_end()
+                                    .gap_1()
+                                    .child(
+                                        ds::action(
+                                            "study-role-retire-back",
+                                            "close",
+                                            i18n::action("study.cancel"),
+                                            true,
+                                        )
+                                        .on_click(
+                                            cx.listener(|this, _, _, cx| {
+                                                if !this.pending {
+                                                    this.retire = None;
+                                                    cx.notify();
+                                                }
+                                            }),
+                                        ),
+                                    )
+                                    .child(
+                                        ds::action(
+                                            "study-role-retire-confirm",
+                                            "trash",
+                                            i18n::action("study.agent.retire"),
+                                            true,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.submit(
+                                                    AgentRoleOp::Retire { id: id.clone() },
+                                                    cx,
+                                                )
+                                            }),
+                                        ),
+                                    ),
+                            )
+                    }),
+            )
+            .child(
+                div()
+                    .id("study-role-list")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(
+                        self.snapshot
+                            .agent_bindings
+                            .is_empty()
+                            .then(|| muted(i18n::text("study.agent.empty"))),
+                    )
+                    .children(
+                        self.snapshot
+                            .agent_bindings
+                            .iter()
+                            .enumerate()
+                            .map(|(i, b)| {
+                                let profile =
+                                    self.registry.profiles.iter().find(|p| p.id == b.profile_id);
+                                let id = b.id.clone();
+                                let retire = id.clone();
+                                let key = if b.retired {
+                                    "study.agent.retired"
+                                } else {
+                                    match profile {
+                                        Some(p) if p.enabled => "study.agent.linked",
+                                        Some(_) => "study.agent.disabled",
+                                        None => "study.agent.missing",
+                                    }
+                                };
+                                let name = profile
+                                    .map(|p| approval_visible(&p.name))
+                                    .unwrap_or_else(|| approval_visible(&b.profile_name_hint));
+                                div()
+                                    .rounded_md()
+                                    .border_1()
+                                    .border_color(rgb(ds::LINE))
+                                    .p_2()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .min_w_0()
+                                    .child(ds::icon(
+                                        "agent",
+                                        if b.retired { ds::MUTED } else { ds::ACCENT },
+                                        17.,
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_sm()
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                                    .child(approval_visible(&b.name)),
+                                            )
+                                            .child(
+                                                div()
+                                                    .truncate()
+                                                    .text_xs()
+                                                    .text_color(rgb(ds::MUTED))
+                                                    .child(format!(
+                                                        "{} · {}",
+                                                        i18n::compact(role_key(b.role)),
+                                                        name
+                                                    )),
+                                            ),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(
+                                                if !b.retired && profile.is_none_or(|p| !p.enabled)
+                                                {
+                                                    ds::DANGER
+                                                } else {
+                                                    ds::MUTED
+                                                },
+                                            ))
+                                            .child(i18n::compact(key)),
+                                    )
+                                    .children((editable && !b.retired).then(|| {
+                                        ds::action(
+                                            ("study-role-edit", i),
+                                            "compose",
+                                            i18n::action("study.edit"),
+                                            false,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, window, cx| {
+                                                this.edit(Some(id.clone()), window, cx)
+                                            }),
+                                        )
+                                    }))
+                                    .children((editable && !b.retired).then(|| {
+                                        ds::action(
+                                            ("study-role-retire", i),
+                                            "trash",
+                                            i18n::action("study.agent.retire"),
+                                            false,
+                                        )
+                                        .on_click(
+                                            cx.listener(move |this, _, _, cx| {
+                                                this.retire = Some(retire.clone());
+                                                cx.notify();
+                                            }),
+                                        )
+                                    }))
+                            }),
+                    ),
+            )
+            .children(self.error.as_ref().map(|s| {
+                div()
+                    .text_xs()
+                    .text_color(rgb(ds::DANGER))
+                    .child(approval_visible(s))
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap_1()
+                    .children(self.pending.then(|| muted(i18n::text("study.busy"))))
+                    .child(
+                        ds::action(
+                            "study-role-close",
+                            "close",
+                            i18n::action("study.agent.close"),
+                            true,
+                        )
+                        .on_click(cx.listener(|_, _, window, _| window.remove_window())),
+                    ),
+            )
+    }
+}
+impl AgentWindow {
+    pub(super) fn open_study_agents(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            !self.project_navigation_blocked() && !self.scheduler_ui.is_open(),
+            i18n::text("study.busy")
+        );
+        let (root, snapshot) = self
+            .project_ui
+            .current_for_grant()
+            .context(i18n::text("study.stale"))?;
+        let root = root.to_owned();
+        let snapshot = snapshot.clone();
+        let registry = litshop_plugins::agent_profiles::default_registry_path()
+            .and_then(|p| AgentRegistry::load(&p));
+        owned_dialog::open(
+            window,
+            cx,
+            DialogSpec::new(i18n::text("study.agent.title"), 590., 440.).min_size(480., 340.),
+            move |owner, _, cx| StudyAgentsDialog::new(owner, root, snapshot, registry, cx),
+        )?;
+        Ok(())
+    }
+}

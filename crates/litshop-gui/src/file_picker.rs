@@ -598,6 +598,16 @@ mod tests{
         assert!(decode_result(br#"{"paths":[]}"#,Mode::File).is_err());
         assert_eq!(decode_result(br#"{"paths":null}"#,Mode::File).unwrap(),None);
     }
+    #[cfg(windows)]
+    #[test]
+    fn picker_preserves_verbatim_dos_and_unc_authority(){
+        for path in [r"\\?\C:\資料\实验.pdf",r"\\?\UNC\server\share\实验.pdf"] {
+            let raw=serde_json::to_vec(&json!({"paths":[path]})).unwrap();
+            let selected=decode_result(&raw,Mode::File).unwrap().unwrap();
+            assert_eq!(selected[0],PathBuf::from(path));
+            assert_ne!(crate::path_display::visible_path(&selected[0]),path);
+        }
+    }
     #[test]
     fn helper_wait_errors_on_exit_timeout_and_cancellation(){
         let cancel=AtomicBool::new(false);let (tx,rx)=mpsc::channel();drop(tx);

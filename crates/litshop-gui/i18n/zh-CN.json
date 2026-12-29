@@ -6779,6 +6779,122 @@
     "compact": "配置",
     "full": "Agent 配置"
   },
+  "agent.live.context": {
+    "compact": "窗口",
+    "full": "上下文用量与容量"
+  },
+  "agent.live.usage": {
+    "compact": "用量",
+    "full": "Agent 报告的实际用量"
+  },
+  "agent.live.input": {
+    "compact": "输入",
+    "full": "输入 Token"
+  },
+  "agent.live.output": {
+    "compact": "输出",
+    "full": "输出 Token"
+  },
+  "agent.live.total": {
+    "compact": "总量",
+    "full": "总 Token"
+  },
+  "agent.live.cache-read": {
+    "compact": "缓存",
+    "full": "缓存读取 Token"
+  },
+  "agent.live.cache-write": {
+    "compact": "写入",
+    "full": "缓存写入 Token"
+  },
+  "agent.live.thought": {
+    "compact": "思考",
+    "full": "思考 Token"
+  },
+  "agent.live.cost": {
+    "compact": "花费",
+    "full": "Agent 报告的费用"
+  },
+  "agent.live.quota": {
+    "compact": "额度",
+    "full": "额度（Agent 报告）"
+  },
+  "agent.live.unreported": {
+    "compact": "未知",
+    "full": "未提供"
+  },
+  "agent.live.updating": {
+    "compact": "更新",
+    "full": "正在等待 Agent 确认配置"
+  },
+  "agent.live.turn": {
+    "compact": "本轮",
+    "full": "最近一轮 Token 用量"
+  },
+  "agent.live.model-call": {
+    "compact": "调用",
+    "full": "最近模型调用 Token 用量"
+  },
+  "agent.live.cumulative": {
+    "compact": "累计",
+    "full": "累计 Token 用量"
+  },
+  "agent.live.pools": {
+    "compact": "额度",
+    "full": "额度组"
+  },
+  "agent.live.available": {
+    "compact": "可用",
+    "full": "可用额度"
+  },
+  "agent.live.exhausted": {
+    "compact": "耗尽",
+    "full": "额度已耗尽"
+  },
+  "agent.live.unavailable": {
+    "compact": "无效",
+    "full": "额度不可用"
+  },
+  "agent.live.used": {
+    "compact": "已用",
+    "full": "已用额度"
+  },
+  "agent.live.limit": {
+    "compact": "上限",
+    "full": "额度上限"
+  },
+  "agent.live.remaining": {
+    "compact": "剩余",
+    "full": "剩余额度"
+  },
+  "agent.live.period": {
+    "compact": "周期",
+    "full": "额度周期"
+  },
+  "agent.live.reset": {
+    "compact": "重置",
+    "full": "额度重置时间"
+  },
+  "agent.live.refresh-quota": {
+    "compact": "刷新",
+    "full": "刷新 Agent 报告的额度"
+  },
+  "agent.live.update-failed": {
+    "compact": "失败",
+    "full": "配置或额度更新失败"
+  },
+  "agent.live.warning": {
+    "compact": "警告",
+    "full": "额度警告"
+  },
+  "agent.live.retry": {
+    "compact": "重试",
+    "full": "操作未完成，请检查当前会话设置后重试。"
+  },
+  "agent.live.agy-manual-quota": {
+    "compact": "用量",
+    "full": "Antigravity：可在会话中手动输入 /usage。"
+  },
   "agent.add-agent": {
     "compact": "添加",
     "full": "添加 Agent 或下载内置预设"
@@ -9430,5 +9546,93 @@
   "research.card.withheld": {
     "compact": "未发",
     "full": "结果未发送；工具可能已经执行或提交变更。"
+  },
+  "study.agent.title": {
+    "full": "研究代理",
+    "compact": "代理"
+  },
+  "study.agent.coordinator": {
+    "full": "协调代理",
+    "compact": "协调"
+  },
+  "study.agent.executor": {
+    "full": "执行代理",
+    "compact": "执行"
+  },
+  "study.agent.verifier": {
+    "full": "核验代理",
+    "compact": "核验"
+  },
+  "study.agent.reviewer": {
+    "full": "评审代理",
+    "compact": "评审"
+  },
+  "study.agent.custom": {
+    "full": "自定角色",
+    "compact": "自定"
+  },
+  "study.agent.role": {
+    "full": "角色",
+    "compact": "角色"
+  },
+  "study.agent.choose-profile": {
+    "full": "选择配置",
+    "compact": "配置"
+  },
+  "study.agent.choose-role": {
+    "full": "选择角色",
+    "compact": "角色"
+  },
+  "study.agent.profile-stale": {
+    "full": "配置已变更",
+    "compact": "失效"
+  },
+  "study.agent.add": {
+    "full": "添加代理",
+    "compact": "添加"
+  },
+  "study.agent.name": {
+    "full": "角色名称",
+    "compact": "名称"
+  },
+  "study.agent.save": {
+    "full": "保存",
+    "compact": "保存"
+  },
+  "study.agent.retire": {
+    "full": "停用代理",
+    "compact": "停用"
+  },
+  "study.agent.retire-review": {
+    "full": "停用 {name}？",
+    "compact": "停用"
+  },
+  "study.agent.retired": {
+    "full": "已停用",
+    "compact": "停用"
+  },
+  "study.agent.linked": {
+    "full": "已绑定",
+    "compact": "绑定"
+  },
+  "study.agent.disabled": {
+    "full": "配置已禁用",
+    "compact": "禁用"
+  },
+  "study.agent.missing": {
+    "full": "配置已缺失",
+    "compact": "缺失"
+  },
+  "study.agent.empty": {
+    "full": "暂无研究代理",
+    "compact": "暂无"
+  },
+  "study.agent.close": {
+    "full": "关闭",
+    "compact": "关闭"
+  },
+  "study.agent.no-profiles": {
+    "full": "暂无可用配置",
+    "compact": "暂无"
   }
 }

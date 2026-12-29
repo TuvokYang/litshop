@@ -235,6 +235,7 @@ struct PackageDialog {
     target: Target,
     mode: PackageMode,
     path: Entity<InputState>,
+    picked_path: Option<(String, PathBuf)>,
     accepted_path: Option<String>,
     control: Option<jobs::Control>,
     terminal: Option<Completion>,
@@ -276,6 +277,7 @@ impl PackageDialog {
             target,
             mode,
             path,
+            picked_path: None,
             accepted_path: None,
             control: None,
             terminal: None,
@@ -349,10 +351,10 @@ impl PackageDialog {
                 );
                 anyhow::ensure!(paths.len() == 1, i18n::text("package.dialog.one-path"));
                 let path = paths.remove(0);
-                let text = path
+                let text = crate::path_display::visible_text(path
                     .to_str()
-                    .context(i18n::text("package.dialog.path-encoding"))?
-                    .to_owned();
+                    .context(i18n::text("package.dialog.path-encoding"))?);
+                this.picked_path = Some((text.clone(), path));
                 this.path
                     .update(cx, |input, cx| input.set_value(text, window, cx));
                 Ok(())
@@ -369,7 +371,7 @@ impl PackageDialog {
             i18n::text("package.dialog.pending")
         );
         let exact = self.path.read(cx).value().to_string();
-        let path = review_path(&self.mode, &exact)?;
+        let path = resolve_review_path(&self.mode, &exact, self.picked_path.as_ref())?;
         let generation = self.generation;
         let mode = self.mode.clone();
         let target = self.target.clone();
@@ -430,6 +432,13 @@ impl Drop for PackageDialog {
             }
         }
     }
+}
+fn resolve_review_path(mode:&PackageMode, displayed:&str, picked:Option<&(String,PathBuf)>)->Result<PathBuf> {
+    if let Some((_, exact))=picked.filter(|(label,_)|label==displayed) {
+        // Validate the original authority, not the UI projection.
+        return review_path(mode, exact.to_str().context(i18n::text("package.dialog.path-encoding"))?);
+    }
+    review_path(mode,displayed)
 }
 fn review_path(mode: &PackageMode, exact: &str) -> Result<PathBuf> {
     let path = PathBuf::from(exact);
@@ -1293,6 +1302,15 @@ impl Render for PackageDialog {
 #[cfg(test)]
 mod modal_tests {
     use super::*;
+    #[test]
+    fn displayed_picker_label_does_not_replace_exact_authority(){
+        let exact=if cfg!(windows){PathBuf::from(r"\\?\C:\owned\source.lit")}else{PathBuf::from("/owned/source.lit")};
+        let label=crate::path_display::visible_path(&exact);
+        let binding=(label.clone(),exact.clone());
+        assert_eq!(resolve_review_path(&PackageMode::Import,&label,Some(&binding)).unwrap(),exact);
+        let edited=if cfg!(windows){r"C:\owned\other.lit"}else{"/owned/other.lit"};
+        assert_eq!(resolve_review_path(&PackageMode::Import,edited,Some(&binding)).unwrap(),PathBuf::from(edited));
+    }
     #[test]
     fn paused_log_preserves_surviving_sequence_pixel_offset_when_ring_trims() {
         let row = px(LOG_ROW_HEIGHT);

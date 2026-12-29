@@ -109,7 +109,7 @@ impl AgentWindow {
     pub(super) fn render_verification(&self,cx:&mut Context<Self>)->Div{
         let p=self.verification.as_ref().expect("panel");
         let mut content=div().id("verification-content").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_3().p_3();
-        content=content.child(row("verification.workspace",&p.root.to_string_lossy()));
+        content=content.child(row("verification.workspace",&super::agent_review_view::path_review_text(&p.root.to_string_lossy())));
         let mut foot=div().flex().justify_end().gap_2().p_3().border_t_1().border_color(rgb(BORDER));
         if let Some(work)=&p.work{
             let approving=matches!(work,Work::Approve(_));

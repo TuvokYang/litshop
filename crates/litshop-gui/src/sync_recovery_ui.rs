@@ -53,7 +53,7 @@ impl FullTextRecovery {
     pub(super) fn details(&self) -> String {
         let mut s = self.summary();
         if let Some(path) = self.report_path.as_ref() {
-            s.push_str(&crate::i18n::format_text("dynamic.recovery.report-path",&[("path",format!("{}",path.display()))]));
+            s.push_str(&crate::i18n::format_text("dynamic.recovery.report-path",&[("path",crate::path_display::visible_path(path))]));
         }
         if let Some(issue) = self.report_issue.as_ref() {
             s.push_str(&crate::i18n::format_text("dynamic.recovery.report-unsaved",&[("error",format!("{issue}"))]));
@@ -123,7 +123,7 @@ impl IndependentRecoveryView {
     fn details(&self) -> String {
         let mut s = self.summary();
         if let Some(path) = self.report_path.as_ref() {
-            s.push_str(&crate::i18n::format_text("dynamic.recovery.report-path",&[("path",format!("{}",path.display()))]));
+            s.push_str(&crate::i18n::format_text("dynamic.recovery.report-path",&[("path",crate::path_display::visible_path(path))]));
         }
         if let Some(issue) = self.report_issue.as_ref() {
             s.push_str(&crate::i18n::format_text("dynamic.recovery.report-unsaved",&[("error",format!("{issue}"))]));
@@ -131,7 +131,7 @@ impl IndependentRecoveryView {
 
         s.push_str(&format!(
             "\n保留候选：{}",
-            self.authority.recovery_directory.display()
+            crate::path_display::visible_path(&self.authority.recovery_directory)
         ));
         if let Some(issue) = self.authority.organization_issue.as_ref() {
             s.push_str(&crate::i18n::format_text("dynamic.recovery.organization-issue",&[("error",format!("{issue}"))]));

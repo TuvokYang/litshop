@@ -772,8 +772,8 @@ impl Workbench {
                             // This path is the verified independent, read-only output.
                             cx.open_with_system(&report.output);
                         }
-                        this.report(Ok(()),if omitted==0{crate::i18n::format_text("dynamic.reader.annotated-pdf-exported",&[("count",report.annotations_written.to_string()),("path",report.output.display().to_string())])}
-                            else{crate::i18n::format_text("dynamic.reader.annotated-pdf-partial",&[("count",report.annotations_written.to_string()),("omitted",omitted.to_string()),("path",report.output.display().to_string())])});
+                        this.report(Ok(()),if omitted==0{crate::i18n::format_text("dynamic.reader.annotated-pdf-exported",&[("count",report.annotations_written.to_string()),("path",crate::path_display::visible_path(&report.output))])}
+                            else{crate::i18n::format_text("dynamic.reader.annotated-pdf-partial",&[("count",report.annotations_written.to_string()),("omitted",omitted.to_string()),("path",crate::path_display::visible_path(&report.output))])});
                     }
                     Ok(_) => this.report(Err(anyhow!("PDF 后台返回非导出结果")), ""),
                     Err(e) => this.report(Err(e), ""),
@@ -1069,7 +1069,7 @@ impl Workbench {
                 card()
                     .child(muted(crate::i18n::text("reader.ocr-trust")))
                     .child(muted(match &self.ocr_exe {
-                        Some(path)=>format!("{}: {}",crate::i18n::text("reader.ocr-trusted-path"),path.display()),
+                        Some(path)=>format!("{}: {}",crate::i18n::text("reader.ocr-trusted-path"),crate::path_display::visible_path(path)),
                         None=>crate::i18n::text("reader.ocr-untrusted").into(),
                     }))
                     .child(div().flex().gap_1().items_center()

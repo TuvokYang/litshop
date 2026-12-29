@@ -190,6 +190,40 @@ impl CheckpointSpec {
     }
 }
 
+/// Durable, non-secret identity of the owner-reviewed agent that actually
+/// starts an attempt. No executable path, credentials, or permission grant.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttemptAgentReceipt{
+    pub profile_id:String,
+    pub profile_revision:u64,
+    pub profile_name:String,
+    pub executable_sha256:String,
+    pub prompt_sha256:String,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub role:Option<AttemptRoleReceipt>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct AttemptRoleReceipt{
+    pub project_id:String,pub project_generation:u64,
+    pub binding_id:String,pub binding_revision:u64,
+    pub role:crate::study_project::StudyAgentRole,pub name:String,
+}
+impl AttemptAgentReceipt{
+    fn validate(&self)->Result<()>{
+        ensure!(!self.profile_id.is_empty()&&self.profile_id.len()<=64&&self.profile_id.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'-'||c==b'_')&&self.profile_revision>0,"invalid reviewed agent identity");
+        bounded(&self.profile_name,256,false,"agent profile name")?;
+        for digest in [&self.executable_sha256,&self.prompt_sha256]{
+            ensure!(digest.len()==64&&digest.bytes().all(|c|c.is_ascii_hexdigit()&&!c.is_ascii_uppercase()),"invalid reviewed agent digest");
+        }
+        if let Some(role)=&self.role{
+            ensure!(valid_id(&role.project_id)&&valid_id(&role.binding_id)&&role.project_generation>0&&role.binding_revision>0,"invalid reviewed study role identity");
+            bounded(&role.name,128,false,"study role name")?;
+        }
+        Ok(())
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DependencyFence {
@@ -221,6 +255,8 @@ enum Action {
     Running {
         id: String,
         run: String,
+        #[serde(default,skip_serializing_if="Option::is_none")]
+        agent:Option<AttemptAgentReceipt>,
     },
     Finish {
         id: String,
@@ -582,7 +618,8 @@ impl Projection {
                     r.consumed = dependencies.clone();
                 });
             }
-            Action::Running { id, run } => {
+            Action::Running { id, run, agent } => {
+                if let Some(agent)=agent{agent.validate()?;}
                 ensure!(
                     self.attempt(id, run)?.task.status == TaskStatus::Claimed,
                     "Attempt was already started"
@@ -1257,10 +1294,11 @@ impl StudyStore {
     /// Persist before external dispatch. A second call with the same token is
     /// rejected; a caller that crashes after this commit cannot auto-replay.
     pub fn mark_running(&mut self, id: &str, run_id: &str) -> Result<()> {
-        self.append(vec![Action::Running {
-            id: id.into(),
-            run: run_id.into(),
-        }])
+        self.mark_running_with_agent(id,run_id,None)
+    }
+    pub fn mark_running_with_agent(&mut self,id:&str,run_id:&str,agent:Option<AttemptAgentReceipt>)->Result<()>{
+        if let Some(agent)=&agent{agent.validate()?;}
+        self.append(vec![Action::Running{id:id.into(),run:run_id.into(),agent}])
     }
     /// Completion requires the exact live attempt token. Cancellation of
     /// running external work must be confirmed by the executor/owner first.
@@ -1277,6 +1315,27 @@ impl StudyStore {
             status,
             output: output.into(),
         }])
+    }
+    /// A candidate successful result must still have the reviewed authority
+    /// at the actual journal publication fence. False means the transaction
+    /// was not committed; the owner may record Interrupted instead. I/O or
+    /// rollback failures remain errors, never pretend a result was rejected.
+    pub fn finish_success_guarded(
+        &mut self, id: &str, run_id: &str, output: &str, guard: &dyn Fn() -> bool,
+    ) -> Result<bool> {
+        let denied = std::cell::Cell::new(false);
+        let checked = || {
+            let allowed = guard();
+            if !allowed { denied.set(true); }
+            allowed
+        };
+        match self.append_guarded(vec![Action::Finish {
+            id:id.into(), run:run_id.into(), status:TaskStatus::Succeeded, output:output.into(),
+        }], &checked) {
+            Ok(()) => Ok(true),
+            Err(_) if denied.get() => { self.healthy()?; Ok(false) },
+            Err(error) => Err(error),
+        }
     }
     pub fn history(&self, after: u64, limit: usize) -> Result<Vec<StudyEvent>> {
         self.healthy()?;
@@ -1789,6 +1848,47 @@ mod tests {
         study
             .finish(&claim.task.id, &claim.run_id, TaskStatus::Succeeded, output)
             .unwrap();
+    }
+
+    #[test]
+    fn guarded_terminal_rejection_rolls_back_candidate_success() {
+        let (_dir,mut store)=setup();
+        let id=store.add_task(spec("A",&[])).unwrap();
+        let dependent=store.add_task(spec("B",&[&id])).unwrap();
+        let claims=store.claim_ready(1,&approve(&store)).unwrap();
+        let claim=&claims[0];
+        store.mark_running(&id,&claim.run_id).unwrap();
+        let before=store.snapshot().unwrap();
+        let checks=std::cell::Cell::new(0);
+        let committed=store.finish_success_guarded(&id,&claim.run_id,"candidate success",&||{
+            let calls=checks.get()+1;checks.set(calls);calls==1
+        }).unwrap();
+        assert!(!committed);
+        assert_eq!(store.snapshot().unwrap(),before);
+        assert_eq!(task(&store,&dependent).blocked_by,vec![id.clone()]);
+        store.finish(&id,&claim.run_id,TaskStatus::Interrupted,"authority changed").unwrap();
+        let history=store.history(0,100).unwrap();
+        assert_eq!(history.iter().filter(|e|e.kind=="finish").count(),1);
+        assert!(!serde_json::to_string(&history).unwrap().contains("candidate success"));
+        assert_eq!(task(&store,&id).status,TaskStatus::Interrupted);
+        assert_eq!(task(&store,&dependent).blocked_by,vec![id]);
+    }
+
+    #[test]
+    fn running_agent_receipt_preserves_legacy_hash_and_retains_exact_role_identity(){
+        let(dir,mut study)=setup();
+        let id=study.add_task(spec("A",&[])).unwrap();
+        let claim=study.claim_ready(1,&approve(&study)).unwrap().pop().unwrap();
+        let legacy=serde_json::to_value(Action::Running{id:id.clone(),run:claim.run_id.clone(),agent:None}).unwrap();
+        assert!(legacy.get("agent").is_none());
+        let receipt=AttemptAgentReceipt{profile_id:"profile-1".into(),profile_revision:3,profile_name:"Codex:2".into(),executable_sha256:"01".repeat(32),prompt_sha256:"ab".repeat(32),role:Some(AttemptRoleReceipt{
+            project_id:uuid::Uuid::new_v4().to_string(),project_generation:7,binding_id:uuid::Uuid::new_v4().to_string(),binding_revision:2,role:crate::study_project::StudyAgentRole::Verifier,name:"Verify".into()})};
+        study.mark_running_with_agent(&id,&claim.run_id,Some(receipt.clone())).unwrap();
+        assert!(study.mark_running_with_agent(&id,&claim.run_id,Some(receipt.clone())).is_err());
+        drop(study);
+        let reopened=StudyStore::open(dir.path()).unwrap();
+        let row=reopened.history(0,100).unwrap().into_iter().find(|x|x.kind=="running").unwrap();
+        assert_eq!(row.payload["agent"],serde_json::to_value(receipt).unwrap());
     }
 
     #[test]

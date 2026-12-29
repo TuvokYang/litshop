@@ -232,6 +232,7 @@ struct WorkspaceMutationDialog{
     rows:Vec<String>,
     seen:Vec<bool>,
     target:String,
+    workspace:Option<String>,
     operation:(&'static str,&'static str),
     before:String,
     after:String,
@@ -258,6 +259,7 @@ impl WorkspaceMutationDialog{
         // and digest summary put the actual operation ahead of identifiers.
         let parsed:Value=serde_json::from_str(&review.exact).expect("exact reviewed document");
         let receipt=&parsed["receipt"];
+        let workspace=parsed["workspace_root"].as_str().map(super::agent_review_view::path_review_text);
         let is_public=parsed["public_search"]==true;
         let operation=if review.is_browser(){("browser","research.browser.action")}else if let Some(action)=review.external_action{("shield",action)}else if is_public{("search","research.public.action")}else{match receipt["kind"].as_str(){
             Some("create")=>("add","workspace.review.create"),
@@ -274,7 +276,7 @@ impl WorkspaceMutationDialog{
         // size with a conservative CJK double-width calculation.
         let rows=visual_lines(&review.exact,62);
         let seen=vec![false;rows.len()];
-        Self{owner,review,rows,seen,target,operation,before,after,decided:false}
+        Self{owner,review,rows,seen,target,workspace,operation,before,after,decided:false}
     }
     fn decide(&mut self,approved:bool,window:&mut Window,cx:&mut Context<Self>){
         // Local owner model performs the final token check. Revoke/expiry
@@ -303,6 +305,13 @@ impl Render for WorkspaceMutationDialog{
                 .child(heading(i18n::text(self.operation.1)))
                 .child(div().id("workspace-mutation-target").flex_1().min_w_0().truncate().text_sm().child(self.target.clone())
                     .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(target.clone()).build(window,cx))))
+            .children(self.workspace.as_ref().map(|path|{
+                let tip=path.clone();
+                div().flex().items_center().gap_2().text_xs().text_color(rgb(ds::MUTED))
+                    .child(i18n::text("study.workspace"))
+                    .child(div().id("review-workspace-path").min_w_0().flex_1().truncate().child(path.clone())
+                        .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx)))
+            }))
             .child(div().flex().flex_col().gap_1().text_xs().text_color(rgb(ds::MUTED))
                 .child(div().flex().items_center().gap_2().child(i18n::text(if self.review.is_browser(){"research.browser.tool"}else if self.review.external_action.is_some(){"research.external.method"}else if self.review.is_public(){"research.public.provider"}else{"workspace.review.before"})).child(self.before.clone()))
                 .child(div().flex().items_center().gap_2().child(i18n::text(if self.review.is_browser(){"research.browser.origin"}else if self.review.external_action.is_some()||self.review.is_public(){"research.public.destination"}else{"workspace.review.after"})).child(self.after.clone())))

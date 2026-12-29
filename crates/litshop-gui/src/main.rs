@@ -1224,7 +1224,7 @@ impl Workbench {
             Ok(()),
             format!(
                 "已创建只读副本。另存目录：{}；请在会话中验证并打开副本。",
-                session.save_as_dir.display()
+                crate::path_display::visible_path(&session.save_as_dir)
             ),
         );
         cx.notify();
@@ -1395,7 +1395,7 @@ impl Workbench {
                 let active=self.external_active.contains(&path);
                 let session_id=session.session_id.clone();
                 div().flex().flex_col().gap_1()
-                    .child(muted(format!("{} · {}",if active{"正在监测授权目录"}else{"暂停（待明确恢复）"},session.save_as_dir.display())))
+                    .child(muted(format!("{} · {}",if active{"正在监测授权目录"}else{"暂停（待明确恢复）"},crate::path_display::visible_path(&session.save_as_dir))))
                     .children(self.external_reports.get(&path).map(|s|muted(s.clone())))
                     .child(div().flex().flex_wrap().gap_1()
                         .child(button(SharedString::from(format!("inspect-save-{session_id}")),crate::i18n::action("inspect-save")).on_click(cx.listener(move|this,_,_,cx|{if let Err(e)=this.verify_external_session(inspect.clone(),0,cx){this.report(Err(e),"");}cx.notify();})))
@@ -2077,7 +2077,7 @@ impl Workbench {
                         file.file_name().and_then(|n| n.to_str()).unwrap_or("file")
                     ));
                     lib.add_attachment(&id, file)
-                        .with_context(|| crate::i18n::format_text("dynamic.library.add-failed",&[("path",format!("{}",file.display()))]))?;
+                        .with_context(|| crate::i18n::format_text("dynamic.library.add-failed",&[("path",crate::path_display::visible_path(&file))]))?;
                     done += 1;
                 }
                 Ok(jobs::Outcome::message(format!(
@@ -2223,7 +2223,7 @@ impl Workbench {
                 anyhow::ensure!(!current.deleted&&current.revision==revision,crate::i18n::text("package.dialog.expired"));
                 lib.export_lit(&id, &output)?;
                 let mut result =
-                    jobs::Outcome::message(crate::i18n::format_text("dynamic.package.exported",&[("path",format!("{}",output.display()))]));
+                    jobs::Outcome::message(crate::i18n::format_text("dynamic.package.exported",&[("path",crate::path_display::visible_path(&output))]));
                 result.skip_refresh = true;
                 Ok(result)
             },
@@ -2256,7 +2256,7 @@ impl Workbench {
                 })();
                 saved.context(crate::i18n::text("package.dialog.report-failed"))?;
                 Ok(jobs::Outcome::message(crate::i18n::format_text("package.dialog.zotero-finished",&[
-                    ("imported",report.imported_units.to_string()),("skipped",report.skipped_units.to_string()),("path",dest.display().to_string())
+                    ("imported",report.imported_units.to_string()),("skipped",report.skipped_units.to_string()),("path",crate::path_display::visible_path(&dest))
                 ])))
             },
             cx,
@@ -2271,7 +2271,7 @@ impl Workbench {
                 let dir = lib.root().join("exports").join("viewer-copies");
                 let path = lib.open_readonly_attachment(&id, &attachment_id, &dir)?;
                 let mut result =
-                    jobs::Outcome::message(crate::i18n::format_text("dynamic.external.readonly-copy",&[("path",format!("{}",path.display()))]));
+                    jobs::Outcome::message(crate::i18n::format_text("dynamic.external.readonly-copy",&[("path",crate::path_display::visible_path(&path))]));
                 result.open_path = Some(path);
                 result.skip_refresh = true;
                 Ok(result)

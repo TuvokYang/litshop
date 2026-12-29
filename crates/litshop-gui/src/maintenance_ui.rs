@@ -411,7 +411,7 @@ impl Workbench {
             &[
                 ("count", plan.candidates.len().to_string()),
                 ("revisions", receipt.verified_revisions.to_string()),
-                ("path", path.display().to_string()),
+                ("path", crate::path_display::visible_path(&path)),
             ],
         );
         if MessageDialog::new()

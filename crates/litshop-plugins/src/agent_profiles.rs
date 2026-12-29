@@ -177,9 +177,20 @@ fn looks_like_secret(arg: &str) -> bool {
         || a.split_once("://").is_some_and(|(_,r)|r.split('/').next().is_some_and(|authority|authority.contains('@')))
 }
 impl AgentProfile {
+    /// Allocate one stable identity for an explicitly created profile draft.
+    /// It does not write the registry or grant access.
+    pub fn new_id()->String{uuid::Uuid::new_v4().to_string()}
     pub fn new(name: String, program: PathBuf) -> Result<Self> {
-        let p=Self{id:uuid::Uuid::new_v4().to_string(),revision:1,name,program,args:vec![],managed_pin:None,cwd:None,environment_refs:vec![],timeout_seconds:180,persistent_auth_home:false,enabled:true,research_access:ResearchAccess::Off,research_transport:ResearchTransport::default(),allow_library_scope:false,research_tools:Some(BTreeSet::new()),research_template:ResearchTemplate::None,custom_prompt:String::new(),config_choices:vec![]};
+        let p=Self{id:Self::new_id(),revision:1,name,program,args:vec![],managed_pin:None,cwd:None,environment_refs:vec![],timeout_seconds:180,persistent_auth_home:false,enabled:true,research_access:ResearchAccess::Off,research_transport:ResearchTransport::default(),allow_library_scope:false,research_tools:Some(BTreeSet::new()),research_template:ResearchTemplate::None,custom_prompt:String::new(),config_choices:vec![]};
         p.validate()?; Ok(p)
+    }
+    /// Copy only executable/model configuration into a new UUID. Never
+    /// inherit authentication references, working directory, default role or
+    /// research permission ceilings from another profile.
+    pub fn fresh_copy(&self,name:String)->Result<Self>{
+        let mut p=Self::new(name,self.program.clone())?;
+        p.args=self.args.clone();p.managed_pin=self.managed_pin.clone();p.timeout_seconds=self.timeout_seconds;p.config_choices=self.config_choices.clone();
+        p.validate()?;Ok(p)
     }
     pub fn validate(&self) -> Result<()> {
         ensure!(!self.id.is_empty()&&self.id.len()<=64&&self.id.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_'),"Invalid agent profile ID");
@@ -495,6 +506,17 @@ impl AgentRegistry {
         ensure!(self.default_id.as_ref().is_none_or(|id|self.profiles.iter().any(|p|&p.id==id&&p.enabled)),"Invalid or disabled default agent");
         Ok(())
     }
+    /// Dline-style independent generated names: base, base:2, base:3.
+    /// Manual names remain editable; stable IDs, never names, bind authority.
+    pub fn next_profile_name(&self,base:&str)->String{
+        let mut stem=String::new();
+        for ch in base.trim().chars(){if stem.len()+ch.len_utf8()>240{break;}stem.push(ch);}
+        if stem.is_empty(){stem="Agent".into();}
+        let names=self.profiles.iter().map(|p|p.name.to_lowercase()).collect::<BTreeSet<_>>();
+        if !names.contains(&stem.to_lowercase()){return stem;}
+        let mut n=2;
+        loop{let candidate=format!("{stem}:{n}");if !names.contains(&candidate.to_lowercase()){return candidate;}n+=1;}
+    }
     pub fn insert(&mut self,p:AgentProfile)->Result<()>{
         p.validate()?;ensure!(p.revision==1,"New profile revision must be one");
         ensure!(self.profiles.len()<MAX_PROFILES&&!self.profiles.iter().any(|v|v.id==p.id),"Agent profile already exists or limit exceeded");
@@ -546,6 +568,25 @@ impl AgentRegistry {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn same_adapter_independent_profiles_and_safe_copy()->Result<()> {
+        let td=tempfile::tempdir()?;let path=td.path().join("agents.json");let program=td.path().join("agent.exe");
+        fs::write(&program,b"fixture")?;
+        let mut a=AgentProfile::new("Codex".into(),program.clone())?;
+        a.args=vec!["acp".into()];a.environment_refs=vec!["TEST_AGENT_TOKEN".into()];a.cwd=Some(td.path().to_owned());a.persistent_auth_home=true;
+        a.research_access=ResearchAccess::ReadWrite;a.allow_library_scope=true;a.research_tools=Some(LEGACY_WRITE_TOOLS.iter().map(|n|n.to_string()).collect());a.custom_prompt="old role".into();
+        a.config_choices=vec![ProfileChoice{id:"model".into(),value:ConfigValue::Select("fixture-fast".into())}];
+        let mut registry=AgentRegistry::load(&path)?;registry.insert(a.clone())?;
+        let b=a.fresh_copy(registry.next_profile_name("Codex"))?;
+        assert_ne!(a.id,b.id);assert_eq!(b.name,"Codex:2");
+        assert_eq!(b.program,a.program);assert_eq!(b.args,a.args);assert_eq!(b.config_choices,a.config_choices);
+        assert!(b.environment_refs.is_empty()&&b.cwd.is_none()&&!b.persistent_auth_home&&!b.allow_library_scope&&b.tool_ceiling().is_empty()&&b.custom_prompt.is_empty());
+        assert_eq!(b.research_access,ResearchAccess::Off);
+        registry.insert(b.clone())?;registry.save(&path)?;
+        let loaded=AgentRegistry::load(&path)?;assert_eq!(loaded.profiles,vec![a,b]);assert!(loaded.default_id.is_none());
+        assert_eq!(loaded.next_profile_name("Codex"),"Codex:3");
+        Ok(())
+    }
     #[test]
     fn profiles_roundtrip_stale_writer_review_and_tamper()->Result<()>{
         let td=tempfile::tempdir()?;let path=td.path().join("agents.json");

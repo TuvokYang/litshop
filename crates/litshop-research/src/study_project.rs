@@ -170,6 +170,38 @@ impl StudyReference {
     }
 }
 
+/// A named study Agent declaration selects a device-local profile by stable
+/// identifier. It does not grant tools, authorize execution, or store secrets.
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum StudyAgentRole { Coordinator, Executor, Verifier, Reviewer, Custom }
+impl StudyAgentRole {
+    pub const ALL:[Self;5]=[Self::Coordinator,Self::Executor,Self::Verifier,Self::Reviewer,Self::Custom];
+}
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct StudyAgentBinding {
+    pub id:String,
+    pub revision:u64,
+    pub role:StudyAgentRole,
+    pub name:String,
+    pub profile_id:String,
+    /// Display fallback if the local profile is deleted or unavailable; never
+    /// used as an identity lookup or automatic substitute.
+    pub profile_name_hint:String,
+    pub retired:bool,
+}
+impl StudyAgentBinding {
+    fn validate(&self)->Result<()> {
+        check_uuid(&self.id)?;
+        ensure!(self.revision>0,"invalid study agent revision");
+        text(&self.name,128,false,false)?;
+        text(&self.profile_name_hint,256,false,false)?;
+        ensure!(self.name.trim()==self.name&&!self.profile_id.is_empty()&&self.profile_id.len()<=64
+            &&self.profile_id.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'-'||c==b'_'),"invalid study agent profile reference");
+        Ok(())
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct StudySnapshot {
@@ -178,6 +210,10 @@ pub struct StudySnapshot {
     pub description: String,
     pub generation: u64,
     pub references: Vec<StudyReference>,
+    /// Empty legacy states serialize identically, preserving their envelope
+    /// checksum. Retired roles remain for historical identity.
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    pub agent_bindings: Vec<StudyAgentBinding>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -312,6 +348,13 @@ fn validate_state(state: &StudySnapshot) -> Result<()> {
         state.generation > 0 && state.references.len() <= MAX_PROJECT_REFERENCES,
         "invalid project generation or reference count"
     );
+    ensure!(state.agent_bindings.len()<=256&&state.agent_bindings.iter().filter(|b|!b.retired).count()<=64,"study agent limit exceeded");
+    let mut agent_ids=BTreeSet::new();let mut active_names=BTreeSet::new();
+    for binding in &state.agent_bindings{
+        binding.validate()?;
+        ensure!(agent_ids.insert(&binding.id),"duplicate study agent ID");
+        ensure!(binding.retired||active_names.insert(binding.name.to_lowercase()),"duplicate active study agent name");
+    }
     let mut ids = BTreeSet::new();
     let mut events = BTreeMap::new();
     let mut count = 0usize;
@@ -683,10 +726,10 @@ fn open_checked_file(path: &Path, write: bool) -> Result<(File, Identity)> {
     Ok((file, id))
 }
 
-fn take_lock(file: &File) -> Result<()> {
+fn take_lock(file: &File, shared: bool) -> Result<()> {
     let deadline = Instant::now() + LOCK_WAIT;
     loop {
-        match file.try_lock() {
+        match if shared { file.try_lock_shared() } else { file.try_lock() } {
             Ok(()) => return Ok(()),
             Err(fs::TryLockError::WouldBlock) if Instant::now() < deadline => {
                 std::thread::sleep(Duration::from_millis(15))
@@ -752,6 +795,7 @@ impl StudyProject {
             description: description.to_owned(),
             generation: 1,
             references: Vec::new(),
+            agent_bindings: Vec::new(),
         };
         project.publish(&state, None)?;
         Ok(project)
@@ -834,10 +878,18 @@ impl StudyProject {
     }
 
     fn lock(&self) -> Result<File> {
+        self.lock_mode(false)
+    }
+
+    fn read_lock(&self) -> Result<File> {
+        self.lock_mode(true)
+    }
+
+    fn lock_mode(&self, shared: bool) -> Result<File> {
         self.revalidate()?;
         let (file, id) = open_checked_file(&self.root.join(LOCK_FILE), true)?;
         ensure!(id == self.lock_id, "study lock changed");
-        take_lock(&file)?;
+        take_lock(&file, shared)?;
         self.revalidate()?;
         Ok(file)
     }
@@ -867,7 +919,7 @@ impl StudyProject {
         let root_id = path_identity(&root, true)?;
         let lock_path = root.join(LOCK_FILE);
         let (lock, lock_id) = open_checked_file(&lock_path, true)?;
-        take_lock(&lock)?;
+        take_lock(&lock, true)?;
         let revalidate = || -> Result<()> {
             let chain = directory_chain(&root, false)?;
             ensure!(
@@ -948,25 +1000,36 @@ impl StudyProject {
         self.revalidate()?;
         let (file,id)=open_checked_file(&self.root.join(LOCK_FILE),true)?;
         ensure!(id==self.lock_id,"study lock changed");
-        file.try_lock().map_err(|_|anyhow::anyhow!("study project is busy or unavailable"))?;
+        // The board and ACP worker may validate the same immutable
+        // snapshot concurrently. Readers must coexist; exclusive mutation
+        // or publication still denies the non-waiting guard.
+        file.try_lock_shared().map_err(|_|anyhow::anyhow!("study project is busy or unavailable"))?;
         self.revalidate()?;
         Ok(self.load_locked()?.0)
     }
 
+    /// Local run guard; fail closed immediately on busy storage, deleted or
+    /// altered role, or any mismatch of the exact reviewed project generation.
+    pub fn is_agent_binding_current(&self,project_id:&str,generation:u64,binding:&StudyAgentBinding)->bool{
+        !binding.retired&&self.try_snapshot().is_ok_and(|s|s.id==project_id&&s.generation==generation&&s.agent_bindings.iter().any(|b|b==binding&&!b.retired))
+    }
+
     pub fn snapshot(&self) -> Result<StudySnapshot> {
-        let _lock = self.lock()?;
+        let _lock = self.read_lock()?;
         Ok(self.load_locked()?.0)
     }
 
     /// Keep the exact reviewed project generation current throughout a
-    /// cooperating workspace commit. Use only after the owner callback has
-    /// returned; never hold this lock while waiting for consent.
+    /// cooperating workspace or scheduler commit. The shared project lock
+    /// fences project writers but allows independent immutable readers. The
+    /// callback must only operate on the separate reviewed store, not mutate
+    /// the project document. Never hold this lock while waiting for consent.
     pub(crate) fn with_reviewed_snapshot<T>(
         &self,
         expected: &StudySnapshot,
         f: impl FnOnce() -> Result<T>,
     ) -> Result<T> {
-        let _lock = self.lock()?;
+        let _lock = self.read_lock()?;
         ensure!(
             self.load_locked()?.0 == *expected,
             "reviewed workspace project changed; review again"
@@ -1011,6 +1074,29 @@ impl StudyProject {
             state.name = name.to_owned();
             state.description = description.to_owned();
             Ok(())
+        })
+    }
+
+    /// Owner-only explicit declaration, with the exact project generation.
+    /// The caller separately verifies the device-local catalog ID; a binding
+    /// is not an executable or authority receipt.
+    pub fn declare_agent(&self,expected_generation:u64,role:StudyAgentRole,name:&str,profile_id:&str,profile_name_hint:&str)->Result<StudySnapshot>{
+        let binding=StudyAgentBinding{id:Uuid::new_v4().to_string(),revision:1,role,name:name.trim().to_owned(),profile_id:profile_id.to_owned(),profile_name_hint:profile_name_hint.to_owned(),retired:false};
+        binding.validate()?;
+        self.mutate(expected_generation,move|state,_|{state.agent_bindings.push(binding);Ok(())})
+    }
+    pub fn edit_agent(&self,expected_generation:u64,binding_id:&str,role:StudyAgentRole,name:&str,profile_id:&str,profile_name_hint:&str)->Result<StudySnapshot>{
+        self.mutate(expected_generation,|state,_|{
+            let binding=state.agent_bindings.iter_mut().find(|b|b.id==binding_id&&!b.retired).context("study agent missing or retired")?;
+            binding.role=role;binding.name=name.trim().to_owned();binding.profile_id=profile_id.to_owned();binding.profile_name_hint=profile_name_hint.to_owned();
+            binding.revision=binding.revision.checked_add(1).context("study agent revision overflow")?;
+            binding.validate()
+        })
+    }
+    pub fn retire_agent(&self,expected_generation:u64,binding_id:&str)->Result<StudySnapshot>{
+        self.mutate(expected_generation,|state,_|{
+            let binding=state.agent_bindings.iter_mut().find(|b|b.id==binding_id&&!b.retired).context("study agent missing or retired")?;
+            binding.retired=true;binding.revision=binding.revision.checked_add(1).context("study agent revision overflow")?;Ok(())
         })
     }
 
@@ -1364,6 +1450,55 @@ mod tests {
         Ok((temp, library, base))
     }
 
+    #[test]
+    fn concurrent_authority_readers_do_not_revoke_each_other() -> Result<()> {
+        let (_dir,library,base)=setup()?;
+        let project=StudyProject::create(&base,&library,"Study","Concurrent readers")?;
+        let expected=project.snapshot()?;
+        let (read_lock,id)=open_checked_file(&project.root.join(LOCK_FILE),true)?;
+        assert_eq!(id,project.lock_id);
+        read_lock.try_lock_shared()?;
+        assert_eq!(project.try_snapshot()?,expected);
+        assert_eq!(project.snapshot()?,expected);
+        assert_eq!(StudyProject::recover_snapshot(project.root())?,expected);
+        project.with_reviewed_snapshot(&expected, || {
+            assert_eq!(project.try_snapshot()?,expected);
+            let (writer,_)=open_checked_file(&project.root.join(LOCK_FILE),true)?;
+            assert!(matches!(writer.try_lock(),Err(fs::TryLockError::WouldBlock)));
+            Ok(())
+        })?;
+        drop(read_lock);
+        let exclusive=project.lock()?;
+        assert!(project.try_snapshot().is_err(),"writer must exclude guard");
+        drop(exclusive);
+        assert_eq!(project.try_snapshot()?,expected);
+        Ok(())
+    }
+    #[test]
+    fn explicit_named_agents_persist_stable_bindings_and_fail_stale_or_duplicate()->Result<()>{
+        let(_td,library,base)=setup()?;
+        let project=StudyProject::create(&base,&library,"Study","")?;
+        let initial=project.snapshot()?;
+        assert!(initial.agent_bindings.is_empty());
+        assert!(serde_json::to_value(&initial)?.get("agent_bindings").is_none());
+        let one=project.declare_agent(initial.generation,StudyAgentRole::Coordinator,"Lead","profile-a","Codex")?;
+        let lead=one.agent_bindings[0].id.clone();
+        let two=project.declare_agent(one.generation,StudyAgentRole::Executor,"Experiment","profile-b","Codex:2")?;
+        let three=project.declare_agent(two.generation,StudyAgentRole::Verifier,"Check","profile-a","Codex")?;
+        assert_eq!(three.agent_bindings.len(),3);
+        assert!(project.declare_agent(three.generation,StudyAgentRole::Reviewer,"lead","profile-c","Other").is_err());
+        assert!(project.edit_agent(one.generation,&lead,StudyAgentRole::Coordinator,"Renamed","profile-b","Codex:2").is_err());
+        let edited=project.edit_agent(three.generation,&lead,StudyAgentRole::Coordinator,"Renamed","profile-b","Codex:2")?;
+        assert_eq!(edited.agent_bindings[0].id,lead);
+        assert_eq!(edited.agent_bindings[0].revision,2);
+        let retired=project.retire_agent(edited.generation,&lead)?;
+        assert!(retired.agent_bindings[0].retired);
+        assert_eq!(retired.agent_bindings[0].profile_id,"profile-b");
+        assert!(project.edit_agent(retired.generation,&lead,StudyAgentRole::Coordinator,"Fallback","profile-a","Codex").is_err());
+        assert_eq!(StudyProject::open(project.root(),&library)?.snapshot()?,retired);
+        assert!(retired.references.is_empty());
+        Ok(())
+    }
     fn literature(id: &str, revision: u64) -> LiteratureSnapshot {
         LiteratureSnapshot {
             unit_id: id.to_owned(),

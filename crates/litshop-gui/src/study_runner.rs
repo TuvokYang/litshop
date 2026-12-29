@@ -11,7 +11,8 @@ use litshop_plugins::{
     acp_sessions::{SessionManager, SessionPhase},
     agent_profiles::AgentLaunchReview,
 };
-use litshop_research::{ResearchSessionLease, study_scheduler::{StudyEvent, StudySnapshot, StudyStore, StudyTask, TaskStatus}};
+use litshop_research::{ResearchSessionLease, study_scheduler::{StudyEvent, StudySnapshot, StudyStore, StudyTask, TaskStatus,AttemptAgentReceipt,AttemptRoleReceipt},study_project::{StudyProject,StudyAgentBinding,StudyAgentRole}};
+use sha2::{Digest,Sha256};
 use serde_json::Value;
 use std::{
     collections::{BTreeMap, BTreeSet},
@@ -86,11 +87,15 @@ impl ActiveGrant {
     }
     fn stop(&self) { self.gate.store(false,Ordering::Release); }
     fn revoke(&self)->Result<()> { self.stop(); self.lease.revoke() }
-    fn setup(&self)->Result<AcpSessionSetup>{
+    fn setup(&self, role:Option<ReviewedStudyRole>)->Result<AcpSessionSetup>{
         let dispatch=self.lease.clone();
         let call_gate=self.gate.clone();
         let native=AcpNativeTools::new_guarded(self.lease.tool_definitions().to_vec(),move|name,args,turn_guard|{
-            let guard=||call_gate.load(Ordering::Acquire)&&turn_guard();
+            // Provider may hold the project lock at this fence. Check
+            // only the independently saved profile here; the scoped
+            // provider itself checks the exact project generation.
+            let guard=||call_gate.load(Ordering::Acquire)&&turn_guard()
+                &&role.as_ref().is_none_or(ReviewedStudyRole::profile_current);
             ensure!(guard(),"Scheduled native tool authority revoked");
             let result=dispatch.call_tool_guarded(name,args,&guard)?;
             ensure!(guard()&&dispatch.authorized(),"Scheduled native tool authority changed");
@@ -106,6 +111,40 @@ impl Drop for ActiveGrant {
     fn drop(&mut self) { let _=self.revoke(); }
 }
 
+/// Exact project role and current local profile binding. No capability is
+/// inherited from the role name; the existing owner scope/grant still applies.
+#[derive(Clone)]
+struct ReviewedStudyRole{
+    project:StudyProject,project_id:String,generation:u64,binding:StudyAgentBinding,
+    registry_path:PathBuf,profile:litshop_plugins::agent_profiles::AgentProfile,
+}
+impl ReviewedStudyRole{
+    fn profile_current(&self)->bool{
+        litshop_plugins::agent_profiles::AgentRegistry::load(&self.registry_path)
+            .is_ok_and(|r|r.profiles.iter().any(|p|p==&self.profile&&p.enabled))
+    }
+    fn current(&self)->bool{
+        self.project.is_agent_binding_current(&self.project_id,self.generation,&self.binding)
+            &&self.profile_current()
+    }
+    fn receipt(&self)->AttemptRoleReceipt{AttemptRoleReceipt{project_id:self.project_id.clone(),project_generation:self.generation,binding_id:self.binding.id.clone(),binding_revision:self.binding.revision,role:self.binding.role,name:self.binding.name.clone()}}
+}
+fn role_instruction(binding:&StudyAgentBinding)->String{
+    let instruction=match binding.role{
+        StudyAgentRole::Coordinator=>"Coordinate the assigned research plan, dependencies, and evidence; never launch other agents or bypass explicit authorization.",
+        StudyAgentRole::Executor=>"Carry out the assigned research task with reproducible methods and report evidence and limitations.",
+        StudyAgentRole::Verifier=>"Independently verify citations, claims, methods and results; flag discrepancies, uncertainty and unchecked evidence.",
+        StudyAgentRole::Reviewer=>"Critically review assumptions, evidence quality, methods and limitations; distinguish verified evidence from interpretation.",
+        StudyAgentRole::Custom=>"Perform the owner-defined research role and the assigned task.",
+    };
+    format!("\n\nOwner-assigned study role: {} ({:?}). {instruction}",binding.name,binding.role)
+}
+fn prompt_with_role(mut base:String,role:Option<&ReviewedStudyRole>)->Result<String>{
+    if let Some(role)=role{base.push_str(&role_instruction(&role.binding));}
+    ensure!(base.len()<=MAX_WIRE_PROMPT&&!base.contains('\0'),"Reviewed role prompt exceeds the scheduled ACP budget");
+    Ok(base)
+}
+
 /// Nonserializable, single-use review tied to this exact running scheduler
 /// instance and dependency revisions, not merely a task ID or profile name.
 pub struct StudyAttemptReview {
@@ -117,6 +156,7 @@ pub struct StudyAttemptReview {
     prompt: String,
     allows_profile_auth: bool,
     research: Option<StudyAttemptResearch>,
+    role:Option<ReviewedStudyRole>,
 }
 impl StudyAttemptReview {
     pub fn task(&self) -> &StudyTask { &self.task }
@@ -125,6 +165,16 @@ impl StudyAttemptReview {
     pub fn dependency_outputs(&self) -> &[(String, String)] { &self.dependency_outputs }
     pub fn allows_profile_auth(&self) -> bool { self.allows_profile_auth }
     pub fn research(&self)->Option<&StudyAttemptResearch>{self.research.as_ref()}
+    pub fn agent_role(&self)->Option<&StudyAgentBinding>{self.role.as_ref().map(|r|&r.binding)}
+    pub fn with_agent_role(mut self,project:StudyProject,binding:StudyAgentBinding,registry_path:PathBuf)->Result<Self>{
+        ensure!(self.role.is_none()&&!binding.retired&&binding.profile_id==self.launch.profile().id,"Invalid study Agent role binding");
+        let snapshot=project.snapshot()?;
+        ensure!(snapshot.agent_bindings.iter().any(|b|b==&binding&&!b.retired),"Study Agent role changed; review again");
+        let role=ReviewedStudyRole{project,project_id:snapshot.id,generation:snapshot.generation,binding,registry_path,profile:self.launch.profile().clone()};
+        ensure!(role.current(),"Study Agent role or saved profile changed; review again");
+        self.prompt=prompt_with_role(self.prompt,Some(&role))?;
+        self.role=Some(role);Ok(self)
+    }
     /// Bind a separately prepared local research disclosure to this exact
     /// pending attempt. It confers no authority until the final approval
     /// supplies the independently approved concrete Rust lease.
@@ -238,11 +288,12 @@ struct Active {
     task: StudyTask,
     dependencies: DependencyFence,
     grant: Option<ActiveGrant>,
+    role: Option<ReviewedStudyRole>,
     phase: Phase,
 }
 impl Active {
     fn current(&self,store:&StudyStore,run:&str)->bool{
-        if self.grant.as_ref().is_some_and(|g|!g.lease.authorized()){return false;}
+        if self.grant.as_ref().is_some_and(|g|!g.lease.authorized()) || self.role.as_ref().is_some_and(|role|!role.current()){return false;}
         let Ok(snapshot)=store.snapshot()else{return false};
         let Some(task)=snapshot.tasks.iter().find(|t|t.id==self.task_id)else{return false};
         task.status==TaskStatus::Running && task.active_run.as_deref()==Some(run) &&
@@ -250,6 +301,17 @@ impl Active {
             task.dependencies==self.task.dependencies && task.parent_id==self.task.parent_id &&
             dependency_fence(&snapshot,task).is_ok_and(|d|d==self.dependencies)
     }
+}
+
+fn finish_terminal(store:&mut StudyStore, active:&Active,run:&str,mut terminal:Terminal)->Result<()>{
+    if terminal.status==TaskStatus::Succeeded {
+        if store.finish_success_guarded(&active.task_id,run,&terminal.output,
+            &||active.role.as_ref().is_none_or(ReviewedStudyRole::current))?{
+            return Ok(());
+        }
+        terminal=Terminal::stale();
+    }
+    store.finish(&active.task_id,run,terminal.status,&terminal.output)
 }
 
 struct RunnerState {
@@ -315,7 +377,7 @@ impl RunnerState {
                         terminal=Terminal::stale();
                     }
                 }
-                self.store.finish(&active.task_id, run, terminal.status, &terminal.output)?;
+                finish_terminal(&mut self.store, active, run, terminal)?;
                 self.active.remove(run);
                 return Ok(true);
             }
@@ -425,7 +487,7 @@ impl RunnerState {
             // If durable commit fails, do not invent a terminal state. On a
             // later open StudyStore records abandoned active attempts as
             // Interrupted. No prompt is replayed.
-            let _ = self.store.finish(&a.task_id, &run, terminal.status, &terminal.output);
+            let _ = finish_terminal(&mut self.store, a, &run, terminal);
         }
     }
 }
@@ -483,7 +545,7 @@ impl StudyRunner {
         let prompt = exact_prompt(&task, &dependencies, &launch)?;
         let outputs = dependencies.iter().map(|(id, _, text)| (id.clone(), text.clone())).collect();
         Ok(StudyAttemptReview { owner: s.owner.clone(), task, dependencies,
-            dependency_outputs: outputs, launch, prompt, allows_profile_auth: allow_profile_auth, research:None })
+            dependency_outputs: outputs, launch, prompt, allows_profile_auth: allow_profile_auth, research:None,role:None })
     }
     pub fn approve(&mut self, review: StudyAttemptReview, approved: bool) -> Result<String> {
         self.approve_inner(review,None,approved)
@@ -503,9 +565,12 @@ impl StudyRunner {
         approve_launch_scope(&review.launch, review.allows_profile_auth)?;
         let (task, deps) = reviewed_task(&s.store.snapshot()?, &review.task.id)?;
         ensure!(task == review.task && deps == review.dependencies &&
-            exact_prompt(&task, &deps, &review.launch)? == review.prompt,
+            prompt_with_role(exact_prompt(&task, &deps, &review.launch)?,review.role.as_ref())? == review.prompt,
             "Task or dependency result changed; review again");
-        let setup=match (&review.research,&grant){
+        if let Some(role)=&review.role{
+            ensure!(role.current()&&s.store.root().parent()==Some(role.project.root())&&s.store.root().file_name().is_some_and(|n|n=="schedule"),"Reviewed study Agent role changed");
+        }
+        let mut setup=match (&review.research,&grant){
             (None,None)=>AcpSessionSetup::default(),
             (Some(binding),Some(grant))=>{
                 profile_allows_catalog(&review.launch,&binding.definitions)?;
@@ -520,10 +585,12 @@ impl StudyRunner {
                     grant.lease.literature_scope_details().unwrap_or(Value::Null)==binding.owner_scope["library_scope"] &&
                     grant.lease.workspace_scope_details().unwrap_or(Value::Null)==binding.owner_scope["workspace_scope"] &&
                     grant.lease.authorized(),"Reviewed research definitions, scope or project changed");
-                grant.setup()?
+                grant.setup(review.role.clone())?
             }
             _=>return Err(anyhow!("The independently reviewed research authority is missing or unexpected")),
         };
+        if let Some(role)=review.role.clone(){setup=setup.with_session_authority_guard(move||role.current());}
+        let agent_receipt=AttemptAgentReceipt{profile_id:review.launch.profile().id.clone(),profile_revision:review.launch.profile().revision,profile_name:review.launch.profile().name.clone(),executable_sha256:review.launch.sha256().to_owned(),prompt_sha256:format!("{:x}",Sha256::digest(review.prompt.as_bytes())),role:review.role.as_ref().map(ReviewedStudyRole::receipt)};
         let allowed = BTreeMap::from([(task.id.clone(), task.revision)]);
         let mut claims = s.store.claim_ready(s.max_active, &allowed)?;
         let claim = claims.pop().context("Reviewed task is no longer ready or capacity unavailable")?;
@@ -532,7 +599,7 @@ impl StudyRunner {
         let run = claim.run_id;
         // Never dispatch before this durable event, even if launch itself
         // fails. Reopening a crashed scheduler interrupts; never replays.
-        if let Err(e) = s.store.mark_running(&task.id, &run) {
+        if let Err(e) = s.store.mark_running_with_agent(&task.id, &run,Some(agent_receipt)) {
             s.faulted = true;
             return Err(e.context("Could not commit running attempt; no process was launched"));
         }
@@ -540,7 +607,7 @@ impl StudyRunner {
         // Recheck project authority after the durable claim, immediately
         // before launching. The worker repeats the session guard before
         // external process spawn/attach and tool/prompt dispatch.
-        if grant.as_ref().is_some_and(|g|!g.lease.authorized()){
+        if grant.as_ref().is_some_and(|g|!g.lease.authorized())||review.role.as_ref().is_some_and(|r|!r.current()){
             if let Err(e)=s.store.finish(&task.id,&run,TaskStatus::Interrupted,&Terminal::stale().output) {
                 s.faulted=true;
                 return Err(e.context("Could not record stale prelaunch attempt; reopen to recover"));
@@ -555,7 +622,7 @@ impl StudyRunner {
             }
             return Err(anyhow!("ACP launch could not be started"));
         }
-        s.active.insert(run.clone(), Active { task_id: task.id.clone(), task, dependencies:deps, grant,
+        s.active.insert(run.clone(), Active { task_id: task.id.clone(), task, dependencies:deps, grant, role:review.role,
             phase: Phase::Opening { prompt: review.prompt } });
         Ok(run)
     }
@@ -845,6 +912,105 @@ mod tests {
         let result=task(&runner,&id);
         assert_eq!(result.status,TaskStatus::Succeeded,"{:?}",result.last_output);
         assert_eq!(result.last_output.as_deref(),Some("OWNED_PROJECT_VERIFIED"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn actual_named_role_profile_and_project_drift_after_result_before_terminal_commit(){
+        use litshop_core::Library;
+        use litshop_plugins::agent_profiles::AgentRegistry;
+        let script=br#"#!/usr/bin/env python3
+import json,sys,time
+def read(): return json.loads(sys.stdin.readline())
+def emit(data):print(json.dumps(dict(jsonrpc="2.0",**data)),flush=True)
+def reply(r,result):emit(dict(id=r["id"],result=result))
+r=read()
+assert r["method"]=="initialize"
+reply(r,{"protocolVersion":1,"agentCapabilities":{}})
+r=read()
+assert r["method"]=="session/new" and r["params"]["mcpServers"]==[]
+assert "litshop.researchTools" not in r["params"].get("_meta",{})
+reply(r,{"sessionId":"owned-role"})
+r=read()
+assert r["method"]=="session/prompt"
+prompt=r["params"]["prompt"][-1]["text"]
+assert "Owner-assigned study role: Verify (Verifier)" in prompt
+emit(dict(method="session/update",params={"sessionId":"owned-role","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"CANDIDATE_ROLE_RESULT"}}}))
+reply(r,{"stopReason":"end_turn"})
+# Wait for local process reaping, never accept another prompt.
+time.sleep(30)
+"#;
+        for drift in ["disabled","deleted","changed","project","unchanged"] {
+            let tmp=tempfile::tempdir().unwrap();
+            let library=tmp.path().join("library");
+            let _lib=Library::open(&library).unwrap();
+            let project=StudyProject::create(&tmp.path().join("projects"),&library,"Study","Role guard").unwrap();
+            let profile=executable_fixture(tmp.path(),script);
+            let registry_path=tmp.path().join("registry.json");
+            let mut registry=AgentRegistry::default();
+            registry.insert(profile).unwrap();
+            registry.save(&registry_path).unwrap();
+            let mut registry=AgentRegistry::load(&registry_path).unwrap();
+            let profile=registry.profiles[0].clone();
+            let snapshot=project.declare_agent(1,StudyAgentRole::Verifier,"Verify",&profile.id,&profile.name).unwrap();
+            let binding=snapshot.agent_bindings[0].clone();
+            let mut runner=project_runner(&project);
+            let id=runner.store_mut().unwrap().add_task(spec("Role","Exact reviewed result",vec![])).unwrap();
+            let dependent=runner.store_mut().unwrap().add_task(spec("Dependent","Use valid result",vec![id.clone()])).unwrap();
+            let review=runner.review(&id,profile.review().unwrap()).unwrap()
+                .with_agent_role(project.clone(),binding.clone(),registry_path.clone()).unwrap();
+            assert!(review.prompt().contains("Owner-assigned study role: Verify (Verifier)"));
+            let run=runner.approve(review,true).unwrap();
+            // Stop polling at the exact gap: the actual peer has returned
+            // text and end_turn, close has begun, but no journal finish.
+            let deadline=Instant::now()+Duration::from_secs(20);
+            loop {
+                let active=runner.state().active.get(&run).unwrap_or_else(||
+                    panic!("role fixture {drift} completed unexpectedly: {:?}",task(&runner,&id)));
+                if let Phase::Closing{terminal,..}=&active.phase {
+                    assert_eq!(terminal.status,TaskStatus::Succeeded,
+                        "role fixture {drift} did not reach candidate success: {}",terminal.output);
+                    break;
+                }
+                assert!(Instant::now()<deadline,"role fixture {drift} stalled: {:?}",
+                    runner.state().sessions.status(&run));
+                runner.poll().unwrap();
+                thread::sleep(Duration::from_millis(10));
+            }
+            assert_eq!(task(&runner,&id).status,TaskStatus::Running);
+            assert_eq!(task(&runner,&dependent).blocked_by,vec![id.clone()]);
+            match drift{
+                "disabled"|"changed"=>{
+                    let mut changed=profile.clone();changed.revision+=1;
+                    if drift=="disabled"{changed.enabled=false;}else{changed.name.push_str(" changed");}
+                    registry.update(changed,profile.revision).unwrap();registry.save(&registry_path).unwrap();
+                }
+                "deleted"=>{registry.remove(&profile.id,profile.revision).unwrap();registry.save(&registry_path).unwrap();}
+                "project"=>{project.retire_agent(snapshot.generation,&binding.id).unwrap();}
+                "unchanged"=>{},
+                _=>unreachable!(),
+            }
+            poll_until(&mut runner,|r|r.active_count()==0);
+            let result=task(&runner,&id);
+            let success=drift=="unchanged";
+            assert_eq!(result.status,if success{TaskStatus::Succeeded}else{TaskStatus::Interrupted},"{drift}");
+            let output=result.last_output.as_deref().unwrap();
+            let stale_output=Terminal::stale().output;
+            assert_eq!(output,if success{"CANDIDATE_ROLE_RESULT"}else{stale_output.as_str()},"{drift}");
+            assert_eq!(task(&runner,&dependent).blocked_by.is_empty(),success,"{drift}");
+            assert_eq!(task(&runner,&dependent).status,TaskStatus::Pending);
+            let events=runner.history(0,100).unwrap();
+            let running=events.iter().find(|e|e.kind=="running").unwrap();
+            assert_eq!(running.payload["agent"]["role"]["binding_id"],binding.id);
+            assert_eq!(running.payload["agent"]["profile_id"],profile.id);
+            let finished:Vec<_>=events.iter().filter(|e|e.kind=="finish").collect();
+            assert_eq!(finished.len(),1);
+            assert_eq!(finished[0].payload["status"],if success{"succeeded"}else{"interrupted"});
+            let root=runner.root().to_path_buf();
+            drop(runner);
+            let reopened=StudyStore::open(&root).unwrap();
+            assert_eq!(reopened.snapshot().unwrap().tasks.into_iter().find(|t|t.id==id).unwrap(),result);
+        }
     }
 
     #[cfg(unix)]

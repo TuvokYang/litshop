@@ -189,6 +189,8 @@ struct Conversation{
     busy:bool,
     connected:bool,
     turn:Option<u64>,
+    runtime_revision:u64,
+    live_notice_until:Option<Instant>,
     research_mode:ResearchMode,
     research_scope:ResearchScopeChoice,
     project_binding:Option<project_review::ProjectBinding>,
@@ -218,7 +220,7 @@ impl Conversation{
         }));
         Self{id,profile_id:None,profile_revision:None,profile_name:None,test_only:false,composer,
             source:source_input,_input_subscriptions:subscriptions,source_open:!source.is_empty(),messages:vec![],scroll:ChatScroll::default(),local_history:None,response:String::new(),
-            status:String::new(),busy:false,connected:false,turn:None,research_mode:ResearchMode::None,research_scope:ResearchScopeChoice::Library,project_binding:None,workspace_grant:false,public_search:None,public_context:None,mcp_selections:vec![],mcp_context:None,browser_share:None,browser_context:None,research_lease:None,xml_pending:None,xml_result:None,activity:ActivityStore::default(),active_xml_card:None,xml_worker:None,xml_seen:BTreeSet::new()}
+            status:String::new(),busy:false,connected:false,turn:None,runtime_revision:0,live_notice_until:None,research_mode:ResearchMode::None,research_scope:ResearchScopeChoice::Library,project_binding:None,workspace_grant:false,public_search:None,public_context:None,mcp_selections:vec![],mcp_context:None,browser_share:None,browser_context:None,research_lease:None,xml_pending:None,xml_result:None,activity:ActivityStore::default(),active_xml_card:None,xml_worker:None,xml_seen:BTreeSet::new()}
     }
     fn revoke_research(&mut self){
         if let Some(lease)=self.research_lease.take(){let _=lease.revoke();}
@@ -317,7 +319,7 @@ impl ProfileForm{
         let program=self.program_path.as_ref().filter(|p|crate::path_display::visible_path(p)==program_text)
             .cloned().unwrap_or_else(||PathBuf::from(program_text));
         let mut p=AgentProfile::new(name,program)?;
-        if let Some((id,rev))=&self.edit{p.id=id.clone();p.revision=*rev;}else if let Some(id)=&self.draft_id{p.id=id.clone();}
+        if let Some((id,rev))=&self.edit{p.id=id.clone();p.revision=*rev;}else{p.id=self.draft_id.clone().context(i18n::text("agent.settings.unsaved"))?;}
         p.args=self.args.iter().map(|field|field.read(cx).value().to_string()).collect();
         let cwd=self.cwd.read(cx).value().to_string();
         p.cwd=(!cwd.is_empty()).then(||self.cwd_path.as_ref().filter(|p|crate::path_display::visible_path(p)==cwd)
@@ -589,6 +591,10 @@ impl AgentWindow{
         if let Some(p)=id.and_then(|id|self.registry.profiles.iter().find(|p|p.id==id)){
             new.populate(p,window,cx);
             new.default_requested=self.registry.default_id.as_deref()==Some(p.id.as_str());
+        }else{
+            // This is an explicitly opened settings draft only; nothing is
+            // written or created when entering the research workbench.
+            new.draft_id=Some(AgentProfile::new_id());
         }
         self.form=new;
     }
@@ -598,10 +604,11 @@ impl AgentWindow{
         self.reload()?;self.reset_profile_form(old.as_deref(),window,cx);self.settings_notice=None;Ok(())
     }
     fn duplicate_profile(&mut self,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
-        let mut p=self.form.profile(cx)?;
-        p.name=format!("{} ({})",p.name,i18n::compact("agent.settings.copy"));
-        p.validate()?;
-        self.form.populate(&p,window,cx);self.form.edit=None;self.form.default_requested=false;self.settings_notice=None;Ok(())
+        let existing=self.form.profile(cx)?;
+        let registry=AgentRegistry::load(&litshop_plugins::agent_profiles::default_registry_path()?)?;
+        let p=existing.fresh_copy(registry.next_profile_name(&existing.name))?;
+        let id=p.id.clone();
+        self.form.populate(&p,window,cx);self.form.edit=None;self.form.draft_id=Some(id);self.form.default_requested=false;self.settings_notice=None;Ok(())
     }
     fn remove_profile(&mut self,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
         let (id,rev)=self.form.edit.clone().context(i18n::text("agent.settings.unsaved"))?;
@@ -1073,6 +1080,8 @@ impl AgentWindow{
                 }
             }
             let Some(status)=self.manager.status(&c.id)else{continue};
+            if c.runtime_revision!=status.runtime_revision{c.runtime_revision=status.runtime_revision;changed=true;}
+            if c.live_notice_until.is_some_and(|until|Instant::now()>=until){c.live_notice_until=None;changed=true;}
             if c.test_only&&matches!(status.phase,SessionPhase::Ready|SessionPhase::Failed|SessionPhase::Closed){
                 if let (Some(id),Some(revision))=(&c.profile_id,c.profile_revision){
                     self.profile_probes.insert(id.clone(),ProfileProbe{revision,phase:status.phase,capabilities:status.negotiated.clone()});
@@ -1255,7 +1264,9 @@ impl AgentWindow{
         let picker=agent_picker_choices(&self.registry);
         let profile_title=c.profile_name.clone().unwrap_or_else(||i18n::text("agent.choose").to_owned());
         let editable=!c.busy&&c.local_history.is_none();
-        let can_send=editable&&c.connected&&(c.research_mode==ResearchMode::None||c.research_lease.as_ref().is_some_and(|l|l.is_live()))&&!c.composer.read(cx).value().trim().is_empty();
+        let runtime_status=self.manager.status(&c.id);
+        let runtime_pending=runtime_status.as_ref().is_some_and(|s|s.config_pending||s.quota_pending);
+        let can_send=editable&&c.connected&&!runtime_pending&&(c.research_mode==ResearchMode::None||c.research_lease.as_ref().is_some_and(|l|l.is_live()))&&!c.composer.read(cx).value().trim().is_empty();
         let draft=!c.connected&&!c.busy&&c.messages.is_empty()&&c.local_history.is_none();
         let research_id=c.id.clone();
         let research_weak=cx.weak_entity();
@@ -1283,7 +1294,7 @@ impl AgentWindow{
             status_rows:c.activity.cards.iter().filter(|card|card.result.is_some()).count(),
             source_open:show_source,viewport,
         });
-        let phase=self.manager.status(&c.id).map(|s|s.phase);
+        let phase=runtime_status.as_ref().map(|s|s.phase);
         let state=conversation_phase_key(c.local_history.is_some(),phase);
         let (status_icon,status_color)=match phase{
             Some(SessionPhase::Opening|SessionPhase::Running|SessionPhase::Closing)=>("clock",ds::ACCENT),
@@ -1292,7 +1303,11 @@ impl AgentWindow{
             _=>("chat",ds::MUTED),
         };
         let active_tool=c.activity.cards.iter().rev().find(|card|card.anchor==c.messages.len()&&matches!(card.phase,Phase::Pending|Phase::Running|Phase::ReviewResult));
-        let status_tip:SharedString=if c.status.is_empty(){i18n::text(state).into()}else{c.status.clone().into()};
+        let local_notice=c.live_notice_until.is_some_and(|until|Instant::now()<until);
+        let runtime_error=runtime_status.as_ref().and_then(|s|s.runtime_error.as_deref()).or_else(||local_notice.then(||i18n::text("agent.live.retry")));
+        let (state,status_icon,status_color)=if runtime_pending{("agent.live.updating","clock",ds::ACCENT)}
+            else if runtime_error.is_some(){("agent.live.update-failed","warning",0xB45309)}else{(state,status_icon,status_color)};
+        let status_tip:SharedString=if let Some(error)=runtime_error{format!("{} · {}",i18n::text(state),approval_visible(error)).into()}else if runtime_pending||c.status.is_empty(){i18n::text(state).into()}else{c.status.clone().into()};
         let scroll_id:SharedString=format!("agent-transcript-{}",c.id).into();
         let message_row=|human:bool,text:String|{
             let row=div().flex().flex_none().items_start().w_full().min_w_0();
@@ -1500,6 +1515,7 @@ impl AgentWindow{
                          .child(i18n::compact(card.phase.key()))
                  }))
                  .child(div().flex_1())
+                 .children(runtime_status.as_ref().filter(|s|s.negotiated.is_some()&&c.connected).map(|s|self.render_live_quota_badge(s,cx)))
                  .children((!at_tail&&!empty).then(||ds::chat_action("agent-jump-latest","chevron-down",i18n::action("agent.latest"),true)
                      .on_click(cx.listener(|this,_,_,cx|{
                          if let Some(c)=this.conversations.get(&this.active){c.scroll.request_tail();}cx.notify();
@@ -1520,7 +1536,9 @@ impl AgentWindow{
                          let c=this.conversations.get_mut(&this.active).expect("active conversation");
                          c.source_open=!c.source_open;cx.notify();
                        }))))
+                    .children(runtime_status.as_ref().filter(|s|s.negotiated.is_some()&&c.connected).map(|s|self.render_live_session_controls(s,self.floating||f32::from(viewport.width)<1000.,cx)))
                     .child(div().flex_1())
+                    .children(runtime_status.as_ref().filter(|s|s.negotiated.is_some()&&c.connected).map(|s|self.render_live_session_usage(s,self.floating||f32::from(viewport.width)<1000.,cx)))
                     .children((c.busy&&c.turn.is_some()).then(||ds::chat_primary_action("agent-cancel","stop",i18n::action("agent.cancel"),true).on_click(cx.listener(|this,_,_,cx|{
                         let r=this.cancel();this.report(r,cx);
                     }))))
@@ -1647,12 +1665,16 @@ mod catalog_ui;
 mod agent_review_view;
 #[path="study_project_ui.rs"]
 mod study_project_ui;
+#[path="study_agent_roles_ui.rs"]
+mod study_agent_roles_ui;
 #[path="study_scheduler_ui.rs"]
 mod study_scheduler_ui;
 #[path="agent_project_review.rs"]
 mod project_review;
 #[path="agent_tool_presentation.rs"]
 mod tool_presentation;
+#[path="agent_session_controls.rs"]
+mod session_controls;
 #[path="agent_mcp_grant_ui.rs"]
 mod mcp_grant_ui;
 #[path="agent_browser_review.rs"]

@@ -2001,7 +2001,7 @@ impl Workbench {
             .children((tab==ServiceTab::Plugins).then(||self.render_provider_result(cx)).flatten())
             .children((tab==ServiceTab::Citations).then(||pref_group(crate::i18n::text("text.citation-styles"))
                 
-                .child(muted(match &s.citation_backend{litshop_citations::CitationBackend::Native=>crate::i18n::text("dynamic-label.native-citations").into(),litshop_citations::CitationBackend::Pandoc(path)=>crate::i18n::format_text("dynamic.citation.external",&[("path",format!("{}",path.display()))])}))
+                .child(muted(match &s.citation_backend{litshop_citations::CitationBackend::Native=>crate::i18n::text("dynamic-label.native-citations").into(),litshop_citations::CitationBackend::Pandoc(path)=>crate::i18n::format_text("dynamic.citation.external",&[("path",crate::path_display::visible_path(path))])}))
                 
                 .children(matches!(&s.citation_backend,litshop_citations::CitationBackend::Pandoc(_)).then(||muted(crate::i18n::text("ui.services-ui.external-pandoc-supports-in-text-citation-styles-with-numeric-english-pa"))))
                 .child(field(crate::i18n::text("setting-field-9"),&s.citation_program))

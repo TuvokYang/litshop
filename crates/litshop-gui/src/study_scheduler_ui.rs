@@ -4,7 +4,7 @@
 use super::*;
 use crate::owned_dialog::{self, DialogOwner, DialogSpec};
 use litshop_research::{
-    study_project::{ReferenceStatus, StudyProject, StudySnapshot as ProjectSnapshot},
+    study_project::{ReferenceStatus, StudyAgentBinding, StudyProject, StudySnapshot as ProjectSnapshot},
     study_scheduler::{StudyEvent, StudySnapshot, StudyStore, StudyTask, TaskSpec, TaskStatus},
 };
 #[path = "study_runner.rs"]
@@ -39,6 +39,7 @@ struct TaskGrantForm {
     task_id: String,
     task_revision: u64,
     profile: AgentProfile,
+    role: Option<StudyAgentBinding>,
     project: project_review::ProjectBinding,
     snapshot: ProjectSnapshot,
     selected_tools: BTreeSet<String>,
@@ -158,6 +159,7 @@ struct PendingReview {
     task_id: String,
     revision: u64,
     profile: AgentProfile,
+    role: Option<StudyAgentBinding>,
     profile_auth: bool,
     rx: mpsc::Receiver<Result<(AgentLaunchReview, Option<project_review::SessionReview>)>>,
 }
@@ -182,6 +184,8 @@ pub(super) struct SchedulerUi {
     workspace_sessions: BTreeMap<String, (String, String)>,
     finished_workspace_sessions: Vec<String>,
     profile_id: Option<String>,
+    role_bindings: Vec<StudyAgentBinding>,
+    role_id: Option<String>,
     profile_auth: bool,
     goal: Option<Entity<InputState>>,
     page: usize,
@@ -231,6 +235,16 @@ impl SchedulerUi {
         );
         Ok(p)
     }
+    fn selected_role(&self, project:&StudyProject)->Result<Option<StudyAgentBinding>>{
+        let snapshot=project.snapshot()?;
+        anyhow::ensure!(snapshot.generation==self.project_generation&&snapshot.agent_bindings==self.role_bindings,i18n::text("study.stale"));
+        if snapshot.agent_bindings.is_empty(){
+            anyhow::ensure!(self.role_id.is_none(),i18n::text("study.stale"));
+            return Ok(None);
+        }
+        let role=snapshot.agent_bindings.iter().find(|b|!b.retired&&Some(&b.id)==self.role_id.as_ref()&&Some(&b.profile_id)==self.profile_id.as_ref()).context(i18n::text("study.agent.choose-role"))?;
+        Ok(Some(role.clone()))
+    }
     fn refresh(&mut self) -> Result<()> {
         self.snapshot = self
             .runner
@@ -279,7 +293,8 @@ impl SchedulerUi {
             if let Some(reply) = reply {
                 let p = self.pending.take().expect("pending review checked");
                 let result = (|| {
-                    self.assert_project()?;
+                    let project=self.assert_project()?;
+                    anyhow::ensure!(self.selected_role(&project)?==p.role,i18n::text("study.stale"));
                     let (launch, grant) = reply?;
                     anyhow::ensure!(
                         launch.profile() == &p.profile,
@@ -294,6 +309,9 @@ impl SchedulerUi {
                         review.task().revision == p.revision,
                         "Task changed during review"
                     );
+                    if let Some(role)=p.role{
+                        review=review.with_agent_role(project,role,litshop_plugins::agent_profiles::default_registry_path()?)?;
+                    }
                     if let Some(grant) = grant {
                         let binding = grant
                             .binding
@@ -548,12 +566,13 @@ impl AgentWindow {
             project_name: name,
             project_generation: generation,
             library: self.library_root.clone(),
-            profile_id: self.registry.default_id.clone(),
+            profile_id: None,
             goal: Some(input_hint(window, cx, 3, "", i18n::text("study.task.goal"))),
             ..Default::default()
         };
         let result = (|| {
             let p = self.scheduler_ui.assert_project()?;
+            self.scheduler_ui.role_bindings=p.snapshot()?.agent_bindings.clone();
             let control = p.root().join("schedule");
             match std::fs::symlink_metadata(&control) {
                 Ok(_) => {
@@ -658,6 +677,7 @@ impl AgentWindow {
             "Study review busy"
         );
         let project = state.assert_project()?;
+        let role=state.selected_role(&project)?;
         let snapshot = project.snapshot()?;
         let task = state.selected_task().context("Select a task")?;
         anyhow::ensure!(
@@ -679,6 +699,7 @@ impl AgentWindow {
             task_id: task.id.clone(),
             task_revision: task.revision,
             profile,
+            role,
             project: project_review::ProjectBinding::from_snapshot(project.root(), &snapshot),
             snapshot,
             selected_tools: BTreeSet::new(),
@@ -714,6 +735,7 @@ impl AgentWindow {
             "Study review busy"
         );
         let project = state.assert_project()?;
+        let role=state.selected_role(&project)?;
         let task = state.selected_task().context("Select a task")?;
         anyhow::ensure!(
             task.status == TaskStatus::Pending && task.blocked_by.is_empty(),
@@ -734,6 +756,7 @@ impl AgentWindow {
                 form.task_id == id
                     && form.task_revision == revision
                     && form.profile == profile
+                    && form.role == role
                     && snapshot == form.snapshot
                     && project_review::ProjectBinding::from_snapshot(project.root(), &snapshot)
                         == form.project,
@@ -792,6 +815,7 @@ impl AgentWindow {
             task_id: id,
             revision,
             profile,
+            role,
             profile_auth: state.profile_auth,
             rx,
         });
@@ -816,7 +840,8 @@ impl AgentWindow {
             return Ok(());
         }
         self.reload()?;
-        self.scheduler_ui.assert_project()?;
+        let project=self.scheduler_ui.assert_project()?;
+        anyhow::ensure!(self.scheduler_ui.selected_role(&project)?.as_ref()==review.agent_role(),i18n::text("study.stale"));
         anyhow::ensure!(
             self.registry
                 .profiles
@@ -964,18 +989,18 @@ impl AgentWindow {
         let page = state.page;
         let pages = snap.tasks.len().div_ceil(PAGE).max(1);
         let idle = state.idle_edit();
-        let profiles = self
-            .registry
-            .profiles
-            .iter()
-            .filter(|p| p.enabled)
-            .map(|p| (p.id.clone(), p.name.clone()))
-            .collect::<Vec<_>>();
-        let chosen = profiles
-            .iter()
-            .find(|p| Some(&p.0) == state.profile_id.as_ref())
-            .map(|p| approval_visible(&p.1))
-            .unwrap_or_else(|| i18n::text("study.task.choose-agent").into());
+        let profiles:Vec<(Option<String>,String,String)>=if state.role_bindings.is_empty(){
+            self.registry.profiles.iter().filter(|p|p.enabled)
+                .map(|p|(None,p.id.clone(),format!("{} · {}",p.name,p.id.chars().take(8).collect::<String>()))).collect()
+        }else{
+            state.role_bindings.iter().filter(|b|!b.retired).filter_map(|b|{
+                let p=self.registry.profiles.iter().find(|p|p.enabled&&p.id==b.profile_id)?;
+                Some((Some(b.id.clone()),p.id.clone(),format!("{} · {}",b.name,p.name)))
+            }).collect()
+        };
+        let chosen=profiles.iter().find(|p|p.0==state.role_id&&Some(&p.1)==state.profile_id.as_ref())
+            .map(|p|approval_visible(&p.2))
+            .unwrap_or_else(||i18n::text(if state.role_bindings.is_empty(){"study.task.choose-agent"}else{"study.agent.choose-role"}).into());
         let weak = cx.weak_entity();
         let cap = state.runner.as_ref().map_or(2, StudyRunner::max_active);
         let menu = Button::new("study-task-agent")
@@ -983,11 +1008,13 @@ impl AgentWindow {
             .label(chosen)
             .dropdown_menu(move |menu, _, _| {
                 let mut m = menu;
-                for (id, name) in profiles.clone() {
+                for (role,id,name) in profiles.clone() {
                     let w = weak.clone();
                     m = m.item(PopupMenuItem::new(approval_visible(&name)).on_click(
                         move |_, _, cx| {
                             let _ = w.update(cx, |this, cx| {
+                                if this.scheduler_ui.pending.is_some()||this.scheduler_ui.review.is_some()||this.scheduler_ui.grant_form.is_some(){return;}
+                                this.scheduler_ui.role_id=role.clone();
                                 this.scheduler_ui.profile_id = Some(id.clone());
                                 this.scheduler_ui.profile_auth = false;
                                 cx.notify();
@@ -2202,8 +2229,12 @@ fn attempt_review_rows(r: &StudyAttemptReview) -> Vec<(bool, String)> {
     let mut rows = Vec::new();
     let mut add = |key: &str, value: &str| {
         rows.push((true, i18n::text(key).to_string()));
-        for raw in value.split('\n') {
-            let line = approval_visible(raw);
+        for (index, raw) in value.split('\n').enumerate() {
+            let line = if index == 0 && matches!(key, "study.task.program" | "study.task.grant-summary" | "study.task.auxiliary") {
+                super::agent_review_view::path_review_text(raw)
+            } else {
+                approval_visible(raw)
+            };
             let mut out = String::new();
             let mut width = 0;
             for c in line.chars() {
@@ -2230,6 +2261,11 @@ fn attempt_review_rows(r: &StudyAttemptReview) -> Vec<(bool, String)> {
         "study.task.profile",
         &format!("{} · {} · r{}", profile.name, profile.id, profile.revision),
     );
+    if let Some(role)=r.agent_role(){
+        add("study.agent.role",&format!("{} · {}
+{} · r{}
+{}",role.name,i18n::text(super::study_agent_roles_ui::role_key(role.role)),role.id,role.revision,role.profile_id));
+    }
     add(
         "study.task.scope",
         i18n::text(if r.research().is_some() {
@@ -2242,7 +2278,7 @@ fn attempt_review_rows(r: &StudyAttemptReview) -> Vec<(bool, String)> {
         add(
             "study.task.grant-summary",
             &format!(
-                "{} · {} · r{}",
+                "{}\n{} · r{}",
                 scope.project_root.display(),
                 scope.project_id,
                 scope.project_generation
@@ -2310,6 +2346,33 @@ fn attempt_review_rows(r: &StudyAttemptReview) -> Vec<(bool, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn declared_roles_have_exact_selection_and_no_implicit_profile_fallback(){
+        let td=tempfile::tempdir().unwrap();
+        let library=td.path().join("library");
+        let _lib=litshop_core::Library::open(&library).unwrap();
+        let p=StudyProject::create(&td.path().join("projects"),&library,"Roles","Goal").unwrap();
+        let original=p.snapshot().unwrap();
+        let mut board=SchedulerUi{root:Some(p.root().to_owned()),library,project_generation:original.generation,..Default::default()};
+        assert_eq!(board.selected_role(&p).unwrap(),None);
+        assert!(board.profile_id.is_none());
+        let s=p.declare_agent(original.generation,litshop_research::study_project::StudyAgentRole::Executor,"Analysis","profile-one","Local ACP").unwrap();
+        assert!(board.selected_role(&p).is_err());
+        board.project_generation=s.generation;board.role_bindings=s.agent_bindings.clone();
+        assert!(board.selected_role(&p).is_err());
+        let b=s.agent_bindings[0].clone();
+        board.profile_id=Some(b.profile_id.clone());
+        assert!(board.selected_role(&p).is_err());
+        board.role_id=Some(b.id.clone());
+        assert_eq!(board.selected_role(&p).unwrap(),Some(b.clone()));
+        board.profile_id=Some("another-profile".into());
+        assert!(board.selected_role(&p).is_err());
+        board.profile_id=Some(b.profile_id.clone());
+        let retired=p.retire_agent(s.generation,&b.id).unwrap();
+        assert!(board.selected_role(&p).is_err());
+        board.project_generation=retired.generation;board.role_bindings=retired.agent_bindings.clone();
+        assert!(board.selected_role(&p).is_err());
+    }
     #[test]
     fn task_board_durable_revision_readiness_and_history() {
         let td = tempfile::tempdir().unwrap();
@@ -2458,6 +2521,7 @@ mod tests {
             task_id: "attempt".into(),
             task_revision: 1,
             profile,
+            role: None,
             project: project_review::ProjectBinding::from_snapshot(project.root(), &snapshot),
             snapshot,
             selected_tools: BTreeSet::new(),

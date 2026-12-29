@@ -5,7 +5,7 @@ impl Workbench {
         let request=crate::file_picker::Request::file().title(crate::i18n::text("dialog.ocr-ui.choose-a-trusted-local-tesseract-ocr-executable"));
         self.pick_path(request,window,cx,move|this,path,_,cx|{
             anyhow::ensure!(this.ocr_exe==original,"OCR executable selection changed; retry");
-            if MessageDialog::new().set_title(crate::i18n::text("dialog.ocr-ui.authorize-the-local-ocr-executable")).set_description(crate::i18n::format_text("dynamic.ocr.executable-review",&[("path",format!("{}",path.display()))])).set_buttons(MessageButtons::YesNo).show()!=MessageDialogResult::Yes{return Ok(())}
+            if MessageDialog::new().set_title(crate::i18n::text("dialog.ocr-ui.authorize-the-local-ocr-executable")).set_description(crate::i18n::format_text("dynamic.ocr.executable-review",&[("path",crate::path_display::visible_path(&path))])).set_buttons(MessageButtons::YesNo).show()!=MessageDialogResult::Yes{return Ok(())}
             this.trust_ocr_program(path)?;
             cx.notify();
             Ok(())

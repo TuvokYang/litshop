@@ -225,6 +225,14 @@ pub(super) struct CatalogUi{
     proxy:ProxyUi,
 }
 impl CatalogUi {
+    /// Display-only recognition of a saved exact profile. Managed receipt
+    /// kind or already-discovered preset path+arguments, never a guessed
+    /// profile name or arbitrary executable basename. No scan or launch.
+    pub(super) fn recognizes_kind(&self,profile:&AgentProfile,kind:AgentKind)->bool{
+        profile.managed_pin.as_ref().is_some_and(|pin|pin.kind==kind)
+            ||self.entries.iter().any(|entry|entry.candidate.as_ref().is_some_and(|candidate|
+                candidate.kind==kind&&candidate.program==profile.program&&candidate.args==profile.args))
+    }
     pub(super) fn scan(&mut self) {
         if self.scan.is_some(){return;}
         self.scan_error=false;
@@ -569,10 +577,13 @@ impl AgentWindow{
         p.research_tools=Some(BTreeSet::new());p.cwd=None;
         let mut form=ProfileForm::new(window,cx);form.populate(&p,window,cx);
         form.edit=None;
-        // Preserve the reviewed built-in route identity when new. A duplicate
-        // never replaces the previous profile or inherits its permissions.
-        form.draft_id=(!self.registry.profiles.iter().any(|existing|existing.id==p.id)).then_some(p.id);
-        form.default_requested=self.registry.default_id.is_none();
+        // The catalog's builtin ID is only a discovery/probe route. Every
+        // explicitly declared profile has a fresh ID, even if the provider
+        // was previously deleted; no old project binding can revive.
+        form.draft_id=Some(AgentProfile::new_id());
+        let generated=self.registry.next_profile_name(&p.name);
+        form.name.update(cx,|s,cx|s.set_value(generated,window,cx));
+        form.default_requested=false;
         self.form=form;self.settings_page=SettingsPage::Connection;
         self.settings_notice=Some(i18n::text("agent.catalog.prefilled").into());
         self.catalog.dismiss();

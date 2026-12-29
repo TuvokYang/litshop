@@ -8,6 +8,10 @@ fn emit(value: Value) {
     out.flush().unwrap();
 }
 fn main() {
+    if std::env::args().any(|a|a=="--fixture-telemetry"||a=="--fixture-telemetry-no-quota"){
+        telemetry_main(std::env::args().any(|a|a=="--fixture-telemetry"));
+        return;
+    }
     if std::env::args().any(|a|a=="--version"){
         println!("owned-acp-fixture 0.99.1");
         return;
@@ -286,6 +290,79 @@ fn main() {
                 emit(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}));
             }
             _ => panic!("Unexpected ACP request"),
+        }
+    }
+}
+
+// Independent telemetry-only fixture; no credentials, real provider, or prompt cost.
+fn telemetry_main(supports_quota:bool){
+    let quota=|percent:u64|json!({"pools":[{"poolId":"codex","meters":[{"meterId":"primary","usedPercent":percent,"window":"PT5H","resetsAt":"2026-12-30T00:00:00Z"}]}]});
+    let options=|mode:&str|json!([{"id":"model","name":"Model","type":"select","currentValue":mode,"options":[{"value":"a","name":"A"},{"value":"b","name":"B"}]}]);
+    let mut reads=0;
+    let mut idle_denied=false;
+    let stdin=io::stdin();
+    for line in stdin.lock().lines(){
+        let v:Value=serde_json::from_str(&line.unwrap()).unwrap();
+        let id=v["id"].clone();
+        match v["method"].as_str(){
+            Some("initialize")=>{
+                assert_eq!(v["params"]["clientCapabilities"]["session"]["tokenUsage"],json!({}));
+                let capabilities=if supports_quota{json!({"quota":{}})}else{json!({})};
+                emit(json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1,"agentCapabilities":capabilities}}));
+            },
+            Some("quota/status")=>{
+                assert!(supports_quota);
+                assert_eq!(v["params"],json!({}));
+                reads+=1;
+                match reads{
+                    1=>{
+                        emit(json!({"jsonrpc":"2.0","method":"quota/status_update","params":quota(10)}));
+                        emit(json!({"jsonrpc":"2.0","id":id,"result":quota(20)}));
+                    },
+                    2=>{
+                        emit(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"telemetry-session","update":{"sessionUpdate":"config_option_update","configOptions":options("a")}}}));
+                        emit(json!({"jsonrpc":"2.0","id":id,"result":quota(40)}));
+                    },
+                    _=>{
+                        // Leave a deterministic interval to test the pending
+                        // quota state, then change exact model choices before
+                        // rejecting the unrelated quota RPC.
+                        std::thread::sleep(std::time::Duration::from_millis(250));
+                        let mut next=options("b");
+                        next[0]["options"]=json!([{"value":"b","name":"B"},{"value":"c","name":"C"}]);
+                        emit(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"telemetry-session","update":{"sessionUpdate":"config_option_update","configOptions":next}}}));
+                        emit(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"Synthetic auth required"}}));
+                    },
+                }
+            },
+            Some("session/new")=>{
+                emit(json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":"telemetry-session","configOptions":options("a")}}));
+                emit(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"telemetry-session","update":{"sessionUpdate":"config_option_update","configOptions":options("b")}}}));
+                emit(json!({"jsonrpc":"2.0","method":"quota/status_update","params":quota(30)})); // intentionally unsolicited in no-quota variant
+                // Wrong-session usage and stray text must never be displayed.
+                emit(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"foreign","update":{"sessionUpdate":"usage_update","used":999,"size":1000}}}));
+                emit(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"telemetry-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"IDLE_TEXT_MUST_NOT_REPLAY"}}}}));
+                emit(json!({"jsonrpc":"2.0","id":"idle-permission","method":"session/request_permission","params":{"sessionId":"telemetry-session","toolCall":{"toolCallId":"idle"},"options":[{"optionId":"always","name":"Allow always","kind":"allow_always"}]}}));
+            },
+            Some("session/set_config_option")=>{
+                assert!(reads>=3);
+                assert_eq!(v["params"]["configId"],"model");
+                assert_eq!(v["params"]["value"],"c");
+                let mut next=options("c");
+                next[0]["options"]=json!([{"value":"b","name":"B"},{"value":"c","name":"C"}]);
+                emit(json!({"jsonrpc":"2.0","id":id,"result":{"configOptions":next}}));
+            },
+            Some("session/prompt")=>{
+                assert!(idle_denied);
+                emit(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"telemetry-session","update":{"sessionUpdate":"usage_update","used":12,"size":100,"cost":{"amount":0.045,"currency":"USD"},"cumulativeUsage":{"totalTokens":50}}}}));
+                emit(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"telemetry-session","update":{"sessionUpdate":"token_usage","usage":{"totalTokens":7}}}}));
+                emit(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn","usage":{"totalTokens":7}}}));
+            },
+            None if id=="idle-permission"=>{
+                assert_eq!(v["result"]["outcome"]["outcome"],"cancelled");
+                idle_denied=true;
+            },
+            _=>panic!("Unexpected telemetry fixture method"),
         }
     }
 }

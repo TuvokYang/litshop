@@ -207,7 +207,7 @@ impl Reviewed {
                 .or(before.as_ref())
                 .map(|p| approval_visible(p.name()))
                 .unwrap_or_default(),
-            Self::RecoverPresets(_) => i18n::text("outmcp.preset.recover").into(),
+            Self::RecoverPresets(review) => crate::path_display::visible_path(review.path()),
             Self::Catalog(review, _) => review.review().method().into(),
             Self::Call(review) => format!(
                 "{} · {}",
@@ -829,7 +829,7 @@ impl McpManagerDialog {
             Some(path) => format!(
                 "{}: {}",
                 i18n::text("outmcp.preset.recovered"),
-                approval_visible(&path.to_string_lossy())
+                crate::path_display::visible_path(&path)
             ),
             None => i18n::text("outmcp.preset.saved").into(),
         });

@@ -2,6 +2,7 @@
 //! separate, explicitly trusted process; it is NOT an OS-level sandbox.
 pub mod acp;
 pub mod acp_sessions;
+pub mod agent_telemetry;
 pub mod agent_profiles;
 mod agent_home;
 mod workspace_wire;

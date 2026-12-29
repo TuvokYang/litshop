@@ -6779,6 +6779,122 @@
     "compact": "Settings",
     "full": "Agent settings"
   },
+  "agent.live.context": {
+    "compact": "Context",
+    "full": "Context tokens used and capacity"
+  },
+  "agent.live.usage": {
+    "compact": "Usage",
+    "full": "Usage reported by Agent"
+  },
+  "agent.live.input": {
+    "compact": "Input",
+    "full": "Input tokens"
+  },
+  "agent.live.output": {
+    "compact": "Output",
+    "full": "Output tokens"
+  },
+  "agent.live.total": {
+    "compact": "Total",
+    "full": "Total tokens"
+  },
+  "agent.live.cache-read": {
+    "compact": "Cache",
+    "full": "Cache read tokens"
+  },
+  "agent.live.cache-write": {
+    "compact": "Write",
+    "full": "Cache write tokens"
+  },
+  "agent.live.thought": {
+    "compact": "Thought",
+    "full": "Thought tokens"
+  },
+  "agent.live.cost": {
+    "compact": "Cost",
+    "full": "Cost reported by Agent"
+  },
+  "agent.live.quota": {
+    "compact": "Quota",
+    "full": "Quota reported by Agent"
+  },
+  "agent.live.unreported": {
+    "compact": "Unknown",
+    "full": "Not provided"
+  },
+  "agent.live.updating": {
+    "compact": "Updating",
+    "full": "Waiting for Agent to confirm settings"
+  },
+  "agent.live.turn": {
+    "compact": "Turn",
+    "full": "Latest turn token usage"
+  },
+  "agent.live.model-call": {
+    "compact": "Call",
+    "full": "Latest model-call token usage"
+  },
+  "agent.live.cumulative": {
+    "compact": "Total",
+    "full": "Cumulative token usage"
+  },
+  "agent.live.pools": {
+    "compact": "Pools",
+    "full": "Quota pools"
+  },
+  "agent.live.available": {
+    "compact": "Available",
+    "full": "Quota available"
+  },
+  "agent.live.exhausted": {
+    "compact": "Exhausted",
+    "full": "Quota exhausted"
+  },
+  "agent.live.unavailable": {
+    "compact": "Unavailable",
+    "full": "Quota unavailable"
+  },
+  "agent.live.used": {
+    "compact": "Used",
+    "full": "Quota used"
+  },
+  "agent.live.limit": {
+    "compact": "Limit",
+    "full": "Quota limit"
+  },
+  "agent.live.remaining": {
+    "compact": "Remaining",
+    "full": "Quota remaining"
+  },
+  "agent.live.period": {
+    "compact": "Period",
+    "full": "Quota period"
+  },
+  "agent.live.reset": {
+    "compact": "Reset",
+    "full": "Quota reset time"
+  },
+  "agent.live.refresh-quota": {
+    "compact": "Refresh",
+    "full": "Refresh provider-reported quota"
+  },
+  "agent.live.update-failed": {
+    "compact": "Failed",
+    "full": "Session setting or quota update failed"
+  },
+  "agent.live.warning": {
+    "compact": "Warning",
+    "full": "Quota warning"
+  },
+  "agent.live.retry": {
+    "compact": "Retry",
+    "full": "Session operation was not completed. Check current settings and retry."
+  },
+  "agent.live.agy-manual-quota": {
+    "compact": "Usage",
+    "full": "Antigravity: enter /usage manually in chat."
+  },
   "agent.add-agent": {
     "compact": "Add",
     "full": "Add or install an Agent"
@@ -9430,5 +9546,93 @@
   "research.card.withheld": {
     "compact": "Withheld",
     "full": "Result not disclosed; the tool may already have executed or committed changes."
+  },
+  "study.agent.title": {
+    "full": "Study Agents",
+    "compact": "Agents"
+  },
+  "study.agent.coordinator": {
+    "full": "Coordinator",
+    "compact": "Coordinator"
+  },
+  "study.agent.executor": {
+    "full": "Executor",
+    "compact": "Executor"
+  },
+  "study.agent.verifier": {
+    "full": "Verifier",
+    "compact": "Verifier"
+  },
+  "study.agent.reviewer": {
+    "full": "Reviewer",
+    "compact": "Reviewer"
+  },
+  "study.agent.custom": {
+    "full": "Custom",
+    "compact": "Custom"
+  },
+  "study.agent.role": {
+    "full": "Role",
+    "compact": "Role"
+  },
+  "study.agent.choose-profile": {
+    "full": "Select profile",
+    "compact": "Profile"
+  },
+  "study.agent.choose-role": {
+    "full": "Select role",
+    "compact": "Role"
+  },
+  "study.agent.profile-stale": {
+    "full": "Profile changed",
+    "compact": "Stale"
+  },
+  "study.agent.add": {
+    "full": "Add agent",
+    "compact": "Add"
+  },
+  "study.agent.name": {
+    "full": "Role name",
+    "compact": "Name"
+  },
+  "study.agent.save": {
+    "full": "Save",
+    "compact": "Save"
+  },
+  "study.agent.retire": {
+    "full": "Retire",
+    "compact": "Retire"
+  },
+  "study.agent.retire-review": {
+    "full": "Retire {name}?",
+    "compact": "Retire"
+  },
+  "study.agent.retired": {
+    "full": "Retired",
+    "compact": "Retired"
+  },
+  "study.agent.linked": {
+    "full": "Linked",
+    "compact": "Linked"
+  },
+  "study.agent.disabled": {
+    "full": "Disabled",
+    "compact": "Disabled"
+  },
+  "study.agent.missing": {
+    "full": "Missing",
+    "compact": "Missing"
+  },
+  "study.agent.empty": {
+    "full": "No study agents",
+    "compact": "Empty"
+  },
+  "study.agent.close": {
+    "full": "Close",
+    "compact": "Close"
+  },
+  "study.agent.no-profiles": {
+    "full": "No enabled saved profiles",
+    "compact": "Empty"
   }
 }

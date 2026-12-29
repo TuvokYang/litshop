@@ -29,6 +29,12 @@ path = "tests/fixtures/acp_agent.rs"
 test = false
 required-features = ["test-agent"]
 
+[[bin]]
+name = "lit-acp-runtime-fixture"
+path = "tests/fixtures/acp_runtime_config.rs"
+test = false
+required-features = ["test-agent"]
+
 [target.'cfg(unix)'.dependencies]
 libc = "0.2"
 

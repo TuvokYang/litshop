@@ -1362,7 +1362,7 @@ impl Workbench {
                 out.as_file().sync_all()?;
                 out.persist_noclobber(&path)?;
                 Ok(jobs::Outcome {
-                    message: crate::i18n::format_text("dynamic.note.html-exported",&[("path",format!("{}",path.display()))]),
+                    message: crate::i18n::format_text("dynamic.note.html-exported",&[("path",crate::path_display::visible_path(&path))]),
                     skip_refresh: true,
                     ..Default::default()
                 })
