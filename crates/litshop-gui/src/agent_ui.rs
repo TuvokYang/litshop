@@ -981,7 +981,7 @@ impl AgentWindow{
                     Ok(result)=>{if same_review(token,&result.token){
                         match result.result{
                             Ok((wire,data))=>{c.activity.result(c.active_xml_card,&data);c.xml_result=Some(XmlResultReview{token:result.token,wire,data,show_wire:false});},
-                            Err(_)=>{c.activity.change(c.active_xml_card.take(),Phase::Uncertain);self.error=Some(i18n::text("research.call-failed").into());}
+                            Err(error)=>{let denied=error.is::<litshop_plugins::acp::NativeResearchDenied>();c.activity.change(c.active_xml_card.take(),if denied{Phase::Denied}else{Phase::Uncertain});self.error=Some(i18n::text(if denied{"research.card.denied"}else{"research.call-failed"}).into());}
                         }
                     }c.xml_worker=None;changed=true;},
                     Err(mpsc::TryRecvError::Disconnected)=>{c.xml_worker=None;c.activity.change(c.active_xml_card.take(),Phase::Uncertain);changed=true;},
@@ -1006,6 +1006,7 @@ impl AgentWindow{
                     match update.event{
                         AcpEvent::AgentText{text}=>{if c.transcript_bytes().saturating_add(text.len())<=MAX_TRANSCRIPT_BYTES{c.response.push_str(&text);changed=true;}},
                         AcpEvent::NativeResearchTool{call_id,name,phase}=>{c.activity.native(c.messages.len(),call_id,name,phase);changed=true;},
+                        AcpEvent::NativeResearchReceipt{call_id,receipt}=>{c.activity.native_receipt(&call_id,receipt);changed=true;},
                         _=>{}
                     }
                 }
@@ -1315,17 +1316,46 @@ impl AgentWindow{
                    let mut rows=Vec::new();
                    for (i,card) in c.activity.cards.iter().enumerate().filter(|(_,card)|card.anchor==index){
                        let id=c.id.clone();
-                       let mut row=div().w_full().rounded_md().border_1().border_color(rgb(BORDER)).p_2().flex().flex_col().gap_1()
-                           .child(div().flex().items_center().gap_2()
-                               .child(ds::icon("book",0x71717A,15.))
-                               .child(div().text_xs().text_color(rgb(MUTED)).child(i18n::compact(if card.origin==Origin::Native{"research.card.native"}else{"research.card.xml"})))
-                               .child(div().text_sm().child(card.name.clone())).child(div().flex_1())
-                               .child(muted(i18n::compact(card.phase.key())))
-                               .child(ds::action(("research-card-toggle",i),"chevron-down",i18n::action("research.card.details"),true).on_click(cx.listener(move|this,_,_,cx|{
+                       let presentation=tool_presentation::presentation(&card.name);
+                       let title=presentation.map(|t|i18n::text(t.label).to_owned()).unwrap_or_else(||approval_visible(&card.name));
+                       let (phase_icon,phase_color,phase_bg)=match card.phase{
+                           Phase::Returned if card.receipt.as_ref().is_some_and(|r|r.tool_reported_error)=>("warning",0xB45309,0xFFF4DA),
+                           Phase::Returned=>("check",0x177245,0xE9F6EE),
+                           Phase::Running=>("clock",0x2563EB,0xEBF2FF),
+                           Phase::Pending|Phase::ReviewResult=>("shield",0xB45309,0xFFF4DA),
+                           Phase::Denied=>("close",0xB42318,0xFFF0EF),
+                           Phase::Uncertain=>("warning",0x78716C,0xF3F1EF),
+                       };
+                       let phase_key=if card.receipt.as_ref().is_some_and(|r|r.tool_reported_error){"research.card.reported-error"}else{card.phase.key()};
+                       let mut row=div().w_full().rounded_md().border_1().border_color(rgb(BORDER)).bg(rgb(ds::SURFACE)).p_2().flex().flex_col().gap_1()
+                           .child(div().flex().items_center().gap_2().min_w_0()
+                               .child(div().size(px(28.)).flex_shrink_0().rounded_md().bg(rgb(0xEDF2F9)).flex().items_center().justify_center().child(ds::icon(presentation.map(|t|t.icon).unwrap_or("plug"),ds::ACCENT,17.)))
+                               .child(div().flex_1().min_w_0().flex().flex_col().gap_1()
+                                   .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).truncate().child(title))
+                                   .child(div().text_xs().text_color(rgb(MUTED)).child(i18n::compact(if card.origin==Origin::Native{"research.card.native"}else{"research.card.xml"}))))
+                               .child(div().flex().items_center().flex_shrink_0().gap_1().rounded_md().bg(rgb(phase_bg)).px_2().py_1().text_xs().text_color(rgb(phase_color))
+                                   .child(ds::icon(phase_icon,phase_color,13.)).child(i18n::compact(phase_key)))
+                               .child(ds::action(("research-card-toggle",i),if card.expanded{"chevron-left"}else{"chevron-down"},i18n::action("research.card.details"),true).on_click(cx.listener(move|this,_,_,cx|{
                                    if let Some(c)=this.conversations.get_mut(&id){if let Some(card)=c.activity.cards.get_mut(i){card.expanded=!card.expanded;}}cx.notify();
                                }))));
+                       if let Some(receipt)=&card.receipt{
+                           let size=if receipt.result_bytes<1024{format!("{} B",receipt.result_bytes)}else{format!("{:.1} KiB",receipt.result_bytes as f64/1024.)};
+                           let mut summary=div().flex().flex_wrap().items_center().gap_3().pl(px(36.)).text_xs().text_color(rgb(MUTED))
+                                .child(format!("{} {}",i18n::compact("research.card.response-size"),size));
+                           if let Some(count)=receipt.returned_entries{
+                               use litshop_plugins::acp::NativeResearchCountKind::*;
+                               let key=match receipt.count_kind{Some(Blocks)=>"research.card.blocks",Some(Pages)=>"research.card.pages",_=>"research.card.entries"};
+                               summary=summary.child(format!("{} {}",count,i18n::compact(key)));
+                           }
+                           if let Some(bytes)=receipt.text_bytes{summary=summary.child(format!("{} B {}",bytes,i18n::compact("research.card.text-size")));}
+                           if receipt.more_text==Some(true){summary=summary.child(i18n::compact("research.card.more-text"));}
+                           if receipt.committed==Some(true){summary=summary.child(i18n::compact("research.card.committed"));}
+                           row=row.child(summary);
+                       }
                        if card.expanded{
-                           row=row.child(muted(format!("{}: {}",i18n::compact("research.card.call-id"),card.id)));
+                           row=row.child(div().border_t_1().border_color(rgb(BORDER)).pt_2().flex().flex_col().gap_1()
+                               .child(muted(format!("{}: {}",i18n::compact("research.card.tool"),approval_visible(&card.name))))
+                               .child(muted(format!("{}: {}",i18n::compact("research.card.call-id"),card.id))));
                            if card.origin==Origin::Native{row=row.child(muted(i18n::text("research.card.native-local-only")));}
                            for (key,value) in [("research.card.arguments",&card.arguments),("research.card.result",&card.result)]{
                                if let Some(value)=value{row=row.child(muted(i18n::compact(key))).child(agent_review_view::value_view(&agent_review_view::exact_json(value),if self.floating{30}else{70}));}
@@ -1488,6 +1518,8 @@ mod study_project_ui;
 mod study_scheduler_ui;
 #[path="agent_project_review.rs"]
 mod project_review;
+#[path="agent_tool_presentation.rs"]
+mod tool_presentation;
 #[path="agent_mcp_grant_ui.rs"]
 mod mcp_grant_ui;
 #[path="agent_browser_review.rs"]

@@ -288,7 +288,63 @@ pub struct AcpAttachedSession {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all="snake_case")]
-pub enum NativeResearchPhase { Running, Returned, DeniedOrUncertain }
+pub enum NativeResearchPhase { Running, Returned, Denied, DeniedOrUncertain }
+
+/// Trusted local provider reports refusal *before* any mutation, network
+/// dispatch, or disclosure. Never use after an effect may have occurred.
+#[derive(Debug)]
+pub struct NativeResearchDenied;
+impl std::fmt::Display for NativeResearchDenied{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("Native request denied before execution")}
+}
+impl std::error::Error for NativeResearchDenied{}
+pub fn native_research_denied()->anyhow::Error{anyhow::Error::new(NativeResearchDenied)}
+
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum NativeResearchCountKind{Entries,Blocks,Pages}
+/// Non-content local receipt from a successful native dispatch. No raw
+/// query, title, path, credential, code, attachment, or response string is
+/// copied into session events. The result is still untrusted evidence.
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+pub struct NativeResearchReceipt {
+    pub result_bytes:usize,
+    pub returned_entries:Option<usize>,
+    pub count_kind:Option<NativeResearchCountKind>,
+    pub text_bytes:Option<usize>,
+    pub more_text:Option<bool>,
+    pub tool_reported_error:bool,
+    pub committed:Option<bool>,
+}
+impl NativeResearchReceipt{
+    fn from_value(name:&str,value:&Value,result_bytes:usize)->Option<Self>{
+        if result_bytes>2*1024*1024{return None;}
+        let returned_entries=match name {
+            "search_library"|"search_public_literature"|"list_item_children"=>value.as_array().or_else(||value["results"].as_array()).or_else(||value["items"].as_array()).map(Vec::len),
+            "get_citation_metadata" if value["csl"].is_object()=>Some(1),
+            "export_bibliography"=>value["units"].as_array().map(Vec::len),
+            "list_study_references"=>value["references"].as_array().or_else(||value["entries"].as_array()).map(Vec::len),
+            "list_workspace"|"list_workspace_transactions"=>value["entries"].as_array().map(Vec::len),
+            "call_reviewed_mcp_tool"=>value["result"]["content"].as_array().map(Vec::len),
+            "read_reviewed_mcp_resource"=>value["result"]["contents"].as_array().map(Vec::len),
+            "list_selected_browser_page" if value["page"].is_object()=>Some(1),
+            _=>None,
+        };
+        let count_kind=returned_entries.map(|_|match name{
+            "call_reviewed_mcp_tool"|"read_reviewed_mcp_resource"=>NativeResearchCountKind::Blocks,
+            "list_selected_browser_page"=>NativeResearchCountKind::Pages,
+            _=>NativeResearchCountKind::Entries,
+        });
+        let text_bytes=if name=="read_selected_browser_page"{value["text"].as_str().map(str::len)}else{None};
+        let more_text=if text_bytes.is_some(){value["eof"].as_bool().map(|eof|!eof)}else{None};
+        let tool_reported_error=matches!(name,"call_reviewed_mcp_tool"|"read_reviewed_mcp_resource")&&value["tool_reported_error"].as_bool()==Some(true);
+        let committed=match name{
+            "create_workspace_directory"|"write_workspace_file"|"delete_workspace_file"|"restore_workspace_file"|"add_item"|"add_note"|"update_tags"|"update_item"|"update_note_text"|"update_annotation_comment"=>value["committed"].as_bool(),
+            _=>None,
+        };
+        Some(Self{result_bytes,returned_entries,count_kind,text_bytes,more_text,tool_reported_error,committed})
+    }
+}
 
 /// Only user-facing update kinds are exposed. Hidden thought chunks and raw
 /// tool input/output are intentionally excluded.
@@ -303,6 +359,8 @@ pub enum AcpEvent {
     },
     // Only emitted by the local verified dispatch path, never from agent updates.
     NativeResearchTool { call_id:String, name:String, phase:NativeResearchPhase },
+    // Counts only; emitted after an authorized result is queued, not parsed from peer updates.
+    NativeResearchReceipt {call_id:String, receipt:NativeResearchReceipt},
     ToolStatus {
         id: String,
         title: String,
@@ -676,6 +734,7 @@ impl AcpClient {
         );
         if matches!(request["method"].as_str(),Some(RESEARCH_LIST|RESEARCH_CALL)){
             let mut accepted:Option<(String,String)>=None;
+            let mut receipt=None;
             let response=(||->Result<Value>{
                 let active=active_session.context("Native tool outside active prompt")?;
                 let turn=active_turn.context("Native turn token required")?;
@@ -693,35 +752,41 @@ impl AcpClient {
                 ensure!((1..=64).contains(&call_id.len()) && call_id.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-')),"Invalid native call ID");
                 let name=p["name"].as_str().context("Native tool name required")?;
                 let args=&p["arguments"];
-                ensure!(native.names.contains(name) && args.is_object() && serde_json::to_vec(args)?.len()<=512*1024,"Unauthorized native tool or invalid arguments");
+                ensure!(native.names.contains(name),"Unauthorized native tool");
                 ensure!(self.native_calls.len()<256 && self.native_calls.insert(call_id.to_owned()),"Duplicate native call or call budget exhausted");
-                if crate::workspace_wire::is_workspace_tool(name) {
-                    crate::workspace_wire::validate(name,args)?;
-                }
-                if crate::public_search_wire::is_public_search_tool(name) {
-                    crate::public_search_wire::validate(args)?;
-                }
-                if crate::external_tool_wire::is_external_tool(name){crate::external_tool_wire::validate(name,args)?;}
                 accepted=Some((call_id.to_owned(),name.to_owned()));
                 on_event(AcpEvent::NativeResearchTool {call_id:call_id.to_owned(),name:name.to_owned(),phase:NativeResearchPhase::Running});
+                if !args.is_object() || serde_json::to_vec(args)?.len()>512*1024{return Err(native_research_denied());}
+                if crate::workspace_wire::is_workspace_tool(name) {
+                    crate::workspace_wire::validate(name,args).map_err(|_|native_research_denied())?;
+                }
+                if crate::public_search_wire::is_public_search_tool(name) {
+                    crate::public_search_wire::validate(args).map_err(|_|native_research_denied())?;
+                }
+                if crate::external_tool_wire::is_external_tool(name){crate::external_tool_wire::validate(name,args).map_err(|_|native_research_denied())?;}
                 // This callback may be checked inside the provider's exact
                 // project commit lock. Never take a project/session lock or
                 // do disk-backed authorization in the borrowed turn guard.
                 // The synchronous worker cannot advance the validated turn
                 // during dispatch. Cancellation/close sets this same atomic.
                 let grant_current=|| !cancelled && Instant::now()<turn_deadline && !self.cancel.load(Ordering::Acquire);
-                ensure!(grant_current() && self.session_setup.authorized(),"Native turn authorization unavailable");
+                if !grant_current() || !self.session_setup.authorized(){return Err(native_research_denied());}
                 let value=(native.dispatch)(name,args,&grant_current)?;
-                ensure!(grant_current() && self.session_setup.authorized() && serde_json::to_vec(&value)?.len()<=2*1024*1024,"Native result unavailable or outcome uncertain");
+                let result_bytes=serde_json::to_vec(&value)?.len();
+                ensure!(grant_current() && self.session_setup.authorized() && result_bytes<=2*1024*1024,"Native result unavailable or outcome uncertain");
+                receipt=NativeResearchReceipt::from_value(name,&value,result_bytes);
                 Ok(json!({"value":value}))
             })();
             let success=response.is_ok();
+            let definite_denial=response.as_ref().err().is_some_and(|e|e.is::<NativeResearchDenied>());
             let sent=match response {
                 Ok(result)=>self.send(json!({"jsonrpc":"2.0","id":id,"result":result})),
                 Err(_)=>self.send(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"Native tool denied, unavailable or outcome uncertain; inspect current state before retrying"}}))
             };
             if let Some((call_id,name))=accepted {
-                on_event(AcpEvent::NativeResearchTool {call_id,name,phase:if success&&sent.is_ok(){NativeResearchPhase::Returned}else{NativeResearchPhase::DeniedOrUncertain}});
+                let returned=success&&sent.is_ok();
+                on_event(AcpEvent::NativeResearchTool {call_id:call_id.clone(),name,phase:if returned{NativeResearchPhase::Returned}else if definite_denial{NativeResearchPhase::Denied}else{NativeResearchPhase::DeniedOrUncertain}});
+                if returned{if let Some(receipt)=receipt{on_event(AcpEvent::NativeResearchReceipt {call_id,receipt});}}
             }
             return sent;
         }

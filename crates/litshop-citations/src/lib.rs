@@ -1324,14 +1324,27 @@ fn validate_request(request: &CitationRequest) -> Result<BTreeSet<&str>> {
 }
 pub fn render(library: &impl CitationSource, request: &CitationRequest) -> Result<CitationOutput> {
     let ids = validate_request(request)?;
+    let mut projected = BTreeMap::new();
+    for id in ids {
+        let m = library.load_unit(id).with_context(|| format!("referenced unit {id} missing"))?;
+        projected.insert(id.to_owned(), (m.revision, unit_to_csl(&m)));
+    }
+    render_projected(&projected, request)
+}
+
+/// Render an exact already-authorized CSL projection set with the same native
+/// processor as document citations. No library handles or network capabilities.
+/// This is not an authorization boundary: callers must supply safe projections.
+pub fn render_projected(projected: &BTreeMap<String,(u64,Value)>, request:&CitationRequest) -> Result<CitationOutput> {
+    let ids = validate_request(request)?;
+    ensure!(projected.len()==ids.len() && ids.iter().all(|id|projected.contains_key(*id)),
+        "projected citation IDs differ from requested document");
     let mut items = BTreeMap::new();
     let mut unit_revisions = BTreeMap::new();
     for id in ids {
-        let m = library
-            .load_unit(id)
-            .with_context(|| format!("referenced unit {id} missing"))?;
-        unit_revisions.insert(id.to_owned(), m.revision);
-        let mut csl = unit_to_csl(&m);
+        let (revision, mut csl) = projected.get(id).context("projected citation missing")?.clone();
+        ensure!(revision>0 && csl["id"].as_str()==Some(id), "projected citation identity/revision differs");
+        unit_revisions.insert(id.to_owned(), revision);
         prepare_citable_dates(&mut csl, id)?;
         let typed: Item = serde_json::from_value(csl)
             .with_context(|| format!("unit {id} has invalid CSL data"))?;

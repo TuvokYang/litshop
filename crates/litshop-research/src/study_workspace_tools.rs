@@ -709,7 +709,7 @@ impl StudyWorkspaceToolLease {
         // Neither OS errors nor callbacks may disclose host path/error details.
         // An unavailable result may follow a committed action; never encourage
         // an automatic retry, retained transaction history is the authority.
-        let value=result.map_err(|_|anyhow!("workspace tool failed or denied; inspect current state and retained transactions before retrying"))?;
+        let value=result.map_err(|e|if e.is::<litshop_plugins::acp::NativeResearchDenied>(){e}else{anyhow!("workspace tool failed or denied; inspect current state and retained transactions before retrying")})?;
         ensure!(
             serde_json::to_vec(&value)?.len() <= MAX_WORKSPACE_TOOL_RESULT_BYTES,
             "workspace result exceeds transport budget"
@@ -820,14 +820,12 @@ impl StudyWorkspaceToolLease {
                 };
                 // No project lock or mutation lock used by revocation is held
                 // across this synchronous owner callback.
-                ensure!(
-                    (self.callback)(request)?,
-                    "explicit workspace mutation approval denied"
-                );
-                ensure!(
-                    Instant::now() < deadline && grant() && session(),
-                    "workspace mutation review expired or revoked"
-                );
+                if !(self.callback)(request).unwrap_or(false){
+                    return Err(litshop_plugins::acp::native_research_denied());
+                }
+                if Instant::now()>=deadline||!grant()||!session(){
+                    return Err(litshop_plugins::acp::native_research_denied());
+                }
                 self.current()?;
                 let receipt = self.project.with_reviewed_snapshot(&self.snapshot, || {
                     ensure!(

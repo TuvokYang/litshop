@@ -52,7 +52,8 @@ pub(super) fn owner_scope(review: &BrowserToolReview) -> Result<Value> {
 pub(super) fn action_document(review: &BrowserCallReview) -> Value {
     json!({
         "session":review.session_label(), "tool":review.tool(),
-        "page_sha256":review.page_sha256(), "exact_result":review.payload(),
+        "page_sha256":review.page_sha256(), "page_title":review.page_title(),
+        "page_origin":review.page_origin(), "exact_result":review.payload(),
     })
 }
 

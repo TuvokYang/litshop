@@ -1,4 +1,132 @@
 {
+  "reader.annotation.stale": {
+    "compact": "Stale",
+    "full": "The PDF source changed. Reopen it before saving an annotation."
+  },
+  "reader.annotation.underline": {
+    "compact": "Underline",
+    "full": "Underline selected text"
+  },
+  "reader.annotation.strikeout": {
+    "compact": "Strike",
+    "full": "Strike through selected text"
+  },
+  "reader.annotation.region": {
+    "compact": "Area",
+    "full": "Select a rectangular region"
+  },
+  "reader.annotation.other": {
+    "compact": "Other",
+    "full": "Other annotation type"
+  },
+  "reader.annotation.reset": {
+    "compact": "Reset",
+    "full": "Clear type and color filters"
+  },
+  "reader.annotation.filter.color": {
+    "compact": "Color",
+    "full": "Filter matching stored color"
+  },
+  "reader.color.yellow": {
+    "compact": "Yellow",
+    "full": "Yellow"
+  },
+  "reader.color.red": {
+    "compact": "Red",
+    "full": "Red"
+  },
+  "reader.color.green": {
+    "compact": "Green",
+    "full": "Green"
+  },
+  "reader.color.blue": {
+    "compact": "Blue",
+    "full": "Blue"
+  },
+  "reader.color.purple": {
+    "compact": "Purple",
+    "full": "Purple"
+  },
+  "reader.color.pink": {
+    "compact": "Pink",
+    "full": "Pink"
+  },
+  "reader.color.orange": {
+    "compact": "Orange",
+    "full": "Orange"
+  },
+  "reader.color.gray": {
+    "compact": "Gray",
+    "full": "Gray"
+  },
+  "outmcp.preset.save": {
+    "compact": "Save",
+    "full": "Save non-secret preset"
+  },
+  "outmcp.preset.update": {
+    "compact": "Update",
+    "full": "Update saved preset"
+  },
+  "outmcp.preset.remove": {
+    "compact": "Remove",
+    "full": "Remove saved preset"
+  },
+  "outmcp.preset.recover": {
+    "compact": "Repair",
+    "full": "Review recovery of damaged preset store"
+  },
+  "outmcp.preset.name": {
+    "compact": "Name",
+    "full": "Preset name (optional)"
+  },
+  "outmcp.preset.save.first": {
+    "compact": "Save",
+    "full": "Save changes before connecting"
+  },
+  "outmcp.preset.stale": {
+    "compact": "Expired",
+    "full": "Saved preset changed; refresh and reselect"
+  },
+  "outmcp.preset.unavailable": {
+    "compact": "Unavailable",
+    "full": "Saved presets unavailable"
+  },
+  "outmcp.preset.recovered": {
+    "compact": "Repaired",
+    "full": "Preset store recovered; preserved backup"
+  },
+  "outmcp.preset.saved": {
+    "compact": "Saved",
+    "full": "Preset changes saved"
+  },
+  "outmcp.preset.live": {
+    "compact": "Live",
+    "full": "Live connections"
+  },
+  "outmcp.preset.saved.list": {
+    "compact": "Saved",
+    "full": "Saved presets"
+  },
+  "outmcp.preset.loading": {
+    "compact": "Loading",
+    "full": "Loading saved presets…"
+  },
+  "outmcp.preset.empty": {
+    "compact": "Empty",
+    "full": "No saved presets"
+  },
+  "outmcp.preset.edit": {
+    "compact": "Preset",
+    "full": "Saved connection"
+  },
+  "outmcp.read": {
+    "compact": "Read",
+    "full": "Confirm exact resource read"
+  },
+  "outmcp.args.invalid": {
+    "compact": "Invalid",
+    "full": "Invalid or duplicate JSON arguments"
+  },
   "outmcp.connections": {
     "compact": "MCP",
     "full": "MCP Connections"
@@ -7101,7 +7229,7 @@
   },
   "package.zotero-index": {
     "compact": "Index",
-    "full": "Rebuild index"
+    "full": "Reconcile index"
   },
   "research.card.native": {
     "compact": "Native",
@@ -7165,7 +7293,7 @@
   },
   "research.card.native-local-only": {
     "compact": "Private",
-    "full": "Native calls display local status and ID only. Raw arguments and results are not copied to session events. Writes are reviewed separately."
+    "full": "Native cards show status and bounded result counts only. Raw arguments or results are not copied into session events. Writes are reviewed separately."
   },
   "research.write.operation": {
     "compact": "Action",
@@ -7582,6 +7710,26 @@
   "agent.tool.item": {
     "compact": "Item",
     "full": "Read literature item"
+  },
+  "agent.tool.children": {
+    "compact": "Children",
+    "full": "List exact item children"
+  },
+  "agent.tool.edit-note": {
+    "compact": "Edit",
+    "full": "Replace ordinary plain note text"
+  },
+  "agent.tool.edit-annotation": {
+    "compact": "Comment",
+    "full": "Edit annotation comment only"
+  },
+  "agent.tool.citation-metadata": {
+    "compact": "Citation",
+    "full": "Read citation metadata"
+  },
+  "agent.tool.bibliography": {
+    "compact": "Bibliography",
+    "full": "Export scoped bibliography text"
   },
   "agent.tool.excerpt": {
     "compact": "Excerpt",
@@ -8991,6 +9139,14 @@
     "compact": "Expired",
     "full": "The shared page was revoked or replaced; select it again"
   },
+  "research.browser.tool": {
+    "compact": "Tool",
+    "full": "Tool"
+  },
+  "research.browser.origin": {
+    "compact": "Origin",
+    "full": "Origin"
+  },
   "research.browser.action": {
     "compact": "Read",
     "full": "Approve disclosure of browser page content to the Agent"
@@ -9042,5 +9198,61 @@
   "research.external.method": {
     "full": "Method",
     "compact": "Method"
+  },
+  "agent.tools.group.literature": {
+    "full": "Literature",
+    "compact": "Library"
+  },
+  "agent.tools.group.source": {
+    "full": "Source evidence",
+    "compact": "Sources"
+  },
+  "agent.tools.group.research": {
+    "full": "Research projects",
+    "compact": "Research"
+  },
+  "agent.tools.group.workspace": {
+    "full": "Workspace",
+    "compact": "Workspace"
+  },
+  "agent.tools.group.network": {
+    "full": "Public network search",
+    "compact": "Network"
+  },
+  "agent.tools.group.external": {
+    "full": "External tools",
+    "compact": "External"
+  },
+  "research.card.entries": {
+    "full": "Returned entries",
+    "compact": "Entries"
+  },
+  "research.card.committed": {
+    "full": "Committed change",
+    "compact": "Committed"
+  },
+  "research.card.reported-error": {
+    "full": "Remote tool reported an error",
+    "compact": "Error"
+  },
+  "research.card.response-size": {
+    "full": "Serialized response size",
+    "compact": "Response"
+  },
+  "research.card.blocks": {
+    "full": "Returned content blocks",
+    "compact": "Blocks"
+  },
+  "research.card.pages": {
+    "full": "Selected pages",
+    "compact": "Pages"
+  },
+  "research.card.text-size": {
+    "full": "Disclosed UTF-8 text bytes",
+    "compact": "Text"
+  },
+  "research.card.more-text": {
+    "full": "More text available",
+    "compact": "More"
   }
 }

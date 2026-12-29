@@ -116,6 +116,7 @@ impl OutboundMcpLease{
     pub fn authorized(&self)->bool{self.is_live()&&self.selected.iter().all(|s|self.manager.catalog_is_current(s.item.snapshot()))}
     pub fn revoke(&self){self.revoked.store(true,Ordering::Release);}
     pub(crate) fn call(&self,name:&str,args:&Value,turn:&dyn Fn()->bool,session:&dyn Fn()->bool)->Result<Value>{
+        let (id,call,payload)=(||->Result<_>{
         ensure!(self.names.iter().any(|n|n==name)&&turn()&&session()&&self.authorized(),"MCP authority unavailable");
         let object=args.as_object().context("MCP argument object required")?;
         let tool=name==CALL_TOOL;
@@ -135,13 +136,15 @@ impl OutboundMcpLease{
             "arguments":r.arguments(),"mirrored_headers":r.mirrored_headers(),"remote_side_effects_possible":true,"data_is_untrusted":true});
         ensure!(serde_json::to_vec(&payload)?.len()<=MAX_REVIEW,"MCP exact call review exceeds display budget");
         let mut n=self.calls.load(Ordering::Acquire);loop{ensure!(n<MAX_CALLS,"MCP review budget exhausted");match self.calls.compare_exchange_weak(n,n+1,Ordering::AcqRel,Ordering::Acquire){Ok(_)=>break,Err(actual)=>n=actual}}
+        Ok((id,call,payload))
+        })().map_err(|_|litshop_plugins::acp::native_research_denied())?;
         let deadline=(Instant::now()+CALL_TTL).min(self.deadline);
         let guard=||!self.revoked.load(Ordering::Acquire)&&Instant::now()<deadline&&turn();
-        ensure!(guard()&&session()&&(self.owner)(OutboundMcpCallReview{label:self.label.clone(),payload,deadline}).unwrap_or(false),"MCP owner denied");
-        ensure!(guard()&&session()&&self.authorized(),"MCP authority changed during review");
+        if !guard()||!session()||!(self.owner)(OutboundMcpCallReview{label:self.label.clone(),payload,deadline}).unwrap_or(false){return Err(litshop_plugins::acp::native_research_denied());}
+        if !guard()||!session()||!self.authorized(){return Err(litshop_plugins::acp::native_research_denied());}
         // The manager holds the per-connection lock during this call. Do not
         // recursively check catalog_is_current in its send guard.
-        let result=self.manager.execute_call_guarded(call,true,&guard).map_err(|_|anyhow::anyhow!("MCP request unavailable or outcome uncertain"))?;
+        let result=self.manager.execute_call_guarded(call,true,&guard).map_err(|e|if e.is::<litshop_plugins::acp::NativeResearchDenied>(){e}else{anyhow::anyhow!("MCP request unavailable or outcome uncertain")})?;
         ensure!(guard()&&session()&&self.authorized(),"MCP authority changed before result release");
         let value=json!({"source":"reviewed_outbound_mcp","data_is_untrusted":true,"selection_id":id,"tool_reported_error":result.tool_reported_error,"result":result.untrusted});
         ensure!(serde_json::to_vec(&value)?.len()<=MAX_RESULT,"MCP result exceeds response budget; remote side effects may have occurred");

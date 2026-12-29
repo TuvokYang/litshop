@@ -15,6 +15,20 @@ fn reviewed_external_rgba(anchor: &serde_json::Value) -> Option<[u8; 4]> {
     (rgba[3] > 0).then_some(rgba)
 }
 
+/// Compact swatches retain an explicit non-color selection marker and
+/// localized tooltip. Clicking a selection-palette swatch saves; the sidebar
+/// and composer use the same graphic for filter and draft selection.
+fn annotation_swatch(id:impl Into<gpui::ElementId>,color:u32,label:&str,selected:bool)->gpui::Stateful<Div> {
+    use crate::design_system as ds;
+    let tip=gpui::SharedString::from(crate::i18n::text(label));
+    div().id(id).tab_index(0).size(px(19.)).flex_shrink_0().rounded_sm().p(px(1.))
+        .border_1().border_color(rgb(if selected{ds::ACCENT}else{ds::LINE}))
+        .cursor_pointer().focus(|s|s.border_color(rgb(ds::ACCENT))).hover(|s|s.border_color(rgb(ds::INK)))
+        .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
+        .child(div().size_full().rounded_sm().bg(rgb(color)).flex().items_center().justify_center()
+            .children(selected.then(||ds::icon("check",ds::INK,12.))))
+}
+
 impl Workbench {
     pub(super) fn open_pdf(
         &mut self,
@@ -59,7 +73,7 @@ impl Workbench {
                     let d = item
                         .deltas
                         .iter()
-                        .find(|d| &d.id == delta && d.attachment_id == attachment_id)
+                        .find(|d| &d.id == delta && d.attachment_id == attachment_id && d.attachment_version == a.version)
                         .context("显示版本不属于当前 PDF")?;
                     (
                         lib.verified_delta_path(&unit_id, delta)?,
@@ -570,7 +584,10 @@ impl Workbench {
             return Err(anyhow!("请先拖动选区或输入批注内容"));
         }
         let source = r.source.clone();
-        let page = r.page;
+        let page = if rect.is_some(){r.page}else{r.visible_page};
+        anyhow::ensure!(page>0&&page<=r.pages,crate::i18n::text("reader.annotation.stale"));
+        let current=self.lib()?.load(&source.unit_id)?;
+        anyhow::ensure!(reader::current_annotation_source(&source,&current),crate::i18n::text("reader.annotation.stale"));
         let kind = if rect.is_none() {
             "comment".to_owned()
         } else {
@@ -818,9 +835,9 @@ impl Workbench {
         let mut paper=div().id(("pdf-paper",page as usize)).relative().w(px(w)).h(px(h)).flex_shrink_0().bg(rgb(0xffffff)).shadow_sm();
         if let Some(image)=image{
             paper=paper.child(img(image.image).w(px(w)).h(px(h)));
-            let ann=self.item.as_ref().into_iter().flat_map(|m|m.annotations.iter()).filter(|a|
-                a.attachment_id==r.source.attachment_id&&a.attachment_version==r.source.attachment_version&&a.page==Some(page-1)
-                &&a.anchor.get("delta_id").and_then(|v|v.as_str())==r.source.delta_id.as_deref());
+            let source=&r.source;
+            let ann=self.item.as_ref().into_iter().flat_map(|m|m.annotations.iter().filter(move|a|
+                reader::annotation_matches_source(source,&m.id,a)&&a.page==Some(page-1)));
             let overlay=|rect:reader::Rect,color:u32,kind:&str|{
                 let mut x=div().absolute().left(px(rect[0]*w)).top(px(rect[1]*h)).w(px((rect[2]-rect[0])*w)).h(px((rect[3]-rect[1])*h));
                 if kind=="underline"{x=x.border_b_2().border_color(rgba(color|0xff));}
@@ -830,7 +847,7 @@ impl Workbench {
                 x
             };
             paper=paper.children(ann.flat_map(|a|{let color=reviewed_external_rgba(&a.anchor).map(u32::from_be_bytes)
-                .or_else(||a.color.as_deref().and_then(|s|u32::from_str_radix(s.trim_start_matches('#'),16).ok()).map(|c|(c<<8)|0x60)).unwrap_or(0xF6CB3860);
+                .or_else(||reader::annotation_color(a).map(|c|(c<<8)|0x60)).unwrap_or(0xF6CB3860);
                 reader::rects_from_anchor(&a.anchor).into_iter().map(move|rect|(rect,color,a.kind.as_str()))}).map(|(rect,color,kind)|overlay(rect,color,kind)))
                 .children(r.search_hits.iter().filter(|a|a.page==page).flat_map(|a|a.rects.iter().copied()).filter(|rect|reader::valid_rect(*rect)).map(|rect|overlay(rect,0x26B6BD60,"highlight")))
                 .children((r.page==page).then(||if r.selection_rects.is_empty(){r.selection.into_iter().collect::<Vec<_>>()}else{r.selection_rects.clone()}).into_iter().flatten().map(|rect|overlay(rect,0x4488FF70,"highlight")))
@@ -845,14 +862,13 @@ impl Workbench {
                 if let Some(rect)=r.selection.filter(|_|!r.selected_text.trim().is_empty()){
                     let x=(rect[0]*w).min((w-188.).max(0.));let y=(rect[3]*h+8.).min((h-64.).max(0.));
                     paper=paper.child(div().id(("selection-palette",page as usize)).block_mouse_except_scroll().absolute().left(px(x)).top(px(y)).w(px(188.)).bg(rgb(0xffffff)).border_1().border_color(rgb(0xBBBBBB)).rounded_md().shadow_md().p_1().flex().flex_col().gap_1()
-                        .child(div().flex().gap_1().items_center().justify_center().children([0xFFD400,0xFF6666,0x5FB236,0x2EA8E5,0xA28AE5,0xE56EEE,0xF19837,0xAAAAAA].into_iter().enumerate().map(|(i,color)|div().id(("palette",i)).size(px(17.)).rounded_sm().cursor_pointer().bg(rgb(color)).on_click(cx.listener(move|this,_,window,cx|{
+                        .child(div().flex().gap_1().items_center().justify_center().children(reader::ANNOTATION_COLORS.into_iter().enumerate().map(|(i,(color,label))|annotation_swatch(("palette",i),color,label,r.annotation_color==color).on_click(cx.listener(move|this,_,window,cx|{
                             if let Some(r)=this.reader.as_mut(){r.annotation_color=color;}
                             let res=this.reader_annotation(cx,window);if res.is_ok(){if let Some(r)=this.reader.as_mut(){r.clear_selection();}}
                             this.report(res,crate::i18n::text("status.independent-pdf-annotation-saved"));cx.notify();
                         })))))
                         .child(div().flex().gap_1().items_center().justify_center()
-                            .child(button("palette-highlight",crate::i18n::action("palette-highlight")).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.annotation_kind="highlight".into();}cx.notify();})))
-                            .child(button("palette-underline",crate::i18n::action("palette-underline")).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.annotation_kind="underline".into();}cx.notify();})))
+                            .children(reader::AnnotationStyle::TEXT.into_iter().enumerate().map(|(i,style)|ds::action(("palette-style",i),style.icon(),crate::i18n::action(style.label()),false).bg(rgb(if r.annotation_kind==style.kind(){ds::SELECTED}else{ds::APP_BG})).on_click(cx.listener(move|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.annotation_kind=style.kind().into();}cx.notify();}))))
                             .child(ds::action("palette-excerpt","quote",crate::i18n::action("palette-excerpt"),false).on_click(cx.listener(|this,_,window,cx|{let res=this.note_from_selection(window,cx);this.report(res,crate::i18n::text("status.excerpt-and-source-added-to-note-draft"));cx.notify();})))));   
                 }
             }
@@ -917,7 +933,7 @@ impl Workbench {
         let target = self.reader.as_ref().filter(|r| r.open_serial == serial && !r.sidebar_ann_page_only)
             .and_then(|r| self.item.as_ref().map(|m| {
                 let query = self.reader_annotation_search_input.read(cx).value();
-                let rows = reader::sidebar_annotations(&r.source, &m.id, &m.annotations, query.as_ref(), None);
+                let rows = reader::sidebar_annotations(&r.source, &m.id, &m.annotations, query.as_ref(), None, r.sidebar_ann_filter);
                 let (previous, next) = reader::sidebar_neighbor_pages(&rows, r.pages, r.visible_page);
                 if forward { next } else { previous }
             })).flatten();
@@ -929,7 +945,7 @@ impl Workbench {
             let m = self.item.as_ref()?;
             let query = self.reader_annotation_search_input.read(cx).value();
             let rows = reader::sidebar_annotations(&r.source, &m.id, &m.annotations, query.as_ref(),
-                r.sidebar_ann_page_only.then_some(r.visible_page));
+                r.sidebar_ann_page_only.then_some(r.visible_page), r.sidebar_ann_filter);
             let a = rows.into_iter().find(|a| a.id == id)?;
             Some((reader::sidebar_page(a, r.pages)?, reader::sidebar_anchor_fraction(a)))
         });
@@ -956,7 +972,7 @@ impl Workbench {
         }else{
             let query=self.reader_annotation_search_input.read(cx).value();
             let page=r.sidebar_ann_page_only.then_some(r.visible_page);
-            let annotations=self.item.as_ref().map(|m|reader::sidebar_annotations(&r.source,&m.id,&m.annotations,query.as_ref(),page)).unwrap_or_default();
+            let annotations=self.item.as_ref().map(|m|reader::sidebar_annotations(&r.source,&m.id,&m.annotations,query.as_ref(),page,r.sidebar_ann_filter)).unwrap_or_default();
             let count=annotations.len();
             let (previous, next) = reader::sidebar_neighbor_pages(&annotations, r.pages, r.visible_page);
             let can_step = !r.sidebar_ann_page_only && !r.loading && !self.ocr_editing
@@ -984,14 +1000,30 @@ impl Workbench {
                     } else {
                         ds::chat_action("reader-ann-next-page","chevron-right",crate::i18n::action("reader-ann-next-page"),false)
                     }));
+            panel=panel.child(div().flex().gap_1().items_center().px_1()
+                .children(reader::AnnotationStyle::FILTERS.into_iter().enumerate().map(|(i,style)|ds::action(("ann-style",i),style.icon(),crate::i18n::action(style.label()),false)
+                    .bg(rgb(if r.sidebar_ann_filter.style==Some(style){ds::SELECTED}else{ds::SIDEBAR}))
+                    .on_click(cx.listener(move|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.sidebar_ann_filter.style=if r.sidebar_ann_filter.style==Some(style){None}else{Some(style)};r.sidebar_ann_limit=100;}cx.notify();}))))
+                .child(div().flex_1())
+                .children((r.sidebar_ann_filter!=Default::default()).then(||ds::action("ann-filter-reset","close",crate::i18n::action("reader.annotation.reset"),false)
+                    .on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.sidebar_ann_filter=Default::default();r.sidebar_ann_limit=100;}cx.notify();})))))
+                .child(div().flex().gap_1().items_center().px_2().pb_1()
+                    .children(reader::ANNOTATION_COLORS.into_iter().enumerate().map(|(i,(color,label))|annotation_swatch(("ann-filter-color",i),color,label,r.sidebar_ann_filter.color==Some(color)).on_click(cx.listener(move|this,_,_,cx|{
+                        if let Some(r)=this.reader.as_mut(){r.sidebar_ann_filter.color=if r.sidebar_ann_filter.color==Some(color){None}else{Some(color)};r.sidebar_ann_limit=100;}cx.notify();
+                    })))));
             panel=panel.child(div().id("reader-side-annotations").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_1().px_1()
-                .children((count==0).then(||muted(crate::i18n::text(if query.trim().is_empty()&&page.is_none(){"reader.empty-annotations"}else{"reader.no-results"}))))
+                .children((count==0).then(||muted(crate::i18n::text(if query.trim().is_empty()&&page.is_none()&&r.sidebar_ann_filter==Default::default(){"reader.empty-annotations"}else{"reader.no-results"}))))
                 .children(annotations.into_iter().take(r.sidebar_ann_limit).enumerate().map(|(i,a)|{
                     let p=reader::sidebar_page(a,r.pages);
                     let id=a.id.clone();let serial=r.open_serial;
+                    let style=reader::AnnotationStyle::from_kind(&a.kind);
+                    let color=reader::annotation_color(a);
                     let mut card=div().border_1().border_color(rgb(BORDER)).bg(rgb(0xffffff)).rounded_md().p_2().flex().flex_col().gap_1();
-                    card=card.child(div().flex().items_center().gap_1().child(ds::icon("highlight",0xE5B832,14.))
+                    card=card.child(div().flex().items_center().gap_1().child(ds::icon(style.icon(),color.unwrap_or(ds::MUTED),17.))
                         .child(div().flex_1().text_sm().child(p.map(|p|format!("{} {p}",crate::i18n::text("text-page"))).unwrap_or_else(||crate::i18n::text("text-annotations").into())))
+                        .children(color.map(|color| annotation_swatch(("ann-card-color",i),color,"reader.annotation.filter.color",r.sidebar_ann_filter.color==Some(color)).on_click(cx.listener(move|this,_,_,cx|{
+                            if let Some(r)=this.reader.as_mut().filter(|r|r.open_serial==serial){r.sidebar_ann_filter.color=if r.sidebar_ann_filter.color==Some(color){None}else{Some(color)};r.sidebar_ann_limit=100;}cx.notify();
+                        }))))
                         .child(ds::action(("reader-ann-more",i),"more",crate::i18n::action("reader-ann-more"),false).on_click(cx.listener(move|this,_,_,cx|{
                             if this.reader.as_ref().is_some_and(|r|r.open_serial==serial){this.desktop.inspector=crate::desktop_ui::Inspector::Annotations;if let Some(r)=this.reader.as_mut(){r.right_open=true;r.fit_pending=r.auto_fit;}}cx.notify();
                         }))));
@@ -1026,9 +1058,12 @@ impl Workbench {
                 .child(ds::action("reader-jump","check",crate::i18n::action("reader-jump"),false).on_click(cx.listener(|this,_,_,cx|{let page=this.reader_page_input.read(cx).value().trim().parse::<u32>().context("页码无效");let res=page.and_then(|p|this.request_page(p,cx));if let Err(e)=res{this.report(Err(e),"");}cx.notify();})))
                 .child(div().text_xs().text_color(rgb(MUTED)).child(format!("{page} / {pages}")))
                 .child(div().flex_1())
-                .child(ds::action("reader-highlight","highlight",crate::i18n::action("reader-highlight"),false).bg(rgb(if !r.select_region&&r.annotation_kind=="highlight"{ds::SELECTED}else{ds::APP_BG})).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.select_region=false;r.annotation_kind="highlight".into();}cx.notify();})))
-                .child(ds::action("reader-comment","note",crate::i18n::action("reader-comment"),false).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.composer_open=!r.composer_open;}cx.notify();})))
-                .child(ds::action("selection-mode","expand",crate::i18n::action("selection-mode"),false).bg(rgb(if r.select_region{ds::SELECTED}else{ds::APP_BG})).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.select_region=!r.select_region;r.annotation_kind=if r.select_region{"square"}else{"highlight"}.into();r.clear_selection();}cx.notify();})))
+                .children(reader::AnnotationStyle::TEXT.into_iter().enumerate().map(|(i,style)|ds::action(("reader-style",i),style.icon(),crate::i18n::action(style.label()),false)
+                    .bg(rgb(if !r.select_region&&r.annotation_kind==style.kind(){ds::SELECTED}else{ds::APP_BG})).on_click(cx.listener(move|this,_,_,cx|{
+                        if let Some(r)=this.reader.as_mut(){if r.select_region{r.clear_selection();}r.select_region=false;r.annotation_kind=style.kind().into();}cx.notify();
+                    }))))
+                .child(ds::action("selection-mode","region",crate::i18n::action("reader.annotation.region"),false).bg(rgb(if r.select_region{ds::SELECTED}else{ds::APP_BG})).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){if !r.select_region{r.clear_selection();r.select_region=true;r.annotation_kind="square".into();}}cx.notify();})))
+                .child(ds::action("reader-comment","note",crate::i18n::action("reader-comment"),false).bg(rgb(if r.composer_open{ds::SELECTED}else{ds::APP_BG})).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.composer_open=!r.composer_open;}cx.notify();})))
                 .child(div().flex_1())
                 .child(ds::action("reader-agent","quote",crate::i18n::action("agent.selection"),false).on_click(cx.listener(|this,_,window,cx|{let source=this.reader.as_ref().map(|r|r.selected_text.clone()).unwrap_or_default();if let Err(e)=crate::agent_ui::open_floating_agent_window_with_control(source,this.root.clone(),window,this.native_research_host(),this.research_context(),cx){this.report(Err(e),"");}cx.notify();})))
                 .child(ds::action("reader-search-toggle","search",crate::i18n::action("reader-search-toggle"),false).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.search_open=!r.search_open;}cx.notify();})))
@@ -1214,8 +1249,10 @@ impl Workbench {
                 .children((r.selection.is_some()||r.region_loading).then(||div().id("selected-quote").max_h(px(90.)).overflow_y_scroll()
                     .child(if r.region_loading{crate::i18n::text("reader.selection-loading").to_owned()}else if r.selected_text.is_empty(){if r.select_region{crate::i18n::text("reader.selection-area").to_owned()}else{crate::i18n::text("reader.selection-empty").to_owned()}}else{r.selected_text.clone()})))
                 .child(Input::new(&self.reader_comment_input))
+                .child(div().flex().items_center().gap_1()
+                    .children(reader::ANNOTATION_COLORS.into_iter().enumerate().map(|(i,(color,label))|annotation_swatch(("draft-color",i),color,label,r.annotation_color==color).on_click(cx.listener(move|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.annotation_color=color;}cx.notify();})))))
                 .child(div().flex().flex_wrap().gap_1()
-                    .child(crate::design_system::action("reader-annotation","highlight",crate::i18n::action("reader-annotation"),true).on_click(cx.listener(|this,_,window,cx|{
+                    .child(crate::design_system::action("reader-annotation",if r.selection.is_none(){"note"}else{reader::AnnotationStyle::from_kind(&r.annotation_kind).icon()},crate::i18n::action("reader-annotation"),true).on_click(cx.listener(|this,_,window,cx|{
                         let res=this.reader_annotation(cx,window);this.report(res,crate::i18n::text("status.independent-pdf-annotation-saved"));cx.notify();
                     })))
                     .child(crate::design_system::action("reader-excerpt","quote",crate::i18n::action("reader-excerpt"),true).on_click(cx.listener(|this,_,window,cx|{

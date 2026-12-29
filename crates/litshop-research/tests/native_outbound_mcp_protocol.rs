@@ -2,7 +2,7 @@
 #![cfg(target_os="linux")]
 use anyhow::{Context,Result};
 use litshop_plugins::{
-    acp::{AcpClient,AcpConfig,AcpNativeTools,AcpSessionSetup},
+    acp::{AcpClient,AcpConfig,AcpEvent,AcpNativeTools,AcpSessionSetup,NativeResearchPhase,NativeResearchCountKind},
     mcp_client::{CatalogKind,McpAuthentication,McpProtocol},
     mcp_runtime::McpConnectionManager,
     research_xml::{parse_tool_call,encode_tool_result}
@@ -47,7 +47,15 @@ fn actual_native_mcp_call_and_resource_review_then_xml_stale()->Result<()>{
     let authority=lease.clone();
     client.set_session_setup(AcpSessionSetup::new(Some(native),Some("Owned MCP fixture".into()))?.with_session_authority_guard(move||authority.authorized()))?;
     let session=client.new_session()?;
-    assert!(client.prompt(&session,"owned fixture")?.text.contains("OWNED_MCP_VERIFIED"));
+    let mut events=Vec::new();
+    assert!(client.prompt_with_events(&session,"owned fixture",|e|events.push(e))?.text.contains("OWNED_MCP_VERIFIED"));
+    assert!(events.iter().any(|e|matches!(e,AcpEvent::NativeResearchTool{phase:NativeResearchPhase::Denied,..})));
+    assert!(!events.iter().any(|e|matches!(e,AcpEvent::NativeResearchTool{phase:NativeResearchPhase::DeniedOrUncertain,..})));
+    let receipts=events.iter().filter_map(|e|if let AcpEvent::NativeResearchReceipt{receipt,..}=e{Some(receipt)}else{None}).collect::<Vec<_>>();
+    assert_eq!(receipts.len(),2);
+    assert!(receipts.iter().all(|r|r.count_kind==Some(NativeResearchCountKind::Blocks)&&r.returned_entries==Some(1)));
+    assert!(!serde_json::to_string(&events)?.contains("owned resource"));
+
     assert_eq!(owner_seen.lock().unwrap().len(),3);
     let id_arg=defs.iter().find(|d|d["name"]==CALL_TOOL).unwrap()["inputSchema"]["properties"]["selection_id"]["enum"][0].as_str().unwrap();
     let args=json!({"selection_id":id_arg,"arguments":{"topic":"approved fixture"}});

@@ -395,24 +395,25 @@ impl PackageDialog {
             return;
         };
         let phase = control.text();
-        let progress = control.import_progress();
-        let changed = phase != self.phase
-            || progress.as_ref().map(|p| p.revision) != self.progress.as_ref().map(|p| p.revision);
+        let progress = control.import_progress_since(self.progress.as_ref().map(|p|p.revision));
+        let changed = phase != self.phase || progress.is_some();
         if changed {
             self.phase = phase;
-            let log_changed =
-                progress.as_ref().map(|p| p.revision) != self.progress.as_ref().map(|p| p.revision);
-            if log_changed && !self.follow {
-                if let (Some(previous), Some(next)) = (
-                    self.progress.as_ref().and_then(|p| p.events.first()),
-                    progress.as_ref().and_then(|p| p.events.first()),
-                ) {
-                    let mut offset = self.scroll.offset();
-                    offset.y = preserve_log_offset(offset.y, previous.sequence, next.sequence);
-                    self.scroll.set_offset(offset);
+            // An unchanged ring means no new scroll geometry. Preserve both
+            // the user's current scroll and the latest displayed counters.
+            if let Some(progress)=progress {
+                if !self.follow {
+                    if let (Some(previous), Some(next)) = (
+                        self.progress.as_ref().and_then(|p|p.events.first()),
+                        progress.events.first(),
+                    ) {
+                        let mut offset = self.scroll.offset();
+                        offset.y = preserve_log_offset(offset.y, previous.sequence, next.sequence);
+                        self.scroll.set_offset(offset);
+                    }
                 }
+                self.progress=Some(progress);
             }
-            self.progress = progress;
             cx.notify();
         }
     }

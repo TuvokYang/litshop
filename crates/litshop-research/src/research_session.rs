@@ -233,10 +233,9 @@ impl ResearchSessionLease {
         args: &Value,
         grant_current: &dyn Fn() -> bool,
     ) -> Result<Value> {
-        ensure!(
-            grant_current() && self.names.iter().any(|n| n == name) && self.authorized(),
-            "session tool authorization unavailable"
-        );
+        if !grant_current() || !self.names.iter().any(|n|n==name) || !self.authorized(){
+            return Err(litshop_plugins::acp::native_research_denied());
+        }
         let result = if let Some(lit) = self
             .literature
             .as_ref()

@@ -1,5 +1,5 @@
 //! Bounded local display projection. Never an authority or dispatch path.
-use litshop_plugins::acp::NativeResearchPhase;
+use litshop_plugins::acp::{NativeResearchPhase,NativeResearchReceipt};
 use serde_json::Value;
 const MAX_CARDS:usize=256;
 const MAX_TOTAL:usize=1024*1024;
@@ -18,7 +18,7 @@ impl Phase {
 #[derive(Debug)]
 pub struct Card {
     pub anchor:usize,pub origin:Origin,pub id:String,pub name:String,pub phase:Phase,
-    pub arguments:Option<Value>,pub result:Option<Value>,pub limited:bool,pub expanded:bool,
+    pub arguments:Option<Value>,pub result:Option<Value>,pub receipt:Option<NativeResearchReceipt>,pub limited:bool,pub expanded:bool,
 }
 #[derive(Default)]
 pub struct ActivityStore {pub cards:Vec<Card>,bytes:usize}
@@ -29,12 +29,17 @@ impl ActivityStore {
         self.bytes+=size;Some(value.clone())
     }
     pub fn native(&mut self,anchor:usize,id:String,name:String,phase:NativeResearchPhase){
-        let phase=match phase{NativeResearchPhase::Running=>Phase::Running,NativeResearchPhase::Returned=>Phase::Returned,NativeResearchPhase::DeniedOrUncertain=>Phase::Uncertain};
+        let phase=match phase{NativeResearchPhase::Running=>Phase::Running,NativeResearchPhase::Returned=>Phase::Returned,NativeResearchPhase::Denied=>Phase::Denied,NativeResearchPhase::DeniedOrUncertain=>Phase::Uncertain};
         if let Some(c)=self.cards.iter_mut().find(|c|c.origin==Origin::Native&&c.id==id){
             if c.phase==Phase::Running {c.phase=phase;} return;
         }
         if self.cards.len()<MAX_CARDS {
-            self.cards.push(Card{anchor,origin:Origin::Native,id,name,phase,arguments:None,result:None,limited:false,expanded:false});
+            self.cards.push(Card{anchor,origin:Origin::Native,id,name,phase,arguments:None,result:None,receipt:None,limited:false,expanded:false});
+        }
+    }
+    pub fn native_receipt(&mut self,id:&str,receipt:NativeResearchReceipt){
+        if let Some(c)=self.cards.iter_mut().find(|c|c.origin==Origin::Native&&c.id==id&&c.phase==Phase::Returned){
+            if c.receipt.is_none(){c.receipt=Some(receipt);}
         }
     }
     pub fn xml(&mut self,anchor:usize,id:String,name:String,args:&Value)->Option<usize>{
@@ -43,7 +48,7 @@ impl ActivityStore {
         // If the exact args don't fit, keep the original message visible.
         if limited {return None;}
         let index=self.cards.len();
-        self.cards.push(Card{anchor,origin:Origin::Xml,id,name,phase:Phase::Pending,arguments,result:None,limited,expanded:false});
+        self.cards.push(Card{anchor,origin:Origin::Xml,id,name,phase:Phase::Pending,arguments,result:None,receipt:None,limited,expanded:false});
         Some(index)
     }
     pub fn change(&mut self,index:Option<usize>,phase:Phase){if let Some(c)=index.and_then(|i|self.cards.get_mut(i)){c.phase=phase;}}
@@ -69,6 +74,16 @@ mod tests {
         let i=s.xml(2,"a".into(),"search_library".into(),&args);assert!(s.hides(2));assert_eq!(s.cards[0].arguments.as_ref(),Some(&args));
         s.result(i,&json!({"content":"x".repeat(MAX_VALUE)}));assert!(s.cards[0].limited);assert!(s.cards[0].result.is_none());assert_eq!(s.cards[0].phase,Phase::ReviewResult);
         assert!(s.xml(3,"b".into(),"search_library".into(),&json!("x".repeat(MAX_VALUE))).is_none());assert!(!s.hides(3));
+    }
+    #[test] fn native_receipts_are_bound_to_returned_native_card(){
+        let mut s=ActivityStore::default();
+        let receipt=NativeResearchReceipt{result_bytes:123,returned_entries:Some(2),count_kind:Some(litshop_plugins::acp::NativeResearchCountKind::Entries),text_bytes:None,more_text:None,tool_reported_error:false,committed:None};
+        s.native(0,"id".into(),"search_library".into(),NativeResearchPhase::Running);
+        s.native_receipt("id",receipt.clone());assert!(s.cards[0].receipt.is_none());
+        s.native(0,"id".into(),"search_library".into(),NativeResearchPhase::Returned);
+        s.native_receipt("unknown",receipt.clone());assert!(s.cards[0].receipt.is_none());
+        s.native_receipt("id",receipt.clone());assert_eq!(s.cards[0].receipt,Some(receipt));
+        assert!(s.cards[0].arguments.is_none()&&s.cards[0].result.is_none());
     }
     #[test] fn native_cap_is_fixed(){let mut s=ActivityStore::default();for i in 0..300{s.native(0,i.to_string(),"get_item".into(),NativeResearchPhase::Running);}assert_eq!(s.cards.len(),256);}
 }

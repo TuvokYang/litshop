@@ -63,6 +63,7 @@ struct ReviewView{
 }
 impl ReviewView{
     fn is_public(&self)->bool{self.public}
+    fn is_browser(&self)->bool{self.external_action==Some("research.browser.action")}
     fn action_key(&self)->&'static str{if let Some(key)=self.external_action{return key;}if self.is_public(){"research.public.action"}else{"workspace.review.action"}}
     fn current(&self)->bool{
         self.gate.load(Ordering::Acquire)&&self.request_live.load(Ordering::Acquire)&&Instant::now()<self.deadline
@@ -258,7 +259,7 @@ impl WorkspaceMutationDialog{
         let parsed:Value=serde_json::from_str(&review.exact).expect("exact reviewed document");
         let receipt=&parsed["receipt"];
         let is_public=parsed["public_search"]==true;
-        let operation=if let Some(action)=review.external_action{("shield",action)}else if is_public{("search","research.public.action")}else{match receipt["kind"].as_str(){
+        let operation=if review.is_browser(){("browser","research.browser.action")}else if let Some(action)=review.external_action{("shield",action)}else if is_public{("search","research.public.action")}else{match receipt["kind"].as_str(){
             Some("create")=>("add","workspace.review.create"),
             Some("replace")=>("compose","workspace.review.replace"),
             Some("delete")=>("trash","agent.tool.workspace-delete"),
@@ -266,9 +267,9 @@ impl WorkspaceMutationDialog{
             Some("create_directory")=>("folder-add","agent.tool.workspace-mkdir"),
             _=>("shield","workspace.review.action")
         }};
-        let target=agent_review_view::exact_json(if review.external_action.is_some(){&parsed["identity"]}else if is_public{&parsed["query"]}else{&receipt["target"]});
-        let before=if review.external_action.is_some(){parsed["method"].as_str().unwrap_or("—").to_owned()}else if is_public{parsed["provider"].as_str().unwrap_or("").to_owned()}else{receipt["before_sha256"].as_str().unwrap_or("—").to_owned()};
-        let after=if review.external_action.is_some(){parsed["endpoint"].as_str().unwrap_or("—").to_owned()}else if is_public{parsed["endpoint"].as_str().unwrap_or("").to_owned()}else{receipt["after_sha256"].as_str().unwrap_or("—").to_owned()};
+        let target=agent_review_view::exact_json(if review.is_browser(){&parsed["page_title"]}else if review.external_action.is_some(){&parsed["identity"]}else if is_public{&parsed["query"]}else{&receipt["target"]});
+        let before=if review.is_browser(){parsed["tool"].as_str().unwrap_or("—").to_owned()}else if review.external_action.is_some(){parsed["method"].as_str().unwrap_or("—").to_owned()}else if is_public{parsed["provider"].as_str().unwrap_or("").to_owned()}else{receipt["before_sha256"].as_str().unwrap_or("—").to_owned()};
+        let after=if review.is_browser(){parsed["page_origin"].as_str().unwrap_or("—").to_owned()}else if review.external_action.is_some(){parsed["endpoint"].as_str().unwrap_or("—").to_owned()}else if is_public{parsed["endpoint"].as_str().unwrap_or("").to_owned()}else{receipt["after_sha256"].as_str().unwrap_or("—").to_owned()};
         // 62 ASCII characters fit the minimum 560px dialog at small text
         // size with a conservative CJK double-width calculation.
         let rows=visual_lines(&review.exact,62);
@@ -303,8 +304,8 @@ impl Render for WorkspaceMutationDialog{
                 .child(div().id("workspace-mutation-target").flex_1().min_w_0().truncate().text_sm().child(self.target.clone())
                     .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(target.clone()).build(window,cx))))
             .child(div().flex().flex_col().gap_1().text_xs().text_color(rgb(ds::MUTED))
-                .child(div().flex().items_center().gap_2().child(i18n::text(if self.review.external_action.is_some(){"research.external.method"}else if self.review.is_public(){"research.public.provider"}else{"workspace.review.before"})).child(self.before.clone()))
-                .child(div().flex().items_center().gap_2().child(i18n::text(if self.review.external_action.is_some()||self.review.is_public(){"research.public.destination"}else{"workspace.review.after"})).child(self.after.clone())))
+                .child(div().flex().items_center().gap_2().child(i18n::text(if self.review.is_browser(){"research.browser.tool"}else if self.review.external_action.is_some(){"research.external.method"}else if self.review.is_public(){"research.public.provider"}else{"workspace.review.before"})).child(self.before.clone()))
+                .child(div().flex().items_center().gap_2().child(i18n::text(if self.review.is_browser(){"research.browser.origin"}else if self.review.external_action.is_some()||self.review.is_public(){"research.public.destination"}else{"workspace.review.after"})).child(self.after.clone())))
             .children((!available).then(||muted(i18n::text("workspace.review.expired"))))
             .child(div().flex_1().min_h_0().w_full().border_1().border_color(rgb(ds::LINE)).rounded_md().p_2()
                 .child(gpui::uniform_list("workspace-mutation-exact",self.rows.len(),
@@ -337,7 +338,7 @@ impl AgentWindow{
             .child(ds::icon("shield",ds::INK,16.))
             .child(div().text_sm().flex_1().min_w_0().truncate()
                 .child(format!("{} · {}",i18n::text(view.action_key()),approval_visible(&view.label))))
-            .child(ds::action("workspace-review-open","folder",i18n::action("workspace.review.open"),true)
+            .child(ds::action("workspace-review-open","folder",i18n::action(if view.is_browser(){"research.browser.review"}else{"workspace.review.open"}),true)
                 .on_click(cx.listener(move |this,_,window,cx|{
                     let result=this.open_workspace_review(open.clone(),window,cx);
                     this.report(result,cx);

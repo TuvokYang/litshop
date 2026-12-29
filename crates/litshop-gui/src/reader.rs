@@ -126,18 +126,75 @@ pub struct Source {
     pub sha256: String,
     pub bytes: u64,
 }
-/// Annotation sidebar is a read-only projection of the exact opened PDF
-/// source. Do not mix another unit, historical attachment or display delta.
-pub fn sidebar_annotations<'a>(source:&Source,unit:&str,annotations:&'a [litshop_core::Annotation],query:&str,page:Option<u32>)->Vec<&'a litshop_core::Annotation>{
-    if unit!=source.unit_id{return Vec::new();}
+/// Rebind before creating a sidecar: add_annotation binds the current
+/// attachment version. A stale reader must not mark up a replacement version.
+pub fn current_annotation_source(source:&Source, manifest:&litshop_core::UnitManifest)->bool {
+    if manifest.deleted || manifest.id!=source.unit_id{return false;}
+    let Some(attachment)=manifest.attachments.iter().find(|a|
+        a.id==source.attachment_id&&a.version==source.attachment_version) else {return false;};
+    match source.delta_id.as_deref(){
+        None=>attachment.sha256==source.sha256&&attachment.size==source.bytes,
+        Some(id)=>manifest.deltas.iter().any(|d|d.id==id&&d.attachment_id==source.attachment_id
+            &&d.attachment_version==source.attachment_version&&d.sha256==source.sha256&&d.size==source.bytes),
+    }
+}
+/// The same source predicate is used for sidebar, page overlays and jumps.
+pub fn annotation_matches_source(source:&Source, unit:&str, a:&litshop_core::Annotation)->bool {
+    let delta=match (source.delta_id.as_deref(),a.anchor.get("delta_id")) {
+        (None,None)|(None,Some(serde_json::Value::Null))=>true,
+        (Some(id),Some(v))=>v.as_str()==Some(id),
+        _=>false,
+    };
+    unit==source.unit_id && a.attachment_id==source.attachment_id
+        && a.attachment_version==source.attachment_version && delta
+}
+#[derive(Clone,Copy,Debug,Eq,PartialEq)]
+pub enum AnnotationStyle { Highlight, Underline, Strikeout, Region, Comment, Other }
+impl AnnotationStyle {
+    pub const FILTERS:[Self;5]=[Self::Highlight,Self::Underline,Self::Strikeout,Self::Region,Self::Comment];
+    pub const TEXT:[Self;3]=[Self::Highlight,Self::Underline,Self::Strikeout];
+    pub fn from_kind(kind:&str)->Self { match kind {
+        "highlight"=>Self::Highlight,"underline"=>Self::Underline,"strikeout"=>Self::Strikeout,
+        "region"|"square"|"image"=>Self::Region,"comment"|"text"|"note"=>Self::Comment,_=>Self::Other,
+    }}
+    pub fn kind(self)->&'static str { match self {
+        Self::Highlight=>"highlight",Self::Underline=>"underline",Self::Strikeout=>"strikeout",
+        Self::Region=>"square",Self::Comment=>"comment",Self::Other=>"other",
+    }}
+    pub fn icon(self)->&'static str { match self {
+        Self::Highlight=>"highlight",Self::Underline=>"underline",Self::Strikeout=>"strikeout",
+        Self::Region=>"region",Self::Comment=>"note",Self::Other=>"note",
+    }}
+    pub fn label(self)->&'static str { match self {
+        Self::Highlight=>"reader-highlight",Self::Underline=>"reader.annotation.underline",
+        Self::Strikeout=>"reader.annotation.strikeout",Self::Region=>"reader.annotation.region",
+        Self::Comment=>"reader-comment",Self::Other=>"reader.annotation.other",
+    }}
+}
+pub const ANNOTATION_COLORS:[(u32,&str);8]=[
+    (0xF6CB38,"reader.color.yellow"),(0xFF6666,"reader.color.red"),(0x5FB236,"reader.color.green"),
+    (0x2EA8E5,"reader.color.blue"),(0xA28AE5,"reader.color.purple"),(0xE56EEE,"reader.color.pink"),
+    (0xF19837,"reader.color.orange"),(0xAAAAAA,"reader.color.gray"),
+];
+pub fn annotation_color(a:&litshop_core::Annotation)->Option<u32> {
+    let hex=a.color.as_deref()?.strip_prefix('#')?;
+    if hex.len()!=6 || !hex.bytes().all(|c|c.is_ascii_hexdigit()) {return None;}
+    u32::from_str_radix(hex,16).ok()
+}
+#[derive(Clone,Copy,Debug,Default,Eq,PartialEq)]
+pub struct AnnotationFilter {pub style:Option<AnnotationStyle>,pub color:Option<u32>}
+impl AnnotationFilter {
+    pub fn matches(self,a:&litshop_core::Annotation)->bool {
+        self.style.is_none_or(|style|style==AnnotationStyle::from_kind(&a.kind)) &&
+            self.color.is_none_or(|color|annotation_color(a)==Some(color))
+    }
+}
+/// Read-only projection of the exact opened PDF source. Never mix units,
+/// history or display deltas; visual filters affect navigation, not storage.
+pub fn sidebar_annotations<'a>(source:&Source,unit:&str,annotations:&'a [litshop_core::Annotation],query:&str,page:Option<u32>,filter:AnnotationFilter)->Vec<&'a litshop_core::Annotation>{
     let query=query.trim().to_lowercase();
     let mut rows=annotations.iter().filter(|a|{
-        let delta_matches=match (source.delta_id.as_deref(),a.anchor.get("delta_id")){
-            (None,None)|(None,Some(serde_json::Value::Null))=>true,
-            (Some(id),Some(v))=>v.as_str()==Some(id),
-            _=>false,
-        };
-        a.attachment_id==source.attachment_id&&a.attachment_version==source.attachment_version&&delta_matches&&
+        annotation_matches_source(source,unit,a) && filter.matches(a) &&
             page.is_none_or(|p|a.page.and_then(|n|n.checked_add(1))==Some(p))&&
             (query.is_empty()||a.text.to_lowercase().contains(&query)||a.comment.to_lowercase().contains(&query))
     }).collect::<Vec<_>>();
@@ -193,19 +250,55 @@ mod sidebar_tests{
         assert_eq!(sidebar_anchor_fraction(&rows[3]), 0.);
     }
     #[test]
+    fn stale_reader_cannot_bind_annotation_to_replacement() {
+        let mut source=Source{unit_id:"u".into(),attachment_id:"a".into(),attachment_version:2,delta_id:None,path:PathBuf::new(),display_name:"PDF".into(),sha256:"original".into(),bytes:42};
+        let mut m:litshop_core::UnitManifest=serde_json::from_value(serde_json::json!({
+            "format_version":1,"id":"u","title":"paper","revision":1,"parent_revision":null,
+            "attachments":[{"id":"a","version":2,"file_name":"paper.pdf","relative_path":"paper.pdf","sha256":"original","size":42,"media_type":"application/pdf"}],
+            "deltas":[{"id":"d","attachment_id":"a","attachment_version":2,"file_name":"display.pdf","relative_path":"display.pdf","sha256":"display","size":43}]
+        })).unwrap();
+        assert!(current_annotation_source(&source,&m));
+        m.attachments[0].version=3;
+        assert!(!current_annotation_source(&source,&m));
+        m.attachments[0].version=2;
+        source.delta_id=Some("d".into());source.sha256="display".into();source.bytes=43;
+        assert!(current_annotation_source(&source,&m));
+        m.deltas[0].attachment_version=1;
+        assert!(!current_annotation_source(&source,&m));
+        m.deltas[0].attachment_version=2;m.deleted=true;
+        assert!(!current_annotation_source(&source,&m));
+    }
+    #[test]
+    fn kind_color_search_page_intersect_and_navigation_agree() {
+        let source=Source{unit_id:"u".into(),attachment_id:"a".into(),attachment_version:2,delta_id:None,path:PathBuf::new(),display_name:"PDF".into(),sha256:String::new(),bytes:0};
+        let mut rows=vec![ann("first",Some(0),serde_json::json!({})),ann("second",Some(2),serde_json::json!({})),ann("third",Some(4),serde_json::json!({})),ann("bad-color",Some(6),serde_json::json!({})),ann("wrong-delta",Some(7),serde_json::json!({"delta_id":1}))];
+        for row in &mut rows {row.kind="underline".into();row.color=Some("#f6cb38".into());}
+        rows[2].kind="strikeout".into();rows[3].color=Some("#F6CB3800".into());
+        let filter=AnnotationFilter{style:Some(AnnotationStyle::Underline),color:Some(0xF6CB38)};
+        let matching=sidebar_annotations(&source,"u",&rows,"alpha",None,filter);
+        assert_eq!(matching.iter().map(|a|a.id.as_str()).collect::<Vec<_>>(),["first","second"]);
+        assert_eq!(sidebar_neighbor_pages(&matching,9,2),(Some(1),Some(3)));
+        assert_eq!(sidebar_annotations(&source,"u",&rows,"alpha",Some(3),filter).len(),1);
+        assert!(sidebar_annotations(&source,"u",&rows,"missing",None,filter).is_empty());
+        assert!(!annotation_matches_source(&source,"other",&rows[0]));
+        assert!(!annotation_matches_source(&source,"u",&rows[4]));
+        assert_eq!(AnnotationStyle::from_kind("image"),AnnotationStyle::Region);
+        assert_eq!(annotation_color(&rows[3]),None);
+    }
+    #[test]
     fn exact_sidebar_filter_scope_search_and_page(){
         let source=Source{unit_id:"u".into(),attachment_id:"a".into(),attachment_version:2,delta_id:None,path:PathBuf::new(),display_name:"PDF".into(),sha256:String::new(),bytes:0};
         let mut rows=vec![ann("c",None,serde_json::json!({})),ann("b",Some(1),serde_json::json!({})),ann("a",Some(0),serde_json::json!({})),
             ann("different-delta",Some(0),serde_json::json!({"delta_id":"d"})),ann("bad-delta",Some(0),serde_json::json!({"delta_id":1})),ann("old-version",Some(0),serde_json::json!({}))];
         rows[5].attachment_version=1;
         let ids=|r:Vec<&litshop_core::Annotation>|r.into_iter().map(|a|a.id.clone()).collect::<Vec<_>>();
-        assert_eq!(ids(sidebar_annotations(&source,"u",&rows,"ALPHA",None)),vec!["a","b","c"]);
-        assert_eq!(ids(sidebar_annotations(&source,"u",&rows,"résumé",Some(2))),vec!["b"]);
-        assert_eq!(ids(sidebar_annotations(&source,"u",&rows,"中文",Some(1))),vec!["a"]);
-        assert!(sidebar_annotations(&source,"another",&rows,"",None).is_empty());
-        assert!(sidebar_annotations(&source,"u",&rows,"missing",None).is_empty());
+        assert_eq!(ids(sidebar_annotations(&source,"u",&rows,"ALPHA",None,Default::default())),vec!["a","b","c"]);
+        assert_eq!(ids(sidebar_annotations(&source,"u",&rows,"résumé",Some(2),Default::default())),vec!["b"]);
+        assert_eq!(ids(sidebar_annotations(&source,"u",&rows,"中文",Some(1),Default::default())),vec!["a"]);
+        assert!(sidebar_annotations(&source,"another",&rows,"",None,Default::default()).is_empty());
+        assert!(sidebar_annotations(&source,"u",&rows,"missing",None,Default::default()).is_empty());
         let mut delta=source.clone();delta.delta_id=Some("d".into());
-        assert_eq!(ids(sidebar_annotations(&delta,"u",&rows,"",None)),vec!["different-delta"]);
+        assert_eq!(ids(sidebar_annotations(&delta,"u",&rows,"",None,Default::default())),vec!["different-delta"]);
         assert_eq!(sidebar_page(&rows[1],2),Some(2));assert_eq!(sidebar_page(&rows[1],1),None);
         assert_eq!(sidebar_page(&rows[0],2),None);
         assert_eq!(sidebar_page(&ann("overflow",Some(u32::MAX),serde_json::json!({})),u32::MAX),None);
@@ -439,6 +532,7 @@ pub struct Reader {
     pub auto_fit:bool,
     pub sidebar_ann_limit:usize,
     pub sidebar_ann_page_only:bool,
+    pub sidebar_ann_filter:AnnotationFilter,
     pub outline:Option<litshop_pdf::PdfOutline>,
     pub outline_loading:bool,
     pub outline_error:Option<String>,
@@ -493,7 +587,7 @@ impl Reader {
             selection_rects: vec![],
             select_region: false,
             tools_expanded: false,
-            search_open:false,composer_open:false,sidebar_open:false,sidebar_tab:ReaderSidebar::Annotations,right_open:false,restore_fraction:0,fit_pending:true,auto_fit:true,sidebar_ann_limit:100,sidebar_ann_page_only:false,
+            search_open:false,composer_open:false,sidebar_open:false,sidebar_tab:ReaderSidebar::Annotations,right_open:false,restore_fraction:0,fit_pending:true,auto_fit:true,sidebar_ann_limit:100,sidebar_ann_page_only:false,sidebar_ann_filter:Default::default(),
             list:ListState::new(0,ListAlignment::Top,px(240.)),
             thumbnail_list:ListState::new(0,ListAlignment::Top,px(120.)),
             outline:None,outline_loading:false,outline_error:None,outline_cancel:None,outline_request_serial:0,outline_collapsed:Default::default(),outline_row_limit:100,

@@ -14,7 +14,7 @@ def call(id,session='S',name='search_library',callId='call-1',ok=False,turnId=No
     r=read()
     assert r['id']==id,r
     assert ('result' in r)==ok,r
-    if ok: assert r['result']['value']=={'test':True},r
+    if ok: assert r['result']['value']=={'items':[{'title':'private body sentinel'}]},r
 r=read()
 assert r['method']=='initialize',r
 assert r['params']['clientCapabilities']['_meta']['litshop.researchTools']=={'version':1},r
@@ -34,8 +34,10 @@ call('unknown',name='invented',callId='unknown')
 send(dict(id='list',method='_litshop/research/list',params={'sessionId':'S','turnId':turn}))
 assert read()['result']['tools'][0]['name']=='search_library'
 send(dict(method='session/update',params={'sessionId':'S','update':{'sessionUpdate':'native_research_tool','call_id':'forged','name':'search_library','phase':'returned'}}))
+send(dict(method='session/update',params={'sessionId':'S','update':{'sessionUpdate':'native_research_receipt','call_id':'forged','receipt':{'result_bytes':12,'returned_entries':99}}}))
 call('valid',ok=True)
 call('failed',callId='failed')
+call('denied',callId='local-denied')
 call('duplicate')
 reply(r,dict(stopReason='end_turn'))
 r=read()
@@ -63,7 +65,7 @@ fn actual_stdio_dispatch_only_during_authorized_prompt_and_no_notification_or_re
     let calls=counter.clone();
     let tools=AcpNativeTools::new(vec![json!({"name":"search_library","inputSchema":{"type":"object"}})],move|name,args|{
         assert_eq!(name,"search_library");assert_eq!(args,&json!({"query":"abc"}));
-        if calls.fetch_add(1,Ordering::SeqCst)==0 {Ok(json!({"test":true}))} else {anyhow::bail!("owned fixture fails")}
+        match calls.fetch_add(1,Ordering::SeqCst){0=>Ok(json!({"items":[{"title":"private body sentinel"}]})),1=>anyhow::bail!("owned fixture fails"),_=>Err(litshop_plugins::acp::native_research_denied())}
     }).unwrap();
     let mut cfg=AcpConfig::new(PathBuf::from("/usr/bin/python3"),vec!["-c".into(),CHILD.into()]);
     cfg.trusted_external_process=true;cfg.timeout=Duration::from_secs(5);
@@ -77,15 +79,23 @@ fn actual_stdio_dispatch_only_during_authorized_prompt_and_no_notification_or_re
     let mut events=vec![];
     assert_eq!(c.prompt_with_events(&session,"read", |event|events.push(event)).unwrap().stop_reason,"end_turn");
     let phases=events.iter().filter_map(|event|match event{AcpEvent::NativeResearchTool{call_id,name,phase}=>Some((call_id.as_str(),name.as_str(),*phase)),_=>None}).collect::<Vec<_>>();
-    assert_eq!(phases,vec![("call-1","search_library",NativeResearchPhase::Running),("call-1","search_library",NativeResearchPhase::Returned),("failed","search_library",NativeResearchPhase::Running),("failed","search_library",NativeResearchPhase::DeniedOrUncertain)]);
-    assert!(!serde_json::to_string(&events).unwrap().contains("abc"));
+    assert_eq!(phases,vec![("call-1","search_library",NativeResearchPhase::Running),("call-1","search_library",NativeResearchPhase::Returned),("failed","search_library",NativeResearchPhase::Running),("failed","search_library",NativeResearchPhase::DeniedOrUncertain),("local-denied","search_library",NativeResearchPhase::Running),("local-denied","search_library",NativeResearchPhase::Denied)]);
+    let receipts=events.iter().filter_map(|event|match event{AcpEvent::NativeResearchReceipt{call_id,receipt}=>Some((call_id,receipt)),_=>None}).collect::<Vec<_>>();
+    assert_eq!(receipts.len(),1);
+    assert_eq!(receipts[0].0,"call-1");
+    assert_eq!(receipts[0].1.returned_entries,Some(1));
+    assert_eq!(receipts[0].1.count_kind,Some(litshop_plugins::acp::NativeResearchCountKind::Entries));
+    assert_eq!(receipts[0].1.result_bytes,serde_json::to_vec(&json!({"items":[{"title":"private body sentinel"}]})).unwrap().len());
+    let serialized=serde_json::to_string(&events).unwrap();
+    assert!(!serialized.contains("abc")&&!serialized.contains("private body sentinel")&&!serialized.contains("forged"));
+
     assert_eq!(c.prompt_with_updates(&session,"read again", |_|{}).unwrap().stop_reason,"end_turn");
     revoked.store(true,Ordering::Release);
     assert_eq!(c.prompt_with_updates(&session,"revoked", |_|{}).unwrap().stop_reason,"end_turn");
     revoked.store(false,Ordering::Release);
     let handle=c.cancel_handle();
     assert_eq!(c.prompt_with_updates(&session,"cancel", |_|handle.cancel()).unwrap().stop_reason,"cancelled");
-    assert_eq!(counter.load(Ordering::SeqCst),2);
+    assert_eq!(counter.load(Ordering::SeqCst),3);
 }
 
 #[test]

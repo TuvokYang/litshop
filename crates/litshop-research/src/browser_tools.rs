@@ -57,6 +57,8 @@ pub struct BrowserCallReview {
     label: String,
     tool: String,
     digest: String,
+    page_title: String,
+    page_origin: String,
     payload: Value,
     deadline: Instant,
 }
@@ -69,6 +71,12 @@ impl BrowserCallReview {
     }
     pub fn page_sha256(&self) -> &str {
         &self.digest
+    }
+    pub fn page_title(&self) -> &str {
+        &self.page_title
+    }
+    pub fn page_origin(&self) -> &str {
+        &self.page_origin
     }
     pub fn payload(&self) -> &Value {
         &self.payload
@@ -246,6 +254,11 @@ impl BrowserToolLease {
         args: &Value,
         current: &dyn Fn() -> bool,
     ) -> Result<Value> {
+        // This provider never mutates or contacts a service; a failed local
+        // preparation or owner decision has disclosed nothing to the peer.
+        self.prepare_disclosure(name,args,current).map_err(|_|litshop_plugins::acp::native_research_denied())
+    }
+    fn prepare_disclosure(&self,name:&str,args:&Value,current:&dyn Fn()->bool)->Result<Value>{
         ensure!(
             self.names.iter().any(|n| n == name) && self.is_live() && current(),
             "selected browser authority unavailable"
@@ -255,7 +268,12 @@ impl BrowserToolLease {
         let mut active = self.calls.load(Ordering::Acquire);
         loop {
             ensure!(active < MAX_CALLS, "browser disclosure budget exhausted");
-            match self.calls.compare_exchange_weak(active, active + 1, Ordering::AcqRel, Ordering::Acquire) {
+            match self.calls.compare_exchange_weak(
+                active,
+                active + 1,
+                Ordering::AcqRel,
+                Ordering::Acquire,
+            ) {
                 Ok(_) => break,
                 Err(current) => active = current,
             }
@@ -270,6 +288,8 @@ impl BrowserToolLease {
                 label: self.label.clone(),
                 tool: name.to_owned(),
                 digest: self.digest.clone(),
+                page_title: page.title().to_owned(),
+                page_origin: page.origin().to_owned(),
                 payload: result.clone(),
                 deadline
             })
@@ -426,6 +446,8 @@ mod tests {
             assert_eq!(r.session_label(), "synthetic browser");
             assert!(r.deadline() > Instant::now());
             assert_eq!(r.page_sha256(), digest);
+            assert_eq!(r.page_title(), TITLE);
+            assert_eq!(r.page_origin(), ORIGIN);
             owner
                 .lock()
                 .unwrap()
@@ -443,6 +465,7 @@ mod tests {
         let content = session.call_tool(&call.name, &call.arguments)?;
         assert_eq!(content["text"], TEXT);
         assert_eq!(content["data_is_untrusted"], true);
+        assert!(content["page_title"].is_null() && content["page_origin"].is_null());
         assert!(encode_tool_result(&call, &content)?.contains("&lt;tool_call&gt;"));
         assert_eq!(seen.lock().unwrap().get(1).unwrap().1, content);
         assert!(session
@@ -532,7 +555,7 @@ mod tests {
     #[cfg(target_os = "linux")]
     #[test]
     fn selected_browser_real_native_acp_peer() -> Result<()> {
-        use litshop_plugins::acp::{AcpClient, AcpConfig, AcpNativeTools, AcpSessionSetup};
+        use litshop_plugins::acp::{AcpClient, AcpConfig, AcpEvent, AcpNativeTools, AcpSessionSetup,NativeResearchCountKind,NativeResearchPhase};
         let temp = tempfile::tempdir()?;
         let connector = OwnerConnector::start(temp.path(), 0, TOKEN)?;
         let selection = share(&connector, TEXT)?;
@@ -576,8 +599,19 @@ mod tests {
                 .with_session_authority_guard(move || authority.authorized()),
         )?;
         let session = client.new_session()?;
-        let response = client.prompt(&session, "synthetic browser snapshot fixture")?;
+        let mut events=Vec::new();
+        let response = client.prompt_with_events(&session, "synthetic browser snapshot fixture",|event|events.push(event))?;
         assert!(response.text.contains("OWNED_BROWSER_SNAPSHOT_VERIFIED"));
+        let receipts=events.iter().filter_map(|event|if let AcpEvent::NativeResearchReceipt {receipt,..}=event{Some(receipt)}else{None}).collect::<Vec<_>>();
+        assert_eq!(receipts.len(),2);
+        assert_eq!(receipts[0].count_kind,Some(NativeResearchCountKind::Pages));
+        assert_eq!(receipts[0].returned_entries,Some(1));
+        assert_eq!(receipts[0].text_bytes,None); // list describes, never sends page text
+        assert_eq!(receipts[1].text_bytes,Some(TEXT.len()));
+        assert_eq!(receipts[1].more_text,Some(false));
+        assert!(events.iter().any(|event|matches!(event,AcpEvent::NativeResearchTool{phase:NativeResearchPhase::Denied,..})));
+        let serialized=serde_json::to_string(&events)?;
+        assert!(!serialized.contains("Only synthetic visible content")&&!serialized.contains(TITLE)&&!serialized.contains(ORIGIN));
         assert_eq!(*seen.lock().unwrap(), [LIST_TOOL, READ_TOOL, READ_TOOL]);
         session_lease.revoke()?;
         assert!(!session_lease.authorized());

@@ -523,10 +523,7 @@ impl McpConnectionManager {
         current: &dyn Fn() -> bool,
     ) -> Result<McpResult> {
         self.owner(&review.owner)?;
-        ensure!(
-            approved && current(),
-            "Current explicit MCP call approval required"
-        );
+        if !approved||!current(){return Err(crate::acp::native_research_denied());}
         let slot = self.slot(review.id)?;
         let mut guard = slot.lock()?;
         let result = guard

@@ -1,4 +1,132 @@
 {
+  "reader.annotation.stale": {
+    "compact": "失效",
+    "full": "PDF 来源已变更，请重新打开后保存批注。"
+  },
+  "reader.annotation.underline": {
+    "compact": "下划",
+    "full": "为选中文本添加下划线"
+  },
+  "reader.annotation.strikeout": {
+    "compact": "删线",
+    "full": "为选中文本添加删除线"
+  },
+  "reader.annotation.region": {
+    "compact": "区域",
+    "full": "选择矩形区域"
+  },
+  "reader.annotation.other": {
+    "compact": "其它",
+    "full": "其它批注类型"
+  },
+  "reader.annotation.reset": {
+    "compact": "重置",
+    "full": "清除批注类型与颜色筛选"
+  },
+  "reader.annotation.filter.color": {
+    "compact": "颜色",
+    "full": "筛选相同批注颜色"
+  },
+  "reader.color.yellow": {
+    "compact": "黄色",
+    "full": "黄色"
+  },
+  "reader.color.red": {
+    "compact": "红色",
+    "full": "红色"
+  },
+  "reader.color.green": {
+    "compact": "绿色",
+    "full": "绿色"
+  },
+  "reader.color.blue": {
+    "compact": "蓝色",
+    "full": "蓝色"
+  },
+  "reader.color.purple": {
+    "compact": "紫色",
+    "full": "紫色"
+  },
+  "reader.color.pink": {
+    "compact": "粉色",
+    "full": "粉色"
+  },
+  "reader.color.orange": {
+    "compact": "橙色",
+    "full": "橙色"
+  },
+  "reader.color.gray": {
+    "compact": "灰色",
+    "full": "灰色"
+  },
+  "outmcp.preset.save": {
+    "compact": "保存",
+    "full": "保存非敏感预设"
+  },
+  "outmcp.preset.update": {
+    "compact": "更新",
+    "full": "更新已保存预设"
+  },
+  "outmcp.preset.remove": {
+    "compact": "移除",
+    "full": "移除已保存预设"
+  },
+  "outmcp.preset.recover": {
+    "compact": "修复",
+    "full": "审阅预设存储修复"
+  },
+  "outmcp.preset.name": {
+    "compact": "名称",
+    "full": "预设名称（可选）"
+  },
+  "outmcp.preset.save.first": {
+    "compact": "保存",
+    "full": "保存修改后再连接"
+  },
+  "outmcp.preset.stale": {
+    "compact": "过期",
+    "full": "预设已变更，请刷新后选择"
+  },
+  "outmcp.preset.unavailable": {
+    "compact": "异常",
+    "full": "无法加载已保存预设"
+  },
+  "outmcp.preset.recovered": {
+    "compact": "恢复",
+    "full": "预设已恢复，备份保留"
+  },
+  "outmcp.preset.saved": {
+    "compact": "完成",
+    "full": "预设变更已保存"
+  },
+  "outmcp.preset.live": {
+    "compact": "连接",
+    "full": "当前连接"
+  },
+  "outmcp.preset.saved.list": {
+    "compact": "预设",
+    "full": "已保存预设"
+  },
+  "outmcp.preset.loading": {
+    "compact": "加载",
+    "full": "正在加载预设…"
+  },
+  "outmcp.preset.empty": {
+    "compact": "暂无",
+    "full": "暂无预设"
+  },
+  "outmcp.preset.edit": {
+    "compact": "预设",
+    "full": "已保存连接"
+  },
+  "outmcp.read": {
+    "compact": "读取",
+    "full": "确认读取远端资源"
+  },
+  "outmcp.args.invalid": {
+    "compact": "参数",
+    "full": "JSON 参数无效或存在重复键"
+  },
   "outmcp.connections": {
     "compact": "连接",
     "full": "MCP 连接"
@@ -7101,7 +7229,7 @@
   },
   "package.zotero-index": {
     "compact": "索引",
-    "full": "重建索引"
+    "full": "校验并补全索引"
   },
   "research.card.native": {
     "compact": "原生",
@@ -7165,7 +7293,7 @@
   },
   "research.card.native-local-only": {
     "compact": "隐私",
-    "full": "原生工具仅显示本地状态和编号；原始参数和结果不复制到会话事件。写入变更另行审阅。"
+    "full": "原生工具显示状态和有限的返回统计；原始参数和结果不复制到会话事件。写入变更另行审阅。"
   },
   "research.write.operation": {
     "compact": "操作",
@@ -7582,6 +7710,26 @@
   "agent.tool.item": {
     "compact": "条目",
     "full": "读取条目"
+  },
+  "agent.tool.children": {
+    "compact": "子项",
+    "full": "分页查看文献子项"
+  },
+  "agent.tool.edit-note": {
+    "compact": "改写",
+    "full": "修改普通纯文本笔记"
+  },
+  "agent.tool.edit-annotation": {
+    "compact": "批注",
+    "full": "仅修改批注评论"
+  },
+  "agent.tool.citation-metadata": {
+    "compact": "引文",
+    "full": "读取引文元数据"
+  },
+  "agent.tool.bibliography": {
+    "compact": "书目",
+    "full": "导出授权范围的书目文本"
   },
   "agent.tool.excerpt": {
     "compact": "摘录",
@@ -8991,6 +9139,14 @@
     "compact": "失效",
     "full": "网页共享已撤销或更新，请重新选择"
   },
+  "research.browser.tool": {
+    "compact": "工具",
+    "full": "工具"
+  },
+  "research.browser.origin": {
+    "compact": "来源",
+    "full": "来源"
+  },
   "research.browser.action": {
     "compact": "读取",
     "full": "确认向 Agent 披露网页内容"
@@ -9042,5 +9198,61 @@
   "research.external.method": {
     "full": "调用方法",
     "compact": "方法"
+  },
+  "agent.tools.group.literature": {
+    "full": "文献管理",
+    "compact": "文献"
+  },
+  "agent.tools.group.source": {
+    "full": "原文证据",
+    "compact": "证据"
+  },
+  "agent.tools.group.research": {
+    "full": "研究项目",
+    "compact": "研究"
+  },
+  "agent.tools.group.workspace": {
+    "full": "独立工作区",
+    "compact": "工作"
+  },
+  "agent.tools.group.network": {
+    "full": "公共检索",
+    "compact": "检索"
+  },
+  "agent.tools.group.external": {
+    "full": "外部工具",
+    "compact": "外部"
+  },
+  "research.card.entries": {
+    "full": "返回条目",
+    "compact": "条目"
+  },
+  "research.card.committed": {
+    "full": "已提交变更",
+    "compact": "提交"
+  },
+  "research.card.reported-error": {
+    "full": "服务报告错误",
+    "compact": "错误"
+  },
+  "research.card.response-size": {
+    "full": "响应大小",
+    "compact": "响应"
+  },
+  "research.card.blocks": {
+    "full": "内容块",
+    "compact": "内容"
+  },
+  "research.card.pages": {
+    "full": "页面数量",
+    "compact": "页面"
+  },
+  "research.card.text-size": {
+    "full": "本次披露文字",
+    "compact": "文字"
+  },
+  "research.card.more-text": {
+    "full": "仍有后续文字",
+    "compact": "后续"
   }
 }

@@ -13,8 +13,8 @@ pub(super) struct PendingWrite {
 }
 
 impl PendingWrite {
-    pub(super) fn deny(self, reason: &str) {
-        let _ = self.reply.try_send(Err(anyhow!("{reason}")));
+    pub(super) fn deny(self, _reason: &str) {
+        let _ = self.reply.try_send(Err(litshop_plugins::acp::native_research_denied()));
     }
 }
 
@@ -101,7 +101,7 @@ impl Workbench {
                 reply,
                 deadline: Instant::now() + TTL,
                 token: Arc::new(()),
-            }).map_err(|_| anyhow!("native research review queue unavailable"))?;
+            }).map_err(|_| litshop_plugins::acp::native_research_denied())?;
             response.recv_timeout(TTL).map_err(|_| anyhow!("native research review expired or closed"))?
         }) {
             Ok(host) => host,
@@ -179,7 +179,7 @@ impl Workbench {
             // Check the deadline again on the authoritative writer worker;
             // request.apply additionally revalidates lease/digest/revision.
             let result = if Instant::now() >= deadline || !request.is_current() {
-                Err(anyhow!("native research review expired"))
+                Err(litshop_plugins::acp::native_research_denied())
             } else {
                 request.apply(lib)
             };
@@ -189,7 +189,7 @@ impl Workbench {
                     Ok(jobs::Outcome::message(crate::i18n::text("research.write.committed")))
                 }
                 Err(error) => {
-                    let _ = reply.try_send(Err(anyhow!("{error:#}")));
+                    let _ = reply.try_send(Err(if error.is::<litshop_plugins::acp::NativeResearchDenied>(){litshop_plugins::acp::native_research_denied()}else{anyhow!("{error:#}")}));
                     Err(error)
                 }
             }

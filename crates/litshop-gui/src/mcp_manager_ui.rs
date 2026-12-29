@@ -9,8 +9,8 @@ use crate::{
     owned_dialog::{self, DialogSpec},
 };
 use gpui_component::{
-    Disableable, Sizable,
-    button::{Button, ButtonVariants},
+    Sizable,
+    button::Button,
     menu::{DropdownMenu, PopupMenuItem},
 };
 use litshop_network::{ProxyManager, ProxyRoute, ProxyTarget};
@@ -18,6 +18,7 @@ use litshop_plugins::{
     mcp_client::{
         CatalogKind, McpAuthentication, McpCatalogPage, McpProtocol, McpResult, McpReviewServer,
     },
+    mcp_presets::{McpPreset, McpPresetRecoveryReview, McpPresetStore, PresetConnectReview},
     mcp_runtime::{
         CallReview, CatalogReview, CatalogSnapshot, ConnectionId, ConnectionReview,
         ConnectionSnapshot, ConnectionStatus, McpConnectionManager, parse_mcp_arguments,
@@ -139,8 +140,41 @@ fn same_connection(a: &ConnectionSnapshot, b: &ConnectionSnapshot) -> bool {
         && a.network_summary == b.network_summary
         && a.status == b.status
 }
+fn preset_document(preset: &McpPreset) -> Value {
+    json!({"server_id":preset.server_id(),"name":preset.name(),"endpoint":preset.endpoint(),"protocol":preset.protocol().version(),
+        "route_target":preset.route_target(),"revision":preset.revision()})
+}
+fn same_preset(a: &McpPreset, b: &McpPreset) -> bool {
+    a.server_id() == b.server_id()
+        && a.name() == b.name()
+        && a.endpoint() == b.endpoint()
+        && a.protocol() == b.protocol()
+        && a.route_target() == b.route_target()
+        && a.revision() == b.revision()
+}
+fn current_preset(store: &McpPresetStore, expected: &McpPreset) -> Result<()> {
+    anyhow::ensure!(
+        store.presets().iter().any(|p| same_preset(p, expected)),
+        i18n::text("outmcp.preset.stale")
+    );
+    Ok(())
+}
+fn connect_document(review: &ConnectionReview) -> Value {
+    let r = review.review();
+    json!({"operation":"connect","connection_id":review.connection_id().to_string(),"server_id":r.server_id(),
+        "endpoint":r.endpoint().as_str(),"protocol":r.protocol().version(),"authentication":"none",
+        "resolved_addresses":r.addresses().iter().map(ToString::to_string).collect::<Vec<_>>(),
+        "network_route":r.network_summary(),"timeout_seconds":r.timeout().as_secs()})
+}
 enum Reviewed {
     Connect(ConnectionReview),
+    Reconnect(PresetConnectReview),
+    PresetChange {
+        store: McpPresetStore,
+        before: Option<McpPreset>,
+        after: Option<McpPreset>,
+    },
+    RecoverPresets(McpPresetRecoveryReview),
     Catalog(CatalogReview, CatalogKind),
     Call(CallReview),
     Disconnect(ConnectionSnapshot),
@@ -153,8 +187,12 @@ enum Reviewed {
 impl Reviewed {
     fn action_key(&self) -> &'static str {
         match self {
-            Self::Connect(_) => "outmcp.connect",
+            Self::Connect(_) | Self::Reconnect(_) => "outmcp.connect",
+            Self::PresetChange { after: Some(_), .. } => "outmcp.preset.save",
+            Self::PresetChange { after: None, .. } => "outmcp.preset.remove",
+            Self::RecoverPresets(_) => "outmcp.preset.recover",
             Self::Catalog(..) => "outmcp.catalog",
+            Self::Call(review) if review.review().method() == "resources/read" => "outmcp.read",
             Self::Call(_) => "outmcp.call",
             Self::Disconnect(_) => "outmcp.disconnect",
             Self::Route { .. } => "outmcp.apply.route",
@@ -163,6 +201,13 @@ impl Reviewed {
     fn heading(&self) -> String {
         match self {
             Self::Connect(review) => approval_visible(review.review().server_id()),
+            Self::Reconnect(review) => approval_visible(review.preset().name()),
+            Self::PresetChange { before, after, .. } => after
+                .as_ref()
+                .or(before.as_ref())
+                .map(|p| approval_visible(p.name()))
+                .unwrap_or_default(),
+            Self::RecoverPresets(_) => i18n::text("outmcp.preset.recover").into(),
             Self::Catalog(review, _) => review.review().method().into(),
             Self::Call(review) => format!(
                 "{} · {}",
@@ -175,12 +220,20 @@ impl Reviewed {
     }
     fn document(&self) -> Value {
         match self {
-            Self::Connect(review) => {
-                let r = review.review();
-                json!({"operation":"connect","connection_id":review.connection_id().to_string(),"server_id":r.server_id(),
-                "endpoint":r.endpoint().as_str(),"protocol":r.protocol().version(),"authentication":"none",
-                "resolved_addresses":r.addresses().iter().map(ToString::to_string).collect::<Vec<_>>(),
-                "network_route":r.network_summary(),"timeout_seconds":r.timeout().as_secs()})
+            Self::Connect(review) => connect_document(review),
+            Self::Reconnect(review) => {
+                let mut document = connect_document(review.connection_review());
+                document["preset"] = preset_document(review.preset());
+                document
+            }
+            Self::PresetChange { before, after, .. } => {
+                json!({"operation":if after.is_some(){"save_preset"}else{"remove_preset"},
+                "device_only":true,"network_request":false,
+                "before":before.as_ref().map(preset_document),"after":after.as_ref().map(preset_document)})
+            }
+            Self::RecoverPresets(review) => {
+                json!({"operation":"preserve_corrupt_and_reset_presets","device_only":true,"network_request":false,
+                "path":review.path().to_str().expect("exact reviewed path"),"size":review.size(),"sha256":review.sha256(),"preserve_original":true})
             }
             Self::Catalog(review, _) => {
                 let r = review.review();
@@ -239,6 +292,7 @@ enum Reply {
     Called(McpResult),
     Disconnected,
     RouteSaved,
+    PresetsSaved(McpPresetStore, Option<String>, Option<PathBuf>),
 }
 struct Pending {
     generation: u64,
@@ -260,6 +314,11 @@ struct McpManagerDialog {
     kind: CatalogKind,
     catalog: Option<CatalogSnapshot>,
     selected_identity: Option<String>,
+    preset_store: Option<McpPresetStore>,
+    preset_load: Option<mpsc::Receiver<Result<McpPresetStore>>>,
+    preset_error: Option<String>,
+    selected_preset: Option<McpPreset>,
+    preset_name: Entity<InputState>,
     server_id: Entity<InputState>,
     endpoint: Entity<InputState>,
     route_endpoint: Entity<InputState>,
@@ -284,6 +343,8 @@ impl McpManagerDialog {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
+        let preset_name =
+            cx.new(|cx| InputState::new(window, cx).placeholder(i18n::text("outmcp.preset.name")));
         let server_id =
             cx.new(|cx| InputState::new(window, cx).placeholder(i18n::text("outmcp.id")));
         let endpoint =
@@ -298,16 +359,23 @@ impl McpManagerDialog {
                 .rows(6)
                 .default_value("{}")
         });
-        let subscriptions = [&server_id, &endpoint, &route_endpoint, &route_bypass, &args]
-            .into_iter()
-            .map(|state| {
-                cx.subscribe(state, |_, _, event, cx| {
-                    if matches!(event, gpui_component::input::InputEvent::Change) {
-                        cx.notify();
-                    }
-                })
+        let subscriptions = [
+            &preset_name,
+            &server_id,
+            &endpoint,
+            &route_endpoint,
+            &route_bypass,
+            &args,
+        ]
+        .into_iter()
+        .map(|state| {
+            cx.subscribe(state, |_, _, event, cx| {
+                if matches!(event, gpui_component::input::InputEvent::Change) {
+                    cx.notify();
+                }
             })
-            .collect();
+        })
+        .collect();
         let connections = manager.connections();
         let selected_connection = connections.first().map(|c| c.id);
         let phase = if selected_connection.is_some() {
@@ -326,7 +394,7 @@ impl McpManagerDialog {
                         this.cancel_pending();
                         return false;
                     }
-                    let changed = this.poll(cx);
+                    let changed = this.poll_presets() | this.poll(cx);
                     let enable = this.phase == Phase::Review
                         && this.document.as_mut().is_some_and(|d| {
                             if d.all_seen() && !d.notified {
@@ -347,6 +415,10 @@ impl McpManagerDialog {
             }
         })
         .detach();
+        let (preset_tx, preset_rx) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let _ = preset_tx.send(McpPresetStore::load_device());
+        });
         Self {
             manager,
             owner_current,
@@ -355,6 +427,11 @@ impl McpManagerDialog {
             kind: CatalogKind::Tools,
             catalog,
             selected_identity: None,
+            preset_store: None,
+            preset_load: Some(preset_rx),
+            preset_error: None,
+            selected_preset: None,
+            preset_name,
             server_id,
             endpoint,
             route_endpoint,
@@ -446,6 +523,9 @@ impl McpManagerDialog {
         }
         self.reset_review();
         self.selected_connection = None;
+        self.selected_preset = None;
+        self.preset_name
+            .update(cx, |s, cx| s.set_value("", window, cx));
         self.catalog = None;
         self.selected_identity = None;
         self.phase = Phase::New;
@@ -466,6 +546,7 @@ impl McpManagerDialog {
         }
         self.reset_review();
         self.selected_connection = Some(id);
+        self.selected_preset = None;
         self.kind = CatalogKind::Tools;
         self.selected_identity = None;
         self.phase = Phase::Dashboard;
@@ -544,12 +625,31 @@ impl McpManagerDialog {
         let id = self.server_id.read(cx).value().trim().to_owned();
         let endpoint = self.endpoint.read(cx).value().trim().to_owned();
         let protocol = self.protocol;
+        let saved = self.selected_preset.clone();
+        if saved.is_some() {
+            anyhow::ensure!(
+                self.preset_draft_matches(cx),
+                i18n::text("outmcp.preset.save.first")
+            );
+        }
         let manager = self.manager.clone();
         self.begin(None, move |cancel| {
             anyhow::ensure!(
                 !cancel.load(Ordering::Acquire),
                 i18n::text("outmcp.cancelled")
             );
+            if let Some(preset) = saved {
+                let store = McpPresetStore::load_device()?;
+                current_preset(&store, &preset)?;
+                let review = store.prepare_reconnect(
+                    preset.server_id(),
+                    preset.revision(),
+                    &manager,
+                    McpAuthentication::None,
+                    CONNECT_DEADLINE,
+                )?;
+                return Ok(Reply::Reviewed(Reviewed::Reconnect(review)));
+            }
             let review = manager.prepare_connect(
                 id,
                 &endpoint,
@@ -559,6 +659,180 @@ impl McpManagerDialog {
             )?;
             Ok(Reply::Reviewed(Reviewed::Connect(review)))
         })
+    }
+    fn poll_presets(&mut self) -> bool {
+        let Some(rx) = &self.preset_load else {
+            return false;
+        };
+        let result = match rx.try_recv() {
+            Ok(result) => result,
+            Err(mpsc::TryRecvError::Empty) => return false,
+            Err(mpsc::TryRecvError::Disconnected) => {
+                Err(anyhow!(i18n::text("outmcp.worker.failed")))
+            }
+        };
+        self.preset_load = None;
+        match result {
+            Ok(store) => {
+                self.preset_store = Some(store);
+                self.preset_error = None;
+            }
+            Err(_) => {
+                self.preset_store = None;
+                self.preset_error = Some(i18n::text("outmcp.preset.unavailable").into());
+            }
+        }
+        true
+    }
+    fn refresh_presets(&mut self) {
+        if self.preset_load.is_some() {
+            return;
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        std::thread::spawn(move || {
+            let _ = tx.send(McpPresetStore::load_device());
+        });
+        self.preset_load = Some(rx);
+    }
+    fn preset_draft_matches(&self, cx: &Context<Self>) -> bool {
+        self.selected_preset.as_ref().is_some_and(|preset| {
+            self.preset_store
+                .as_ref()
+                .is_some_and(|store| current_preset(store, preset).is_ok())
+                && self.server_id.read(cx).value().trim() == preset.server_id()
+                && self.preset_name.read(cx).value().trim() == preset.name()
+                && self.endpoint.read(cx).value().trim() == preset.endpoint()
+                && self.protocol == preset.protocol()
+        })
+    }
+    fn choose_preset(&mut self, preset: McpPreset, window: &mut Window, cx: &mut Context<Self>) {
+        if !self.editable() {
+            return;
+        }
+        self.reset_review();
+        self.selected_connection = None;
+        self.catalog = None;
+        self.selected_identity = None;
+        self.server_id.update(cx, |s, cx| {
+            s.set_value(preset.server_id().to_owned(), window, cx)
+        });
+        self.preset_name.update(cx, |s, cx| {
+            s.set_value(preset.name().to_owned(), window, cx)
+        });
+        self.endpoint.update(cx, |s, cx| {
+            s.set_value(preset.endpoint().to_owned(), window, cx)
+        });
+        self.protocol = preset.protocol();
+        self.route_choice = RouteChoice::Current;
+        self.selected_preset = Some(preset);
+        self.phase = Phase::New;
+    }
+    fn prepare_preset_change(&mut self, remove: bool, cx: &mut Context<Self>) -> Result<()> {
+        self.current(cx)?;
+        anyhow::ensure!(
+            self.phase == Phase::New
+                && !self.busy()
+                && self.preset_store.is_some()
+                && self.preset_load.is_none(),
+            i18n::text("outmcp.preset.unavailable")
+        );
+        let before = self.selected_preset.clone();
+        if remove {
+            anyhow::ensure!(before.is_some(), i18n::text("outmcp.preset.stale"));
+        }
+        let id = self.server_id.read(cx).value().trim().to_owned();
+        let name = self.preset_name.read(cx).value().trim().to_owned();
+        let endpoint = self.endpoint.read(cx).value().trim().to_owned();
+        let protocol = self.protocol;
+        self.begin(None, move |cancel| {
+            anyhow::ensure!(
+                !cancel.load(Ordering::Acquire),
+                i18n::text("outmcp.cancelled")
+            );
+            let mut store = McpPresetStore::load_device()?;
+            let after = if let Some(previous) = before.as_ref() {
+                current_preset(&store, previous)?;
+                if remove {
+                    store.remove(previous.server_id(), previous.revision())?;
+                    None
+                } else {
+                    anyhow::ensure!(
+                        id == previous.server_id(),
+                        i18n::text("outmcp.preset.stale")
+                    );
+                    store.update(
+                        previous.server_id(),
+                        previous.revision(),
+                        &name,
+                        &endpoint,
+                        protocol,
+                    )?;
+                    Some(
+                        store
+                            .presets()
+                            .iter()
+                            .find(|p| p.server_id() == id)
+                            .context(i18n::text("outmcp.preset.stale"))?
+                            .clone(),
+                    )
+                }
+            } else {
+                let preset = McpPreset::new(&id, &name, &endpoint, protocol)?;
+                store.insert(preset.clone())?;
+                Some(preset)
+            };
+            Ok(Reply::Reviewed(Reviewed::PresetChange {
+                store,
+                before,
+                after,
+            }))
+        })
+    }
+    fn prepare_recovery(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        self.current(cx)?;
+        anyhow::ensure!(
+            self.editable() && self.preset_error.is_some() && self.preset_load.is_none(),
+            i18n::text("outmcp.preset.unavailable")
+        );
+        self.begin(None, move |cancel| {
+            anyhow::ensure!(
+                !cancel.load(Ordering::Acquire),
+                i18n::text("outmcp.cancelled")
+            );
+            let review = McpPresetRecoveryReview::prepare_device()?;
+            anyhow::ensure!(
+                review.path().to_str().is_some(),
+                i18n::text("outmcp.review.bound")
+            );
+            Ok(Reply::Reviewed(Reviewed::RecoverPresets(review)))
+        })
+    }
+    fn presets_saved(
+        &mut self,
+        store: McpPresetStore,
+        selected: Option<String>,
+        backup: Option<PathBuf>,
+    ) {
+        self.selected_preset = selected
+            .as_deref()
+            .and_then(|id| store.presets().iter().find(|p| p.server_id() == id))
+            .cloned();
+        self.preset_store = Some(store);
+        self.preset_error = None;
+        self.preset_load = None;
+        self.phase = if self.selected_connection.is_some() {
+            Phase::Dashboard
+        } else {
+            Phase::New
+        };
+        self.notice = Some(match backup {
+            Some(path) => format!(
+                "{}: {}",
+                i18n::text("outmcp.preset.recovered"),
+                approval_visible(&path.to_string_lossy())
+            ),
+            None => i18n::text("outmcp.preset.saved").into(),
+        });
     }
     fn prepare_route(&mut self, cx: &mut Context<Self>) -> Result<()> {
         self.current(cx)?;
@@ -685,7 +959,10 @@ impl McpManagerDialog {
             i18n::text("outmcp.stale")
         );
         let args = if snapshot.kind == CatalogKind::Tools {
-            Some(parse_mcp_arguments(&self.args.read(cx).value())?)
+            Some(
+                parse_mcp_arguments(&self.args.read(cx).value())
+                    .map_err(|_| anyhow!(i18n::text("outmcp.args.invalid")))?,
+            )
         } else {
             None
         };
@@ -737,10 +1014,13 @@ impl McpManagerDialog {
         self.document = None;
         let connection = match &review {
             Reviewed::Connect(r) => Some(r.connection_id()),
+            Reviewed::Reconnect(r) => Some(r.connection_review().connection_id()),
             Reviewed::Catalog(r, _) => Some(r.connection_id()),
             Reviewed::Call(r) => Some(r.connection_id()),
             Reviewed::Disconnect(r) => Some(r.id),
-            Reviewed::Route { .. } => None,
+            Reviewed::Route { .. }
+            | Reviewed::PresetChange { .. }
+            | Reviewed::RecoverPresets(_) => None,
         };
         let manager = self.manager.clone();
         self.begin(connection, move |cancel| {
@@ -755,6 +1035,29 @@ impl McpManagerDialog {
                         return Err(anyhow!(i18n::text("outmcp.cancelled")));
                     }
                     Ok(Reply::Connected(id))
+                }
+                Reviewed::Reconnect(review) => {
+                    let id = review.approve(&manager, true, None, &live)?;
+                    if !live() {
+                        let _ = manager.revoke(id);
+                        let _ = manager.disconnect(id, true);
+                        return Err(anyhow!(i18n::text("outmcp.cancelled")));
+                    }
+                    Ok(Reply::Connected(id))
+                }
+                Reviewed::PresetChange {
+                    mut store, after, ..
+                } => {
+                    anyhow::ensure!(live(), i18n::text("outmcp.cancelled"));
+                    let selected = after.map(|p| p.server_id().to_owned());
+                    store.save()?;
+                    Ok(Reply::PresetsSaved(store, selected, None))
+                }
+                Reviewed::RecoverPresets(review) => {
+                    anyhow::ensure!(live(), i18n::text("outmcp.cancelled"));
+                    let backup = review.recover(true)?;
+                    let store = McpPresetStore::load_device()?;
+                    Ok(Reply::PresetsSaved(store, None, Some(backup)))
                 }
                 Reviewed::Catalog(review, kind) => {
                     let id = review.connection_id();
@@ -813,6 +1116,13 @@ impl McpManagerDialog {
         let cancelled = job.cancel.load(Ordering::Acquire) || job.generation != self.generation;
         self.refresh();
         if cancelled {
+            let reply = match reply {
+                Ok(Reply::PresetsSaved(store, id, backup)) => {
+                    self.presets_saved(store, id, backup);
+                    return true;
+                }
+                reply => reply,
+            };
             let notice = match reply {
                 Ok(Reply::Connected(id)) => {
                     let _ = self.manager.revoke(id);
@@ -856,6 +1166,7 @@ impl McpManagerDialog {
                 Reply::RouteSaved=>{
                     self.route_choice=RouteChoice::Current;self.phase=Phase::New;self.notice=Some(i18n::text("outmcp.route.saved").into());
                 }
+                Reply::PresetsSaved(store,id,backup)=>self.presets_saved(store,id,backup),
             }
             Ok(())
         });
@@ -974,6 +1285,7 @@ impl McpManagerDialog {
                             d.on_click(cx.listener(|this, _, _, cx| {
                                 this.refresh();
                                 this.refresh_catalog();
+                                this.refresh_presets();
                                 cx.notify();
                             }))
                         }),
@@ -988,6 +1300,15 @@ impl McpManagerDialog {
                                 }))
                             }),
                     ),
+            )
+            .child(self.render_presets(cx))
+            .child(
+                div()
+                    .text_xs()
+                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                    .text_color(rgb(ds::MUTED))
+                    .px_2()
+                    .child(i18n::text("outmcp.preset.live")),
             )
             .child(
                 div()
@@ -1064,6 +1385,124 @@ impl McpManagerDialog {
                     })),
             )
     }
+    fn render_presets(&self, cx: &mut Context<Self>) -> Div {
+        let editable = self.editable();
+        let items = self
+            .preset_store
+            .as_ref()
+            .map(McpPresetStore::presets)
+            .unwrap_or(&[]);
+        let recover = editable && self.preset_error.is_some() && self.preset_load.is_none();
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .flex_shrink_0()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_1()
+                    .px_2()
+                    .child(
+                        div()
+                            .flex_1()
+                            .text_xs()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .text_color(rgb(ds::MUTED))
+                            .child(i18n::text("outmcp.preset.saved.list")),
+                    )
+                    .children(recover.then(|| {
+                        ds::action(
+                            "outmcp-preset-recover",
+                            "history",
+                            i18n::action("outmcp.preset.recover"),
+                            false,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            let result = this.prepare_recovery(cx);
+                            this.report(result, cx);
+                        }))
+                    })),
+            )
+            .children(self.preset_load.is_some().then(|| {
+                div()
+                    .px_2()
+                    .child(muted(i18n::text("outmcp.preset.loading")))
+            }))
+            .children(self.preset_error.as_ref().map(|error| {
+                div()
+                    .px_2()
+                    .text_xs()
+                    .text_color(rgb(0xB42318))
+                    .child(error.clone())
+            }))
+            .children(
+                (items.is_empty() && self.preset_load.is_none() && self.preset_error.is_none())
+                    .then(|| div().px_2().child(muted(i18n::text("outmcp.preset.empty")))),
+            )
+            .child(
+                div()
+                    .id("outmcp-presets-list")
+                    .max_h(px(210.))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .children(items.iter().enumerate().map(|(i, preset)| {
+                        let preset = preset.clone();
+                        let selected = self
+                            .selected_preset
+                            .as_ref()
+                            .is_some_and(|p| same_preset(p, &preset));
+                        let tip = approval_visible(preset.endpoint());
+                        div()
+                            .id(("outmcp-preset", i))
+                            .h(px(48.))
+                            .flex_shrink_0()
+                            .px_2()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .rounded_md()
+                            .bg(rgb(if selected { ds::SELECTED } else { ds::APP_BG }))
+                            .when(editable, |d| {
+                                d.cursor_pointer().hover(|s| s.bg(rgb(ds::HOVER)))
+                            })
+                            .child(ds::icon("bookmark", ds::MUTED, 16.))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .flex()
+                                    .flex_col()
+                                    .gap_1()
+                                    .child(
+                                        div()
+                                            .text_sm()
+                                            .truncate()
+                                            .child(approval_visible(preset.name())),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_xs()
+                                            .text_color(rgb(ds::MUTED))
+                                            .truncate()
+                                            .child(approval_visible(preset.server_id())),
+                                    ),
+                            )
+                            .tooltip(move |window, cx| {
+                                gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                            })
+                            .when(editable, |d| {
+                                d.on_click(cx.listener(move |this, _, window, cx| {
+                                    this.choose_preset(preset.clone(), window, cx);
+                                    cx.notify();
+                                }))
+                            })
+                    })),
+            )
+    }
     fn render_new(&self, cx: &mut Context<Self>) -> Div {
         let weak = cx.weak_entity();
         let protocol = Button::new("outmcp-protocol")
@@ -1109,6 +1548,22 @@ impl McpManagerDialog {
                 }
                 menu
             });
+        let loaded = self.preset_store.is_some() && self.preset_load.is_none();
+        let selected = self.selected_preset.is_some();
+        let stale = self.selected_preset.as_ref().is_some_and(|p| {
+            !self
+                .preset_store
+                .as_ref()
+                .is_some_and(|s| current_preset(s, p).is_ok())
+        });
+        let dirty = selected && !self.preset_draft_matches(cx);
+        let can_save = loaded
+            && !stale
+            && (!selected || dirty)
+            && !self.preset_name.read(cx).value().trim().is_empty()
+            && !self.server_id.read(cx).value().trim().is_empty()
+            && !self.endpoint.read(cx).value().trim().is_empty();
+        let can_remove = loaded && selected && !stale;
         div()
             .flex()
             .flex_col()
@@ -1121,10 +1576,55 @@ impl McpManagerDialog {
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(ds::icon("plug", ds::ACCENT, 22.))
-                    .child(heading(i18n::text("outmcp.new"))),
+                    .child(ds::icon(
+                        if selected { "bookmark" } else { "plug" },
+                        ds::ACCENT,
+                        22.,
+                    ))
+                    .child(heading(i18n::text(if selected {
+                        "outmcp.preset.edit"
+                    } else {
+                        "outmcp.new"
+                    })))
+                    .child(div().flex_1())
+                    .child(
+                        action(
+                            "outmcp-preset-save",
+                            "bookmark",
+                            if selected {
+                                "outmcp.preset.update"
+                            } else {
+                                "outmcp.preset.save"
+                            },
+                            can_save,
+                        )
+                        .when(can_save, |d| {
+                            d.on_click(cx.listener(|this, _, _, cx| {
+                                let result = this.prepare_preset_change(false, cx);
+                                this.report(result, cx);
+                            }))
+                        }),
+                    )
+                    .child(
+                        action(
+                            "outmcp-preset-remove",
+                            "trash",
+                            "outmcp.preset.remove",
+                            can_remove,
+                        )
+                        .when(can_remove, |d| {
+                            d.on_click(cx.listener(|this, _, _, cx| {
+                                let result = this.prepare_preset_change(true, cx);
+                                this.report(result, cx);
+                            }))
+                        }),
+                    ),
             )
-            .child(field("outmcp.id", Input::new(&self.server_id)))
+            .child(field("outmcp.preset.name", Input::new(&self.preset_name)))
+            .child(field(
+                "outmcp.id",
+                Input::new(&self.server_id).disabled(selected),
+            ))
             .child(field("outmcp.endpoint", Input::new(&self.endpoint)))
             .child(field("outmcp.protocol", protocol))
             .child(field(
@@ -1146,6 +1646,11 @@ impl McpManagerDialog {
             .children(
                 (self.route_choice != RouteChoice::Current)
                     .then(|| muted(i18n::text("outmcp.route.apply.first"))),
+            )
+            .children(stale.then(|| muted(i18n::text("outmcp.preset.stale"))))
+            .children(
+                (dirty && !stale && self.route_choice == RouteChoice::Current)
+                    .then(|| muted(i18n::text("outmcp.preset.save.first"))),
             )
     }
     fn render_dashboard(&self, cx: &mut Context<Self>) -> Div {
@@ -1332,7 +1837,7 @@ impl McpManagerDialog {
                             .flex_col()
                             .gap_2()
                             .child(muted(i18n::text("outmcp.args")))
-                            .child(Input::new(&self.args).disabled(!ready))
+                            .child(Input::new(&self.args).h(px(156.)).disabled(!ready))
                     }))
             }))
             .children(
@@ -1587,7 +2092,8 @@ impl McpManagerDialog {
                 !self.busy()
                     && !self.server_id.read(cx).value().trim().is_empty()
                     && (self.route_choice != RouteChoice::Current
-                        || !self.endpoint.read(cx).value().trim().is_empty())
+                        || (!self.endpoint.read(cx).value().trim().is_empty()
+                            && (self.selected_preset.is_none() || self.preset_draft_matches(cx))))
             }
             Phase::Dashboard => {
                 !self.busy()
@@ -1724,11 +2230,21 @@ impl Render for McpManagerDialog {
                                 }
                             })
                     }))
-                    .children(
-                        self.notice
-                            .as_ref()
-                            .map(|text| muted(text.clone()).truncate()),
-                    ),
+                    .children(self.notice.as_ref().map(|text| {
+                        div()
+                            .id("outmcp-notice")
+                            .text_sm()
+                            .text_color(rgb(ds::MUTED))
+                            .truncate()
+                            .child(text.clone())
+                            .tooltip({
+                                let tip = text.clone();
+                                move |window, cx| {
+                                    gpui_component::tooltip::Tooltip::new(tip.clone())
+                                        .build(window, cx)
+                                }
+                            })
+                    })),
             )
             .child(self.render_footer(cx))
     }

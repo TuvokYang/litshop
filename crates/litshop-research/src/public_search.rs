@@ -82,6 +82,7 @@ impl PublicSearchLease {
     pub fn is_live(&self)->bool { !self.revoked.load(Ordering::Acquire)&&Instant::now()<self.deadline }
     pub fn revoke(&self) { self.revoked.store(true,Ordering::Release); }
     pub(crate) fn call(&self,name:&str,args:&Value,current:&dyn Fn()->bool)->Result<Value>{
+        let query=(||->Result<_>{
         ensure!(name==TOOL_NAME && self.is_live()&&current(),"public search authority unavailable");
         let o=args.as_object().context("public search arguments require an object")?;
         ensure!(o.len()==2&&o.keys().all(|k|matches!(k.as_str(),"query"|"limit")),"public search requires only query and limit");
@@ -90,11 +91,14 @@ impl PublicSearchLease {
         let limit=args["limit"].as_u64().filter(|n|(1..=10).contains(n)).context("invalid public search limit")? as usize;
         let query=LiteratureQuery::new(self.provider,text,limit)?;
         let mut active=self.calls.load(Ordering::Acquire); loop {ensure!(active<MAX_CALLS,"public search approval budget exhausted"); match self.calls.compare_exchange_weak(active,active+1,Ordering::AcqRel,Ordering::Acquire){Ok(_)=>break,Err(current)=>active=current}}
+        Ok(query)
+        })().map_err(|_|litshop_plugins::acp::native_research_denied())?;
+        let limit=query.limit();
         let call_deadline=Instant::now()+CALL_DURATION;
         let live=||self.is_live()&&current()&&Instant::now()<call_deadline;
-        ensure!(live(),"public search expired");
-        ensure!((self.owner)(PublicSearchCallReview{query:LiteratureQuery::new(self.provider,text,limit)?,route_summary:self.route.summary(),session_label:self.label.clone(),deadline:call_deadline.min(self.deadline)}).unwrap_or(false),"public search owner denied");
-        ensure!(live(),"public search authority changed during review");
+        if !live(){return Err(litshop_plugins::acp::native_research_denied());}
+        if !(self.owner)(PublicSearchCallReview{query:query.clone(),route_summary:self.route.summary(),session_label:self.label.clone(),deadline:call_deadline.min(self.deadline)}).unwrap_or(false){return Err(litshop_plugins::acp::native_research_denied());}
+        if !live(){return Err(litshop_plugins::acp::native_research_denied());}
         // The only production executor is the fixed typed capture provider.
         // Propagate cancellation while its bounded HTTP read is in flight;
         // the request may already have disclosed an approved query.

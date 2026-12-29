@@ -24,26 +24,6 @@ fn onoff(id:impl Into<ElementId>,value:bool)->gpui::Stateful<Div>{
     let a=i18n::selected(i18n::action(if value{"agent.settings.on"}else{"agent.settings.off"}),value);
     ds::action(id,if value{"check"}else{"close"},a,true).w(px(86.)).border_1().border_color(rgb(if value{0xBDD1F5}else{ds::LINE})).bg(rgb(if value{0xE3ECFC}else{0xFFFFFF}))
 }
-fn tool_label(name:&str)->Option<&'static str>{
-    Some(match name{
-        "search_library"=>"agent.tool.search","get_item"=>"agent.tool.item",
-        "get_verified_excerpt"=>"agent.tool.excerpt","get_attachment_info"=>"agent.tool.attachment",
-        "get_attachment_excerpt"=>"agent.tool.attachment-text","add_note"=>"agent.tool.note",
-        "update_tags"=>"agent.tool.tags","update_item"=>"agent.tool.metadata","add_item"=>"agent.tool.create",
-        "get_study_project"=>"agent.tool.study-project","list_study_references"=>"agent.tool.study-list",
-        "get_study_reference"=>"agent.tool.study-reference",
-        "list_workspace"=>"agent.tool.workspace-list","read_workspace_file"=>"agent.tool.workspace-read",
-        "create_workspace_directory"=>"agent.tool.workspace-mkdir","write_workspace_file"=>"agent.tool.workspace-write",
-        "delete_workspace_file"=>"agent.tool.workspace-delete","list_workspace_transactions"=>"agent.tool.workspace-history",
-        "restore_workspace_file"=>"agent.tool.workspace-restore",
-        "search_public_literature"=>"research.public.scope",
-        "list_selected_browser_page"=>"research.browser.list",
-        "read_selected_browser_page"=>"research.browser.read",
-        "call_reviewed_mcp_tool"=>"research.mcp.call",
-        "read_reviewed_mcp_resource"=>"research.mcp.read",
-        _=>return None,
-    })
-}
 fn access_key(a:ResearchAccess)->&'static str{match a{ResearchAccess::Off=>"agent.settings.off",ResearchAccess::Read=>"agent.settings.read",ResearchAccess::ReadWrite=>"agent.settings.read-write"}}
 fn transport_key(a:ResearchTransport)->&'static str{match a{ResearchTransport::Both=>"agent.settings.both",ResearchTransport::Native=>"agent.settings.native",ResearchTransport::Xml=>"agent.settings.xml"}}
 fn template_key(t:ResearchTemplate)->&'static str{match t{
@@ -303,49 +283,46 @@ impl AgentWindow{
                 let weak=transport_weak.clone();menu=menu.item(PopupMenuItem::new(i18n::text(transport_key(t))).on_click(move|_,_,cx|{let _=weak.update(cx,|this,cx|{this.form.transport=t;cx.notify();});}));
             }menu
         });
-        let mut catalogue=div().flex().flex_col();
-        let project_tools=litshop_research::study_tools::study_tool_registry();
-        let workspace_tools=litshop_research::study_workspace_tools::study_workspace_tool_registry();
+        let mut catalogue=div().flex().flex_col().gap_2();
         let mut read=litshop_research::research_tool_catalog(false,true).into_iter().filter_map(|v|v["name"].as_str().map(str::to_owned)).collect::<BTreeSet<_>>();
-        read.extend(project_tools.iter().map(|t|t.name.to_owned()));
-        read.extend(litshop_plugins::agent_profiles::WORKSPACE_READ_TOOLS.iter().map(|t|(*t).to_owned()));
+        read.extend(litshop_plugins::agent_profiles::PROJECT_READ_TOOLS.iter().map(|n|n.to_string()));
+        read.extend(litshop_plugins::agent_profiles::WORKSPACE_READ_TOOLS.iter().map(|n|n.to_string()));
+        read.extend(litshop_plugins::agent_profiles::BROWSER_TOOLS.iter().map(|n|n.to_string()));
         read.insert(litshop_research::public_search::TOOL_NAME.to_owned());
         read.insert(litshop_research::outbound_mcp::READ_RESOURCE.to_owned());
-        read.extend(litshop_plugins::agent_profiles::BROWSER_TOOLS.iter().map(|n|n.to_string()));
-        let mut tools=litshop_research::research_tool_catalog(true,true);
-        tools.extend(project_tools.iter().map(|t|t.definition()));
-        tools.extend(workspace_tools.iter().map(|t|t.definition()));
-        tools.push(litshop_research::public_search::definition());
-        tools.extend(litshop_research::browser_tools::definitions());
-        tools.push(litshop_research::outbound_mcp::base_definition(litshop_research::outbound_mcp::CALL_TOOL));
-        tools.push(litshop_research::outbound_mcp::base_definition(litshop_research::outbound_mcp::READ_RESOURCE));
-        // Always render the actual complete catalog; grouped scope/access/
-        // transport remains a second ceiling, not a substitute for switches.
-        for (i,item) in tools.into_iter().enumerate(){
-            let Some(name)=item["name"].as_str()else{continue};
-            let Some(label)=tool_label(name)else{continue};
-            let readonly=read.contains(name);
-            let project=project_tools.iter().any(|t|t.name==name);
-            let workspace=workspace_tools.iter().any(|t|t.name==name);
-            let allowed=litshop_plugins::agent_profiles::known_research_tool(name)
-                &&self.form.access!=ResearchAccess::Off&&(readonly||self.form.access==ResearchAccess::ReadWrite)
-                &&(name!="add_item"||self.form.whole_library)
-                &&(self.form.transport!=ResearchTransport::Xml||litshop_plugins::research_xml::XML_RESEARCH_TOOLS.contains(&name));
-            let selected=self.form.tools.contains(name);
-            let toggle_name=name.to_owned();
-            let control=onoff(("agent-tool-ceiling",i),selected).when(!allowed,|d|d.opacity(0.45));
-            let control=if allowed{
-                control.on_click(cx.listener(move|this,_,_,cx|{
-                    if !this.form.tools.remove(&toggle_name){this.form.tools.insert(toggle_name.clone());}
-                    cx.notify();
-                }))
-            }else{control};
-            catalogue=catalogue.child(div().flex().flex_wrap().items_center().gap_2().px_3().py_2().border_b_1().border_color(rgb(0xEEEEF0))
-                .child(div().flex_1().min_w_0().flex().flex_col().gap_1()
-                    .child(div().text_sm().child(i18n::text(label)))
-                    .child(muted(name.to_owned())))
-                .child(status_chip(if !allowed{"agent.settings.tool-blocked"}else if project{"research.project.scope"}else if workspace&&readonly{"workspace.review.scope"}else if name==litshop_research::public_search::TOOL_NAME{"research.public.action"}else if readonly{"agent.settings.read"}else{"agent.settings.confirm"}))
-                .child(control));
+        // This is a presentation-only grouping. The backend permission
+        // ceiling and transport/access/scope tests remain the boundary.
+        for group in tool_presentation::ToolGroup::ALL{
+            let tools=tool_presentation::TOOLS.iter().filter(|t|t.group==group).collect::<Vec<_>>();
+            let selected_count=tools.iter().filter(|t|self.form.tools.contains(t.name)).count();
+            let mut body=div().flex().flex_col();
+            for item in &tools{
+                let name=item.name;let label=item.label;
+                let readonly=read.contains(name);
+                let allowed=litshop_plugins::agent_profiles::known_research_tool(name)
+                    &&self.form.access!=ResearchAccess::Off&&(readonly||self.form.access==ResearchAccess::ReadWrite)
+                    &&(name!="add_item"||self.form.whole_library)
+                    &&(self.form.transport!=ResearchTransport::Xml||litshop_plugins::research_xml::XML_RESEARCH_TOOLS.contains(&name));
+                let selected=self.form.tools.contains(name);
+                // Always permit removing existing ceilings; never enable
+                // an unavailable tool merely by clicking a group heading.
+                let toggle=onoff(gpui::SharedString::from(format!("agent-tool-ceiling-{name}")),selected).when(!allowed&&!selected,|d|d.opacity(0.45));
+                let control=if allowed||selected{
+                    toggle.on_click(cx.listener(move|this,_,_,cx|{
+                        if !this.form.tools.remove(name)&&allowed{this.form.tools.insert(name.into());}
+                        cx.notify();
+                    }))
+                }else{toggle};
+                let external=matches!(group,tool_presentation::ToolGroup::Network|tool_presentation::ToolGroup::External);
+                let status=if !allowed{"agent.settings.tool-blocked"}else if external||!readonly{"agent.settings.confirm"}else{"agent.settings.read"};
+                body=body.child(div().flex().items_center().gap_2().min_w_0().px_3().py_2().border_b_1().border_color(rgb(0xEEEEF0))
+                    .child(ds::icon(item.icon,if selected{ds::ACCENT}else{ds::MUTED},18.))
+                    .child(div().id(gpui::SharedString::from(format!("agent-tool-label-{name}"))).flex_1().min_w_0().truncate().text_sm().child(i18n::text(label))
+                        .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(format!("{} · {}",i18n::text(label),name)).build(window,cx)))
+                    .child(status_chip(status)).child(control));
+            }
+            let body=body.child(div().px_3().py_1().text_xs().text_color(rgb(ds::MUTED)).child(format!("{} / {}",selected_count,tools.len())));
+            catalogue=catalogue.child(section(group.key(),group.icon(),body));
         }
         catalogue=catalogue.child(div().px_3().py_2().child(muted(i18n::text("agent.settings.tool-note"))));
         div().flex().flex_col().gap_3().min_w_0()

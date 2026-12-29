@@ -33,7 +33,7 @@ impl OperationKind {
         match self {
             Self::New => (520., 180.),
             Self::Search => (610., 520.),
-            Self::Profiles => (700., 480.),
+            Self::Profiles => (700., crate::profiles_ui::LOCATION_CHOOSER_HEIGHT),
             Self::Batch | Self::Organization => (760., 660.),
             Self::Advanced => (610., 420.),
             Self::Services => (900., 720.),

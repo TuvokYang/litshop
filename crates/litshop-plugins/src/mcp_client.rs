@@ -89,7 +89,7 @@ fn public_v4(ip: Ipv4Addr) -> bool {
         || (a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100)))
         || (a == 203 && b == 0 && c == 113))
 }
-fn public_ip(ip: IpAddr) -> bool {
+pub(crate) fn public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => public_v4(ip),
         IpAddr::V6(ip) => {
@@ -149,6 +149,31 @@ fn lookup_public(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
     rx.recv_timeout(DNS_TIMEOUT)
         .map_err(|_| anyhow!("MCP DNS resolution timed out"))?
 }
+/// Parse the transport locator without any DNS or HTTP request. Saved
+/// non-secret presets use this same syntax fence, then apply stricter
+/// persistence rules. Runtime connection review still pins actual addresses.
+pub(crate) fn parse_endpoint_locator(raw: &str) -> Result<Url> {
+    ensure!(
+        bounded_text(raw, 4096) && !raw.chars().any(char::is_whitespace) && !raw.contains('\\'),
+        "Invalid MCP endpoint"
+    );
+    let url = Url::parse(raw).map_err(|_| anyhow!("Invalid MCP endpoint URI"))?;
+    let authority = raw
+        .split_once("://")
+        .map(|(_, tail)| tail.split(['/', '?', '#']).next().unwrap_or(""))
+        .unwrap_or("");
+    ensure!(
+        matches!(url.scheme(), "http" | "https")
+            && !authority.contains('@')
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "MCP URI must be HTTP(S) without credentials, query or fragment"
+    );
+    Ok(url)
+}
+
 struct EndpointPlan {
     url: Url,
     addresses: Vec<SocketAddr>,
@@ -156,24 +181,7 @@ struct EndpointPlan {
 }
 impl EndpointPlan {
     fn prepare(raw: &str, route: &ResolvedRoute) -> Result<Self> {
-        ensure!(
-            bounded_text(raw, 4096) && !raw.chars().any(char::is_whitespace) && !raw.contains('\\'),
-            "Invalid MCP endpoint"
-        );
-        let url = Url::parse(raw).map_err(|_| anyhow!("Invalid MCP endpoint URI"))?;
-        let authority = raw
-            .split_once("://")
-            .map(|(_, tail)| tail.split(['/', '?', '#']).next().unwrap_or(""))
-            .unwrap_or("");
-        ensure!(
-            matches!(url.scheme(), "http" | "https")
-                && !authority.contains('@')
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.query().is_none()
-                && url.fragment().is_none(),
-            "MCP URI must be HTTP(S) without credentials, query or fragment"
-        );
+        let url = parse_endpoint_locator(raw)?;
         let host = url
             .host_str()
             .context_safe("MCP endpoint host missing")?
@@ -889,7 +897,7 @@ impl McpClient {
         guard: &dyn Fn() -> bool,
     ) -> Result<Value> {
         self.check()?;
-        ensure!(guard(), "MCP call grant revoked");
+        if !guard(){return Err(crate::acp::native_research_denied());}
         let mut denied_before_send = false;
         let outcome = (|| -> Result<Value> {
             let id = uuid::Uuid::new_v4().to_string();
@@ -925,7 +933,7 @@ impl McpClient {
             let deadline = Instant::now() + self.timeout;
             if !guard() {
                 denied_before_send = true;
-                return Err(anyhow!("MCP call grant revoked before dispatch"));
+                return Err(crate::acp::native_research_denied());
             }
             let response = req.body(payload).send().map_err(|_| {
                 anyhow!("MCP HTTP transport failed or timed out; remote outcome may be uncertain")
@@ -1845,11 +1853,10 @@ pub(crate) mod tests {
             let (resume_tx, resume_rx) = mpsc::sync_channel(1);
             scripts.push(step(move |w, s| {
                 entered_tx.send(()).unwrap();
-                if revoked {
-                    resume_rx.recv_timeout(Duration::from_secs(2)).unwrap();
-                } else {
-                    thread::sleep(Duration::from_millis(600));
-                }
+                // The owner releases this exact request after revocation, or
+                // after the client has actually timed out. No assumed sleep
+                // duration and no race against slow fixture setup.
+                resume_rx.recv_timeout(Duration::from_secs(10)).unwrap();
                 rpc_reply(&w, s, modern(json!({"content":[]})), "");
             }));
             let (url, join) = fixture(scripts);
@@ -1858,7 +1865,7 @@ pub(crate) mod tests {
                 &url,
                 McpProtocol::V2026_07_28,
                 McpAuthentication::None,
-                Duration::from_millis(300),
+                Duration::from_secs(3),
             )
             .unwrap()
             .approve(true, None)
@@ -1866,14 +1873,19 @@ pub(crate) mod tests {
             catalog(&mut c, CatalogKind::Tools, None);
             let r = c.prepare_tool_call("search", json!({})).unwrap();
             let lease = c.revocation();
+            let owner_resume=resume_tx.clone();
             let owner = thread::spawn(move || {
-                entered_rx.recv_timeout(Duration::from_secs(2)).unwrap();
+                entered_rx.recv_timeout(Duration::from_secs(8)).unwrap();
                 if revoked {
                     lease.revoke();
-                    resume_tx.send(()).unwrap();
+                    owner_resume.send(()).unwrap();
                 }
             });
-            assert!(c.execute_call(r, true).is_err());
+            let result=c.execute_call(r,true);
+            if !revoked {
+                resume_tx.send(()).unwrap();
+            }
+            assert!(result.is_err());
             assert!(!c.revocation().is_live());
             owner.join().unwrap();
             join.join().unwrap();
