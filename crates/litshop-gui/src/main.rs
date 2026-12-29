@@ -12,6 +12,7 @@ mod evidence_receipt_model;
 mod evidence_receipt_ui;
 mod jobs;
 mod mcp_write_ui;
+mod mcp_manager_ui;
 mod native_research_review;
 mod research_activity;
 mod media_ui;

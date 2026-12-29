@@ -100,6 +100,7 @@ enum ResearchScopeChoice {
     Collection,
     ProjectOnly,
     PublicOnly,
+    ExternalOnly,
 }
 impl ResearchScopeChoice {
     fn key(self)->&'static str {match self {
@@ -108,12 +109,13 @@ impl ResearchScopeChoice {
         Self::Collection=>"research.scope.collection",
         Self::ProjectOnly=>"research.scope.project-only",
         Self::PublicOnly=>"research.scope.public-only",
+        Self::ExternalOnly=>"research.scope.external-only",
     }}
     fn available(self,context:&ResearchContext)->bool {match self {
         Self::Library=>true,
         Self::Selected=>!context.selected_ids.is_empty(),
         Self::Collection=>!context.collection_keys.is_empty(),
-        Self::ProjectOnly|Self::PublicOnly=>true,
+        Self::ProjectOnly|Self::PublicOnly|Self::ExternalOnly=>true,
     }}
     fn request(self,context:&ResearchContext)->Result<Option<litshop_research::ResearchScopeRequest>>{
         anyhow::ensure!(self.available(context),i18n::text("research.scope.unavailable"));
@@ -121,7 +123,7 @@ impl ResearchScopeChoice {
             Self::Library=>None,
             Self::Selected=>Some(litshop_research::ResearchScopeRequest::SelectedItems{ids:context.selected_ids.clone()}),
             Self::Collection=>Some(litshop_research::ResearchScopeRequest::Collections{keys:context.collection_keys.clone()}),
-            Self::ProjectOnly|Self::PublicOnly=>anyhow::bail!(i18n::text("research.project.no-literature")),
+            Self::ProjectOnly|Self::PublicOnly|Self::ExternalOnly=>anyhow::bail!(i18n::text("research.project.no-literature")),
         })
     }
 }
@@ -159,6 +161,10 @@ struct Conversation{
     workspace_grant:bool,
     public_search:Option<litshop_capture::literature_search::SearchProvider>,
     public_context:Option<project_review::ProjectBinding>,
+    mcp_selections:Vec<litshop_research::outbound_mcp::McpSelection>,
+    mcp_context:Option<project_review::ProjectBinding>,
+    browser_share:Option<litshop_capture::browser_session::BrowserSelection>,
+    browser_context:Option<project_review::ProjectBinding>,
     research_lease:Option<Arc<litshop_research::ResearchSessionLease>>,
     xml_pending:Option<XmlPending>,
     xml_result:Option<XmlResultReview>,
@@ -178,7 +184,7 @@ impl Conversation{
         }));
         Self{id,profile_id:None,profile_revision:None,profile_name:None,test_only:false,composer,
             source:source_input,_input_subscriptions:subscriptions,source_open:!source.is_empty(),messages:vec![],local_history:None,response:String::new(),
-            status:String::new(),busy:false,connected:false,turn:None,research_mode:ResearchMode::None,research_scope:ResearchScopeChoice::Library,project_binding:None,workspace_grant:false,public_search:None,public_context:None,research_lease:None,xml_pending:None,xml_result:None,activity:ActivityStore::default(),active_xml_card:None,xml_worker:None,xml_seen:BTreeSet::new()}
+            status:String::new(),busy:false,connected:false,turn:None,research_mode:ResearchMode::None,research_scope:ResearchScopeChoice::Library,project_binding:None,workspace_grant:false,public_search:None,public_context:None,mcp_selections:vec![],mcp_context:None,browser_share:None,browser_context:None,research_lease:None,xml_pending:None,xml_result:None,activity:ActivityStore::default(),active_xml_card:None,xml_worker:None,xml_seen:BTreeSet::new()}
     }
     fn revoke_research(&mut self){
         if let Some(lease)=self.research_lease.take(){let _=lease.revoke();}
@@ -189,6 +195,11 @@ impl Conversation{
     fn transcript_bytes(&self)->usize{
         self.messages.iter().map(|(_,s)|s.len()).sum::<usize>().saturating_add(self.response.len())
     }
+}
+/// A stopped write turn can still be waiting in the independent library
+/// owner queue; revoke even a pure literature write grant before it can apply.
+fn revoke_on_turn_cancel(mode:ResearchMode,additional_scope:bool)->bool{
+    mode.write()||additional_scope
 }
 fn conversation_title(c:&Conversation)->String{
     // The first human prompt is a display-only title. Ignore supplemental
@@ -311,6 +322,10 @@ struct LaunchReviewBinding {
     workspace:bool,
     public_search:Option<litshop_capture::literature_search::SearchProvider>,
     public_context:Option<project_review::ProjectBinding>,
+    mcp_selections:Vec<litshop_research::outbound_mcp::McpSelection>,
+    mcp_context:Option<project_review::ProjectBinding>,
+    browser_share:Option<litshop_capture::browser_session::BrowserSelection>,
+    browser_context:Option<project_review::ProjectBinding>,
     context:ResearchContext,
     test:bool,
     history:Option<(String,String,litshop_plugins::acp_sessions::SessionBinding,bool)>,
@@ -351,6 +366,7 @@ fn live_conversation_count<T>(conversations:&BTreeMap<String,T>,closing:&BTreeSe
 }
 pub(super) struct AgentWindow{
     manager:SessionManager,
+    outbound_mcp_manager:litshop_plugins::mcp_runtime::McpConnectionManager,
     research_control:Option<litshop_research::ResearchHost>,
     research_context:ResearchContext,
     grant_review:Option<project_review::SessionReview>,
@@ -433,7 +449,7 @@ impl AgentWindow{
             Ok(r)=>(r,None),Err(e)=>(AgentRegistry::default(),Some(format!("{e:#}"))),
         };
         let (auth_tx,auth_rx)=mpsc::channel();
-        let mut this=Self{manager:SessionManager::new(),research_control:None,research_context:ResearchContext::default(),grant_review:None,workspace_reviews:workspace_review_ui::WorkspaceReviewQueue::default(),library_root,
+        let mut this=Self{manager:SessionManager::new(),outbound_mcp_manager:crate::mcp_manager_ui::shared_manager(cx),research_control:None,research_context:ResearchContext::default(),grant_review:None,workspace_reviews:workspace_review_ui::WorkspaceReviewQueue::default(),library_root,
             #[cfg(target_os="linux")] managed_preview:None,
             #[cfg(target_os="linux")] managed_restore_preview:None,
             #[cfg(target_os="linux")] verification:None,
@@ -582,7 +598,8 @@ impl AgentWindow{
         let c=self.conversations.get(&self.active).context("conversation lost")?;
         anyhow::ensure!(!c.busy&&!c.connected&&c.messages.is_empty()&&c.local_history.is_none(),i18n::text("agent.close-first"));
         if c.research_mode!=ResearchMode::None {
-            if c.research_scope==ResearchScopeChoice::PublicOnly{anyhow::ensure!(c.public_search.is_some()&&c.project_binding.is_none()&&!c.workspace_grant,i18n::text("research.public.required"));}
+            if c.research_scope==ResearchScopeChoice::ExternalOnly{anyhow::ensure!((!c.mcp_selections.is_empty()||c.browser_share.is_some())&&c.project_binding.is_none()&&!c.workspace_grant,i18n::text("research.mcp.required"));}
+            if c.research_scope==ResearchScopeChoice::PublicOnly{anyhow::ensure!(c.public_search.is_some()&&c.mcp_selections.is_empty()&&c.browser_share.is_none()&&c.project_binding.is_none()&&!c.workspace_grant,i18n::text("research.public.required"));}
             if let Some(project)=&c.project_binding {
                 anyhow::ensure!(self.project_ui.current_binding().as_ref()==Some(project),i18n::text("research.project.stale"));
             }else{
@@ -590,7 +607,7 @@ impl AgentWindow{
             }
         }
         Ok(LaunchReviewBinding{local_id:c.id.clone(),profile:p.clone(),
-            mode:c.research_mode,scope:c.research_scope,project:c.project_binding.clone().filter(|_|c.research_mode!=ResearchMode::None),workspace:c.workspace_grant&&c.research_mode!=ResearchMode::None,public_search:c.public_search.filter(|_|c.research_mode!=ResearchMode::None),public_context:if c.public_search.is_some()&&c.research_mode!=ResearchMode::None{self.project_ui.current_binding()}else{None},context:self.research_context.clone(),
+            mode:c.research_mode,scope:c.research_scope,project:c.project_binding.clone().filter(|_|c.research_mode!=ResearchMode::None),workspace:c.workspace_grant&&c.research_mode!=ResearchMode::None,public_search:c.public_search.filter(|_|c.research_mode!=ResearchMode::None),public_context:if c.public_search.is_some()&&c.research_mode!=ResearchMode::None{self.project_ui.current_binding()}else{None},mcp_selections:if c.research_mode==ResearchMode::None{vec![]}else{c.mcp_selections.clone()},mcp_context:if !c.mcp_selections.is_empty()&&c.research_mode!=ResearchMode::None{self.project_ui.current_binding()}else{None},browser_share:c.browser_share.clone().filter(|_|c.research_mode!=ResearchMode::None),browser_context:if c.browser_share.is_some()&&c.research_mode!=ResearchMode::None{self.project_ui.current_binding()}else{None},context:self.research_context.clone(),
             test:self.test_review,history:self.reviewed_history.as_ref().map(|(h,resume)|
                 (h.local_id.clone(),h.remote_id.clone(),h.binding.clone(),*resume))})
     }
@@ -607,7 +624,7 @@ impl AgentWindow{
             let project_snapshot=if binding.project.is_some(){
                 Some(self.project_ui.current_for_grant().context(i18n::text("research.project.required"))?.1.clone())
             }else{None};
-            Some(project_review::GrantPreparation{binding:binding.clone(),project_snapshot,library_root:self.library_root.clone(),host:self.research_control.clone()})
+            Some(project_review::GrantPreparation{binding:binding.clone(),project_snapshot,library_root:self.library_root.clone(),host:self.research_control.clone(),mcp_manager:Some(self.outbound_mcp_manager.clone())})
         }else{None};
         let (tx,rx)=mpsc::sync_channel(1);
         std::thread::Builder::new().name("agent-launch-review".into()).spawn(move||{
@@ -663,7 +680,7 @@ impl AgentWindow{
         #[cfg(not(target_os="linux"))]
         let managed_path:Option<PathBuf>={ anyhow::ensure!(managed_root.is_none(),"managed workspace unsupported"); None };
         let mode=c.research_mode;
-        anyhow::ensure!(grant.as_ref().is_some_and(|g|g.mode==mode&&g.binding==binding.project&&g.has_workspace()==binding.workspace&&g.public_provider()==binding.public_search&&g.public_context==binding.public_context)==(mode!=ResearchMode::None),i18n::text("agent.review-expired"));
+        anyhow::ensure!(grant.as_ref().is_some_and(|g|g.mode==mode&&g.binding==binding.project&&g.has_workspace()==binding.workspace&&g.public_provider()==binding.public_search&&g.public_context==binding.public_context&&g.mcp_selections==binding.mcp_selections&&g.mcp_context==binding.mcp_context&&g.browser_share==binding.browser_share&&g.browser_context==binding.browser_context)==(mode!=ResearchMode::None),i18n::text("agent.review-expired"));
         let mut data=serde_json::json!({"managed_workspace":managed_path,"operation":if self.test_review{"test"}else if self.reviewed_history.as_ref().is_some_and(|(_,resume)|*resume){"resume"}else if self.reviewed_history.is_some(){"load"}else{"new"},
             "saved_remote_id":self.reviewed_history.as_ref().map(|(h,_)|&h.remote_id),"managed_history_proof":self.reviewed_history.as_ref().and_then(|(h,_)|h.binding.managed.as_ref()),"name":p.name,"revision":p.revision,
             "program":reviewed.program(),"sha256":reviewed.sha256(),"args":p.args,
@@ -681,6 +698,8 @@ impl AgentWindow{
             if let Some(project)=grant.owner_project()? {data["project_scope"]=project;}
             if let Some(workspace)=grant.owner_workspace()? {data["workspace_scope"]=workspace;}
             if let Some(public)=grant.owner_public(){data["public_search_scope"]=public;}
+            if let Some(mcp)=grant.owner_mcp(){data["outbound_mcp_scope"]=mcp;}
+            if let Some(browser)=grant.owner_browser()?{data["browser_scope"]=browser;}
             data["research_tools"]=serde_json::json!({"prompt":reviewed_prompt.as_ref()});
         }
         // JSON escapes line breaks and control characters; explicit Unicode
@@ -736,7 +755,7 @@ impl AgentWindow{
         let lease_setup=if let Some(grant)=self.grant_review.take(){
             let mode=grant.mode;
             let prompt=grant.prompt.clone();
-            anyhow::ensure!(c.research_mode==mode&&grant.binding==c.project_binding&&grant.has_workspace()==c.workspace_grant&&grant.public_provider()==c.public_search,"research mode, project or workspace changed");
+            anyhow::ensure!(c.research_mode==mode&&grant.binding==c.project_binding&&grant.has_workspace()==c.workspace_grant&&grant.public_provider()==c.public_search&&grant.mcp_selections==c.mcp_selections&&grant.browser_share==c.browser_share,"research mode, project or workspace changed");
             if let Some(binding)=&grant.binding {
                 anyhow::ensure!(current_project.as_ref()==Some(binding),i18n::text("research.project.stale"));
             }
@@ -744,10 +763,14 @@ impl AgentWindow{
                 anyhow::ensure!(grant.public_context==current_project,i18n::text("research.project.stale"));
                 c.public_context=current_project.clone();
             }
+            if grant.has_mcp(){anyhow::ensure!(grant.mcp_context==current_project,i18n::text("research.project.stale"));c.mcp_context=current_project.clone();}
+            if grant.has_browser(){anyhow::ensure!(grant.browser_context==current_project,i18n::text("research.project.stale"));c.browser_context=current_project.clone();}
             let label=format!("Research {}",id);
             let workspace=grant.has_workspace().then(||self.workspace_reviews.reviewer_for_session(&label));
             let public=grant.public_provider().map(|_|self.workspace_reviews.public_reviewer_for_session(&label));
-            let lease=Arc::new(match grant.approve_with_reviewers(self.research_control.as_ref(),workspace,public){
+            let mcp=grant.has_mcp().then(||self.workspace_reviews.mcp_reviewer_for_session(&label));
+            let browser=grant.has_browser().then(||{let callback=self.workspace_reviews.external_reviewer_for_session(&label,"research.browser.action"); browser_review::reviewer(callback)});
+            let lease=Arc::new(match grant.approve_with_capability_reviewers(self.research_control.as_ref(),workspace,public,mcp,browser){
                 Ok(lease)=>lease,Err(error)=>{self.workspace_reviews.deny_session(&label);return Err(error);}
             });
             anyhow::ensure!(compose_research_prompt(mode,lease.tool_definitions(),profile_prompt.as_deref())?==prompt,"reviewed research prompt changed");
@@ -897,7 +920,7 @@ impl AgentWindow{
         let c=self.conversations.get_mut(&id).context("conversation missing")?;
         let turn=c.turn.context("no active turn")?;
         let result=self.manager.cancel(&id,turn);
-        if c.workspace_grant||c.public_search.is_some(){
+        if revoke_on_turn_cancel(c.research_mode,c.workspace_grant||c.public_search.is_some()||!c.mcp_selections.is_empty()||c.browser_share.is_some()){
             self.workspace_reviews.deny_session(&format!("Research {}",id));
             c.revoke_research();
         }
@@ -1154,8 +1177,8 @@ impl AgentWindow{
         let scope_id=c.id.clone();
         let scope_weak=cx.weak_entity();
         let project_enabled=c.project_binding.is_some();
-        let scope_choices=[ResearchScopeChoice::Library,ResearchScopeChoice::Selected,ResearchScopeChoice::Collection,ResearchScopeChoice::ProjectOnly,ResearchScopeChoice::PublicOnly]
-            .into_iter().filter(|scope|scope.available(&self.research_context)&&(*scope!=ResearchScopeChoice::ProjectOnly||project_enabled)&&(*scope!=ResearchScopeChoice::PublicOnly||(!project_enabled&&c.public_search.is_some()))).collect::<Vec<_>>();
+        let scope_choices=[ResearchScopeChoice::Library,ResearchScopeChoice::Selected,ResearchScopeChoice::Collection,ResearchScopeChoice::ProjectOnly,ResearchScopeChoice::PublicOnly,ResearchScopeChoice::ExternalOnly]
+            .into_iter().filter(|scope|scope.available(&self.research_context)&&(*scope!=ResearchScopeChoice::ProjectOnly||project_enabled)&&(*scope!=ResearchScopeChoice::PublicOnly||(!project_enabled&&c.public_search.is_some()&&c.mcp_selections.is_empty()&&c.browser_share.is_none()))&&(*scope!=ResearchScopeChoice::ExternalOnly||(!project_enabled&&(!c.mcp_selections.is_empty()||c.browser_share.is_some())))).collect::<Vec<_>>();
         let current_project=self.project_ui.current_binding();
         let project_stale=c.project_binding.as_ref().is_some_and(|b|current_project.as_ref()!=Some(b));
         let project_available=current_project.is_some();
@@ -1239,7 +1262,7 @@ impl AgentWindow{
                                     if this.active==id{if let Some(c)=this.conversations.get_mut(&id){
                                         if !c.connected&&!c.busy&&c.messages.is_empty()&&c.local_history.is_none(){
                                             c.public_search=provider;
-                                            if provider.is_some()&&c.project_binding.is_none(){c.research_scope=ResearchScopeChoice::PublicOnly;}
+                                            if provider.is_some()&&c.project_binding.is_none()&&c.mcp_selections.is_empty()&&c.browser_share.is_none(){c.research_scope=ResearchScopeChoice::PublicOnly;}
                                             if provider.is_none()&&c.research_scope==ResearchScopeChoice::PublicOnly{c.research_scope=ResearchScopeChoice::Selected;}
                                         }
                                     }}this.clear_review();cx.notify();
@@ -1248,6 +1271,8 @@ impl AgentWindow{
                         }menu
                     })
              }))
+             .children((draft&&c.research_mode!=ResearchMode::None).then(||self.render_mcp_selection(c,cx)))
+             .children((draft&&c.research_mode!=ResearchMode::None).then(||self.render_browser_selection(c,cx)))
              .children((c.research_mode!=ResearchMode::None&&project_enabled).then(||div().text_xs().min_w_0().max_w(px(100.)).truncate().text_color(rgb(if project_stale{0xB42318}else{ds::MUTED})).child(project_title.unwrap_or_default())))
              .children((draft&&c.research_mode!=ResearchMode::None).then(||Button::new("agent-research-scope").small().ghost()
                 .label(i18n::compact(displayed_scope)).dropdown_menu(move|menu,_,_|{
@@ -1259,7 +1284,7 @@ impl AgentWindow{
                             let _=weak.update(cx,|this,cx|{
                                 if this.active==id&&scope.available(&this.research_context){
                                     if let Some(c)=this.conversations.get_mut(&id){
-                                        if !c.connected&&!c.busy&&c.messages.is_empty()&&c.local_history.is_none()&&(scope!=ResearchScopeChoice::ProjectOnly||c.project_binding.is_some())&&(scope!=ResearchScopeChoice::PublicOnly||(c.project_binding.is_none()&&c.public_search.is_some())){c.research_scope=scope;}
+                                        if !c.connected&&!c.busy&&c.messages.is_empty()&&c.local_history.is_none()&&(scope!=ResearchScopeChoice::ProjectOnly||c.project_binding.is_some())&&(scope!=ResearchScopeChoice::PublicOnly||(c.project_binding.is_none()&&c.public_search.is_some()&&c.mcp_selections.is_empty()&&c.browser_share.is_none()))&&(scope!=ResearchScopeChoice::ExternalOnly||(c.project_binding.is_none()&&(!c.mcp_selections.is_empty()||c.browser_share.is_some()))){c.research_scope=scope;}
                                     }
                                 }
                                 this.clear_review();cx.notify();
@@ -1463,6 +1488,10 @@ mod study_project_ui;
 mod study_scheduler_ui;
 #[path="agent_project_review.rs"]
 mod project_review;
+#[path="agent_mcp_grant_ui.rs"]
+mod mcp_grant_ui;
+#[path="agent_browser_review.rs"]
+mod browser_review;
 #[path="agent_workspace_review_ui.rs"]
 mod workspace_review_ui;
 #[path="agent_owned_window.rs"]
@@ -1542,7 +1571,7 @@ mod interaction_tests {
         let dir=tempfile::tempdir().unwrap();
         let p=AgentProfile::new("test".to_owned(),dir.path().join("agent.exe")).unwrap();
         let baseline=LaunchReviewBinding{local_id:"1".into(),profile:p.clone(),
-            mode:ResearchMode::NativeRead,scope:ResearchScopeChoice::Selected,project:None,workspace:false,public_search:None,public_context:None,
+            mode:ResearchMode::NativeRead,scope:ResearchScopeChoice::Selected,project:None,workspace:false,public_search:None,public_context:None,mcp_selections:vec![],mcp_context:None,browser_share:None,browser_context:None,
             context:ResearchContext{selected_ids:std::collections::BTreeSet::from(["a".into()]),collection_keys:Default::default()},
             test:false,history:None};
         let mut changed=baseline.clone();changed.local_id="2".into();assert_ne!(baseline,changed);
@@ -1572,6 +1601,13 @@ mod interaction_tests {
             serde_json::json!({"name":"never-allow-unknown","inputSchema":{"type":"object"}})];
         let prompt=ResearchMode::XmlRead.prompt(&defs).unwrap();
         assert!(prompt.contains("search_library"));assert!(!prompt.contains("never-allow-unknown"));
+    }
+    #[test]
+    fn pure_literature_write_turn_cancel_revokes_pending_review(){
+        assert!(revoke_on_turn_cancel(ResearchMode::NativeWrite,false));
+        assert!(revoke_on_turn_cancel(ResearchMode::XmlWrite,false));
+        assert!(!revoke_on_turn_cancel(ResearchMode::NativeRead,false));
+        assert!(revoke_on_turn_cancel(ResearchMode::NativeRead,true));
     }
     #[test]
     fn profile_ceiling_intersects_current_native_or_xml_mode_and_scope_without_fallback(){

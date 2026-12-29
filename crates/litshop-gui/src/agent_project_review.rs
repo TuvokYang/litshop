@@ -29,10 +29,16 @@ pub(super) struct SessionReview{
     pub(super) mode:ResearchMode,
     pub(super) binding:Option<ProjectBinding>,
     pub(super) public_context:Option<ProjectBinding>,
+    pub(super) mcp_selections:Vec<litshop_research::outbound_mcp::McpSelection>,
+    pub(super) mcp_context:Option<ProjectBinding>,
+    pub(super) browser_share:Option<litshop_capture::browser_session::BrowserSelection>,
+    pub(super) browser_context:Option<ProjectBinding>,
     literature:Option<ResearchGrantReview>,
     project:Option<StudyToolReview>,
     workspace:Option<StudyWorkspaceToolReview>,
     public:Option<litshop_research::public_search::PublicSearchReview>,
+    mcp:Option<litshop_research::outbound_mcp::OutboundMcpReview>,
+    browser:Option<litshop_research::browser_tools::BrowserToolReview>,
     pub(super) prompt:String,
     project_disclosure:Option<Value>,
     workspace_disclosure:Option<Value>,
@@ -43,6 +49,8 @@ impl SessionReview{
         if let Some(project)=&self.project {defs.extend_from_slice(project.tool_definitions());}
         if let Some(workspace)=&self.workspace {defs.extend_from_slice(workspace.tool_definitions());}
         if self.public.is_some(){defs.push(litshop_research::public_search::definition());}
+        if let Some(g)=&self.mcp{defs.extend_from_slice(g.tool_definitions());}
+        if let Some(g)=&self.browser{defs.extend_from_slice(g.tool_definitions());}
         defs
     }
     pub(super) fn owner_scope(&self,mode:ResearchMode)->Result<Value>{
@@ -71,6 +79,10 @@ impl SessionReview{
     }
     pub(super) fn public_provider(&self)->Option<litshop_capture::literature_search::SearchProvider>{self.public.as_ref().map(|p|p.provider())}
     pub(super) fn owner_public(&self)->Option<Value>{self.public.as_ref().map(|p|json!({"provider":p.provider().label(),"endpoint":p.endpoint(),"network_route":p.route_summary(),"max_calls":p.max_calls(),"per_query_confirmation":true,"lease_minutes":30,"query_limit":512,"result_limit":10}))}
+    pub(super) fn has_mcp(&self)->bool{self.mcp.is_some()}
+    pub(super) fn owner_mcp(&self)->Option<Value>{self.mcp.as_ref().map(|g|g.owner_scope().clone())}
+    pub(super) fn has_browser(&self)->bool{self.browser.is_some()}
+    pub(super) fn owner_browser(&self)->Result<Option<Value>>{self.browser.as_ref().map(browser_review::owner_scope).transpose()}
     pub(super) fn has_workspace(&self)->bool{self.workspace.is_some()}
     pub(super) fn approve(self,host:Option<&ResearchHost>)->Result<ResearchSessionLease>{
         anyhow::ensure!(self.workspace.is_none(),i18n::text("workspace.review.required"));
@@ -80,6 +92,12 @@ impl SessionReview{
         self.approve_with_reviewers(host,Some(reviewer),None)
     }
     pub(super) fn approve_with_reviewers(self,host:Option<&ResearchHost>,reviewer:Option<workspace_review_ui::WorkspaceReviewer>,public_reviewer:Option<workspace_review_ui::PublicReviewer>)->Result<ResearchSessionLease>{
+        self.approve_with_external_reviewers(host,reviewer,public_reviewer,None)
+    }
+    pub(super) fn approve_with_external_reviewers(self,host:Option<&ResearchHost>,reviewer:Option<workspace_review_ui::WorkspaceReviewer>,public_reviewer:Option<workspace_review_ui::PublicReviewer>,mcp_reviewer:Option<workspace_review_ui::McpReviewer>)->Result<ResearchSessionLease>{
+        self.approve_with_capability_reviewers(host,reviewer,public_reviewer,mcp_reviewer,None)
+    }
+    pub(super) fn approve_with_capability_reviewers(self,host:Option<&ResearchHost>,reviewer:Option<workspace_review_ui::WorkspaceReviewer>,public_reviewer:Option<workspace_review_ui::PublicReviewer>,mcp_reviewer:Option<workspace_review_ui::McpReviewer>,browser_reviewer:Option<browser_review::BrowserReviewer>)->Result<ResearchSessionLease>{
         // Consume each exact review before constructing one dispatch
         // authority. A failed later approval leaves no externally usable
         // lease. Workspace root lock is retained by the provider, never
@@ -91,7 +109,9 @@ impl SessionReview{
             g.approve(true,move |review|callback(review))
         }).transpose()?;
         let public=self.public.map(|g|{let callback=public_reviewer.context(i18n::text("research.public.required"))?;g.approve(true,move|r|callback(r))}).transpose()?;
-        ResearchSessionLease::with_public_search(literature,project,workspace,public)
+        let mcp=self.mcp.map(|g|{let callback=mcp_reviewer.context(i18n::text("research.mcp.required"))?;g.approve(true,move|r|callback(r))}).transpose()?;
+        let browser=self.browser.map(|g|{let callback=browser_reviewer.context(i18n::text("research.browser.required"))?;g.approve(true,move|r|callback(r))}).transpose()?;
+        ResearchSessionLease::with_capabilities(literature,project,workspace,public,mcp,browser)
     }
 }
 
@@ -152,6 +172,7 @@ pub(super) struct GrantPreparation {
     pub(super) project_snapshot:Option<StudySnapshot>,
     pub(super) library_root:PathBuf,
     pub(super) host:Option<ResearchHost>,
+    pub(super) mcp_manager:Option<litshop_plugins::mcp_runtime::McpConnectionManager>,
 }
 impl GrantPreparation {
     /// Scheduler attempts may select an exact subset of the saved ceiling.
@@ -170,11 +191,19 @@ impl GrantPreparation {
         let scope=self.binding.scope;
         let context=&self.binding.context;
         let label=format!("Research {}",self.binding.local_id);
-        let mut combined=SessionReview{mode,binding:self.binding.project.clone(),public_context:self.binding.public_context.clone(),literature:None,project:None,workspace:None,public:None,prompt:String::new(),project_disclosure:None,workspace_disclosure:None};
+        let mut combined=SessionReview{mode,binding:self.binding.project.clone(),public_context:self.binding.public_context.clone(),mcp_selections:self.binding.mcp_selections.clone(),mcp_context:self.binding.mcp_context.clone(),browser_share:self.binding.browser_share.clone(),browser_context:self.binding.browser_context.clone(),literature:None,project:None,workspace:None,public:None,mcp:None,browser:None,prompt:String::new(),project_disclosure:None,workspace_disclosure:None};
         if let Some(provider)=self.binding.public_search{
             anyhow::ensure!(profile.allows_research(mode.write(),mode.xml(),false)&&profile.tool_ceiling().contains(litshop_research::public_search::TOOL_NAME),i18n::text("agent.settings.policy-denied"));
             combined.public=Some(litshop_research::public_search::PublicSearchReview::prepare(provider,&label)?);
         }
+        if !self.binding.mcp_selections.is_empty(){
+            use litshop_research::outbound_mcp::{CALL_TOOL,READ_RESOURCE,OutboundMcpReview};
+            let ceiling=profile.tool_ceiling();
+            anyhow::ensure!(profile.allows_research(mode.write(),mode.xml(),false)&&self.binding.mcp_selections.iter().all(|s|if s.is_tool(){mode.write()&&ceiling.contains(CALL_TOOL)}else{ceiling.contains(READ_RESOURCE)}),i18n::text("agent.settings.policy-denied"));
+            let manager=self.mcp_manager.context(i18n::text("research.mcp.required"))?;
+            combined.mcp=Some(OutboundMcpReview::prepare(manager,&label,self.binding.mcp_selections.clone())?);
+        }
+        if let Some(selection)=self.binding.browser_share.clone(){combined.browser=Some(browser_review::prepare(selection,profile,mode,&label)?);}
         if let Some(binding)=&self.binding.project{
             // A project intersection is never a whole-library permission,
             // even when the user chooses all currently attached references.
@@ -186,7 +215,7 @@ impl GrantPreparation {
             let review=if names.is_empty(){StudyToolReview::prepare_scope_only(&project,&label)?}
                 else{StudyToolReview::prepare(&project,&label,&names)?};
             anyhow::ensure!(review.snapshot()==snapshot,i18n::text("research.project.stale"));
-            anyhow::ensure!(scope!=ResearchScopeChoice::PublicOnly,i18n::text("research.public.required"));
+            anyhow::ensure!(scope!=ResearchScopeChoice::PublicOnly&&scope!=ResearchScopeChoice::ExternalOnly,i18n::text("research.public.required"));
             if scope!=ResearchScopeChoice::ProjectOnly{
                 let literature_names=allowed_literature_tools(profile,mode,false)?;
                 if !literature_names.is_empty(){
@@ -217,6 +246,7 @@ impl GrantPreparation {
             anyhow::ensure!(!self.binding.workspace,i18n::text("research.project.required"));
             anyhow::ensure!(scope!=ResearchScopeChoice::ProjectOnly,i18n::text("research.project.required"));
             if scope==ResearchScopeChoice::PublicOnly{anyhow::ensure!(combined.public.is_some(),i18n::text("research.public.required"));}
+            else if scope==ResearchScopeChoice::ExternalOnly{anyhow::ensure!(combined.mcp.is_some()||combined.browser.is_some(),i18n::text("research.browser.required"));}
             else{
                 let names=effective_tool_names(profile,mode,scope==ResearchScopeChoice::Library)?;
                 let host=self.host.as_ref().context(i18n::text("research.service-required"))?;
@@ -250,7 +280,7 @@ impl AgentWindow {
             }
             (Some(_),_)=>{
                 c.project_binding=None;
-                c.research_scope=ResearchScopeChoice::ProjectOnly;
+                c.research_scope=if !c.mcp_selections.is_empty()||c.browser_share.is_some(){ResearchScopeChoice::ExternalOnly}else if c.public_search.is_some(){ResearchScopeChoice::PublicOnly}else{ResearchScopeChoice::ProjectOnly};
                 // Do not silently broaden a project-only scope to whole
                 // library. An owner must explicitly select a literature scope.
             }
@@ -281,12 +311,12 @@ impl AgentWindow {
         // A stale draft keeps the old identity visible and cannot approve
         // another project on its behalf. Invalidate a pending preparation
         // only when it actually carries that draft, not unrelated reviews.
-        let pending=self.launch_review_job.as_ref().is_some_and(|j|!j.invalidated()&&(j.binding.project.as_ref().is_some_and(|p|current.as_ref()!=Some(p))||(j.binding.public_search.is_some()&&j.binding.public_context!=current)))
-            || self.grant_review.as_ref().is_some_and(|g|g.binding.as_ref().is_some_and(|p|current.as_ref()!=Some(p))||(g.public_provider().is_some()&&g.public_context!=current));
+        let pending=self.launch_review_job.as_ref().is_some_and(|j|!j.invalidated()&&(j.binding.project.as_ref().is_some_and(|p|current.as_ref()!=Some(p))||(j.binding.public_search.is_some()&&j.binding.public_context!=current)||(!j.binding.mcp_selections.is_empty()&&j.binding.mcp_context!=current)||(j.binding.browser_share.as_ref().is_some_and(|s|!s.current()||j.binding.browser_context!=current))))
+            || self.grant_review.as_ref().is_some_and(|g|g.binding.as_ref().is_some_and(|p|current.as_ref()!=Some(p))||(g.public_provider().is_some()&&g.public_context!=current)||(g.has_mcp()&&g.mcp_context!=current)||(g.browser_share.as_ref().is_some_and(|s|!s.current()||g.browser_context!=current)));
         if pending{self.clear_review();self.error=Some(i18n::text("research.project.stale").into());}
         let mut changed=pending;
         for c in self.conversations.values_mut(){
-            if c.research_lease.as_ref().is_some_and(|l| (l.has_project()&&c.project_binding.as_ref().is_some_and(|p|current.as_ref()!=Some(p)))||(l.has_public_search()&&c.public_context!=current)){
+            if c.research_lease.as_ref().is_some_and(|l| (l.has_project()&&c.project_binding.as_ref().is_some_and(|p|current.as_ref()!=Some(p)))||(l.has_public_search()&&c.public_context!=current)||(l.has_outbound_mcp()&&c.mcp_context!=current)||(l.has_browser()&&(c.browser_context!=current||c.browser_share.as_ref().is_none_or(|s|!s.current())))){
                 self.workspace_reviews.deny_session(&format!("Research {}",c.id));
                 c.revoke_research();changed=true;
             }
@@ -306,9 +336,9 @@ mod tests{
         let mut profile=AgentProfile::new("Fixture".into(),dir.path().join("agent"))?;
         profile.research_access=ResearchAccess::Read;
         let mut binding=LaunchReviewBinding{local_id:"public".into(),profile,mode:ResearchMode::NativeRead,
-            scope:ResearchScopeChoice::PublicOnly,project:None,workspace:false,public_search:Some(SearchProvider::Crossref),public_context:None,
+            scope:ResearchScopeChoice::PublicOnly,project:None,workspace:false,public_search:Some(SearchProvider::Crossref),public_context:None,mcp_selections:vec![],mcp_context:None,browser_share:None,browser_context:None,
             context:ResearchContext::default(),test:false,history:None};
-        let prepare=|binding:LaunchReviewBinding|GrantPreparation{binding,project_snapshot:None,library_root:dir.path().into(),host:None}.prepare();
+        let prepare=|binding:LaunchReviewBinding|GrantPreparation{binding,project_snapshot:None,library_root:dir.path().into(),host:None,mcp_manager:None}.prepare();
         assert!(prepare(binding.clone()).is_err());
         binding.profile.research_tools=Some(BTreeSet::from([litshop_research::public_search::TOOL_NAME.to_owned()]));
         let review=prepare(binding.clone())?;
@@ -373,8 +403,8 @@ mod tests{
         // No library-host access for metadata-only; no whole-library permission.
         assert!(!profile.allow_library_scope);
         let binding=LaunchReviewBinding{local_id:"1".into(),profile:profile.clone(),mode:ResearchMode::XmlRead,scope:ResearchScopeChoice::ProjectOnly,
-            project:Some(ProjectBinding::from_snapshot(project.root(),&current)),workspace:false,public_search:None,public_context:None,context:ResearchContext::default(),test:false,history:None};
-        let meta=GrantPreparation{binding:binding.clone(),project_snapshot:Some(current.clone()),library_root:library_path.clone(),host:None}.prepare()?;
+            project:Some(ProjectBinding::from_snapshot(project.root(),&current)),workspace:false,public_search:None,public_context:None,mcp_selections:vec![],mcp_context:None,browser_share:None,browser_context:None,context:ResearchContext::default(),test:false,history:None};
+        let meta=GrantPreparation{binding:binding.clone(),project_snapshot:Some(current.clone()),library_root:library_path.clone(),host:None,mcp_manager:None}.prepare()?;
         let owner=meta.owner_project()?.unwrap();
         assert_eq!(owner["generation"],current.generation);
         assert!(owner.to_string().contains("10.1234/missing"));
@@ -391,7 +421,7 @@ mod tests{
         native.mode=ResearchMode::NativeRead;
         native.scope=ResearchScopeChoice::Selected;
         native.context.selected_ids=BTreeSet::from([live.clone(),gone.clone(),unrelated.clone()]);
-        let review=GrantPreparation{binding:native,project_snapshot:Some(current.clone()),library_root:library_path.clone(),host:Some(host.clone())}.prepare()?;
+        let review=GrantPreparation{binding:native,project_snapshot:Some(current.clone()),library_root:library_path.clone(),host:Some(host.clone()),mcp_manager:None}.prepare()?;
         assert_eq!(review.owner_scope(ResearchMode::NativeRead)?["library_scope"]["approved_ids"],json!([live.clone()]));
         let combined=review.approve(Some(&host))?;
         assert!(combined.call_tool("get_item",&json!({"id":unrelated})).is_err());
@@ -401,7 +431,7 @@ mod tests{
         project.update_metadata(current.generation,"Changed title","No longer reviewed")?;
         assert!(!combined.authorized());
         assert!(lease.call_tool("get_study_project",&json!({})).is_err());
-        assert!(GrantPreparation{binding,project_snapshot:Some(current),library_root:library_path,host:None}.prepare().is_err());
+        assert!(GrantPreparation{binding,project_snapshot:Some(current),library_root:library_path,host:None,mcp_manager:None}.prepare().is_err());
         Ok(())
     }
     #[test]

@@ -48,7 +48,7 @@ pub(crate) fn read(s:&ServerState,cap:&Capability,uri:&str,witness:&mut ScopeRel
     // or expensive file data.
     anyhow::ensure!(cap.library||cap.approved_ids.contains(id),"unapproved resource");
     let counter=&s.active_attachment_reads;
-    counter.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|(n<2).then_some(n+1)).map_err(|_|anyhow::anyhow!("attachment resource busy"))?;
+    let mut active=counter.load(Ordering::Acquire); loop {anyhow::ensure!(active<2,"attachment resource busy"); match counter.compare_exchange_weak(active,active+1,Ordering::AcqRel,Ordering::Acquire){Ok(_)=>break,Err(current)=>active=current}}
     let _slot=ReadSlot(counter);
     let live=cap.live_collection_keys(&s.root);
     let approved=(!cap.library).then_some(&cap.approved_ids);

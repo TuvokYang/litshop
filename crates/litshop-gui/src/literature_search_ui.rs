@@ -10,7 +10,7 @@ use crate::{
 };
 use gpui_component::{
     Disableable, Sizable,
-    button::{Button, ButtonVariants},
+    button::Button,
     menu::{DropdownMenu, PopupMenuItem},
 };
 use litshop_capture::{
@@ -296,6 +296,11 @@ impl LiteratureSearchDialog {
     }
     fn busy(&self) -> bool {
         self.pending.is_some()
+    }
+    fn cancelling(&self) -> bool {
+        self.pending
+            .as_ref()
+            .is_some_and(|job| job.cancel.load(Ordering::Acquire))
     }
     fn result_controls(&self) -> bool {
         matches!(self.phase, Phase::Idle | Phase::Results) && !self.busy()
@@ -616,7 +621,7 @@ impl LiteratureSearchDialog {
     fn cancel_or_close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(job) = &self.pending {
             job.cancel.store(true, Ordering::Release);
-            self.notice = Some(i18n::text("acquisition.cancelling").into());
+            self.notice = None;
             cx.notify();
         } else {
             self.clear_review();
@@ -729,33 +734,56 @@ fn action_control(
 ) -> Stateful<Div> {
     ds::action(id, icon, i18n::action(key), true).when(!enabled, |d| d.opacity(0.4))
 }
+/// Match the application's embedded SVG system. The entire control remains a
+/// library dropdown trigger, with compact left-aligned text and a clear caret.
+fn chooser_button(id: &'static str, title: String, enabled: bool) -> Button {
+    Button::new(id)
+        .small()
+        .compact()
+        .outline()
+        .w_full()
+        .tooltip(title.clone())
+        .disabled(!enabled)
+        .child(
+            div()
+                .w_full()
+                .min_w_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap_2()
+                .child(div().flex_1().min_w_0().truncate().child(title))
+                .child(ds::icon("chevron-down", ds::MUTED, 13.)),
+        )
+}
+
 impl LiteratureSearchDialog {
     fn render_provider(&self, cx: &mut Context<Self>) -> Div {
         let weak = cx.weak_entity();
         let editable = self.result_controls();
-        let provider = Button::new("acquisition-provider")
-            .small()
-            .ghost()
-            .label(i18n::text(self.source.key()))
-            .disabled(!editable)
-            .dropdown_menu(move |mut menu, _, _| {
-                for source in SOURCES {
-                    let weak = weak.clone();
-                    menu = menu.item(PopupMenuItem::new(i18n::text(source.key())).on_click(
-                        move |_, _, cx| {
-                            let _ = weak.update(cx, |this, cx| {
-                                if this.result_controls() && this.source != source {
-                                    this.source = source;
-                                    this.capture_port = None;
-                                    this.reset_query();
-                                }
-                                cx.notify();
-                            });
-                        },
-                    ));
-                }
-                menu
-            });
+        let provider = chooser_button(
+            "acquisition-provider",
+            i18n::text(self.source.key()).to_owned(),
+            editable,
+        )
+        .dropdown_menu(move |mut menu, _, _| {
+            for source in SOURCES {
+                let weak = weak.clone();
+                menu = menu.item(PopupMenuItem::new(i18n::text(source.key())).on_click(
+                    move |_, _, cx| {
+                        let _ = weak.update(cx, |this, cx| {
+                            if this.result_controls() && this.source != source {
+                                this.source = source;
+                                this.capture_port = None;
+                                this.reset_query();
+                            }
+                            cx.notify();
+                        });
+                    },
+                ));
+            }
+            menu
+        });
         let public = matches!(self.source, Source::Public(_));
         let can_search = public && editable && !self.query.read(cx).value().trim().is_empty();
         let search = action_control(
@@ -775,14 +803,14 @@ impl LiteratureSearchDialog {
             .items_center()
             .gap_2()
             .flex_shrink_0()
-            .child(div().w(px(152.)).flex_shrink_0().child(provider))
+            .child(div().w(px(172.)).flex_shrink_0().child(provider))
             .child(
                 div()
                     .min_w_0()
                     .flex_1()
                     .child(Input::new(&self.query).disabled(!editable)),
             )
-            .child(div().w(px(90.)).flex_shrink_0().child(search))
+            .children(public.then(|| div().w(px(90.)).flex_shrink_0().child(search)))
     }
     fn render_target(&self, cx: &mut Context<Self>) -> Div {
         let editable = self.result_controls();
@@ -804,11 +832,7 @@ impl LiteratureSearchDialog {
             .map(|c| approval_visible(&c.path))
             .unwrap_or_else(|| i18n::text("acquisition.collection.required").into());
         let weak = cx.weak_entity();
-        let choose = Button::new("acquisition-collection")
-            .small()
-            .ghost()
-            .label(target)
-            .disabled(!editable)
+        let choose = chooser_button("acquisition-collection", target.to_string(), editable)
             .dropdown_menu(move |mut menu, _, _| {
                 for target in &candidates {
                     let target = target.clone();
@@ -835,7 +859,7 @@ impl LiteratureSearchDialog {
             .gap_2()
             .min_w_0()
             .child(ds::icon("folder", ds::MUTED, 16.))
-            .child(div().min_w_0().flex_1().child(choose))
+            .child(div().w(px(312.)).min_w_0().flex_shrink_0().child(choose))
             .child(
                 div()
                     .w(px(145.))
@@ -1081,9 +1105,9 @@ impl LiteratureSearchDialog {
             .flex_col()
             .items_center()
             .justify_center()
-            .gap_3()
-            .p_3()
-            .child(ds::icon("link", ds::ACCENT, 30.))
+            .gap_2()
+            .p_2()
+            .child(ds::icon("link", ds::ACCENT, 26.))
             .child(heading(i18n::text(self.source.key())))
             .children(handoff.as_ref().map(|h| muted(h.url().to_owned())))
             .child(muted(i18n::text("acquisition.manual")))
@@ -1287,18 +1311,22 @@ impl LiteratureSearchDialog {
             )
     }
     fn render_busy(&self) -> Div {
-        let key = match self.phase {
-            Phase::Searching => "acquisition.searching",
-            Phase::Preparing => "acquisition.preparing",
-            Phase::Staging => {
-                if self.mode == AcquisitionMode::PublicPdf {
-                    "acquisition.downloading"
-                } else {
-                    "acquisition.preparing"
+        let key = if self.cancelling() {
+            "acquisition.cancelling"
+        } else {
+            match self.phase {
+                Phase::Searching => "acquisition.searching",
+                Phase::Preparing => "acquisition.preparing",
+                Phase::Staging => {
+                    if self.mode == AcquisitionMode::PublicPdf {
+                        "acquisition.downloading"
+                    } else {
+                        "acquisition.preparing"
+                    }
                 }
+                Phase::Publishing => "acquisition.publishing",
+                _ => "acquisition.busy",
             }
-            Phase::Publishing => "acquisition.publishing",
-            _ => "acquisition.cancelling",
         };
         div()
             .flex_1()
@@ -1355,9 +1383,13 @@ impl LiteratureSearchDialog {
                         } else {
                             "acquisition.cancel"
                         },
-                        true,
+                        !self.cancelling(),
                     )
-                    .on_click(cx.listener(|this, _, window, cx| this.cancel_or_close(window, cx))),
+                    .when(!self.cancelling(), |d| {
+                        d.on_click(
+                            cx.listener(|this, _, window, cx| this.cancel_or_close(window, cx)),
+                        )
+                    }),
                 ),
             )
             .child(div().w(px(90.)).child(

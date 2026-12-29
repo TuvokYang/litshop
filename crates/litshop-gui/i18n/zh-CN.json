@@ -1,4 +1,204 @@
 {
+  "outmcp.connections": {
+    "compact": "连接",
+    "full": "MCP 连接"
+  },
+  "outmcp.tools": {
+    "compact": "工具",
+    "full": "工具"
+  },
+  "outmcp.resources": {
+    "compact": "资源",
+    "full": "资源"
+  },
+  "outmcp.ready": {
+    "compact": "就绪",
+    "full": "已连接"
+  },
+  "outmcp.busy": {
+    "compact": "忙碌",
+    "full": "处理中…"
+  },
+  "outmcp.revoked": {
+    "compact": "撤销",
+    "full": "连接权限已撤销"
+  },
+  "outmcp.connect": {
+    "compact": "连接",
+    "full": "确认连接"
+  },
+  "outmcp.catalog": {
+    "compact": "目录",
+    "full": "审阅目录请求"
+  },
+  "outmcp.call": {
+    "compact": "运行",
+    "full": "确认远端调用"
+  },
+  "outmcp.disconnect": {
+    "compact": "断开",
+    "full": "确认断开"
+  },
+  "outmcp.apply.route": {
+    "compact": "应用",
+    "full": "应用指定连接代理"
+  },
+  "outmcp.review.bound": {
+    "compact": "超限",
+    "full": "完整审阅超过展示限制"
+  },
+  "outmcp.id": {
+    "compact": "标识",
+    "full": "服务标识"
+  },
+  "outmcp.endpoint": {
+    "compact": "地址",
+    "full": "连接地址"
+  },
+  "outmcp.protocol": {
+    "compact": "协议",
+    "full": "协议"
+  },
+  "outmcp.route": {
+    "compact": "代理",
+    "full": "代理路由"
+  },
+  "outmcp.route.current": {
+    "compact": "当前",
+    "full": "使用现有代理"
+  },
+  "outmcp.route.apply.first": {
+    "compact": "应用",
+    "full": "先审阅并应用代理，再连接"
+  },
+  "outmcp.route.disconnect.first": {
+    "compact": "断开",
+    "full": "先断开此服务的现有连接"
+  },
+  "outmcp.route.saved": {
+    "compact": "保存",
+    "full": "服务代理已保存"
+  },
+  "outmcp.proxy.endpoint": {
+    "compact": "代理",
+    "full": "代理地址"
+  },
+  "outmcp.proxy.bypass": {
+    "compact": "排除",
+    "full": "代理排除项"
+  },
+  "outmcp.authentication": {
+    "compact": "认证",
+    "full": "认证"
+  },
+  "outmcp.auth.none": {
+    "compact": "无证",
+    "full": "无需令牌（暂不提供令牌输入）"
+  },
+  "outmcp.stale": {
+    "compact": "过期",
+    "full": "连接或审阅已变更，请重新审阅"
+  },
+  "outmcp.cancelled": {
+    "compact": "取消",
+    "full": "本地已取消；已发送的远端调用可能已执行"
+  },
+  "outmcp.cancelling": {
+    "compact": "取消",
+    "full": "正在取消本地操作…"
+  },
+  "outmcp.select": {
+    "compact": "选择",
+    "full": "选择连接"
+  },
+  "outmcp.catalog.required": {
+    "compact": "目录",
+    "full": "审阅目录请求后加载条目"
+  },
+  "outmcp.select.tool": {
+    "compact": "选择",
+    "full": "选择工具或资源"
+  },
+  "outmcp.args": {
+    "compact": "参数",
+    "full": "参数（JSON）"
+  },
+  "outmcp.id.invalid": {
+    "compact": "标识",
+    "full": "标识仅使用字母、数字、连字符、点或下划线"
+  },
+  "outmcp.review.remaining": {
+    "compact": "审阅",
+    "full": "审阅全部内容后确认"
+  },
+  "outmcp.worker.failed": {
+    "compact": "失败",
+    "full": "后台操作失败"
+  },
+  "outmcp.connected": {
+    "compact": "连接",
+    "full": "已连接"
+  },
+  "outmcp.entries": {
+    "compact": "条目",
+    "full": "条目"
+  },
+  "outmcp.rejected": {
+    "compact": "拒绝",
+    "full": "已拒绝的工具描述"
+  },
+  "outmcp.disconnected": {
+    "compact": "断开",
+    "full": "已断开"
+  },
+  "outmcp.refresh": {
+    "compact": "刷新",
+    "full": "刷新本地连接"
+  },
+  "outmcp.new": {
+    "compact": "新增",
+    "full": "新增连接"
+  },
+  "outmcp.revoke": {
+    "compact": "撤销",
+    "full": "本地撤销；远端操作可能已执行"
+  },
+  "outmcp.next": {
+    "compact": "下页",
+    "full": "审阅目录下一页"
+  },
+  "outmcp.review": {
+    "compact": "审阅",
+    "full": "审阅当前操作"
+  },
+  "outmcp.result": {
+    "compact": "结果",
+    "full": "远端结果"
+  },
+  "outmcp.result.error": {
+    "compact": "错误",
+    "full": "服务报告错误（不可信结果）"
+  },
+  "outmcp.result.untrusted": {
+    "compact": "结果",
+    "full": "不可信结果，不会执行"
+  },
+  "outmcp.cancel": {
+    "compact": "取消",
+    "full": "取消并撤销进行中的连接"
+  },
+  "outmcp.close": {
+    "compact": "关闭",
+    "full": "关闭"
+  },
+  "outmcp.back": {
+    "compact": "返回",
+    "full": "返回"
+  },
+  "outmcp.confirm": {
+    "compact": "确认",
+    "full": "确认当前操作"
+  },
   "acquisition.open": {
     "compact": "获取",
     "full": "在线检索与获取文献"
@@ -8355,6 +8555,10 @@
     "compact": "路径",
     "full": "环境变量 LIT_LIBRARY 指定了其他文献库。请取消该变量并重启，再设置新的默认目录。"
   },
+  "library.transfer.saved-default": {
+    "compact": "默认",
+    "full": "下次启动的默认存储：{path}"
+  },
   "library.transfer.default-saved": {
     "compact": "已设",
     "full": "已将 {path} 设置为默认文献库。"
@@ -8766,5 +8970,77 @@
   "research.public.disclosure": {
     "full": "查询文本及数量将发往指定服务，对方可能记录请求。不会自动发送本地笔记或附件。",
     "compact": "披露"
+  },
+  "research.browser.revoke": {
+    "compact": "撤销",
+    "full": "撤销浏览器网页共享"
+  },
+  "research.browser.no-page": {
+    "compact": "未选",
+    "full": "请在浏览器扩展中选择并共享网页"
+  },
+  "research.browser.scope": {
+    "compact": "网页",
+    "full": "已共享的浏览器网页"
+  },
+  "research.browser.review": {
+    "compact": "审阅",
+    "full": "确认网页内容披露"
+  },
+  "research.browser.stale": {
+    "compact": "失效",
+    "full": "网页共享已撤销或更新，请重新选择"
+  },
+  "research.browser.action": {
+    "compact": "读取",
+    "full": "确认向 Agent 披露网页内容"
+  },
+  "research.browser.required": {
+    "compact": "未选",
+    "full": "请选择有效的浏览器网页"
+  },
+  "research.browser.tools": {
+    "compact": "网页",
+    "full": "浏览器原生工具"
+  },
+  "research.browser.read": {
+    "compact": "读取",
+    "full": "读取已共享网页"
+  },
+  "research.browser.list": {
+    "compact": "查看",
+    "full": "查看已共享网页信息"
+  },
+  "research.scope.external-only": {
+    "full": "仅外部工具",
+    "compact": "外部"
+  },
+  "research.mcp.scope": {
+    "full": "外部 MCP",
+    "compact": "连接"
+  },
+  "research.mcp.action": {
+    "full": "确认远程调用",
+    "compact": "确认"
+  },
+  "research.mcp.required": {
+    "full": "需要独立 MCP 授权",
+    "compact": "授权"
+  },
+  "research.mcp.clear": {
+    "full": "清除选择",
+    "compact": "清除"
+  },
+  "research.mcp.call": {
+    "full": "调用远程工具",
+    "compact": "调用"
+  },
+  "research.mcp.read": {
+    "full": "读取远程资源",
+    "compact": "读取"
+  },
+  "research.external.method": {
+    "full": "调用方法",
+    "compact": "方法"
   }
 }

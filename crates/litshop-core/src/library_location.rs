@@ -17,16 +17,16 @@ pub struct LibraryLocationConfig {
 }
 
 /// Per-user shared GUI/CLI location file. On Windows resolve the actual
-/// LocalAppData known folder if the environment is absent. Resolution errors
+/// LocalAppData known folder independent of launch environment. Resolution errors
 /// are propagated so a configured library cannot silently fall back to Documents.
 pub fn library_location_config_path() -> Result<Option<PathBuf>> {
     #[cfg(target_os = "windows")]
     {
-        let base = match env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
-            Some(base) => PathBuf::from(base),
-            None => windows::local_app_data()?,
-        };
-        anyhow::ensure!(base.is_absolute(), "LocalAppData configuration path is not absolute");
+        // A process-local environment override (e.g. an IDE, terminal or
+        // helper launcher) must not choose a different persistent pointer.
+        // The Windows user's actual known folder is the canonical authority.
+        let base = windows::local_app_data()?;
+        require_accessible_profile_directory(&base)?;
         Ok(Some(base.join("litshop/profiles.json")))
     }
     #[cfg(not(target_os = "windows"))]
@@ -40,6 +40,66 @@ pub fn library_location_config_path() -> Result<Option<PathBuf>> {
                     .map(|p| PathBuf::from(p).join(".config"))
             })
             .map(|p| p.join("litshop/profiles.json")))
+    }
+}
+
+/// KF_FLAG_DONT_VERIFY may return the last registered location even when
+/// a redirected profile volume is offline. Distinguish an accessible
+/// known-folder base with no litshop config (valid first run) from an
+/// inaccessible profile base (error, never silently select Documents).
+#[cfg(any(windows, test))]
+fn require_accessible_profile_directory(base: &std::path::Path) -> Result<()> {
+    use anyhow::{Context, ensure};
+    ensure!(
+        base.is_absolute(),
+        "LocalAppData configuration path is not absolute"
+    );
+    let metadata = std::fs::metadata(base)
+        .with_context(|| format!("Windows LocalAppData is unavailable: {}", base.display()))?;
+    ensure!(
+        metadata.is_dir(),
+        "Windows LocalAppData is not a directory: {}",
+        base.display()
+    );
+    // Opening the directory verifies access without scanning its content,
+    // creating directories or modifying a newly initialized user profile.
+    let _directory = std::fs::read_dir(base)
+        .with_context(|| format!("Cannot access Windows LocalAppData: {}", base.display()))?;
+    Ok(())
+}
+
+/// Read the shared startup preference. A prior version wrote under
+/// LOCALAPPDATA supplied by the launch environment. Read that old file only
+/// if the canonical known-folder file does not exist; a new explicit save
+/// always writes the canonical file. An invalid canonical file is an error,
+/// not an invitation to pick an old pointer or Documents instead.
+pub fn read_library_location_config() -> Result<LibraryLocationConfig> {
+    let Some(primary) = library_location_config_path()? else {
+        return Ok(LibraryLocationConfig::default());
+    };
+    #[cfg(windows)]
+    let legacy = env::var_os("LOCALAPPDATA")
+        .filter(|v| !v.is_empty())
+        .map(PathBuf::from)
+        .filter(|p| p.is_absolute())
+        .map(|p| p.join("litshop/profiles.json"));
+    #[cfg(not(windows))]
+    let legacy: Option<PathBuf> = None;
+    read_primary_or_legacy(&primary, legacy.as_deref())
+}
+fn read_primary_or_legacy(
+    primary: &std::path::Path,
+    legacy: Option<&std::path::Path>,
+) -> Result<LibraryLocationConfig> {
+    match std::fs::symlink_metadata(primary) {
+        Ok(_) => read_library_location_config_at(primary),
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            match legacy.filter(|path| *path != primary) {
+                Some(path) => read_library_location_config_at(path),
+                None => Ok(LibraryLocationConfig::default()),
+            }
+        }
+        Err(e) => Err(e.into()),
     }
 }
 
@@ -67,7 +127,7 @@ fn ordinary_config(m: &std::fs::Metadata) -> bool {
 /// Read the legacy v1 remembered list or the v2 selected default; never open
 /// a library or write this per-user file during resolution.
 pub fn read_library_location_config_at(path: &std::path::Path) -> Result<LibraryLocationConfig> {
-    use anyhow::{ensure, Context};
+    use anyhow::{Context, ensure};
     use std::{fs, io::Read};
     ensure!(
         path.is_absolute(),
@@ -76,7 +136,7 @@ pub fn read_library_location_config_at(path: &std::path::Path) -> Result<Library
     let before = match fs::symlink_metadata(path) {
         Ok(m) => m,
         Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-            return Ok(LibraryLocationConfig::default())
+            return Ok(LibraryLocationConfig::default());
         }
         Err(e) => return Err(e.into()),
     };
@@ -165,8 +225,11 @@ pub fn read_library_location_config_at(path: &std::path::Path) -> Result<Library
 /// Invalid/stale preferred pointers are a visible error, not permission to
 /// silently create or open a different default library.
 pub fn preferred_library_root_at(path: &std::path::Path) -> Result<Option<PathBuf>> {
+    preferred_from_config(read_library_location_config_at(path)?)
+}
+fn preferred_from_config(config: LibraryLocationConfig) -> Result<Option<PathBuf>> {
     use anyhow::Context;
-    read_library_location_config_at(path)?
+    config
         .preferred
         .map(|root| {
             crate::validate_existing_library_root(&root)
@@ -176,7 +239,7 @@ pub fn preferred_library_root_at(path: &std::path::Path) -> Result<Option<PathBu
 }
 
 fn existing_legacy_root(legacy: &[PathBuf]) -> Result<Option<PathBuf>> {
-    use anyhow::{ensure, Context};
+    use anyhow::{Context, ensure};
     for path in legacy {
         ensure!(
             path.is_absolute(),
@@ -189,7 +252,7 @@ fn existing_legacy_root(legacy: &[PathBuf]) -> Result<Option<PathBuf>> {
             Err(e) => {
                 return Err(e).with_context(|| {
                     format!("Cannot inspect existing library at {}", path.display())
-                })
+                });
             }
         }
     }
@@ -218,9 +281,9 @@ fn choose_windows_root(
 #[cfg(target_os = "windows")]
 mod windows {
     use super::*;
-    use anyhow::{ensure, Context};
+    use anyhow::{Context, ensure};
     use std::{
-        ffi::{c_void, OsString},
+        ffi::{OsString, c_void},
         os::windows::ffi::OsStringExt,
         ptr,
     };
@@ -359,10 +422,8 @@ mod windows {
 
 /// Resolve the platform default. Callers first honor explicit and environment paths.
 pub fn default_library_root() -> Result<PathBuf> {
-    if let Some(config) = library_location_config_path()? {
-        if let Some(root) = preferred_library_root_at(&config)? {
-            return Ok(root);
-        }
+    if let Some(root) = preferred_from_config(read_library_location_config()?)? {
+        return Ok(root);
     }
     #[cfg(target_os = "windows")]
     {
@@ -485,6 +546,91 @@ mod tests {
         assert!(preferred_library_root_at(&path).is_err());
         Ok(())
     }
+    #[test]
+    fn canonical_preference_survives_a_different_process_environment() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let base = tmp.path().canonicalize()?;
+        let primary = base.join("Known LocalAppData").join("profiles.json");
+        let previous_env = base.join("Launcher A").join("profiles.json");
+        let other_env = base.join("Launcher B").join("profiles.json");
+        for path in [&primary, &previous_env, &other_env] {
+            std::fs::create_dir_all(path.parent().unwrap())?;
+        }
+        let old = crate::Library::open(base.join("Documents").join("litshop"))?;
+        let chosen = crate::Library::open(base.join("Chosen Drive").join("litshop"))?;
+        fs_write(
+            &previous_env,
+            serde_json::json!({"version":2,"preferred":old.root(),"profiles":[]}),
+        )?;
+        assert_eq!(
+            preferred_from_config(read_primary_or_legacy(&primary, Some(&previous_env))?)?,
+            Some(old.root().to_owned())
+        );
+        // An explicit handoff saves the primary known-folder pointer, never
+        // the current process's transient environment directory.
+        fs_write(
+            &primary,
+            serde_json::json!({"version":2,"preferred":chosen.root(),"profiles":[]}),
+        )?;
+        for legacy in [
+            Some(previous_env.as_path()),
+            Some(other_env.as_path()),
+            None,
+        ] {
+            assert_eq!(
+                preferred_from_config(read_primary_or_legacy(&primary, legacy)?)?,
+                Some(chosen.root().to_owned())
+            );
+        }
+        assert_eq!(
+            preferred_library_root_at(&previous_env)?,
+            Some(old.root().to_owned())
+        );
+        // Stale and corrupt canonical preferences cannot fall back to the
+        // prior valid environment file or a freshly created Documents root.
+        fs_write(
+            &primary,
+            serde_json::json!({"version":2,"preferred":base.join("Missing Drive"),"profiles":[]}),
+        )?;
+        assert!(
+            preferred_from_config(read_primary_or_legacy(&primary, Some(&previous_env))?).is_err()
+        );
+        std::fs::write(&primary, b"corrupt")?;
+        assert!(read_primary_or_legacy(&primary, Some(&previous_env)).is_err());
+        Ok(())
+    }
+    #[test]
+    fn first_run_requires_accessible_known_folder_not_an_existing_litshop_config() -> Result<()> {
+        let tmp = tempfile::tempdir()?;
+        let root = tmp.path().canonicalize()?;
+        let local = root.join("New LocalAppData");
+        assert!(require_accessible_profile_directory(&local).is_err());
+        std::fs::create_dir(&local)?;
+        require_accessible_profile_directory(&local)?;
+        let preference = local.join("litshop").join("profiles.json");
+        assert!(
+            read_primary_or_legacy(&preference, None)?
+                .preferred
+                .is_none()
+        );
+        assert!(!preference.parent().unwrap().exists());
+        let not_a_folder = root.join("Not a folder");
+        std::fs::write(&not_a_folder, b"keep")?;
+        assert!(require_accessible_profile_directory(&not_a_folder).is_err());
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&local, std::fs::Permissions::from_mode(0o000))?;
+            let result = require_accessible_profile_directory(&local);
+            std::fs::set_permissions(&local, std::fs::Permissions::from_mode(0o700))?;
+            if unsafe { libc::geteuid() } != 0 {
+                assert!(result.is_err());
+            }
+        }
+        assert_eq!(std::fs::read(not_a_folder)?, b"keep");
+        Ok(())
+    }
+
     fn fs_write(path: &std::path::Path, value: serde_json::Value) -> Result<()> {
         std::fs::write(path, serde_json::to_vec(&value)?)?;
         Ok(())

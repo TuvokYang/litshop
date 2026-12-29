@@ -6,6 +6,8 @@ pub mod study_scheduler;
 pub mod study_tools;
 mod research_session;
 pub mod public_search;
+pub mod outbound_mcp;
+pub mod browser_tools;
 pub use research_session::ResearchSessionLease;
 pub mod study_workspace;
 pub mod study_workspace_tools;
@@ -317,6 +319,14 @@ enum Edit{Note(String),Fields(Option<String>,Metadata),Create(String,Metadata)}
 pub struct ResearchWriteRequest{authority:Arc<Authority>,tool:ToolId,id:Option<String>,expected:Option<(u64,[u8;32])>,edit:Edit,review:Value,deadline:Instant}
 impl ResearchWriteRequest{
     pub fn review(&self)->&Value{&self.review}
+    /// Cheap local availability for the pending owner dialog. Never
+    /// substitutes for apply's exact current library/scope/digest checks.
+    pub fn is_current(&self)->bool{
+        let a=&self.authority;
+        Instant::now()<self.deadline&&Instant::now()<a.deadline
+            &&!a.host.faulted.load(Ordering::Acquire)&&a.write&&a.selection.contains(self.tool)
+            &&a.live.try_lock().is_ok_and(|live|*live)
+    }
     pub fn apply(self,library:&mut Library)->Result<Value>{
         let a=&self.authority;let l=a.live.lock().map_err(|_|anyhow!("authorization unavailable"))?;
         a.check(*l)?;ensure!(a.write&&a.selection.contains(self.tool)&&Instant::now()<self.deadline&&library.root()==a.host.root,"stale native write review");
@@ -344,6 +354,7 @@ impl ResearchWriteRequest{
         }else{ensure!(a.scope.is_library(),"creation requires whole-library approval");}
         ensure!(a.scope.effective(&reader)?.live_keys==final_scope.live_keys,"live collection scope changed before write");
         a.check(*l)?;
+        ensure!(Instant::now()<self.deadline,"native write review expired before apply");
         let id=match self.edit{
             Edit::Note(text)=>{let id=self.id.context("review ID missing")?;library.add_note(&id,&text)?;id}
             Edit::Fields(title,meta)=>{let id=self.id.context("review ID missing")?;library.set_item_fields(&id,self.expected.unwrap().0,title.as_deref(),meta)?;id}
@@ -598,7 +609,9 @@ mod tests{
         let lease_slot=Arc::new(Mutex::new(None::<Arc<NativeResearchLease>>));
         let slot2=lease_slot.clone();let lib2=lib.clone();
         let host=ResearchHost::new(root,move|request|{
+            assert!(request.is_current());
             slot2.lock().unwrap().as_ref().unwrap().revoke()?;
+            assert!(!request.is_current());
             request.apply(&mut lib2.lock().unwrap())
         })?;
         let lease=Arc::new(host.issue(host.prepare(true,"Native agent")?,true)?);

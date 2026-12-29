@@ -15,7 +15,7 @@ use anyhow::{anyhow, ensure, Result};
 use base64::{engine::general_purpose::STANDARD, Engine};
 use litshop_network::{resolve_device_route, ProxyTarget, ResolvedRoute};
 use reqwest::{
-    blocking::{Client, RequestBuilder, Response},
+    blocking::{Client, RequestBuilder},
     header::{
         HeaderMap, HeaderName, HeaderValue, ACCEPT, AUTHORIZATION, CONTENT_LENGTH, CONTENT_TYPE,
     },
@@ -104,11 +104,14 @@ fn public_ip(ip: IpAddr) -> bool {
     }
 }
 fn lookup_public(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
-    DNS_WORKERS
-        .fetch_update(Ordering::AcqRel, Ordering::Acquire, |n| {
-            (n < 4).then_some(n + 1)
-        })
-        .map_err(|_| anyhow!("MCP DNS resolution capacity unavailable"))?;
+    let mut active = DNS_WORKERS.load(Ordering::Acquire);
+    loop {
+        ensure!(active < 4, "MCP DNS resolution capacity unavailable");
+        match DNS_WORKERS.compare_exchange_weak(active, active + 1, Ordering::AcqRel, Ordering::Acquire) {
+            Ok(_) => break,
+            Err(current) => active = current,
+        }
+    }
     let (tx, rx) = mpsc::sync_channel(1);
     let host = host.to_owned();
     let started = thread::Builder::new()
@@ -307,6 +310,19 @@ impl McpConnectReview {
     /// No environment reference, OAuth discovery, credential redirects or
     /// challenge-following are performed.
     pub fn approve(self, approved: bool, bearer: Option<String>) -> Result<McpClient> {
+        self.approve_with_revocation(approved, bearer, McpRevocation::new(), &|| true)
+    }
+    pub(crate) fn approve_with_revocation(
+        self,
+        approved: bool,
+        bearer: Option<String>,
+        revocation: McpRevocation,
+        guard: &dyn Fn() -> bool,
+    ) -> Result<McpClient> {
+        ensure!(
+            revocation.is_live() && guard(),
+            "MCP connection review revoked"
+        );
         ensure!(
             approved && Instant::now() < self.expires,
             "Current explicit MCP connection approval required"
@@ -357,12 +373,12 @@ impl McpConnectReview {
             server_info: None,
             capabilities: Value::Null,
             owner: Arc::new(()),
-            live: Arc::new(AtomicBool::new(true)),
+            live: revocation.0.clone(),
             expires: Instant::now() + CONNECT_TTL,
             tools: Catalog::default(),
             resources: Catalog::default(),
         };
-        session.discover()?;
+        session.discover(guard)?;
         Ok(session)
     }
 }
@@ -370,6 +386,9 @@ impl McpConnectReview {
 #[derive(Clone)]
 pub struct McpRevocation(Arc<AtomicBool>);
 impl McpRevocation {
+    pub(crate) fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(true)))
+    }
     /// Local revocation is immediate, suppresses any later response, and
     /// never performs an HTTP request. It cannot undo a remote side effect.
     pub fn revoke(&self) {
@@ -691,6 +710,19 @@ impl McpClient {
     pub fn revocation(&self) -> McpRevocation {
         McpRevocation(self.live.clone())
     }
+    pub(crate) fn cached_catalog(
+        &self,
+        kind: CatalogKind,
+    ) -> Result<(u64, Vec<Value>, Option<String>)> {
+        self.check()?;
+        let state = self.catalog(kind);
+        ensure!(state.fresh(), "MCP catalog missing or expired");
+        Ok((
+            state.revision,
+            state.entries.values().cloned().collect(),
+            state.next.clone(),
+        ))
+    }
     fn check(&self) -> Result<()> {
         ensure!(
             self.live.load(Ordering::Acquire) && Instant::now() < self.expires,
@@ -772,9 +804,9 @@ impl McpClient {
         }
         Ok(())
     }
-    fn discover(&mut self) -> Result<()> {
+    fn discover(&mut self, guard: &dyn Fn() -> bool) -> Result<()> {
         let result = if self.protocol.modern() {
-            let r = self.rpc("server/discover", json!({}), None, &[])?;
+            let r = self.rpc_guarded("server/discover", json!({}), None, &[], guard)?;
             ensure!(
                 r["supportedVersions"].as_array().is_some_and(|v| v
                     .iter()
@@ -784,19 +816,20 @@ impl McpClient {
             self.server_info = server_info_modern(&r)?;
             r
         } else {
-            let r = self.rpc(
+            let r = self.rpc_guarded(
                 "initialize",
                 json!({"protocolVersion":self.protocol.version(),"capabilities":{},
                 "clientInfo":{"name":"litshop","version":"0.1.0"}}),
                 None,
                 &[],
+                guard,
             )?;
             ensure!(
                 r["protocolVersion"].as_str() == Some(self.protocol.version()),
                 "MCP server negotiated a different protocol; no automatic downgrade"
             );
             self.server_info = Some(validate_server_info(&r["serverInfo"])?);
-            self.notify_initialized()?;
+            self.notify_initialized(guard)?;
             r
         };
         ensure!(
@@ -807,7 +840,7 @@ impl McpClient {
         self.capabilities = result["capabilities"].clone();
         Ok(())
     }
-    fn notify_initialized(&mut self) -> Result<()> {
+    fn notify_initialized(&mut self, guard: &dyn Fn() -> bool) -> Result<()> {
         self.check()?;
         let request = self.request_headers(
             "notifications/initialized",
@@ -815,6 +848,11 @@ impl McpClient {
             false,
             self.client.post(self.url.clone()),
         )?;
+        self.check()?;
+        ensure!(
+            guard(),
+            "MCP connection review revoked before initialized notification"
+        );
         let response = request
             .body(json!({"jsonrpc":"2.0","method":"notifications/initialized"}).to_string())
             .send()
@@ -829,16 +867,30 @@ impl McpClient {
             empty.is_empty(),
             "Unexpected MCP notification response body"
         );
-        self.check()
+        self.check()?;
+        ensure!(guard(), "MCP connection review revoked");
+        Ok(())
     }
     fn rpc(
+        &mut self,
+        method: &str,
+        params: Value,
+        identity: Option<&str>,
+        mirrors: &[(String, String)],
+    ) -> Result<Value> {
+        self.rpc_guarded(method, params, identity, mirrors, &|| true)
+    }
+    fn rpc_guarded(
         &mut self,
         method: &str,
         mut params: Value,
         identity: Option<&str>,
         mirrors: &[(String, String)],
+        guard: &dyn Fn() -> bool,
     ) -> Result<Value> {
         self.check()?;
+        ensure!(guard(), "MCP call grant revoked");
+        let mut denied_before_send = false;
         let outcome = (|| -> Result<Value> {
             let id = uuid::Uuid::new_v4().to_string();
             if self.protocol.modern() {
@@ -871,6 +923,10 @@ impl McpClient {
             // No automatic retry even for a connection/protocol failure.
             self.check()?;
             let deadline = Instant::now() + self.timeout;
+            if !guard() {
+                denied_before_send = true;
+                return Err(anyhow!("MCP call grant revoked before dispatch"));
+            }
             let response = req.body(payload).send().map_err(|_| {
                 anyhow!("MCP HTTP transport failed or timed out; remote outcome may be uncertain")
             })?;
@@ -923,10 +979,15 @@ impl McpClient {
             self.check()?;
             Ok(value)
         })();
-        if outcome.is_err() {
+        if outcome.is_err() && !denied_before_send {
             self.fail();
         }
-        outcome
+        let result = outcome?;
+        ensure!(
+            guard(),
+            "MCP call grant revoked; remote outcome may already exist"
+        );
+        Ok(result)
     }
     fn review_server(&self) -> McpReviewServer {
         McpReviewServer {
@@ -1154,6 +1215,14 @@ impl McpClient {
     /// including read-only annotations. Tool side effects are provider
     /// controlled and cannot be reversed by cancellation.
     pub fn execute_call(&mut self, review: McpCallReview, approved: bool) -> Result<McpResult> {
+        self.execute_call_guarded(review, approved, &|| true)
+    }
+    pub(crate) fn execute_call_guarded(
+        &mut self,
+        review: McpCallReview,
+        approved: bool,
+        guard: &dyn Fn() -> bool,
+    ) -> Result<McpResult> {
         self.check()?;
         let state = self.catalog(review.kind);
         ensure!(
@@ -1180,11 +1249,12 @@ impl McpClient {
             }
             CatalogKind::Resources => json!({"uri":review.identity}),
         };
-        let result = self.rpc(
+        let result = self.rpc_guarded(
             review.method(),
             params,
             Some(&review.identity),
             &review.mirrors,
+            guard,
         )?;
         let tool_reported_error = result
             .get("isError")
@@ -1212,6 +1282,7 @@ impl McpClient {
             if let Some(auth) = &self.authorization {
                 req = req.header(AUTHORIZATION, auth.clone());
             }
+            self.check()?;
             let response = req
                 .send()
                 .map_err(|_| anyhow!("MCP session termination uncertain"))?;
@@ -1281,6 +1352,13 @@ fn read_bounded(
         output.extend_from_slice(&buffer[..n]);
     }
     Ok(output)
+}
+/// Parse exact manually entered arguments without collapsing duplicate fields.
+pub fn parse_mcp_arguments(raw: &str) -> Result<Value> {
+    ensure!(raw.len() <= MAX_REQUEST, "MCP arguments exceed byte budget");
+    let value = parse_json(raw.as_bytes())?;
+    ensure!(value.is_object(), "MCP arguments must be a JSON object");
+    Ok(value)
 }
 fn parse_json(bytes: &[u8]) -> Result<Value> {
     decode(bytes, JsonPolicy::Acp).map_err(|_| anyhow!("Invalid or ambiguous MCP JSON response"))
@@ -1397,22 +1475,22 @@ fn read_sse(response: impl Read, live: &AtomicBool, deadline: Instant) -> Result
 }
 
 #[cfg(test)]
-mod tests {
+pub(crate) mod tests {
     use super::*;
     use std::{
         io::Write,
         net::{TcpListener, TcpStream},
     };
-    struct Wire {
-        method: String,
-        headers: BTreeMap<String, String>,
-        body: Value,
+    pub(crate) struct Wire {
+        pub(crate) method: String,
+        pub(crate) headers: BTreeMap<String, String>,
+        pub(crate) body: Value,
     }
-    type Step = Box<dyn FnOnce(Wire, &mut TcpStream) + Send>;
-    fn step(f: impl FnOnce(Wire, &mut TcpStream) + Send + 'static) -> Step {
+    pub(crate) type Step = Box<dyn FnOnce(Wire, &mut TcpStream) + Send>;
+    pub(crate) fn step(f: impl FnOnce(Wire, &mut TcpStream) + Send + 'static) -> Step {
         Box::new(f)
     }
-    fn fixture(steps: Vec<Step>) -> (String, thread::JoinHandle<()>) {
+    pub(crate) fn fixture(steps: Vec<Step>) -> (String, thread::JoinHandle<()>) {
         let listener = TcpListener::bind("127.0.0.1:0").unwrap();
         listener.set_nonblocking(true).unwrap();
         let url = format!("http://{}/mcp", listener.local_addr().unwrap());
@@ -1477,7 +1555,7 @@ mod tests {
             .and_then(|_| stream.write_all(body.as_bytes()))
             .and_then(|_| stream.flush());
     }
-    fn rpc_reply(w: &Wire, stream: &mut TcpStream, result: Value, extra: &str) {
+    pub(crate) fn rpc_reply(w: &Wire, stream: &mut TcpStream, result: Value, extra: &str) {
         respond(
             stream,
             "200 OK",
@@ -1526,7 +1604,7 @@ mod tests {
             }),
         ]
     }
-    fn modern(result: Value) -> Value {
+    pub(crate) fn modern(result: Value) -> Value {
         let mut result = result;
         result["resultType"] = json!("complete");
         result["ttlMs"] = json!(0);
@@ -1535,7 +1613,7 @@ mod tests {
             json!({"io.modelcontextprotocol/serverInfo":{"name":"fixture","version":"1"}});
         result
     }
-    fn modern_steps() -> Vec<Step> {
+    pub(crate) fn modern_steps() -> Vec<Step> {
         vec![step(|w, s| {
             assert_eq!(w.body["method"], "server/discover");
             assert_eq!(w.headers["mcp-method"], "server/discover");
@@ -1555,7 +1633,7 @@ mod tests {
             );
         })]
     }
-    fn plain_tool(name: &str) -> Value {
+    pub(crate) fn plain_tool(name: &str) -> Value {
         json!({"name":name,"inputSchema":{"type":"object","properties":{}}})
     }
     #[test]

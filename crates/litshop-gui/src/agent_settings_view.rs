@@ -37,6 +37,10 @@ fn tool_label(name:&str)->Option<&'static str>{
         "delete_workspace_file"=>"agent.tool.workspace-delete","list_workspace_transactions"=>"agent.tool.workspace-history",
         "restore_workspace_file"=>"agent.tool.workspace-restore",
         "search_public_literature"=>"research.public.scope",
+        "list_selected_browser_page"=>"research.browser.list",
+        "read_selected_browser_page"=>"research.browser.read",
+        "call_reviewed_mcp_tool"=>"research.mcp.call",
+        "read_reviewed_mcp_resource"=>"research.mcp.read",
         _=>return None,
     })
 }
@@ -306,10 +310,15 @@ impl AgentWindow{
         read.extend(project_tools.iter().map(|t|t.name.to_owned()));
         read.extend(litshop_plugins::agent_profiles::WORKSPACE_READ_TOOLS.iter().map(|t|(*t).to_owned()));
         read.insert(litshop_research::public_search::TOOL_NAME.to_owned());
+        read.insert(litshop_research::outbound_mcp::READ_RESOURCE.to_owned());
+        read.extend(litshop_plugins::agent_profiles::BROWSER_TOOLS.iter().map(|n|n.to_string()));
         let mut tools=litshop_research::research_tool_catalog(true,true);
         tools.extend(project_tools.iter().map(|t|t.definition()));
         tools.extend(workspace_tools.iter().map(|t|t.definition()));
         tools.push(litshop_research::public_search::definition());
+        tools.extend(litshop_research::browser_tools::definitions());
+        tools.push(litshop_research::outbound_mcp::base_definition(litshop_research::outbound_mcp::CALL_TOOL));
+        tools.push(litshop_research::outbound_mcp::base_definition(litshop_research::outbound_mcp::READ_RESOURCE));
         // Always render the actual complete catalog; grouped scope/access/
         // transport remains a second ceiling, not a substitute for switches.
         for (i,item) in tools.into_iter().enumerate(){

@@ -361,6 +361,12 @@ impl StudyToolLease {
         Ok(())
     }
     /// This performs a bounded disk-backed validation, not suitable for render.
+    /// Exact non-waiting project check for outbound connector send fences.
+    /// The connector lock is independent; never acquire it from this check.
+    pub(crate) fn try_is_live(&self)->bool{
+        let Ok(live)=self.live.try_lock() else{return false;};
+        self.check_live(*live).is_ok()&&self.project.try_snapshot().is_ok_and(|current|current==self.snapshot)&&self.check_live(*live).is_ok()
+    }
     pub fn is_live(&self) -> bool {
         let Ok(mut live) = self.live.lock() else {
             return false;

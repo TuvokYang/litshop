@@ -1,4 +1,204 @@
 {
+  "outmcp.connections": {
+    "compact": "MCP",
+    "full": "MCP Connections"
+  },
+  "outmcp.tools": {
+    "compact": "Tools",
+    "full": "Tools"
+  },
+  "outmcp.resources": {
+    "compact": "Resources",
+    "full": "Resources"
+  },
+  "outmcp.ready": {
+    "compact": "Ready",
+    "full": "Ready"
+  },
+  "outmcp.busy": {
+    "compact": "Busy",
+    "full": "Working…"
+  },
+  "outmcp.revoked": {
+    "compact": "Revoked",
+    "full": "Revoked locally"
+  },
+  "outmcp.connect": {
+    "compact": "Connect",
+    "full": "Confirm connection"
+  },
+  "outmcp.catalog": {
+    "compact": "Catalog",
+    "full": "Review catalog request"
+  },
+  "outmcp.call": {
+    "compact": "Run",
+    "full": "Confirm exact remote call"
+  },
+  "outmcp.disconnect": {
+    "compact": "Disconnect",
+    "full": "Confirm disconnect"
+  },
+  "outmcp.apply.route": {
+    "compact": "Apply",
+    "full": "Apply exact server route"
+  },
+  "outmcp.review.bound": {
+    "compact": "Large",
+    "full": "Exact review exceeds display limit"
+  },
+  "outmcp.id": {
+    "compact": "ID",
+    "full": "Server ID"
+  },
+  "outmcp.endpoint": {
+    "compact": "Endpoint",
+    "full": "Endpoint"
+  },
+  "outmcp.protocol": {
+    "compact": "Protocol",
+    "full": "Protocol"
+  },
+  "outmcp.route": {
+    "compact": "Route",
+    "full": "Proxy route"
+  },
+  "outmcp.route.current": {
+    "compact": "Current",
+    "full": "Use configured route"
+  },
+  "outmcp.route.apply.first": {
+    "compact": "Apply",
+    "full": "Review and apply route before connecting"
+  },
+  "outmcp.route.disconnect.first": {
+    "compact": "Detach",
+    "full": "Disconnect existing server first"
+  },
+  "outmcp.route.saved": {
+    "compact": "Saved",
+    "full": "Server route saved"
+  },
+  "outmcp.proxy.endpoint": {
+    "compact": "Proxy",
+    "full": "Proxy endpoint"
+  },
+  "outmcp.proxy.bypass": {
+    "compact": "Bypass",
+    "full": "Proxy bypass"
+  },
+  "outmcp.authentication": {
+    "compact": "Auth",
+    "full": "Authentication"
+  },
+  "outmcp.auth.none": {
+    "compact": "None",
+    "full": "None (bearer entry unavailable)"
+  },
+  "outmcp.stale": {
+    "compact": "Expired",
+    "full": "Connection or review changed; review again"
+  },
+  "outmcp.cancelled": {
+    "compact": "Stopped",
+    "full": "Cancelled locally; a dispatched remote call may already have run"
+  },
+  "outmcp.cancelling": {
+    "compact": "Cancel",
+    "full": "Cancelling locally…"
+  },
+  "outmcp.select": {
+    "compact": "Select",
+    "full": "Select a connection"
+  },
+  "outmcp.catalog.required": {
+    "compact": "Catalog",
+    "full": "Review a catalog request to load entries"
+  },
+  "outmcp.select.tool": {
+    "compact": "Select",
+    "full": "Select a tool or resource"
+  },
+  "outmcp.args": {
+    "compact": "JSON",
+    "full": "Arguments (JSON)"
+  },
+  "outmcp.id.invalid": {
+    "compact": "ID",
+    "full": "Use letters, numbers, hyphens, periods or underscores"
+  },
+  "outmcp.review.remaining": {
+    "compact": "Review",
+    "full": "Review all rows to confirm"
+  },
+  "outmcp.worker.failed": {
+    "compact": "Failed",
+    "full": "Background operation failed"
+  },
+  "outmcp.connected": {
+    "compact": "Connected",
+    "full": "Connected"
+  },
+  "outmcp.entries": {
+    "compact": "Entries",
+    "full": "Entries"
+  },
+  "outmcp.rejected": {
+    "compact": "Rejected",
+    "full": "Rejected tool descriptors"
+  },
+  "outmcp.disconnected": {
+    "compact": "Closed",
+    "full": "Disconnected"
+  },
+  "outmcp.refresh": {
+    "compact": "Refresh",
+    "full": "Refresh local connections"
+  },
+  "outmcp.new": {
+    "compact": "New",
+    "full": "New connection"
+  },
+  "outmcp.revoke": {
+    "compact": "Stop",
+    "full": "Revoke locally; a dispatched remote effect may already exist"
+  },
+  "outmcp.next": {
+    "compact": "Next",
+    "full": "Review next catalog page"
+  },
+  "outmcp.review": {
+    "compact": "Review",
+    "full": "Review exact operation"
+  },
+  "outmcp.result": {
+    "compact": "Result",
+    "full": "Remote result"
+  },
+  "outmcp.result.error": {
+    "compact": "Error",
+    "full": "Server reported an error (untrusted result)"
+  },
+  "outmcp.result.untrusted": {
+    "compact": "Result",
+    "full": "Untrusted result; not executed"
+  },
+  "outmcp.cancel": {
+    "compact": "Cancel",
+    "full": "Cancel and revoke in-flight connection"
+  },
+  "outmcp.close": {
+    "compact": "Close",
+    "full": "Close"
+  },
+  "outmcp.back": {
+    "compact": "Back",
+    "full": "Back"
+  },
+  "outmcp.confirm": {
+    "compact": "Confirm",
+    "full": "Confirm exact operation"
+  },
   "acquisition.open": {
     "compact": "Acquire",
     "full": "Search and acquire literature"
@@ -8355,6 +8555,10 @@
     "compact": "Path",
     "full": "LIT_LIBRARY overrides the default library. Unset it and restart before selecting a different default location."
   },
+  "library.transfer.saved-default": {
+    "compact": "Default",
+    "full": "Saved default: {path}"
+  },
   "library.transfer.default-saved": {
     "compact": "Saved",
     "full": "{path} is now the default library."
@@ -8766,5 +8970,77 @@
   "research.public.disclosure": {
     "full": "The exact query and limit are sent to this provider, which may log the request. No local notes or attachments are sent automatically.",
     "compact": "Disclosure"
+  },
+  "research.browser.revoke": {
+    "compact": "Revoke",
+    "full": "Revoke shared browser page"
+  },
+  "research.browser.no-page": {
+    "compact": "Unselected",
+    "full": "Select and share a page in the browser extension"
+  },
+  "research.browser.scope": {
+    "compact": "Page",
+    "full": "Shared browser page"
+  },
+  "research.browser.review": {
+    "compact": "Review",
+    "full": "Review browser content disclosure"
+  },
+  "research.browser.stale": {
+    "compact": "Expired",
+    "full": "The shared page was revoked or replaced; select it again"
+  },
+  "research.browser.action": {
+    "compact": "Read",
+    "full": "Approve disclosure of browser page content to the Agent"
+  },
+  "research.browser.required": {
+    "compact": "Required",
+    "full": "Select a current shared browser page"
+  },
+  "research.browser.tools": {
+    "compact": "Browser",
+    "full": "Native browser tools"
+  },
+  "research.browser.read": {
+    "compact": "Read",
+    "full": "Read shared browser page"
+  },
+  "research.browser.list": {
+    "compact": "View",
+    "full": "View shared browser page information"
+  },
+  "research.scope.external-only": {
+    "full": "External tools only",
+    "compact": "External"
+  },
+  "research.mcp.scope": {
+    "full": "Outbound MCP",
+    "compact": "MCP"
+  },
+  "research.mcp.action": {
+    "full": "Approve remote MCP call",
+    "compact": "Confirm"
+  },
+  "research.mcp.required": {
+    "full": "Independent MCP grant required",
+    "compact": "Grant"
+  },
+  "research.mcp.clear": {
+    "full": "Clear selections",
+    "compact": "Clear"
+  },
+  "research.mcp.call": {
+    "full": "Call remote MCP tool",
+    "compact": "Call"
+  },
+  "research.mcp.read": {
+    "full": "Read remote MCP resource",
+    "compact": "Read"
+  },
+  "research.external.method": {
+    "full": "Method",
+    "compact": "Method"
   }
 }

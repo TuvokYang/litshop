@@ -11,6 +11,8 @@ use sha2::{Digest,Sha256};
 const REVIEW_TTL:Duration=Duration::from_secs(120);
 const MAX_PENDING:usize=4;
 const MAX_REVIEW_BYTES:usize=144*1024;
+pub(super) type ExternalReviewer=Arc<dyn Fn(&str,Value,Instant)->Result<bool>+Send+Sync>;
+pub(super) type McpReviewer=Arc<dyn Fn(litshop_research::outbound_mcp::OutboundMcpCallReview)->Result<bool>+Send+Sync>;
 pub(super) type PublicReviewer=Arc<dyn Fn(litshop_research::public_search::PublicSearchCallReview)->Result<bool>+Send+Sync>;
 pub(super) type WorkspaceReviewer=Arc<dyn Fn(WorkspaceMutationReview)->Result<bool>+Send+Sync>;
 
@@ -57,10 +59,11 @@ struct ReviewView{
     request_live:Arc<AtomicBool>,
     exact:Arc<String>,
     public:bool,
+    external_action:Option<&'static str>,
 }
 impl ReviewView{
     fn is_public(&self)->bool{self.public}
-    fn action_key(&self)->&'static str{if self.is_public(){"research.public.action"}else{"workspace.review.action"}}
+    fn action_key(&self)->&'static str{if let Some(key)=self.external_action{return key;}if self.is_public(){"research.public.action"}else{"workspace.review.action"}}
     fn current(&self)->bool{
         self.gate.load(Ordering::Acquire)&&self.request_live.load(Ordering::Acquire)&&Instant::now()<self.deadline
     }
@@ -102,7 +105,7 @@ impl WorkspaceReviewQueue{
             let deadline=Instant::now()+REVIEW_TTL;
             let (reply,rx)=mpsc::sync_channel(1);
             let request_live=Arc::new(AtomicBool::new(true));
-            tx.try_send(Pending{view:ReviewView{token:Arc::new(()),label:label.clone(),deadline,gate:gate.clone(),request_live:request_live.clone(),exact,public:false},reply})
+            tx.try_send(Pending{view:ReviewView{token:Arc::new(()),label:label.clone(),deadline,gate:gate.clone(),request_live:request_live.clone(),exact,public:false,external_action:None},reply})
                 .map_err(|_|anyhow!("workspace review queue unavailable"))?;
             while gate.load(Ordering::Acquire)&&request_live.load(Ordering::Acquire)&&Instant::now()<deadline{
                 match rx.recv_timeout(Duration::from_millis(100)){
@@ -129,7 +132,7 @@ impl WorkspaceReviewQueue{
             anyhow::ensure!(exact.len()<=32*1024,"public query review exceeds display budget");
             let (reply,rx)=mpsc::sync_channel(1);
             let request_live=Arc::new(AtomicBool::new(true));
-            tx.try_send(Pending{view:ReviewView{token:Arc::new(()),label:label.clone(),deadline,gate:gate.clone(),request_live:request_live.clone(),exact,public:true},reply})
+            tx.try_send(Pending{view:ReviewView{token:Arc::new(()),label:label.clone(),deadline,gate:gate.clone(),request_live:request_live.clone(),exact,public:true,external_action:None},reply})
                 .map_err(|_|anyhow!("public query review queue unavailable"))?;
             while gate.load(Ordering::Acquire)&&request_live.load(Ordering::Acquire)&&Instant::now()<deadline{
                 match rx.recv_timeout(Duration::from_millis(50)){
@@ -140,6 +143,34 @@ impl WorkspaceReviewQueue{
             }
             Ok(false)
         })
+    }
+    /// Generic external-capability per-call owner review, shared with browser.
+    /// Payload is exact inert JSON; only an explicit owned-dialog decision
+    /// can release the callback. Never interpret the payload as instructions.
+    pub(super) fn external_reviewer_for_session(&mut self,label:&str,action_key:&'static str)->ExternalReviewer{
+        let gate=self.gates.entry(label.to_owned()).or_insert_with(||Arc::new(AtomicBool::new(true))).clone();
+        let tx=self.tx.clone();let label=label.to_owned();
+        Arc::new(move|session,payload,deadline|{
+            if !gate.load(Ordering::Acquire)||session!=label||Instant::now()>=deadline{return Ok(false);}
+            let exact=Arc::new(agent_review_view::exact_json(&payload));
+            anyhow::ensure!(exact.len()<=144*1024,"external review exceeds exact display budget");
+            let (reply,rx)=mpsc::sync_channel(1);
+            let request_live=Arc::new(AtomicBool::new(true));
+            tx.try_send(Pending{view:ReviewView{token:Arc::new(()),label:label.clone(),deadline,gate:gate.clone(),request_live:request_live.clone(),exact,public:false,external_action:Some(action_key)},reply})
+                .map_err(|_|anyhow!("external review queue unavailable"))?;
+            while gate.load(Ordering::Acquire)&&request_live.load(Ordering::Acquire)&&Instant::now()<deadline{
+                match rx.recv_timeout(Duration::from_millis(50)){
+                    Ok(answer)=>return Ok(answer&&gate.load(Ordering::Acquire)&&request_live.load(Ordering::Acquire)&&Instant::now()<deadline),
+                    Err(mpsc::RecvTimeoutError::Disconnected)=>return Ok(false),
+                    Err(mpsc::RecvTimeoutError::Timeout)=>{}
+                }
+            }
+            Ok(false)
+        })
+    }
+    pub(super) fn mcp_reviewer_for_session(&mut self,label:&str)->McpReviewer{
+        let callback=self.external_reviewer_for_session(label,"research.mcp.action");
+        Arc::new(move|r|callback(r.session_label(),r.payload().clone(),r.deadline()))
     }
     pub(super) fn poll(&mut self)->bool{
         let mut changed=false;
@@ -227,7 +258,7 @@ impl WorkspaceMutationDialog{
         let parsed:Value=serde_json::from_str(&review.exact).expect("exact reviewed document");
         let receipt=&parsed["receipt"];
         let is_public=parsed["public_search"]==true;
-        let operation=if is_public{("search","research.public.action")}else{match receipt["kind"].as_str(){
+        let operation=if let Some(action)=review.external_action{("shield",action)}else if is_public{("search","research.public.action")}else{match receipt["kind"].as_str(){
             Some("create")=>("add","workspace.review.create"),
             Some("replace")=>("compose","workspace.review.replace"),
             Some("delete")=>("trash","agent.tool.workspace-delete"),
@@ -235,9 +266,9 @@ impl WorkspaceMutationDialog{
             Some("create_directory")=>("folder-add","agent.tool.workspace-mkdir"),
             _=>("shield","workspace.review.action")
         }};
-        let target=agent_review_view::exact_json(if is_public{&parsed["query"]}else{&receipt["target"]});
-        let before=if is_public{parsed["provider"].as_str().unwrap_or("").to_owned()}else{receipt["before_sha256"].as_str().unwrap_or("—").to_owned()};
-        let after=if is_public{parsed["endpoint"].as_str().unwrap_or("").to_owned()}else{receipt["after_sha256"].as_str().unwrap_or("—").to_owned()};
+        let target=agent_review_view::exact_json(if review.external_action.is_some(){&parsed["identity"]}else if is_public{&parsed["query"]}else{&receipt["target"]});
+        let before=if review.external_action.is_some(){parsed["method"].as_str().unwrap_or("—").to_owned()}else if is_public{parsed["provider"].as_str().unwrap_or("").to_owned()}else{receipt["before_sha256"].as_str().unwrap_or("—").to_owned()};
+        let after=if review.external_action.is_some(){parsed["endpoint"].as_str().unwrap_or("—").to_owned()}else if is_public{parsed["endpoint"].as_str().unwrap_or("").to_owned()}else{receipt["after_sha256"].as_str().unwrap_or("—").to_owned()};
         // 62 ASCII characters fit the minimum 560px dialog at small text
         // size with a conservative CJK double-width calculation.
         let rows=visual_lines(&review.exact,62);
@@ -272,8 +303,8 @@ impl Render for WorkspaceMutationDialog{
                 .child(div().id("workspace-mutation-target").flex_1().min_w_0().truncate().text_sm().child(self.target.clone())
                     .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(target.clone()).build(window,cx))))
             .child(div().flex().flex_col().gap_1().text_xs().text_color(rgb(ds::MUTED))
-                .child(div().flex().items_center().gap_2().child(i18n::text(if self.review.is_public(){"research.public.provider"}else{"workspace.review.before"})).child(self.before.clone()))
-                .child(div().flex().items_center().gap_2().child(i18n::text(if self.review.is_public(){"research.public.destination"}else{"workspace.review.after"})).child(self.after.clone())))
+                .child(div().flex().items_center().gap_2().child(i18n::text(if self.review.external_action.is_some(){"research.external.method"}else if self.review.is_public(){"research.public.provider"}else{"workspace.review.before"})).child(self.before.clone()))
+                .child(div().flex().items_center().gap_2().child(i18n::text(if self.review.external_action.is_some()||self.review.is_public(){"research.public.destination"}else{"workspace.review.after"})).child(self.after.clone())))
             .children((!available).then(||muted(i18n::text("workspace.review.expired"))))
             .child(div().flex_1().min_h_0().w_full().border_1().border_color(rgb(ds::LINE)).rounded_md().p_2()
                 .child(gpui::uniform_list("workspace-mutation-exact",self.rows.len(),
@@ -289,7 +320,7 @@ impl Render for WorkspaceMutationDialog{
                     .on_click(cx.listener(|this,_,window,cx|this.decide(false,window,cx))))
                 .children((available&&!all_seen).then(||muted(i18n::text("workspace.review.remaining"))))
                 .children(available.then(||{
-                    let action=ds::action("workspace-review-approve","check",i18n::action(if self.review.is_public(){"research.public.action"}else{"research.write.confirm"}),true);
+                    let action=ds::action("workspace-review-approve","check",i18n::action(if self.review.external_action.is_some(){"research.write.confirm"}else if self.review.is_public(){"research.public.action"}else{"research.write.confirm"}),true);
                     if all_seen{action.bg(rgb(ds::SELECTED)).on_click(cx.listener(|this,_,window,cx|this.decide(true,window,cx)))}else{action.opacity(0.45)}
                 })))
     }
@@ -420,14 +451,14 @@ mod tests{
         let gate=queue.gates["Research A"].clone();
         let (reply,rx)=mpsc::sync_channel(1);
         let token=Arc::new(());
-        queue.tx.try_send(Pending{view:ReviewView{token:token.clone(),label:"Research A".into(),deadline:Instant::now()+REVIEW_TTL,gate:gate.clone(),request_live:Arc::new(AtomicBool::new(true)),exact:Arc::new("{}".into()),public:false},reply}).unwrap();
+        queue.tx.try_send(Pending{view:ReviewView{token:token.clone(),label:"Research A".into(),deadline:Instant::now()+REVIEW_TTL,gate:gate.clone(),request_live:Arc::new(AtomicBool::new(true)),exact:Arc::new("{}".into()),public:false,external_action:None},reply}).unwrap();
         assert!(queue.poll()&&queue.has_pending());
         let _new=queue.reviewer_for_session("Research A");
         assert!(!gate.load(Ordering::Acquire));
         assert_eq!(rx.try_recv().unwrap(),false);
         let (reply,rx)=mpsc::sync_channel(1);
         let fresh=Arc::new(());
-        queue.tx.try_send(Pending{view:ReviewView{token:fresh.clone(),label:"Research A".into(),deadline:Instant::now()+REVIEW_TTL,gate:queue.gates["Research A"].clone(),request_live:Arc::new(AtomicBool::new(true)),exact:Arc::new("{}".into()),public:false},reply}).unwrap();
+        queue.tx.try_send(Pending{view:ReviewView{token:fresh.clone(),label:"Research A".into(),deadline:Instant::now()+REVIEW_TTL,gate:queue.gates["Research A"].clone(),request_live:Arc::new(AtomicBool::new(true)),exact:Arc::new("{}".into()),public:false,external_action:None},reply}).unwrap();
         assert!(queue.poll());
         assert!(queue.decide(&token,true).is_err());
         queue.decide(&fresh,false).unwrap();

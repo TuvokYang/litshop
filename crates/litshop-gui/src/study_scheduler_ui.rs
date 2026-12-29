@@ -757,6 +757,7 @@ impl AgentWindow {
                 workspace,
                 public_search:None,
                 public_context:None,
+                mcp_selections:vec![],mcp_context:None,browser_share:None,browser_context:None,
             };
             Some((
                 project_review::GrantPreparation {
@@ -764,6 +765,7 @@ impl AgentWindow {
                     project_snapshot: Some(snapshot),
                     library_root: state.library.clone(),
                     host: self.research_control.clone(),
+                mcp_manager:None,
                 },
                 form.selected_tools.clone(),
             ))

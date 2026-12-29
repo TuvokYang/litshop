@@ -15,6 +15,8 @@ const FIELDS: &[(&str,&str)] = &[
     ("project_scope","research.project.review"),
     ("workspace_scope","workspace.review.scope"),
     ("public_search_scope","research.public.scope"),
+    ("outbound_mcp_scope","research.mcp.scope"),
+    ("browser_scope","research.browser.scope"),
     ("name","agent.profile-name"),
     ("revision","agent.review-revision"),
     ("program","agent.program"),

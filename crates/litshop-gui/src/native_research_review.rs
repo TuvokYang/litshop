@@ -138,7 +138,7 @@ impl Workbench {
                     while let Ok(pending) = rx.try_recv() {
                         if this.research_writes.len() >= MAX_PENDING {
                             pending.deny("native research review queue full");
-                        } else if pending.deadline <= Instant::now() {
+                        } else if pending.deadline <= Instant::now() || !pending.request.is_current() {
                             pending.deny("native research review expired");
                         } else {
                             this.research_writes.push_back(pending);
@@ -150,7 +150,7 @@ impl Workbench {
                 let old = this.research_writes.len();
                 let mut retained = VecDeque::new();
                 for pending in this.research_writes.drain(..) {
-                    if pending.deadline <= now {
+                    if pending.deadline <= now || !pending.request.is_current() {
                         pending.deny("native research review expired");
                     } else {
                         retained.push_back(pending);
@@ -170,7 +170,7 @@ impl Workbench {
             anyhow::ensure!(self.guard_switch(cx), "save or cancel active drafts before approving");
         }
         let pending = self.research_writes.pop_front().expect("validated request");
-        if !approve || Instant::now() >= pending.deadline {
+        if !approve || Instant::now() >= pending.deadline || !pending.request.is_current() {
             pending.deny("native research review denied or expired");
             return Ok(());
         }
@@ -178,7 +178,7 @@ impl Workbench {
         self.start_job(crate::i18n::text("research.write.job"), false, move |lib, _| {
             // Check the deadline again on the authoritative writer worker;
             // request.apply additionally revalidates lease/digest/revision.
-            let result = if Instant::now() >= deadline {
+            let result = if Instant::now() >= deadline || !request.is_current() {
                 Err(anyhow!("native research review expired"))
             } else {
                 request.apply(lib)
@@ -200,7 +200,7 @@ impl Workbench {
         let Some(pending) = self.research_writes.front() else { return div(); };
         let deny = pending.token.clone();
         let approve = pending.token.clone();
-        let can_confirm = self.library.is_some() && self.job.is_none() && pending.deadline > Instant::now();
+        let can_confirm = self.library.is_some() && self.job.is_none() && pending.deadline > Instant::now() && pending.request.is_current();
         // Account for the shell's rail and margins, and retain ALL fields.
         let width = f32::from(window.viewport_size().width) - 160.;
         let columns = ((width / 8.).floor() as usize).clamp(20, 84);

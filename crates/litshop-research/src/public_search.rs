@@ -89,7 +89,7 @@ impl PublicSearchLease {
         ensure!(!text.trim().is_empty() && text==text.trim() && text.len()<=512 && !text.chars().any(char::is_control),"invalid public search query");
         let limit=args["limit"].as_u64().filter(|n|(1..=10).contains(n)).context("invalid public search limit")? as usize;
         let query=LiteratureQuery::new(self.provider,text,limit)?;
-        self.calls.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|(n<MAX_CALLS).then_some(n+1)).map_err(|_|anyhow::anyhow!("public search approval budget exhausted"))?;
+        let mut active=self.calls.load(Ordering::Acquire); loop {ensure!(active<MAX_CALLS,"public search approval budget exhausted"); match self.calls.compare_exchange_weak(active,active+1,Ordering::AcqRel,Ordering::Acquire){Ok(_)=>break,Err(current)=>active=current}}
         let call_deadline=Instant::now()+CALL_DURATION;
         let live=||self.is_live()&&current()&&Instant::now()<call_deadline;
         ensure!(live(),"public search expired");

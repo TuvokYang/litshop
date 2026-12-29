@@ -936,6 +936,18 @@ impl StudyProject {
         Ok(())
     }
 
+    /// Non-waiting exact snapshot for an irreversible external send fence.
+    /// Never wait for another project transaction while a connector lock is
+    /// held. A busy or unavailable project denies the request.
+    pub(crate) fn try_snapshot(&self)->Result<StudySnapshot>{
+        self.revalidate()?;
+        let (file,id)=open_checked_file(&self.root.join(LOCK_FILE),true)?;
+        ensure!(id==self.lock_id,"study lock changed");
+        file.try_lock().map_err(|_|anyhow::anyhow!("study project is busy or unavailable"))?;
+        self.revalidate()?;
+        Ok(self.load_locked()?.0)
+    }
+
     pub fn snapshot(&self) -> Result<StudySnapshot> {
         let _lock = self.lock()?;
         Ok(self.load_locked()?.0)
