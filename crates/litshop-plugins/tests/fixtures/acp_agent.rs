@@ -12,6 +12,14 @@ fn main() {
         assert_eq!(std::env::var("LIT_AGENT_TEST_ALLOWED").as_deref(),Ok("owned-ref-value"));
         assert!(std::env::var_os("LIT_AGENT_TEST_AMBIENT").is_none());
     }
+    if std::env::args().any(|a|a=="--fixture-proxy-check"){
+        assert_eq!(std::env::var("HTTP_PROXY").as_deref(),Ok("http://127.0.0.1:19993/"));
+        assert_eq!(std::env::var("HTTPS_PROXY").as_deref(),Ok("http://127.0.0.1:19993/"));
+        assert_eq!(std::env::var("ALL_PROXY").as_deref(),Ok("http://127.0.0.1:19993/"));
+        assert!(std::env::var("NO_PROXY").unwrap().contains("localhost"));
+        assert!(std::env::var("NO_PROXY").unwrap().contains("fixture.test"));
+        assert_eq!(std::env::var("npm_config_proxy").as_deref(),Ok("http://127.0.0.1:19993/"));
+    }
     let requires_auth = std::env::args().any(|arg| arg == "--fixture-auth-required");
     let mut authenticated = !requires_auth;
     let mut model = String::from("fixture-small");

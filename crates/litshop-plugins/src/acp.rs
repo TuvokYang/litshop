@@ -510,11 +510,19 @@ impl AcpClient {
                 ensure!(value.as_encoded_bytes().len() <= 32768, "Agent environment variable exceeds size limit: {name}");
                 cmd.env(name, value);
             }
+            // Apply the immutable reviewed module route; none of these
+            // environment settings are a network sandbox for third-party ACP.
+            review.network_route().apply_to_command(&mut cmd)?;
             // Last-moment SHA and canonical cwd/path check. As with path-based
             // OS execution, a hostile concurrent replacement after the check
             // is not prevented by this API; no sandbox or race-free pin claim.
             review.reverify()?;
             ensure!(program == review.program(), "Agent program no longer matches reviewed path");
+        } else {
+            // Legacy explicit-trust CLI launches have no saved profile ID:
+            // honor the Agent default route, never inherit an ambient proxy.
+            litshop_network::resolve_device_route(&litshop_network::ProxyTarget::AgentDefault)?
+                .apply_to_command(&mut cmd)?;
         }
         let mut child = cmd
             .spawn()

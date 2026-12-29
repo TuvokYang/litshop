@@ -209,7 +209,12 @@ impl AgentProfile {
         let program=canonical_program(&self.program)?;
         let sha256=hash_executable(&program)?;
         let (cwd,cwd_fingerprint)=review_cwd(self.cwd.as_deref())?;
-        Ok(AgentLaunchReview{profile:self.clone(),program,sha256,cwd,cwd_fingerprint})
+        // Existing saved profiles remain loadable so users can migrate any
+        // old proxy environment references to the dedicated network settings.
+        ensure!(!self.environment_refs.iter().any(|name|litshop_network::is_proxy_env_name(name)),
+            "Proxy environment references conflict with module routing; remove them and configure Network settings");
+        let network=litshop_network::resolve_device_route(&litshop_network::ProxyTarget::Agent(self.id.clone()))?;
+        Ok(AgentLaunchReview{profile:self.clone(),program,sha256,cwd,cwd_fingerprint,network})
     }
 }
 /// Exact immutable review snapshot, never serialized, granting nothing by itself.
@@ -220,6 +225,7 @@ pub struct AgentLaunchReview {
     sha256: String,
     cwd: Option<PathBuf>,
     cwd_fingerprint: Option<String>,
+    network: litshop_network::ResolvedRoute,
 }
 impl AgentLaunchReview {
     pub fn profile(&self)->&AgentProfile{&self.profile}
@@ -230,6 +236,9 @@ impl AgentLaunchReview {
     /// Absent for the default disposable workspace. This is not authorization
     /// to open a path supplied by an imported conversation.
     pub fn cwd_fingerprint(&self)->Option<&str>{self.cwd_fingerprint.as_deref()}
+    pub fn network_route(&self)->&litshop_network::ResolvedRoute{&self.network}
+    /// Sanitized exact routing information for the launch confirmation.
+    pub fn network_summary(&self)->String{self.network.summary()}
     pub(crate) fn reverify_cwd(&self)->Result<()> {
         let (cwd,fingerprint)=review_cwd(self.profile.cwd.as_deref())?;
         ensure!(cwd==self.cwd&&fingerprint==self.cwd_fingerprint,"Reviewed agent directory identity changed; review again");
@@ -240,6 +249,8 @@ impl AgentLaunchReview {
         ensure!(canonical_program(&self.profile.program)?==self.program,"Reviewed agent executable path changed; review again");
         ensure!(hash_executable(&self.program)?==self.sha256,"Reviewed agent executable content changed; review again");
         self.reverify_cwd()?;
+        let current=litshop_network::resolve_device_route(&litshop_network::ProxyTarget::Agent(self.profile.id.clone()))?;
+        ensure!(current==self.network,"Reviewed agent network route changed; review again");
         Ok(())
     }
 }
