@@ -1,10 +1,11 @@
-//! In-process native research tools. No HTTP, MCP, bearer, or external process authority.
+//! In-process native research tools. Public discovery requires separate reviewed network authority; no MCP, bearer or external process authority.
 use anyhow::{anyhow, bail, ensure, Context, Result};
 pub mod tool_runtime;
 pub mod study_project;
 pub mod study_scheduler;
 pub mod study_tools;
 mod research_session;
+pub mod public_search;
 pub use research_session::ResearchSessionLease;
 pub mod study_workspace;
 pub mod study_workspace_tools;

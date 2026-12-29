@@ -30,9 +30,10 @@ pub const WORKSPACE_READ_TOOLS: &[&str] = &[
 pub const WORKSPACE_WRITE_TOOLS: &[&str] = &[
     "create_workspace_directory", "write_workspace_file", "delete_workspace_file", "restore_workspace_file",
 ];
+pub const PUBLIC_NETWORK_TOOLS: &[&str] = &["search_public_literature"];
 pub fn known_research_tool(name:&str)->bool{
     LEGACY_READ_TOOLS.contains(&name)||LEGACY_WRITE_TOOLS.contains(&name)||PROJECT_READ_TOOLS.contains(&name)
-        ||WORKSPACE_READ_TOOLS.contains(&name)||WORKSPACE_WRITE_TOOLS.contains(&name)
+        ||WORKSPACE_READ_TOOLS.contains(&name)||WORKSPACE_WRITE_TOOLS.contains(&name)||PUBLIC_NETWORK_TOOLS.contains(&name)
 }
 fn deserialize_tool_ceiling<'de,D:serde::Deserializer<'de>>(d:D)->std::result::Result<Option<BTreeSet<String>>,D::Error>{
     let input=Vec::<String>::deserialize(d)?;
@@ -602,8 +603,9 @@ mod tests {
         assert!(AgentRegistry::load(&path)?.profiles[0].tool_ceiling().is_empty());
         assert!(PROJECT_READ_TOOLS.iter().all(|n| known_research_tool(n) && !names.contains(*n)));
         assert!(WORKSPACE_READ_TOOLS.iter().chain(WORKSPACE_WRITE_TOOLS).all(|n|known_research_tool(n)&&!names.contains(*n)));
+        assert!(PUBLIC_NETWORK_TOOLS.iter().all(|n| known_research_tool(n) && !names.contains(*n)));
         let explicit: BTreeSet<String> = PROJECT_READ_TOOLS.iter().chain(WORKSPACE_READ_TOOLS)
-            .chain(WORKSPACE_WRITE_TOOLS).map(|n|n.to_string()).collect();
+            .chain(WORKSPACE_WRITE_TOOLS).chain(PUBLIC_NETWORK_TOOLS).map(|n|n.to_string()).collect();
         value["research_tools"]=serde_json::to_value(&explicit)?;
         fs::write(&path,serde_json::to_vec(&serde_json::json!({"format_version":FORMAT,"profiles":[value.clone()]}))?)?;
         assert_eq!(AgentRegistry::load(&path)?.profiles[0].tool_ceiling(),explicit);

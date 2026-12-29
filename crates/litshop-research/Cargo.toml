@@ -6,6 +6,8 @@ edition = "2021"
 [dependencies]
 anyhow = "1"
 base64 = "0.22.1"
+litshop-capture = { path = "../litshop-capture" }
+litshop-network = { path = "../litshop-network" }
 litshop-core = { path = "../litshop-core" }
 litshop-pdf = { path = "../litshop-pdf" }
 litshop-publication = { path = "../litshop-publication" }

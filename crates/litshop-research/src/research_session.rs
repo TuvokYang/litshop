@@ -3,7 +3,7 @@
 //! no MCP server, token, global registry or external path is registered.
 use crate::{
     study_tools::StudyToolLease, study_workspace_tools::StudyWorkspaceToolLease,
-    NativeResearchLease,
+    NativeResearchLease, public_search::PublicSearchLease,
 };
 use anyhow::{bail, ensure, Result};
 use serde_json::Value;
@@ -13,6 +13,7 @@ pub struct ResearchSessionLease {
     literature: Option<NativeResearchLease>,
     project: Option<StudyToolLease>,
     workspace: Option<StudyWorkspaceToolLease>,
+    public_search: Option<PublicSearchLease>,
     definitions: Vec<Value>,
     names: Vec<String>,
 }
@@ -36,8 +37,18 @@ impl ResearchSessionLease {
         project: Option<StudyToolLease>,
         workspace: Option<StudyWorkspaceToolLease>,
     ) -> Result<Self> {
+        Self::with_public_search(literature,project,workspace,None)
+    }
+
+    /// Separate network approval never grants local literature, workspace or scheduler authority.
+    pub fn with_public_search(
+        literature: Option<NativeResearchLease>,
+        project: Option<StudyToolLease>,
+        workspace: Option<StudyWorkspaceToolLease>,
+        public_search: Option<PublicSearchLease>,
+    ) -> Result<Self> {
         ensure!(
-            literature.is_some() || project.is_some(),
+            literature.is_some() || project.is_some() || public_search.is_some(),
             "research consent required"
         );
         if let Some(workspace) = &workspace {
@@ -79,6 +90,10 @@ impl ResearchSessionLease {
             definitions.extend_from_slice(workspace.tool_definitions());
             names.extend_from_slice(workspace.tool_names());
         }
+        if let Some(search) = &public_search {
+            definitions.extend_from_slice(search.tool_definitions());
+            names.extend_from_slice(search.tool_names());
+        }
         ensure!(
             !names.is_empty() && names.len() <= 64 && names.len() == definitions.len(),
             "empty or oversized research session catalog"
@@ -102,6 +117,7 @@ impl ResearchSessionLease {
             literature,
             project,
             workspace,
+            public_search,
             definitions,
             names,
         };
@@ -141,6 +157,7 @@ impl ResearchSessionLease {
             .as_ref()
             .map(StudyWorkspaceToolLease::scope_details)
     }
+    pub fn has_public_search(&self) -> bool { self.public_search.is_some() }
     pub fn has_workspace(&self) -> bool {
         self.workspace.is_some()
     }
@@ -152,6 +169,7 @@ impl ResearchSessionLease {
         self.literature.as_ref().is_none_or(|l| l.is_live())
             && self.project.as_ref().is_none_or(|p| p.is_locally_live())
             && self.workspace.as_ref().is_none_or(|w| w.is_locally_live())
+            && self.public_search.as_ref().is_none_or(PublicSearchLease::is_live)
     }
     /// Exact current grant guard used both before and after each dispatch;
     /// the transports must also check this before sending data.
@@ -165,6 +183,7 @@ impl ResearchSessionLease {
     pub fn revoke(&self) -> Result<()> {
         // Revoke workspace first: its pending owner callback must not
         // race a potentially blocking literature audit write.
+        if let Some(search) = &self.public_search { search.revoke(); }
         let workspace = self
             .workspace
             .as_ref()
@@ -218,6 +237,8 @@ impl ResearchSessionLease {
             .filter(|w| w.tool_names().iter().any(|n| n == name))
         {
             workspace.call_with_guards(name, args, grant_current, &|| self.authorized())?
+        } else if let Some(search) = &self.public_search {
+            search.call(name,args,&|| grant_current() && self.authorized())?
         } else {
             bail!("tool is not authorized")
         };

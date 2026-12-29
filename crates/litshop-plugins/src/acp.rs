@@ -77,8 +77,8 @@ impl AcpNativeTools {
         // Old literature-only callers retain their exact behavior. Workspace
         // calls must explicitly pass the current turn guard into the typed
         // dispatcher (in particular after a blocking owner approval).
-        ensure!(!definitions.iter().any(|d|d["name"].as_str().is_some_and(crate::workspace_wire::is_workspace_tool)),
-            "Workspace tools require the guarded native dispatcher");
+        ensure!(!definitions.iter().any(|d|d["name"].as_str().is_some_and(|n|crate::workspace_wire::is_workspace_tool(n)||crate::public_search_wire::is_public_search_tool(n))),
+            "Workspace and public network tools require the guarded native dispatcher");
         Self::new_guarded(definitions,move |name,args,_guard|dispatch(name,args))
     }
 
@@ -697,6 +697,9 @@ impl AcpClient {
                 ensure!(self.native_calls.len()<256 && self.native_calls.insert(call_id.to_owned()),"Duplicate native call or call budget exhausted");
                 if crate::workspace_wire::is_workspace_tool(name) {
                     crate::workspace_wire::validate(name,args)?;
+                }
+                if crate::public_search_wire::is_public_search_tool(name) {
+                    crate::public_search_wire::validate(args)?;
                 }
                 accepted=Some((call_id.to_owned(),name.to_owned()));
                 on_event(AcpEvent::NativeResearchTool {call_id:call_id.to_owned(),name:name.to_owned(),phase:NativeResearchPhase::Running});
