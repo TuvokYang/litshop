@@ -1,0 +1,303 @@
+//! Owner-side project consent. The selected project is a draft binding, never
+//! process data. Only explicitly allowed native tool calls can disclose the
+//! immutable reviewed retained citation snapshot; live literature is a separate
+//! grant and is always intersected with currently active reference identities.
+use super::*;
+use litshop_research::{
+    study_project::{ReferenceStatus, StudyProject, StudySnapshot},
+    study_tools::StudyToolReview, ResearchGrantReview, ResearchHost, ResearchSessionLease,
+};
+use serde_json::{json, Value};
+use std::path::Path;
+
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(super) struct ProjectBinding {
+    pub(super) root: PathBuf,
+    pub(super) id: String,
+    pub(super) generation: u64,
+    pub(super) name: String,
+}
+impl ProjectBinding {
+    pub(super) fn from_snapshot(root:&Path,snapshot:&StudySnapshot)->Self{
+        Self{root:root.to_owned(),id:snapshot.id.clone(),generation:snapshot.generation,name:snapshot.name.clone()}
+    }
+}
+
+pub(super) struct SessionReview{
+    pub(super) mode:ResearchMode,
+    pub(super) binding:Option<ProjectBinding>,
+    literature:Option<ResearchGrantReview>,
+    project:Option<StudyToolReview>,
+    pub(super) prompt:String,
+    project_disclosure:Option<Value>,
+}
+impl SessionReview{
+    pub(super) fn definitions(&self)->Vec<Value>{
+        let mut defs=self.literature.as_ref().map(ResearchGrantReview::tool_definitions).unwrap_or_default();
+        if let Some(project)=&self.project {defs.extend_from_slice(project.tool_definitions());}
+        defs
+    }
+    pub(super) fn owner_scope(&self,mode:ResearchMode)->Result<Value>{
+        Ok(json!({
+            "mode":i18n::text(mode.key()),
+            "session":self.literature.as_ref().map(|g|g.session_label()).or_else(||self.project.as_ref().map(|g|g.session_label())),
+            "scopes":self.literature.as_ref().map(|g|g.scope()),
+            "library_scope":self.literature.as_ref().map(|g|g.scope_details()),
+            "tools":self.definitions().iter().map(|d|d["name"].clone()).collect::<Vec<_>>()
+        }))
+    }
+    pub(super) fn owner_project(&self)->Result<Option<Value>>{
+        Ok(self.project_disclosure.clone())
+    }
+    pub(super) fn approve(self,host:Option<&ResearchHost>)->Result<ResearchSessionLease>{
+        // Consume both reviews before constructing one capability. A failed
+        // second approval cannot leave a shared or externally usable lease.
+        let project=self.project.map(|g|g.approve(true)).transpose()?;
+        let literature=self.literature.map(|g|host.context(i18n::text("research.service-required"))?.issue(g,true)).transpose()?;
+        ResearchSessionLease::new(literature,project)
+    }
+}
+
+fn attached_ids(snapshot:&StudySnapshot)->BTreeSet<String>{
+    snapshot.references.iter().filter_map(|r|r.current())
+        .filter(|version|version.status==ReferenceStatus::Attached)
+        .map(|version|version.literature.unit_id.clone()).collect()
+}
+
+fn project_tool_names(profile:&AgentProfile,mode:ResearchMode)->BTreeSet<String>{
+    if mode==ResearchMode::None{return BTreeSet::new();}
+    let ceiling=profile.tool_ceiling();
+    litshop_research::study_tools::study_tool_registry().iter().map(|d|d.name)
+        .filter(|name|ceiling.contains(*name)&&(!mode.xml()||litshop_plugins::research_xml::XML_RESEARCH_TOOLS.contains(name)))
+        .map(str::to_owned).collect()
+}
+
+/// The exact owner-visible projection of what the enabled project tools may
+/// return (including every retained historical citation, when that tool is
+/// enabled). A library path or workspace path is never part of this document
+/// or the agent prompt. No silent truncation: outer launch-review byte limit
+/// denies an oversized preview rather than authorizing invisible data.
+fn project_disclosure(snapshot:&StudySnapshot,names:&[String],definitions:&[Value])->Result<Value>{
+    let has=|name:&str|names.iter().any(|n|n==name);
+    let mut value=json!({
+        "project_id":snapshot.id,"generation":snapshot.generation,
+        "active_literature_reference_ids":attached_ids(snapshot),
+        "tools":definitions,
+        "scope":"retained_reviewed_snapshot",
+        "data_is_untrusted":true
+    });
+    if has("get_study_project"){
+        value["project_metadata"]=json!({"name":snapshot.name,"description":snapshot.description,"reference_count":snapshot.references.len()});
+    }
+    if has("list_study_references"){
+        value["current_references"]=Value::Array(snapshot.references.iter().map(|r|
+            Ok(json!({"id":r.id,"history_count":r.history.len(),"current":r.current().context("invalid retained reference")?}))
+        ).collect::<Result<Vec<_>>>()?);
+    }
+    if has("get_study_reference"){
+        value["retained_history"]=serde_json::to_value(&snapshot.references)?;
+    }
+    Ok(value)
+}
+
+/// Immutable local request cloned once for the background launch review.
+pub(super) struct GrantPreparation {
+    pub(super) binding:LaunchReviewBinding,
+    pub(super) project_snapshot:Option<StudySnapshot>,
+    pub(super) library_root:PathBuf,
+    pub(super) host:Option<ResearchHost>,
+}
+impl GrantPreparation {
+    pub(super) fn prepare(self)->Result<SessionReview>{
+        let profile=&self.binding.profile;
+        let mode=self.binding.mode;
+        let scope=self.binding.scope;
+        let context=&self.binding.context;
+        let label=format!("Research {}",self.binding.local_id);
+        let mut combined=SessionReview{mode,binding:self.binding.project.clone(),literature:None,project:None,prompt:String::new(),project_disclosure:None};
+        if let Some(binding)=&self.binding.project{
+            // A project intersection is never a whole-library permission,
+            // even when the user chooses all currently attached references.
+            anyhow::ensure!(profile.allows_research(mode.write(),mode.xml(),false),i18n::text("agent.settings.policy-denied"));
+            let snapshot=self.project_snapshot.as_ref().context(i18n::text("research.project.required"))?;
+            anyhow::ensure!(ProjectBinding::from_snapshot(&binding.root,snapshot)==*binding,i18n::text("research.project.stale"));
+            let project=StudyProject::open(&binding.root,&self.library_root)?;
+            let names=project_tool_names(profile,mode);
+            let review=if names.is_empty(){StudyToolReview::prepare_scope_only(&project,&label)?}
+                else{StudyToolReview::prepare(&project,&label,&names)?};
+            anyhow::ensure!(review.snapshot()==snapshot,i18n::text("research.project.stale"));
+            if scope!=ResearchScopeChoice::ProjectOnly{
+                let literature_names=allowed_literature_tools(profile,mode,false)?;
+                if !literature_names.is_empty(){
+                    let ids=attached_ids(review.snapshot());
+                    anyhow::ensure!(!ids.is_empty(),i18n::text("research.project.no-active"));
+                    let host=self.host.as_ref().context(i18n::text("research.service-required"))?;
+                    combined.literature=Some(host.prepare_project_intersection(mode.write(),&label,scope.request(context)?,&ids,&literature_names)?);
+                }
+            }
+            combined.project=Some(review);
+        }else{
+            anyhow::ensure!(scope!=ResearchScopeChoice::ProjectOnly,i18n::text("research.project.required"));
+            let host=self.host.as_ref().context(i18n::text("research.service-required"))?;
+            let names=effective_tool_names(profile,mode,scope==ResearchScopeChoice::Library)?;
+            combined.literature=Some(host.prepare_restricted(mode.write(),&label,scope.request(context)?,&names)?);
+        }
+        anyhow::ensure!(!combined.definitions().is_empty(),i18n::text("agent.settings.tool-empty"));
+        // Reject excessively large disclosures before the foreground begins
+        // constructing a native review. Keep the exact document cached.
+        if let Some(project)=combined.project.as_ref(){
+            let visible=project_disclosure(project.snapshot(),project.tool_names(),project.tool_definitions())?;
+            anyhow::ensure!(serde_json::to_vec(&visible)?.len()<=112*1024,i18n::text("research.project.review-limit"));
+            combined.project_disclosure=Some(visible);
+        }
+        Ok(combined)
+    }
+}
+
+impl AgentWindow {
+    pub(super) fn toggle_project_grant(&mut self)->Result<()>{
+        let current=self.project_ui.current_binding();
+        let c=self.conversations.get_mut(&self.active).context("conversation missing")?;
+        anyhow::ensure!(!c.connected&&!c.busy&&c.messages.is_empty()&&c.local_history.is_none()&&c.research_mode!=ResearchMode::None,
+            i18n::text("research.new-only"));
+        match (&c.project_binding,&current){
+            (Some(old),Some(now)) if old!=now=>{
+                // Explicit stale-project button rebinds the current project,
+                // then requires a completely new launch review.
+                c.project_binding=current;
+                c.research_scope=ResearchScopeChoice::ProjectOnly;
+            }
+            (Some(_),_)=>{
+                c.project_binding=None;
+                c.research_scope=ResearchScopeChoice::ProjectOnly;
+                // Do not silently broaden a project-only scope to whole
+                // library. An owner must explicitly select a literature scope.
+            }
+            (None,Some(_))=>{
+                c.project_binding=current;
+                c.research_scope=ResearchScopeChoice::ProjectOnly;
+            }
+            (None,None)=>anyhow::bail!(i18n::text("research.project.select-first")),
+        }
+        self.clear_review();
+        Ok(())
+    }
+
+    pub(super) fn invalidate_project_bindings(&mut self)->bool{
+        let current=self.project_ui.current_binding();
+        // A stale draft keeps the old identity visible and cannot approve
+        // another project on its behalf. Invalidate a pending preparation
+        // only when it actually carries that draft, not unrelated reviews.
+        let pending=self.launch_review_job.as_ref().is_some_and(|j|!j.invalidated()&&j.binding.project.as_ref().is_some_and(|p|current.as_ref()!=Some(p)))
+            || self.grant_review.as_ref().is_some_and(|g|g.binding.as_ref().is_some_and(|p|current.as_ref()!=Some(p)));
+        if pending{self.clear_review();self.error=Some(i18n::text("research.project.stale").into());}
+        let mut changed=pending;
+        for c in self.conversations.values_mut(){
+            if c.research_lease.as_ref().is_some_and(|l|l.has_project())&&
+                c.project_binding.as_ref().is_some_and(|p|current.as_ref()!=Some(p)){
+                c.revoke_research();changed=true;
+            }
+        }
+        changed
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use litshop_research::study_project::{LiteratureSnapshot,ReferenceEvent,ReferenceVersion,StudyReference};
+    fn snapshot()->StudySnapshot {
+        let reference=|id:&str,status:ReferenceStatus,title:&str|StudyReference{
+            id:id.into(),history:vec![ReferenceVersion{generation:1,status,event:ReferenceEvent::Link,literature:LiteratureSnapshot{
+                unit_id:id.into(),revision:2,title:title.into(),doi:Some("10.1234/evidence".into()),url:Some("https://example.test/retained".into()),
+                creators:vec!["Author".into()],date:None,publication:None,item_type:None
+            }}]
+        };
+        StudySnapshot{id:"study".into(),name:"exact owner project".into(),description:"confidential metadata".into(),generation:3,
+            references:vec![reference("live",ReferenceStatus::Attached,"attached"),reference("gone",ReferenceStatus::Missing,"retained"),reference("detached",ReferenceStatus::Detached,"historical")]}
+    }
+    #[test]
+    fn exact_project_disclosure_distinguishes_metadata_current_history_and_live_scope(){
+        let s=snapshot();
+        assert_eq!(attached_ids(&s),BTreeSet::from(["live".into()]));
+        let plain=project_disclosure(&s,&["get_study_project".into()],&[]).unwrap();
+        assert_eq!(plain["project_metadata"]["description"],"confidential metadata");
+        assert!(plain.get("current_references").is_none()&&plain.get("retained_history").is_none());
+        let list=project_disclosure(&s,&["list_study_references".into()],&[]).unwrap();
+        assert_eq!(list["current_references"][1]["current"]["literature"]["title"],"retained");
+        assert_eq!(list["current_references"][2]["current"]["status"],"detached");
+        assert!(list.get("project_metadata").is_none()&&list.get("retained_history").is_none());
+        let detail=project_disclosure(&s,&["get_study_reference".into()],&[]).unwrap();
+        assert_eq!(detail["retained_history"],serde_json::to_value(&s.references).unwrap());
+        assert!(detail.get("project_metadata").is_none());
+        assert_eq!(detail["active_literature_reference_ids"],json!(["live"]));
+        let scope_only=project_disclosure(&s,&[],&[]).unwrap();
+        assert!(scope_only.get("project_metadata").is_none()&&scope_only.get("retained_history").is_none());
+        assert!(scope_only.get("root").is_none()&&scope_only.get("workspace").is_none());
+    }
+    #[test]
+    fn project_review_native_and_xml_scope_are_exact_and_stale_state_is_denied()->Result<()>{
+        use litshop_core::Library;
+        let td=tempfile::tempdir()?;
+        let library_path=td.path().join("library");
+        let mut library=Library::open(&library_path)?;
+        let live=library.create("Live associated")?;
+        let gone=library.create_with_metadata("Missing associated",litshop_core::Metadata{
+            doi:Some("10.1234/missing".into()),url:Some("https://example.test/missing".into()),..Default::default()
+        })?;
+        let unrelated=library.create("Unrelated private")?;
+        let project=StudyProject::create(&td.path().join("projects"),&library_path,"Reviewed fixture","Independent study")?;
+        let initial=project.snapshot()?;
+        let linked=project.link(initial.generation,LiteratureSnapshot::from_manifest(&library.load(&live)?)?)?;
+        let linked=project.link(linked.generation,LiteratureSnapshot::from_manifest(&library.load(&gone)?)?)?;
+        let reference=linked.references.iter().find(|r|r.current().unwrap().literature.unit_id==gone).unwrap().id.clone();
+        let current=project.mark_missing(linked.generation,&reference)?;
+        let mut profile=AgentProfile::new("fixture".into(),td.path().join("agent.exe"))?;
+        profile.research_access=ResearchAccess::ReadWrite;
+        profile.research_tools=Some(BTreeSet::from(["get_study_project".into(),"list_study_references".into(),"get_study_reference".into(),"get_item".into(),"add_item".into()]));
+        // No library-host access for metadata-only; no whole-library permission.
+        assert!(!profile.allow_library_scope);
+        let binding=LaunchReviewBinding{local_id:"1".into(),profile:profile.clone(),mode:ResearchMode::XmlRead,scope:ResearchScopeChoice::ProjectOnly,
+            project:Some(ProjectBinding::from_snapshot(project.root(),&current)),context:ResearchContext::default(),test:false,history:None};
+        let meta=GrantPreparation{binding:binding.clone(),project_snapshot:Some(current.clone()),library_root:library_path.clone(),host:None}.prepare()?;
+        let owner=meta.owner_project()?.unwrap();
+        assert_eq!(owner["generation"],current.generation);
+        assert!(owner.to_string().contains("10.1234/missing"));
+        let defs=meta.definitions();
+        assert_eq!(defs.len(),3);
+        let prompt=compose_research_prompt(ResearchMode::XmlRead,&defs,None)?;
+        assert!(prompt.contains("get_study_reference")&&!prompt.contains("10.1234/missing"));
+        let lease=meta.approve(None)?;
+        assert!(lease.has_project());
+        assert!(lease.call_tool("get_item",&json!({"id":live})).is_err());
+        assert!(lease.call_tool("get_study_reference",&json!({"id":reference})).unwrap().to_string().contains("10.1234/missing"));
+        let host=ResearchHost::new(library_path.clone(),|_|anyhow::bail!("unexpected write"))?;
+        let mut native=binding.clone();
+        native.mode=ResearchMode::NativeRead;
+        native.scope=ResearchScopeChoice::Selected;
+        native.context.selected_ids=BTreeSet::from([live.clone(),gone.clone(),unrelated.clone()]);
+        let review=GrantPreparation{binding:native,project_snapshot:Some(current.clone()),library_root:library_path.clone(),host:Some(host.clone())}.prepare()?;
+        assert_eq!(review.owner_scope(ResearchMode::NativeRead)?["library_scope"]["approved_ids"],json!([live.clone()]));
+        let combined=review.approve(Some(&host))?;
+        assert!(combined.call_tool("get_item",&json!({"id":unrelated})).is_err());
+        assert!(combined.call_tool("get_item",&json!({"id":gone})).is_err());
+        assert!(combined.call_tool("get_item",&json!({"id":live})).is_ok());
+        assert!(combined.call_tool("add_item",&json!({})).is_err());
+        project.update_metadata(current.generation,"Changed title","No longer reviewed")?;
+        assert!(!combined.authorized());
+        assert!(lease.call_tool("get_study_project",&json!({})).is_err());
+        assert!(GrantPreparation{binding,project_snapshot:Some(current),library_root:library_path,host:None}.prepare().is_err());
+        Ok(())
+    }
+    #[test]
+    fn project_names_explicit_default_off_and_never_broaden_literature(){
+        let p=AgentProfile::new("fixture".into(),std::env::current_dir().unwrap().join("agent.exe")).unwrap();
+        assert!(project_tool_names(&p,ResearchMode::NativeRead).is_empty());
+        let mut p=p;
+        p.research_access=ResearchAccess::ReadWrite;
+        p.research_tools=Some(BTreeSet::from(["get_study_reference".into(),"get_item".into(),"add_item".into()]));
+        assert_eq!(project_tool_names(&p,ResearchMode::NativeRead),BTreeSet::from(["get_study_reference".into()]));
+        assert_eq!(project_tool_names(&p,ResearchMode::XmlRead),BTreeSet::from(["get_study_reference".into()]));
+        assert_eq!(allowed_literature_tools(&p,ResearchMode::NativeWrite,false).unwrap(),BTreeSet::from(["get_item".into()]));
+    }
+}

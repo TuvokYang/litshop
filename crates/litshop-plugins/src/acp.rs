@@ -100,6 +100,7 @@ pub struct AcpSessionSetup {
     native: Option<AcpNativeTools>,
     system_prompt: Option<String>,
     guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
+    session_guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
 }
 impl AcpSessionSetup {
     pub fn new(
@@ -113,7 +114,7 @@ impl AcpSessionSetup {
                 "Invalid bounded research prompt"
             );
         }
-        Ok(Self { native, system_prompt, guard: None })
+        Ok(Self { native, system_prompt, guard: None, session_guard: None })
     }
 
     /// Compose guards instead of replacing an existing host revocation check.
@@ -128,11 +129,28 @@ impl AcpSessionSetup {
         self
     }
 
+    /// Session-wide data authority. Unlike the active-turn callback guard,
+    /// this also prevents stale reviewed setup or prompt text reaching the
+    /// remote Agent (including XML results supplied in a later prompt).
+    pub fn with_session_authority_guard(
+        mut self,
+        guard: impl Fn() -> bool + Send + Sync + 'static,
+    ) -> Self {
+        let previous = self.session_guard.take();
+        self.session_guard = Some(Arc::new(move || {
+            previous.as_ref().is_none_or(|check| check()) && guard()
+        }));
+        self
+    }
+    fn session_authorized(&self) -> bool {
+        self.session_guard.as_ref().is_none_or(|g| g())
+    }
     fn authorized(&self) -> bool {
-        self.guard.as_ref().is_none_or(|g| g())
+        self.session_authorized() && self.guard.as_ref().is_none_or(|g| g())
     }
 
     fn params(&self, caps: &Value, params: &mut Value) -> Result<()> {
+        ensure!(self.session_authorized(),"Reviewed research session authority unavailable");
         if let Some(native) = &self.native {
             ensure!(research_capability(caps), "Agent lacks direct native research tool extension");
             params["_meta"] = json!({(RESEARCH_EXTENSION): {
@@ -1192,6 +1210,7 @@ impl AcpClient {
             validate_config_choices(&options, choices)?;
             p["configOptions"] = serde_json::to_value(choices)?;
         }
+        ensure!(self.session_setup.session_authorized(),"Reviewed research session authority unavailable");
         let (result, _) = self.exchange("session/new", p, None, &mut |_| {})?;
         let Some(id) = result["sessionId"].as_str().map(str::to_owned) else {
             self.stop();
@@ -1258,6 +1277,7 @@ impl AcpClient {
         // Buffer the bounded history until the operation succeeds. Direct
         // callers and native-consent callers share this atomic replay boundary.
         let mut replay = Vec::new();
+        ensure!(self.session_setup.session_authorized(),"Reviewed research session authority unavailable");
         let (result, _) = self.exchange_events(
             "session/load",
             params,
@@ -1302,6 +1322,7 @@ impl AcpClient {
             validate_config_choices(&self.session_options(Some(id))?, choices)?;
             params["configOptions"] = serde_json::to_value(choices)?;
         }
+        ensure!(self.session_setup.session_authorized(),"Reviewed research session authority unavailable");
         let (result, _) = self.exchange("session/resume", params, Some(id), &mut |_| {})?;
         if !result.is_object() {
             self.stop();
@@ -1390,6 +1411,7 @@ impl AcpClient {
                 stop_reason: "cancelled".into(),
             });
         }
+        ensure!(self.session_setup.session_authorized(),"Reviewed research session authority unavailable");
         let mut params=json!({"sessionId":session_id,"prompt":[{"type":"text","text":text}]});
         if self.session_setup.native.is_some() && self.setup_consumed {
             params["_meta"]=json!({(RESEARCH_EXTENSION):{"turnId":uuid::Uuid::new_v4().to_string()}});
@@ -1588,6 +1610,27 @@ mod tests {
         assert!(setup.authorized());
         revoked.store(true, Ordering::Release);
         assert!(!setup.authorized());
+    }
+
+    #[test]
+    fn session_authority_guards_gate_setup_independently_of_active_turn() {
+        let live=Arc::new(AtomicBool::new(true));let guard=live.clone();
+        // A manager's active-turn guard is false while the owner-approved
+        // session is being attached. It must not prevent setup; only the
+        // distinct session-wide data authority determines setup/send.
+        let setup=AcpSessionSetup::new(None,Some("XML research instructions".into())).unwrap()
+            .with_session_authority_guard(move||guard.load(Ordering::Acquire))
+            .with_session_authority_guard(||true)
+            .with_authority_guard(||false);
+        let caps=json!({"sessionCapabilities":{"systemPrompt":{}}});
+        let mut params=json!({"mcpServers":[]});
+        assert!(setup.params(&caps,&mut params).is_ok());
+        assert!(params.get("systemPrompt").is_some());
+        assert!(!setup.authorized());
+        live.store(false,Ordering::Release);
+        let mut refused=json!({"mcpServers":[]});
+        assert!(setup.params(&caps,&mut refused).is_err());
+        assert_eq!(refused,json!({"mcpServers":[]}));
     }
 
     #[test]

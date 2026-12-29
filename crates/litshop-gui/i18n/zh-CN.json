@@ -11,6 +11,58 @@
     "compact": "审阅",
     "full": "打开待审阅操作"
   },
+  "research.scope.project-only": {
+    "compact": "资料",
+    "full": "仅授权当前项目保留的引用元数据，不读取实时文献库。"
+  },
+  "research.scope.project-all": {
+    "compact": "关联",
+    "full": "仅当前项目仍有效的关联文献，与授权范围取交集。"
+  },
+  "research.project.scope": {
+    "compact": "项目",
+    "full": "单独审批当前研究项目权限。"
+  },
+  "research.project.stale": {
+    "compact": "过期",
+    "full": "研究项目或版本已变化，请重新选择并审阅。"
+  },
+  "research.project.review": {
+    "compact": "项目",
+    "full": "项目"
+  },
+  "research.project.review-limit": {
+    "compact": "范围",
+    "full": "项目授权审阅内容超过显示上限，无法完整显示；请缩小项目或工具范围。"
+  },
+  "research.project.required": {
+    "compact": "项目",
+    "full": "请先选择并明确授权研究项目。"
+  },
+  "research.project.no-literature": {
+    "compact": "资料",
+    "full": "仅项目元数据，不包含实时文献授权。"
+  },
+  "research.project.no-active": {
+    "compact": "范围",
+    "full": "没有可授权的有效关联文献；请使用仅项目元数据。"
+  },
+  "research.project.select-first": {
+    "compact": "选择",
+    "full": "先在项目页面选择研究项目。"
+  },
+  "agent.tool.study-project": {
+    "compact": "项目",
+    "full": "读取已审阅项目元数据"
+  },
+  "agent.tool.study-list": {
+    "compact": "引用",
+    "full": "读取已审阅引用（含缺失和解除关联）"
+  },
+  "agent.tool.study-reference": {
+    "compact": "历史",
+    "full": "读取已审阅引用的保留历史"
+  },
   "research.scope.library": {
     "compact": "全库",
     "full": "全部当前文献"
@@ -29,7 +81,7 @@
   },
   "research.scope.review": {
     "compact": "权限",
-    "full": "文献工具授权范围"
+    "full": "工具"
   },
   "research.write.job": {
     "compact": "写入",
@@ -57,23 +109,23 @@
   },
   "research.none": {
     "compact": "无权",
-    "full": "不授权文献工具"
+    "full": "不授权研究工具"
   },
   "research.native-read": {
     "compact": "原读",
-    "full": "原生工具 · 文献只读"
+    "full": "原生工具 · 只读"
   },
   "research.native-write": {
     "compact": "原写",
-    "full": "原生工具 · 文献读写申请"
+    "full": "原生工具 · 读写申请"
   },
   "research.xml-read": {
     "compact": "标读",
-    "full": "XML · 文献只读"
+    "full": "XML · 只读"
   },
   "research.xml-write": {
     "compact": "标写",
-    "full": "XML · 文献读写申请"
+    "full": "XML · 读写申请"
   },
   "research.new-only": {
     "compact": "新建",
@@ -85,7 +137,7 @@
   },
   "research.revoked": {
     "compact": "撤权",
-    "full": "文献权限不可用或已撤销，请新建会话"
+    "full": "研究权限不可用或已撤销，请新建会话"
   },
   "research.call-failed": {
     "compact": "失败",
@@ -93,11 +145,11 @@
   },
   "research.sent-result": {
     "compact": "结果",
-    "full": "已发送审阅的文献工具结果"
+    "full": "已发送审阅的工具结果"
   },
   "research.call-review": {
     "compact": "审阅",
-    "full": "审阅 XML 文献工具调用"
+    "full": "审阅 XML 工具调用"
   },
   "research.call-warning": {
     "compact": "核验",
@@ -6637,7 +6689,7 @@
   },
   "research.card.arguments": {
     "compact": "参数",
-    "full": "完整调用参数"
+    "full": "参数"
   },
   "research.card.result": {
     "compact": "结果",
@@ -8098,5 +8150,241 @@
   "library.transfer.confirm": {
     "compact": "同意",
     "full": "确认将当前库合并到所选目标库"
+  },
+  "study.task.board": {
+    "compact": "任务",
+    "full": "研究任务工作台"
+  },
+  "study.task.back": {
+    "compact": "返回",
+    "full": "返回研究项目"
+  },
+  "study.task.close-busy": {
+    "compact": "繁忙",
+    "full": "请等待运行中的任务和审查结束后返回。"
+  },
+  "study.task.active-count": {
+    "compact": "运行",
+    "full": "{count} 个运行中的任务"
+  },
+  "study.task.goal": {
+    "compact": "目标",
+    "full": "研究目标"
+  },
+  "study.task.initialize": {
+    "compact": "新建",
+    "full": "初始化共享任务计划"
+  },
+  "study.task.init-hint": {
+    "compact": "说明",
+    "full": "创建项目任务历史。每个任务必须明确授权才会启动。"
+  },
+  "study.task.add": {
+    "compact": "新建",
+    "full": "新建研究任务"
+  },
+  "study.task.history": {
+    "compact": "历史",
+    "full": "只追加的任务历史"
+  },
+  "study.task.cap": {
+    "compact": "并行",
+    "full": "并行任务上限"
+  },
+  "study.task.choose": {
+    "compact": "选择",
+    "full": "选择一个研究任务"
+  },
+  "study.task.choose-agent": {
+    "compact": "助手",
+    "full": "选择已启用的 Agent 配置"
+  },
+  "study.task.identifier": {
+    "compact": "编号",
+    "full": "任务标识"
+  },
+  "study.task.revision": {
+    "compact": "修订",
+    "full": "修订版本"
+  },
+  "study.task.prompt": {
+    "compact": "提示",
+    "full": "任务提示词"
+  },
+  "study.task.output": {
+    "compact": "输出",
+    "full": "已记录的输出（不可信）"
+  },
+  "study.task.dependencies": {
+    "compact": "依赖",
+    "full": "依赖任务（必须先成功）"
+  },
+  "study.task.dependency": {
+    "compact": "依赖",
+    "full": "切换执行依赖"
+  },
+  "study.task.dep-count": {
+    "compact": "已选",
+    "full": "已选 {count} 项依赖"
+  },
+  "study.task.parent": {
+    "compact": "父项",
+    "full": "父任务（仅分类）"
+  },
+  "study.task.none": {
+    "compact": "无项",
+    "full": "无"
+  },
+  "study.task.blocked": {
+    "compact": "阻塞",
+    "full": "等待有效依赖结果。"
+  },
+  "study.task.title": {
+    "compact": "标题",
+    "full": "任务标题"
+  },
+  "study.task.reason": {
+    "compact": "原因",
+    "full": "此次持久化变更的原因"
+  },
+  "study.task.retain-history": {
+    "compact": "保留",
+    "full": "保留原有任务记录与历史。"
+  },
+  "study.task.confirm": {
+    "compact": "确认",
+    "full": "确认任务变更"
+  },
+  "study.task.run": {
+    "compact": "运行",
+    "full": "准备精确启动审查"
+  },
+  "study.task.cancel": {
+    "compact": "取消",
+    "full": "取消待执行任务"
+  },
+  "study.task.stop": {
+    "compact": "停止",
+    "full": "请求停止此任务尝试"
+  },
+  "study.task.invalidate": {
+    "compact": "失效",
+    "full": "标记为失效并保留历史"
+  },
+  "study.task.retry": {
+    "compact": "重试",
+    "full": "明确重试任务"
+  },
+  "study.task.preparing": {
+    "compact": "审查",
+    "full": "正在准备精确的程序与任务审查…"
+  },
+  "study.task.launch-review": {
+    "compact": "审查",
+    "full": "授权此次精确任务尝试"
+  },
+  "study.task.profile": {
+    "compact": "配置",
+    "full": "Agent 配置与修订"
+  },
+  "study.task.program": {
+    "compact": "程序",
+    "full": "规范化可执行文件"
+  },
+  "study.task.hash": {
+    "compact": "校验",
+    "full": "可执行文件 SHA-256"
+  },
+  "study.task.args": {
+    "compact": "参数",
+    "full": "精确的命令参数"
+  },
+  "study.task.auxiliary": {
+    "compact": "输入",
+    "full": "已审查的辅助输入校验值"
+  },
+  "study.task.route": {
+    "compact": "网络",
+    "full": "已审查网络路由（仅配置，不强制隔离）"
+  },
+  "study.task.auth": {
+    "compact": "认证",
+    "full": "允许已审查的配置认证"
+  },
+  "study.task.auth-allowed": {
+    "compact": "允许",
+    "full": "明确允许配置认证"
+  },
+  "study.task.auth-denied": {
+    "compact": "拒绝",
+    "full": "不允许配置认证"
+  },
+  "study.task.env": {
+    "compact": "变量",
+    "full": "环境变量引用（仅名称）"
+  },
+  "study.task.auth-home": {
+    "compact": "认证",
+    "full": "持久化隔离认证目录"
+  },
+  "study.task.scope": {
+    "compact": "范围",
+    "full": "工具范围与隔离"
+  },
+  "study.task.scope-value": {
+    "compact": "无项",
+    "full": "不授予文献、项目或工作区工具权限。使用临时工作目录；Agent 可执行程序没有操作系统级沙箱。"
+  },
+  "study.task.outbound": {
+    "compact": "发送",
+    "full": "完整发送的任务提示词与依赖结果"
+  },
+  "study.task.review-hint": {
+    "compact": "说明",
+    "full": "仅授权此次精确修订和提示词；已记录结果为不可信证据。"
+  },
+  "study.task.confirm-run": {
+    "compact": "启动",
+    "full": "授权并启动一次任务"
+  },
+  "study.task.pending": {
+    "compact": "待办",
+    "full": "待执行"
+  },
+  "study.task.claimed": {
+    "compact": "领取",
+    "full": "已领取"
+  },
+  "study.task.running": {
+    "compact": "运行",
+    "full": "运行中"
+  },
+  "study.task.succeeded": {
+    "compact": "成功",
+    "full": "成功"
+  },
+  "study.task.failed": {
+    "compact": "失败",
+    "full": "失败"
+  },
+  "study.task.cancelled": {
+    "compact": "取消",
+    "full": "已取消"
+  },
+  "study.task.interrupted": {
+    "compact": "中断",
+    "full": "已中断，必须明确重试"
+  },
+  "study.task.invalidated": {
+    "compact": "失效",
+    "full": "已失效（保留）"
+  },
+  "study.task.options": {
+    "compact": "选项",
+    "full": "精确 ACP 会话选项"
+  },
+  "study.task.timeout": {
+    "compact": "超时",
+    "full": "Agent 超时秒数"
   }
 }

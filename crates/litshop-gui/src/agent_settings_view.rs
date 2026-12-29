@@ -30,6 +30,8 @@ fn tool_label(name:&str)->Option<&'static str>{
         "get_verified_excerpt"=>"agent.tool.excerpt","get_attachment_info"=>"agent.tool.attachment",
         "get_attachment_excerpt"=>"agent.tool.attachment-text","add_note"=>"agent.tool.note",
         "update_tags"=>"agent.tool.tags","update_item"=>"agent.tool.metadata","add_item"=>"agent.tool.create",
+        "get_study_project"=>"agent.tool.study-project","list_study_references"=>"agent.tool.study-list",
+        "get_study_reference"=>"agent.tool.study-reference",
         _=>return None,
     })
 }
@@ -293,17 +295,22 @@ impl AgentWindow{
             }menu
         });
         let mut catalogue=div().flex().flex_col();
-        let read=litshop_research::research_tool_catalog(false,true).into_iter().filter_map(|v|v["name"].as_str().map(str::to_owned)).collect::<BTreeSet<_>>();
+        let project_tools=litshop_research::study_tools::study_tool_registry();
+        let mut read=litshop_research::research_tool_catalog(false,true).into_iter().filter_map(|v|v["name"].as_str().map(str::to_owned)).collect::<BTreeSet<_>>();
+        read.extend(project_tools.iter().map(|t|t.name.to_owned()));
+        let mut tools=litshop_research::research_tool_catalog(true,true);
+        tools.extend(project_tools.iter().map(|t|t.definition()));
         // Always render the actual complete catalog; grouped scope/access/
         // transport remains a second ceiling, not a substitute for switches.
-        for (i,item) in litshop_research::research_tool_catalog(true,true).into_iter().enumerate(){
+        for (i,item) in tools.into_iter().enumerate(){
             let Some(name)=item["name"].as_str()else{continue};
             let Some(label)=tool_label(name)else{continue};
             let readonly=read.contains(name);
+            let project=project_tools.iter().any(|t|t.name==name);
             let allowed=litshop_plugins::agent_profiles::known_research_tool(name)
                 &&self.form.access!=ResearchAccess::Off&&(readonly||self.form.access==ResearchAccess::ReadWrite)
                 &&(name!="add_item"||self.form.whole_library)
-                &&(self.form.transport!=ResearchTransport::Xml||litshop_plugins::research_xml::XML_LITERATURE_TOOLS.contains(&name));
+                &&(self.form.transport!=ResearchTransport::Xml||litshop_plugins::research_xml::XML_RESEARCH_TOOLS.contains(&name));
             let selected=self.form.tools.contains(name);
             let toggle_name=name.to_owned();
             let control=onoff(("agent-tool-ceiling",i),selected).when(!allowed,|d|d.opacity(0.45));
@@ -317,7 +324,7 @@ impl AgentWindow{
                 .child(div().flex_1().min_w_0().flex().flex_col().gap_1()
                     .child(div().text_sm().child(i18n::text(label)))
                     .child(muted(name.to_owned())))
-                .child(status_chip(if !allowed{"agent.settings.tool-blocked"}else if readonly{"agent.settings.read"}else{"agent.settings.confirm"}))
+                .child(status_chip(if !allowed{"agent.settings.tool-blocked"}else if project{"research.project.scope"}else if readonly{"agent.settings.read"}else{"agent.settings.confirm"}))
                 .child(control));
         }
         catalogue=catalogue.child(div().px_3().py_2().child(muted(i18n::text("agent.settings.tool-note"))));

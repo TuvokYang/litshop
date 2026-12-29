@@ -1,9 +1,10 @@
 //! Mediated, project-owned research files. No execution, absolute-path tool
-//! inputs, or direct Agent filesystem authority. Linux only until equivalent
-//! handle-relative operations can be verified on another platform.
+//! inputs, or direct Agent filesystem authority. Linux and conservatively
+//! guarded Windows NTFS backends; other platforms fail closed.
 //!
 //! Exclusive leases serialize cooperating Litshop writers. Private ownership,
-//! O_NOFOLLOW/openat2 and mount-boundary checks reject unsafe paths. A separate
+//! Linux O_NOFOLLOW/openat2 and mount-boundary checks, or Windows pinned
+//! handle-relative NTFS access and private ACLs, reject unsafe paths. A separate
 //! process running as the same OS user is not an adversary this API can fence:
 //! no ordinary file API provides a hash-conditional rename against that actor.
 //! Such concurrent changes are detected where possible; displaced data remains
@@ -181,15 +182,17 @@ pub struct WorkspaceRootReview {
     project_id: Uuid,
     path: PathBuf,
     literature: PathBuf,
-    #[cfg(target_os = "linux")]
-    root: linux::RootBinding,
+    #[cfg(any(target_os = "linux", windows))]
+    root: platform::RootBinding,
 }
 impl WorkspaceRootReview {
+    /// Low-level owner-only root selection. For a persisted study project
+    /// use StudyProject::review_workspace(), never a tool-provided root.
     pub fn new(project_id: Uuid, root: &Path, literature_root: &Path) -> Result<Self> {
         ensure!(!project_id.is_nil(), "invalid project ID");
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
-            let binding = linux::RootBinding::inspect(root, literature_root)?;
+            let binding = platform::RootBinding::inspect(root, literature_root)?;
             Ok(Self {
                 project_id,
                 path: root.to_owned(),
@@ -197,7 +200,7 @@ impl WorkspaceRootReview {
                 root: binding,
             })
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = (root, literature_root);
             bail!("secure workspace operations are not yet supported on this platform")
@@ -214,11 +217,11 @@ impl WorkspaceRootReview {
     }
     pub fn approve(self, approved: bool, rights: WorkspaceRights) -> Result<WorkspaceLease> {
         ensure!(approved, "workspace root approval required");
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
-            linux::acquire(self, rights)
+            platform::acquire(self, rights)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = rights;
             bail!("secure workspace operations are not yet supported on this platform")
@@ -230,10 +233,10 @@ pub struct WriteReview {
     receipt: MutationReceipt,
     lease_id: Uuid,
     data: Vec<u8>,
-    #[cfg(target_os = "linux")]
-    expected: Option<linux::Snapshot>,
-    #[cfg(target_os = "linux")]
-    parent_id: (u64, u64),
+    #[cfg(any(target_os = "linux", windows))]
+    expected: Option<platform::Snapshot>,
+    #[cfg(any(target_os = "linux", windows))]
+    parent_id: platform::Identity,
 }
 impl WriteReview {
     pub fn receipt(&self) -> &MutationReceipt {
@@ -246,10 +249,10 @@ impl WriteReview {
 pub struct DeleteReview {
     receipt: MutationReceipt,
     lease_id: Uuid,
-    #[cfg(target_os = "linux")]
-    expected: linux::Snapshot,
-    #[cfg(target_os = "linux")]
-    parent_id: (u64, u64),
+    #[cfg(any(target_os = "linux", windows))]
+    expected: platform::Snapshot,
+    #[cfg(any(target_os = "linux", windows))]
+    parent_id: platform::Identity,
 }
 impl DeleteReview {
     pub fn receipt(&self) -> &MutationReceipt {
@@ -259,10 +262,10 @@ impl DeleteReview {
 pub struct RestoreReview {
     receipt: MutationReceipt,
     lease_id: Uuid,
-    #[cfg(target_os = "linux")]
-    expected: linux::Snapshot,
-    #[cfg(target_os = "linux")]
-    parent_id: (u64, u64),
+    #[cfg(any(target_os = "linux", windows))]
+    expected: platform::Snapshot,
+    #[cfg(any(target_os = "linux", windows))]
+    parent_id: platform::Identity,
 }
 impl RestoreReview {
     pub fn receipt(&self) -> &MutationReceipt {
@@ -272,8 +275,8 @@ impl RestoreReview {
 pub struct DirectoryReview {
     receipt: MutationReceipt,
     lease_id: Uuid,
-    #[cfg(target_os = "linux")]
-    parent_id: (u64, u64),
+    #[cfg(any(target_os = "linux", windows))]
+    parent_id: platform::Identity,
 }
 impl DirectoryReview {
     pub fn receipt(&self) -> &MutationReceipt {
@@ -288,8 +291,8 @@ pub struct WorkspaceLease {
     lease_id: Uuid,
     rights: WorkspaceRights,
     revoked: std::sync::atomic::AtomicBool,
-    #[cfg(target_os = "linux")]
-    inner: linux::Lease,
+    #[cfg(any(target_os = "linux", windows))]
+    inner: platform::Lease,
 }
 impl WorkspaceLease {
     pub fn project_id(&self) -> Uuid {
@@ -331,11 +334,11 @@ impl WorkspaceLease {
             (1..=MAX_LIST_ENTRIES).contains(&limit),
             "invalid listing limit"
         );
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             self.inner.list(self, dir, after, limit)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = dir;
             bail!("secure workspace operations unavailable")
@@ -352,11 +355,11 @@ impl WorkspaceLease {
             (1..=MAX_READ_BYTES).contains(&max_bytes),
             "invalid read bound"
         );
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             self.inner.read(self, path, offset, max_bytes)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = (path, offset);
             bail!("secure workspace operations unavailable")
@@ -376,11 +379,11 @@ impl WorkspaceLease {
         if let WriteExpectation::Sha256(h) = &expected {
             valid_sha(h)?;
         }
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             self.inner.review_write(self, path, expected, data)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = (path, expected, data);
             bail!("secure workspace operations unavailable")
@@ -392,11 +395,11 @@ impl WorkspaceLease {
             approved && review.lease_id == self.lease_id,
             "exact workspace write approval required"
         );
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             self.inner.apply_write(self, review)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             bail!("secure workspace operations unavailable")
         }
@@ -408,11 +411,11 @@ impl WorkspaceLease {
     ) -> Result<DeleteReview> {
         self.allow(self.rights.delete)?;
         valid_sha(expected_sha256)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             self.inner.review_delete(self, path, expected_sha256)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = path;
             bail!("secure workspace operations unavailable")
@@ -424,11 +427,11 @@ impl WorkspaceLease {
             approved && review.lease_id == self.lease_id,
             "exact workspace delete approval required"
         );
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             self.inner.apply_delete(self, review)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             bail!("secure workspace operations unavailable")
         }
@@ -445,11 +448,11 @@ impl WorkspaceLease {
             (1..=MAX_LIST_ENTRIES).contains(&limit),
             "invalid transaction listing limit"
         );
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             self.inner.transactions(self, after, limit)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             bail!("secure workspace operations unavailable")
         }
@@ -466,12 +469,12 @@ impl WorkspaceLease {
     ) -> Result<RestoreReview> {
         self.allow(self.rights.write)?;
         valid_sha(expected_sha256)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             self.inner
                 .review_restore(self, receipt_id, destination, expected_sha256)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = (receipt_id, destination);
             bail!("secure workspace operations unavailable")
@@ -483,22 +486,22 @@ impl WorkspaceLease {
             approved && review.lease_id == self.lease_id,
             "exact workspace restore approval required"
         );
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             self.inner.apply_restore(self, review)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             bail!("secure workspace operations unavailable")
         }
     }
     pub fn review_create_dir(&self, path: &RelativePath) -> Result<DirectoryReview> {
         self.allow(self.rights.write)?;
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             self.inner.review_create_dir(self, path)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = path;
             bail!("secure workspace operations unavailable")
@@ -514,16 +517,24 @@ impl WorkspaceLease {
             approved && review.lease_id == self.lease_id,
             "exact workspace directory approval required"
         );
-        #[cfg(target_os = "linux")]
+        #[cfg(any(target_os = "linux", windows))]
         {
             self.inner.apply_create_dir(self, review)
         }
-        #[cfg(not(target_os = "linux"))]
+        #[cfg(not(any(target_os = "linux", windows)))]
         {
             bail!("secure workspace operations unavailable")
         }
     }
 }
+
+#[cfg(target_os = "linux")]
+use linux as platform;
+#[cfg(windows)]
+#[path = "study_workspace_windows.rs"]
+mod windows;
+#[cfg(windows)]
+use windows as platform;
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -564,7 +575,8 @@ mod linux {
     fn euid() -> u32 {
         unsafe { libc::geteuid() }
     }
-    fn id(m: &Metadata) -> (u64, u64) {
+    pub(super) type Identity = (u64, u64);
+    fn id(m: &Metadata) -> Identity {
         (m.dev(), m.ino())
     }
     fn open_how(dir: RawFd, name: &[u8], flags: i32, mode: u32, resolve: u64) -> io::Result<File> {

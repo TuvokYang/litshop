@@ -78,6 +78,17 @@ impl ProjectUi {
     pub(super) fn is_open(&self) -> bool {
         self.open
     }
+    /// An owner selection, never an agent grant. A busy project mutation or
+    /// selection must not be reused as the current reviewed context.
+    pub(super) fn current_binding(&self) -> Option<project_review::ProjectBinding> {
+        let (root,snapshot)=self.current_for_grant()?;
+        Some(project_review::ProjectBinding::from_snapshot(root,snapshot))
+    }
+    pub(super) fn current_for_grant(&self) -> Option<(&Path,&StudySnapshot)> {
+        if self.busy() || self.form.is_some() { return None; }
+        let current=self.current.as_ref()?;
+        Some((&current.root,&current.snapshot))
+    }
     fn busy(&self) -> bool {
         self.pending.is_some()
     }
@@ -563,7 +574,7 @@ impl AgentWindow {
                     true,
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
-                    if !this.project_navigation_blocked() {
+                    if !this.project_navigation_blocked() && !this.scheduler_ui.is_open() {
                         this.project_ui.open = false;
                         cx.notify();
                     }
@@ -696,6 +707,7 @@ impl AgentWindow {
             )
     }
     pub(super) fn render_study_projects(&self, narrow: bool, cx: &mut Context<Self>) -> Div {
+        if self.scheduler_ui.is_open(){return self.render_scheduler_board(cx);}
         let state = &self.project_ui;
         let enabled = !state.busy() && state.form.is_none();
         let pages = state.rows.len().div_ceil(PROJECTS_PAGE).max(1);
@@ -1093,6 +1105,11 @@ impl AgentWindow {
                                         },
                                     )),
                             )
+                            .child({let root=project.root.clone();let name=snapshot.name.clone();
+                                label_action(enabled,"study-task-board","check","study.task.board").on_click(cx.listener(move |this,_,window,cx| {
+                                    if enabled {this.open_scheduler_board(root.clone(),name.clone(),generation,window,cx);}
+                                }))
+                            })
                             .child(
                                 compact(enabled, "study-edit", "compose", "study.edit").on_click(
                                     cx.listener(|this, _, window, cx| {

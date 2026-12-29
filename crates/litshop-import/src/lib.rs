@@ -2,6 +2,7 @@
 //! application code is run. The source is copied and verified, not opened by
 //! SQLite, so even WAL/shm and original attachment files are left untouched.
 mod note_html;
+mod parallel_import;
 mod source_scope;
 mod document_refs;
 pub use document_refs::{resolve_document_references, DocumentReferenceRequest};
@@ -1766,6 +1767,8 @@ pub fn import_zotero_with_options(
 /// cancellation boundaries stop import before another publication; detailed
 /// completion notifications cannot retroactively cancel already completed work.
 /// File/note/annotation results describe isolated staging, not committed units.
+/// Conversion details may interleave across independent units; Units and
+/// UnitFinished remain source-ordered, and only the coordinator invokes the observer.
 /// Only UnitFinished::Imported counts as a durable independent unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum AttachmentProgressStatus {
@@ -1950,14 +1953,39 @@ pub fn import_zotero_with_progress(
     library: &mut Library,
     source: &Path,
     options: &ImportOptions,
+    progress: impl FnMut(ImportProgress) -> Result<()>,
+) -> Result<ImportReport> {
+    import_zotero_with_workers(library, source, options, progress, parallel_import::default_workers())
+}
+
+fn import_zotero_with_workers(
+    library: &mut Library,
+    source: &Path,
+    options: &ImportOptions,
+    progress: impl FnMut(ImportProgress) -> Result<()>,
+    workers: usize,
+) -> Result<ImportReport> {
+    import_zotero_with_workers_impl(
+        library, source, options, progress, workers,
+        #[cfg(test)]
+        None,
+    )
+}
+
+fn import_zotero_with_workers_impl(
+    library: &mut Library,
+    source: &Path,
+    options: &ImportOptions,
     mut progress: impl FnMut(ImportProgress) -> Result<()>,
+    workers: usize,
+    #[cfg(test)] panic_on_key: Option<&str>,
 ) -> Result<ImportReport> {
     notify_progress(&mut progress, ImportProgress::Snapshot)?;
     let source = Source::locate(source, options)?;
     let temp = tempfile::tempdir().context("create private migration staging")?;
     let db = snapshot(&source, temp.path()).context("create source snapshot")?;
     let conn = Connection::open_with_flags(
-        db,
+        &db,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
     let integrity: String = conn.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
@@ -1974,7 +2002,6 @@ pub fn import_zotero_with_progress(
         .collect::<BTreeMap<_, _>>();
     let mut groups: BTreeMap<i64, Vec<&LegacyItem>> = BTreeMap::new();
     let mut report = ImportReport::default();
-    let mut geometry_engine: Option<Result<litshop_pdf::PdfEngine>> = None;
     if table(&conn, "deletedItems")? {
         report.skipped_deleted = conn.query_row("SELECT count(*) FROM deletedItems", [], |r| {
             r.get::<_, i64>(0)
@@ -2009,673 +2036,14 @@ pub fn import_zotero_with_progress(
     let total = groups.len();
     notify_progress(&mut progress, ImportProgress::Grouped { total })?;
     let native_collections = migrate_collections(&reader, &source, library, &mut report)?;
-    let (existing, mut has_references) = existing_sources(library, &source.namespace)?;
-    for (done, (root_id, members)) in groups.into_iter().enumerate() {
-        notify_progress(&mut progress, ImportProgress::Units { done, total })?;
-        let root = members
-            .iter()
-            .find(|i| i.id == root_id)
-            .ok_or_else(|| anyhow!("root item unavailable"))?;
-        if existing.contains(&(source.namespace.clone(), root.library, root.key.clone())) {
-            report.skipped_units += 1;
-            notify_progress(
-                &mut progress,
-                ImportProgress::UnitFinished {
-                    key: progress_key(&root.key),
-                    title: String::new(),
-                    status: UnitProgressStatus::AlreadyImported,
-                    attachments: 0,
-                    notes: 0,
-                    annotations: 0,
-                },
-            )?;
-            continue;
-        }
-        if data.annotations.contains_key(&root.id) {
-            report
-                .diagnostics
-                .push(format!("{}: unattached annotation; skipped", root.key));
-            notify_progress(
-                &mut progress,
-                ImportProgress::UnitFinished {
-                    key: progress_key(&root.key),
-                    title: String::new(),
-                    status: UnitProgressStatus::UnattachedAnnotation,
-                    attachments: 0,
-                    notes: 0,
-                    annotations: 0,
-                },
-            )?;
-            continue;
-        }
-        let f = fields(&reader, root.id)?;
-        let root_tags = tags(&reader, root.id)?;
-        let title = title_from(root, &f, &data);
-        notify_progress(
-            &mut progress,
-            ImportProgress::UnitStarted {
-                key: progress_key(&root.key),
-                title: progress_title(&title),
-            },
-        )?;
-        // Metadata-only records need no scratch database. The native Core's
-        // single initial manifest/index commit publishes the same metadata and
-        // source provenance atomically. Rich records retain isolated per-unit
-        // staging and verification before destination publication.
-        let needs_staging = members.iter().any(|item| {
-            data.notes.contains_key(&item.id)
-                || data.attachments.contains_key(&item.id)
-                || data.annotations.contains_key(&item.id)
-        });
-        let mut staging = if needs_staging {
-            Some(library.begin_import_unit(&title)?)
-        } else {
-            None
-        };
-        let mut unit_notes = 0usize;
-        let mut unit_attachments = 0usize;
-        let mut unit_annotations = 0usize;
-        let mut missing = Vec::new();
-        let mut children = Vec::new();
-        let mut attachment_ids = HashMap::<i64, String>::new();
-        let mut unresolved_annotations = Vec::new();
-        let mut note_links: Vec<Value> = Vec::new();
-        let mut annotation_links: Vec<Value> = Vec::new();
-        let mut ordered_members = members.clone();
-        ordered_members.sort_by_key(|item| (data.notes.contains_key(&item.id), item.id));
-        for item in &ordered_members {
-            if data.annotations.contains_key(&item.id) {
-                continue;
-            }
-            let cf = if item.id == root.id {
-                f.clone()
-            } else {
-                fields(&reader, item.id)?
-            };
-            let mut child = json!({"source_key":item.key,"source_kind":item.kind,"created":item.date_added,"modified":item.date_modified,"source_parent_key":data.parent(item.id).and_then(|p|members.iter().find(|m|m.id==p).map(|m|m.key.as_str())),"fields":cf,"tags":if item.id == root.id {root_tags.clone()} else {tags(&reader, item.id)?}});
-            if item.id != root.id {
-                let mut child_rel = relations(&reader, item.id)?;
-                for r in &mut child_rel {
-                    scopes.relation(r, item.library);
-                }
-                child["relations"] = json!(child_rel);
-                child["creators"] = json!(creators(&reader, item.id)?);
-                child["collections"] = json!(collections(&reader, item.id)?);
-            }
-            if let Some(attachment) = data.attachments.get(&item.id) {
-                let staging = staging
-                    .as_mut()
-                    .ok_or_else(|| anyhow!("missing attachment staging"))?;
-                let mut state = json!({"mime":attachment.mime,"source_link_mode":attachment.link_mode,"last_read":attachment.last_read,"charset_id":attachment.charset});
-                // A cancellation request can discard this unit's staging,
-                // but never interrupts a publication or claims a copy succeeded.
-                let resolved = if attachment.link_mode == Some(3) {
-                    Ok(None)
-                } else {
-                    resolve_attachment(&source, item, attachment)
-                };
-                let display_name = resolved
-                    .as_ref()
-                    .ok()
-                    .and_then(|p| p.as_ref())
-                    .and_then(|p| p.file_name())
-                    .and_then(|n| n.to_str())
-                    .and_then(progress_attachment_name)
-                    .or_else(|| {
-                        attachment
-                            .path
-                            .as_deref()
-                            .and_then(|raw| raw.strip_prefix("storage:"))
-                            .and_then(progress_attachment_name)
-                    });
-                notify_progress(
-                    &mut progress,
-                    ImportProgress::AttachmentStarted {
-                        key: progress_key(&item.key),
-                        name: display_name.clone(),
-                    },
-                )?;
-                let status = match resolved {
-                    Ok(Some(path)) => {
-                        // Preserve exact source bytes. A source attachment can change
-                        // independently of sqlite, so reject an inconsistent copy.
-                        let before = hash(&path)?;
-                        let old = staging.load()?.attachments.len();
-                        let is_html = attachment
-                            .mime
-                            .as_deref()
-                            .is_some_and(|m| m == "text/html" || m == "application/xhtml+xml")
-                            || path.extension().and_then(|e| e.to_str()).is_some_and(|e| {
-                                e.eq_ignore_ascii_case("html") || e.eq_ignore_ascii_case("htm")
-                            });
-                        // The parent directory is imported only for a Zotero-managed
-                        // snapshot, not an arbitrary parent of a linked HTML file.
-                        let can_snapshot = is_html
-                            && attachment
-                                .path
-                                .as_deref()
-                                .is_some_and(|s| s.starts_with("storage:"));
-                        if can_snapshot {
-                            let source_root = path.parent().unwrap();
-                            let tree_before = snapshot_files(source_root)?;
-                            let clean = tempfile::tempdir_in(temp.path())?;
-                            for (rel, expected) in &tree_before {
-                                let dest = clean.path().join(rel);
-                                fs::create_dir_all(dest.parent().unwrap())?;
-                                fs::copy(source_root.join(rel), &dest)?;
-                                if hash(&dest)? != *expected {
-                                    bail!("Zotero snapshot {} changed while copying", item.key)
-                                }
-                            }
-                            if tree_before != snapshot_files(source_root)? {
-                                bail!("Zotero snapshot {} changed while copying", item.key)
-                            }
-                            staging.add_snapshot(
-                                &clean.path().join(path.file_name().unwrap()),
-                            )?;
-                        } else {
-                            staging.add_attachment(&path)?;
-                        }
-                        let m = staging.load()?;
-                        if before != hash(&path)? {
-                            bail!("Zotero attachment changed while importing {}; close Zotero and retry",item.key)
-                        }
-                        let native = m
-                            .attachments
-                            .get(old)
-                            .ok_or_else(|| anyhow!("attachment result missing"))?
-                            .id
-                            .clone();
-                        attachment_ids.insert(item.id, native.clone());
-                        state["attachment_id"] = json!(native);
-                        if m.attachments.get(old).unwrap().sha256 != before {
-                            bail!("Zotero attachment {} changed during copy", item.key)
-                        }
-                        state["sha256"] = json!(before);
-                        unit_attachments += 1;
-                        AttachmentProgressStatus::Verified
-                    }
-                    Ok(None) if attachment.link_mode == Some(3) => {
-                        // Link-only Zotero attachments intentionally contain no local
-                        // file. Preserve the URI as metadata, never fetch it.
-                        state["status"] = json!("link_only");
-                        state["url"] = child["fields"]["url"].clone();
-                        AttachmentProgressStatus::LinkOnly
-                    }
-                    Ok(None) => {
-                        let reason = if attachment.path.is_none() {
-                            "no saved file (linked or missing)"
-                        } else {
-                            "unresolved attachment base directory or external path"
-                        };
-                        state["status"] = json!(reason);
-                        missing.push(format!("{}: {reason}", item.key));
-                        AttachmentProgressStatus::Unresolved
-                    }
-                    Err(e) => {
-                        state["status"] = json!(e.to_string());
-                        missing.push(format!("{}: {e}", item.key));
-                        AttachmentProgressStatus::Unresolved
-                    }
-                };
-                child["attachment"] = state;
-                notify_progress(
-                    &mut progress,
-                    ImportProgress::AttachmentFinished {
-                        key: progress_key(&item.key),
-                        name: display_name,
-                        status,
-                    },
-                )?;
-            }
-            if let Some(note) = data.notes.get(&item.id) {
-                let staging = staging
-                    .as_mut()
-                    .ok_or_else(|| anyhow!("missing note staging"))?;
-                {
-                    // Only images that are actual child records of this source note,
-                    // successfully copied and hash-verified, can become note resources.
-                    // HTML src attributes have no authority to select files or URLs.
-                    let manifest = staging.load()?;
-                    let image_candidates: BTreeMap<String, (&litshop_core::Attachment, PathBuf)> =
-                        members
-                            .iter()
-                            .filter(|candidate| {
-                                data.attachments
-                                    .get(&candidate.id)
-                                    .is_some_and(|a| a.parent == Some(item.id))
-                            })
-                            .filter_map(|candidate| {
-                                let id = attachment_ids.get(&candidate.id)?;
-                                let attachment =
-                                    manifest.attachments.iter().find(|a| a.id == *id)?;
-                                if !matches!(
-                                    attachment.media_type.as_str(),
-                                    "image/png" | "image/jpeg" | "image/gif" | "image/webp"
-                                ) || !candidate.key.bytes().all(|b| b.is_ascii_alphanumeric())
-                                {
-                                    return None;
-                                }
-                                Some((
-                                    candidate.key.clone(),
-                                    (attachment, PathBuf::from(&attachment.relative_path)),
-                                ))
-                            })
-                            .collect();
-                    let approved_images = image_candidates.keys().cloned().collect();
-                    let note_id = match note_html::convert(
-                        &note.title,
-                        &note.text,
-                        &approved_images,
-                    ) {
-                        Ok(converted) => {
-                            let markdown = converted.document.to_markdown()?;
-                            let document = serde_json::to_value(&converted.document)?;
-                            let root = staging.unit_path()?;
-                            let inputs = converted
-                                .used_images
-                                .iter()
-                                .map(|key| litshop_core::NoteResourceInput {
-                                    resource_id: key.clone(),
-                                    path: root.join(&image_candidates[key].1),
-                                })
-                                .collect::<Vec<_>>();
-                            let id = staging
-                                .add_structured_note(&document, &markdown, &inputs)?;
-                            let verified = staging.load()?;
-                            let stored = verified
-                                .notes
-                                .iter()
-                                .find(|n| n.id == id)
-                                .ok_or_else(|| anyhow!("structured note missing"))?;
-                            for resource in &stored.resources {
-                                if resource.sha256
-                                    != image_candidates[&resource.resource_id].0.sha256
-                                {
-                                    bail!("Zotero note embedded image changed during staging");
-                                }
-                            }
-                            // Exact original HTML survives independently of the editable
-                            // projection. It is never interpreted as executable content.
-                            child["source_note_html"] = json!(note.text);
-                            child["source_note_sha256"] =
-                                json!(hex::encode(Sha256::digest(note.text.as_bytes())));
-                            child["note_projection"] = json!("structured-inert-v1");
-                            child["note_projection_document_sha256"] =
-                                json!(stored.document.as_ref().map(|d| d.sha256.clone()));
-                            child["note_conversion_warnings"] = json!(converted.warnings);
-                            for link in converted.links {
-                                if let Some(target) = scopes.target(&link.uri, item.library) {
-                                    note_links.push(json!({"source_note_key":item.key,"native_note_id":id,
-                                        "unresolved_legacy_target":target,
-                                        "projection":{"block_id":link.block_id,"list_item":link.list_item,"run":link.run,"label":link.label,"image_resource_id":link.image_resource_id}}));
-                                }
-                            }
-                            id
-                        }
-                        Err(_) => {
-                            staging.add_note(&note.text)?;
-                            child["note_projection"] = json!("literal-original-fallback");
-                            missing.push(format!("{}: HTML note retained literally because it exceeds or cannot satisfy native conversion limits",item.key));
-                            staging
-                                .load()?
-                                .notes
-                                .last()
-                                .ok_or_else(|| anyhow!("note result missing"))?
-                                .id
-                                .clone()
-                        }
-                    };
-                    child["note_id"] = json!(note_id);
-                    unit_notes += 1;
-                    for target in note_link_targets(&note.text, &scopes, item.library) {
-                        if !note_links.iter().any(|link| {
-                            link["native_note_id"] == child["note_id"]
-                                && link["unresolved_legacy_target"] == target
-                        }) {
-                            note_links.push(json!({"source_note_key":item.key,"native_note_id":child["note_id"],"unresolved_legacy_target":target}));
-                        }
-                    }
-                }
-                child["note_format"] = json!("zotero-html");
-                notify_progress(
-                    &mut progress,
-                    ImportProgress::NoteFinished {
-                        key: progress_key(&item.key),
-                        structured: child["note_projection"] == "structured-inert-v1",
-                    },
-                )?;
-            }
-            if !data.annotations.contains_key(&item.id) {
-                children.push(child);
-            }
-        }
-        for item in &members {
-            if let Some(a) = data.annotations.get(&item.id) {
-                let mut ann = a.data.clone();
-                ann["source_key"] = json!(item.key);
-                ann["tags"] = json!(tags(&reader, item.id)?);
-                ann["created"] = json!(item.date_added);
-                ann["modified"] = json!(item.date_modified);
-                ann["fields"] = json!(fields(&reader, item.id)?);
-                ann["creators"] = json!(creators(&reader, item.id)?);
-                let mut annotation_relations = relations(&reader, item.id)?;
-                for relation in &mut annotation_relations {
-                    scopes.relation(relation, item.library);
-                }
-                ann["relations"] = json!(annotation_relations);
-                ann["attachment_source_key"] = json!(members
-                    .iter()
-                    .find(|x| x.id == a.parent)
-                    .map(|x| x.key.as_str()));
-                if let Some(position) = ann.get("position").and_then(Value::as_str) {
-                    if let Ok(p) = serde_json::from_str::<Value>(position) {
-                        ann["position"] = p;
-                    }
-                }
-                if let Some(id) = attachment_ids.get(&a.parent) {
-                    let staging = staging
-                        .as_mut()
-                        .ok_or_else(|| anyhow!("missing annotation staging"))?;
-                    ann["attachment_id"] = json!(id);
-                    let page = ann
-                        .get("position")
-                        .and_then(|p| p.get("pageIndex"))
-                        .and_then(Value::as_u64)
-                        .and_then(|n| u32::try_from(n).ok());
-                    let kind = match ann.get("type").and_then(Value::as_i64) {
-                        Some(1) => "highlight",
-                        Some(2) => "note",
-                        Some(3) => "image",
-                        Some(4) => "ink",
-                        Some(5) => "underline",
-                        Some(6) => "text",
-                        _ => "unknown",
-                    };
-                    let mut annotation_status = AnnotationProgressStatus::Converted;
-                    if let Err(error) = normalize_annotation_geometry(
-                        staging,
-                        id,
-                        &mut ann,
-                        &mut geometry_engine,
-                    ) {
-                        ann["geometry_status"] = json!("unresolved");
-                        ann["geometry_diagnostic"] = json!(error.to_string());
-                        report.unresolved_annotation_geometry += 1;
-                        annotation_status = AnnotationProgressStatus::UnresolvedGeometry;
-                        missing.push(format!(
-                            "{}: annotation geometry retained but not rendered ({error})",
-                            item.key
-                        ));
-                    }
-                    let input = AnnotationInput {
-                        attachment_id: id.clone(),
-                        kind: kind.to_owned(),
-                        text: ann
-                            .get("text")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned(),
-                        comment: ann
-                            .get("comment")
-                            .and_then(Value::as_str)
-                            .unwrap_or_default()
-                            .to_owned(),
-                        page,
-                        timestamp_ms: None,
-                        color: ann.get("color").and_then(Value::as_str).map(str::to_owned),
-                        anchor: ann,
-                    };
-                    staging.add_annotation(input)?;
-                    let stored = staging.load()?;
-                    let native = stored
-                        .annotations
-                        .last()
-                        .ok_or_else(|| anyhow!("annotation result missing"))?;
-                    if native.anchor["relations"]
-                        .as_array()
-                        .is_some_and(|r| !r.is_empty())
-                    {
-                        annotation_links.push(json!({"source_annotation_key":item.key,"native_annotation_id":native.id,
-                            "relations":native.anchor["relations"]}));
-                    }
-                    unit_annotations += 1;
-                    notify_progress(
-                        &mut progress,
-                        ImportProgress::AnnotationFinished {
-                            key: progress_key(&item.key),
-                            status: annotation_status,
-                        },
-                    )?;
-                } else {
-                    ann["attachment_missing"] = json!(true);
-                    ann["geometry_status"] = json!("unresolved_missing_attachment");
-                    report.unresolved_annotation_geometry += 1;
-                    unresolved_annotations.push(ann);
-                    missing.push(format!("{}: annotation preserved in migration metadata; original attachment missing",item.key));
-                    notify_progress(
-                        &mut progress,
-                        ImportProgress::AnnotationFinished {
-                            key: progress_key(&item.key),
-                            status: AnnotationProgressStatus::MissingAttachment,
-                        },
-                    )?;
-                }
-            }
-        }
-        let mut rel = relations(&reader, root.id)?;
-        for r in &mut rel {
-            scopes.relation(r, root.library);
-        }
-        let creators_data = creators(&reader, root.id)?;
-        let tags_data = root_tags;
-        let collections_data = collections(&reader, root.id)?;
-        let str_field = |key: &str| f.get(key).and_then(Value::as_str).map(str::to_owned);
-        let mut extra = BTreeMap::new();
-        let mut reserved_source_fields = serde_json::Map::new();
-        for (k, v) in &f {
-            if matches!(
-                k.as_str(),
-                "lit_citation_field_overrides_v1"
-                    | "lit_citation_field_source_before_edit_v1"
-                    | "lit_source_date_display_v1"
-            ) {
-                // Unknown source schema names are evidence, not native edit authority.
-                reserved_source_fields.insert(k.clone(), v.clone());
-                continue;
-            }
-            extra.insert(
-                k.clone(),
-                v.as_str()
-                    .map(str::to_owned)
-                    .unwrap_or_else(|| v.to_string()),
-            );
-        }
-        let extra_field = |name: &str| {
-            str_field("extra").and_then(|s| {
-                s.lines().find_map(|line| {
-                    let (key, value) = line.split_once(':')?;
-                    (key.trim().eq_ignore_ascii_case(name) && !value.trim().is_empty())
-                        .then(|| value.trim().to_owned())
-                })
-            })
-        };
-        if let Some(raw) = str_field("citationKey")
-            .or_else(|| extra_field("Citation Key"))
-            .or_else(|| extra_field("CitationKey"))
-        {
-            extra.insert("source_citation_key".into(), raw.clone());
-            if !raw.is_empty()
-                && raw.len() <= 128
-                && raw
-                    .bytes()
-                    .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.'))
-            {
-                extra.insert("citationKey".into(), raw);
-            } else {
-                extra.remove("citationKey");
-                extra.insert(
-                    "citation_key_validation".into(),
-                    "invalid source key retained".into(),
-                );
-            }
-        }
-        let raw_doi = str_field("DOI").or_else(|| extra_field("DOI"));
-        let doi = raw_doi.as_deref().and_then(normalize_doi);
-        if let Some(raw) = raw_doi {
-            extra.insert("source_doi".into(), raw);
-            if let Some(v) = &doi {
-                extra.insert("DOI".into(), v.clone());
-            } else {
-                extra.remove("DOI");
-                extra.insert(
-                    "doi_validation".into(),
-                    "invalid source DOI retained".into(),
-                );
-            }
-        }
-        if let Some(raw) = str_field("ISBN").or_else(|| extra_field("ISBN")) {
-            let variants = raw
-                .split([';', ',', '\n'])
-                .filter_map(normalize_isbn)
-                .collect::<Vec<_>>();
-            extra.insert("source_isbn".into(), raw);
-            if let Some(v) = variants.first() {
-                extra.insert("ISBN".into(), v.clone());
-                extra.insert("isbn_variants".into(), serde_json::to_string(&variants)?);
-            } else {
-                extra.remove("ISBN");
-                extra.insert(
-                    "isbn_validation".into(),
-                    "invalid source ISBN retained".into(),
-                );
-            }
-        }
-        if let Some(raw) = str_field("PMID").or_else(|| extra_field("PMID")) {
-            extra.insert("source_pmid".into(), raw.clone());
-            if let Some(v) = normalize_pmid(&raw) {
-                extra.insert("PMID".into(), v);
-            } else {
-                extra.remove("PMID");
-                extra.insert(
-                    "pmid_validation".into(),
-                    "invalid source PMID retained".into(),
-                );
-            }
-        }
-        if let Some(raw) = str_field("arXiv").or_else(|| extra_field("arXiv")) {
-            extra.insert("source_arxiv".into(), raw.clone());
-            if let Some(v) = normalize_arxiv(&raw) {
-                extra.insert("arXiv".into(), v);
-            } else {
-                extra.remove("arXiv");
-                extra.insert(
-                    "arxiv_validation".into(),
-                    "invalid source arXiv ID retained".into(),
-                );
-            }
-        }
-        extra.insert(
-            "zotero_source".into(),
-            serde_json::to_string(&provenance(&source, root))?,
-        );
-        let mut migration_meta = json!({"created":root.date_added,"modified":root.date_modified,"creators":creators_data,"tags":tags_data,"collections":collections_data,"relations":rel,"legacy_children":children,"unresolved_annotations":unresolved_annotations,"note_reference_links":note_links,"annotation_reference_links":annotation_links,"migration_diagnostics":missing,"migration_complete":missing.is_empty()});
-        if !reserved_source_fields.is_empty() {
-            migration_meta["reserved_source_fields"] =
-                serde_json::Value::Object(reserved_source_fields);
-        }
-        has_references |= has_legacy_references(&migration_meta);
-        extra.insert(
-            "zotero_metadata".into(),
-            serde_json::to_string(&migration_meta)?,
-        );
-        let base_aliases = source_base_fields(&reader, &root.kind, &f);
-        let (publication, publication_field) = native_publication(&root.kind, &f, &base_aliases);
-        let date = nonblank_field(&f, "date").or_else(|| {
-            base_aliases
-                .get("date")
-                .and_then(|key| nonblank_field(&f, key))
-        });
-        extra.insert(
-            "zotero_base_fields".into(),
-            serde_json::to_string(&base_aliases)?,
-        );
-        extra.insert("zotero_base_type".into(), root.kind.clone());
-        extra.insert(
-            "zotero_native_publication_field".into(),
-            publication_field.into(),
-        );
-        let mut memberships = Vec::new();
-        for collection in &collections_data {
-            let source_id = collection["source_id"].as_i64();
-            if let Some((native_id, path)) = source_id.and_then(|sid| native_collections.get(&sid))
-            {
-                memberships.push(collection_membership_key(native_id)?);
-                extra.insert(format!("lit.collection.path/{native_id}"), path.clone());
-            } else {
-                memberships.push(
-                    collection["path"]
-                        .as_array()
-                        .into_iter()
-                        .flatten()
-                        .filter_map(Value::as_str)
-                        .collect::<Vec<_>>()
-                        .join(" / "),
-                );
-            }
-        }
-        let metadata = Metadata {
-            creators: creators_data
-                .iter()
-                .map(|c| {
-                    let given = c["given"].as_str().unwrap_or_default();
-                    let family = c["family"].as_str().unwrap_or_default();
-                    format!("{given} {family}").trim().to_owned()
-                })
-                .collect(),
-            tags: tags_data
-                .iter()
-                .filter_map(|t| t["name"].as_str().map(str::to_owned))
-                .collect(),
-            collections: memberships,
-            doi,
-            date,
-            publication,
-            item_type: Some(root.kind.clone()),
-            url: str_field("url"),
-            abstract_text: str_field("abstractNote"),
-            extra,
-        };
-        if let Some(stage) = staging {
-            library
-                .publish_import_unit(stage, metadata)
-                .with_context(|| format!("publish migrated unit {}", root.key))?;
-        } else {
-            library
-                .create_with_metadata(&title, metadata)
-                .with_context(|| format!("publish metadata-only migrated unit {}", root.key))?;
-        }
-        report.imported_units += 1;
-        report.attachments += unit_attachments;
-        report.notes += unit_notes;
-        report.annotations += unit_annotations;
-        report.diagnostics.extend(missing);
-        notify_progress(
-            &mut progress,
-            ImportProgress::UnitFinished {
-                key: progress_key(&root.key),
-                title: progress_title(&title),
-                status: UnitProgressStatus::Imported,
-                attachments: unit_attachments,
-                notes: unit_notes,
-                annotations: unit_annotations,
-            },
-        )?;
-    }
-    // A metadata-only source with no existing or newly imported links needs
-    // no second native manifest inventory. All source hashes/commit integrity
-    // and the final complete index reconstruction remain unchanged.
-    notify_progress(&mut progress, ImportProgress::Units { done: total, total })?;
+    let has_references = parallel_import::import_units(
+        library, &db, temp.path(), &source, &data, &reader, &scopes,
+        &native_collections, groups, &mut report, &mut progress, workers,
+        #[cfg(test)]
+        panic_on_key,
+    )?;
+    // Source hashes, durable publication, and final index reconstruction are
+    // unchanged. The bounded conversion pipeline has already closed all workers.
     if has_references {
         notify_progress(&mut progress, ImportProgress::Relations)?;
         let (resolved, unresolved) = resolve_native_relations(library, &source.namespace)?;
@@ -2990,6 +2358,156 @@ Citation Key: Doe2024'),(6,'Opaque schema field');
         assert_eq!(import_zotero(&mut lib, src.path())?.skipped_units, 2);
         Ok(())
     }
+    #[test]
+    fn parallel_ordered_commit_duplicate_scope_and_cancel_cleanup() -> Result<()> {
+        let src = tempfile::tempdir()?;
+        let db = rich_progress_source(src.path())?;
+        let conn = Connection::open(&db)?;
+        // A malformed same-library duplicate must not race another unit. The
+        // same source key in another source library is independent evidence.
+        conn.execute_batch(
+            "INSERT INTO items VALUES
+                (11,1,1,'ARTICLE1','2024','2025'),
+                (12,2,1,'ARTICLE1','2024','2025'),
+                (13,1,1,'EXTRA001','2024','2025');",
+        )?;
+        drop(conn);
+        let original_db = hash(&db)?;
+        let original_pdf = hash(&src.path().join("storage/PDF00001/source.pdf"))?;
+        let dst = tempfile::tempdir()?;
+        let mut lib = Library::open(dst.path())?;
+        let owner = std::thread::current().id();
+        let mut finished = Vec::new();
+        let mut boundaries = Vec::new();
+        let cancelled = import_zotero_with_workers(
+            &mut lib, src.path(), &ImportOptions::default(),
+            |event| {
+                assert_eq!(std::thread::current().id(), owner);
+                match event {
+                    ImportProgress::UnitFinished { key, status, .. } => finished.push((key, status)),
+                    ImportProgress::Units { done, total } => {
+                        boundaries.push((done, total));
+                        if done == 1 {
+                            bail!("owner cancellation before subsequent publication");
+                        }
+                    }
+                    _ => {}
+                }
+                Ok(())
+            },
+            4,
+        );
+        assert!(cancelled.is_err());
+        assert_eq!(boundaries, [(0, 5), (1, 5)]);
+        assert_eq!(finished, [("ARTICLE1".into(), UnitProgressStatus::Imported)]);
+        assert_eq!(lib.list()?.len(), 1);
+        assert!(fs::read_dir(dst.path().join("staging"))?.next().is_none());
+        let first = lib.list()?[0].id.clone();
+        lib.verify_unit(&first)?;
+        drop(lib);
+        let mut lib = Library::open(dst.path())?;
+        let mut finished = Vec::new();
+        let report = import_zotero_with_workers(
+            &mut lib, src.path(), &ImportOptions::default(),
+            |event| {
+                assert_eq!(std::thread::current().id(), owner);
+                if let ImportProgress::UnitFinished { key, status, .. } = event {
+                    finished.push((key, status));
+                }
+                Ok(())
+            },
+            4,
+        )?;
+        assert_eq!(report.imported_units, 3);
+        assert_eq!(report.skipped_units, 2);
+        assert_eq!(finished, [
+            ("ARTICLE1".into(), UnitProgressStatus::AlreadyImported),
+            ("STANDAL1".into(), UnitProgressStatus::Imported),
+            ("ARTICLE1".into(), UnitProgressStatus::AlreadyImported),
+            ("ARTICLE1".into(), UnitProgressStatus::Imported),
+            ("EXTRA001".into(), UnitProgressStatus::Imported),
+        ]);
+        assert_eq!(lib.list()?.len(), 4);
+        for item in lib.list()? {
+            lib.verify_unit(&item.id)?;
+        }
+        assert_eq!(lib.load(&first)?.attachments[0].sha256, original_pdf);
+        assert_eq!(hash(&db)?, original_db);
+        assert_eq!(hash(&src.path().join("storage/PDF00001/source.pdf"))?, original_pdf);
+        assert!(fs::read_dir(dst.path().join("staging"))?.next().is_none());
+        assert_eq!(import_zotero(&mut lib, src.path())?.skipped_units, 5);
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_worker_failure_never_publishes_later_ready_unit() -> Result<()> {
+        let src = tempfile::tempdir()?;
+        let db = rich_progress_source(src.path())?;
+        let pdf = src.path().join("storage/PDF00001/source.pdf");
+        let bytes = fs::read(&pdf)?;
+        let original_db = hash(&db)?;
+        let dst = tempfile::tempdir()?;
+        let mut lib = Library::open(dst.path())?;
+        let mut failed_boundary_seen = false;
+        let result = import_zotero_with_workers(
+            &mut lib, src.path(), &ImportOptions::default(),
+            |event| {
+                if matches!(&event, ImportProgress::AttachmentStarted { key, .. } if key == "PDF00001") {
+                    // The worker has resolved the file but must wait for this
+                    // callback BEFORE hashing/opening it. Simulate the owner
+                    // deleting the source concurrently; no later ready unit
+                    // may be published over the failed first ordinal.
+                    fs::remove_file(&pdf)?;
+                    failed_boundary_seen = true;
+                }
+                Ok(())
+            },
+            4,
+        );
+        assert!(failed_boundary_seen);
+        assert!(result.is_err());
+        assert!(lib.list()?.is_empty());
+        assert!(fs::read_dir(dst.path().join("staging"))?.next().is_none());
+        fs::write(&pdf, &bytes)?;
+        let report = import_zotero_with_workers(
+            &mut lib, src.path(), &ImportOptions::default(), |_| Ok(()), 4,
+        )?;
+        assert_eq!(report.imported_units, 2);
+        assert_eq!(report.attachments, 2);
+        assert_eq!(hash(&db)?, original_db);
+        assert_eq!(fs::read(&pdf)?, bytes);
+        for item in lib.list()? {
+            lib.verify_unit(&item.id)?;
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn parallel_worker_panic_stops_coordinator_and_discards_private_stages() -> Result<()> {
+        let src = tempfile::tempdir()?;
+        let db = rich_progress_source(src.path())?;
+        let original_db = hash(&db)?;
+        let dst = tempfile::tempdir()?;
+        let mut lib = Library::open(dst.path())?;
+        let result = import_zotero_with_workers_impl(
+            &mut lib, src.path(), &ImportOptions::default(), |_| Ok(()), 4,
+            Some("ARTICLE1"),
+        );
+        let error = result.expect_err("injected worker panic must fail import");
+        assert!(format!("{error:#}").contains("conversion worker panicked"));
+        assert!(lib.list()?.is_empty());
+        assert!(fs::read_dir(dst.path().join("staging"))?.next().is_none());
+        let report = import_zotero_with_workers(
+            &mut lib, src.path(), &ImportOptions::default(), |_| Ok(()), 4,
+        )?;
+        assert_eq!(report.imported_units, 2);
+        assert_eq!(hash(&db)?, original_db);
+        for item in lib.list()? {
+            lib.verify_unit(&item.id)?;
+        }
+        Ok(())
+    }
+
     #[test]
     fn progress_labels_are_utf8_bounded_without_paths_or_multiline_controls() {
         let event = ImportProgress::UnitStarted {

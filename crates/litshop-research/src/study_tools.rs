@@ -239,6 +239,24 @@ impl StudyToolReview {
             deadline: Instant::now() + REVIEW_LIFETIME,
         })
     }
+    /// Review a project solely as a scope restriction for an independently
+    /// authorized literature lease. No study tools are advertised or callable.
+    pub fn prepare_scope_only(project: &StudyProject, session_label: &str) -> Result<Self> {
+        ensure!(
+            !session_label.trim().is_empty() && session_label.len() <= 128
+                && !session_label.chars().any(char::is_control),
+            "invalid project session label"
+        );
+        project.revalidate()?;
+        let snapshot = project.snapshot()?;
+        project.revalidate()?;
+        Ok(Self {
+            project: project.clone(), snapshot,
+            selection: Selection { ids: BTreeSet::new(), names: vec![], definitions: vec![] },
+            session_label: session_label.to_owned(),
+            deadline: Instant::now() + REVIEW_LIFETIME,
+        })
+    }
     /// Owner review only; this is not an agent-visible result or an authority.
     pub fn snapshot(&self) -> &StudySnapshot {
         &self.snapshot
@@ -316,6 +334,19 @@ impl StudyToolLease {
         self.snapshot.generation
     }
 
+    pub(crate) fn bound_library(&self) -> &std::path::Path {
+        self.project.bound_library()
+    }
+    pub(crate) fn active_reference_ids(&self) -> BTreeSet<String> {
+        self.snapshot.references.iter().filter_map(|r| r.current())
+            .filter(|r| r.status == crate::study_project::ReferenceStatus::Attached)
+            .map(|r| r.literature.unit_id.clone()).collect()
+    }
+    /// Cheap local status only. Authorizing real access requires is_live()
+    /// (the exact current project proof) as well as the dispatch checks.
+    pub(crate) fn is_locally_live(&self) -> bool {
+        self.live.lock().ok().is_some_and(|live| self.check_live(*live).is_ok())
+    }
     fn check_live(&self, live: bool) -> Result<()> {
         ensure!(
             live && Instant::now() < self.deadline,

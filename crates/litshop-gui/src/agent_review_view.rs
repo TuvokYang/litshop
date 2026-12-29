@@ -12,6 +12,7 @@ const FIELDS: &[(&str,&str)] = &[
     ("result","research.card.result"),
     ("wire","research.card.wire"),
     ("research_scope","research.scope.review"),
+    ("project_scope","research.project.review"),
     ("name","agent.profile-name"),
     ("revision","agent.review-revision"),
     ("program","agent.program"),

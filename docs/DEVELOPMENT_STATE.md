@@ -44,3 +44,10 @@ V106: project name and Cargo package names updated; locked Linux CLI/Core/resear
 - Windows caption glyphs use explicit SVG foreground colors; normal GUI subsystem and controlled close behavior are unchanged.
 - Verified persistent library preference is committed before activating the new location; stale source writers cannot operate on the previous library. An unavailable preference is presented as a recovery choice, never an implicit Documents fallback.
 - Native Windows runtime acceptance remains required.
+
+## 0.1.0-alpha.7 — project authority, task scheduler and parallel conversion
+
+- Three project read tools are separately enabled and reviewed in a fresh research session. Native ACP and explicit XML share one scoped, revision-bound dispatcher. Neither project selection nor a citation snapshot grants direct file or live literature access.
+- Owner-reviewed project task board and bounded DAG scheduler launch individual ready tasks through the actual ACP session manager, preserve attempt history, and wait for owned workers to terminate before recording completion or cancellation. Scheduled tools are initially disabled; trusted external processes are not MXC/OS-sandboxed.
+- Bounded parallel Zotero conversion workers use independent verified private stages with one ordered authority publisher. Source checks, durable commits, cancellation, retry and full index reconstruction remain intact.
+- Windows NTFS owner workspace backend uses handle-relative operations, rejects unsafe roots/reparse points/hardlinks/alternate streams and requires verified private ACLs and durable operations. The Agent file-tool dispatcher and MXC general command execution remain subsequent milestones; native Windows workspace execution is not yet accepted.

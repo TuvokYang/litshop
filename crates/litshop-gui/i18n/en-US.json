@@ -11,6 +11,58 @@
     "compact": "Review",
     "full": "Open pending operation review"
   },
+  "research.scope.project-only": {
+    "compact": "Metadata",
+    "full": "Only the approved retained project references; no live literature."
+  },
+  "research.scope.project-all": {
+    "compact": "Linked",
+    "full": "Only active project-linked literature, intersected with approved scope."
+  },
+  "research.project.scope": {
+    "compact": "Project",
+    "full": "Separately approve access to the current study project."
+  },
+  "research.project.stale": {
+    "compact": "Stale",
+    "full": "Project or generation changed. Select again and review."
+  },
+  "research.project.review": {
+    "compact": "Project",
+    "full": "Project"
+  },
+  "research.project.review-limit": {
+    "compact": "Limit",
+    "full": "Project consent exceeds the complete review display limit. Reduce the project or allowed tools."
+  },
+  "research.project.required": {
+    "compact": "Project",
+    "full": "Select and explicitly authorize a study project."
+  },
+  "research.project.no-literature": {
+    "compact": "Metadata",
+    "full": "Project metadata only; no live literature permission."
+  },
+  "research.project.no-active": {
+    "compact": "Scope",
+    "full": "No active project-linked literature; choose metadata only."
+  },
+  "research.project.select-first": {
+    "compact": "Select",
+    "full": "Select a study project on the Projects page first."
+  },
+  "agent.tool.study-project": {
+    "compact": "Project",
+    "full": "Read reviewed project metadata"
+  },
+  "agent.tool.study-list": {
+    "compact": "References",
+    "full": "Read reviewed references, including missing and detached"
+  },
+  "agent.tool.study-reference": {
+    "compact": "History",
+    "full": "Read the reviewed reference history"
+  },
   "research.scope.library": {
     "compact": "Library",
     "full": "All current literature"
@@ -29,7 +81,7 @@
   },
   "research.scope.review": {
     "compact": "Scope",
-    "full": "Literature tool authorization scope"
+    "full": "Tools"
   },
   "research.write.job": {
     "compact": "Write",
@@ -57,23 +109,23 @@
   },
   "research.none": {
     "compact": "None",
-    "full": "No literature tool access"
+    "full": "No research tool access"
   },
   "research.native-read": {
     "compact": "NativeRead",
-    "full": "Native tools · read literature"
+    "full": "Native tools · read only"
   },
   "research.native-write": {
     "compact": "NativeWrite",
-    "full": "Native tools · request literature writes"
+    "full": "Native tools · request writes"
   },
   "research.xml-read": {
     "compact": "XMLRead",
-    "full": "XML · reviewed library read"
+    "full": "XML · reviewed read"
   },
   "research.xml-write": {
     "compact": "XMLWrite",
-    "full": "XML · reviewed literature writes"
+    "full": "XML · reviewed writes"
   },
   "research.new-only": {
     "compact": "New",
@@ -85,7 +137,7 @@
   },
   "research.revoked": {
     "compact": "Revoked",
-    "full": "Literature permission unavailable or revoked; reconnect in a new conversation"
+    "full": "Research permission unavailable or revoked; reconnect in a new conversation"
   },
   "research.call-failed": {
     "compact": "Failed",
@@ -93,11 +145,11 @@
   },
   "research.sent-result": {
     "compact": "Result",
-    "full": "Reviewed literature tool result sent"
+    "full": "Reviewed tool result sent"
   },
   "research.call-review": {
     "compact": "Review",
-    "full": "Review one XML literature tool call"
+    "full": "Review XML tool call"
   },
   "research.call-warning": {
     "compact": "Check",
@@ -6637,7 +6689,7 @@
   },
   "research.card.arguments": {
     "compact": "Arguments",
-    "full": "Exact call arguments"
+    "full": "Arguments"
   },
   "research.card.result": {
     "compact": "Result",
@@ -8098,5 +8150,241 @@
   "library.transfer.confirm": {
     "compact": "Yes",
     "full": "Confirm merging the current library into the selected target"
+  },
+  "study.task.board": {
+    "compact": "Tasks",
+    "full": "Research task board"
+  },
+  "study.task.back": {
+    "compact": "Back",
+    "full": "Back to project"
+  },
+  "study.task.close-busy": {
+    "compact": "Busy",
+    "full": "Close only after the active attempts and review worker finish."
+  },
+  "study.task.active-count": {
+    "compact": "Active",
+    "full": "{count} active attempts"
+  },
+  "study.task.goal": {
+    "compact": "Goal",
+    "full": "Research goal"
+  },
+  "study.task.initialize": {
+    "compact": "Initialize",
+    "full": "Initialize shared task plan"
+  },
+  "study.task.init-hint": {
+    "compact": "Create",
+    "full": "Create the project task history. No process launches until an exact attempt is approved."
+  },
+  "study.task.add": {
+    "compact": "Add",
+    "full": "Add research task"
+  },
+  "study.task.history": {
+    "compact": "History",
+    "full": "Append-only task history"
+  },
+  "study.task.cap": {
+    "compact": "Parallel",
+    "full": "Concurrent task limit"
+  },
+  "study.task.choose": {
+    "compact": "Select",
+    "full": "Select a research task"
+  },
+  "study.task.choose-agent": {
+    "compact": "Agent",
+    "full": "Select an enabled Agent profile"
+  },
+  "study.task.identifier": {
+    "compact": "ID",
+    "full": "Task identifier"
+  },
+  "study.task.revision": {
+    "compact": "Revision",
+    "full": "Revision"
+  },
+  "study.task.prompt": {
+    "compact": "Prompt",
+    "full": "Task prompt"
+  },
+  "study.task.output": {
+    "compact": "Output",
+    "full": "Recorded output (untrusted)"
+  },
+  "study.task.dependencies": {
+    "compact": "Dependencies",
+    "full": "Dependencies (must succeed before execution)"
+  },
+  "study.task.dependency": {
+    "compact": "Depend",
+    "full": "Toggle execution dependency"
+  },
+  "study.task.dep-count": {
+    "compact": "Selected",
+    "full": "{count} dependencies selected"
+  },
+  "study.task.parent": {
+    "compact": "Parent",
+    "full": "Parent task (organization only)"
+  },
+  "study.task.none": {
+    "compact": "None",
+    "full": "None"
+  },
+  "study.task.blocked": {
+    "compact": "Blocked",
+    "full": "Awaiting usable dependency results."
+  },
+  "study.task.title": {
+    "compact": "Title",
+    "full": "Task title"
+  },
+  "study.task.reason": {
+    "compact": "Reason",
+    "full": "Reason for this durable change"
+  },
+  "study.task.retain-history": {
+    "compact": "Retain",
+    "full": "The original task records and history are retained."
+  },
+  "study.task.confirm": {
+    "compact": "Confirm",
+    "full": "Confirm durable task change"
+  },
+  "study.task.run": {
+    "compact": "Run",
+    "full": "Prepare exact launch review"
+  },
+  "study.task.cancel": {
+    "compact": "Cancel",
+    "full": "Cancel pending task"
+  },
+  "study.task.stop": {
+    "compact": "Stop",
+    "full": "Request termination of this exact attempt"
+  },
+  "study.task.invalidate": {
+    "compact": "Invalidate",
+    "full": "Mark invalid and preserve history"
+  },
+  "study.task.retry": {
+    "compact": "Retry",
+    "full": "Explicitly retry task"
+  },
+  "study.task.preparing": {
+    "compact": "Review",
+    "full": "Preparing exact executable and task review…"
+  },
+  "study.task.launch-review": {
+    "compact": "Review",
+    "full": "Approve this exact task attempt"
+  },
+  "study.task.profile": {
+    "compact": "Profile",
+    "full": "Agent profile and revision"
+  },
+  "study.task.program": {
+    "compact": "Program",
+    "full": "Canonical executable"
+  },
+  "study.task.hash": {
+    "compact": "SHA256",
+    "full": "Executable SHA-256"
+  },
+  "study.task.args": {
+    "compact": "Args",
+    "full": "Exact command arguments"
+  },
+  "study.task.auxiliary": {
+    "compact": "Inputs",
+    "full": "Reviewed auxiliary input hashes"
+  },
+  "study.task.route": {
+    "compact": "Network",
+    "full": "Reviewed network route (advisory only)"
+  },
+  "study.task.auth": {
+    "compact": "Auth",
+    "full": "Allow reviewed profile authentication"
+  },
+  "study.task.auth-allowed": {
+    "compact": "Allowed",
+    "full": "Profile authentication explicitly allowed"
+  },
+  "study.task.auth-denied": {
+    "compact": "Denied",
+    "full": "Profile authentication not allowed"
+  },
+  "study.task.env": {
+    "compact": "Names",
+    "full": "Environment references (names only)"
+  },
+  "study.task.auth-home": {
+    "compact": "Authhome",
+    "full": "Persistent isolated authentication home"
+  },
+  "study.task.scope": {
+    "compact": "Scope",
+    "full": "Tool scope and isolation"
+  },
+  "study.task.scope-value": {
+    "compact": "None",
+    "full": "No library, project, or workspace tools are granted. Temporary working directory. This Agent executable is not OS-sandboxed."
+  },
+  "study.task.outbound": {
+    "compact": "Outbound",
+    "full": "Exact outbound task prompt and dependency evidence"
+  },
+  "study.task.review-hint": {
+    "compact": "Review",
+    "full": "Only this exact revision and prompt are approved. Existing outputs are untrusted evidence."
+  },
+  "study.task.confirm-run": {
+    "compact": "Approve",
+    "full": "Approve and launch one attempt"
+  },
+  "study.task.pending": {
+    "compact": "Pending",
+    "full": "Pending"
+  },
+  "study.task.claimed": {
+    "compact": "Claimed",
+    "full": "Claimed"
+  },
+  "study.task.running": {
+    "compact": "Running",
+    "full": "Running"
+  },
+  "study.task.succeeded": {
+    "compact": "Success",
+    "full": "Succeeded"
+  },
+  "study.task.failed": {
+    "compact": "Failed",
+    "full": "Failed"
+  },
+  "study.task.cancelled": {
+    "compact": "Cancelled",
+    "full": "Cancelled"
+  },
+  "study.task.interrupted": {
+    "compact": "Interrupted",
+    "full": "Interrupted; explicit retry required"
+  },
+  "study.task.invalidated": {
+    "compact": "Invalid",
+    "full": "Invalidated (retained)"
+  },
+  "study.task.options": {
+    "compact": "Options",
+    "full": "Exact ACP session options"
+  },
+  "study.task.timeout": {
+    "compact": "Timeout",
+    "full": "Agent timeout in seconds"
   }
 }
