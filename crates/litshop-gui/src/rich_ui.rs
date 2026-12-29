@@ -671,12 +671,72 @@ impl Workbench {
             cx,
         )
     }
+    fn pick_rich_path(&mut self,request:crate::file_picker::Request,window:&mut Window,cx:&mut Context<Self>,
+        finish:impl FnOnce(&mut Self,PathBuf,&mut Window,&mut Context<Self>)->Result<()>+'static)->Result<()>{
+        let e=self.rich_note.as_ref().context("未打开笔记")?;
+        let identity=(e.unit_id.clone(),e.id.clone(),e.revision,e.advanced,e.selected_block,serde_json::to_vec(&e.draft(cx)?)?);
+        self.pick_path(request,window,cx,move|this,path,window,cx|{
+            let e=this.rich_note.as_ref().context("Note draft closed while choosing a file")?;
+            let now=(e.unit_id.clone(),e.id.clone(),e.revision,e.advanced,e.selected_block,serde_json::to_vec(&e.draft(cx)?)?);
+            anyhow::ensure!(this.rich_visible&&now==identity&&this.job.is_none(),"Note draft changed while choosing a file; retry");
+            finish(this,path,window,cx)
+        })
+    }
+    fn append_rich_image(&mut self,path:PathBuf,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        anyhow::ensure!(self.job.is_none(),"等待保存完成");
+        let e=self.rich_note.as_mut().context("未打开笔记")?;
+        anyhow::ensure!(!e.advanced,"请返回可视编辑模式");
+        let mut doc=e.draft(cx)?;
+        let insert_at=e.selected_block.map(|i|i+1).unwrap_or(doc.blocks.len()).min(doc.blocks.len());
+        let meta = std::fs::symlink_metadata(&path)?;
+        anyhow::ensure!(
+            meta.is_file()
+                && !meta.file_type().is_symlink()
+                && meta.len() <= 16 * 1024 * 1024,
+            "笔记图片需为普通文件，最大 16 MiB"
+        );
+        let temp = if let Some(dir) = e.resource_temp.as_ref() {
+            dir.clone()
+        } else {
+            let dir = Arc::new(tempfile::tempdir()?);
+            e.resource_temp = Some(dir.clone());
+            dir
+        };
+        let mut block = NoteBlock::paragraph("");
+        let resource_id = block.id.to_string();
+        let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("bin");
+        let frozen = temp.path().join(format!("{resource_id}.{ext}"));
+        let size = std::fs::copy(&path, &frozen)?;
+        anyhow::ensure!(size <= 16 * 1024 * 1024, "图片复制期间超出大小限制");
+
+        block.content = BlockContent::Image {
+            source: None,
+            resource_id: resource_id.clone(),
+            alt: path
+                .file_name()
+                .unwrap_or_default()
+                .to_string_lossy()
+                .into_owned(),
+        };
+        doc.blocks.insert(insert_at, block);
+        e.put(&doc, window, cx)?;
+        e.resources.push(litshop_core::NoteResourceInput {
+            resource_id,
+            path: frozen,
+        });
+        e.select_after_insert(insert_at, window, cx);
+        Ok(())
+    }
     fn append_rich_template(
         &mut self,
         kind: u8,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        if kind==9 {
+            let request=crate::file_picker::Request::file().title(crate::i18n::text("dialog.rich-ui.choose-note-images-to-save-as-independent-resources")).filter("图片",&["png","jpg","jpeg","gif","webp"]);
+            return self.pick_rich_path(request,window,cx,|this,path,window,cx|this.append_rich_image(path,window,cx));
+        }
         anyhow::ensure!(self.job.is_none(), "等待保存完成");
         let e = self.rich_note.as_mut().context("未打开笔记")?;
         anyhow::ensure!(!e.advanced, "请返回可视编辑模式");
@@ -720,53 +780,6 @@ impl Workbench {
                 items: vec![inline()],
             },
             8 => BlockContent::Divider,
-            9 => {
-                let Some(path) = FileDialog::new()
-                    .set_title(crate::i18n::text("dialog.rich-ui.choose-note-images-to-save-as-independent-resources"))
-                    .add_filter("图片", &["png", "jpg", "jpeg", "gif", "webp"])
-                    .pick_file()
-                else {
-                    return Ok(());
-                };
-                let meta = std::fs::symlink_metadata(&path)?;
-                anyhow::ensure!(
-                    meta.is_file()
-                        && !meta.file_type().is_symlink()
-                        && meta.len() <= 16 * 1024 * 1024,
-                    "笔记图片需为普通文件，最大 16 MiB"
-                );
-                let temp = if let Some(dir) = e.resource_temp.as_ref() {
-                    dir.clone()
-                } else {
-                    let dir = Arc::new(tempfile::tempdir()?);
-                    e.resource_temp = Some(dir.clone());
-                    dir
-                };
-                let mut block = NoteBlock::paragraph("");
-                let resource_id = block.id.to_string();
-                let ext = path.extension().and_then(|x| x.to_str()).unwrap_or("bin");
-                let frozen = temp.path().join(format!("{resource_id}.{ext}"));
-                let size = std::fs::copy(&path, &frozen)?;
-                anyhow::ensure!(size <= 16 * 1024 * 1024, "图片复制期间超出大小限制");
-
-                block.content = BlockContent::Image {
-                    source: None,
-                    resource_id: resource_id.clone(),
-                    alt: path
-                        .file_name()
-                        .unwrap_or_default()
-                        .to_string_lossy()
-                        .into_owned(),
-                };
-                doc.blocks.insert(insert_at, block);
-                e.put(&doc, window, cx)?;
-                e.resources.push(litshop_core::NoteResourceInput {
-                    resource_id,
-                    path: frozen,
-                });
-                e.select_after_insert(insert_at, window, cx);
-                return Ok(());
-            }
             10 | 12 | 13 => {
                 let (source, quote) = if let Some(p) = self.publication.as_ref() {
                     let mut source =
@@ -1292,7 +1305,11 @@ impl Workbench {
             cx,
         )
     }
-    fn export_rich_html(&mut self, cx: &mut Context<Self>) -> Result<()> {
+    fn export_rich_html(&mut self,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        let request=crate::file_picker::Request::save().title(crate::i18n::text("dialog.rich-ui.export-a-self-contained-static-html-note-no-remote-requests-or-sc")).filter("HTML",&["html"]).name("note.html");
+        self.pick_rich_path(request,window,cx,|this,path,_,cx|this.export_rich_html_at(path,cx))
+    }
+    fn export_rich_html_at(&mut self,path:PathBuf,cx:&mut Context<Self>)->Result<()>{
         let e = self.rich_note.as_ref().context("未打开笔记")?;
         let doc = e.draft(cx)?;
         let old = e.existing.clone();
@@ -1303,14 +1320,6 @@ impl Workbench {
             .map(|r| (r.resource_id.clone(), r.path.clone()))
             .collect::<std::collections::BTreeMap<_, _>>();
         let guard = e.resource_temp.clone();
-        let Some(path) = FileDialog::new()
-            .set_title(crate::i18n::text("dialog.rich-ui.export-a-self-contained-static-html-note-no-remote-requests-or-sc"))
-            .add_filter("HTML", &["html"])
-            .set_file_name("note.html")
-            .save_file()
-        else {
-            return Ok(());
-        };
         anyhow::ensure!(!path.exists(), "拒绝覆盖已有文件");
         let parent = path.parent().context("没有导出父目录")?.canonicalize()?;
         anyhow::ensure!(
@@ -1588,19 +1597,18 @@ impl Workbench {
         self.rich_visible = true;
         Ok(())
     }
-    fn import_markdown_draft(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+    fn import_markdown_draft(&mut self,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        let editor=self.rich_note.as_ref().context("未打开结构化笔记")?;
+        anyhow::ensure!(editor.existing.is_none(),"仅可导入到新的笔记草稿；不要覆盖已有历史");
+        let request=crate::file_picker::Request::file().title(crate::i18n::text("dialog.rich-ui.import-local-markdown-into-a-new-draft")).filter("Markdown",&["md","markdown"]);
+        self.pick_rich_path(request,window,cx,|this,path,window,cx|this.import_markdown_draft_at(path,window,cx))
+    }
+    fn import_markdown_draft_at(&mut self,path:PathBuf,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
         let editor = self.rich_note.as_mut().context("未打开结构化笔记")?;
         anyhow::ensure!(
             editor.existing.is_none(),
             "仅可导入到新的笔记草稿；不要覆盖已有历史"
         );
-        let Some(path) = FileDialog::new()
-            .set_title(crate::i18n::text("dialog.rich-ui.import-local-markdown-into-a-new-draft"))
-            .add_filter("Markdown", &["md", "markdown"])
-            .pick_file()
-        else {
-            return Ok(());
-        };
         let meta = std::fs::metadata(&path)?;
         anyhow::ensure!(meta.len() <= 2 * 1024 * 1024, "请分段导入超大 Markdown");
         let raw = std::fs::read_to_string(path)?;
@@ -1828,7 +1836,7 @@ impl Workbench {
         if let Some(i)=selected {e.select_after_insert(i,window,cx);}
         Ok(())
     }
-    fn share_rich_note(&mut self, kind: u8, cx: &mut Context<Self>) -> Result<()> {
+    fn share_rich_note(&mut self, kind: u8, window:&mut Window,cx: &mut Context<Self>) -> Result<()> {
         anyhow::ensure!(self.job.is_none(), "后台任务正在执行");
         match kind {
             0 | 1 => {
@@ -1841,20 +1849,21 @@ impl Workbench {
                 Ok(())
             }
             2 => {
-                if let Some(path)=FileDialog::new().add_filter("Markdown",&["md"]).set_file_name("note.md").save_file() {
+                let request=crate::file_picker::Request::save().filter("Markdown",&["md"]).name("note.md");
+                self.pick_rich_path(request,window,cx,|this,path,_,cx|{
                     use std::io::Write;
-                    let text=self.rich_note.as_ref().context("没有草稿")?.draft(cx)?.to_markdown()?;
+                    let text=this.rich_note.as_ref().context("没有草稿")?.draft(cx)?.to_markdown()?;
                     let parent=path.parent().context("导出目录无效")?.canonicalize()?;
-                    anyhow::ensure!(!parent.starts_with(self.root.join("units").canonicalize()?), "不得写入文献原始目录");
+                    anyhow::ensure!(!parent.starts_with(this.root.join("units").canonicalize()?), "不得写入文献原始目录");
                     let mut f=tempfile::NamedTempFile::new_in(parent)?;
                     f.write_all(text.as_bytes())?;
                     f.as_file().sync_all()?;
                     f.persist_noclobber(path)?;
-                    self.report(Ok(()),crate::i18n::text("status.markdown-saved-as-a-new-file-without-overwriting-an-existing-file"));
-                }
-                Ok(())
+                    this.report(Ok(()),crate::i18n::text("status.markdown-saved-as-a-new-file-without-overwriting-an-existing-file"));
+                    Ok(())
+                })
             }
-            3 => self.export_rich_html(cx),
+            3 => self.export_rich_html(window,cx),
             _ => anyhow::bail!("未知导出格式"),
         }
     }
@@ -1936,10 +1945,10 @@ impl Workbench {
                                 .into_iter().fold(menu,|menu,(key,kind)| {
                                     let this=weak.clone();
                                     let identity=identity.clone();
-                                    menu.item(PopupMenuItem::new(crate::i18n::text(key)).on_click(move|_,_,cx|{
+                                    menu.item(PopupMenuItem::new(crate::i18n::text(key)).on_click(move|_,window,cx|{
                                         let _=this.update(cx,|this,cx|{
                                             let result=if this.rich_visible && this.rich_note.as_ref().is_some_and(|e| e.unit_id==identity.0 && e.id==identity.1 && e.revision==identity.2) {
-                                                this.share_rich_note(kind,cx)
+                                                this.share_rich_note(kind,window,cx)
                                             } else { Err(anyhow::anyhow!(crate::i18n::text("status.rich-menu-stale"))) };
                                             if let Err(error)=result {this.report(Err(error),"");}
                                             cx.notify();

@@ -33,6 +33,10 @@ impl ManagedHistoryProof {
 #[serde(deny_unknown_fields)]
 pub struct SessionBinding{
     pub profile_id:String,pub profile_revision:u64,pub executable_sha256:String,
+    /// No raw adapter/receipt path is saved or rehydrated. Native legacy
+    /// histories without auxiliary inputs remain eligible for restore.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub auxiliary_fingerprint:Option<String>,
     /// Format-2 history: hash of original canonical cwd and native object
     /// identity. No raw directory path is imported or written to history.
     #[serde(default,skip_serializing_if="Option::is_none")]
@@ -44,10 +48,11 @@ fn valid_id(s:&str)->bool{!s.is_empty()&&s.len()<=128&&s.bytes().all(|b|b.is_asc
 impl SessionBinding{
     fn from_review(review:&AgentLaunchReview)->Self{
         Self{profile_id:review.profile().id.clone(),profile_revision:review.profile().revision,
-            executable_sha256:review.sha256().into(),cwd_fingerprint:review.cwd_fingerprint().map(str::to_owned),managed:None}
+            executable_sha256:review.sha256().into(),auxiliary_fingerprint:review.auxiliary_fingerprint(),cwd_fingerprint:review.cwd_fingerprint().map(str::to_owned),managed:None}
     }
     fn validate(&self)->Result<()>{
         ensure!(valid_id(&self.profile_id)&&self.profile_revision>0&&self.executable_sha256.len()==64&&self.executable_sha256.bytes().all(|b|b.is_ascii_hexdigit()),"invalid profile binding");
+        ensure!(self.auxiliary_fingerprint.as_ref().is_none_or(|s|s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))),"invalid auxiliary launch fingerprint");
         ensure!(self.cwd_fingerprint.as_ref().is_none_or(|s|s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))),"invalid working directory fingerprint");
         if let Some(proof)=&self.managed{proof.validate()?;ensure!(self.cwd_fingerprint.is_none(),"managed history cannot claim fixed cwd");}
         Ok(())
@@ -95,7 +100,7 @@ impl SavedConversation{
         if self.format==MANAGED_HISTORY_FORMAT{return Err(HistoryRestoreBlock::Managed);}
         if self.format!=HISTORY_FORMAT{return Err(HistoryRestoreBlock::Legacy);}
         let current=SessionBinding::from_review(review);
-        if self.binding.profile_id!=current.profile_id||self.binding.profile_revision!=current.profile_revision||self.binding.executable_sha256!=current.executable_sha256{return Err(HistoryRestoreBlock::Profile);}
+        if self.binding.profile_id!=current.profile_id||self.binding.profile_revision!=current.profile_revision||self.binding.executable_sha256!=current.executable_sha256||self.binding.auxiliary_fingerprint!=current.auxiliary_fingerprint{return Err(HistoryRestoreBlock::Profile);}
         let Some(original)=self.binding.cwd_fingerprint.as_deref() else{return Err(HistoryRestoreBlock::Temporary);};
         let Some(now)=current.cwd_fingerprint.as_deref() else{return Err(HistoryRestoreBlock::DirectoryChanged);};
         if original!=now{return Err(HistoryRestoreBlock::DirectoryChanged);}
@@ -108,7 +113,7 @@ impl SavedConversation{
         self.validate()?;
         ensure!(self.format==MANAGED_HISTORY_FORMAT,"managed history v3 required");
         ensure!(review.cwd().is_none()&&self.binding.profile_id==review.profile().id
-            &&self.binding.profile_revision==review.profile().revision&&self.binding.executable_sha256==review.sha256(),"managed history profile changed");
+            &&self.binding.profile_revision==review.profile().revision&&self.binding.executable_sha256==review.sha256()&&self.binding.auxiliary_fingerprint==review.auxiliary_fingerprint(),"managed history profile changed");
         crate::managed_workspace::ManagedRestorePreview::inspect(root,library,review,self.binding.managed.clone().context("managed proof missing")?,self.remote_id.clone())
     }
     pub fn read(path:&Path)->Result<Self>{
@@ -336,7 +341,7 @@ impl SessionManager{
         let mut fixed=original.profile().clone();
         fixed.cwd=Some(lease.path().to_owned());
         let launch=fixed.review()?;
-        ensure!(launch.program()==original.program()&&launch.sha256()==original.sha256()&&launch.cwd()==Some(lease.path()),"managed launch differs from reviewed executable or proposed directory");
+        ensure!(launch.program()==original.program()&&launch.sha256()==original.sha256()&&launch.auxiliary_hashes()==original.auxiliary_hashes()&&launch.cwd()==Some(lease.path()),"managed launch differs from reviewed executable or proposed directory");
         self.open(local_id,binding,launch,AcpAttach::New{choices},None,setup,approved,auth,LaunchGuard{managed:Some((lease,original)),proof:Mutex::new(None)})
     }
     /// Restore local history and explicitly attach the same bound profile.
@@ -371,13 +376,13 @@ impl SessionManager{
         ensure!(approved&&history.format==MANAGED_HISTORY_FORMAT&&original.cwd().is_none(),"explicit managed history approval required");
         ensure!(valid_id(&history.local_id)&&self.entries.len()<MAX_SESSIONS&&!self.entries.contains_key(&history.local_id),"conversation ID or capacity invalid");
         ensure!(history.binding.profile_id==original.profile().id&&history.binding.profile_revision==original.profile().revision
-            &&history.binding.executable_sha256==original.sha256(),"managed history profile changed");
+            &&history.binding.executable_sha256==original.sha256()&&history.binding.auxiliary_fingerprint==original.auxiliary_fingerprint(),"managed history profile changed");
         let proof=history.binding.managed.clone().context("managed proof missing")?;
         let remote=history.remote_id.clone();
         let lease=preview.approve(&original,&proof,&remote,approved)?;
         let mut fixed=original.profile().clone();fixed.cwd=Some(lease.path().to_owned());
         let launch=fixed.review()?;
-        ensure!(launch.program()==original.program()&&launch.sha256()==original.sha256()&&launch.cwd()==Some(lease.path()),"managed launch differs from reviewed executable or directory");
+        ensure!(launch.program()==original.program()&&launch.sha256()==original.sha256()&&launch.auxiliary_hashes()==original.auxiliary_hashes()&&launch.cwd()==Some(lease.path()),"managed launch differs from reviewed executable or directory");
         let attach=if resume{AcpAttach::Resume{session_id:remote.clone()}}else{AcpAttach::Load{session_id:remote.clone()}};
         self.open(history.local_id.clone(),history.binding.clone(),launch,attach,Some(history),setup,approved,auth,LaunchGuard{managed:Some((lease,original)),proof:Mutex::new(Some((proof,remote)))})
     }

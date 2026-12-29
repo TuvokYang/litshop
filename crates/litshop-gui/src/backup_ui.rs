@@ -15,14 +15,11 @@ fn restore_summary(report: &litshop_core::LibraryRestoreReport) -> String {
     )
 }
 impl Workbench {
-    fn export_library_backup(&mut self, cx: &mut Context<Self>) -> Result<()> {
-        let Some(dest) = FileDialog::new()
-            .set_title(crate::i18n::text("dialog.backup-ui.choose-a-new-nonexistent-directory-for-the-complete-library-backu"))
-            .set_file_name("Library-backup.litbackup")
-            .save_file()
-        else {
-            return Ok(());
-        };
+    fn export_library_backup(&mut self, window:&mut Window,cx: &mut Context<Self>) -> Result<()> {
+        let request=crate::file_picker::Request::save().title(crate::i18n::text("dialog.backup-ui.choose-a-new-nonexistent-directory-for-the-complete-library-backu")).name("Library-backup.litbackup");
+        self.pick_path(request,window,cx,|this,dest,_,cx|this.export_library_backup_at(dest,cx))
+    }
+    fn export_library_backup_at(&mut self,dest:PathBuf,cx:&mut Context<Self>)->Result<()> {
         anyhow::ensure!(!dest.exists(), "请选择尚不存在的备份目录；拒绝覆盖");
         self.start_job(
             "导出并校验完整文献库备份（不含设备密钥）",
@@ -46,13 +43,11 @@ impl Workbench {
             cx,
         )
     }
-    fn verify_library_backup(&mut self, cx: &mut Context<Self>) -> Result<()> {
-        let Some(path) = FileDialog::new()
-            .set_title(crate::i18n::text("dialog.backup-ui.choose-an-existing-backup-directory"))
-            .pick_folder()
-        else {
-            return Ok(());
-        };
+    fn verify_library_backup(&mut self,window:&mut Window,cx: &mut Context<Self>) -> Result<()> {
+        let request=crate::file_picker::Request::folder().title(crate::i18n::text("dialog.backup-ui.choose-an-existing-backup-directory"));
+        self.pick_path(request,window,cx,|this,path,_,cx|this.verify_library_backup_at(path,cx))
+    }
+    fn verify_library_backup_at(&mut self,path:PathBuf,cx:&mut Context<Self>)->Result<()> {
         self.start_job(
             "验证完整文献库备份文件与组织历史",
             false,
@@ -72,22 +67,21 @@ impl Workbench {
             cx,
         )
     }
-    fn restore_library_backup(&mut self, new_library: bool, cx: &mut Context<Self>) -> Result<()> {
+    fn restore_library_backup(&mut self, new_library: bool, window:&mut Window,cx: &mut Context<Self>) -> Result<()> {
         anyhow::ensure!(self.guard_switch(cx), "先保存或取消当前草稿");
-        let Some(path) = FileDialog::new()
-            .set_title(crate::i18n::text("dialog.backup-ui.choose-the-saved-complete-library-backup-directory"))
-            .pick_folder()
-        else {
-            return Ok(());
-        };
-        let dest = if new_library {
-            let Some(dest) = FileDialog::new()
-                .set_title(crate::i18n::text("dialog.backup-ui.choose-a-new-independent-library-directory-that-does-not-yet-exis"))
-                .set_file_name("Recovered-library")
-                .save_file()
-            else {
-                return Ok(());
-            };
+        let request=crate::file_picker::Request::folder().title(crate::i18n::text("dialog.backup-ui.choose-the-saved-complete-library-backup-directory"));
+        self.pick_path(request,window,cx,move|this,path,window,cx|{
+            anyhow::ensure!(this.guard_switch(cx), "先保存或取消当前草稿");
+            if new_library {
+                let request=crate::file_picker::Request::save().title(crate::i18n::text("dialog.backup-ui.choose-a-new-independent-library-directory-that-does-not-yet-exis")).name("Recovered-library");
+                this.pick_path(request,window,cx,move|this,dest,_,cx|this.restore_library_backup_at(path,Some(dest),cx))
+            }else{this.restore_library_backup_at(path,None,cx)}
+        })
+    }
+    fn restore_library_backup_at(&mut self,path:PathBuf,dest:Option<PathBuf>,cx:&mut Context<Self>)->Result<()> {
+        anyhow::ensure!(self.guard_switch(cx), "先保存或取消当前草稿");
+        let new_library=dest.is_some();
+        if let Some(dest)=dest.as_ref(){
             anyhow::ensure!(!dest.exists(), "目标路径已存在；选择全新目录");
             let parent = dest
                 .parent()
@@ -98,10 +92,7 @@ impl Workbench {
                     && !parent.starts_with(path.canonicalize()?),
                 "恢复新库的目标不得位于现有库或备份内部"
             );
-            Some(dest)
-        } else {
-            None
-        };
+        }
         if MessageDialog::new().set_title(if new_library{"恢复到全新库？"}else{"将备份历史恢复到现有库？"}).set_description(crate::i18n::text("dialog.backup-ui.after-verifying-the-full-backup-recovery-may-advance-units-and-or")).set_buttons(MessageButtons::YesNo).show()!=MessageDialogResult::Yes{return Ok(())}
         self.start_job(
             "验证并恢复完整库备份",
@@ -140,10 +131,10 @@ impl Workbench {
         crate::services_ui::pref_group(crate::i18n::text("text.local-backup"))
           
           .child(div().flex().flex_wrap().gap_2()
-             .child(crate::services_ui::pref_button("library-backup-export",crate::i18n::action("library-backup-export")).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.export_library_backup(cx){this.report(Err(e),"");}cx.notify();})))
-             .child(crate::services_ui::pref_button("library-backup-verify",crate::i18n::action("library-backup-verify")).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.verify_library_backup(cx){this.report(Err(e),"");}cx.notify();}))))
+             .child(crate::services_ui::pref_button("library-backup-export",crate::i18n::action("library-backup-export")).on_click(cx.listener(|this,_,window,cx|{if let Err(e)=this.export_library_backup(window,cx){this.report(Err(e),"");}cx.notify();})))
+             .child(crate::services_ui::pref_button("library-backup-verify",crate::i18n::action("library-backup-verify")).on_click(cx.listener(|this,_,window,cx|{if let Err(e)=this.verify_library_backup(window,cx){this.report(Err(e),"");}cx.notify();}))))
           .child(div().flex().items_center().flex_wrap().gap_2().child(muted(crate::i18n::text("backup-restore-destination")))
-             .child(crate::services_ui::pref_button("library-backup-new",crate::i18n::action("library-backup-new")).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.restore_library_backup(true,cx){this.report(Err(e),"");}cx.notify();})))
-             .child(crate::services_ui::pref_button("library-backup-merge",crate::i18n::action("library-backup-merge")).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.restore_library_backup(false,cx){this.report(Err(e),"");}cx.notify();}))))
+             .child(crate::services_ui::pref_button("library-backup-new",crate::i18n::action("library-backup-new")).on_click(cx.listener(|this,_,window,cx|{if let Err(e)=this.restore_library_backup(true,window,cx){this.report(Err(e),"");}cx.notify();})))
+             .child(crate::services_ui::pref_button("library-backup-merge",crate::i18n::action("library-backup-merge")).on_click(cx.listener(|this,_,window,cx|{if let Err(e)=this.restore_library_backup(false,window,cx){this.report(Err(e),"");}cx.notify();}))))
     }
 }

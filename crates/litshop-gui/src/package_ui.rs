@@ -14,14 +14,12 @@ pub struct PackagePanel {
     mode: Option<PackageMode>,
     path: Entity<InputState>,
     generation: u64,
-    browsing: bool,
 }
 impl PackagePanel {
     pub fn new(window: &mut Window, cx: &mut Context<Workbench>) -> Self {
         Self {
             mode: None,
             generation: 0,
-            browsing: false,
             path: cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::text("ui.package-ui.enter-a-complete-file-or-directory-path"))),
         }
     }
@@ -71,46 +69,24 @@ impl Workbench {
         )
     }
     fn browse_package_path(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
-        anyhow::ensure!(!self.package_panel.browsing, "File picker already open");
         let mode = self.package_panel.mode.clone().context("没有待处理的文献包操作")?;
         let generation = self.package_panel.generation;
         let original = self.package_panel.path.read(cx).value().to_string();
-        let (tx, rx) = futures::channel::oneshot::channel();
-        // A native shell dialog can block in COM or its platform portal.
-        // Never enter that modal loop from the GPUI event callback.
-        std::thread::Builder::new().name("lit-file-picker".into()).spawn(move || {
-            let path = match mode {
-                PackageMode::Import => FileDialog::new().add_filter("Literature", &["lit"]).pick_file(),
-                PackageMode::Zotero => FileDialog::new().set_title("Zotero").pick_folder(),
-                PackageMode::Export { .. } => FileDialog::new().add_filter("Literature", &["lit"]).set_file_name("literature.lit").save_file(),
-                PackageMode::RecoverDirectory => FileDialog::new().pick_folder(),
-            };
-            let _ = tx.send(path);
-        })?;
-        self.package_panel.browsing = true;
-        cx.spawn_in(window, async move |weak, cx| {
-            let result = rx.await;
-            let _ = cx.update(|window, app| {
-                let _ = weak.update(app, |this, cx| {
-                    this.package_panel.browsing = false;
-                    if this.package_panel.generation == generation
-                        && this.package_panel.mode.is_some()
-                        && this.package_panel.path.read(cx).value().to_string() == original
-                    {
-                        match result {
-                            Ok(Some(path)) => match path.to_str() {
-                                Some(value) => this.package_panel.path.update(cx, |input, cx| input.set_value(value.to_owned(), window, cx)),
-                                None => this.report(Err(anyhow!("路径不支持显示为文本")), ""),
-                            },
-                            Ok(None) => {},
-                            Err(_) => this.report(Err(anyhow!("File picker closed unexpectedly")), ""),
-                        }
-                    }
-                    cx.notify();
-                });
-            });
-        }).detach();
-        Ok(())
+        use crate::file_picker::Request;
+        let request=match mode {
+            PackageMode::Import => Request::file().filter("Literature",&["lit"]),
+            PackageMode::Zotero => Request::folder().title("Zotero"),
+            PackageMode::Export { .. } => Request::save().filter("Literature",&["lit"]).name("literature.lit"),
+            PackageMode::RecoverDirectory => Request::folder(),
+        };
+        self.pick_path(request,window,cx,move|this,path,window,cx|{
+            anyhow::ensure!(this.package_panel.generation==generation && this.package_panel.mode.is_some()
+                && this.package_panel.path.read(cx).value().to_string()==original,
+                "File picker selection expired; enter a path or browse again");
+            let value=path.to_str().context("路径不支持显示为文本")?.to_owned();
+            this.package_panel.path.update(cx,|input,cx|input.set_value(value,window,cx));
+            Ok(())
+        })
     }
     fn commit_package_panel(&mut self, cx: &mut Context<Self>) -> Result<()> {
         let mode = self
@@ -222,7 +198,8 @@ impl Workbench {
                             },
                         )))
                         .child(button("package-path-cancel", crate::i18n::action("package-path-cancel")).on_click(cx.listener(
-                            |this, _, _, cx| {
+                            |this, _, window, cx| {
+                                crate::file_picker::cancel(window);
                                 this.package_panel.generation = this.package_panel.generation.wrapping_add(1);
                                 this.package_panel.mode = None;
                                 cx.notify();

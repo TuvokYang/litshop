@@ -7152,5 +7152,357 @@
     "full": "填写现有私有目录的绝对路径"
   },
   "verification.checking": {"compact": "校验", "full": "正在校验所选文件哈希"},
-  "verification.saving": {"compact": "保存", "full": "正在应用已批准的哈希复核"}
+  "verification.saving": {"compact": "保存", "full": "正在应用已批准的哈希复核"},
+  "agent.catalog.title": {
+    "compact": "内置",
+    "full": "内置 ACP Agent"
+  },
+  "agent.catalog.notice": {
+    "compact": "说明",
+    "full": "自动扫描本机与应用托管目录。发现程序不代表已验证可用。"
+  },
+  "agent.catalog.scanning": {
+    "compact": "扫描",
+    "full": "正在后台扫描本机 Agent"
+  },
+  "agent.catalog.scan-failed": {
+    "compact": "失败",
+    "full": "扫描失败，请刷新重试。"
+  },
+  "agent.catalog.scan-first": {
+    "compact": "扫描",
+    "full": "请等待本机 Agent 扫描完成。"
+  },
+  "agent.catalog.found": {
+    "compact": "发现",
+    "full": "已发现程序，尚未验证 ACP"
+  },
+  "agent.catalog.missing": {
+    "compact": "缺失",
+    "full": "未发现此 Agent"
+  },
+  "agent.catalog.unsupported": {
+    "compact": "不符",
+    "full": "当前程序或平台不受支持"
+  },
+  "agent.catalog.ready": {
+    "compact": "就绪",
+    "full": "已实际验证 ACP 初始化，登录状态另行检查"
+  },
+  "agent.catalog.failed": {
+    "compact": "失败",
+    "full": "Agent 校验失败"
+  },
+  "agent.catalog.review": {
+    "compact": "验证",
+    "full": "审阅并验证此 Agent"
+  },
+  "agent.catalog.install": {
+    "compact": "安装",
+    "full": "安装缺失的 ACP 组件"
+  },
+  "agent.catalog.busy": {
+    "compact": "忙碌",
+    "full": "另一个 Agent 操作尚未完成。"
+  },
+  "agent.catalog.prepare": {
+    "compact": "准备",
+    "full": "正在后台计算程序及关联文件校验值"
+  },
+  "agent.catalog.review-hint": {
+    "compact": "审阅",
+    "full": "仅批准以下确切程序与参数进行 ACP 初始化检测；程序将独立运行，不授予文献访问权限。"
+  },
+  "agent.catalog.review-failed": {
+    "compact": "失败",
+    "full": "无法建立确切程序审阅。请重新扫描。"
+  },
+  "agent.catalog.probing": {
+    "compact": "验证",
+    "full": "正在后台验证程序版本和 ACP 初始化"
+  },
+  "agent.catalog.probe-failed": {
+    "compact": "失败",
+    "full": "ACP 初始化失败或未得到有效响应。"
+  },
+  "agent.catalog.ready-hint": {
+    "compact": "就绪",
+    "full": "已验证 ACP 初始化；使用预设后仍需保存配置，并单独确认实际会话启动。"
+  },
+  "agent.catalog.login-hint": {
+    "compact": "登录",
+    "full": "程序提供认证方式，但尚未证明已登录。实际会话会单独处理授权。"
+  },
+  "agent.catalog.replace-draft": {
+    "compact": "替换",
+    "full": "使用此预设将替换当前未保存的配置草稿，不会修改已保存配置。"
+  },
+  "agent.catalog.apply": {
+    "compact": "使用",
+    "full": "将已验证的预设填入新配置草稿"
+  },
+  "agent.catalog.prefilled": {
+    "compact": "已填",
+    "full": "ACP 预设已填入新草稿，确认后保存。"
+  },
+  "agent.catalog.install-hint": {
+    "compact": "审阅",
+    "full": "确认以下来源和组件版本后才会下载并核验安装。安装不会自动运行 Agent、登录或授权文献访问。"
+  },
+  "agent.catalog.install-running": {
+    "compact": "安装",
+    "full": "正在后台安装组件。可取消；请等待当前操作结束后重试。"
+  },
+  "agent.catalog.download": {
+    "compact": "下载",
+    "full": "正在下载已确认版本"
+  },
+  "agent.catalog.verifying": {
+    "compact": "校验",
+    "full": "正在校验下载内容"
+  },
+  "agent.catalog.extracting": {
+    "compact": "解包",
+    "full": "正在解包组件"
+  },
+  "agent.catalog.dependencies": {
+    "compact": "依赖",
+    "full": "正在处理已确认的依赖"
+  },
+  "agent.catalog.activating": {
+    "compact": "启用",
+    "full": "正在启用已核验版本"
+  },
+  "agent.catalog.installed": {
+    "compact": "安装",
+    "full": "组件已安装，仍需单独验证 ACP"
+  },
+  "agent.catalog.installed-rescan": {
+    "compact": "扫描",
+    "full": "已完成安装，但尚未准备好 ACP 审阅；请重新扫描或重试。"
+  },
+  "agent.catalog.install-failed": {
+    "compact": "失败",
+    "full": "安装未完成。检查下载代理、组件依赖与可用空间后重试。"
+  },
+  "agent.catalog.no-install": {
+    "compact": "手动",
+    "full": "本平台暂未提供可验证的自动安装方案。以下为官方安装说明；安装后刷新即可检测。"
+  },
+  "agent.catalog.cancelling": {
+    "compact": "取消",
+    "full": "正在请求取消并等待后台安装退出"
+  },
+  "agent.catalog.retry": {
+    "compact": "重试",
+    "full": "重新准备一次新的已审核操作"
+  },
+  "agent.catalog.worker-failed": {
+    "compact": "失败",
+    "full": "后台操作异常结束，请重试。"
+  },
+  "agent.catalog.auth-home": {
+    "compact": "登录",
+    "full": "保留独立 Agent 登录状态"
+  },
+  "agent.catalog.auth-home-hint": {
+    "compact": "独立",
+    "full": "仅保存此配置专有的隔离登录目录，不自动使用真实用户目录或已有凭据。实际启动仍需授权。"
+  },
+  "agent.proxy.title": {
+    "compact": "网络",
+    "full": "ACP 网络与代理"
+  },
+  "agent.proxy.hint": {
+    "compact": "独立",
+    "full": "组件注册、下载及 Agent 各自选择路由。默认直连；更改只影响后续操作，不修改系统环境。第三方 Agent 可能忽略代理设置。"
+  },
+  "agent.proxy.default": {
+    "compact": "默认",
+    "full": "默认路由"
+  },
+  "agent.proxy.registry": {
+    "compact": "目录",
+    "full": "组件目录路由"
+  },
+  "agent.proxy.download": {
+    "compact": "下载",
+    "full": "组件下载路由"
+  },
+  "agent.proxy.agent-default": {
+    "compact": "代理",
+    "full": "Agent 默认路由"
+  },
+  "agent.proxy.profile": {
+    "compact": "配置",
+    "full": "此 Agent 配置的路由"
+  },
+  "agent.proxy.inherit": {
+    "compact": "继承",
+    "full": "继承上级路由"
+  },
+  "agent.proxy.direct": {
+    "compact": "直连",
+    "full": "直连，不使用代理"
+  },
+  "agent.proxy.system": {
+    "compact": "系统",
+    "full": "使用当前环境代理配置"
+  },
+  "agent.proxy.explicit": {
+    "compact": "代理",
+    "full": "使用指定代理服务器"
+  },
+  "agent.proxy.edit": {
+    "compact": "编辑",
+    "full": "编辑此项路由"
+  },
+  "agent.proxy.endpoint": {
+    "compact": "地址",
+    "full": "代理地址（HTTP(S) 或 SOCKS5；不得含账号密码）"
+  },
+  "agent.proxy.bypass": {
+    "compact": "绕过",
+    "full": "绕过代理的域名/IP，用逗号分隔"
+  },
+  "agent.proxy.system-hint": {
+    "compact": "说明",
+    "full": "仅使用可识别的标准代理环境变量；没有可用配置或不支持时拒绝此路由，不会退回直连。"
+  },
+  "agent.proxy.failed": {
+    "compact": "失败",
+    "full": "无法加载代理配置。"
+  },
+  "agent.proxy.save-failed": {
+    "compact": "失败",
+    "full": "路由未保存：配置不合法、已被其他进程修改或存储不可用。取消编辑并刷新后重试。"
+  },
+  "agent.proxy.saved": {
+    "compact": "保存",
+    "full": "网络路由已保存，仅应用于后续操作。"
+  },
+  "agent.catalog.plan": {
+    "compact": "准备",
+    "full": "正在后台准备安装审核方案"
+  },
+  "agent.catalog.managed": {
+    "compact": "托管",
+    "full": "托管组件版本"
+  },
+  "agent.catalog.managed-hint": {
+    "compact": "锁定",
+    "full": "此配置的启动程序和依赖完整性与安装记录绑定；改用其他可执行文件请新建自定义配置。"
+  },
+  "agent.review-busy": {
+    "compact": "忙碌",
+    "full": "上次启动审阅仍在后台收尾，请稍后重试。"
+  },
+  "agent.review-worker-failed": {
+    "compact": "失败",
+    "full": "后台启动审阅异常结束。"
+  },
+  "agent.review-preparing": {
+    "compact": "审阅",
+    "full": "正在后台准备程序启动审阅"
+  },
+  "agent.review-preparing-hint": {
+    "compact": "校验",
+    "full": "正在核验程序和托管依赖。程序尚未启动，也未取得文献访问权限。"
+  },
+  "agent.catalog.reason-found": {
+    "compact": "发现",
+    "full": "本机已发现，待验证 ACP。"
+  },
+  "agent.catalog.reason-managed-contract": {
+    "compact": "不符",
+    "full": "托管安装启动方式不受支持。"
+  },
+  "agent.catalog.reason-managed-integrity": {
+    "compact": "失败",
+    "full": "托管安装完整性校验失败。"
+  },
+  "agent.catalog.reason-wrapper": {
+    "compact": "不符",
+    "full": "启动方式不受支持，请安装原生程序或官方 Node 包。"
+  },
+  "agent.catalog.reason-codex": {
+    "compact": "缺失",
+    "full": "已发现 Codex，缺少 ACP 适配器。"
+  },
+  "agent.catalog.reason-missing": {
+    "compact": "缺失",
+    "full": "未发现本机 ACP 组件。"
+  },
+  "agent.catalog.reason-timeout": {
+    "compact": "失败",
+    "full": "ACP 初始化失败或超时。"
+  },
+  "agent.catalog.reason-codex-path": {
+    "compact": "不符",
+    "full": "CODEX_PATH 版本不兼容或未验证。移除覆盖项以使用适配器内置运行时。"
+  },
+  "agent.catalog.reason-ready": {
+    "compact": "就绪",
+    "full": "ACP v1 已验证，未测试登录或模型。"
+  },
+  "agent.catalog.reason-ready-no-version": {
+    "compact": "就绪",
+    "full": "ACP v1 已验证，版本未知；未测试登录或模型。"
+  },
+  "agent.catalog.review-version": {
+    "compact": "版本",
+    "full": "版本"
+  },
+  "agent.catalog.review-source": {
+    "compact": "来源",
+    "full": "来源"
+  },
+  "agent.catalog.review-publisher": {
+    "compact": "发布",
+    "full": "发布者"
+  },
+  "agent.catalog.review-component": {
+    "compact": "组件",
+    "full": "组件"
+  },
+  "agent.catalog.review-lock": {
+    "compact": "校验",
+    "full": "依赖锁 SHA-256"
+  },
+  "agent.catalog.review-operation": {
+    "compact": "验证",
+    "full": "ACP 初始化检测"
+  },
+  "agent.catalog.review-version-args": {
+    "compact": "参数",
+    "full": "版本检测参数"
+  },
+  "agent.catalog.review-fallback-args": {
+    "compact": "参数",
+    "full": "备用启动参数"
+  },
+  "agent.catalog.review-codex-path": {
+    "compact": "路径",
+    "full": "CODEX_PATH"
+  },
+  "agent.catalog.review-auxiliary": {
+    "compact": "依赖",
+    "full": "依赖文件"
+  },
+  "agent.catalog.install-native-note": {
+    "compact": "安装",
+    "full": "官方版本，独立安装；无需脚本或管理员权限。"
+  },
+  "agent.catalog.install-node-note": {
+    "compact": "安装",
+    "full": "直接解包并启动 Node，不运行 npm 生命周期脚本。"
+  },
+  "agent.catalog.install-reuse-note": {
+    "compact": "复用",
+    "full": "已安装版本仅在本地记录与校验值通过验证后复用，不重新下载。"
+  },
+  "agent.catalog.review-route-note": {
+    "compact": "代理",
+    "full": "Agent 可忽略环境代理；不是沙箱。"
+  }
 }

@@ -1097,8 +1097,8 @@ impl Workbench {
                                     },
                                 )
                                 .on_click(cx.listener(
-                                    |this, _, _, cx| {
-                                        if let Err(e) = this.choose_ocr(cx) {
+                                    |this, _, window, cx| {
+                                        if let Err(e) = this.choose_ocr(window,cx) {
                                             this.report(Err(e), "");
                                         }
                                         cx.notify();
@@ -1153,17 +1153,12 @@ impl Workbench {
                                     crate::i18n::action("annotated-export")
                                 },
                             )
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if let Some(path) = FileDialog::new()
-                                    .add_filter("PDF", &["pdf"])
-                                    .set_file_name("annotated.pdf")
-                                    .save_file()
-                                {
-                                    if let Err(e) = this.export_annotated(path, cx) {
-                                        this.report(Err(e), "");
-                                    }
-                                    cx.notify();
-                                }
+                            .on_click(cx.listener(|this, _, window, cx| {
+                                let serial=this.reader_serial;
+                                if let Err(e)=this.pick_path(crate::file_picker::Request::save().filter("PDF",&["pdf"]).name("annotated.pdf"),window,cx,move|this,path,_,cx|{
+                                    anyhow::ensure!(this.reader_serial==serial,"Reader changed; reopen exported PDF destination");
+                                    this.export_annotated(path,cx)
+                                }){this.report(Err(e),"");cx.notify();}
                             })),
                         )
                 }),

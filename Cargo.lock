@@ -3785,6 +3785,37 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "32a66949e030da00e8c7d4434b251670a91556f4144941d37452769c25d58a53"
 
 [[package]]
+name = "litemap"
+version = "0.8.3"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
+
+[[package]]
+name = "litshop"
+version = "0.1.0-alpha.1"
+dependencies = [
+ "anyhow",
+ "clap",
+ "litshop-capture",
+ "litshop-citations",
+ "litshop-core",
+ "litshop-external",
+ "litshop-import",
+ "litshop-index-native",
+ "litshop-mcp",
+ "litshop-media",
+ "litshop-pdf",
+ "litshop-plugin-host",
+ "litshop-plugins",
+ "litshop-sync",
+ "litshop-sync-native",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+]
+
+[[package]]
 name = "litshop-capture"
 version = "0.2.0"
 dependencies = [
@@ -3860,7 +3891,7 @@ dependencies = [
 
 [[package]]
 name = "litshop-gui"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 dependencies = [
  "anyhow",
  "futures",
@@ -3875,6 +3906,7 @@ dependencies = [
  "litshop-index-native",
  "litshop-mcp",
  "litshop-media",
+ "litshop-network",
  "litshop-pdf",
  "litshop-plugin-host",
  "litshop-plugins",
@@ -3946,6 +3978,22 @@ dependencies = [
 ]
 
 [[package]]
+name = "litshop-network"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "fs2",
+ "ipnet",
+ "libc",
+ "reqwest",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "tempfile",
+ "url",
+]
+
+[[package]]
 name = "litshop-pdf"
 version = "0.1.0"
 dependencies = [
@@ -3989,14 +4037,20 @@ name = "litshop-plugins"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "base64 0.22.1",
+ "flate2",
  "fs2",
  "libc",
+ "litshop-network",
+ "reqwest",
  "serde",
  "serde_json",
  "sha2 0.10.9",
+ "tar",
  "tempfile",
  "uuid",
  "windows-sys 0.61.2",
+ "zip",
 ]
 
 [[package]]
@@ -4062,37 +4116,6 @@ dependencies = [
  "tempfile",
  "uuid",
 ]
-
-[[package]]
-name = "litshop"
-version = "0.1.0"
-dependencies = [
- "anyhow",
- "clap",
- "litshop-capture",
- "litshop-citations",
- "litshop-core",
- "litshop-external",
- "litshop-import",
- "litshop-index-native",
- "litshop-mcp",
- "litshop-media",
- "litshop-pdf",
- "litshop-plugin-host",
- "litshop-plugins",
- "litshop-sync",
- "litshop-sync-native",
- "serde",
- "serde_json",
- "sha2 0.10.9",
- "tempfile",
-]
-
-[[package]]
-name = "litemap"
-version = "0.8.3"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "lock_api"
@@ -7100,6 +7123,16 @@ dependencies = [
  "core-foundation-sys",
  "libc",
  "objc",
+]
+
+[[package]]
+name = "tar"
+version = "0.4.47"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "371538b942cd836601a670383ddda29bd103594ebfeec5b0aa66e3de8365287c"
+dependencies = [
+ "filetime",
+ "libc",
 ]
 
 [[package]]

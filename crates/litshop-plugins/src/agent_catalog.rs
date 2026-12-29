@@ -1,0 +1,665 @@
+//! Built-in ACP discovery. Catalog scan is metadata-only and never invokes a
+//! command, shell, npm shim, installer or authentication flow. A separate
+//! immutable review is required before the bounded, actual ACP handshake.
+//!
+//! Provider launch contracts:
+//! - https://github.com/agentclientprotocol/codex-acp (adapter, not plain codex)
+//! - https://antigravity.google/docs/ide/extensions/acp/ (agy acp)
+//! - https://geminicli.com/docs/cli/acp-mode/ (gemini --acp)
+//! - https://opencode.ai/docs/cli/acp/ (opencode acp)
+use crate::{
+    acp::{AcpAuthMethod, AcpClient},
+    agent_profiles::{self, AgentLaunchReview, AgentProfile},
+};
+use anyhow::{ensure, Context, Result};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest,Sha256};
+use std::{
+    collections::HashSet, env, fs,
+    io::Read,
+    path::{Component, Path, PathBuf},
+    process::{Command, Stdio},
+    thread,
+    time::{Duration, Instant},
+};
+
+const MAX_PATH_DIRS: usize = 128;
+const MAX_MANIFEST: u64 = 128 * 1024;
+const MAX_EXECUTABLE: u64 = 1024 * 1024 * 1024;
+const MAX_PROBE_BYTES: usize = 16 * 1024;
+const VERSION_DEADLINE: Duration = Duration::from_secs(5);
+const HANDSHAKE_TIMEOUT_SECONDS: u64 = 12;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum AgentKind { Codex, Antigravity, Gemini, OpenCode }
+impl AgentKind {
+    pub const fn id(self) -> &'static str {
+        match self { Self::Codex=>"codex",Self::Antigravity=>"antigravity",Self::Gemini=>"gemini",Self::OpenCode=>"opencode" }
+    }
+    fn executable(self) -> &'static str {
+        match self { Self::Codex=>"codex-acp",Self::Antigravity=>"agy",Self::Gemini=>"gemini",Self::OpenCode=>"opencode" }
+    }
+    fn acp_args(self) -> &'static [&'static str] {
+        match self { Self::Codex=>&[],Self::Antigravity|Self::OpenCode=>&["acp"],Self::Gemini=>&["--acp"] }
+    }
+    fn catalog(self) -> AgentCatalogEntry {
+        match self {
+            Self::Codex => AgentCatalogEntry { kind:self,id:self.id(),name:"Codex ACP",install_url:"https://github.com/agentclientprotocol/codex-acp",npm_package:Some("@agentclientprotocol/codex-acp") },
+            Self::Antigravity => AgentCatalogEntry { kind:self,id:self.id(),name:"Google Antigravity",install_url:"https://antigravity.google/docs/getting-started/?tab=cli",npm_package:None },
+            Self::Gemini => AgentCatalogEntry { kind:self,id:self.id(),name:"Gemini CLI",install_url:"https://geminicli.com/docs/get-started/installation/",npm_package:Some("@google/gemini-cli") },
+            Self::OpenCode => AgentCatalogEntry { kind:self,id:self.id(),name:"OpenCode",install_url:"https://opencode.ai/docs/",npm_package:Some("opencode-ai") },
+        }
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct AgentCatalogEntry {
+    pub kind: AgentKind,
+    pub id: &'static str,
+    pub name: &'static str,
+    pub install_url: &'static str,
+    pub npm_package: Option<&'static str>,
+}
+pub fn builtin_agent_catalog() -> Vec<AgentCatalogEntry> {
+    [AgentKind::Codex,AgentKind::Antigravity,AgentKind::Gemini,AgentKind::OpenCode]
+        .into_iter().map(AgentKind::catalog).collect()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum AgentStatus {
+    Missing,
+    /// An executable or package is present, but not yet user-reviewed/tested.
+    Found,
+    Unsupported,
+    /// A successful real ACP v1 initialize. May still require provider login.
+    Ready,
+    Failed,
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentDetection {
+    pub entry: AgentCatalogEntry,
+    pub status: AgentStatus,
+    pub candidate: Option<AgentCandidate>,
+    pub message: String,
+}
+
+/// A persisted managed install selector and the receipt digest observed by the
+/// catalog. The installer verifies the full slot again on review/reverify.
+/// This is a local integrity check, not a publisher signature or OS sandbox.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct ManagedAgentPin {
+    pub root:PathBuf,
+    pub kind:AgentKind,
+    pub version:String,
+    pub receipt_sha256:String,
+}
+impl ManagedAgentPin {
+    pub fn validate(&self)->Result<()>{
+        ensure!(clean_path(&self.root),"Managed agent root must be an absolute local directory");
+        ensure!(!self.version.is_empty()&&self.version.len()<=64&&!self.version.starts_with('.')
+            &&!self.version.ends_with('.')&&!self.version.contains("..")
+            &&self.version.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'.'|b'-'|b'+')),
+            "Invalid managed agent version");
+        ensure!(self.receipt_sha256.len()==64&&self.receipt_sha256.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f')),
+            "Invalid managed receipt fingerprint");
+        Ok(())
+    }
+    fn receipt(&self)->PathBuf{self.root.join(self.kind.id()).join("versions").join(&self.version).join("receipt.json")}
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct AgentCandidate {
+    pub kind: AgentKind,
+    pub program: PathBuf,
+    pub args: Vec<String>,
+    pub version_args: Vec<String>,
+    pub source: String,
+    /// Optional absolute Codex runtime selected from the explicit CODEX_PATH
+    /// environment variable. It is NOT carried into a profile until a trusted
+    /// version check establishes compatibility with this adapter.
+    pub codex_path: Option<PathBuf>,
+    min_codex_version: Option<String>,
+    verified_override: bool,
+    managed_pin: Option<ManagedAgentPin>,
+    /// Node arguments prefix (the reviewed package's absolute entrypoint).
+    prefix: Vec<String>,
+}
+impl AgentCandidate {
+    fn make(kind:AgentKind,program:PathBuf,prefix:Vec<String>,source:String)->Self{
+        let mut args=prefix.clone();
+        args.extend(kind.acp_args().iter().map(|s|(*s).to_owned()));
+        let mut version_args=prefix.clone();version_args.push("--version".to_owned());
+        Self{kind,program,args,version_args,source,codex_path:None,min_codex_version:None,verified_override:false,managed_pin:None,prefix}
+    }
+    fn validate_preset(&self)->Result<()>{
+        let mut expected=self.prefix.clone();
+        expected.extend(self.kind.acp_args().iter().map(|v|(*v).to_owned()));
+        if self.kind==AgentKind::Antigravity && self.args.last().is_some_and(|s|s=="--process-per-session"){expected.push("--process-per-session".into());}
+        if self.kind==AgentKind::Gemini && self.args.last().is_some_and(|s|s=="--experimental-acp"){
+            expected.pop();expected.push("--experimental-acp".into());
+        }
+        ensure!(self.args==expected,"Agent preset command arguments changed");
+        let mut version=self.prefix.clone();version.push("--version".into());
+        ensure!(version==self.version_args,"Agent preset version command changed");
+        ensure!(native_executable(&self.program).as_ref()==Some(&self.program),"Agent must be an absolute native executable");
+        if !self.prefix.is_empty(){
+            ensure!(self.prefix.len()==1&&Path::new(&self.prefix[0]).is_absolute()
+                && fs::metadata(&self.prefix[0]).is_ok_and(|m|m.is_file()),"Invalid direct Node package entrypoint");
+        }
+        Ok(())
+    }
+    /// Adding a preset is configuration only. No launch, credential access or
+    /// library permission is granted. CODEX_PATH requires prior verification.
+    pub fn profile(&self)->Result<AgentProfile>{
+        self.validate_preset()?;
+        let mut profile=AgentProfile::new(self.kind.catalog().name.to_owned(),self.program.clone())?;
+        profile.id=format!("builtin-{}",self.kind.id());
+        profile.args=self.args.clone();
+        profile.managed_pin=self.managed_pin.clone();
+        if self.verified_override{
+            let configured=env::var_os("CODEX_PATH").context("CODEX_PATH changed after probe")?;
+            ensure!(native_executable(Path::new(&configured))==self.codex_path,"CODEX_PATH changed after probe");
+            profile.environment_refs.push("CODEX_PATH".into());
+        }
+        profile.validate()?;
+        Ok(profile)
+    }
+    /// Builds exact immutable launch review, not a grant. GUI should perform
+    /// this (hashing) on a worker and display the program, args, and hashes.
+    pub fn review(&self)->Result<AgentCandidateReview>{
+        self.validate_preset()?;
+        let mut profile=self.profile()?;
+        profile.timeout_seconds=HANDSHAKE_TIMEOUT_SECONDS;
+        if let Some(override_path)=&self.codex_path{
+            ensure!(self.kind==AgentKind::Codex && self.min_codex_version.is_some(),"Unverified Codex adapter minimum version");
+            ensure!(env::var_os("CODEX_PATH").and_then(|v|native_executable(Path::new(&v))).as_ref()==Some(override_path),"CODEX_PATH changed before review");
+            if !profile.environment_refs.iter().any(|s|s=="CODEX_PATH"){profile.environment_refs.push("CODEX_PATH".into());}
+        }
+        let launch=profile.review()?;
+        if !self.prefix.is_empty(){
+            let canonical=Path::new(&self.prefix[0]).canonicalize().context("Agent script disappeared during review")?;
+            ensure!(launch.auxiliary_hashes().first().is_some_and(|(path,_)|path==&canonical),
+                "Cannot bind this Node package entrypoint into the launch review");
+        }
+        let fallback=if self.managed_pin.is_none()&&self.kind==AgentKind::Gemini && self.args.last().is_some_and(|s|s=="--acp"){
+            let mut old=profile.clone();
+            old.args.pop();
+            old.args.push("--experimental-acp".to_owned());
+            let review=old.review()?;
+            // This is one pre-reviewed alternative, not a dynamically
+            // discovered command string.
+            ensure!(review.sha256()==launch.sha256()&&review.auxiliary_hashes()==launch.auxiliary_hashes()&&review.network_route()==launch.network_route(),"Agent or effective route changed during review");
+            Some(review)
+        }else{None};
+        Ok(AgentCandidateReview{candidate:self.clone(),launch,fallback})
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentCandidateReview {
+    candidate: AgentCandidate,
+    launch: AgentLaunchReview,
+    fallback: Option<AgentLaunchReview>,
+}
+impl AgentCandidateReview {
+    pub fn candidate(&self)->&AgentCandidate{&self.candidate}
+    pub fn program_sha256(&self)->&str{self.launch.sha256()}
+    pub fn auxiliary_hashes(&self)->Vec<(PathBuf,String)>{self.launch.auxiliary_hashes().to_vec()}
+    pub fn fallback_args(&self)->Option<&[String]>{self.fallback.as_ref().map(|v|v.profile().args.as_slice())}
+    pub fn network_summary(&self)->String{self.launch.network_summary()}
+}
+
+#[derive(Debug, Clone)]
+pub struct AgentProbe {
+    pub candidate: AgentCandidate,
+    pub status: AgentStatus,
+    pub version: Option<String>,
+    pub protocol_version: Option<u32>,
+    pub auth_methods: Vec<AcpAuthMethod>,
+    pub message: String,
+}
+
+pub fn default_managed_root()->Result<PathBuf>{
+    let registry=agent_profiles::default_registry_path()?;
+    Ok(registry.parent().context("Agent registry has no device-local parent")?.join("agents"))
+}
+
+fn executable_name(stem:&str)->String{
+    #[cfg(windows)] {format!("{stem}.exe")}
+    #[cfg(not(windows))] {stem.to_owned()}
+}
+fn clean_path(p:&Path)->bool{
+    // Skip remote UNC/network locations during background discovery.
+    #[cfg(windows)] {
+        use std::path::Prefix;
+        if !matches!(p.components().next(),Some(Component::Prefix(prefix))
+            if matches!(prefix.kind(),Prefix::Disk(_)|Prefix::VerbatimDisk(_))){return false}
+    }
+    p.is_absolute()&&p.to_str().is_some_and(|s|!s.is_empty()&&s.len()<=4096&&!s.chars().any(char::is_control))
+        && !p.components().any(|c|matches!(c,Component::ParentDir))
+}
+fn open_regular(path:&Path)->Option<fs::File>{
+    let mut options=fs::OpenOptions::new();options.read(true);
+    #[cfg(unix)]{
+        use std::os::unix::fs::OpenOptionsExt;
+        options.custom_flags(libc::O_NONBLOCK);
+    }
+    let file=options.open(path).ok()?;
+    if !file.metadata().ok()?.is_file(){return None}
+    Some(file)
+}
+const MAX_RECEIPT_BYTES:u64=16*1024*1024;
+fn receipt_digest(path:&Path)->Result<String>{
+    let before=fs::symlink_metadata(path)?;
+    ensure!(before.is_file()&&!before.file_type().is_symlink()&&before.len()<=MAX_RECEIPT_BYTES,"Invalid managed receipt");
+    #[cfg(windows)]{
+        use std::os::windows::fs::MetadataExt;
+        ensure!(before.file_attributes()&0x400==0,"Reparse-point receipt refused");
+    }
+    let file=open_regular(path).context("Managed receipt unavailable")?;
+    let mut sha=Sha256::new();
+    let mut reader=file.take(MAX_RECEIPT_BYTES+1);
+    let mut buf=[0u8;65536];let mut count=0u64;
+    loop{let n=reader.read(&mut buf)?;if n==0{break}count+=n as u64;sha.update(&buf[..n]);}
+    ensure!(count==before.len()&&count<=MAX_RECEIPT_BYTES,"Managed receipt size changed");
+    Ok(format!("{:x}",sha.finalize()))
+}
+fn pin_at(root:&Path,kind:AgentKind,version:&str)->Result<ManagedAgentPin>{
+    let root=root.canonicalize()?;
+    // Validate version shape before constructing any user-derived path.
+    let mut pin=ManagedAgentPin{root,kind,version:version.into(),receipt_sha256:"0".repeat(64)};
+    pin.validate()?;
+    pin.receipt_sha256=receipt_digest(&pin.receipt())?;
+    Ok(pin)
+}
+fn normalized_managed_args(kind:AgentKind,args:&[String])->Result<Vec<String>>{
+    let mut args=args.to_vec();
+    if matches!(kind,AgentKind::Codex|AgentKind::Gemini){
+        let first=args.first_mut().context("Managed Node entrypoint missing")?;
+        let script=Path::new(first);
+        ensure!(clean_path(script),"Invalid managed Node entrypoint");
+        *first=script.canonicalize()?.into_os_string().into_string().map_err(|_|anyhow::anyhow!("Managed Node entrypoint must be UTF-8"))?;
+    }
+    Ok(args)
+}
+/// Called by ordinary profile review and launch revalidation, not just catalog
+/// discovery. The active pointer cannot silently substitute another version.
+pub(crate) fn verified_managed_receipt(profile:&AgentProfile,program:&Path)->Result<Option<(PathBuf,String)>>{
+    let inferred=if profile.managed_pin.is_none(){
+        if let Ok(root)=default_managed_root(){
+            if let Ok(root)=root.canonicalize(){
+                if let Ok(relative)=program.strip_prefix(&root){
+                    let mut parts=relative.components();
+                    let kind_id=parts.next().and_then(|p|p.as_os_str().to_str()).context("Invalid managed install path")?;
+                    let kind=builtin_agent_catalog().into_iter().find(|entry|entry.id==kind_id).map(|entry|entry.kind).context("Unknown managed agent path")?;
+                    ensure!(parts.next().is_some_and(|p|p.as_os_str()=="versions"),"Invalid managed install slot");
+                    let version=parts.next().and_then(|v|v.as_os_str().to_str()).context("Managed install version missing")?;
+                    Some(pin_at(&root,kind,version)?)
+                }else{None}
+            }else{None}
+        }else{None}
+    }else{None};
+    let Some(pin)=profile.managed_pin.as_ref().or(inferred.as_ref()) else{return Ok(None)};
+    pin.validate()?;
+    ensure!(pin.root.canonicalize()?==pin.root,"Managed agent root changed; discover and review again");
+    let receipt=pin.receipt();
+    ensure!(receipt_digest(&receipt)?==pin.receipt_sha256,"Managed install receipt changed; rediscover the exact agent");
+    let installed=crate::agent_installer::active_install(&pin.root,pin.kind)?.context("Managed active installation missing")?;
+    ensure!(installed.version==pin.version && native_executable(&installed.program).as_deref()==Some(program)
+        &&normalized_managed_args(pin.kind,&installed.args)?==normalized_managed_args(pin.kind,&profile.args)?,
+        "Managed active launch contract changed; rediscover and review again");
+    ensure!(receipt_digest(&receipt)?==pin.receipt_sha256,"Managed receipt changed during slot verification");
+    Ok(Some((receipt,pin.receipt_sha256.clone())))
+}
+/// Structural native executable detection; not authenticity attestation.
+fn native_executable(path:&Path)->Option<PathBuf>{
+    if !clean_path(path){return None}
+    let path=path.canonicalize().ok()?;
+    if !clean_path(&path){return None}
+    let mut file=open_regular(&path)?;let m=file.metadata().ok()?;
+    if !m.is_file()||m.len()<4||m.len()>MAX_EXECUTABLE{return None}
+    #[cfg(unix)]{
+        use std::os::unix::fs::PermissionsExt;
+        if m.permissions().mode()&0o111==0{return None}
+    }
+    let mut header=[0u8;4];
+    file.read_exact(&mut header).ok()?;
+    #[cfg(windows)]{
+        if !path.extension().and_then(|x|x.to_str()).is_some_and(|s|s.eq_ignore_ascii_case("exe"))||header[..2]!=*b"MZ"{return None}
+    }
+    #[cfg(target_os="linux")]{if header!=*b"\x7fELF"{return None}}
+    #[cfg(target_os="macos")]{
+        if !matches!(header,[0xfe,0xed,0xfa,0xce]|[0xce,0xfa,0xed,0xfe]|[0xfe,0xed,0xfa,0xcf]|[0xcf,0xfa,0xed,0xfe]|[0xca,0xfe,0xba,0xbe]|[0xbe,0xba,0xfe,0xca]|[0xca,0xfe,0xba,0xbf]){return None}
+    }
+    Some(path)
+}
+fn add_dir(out:&mut Vec<PathBuf>,seen:&mut HashSet<PathBuf>,p:PathBuf){
+    if out.len()<MAX_PATH_DIRS&&clean_path(&p)&&seen.insert(p.clone()){out.push(p)}
+}
+fn search_dirs(managed_root:&Path)->Vec<PathBuf>{
+    let mut out=Vec::new();let mut seen=HashSet::new();
+    if clean_path(managed_root){
+        add_dir(&mut out,&mut seen,managed_root.join("bin"));
+        for e in builtin_agent_catalog(){
+            add_dir(&mut out,&mut seen,managed_root.join(e.id).join("bin"));
+            add_dir(&mut out,&mut seen,managed_root.join(e.id));
+        }
+        add_dir(&mut out,&mut seen,managed_root.join("node").join("bin"));
+        add_dir(&mut out,&mut seen,managed_root.join("node"));
+    }
+    #[cfg(windows)]{
+        if let Some(local)=env::var_os("LOCALAPPDATA").map(PathBuf::from){
+            for leaf in ["agy/bin","Programs/nodejs","Programs/OpenCode","Programs/opencode","Microsoft/WinGet/Links"]{add_dir(&mut out,&mut seen,local.join(leaf));}
+        }
+        if let Some(roaming)=env::var_os("APPDATA").map(PathBuf::from){add_dir(&mut out,&mut seen,roaming.join("npm"));}
+        for key in ["ProgramFiles","ProgramFiles(x86)"]{if let Some(p)=env::var_os(key).map(PathBuf::from){add_dir(&mut out,&mut seen,p.join("nodejs"));}}
+        if let Some(home)=env::var_os("USERPROFILE").map(PathBuf::from){
+            for leaf in [".local/bin",".opencode/bin",".cargo/bin"]{add_dir(&mut out,&mut seen,home.join(leaf));}
+        }
+    }
+    #[cfg(not(windows))]{
+        if let Some(home)=env::var_os("HOME").map(PathBuf::from){
+            for leaf in [".local/bin",".opencode/bin",".agy/bin",".antigravity/bin",".npm-global/bin",".cargo/bin"]{add_dir(&mut out,&mut seen,home.join(leaf));}
+        }
+    }
+    if let Some(path)=env::var_os("PATH"){for dir in env::split_paths(&path).take(MAX_PATH_DIRS){add_dir(&mut out,&mut seen,dir)}}
+    #[cfg(not(windows))]{for p in ["/usr/local/bin","/usr/bin","/opt/homebrew/bin"]{add_dir(&mut out,&mut seen,PathBuf::from(p));}}
+    out
+}
+fn bounded_json(path:&Path)->Option<Value>{
+    let file=open_regular(path)?;let m=file.metadata().ok()?;if m.len()>MAX_MANIFEST{return None}
+    let mut data=Vec::new();
+    file.take(MAX_MANIFEST+1).read_to_end(&mut data).ok()?;
+    if data.len() as u64>MAX_MANIFEST{return None}
+    serde_json::from_slice(&data).ok()
+}
+fn npm_package_roots(dir:&Path)->Vec<PathBuf>{
+    let mut roots=vec![dir.join("node_modules")];
+    if let Some(parent)=dir.parent(){
+        if dir.file_name().is_some_and(|n|n==".bin"){roots.push(parent.to_path_buf());}
+        roots.push(parent.join("lib/node_modules"));roots.push(parent.join("node_modules"));
+    }
+    roots
+}
+fn package_candidate(kind:AgentKind,modules:&Path,node:&Path)->Option<AgentCandidate>{
+    let expected=kind.catalog().npm_package?;
+    let root=modules.join(expected).canonicalize().ok()?;
+    let m=bounded_json(&root.join("package.json"))?;
+    if m["name"].as_str()!=Some(expected){return None}
+    let raw=m["bin"].as_str().or_else(||m["bin"][kind.executable()].as_str())?;
+    let rel=Path::new(raw);
+    // Npm metadata is untrusted data. Accept only a path inside this exact
+    // package, not a shell expression, absolute entrypoint, or parent escape.
+    if raw.len()>4096||raw.chars().any(char::is_control)||rel.is_absolute()||!rel.components().all(|c|matches!(c,Component::Normal(_)|Component::CurDir)){return None}
+    let script=root.join(rel).canonicalize().ok()?;
+    if !script.starts_with(&root)||!clean_path(&script)||!fs::metadata(&script).ok()?.is_file(){return None}
+    let is_js=script.extension().and_then(|x|x.to_str()).is_some_and(|x|matches!(x,"js"|"cjs"|"mjs"));
+    if !is_js{
+        // Some npm programs expose an extensionless actual JS script.
+        let mut head=Vec::new();open_regular(&script)?.take(256).read_to_end(&mut head).ok()?;
+        let line=std::str::from_utf8(&head[..head.iter().position(|b|*b==b'\n').unwrap_or(head.len())]).ok()?;
+        if !(line.starts_with("#!")&&line.split_ascii_whitespace().any(|w|w=="node"||w.ends_with("/node"))){return None}
+    }
+    let mut candidate=AgentCandidate::make(kind,node.to_owned(),vec![script.to_str()?.to_owned()],format!("installed npm package {expected}"));
+    if kind==AgentKind::Codex{
+        if let Some(min)=m["minimumCodexVersion"].as_str().filter(|s|parse_version(s).is_some()){
+            candidate.min_codex_version=Some(min.to_owned());
+            candidate.codex_path=env::var_os("CODEX_PATH").and_then(|p|native_executable(Path::new(&p)));
+        }
+    }
+    Some(candidate)
+}
+fn discovered(entry:AgentCatalogEntry,candidate:AgentCandidate)->AgentDetection{
+    AgentDetection{entry,status:AgentStatus::Found,candidate:Some(candidate),message:"Found locally; an exact reviewed ACP v1 handshake is required.".into()}
+}
+/// Fixed provider names and bounded path probes only. No child is launched.
+pub fn discover_agents(managed_root:&Path)->Vec<AgentDetection>{
+    let dirs=search_dirs(managed_root);
+    discover_at(managed_root,&dirs)
+}
+fn discover_at(_managed_root:&Path,dirs:&[PathBuf])->Vec<AgentDetection>{
+    let node=dirs.iter().take(MAX_PATH_DIRS).find_map(|p|native_executable(&p.join(executable_name("node"))));
+    builtin_agent_catalog().into_iter().map(|entry|{
+        let kind=entry.kind;
+        // An installed active pointer is resolved by the installer verifier.
+        // A corrupt pointer remains a failure; never execute a guessed path.
+        match crate::agent_installer::active_install(_managed_root,kind){
+            Ok(Some(installed))=>{
+                if let Some(program)=native_executable(&installed.program){
+                    let managed_source="verified managed install".to_owned();
+                    match kind {
+                        AgentKind::Codex|AgentKind::Gemini=>{
+                            if let Some(root)=program.parent().and_then(Path::parent){
+                                if let Some(mut candidate)=package_candidate(kind,&root.join("node_modules"),&program){
+                                    candidate.source=managed_source.clone();
+                                    // Installer has already proved the exact entrypoint +
+                                    // ACP flag contract. Compare canonical script spelling
+                                    // (Windows may return a verbatim path from canonicalize).
+                                    let mut normalized=installed.args.clone();
+                                    if let Some(first)=normalized.first_mut(){
+                                        if let Ok(p)=Path::new(first).canonicalize(){
+                                            if let Some(text)=p.to_str(){*first=text.to_owned();}
+                                        }
+                                    }
+                                    if candidate.args==normalized{
+                                        // Pin the local receipt and verify the complete slot again
+                                        // against it before presenting a managed candidate.
+                                        if let Ok(pin)=pin_at(_managed_root,kind,&installed.version){
+                                            candidate.managed_pin=Some(pin.clone());
+                                            if candidate.profile().and_then(|p|verified_managed_receipt(&p,&candidate.program)).is_ok(){
+                                                return discovered(entry,candidate)
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+                        AgentKind::Antigravity|AgentKind::OpenCode=>{
+                            let mut candidate=AgentCandidate::make(kind,program,vec![],managed_source);
+                            if kind==AgentKind::Antigravity && installed.args==["acp".to_owned(),"--process-per-session".to_owned()]{
+                                candidate.args=installed.args.clone();
+                            }
+                            if candidate.args==installed.args{
+                                if let Ok(pin)=pin_at(_managed_root,kind,&installed.version){
+                                    candidate.managed_pin=Some(pin);
+                                    if candidate.profile().and_then(|p|verified_managed_receipt(&p,&candidate.program)).is_ok(){
+                                        return discovered(entry,candidate)
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                return AgentDetection{entry,status:AgentStatus::Unsupported,candidate:None,message:"Managed install has an unsupported launch contract.".into()}
+            },
+            Err(_)=>return AgentDetection{entry,status:AgentStatus::Failed,candidate:None,message:"Managed installation metadata or integrity check failed.".into()},
+            Ok(None)=>{}
+        }
+        let mut seen_unsupported=false;
+        for dir in dirs.iter().take(MAX_PATH_DIRS){
+            let direct=dir.join(executable_name(kind.executable()));
+            if let Some(program)=native_executable(&direct){
+                return discovered(entry,AgentCandidate::make(kind,program,vec![],"native local executable".into()))
+            }
+            seen_unsupported|=fs::symlink_metadata(&direct).is_ok();
+            #[cfg(windows)]{seen_unsupported|=fs::symlink_metadata(dir.join(format!("{}.cmd",kind.executable()))).is_ok();}
+            if let Some(node)=&node{
+                for modules in npm_package_roots(dir){
+                    if let Some(candidate)=package_candidate(kind,&modules,node){return discovered(entry,candidate)}
+                }
+            }else if let Some(pkg)=entry.npm_package{
+                for modules in npm_package_roots(dir){seen_unsupported|=modules.join(pkg).join("package.json").is_file();}
+            }
+        }
+        let (status,message)=if seen_unsupported{(AgentStatus::Unsupported,"Local wrapper or executable is not supported; install a direct native binary or its official Node package.")}
+        else if kind==AgentKind::Codex&&dirs.iter().take(MAX_PATH_DIRS).any(|d|native_executable(&d.join(executable_name("codex"))).is_some()){
+            (AgentStatus::Missing,"Codex CLI found; a maintained codex-acp adapter is still required.")
+        }else{(AgentStatus::Missing,"No local ACP agent found.")};
+        AgentDetection{entry,status,candidate:None,message:message.into()}
+    }).collect()
+}
+
+fn parse_version(s:&str)->Option<[u64;3]>{
+    // Parse only numeric semver core; the user never sees the raw child output.
+    // Reject prerelease strings for a minimum compatibility check.
+    let s=s.trim().strip_prefix('v').unwrap_or(s.trim());
+    if s.chars().filter(|c|*c=='.').count()!=2||!s.bytes().all(|b|b.is_ascii_digit()||b==b'.'){return None}
+    let mut parts=s.split('.');
+    Some([parts.next()?.parse().ok()?,parts.next()?.parse().ok()?,parts.next()?.parse().ok()?])
+}
+fn version_from_output(s:&str)->Option<String>{
+    s.split_ascii_whitespace().take(128).find_map(|word|{
+        let word=word.trim_matches(|c:char|matches!(c,'('|')'|','|';'|'"'));
+        parse_version(word).map(|v|format!("{}.{}.{}",v[0],v[1],v[2]))
+    })
+}
+fn bounded_read(mut pipe:impl Read)->Vec<u8>{
+    let mut data=Vec::new();
+    let _=(&mut pipe).take(MAX_PROBE_BYTES as u64+1).read_to_end(&mut data);
+    if data.len()>MAX_PROBE_BYTES{data.truncate(MAX_PROBE_BYTES)}
+    data
+}
+fn local_command(review:&AgentLaunchReview,program:&Path,args:&[String])->Result<String>{
+    review.reverify()?;
+    ensure!(program==review.program()||review.auxiliary_hashes().iter().any(|(p,_)|p==program),"Version probe program was not reviewed");
+    let workspace=tempfile::Builder::new().prefix("lit-acp-probe-").tempdir()?;
+    let mut cmd=Command::new(program);
+    cmd.args(args).current_dir(workspace.path()).env_clear().stdin(Stdio::null()).stdout(Stdio::piped()).stderr(Stdio::piped());
+    for key in ["PATH","SystemRoot","WINDIR","COMSPEC","LANG","LC_ALL"]{if let Some(value)=env::var_os(key){cmd.env(key,value);}}
+    for key in ["HOME","USERPROFILE","TMP","TEMP","TMPDIR","XDG_CONFIG_HOME","XDG_CACHE_HOME"]{cmd.env(key,workspace.path());}
+    // Version probing intentionally does not send any credential reference.
+    #[cfg(windows)]{
+        use std::os::windows::process::CommandExt;cmd.creation_flags(0x08000000);
+    }
+    #[cfg(unix)]{
+        use std::os::unix::process::CommandExt;cmd.process_group(0);
+    }
+    review.network_route().apply_to_command(&mut cmd)?;
+    review.reverify()?;
+    let mut child=cmd.spawn().context("Could not spawn reviewed version probe")?;
+    let stdout=child.stdout.take().context("Probe stdout missing")?;
+    let stderr=child.stderr.take().context("Probe stderr missing")?;
+    let (tx,rx)=std::sync::mpsc::channel();
+    let tx2=tx.clone();
+    thread::spawn(move||{let _=tx.send(bounded_read(stdout));});
+    thread::spawn(move||{let _=tx2.send(bounded_read(stderr));});
+    let deadline=Instant::now()+VERSION_DEADLINE;
+    let status=loop{
+        match child.try_wait(){
+            Ok(Some(status))=>break status,
+            Ok(None) if Instant::now()<deadline=>thread::sleep(Duration::from_millis(25)),
+            _=>{
+                // No pipe read or worker join may indefinitely hold a GUI probe.
+                #[cfg(unix)] {unsafe{libc::kill(-(child.id() as i32),libc::SIGKILL);}}
+                let _=child.kill();let _=child.wait();
+                anyhow::bail!("Version probe timed out or could not be observed")
+            }
+        }
+    };
+    ensure!(status.success(),"Version probe exited unsuccessfully");
+    let mut data=Vec::new();
+    for _ in 0..2{
+        if let Some(remaining)=deadline.checked_duration_since(Instant::now()){
+            let bytes=rx.recv_timeout(remaining).map_err(|_|anyhow::anyhow!("Version probe output unavailable"))?;
+            let remaining=MAX_PROBE_BYTES.saturating_sub(data.len());
+            data.extend(bytes.into_iter().take(remaining));data.push(b'\n');
+        }else{anyhow::bail!("Version probe exceeded deadline")}
+    }
+    Ok(String::from_utf8_lossy(&data).into_owned())
+}
+fn initialize_reviewed(review:&AgentLaunchReview)->Result<(u32,Vec<AcpAuthMethod>)>{
+    let mut client=AcpClient::spawn_reviewed(review,true)?;
+    let result=client.initialize()?;
+    ensure!(result["protocolVersion"].as_u64()==Some(1),"ACP v1 handshake required");
+    let methods=client.auth_methods().to_vec();
+    // Drop shuts down the reviewed direct child. No session/authentication or
+    // document request is ever made during testing.
+    drop(client);
+    Ok((1,methods))
+}
+
+/// Explicitly approved exact version/ACP check. Failures stay visible as
+/// failures; neither filename, --version, nor installed metadata can set Ready.
+pub fn probe_reviewed(review:&AgentCandidateReview,confirmed:bool)->Result<AgentProbe>{
+    ensure!(confirmed,"Explicit trust in the reviewed ACP candidate is required");
+    review.launch.reverify()?;
+    let mut candidate=review.candidate.clone();
+    let mut probe=AgentProbe{candidate:candidate.clone(),status:AgentStatus::Failed,version:None,protocol_version:None,auth_methods:vec![],message:"ACP initialization failed or timed out.".into()};
+    probe.version=local_command(&review.launch,review.launch.program(),&candidate.version_args).ok().and_then(|s|version_from_output(&s));
+    if let Some(path)=&candidate.codex_path{
+        let min=candidate.min_codex_version.as_deref().and_then(parse_version).context("Codex adapter minimum version not known")?;
+        let version=local_command(&review.launch,path,&["--version".to_owned()]).ok().and_then(|s|version_from_output(&s)).and_then(|s|parse_version(&s));
+        if !version.is_some_and(|v|v>=min){
+            probe.status=AgentStatus::Unsupported;probe.message="Reviewed CODEX_PATH is incompatible or its version could not be verified. Omit the override to use the adapter's bundled runtime.".into();return Ok(probe)
+        }
+        candidate.verified_override=true;
+    }
+    let mut result=initialize_reviewed(&review.launch);
+    if result.is_err(){
+        if let Some(fallback)=&review.fallback{
+            // Only the exact old flag pre-reviewed alongside the current
+            // Gemini flag may be attempted; never infer commands from output.
+            fallback.reverify()?;
+            result=initialize_reviewed(fallback);
+            if result.is_ok(){candidate.args=fallback.profile().args.clone();}
+        }
+    }
+    if let Ok((protocol_version,auth_methods))=result{
+        probe.candidate=candidate;
+        probe.protocol_version=Some(protocol_version);
+        probe.auth_methods=auth_methods;
+        probe.status=AgentStatus::Ready;
+        probe.message=if probe.version.is_some(){"ACP v1 initialized successfully. Provider login/model access not tested."}else{"ACP v1 initialized successfully. Version unavailable; provider login/model access not tested."}.into();
+    }
+    Ok(probe)
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn builtins_are_acp_specific(){
+        let entries=builtin_agent_catalog();
+        assert_eq!(entries.iter().map(|e|e.id).collect::<Vec<_>>(),["codex","antigravity","gemini","opencode"]);
+        assert_eq!(AgentKind::Codex.executable(),"codex-acp");
+        assert_eq!(AgentKind::Antigravity.acp_args(),["acp"]);
+        assert_eq!(AgentKind::Gemini.acp_args(),["--acp"]);
+        assert_eq!(AgentKind::OpenCode.acp_args(),["acp"]);
+    }
+    #[test]
+    fn explicit_version_only(){
+        assert_eq!(version_from_output("codex-cli 1.2.3\n"),Some("1.2.3".into()));
+        assert_eq!(version_from_output("codex-cli 1.2.3-alpha.1"),None);
+        assert!(parse_version("0.19.2")<parse_version("0.20.0"));
+    }
+    #[test]
+    fn missing_and_script_not_executed()->Result<()>{
+        let td=tempfile::tempdir()?;
+        let p=td.path().join(executable_name("codex-acp"));
+        fs::write(&p,"#!/bin/sh\ntouch BAD\n")?;
+        #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;fs::set_permissions(&p,fs::Permissions::from_mode(0o755))?;}
+        assert!(native_executable(&p).is_none());
+        let rows=discover_at(&td.path().join("managed"),&[td.path().to_owned()]);
+        assert_eq!(rows[0].status,AgentStatus::Unsupported);
+        assert_eq!(rows[1].status,AgentStatus::Missing);
+        assert!(!td.path().join("BAD").exists());Ok(())
+    }
+    #[test]
+    fn npm_manifest_cannot_point_outside_package()->Result<()>{
+        let td=tempfile::tempdir()?;
+        let root=td.path().join("@google/gemini-cli");fs::create_dir_all(&root)?;
+        fs::write(td.path().join("evil.js"),"evil")?;
+        fs::write(root.join("package.json"),r#"{"name":"@google/gemini-cli","bin":{"gemini":"../../evil.js"}}"#)?;
+        assert!(package_candidate(AgentKind::Gemini,td.path(),&td.path().join("node")).is_none());
+        fs::write(root.join("index.js"),"// test")?;
+        fs::write(root.join("package.json"),r#"{"name":"@google/gemini-cli","bin":{"gemini":"index.js"}}"#)?;
+        let c=package_candidate(AgentKind::Gemini,td.path(),&td.path().join("node")).unwrap();
+        assert_eq!(c.args[1],"--acp");
+        assert_eq!(Path::new(&c.args[0]),root.join("index.js").canonicalize()?);
+        Ok(())
+    }
+}

@@ -252,18 +252,17 @@ impl Workbench {
             cx,
         )
     }
-    fn maintenance_backup(&mut self, cx: &mut Context<Self>) -> Result<()> {
-        let (cfg, review) = self.maintenance_review(cx)?;
-        let Stage::Backup(plan) = review.stage else {
-            anyhow::bail!("{}", crate::i18n::text("maintenance.check-first"))
-        };
-        let Some(path) = FileDialog::new()
-            .set_title(crate::i18n::text("maintenance.new-backup"))
-            .set_file_name("Literature-history.litbackup")
-            .save_file()
-        else {
-            return Ok(());
-        };
+    fn maintenance_backup(&mut self,window:&mut Window,cx: &mut Context<Self>) -> Result<()> {
+        let (cfg,review)=self.maintenance_review(cx)?;
+        let Stage::Backup(plan)=review.stage else {anyhow::bail!("{}",crate::i18n::text("maintenance.check-first"))};
+        let request=crate::file_picker::Request::save().title(crate::i18n::text("maintenance.new-backup")).name("Literature-history.litbackup");
+        self.pick_path(request,window,cx,move|this,path,_,cx|{
+            let (current,review)=this.maintenance_review(cx)?;
+            anyhow::ensure!(current.binding()==cfg.binding()&&matches!(review.stage,Stage::Backup(ref p) if p==&plan),"{}",crate::i18n::text("maintenance.stale"));
+            this.maintenance_backup_at(cfg,plan,path,cx)
+        })
+    }
+    fn maintenance_backup_at(&mut self,cfg:SyncConfig,plan:UnitReclaimPlan,path:PathBuf,cx:&mut Context<Self>)->Result<()> {
         anyhow::ensure!(
             !path.exists(),
             "{}",
@@ -313,19 +312,16 @@ impl Workbench {
             cx,
         )
     }
-    fn maintenance_load_backup(&mut self, cx: &mut Context<Self>) -> Result<()> {
-        anyhow::ensure!(
-            self.job.is_none(),
-            "{}",
-            crate::i18n::text("maintenance.pending")
-        );
-        let cfg = self.maintenance_cfg(cx)?;
-        let Some(path) = FileDialog::new()
-            .set_title(crate::i18n::text("maintenance.open-backup"))
-            .pick_folder()
-        else {
-            return Ok(());
-        };
+    fn maintenance_load_backup(&mut self,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        anyhow::ensure!(self.job.is_none(),"{}",crate::i18n::text("maintenance.pending"));
+        let cfg=self.maintenance_cfg(cx)?;
+        let request=crate::file_picker::Request::folder().title(crate::i18n::text("maintenance.open-backup"));
+        self.pick_path(request,window,cx,move|this,path,_,cx|{
+            anyhow::ensure!(this.job.is_none()&&this.maintenance_cfg(cx)?.binding()==cfg.binding(),"{}",crate::i18n::text("maintenance.stale"));
+            this.maintenance_load_backup_at(cfg,path,cx)
+        })
+    }
+    fn maintenance_load_backup_at(&mut self,cfg:SyncConfig,path:PathBuf,cx:&mut Context<Self>)->Result<()>{
         let root = self.root.clone();
         self.services.maintenance_review = None;
         self.start_job(
@@ -520,8 +516,8 @@ impl Workbench {
                         "maintenance-load-backup",
                         crate::i18n::action("maintenance.verify"),
                     )
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        let r = this.maintenance_load_backup(cx);
+                    .on_click(cx.listener(|this, _, window, cx| {
+                        let r = this.maintenance_load_backup(window,cx);
                         this.report(r, "");
                         cx.notify();
                     })),
@@ -626,8 +622,8 @@ impl Workbench {
                             "maintenance-backup",
                             crate::i18n::action("maintenance.backup"),
                         )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let r = this.maintenance_backup(cx);
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            let r = this.maintenance_backup(window,cx);
                             this.report(r, "");
                             cx.notify();
                         })),

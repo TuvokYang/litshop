@@ -1991,7 +1991,7 @@ impl Workbench {
                 .child(div().flex().flex_wrap().gap_2()
                     .child(pref_button("citation-trust-path",crate::i18n::action("citation-trust-path")).on_click(cx.listener(|this,_,_,cx|{let path=PathBuf::from(this.services.citation_program.read(cx).value().trim());let result=this.select_citation_program(path);this.report(result,crate::i18n::text("status.local-pandoc-selected-runs-only-when-rendering-is-requested"));cx.notify();})))
                     .child(pref_button("citation-native",crate::i18n::action("citation-native")).on_click(cx.listener(|this,_,_,cx|{this.services.citation_backend=litshop_citations::CitationBackend::Native;cx.notify();})))
-                    .child(pref_button("citation-pick-pandoc",crate::i18n::action("citation-pick-pandoc")).on_click(cx.listener(|this,_,_,cx|{if this.job.is_some(){return;}if let Some(path)=FileDialog::new().set_title(crate::i18n::text("dialog.services-ui.choose-a-local-pandoc-executable-you-trust")).pick_file(){let result=this.select_citation_program(path);this.report(result,crate::i18n::text("status.local-pandoc-selected-runs-only-when-rendering-is-requested"));cx.notify();}}))))
+                    .child(pref_button("citation-pick-pandoc",crate::i18n::action("citation-pick-pandoc")).on_click(cx.listener(|this,_,window,cx|{if this.job.is_some(){return;}let original=format!("{:?}",this.services.citation_backend);let input=this.services.citation_program.read(cx).value().to_string();let request=crate::file_picker::Request::file().title(crate::i18n::text("dialog.services-ui.choose-a-local-pandoc-executable-you-trust"));if let Err(e)=this.pick_path(request,window,cx,move|this,path,_,cx|{anyhow::ensure!(format!("{:?}",this.services.citation_backend)==original&&this.services.citation_program.read(cx).value().to_string()==input,"Citation settings changed; retry");this.select_citation_program(path)?;this.report(Ok(()),crate::i18n::text("status.local-pandoc-selected-runs-only-when-rendering-is-requested"));Ok(())}){this.report(Err(e),"");cx.notify();}}))))
                 .child(field(crate::i18n::text("setting-field-7"),&s.citation_style)).child(field(crate::i18n::text("setting-field-8"),&s.citation_locale)).child(field(crate::i18n::text("setting-field-14"),&s.citation_locator))
                 .child(div().flex().gap_1().children(["apa","ieee","chicago-author-date"].into_iter().enumerate().map(|(i,style)|
                     pref_button(("csl-style",i),crate::i18n::data(style)).on_click(cx.listener(move|this,_,window,cx|{this.services.citation_style.update(cx,|s,cx|s.set_value(style,window,cx));cx.notify();}))
@@ -2001,14 +2001,12 @@ impl Workbench {
                     .child(pref_button("csl-list",crate::i18n::action("csl-list")).on_click(cx.listener(|this,_,_,cx|{
                         this.services.output=litshop_citations::list_styles().join("\n");cx.notify();
                     })))
-                    .child(pref_button("bib-import",crate::i18n::action("bib-import")).on_click(cx.listener(|this,_,_,cx|{
-                        if let Some(path)=FileDialog::new().add_filter("BibTeX / RIS / CSL JSON",&["bib","ris","json"]).pick_file(){
-                            let result=this.start_job("解析并转换文献交换文件",false,move|lib,_|{
-                                let ids=litshop_capture::import_bibliography(lib,&path)?;
-                                Ok(jobs::Outcome::message(crate::i18n::format_text("dynamic.library.processed",&[("count",format!("{}",ids.len()))])))
-                            },cx);
-                            if let Err(e)=result{this.report(Err(e),"");}cx.notify();
-                        }
+                    .child(pref_button("bib-import",crate::i18n::action("bib-import")).on_click(cx.listener(|this,_,window,cx|{
+                        let request=crate::file_picker::Request::file().filter("BibTeX / RIS / CSL JSON",&["bib","ris","json"]);
+                        if let Err(e)=this.pick_path(request,window,cx,|this,path,_,cx|this.start_job("解析并转换文献交换文件",false,move|lib,_|{
+                            let ids=litshop_capture::import_bibliography(lib,&path)?;
+                            Ok(jobs::Outcome::message(crate::i18n::format_text("dynamic.library.processed",&[("count",format!("{}",ids.len()))])))
+                        },cx)){this.report(Err(e),"");cx.notify();}
                     }))))))
             .children((tab==ServiceTab::Capture).then(||self.render_browser_connector(cx)))
             .children((tab==ServiceTab::Capture).then(||pref_group(crate::i18n::text("text.literature-capture"))

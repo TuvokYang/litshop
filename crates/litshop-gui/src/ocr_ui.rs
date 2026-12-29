@@ -1,16 +1,15 @@
 use super::*;
 impl Workbench {
-    pub fn choose_ocr(&mut self, cx: &mut Context<Self>) -> Result<()> {
-        let Some(path) = FileDialog::new()
-            .set_title(crate::i18n::text("dialog.ocr-ui.choose-a-trusted-local-tesseract-ocr-executable"))
-            .pick_file()
-        else {
-            return Ok(());
-        };
-        if MessageDialog::new().set_title(crate::i18n::text("dialog.ocr-ui.authorize-the-local-ocr-executable")).set_description(crate::i18n::format_text("dynamic.ocr.executable-review",&[("path",format!("{}",path.display()))])).set_buttons(MessageButtons::YesNo).show()!=MessageDialogResult::Yes{return Ok(())}
-        self.trust_ocr_program(path)?;
-        cx.notify();
-        Ok(())
+    pub fn choose_ocr(&mut self, window:&mut Window,cx: &mut Context<Self>) -> Result<()> {
+        let original=self.ocr_exe.clone();
+        let request=crate::file_picker::Request::file().title(crate::i18n::text("dialog.ocr-ui.choose-a-trusted-local-tesseract-ocr-executable"));
+        self.pick_path(request,window,cx,move|this,path,_,cx|{
+            anyhow::ensure!(this.ocr_exe==original,"OCR executable selection changed; retry");
+            if MessageDialog::new().set_title(crate::i18n::text("dialog.ocr-ui.authorize-the-local-ocr-executable")).set_description(crate::i18n::format_text("dynamic.ocr.executable-review",&[("path",format!("{}",path.display()))])).set_buttons(MessageButtons::YesNo).show()!=MessageDialogResult::Yes{return Ok(())}
+            this.trust_ocr_program(path)?;
+            cx.notify();
+            Ok(())
+        })
     }
     pub(super) fn trust_ocr_program(&mut self, path: PathBuf) -> Result<()> {
         anyhow::ensure!(self.job.is_none(), "请等待当前后台任务");

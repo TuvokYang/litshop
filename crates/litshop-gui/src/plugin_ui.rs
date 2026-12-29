@@ -346,7 +346,7 @@ impl Workbench {
             
             .child(div().flex().flex_wrap().gap_2()
                 .child(button("list-plugins",crate::i18n::action("list-plugins")).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.plugins_refresh(cx){this.report(Err(e),"");}cx.notify();})))
-                .child(button("install-plugin",crate::i18n::action("install-plugin")).on_click(cx.listener(|this,_,_,cx|{if let Some(path)=FileDialog::new().set_title(crate::i18n::text("dialog.plugin-ui.choose-a-local-plugin-package-installation-does-not-run-it")).add_filter("XPI",&["xpi"]).pick_file(){if let Err(e)=this.plugin_install(path,cx){this.report(Err(e),"");}}cx.notify();}))))
+                .child(button("install-plugin",crate::i18n::action("install-plugin")).on_click(cx.listener(|this,_,window,cx|{let request=crate::file_picker::Request::file().title(crate::i18n::text("dialog.plugin-ui.choose-a-local-plugin-package-installation-does-not-run-it")).filter("XPI",&["xpi"]);if let Err(e)=this.pick_path(request,window,cx,|this,path,_,cx|this.plugin_install(path,cx)){this.report(Err(e),"");}cx.notify();}))))
             .children(self.plugin_review.as_ref().map(|p|{
                 let i=&p.inspection;
                 card().child(heading(crate::i18n::format_text("dynamic.plugin.static-review",&[("name",format!("{}",i.manifest.name)),("version",format!("{}",i.manifest.version))])))

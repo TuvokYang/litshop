@@ -714,7 +714,7 @@ impl Workbench {
             .child(new_menu)
             .child(import_menu)
             .child(export_menu)
-            .child(ds::action("desktop-attach-bar","attachment",crate::i18n::action("desktop-attach-bar"),false).on_click(cx.listener(|this,_,_,cx|{if let Some(paths)=FileDialog::new().pick_files(){if let Err(e)=this.add_attachments(paths,cx){this.report(Err(e),"");}cx.notify();}})))
+            .child(ds::action("desktop-attach-bar","attachment",crate::i18n::action("desktop-attach-bar"),false).on_click(cx.listener(|this,_,window,cx|{if let Err(e)=this.pick_paths(crate::file_picker::Request::files(),window,cx,|this,paths,_,cx|this.add_attachments(paths,cx)){this.report(Err(e),"");cx.notify();}})))
             .child(ds::action("desktop-note-bar","note",crate::i18n::action("desktop-note-bar"),false).on_click(cx.listener(|this,_,window,cx|{if let Err(e)=this.open_rich_note(None,window,cx){this.report(Err(e),"");}cx.notify();})))
             .child(ds::action("desktop-agent","quote",crate::i18n::action("agent.floating"),false).on_click(cx.listener(|this,_,window,cx|{if let Err(e)=crate::agent_ui::open_floating_agent_window_with_control(String::new(),this.root.clone(),window,this.native_research_host(),this.research_context(),cx){this.report(Err(e),"");}cx.notify();})))
             .child(div().flex_1())
@@ -1544,15 +1544,9 @@ impl Workbench {
                         .child(ds::section_label(crate::i18n::text("text.attachments")))
                         .child(
                             ds::action("desktop-add-attachment", "add", crate::i18n::action("desktop-add-attachment"), false)
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if let Some(paths) =
-                                        FileDialog::new().set_title(crate::i18n::text("dialog.desktop-ui.add-attachments")).pick_files()
-                                    {
-                                        if let Err(e) = this.add_attachments(paths, cx) {
-                                            this.report(Err(e), "");
-                                        }
-                                        cx.notify();
-                                    }
+                                .on_click(cx.listener(|this, _, window, cx| {
+                                    let request=crate::file_picker::Request::files().title(crate::i18n::text("dialog.desktop-ui.add-attachments"));
+                                    if let Err(e)=this.pick_paths(request,window,cx,|this,paths,_,cx|this.add_attachments(paths,cx)){this.report(Err(e),"");cx.notify();}
                                 })),
                         ),
                 )

@@ -1,7 +1,7 @@
 [package]
 license-file.workspace = true
 name = "litshop-gui"
-version = "0.1.0"
+version = "0.1.0-alpha.1"
 edition = "2024"
 
 [[bin]]
@@ -23,6 +23,7 @@ litshop-pdf = { path = "../litshop-pdf" }
 litshop-external = { path = "../litshop-external" }
 litshop-sync = { path = "../litshop-sync" }
 litshop-plugins = { path = "../litshop-plugins" }
+litshop-network = { path = "../litshop-network" }
 futures = "0.3"
 image = "=0.25.10"
 smallvec = "1"

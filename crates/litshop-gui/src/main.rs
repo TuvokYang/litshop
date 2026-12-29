@@ -7,6 +7,7 @@ mod agent_ui;
 mod backup_ui;
 mod conflict_ui;
 mod external_monitor;
+mod file_picker;
 mod evidence_receipt_model;
 mod evidence_receipt_ui;
 mod jobs;
@@ -53,7 +54,7 @@ use gpui_component::{
     input::{Input, InputState},
 };
 use litshop_core::{AnnotationInput, Library, UnitManifest};
-use rfd::{FileDialog, MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
+use rfd::{MessageButtons, MessageDialog, MessageDialogResult, MessageLevel};
 use std::{
     collections::{BTreeSet, VecDeque},
     env,
@@ -284,6 +285,7 @@ struct Workbench {
     anchor_input: Entity<InputState>,
     revision_input: Entity<InputState>,
     package_panel: package_ui::PackagePanel,
+    picker_epoch: u64,
     trash: trash_ui::TrashUi,
     revision_preview: Option<package_ui::RevisionPreview>,
     annotation_target: Option<String>,
@@ -484,6 +486,7 @@ impl Workbench {
             anchor_input,
             revision_input,
             package_panel: package_ui::PackagePanel::new(window, cx),
+            picker_epoch: 0,
             trash: trash_ui::TrashUi::new(window, cx),
             revision_preview: None,
             annotation_target: None,
@@ -1925,6 +1928,7 @@ impl Workbench {
         self.select_loaded(item)
     }
     fn select_loaded(&mut self, item: UnitManifest) -> Result<()> {
+        self.picker_epoch=self.picker_epoch.wrapping_add(1);
         anyhow::ensure!(!item.deleted, "此文献为删除标记，请在回收站审阅恢复");
         let id=item.id.clone();
         self.trash.close();
@@ -2307,13 +2311,17 @@ impl Workbench {
                 }));
             }
         }
+        if self.mode!=mode {
+            self.picker_epoch=self.picker_epoch.wrapping_add(1);
+            crate::file_picker::cancel(window);
+        }
         self.mode = mode;
         // Not a literature selection: do not invoke guard_switch (which also
         // clears annotation_target/editing_note). All drafts stay in place.
         cx.notify();
     }
 
-    fn workspace_shell(&self, body: impl IntoElement, cx: &mut Context<Self>) -> Div {
+    fn workspace_shell(&self, body: impl IntoElement, window:&Window,cx: &mut Context<Self>) -> Div {
         let nav = div()
             .w(px(64.))
             .h_full()
@@ -2355,7 +2363,19 @@ impl Workbench {
             .child(div().w(px(64.)).h_full().flex_shrink_0()
                 .flex().items_center().justify_center()
                 .child(design_system::icon("app-mark", design_system::ACCENT, 24.)))
-            .child(self.desktop_app_menu(cx));
+            .child(self.desktop_app_menu(cx))
+            .children((self.mode==WorkbenchMode::Library&&crate::file_picker::manual_available(window)).then(||button("manual-native-file-picker",crate::file_picker::manual_action()).on_click(cx.listener(|_,_,window,cx|{
+                crate::file_picker::use_manual(window);cx.notify();
+            }))))
+            .children((self.mode==WorkbenchMode::Library&&crate::file_picker::active(window)).then(||button("cancel-native-file-picker",crate::i18n::ActionText{
+                label:crate::i18n::compact("package-path-cancel").into(),
+                full:crate::file_picker::cancel_label().into(),
+                selected:false,
+            }).on_click(cx.listener(|this,_,window,cx|{
+                crate::file_picker::cancel(window);
+                this.report(Ok(()),crate::file_picker::cancelled_label());
+                cx.notify();
+            }))));
         div()
             .size_full()
             .flex()
@@ -2374,13 +2394,18 @@ impl Render for Workbench {
         // The normal library renderer owns native MCP review cards. Surface
         // them even when a request arrives while the conversation is active;
         // keep the existing conversation entity available for returning later.
-        self.mode = self.mode.reviewed(self.pending_native_review());
+        let reviewed_mode=self.mode.reviewed(self.pending_native_review());
+        if self.mode!=reviewed_mode {
+            self.picker_epoch=self.picker_epoch.wrapping_add(1);
+            crate::file_picker::cancel(window);
+        }
+        self.mode=reviewed_mode;
         if !self.pending_native_review() && !self.research_writes.is_empty() {
-            return self.workspace_shell(self.render_research_review(window, cx), cx);
+            return self.workspace_shell(self.render_research_review(window, cx), window,cx);
         }
         if self.mode == WorkbenchMode::Chat {
             if let Some(agent) = &self.embedded_agent {
-                return self.workspace_shell(agent.clone(), cx);
+                return self.workspace_shell(agent.clone(), window,cx);
             }
             self.mode = WorkbenchMode::Library;
         }
@@ -2571,17 +2596,13 @@ impl Render for Workbench {
                 .child(button("review-delete-unit",crate::i18n::action("review-delete-unit")).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.review_delete_unit(cx){this.report(Err(e),"");}cx.notify();})))
                 .children(self.render_delete_review(cx))
                 .child(div().flex().gap_2().flex_wrap()
-                    .child(button("add-files", crate::i18n::action("add-files")).on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(paths) = FileDialog::new().set_title(crate::i18n::text("dialog.main.choose-attachments-to-save-with-this-literature-item")).pick_files() {
-                            let result=this.add_attachments(paths,cx);if let Err(e)=result{this.report(Err(e),"");}
-                            cx.notify();
-                        }
+                    .child(button("add-files", crate::i18n::action("add-files")).on_click(cx.listener(|this, _, window, cx| {
+                        let request=file_picker::Request::files().title(crate::i18n::text("dialog.main.choose-attachments-to-save-with-this-literature-item"));
+                        if let Err(e)=this.pick_paths(request,window,cx,|this,paths,_,cx|this.add_attachments(paths,cx)){this.report(Err(e),"");cx.notify();}
                     })))
-                    .child(button("snapshot", crate::i18n::action("snapshot")).on_click(cx.listener(|this, _, _, cx| {
-                        if let Some(path) = FileDialog::new().set_title(crate::i18n::text("dialog.main.choose-a-snapshot-directory-for-one-web-page-all-files-in-it-will")).pick_folder() {
-                            let result=this.add_snapshot(path,cx);if let Err(e)=result{this.report(Err(e),"");}
-                            cx.notify();
-                        }
+                    .child(button("snapshot", crate::i18n::action("snapshot")).on_click(cx.listener(|this, _, window, cx| {
+                        let request=file_picker::Request::folder().title(crate::i18n::text("dialog.main.choose-a-snapshot-directory-for-one-web-page-all-files-in-it-will"));
+                        if let Err(e)=this.pick_path(request,window,cx,|this,path,_,cx|this.add_snapshot(path,cx)){this.report(Err(e),"");cx.notify();}
                     })))
                     .child(button("verify-unit", crate::i18n::action("verify-unit")).on_click(cx.listener(|this, _, _, cx| {
                         let result=this.selected_id().and_then(|id|this.start_job("校验文献全部历史与附件完整性",false,move|lib,_|{
@@ -2652,12 +2673,10 @@ impl Render for Workbench {
                             })));
                         if a.media_type == "application/pdf" {
                             row = row.child(button(SharedString::from(format!("modified-{delta_id}")), crate::i18n::action("modified"))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if let Some(path) = FileDialog::new().set_title(crate::i18n::text("dialog.main.choose-the-new-file-saved-by-the-external-pdf-reader"))
-                                        .add_filter("PDF", &["pdf"]).pick_file() {
-                                        let result=this.register_delta(delta_id.clone(),path,cx);if let Err(e)=result{this.report(Err(e),"");}
-                                        cx.notify();
-                                    }
+                                .on_click(cx.listener(move |this, _, window, cx| {
+                                    let request=file_picker::Request::file().title(crate::i18n::text("dialog.main.choose-the-new-file-saved-by-the-external-pdf-reader")).filter("PDF",&["pdf"]);
+                                    let delta_id=delta_id.clone();
+                                    if let Err(e)=this.pick_path(request,window,cx,move|this,path,_,cx|this.register_delta(delta_id,path,cx)){this.report(Err(e),"");cx.notify();}
                                 })));
                         }
                         row
@@ -3124,11 +3143,12 @@ impl Render for Workbench {
                     .child(div().flex_1().min_w_0().text_color(rgb(if self.error { 0xB42318 } else { MUTED })).child(self.status.clone()))
                     .children(self.index_status.as_ref().map(|s|div().text_color(rgb(if s.complete&&s.source_coverage_complete{ACCENT}else{design_system::WARN})).child(if s.complete&&s.source_coverage_complete{crate::i18n::text("footer.index-ready")}else if s.pending>0{crate::i18n::text("footer.indexing")}else{crate::i18n::text("footer.coverage-incomplete")}))),
             );
-        self.workspace_shell(library_view, cx)
+        self.workspace_shell(library_view, window,cx)
     }
 }
 
 fn main() -> ExitCode {
+    if let Some(code)=file_picker::maybe_run_helper(){return code;}
     let argument = i18n::startup(env::args_os().skip(1));
     let (root_result, startup) = match argument {
         Some(path)

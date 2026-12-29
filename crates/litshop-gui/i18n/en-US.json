@@ -7152,5 +7152,357 @@
     "full": "Enter the absolute path to an existing private directory"
   },
   "verification.checking": {"compact": "Checking", "full": "Checking selected file hashes"},
-  "verification.saving": {"compact": "Saving", "full": "Applying approved hash review"}
+  "verification.saving": {"compact": "Saving", "full": "Applying approved hash review"},
+  "agent.catalog.title": {
+    "compact": "Agents",
+    "full": "Built-in ACP agents"
+  },
+  "agent.catalog.notice": {
+    "compact": "Info",
+    "full": "Scans local and app-managed installations automatically. Detection does not establish readiness."
+  },
+  "agent.catalog.scanning": {
+    "compact": "Scanning",
+    "full": "Scanning local agents in the background"
+  },
+  "agent.catalog.scan-failed": {
+    "compact": "Failed",
+    "full": "Scan failed. Refresh and try again."
+  },
+  "agent.catalog.scan-first": {
+    "compact": "Scan",
+    "full": "Wait for local agent scanning to finish."
+  },
+  "agent.catalog.found": {
+    "compact": "Found",
+    "full": "Executable detected; ACP not yet verified"
+  },
+  "agent.catalog.missing": {
+    "compact": "Missing",
+    "full": "Agent not detected"
+  },
+  "agent.catalog.unsupported": {
+    "compact": "Unsupported",
+    "full": "Program or platform is unsupported"
+  },
+  "agent.catalog.ready": {
+    "compact": "Ready",
+    "full": "ACP initialize verified; authentication remains separate"
+  },
+  "agent.catalog.failed": {
+    "compact": "Failed",
+    "full": "Agent verification failed"
+  },
+  "agent.catalog.review": {
+    "compact": "Review",
+    "full": "Review exact executable and verify ACP"
+  },
+  "agent.catalog.install": {
+    "compact": "Install",
+    "full": "Install missing ACP component"
+  },
+  "agent.catalog.busy": {
+    "compact": "Busy",
+    "full": "Another agent operation is still running."
+  },
+  "agent.catalog.prepare": {
+    "compact": "Preparing",
+    "full": "Hashing the executable and related files in the background"
+  },
+  "agent.catalog.review-hint": {
+    "compact": "Review",
+    "full": "Approve only this exact executable and arguments for ACP initialization probing. No literature permission is granted."
+  },
+  "agent.catalog.review-failed": {
+    "compact": "Failed",
+    "full": "Unable to prepare an exact executable review. Re-scan and try again."
+  },
+  "agent.catalog.probing": {
+    "compact": "Probing",
+    "full": "Checking program version and ACP initialization in the background"
+  },
+  "agent.catalog.probe-failed": {
+    "compact": "Failed",
+    "full": "ACP initialization failed or did not return a valid response."
+  },
+  "agent.catalog.ready-hint": {
+    "compact": "Ready",
+    "full": "ACP initialization verified. Use the preset, save its profile, and review actual session launch separately."
+  },
+  "agent.catalog.login-hint": {
+    "compact": "Login",
+    "full": "Authentication methods are advertised, but sign-in is not verified. Authorize separately in the real session."
+  },
+  "agent.catalog.replace-draft": {
+    "compact": "Replace",
+    "full": "Using this preset replaces the current unsaved draft, not an already saved profile."
+  },
+  "agent.catalog.apply": {
+    "compact": "Use",
+    "full": "Prefill a new profile from the verified preset"
+  },
+  "agent.catalog.prefilled": {
+    "compact": "Prefilled",
+    "full": "ACP preset filled into a new draft. Save to retain it."
+  },
+  "agent.catalog.install-hint": {
+    "compact": "Review",
+    "full": "Confirm the exact source and version before verified installation. Installation does not run the agent, sign in, or grant literature access."
+  },
+  "agent.catalog.install-running": {
+    "compact": "Installing",
+    "full": "Installing in the background. Cancel and wait for this operation to settle before retrying."
+  },
+  "agent.catalog.download": {
+    "compact": "Downloading",
+    "full": "Downloading the approved version"
+  },
+  "agent.catalog.verifying": {
+    "compact": "Verifying",
+    "full": "Verifying the downloaded component"
+  },
+  "agent.catalog.extracting": {
+    "compact": "Extracting",
+    "full": "Extracting the verified component"
+  },
+  "agent.catalog.dependencies": {
+    "compact": "Dependencies",
+    "full": "Installing reviewed dependencies"
+  },
+  "agent.catalog.activating": {
+    "compact": "Activating",
+    "full": "Activating the verified version"
+  },
+  "agent.catalog.installed": {
+    "compact": "Installed",
+    "full": "Component installed; ACP must still be verified separately"
+  },
+  "agent.catalog.installed-rescan": {
+    "compact": "Rescan",
+    "full": "Installation finished, but ACP review is not prepared. Re-scan or retry."
+  },
+  "agent.catalog.install-failed": {
+    "compact": "Failed",
+    "full": "Installation did not complete. Check download routing, runtime prerequisites and available storage, then retry."
+  },
+  "agent.catalog.no-install": {
+    "compact": "Manual",
+    "full": "No verifiable automated install plan is available for this platform. Follow the official instructions, then refresh."
+  },
+  "agent.catalog.cancelling": {
+    "compact": "Cancelling",
+    "full": "Cancellation requested; waiting for the installation worker to stop"
+  },
+  "agent.catalog.retry": {
+    "compact": "Retry",
+    "full": "Prepare a new reviewed operation"
+  },
+  "agent.catalog.worker-failed": {
+    "compact": "Failed",
+    "full": "Background operation ended unexpectedly. Retry."
+  },
+  "agent.catalog.auth-home": {
+    "compact": "Login",
+    "full": "Persist isolated agent sign-in state"
+  },
+  "agent.catalog.auth-home-hint": {
+    "compact": "Isolated",
+    "full": "Uses a dedicated isolated sign-in directory for this profile. Never automatically accesses the real home directory or existing credentials; launch still requires consent."
+  },
+  "agent.proxy.title": {
+    "compact": "Network",
+    "full": "ACP network and proxy routes"
+  },
+  "agent.proxy.hint": {
+    "compact": "Routing",
+    "full": "Registry, component downloads, and each Agent can use separate routes. Direct is the default. Changes affect future operations only; the system environment is not modified. Third-party agents may ignore proxy settings."
+  },
+  "agent.proxy.default": {
+    "compact": "Default",
+    "full": "Default route"
+  },
+  "agent.proxy.registry": {
+    "compact": "Registry",
+    "full": "Component registry route"
+  },
+  "agent.proxy.download": {
+    "compact": "Download",
+    "full": "Component download route"
+  },
+  "agent.proxy.agent-default": {
+    "compact": "Agents",
+    "full": "Default agent route"
+  },
+  "agent.proxy.profile": {
+    "compact": "Profile",
+    "full": "Route for this agent profile"
+  },
+  "agent.proxy.inherit": {
+    "compact": "Inherit",
+    "full": "Inherit the parent route"
+  },
+  "agent.proxy.direct": {
+    "compact": "Direct",
+    "full": "Connect directly without a proxy"
+  },
+  "agent.proxy.system": {
+    "compact": "System",
+    "full": "Use the current environment proxy settings"
+  },
+  "agent.proxy.explicit": {
+    "compact": "Proxy",
+    "full": "Use an explicit proxy server"
+  },
+  "agent.proxy.edit": {
+    "compact": "Edit",
+    "full": "Edit this route"
+  },
+  "agent.proxy.endpoint": {
+    "compact": "Endpoint",
+    "full": "Proxy endpoint (HTTP(S) or SOCKS5; no credentials)"
+  },
+  "agent.proxy.bypass": {
+    "compact": "Bypass",
+    "full": "Comma-separated domains or IPs that bypass this proxy"
+  },
+  "agent.proxy.system-hint": {
+    "compact": "Info",
+    "full": "Uses supported standard proxy environment variables. An absent or unsupported configuration fails rather than falling back to direct."
+  },
+  "agent.proxy.failed": {
+    "compact": "Failed",
+    "full": "Unable to load proxy settings."
+  },
+  "agent.proxy.save-failed": {
+    "compact": "Failed",
+    "full": "Route was not saved: invalid configuration, concurrent modification, or unavailable storage. Cancel, refresh and retry."
+  },
+  "agent.proxy.saved": {
+    "compact": "Saved",
+    "full": "Network route saved. Applies to future operations only."
+  },
+  "agent.catalog.plan": {
+    "compact": "Planning",
+    "full": "Preparing the verified installation plan"
+  },
+  "agent.catalog.managed": {
+    "compact": "Managed",
+    "full": "Managed component version"
+  },
+  "agent.catalog.managed-hint": {
+    "compact": "Pinned",
+    "full": "Launcher and dependencies are pinned to this install record. Create a separate custom profile to use another executable."
+  },
+  "agent.review-busy": {
+    "compact": "Busy",
+    "full": "The previous launch review is still settling. Try again shortly."
+  },
+  "agent.review-worker-failed": {
+    "compact": "Failed",
+    "full": "Background launch review ended unexpectedly."
+  },
+  "agent.review-preparing": {
+    "compact": "Review",
+    "full": "Preparing exact launch review in the background"
+  },
+  "agent.review-preparing-hint": {
+    "compact": "Verifying",
+    "full": "Verifying the executable and any managed dependencies. No agent has started or obtained literature access."
+  },
+  "agent.catalog.reason-found": {
+    "compact": "Found",
+    "full": "Detected locally. ACP verification pending."
+  },
+  "agent.catalog.reason-managed-contract": {
+    "compact": "Unsupported",
+    "full": "Unsupported managed launch."
+  },
+  "agent.catalog.reason-managed-integrity": {
+    "compact": "Failed",
+    "full": "Managed integrity check failed."
+  },
+  "agent.catalog.reason-wrapper": {
+    "compact": "Unsupported",
+    "full": "Install a native binary or official Node package."
+  },
+  "agent.catalog.reason-codex": {
+    "compact": "Missing",
+    "full": "Codex found; ACP adapter missing."
+  },
+  "agent.catalog.reason-missing": {
+    "compact": "Missing",
+    "full": "No local ACP component found."
+  },
+  "agent.catalog.reason-timeout": {
+    "compact": "Failed",
+    "full": "ACP initialization failed or timed out."
+  },
+  "agent.catalog.reason-codex-path": {
+    "compact": "Unsupported",
+    "full": "CODEX_PATH is incompatible or unverified. Remove the override to use the bundled runtime."
+  },
+  "agent.catalog.reason-ready": {
+    "compact": "Ready",
+    "full": "ACP v1 verified; login and model access untested."
+  },
+  "agent.catalog.reason-ready-no-version": {
+    "compact": "Ready",
+    "full": "ACP v1 verified; version unavailable, login and model access untested."
+  },
+  "agent.catalog.review-version": {
+    "compact": "Version",
+    "full": "Version"
+  },
+  "agent.catalog.review-source": {
+    "compact": "Source",
+    "full": "Source"
+  },
+  "agent.catalog.review-publisher": {
+    "compact": "Publisher",
+    "full": "Publisher"
+  },
+  "agent.catalog.review-component": {
+    "compact": "Component",
+    "full": "Component"
+  },
+  "agent.catalog.review-lock": {
+    "compact": "Checksum",
+    "full": "Dependency lock SHA-256"
+  },
+  "agent.catalog.review-operation": {
+    "compact": "Probe",
+    "full": "ACP initialization probe"
+  },
+  "agent.catalog.review-version-args": {
+    "compact": "Version",
+    "full": "Version arguments"
+  },
+  "agent.catalog.review-fallback-args": {
+    "compact": "Fallback",
+    "full": "Fallback arguments"
+  },
+  "agent.catalog.review-codex-path": {
+    "compact": "Path",
+    "full": "CODEX_PATH"
+  },
+  "agent.catalog.review-auxiliary": {
+    "compact": "Dependency",
+    "full": "Dependency file"
+  },
+  "agent.catalog.install-native-note": {
+    "compact": "Install",
+    "full": "Official pinned release; private install, no scripts or admin rights."
+  },
+  "agent.catalog.install-node-note": {
+    "compact": "Install",
+    "full": "Extracts and launches Node directly; no npm lifecycle scripts."
+  },
+  "agent.catalog.install-reuse-note": {
+    "compact": "Reuse",
+    "full": "Existing versions may be reused only after local receipt and pin verification, without a fresh download."
+  },
+  "agent.catalog.review-route-note": {
+    "compact": "Proxy",
+    "full": "Agents may ignore environment proxies; not a sandbox."
+  }
 }

@@ -1,0 +1,830 @@
+//! Built-in ACP catalog and managed installer UI. Catalog discovery is metadata
+//! only. Hash review, probe, install, and proxy persistence run off GPUI's
+//! event loop. Every worker carries an opaque generation; stale results cannot
+//! populate a profile or approve a new action.
+use super::*;
+use litshop_plugins::agent_catalog::{
+    AgentCandidateReview, AgentDetection, AgentKind, AgentProbe, AgentStatus,
+    builtin_agent_catalog, default_managed_root, discover_agents, probe_reviewed,
+};
+use litshop_plugins::agent_installer::{InstallPlan, InstallProgress, install, plan_install};
+use litshop_network::{ProxyManager, ProxyRoute, ProxyTarget};
+use std::sync::atomic::AtomicBool;
+
+#[derive(Default)]
+struct Generation(u64);
+impl Generation {
+    fn next(&mut self) -> Result<u64> {
+        self.0 = self.0.checked_add(1).context("catalog generation exhausted")?;
+        Ok(self.0)
+    }
+    fn current(&self, value: u64) -> bool { self.0 == value }
+}
+
+struct Pending<T> {
+    id: u64,
+    rx: mpsc::Receiver<(u64,T)>,
+}
+fn background<T: Send + 'static>(
+    generation: &mut Generation, name:&str, work: impl FnOnce()->T + Send + 'static,
+) -> Result<Pending<T>> {
+    let id=generation.next()?;
+    let (tx,rx)=mpsc::channel();
+    std::thread::Builder::new().name(name.into()).spawn(move||{
+        let result=work();
+        let _=tx.send((id,result));
+    })?;
+    Ok(Pending{id,rx})
+}
+
+fn status_key(status:&AgentStatus)->&'static str{
+    match status {
+        AgentStatus::Missing=>"agent.catalog.missing",
+        AgentStatus::Found=>"agent.catalog.found",
+        AgentStatus::Unsupported=>"agent.catalog.unsupported",
+        AgentStatus::Ready=>"agent.catalog.ready",
+        AgentStatus::Failed=>"agent.catalog.failed",
+    }
+}
+fn title(kind:AgentKind)->String{
+    builtin_agent_catalog().into_iter().find(|e|e.kind==kind).map(|e|e.name.to_owned())
+        .unwrap_or_else(||i18n::text("agent.catalog.title").into())
+}
+fn safe_notice(message:&str)->String{
+    // Provider stderr/response is never included, and no sensitive environment
+    // values are copied into UI state. Backend notices are bounded again here.
+    approval_visible(&message.chars().take(512).collect::<String>())
+}
+
+
+// Backend catalog diagnostics are finite, static messages. Match only the
+// exact application-owned strings; never guess at provider output.
+fn catalog_reason_key(message:&str)->Option<&'static str>{
+    Some(match message {
+        "Found locally; an exact reviewed ACP v1 handshake is required."=>"agent.catalog.reason-found",
+        "Managed install has an unsupported launch contract."=>"agent.catalog.reason-managed-contract",
+        "Managed installation metadata or integrity check failed."=>"agent.catalog.reason-managed-integrity",
+        "Local wrapper or executable is not supported; install a direct native binary or its official Node package."=>"agent.catalog.reason-wrapper",
+        "Codex CLI found; a maintained codex-acp adapter is still required."=>"agent.catalog.reason-codex",
+        "No local ACP agent found."=>"agent.catalog.reason-missing",
+        "ACP initialization failed or timed out."=>"agent.catalog.reason-timeout",
+        "Reviewed CODEX_PATH is incompatible or its version could not be verified. Omit the override to use the adapter's bundled runtime."=>"agent.catalog.reason-codex-path",
+        "ACP v1 initialized successfully. Provider login/model access not tested."=>"agent.catalog.reason-ready",
+        "ACP v1 initialized successfully. Version unavailable; provider login/model access not tested."=>"agent.catalog.reason-ready-no-version",
+        _=>return None,
+    })
+}
+fn catalog_notice(message:&str)->String{
+    catalog_reason_key(message).map(|key|i18n::text(key).to_owned()).unwrap_or_else(||safe_notice(message))
+}
+fn review_row(label:&str,value:&str,columns:usize)->Div{
+    // A value is not abbreviated or hidden behind a tooltip. The complete
+    // scrollable approval document retains all hashes, URLs and paths. The
+    // preexisting approval escape routine exposes hidden controls.
+    div().flex().flex_col().gap_1().min_w_0().py_1()
+        .border_b_1().border_color(rgb(ds::LINE))
+        .child(div().text_xs().text_color(rgb(ds::MUTED)).child(i18n::text(label)))
+        .child(agent_review_view::value_view(&approval_visible(value),columns))
+}
+fn review_lines(value:&[String])->String{
+    // Numbering preserves argument boundaries even for whitespace and empty
+    // values. Escape each argument separately before joining display lines.
+    if value.is_empty(){return "0".to_owned();}
+    value.iter().enumerate().map(|(i,v)|format!("{} [{}]: {}",i+1,v.chars().count(),approval_visible(v))).collect::<Vec<_>>().join("\n")
+}
+fn review_list(label:&str,visible:&str,columns:usize)->Div{
+    div().flex().flex_col().gap_1().min_w_0().py_1()
+        .border_b_1().border_color(rgb(ds::LINE))
+        .child(div().text_xs().text_color(rgb(ds::MUTED)).child(i18n::text(label)))
+        .child(agent_review_view::value_view(visible,columns))
+}
+fn review_scroll(id:&'static str)->gpui::Stateful<Div>{
+    div().id(id).flex().flex_col().gap_1().p_2().min_h(px(180.)).max_h(px(430.))
+        .min_w_0().overflow_y_scroll().border_1().border_color(rgb(ds::LINE)).rounded_md().bg(rgb(ds::SURFACE))
+}
+// Route summaries are generated by the network crate, not by agents. Parse
+// only the exact current format; preserve the complete original if it changes.
+fn route_review(summary:&str,columns:usize)->Div{
+    let display=(||{
+        let (mode,rest)=summary.split_once("; HTTP: ")?;
+        let mode=match mode{
+            "direct"=>i18n::text("agent.proxy.direct"),
+            "explicit"=>i18n::text("agent.proxy.explicit"),
+            "system environment"=>i18n::text("agent.proxy.system"),
+            _=>return None,
+        };
+        let (http,rest)=rest.split_once("; HTTPS: ")?;
+        let (https,rest)=rest.split_once("; bypass: ")?;
+        let bypass=rest.strip_suffix("; ACP child routing is advisory (environment, not sandbox)")?;
+        let endpoint=|s:&str|if s=="direct"{i18n::text("agent.proxy.direct").to_owned()}else{approval_visible(s)};
+        Some(format!("{mode}\nHTTP: {}\nHTTPS: {}\n{}: {}\n{}",endpoint(http),endpoint(https),i18n::text("agent.proxy.bypass"),approval_visible(bypass),i18n::text("agent.catalog.review-route-note")))
+    })();
+    if let Some(display)=display{review_list("agent.proxy.title",&display,columns)}
+    else{review_row("agent.proxy.title",summary,columns)}
+}
+fn install_review(plan:&InstallPlan,columns:usize)->Div{
+    let mut view=review_scroll("agent-catalog-install-review")
+        .child(review_row("agent.catalog.review-version",plan.version(),columns))
+        .child(review_row("agent.catalog.review-source",plan.source(),columns))
+        .child(review_row("agent.catalog.review-publisher",plan.publisher(),columns));
+    // The installer owns the immutable pin and route summary. Display each
+    // of its lines independently (not JSON-escaped), preserving unknown
+    // lines rather than interpreting them. Only fixed prose is localized.
+    for line in plan.details().lines(){
+        let fixed=match line{
+            "Official ACP registry release pin. Private versioned install; no scripts or admin rights."=>Some("agent.catalog.install-native-note"),
+            "Extracted without npm lifecycle scripts; launches Node directly."=>Some("agent.catalog.install-node-note"),
+            "Existing version slots may be reused only after local receipt and pin verification (not a fresh publisher download)."=>Some("agent.catalog.install-reuse-note"),
+            _=>None,
+        };
+        if let Some(key)=fixed{
+            view=view.child(muted(i18n::text(key)));
+        }else if let Some(route)=line.strip_prefix("Download route: "){
+            view=view.child(route_review(route,columns));
+        }else{
+            let (label,value)=if let Some(v)=line.strip_prefix("SHA-256: "){("agent.review-sha256",v)}
+                else if let Some(v)=line.strip_prefix("Pinned dependency lock SHA-256: "){("agent.catalog.review-lock",v)}
+                else{("agent.catalog.review-component",line)};
+            view=view.child(review_row(label,value,columns));
+        }
+    }
+    div().min_w_0().child(view)
+}
+fn candidate_review(review:&AgentCandidateReview,columns:usize)->Div{
+    let candidate=review.candidate();
+    let mut view=review_scroll("agent-catalog-probe-review")
+        .child(review_row("agent.review-operation",i18n::text("agent.catalog.review-operation"),columns))
+        .child(review_row("agent.program",&candidate.program.to_string_lossy(),columns))
+        .child(review_row("agent.review-sha256",review.program_sha256(),columns))
+        .child(review_list("agent.args",&review_lines(&candidate.args),columns))
+        .child(review_list("agent.catalog.review-version-args",&review_lines(&candidate.version_args),columns))
+        .child(route_review(&review.network_summary(),columns));
+    if let Some(args)=review.fallback_args(){
+        view=view.child(review_list("agent.catalog.review-fallback-args",&review_lines(args),columns));
+    }
+    if let Some(path)=&candidate.codex_path{
+        view=view.child(review_row("agent.catalog.review-codex-path",&path.to_string_lossy(),columns));
+    }
+    for (path,hash) in review.auxiliary_hashes(){
+        view=view.child(review_row("agent.catalog.review-auxiliary",&path.to_string_lossy(),columns))
+            .child(review_row("agent.review-sha256",&hash,columns));
+    }
+    div().min_w_0().child(view)
+}
+
+enum Dialog {
+    Waiting(AgentKind,&'static str),
+    Candidate(AgentKind,AgentCandidateReview),
+    Install(AgentKind,InstallPlan),
+    Installing(AgentKind,String),
+    Probed(AgentKind,AgentProbe),
+    Problem(AgentKind,&'static str,String),
+}
+impl Dialog {
+    fn kind(&self)->AgentKind {
+        match self{
+            Self::Waiting(k,_)|Self::Candidate(k,_)|Self::Install(k,_)|
+            Self::Installing(k,_)|Self::Probed(k,_)|Self::Problem(k,_,_)=>*k,
+        }
+    }
+}
+enum WorkerResult{
+    Candidate(Result<AgentCandidateReview>),
+    Plan(Result<InstallPlan>),
+    Probe(Result<AgentProbe>),
+    Installed(Result<(Vec<AgentDetection>,Option<AgentCandidateReview>)>),
+}
+struct InstallJob {
+    pending:Pending<WorkerResult>,
+    cancel:Arc<AtomicBool>,
+    progress:mpsc::Receiver<InstallProgress>,
+}
+enum Job{
+    Ordinary(Pending<WorkerResult>),
+    Install(InstallJob),
+}
+impl Job {
+    fn pending(&self)->&Pending<WorkerResult>{
+        match self{Self::Ordinary(p)=>p,Self::Install(job)=>&job.pending}
+    }
+    fn cancel(&self){
+        if let Self::Install(job)=self{job.cancel.store(true,Ordering::Release);}
+    }
+}
+
+#[derive(Default)]
+pub(super) struct CatalogUi{
+    scan_generation:Generation,
+    scan:Option<Pending<Result<Vec<AgentDetection>>>>,
+    entries:Vec<AgentDetection>,
+    verified:BTreeMap<String,AgentProbe>,
+    scan_error:bool,
+    run_generation:Generation,
+    job:Option<Job>,
+    dialog:Option<Dialog>,
+    proxy:ProxyUi,
+}
+impl CatalogUi {
+    pub(super) fn scan(&mut self) {
+        if self.scan.is_some(){return;}
+        self.scan_error=false;
+        self.scan=background(&mut self.scan_generation,"agent-catalog-scan",||{
+            let root=default_managed_root()?;
+            Ok(discover_agents(&root))
+        }).map_err(|_|self.scan_error=true).ok();
+    }
+    pub(super) fn opened(&mut self){
+        self.scan();self.proxy.load();
+    }
+    pub(super) fn has_dialog(&self)->bool{ self.dialog.is_some() }
+    fn current_dialog(&self,generation:u64,kind:AgentKind)->bool{
+        self.run_generation.current(generation)&&self.dialog.as_ref().is_some_and(|d|d.kind()==kind)
+    }
+    pub(super) fn shutdown(&self){ if let Some(job)=&self.job{job.cancel();} }
+    fn select(&mut self,kind:AgentKind)->Result<()>{
+        anyhow::ensure!(self.dialog.is_none()&&self.job.is_none(),i18n::text("agent.catalog.busy"));
+        let candidate=self.entries.iter().find(|entry|entry.entry.kind==kind).and_then(|entry|entry.candidate.clone());
+        if let Some(candidate)=candidate{
+            // Even a familiar executable name on PATH is untrusted. Do not
+            // execute --version, initialize, login or any agent code here.
+            let pending=background(&mut self.run_generation,"agent-catalog-review",move||{
+                WorkerResult::Candidate(candidate.review())
+            })?;
+            self.job=Some(Job::Ordinary(pending));
+            self.dialog=Some(Dialog::Waiting(kind,"agent.catalog.prepare"));
+        }else{
+            anyhow::ensure!(self.scan.is_none()&&!self.entries.is_empty(),i18n::text("agent.catalog.scan-first"));
+            // Planning may read the device-local proxy snapshot. Keep even
+            // that I/O off the event loop and bind the resulting exact plan.
+            let pending=background(&mut self.run_generation,"agent-install-plan",move||{
+                WorkerResult::Plan(plan_install(kind))
+            })?;
+            self.job=Some(Job::Ordinary(pending));
+            self.dialog=Some(Dialog::Waiting(kind,"agent.catalog.plan"));
+        }
+        Ok(())
+    }
+    fn start_probe(&mut self)->Result<()>{
+        anyhow::ensure!(self.job.is_none(),i18n::text("agent.catalog.busy"));
+        let Some(Dialog::Candidate(kind,review))=&self.dialog else{anyhow::bail!("Agent review changed")};
+        let (kind,review)=(*kind,review.clone());
+        let pending=background(&mut self.run_generation,"agent-catalog-probe",move||{
+            WorkerResult::Probe(probe_reviewed(&review,true))
+        })?;
+        self.job=Some(Job::Ordinary(pending));
+        self.dialog=Some(Dialog::Waiting(kind,"agent.catalog.probing"));
+        Ok(())
+    }
+    fn start_install(&mut self)->Result<()>{
+        anyhow::ensure!(self.job.is_none(),i18n::text("agent.catalog.busy"));
+        anyhow::ensure!(matches!(self.dialog,Some(Dialog::Install(_, _))),"Installation review changed");
+        let Some(Dialog::Install(kind,plan))=self.dialog.take() else{unreachable!()};
+        let cancel=Arc::new(AtomicBool::new(false));
+        let worker_cancel=cancel.clone();
+        let (tx,rx)=mpsc::sync_channel::<InstallProgress>(64);
+        // User clicked the exact plan's Install control. No process launch or
+        // login is authorized by this action. Re-scan installed component from
+        // disk before offering a separate executable hash review.
+        let pending=background(&mut self.run_generation,"agent-catalog-install",move||{
+            WorkerResult::Installed((||{
+                let root=default_managed_root()?;
+                let installed=install(&root,&plan,true,&worker_cancel,|progress|{let _=tx.try_send(progress);})?;
+                let found=discover_agents(&root);
+                let review=found.iter().find(|d|d.entry.kind==kind)
+                    .and_then(|d|d.candidate.as_ref())
+                    .filter(|c|same_install(&c.program,&c.args,&installed.program,&installed.args))
+                    .filter(|_|!worker_cancel.load(Ordering::Acquire))
+                    .map(|c|c.review()).transpose()?;
+                Ok((found,review))
+            })())
+        });
+        match pending {
+            Ok(pending)=>{
+                self.job=Some(Job::Install(InstallJob{pending,cancel,progress:rx}));
+                self.dialog=Some(Dialog::Installing(kind,i18n::text("agent.catalog.download").into()));
+                Ok(())
+            }
+            Err(e)=>{self.dialog=Some(Dialog::Problem(kind,"agent.catalog.install-failed",String::new()));Err(e)}
+        }
+    }
+    fn dismiss(&mut self){
+        // Keep the single job until it actually settles; otherwise a Cancel
+        // followed by another Install click can launch overlapping writers.
+        if let Some(job)=&self.job{
+            job.cancel();
+            if let Some(Dialog::Installing(_,text))=&mut self.dialog{
+                *text=i18n::text("agent.catalog.cancelling").into();
+            }
+            return;
+        }
+        self.dialog=None;
+        let _=self.run_generation.next();
+    }
+    fn retry(&mut self)->Result<()>{
+        anyhow::ensure!(self.job.is_none(),i18n::text("agent.catalog.busy"));
+        let kind=self.dialog.as_ref().context("Catalog dialog closed")?.kind();
+        self.dialog=None;
+        self.select(kind)
+    }
+    fn next_profile(&self)->Result<AgentProfile>{
+        let Some(Dialog::Probed(_,probe))=&self.dialog else{anyhow::bail!("Agent probe changed")};
+        // Ready certifies initialize, not authentication or literature
+        // capability. The existing launch review remains authoritative.
+        anyhow::ensure!(matches!(probe.status,AgentStatus::Ready),i18n::text("agent.catalog.probe-failed"));
+        probe.candidate.profile()
+    }
+    pub(super) fn poll(&mut self)->bool{
+        let mut changed=self.proxy.poll();
+        if let Some(pending)=&self.scan{
+            match pending.rx.try_recv(){
+                Ok((generation,entries))=>{
+                    if self.scan_generation.current(generation)&&pending.id==generation{
+                        match entries{Ok(entries)=>{self.entries=entries;self.scan_error=false;self.verified.clear();},Err(_)=>{self.entries.clear();self.scan_error=true;}}
+                    }
+                    self.scan=None;changed=true;
+                }
+                Err(mpsc::TryRecvError::Disconnected)=>{self.scan=None;self.scan_error=true;changed=true;}
+                Err(mpsc::TryRecvError::Empty)=>{}
+            }
+        }
+        if let Some(Job::Install(job))=&self.job{
+            // Bound each UI poll even when the download producer is fast.
+            let mut last=None;
+            for _ in 0..256 { match job.progress.try_recv(){Ok(progress)=>last=Some(progress),Err(_)=>break} }
+            if let Some(progress)=last{
+                if !job.cancel.load(Ordering::Acquire){
+                    if let Some(Dialog::Installing(_,text))=&mut self.dialog{*text=progress_text(progress);changed=true;}
+                }
+            }
+        }
+        let Some(job)=self.job.as_ref()else{return changed};
+        let pending=job.pending();
+        let (generation,result)=match pending.rx.try_recv(){
+            Ok((generation,result))=>(generation,Some(result)),
+            Err(mpsc::TryRecvError::Empty)=>return changed,
+            Err(mpsc::TryRecvError::Disconnected)=>(pending.id,None),
+        };
+        self.job=None;
+        if !self.run_generation.current(generation){return true;}
+        let Some(dialog)=&self.dialog else{return true};
+        let kind=dialog.kind();
+        self.dialog=Some(match result{
+            Some(WorkerResult::Candidate(Ok(review)))=>Dialog::Candidate(kind,review),
+            Some(WorkerResult::Candidate(Err(_)))=>Dialog::Problem(kind,"agent.catalog.review-failed",String::new()),
+            Some(WorkerResult::Plan(Ok(plan))) if plan.kind()==kind=>Dialog::Install(kind,plan),
+            Some(WorkerResult::Plan(_))=>Dialog::Problem(kind,"agent.catalog.no-install",
+                builtin_agent_catalog().into_iter().find(|e|e.kind==kind).map(|e|e.install_url.into()).unwrap_or_default()),
+            Some(WorkerResult::Probe(Ok(probe)))=>{
+                if matches!(probe.status,AgentStatus::Ready){
+                    if let Some(entry)=self.entries.iter().find(|entry|entry.entry.kind==kind){
+                        self.verified.insert(entry.entry.id.into(), probe.clone());
+                    }
+                }
+                Dialog::Probed(kind,probe)
+            }
+            Some(WorkerResult::Probe(Err(_)))=>Dialog::Problem(kind,"agent.catalog.probe-failed",String::new()),
+            Some(WorkerResult::Installed(Ok((entries,review))))=>{
+                // A pre-install scan can never overwrite newly installed state.
+                let _=self.scan_generation.next();
+                self.scan=None;self.entries=entries;self.verified.clear();self.scan_error=false;
+                match review{
+                    Some(review)=>Dialog::Candidate(kind,review),
+                    None=>Dialog::Problem(kind,"agent.catalog.installed-rescan",String::new()),
+                }
+            }
+            Some(WorkerResult::Installed(Err(_)))=>Dialog::Problem(kind,"agent.catalog.install-failed",String::new()),
+            None=>Dialog::Problem(kind,"agent.catalog.worker-failed",String::new()),
+        });
+        true
+    }
+}
+impl Drop for CatalogUi{fn drop(&mut self){self.shutdown();}}
+// Windows discovery canonicalizes paths (including verbatim prefixes).
+// Match the actual reviewed executable and any absolute package entrypoint,
+// not merely the spelling returned by the installer. No fallback to a
+// different executable with the same basename.
+fn same_install(a:&Path,b:&[String],other:&Path,other_args:&[String])->bool{
+    fn same_path(a:&Path,b:&Path)->bool{
+        a.canonicalize().ok().zip(b.canonicalize().ok()).is_some_and(|(a,b)|a==b)
+    }
+    same_path(a,other)&&b.len()==other_args.len()&&b.iter().zip(other_args).all(|(left,right)|{
+        left==right||(Path::new(left).is_absolute()&&Path::new(right).is_absolute()&&same_path(Path::new(left),Path::new(right)))
+    })
+}
+fn progress_text(progress:InstallProgress)->String{
+    match progress{
+        InstallProgress::Downloading{bytes,total}=>{
+            let amount=format!("{:.1}",bytes as f64/(1024.*1024.));
+            let amount=if let Some(total)=total{format!("{amount} / {:.1} MiB",total as f64/(1024.*1024.))}else{format!("{amount} MiB")};
+            format!("{} · {}",i18n::text("agent.catalog.download"),amount)
+        },
+        InstallProgress::Verifying=>i18n::text("agent.catalog.verifying").into(),
+        InstallProgress::Extracting=>i18n::text("agent.catalog.extracting").into(),
+        InstallProgress::InstallingDependencies=>i18n::text("agent.catalog.dependencies").into(),
+        InstallProgress::Activating=>i18n::text("agent.catalog.activating").into(),
+        InstallProgress::Complete=>i18n::text("agent.catalog.installed").into(),
+    }
+}
+fn chip(key:&'static str)->Div{
+    div().rounded_md().text_xs().text_color(rgb(ds::MUTED)).bg(rgb(0xEDF0F4))
+        .px_2().py_1().child(i18n::compact(key))
+}
+fn panel(title_key:&'static str,icon:&'static str,body:Div)->Div{
+    div().flex().flex_col().min_w_0().border_1().border_color(rgb(ds::LINE)).rounded_md()
+        .child(div().bg(rgb(0xF8F9FA)).px_3().py_2().border_b_1().border_color(rgb(ds::LINE))
+            .flex().items_center().gap_2().child(ds::icon(icon,ds::MUTED,16.))
+            .child(div().font_weight(gpui::FontWeight::SEMIBOLD).text_sm().child(i18n::text(title_key))))
+        .child(body)
+}
+impl AgentWindow{
+    pub(super) fn render_agent_catalog(&self,cx:&mut Context<Self>)->Div{
+        let state=&self.catalog;
+        let scan_generation=state.scan_generation.0;
+        let busy=state.scan.is_some()||state.job.is_some()||state.dialog.is_some();
+        let mut body=div().flex().flex_col().gap_1().px_3().py_2();
+        body=body.child(div().flex().gap_2().items_center().child(div().flex_1().min_w_0().child(muted(i18n::text("agent.catalog.notice"))))
+            .child(ds::action("agent-catalog-scan","refresh",i18n::action("agent.refresh"),false)
+                .when(busy,|d|d.opacity(0.45)).on_click(cx.listener(move|this,_,_,cx|{
+                    if !busy&&this.catalog.job.is_none(){this.catalog.scan();cx.notify();}
+                }))));
+        if state.scan.is_some(){body=body.child(chip("agent.catalog.scanning"));}
+        if state.scan_error{body=body.child(div().text_sm().text_color(rgb(ds::DANGER)).child(i18n::text("agent.catalog.scan-failed")));}
+        for (i,entry) in builtin_agent_catalog().into_iter().enumerate(){
+            let detection=state.entries.iter().find(|d|d.entry.kind==entry.kind);
+            let probe=state.verified.get(entry.id);
+            let key=if state.scan.is_some(){"agent.catalog.scanning"}else if let Some(probe)=probe{status_key(&probe.status)}
+                else if let Some(detection)=detection{status_key(&detection.status)}else{"agent.settings.not-tested"};
+            let kind=entry.kind;
+            let can_select=!busy&&detection.is_some();
+            // The exact name is static; versions, paths and status explanations
+            // from metadata and probe are shown as untrusted display data only.
+            let summary=probe.map(|p|p.version.as_deref().map(safe_notice).unwrap_or_else(||catalog_notice(&p.message)))
+                .or_else(||detection.map(|d|catalog_notice(&d.message)));
+            let row=div().id(("agent-builtin-row",i)).min_w_0().flex().items_center().gap_2()
+                .border_t_1().border_color(rgb(ds::LINE)).py_2()
+                .child(ds::icon("agent",ds::ACCENT,18.))
+                .child(div().flex_1().min_w_0().flex().flex_col()
+                    .child(div().truncate().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(entry.name))
+                    .children(summary.filter(|text|!text.is_empty()).map(|text|div().truncate().text_xs().text_color(rgb(ds::MUTED)).child(text))))
+                .child(chip(key))
+                .child(ds::action(("agent-builtin-select",i),if detection.is_some_and(|d|d.candidate.is_some()){"plug"}else{"download"},
+                    i18n::action(if detection.is_some_and(|d|d.candidate.is_some()){"agent.catalog.review"}else{"agent.catalog.install"}),false)
+                    .when(!can_select,|d|d.opacity(0.45)).on_click(cx.listener(move|this,_,_,cx|{
+                        if can_select&&this.catalog.scan_generation.current(scan_generation)&&this.catalog.scan.is_none(){
+                            let r=this.catalog.select(kind);this.report(r,cx);
+                        }
+                    })));
+            body=body.child(row);
+        }
+        panel("agent.catalog.title","agent",body)
+    }
+    pub(super) fn render_catalog_dialog(&self,cx:&mut Context<Self>)->Div{
+        let Some(dialog)=&self.catalog.dialog else{return div()};
+        let kind=dialog.kind();
+        // Every consent click is bound to the exact rendered dialog. A UI
+        // callback queued before dismiss/retry cannot approve a new plan.
+        let generation=self.catalog.run_generation.0;
+        let mut body=div().flex().flex_col().min_h_0().min_w_0().gap_3().p_3()
+            .child(div().flex().items_center().gap_2().border_b_1().border_color(rgb(ds::LINE)).pb_3()
+                .child(ds::icon("agent",ds::ACCENT,28.))
+                .child(div().flex_1().min_w_0().text_size(px(20.)).font_weight(gpui::FontWeight::SEMIBOLD).child(title(kind))));
+        let mut controls=div().flex().items_center().justify_end().gap_2().pt_2();
+        match dialog{
+            Dialog::Waiting(_,key)=>{
+                body=body.child(chip(key));
+            }
+            Dialog::Installing(_,progress)=>{
+                body=body.child(i18n::text("agent.catalog.install-running")).child(progress.clone());
+                controls=controls.child(ds::action("agent-catalog-stop","close",i18n::action("agent.cancel"),true)
+                    .on_click(cx.listener(move|this,_,_,cx|{
+                        if this.catalog.current_dialog(generation,kind)&&matches!(this.catalog.dialog,Some(Dialog::Installing(..))){
+                            this.catalog.dismiss();cx.notify();
+                        }
+                    })));
+            }
+            Dialog::Candidate(_,review)=>{
+                body=body.child(muted(i18n::text("agent.catalog.review-hint")))
+                    .child(candidate_review(review,if self.floating{30}else{64}));
+                controls=controls.child(ds::action("agent-catalog-probe","plug",i18n::action("agent.test"),true)
+                    .bg(rgb(0xE3ECFC)).on_click(cx.listener(move|this,_,_,cx|{
+                        if this.catalog.current_dialog(generation,kind){let r=this.catalog.start_probe();this.report(r,cx);}
+                    })));
+            }
+            Dialog::Install(_,plan)=>{
+                body=body.child(muted(i18n::text("agent.catalog.install-hint")))
+                    .child(install_review(plan,if self.floating{30}else{64}));
+                controls=controls.child(ds::action("agent-catalog-do-install","download",i18n::action("agent.catalog.install"),true)
+                    .bg(rgb(0xE3ECFC)).on_click(cx.listener(move|this,_,_,cx|{
+                        if this.catalog.current_dialog(generation,kind){let r=this.catalog.start_install();this.report(r,cx);}
+                    })));
+            }
+            Dialog::Probed(_,probe)=>{
+                let ready=matches!(probe.status,AgentStatus::Ready);
+                body=body.child(chip(status_key(&probe.status))).child(catalog_notice(&probe.message));
+                if let Some(version)=&probe.version{body=body.child(safe_notice(version));}
+                if let Some(version)=probe.protocol_version{body=body.child(format!("ACP v{version}"));}
+                if ready{
+                    body=body.child(muted(i18n::text("agent.catalog.ready-hint")));
+                    if !probe.auth_methods.is_empty(){body=body.child(muted(i18n::text("agent.catalog.login-hint")));}
+                    if self.settings_dirty(cx){body=body.child(div().text_sm().text_color(rgb(ds::DANGER)).child(i18n::text("agent.catalog.replace-draft")));}
+                    controls=controls.child(ds::action("agent-catalog-apply","check",i18n::action("agent.catalog.apply"),true)
+                        .bg(rgb(0xE3ECFC)).on_click(cx.listener(move|this,_,window,cx|{
+                            if this.catalog.current_dialog(generation,kind){let r=this.apply_catalog_profile(window,cx);this.report(r,cx);}
+                        })));
+                }else{
+                    controls=controls.child(ds::action("agent-catalog-retry","refresh",i18n::action("agent.catalog.retry"),true)
+                        .on_click(cx.listener(move|this,_,_,cx|{
+                            if this.catalog.current_dialog(generation,kind){let r=this.catalog.retry();this.report(r,cx);}
+                        })));
+                }
+            }
+            Dialog::Problem(_,key,details)=>{
+                body=body.child(div().text_sm().text_color(rgb(ds::DANGER)).child(i18n::text(key)));
+                if !details.is_empty(){body=body.child(safe_notice(details));}
+                if *key!="agent.catalog.no-install"{
+                    controls=controls.child(ds::action("agent-catalog-retry","refresh",i18n::action("agent.catalog.retry"),true)
+                        .on_click(cx.listener(move|this,_,_,cx|{
+                            if this.catalog.current_dialog(generation,kind){let r=this.catalog.retry();this.report(r,cx);}
+                        })));
+                }
+            }
+        }
+        if self.catalog.job.is_none(){
+            controls=controls.child(ds::action("agent-catalog-dismiss","close",i18n::action("agent.cancel"),true)
+                .on_click(cx.listener(move|this,_,_,cx|{
+                    if this.catalog.current_dialog(generation,kind){this.catalog.dismiss();cx.notify();}
+                })));
+        }
+        body=body.child(controls);
+        div().size_full().min_w_0().min_h_0().flex().justify_center().items_center().bg(rgb(0xF6F7F9)).p_3()
+            .child(div().w_full().max_w(px(650.)).h_full().max_h(px(660.)).min_h_0().min_w_0().id("agent-catalog-dialog")
+                .overflow_y_scroll().border_1().border_color(rgb(ds::LINE)).rounded_lg().bg(rgb(ds::SURFACE)).shadow_sm().child(body))
+    }
+    fn apply_catalog_profile(&mut self,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        anyhow::ensure!(self.config_open&&self.catalog.job.is_none(),"Catalog selection changed");
+        let mut p=self.catalog.next_profile()?;
+        // New preset is only a draft, never an edit of existing profile.
+        // Use invokes no agent launch or literature access grant.
+        p.research_access=ResearchAccess::Off;p.allow_library_scope=false;
+        p.research_tools=Some(BTreeSet::new());p.cwd=None;
+        let mut form=ProfileForm::new(window,cx);form.populate(&p,window,cx);
+        form.edit=None;
+        // Preserve the reviewed built-in route identity when new. A duplicate
+        // never replaces the previous profile or inherits its permissions.
+        form.draft_id=(!self.registry.profiles.iter().any(|existing|existing.id==p.id)).then_some(p.id);
+        form.default_requested=self.registry.default_id.is_none();
+        self.form=form;self.settings_page=SettingsPage::Connection;
+        self.settings_notice=Some(i18n::text("agent.catalog.prefilled").into());
+        self.catalog.dismiss();
+        Ok(())
+    }
+    pub(super) fn render_agent_network(&self,cx:&mut Context<Self>)->Div{
+        let state=&self.catalog.proxy;
+        let mut body=div().flex().flex_col().gap_2().px_3().py_2().child(muted(i18n::text("agent.proxy.hint")));
+        if state.loading(){body=body.child(chip("agent.catalog.scanning"));}
+        if let Some(notice)=state.notice{body=body.child(muted(i18n::text(notice)));}
+        body=body.child(ds::action("agent-proxy-refresh","refresh",i18n::action("agent.refresh"),true)
+            .when(state.loading(),|d|d.opacity(0.45)).on_click(cx.listener(|this,_,_,cx|{this.catalog.proxy.load();cx.notify();})));
+        let Some(manager)=&state.manager else{return panel("agent.proxy.title","settings",body)};
+        let mut targets=vec![
+            (ProxyTarget::Default,i18n::text("agent.proxy.default").to_owned()),
+            (ProxyTarget::Registry,i18n::text("agent.proxy.registry").to_owned()),
+            (ProxyTarget::Download,i18n::text("agent.proxy.download").to_owned()),
+            (ProxyTarget::AgentDefault,i18n::text("agent.proxy.agent-default").to_owned()),
+        ];
+        if let Some((id,_))=&self.form.edit{
+            let name=self.registry.profiles.iter().find(|p|&p.id==id).map(|p|approval_visible(&p.name)).unwrap_or_default();
+            targets.push((ProxyTarget::Agent(id.clone()),format!("{} · {}",i18n::text("agent.proxy.profile"),name)));
+        }
+        for (i,(target,label)) in targets.into_iter().enumerate(){
+            let route=manager.route(&target);
+            let explicit=manager.routes().contains_key(&target);
+            let display=proxy_description(&route);
+            let disabled=state.loading()||state.edit.is_some();
+            body=body.child(div().flex().min_w_0().items_center().gap_2().border_t_1().border_color(rgb(ds::LINE)).py_2()
+                .child(div().flex_1().min_w_0().flex().flex_col().child(div().text_sm().child(label))
+                    .child(muted(display)))
+                .children((!explicit).then(||chip("agent.proxy.inherit")))
+                .child(ds::action(("agent-proxy-edit",i),"settings",i18n::action("agent.proxy.edit"),false)
+                    .when(disabled,|d|d.opacity(0.45)).on_click(cx.listener(move|this,_,window,cx|{
+                        if !disabled{let r=this.open_proxy_edit(target.clone(),window,cx);this.report(r,cx);}
+                    }))));
+        }
+        if let Some(edit)=&state.edit{
+            let choices=[ProxyMode::Inherit,ProxyMode::Direct,ProxyMode::System,ProxyMode::Explicit];
+            let loading=state.loading();
+            let cancel_token=edit.token.clone();
+            let save_token=edit.token.clone();
+            let mut editor=div().flex().flex_col().min_w_0().gap_2().p_3().border_1().border_color(rgb(ds::LINE)).rounded_md()
+                .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(edit.label.clone()))
+                .child(div().flex().flex_wrap().gap_1().children(choices.into_iter().enumerate().map(|(i,mode)|{
+                    let token=edit.token.clone();
+                    ds::action(("agent-proxy-mode",i),if mode==edit.mode{"check"}else{"settings"},i18n::action(mode.key()),true)
+                        .when(edit.mode==mode,|d|d.bg(rgb(0xE3ECFC)))
+                        .when(loading,|d|d.opacity(0.45)).on_click(cx.listener(move|this,_,_,cx|{
+                            if !this.catalog.proxy.loading(){
+                                if let Some(edit)=this.catalog.proxy.edit.as_mut().filter(|e|same_review(&e.token,&token)){
+                                    edit.mode=mode;cx.notify();
+                                }
+                            }
+                        }))
+                })));
+            if edit.mode==ProxyMode::Explicit{
+                editor=editor.child(muted(i18n::text("agent.proxy.endpoint")))
+                    .child(Input::new(&edit.endpoint).disabled(loading))
+                    .child(muted(i18n::text("agent.proxy.bypass")))
+                    .child(Input::new(&edit.bypass).disabled(loading));
+            }else if edit.mode==ProxyMode::System{
+                editor=editor.child(muted(i18n::text("agent.proxy.system-hint")));
+            }
+            editor=editor.child(div().flex().justify_end().gap_2()
+                .child(ds::action("agent-proxy-cancel","close",i18n::action("agent.cancel"),true).when(loading,|d|d.opacity(0.45)).on_click(cx.listener(move|this,_,_,cx|{
+                    if !this.catalog.proxy.loading()&&this.catalog.proxy.edit.as_ref().is_some_and(|e|same_review(&e.token,&cancel_token)){
+                        this.catalog.proxy.edit=None;cx.notify();
+                    }
+                })))
+                .child(ds::action("agent-proxy-save","check",i18n::action("agent.save"),true).when(loading,|d|d.opacity(0.45)).on_click(cx.listener(move|this,_,_,cx|{
+                    if this.catalog.proxy.edit.as_ref().is_some_and(|e|same_review(&e.token,&save_token)){
+                        let r=this.save_proxy_edit(cx);this.report(r,cx);
+                    }
+                }))));
+            body=body.child(editor);
+        }
+        panel("agent.proxy.title","settings",body)
+    }
+    fn open_proxy_edit(&mut self,target:ProxyTarget,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        // Preserve the exact target even if the profile selection or tab
+        // changes before the edit is saved.
+        let label=match &target{
+            ProxyTarget::Default=>i18n::text("agent.proxy.default").to_owned(),
+            ProxyTarget::Registry=>i18n::text("agent.proxy.registry").to_owned(),
+            ProxyTarget::Download=>i18n::text("agent.proxy.download").to_owned(),
+            ProxyTarget::AgentDefault=>i18n::text("agent.proxy.agent-default").to_owned(),
+            ProxyTarget::Agent(id)=>{
+                let name=self.registry.profiles.iter().find(|p|&p.id==id).map(|p|approval_visible(&p.name)).unwrap_or_else(||id.clone());
+                format!("{} · {}",i18n::text("agent.proxy.profile"),name)
+            }
+            _=>i18n::text("agent.proxy.edit").to_owned(),
+        };
+        let state=&mut self.catalog.proxy;
+        anyhow::ensure!(!state.loading()&&state.edit.is_none(),i18n::text("agent.catalog.busy"));
+        let manager=state.manager.as_ref().context("Proxy settings unavailable")?;
+        let exact=manager.routes().get(&target);
+        let (mode,endpoint,bypass)=match exact{
+            None=>(ProxyMode::Inherit,String::new(),String::new()),
+            Some(ProxyRoute::Direct)=>(ProxyMode::Direct,String::new(),String::new()),
+            Some(ProxyRoute::System)=>(ProxyMode::System,String::new(),String::new()),
+            Some(ProxyRoute::Explicit{endpoint,bypass})=>(ProxyMode::Explicit,endpoint.clone(),bypass.join(", ")),
+        };
+        state.notice=None;
+        state.edit=Some(ProxyEdit{token:Arc::new(()),target,label,mode,endpoint:input_hint(window,cx,1,&endpoint,"http://127.0.0.1:7890"),
+            bypass:input_hint(window,cx,1,&bypass,"localhost, example.org"),manager:manager.clone()});
+        Ok(())
+    }
+    fn save_proxy_edit(&mut self,cx:&Context<Self>)->Result<()>{
+        let state=&mut self.catalog.proxy;
+        anyhow::ensure!(!state.loading(),i18n::text("agent.catalog.busy"));
+        let edit=state.edit.as_ref().context("Proxy edit closed")?;
+        if let ProxyTarget::Agent(id)=&edit.target{
+            anyhow::ensure!(self.registry.profiles.iter().any(|p|&p.id==id),i18n::text("agent.settings.stale"));
+        }
+        let endpoint=edit.endpoint.read(cx).value().trim().to_owned();
+        let bypass=edit.bypass.read(cx).value().split(',').map(str::trim).filter(|s|!s.is_empty()).map(str::to_owned).collect();
+        let route=match edit.mode{
+            ProxyMode::Inherit=>None,
+            ProxyMode::Direct=>Some(ProxyRoute::Direct),
+            ProxyMode::System=>Some(ProxyRoute::System),
+            ProxyMode::Explicit=>Some(ProxyRoute::Explicit{endpoint,bypass}),
+        };
+        let mut manager=edit.manager.clone();let target=edit.target.clone();
+        state.pending=Some(background(&mut state.generation,"agent-proxy-save",move||{
+            let outcome=(||->Result<ProxyManager>{
+                if let Some(route)=route{manager.set_route(target,route)?;}else{let _=manager.clear_route(&target);}
+                manager.save_device()?;Ok(manager)
+            })();
+            (true,outcome)
+        })?);
+        state.notice=None;Ok(())
+    }
+}
+#[derive(Clone,Copy,PartialEq,Eq)]
+enum ProxyMode{Inherit,Direct,System,Explicit}
+impl ProxyMode{
+    fn key(self)->&'static str{match self{Self::Inherit=>"agent.proxy.inherit",Self::Direct=>"agent.proxy.direct",Self::System=>"agent.proxy.system",Self::Explicit=>"agent.proxy.explicit"}}
+}
+fn proxy_description(route:&ProxyRoute)->String{
+    match route{
+        ProxyRoute::Direct=>i18n::text("agent.proxy.direct").into(),
+        ProxyRoute::System=>i18n::text("agent.proxy.system").into(),
+        ProxyRoute::Explicit{endpoint,..}=>format!("{} · {}",i18n::text("agent.proxy.explicit"),safe_notice(endpoint)),
+    }
+}
+struct ProxyEdit{token:ReviewToken,target:ProxyTarget,label:String,mode:ProxyMode,endpoint:Entity<InputState>,bypass:Entity<InputState>,manager:ProxyManager}
+#[derive(Default)]
+struct ProxyUi{
+    manager:Option<ProxyManager>,
+    edit:Option<ProxyEdit>,
+    generation:Generation,
+    pending:Option<Pending<(bool,Result<ProxyManager>)>>,
+    notice:Option<&'static str>,
+}
+impl ProxyUi{
+    fn loading(&self)->bool{self.pending.is_some()}
+    fn load(&mut self){
+        if self.loading()||self.edit.is_some(){return;}
+        self.pending=background(&mut self.generation,"agent-proxy-load",||(false,ProxyManager::load_device()))
+            .map_err(|_|self.notice=Some("agent.proxy.failed")).ok();
+    }
+    fn poll(&mut self)->bool{
+        let Some(pending)=&self.pending else{return false};
+        match pending.rx.try_recv(){
+            Ok((generation,(save,result)))=>{
+                if self.generation.current(generation)&&generation==pending.id{
+                    match result{
+                        Ok(manager)=>{self.manager=Some(manager);self.notice=if save{Some("agent.proxy.saved")}else{None};if save{self.edit=None;}},
+                        // Fixed generic error; never echo proxy credentials or
+                        // environment values supplied in malformed input.
+                        Err(_)=>{self.notice=Some(if save{"agent.proxy.save-failed"}else{"agent.proxy.failed"});if !save{self.manager=None;}},
+                    }
+                }
+                self.pending=None;true
+            }
+            Err(mpsc::TryRecvError::Disconnected)=>{self.pending=None;self.notice=Some("agent.proxy.failed");true}
+            Err(mpsc::TryRecvError::Empty)=>false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn catalog_reasons_translate_only_exact_known_diagnostics(){
+        assert_eq!(catalog_reason_key("No local ACP agent found."),Some("agent.catalog.reason-missing"));
+        assert_eq!(catalog_reason_key("Codex CLI found; a maintained codex-acp adapter is still required."),Some("agent.catalog.reason-codex"));
+        assert_eq!(catalog_reason_key("No local ACP agent found. additional provider output"),None);
+        assert_eq!(review_lines(&["".into(),"\"\"".into(),"a\nb".into()]),"1 [0]: \n2 [2]: \"\"\n3 [3]: a\\u{000A}b");
+    }
+    #[test]
+    fn generation_rejects_old_worker_results(){
+        let mut generation=Generation::default();
+        let first=generation.next().unwrap();let second=generation.next().unwrap();
+        assert!(!generation.current(first));assert!(generation.current(second));
+    }
+    #[cfg(unix)]
+    #[test]
+    fn matching_install_accepts_canonical_alias_but_not_different_program_or_arguments(){
+        let dir=tempfile::tempdir().unwrap();
+        let program=dir.path().join("node");std::fs::write(&program,b"binary").unwrap();
+        let entry=dir.path().join("entry");std::fs::write(&entry,b"script").unwrap();
+        let other_program=dir.path().join("other");std::fs::write(&other_program,b"binary").unwrap();
+        let alias=dir.path().join("alias");std::os::unix::fs::symlink(&program,&alias).unwrap();
+        let entry_alias=dir.path().join("entry-alias");std::os::unix::fs::symlink(&entry,&entry_alias).unwrap();
+        let a=vec![entry.to_string_lossy().into_owned(),"--acp".into()];
+        let b=vec![entry_alias.to_string_lossy().into_owned(),"--acp".into()];
+        assert!(same_install(&program,&a,&alias,&b));
+        assert!(!same_install(&program,&a,&other_program,&b));
+        assert!(!same_install(&program,&a,&alias,&[]));
+    }
+    #[test]
+    fn duplicate_catalog_selection_cannot_replace_confirmed_dialog(){
+        let mut catalog=CatalogUi::default();
+        catalog.dialog=Some(Dialog::Problem(AgentKind::Gemini,"agent.catalog.no-install",String::new()));
+        assert!(catalog.select(AgentKind::Codex).is_err());
+        assert_eq!(catalog.dialog.as_ref().unwrap().kind(),AgentKind::Gemini);
+        let generation=catalog.run_generation.0;
+        assert!(catalog.current_dialog(generation,AgentKind::Gemini));
+        assert!(!catalog.current_dialog(generation,AgentKind::Codex));
+        catalog.dismiss();assert!(catalog.dialog.is_none());
+        catalog.dialog=Some(Dialog::Problem(AgentKind::Gemini,"agent.catalog.no-install",String::new()));
+        assert!(!catalog.current_dialog(generation,AgentKind::Gemini));
+    }
+    #[test]
+    fn installation_cancel_keeps_job_reserved_until_result(){
+        let mut catalog=CatalogUi::default();
+        let token=catalog.run_generation.next().unwrap();
+        let (tx,rx)=mpsc::channel();let (_progress_tx,progress)=mpsc::channel();
+        let cancel=Arc::new(AtomicBool::new(false));
+        catalog.job=Some(Job::Install(InstallJob{pending:Pending{id:token,rx},cancel:cancel.clone(),progress}));
+        catalog.dialog=Some(Dialog::Installing(AgentKind::Gemini,String::new()));
+        catalog.dismiss();assert!(cancel.load(Ordering::Acquire));assert!(catalog.job.is_some());
+        assert!(catalog.start_install().is_err());assert!(catalog.select(AgentKind::Codex).is_err());
+        tx.send((token,WorkerResult::Installed(Err(anyhow::anyhow!("cancelled"))))).unwrap();
+        assert!(catalog.poll());assert!(catalog.job.is_none());
+        assert!(matches!(catalog.dialog,Some(Dialog::Problem(..))));
+    }
+    #[test]
+    fn stale_scan_cannot_overwrite_installed_candidate_snapshot(){
+        let mut catalog=CatalogUi::default();
+        let scan_id=catalog.scan_generation.next().unwrap();
+        let (scan_tx,scan_rx)=mpsc::channel();
+        catalog.scan=Some(Pending{id:scan_id,rx:scan_rx});
+        let run_id=catalog.run_generation.next().unwrap();
+        let (tx,rx)=mpsc::channel();let (_progress_tx,progress)=mpsc::channel();
+        catalog.job=Some(Job::Install(InstallJob{pending:Pending{id:run_id,rx},cancel:Arc::new(AtomicBool::new(false)),progress}));
+        catalog.dialog=Some(Dialog::Installing(AgentKind::Gemini,String::new()));
+        tx.send((run_id,WorkerResult::Installed(Ok((vec![],None))))).unwrap();
+        catalog.poll();assert!(catalog.scan.is_none());assert!(!catalog.scan_generation.current(scan_id));
+        assert!(scan_tx.send((scan_id,Ok(vec![]))).is_err());
+    }
+}

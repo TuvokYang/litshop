@@ -206,19 +206,19 @@ fn conversation_title_preview(title:&str,budget:u32)->String{
 }
 
 #[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
-enum SettingsPage{#[default] Connection,Capabilities,Tools,Prompt,Advanced,Logs}
+enum SettingsPage{#[default] Connection,Capabilities,Tools,Prompt,Advanced,Network,Logs}
 impl SettingsPage{
-    const ALL:[Self;6]=[Self::Connection,Self::Capabilities,Self::Tools,Self::Prompt,Self::Advanced,Self::Logs];
+    const ALL:[Self;7]=[Self::Connection,Self::Capabilities,Self::Tools,Self::Prompt,Self::Advanced,Self::Network,Self::Logs];
     fn key(self)->&'static str{match self{
         Self::Connection=>"agent.settings.connection",Self::Capabilities=>"agent.settings.capabilities",Self::Tools=>"agent.settings.tools",
-        Self::Prompt=>"agent.settings.prompt",Self::Advanced=>"agent.settings.advanced",Self::Logs=>"agent.settings.logs"}}
-    fn icon(self)->&'static str{match self{Self::Connection=>"plug",Self::Capabilities=>"layout",Self::Tools=>"shield",Self::Prompt=>"note",Self::Advanced=>"settings",Self::Logs=>"history"}}
+        Self::Prompt=>"agent.settings.prompt",Self::Advanced=>"agent.settings.advanced",Self::Network=>"agent.proxy.title",Self::Logs=>"agent.settings.logs"}}
+    fn icon(self)->&'static str{match self{Self::Connection=>"plug",Self::Capabilities=>"layout",Self::Tools=>"shield",Self::Prompt=>"note",Self::Advanced=>"settings",Self::Network=>"plug",Self::Logs=>"history"}}
 }
 struct ProfileForm{
     name:Entity<InputState>,program:Entity<InputState>,args:Vec<Entity<InputState>>,
     cwd:Entity<InputState>,env_refs:Vec<Entity<InputState>>,timeout:Entity<InputState>,custom_prompt:Entity<InputState>,
-    edit:Option<(String,u64)>,
-    enabled:bool,default_requested:bool,access:ResearchAccess,transport:ResearchTransport,whole_library:bool,
+    edit:Option<(String,u64)>,draft_id:Option<String>,managed_pin:Option<litshop_plugins::agent_catalog::ManagedAgentPin>,
+    enabled:bool,default_requested:bool,access:ResearchAccess,transport:ResearchTransport,whole_library:bool,persistent_auth_home:bool,
     template:ResearchTemplate,choices:Vec<ProfileChoice>,tools:BTreeSet<String>,
     subscriptions:Vec<gpui::Subscription>,
 }
@@ -226,8 +226,8 @@ impl ProfileForm{
     fn new(window:&mut Window,cx:&mut Context<AgentWindow>)->Self{
         let mut this=Self{name:input_hint(window,cx,1,"",i18n::text("agent.profile-name")),program:input_hint(window,cx,1,"",i18n::text("agent.settings.program-hint")),args:vec![],
             cwd:input_hint(window,cx,1,"",i18n::text("agent.settings.temp-workspace")),env_refs:vec![],timeout:input(window,cx,1,"180"),
-            custom_prompt:input_hint(window,cx,5,"",i18n::text("agent.settings.prompt-hint")),edit:None,enabled:true,default_requested:false,
-            access:ResearchAccess::Off,transport:ResearchTransport::Both,whole_library:false,
+            custom_prompt:input_hint(window,cx,5,"",i18n::text("agent.settings.prompt-hint")),edit:None,draft_id:None,managed_pin:None,enabled:true,default_requested:false,
+            access:ResearchAccess::Off,transport:ResearchTransport::Both,whole_library:false,persistent_auth_home:false,
             template:ResearchTemplate::None,choices:vec![],tools:BTreeSet::new(),subscriptions:vec![]};
         this.observe(cx);this
     }
@@ -237,7 +237,7 @@ impl ProfileForm{
         })).collect();
     }
     fn populate(&mut self,p:&AgentProfile,window:&mut Window,cx:&mut Context<AgentWindow>){
-        self.edit=Some((p.id.clone(),p.revision));
+        self.edit=Some((p.id.clone(),p.revision));self.draft_id=None;self.managed_pin=p.managed_pin.clone();
         for (field,value) in [
             (&self.name,p.name.clone()),(&self.program,p.program.to_string_lossy().into_owned()),
             (&self.cwd,p.cwd.as_ref().map(|p|p.to_string_lossy().into_owned()).unwrap_or_default()),
@@ -246,21 +246,21 @@ impl ProfileForm{
         self.args=p.args.iter().map(|s|input(window,cx,1,s)).collect();
         self.env_refs=p.environment_refs.iter().map(|s|input(window,cx,1,s)).collect();
         self.enabled=p.enabled;self.access=p.research_access;self.transport=p.research_transport;
-        self.whole_library=p.allow_library_scope;self.tools=p.tool_ceiling();self.template=p.research_template;self.choices=p.config_choices.clone();self.observe(cx);
+        self.whole_library=p.allow_library_scope;self.persistent_auth_home=p.persistent_auth_home;self.tools=p.tool_ceiling();self.template=p.research_template;self.choices=p.config_choices.clone();self.observe(cx);
     }
     fn profile(&self,cx:&Context<AgentWindow>)->Result<AgentProfile>{
         let name=self.name.read(cx).value().trim().to_owned();
         // Path and argv are separate values, never split by spaces or a shell.
         let program=PathBuf::from(self.program.read(cx).value().to_string());
         let mut p=AgentProfile::new(name,program)?;
-        if let Some((id,rev))=&self.edit{p.id=id.clone();p.revision=*rev;}
+        if let Some((id,rev))=&self.edit{p.id=id.clone();p.revision=*rev;}else if let Some(id)=&self.draft_id{p.id=id.clone();}
         p.args=self.args.iter().map(|field|field.read(cx).value().to_string()).collect();
         let cwd=self.cwd.read(cx).value().to_string();
         p.cwd=(!cwd.is_empty()).then(||PathBuf::from(cwd));
         p.environment_refs=self.env_refs.iter().map(|field|field.read(cx).value().trim().to_owned()).collect();
         p.timeout_seconds=self.timeout.read(cx).value().trim().parse::<u64>().context(i18n::text("agent.timeout-invalid"))?;
         p.enabled=self.enabled;p.research_access=self.access;p.research_transport=self.transport;
-        p.allow_library_scope=self.whole_library;p.research_tools=Some(self.tools.clone());p.research_template=self.template;p.custom_prompt=self.custom_prompt.read(cx).value().to_string();
+        p.allow_library_scope=self.whole_library;p.managed_pin=self.managed_pin.clone();p.persistent_auth_home=self.persistent_auth_home;p.research_tools=Some(self.tools.clone());p.research_template=self.template;p.custom_prompt=self.custom_prompt.read(cx).value().to_string();
         p.config_choices=self.choices.clone();p.validate()?;Ok(p)
     }
     fn empty(&self,cx:&Context<AgentWindow>)->bool{
@@ -268,7 +268,7 @@ impl ProfileForm{
             &&self.args.is_empty()&&self.env_refs.is_empty()&&self.cwd.read(cx).value().is_empty()
             &&self.custom_prompt.read(cx).value().is_empty()&&self.choices.is_empty()&&self.tools.is_empty()
             &&self.timeout.read(cx).value().to_string()=="180"&&self.enabled&&!self.default_requested&&!self.whole_library
-            &&self.access==ResearchAccess::Off&&self.transport==ResearchTransport::Both&&self.template==ResearchTemplate::None
+            &&self.managed_pin.is_none()&&!self.persistent_auth_home&&self.access==ResearchAccess::Off&&self.transport==ResearchTransport::Both&&self.template==ResearchTemplate::None
     }
 }
 #[derive(Clone)]
@@ -281,6 +281,33 @@ struct ProfileProbe{
 // authentication requests from the same child/conversation.
 type ReviewToken=Arc<()>;
 fn same_review(a:&ReviewToken,b:&ReviewToken)->bool{Arc::ptr_eq(a,b)}
+
+// Hashing an executable or an entire managed dependency tree must never run
+// on GPUI's event loop. The worker receives only the saved profile; the
+// foreground retains the exact conversation, context and history binding.
+// A result cannot authorize launch (that still requires a second exact
+// review), or be reinterpreted for a later conversation or configuration.
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct LaunchReviewBinding {
+    local_id:String,
+    profile:AgentProfile,
+    mode:ResearchMode,
+    scope:ResearchScopeChoice,
+    context:ResearchContext,
+    test:bool,
+    history:Option<(String,String,litshop_plugins::acp_sessions::SessionBinding,bool)>,
+}
+struct LaunchReviewJob {
+    token:ReviewToken,
+    binding:LaunchReviewBinding,
+    managed_root:Option<PathBuf>,
+    valid:bool,
+    rx:mpsc::Receiver<Result<AgentLaunchReview>>,
+}
+impl LaunchReviewJob {
+    fn invalidated(&self)->bool{!self.valid}
+    fn invalidate(&mut self){self.valid=false;}
+}
 struct AuthReview{token:ReviewToken,local_id:String,methods:Vec<AcpAuthMethod>,reply:mpsc::SyncSender<Option<String>>}
 fn finish_auth(queue:&mut VecDeque<AuthReview>,token:&ReviewToken,method:Option<String>)->bool{
     let Some(front)=queue.front()else{return false};
@@ -318,6 +345,7 @@ pub(super) struct AgentWindow{
     verification:Option<verification_view::Panel>,
     #[cfg(target_os="linux")]
     managed_root_form:Option<(String,Entity<InputState>)>,
+    catalog:catalog_ui::CatalogUi,
     registry:AgentRegistry,
     registry_error:Option<String>,
     conversations:BTreeMap<String,Conversation>,
@@ -334,6 +362,7 @@ pub(super) struct AgentWindow{
     sidebar_collapsed:bool,
     error:Option<String>,
     review:Option<(String,AgentLaunchReview,String,ReviewToken)>,
+    launch_review_job:Option<LaunchReviewJob>,
     auth_tx:mpsc::Sender<AuthReview>,
     auth_rx:mpsc::Receiver<AuthReview>,
     auth_pending:VecDeque<AuthReview>,
@@ -376,10 +405,11 @@ impl AgentWindow{
             #[cfg(target_os="linux")] managed_preview:None,
             #[cfg(target_os="linux")] managed_restore_preview:None,
             #[cfg(target_os="linux")] verification:None,
-            #[cfg(target_os="linux")] managed_root_form:None,registry,registry_error,
+            #[cfg(target_os="linux")] managed_root_form:None,catalog:catalog_ui::CatalogUi::default(),registry,registry_error,
             conversations:BTreeMap::from([("1".into(),conversation)]),active:"1".into(),
-            next_id:2,config_open:false,form,settings_page:SettingsPage::Connection,profile_search,_profile_search_subscription:profile_search_subscription,profile_probes:BTreeMap::new(),settings_notice:None,floating,sidebar_collapsed:floating,error:None,review:None,auth_tx,auth_rx,auth_pending:VecDeque::new(),closing:Arc::new(AtomicBool::new(false)),reviewed_history:None,test_review:false,test_return:None,closing_conversations:BTreeSet::new()};
+            next_id:2,config_open:false,form,settings_page:SettingsPage::Connection,profile_search,_profile_search_subscription:profile_search_subscription,profile_probes:BTreeMap::new(),settings_notice:None,floating,sidebar_collapsed:floating,error:None,review:None,launch_review_job:None,auth_tx,auth_rx,auth_pending:VecDeque::new(),closing:Arc::new(AtomicBool::new(false)),reviewed_history:None,test_review:false,test_return:None,closing_conversations:BTreeSet::new()};
         this.config_open=this.registry.profiles.is_empty();
+        this.catalog.opened();
         // Settings entry chooses a stable default/first record; no process starts.
         if let Some(p)=this.registry.profiles.iter().find(|p|Some(&p.id)==this.registry.default_id.as_ref()).or_else(||this.registry.profiles.first()).cloned(){
             this.form.populate(&p,window,cx);
@@ -405,6 +435,9 @@ impl AgentWindow{
         }
     }
     fn clear_review(&mut self){
+        // Keep a cancelled worker reserved until it exits. No new review can
+        // start another potentially expensive hash traversal in this window.
+        if let Some(job)=self.launch_review_job.as_mut(){job.invalidate();}
         self.review=None;self.grant_review=None;self.reviewed_history=None;self.test_review=false;
         #[cfg(target_os="linux")] {self.managed_preview=None;self.managed_restore_preview=None;self.verification=None;self.managed_root_form=None;}
     }
@@ -443,6 +476,7 @@ impl AgentWindow{
             anyhow::ensure!(self.registry.profiles.iter().any(|p|&p.id==id),i18n::text("agent.settings.missing"));
         }
         self.reset_profile_form(id.as_deref(),window,cx);
+        if !self.config_open{self.catalog.opened();}
         self.config_open=true;self.settings_notice=None;Ok(())
     }
     fn reset_profile_form(&mut self,id:Option<&str>,window:&mut Window,cx:&mut Context<Self>){
@@ -488,7 +522,7 @@ impl AgentWindow{
         if self.form.default_requested&&p.enabled{next.set_default(Some(&p.id))?;}
         else if next.default_id.as_deref()==Some(p.id.as_str()){next.set_default(None)?;}
         next.save(&path)?;
-        self.form.edit=Some((p.id.clone(),p.revision));
+        self.form.edit=Some((p.id.clone(),p.revision));self.form.draft_id=None;
         self.form.default_requested=next.default_id.as_deref()==Some(p.id.as_str());
         self.registry=next;self.registry_error=None;self.settings_notice=Some(i18n::text("agent.settings.saved").to_owned());Ok(())
     }
@@ -512,15 +546,56 @@ impl AgentWindow{
         self.managed_root_form=None;
         Ok(())
     }
+    fn launch_review_binding(&self,p:&AgentProfile)->Result<LaunchReviewBinding>{
+        let c=self.conversations.get(&self.active).context("conversation lost")?;
+        anyhow::ensure!(!c.busy&&!c.connected&&c.messages.is_empty()&&c.local_history.is_none(),i18n::text("agent.close-first"));
+        Ok(LaunchReviewBinding{local_id:c.id.clone(),profile:p.clone(),
+            mode:c.research_mode,scope:c.research_scope,context:self.research_context.clone(),
+            test:self.test_review,history:self.reviewed_history.as_ref().map(|(h,resume)|
+                (h.local_id.clone(),h.remote_id.clone(),h.binding.clone(),*resume))})
+    }
     fn review_profile_inner(&mut self,id:&str,managed_root:Option<PathBuf>)->Result<()>{
+        anyhow::ensure!(self.launch_review_job.is_none(),i18n::text("agent.review-busy"));
         self.review=None;self.grant_review=None;
         #[cfg(target_os="linux")] {self.managed_preview=None;self.managed_restore_preview=None;}
 
         self.reload()?;
+        let profile=self.registry.profiles.iter().find(|p|p.id==id).context("profile unavailable")?.clone();
+        let binding=self.launch_review_binding(&profile)?;
+        let (tx,rx)=mpsc::sync_channel(1);
+        std::thread::Builder::new().name("agent-launch-review".into()).spawn(move||{
+            // A review is preparation only, no process launch and no grant.
+            let result=profile.review();let _=tx.send(result);
+        })?;
+        self.launch_review_job=Some(LaunchReviewJob{token:Arc::new(()),binding,managed_root,valid:true,rx});
+        Ok(())
+    }
+    fn poll_launch_review(&mut self)->bool{
+        let Some(job)=self.launch_review_job.as_ref()else{return false};
+        let result=match job.rx.try_recv(){
+            Ok(result)=>result,
+            Err(mpsc::TryRecvError::Empty)=>return false,
+            Err(mpsc::TryRecvError::Disconnected)=>Err(anyhow::anyhow!(i18n::text("agent.review-worker-failed"))),
+        };
+        let job=self.launch_review_job.take().expect("job checked");
+        if job.invalidated(){return true;}
+        let active=job.binding.local_id==self.active;
+        let test=job.binding.test;
+        let result=result.and_then(|reviewed|self.finish_profile_review(job.binding,reviewed,job.managed_root));
+        if let Err(error)=result{
+            // Cleanup only the test conversation owned by this exact job.
+            if active&&test==self.test_review{self.deny_launch_review();}else{self.clear_review();}
+            self.error=Some(format!("{error:#}"));
+        }
+        true
+    }
+    fn finish_profile_review(&mut self,binding:LaunchReviewBinding,reviewed:AgentLaunchReview,managed_root:Option<PathBuf>)->Result<()>{
+        // Re-read saved profiles after the worker completed. The user may
+        // have edited/deleted the profile from another window in the meantime.
+        self.reload()?;
+        let p=self.registry.profiles.iter().find(|p|p.id==binding.profile.id).context(i18n::text("agent.settings.stale"))?;
+        anyhow::ensure!(self.launch_review_binding(p)?==binding&&reviewed.profile()==p,i18n::text("agent.review-expired"));
         let c=self.conversations.get(&self.active).context("conversation lost")?;
-        anyhow::ensure!(!c.busy&&!c.connected&&c.messages.is_empty()&&c.local_history.is_none(),i18n::text("agent.close-first"));
-        let p=self.registry.profiles.iter().find(|p|p.id==id).context("profile unavailable")?;
-        let reviewed=p.review()?;
         #[cfg(target_os="linux")]
         let (managed,managed_restore)=if let Some(root)=managed_root {
             if let Some((history,_))=&self.reviewed_history{
@@ -549,7 +624,8 @@ impl AgentWindow{
             "saved_remote_id":self.reviewed_history.as_ref().map(|(h,_)|&h.remote_id),"managed_history_proof":self.reviewed_history.as_ref().and_then(|(h,_)|h.binding.managed.as_ref()),"name":p.name,"revision":p.revision,
             "program":reviewed.program(),"sha256":reviewed.sha256(),"args":p.args,
             "cwd":reviewed.cwd(),"cwd_fingerprint":reviewed.cwd_fingerprint(),"environment_refs":p.environment_refs,
-            "timeout_seconds":p.timeout_seconds});
+            "timeout_seconds":p.timeout_seconds,"persistent_auth_home":p.persistent_auth_home,
+            "network_route":reviewed.network_summary(),"auxiliary_hashes":reviewed.auxiliary_hashes(),"managed_pin":p.managed_pin});
         let profile_prompt=(!self.test_review&&self.reviewed_history.is_none()).then(||p.prompt()).flatten();
         let reviewed_prompt=grant.as_ref().map(|g|compose_research_prompt(mode,&g.tool_definitions(),profile_prompt.as_deref())).transpose()?;
         if grant.is_none(){ if let Some(prompt)=&profile_prompt {data["profile_prompt"]=serde_json::json!(prompt);} }
@@ -659,16 +735,35 @@ impl AgentWindow{
         c.profile_id=Some(profile_id);c.profile_revision=Some(revision);c.profile_name=Some(profile_name);c.test_only=self.test_review;self.test_review=false;c.busy=true;
         c.status=i18n::text("agent.opening").into();Ok(())
     }
+    pub(super) fn pick_agent_path(&mut self,request:crate::file_picker::Request,window:&mut Window,cx:&mut Context<Self>,
+        finish:impl FnOnce(&mut Self,PathBuf,&mut Window,&mut Context<Self>)->Result<()>+'static)->Result<()> {
+        let active=self.active.clone();
+        let form=self.form.program.entity_id();
+        let profile=self.form.edit.clone();
+        let config=self.config_open;
+        crate::file_picker::request(request,window,cx,move|this,result,window,cx|{
+            let outcome=(||->Result<()>{
+                let Some(mut paths)=result? else{return Ok(());};
+                anyhow::ensure!(this.active==active&&this.form.program.entity_id()==form&&this.form.edit==profile&&this.config_open==config&&!this.closing.load(Ordering::Acquire),"File picker selection expired; retry");
+                anyhow::ensure!(paths.len()==1,"Expected one path");
+                finish(this,paths.remove(0),window,cx)
+            })();
+            this.report(outcome,cx);
+        })
+    }
     fn load_history(&mut self,resume:bool,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
-        let Some(path)=FileDialog::new().add_filter("ACP",&["json"]).pick_file()else{return Ok(());};
-        let history=SavedConversation::read(&path)?;
-        #[cfg(target_os="linux")]
-        let managed_root=if history.binding.managed.is_some(){
-            let Some(root)=FileDialog::new().set_title(i18n::text("agent.managed-restore-root")).pick_folder()else{return Ok(())};
-            Some(root)
-        }else{None};
-        #[cfg(not(target_os="linux"))]
-        let managed_root=None;
+        self.pick_agent_path(crate::file_picker::Request::file().filter("ACP",&["json"]),window,cx,move|this,path,window,cx|{
+            let history=SavedConversation::read(&path)?;
+            #[cfg(target_os="linux")]
+            if history.binding.managed.is_some(){
+                return this.pick_agent_path(crate::file_picker::Request::folder().title(i18n::text("agent.managed-restore-root")),window,cx,move|this,root,window,cx|{
+                    this.finish_load_history(history,resume,Some(root),window,cx)
+                });
+            }
+            this.finish_load_history(history,resume,None,window,cx)
+        })
+    }
+    fn finish_load_history(&mut self,history:SavedConversation,resume:bool,managed_root:Option<PathBuf>,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
         self.new_conversation(window,cx)?;
         let profile=history.binding.profile_id.clone();
         self.reviewed_history=Some((history,resume));self.test_review=false;
@@ -676,25 +771,27 @@ impl AgentWindow{
         Ok(())
     }
     fn view_history(&mut self,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
-        let Some(path)=FileDialog::new().add_filter("ACP",&["json"]).pick_file()else{return Ok(());};
-        let history=SavedConversation::read(&path)?;
-        self.new_conversation(window,cx)?;
-        self.review=None;self.grant_review=None;self.reviewed_history=None;self.test_review=false;
-        let c=self.conversations.get_mut(&self.active).context("conversation missing")?;
-        c.messages=bounded_history_display(&history);
-        c.profile_name=Some(i18n::text("agent.history-local").into());
-        c.local_history=Some(history);
-        // No registry read, launch review, process creation or remote attach.
-        Ok(())
+        self.pick_agent_path(crate::file_picker::Request::file().filter("ACP",&["json"]),window,cx,|this,path,window,cx|{
+            let history=SavedConversation::read(&path)?;
+            this.new_conversation(window,cx)?;
+            this.review=None;this.grant_review=None;this.reviewed_history=None;this.test_review=false;
+            let c=this.conversations.get_mut(&this.active).context("conversation missing")?;
+            c.messages=bounded_history_display(&history);
+            c.profile_name=Some(i18n::text("agent.history-local").into());
+            c.local_history=Some(history);
+            // No registry read, launch review, process creation or remote attach.
+            Ok(())
+        })
     }
-    fn save_history(&self)->Result<()>{
+    fn save_history(&mut self,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
         let c=&self.conversations[&self.active];
         anyhow::ensure!(!c.busy,"wait for current turn");
         let history=match &c.local_history{Some(local)=>local.clone(),None=>self.manager.history(&c.id)?};
         if MessageDialog::new().set_title(i18n::text("agent.history-save")).set_description(i18n::text("agent.history-sensitive"))
             .set_level(MessageLevel::Warning).set_buttons(MessageButtons::YesNo).show()!=MessageDialogResult::Yes{return Ok(());}
-        if let Some(path)=FileDialog::new().set_file_name("conversation.acp.json").save_file(){history.save_new(&path,true)?;}
-        Ok(())
+        self.pick_agent_path(crate::file_picker::Request::save().name("conversation.acp.json"),window,cx,move|_,path,_,_|{
+            history.save_new(&path,true)
+        })
     }
     fn test_connection(&mut self,id:&str,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
         let previous=self.active.clone();
@@ -770,7 +867,8 @@ impl AgentWindow{
         Ok(())
     }
     fn poll(&mut self)->bool{
-        let mut changed=false;
+        let mut changed=self.catalog.poll();
+        changed|=self.poll_launch_review();
         #[cfg(target_os="linux")] {changed|=self.poll_verification();}
         while let Ok(review)=self.auth_rx.try_recv(){
             if self.manager.status(&review.local_id).is_some_and(|s|s.phase==SessionPhase::Opening){self.auth_pending.push_back(review);}else{let _=review.reply.try_send(None);}changed=true;
@@ -1059,8 +1157,8 @@ impl AgentWindow{
                 })))
              .child(div().flex_1())
              .children(self.verification_button(c,cx))
-             .children(((c.local_history.is_some()||self.manager.status(&c.id).is_some_and(|s|s.remote_id.is_some()))&&!c.busy).then(||ds::chat_action("agent-history-save","export",i18n::action("agent.history-save"),true).on_click(cx.listener(|this,_,_,cx|{
-                 let r=this.save_history();this.report(r,cx);
+             .children(((c.local_history.is_some()||self.manager.status(&c.id).is_some_and(|s|s.remote_id.is_some()))&&!c.busy).then(||ds::chat_action("agent-history-save","export",i18n::action("agent.history-save"),true).on_click(cx.listener(|this,_,window,cx|{
+                 let r=this.save_history(window,cx);this.report(r,cx);
              }))))
              .children((c.connected||c.busy).then(||ds::chat_action("agent-disconnect","disconnect",i18n::action("agent.disconnect"),true).on_click(cx.listener(|this,_,_,cx|{
                  let r=this.disconnect();this.report(r,cx);
@@ -1135,12 +1233,30 @@ impl AgentWindow{
 impl AgentWindow{
     fn shutdown(&mut self){
         if self.closing.swap(true,Ordering::AcqRel){return;}
+        if let Some(job)=self.launch_review_job.as_mut(){job.invalidate();}
+        self.catalog.shutdown();
         while let Ok(r)=self.auth_rx.try_recv(){let _=r.reply.try_send(None);}
         for r in self.auth_pending.drain(..){let _=r.reply.try_send(None);}
         for c in self.conversations.values_mut(){c.revoke_research();let _=self.manager.close(&c.id);}
     }
 }
 impl Drop for AgentWindow{fn drop(&mut self){self.shutdown();}}
+impl AgentWindow{
+    fn active_launch_review(&self)->bool{self.launch_review_job.as_ref().is_some_and(|job|job.valid)}
+    fn render_pending_launch_review(&self,cx:&mut Context<Self>)->Div{
+        let Some(job)=self.launch_review_job.as_ref().filter(|job|job.valid)else{return div()};
+        let token=job.token.clone();
+        div().size_full().min_w_0().min_h_0().flex().flex_col().items_center().justify_center().gap_3().p_4()
+            .child(ds::icon("shield",ds::ACCENT,28.))
+            .child(div().text_lg().font_weight(gpui::FontWeight::SEMIBOLD).child(i18n::text("agent.review-preparing")))
+            .child(muted(i18n::text("agent.review-preparing-hint")))
+            .child(ds::action("agent-launch-review-cancel","close",i18n::action("agent.cancel"),true).on_click(cx.listener(move|this,_,_,cx|{
+                if this.launch_review_job.as_ref().is_some_and(|job|job.valid&&same_review(&job.token,&token)){
+                    this.deny_launch_review();cx.notify();
+                }
+            })))
+    }
+}
 impl Render for AgentWindow{
     fn render(&mut self,window:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
         let mut ordered=self.conversations.values().collect::<Vec<_>>();
@@ -1189,12 +1305,24 @@ impl Render for AgentWindow{
              }))
             .child(div().flex_1()));
         let body=if !self.auth_pending.is_empty(){self.render_auth(cx)}else if let Some((_,_,text,token))=&self.review{self.render_review(text,token,cx)}
+                 else if self.active_launch_review(){self.render_pending_launch_review(cx)}
+                 else if self.config_open&&self.catalog.has_dialog(){self.render_catalog_dialog(cx)}
                  else if self.config_open{self.render_config(f32::from(window.viewport_size().width)<760.,cx)}else if self.conversations.get(&self.active).is_some_and(|c|c.xml_pending.is_some()||c.xml_result.is_some()||c.xml_worker.is_some()){self.render_xml(cx)}else{
                      #[cfg(target_os="linux")] {if self.managed_root_form.is_some(){self.render_managed_root(cx)}else if self.verification.is_some(){self.render_verification(cx)}else{self.render_chat(cx)}}
                      #[cfg(not(target_os="linux"))] {self.render_chat(cx)}
                  };
         div().size_full().min_h_0().bg(rgb(0xFFFFFF)).flex().flex_col()
-         .child(div().flex_1().min_h_0().flex().children((!self.sidebar_collapsed&&!self.config_open).then_some(side)).child(body))
+         .children(crate::file_picker::active(window).then(||div().px_2().py_1().flex().items_center().justify_between()
+            .child(muted(crate::file_picker::cancel_label()))
+            .children(crate::file_picker::manual_available(window).then(||button("agent-manual-native-picker",crate::file_picker::manual_action()).on_click(cx.listener(|_,_,window,cx|{
+                crate::file_picker::use_manual(window);cx.notify();
+            }))))
+            .child(button("agent-cancel-native-picker",i18n::action("package-path-cancel")).on_click(cx.listener(|this,_,window,cx|{
+                crate::file_picker::cancel(window);
+                this.report(Ok(()),cx);
+            })))))
+
+         .child(div().flex_1().min_h_0().flex().children((!self.sidebar_collapsed&&!self.config_open&&!self.active_launch_review()).then_some(side)).child(body))
          .children(self.error.as_ref().map(|e|div().max_h(px(100.)).id("agent-error").overflow_y_scroll().p_2().text_sm().text_color(rgb(0xB42318)).child(e.clone())))
     }
 }
@@ -1204,6 +1332,8 @@ mod verification_view;
 
 #[path="agent_settings_view.rs"]
 mod settings_view;
+#[path="agent_catalog_ui.rs"]
+mod catalog_ui;
 #[path="agent_review_view.rs"]
 mod agent_review_view;
 #[path="agent_owned_window.rs"]
@@ -1260,6 +1390,28 @@ fn open_window(floating:bool,source:String,library_root:PathBuf,config_open:bool
 #[cfg(test)]
 mod interaction_tests {
     use super::*;
+    #[test]
+    fn launch_review_binding_tracks_exact_profile_session_and_source_context(){
+        let dir=tempfile::tempdir().unwrap();
+        let p=AgentProfile::new("test".to_owned(),dir.path().join("agent.exe")).unwrap();
+        let baseline=LaunchReviewBinding{local_id:"1".into(),profile:p.clone(),
+            mode:ResearchMode::NativeRead,scope:ResearchScopeChoice::Selected,
+            context:ResearchContext{selected_ids:std::collections::BTreeSet::from(["a".into()]),collection_keys:Default::default()},
+            test:false,history:None};
+        let mut changed=baseline.clone();changed.local_id="2".into();assert_ne!(baseline,changed);
+        let mut changed=baseline.clone();changed.profile.revision+=1;assert_ne!(baseline,changed);
+        let mut changed=baseline.clone();changed.scope=ResearchScopeChoice::Library;assert_ne!(baseline,changed);
+        let mut changed=baseline.clone();changed.context.selected_ids.insert("b".into());assert_ne!(baseline,changed);
+        let mut changed=baseline.clone();changed.mode=ResearchMode::NativeWrite;assert_ne!(baseline,changed);
+        let (tx,rx)=mpsc::sync_channel(1);
+        let mut job=LaunchReviewJob{token:Arc::new(()),binding:baseline,managed_root:None,valid:true,rx};
+        job.invalidate();
+        assert!(job.invalidated());
+        // An invalidated worker result can still settle, but cannot regain
+        // authority or install its review into a later conversation.
+        tx.send(Err(anyhow::anyhow!("late worker"))).unwrap();
+        assert!(job.rx.try_recv().is_ok());assert!(job.invalidated());
+    }
     #[test]
     fn research_modes_default_closed_and_use_exact_write_scopes(){
         assert_eq!(ResearchMode::default(),ResearchMode::None);

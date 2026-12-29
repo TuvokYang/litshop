@@ -107,6 +107,7 @@ impl AgentWindow{
             SettingsPage::Tools=>self.render_tool_policy(is_compact,cx),
             SettingsPage::Prompt=>self.render_prompt_policy(is_compact,cx),
             SettingsPage::Advanced=>self.render_advanced(is_compact,cx),
+            SettingsPage::Network=>self.render_agent_network(cx),
             SettingsPage::Logs=>self.render_probe_log(is_compact),
         };
         div().size_full().min_w_0().min_h_0().flex().bg(rgb(ds::SURFACE)).child(profile_list)
@@ -163,6 +164,7 @@ impl AgentWindow{
                 if this.form.env_refs.len()<32{this.form.env_refs.push(input_hint(window,cx,1,"",i18n::text("agent.settings.env-example")));this.form.observe(cx);}cx.notify();
             }))));
         div().flex().flex_col().gap_3().min_w_0()
+            .child(self.render_agent_catalog(cx))
             .child(section("agent.settings.basic","agent",div().flex().flex_col()
                 .child(input_row("agent.profile-name",&self.form.name,compact))
                 .child(row("agent.settings.enabled",onoff("agent-profile-enabled",self.form.enabled).on_click(cx.listener(|this,_,_,cx|{
@@ -173,15 +175,32 @@ impl AgentWindow{
                 })),compact))
                 .child(row("agent.settings.protocol",div().flex().child(status_chip("agent.settings.stdio")),compact))))
             .child(section("agent.settings.launch","plug",div().flex().flex_col()
+                .children(self.form.managed_pin.as_ref().map(|pin|div().flex().flex_col().gap_1().px_3().py_2()
+                    .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(format!("{} · {}",i18n::text("agent.catalog.managed"),approval_visible(&pin.version))))
+                    .child(muted(i18n::text("agent.catalog.managed-hint")))))
                 .child(row("agent.program",div().flex().items_center().gap_1().min_w_0()
                     .child(div().flex_1().min_w_0().child(Input::new(&self.form.program)))
                     .child(ds::action("agent-pick-program","folder",i18n::action("agent.browse"),false).on_click(cx.listener(|this,_,window,cx|{
-                        if let Some(path)=FileDialog::new().pick_file(){this.form.program.update(cx,|s,cx|s.set_value(path.to_string_lossy().into_owned(),window,cx));cx.notify();}
+                        let field=this.form.program.entity_id();
+                        let original=this.form.program.read(cx).value().to_string();
+                        let result=this.pick_agent_path(crate::file_picker::Request::file(),window,cx,move|this,path,window,cx|{
+                            anyhow::ensure!(this.form.program.entity_id()==field&&this.form.program.read(cx).value().to_string()==original,"File picker selection expired; retry");
+                            let value=path.to_str().context("Selected path is not valid UTF-8")?.to_owned();
+                            this.form.program.update(cx,|s,cx|s.set_value(value,window,cx));Ok(())
+                        });
+                        if let Err(error)=result{this.report(Err(error),cx);}
                     }))),compact))
                 .child(row("agent.cwd",div().flex().items_center().gap_1().min_w_0()
                     .child(div().flex_1().min_w_0().child(Input::new(&self.form.cwd)))
                     .child(ds::action("agent-pick-cwd","folder",i18n::action("agent.browse-folder"),false).on_click(cx.listener(|this,_,window,cx|{
-                        if let Some(path)=FileDialog::new().pick_folder(){this.form.cwd.update(cx,|s,cx|s.set_value(path.to_string_lossy().into_owned(),window,cx));cx.notify();}
+                        let field=this.form.cwd.entity_id();
+                        let original=this.form.cwd.read(cx).value().to_string();
+                        let result=this.pick_agent_path(crate::file_picker::Request::folder(),window,cx,move|this,path,window,cx|{
+                            anyhow::ensure!(this.form.cwd.entity_id()==field&&this.form.cwd.read(cx).value().to_string()==original,"File picker selection expired; retry");
+                            let value=path.to_str().context("Selected path is not valid UTF-8")?.to_owned();
+                            this.form.cwd.update(cx,|s,cx|s.set_value(value,window,cx));Ok(())
+                        });
+                        if let Err(error)=result{this.report(Err(error),cx);}
                     })))
                     .child(ds::action("agent-clear-cwd","close",i18n::action("agent.clear"),false).on_click(cx.listener(|this,_,window,cx|{
                         this.form.cwd.update(cx,|s,cx|s.set_value("",window,cx));cx.notify();
@@ -336,6 +355,10 @@ impl AgentWindow{
                 .child(row("agent.settings.workspace",status_chip(if self.form.cwd.read(_cx).value().is_empty(){"agent.settings.temp"}else{"agent.settings.fixed"}),compact))))
             .child(section("agent.settings.security","shield",div().flex().flex_col()
                 .child(row("agent.settings.launch-consent",status_chip("agent.settings.confirm"),compact))
+                .child(row("agent.catalog.auth-home",onoff("agent-settings-auth-home",self.form.persistent_auth_home).on_click(_cx.listener(|this,_,_,cx|{
+                    this.form.persistent_auth_home=!this.form.persistent_auth_home;cx.notify();
+                })),compact))
+                .child(div().px_3().py_2().child(muted(i18n::text("agent.catalog.auth-home-hint"))))
                 .child(row("agent.settings.secret-storage",status_chip("agent.settings.env-reference"),compact))
                 .child(row("agent.settings.reconnect",status_chip("agent.settings.explicit"),compact))))
     }

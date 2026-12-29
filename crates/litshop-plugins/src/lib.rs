@@ -3,6 +3,9 @@
 pub mod acp;
 pub mod acp_sessions;
 pub mod agent_profiles;
+mod agent_home;
+pub mod agent_catalog;
+pub mod agent_installer;
 #[cfg(target_os = "linux")]
 pub mod managed_workspace;
 // A Windows prerequisite, intentionally separate from the enabled Linux API.

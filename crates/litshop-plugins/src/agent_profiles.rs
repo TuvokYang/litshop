@@ -94,11 +94,17 @@ pub struct AgentProfile {
     pub program: PathBuf,
     /// Public/nonsecret command arguments only. Use environment references for credentials.
     pub args: Vec<String>,
+    /// Exact managed version/receipt pinned from the built-in installer.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub managed_pin:Option<crate::agent_catalog::ManagedAgentPin>,
     /// None preserves the default isolated temporary ACP session directory.
     pub cwd: Option<PathBuf>,
     /// Names only; actual values are resolved transiently after launch confirmation.
     pub environment_refs: Vec<String>,
     pub timeout_seconds: u64,
+    /// Opt-in isolated vendor auth state; no access to the real user HOME.
+    #[serde(default)]
+    pub persistent_auth_home: bool,
     #[serde(default="default_true")]
     pub enabled:bool,
     #[serde(default)]
@@ -132,7 +138,7 @@ fn check_env_name(name: &str) -> Result<()> {
     ensure!(name.len()<=128 && chars.next().is_some_and(|c|c.is_ascii_alphabetic()||c==b'_')&&chars.all(|c|c.is_ascii_alphanumeric()||c==b'_'), "Invalid environment variable reference");
     let upper=name.to_ascii_uppercase();
     ensure!(
-        !matches!(upper.as_str(),"PATH"|"SYSTEMROOT"|"WINDIR"|"COMSPEC"|"HOME"|"USERPROFILE"|"TMP"|"TEMP"|"TMPDIR"|"XDG_CONFIG_HOME"|"XDG_CACHE_HOME"|"XDG_DATA_HOME"|"BASH_ENV"|"ENV"|"PYTHONPATH"|"NODE_OPTIONS"|"PYTHONHOME")
+        !matches!(upper.as_str(),"PATH"|"SYSTEMROOT"|"WINDIR"|"COMSPEC"|"HOME"|"USERPROFILE"|"APPDATA"|"LOCALAPPDATA"|"TMP"|"TEMP"|"TMPDIR"|"XDG_CONFIG_HOME"|"XDG_CACHE_HOME"|"XDG_DATA_HOME"|"BASH_ENV"|"ENV"|"PYTHONPATH"|"NODE_OPTIONS"|"PYTHONHOME")
             && !upper.starts_with("LD_") && !upper.starts_with("DYLD_"),
         "Environment reference would replace an isolated process setting or loader configuration"
     );
@@ -150,13 +156,14 @@ fn looks_like_secret(arg: &str) -> bool {
 }
 impl AgentProfile {
     pub fn new(name: String, program: PathBuf) -> Result<Self> {
-        let p=Self{id:uuid::Uuid::new_v4().to_string(),revision:1,name,program,args:vec![],cwd:None,environment_refs:vec![],timeout_seconds:180,enabled:true,research_access:ResearchAccess::Off,research_transport:ResearchTransport::default(),allow_library_scope:false,research_tools:Some(BTreeSet::new()),research_template:ResearchTemplate::None,custom_prompt:String::new(),config_choices:vec![]};
+        let p=Self{id:uuid::Uuid::new_v4().to_string(),revision:1,name,program,args:vec![],managed_pin:None,cwd:None,environment_refs:vec![],timeout_seconds:180,persistent_auth_home:false,enabled:true,research_access:ResearchAccess::Off,research_transport:ResearchTransport::default(),allow_library_scope:false,research_tools:Some(BTreeSet::new()),research_template:ResearchTemplate::None,custom_prompt:String::new(),config_choices:vec![]};
         p.validate()?; Ok(p)
     }
     pub fn validate(&self) -> Result<()> {
         ensure!(!self.id.is_empty()&&self.id.len()<=64&&self.id.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_'),"Invalid agent profile ID");
         ensure!(self.revision>0 && !self.name.trim().is_empty() && safe_text(&self.name,256),"Invalid agent name or revision");
         check_path(&self.program)?;
+        if let Some(pin)=&self.managed_pin{pin.validate()?;}
         if let Some(cwd)=self.cwd.as_ref(){check_path(cwd)?;}
         ensure!((1..=3600).contains(&self.timeout_seconds),"Agent timeout must be 1–3600 seconds");
         ensure!(self.args.len()<=MAX_ARGS&&self.args.iter().map(String::len).sum::<usize>()<=32768,"Too many or oversized agent arguments");
@@ -209,7 +216,13 @@ impl AgentProfile {
         let program=canonical_program(&self.program)?;
         let sha256=hash_executable(&program)?;
         let (cwd,cwd_fingerprint)=review_cwd(self.cwd.as_deref())?;
-        Ok(AgentLaunchReview{profile:self.clone(),program,sha256,cwd,cwd_fingerprint})
+        // Existing saved profiles remain loadable so users can migrate any
+        // old proxy environment references to the dedicated network settings.
+        ensure!(!self.environment_refs.iter().any(|name|litshop_network::is_proxy_env_name(name)),
+            "Proxy environment references conflict with module routing; remove them and configure Network settings");
+        let network=litshop_network::resolve_device_route(&litshop_network::ProxyTarget::Agent(self.id.clone()))?;
+        let auxiliary_hashes=review_auxiliary_inputs(self,&program)?;
+        Ok(AgentLaunchReview{profile:self.clone(),program,sha256,cwd,cwd_fingerprint,network,auxiliary_hashes})
     }
 }
 /// Exact immutable review snapshot, never serialized, granting nothing by itself.
@@ -220,16 +233,48 @@ pub struct AgentLaunchReview {
     sha256: String,
     cwd: Option<PathBuf>,
     cwd_fingerprint: Option<String>,
+    network: litshop_network::ResolvedRoute,
+    auxiliary_hashes: Vec<(PathBuf,String)>,
 }
 impl AgentLaunchReview {
     pub fn profile(&self)->&AgentProfile{&self.profile}
     pub fn program(&self)->&Path{&self.program}
     pub fn sha256(&self)->&str{&self.sha256}
+    /// Direct Node entrypoint and/or explicitly configured CODEX_PATH are also
+    /// bound to this launch review. This does not attest transitive dependencies.
+    pub fn auxiliary_hashes(&self)->&[(PathBuf,String)]{&self.auxiliary_hashes}
+    /// Device-local history identity of every reviewed auxiliary input, without
+    /// exporting its raw path. Empty for legacy native-executable-only profiles.
+    pub fn auxiliary_fingerprint(&self)->Option<String>{
+        if self.auxiliary_hashes.is_empty(){return None}
+        let mut digest=Sha256::new();digest.update(b"litshop-acp-auxiliary-v1\0");
+        for (path,hash) in &self.auxiliary_hashes{
+            let path=path.to_str().expect("reviewed path is UTF-8");
+            digest.update((path.len() as u64).to_le_bytes());digest.update(path.as_bytes());
+            digest.update((hash.len() as u64).to_le_bytes());digest.update(hash.as_bytes());
+        }
+        Some(format!("{:x}",digest.finalize()))
+    }
+    pub(crate) fn reviewed_environment_value(&self,name:&str)->Result<std::ffi::OsString>{
+        let value=std::env::var_os(name)
+            .with_context(|| format!("Required agent environment variable is missing: {name}"))?;
+        if name.eq_ignore_ascii_case("CODEX_PATH"){
+            let exact=canonical_program(&PathBuf::from(&value))?;
+            let digest=hash_executable(&exact)?;
+            ensure!(self.auxiliary_hashes.last().is_some_and(|(path,hash)|path==&exact&&hash==&digest),
+                "Reviewed CODEX_PATH changed; review again");
+            return Ok(exact.into_os_string());
+        }
+        Ok(value)
+    }
     pub fn cwd(&self)->Option<&Path>{self.cwd.as_deref()}
     /// Device-local identity of the exact reviewed canonical fixed directory.
     /// Absent for the default disposable workspace. This is not authorization
     /// to open a path supplied by an imported conversation.
     pub fn cwd_fingerprint(&self)->Option<&str>{self.cwd_fingerprint.as_deref()}
+    pub fn network_route(&self)->&litshop_network::ResolvedRoute{&self.network}
+    /// Sanitized exact routing information for the launch confirmation.
+    pub fn network_summary(&self)->String{self.network.summary()}
     pub(crate) fn reverify_cwd(&self)->Result<()> {
         let (cwd,fingerprint)=review_cwd(self.profile.cwd.as_deref())?;
         ensure!(cwd==self.cwd&&fingerprint==self.cwd_fingerprint,"Reviewed agent directory identity changed; review again");
@@ -239,9 +284,37 @@ impl AgentLaunchReview {
         self.profile.validate()?;
         ensure!(canonical_program(&self.profile.program)?==self.program,"Reviewed agent executable path changed; review again");
         ensure!(hash_executable(&self.program)?==self.sha256,"Reviewed agent executable content changed; review again");
+        ensure!(review_auxiliary_inputs(&self.profile,&self.program)?==self.auxiliary_hashes,"Reviewed agent script or CODEX_PATH changed; review again");
         self.reverify_cwd()?;
+        let current=litshop_network::resolve_device_route(&litshop_network::ProxyTarget::Agent(self.profile.id.clone()))?;
+        ensure!(current==self.network,"Reviewed agent network route changed; review again");
         Ok(())
     }
+}
+fn review_auxiliary_inputs(profile:&AgentProfile,program:&Path)->Result<Vec<(PathBuf,String)>>{
+    let mut result=Vec::new();
+    // The catalog invokes Node directly with an absolute JavaScript entrypoint,
+    // never a .cmd, shell, npm executable, or unreviewed relative script.
+    let stem=program.file_stem().and_then(|s|s.to_str()).unwrap_or("");
+    if stem.eq_ignore_ascii_case("node")||stem.eq_ignore_ascii_case("nodejs"){
+        if let Some(first)=profile.args.first(){
+            let entry=Path::new(first);
+            if entry.is_absolute(){
+                check_path(entry)?;
+                let canonical=entry.canonicalize().context("Agent Node entrypoint not found")?;
+                check_path(&canonical)?;
+                ensure!(canonical.is_file(),"Agent Node entrypoint must be a regular file");
+                result.push((canonical.clone(),hash_executable(&canonical)?));
+            }
+        }
+    }
+    if let Some(receipt)=crate::agent_catalog::verified_managed_receipt(profile,program)?{result.push(receipt);}
+    if let Some(name)=profile.environment_refs.iter().find(|n|n.eq_ignore_ascii_case("CODEX_PATH")){
+        let configured=std::env::var_os(name).context("Configured CODEX_PATH is missing")?;
+        let path=canonical_program(&PathBuf::from(configured))?;
+        result.push((path.clone(),hash_executable(&path)?));
+    }
+    Ok(result)
 }
 fn canonical_program(path:&Path)->Result<PathBuf>{
     check_path(path)?;
@@ -331,7 +404,9 @@ pub(crate) fn review_cwd(path:Option<&Path>)->Result<(Option<PathBuf>,Option<Str
     Ok((Some(canonical),Some(format!("{:x}",digest.finalize()))))
 }
 fn hash_executable(path:&Path)->Result<String>{
-    let mut file=File::open(path).context("Cannot read agent executable")?;
+    let mut options=OpenOptions::new();options.read(true);
+    #[cfg(unix)] {use std::os::unix::fs::OpenOptionsExt;options.custom_flags(libc::O_NONBLOCK|libc::O_NOFOLLOW);}
+    let mut file=options.open(path).context("Cannot read agent executable")?;
     let before=file.metadata()?;
     ensure!(before.is_file()&&before.len()>0&&before.len()<=MAX_EXECUTABLE,"Agent executable size out of bounds");
     let mut hasher=Sha256::new();let mut count=0u64;let mut buf=[0u8;65536];
