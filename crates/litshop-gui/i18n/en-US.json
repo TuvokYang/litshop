@@ -63,6 +63,62 @@
     "compact": "History",
     "full": "Read the reviewed reference history"
   },
+  "workspace.review.scope": {
+    "compact": "Workspace",
+    "full": "Workspace"
+  },
+  "workspace.review.required": {
+    "compact": "Review",
+    "full": "Workspace requires explicit separate approval."
+  },
+  "workspace.review.no-tools": {
+    "compact": "Tools",
+    "full": "No workspace tools are allowed by this mode and Agent profile."
+  },
+  "workspace.review.action": {
+    "compact": "Mutation",
+    "full": "Workspace mutation"
+  },
+  "workspace.review.warning": {
+    "compact": "Review",
+    "full": "Review the exact path, digests and complete content. Approval covers this change only."
+  },
+  "workspace.review.expired": {
+    "compact": "Expired",
+    "full": "Expired or revoked; this change will not execute."
+  },
+  "workspace.review.open": {
+    "compact": "Review",
+    "full": "Open workspace mutation review"
+  },
+  "agent.tool.workspace-list": {
+    "compact": "List",
+    "full": "List directory"
+  },
+  "agent.tool.workspace-read": {
+    "compact": "Read",
+    "full": "Read file"
+  },
+  "agent.tool.workspace-mkdir": {
+    "compact": "Folder",
+    "full": "Create folder"
+  },
+  "agent.tool.workspace-write": {
+    "compact": "Write",
+    "full": "Write file"
+  },
+  "agent.tool.workspace-delete": {
+    "compact": "Delete",
+    "full": "Delete file"
+  },
+  "agent.tool.workspace-history": {
+    "compact": "History",
+    "full": "List transactions"
+  },
+  "agent.tool.workspace-restore": {
+    "compact": "Restore",
+    "full": "Restore file"
+  },
   "research.scope.library": {
     "compact": "Library",
     "full": "All current literature"
@@ -8386,5 +8442,93 @@
   "study.task.timeout": {
     "compact": "Timeout",
     "full": "Agent timeout in seconds"
+  },
+  "study.task.grant-tools": {
+    "compact": "Tools",
+    "full": "Choose native tools for only this attempt"
+  },
+  "study.task.grant-choose": {
+    "compact": "Tools",
+    "full": "Choose tools for this attempt"
+  },
+  "study.task.grant-empty": {
+    "compact": "Empty",
+    "full": "Select at least one tool or use the plain Run action."
+  },
+  "study.task.grant-unavailable": {
+    "compact": "Denied",
+    "full": "This profile has no allowed native project, literature read, or workspace tools."
+  },
+  "study.task.grant-project": {
+    "compact": "Project",
+    "full": "Reviewed retained project data"
+  },
+  "study.task.grant-literature": {
+    "compact": "Literature",
+    "full": "Read-only selected attached literature"
+  },
+  "study.task.grant-workspace": {
+    "compact": "Workspace",
+    "full": "Reviewed project workspace"
+  },
+  "study.task.grant-read": {
+    "compact": "Read",
+    "full": "Read authority"
+  },
+  "study.task.grant-write": {
+    "compact": "Write",
+    "full": "Mutation requires separate owner review"
+  },
+  "study.task.grant-hint": {
+    "compact": "Review",
+    "full": "Nothing is granted until the next exact launch approval. The selection is never reused."
+  },
+  "study.task.grant-refs": {
+    "compact": "References",
+    "full": "Select allowed attached literature IDs"
+  },
+  "study.task.refs-required": {
+    "compact": "Scope",
+    "full": "Select attached literature for a literature-read tool."
+  },
+  "study.task.grant-all": {
+    "compact": "All",
+    "full": "Select all attached references within the checked limit"
+  },
+  "study.task.grant-clear": {
+    "compact": "Clear",
+    "full": "Clear selected literature"
+  },
+  "study.task.grant-ref-select": {
+    "compact": "Select",
+    "full": "Toggle this attached literature ID"
+  },
+  "study.task.grant-mutation-hint": {
+    "compact": "Review",
+    "full": "Project and literature tools are read-only here. Every workspace mutation requires its own approval."
+  },
+  "study.task.grant-review": {
+    "compact": "Review",
+    "full": "Prepare exact attempt review"
+  },
+  "study.task.grant-summary": {
+    "compact": "Project",
+    "full": "Exact owner project root, identifier and generation (local display only)"
+  },
+  "study.task.project-disclosure": {
+    "compact": "Data",
+    "full": "Exact owner-reviewed retained project disclosure (local display only)"
+  },
+  "study.task.system-instructions": {
+    "compact": "Instructions",
+    "full": "Exact native tool system instructions"
+  },
+  "study.task.tool-definitions": {
+    "compact": "Tools",
+    "full": "Exact native tool definitions"
+  },
+  "study.task.granted-scope-value": {
+    "compact": "Scope",
+    "full": "Only these exact reviewed native tools are granted for one attempt. Project and literature are read-only; workspace mutations require separate approval. Direct ACP filesystem, terminal and MCP are disabled. Temporary working directory is not an OS sandbox."
   }
 }

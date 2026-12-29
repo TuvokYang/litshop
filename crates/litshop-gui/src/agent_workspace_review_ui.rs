@@ -1,0 +1,340 @@
+//! Bounded owner-only workspace mutation prompts. The callback carries inert
+//! exact data and returns only the user's decision. The provider retains the
+//! actual reviewed operation, verifies identity/digests again, and applies it.
+//! No Agent can select an absolute root or open a native file dialog.
+use super::*;
+use crate::owned_dialog::{self, DialogOwner, DialogSpec};
+use litshop_research::study_workspace_tools::WorkspaceMutationReview;
+use serde_json::{json, Value};
+use sha2::{Digest,Sha256};
+
+const REVIEW_TTL:Duration=Duration::from_secs(120);
+const MAX_PENDING:usize=4;
+const MAX_REVIEW_BYTES:usize=144*1024;
+pub(super) type WorkspaceReviewer=Arc<dyn Fn(WorkspaceMutationReview)->Result<bool>+Send+Sync>;
+
+fn encode_hex(bytes:&[u8])->String{
+    const HEX:&[u8;16]=b"0123456789abcdef";
+    let mut result=String::with_capacity(bytes.len()*2);
+    for &byte in bytes {result.push(HEX[(byte>>4) as usize] as char);result.push(HEX[(byte&15) as usize] as char);}
+    result
+}
+fn mutation_document(review:&WorkspaceMutationReview)->Result<String>{
+    let receipt=review.receipt();
+    let root=review.workspace_root().to_str().context("workspace path cannot be represented exactly")?;
+    let mut data=json!({
+        "session":review.session_label(),
+        "project_id":review.project_id(),
+        "generation":review.generation(),
+        "workspace_root":root,
+        "tool":review.tool_name(),
+        "receipt":receipt
+    });
+    if let Some(bytes)=review.data(){
+        anyhow::ensure!(bytes.len()<=65536,"workspace write exceeds native review bound");
+        let digest=format!("{:x}",Sha256::digest(bytes));
+        anyhow::ensure!(receipt.after_sha256.as_deref()==Some(digest.as_str()),"workspace review data digest differs from receipt");
+        // Prefer readable exact text. Arbitrary binary or control-heavy UTF-8
+        // remains fully represented in hex; never replace, truncate or omit
+        // any byte of a proposed write.
+        let exact_text=std::str::from_utf8(bytes).ok().filter(|s|
+            agent_review_view::exact_json(&Value::String((*s).to_owned())).len()<=2*bytes.len().max(128));
+        let (encoding,content)=match exact_text{Some(s)=>("utf8",s.to_owned()),None=>("hex",encode_hex(bytes))};
+        data["proposed_content"]=json!({"encoding":encoding,"bytes":bytes.len(),"sha256":digest,"content":content});
+    }
+    let exact=agent_review_view::exact_json(&data);
+    anyhow::ensure!(exact.len()<=MAX_REVIEW_BYTES,"workspace review exceeds exact display budget");
+    Ok(exact)
+}
+
+#[derive(Clone, Debug)]
+struct ReviewView{
+    token:ReviewToken,
+    label:String,
+    deadline:Instant,
+    gate:Arc<AtomicBool>,
+    request_live:Arc<AtomicBool>,
+    exact:Arc<String>,
+}
+impl ReviewView{
+    fn current(&self)->bool{
+        self.gate.load(Ordering::Acquire)&&self.request_live.load(Ordering::Acquire)&&Instant::now()<self.deadline
+    }
+}
+#[derive(Debug)]
+struct Pending{
+    view:ReviewView,
+    reply:mpsc::SyncSender<bool>,
+}
+impl Pending{
+    fn deny(self){self.view.request_live.store(false,Ordering::Release);let _=self.reply.try_send(false);}
+}
+
+pub(super) struct WorkspaceReviewQueue{
+    tx:mpsc::SyncSender<Pending>,
+    rx:mpsc::Receiver<Pending>,
+    pending:VecDeque<Pending>,
+    gates:BTreeMap<String,Arc<AtomicBool>>,
+}
+impl Default for WorkspaceReviewQueue{
+    fn default()->Self{
+        let (tx,rx)=mpsc::sync_channel(MAX_PENDING);
+        Self{tx,rx,pending:VecDeque::new(),gates:BTreeMap::new()}
+    }
+}
+impl WorkspaceReviewQueue{
+    /// Every new local session gets an independent cancellation gate, even
+    /// when a draft reuses its display ID. Revocation wins before or after
+    /// queueing; the callback never waits for the GPUI thread to reap it.
+    pub(super) fn reviewer_for_session(&mut self,label:&str)->WorkspaceReviewer{
+        self.deny_session(label);
+        let gate=Arc::new(AtomicBool::new(true));
+        self.gates.insert(label.to_owned(),gate.clone());
+        let tx=self.tx.clone();
+        let label=label.to_owned();
+        Arc::new(move |review:WorkspaceMutationReview|{
+            if !gate.load(Ordering::Acquire)||review.session_label()!=label{return Ok(false);}
+            let exact=Arc::new(mutation_document(&review)?);
+            let deadline=Instant::now()+REVIEW_TTL;
+            let (reply,rx)=mpsc::sync_channel(1);
+            let request_live=Arc::new(AtomicBool::new(true));
+            tx.try_send(Pending{view:ReviewView{token:Arc::new(()),label:label.clone(),deadline,gate:gate.clone(),request_live:request_live.clone(),exact},reply})
+                .map_err(|_|anyhow!("workspace review queue unavailable"))?;
+            while gate.load(Ordering::Acquire)&&request_live.load(Ordering::Acquire)&&Instant::now()<deadline{
+                match rx.recv_timeout(Duration::from_millis(100)){
+                    Ok(answer)=>return Ok(answer&&gate.load(Ordering::Acquire)&&request_live.load(Ordering::Acquire)&&Instant::now()<deadline),
+                    Err(mpsc::RecvTimeoutError::Disconnected)=>return Ok(false),
+                    Err(mpsc::RecvTimeoutError::Timeout)=>{}
+                }
+            }
+            Ok(false)
+        })
+    }
+    pub(super) fn poll(&mut self)->bool{
+        let mut changed=false;
+        while let Ok(item)=self.rx.try_recv(){
+            if !item.view.current()||self.pending.len()>=MAX_PENDING {item.deny();}
+            else{self.pending.push_back(item);changed=true;}
+        }
+        let old=self.pending.len();
+        let mut live=VecDeque::new();
+        for item in self.pending.drain(..){
+            if item.view.current(){live.push_back(item);}else{item.deny();}
+        }
+        self.pending=live;
+        changed|=old!=self.pending.len();
+        changed
+    }
+    pub(super) fn deny_session(&mut self,label:&str){
+        if let Some(gate)=self.gates.remove(label){gate.store(false,Ordering::Release);}
+        let _=self.poll();
+    }
+    pub(super) fn deny_all(&mut self){
+        for (_,gate) in std::mem::take(&mut self.gates){gate.store(false,Ordering::Release);}
+        while let Ok(item)=self.rx.try_recv(){item.deny();}
+        for item in self.pending.drain(..){item.deny();}
+    }
+    pub(super) fn has_pending(&self)->bool{self.pending.front().is_some_and(|p|p.view.current())}
+    fn front(&self)->Option<&ReviewView>{self.pending.front().map(|p|&p.view)}
+    fn decide(&mut self,token:&ReviewToken,approve:bool)->Result<()> {
+        // Stale buttons and an expired/closed modal may not dismiss a
+        // different queued prompt, nor approve it after revocation.
+        anyhow::ensure!(self.pending.front().is_some_and(|p|same_review(&p.view.token,token)),"stale workspace mutation review");
+        let pending=self.pending.pop_front().expect("front verified");
+        let decision=approve&&pending.view.current();
+        if decision {pending.reply.try_send(true).map_err(|_|anyhow!("workspace review receiver closed"))?;}else{pending.deny();}
+        Ok(())
+    }
+}
+impl Drop for WorkspaceReviewQueue{fn drop(&mut self){self.deny_all();}}
+
+fn visual_lines(exact:&str,columns:usize)->Vec<String>{
+    let mut rows=Vec::new();
+    for line in exact.split('\n'){
+        let mut row=String::new();
+        let mut width=0;
+        for ch in line.chars(){
+            let next=if ch.is_ascii(){1}else{2};
+            if width+next>columns&&!row.is_empty(){rows.push(std::mem::take(&mut row));width=0;}
+            row.push(ch);width+=next;
+        }
+        rows.push(row);
+    }
+    rows
+}
+
+struct WorkspaceMutationDialog{
+    owner:DialogOwner<AgentWindow>,
+    review:ReviewView,
+    rows:Vec<String>,
+    decided:bool,
+}
+impl WorkspaceMutationDialog{
+    fn new(owner:DialogOwner<AgentWindow>,review:ReviewView,_window:&mut Window,cx:&mut Context<Self>)->Self{
+        let token=review.token.clone();
+        // Closing via the native caption, owner release or modal replacement
+        // is denial of this exact pending review, never implicit approval.
+        let _=owner.on_closed(cx,move |this,_,cx|{
+            let _=this.workspace_reviews.decide(&token,false);
+            cx.notify();
+        });
+        let executor=cx.background_executor().clone();
+        cx.spawn(async move|weak,cx|loop{
+            executor.timer(Duration::from_millis(200)).await;
+            let still=weak.update(cx,|this,cx|{
+                cx.notify();this.review.current()
+            });
+            if !matches!(still,Ok(true)){break;}
+        }).detach();
+        // Use conservative fixed-width wrapping so the entire visible
+        // row fits the minimum native dialog width, including CJK glyphs.
+        let rows=visual_lines(&review.exact,40);
+        Self{owner,review,rows,decided:false}
+    }
+    fn decide(&mut self,approved:bool,window:&mut Window,cx:&mut Context<Self>){
+        // Local owner model performs the final token check. Revoke/expiry
+        // invalidates the gate even while the child window is visible.
+        let token=self.review.token.clone();
+        self.decided=matches!(self.owner.update_entity(cx,|owner,cx|{
+            let result=owner.workspace_reviews.decide(&token,approved);
+            cx.notify();
+            result
+        }),Ok(Ok(())));
+        window.remove_window();
+    }
+}
+impl Drop for WorkspaceMutationDialog {
+    fn drop(&mut self) { if !self.decided { self.review.request_live.store(false,Ordering::Release); } }
+}
+impl Render for WorkspaceMutationDialog{
+    fn render(&mut self,_window:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
+        let available=self.review.current();
+        div().size_full().min_h_0().flex().flex_col().p_3().gap_2().bg(rgb(ds::SURFACE))
+            .child(div().flex().items_center().gap_2()
+                .child(ds::icon("shield",ds::ACCENT,20.))
+                .child(heading(i18n::text("workspace.review.action"))))
+            .child(muted(i18n::text(if available{"workspace.review.warning"}else{"workspace.review.expired"})))
+            .child(div().flex_1().min_h_0().w_full().border_1().border_color(rgb(ds::LINE)).rounded_md().p_2()
+                .child(gpui::uniform_list("workspace-mutation-exact",self.rows.len(),
+                    cx.processor(|this:&mut Self,range:std::ops::Range<usize>,_,_|{
+                        range.map(|i|div().w_full().h(px(20.)).font_family("monospace").text_sm().child(this.rows[i].clone())).collect::<Vec<_>>()
+                    })).size_full().min_h_0()))
+            .child(div().flex().items_center().justify_end().gap_2()
+                .child(ds::action("workspace-review-deny","close",i18n::action("agent.deny"),true)
+                    .on_click(cx.listener(|this,_,window,cx|this.decide(false,window,cx))))
+                .children(available.then(||ds::action("workspace-review-approve","check",i18n::action("research.write.confirm"),true)
+                    .bg(rgb(ds::SELECTED)).on_click(cx.listener(|this,_,window,cx|this.decide(true,window,cx))))))
+    }
+}
+
+impl AgentWindow{
+    pub(super) fn render_workspace_review(&self,cx:&mut Context<Self>)->Option<Div>{
+        let view=self.workspace_reviews.front()?;
+        if !view.current(){return None;}
+        let open=view.clone();
+        let deny=view.token.clone();
+        Some(div().w_full().flex_shrink_0().flex().items_center().gap_2().px_3().py_2()
+            .bg(rgb(0xFFF5E7)).border_b_1().border_color(rgb(ds::LINE))
+            .child(ds::icon("shield",ds::INK,16.))
+            .child(div().text_sm().flex_1().min_w_0().truncate()
+                .child(format!("{} · {}",i18n::text("workspace.review.action"),approval_visible(&view.label))))
+            .child(ds::action("workspace-review-open","folder",i18n::action("workspace.review.open"),true)
+                .on_click(cx.listener(move |this,_,window,cx|{
+                    let result=this.open_workspace_review(open.clone(),window,cx);
+                    this.report(result,cx);
+                })))
+            .child(ds::action("workspace-review-banner-deny","close",i18n::action("agent.deny"),true)
+                .on_click(cx.listener(move |this,_,_,cx|{
+                    let result=this.workspace_reviews.decide(&deny,false);
+                    this.report(result,cx);
+                }))))
+    }
+    fn open_workspace_review(&mut self,view:ReviewView,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        anyhow::ensure!(view.current()&&self.workspace_reviews.front().is_some_and(|p|same_review(&p.token,&view.token)),"stale workspace review");
+        owned_dialog::open(window,cx,DialogSpec::new(i18n::text("workspace.review.action"),760.,560.).min_size(560.,380.),
+            move|owner,window,cx|WorkspaceMutationDialog::new(owner,view,window,cx))?;
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn exact_hex_and_visual_wrap_preserve_every_byte(){
+        let bytes=(0..=255u8).cycle().take(65536).collect::<Vec<_>>();
+        let hex=encode_hex(&bytes);
+        assert_eq!(hex.len(),131072);
+        let restored=hex.as_bytes().chunks_exact(2).map(|p|u8::from_str_radix(std::str::from_utf8(p).unwrap(),16).unwrap()).collect::<Vec<_>>();
+        assert_eq!(restored,bytes);
+        assert_eq!(visual_lines(&hex,54).concat(),hex);
+        assert_eq!(visual_lines("ab中文cd",4).concat(),"ab中文cd");
+    }
+    #[cfg(any(unix,windows))]
+    #[test]
+    fn provider_pending_review_cancel_and_reopen_receipt()->Result<()> {
+        use litshop_research::{study_project::StudyProject,study_workspace_tools::StudyWorkspaceToolReview};
+        let temp=tempfile::tempdir_in(std::env::current_dir()?)?;
+        let root=temp.path().canonicalize()?;
+        let library=root.join("library");
+        std::fs::create_dir(&library)?;
+        let project=StudyProject::create(&root.join("projects"),&library,"Proof","")?;
+        let mut queue=WorkspaceReviewQueue::default();
+        let names=BTreeSet::from(["write_workspace_file".to_owned(),"list_workspace_transactions".to_owned()]);
+        let label="Research P";
+        let prepare=|queue:&mut WorkspaceReviewQueue| {
+            let cb=queue.reviewer_for_session(label);
+            StudyWorkspaceToolReview::prepare(&project,label,&names)?.approve(true,move|r|cb(r))
+        };
+        let wait=|queue:&mut WorkspaceReviewQueue|->Result<ReviewView>{
+            let deadline=Instant::now()+Duration::from_secs(5);
+            loop {
+                queue.poll();
+                if let Some(view)=queue.front(){return Ok(view.clone());}
+                anyhow::ensure!(Instant::now()<deadline,"mutation did not reach owner review");
+                std::thread::sleep(Duration::from_millis(10));
+            }
+        };
+        let lease=prepare(&mut queue)?;
+        let handle=std::thread::spawn(move||lease.call_tool("write_workspace_file",&json!({"path":"denied.txt","expected_sha256":"missing","data":"unapproved","encoding":"utf8"})));
+        let pending=wait(&mut queue)?;
+        assert!(pending.exact.contains("unapproved")&&pending.exact.contains("denied.txt"));
+        queue.deny_session(label);
+        assert!(handle.join().expect("worker").is_err());
+        assert!(!project.workspace().join("denied.txt").exists());
+        let lease=prepare(&mut queue)?;
+        let handle=std::thread::spawn(move||lease.call_tool("write_workspace_file",&json!({"path":"approved.txt","expected_sha256":"missing","data":"exact approved","encoding":"utf8"})));
+        let pending=wait(&mut queue)?;
+        let digest=format!("{:x}",Sha256::digest(b"exact approved"));
+        assert!(pending.exact.contains(&digest)&&pending.exact.contains("exact approved"));
+        queue.decide(&pending.token,true)?;
+        let result=handle.join().expect("worker")?;
+        assert_eq!(result["receipt"]["after_sha256"],digest);
+        assert_eq!(std::fs::read(project.workspace().join("approved.txt"))?,b"exact approved");
+        let lease=prepare(&mut queue)?;
+        let history=lease.call_tool("list_workspace_transactions",&json!({}))?;
+        assert!(history.to_string().contains(&digest));
+        assert!(!history.to_string().contains("denied.txt"));
+        Ok(())
+    }
+    #[test]
+    fn queue_denial_and_revocation_fence_old_token(){
+        let mut queue=WorkspaceReviewQueue::default();
+        let _old=queue.reviewer_for_session("Research A");
+        let gate=queue.gates["Research A"].clone();
+        let (reply,rx)=mpsc::sync_channel(1);
+        let token=Arc::new(());
+        queue.tx.try_send(Pending{view:ReviewView{token:token.clone(),label:"Research A".into(),deadline:Instant::now()+REVIEW_TTL,gate:gate.clone(),request_live:Arc::new(AtomicBool::new(true)),exact:Arc::new("{}".into())},reply}).unwrap();
+        assert!(queue.poll()&&queue.has_pending());
+        let _new=queue.reviewer_for_session("Research A");
+        assert!(!gate.load(Ordering::Acquire));
+        assert_eq!(rx.try_recv().unwrap(),false);
+        let (reply,rx)=mpsc::sync_channel(1);
+        let fresh=Arc::new(());
+        queue.tx.try_send(Pending{view:ReviewView{token:fresh.clone(),label:"Research A".into(),deadline:Instant::now()+REVIEW_TTL,gate:queue.gates["Research A"].clone(),request_live:Arc::new(AtomicBool::new(true)),exact:Arc::new("{}".into())},reply}).unwrap();
+        assert!(queue.poll());
+        assert!(queue.decide(&token,true).is_err());
+        queue.decide(&fresh,false).unwrap();
+        assert_eq!(rx.try_recv().unwrap(),false);
+    }
+}

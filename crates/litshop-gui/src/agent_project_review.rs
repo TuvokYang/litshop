@@ -5,7 +5,9 @@
 use super::*;
 use litshop_research::{
     study_project::{ReferenceStatus, StudyProject, StudySnapshot},
-    study_tools::StudyToolReview, ResearchGrantReview, ResearchHost, ResearchSessionLease,
+    study_tools::StudyToolReview,
+    study_workspace_tools::StudyWorkspaceToolReview,
+    ResearchGrantReview, ResearchHost, ResearchSessionLease,
 };
 use serde_json::{json, Value};
 use std::path::Path;
@@ -28,13 +30,16 @@ pub(super) struct SessionReview{
     pub(super) binding:Option<ProjectBinding>,
     literature:Option<ResearchGrantReview>,
     project:Option<StudyToolReview>,
+    workspace:Option<StudyWorkspaceToolReview>,
     pub(super) prompt:String,
     project_disclosure:Option<Value>,
+    workspace_disclosure:Option<Value>,
 }
 impl SessionReview{
     pub(super) fn definitions(&self)->Vec<Value>{
         let mut defs=self.literature.as_ref().map(ResearchGrantReview::tool_definitions).unwrap_or_default();
         if let Some(project)=&self.project {defs.extend_from_slice(project.tool_definitions());}
+        if let Some(workspace)=&self.workspace {defs.extend_from_slice(workspace.tool_definitions());}
         defs
     }
     pub(super) fn owner_scope(&self,mode:ResearchMode)->Result<Value>{
@@ -49,12 +54,38 @@ impl SessionReview{
     pub(super) fn owner_project(&self)->Result<Option<Value>>{
         Ok(self.project_disclosure.clone())
     }
+    pub(super) fn owner_workspace(&self)->Result<Option<Value>>{
+        Ok(self.workspace_disclosure.clone())
+    }
+    pub(super) fn workspace_scope_details(&self)->Option<Value>{
+        self.workspace.as_ref().map(|g|json!({
+            "project_id":g.snapshot().id,
+            "generation":g.snapshot().generation,
+            "workspace_root":g.workspace_root().to_str().expect("validated UTF-8 root"),
+            "rights":g.rights(),
+            "tools":g.tool_names()
+        }))
+    }
+    pub(super) fn has_workspace(&self)->bool{self.workspace.is_some()}
     pub(super) fn approve(self,host:Option<&ResearchHost>)->Result<ResearchSessionLease>{
-        // Consume both reviews before constructing one capability. A failed
-        // second approval cannot leave a shared or externally usable lease.
+        anyhow::ensure!(self.workspace.is_none(),i18n::text("workspace.review.required"));
+        self.approve_inner(host,None)
+    }
+    pub(super) fn approve_with_workspace(self,host:Option<&ResearchHost>,reviewer:workspace_review_ui::WorkspaceReviewer)->Result<ResearchSessionLease>{
+        self.approve_inner(host,Some(reviewer))
+    }
+    fn approve_inner(self,host:Option<&ResearchHost>,reviewer:Option<workspace_review_ui::WorkspaceReviewer>)->Result<ResearchSessionLease>{
+        // Consume each exact review before constructing one dispatch
+        // authority. A failed later approval leaves no externally usable
+        // lease. Workspace root lock is retained by the provider, never
+        // weakened or shared to avoid a busy refusal.
         let project=self.project.map(|g|g.approve(true)).transpose()?;
         let literature=self.literature.map(|g|host.context(i18n::text("research.service-required"))?.issue(g,true)).transpose()?;
-        ResearchSessionLease::new(literature,project)
+        let workspace=self.workspace.map(|g|{
+            let callback=reviewer.context(i18n::text("workspace.review.required"))?;
+            g.approve(true,move |review|callback(review))
+        }).transpose()?;
+        ResearchSessionLease::with_workspace(literature,project,workspace)
     }
 }
 
@@ -68,6 +99,15 @@ fn project_tool_names(profile:&AgentProfile,mode:ResearchMode)->BTreeSet<String>
     if mode==ResearchMode::None{return BTreeSet::new();}
     let ceiling=profile.tool_ceiling();
     litshop_research::study_tools::study_tool_registry().iter().map(|d|d.name)
+        .filter(|name|ceiling.contains(*name)&&(!mode.xml()||litshop_plugins::research_xml::XML_RESEARCH_TOOLS.contains(name)))
+        .map(str::to_owned).collect()
+}
+
+fn workspace_tool_names(profile:&AgentProfile,mode:ResearchMode)->BTreeSet<String>{
+    if mode==ResearchMode::None{return BTreeSet::new();}
+    let ceiling=profile.tool_ceiling();
+    litshop_plugins::agent_profiles::WORKSPACE_READ_TOOLS.iter().copied()
+        .chain(litshop_plugins::agent_profiles::WORKSPACE_WRITE_TOOLS.iter().copied().filter(|_|mode.write()))
         .filter(|name|ceiling.contains(*name)&&(!mode.xml()||litshop_plugins::research_xml::XML_RESEARCH_TOOLS.contains(name)))
         .map(str::to_owned).collect()
 }
@@ -108,13 +148,23 @@ pub(super) struct GrantPreparation {
     pub(super) host:Option<ResearchHost>,
 }
 impl GrantPreparation {
+    /// Scheduler attempts may select an exact subset of the saved ceiling.
+    /// Never allow the preparation to omit a selected name or add another.
+    pub(super) fn prepare_exact(mut self,names:BTreeSet<String>)->Result<SessionReview>{
+        anyhow::ensure!(!names.is_empty()&&names.is_subset(&self.binding.profile.tool_ceiling()),i18n::text("agent.settings.policy-denied"));
+        self.binding.profile.research_tools=Some(names.clone());
+        let grant=self.prepare()?;
+        let actual=grant.definitions().iter().filter_map(|v|v["name"].as_str().map(str::to_owned)).collect::<BTreeSet<_>>();
+        anyhow::ensure!(actual==names,i18n::text("agent.settings.policy-denied"));
+        Ok(grant)
+    }
     pub(super) fn prepare(self)->Result<SessionReview>{
         let profile=&self.binding.profile;
         let mode=self.binding.mode;
         let scope=self.binding.scope;
         let context=&self.binding.context;
         let label=format!("Research {}",self.binding.local_id);
-        let mut combined=SessionReview{mode,binding:self.binding.project.clone(),literature:None,project:None,prompt:String::new(),project_disclosure:None};
+        let mut combined=SessionReview{mode,binding:self.binding.project.clone(),literature:None,project:None,workspace:None,prompt:String::new(),project_disclosure:None,workspace_disclosure:None};
         if let Some(binding)=&self.binding.project{
             // A project intersection is never a whole-library permission,
             // even when the user chooses all currently attached references.
@@ -135,8 +185,25 @@ impl GrantPreparation {
                     combined.literature=Some(host.prepare_project_intersection(mode.write(),&label,scope.request(context)?,&ids,&literature_names)?);
                 }
             }
+            if self.binding.workspace{
+                let names=workspace_tool_names(profile,mode);
+                anyhow::ensure!(!names.is_empty(),i18n::text("workspace.review.no-tools"));
+                let workspace=StudyWorkspaceToolReview::prepare(&project,&label,&names)?;
+                anyhow::ensure!(workspace.snapshot()==review.snapshot(),i18n::text("research.project.stale"));
+                let root=workspace.workspace_root().to_str().context("workspace path cannot be represented exactly")?;
+                combined.workspace_disclosure=Some(json!({
+                    "project_id":snapshot.id,
+                    "generation":snapshot.generation,
+                    "workspace_root":root,
+                    "rights":workspace.rights(),
+                    "tools":workspace.tool_definitions(),
+                    "mutations_require_separate_review":true
+                }));
+                combined.workspace=Some(workspace);
+            }
             combined.project=Some(review);
         }else{
+            anyhow::ensure!(!self.binding.workspace,i18n::text("research.project.required"));
             anyhow::ensure!(scope!=ResearchScopeChoice::ProjectOnly,i18n::text("research.project.required"));
             let host=self.host.as_ref().context(i18n::text("research.service-required"))?;
             let names=effective_tool_names(profile,mode,scope==ResearchScopeChoice::Library)?;
@@ -179,6 +246,18 @@ impl AgentWindow {
             }
             (None,None)=>anyhow::bail!(i18n::text("research.project.select-first")),
         }
+        // A newly selected or removed project starts with workspace off.
+        c.workspace_grant=false;
+        self.clear_review();
+        Ok(())
+    }
+    pub(super) fn toggle_workspace_grant(&mut self)->Result<()>{
+        let current=self.project_ui.current_binding();
+        let c=self.conversations.get_mut(&self.active).context("conversation missing")?;
+        anyhow::ensure!(!c.connected&&!c.busy&&c.messages.is_empty()&&c.local_history.is_none()&&c.research_mode!=ResearchMode::None,
+            i18n::text("research.new-only"));
+        anyhow::ensure!(current.is_some()&&c.project_binding==current,i18n::text("research.project.required"));
+        c.workspace_grant=!c.workspace_grant;
         self.clear_review();
         Ok(())
     }
@@ -195,6 +274,7 @@ impl AgentWindow {
         for c in self.conversations.values_mut(){
             if c.research_lease.as_ref().is_some_and(|l|l.has_project())&&
                 c.project_binding.as_ref().is_some_and(|p|current.as_ref()!=Some(p)){
+                self.workspace_reviews.deny_session(&format!("Research {}",c.id));
                 c.revoke_research();changed=true;
             }
         }
@@ -258,7 +338,7 @@ mod tests{
         // No library-host access for metadata-only; no whole-library permission.
         assert!(!profile.allow_library_scope);
         let binding=LaunchReviewBinding{local_id:"1".into(),profile:profile.clone(),mode:ResearchMode::XmlRead,scope:ResearchScopeChoice::ProjectOnly,
-            project:Some(ProjectBinding::from_snapshot(project.root(),&current)),context:ResearchContext::default(),test:false,history:None};
+            project:Some(ProjectBinding::from_snapshot(project.root(),&current)),workspace:false,context:ResearchContext::default(),test:false,history:None};
         let meta=GrantPreparation{binding:binding.clone(),project_snapshot:Some(current.clone()),library_root:library_path.clone(),host:None}.prepare()?;
         let owner=meta.owner_project()?.unwrap();
         assert_eq!(owner["generation"],current.generation);

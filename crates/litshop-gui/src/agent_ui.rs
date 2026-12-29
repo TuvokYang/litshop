@@ -154,6 +154,7 @@ struct Conversation{
     research_mode:ResearchMode,
     research_scope:ResearchScopeChoice,
     project_binding:Option<project_review::ProjectBinding>,
+    workspace_grant:bool,
     research_lease:Option<Arc<litshop_research::ResearchSessionLease>>,
     xml_pending:Option<XmlPending>,
     xml_result:Option<XmlResultReview>,
@@ -173,7 +174,7 @@ impl Conversation{
         }));
         Self{id,profile_id:None,profile_revision:None,profile_name:None,test_only:false,composer,
             source:source_input,_input_subscriptions:subscriptions,source_open:!source.is_empty(),messages:vec![],local_history:None,response:String::new(),
-            status:String::new(),busy:false,connected:false,turn:None,research_mode:ResearchMode::None,research_scope:ResearchScopeChoice::Library,project_binding:None,research_lease:None,xml_pending:None,xml_result:None,activity:ActivityStore::default(),active_xml_card:None,xml_worker:None,xml_seen:BTreeSet::new()}
+            status:String::new(),busy:false,connected:false,turn:None,research_mode:ResearchMode::None,research_scope:ResearchScopeChoice::Library,project_binding:None,workspace_grant:false,research_lease:None,xml_pending:None,xml_result:None,activity:ActivityStore::default(),active_xml_card:None,xml_worker:None,xml_seen:BTreeSet::new()}
     }
     fn revoke_research(&mut self){
         if let Some(lease)=self.research_lease.take(){let _=lease.revoke();}
@@ -303,6 +304,7 @@ struct LaunchReviewBinding {
     mode:ResearchMode,
     scope:ResearchScopeChoice,
     project:Option<project_review::ProjectBinding>,
+    workspace:bool,
     context:ResearchContext,
     test:bool,
     history:Option<(String,String,litshop_plugins::acp_sessions::SessionBinding,bool)>,
@@ -346,6 +348,7 @@ pub(super) struct AgentWindow{
     research_control:Option<litshop_research::ResearchHost>,
     research_context:ResearchContext,
     grant_review:Option<project_review::SessionReview>,
+    workspace_reviews:workspace_review_ui::WorkspaceReviewQueue,
     library_root:PathBuf,
     #[cfg(target_os="linux")]
     managed_preview:Option<litshop_plugins::managed_workspace::WorkspacePreview>,
@@ -390,6 +393,8 @@ impl AgentWindow{
     pub(super) fn set_research_control(&mut self,control:Option<litshop_research::ResearchHost>){
         if control.is_none(){
             self.clear_review();
+            self.workspace_reviews.deny_all();
+            self.scheduler_ui.shutdown();
             for c in self.conversations.values_mut(){c.revoke_research();}
         }
         self.research_control=control;
@@ -401,7 +406,10 @@ impl AgentWindow{
             // the combined authority rather than silently retarget it.
             self.clear_review();
             for c in self.conversations.values_mut(){
-                if c.research_lease.as_ref().is_some_and(|l|l.has_project()){c.revoke_research();}
+                if c.research_lease.as_ref().is_some_and(|l|l.has_project()){
+                    self.workspace_reviews.deny_session(&format!("Research {}",c.id));
+                    c.revoke_research();
+                }
             }
             self.research_context=context;
         }
@@ -419,7 +427,7 @@ impl AgentWindow{
             Ok(r)=>(r,None),Err(e)=>(AgentRegistry::default(),Some(format!("{e:#}"))),
         };
         let (auth_tx,auth_rx)=mpsc::channel();
-        let mut this=Self{manager:SessionManager::new(),research_control:None,research_context:ResearchContext::default(),grant_review:None,library_root,
+        let mut this=Self{manager:SessionManager::new(),research_control:None,research_context:ResearchContext::default(),grant_review:None,workspace_reviews:workspace_review_ui::WorkspaceReviewQueue::default(),library_root,
             #[cfg(target_os="linux")] managed_preview:None,
             #[cfg(target_os="linux")] managed_restore_preview:None,
             #[cfg(target_os="linux")] verification:None,
@@ -571,11 +579,11 @@ impl AgentWindow{
             if let Some(project)=&c.project_binding {
                 anyhow::ensure!(self.project_ui.current_binding().as_ref()==Some(project),i18n::text("research.project.stale"));
             }else{
-                anyhow::ensure!(c.research_scope!=ResearchScopeChoice::ProjectOnly,i18n::text("research.project.required"));
+                anyhow::ensure!(c.research_scope!=ResearchScopeChoice::ProjectOnly&&!c.workspace_grant,i18n::text("research.project.required"));
             }
         }
         Ok(LaunchReviewBinding{local_id:c.id.clone(),profile:p.clone(),
-            mode:c.research_mode,scope:c.research_scope,project:c.project_binding.clone().filter(|_|c.research_mode!=ResearchMode::None),context:self.research_context.clone(),
+            mode:c.research_mode,scope:c.research_scope,project:c.project_binding.clone().filter(|_|c.research_mode!=ResearchMode::None),workspace:c.workspace_grant&&c.research_mode!=ResearchMode::None,context:self.research_context.clone(),
             test:self.test_review,history:self.reviewed_history.as_ref().map(|(h,resume)|
                 (h.local_id.clone(),h.remote_id.clone(),h.binding.clone(),*resume))})
     }
@@ -648,7 +656,7 @@ impl AgentWindow{
         #[cfg(not(target_os="linux"))]
         let managed_path:Option<PathBuf>={ anyhow::ensure!(managed_root.is_none(),"managed workspace unsupported"); None };
         let mode=c.research_mode;
-        anyhow::ensure!(grant.as_ref().is_some_and(|g|g.mode==mode&&g.binding==binding.project)==(mode!=ResearchMode::None),i18n::text("agent.review-expired"));
+        anyhow::ensure!(grant.as_ref().is_some_and(|g|g.mode==mode&&g.binding==binding.project&&g.has_workspace()==binding.workspace)==(mode!=ResearchMode::None),i18n::text("agent.review-expired"));
         let mut data=serde_json::json!({"managed_workspace":managed_path,"operation":if self.test_review{"test"}else if self.reviewed_history.as_ref().is_some_and(|(_,resume)|*resume){"resume"}else if self.reviewed_history.is_some(){"load"}else{"new"},
             "saved_remote_id":self.reviewed_history.as_ref().map(|(h,_)|&h.remote_id),"managed_history_proof":self.reviewed_history.as_ref().and_then(|(h,_)|h.binding.managed.as_ref()),"name":p.name,"revision":p.revision,
             "program":reviewed.program(),"sha256":reviewed.sha256(),"args":p.args,
@@ -664,6 +672,7 @@ impl AgentWindow{
             // the exact IDs and capabilities must be visible before consent.
             data["research_scope"]=grant.owner_scope(mode)?;
             if let Some(project)=grant.owner_project()? {data["project_scope"]=project;}
+            if let Some(workspace)=grant.owner_workspace()? {data["workspace_scope"]=workspace;}
             data["research_tools"]=serde_json::json!({"prompt":reviewed_prompt.as_ref()});
         }
         // JSON escapes line breaks and control characters; explicit Unicode
@@ -719,18 +728,25 @@ impl AgentWindow{
         let lease_setup=if let Some(grant)=self.grant_review.take(){
             let mode=grant.mode;
             let prompt=grant.prompt.clone();
-            anyhow::ensure!(c.research_mode==mode&&grant.binding==c.project_binding,"research mode or project changed");
+            anyhow::ensure!(c.research_mode==mode&&grant.binding==c.project_binding&&grant.has_workspace()==c.workspace_grant,"research mode, project or workspace changed");
             if let Some(binding)=&grant.binding {
                 anyhow::ensure!(current_project.as_ref()==Some(binding),i18n::text("research.project.stale"));
             }
-            let lease=Arc::new(grant.approve(self.research_control.as_ref())?);
+            let lease=Arc::new(if grant.has_workspace(){
+                let label=format!("Research {}",id);
+                let reviewer=self.workspace_reviews.reviewer_for_session(&label);
+                match grant.approve_with_workspace(self.research_control.as_ref(),reviewer){
+                    Ok(lease)=>lease,
+                    Err(error)=>{self.workspace_reviews.deny_session(&label);return Err(error);}
+                }
+            }else{grant.approve(self.research_control.as_ref())?});
             anyhow::ensure!(compose_research_prompt(mode,lease.tool_definitions(),profile_prompt.as_deref())?==prompt,"reviewed research prompt changed");
             let setup=if mode.xml(){
                 litshop_plugins::acp::AcpSessionSetup::new(None,Some(prompt))?
             }else{
                 let call_lease=lease.clone();
                 // Direct native dispatcher: no service, HTTP endpoint or bearer.
-                let native=litshop_plugins::acp::AcpNativeTools::new(lease.tool_definitions().to_vec(),move |name,args|call_lease.call_tool(name,args))?;
+                let native=litshop_plugins::acp::AcpNativeTools::new_guarded(lease.tool_definitions().to_vec(),move |name,args,guard|call_lease.call_tool_guarded(name,args,guard))?;
                 litshop_plugins::acp::AcpSessionSetup::new(Some(native),Some(prompt))?
             };
             let live=lease.clone();
@@ -858,6 +874,7 @@ impl AgentWindow{
             .set_title(i18n::text("agent.close-chat")).set_description(i18n::text("agent.close-warning"))
             .set_level(MessageLevel::Warning).set_buttons(MessageButtons::YesNo).show()!=MessageDialogResult::Yes{return Ok(())}
         self.clear_review();
+        self.workspace_reviews.deny_session(&format!("Research {}",id));
         if let Some(c)=self.conversations.get_mut(&id){c.revoke_research();}
         self.auth_pending.retain(|r|r.local_id!=id);
         if self.manager.status(&id).is_some(){self.manager.close(&id)?;}
@@ -866,14 +883,21 @@ impl AgentWindow{
         Ok(())
     }
     fn cancel(&mut self)->Result<()>{
-        let c=&self.conversations[&self.active];
+        let id=self.active.clone();
+        let c=self.conversations.get_mut(&id).context("conversation missing")?;
         let turn=c.turn.context("no active turn")?;
-        self.manager.cancel(&c.id,turn)
+        let result=self.manager.cancel(&id,turn);
+        if c.workspace_grant{
+            self.workspace_reviews.deny_session(&format!("Research {}",id));
+            c.revoke_research();
+        }
+        result
     }
     fn disconnect(&mut self)->Result<()>{
         #[cfg(target_os="linux")] {self.verification=None;}
         let id=self.active.clone();
         self.auth_pending.retain(|r|r.local_id!=id);
+        self.workspace_reviews.deny_session(&format!("Research {}",id));
         if let Some(c)=self.conversations.get_mut(&id){c.revoke_research();}
         self.manager.close(&id)
     }
@@ -904,6 +928,8 @@ impl AgentWindow{
         let mut changed=self.catalog.poll();
         changed|=self.project_ui.poll();
         changed|=self.scheduler_ui.poll();
+        for label in self.scheduler_ui.drain_finished_workspace_sessions(){self.workspace_reviews.deny_session(&label);changed=true;}
+        changed|=self.workspace_reviews.poll();
         changed|=self.invalidate_project_bindings();
         changed|=self.poll_launch_review();
         #[cfg(target_os="linux")] {changed|=self.poll_verification();}
@@ -914,7 +940,9 @@ impl AgentWindow{
         self.auth_pending.retain(|r|self.manager.status(&r.local_id).is_some_and(|s|s.phase==SessionPhase::Opening));
         changed|=pending!=self.auth_pending.len();
         for c in self.conversations.values_mut(){
-            if c.research_lease.as_ref().is_some_and(|lease|!lease.is_live()) {c.revoke_research();changed=true;}
+            if c.research_lease.as_ref().is_some_and(|lease|!lease.is_live()) {
+                self.workspace_reviews.deny_session(&format!("Research {}",c.id));c.revoke_research();changed=true;
+            }
             if let Some((token,rx))=&c.xml_worker{
                 match rx.try_recv(){
                     Ok(result)=>{if same_review(token,&result.token){
@@ -981,7 +1009,9 @@ impl AgentWindow{
                 if !c.response.is_empty(){c.messages.push((false,std::mem::take(&mut c.response)));}
                 c.activity.finish_native();c.turn=None;changed=true;
             }
-            if matches!(status.phase,SessionPhase::Closed|SessionPhase::Failed|SessionPhase::Closing) && c.research_lease.is_some(){c.revoke_research();changed=true;}
+            if matches!(status.phase,SessionPhase::Closed|SessionPhase::Failed|SessionPhase::Closing) && c.research_lease.is_some(){
+                self.workspace_reviews.deny_session(&format!("Research {}",c.id));c.revoke_research();changed=true;
+            }
             if c.busy!=busy||c.connected!=connected||c.status!=state{c.busy=busy;c.connected=connected;c.status=state;changed=true;}
         }
         let reclaimed=self.closing_conversations.iter().filter(|id|{
@@ -1183,6 +1213,8 @@ impl AgentWindow{
              .children((draft&&c.research_mode!=ResearchMode::None).then(||ds::action("agent-project-grant","folder",i18n::selected(i18n::action(if project_stale{"research.project.stale"}else{"research.project.scope"}),project_enabled),true)
                 .when(!project_enabled&&!project_available,|d|d.opacity(0.45))
                 .on_click(cx.listener(|this,_,_,cx|{let r=this.toggle_project_grant();this.report(r,cx);}))))
+             .children((draft&&c.research_mode!=ResearchMode::None&&project_enabled&&!project_stale).then(||ds::action("agent-workspace-grant","folder",i18n::selected(i18n::action("workspace.review.scope"),c.workspace_grant),true)
+                .on_click(cx.listener(|this,_,_,cx|{let r=this.toggle_workspace_grant();this.report(r,cx);}))))
              .children((c.research_mode!=ResearchMode::None&&project_enabled).then(||div().text_xs().min_w_0().max_w(px(100.)).truncate().text_color(rgb(if project_stale{0xB42318}else{ds::MUTED})).child(project_title.unwrap_or_default())))
              .children((draft&&c.research_mode!=ResearchMode::None).then(||Button::new("agent-research-scope").small().ghost()
                 .label(i18n::compact(displayed_scope)).dropdown_menu(move|menu,_,_|{
@@ -1283,6 +1315,7 @@ impl AgentWindow{
         if self.closing.swap(true,Ordering::AcqRel){return;}
         if let Some(job)=self.launch_review_job.as_mut(){job.invalidate();}
         self.catalog.shutdown();
+        self.workspace_reviews.deny_all();
         self.scheduler_ui.shutdown();
         while let Ok(r)=self.auth_rx.try_recv(){let _=r.reply.try_send(None);}
         for r in self.auth_pending.drain(..){let _=r.reply.try_send(None);}
@@ -1361,7 +1394,7 @@ impl Render for AgentWindow{
                      #[cfg(target_os="linux")] {if self.managed_root_form.is_some(){self.render_managed_root(cx)}else if self.verification.is_some(){self.render_verification(cx)}else{self.render_chat(cx)}}
                      #[cfg(not(target_os="linux"))] {self.render_chat(cx)}
                  };
-        div().size_full().min_h_0().bg(rgb(0xFFFFFF)).flex().flex_col()
+        let shell=div().size_full().min_h_0().bg(rgb(0xFFFFFF)).flex().flex_col()
          .children((!self.embedded).then(||crate::window_chrome::standalone_header(window,
             format!("litshop · {}",i18n::text("agent.name")),self.caption_minimizable,true)))
          .children(crate::file_picker::active(window).then(||div().px_2().py_1().flex().items_center().justify_between()
@@ -1375,8 +1408,10 @@ impl Render for AgentWindow{
             })))))
 
          .children((!self.floating&&!self.project_navigation_blocked()).then(||self.render_project_navigation(cx)))
+         .children(self.render_workspace_review(cx))
          .child(div().flex_1().min_h_0().flex().children((!project_visible&&!self.sidebar_collapsed&&!self.config_open&&!self.active_launch_review()).then_some(side)).child(body))
-         .children(self.error.as_ref().map(|e|div().max_h(px(100.)).id("agent-error").overflow_y_scroll().p_2().text_sm().text_color(rgb(0xB42318)).child(e.clone())))
+         .children(self.error.as_ref().map(|e|div().max_h(px(100.)).id("agent-error").overflow_y_scroll().p_2().text_sm().text_color(rgb(0xB42318)).child(e.clone())));
+        if self.embedded{shell}else{crate::owned_dialog::guard_content(shell,window,cx)}
     }
 }
 #[cfg(target_os="linux")]
@@ -1395,6 +1430,8 @@ mod study_project_ui;
 mod study_scheduler_ui;
 #[path="agent_project_review.rs"]
 mod project_review;
+#[path="agent_workspace_review_ui.rs"]
+mod workspace_review_ui;
 #[path="agent_owned_window.rs"]
 mod owned_window;
 pub(super) fn open_agent_window(floating:bool,source:String,library_root:PathBuf,cx:&mut App)->Result<()>{
@@ -1472,7 +1509,7 @@ mod interaction_tests {
         let dir=tempfile::tempdir().unwrap();
         let p=AgentProfile::new("test".to_owned(),dir.path().join("agent.exe")).unwrap();
         let baseline=LaunchReviewBinding{local_id:"1".into(),profile:p.clone(),
-            mode:ResearchMode::NativeRead,scope:ResearchScopeChoice::Selected,project:None,
+            mode:ResearchMode::NativeRead,scope:ResearchScopeChoice::Selected,project:None,workspace:false,
             context:ResearchContext{selected_ids:std::collections::BTreeSet::from(["a".into()]),collection_keys:Default::default()},
             test:false,history:None};
         let mut changed=baseline.clone();changed.local_id="2".into();assert_ne!(baseline,changed);

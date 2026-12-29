@@ -4,7 +4,7 @@
 use super::*;
 use gpui_component::Disableable;
 use litshop_research::{
-    study_project::StudyProject,
+    study_project::{ReferenceStatus, StudyProject, StudySnapshot as ProjectSnapshot},
     study_scheduler::{StudyEvent, StudySnapshot, StudyStore, StudyTask, TaskSpec, TaskStatus},
 };
 #[path = "study_runner.rs"]
@@ -33,12 +33,131 @@ struct MutationReview {
     operation: Mutation,
     reason: Entity<InputState>,
 }
+/// A local, single-attempt draft. Opening the chooser grants nothing.
+struct TaskGrantForm {
+    task_id: String,
+    task_revision: u64,
+    profile: AgentProfile,
+    project: project_review::ProjectBinding,
+    snapshot: ProjectSnapshot,
+    selected_tools: BTreeSet<String>,
+    selected_refs: BTreeSet<String>,
+    page: usize,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum GrantDomain {
+    Project,
+    Literature,
+    Workspace,
+}
+struct SelectableTool {
+    name: &'static str,
+    domain: GrantDomain,
+    write: bool,
+}
+fn selectable_tools(profile: &AgentProfile) -> Vec<SelectableTool> {
+    let ceiling = profile.tool_ceiling();
+    let mut rows: Vec<_> = litshop_research::study_tools::study_tool_registry()
+        .iter()
+        .map(|d| SelectableTool {
+            name: d.name,
+            domain: GrantDomain::Project,
+            write: false,
+        })
+        .collect();
+    rows.extend(
+        litshop_research::tool_runtime::tool_registry()
+            .iter()
+            .filter(|d| {
+                d.scope != litshop_research::tool_runtime::ToolScope::WholeLibrary
+                    && !d.requires_write()
+            })
+            .map(|d| SelectableTool {
+                name: d.name,
+                domain: GrantDomain::Literature,
+                write: d.requires_write(),
+            }),
+    );
+    rows.extend(
+        litshop_plugins::agent_profiles::WORKSPACE_READ_TOOLS
+            .iter()
+            .map(|name| SelectableTool {
+                name,
+                domain: GrantDomain::Workspace,
+                write: false,
+            }),
+    );
+    rows.extend(
+        litshop_plugins::agent_profiles::WORKSPACE_WRITE_TOOLS
+            .iter()
+            .map(|name| SelectableTool {
+                name,
+                domain: GrantDomain::Workspace,
+                write: true,
+            }),
+    );
+    rows.retain(|r| ceiling.contains(r.name) && profile.allows_research(r.write, false, false));
+    rows
+}
+fn attached_ref_ids(snapshot: &ProjectSnapshot) -> BTreeSet<String> {
+    snapshot
+        .references
+        .iter()
+        .filter_map(|r| r.current())
+        .filter(|v| v.status == ReferenceStatus::Attached)
+        .map(|v| v.literature.unit_id.clone())
+        .collect()
+}
+fn grant_options(form: &TaskGrantForm) -> Result<(ResearchMode, ResearchScopeChoice, bool)> {
+    let tools = selectable_tools(&form.profile);
+    anyhow::ensure!(
+        !form.selected_tools.is_empty(),
+        i18n::text("study.task.grant-empty")
+    );
+    anyhow::ensure!(
+        form.selected_tools
+            .iter()
+            .all(|n| tools.iter().any(|t| t.name == n)),
+        "Selected tool exceeds the profile ceiling"
+    );
+    let selected = tools
+        .iter()
+        .filter(|t| form.selected_tools.contains(t.name))
+        .collect::<Vec<_>>();
+    let write = selected.iter().any(|t| t.write);
+    let literature = selected.iter().any(|t| t.domain == GrantDomain::Literature);
+    let workspace = selected.iter().any(|t| t.domain == GrantDomain::Workspace);
+    if literature {
+        anyhow::ensure!(
+            !form.selected_refs.is_empty()
+                && form.selected_refs.len() <= litshop_research::MAX_RESEARCH_SCOPE_ITEMS
+                && form
+                    .selected_refs
+                    .is_subset(&attached_ref_ids(&form.snapshot)),
+            i18n::text("study.task.refs-required")
+        );
+    }
+    Ok((
+        if write {
+            ResearchMode::NativeWrite
+        } else {
+            ResearchMode::NativeRead
+        },
+        if literature {
+            ResearchScopeChoice::Selected
+        } else {
+            ResearchScopeChoice::ProjectOnly
+        },
+        workspace,
+    ))
+}
+
 struct PendingReview {
     task_id: String,
     revision: u64,
     profile: AgentProfile,
     profile_auth: bool,
-    rx: mpsc::Receiver<Result<AgentLaunchReview>>,
+    rx: mpsc::Receiver<Result<(AgentLaunchReview, Option<project_review::SessionReview>)>>,
 }
 
 #[derive(Default)]
@@ -53,6 +172,13 @@ pub(super) struct SchedulerUi {
     mutation: Option<MutationReview>,
     pending: Option<PendingReview>,
     review: Option<StudyAttemptReview>,
+    review_token: Option<Arc<()>>,
+    grant_form: Option<TaskGrantForm>,
+    grant_review: Option<project_review::SessionReview>,
+    // Exact run token and immutable attempt label. Never deny another task's
+    // approval card merely because one scheduler attempt stopped.
+    workspace_sessions: BTreeMap<String, (String, String)>,
+    finished_workspace_sessions: Vec<String>,
     profile_id: Option<String>,
     profile_auth: bool,
     goal: Option<Entity<InputState>>,
@@ -78,6 +204,7 @@ impl SchedulerUi {
         self.active_count() == 0
             && self.pending.is_none()
             && self.review.is_none()
+            && self.grant_form.is_none()
             && self.form.is_none()
             && self.mutation.is_none()
     }
@@ -142,12 +269,12 @@ impl SchedulerUi {
                 let p = self.pending.take().expect("pending review checked");
                 let result = (|| {
                     self.assert_project()?;
-                    let launch = reply?;
+                    let (launch, grant) = reply?;
                     anyhow::ensure!(
                         launch.profile() == &p.profile,
                         "Profile changed during review"
                     );
-                    let review = self
+                    let mut review = self
                         .runner
                         .as_ref()
                         .context("Study unavailable")?
@@ -156,14 +283,68 @@ impl SchedulerUi {
                         review.task().revision == p.revision,
                         "Task changed during review"
                     );
+                    if let Some(grant) = grant {
+                        let binding = grant
+                            .binding
+                            .as_ref()
+                            .context("Attempt project binding missing")?;
+                        anyhow::ensure!(
+                            Some(&binding.root) == self.root.as_ref()
+                                && binding.generation == self.project_generation,
+                            "Attempt project changed"
+                        );
+                        let mut scope = grant.owner_scope(grant.mode)?;
+                        scope["workspace_scope"] = grant
+                            .workspace_scope_details()
+                            .unwrap_or(serde_json::Value::Null);
+                        review = review.with_research(
+                            binding.root.clone(),
+                            binding.id.clone(),
+                            binding.generation,
+                            grant.definitions(),
+                            scope,
+                            grant.owner_project()?,
+                        )?;
+                        self.grant_review = Some(grant);
+                    }
                     self.review = Some(review);
+                    self.review_token = Some(Arc::new(()));
                     Ok(())
                 })();
                 self.report(result);
                 changed = true;
             }
         }
+        if let Some(snapshot) = &self.snapshot {
+            let closing = self
+                .runner
+                .as_ref()
+                .map(StudyRunner::attempts_closing)
+                .unwrap_or_default()
+                .into_iter()
+                .collect::<BTreeSet<_>>();
+            let live: BTreeSet<&str> = snapshot
+                .tasks
+                .iter()
+                .filter_map(|t| t.active_run.as_deref())
+                .collect();
+            let finished = self
+                .workspace_sessions
+                .keys()
+                .filter(|run| !live.contains(run.as_str()) || closing.contains(*run))
+                .cloned()
+                .collect::<Vec<_>>();
+            for run in finished {
+                if let Some((_, label)) = self.workspace_sessions.remove(&run) {
+                    self.finished_workspace_sessions.push(label);
+                    changed = true;
+                }
+            }
+        }
         changed
+    }
+    pub(super) fn drain_finished_workspace_sessions(&mut self) -> Vec<String> {
+        std::mem::take(&mut self.finished_workspace_sessions)
     }
     pub(super) fn shutdown(&mut self) {
         // Adapter retains lock until child shutdown; no attempt is reported
@@ -177,7 +358,13 @@ impl SchedulerUi {
             self.active_count() == 0 && self.pending.is_none(),
             i18n::text("study.task.close-busy")
         );
+        anyhow::ensure!(
+            self.workspace_sessions.is_empty(),
+            i18n::text("study.task.close-busy")
+        );
+        let labels = std::mem::take(&mut self.finished_workspace_sessions);
         *self = Self::default();
+        self.finished_workspace_sessions = labels;
         Ok(())
     }
     fn initialize(&mut self, goal: &str) -> Result<()> {
@@ -418,17 +605,80 @@ impl AgentWindow {
         state.error = None;
         cx.notify();
     }
+    /// Prepare an exact launch for a single task. The ordinary Run action
+    /// deliberately has no tool authority. Only the separate chooser can
+    /// submit a nonempty, task/profile/project-bound selection.
     fn task_prepare_review(&mut self) -> Result<()> {
+        self.task_prepare_review_inner(None)
+    }
+    fn task_open_grants(&mut self) -> Result<()> {
         self.reload()?;
         let state = &mut self.scheduler_ui;
         anyhow::ensure!(
             state.pending.is_none()
                 && state.review.is_none()
+                && state.grant_form.is_none()
                 && state.form.is_none()
                 && state.mutation.is_none(),
             "Study review busy"
         );
-        state.assert_project()?;
+        let project = state.assert_project()?;
+        let snapshot = project.snapshot()?;
+        let task = state.selected_task().context("Select a task")?;
+        anyhow::ensure!(
+            task.status == TaskStatus::Pending && task.blocked_by.is_empty(),
+            "Task is not ready"
+        );
+        let profile = self
+            .registry
+            .profiles
+            .iter()
+            .find(|p| p.enabled && Some(&p.id) == state.profile_id.as_ref())
+            .context(i18n::text("study.task.choose-agent"))?
+            .clone();
+        anyhow::ensure!(
+            !selectable_tools(&profile).is_empty(),
+            i18n::text("study.task.grant-unavailable")
+        );
+        state.grant_form = Some(TaskGrantForm {
+            task_id: task.id.clone(),
+            task_revision: task.revision,
+            profile,
+            project: project_review::ProjectBinding::from_snapshot(project.root(), &snapshot),
+            snapshot,
+            selected_tools: BTreeSet::new(),
+            selected_refs: BTreeSet::new(),
+            page: 0,
+        });
+        Ok(())
+    }
+    fn task_prepare_grants(&mut self) -> Result<()> {
+        let form = self
+            .scheduler_ui
+            .grant_form
+            .take()
+            .context("Task grant chooser unavailable")?;
+        // Preserve the owner draft after admission errors, but never silently
+        // convert it into a plain or broader launch.
+        let result = self.task_prepare_review_inner(Some(&form));
+        if result.is_err() {
+            self.scheduler_ui.grant_form = Some(form);
+        }
+        result
+    }
+    fn task_prepare_review_inner(&mut self, form: Option<&TaskGrantForm>) -> Result<()> {
+        self.reload()?;
+        let state = &mut self.scheduler_ui;
+        anyhow::ensure!(
+            state.pending.is_none()
+                && state.review.is_none()
+                && state.grant_review.is_none()
+                && state.form.is_none()
+                && state.mutation.is_none()
+                && state.grant_form.is_none(),
+            "Study review busy"
+        );
+        let project = state.assert_project()?;
         let task = state.selected_task().context("Select a task")?;
         anyhow::ensure!(
             task.status == TaskStatus::Pending && task.blocked_by.is_empty(),
@@ -443,12 +693,61 @@ impl AgentWindow {
             .find(|p| p.enabled && Some(&p.id) == state.profile_id.as_ref())
             .context(i18n::text("study.task.choose-agent"))?
             .clone();
+        let preparation = if let Some(form) = form {
+            let snapshot = project.snapshot()?;
+            anyhow::ensure!(
+                form.task_id == id
+                    && form.task_revision == revision
+                    && form.profile == profile
+                    && snapshot == form.snapshot
+                    && project_review::ProjectBinding::from_snapshot(project.root(), &snapshot)
+                        == form.project,
+                i18n::text("research.project.stale")
+            );
+            let (mode, scope, workspace) = grant_options(form)?;
+            let binding = LaunchReviewBinding {
+                local_id: format!("task-{}-r{}", id, revision),
+                profile: profile.clone(),
+                mode,
+                scope,
+                project: Some(form.project.clone()),
+                context: ResearchContext {
+                    selected_ids: if scope == ResearchScopeChoice::Selected {
+                        form.selected_refs.clone()
+                    } else {
+                        BTreeSet::new()
+                    },
+                    collection_keys: BTreeSet::new(),
+                },
+                test: false,
+                history: None,
+                workspace,
+            };
+            Some((
+                project_review::GrantPreparation {
+                    binding,
+                    project_snapshot: Some(snapshot),
+                    library_root: state.library.clone(),
+                    host: self.research_control.clone(),
+                },
+                form.selected_tools.clone(),
+            ))
+        } else {
+            None
+        };
         let worker = profile.clone();
         let (tx, rx) = mpsc::channel();
         std::thread::Builder::new()
             .name("study-attempt-review".into())
             .spawn(move || {
-                let _ = tx.send(worker.review());
+                let result = (|| {
+                    let launch = worker.review()?;
+                    let grant = preparation
+                        .map(|(p, names)| p.prepare_exact(names))
+                        .transpose()?;
+                    Ok((launch, grant))
+                })();
+                let _ = tx.send(result);
             })?;
         state.pending = Some(PendingReview {
             task_id: id,
@@ -459,12 +758,21 @@ impl AgentWindow {
         });
         Ok(())
     }
-    fn task_approve_review(&mut self, approved: bool) -> Result<()> {
+    fn task_approve_review(&mut self, token: &Arc<()>, approved: bool) -> Result<()> {
+        anyhow::ensure!(
+            self.scheduler_ui
+                .review_token
+                .as_ref()
+                .is_some_and(|current| Arc::ptr_eq(current, token)),
+            "Attempt review changed"
+        );
+        self.scheduler_ui.review_token = None;
         let review = self
             .scheduler_ui
             .review
             .take()
             .context("Attempt review unavailable")?;
+        let grant = self.scheduler_ui.grant_review.take();
         if !approved {
             return Ok(());
         }
@@ -477,10 +785,45 @@ impl AgentWindow {
                 .any(|p| p == review.launch().profile()),
             "Agent profile changed; review again"
         );
-        self.scheduler_ui.current_runner()?.approve(review, true)?;
+        if let Some(grant) = grant {
+            let workspace = grant.owner_workspace()?.is_some();
+            let id = review.task().id.clone();
+            let label = format!("Research task-{}-r{}", id, review.task().revision);
+            // Queue gate is unique for this exact attempt review. If issuing
+            // a lease or dispatch fails, deny every late card for this label.
+            let result = (|| {
+                let reviewer = self.workspace_reviews.reviewer_for_session(&label);
+                let lease =
+                    grant.approve_with_workspace(self.research_control.as_ref(), reviewer)?;
+                self.scheduler_ui
+                    .current_runner()?
+                    .approve_with_research(review, lease, true)
+            })();
+            match result {
+                Ok(run) => {
+                    if workspace {
+                        self.scheduler_ui
+                            .workspace_sessions
+                            .insert(run, (id, label));
+                    } else {
+                        self.workspace_reviews.deny_session(&label);
+                    }
+                }
+                Err(e) => {
+                    self.workspace_reviews.deny_session(&label);
+                    return Err(e);
+                }
+            }
+        } else {
+            self.scheduler_ui.current_runner()?.approve(review, true)?;
+        }
         self.scheduler_ui.refresh()
     }
     fn task_cancel_active(&mut self, id: &str, token: &str) -> Result<()> {
+        if let Some((owner, label)) = self.scheduler_ui.workspace_sessions.get(token) {
+            anyhow::ensure!(owner == id, "Attempt owner mismatch");
+            self.workspace_reviews.deny_session(label);
+        }
         self.scheduler_ui.current_runner()?.cancel(id, token)?;
         self.scheduler_ui.refresh()
     }
@@ -527,6 +870,8 @@ impl AgentWindow {
                 .child(muted(i18n::text("study.task.preparing")))
         } else if let Some(review) = &state.review {
             self.render_task_launch_review(review, cx)
+        } else if let Some(form) = &state.grant_form {
+            self.render_task_grants(form, cx)
         } else if let Some(f) = &state.form {
             self.render_task_form(f, cx)
         } else if let Some(m) = &state.mutation {
@@ -902,6 +1247,21 @@ impl AgentWindow {
                         ))
                     }))
                     .children((t.status == TaskStatus::Pending).then(|| {
+                        act(
+                            "task-grant-run",
+                            "shield",
+                            "study.task.grant-tools",
+                            can_run,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if can_run {
+                                let result = this.task_open_grants();
+                                this.scheduler_ui.report(result);
+                                cx.notify();
+                            }
+                        }))
+                    }))
+                    .children((t.status == TaskStatus::Pending).then(|| {
                         act("task-cancel", "close", "study.task.cancel", idle).on_click(
                             cx.listener(|this, _, window, cx| {
                                 this.task_mutation(Mutation::Cancel, window, cx)
@@ -980,6 +1340,106 @@ impl AgentWindow {
                             .map(|o| text_block("study.task.output", o)),
                     ),
             )
+    }
+    fn render_task_grants(&self, form: &TaskGrantForm, cx: &mut Context<Self>) -> Div {
+        let rows = selectable_tools(&form.profile);
+        let literature = rows
+            .iter()
+            .any(|r| r.domain == GrantDomain::Literature && form.selected_tools.contains(r.name));
+        let mut refs = BTreeMap::new();
+        for v in form
+            .snapshot
+            .references
+            .iter()
+            .filter_map(|r| r.current())
+            .filter(|v| v.status == ReferenceStatus::Attached)
+        {
+            refs.entry(v.literature.unit_id.clone())
+                .or_insert_with(|| v.literature.title.clone());
+        }
+        let page = form.page;
+        let pages = refs.len().div_ceil(PAGE).max(1);
+        let ready = grant_options(form).is_ok();
+        let mut groups = div().flex().flex_col().gap_2();
+        for (domain, key) in [
+            (GrantDomain::Project, "study.task.grant-project"),
+            (GrantDomain::Literature, "study.task.grant-literature"),
+            (GrantDomain::Workspace, "study.task.grant-workspace"),
+        ] {
+            let group = rows
+                .iter()
+                .filter(|r| r.domain == domain)
+                .collect::<Vec<_>>();
+            if group.is_empty() {
+                continue;
+            }
+            groups = groups.child(heading(i18n::text(key))).child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .children(group.into_iter().map(|row| {
+                        let name = row.name;
+                        let selected = form.selected_tools.contains(name);
+                        let title = format!(
+                            "{} · {}",
+                            name,
+                            i18n::compact(if row.write {
+                                "study.task.grant-write"
+                            } else {
+                                "study.task.grant-read"
+                            })
+                        );
+                        ds::action(
+                            SharedString::from(format!("task-grant-{name}")),
+                            if selected { "check" } else { "add" },
+                            i18n::selected(i18n::data(title), selected),
+                            true,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            if let Some(draft) = this.scheduler_ui.grant_form.as_mut() {
+                                if !draft.selected_tools.remove(name) {
+                                    draft.selected_tools.insert(name.into());
+                                }
+                                if !selectable_tools(&draft.profile).iter().any(|r| {
+                                    r.domain == GrantDomain::Literature
+                                        && draft.selected_tools.contains(r.name)
+                                }) {
+                                    draft.selected_refs.clear();
+                                }
+                                cx.notify();
+                            }
+                        }))
+                    })),
+            );
+        }
+        div().flex_1().min_h_0().min_w_0().flex().flex_col()
+            .child(div().id("task-grants-scroll").flex_1().min_h_0().overflow_y_scroll().p_3().flex().flex_col().gap_2()
+                .child(heading(i18n::text("study.task.grant-choose")))
+                .child(muted(format!("{} · r{} · {} · r{}",approval_visible(&form.profile.name),form.profile.revision,form.task_id,form.task_revision)))
+                .child(muted(format!("{} · {} · r{}",approval_visible(&form.project.name),form.project.id,form.project.generation)))
+                .child(muted(i18n::text("study.task.grant-hint")))
+                .child(groups)
+                .children(literature.then(||div().flex().flex_col().gap_2().border_t_1().border_color(rgb(ds::LINE)).pt_2()
+                    .child(div().flex().items_center().gap_2().flex_wrap().child(heading(i18n::text("study.task.grant-refs"))).child(muted(format!("{} / {}",form.selected_refs.len(),refs.len())))
+                        .child(act("task-grant-ref-all","check","study.task.grant-all",!refs.is_empty()&&refs.len()<=litshop_research::MAX_RESEARCH_SCOPE_ITEMS).on_click(cx.listener(|this,_,_,cx|{
+                            if let Some(f)=this.scheduler_ui.grant_form.as_mut(){let ids=attached_ref_ids(&f.snapshot);if ids.len()<=litshop_research::MAX_RESEARCH_SCOPE_ITEMS{f.selected_refs=ids;cx.notify();}}
+                        })))
+                        .child(act("task-grant-ref-clear","close","study.task.grant-clear",true).on_click(cx.listener(|this,_,_,cx|{if let Some(f)=this.scheduler_ui.grant_form.as_mut(){f.selected_refs.clear();cx.notify();}}))))
+                    .children(refs.iter().enumerate().skip(page*PAGE).take(PAGE).map(|(index,(id,title))|{
+                        let id=id.clone();let selected=form.selected_refs.contains(&id);let id_label=id.clone();
+                        div().min_w_0().flex().items_center().gap_2().child(ds::action(("task-grant-reference",index),if selected{"check"}else{"add"},i18n::selected(i18n::action("study.task.grant-ref-select"),selected),true).on_click(cx.listener(move|this,_,_,cx|{
+                            if let Some(f)=this.scheduler_ui.grant_form.as_mut(){if !f.selected_refs.remove(&id)&&f.selected_refs.len()<litshop_research::MAX_RESEARCH_SCOPE_ITEMS{f.selected_refs.insert(id.clone());}cx.notify();}
+                        }))).child(div().min_w_0().flex_1().text_sm().child(approval_visible(title))).child(div().text_xs().text_color(rgb(ds::MUTED)).child(id_label))
+                    }))
+                    .children((pages>1).then(||div().flex().justify_center().items_center().gap_1()
+                        .child(act("task-grant-prev","chevron-left","study.previous",page>0).on_click(cx.listener(|this,_,_,cx|{if let Some(f)=this.scheduler_ui.grant_form.as_mut(){f.page=f.page.saturating_sub(1);cx.notify();}})))
+                        .child(muted(format!("{}/{}",page+1,pages)))
+                        .child(act("task-grant-next","chevron-right","study.next",page+1<pages).on_click(cx.listener(move|this,_,_,cx|{if let Some(f)=this.scheduler_ui.grant_form.as_mut(){f.page=(f.page+1).min(pages-1);cx.notify();}})))))))
+                .child(muted(i18n::text("study.task.grant-mutation-hint"))))
+            .child(div().h(px(48.)).p_2().flex().items_center().justify_end().gap_2().border_t_1().border_color(rgb(ds::LINE))
+                .child(act("task-grants-deny","close","study.cancel",true).on_click(cx.listener(|this,_,_,cx|{this.scheduler_ui.grant_form=None;this.scheduler_ui.error=None;cx.notify();})))
+                .child(act("task-grants-review","shield","study.task.grant-review",ready).on_click(cx.listener(|this,_,_,cx|{let r=this.task_prepare_grants();this.scheduler_ui.report(r);cx.notify();}))))
     }
     fn render_task_form(&self, f: &TaskForm, cx: &mut Context<Self>) -> Div {
         let state = &self.scheduler_ui;
@@ -1200,6 +1660,13 @@ impl AgentWindow {
     }
     fn render_task_launch_review(&self, r: &StudyAttemptReview, cx: &mut Context<Self>) -> Div {
         let task = r.task();
+        let token = self
+            .scheduler_ui
+            .review_token
+            .as_ref()
+            .expect("attempt review token")
+            .clone();
+        let deny_token = token.clone();
         let launch = r.launch();
         let profile = launch.profile();
         div()
@@ -1264,9 +1731,49 @@ impl AgentWindow {
                             profile.persistent_auth_home
                         ),
                     ))
+                    .children(r.research().map(|scope| {
+                        text_block(
+                            "study.task.grant-summary",
+                            &format!(
+                                "{} · {} · r{}",
+                                scope.project_root.display(),
+                                scope.project_id,
+                                scope.project_generation
+                            ),
+                        )
+                    }))
+                    .children(r.research().map(|scope| {
+                        text_block(
+                            "study.task.scope",
+                            &serde_json::to_string_pretty(&scope.owner_scope).unwrap_or_default(),
+                        )
+                    }))
+                    .children(
+                        r.research()
+                            .and_then(|scope| scope.owner_project.as_ref())
+                            .map(|v| {
+                                text_block(
+                                    "study.task.project-disclosure",
+                                    &serde_json::to_string_pretty(v).unwrap_or_default(),
+                                )
+                            }),
+                    )
+                    .children(r.research().map(|scope| {
+                        text_block("study.task.system-instructions", scope.system_prompt)
+                    }))
+                    .children(r.research().map(|scope| {
+                        text_block(
+                            "study.task.tool-definitions",
+                            &serde_json::to_string_pretty(&scope.definitions).unwrap_or_default(),
+                        )
+                    }))
                     .child(text_block(
                         "study.task.scope",
-                        i18n::text("study.task.scope-value"),
+                        i18n::text(if r.research().is_some() {
+                            "study.task.granted-scope-value"
+                        } else {
+                            "study.task.scope-value"
+                        }),
                     ))
                     .child(text_block("study.task.outbound", r.prompt()))
                     .child(muted(i18n::text("study.task.review-hint"))),
@@ -1283,8 +1790,8 @@ impl AgentWindow {
                     .border_color(rgb(ds::LINE))
                     .child(
                         act("task-review-deny", "close", "study.cancel", true).on_click(
-                            cx.listener(|this, _, _, cx| {
-                                let result = this.task_approve_review(false);
+                            cx.listener(move |this, _, _, cx| {
+                                let result = this.task_approve_review(&deny_token, false);
                                 this.scheduler_ui.report(result);
                                 cx.notify();
                             }),
@@ -1297,8 +1804,8 @@ impl AgentWindow {
                             "study.task.confirm-run",
                             true,
                         )
-                        .on_click(cx.listener(|this, _, _, cx| {
-                            let result = this.task_approve_review(true);
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            let result = this.task_approve_review(&token, true);
                             this.scheduler_ui.report(result);
                             cx.notify();
                         })),
@@ -1484,5 +1991,111 @@ mod tests {
         p.update_metadata(initial.generation, "Changed", "")
             .unwrap();
         assert!(board.assert_project().is_err());
+    }
+    #[test]
+    fn scheduled_grant_selection_is_empty_by_default_and_cannot_exceed_ceiling() -> Result<()> {
+        use litshop_research::study_project::LiteratureSnapshot;
+        let td = tempfile::tempdir()?;
+        let library = td.path().join("library");
+        let mut lib = litshop_core::Library::open(&library)?;
+        let allowed = lib.create("Attached witness")?;
+        let missing = lib.create("Missing witness")?;
+        let foreign = lib.create("Unassociated witness")?;
+        let project = StudyProject::create(&td.path().join("projects"), &library, "Study", "")?;
+        let snapshot = project.snapshot()?;
+        let snapshot = project.link(
+            snapshot.generation,
+            LiteratureSnapshot::from_manifest(&lib.load(&allowed)?)?,
+        )?;
+        let snapshot = project.link(
+            snapshot.generation,
+            LiteratureSnapshot::from_manifest(&lib.load(&missing)?)?,
+        )?;
+        let missing_ref = snapshot
+            .references
+            .iter()
+            .find(|r| r.current().is_some_and(|v| v.literature.unit_id == missing))
+            .unwrap()
+            .id
+            .clone();
+        let snapshot = project.mark_missing(snapshot.generation, &missing_ref)?;
+        let mut profile = AgentProfile::new("Synthetic".into(), td.path().join("agent.exe"))?;
+        profile.research_access = ResearchAccess::ReadWrite;
+        profile.research_tools = Some(
+            [
+                "get_study_project",
+                "get_item",
+                "add_note",
+                "add_item",
+                "list_workspace",
+                "write_workspace_file",
+            ]
+            .into_iter()
+            .map(str::to_owned)
+            .collect(),
+        );
+        let names = selectable_tools(&profile)
+            .into_iter()
+            .map(|r| r.name)
+            .collect::<BTreeSet<_>>();
+        assert_eq!(
+            names,
+            BTreeSet::from([
+                "get_study_project",
+                "get_item",
+                "list_workspace",
+                "write_workspace_file"
+            ])
+        );
+        let mut form = TaskGrantForm {
+            task_id: "attempt".into(),
+            task_revision: 1,
+            profile,
+            project: project_review::ProjectBinding::from_snapshot(project.root(), &snapshot),
+            snapshot,
+            selected_tools: BTreeSet::new(),
+            selected_refs: BTreeSet::new(),
+            page: 0,
+        };
+        assert!(grant_options(&form).is_err());
+        form.selected_tools.insert("get_study_project".into());
+        assert_eq!(
+            grant_options(&form)?,
+            (
+                ResearchMode::NativeRead,
+                ResearchScopeChoice::ProjectOnly,
+                false
+            )
+        );
+        form.selected_tools.insert("get_item".into());
+        assert!(grant_options(&form).is_err());
+        form.selected_refs = BTreeSet::from([missing]);
+        assert!(grant_options(&form).is_err());
+        form.selected_refs = BTreeSet::from([foreign]);
+        assert!(grant_options(&form).is_err());
+        form.selected_refs = BTreeSet::from([allowed]);
+        assert_eq!(
+            grant_options(&form)?,
+            (
+                ResearchMode::NativeRead,
+                ResearchScopeChoice::Selected,
+                false
+            )
+        );
+        form.selected_tools.insert("write_workspace_file".into());
+        assert_eq!(
+            grant_options(&form)?,
+            (
+                ResearchMode::NativeWrite,
+                ResearchScopeChoice::Selected,
+                true
+            )
+        );
+        form.selected_tools.insert("add_note".into());
+        assert!(grant_options(&form).is_err());
+        form.selected_tools.remove("add_note");
+        form.profile.research_transport = ResearchTransport::Xml;
+        assert!(grant_options(&form).is_err());
+        Ok(())
     }
 }

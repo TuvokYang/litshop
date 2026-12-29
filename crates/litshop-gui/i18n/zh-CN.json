@@ -63,6 +63,62 @@
     "compact": "历史",
     "full": "读取已审阅引用的保留历史"
   },
+  "workspace.review.scope": {
+    "compact": "空间",
+    "full": "授权项目工作区"
+  },
+  "workspace.review.required": {
+    "compact": "授权",
+    "full": "工作区必须独立审阅授权。"
+  },
+  "workspace.review.no-tools": {
+    "compact": "工具",
+    "full": "当前模式及 Agent 配置没有可用的工作区工具。"
+  },
+  "workspace.review.action": {
+    "compact": "变更",
+    "full": "工作区变更"
+  },
+  "workspace.review.warning": {
+    "compact": "审阅",
+    "full": "核对路径、哈希及完整内容；仅确认本次变更。"
+  },
+  "workspace.review.expired": {
+    "compact": "过期",
+    "full": "授权已撤销或过期；不会执行该变更。"
+  },
+  "workspace.review.open": {
+    "compact": "审阅",
+    "full": "打开工作区变更审阅"
+  },
+  "agent.tool.workspace-list": {
+    "compact": "目录",
+    "full": "工作区目录"
+  },
+  "agent.tool.workspace-read": {
+    "compact": "读取",
+    "full": "读取工作区文件"
+  },
+  "agent.tool.workspace-mkdir": {
+    "compact": "建夹",
+    "full": "创建工作区目录"
+  },
+  "agent.tool.workspace-write": {
+    "compact": "写入",
+    "full": "写入工作区文件"
+  },
+  "agent.tool.workspace-delete": {
+    "compact": "删除",
+    "full": "删除工作区文件"
+  },
+  "agent.tool.workspace-history": {
+    "compact": "记录",
+    "full": "工作区变更记录"
+  },
+  "agent.tool.workspace-restore": {
+    "compact": "恢复",
+    "full": "恢复工作区文件"
+  },
   "research.scope.library": {
     "compact": "全库",
     "full": "全部当前文献"
@@ -8386,5 +8442,93 @@
   "study.task.timeout": {
     "compact": "超时",
     "full": "Agent 超时秒数"
+  },
+  "study.task.grant-tools": {
+    "compact": "工具",
+    "full": "仅为本次任务选择原生工具"
+  },
+  "study.task.grant-choose": {
+    "compact": "工具",
+    "full": "选择本次任务工具"
+  },
+  "study.task.grant-empty": {
+    "compact": "未选",
+    "full": "请至少选择一项工具，或使用无工具的运行。"
+  },
+  "study.task.grant-unavailable": {
+    "compact": "拒绝",
+    "full": "此配置未允许原生项目、文献读取或工作区工具。"
+  },
+  "study.task.grant-project": {
+    "compact": "项目",
+    "full": "审查后的项目及保留文献元数据"
+  },
+  "study.task.grant-literature": {
+    "compact": "文献",
+    "full": "只读选定的已关联文献"
+  },
+  "study.task.grant-workspace": {
+    "compact": "工作",
+    "full": "审查后的项目工作区"
+  },
+  "study.task.grant-read": {
+    "compact": "读取",
+    "full": "读取权限"
+  },
+  "study.task.grant-write": {
+    "compact": "写入",
+    "full": "每次写入必须单独授权"
+  },
+  "study.task.grant-hint": {
+    "compact": "说明",
+    "full": "只有下一次精确启动审查获准才授予工具权限；不会复用此选择。"
+  },
+  "study.task.grant-refs": {
+    "compact": "文献",
+    "full": "选择允许读取的已关联文献 ID"
+  },
+  "study.task.refs-required": {
+    "compact": "范围",
+    "full": "使用文献读取工具前请选择已关联文献。"
+  },
+  "study.task.grant-all": {
+    "compact": "全选",
+    "full": "在检查上限内选中全部已关联文献"
+  },
+  "study.task.grant-clear": {
+    "compact": "清空",
+    "full": "清除已选文献"
+  },
+  "study.task.grant-ref-select": {
+    "compact": "选择",
+    "full": "切换此已关联文献 ID"
+  },
+  "study.task.grant-mutation-hint": {
+    "compact": "说明",
+    "full": "此处项目和文献工具只读。工作区每次变更都需单独授权。"
+  },
+  "study.task.grant-review": {
+    "compact": "审查",
+    "full": "准备本次精确任务审查"
+  },
+  "study.task.grant-summary": {
+    "compact": "项目",
+    "full": "精确项目根目录、标识及版本（仅本地显示）"
+  },
+  "study.task.project-disclosure": {
+    "compact": "数据",
+    "full": "精确审查的保留项目数据（仅本地显示）"
+  },
+  "study.task.system-instructions": {
+    "compact": "指令",
+    "full": "精确原生工具系统指令"
+  },
+  "study.task.tool-definitions": {
+    "compact": "工具",
+    "full": "精确原生工具定义"
+  },
+  "study.task.granted-scope-value": {
+    "compact": "范围",
+    "full": "只为本次任务授予精确审查的原生工具。项目与文献只读；工作区变更需单独授权。禁止 ACP 直接文件、终端和 MCP；临时工作目录不是操作系统沙箱。"
   }
 }
