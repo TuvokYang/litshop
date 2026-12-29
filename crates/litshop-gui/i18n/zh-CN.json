@@ -7504,5 +7504,189 @@
   "agent.catalog.review-route-note": {
     "compact": "代理",
     "full": "Agent 可忽略环境代理；不是沙箱。"
+  },
+  "study.projects": {
+    "compact": "项目",
+    "full": "研究项目"
+  },
+  "study.conversations": {
+    "compact": "会话",
+    "full": "研究会话"
+  },
+  "study.busy": {
+    "compact": "处理",
+    "full": "正在处理项目"
+  },
+  "study.worker-failed": {
+    "compact": "失败",
+    "full": "项目操作未完成，请重试"
+  },
+  "study.saved": {
+    "compact": "已存",
+    "full": "项目已保存"
+  },
+  "study.finish-form": {
+    "compact": "编辑",
+    "full": "请先保存或取消编辑"
+  },
+  "study.not-found": {
+    "compact": "未见",
+    "full": "未找到研究项目"
+  },
+  "study.name-required": {
+    "compact": "名称",
+    "full": "项目名称不能为空"
+  },
+  "study.stale": {
+    "compact": "过期",
+    "full": "项目已被修改，请重新载入后重试"
+  },
+  "study.selection-limit": {
+    "compact": "选择",
+    "full": "请选择 1 至 128 个文献单元"
+  },
+  "study.source-unavailable": {
+    "compact": "缺失",
+    "full": "文献源不可用或不再是当前版本"
+  },
+  "study.create": {
+    "compact": "新建",
+    "full": "新建研究项目"
+  },
+  "study.edit": {
+    "compact": "编辑",
+    "full": "编辑研究项目"
+  },
+  "study.name": {
+    "compact": "名称",
+    "full": "项目名称"
+  },
+  "study.description": {
+    "compact": "简介",
+    "full": "研究简介"
+  },
+  "study.cancel": {
+    "compact": "取消",
+    "full": "取消编辑"
+  },
+  "study.save": {
+    "compact": "保存",
+    "full": "保存项目"
+  },
+  "study.reload": {
+    "compact": "刷新",
+    "full": "重新载入项目"
+  },
+  "study.unavailable-count": {
+    "compact": "异常",
+    "full": "{count} 个项目无法读取"
+  },
+  "study.empty": {
+    "compact": "空白",
+    "full": "尚无研究项目"
+  },
+  "study.choose": {
+    "compact": "选择",
+    "full": "选择研究项目"
+  },
+  "study.ref.attached": {
+    "compact": "关联",
+    "full": "已关联"
+  },
+  "study.ref.missing": {
+    "compact": "缺失",
+    "full": "源文献缺失"
+  },
+  "study.ref.detached": {
+    "compact": "解除",
+    "full": "已解除关联"
+  },
+  "study.event.link": {
+    "compact": "关联",
+    "full": "关联文献"
+  },
+  "study.event.refresh": {
+    "compact": "更新",
+    "full": "更新文献快照"
+  },
+  "study.event.replace": {
+    "compact": "替换",
+    "full": "替换关联文献"
+  },
+  "study.event.missing": {
+    "compact": "缺失",
+    "full": "标记缺失"
+  },
+  "study.event.detach": {
+    "compact": "解除",
+    "full": "解除关联"
+  },
+  "study.workspace": {
+    "compact": "工作",
+    "full": "独立工作区"
+  },
+  "study.copy": {
+    "compact": "复制",
+    "full": "复制工作区路径"
+  },
+  "study.references": {
+    "compact": "文献",
+    "full": "关联文献"
+  },
+  "study.selection-count": {
+    "compact": "已选",
+    "full": "已选 {count} 项"
+  },
+  "study.link-selected": {
+    "compact": "关联",
+    "full": "关联当前选中的文献"
+  },
+  "study.no-references": {
+    "compact": "空白",
+    "full": "暂无关联文献"
+  },
+  "study.previous": {
+    "compact": "上页",
+    "full": "上一页文献"
+  },
+  "study.next": {
+    "compact": "下页",
+    "full": "下一页文献"
+  },
+  "study.history": {
+    "compact": "历史",
+    "full": "关联历史"
+  },
+  "study.actions": {
+    "compact": "操作",
+    "full": "文献关联操作"
+  },
+  "study.refresh-reference": {
+    "compact": "更新",
+    "full": "更新当前文献快照"
+  },
+  "study.mark-missing": {
+    "compact": "缺失",
+    "full": "标记源文献缺失"
+  },
+  "study.detach-reference": {
+    "compact": "解除",
+    "full": "解除关联并保留文献信息"
+  },
+  "study.replace-reference": {
+    "compact": "替换",
+    "full": "使用选中的文献替换关联"
+  },
+  "study.unit": {
+    "compact": "单元",
+    "full": "文献单元"
+  },
+  "study.revision": {
+    "compact": "版本",
+    "full": "文献版本"
+  },
+  "study.reference-limit": {
+    "compact": "上限",
+    "full": "关联文献数已达上限"
   }
 }

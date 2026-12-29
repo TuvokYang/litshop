@@ -7504,5 +7504,189 @@
   "agent.catalog.review-route-note": {
     "compact": "Proxy",
     "full": "Agents may ignore environment proxies; not a sandbox."
+  },
+  "study.projects": {
+    "compact": "Projects",
+    "full": "Research projects"
+  },
+  "study.conversations": {
+    "compact": "Chats",
+    "full": "Research conversations"
+  },
+  "study.busy": {
+    "compact": "Working",
+    "full": "Processing research project"
+  },
+  "study.worker-failed": {
+    "compact": "Failed",
+    "full": "Project operation did not complete. Retry."
+  },
+  "study.saved": {
+    "compact": "Saved",
+    "full": "Project saved"
+  },
+  "study.finish-form": {
+    "compact": "Editing",
+    "full": "Save or cancel the current edit first."
+  },
+  "study.not-found": {
+    "compact": "Missing",
+    "full": "Research project not found"
+  },
+  "study.name-required": {
+    "compact": "Name",
+    "full": "Project name is required"
+  },
+  "study.stale": {
+    "compact": "Stale",
+    "full": "Project changed. Reload it before retrying."
+  },
+  "study.selection-limit": {
+    "compact": "Selection",
+    "full": "Select 1 to 128 literature units"
+  },
+  "study.source-unavailable": {
+    "compact": "Missing",
+    "full": "Literature source unavailable or no longer current"
+  },
+  "study.create": {
+    "compact": "Create",
+    "full": "Create research project"
+  },
+  "study.edit": {
+    "compact": "Edit",
+    "full": "Edit research project"
+  },
+  "study.name": {
+    "compact": "Name",
+    "full": "Project name"
+  },
+  "study.description": {
+    "compact": "Description",
+    "full": "Research description"
+  },
+  "study.cancel": {
+    "compact": "Cancel",
+    "full": "Cancel edit"
+  },
+  "study.save": {
+    "compact": "Save",
+    "full": "Save project"
+  },
+  "study.reload": {
+    "compact": "Reload",
+    "full": "Reload projects"
+  },
+  "study.unavailable-count": {
+    "compact": "Unavailable",
+    "full": "{count} projects could not be loaded"
+  },
+  "study.empty": {
+    "compact": "Empty",
+    "full": "No research projects"
+  },
+  "study.choose": {
+    "compact": "Choose",
+    "full": "Select a project"
+  },
+  "study.ref.attached": {
+    "compact": "Linked",
+    "full": "Linked"
+  },
+  "study.ref.missing": {
+    "compact": "Missing",
+    "full": "Source missing"
+  },
+  "study.ref.detached": {
+    "compact": "Detached",
+    "full": "Detached"
+  },
+  "study.event.link": {
+    "compact": "Linked",
+    "full": "Literature linked"
+  },
+  "study.event.refresh": {
+    "compact": "Refreshed",
+    "full": "Citation snapshot refreshed"
+  },
+  "study.event.replace": {
+    "compact": "Replaced",
+    "full": "Source replaced"
+  },
+  "study.event.missing": {
+    "compact": "Missing",
+    "full": "Marked missing"
+  },
+  "study.event.detach": {
+    "compact": "Detached",
+    "full": "Detached"
+  },
+  "study.workspace": {
+    "compact": "Workspace",
+    "full": "Independent workspace"
+  },
+  "study.copy": {
+    "compact": "Copy",
+    "full": "Copy workspace path"
+  },
+  "study.references": {
+    "compact": "References",
+    "full": "Literature references"
+  },
+  "study.selection-count": {
+    "compact": "Selected",
+    "full": "{count} selected"
+  },
+  "study.link-selected": {
+    "compact": "Link",
+    "full": "Link selected literature"
+  },
+  "study.no-references": {
+    "compact": "Empty",
+    "full": "No linked literature"
+  },
+  "study.previous": {
+    "compact": "Previous",
+    "full": "Previous reference page"
+  },
+  "study.next": {
+    "compact": "Next",
+    "full": "Next reference page"
+  },
+  "study.history": {
+    "compact": "History",
+    "full": "Reference history"
+  },
+  "study.actions": {
+    "compact": "Actions",
+    "full": "Reference actions"
+  },
+  "study.refresh-reference": {
+    "compact": "Refresh",
+    "full": "Refresh citation snapshot"
+  },
+  "study.mark-missing": {
+    "compact": "Missing",
+    "full": "Mark source missing"
+  },
+  "study.detach-reference": {
+    "compact": "Detach",
+    "full": "Detach and keep citation"
+  },
+  "study.replace-reference": {
+    "compact": "Replace",
+    "full": "Replace with selected literature"
+  },
+  "study.unit": {
+    "compact": "Unit",
+    "full": "Literature unit"
+  },
+  "study.revision": {
+    "compact": "Revision",
+    "full": "Literature revision"
+  },
+  "study.reference-limit": {
+    "compact": "Limit",
+    "full": "Reference limit reached"
   }
 }

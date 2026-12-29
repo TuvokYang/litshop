@@ -1,6 +1,7 @@
 mod continuation;
 mod pdf_commands;
 mod plugin_review_commands;
+mod study_commands;
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use clap::{Parser, Subcommand};
 use litshop_core::Library;
@@ -39,6 +40,11 @@ enum DesktopDirection {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Independent study projects, associations and durable task plans.
+    Study {
+        #[command(subcommand)]
+        command: study_commands::StudyCommand,
+    },
     /// Create/open a native library and rebuild its index.
     Init,
     /// Create a new self-contained literature unit.
@@ -1716,6 +1722,7 @@ fn main() -> Result<()> {
         None => litshop_core::default_library_root()?,
     };
     match &cli.command {
+        Command::Study { command } => return study_commands::run(&root, command),
         Command::DavAncestryPlan {
             id,
             url,
@@ -4921,7 +4928,8 @@ fn main() -> Result<()> {
         | Command::DavDirectReclaimVerify { .. }
         | Command::DavReclaimVerify { .. }
         | Command::DavReclaimBackupPlan { .. }
-        | Command::DavReclaimRestore { .. } => unreachable!(),
+        | Command::DavReclaimRestore { .. }
+        | Command::Study { .. } => unreachable!(),
     }
     Ok(())
 }

@@ -10,3 +10,10 @@ V106: project name and Cargo package names updated; locked Linux CLI/Core/resear
 - File selection: separate helper process with cancellation, bounded lifetime and independent manual-path fallback; library writes remain with the app's existing writer. Linux native GUI exercised both the real chooser and manual fallback with two verified persisted attachments.
 - Linux actual official CLI installations and ACP v1 initialize verified for all four presets. Authentication and real model turns were not exercised. Windows x64 cross-build is not native desktop acceptance.
 - The research workspace scheduler, expanded native tool dispatcher, MXC sandbox and provider research connectors are subsequent milestones, not included in this alpha. See [VERSIONING.md](VERSIONING.md) for development and release branch policy.
+
+## 0.1.0-alpha.2 — study project and tool foundations
+
+- Independent study projects and a compact owner-facing Research project manager, with immutable citation history across missing, replaced or detached links.
+- Durable shared task plan and DAG claim engine with atomic history, revision/attempt fencing and interrupted-process recovery; owner CLI supports actual manual plans and results.
+- Typed nine-tool native literature registry, duplicate-safe ACP/ XML JSON boundary, separate explicitly reviewed three-tool project provider, and Linux-only reviewed workspace file operations with recoverable deletion/overwrites.
+- Project provider, workspace file provider and scheduler are not yet connected to automatic ACP Agent execution. Windows native desktop and Windows mediated workspace file I/O remain unverified/unavailable respectively. See [study projects and task plans](STUDY_PROJECTS.md).

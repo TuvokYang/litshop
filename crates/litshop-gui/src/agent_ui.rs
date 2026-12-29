@@ -346,6 +346,7 @@ pub(super) struct AgentWindow{
     #[cfg(target_os="linux")]
     managed_root_form:Option<(String,Entity<InputState>)>,
     catalog:catalog_ui::CatalogUi,
+    project_ui:study_project_ui::ProjectUi,
     registry:AgentRegistry,
     registry_error:Option<String>,
     conversations:BTreeMap<String,Conversation>,
@@ -405,7 +406,7 @@ impl AgentWindow{
             #[cfg(target_os="linux")] managed_preview:None,
             #[cfg(target_os="linux")] managed_restore_preview:None,
             #[cfg(target_os="linux")] verification:None,
-            #[cfg(target_os="linux")] managed_root_form:None,catalog:catalog_ui::CatalogUi::default(),registry,registry_error,
+            #[cfg(target_os="linux")] managed_root_form:None,catalog:catalog_ui::CatalogUi::default(),project_ui:study_project_ui::ProjectUi::default(),registry,registry_error,
             conversations:BTreeMap::from([("1".into(),conversation)]),active:"1".into(),
             next_id:2,config_open:false,form,settings_page:SettingsPage::Connection,profile_search,_profile_search_subscription:profile_search_subscription,profile_probes:BTreeMap::new(),settings_notice:None,floating,sidebar_collapsed:floating,error:None,review:None,launch_review_job:None,auth_tx,auth_rx,auth_pending:VecDeque::new(),closing:Arc::new(AtomicBool::new(false)),reviewed_history:None,test_review:false,test_return:None,closing_conversations:BTreeSet::new()};
         this.config_open=this.registry.profiles.is_empty();
@@ -868,6 +869,7 @@ impl AgentWindow{
     }
     fn poll(&mut self)->bool{
         let mut changed=self.catalog.poll();
+        changed|=self.project_ui.poll();
         changed|=self.poll_launch_review();
         #[cfg(target_os="linux")] {changed|=self.poll_verification();}
         while let Ok(review)=self.auth_rx.try_recv(){
@@ -1304,7 +1306,8 @@ impl Render for AgentWindow{
                 }))
              }))
             .child(div().flex_1()));
-        let body=if !self.auth_pending.is_empty(){self.render_auth(cx)}else if let Some((_,_,text,token))=&self.review{self.render_review(text,token,cx)}
+        let project_visible=self.project_ui.is_open()&&!self.project_navigation_blocked();
+        let body=if project_visible{self.render_study_projects(f32::from(window.viewport_size().width)<760.,cx)}else if !self.auth_pending.is_empty(){self.render_auth(cx)}else if let Some((_,_,text,token))=&self.review{self.render_review(text,token,cx)}
                  else if self.active_launch_review(){self.render_pending_launch_review(cx)}
                  else if self.config_open&&self.catalog.has_dialog(){self.render_catalog_dialog(cx)}
                  else if self.config_open{self.render_config(f32::from(window.viewport_size().width)<760.,cx)}else if self.conversations.get(&self.active).is_some_and(|c|c.xml_pending.is_some()||c.xml_result.is_some()||c.xml_worker.is_some()){self.render_xml(cx)}else{
@@ -1322,7 +1325,8 @@ impl Render for AgentWindow{
                 this.report(Ok(()),cx);
             })))))
 
-         .child(div().flex_1().min_h_0().flex().children((!self.sidebar_collapsed&&!self.config_open&&!self.active_launch_review()).then_some(side)).child(body))
+         .children((!self.floating&&!self.project_navigation_blocked()).then(||self.render_project_navigation(cx)))
+         .child(div().flex_1().min_h_0().flex().children((!project_visible&&!self.sidebar_collapsed&&!self.config_open&&!self.active_launch_review()).then_some(side)).child(body))
          .children(self.error.as_ref().map(|e|div().max_h(px(100.)).id("agent-error").overflow_y_scroll().p_2().text_sm().text_color(rgb(0xB42318)).child(e.clone())))
     }
 }
@@ -1336,6 +1340,8 @@ mod settings_view;
 mod catalog_ui;
 #[path="agent_review_view.rs"]
 mod agent_review_view;
+#[path="study_project_ui.rs"]
+mod study_project_ui;
 #[path="agent_owned_window.rs"]
 mod owned_window;
 pub(super) fn open_agent_window(floating:bool,source:String,library_root:PathBuf,cx:&mut App)->Result<()>{
