@@ -2,28 +2,210 @@
 use anyhow::Result;
 use std::{env, path::PathBuf};
 
+pub const MAX_LIBRARY_LOCATIONS: usize = 256;
+
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct LibraryLocationProfile {
+    pub label: String,
+    pub root: PathBuf,
+}
+
+#[derive(Default, Debug)]
+pub struct LibraryLocationConfig {
+    pub profiles: Vec<LibraryLocationProfile>,
+    pub preferred: Option<PathBuf>,
+}
+
+/// Per-user shared GUI/CLI location file. A missing configuration environment
+/// leaves the existing platform fallback available.
+pub fn library_location_config_path() -> Option<PathBuf> {
+    #[cfg(target_os = "windows")]
+    {
+        env::var_os("LOCALAPPDATA")
+            .filter(|v| !v.is_empty())
+            .map(|p| PathBuf::from(p).join("litshop/profiles.json"))
+    }
+    #[cfg(not(target_os = "windows"))]
+    {
+        env::var_os("XDG_CONFIG_HOME")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                env::var_os("HOME")
+                    .filter(|v| !v.is_empty())
+                    .map(|p| PathBuf::from(p).join(".config"))
+            })
+            .map(|p| p.join("litshop/profiles.json"))
+    }
+}
+
+fn ordinary_config(m: &std::fs::Metadata) -> bool {
+    if !m.is_file() || m.file_type().is_symlink() {
+        return false;
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        if m.file_attributes() & 0x400 != 0 {
+            return false;
+        }
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        if m.nlink() != 1 {
+            return false;
+        }
+    }
+    true
+}
+
+/// Read the legacy v1 remembered list or the v2 selected default; never open
+/// a library or write this per-user file during resolution.
+pub fn read_library_location_config_at(path: &std::path::Path) -> Result<LibraryLocationConfig> {
+    use anyhow::{ensure, Context};
+    use std::{fs, io::Read};
+    ensure!(
+        path.is_absolute(),
+        "Library location configuration path is not absolute"
+    );
+    let before = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
+            return Ok(LibraryLocationConfig::default())
+        }
+        Err(e) => return Err(e.into()),
+    };
+    ensure!(
+        ordinary_config(&before) && before.len() <= 1024 * 1024,
+        "Invalid library location configuration"
+    );
+    let mut opts = fs::OpenOptions::new();
+    opts.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt;
+        opts.custom_flags(libc::O_NOFOLLOW);
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        opts.custom_flags(windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    let file = opts.open(path)?;
+    let md = file.metadata()?;
+    ensure!(
+        ordinary_config(&md) && md.len() <= 1024 * 1024,
+        "Invalid library location configuration file"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            before.dev() == md.dev() && before.ino() == md.ino(),
+            "Library location configuration changed during open"
+        );
+    }
+    let mut bytes = vec![];
+    file.take(1024 * 1024 + 1).read_to_end(&mut bytes)?;
+    ensure!(
+        bytes.len() <= 1024 * 1024,
+        "Library location configuration too large"
+    );
+    let value: serde_json::Value = serde_json::from_slice(&bytes)?;
+    let version = value["version"]
+        .as_u64()
+        .context("Missing library location configuration version")?;
+    ensure!(
+        matches!(version, 1 | 2),
+        "Unknown library location configuration format"
+    );
+    let rows = value["profiles"]
+        .as_array()
+        .context("Missing library location list")?;
+    ensure!(
+        rows.len() <= MAX_LIBRARY_LOCATIONS,
+        "Library location list too large"
+    );
+    let mut profiles = vec![];
+    for row in rows {
+        let label = row["label"]
+            .as_str()
+            .filter(|s| !s.is_empty() && s.len() <= 1024)
+            .context("Invalid library label")?
+            .to_owned();
+        let root: PathBuf = serde_json::from_value(row["root"].clone())?;
+        ensure!(root.is_absolute(), "Saved library path is not absolute");
+        profiles.push(LibraryLocationProfile { label, root });
+    }
+    let preferred = if version == 2 {
+        let value = value
+            .get("preferred")
+            .context("Missing preferred library field")?;
+        if value.is_null() {
+            None
+        } else {
+            let root: PathBuf = serde_json::from_value(value.clone())?;
+            ensure!(root.is_absolute(), "Preferred library is not absolute");
+            Some(root)
+        }
+    } else {
+        None
+    };
+    Ok(LibraryLocationConfig {
+        profiles,
+        preferred,
+    })
+}
+
+/// Invalid/stale preferred pointers are a visible error, not permission to
+/// silently create or open a different default library.
+pub fn preferred_library_root_at(path: &std::path::Path) -> Result<Option<PathBuf>> {
+    use anyhow::Context;
+    read_library_location_config_at(path)?
+        .preferred
+        .map(|root| {
+            crate::validate_existing_library_root(&root)
+                .with_context(|| format!("Preferred library unavailable: {}", root.display()))
+        })
+        .transpose()
+}
+
 fn existing_legacy_root(legacy: &[PathBuf]) -> Result<Option<PathBuf>> {
     use anyhow::{ensure, Context};
     for path in legacy {
-        ensure!(path.is_absolute(), "Legacy library location is not absolute; specify an explicit library path");
+        ensure!(
+            path.is_absolute(),
+            "Legacy library location is not absolute; specify an explicit library path"
+        );
         match std::fs::symlink_metadata(path) {
             // Any existing entry reserves the legacy location. Core validates it.
             Ok(_) => return Ok(Some(path.clone())),
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {},
-            Err(e) => return Err(e).with_context(|| format!("Cannot inspect existing library at {}", path.display())),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => {
+                return Err(e).with_context(|| {
+                    format!("Cannot inspect existing library at {}", path.display())
+                })
+            }
         }
     }
     Ok(None)
 }
 
 #[cfg(any(target_os = "windows", test))]
-fn choose_windows_root(legacy: &[PathBuf], documents: impl FnOnce() -> Result<PathBuf>) -> Result<PathBuf> {
+fn choose_windows_root(
+    legacy: &[PathBuf],
+    documents: impl FnOnce() -> Result<PathBuf>,
+) -> Result<PathBuf> {
     use anyhow::ensure;
     if let Some(path) = existing_legacy_root(legacy)? {
         return Ok(path);
     }
     let documents = documents()?;
-    ensure!(documents.is_absolute(), "Windows returned a non-absolute Documents folder; specify an explicit library path");
+    ensure!(
+        documents.is_absolute(),
+        "Windows returned a non-absolute Documents folder; specify an explicit library path"
+    );
     let current = documents.join("litshop");
     let previous = documents.join("LitWorkbench");
     Ok(existing_legacy_root(&[current.clone(), previous])?.unwrap_or(current))
@@ -33,17 +215,41 @@ fn choose_windows_root(legacy: &[PathBuf], documents: impl FnOnce() -> Result<Pa
 mod windows {
     use super::*;
     use anyhow::{ensure, Context};
-    use std::{ffi::{c_void, OsString}, os::windows::ffi::OsStringExt, ptr};
+    use std::{
+        ffi::{c_void, OsString},
+        os::windows::ffi::OsStringExt,
+        ptr,
+    };
 
     #[repr(C)]
-    struct Guid { d1: u32, d2: u16, d3: u16, d4: [u8; 8] }
-    const DOCUMENTS: Guid = Guid { d1: 0xFDD39AD0, d2: 0x238F, d3: 0x46AF, d4: [0xAD,0xB4,0x6C,0x85,0x48,0x03,0x69,0xC7] };
-    const LOCAL_APP_DATA: Guid = Guid { d1: 0xF1B32785, d2: 0x6FBA, d3: 0x4FCF, d4: [0x9D,0x55,0x7B,0x8E,0x7F,0x15,0x70,0x91] };
+    struct Guid {
+        d1: u32,
+        d2: u16,
+        d3: u16,
+        d4: [u8; 8],
+    }
+    const DOCUMENTS: Guid = Guid {
+        d1: 0xFDD39AD0,
+        d2: 0x238F,
+        d3: 0x46AF,
+        d4: [0xAD, 0xB4, 0x6C, 0x85, 0x48, 0x03, 0x69, 0xC7],
+    };
+    const LOCAL_APP_DATA: Guid = Guid {
+        d1: 0xF1B32785,
+        d2: 0x6FBA,
+        d3: 0x4FCF,
+        d4: [0x9D, 0x55, 0x7B, 0x8E, 0x7F, 0x15, 0x70, 0x91],
+    };
     const KF_FLAG_DONT_VERIFY: u32 = 0x4000;
 
     #[link(name = "shell32")]
     unsafe extern "system" {
-        fn SHGetKnownFolderPath(id: *const Guid, flags: u32, token: *mut c_void, path: *mut *mut u16) -> i32;
+        fn SHGetKnownFolderPath(
+            id: *const Guid,
+            flags: u32,
+            token: *mut c_void,
+            path: *mut *mut u16,
+        ) -> i32;
     }
     #[link(name = "ole32")]
     unsafe extern "system" {
@@ -53,46 +259,83 @@ mod windows {
     }
     struct Com(bool);
     impl Drop for Com {
-        fn drop(&mut self) { if self.0 { unsafe { CoUninitialize() } } }
+        fn drop(&mut self) {
+            if self.0 {
+                unsafe { CoUninitialize() }
+            }
+        }
     }
     struct ComPath(*mut u16);
     impl Drop for ComPath {
-        fn drop(&mut self) { if !self.0.is_null() { unsafe { CoTaskMemFree(self.0.cast()) } } }
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                unsafe { CoTaskMemFree(self.0.cast()) }
+            }
+        }
     }
     fn known_folder(id: &Guid, name: &str) -> Result<PathBuf> {
         let hr = unsafe { CoInitializeEx(ptr::null_mut(), 0) };
         // S_OK/S_FALSE increments the apartment refcount; changed mode already has an apartment.
-        ensure!(hr >= 0 || hr as u32 == 0x80010106, "COM initialization failed (0x{:08X}); specify an explicit library path", hr as u32);
+        ensure!(
+            hr >= 0 || hr as u32 == 0x80010106,
+            "COM initialization failed (0x{:08X}); specify an explicit library path",
+            hr as u32
+        );
         let _com = Com(hr >= 0);
         let mut raw = ptr::null_mut();
-        let hr = unsafe { SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY, ptr::null_mut(), &mut raw) };
+        let hr =
+            unsafe { SHGetKnownFolderPath(id, KF_FLAG_DONT_VERIFY, ptr::null_mut(), &mut raw) };
         // Free even on API failure, before COM uninitialization.
         let value = ComPath(raw);
-        ensure!(hr >= 0 && !value.0.is_null(), "Cannot resolve Windows {name} folder (0x{:08X}); specify an explicit library path", hr as u32);
+        ensure!(
+            hr >= 0 && !value.0.is_null(),
+            "Cannot resolve Windows {name} folder (0x{:08X}); specify an explicit library path",
+            hr as u32
+        );
         // A successful call guarantees a NUL-terminated UTF-16 path.
-        let len = (0..32768).find(|&i| unsafe { *value.0.add(i) == 0 }).context("Windows returned an invalid known-folder path")?;
-        let path = PathBuf::from(OsString::from_wide(unsafe { std::slice::from_raw_parts(value.0, len) }));
-        ensure!(path.is_absolute(), "Windows returned a non-absolute {name} path");
+        let len = (0..32768)
+            .find(|&i| unsafe { *value.0.add(i) == 0 })
+            .context("Windows returned an invalid known-folder path")?;
+        let path = PathBuf::from(OsString::from_wide(unsafe {
+            std::slice::from_raw_parts(value.0, len)
+        }));
+        ensure!(
+            path.is_absolute(),
+            "Windows returned a non-absolute {name} path"
+        );
         Ok(path)
     }
 
     pub(super) fn root() -> Result<PathBuf> {
         let local = env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty());
         let mut legacy = Vec::new();
-        if let Some(p) = local.as_ref() { legacy.push(PathBuf::from(p).join("litshop").join("library")); legacy.push(PathBuf::from(p).join("LitWorkbench").join("library")); }
+        if let Some(p) = local.as_ref() {
+            legacy.push(PathBuf::from(p).join("litshop").join("library"));
+            legacy.push(PathBuf::from(p).join("LitWorkbench").join("library"));
+        }
         if let Some(p) = env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
             for name in ["litshop", "LitWorkbench"] {
-                let candidate = PathBuf::from(&p).join("AppData").join("Local").join(name).join("library");
-                if !legacy.contains(&candidate) { legacy.push(candidate); }
+                let candidate = PathBuf::from(&p)
+                    .join("AppData")
+                    .join("Local")
+                    .join(name)
+                    .join("library");
+                if !legacy.contains(&candidate) {
+                    legacy.push(candidate);
+                }
             }
         }
         // Old GUI used USERPROFILE fallback; probe it before a shell lookup.
         if local.is_none() {
-            if let Some(path) = existing_legacy_root(&legacy)? { return Ok(path); }
+            if let Some(path) = existing_legacy_root(&legacy)? {
+                return Ok(path);
+            }
             let base = known_folder(&LOCAL_APP_DATA, "LocalAppData")?;
             for name in ["litshop", "LitWorkbench"] {
                 let alt = base.join(name).join("library");
-                if !legacy.contains(&alt) { legacy.push(alt); }
+                if !legacy.contains(&alt) {
+                    legacy.push(alt);
+                }
             }
         }
         choose_windows_root(&legacy, || known_folder(&DOCUMENTS, "Documents"))
@@ -108,8 +351,15 @@ mod windows {
 
 /// Resolve the platform default. Callers first honor explicit and environment paths.
 pub fn default_library_root() -> Result<PathBuf> {
+    if let Some(config) = library_location_config_path() {
+        if let Some(root) = preferred_library_root_at(&config)? {
+            return Ok(root);
+        }
+    }
     #[cfg(target_os = "windows")]
-    { windows::root() }
+    {
+        windows::root()
+    }
     #[cfg(not(target_os = "windows"))]
     {
         let base = if let Some(base) = env::var_os("XDG_DATA_HOME").filter(|v| !v.is_empty()) {
@@ -121,7 +371,9 @@ pub fn default_library_root() -> Result<PathBuf> {
         };
         let current = base.join("litshop/library");
         let previous = base.join("litworkbench/library");
-        if !base.is_absolute() { return Ok(current); }
+        if !base.is_absolute() {
+            return Ok(current);
+        }
         Ok(existing_legacy_root(&[current.clone(), previous])?.unwrap_or(current))
     }
 }
@@ -143,10 +395,16 @@ mod tests {
         let td = tempfile::tempdir().unwrap();
         let previous = td.path().join("LitWorkbench");
         std::fs::create_dir_all(&previous).unwrap();
-        assert_eq!(choose_windows_root(&[], || Ok(td.path().to_owned())).unwrap(), previous);
+        assert_eq!(
+            choose_windows_root(&[], || Ok(td.path().to_owned())).unwrap(),
+            previous
+        );
         assert!(!td.path().join("litshop").exists());
         std::fs::create_dir_all(td.path().join("litshop")).unwrap();
-        assert_eq!(choose_windows_root(&[], || Ok(td.path().to_owned())).unwrap(), td.path().join("litshop"));
+        assert_eq!(
+            choose_windows_root(&[], || Ok(td.path().to_owned())).unwrap(),
+            td.path().join("litshop")
+        );
     }
     #[test]
     fn existing_legacy_wins_without_resolving_documents() {
@@ -156,7 +414,8 @@ mod tests {
         std::fs::write(legacy.join("sentinel"), b"unchanged").unwrap();
         let docs = td.path().join("Documents/litshop");
         std::fs::create_dir_all(&docs).unwrap();
-        let p = choose_windows_root(&[legacy.clone()], || panic!("must not resolve Documents")).unwrap();
+        let p = choose_windows_root(&[legacy.clone()], || panic!("must not resolve Documents"))
+            .unwrap();
         assert_eq!(p, legacy);
         assert_eq!(std::fs::read(p.join("sentinel")).unwrap(), b"unchanged");
     }
@@ -165,7 +424,10 @@ mod tests {
         let td = tempfile::tempdir().unwrap();
         let old = td.path().join("library");
         std::fs::write(&old, b"not a library").unwrap();
-        assert_eq!(choose_windows_root(&[old.clone()], || panic!()).unwrap(), old);
+        assert_eq!(
+            choose_windows_root(&[old.clone()], || panic!()).unwrap(),
+            old
+        );
         assert!(choose_windows_root(&[], || anyhow::bail!("Known folder failure")).is_err());
         assert!(choose_windows_root(&[PathBuf::from("relative")], || panic!()).is_err());
         assert!(choose_windows_root(&[], || Ok(PathBuf::from("relative"))).is_err());
@@ -176,7 +438,47 @@ mod tests {
         let td = tempfile::tempdir().unwrap();
         let old = td.path().join("library");
         std::os::unix::fs::symlink(td.path().join("missing"), &old).unwrap();
-        assert_eq!(choose_windows_root(&[old.clone()], || panic!()).unwrap(), old);
+        assert_eq!(
+            choose_windows_root(&[old.clone()], || panic!()).unwrap(),
+            old
+        );
         assert!(!old.exists());
+    }
+    #[test]
+    fn preferred_config_shared_resolver_rejects_stale_or_invalid_pointer() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let base = temp.path().canonicalize()?;
+        let path = base.join("profiles.json");
+        assert!(preferred_library_root_at(&path)?.is_none());
+        fs_write(&path, serde_json::json!({"version":1,"profiles":[]}))?;
+        assert!(preferred_library_root_at(&path)?.is_none());
+        let root = base.join("litshop");
+        let lib = crate::Library::open(&root)?;
+        fs_write(
+            &path,
+            serde_json::json!({"version":2,"preferred":root,"profiles":[]}),
+        )?;
+        assert_eq!(
+            preferred_library_root_at(&path)?,
+            Some(lib.root().to_owned())
+        );
+        fs_write(
+            &path,
+            serde_json::json!({"version":2,"preferred":base.join("missing"),"profiles":[]}),
+        )?;
+        assert!(preferred_library_root_at(&path).is_err());
+        assert!(!base.join("missing").exists());
+        fs_write(&path, serde_json::json!({"version":2,"profiles":[]}))?;
+        assert!(preferred_library_root_at(&path).is_err());
+        fs_write(
+            &path,
+            serde_json::json!({"version":2,"preferred":"relative","profiles":[]}),
+        )?;
+        assert!(preferred_library_root_at(&path).is_err());
+        Ok(())
+    }
+    fn fs_write(path: &std::path::Path, value: serde_json::Value) -> Result<()> {
+        std::fs::write(path, serde_json::to_vec(&value)?)?;
+        Ok(())
     }
 }

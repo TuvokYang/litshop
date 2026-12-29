@@ -3864,6 +3864,7 @@ dependencies = [
  "flate2",
  "fs2",
  "hex",
+ "libc",
  "litshop-publication",
  "mime_guess",
  "rusqlite",
@@ -3873,6 +3874,7 @@ dependencies = [
  "tempfile",
  "url",
  "uuid",
+ "windows-sys 0.61.2",
  "zip",
 ]
 

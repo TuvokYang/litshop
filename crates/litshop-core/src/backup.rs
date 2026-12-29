@@ -309,56 +309,61 @@ fn copy_verified_unit(
     sync_tree_directories(dest)?;
     Ok(())
 }
+/// Same authoritative exporter for a held Core writer and a reviewed existing
+/// library inspected under its existing writer lock without opening the index.
+pub(crate) fn export_snapshot_at(root: &Path, dest: &Path) -> Result<LibrarySnapshotCatalog> {
+    let parent = dest
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    ensure!(
+        !fs::canonicalize(parent)?.starts_with(root),
+        "snapshot destination must be outside source library"
+    );
+    let (stage, parent) = make_stage(dest)?;
+    let organization_control = organization::retained_inventory(root)?;
+    let mut catalog = LibrarySnapshotCatalog {
+        format: SNAPSHOT_MAGIC.into(),
+        format_version: if organization_control.is_empty() {
+            SNAPSHOT_VERSION
+        } else {
+            3
+        },
+        snapshot_id: Uuid::new_v4().to_string(),
+        created_unix_seconds: std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0),
+        units: vec![],
+        organization: organization::inventory(root)?,
+        organization_control,
+    };
+    organization::copy_history(root, &stage.path, &catalog.organization)?;
+    organization::copy_retained(root, &stage.path, &catalog.organization_control)?;
+    for id in current_records(root)? {
+        let source = root.join("units").join(&id);
+        let (m, files) = verify_directory(&source)?;
+        ensure!(m.id == id, "unit identity mismatch");
+        let record = unit_record(&source, &m, &files)?;
+        if record.physical_inventory_sha256.is_some() {
+            catalog.format_version = 3;
+        }
+        copy_verified_unit(&source, &stage.path.join("units").join(id), &files, &record)?;
+        catalog.units.push(record);
+    }
+    write_json_new(&stage.path.join("catalog.json"), &catalog)?;
+    sync_tree_directories(&stage.path)?;
+    ensure!(!dest.exists(), "snapshot destination exists");
+    crate::library_transfer::publish_new_directory(&stage.path, dest)?;
+    sync_dir(&parent)?;
+    Ok(catalog)
+}
 impl Library {
     /// A full-library portable directory snapshot, frozen by this Library's exclusive
     /// writer lock. Includes all finalized history and tombstones, not device secrets,
     /// caches, credentials, SQLite or unpublished staging files.
     pub fn export_library_snapshot(&self, dest: &Path) -> Result<LibrarySnapshotCatalog> {
-        let parent = dest
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."));
-        ensure!(
-            !fs::canonicalize(parent)?.starts_with(&self.root),
-            "snapshot destination must be outside source library"
-        );
-        let (stage, parent) = make_stage(dest)?;
-        let organization_control = organization::retained_inventory(&self.root)?;
-        let mut catalog = LibrarySnapshotCatalog {
-            format: SNAPSHOT_MAGIC.into(),
-            format_version: if organization_control.is_empty() {
-                SNAPSHOT_VERSION
-            } else {
-                3
-            },
-            snapshot_id: Uuid::new_v4().to_string(),
-            created_unix_seconds: std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs())
-                .unwrap_or(0),
-            units: vec![],
-            organization: organization::inventory(&self.root)?,
-            organization_control,
-        };
-        organization::copy_history(&self.root, &stage.path, &catalog.organization)?;
-        organization::copy_retained(&self.root, &stage.path, &catalog.organization_control)?;
-        for id in current_records(&self.root)? {
-            let source = self.unit_path(&id)?;
-            let (m, files) = verify_directory(&source)?;
-            ensure!(m.id == id, "unit identity mismatch");
-            let record = unit_record(&source, &m, &files)?;
-            if record.physical_inventory_sha256.is_some() {
-                catalog.format_version = 3;
-            }
-            copy_verified_unit(&source, &stage.path.join("units").join(id), &files, &record)?;
-            catalog.units.push(record);
-        }
-        write_json_new(&stage.path.join("catalog.json"), &catalog)?;
-        sync_tree_directories(&stage.path)?;
-        ensure!(!dest.exists(), "snapshot destination exists");
-        fs::rename(&stage.path, dest)?;
-        sync_dir(&parent)?;
-        Ok(catalog)
+        export_snapshot_at(&self.root, dest)
     }
     /// All-or-nothing restore to a new directory. A damaged snapshot or failed index
     /// creation leaves the requested destination absent. Original snapshot unchanged.
@@ -387,7 +392,7 @@ impl Library {
         }
         sync_tree_directories(&stage.path)?;
         ensure!(!dest.exists(), "library destination exists");
-        fs::rename(&stage.path, dest)?;
+        crate::library_transfer::publish_new_directory(&stage.path, dest)?;
         sync_dir(&parent)?;
         Ok(LibraryRestoreReport {
             snapshot_id: catalog.snapshot_id,

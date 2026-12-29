@@ -66,6 +66,11 @@ impl ResearchGrantReview{
     pub fn tool_definitions(&self)->Vec<Value>{self.defs.clone()}
 }
 impl ResearchHost{
+    /// Permanently invalidate this host and all previously issued native leases.
+    /// A later explicit review requires a new host (e.g. after a library switch).
+    pub fn revoke_all(&self) {
+        self.0.faulted.store(true, Ordering::Release);
+    }
     pub fn new(root:PathBuf,handler:impl Fn(ResearchWriteRequest)->Result<Value>+Send+Sync+'static)->Result<Self>{
         let root=LibraryReader::open(root)?.root().to_owned();
         let root_id=identity(&root)?;let units_id=identity(&root.join("units"))?;
@@ -438,6 +443,22 @@ mod tests{
         assert!(lease.call_tool("get_item",&args).is_err());
         Ok(())
     }
+    #[test]
+    fn host_revocation_invalidates_existing_clones_and_pending_reviews()->Result<()> {
+        let (_tmp,_lib,id,root)=initialized()?;
+        let host=ResearchHost::new(root, |_|bail!("unexpected write"))?;
+        let clone=host.clone();
+        let lease=host.issue(host.prepare(false,"existing")?,true)?;
+        let pending=clone.prepare(false,"pending")?;
+        assert!(lease.call_tool("get_item",&json!({"id":id})).is_ok());
+        host.revoke_all();
+        assert!(!lease.is_live());
+        assert!(lease.call_tool("get_item",&json!({"id":id})).is_err());
+        assert!(clone.issue(pending,true).is_err());
+        assert!(clone.prepare(false,"new").is_err());
+        Ok(())
+    }
+
     #[test]
     fn native_session_consent_and_exact_direct_read()->Result<()>{
         let (_tmp,_lib,id,root)=initialized()?;
