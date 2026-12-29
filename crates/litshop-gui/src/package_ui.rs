@@ -7,6 +7,22 @@ use crate::{
     owned_dialog::{self, DialogOwner, DialogSpec},
 };
 use gpui::{Animation, AnimationExt as _, ScrollHandle, WeakEntity};
+
+const PATH_DIALOG_HEIGHT: f32 = 308.;
+const PROGRESS_DIALOG_HEIGHT: f32 = 500.;
+const LOG_ROW_HEIGHT: f32 = 24.;
+
+// ScrollHandle offsets are negative toward the bottom. As the bounded ring
+// drops old rows, move the viewport by exactly the removed row heights. A
+// surviving event remains at the same pixel; if it was evicted, stop at the
+// first remaining event rather than jumping to the tail.
+fn preserve_log_offset(offset: gpui::Pixels, previous_first: u64, next_first: u64) -> gpui::Pixels {
+    let removed = next_first
+        .saturating_sub(previous_first)
+        .min(jobs::IMPORT_LOG_CAPACITY as u64);
+    (offset + px(removed as f32 * LOG_ROW_HEIGHT)).min(px(0.))
+}
+
 use litshop_import::{
     AnnotationProgressStatus, AttachmentProgressStatus, ImportProgress, UnitProgressStatus,
 };
@@ -225,6 +241,9 @@ struct PackageDialog {
     phase: String,
     progress: Option<jobs::ImportProgressView>,
     follow: bool,
+    // Last frame that requested tail alignment, keyed by log revision,
+    // viewport size, and completion state (which changes log height).
+    tail_frame: Option<(u64, gpui::Size<gpui::Pixels>, bool)>,
     scroll: ScrollHandle,
     error: Option<String>,
 }
@@ -263,6 +282,7 @@ impl PackageDialog {
             phase: String::new(),
             progress: None,
             follow: true,
+            tail_frame: None,
             scroll: ScrollHandle::new(),
             error: None,
         }
@@ -361,6 +381,12 @@ impl PackageDialog {
         self.accepted_path = Some(exact);
         self.control = Some(control);
         self.error = None;
+        // Enlarge the compact chooser exactly once when work starts. Never
+        // resize on subsequent events or while the progress viewport scrolls.
+        let viewport = window.viewport_size();
+        if viewport.height < px(PROGRESS_DIALOG_HEIGHT) {
+            window.resize(size(viewport.width, px(PROGRESS_DIALOG_HEIGHT)));
+        }
         self.update_progress(cx);
         Ok(())
     }
@@ -374,10 +400,19 @@ impl PackageDialog {
             || progress.as_ref().map(|p| p.revision) != self.progress.as_ref().map(|p| p.revision);
         if changed {
             self.phase = phase;
-            self.progress = progress;
-            if self.follow {
-                self.scroll.scroll_to_bottom();
+            let log_changed =
+                progress.as_ref().map(|p| p.revision) != self.progress.as_ref().map(|p| p.revision);
+            if log_changed && !self.follow {
+                if let (Some(previous), Some(next)) = (
+                    self.progress.as_ref().and_then(|p| p.events.first()),
+                    progress.as_ref().and_then(|p| p.events.first()),
+                ) {
+                    let mut offset = self.scroll.offset();
+                    offset.y = preserve_log_offset(offset.y, previous.sequence, next.sequence);
+                    self.scroll.set_offset(offset);
+                }
             }
+            self.progress = progress;
             cx.notify();
         }
     }
@@ -441,7 +476,7 @@ impl Workbench {
         owned_dialog::open(
             window,
             cx,
-            DialogSpec::new(title, 680., 500.).min_size(560., 430.),
+            DialogSpec::new(title, 680., PATH_DIALOG_HEIGHT).min_size(560., PATH_DIALOG_HEIGHT),
             move |owner, window, cx| {
                 PackageDialog::new(owner, generation, target, mode, window, cx)
             },
@@ -653,6 +688,8 @@ fn data_row(label: &str, value: &str, id: &'static str) -> Div {
     let value = approval_visible(value);
     let tip: SharedString = value.clone().into();
     div()
+        .h(px(24.))
+        .flex_shrink_0()
         .flex()
         .items_center()
         .gap_2()
@@ -662,6 +699,7 @@ fn data_row(label: &str, value: &str, id: &'static str) -> Div {
                 .text_xs()
                 .text_color(rgb(ds::MUTED))
                 .flex_shrink_0()
+                .truncate()
                 .child(label.to_owned()),
         )
         .child(
@@ -681,46 +719,56 @@ fn counter(label: &str, count: usize) -> Div {
     div()
         .flex_1()
         .min_w_0()
+        .h(px(64.))
+        .flex_shrink_0()
         .rounded_md()
         .border_1()
         .border_color(rgb(0xE7E8EB))
         .p_2()
         .flex()
         .flex_col()
+        .justify_center()
         .gap_1()
         .child(
             div()
                 .text_xs()
                 .text_color(rgb(ds::MUTED))
+                .truncate()
                 .child(label.to_owned()),
         )
         .child(
             div()
                 .text_lg()
                 .font_weight(gpui::FontWeight::SEMIBOLD)
+                .truncate()
                 .child(count.to_string()),
         )
 }
 impl PackageDialog {
-    fn render_path(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+    fn render_path(&self, window: &Window, cx: &mut Context<Self>) -> gpui::Stateful<Div> {
         let picker = crate::file_picker::active(window);
         div()
+            .id("package-path-body")
             .flex_1()
             .min_h_0()
             .min_w_0()
+            .overflow_y_scroll()
             .flex()
             .flex_col()
-            .justify_center()
-            .gap_4()
-            .p_5()
+            .justify_start()
+            .gap_3()
+            .px_4()
+            .pt_4()
+            .pb_3()
             .child(
                 div()
                     .flex()
                     .items_center()
+                    .flex_shrink_0()
                     .gap_3()
                     .child(
                         div()
-                            .size(px(44.))
+                            .size(px(38.))
                             .rounded_lg()
                             .bg(rgb(ds::ACCENT_HOVER))
                             .flex()
@@ -739,7 +787,7 @@ impl PackageDialog {
                             .child(heading(i18n::text(self.mode.title())))
                             .children(match &self.mode {
                                 PackageMode::Export { title, .. } => {
-                                    Some(muted(approval_visible(title)))
+                                    Some(muted(approval_visible(title)).truncate())
                                 }
                                 _ => None,
                             }),
@@ -754,7 +802,9 @@ impl PackageDialog {
                 div()
                     .flex()
                     .flex_col()
+                    .flex_shrink_0()
                     .gap_2()
+                    .child(muted(i18n::text("package.dialog.source")))
                     .child(
                         div()
                             .flex()
@@ -830,7 +880,7 @@ impl PackageDialog {
                     .child(multiline_visible(e))
             }))
     }
-    fn render_progress(&self, cx: &mut Context<Self>) -> Div {
+    fn render_progress(&mut self, window: &Window, cx: &mut Context<Self>) -> Div {
         let running = self.control.as_ref();
         let cancelling = running.is_some_and(jobs::Control::cancelled);
         let status = match self.terminal.as_ref().map(|t| t.kind) {
@@ -854,48 +904,70 @@ impl PackageDialog {
         };
         let total = self.progress.as_ref().and_then(|p| p.total);
         let done = self.progress.as_ref().map_or(0, |p| p.done);
+        let empty = jobs::ImportProgressView::default();
+        let zotero_progress = matches!(self.mode, PackageMode::Zotero)
+            .then(|| self.progress.as_ref().unwrap_or(&empty));
+        let phase: SharedString = self.phase.clone().into();
+        let phase_tip = phase.clone();
+        // Request the tail only when drawing a frame that still has Follow
+        // enabled. Queuing it in the job-update or click callback can leave a
+        // pending bottom flag if the wheel pauses Follow before prepaint.
+        let tail_frame = zotero_progress
+            .filter(|_| self.follow)
+            .map(|p| (p.revision, window.viewport_size(), self.terminal.is_some()));
+        if tail_frame.is_some() && self.tail_frame != tail_frame {
+            self.scroll.scroll_to_bottom();
+        }
+        self.tail_frame = tail_frame;
+        // Give the measured text a definite width on its first layout pass.
+        // GPUI can cache the nowrap text's min-content measurement before a
+        // flex item's final width is known, leaving only "..." in a wide row.
+        // This row uses 16px horizontal padding, a 24px icon and 8px gap.
+        let phase_width = (window.viewport_size().width - px(64.)).max(px(0.));
         div()
             .flex_1()
             .min_h_0()
             .min_w_0()
             .flex()
             .flex_col()
-            .gap_3()
+            .gap_2()
             .px_4()
             .py_3()
             .child(
                 div()
+                    .h(px(48.))
+                    .min_w_0()
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .children(running.is_some().then(|| {
-                        ds::icon(icon, color, 24.).with_animation(
-                            "package-working",
-                            Animation::new(Duration::from_millis(1200)).repeat(),
-                            |svg, delta| {
-                                svg.with_transformation(gpui::Transformation::rotate(
-                                    gpui::percentage(delta),
-                                ))
-                            },
-                        )
-                    }))
-                    .children(running.is_none().then(|| ds::icon(icon, color, 24.)))
+                    // Determinate progress already moves the bar; do not
+                    // continuously redraw the full scrolling log for a spinner.
+                    .child(ds::icon(icon, color, 24.))
                     .child(
                         div()
-                            .flex_1()
-                            .min_w_0()
+                            .w(phase_width)
+                            .flex_shrink_0()
                             .flex()
                             .flex_col()
-                            .gap_1()
-                            .child(heading(i18n::text(status)))
-                            .children((running.is_some() && !self.phase.is_empty()).then(|| {
+                            .justify_center()
+                            .child(heading(i18n::text(status)).truncate())
+                            .child(
                                 div()
-                                    .w_full()
+                                    .id("package-progress-phase")
+                                    .w(phase_width)
                                     .min_w_0()
+                                    .h(px(20.))
+                                    .flex_shrink_0()
+                                    .truncate()
                                     .text_sm()
                                     .text_color(rgb(ds::MUTED))
-                                    .child(self.phase.chars().take(90).collect::<String>())
-                            })),
+                                    .child(phase)
+                                    .tooltip(move |window, cx| {
+                                        gpui_component::tooltip::Tooltip::new(phase_tip.clone())
+                                            .build(window, cx)
+                                    }),
+                            ),
                     ),
             )
             .children(self.accepted_path.as_deref().map(|p| {
@@ -905,75 +977,84 @@ impl PackageDialog {
                     "package-dialog-source",
                 )
             }))
-            .children(total.map(|total| {
-                let fraction = if total == 0 {
-                    0.
-                } else {
-                    done.min(total) as f32 / total as f32
-                };
+            // Reserve identical geometry before and after the importer
+            // discovers its denominator. No synthetic totals are displayed.
+            .child(
                 div()
+                    .h(px(30.))
+                    .flex_shrink_0()
                     .flex()
                     .flex_col()
                     .gap_1()
                     .child(
                         div()
+                            .h(px(20.))
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .justify_between()
                             .child(muted(i18n::text("package.dialog.unit-progress")))
-                            .child(div().text_sm().child(format!("{done} / {total}"))),
+                            .children(total.map(|total| {
+                                div()
+                                    .text_sm()
+                                    .truncate()
+                                    .child(format!("{done} / {total}"))
+                            })),
                     )
                     .child(
                         div()
                             .w_full()
                             .h(px(6.))
+                            .flex_shrink_0()
                             .rounded_full()
                             .bg(rgb(0xE6E7E9))
                             .overflow_hidden()
-                            .child(
+                            .flex()
+                            .children(total.map(|total| {
+                                let fraction = if total == 0 {
+                                    0.
+                                } else {
+                                    done.min(total) as f32 / total as f32
+                                };
                                 div()
                                     .h_full()
                                     .w(gpui::relative(fraction))
                                     .rounded_full()
-                                    .bg(rgb(color)),
+                                    .bg(rgb(color))
+                            }))
+                            .children((total.is_none() && running.is_some()).then(|| {
+                                div()
+                                    .h_full()
+                                    .w_full()
+                                    .flex()
+                                    .child(div().h_full().flex_shrink_0().with_animation(
+                                        "package-indeterminate",
+                                        Animation::new(Duration::from_millis(1320)).repeat(),
+                                        |spacer, delta| spacer.w(gpui::relative(delta * 0.72)),
+                                    ))
+                                    .child(
+                                        div()
+                                            .h_full()
+                                            .w(gpui::relative(0.28))
+                                            .flex_shrink_0()
+                                            .rounded_full()
+                                            .bg(rgb(ds::ACCENT)),
+                                    )
+                            }))
+                            .children(
+                                (total.is_none()
+                                    && self
+                                        .terminal
+                                        .as_ref()
+                                        .is_some_and(|t| t.kind == TerminalKind::Completed))
+                                .then(|| div().w_full().h_full().rounded_full().bg(rgb(color))),
                             ),
-                    )
-            }))
-            // .lit verification/export and Zotero snapshot do not expose a
-            // truthful denominator. Keep an actual animated indeterminate bar
-            // rather than manufacturing percentages or counts.
-            .children((total.is_none() && running.is_some()).then(|| {
-                div()
-                    .w_full()
-                    .h(px(6.))
-                    .rounded_full()
-                    .bg(rgb(0xE6E7E9))
-                    .overflow_hidden()
-                    .flex()
-                    .child(div().h_full().flex_shrink_0().with_animation(
-                        "package-indeterminate",
-                        Animation::new(Duration::from_millis(1320)).repeat(),
-                        |spacer, delta| spacer.w(gpui::relative(delta * 0.72)),
-                    ))
-                    .child(
-                        div()
-                            .h_full()
-                            .w(gpui::relative(0.28))
-                            .flex_shrink_0()
-                            .rounded_full()
-                            .bg(rgb(ds::ACCENT)),
-                    )
-            }))
-            .children(
-                (total.is_none()
-                    && self
-                        .terminal
-                        .as_ref()
-                        .is_some_and(|t| t.kind == TerminalKind::Completed))
-                .then(|| div().w_full().h(px(6.)).rounded_full().bg(rgb(color))),
+                    ),
             )
-            .children(self.progress.as_ref().map(|p| {
+            .children(zotero_progress.map(|p| {
                 div()
+                    .h(px(64.))
+                    .flex_shrink_0()
                     .flex()
                     .gap_2()
                     .child(counter(
@@ -991,7 +1072,7 @@ impl PackageDialog {
                         p.annotations,
                     ))
             }))
-            .children(self.progress.as_ref().map(|p| {
+            .children(zotero_progress.map(|p| {
                 div()
                     .flex_1()
                     .min_w_0()
@@ -1001,19 +1082,25 @@ impl PackageDialog {
                     .gap_1()
                     .child(
                         div()
+                            .h(px(28.))
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .gap_2()
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .font_weight(gpui::FontWeight::SEMIBOLD)
                                     .text_xs()
+                                    .truncate()
                                     .child(i18n::text("package.dialog.log")),
                             )
                             .children((p.dropped > 0).then(|| {
                                 div()
                                     .text_xs()
                                     .text_color(rgb(ds::MUTED))
+                                    .min_w_0()
+                                    .truncate()
                                     .child(i18n::format_text(
                                         "package.dialog.log-omitted",
                                         &[("count", p.dropped.to_string())],
@@ -1030,12 +1117,11 @@ impl PackageDialog {
                                     ),
                                     true,
                                 )
+                                .flex_shrink_0()
                                 .on_click(cx.listener(
                                     |this, _, _, cx| {
                                         this.follow = !this.follow;
-                                        if this.follow {
-                                            this.scroll.scroll_to_bottom();
-                                        }
+                                        this.tail_frame = None;
                                         cx.notify();
                                     },
                                 )),
@@ -1049,6 +1135,19 @@ impl PackageDialog {
                             .min_w_0()
                             .overflow_y_scroll()
                             .track_scroll(&self.scroll)
+                            .on_scroll_wheel(cx.listener(
+                                |this, event: &gpui::ScrollWheelEvent, _, cx| {
+                                    // Scrolling upward is an explicit request to
+                                    // inspect history. Do not fight the user's wheel.
+                                    if this.follow
+                                        && event.delta.pixel_delta(px(LOG_ROW_HEIGHT)).y > px(0.)
+                                    {
+                                        this.follow = false;
+                                        this.tail_frame = None;
+                                        cx.notify();
+                                    }
+                                },
+                            ))
                             .bg(rgb(0xF8F9FA))
                             .rounded_md()
                             .border_1()
@@ -1066,16 +1165,18 @@ impl PackageDialog {
                                         entry.sequence
                                     )))
                                     .min_w_0()
+                                    .h(px(LOG_ROW_HEIGHT))
                                     .flex_shrink_0()
+                                    .overflow_hidden()
                                     .flex()
                                     .items_center()
                                     .gap_2()
-                                    .py_1()
                                     .child(
                                         div()
-                                            .w(px(44.))
+                                            .w(px(52.))
                                             .flex_shrink_0()
                                             .text_xs()
+                                            .truncate()
                                             .text_color(rgb(ds::MUTED))
                                             .child(entry.sequence.to_string()),
                                     )
@@ -1093,7 +1194,7 @@ impl PackageDialog {
                 div()
                     .flex_shrink_0()
                     .min_w_0()
-                    .max_h(px(92.))
+                    .h(px(64.))
                     .id("package-completion-message")
                     .overflow_y_scroll()
                     .text_sm()
@@ -1125,9 +1226,9 @@ impl Render for PackageDialog {
             && self.mode.cancellable()
             && !self.control.as_ref().is_some_and(jobs::Control::cancelled);
         let body = if selected {
-            self.render_path(window, cx)
+            self.render_path(window, cx).into_any_element()
         } else {
-            self.render_progress(cx)
+            self.render_progress(window, cx).into_any_element()
         };
         div()
             .size_full()
@@ -1191,6 +1292,18 @@ impl Render for PackageDialog {
 #[cfg(test)]
 mod modal_tests {
     use super::*;
+    #[test]
+    fn paused_log_preserves_surviving_sequence_pixel_offset_when_ring_trims() {
+        let row = px(LOG_ROW_HEIGHT);
+        let old_offset = -row * 7. - px(5.);
+        assert_eq!(
+            preserve_log_offset(old_offset, 100, 103),
+            -row * 4. - px(5.)
+        );
+        assert_eq!(preserve_log_offset(old_offset, 100, 100), old_offset);
+        assert_eq!(preserve_log_offset(old_offset, 100, 109), px(0.));
+        assert_eq!(preserve_log_offset(old_offset, 100, 10000), px(0.));
+    }
     #[test]
     fn path_review_preserves_exact_path_and_rejects_wrong_suffix() {
         let base = if cfg!(windows) {
