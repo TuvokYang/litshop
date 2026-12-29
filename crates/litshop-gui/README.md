@@ -14,7 +14,7 @@ cargo build --locked -p litshop -p litshop-gui --release
 
 Cargo 自动配置固定、SHA-256 验证的 Windows x64 PDFium 与 libmpv 运行库及来源记录，GPUI 原生 Windows release 构建使用系统 D3DCompiler_47.dll 预编译全部 16 个 O3 HLSL 着色器，不再需要 fxc.exe、PowerShell 或单独运行安装脚本。去掉 `--release` 为调试构建；可选 `scripts\build-windows.cmd` 还会执行 PE 子系统检查（显式 MSVC 目标的输出在 `target\x86_64-pc-windows-msvc\release\`）。
 
-可执行文件位于 `target/debug/litshop-gui.exe` 或 `target/release/litshop-gui.exe`。无参数时新库默认使用 Windows 实际 Documents 目录下的 `litshop`（通常 `%USERPROFILE%\Documents\litshop`，支持重定向）；旧版已有 AppData 库继续使用原位，不自动迁移。可通过显式路径或 `LIT_LIBRARY` 环境变量覆盖。设备配置仍位于 AppData。将 .lit 文件路径作为第一参数时，导入默认库。由于 .lit 是已有其他应用可能使用的文件后缀，请自行决定是否设置文件关联，应用不会擅自修改系统关联。
+可执行文件位于 `target/debug/litshop-gui.exe` 或 `target/release/litshop-gui.exe`。无参数时新库默认使用 Windows 实际 Documents 目录下的 `litshop`（通常 `%USERPROFILE%\Documents\litshop`，支持重定向）；旧版已有 AppData 库继续使用原位，不自动迁移。可通过显式路径或 `LIT_LIBRARY` 环境变量覆盖。设备配置仍位于 AppData。选择新的文献库存储位置并完成迁移或合并后，默认位置写入实际 Windows LocalAppData 已知文件夹内的 litshop/profiles.json，不受启动时 LOCALAPPDATA 环境变量变化影响；GUI 与 CLI 启动共同读取。旧环境路径中的配置只在这个首先使用的配置文件不存在时读取，显式保存后使用稳定位置。将 .lit 文件路径作为第一参数时，导入默认库。由于 .lit 是已有其他应用可能使用的文件后缀，请自行决定是否设置文件关联，应用不会擅自修改系统关联。
 
 ## Linux 构建
 

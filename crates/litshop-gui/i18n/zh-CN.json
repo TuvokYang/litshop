@@ -8355,6 +8355,10 @@
     "compact": "路径",
     "full": "环境变量 LIT_LIBRARY 指定了其他文献库。请取消该变量并重启，再设置新的默认目录。"
   },
+  "library.transfer.saved-default": {
+    "compact": "默认",
+    "full": "下次启动的默认存储：{path}"
+  },
   "library.transfer.default-saved": {
     "compact": "已设",
     "full": "已将 {path} 设置为默认文献库。"

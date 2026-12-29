@@ -3,9 +3,9 @@
 //! Copy-migration and merge are reviewed snapshot operations, not SQLite moves.
 use super::*;
 use litshop_core::{
-    library_location_config_path as profile_path,
-    read_library_location_config_at as read_config_at, LibraryLocationConfig as Config,
-    LibraryLocationProfile as Profile, MAX_LIBRARY_LOCATIONS as MAX_PROFILES,
+    LibraryLocationConfig as Config, LibraryLocationProfile as Profile,
+    MAX_LIBRARY_LOCATIONS as MAX_PROFILES, library_location_config_path as profile_path,
+    read_library_location_config_at as read_config_at,
 };
 use litshop_core::{
     LibraryRestoreReport, LibraryTransferApplied, LibraryTransferMode as Mode,
@@ -41,20 +41,21 @@ fn ordinary(meta: &std::fs::Metadata) -> bool {
     true
 }
 fn read_config() -> Result<Config> {
-    match profile_path()? {
-        Some(path) => read_config_at(&path),
-        None => Ok(Config::default()),
-    }
+    litshop_core::read_library_location_config()
 }
 fn persist_preferred(root: &Path) -> Result<Config> {
     let path = profile_path()?.context("Local configuration directory unavailable")?;
-    persist_preferred_at(&path, root)
+    // Read the canonical file or recognized old environment-specific file
+    // before saving; retain remembered profiles from the old format.
+    let config = read_config()?;
+    persist_preferred_with_config(&path, root, config)
 }
+#[cfg(test)]
 fn persist_preferred_at(path: &Path, root: &Path) -> Result<Config> {
+    persist_preferred_with_config(path, root, read_config_at(path)?)
+}
+fn persist_preferred_with_config(path: &Path, root: &Path, mut cfg: Config) -> Result<Config> {
     let root = litshop_core::validate_existing_library_root(root)?;
-    // Refuse to replace a corrupt existing file; concurrent owner windows read
-    // the current list at the point of explicit successful handoff.
-    let mut cfg = read_config_at(path)?;
     if cfg.profiles.len() < MAX_PROFILES && !cfg.profiles.iter().any(|p| p.root == root) {
         let label = root
             .file_name()
@@ -165,6 +166,17 @@ impl Profiles {
         )
     }
     pub(super) fn rebind_inputs(&mut self, window: &mut Window, cx: &mut Context<Workbench>) {
+        // Other independently opened library windows can save the shared
+        // startup preference. Refresh it when this owner dialog is opened.
+        match read_config() {
+            Ok(config) => {
+                self.config = config;
+                self.error = None;
+            }
+            Err(error) => {
+                self.error = Some(format!("{error:#}"));
+            }
+        }
         crate::operation_dialog::rebind_input(
             &mut self.target,
             window,
@@ -396,19 +408,21 @@ impl Workbench {
                     this.job.is_none() && this.profiles.review.is_none(),
                     "Library operation changed"
                 );
-                let text = path
-                    .to_str()
-                    .context("Selected path cannot be represented as text")?
-                    .to_owned();
-                this.profiles
-                    .target
-                    .update(cx, |state, cx| state.set_value(text, window, cx));
-                this.begin_library_transfer(window, cx)
+                this.begin_library_transfer_to(path, window, cx)
             },
         )
     }
     fn begin_library_transfer(
         &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        let entered = PathBuf::from(self.profiles.target.read(cx).value().to_string());
+        self.begin_library_transfer_to(entered, window, cx)
+    }
+    fn begin_library_transfer_to(
+        &mut self,
+        entered: PathBuf,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Result<()> {
@@ -421,10 +435,20 @@ impl Workbench {
             "Cancel the previous library review first"
         );
         self.profiles.require_current()?;
-        anyhow::ensure!(self.external_active.is_empty(), "{}", crate::i18n::text("library.transfer.external-active"));
-        let entered = PathBuf::from(self.profiles.target.read(cx).value().to_string());
+        anyhow::ensure!(
+            self.external_active.is_empty(),
+            "{}",
+            crate::i18n::text("library.transfer.external-active")
+        );
         let path = litshop_core::normalize_library_location(&entered)?;
         check_environment_override(std::env::var_os("LIT_LIBRARY").map(PathBuf::from), &path)?;
+        let text = path
+            .to_str()
+            .context("Target location cannot be represented as text")?
+            .to_owned();
+        self.profiles
+            .target
+            .update(cx, |state, cx| state.set_value(text, window, cx));
         // A user who started via an explicit path may choose that same
         // directory to make it the default. No snapshot or merge is needed.
         if path.canonicalize().ok().as_deref() == Some(self.lib()?.root()) {
@@ -439,13 +463,6 @@ impl Workbench {
             self.report(Ok(()), text);
             return Ok(());
         }
-        let text = path
-            .to_str()
-            .context("Target location cannot be represented as text")?
-            .to_owned();
-        self.profiles
-            .target
-            .update(cx, |state, cx| state.set_value(text, window, cx));
         self.profiles.last_report = None;
         self.profiles.notice = None;
         self.start_job(
@@ -600,14 +617,31 @@ impl Workbench {
         }
         let p = &self.profiles;
         let busy = self.job.is_some();
+        let current = self
+            .library
+            .as_ref()
+            .map(|library| library.root())
+            .unwrap_or(self.root.as_path());
         let mut panel = div()
             .flex()
             .flex_col()
             .gap_3()
             .child(muted(crate::i18n::format_text(
                 "dynamic.library.current",
-                &[("path", self.root.display().to_string())],
+                &[("path", current.display().to_string())],
             )))
+            .children(
+                p.config
+                    .preferred
+                    .as_ref()
+                    .filter(|saved| saved.as_path() != current)
+                    .map(|saved| {
+                        muted(crate::i18n::format_text(
+                            "library.transfer.saved-default",
+                            &[("path", saved.display().to_string())],
+                        ))
+                    }),
+            )
             .children(p.error.as_ref().map(|e| muted(e.clone())))
             .children(p.notice.as_ref().map(|e| muted(e.clone())))
             .children(p.last_report.as_ref().map(report_panel));

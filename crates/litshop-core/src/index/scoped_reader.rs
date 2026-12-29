@@ -244,9 +244,18 @@ fn initial_batch(
                     } else { None };
                     if let Some(p) = &proof {
                         check_candidate(c, &p.manifest, &p.digest, keys)?;
-                        total.fetch_update(Ordering::AcqRel, Ordering::Acquire, |old|
-                            old.checked_add(p.manifest_bytes).filter(|n| *n <= MAX_BATCH_BYTES)
-                        ).map_err(|_| anyhow!("scope witness byte limit exceeded"))?;
+                        // Bounded atomic reservation; compatible with older supported
+                        // Rust versions and newer toolchains alike.
+                        let mut old = total.load(Ordering::Acquire);
+                        loop {
+                            let next = old.checked_add(p.manifest_bytes)
+                                .filter(|n| *n <= MAX_BATCH_BYTES)
+                                .ok_or_else(|| anyhow!("scope witness byte limit exceeded"))?;
+                            match total.compare_exchange_weak(old, next, Ordering::AcqRel, Ordering::Acquire) {
+                                Ok(_) => break,
+                                Err(actual) => old = actual,
+                            }
+                        }
                     }
                     proofs.push(proof);
                 }

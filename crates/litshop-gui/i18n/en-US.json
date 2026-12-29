@@ -8355,6 +8355,10 @@
     "compact": "Path",
     "full": "LIT_LIBRARY overrides the default library. Unset it and restart before selecting a different default location."
   },
+  "library.transfer.saved-default": {
+    "compact": "Default",
+    "full": "Saved default: {path}"
+  },
   "library.transfer.default-saved": {
     "compact": "Saved",
     "full": "{path} is now the default library."

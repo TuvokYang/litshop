@@ -21,7 +21,7 @@ use std::{
     env,
     ffi::OsString,
     fmt,
-    fs::{self, File, OpenOptions},
+    fs::{self, OpenOptions},
     io::{Read, Write},
     net::IpAddr,
     path::{Path, PathBuf},
@@ -526,7 +526,7 @@ impl ProxyManager {
         temp.as_file().sync_all()?;
         temp.persist(path).map_err(|e| e.error).context("Could not atomically save network settings")?;
         #[cfg(unix)]
-        { File::open(parent)?.sync_all()?; }
+        { fs::File::open(parent)?.sync_all()?; }
         self.loaded_digest = Some(digest(&bytes));
         drop(lock);
         Ok(())

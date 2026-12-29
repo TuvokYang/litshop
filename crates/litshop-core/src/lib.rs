@@ -26,7 +26,7 @@ pub use import_unit::ImportUnitStage;
 pub use attachment_ingest::{AttachmentIngestPlan, AttachmentIngestResult, MAX_DIRECT_ATTACHMENT_BYTES, MAX_STAGED_ATTACHMENT_BYTES, original_attachment_media_type};
 pub use attachment_resources::{AttachmentResource, AttachmentRange, MAX_ATTACHMENT_RESOURCE_RANGE, MAX_ATTACHMENT_RESOURCE_SOURCE};
 mod library_location;
-pub use library_location::{default_library_root,library_location_config_path,read_library_location_config_at,preferred_library_root_at,LibraryLocationConfig,LibraryLocationProfile,MAX_LIBRARY_LOCATIONS};
+pub use library_location::{default_library_root,library_location_config_path,read_library_location_config,read_library_location_config_at,preferred_library_root_at,LibraryLocationConfig,LibraryLocationProfile,MAX_LIBRARY_LOCATIONS};
 mod backup;
 mod library_transfer;
 pub use library_transfer::{LibraryTransferMode, LibraryTransferReview, LibraryTransferApplied, export_existing_library_snapshot, validate_existing_library_root, normalize_library_location};
