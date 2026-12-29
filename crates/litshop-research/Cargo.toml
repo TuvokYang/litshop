@@ -10,6 +10,8 @@ litshop-capture = { path = "../litshop-capture" }
 litshop-plugins = { path = "../litshop-plugins" }
 litshop-network = { path = "../litshop-network" }
 litshop-core = { path = "../litshop-core" }
+litshop-citations = { path = "../litshop-citations" }
+url = "2"
 litshop-pdf = { path = "../litshop-pdf" }
 litshop-publication = { path = "../litshop-publication" }
 serde = { version = "1", features = ["derive"] }

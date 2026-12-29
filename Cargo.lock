@@ -4099,6 +4099,7 @@ dependencies = [
  "base64 0.22.1",
  "libc",
  "litshop-capture",
+ "litshop-citations",
  "litshop-core",
  "litshop-network",
  "litshop-pdf",
@@ -4109,6 +4110,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "url",
  "uuid",
  "windows-sys 0.61.2",
 ]

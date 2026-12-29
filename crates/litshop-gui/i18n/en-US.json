@@ -7583,6 +7583,26 @@
     "compact": "Item",
     "full": "Read literature item"
   },
+  "agent.tool.children": {
+    "compact": "Children",
+    "full": "List exact item children"
+  },
+  "agent.tool.edit-note": {
+    "compact": "Edit note",
+    "full": "Replace ordinary plain note text"
+  },
+  "agent.tool.edit-annotation": {
+    "compact": "Comment",
+    "full": "Edit annotation comment only"
+  },
+  "agent.tool.citation-metadata": {
+    "compact": "Citation",
+    "full": "Read citation metadata"
+  },
+  "agent.tool.bibliography": {
+    "compact": "Bibliography",
+    "full": "Export scoped bibliography text"
+  },
   "agent.tool.excerpt": {
     "compact": "Excerpt",
     "full": "Read verified excerpt"

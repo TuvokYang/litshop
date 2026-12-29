@@ -25,6 +25,8 @@ pub const XML_LITERATURE_TOOLS: &[&str] = &[
     "search_library", "get_item", "get_verified_excerpt",
     "get_attachment_info", "get_attachment_excerpt",
     "add_note", "update_item", "update_tags", "add_item",
+    "get_citation_metadata","export_bibliography",
+    "list_item_children","update_note_text","update_annotation_comment",
 ];
 /// Complete static XML transport allowlist; actual review must still select
 /// exact names, and each call uses the same typed authority as ACP native.
@@ -38,6 +40,8 @@ pub const XML_RESEARCH_TOOLS: &[&str] = &[
     "restore_workspace_file", "search_public_literature",
     "call_reviewed_mcp_tool","read_reviewed_mcp_resource",
     "list_selected_browser_page","read_selected_browser_page",
+    "get_citation_metadata","export_bibliography",
+    "list_item_children","update_note_text","update_annotation_comment",
 ];
 pub fn is_xml_research_tool(name: &str) -> bool { XML_RESEARCH_TOOLS.contains(&name) }
 
@@ -173,6 +177,11 @@ pub fn parse_tool_call(response: &str, allowed: &[&str]) -> Result<Option<XmlToo
     let allowed_keys: &[&str]=match name{
         "search_library"=>&["query"],
         "get_item"=>&["id"],
+        "get_citation_metadata"=>&["id","expected_revision"],
+        "export_bibliography"=>&["items","format"],
+        "list_item_children"=>&["id","expected_revision","kind","offset","limit"],
+        "update_note_text"=>&["id","expected_revision","note_id","note_sha256","text"],
+        "update_annotation_comment"=>&["id","expected_revision","annotation_id","annotation_sha256","attachment_id","version","sha256","comment"],
         "get_verified_excerpt"=>&["id","expected_revision","kind","source_id","comment","offset","length"],
         "get_attachment_info"=>ATTACHMENT_IDENTITY_KEYS,
         "get_attachment_excerpt"=>&["id","expected_revision","attachment_id","version","sha256","segment","offset","length"],

@@ -26,6 +26,8 @@ fn onoff(id:impl Into<ElementId>,value:bool)->gpui::Stateful<Div>{
 }
 fn tool_label(name:&str)->Option<&'static str>{
     Some(match name{
+        "list_item_children"=>"agent.tool.children","update_note_text"=>"agent.tool.edit-note","update_annotation_comment"=>"agent.tool.edit-annotation",
+        "get_citation_metadata"=>"agent.tool.citation-metadata","export_bibliography"=>"agent.tool.bibliography",
         "search_library"=>"agent.tool.search","get_item"=>"agent.tool.item",
         "get_verified_excerpt"=>"agent.tool.excerpt","get_attachment_info"=>"agent.tool.attachment",
         "get_attachment_excerpt"=>"agent.tool.attachment-text","add_note"=>"agent.tool.note",

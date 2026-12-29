@@ -7583,6 +7583,26 @@
     "compact": "条目",
     "full": "读取条目"
   },
+  "agent.tool.children": {
+    "compact": "子项",
+    "full": "分页查看文献子项"
+  },
+  "agent.tool.edit-note": {
+    "compact": "改笔记",
+    "full": "修改普通纯文本笔记"
+  },
+  "agent.tool.edit-annotation": {
+    "compact": "改批注",
+    "full": "仅修改批注评论"
+  },
+  "agent.tool.citation-metadata": {
+    "compact": "引文",
+    "full": "读取引文元数据"
+  },
+  "agent.tool.bibliography": {
+    "compact": "书目",
+    "full": "导出授权范围的书目文本"
+  },
   "agent.tool.excerpt": {
     "compact": "摘录",
     "full": "读取已验证摘录"

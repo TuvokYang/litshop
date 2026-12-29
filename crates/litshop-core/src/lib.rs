@@ -677,6 +677,10 @@ impl Library {
     }
 
     pub fn update_note(&mut self, id: &str, note_id: &str, text: &str) -> Result<()> {
+        self.update_note_guarded(id,note_id,text,&||true)
+    }
+    fn update_note_guarded(&mut self,id:&str,note_id:&str,text:&str,guard:&dyn Fn()->bool)->Result<()> {
+        ensure!(guard(),"reviewed note edit revoked");
         let root = self.unit_path(id)?;
         let mut m = self.load_live_for_edit(id)?;
         let note = m
@@ -693,6 +697,10 @@ impl Library {
             &format!("notes/{note_id}-{}.md", Uuid::new_v4()),
             text.as_bytes(),
         )?;
+        if !guard(){
+            discard_uncommitted_generated_record(&root,&f.relative_path)?;
+            bail!("reviewed note edit revoked before commit");
+        }
         if note.text != text { note.evidence = None; }
         note.text = text.to_owned();
         note.relative_path = f.relative_path;
@@ -741,6 +749,10 @@ impl Library {
         annotation_id: &str,
         input: AnnotationInput,
     ) -> Result<()> {
+        self.update_annotation_guarded(id,annotation_id,input,&||true)
+    }
+    fn update_annotation_guarded(&mut self,id:&str,annotation_id:&str,input:AnnotationInput,guard:&dyn Fn()->bool)->Result<()> {
+        ensure!(guard(),"reviewed annotation edit revoked");
         let root = self.unit_path(id)?;
         let mut m = self.load(id)?;
         ensure!(!m.deleted, "unit is deleted");
@@ -760,6 +772,10 @@ impl Library {
             &format!("annotations/{annotation_id}-{}.json", Uuid::new_v4()),
             &serde_json::to_vec_pretty(&input)?,
         )?;
+        if !guard(){
+            discard_uncommitted_generated_record(&root,&f.relative_path)?;
+            bail!("reviewed annotation edit revoked before commit");
+        }
         m.annotations[index] = Annotation {
             id: annotation_id.into(),
             attachment_id: input.attachment_id,
@@ -2108,6 +2124,15 @@ fn store_file(root: &Path, rel: &str, source: &Path) -> Result<StoredFile> {
     ensure!(md.len() <= MAX_PACKAGE_BYTES, "source exceeds size limit");
     let input = File::open(source)?;
     store_stream(root, rel, input)
+}
+// Only the new UUID-named resource from this exclusive writer operation
+// may be discarded; packed generated metadata lives in the staging path.
+fn discard_uncommitted_generated_record(root:&Path,rel:&str)->Result<()> {
+    ensure!(unit_pack::generated_metadata_path(rel),"not generated metadata");
+    let staged;
+    let actual=if unit_pack::is_packed(root){staged=unit_pack::staging_rel(rel);staged.as_str()}else{rel};
+    fs::remove_file(checked_file(root,actual)?)?;
+    Ok(())
 }
 fn store_bytes(root: &Path, rel: &str, bytes: &[u8]) -> Result<StoredFile> {
     store_stream(root, rel, bytes)

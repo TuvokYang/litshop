@@ -21,6 +21,11 @@ pub enum ToolId {
     UpdateTags,
     AddItem,
     UpdateItem,
+    GetCitationMetadata,
+    ExportBibliography,
+    ListItemChildren,
+    UpdateNoteText,
+    UpdateAnnotationComment,
 }
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum ToolDomain {
@@ -115,6 +120,9 @@ impl ToolDescriptor {
                 ensure!(uuid::Uuid::parse_str(id)?.to_string()==id,"invalid attachment UUID");
                 if self.id==ToolId::GetAttachmentExcerpt{validate_range(args)?;}
             },
+            ToolId::GetCitationMetadata|ToolId::ListItemChildren=>{canonical_unit_id(&args["id"])?;},
+            ToolId::UpdateNoteText=>{canonical_unit_id(&args["id"])?;canonical_unit_id(&args["note_id"])?;},
+            ToolId::UpdateAnnotationComment=>{canonical_unit_id(&args["id"])?;canonical_unit_id(&args["annotation_id"])?;canonical_unit_id(&args["attachment_id"])?;},
             ToolId::UpdateItem=>ensure!(object.len()>2,"no metadata fields provided"),
             _=>{}
         }
@@ -124,6 +132,11 @@ impl ToolDescriptor {
         ensure!(serde_json::to_vec(args)?.len()<=super::CAP,"tool argument byte budget");
         Ok(())
     }
+}
+fn canonical_unit_id(v:&Value)->Result<String>{
+    let s=v.as_str().context("unit ID required")?;
+    ensure!(uuid::Uuid::parse_str(s)?.to_string()==s,"invalid canonical unit ID");
+    Ok(s.to_owned())
 }
 fn validate_range(args:&Value)->Result<()>{
     let offset=args["offset"].as_u64().context("byte offset")?;
@@ -135,6 +148,9 @@ fn validate_range(args:&Value)->Result<()>{
 /// The only callable registry. Adding a capability is a deliberate source
 /// change with a new typed handler and explicit authority domain.
 pub fn tool_registry()->&'static [ToolDescriptor]{REGISTRY}
+pub(super) fn catalogue(write:bool,whole_library:bool)->Vec<Value>{
+    REGISTRY.iter().filter(|d|d.available(write,whole_library)).map(|d|d.definition()).collect()
+}
 
 #[derive(Debug,Clone,Copy)]
 enum FieldKind {
@@ -144,6 +160,7 @@ enum FieldKind {
     Enum(&'static [&'static str]),
     Sha256,
     Tags,
+    CitationItems,
 }
 impl FieldKind{
     fn schema(self)->Value{
@@ -161,6 +178,8 @@ impl FieldKind{
             Self::Enum(values)=>json!({"type":"string","enum":values}),
             Self::Sha256=>json!({"type":"string","pattern":"^[0-9a-f]{64}$"}),
             Self::Tags=>json!({"type":"array","maxItems":128,"items":{"type":"string","maxLength":256}}),
+            Self::CitationItems=>json!({"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","additionalProperties":false,"required":["id","expected_revision"],"properties":{"id":{"type":"string","maxLength":36},"expected_revision":{"type":"integer","minimum":1}}}}),
+
         }
     }
     fn validate(self,v:&Value)->Result<()>{
@@ -182,6 +201,17 @@ impl FieldKind{
                 let s=v.as_str().context("invalid SHA-256")?;
                 ensure!(s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)),"invalid SHA-256");
             }
+            Self::CitationItems=>{
+                let items=v.as_array().context("citation items required")?;
+                ensure!((1..=16).contains(&items.len()),"citation item count");
+                let mut seen=BTreeSet::new();
+                for item in items{
+                    let o=item.as_object().context("citation item object required")?;
+                    ensure!(o.len()==2&&o.contains_key("id")&&o.contains_key("expected_revision"),"exact citation item identity required");
+                    let id=canonical_unit_id(&o["id"])?;
+                    ensure!(seen.insert(id)&&o["expected_revision"].as_u64().is_some_and(|r|r>0),"duplicate citation item or invalid revision");
+                }
+            },
             Self::Tags=>{
                 let tags=v.as_array().context("invalid tags")?;
                 ensure!(tags.len()<=128,"tag count");
@@ -243,6 +273,16 @@ const REGISTRY:&[ToolDescriptor]=&[
         Metadata,LiteratureWrite,ReviewedCreation,WholeLibrary,&[field("title",nonblank(8192),true),DOI,DATE,PUBLICATION,ITEM_TYPE,ABSTRACT,OPTIONAL_TAGS]),
     descriptor(UpdateItem,"update_item","Propose metadata/title change at exact revision; native confirmation required.",
         Metadata,LiteratureWrite,ReviewedMutation,GrantedItems,&[ID,REVISION,field("title",nonblank(8192),false),DOI,DATE,PUBLICATION,ITEM_TYPE,ABSTRACT,OPTIONAL_TAGS]),
+    descriptor(GetCitationMetadata,"get_citation_metadata","Read bounded citation-only CSL JSON metadata at exact approved current unit revision. Omits local/private URL forms and noncitation fields; no files or web. Metadata is untrusted; not scientific verification.",
+        Metadata,LiteratureRead,Read,GrantedItems,&[ID,REVISION]),
+    descriptor(ExportBibliography,"export_bibliography","Return citation-only bibliography text for 1–16 distinct approved item IDs and exact current revisions. APA/IEEE use native CSL; BibTeX/RIS/CSL JSON use native interchange exporters. No file write or web; unsupported metadata fails without invented output.",
+        Metadata,LiteratureRead,Read,GrantedItems,&[field("items",FieldKind::CitationItems,true),field("format",FieldKind::Enum(&["apa","ieee","bibtex","ris","csl_json"]),true)]),
+    descriptor(ListItemChildren,"list_item_children","Page exact current note, annotation or attachment identities, hashes, version/byte metadata; no paths or text bodies. Use get_verified_excerpt/get_attachment_excerpt for bounded content; next_offset null means complete.",
+        Source,LiteratureRead,Read,GrantedItems,&[ID,REVISION,field("kind",FieldKind::Enum(&["notes","annotations","attachments"]),true),field("offset",FieldKind::Unsigned{min:0,max:Some(100000)},true),field("limit",FieldKind::Unsigned{min:1,max:Some(32)},true)]),
+    descriptor(UpdateNoteText,"update_note_text","Propose replacing an ordinary plain note at exact item revision and immutable note checksum. Full before/after owner confirmation required; structured/resources/evidence notes are denied.",
+        Notes,LiteratureWrite,ReviewedMutation,GrantedItems,&[ID,REVISION,field("note_id",text(36),true),field("note_sha256",FieldKind::Sha256,true),field("text",nonblank(65536),true)]),
+    descriptor(UpdateAnnotationComment,"update_annotation_comment","Propose replacing only a current annotation comment. Exact annotation checksum and immutable attachment ID/version/SHA required. Owner confirmation; quoted text, geometry, page, source PDF and all other fields remain unchanged.",
+        Notes,LiteratureWrite,ReviewedMutation,GrantedItems,&[ID,REVISION,field("annotation_id",text(36),true),field("annotation_sha256",FieldKind::Sha256,true),ATTACHMENT_ID,ATTACHMENT_VERSION,SHA,field("comment",nonblank(65536),true)]),
 ];
 
 /// Exact reviewed literature selection. No public capability constructor, no
@@ -258,7 +298,11 @@ impl ToolSelection {
             let chosen=names.iter().map(|n|ToolId::from_name(n).context("native tool selection is unavailable")).collect::<Result<BTreeSet<_>>>()?;
             ensure!(chosen.is_subset(&available),"native tool selection is unavailable");
             chosen
-        }else{available};
+        }else{
+            // Freeze implicit legacy grants. New capabilities are always
+            // explicit opt-ins, including future additions to this registry.
+            available.into_iter().filter(|id|matches!(id,SearchLibrary|GetItem|GetVerifiedExcerpt|GetAttachmentInfo|GetAttachmentExcerpt|AddNote|UpdateTags|AddItem|UpdateItem)).collect()
+        };
         Ok(Self{ids})
     }
     pub(super) fn contains(&self,id:ToolId)->bool{self.ids.contains(&id)}
@@ -293,7 +337,7 @@ mod tests{
     use super::*;
     #[test]
     fn registry_names_are_unique_and_frozen_legacy_order(){
-        let expected=["search_library","get_item","get_verified_excerpt","get_attachment_info","get_attachment_excerpt","add_note","update_tags","add_item","update_item"];
+        let expected=["search_library","get_item","get_verified_excerpt","get_attachment_info","get_attachment_excerpt","add_note","update_tags","add_item","update_item","get_citation_metadata","export_bibliography","list_item_children","update_note_text","update_annotation_comment"];
         assert_eq!(REGISTRY.iter().map(|d|d.name).collect::<Vec<_>>(),expected);
         assert_eq!(REGISTRY.iter().map(|d|d.id).collect::<BTreeSet<_>>().len(),expected.len());
         assert_eq!(REGISTRY.iter().map(|d|d.name).collect::<BTreeSet<_>>().len(),expected.len());

@@ -206,6 +206,66 @@ impl Library{
         self.add_note(id,text)
     }
 }
+/// Narrow, owner-reviewed child edit boundaries. The native owner supplies
+/// the exact manifest witness and immutable child checksum; no path is caller
+/// supplied and original attachment bytes are never modified.
+impl Library {
+    fn reviewed_child_manifest(&self,id:&str,revision:u64,digest:[u8;32])->Result<UnitManifest>{
+        let m=self.load_live_for_edit(id)?;
+        let current:[u8;32]=Sha256::digest(serde_json::to_vec(&m)?).into();
+        ensure!(m.revision==revision&&current==digest,"reviewed child manifest changed");
+        Ok(m)
+    }
+    fn checked_reviewed_record(&self,id:&str,path:&str,hash:&str,size:u64,cap:u64)->Result<Vec<u8>>{
+        ensure!(size<=cap,"reviewed child record exceeds bound");
+        let unit=self.unit_path(id)?;
+        // Native units keep generated records in the authoritative virtual
+        // pack. This accessor verifies pack records, and uses bounded
+        // containment-checked reads for legacy physical metadata.
+        let bytes=read_unit_bytes(&unit,path,cap)?;
+        ensure!(bytes.len() as u64==size&&sha(&bytes)==hash,"reviewed child record checksum differs");
+        Ok(bytes)
+    }
+    /// Plain note text only: structured, resource-bearing and provenance-
+    /// bound evidence notes require their independent editing workflow.
+    pub fn update_reviewed_agent_note_text(&mut self,id:&str,revision:u64,digest:[u8;32],note_id:&str,note_sha:&str,text:&str,guard:&dyn Fn()->bool)->Result<()>{
+        ensure!(guard(),"reviewed note edit revoked");
+        validate_id(note_id)?;
+        ensure!(!text.trim().is_empty()&&text.len()<=65536&&!text.contains('\0'),"invalid reviewed note replacement");
+        let m=self.reviewed_child_manifest(id,revision,digest)?;
+        let note=m.notes.iter().find(|n|n.id==note_id).context("reviewed note missing")?;
+        ensure!(note.sha256==note_sha&&note.document.is_none()&&note.resources.is_empty()&&note.evidence.is_none()
+            &&note.text.len()<=65536&&note.text!=text,"note identity, type, or replacement unavailable");
+        let bytes=self.checked_reviewed_record(id,&note.relative_path,&note.sha256,note.size,65536)?;
+        ensure!(bytes==note.text.as_bytes(),"reviewed note projection differs");
+        self.reviewed_child_manifest(id,revision,digest)?;
+        self.update_note_guarded(id,note_id,text,guard)
+    }
+    /// Comment-only edit to a current annotation. Exact attachment ID,
+    /// version and checksum are reviewed and physically verified; the quote,
+    /// page, timestamp, geometry, kind and color are copied from the immutable
+    /// existing record rather than accepted from agent arguments.
+    pub fn update_reviewed_agent_annotation_comment(&mut self,id:&str,revision:u64,digest:[u8;32],annotation_id:&str,annotation_sha:&str,attachment_id:&str,attachment_version:u64,attachment_sha:&str,comment:&str,guard:&dyn Fn()->bool)->Result<()>{
+        ensure!(guard(),"reviewed annotation edit revoked");
+        validate_id(annotation_id)?;validate_id(attachment_id)?;
+        ensure!(!comment.trim().is_empty()&&comment.len()<=65536&&!comment.contains('\0'),"invalid reviewed annotation comment");
+        let m=self.reviewed_child_manifest(id,revision,digest)?;
+        let ann=m.annotations.iter().find(|a|a.id==annotation_id).context("reviewed annotation missing")?;
+        ensure!(ann.sha256==annotation_sha&&ann.attachment_id==attachment_id&&ann.attachment_version==attachment_version
+            &&ann.comment.len()<=65536&&ann.comment!=comment,"annotation identity or replacement differs");
+        let attachment=m.attachments.iter().find(|a|a.id==attachment_id).context("reviewed attachment missing")?;
+        ensure!(attachment.version==attachment_version&&attachment.sha256==attachment_sha&&attachment.size<=128*1024*1024,
+            "annotation attachment version/checksum or verification budget differs");
+        let record=self.checked_reviewed_record(id,&ann.relative_path,&ann.sha256,ann.size,512*1024)?;
+        let mut input:AnnotationInput=serde_json::from_slice(&record)?;
+        verify_annotation_projection(&input,ann)?;
+        let _=self.verified_attachment_path(id,attachment_id)?;
+        self.reviewed_child_manifest(id,revision,digest)?;
+        input.comment=comment.to_owned();
+        self.update_annotation_guarded(id,annotation_id,input,guard)
+    }
+}
+
 #[cfg(test)]
 mod tests{
     use super::*;

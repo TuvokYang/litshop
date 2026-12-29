@@ -16,6 +16,8 @@ mod scope;
 pub use scope::{ResearchScopeRequest,MAX_RESEARCH_SCOPE_ITEMS,MAX_RESEARCH_SCOPE_COLLECTIONS};
 use scope::{GrantedScope,EffectiveScope};
 mod attachment_source;
+mod citation_tools;
+mod child_tools;
 use attachment_source::{AgentAttachmentIdentity,AgentAttachmentSelection,AgentAttachmentInfo,AgentAttachmentSnapshot,
     capture_attachment_info,capture_attachment_excerpt,revalidate_attachment_info,revalidate_attachment_excerpt};
 use std::collections::BTreeSet;
@@ -138,12 +140,12 @@ impl ResearchHost{
         let names=review.selection.names();
         for name in &names{self.0.audit(&id,name,"consent_granted")?;}
         ensure!(Instant::now()<review.deadline,"research review expired recording exact tools");
-        Ok(NativeResearchLease{authority:Arc::new(Authority{host:self.0.clone(),id,write:review.write,scope:review.scope,selection:review.selection,deadline:Instant::now()+Duration::from_secs(3600),live:Mutex::new(true)}),defs,names})
+        Ok(NativeResearchLease{authority:Arc::new(Authority{host:self.0.clone(),id,write:review.write,scope:review.scope,selection:review.selection,deadline:Instant::now()+Duration::from_secs(3600),live:Mutex::new(true),cancelled:AtomicBool::new(false)}),defs,names})
     }
 }
-struct Authority{host:Arc<Host>,id:String,write:bool,scope:GrantedScope,selection:ToolSelection,deadline:Instant,live:Mutex<bool>}
+struct Authority{host:Arc<Host>,id:String,write:bool,scope:GrantedScope,selection:ToolSelection,deadline:Instant,live:Mutex<bool>,cancelled:AtomicBool}
 impl Authority{
-    fn check(&self,live:bool)->Result<()>{ensure!(live&&Instant::now()<self.deadline,"research authorization expired");self.host.current()}
+    fn check(&self,live:bool)->Result<()>{ensure!(live&&!self.cancelled.load(Ordering::Acquire)&&Instant::now()<self.deadline,"research authorization expired");self.host.current()}
 }
 enum ReadWitness {
     Source(AgentSourceSnapshot),
@@ -156,6 +158,8 @@ impl NativeResearchLease{
     pub fn tool_names(&self)->&[String]{&self.names}
     pub fn is_live(&self)->bool{self.authority.live.lock().ok().is_some_and(|l|self.authority.check(*l).is_ok())}
     pub fn revoke(&self)->Result<()>{
+        // Publish denial before waiting for any in-progress writer/audit lock.
+        self.authority.cancelled.store(true,Ordering::Release);
         let mut l=self.authority.live.lock().map_err(|_|anyhow!("authorization unavailable"))?;
         if *l{*l=false;self.authority.host.audit(&self.authority.id,"consent","revoked")?;}Ok(())
     }
@@ -219,6 +223,18 @@ impl NativeResearchLease{
             ToolId::GetItem=>{
                 let m=exact(&r,&scope,&string(args,"id",128)?)?;let data=project(&m);verify_current(&r,&scope,std::slice::from_ref(&m))?;Ok((data,vec![m],None))
             }
+            ToolId::ListItemChildren=>{
+                let id=string(args,"id",128)?;let revision=positive(args,"expected_revision")?;
+                let m=scope.load_exact(&r,&[(id,revision)])?.pop().context("item unavailable")?;
+                let data=child_tools::list(&m,args)?;
+                verify_current(&r,&scope,std::slice::from_ref(&m))?;
+                Ok((data,vec![m],None))
+            }
+            ToolId::GetCitationMetadata|ToolId::ExportBibliography=>{
+                let (data,manifests)=citation_tools::execute(tool,args,&r,&scope)?;
+                verify_current(&r,&scope,&manifests)?;
+                Ok((data,manifests,None))
+            }
             ToolId::GetVerifiedExcerpt=>{
                 let id=string(args,"id",128)?;
                 let revision=positive(args,"expected_revision")?;
@@ -262,7 +278,7 @@ impl NativeResearchLease{
                     Ok((serde_json::to_value(&snapshot)?,vec![],Some(ReadWitness::AttachmentInfo(id,snapshot))))
                 }
             }
-            ToolId::AddNote|ToolId::UpdateTags|ToolId::UpdateItem|ToolId::AddItem=>{
+            ToolId::AddNote|ToolId::UpdateTags|ToolId::UpdateItem|ToolId::AddItem|ToolId::UpdateNoteText|ToolId::UpdateAnnotationComment=>{
                 ensure!(a.write&&a.selection.contains(tool),"write not approved");
                 ensure!(!matches!(tool,ToolId::UpdateItem|ToolId::AddItem)||args.get("tags").is_none()||a.selection.contains(ToolId::UpdateTags),"tag replacement tool not approved");
                 let request=plan(a.clone(),&r,&scope,tool,args)?;
@@ -315,7 +331,7 @@ fn project(m:&UnitManifest)->Value{
 fn string(a:&Value,k:&str,limit:usize)->Result<String>{let s=a[k].as_str().context("invalid text argument")?;ensure!(s.len()<=limit&&!s.contains('\0'),"invalid text length");Ok(s.to_owned())}
 fn positive(a:&Value,key:&str)->Result<u64>{let v=a[key].as_u64().context("invalid positive integer argument")?;ensure!(v>0,"integer must be positive");Ok(v)}
 fn tags(a:&Value)->Result<Vec<String>>{let list=a["tags"].as_array().context("invalid tags")?;ensure!(list.len()<=128,"tag count");list.iter().map(|v|{let s=v.as_str().context("invalid tag")?;ensure!(!s.trim().is_empty()&&s.len()<=256&&!s.chars().any(char::is_control),"invalid tag");Ok(s.to_owned())}).collect()}
-enum Edit{Note(String),Fields(Option<String>,Metadata),Create(String,Metadata)}
+enum Edit{Note(String),NoteText{note_id:String,sha:String,text:String},AnnotationComment{annotation_id:String,annotation_sha:String,attachment_id:String,version:u64,sha:String,comment:String},Fields(Option<String>,Metadata),Create(String,Metadata)}
 pub struct ResearchWriteRequest{authority:Arc<Authority>,tool:ToolId,id:Option<String>,expected:Option<(u64,[u8;32])>,edit:Edit,review:Value,deadline:Instant}
 impl ResearchWriteRequest{
     pub fn review(&self)->&Value{&self.review}
@@ -324,7 +340,7 @@ impl ResearchWriteRequest{
     pub fn is_current(&self)->bool{
         let a=&self.authority;
         Instant::now()<self.deadline&&Instant::now()<a.deadline
-            &&!a.host.faulted.load(Ordering::Acquire)&&a.write&&a.selection.contains(self.tool)
+            &&!a.cancelled.load(Ordering::Acquire)&&!a.host.faulted.load(Ordering::Acquire)&&a.write&&a.selection.contains(self.tool)
             &&a.live.try_lock().is_ok_and(|live|*live)
     }
     pub fn apply(self,library:&mut Library)->Result<Value>{
@@ -357,6 +373,8 @@ impl ResearchWriteRequest{
         ensure!(Instant::now()<self.deadline,"native write review expired before apply");
         let id=match self.edit{
             Edit::Note(text)=>{let id=self.id.context("review ID missing")?;library.add_note(&id,&text)?;id}
+            Edit::NoteText{note_id,sha,text}=>{let id=self.id.context("review ID missing")?;let(rev,digest)=self.expected.context("review missing")?;library.update_reviewed_agent_note_text(&id,rev,digest,&note_id,&sha,&text,&||!a.cancelled.load(Ordering::Acquire)&&Instant::now()<self.deadline&&a.check(*l).is_ok())?;id}
+            Edit::AnnotationComment{annotation_id,annotation_sha,attachment_id,version,sha,comment}=>{let id=self.id.context("review ID missing")?;let(rev,digest)=self.expected.context("review missing")?;library.update_reviewed_agent_annotation_comment(&id,rev,digest,&annotation_id,&annotation_sha,&attachment_id,version,&sha,&comment,&||!a.cancelled.load(Ordering::Acquire)&&Instant::now()<self.deadline&&a.check(*l).is_ok())?;id}
             Edit::Fields(title,meta)=>{let id=self.id.context("review ID missing")?;library.set_item_fields(&id,self.expected.unwrap().0,title.as_deref(),meta)?;id}
             Edit::Create(title,meta)=>library.create_with_metadata(&title,meta)?,
         };
@@ -382,7 +400,24 @@ fn plan(a:Arc<Authority>,r:&LibraryReader,scope:&EffectiveScope<'_>,tool:ToolId,
         let id=string(args,"id",128)?;let m=exact(r,scope,&id)?;
         let rev=args["expected_revision"].as_u64().context("expected revision required")?;
         ensure!(rev==m.revision,"stale item");
+        let mut child_old=None;
         let edit=match tool{
+            ToolId::UpdateNoteText=>{
+                let note_id=string(args,"note_id",36)?;let sha=string(args,"note_sha256",64)?;let text=string(args,"text",65536)?;
+                let note=m.notes.iter().find(|n|n.id==note_id).context("note unavailable")?;
+                ensure!(note.sha256==sha&&note.document.is_none()&&note.resources.is_empty()&&note.evidence.is_none()&&note.text.len()<=65536&&note.text!=text,"note identity, type or replacement not eligible");
+                child_old=Some(json!({"title":m.title,"note_id":note.id,"note_sha256":note.sha256,"text":note.text,"ordinary_plain_note":true}));
+                Edit::NoteText{note_id,sha,text}
+            }
+            ToolId::UpdateAnnotationComment=>{
+                let annotation_id=string(args,"annotation_id",36)?;let annotation_sha=string(args,"annotation_sha256",64)?;
+                let attachment_id=string(args,"attachment_id",36)?;let version=positive(args,"version")?;let sha=string(args,"sha256",64)?;let comment=string(args,"comment",65536)?;
+                let ann=m.annotations.iter().find(|a|a.id==annotation_id).context("annotation unavailable")?;
+                let attachment=m.attachments.iter().find(|a|a.id==attachment_id).context("annotation attachment unavailable")?;
+                ensure!(ann.sha256==annotation_sha&&ann.attachment_id==attachment_id&&ann.attachment_version==version&&attachment.version==version&&attachment.sha256==sha&&ann.comment.len()<=65536&&ann.comment!=comment&&ann.size<=512*1024&&attachment.size<=128*1024*1024,"annotation binding or replacement not eligible");
+                child_old=Some(json!({"title":m.title,"annotation_id":ann.id,"annotation_sha256":ann.sha256,"attachment_id":attachment.id,"version":attachment.version,"sha256":attachment.sha256,"page":ann.page,"timestamp_ms":ann.timestamp_ms,"kind":ann.kind,"comment":ann.comment,"quote":ann.text,"anchor":ann.anchor,"color":ann.color,"quote_and_anchor_unchanged":true}));
+                Edit::AnnotationComment{annotation_id,annotation_sha,attachment_id,version,sha,comment}
+            }
             ToolId::AddNote=>{let text=string(args,"text",65536)?;ensure!(!text.trim().is_empty(),"note required");Edit::Note(text)}
             ToolId::UpdateTags=>{let mut meta=m.metadata.clone();meta.tags=tags(args)?;Edit::Fields(None,meta)}
             ToolId::UpdateItem=>{ensure!(args.as_object().unwrap().len()>2,"no metadata fields provided");let mut meta=m.metadata.clone();patch(args,&mut meta)?;let title=if args.get("title").is_some(){let t=string(args,"title",8192)?;ensure!(!t.trim().is_empty(),"title required");Some(t)}else{None};Edit::Fields(title,meta)}
@@ -390,6 +425,7 @@ fn plan(a:Arc<Authority>,r:&LibraryReader,scope:&EffectiveScope<'_>,tool:ToolId,
         };
         let mut old=json!({"title":m.title,"tags":m.metadata.tags,"doi":m.metadata.doi,"date":m.metadata.date,"publication":m.metadata.publication,"item_type":m.metadata.item_type,"abstract_text":m.metadata.abstract_text});
         old.as_object_mut().unwrap().retain(|k,_|args.get(k).is_some()||k=="title");
+        if let Some(value)=child_old{old=value;}
         let review=json!({"action":name,"id":id,"expected_revision":rev,"old":old,"new":args});
         (Some(id),Some((rev,digest(&m)?)),edit,review)
     };
@@ -399,7 +435,7 @@ fn plan(a:Arc<Authority>,r:&LibraryReader,scope:&EffectiveScope<'_>,tool:ToolId,
 /// Read-only public catalog for the native settings view. These schemas
 /// describe possible capabilities; they carry no library scope or authority.
 pub fn research_tool_catalog(write:bool,whole_library:bool)->Vec<Value>{
-    ToolSelection::prepare(write,whole_library,None).expect("built-in catalog is valid").definitions()
+    tool_runtime::catalogue(write,whole_library)
 }
 
 #[cfg(test)]
@@ -621,4 +657,28 @@ mod tests{
         *lease_slot.lock().unwrap()=None;
         Ok(())
     }
+    #[test]
+    fn concurrent_native_revocation_publishes_before_blocked_writer_lock()->Result<()>{
+        use std::sync::mpsc;
+        let (_tmp,lib,id,root)=initialized()?;
+        let host=ResearchHost::new(root,|_|bail!("not approved"))?;
+        let lease=Arc::new(host.issue(host.prepare(true,"cancellation boundary")?,true)?);
+        let worker_lease=lease.clone();
+        let(entered_tx,entered_rx)=mpsc::sync_channel(0);
+        let(resume_tx,resume_rx)=mpsc::sync_channel(0);
+        let worker=std::thread::spawn(move||{
+            let held=worker_lease.authority.live.lock().unwrap();
+            entered_tx.send(()).unwrap();
+            resume_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+            assert!(worker_lease.authority.check(*held).is_err(),"revocation must be visible while writer lock held");
+        });
+        entered_rx.recv_timeout(Duration::from_secs(5))?;
+        let revoker=lease.clone();let revoke=std::thread::spawn(move||revoker.revoke());
+        let deadline=Instant::now()+Duration::from_secs(5);
+        while !lease.authority.cancelled.load(Ordering::Acquire){ensure!(Instant::now()<deadline,"revocation flag not published");std::thread::yield_now();}
+        resume_tx.send(())?;worker.join().unwrap();revoke.join().unwrap()?;
+        assert_eq!(lib.lock().unwrap().load(&id)?.revision,1);
+        Ok(())
+    }
+
 }
