@@ -8,11 +8,11 @@ const BODY_TIMEOUT:Duration=Duration::from_secs(120);
 const CLAIM_TIMEOUT:Duration=Duration::from_secs(5);
 const REPLY_TIMEOUT:Duration=Duration::from_secs(170);
 const QUEUED:u8=0;const CLAIMED:u8=1;const CANCELLED:u8=2;const DONE:u8=3;
-struct Admission{running:AtomicBool,claim:Mutex<()>}
+struct Admission{running:AtomicBool,claim:Mutex<()>,browser:browser_session::BrowserSession}
 impl Admission{
- fn new()->Self{Self{running:AtomicBool::new(true),claim:Mutex::new(())}}
+ fn new()->Self{Self{running:AtomicBool::new(true),claim:Mutex::new(()),browser:browser_session::BrowserSession::new()}}
  fn running(&self)->bool{self.running.load(Ordering::Acquire)}
- fn stop(&self){let _lock=self.claim.lock().ok();self.running.store(false,Ordering::Release);}
+ fn stop(&self){let _lock=self.claim.lock().ok();self.running.store(false,Ordering::Release);self.browser.stop();}
 }
 struct StopOnDrop(Arc<Admission>);impl Drop for StopOnDrop{fn drop(&mut self){self.0.stop();}}
 /// Exactly the standalone native connector's canonical-root scope, never a path.
@@ -63,6 +63,7 @@ impl OwnerConnector{
  pub fn port(&self)->u16{self.port}pub fn scope(&self)->&str{&self.scope}pub fn running(&self)->bool{self.admission.running()}
  pub fn finished(&self)->bool{self.listener.is_finished()&&self.worker.is_finished()}
  pub fn stop(&self){self.admission.stop();while let Ok(event)=self.events.try_recv(){event.reject("connector stopped before capture");}}
+ pub fn browser_session(&self)->browser_session::BrowserSession{self.admission.browser.clone()}
  pub fn try_capture(&self)->Option<OwnerCapture>{self.events.try_recv().ok()}
 }
 impl Drop for OwnerConnector{fn drop(&mut self){self.stop();}}
@@ -83,17 +84,30 @@ fn send_json(stream:&mut TcpStream,code:u16,body:Value,cors:Option<&str>)->Resul
 fn handle_stream(stream:&mut TcpStream,token:&str,port:u16,scope:&str,library_scope:&str,collection:Option<&provider_handoff::CaptureCollectionTarget>,root:&Path,admission:&Arc<Admission>,events:&mpsc::SyncSender<OwnerCapture>)->Result<()>{
  let header=match read_header(stream,admission){Ok(h)=>h,Err(_)=>return send_json(stream,400,json!({"error":"invalid or incomplete HTTP request"}),None)};let Header{method,path,fields,mut prefix}=header;let origin=fields.get("origin").map(String::as_str);let cors=origin.filter(|v|extension_origin(v));let host=format!("127.0.0.1:{port}");
  if origin.is_some()&&cors.is_none()||fields.get("host").map(String::as_str)!=Some(host.as_str()){return send_json(stream,403,json!({"error":"origin or host denied"}),None)}
- let status_id=path.strip_prefix("/v1/capture-status/").filter(|id|valid_capture_operation(id));if path!="/v1/capture"&&path!="/v1/status"&&status_id.is_none(){return send_json(stream,404,json!({"error":"not found"}),cors)}
+ let status_id=path.strip_prefix("/v1/capture-status/").filter(|id|valid_capture_operation(id));let browser_path=matches!(path.as_str(),"/v1/browser-prepare"|"/v1/browser-share"|"/v1/browser-clear");if path!="/v1/capture"&&path!="/v1/status"&&status_id.is_none()&&!browser_path{return send_json(stream,404,json!({"error":"not found"}),cors)}
  // No chunked or ambiguous framing. Browser JSON fetch has concrete length.
  if fields.contains_key("transfer-encoding")||fields.contains_key("expect"){return send_json(stream,400,json!({"error":"unsupported HTTP framing"}),cors)}
  let length=match fields.get("content-length"){None=>0,Some(s) if !s.is_empty()&&s.bytes().all(|b|b.is_ascii_digit())=>match s.parse::<usize>(){Ok(n)=>n,Err(_)=>return send_json(stream,413,json!({"error":"capture request too large"}),cors)},_=>return send_json(stream,400,json!({"error":"invalid Content-Length"}),cors)};
- if length as u64>MAX_REQUEST{return send_json(stream,413,json!({"error":"capture request too large"}),cors)}
+ if length as u64>MAX_REQUEST||browser_path&&length>browser_session::MAX_BROWSER_WIRE{return send_json(stream,413,json!({"error":"capture request too large"}),cors)}
  if (method!="POST"&&(length!=0||!prefix.is_empty()))||prefix.len()>length{return send_json(stream,400,json!({"error":"invalid HTTP framing"}),cors)}
  if !admission.running(){return send_json(stream,503,json!({"error":"connector stopped"}),cors)}
  if method=="OPTIONS"&&cors.is_some(){return send_json(stream,204,json!({}),cors)}
  if !fields.get("authorization").and_then(|s|s.strip_prefix("Bearer ")).is_some_and(|v|token_matches(token,v)){return send_json(stream,401,json!({"error":"authorization required"}),cors)}
- if path=="/v1/status"&&method=="GET"{return send_json(stream,200,json!({"api_version":API_VERSION,"ready":true,"idempotent_capture":true,"capture_scope":scope,"pdf_capture":true,"max_pdf_bytes":MAX_PDF}),cors)}
+ if path=="/v1/status"&&method=="GET"{return send_json(stream,200,json!({"api_version":API_VERSION,"ready":true,"idempotent_capture":true,"capture_scope":scope,"pdf_capture":true,"max_pdf_bytes":MAX_PDF,"browser_snapshot":true}),cors)}
  if let Some(id)=status_id{if method!="GET"{return send_json(stream,405,json!({"error":"method not allowed"}),cors)}return match capture_operation_status(root,id){Ok(status)=>send_json(stream,200,json!({"api_version":API_VERSION,"operation_id":id,"capture_scope":scope,"status":status}),cors),Err(_)=>send_json(stream,503,json!({"error":"capture status cannot be determined safely"}),cors)}}
+ if browser_path{
+  let Some(extension)=cors else{return send_json(stream,403,json!({"error":"extension origin required"}),None)};
+  if method!="POST"{return send_json(stream,405,json!({"error":"method not allowed"}),cors)}
+  if !fields.get("content-type").is_some_and(|s|s.split(';').next()==Some("application/json"))||length==0{return send_json(stream,415,json!({"error":"JSON required"}),cors)}
+  let deadline=Instant::now()+HEADER_TIMEOUT;let mut tmp=[0u8;4096];while prefix.len()<length{let remaining=(length-prefix.len()).min(tmp.len());let n=read_chunk(stream,&mut tmp[..remaining],admission,deadline)?;ensure!(n!=0,"incomplete browser payload");prefix.extend_from_slice(&tmp[..n]);}
+  let response=match path.as_str(){
+   "/v1/browser-prepare"=>serde_json::from_slice::<browser_session::Prepare>(&prefix).map_err(anyhow::Error::from).and_then(|p|admission.browser.prepare(extension,p)).map(|generation|json!({"generation":generation})),
+   "/v1/browser-share"=>serde_json::from_slice::<browser_session::Publish>(&prefix).map_err(anyhow::Error::from).and_then(|p|admission.browser.publish(extension,p)).map(|generation|json!({"generation":generation})),
+   "/v1/browser-clear"=>serde_json::from_slice::<BTreeMap<String,String>>(&prefix).map_err(anyhow::Error::from).and_then(|p|{ensure!(p.is_empty(),"unexpected clear body");admission.browser.clear();Ok(json!({"cleared":true}))}),
+   _=>unreachable!(),
+  };
+  return match response{Ok(value)=>send_json(stream,200,value,cors),Err(_)=>send_json(stream,422,json!({"error":"browser snapshot rejected"}),cors)}
+ }
  if path!="/v1/capture"||method!="POST"{return send_json(stream,405,json!({"error":"method not allowed"}),cors)}if !fields.get("content-type").is_some_and(|s|s.split(';').next()==Some("application/json")){return send_json(stream,415,json!({"error":"JSON required"}),cors)}if !fields.contains_key("content-length")||length==0{return send_json(stream,400,json!({"error":"Content-Length required"}),cors)}
  let deadline=Instant::now()+BODY_TIMEOUT;let mut tmp=[0u8;65536];while prefix.len()<length{let remaining=(length-prefix.len()).min(tmp.len());let n=read_chunk(stream,&mut tmp[..remaining],admission,deadline)?;ensure!(n!=0,"incomplete capture payload");prefix.extend_from_slice(&tmp[..n]);}
  let request=match serde_json::from_slice::<CaptureRequest>(&prefix){Ok(r)=>r,Err(_)=>return send_json(stream,400,json!({"error":"invalid capture payload"}),cors)};drop(prefix);
@@ -116,6 +130,34 @@ mod tests{
  fn next(service:&OwnerConnector)->Result<OwnerCapture>{let deadline=Instant::now()+Duration::from_secs(3);while Instant::now()<deadline{if let Some(event)=service.try_capture(){return Ok(event)}thread::sleep(Duration::from_millis(5));}bail!("native owner event not delivered")}
  fn finished(service:&OwnerConnector)->Result<()>{let deadline=Instant::now()+Duration::from_secs(4);while Instant::now()<deadline{if service.finished(){return Ok(())}thread::sleep(Duration::from_millis(10));}bail!("connector stop did not release fixed workers")}
  fn request(scope:&str,id:&str)->CaptureRequest{CaptureRequest{api_version:1,operation_id:Some(id.into()),expected_capture_scope:Some(scope.into()),title:"Self-authored browser owner fixture".into(),html:Some("<p>Evidence</p>".into()),selection:Some("Selected text".into()),metadata:json!({"DOI":"10.1234/owner"}),..Default::default()}}
+ #[test]fn browser_snapshot_authenticated_bound_ephemeral()->Result<()>{
+  let tmp=tempfile::tempdir()?;let owner=Library::open(tmp.path().join("library"))?;
+  let service=OwnerConnector::start(owner.root(),0,TOKEN)?;let port=service.port();let browser=service.browser_session();
+  let post_json=|path:&str,token:&str,origin:Option<&str>,value:Value|->Result<(u16,Value)>{
+   let mut request=client().post(format!("http://127.0.0.1:{port}/v1/{path}")).bearer_auth(token).json(&value);
+   if let Some(origin)=origin{request=request.header("Origin",origin);}
+   let response=request.send()?;let status=response.status().as_u16();let data=response.json()?;
+   thread::sleep(Duration::from_millis(40));Ok((status,data))
+  };
+  assert_eq!(ready_get(port,TOKEN,"/v1/status")?.1["browser_snapshot"],true);
+  let digest=hex::encode(Sha256::digest(b"Title\0Visible evidence"));
+  let prepare=json!({"tab_id":7,"origin":"https://example.org","digest":digest});
+  assert_eq!(post_json("browser-prepare","wrong",Some(ORIGIN),prepare.clone())?.0,401);
+  assert_eq!(post_json("browser-prepare",TOKEN,None,prepare.clone())?.0,403);
+  assert_eq!(post_json("browser-prepare",TOKEN,Some("https://example.org"),prepare.clone())?.0,403);
+  let(code,response)=post_json("browser-prepare",TOKEN,Some(ORIGIN),prepare)?;
+  assert_eq!(code,200);let generation=response["generation"].as_str().unwrap();
+  let publish=json!({"generation":generation,"tab_id":7,"origin":"https://example.org","title":"Title","text":"Visible evidence"});
+  assert_eq!(post_json("browser-share",TOKEN,Some("chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"),publish.clone())?.0,422);
+  let mut wrong=publish.clone();wrong["tab_id"]=json!(8);
+  assert_eq!(post_json("browser-share",TOKEN,Some(ORIGIN),wrong)?.0,422);
+  assert_eq!(post_json("browser-share",TOKEN,Some(ORIGIN),publish.clone())?.0,200);
+  let review=browser.review().unwrap();assert_eq!(review.read()?.text(),"Visible evidence");
+  assert_eq!(post_json("browser-share",TOKEN,Some(ORIGIN),publish)?.0,422);
+  assert_eq!(post_json("browser-clear",TOKEN,Some(ORIGIN),json!({}))?.0,200);
+  assert!(review.read().is_err());assert!(browser.snapshot().is_none());
+  assert!(owner.list()?.is_empty());service.stop();finished(&service)?;Ok(())
+ }
  #[test]fn existing_owner_capture_busy_wrong_scope_and_restart_retry()->Result<()>{
   let tmp=tempfile::tempdir()?;let mut owner=Library::open(tmp.path().join("library"))?;let service=OwnerConnector::start(owner.root(),0,TOKEN)?;let port=service.port();let scope=service.scope().to_owned();assert!(Library::open(owner.root()).is_err());
   let(status,info)=ready_get(port,TOKEN,"/v1/status")?;assert_eq!(status,200);assert_eq!(info["capture_scope"],scope);assert_eq!(info["pdf_capture"],true);

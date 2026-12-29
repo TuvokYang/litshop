@@ -14,7 +14,7 @@ function config(){const port=Number(byId('port').value);const token=byId('token'
 function pendingValid(p){return !!p&&OP.test(p.operation_id)&&SCOPE.test(p.scope)&&SCOPE.test(p.request_sha256)&&Number.isInteger(p.port)&&p.port>=1&&p.port<=65535;}
 function refreshPending(){byId('pending_controls').hidden=!pending;}
 function updateArticlePdf(){const box=byId('article_pdf'),select=byId('article_select');if(!box||!select)return;const value=select.value;const picked=articlePicker&&/^(0|[1-9]\d*)$/.test(value)?articlePicker.records[Number(value)]:null;box.disabled=busy||!picked?.associated_pdf;if(!picked?.associated_pdf)box.checked=false;}
-function setBusy(value){busy=value;for(const id of ['save','check','forget','recover','discard'])byId(id).disabled=value;if(byId('article_select'))byId('article_select').disabled=value;updateArticlePdf();}
+function setBusy(value){busy=value;for(const id of ['save','check','forget','recover','discard','browser_preview','browser_share','browser_clear','browser_cancel'])if(byId(id))byId(id).disabled=value;if(byId('article_select'))byId('article_select').disabled=value;updateArticlePdf();}
 function clearArticlePicker(){articlePicker=null;const box=byId('article_picker');if(box)box.hidden=true;const options=byId('page_options');if(options)options.hidden=false;updateArticlePdf();}
 function showArticlePicker(tab,records){
   const box=byId('article_picker'),select=byId('article_select');if(!box||!select||!Array.isArray(records)||records.length<2||records.length>32)return false;
@@ -74,6 +74,146 @@ async function recoverPending(c,info){
   throw Error('Earlier save status could not be verified.');
 }
 async function runAction(fn){if(busy)return;setBusy(true);try{await fn();}catch(e){status(e.message||String(e));}finally{setBusy(false);}}
+// One-shot evidence only. This function runs in the extension's isolated
+// world on the owner-clicked top-level tab. No HTML, links, forms, cookies,
+// storage, frames, script, images or hidden/ offscreen text are returned.
+function collectVisibleBrowserPage(expectedUrl) {
+  if(location.href!==expectedUrl||window!==window.top)throw Error('page changed');
+  const u=new URL(location.href);
+  if(u.protocol!=='https:'||u.port||u.username||u.password)throw Error('unsupported page');
+  const host=u.hostname.toLowerCase(),labels=host.split('.');
+  const privateSuffixes=new Set(['local','localhost','internal','intranet','lan','home','corp','test','invalid','onion','arpa','example']);
+  if(host.length>253||host.endsWith('.')||labels.length<2||labels.some(label=>!/^[a-z0-9](?:[a-z0-9-]{0,61}[a-z0-9])?$/.test(label))||privateSuffixes.has(labels.at(-1))||/^\d+(?:\.\d+)+$/.test(host))throw Error('unsupported page');
+  // Domain-shaped HTTPS is not proof of public DNS or nonprivate content.
+  // This only narrows eligibility; exact visible content must be reviewed.
+  // Fail closed on known private/auth/challenge routes and UI. We never
+  // attempt to solve a challenge, click a control, or fetch another page.
+  const challenged=/(?:^|[\/._-])(?:login|log-in|logon|signin|sign-in|signup|oauth|sso|auth|account|accounts|passport|settings|profile|captcha|challenge|verify|verification|password|reset-password|checkout|payment)(?:$|[\/._-])/i;
+  const decode=s=>{
+    let value=s;
+    for(let n=0;n<4&&/%[0-9a-f]{2}/i.test(value);n++){const next=decodeURIComponent(value);if(next===value)break;value=next;}
+    if(/%[0-9a-f]{2}/i.test(value))throw Error('ambiguous encoded locator');
+    return value.normalize('NFKC');
+  };
+  const privateParam=raw=>{
+    const k=raw.toLowerCase(),compact=k.replace(/[-_. ]/g,'');
+    return /(?:token|session|auth|password|signature|credential|captcha|verify|secret|ticket|assertion|saml)/i.test(k)||
+      /^(?:key|apikey|privatekey|accesskey|code|sid|sig|state|codeverifier|codechallenge|xamz.+|xgoog.+)$/.test(compact);
+  };
+  const path=decode(u.pathname),fragment=decode(u.hash);
+  if(challenged.test(host)||challenged.test(path)||challenged.test(fragment)||[...u.searchParams.keys()].some(k=>privateParam(decode(k)))||
+     fragment.split(/[?&#;]/).some(pair=>privateParam(pair.split('=')[0])&&pair.includes('=')))throw Error('private page');
+  if(document.querySelector('input[type="password"],input[autocomplete*="password"],input[autocomplete="one-time-code"],input[autocomplete="username"],[data-sitekey],[id*="captcha" i],[class*="captcha" i],iframe[src*="captcha" i],iframe[src*="challenge" i],form[action*="login" i],form[action*="signin" i],form[action*="auth" i]'))throw Error('manual verification required');
+  const title=document.title.trim();
+  const invisible=/[\u061c\u200b-\u200f\u202a-\u202e\u2060-\u206f\ufeff]/u;
+  const authWords=/(?:sign in|log in|verify (?:you are|your identity|you.re)|human verification|robot verification|security check|access denied|验证码|人机验证|登录验证|身份验证|用户登录|账号登录)/i;
+  if(!title||authWords.test(title)||invisible.test(title))throw Error('private page');
+  const encoder=new TextEncoder();
+  const sanitize=(s,max)=>{
+    const clean=s.replace(/[\u0000-\u001f\u007f-\u009f]/g,' ').replace(/\s+/g,' ').trim();
+    let out='',size=0;for(const ch of clean){const n=encoder.encode(ch).byteLength;if(size+n>max)break;out+=ch;size+=n;}return out;
+  };
+  const excluded='script,style,noscript,template,iframe,frame,object,embed,svg,canvas,video,audio,form,input,textarea,select,button,option,[contenteditable],[hidden],[inert],[aria-hidden="true"],[role="dialog"],[role="textbox"],[role="menu"],[aria-modal="true"]';
+  if(!document.body||document.querySelector('[aria-modal="true"],dialog[open]'))throw Error('private or modal page');
+  const styleTransparent=color=>color==='transparent'||/^rgba\([^)]*,\s*0(?:\.0+)?\)$/.test(color||'');
+  const walker=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);
+  const max=32768;let size=0,parts=[],count=0,node;
+  while((node=walker.nextNode())){
+    if(++count>12000)break;
+    const parent=node.parentElement;if(!parent||parent.closest(excluded))continue;
+    let rendered=true,opacity=1,depth=0;
+    for(let el=parent;el;el=el.parentElement){
+      if(++depth>128){rendered=false;break;}
+      const css=getComputedStyle(el);opacity*=Number(css.opacity);
+      if(css.display==='none'||css.visibility!=='visible'||opacity<0.1||css.contentVisibility==='hidden'||css.clipPath!=='none'||css.clip!=='auto'){rendered=false;break;}
+    }
+    const own=getComputedStyle(parent);
+    if(styleTransparent(own.color)||styleTransparent(own.webkitTextFillColor))rendered=false;
+    if(!rendered)continue;
+    // Only complete rendered text-node rectangles within the viewport.
+    // Exclude clipped descendants and offscreen screen-reader-only text.
+    const range=document.createRange();range.selectNodeContents(node);
+    const rects=[...range.getClientRects()];
+    if(!rects.length||rects.length>128||rects.some(r=>r.width<=0||r.height<=0||r.top<0||r.left<0||r.bottom>innerHeight||r.right>innerWidth))continue;
+    for(let el=parent;el;el=el.parentElement){
+      const css=getComputedStyle(el),r=el.getBoundingClientRect();
+      if((css.overflowX!=='visible'||css.overflowY!=='visible')&&rects.some(t=>(css.overflowX!=='visible'&&(t.left<r.left||t.right>r.right))||(css.overflowY!=='visible'&&(t.top<r.top||t.bottom>r.bottom)))){rendered=false;break;}
+    }
+    if(!rendered)continue;
+    // Geometry alone would reveal text hidden under ordinary overlays.
+    // A conservative hit test on the rendered rectangles excludes covered
+    // nodes. Browser compositing and pointer-events can still defeat
+    // heuristics, so the exact disclosure preview remains mandatory.
+    if(rects.some(r=>[[.15,.5],[.5,.5],[.85,.5]].some(([x,y])=>{
+      const hit=document.elementFromPoint(r.left+r.width*x,r.top+r.height*y);
+      return !hit||(hit!==parent&&!parent.contains(hit));
+    })))continue;
+    if(invisible.test(node.nodeValue||''))throw Error('ambiguous invisible text');
+    const piece=sanitize(node.nodeValue||'',max-size-1);
+    if(!piece)continue;
+    parts.push(piece);size+=encoder.encode(piece).byteLength+1;
+    if(size>=max-4)break;
+  }
+  const text=parts.join('\n'),safeTitle=sanitize(title,512);
+  // Visible text may contain private data despite structural checks. Block
+  // obvious auth/secret prompts, and require exact owner preview regardless.
+  const credential=/(?:\b(?:password|access token|api key|one.time code|private key)\s*[:：]|authorization:\s*bearer|-----begin (?:rsa |openssh |ec )?private key-----|(?:access_token|api_key)\s*=|(?:密码|访问令牌|密钥)\s*[:：])/i;
+  if(!text||authWords.test(text)||credential.test(text)||credential.test(safeTitle))throw Error('private or empty page');
+  if(location.href!==expectedUrl)throw Error('page changed');
+  return {origin:u.origin,title:safeTitle,text,document:performance.timeOrigin};
+}
+let browserPreview=null;
+function clearBrowserPreview(){browserPreview=null;if(byId('browser_review'))byId('browser_review').hidden=true;if(byId('browser_text'))byId('browser_text').value='';}
+async function activeBrowserTab(){
+  const [tab]=await api.tabs.query({active:true,currentWindow:true});
+  if(!Number.isSafeInteger(tab?.id)||tab.id<0||!/^https:/.test(tab.url||''))throw Error(msg('browserUnsupported','Select an ordinary web page.'));
+  return {id:tab.id,url:tab.url};
+}
+async function extractBrowserPage(tab){
+  try{
+    const results=await api.scripting.executeScript({target:{tabId:tab.id},func:collectVisibleBrowserPage,args:[tab.url]});
+    const p=results[0]?.result;
+    if(results.length!==1||!p||p.origin!==new URL(tab.url).origin||typeof p.title!=='string'||typeof p.text!=='string'||!Number.isFinite(p.document))throw Error('no page');
+    const active=await activeBrowserTab();if(active.id!==tab.id||active.url!==tab.url)throw Error('page changed');
+    return p;
+  }catch{throw Error(msg('browserBlocked','Page unavailable, private, or requires manual verification.'));}
+}
+function sameBrowserPage(a,b){return a.origin===b.origin&&a.title===b.title&&a.text===b.text&&a.document===b.document;}
+function browserPost(path,c,body){return localRequest(path,c,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});}
+async function browserDigest(p){
+  const h=new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(p.title+'\0'+p.text)));
+  return Array.from(h,b=>b.toString(16).padStart(2,'0')).join('');
+}
+if(byId('browser_preview')){
+  byId('browser_preview').addEventListener('click',()=>runAction(async()=>{
+    clearBrowserPreview();const tab=await activeBrowserTab();const p=await extractBrowserPage(tab);
+    browserPreview={tab,p};byId('browser_identity').textContent=p.origin+' · '+p.title;
+    byId('browser_text').value=p.text;byId('browser_review').hidden=false;
+    status(msg('browserReview','Review exactly what will be shared for five minutes.'));
+  }));
+  byId('browser_cancel').addEventListener('click',()=>{clearBrowserPreview();});
+  byId('browser_share').addEventListener('click',()=>runAction(async()=>{
+    const reviewed=browserPreview;if(!reviewed)throw Error(msg('browserChanged','Page changed. Preview it again.'));
+    // Review binds exact tab, full URL locally, document epoch, title and text.
+    const check=async()=>{const tab=await activeBrowserTab();if(tab.id!==reviewed.tab.id||tab.url!==reviewed.tab.url)throw Error(msg('browserChanged','Page changed. Preview it again.'));const p=await extractBrowserPage(tab);if(!sameBrowserPage(p,reviewed.p))throw Error(msg('browserChanged','Page changed. Preview it again.'));};
+    try{
+      await check();const c=config();const info=await authenticatedStatus(c);
+      if(info.browser_snapshot!==true)throw Error(msg('browserUpdate','Start the desktop browser connector with page sharing support.'));
+      const {p,tab}=reviewed;const {generation}=await browserPost('browser-prepare',c,{tab_id:tab.id,origin:p.origin,digest:await browserDigest(p)});
+      if(!OP.test(generation||''))throw Error(msg('browserChanged','Page changed. Preview it again.'));
+      await check();
+      const reply=await browserPost('browser-share',c,{generation,tab_id:tab.id,origin:p.origin,title:p.title,text:p.text});
+      if(reply.generation!==generation)throw Error(msg('browserChanged','Page changed. Preview it again.'));
+      status(msg('browserShared','Shared with desktop for five minutes. Agent access requires separate approval.'));
+    }finally{clearBrowserPreview();}
+  }));
+  byId('browser_clear').addEventListener('click',()=>runAction(async()=>{
+    clearBrowserPreview();const c=config();const info=await localRequest('status',c);
+    if(info.ready!==true||info.api_version!==1||info.browser_snapshot!==true)throw Error(msg('browserUpdate','Start the desktop browser connector with page sharing support.'));
+    const reply=await browserPost('browser-clear',c,{});if(reply.cleared!==true)throw Error(msg('browserChanged','Page changed. Preview it again.'));
+    status(msg('browserCleared','Shared page revoked.'));
+  }));
+}
 // Some native PDF viewers prohibit content scripts. With activeTab only,
 // attempt the clicked HTTP(S) tab URL from the extension popup. Never a
 // candidate on another origin, never redirects or injected auth headers.

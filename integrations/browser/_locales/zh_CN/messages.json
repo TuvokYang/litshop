@@ -193,5 +193,38 @@
   },
   "providerMetadataOnly": {
     "message": "已保存文献信息及可访问的 PDF，不保存含登录状态的网页。"
+  },
+  "browserPreviewButton": {
+    "message": "预览"
+  },
+  "browserClearButton": {
+    "message": "撤销"
+  },
+  "browserShareButton": {
+    "message": "共享"
+  },
+  "browserCancelButton": {
+    "message": "取消"
+  },
+  "browserReview": {
+    "message": "请检查将共享五分钟的内容。"
+  },
+  "browserShared": {
+    "message": "已共享至桌面，有效五分钟。Agent 读取须单独授权。"
+  },
+  "browserCleared": {
+    "message": "已撤销网页共享。"
+  },
+  "browserBlocked": {
+    "message": "网页不可用、涉及隐私或需要手动验证。"
+  },
+  "browserUnsupported": {
+    "message": "请选择普通网页。"
+  },
+  "browserChanged": {
+    "message": "网页已更改，请重新预览。"
+  },
+  "browserUpdate": {
+    "message": "请启动支持网页共享的桌面连接器。"
   }
 }

@@ -2,6 +2,7 @@
 //! user's explicit extension action; the native connector never fetches
 //! arbitrary URLs or interprets HTML/script. Files stay in the unit directory.
 pub mod literature_search;
+pub mod browser_session;
 mod owner_connector;
 pub mod provider_handoff;
 pub mod acquisition;
