@@ -1353,13 +1353,75 @@ async function invokeMenu(params){
   if(typeof value==='string'&&Buffer.byteLength(value)<=4096)return value;
   throw Error('Menu result must be a bounded scalar');
 }
+// Local opaque identity, not a web link or Zotero account identifier.
+const localUuid=/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+function parseItemURI(raw){
+  if(typeof raw!=='string'||raw.length>128||!raw.startsWith('lit://items/'))return null;
+  const parts=raw.slice('lit://items/'.length).split('/'),unit=parts[0];
+  if(!localUuid.test(unit))return null;
+  if(parts.length===1)return {unit,id:unit,kind:'item',seed:'item:'+unit};
+  const [,kind,id]=parts;
+  if(parts.length!==3||!['note','attachment','annotation'].includes(kind)||!localUuid.test(id)||id===unit)return null;
+  return {unit,id,kind,seed:kind+':'+unit+':'+id};
+}
+function uriFromDto(dto){
+  if(!dto||typeof dto.nativeID!=='string'||!localUuid.test(dto.nativeID)||dto.id!==dto.nativeID||dto.libraryID!==1)return false;
+  const kind=dto.kind,id=dto.nativeID;
+  if(kind==='item')return 'lit://items/'+id;
+  const unit=kind==='annotation'?dto.unitNativeID:dto.parentNativeID;
+  if(!['note','attachment','annotation'].includes(kind)||typeof unit!=='string'||!localUuid.test(unit)||unit===id)return false;
+  return 'lit://items/'+unit+'/'+kind+'/'+id;
+}
+const invalidatedURI=new Set();
+function canonicalUriShape(item){
+  if(!(item instanceof Item)||item._new||objects.get(item.nativeID)!==item||aliases.get(item.nativeID)!==item||
+    aliases.get(item.key)!==item||aliases.get(String(item.numericId))!==item)return false;
+  const uri=uriFromDto(item._data),parsed=parseItemURI(uri);
+  return parsed&&item.key===deterministicKey(parsed.seed)&&item.numericId===numericAlias(parsed.seed)?uri:false;
+}
+function canonicalUriItem(item){
+  const raw=canonicalUriShape(item);
+  if(!raw||invalidatedURI.has(raw)||item._dirty.size||item._saving||!Number.isSafeInteger(item.version)||item.version<1)return false;
+  const parsed=parseItemURI(raw),parent=parsed.kind==='item'?null:objects.get(parsed.unit);
+  if(parent&&parent.version>item.version)return false;
+  return raw;
+}
+function uriCached(raw){
+  const parsed=parseItemURI(raw);
+  if(!parsed)return false;
+  const item=objects.get(parsed.id);
+  return item&&canonicalUriItem(item)===raw?item:false;
+}
+const URI=Object.freeze({
+  getItemURI(item){const uri=canonicalUriItem(item);if(!uri)throw Error('URI requires a clean saved canonical item');return uri;},
+  getURIItemID(raw){const item=uriCached(raw);return item?item.id:false;},
+  getURIItemLibraryKey(raw){const item=uriCached(raw);return item?{libraryID:1,key:item.key,objectType:'item'}:false;},
+  async getURIItem(raw){
+    const parsed=parseItemURI(raw);
+    if(!parsed)return false;
+    const before=objects.get(parsed.id);
+    if(before){
+      const shape=canonicalUriShape(before);
+      if(!shape||shape!==raw)return false;
+      if(before._dirty.size||before._saving)throw Error('URI item has pending changes');
+    }
+    const row=await bridge('items.uri',{uri:raw});
+    if(row===null){if(before)invalidatedURI.add(raw);return false;}
+    if(uriFromDto(row)!==raw||row.key!==deterministicKey(parsed.seed)||row.numericId!==numericAlias(parsed.seed)||
+       !Number.isSafeInteger(row.revision)||row.revision<1||Buffer.byteLength(JSON.stringify(row))>512*1024)throw Error('Invalid native URI item');
+    const existing=objects.get(parsed.id),alias=aliases.get(row.key),numeric=aliases.get(String(row.numericId));
+    if((before&&before!==existing)||(existing&&(canonicalUriShape(existing)!==raw||existing._dirty.size||existing._saving||existing.version>row.revision))||
+       (alias!==undefined&&alias!==existing)||(numeric!==undefined&&numeric!==existing))throw Error('URI item changed or has pending local changes');
+    const item=materialize(row);invalidatedURI.delete(raw);return item;
+  }
+});
 const Zotero=Object.freeze({
   version:'lit-compat-api-1',MenuManager,ItemTreeManager,ItemPaneManager,Item,Items,Collections,Tags,Search,CreatorTypes,ItemTypes,ItemFields,File:FileAPI,HTTP,Prefs,Reader,Notes,Styles,QuickCopy,Schema:Object.freeze({schemaUpdatePromise:Promise.resolve()}),initializationPromise:Promise.resolve(),Translate:Object.freeze({Export:ExportTranslation}),
   Utilities:Object.freeze({...dataUtilities,trim:s=>boundedUtilityString(s,256*1024).trim(),trimInternal:s=>String(s).replace(/\s+/g,' ').trim(),removeDiacritics:s=>String(s).normalize('NFD').replace(/[\u0300-\u036f]/g,''),cleanAuthor(name,role='author',comma=false){let firstName='',lastName=String(name).trim();if(comma&&lastName.includes(',')){[lastName,firstName]=lastName.split(',',2).map(s=>s.trim());}else if(lastName.includes(' ')){const words=lastName.split(/\s+/);lastName=words.pop();firstName=words.join(' ');}return{firstName,lastName,creatorType:role};}}),
   Promise:Object.freeze({delay(ms){if(!Number.isFinite(ms)||ms<0||ms>5000)throw Error('Delay exceeds bounded runtime');return new Promise(resolve=>setTimeout(resolve,ms));}}),
   DB:Object.freeze({queryAsync(){throw Error('Arbitrary SQL denied; use typed Item APIs');},executeTransaction(){throw Error('Multi-item arbitrary transaction not supported; use Item.saveTx');}}),
   Libraries:Object.freeze({userLibraryID:1,get(id){checkLibrary(id);return Object.freeze({id:1,name:'Local library',libraryType:'user'});},getAll(){return [Object.freeze({id:1,name:'Local library',libraryType:'user'})];}}),
-  URI:Object.freeze({getItemURI(i){if(!i?.nativeID)throw Error('Item not saved');return 'lit://items/'+i.nativeID;}}),
+  URI,
   Notifier:Object.freeze({Queue:NotifierQueue,commit:commitNotifier,reset:resetNotifier,trigger(){throw Error('Synthetic notifier events unavailable; use acknowledged native writes');},registerObserver(observer,types){const valid=['item','note','attachment','annotation','collection','tag','tab'];if(typeof observer?.notify!=='function'||!Array.isArray(types)||!types.length||types.length>valid.length||types.some(t=>!valid.includes(t))||observers.size>=256)throw Error('Invalid observer or observer budget');const id=++nextObserver;observers.set(id,{observer,types:[...new Set(types)]});return id;},unregisterObserver(id){observers.delete(id);}}),
   getActiveZoteroPane(){return Pane;},getMainWindow(){throw Error('Native GPUI main window has no Gecko DOM')},debug(){},logError(){},
 });

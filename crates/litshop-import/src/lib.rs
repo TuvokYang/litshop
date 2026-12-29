@@ -8,6 +8,7 @@ mod document_refs;
 mod legacy_annotation_records;
 mod saved_search_receipts;
 mod feed_receipts;
+mod annotation_position;
 pub use document_refs::{resolve_document_references, DocumentReferenceRequest};
 use anyhow::{anyhow, bail, Context, Result};
 use litshop_core::{
@@ -276,6 +277,7 @@ struct Attachment {
 struct Annotation {
     parent: i64,
     data: Value,
+    position_receipt_bytes: usize,
 }
 struct LegacyData {
     items: Vec<LegacyItem>,
@@ -389,22 +391,30 @@ impl LegacyData {
                 "SELECT itemID,parentItemID,{} FROM itemAnnotations",
                 cols.join(",")
             ))?;
-            let rows = s.query_map([], |r| {
-                let mut data = Map::new();
-                for (i, k) in candidates.iter().enumerate() {
-                    data.insert((*k).to_owned(), read_value(r, i + 2)?);
+            let mut rows = s.query([])?;
+            let mut source_position_bytes=0usize;
+            while let Some(row)=rows.next()? {
+                check()?;
+                let mut data=Map::new();
+                let mut receipt_bytes=0usize;
+                for (i,k) in candidates.iter().enumerate() {
+                    if *k=="position" {
+                        let evidence=annotation_position::capture(row.get_ref(i+2)?,cols[i]!="NULL")?;
+                        receipt_bytes=evidence.receipt_bytes;
+                        source_position_bytes=annotation_position::checked_total(
+                            source_position_bytes,receipt_bytes,annotation_position::MAX_SOURCE_RECEIPTS)?;
+                        data.insert("position".into(),evidence.projection);
+                        data.insert("source_position_v1".into(),evidence.source);
+                        data.insert("source_position_status".into(),json!(evidence.status));
+                    } else {
+                        data.insert((*k).to_owned(),read_value(row,i+2)?);
+                    }
                 }
-                Ok((
-                    r.get::<_, i64>(0)?,
-                    Annotation {
-                        parent: r.get(1)?,
-                        data: Value::Object(data),
-                    },
-                ))
-            })?;
-            for row in rows {
-                let (id, ann) = row?;
-                annotations.insert(id, ann);
+                let id=row.get::<_,i64>(0)?;
+                let ann=Annotation {parent:row.get(1)?,data:Value::Object(data),position_receipt_bytes:receipt_bytes};
+                if annotations.insert(id,ann).is_some() {
+                    bail!("Duplicate Zotero annotation item identity; source unchanged")
+                }
             }
         }
         let legacy_annotation_records = legacy_annotation_records::LegacyAnnotationRecords::read(conn, &items, &attachments)?;
@@ -1009,6 +1019,10 @@ fn normalize_annotation_geometry(
     ann: &mut Value,
     engine: &mut Option<Result<litshop_pdf::PdfEngine>>,
 ) -> Result<()> {
+    if ann["source_position_status"] != "parsed" {
+        bail!("source annotation position is unavailable or ambiguous ({})",
+            ann["source_position_status"].as_str().unwrap_or("invalid"));
+    }
     let pos = ann
         .get("position")
         .ok_or_else(|| anyhow!("no source position"))?;
@@ -2206,6 +2220,142 @@ Citation Key: Doe2024'),(6,'Opaque schema field');
         INSERT INTO relationPredicates VALUES(1,'dc:relation');INSERT INTO itemRelations VALUES(1,1,'http://zotero.org/users/999/items/DELETED1'),(1,1,'http://zotero.org/users/999/items/STANDAL1');")?;
         Ok(())
     }
+    #[test]
+    fn duplicate_modern_annotation_item_identity_fails_before_publication() -> Result<()> {
+        let source=tempfile::tempdir()?;
+        let db=source.path().join("zotero.sqlite");
+        let conn=Connection::open(&db)?;
+        fixture(&conn)?;
+        // Official schema uses itemID as primary key. Corrupted/manual
+        // schemas must not silently choose one of two source records.
+        conn.execute("INSERT INTO itemAnnotations SELECT * FROM itemAnnotations WHERE itemID=4",[])?;
+        drop(conn);
+        let before=hash(&db)?;
+        let target=tempfile::tempdir()?;
+        let mut lib=Library::open(target.path())?;
+        let result=import_zotero(&mut lib,source.path());
+        assert!(format!("{:#}",result.expect_err("ambiguous record identity")).contains("Duplicate Zotero annotation item identity"));
+        assert!(lib.list()?.is_empty());
+        assert_eq!(hash(&db)?,before);
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "requires trusted native PDFium"]
+    fn modern_annotation_position_receipts_preserve_ambiguity_and_native_pdf_geometry() -> Result<()> {
+        // Self-authored valid one-page PDF (not a Zotero source fixture).
+        fn pdf_bytes()->Vec<u8>{
+            let stream="BT /F1 18 Tf 20 60 Td (Synthetic original) Tj ET\n";
+            let objects=[
+                "<< /Type /Catalog /Pages 2 0 R >>".to_owned(),
+                "<< /Type /Pages /Count 1 /Kids [3 0 R] >>".to_owned(),
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 100] /Resources << /Font << /F1 4 0 R >> >> /Contents 5 0 R >>".to_owned(),
+                "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_owned(),
+                format!("<< /Length {} >>\nstream\n{}endstream",stream.len(),stream),
+            ];
+            let mut out=b"%PDF-1.4\n".to_vec();
+            let mut offsets=Vec::new();
+            for (i,object) in objects.iter().enumerate(){
+                offsets.push(out.len());
+                out.extend_from_slice(format!("{} 0 obj\n{}\nendobj\n",i+1,object).as_bytes());
+            }
+            let xref=out.len();
+            out.extend_from_slice(b"xref\n0 6\n0000000000 65535 f \n");
+            for offset in offsets {out.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());}
+            out.extend_from_slice(format!("trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+            out
+        }
+        let source=tempfile::tempdir()?;
+        let db=source.path().join("zotero.sqlite");
+        let conn=Connection::open(&db)?;
+        fixture(&conn)?;
+        let valid=r#"{ "pageIndex":0, "rects":[[20.00,55,70,73]] }"#;
+        let duplicate=r#"{"pageIndex":1,"\u0070ageIndex":0,"rects":[[20,55,70,73]]}"#;
+        let malformed=r#"{"pageIndex":0,"rects":[[20,55,70,73]]"#;
+        let nested=r#"{"pageIndex":0,"rects":[[20,55,70,73]],"meta":{"id":1,"id":2}}"#;
+        conn.execute("UPDATE itemAnnotations SET position=?1 WHERE itemID=4",[valid])?;
+        conn.execute_batch("INSERT INTO items VALUES
+            (9,1,4,'ANN00002','2024','2025'),(10,1,4,'ANN00003','2024','2025'),
+            (11,1,4,'ANN00004','2024','2025'),(12,1,4,'ANN00005','2024','2025'),
+            (13,1,4,'ANN00006','2024','2025');")?;
+        for (id,parent,text,position) in [
+            (9,2,"Ambiguous annotation",duplicate),
+            (11,2,"Malformed annotation",malformed),
+            (12,2,"Nested ambiguous annotation",nested),
+            (13,6,"Missing original annotation",valid),
+        ] {
+            conn.execute("INSERT INTO itemAnnotations VALUES(?1,?2,1,?3,'comment','#abcdef',?4)",rusqlite::params![id,parent,text,position])?;
+        }
+        conn.execute("INSERT INTO itemAnnotations VALUES(10,2,1,'Encoding annotation','comment','#abcdef',CAST(X'ff00' AS TEXT))",[])?;
+        drop(conn);
+        let path=source.path().join("storage/PDF00001/source.pdf");
+        fs::create_dir_all(path.parent().unwrap())?;
+        let pdf=pdf_bytes();
+        fs::write(&path,&pdf)?;
+        let db_hash=hash(&db)?;
+        let source_pdf_hash=hash(&path)?;
+        let engine=litshop_pdf::PdfEngine::bind(None)?;
+        let reference=engine.anchor_from_pdf_points(&path,1,&[[20.,55.,70.,73.]],Some("text".into()))?;
+        let dest=tempfile::tempdir()?;
+        let mut library=Library::open(dest.path())?;
+        let report=import_zotero(&mut library,source.path())?;
+        assert_eq!(report.annotations,5);
+        assert_eq!(report.unresolved_annotation_geometry,5,"four unsafe positions and one unavailable original");
+        let id=library.list()?.into_iter().find(|r|r.title=="Study A").unwrap().id;
+        let m=library.load(&id)?;
+        let find=|key:&str|m.annotations.iter().find(|a|a.anchor["source_key"]==key).unwrap();
+        let good=find("ANN00001");
+        assert_eq!(good.page,Some(0));
+        assert_eq!(good.anchor["geometry_status"],"normalized");
+        assert_eq!(good.anchor["source_position_status"],"parsed");
+        assert_eq!(good.anchor["source_position_v1"]["value"],valid);
+        assert_eq!(good.anchor["position"],serde_json::from_str::<Value>(valid)?);
+        assert_eq!(good.anchor["rect"],json!(reference.rect));
+        assert_eq!(good.anchor["rects"],json!(reference.effective_rects()));
+        for (key,status,raw) in [
+            ("ANN00002","ambiguous_duplicate_key",Some(duplicate)),
+            ("ANN00003","invalid_utf8",None),
+            ("ANN00004","invalid_json",Some(malformed)),
+            ("ANN00005","ambiguous_duplicate_key",Some(nested)),
+        ] {
+            let a=find(key);
+            assert_eq!(a.anchor["geometry_status"],"unresolved");
+            assert_eq!(a.anchor["source_position_status"],status);
+            assert!(a.page.is_none());
+            assert!(a.anchor["position"].is_null());
+            assert!(a.anchor.get("coordinate_space").is_none());
+            assert!(a.anchor.get("rects").is_none());
+            if let Some(raw)=raw {assert_eq!(a.anchor["source_position_v1"]["value"],raw);}
+            else {assert_eq!(a.anchor["source_position_v1"],json!({"type":"text","encoding":"hex","value":"ff00"}));}
+        }
+        let extra:Value=serde_json::from_str(&m.metadata.extra["zotero_metadata"])?;
+        let missing=extra["unresolved_annotations"].as_array().unwrap().iter().find(|a|a["source_key"]=="ANN00006").unwrap();
+        assert_eq!(missing["source_position_v1"]["value"],valid);
+        assert_eq!(missing["geometry_status"],"unresolved_missing_attachment");
+        let attachment=m.attachments.iter().find(|a|a.file_name=="source.pdf").unwrap();
+        assert_eq!(attachment.sha256,source_pdf_hash);
+        library.verify_unit(&id)?;
+        let before=library.search("Ambiguous annotation")?.into_iter().map(|r|r.id).collect::<Vec<_>>();
+        assert!(before.contains(&id));
+        let export=tempfile::tempdir()?;
+        let archive=export.path().join("paper.lit");
+        library.export_lit(&id,&archive)?;
+        let restore=tempfile::tempdir()?;
+        let mut independent=Library::open(restore.path())?;
+        assert_eq!(independent.import_lit(&archive)?,id);
+        independent.rebuild_index()?;
+        independent.verify_index()?;
+        independent.verify_unit(&id)?;
+        let restored=independent.load(&id)?;
+        assert_eq!(serde_json::to_value(&restored.annotations)?,serde_json::to_value(&m.annotations)?);
+        assert_eq!(restored.metadata.extra["zotero_metadata"],m.metadata.extra["zotero_metadata"]);
+        assert_eq!(independent.search("Ambiguous annotation")?.into_iter().map(|r|r.id).collect::<Vec<_>>(),before);
+        assert_eq!(hash(&db)?,db_hash);
+        assert_eq!(hash(&path)?,source_pdf_hash);
+        assert_eq!(fs::read(&path)?,pdf);
+        Ok(())
+    }
+
     #[test]
     fn feed_receipts_preserve_entry_and_subscription_state_without_url_credentials() -> Result<()> {
         use litshop_core::FeedArchiveCell;

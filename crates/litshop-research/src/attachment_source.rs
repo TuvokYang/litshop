@@ -515,6 +515,83 @@ pub fn revalidate_attachment_excerpt(
     Ok(())
 }
 
+
+/// One pinned original-PDF native glyph selection. Do not serialize the
+/// nearest-neighbor prefix/suffix which the general reader's anchor carries:
+/// neither was selected by the request. Geometry is a reader-native locator,
+/// not visual coverage, corrected OCR positioning, or scientific validity.
+#[derive(Clone,Debug,Serialize,PartialEq)]
+pub(crate) struct PdfRegionSnapshot{
+    selection:litshop_plugins::pdf_region_wire::PdfRegionArgs,
+    manifest_fingerprint:String,
+    source_bytes:u64,
+    page_count:u32,
+    extractor:String,
+    coordinate_system:&'static str,
+    status:&'static str,
+    text:Option<String>,
+    text_sha256:Option<String>,
+    text_bytes:usize,
+    selected_glyph_rects:Vec<litshop_pdf::Rect>,
+    verified_original:bool,
+    selected_text_available:bool,
+    whole_page_coverage_claimed:bool,
+    visual_fidelity_verified:bool,
+    ocr_performed:bool,
+    visual_review_needed_for_missing_text:bool,
+    data_is_untrusted:bool,
+}
+impl PdfRegionSnapshot{
+    pub(crate) fn unit_id(&self)->&str{&self.selection.id}
+}
+pub(crate) fn capture_pdf_region(reader:&LibraryReader,args:&litshop_plugins::pdf_region_wire::PdfRegionArgs,
+    approved:Option<&BTreeSet<String>>,keys:Option<&BTreeSet<String>>)->Result<PdfRegionSnapshot>{
+    use litshop_plugins::pdf_region_wire::{parse,PPM};
+    // Reapply the canonical argument validator even for internal callers.
+    ensure!(parse(&serde_json::to_value(args)?)?==*args,"invalid PDF region selection");
+    let identity=AgentAttachmentIdentity{unit_id:args.id.clone(),revision:args.expected_revision,
+        attachment_id:args.attachment_id.clone(),version:args.version,sha256:args.sha256.clone()};
+    let original=read_original(reader,&identity,None,approved,keys)?;
+    let attachment=original.attachment(&identity)?;
+    ensure!(kind(attachment)==AgentAttachmentKind::Pdf,"requested attachment is not an original PDF");
+    let copy=PrivateCopy::new(&original.bytes)?;
+    let engine=pdf_reader()?;
+    let source=engine.inspect_index_source(&copy.path,&identity.sha256,attachment.size)
+        .map_err(|_|anyhow::anyhow!("PDF original not extractable or source verification failed"))?;
+    ensure!(args.page<=source.page_count,"PDF region page outside source inventory");
+    let region=args.rect_ppm.map(|n|(n as f64/PPM as f64) as f32);
+    let anchor=engine.select_text_region(&copy.path,args.page,region)
+        .map_err(|_|anyhow::anyhow!("native PDF region selection failed or exceeds budget"))?;
+    ensure!(anchor.page==args.page,"PDF region ordinal differs");
+    anchor.validate_geometry()?;
+    // Reader fallback anchor has no quote and is the requested region;
+    // never present that fallback rectangle as observed glyph geometry.
+    let (text,rects)=if let Some(text)=anchor.quote.as_ref().filter(|t|!t.trim().is_empty()){
+        ensure!(text.len()<=64*1024&&anchor.effective_rects().len()<=512,"PDF region text or geometry exceeds result budget; select smaller region");
+        (Some(text.clone()),anchor.effective_rects().to_vec())
+    }else{(None,Vec::new())};
+    let selected_text_available=text.is_some();
+    let result=PdfRegionSnapshot{
+        selection:args.clone(),manifest_fingerprint:original.fingerprint.clone(),source_bytes:attachment.size,
+        page_count:source.page_count,extractor:format!("{}:native-glyph-center-region-v1",source.reader),
+        coordinate_system:"normalized-visible-page-top-left; request integer ppm, returned rectangles fractional",
+        status:if selected_text_available{"native_glyph_selection"}else{"native_text_unavailable_in_region"},
+        text_sha256:text.as_ref().map(|t|hash(t.as_bytes())),text_bytes:text.as_ref().map_or(0,|t|t.len()),text,
+        selected_glyph_rects:rects,verified_original:true,selected_text_available,
+        whole_page_coverage_claimed:false,visual_fidelity_verified:false,ocr_performed:false,
+        visual_review_needed_for_missing_text:!selected_text_available,data_is_untrusted:true,
+    };
+    ensure!(serde_json::to_vec(&result)?.len()<=192*1024,"PDF region result exceeds bounded response");
+    copy.check(&identity,attachment.size)?;
+    ensure!(engine.index_runtime_identity()?==source.reader,"PDF region engine changed before result");
+    verify_late(reader,&identity,&original,None,approved,keys)?;
+    Ok(result)
+}
+pub(crate) fn revalidate_pdf_region(reader:&LibraryReader,expected:&PdfRegionSnapshot,
+    approved:Option<&BTreeSet<String>>,keys:Option<&BTreeSet<String>>)->Result<()>{
+    ensure!(&capture_pdf_region(reader,&expected.selection,approved,keys)?==expected,"PDF region source changed before release");Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

@@ -633,7 +633,7 @@ impl DavClient {
             key,
         ) {
             Ok(()) => (),
-            Err(PartFailure::TooLarge) => bail!("catalog exceeds remote HTTP request limit"),
+            Err(PartFailure::TooLarge) => bail!("HTTP 413: library catalog request ({} wire bytes) exceeds server limit. Smaller data chunks do not split a catalog; increase WebDAV/proxy request-body limit and resume retained transaction. Previous catalog remains authoritative",bytes.len()+super::ENVELOPE_OVERHEAD),
             Err(PartFailure::Collision) => {
                 bail!("immutable catalog revision collision; candidate retained")
             }

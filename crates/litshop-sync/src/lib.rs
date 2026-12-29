@@ -537,11 +537,26 @@ fn etag(headers: &HeaderMap) -> Result<String> {
     Ok(value.to_owned())
 }
 
+/// Conservative connection-local hint learned only from real HTTP 413 on
+/// ordinary directory data chunks. It is not the server's advertised limit,
+/// nor a promised accepted maximum. Existing immutable plans are unaffected.
+#[derive(Debug,Clone,Default,Serialize,Deserialize,PartialEq,Eq)]
+pub struct DirectoryChunkAdaptation {
+    pub learned_chunk_ceiling:Option<usize>,
+    pub observed_http_413:u64,
+    pub reductions:u64,
+    pub retained_journal_ceiling:bool,
+    pub minimum_rejected:bool,
+}
+impl DirectoryChunkAdaptation {
+    fn learn(&mut self,ceiling:usize){self.learned_chunk_ceiling=Some(self.learned_chunk_ceiling.map_or(ceiling,|old|old.min(ceiling)));}
+}
 pub struct DavClient {
     base: Url,
     client: Client,
     auth: Option<(String, String)>,
     safe_write_verified: std::sync::Mutex<bool>,
+    directory_chunk_adaptation:std::sync::Mutex<DirectoryChunkAdaptation>,
     plaintext: Option<PlaintextKey>,
 }
 impl DavClient {
@@ -583,8 +598,27 @@ impl DavClient {
                 .zip(password)
                 .map(|(u, p)| (u.to_owned(), p.to_owned())),
             safe_write_verified: std::sync::Mutex::new(false),
+            directory_chunk_adaptation:std::sync::Mutex::new(DirectoryChunkAdaptation::default()),
             plaintext: None,
         })
+    }
+    /// Advisory per-client observations. A new client (including a new URL,
+    /// mode, account, or reviewed configuration) starts with no hint; only a
+    /// validated matching unit's retained journal can restore an earlier hint.
+    pub fn directory_chunk_adaptation(&self)->DirectoryChunkAdaptation{
+        self.directory_chunk_adaptation.lock().unwrap_or_else(|p|p.into_inner()).clone()
+    }
+    pub(crate) fn use_retained_directory_ceiling(&self,ceiling:usize){
+        let mut report=self.directory_chunk_adaptation.lock().unwrap_or_else(|p|p.into_inner());
+        report.learn(ceiling);report.retained_journal_ceiling=true;
+    }
+    pub(crate) fn reduce_directory_chunk_after_413(&self,previous:usize)->Option<usize>{
+        let mut report=self.directory_chunk_adaptation.lock().unwrap_or_else(|p|p.into_inner());
+        report.observed_http_413=report.observed_http_413.saturating_add(1);
+        if previous<=MIN_CHUNK_SIZE{report.minimum_rejected=true;return None;}
+        let next=(previous/2).max(MIN_CHUNK_SIZE);
+        report.learn(next);report.reductions=report.reductions.saturating_add(1);
+        report.learned_chunk_ceiling
     }
     fn plaintext_child(
         base_url: &str,

@@ -457,9 +457,11 @@ fn convert_unit(
             children.push(child);
         }
     }
+    let mut unit_position_bytes=0usize;
     for item in &members {
         check()?;
         if let Some(a) = data.annotations.get(&item.id) {
+            unit_position_bytes=annotation_position::checked_total(unit_position_bytes,a.position_receipt_bytes,annotation_position::MAX_UNIT_RECEIPTS)?;
             let mut ann = a.data.clone();
             ann["source_key"] = json!(item.key);
             ann["tags"] = json!(tags(reader, item.id)?);
@@ -478,11 +480,6 @@ fn convert_unit(
                     .find(|x| x.id == a.parent)
                     .map(|x| x.key.as_str())
             );
-            if let Some(position) = ann.get("position").and_then(Value::as_str) {
-                if let Ok(p) = serde_json::from_str::<Value>(position) {
-                    ann["position"] = p;
-                }
-            }
             if let Some(id) = attachment_ids.get(&a.parent) {
                 let staging = staging
                     .as_mut()

@@ -108,6 +108,26 @@ impl ObjectRef {
         }
     }
 }
+/// Only the locally generated opaque Litshop URI vocabulary. No URL
+/// decoding, imported aliases, foreign libraries, query or fragment syntax.
+fn local_item_uri(raw:&str)->Option<ObjectRef>{
+    fn uuid(s:&str)->bool{
+        s.len()==36&&s.bytes().enumerate().all(|(i,b)|if matches!(i,8|13|18|23){b==b'-'}else{b.is_ascii_digit()||matches!(b,b'a'..=b'f')})
+    }
+    if raw.len()>128{return None;}
+    let mut parts=raw.strip_prefix("lit://items/")?.split('/');
+    let unit=parts.next()?.to_owned();
+    if !uuid(&unit){return None;}
+    let Some(kind)=parts.next()else{return Some(ObjectRef::Unit(unit));};
+    let child=parts.next()?.to_owned();
+    if !uuid(&child)||child==unit||parts.next().is_some(){return None;}
+    match kind{
+        "note"=>Some(ObjectRef::Note(unit,child)),
+        "attachment"=>Some(ObjectRef::Attachment(unit,child)),
+        "annotation"=>Some(ObjectRef::Annotation(unit,child)),
+        _=>None
+    }
+}
 pub(crate) fn numeric_alias(seed: &str) -> u64 {
     let digest = Sha256::digest(seed.as_bytes());
     let mut bytes = [0u8; 8];
@@ -812,6 +832,49 @@ impl<'a> LibraryBridge<'a> {
     /// Resolve the exact known child and its parent at one native revision.
     /// Never search unrelated manifests or accept a caller-supplied parent
     /// as an authority. Return only the same scoped public parent DTO.
+    /// Native local URI resolution; no generic key/numeric alias lookup.
+    /// A typed child URI binds parent unit and exact child kind. Missing or
+    /// ungranted identities are indistinguishable, including tombstones.
+    fn exact_uri(&mut self,p:&Value)->Result<Value>{
+        let args=p.as_object().context("URI arguments must be an object")?;
+        ensure!(args.len()==1&&args.contains_key("uri"),"invalid URI arguments");
+        let Some(r)=p["uri"].as_str().and_then(local_item_uri)else{return Ok(Value::Null);};
+        let unit=r.unit().to_owned();
+        if self.check_read(&unit).is_err(){return Ok(Value::Null);}
+        let Ok(m)=self.reader.load(&unit)else{return Ok(Value::Null);};
+        if m.deleted{return Ok(Value::Null);}
+        ensure!(m.id==unit&&m.revision>0&&m.revision<=9_007_199_254_740_991,"URI snapshot unavailable");
+        // The worker caches by native ID: never allow a same-ID object in a
+        // different parent or kind to replace one already known.
+        if let Some(existing)=self.identities.by_native.get(r.native()){
+            if existing.seed()!=r.seed(){return Ok(Value::Null);}
+        }
+        let count=usize::from(m.id==r.native())
+            +m.notes.iter().filter(|n|n.id==r.native()).count()
+            +m.attachments.iter().filter(|a|a.id==r.native()).count()
+            +m.annotations.iter().filter(|a|a.id==r.native()).count();
+        if count==0{return Ok(Value::Null);}
+        ensure!(count==1,"ambiguous compatibility URI identity");
+        let dto=match &r{
+            ObjectRef::Unit(_)=>self.manifest_value(&m),
+            ObjectRef::Note(_,id)=>{let Some(n)=m.notes.iter().find(|n|n.id==*id)else{return Ok(Value::Null);};self.note_value(&m,n)},
+            ObjectRef::Attachment(_,id)=>{let Some(a)=m.attachments.iter().find(|a|a.id==*id)else{return Ok(Value::Null);};self.attachment_value(&m,a)},
+            ObjectRef::Annotation(_,id)=>{
+                let Some(a)=m.annotations.iter().find(|a|a.id==*id)else{return Ok(Value::Null);};
+                if !m.attachments.iter().any(|att|att.id==a.attachment_id&&att.version==a.attachment_version){return Ok(Value::Null);}
+                self.annotation_value(&m,a)
+            }
+        };
+        ensure!(dto["nativeID"]==r.native()&&dto["key"]==key_alias(&r.seed())&&dto["revision"]==m.revision,"invalid URI projection");
+        ensure!(serde_json::to_vec(&dto)?.len()<=512*1024,"URI result exceeds compatibility budget");
+        self.check_read(&unit)?;
+        let current=self.reader.load(&unit)?;
+        ensure!(Sha256::digest(serde_json::to_vec(&m)?)==Sha256::digest(serde_json::to_vec(&current)?),"URI item changed during read");
+        self.insert_children(&m);
+        ensure!(self.identities.by_native.get(r.native()).is_some_and(|found|found.seed()==r.seed()),"ambiguous compatibility URI identity");
+        ensure!(self.identities.unique(self.identities.by_key.get(&key_alias(&r.seed())))?.is_some_and(|found|found.seed()==r.seed()),"ambiguous compatibility URI key");
+        Ok(dto)
+    }
     /// Canonical key lookup only: authorised known identities, no imported
     /// alias fallback or scan. Load a fresh snapshot and bind optional version.
     fn exact_key(&mut self,p:&Value)->Result<Value>{
@@ -2064,6 +2127,7 @@ impl Bridge for LibraryBridge<'_> {
             "items.children"=>self.direct_children(&p),
             "items.parent"=>self.exact_parent(&p),
             "items.key"=>self.exact_key(&p),
+            "items.uri"=>self.exact_uri(&p),
             "attachments.best"=>self.best_attachments(&p),
             "items.versions"=>self.object_versions(&p),
             "tags.list"=>self.tag_catalog(&p),

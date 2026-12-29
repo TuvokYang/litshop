@@ -604,6 +604,7 @@ fn load_current_digest(
     previous: Option<ProjectionState>,
 ) -> Result<(UnitManifest, String)> {
     validate_id(id)?;
+    import_recovery::guard_unit(root,id)?;
     let unit = root.join("units").join(id);
     if let Some(previous) = &previous {
         if signature(root, id, previous.revision).is_ok_and(|sig| sig == previous.signature) {
@@ -2024,6 +2025,7 @@ fn prepare_initial_projection(
 }
 
 fn prepare_task(root: &Path, task: &ProjectionTask, full: bool) -> Result<PreparedProjection> {
+    import_recovery::guard_unit(root,&task.id)?;
     if task.old.is_none() && initial_projection_enabled() {
         if let Some(p)=prepare_initial_projection(root,&task.id,None,full)? {return Ok(p);}
     }
@@ -2144,7 +2146,7 @@ fn refresh_internal(
         let id = ent.file_name().to_string_lossy().to_string();
         report.scanned += 1;
         let old = states.remove(&id);
-        if !force {
+        if !force && !import_recovery::active_for_id(root,&id).unwrap_or(true) {
             if let Some(old) = &old {
                 if (!full || old.complete)
                     && signature(root, &id, old.revision).is_ok_and(|s| s == old.signature)
@@ -2290,6 +2292,7 @@ pub(crate) fn project_new_metadata_batch(
     let mut seen = BTreeSet::new();
     profile.projection_sql_micros += micros(sql_start.elapsed());
     for (id, expected_sha) in expected {
+        import_recovery::guard_unit(root,id)?;
         let prepare_start = std::time::Instant::now();
         ensure!(seen.insert(id), "duplicate new metadata projection ID");
         ensure!(
@@ -2385,6 +2388,7 @@ pub(crate) fn project_import(db: &Connection, m: &UnitManifest, root: &Path, pro
     project_inner(db,m,root,Some(proof))
 }
 fn project_inner(db: &Connection, m: &UnitManifest, root: &Path, import_proof:Option<&sparse::ImportSourceProof<'_>>) -> Result<Vec<String>> {
+    import_recovery::guard_unit(root,&m.id)?;
     let tx = db.unchecked_transaction()?;
     let public_seal = public_metadata::begin(&tx, false)?;
     let previous = generation(&tx)?;
@@ -3672,7 +3676,14 @@ impl Library {
         pdf_index::verify_library(self)
     }
     pub fn index_status(&self) -> Result<IndexStatus> {
-        status(&self.db)
+        let mut result=status(&self.db)?;
+        // An unresolved recovery unit may be deliberately outside units/,
+        // so ordinary SQLite counts alone cannot claim complete coverage.
+        if import_recovery::guard_sync(&self.root).is_err(){
+            result.complete=false;
+            result.source_coverage_complete=false;
+        }
+        Ok(result)
     }
     pub fn index_source_coverage_summary(&self) -> Result<SourceCoverageSummary> {
         source_coverage::summary(&self.db)
@@ -3743,8 +3754,19 @@ impl Library {
     /// Explicit reconciliation statistics. force=true reprojects the complete library;
     /// false only reprojects changed/missing revisions or page-text caches.
     pub fn refresh_projection(&mut self, force: bool) -> Result<IndexRefresh> {
-        let report = refresh(&mut self.db, &self.root, force)?;
+        // Explicit owner recovery/rebuild is the supported re-verification
+        // entrance after repairing the precise retained authority.
+        let pending=import_recovery::recover_pending(&self.root)?;
+        if !pending.affected.is_empty(){invalidate_units(&self.db,&pending.affected)?;}
+        let mut report = refresh(&mut self.db, &self.root, force)?;
+        report.warnings.extend(pending.warnings.iter()
+            .filter(|warning|!import_recovery::is_nonblocking_notice(warning)).cloned());
+        report.warnings.sort();
+        report.warnings.dedup();
         self.warnings = report.warnings.clone();
+        self.warnings.extend(pending.warnings.into_iter().filter(|w|import_recovery::is_nonblocking_notice(w)));
+        self.warnings.sort();
+        self.warnings.dedup();
         self.last_refresh = report.clone();
         Ok(report)
     }
@@ -4145,7 +4167,12 @@ impl LibraryReader {
     }
     pub fn index_status(&self) -> Result<IndexStatus> {
         if let Ok(db) = read_only_db(&self.root) {
-            return status(&db);
+            let mut result=status(&db)?;
+            if import_recovery::guard_sync(&self.root).is_err(){
+                result.complete=false;
+                result.source_coverage_complete=false;
+            }
+            return Ok(result);
         }
         Ok(IndexStatus {
             units: 0,

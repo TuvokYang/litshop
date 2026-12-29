@@ -14,6 +14,16 @@ pub(super) fn pref_group(title: &'static str) -> Div {
 pub(super) fn pref_button(id:impl Into<ElementId>,text:crate::i18n::ActionText)->Stateful<Div>{
     button(id,text).h(px(28.)).flex_shrink_0().flex().items_center().justify_center().px_2().py_0().text_color(rgb(INK)).rounded_sm()
 }
+fn adaptive_chunk_summary(report:&litshop_sync::DirectoryChunkAdaptation)->Option<String>{
+    let ceiling=report.learned_chunk_ceiling?;
+    let mib=ceiling as f64/(1024.*1024.);
+    let mib=if mib.fract()==0.{format!("{mib:.0}")}else{format!("{mib:.2}")};
+    Some(if report.observed_http_413==0&&report.retained_journal_ceiling{
+        crate::i18n::format_text("dynamic.sync.adaptive-chunk-retained",&[("mib",mib)])
+    }else{
+        crate::i18n::format_text("dynamic.sync.adaptive-chunk",&[("mib",mib),("count",report.observed_http_413.to_string())])
+    })
+}
 fn preference_review(body:impl IntoElement)->Div {
     div().flex().flex_1().min_w_0().h_full().bg(rgb(BG)).items_center().justify_center().p_3()
         .child(div().w_full().max_w(px(800.)).h_full().max_h(px(600.)).rounded_md().border_1().border_color(rgb(BORDER)).bg(rgb(crate::design_system::SIDEBAR)).child(body))
@@ -529,10 +539,9 @@ impl Workbench {
                 };
                 let cancel = control.flag();
                 let progress = |p: &litshop_sync::SyncProgress| {
-                    control.report(format!(
-                        "{:?} · {}/{} · {}",
-                        p.phase, p.completed_units, p.total_units, p.message
-                    ))
+                    let mut message=format!("{:?} · {}/{} · {}",p.phase,p.completed_units,p.total_units,p.message);
+                    if let Some(chunk)=adaptive_chunk_summary(&p.chunk_adaptation){message.push_str(" · ");message.push_str(&chunk);}
+                    control.report(message)
                 };
                 let callbacks = litshop_sync::SyncControl {
                     cancel: Some(cancel.as_ref()),
@@ -567,12 +576,11 @@ impl Workbench {
                 Ok(jobs::Outcome {
                     clear_sync_preview: true,
                     sync_status: Some(status),
-                    message: format!(
-                        "全库同步完成：上传 {} 下载 {}，基线更新 {}",
-                        result.pushed.len(),
-                        result.pulled.len(),
-                        result.baseline_updated
-                    ),
+                    message: {
+                        let mut message=format!("全库同步完成：上传 {} 下载 {}，基线更新 {}",result.pushed.len(),result.pulled.len(),result.baseline_updated);
+                        if let Some(chunk)=adaptive_chunk_summary(&result.chunk_adaptation){message.push_str(" · ");message.push_str(&chunk);}
+                        message
+                    },
                     service_output: Some(serde_json::to_string_pretty(&result)?),
                     ..Default::default()
                 })

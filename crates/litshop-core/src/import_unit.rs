@@ -14,6 +14,7 @@ pub struct ImportUnitStage {
     temporary: tempfile::TempDir,
     destination: PathBuf,
     id: String,
+    recovery_nonce: String,
 }
 /// Opaque, single-use result from a bounded conversion worker. It owns the
 /// same private TempDir and never grants access to the destination writer.
@@ -26,6 +27,8 @@ struct VerifiedStage {
     latest: UnitManifest,
     files: BTreeMap<String, StoredFile>,
     identities: BTreeMap<String, String>,
+    physical: BTreeMap<String, StoredFile>,
+    expected: import_recovery::ExpectedAuthority,
 }
 
 impl VerifiedStage {
@@ -33,7 +36,8 @@ impl VerifiedStage {
         let mut identities=BTreeMap::new();
         let (latest, files)=directory_inventory_record(unit,true,Some(&mut identities))?;
         ensure!(latest.id == id && !latest.deleted, "invalid staged import identity");
-        Ok(Self{latest,files,identities})
+        let (expected,physical)=import_recovery::expected_authority(unit,&latest,&files)?;
+        Ok(Self{latest,files,identities,physical,expected})
     }
 }
 
@@ -57,9 +61,7 @@ fn worker_proof(stage: &ImportUnitStage, root: &Path) -> Result<Option<WorkerPro
     // The verified logical pack records and physical payloads have exact
     // closure. Physical pack prefixes are independently checked; their sizes
     // must equal actual file lengths, so a tail cannot ride a witness.
-    ensure!(unit_pack::is_packed(&unit),"private import stage is not native packed authority");
-    let physical=unit_pack::physical_inventory(&unit,&verified.files,true)?;
-    before.require_inventory(&physical)?;
+    before.require_inventory(&verified.physical)?;
     let after=TreeWitness::capture(root,&stage.id)?
         .context("private import witness became unavailable during verification")?;
     ensure!(before==after,"private import tree changed during worker verification");
@@ -249,11 +251,15 @@ impl Library {
             private_import_stage: true,
         };
         let id = library.create(title)?;
+        // The random device-local stage marker exists before any worker
+        // witness. It is deliberately outside the portable literature unit.
+        let recovery_nonce=import_recovery::create_stage_marker(library.root(),&id)?;
         Ok(ImportUnitStage {
             library,
             temporary,
             destination: self.root.clone(),
             id,
+            recovery_nonce,
         })
     }
 
@@ -336,13 +342,14 @@ impl Library {
                     let fresh=worker_proof(&stage,&root)?
                         .context("private import worker witness cannot be reestablished")?;
                     ensure!(fresh.verified.latest==prior.verified.latest
-                        && fresh.verified.files==prior.verified.files,
+                        && fresh.verified.files==prior.verified.files
+                        && fresh.verified.expected==prior.verified.expected,
                         "private import authority changed after worker verification");
                     (fresh.verified,Some(fresh.witness))
                 }
             }
         };
-        let VerifiedStage{latest,files,identities:_}=verified;
+        let VerifiedStage{latest,files,expected,identities:_,physical:_}=verified;
         let target = self.root.join("units").join(&id);
         checked_dir(&self.root.join("units"))?;
         let ensure_absent = || -> Result<()> {
@@ -358,6 +365,10 @@ impl Library {
         self.begin_mutation()?;
         ensure_absent()?;
         self.check_import_commit_guard(check)?;
+        // Persist exact intended authority before exposing any canonical
+        // bytes. The marker+receipt are local transaction evidence only.
+        let receipt=import_recovery::begin(&self.root,&root,&stage.recovery_nonce,&expected)?;
+        durability_checkpoint("import_intent_durable")?;
         // The last check after the durable dirty intent and owner boundary is
         // the exact complete tree, not a cached file size/mtime. Do not attempt
         // an unbounded retry or publish a stage which changed in this window.
@@ -369,27 +380,49 @@ impl Library {
                 Ok(())
             })();
             if let Err(error)=rechecked {
+                import_recovery::abandon_unpublished(&self.root,&receipt)
+                    .context("import stopped before rename; intent retained for recovery")?;
                 self.refresh_index().context("import stopped before authority rename; index recovery failed")?;
                 return Err(error);
             }
         }
+        ensure_absent()?;
         fs::rename(&unit, &target).context("publish verified private import unit")?;
         // After the rename, only the destination owns the canonical unit. If
         // either sync or projection fails, the dirty intent ensures reopening
         // reconciles the authority instead of silently treating it as absent.
         sync_dir(&self.root.join("units"))?;
         sync_dir(&root.join("units"))?;
+        durability_checkpoint("import_authority_renamed")?;
         // Verify the actual, durably renamed destination independently of
         // the staged proof. Until this complete payload/packed-history check
         // succeeds, the persisted mutation intent remains dirty and no new
         // clean projection/marker may be advertised. On failure the canonical
         // bytes are preserved in place for recovery; never delete or retry a
         // published authority as though its rename had not happened.
-        let final_verified=VerifiedStage::verify(&target,&id).context(
-            "import final verification failed; authority retained and projection remains dirty for recovery",
-        )?;
-        ensure!(final_verified.latest==latest && final_verified.files==files,
-            "import final verification failed; destination authority differs from verified stage; projection remains dirty");
+        let final_verified=(||->Result<VerifiedStage>{
+            let verified=VerifiedStage::verify(&target,&id)?;
+            ensure!(verified.latest==latest && verified.files==files,
+                "import destination authority differs from verified stage");
+            import_recovery::matches(&receipt,&verified.expected)?;
+            Ok(verified)
+        })();
+        let final_verified=match final_verified {
+            Ok(verified)=>verified,
+            Err(error)=>{
+                // Only an exactly bound, newly renamed unit can be isolated.
+                // Ambiguous or different-version authority stays fenced in
+                // its original path. Never delete original user bytes.
+                let isolated=import_recovery::isolate_if_bound(&self.root,&receipt).unwrap_or(false);
+                let path=if isolated{format!("recovery/import-verification/{id}/quarantined-unit")}
+                    else{format!("units/{id}")};
+                self.warnings.push(format!("{id}: import verification pending; evidence retained at {path}"));
+                return Err(error.context(format!("import final verification failed; authority retained at {path}; projection remains dirty for recovery")));
+            }
+        };
+        durability_checkpoint("import_destination_verified")?;
+        import_recovery::clear_verified(&self.root,&receipt)?;
+        durability_checkpoint("import_intent_cleared")?;
         sparse::remember_verified(&self.root,&id,&final_verified.files,&final_verified.identities);
         // The projection can reuse only fresh identities of the actually
         // verified destination, not the worker's potentially older witness.
@@ -795,7 +828,10 @@ mod tests {
         });
         assert!(format!("{:#}", result.unwrap_err()).contains("import final verification failed"));
         assert_eq!(checkpoints.get(), 3);
-        assert_eq!(fs::read(&published_path)?, corrupt);
+        let isolated=root.join("recovery/import-verification").join(&id).join("quarantined-unit");
+        let evidence=if isolated.exists(){isolated.join(&attachment.relative_path)}
+            else{published_path.clone()};
+        assert_eq!(fs::read(&evidence)?, corrupt);
         assert_eq!(fs::read(&source)?, original);
         assert!(!staged_path.exists());
         assert_eq!(fs::read(&marker_path)?, clean_marker);
@@ -813,11 +849,23 @@ mod tests {
         assert!(library.verify_unit(&id).is_err());
         drop(library);
 
-        // A reviewed repair restores exact original bytes. The generic dirty
-        // recovery mechanism then rebuilds the projection from the existing
-        // published authority. It never removes or replaces the unit itself.
-        fs::write(&published_path, original)?;
-        let library = Library::open(&root)?;
+        // A reviewed repair restores exact original bytes. If isolated,
+        // repair a separate copy and use the existing verified recovery API;
+        // preserve the corrupt original evidence in recovery.
+        let mut library=if isolated.exists(){
+            let repaired=temp.path().join("repaired-copy");
+            copy_recovery_fixture(&isolated,&repaired)?;
+            fs::write(repaired.join(&attachment.relative_path),original)?;
+            let mut library=Library::open(&root)?;
+            assert!(library.list_unit_ids().is_err(),"unresolved isolated identity cannot become a sync deletion");
+            assert_eq!(library.recover_unit(&repaired)?,id);
+            assert_eq!(fs::read(&evidence)?,corrupt);
+            library
+        }else{
+            fs::write(&published_path,original)?;
+            Library::open(&root)?
+        };
+        library.refresh_projection(false)?;
         library.verify_unit(&id)?;
         library.verify_unit(&existing)?;
         assert!(library.index_status()?.complete);
@@ -825,6 +873,346 @@ mod tests {
         assert_eq!(library.list()?.len(), 2);
         assert_eq!(fs::read(&source)?, original);
         assert_ne!(fs::read(&marker_path)?, clean_marker);
+        Ok(())
+    }
+
+    fn copy_recovery_fixture(source:&Path,destination:&Path)->Result<()>{
+        fs::create_dir_all(destination)?;
+        let mut files=Vec::new();
+        collect_source_files(source,source,&mut files)?;
+        for (relative,path) in files {
+            let target=destination.join(relative);
+            fs::create_dir_all(target.parent().context("fixture missing parent")?)?;
+            fs::copy(path,target)?;
+        }
+        Ok(())
+    }
+
+    // This test is the subprocess entry point. A parent parks it at a real
+    // filesystem durability checkpoint and kills the whole process.
+    #[test]
+    fn import_recovery_crash_child() -> Result<()> {
+        let Ok(mode)=std::env::var("LIT_TEST_IMPORT_RECOVERY_MODE") else{return Ok(());};
+        let root=PathBuf::from(std::env::var("LIT_TEST_IMPORT_RECOVERY_ROOT")?);
+        let mut lib=Library::open(root)?;
+        if mode=="recover"{return Ok(());}
+        ensure!(mode=="publish","unknown import recovery fixture mode");
+        let source=PathBuf::from(std::env::var("LIT_TEST_IMPORT_RECOVERY_SOURCE")?);
+        let mut stage=lib.begin_import_unit("durable pending import")?;
+        stage.add_attachment(&source)?;
+        stage.add_note("durable pending import note")?;
+        let id=stage.id().to_owned();
+        let id_file=PathBuf::from(std::env::var("LIT_TEST_IMPORT_RECOVERY_ID")?);
+        let mut f=create_new(&id_file)?;
+        f.write_all(id.as_bytes())?;
+        f.sync_all()?;
+        lib.publish_import_unit(stage,Metadata::default())?;
+        Ok(())
+    }
+
+    fn crash_at(base:&Path,root:&Path,source:&Path,phase:&str,mode:&str)->Result<()>{
+        use std::{process::{Command,Stdio},time::{Duration,Instant}};
+        let ready=base.join(format!("ready-{phase}"));
+        let mut child=Command::new(std::env::current_exe()?)
+            .args(["--exact","import_unit::tests::import_recovery_crash_child","--nocapture","--test-threads=1"])
+            .env("LIT_TEST_IMPORT_RECOVERY_MODE",mode)
+            .env("LIT_TEST_IMPORT_RECOVERY_ROOT",root)
+            .env("LIT_TEST_IMPORT_RECOVERY_SOURCE",source)
+            .env("LIT_TEST_IMPORT_RECOVERY_ID",base.join("unit-id"))
+            .env("LIT_TEST_RESOURCE_DURABILITY_POINT",phase)
+            .env("LIT_TEST_RESOURCE_DURABILITY_READY",&ready)
+            .stdout(Stdio::null()).stderr(Stdio::null()).spawn()?;
+        let deadline=Instant::now()+Duration::from_secs(20);
+        loop{
+            if ready.is_file(){break;}
+            if let Some(status)=child.try_wait()?{
+                bail!("import recovery crash child exited before {phase}: {status}");
+            }
+            if Instant::now()>=deadline{
+                let _=child.kill();let _=child.wait();
+                bail!("import recovery crash child did not reach {phase}");
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        child.kill()?;
+        ensure!(!child.wait()?.success(),"crash fixture did not terminate");
+        Ok(())
+    }
+
+    fn crash_fixture(base:&Path,phase:&str)->Result<(PathBuf,String,String,PathBuf)>{
+        let root=base.join("library");
+        let source=base.join("source.bin");
+        fs::write(&source,b"owned original opaque payload")?;
+        let mut lib=Library::open(&root)?;
+        let other=lib.create("other healthy authority")?;
+        drop(lib);
+        crash_at(base,&root,&source,phase,"publish")?;
+        let id=fs::read_to_string(base.join("unit-id"))?;
+        validate_id(&id)?;
+        Ok((root,id,other,source))
+    }
+
+    #[test]
+    fn pending_import_real_kill_boundaries_recover_exact_or_unpublished() -> Result<()>{
+        for phase in ["import_intent_durable","import_authority_renamed",
+            "import_destination_verified","import_intent_cleared"]{
+            let td=tempfile::tempdir()?;
+            let (root,id,other,source)=crash_fixture(td.path(),phase)?;
+            let txn=root.join("recovery/import-verification").join(&id);
+            let published=root.join("units").join(&id);
+            assert_eq!(published.exists(),phase!="import_intent_durable");
+            assert_eq!(txn.join("pending.json").exists(),phase!="import_intent_cleared");
+            let lib=Library::open(&root)?;
+            lib.verify_unit(&other)?;
+            assert_eq!(fs::read(&source)?,b"owned original opaque payload");
+            if phase=="import_intent_durable"{
+                assert!(txn.join("unpublished.json").is_file());
+                assert_eq!(lib.list()?.len(),1);
+                assert!(!published.exists());
+                // The crash-left stage evidence is still intact, independently
+                // verifiable and was not implicitly published.
+                let mut found=false;
+                for entry in fs::read_dir(root.join("staging"))?{
+                    let candidate=entry?.path().join("units").join(&id);
+                    if candidate.is_dir(){
+                        verify_directory(&candidate)?;
+                        found=true;
+                    }
+                }
+                assert!(found);
+            }else{
+                assert_eq!(lib.list()?.len(),2);
+                lib.verify_unit(&id)?;
+                assert_eq!(lib.search("durable pending import note")?.len(),1);
+            }
+            assert!(!txn.join("pending.json").exists());
+            assert!(lib.index_status()?.complete);
+        }
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn pending_import_real_kill_corrupt_after_hash_quarantine_is_idempotent() -> Result<()>{
+        let td=tempfile::tempdir()?;
+        let (root,id,other,source)=crash_fixture(td.path(),"import_destination_verified")?;
+        let unit=root.join("units").join(&id);
+        let (manifest,_)=verify_directory(&unit)?;
+        let attachment=manifest.attachments[0].clone();
+        let mut corrupt=fs::read(&source)?;
+        corrupt[0]^=1;
+        fs::write(unit.join(&attachment.relative_path),&corrupt)?;
+        // Startup independently rehashes, cannot reuse the pre-crash final
+        // receipt. Park after durable quarantine rename, before archive.
+        crash_at(td.path(),&root,&source,"import_quarantine_renamed","recover")?;
+        let txn=root.join("recovery/import-verification").join(&id);
+        let isolated=txn.join("quarantined-unit");
+        assert!(!unit.exists());
+        assert!(txn.join("pending.json").is_file());
+        assert_eq!(fs::read(isolated.join(&attachment.relative_path))?,corrupt);
+        let mut lib=Library::open(&root)?;
+        assert!(txn.join("quarantined.json").is_file());
+        assert!(!txn.join("pending.json").exists());
+        assert!(lib.list_unit_ids().is_err(),"quarantine is not a sync deletion");
+        assert!(!lib.index_status()?.complete);
+        assert!(!lib.last_index_refresh().warnings.is_empty());
+        assert!(!lib.refresh_projection(false)?.warnings.is_empty());
+        assert!(lib.rebuild_index().is_err(),"unresolved quarantine cannot claim complete rebuild");
+        assert!(lib.load(&id).is_err());
+        lib.add_note(&other,"healthy unit still writable")?;
+        assert_eq!(lib.search("healthy unit still writable")?.len(),1);
+        let repair=td.path().join("repair-copy");
+        copy_recovery_fixture(&isolated,&repair)?;
+        fs::write(repair.join(&attachment.relative_path),fs::read(&source)?)?;
+        assert_eq!(lib.recover_unit(&repair)?,id);
+        assert!(lib.refresh_projection(false)?.warnings.is_empty());
+        assert!(lib.index_status()?.complete);
+        assert_eq!(lib.list_unit_ids()?.len(),2);
+        lib.verify_unit(&id)?;
+        assert_eq!(fs::read(isolated.join(&attachment.relative_path))?,corrupt);
+        assert_eq!(fs::read(&source)?,b"owned original opaque payload");
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn archived_quarantine_reappearance_requires_exact_independent_restore() -> Result<()>{
+        let td=tempfile::tempdir()?;
+        let (root,id,other,source)=crash_fixture(td.path(),"import_authority_renamed")?;
+        let unit=root.join("units").join(&id);
+        let (manifest,_)=verify_directory(&unit)?;
+        let attachment=manifest.attachments[0].clone();
+        let original=fs::read(&source)?;
+        let mut corrupt=original.clone();corrupt[0]^=1;
+        fs::write(unit.join(&attachment.relative_path),&corrupt)?;
+        let lib=Library::open(&root)?;
+        let txn=root.join("recovery/import-verification").join(&id);
+        let isolated=txn.join("quarantined-unit");
+        assert!(txn.join("quarantined.json").is_file());
+        let original_receipt=fs::read(txn.join("quarantined.json"))?;
+        assert!(!unit.exists());
+        drop(lib);
+
+        // Ordinary manual path reappearance is not a verified recovery.
+        // Neither startup nor explicit rebuild may advertise corrupt bytes.
+        copy_recovery_fixture(&isolated,&unit)?;
+        let mut lib=Library::open(&root)?;
+        assert!(unit.is_dir());
+        assert!(lib.load(&id).is_err());
+        assert!(lib.list_unit_ids().is_err());
+        assert!(!lib.index_status()?.complete);
+        assert!(lib.rebuild_index().is_err());
+        assert_eq!(lib.list()?.len(),1);
+        lib.add_note(&other,"still healthy after bad manual reappearance")?;
+        assert_eq!(lib.search("still healthy after bad manual reappearance")?.len(),1);
+        assert_eq!(fs::read(unit.join(&attachment.relative_path))?,corrupt);
+        assert!(!txn.join("restored.json").exists());
+
+        // Explicit repair of the separate canonical copy by exact original
+        // bytes re-verifies and resolves, without touching quarantine evidence.
+        fs::write(unit.join(&attachment.relative_path),&original)?;
+        assert!(lib.refresh_projection(false)?.warnings.is_empty());
+        assert!(lib.index_status()?.complete);
+        assert_eq!(lib.list_unit_ids()?.len(),2);
+        lib.verify_unit(&id)?;
+        assert_eq!(fs::read(txn.join("restored.json"))?,original_receipt);
+        assert!(!txn.join("quarantined.json").exists());
+        assert_eq!(fs::read(isolated.join(&attachment.relative_path))?,corrupt);
+        assert_eq!(fs::read(&source)?,original);
+        Ok(())
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn archived_quarantine_different_valid_current_requires_owner_review() -> Result<()>{
+        let td=tempfile::tempdir()?;
+        let (root,id,other,source)=crash_fixture(td.path(),"import_authority_renamed")?;
+        let unit=root.join("units").join(&id);
+        let (manifest,_)=verify_directory(&unit)?;
+        let attachment=manifest.attachments[0].clone();
+        let mut corrupt=fs::read(&source)?;corrupt[0]^=1;
+        fs::write(unit.join(&attachment.relative_path),&corrupt)?;
+        drop(Library::open(&root)?);
+        let txn=root.join("recovery/import-verification").join(&id);
+        let isolated=txn.join("quarantined-unit");
+        let retained_receipt=fs::read(txn.join("quarantined.json"))?;
+
+        let foreign=td.path().join("foreign");
+        let mut other_lib=Library::open(&foreign)?;
+        other_lib.create_with_metadata_and_id("reviewed different legal version",Metadata::default(),&id)?;
+        other_lib.add_note(&id,"legal distinct authority")?;
+        let foreign_unit=other_lib.unit_path(&id)?;
+        let expected=verify_directory(&foreign_unit)?;
+        drop(other_lib);
+        let mut lib=Library::open(&root)?;
+        assert!(lib.recover_unit(&foreign_unit).is_err(),"ordinary restore must match exact intended receipt");
+        assert!(!unit.exists());
+        drop(lib);
+        fs::rename(&foreign_unit,&unit)?;
+        let mut lib=Library::open(&root)?;
+        assert!(lib.load(&id).is_err());
+        assert!(lib.list_unit_ids().is_err());
+        assert_eq!(lib.load(&other)?.title,"other healthy authority");
+        let review=lib.review_pending_import(&id)?;
+        assert!(lib.accept_reviewed_pending_import(&id,&"0".repeat(64)).is_err());
+        assert_eq!(lib.accept_reviewed_pending_import(&id,&review.inventory_sha256)?,review);
+        assert_eq!(lib.load(&id)?.title,"reviewed different legal version");
+        assert_eq!(lib.list_unit_ids()?.len(),2);
+        assert_eq!(verify_directory(&unit)?,expected);
+        assert_eq!(fs::read(txn.join("owner-verified-quarantine.json"))?,retained_receipt);
+        assert!(!txn.join("quarantined.json").exists());
+        assert_eq!(fs::read(isolated.join(&attachment.relative_path))?,corrupt);
+        Ok(())
+    }
+
+    #[test]
+    fn pending_import_same_id_valid_collision_blocks_only_target_until_explicit_review() -> Result<()>{
+        let td=tempfile::tempdir()?;
+        let (root,id,other,source)=crash_fixture(td.path(),"import_intent_durable")?;
+        // Simulate a different valid authority with the same ID arriving
+        // after the receipt was persisted but before the private rename.
+        let foreign=td.path().join("foreign");
+        let mut other_lib=Library::open(&foreign)?;
+        other_lib.create_with_metadata_and_id("different legitimate same ID",Metadata::default(),&id)?;
+        other_lib.add_note(&id,"valid existing version")?;
+        let foreign_unit=other_lib.unit_path(&id)?;
+        let expected=verify_directory(&foreign_unit)?;
+        drop(other_lib);
+        fs::rename(&foreign_unit,root.join("units").join(&id))?;
+        let mut lib=Library::open(&root)?;
+        assert_eq!(lib.list()?.len(),1);
+        assert_eq!(lib.load(&other)?.title,"other healthy authority");
+        assert!(lib.load(&id).is_err());
+        assert!(lib.unit_path(&id).is_err());
+        assert!(lib.list_unit_ids().is_err());
+        assert_eq!(verify_directory(&root.join("units").join(&id))?,expected);
+        assert!(!root.join("recovery/import-verification").join(&id).join("quarantined-unit").exists());
+        lib.add_note(&other,"unrelated write during conflict")?;
+        assert_eq!(lib.search("unrelated write during conflict")?.len(),1);
+        // Real explicit owner operation verifies both intact source stage and
+        // existing authority, then archives only the unpublished intent.
+        lib.resolve_unpublished_import_collision(&id)?;
+        assert_eq!(lib.load(&id)?.title,"different legitimate same ID");
+        assert_eq!(verify_directory(&root.join("units").join(&id))?,expected);
+        assert_eq!(lib.list()?.len(),2);
+        assert_eq!(lib.list_unit_ids()?.len(),2);
+        assert_eq!(fs::read(&source)?,b"owned original opaque payload");
+        Ok(())
+    }
+
+    #[test]
+    fn pending_import_malformed_receipt_owner_review_archives_raw_bytes() -> Result<()>{
+        let td=tempfile::tempdir()?;
+        let (root,id,other,source)=crash_fixture(td.path(),"import_authority_renamed")?;
+        let unit=root.join("units").join(&id);
+        let expected=verify_directory(&unit)?;
+        let txn=root.join("recovery/import-verification").join(&id);
+        let malformed=b"{not a trustworthy receipt\n";
+        fs::write(txn.join("pending.json"),malformed)?;
+        let mut lib=Library::open(&root)?;
+        assert_eq!(lib.list()?.len(),1);
+        assert!(lib.load(&id).is_err());
+        assert!(lib.list_unit_ids().is_err());
+        assert_eq!(verify_directory(&unit)?,expected);
+        assert!(!txn.join("quarantined-unit").exists());
+        let review=lib.review_pending_import(&id)?;
+        assert_eq!(review.unit_id,id);
+        assert!(lib.accept_reviewed_pending_import(&id,&"0".repeat(64)).is_err());
+        assert_eq!(fs::read(txn.join("pending.json"))?,malformed);
+        assert_eq!(lib.search("other healthy authority")?.len(),1);
+        lib.add_note(&other,"other unit writable despite malformed marker")?;
+        let accepted=lib.accept_reviewed_pending_import(&id,&review.inventory_sha256)?;
+        assert_eq!(accepted,review);
+        assert!(!txn.join("pending.json").exists());
+        assert_eq!(fs::read(txn.join("owner-verified.json"))?,malformed);
+        assert_eq!(verify_directory(&unit)?,expected);
+        assert_eq!(lib.list_unit_ids()?.len(),2);
+        assert_eq!(fs::read(&source)?,b"owned original opaque payload");
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn pending_import_symlink_receipt_is_never_followed_or_archived() -> Result<()>{
+        let td=tempfile::tempdir()?;
+        let (root,id,other,_)=crash_fixture(td.path(),"import_authority_renamed")?;
+        let unit=root.join("units").join(&id);
+        let expected=verify_directory(&unit)?;
+        let victim=td.path().join("external-untouched");
+        fs::write(&victim,b"external unrelated evidence")?;
+        let txn=root.join("recovery/import-verification").join(&id);
+        let pending=txn.join("pending.json");
+        fs::remove_file(&pending)?;
+        std::os::unix::fs::symlink(&victim,&pending)?;
+        let mut lib=Library::open(&root)?;
+        assert!(lib.load(&id).is_err());
+        assert!(lib.review_pending_import(&id).is_err());
+        assert!(lib.accept_reviewed_pending_import(&id,&"0".repeat(64)).is_err());
+        assert_eq!(lib.load(&other)?.title,"other healthy authority");
+        assert_eq!(verify_directory(&unit)?,expected);
+        assert_eq!(fs::read(&victim)?,b"external unrelated evidence");
+        assert!(fs::symlink_metadata(&pending)?.file_type().is_symlink());
+        assert!(!txn.join("owner-verified.json").exists());
         Ok(())
     }
 

@@ -112,3 +112,8 @@ which checks exact current note receipts against the permitted stored source his
 Original plaintext attachment verification requires a separate grant. See
 [Native evidence-note verification](NATIVE_EVIDENCE_NOTE_VERIFICATION.md) for its
 scope, withheld historical content and verification limits.
+
+Alpha.21 includes independent opt-in `read_pdf_region` (51 catalog entries)
+for one bounded selected region of an exact current original PDF page.
+See [Native PDF region reading](NATIVE_PDF_REGION_READING.md) for the
+normalized coordinate system, native glyph limits and unavailable text behavior.

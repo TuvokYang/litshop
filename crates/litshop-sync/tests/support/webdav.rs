@@ -62,6 +62,8 @@ pub struct State {
     /// Test-only local race: occupy the absent target after receive preflight.
     pub block_local_recovery_on_get: Option<(String, std::path::PathBuf)>,
     pub max_put_bytes: usize,
+    pub reject_directory_manifest_413:bool,
+    pub reject_catalog_manifest_413:bool,
     pub etag: u64,
     pub locks: HashMap<String, String>,
     pub fail_second: bool,
@@ -414,6 +416,8 @@ fn handle_connection(mut socket: TcpStream, data: &Arc<Mutex<State>>) -> std::io
             }
             // Emulate a proxy that caps the entire encrypted request at 10 MiB.
             if len > s.max_put_bytes
+                || (s.reject_directory_manifest_413 && relative_path.starts_with("/units/") && path.ends_with("/manifest.enc"))
+                || (s.reject_catalog_manifest_413 && relative_path.starts_with("/catalog/commits/"))
                 || (path.contains("/storage/ancestry-staging/v1/")
                     && path.contains("/packs/")
                     && s.ancestry_pack_put_limit.is_some_and(|limit| len > limit))

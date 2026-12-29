@@ -262,3 +262,31 @@ defined empty collections; a selected-item scope cannot infer private or
 empty siblings. Legacy numeric IDs and native string IDs refer to the same
 canonical collection. These are controlled API subsets, not remote Zotero
 identity or a guarantee of untested third-party plugin execution.
+
+### Scoped local item URI resolution
+
+The documented/upstream [Zotero URI API](https://github.com/zotero/zotero/blob/main/chrome/content/zotero/xpcom/uri.js)
+provides asynchronous item resolution and synchronous item-ID/library-key
+lookup. Litshop implements those operations for its own opaque local identities:
+`Zotero.URI.getItemURI`, `getURIItem`, `getURIItemID`, and
+`getURIItemLibraryKey`. Regular item URIs retain the existing
+`lit://items/<canonical UUID>` format. Loaded child notes, attachments and
+annotations use `lit://items/<unit UUID>/<note|attachment|annotation>/<child UUID>`;
+an old untyped child UUID is not inferred. No remote account/group IDs, imported
+Zotero aliases, API/web URLs, network requests, credential access or external
+protocol-handler execution are supported.
+
+The asynchronous resolver has an independent native READ gate, checks exact
+parent scope, live canonical manifest and child kind/version, and rechecks
+the complete manifest digest before release (bounded to 512 KiB). Missing,
+ungranted, foreign and malformed local identities return false without
+disclosing metadata. Stale attachments/annotations and tombstones are not
+projected. The synchronous methods return only clean hydrated canonical
+objects' cached identity, not a live catalog; a failed live resolution or
+newer known parent revision invalidates that cached URI. Pending edits and
+ambiguous/mutated cached objects cannot silently replace native instances.
+There is no support for arbitrary Zotero URI variants or a remote sync
+revision. Owned TS and legacy XPI fixtures cover the native scope, malformed
+and foreign inputs, exact children, draft and removal invalidation, and READ
+denial at the host boundary. These authored fixtures are explicitly trusted
+test inputs, not validation of untrusted third-party sandbox execution.

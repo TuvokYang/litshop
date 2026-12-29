@@ -2211,3 +2211,117 @@ fn independent_receive_pause_preserves_complete_units_and_never_visits_remaining
     assert_eq!(s.delete_paths.len(),deletes);
     Ok(())
 }
+
+#[test]
+fn native_adaptive_chunk_ceiling_resumes_and_reuses_across_files_and_units()->Result<()>{
+    use litshop_sync::{DEFAULT_CHUNK_SIZE,MIN_CHUNK_SIZE};
+    let server=Server::start();
+    {let mut s=server.state.lock().unwrap();s.fail_second=false;s.clean_listing=true;s.max_put_bytes=MIN_CHUNK_SIZE+40;}
+    let temp=tempfile::tempdir()?;let key=[113u8;32];let options=SyncOptions::new(key);
+    assert_eq!(options.chunk_size,DEFAULT_CHUNK_SIZE);assert_eq!(DEFAULT_CHUNK_SIZE,64*1024*1024);assert!(DEFAULT_CHUNK_SIZE+40<100_000_000);
+    let source_root=temp.path().join("source");let mut source=Library::open(&source_root)?;
+    let mut ids=vec![source.create("adaptive source one")?,source.create("adaptive source two")?];ids.sort();
+    for id in &ids{source.add_note(id,"prior retained note")?;}
+    let client=DavClient::new(&server.addr,None,None)?;
+    let baseline=preview(&client,&mut source,&key)?;
+    execute(&client,&mut source,&options,&baseline,&[])?;
+    let old=client.read_library_catalog(&key)?.context("old complete catalog")?;
+    assert_eq!(client.directory_chunk_adaptation().observed_http_413,0);
+    let prior_heads=ids.iter().map(|id|client.read_remote_unit_manifest(id,&key).map(|m|m.unwrap())).collect::<Result<Vec<_>>>()?;
+    let old_objects={let s=server.state.lock().unwrap();s.files.iter().filter(|(p,_)|p.contains("/revisions/")||p.contains("/files/")||p.contains("/catalog/commits/")).map(|(p,v)|(p.clone(),v.clone())).collect::<BTreeMap<_,_>>()};
+    // Every new attachment exceeds the server body cap but is small enough
+    // that the exact failed first chunk repeats until the 8 MiB plan.
+    for (n,id) in [(0,&ids[0]),(1,&ids[0]),(2,&ids[1])]{
+        let payload=temp.path().join(format!("payload-{n}.bin"));
+        let bytes=vec![0x61+n as u8;MIN_CHUNK_SIZE+1];std::fs::write(&payload,&bytes)?;source.add_attachment(id,&payload)?;
+    }
+    let chosen=preview(&client,&mut source,&key)?;
+    {server.state.lock().unwrap().fail_second=true;}
+    let mut adapter=NativeSyncLibrary::new(&mut source)?;let state=adapter.state_dir();
+    let error=client.execute_library_sync(&state,&options,&mut adapter,&chosen,&[],None).expect_err("interruption after adaptive first chunk");
+    assert!(format!("{error:#}").contains("500"));
+    drop(adapter);
+    let learned=client.directory_chunk_adaptation();
+    assert_eq!(learned.learned_chunk_ceiling,Some(MIN_CHUNK_SIZE));assert_eq!(learned.reductions,3);assert_eq!(learned.observed_http_413,3);assert!(!learned.minimum_rejected);
+    assert_eq!(client.read_library_catalog(&key)?,Some(old.clone()));
+    for (id,prior) in ids.iter().zip(&prior_heads){assert_eq!(client.read_remote_unit_manifest(id,&key)?,Some(prior.clone()));}
+    let (first_part,part_bytes,part_puts,rejected,commit_count,delete_count)={
+        let s=server.state.lock().unwrap();assert_eq!(s.rejected,3);assert_eq!(s.delete_paths.len(),1);assert!(s.delete_paths.iter().all(|p|p.starts_with("/lit-sync-capability-probes/")),"baseline and interrupted upload never delete user data");
+        let (p,v)=s.files.iter().find(|(p,(v,_))|p.starts_with(&format!("/units/{}/files/",ids[0]))&&p.ends_with("000000000000.part.enc")&&v.len()==MIN_CHUNK_SIZE+40).context("first staged adaptive chunk")?;
+        assert_eq!(s.puts[p],1);(p.clone(),v.clone(),s.puts[p],s.rejected,s.successful_conditional_commits,s.delete_paths.len())
+    };
+    drop(source);drop(client);
+    // Reopen under the user's unchanged default64 setting. The exact journal
+    // first chunk stays in the same immutable namespace; subsequent fresh
+    // plans (including second unit) use the learned ceiling from this session.
+    let mut source=Library::open(&source_root)?;let client=DavClient::new(&server.addr,None,None)?;
+    assert_eq!(client.directory_chunk_adaptation(),Default::default());
+    {server.state.lock().unwrap().fail_second=false;}
+    let mut adapter=NativeSyncLibrary::new(&mut source)?;let state=adapter.state_dir();
+    let progress_log=std::cell::RefCell::new(Vec::new());let progress=|p:&litshop_sync::SyncProgress|progress_log.borrow_mut().push(p.clone());
+    let control=litshop_sync::SyncControl{cancel:None,progress:Some(&progress)};
+    let outcome=client.resume_library_sync(&state,&options,&mut adapter,Some(&control))?;
+    assert!(progress_log.borrow().iter().any(|p|p.phase==litshop_sync::SyncPhase::PublishingCatalog&&p.chunk_adaptation.learned_chunk_ceiling==Some(MIN_CHUNK_SIZE)));
+    assert!(outcome.baseline_updated);assert_eq!(outcome.pushed.len(),2);assert_eq!(outcome.chunk_adaptation.learned_chunk_ceiling,Some(MIN_CHUNK_SIZE));
+    assert!(outcome.chunk_adaptation.retained_journal_ceiling);assert_eq!(outcome.chunk_adaptation.observed_http_413,0);assert_eq!(outcome.chunk_adaptation.reductions,0);
+    drop(adapter);
+    let latest=client.read_library_catalog(&key)?.context("new complete catalog")?;
+    assert_ne!(latest.catalog_id,old.catalog_id);assert_eq!(latest.parent_catalog_id.as_deref(),Some(old.catalog_id.as_str()));
+    assert_eq!(client.read_library_catalog_revision(&old.catalog_id,&key)?,old.clone());
+    for (i,id) in ids.iter().enumerate(){
+        let m=client.read_remote_unit_manifest(id,&key)?.context("restored unit head")?;
+        assert_eq!(m.parent_plan_id.as_deref(),Some(prior_heads[i].plan_id.as_str()));
+        let media=m.files.iter().filter(|f|f.relative_path.starts_with("attachments/")&&f.size==MIN_CHUNK_SIZE as u64+1).collect::<Vec<_>>();
+        assert_eq!(media.len(),if i==0{2}else{1});for f in media{assert_eq!(f.chunk_size,MIN_CHUNK_SIZE);assert_eq!(f.chunks.len(),2);}
+    }
+    let (remote,puts,deletes)={let s=server.state.lock().unwrap();assert_eq!(s.rejected,rejected,"new files/next unit repeated 413 rather than using observed ceiling");assert_eq!(s.files[&first_part],part_bytes);assert_eq!(s.puts[&first_part],part_puts);assert_eq!(s.successful_conditional_commits,commit_count+3,"two units and one catalog advance");assert_eq!(s.delete_paths.len(),delete_count+1,"fresh client cleans its own one isolated conditional capability probe");assert!(s.delete_paths.iter().all(|p|p.starts_with("/lit-sync-capability-probes/")),"no literature, index, or catalog object may be deleted");eprintln!("Only isolated capability-probe cleanup during the two write connections: {:?}",s.delete_paths);for (p,v) in old_objects{assert_eq!(s.files[&p],v,"immutable prior object changed: {p}");}(s.files.clone(),s.put_body_bytes,s.delete_paths.len())};
+    // Disposable fixture only: remove catalogs after checking complete old
+    // and new catalog history; the remaining standalone units must recover.
+    let remote={let mut s=server.state.lock().unwrap();assert_eq!(s.files,remote);s.files.retain(|p,_|!p.starts_with("/catalog/"));s.files.clone()};
+    let discovery=client.list_remote_units(&key)?;assert!(discovery.errors.is_empty()&&discovery.unpublished.is_empty());
+    let mut restored=Library::open(temp.path().join("independent"))?;
+    let report=litshop_sync_native::recover_independent_units(&client,&mut restored,&key,&discovery,false)?;assert!(report.index_verified&&report.organization_restored&&report.failures.is_empty());
+    for id in &ids{assert_eq!(restored.load(id)?,source.load(id)?);assert_eq!(restored.unit_pack_inventory(id,true)?,source.unit_pack_inventory(id,true)?);}
+    assert_eq!(restored.search("prior retained note")?,source.search("prior retained note")?);
+    {let s=server.state.lock().unwrap();assert_eq!(s.files,remote);assert_eq!(s.put_body_bytes,puts);assert_eq!(s.delete_paths.len(),deletes);}
+    eprintln!("Native adaptive chunk: exact default64MiB→8MiB after 3 real HTTP413, retry retained first object, three attachments across two units used8MiB, no more413 after restart or later files; prior catalog/immutable objects unchanged, new complete catalog, independent index exact; recovery zero remote writes or deletes");
+    Ok(())
+}
+
+#[test]
+fn native_chunk_adaptation_does_not_learn_from_metadata_413_or_other_http_errors()->Result<()>{
+    let server=Server::start();{let mut s=server.state.lock().unwrap();s.clean_listing=true;s.fail_second=false;}
+    let tmp=tempfile::tempdir()?;let key=[114u8;32];let options=SyncOptions::new(key);let client=DavClient::new(&server.addr,None,None)?;
+    let mut source=Library::open(tmp.path().join("source"))?;let id=source.create("metadata-only 413 fixture")?;let p=preview(&client,&mut source,&key)?;execute(&client,&mut source,&options,&p,&[])?;
+    let original=client.read_remote_unit_manifest(&id,&key)?.context("original unit")?;let catalog=client.read_library_catalog(&key)?.context("original catalog")?;
+    let attachment=tmp.path().join("new.bin");std::fs::write(&attachment,b"independent fixture data")?;source.add_attachment(&id,&attachment)?;let p=preview(&client,&mut source,&key)?;
+    let mut adapter=NativeSyncLibrary::new(&mut source)?;let state=adapter.state_dir();
+    {server.state.lock().unwrap().fail_directory_parts=true;}
+    let err=client.execute_library_sync(&state,&options,&mut adapter,&p,&[],None).expect_err("500 data failure");assert!(format!("{err:#}").contains("500"));assert_eq!(client.directory_chunk_adaptation(),Default::default());
+    assert_eq!(client.read_library_catalog(&key)?,Some(catalog.clone()));assert_eq!(client.read_remote_unit_manifest(&id,&key)?,Some(original.clone()));
+    {let mut s=server.state.lock().unwrap();s.fail_directory_parts=false;s.reject_directory_manifest_413=true;}
+    let err=client.resume_library_sync(&state,&options,&mut adapter,None).expect_err("manifest 413");let message=format!("{err:#}");assert!(message.contains("HTTP 413: directory manifest")&&message.contains("wire bytes"));assert_eq!(client.directory_chunk_adaptation(),Default::default());
+    assert_eq!(client.read_library_catalog(&key)?,Some(catalog.clone()));assert_eq!(client.read_remote_unit_manifest(&id,&key)?,Some(original.clone()));
+    let immutable_files={let mut s=server.state.lock().unwrap();s.reject_directory_manifest_413=false;s.reject_catalog_manifest_413=true;s.files.iter().filter(|(path,_)|path.contains("/files/")).map(|(p,v)|(p.clone(),(v.clone(),s.puts[p]))).collect::<BTreeMap<_,_>>()};
+    let err=client.resume_library_sync(&state,&options,&mut adapter,None).expect_err("catalog 413");let message=format!("{err:#}");assert!(message.contains("HTTP 413: library catalog")&&message.contains("wire bytes"));assert_eq!(client.directory_chunk_adaptation(),Default::default());
+    // A fully verified unit may have committed independently. The frozen
+    // library view is not published until the catalog itself succeeds.
+    assert_eq!(client.read_library_catalog(&key)?,Some(catalog.clone()));let new_head=client.read_remote_unit_manifest(&id,&key)?.context("complete new unit")?;assert_eq!(new_head.parent_plan_id.as_deref(),Some(original.plan_id.as_str()));
+    {server.state.lock().unwrap().reject_catalog_manifest_413=false;}
+    let complete=client.resume_library_sync(&state,&options,&mut adapter,None)?;assert!(complete.baseline_updated);assert_eq!(complete.chunk_adaptation,Default::default());assert_eq!(client.read_remote_unit_manifest(&id,&key)?,Some(new_head));assert_ne!(client.read_library_catalog(&key)?.unwrap().catalog_id,catalog.catalog_id);
+    let s=server.state.lock().unwrap();assert_eq!(s.rejected,2);for (p,(v,n)) in immutable_files{assert_eq!(s.files[&p],v);assert_eq!(s.puts[&p],n);}
+    eprintln!("Native ordinary HTTP500 and manifest/catalog HTTP413: no false adaptive data hint, old catalog until complete commit, all verified data objects retained without re-PUT");Ok(())
+}
+
+#[test]
+fn native_adaptive_chunk_floor_rejection_retains_exact_retry()->Result<()>{
+    let server=Server::start();{let mut s=server.state.lock().unwrap();s.clean_listing=true;s.fail_second=false;s.max_put_bytes=1024*1024;}
+    let tmp=tempfile::tempdir()?;let key=[115u8;32];let mut options=SyncOptions::new(key);options.chunk_size=litshop_sync::MIN_CHUNK_SIZE;let client=DavClient::new(&server.addr,None,None)?;
+    let mut source=Library::open(tmp.path().join("source"))?;let id=source.create("minimum data plan fixture")?;let p=preview(&client,&mut source,&key)?;execute(&client,&mut source,&options,&p,&[])?;let catalog=client.read_library_catalog(&key)?;
+    let attachment=tmp.path().join("large.bin");std::fs::write(&attachment,vec![0x91;2*1024*1024])?;source.add_attachment(&id,&attachment)?;let p=preview(&client,&mut source,&key)?;
+    let mut adapter=NativeSyncLibrary::new(&mut source)?;let state=adapter.state_dir();
+    let error=client.execute_library_sync(&state,&options,&mut adapter,&p,&[],None).expect_err("minimum rejected");let message=format!("{error:#}");assert!(message.contains("minimum 8 MiB")&&message.contains("request-body limit")&&message.contains("retained transaction"));
+    let a=client.directory_chunk_adaptation();assert_eq!(a.observed_http_413,1);assert!(a.minimum_rejected);assert_eq!(a.reductions,0);assert_eq!(a.learned_chunk_ceiling,None);assert_eq!(client.read_library_catalog(&key)?,catalog);
+    {let mut s=server.state.lock().unwrap();assert_eq!(s.rejected,1);s.max_put_bytes=3*1024*1024;}
+    let fresh=DavClient::new(&server.addr,None,None)?;let outcome=fresh.resume_library_sync(&state,&options,&mut adapter,None)?;assert!(outcome.baseline_updated);assert_eq!(outcome.chunk_adaptation,Default::default());assert_ne!(fresh.read_library_catalog(&key)?,catalog);assert_eq!(server.state.lock().unwrap().rejected,1);Ok(())
+}

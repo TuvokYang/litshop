@@ -141,6 +141,49 @@ impl StudyTodo {
         Some(self.ended_ms.or(self.invalidated_ms).unwrap_or(now).saturating_sub(self.started_ms?))
     }
 }
+/// Owner-readable projection of one exact append-only checklist event.
+/// Do not infer an actor from the run association: owner actions may occur
+/// while an ACP attempt is running, and old events carry no actor identity.
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub enum TodoHistoryChange{
+    Created{title:String},
+    Renamed{title:String,reason:String},
+    Status{status:TodoStatus,reason:String},
+}
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct TodoHistoryEvent{
+    pub seq:u64,pub time:u64,pub task_revision:u64,pub previous_revision:Option<u64>,
+    pub attempt:Option<String>,pub change:TodoHistoryChange,
+}
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub struct TodoHistoryPage{pub events:Vec<TodoHistoryEvent>,pub next_after:Option<u64>}
+/// Retain the same read-only DB/lock identity and exact checklist projection
+/// across pages. A changed item cannot silently widen an existing review.
+#[derive(Clone)]
+pub struct TodoHistoryReader{binding:StudyScheduleBinding,item:StudyTodo}
+impl TodoHistoryReader{
+    pub fn open(control:&Path,item:StudyTodo)->Result<Self>{
+        ensure!(valid_id(&item.id)&&valid_id(&item.task_id)&&item.revision>0,"Invalid checklist history identity");
+        Ok(Self{binding:StudyScheduleBinding::open(control)?,item})
+    }
+    pub fn page(&self,after:u64,limit:usize)->Result<TodoHistoryPage>{
+        ensure!((1..=32).contains(&limit)&&after<=self.item.revision,"Invalid checklist history cursor");
+        let view=self.binding.read_filtered(None,None,Some((&self.item,after,limit)))?;
+        let more=view.events.len()>limit;
+        let events=view.events.into_iter().take(limit).map(|e|{
+            let action:Action=serde_json::from_value(e.payload)?;
+            let (task_revision,previous_revision,attempt,change)=match action{
+                Action::TodoAdd{expected_task,run,title,..}=>(expected_task,None,run,TodoHistoryChange::Created{title}),
+                Action::TodoRename{expected_task,expected,run,title,reason,..}=>(expected_task,Some(expected),run,TodoHistoryChange::Renamed{title,reason}),
+                Action::TodoStatus{expected_task,expected,run,status,reason,..}=>(expected_task,Some(expected),run,TodoHistoryChange::Status{status,reason}),
+                _=>anyhow::bail!("Checklist history event type changed"),
+            };
+            Ok(TodoHistoryEvent{seq:e.seq,time:e.time,task_revision,previous_revision,attempt,change})
+        }).collect::<Result<Vec<_>>>()?;
+        let next_after=more.then(||events.last().expect("nonempty bounded page").seq);
+        Ok(TodoHistoryPage{events,next_after})
+    }
+}
 /// Exact independently approved owner checklist operation.
 #[derive(Debug,Clone)]
 pub enum StudyTodoEdit {
@@ -1812,7 +1855,7 @@ impl StudyScheduleBinding {
         Ok(())
     }
     pub(crate) fn read(&self, history: Option<(u64, usize)>) -> Result<StudyScheduleView> {
-        self.read_filtered(history, None)
+        self.read_filtered(history, None, None)
     }
     pub(crate) fn read_checkpoints(
         &self,
@@ -1824,12 +1867,13 @@ impl StudyScheduleBinding {
             valid_id(task_id) && (1..=32).contains(&limit),
             "invalid checkpoint cursor"
         );
-        self.read_filtered(None, Some((task_id, after, limit)))
+        self.read_filtered(None, Some((task_id, after, limit)), None)
     }
     fn read_filtered(
         &self,
         history: Option<(u64, usize)>,
         checkpoints: Option<(&str, u64, usize)>,
+        todo: Option<(&StudyTodo,u64,usize)>,
     ) -> Result<StudyScheduleView> {
         self.current()?;
         let mut connection = Connection::open_with_flags(
@@ -1847,7 +1891,33 @@ impl StudyScheduleBinding {
         );
         let tx = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
         let (state, head) = load_projection(&tx)?;
-        let events = if let Some((id, after, limit)) = checkpoints {
+        let events = if let Some((item,after,limit))=todo{
+            ensure!(state.todos.get(&item.id)==Some(item),"Checklist item changed; reopen history");
+            let matches=|action:&Action|matches!(action,
+                Action::TodoAdd{id,task,..}|Action::TodoStatus{id,task,..}|Action::TodoRename{id,task,..}
+                if id==&item.id&&task==&item.task_id);
+            if after>0{
+                let body:String=tx.query_row("SELECT body FROM scheduler_events WHERE seq=?1",[after],|r|r.get(0))?;
+                ensure!(matches(&serde_json::from_str(&body)?),"Checklist history cursor belongs to another event");
+            }
+            // load_projection already verified the entire chain in this same
+            // read snapshot. SQL narrows to this immutable item and task.
+            let mut statement=tx.prepare("SELECT seq,time,body FROM scheduler_events WHERE seq>?1 AND seq<=?2 AND json_extract(body,'$.task')=?3 AND json_extract(body,'$.id')=?4 AND json_extract(body,'$.kind') IN ('todo_add','todo_status','todo_rename') ORDER BY seq LIMIT ?5")?;
+            let mut rows=statement.query(params![after,item.revision,&item.task_id,&item.id,(limit+1) as u64])?;
+            let mut out=vec![];
+            while let Some(row)=rows.next()?{
+                let seq:u64=row.get(0)?;let time:u64=row.get(1)?;let body:String=row.get(2)?;
+                let action:Action=serde_json::from_str(&body)?;
+                ensure!(matches(&action),"Checklist history selection differs");
+                let (_,kind)=action.parts();
+                out.push(StudyEvent{seq,time,task_id:Some(item.task_id.clone()),kind:kind.into(),payload:serde_json::to_value(&action)?});
+            }
+            ensure!(after==item.revision||!out.is_empty(),"Checklist history is incomplete");
+            if out.len()<=limit&&after<item.revision{
+                ensure!(out.last().is_some_and(|e|e.seq==item.revision),"Checklist history terminal revision is missing");
+            }
+            out
+        } else if let Some((id, after, limit)) = checkpoints {
             // Full chain already replayed in the same SQLite snapshot. A
             // targeted bounded page skips unrelated historical task events.
             let mut statement=tx.prepare("SELECT seq,time,body FROM scheduler_events WHERE seq>?1 AND json_extract(body,'$.kind')='checkpoint' AND json_extract(body,'$.id')=?2 ORDER BY seq LIMIT ?3")?;
@@ -2276,6 +2346,55 @@ mod tests {
         let history=store.history(0,100).unwrap();
         assert_eq!(history.iter().filter(|e|e.kind.starts_with("todo_")).count(),5);
         drop(store);assert_eq!(done,read_study_dashboard(dir.path()).unwrap());
+    }
+    #[test]
+    fn checklist_history_exact_read_only_pages_reopen_and_prior_cycles(){
+        let (dir,mut store)=setup();
+        let a=store.add_task(spec("Task A",&[])).unwrap();
+        let b=store.add_task(spec("Task B",&[])).unwrap();
+        let ar=task(&store,&a).revision;let br=task(&store,&b).revision;
+        let id=store.add_todo(store.snapshot().unwrap().revision,&a,ar,None,"Original title",&||true).unwrap();
+        let other=store.add_todo(store.snapshot().unwrap().revision,&b,br,None,"Unrelated",&||true).unwrap();
+        let item=|s:&StudyStore|s.dashboard().unwrap().todos.into_iter().find(|t|t.id==id).unwrap();
+        let original=item(&store);let stale=TodoHistoryReader::open(dir.path(),original.clone()).unwrap();
+        let other_rev=store.dashboard().unwrap().todos.into_iter().find(|t|t.id==other).unwrap().revision;
+        let claim=store.claim_ready(1,&BTreeMap::from([(a.clone(),ar)])).unwrap().remove(0);
+        store.mark_running(&a,&claim.run_id).unwrap();
+        let active_rev=task(&store,&a).revision;
+        for (status,reason) in [(TodoStatus::Running,"start cycle 1"),(TodoStatus::Done,"done cycle 1"),(TodoStatus::Pending,"reopen"),(TodoStatus::Running,"start cycle 2")]{
+            store.set_todo_status(store.snapshot().unwrap().revision,&a,active_rev,Some(claim.run_id.clone()),&id,item(&store).revision,status,reason,&||true).unwrap();
+        }
+        store.rename_todo(store.snapshot().unwrap().revision,&a,active_rev,Some(claim.run_id.clone()),&id,item(&store).revision,"Renamed title","clarify",&||true).unwrap();
+        store.set_todo_status(store.snapshot().unwrap().revision,&a,active_rev,Some(claim.run_id.clone()),&id,item(&store).revision,TodoStatus::Invalidated,"discard obsolete",&||true).unwrap();
+        let before=store.dashboard().unwrap();let final_item=item(&store);
+        assert!(stale.page(0,2).is_err());
+        let reader=TodoHistoryReader::open(dir.path(),final_item.clone()).unwrap();
+        let first=reader.page(0,2).unwrap();let second=reader.page(first.next_after.unwrap(),2).unwrap();
+        let third=reader.page(second.next_after.unwrap(),2).unwrap();let last=reader.page(third.next_after.unwrap(),2).unwrap();
+        let events=first.events.into_iter().chain(second.events).chain(third.events).chain(last.events).collect::<Vec<_>>();
+        assert_eq!(events.len(),7);assert!(events.windows(2).all(|w|w[0].seq<w[1].seq));
+        assert!(matches!(&events[0].change,TodoHistoryChange::Created{title} if title=="Original title"));
+        assert_eq!(events[0].time,original.created_ms);assert!(events[0].attempt.is_none());
+        assert!(matches!(&events[2].change,TodoHistoryChange::Status{status:TodoStatus::Done,reason} if reason=="done cycle 1"));
+        assert!(matches!(&events[3].change,TodoHistoryChange::Status{status:TodoStatus::Pending,reason} if reason=="reopen"));
+        assert_eq!(events[4].time,final_item.started_ms.unwrap());
+        assert_eq!(events[6].time,final_item.invalidated_ms.unwrap());assert_eq!(events[6].attempt.as_deref(),Some(claim.run_id.as_str()));
+        assert!(matches!(&events[5].change,TodoHistoryChange::Renamed{title,reason} if title=="Renamed title"&&reason=="clarify"));
+        assert!(reader.page(other_rev,2).is_err());
+        let mut wrong=final_item.clone();wrong.task_id=b;
+        assert!(TodoHistoryReader::open(dir.path(),wrong).unwrap().page(0,2).is_err());
+        let (different,_other_store)=setup();
+        assert!(TodoHistoryReader::open(different.path(),final_item.clone()).unwrap().page(0,2).is_err());
+        // Read while actual writer is live, without recovering or mutating.
+        assert_eq!(store.dashboard().unwrap(),before);
+        assert_eq!(task(&store,&a).status,TaskStatus::Running);
+        store.finish(&a,&claim.run_id,TaskStatus::Cancelled,"stop").unwrap();
+        drop(store);
+        let reopened=TodoHistoryReader::open(dir.path(),final_item.clone()).unwrap().page(0,32).unwrap();
+        assert_eq!(reopened.events,events);assert!(reopened.next_after.is_none());
+        let conn=Connection::open(dir.path().join(DB)).unwrap();
+        conn.execute_batch("DROP TRIGGER scheduler_no_update; UPDATE scheduler_events SET body=replace(body,'Original title','Forged title') WHERE body LIKE '%Original title%'; CREATE TRIGGER scheduler_no_update BEFORE UPDATE ON scheduler_events BEGIN SELECT RAISE(ABORT,'immutable scheduler journal'); END;").unwrap();
+        assert!(TodoHistoryReader::open(dir.path(),final_item).unwrap().page(0,32).is_err());
     }
     fn succeed(study: &mut StudyStore, claim: &StudyClaim, output: &str) {
         study.mark_running(&claim.task.id, &claim.run_id).unwrap();

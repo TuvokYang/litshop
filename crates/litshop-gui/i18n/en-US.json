@@ -9063,6 +9063,12 @@
     "compact": "Yes",
     "full": "Confirm merging the current library into the selected target"
   },
+  "study.todo.history": {"compact": "History", "full": "Checklist history"},
+  "study.todo.history.created": {"compact": "Created", "full": "Created"},
+  "study.todo.history.renamed": {"compact": "Renamed", "full": "Renamed"},
+  "study.todo.history.completed": {"compact": "Done", "full": "Completed"},
+  "study.todo.history.reopened": {"compact": "Reopened", "full": "Reopened"},
+  "study.todo.history.error": {"compact": "Error", "full": "History changed or could not be verified. Close and reopen if the checklist changed."},
   "study.todo.add": {
     "compact": "Add",
     "full": "Add"
@@ -10146,6 +10152,7 @@
     "compact": "Verify",
     "full": "Verify evidence note receipts"
   },
+  "agent.tool.pdf-region": {"compact": "Region", "full": "Read original PDF text in a selected region"},
   "agent.tool.attachment-find": {"compact": "Find", "full": "Find exact evidence text in an attachment"},
   "duplicate.finder": {"compact": "Duplicates", "full": "Find duplicate literature"},
   "duplicate.scanning": {"compact": "Scan", "full": "Scanning duplicate literature"},
@@ -10211,5 +10218,7 @@
   "recovery-history.checksum": {"compact": "Checksum", "full": "Local receipt checksum matches (not a signature)"},
   "recovery-history.candidate": {"compact": "Candidate", "full": "Recorded candidate: {candidate}"},
   "recovery-history.unstarted": {"compact": "Unstarted", "full": "Unstarted literature"},
-  "recovery-history.detail-bound": {"compact": "Partial", "full": "First 100 IDs shown; full receipt retained."}
+  "recovery-history.detail-bound": {"compact": "Partial", "full": "First 100 IDs shown; full receipt retained."},
+  "dynamic.sync.adaptive-chunk": {"compact": "Chunks", "full": "Data chunk ceiling ≤ {mib} MiB · HTTP 413 × {count}"},
+  "dynamic.sync.adaptive-chunk-retained": {"compact": "Chunks", "full": "Retained data chunk ceiling {mib} MiB"}
 }

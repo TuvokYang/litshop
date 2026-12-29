@@ -163,6 +163,7 @@ enum ReadWitness {
     AttachmentExcerpt(String,AgentAttachmentSnapshot),
     DeletedUnit(UnitManifest),
     EvidenceReceipt(evidence_receipt::EvidenceReceiptWitness),
+    PdfRegion(attachment_source::PdfRegionSnapshot),
 }
 pub struct NativeResearchLease{authority:Arc<Authority>,defs:Vec<Value>,names:Vec<String>}
 impl NativeResearchLease{
@@ -204,6 +205,7 @@ impl NativeResearchLease{
                     ReadWitness::AttachmentInfo(id,s)=>{scope.ensure_id(&id)?;revalidate_attachment_info(&reader,&s,approved,keys)?;}
                     ReadWitness::AttachmentExcerpt(id,s)=>{scope.ensure_id(&id)?;revalidate_attachment_excerpt(&reader,&s,approved,keys)?;}
                     ReadWitness::DeletedUnit(m)=>verify_deleted_receipt(&reader,&scope,&m)?,
+                    ReadWitness::PdfRegion(w)=>{scope.ensure_id(w.unit_id())?;attachment_source::revalidate_pdf_region(&reader,&w,approved,keys)?;}
                     ReadWitness::EvidenceReceipt(w)=>w.revalidate(&reader,scope.ids,scope.live_keys.as_ref(),a.selection.contains(ToolId::GetAttachmentExcerpt))?,
                 }
             }
@@ -282,6 +284,12 @@ impl NativeResearchLease{
                 let (approved,keys)=scope.exact_params();
                 let snap=r.capture_agent_source_exact(&selection,approved,keys)?;
                 Ok((serde_json::to_value(&snap)?,vec![],Some(ReadWitness::Source(snap))))
+            }
+            ToolId::ReadPdfRegion=>{
+                let args=litshop_plugins::pdf_region_wire::parse(args)?;scope.ensure_id(&args.id)?;
+                let (approved,keys)=scope.exact_params();
+                let witness=attachment_source::capture_pdf_region(&r,&args,approved,keys)?;
+                Ok((serde_json::to_value(&witness)?,vec![],Some(ReadWitness::PdfRegion(witness))))
             }
             ToolId::VerifyEvidenceNote=>{
                 let args=litshop_plugins::evidence_receipt_wire::parse(args)?;

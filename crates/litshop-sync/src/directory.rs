@@ -206,6 +206,9 @@ struct TreeJournal {
     baseline_etag: String,
     #[serde(default)]
     repair_paths: Vec<String>,
+    /// Ordinary data PUT 413 advisory only. No remote format changes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    learned_chunk_ceiling:Option<usize>,
     progress: BTreeMap<String, FileProgress>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     transport: Option<UnitTransportDescriptor>,
@@ -1499,6 +1502,7 @@ impl DavClient {
             ensure!(j.tree_sha256==tree_hash,
                 "local unit changed since interrupted transfer; preserve journal and use a new path after reviewing remote state");
             ensure!(j.repair_paths==repair_list,"repair selection differs from interrupted journal; preserve it and choose a fresh journal path");
+            ensure!(j.learned_chunk_ceiling.is_none_or(|n|(MIN_CHUNK_SIZE..=MAX_CHUNK_SIZE).contains(&n)),"invalid journal adaptive chunk ceiling");
             validate_plan(&j.plan_id)?;
             j.predecessor.validate()?;
             strong_tag(&j.baseline_etag)?;
@@ -1546,6 +1550,7 @@ impl DavClient {
                         file.relative_path
                     );
                 }
+                if let Some(ceiling)=j.learned_chunk_ceiling{self.use_retained_directory_ceiling(ceiling);}
                 remove_journal(journal_file)?;
                 return Ok(current);
             }
@@ -1559,6 +1564,10 @@ impl DavClient {
                     "expected remote directory plan differs"
                 );
             }
+            // Only a matching source/tree, exact predecessor and validated
+            // journal may restore the advisory learned limit. Do not alter
+            // any retained InFlight plan just because the client has a hint.
+            if let Some(ceiling)=j.learned_chunk_ceiling{self.use_retained_directory_ceiling(ceiling);}
             j
         } else {
             if let Some(remote) = &previous {
@@ -1601,10 +1610,16 @@ impl DavClient {
                 predecessor: head,
                 baseline_etag: tag,
                 repair_paths: repair_list,
+                learned_chunk_ceiling:self.directory_chunk_adaptation().learned_chunk_ceiling,
                 progress: BTreeMap::new(),
                 transport: transport.cloned(),
             }
         };
+        // Merge only conservative hints on newly staged files. Existing
+        // InFlight/Complete choices remain authoritative for their plans.
+        if let Some(ceiling)=self.directory_chunk_adaptation().learned_chunk_ceiling{
+            journal.learned_chunk_ceiling=Some(journal.learned_chunk_ceiling.map_or(ceiling,|old|old.min(ceiling)));
+        }
         persist_journal(journal_file, &journal, &options.key)?;
         let prior: BTreeMap<&str, &DirectoryFile> = previous
             .as_ref()
@@ -1674,7 +1689,7 @@ impl DavClient {
                     );
                     (plan_id, chunk_size)
                 }
-                _ => (Uuid::new_v4().to_string(), options.chunk_size),
+                _ => (Uuid::new_v4().to_string(), journal.learned_chunk_ceiling.map_or(options.chunk_size,|n|n.min(options.chunk_size))),
             };
             let mut collisions = 0;
             loop {
@@ -1709,12 +1724,17 @@ impl DavClient {
                         files.push(file);
                         break;
                     }
-                    Err(PartFailure::TooLarge) if chunk_size > MIN_CHUNK_SIZE => {
-                        chunk_size = (chunk_size / 2).max(MIN_CHUNK_SIZE);
-                        plan = Uuid::new_v4().to_string();
-                    }
                     Err(PartFailure::TooLarge) => {
-                        bail!("HTTP 413 even at minimum chunk size; directory journal retained")
+                        let Some(next)=self.reduce_directory_chunk_after_413(chunk_size)else{
+                            bail!("HTTP 413: ordinary data chunk rejected at the minimum 8 MiB plan (wire envelope adds 40 bytes). Increase the WebDAV/proxy request-body limit and resume the same retained transaction; the previous unit HEAD is unchanged and verified staged objects are retained.");
+                        };
+                        // A fresh UUID is mandatory: offsets/indexes of an
+                        // older partially uploaded plan are never reused with
+                        // a changed size. Persist both in the next loop before
+                        // any request; old immutable objects remain intact.
+                        journal.learned_chunk_ceiling=Some(next);
+                        chunk_size=next;
+                        plan=Uuid::new_v4().to_string();
                     }
                     Err(PartFailure::Collision) if collisions < 1 => {
                         collisions += 1;
@@ -1773,7 +1793,7 @@ impl DavClient {
             &options.key,
         ) {
             Ok(()) => (),
-            Err(PartFailure::TooLarge) => bail!("directory manifest exceeds remote request limit"),
+            Err(PartFailure::TooLarge) => bail!("HTTP 413: directory manifest request ({} wire bytes) exceeds server limit; splitting data smaller will not split this manifest. Increase WebDAV/proxy request-body limit and resume retained journal; unit HEAD unchanged",encoded.len()+ENVELOPE_OVERHEAD),
             Err(PartFailure::Collision) => bail!("directory revision collision; journal retained"),
             Err(PartFailure::Other(e)) => return Err(e),
         }

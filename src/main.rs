@@ -300,6 +300,16 @@ enum Command {
     Import { input: PathBuf },
     /// Restore a standalone unit directory.
     RecoverUnit { directory: PathBuf },
+    /// Review an interrupted import's current verified authority, or explicitly recover after review.
+    ResolveImportRecovery {
+        id: String,
+        /// Adopt the current fully verified authority with this exact reviewed inventory SHA.
+        #[arg(long, conflicts_with = "unpublished_collision")]
+        accept_current_sha256: Option<String>,
+        /// Verify and retain both intact authorities of a pre-rename collision.
+        #[arg(long)]
+        unpublished_collision: bool,
+    },
     /// Export a verified complete library snapshot (including tombstones, excluding credentials).
     BackupLibrary { destination: PathBuf },
     /// Verify every unit of a standalone library snapshot.
@@ -2625,6 +2635,16 @@ fn main() -> Result<()> {
             println!("{}", lib.import_lit(&input)?);
         }
         Command::RecoverUnit { directory } => println!("{}", lib.recover_unit(&directory)?),
+        Command::ResolveImportRecovery { id, accept_current_sha256, unpublished_collision } => {
+            if unpublished_collision {
+                lib.resolve_unpublished_import_collision(&id)?;
+                println!("{}", id);
+            } else if let Some(sha) = accept_current_sha256 {
+                println!("{}", serde_json::to_string_pretty(&lib.accept_reviewed_pending_import(&id,&sha)?)?);
+            } else {
+                println!("{}", serde_json::to_string_pretty(&lib.review_pending_import(&id)?)?);
+            }
+        }
         Command::BackupLibrary { destination } => {
             print_json(&lib.export_library_snapshot(&destination)?)?;
         }

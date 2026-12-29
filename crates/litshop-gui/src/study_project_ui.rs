@@ -9,6 +9,8 @@ use litshop_research::study_scheduler::{StudyDashboard, read_study_dashboard};
 use litshop_plugins::turn_telemetry::{TurnStatistics,TurnTelemetryRecord,TurnTelemetryStore};
 #[path="study_dashboard_ui.rs"]
 pub(super) mod dashboard;
+#[path="study_todo_history_ui.rs"]
+mod todo_history_ui;
 
 // The store is independent of the literature index; use the current
 // authoritative manifests only for explicit, selected owner actions.
@@ -951,7 +953,7 @@ impl AgentWindow {
                 let root=project.root.clone();let name=project.snapshot.name.clone();let generation=project.snapshot.generation;
                 let task_id=task.id.clone();
                 div().flex_1().min_w_0().min_h_0().flex().flex_col().p_3().gap_2()
-                    .child(dashboard::render_task_todo(project.dashboard.as_ref().unwrap(),Some(&task_id),state.todo_collapsed,false,cx,|this,cx|{this.project_ui.todo_collapsed=!this.project_ui.todo_collapsed;cx.notify();}))
+                    .child(dashboard::render_task_todo(project.dashboard.as_ref().unwrap(),Some(&task_id),state.todo_collapsed,false,Some(project_review::ProjectBinding::from_snapshot(&project.root,&project.snapshot)),cx,|this,cx|{this.project_ui.todo_collapsed=!this.project_ui.todo_collapsed;cx.notify();}))
                     .child(heading(approval_visible(&task.title)))
                     .child(div().text_sm().child(approval_visible(&task.prompt)))
                     .children(task.last_output.as_ref().map(|output|div().text_sm().child(approval_visible(output))))
@@ -960,7 +962,7 @@ impl AgentWindow {
                         this.scheduler_ui.select_tree_task(&root,&task_id);cx.notify();
                     })))
             }else{div().flex_1().min_w_0().min_h_0().flex().flex_col()
-                .children(project.dashboard.as_ref().map(|data|dashboard::render_task_todo(data,None,state.todo_collapsed,false,cx,|this,cx|{this.project_ui.todo_collapsed=!this.project_ui.todo_collapsed;cx.notify();})))
+                .children(project.dashboard.as_ref().map(|data|dashboard::render_task_todo(data,None,state.todo_collapsed,false,Some(project_review::ProjectBinding::from_snapshot(&project.root,&project.snapshot)),cx,|this,cx|{this.project_ui.todo_collapsed=!this.project_ui.todo_collapsed;cx.notify();})))
                 .child(self.render_project_detail(project,cx))}
         } else {
             div()

@@ -980,6 +980,7 @@ fn permission(method: &str) -> Option<&'static str> {
         | "items.children"
         | "items.parent"
         | "items.key"
+        | "items.uri"
         | "tags.list"
         | "tags.items"
         | "items.search"
@@ -1472,6 +1473,7 @@ mod tests {
     mod direct_children { include!("tests/direct_children.rs"); }
     mod exact_parent { include!("tests/exact_parent.rs"); }
     mod exact_key { include!("tests/exact_key.rs"); }
+    mod exact_uri { include!("tests/exact_uri.rs"); }
     mod exact_annotations { include!("tests/exact_annotations.rs"); }
     mod quick_copy { include!("tests/quick_copy.rs"); }
     mod collection_items { include!("tests/collection_items.rs"); }

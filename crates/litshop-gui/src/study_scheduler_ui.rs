@@ -1213,7 +1213,7 @@ impl AgentWindow {
                 .child(ds::chat_action("task-new","add",i18n::action("study.task.add"),idle).on_click(cx.listener(|this,_,window,cx|this.task_form(false,window,cx))))
                 .child(div().flex_1()).child(menu).child(settings))
             .children(state.runner.as_ref().and_then(|r|r.dashboard().ok()).map(|d|super::study_project_ui::dashboard::render_task_todo(
-                &d,state.selected.as_deref(),state.todo_collapsed,true,cx,|this,cx| {this.scheduler_ui.todo_collapsed=!this.scheduler_ui.todo_collapsed;cx.notify();}
+                &d,state.selected.as_deref(),state.todo_collapsed,true,state.root.as_ref().zip(state.project_id.as_ref()).map(|(root,id)|project_review::ProjectBinding{root:root.clone(),id:id.clone(),generation:state.project_generation,name:state.project_name.clone()}),cx,|this,cx| {this.scheduler_ui.todo_collapsed=!this.scheduler_ui.todo_collapsed;cx.notify();}
             )))
             .child(state.selected_task().map(|t|self.render_task_detail(t,snap,cx))
                 .unwrap_or_else(||div().flex_1().min_w_0().flex().items_center().justify_center().child(muted(i18n::text("study.task.choose")))))
@@ -2146,6 +2146,7 @@ fn tool_label(name: &str) -> &'static str {
         "export_bibliography" => "agent.tool.bibliography",
         "get_verified_excerpt" => "agent.tool.excerpt",
         "get_attachment_info" => "agent.tool.attachment",
+        "read_pdf_region" => "agent.tool.pdf-region",
         "verify_evidence_note" => "agent.tool.evidence-verify",
         "get_attachment_excerpt" => "agent.tool.attachment-text",
         "list_workspace" => "agent.tool.workspace-list",

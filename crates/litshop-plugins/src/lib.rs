@@ -15,6 +15,7 @@ pub mod reference_wire;
 pub mod lifecycle_wire;
 pub mod evidence_wire;
 pub mod evidence_receipt_wire;
+pub mod pdf_region_wire;
 mod public_search_wire;
 mod external_tool_wire;
 pub mod agent_catalog;

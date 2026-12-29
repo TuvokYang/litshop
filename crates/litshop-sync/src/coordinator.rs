@@ -264,6 +264,8 @@ pub struct SyncProgress {
     pub completed_units: usize,
     pub total_units: usize,
     pub message: String,
+    #[serde(default)]
+    pub chunk_adaptation:super::DirectoryChunkAdaptation,
 }
 /// Cancellation is cooperative at safe unit/phase boundaries, not arbitrary
 /// interruption of a blocking HTTP request. The journal remains resumable.
@@ -278,6 +280,8 @@ pub struct LibrarySyncOutcome {
     pub pushed: Vec<String>,
     pub pulled: Vec<String>,
     pub baseline_updated: bool,
+    #[serde(default)]
+    pub chunk_adaptation:super::DirectoryChunkAdaptation,
 }
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ScrubSchedule {
@@ -783,6 +787,7 @@ fn planned_pull(u: &SyncUnitPreview) -> bool {
     matches!(u.action, SyncAction::Pull | SyncAction::RecoverMissingLocal)
 }
 fn tick(
+    client:&DavClient,
     control: Option<&SyncControl<'_>>,
     plan: &TransactionPlan,
     phase: SyncPhase,
@@ -803,6 +808,7 @@ fn tick(
                 completed_units: done,
                 total_units: total,
                 message: message.into(),
+                chunk_adaptation:client.directory_chunk_adaptation(),
             });
         }
         if control.cancel.is_some_and(|c| c.load(Ordering::Acquire)) {
@@ -2054,6 +2060,7 @@ impl DavClient {
             self.save_phase(tx, state, plan, key, SyncPhase::StagingPulls)?;
             for (i, unit) in pulls.iter().enumerate() {
                 tick(
+                    self,
                     control,
                     plan,
                     SyncPhase::StagingPulls,
@@ -2082,6 +2089,7 @@ impl DavClient {
             self.save_phase(tx, state, plan, key, SyncPhase::UploadingUnits)?;
             for (i, unit) in pushes.iter().enumerate() {
                 tick(
+                    self,
                     control,
                     plan,
                     SyncPhase::UploadingUnits,
@@ -2095,6 +2103,7 @@ impl DavClient {
             }
             self.save_phase(tx, state, plan, key, SyncPhase::PublishingCatalog)?;
             tick(
+                self,
                 control,
                 plan,
                 SyncPhase::PublishingCatalog,
@@ -2187,6 +2196,7 @@ impl DavClient {
         };
         for (i, unit) in pulls.iter().enumerate() {
             tick(
+                self,
                 control,
                 plan,
                 SyncPhase::ApplyingPulls,
@@ -2302,6 +2312,7 @@ impl DavClient {
             }
         }
         tick(
+            self,
             control,
             plan,
             SyncPhase::Complete,
@@ -2323,6 +2334,7 @@ impl DavClient {
             pushed: pushes.iter().map(|u| u.unit_id.clone()).collect(),
             pulled: pulls.iter().map(|u| u.unit_id.clone()).collect(),
             baseline_updated: true,
+            chunk_adaptation:self.directory_chunk_adaptation(),
         })
     }
 

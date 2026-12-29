@@ -93,7 +93,7 @@ fn ring(done:usize,total:usize)->impl IntoElement{
         if total>0{draw(window,done as f32/total as f32,0x278757)}
     }).size(px(26.)).flex_shrink_0()
 }
-pub(in crate::agent_ui) fn render_task_todo(data:&StudyDashboard,task:Option<&str>,collapsed:bool,editable:bool,cx:&mut Context<AgentWindow>,toggle:impl Fn(&mut AgentWindow,&mut Context<AgentWindow>)+'static)->Div{
+pub(in crate::agent_ui) fn render_task_todo(data:&StudyDashboard,task:Option<&str>,collapsed:bool,editable:bool,history:Option<project_review::ProjectBinding>,cx:&mut Context<AgentWindow>,toggle:impl Fn(&mut AgentWindow,&mut Context<AgentWindow>)+'static)->Div{
     let items=data.todos.iter().filter(|item|task.is_none_or(|id|item.task_id==id)).collect::<Vec<_>>();
     let (done,total)=data.todo_progress(task);
     let task_id=task.map(str::to_owned);
@@ -121,6 +121,7 @@ pub(in crate::agent_ui) fn render_task_todo(data:&StudyDashboard,task:Option<&st
                 };
                 let title=approval_visible(&item.title);
                 let item_owned=item.clone();let view=weak.clone();
+                let menu_history=history.clone();let direct_history=history.clone();let direct_item=item.clone();
                 let item_id=item.id.clone();
                 let mut details=Vec::new();
                 if let Some(start)=item.started_ms{details.push(format!("{} {}",i18n::text("study.task.started-at"),stamp(start)));}
@@ -131,6 +132,10 @@ pub(in crate::agent_ui) fn render_task_todo(data:&StudyDashboard,task:Option<&st
                     .child(div().flex().items_center().gap_2().child(ds::icon("check",color,14.))
                         .child(div().flex_1().min_w_0().text_sm().when(invalid,|el|el.text_color(rgb(ds::MUTED)).line_through()).child(title))
                         .child(muted(i18n::compact(key)))
+                        .children((!editable||invalid).then(||direct_history.map(|binding|ds::chat_action(SharedString::from(format!("todo-history-{}",direct_item.id)),"history",i18n::action("study.todo.history"),true)
+                            .on_click(cx.listener(move|this,_,window,cx|{
+                                let r=this.open_todo_history(binding.clone(),direct_item.clone(),window,cx);this.report(r,cx);
+                            })))).flatten())
                         .children((editable&&!invalid).then(||Button::new(SharedString::from(format!("todo-more-{item_id}"))).ghost().small()
                             .child(ds::icon("more",ds::MUTED,16.)).tooltip(i18n::text("agent.more"))
                             .dropdown_menu(move|menu,owner_window,_|{
@@ -138,6 +143,22 @@ pub(in crate::agent_ui) fn render_task_todo(data:&StudyDashboard,task:Option<&st
                                 let owner=owner_window.window_handle();
                                 let item=item_owned.clone();
                                 let mut out=menu;
+                                if let Some(binding)=menu_history.clone(){
+                                    let item=item.clone();let view=view.clone();
+                                    out=out.item(PopupMenuItem::new(i18n::compact("study.todo.history")).on_click(move|_,_,cx|{
+                                        let binding=binding.clone();let item=item.clone();let view=view.clone();
+                                        cx.defer(move|cx|{
+                                            let _=owner.update(cx,|_,window,cx|{
+                                                window.activate_window();
+                                                cx.defer(move|cx|{
+                                                    let _=owner.update(cx,|_,window,cx|{let _=view.update(cx,|this,cx|{
+                                                        let r=this.open_todo_history(binding,item,window,cx);this.report(r,cx);
+                                                    });});
+                                                });
+                                            });
+                                        });
+                                    }));
+                                }
                                 let states=match item.status{TodoStatus::Pending=>vec![TodoStatus::Running,TodoStatus::Done],TodoStatus::Running=>vec![TodoStatus::Done,TodoStatus::Pending],TodoStatus::Done=>vec![TodoStatus::Pending],TodoStatus::Invalidated=>vec![]};
                                 for op in states.into_iter().map(|s|ChecklistOperation::Status(item.clone(),s)).chain([ChecklistOperation::Rename(item.clone()),ChecklistOperation::Status(item.clone(),TodoStatus::Invalidated)]){
                                     let label=match &op{ChecklistOperation::Rename(_)=>"study.todo.rename",ChecklistOperation::Status(_,state)=>todo_status_action(*state),ChecklistOperation::Add=>"study.todo.add"};

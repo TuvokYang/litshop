@@ -21,6 +21,8 @@ pub use evidence_note::{EvidenceNoteReceipt, VerifiedSourceReceipt, EvidenceSour
 mod attachment_resources;
 mod attachment_ingest;
 mod import_unit;
+mod import_recovery;
+pub use import_recovery::ImportRecoveryReview;
 mod writer_lock;
 use writer_lock::WriterLock;
 pub use import_unit::{ImportUnitStage, PreparedImportUnit};
@@ -301,15 +303,17 @@ impl Library {
             .open(root.join(".writer.lock"))?;
         let lock = WriterLock::try_acquire(lock)
             .context("Library is already in use by another writer")?;
+        let imports = import_recovery::recover_pending(&root)?;
         let migrated = unit_pack::recover_migrations(&root)?;
         let recovered = adoption::recover_pending(&root)?;
         let dbpath = root.join("library.sqlite");
         let mut db = open_index_recover(&dbpath)?;
-        if !recovered.is_empty() || !migrated.is_empty() {
+        if !recovered.is_empty() || !migrated.is_empty() || !imports.affected.is_empty() {
             let ids = recovered
                 .iter()
                 .map(|r| r.unit_id.clone())
                 .chain(migrated.into_iter())
+                .chain(imports.affected.iter().cloned())
                 .collect::<Vec<_>>();
             if let Err(e) = index::invalidate_units(&db, &ids) {
                 if !index::is_corruption(&e) {
@@ -340,6 +344,13 @@ impl Library {
             lib.open_index_refresh(metadata_only)?;
         }
         adoption::finish_pending(&lib.root, &recovered)?;
+        lib.last_refresh.warnings.extend(imports.warnings.iter()
+            .filter(|warning|!import_recovery::is_nonblocking_notice(warning)).cloned());
+        lib.last_refresh.warnings.sort();
+        lib.last_refresh.warnings.dedup();
+        lib.warnings.extend(imports.warnings);
+        lib.warnings.sort();
+        lib.warnings.dedup();
         for recovery in &recovered {
             if !recovery.adopted {
                 lib.warnings.push(format!("canonical adoption for {} rolled back; staged evidence preserved in recovery/rolled-back",recovery.unit_id));
@@ -359,6 +370,7 @@ impl Library {
     }
     pub fn unit_path(&self, id: &str) -> Result<PathBuf> {
         validate_id(id)?;
+        import_recovery::guard_unit(&self.root,id)?;
         let p = self.root.join("units").join(id);
         checked_dir(&p)?;
         Ok(p)
@@ -401,6 +413,7 @@ impl Library {
         check()?;
         validate_id(id)?;
         let id = id.to_owned();
+        import_recovery::guard_unit(&self.root,&id)?;
         let target = self.root.join("units").join(&id);
         let ensure_absent = || -> Result<()> {
             match fs::symlink_metadata(&target) {
@@ -461,6 +474,7 @@ impl Library {
     /// Indexed IDs of native units, including tombstones. The caller must verify each
     /// unit inventory before transport; corrupt/blocked entries are not silently skipped.
     pub fn list_unit_ids(&self) -> Result<Vec<String>> {
+        import_recovery::guard_sync(&self.root)?;
         let status = self.index_status()?;
         let derived_only = self.projection_has_only_verified_derived_source_warnings()?;
         ensure!(
@@ -469,7 +483,7 @@ impl Library {
         );
         if !derived_only {
             ensure!(
-                self.warnings.is_empty(),
+                self.warnings.iter().all(|w|import_recovery::is_nonblocking_notice(w)),
                 "index contains blocked unit warnings; reconcile before syncing"
             );
         }
@@ -1264,13 +1278,37 @@ impl Library {
     /// Rebuild the disposable projection from authority. Damaged units are reported and
     /// healthy units still indexed, never overwritten or removed.
     pub fn rebuild_index(&mut self) -> Result<()> {
-        self.last_refresh = index::refresh(&mut self.db, &self.root, true)?;
-        self.warnings = self.last_refresh.warnings.clone();
+        let report=self.refresh_projection(true)?;
         ensure!(
-            self.warnings.is_empty(),
+            report.warnings.is_empty(),
             "some units could not be indexed: {}",
-            self.warnings.join("; ")
+            report.warnings.join("; ")
         );
+        Ok(())
+    }
+    /// Review the complete actual current authority without trusting an
+    /// ambiguous/malformed pending import receipt.
+    pub fn review_pending_import(&self,id:&str)->Result<ImportRecoveryReview>{
+        import_recovery::review_current(&self.root,id)
+    }
+    /// Owner adopts this precise fully verified version instead of the
+    /// unknown intended original; preserve the old receipt verbatim.
+    pub fn accept_reviewed_pending_import(&mut self,id:&str,inventory_sha256:&str)->Result<ImportRecoveryReview>{
+        ensure!(!self.private_import_stage,"owner recovery requires destination writer");
+        let review=import_recovery::accept_current(&self.root,id,inventory_sha256)?;
+        index::invalidate_units(&self.db,&[id.to_owned()])?;
+        self.refresh_projection(false)?;
+        Ok(review)
+    }
+
+    /// Explicitly resolve an unpublished initial-import collision. Both the
+    /// retained private stage and the existing same-ID canonical authority
+    /// undergo independent complete verification; no original files move.
+    pub fn resolve_unpublished_import_collision(&mut self,id:&str)->Result<()> {
+        ensure!(!self.private_import_stage,"collision recovery requires destination writer");
+        import_recovery::resolve_unpublished_collision(&self.root,id)?;
+        index::invalidate_units(&self.db,&[id.to_owned()])?;
+        self.refresh_projection(false)?;
         Ok(())
     }
     fn open_index_refresh(&mut self, metadata_only: bool) -> Result<()> {
@@ -1336,6 +1374,7 @@ impl Library {
         inventory: BTreeMap<String, StoredFile>,
     ) -> Result<String> {
         let unit = self.root.join("units").join(&latest.id);
+        let exact_restoration=import_recovery::prepare_quarantine_restore(&self.root,&stage.path,&latest,&inventory)?;
         if unit.exists() {
             let (current, existing) = verify_directory(&unit)?;
             if existing == inventory {
@@ -1376,6 +1415,13 @@ impl Library {
         }
         sync_tree_directories(&stage.path)?;
         self.begin_mutation()?;
+        if let Some(receipt)=exact_restoration {
+            import_recovery::install_exact_restoration(&stage.path,&unit)?;
+            sync_dir(&self.root.join("units"))?;
+            import_recovery::verify_and_resolve_restoration(&self.root,&receipt)?;
+            self.project(&latest)?;
+            return Ok(latest.id);
+        }
         fs::rename(&stage.path, &unit)?;
         sync_dir(&self.root.join("units"))?;
         self.project(&latest)?;

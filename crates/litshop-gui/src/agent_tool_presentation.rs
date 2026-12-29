@@ -31,6 +31,7 @@ pub(super) const TOOLS:&[ToolPresentation]=&[
     tool!("get_verified_excerpt",Source,"agent.tool.excerpt","quote"),
     tool!("get_attachment_info",Source,"agent.tool.attachment","attachment"),
     tool!("get_attachment_excerpt",Source,"agent.tool.attachment-text","document"),
+    tool!("read_pdf_region",Source,"agent.tool.pdf-region","search"),
     tool!("verify_evidence_note",Source,"agent.tool.evidence-verify","check"),
     tool!("find_attachment_text",Source,"agent.tool.attachment-find","search"),
     tool!("complete",Research,"lifecycle.complete","check"),

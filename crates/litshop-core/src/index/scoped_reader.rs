@@ -174,6 +174,7 @@ fn read_exact(
     keys: Option<&BTreeSet<String>>,
 ) -> Result<(UnitManifest, usize)> {
     validate_id(&c.id)?;
+    import_recovery::guard_unit(root,&c.id)?;
     let unit = root.join("units").join(&c.id);
     // Same authoritative current-head checks as load_current_digest(None).
     // Require exact committed digest before returning any content, and

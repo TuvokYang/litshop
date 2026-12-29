@@ -9063,6 +9063,12 @@
     "compact": "同意",
     "full": "确认将当前库合并到所选目标库"
   },
+  "study.todo.history": {"compact": "历史", "full": "待办历史"},
+  "study.todo.history.created": {"compact": "创建", "full": "创建"},
+  "study.todo.history.renamed": {"compact": "改名", "full": "改名"},
+  "study.todo.history.completed": {"compact": "完成", "full": "完成"},
+  "study.todo.history.reopened": {"compact": "重开", "full": "重开"},
+  "study.todo.history.error": {"compact": "错误", "full": "历史已变更或无法验证。待办已修改时，请关闭后重新打开。"},
   "study.todo.add": {
     "compact": "添加",
     "full": "添加"
@@ -10146,6 +10152,7 @@
     "compact": "核验",
     "full": "核验笔记证据凭证"
   },
+  "agent.tool.pdf-region": {"compact": "区域", "full": "读取原始PDF指定区域的文字"},
   "agent.tool.attachment-find": {"compact": "定位", "full": "定位附件中的精确证据文本"},
   "duplicate.finder": {"compact": "查重", "full": "重复文献"},
   "duplicate.scanning": {"compact": "扫描", "full": "扫描重复文献"},
@@ -10211,5 +10218,7 @@
   "recovery-history.checksum": {"compact": "校验", "full": "报告内容校验通过（非签名）"},
   "recovery-history.candidate": {"compact": "候选", "full": "记录候选：{candidate}"},
   "recovery-history.unstarted": {"compact": "未始", "full": "未开始文献"},
-  "recovery-history.detail-bound": {"compact": "部分", "full": "仅显示前100个ID，完整记录保留。"}
+  "recovery-history.detail-bound": {"compact": "部分", "full": "仅显示前100个ID，完整记录保留。"},
+  "dynamic.sync.adaptive-chunk": {"compact": "分片", "full": "数据分片调整至 ≤ {mib} MiB · HTTP 413 {count} 次"},
+  "dynamic.sync.adaptive-chunk-retained": {"compact": "分片", "full": "沿用已保留的分片上限 {mib} MiB"}
 }
