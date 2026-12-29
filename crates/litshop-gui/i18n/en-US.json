@@ -63,6 +63,26 @@
     "compact": "History",
     "full": "Read the reviewed reference history"
   },
+  "workspace.review.create": {
+    "compact": "Create",
+    "full": "Create file"
+  },
+  "workspace.review.replace": {
+    "compact": "Replace",
+    "full": "Replace file"
+  },
+  "workspace.review.before": {
+    "compact": "Before",
+    "full": "Before"
+  },
+  "workspace.review.after": {
+    "compact": "After",
+    "full": "After"
+  },
+  "workspace.review.remaining": {
+    "compact": "Review",
+    "full": "Review all rows to confirm"
+  },
   "workspace.review.scope": {
     "compact": "Workspace",
     "full": "Workspace"

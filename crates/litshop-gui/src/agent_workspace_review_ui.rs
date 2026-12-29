@@ -167,6 +167,11 @@ struct WorkspaceMutationDialog{
     owner:DialogOwner<AgentWindow>,
     review:ReviewView,
     rows:Vec<String>,
+    seen:Vec<bool>,
+    target:String,
+    operation:(&'static str,&'static str),
+    before:String,
+    after:String,
     decided:bool,
 }
 impl WorkspaceMutationDialog{
@@ -186,14 +191,31 @@ impl WorkspaceMutationDialog{
             });
             if !matches!(still,Ok(true)){break;}
         }).detach();
-        // Use conservative fixed-width wrapping so the entire visible
-        // row fits the minimum native dialog width, including CJK glyphs.
-        let rows=visual_lines(&review.exact,40);
-        Self{owner,review,rows,decided:false}
+        // The exact raw review remains independently scrollable; target
+        // and digest summary put the actual operation ahead of identifiers.
+        let parsed:Value=serde_json::from_str(&review.exact).expect("exact reviewed document");
+        let receipt=&parsed["receipt"];
+        let operation=match receipt["kind"].as_str(){
+            Some("create")=>("add","workspace.review.create"),
+            Some("replace")=>("compose","workspace.review.replace"),
+            Some("delete")=>("trash","agent.tool.workspace-delete"),
+            Some("restore")=>("history","agent.tool.workspace-restore"),
+            Some("create_directory")=>("folder-add","agent.tool.workspace-mkdir"),
+            _=>("shield","workspace.review.action")
+        };
+        let target=agent_review_view::exact_json(&receipt["target"]);
+        let before=receipt["before_sha256"].as_str().unwrap_or("—").to_owned();
+        let after=receipt["after_sha256"].as_str().unwrap_or("—").to_owned();
+        // 62 ASCII characters fit the minimum 560px dialog at small text
+        // size with a conservative CJK double-width calculation.
+        let rows=visual_lines(&review.exact,62);
+        let seen=vec![false;rows.len()];
+        Self{owner,review,rows,seen,target,operation,before,after,decided:false}
     }
     fn decide(&mut self,approved:bool,window:&mut Window,cx:&mut Context<Self>){
         // Local owner model performs the final token check. Revoke/expiry
         // invalidates the gate even while the child window is visible.
+        let approved=approved&&self.review.current()&&self.seen.iter().all(|shown|*shown);
         let token=self.review.token.clone();
         self.decided=matches!(self.owner.update_entity(cx,|owner,cx|{
             let result=owner.workspace_reviews.decide(&token,approved);
@@ -209,21 +231,35 @@ impl Drop for WorkspaceMutationDialog {
 impl Render for WorkspaceMutationDialog{
     fn render(&mut self,_window:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
         let available=self.review.current();
+        let all_seen=self.seen.iter().all(|shown|*shown);
+        let target=self.target.clone();
         div().size_full().min_h_0().flex().flex_col().p_3().gap_2().bg(rgb(ds::SURFACE))
             .child(div().flex().items_center().gap_2()
-                .child(ds::icon("shield",ds::ACCENT,20.))
-                .child(heading(i18n::text("workspace.review.action"))))
-            .child(muted(i18n::text(if available{"workspace.review.warning"}else{"workspace.review.expired"})))
+                .child(ds::icon(self.operation.0,ds::ACCENT,20.))
+                .child(heading(i18n::text(self.operation.1)))
+                .child(div().id("workspace-mutation-target").flex_1().min_w_0().truncate().text_sm().child(self.target.clone())
+                    .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(target.clone()).build(window,cx))))
+            .child(div().flex().flex_col().gap_1().text_xs().text_color(rgb(ds::MUTED))
+                .child(div().flex().items_center().gap_2().child(i18n::text("workspace.review.before")).child(self.before.clone()))
+                .child(div().flex().items_center().gap_2().child(i18n::text("workspace.review.after")).child(self.after.clone())))
+            .children((!available).then(||muted(i18n::text("workspace.review.expired"))))
             .child(div().flex_1().min_h_0().w_full().border_1().border_color(rgb(ds::LINE)).rounded_md().p_2()
                 .child(gpui::uniform_list("workspace-mutation-exact",self.rows.len(),
                     cx.processor(|this:&mut Self,range:std::ops::Range<usize>,_,_|{
-                        range.map(|i|div().w_full().h(px(20.)).font_family("monospace").text_sm().child(this.rows[i].clone())).collect::<Vec<_>>()
+                        // Native list renders only bounded visible rows.
+                        // A long review cannot be confirmed without displaying
+                        // each row; jumping over unseen data does not enable it.
+                        for i in range.clone(){this.seen[i]=true;}
+                        range.map(|i|div().w_full().h(px(20.)).font_family("monospace").text_xs().child(this.rows[i].clone())).collect::<Vec<_>>()
                     })).size_full().min_h_0()))
             .child(div().flex().items_center().justify_end().gap_2()
                 .child(ds::action("workspace-review-deny","close",i18n::action("agent.deny"),true)
                     .on_click(cx.listener(|this,_,window,cx|this.decide(false,window,cx))))
-                .children(available.then(||ds::action("workspace-review-approve","check",i18n::action("research.write.confirm"),true)
-                    .bg(rgb(ds::SELECTED)).on_click(cx.listener(|this,_,window,cx|this.decide(true,window,cx))))))
+                .children((available&&!all_seen).then(||muted(i18n::text("workspace.review.remaining"))))
+                .children(available.then(||{
+                    let action=ds::action("workspace-review-approve","check",i18n::action("research.write.confirm"),true);
+                    if all_seen{action.bg(rgb(ds::SELECTED)).on_click(cx.listener(|this,_,window,cx|this.decide(true,window,cx)))}else{action.opacity(0.45)}
+                })))
     }
 }
 

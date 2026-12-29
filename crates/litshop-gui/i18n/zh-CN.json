@@ -63,6 +63,26 @@
     "compact": "历史",
     "full": "读取已审阅引用的保留历史"
   },
+  "workspace.review.create": {
+    "compact": "创建",
+    "full": "创建文件"
+  },
+  "workspace.review.replace": {
+    "compact": "替换",
+    "full": "替换文件"
+  },
+  "workspace.review.before": {
+    "compact": "之前",
+    "full": "修改前"
+  },
+  "workspace.review.after": {
+    "compact": "之后",
+    "full": "修改后"
+  },
+  "workspace.review.remaining": {
+    "compact": "审阅",
+    "full": "审阅全部内容后确认"
+  },
   "workspace.review.scope": {
     "compact": "空间",
     "full": "授权项目工作区"

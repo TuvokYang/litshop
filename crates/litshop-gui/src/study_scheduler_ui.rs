@@ -2,7 +2,7 @@
 //! opening the board. The exact task revision and outbound prompt are reviewed
 //! separately for each ready attempt; independent tasks can run concurrently.
 use super::*;
-use gpui_component::Disableable;
+use crate::owned_dialog::{self, DialogOwner, DialogSpec};
 use litshop_research::{
     study_project::{ReferenceStatus, StudyProject, StudySnapshot as ProjectSnapshot},
     study_scheduler::{StudyEvent, StudySnapshot, StudyStore, StudyTask, TaskSpec, TaskStatus},
@@ -34,6 +34,7 @@ struct MutationReview {
     reason: Entity<InputState>,
 }
 /// A local, single-attempt draft. Opening the chooser grants nothing.
+#[derive(Clone)]
 struct TaskGrantForm {
     task_id: String,
     task_revision: u64,
@@ -189,6 +190,15 @@ pub(super) struct SchedulerUi {
     error: Option<String>,
 }
 impl SchedulerUi {
+    fn clear_attempt_review(&mut self) {
+        // Dropping the receiver cancels an unapproved preparation. It has
+        // not issued a lease or opened an agent process.
+        self.pending = None;
+        self.grant_form = None;
+        self.review = None;
+        self.review_token = None;
+        self.grant_review = None;
+    }
     pub(super) fn is_open(&self) -> bool {
         self.root.is_some()
     }
@@ -608,6 +618,29 @@ impl AgentWindow {
     /// Prepare an exact launch for a single task. The ordinary Run action
     /// deliberately has no tool authority. Only the separate chooser can
     /// submit a nonempty, task/profile/project-bound selection.
+    fn task_attempt_dialog(
+        &mut self,
+        grants: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        if grants {
+            self.task_open_grants()?;
+        } else {
+            self.task_prepare_review()?;
+        }
+        let opened = owned_dialog::open(
+            window,
+            cx,
+            DialogSpec::new(i18n::text("study.task.grant-tools"), 820., 620.).min_size(760., 480.),
+            |owner, _, cx| TaskAttemptDialog::new(owner, cx),
+        );
+        if let Err(e) = opened {
+            self.scheduler_ui.clear_attempt_review();
+            return Err(e);
+        }
+        Ok(())
+    }
     fn task_prepare_review(&mut self) -> Result<()> {
         self.task_prepare_review_inner(None)
     }
@@ -861,18 +894,7 @@ impl AgentWindow {
                     &[("count", state.active_count().to_string())],
                 ))
             }));
-        let body = if state.pending.is_some() {
-            div()
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(muted(i18n::text("study.task.preparing")))
-        } else if let Some(review) = &state.review {
-            self.render_task_launch_review(review, cx)
-        } else if let Some(form) = &state.grant_form {
-            self.render_task_grants(form, cx)
-        } else if let Some(f) = &state.form {
+        let body = if let Some(f) = &state.form {
             self.render_task_form(f, cx)
         } else if let Some(m) = &state.mutation {
             self.render_task_mutation(m, cx)
@@ -1237,9 +1259,9 @@ impl AgentWindow {
                     }))
                     .children((t.status == TaskStatus::Pending).then(|| {
                         act("task-run", "send", "study.task.run", can_run).on_click(cx.listener(
-                            move |this, _, _, cx| {
+                            move |this, _, window, cx| {
                                 if can_run {
-                                    let r = this.task_prepare_review();
+                                    let r = this.task_attempt_dialog(false, window, cx);
                                     this.scheduler_ui.report(r);
                                     cx.notify();
                                 }
@@ -1253,13 +1275,15 @@ impl AgentWindow {
                             "study.task.grant-tools",
                             can_run,
                         )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if can_run {
-                                let result = this.task_open_grants();
-                                this.scheduler_ui.report(result);
-                                cx.notify();
-                            }
-                        }))
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| {
+                                if can_run {
+                                    let result = this.task_attempt_dialog(true, window, cx);
+                                    this.scheduler_ui.report(result);
+                                    cx.notify();
+                                }
+                            },
+                        ))
                     }))
                     .children((t.status == TaskStatus::Pending).then(|| {
                         act("task-cancel", "close", "study.task.cancel", idle).on_click(
@@ -1340,106 +1364,6 @@ impl AgentWindow {
                             .map(|o| text_block("study.task.output", o)),
                     ),
             )
-    }
-    fn render_task_grants(&self, form: &TaskGrantForm, cx: &mut Context<Self>) -> Div {
-        let rows = selectable_tools(&form.profile);
-        let literature = rows
-            .iter()
-            .any(|r| r.domain == GrantDomain::Literature && form.selected_tools.contains(r.name));
-        let mut refs = BTreeMap::new();
-        for v in form
-            .snapshot
-            .references
-            .iter()
-            .filter_map(|r| r.current())
-            .filter(|v| v.status == ReferenceStatus::Attached)
-        {
-            refs.entry(v.literature.unit_id.clone())
-                .or_insert_with(|| v.literature.title.clone());
-        }
-        let page = form.page;
-        let pages = refs.len().div_ceil(PAGE).max(1);
-        let ready = grant_options(form).is_ok();
-        let mut groups = div().flex().flex_col().gap_2();
-        for (domain, key) in [
-            (GrantDomain::Project, "study.task.grant-project"),
-            (GrantDomain::Literature, "study.task.grant-literature"),
-            (GrantDomain::Workspace, "study.task.grant-workspace"),
-        ] {
-            let group = rows
-                .iter()
-                .filter(|r| r.domain == domain)
-                .collect::<Vec<_>>();
-            if group.is_empty() {
-                continue;
-            }
-            groups = groups.child(heading(i18n::text(key))).child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .children(group.into_iter().map(|row| {
-                        let name = row.name;
-                        let selected = form.selected_tools.contains(name);
-                        let title = format!(
-                            "{} · {}",
-                            name,
-                            i18n::compact(if row.write {
-                                "study.task.grant-write"
-                            } else {
-                                "study.task.grant-read"
-                            })
-                        );
-                        ds::action(
-                            SharedString::from(format!("task-grant-{name}")),
-                            if selected { "check" } else { "add" },
-                            i18n::selected(i18n::data(title), selected),
-                            true,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if let Some(draft) = this.scheduler_ui.grant_form.as_mut() {
-                                if !draft.selected_tools.remove(name) {
-                                    draft.selected_tools.insert(name.into());
-                                }
-                                if !selectable_tools(&draft.profile).iter().any(|r| {
-                                    r.domain == GrantDomain::Literature
-                                        && draft.selected_tools.contains(r.name)
-                                }) {
-                                    draft.selected_refs.clear();
-                                }
-                                cx.notify();
-                            }
-                        }))
-                    })),
-            );
-        }
-        div().flex_1().min_h_0().min_w_0().flex().flex_col()
-            .child(div().id("task-grants-scroll").flex_1().min_h_0().overflow_y_scroll().p_3().flex().flex_col().gap_2()
-                .child(heading(i18n::text("study.task.grant-choose")))
-                .child(muted(format!("{} · r{} · {} · r{}",approval_visible(&form.profile.name),form.profile.revision,form.task_id,form.task_revision)))
-                .child(muted(format!("{} · {} · r{}",approval_visible(&form.project.name),form.project.id,form.project.generation)))
-                .child(muted(i18n::text("study.task.grant-hint")))
-                .child(groups)
-                .children(literature.then(||div().flex().flex_col().gap_2().border_t_1().border_color(rgb(ds::LINE)).pt_2()
-                    .child(div().flex().items_center().gap_2().flex_wrap().child(heading(i18n::text("study.task.grant-refs"))).child(muted(format!("{} / {}",form.selected_refs.len(),refs.len())))
-                        .child(act("task-grant-ref-all","check","study.task.grant-all",!refs.is_empty()&&refs.len()<=litshop_research::MAX_RESEARCH_SCOPE_ITEMS).on_click(cx.listener(|this,_,_,cx|{
-                            if let Some(f)=this.scheduler_ui.grant_form.as_mut(){let ids=attached_ref_ids(&f.snapshot);if ids.len()<=litshop_research::MAX_RESEARCH_SCOPE_ITEMS{f.selected_refs=ids;cx.notify();}}
-                        })))
-                        .child(act("task-grant-ref-clear","close","study.task.grant-clear",true).on_click(cx.listener(|this,_,_,cx|{if let Some(f)=this.scheduler_ui.grant_form.as_mut(){f.selected_refs.clear();cx.notify();}}))))
-                    .children(refs.iter().enumerate().skip(page*PAGE).take(PAGE).map(|(index,(id,title))|{
-                        let id=id.clone();let selected=form.selected_refs.contains(&id);let id_label=id.clone();
-                        div().min_w_0().flex().items_center().gap_2().child(ds::action(("task-grant-reference",index),if selected{"check"}else{"add"},i18n::selected(i18n::action("study.task.grant-ref-select"),selected),true).on_click(cx.listener(move|this,_,_,cx|{
-                            if let Some(f)=this.scheduler_ui.grant_form.as_mut(){if !f.selected_refs.remove(&id)&&f.selected_refs.len()<litshop_research::MAX_RESEARCH_SCOPE_ITEMS{f.selected_refs.insert(id.clone());}cx.notify();}
-                        }))).child(div().min_w_0().flex_1().text_sm().child(approval_visible(title))).child(div().text_xs().text_color(rgb(ds::MUTED)).child(id_label))
-                    }))
-                    .children((pages>1).then(||div().flex().justify_center().items_center().gap_1()
-                        .child(act("task-grant-prev","chevron-left","study.previous",page>0).on_click(cx.listener(|this,_,_,cx|{if let Some(f)=this.scheduler_ui.grant_form.as_mut(){f.page=f.page.saturating_sub(1);cx.notify();}})))
-                        .child(muted(format!("{}/{}",page+1,pages)))
-                        .child(act("task-grant-next","chevron-right","study.next",page+1<pages).on_click(cx.listener(move|this,_,_,cx|{if let Some(f)=this.scheduler_ui.grant_form.as_mut(){f.page=(f.page+1).min(pages-1);cx.notify();}})))))))
-                .child(muted(i18n::text("study.task.grant-mutation-hint"))))
-            .child(div().h(px(48.)).p_2().flex().items_center().justify_end().gap_2().border_t_1().border_color(rgb(ds::LINE))
-                .child(act("task-grants-deny","close","study.cancel",true).on_click(cx.listener(|this,_,_,cx|{this.scheduler_ui.grant_form=None;this.scheduler_ui.error=None;cx.notify();})))
-                .child(act("task-grants-review","shield","study.task.grant-review",ready).on_click(cx.listener(|this,_,_,cx|{let r=this.task_prepare_grants();this.scheduler_ui.report(r);cx.notify();}))))
     }
     fn render_task_form(&self, f: &TaskForm, cx: &mut Context<Self>) -> Div {
         let state = &self.scheduler_ui;
@@ -1658,160 +1582,6 @@ impl AgentWindow {
                     ),
             )
     }
-    fn render_task_launch_review(&self, r: &StudyAttemptReview, cx: &mut Context<Self>) -> Div {
-        let task = r.task();
-        let token = self
-            .scheduler_ui
-            .review_token
-            .as_ref()
-            .expect("attempt review token")
-            .clone();
-        let deny_token = token.clone();
-        let launch = r.launch();
-        let profile = launch.profile();
-        div()
-            .flex_1()
-            .min_h_0()
-            .min_w_0()
-            .flex()
-            .flex_col()
-            .child(
-                div()
-                    .id("task-launch-review-scroll")
-                    .overflow_y_scroll()
-                    .flex_1()
-                    .min_h_0()
-                    .p_3()
-                    .flex()
-                    .flex_col()
-                    .gap_3()
-                    .child(heading(i18n::text("study.task.launch-review")))
-                    .child(text_block("study.task.title", &task.title))
-                    .child(muted(format!("{} · r{}", task.id, task.revision)))
-                    .child(text_block(
-                        "study.task.profile",
-                        &format!("{} · {} · r{}", profile.name, profile.id, profile.revision),
-                    ))
-                    .child(text_block(
-                        "study.task.program",
-                        &launch.program().to_string_lossy(),
-                    ))
-                    .child(text_block("study.task.hash", launch.sha256()))
-                    .child(text_block(
-                        "study.task.args",
-                        &serde_json::to_string_pretty(&profile.args).unwrap_or_default(),
-                    ))
-                    .children(launch.auxiliary_hashes().iter().map(|(path, sha)| {
-                        text_block(
-                            "study.task.auxiliary",
-                            &format!("{}\n{}", path.display(), sha),
-                        )
-                    }))
-                    .child(text_block(
-                        "study.task.options",
-                        &serde_json::to_string_pretty(&profile.config_choices).unwrap_or_default(),
-                    ))
-                    .child(text_block(
-                        "study.task.timeout",
-                        &profile.timeout_seconds.to_string(),
-                    ))
-                    .child(text_block("study.task.route", &launch.network_summary()))
-                    .child(text_block(
-                        "study.task.auth",
-                        &format!(
-                            "{}\n{}: {}\n{}: {}",
-                            if r.allows_profile_auth() {
-                                i18n::text("study.task.auth-allowed")
-                            } else {
-                                i18n::text("study.task.auth-denied")
-                            },
-                            i18n::text("study.task.env"),
-                            serde_json::to_string(&profile.environment_refs).unwrap_or_default(),
-                            i18n::text("study.task.auth-home"),
-                            profile.persistent_auth_home
-                        ),
-                    ))
-                    .children(r.research().map(|scope| {
-                        text_block(
-                            "study.task.grant-summary",
-                            &format!(
-                                "{} · {} · r{}",
-                                scope.project_root.display(),
-                                scope.project_id,
-                                scope.project_generation
-                            ),
-                        )
-                    }))
-                    .children(r.research().map(|scope| {
-                        text_block(
-                            "study.task.scope",
-                            &serde_json::to_string_pretty(&scope.owner_scope).unwrap_or_default(),
-                        )
-                    }))
-                    .children(
-                        r.research()
-                            .and_then(|scope| scope.owner_project.as_ref())
-                            .map(|v| {
-                                text_block(
-                                    "study.task.project-disclosure",
-                                    &serde_json::to_string_pretty(v).unwrap_or_default(),
-                                )
-                            }),
-                    )
-                    .children(r.research().map(|scope| {
-                        text_block("study.task.system-instructions", scope.system_prompt)
-                    }))
-                    .children(r.research().map(|scope| {
-                        text_block(
-                            "study.task.tool-definitions",
-                            &serde_json::to_string_pretty(&scope.definitions).unwrap_or_default(),
-                        )
-                    }))
-                    .child(text_block(
-                        "study.task.scope",
-                        i18n::text(if r.research().is_some() {
-                            "study.task.granted-scope-value"
-                        } else {
-                            "study.task.scope-value"
-                        }),
-                    ))
-                    .child(text_block("study.task.outbound", r.prompt()))
-                    .child(muted(i18n::text("study.task.review-hint"))),
-            )
-            .child(
-                div()
-                    .h(px(48.))
-                    .p_2()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap_2()
-                    .border_t_1()
-                    .border_color(rgb(ds::LINE))
-                    .child(
-                        act("task-review-deny", "close", "study.cancel", true).on_click(
-                            cx.listener(move |this, _, _, cx| {
-                                let result = this.task_approve_review(&deny_token, false);
-                                this.scheduler_ui.report(result);
-                                cx.notify();
-                            }),
-                        ),
-                    )
-                    .child(
-                        act(
-                            "task-review-approve",
-                            "check",
-                            "study.task.confirm-run",
-                            true,
-                        )
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            let result = this.task_approve_review(&token, true);
-                            this.scheduler_ui.report(result);
-                            cx.notify();
-                        })),
-                    ),
-            )
-    }
     fn render_task_history(&self, events: &[StudyEvent], cx: &mut Context<Self>) -> Div {
         let after = self.scheduler_ui.history_after;
         let next = events.last().map(|e| e.seq);
@@ -1898,6 +1668,631 @@ impl AgentWindow {
                     ),
             )
     }
+}
+
+/// One owned operation window covers selection, preparation and final review.
+/// The parent keeps the task board visible; all decisions run on the same
+/// generation-bound owner model. Closing never approves an attempt.
+struct TaskAttemptDialog {
+    owner: DialogOwner<AgentWindow>,
+    rows: Vec<(bool, String)>,
+    token: Option<Arc<()>>,
+}
+impl TaskAttemptDialog {
+    fn new(owner: DialogOwner<AgentWindow>, cx: &mut Context<Self>) -> Self {
+        if let Some(model) = owner.weak_entity().upgrade() {
+            cx.observe(&model, |_, _, cx| cx.notify()).detach();
+        }
+        let _ = owner.on_closed(cx, |this, _, cx| {
+            this.scheduler_ui.clear_attempt_review();
+            cx.notify();
+        });
+        Self {
+            owner,
+            rows: vec![],
+            token: None,
+        }
+    }
+    fn update_owner(&self, cx: &mut Context<Self>, f: impl FnOnce(&mut AgentWindow) -> Result<()>) {
+        let _ = self.owner.update_entity(cx, |this, cx| {
+            let r = f(this);
+            this.scheduler_ui.report(r);
+            cx.notify();
+        });
+        cx.notify();
+    }
+    fn approve(&mut self, token: Arc<()>, window: &mut Window, cx: &mut Context<Self>) {
+        if !self
+            .token
+            .as_ref()
+            .is_some_and(|current| Arc::ptr_eq(current, &token))
+        {
+            return;
+        }
+        self.update_owner(cx, move |this| this.task_approve_review(&token, true));
+        window.remove_window();
+    }
+    fn toggle(&mut self, name: &'static str, cx: &mut Context<Self>) {
+        self.update_owner(cx, move |this| {
+            if let Some(f) = this.scheduler_ui.grant_form.as_mut() {
+                if !f.selected_tools.remove(name) {
+                    f.selected_tools.insert(name.into());
+                }
+                if !selectable_tools(&f.profile).iter().any(|r| {
+                    r.domain == GrantDomain::Literature && f.selected_tools.contains(r.name)
+                }) {
+                    f.selected_refs.clear();
+                }
+            }
+            Ok(())
+        });
+    }
+    fn chooser(&self, form: &TaskGrantForm, cx: &mut Context<Self>) -> Div {
+        let rows = selectable_tools(&form.profile);
+        let literature = rows
+            .iter()
+            .any(|r| r.domain == GrantDomain::Literature && form.selected_tools.contains(r.name));
+        let mut refs = BTreeMap::new();
+        for v in form
+            .snapshot
+            .references
+            .iter()
+            .filter_map(|r| r.current())
+            .filter(|v| v.status == ReferenceStatus::Attached)
+        {
+            refs.entry(v.literature.unit_id.clone())
+                .or_insert_with(|| v.literature.title.clone());
+        }
+        let page = form.page;
+        let pages = refs.len().div_ceil(PAGE).max(1);
+        let ready = grant_options(form).is_ok();
+        let mut body = div()
+            .id("task-grants-scroll")
+            .flex_1()
+            .min_h_0()
+            .overflow_y_scroll()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(muted(format!(
+                "{} · {}",
+                approval_visible(&form.project.name),
+                approval_visible(&form.profile.name)
+            )));
+        for (domain, key) in [
+            (GrantDomain::Project, "study.task.grant-project"),
+            (GrantDomain::Literature, "study.task.grant-literature"),
+            (GrantDomain::Workspace, "study.task.grant-workspace"),
+        ] {
+            let group = rows
+                .iter()
+                .filter(|r| r.domain == domain)
+                .collect::<Vec<_>>();
+            if group.is_empty() {
+                continue;
+            }
+            body = body.child(
+                div()
+                    .border_1()
+                    .border_color(rgb(ds::LINE))
+                    .rounded_md()
+                    .p_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(label(key))
+                    .child(
+                        div()
+                            .flex()
+                            .flex_wrap()
+                            .gap_1()
+                            .children(group.into_iter().map(|row| {
+                                let name = row.name;
+                                let selected = form.selected_tools.contains(name);
+                                let key = tool_label(name);
+                                ds::action(
+                                    SharedString::from(format!("task-grant-{name}")),
+                                    if selected { "check" } else { "add" },
+                                    i18n::selected(i18n::action(key), selected),
+                                    true,
+                                )
+                                .on_click(cx.listener(move |this, _, _, cx| this.toggle(name, cx)))
+                            })),
+                    ),
+            );
+        }
+        if literature {
+            body = body.child(
+                div()
+                    .border_1()
+                    .border_color(rgb(ds::LINE))
+                    .rounded_md()
+                    .p_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .flex_wrap()
+                            .child(label("study.task.grant-refs"))
+                            .child(muted(format!(
+                                "{} / {}",
+                                form.selected_refs.len(),
+                                refs.len()
+                            )))
+                            .child(div().flex_1())
+                            .child(
+                                act(
+                                    "task-grant-ref-all",
+                                    "check",
+                                    "study.task.grant-all",
+                                    !refs.is_empty()
+                                        && refs.len() <= litshop_research::MAX_RESEARCH_SCOPE_ITEMS,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.update_owner(cx, |owner| {
+                                            if let Some(f) = owner.scheduler_ui.grant_form.as_mut()
+                                            {
+                                                let ids = attached_ref_ids(&f.snapshot);
+                                                if ids.len()
+                                                    <= litshop_research::MAX_RESEARCH_SCOPE_ITEMS
+                                                {
+                                                    f.selected_refs = ids;
+                                                }
+                                            }
+                                            Ok(())
+                                        })
+                                    },
+                                )),
+                            )
+                            .child(
+                                act(
+                                    "task-grant-ref-clear",
+                                    "close",
+                                    "study.task.grant-clear",
+                                    true,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.update_owner(cx, |owner| {
+                                            if let Some(f) = owner.scheduler_ui.grant_form.as_mut()
+                                            {
+                                                f.selected_refs.clear();
+                                            }
+                                            Ok(())
+                                        })
+                                    },
+                                )),
+                            ),
+                    )
+                    .children(refs.iter().enumerate().skip(page * PAGE).take(PAGE).map(
+                        |(index, (id, title))| {
+                            let id = id.clone();
+                            let selected = form.selected_refs.contains(&id);
+                            div()
+                                .min_w_0()
+                                .flex()
+                                .items_center()
+                                .gap_2()
+                                .child(
+                                    ds::action(
+                                        ("task-grant-reference", index),
+                                        if selected { "check" } else { "add" },
+                                        i18n::selected(
+                                            i18n::action("study.task.grant-ref-select"),
+                                            selected,
+                                        ),
+                                        true,
+                                    )
+                                    .on_click(cx.listener(
+                                        move |this, _, _, cx| {
+                                            let id = id.clone();
+                                            this.update_owner(cx, move |owner| {
+                                                if let Some(f) =
+                                                    owner.scheduler_ui.grant_form.as_mut()
+                                                {
+                                                    if !f.selected_refs.remove(&id)
+                                                    && f.selected_refs.len()
+                                                        < litshop_research::MAX_RESEARCH_SCOPE_ITEMS
+                                                {
+                                                    f.selected_refs.insert(id);
+                                                }
+                                                }
+                                                Ok(())
+                                            });
+                                        },
+                                    )),
+                                )
+                                .child(
+                                    div()
+                                        .min_w_0()
+                                        .flex_1()
+                                        .text_sm()
+                                        .truncate()
+                                        .child(approval_visible(title)),
+                                )
+                        },
+                    ))
+                    .children((pages > 1).then(|| {
+                        div()
+                            .flex()
+                            .justify_center()
+                            .items_center()
+                            .gap_1()
+                            .child(
+                                act(
+                                    "task-grant-prev",
+                                    "chevron-left",
+                                    "study.previous",
+                                    page > 0,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.update_owner(cx, |owner| {
+                                            if let Some(f) = owner.scheduler_ui.grant_form.as_mut()
+                                            {
+                                                f.page = f.page.saturating_sub(1);
+                                            }
+                                            Ok(())
+                                        })
+                                    },
+                                )),
+                            )
+                            .child(muted(format!("{}/{}", page + 1, pages)))
+                            .child(
+                                act(
+                                    "task-grant-next",
+                                    "chevron-right",
+                                    "study.next",
+                                    page + 1 < pages,
+                                )
+                                .on_click(cx.listener(
+                                    move |this, _, _, cx| {
+                                        this.update_owner(cx, move |owner| {
+                                            if let Some(f) = owner.scheduler_ui.grant_form.as_mut()
+                                            {
+                                                f.page = (f.page + 1).min(pages - 1);
+                                            }
+                                            Ok(())
+                                        })
+                                    },
+                                )),
+                            )
+                    })),
+            );
+        }
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(body)
+            .child(muted(i18n::text("study.task.grant-mutation-hint")))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        act("task-grants-deny", "close", "study.cancel", true)
+                            .on_click(cx.listener(|_, _, window, _| window.remove_window())),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        act(
+                            "task-grants-review",
+                            "shield",
+                            "study.task.grant-review",
+                            ready,
+                        )
+                        .when(ready, |el| el.bg(rgb(ds::SELECTED)))
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.update_owner(cx, AgentWindow::task_prepare_grants)
+                        })),
+                    )
+                    .child(div().flex_1()),
+            )
+    }
+    fn review_body(&self, cx: &mut Context<Self>) -> Div {
+        let token = self.token.clone().expect("exact rendered attempt token");
+        div()
+            .flex_1()
+            .min_h_0()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .border_1()
+                    .border_color(rgb(ds::LINE))
+                    .rounded_md()
+                    .p_2()
+                    .child(
+                        gpui::uniform_list(
+                            "task-attempt-review-rows",
+                            self.rows.len(),
+                            cx.processor(|this: &mut Self, range: std::ops::Range<usize>, _, _| {
+                                range
+                                    .map(|i| {
+                                        let (heading, text) = &this.rows[i];
+                                        div()
+                                            .w_full()
+                                            .h(px(20.))
+                                            .text_sm()
+                                            .font_family("monospace")
+                                            .when(*heading, |d| {
+                                                d.text_color(rgb(ds::ACCENT))
+                                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                            })
+                                            .child(text.clone())
+                                    })
+                                    .collect::<Vec<_>>()
+                            }),
+                        )
+                        .size_full()
+                        .min_h_0(),
+                    ),
+            )
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        act("task-review-deny", "close", "study.cancel", true)
+                            .on_click(cx.listener(|_, _, window, _| window.remove_window())),
+                    )
+                    .child(div().flex_1())
+                    .child(
+                        act(
+                            "task-review-approve",
+                            "check",
+                            "study.task.confirm-run",
+                            true,
+                        )
+                        .bg(rgb(ds::SELECTED))
+                        .on_click(cx.listener(
+                            move |this, _, window, cx| this.approve(token.clone(), window, cx),
+                        )),
+                    ),
+            )
+    }
+}
+impl Render for TaskAttemptDialog {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let model = self.owner.weak_entity().upgrade();
+        let (pending, form, error, review) = if let Some(model) = model {
+            let state = &model.read(cx).scheduler_ui;
+            let review = state
+                .review_token
+                .as_ref()
+                .zip(state.review.as_ref())
+                .map(|(t, r)| {
+                    let changed = self.token.as_ref().is_none_or(|old| !Arc::ptr_eq(old, t));
+                    (t.clone(), changed.then(|| attempt_review_rows(r)))
+                });
+            (
+                state.pending.is_some(),
+                state.grant_form.clone(),
+                state.error.clone(),
+                review,
+            )
+        } else {
+            (false, None, None, None)
+        };
+        if let Some((token, rows)) = review {
+            self.token = Some(token);
+            if let Some(rows) = rows {
+                self.rows = rows;
+            }
+        } else {
+            self.token = None;
+            self.rows.clear();
+        }
+        let title = if self.token.is_some() {
+            "study.task.launch-review"
+        } else {
+            "study.task.grant-choose"
+        };
+        let body = if let Some(form) = form {
+            self.chooser(&form, cx)
+        } else if self.token.is_some() {
+            self.review_body(cx)
+        } else if pending {
+            div()
+                .flex_1()
+                .min_h_0()
+                .flex()
+                .flex_col()
+                .child(
+                    div()
+                        .flex_1()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(muted(i18n::text("study.task.preparing"))),
+                )
+                .child(
+                    div().flex().items_center().child(
+                        act("task-attempt-cancel-prepare", "close", "study.cancel", true)
+                            .on_click(cx.listener(|_, _, w, _| w.remove_window())),
+                    ),
+                )
+        } else {
+            div()
+                .flex_1()
+                .flex()
+                .flex_col()
+                .justify_end()
+                .items_start()
+                .child(
+                    act("task-attempt-close", "close", "study.cancel", true)
+                        .on_click(cx.listener(|_, _, w, _| w.remove_window())),
+                )
+        };
+        div()
+            .size_full()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .p_3()
+            .gap_2()
+            .bg(rgb(ds::SURFACE))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(ds::icon("shield", ds::ACCENT, 20.))
+                    .child(heading(i18n::text(title))),
+            )
+            .children(error.map(|e| {
+                div()
+                    .text_sm()
+                    .text_color(rgb(ds::DANGER))
+                    .child(full_text(&e))
+            }))
+            .child(body)
+    }
+}
+fn tool_label(name: &str) -> &'static str {
+    match name {
+        "get_study_project" => "agent.tool.study-project",
+        "list_study_references" => "agent.tool.study-list",
+        "get_study_reference" => "agent.tool.study-reference",
+        "search_library" => "agent.tool.search",
+        "get_item" => "agent.tool.item",
+        "get_verified_excerpt" => "agent.tool.excerpt",
+        "get_attachment_info" => "agent.tool.attachment",
+        "get_attachment_excerpt" => "agent.tool.attachment-text",
+        "list_workspace" => "agent.tool.workspace-list",
+        "read_workspace_file" => "agent.tool.workspace-read",
+        "list_workspace_transactions" => "agent.tool.workspace-history",
+        "create_workspace_directory" => "agent.tool.workspace-mkdir",
+        "write_workspace_file" => "agent.tool.workspace-write",
+        "delete_workspace_file" => "agent.tool.workspace-delete",
+        "restore_workspace_file" => "agent.tool.workspace-restore",
+        _ => "study.task.grant-tools",
+    }
+}
+/// Visible exact content with conservative width fitting 760px minimum,
+/// Unicode double-width handling and reversible escapings. No truncation.
+fn attempt_review_rows(r: &StudyAttemptReview) -> Vec<(bool, String)> {
+    let mut rows = Vec::new();
+    let mut add = |key: &str, value: &str| {
+        rows.push((true, i18n::text(key).to_string()));
+        for raw in value.split('\n') {
+            let line = approval_visible(raw);
+            let mut out = String::new();
+            let mut width = 0;
+            for c in line.chars() {
+                let w = if c.is_ascii() { 1 } else { 2 };
+                if width + w > 64 && !out.is_empty() {
+                    rows.push((false, std::mem::take(&mut out)));
+                    width = 0;
+                }
+                out.push(c);
+                width += w;
+            }
+            rows.push((false, out));
+        }
+        rows.push((false, String::new()));
+    };
+    let task = r.task();
+    let launch = r.launch();
+    let profile = launch.profile();
+    add(
+        "study.task.title",
+        &format!("{}\n{} · r{}", task.title, task.id, task.revision),
+    );
+    add(
+        "study.task.profile",
+        &format!("{} · {} · r{}", profile.name, profile.id, profile.revision),
+    );
+    add(
+        "study.task.scope",
+        i18n::text(if r.research().is_some() {
+            "study.task.granted-scope-value"
+        } else {
+            "study.task.scope-value"
+        }),
+    );
+    if let Some(scope) = r.research() {
+        add(
+            "study.task.grant-summary",
+            &format!(
+                "{} · {} · r{}",
+                scope.project_root.display(),
+                scope.project_id,
+                scope.project_generation
+            ),
+        );
+        add(
+            "study.task.scope",
+            &serde_json::to_string_pretty(&scope.owner_scope).unwrap_or_default(),
+        );
+        if let Some(v) = scope.owner_project.as_ref() {
+            add(
+                "study.task.project-disclosure",
+                &serde_json::to_string_pretty(v).unwrap_or_default(),
+            );
+        }
+    }
+    add("study.task.program", &launch.program().to_string_lossy());
+    add("study.task.hash", launch.sha256());
+    add(
+        "study.task.args",
+        &serde_json::to_string_pretty(&profile.args).unwrap_or_default(),
+    );
+    for (path, sha) in launch.auxiliary_hashes() {
+        add(
+            "study.task.auxiliary",
+            &format!("{}\n{}", path.display(), sha),
+        );
+    }
+    add(
+        "study.task.options",
+        &serde_json::to_string_pretty(&profile.config_choices).unwrap_or_default(),
+    );
+    add("study.task.timeout", &profile.timeout_seconds.to_string());
+    add("study.task.route", &launch.network_summary());
+    add(
+        "study.task.auth",
+        &format!(
+            "{}\n{}: {}\n{}: {}",
+            i18n::text(if r.allows_profile_auth() {
+                "study.task.auth-allowed"
+            } else {
+                "study.task.auth-denied"
+            }),
+            i18n::text("study.task.env"),
+            serde_json::to_string(&profile.environment_refs).unwrap_or_default(),
+            i18n::text("study.task.auth-home"),
+            profile.persistent_auth_home
+        ),
+    );
+    if let Some(scope) = r.research() {
+        add("study.task.system-instructions", scope.system_prompt);
+        add(
+            "study.task.tool-definitions",
+            &serde_json::to_string_pretty(&scope.definitions).unwrap_or_default(),
+        );
+    }
+    add("study.task.outbound", r.prompt());
+    add(
+        "study.task.launch-review",
+        i18n::text("study.task.review-hint"),
+    );
+    rows
 }
 
 #[cfg(test)]
