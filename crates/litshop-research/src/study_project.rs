@@ -941,6 +941,27 @@ impl StudyProject {
         Ok(self.load_locked()?.0)
     }
 
+    /// Keep the exact reviewed project generation current throughout a
+    /// cooperating workspace commit. Use only after the owner callback has
+    /// returned; never hold this lock while waiting for consent.
+    pub(crate) fn with_reviewed_snapshot<T>(
+        &self,
+        expected: &StudySnapshot,
+        f: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        let _lock = self.lock()?;
+        ensure!(
+            self.load_locked()?.0 == *expected,
+            "reviewed workspace project changed; review again"
+        );
+        let result = f()?;
+        ensure!(
+            self.load_locked()?.0 == *expected,
+            "workspace mutation may have completed; project changed"
+        );
+        Ok(result)
+    }
+
     fn mutate(
         &self,
         expected_generation: u64,

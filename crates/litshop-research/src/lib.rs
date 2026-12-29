@@ -7,6 +7,7 @@ pub mod study_tools;
 mod research_session;
 pub use research_session::ResearchSessionLease;
 pub mod study_workspace;
+pub mod study_workspace_tools;
 use tool_runtime::{ToolId,ToolSelection,LiteratureInvocation};
 mod scope;
 pub use scope::{ResearchScopeRequest,MAX_RESEARCH_SCOPE_ITEMS,MAX_RESEARCH_SCOPE_COLLECTIONS};

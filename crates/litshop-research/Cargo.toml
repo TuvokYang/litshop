@@ -5,6 +5,7 @@ version = "0.1.0"
 edition = "2021"
 [dependencies]
 anyhow = "1"
+base64 = "0.22.1"
 litshop-core = { path = "../litshop-core" }
 litshop-pdf = { path = "../litshop-pdf" }
 litshop-publication = { path = "../litshop-publication" }

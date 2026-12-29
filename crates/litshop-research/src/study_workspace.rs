@@ -308,6 +308,19 @@ impl WorkspaceLease {
     pub fn is_revoked(&self) -> bool {
         self.revoked.load(std::sync::atomic::Ordering::Acquire)
     }
+    /// Exact disk-backed validity check for the independently scoped native
+    /// workspace provider. Cheap render status must use is_revoked instead.
+    pub(crate) fn check_current(&self) -> Result<()> {
+        self.allow(true)?;
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            self.inner.verify(self)
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        {
+            bail!("secure workspace operations unavailable")
+        }
+    }
     fn allow(&self, right: bool) -> Result<()> {
         ensure!(!self.is_revoked(), "workspace lease revoked");
         ensure!(right, "workspace permission denied");
@@ -390,6 +403,15 @@ impl WorkspaceLease {
         }
     }
     pub fn apply_write(&self, review: WriteReview, approved: bool) -> Result<MutationReceipt> {
+        self.apply_write_guarded(review, approved, &|| true)
+    }
+    pub(crate) fn apply_write_guarded(
+        &self,
+        review: WriteReview,
+        approved: bool,
+        current: &dyn Fn() -> bool,
+    ) -> Result<MutationReceipt> {
+        ensure!(current(), "workspace mutation authorization canceled");
         self.allow(self.rights.write)?;
         ensure!(
             approved && review.lease_id == self.lease_id,
@@ -397,7 +419,7 @@ impl WorkspaceLease {
         );
         #[cfg(any(target_os = "linux", windows))]
         {
-            self.inner.apply_write(self, review)
+            self.inner.apply_write(self, review, current)
         }
         #[cfg(not(any(target_os = "linux", windows)))]
         {
@@ -422,6 +444,15 @@ impl WorkspaceLease {
         }
     }
     pub fn apply_delete(&self, review: DeleteReview, approved: bool) -> Result<MutationReceipt> {
+        self.apply_delete_guarded(review, approved, &|| true)
+    }
+    pub(crate) fn apply_delete_guarded(
+        &self,
+        review: DeleteReview,
+        approved: bool,
+        current: &dyn Fn() -> bool,
+    ) -> Result<MutationReceipt> {
+        ensure!(current(), "workspace mutation authorization canceled");
         self.allow(self.rights.delete)?;
         ensure!(
             approved && review.lease_id == self.lease_id,
@@ -429,7 +460,7 @@ impl WorkspaceLease {
         );
         #[cfg(any(target_os = "linux", windows))]
         {
-            self.inner.apply_delete(self, review)
+            self.inner.apply_delete(self, review, current)
         }
         #[cfg(not(any(target_os = "linux", windows)))]
         {
@@ -481,6 +512,15 @@ impl WorkspaceLease {
         }
     }
     pub fn apply_restore(&self, review: RestoreReview, approved: bool) -> Result<MutationReceipt> {
+        self.apply_restore_guarded(review, approved, &|| true)
+    }
+    pub(crate) fn apply_restore_guarded(
+        &self,
+        review: RestoreReview,
+        approved: bool,
+        current: &dyn Fn() -> bool,
+    ) -> Result<MutationReceipt> {
+        ensure!(current(), "workspace mutation authorization canceled");
         self.allow(self.rights.write)?;
         ensure!(
             approved && review.lease_id == self.lease_id,
@@ -488,7 +528,7 @@ impl WorkspaceLease {
         );
         #[cfg(any(target_os = "linux", windows))]
         {
-            self.inner.apply_restore(self, review)
+            self.inner.apply_restore(self, review, current)
         }
         #[cfg(not(any(target_os = "linux", windows)))]
         {
@@ -512,6 +552,15 @@ impl WorkspaceLease {
         review: DirectoryReview,
         approved: bool,
     ) -> Result<MutationReceipt> {
+        self.apply_create_dir_guarded(review, approved, &|| true)
+    }
+    pub(crate) fn apply_create_dir_guarded(
+        &self,
+        review: DirectoryReview,
+        approved: bool,
+        current: &dyn Fn() -> bool,
+    ) -> Result<MutationReceipt> {
+        ensure!(current(), "workspace mutation authorization canceled");
         self.allow(self.rights.write)?;
         ensure!(
             approved && review.lease_id == self.lease_id,
@@ -519,7 +568,7 @@ impl WorkspaceLease {
         );
         #[cfg(any(target_os = "linux", windows))]
         {
-            self.inner.apply_create_dir(self, review)
+            self.inner.apply_create_dir(self, review, current)
         }
         #[cfg(not(any(target_os = "linux", windows)))]
         {
@@ -1171,7 +1220,7 @@ mod linux {
         Ok(values)
     }
     impl Lease {
-        fn verify(&self, lease: &WorkspaceLease) -> Result<()> {
+        pub(super) fn verify(&self, lease: &WorkspaceLease) -> Result<()> {
             ensure!(!lease.is_revoked(), "workspace lease revoked");
             self.binding.verify()?;
             let current = private_child(&self.binding.root, CONTROL, false)?;
@@ -1401,6 +1450,7 @@ mod linux {
             &self,
             lease: &WorkspaceLease,
             review: WriteReview,
+            current: &dyn Fn() -> bool,
         ) -> Result<MutationReceipt> {
             let _gate = self
                 .gate
@@ -1423,6 +1473,10 @@ mod linux {
             self.verify_expected(&parent, &name, review.expected.as_ref())?;
             self.verify(lease)?;
             self.verify_parent(&path, &parent)?;
+            ensure!(
+                !lease.is_revoked() && current(),
+                "workspace mutation authorization canceled before publication"
+            );
             if let Some(expected) = review.expected {
                 rename(&tx, CONTENT, &parent, &name, libc::RENAME_EXCHANGE)?;
                 // Old bytes remain in tx/CONTENT. If an external same-UID
@@ -1495,6 +1549,7 @@ mod linux {
             &self,
             lease: &WorkspaceLease,
             review: DeleteReview,
+            current: &dyn Fn() -> bool,
         ) -> Result<MutationReceipt> {
             let _gate = self
                 .gate
@@ -1512,6 +1567,10 @@ mod linux {
             self.verify_expected(&parent, &name, Some(&review.expected))?;
             self.verify(lease)?;
             self.verify_parent(&path, &parent)?;
+            ensure!(
+                !lease.is_revoked() && current(),
+                "workspace mutation authorization canceled before publication"
+            );
             rename(&parent, &name, &tx, CONTENT, libc::RENAME_NOREPLACE)?;
             if !capture(&tx, CONTENT, None).is_ok_and(|(s, _)| same_moved(&s, &review.expected)) {
                 // Never overwrite a newer destination while attempting rollback.
@@ -1654,6 +1713,7 @@ mod linux {
             &self,
             lease: &WorkspaceLease,
             review: RestoreReview,
+            current: &dyn Fn() -> bool,
         ) -> Result<MutationReceipt> {
             let _gate = self
                 .gate
@@ -1696,6 +1756,10 @@ mod linux {
             ensure_missing(&parent, &name)?;
             self.verify(lease)?;
             self.verify_parent(&path, &parent)?;
+            ensure!(
+                !lease.is_revoked() && current(),
+                "workspace mutation authorization canceled before publication"
+            );
             rename(&tx, CONTENT, &parent, &name, libc::RENAME_NOREPLACE)?;
             ensure!(
                 capture(&parent, &name, None).is_ok_and(|(v, _)| same_moved(&v, &prepared)),
@@ -1728,6 +1792,7 @@ mod linux {
             &self,
             lease: &WorkspaceLease,
             review: DirectoryReview,
+            current: &dyn Fn() -> bool,
         ) -> Result<MutationReceipt> {
             let _gate = self
                 .gate
@@ -1745,6 +1810,10 @@ mod linux {
             ensure_missing(&parent, &name)?;
             self.verify(lease)?;
             self.verify_parent(&path, &parent)?;
+            ensure!(
+                !lease.is_revoked() && current(),
+                "workspace mutation authorization canceled before publication"
+            );
             mkdir(&parent, &name)?;
             let new = dir_at(&parent, &name)?;
             private_dir(&new)?;
@@ -2122,6 +2191,27 @@ mod tests {
             assert!(f.review().approve(true, WorkspaceRights::ALL).is_err());
             assert!(!f.root.join(CONTROL).join("project.json").exists());
             assert_eq!(fs::read(f.root.join("a")).unwrap(), b"a");
+        }
+
+        #[test]
+        fn guarded_commit_rechecks_after_staging_before_target_publication() {
+            use std::sync::atomic::{AtomicUsize, Ordering};
+            let f = Fixture::new();
+            let lease = f.lease(WorkspaceRights::ALL);
+            let target = p("cancel-before-publication");
+            let preview = lease
+                .review_write(&target, WriteExpectation::Missing, b"staged".to_vec())
+                .unwrap();
+            let ticks = AtomicUsize::new(0);
+            // Entry check passes, final check after intent/staging fails.
+            assert!(lease
+                .apply_write_guarded(preview, true, &|| ticks.fetch_add(1, Ordering::AcqRel) == 0)
+                .is_err());
+            assert!(ticks.load(Ordering::Acquire) >= 2);
+            assert!(!f.root.join(target.as_str()).exists());
+            let entries = lease.transactions(8).unwrap().entries;
+            assert_eq!(entries.len(), 1);
+            assert!(!entries[0].committed);
         }
 
         #[test]

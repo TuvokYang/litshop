@@ -1,7 +1,10 @@
 //! Exact composition of independently reviewed literature and project grants.
 //! This is the only dispatcher used by a combined native ACP / XML session;
 //! no MCP server, token, global registry or external path is registered.
-use crate::{study_tools::StudyToolLease, NativeResearchLease};
+use crate::{
+    study_tools::StudyToolLease, study_workspace_tools::StudyWorkspaceToolLease,
+    NativeResearchLease,
+};
 use anyhow::{bail, ensure, Result};
 use serde_json::Value;
 use std::collections::BTreeSet;
@@ -9,6 +12,7 @@ use std::collections::BTreeSet;
 pub struct ResearchSessionLease {
     literature: Option<NativeResearchLease>,
     project: Option<StudyToolLease>,
+    workspace: Option<StudyWorkspaceToolLease>,
     definitions: Vec<Value>,
     names: Vec<String>,
 }
@@ -21,14 +25,45 @@ impl ResearchSessionLease {
         literature: Option<NativeResearchLease>,
         project: Option<StudyToolLease>,
     ) -> Result<Self> {
-        ensure!(literature.is_some() || project.is_some(), "research consent required");
+        Self::with_workspace(literature, project, None)
+    }
+
+    /// Workspace authority never stands alone or widens a literature grant.
+    /// A separately reviewed, scope-only project lease is sufficient, but it
+    /// must describe the exact same project root/library/snapshot.
+    pub fn with_workspace(
+        literature: Option<NativeResearchLease>,
+        project: Option<StudyToolLease>,
+        workspace: Option<StudyWorkspaceToolLease>,
+    ) -> Result<Self> {
+        ensure!(
+            literature.is_some() || project.is_some(),
+            "research consent required"
+        );
+        if let Some(workspace) = &workspace {
+            let project = project.as_ref().ok_or_else(|| {
+                anyhow::anyhow!("workspace grant requires independently reviewed project scope")
+            })?;
+            ensure!(
+                workspace.bound_project_root() == project.bound_project_root()
+                    && workspace.bound_library() == project.bound_library()
+                    && workspace.bound_snapshot() == project.bound_snapshot(),
+                "workspace and project grants bind different reviewed scopes"
+            );
+        }
         if let (Some(literature), Some(project)) = (&literature, &project) {
-            ensure!(literature.authority.host.root.as_path() == project.bound_library(),
-                "project and literature grants bind different libraries");
+            ensure!(
+                literature.authority.host.root.as_path() == project.bound_library(),
+                "project and literature grants bind different libraries"
+            );
             let attached = project.active_reference_ids();
-            let ids = literature.authority.scope.ids()
-                .ok_or_else(|| anyhow::anyhow!("whole-library scope cannot accompany a project grant"))?;
-            ensure!(ids.is_subset(&attached), "literature scope contains unrelated project items");
+            let ids = literature.authority.scope.ids().ok_or_else(|| {
+                anyhow::anyhow!("whole-library scope cannot accompany a project grant")
+            })?;
+            ensure!(
+                ids.is_subset(&attached),
+                "literature scope contains unrelated project items"
+            );
         }
         let mut definitions = Vec::new();
         let mut names = Vec::new();
@@ -40,23 +75,74 @@ impl ResearchSessionLease {
             definitions.extend_from_slice(project.tool_definitions());
             names.extend_from_slice(project.tool_names());
         }
-        ensure!(!names.is_empty() && names.len() <= 64 && names.len() == definitions.len(),
-            "empty or oversized research session catalog");
-        ensure!(names.iter().collect::<BTreeSet<_>>().len() == names.len(),
-            "duplicate research session tool identity");
-        ensure!(definitions.iter().zip(&names).all(|(d,n)| d["name"].as_str() == Some(n.as_str())),
-            "research definition identity mismatch");
-        ensure!(serde_json::to_vec(&definitions)?.len() <= 128 * 1024, "research catalog exceeds transport budget");
-        let result = Self { literature, project, definitions, names };
+        if let Some(workspace) = &workspace {
+            definitions.extend_from_slice(workspace.tool_definitions());
+            names.extend_from_slice(workspace.tool_names());
+        }
+        ensure!(
+            !names.is_empty() && names.len() <= 64 && names.len() == definitions.len(),
+            "empty or oversized research session catalog"
+        );
+        ensure!(
+            names.iter().collect::<BTreeSet<_>>().len() == names.len(),
+            "duplicate research session tool identity"
+        );
+        ensure!(
+            definitions
+                .iter()
+                .zip(&names)
+                .all(|(d, n)| d["name"].as_str() == Some(n.as_str())),
+            "research definition identity mismatch"
+        );
+        ensure!(
+            serde_json::to_vec(&definitions)?.len() <= 128 * 1024,
+            "research catalog exceeds transport budget"
+        );
+        let result = Self {
+            literature,
+            project,
+            workspace,
+            definitions,
+            names,
+        };
         ensure!(result.authorized(), "research consent no longer current");
         Ok(result)
     }
 
-    pub fn tool_definitions(&self) -> &[Value] { &self.definitions }
-    pub fn tool_names(&self) -> &[String] { &self.names }
-    pub fn has_project(&self) -> bool { self.project.is_some() }
-    pub fn project_binding(&self) -> Option<(&str,u64)> {
-        self.project.as_ref().map(|p| (p.project_id(),p.generation()))
+    pub fn tool_definitions(&self) -> &[Value] {
+        &self.definitions
+    }
+    pub fn tool_names(&self) -> &[String] {
+        &self.names
+    }
+    pub fn has_project(&self) -> bool {
+        self.project.is_some()
+    }
+    pub fn project_binding(&self) -> Option<(&str, u64)> {
+        self.project
+            .as_ref()
+            .map(|p| (p.project_id(), p.generation()))
+    }
+
+    /// Local owner review descriptors. Never include the host project or
+    /// workspace paths as agent-visible arguments, context or results.
+    pub fn project_root(&self) -> Option<&std::path::Path> {
+        self.project
+            .as_ref()
+            .map(StudyToolLease::bound_project_root)
+    }
+    pub fn literature_scope_details(&self) -> Option<Value> {
+        self.literature
+            .as_ref()
+            .map(|l| l.authority.scope.details())
+    }
+    pub fn workspace_scope_details(&self) -> Option<Value> {
+        self.workspace
+            .as_ref()
+            .map(StudyWorkspaceToolLease::scope_details)
+    }
+    pub fn has_workspace(&self) -> bool {
+        self.workspace.is_some()
     }
 
     /// Cheap presentation state; never use as the sole authorization for a
@@ -65,32 +151,80 @@ impl ResearchSessionLease {
     pub fn is_live(&self) -> bool {
         self.literature.as_ref().is_none_or(|l| l.is_live())
             && self.project.as_ref().is_none_or(|p| p.is_locally_live())
+            && self.workspace.as_ref().is_none_or(|w| w.is_locally_live())
     }
     /// Exact current grant guard used both before and after each dispatch;
     /// the transports must also check this before sending data.
     pub fn authorized(&self) -> bool {
         self.is_live()
             && self.project.as_ref().is_none_or(|p| p.is_live())
+            && self.workspace.as_ref().is_none_or(|w| w.is_live())
             && self.is_live()
     }
 
     pub fn revoke(&self) -> Result<()> {
-        // Attempt both regardless of failure in an individual audit write.
-        let lit = self.literature.as_ref().map(NativeResearchLease::revoke).unwrap_or(Ok(()));
-        let proj = self.project.as_ref().map(StudyToolLease::revoke).unwrap_or(Ok(()));
-        lit.and(proj)
+        // Revoke workspace first: its pending owner callback must not
+        // race a potentially blocking literature audit write.
+        let workspace = self
+            .workspace
+            .as_ref()
+            .map(StudyWorkspaceToolLease::revoke)
+            .unwrap_or(Ok(()));
+        // Attempt every independent authority regardless of failures.
+        let lit = self
+            .literature
+            .as_ref()
+            .map(NativeResearchLease::revoke)
+            .unwrap_or(Ok(()));
+        let proj = self
+            .project
+            .as_ref()
+            .map(StudyToolLease::revoke)
+            .unwrap_or(Ok(()));
+        workspace.and(lit).and(proj)
     }
 
-    pub fn call_tool(&self,name:&str,args:&Value)->Result<Value>{
-        ensure!(self.names.iter().any(|n|n==name) && self.authorized(), "session tool authorization unavailable");
-        let result = if let Some(lit) = self.literature.as_ref().filter(|l| l.tool_names().iter().any(|n|n==name)) {
-            lit.call_tool(name,args)?
-        } else if let Some(project) = self.project.as_ref().filter(|p| p.tool_names().iter().any(|n|n==name)) {
-            project.call_tool(name,args)?
+    pub fn call_tool(&self, name: &str, args: &Value) -> Result<Value> {
+        self.call_tool_guarded(name, args, &|| true)
+    }
+
+    /// Transport guard must be a non-blocking cancellation/turn check;
+    /// workspace uses it again directly before the durable target mutation.
+    pub fn call_tool_guarded(
+        &self,
+        name: &str,
+        args: &Value,
+        grant_current: &dyn Fn() -> bool,
+    ) -> Result<Value> {
+        ensure!(
+            grant_current() && self.names.iter().any(|n| n == name) && self.authorized(),
+            "session tool authorization unavailable"
+        );
+        let result = if let Some(lit) = self
+            .literature
+            .as_ref()
+            .filter(|l| l.tool_names().iter().any(|n| n == name))
+        {
+            lit.call_tool(name, args)?
+        } else if let Some(project) = self
+            .project
+            .as_ref()
+            .filter(|p| p.tool_names().iter().any(|n| n == name))
+        {
+            project.call_tool(name, args)?
+        } else if let Some(workspace) = self
+            .workspace
+            .as_ref()
+            .filter(|w| w.tool_names().iter().any(|n| n == name))
+        {
+            workspace.call_with_guards(name, args, grant_current, &|| self.authorized())?
         } else {
             bail!("tool is not authorized")
         };
-        ensure!(self.authorized(),"research authority changed before result release");
+        ensure!(
+            grant_current() && self.authorized(),
+            "research authority changed before result release"
+        );
         Ok(result)
     }
 }

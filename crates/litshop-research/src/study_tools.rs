@@ -337,6 +337,12 @@ impl StudyToolLease {
     pub(crate) fn bound_library(&self) -> &std::path::Path {
         self.project.bound_library()
     }
+    pub(crate) fn bound_project_root(&self) -> &std::path::Path {
+        self.project.root()
+    }
+    pub(crate) fn bound_snapshot(&self) -> &StudySnapshot {
+        &self.snapshot
+    }
     pub(crate) fn active_reference_ids(&self) -> BTreeSet<String> {
         self.snapshot.references.iter().filter_map(|r| r.current())
             .filter(|r| r.status == crate::study_project::ReferenceStatus::Attached)

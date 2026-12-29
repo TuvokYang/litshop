@@ -506,8 +506,15 @@ fn private_child(parent: &Directory, name: &str, create: bool) -> Result<Directo
     Ok(dir_child(parent, name, false, true, true)?)
 }
 fn mkdir(parent: &Directory, name: &str) -> Result<Directory> {
+    mkdir_guarded(parent, name, &|| true)
+}
+fn mkdir_guarded(parent: &Directory, name: &str, current: &dyn Fn() -> bool) -> Result<Directory> {
     parent.check_private()?;
     parent.sync()?;
+    ensure!(
+        current(),
+        "workspace directory authorization canceled before publication"
+    );
     let dir = dir_child(parent, name, true, true, true)?;
     dir.sync()?;
     parent.sync()?;
@@ -738,6 +745,14 @@ fn ensure_missing(parent: &Directory, name: &str) -> Result<()> {
     }
 }
 fn rename(file: &File, dest: &Directory, name: &str) -> Result<()> {
+    rename_guarded(file, dest, name, &|| true)
+}
+fn rename_guarded(
+    file: &File,
+    dest: &Directory,
+    name: &str,
+    current: &dyn Fn() -> bool,
+) -> Result<()> {
     dest.check_private()?;
     checked_file(file)?;
     ensure!(
@@ -760,6 +775,10 @@ fn rename(file: &File, dest: &Directory, name: &str) -> Result<()> {
             name.len(),
         );
     }
+    ensure!(
+        current(),
+        "workspace mutation authorization canceled before publication"
+    );
     win_ok(unsafe {
         SetFileInformationByHandle(raw(file), FileRenameInfo, ptr.cast(), len as u32)
     })
@@ -1040,7 +1059,7 @@ fn receipt(
     }
 }
 impl Lease {
-    fn verify(&self, lease: &WorkspaceLease) -> Result<()> {
+    pub(super) fn verify(&self, lease: &WorkspaceLease) -> Result<()> {
         ensure!(!lease.is_revoked(), "workspace lease revoked");
         self.binding.verify()?;
         let current = private_child(&self.binding.root, CONTROL, false)?;
@@ -1269,6 +1288,7 @@ impl Lease {
         &self,
         lease: &WorkspaceLease,
         review: WriteReview,
+        current: &dyn Fn() -> bool,
     ) -> Result<MutationReceipt> {
         let _g = self.gate()?;
         self.verify(lease)?;
@@ -1304,7 +1324,7 @@ impl Lease {
                     "workspace file changed before replacement"
                 );
                 old.sync_all()?;
-                rename(&old, &tx, CONTENT)?;
+                rename_guarded(&old, &tx, CONTENT, &|| !lease.is_revoked() && current())?;
                 old.sync_all()?;
                 parent.sync()?;
                 tx.sync()?;
@@ -1318,7 +1338,9 @@ impl Lease {
                 rename(&prepared_file, &parent, &name)?;
             } else {
                 ensure_missing(&parent, &name)?;
-                rename(&prepared_file, &parent, &name)?;
+                rename_guarded(&prepared_file, &parent, &name, &|| {
+                    !lease.is_revoked() && current()
+                })?;
             }
             prepared_file.sync_all()?;
             ensure!(
@@ -1373,6 +1395,7 @@ impl Lease {
         &self,
         lease: &WorkspaceLease,
         review: DeleteReview,
+        current: &dyn Fn() -> bool,
     ) -> Result<MutationReceipt> {
         let _g = self.gate()?;
         self.verify(lease)?;
@@ -1393,7 +1416,7 @@ impl Lease {
                 "workspace file changed before deletion"
             );
             old.sync_all()?;
-            rename(&old, &tx, CONTENT)?;
+            rename_guarded(&old, &tx, CONTENT, &|| !lease.is_revoked() && current())?;
             old.sync_all()?;
             ensure!(
                 same_moved(&capture_handle(&mut old, None)?.0, &review.expected),
@@ -1537,6 +1560,7 @@ impl Lease {
         &self,
         lease: &WorkspaceLease,
         review: RestoreReview,
+        current: &dyn Fn() -> bool,
     ) -> Result<MutationReceipt> {
         let _g = self.gate()?;
         self.verify(lease)?;
@@ -1584,7 +1608,9 @@ impl Lease {
         self.verify_parent(&path, &parent)?;
         ensure_missing(&parent, &name)?;
         let result = (|| -> Result<()> {
-            rename(&output, &parent, &name)?;
+            rename_guarded(&output, &parent, &name, &|| {
+                !lease.is_revoked() && current()
+            })?;
             output.sync_all()?;
             ensure!(
                 same_moved(&capture_handle(&mut output, None)?.0, &prepared),
@@ -1625,6 +1651,7 @@ impl Lease {
         &self,
         lease: &WorkspaceLease,
         review: DirectoryReview,
+        current: &dyn Fn() -> bool,
     ) -> Result<MutationReceipt> {
         let _g = self.gate()?;
         self.verify(lease)?;
@@ -1640,7 +1667,7 @@ impl Lease {
         self.verify(lease)?;
         self.verify_parent(&path, &parent)?;
         ensure_missing(&parent, &name)?;
-        mkdir(&parent, &name).with_context(|| {
+        mkdir_guarded(&parent, &name, &|| !lease.is_revoked() && current()).with_context(|| {
             format!(
                 "workspace directory creation incomplete; inspect retained transaction {}",
                 review.receipt.id
