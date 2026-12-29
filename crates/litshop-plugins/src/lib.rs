@@ -10,6 +10,7 @@ mod external_tool_wire;
 pub mod agent_catalog;
 pub mod mcp_client;
 pub mod mcp_runtime;
+pub mod mcp_presets;
 pub mod agent_installer;
 #[cfg(target_os = "linux")]
 pub mod managed_workspace;

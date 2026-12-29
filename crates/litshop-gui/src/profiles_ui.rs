@@ -11,6 +11,9 @@ use litshop_core::{
     LibraryRestoreReport, LibraryTransferApplied, LibraryTransferMode as Mode,
     LibraryTransferReview,
 };
+/// Compact initial path selector, larger only after an actual transfer starts.
+pub(super) const LOCATION_CHOOSER_HEIGHT: f32 = 218.;
+const LOCATION_PROGRESS_HEIGHT: f32 = 480.;
 pub struct Profiles {
     pub show: bool,
     owner: gpui::AnyWindowHandle,
@@ -491,6 +494,16 @@ impl Workbench {
             cx,
         )?;
         self.profiles.active = true;
+        // The ordinary path selection is compact. Expand exactly once after
+        // dispatching a real transfer, for its progress and potential merge
+        // review. Resizing from the click/picker completion, not per render,
+        // avoids scrolling jitter and synchronous layout reentrancy.
+        if self.desktop.operation == Some(crate::operation_dialog::OperationKind::Profiles) {
+            let viewport = window.viewport_size();
+            if viewport.height < px(LOCATION_PROGRESS_HEIGHT) {
+                window.resize(size(viewport.width, px(LOCATION_PROGRESS_HEIGHT)));
+            }
+        }
         Ok(())
     }
     pub(super) fn receive_library_transfer_review(&mut self, review: LibraryTransferReview) {

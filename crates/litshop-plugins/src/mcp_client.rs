@@ -89,7 +89,7 @@ fn public_v4(ip: Ipv4Addr) -> bool {
         || (a == 198 && (b == 18 || b == 19 || (b == 51 && c == 100)))
         || (a == 203 && b == 0 && c == 113))
 }
-fn public_ip(ip: IpAddr) -> bool {
+pub(crate) fn public_ip(ip: IpAddr) -> bool {
     match ip {
         IpAddr::V4(ip) => public_v4(ip),
         IpAddr::V6(ip) => {
@@ -149,6 +149,31 @@ fn lookup_public(host: &str, port: u16) -> Result<Vec<SocketAddr>> {
     rx.recv_timeout(DNS_TIMEOUT)
         .map_err(|_| anyhow!("MCP DNS resolution timed out"))?
 }
+/// Parse the transport locator without any DNS or HTTP request. Saved
+/// non-secret presets use this same syntax fence, then apply stricter
+/// persistence rules. Runtime connection review still pins actual addresses.
+pub(crate) fn parse_endpoint_locator(raw: &str) -> Result<Url> {
+    ensure!(
+        bounded_text(raw, 4096) && !raw.chars().any(char::is_whitespace) && !raw.contains('\\'),
+        "Invalid MCP endpoint"
+    );
+    let url = Url::parse(raw).map_err(|_| anyhow!("Invalid MCP endpoint URI"))?;
+    let authority = raw
+        .split_once("://")
+        .map(|(_, tail)| tail.split(['/', '?', '#']).next().unwrap_or(""))
+        .unwrap_or("");
+    ensure!(
+        matches!(url.scheme(), "http" | "https")
+            && !authority.contains('@')
+            && url.username().is_empty()
+            && url.password().is_none()
+            && url.query().is_none()
+            && url.fragment().is_none(),
+        "MCP URI must be HTTP(S) without credentials, query or fragment"
+    );
+    Ok(url)
+}
+
 struct EndpointPlan {
     url: Url,
     addresses: Vec<SocketAddr>,
@@ -156,24 +181,7 @@ struct EndpointPlan {
 }
 impl EndpointPlan {
     fn prepare(raw: &str, route: &ResolvedRoute) -> Result<Self> {
-        ensure!(
-            bounded_text(raw, 4096) && !raw.chars().any(char::is_whitespace) && !raw.contains('\\'),
-            "Invalid MCP endpoint"
-        );
-        let url = Url::parse(raw).map_err(|_| anyhow!("Invalid MCP endpoint URI"))?;
-        let authority = raw
-            .split_once("://")
-            .map(|(_, tail)| tail.split(['/', '?', '#']).next().unwrap_or(""))
-            .unwrap_or("");
-        ensure!(
-            matches!(url.scheme(), "http" | "https")
-                && !authority.contains('@')
-                && url.username().is_empty()
-                && url.password().is_none()
-                && url.query().is_none()
-                && url.fragment().is_none(),
-            "MCP URI must be HTTP(S) without credentials, query or fragment"
-        );
+        let url = parse_endpoint_locator(raw)?;
         let host = url
             .host_str()
             .context_safe("MCP endpoint host missing")?

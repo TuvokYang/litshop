@@ -1,4 +1,72 @@
 {
+  "outmcp.preset.save": {
+    "compact": "Save",
+    "full": "Save non-secret preset"
+  },
+  "outmcp.preset.update": {
+    "compact": "Update",
+    "full": "Update saved preset"
+  },
+  "outmcp.preset.remove": {
+    "compact": "Remove",
+    "full": "Remove saved preset"
+  },
+  "outmcp.preset.recover": {
+    "compact": "Repair",
+    "full": "Review recovery of damaged preset store"
+  },
+  "outmcp.preset.name": {
+    "compact": "Name",
+    "full": "Preset name (optional)"
+  },
+  "outmcp.preset.save.first": {
+    "compact": "Save",
+    "full": "Save changes before connecting"
+  },
+  "outmcp.preset.stale": {
+    "compact": "Expired",
+    "full": "Saved preset changed; refresh and reselect"
+  },
+  "outmcp.preset.unavailable": {
+    "compact": "Unavailable",
+    "full": "Saved presets unavailable"
+  },
+  "outmcp.preset.recovered": {
+    "compact": "Repaired",
+    "full": "Preset store recovered; preserved backup"
+  },
+  "outmcp.preset.saved": {
+    "compact": "Saved",
+    "full": "Preset changes saved"
+  },
+  "outmcp.preset.live": {
+    "compact": "Live",
+    "full": "Live connections"
+  },
+  "outmcp.preset.saved.list": {
+    "compact": "Saved",
+    "full": "Saved presets"
+  },
+  "outmcp.preset.loading": {
+    "compact": "Loading",
+    "full": "Loading saved presets…"
+  },
+  "outmcp.preset.empty": {
+    "compact": "Empty",
+    "full": "No saved presets"
+  },
+  "outmcp.preset.edit": {
+    "compact": "Preset",
+    "full": "Saved connection"
+  },
+  "outmcp.read": {
+    "compact": "Read",
+    "full": "Confirm exact resource read"
+  },
+  "outmcp.args.invalid": {
+    "compact": "Invalid",
+    "full": "Invalid or duplicate JSON arguments"
+  },
   "outmcp.connections": {
     "compact": "MCP",
     "full": "MCP Connections"

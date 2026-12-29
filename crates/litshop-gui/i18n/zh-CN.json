@@ -1,4 +1,72 @@
 {
+  "outmcp.preset.save": {
+    "compact": "保存",
+    "full": "保存非敏感预设"
+  },
+  "outmcp.preset.update": {
+    "compact": "更新",
+    "full": "更新已保存预设"
+  },
+  "outmcp.preset.remove": {
+    "compact": "移除",
+    "full": "移除已保存预设"
+  },
+  "outmcp.preset.recover": {
+    "compact": "修复",
+    "full": "审阅预设存储修复"
+  },
+  "outmcp.preset.name": {
+    "compact": "名称",
+    "full": "预设名称（可选）"
+  },
+  "outmcp.preset.save.first": {
+    "compact": "保存",
+    "full": "保存修改后再连接"
+  },
+  "outmcp.preset.stale": {
+    "compact": "过期",
+    "full": "预设已变更，请刷新后选择"
+  },
+  "outmcp.preset.unavailable": {
+    "compact": "异常",
+    "full": "无法加载已保存预设"
+  },
+  "outmcp.preset.recovered": {
+    "compact": "恢复",
+    "full": "预设已恢复，备份保留"
+  },
+  "outmcp.preset.saved": {
+    "compact": "完成",
+    "full": "预设变更已保存"
+  },
+  "outmcp.preset.live": {
+    "compact": "连接",
+    "full": "当前连接"
+  },
+  "outmcp.preset.saved.list": {
+    "compact": "预设",
+    "full": "已保存预设"
+  },
+  "outmcp.preset.loading": {
+    "compact": "加载",
+    "full": "正在加载预设…"
+  },
+  "outmcp.preset.empty": {
+    "compact": "暂无",
+    "full": "暂无预设"
+  },
+  "outmcp.preset.edit": {
+    "compact": "预设",
+    "full": "已保存连接"
+  },
+  "outmcp.read": {
+    "compact": "读取",
+    "full": "确认读取远端资源"
+  },
+  "outmcp.args.invalid": {
+    "compact": "参数",
+    "full": "JSON 参数无效或存在重复键"
+  },
   "outmcp.connections": {
     "compact": "连接",
     "full": "MCP 连接"
