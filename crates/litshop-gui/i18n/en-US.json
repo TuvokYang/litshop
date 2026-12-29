@@ -1,4 +1,16 @@
 {
+  "operation.review-first": {
+    "compact": "Review",
+    "full": "Complete the pending authorization review first."
+  },
+  "operation.close-first": {
+    "compact": "Close",
+    "full": "Close the current operation window first."
+  },
+  "operation.review": {
+    "compact": "Review",
+    "full": "Open pending operation review"
+  },
   "research.scope.library": {
     "compact": "Library",
     "full": "All current literature"
@@ -7151,8 +7163,14 @@
     "compact": "Path",
     "full": "Enter the absolute path to an existing private directory"
   },
-  "verification.checking": {"compact": "Checking", "full": "Checking selected file hashes"},
-  "verification.saving": {"compact": "Saving", "full": "Applying approved hash review"},
+  "verification.checking": {
+    "compact": "Checking",
+    "full": "Checking selected file hashes"
+  },
+  "verification.saving": {
+    "compact": "Saving",
+    "full": "Applying approved hash review"
+  },
   "agent.catalog.title": {
     "compact": "Agents",
     "full": "Built-in ACP agents"
@@ -7688,5 +7706,349 @@
   "study.reference-limit": {
     "compact": "Limit",
     "full": "Reference limit reached"
+  },
+  "window.caption.minimize": {
+    "compact": "Minimize",
+    "full": "Minimize"
+  },
+  "window.caption.maximize": {
+    "compact": "Maximize",
+    "full": "Maximize"
+  },
+  "window.caption.restore": {
+    "compact": "Restore",
+    "full": "Restore window"
+  },
+  "window.caption.close": {
+    "compact": "Close",
+    "full": "Close window"
+  },
+  "package.dialog.draft": {
+    "compact": "Draft",
+    "full": "Save or cancel the current draft first"
+  },
+  "package.dialog.picker-open": {
+    "compact": "Choosing",
+    "full": "Selecting path"
+  },
+  "package.dialog.stop-picker": {
+    "compact": "Stop",
+    "full": "Cancel file selection"
+  },
+  "package.dialog.close": {
+    "compact": "Close",
+    "full": "Close result"
+  },
+  "package.dialog.database": {
+    "compact": "Database",
+    "full": "Select Zotero SQLite database"
+  },
+  "package.event.note": {
+    "compact": "Note",
+    "full": "Converted note: {key}"
+  },
+  "package.event.relations": {
+    "compact": "Links",
+    "full": "Restored {resolved} links, {unresolved} unresolved"
+  },
+  "package.dialog.log-omitted": {
+    "compact": "Older",
+    "full": "{count} earlier events omitted"
+  },
+  "package.dialog.notes": {
+    "compact": "Notes",
+    "full": "Committed notes"
+  },
+  "package.event.unit-orphan": {
+    "compact": "Skipped",
+    "full": "Skipped unattached annotation: {item}"
+  },
+  "package.dialog.expired": {
+    "compact": "Expired",
+    "full": "The operation target changed. Reopen the dialog."
+  },
+  "package.dialog.follow": {
+    "compact": "Follow",
+    "full": "Follow latest events"
+  },
+  "package.event.annotation-geometry": {
+    "compact": "Geometry",
+    "full": "Annotation geometry unresolved: {key}"
+  },
+  "package.dialog.report-failed": {
+    "compact": "Report",
+    "full": "Conversion report could not be saved"
+  },
+  "package.event.attachment-unresolved": {
+    "compact": "Unresolved",
+    "full": "Attachment unresolved: {key}"
+  },
+  "package.event.unit-committed": {
+    "compact": "Committed",
+    "full": "Committed {item} ({attachments} files, {notes} notes, {annotations} annotations)"
+  },
+  "package.dialog.path-encoding": {
+    "compact": "Path",
+    "full": "This path cannot be represented as text"
+  },
+  "package.dialog.export-path": {
+    "compact": "Path",
+    "full": "Enter full path for a new .lit package"
+  },
+  "package.dialog.log": {
+    "compact": "Log",
+    "full": "Conversion log"
+  },
+  "package.dialog.import-working": {
+    "compact": "Import",
+    "full": "Verifying and importing .lit package"
+  },
+  "package.dialog.source": {
+    "compact": "Path",
+    "full": "Operation path"
+  },
+  "package.event.attachment-start": {
+    "compact": "Read",
+    "full": "Reading attachment {key}"
+  },
+  "package.dialog.worker-failed": {
+    "compact": "Failed",
+    "full": "Worker stopped unexpectedly. Committed data is retained; reopen the library."
+  },
+  "package.dialog.zotero-finished": {
+    "compact": "Complete",
+    "full": "Imported {imported}, skipped {skipped}. Report: {path}"
+  },
+  "package.event.finished": {
+    "compact": "Complete",
+    "full": "Imported {imported}, skipped {skipped}; files {attachments}, notes {notes}, annotations {annotations}; unresolved geometry/links {unresolved}, deleted {deleted}"
+  },
+  "package.dialog.pending": {
+    "compact": "Wait",
+    "full": "Wait for or cancel the current operation"
+  },
+  "package.dialog.unit-progress": {
+    "compact": "Progress",
+    "full": "Literature conversion"
+  },
+  "package.dialog.skipped": {
+    "compact": "Skipped",
+    "full": "Skipped"
+  },
+  "package.dialog.recover": {
+    "compact": "Recover",
+    "full": "Recover literature unit"
+  },
+  "package.dialog.cancelled": {
+    "compact": "Cancelled",
+    "full": "Stopped; previously committed units retained"
+  },
+  "package.dialog.one-path": {
+    "compact": "Path",
+    "full": "Select one path"
+  },
+  "package.dialog.export-working": {
+    "compact": "Export",
+    "full": "Verifying and exporting .lit package"
+  },
+  "package.dialog.complete": {
+    "compact": "Complete",
+    "full": "Operation complete"
+  },
+  "package.dialog.cancelling": {
+    "compact": "Stopping",
+    "full": "Stopping at a safe boundary"
+  },
+  "package.dialog.library": {
+    "compact": "Library",
+    "full": "Literature library"
+  },
+  "package.event.annotation": {
+    "compact": "Annotation",
+    "full": "Converted annotation: {key}"
+  },
+  "package.event.units": {
+    "compact": "Progress",
+    "full": "Processed {done}/{total} literature units"
+  },
+  "package.dialog.suffix": {
+    "compact": "Suffix",
+    "full": "Use the .lit file suffix"
+  },
+  "package.dialog.partial-kept": {
+    "compact": "Retained",
+    "full": "Previously committed units are retained. You can retry the remaining import later."
+  },
+  "package.dialog.recover-path": {
+    "compact": "Path",
+    "full": "Select the literature unit directory"
+  },
+  "package.dialog.recovered": {
+    "compact": "Complete",
+    "full": "Literature unit recovered"
+  },
+  "package.dialog.select-export": {
+    "compact": "Select",
+    "full": "Select literature to export"
+  },
+  "package.event.unit-start": {
+    "compact": "Convert",
+    "full": "Converting {key} · {title}"
+  },
+  "package.dialog.imported": {
+    "compact": "Imported",
+    "full": "Imported"
+  },
+  "package.event.unit-skipped": {
+    "compact": "Skipped",
+    "full": "Already imported: {item}"
+  },
+  "package.event.attachment-staged": {
+    "compact": "Staged",
+    "full": "Attachment verified in staging: {key}"
+  },
+  "package.event.attachment-link": {
+    "compact": "Link",
+    "full": "Retained attachment link: {key}"
+  },
+  "package.dialog.annotations": {
+    "compact": "Annotations",
+    "full": "Committed annotations"
+  },
+  "package.event.note-structured": {
+    "compact": "Note",
+    "full": "Converted structured note: {key}"
+  },
+  "package.dialog.absolute": {
+    "compact": "Path",
+    "full": "Enter a full absolute path"
+  },
+  "package.dialog.export": {
+    "compact": "Export",
+    "full": "Export .lit package"
+  },
+  "package.dialog.failed": {
+    "compact": "Failed",
+    "full": "Operation did not complete"
+  },
+  "package.dialog.report-saving": {
+    "compact": "Report",
+    "full": "Saving conversion report"
+  },
+  "package.dialog.lit-path": {
+    "compact": "Path",
+    "full": "Select a .lit package"
+  },
+  "package.event.annotation-missing": {
+    "compact": "Missing",
+    "full": "Annotation attachment missing: {key}"
+  },
+  "package.event.grouped": {
+    "compact": "Grouped",
+    "full": "Identified {total} literature units"
+  },
+  "package.dialog.import": {
+    "compact": "Import",
+    "full": "Import .lit package"
+  },
+  "package.dialog.zotero": {
+    "compact": "Import",
+    "full": "Import Zotero library"
+  },
+  "package.dialog.recover-working": {
+    "compact": "Recover",
+    "full": "Verifying and recovering literature unit"
+  },
+  "package.dialog.attachments": {
+    "compact": "Files",
+    "full": "Committed attachments"
+  },
+  "package.dialog.running": {
+    "compact": "Working",
+    "full": "Working"
+  },
+  "library.transfer.preparing": {
+    "compact": "Review",
+    "full": "Checking library histories and preparing review…"
+  },
+  "library.transfer.scope": {
+    "compact": "Count",
+    "full": "Source snapshot: {source} · Target snapshot: {target}"
+  },
+  "library.transfer.partial": {
+    "compact": "Conflict",
+    "full": "Compatible histories merged. Conflicts retained; original library remains active."
+  },
+  "library.transfer.merge-question": {
+    "compact": "Merge",
+    "full": "Merge into this library?"
+  },
+  "library.transfer.org-conflict": {
+    "compact": "Conflict",
+    "full": "Organization: {error}"
+  },
+  "library.transfer.applying": {
+    "compact": "Apply",
+    "full": "Revalidating and applying reviewed library transfer…"
+  },
+  "library.transfer.safe-review": {
+    "compact": "Review",
+    "full": "Source files remain intact. Verified target opens independently and becomes the default; device credentials are not copied."
+  },
+  "library.transfer.hint": {
+    "compact": "Location",
+    "full": "Empty folders copy the current library automatically. Existing litshop folders need merge approval. A disk root gets a litshop child."
+  },
+  "library.transfer.cancel": {
+    "compact": "No",
+    "full": "Cancel merging; both source and target remain unchanged"
+  },
+  "library.transfer.partial-review": {
+    "compact": "Conflict",
+    "full": "Only compatible histories will merge. Conflicts stay untouched; current library and default stay unchanged."
+  },
+  "library.transfer.review": {
+    "compact": "Review",
+    "full": "Library transfer ready for review"
+  },
+  "library.transfer.browse": {
+    "compact": "Browse",
+    "full": "Choose target directory"
+  },
+  "library.transfer.open-failed": {
+    "compact": "Failed",
+    "full": "Target operation finished; could not open its window. Original library remains active"
+  },
+  "library.transfer.opened": {
+    "compact": "Opened",
+    "full": "Opened {path} and saved as default. Original files retained; old window services stopped."
+  },
+  "library.transfer.default-failed": {
+    "compact": "Failed",
+    "full": "Target opened; default location could not be saved"
+  },
+  "library.transfer.path": {
+    "compact": "Target",
+    "full": "Absolute library directory"
+  },
+  "library.transfer.select": {
+    "compact": "Select",
+    "full": "Use this saved directory"
+  },
+  "library.transfer.counts": {
+    "compact": "Result",
+    "full": "Install/advance {added} · Same {same} · Target only {only} · Conflicts {conflicts}"
+  },
+  "library.transfer.direction": {
+    "compact": "Direction",
+    "full": "Current: {source}\nTarget: {target}"
+  },
+  "library.transfer.handoff": {
+    "compact": "Opened",
+    "full": "Verified literature history opened. Original library retained; device settings and credentials were not copied."
+  },
+  "library.transfer.confirm": {
+    "compact": "Yes",
+    "full": "Confirm merging the current library into the selected target"
   }
 }

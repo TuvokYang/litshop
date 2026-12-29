@@ -1,6 +1,15 @@
-//! Explicit native path workflows. A file chooser is optional, not the only
-//! route, and selection/confirmation never silently writes to a different unit.
+//! Owned native literature-package dialogs. The child owns the reviewed path,
+//! view state and progress; the Workbench alone owns the writer and job. No
+//! native chooser or file validation blocks the UI event loop.
 use super::*;
+use crate::{
+    design_system as ds, i18n,
+    owned_dialog::{self, DialogOwner, DialogSpec},
+};
+use gpui::{Animation, AnimationExt as _, ScrollHandle, WeakEntity};
+use litshop_import::{
+    AnnotationProgressStatus, AttachmentProgressStatus, ImportProgress, UnitProgressStatus,
+};
 use sha2::{Digest, Sha256};
 
 #[derive(Clone, PartialEq, Eq)]
@@ -10,18 +19,1233 @@ pub enum PackageMode {
     Export { unit_id: String, title: String },
     RecoverDirectory,
 }
-pub struct PackagePanel {
-    mode: Option<PackageMode>,
-    path: Entity<InputState>,
+impl PackageMode {
+    fn title(&self) -> &'static str {
+        match self {
+            Self::Import => "package.dialog.import",
+            Self::Zotero => "package.dialog.zotero",
+            Self::Export { .. } => "package.dialog.export",
+            Self::RecoverDirectory => "package.dialog.recover",
+        }
+    }
+    fn action(&self) -> &'static str {
+        match self {
+            Self::Import | Self::Zotero => "package-commit-import",
+            Self::Export { .. } => "package-commit-export",
+            Self::RecoverDirectory => "package-commit-recover",
+        }
+    }
+    fn path_hint(&self) -> &'static str {
+        match self {
+            Self::Import => "package.dialog.lit-path",
+            Self::Zotero => "package.zotero-path",
+            Self::Export { .. } => "package.dialog.export-path",
+            Self::RecoverDirectory => "package.dialog.recover-path",
+        }
+    }
+    fn icon(&self) -> &'static str {
+        match self {
+            Self::Import | Self::Zotero => "import",
+            Self::Export { .. } => "export",
+            Self::RecoverDirectory => "folder",
+        }
+    }
+    fn cancellable(&self) -> bool {
+        matches!(self, Self::Zotero)
+    }
+    fn requires_lit(&self) -> bool {
+        matches!(self, Self::Import | Self::Export { .. })
+    }
+}
+#[derive(Clone, PartialEq, Eq)]
+struct Target {
+    library: PathBuf,
+    selected: Option<String>,
+    revision: Option<u64>,
+    workspace: WorkbenchMode,
+    picker_epoch: u64,
+}
+impl Target {
+    fn capture(owner: &Workbench) -> Self {
+        Self {
+            library: owner.root.clone(),
+            selected: owner.selected.clone(),
+            revision: owner.item.as_ref().map(|item| item.revision),
+            workspace: owner.mode,
+            picker_epoch: owner.picker_epoch,
+        }
+    }
+}
+struct Active {
     generation: u64,
+    running: Option<Running>,
+}
+struct Running {
+    control: jobs::Control,
+    view: WeakEntity<PackageDialog>,
+    cancellable: bool,
+}
+pub struct PackagePanel {
+    generation: u64,
+    active: Option<Active>,
 }
 impl PackagePanel {
-    pub fn new(window: &mut Window, cx: &mut Context<Workbench>) -> Self {
+    pub fn new(_window: &mut Window, _cx: &mut Context<Workbench>) -> Self {
         Self {
-            mode: None,
             generation: 0,
-            path: cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::text("ui.package-ui.enter-a-complete-file-or-directory-path"))),
+            active: None,
         }
+    }
+    fn current(&self, generation: u64) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|a| a.generation == generation)
+    }
+    fn clear(&mut self, generation: u64) {
+        if self.current(generation) {
+            self.active = None;
+        }
+    }
+    pub fn owns_job(&self, control: &jobs::Control) -> bool {
+        self.active
+            .as_ref()
+            .and_then(|a| a.running.as_ref())
+            .is_some_and(|r| Arc::ptr_eq(&r.control.flag(), &control.flag()))
+    }
+    pub fn progress(&self, control: &jobs::Control, cx: &mut Context<Workbench>) {
+        if !self.owns_job(control) {
+            return;
+        }
+        if let Some(running) = self.active.as_ref().and_then(|a| a.running.as_ref()) {
+            let _ = running.view.update(cx, |view, cx| view.update_progress(cx));
+        }
+    }
+    pub fn finish(
+        &mut self,
+        control: &jobs::Control,
+        result: Completion,
+        cx: &mut Context<Workbench>,
+    ) {
+        if !self.owns_job(control) {
+            return;
+        }
+        let Some(running) = self.active.as_mut().and_then(|a| a.running.take()) else {
+            return;
+        };
+        let _ = running.view.update(cx, |view, cx| {
+            view.update_progress(cx);
+            let mut result = result;
+            // The importer only emits Finished after successful conversion
+            // and indexing. A subsequent report-publication error must not
+            // misrepresent the already committed work as failed conversion.
+            if result.kind == TerminalKind::Failed
+                && view.progress.as_ref().is_some_and(|p| {
+                    p.events
+                        .last()
+                        .is_some_and(|entry| matches!(entry.event, ImportProgress::Finished { .. }))
+                })
+            {
+                result.kind = TerminalKind::Completed;
+                let warning = std::mem::replace(
+                    &mut result.detail,
+                    i18n::text("package.dialog.complete").into(),
+                );
+                result.refresh_warning = Some(match result.refresh_warning.take() {
+                    Some(previous) => format!("{warning}\n{previous}"),
+                    None => warning,
+                });
+            }
+            view.terminal = Some(result);
+            view.control = None;
+            cx.notify();
+        });
+    }
+    pub fn cancel_on_owner_drop(&self) {
+        if let Some(running) = self
+            .active
+            .as_ref()
+            .and_then(|a| a.running.as_ref())
+            .filter(|r| r.cancellable)
+        {
+            running.control.cancel();
+        }
+    }
+}
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum TerminalKind {
+    Completed,
+    Cancelled,
+    Failed,
+}
+pub struct Completion {
+    kind: TerminalKind,
+    detail: String,
+    pub refresh_warning: Option<String>,
+}
+impl Completion {
+    pub fn from_result(result: &Result<jobs::Outcome>) -> Self {
+        match result {
+            Ok(outcome) => Self {
+                kind: TerminalKind::Completed,
+                detail: outcome.message.clone(),
+                refresh_warning: None,
+            },
+            Err(e) => Self {
+                kind: if jobs::is_cancelled_error(e) {
+                    TerminalKind::Cancelled
+                } else {
+                    TerminalKind::Failed
+                },
+                detail: if jobs::is_cancelled_error(e) {
+                    i18n::text("package.dialog.partial-kept").into()
+                } else {
+                    format!("{e:#}")
+                },
+                refresh_warning: None,
+            },
+        }
+    }
+    pub fn interrupted() -> Self {
+        Self {
+            kind: TerminalKind::Failed,
+            detail: i18n::text("package.dialog.worker-failed").into(),
+            refresh_warning: None,
+        }
+    }
+}
+struct PackageDialog {
+    owner: DialogOwner<Workbench>,
+    generation: u64,
+    target: Target,
+    mode: PackageMode,
+    path: Entity<InputState>,
+    accepted_path: Option<String>,
+    control: Option<jobs::Control>,
+    terminal: Option<Completion>,
+    phase: String,
+    progress: Option<jobs::ImportProgressView>,
+    follow: bool,
+    scroll: ScrollHandle,
+    error: Option<String>,
+}
+impl PackageDialog {
+    fn new(
+        owner: DialogOwner<Workbench>,
+        generation: u64,
+        target: Target,
+        mode: PackageMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        // Also clear exact parent state if the native window is closed
+        // outside our buttons (the framework checks actual incarnation).
+        let _ = owner.on_closed(cx, move |owner, _, cx| {
+            owner.package_panel.clear(generation);
+            cx.notify();
+        });
+        let close = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            close
+                .update(cx, |view, cx| view.request_close(window, cx))
+                .unwrap_or(true)
+        });
+        let path =
+            cx.new(|cx| InputState::new(window, cx).placeholder(i18n::text(mode.path_hint())));
+        Self {
+            owner,
+            generation,
+            target,
+            mode,
+            path,
+            accepted_path: None,
+            control: None,
+            terminal: None,
+            phase: String::new(),
+            progress: None,
+            follow: true,
+            scroll: ScrollHandle::new(),
+            error: None,
+        }
+    }
+    fn request_close(&mut self, window: &mut Window, cx: &mut Context<Self>) -> bool {
+        if let Some(control) = &self.control {
+            // Native X requests cancellation at a safe boundary, not a
+            // force-close. Noncancellable single-package jobs must finish.
+            if self.mode.cancellable() {
+                control.cancel();
+            }
+            cx.notify();
+            return false;
+        }
+        crate::file_picker::cancel(window);
+        let generation = self.generation;
+        let _ = self.owner.update_entity(cx, |owner, cx| {
+            owner.package_panel.clear(generation);
+            cx.notify();
+        });
+        true
+    }
+    fn close(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.request_close(window, cx) {
+            window.remove_window();
+        }
+    }
+    fn browse(
+        &mut self,
+        zotero_db: bool,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.control.is_none()
+                && self.terminal.is_none()
+                && !crate::file_picker::active(window),
+            i18n::text("package.dialog.pending")
+        );
+        let original = self.path.read(cx).value().to_string();
+        use crate::file_picker::Request;
+        let request = match &self.mode {
+            PackageMode::Import => Request::file().filter("Literature", &["lit"]),
+            PackageMode::Zotero if zotero_db => Request::file()
+                .title("Zotero")
+                .filter("SQLite", &["sqlite"]),
+            PackageMode::Zotero => Request::folder().title("Zotero"),
+            PackageMode::Export { .. } => Request::save()
+                .filter("Literature", &["lit"])
+                .name("literature.lit"),
+            PackageMode::RecoverDirectory => Request::folder(),
+        };
+        crate::file_picker::request(request, window, cx, move |this, result, window, cx| {
+            let selected = (|| -> Result<()> {
+                let Some(mut paths) = result? else {
+                    return Ok(());
+                };
+                anyhow::ensure!(
+                    this.owner.is_current(cx)
+                        && this.control.is_none()
+                        && this.terminal.is_none()
+                        && this.path.read(cx).value().to_string() == original,
+                    i18n::text("package.dialog.expired")
+                );
+                anyhow::ensure!(paths.len() == 1, i18n::text("package.dialog.one-path"));
+                let path = paths.remove(0);
+                let text = path
+                    .to_str()
+                    .context(i18n::text("package.dialog.path-encoding"))?
+                    .to_owned();
+                this.path
+                    .update(cx, |input, cx| input.set_value(text, window, cx));
+                Ok(())
+            })();
+            this.error = selected.err().map(|e| format!("{e:#}"));
+            cx.notify();
+        })
+    }
+    fn submit(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+        anyhow::ensure!(
+            self.control.is_none()
+                && self.terminal.is_none()
+                && !crate::file_picker::active(window),
+            i18n::text("package.dialog.pending")
+        );
+        let exact = self.path.read(cx).value().to_string();
+        let path = review_path(&self.mode, &exact)?;
+        let generation = self.generation;
+        let mode = self.mode.clone();
+        let target = self.target.clone();
+        let child = cx.weak_entity();
+        let control = self.owner.update_entity(cx, move |owner, cx| {
+            owner.commit_package_dialog(generation, target, mode, path, child, cx)
+        })??;
+        self.phase = control.text();
+        self.accepted_path = Some(exact);
+        self.control = Some(control);
+        self.error = None;
+        self.update_progress(cx);
+        Ok(())
+    }
+    fn update_progress(&mut self, cx: &mut Context<Self>) {
+        let Some(control) = &self.control else {
+            return;
+        };
+        let phase = control.text();
+        let progress = control.import_progress();
+        let changed = phase != self.phase
+            || progress.as_ref().map(|p| p.revision) != self.progress.as_ref().map(|p| p.revision);
+        if changed {
+            self.phase = phase;
+            self.progress = progress;
+            if self.follow {
+                self.scroll.scroll_to_bottom();
+            }
+            cx.notify();
+        }
+    }
+    fn report(&mut self, result: Result<()>, cx: &mut Context<Self>) {
+        self.error = result.err().map(|e| format!("{e:#}"));
+        cx.notify();
+    }
+}
+impl Drop for PackageDialog {
+    fn drop(&mut self) {
+        if self.mode.cancellable() {
+            if let Some(control) = &self.control {
+                control.cancel();
+            }
+        }
+    }
+}
+fn review_path(mode: &PackageMode, exact: &str) -> Result<PathBuf> {
+    let path = PathBuf::from(exact);
+    anyhow::ensure!(
+        !exact.is_empty() && path.is_absolute(),
+        i18n::text("package.dialog.absolute")
+    );
+    anyhow::ensure!(
+        !mode.requires_lit()
+            || path
+                .extension()
+                .and_then(|s| s.to_str())
+                .is_some_and(|s| s.eq_ignore_ascii_case("lit")),
+        i18n::text("package.dialog.suffix")
+    );
+    Ok(path)
+}
+impl Workbench {
+    pub fn open_package_panel(
+        &mut self,
+        mode: PackageMode,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        if self.package_panel.active.is_some() {
+            if owned_dialog::active(window, cx) {
+                owned_dialog::focus_active(window, cx);
+                return Ok(());
+            }
+            // Shared modal owner already closed this child; never reuse its
+            // token or a result from an unrelated writer.
+            self.package_panel.active = None;
+        }
+        self.lib()?;
+        if !matches!(mode, PackageMode::Export { .. }) && !self.guard_switch(cx) {
+            return Ok(());
+        }
+        let generation = self
+            .package_panel
+            .generation
+            .checked_add(1)
+            .context("package dialog generation exhausted")?;
+        let target = Target::capture(self);
+        let title = i18n::text(mode.title());
+        owned_dialog::open(
+            window,
+            cx,
+            DialogSpec::new(title, 680., 500.).min_size(560., 430.),
+            move |owner, window, cx| {
+                PackageDialog::new(owner, generation, target, mode, window, cx)
+            },
+        )?;
+        self.package_panel.generation = generation;
+        self.package_panel.active = Some(Active {
+            generation,
+            running: None,
+        });
+        cx.notify();
+        Ok(())
+    }
+    pub fn open_export_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
+        let item = self
+            .item
+            .as_ref()
+            .context(i18n::text("package.dialog.select-export"))?;
+        self.open_package_panel(
+            PackageMode::Export {
+                unit_id: item.id.clone(),
+                title: item.title.clone(),
+            },
+            window,
+            cx,
+        )
+    }
+    fn commit_package_dialog(
+        &mut self,
+        generation: u64,
+        target: Target,
+        mode: PackageMode,
+        path: PathBuf,
+        view: WeakEntity<PackageDialog>,
+        cx: &mut Context<Self>,
+    ) -> Result<jobs::Control> {
+        anyhow::ensure!(
+            self.package_panel.current(generation)
+                && self
+                    .package_panel
+                    .active
+                    .as_ref()
+                    .is_some_and(|a| a.running.is_none())
+                && Target::capture(self) == target,
+            i18n::text("package.dialog.expired")
+        );
+        if !matches!(mode, PackageMode::Export { .. }) {
+            anyhow::ensure!(self.guard_switch(cx), i18n::text("package.dialog.draft"));
+        }
+        match &mode {
+            PackageMode::Import => self.import_package(path, cx)?,
+            PackageMode::Zotero => self.import_zotero(path, cx)?,
+            PackageMode::Export { unit_id, .. } => {
+                anyhow::ensure!(
+                    self.selected_id()? == *unit_id,
+                    i18n::text("package.dialog.expired")
+                );
+                let revision = target
+                    .revision
+                    .context(i18n::text("package.dialog.expired"))?;
+                self.export_package(path, revision, cx)?;
+            }
+            PackageMode::RecoverDirectory => self.recover_unit(path, cx)?,
+        }
+        let control = self
+            .job
+            .as_ref()
+            .context("package worker did not start")?
+            .control
+            .clone();
+        self.package_panel
+            .active
+            .as_mut()
+            .expect("validated active package dialog")
+            .running = Some(Running {
+            control: control.clone(),
+            view,
+            cancellable: mode.cancellable(),
+        });
+        Ok(control)
+    }
+}
+
+/// All event text comes from actual importer callbacks. "Verified" means
+/// verified in staging; only UnitFinished updates the durable unit counters.
+pub fn progress_line(event: &ImportProgress) -> String {
+    use ImportProgress::*;
+    match event {
+        Snapshot => i18n::text("package.zotero-snapshot").into(),
+        Grouped { total } => {
+            i18n::format_text("package.event.grouped", &[("total", total.to_string())])
+        }
+        Units { done, total } => i18n::format_text(
+            "package.event.units",
+            &[("done", done.to_string()), ("total", total.to_string())],
+        ),
+        UnitStarted { key, title } => i18n::format_text(
+            "package.event.unit-start",
+            &[
+                ("key", approval_visible(key)),
+                ("title", approval_visible(title)),
+            ],
+        ),
+        AttachmentStarted { key, name } => i18n::format_text(
+            "package.event.attachment-start",
+            &[("key", attachment_label(key, name.as_deref()))],
+        ),
+        AttachmentFinished { key, name, status } => {
+            let key_name = match status {
+                AttachmentProgressStatus::Verified => "package.event.attachment-staged",
+                AttachmentProgressStatus::LinkOnly => "package.event.attachment-link",
+                AttachmentProgressStatus::Unresolved => "package.event.attachment-unresolved",
+            };
+            i18n::format_text(key_name, &[("key", attachment_label(key, name.as_deref()))])
+        }
+        NoteFinished { key, structured } => i18n::format_text(
+            if *structured {
+                "package.event.note-structured"
+            } else {
+                "package.event.note"
+            },
+            &[("key", approval_visible(key))],
+        ),
+        AnnotationFinished { key, status } => {
+            let label = match status {
+                AnnotationProgressStatus::Converted => "package.event.annotation",
+                AnnotationProgressStatus::UnresolvedGeometry => "package.event.annotation-geometry",
+                AnnotationProgressStatus::MissingAttachment => "package.event.annotation-missing",
+            };
+            i18n::format_text(label, &[("key", approval_visible(key))])
+        }
+        UnitFinished {
+            key,
+            title,
+            status,
+            attachments,
+            notes,
+            annotations,
+        } => {
+            let item = if title.is_empty() {
+                approval_visible(key)
+            } else {
+                format!("{} · {}", approval_visible(key), approval_visible(title))
+            };
+            match status {
+                UnitProgressStatus::Imported => i18n::format_text(
+                    "package.event.unit-committed",
+                    &[
+                        ("item", item),
+                        ("attachments", attachments.to_string()),
+                        ("notes", notes.to_string()),
+                        ("annotations", annotations.to_string()),
+                    ],
+                ),
+                UnitProgressStatus::AlreadyImported => {
+                    i18n::format_text("package.event.unit-skipped", &[("item", item)])
+                }
+                UnitProgressStatus::UnattachedAnnotation => {
+                    i18n::format_text("package.event.unit-orphan", &[("item", item)])
+                }
+            }
+        }
+        Relations => i18n::text("package.zotero-relations").into(),
+        RelationsFinished {
+            resolved,
+            unresolved,
+        } => i18n::format_text(
+            "package.event.relations",
+            &[
+                ("resolved", resolved.to_string()),
+                ("unresolved", unresolved.to_string()),
+            ],
+        ),
+        Index => i18n::text("package.zotero-index").into(),
+        Finished {
+            imported,
+            skipped,
+            attachments,
+            notes,
+            annotations,
+            unresolved,
+            skipped_deleted,
+        } => i18n::format_text(
+            "package.event.finished",
+            &[
+                ("imported", imported.to_string()),
+                ("skipped", skipped.to_string()),
+                ("attachments", attachments.to_string()),
+                ("notes", notes.to_string()),
+                ("annotations", annotations.to_string()),
+                ("unresolved", unresolved.to_string()),
+                ("deleted", skipped_deleted.to_string()),
+            ],
+        ),
+    }
+}
+fn attachment_label(key: &str, name: Option<&str>) -> String {
+    match name.filter(|v| !v.is_empty()) {
+        Some(name) => format!("{} · {}", approval_visible(key), approval_visible(name)),
+        None => approval_visible(key),
+    }
+}
+fn multiline_visible(text: &str) -> String {
+    text.lines()
+        .map(approval_visible)
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+fn data_row(label: &str, value: &str, id: &'static str) -> Div {
+    let value = approval_visible(value);
+    let tip: SharedString = value.clone().into();
+    div()
+        .flex()
+        .items_center()
+        .gap_2()
+        .min_w_0()
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(ds::MUTED))
+                .flex_shrink_0()
+                .child(label.to_owned()),
+        )
+        .child(
+            div()
+                .id(id)
+                .min_w_0()
+                .flex_1()
+                .truncate()
+                .text_sm()
+                .child(value)
+                .tooltip(move |window, cx| {
+                    gpui_component::tooltip::Tooltip::new(tip.clone()).build(window, cx)
+                }),
+        )
+}
+fn counter(label: &str, count: usize) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .rounded_md()
+        .border_1()
+        .border_color(rgb(0xE7E8EB))
+        .p_2()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(
+            div()
+                .text_xs()
+                .text_color(rgb(ds::MUTED))
+                .child(label.to_owned()),
+        )
+        .child(
+            div()
+                .text_lg()
+                .font_weight(gpui::FontWeight::SEMIBOLD)
+                .child(count.to_string()),
+        )
+}
+impl PackageDialog {
+    fn render_path(&self, window: &Window, cx: &mut Context<Self>) -> Div {
+        let picker = crate::file_picker::active(window);
+        div()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .justify_center()
+            .gap_4()
+            .p_5()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_3()
+                    .child(
+                        div()
+                            .size(px(44.))
+                            .rounded_lg()
+                            .bg(rgb(ds::ACCENT_HOVER))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .flex_shrink_0()
+                            .child(ds::icon(self.mode.icon(), ds::ACCENT, 24.)),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(heading(i18n::text(self.mode.title())))
+                            .children(match &self.mode {
+                                PackageMode::Export { title, .. } => {
+                                    Some(muted(approval_visible(title)))
+                                }
+                                _ => None,
+                            }),
+                    ),
+            )
+            .child(data_row(
+                i18n::text("package.dialog.library"),
+                &self.target.library.to_string_lossy(),
+                "package-dialog-library",
+            ))
+            .child(
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_2()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(div().flex_1().min_w_0().child(Input::new(&self.path)))
+                            .child(
+                                ds::action(
+                                    "package-path-browse",
+                                    "folder",
+                                    i18n::action("package-path-browse"),
+                                    true,
+                                )
+                                .when(picker, |d| d.opacity(0.45))
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        if crate::file_picker::active(window) {
+                                            return;
+                                        }
+                                        let r = this.browse(false, window, cx);
+                                        this.report(r, cx);
+                                    },
+                                )),
+                            )
+                            .children(matches!(self.mode, PackageMode::Zotero).then(|| {
+                                ds::action(
+                                    "package-path-database",
+                                    "document",
+                                    i18n::action("package.dialog.database"),
+                                    false,
+                                )
+                                .when(picker, |d| d.opacity(0.45))
+                                .on_click(cx.listener(
+                                    |this, _, window, cx| {
+                                        if crate::file_picker::active(window) {
+                                            return;
+                                        }
+                                        let r = this.browse(true, window, cx);
+                                        this.report(r, cx);
+                                    },
+                                ))
+                            })),
+                    )
+                    .children(picker.then(|| {
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .min_w_0()
+                            .child(muted(i18n::text("package.dialog.picker-open")))
+                            .child(div().flex_1())
+                            .child(
+                                ds::action(
+                                    "package-picker-cancel",
+                                    "close",
+                                    i18n::action("package.dialog.stop-picker"),
+                                    true,
+                                )
+                                .on_click(cx.listener(
+                                    |_, _, window, cx| {
+                                        crate::file_picker::cancel(window);
+                                        cx.notify();
+                                    },
+                                )),
+                            )
+                    })),
+            )
+            .children(self.error.as_ref().map(|e| {
+                div()
+                    .text_sm()
+                    .text_color(rgb(ds::DANGER))
+                    .child(multiline_visible(e))
+            }))
+    }
+    fn render_progress(&self, cx: &mut Context<Self>) -> Div {
+        let running = self.control.as_ref();
+        let cancelling = running.is_some_and(jobs::Control::cancelled);
+        let status = match self.terminal.as_ref().map(|t| t.kind) {
+            Some(TerminalKind::Completed) => "package.dialog.complete",
+            Some(TerminalKind::Cancelled) => "package.dialog.cancelled",
+            Some(TerminalKind::Failed) => "package.dialog.failed",
+            None if cancelling => "package.dialog.cancelling",
+            None => "package.dialog.running",
+        };
+        let color = match self.terminal.as_ref().map(|t| t.kind) {
+            Some(TerminalKind::Completed) => 0x217A52,
+            Some(TerminalKind::Cancelled) => ds::WARN,
+            Some(TerminalKind::Failed) => ds::DANGER,
+            None => ds::ACCENT,
+        };
+        let icon = match self.terminal.as_ref().map(|t| t.kind) {
+            Some(TerminalKind::Completed) => "check",
+            Some(TerminalKind::Cancelled) => "stop",
+            Some(TerminalKind::Failed) => "warning",
+            None => "refresh",
+        };
+        let total = self.progress.as_ref().and_then(|p| p.total);
+        let done = self.progress.as_ref().map_or(0, |p| p.done);
+        div()
+            .flex_1()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .px_4()
+            .py_3()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .children(running.is_some().then(|| {
+                        ds::icon(icon, color, 24.).with_animation(
+                            "package-working",
+                            Animation::new(Duration::from_millis(1200)).repeat(),
+                            |svg, delta| {
+                                svg.with_transformation(gpui::Transformation::rotate(
+                                    gpui::percentage(delta),
+                                ))
+                            },
+                        )
+                    }))
+                    .children(running.is_none().then(|| ds::icon(icon, color, 24.)))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(heading(i18n::text(status)))
+                            .children((running.is_some() && !self.phase.is_empty()).then(|| {
+                                div()
+                                    .w_full()
+                                    .min_w_0()
+                                    .text_sm()
+                                    .text_color(rgb(ds::MUTED))
+                                    .child(self.phase.chars().take(90).collect::<String>())
+                            })),
+                    ),
+            )
+            .children(self.accepted_path.as_deref().map(|p| {
+                data_row(
+                    i18n::text("package.dialog.source"),
+                    p,
+                    "package-dialog-source",
+                )
+            }))
+            .children(total.map(|total| {
+                let fraction = if total == 0 {
+                    0.
+                } else {
+                    done.min(total) as f32 / total as f32
+                };
+                div()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .child(muted(i18n::text("package.dialog.unit-progress")))
+                            .child(div().text_sm().child(format!("{done} / {total}"))),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(6.))
+                            .rounded_full()
+                            .bg(rgb(0xE6E7E9))
+                            .overflow_hidden()
+                            .child(
+                                div()
+                                    .h_full()
+                                    .w(gpui::relative(fraction))
+                                    .rounded_full()
+                                    .bg(rgb(color)),
+                            ),
+                    )
+            }))
+            // .lit verification/export and Zotero snapshot do not expose a
+            // truthful denominator. Keep an actual animated indeterminate bar
+            // rather than manufacturing percentages or counts.
+            .children((total.is_none() && running.is_some()).then(|| {
+                div()
+                    .w_full()
+                    .h(px(6.))
+                    .rounded_full()
+                    .bg(rgb(0xE6E7E9))
+                    .overflow_hidden()
+                    .flex()
+                    .child(div().h_full().flex_shrink_0().with_animation(
+                        "package-indeterminate",
+                        Animation::new(Duration::from_millis(1320)).repeat(),
+                        |spacer, delta| spacer.w(gpui::relative(delta * 0.72)),
+                    ))
+                    .child(
+                        div()
+                            .h_full()
+                            .w(gpui::relative(0.28))
+                            .flex_shrink_0()
+                            .rounded_full()
+                            .bg(rgb(ds::ACCENT)),
+                    )
+            }))
+            .children(
+                (total.is_none()
+                    && self
+                        .terminal
+                        .as_ref()
+                        .is_some_and(|t| t.kind == TerminalKind::Completed))
+                .then(|| div().w_full().h(px(6.)).rounded_full().bg(rgb(color))),
+            )
+            .children(self.progress.as_ref().map(|p| {
+                div()
+                    .flex()
+                    .gap_2()
+                    .child(counter(
+                        i18n::compact("package.dialog.imported"),
+                        p.imported,
+                    ))
+                    .child(counter(i18n::compact("package.dialog.skipped"), p.skipped))
+                    .child(counter(
+                        i18n::compact("package.dialog.attachments"),
+                        p.attachments,
+                    ))
+                    .child(counter(i18n::compact("package.dialog.notes"), p.notes))
+                    .child(counter(
+                        i18n::compact("package.dialog.annotations"),
+                        p.annotations,
+                    ))
+            }))
+            .children(self.progress.as_ref().map(|p| {
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .min_h_0()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(
+                                div()
+                                    .font_weight(gpui::FontWeight::SEMIBOLD)
+                                    .text_xs()
+                                    .child(i18n::text("package.dialog.log")),
+                            )
+                            .children((p.dropped > 0).then(|| {
+                                div()
+                                    .text_xs()
+                                    .text_color(rgb(ds::MUTED))
+                                    .child(i18n::format_text(
+                                        "package.dialog.log-omitted",
+                                        &[("count", p.dropped.to_string())],
+                                    ))
+                            }))
+                            .child(div().flex_1())
+                            .child(
+                                ds::action(
+                                    "package-follow-log",
+                                    "chevron-down",
+                                    i18n::selected(
+                                        i18n::action("package.dialog.follow"),
+                                        self.follow,
+                                    ),
+                                    true,
+                                )
+                                .on_click(cx.listener(
+                                    |this, _, _, cx| {
+                                        this.follow = !this.follow;
+                                        if this.follow {
+                                            this.scroll.scroll_to_bottom();
+                                        }
+                                        cx.notify();
+                                    },
+                                )),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("package-progress-log")
+                            .flex_1()
+                            .min_h_0()
+                            .min_w_0()
+                            .overflow_y_scroll()
+                            .track_scroll(&self.scroll)
+                            .bg(rgb(0xF8F9FA))
+                            .rounded_md()
+                            .border_1()
+                            .border_color(rgb(0xE5E7EB))
+                            .px_2()
+                            .py_1()
+                            .flex()
+                            .flex_col()
+                            .children(p.events.iter().map(|entry| {
+                                let text = progress_line(&entry.event);
+                                let tip: SharedString = text.clone().into();
+                                div()
+                                    .id(SharedString::from(format!(
+                                        "package-event-{}",
+                                        entry.sequence
+                                    )))
+                                    .min_w_0()
+                                    .flex_shrink_0()
+                                    .flex()
+                                    .items_center()
+                                    .gap_2()
+                                    .py_1()
+                                    .child(
+                                        div()
+                                            .w(px(44.))
+                                            .flex_shrink_0()
+                                            .text_xs()
+                                            .text_color(rgb(ds::MUTED))
+                                            .child(entry.sequence.to_string()),
+                                    )
+                                    .child(
+                                        div().min_w_0().flex_1().truncate().text_xs().child(text),
+                                    )
+                                    .tooltip(move |window, cx| {
+                                        gpui_component::tooltip::Tooltip::new(tip.clone())
+                                            .build(window, cx)
+                                    })
+                            })),
+                    )
+            }))
+            .children(self.terminal.as_ref().map(|t| {
+                div()
+                    .flex_shrink_0()
+                    .min_w_0()
+                    .max_h(px(92.))
+                    .id("package-completion-message")
+                    .overflow_y_scroll()
+                    .text_sm()
+                    .child(
+                        div()
+                            .text_color(rgb(if t.kind == TerminalKind::Failed {
+                                ds::DANGER
+                            } else {
+                                ds::INK
+                            }))
+                            .child(multiline_visible(&t.detail)),
+                    )
+                    .children(t.refresh_warning.as_ref().map(|w| {
+                        div()
+                            .mt_1()
+                            .text_color(rgb(ds::WARN))
+                            .child(multiline_visible(w))
+                    }))
+            }))
+    }
+}
+impl Render for PackageDialog {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let selected = self.accepted_path.is_none();
+        let picking = crate::file_picker::active(window);
+        let can_start = selected && !picking && self.control.is_none() && self.terminal.is_none();
+        let running = self.control.is_some();
+        let cancellable = running
+            && self.mode.cancellable()
+            && !self.control.as_ref().is_some_and(jobs::Control::cancelled);
+        let body = if selected {
+            self.render_path(window, cx)
+        } else {
+            self.render_progress(cx)
+        };
+        div()
+            .size_full()
+            .min_h_0()
+            .min_w_0()
+            .flex()
+            .flex_col()
+            .bg(rgb(ds::SURFACE))
+            .text_color(rgb(ds::INK))
+            .child(body)
+            .child(
+                div()
+                    .h(px(52.))
+                    .flex_shrink_0()
+                    .border_t_1()
+                    .border_color(rgb(0xE7E8EB))
+                    .px_4()
+                    .flex()
+                    .items_center()
+                    .justify_end()
+                    .gap_2()
+                    .children(selected.then(|| {
+                        button("package-path-cancel", i18n::action("package-path-cancel"))
+                            .on_click(cx.listener(|this, _, window, cx| this.close(window, cx)))
+                    }))
+                    .children(selected.then(|| {
+                        button(
+                            "package-path-commit",
+                            i18n::selected(i18n::action(self.mode.action()), true),
+                        )
+                        .when(!can_start, |d| d.opacity(0.45))
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if crate::file_picker::active(window) {
+                                return;
+                            }
+                            let r = this.submit(window, cx);
+                            this.report(r, cx);
+                        }))
+                    }))
+                    .children((running && self.mode.cancellable()).then(|| {
+                        button("package-cancel-job", i18n::action("cancel-job"))
+                            .when(!cancellable, |d| d.opacity(0.45))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Some(control) = &this.control {
+                                    control.cancel();
+                                    cx.notify();
+                                }
+                            }))
+                    }))
+                    .children(self.terminal.is_some().then(|| {
+                        button(
+                            "package-dialog-acknowledge",
+                            i18n::action("package.dialog.close"),
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| this.close(window, cx)))
+                    })),
+            )
+    }
+}
+
+#[cfg(test)]
+mod modal_tests {
+    use super::*;
+    #[test]
+    fn path_review_preserves_exact_path_and_rejects_wrong_suffix() {
+        let base = if cfg!(windows) {
+            "C:\\资料\\lab.lit"
+        } else {
+            "/资料/lab.lit"
+        };
+        assert_eq!(
+            review_path(&PackageMode::Import, base).unwrap(),
+            PathBuf::from(base)
+        );
+        assert!(review_path(&PackageMode::Import, "lab.lit").is_err());
+        let wrong = if cfg!(windows) {
+            "C:\\资料\\lab.zip"
+        } else {
+            "/资料/lab.zip"
+        };
+        assert!(
+            review_path(
+                &PackageMode::Export {
+                    unit_id: "x".into(),
+                    title: "x".into()
+                },
+                wrong
+            )
+            .is_err()
+        );
+        let zotero = if cfg!(windows) {
+            "C:\\资料\\zotero.sqlite"
+        } else {
+            "/资料/zotero.sqlite"
+        };
+        assert_eq!(
+            review_path(&PackageMode::Zotero, zotero).unwrap(),
+            PathBuf::from(zotero)
+        );
+    }
+    #[test]
+    fn cancellation_classification_does_not_treat_late_cancel_as_failure() {
+        let control = jobs::Control::new("import");
+        control.cancel();
+        let cancelled: Result<jobs::Outcome> = Err(control.check().unwrap_err());
+        assert_eq!(
+            Completion::from_result(&cancelled).kind,
+            TerminalKind::Cancelled
+        );
+        let unrelated: Result<jobs::Outcome> = Err(anyhow!("unrelated failure"));
+        assert_eq!(
+            Completion::from_result(&unrelated).kind,
+            TerminalKind::Failed
+        );
+        assert_eq!(
+            Completion::from_result(&Ok(jobs::Outcome::message("committed"))).kind,
+            TerminalKind::Completed
+        );
     }
 }
 #[derive(Clone)]
@@ -37,177 +1261,6 @@ pub struct RevisionPreview {
     annotations: usize,
 }
 impl Workbench {
-    pub fn open_package_panel(
-        &mut self,
-        mode: PackageMode,
-        window: &mut Window,
-        cx: &mut Context<Self>,
-    ) -> Result<()> {
-        self.lib()?;
-        if matches!(mode, PackageMode::Import | PackageMode::Zotero | PackageMode::RecoverDirectory)
-            && !self.guard_switch(cx)
-        {
-            return Ok(());
-        }
-        self.package_panel.generation = self.package_panel.generation.wrapping_add(1);
-        self.package_panel.mode = Some(mode);
-        self.package_panel
-            .path
-            .update(cx, |input, cx| input.set_value("", window, cx));
-        cx.notify();
-        Ok(())
-    }
-    pub fn open_export_panel(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
-        let item = self.item.as_ref().context("请先选择要导出的文献")?;
-        self.open_package_panel(
-            PackageMode::Export {
-                unit_id: item.id.clone(),
-                title: item.title.clone(),
-            },
-            window,
-            cx,
-        )
-    }
-    fn browse_package_path(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
-        let mode = self.package_panel.mode.clone().context("没有待处理的文献包操作")?;
-        let generation = self.package_panel.generation;
-        let original = self.package_panel.path.read(cx).value().to_string();
-        use crate::file_picker::Request;
-        let request=match mode {
-            PackageMode::Import => Request::file().filter("Literature",&["lit"]),
-            PackageMode::Zotero => Request::folder().title("Zotero"),
-            PackageMode::Export { .. } => Request::save().filter("Literature",&["lit"]).name("literature.lit"),
-            PackageMode::RecoverDirectory => Request::folder(),
-        };
-        self.pick_path(request,window,cx,move|this,path,window,cx|{
-            anyhow::ensure!(this.package_panel.generation==generation && this.package_panel.mode.is_some()
-                && this.package_panel.path.read(cx).value().to_string()==original,
-                "File picker selection expired; enter a path or browse again");
-            let value=path.to_str().context("路径不支持显示为文本")?.to_owned();
-            this.package_panel.path.update(cx,|input,cx|input.set_value(value,window,cx));
-            Ok(())
-        })
-    }
-    fn commit_package_panel(&mut self, cx: &mut Context<Self>) -> Result<()> {
-        let mode = self
-            .package_panel
-            .mode
-            .clone()
-            .context("没有待处理的文献包操作")?;
-        let path = PathBuf::from(self.package_panel.path.read(cx).value().trim());
-        anyhow::ensure!(path.is_absolute(), "请输入完整绝对路径，而不是相对路径");
-        match mode {
-            PackageMode::Import => {
-                anyhow::ensure!(
-                    path
-                            .extension()
-                            .and_then(|s| s.to_str())
-                            .is_some_and(|s| s.eq_ignore_ascii_case("lit")),
-                    "请输入已有 .lit 文件"
-                );
-                anyhow::ensure!(self.guard_switch(cx), "先保存或取消当前草稿");
-                self.import_package(path, cx)?;
-            }
-            PackageMode::Zotero => {
-                anyhow::ensure!(self.guard_switch(cx), "先保存或取消当前草稿");
-                self.import_zotero(path, cx)?;
-            }
-            PackageMode::Export { unit_id, .. } => {
-                anyhow::ensure!(
-                    self.selected_id()? == unit_id,
-                    "选中文献已变化，请重新打开导出面板"
-                );
-                self.export_package(path, cx)?;
-            }
-            PackageMode::RecoverDirectory => {
-                anyhow::ensure!(self.guard_switch(cx), "先保存或取消当前草稿");
-                self.recover_unit(path, cx)?;
-            }
-        }
-        self.package_panel.mode = None;
-        Ok(())
-    }
-    pub fn render_package_panel(&self, cx: &mut Context<Self>) -> Option<Div> {
-        let mode = self.package_panel.mode.as_ref()?;
-        let (title, detail, action) = match mode {
-            PackageMode::Import => (
-                "导入完整 .lit 文献包".to_owned(),
-                "只读取指定包；独立清单、文件摘要及历史先校验，不覆盖分歧历史。",
-                crate::i18n::action("package-commit-import"),
-            ),
-            PackageMode::Zotero => (
-                crate::i18n::text("text.initialize-from-zotero").to_owned(),
-                crate::i18n::text("package.zotero-path"),
-                crate::i18n::action("package-commit-import"),
-            ),
-            PackageMode::Export { title, .. } => (
-                crate::i18n::format_text("dynamic.package.export-saved",&[("title",format!("{title}"))]),
-                "完整历史、原始附件、笔记和独立批注打包。目标须在活动文献库之外且尚不存在。",
-                crate::i18n::action("package-commit-export"),
-            ),
-            PackageMode::RecoverDirectory => (
-                "恢复独立文献目录".to_owned(),
-                "从该目录的自包含清单和原件恢复，先校验；不覆盖同 ID 分歧。",
-                crate::i18n::action("package-commit-recover"),
-            ),
-        };
-        Some(
-            div()
-                .mx_3()
-                .my_1()
-                .p_2()
-                .rounded_md()
-                .bg(rgb(0xEEF5F8))
-                .border_1()
-                .border_color(rgb(BORDER))
-                .flex()
-                .flex_col()
-                .gap_1()
-                .child(heading(title))
-                .child(muted(detail))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_1()
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .child(Input::new(&self.package_panel.path)),
-                        )
-                        .child(button("package-path-browse", crate::i18n::action("package-path-browse")).on_click(
-                            cx.listener(|this, _, window, cx| {
-                                if let Err(e) = this.browse_package_path(window, cx) {
-                                    this.report(Err(e), "");
-                                }
-                                cx.notify();
-                            }),
-                        )),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .gap_1()
-                        .child(button("package-path-commit", action).on_click(cx.listener(
-                            |this, _, _, cx| {
-                                if let Err(e) = this.commit_package_panel(cx) {
-                                    this.report(Err(e), "");
-                                }
-                                cx.notify();
-                            },
-                        )))
-                        .child(button("package-path-cancel", crate::i18n::action("package-path-cancel")).on_click(cx.listener(
-                            |this, _, window, cx| {
-                                crate::file_picker::cancel(window);
-                                this.package_panel.generation = this.package_panel.generation.wrapping_add(1);
-                                this.package_panel.mode = None;
-                                cx.notify();
-                            },
-                        ))),
-                ),
-        )
-    }
     pub fn preview_revision_restore(
         &mut self,
         revision: u64,
@@ -275,9 +1328,49 @@ impl Workbench {
         if self.selected.as_ref() != Some(&review.unit) {
             return None;
         }
-        Some(card().child(heading(crate::i18n::text("ui.package-ui.review-historical-restoration"))).child(muted(crate::i18n::format_text("dynamic.package.restore-review",&[("current",format!("{}",review.current)),("revision",format!("{}",review.revision)),("title",format!("{}",review.title)),("attachments",format!("{}",review.attachments)),("notes",format!("{}",review.notes)),("annotations",format!("{}",review.annotations))])))
-            .child(div().flex().gap_1()
-              .child(button("confirm-history-restore",crate::i18n::action("confirm-history-restore")).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.confirm_revision_restore(cx){this.report(Err(e),"");}cx.notify();})))
-              .child(button("cancel-history-restore",crate::i18n::action("cancel-history-restore")).on_click(cx.listener(|this,_,_,cx|{this.revision_preview=None;cx.notify();})))))
+        Some(
+            card()
+                .child(heading(crate::i18n::text(
+                    "ui.package-ui.review-historical-restoration",
+                )))
+                .child(muted(crate::i18n::format_text(
+                    "dynamic.package.restore-review",
+                    &[
+                        ("current", format!("{}", review.current)),
+                        ("revision", format!("{}", review.revision)),
+                        ("title", format!("{}", review.title)),
+                        ("attachments", format!("{}", review.attachments)),
+                        ("notes", format!("{}", review.notes)),
+                        ("annotations", format!("{}", review.annotations)),
+                    ],
+                )))
+                .child(
+                    div()
+                        .flex()
+                        .gap_1()
+                        .child(
+                            button(
+                                "confirm-history-restore",
+                                crate::i18n::action("confirm-history-restore"),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Err(e) = this.confirm_revision_restore(cx) {
+                                    this.report(Err(e), "");
+                                }
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            button(
+                                "cancel-history-restore",
+                                crate::i18n::action("cancel-history-restore"),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.revision_preview = None;
+                                cx.notify();
+                            })),
+                        ),
+                ),
+        )
     }
 }

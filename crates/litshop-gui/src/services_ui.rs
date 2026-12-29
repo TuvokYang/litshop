@@ -128,6 +128,23 @@ pub struct Services {
 
 }
 impl Services {
+    pub(super) fn rebind_inputs(&mut self,window:&mut Window,cx:&mut Context<Workbench>) {
+        use crate::operation_dialog::rebind_input;
+        let t=crate::i18n::text;
+        rebind_input(&mut self.sync_url,window,cx,"https://example.org/dav/lit/",false);
+        rebind_input(&mut self.sync_user,window,cx,t("ui.services-ui.webdav-username"),false);
+        rebind_input(&mut self.sync_password,window,cx,t("ui.services-ui.webdav-password-this-session-only"),true);
+        rebind_input(&mut self.sync_key,window,cx,t("ui.services-ui.64-character-hexadecimal-encryption-key"),true);
+        rebind_input(&mut self.sync_chunk,window,cx,"",false);
+        rebind_input(&mut self.scrub_days,window,cx,"",false);
+        rebind_input(&mut self.sync_unit,window,cx,t("ui.services-ui.item-uuid-empty-current-selection"),false);
+        rebind_input(&mut self.citation_program,window,cx,t("ui.services-ui.absolute-path-to-trusted-local-pandoc"),false);
+        rebind_input(&mut self.citation_style,window,cx,"",false);
+        rebind_input(&mut self.citation_locale,window,cx,"",false);
+        rebind_input(&mut self.citation_locator,window,cx,t("ui.services-ui.page-locator-optional"),false);
+        rebind_input(&mut self.identifier,window,cx,t("ui.services-ui.doi-isbn-pmid-arxiv-known-identifier-links-supported"),false);
+        rebind_input(&mut self.feed_url,window,cx,t("ui.services-ui.rss-or-atom-url"),false);
+    }
     pub fn new(window: &mut Window, cx: &mut Context<Workbench>) -> Self {
         let scrub_days = cx.new(|cx| InputState::new(window, cx).default_value("30"));
         let sync_url =
@@ -2022,8 +2039,8 @@ impl Workbench {
                     .child(pref_button("feed-import",crate::i18n::action("feed-import")).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.import_feed_preview(cx){this.report(Err(e),"");}cx.notify();})))))))
             .children((tab==ServiceTab::Agent).then(||pref_group(crate::i18n::text("agent.config"))
                 .child(div().flex().gap_2()
-                    .child(pref_button("agent-settings-open",crate::i18n::action("agent.config")).on_click(cx.listener(|this,_,_,cx|{
-                        if let Err(e)=crate::agent_ui::open_agent_config(this.root.clone(),cx){this.report(Err(e),"");}cx.notify();
+                    .child(pref_button("agent-settings-open",crate::i18n::action("agent.config")).on_click(cx.listener(|this,_,window,cx|{
+                        if let Err(e)=crate::agent_ui::open_agent_config_owned(this.root.clone(),window,cx){this.report(Err(e),"");}cx.notify();
                     })))
                     .child(pref_button("agent-window-open",crate::i18n::action("agent.workspace")).on_click(cx.listener(|this,_,_,cx|{
                         if let Err(e)=crate::agent_ui::open_agent_window_with_control(false,String::new(),this.root.clone(),this.native_research_host(),this.research_context(),cx){this.report(Err(e),"");}cx.notify();

@@ -3,6 +3,7 @@
 use super::*;use gpui::ClipboardItem;
 pub(super) struct BrowserConnectorUi{port:Entity<InputState>,service:Option<litshop_capture::OwnerConnector>,token:Option<String>}
 impl BrowserConnectorUi{
+ pub(super) fn rebind_inputs(&mut self,window:&mut Window,cx:&mut Context<Workbench>){crate::operation_dialog::rebind_input(&mut self.port,window,cx,"",false)}
  pub(super) fn new(window:&mut Window,cx:&mut Context<Workbench>)->Self{Self{port:cx.new(|cx|InputState::new(window,cx).default_value("17653")),service:None,token:None}}
  pub(super) fn stop(&mut self){if let Some(service)=&self.service{service.stop();}self.token=None;}
 }

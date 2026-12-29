@@ -76,6 +76,14 @@ pub struct Organization {
     error: Option<String>,
 }
 impl Organization {
+    pub(super) fn rebind_inputs(&mut self,window:&mut Window,cx:&mut Context<Workbench>) {
+        use crate::operation_dialog::rebind_input;
+        let t=crate::i18n::text;
+        rebind_input(&mut self.folder,window,cx,t("ui.organization.collection-path-e-g-research-methods"),false);
+        rebind_input(&mut self.saved_name,window,cx,t("ui.organization.name-for-the-saved-search"),false);
+        rebind_input(&mut self.relation,window,cx,t("ui.organization.related-literature-uuid"),false);
+    }
+
     pub fn new(root: &Path, window: &mut Window, cx: &mut Context<Workbench>) -> Self {
         let folder = cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::text("ui.organization.collection-path-e-g-research-methods")));
         let saved_name = cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::text("ui.organization.name-for-the-saved-search")));

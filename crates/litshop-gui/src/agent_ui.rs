@@ -360,6 +360,8 @@ pub(super) struct AgentWindow{
     profile_probes:BTreeMap<String,ProfileProbe>,
     settings_notice:Option<String>,
     floating:bool,
+    embedded:bool,
+    caption_minimizable:bool,
     sidebar_collapsed:bool,
     error:Option<String>,
     review:Option<(String,AgentLaunchReview,String,ReviewToken)>,
@@ -389,7 +391,7 @@ impl AgentWindow{
             self.research_context=context;
         }
     }
-    pub(super) fn embedded(library_root:PathBuf,window:&mut Window,cx:&mut Context<Self>)->Self{Self::new(false,String::new(),library_root,window,cx)}
+    pub(super) fn embedded(library_root:PathBuf,window:&mut Window,cx:&mut Context<Self>)->Self{let mut view=Self::new(false,String::new(),library_root,window,cx);view.embedded=true;view}
     fn new(floating:bool,source:String,library_root:PathBuf,window:&mut Window,cx:&mut Context<Self>)->Self{
         let form=ProfileForm::new(window,cx);
         let profile_search=input_hint(window,cx,1,"",i18n::text("agent.settings.search"));
@@ -408,7 +410,7 @@ impl AgentWindow{
             #[cfg(target_os="linux")] verification:None,
             #[cfg(target_os="linux")] managed_root_form:None,catalog:catalog_ui::CatalogUi::default(),project_ui:study_project_ui::ProjectUi::default(),registry,registry_error,
             conversations:BTreeMap::from([("1".into(),conversation)]),active:"1".into(),
-            next_id:2,config_open:false,form,settings_page:SettingsPage::Connection,profile_search,_profile_search_subscription:profile_search_subscription,profile_probes:BTreeMap::new(),settings_notice:None,floating,sidebar_collapsed:floating,error:None,review:None,launch_review_job:None,auth_tx,auth_rx,auth_pending:VecDeque::new(),closing:Arc::new(AtomicBool::new(false)),reviewed_history:None,test_review:false,test_return:None,closing_conversations:BTreeSet::new()};
+            next_id:2,config_open:false,form,settings_page:SettingsPage::Connection,profile_search,_profile_search_subscription:profile_search_subscription,profile_probes:BTreeMap::new(),settings_notice:None,floating,embedded:false,caption_minimizable:!floating,sidebar_collapsed:floating,error:None,review:None,launch_review_job:None,auth_tx,auth_rx,auth_pending:VecDeque::new(),closing:Arc::new(AtomicBool::new(false)),reviewed_history:None,test_review:false,test_return:None,closing_conversations:BTreeSet::new()};
         this.config_open=this.registry.profiles.is_empty();
         this.catalog.opened();
         // Settings entry chooses a stable default/first record; no process starts.
@@ -1315,6 +1317,8 @@ impl Render for AgentWindow{
                      #[cfg(not(target_os="linux"))] {self.render_chat(cx)}
                  };
         div().size_full().min_h_0().bg(rgb(0xFFFFFF)).flex().flex_col()
+         .children((!self.embedded).then(||crate::window_chrome::standalone_header(window,
+            format!("litshop · {}",i18n::text("agent.name")),self.caption_minimizable,true)))
          .children(crate::file_picker::active(window).then(||div().px_2().py_1().flex().items_center().justify_between()
             .child(muted(crate::file_picker::cancel_label()))
             .children(crate::file_picker::manual_available(window).then(||button("agent-manual-native-picker",crate::file_picker::manual_action()).on_click(cx.listener(|_,_,window,cx|{
@@ -1361,19 +1365,33 @@ pub(super) fn open_floating_agent_window_with_control(source:String,library_root
     open_window(true,source,library_root,false,Some(owner),display,control,context,cx)
 }
 pub(super) fn open_agent_config(library_root:PathBuf,cx:&mut App)->Result<()>{open_window(false,String::new(),library_root,true,None,None,None,ResearchContext::default(),cx)}
+pub(super) fn open_agent_config_owned(library_root:PathBuf,parent:&Window,cx:&mut App)->Result<()>{
+    // Linux's native transient owner is selected from the focused window.
+    // Keep this Agent settings child modeless: it must not obstruct an
+    // unrelated external research authorization arriving in the Workbench.
+    #[cfg(any(target_os="linux",target_os="freebsd"))]
+    anyhow::ensure!(cx.active_window().is_some_and(|h|h.window_id()==parent.window_handle().window_id()),"Agent settings requires its focused owner window");
+    let owner=owned_window::Owner::capture(parent)?;
+    let display=parent.display(cx).map(|d|d.id());
+    open_window(false,String::new(),library_root,true,Some(owner),display,None,ResearchContext::default(),cx)
+}
+
 fn open_window(floating:bool,source:String,library_root:PathBuf,config_open:bool,owner:Option<owned_window::Owner>,display:Option<gpui::DisplayId>,control:Option<litshop_research::ResearchHost>,context:ResearchContext,cx:&mut App)->Result<()>{
     let bounds=Bounds::centered(display,if floating{size(px(580.),px(680.))}else{size(px(1024.),px(760.))},cx);
+    let caption_minimizable=!floating&&owner.is_none();
+    let show_owned_after_binding=cfg!(windows)&&owner.is_some();
     let handle=cx.open_window(WindowOptions{
         window_bounds:Some(WindowBounds::Windowed(bounds)),
         window_min_size:Some(size(px(480.),px(520.))),
-        kind:if floating{gpui::WindowKind::Floating}else{gpui::WindowKind::Normal},
+        kind:if floating||owner.is_some(){gpui::WindowKind::Floating}else{gpui::WindowKind::Normal},
         display_id:display,
-        focus:!floating,
-        is_minimizable:!floating,
-        titlebar:Some(TitlebarOptions{title:Some(format!("litshop · {}",i18n::text("agent.name")).into()),appears_transparent:false,traffic_light_position:None}),
+        focus:!floating&&!show_owned_after_binding,
+        show:!show_owned_after_binding,
+        is_minimizable:caption_minimizable,
+        titlebar:Some(crate::window_chrome::titlebar(format!("litshop · {}",i18n::text("agent.name")))),
         app_id:Some("org.litshop.desktop.agent".into()),..Default::default()
     },move|window,cx|{
-        let view=cx.new(|cx|{let mut v=AgentWindow::new(floating,source,library_root,window,cx);v.config_open|=config_open;v.research_control=control;v.research_context=context;v});
+        let view=cx.new(|cx|{let mut v=AgentWindow::new(floating,source,library_root,window,cx);v.config_open|=config_open;v.caption_minimizable=caption_minimizable;v.research_control=control;v.research_context=context;v});
         let closing_view=view.downgrade();
         window.on_window_should_close(cx,move|_,cx|{
             let _=closing_view.update(cx,|view,_|view.shutdown());
@@ -1382,13 +1400,17 @@ fn open_window(floating:bool,source:String,library_root:PathBuf,config_open:bool
         cx.new(|cx|Root::new(view,window,cx))
     })?;
     if let Some(owner)=owner{
-        // Only user-initiated launch. Do not call activate_window or set
-        // topmost. A failed owner relationship closes this new dialog.
+        // User-initiated launch, no TOPMOST or synchronous frame change.
+        // The Windows child starts hidden until its exact owner is bound.
         handle.update(cx,|_,window,_|{
             let result=owner.apply(window);
             if result.is_err(){window.remove_window();}
             result
         })??;
+        if show_owned_after_binding{
+            let id=handle;
+            cx.defer(move|cx|{let _=id.update(cx,|_,window,_|window.activate_window());});
+        }
     }
     Ok(())
 }

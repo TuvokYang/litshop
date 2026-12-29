@@ -13,12 +13,6 @@ mod windows {
     const WS_CHILD:isize=0x40000000;
     const WS_EX_APPWINDOW:isize=0x00040000;
     const GW_OWNER:u32=4;
-    const SWP_NOSIZE:u32=0x0001;
-    const SWP_NOMOVE:u32=0x0002;
-    const SWP_NOZORDER:u32=0x0004;
-    const SWP_NOACTIVATE:u32=0x0010;
-    const SWP_FRAMECHANGED:u32=0x0020;
-    const SWP_NOOWNERZORDER:u32=0x0200;
     #[link(name="user32")]
     unsafe extern "system" {
         fn IsWindow(hwnd:Hwnd)->i32;
@@ -28,7 +22,6 @@ mod windows {
         fn GetWindowLongPtrW(hwnd:Hwnd,index:i32)->isize;
         #[cfg_attr(target_pointer_width="32",link_name="SetWindowLongW")]
         fn SetWindowLongPtrW(hwnd:Hwnd,index:i32,value:isize)->isize;
-        fn SetWindowPos(hwnd:Hwnd,after:Hwnd,x:i32,y:i32,w:i32,h:i32,flags:u32)->i32;
     }
     #[link(name="kernel32")]
     unsafe extern "system" {
@@ -88,9 +81,9 @@ mod windows {
             // Remove just the forced taskbar entry; preserve rendering styles.
             let exstyle=read_long(window,GWL_EXSTYLE)?;
             write_long(window,GWL_EXSTYLE,exstyle&!WS_EX_APPWINDOW)?;
-            ensure!(unsafe{SetWindowPos(window,std::ptr::null_mut(),0,0,0,0,
-                SWP_NOSIZE|SWP_NOMOVE|SWP_NOZORDER|SWP_NOACTIVATE|SWP_FRAMECHANGED|SWP_NOOWNERZORDER)}!=0,
-                "failed to refresh owned window: {}",std::io::Error::last_os_error());
+            // The caller creates the dialog hidden on Windows, sets ownership
+            // before first show, and defers activation until the App borrow has
+            // returned. Never synchronously trigger WM_SIZE via FRAMECHANGED.
             ensure!(unsafe{GetWindow(window,GW_OWNER)}==self.0,"Win32 owner relation changed");
             Ok(())
         }

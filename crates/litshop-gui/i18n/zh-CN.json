@@ -1,4 +1,16 @@
 {
+  "operation.review-first": {
+    "compact": "审阅",
+    "full": "请先完成待处理的授权审阅。"
+  },
+  "operation.close-first": {
+    "compact": "关闭",
+    "full": "请先关闭当前操作窗口。"
+  },
+  "operation.review": {
+    "compact": "审阅",
+    "full": "打开待审阅操作"
+  },
   "research.scope.library": {
     "compact": "全库",
     "full": "全部当前文献"
@@ -7151,8 +7163,14 @@
     "compact": "路径",
     "full": "填写现有私有目录的绝对路径"
   },
-  "verification.checking": {"compact": "校验", "full": "正在校验所选文件哈希"},
-  "verification.saving": {"compact": "保存", "full": "正在应用已批准的哈希复核"},
+  "verification.checking": {
+    "compact": "校验",
+    "full": "正在校验所选文件哈希"
+  },
+  "verification.saving": {
+    "compact": "保存",
+    "full": "正在应用已批准的哈希复核"
+  },
   "agent.catalog.title": {
     "compact": "内置",
     "full": "内置 ACP Agent"
@@ -7688,5 +7706,349 @@
   "study.reference-limit": {
     "compact": "上限",
     "full": "关联文献数已达上限"
+  },
+  "window.caption.minimize": {
+    "compact": "最小",
+    "full": "最小化"
+  },
+  "window.caption.maximize": {
+    "compact": "最大",
+    "full": "最大化"
+  },
+  "window.caption.restore": {
+    "compact": "还原",
+    "full": "还原窗口"
+  },
+  "window.caption.close": {
+    "compact": "关闭",
+    "full": "关闭窗口"
+  },
+  "package.dialog.draft": {
+    "compact": "草稿",
+    "full": "请先保存或取消当前草稿"
+  },
+  "package.dialog.picker-open": {
+    "compact": "选择",
+    "full": "正在选择路径"
+  },
+  "package.dialog.stop-picker": {
+    "compact": "停止",
+    "full": "取消文件选择"
+  },
+  "package.dialog.close": {
+    "compact": "关闭",
+    "full": "关闭结果"
+  },
+  "package.dialog.database": {
+    "compact": "文件",
+    "full": "选择 Zotero SQLite 数据库文件"
+  },
+  "package.event.note": {
+    "compact": "笔记",
+    "full": "已转换笔记 {key}"
+  },
+  "package.event.relations": {
+    "compact": "链接",
+    "full": "已恢复链接 {resolved}，未解析 {unresolved}"
+  },
+  "package.dialog.log-omitted": {
+    "compact": "省略",
+    "full": "前 {count} 条已滚动移出"
+  },
+  "package.dialog.notes": {
+    "compact": "笔记",
+    "full": "已提交笔记"
+  },
+  "package.event.unit-orphan": {
+    "compact": "跳过",
+    "full": "孤立批注，跳过 {item}"
+  },
+  "package.dialog.expired": {
+    "compact": "过期",
+    "full": "操作目标已改变，请重新打开对话框"
+  },
+  "package.dialog.follow": {
+    "compact": "跟随",
+    "full": "跟随最新日志"
+  },
+  "package.event.annotation-geometry": {
+    "compact": "批注",
+    "full": "批注定位未解析 {key}"
+  },
+  "package.dialog.report-failed": {
+    "compact": "报告",
+    "full": "转换报告保存失败"
+  },
+  "package.event.attachment-unresolved": {
+    "compact": "缺失",
+    "full": "附件未解析 {key}"
+  },
+  "package.event.unit-committed": {
+    "compact": "提交",
+    "full": "已提交 {item}（附件 {attachments}、笔记 {notes}、批注 {annotations}）"
+  },
+  "package.dialog.path-encoding": {
+    "compact": "路径",
+    "full": "该路径无法表示为文本"
+  },
+  "package.dialog.export-path": {
+    "compact": "路径",
+    "full": "输入新 .lit 文件的完整路径"
+  },
+  "package.dialog.log": {
+    "compact": "日志",
+    "full": "转换日志"
+  },
+  "package.dialog.import-working": {
+    "compact": "导入",
+    "full": "正在校验并导入 .lit 文献包"
+  },
+  "package.dialog.source": {
+    "compact": "路径",
+    "full": "操作路径"
+  },
+  "package.event.attachment-start": {
+    "compact": "附件",
+    "full": "读取附件 {key}"
+  },
+  "package.dialog.worker-failed": {
+    "compact": "失败",
+    "full": "后台任务意外退出；已提交的数据保留，请重新打开文献库"
+  },
+  "package.dialog.zotero-finished": {
+    "compact": "完成",
+    "full": "新增 {imported}，跳过 {skipped}。报告：{path}"
+  },
+  "package.event.finished": {
+    "compact": "完成",
+    "full": "新增 {imported}，跳过 {skipped}；附件 {attachments}、笔记 {notes}、批注 {annotations}；未解析定位/关系 {unresolved}，已删除 {deleted}"
+  },
+  "package.dialog.pending": {
+    "compact": "等待",
+    "full": "请等待或取消当前操作"
+  },
+  "package.dialog.unit-progress": {
+    "compact": "进度",
+    "full": "文献转换"
+  },
+  "package.dialog.skipped": {
+    "compact": "跳过",
+    "full": "已跳过已有文献"
+  },
+  "package.dialog.recover": {
+    "compact": "恢复",
+    "full": "恢复独立文献单元"
+  },
+  "package.dialog.cancelled": {
+    "compact": "取消",
+    "full": "已停止；此前提交的文献保留"
+  },
+  "package.dialog.one-path": {
+    "compact": "路径",
+    "full": "请选择一个路径"
+  },
+  "package.dialog.export-working": {
+    "compact": "导出",
+    "full": "正在校验并导出 .lit 文献包"
+  },
+  "package.dialog.complete": {
+    "compact": "完成",
+    "full": "转换完成"
+  },
+  "package.dialog.cancelling": {
+    "compact": "停止",
+    "full": "正在停止，等待安全边界"
+  },
+  "package.dialog.library": {
+    "compact": "文库",
+    "full": "文献库"
+  },
+  "package.event.annotation": {
+    "compact": "批注",
+    "full": "已转换批注 {key}"
+  },
+  "package.event.units": {
+    "compact": "进度",
+    "full": "已处理 {done}/{total} 个文献单元"
+  },
+  "package.dialog.suffix": {
+    "compact": "后缀",
+    "full": "文件后缀必须为 .lit"
+  },
+  "package.dialog.partial-kept": {
+    "compact": "保留",
+    "full": "此前提交的文献已保留；可稍后重新导入剩余文献。"
+  },
+  "package.dialog.recover-path": {
+    "compact": "路径",
+    "full": "选择独立文献单元目录"
+  },
+  "package.dialog.recovered": {
+    "compact": "完成",
+    "full": "独立文献单元恢复成功"
+  },
+  "package.dialog.select-export": {
+    "compact": "选择",
+    "full": "请先选中文献"
+  },
+  "package.event.unit-start": {
+    "compact": "转换",
+    "full": "转换 {key} · {title}"
+  },
+  "package.dialog.imported": {
+    "compact": "新增",
+    "full": "已新增文献"
+  },
+  "package.event.unit-skipped": {
+    "compact": "跳过",
+    "full": "已存在，跳过 {item}"
+  },
+  "package.event.attachment-staged": {
+    "compact": "暂存",
+    "full": "附件校验并暂存 {key}"
+  },
+  "package.event.attachment-link": {
+    "compact": "链接",
+    "full": "保留附件链接 {key}"
+  },
+  "package.dialog.annotations": {
+    "compact": "批注",
+    "full": "已提交批注"
+  },
+  "package.event.note-structured": {
+    "compact": "笔记",
+    "full": "已转换结构化笔记 {key}"
+  },
+  "package.dialog.absolute": {
+    "compact": "路径",
+    "full": "请输入完整绝对路径"
+  },
+  "package.dialog.export": {
+    "compact": "导出",
+    "full": "导出 .lit 文献包"
+  },
+  "package.dialog.failed": {
+    "compact": "失败",
+    "full": "操作未完成"
+  },
+  "package.dialog.report-saving": {
+    "compact": "报告",
+    "full": "正在保存转换报告"
+  },
+  "package.dialog.lit-path": {
+    "compact": "路径",
+    "full": "选择 .lit 文献包"
+  },
+  "package.event.annotation-missing": {
+    "compact": "批注",
+    "full": "批注附件缺失 {key}"
+  },
+  "package.event.grouped": {
+    "compact": "分组",
+    "full": "已识别 {total} 个文献单元"
+  },
+  "package.dialog.import": {
+    "compact": "导入",
+    "full": "导入 .lit 文献包"
+  },
+  "package.dialog.zotero": {
+    "compact": "导入",
+    "full": "导入 Zotero 文献库"
+  },
+  "package.dialog.recover-working": {
+    "compact": "恢复",
+    "full": "正在校验并恢复文献单元"
+  },
+  "package.dialog.attachments": {
+    "compact": "附件",
+    "full": "已提交附件"
+  },
+  "package.dialog.running": {
+    "compact": "处理",
+    "full": "正在处理"
+  },
+  "library.transfer.preparing": {
+    "compact": "检查",
+    "full": "正在检查文献历史并准备预览…"
+  },
+  "library.transfer.scope": {
+    "compact": "数量",
+    "full": "源快照：{source} · 目标快照：{target}"
+  },
+  "library.transfer.partial": {
+    "compact": "冲突",
+    "full": "兼容历史已合并；冲突保留，原库继续使用。"
+  },
+  "library.transfer.merge-question": {
+    "compact": "合并",
+    "full": "合并到此文献库？"
+  },
+  "library.transfer.org-conflict": {
+    "compact": "冲突",
+    "full": "组织历史：{error}"
+  },
+  "library.transfer.applying": {
+    "compact": "处理",
+    "full": "正在复核并执行文献库变更…"
+  },
+  "library.transfer.safe-review": {
+    "compact": "确认",
+    "full": "源文件保留；验证后的目标库独立打开并成为默认库。设备凭据不复制。"
+  },
+  "library.transfer.hint": {
+    "compact": "位置",
+    "full": "空目录自动迁移；现有 litshop 库须确认合并。选择磁盘根目录自动追加 litshop。"
+  },
+  "library.transfer.cancel": {
+    "compact": "拒绝",
+    "full": "取消合并，源库和目标库保持不变"
+  },
+  "library.transfer.partial-review": {
+    "compact": "冲突",
+    "full": "只合并兼容历史；冲突保留，当前库与默认库不变。"
+  },
+  "library.transfer.review": {
+    "compact": "预览",
+    "full": "文献库变更待确认"
+  },
+  "library.transfer.browse": {
+    "compact": "浏览",
+    "full": "选择目标目录"
+  },
+  "library.transfer.open-failed": {
+    "compact": "失败",
+    "full": "目标操作完成，但窗口打开失败；原库继续使用"
+  },
+  "library.transfer.opened": {
+    "compact": "已开",
+    "full": "已打开 {path} 并设为默认库；原库文件保留，旧窗口服务已停止。"
+  },
+  "library.transfer.default-failed": {
+    "compact": "失败",
+    "full": "目标库已打开，但默认路径保存失败"
+  },
+  "library.transfer.path": {
+    "compact": "目录",
+    "full": "目标文献库绝对路径"
+  },
+  "library.transfer.select": {
+    "compact": "选择",
+    "full": "选择此文献库路径"
+  },
+  "library.transfer.counts": {
+    "compact": "结果",
+    "full": "新增/推进 {added} · 相同 {same} · 目标独有 {only} · 冲突 {conflicts}"
+  },
+  "library.transfer.direction": {
+    "compact": "方向",
+    "full": "当前：{source}\n目标：{target}"
+  },
+  "library.transfer.handoff": {
+    "compact": "已开",
+    "full": "文献历史已验证并打开；原库保留，设备配置与凭据未复制。"
+  },
+  "library.transfer.confirm": {
+    "compact": "同意",
+    "full": "确认将当前库合并到所选目标库"
   }
 }

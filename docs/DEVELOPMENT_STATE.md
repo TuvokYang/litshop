@@ -22,3 +22,11 @@ V106: project name and Cargo package names updated; locked Linux CLI/Core/resear
 
 - Discover VS Code-installed Antigravity ACP CLI in the actual user home `.gemini/bin` on Windows, Linux and macOS, without needing PATH. Discovery still only inspects native executables; a separately reviewed ACP handshake is required.
 - Clarify the research empty-state invitation in both locales. Actual Linux plugin regression suite: 85 passed, 6 optional ignored; Windows-target plugin test typecheck passed. Native Windows execution was not tested.
+
+## 0.1.0-alpha.4 — native operation windows and library location
+
+- Settings are a separate native window with category navigation; new item, search, batch, collection, library location and package workflows use owned windows without replacing the library/research viewport.
+- Windows uses GPUI's custom caption hit testing and dedicated SVG minimize, maximize, restore and close icons; Linux/macOS retain their native decorations.
+- Zotero migration displays real grouped-unit progress and a bounded scrolling conversion log. Cancel at safe boundaries; completed units remain durable and retry skips exact previously migrated source identities.
+- Choose one library location. A disk root receives a `litshop` child; empty/new targets trigger verified literature/organization copy migration, existing native targets require reviewed merge, unrelated nonempty targets are rejected. No automatic source deletion or same-ID divergent history overwrite. The source remains a safety copy; device-local identity/secrets are not copied by the snapshot-based migration. GUI and CLI honor the same verified preferred root.
+- Native Windows runtime remains a separate acceptance gate.

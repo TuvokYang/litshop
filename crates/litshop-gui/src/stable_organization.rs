@@ -189,6 +189,14 @@ pub struct StableOrg {
     pub plan: Option<MemberPlan>,
 }
 impl StableOrg {
+    pub(super) fn rebind_inputs(&mut self,window:&mut Window,cx:&mut Context<Workbench>) {
+        use crate::operation_dialog::rebind_input;
+        let t=crate::i18n::text;
+        rebind_input(&mut self.name,window,cx,t("ui.stable-organization.collection-name"),false);
+        rebind_input(&mut self.search_name,window,cx,t("ui.stable-organization.saved-search-name"),false);
+        rebind_input(&mut self.history_revision,window,cx,t("ui.stable-organization.organization-revision-number"),false);
+    }
+
     pub fn new(window: &mut Window, cx: &mut Context<Workbench>) -> Self {
         Self {
             state: None,

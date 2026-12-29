@@ -1,102 +1,185 @@
-//! Per-user list of explicitly remembered library roots. A profile stores a
-//! label and canonical path only; every window owns an independent Core lock,
-//! reader state, secrets, sync identity, plugin registry and MCP authorization.
+//! Owner-controlled library location. Every window owns one independent
+//! Core writer, device identity, sync credentials, plugins and tool grants.
+//! Copy-migration and merge are reviewed snapshot operations, not SQLite moves.
 use super::*;
-const MAX_PROFILES: usize = 256;
-#[derive(Clone, Debug, Eq, PartialEq)]
-struct Profile {
-    label: String,
-    root: PathBuf,
-}
+use litshop_core::{
+    library_location_config_path as profile_path,
+    read_library_location_config_at as read_config_at, LibraryLocationConfig as Config,
+    LibraryLocationProfile as Profile, MAX_LIBRARY_LOCATIONS as MAX_PROFILES,
+};
+use litshop_core::{
+    LibraryRestoreReport, LibraryTransferApplied, LibraryTransferMode as Mode,
+    LibraryTransferReview,
+};
 pub struct Profiles {
     pub show: bool,
-    profiles: Vec<Profile>,
+    owner: gpui::AnyWindowHandle,
+    config: Config,
     error: Option<String>,
+    target: Entity<InputState>,
+    _target_subscription: gpui::Subscription,
+    active: bool,
+    review: Option<LibraryTransferReview>,
+    last_report: Option<LibraryRestoreReport>,
+    notice: Option<String>,
 }
-fn profile_path() -> Option<PathBuf> {
-    #[cfg(target_os = "windows")]
-    {
-        env::var_os("LOCALAPPDATA").map(|p| PathBuf::from(p).join("litshop/profiles.json"))
+fn ordinary(meta: &std::fs::Metadata) -> bool {
+    if meta.file_type().is_symlink() {
+        return false;
     }
-    #[cfg(not(target_os = "windows"))]
+    #[cfg(windows)]
     {
-        env::var_os("XDG_CONFIG_HOME")
-            .map(PathBuf::from)
-            .or_else(|| env::var_os("HOME").map(|p| PathBuf::from(p).join(".config")))
-            .map(|p| p.join("litshop/profiles.json"))
+        use std::os::windows::fs::MetadataExt;
+        if meta.file_attributes() & 0x400 != 0 {
+            return false;
+        }
     }
+    true
+}
+fn read_config() -> Result<Config> {
+    match profile_path() {
+        Some(path) => read_config_at(&path),
+        None => Ok(Config::default()),
+    }
+}
+fn persist_preferred(root: &Path) -> Result<Config> {
+    let path = profile_path().context("Local configuration directory unavailable")?;
+    persist_preferred_at(&path, root)
+}
+fn persist_preferred_at(path: &Path, root: &Path) -> Result<Config> {
+    let root = litshop_core::validate_existing_library_root(root)?;
+    // Refuse to replace a corrupt existing file; concurrent owner windows read
+    // the current list at the point of explicit successful handoff.
+    let mut cfg = read_config_at(path)?;
+    if cfg.profiles.len() < MAX_PROFILES && !cfg.profiles.iter().any(|p| p.root == root) {
+        let label = root
+            .file_name()
+            .unwrap_or_default()
+            .to_string_lossy()
+            .into_owned();
+        if !label.is_empty() && label.len() <= 1024 {
+            cfg.profiles.push(Profile {
+                label,
+                root: root.clone(),
+            });
+        }
+    }
+    cfg.preferred = Some(root);
+    let dir = path.parent().context("Missing configuration directory")?;
+    std::fs::create_dir_all(dir)?;
+    let md = std::fs::symlink_metadata(dir)?;
+    anyhow::ensure!(
+        ordinary(&md) && md.is_dir(),
+        "Unsafe configuration directory"
+    );
+    let rows = cfg
+        .profiles
+        .iter()
+        .map(|p| serde_json::json!({"label":p.label,"root":p.root}))
+        .collect::<Vec<_>>();
+    let bytes = serde_json::to_vec_pretty(
+        &serde_json::json!({"version":2,"profiles":rows,"preferred":cfg.preferred}),
+    )?;
+    anyhow::ensure!(
+        bytes.len() <= 1024 * 1024,
+        "Configuration exceeds byte budget"
+    );
+    use std::io::Write;
+    let mut file = tempfile::NamedTempFile::new_in(dir)?;
+    file.write_all(&bytes)?;
+    file.as_file().sync_all()?;
+    file.persist(path)?;
+    #[cfg(unix)]
+    {
+        std::fs::File::open(dir)?.sync_all()?;
+    }
+    Ok(cfg)
 }
 impl Profiles {
-    pub fn new() -> Self {
-        let mut out = Self {
+    pub(super) fn transfer_active(&self) -> bool {
+        self.active
+    }
+    pub(super) fn finish_transfer_job(&mut self) {
+        self.active = false;
+    }
+    pub(super) fn cancel_transfer_review(&mut self) {
+        if let Some(review) = self.review.take() {
+            // A large private snapshot may take time to remove. Never clean
+            // it synchronously in the dialog's native click/close callback.
+            std::thread::spawn(move || drop(review));
+        }
+    }
+    fn subscribe_target(
+        input: &Entity<InputState>,
+        window: &Window,
+        cx: &mut Context<Workbench>,
+    ) -> gpui::Subscription {
+        cx.subscribe_in(
+            input,
+            window,
+            |this, _, event: &gpui_component::input::InputEvent, window, cx| {
+                if matches!(event, gpui_component::input::InputEvent::PressEnter { .. })
+                    && this.profiles.show
+                    && !this.profiles.active
+                    && this.profiles.review.is_none()
+                {
+                    if let Err(error) = this.begin_library_transfer(window, cx) {
+                        this.report(Err(error), "");
+                    }
+                    cx.notify();
+                }
+            },
+        )
+    }
+    pub(super) fn rebind_inputs(&mut self, window: &mut Window, cx: &mut Context<Workbench>) {
+        crate::operation_dialog::rebind_input(
+            &mut self.target,
+            window,
+            cx,
+            crate::i18n::text("library.transfer.path"),
+            false,
+        );
+        self._target_subscription = Self::subscribe_target(&self.target, window, cx);
+    }
+    pub fn new(window: &mut Window, cx: &mut Context<Workbench>) -> Self {
+        let (config, error) = match read_config() {
+            Ok(c) => (c, None),
+            Err(e) => (Config::default(), Some(format!("{e:#}"))),
+        };
+        let target = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(crate::i18n::text("library.transfer.path"))
+        });
+        let target_subscription = Self::subscribe_target(&target, window, cx);
+        Self {
             show: false,
-            profiles: vec![],
-            error: None,
-        };
-        if let Err(e) = out.reload() {
-            out.error = Some(crate::i18n::format_text("dynamic.settings.read-failed",&[("error",format!("{e:#}"))]));
+            owner: window.window_handle(),
+            config,
+            error,
+            target,
+            _target_subscription: target_subscription,
+            active: false,
+            review: None,
+            last_report: None,
+            notice: None,
         }
-        out
-    }
-    fn reload(&mut self) -> Result<()> {
-        let path = profile_path().context("没有可用的本机配置目录")?;
-        let meta = match std::fs::symlink_metadata(&path) {
-            Ok(m) => m,
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {
-                self.profiles.clear();
-                self.error = None;
-                return Ok(());
-            }
-            Err(e) => return Err(e.into()),
-        };
-        anyhow::ensure!(
-            !meta.file_type().is_symlink() && meta.is_file() && meta.len() <= 1024 * 1024,
-            "配置文件非法"
-        );
-        let json: serde_json::Value = serde_json::from_slice(&std::fs::read(path)?)?;
-        anyhow::ensure!(json["version"].as_u64() == Some(1), "未知配置格式");
-        let profiles = json["profiles"].as_array().context("缺少 profiles")?;
-        anyhow::ensure!(profiles.len() <= MAX_PROFILES, "配置列表超限");
-        let mut out = vec![];
-        for v in profiles {
-            let label = v["label"]
-                .as_str()
-                .filter(|x| !x.is_empty() && x.len() <= 1024)
-                .context("无效名称")?
-                .to_owned();
-            let root: PathBuf = serde_json::from_value(v["root"].clone())?;
-            anyhow::ensure!(root.is_absolute(), "文献库路径不是绝对路径");
-            out.push(Profile { label, root });
-        }
-        self.profiles = out;
-        self.error = None;
-        Ok(())
-    }
-    fn save(&self) -> Result<()> {
-        anyhow::ensure!(self.error.is_none(), "配置现有内容无效，拒绝覆盖");
-        let path = profile_path().context("没有本机配置目录")?;
-        let dir = path.parent().unwrap();
-        std::fs::create_dir_all(dir)?;
-        anyhow::ensure!(
-            !std::fs::symlink_metadata(dir)?.file_type().is_symlink(),
-            "配置路径不得为符号链接"
-        );
-        let rows = self
-            .profiles
-            .iter()
-            .map(|p| serde_json::json!({"label":p.label,"root":p.root}))
-            .collect::<Vec<_>>();
-        use std::io::Write;
-        let mut file = tempfile::NamedTempFile::new_in(dir)?;
-        file.write_all(&serde_json::to_vec_pretty(
-            &serde_json::json!({"version":1,"profiles":rows}),
-        )?)?;
-        file.as_file().sync_all()?;
-        file.persist(path)?;
-        Ok(())
     }
 }
+
+impl Drop for Profiles {
+    fn drop(&mut self) {
+        self.cancel_transfer_review();
+    }
+}
+
 pub fn open_library_window(root: PathBuf, startup: Option<PathBuf>, cx: &mut App) -> Result<()> {
+    open_library_window_with(root, startup, None, cx)
+}
+fn open_library_window_with(
+    root: PathBuf,
+    startup: Option<PathBuf>,
+    prepared: Option<Library>,
+    cx: &mut App,
+) -> Result<()> {
     let label = root
         .file_name()
         .unwrap_or_default()
@@ -107,108 +190,383 @@ pub fn open_library_window(root: PathBuf, startup: Option<PathBuf>, cx: &mut App
         WindowOptions {
             window_bounds: Some(WindowBounds::Windowed(bounds)),
             window_min_size: Some(size(px(1060.), px(650.))),
-            titlebar: Some(TitlebarOptions {
-                title: Some(format!("litshop · {label}").into()),
-                appears_transparent: false,
-                traffic_light_position: None,
-            }),
+            titlebar: Some(crate::window_chrome::titlebar(format!("litshop · {label}"))),
             app_id: Some("org.litshop.desktop".into()),
             ..Default::default()
         },
         move |window, cx| {
-            let view = cx.new(|cx| Workbench::new(root, startup, window, cx));
+            let view = cx.new(|cx| Workbench::new(root, startup, prepared, window, cx));
             cx.new(|cx| Root::new(view, window, cx))
         },
     )?;
+    cx.activate(true);
     Ok(())
 }
+
+fn report_panel(report: &LibraryRestoreReport) -> Div {
+    let s = crate::i18n::format_text(
+        "library.transfer.counts",
+        &[
+            ("added", report.installed_or_advanced.len().to_string()),
+            ("same", report.unchanged.len().to_string()),
+            ("only", report.local_only.len().to_string()),
+            ("conflicts", report.conflicts.len().to_string()),
+        ],
+    );
+    let mut panel = div().flex().flex_col().gap_1().child(muted(s));
+    if let Some(e) = report.organization_conflict.as_ref() {
+        panel = panel.child(div().text_color(rgb(0xB42318)).text_sm().child(
+            crate::i18n::format_text("library.transfer.org-conflict", &[("error", e.clone())]),
+        ));
+    }
+    if !report.conflicts.is_empty() {
+        panel = panel.child(
+            div()
+                .id("library-transfer-conflicts-scroll")
+                .max_h(px(170.))
+                .overflow_y_scroll()
+                .children(report.conflicts.iter().map(|(id, error)| {
+                    div()
+                        .text_sm()
+                        .text_color(rgb(0xB42318))
+                        .child(format!("{id} · {error}"))
+                })),
+        );
+    }
+    panel
+}
+
 impl Workbench {
-    fn remember_current_profile(&mut self) -> Result<()> {
-        let root = self.root.canonicalize()?;
-        self.profiles.reload()?;
+    fn choose_library_transfer_path(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
         anyhow::ensure!(
-            self.profiles.profiles.len() < MAX_PROFILES
-                || self.profiles.profiles.iter().any(|p| p.root == root),
-            "配置数量超限"
+            self.job.is_none() && self.profiles.review.is_none(),
+            "Finish the current library operation"
         );
-        if !self.profiles.profiles.iter().any(|p| p.root == root) {
-            let label = root
-                .file_name()
-                .unwrap_or_default()
-                .to_string_lossy()
-                .into_owned();
-            self.profiles.profiles.push(Profile { label, root });
-            if let Err(e) = self.profiles.save() {
-                self.profiles.profiles.pop();
-                return Err(e);
-            }
-        }
+        self.pick_path(
+            crate::file_picker::Request::folder().title(crate::i18n::text("library.transfer.path")),
+            window,
+            cx,
+            |this, path, window, cx| {
+                anyhow::ensure!(
+                    this.job.is_none() && this.profiles.review.is_none(),
+                    "Library operation changed"
+                );
+                let text = path
+                    .to_str()
+                    .context("Selected path cannot be represented as text")?
+                    .to_owned();
+                this.profiles
+                    .target
+                    .update(cx, |state, cx| state.set_value(text, window, cx));
+                this.begin_library_transfer(window, cx)
+            },
+        )
+    }
+    fn begin_library_transfer(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        anyhow::ensure!(
+            self.guard_switch(cx),
+            "Save or discard current drafts before changing libraries"
+        );
+        anyhow::ensure!(
+            self.profiles.review.is_none(),
+            "Cancel the previous library review first"
+        );
+        let entered = PathBuf::from(self.profiles.target.read(cx).value().to_string());
+        let path = litshop_core::normalize_library_location(&entered)?;
+        let text = path
+            .to_str()
+            .context("Target location cannot be represented as text")?
+            .to_owned();
+        self.profiles
+            .target
+            .update(cx, |state, cx| state.set_value(text, window, cx));
+        self.profiles.last_report = None;
+        self.profiles.notice = None;
+        self.start_job(
+            crate::i18n::text("library.transfer.preparing"),
+            false,
+            move |source, _| {
+                let review = LibraryTransferReview::prepare_location(source, &path)?;
+                if review.mode() == Mode::Migrate {
+                    // Choosing the absolute empty/new location already authorizes
+                    // the verified copy. Only an existing library needs merge review.
+                    let result = review.apply(source, true)?;
+                    Ok(jobs::Outcome {
+                        library_transfer_applied: Some(result),
+                        skip_refresh: true,
+                        ..Default::default()
+                    })
+                } else {
+                    Ok(jobs::Outcome {
+                        library_transfer_review: Some(review),
+                        skip_refresh: true,
+                        message: crate::i18n::text("library.transfer.review").into(),
+                        ..Default::default()
+                    })
+                }
+            },
+            cx,
+        )?;
+        self.profiles.active = true;
         Ok(())
     }
-    fn forget_profile(&mut self, root: PathBuf) -> Result<()> {
-        if MessageDialog::new()
-            .set_title(crate::i18n::text("dialog.profiles-ui.remove-this-entry-from-the-local-library-list"))
-            .set_description(crate::i18n::text("dialog.profiles-ui.only-the-path-entry-is-removed-library-files-literature-configura"))
-            .set_buttons(MessageButtons::YesNo)
-            .show()
-            != MessageDialogResult::Yes
-        {
-            return Ok(());
-        }
-        self.profiles.reload()?;
-        let old = self.profiles.profiles.clone();
-        self.profiles.profiles.retain(|p| p.root != root);
-        if let Err(e) = self.profiles.save() {
-            self.profiles.profiles = old;
-            return Err(e);
-        }
+    pub(super) fn receive_library_transfer_review(&mut self, review: LibraryTransferReview) {
+        // A review completed after the dialog was closed is not implicitly
+        // approved. It remains inert and requires an explicit second click.
+        self.profiles.review = Some(review);
+    }
+    fn apply_library_transfer(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        anyhow::ensure!(
+            self.guard_switch(cx),
+            "Save or discard current drafts before changing libraries"
+        );
+        let review = self
+            .profiles
+            .review
+            .take()
+            .context("Missing current transfer review")?;
+        self.profiles.notice = None;
+        self.start_job(
+            crate::i18n::text("library.transfer.applying"),
+            false,
+            move |source, _| {
+                let result = review.apply(source, true)?;
+                Ok(jobs::Outcome {
+                    library_transfer_applied: Some(result),
+                    skip_refresh: true,
+                    ..Default::default()
+                })
+            },
+            cx,
+        )?;
+        self.profiles.active = true;
         Ok(())
     }
-    fn open_other_profile(&mut self, root: PathBuf, cx: &mut Context<Self>) -> Result<()> {
-        let root = root.canonicalize()?;
-        let current = self
-            .root
-            .canonicalize()
-            .unwrap_or_else(|_| self.root.clone());
-        anyhow::ensure!(current != root, "当前窗口已经是此库");
-        anyhow::ensure!(
-            !root.starts_with(&current) && !current.starts_with(&root),
-            "不得将文献库嵌套在另一个库内"
-        );
-        // Prevent accidentally choosing this library's internal unit/staging
-        // directories. Other profiles are not accessed unless explicitly opened.
-        let mut parent = root.parent();
-        while let Some(dir) = parent {
-            if dir.join("units").is_dir()
-                && dir.join("staging").is_dir()
-                && dir.join("device").is_dir()
-            {
-                return Err(anyhow!("不能在现有文献库内部另建库"));
+    pub(super) fn receive_library_transfer_result(
+        &mut self,
+        applied: LibraryTransferApplied,
+        cx: &mut Context<Self>,
+    ) {
+        self.profiles.last_report = applied.report;
+        if let Some(library) = applied.library {
+            let root = library.root().to_owned();
+            // The Core target writer is transferred into the new window,
+            // not dropped and reopened. Old data is retained as a safety copy.
+            if let Err(e) = open_library_window_with(root.clone(), None, Some(library), cx) {
+                let notice = format!(
+                    "{}: {e:#}",
+                    crate::i18n::text("library.transfer.open-failed")
+                );
+                self.profiles.notice = Some(notice.clone());
+                self.report(Err(anyhow!(notice)), "");
+                return;
             }
-            parent = dir.parent();
+            self.stop_browser_connector();
+            self.stop_mcp();
+            self.services.open = false;
+            // Revoke native research authority for the old copy, without
+            // deleting active conversation history or user drafts.
+            let had_research = self.embedded_agent.is_some() || self.research_host.is_some();
+            if let Some(agent) = self.embedded_agent.as_ref() {
+                agent.update(cx, |agent, cx| {
+                    agent.set_research_control(None);
+                    cx.notify();
+                });
+            }
+            for pending in self.research_writes.drain(..) {
+                pending.deny("library location changed");
+            }
+            self.research_rx.take();
+            if let Some(host) = self.research_host.take() {
+                host.revoke_all();
+            }
+            match persist_preferred(&root) {
+                Ok(config) => {
+                    self.profiles.config = config;
+                    self.profiles.error = None;
+                    let text = crate::i18n::format_text(
+                        "library.transfer.opened",
+                        &[("path", root.display().to_string())],
+                    );
+                    self.profiles.notice = Some(text.clone());
+                    self.report(Ok(()), text);
+                    // Never discard an in-memory Agent workbench or external
+                    // editing session. Otherwise safely close the inactive
+                    // source window only after the new default is durable.
+                    if !had_research
+                        && self.external_active.is_empty()
+                        && !self.pending_native_review()
+                        && self.guard_switch(cx)
+                    {
+                        let owner = self.profiles.owner;
+                        cx.defer(move |cx| {
+                            let _ = owner.update(cx, |_, window, _| window.remove_window());
+                        });
+                    }
+                }
+                Err(e) => {
+                    let text = format!(
+                        "{}: {e:#}",
+                        crate::i18n::text("library.transfer.default-failed")
+                    );
+                    self.profiles.notice = Some(text.clone());
+                    self.report(Err(anyhow!(text)), "");
+                }
+            }
+        } else {
+            // A compatible partial merge has completed, but reviewed or new
+            // conflicts remain. The source stays active and default unchanged.
+            let text = crate::i18n::text("library.transfer.partial").to_owned();
+            self.profiles.notice = Some(text.clone());
+            self.report(Ok(()), text);
         }
-        self.stop_browser_connector();
-        open_library_window(root, None, cx)
     }
     pub fn profiles_panel(&self, cx: &mut Context<Self>) -> Option<Div> {
         if !self.profiles.show {
             return None;
         }
-        Some(card().child(heading(crate::i18n::text("ui.profiles-ui.local-library-profiles-independent-windows")))
-          .child(muted(crate::i18n::format_text("dynamic.library.current",&[("path",format!("{}",self.root.display()))])))
-          .child(muted(crate::i18n::text("ui.profiles-ui.each-window-opens-an-independent-rust-core-library-and-sync-state-passwo")))
-          .children(self.profiles.error.as_ref().map(|e|muted(e.clone())))
-          .child(div().flex().flex_wrap().gap_2()
-             .child(button("open-other-library",crate::i18n::action("open-other-library")).on_click(cx.listener(|this,_,window,cx|{let request=crate::file_picker::Request::folder().title(crate::i18n::text("dialog.profiles-ui.choose-an-independent-library-directory-an-empty-directory-can-cr"));if let Err(e)=this.pick_path(request,window,cx,|this,path,_,cx|this.open_other_profile(path,cx)){this.report(Err(e),"");}cx.notify();})))
-             .child(button("remember-current-library",crate::i18n::action("remember-current-library")).on_click(cx.listener(|this,_,_,cx|{let res=this.remember_current_profile();this.report(res,crate::i18n::text("status.current-library-path-saved-locally"));cx.notify();})))
-             .child(button("refresh-library-profiles",crate::i18n::action("refresh-library-profiles")).on_click(cx.listener(|this,_,_,cx|{let res=this.profiles.reload();this.report(res,crate::i18n::text("status.configuration-refreshed"));cx.notify();})))
-             .child(button("hide-library-profiles",crate::i18n::action("hide-library-profiles")).on_click(cx.listener(|this,_,_,cx|{this.profiles.show=false;cx.notify();}))))
-          .child(div().id("profile-list").max_h(px(160.)).overflow_y_scroll()
-            .children(self.profiles.profiles.iter().enumerate().map(|(i,p)|{
-                let open=p.root.clone();let remove=p.root.clone();
-                div().flex().gap_2().items_center().child(muted(format!("{} · {}",p.label,p.root.display())))
-                .child(button(("profile-open",i),crate::i18n::action("profile-open")).on_click(cx.listener(move|this,_,_,cx|{if let Err(e)=this.open_other_profile(open.clone(),cx){this.report(Err(e),"");}cx.notify();})))
-                .child(button(("profile-forget",i),crate::i18n::action("profile-forget")).on_click(cx.listener(move|this,_,_,cx|{let res=this.forget_profile(remove.clone());this.report(res,crate::i18n::text("status.path-entry-removed-library-files-remain-intact"));cx.notify();})))
-            }))))
+        let p = &self.profiles;
+        let busy = self.job.is_some();
+        let mut panel = div()
+            .flex()
+            .flex_col()
+            .gap_3()
+            .child(muted(crate::i18n::format_text(
+                "dynamic.library.current",
+                &[("path", self.root.display().to_string())],
+            )))
+            .children(p.error.as_ref().map(|e| muted(e.clone())))
+            .children(p.notice.as_ref().map(|e| muted(e.clone())))
+            .children(p.last_report.as_ref().map(report_panel));
+        if let Some(review) = p.review.as_ref() {
+            let partial = review.has_conflicts();
+            let mut box_ = div()
+                .flex()
+                .flex_col()
+                .gap_2()
+                .rounded_md()
+                .border_1()
+                .border_color(rgb(BORDER))
+                .p_3()
+                .child(heading(crate::i18n::text(
+                    "library.transfer.merge-question",
+                )))
+                .child(muted(crate::i18n::format_text(
+                    "library.transfer.direction",
+                    &[
+                        ("source", review.source().display().to_string()),
+                        ("target", review.target().display().to_string()),
+                    ],
+                )))
+                .child(muted(crate::i18n::format_text(
+                    "library.transfer.scope",
+                    &[
+                        ("source", review.source_count().to_string()),
+                        ("target", review.target_count().to_string()),
+                    ],
+                )))
+                .children(review.preview().map(report_panel))
+                .child(muted(crate::i18n::text(if partial {
+                    "library.transfer.partial-review"
+                } else {
+                    "library.transfer.safe-review"
+                })));
+            if !busy {
+                box_ = box_.child(
+                    div()
+                        .flex()
+                        .gap_2()
+                        .child(
+                            button(
+                                "library-transfer-approve",
+                                crate::i18n::action("library.transfer.confirm"),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if let Err(e) = this.apply_library_transfer(cx) {
+                                    this.report(Err(e), "");
+                                }
+                                cx.notify();
+                            })),
+                        )
+                        .child(
+                            button(
+                                "library-transfer-cancel",
+                                crate::i18n::action("library.transfer.cancel"),
+                            )
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.profiles.cancel_transfer_review();
+                                cx.notify();
+                            })),
+                        ),
+                );
+            }
+            panel = panel.child(box_);
+        } else {
+            let mut row = div().flex().gap_2().items_center().child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .child(Input::new(&p.target).disabled(busy)),
+            );
+            if !busy {
+                row = row
+                    .child(
+                        button(
+                            "library-transfer-browse",
+                            crate::i18n::action("library.transfer.browse"),
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if let Err(e) = this.choose_library_transfer_path(window, cx) {
+                                this.report(Err(e), "");
+                            }
+                            cx.notify();
+                        })),
+                    )
+                    .child(
+                        button(
+                            "library-transfer-operation",
+                            crate::i18n::action("library.transfer.select"),
+                        )
+                        .on_click(cx.listener(|this, _, window, cx| {
+                            if let Err(e) = this.begin_library_transfer(window, cx) {
+                                this.report(Err(e), "");
+                            }
+                            cx.notify();
+                        })),
+                    );
+            }
+            panel = panel
+                .child(row)
+                .child(muted(crate::i18n::text("library.transfer.hint")));
+        }
+        Some(panel)
+    }
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn preferred_is_saved_only_by_explicit_persistence_and_invalid_config_preserved() -> Result<()>
+    {
+        let t = tempfile::tempdir()?;
+        let base = t.path().canonicalize()?;
+        let root = base.join("target");
+        let _library = Library::open(&root)?;
+        let path = base.join("config").join("profiles.json");
+        assert!(read_config_at(&path)?.preferred.is_none());
+        assert!(persist_preferred_at(&path, &root)?.preferred.is_some());
+        assert_eq!(read_config_at(&path)?.preferred, Some(root));
+        std::fs::write(&path, b"invalid")?;
+        assert!(persist_preferred_at(&path, &base.join("target")).is_err());
+        assert_eq!(std::fs::read(&path)?, b"invalid");
+        Ok(())
     }
 }

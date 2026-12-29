@@ -1186,7 +1186,9 @@ struct NativeTarget {
     page: Option<u32>,
     anchor: Option<litshop_pdf::PdfAnchor>,
 }
-fn normalized_native_anchor(annotation: &litshop_core::Annotation) -> Option<litshop_pdf::PdfAnchor> {
+fn normalized_native_anchor(
+    annotation: &litshop_core::Annotation,
+) -> Option<litshop_pdf::PdfAnchor> {
     if annotation.anchor["coordinate_space"] != "normalized-visible-top-left-v1" {
         return None;
     }
@@ -1761,20 +1763,197 @@ pub fn import_zotero_with_options(
 ) -> Result<ImportReport> {
     import_zotero_with_progress(library, source, options, |_| Ok(()))
 }
-/// Observer is called at safe unit boundaries. It may cancel before another
-/// unit is published; previously committed independent units remain durable.
+/// The observer is called with actual completed or beginning work. Errors from
+/// cancellation boundaries stop import before another publication; detailed
+/// completion notifications cannot retroactively cancel already completed work.
+/// File/note/annotation results describe isolated staging, not committed units.
+/// Only UnitFinished::Imported counts as a durable independent unit.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AttachmentProgressStatus {
+    Verified,
+    LinkOnly,
+    Unresolved,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum AnnotationProgressStatus {
+    Converted,
+    UnresolvedGeometry,
+    MissingAttachment,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnitProgressStatus {
+    Imported,
+    AlreadyImported,
+    UnattachedAnnotation,
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum ImportProgress {
     Snapshot,
-    Units { done: usize, total: usize },
+    Grouped {
+        total: usize,
+    },
+    Units {
+        done: usize,
+        total: usize,
+    },
+    UnitStarted {
+        key: String,
+        title: String,
+    },
+    AttachmentStarted {
+        key: String,
+        name: Option<String>,
+    },
+    AttachmentFinished {
+        key: String,
+        name: Option<String>,
+        status: AttachmentProgressStatus,
+    },
+    NoteFinished {
+        key: String,
+        structured: bool,
+    },
+    AnnotationFinished {
+        key: String,
+        status: AnnotationProgressStatus,
+    },
+    UnitFinished {
+        key: String,
+        title: String,
+        status: UnitProgressStatus,
+        attachments: usize,
+        notes: usize,
+        annotations: usize,
+    },
     Relations,
+    RelationsFinished {
+        resolved: usize,
+        unresolved: usize,
+    },
     Index,
+    /// Emitted only once the final local index rebuild has succeeded. Counts
+    /// come from the actual report, not estimates or file-copy percentages.
+    Finished {
+        imported: usize,
+        skipped: usize,
+        attachments: usize,
+        notes: usize,
+        annotations: usize,
+        unresolved: usize,
+        skipped_deleted: usize,
+    },
+}
+impl ImportProgress {
+    pub fn is_cancel_boundary(&self) -> bool {
+        matches!(
+            self,
+            Self::Snapshot
+                | Self::Grouped { .. }
+                | Self::Units { .. }
+                | Self::UnitStarted { .. }
+                | Self::AttachmentStarted { .. }
+                | Self::Relations
+                | Self::Index
+        )
+    }
+    /// Display labels are metadata only; never show attachment paths, arbitrary
+    /// error strings, note bodies, or absolute source paths in the live log.
+    /// Bound even callers' constructed events so the consumer's ring is safe.
+    pub fn bounded_for_display(mut self) -> Self {
+        match &mut self {
+            Self::UnitStarted { key, title } | Self::UnitFinished { key, title, .. } => {
+                *key = progress_key(key);
+                *title = progress_title(title);
+            }
+            Self::AttachmentStarted { key, name } | Self::AttachmentFinished { key, name, .. } => {
+                *key = progress_key(key);
+                *name = name.as_deref().and_then(progress_attachment_name);
+            }
+            Self::NoteFinished { key, .. } | Self::AnnotationFinished { key, .. } => {
+                *key = progress_key(key)
+            }
+            _ => {}
+        }
+        self
+    }
+}
+fn progress_key(raw: &str) -> String {
+    if !raw.is_empty()
+        && raw.len() <= 64
+        && raw
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || b == b'-' || b == b'_')
+    {
+        raw.to_owned()
+    } else {
+        "[invalid key]".to_owned()
+    }
+}
+fn path_like_label(raw: &str) -> bool {
+    raw.split_whitespace().any(|part| {
+        let part = part.trim_start_matches(['"', '\'', '(', '[']);
+        let b = part.as_bytes();
+        (part.len() > 1 && (part.starts_with('/') || part.starts_with('\\')))
+            || part
+                .get(..5)
+                .is_some_and(|p| p.eq_ignore_ascii_case("file:"))
+            || (b.len() >= 3
+                && b[0].is_ascii_alphabetic()
+                && b[1] == b':'
+                && matches!(b[2], b'/' | b'\\'))
+    })
+}
+fn progress_title(raw: &str) -> String {
+    if path_like_label(raw) {
+        return "[title omitted]".to_owned();
+    }
+    let mut title = String::new();
+    for ch in raw.chars() {
+        // Strip controls and bidi/invisible formatting characters to avoid
+        // multi-line log spoofing, keeping ordinary Unicode titles readable.
+        let ch = if ch.is_control()
+            || matches!(ch,'\u{061c}'|'\u{200b}'..='\u{200f}'|'\u{2028}'..='\u{202e}'|'\u{2060}'..='\u{206f}'|'\u{feff}')
+        {
+            ' '
+        } else {
+            ch
+        };
+        if title.len() + ch.len_utf8() > 253 {
+            title.push('…');
+            break;
+        }
+        title.push(ch);
+    }
+    title.trim().to_owned()
+}
+fn progress_attachment_name(raw: &str) -> Option<String> {
+    // A basename is allowed only after path resolution or for the managed
+    // storage: field; never derive display names from denied external paths.
+    if raw.contains(['/', '\\']) || raw == "." || raw == ".." || path_like_label(raw) {
+        return None;
+    }
+    let name = progress_title(raw);
+    (!name.is_empty()).then_some(name)
+}
+fn notify_progress(
+    progress: &mut impl FnMut(ImportProgress) -> Result<()>,
+    event: ImportProgress,
+) -> Result<()> {
+    let boundary = event.is_cancel_boundary();
+    let result = progress(event.bounded_for_display());
+    if boundary {
+        result
+    } else {
+        Ok(())
+    }
 }
 pub fn import_zotero_with_progress(
-    library: &mut Library, source: &Path, options: &ImportOptions,
+    library: &mut Library,
+    source: &Path,
+    options: &ImportOptions,
     mut progress: impl FnMut(ImportProgress) -> Result<()>,
 ) -> Result<ImportReport> {
-    progress(ImportProgress::Snapshot)?;
+    notify_progress(&mut progress, ImportProgress::Snapshot)?;
     let source = Source::locate(source, options)?;
     let temp = tempfile::tempdir().context("create private migration staging")?;
     let db = snapshot(&source, temp.path()).context("create source snapshot")?;
@@ -1828,28 +2007,58 @@ pub fn import_zotero_with_progress(
             ));
         }
     }
+    let total = groups.len();
+    notify_progress(&mut progress, ImportProgress::Grouped { total })?;
     let native_collections = migrate_collections(&reader, &source, library, &mut report)?;
     let (existing, mut has_references) = existing_sources(library, &source.namespace)?;
-    let total = groups.len();
     for (done, (root_id, members)) in groups.into_iter().enumerate() {
-        progress(ImportProgress::Units { done, total })?;
+        notify_progress(&mut progress, ImportProgress::Units { done, total })?;
         let root = members
             .iter()
             .find(|i| i.id == root_id)
             .ok_or_else(|| anyhow!("root item unavailable"))?;
         if existing.contains(&(source.namespace.clone(), root.library, root.key.clone())) {
             report.skipped_units += 1;
+            notify_progress(
+                &mut progress,
+                ImportProgress::UnitFinished {
+                    key: progress_key(&root.key),
+                    title: String::new(),
+                    status: UnitProgressStatus::AlreadyImported,
+                    attachments: 0,
+                    notes: 0,
+                    annotations: 0,
+                },
+            )?;
             continue;
         }
         if data.annotations.contains_key(&root.id) {
             report
                 .diagnostics
                 .push(format!("{}: unattached annotation; skipped", root.key));
+            notify_progress(
+                &mut progress,
+                ImportProgress::UnitFinished {
+                    key: progress_key(&root.key),
+                    title: String::new(),
+                    status: UnitProgressStatus::UnattachedAnnotation,
+                    attachments: 0,
+                    notes: 0,
+                    annotations: 0,
+                },
+            )?;
             continue;
         }
         let f = fields(&reader, root.id)?;
         let root_tags = tags(&reader, root.id)?;
         let title = title_from(root, &f, &data);
+        notify_progress(
+            &mut progress,
+            ImportProgress::UnitStarted {
+                key: progress_key(&root.key),
+                title: progress_title(&title),
+            },
+        )?;
         // Metadata-only records need no scratch database. The native Core's
         // single initial manifest/index commit publishes the same metadata and
         // source provenance atomically. Rich records retain isolated per-unit
@@ -1910,11 +2119,35 @@ pub fn import_zotero_with_progress(
                     .as_deref()
                     .ok_or_else(|| anyhow!("missing staged unit"))?;
                 let mut state = json!({"mime":attachment.mime,"source_link_mode":attachment.link_mode,"last_read":attachment.last_read,"charset_id":attachment.charset});
-                match if attachment.link_mode == Some(3) {
+                // A cancellation request can discard this unit's staging,
+                // but never interrupts a publication or claims a copy succeeded.
+                let resolved = if attachment.link_mode == Some(3) {
                     Ok(None)
                 } else {
                     resolve_attachment(&source, item, attachment)
-                } {
+                };
+                let display_name = resolved
+                    .as_ref()
+                    .ok()
+                    .and_then(|p| p.as_ref())
+                    .and_then(|p| p.file_name())
+                    .and_then(|n| n.to_str())
+                    .and_then(progress_attachment_name)
+                    .or_else(|| {
+                        attachment
+                            .path
+                            .as_deref()
+                            .and_then(|raw| raw.strip_prefix("storage:"))
+                            .and_then(progress_attachment_name)
+                    });
+                notify_progress(
+                    &mut progress,
+                    ImportProgress::AttachmentStarted {
+                        key: progress_key(&item.key),
+                        name: display_name.clone(),
+                    },
+                )?;
+                let status = match resolved {
                     Ok(Some(path)) => {
                         // Preserve exact source bytes. A source attachment can change
                         // independently of sqlite, so reject an inconsistent copy.
@@ -1973,12 +2206,14 @@ pub fn import_zotero_with_progress(
                         }
                         state["sha256"] = json!(before);
                         unit_attachments += 1;
+                        AttachmentProgressStatus::Verified
                     }
                     Ok(None) if attachment.link_mode == Some(3) => {
                         // Link-only Zotero attachments intentionally contain no local
                         // file. Preserve the URI as metadata, never fetch it.
                         state["status"] = json!("link_only");
                         state["url"] = child["fields"]["url"].clone();
+                        AttachmentProgressStatus::LinkOnly
                     }
                     Ok(None) => {
                         let reason = if attachment.path.is_none() {
@@ -1988,13 +2223,23 @@ pub fn import_zotero_with_progress(
                         };
                         state["status"] = json!(reason);
                         missing.push(format!("{}: {reason}", item.key));
+                        AttachmentProgressStatus::Unresolved
                     }
                     Err(e) => {
                         state["status"] = json!(e.to_string());
                         missing.push(format!("{}: {e}", item.key));
+                        AttachmentProgressStatus::Unresolved
                     }
-                }
+                };
                 child["attachment"] = state;
+                notify_progress(
+                    &mut progress,
+                    ImportProgress::AttachmentFinished {
+                        key: progress_key(&item.key),
+                        name: display_name,
+                        status,
+                    },
+                )?;
             }
             if let Some(note) = data.notes.get(&item.id) {
                 let staging = staging
@@ -2109,6 +2354,13 @@ pub fn import_zotero_with_progress(
                     }
                 }
                 child["note_format"] = json!("zotero-html");
+                notify_progress(
+                    &mut progress,
+                    ImportProgress::NoteFinished {
+                        key: progress_key(&item.key),
+                        structured: child["note_projection"] == "structured-inert-v1",
+                    },
+                )?;
             }
             if !data.annotations.contains_key(&item.id) {
                 children.push(child);
@@ -2159,6 +2411,7 @@ pub fn import_zotero_with_progress(
                         Some(6) => "text",
                         _ => "unknown",
                     };
+                    let mut annotation_status = AnnotationProgressStatus::Converted;
                     if let Err(error) = normalize_annotation_geometry(
                         staging,
                         native_id,
@@ -2169,6 +2422,7 @@ pub fn import_zotero_with_progress(
                         ann["geometry_status"] = json!("unresolved");
                         ann["geometry_diagnostic"] = json!(error.to_string());
                         report.unresolved_annotation_geometry += 1;
+                        annotation_status = AnnotationProgressStatus::UnresolvedGeometry;
                         missing.push(format!(
                             "{}: annotation geometry retained but not rendered ({error})",
                             item.key
@@ -2206,12 +2460,26 @@ pub fn import_zotero_with_progress(
                             "relations":native.anchor["relations"]}));
                     }
                     unit_annotations += 1;
+                    notify_progress(
+                        &mut progress,
+                        ImportProgress::AnnotationFinished {
+                            key: progress_key(&item.key),
+                            status: annotation_status,
+                        },
+                    )?;
                 } else {
                     ann["attachment_missing"] = json!(true);
                     ann["geometry_status"] = json!("unresolved_missing_attachment");
                     report.unresolved_annotation_geometry += 1;
                     unresolved_annotations.push(ann);
                     missing.push(format!("{}: annotation preserved in migration metadata; original attachment missing",item.key));
+                    notify_progress(
+                        &mut progress,
+                        ImportProgress::AnnotationFinished {
+                            key: progress_key(&item.key),
+                            status: AnnotationProgressStatus::MissingAttachment,
+                        },
+                    )?;
                 }
             }
         }
@@ -2415,19 +2683,51 @@ pub fn import_zotero_with_progress(
         report.notes += unit_notes;
         report.annotations += unit_annotations;
         report.diagnostics.extend(missing);
+        notify_progress(
+            &mut progress,
+            ImportProgress::UnitFinished {
+                key: progress_key(&root.key),
+                title: progress_title(&title),
+                status: UnitProgressStatus::Imported,
+                attachments: unit_attachments,
+                notes: unit_notes,
+                annotations: unit_annotations,
+            },
+        )?;
     }
     // A metadata-only source with no existing or newly imported links needs
     // no second native manifest inventory. All source hashes/commit integrity
     // and the final complete index reconstruction remain unchanged.
-    progress(ImportProgress::Units { done: total, total })?;
+    notify_progress(&mut progress, ImportProgress::Units { done: total, total })?;
     if has_references {
-        progress(ImportProgress::Relations)?;
+        notify_progress(&mut progress, ImportProgress::Relations)?;
         let (resolved, unresolved) = resolve_native_relations(library, &source.namespace)?;
         report.resolved_relations = resolved;
         report.unresolved_relations = unresolved;
+        notify_progress(
+            &mut progress,
+            ImportProgress::RelationsFinished {
+                resolved,
+                unresolved,
+            },
+        )?;
     }
-    progress(ImportProgress::Index)?;
+    notify_progress(&mut progress, ImportProgress::Index)?;
     library.rebuild_index()?;
+    notify_progress(
+        &mut progress,
+        ImportProgress::Finished {
+            imported: report.imported_units,
+            skipped: report.skipped_units,
+            attachments: report.attachments,
+            notes: report.notes,
+            annotations: report.annotations,
+            unresolved: report
+                .unresolved_annotation_geometry
+                .saturating_add(report.unresolved_relations),
+            skipped_deleted: report.skipped_deleted,
+        },
+    )?;
     Ok(report)
 }
 
@@ -2472,29 +2772,268 @@ Citation Key: Doe2024'),(6,'Opaque schema field');
     }
     #[test]
     fn progress_cancellation_keeps_committed_units_and_retry_is_idempotent() -> Result<()> {
-        let src=tempfile::tempdir()?;
-        let db=src.path().join("zotero.sqlite");
-        let conn=Connection::open(&db)?;
+        let src = tempfile::tempdir()?;
+        let db = src.path().join("zotero.sqlite");
+        let conn = Connection::open(&db)?;
         fixture(&conn)?;
         // Two metadata-only independent units; no PDF/OCR dependency.
         conn.execute_batch("DELETE FROM itemAttachments; DELETE FROM itemAnnotations; DELETE FROM itemNotes; DELETE FROM itemRelations; DELETE FROM items WHERE itemID<>1 AND itemID<>7; UPDATE items SET itemTypeID=1 WHERE itemID=7;")?;
         drop(conn);
-        let before=hash(&db)?;
-        let dst=tempfile::tempdir()?;
-        let mut lib=Library::open(dst.path())?;
-        let mut phases=vec![];
-        let cancelled=import_zotero_with_progress(&mut lib,src.path(),&ImportOptions::default(),|phase|{
-            phases.push(phase);
-            if matches!(phase,ImportProgress::Units{done:1,..}) {bail!("owned cancellation");}
-            Ok(())
-        });
-        assert!(cancelled.is_err());assert_eq!(lib.list()?.len(),1);
-        assert_eq!(phases.first(),Some(&ImportProgress::Snapshot));
-        let mut retry_phases=vec![];
-        let report=import_zotero_with_progress(&mut lib,src.path(),&ImportOptions::default(),|phase|{retry_phases.push(phase);Ok(())})?;
-        assert_eq!(report.imported_units,1);assert_eq!(report.skipped_units,1);
-        assert_eq!(lib.list()?.len(),2);assert_eq!(retry_phases.last(),Some(&ImportProgress::Index));assert_eq!(hash(&db)?,before);
+        let before = hash(&db)?;
+        let dst = tempfile::tempdir()?;
+        let mut lib = Library::open(dst.path())?;
+        let mut phases = vec![];
+        let cancelled =
+            import_zotero_with_progress(&mut lib, src.path(), &ImportOptions::default(), |phase| {
+                let cancel = matches!(phase, ImportProgress::Units { done: 1, .. });
+                phases.push(phase);
+                if cancel {
+                    bail!("owned cancellation");
+                }
+                Ok(())
+            });
+        assert!(cancelled.is_err());
+        assert_eq!(lib.list()?.len(), 1);
+        assert_eq!(phases.first(), Some(&ImportProgress::Snapshot));
+        let mut retry_phases = vec![];
+        let report = import_zotero_with_progress(
+            &mut lib,
+            src.path(),
+            &ImportOptions::default(),
+            |phase| {
+                retry_phases.push(phase);
+                Ok(())
+            },
+        )?;
+        assert_eq!(report.imported_units, 1);
+        assert_eq!(report.skipped_units, 1);
+        assert_eq!(lib.list()?.len(), 2);
+        assert!(matches!(
+            retry_phases.last(),
+            Some(ImportProgress::Finished {
+                imported: 1,
+                skipped: 1,
+                ..
+            })
+        ));
+        assert_eq!(hash(&db)?, before);
         Ok(())
+    }
+    fn rich_progress_source(dir: &Path) -> Result<PathBuf> {
+        let db = dir.join("zotero.sqlite");
+        let conn = Connection::open(&db)?;
+        fixture(&conn)?;
+        // Real rich group: two verified copies, missing managed file, link-only
+        // record and a denied linked absolute path. No external file accessed.
+        conn.execute_batch("INSERT INTO items VALUES(9,1,2,'LINK0001','2024','2025'),(10,1,2,'DENIED01','2024','2025'); INSERT INTO itemAttachments VALUES(9,1,NULL,'text/html',3),(10,1,'/private/unapproved/secret.pdf','application/pdf',2);")?;
+        drop(conn);
+        let pdf = dir.join("storage/PDF00001/source.pdf");
+        fs::create_dir_all(pdf.parent().unwrap())?;
+        fs::write(&pdf, b"%PDF-1.7\nsample")?;
+        let html = dir.join("storage/HTML0001/page.html");
+        fs::create_dir_all(html.parent().unwrap().join("resources"))?;
+        fs::write(&html, b"<link rel=stylesheet href=resources/site.css>")?;
+        fs::write(html.parent().unwrap().join("resources/site.css"), b"body{}")?;
+        Ok(db)
+    }
+    #[test]
+    fn detailed_progress_reports_real_verified_staging_and_durable_counts() -> Result<()> {
+        let src = tempfile::tempdir()?;
+        let db = rich_progress_source(src.path())?;
+        let original = hash(&db)?;
+        let dst = tempfile::tempdir()?;
+        let mut lib = Library::open(dst.path())?;
+        let mut events = Vec::new();
+        let result = import_zotero_with_progress(
+            &mut lib,
+            src.path(),
+            &ImportOptions::default(),
+            |event| {
+                events.push(event);
+                Ok(())
+            },
+        )?;
+        assert_eq!(result.imported_units, 2);
+        assert_eq!(result.attachments, 2);
+        assert_eq!(result.notes, 2);
+        assert_eq!(result.annotations, 1);
+        assert!(matches!(events.first(), Some(ImportProgress::Snapshot)));
+        assert!(matches!(
+            events.get(1),
+            Some(ImportProgress::Grouped { total: 2 })
+        ));
+        let boundaries = events
+            .iter()
+            .filter_map(|p| match p {
+                ImportProgress::Units { done, total } => Some((*done, *total)),
+                _ => None,
+            })
+            .collect::<Vec<_>>();
+        assert_eq!(boundaries, [(0, 2), (1, 2), (2, 2)]);
+        assert!(
+            matches!(events.iter().find(|e|matches!(e,ImportProgress::UnitStarted{key,..} if key=="ARTICLE1")),Some(ImportProgress::UnitStarted{title,..}) if title=="Study A")
+        );
+        let mut observed = BTreeMap::new();
+        for (index, event) in events.iter().enumerate() {
+            if let ImportProgress::AttachmentFinished { key, status, name } = event {
+                assert!(events[..index]
+                    .iter()
+                    .any(|e| matches!(e,ImportProgress::AttachmentStarted{key:k,..} if k==key)));
+                if key == "PDF00001" {
+                    assert_eq!(name.as_deref(), Some("source.pdf"));
+                }
+                if key == "DENIED01" {
+                    assert!(name.is_none());
+                }
+                assert!(observed.insert(key.clone(), *status).is_none());
+            }
+        }
+        assert_eq!(
+            observed.get("PDF00001"),
+            Some(&AttachmentProgressStatus::Verified)
+        );
+        assert_eq!(
+            observed.get("HTML0001"),
+            Some(&AttachmentProgressStatus::Verified)
+        );
+        assert_eq!(
+            observed.get("MISSING1"),
+            Some(&AttachmentProgressStatus::Unresolved)
+        );
+        assert_eq!(
+            observed.get("LINK0001"),
+            Some(&AttachmentProgressStatus::LinkOnly)
+        );
+        assert_eq!(
+            observed.get("DENIED01"),
+            Some(&AttachmentProgressStatus::Unresolved)
+        );
+        assert_eq!(observed.len(), 5);
+        let end=events.iter().position(|e|matches!(e,ImportProgress::UnitFinished{key,status:UnitProgressStatus::Imported,attachments:2,notes:1,annotations:1,..} if key=="ARTICLE1")).unwrap();
+        assert!(events[..end].iter().any(
+            |e| matches!(e,ImportProgress::NoteFinished{key,structured:true} if key=="NOTE0001")
+        ));
+        assert!(events[..end].iter().any(|e|matches!(e,ImportProgress::AnnotationFinished{key,status:AnnotationProgressStatus::UnresolvedGeometry} if key=="ANN00001")));
+        assert!(events
+            .iter()
+            .any(|e| matches!(e, ImportProgress::RelationsFinished { .. })));
+        assert!(matches!(
+            events.last(),
+            Some(ImportProgress::Finished {
+                imported: 2,
+                skipped: 0,
+                attachments: 2,
+                notes: 2,
+                annotations: 1,
+                skipped_deleted: 1,
+                ..
+            })
+        ));
+        assert!(!format!("{events:?}").contains("/private/unapproved"));
+        assert_eq!(hash(&db)?, original);
+        assert_eq!(lib.list()?.len(), 2);
+        let mut retry = Vec::new();
+        let report = import_zotero_with_progress(
+            &mut lib,
+            src.path(),
+            &ImportOptions::default(),
+            |event| {
+                retry.push(event);
+                Ok(())
+            },
+        )?;
+        assert_eq!(report.imported_units, 0);
+        assert_eq!(report.skipped_units, 2);
+        assert!(retry.iter().all(|e| !matches!(
+            e,
+            ImportProgress::AttachmentStarted { .. }
+                | ImportProgress::AttachmentFinished { .. }
+                | ImportProgress::UnitFinished {
+                    status: UnitProgressStatus::Imported,
+                    ..
+                }
+        )));
+        assert_eq!(
+            retry
+                .iter()
+                .filter(|e| matches!(
+                    e,
+                    ImportProgress::UnitFinished {
+                        status: UnitProgressStatus::AlreadyImported,
+                        ..
+                    }
+                ))
+                .count(),
+            2
+        );
+        Ok(())
+    }
+    #[test]
+    fn detail_cancellation_discards_unpublished_staging_and_retry_no_duplicates() -> Result<()> {
+        let src = tempfile::tempdir()?;
+        rich_progress_source(src.path())?;
+        let dst = tempfile::tempdir()?;
+        let mut lib = Library::open(dst.path())?;
+        let mut events = Vec::new();
+        let result =
+            import_zotero_with_progress(&mut lib, src.path(), &ImportOptions::default(), |event| {
+                let cancel =
+                    matches!(&event,ImportProgress::AttachmentStarted{key,..} if key=="HTML0001");
+                events.push(event);
+                if cancel {
+                    bail!("cancel before another copy");
+                }
+                Ok(())
+            });
+        assert!(result.is_err());
+        assert!(lib.list()?.is_empty());
+        assert!(events.iter().any(|e|matches!(e,ImportProgress::AttachmentFinished{key,status:AttachmentProgressStatus::Verified,..} if key=="PDF00001")));
+        assert!(!events.iter().any(|e| matches!(
+            e,
+            ImportProgress::UnitFinished { .. } | ImportProgress::Finished { .. }
+        )));
+        let report = import_zotero_with_progress(
+            &mut lib,
+            src.path(),
+            &ImportOptions::default(),
+            |event| {
+                // A completion notification cannot retroactively fail a committed
+                // unit, or report cancellation after the index is already rebuilt.
+                if matches!(
+                    event,
+                    ImportProgress::UnitFinished { .. } | ImportProgress::Finished { .. }
+                ) {
+                    bail!("late observer cancellation");
+                }
+                Ok(())
+            },
+        )?;
+        assert_eq!(report.imported_units, 2);
+        assert_eq!(lib.list()?.len(), 2);
+        assert_eq!(import_zotero(&mut lib, src.path())?.skipped_units, 2);
+        Ok(())
+    }
+    #[test]
+    fn progress_labels_are_utf8_bounded_without_paths_or_multiline_controls() {
+        let event = ImportProgress::UnitStarted {
+            key: "/sensitive/path".into(),
+            title: "文献\u{202E}\n标题".repeat(1000),
+        }
+        .bounded_for_display();
+        let ImportProgress::UnitStarted { key, title } = event else {
+            panic!("wrong event")
+        };
+        assert_eq!(key, "[invalid key]");
+        assert!(title.len() <= 256);
+        assert!(title.ends_with('…'));
+        assert!(!title.contains('\u{202e}') && !title.contains('\n'));
+        for text in [
+            "C:\\Users\\private\\paper.pdf",
+            "file:///home/private/paper.pdf",
+            "Title /home/private/paper.pdf",
+        ] {
+            assert_eq!(progress_title(text), "[title omitted]");
+        }
     }
     #[test]
     fn read_only_wal_migration_self_contained_and_idempotent() -> Result<()> {

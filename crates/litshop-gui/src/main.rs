@@ -40,7 +40,10 @@ mod maintenance_ui;
 mod trash_ui;
 mod workbench_ui;
 mod desktop_ui;
+mod operation_dialog;
 mod design_system;
+mod window_chrome;
+mod owned_dialog;
 mod i18n;
 
 use anyhow::{Context as _, Result, anyhow};
@@ -389,6 +392,7 @@ impl Workbench {
     fn new(
         root: PathBuf,
         startup: Option<PathBuf>,
+        prepared_library: Option<Library>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
@@ -462,7 +466,7 @@ impl Workbench {
         let mut state = Self {
             library: None,
             root,
-            profiles: profiles_ui::Profiles::new(),
+            profiles: profiles_ui::Profiles::new(window,cx),
             rows: Vec::new(),
             desktop: desktop_ui::DesktopState::default(),
             mode: WorkbenchMode::Library,
@@ -584,28 +588,32 @@ impl Workbench {
             mcp_port_input,
             mcp_active_port: None,
         };
-        state.begin_open(startup, cx);
+        state.begin_open_with(startup, prepared_library, cx);
         state.start_external_poll(cx);
         state.start_research_poll(cx);
         state
     }
 
     fn begin_open(&mut self, startup: Option<PathBuf>, cx: &mut Context<Self>) {
+        self.begin_open_with(startup,None,cx);
+    }
+    fn begin_open_with(&mut self, startup: Option<PathBuf>, prepared:Option<Library>, cx: &mut Context<Self>) {
         if self.job.is_some() || self.library.is_some() {
             return;
         }
         let root = self.root.clone();
         self.job = Some(jobs::State::start(
-            None,
+            prepared,
             crate::i18n::text("status.open-library"),
             false,
-            move |_, control| {
-                let library = Library::open_metadata_ready(&root);
+            move |prepared, control| {
+                let transferred=prepared.is_some();
+                let library = prepared.map(Ok).unwrap_or_else(||Library::open_metadata_ready(&root));
                 match library {
                     Ok(mut library) => {
                         let result = (|| {
                             let mut outcome =
-                                jobs::Outcome::message(crate::i18n::text("status.library-opened"));
+                                jobs::Outcome::message(crate::i18n::text(if transferred{"library.transfer.handoff"}else{"status.library-opened"}));
                             if let Some(path) = startup {
                                 control.report(crate::i18n::text("status.importing-lit"));
                                 let id = library.import_lit(&path)?;
@@ -681,7 +689,11 @@ impl Workbench {
         match job.receiver.try_recv() {
             Ok(done) => {
                 let index_job = job.last_progress.contains("后台补全索引");
+                let package_control = job.control.clone();
+                let mut package_completion = self.package_panel.owns_job(&package_control)
+                    .then(||package_ui::Completion::from_result(&done.result));
                 self.job = None;
+                self.profiles.finish_transfer_job();
                 self.library = done.library;
                 self.index_status = self.library.as_ref().and_then(|l| l.index_status().ok());
                 match done.result {
@@ -724,6 +736,7 @@ impl Workbench {
                             self.refresh()
                         };
                         if let Err(e) = refresh {
+                            if let Some(completion)=package_completion.as_mut(){completion.refresh_warning=Some(format!("{e:#}"));}
                             self.report(Err(e), "");
                         } else if !outcome.message.is_empty() {
                             self.report(Ok(()), outcome.message.clone());
@@ -767,9 +780,9 @@ impl Workbench {
                         if let Some(review) = outcome.plugin_review.take() {
                             self.plugin_review = Some(review);
                         }
-                        if let Some(review)=outcome.plugin_run_review.take(){self.plugin_run_review=Some(review);}
+                        if let Some(review)=outcome.plugin_run_review.take(){self.plugin_run_review=Some(review);self.queue_operation_review(operation_dialog::OperationKind::Services);}
                         if outcome.clear_plugin_run_review {self.plugin_run_review=None;}
-                        if let Some(review)=outcome.plugin_menu_review.take(){self.plugin_menu_review=Some(review);}
+                        if let Some(review)=outcome.plugin_menu_review.take(){self.plugin_menu_review=Some(review);self.queue_operation_review(operation_dialog::OperationKind::Services);}
                         if let Some(catalog)=outcome.plugin_menu_catalog.take(){self.plugin_menu_catalog=Some(catalog);}
                         if let Some(values)=outcome.plugin_provider_result.take(){self.plugin_provider_result=Some(values);}
                         if outcome.clear_plugin_review {
@@ -833,6 +846,8 @@ impl Workbench {
                         if let Some(path) = outcome.open_path.take() {
                             cx.open_with_system(&path);
                         }
+                        if let Some(review)=outcome.library_transfer_review.take(){ self.receive_library_transfer_review(review); }
+                        if let Some(applied)=outcome.library_transfer_applied.take(){ self.receive_library_transfer_result(applied,cx); }
                         if let Some(path) = outcome.recapture.take() {
                             self.pending_capture.insert(path);
                         }
@@ -854,6 +869,7 @@ impl Workbench {
                         }
                         if let Some(preview) = outcome.batch_preview.take() {
                             self.batch_preview = Some(preview);
+                            self.queue_operation_review(operation_dialog::OperationKind::Batch);
                             self.batch_detail = Some(0);
                             self.batch_bound_selection=outcome.batch_bound_selection.take();
                         }
@@ -933,8 +949,8 @@ impl Workbench {
                         }
                         if let Some(review) = outcome.conflict.take() {
                             self.services.sync_review_open = true;
-                            self.services.open = true;
                             self.conflict = Some(review);
+                            self.queue_operation_review(operation_dialog::OperationKind::Services);
                         }
                         if outcome.clear_conflict {
                             self.services.last_local_merge = Some(outcome.message.clone());
@@ -1031,13 +1047,23 @@ impl Workbench {
                         if self.library.is_some() {
                             let _ = self.refresh();
                         }
-                        self.report(Err(error), "");
+                        if package_completion.is_some()&&jobs::is_cancelled_error(&error){
+                            // Owner-requested cancellation is a normal partial
+                            // completion, not an unrelated red I/O failure.
+                            self.report(Ok(()),crate::i18n::text("package.dialog.cancelled"));
+                        }else{
+                            self.report(Err(error), "");
+                        }
                     }
+                }
+                if let Some(completion)=package_completion{
+                    self.package_panel.finish(&package_control,completion,cx);
                 }
                 cx.notify();
                 self.job.is_some()
             }
             Err(mpsc::TryRecvError::Empty) => {
+                self.package_panel.progress(&job.control,cx);
                 let current = job.control.text();
                 if current != job.last_progress {
                     job.last_progress = current;
@@ -1046,7 +1072,10 @@ impl Workbench {
                 true
             }
             Err(mpsc::TryRecvError::Disconnected) => {
+                let package_control=job.control.clone();
+                self.package_panel.finish(&package_control,package_ui::Completion::interrupted(),cx);
                 self.job = None;
+                self.profiles.finish_transfer_job();
                 self.report(
                     Err(anyhow!(
                         "后台工作任务意外退出；数据文件保留。请重新打开库以恢复索引。"
@@ -1967,7 +1996,7 @@ impl Workbench {
     }
     fn import_package(&mut self, path: PathBuf, cx: &mut Context<Self>) -> Result<()> {
         self.start_job(
-            "验证并导入 .lit 文献包",
+            crate::i18n::text("package.dialog.import-working"),
             false,
             move |lib, _| {
                 let id = lib.import_lit(&path)?;
@@ -2052,11 +2081,11 @@ impl Workbench {
     }
     fn recover_unit(&mut self, path: PathBuf, cx: &mut Context<Self>) -> Result<()> {
         self.start_job(
-            "校验并恢复独立文献单元",
+            crate::i18n::text("package.dialog.recover-working"),
             false,
             move |lib, _| {
                 let id = lib.recover_unit(&path)?;
-                Ok(jobs::Outcome::select("独立文献单元恢复成功", id))
+                Ok(jobs::Outcome::select(crate::i18n::text("package.dialog.recovered"), id))
             },
             cx,
         )
@@ -2144,34 +2173,14 @@ impl Workbench {
             cx,
         )
     }
-    fn export_package(&mut self, mut output: PathBuf, cx: &mut Context<Self>) -> Result<()> {
-        if !output
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|s| s.eq_ignore_ascii_case("lit"))
-        {
-            output.set_extension("lit");
-        }
-        if output.exists() {
-            return Err(anyhow!(
-                "目标文件已存在，请选择新文件名：{}",
-                output.display()
-            ));
-        }
-        let parent = output
-            .parent()
-            .filter(|p| !p.as_os_str().is_empty())
-            .unwrap_or(Path::new("."))
-            .canonicalize()?;
-        anyhow::ensure!(
-            !parent.starts_with(self.root.canonicalize()?),
-            "导出路径必须位于活动文献库之外"
-        );
+    fn export_package(&mut self, output: PathBuf, revision:u64, cx: &mut Context<Self>) -> Result<()> {
         let id = self.selected_id()?;
         self.start_job(
-            "流式校验并导出完整 .lit 文献包",
+            crate::i18n::text("package.dialog.export-working"),
             false,
             move |lib, _| {
+                let current=lib.load(&id)?;
+                anyhow::ensure!(!current.deleted&&current.revision==revision,crate::i18n::text("package.dialog.expired"));
                 lib.export_lit(&id, &output)?;
                 let mut result =
                     jobs::Outcome::message(crate::i18n::format_text("dynamic.package.exported",&[("path",format!("{}",output.display()))]));
@@ -2187,27 +2196,28 @@ impl Workbench {
             true,
             move |lib, control| {
                 let report = litshop_import::import_zotero_with_progress(lib, &source, &litshop_import::ImportOptions::default(), |phase| {
-                    control.check()?;
-                    use litshop_import::ImportProgress::*;
-                    let text = match phase {
-                        Snapshot => crate::i18n::text("package.zotero-snapshot").to_owned(),
-                        Units { done, total } => format!("{} {done}/{total}", crate::i18n::text("text.initialize-from-zotero")),
-                        Relations => crate::i18n::text("package.zotero-relations").to_owned(),
-                        Index => crate::i18n::text("package.zotero-index").to_owned(),
-                    };
-                    control.report(text);
+                    let boundary=phase.is_cancel_boundary();
+                    control.report(package_ui::progress_line(&phase));
+                    control.report_import(phase);
+                    if boundary {control.check()?;}
                     Ok(())
                 })?;
-                control.report("保存迁移校验报告…");
+                control.report(crate::i18n::text("package.dialog.report-saving"));
                 let dest = lib.root().join("last-zotero-import-report.json");
-                std::fs::write(&dest, serde_json::to_string_pretty(&report)?)
-                    .context("无法保存转换报告")?;
-                Ok(jobs::Outcome::message(format!(
-                    "Zotero 初始化转换完成：新增 {}、跳过 {}；详情 {}",
-                    report.imported_units,
-                    report.skipped_units,
-                    dest.display()
-                )))
+                let saved=(||->Result<()>{
+                    use std::io::Write as _;
+                    let mut temp=tempfile::Builder::new().prefix(".zotero-report-").tempfile_in(lib.root())?;
+                    serde_json::to_writer_pretty(&mut temp,&report)?;
+                    temp.write_all(b"\n")?;
+                    temp.as_file().sync_all()?;
+                    temp.persist(&dest).map_err(|e|e.error)?;
+                    #[cfg(unix)] std::fs::File::open(lib.root())?.sync_all()?;
+                    Ok(())
+                })();
+                saved.context(crate::i18n::text("package.dialog.report-failed"))?;
+                Ok(jobs::Outcome::message(crate::i18n::format_text("package.dialog.zotero-finished",&[
+                    ("imported",report.imported_units.to_string()),("skipped",report.skipped_units.to_string()),("path",dest.display().to_string())
+                ])))
             },
             cx,
         )
@@ -2259,6 +2269,7 @@ impl Workbench {
 
 impl Drop for Workbench {
     fn drop(&mut self) {
+        self.package_panel.cancel_on_owner_drop();
         self.browser_connector.stop();
         for pending in self.research_writes.drain(..) {
             pending.deny("native application closed");
@@ -2348,11 +2359,13 @@ impl Workbench {
             ).on_click(cx.listener(|this, _, window, cx| {
                 this.show_workspace(WorkbenchMode::Chat, window, cx);
             })));
-        // Keep the native OS title bar untouched. This single in-content
-        // application/menu header spans both destinations at the same baseline.
-        // The navigation rail cannot encroach on its dedicated brand slot.
+        // Windows draws its own caption within this continuous header;
+        // Linux/macOS retain their native OS title bars. The navigation rail
+        // sits entirely below the dedicated brand/menu/caption row.
         let header = div()
-            .h(px(34.))
+            .h(crate::window_chrome::header_height(window))
+            .pt(crate::window_chrome::header_inset(window))
+            .pr(crate::window_chrome::header_inset(window))
             .w_full()
             .flex_shrink_0()
             .flex()
@@ -2375,8 +2388,10 @@ impl Workbench {
                 crate::file_picker::cancel(window);
                 this.report(Ok(()),crate::file_picker::cancelled_label());
                 cx.notify();
-            }))));
-        div()
+            }))))
+            .child(crate::window_chrome::drag_space(window))
+            .child(crate::window_chrome::controls(window,true,true));
+        let shell = div()
             .size_full()
             .flex()
             .flex_col()
@@ -2385,7 +2400,8 @@ impl Workbench {
             .child(header)
             .child(div().flex().flex_1().min_w_0().min_h_0()
                 .child(nav)
-                .child(div().flex_1().min_w_0().min_h_0().h_full().child(body)))
+                .child(div().flex_1().min_w_0().min_h_0().h_full().child(body)));
+        crate::owned_dialog::guard_content(shell,window,cx)
     }
 }
 
@@ -2394,6 +2410,7 @@ impl Render for Workbench {
         // The normal library renderer owns native MCP review cards. Surface
         // them even when a request arrives while the conversation is active;
         // keep the existing conversation entity available for returning later.
+        if self.pending_native_review()||!self.research_writes.is_empty(){self.yield_operation_for_native_review(cx);}else{self.maybe_open_operation_review(window,cx);}
         let reviewed_mode=self.mode.reviewed(self.pending_native_review());
         if self.mode!=reviewed_mode {
             self.picker_epoch=self.picker_epoch.wrapping_add(1);
@@ -2409,133 +2426,18 @@ impl Render for Workbench {
             }
             self.mode = WorkbenchMode::Library;
         }
-        if !self.services.open && !self.rich_visible && !self.records.active() && !self.note_citation_picker && !self.trash.open { self.reader_fit_initial(window,cx); }
-        let available = self.library.is_some();
+        if !self.rich_visible && !self.records.active() && !self.note_citation_picker && !self.trash.open { self.reader_fit_initial(window,cx); }
         self.schedule_desktop_cells(cx);
         let busy = self.job.is_some();
-        let toolbar = div()
-            .flex()
-            .flex_wrap()
-            .items_center()
-            .gap_2()
-            .p_3()
-            .border_b_1()
-            .border_color(rgb(BORDER))
-            .bg(rgb(0xffffff))
-            .child(
-                button("library-profiles", crate::i18n::action("library-profiles")).on_click(cx.listener(|this, _, _, cx| {
-                    this.profiles.show = !this.profiles.show;
-                    cx.notify();
-                })),
-            )
-            .child(
-                button(
-                    "services-toggle",
-                    if self.services.open {
-                        crate::i18n::action("services-toggle-read")
-                    } else {
-                        crate::i18n::action("services-toggle")
-                    },
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    this.trash.close();
-                    this.services.open = !this.services.open;
-                    cx.notify();
-                })),
-            )
-            .children((self.library.is_none() && self.job.is_none()).then(|| {
-                button("reopen-library", crate::i18n::action("reopen-library")).on_click(cx.listener(|this, _, _, cx| {
-                    this.begin_open(None, cx);
-                    cx.notify();
-                }))
-            }))
-            .child(
-                button("open-library", crate::i18n::action("open-library")).on_click(cx.listener(|this, _, _, cx| {
-                    cx.open_with_system(&this.root);
-                })),
-            )
-            .child(button("import-package", crate::i18n::action("import-package")).on_click(cx.listener(
-                move |this, _, window, cx| {
-                    if available {
-                        if let Err(e) =
-                            this.open_package_panel(package_ui::PackageMode::Import, window, cx)
-                        {
-                            this.report(Err(e), "");
-                        }
-                        cx.notify();
-                    }
-                },
-            )))
-            .child(
-                button("zotero-import", crate::i18n::action("zotero-import")).on_click(cx.listener(
-                    move |this, _, window, cx| {
-                        if !available { return; }
-                        if let Err(e) = this.open_package_panel(package_ui::PackageMode::Zotero, window, cx) {
-                            this.report(Err(e), "");
-                        }
-                        cx.notify();
-                    },
-                )),
-            )
-            .children(self.mcp_rx.is_none().then(|| {
-                button(
-                    "mcp-write-mode",
-                    if self.mcp_write_enabled {
-                        crate::i18n::action("mcp-write-mode-write-2")
-                    } else {
-                        crate::i18n::action("mcp-write-mode-readonly")
-                    },
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if this.mcp_write_enabled {
-                        this.mcp_write_enabled = false;
-                    } else if MessageDialog::new()
-                        .set_title(crate::i18n::text("dialog.main.enable-mcp-write-request-mode"))
-                        .set_description(
-                            crate::i18n::text("dialog.main.even-after-granting-write-scope-every-change-must-be-reviewed-and"),
-                        )
-                        .set_buttons(MessageButtons::YesNo)
-                        .show()
-                        == MessageDialogResult::Yes
-                    {
-                        this.mcp_write_enabled = true;
-                    }
-                    cx.notify();
-                }))
-            }))
-            .child(
-                button(
-                    "mcp-toggle",
-                    if self.mcp_rx.is_some() {
-                        crate::i18n::action("mcp-toggle-stop")
-                    } else {
-                        crate::i18n::action("mcp-toggle")
-                    },
-                )
-                .on_click(cx.listener(|this, _, _, cx| {
-                    if this.mcp_rx.is_some() {
-                        this.stop_mcp();
-                    } else {
-                        let result = this.start_mcp(cx);
-                        this.report(
-                            result,
-                            "MCP 正在启动；仅本机回环端口接入，须在此库窗口内批准。",
-                        );
-                    }
-                    cx.notify();
-                })),
-            )
-;
-
         let left = self.render_desktop_navigation(cx);
         let reading = self.reader.is_some() || self.publication.is_some() || self.media.is_some();
-        let show_left = !self.services.open && (self.note_citation_picker || (self.reader.is_none() && (!reading || self.desktop.reader_sidebar)));
+        let show_left = self.note_citation_picker || (self.reader.is_none() && (!reading || self.desktop.reader_sidebar));
         let inspector_open=self.reader.as_ref().map_or(self.desktop.inspector_visible,|r|r.right_open);
 
         let tombstone_selected = self.item.as_ref().is_some_and(|m| m.deleted);
         let middle = if self.trash.open {
             self.render_trash(cx)
-        } else if tombstone_selected && !self.services.open {
+        } else if tombstone_selected {
             div().id("tombstone-selected").flex_1().h_full().p_4().flex().flex_col().gap_3()
                 .child(heading(crate::i18n::text("ui.main.this-item-is-in-trash")))
                 .child(muted(crate::i18n::text("ui.main.restore-from-trash-to-edit")))
@@ -2543,16 +2445,6 @@ impl Render for Workbench {
                 .into_any_element()
         } else if self.records.active() {
             self.render_record_workbench(cx)
-        } else if self.plugin_menu_review.is_some() {
-            self.render_plugin_menu_review(cx)
-        } else if self.plugin_run_review.is_some() {
-            self.render_plugin_run_review(cx)
-        } else if self.batch_preview.is_some() {
-            self.render_batch_review(cx)
-        } else if self.services.open {
-            self.render_services(cx)
-        } else if self.organization.management {
-            self.render_organization_management(cx)
         } else if self.note_source_view.is_some() {
             self.render_note_source(cx)
         } else if self.note_backlink_view.is_some() {
@@ -2988,7 +2880,6 @@ impl Render for Workbench {
                 let k = &event.keystroke;
                 let command = k.modifiers.control || k.modifiers.platform;
                 let reader_active = this.reader.is_some()
-                    && !this.services.open
                     && !this.rich_visible
                     && this.note_source_view.is_none()
                     && this.note_backlink_view.is_none()
@@ -3032,7 +2923,7 @@ impl Render for Workbench {
                 } else if command && k.key == "f" && this.job.is_none() {
                     use gpui::Focusable as _;
                     this.trash.close();
-                    this.services.open = false;
+                    if this.desktop.operation.is_some(){return;}
                     this.desktop.details=false;
                     this.filter_input.read(cx).focus_handle(cx).focus(window);
                     Ok(())
@@ -3058,10 +2949,6 @@ impl Render for Workbench {
             .bg(rgb(BG))
             .text_color(rgb(INK))
             .child(self.render_desktop_toolbar(reading,cx))
-            .children(self.desktop.menu_open.then_some(toolbar))
-            .children(self.desktop.new_open.then(||self.desktop_new_panel(cx)))
-            .children(self.desktop.filter_open.then(||self.desktop_filter_panel(cx)))
-            .children(self.profiles_panel(cx))
             .children((self.rich_note.is_some() && !self.rich_visible && !self.trash.open && !tombstone_selected).then(|| {
                 button("restore-rich-draft", crate::i18n::action("restore-rich-draft")).on_click(cx.listener(
                     |this, _, _, cx| {
@@ -3072,7 +2959,7 @@ impl Render for Workbench {
                     },
                 ))
             }))
-            .children(self.job.as_ref().map(|job| {
+            .children(self.job.as_ref().filter(|job|!self.package_panel.owns_job(&job.control)&&(self.desktop.operation.is_none()||self.pending_native_review()||!self.research_writes.is_empty())).map(|job| {
                 div()
                     .p_2()
                     .bg(rgb(0xDDEEF8))
@@ -3092,30 +2979,9 @@ impl Render for Workbench {
                         }))
                     }))
             }))
-            .children(
-                self.index_status
-                    .as_ref()
-                    .filter(|s| self.desktop.show_diagnostics && self.services.open && self.desktop.service_tab==desktop_ui::ServiceTab::Recovery && !s.complete)
-                    .map(|status| {
-                        div()
-                            .p_2()
-                            .bg(rgb(0xFFF6D9))
-                            .flex()
-                            .gap_2()
-                            .items_center()
-                            .child(div().flex_1().flex().flex_col().gap_1().child(if status.pending==0{crate::i18n::text("dynamic-label.index-warning-short").to_owned()}else{crate::i18n::format_text("dynamic.index.incomplete",&[("pending",format!("{}",status.pending)),("total",format!("{}",status.units))])})
-                                .children((status.pending==0).then(||self.library.as_ref().map(|l|l.warnings().iter().take(3).map(|w|muted(w.clone())).collect::<Vec<_>>()).unwrap_or_default()).into_iter().flatten()))
-                                                        .children((status.pending>0).then(||{
-                                button("pause-index",if self.index_autocomplete{crate::i18n::action("pause-index-pause")}else{crate::i18n::action("pause-index")}).on_click(cx.listener(|this,_,_,cx|{this.index_autocomplete=!this.index_autocomplete;cx.notify();}))
-                            }))
-                    }),
-            )
-            .children(self.index_status.as_ref().filter(|s| self.desktop.show_diagnostics && self.services.open && self.desktop.service_tab==desktop_ui::ServiceTab::Recovery && s.complete&&!s.source_coverage_complete).map(|_| div().p_2().bg(rgb(0xFFF6D9)).text_sm().child(crate::i18n::text("ui.main.the-derived-index-is-ready-but-some-original-text-coverage-is-incomplete"))))
-            .children(if self.desktop.show_diagnostics && self.services.open && self.desktop.service_tab==desktop_ui::ServiceTab::Recovery { self.render_plaintext_index(cx) } else { None })
             .children(scope_preparation)
             .children(approval)
             .children(self.render_mutation_approval(window,cx))
-            .children(self.render_package_panel(cx))
             .child(
                 div()
                     .flex()
@@ -3123,8 +2989,8 @@ impl Render for Workbench {
                     .min_h_0()
                     .children(show_left.then_some(left))
                     .child(middle)
-                    .children((inspector_open&&!self.services.open).then_some(right))
-                    .children((!self.services.open && !self.trash.open && (self.reader.is_none()||inspector_open)).then(||self.desktop_inspector_rail(cx))),
+                    .children(inspector_open.then_some(right))
+                    .children((!self.trash.open && (self.reader.is_none()||inspector_open)).then(||self.desktop_inspector_rail(cx))),
             )
             .child(
                 div()
@@ -3141,6 +3007,7 @@ impl Render for Workbench {
                         .child(design_system::icon("library",ACCENT,13.))
                         .child(format!("{} · {} {}",self.root.file_name().and_then(|n|n.to_str()).unwrap_or(crate::i18n::text("footer.library")),self.rows_total,crate::i18n::text(if self.rows_total==1{"footer.item"}else{"footer.items"}))))
                     .child(div().flex_1().min_w_0().text_color(rgb(if self.error { 0xB42318 } else { MUTED })).child(self.status.clone()))
+                    .children(self.operation_review_button(cx))
                     .children(self.index_status.as_ref().map(|s|div().text_color(rgb(if s.complete&&s.source_coverage_complete{ACCENT}else{design_system::WARN})).child(if s.complete&&s.source_coverage_complete{crate::i18n::text("footer.index-ready")}else if s.pending>0{crate::i18n::text("footer.indexing")}else{crate::i18n::text("footer.coverage-incomplete")}))),
             );
         self.workspace_shell(library_view, window,cx)

@@ -1,22 +1,154 @@
 //! Bounded UI work: one authoritative library writer is moved into a worker for
 //! long operations, never opened concurrently, and returned when the job ends.
-use anyhow::{Result, anyhow};
+use anyhow::{anyhow, Result};
 use litshop_core::Library;
+use litshop_import::{ImportProgress, UnitProgressStatus};
+use std::collections::VecDeque;
+
+/// At most this many concrete import events are retained. Their title and key
+/// fields are byte-bounded and sanitized by the importer/display constructor.
+pub const IMPORT_LOG_CAPACITY: usize = 256;
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ImportProgressEntry {
+    pub sequence: u64,
+    pub event: ImportProgress,
+}
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct ImportProgressView {
+    /// Group outcomes processed, inclusive of previously migrated/skipped groups.
+    pub done: usize,
+    pub total: Option<usize>,
+    /// Only durable destination-unit commits are included in these counters.
+    pub imported: usize,
+    pub skipped: usize,
+    pub attachments: usize,
+    pub notes: usize,
+    pub annotations: usize,
+    pub unresolved: usize,
+    pub skipped_deleted: usize,
+    pub unattached: usize,
+    pub revision: u64,
+    pub dropped: u64,
+    pub events: Vec<ImportProgressEntry>,
+}
+#[derive(Default)]
+struct ImportLog {
+    view: ImportProgressView,
+    events: VecDeque<ImportProgressEntry>,
+}
+impl ImportLog {
+    fn push(&mut self, event: ImportProgress) {
+        let event = event.bounded_for_display();
+        match &event {
+            ImportProgress::Grouped { total } => {
+                if self.view.total.is_none() {
+                    self.view.total = Some(*total);
+                }
+            }
+            ImportProgress::Units { done, total } => {
+                if self.view.total.is_none() {
+                    self.view.total = Some(*total);
+                }
+                if self.view.total == Some(*total) {
+                    self.view.done = self.view.done.max((*done).min(*total));
+                }
+            }
+            ImportProgress::UnitFinished {
+                status,
+                attachments,
+                notes,
+                annotations,
+                ..
+            } => {
+                // The importer emits exactly one outcome per visited group. A
+                // late duplicate after the known denominator cannot increase
+                // counts. Detail events never alter committed file/note counts.
+                if self.view.total.is_some_and(|total| self.view.done < total) {
+                    self.view.done += 1;
+                    match status {
+                        UnitProgressStatus::Imported => {
+                            self.view.imported = self.view.imported.saturating_add(1);
+                            self.view.attachments =
+                                self.view.attachments.saturating_add(*attachments);
+                            self.view.notes = self.view.notes.saturating_add(*notes);
+                            self.view.annotations =
+                                self.view.annotations.saturating_add(*annotations);
+                        }
+                        UnitProgressStatus::AlreadyImported => {
+                            self.view.skipped = self.view.skipped.saturating_add(1)
+                        }
+                        UnitProgressStatus::UnattachedAnnotation => {
+                            self.view.unattached = self.view.unattached.saturating_add(1)
+                        }
+                    }
+                }
+            }
+            ImportProgress::Finished {
+                imported,
+                skipped,
+                attachments,
+                notes,
+                annotations,
+                unresolved,
+                skipped_deleted,
+            } => {
+                // Final report is authoritative only on successful index rebuild.
+                // No synthetic progress is generated during snapshot or indexing.
+                self.view.imported = *imported;
+                self.view.skipped = *skipped;
+                self.view.attachments = *attachments;
+                self.view.notes = *notes;
+                self.view.annotations = *annotations;
+                self.view.unresolved = *unresolved;
+                self.view.skipped_deleted = *skipped_deleted;
+            }
+            _ => {}
+        }
+        self.view.revision = self.view.revision.saturating_add(1);
+        if self.events.len() == IMPORT_LOG_CAPACITY {
+            self.events.pop_front();
+            self.view.dropped = self.view.dropped.saturating_add(1);
+        }
+        self.events.push_back(ImportProgressEntry {
+            sequence: self.view.revision,
+            event,
+        });
+    }
+    fn view(&self) -> ImportProgressView {
+        let mut view = self.view.clone();
+        view.events = self.events.iter().cloned().collect();
+        view
+    }
+}
+
+#[derive(Debug)]
+pub struct JobCancelled;
+impl std::fmt::Display for JobCancelled {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("任务已取消；已确认的本地修订仍保留。")
+    }
+}
+impl std::error::Error for JobCancelled {}
+pub fn is_cancelled_error(error: &anyhow::Error) -> bool {
+    error.downcast_ref::<JobCancelled>().is_some()
+}
+
 use std::sync::{
-    Arc, Mutex,
     atomic::{AtomicBool, Ordering},
-    mpsc,
+    mpsc, Arc, Mutex,
 };
 
 #[derive(Clone)]
 pub struct Control {
     progress: Arc<Mutex<String>>,
+    import: Arc<Mutex<Option<ImportLog>>>,
     cancel: Arc<AtomicBool>,
 }
 impl Control {
     pub fn new(initial: &str) -> Self {
         Self {
             progress: Arc::new(Mutex::new(initial.to_owned())),
+            import: Arc::new(Mutex::new(None)),
             cancel: Arc::new(AtomicBool::new(false)),
         }
     }
@@ -24,6 +156,16 @@ impl Control {
         if let Ok(mut p) = self.progress.lock() {
             *p = text.into();
         }
+    }
+    /// Record typed import telemetry. Generic jobs remain on report/text and
+    /// never allocate an import ring. No UI rendering happens on the worker.
+    pub fn report_import(&self, event: ImportProgress) {
+        if let Ok(mut state) = self.import.lock() {
+            state.get_or_insert_with(ImportLog::default).push(event);
+        }
+    }
+    pub fn import_progress(&self) -> Option<ImportProgressView> {
+        self.import.lock().ok()?.as_ref().map(ImportLog::view)
     }
     pub fn text(&self) -> String {
         self.progress.lock().map(|p| p.clone()).unwrap_or_default()
@@ -36,7 +178,7 @@ impl Control {
     }
     pub fn check(&self) -> Result<()> {
         if self.cancelled() {
-            Err(anyhow!("任务已取消；已确认的本地修订仍保留。"))
+            Err(anyhow!(JobCancelled))
         } else {
             Ok(())
         }
@@ -124,6 +266,8 @@ pub struct Outcome {
     pub metadata_review: Option<crate::workbench_ui::MetadataReview>,
     pub skip_refresh: bool,
     pub open_path: Option<std::path::PathBuf>,
+    pub library_transfer_review: Option<litshop_core::LibraryTransferReview>,
+    pub library_transfer_applied: Option<litshop_core::LibraryTransferApplied>,
 }
 impl Outcome {
     pub fn message(s: impl Into<String>) -> Self {
@@ -173,5 +317,77 @@ impl State {
             cancellable,
             last_progress: label.to_owned(),
         }
+    }
+}
+
+#[cfg(test)]
+mod import_progress_tests {
+    use super::*;
+    use litshop_import::{AttachmentProgressStatus, UnitProgressStatus};
+    #[test]
+    fn import_ring_bounded_utf8_and_preserves_committed_counts() {
+        let control = Control::new("initial");
+        assert!(control.import_progress().is_none());
+        control.report("generic");
+        assert_eq!(control.text(), "generic");
+        control.report_import(ImportProgress::Snapshot);
+        control.report_import(ImportProgress::Grouped { total: 2 });
+        for _ in 0..(IMPORT_LOG_CAPACITY + 7) {
+            control.report_import(ImportProgress::UnitStarted {
+                key: "/private/path".into(),
+                title: "研究".repeat(1000),
+            });
+            control.report_import(ImportProgress::AttachmentFinished {
+                key: "PDF00001".into(),
+                name: Some("source.pdf".into()),
+                status: AttachmentProgressStatus::Verified,
+            });
+        }
+        let view = control.import_progress().unwrap();
+        assert_eq!(view.events.len(), IMPORT_LOG_CAPACITY);
+        assert!(view.dropped > 0);
+        assert_eq!(view.done, 0);
+        assert_eq!(view.imported, 0);
+        assert_eq!(view.attachments, 0);
+        assert!(view
+            .events
+            .windows(2)
+            .all(|w| w[0].sequence + 1 == w[1].sequence));
+        assert!(view.events.iter().any(|entry| matches!(&entry.event,ImportProgress::UnitStarted { key,title } if key=="[invalid key]" && title.len()<=256 && title.ends_with('…'))));
+        let other = control.clone();
+        other.report_import(ImportProgress::UnitFinished {
+            key: "ARTICLE1".into(),
+            title: "Study".into(),
+            status: UnitProgressStatus::Imported,
+            attachments: 2,
+            notes: 1,
+            annotations: 1,
+        });
+        other.report_import(ImportProgress::Units { done: 1, total: 2 });
+        other.report_import(ImportProgress::UnitFinished {
+            key: "ARTICLE2".into(),
+            title: String::new(),
+            status: UnitProgressStatus::AlreadyImported,
+            attachments: 0,
+            notes: 0,
+            annotations: 0,
+        });
+        let view = control.import_progress().unwrap();
+        assert_eq!(
+            (
+                view.done,
+                view.total,
+                view.imported,
+                view.skipped,
+                view.attachments,
+                view.notes,
+                view.annotations
+            ),
+            (2, Some(2), 1, 1, 2, 1, 1)
+        );
+        other.cancel();
+        assert!(is_cancelled_error(&control.check().unwrap_err()));
+        assert!(!is_cancelled_error(&anyhow!("I/O failure")));
+        assert_eq!(control.import_progress().unwrap(), view);
     }
 }

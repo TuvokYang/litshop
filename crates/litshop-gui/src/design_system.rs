@@ -80,6 +80,10 @@ const ASSETS: &[(&str, &[u8])] = &[
     ("lit/icons/sync.svg", include_bytes!("design/icons/sync.svg")),
     ("lit/icons/trash.svg", include_bytes!("design/icons/trash.svg")),
     ("lit/icons/undo.svg", include_bytes!("design/icons/undo.svg")),
+    ("lit/icons/window-minimize.svg", include_bytes!("design/icons/window-minimize.svg")),
+    ("lit/icons/window-maximize.svg", include_bytes!("design/icons/window-maximize.svg")),
+    ("lit/icons/window-restore.svg", include_bytes!("design/icons/window-restore.svg")),
+    ("lit/icons/window-close.svg", include_bytes!("design/icons/window-close.svg")),
     ("lit/icons/warning.svg", include_bytes!("design/icons/warning.svg")),
 ];
 
