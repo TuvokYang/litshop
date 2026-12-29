@@ -11,7 +11,7 @@ The native `litshop-citations` service renders all ordered citation clusters and
 
 ## Word / LibreOffice, local files
 
-The Python 3 adapter requires no external Python dependency and works on Windows/Linux. It creates a **new** `.docx` or `.odt` copy; it never overwrites the original. In Word, add Developer → Plain Text/Rich Text Content Control and set the tag to `lit:cite:c1` (a cluster's ID) or `lit:bibliography`; leave some placeholder text. In LibreOffice, a native paired bookmark range in a paragraph named `lit:cite:c1` or `lit:bibliography` works. Existing tagged controls/bookmarks survive and can be refreshed again. If your document lacks controls, insert `{{lit:cite:c1}}` and `{{lit:bibliography}}` text markers as a one-time fallback; the adapter can recognize text markers split across Word runs.
+The Python 3 adapter requires no external Python dependency and works on Windows/Linux. It creates a **new** `.docx` or `.odt` copy; it never overwrites the original. In Word, add Developer → Plain Text/Rich Text Content Control and set the tag to `lit:cite:c1` (a cluster's ID) or `lit:bibliography`; leave some placeholder text. In LibreOffice, insert a native bookmark named `lit:cite:c1` or `lit:bibliography` at a collapsed cursor or around text in a single paragraph. An exact unique point bookmark directly inside a paragraph or heading is promoted to a persistent paired range on first application, without changing neighboring text. Nested or ambiguous point bookmarks are rejected. Existing tagged controls/bookmarks survive and can be refreshed again. If your document lacks controls, insert `{{lit:cite:c1}}` and `{{lit:bibliography}}` text markers as a one-time fallback; the adapter can recognize text markers split across Word runs.
 
 Render the current citation request through the Rust program (`litshop_citations::render`) and save result JSON as `citations.json`. Then run:
 
@@ -21,6 +21,19 @@ python integrations/office/apply_citations.py input.odt output.odt citations.jso
 ```
 
 The adapter checks the result document ID/revision when supplied and updates only matching managed controls, including referenced DOCX footnote/endnote parts and ODT note bodies (see V16 below). It preserves unrelated ZIP entries and respects existing first-run styling, with the safe inline CSL markup described below. Cross-paragraph bookmark ranges, header/footer controls, arbitrary Office citation fields, macros, and Word desktop live add-in validation are not claimed. Editing any signed Office archive invalidates its previous document signature, so always keep the original backup.
+
+### Actual same-format Writer reopen and style refresh
+
+`python integrations/office/test_native_office_reauthor.py /path/to/litshop --soffice /path/to/soffice`
+creates a temporary library with two references, renders native APA and IEEE
+citation results, and runs real headless Writer save/reopen/refresh for both
+ODT and DOCX. The ODT workflow begins with actual Writer's saved collapsed
+point bookmarks (no placeholder text); their first update creates paired
+native ranges, and the subsequent style update uses those retained ranges.
+Strict anchor matching checks both citation and bibliography. The test
+verifies both native outputs, surrounding text and all earlier archive
+hashes. No Microsoft Word desktop or live Writer Python/UNO macro UI claim
+is made by this file-based test.
 
 ## Google Docs
 

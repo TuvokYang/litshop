@@ -7971,6 +7971,10 @@
     "compact": "提交",
     "full": "文献关联已提交，继续研究需重新授权"
   },
+  "agent.tool.dependencies": {
+    "compact": "依赖",
+    "full": "查看任务依赖图和阻塞前置任务"
+  },
   "agent.tool.checkpoints": {
     "compact": "进度",
     "full": "读取研究任务的进度记录"
@@ -9902,6 +9906,12 @@
   "lifecycle.outcome.completed": {"compact": "申报", "full": "Agent 申报完成，尚未验证"},
   "lifecycle.outcome.failed": {"compact": "失败", "full": "Agent 申报失败"},
   "lifecycle.outcome.blocked": {"compact": "阻塞", "full": "Agent 申报阻塞"},
+  "agent.archive.tool-count-order": {"compact":"工具","full":"开始 / 完成 / 失败 / 拒绝 / 未决"},
+  "agent.archive.attempt": {"compact": "尝试", "full": "运行尝试"},
+  "agent.archive.turn-details": {"compact": "详情", "full": "轮次凭据与统计"},
+  "agent.archive.token-basis": {"compact": "口径", "full": "令牌统计口径"},
+  "agent.archive.basis.provider": {"compact": "总计", "full": "供应商报告的本轮总量"},
+  "agent.archive.basis.observed": {"compact": "观测", "full": "仅已观测的模型调用"},
   "agent.archive.title": {
     "compact": "记录",
     "full": "研究对话记录"
@@ -10150,5 +10160,17 @@
   "duplicate.finished": {"compact": "完成", "full": "合并任务结束"},
   "duplicate.inspect": {"compact": "检查", "full": "合并可能部分完成，请刷新检查"},
   "duplicate.result": {"compact": "结果", "full": "复制 {copied} · 回收 {trashed} · 错误 {errors}"},
-  "duplicate.conflicts": {"compact": "冲突", "full": "冲突字段"}
+  "duplicate.conflicts": {"compact": "冲突", "full": "冲突字段"},
+  "recovery.receive-job": {"compact": "恢复", "full": "独立恢复认证文献"},
+  "recovery.receive-boundary": {"compact": "恢复", "full": "取消将在当前文献安全完成后停止"},
+  "recovery.receive-organization": {"compact": "组织", "full": "恢复认证组织定义"},
+  "dynamic.recovery.receive-unit": {"compact": "进度", "full": "已处理 {completed}/{total} · 当前 {id}（取消在单元边界生效）"},
+  "dynamic.recovery.reconcile-units": {"compact": "校验", "full": "已处理 {completed}/{total} · 完成必要索引校验"},
+  "dynamic.recovery.finished-units": {"compact": "结果", "full": "已处理 {completed}/{total}"},
+  "dynamic.recovery.receive-paused": {"compact": "暂停", "full": "已暂停 · 未开始 {remaining} 项"},
+  "recovery.not-started": {"compact": "待办", "full": "未开始恢复"},
+  "recovery.unprocessed-report": {"compact": "报告", "full": "\n未开始条目详见完整本机报告。"},
+  "recovery.receive-text-paused": {"compact": "暂停", "full": "正文恢复已暂停，已提交文献保留，可继续。"},
+  "recovery.receive-resume": {"compact": "继续", "full": "继续恢复已审阅的认证文献"},
+  "dynamic.recovery.pdf-queue-unavailable": {"compact": "队列", "full": "无法读取 PDF 恢复队列：{error}"}
 }

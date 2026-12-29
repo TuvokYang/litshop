@@ -48,7 +48,7 @@ pub use organization::{
     collection_path_hint, inspect_organization_control, organization_content_digest,
     CollectionDefinition, LibraryOrganization, OrganizationControlInfo,
     OrganizationControlMergeRequest, OrganizationMergeAudit, OrganizationSnapshot,
-    SavedSearchDefinition,
+    SavedSearchDefinition, SourceSavedSearchReceipt,
 };
 pub use organization_merge::{
     preview_organization_merge, preview_organization_merge_with_choices,

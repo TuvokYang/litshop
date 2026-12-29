@@ -101,3 +101,8 @@ Alpha.18 adds the separately enabled read-only `find_attachment_text` tool to
 the catalog (48 entries). It searches literal, verified segment bytes rather
 than untrusted index cache text. See [Attachment evidence search](ATTACHMENT_EVIDENCE_SEARCH.md)
 for the exact identity, offset, lookahead, coverage and output bounds.
+
+Alpha.19 additionally includes the opt-in read-only `inspect_study_task_dependencies`
+(49 catalog entries). It explains the verified scheduler's scoped predecessor closure,
+current usability, blocking frontier and revision-bound pagination without executing or
+mutating tasks. See [Dependency inspection](STUDY_DEPENDENCY_INSPECTION.md).

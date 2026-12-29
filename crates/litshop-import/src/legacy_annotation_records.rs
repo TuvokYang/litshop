@@ -16,7 +16,7 @@ pub(super) struct LegacyAnnotationRecords {
     pub(super) unbound: usize,
 }
 
-fn cell(value: ValueRef<'_>) -> Value {
+pub(super) fn cell(value: ValueRef<'_>) -> Value {
     match value {
         ValueRef::Null => json!({"type":"null"}),
         ValueRef::Integer(n) => json!({"type":"integer","value":n}),

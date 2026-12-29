@@ -79,12 +79,17 @@ pub struct IndependentRecoveryView {
 impl IndependentRecoveryView {
     fn authority_complete(&self) -> bool {
         let r = &self.authority;
-        r.failures.is_empty()
+        !r.cancelled
+            && r.unprocessed.is_empty()
+            && r.failures.is_empty()
             && r.discovery_errors.is_empty()
             && r.unpublished.is_empty()
             && r.organization_restored
             && r.index_warnings.is_empty()
             && r.index_verified
+    }
+    fn can_publish_catalog(&self)->bool{
+        self.authority_complete()&&!self.text.cancelled&&!self.text.pending.contains_key("pdf-queue")
     }
     fn complete_discovered_index(&self) -> bool {
         self.authority_complete()
@@ -95,7 +100,7 @@ impl IndependentRecoveryView {
     }
     fn summary(&self) -> String {
         let r = &self.authority;
-        format!(
+        let mut summary=format!(
             "本次独立恢复：新增 {} · 已相同 {} · 文献失败 {} · 未提交 {} · 发现错误 {} · 组织定义 {} · 原生索引投影（含 HTML / EPUB / 纯文本 / 字幕） {} · 索引警告 {}。已发现范围原生及 PDF/OCR 索引验收 {}；不等同于旧全库原子快照。",
             r.restored.len(),
             r.unchanged.len(),
@@ -118,7 +123,12 @@ impl IndependentRecoveryView {
             } else {
                 "未完成"
             }
-        )
+        );
+        if r.cancelled {
+            summary.push_str(" · ");
+            summary.push_str(&crate::i18n::format_text("dynamic.recovery.receive-paused",&[("remaining",r.unprocessed.len().to_string())]));
+        }
+        summary
     }
     fn details(&self) -> String {
         let mut s = self.summary();
@@ -145,6 +155,10 @@ impl IndependentRecoveryView {
                 s.push_str(crate::i18n::text("recovery.membership-evidence-incomplete"));
             }
         }
+        for id in self.authority.unprocessed.iter().take(2000){
+            s.push_str(&format!("\n{}: {id}",crate::i18n::text("recovery.not-started")));
+        }
+        if self.authority.unprocessed.len()>2000 {s.push_str(crate::i18n::text("recovery.unprocessed-report"));}
         for (id, issue) in self.authority.failures.iter().take(2000) {
             s.push_str(&format!("\n{id}: {issue}"));
         }
@@ -422,19 +436,53 @@ impl Workbench {
             "发现不完整；仅通过明确的部分恢复按钮执行"
         );
         let (ocr, languages) = self.recovery_ocr_config(cx);
-        self.start_job("独立恢复已认证文献并重建本机索引",true,move|lib,control|{
-            control.report("正在下载验证确切独立版本；下载阶段不立即响应取消，随后正文提取可停止");
+        // A fresh attempt supersedes the old completion display. Failed or
+        // paused attempts cannot inherit an earlier catalog-publish approval.
+        self.services.independent_recovery=None;
+        self.services.fulltext_recovery=None;
+        self.start_job(crate::i18n::text("recovery.receive-job"),true,move|lib,control|{
+            use litshop_sync_native::IndependentRecoveryProgress as Stage;
+            control.report(crate::i18n::text("recovery.receive-boundary"));
             let client=cfg.client()?;
-            let authority=litshop_sync_native::recover_independent_units(&client,lib,&cfg.key,&view.discovery,allow_partial)
-                .context("独立恢复或派生索引校验异常；既有和已成功恢复文献不删除，请检查隐含候选和重建索引")?;
+            let authority=litshop_sync_native::recover_independent_units_with_progress(&client,lib,&cfg.key,&view.discovery,allow_partial,|stage|{
+                let message=match stage{
+                    Stage::Organization{..}=>crate::i18n::text("recovery.receive-organization").to_owned(),
+                    Stage::Unit{id,completed,total}=>crate::i18n::format_text("dynamic.recovery.receive-unit",&[
+                        ("completed",completed.to_string()),("total",total.to_string()),("id",id)]),
+                    Stage::Reconcile{completed,total}=>crate::i18n::format_text("dynamic.recovery.reconcile-units",&[
+                        ("completed",completed.to_string()),("total",total.to_string())]),
+                    Stage::Finished{completed,total}=>crate::i18n::format_text("dynamic.recovery.finished-units",&[
+                        ("completed",completed.to_string()),("total",total.to_string())]),
+                };
+                control.report(message);
+                !control.cancelled()
+            }).context("独立恢复或派生索引校验异常；既有和已成功恢复文献不删除，请检查保留候选和重建索引")?;
             let recovered_ids=authority.restored.iter().chain(authority.unchanged.iter()).cloned().collect::<Vec<_>>();
-            let text=all_pdf_index(lib,Some(&recovered_ids),ocr,languages,&control);
+            let mut text=if authority.cancelled||control.cancelled(){
+                // Do not bind optional PDF/OCR engines or launch extraction
+                // after the owner stopped receive. The structural index
+                // outcome already belongs to the actual authority report.
+                FullTextRecovery{cancelled:true,index_verified:authority.index_verified,
+                    pending:BTreeMap::from([("paused".into(),crate::i18n::text("recovery.receive-text-paused").into())]),
+                    ..Default::default()}
+            }else{all_pdf_index(lib,Some(&recovered_ids),ocr,languages,&control)};
+            // A queue read is secondary derived state. If it fails after
+            // native recovery, retain and deliver the exact completed report
+            // rather than discarding it by returning an error from Outcome.
+            let pdf_queue=match lib.pending_pdf_indexes(){
+                Ok(queue)=>Some(queue),
+                Err(error)=>{
+                    text.index_verified=false;
+                    text.pending.insert("pdf-queue".into(),crate::i18n::format_text("dynamic.recovery.pdf-queue-unavailable",&[("error",format!("{error:#}"))]));
+                    None
+                }
+            };
             let mut report=IndependentRecoveryView{binding:cfg.binding(),authority,text:text.clone(),report_path:None,report_issue:None};
             let value=serde_json::json!({"recovery":report.authority,"text":text_value(&report.text),"complete_discovered_native_pdf_index":report.complete_discovered_index(),"atomic_library_snapshot":false});
             match persist_local_report(lib,"independent-recovery",&value){
                 Ok(p)=>report.report_path=Some(p),Err(e)=>report.report_issue=Some(format!("{e:#}")),
             }
-            Ok(jobs::Outcome{message:report.summary(),service_output:Some(report.details()),independent_recovery:Some(report),fulltext_recovery:Some(text),pdf_index_queue:Some(lib.pending_pdf_indexes()?),index_changed:true,clear_sync_preview:true,..Default::default()})
+            Ok(jobs::Outcome{message:report.summary(),service_output:Some(report.details()),independent_recovery:Some(report),fulltext_recovery:Some(text),pdf_index_queue:pdf_queue,index_changed:true,clear_sync_preview:true,..Default::default()})
         },cx)
     }
     fn publish_recovered_catalog(&mut self, cx: &mut Context<Self>) -> Result<()> {
@@ -452,7 +500,7 @@ impl Workbench {
         anyhow::ensure!(
             view.binding == cfg.binding()
                 && report.binding == cfg.binding()
-                && report.authority_complete(),
+                && report.can_publish_catalog(),
             "恢复未完成或配置改变，不允许发布新目录"
         );
         self.start_job(
@@ -666,7 +714,7 @@ impl Workbench {
         let view = self.services.independent_discovery.as_ref();
         let recovery = self.services.independent_recovery.as_ref();
         crate::services_ui::pref_group(crate::i18n::text("text.independent-literature-recovery"))
-            
+
             .child(div().flex().child(crate::services_ui::pref_button("independent-discover",crate::i18n::action("independent-discover")).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.discover_independent(cx){this.report(Err(e),"");}cx.notify();}))))
             .children(view.map(|v|{
                 let d=&v.discovery;let n=d.units.len();let incomplete=!d.errors.is_empty()||!d.unpublished.is_empty();
@@ -678,7 +726,7 @@ impl Workbench {
                     })).h(px(150.)))
                     .children((!d.errors.is_empty()).then(||div().id("independent-errors").max_h(px(90.)).overflow_y_scroll().flex().flex_col().children(d.errors.iter().take(100).map(|e|muted(format!("{:?}：{}",e.unit_id,e.reason))))))
                     .child(muted(if incomplete{"仅可恢复已认证部分。"}else{"已认证，等待恢复。"}))
-                    .child(crate::services_ui::pref_button("independent-recover",if incomplete{crate::i18n::action("independent-recover-restore")}else{crate::i18n::action("independent-recover")}).on_click(cx.listener(move|this,_,_,cx|{if let Err(e)=this.recover_independent_reviewed(incomplete,cx){this.report(Err(e),"");}cx.notify();})))
+                    .child(crate::services_ui::pref_button("independent-recover",if incomplete{crate::i18n::action("independent-recover-restore")}else if recovery.is_some_and(|r|r.authority.cancelled&&r.binding==v.binding){crate::i18n::action("recovery.receive-resume")}else{crate::i18n::action("independent-recover")}).on_click(cx.listener(move|this,_,_,cx|{if let Err(e)=this.recover_independent_reviewed(incomplete,cx){this.report(Err(e),"");}cx.notify();})))
             }))
             .children(recovery.map(|r|{
                 div().flex().flex_col().gap_1().child(muted(r.summary())).child(muted(r.text.summary()))
@@ -687,11 +735,11 @@ impl Workbench {
                         let path=path.clone();crate::services_ui::pref_button("open-independent-report",crate::i18n::action("open-independent-report")).on_click(cx.listener(move|_,_,_,cx|cx.open_with_system(&path)))
                     }))
                     .children(r.report_issue.as_ref().map(|e|muted(crate::i18n::format_text("dynamic.recovery.report-failed",&[("error",format!("{e}"))]))))
-                    .children(r.authority_complete().then(||div().child(muted(crate::i18n::text("ui.sync-recovery-ui.if-the-old-catalog-is-missing-a-new-one-can-be-created")))
+                    .children(r.can_publish_catalog().then(||div().child(muted(crate::i18n::text("ui.sync-recovery-ui.if-the-old-catalog-is-missing-a-new-one-can-be-created")))
                         .child(crate::services_ui::pref_button("independent-create-new-catalog",crate::i18n::action("independent-create-new-catalog")).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.publish_recovered_catalog(cx){this.report(Err(e),"");}cx.notify();})))))
             }))
             .child(crate::services_ui::pref_group(crate::i18n::text("text.local-index"))
-                
+
                 .child(div().flex().child(crate::services_ui::pref_button("rebuild-native-fulltext",crate::i18n::action("rebuild-native-fulltext")).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.rebuild_fulltext_from_local(cx){this.report(Err(e),"");}cx.notify();}))))
                 .children(self.services.fulltext_recovery.as_ref().map(|r|div().child(muted(crate::i18n::format_text("dynamic.recovery.last-rebuild",&[("summary",format!("{}",r.summary()))])))
                     .children(r.report_path.as_ref().map(|path|{let path=path.clone();crate::services_ui::pref_button("open-fulltext-report",crate::i18n::action("open-fulltext-report")).on_click(cx.listener(move|_,_,_,cx|cx.open_with_system(&path)))}))

@@ -1897,6 +1897,7 @@ impl StudyScheduleBinding {
     }
 }
 impl StudyScheduleView {
+    pub(crate) fn usable_results(&self) -> BTreeSet<String> { self.state.usable() }
     pub(crate) fn snapshot(&self) -> StudySnapshot {
         self.state.snapshot()
     }

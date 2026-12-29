@@ -4,7 +4,7 @@ import unittest
 from pathlib import Path
 import zipfile
 from xml.dom import minidom
-from apply_citations import apply,W,O
+from apply_citations import apply,W,O,OFFICE
 
 def sample(text='(Doe, 2024)'):
     return {'api_version':1,'document_id':'fixture','document_revision':1,'clusters':[{'id':'a','text':{'plain':text}}],'bibliography':[{'text':{'plain':'Entry A'}},{'text':{'plain':'Entry B'}}]}
@@ -29,6 +29,36 @@ class OfficeFixture(unittest.TestCase):
                 z.writestr('content.xml',f'''<r xmlns:text="{O}"><text:p>Before <text:bookmark-start text:name="lit:cite:a"/>old<text:bookmark-end text:name="lit:cite:a"/> after</text:p></r>''')
             self.assertEqual(apply(a,b,sample('First')),1);self.assertEqual(apply(b,c,sample('Second')),1)
             with zipfile.ZipFile(c) as z:self.assertIn(b'Second',z.read('content.xml'));self.assertNotIn(b'First',z.read('content.xml'));self.assertEqual(z.infolist()[0].filename,'mimetype')
+    def test_odt_point_bookmark_promotes_and_refreshes_exact_range(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            tmp=Path(tmp);a,b,c=[tmp/x for x in ('a.odt','b.odt','c.odt')]
+            value=sample('First');value['bibliography']=[{'text':{'plain':'Rich title','html':'<i>Rich title</i>'}}]
+            def package(path,body):
+                with zipfile.ZipFile(path,'w') as z:
+                    z.writestr('content.xml',f'<o:document-content xmlns:o="{OFFICE}" xmlns:t="{O}"><o:body><o:text>{body}</o:text></o:body></o:document-content>')
+            body='<t:p>Before <t:bookmark xml:id="native1" t:name="lit:cite:a"/> after</t:p><t:p><t:bookmark t:name="lit:bibliography"/></t:p>'
+            package(a,body);original=hashlib.sha256(a.read_bytes()).digest()
+            self.assertEqual(apply(a,b,value,'fixture',1,True),2)
+            with zipfile.ZipFile(b) as z:
+                d=minidom.parseString(z.read('content.xml'))
+                self.assertFalse(d.getElementsByTagNameNS(O,'bookmark'))
+                starts=d.getElementsByTagNameNS(O,'bookmark-start');ends=d.getElementsByTagNameNS(O,'bookmark-end')
+                self.assertEqual([n.getAttributeNS(O,'name') for n in starts],['lit:cite:a','lit:bibliography'])
+                self.assertEqual(starts[0].getAttribute('xml:id'),'native1')
+                self.assertEqual([n.getAttributeNS(O,'name') for n in ends],['lit:cite:a','lit:bibliography'])
+                self.assertIn(b'Before ',z.read('content.xml'));self.assertIn(b' after',z.read('content.xml'))
+                self.assertTrue(d.getElementsByTagNameNS(O,'span'))
+            value['clusters'][0]['text']={'plain':'Second'}
+            self.assertEqual(apply(b,c,value,'fixture',1,True),2)
+            with zipfile.ZipFile(c) as z:
+                xml=z.read('content.xml');self.assertIn(b'Second',xml);self.assertNotIn(b'First',xml)
+            self.assertEqual(hashlib.sha256(a.read_bytes()).digest(),original)
+            point='<t:bookmark t:name="lit:cite:a"/>'
+            bad=[f'<t:p>{point}{point}</t:p>',f'<t:p>{point}<t:bookmark-start t:name="lit:cite:a"/>old<t:bookmark-end t:name="lit:cite:a"/></t:p>',f'<t:p><t:span>{point}</t:span></t:p>',f'<t:p><t:bookmark t:name="lit:cite:a">bad</t:bookmark></t:p>']
+            for i,markup in enumerate(bad):
+                src=tmp/f'bad-{i}.odt';out=tmp/f'bad-result-{i}.odt';package(src,markup);before=src.read_bytes()
+                with self.assertRaises(ValueError):apply(src,out,value)
+                self.assertEqual(src.read_bytes(),before);self.assertFalse(out.exists())
     def test_rich_inline_runs_and_rejection(self):
         from test_headless_libreoffice import docx,odt
         from apply_citations import STYLE,FO

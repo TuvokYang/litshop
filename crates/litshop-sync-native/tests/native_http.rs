@@ -2077,3 +2077,137 @@ fn native_recovery_repairs_damaged_projection_for_exact_existing_units_only() ->
     }
     Ok(())
 }
+
+#[test]
+fn independent_receive_pause_preserves_complete_units_and_never_visits_remaining_remote_heads()->Result<()>{
+    use litshop_sync_native::{recover_independent_units_with_progress as recover,IndependentRecoveryProgress as Stage};
+    let server=Server::start();
+    {
+        let mut s=server.state.lock().unwrap();
+        s.fail_second=false;
+        s.clean_listing=true;
+    }
+    let tmp=tempfile::tempdir()?;
+    let key=[97u8;32];
+    let options=SyncOptions::new(key);
+    let client=DavClient::new(&server.addr,None,None)?;
+    let mut source=Library::open(tmp.path().join("source"))?;
+    let first=source.create("pause fixture one")?;
+    let second=source.create("pause fixture two")?;
+    let third=source.create("pause fixture retained tombstone")?;
+    let data=tmp.path().join("source.txt");
+    std::fs::write(&data,b"verified independent fixture attachment")?;
+    for id in [&first,&second,&third]{
+        source.add_attachment(id,&data)?;
+        source.add_note(id,"retained source note")?;
+    }
+    source.delete(&third)?;
+    source.create_collection(0,"Retained empty collection",None)?;
+    let plan=preview(&client,&mut source,&key)?;
+    execute(&client,&mut source,&options,&plan,&[])?;
+    {
+        // Synthetic fixture only: emulate a missing Catalog so independent
+        // receive has to prove every exact unit/control itself.
+        server.state.lock().unwrap().files.retain(|p,_|!p.starts_with("/catalog/"));
+    }
+    let discovery=client.list_remote_units(&key)?;
+    assert_eq!(discovery.units.len(),3);
+    assert!(discovery.organization_control.is_some());
+    assert!(discovery.errors.is_empty()&&discovery.unpublished.is_empty());
+    let ids=discovery.units.iter().map(|m|m.unit_id.clone()).collect::<Vec<_>>();
+    let count_gets=|s:&fixture::State,id:&str|{
+        s.gets.iter().filter(|(path,_)|path.starts_with(&format!("/units/{id}/"))).map(|(_,n)|*n).sum::<usize>()
+    };
+    let (remote,writes,deletes,before,org_before)={
+        let s=server.state.lock().unwrap();
+        (s.files.clone(),s.put_body_bytes,s.delete_paths.len(),
+            ids.iter().map(|id|count_gets(&s,id)).collect::<Vec<_>>(),
+            count_gets(&s,litshop_sync::ORGANIZATION_CONTROL_UNIT_ID))
+    };
+    // Cancel before the first organization/control action: no remote fetch
+    // or local authority mutation, and no invented verified index.
+    let mut untouched=Library::open(tmp.path().join("untouched"))?;
+    let cancelled=recover(&client,&mut untouched,&key,&discovery,false,|_|false)?;
+    assert!(cancelled.cancelled&&cancelled.restored.is_empty()&&cancelled.unchanged.is_empty());
+    assert_eq!(cancelled.unprocessed,ids);
+    assert!(!cancelled.organization_restored&&!cancelled.index_verified);
+    assert!(untouched.list()?.is_empty());
+    {
+        let s=server.state.lock().unwrap();
+        assert_eq!(ids.iter().map(|id|count_gets(&s,id)).collect::<Vec<_>>(),before);
+        assert_eq!(count_gets(&s,litshop_sync::ORGANIZATION_CONTROL_UNIT_ID),org_before);
+    }
+    // Continue through one whole authenticated unit and stop before the
+    // next. A preexisting, unrelated local unit must survive untouched.
+    let target_root=tmp.path().join("target");
+    let mut target=Library::open(&target_root)?;
+    let local=target.create("unrelated local material")?;
+    let local_manifest=target.load(&local)?;
+    let mut observed=Vec::new();
+    let paused=recover(&client,&mut target,&key,&discovery,false,|stage|{
+        let stop=matches!(&stage,Stage::Unit{completed:1,..});
+        observed.push(stage);
+        !stop
+    })?;
+    assert_eq!(observed,vec![
+        Stage::Organization{total:3},
+        Stage::Unit{id:ids[0].clone(),completed:0,total:3},
+        Stage::Unit{id:ids[1].clone(),completed:1,total:3},
+        Stage::Reconcile{completed:1,total:3},
+        Stage::Finished{completed:1,total:3},
+    ]);
+    assert!(paused.cancelled&&paused.organization_restored&&paused.index_verified);
+    assert!(paused.failures.is_empty()&&paused.unpublished.is_empty());
+    assert_eq!(paused.restored,vec![ids[0].clone()]);
+    assert_eq!(paused.unprocessed,ids[1..]);
+    assert_eq!(target.load(&ids[0])?,source.load(&ids[0])?);
+    let inventory=target.unit_pack_inventory(&ids[0],true)?;
+    assert_eq!(inventory,source.unit_pack_inventory(&ids[0],true)?);
+    assert_eq!(target.load(&local)?,local_manifest);
+    assert!(target.load(&ids[1]).is_err()&&target.load(&ids[2]).is_err());
+    {
+        let s=server.state.lock().unwrap();
+        assert_eq!(count_gets(&s,&ids[1]),before[1]);
+        assert_eq!(count_gets(&s,&ids[2]),before[2]);
+        assert_eq!(s.files,remote);
+        assert_eq!(s.put_body_bytes,writes);
+        assert_eq!(s.delete_paths.len(),deletes);
+    }
+    // Observe actual receipt payload GETs, not just the report classification:
+    // the first committed unit's attachment is never fetched again on retry.
+    let media=discovery.units[0].files.iter().find(|f|f.relative_path.starts_with("attachments/"))
+        .context("missing first unit's synthetic attachment transport")?;
+    let segment=media.chunks.first().context("missing synthetic media chunk")?;
+    let plan=segment.segment_plan_id.as_deref().unwrap_or(&media.file_plan_id);
+    let media_prefix=format!("/units/{}/files/{plan}/",ids[0]);
+    let media_get_count=|s:&fixture::State|s.gets.iter().filter(|(path,_)|path.starts_with(&media_prefix)).map(|(_,n)|*n).sum::<usize>();
+    let before_retry=media_get_count(&server.state.lock().unwrap());
+    assert!(before_retry>0,"fixture must have actually fetched the initial attachment payload");
+    // Close/reopen and re-read the authenticated heads. The earlier commit
+    // remains exact; retry recognizes it as unchanged and restores only the
+    // unstarted units, including a tombstone's retained history.
+    drop(target);
+    let mut target=Library::open(&target_root)?;
+    assert_eq!(target.unit_pack_inventory(&ids[0],true)?,inventory);
+    let retry=client.list_remote_units(&key)?;
+    let complete=litshop_sync_native::recover_independent_units(&client,&mut target,&key,&retry,false)?;
+    assert!(!complete.cancelled&&complete.unprocessed.is_empty());
+    assert_eq!(complete.unchanged,vec![ids[0].clone()]);
+    assert_eq!(complete.restored,ids[1..]);
+    assert!(complete.index_verified&&complete.organization_restored&&complete.failures.is_empty());
+    for id in &ids{
+        assert_eq!(target.load(id)?,source.load(id)?);
+        assert_eq!(target.unit_pack_inventory(id,true)?,source.unit_pack_inventory(id,true)?);
+    }
+    assert_eq!(target.load(&local)?,local_manifest);
+    assert!(target.load(&third)?.deleted);
+    target.verify_index()?;
+    assert_eq!(target.search("pause fixture")?,source.search("pause fixture")?);
+    assert_eq!(target.search("retained source note")?,source.search("retained source note")?);
+    let s=server.state.lock().unwrap();
+    assert_eq!(media_get_count(&s),before_retry);
+    assert_eq!(s.files,remote);
+    assert_eq!(s.put_body_bytes,writes);
+    assert_eq!(s.delete_paths.len(),deletes);
+    Ok(())
+}

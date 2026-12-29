@@ -17,10 +17,12 @@ struct TranscriptHistory{
     detail:Option<(TranscriptSummary,Vec<String>)>,
     loading:Option<mpsc::Receiver<Result<Loaded>>>,
     error:bool,
+    single:Option<TranscriptSummary>,
 }
-fn outcome(o:Option<TurnOutcome>)->&'static str{
-    i18n::text(match o{Some(TurnOutcome::Completed)=>"agent.archive.completed",Some(TurnOutcome::Cancelled)=>"agent.cancelled",Some(TurnOutcome::Failed)=>"agent.failed",Some(TurnOutcome::Interrupted)=>"agent.archive.interrupted",None=>"agent.archive.uncertain"})
+pub(super) fn outcome_key(o:Option<TurnOutcome>)->&'static str{
+    match o{Some(TurnOutcome::Completed)=>"agent.archive.completed",Some(TurnOutcome::Cancelled)=>"agent.cancelled",Some(TurnOutcome::Failed)=>"agent.failed",Some(TurnOutcome::Interrupted)=>"agent.archive.interrupted",None=>"agent.archive.uncertain"}
 }
+fn outcome(o:Option<TurnOutcome>)->&'static str{i18n::text(outcome_key(o))}
 fn epoch_label(row:&TranscriptSummary)->String{
     // Full IDs retained in exact selection and popup detail; abbreviated
     // opaque epoch is only a visual label, never used to load a record.
@@ -51,19 +53,53 @@ fn safe_rows(out:&mut Vec<String>,value:&str){
     out.push(line);
 }
 fn number(v:Option<u64>)->String{v.map(format_token_count).unwrap_or_else(||i18n::text("agent.live.unreported").into())}
+fn same_turn(selected:&TranscriptSummary,current:&TranscriptSummary)->bool{
+    selected.local_id==current.local_id&&selected.session_epoch==current.session_epoch&&selected.turn==current.turn
+        &&selected.scope==current.scope&&selected.started_at_unix_ms==current.started_at_unix_ms
+        // An in-flight record can acquire its terminal once. An already
+        // terminal selection must not be silently replaced by another receipt.
+        &&(selected.outcome.is_none()||(selected.outcome==current.outcome&&selected.telemetry_id==current.telemetry_id))
+}
+fn receipt_identity_matches(summary:&TranscriptSummary,id:&str,epoch:Option<&str>,turn:u64,local_id:&str,outcome:TurnOutcome)->bool{
+    summary.telemetry_id.as_deref()==Some(id)&&epoch==Some(summary.session_epoch.as_str())
+        &&turn==summary.turn&&local_id==summary.local_id&&Some(outcome)==summary.outcome
+}
 fn details(r:TranscriptRecord,receipt:Option<TurnTelemetryRecord>)->Vec<String>{
     let mut out=Vec::new();safe_rows(&mut out,&format!("{} · {}",i18n::text("agent.archive.turn"),r.start.turn));
     safe_rows(&mut out,&r.start.session_epoch);
     if let Some(project)=&r.start.scope.project_id{safe_rows(&mut out,&format!("{}: {} · rev {}",i18n::text("agent.archive.project"),project,r.start.scope.project_revision.unwrap_or_default()));}
-    safe_rows(&mut out,&format!("{}: {}",i18n::text("agent.archive.recorded"),stamp(r.start.started_at_unix_ms)));
+    if let Some(task)=&r.start.scope.task_id{safe_rows(&mut out,&format!("{}: {}",i18n::text("study.task.identifier"),task));}
+    if let Some(run)=&r.start.scope.task_attempt_id{safe_rows(&mut out,&format!("{}: {}",i18n::text("agent.archive.attempt"),run));}
+    safe_rows(&mut out,&format!("{}: {}",i18n::text("study.task.started-at"),stamp(r.start.started_at_unix_ms)));
+    let ended=r.terminal.as_ref().map(|t|stamp(t.ended_at_unix_ms)).unwrap_or_else(||i18n::text("agent.live.unreported").into());
+    safe_rows(&mut out,&format!("{}: {}",i18n::text("study.task.ended-at"),ended));
     safe_rows(&mut out,&format!("{}: {}",i18n::text("agent.archive.state"),outcome(r.terminal.as_ref().map(|t|t.outcome))));
     if let Some(t)=receipt{
+        use litshop_plugins::turn_telemetry::TokenBasis;
+        let basis=match t.statistics.token_basis{
+            TokenBasis::ProviderTurn=>"agent.archive.basis.provider",
+            TokenBasis::ObservedModelCalls=>"agent.archive.basis.observed",
+            TokenBasis::LegacyResponseUnknownScope=>"agent.metrics.reported-response",
+            TokenBasis::Unreported=>"agent.live.unreported",
+        };
+        safe_rows(&mut out,&format!("{}: {}",i18n::text("agent.archive.token-basis"),i18n::text(basis)));
         let model=|v:Option<&str>|v.unwrap_or(i18n::text("agent.live.unreported")).to_owned();
         safe_rows(&mut out,&format!("{}: {} → {}",i18n::text("agent.archive.model"),model(t.config_before.model.as_deref()),model(t.config_after.model.as_deref())));
         let context=|v:Option<&litshop_plugins::turn_telemetry::ContextReceipt>|v.map(|n|format!("{} / {}",format_token_count(n.used),format_token_count(n.size))).unwrap_or_else(||i18n::text("agent.live.unreported").into());
         safe_rows(&mut out,&format!("{}: {} → {}",i18n::compact("agent.live.context"),context(t.context_before.as_ref()),context(t.context_after.as_ref())));
-        for (key,n) in [("agent.metrics.read",t.statistics.tokens.read),("agent.metrics.write",t.statistics.tokens.write),("agent.metrics.read-cache",t.statistics.tokens.read_cache),("agent.metrics.write-cache",t.statistics.tokens.write_cache),("agent.metrics.input-total",t.statistics.tokens.input_total)]{safe_rows(&mut out,&format!("{}: {}",i18n::compact(key),number(n)));}
+        for (key,n) in [("agent.metrics.read",t.statistics.tokens.read),("agent.metrics.write",t.statistics.tokens.write),("agent.metrics.read-cache",t.statistics.tokens.read_cache),("agent.metrics.write-cache",t.statistics.tokens.write_cache),("agent.metrics.input-total",t.statistics.tokens.input_total)]{safe_rows(&mut out,&format!("{}: {}",i18n::text(key),number(n)));}
         safe_rows(&mut out,&format!("{}: {} ms · {}: {}",i18n::text("agent.archive.elapsed"),t.statistics.elapsed_ms,i18n::compact("agent.metrics.model-calls"),t.statistics.observed_model_calls));
+        let decimal=|v:Option<f64>|v.map(format_decimal).unwrap_or_else(||i18n::text("agent.live.unreported").into());
+        for (key,n) in [("agent.metrics.avg-tps",t.statistics.average_tps),("agent.metrics.max-tps",t.statistics.max_tps),("agent.metrics.rpm",t.statistics.rpm)]{
+            safe_rows(&mut out,&format!("{}: {}",i18n::text(key),decimal(n)));
+        }
+        safe_rows(&mut out,&format!("{}: {}",i18n::text("agent.metrics.cache-hit"),t.statistics.cache_hit_percent.map(|n|format!("{}%",format_decimal(n))).unwrap_or_else(||i18n::text("agent.live.unreported").into())));
+        safe_rows(&mut out,&format!("{}: {}",i18n::text("agent.metrics.rounds"),t.statistics.tools.rounds.map(|n|n.to_string()).unwrap_or_else(||i18n::text("agent.live.unreported").into())));
+        safe_rows(&mut out,i18n::text("agent.archive.tool-count-order"));
+        for (key,c) in [("agent.metrics.provider-tools",&t.statistics.tools.provider),("agent.metrics.native-tools",&t.statistics.tools.native)]{
+            safe_rows(&mut out,&format!("{}: {} / {} / {} / {} / {}",i18n::compact(key),c.started,c.completed,c.failed,c.denied,c.unresolved));
+        }
+        if t.statistics.tools.truncated||t.model_calls_truncated{safe_rows(&mut out,i18n::text("agent.history-truncated"));}
         if let Some(cost)=t.cost_after{safe_rows(&mut out,&format!("{}: {} {}",i18n::text("agent.archive.cost"),format_decimal(cost.amount),cost.unit));}
     }else{out.push(i18n::text("agent.archive.receipt-unavailable").into());}
     out.push(String::new());out.push(format!("── {} ──",i18n::text("agent.archive.request")));safe_rows(&mut out,&r.start.user_text);
@@ -74,7 +110,11 @@ fn details(r:TranscriptRecord,receipt:Option<TurnTelemetryRecord>)->Vec<String>{
 }
 impl TranscriptHistory{
     fn new(cx:&mut Context<Self>)->Self{
-        let mut s=Self{pages:vec![None],rows:vec![],next:None,detail:None,loading:None,error:false};s.page(None,cx);s
+        let mut s=Self{pages:vec![None],rows:vec![],next:None,detail:None,loading:None,error:false,single:None};s.page(None,cx);s
+    }
+    fn for_turn(summary:TranscriptSummary,cx:&mut Context<Self>)->Self{
+        let mut s=Self{pages:vec![],rows:vec![],next:None,detail:None,loading:None,error:false,single:Some(summary.clone())};
+        s.select(summary,cx);s
     }
     fn load(&mut self,work:impl FnOnce()->Result<Loaded>+Send+'static,cx:&mut Context<Self>){
         if self.loading.is_some(){return;}
@@ -103,23 +143,23 @@ impl TranscriptHistory{
         self.load(move||{
             let r=TurnTranscriptStore::default_device()?.read(&row.session_epoch,row.turn)?;
             let summary=r.summary();
-            anyhow::ensure!(summary.local_id==row.local_id&&summary.scope==row.scope&&summary.started_at_unix_ms==row.started_at_unix_ms,"archive identity changed");
+            anyhow::ensure!(same_turn(&row,&summary),"archive identity changed");
             let receipt=summary.telemetry_id.as_deref().and_then(|id|TurnTelemetryStore::default_device().and_then(|s|s.read_exact(id,&summary.session_epoch,summary.turn)).ok())
-                .filter(|v|v.local_session_id==summary.local_id&&Some(v.outcome)==summary.outcome);
+                .filter(|v|receipt_identity_matches(&summary,&v.id,v.session_epoch.as_deref(),v.turn,&v.local_session_id,v.outcome));
             Ok(Loaded::Detail{summary,rows:details(r,receipt)})
         },cx)
     }
 }
 impl Render for TranscriptHistory{
     fn render(&mut self,_:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
-        let loading=self.loading.is_some();let detail=self.detail.is_some();
+        let loading=self.loading.is_some();let detail=self.detail.is_some();let single=self.single.is_some();
         let content=if let Some((_,lines))=&self.detail{
             div().flex_1().min_h_0().child(gpui::uniform_list("archive-detail",lines.len(),cx.processor(|this:&mut Self,range:std::ops::Range<usize>,_,_|{
                 range.map(|i|div().h(px(22.)).px_2().w_full().text_sm().child(this.detail.as_ref().and_then(|(_,rows)|rows.get(i)).cloned().unwrap_or_default())).collect::<Vec<_>>()
             })).size_full().min_h_0())
         }else{
             div().flex_1().min_h_0().child(div().id("archive-list").size_full().overflow_y_scroll().flex().flex_col().gap_1()
-                .children((self.rows.is_empty()&&!loading&&!self.error).then(||muted(i18n::text("agent.archive.empty"))))
+                .children((self.rows.is_empty()&&!loading&&!self.error&&!single).then(||muted(i18n::text("agent.archive.empty"))))
                 .children(self.rows.iter().enumerate().map(|(i,row)|{
                     let chosen=row.clone();let mut label=format!("{} · {}",stamp(row.started_at_unix_ms),epoch_label(row));
                     if let Some(project)=&row.scope.project_id{label.push_str(&format!(" · {project}"));}
@@ -129,20 +169,57 @@ impl Render for TranscriptHistory{
                 })))
         };
         div().size_full().flex().flex_col().p_3().gap_2().bg(rgb(ds::SURFACE))
-            .child(heading(i18n::text("agent.archive.title")))
+            .children((!single).then(||heading(i18n::text("agent.archive.title"))))
             .children(loading.then(||muted(i18n::text("agent.archive.loading"))))
             .children(self.error.then(||muted(i18n::text("agent.archive.error"))))
             .child(content)
             .child(div().flex().items_center().gap_2()
-                .children((!detail&&!loading).then(||button("archive-refresh",i18n::action("agent.refresh")).on_click(cx.listener(|this,_,_,cx|{this.pages=vec![None];this.page(None,cx);}))))
-                .children(((!detail&&self.pages.len()>1)||detail).then(||button("archive-back",i18n::action("agent.back")).on_click(cx.listener(|this,_,_,cx|{if this.loading.is_some(){return;}if this.detail.take().is_some(){cx.notify();}else if this.pages.len()>1{this.pages.pop();this.page(this.pages.last().cloned().flatten(),cx);}}))))
+                .children((!detail&&!loading&&!single).then(||button("archive-refresh",i18n::action("agent.refresh")).on_click(cx.listener(|this,_,_,cx|{this.pages=vec![None];this.page(None,cx);}))))
+                .children((!single&&((!detail&&self.pages.len()>1)||detail)).then(||button("archive-back",i18n::action("agent.back")).on_click(cx.listener(|this,_,_,cx|{if this.loading.is_some(){return;}if this.detail.take().is_some(){cx.notify();}else if this.pages.len()>1{this.pages.pop();this.page(this.pages.last().cloned().flatten(),cx);}}))))
                 .children((!detail&&!loading&&self.next.is_some()).then(||button("archive-next",i18n::action("agent.archive.next")).on_click(cx.listener(|this,_,_,cx|{if let Some(cursor)=this.next.clone(){this.pages.push(Some(cursor.clone()));this.page(Some(cursor),cx);}}))))
+                .children((single&&self.error&&!loading).then(||button("archive-turn-retry",i18n::action("agent.refresh")).on_click(cx.listener(|this,_,_,cx|{if let Some(s)=this.single.clone(){this.select(s,cx);}}))))
                 .child(div().flex_1())
                 .child(button("archive-close",i18n::action("feedback.dismiss")).on_click(cx.listener(|_,_,window,_|window.remove_window()))))
     }
 }
 impl AgentWindow{
+    pub(super) fn open_task_turn_receipt(&mut self,summary:TranscriptSummary,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        anyhow::ensure!(summary.scope.project_id.is_some()&&summary.scope.task_id.is_some()&&summary.scope.task_attempt_id.as_deref()==Some(summary.local_id.as_str()),"Task archive identity missing");
+        owned_dialog::open(window,cx,DialogSpec::new(i18n::text("agent.archive.turn"),680.,550.).min_size(560.,380.),move|_,_,cx|TranscriptHistory::for_turn(summary,cx)).map(|_|())
+    }
     pub(super) fn open_transcript_history(&mut self,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
         owned_dialog::open(window,cx,DialogSpec::new(i18n::text("agent.archive.title"),780.,560.).min_size(620.,380.),move|_,_,cx|TranscriptHistory::new(cx)).map(|_|())
+    }
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn summary()->TranscriptSummary{
+        TranscriptSummary{local_id:"attempt".into(),session_epoch:"epoch".into(),turn:2,scope:litshop_plugins::turn_transcript::TranscriptScope{
+            project_id:Some("project".into()),project_revision:Some(7),task_id:Some("task".into()),task_attempt_id:Some("attempt".into())},
+            started_at_unix_ms:100,outcome:Some(TurnOutcome::Completed),telemetry_id:Some("receipt".into()),request_preview:"prompt".into()}
+    }
+    #[test]
+    fn task_archive_receipt_requires_exact_turn_epoch_run_outcome_and_id(){
+        let s=summary();
+        assert!(receipt_identity_matches(&s,"receipt",Some("epoch"),2,"attempt",TurnOutcome::Completed));
+        assert!(!receipt_identity_matches(&s,"other",Some("epoch"),2,"attempt",TurnOutcome::Completed));
+        assert!(!receipt_identity_matches(&s,"receipt",Some("prior"),2,"attempt",TurnOutcome::Completed));
+        assert!(!receipt_identity_matches(&s,"receipt",None,2,"attempt",TurnOutcome::Completed));
+        assert!(!receipt_identity_matches(&s,"receipt",Some("epoch"),1,"attempt",TurnOutcome::Completed));
+        assert!(!receipt_identity_matches(&s,"receipt",Some("epoch"),2,"other",TurnOutcome::Completed));
+        assert!(!receipt_identity_matches(&s,"receipt",Some("epoch"),2,"attempt",TurnOutcome::Cancelled));
+    }
+    #[test]
+    fn task_archive_only_allows_same_start_to_gain_terminal(){
+        let s=summary();let mut pending=s.clone();pending.outcome=None;pending.telemetry_id=None;
+        assert!(same_turn(&pending,&s));
+        assert!(!same_turn(&s,&pending));
+        let mut other=s.clone();other.scope.task_id=Some("other".into());assert!(!same_turn(&s,&other));
+        let mut other=s.clone();other.telemetry_id=Some("other".into());assert!(!same_turn(&s,&other));
+        let mut other=s.clone();other.turn=3;assert!(!same_turn(&s,&other));
+        assert_eq!(outcome_key(None),"agent.archive.uncertain");
+        assert_eq!(outcome_key(Some(TurnOutcome::Failed)),"agent.failed");
     }
 }

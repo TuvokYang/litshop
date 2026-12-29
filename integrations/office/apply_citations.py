@@ -355,11 +355,38 @@ def safe_odt_managed_node(node):
 
 def update_odt(data,plan,rich=None,found=None,note_found=None):
     doc=parse_xml(data);count=0;controlled=set();rich=rich or {};styles=OdtInlineStyles(doc)
+    # Writer creates native point bookmarks at collapsed cursor positions.
+    # Promote only an exact, unique managed point. A simultaneous point and
+    # range (or repeated point) is ambiguous even in otherwise partial mode.
+    point_nodes=descendants(doc,O,'bookmark')
+    points=Counter(n.getAttributeNS(O,'name') for n in point_nodes)
+    starts=Counter(n.getAttributeNS(O,'name') for n in descendants(doc,O,'bookmark-start'))
+    ends=Counter(n.getAttributeNS(O,'name') for n in descendants(doc,O,'bookmark-end'))
+    for name in points.keys()&plan.keys():
+        if points[name]!=1 or starts[name] or ends[name]:raise ValueError('Ambiguous duplicate Lit ODT point bookmark: '+name)
+    for point in point_nodes:
+        if point.getAttributeNS(O,'name') in plan:
+            parent=point.parentNode
+            if parent.namespaceURI!=O or parent.localName not in ('p','h') or point.childNodes:
+                raise ValueError('Lit ODT point bookmark must be an empty direct paragraph or heading marker')
     for p in descendants(doc,O,'p')+descendants(doc,O,'h'):
         targets=AnchorHits()
         children=list(p.childNodes);active=None;start=None
         for node in children:
-            if node.nodeType==Node.ELEMENT_NODE and node.namespaceURI==O and node.localName=='bookmark-start':
+            if node.nodeType==Node.ELEMENT_NODE and node.namespaceURI==O and node.localName=='bookmark':
+                key=node.getAttributeNS(O,'name')
+                if key not in plan:continue
+                if active is not None or node.childNodes:raise ValueError('Unsupported nested or nonempty Lit ODT point bookmark')
+                # Rename the original marker, retaining native attributes
+                # such as xml:id; a matching end is inserted at the same
+                # cursor before any prior following text or document fields.
+                doc.renameNode(node,O,qname(doc,O,'text','bookmark-start'))
+                end=doc.createElementNS(O,qname(doc,O,'text','bookmark-end'))
+                end.setAttributeNS(O,qname(doc,O,'text','name'),key)
+                p.insertBefore(end,node.nextSibling)
+                odt_rich_insert(doc,p,end,rich.get(key,[(plan[key],frozenset())]),styles,controlled)
+                count+=1;targets.add(key)
+            elif node.nodeType==Node.ELEMENT_NODE and node.namespaceURI==O and node.localName=='bookmark-start':
                 key=node.getAttributeNS(O,'name')
                 if key in plan and active is None:active=key;start=node
             elif active is not None and node.nodeType==Node.ELEMENT_NODE and node.namespaceURI==O and node.localName=='bookmark-end' and node.getAttributeNS(O,'name')==active:

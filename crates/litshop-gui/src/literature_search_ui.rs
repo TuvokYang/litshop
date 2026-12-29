@@ -1532,6 +1532,7 @@ mod tests {
         let org = LibraryOrganization {
             revision: 7,
             saved_searches: vec![],
+            source_saved_search_receipts: vec![],
             collections: vec![
                 definition("a", None, "Methods", false),
                 definition("b", Some("a"), "Trials", false),

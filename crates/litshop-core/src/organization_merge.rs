@@ -583,7 +583,13 @@ pub fn preview_organization_merge_with_choices(
         .conflicts
         .values()
         .any(|c| c.selected.is_none() && c.superseded_by.is_none());
-    let (candidate, validation_error) = match canonical_organization_snapshot(&snapshot(&result)) {
+    // Archived immutable source evidence is never an executable query and is
+    // append-only, so merge retains the exact union even without an ancestor.
+    let mut merged = snapshot(&result);
+    merged.source_saved_search_receipts = organization::union_source_search_receipts(
+        base.iter().chain([&local, &remote])
+    )?;
+    let (candidate, validation_error) = match canonical_organization_snapshot(&merged) {
         Ok(candidate) if !unresolved => (Some(candidate), None),
         Ok(_) => (None, None),
         Err(e) => (None, Some(format!("{e:#}"))),

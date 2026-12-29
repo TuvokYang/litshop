@@ -249,17 +249,18 @@ impl Library {
         // reconciles the authority instead of silently treating it as absent.
         sync_dir(&self.root.join("units"))?;
         sync_dir(&root.join("units"))?;
+        // Verify the actual, durably renamed destination independently of
+        // the staged proof. Until this complete payload/packed-history check
+        // succeeds, the persisted mutation intent remains dirty and no new
+        // clean projection/marker may be advertised. On failure the canonical
+        // bytes are preserved in place for recovery; never delete or retry a
+        // published authority as though its rename had not happened.
+        self.verify_unit(&id).context(
+            "import final verification failed; authority retained and projection remains dirty for recovery",
+        )?;
         let proof = sparse::ImportSourceProof::new(&self.root, &id, &files, &identities);
         self.warnings = index::project_import(&self.db, &latest, &self.root, &proof)
             .context("import authority stored safely; SQLite projection needs rebuilding")?;
-        // Retain the independent complete destination verification, including
-        // every payload SHA and packed history. A failure must not leave a
-        // previously published clean projection advertised to readers.
-        if let Err(error) = self.verify_unit(&id) {
-            self.db.execute("UPDATE index_generation SET dirty=1 WHERE singleton=1", [])
-                .with_context(|| format!("import final verification failed ({error:#}); could not mark projection dirty"))?;
-            return Err(error.context("import final verification failed; projection marked dirty for recovery"));
-        }
         Ok(id)
     }
 }
@@ -484,6 +485,77 @@ mod tests {
         assert_eq!(fs::read(&source)?, b"exact attachment evidence");
         Ok(())
     }
+    #[test]
+    fn final_import_verification_failure_never_advances_clean_projection() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let source = temp.path().join("source.bin");
+        let original = b"owned original payload";
+        let mut corrupt = original.to_vec();
+        corrupt[0] ^= 1;
+        fs::write(&source, original)?;
+        let mut library = Library::open(temp.path().join("library"))?;
+        let existing = library.create("existing unrelated unit")?;
+        let root = library.root().to_path_buf();
+        let marker_path = root.join("index-projection.json");
+        let clean_marker = fs::read(&marker_path)?;
+        let clean_generation: String = library.db.query_row(
+            "SELECT generation FROM index_generation WHERE singleton=1", [], |r| r.get(0),
+        )?;
+        let mut stage = library.begin_import_unit("corruption injection")?;
+        stage.add_attachment(&source)?;
+        let id = stage.id().to_owned();
+        let attachment = stage.load()?.attachments[0].clone();
+        let staged_path = stage.unit_path()?.join(&attachment.relative_path);
+        let published_path = root.join("units").join(&id).join(&attachment.relative_path);
+
+        // Inject same-length damage precisely at the final pre-rename guard,
+        // after the independent staged SHA verification and durable dirty
+        // intent. The actual renamed destination must be checked before any
+        // clean SQLite transaction or marker publication, even for opaque bytes.
+        let checkpoints = std::cell::Cell::new(0);
+        let result = library.publish_import_unit_checked(stage, Metadata::default(), &|| {
+            let n = checkpoints.get() + 1;
+            checkpoints.set(n);
+            if n == 3 {
+                fs::write(&staged_path, &corrupt)?;
+            }
+            Ok(())
+        });
+        assert!(format!("{:#}", result.unwrap_err()).contains("import final verification failed"));
+        assert_eq!(checkpoints.get(), 3);
+        assert_eq!(fs::read(&published_path)?, corrupt);
+        assert_eq!(fs::read(&source)?, original);
+        assert!(!staged_path.exists());
+        assert_eq!(fs::read(&marker_path)?, clean_marker);
+        let (generation, dirty): (String, bool) = library.db.query_row(
+            "SELECT generation,dirty FROM index_generation WHERE singleton=1", [],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        assert_eq!(generation, clean_generation);
+        assert!(dirty);
+        let new_rows: usize = library.db.query_row(
+            "SELECT count(*) FROM unit_projection WHERE id=?1", [&id], |r| r.get(0),
+        )?;
+        assert_eq!(new_rows, 0);
+        assert_eq!(library.load(&existing)?.title, "existing unrelated unit");
+        assert!(library.verify_unit(&id).is_err());
+        drop(library);
+
+        // A reviewed repair restores exact original bytes. The generic dirty
+        // recovery mechanism then rebuilds the projection from the existing
+        // published authority. It never removes or replaces the unit itself.
+        fs::write(&published_path, original)?;
+        let library = Library::open(&root)?;
+        library.verify_unit(&id)?;
+        library.verify_unit(&existing)?;
+        assert!(library.index_status()?.complete);
+        assert_eq!(library.load(&id)?.attachments, vec![attachment]);
+        assert_eq!(library.list()?.len(), 2);
+        assert_eq!(fs::read(&source)?, original);
+        assert_ne!(fs::read(&marker_path)?, clean_marker);
+        Ok(())
+    }
+
     #[test]
     fn private_import_stage_projection_failure_reopens_exact_authority() -> Result<()> {
         let a = tempfile::tempdir()?;

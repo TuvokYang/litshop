@@ -227,6 +227,7 @@ struct TaskArchive {
     key:(String,String,Option<String>,TaskStatus),
     rx:Option<mpsc::Receiver<Result<Vec<litshop_plugins::turn_transcript::TranscriptRecord>>>>,
     records:Vec<litshop_plugins::turn_transcript::TranscriptRecord>,
+    error:bool,
 }
 struct PendingReview {
     task_id: String,
@@ -299,7 +300,7 @@ impl SchedulerUi {
             let (tx,rx)=mpsc::channel();let request=key.clone();
             let spawn=std::thread::Builder::new().name("study-task-transcript".into()).spawn(move||{
                 let result=(||{
-                    let store=litshop_plugins::turn_transcript::TurnTranscriptStore::default_device()?;
+                    let Some(store)=litshop_plugins::turn_transcript::TurnTranscriptStore::device_existing()? else{return Ok(Vec::new());};
                     let summaries=store.list_task(&request.0,&request.1,32)?;
                     let mut rows=summaries.iter().rev().map(|s|store.read(&s.session_epoch,s.turn)).collect::<Result<Vec<_>>>()?;
                     rows.retain(|r|r.start.scope.project_id.as_deref()==Some(request.0.as_str())&&r.start.scope.task_id.as_deref()==Some(request.1.as_str())&&r.start.scope.task_attempt_id.as_deref()==Some(r.start.local_id.as_str()));
@@ -307,14 +308,15 @@ impl SchedulerUi {
                 })();
                 let _=tx.send(result);
             });
-            self.archive=Some(TaskArchive{key,rx:spawn.ok().map(|_|rx),records:Vec::new()});
+            let error=spawn.is_err();
+            self.archive=Some(TaskArchive{key,rx:spawn.ok().map(|_|rx),records:Vec::new(),error});
             return true;
         }
         let archive=self.archive.as_mut().unwrap();
         let Some(rx)=archive.rx.as_ref()else{return false;};
         match rx.try_recv(){
-            Ok(result)=>{archive.rx=None;archive.records=result.unwrap_or_default();true}
-            Err(mpsc::TryRecvError::Disconnected)=>{archive.rx=None;true}
+            Ok(result)=>{archive.rx=None;match result{Ok(rows)=>archive.records=rows,Err(_)=>archive.error=true}true}
+            Err(mpsc::TryRecvError::Disconnected)=>{archive.rx=None;archive.error=true;true}
             Err(mpsc::TryRecvError::Empty)=>false,
         }
     }
@@ -1245,6 +1247,7 @@ impl AgentWindow {
         let can_run=state.selected_ready()&&state.active_count()<state.runner.as_ref().map_or(0,StudyRunner::max_active);
         let task_id=t.id.clone();let token=t.active_run.clone();let task_status=t.status;
         let archive=state.archive.as_ref().filter(|a|a.key.1==t.id).map(|a|a.records.as_slice()).unwrap_or_default();
+        let archive_error=state.archive.as_ref().is_some_and(|a|a.key.1==t.id&&a.error);
         let live=state.runner.as_ref().and_then(|r|r.live_task_text(&t.id));
         let current_archive_complete=state.archive.as_ref().filter(|a|a.key.1==t.id).and_then(|a|a.key.2.as_ref())
             .is_some_and(|run|archive.iter().any(|r|r.start.scope.task_attempt_id.as_ref()==Some(run)&&r.terminal.is_some()));
@@ -1276,10 +1279,23 @@ impl AgentWindow {
                 .child(div().flex_1()).child(action_menu))
             .child(div().id("task-dialogue-scroll").flex_1().min_h_0().min_w_0().overflow_y_scroll().flex().flex_col().items_center().p_3()
                 .child(div().max_w(px(800.)).w_full().flex().flex_col().gap_4()
-                    .children(archive.iter().map(|record|{
-                        let mut row=div().flex().flex_col().gap_3().child(task_prompt(record.start.user_text.clone()));
+                    .children(archive_error.then(||div().flex().items_center().gap_1()
+                        .child(muted(i18n::text("agent.archive.error")))
+                        .child(ds::chat_action("task-archive-retry","refresh",i18n::action("agent.refresh"),true).on_click(cx.listener(|this,_,_,cx|{this.scheduler_ui.archive=None;cx.notify();})))))
+                    .children(archive.iter().enumerate().map(|(i,record)|{
+                        let summary=record.summary();
+                        let status=transcript_history_ui::outcome_key(summary.outcome);
+                        let truncated=record.terminal.as_ref().is_some_and(|end|end.truncated);
+                        let mut row=div().flex().flex_col().gap_2().child(task_prompt(record.start.user_text.clone()));
                         if let Some(end)=&record.terminal{if !end.assistant_text.is_empty(){row=row.child(assistant_text(end.assistant_text.clone()));}}
-                        row
+                        row.child(div().flex().items_center().gap_2()
+                            .child(div().text_xs().text_color(rgb(ds::MUTED)).child(format!("{} {} · {}",i18n::compact("agent.archive.turn"),summary.turn,i18n::compact(status))))
+                            .children(truncated.then(||muted(i18n::text("agent.history-truncated"))))
+                            .child(ds::chat_action(("task-turn-receipt",i),"history",i18n::action("agent.archive.turn-details"),true)
+                                .on_click(cx.listener(move|this,_,window,cx|{
+                                    let r=this.open_task_turn_receipt(summary.clone(),window,cx);
+                                    this.scheduler_ui.report(r);cx.notify();
+                                }))))
                     }))
                     .children((t.status!=TaskStatus::Pending&&archive.is_empty()).then(||task_prompt(t.prompt.clone())))
                     .children((!current_archive_complete).then(||live.clone()).flatten().map(assistant_text))
@@ -2110,6 +2126,7 @@ impl Render for TaskAttemptDialog {
 }
 fn tool_label(name: &str) -> &'static str {
     match name {
+        "inspect_study_task_dependencies" => "agent.tool.dependencies",
         "list_study_task_checkpoints" => "agent.tool.checkpoints",
         "append_study_task_checkpoint" => "agent.tool.checkpoint-add",
         "list_study_tasks" => "agent.tool.todo-list",

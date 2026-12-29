@@ -8,6 +8,7 @@ pub const READ_TOOLS: &[&str] = &[
     "get_study_task",
     "list_study_task_history",
     "list_study_task_checkpoints",
+    "inspect_study_task_dependencies",
 ];
 pub const WRITE_TOOLS: &[&str] = &[
     "add_study_task",
@@ -43,6 +44,13 @@ pub enum TodoInvocation {
         id: String,
         expected: u64,
         expected_schedule: u64,
+    },
+    Dependencies {
+        id: String,
+        expected: u64,
+        expected_schedule: u64,
+        offset: usize,
+        limit: usize,
     },
     History {
         after: u64,
@@ -126,6 +134,7 @@ fn spec(v: &Value) -> Result<TodoSpec> {
 pub fn allowed_keys(name: &str) -> Option<&'static [&'static str]> {
     Some(match name {
         "list_study_tasks" => &["offset", "limit", "expected_schedule_revision"],
+        "inspect_study_task_dependencies" => &["id", "expected_revision", "expected_schedule_revision", "offset", "limit"],
         "get_study_task" => &["id", "expected_revision", "expected_schedule_revision"],
         "list_study_task_history" => &["after", "limit", "expected_schedule_revision", "task_id"],
         "list_study_task_checkpoints" => &[
@@ -195,6 +204,13 @@ pub fn parse(name: &str, v: &Value) -> Result<TodoInvocation> {
                 expected_schedule,
             }
         }
+        "inspect_study_task_dependencies" => TodoInvocation::Dependencies {
+            id: id(&v["id"])?,
+            expected: expected()?,
+            expected_schedule: expected_schedule()?,
+            offset: uint(&v["offset"], 0, 4096)? as usize,
+            limit: uint(&v["limit"], 1, 32)? as usize,
+        },
         "get_study_task" => TodoInvocation::Get {
             id: id(&v["id"])?,
             expected: expected()?,

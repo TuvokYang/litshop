@@ -6,6 +6,7 @@ mod parallel_import;
 mod source_scope;
 mod document_refs;
 mod legacy_annotation_records;
+mod saved_search_receipts;
 pub use document_refs::{resolve_document_references, DocumentReferenceRequest};
 use anyhow::{anyhow, bail, Context, Result};
 use litshop_core::{
@@ -2093,8 +2094,8 @@ fn import_zotero_with_workers_impl(
         })? as usize;
     }
     for (table_name, label) in [
-        ("savedSearches", "saved searches"),
         ("feeds", "Zotero feed subscriptions"),
+        ("feedItems", "Zotero feed entry state records (GUID/read/translated state; existing item import behavior unchanged)"),
     ] {
         if table(&conn, table_name)? {
             let count = conn.query_row(&format!("SELECT count(*) FROM {table_name}"), [], |r| {
@@ -2133,6 +2134,7 @@ fn import_zotero_with_workers_impl(
     let total = groups.len();
     notify_progress(&mut progress, ImportProgress::Grouped { total })?;
     let native_collections = migrate_collections(&reader, &source, library, &mut report, check)?;
+    saved_search_receipts::migrate(&conn, &source, library, &mut report, check)?;
     let has_references = parallel_import::import_units(
         library, &db, &source, &data, &reader, &scopes,
         &native_collections, groups, &mut report, &mut progress, workers, check,
@@ -2213,6 +2215,88 @@ Citation Key: Doe2024'),(6,'Opaque schema field');
         INSERT INTO relationPredicates VALUES(1,'dc:relation');INSERT INTO itemRelations VALUES(1,1,'http://zotero.org/users/999/items/DELETED1'),(1,1,'http://zotero.org/users/999/items/STANDAL1');")?;
         Ok(())
     }
+    #[test]
+    fn saved_search_receipts_recover_without_units_and_never_execute() -> Result<()> {
+        let source=tempfile::tempdir()?;
+        let db=source.path().join("zotero.sqlite");
+        let conn=Connection::open(&db)?;
+        fixture(&conn)?;
+        conn.execute_batch("DELETE FROM items; DELETE FROM collections; DELETE FROM deletedItems;
+            CREATE TABLE savedSearches(savedSearchID INTEGER PRIMARY KEY,savedSearchName TEXT,clientDateModified TEXT,libraryID INTEGER,key TEXT,version INTEGER,synced INTEGER);
+            INSERT INTO savedSearches VALUES(1,'Read later','2026-01-02',1,'SEARCH01',7,1),(2,'Read later','2026-01-03',2,'SEARCH01',8,0);
+            CREATE TABLE savedSearchConditions(savedSearchID INTEGER,searchConditionID INTEGER,condition TEXT,operator TEXT,value TEXT,required INTEGER);
+            INSERT INTO savedSearchConditions VALUES(1,3,'tag','isNot','read',1),(1,1,'joinMode','any',NULL,0),(1,2,'savedSearch','is','OTHER001',0),(2,1,'fulltextContent','doesNotContain','原文',1),(999,1,'tag','is','unbound',0);
+            CREATE TABLE deletedSearches(savedSearchID INTEGER PRIMARY KEY,dateDeleted TEXT);
+            INSERT INTO deletedSearches VALUES(2,'2026-02-03');")?;
+        drop(conn);
+        let source_hash=hash(&db)?;
+        let target=tempfile::tempdir()?;
+        let mut lib=Library::open(target.path())?;
+        let default=lib.organization_snapshot()?;
+        let old_bytes=serde_json::to_string(&default)?;
+        assert_eq!(old_bytes, r#"{"format_version":1,"collections":[],"saved_searches":[]}"#);
+        let report=import_zotero(&mut lib,source.path())?;
+        assert_eq!(report.imported_units,0);
+        assert_eq!(report.unsupported_records,3);
+        assert!(lib.list()?.is_empty());
+        let snapshot=lib.organization_snapshot()?;
+        assert!(snapshot.saved_searches.is_empty());
+        assert_eq!(snapshot.source_saved_search_receipts.len(),2);
+        let first=snapshot.source_saved_search_receipts.iter().find(|r|r.source_library_id==1).unwrap();
+        assert_eq!(first.evidence["conditions"][0]["condition"]["value"],"joinMode");
+        assert_eq!(first.evidence["conditions"][0]["value"]["type"],"null");
+        assert_eq!(first.evidence["conditions"][1]["value"]["value"],"OTHER001");
+        assert_eq!(first.evidence["conditions"][2]["required"]["value"],1);
+        let deleted=snapshot.source_saved_search_receipts.iter().find(|r|r.source_library_id==2).unwrap();
+        assert_eq!(deleted.evidence["deletion"]["dateDeleted"]["value"],"2026-02-03");
+        assert!(lib.run_saved_search(&first.sha256).is_err());
+        // Two independently verified archives must never lose either receipt
+        // or turn either inert query into an executable definition.
+        let mut local=default.clone();
+        local.source_saved_search_receipts.push(first.clone());
+        let mut remote=default.clone();
+        remote.source_saved_search_receipts.push(deleted.clone());
+        let merged=litshop_core::preview_organization_merge(None,&local,&remote)?;
+        assert!(merged.conflicts.is_empty());
+        assert_eq!(merged.candidate.as_ref(),Some(&snapshot));
+        let mut forged=local.clone();
+        forged.source_saved_search_receipts[0].evidence["conditions"]=json!([]);
+        assert!(canonical_organization_snapshot(&forged).is_err());
+
+        let revision=lib.organization()?.revision;
+        import_zotero(&mut lib,source.path())?;
+        assert_eq!(lib.organization()?.revision,revision,"unchanged retry must not append duplicate receipts");
+        assert!(lib.apply_organization_snapshot(&snapshot,&default).is_err(),"receipt deletion must fail");
+        let export=tempfile::tempdir()?;
+        let path=export.path().join("organization.control");
+        lib.export_organization_control(&snapshot,None,None,&path)?;
+        let independent=tempfile::tempdir()?;
+        let mut restored=Library::open(independent.path())?;
+        restored.restore_organization_control(&path)?;
+        restored.rebuild_index()?;
+        restored.verify_index()?;
+        assert!(restored.list()?.is_empty());
+        assert_eq!(restored.organization_snapshot()?,snapshot);
+        let rev=restored.organization()?.revision;
+        restored.restore_organization_revision(rev,0)?;
+        assert_eq!(restored.organization_snapshot()?.source_saved_search_receipts,snapshot.source_saved_search_receipts);
+        drop(restored);
+        assert_eq!(Library::open(independent.path())?.organization_snapshot()?,snapshot);
+        // The existing full backup path carries organization history as well.
+        let backup=export.path().join("backup");
+        lib.export_library_snapshot(&backup)?;
+        let backup_restored=export.path().join("backup-restored");
+        let report=Library::restore_snapshot_new(&backup,&backup_restored)?;
+        assert!(report.organization_restored);
+        let restored=Library::open(&backup_restored)?;
+        assert_eq!(restored.organization_snapshot()?,snapshot);
+        assert!(restored.list()?.is_empty());
+        restored.verify_index()?;
+
+        assert_eq!(hash(&db)?,source_hash);
+        Ok(())
+    }
+
     #[test]
     fn legacy_annotation_rows_survive_independent_unit_export_and_rebuild() -> Result<()> {
         let source=tempfile::tempdir()?;

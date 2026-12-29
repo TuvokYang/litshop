@@ -45,7 +45,7 @@ pub const XML_RESEARCH_TOOLS: &[&str] = &[
     "list_study_tasks","get_study_task","list_study_task_history",
     "add_study_task","update_study_task","invalidate_study_task",
     "list_study_reference_candidates","link_study_reference","replace_study_reference",
-    "list_study_task_checkpoints","append_study_task_checkpoint",
+    "list_study_task_checkpoints","append_study_task_checkpoint","inspect_study_task_dependencies",
     "complete","ask_question","phase_report",
 ];
 pub fn is_xml_research_tool(name: &str) -> bool { XML_RESEARCH_TOOLS.contains(&name) }

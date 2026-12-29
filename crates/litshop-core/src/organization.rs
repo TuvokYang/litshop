@@ -7,6 +7,8 @@ const ORGANIZATION_VERSION: u32 = 1;
 const PREFIX: &str = "lit-collection:";
 const PATH_HINT_PREFIX: &str = "lit.collection.path/";
 const MAX_DEFINITIONS: usize = 50_000;
+const MAX_SOURCE_SEARCH_RECEIPTS: usize = 4096;
+const MAX_SOURCE_SEARCH_TOTAL_BYTES: usize = 8 * 1024 * 1024;
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -42,6 +44,75 @@ impl PartialEq for SavedSearchDefinition {
 }
 impl Eq for SavedSearchDefinition {}
 
+/// Archived Zotero query evidence is not a native executable saved search.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
+pub struct SourceSavedSearchReceipt {
+    pub sha256: String,
+    pub source_namespace: String,
+    pub source_library_id: i64,
+    pub source_key: String,
+    pub source_search_id: i64,
+    pub evidence: serde_json::Value,
+}
+impl SourceSavedSearchReceipt {
+    pub fn new(
+        source_namespace: String, source_library_id: i64, source_key: String,
+        source_search_id: i64, evidence: serde_json::Value,
+    ) -> Result<Self> {
+        let mut receipt = Self {
+            sha256: String::new(), source_namespace, source_library_id, source_key,
+            source_search_id, evidence,
+        };
+        receipt.sha256 = receipt.digest()?;
+        Ok(receipt)
+    }
+    fn digest(&self) -> Result<String> {
+        ensure!(self.source_namespace.len() == 64 &&
+            self.source_namespace.bytes().all(|b| b.is_ascii_hexdigit() && !b.is_ascii_uppercase()),
+            "invalid archived search source namespace");
+        ensure!(!self.source_key.is_empty() && self.source_key.len() <= 256 &&
+            !self.source_key.chars().any(char::is_control), "invalid archived search source key");
+        ensure!(self.evidence.is_object(), "invalid archived search evidence");
+        let bytes = serde_json::to_vec(&(
+            "lit-zotero-saved-search-v1", &self.source_namespace, self.source_library_id,
+            &self.source_key, self.source_search_id, &self.evidence,
+        ))?;
+        ensure!(bytes.len() <= 256 * 1024, "archived search receipt too large");
+        Ok(hex::encode(Sha256::digest(bytes)))
+    }
+}
+
+pub(super) fn union_source_search_receipts<'a>(
+    snapshots: impl IntoIterator<Item=&'a OrganizationSnapshot>,
+) -> Result<Vec<SourceSavedSearchReceipt>> {
+    let mut result = BTreeMap::<String, SourceSavedSearchReceipt>::new();
+    let mut total_bytes = 2usize; // JSON array brackets
+    for snapshot in snapshots {
+        for receipt in &snapshot.source_saved_search_receipts {
+            ensure!(receipt.digest()? == receipt.sha256, "archived search receipt digest mismatch");
+            if let Some(old) = result.get(&receipt.sha256) {
+                ensure!(old == receipt, "archived search receipt collision");
+            } else {
+                ensure!(result.len() < MAX_SOURCE_SEARCH_RECEIPTS, "too many archived source searches");
+                total_bytes = total_bytes.checked_add(serde_json::to_vec(receipt)?.len() + 1)
+                    .context("archived source search receipt size overflow")?;
+                ensure!(total_bytes <= MAX_SOURCE_SEARCH_TOTAL_BYTES,
+                    "archived source search receipts exceed organization bound");
+                result.insert(receipt.sha256.clone(), receipt.clone());
+            }
+        }
+    }
+    Ok(result.into_values().collect())
+}
+pub(super) fn ensure_source_search_receipts_retained(
+    previous: &OrganizationSnapshot, next: &OrganizationSnapshot,
+) -> Result<()> {
+    ensure!(union_source_search_receipts([previous,next])? == next.source_saved_search_receipts,
+        "archived source search evidence cannot be removed or rewritten");
+    Ok(())
+}
+
 /// Synchronized content, independent of a device-local monotonic revision.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(deny_unknown_fields)]
@@ -49,6 +120,8 @@ pub struct OrganizationSnapshot {
     pub format_version: u32,
     pub collections: Vec<CollectionDefinition>,
     pub saved_searches: Vec<SavedSearchDefinition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_saved_search_receipts: Vec<SourceSavedSearchReceipt>,
 }
 impl Default for OrganizationSnapshot {
     fn default() -> Self {
@@ -56,6 +129,7 @@ impl Default for OrganizationSnapshot {
             format_version: ORGANIZATION_VERSION,
             collections: vec![],
             saved_searches: vec![],
+            source_saved_search_receipts: vec![],
         }
     }
 }
@@ -65,6 +139,8 @@ pub struct LibraryOrganization {
     pub revision: u64,
     pub collections: Vec<CollectionDefinition>,
     pub saved_searches: Vec<SavedSearchDefinition>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_saved_search_receipts: Vec<SourceSavedSearchReceipt>,
 }
 impl LibraryOrganization {
     pub fn snapshot(&self) -> OrganizationSnapshot {
@@ -72,6 +148,7 @@ impl LibraryOrganization {
             format_version: ORGANIZATION_VERSION,
             collections: self.collections.clone(),
             saved_searches: self.saved_searches.clone(),
+            source_saved_search_receipts: self.source_saved_search_receipts.clone(),
         }
     }
 }
@@ -144,6 +221,7 @@ fn store_state(record: &OrganizationRecord) -> LibraryOrganization {
         revision: record.revision,
         collections: record.snapshot.collections.clone(),
         saved_searches: record.snapshot.saved_searches.clone(),
+        source_saved_search_receipts: record.snapshot.source_saved_search_receipts.clone(),
     }
 }
 
@@ -306,6 +384,10 @@ pub fn canonical_organization_snapshot(
             );
         }
     }
+    ensure!(out.source_saved_search_receipts.len() <= MAX_SOURCE_SEARCH_RECEIPTS, "too many archived source searches");
+    out.source_saved_search_receipts.sort_by(|a,b| a.sha256.cmp(&b.sha256));
+    let receipts = union_source_search_receipts([&out])?;
+    ensure!(receipts == out.source_saved_search_receipts, "duplicate archived source search receipt");
     Ok(out)
 }
 pub fn organization_content_digest(snapshot: &OrganizationSnapshot) -> Result<String> {
@@ -387,6 +469,7 @@ fn visit_records(
                 && organization_content_digest(&record.snapshot)? == record.content_sha256,
             "organization content digest mismatch"
         );
+        ensure_source_search_receipts_retained(&previous_snapshot, &record.snapshot)?;
         if let Some(audit) = &record.merge_audit {
             audit.verify(rev, &previous_snapshot, &record.snapshot)?;
         }
@@ -410,6 +493,7 @@ fn state_from_record(record: Option<&OrganizationRecord>) -> LibraryOrganization
         revision: 0,
         collections: vec![],
         saved_searches: vec![],
+        source_saved_search_receipts: vec![],
     })
 }
 fn publish(root: &Path, record: &OrganizationRecord) -> Result<()> {
@@ -568,6 +652,7 @@ impl Library {
         let current = state_from_record(previous.as_ref());
         ensure!(current.revision == expected, "stale organization revision");
         let next = canonical_organization_snapshot(next)?;
+        ensure_source_search_receipts_retained(&current.snapshot(), &next)?;
         if current.snapshot() == next {
             return Ok(());
         }
@@ -591,7 +676,9 @@ impl Library {
             }
             Ok(())
         })?;
-        let snapshot = snapshot.ok_or_else(|| anyhow!("organization revision unknown"))?;
+        let mut snapshot = snapshot.ok_or_else(|| anyhow!("organization revision unknown"))?;
+        snapshot.source_saved_search_receipts =
+            union_source_search_receipts([&snapshot, &self.organization()?.snapshot()])?;
         self.commit_organization(expected, &snapshot)
     }
     pub fn create_collection(

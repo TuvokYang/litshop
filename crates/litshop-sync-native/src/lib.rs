@@ -1399,6 +1399,14 @@ pub struct IndependentRecoveryReport {
     pub restored: Vec<String>,
     pub unchanged: Vec<String>,
     pub failures: BTreeMap<String, String>,
+    /// An explicit owner stop observed at a safe recovery boundary. Even
+    /// if all units had already finished, this is not a completed review.
+    #[serde(default)]
+    pub cancelled: bool,
+    /// Exact reviewed ordinary units never started in this invocation.
+    /// They are not failures, tombstones or absent remote authority.
+    #[serde(default)]
+    pub unprocessed: Vec<String>,
     pub unpublished: Vec<String>,
     pub discovery_errors: Vec<litshop_sync::RemoteUnitError>,
     pub organization_restored: bool,
@@ -1590,16 +1598,43 @@ fn publish_independent_candidate(staged: &Path, ready: &Path, inbox: &Path,
     Ok(ready.to_owned())
 }
 
+/// Actual owner-facing stages. `completed` counts units processed against
+/// the reviewed discovery, including explicitly reported failures. Each
+/// ordinary unit is atomic: cancellation does not strand a verified current
+/// unit half-published. Index reconciliation remains mandatory after writes.
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub enum IndependentRecoveryProgress {
+    Organization { total: usize },
+    Unit { id: String, completed: usize, total: usize },
+    Reconcile { completed: usize, total: usize },
+    Finished { completed: usize, total: usize },
+}
+
 /// Independent recovery uses the authenticated directory discovery only. It
 /// never reads a catalog or assumes absence is deletion. A full complete V2
 /// unit and organization control pack reconstruct native logical metadata.
 /// Derived PDF/OCR extraction belongs to the caller's native reader engine.
+/// Existing CLI callers retain the uncancelled compatibility wrapper.
 pub fn recover_independent_units(
     client: &litshop_sync::DavClient,
     library: &mut Library,
     key: &dyn litshop_sync::WireKey,
     discovery: &litshop_sync::RemoteUnitDiscovery,
     allow_partial: bool,
+) -> Result<IndependentRecoveryReport> {
+    recover_independent_units_with_progress(client,library,key,discovery,allow_partial,|_|true)
+}
+
+/// Return false to stop before the next authenticated unit, never during
+/// an indivisible unit's staging/publication. Reconcile the actual local
+/// authority even after cancellation; unresolved units remain untouched.
+pub fn recover_independent_units_with_progress(
+    client: &litshop_sync::DavClient,
+    library: &mut Library,
+    key: &dyn litshop_sync::WireKey,
+    discovery: &litshop_sync::RemoteUnitDiscovery,
+    allow_partial: bool,
+    mut progress: impl FnMut(IndependentRecoveryProgress)->bool,
 ) -> Result<IndependentRecoveryReport> {
     ensure!(
         allow_partial || (discovery.errors.is_empty() && discovery.unpublished.is_empty()),
@@ -1631,6 +1666,8 @@ pub fn recover_independent_units(
         restored: vec![],
         unchanged: vec![],
         failures: BTreeMap::new(),
+        cancelled: false,
+        unprocessed: vec![],
         unpublished: discovery.unpublished.clone(),
         discovery_errors: discovery.errors.clone(),
         organization_restored: false,
@@ -1641,7 +1678,13 @@ pub fn recover_independent_units(
         atomic_library_snapshot: false,
         recovery_directory: run.clone(),
     };
-    if let Some(control) = discovery.organization_control.as_ref() {
+    let total=discovery.units.len();
+    let mut organization_attempted=false;
+    if discovery.organization_control.is_some() && !progress(IndependentRecoveryProgress::Organization{total}) {
+        report.cancelled=true;
+        report.organization_issue=Some("Owner paused before organization control recovery; original remote control was not modified.".into());
+    } else if let Some(control) = discovery.organization_control.as_ref() {
+        organization_attempted=true;
         let result = (|| -> Result<()> {
             ensure!(
                 control.unit_id == litshop_sync::ORGANIZATION_CONTROL_UNIT_ID
@@ -1711,7 +1754,12 @@ pub fn recover_independent_units(
     } else {
         report.organization_issue=Some("No authenticated organization control unit. Ordinary items and membership hints remain recoverable; empty folders, current renamed definitions and saved searches cannot be inferred.".into());
     }
-    for manifest in &discovery.units {
+    for (completed,manifest) in discovery.units.iter().enumerate() {
+        if report.cancelled || !progress(IndependentRecoveryProgress::Unit{id:manifest.unit_id.clone(),completed,total}) {
+            report.cancelled=true;
+            report.unprocessed.extend(discovery.units[completed..].iter().map(|m|m.unit_id.clone()));
+            break;
+        }
         let id = &manifest.unit_id;
         let result = (|| -> Result<bool> {
             ordinary_id(id)?;
@@ -1786,6 +1834,16 @@ pub fn recover_independent_units(
             }
         }
     }
+    let completed=total-report.unprocessed.len();
+    // A stop observed even after the final unit is reflected in the report,
+    // but necessary consistency work cannot be interrupted. If the owner
+    // stopped before any organization/unit processing, there is nothing to
+    // reconcile: return promptly without claiming verified index coverage.
+    if !progress(IndependentRecoveryProgress::Reconcile{completed,total}){report.cancelled=true;}
+    if report.cancelled && completed==0 && !organization_attempted {
+        let _=progress(IndependentRecoveryProgress::Finished{completed,total});
+        return Ok(report);
+    }
     // Preserve the authenticated restored unit inventory and exact errors even
     // if some derived source extraction is unavailable or structurally damaged.
     // A report is not a claim that an unreadable source was ever indexed.
@@ -1828,6 +1886,7 @@ pub fn recover_independent_units(
             library, report.restored.iter().chain(&report.unchanged),
         ));
     }
+    if !progress(IndependentRecoveryProgress::Finished{completed,total}){report.cancelled=true;}
     Ok(report)
 }
 

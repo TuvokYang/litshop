@@ -107,6 +107,7 @@ fn verify_chain(
                 && organization_content_digest(&record.snapshot)? == record.content_sha256,
             "organization control snapshot invalid"
         );
+        ensure_source_search_receipts_retained(&snapshot, &record.snapshot)?;
         if let Some(audit) = &record.merge_audit {
             audit.verify(rev, &snapshot, &record.snapshot)?;
         }

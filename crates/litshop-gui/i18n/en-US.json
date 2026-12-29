@@ -7971,6 +7971,10 @@
     "compact": "Committed",
     "full": "Reference committed; fresh project authorization required"
   },
+  "agent.tool.dependencies": {
+    "compact": "Dependencies",
+    "full": "Inspect task dependency graph and blocked predecessors"
+  },
   "agent.tool.checkpoints": {
     "compact": "Progress",
     "full": "Read task research checkpoints"
@@ -9902,6 +9906,12 @@
   "lifecycle.outcome.completed": {"compact": "Reported", "full": "Agent reported completion, not verified"},
   "lifecycle.outcome.failed": {"compact": "Failed", "full": "Agent reported failure"},
   "lifecycle.outcome.blocked": {"compact": "Blocked", "full": "Agent reported a blocker"},
+  "agent.archive.tool-count-order": {"compact":"Tools","full":"Started / Completed / Failed / Denied / Unresolved"},
+  "agent.archive.attempt": {"compact": "Attempt", "full": "Attempt"},
+  "agent.archive.turn-details": {"compact": "Details", "full": "Turn receipt and statistics"},
+  "agent.archive.token-basis": {"compact": "Basis", "full": "Token accounting"},
+  "agent.archive.basis.provider": {"compact": "Total", "full": "Provider-reported turn total"},
+  "agent.archive.basis.observed": {"compact": "Observed", "full": "Observed model calls only"},
   "agent.archive.title": {
     "compact": "History",
     "full": "Conversation archive"
@@ -10150,5 +10160,17 @@
   "duplicate.finished": {"compact": "Done", "full": "Merge operation finished"},
   "duplicate.inspect": {"compact": "Inspect", "full": "Merge may be partial; refresh and inspect"},
   "duplicate.result": {"compact": "Result", "full": "Copied {copied} · Trash {trashed} · Errors {errors}"},
-  "duplicate.conflicts": {"compact": "Conflicts", "full": "Conflicting fields"}
+  "duplicate.conflicts": {"compact": "Conflicts", "full": "Conflicting fields"},
+  "recovery.receive-job": {"compact": "Recover", "full": "Recover independently authenticated units"},
+  "recovery.receive-boundary": {"compact": "Recover", "full": "Cancel stops after the current verified unit"},
+  "recovery.receive-organization": {"compact": "Library", "full": "Recover authenticated organization"},
+  "dynamic.recovery.receive-unit": {"compact": "Progress", "full": "Processed {completed}/{total} · Current {id} (cancel at unit boundary)"},
+  "dynamic.recovery.reconcile-units": {"compact": "Verify", "full": "Processed {completed}/{total} · Finishing required index verification"},
+  "dynamic.recovery.finished-units": {"compact": "Result", "full": "Processed {completed}/{total}"},
+  "dynamic.recovery.receive-paused": {"compact": "Paused", "full": "Paused · {remaining} units not started"},
+  "recovery.not-started": {"compact": "Pending", "full": "Recovery not started"},
+  "recovery.unprocessed-report": {"compact": "Report", "full": "\nRemaining unstarted items are in the complete local report."},
+  "recovery.receive-text-paused": {"compact": "Paused", "full": "Text recovery paused; committed units retained, may continue."},
+  "recovery.receive-resume": {"compact": "Resume", "full": "Resume reviewed authenticated recovery"},
+  "dynamic.recovery.pdf-queue-unavailable": {"compact": "Queue", "full": "Cannot read PDF recovery queue: {error}"}
 }
