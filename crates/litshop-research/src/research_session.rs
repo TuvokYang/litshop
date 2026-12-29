@@ -158,6 +158,11 @@ impl ResearchSessionLease {
         Ok(result)
     }
 
+    /// Local owner-only scope used to bind an approved scheduled TODO
+    /// grant to the exact reviewed scope and starting journal revision.
+    pub fn todo_scope_details(&self)->Option<Value>{
+        self.todo.as_ref().map(|todo|todo.scope_details().clone())
+    }
     pub fn tool_definitions(&self) -> &[Value] {
         &self.definitions
     }

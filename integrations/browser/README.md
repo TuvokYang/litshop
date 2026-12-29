@@ -422,3 +422,46 @@ actual installed action remains **unverified** in this environment; no
 sandbox bypass was attempted. Production popup host-double tests against
 the exact optimized v88 native CLI passed selected PDF, no-eligible-PDF control,
 metadata-only result, changed-selection and replay/restore cases.
+
+## 0.6 publisher article review (IEEE / CNKI)
+
+On ordinary HTTPS pages on the official IEEE/CNKI domains, the toolbar action
+now opens a bibliographic review before publication. It extracts only bounded
+citation/Dublin Core/structured JSON-LD bibliographic fields; conflicting
+identifiers are rejected, and ambiguous structured records require selection.
+The owner sees the exact fields, sanitized source URL, identifier strength,
+and the exact native-reviewed collection (or Library). The active tab,
+document epoch, extracted record and collection scope are checked again
+before saving.
+
+There is **no hidden PDF fetch for either provider**, including a direct PDF
+viewer tab. Complete any publisher sign-in or verification manually in the
+ordinary browser, download an authorized PDF using the publisher's normal UI,
+return to the article page, and explicitly select that local file in the
+review. A uniquely declared same-origin HTTPS PDF link with no query,
+fragment or access-like path may be displayed; **Open** only opens that exact
+reviewed link in a normal browser tab at the owner's click. The link is never
+submitted to the connector; the file bytes and SHA-256 are checked and stored
+as a native attachment. PDF file association is the owner's selection, not
+a verified claim of publisher ownership or rights. There are no additional
+host permissions, cookie or credential APIs, page downloads or CAPTCHA
+automation. Authenticated page shells and selected text are not captured.
+
+The compatible native connector advertises `provider_capture_review` and
+only the already-reviewed logical collection label, never a library path or
+collection enumeration. The sole writer rejects a duplicate normalized DOI
+or exact typed publisher coordinate (including a tombstone), without merging
+or revealing existing item details. Exact operation retries retain their old
+idempotent recovery behavior. Missing identifiers are visibly marked unknown;
+similar titles are not automatically merged. A repeated or malformed CNKI coordinate (including mixed-case duplicates) removes all publisher coordinates, so a third value or fallback database name cannot be promoted to an exact identity. Previously authorized provider
+metadata-only clients remain supported; provider PDF requests must now carry
+the explicit owner-selected-file indication. The native connector independently
+checks the file bytes, not the publisher's source or download process.
+
+Reproduce the synthetic production parser/popup-flow validation with
+`node integrations/browser/test_provider_owner_review.js`. It controls all
+provider-shaped metadata fixtures and local connector responses, verifies no
+hidden provider request, exact selected PDF hash, stale page/scope rejection,
+duplicate rejection and owner-triggered normal tab navigation. It does not
+claim live provider HTML or installed extension validation. Actual native
+bridge and duplicate/attachment tests are separate Rust tests.

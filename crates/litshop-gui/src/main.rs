@@ -44,6 +44,7 @@ mod maintenance_ui;
 mod trash_ui;
 mod workbench_ui;
 mod desktop_ui;
+mod tag_facets_ui;
 mod operation_dialog;
 mod design_system;
 mod window_chrome;
@@ -367,7 +368,8 @@ struct Workbench {
     typed_query_baseline: Option<litshop_core::SearchQuery>,
     batch_panel_open: bool,
     search_kinds: Vec<litshop_core::SearchKind>,
-    facets_tags: Vec<litshop_core::FacetValue>,
+    tag_facets: tag_facets_ui::TagFacets,
+    _tag_lookup_subscription: gpui::Subscription,
     facets_collections: Vec<litshop_core::FacetValue>,
     batch_preview: Option<Vec<litshop_core::MetadataChange>>,
     batch_detail: Option<usize>,
@@ -469,6 +471,11 @@ impl Workbench {
             });
         let query_limit = cx.new(|cx| InputState::new(window, cx).default_value("500"));
         let query_tags = cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::text("ui.main.tags-semicolon-separated")));
+        let tag_lookup=cx.new(|cx|InputState::new(window,cx).placeholder(crate::i18n::text("tag.filter.lookup")));
+        let tag_lookup_subscription=cx.subscribe(&tag_lookup,|_this,_entity,event,cx|{
+            if matches!(event,gpui_component::input::InputEvent::Change){cx.notify();}
+        });
+        let tag_facets=tag_facets_ui::TagFacets::new(root.clone(),tag_lookup);
         let query_collections =
             cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::text("ui.main.collections-semicolon-separated")));
         let query_creators =
@@ -572,7 +579,8 @@ impl Workbench {
             typed_query_baseline: None,
             batch_panel_open: false,
             search_kinds: vec![],
-            facets_tags: vec![],
+            tag_facets,
+            _tag_lookup_subscription:tag_lookup_subscription,
             facets_collections: vec![],
             batch_preview: None,
             batch_detail: None,
@@ -1014,6 +1022,12 @@ impl Workbench {
                         }
                         if outcome.index_changed {
                             // Ignore any in-flight query against an older projection.
+                            // A sidebar filter must not silently broaden a retired
+                            // ordinary query into a whole-library tag scope.
+                            if self.stable_org.active_saved.is_none()&&(self.search_hits.is_some()||self.search_pending){
+                                self.tag_facets.clear();
+                                self.typed_query_baseline=None;
+                            }
                             self.search_generation = self.search_generation.wrapping_add(1);
                             self.search_pending = false;
                             self.search_hits = None;
@@ -1901,16 +1915,19 @@ impl Workbench {
     }
     const INITIAL_PAGE: usize = 200;
     pub fn refresh_rows(&mut self) -> Result<()> {
+        self.tag_facets.bind_root(&self.root);
         let collection = self.stable_org.active_collection.clone();
+        let tags=if self.search_hits.is_none()&&!self.search_pending{self.tag_facets.tags()}else{vec![]};
         self.desktop.normalize_native_sort();
         let sort = self.desktop.native_sort();
-        let first = self.lib()?.desktop_page(
+        let first = self.lib()?.desktop_page_tagged(
             sort,
             collection.as_deref(),
+            &tags,
             None,
             Self::INITIAL_PAGE,
         )?;
-        self.rows_total = if let Some(id) = collection.as_ref() {
+        self.rows_total = if !tags.is_empty(){self.lib()?.desktop_tagged_count(collection.as_deref(),&tags)?}else if let Some(id) = collection.as_ref() {
             let key = litshop_core::collection_membership_key(id)?;
             self.facets_collections
                 .iter()
@@ -1939,6 +1956,7 @@ impl Workbench {
             })
         {
             self.stable_org.active_collection = None;
+            self.tag_facets.clear();
         }
         self.refresh_rows()?;
         // Selected/batch IDs may exist beyond the materialized first page. Do not
@@ -1970,9 +1988,11 @@ impl Workbench {
         let Some(cursor) = self.rows_next.clone() else {
             return Ok(());
         };
-        let page = self.lib()?.desktop_page(
+        let tags=self.tag_facets.tags();
+        let page = self.lib()?.desktop_page_tagged(
             self.desktop.native_sort(),
             self.stable_org.active_collection.as_deref(),
+            &tags,
             Some(&cursor),
             Self::INITIAL_PAGE,
         )?;
@@ -2478,6 +2498,7 @@ impl Render for Workbench {
         }
         if !self.rich_visible && !self.records.active() && !self.note_citation_picker && !self.trash.open { self.reader_fit_initial(window,cx); }
         self.schedule_desktop_cells(cx);
+        self.schedule_tag_facets(cx);
         let busy = self.job.is_some();
         let left = self.render_desktop_navigation(cx);
         let reading = self.reader.is_some() || self.publication.is_some() || self.media.is_some();
@@ -3053,7 +3074,7 @@ impl Render for Workbench {
                     .gap_3()
                     .child(div().flex().items_center().gap_1().text_color(rgb(MUTED))
                         .child(design_system::icon("library",ACCENT,13.))
-                        .child(format!("{} · {} {}",self.root.file_name().and_then(|n|n.to_str()).unwrap_or(crate::i18n::text("footer.library")),self.rows_total,crate::i18n::text(if self.rows_total==1{"footer.item"}else{"footer.items"}))))
+                        .child(format!("{} · {}",self.root.file_name().and_then(|n|n.to_str()).unwrap_or(crate::i18n::text("footer.library")),self.visible_unit_count_label())))
                     .child(div().flex_1().min_w_0())
                     .children(self.operation_review_button(cx))
                     .children(self.index_status.as_ref().map(|s|div().text_color(rgb(if s.complete&&s.source_coverage_complete{ACCENT}else{design_system::WARN})).child(if s.complete&&s.source_coverage_complete{crate::i18n::text("footer.index-ready")}else if s.pending>0{crate::i18n::text("footer.indexing")}else{crate::i18n::text("footer.coverage-incomplete")}))),

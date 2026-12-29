@@ -548,6 +548,66 @@ fn manual_provider_host(url: &Url)->bool {
     let host=url.host_str().unwrap_or("").trim_end_matches('.');
     host=="cnki.net"||host.ends_with(".cnki.net")||host=="ieee.org"||host.ends_with(".ieee.org")
 }
+/// Only stable, typed publisher coordinates count as an exact identity.
+fn provider_identity(raw: &str) -> Option<String> {
+    let url = Url::parse(raw).ok()?;
+    if url.scheme() != "https" || !url.username().is_empty() || url.password().is_some()
+        || url.port().is_some() || !manual_provider_host(&url) { return None; }
+    let host = url.host_str()?.trim_end_matches('.');
+    let path = url.path().trim_end_matches('/');
+    if host == "ieeexplore.ieee.org" {
+        let id = path.strip_prefix("/document/")?;
+        if id.len() <= 20 && !id.is_empty() && id.bytes().all(|b| b.is_ascii_digit()) {
+            return Some(format!("ieee:{id}"));
+        }
+        return None;
+    }
+    if !(host == "cnki.net" || host.ends_with(".cnki.net")) { return None; }
+    let lower = path.to_ascii_lowercase();
+    if !matches!(lower.as_str(), "/detail/detail.aspx"|"/kcms/detail/detail.aspx"|"/article/abstract"|"/kcms2/article/abstract") { return None; }
+    let sanitized = Url::parse(&public_capture_url(raw)?).ok()?;
+    let fields = sanitized.query_pairs().collect::<BTreeMap<_,_>>();
+    let file = fields.get("filename")?;
+    let db = fields.get("dbcode").or_else(||fields.get("dbname"))?;
+    Some(format!("cnki:{}:{}", db.to_ascii_uppercase(), file.to_ascii_uppercase()))
+}
+fn reviewed_provider_url(raw: &str) -> Option<String> {
+    let mut url = Url::parse(&public_capture_url(raw)?).ok()?;
+    if url.scheme() != "https" || !manual_provider_host(&url) || url.port().is_some() { return None; }
+    let host = url.host_str()?.trim_end_matches('.');
+    let path = url.path().trim_end_matches('/');
+    let stable_ieee = host == "ieeexplore.ieee.org" && path.strip_prefix("/document/")
+        .is_some_and(|id| !id.is_empty() && id.len() <= 20 && id.bytes().all(|b|b.is_ascii_digit()));
+    let stable_cnki = (host=="cnki.net" || host.ends_with(".cnki.net")) && {
+        let lower=path.to_ascii_lowercase();
+        matches!(lower.as_str(), "/detail/detail.aspx"|"/kcms/detail/detail.aspx"|"/article/abstract"|"/kcms2/article/abstract")
+    };
+    if stable_ieee {
+        let path=path.to_owned();
+        url.set_path(&path);url.set_query(None);
+    } else if !stable_cnki || provider_identity(raw).is_none() {
+        url.set_path("/");url.set_query(None);
+    }
+    Some(url.into())
+}
+fn provider_capture_duplicate_check(library: &Library, record: &Metadata) -> Result<()> {
+    let doi = record.doi.as_deref().and_then(normalize_doi);
+    let publisher = record.url.as_deref().and_then(provider_identity);
+    if doi.is_none() && publisher.is_none() { return Ok(()); }
+    // Authority, not a derived SQLite lookup. No metadata about the existing
+    // item is disclosed. Exact operation replay returns earlier, idempotently.
+    let ids = library.list_authoritative_unit_ids_for_recovery().map_err(|_|anyhow!("provider duplicate verification unavailable; no new unit created"))?;
+    ensure!(ids.len() <= 200_000, "provider duplicate check exceeds library scan limit");
+    for id in ids {
+        let current = library.load(&id).map_err(|_|anyhow!("provider duplicate verification unavailable; no new unit created"))?;
+        let same_doi = doi.as_ref().is_some_and(|value|
+            current.metadata.doi.as_deref().and_then(normalize_doi).as_ref() == Some(value));
+        let same_provider = publisher.as_ref().is_some_and(|value|
+            current.metadata.url.as_deref().and_then(provider_identity).as_ref() == Some(value));
+        ensure!(!same_doi && !same_provider, "matching literature identity already exists; no new unit created");
+    }
+    Ok(())
+}
 fn public_capture_url(raw: &str) -> Option<String> {
     let mut url = Url::parse(raw).ok()?;
     if !matches!(url.scheme(), "http" | "https")
@@ -565,20 +625,22 @@ fn public_capture_url(raw: &str) -> Option<String> {
         let host=url.host_str().unwrap_or("").trim_end_matches('.');
         let cnki=host=="cnki.net"||host.ends_with(".cnki.net");
         let direct_pdf=url.path().to_ascii_lowercase().ends_with(".pdf");
-        let mut kept=BTreeMap::<String, Option<String>>::new();
+        let mut kept=BTreeMap::<String,String>::new();
+        let mut ambiguous=false;
         if cnki&&!direct_pdf {
             for (key,value) in url.query_pairs(){
                 let key=key.to_ascii_lowercase();
                 if matches!(key.as_str(),"dbcode"|"dbname"|"filename"){
                     let valid=!value.is_empty()&&value.len()<=128&&value.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'||b==b'-');
-                    kept.entry(key).and_modify(|v|*v=None).or_insert_with(||valid.then(||value.into_owned()));
+                    if !valid || kept.insert(key,value.into_owned()).is_some(){ambiguous=true;}
                 }
             }
         }
         url.set_query(None);url.set_fragment(None);
         if direct_pdf {url.set_path("/");}
-        let entries=kept.into_iter().filter_map(|(k,v)|v.map(|v|(k,v))).collect::<Vec<_>>();
-        if !entries.is_empty(){url.query_pairs_mut().extend_pairs(entries);}
+        if !ambiguous&&kept.contains_key("filename")&&(kept.contains_key("dbcode")||kept.contains_key("dbname")){
+            url.query_pairs_mut().extend_pairs(kept);
+        }
         return Some(url.into());
     }
     let pairs = url
@@ -865,6 +927,8 @@ fn capture_with_collection(library: &mut Library, request: CaptureRequest, colle
     if let Some(url) = &request.url {
         let u = Url::parse(url)?;
         manual_provider=manual_provider_host(&u);
+        ensure!(!manual_provider || (u.scheme()=="https" && u.port().is_none()),
+            "provider capture requires ordinary HTTPS article URL");
         ensure!(
             matches!(u.scheme(), "http" | "https")
                 && u.username().is_empty()
@@ -922,7 +986,9 @@ fn capture_with_collection(library: &mut Library, request: CaptureRequest, colle
     // request with account/challenge UI or private form state.
     if manual_provider{
         ensure!(request.html.is_none()&&request.selection.is_none()&&request.resources.is_empty(),
-            "update the browser connector; provider capture accepts bibliographic metadata and accessible PDF only");
+            "update the browser connector; provider capture accepts bibliographic metadata and owner-selected PDF only");
+        ensure!(request.pdf.is_none() || request.metadata.get("provider_pdf_source").and_then(Value::as_str)==Some("owner_selected_file"),
+            "provider PDF must be explicitly selected from an ordinary downloaded file; update connector");
     }
     let pdf_bytes=request.pdf.as_ref().map(decode_captured_pdf).transpose()?;
     let pdf_size=pdf_bytes.as_ref().map_or(0,Vec::len);
@@ -971,9 +1037,11 @@ fn capture_with_collection(library: &mut Library, request: CaptureRequest, colle
     let raw_url = if manual_provider{request.url.as_deref()}else{
         metadata.get("URL").and_then(Value::as_str).or(request.url.as_deref())
     };
-    let public = raw_url
-        .and_then(public_capture_url)
-        .or_else(|| request.url.as_deref().and_then(public_capture_url));
+    let public = if manual_provider {
+        raw_url.and_then(reviewed_provider_url)
+    } else {
+        raw_url.and_then(public_capture_url).or_else(|| request.url.as_deref().and_then(public_capture_url))
+    };
     if let Some(obj) = metadata.as_object_mut() {
         if let Some(raw)=obj.get_mut("source-bibliographic-meta").and_then(Value::as_object_mut) {
             raw.retain(|k,_| !matches!(k.to_ascii_lowercase().as_str(), "citation_pdf_url" | "citation_fulltext_pdf_url"));
@@ -985,6 +1053,27 @@ fn capture_with_collection(library: &mut Library, request: CaptureRequest, colle
         }
     }
     let mut record = csl_record(&metadata)?;
+    if manual_provider {
+        // Provider name and source identity derive from the sanitized URL,
+        // not arbitrary metadata supplied by the requesting page.
+        let source = Url::parse(request.url.as_deref().context("provider source required")?)?;
+        let host = source.host_str().unwrap_or("").trim_end_matches('.');
+        let provider = if host == "cnki.net" || host.ends_with(".cnki.net") { "CNKI" } else { "IEEE" };
+        record.metadata.extra.insert("lit_provider_source".into(), provider.into());
+        if let Some(identity) = record.metadata.url.as_deref().and_then(provider_identity) {
+            record.metadata.extra.insert("lit_provider_identity".into(), identity);
+        }
+        if let Some(evidence) = request.metadata.get("provider_evidence").and_then(Value::as_str)
+            .filter(|v| matches!(*v, "citation"|"dublin-core"|"json-ld"|"citation+json-ld"|"dublin-core+json-ld")) {
+            record.metadata.extra.insert("lit_provider_metadata_evidence".into(), evidence.into());
+        }
+        if pdf_bytes.is_some() && request.metadata.get("provider_pdf_source").and_then(Value::as_str)==Some("owner_selected_file") {
+            // User assertion: no claim that native code verified the original
+            // publisher download; exact PDF bytes/hash are verified above.
+            record.metadata.extra.insert("lit_provider_pdf_source".into(), "owner_selected_file".into());
+        }
+        provider_capture_duplicate_check(library, &record.metadata)?;
+    }
     if let Some(collection)=collection {
         collection.assign_initial_metadata(library,&mut record.metadata)?;
     }
@@ -1970,7 +2059,8 @@ fn serve_request(
         req.respond(response(
             200,
             json!({"api_version":API_VERSION,"ready":true,
-                "idempotent_capture":scope.is_some(),"capture_scope":scope,"pdf_capture":true,"max_pdf_bytes":MAX_PDF}),
+                "idempotent_capture":scope.is_some(),"capture_scope":scope,"pdf_capture":true,"max_pdf_bytes":MAX_PDF,
+                "provider_capture_review":true,"capture_collection":null}),
             cors,
         ))?;
         return Ok(());
@@ -2349,6 +2439,65 @@ mod tests {
         req.resources[0].path = "resources/../../bad".into();
         assert!(capture(&mut l, req).is_err());
         assert_eq!(l.list()?.len(), 1);
+        Ok(())
+    }
+    #[test]
+    fn provider_capture_review_exact_duplicates_and_provenance() -> Result<()> {
+        let temp=tempfile::tempdir()?;
+        let mut library=Library::open(temp.path())?;
+        let id="12345678-1234-4234-8234-123456789abc";
+        let pdf=b"%PDF-1.4\n%%EOF";
+        let request=CaptureRequest{api_version:1,operation_id:Some(id.into()),
+            title:"Synthetic IEEE paper".into(),
+            url:Some("https://ieeexplore.ieee.org/document/1234?opaque=DO_NOT_PERSIST".into()),
+            metadata:json!({"DOI":"10.1234/PAPER","provider_evidence":"citation","provider_pdf_source":"owner_selected_file"}),
+            pdf:Some(CapturedPdf{mime:"application/pdf".into(),sha256:hex::encode(Sha256::digest(pdf)),data_base64:base64::engine::general_purpose::STANDARD.encode(pdf)}),
+            ..Default::default()};
+        assert_eq!(capture(&mut library,request.clone())?,id);
+        let verified=library.load(id)?;
+        assert_eq!(verified.metadata.extra["lit_provider_source"],"IEEE");
+        assert_eq!(verified.metadata.extra["lit_provider_identity"],"ieee:1234");
+        assert_eq!(verified.metadata.extra["lit_provider_metadata_evidence"],"citation");
+        assert_eq!(verified.metadata.extra["lit_provider_pdf_source"],"owner_selected_file");
+        assert_eq!(verified.metadata.url.as_deref(),Some("https://ieeexplore.ieee.org/document/1234"));
+        assert_eq!(verified.attachments.len(),1);
+        assert!(!serde_json::to_string(&verified)?.contains("DO_NOT_PERSIST"));
+        assert_eq!(capture(&mut library,request.clone())?,id);
+        let mut duplicate=request.clone();duplicate.operation_id=None;duplicate.pdf=None;
+        duplicate.url=Some("https://kns.cnki.net/detail/detail.aspx?dbcode=CJFQ&filename=OTHER".into());
+        assert!(capture(&mut library,duplicate).unwrap_err().to_string().contains("matching literature identity"));
+        let mut provider_copy=request.clone();provider_copy.operation_id=None;provider_copy.metadata=json!({});
+        provider_copy.pdf=None;
+        assert!(capture(&mut library,provider_copy.clone()).is_err());
+        assert_eq!(library.load(id)?,verified);
+        library.delete(id)?;
+        assert!(capture(&mut library,provider_copy).is_err()); // tombstone retained
+        assert!(library.load(id)?.deleted);
+        let mut cnki=CaptureRequest{api_version:1,title:"CNKI no DOI".into(),
+            url:Some("https://kns.cnki.net/kcms/detail/detail.aspx?filename=Demo&dbcode=CJFQ&opaque=SECRET".into()),
+            metadata:json!({"provider_evidence":"dublin-core"}),..Default::default()};
+        let cnki_id=capture(&mut library,cnki.clone())?;
+        assert_eq!(library.load(&cnki_id)?.metadata.extra["lit_provider_identity"],"cnki:CJFQ:DEMO");
+        cnki.url=Some("https://www.cnki.net/detail/detail.aspx?dbcode=cjfq&filename=demo".into());
+        assert!(capture(&mut library,cnki.clone()).is_err());
+        cnki.url=Some("https://kns.cnki.net/token/DO_NOT_PERSIST/detail/detail.aspx?dbcode=CJFQ&filename=demo".into());
+        let unknown=capture(&mut library,cnki)?;
+        assert_eq!(library.load(&unknown)?.metadata.url.as_deref(),Some("https://kns.cnki.net/"));
+        assert!(!library.load(&unknown)?.metadata.extra.contains_key("lit_provider_identity"));
+        for query in [
+            "dbcode=CJFQ&filename=DEMO&filename=OTHER&Filename=THIRD",
+            "dbcode=CJFQ&dbcode=OTHER&dbname=SAFE&filename=DEMO",
+            "DBCODE=CJFQ&dbcode=OTHER&filename=DEMO",
+            "dbcode=invalid%20id&dbname=SAFE&filename=DEMO",
+            "dbcode=CJFQ&filename=invalid%20id",
+        ] {
+            let raw=format!("https://kns.cnki.net/detail/detail.aspx?{query}");
+            assert!(provider_identity(&raw).is_none());
+            assert_eq!(reviewed_provider_url(&raw).as_deref(),Some("https://kns.cnki.net/"));
+        }
+        assert_eq!(provider_identity("https://kns.cnki.net/detail/detail.aspx?DBCODE=CJFQ&filename=DEMO").as_deref(),Some("cnki:CJFQ:DEMO"));
+        let mut unreviewed=request;unreviewed.operation_id=None;unreviewed.url=Some("https://ieeexplore.ieee.org/document/5678".into());unreviewed.metadata=json!({"DOI":"10.1234/other"});
+        assert!(capture(&mut library,unreviewed).unwrap_err().to_string().contains("explicitly selected"));
         Ok(())
     }
     #[test]

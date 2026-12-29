@@ -192,7 +192,7 @@
     "message": "Open the article after manual sign-in/verification, then Save."
   },
   "providerMetadataOnly": {
-    "message": "Provider capture saved bibliographic metadata and any accessible PDF, without authenticated page markup."
+    "message": "Provider metadata and any owner-selected PDF saved without authenticated page markup."
   },
   "browserPreviewButton": {
     "message": "Preview"
@@ -226,5 +226,64 @@
   },
   "browserUpdate": {
     "message": "Start the desktop browser connector with page sharing support."
+  },
+  "providerFields": {
+    "message": "Fields"
+  },
+  "providerFileLabel": {
+    "message": "Downloaded PDF"
+  },
+  "providerOpenButton": {
+    "message": "Open"
+  },
+  "providerOpenArticle": {
+    "message": "Open the article page after manual sign-in/verification; choose a normally downloaded PDF if needed."
+  },
+  "providerChanged": {
+    "message": "Article or destination changed. Preview it again."
+  },
+  "providerUpdate": {
+    "message": "Update the desktop connector before reviewing provider captures."
+  },
+  "providerUnknown": {
+    "message": "Unknown"
+  },
+  "providerStrong": {
+    "message": "Strong identifiers"
+  },
+  "providerPartial": {
+    "message": "Partial metadata"
+  },
+  "providerDestination": {
+    "message": "Collection: $DESTINATION$",
+    "placeholders": {
+      "destination": {
+        "content": "$1"
+      }
+    }
+  },
+  "providerLibrary": {
+    "message": "Library"
+  },
+  "providerExactDuplicate": {
+    "message": "Exact identifiers checked on save; existing literature is never overwritten."
+  },
+  "providerUnknownDuplicate": {
+    "message": "No exact identifier; duplicate status unknown. Check the title before saving."
+  },
+  "providerReview": {
+    "message": "Review the fields, optionally choose a downloaded PDF, then save."
+  },
+  "providerBadPdf": {
+    "message": "Choose a valid PDF up to 48 MiB."
+  },
+  "providerIdentityConflict": {
+    "message": "Conflicting article identifiers. Open the intended article page."
+  },
+  "providerHint": {
+    "message": "Review first. Select only a normally downloaded PDF."
+  },
+  "providerPreviewButton": {
+    "message": "Review"
   }
 }

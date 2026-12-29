@@ -294,6 +294,8 @@ impl Workbench {
             self.search_generation = self.search_generation.wrapping_add(1);
             self.search_pending = false;
             self.search_hits = None;
+            self.typed_query_baseline=None;
+            self.tag_facets.clear();
         }
         if self.stable_org.selected_saved.as_ref().is_some_and(|id| {
             !data
@@ -335,6 +337,7 @@ impl Workbench {
         self.select_managed_collection(id.clone(), window, cx);
         self.stable_org.active_collection = Some(id);
         self.stable_org.active_saved = None;
+        self.tag_facets.clear();
         self.typed_query_baseline = Some(SearchQuery {
             collections: vec![key.clone()],
             limit: 500,
@@ -356,6 +359,8 @@ impl Workbench {
         self.search_kinds.clear();
         self.search_literal_phrase = false;
         self.refresh_rows()?;
+        let scope=self.typed_query_baseline.clone().unwrap_or_default();
+        self.prune_inspector_by_facets(&scope,cx);
         Ok(())
     }
     fn edit_stable_collection(&mut self, op: u8, cx: &mut Context<Self>) -> Result<()> {
@@ -731,13 +736,11 @@ impl Workbench {
             )
             .children(self.stable_org.active_saved.as_ref().map(|saved| {
                 div()
+                    .w_full()
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .child(muted(format!(
-                        "当前保存搜索：{} · 上限 {}",
-                        saved.name, saved.query.limit
-                    )))
+                    .child(muted(display_untrusted(&saved.name,120)).w_full().max_h(px(36.)).overflow_hidden().text_color(rgb(crate::design_system::ACCENT)))
                     .child(
                         button("rerun-active-saved", crate::i18n::action("rerun-active-saved")).on_click(cx.listener(
                             |this, _, _, cx| {

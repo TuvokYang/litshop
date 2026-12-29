@@ -1042,6 +1042,22 @@ impl StudyProject {
         Ok(result)
     }
 
+    /// A live board must not block its event loop waiting for an unrelated
+    /// project writer. Acquire the reviewed project lock only for the commit.
+    pub(crate) fn try_with_reviewed_snapshot<T>(
+        &self, expected: &StudySnapshot, f: impl FnOnce() -> Result<T>,
+    ) -> Result<T> {
+        self.revalidate()?;
+        let (file,id)=open_checked_file(&self.root.join(LOCK_FILE),true)?;
+        ensure!(id==self.lock_id,"study lock changed");
+        file.try_lock_shared().map_err(|_|anyhow::anyhow!("study project is busy or unavailable"))?;
+        self.revalidate()?;
+        ensure!(self.load_locked()?.0==*expected,"reviewed checkpoint project changed; review again");
+        let result=f()?;
+        ensure!(self.load_locked()?.0==*expected,"checkpoint may have committed; inspect journal");
+        Ok(result)
+    }
+
     fn mutate(
         &self,
         expected_generation: u64,

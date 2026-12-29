@@ -691,6 +691,50 @@ async function notify(event){
 
   return count;
 }
+// Exact native collection membership snapshots. Synchronous Zotero API
+// reads only the startup-selected collection; arbitrary live queries use
+// the separate async extension and do not refresh the startup snapshot.
+let collectionItemsSnapshot=null;
+function canonicalCollection(c){
+  return !!c&&canonicalCollections.get(c._data.id)===c&&lookupCollection(c._data.id)===c&&
+    lookupCollection(c.key)===c&&lookupCollection(c.collectionID)===c;
+}
+function collectionItemReference(item){
+  return Object.freeze({nativeID:item.nativeID,revision:item.version,key:item.key,numericId:item.numericId});
+}
+function validateCollectionRows(collection,row,max){
+  const id=collection._data.id;
+  if(!row||row.collectionID!==id||!Array.isArray(row.items)||row.items.length>1000||
+     Buffer.byteLength(JSON.stringify(row))>max)throw Error('Invalid native collection snapshot');
+  const ids=new Set(),keys=new Set(),numeric=new Set();
+  for(const dto of row.items){
+    if(!dto||dto.kind!=='item'||dto.libraryID!==1||typeof dto.nativeID!=='string'||!dto.nativeID||
+      dto.id!==dto.nativeID||dto.nativeID.length>128||!Number.isSafeInteger(dto.revision)||dto.revision<1||
+      ['note','attachment','annotation'].includes(dto.itemType)||
+      typeof dto.key!=='string'||!/^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{8}$/.test(dto.key)||!Number.isSafeInteger(dto.numericId)||dto.numericId<1||
+      !Array.isArray(dto.collections)||!dto.collections.includes(id)||
+      ids.has(dto.nativeID)||keys.has(dto.key)||numeric.has(dto.numericId))throw Error('Invalid collection item identity');
+    ids.add(dto.nativeID);keys.add(dto.key);numeric.add(dto.numericId);
+    const old=objects.get(dto.nativeID);
+    if(old&&(old.nativeID!==dto.nativeID||old._dirty.size||old._saving||old.version>dto.revision||old.key!==dto.key||old.numericId!==dto.numericId))
+      throw Error('Collection item changed or pending local edits');
+    for(const alias of [dto.nativeID,dto.key,dto.numericId]){
+      if(aliases.has(String(alias))&&aliases.get(String(alias))!==old)throw Error('Ambiguous collection item alias');
+    }
+  }
+  return row.items.map(materialize);
+}
+function installCollectionItems(host){
+  collectionItemsSnapshot=null;
+  const row=host?.collectionItemsSnapshot;
+  if(row===undefined)return;
+  const c=lookupCollection(host.selectedCollection);
+  if(!canonicalCollection(c)||row.collectionID!==c._data.id||
+     !Array.isArray(row.items)||row.items.length>64)throw Error('Invalid selected collection snapshot');
+  const items=validateCollectionRows(c,row,128*1024);
+  collectionItemsSnapshot=Object.freeze({collectionID:c._data.id,
+    items:items.map(collectionItemReference)});
+}
 class CollectionView{
   constructor(data){this._data=data;}
   get id(){return legacy?this._data.numericId:this._data.id;}
@@ -712,7 +756,38 @@ class CollectionView{
     const children=(await bridge('collections.children',{parentID:this._data.id})).map(cacheCollection);
     return asIDs?children.map(c=>c.id):children;
   }
-  async getChildItems(asIDs=false){const rows=await bridge('collections.items',{collection:this._data.membership||this.path});if(asIDs)return rows.map(r=>legacy?r.numericId:r.id);return Promise.all(rows.map(r=>Items.getAsync(r.id)));}
+  getChildItems(asIDs=false,...unsupported){
+    if(typeof asIDs!=='boolean'||unsupported.length||!canonicalCollection(this))
+      throw Error('Expected canonical collection and boolean flag');
+    const snapshot=collectionItemsSnapshot;
+    if(!snapshot||snapshot.collectionID!==this._data.id)throw Error('Collection not in complete startup snapshot; use getChildItemsAsync');
+    const expected=new Set(snapshot.items.map(ref=>ref.nativeID));
+    for(const item of objects.values()){
+      if(item.isRegularItem()&&item._data.collections?.includes(this._data.id)&&!expected.has(item.nativeID))
+        throw Error('Collection startup snapshot changed; use getChildItemsAsync');
+    }
+    const rows=snapshot.items.map(ref=>{
+      const item=objects.get(ref.nativeID);
+      if(!item||item.nativeID!==ref.nativeID||item.key!==ref.key||item.numericId!==ref.numericId||
+         aliases.get(ref.key)!==item||aliases.get(String(ref.numericId))!==item||
+         item._dirty.size||item._saving||item.version!==ref.revision||
+         !item._data.collections?.includes(this._data.id))throw Error('Collection startup snapshot changed; use getChildItemsAsync');
+      return item;
+    });
+    return asIDs?rows.map(item=>item.id):rows;
+  }
+  async getChildItemsAsync(asIDs=false,...unsupported){
+    if(typeof asIDs!=='boolean'||unsupported.length||!canonicalCollection(this))
+      throw Error('Expected canonical collection and boolean flag');
+    const id=this._data.id;
+    const response=await bridge('collections.itemsExact',{collectionID:id});
+    if(!canonicalCollection(this)||this._data.id!==id)throw Error('Collection changed during query');
+    const rows=validateCollectionRows(this,response,512*1024);
+    if(collectionItemsSnapshot?.collectionID===id&&
+      JSON.stringify(collectionItemsSnapshot.items)!==JSON.stringify(rows.map(collectionItemReference)))
+      collectionItemsSnapshot=null;
+    return asIDs?rows.map(item=>item.id):rows;
+  }
   async addItem(id,options){saveQueue(options);const i=await Items.getAsync(id);i.addToCollection(this.id);await i.saveTx(options);}
   async removeItem(id,options){saveQueue(options);const i=await Items.getAsync(id);i.removeFromCollection(this.id);await i.saveTx(options);}
   async addItems(ids,options){saveQueue(options);if(!Array.isArray(ids)||ids.length>1000)throw Error('Collection write batch exceeds budget');for(const id of ids)await this.addItem(id,options);}
@@ -1383,6 +1458,7 @@ async function start(params){
   installQuickCopy(params.hostContext);
   for(const c of params.hostContext?.childNotes||[])materialize(c);
   selectedCollection=params.hostContext?.selectedCollection||null;
+  installCollectionItems(params.hostContext);
   resources=new Map((params.hostContext?.resources||[]).map(r=>[r.id,r]));
   privatePrefs=Object.create(null);prefDefaults=Object.create(null);
   for(const [key,val] of Object.entries(params.hostContext?.privatePrefs||{}))privatePrefs[prefKey(key)]=prefValue(val);
@@ -1413,7 +1489,7 @@ async function stop(){
   if(!context)return null;
   if(menuMode)menuPhase='stop';
   if(!translatorMode&&['startup','notification'].includes(lifecycleKind)){const fn=lifecycle('shutdown');if(typeof fn==='function')await fn(pluginData,4);}
-  const saved={privatePrefs:{...privatePrefs}};registrations.clear();menuCommands.clear();menuPhase='off';observers.clear();prefObservers.clear();context=null;objects.clear();aliases.clear();collections.clear();canonicalCollections.clear();collectionsHydrated=null;resources.clear();uiTabs.clear();readerListeners.clear();uiSelected=null;outputGrants.clear();chromeAliases.clear();packageRoot=null;packagePrefix=null;return saved;
+  const saved={privatePrefs:{...privatePrefs}};registrations.clear();menuCommands.clear();menuPhase='off';observers.clear();prefObservers.clear();context=null;objects.clear();aliases.clear();collections.clear();canonicalCollections.clear();collectionsHydrated=null;collectionItemsSnapshot=null;resources.clear();uiTabs.clear();readerListeners.clear();uiSelected=null;outputGrants.clear();chromeAliases.clear();packageRoot=null;packagePrefix=null;return saved;
 }
 input.on('line',async line=>{let msg;try{if(Buffer.byteLength(line)>1024*1024)throw Error('RPC line too large');msg=JSON.parse(line);if(msg.jsonrpc!=='2.0')throw Error('JSON-RPC required');if(msg.method==='host.start'||msg.method==='host.stop'||msg.method==='host.menu.invoke'){const result=msg.method==='host.start'?await start(msg.params):msg.method==='host.menu.invoke'?await invokeMenu(msg.params):await stop();send({jsonrpc:'2.0',id:msg.id,result});}else if(pending.has(msg.id)){const p=pending.get(msg.id);pending.delete(msg.id);if(msg.error)p.reject(Error(String(msg.error.message)));else p.resolve(msg.result);}else throw Error('Unexpected host message');}catch(err){if(msg&&msg.id!==undefined)send({jsonrpc:'2.0',id:msg.id,error:{code:-32000,message:String(err.message).slice(0,2000)}});else process.exitCode=1;}});
 input.on('close',()=>process.exit(0));

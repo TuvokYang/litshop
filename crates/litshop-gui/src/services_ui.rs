@@ -119,8 +119,6 @@ pub struct Services {
     scrub_days: Entity<InputState>,
     sync_unit: Entity<InputState>,
     citation_style: Entity<InputState>,
-    citation_backend: litshop_citations::CitationBackend,
-    citation_program: Entity<InputState>,
     citation_locale: Entity<InputState>,
     citation_locator: Entity<InputState>,
     identifier: Entity<InputState>,
@@ -138,7 +136,6 @@ impl Services {
         rebind_input(&mut self.sync_chunk,window,cx,"",false);
         rebind_input(&mut self.scrub_days,window,cx,"",false);
         rebind_input(&mut self.sync_unit,window,cx,t("ui.services-ui.item-uuid-empty-current-selection"),false);
-        rebind_input(&mut self.citation_program,window,cx,t("ui.services-ui.absolute-path-to-trusted-local-pandoc"),false);
         rebind_input(&mut self.citation_style,window,cx,"",false);
         rebind_input(&mut self.citation_locale,window,cx,"",false);
         rebind_input(&mut self.citation_locator,window,cx,t("ui.services-ui.page-locator-optional"),false);
@@ -163,9 +160,6 @@ impl Services {
         let sync_chunk = cx.new(|cx| InputState::new(window, cx).default_value("64"));
         let sync_unit =
             cx.new(|cx| InputState::new(window, cx).placeholder(crate::i18n::text("ui.services-ui.item-uuid-empty-current-selection")));
-        let citation_program = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(crate::i18n::text("ui.services-ui.absolute-path-to-trusted-local-pandoc"))
-        });
         let citation_style = cx.new(|cx| InputState::new(window, cx).default_value("apa"));
         let citation_locale = cx.new(|cx| InputState::new(window, cx).default_value("zh-CN"));
         let citation_locator =
@@ -212,8 +206,6 @@ impl Services {
             scrub_days,
             sync_unit,
             citation_style,
-            citation_backend: litshop_citations::CitationBackend::Native,
-            citation_program,
             citation_locale,
             citation_locator,
             identifier,
@@ -1676,19 +1668,6 @@ impl Workbench {
             cx,
         )
     }
-    fn select_citation_program(&mut self, path: PathBuf) -> Result<()> {
-        anyhow::ensure!(self.job.is_none(), "等待当前后台任务完成");
-        anyhow::ensure!(
-            path.is_absolute(),
-            "必须由用户明确提供可信本机绝对可执行文件路径"
-        );
-        let backend = litshop_citations::CitationBackend::Pandoc(
-            path.canonicalize().context("规范化可执行文件路径")?,
-        );
-        backend.validate()?;
-        self.services.citation_backend = backend;
-        Ok(())
-    }
     fn render_citations(&mut self, cx: &mut Context<Self>) -> Result<()> {
         let ids = if self.batch_selected.is_empty() {
             vec![self.selected_id()?]
@@ -1716,12 +1695,8 @@ impl Workbench {
             .value()
             .trim()
             .to_owned();
-        let backend = self.services.citation_backend.clone();
-        backend.validate()?;
-        let label = match &backend {
-            litshop_citations::CitationBackend::Native => "运行原生 CSL 引用与参考文献引擎…",
-            litshop_citations::CitationBackend::Pandoc(_) => "运行明确授权的本地 Pandoc CSL 引擎…",
-        };
+        let backend = litshop_citations::CitationBackend::Native;
+        let label = "运行原生 CSL 引用与参考文献引擎…";
         self.start_job(
             label,
             false,
@@ -2001,20 +1976,14 @@ impl Workbench {
             .children((tab==ServiceTab::Plugins).then(||self.render_provider_result(cx)).flatten())
             .children((tab==ServiceTab::Citations).then(||pref_group(crate::i18n::text("text.citation-styles"))
                 
-                .child(muted(match &s.citation_backend{litshop_citations::CitationBackend::Native=>crate::i18n::text("dynamic-label.native-citations").into(),litshop_citations::CitationBackend::Pandoc(path)=>crate::i18n::format_text("dynamic.citation.external",&[("path",crate::path_display::visible_path(path))])}))
-                
-                .children(matches!(&s.citation_backend,litshop_citations::CitationBackend::Pandoc(_)).then(||muted(crate::i18n::text("ui.services-ui.external-pandoc-supports-in-text-citation-styles-with-numeric-english-pa"))))
-                .child(field(crate::i18n::text("setting-field-9"),&s.citation_program))
-                .child(div().flex().flex_wrap().gap_2()
-                    .child(pref_button("citation-trust-path",crate::i18n::action("citation-trust-path")).on_click(cx.listener(|this,_,_,cx|{let path=PathBuf::from(this.services.citation_program.read(cx).value().trim());let result=this.select_citation_program(path);this.report(result,crate::i18n::text("status.local-pandoc-selected-runs-only-when-rendering-is-requested"));cx.notify();})))
-                    .child(pref_button("citation-native",crate::i18n::action("citation-native")).on_click(cx.listener(|this,_,_,cx|{this.services.citation_backend=litshop_citations::CitationBackend::Native;cx.notify();})))
-                    .child(pref_button("citation-pick-pandoc",crate::i18n::action("citation-pick-pandoc")).on_click(cx.listener(|this,_,window,cx|{if this.job.is_some(){return;}let original=format!("{:?}",this.services.citation_backend);let input=this.services.citation_program.read(cx).value().to_string();let request=crate::file_picker::Request::file().title(crate::i18n::text("dialog.services-ui.choose-a-local-pandoc-executable-you-trust"));if let Err(e)=this.pick_path(request,window,cx,move|this,path,_,cx|{anyhow::ensure!(format!("{:?}",this.services.citation_backend)==original&&this.services.citation_program.read(cx).value().to_string()==input,"Citation settings changed; retry");this.select_citation_program(path)?;this.report(Ok(()),crate::i18n::text("status.local-pandoc-selected-runs-only-when-rendering-is-requested"));Ok(())}){this.report(Err(e),"");cx.notify();}}))))
+                .child(muted(crate::i18n::text("dynamic-label.native-citations")))
+                .child(muted(crate::i18n::text("citation.external-mxc-unavailable")))
                 .child(field(crate::i18n::text("setting-field-7"),&s.citation_style)).child(field(crate::i18n::text("setting-field-8"),&s.citation_locale)).child(field(crate::i18n::text("setting-field-14"),&s.citation_locator))
                 .child(div().flex().gap_1().children(["apa","ieee","chicago-author-date"].into_iter().enumerate().map(|(i,style)|
                     pref_button(("csl-style",i),crate::i18n::data(style)).on_click(cx.listener(move|this,_,window,cx|{this.services.citation_style.update(cx,|s,cx|s.set_value(style,window,cx));cx.notify();}))
                 )))
                 .child(div().flex().flex_wrap().gap_1()
-                    .child(pref_button("render-csl",if matches!(&s.citation_backend,litshop_citations::CitationBackend::Native){crate::i18n::action("render-csl-render")}else{crate::i18n::action("render-csl")}).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.render_citations(cx){this.report(Err(e),"");}cx.notify();})))
+                    .child(pref_button("render-csl",crate::i18n::action("render-csl-render")).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.render_citations(cx){this.report(Err(e),"");}cx.notify();})))
                     .child(pref_button("csl-list",crate::i18n::action("csl-list")).on_click(cx.listener(|this,_,_,cx|{
                         this.services.output=litshop_citations::list_styles().join("\n");cx.notify();
                     })))

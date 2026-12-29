@@ -11,7 +11,7 @@ use litshop_plugins::{
     acp_sessions::{SessionManager, SessionPhase},
     agent_profiles::AgentLaunchReview,
 };
-use litshop_research::{ResearchSessionLease, study_scheduler::{StudyEvent, StudySnapshot, StudyStore, StudyTask, TaskStatus,AttemptAgentReceipt,AttemptRoleReceipt},study_project::{StudyProject,StudyAgentBinding,StudyAgentRole}};
+use litshop_research::{ResearchSessionLease, study_scheduler::{LiveCheckpointWriter, StudyEvent, StudySnapshot, StudyStore, StudyTask, TaskStatus,AttemptAgentReceipt,AttemptRoleReceipt},study_project::{StudyProject,StudyAgentBinding,StudyAgentRole}};
 use sha2::{Digest,Sha256};
 use serde_json::Value;
 use std::{
@@ -66,7 +66,7 @@ fn profile_allows_catalog(launch:&AgentLaunchReview, definitions:&[Value]) -> Re
             "get_citation_metadata"|"export_bibliography"|"list_item_children"|
             "list_study_tasks"|"get_study_task"|"list_study_task_history"|"list_study_task_checkpoints"|
             "list_workspace"|"read_workspace_file"|"list_workspace_transactions"=>{},
-            "create_workspace_directory"|"write_workspace_file"|"delete_workspace_file"|"restore_workspace_file"=>write=true,
+            "create_workspace_directory"|"write_workspace_file"|"delete_workspace_file"|"restore_workspace_file"|"append_study_task_checkpoint"=>write=true,
             _=>return Err(anyhow!("Tool not supported by the scheduled research adapter")),
         }
     }
@@ -315,6 +315,7 @@ fn finish_terminal(store:&mut StudyStore, active:&Active,run:&str,mut terminal:T
 }
 
 struct RunnerState {
+    checkpoint_writer: Option<LiveCheckpointWriter>,
     store: StudyStore,
     sessions: SessionManager,
     active: BTreeMap<String, Active>, // exact run token -> owned local child
@@ -447,6 +448,7 @@ impl RunnerState {
         }
     }
     fn request_shutdown(&mut self, terminal: Terminal) -> Result<()> {
+        self.checkpoint_writer.take();
         let running: Vec<_> = self.active.iter().filter_map(|(run, a)|
             (!matches!(a.phase, Phase::Closing { .. })).then(|| run.clone())).collect();
         let mut error = None;
@@ -498,8 +500,9 @@ impl StudyRunner {
         ensure!((1..=MAX_ACTIVE).contains(&max_active), "Invalid scheduled ACP concurrency");
         ensure!(!store.snapshot()?.tasks.iter().any(|t| t.status.is_active()),
             "Study has active attempts; reopen to recover abandoned attempts before scheduling");
+        let checkpoint_writer = Some(LiveCheckpointWriter::register(&store)?);
         Ok(Self { state: Some(RunnerState {
-            store, sessions: SessionManager::new(), active: BTreeMap::new(),
+            checkpoint_writer, store, sessions: SessionManager::new(), active: BTreeMap::new(),
             owner: Arc::new(()), max_active, faulted: false,
         }) })
     }
@@ -525,7 +528,7 @@ impl StudyRunner {
         Ok(())
     }
     pub fn store_mut(&mut self) -> Result<&mut StudyStore> {
-        ensure!(self.active_count() == 0 && !self.state().faulted,
+        ensure!(self.active_count() == 0 && !self.state().faulted && self.state().checkpoint_writer.is_some(),
             "Task plan editing is disabled while attempts are active or scheduler faulted");
         Ok(&mut self.state_mut().store)
     }
@@ -539,7 +542,7 @@ impl StudyRunner {
     pub fn review_with_profile_auth(&self, id: &str, launch: AgentLaunchReview,
         allow_profile_auth: bool) -> Result<StudyAttemptReview> {
         let s = self.state();
-        ensure!(!s.faulted, "Scheduler faulted; reopen to recover");
+        ensure!(!s.faulted && s.checkpoint_writer.is_some(), "Scheduler closed or faulted; reopen to recover");
         approve_launch_scope(&launch, allow_profile_auth)?;
         let (task, dependencies) = reviewed_task(&s.store.snapshot()?, id)?;
         let prompt = exact_prompt(&task, &dependencies, &launch)?;
@@ -559,7 +562,7 @@ impl StudyRunner {
     fn approve_inner(&mut self, review:StudyAttemptReview, grant:Option<ActiveGrant>,approved:bool)->Result<String>{
         ensure!(approved, "Explicit review approval required");
         let s = self.state_mut();
-        ensure!(!s.faulted && Arc::ptr_eq(&s.owner, &review.owner),
+        ensure!(!s.faulted && s.checkpoint_writer.is_some() && Arc::ptr_eq(&s.owner, &review.owner),
             "Review belongs to another or faulted scheduler");
         ensure!(s.active.len() < s.max_active, "Scheduled ACP concurrency limit reached");
         approve_launch_scope(&review.launch, review.allows_profile_auth)?;
@@ -584,6 +587,7 @@ impl StudyRunner {
                 ensure!(grant.lease.tool_definitions()==binding.definitions.as_slice() &&
                     grant.lease.literature_scope_details().unwrap_or(Value::Null)==binding.owner_scope["library_scope"] &&
                     grant.lease.workspace_scope_details().unwrap_or(Value::Null)==binding.owner_scope["workspace_scope"] &&
+                    grant.lease.todo_scope_details().unwrap_or(Value::Null)==binding.owner_scope["todo_scope"] &&
                     grant.lease.authorized(),"Reviewed research definitions, scope or project changed");
                 grant.setup(review.role.clone())?
             }
@@ -654,12 +658,23 @@ impl StudyRunner {
                 }
             }
         }
+        if let Some(writer) = &mut s.checkpoint_writer {
+            match writer.poll(&mut s.store) {
+                Ok(committed) => changed |= committed,
+                Err(error) => {
+                    s.faulted = true;
+                    let _ = s.request_shutdown(Terminal::interrupted());
+                    return Err(error.context("Live checkpoint writer unavailable; reopen to recover"));
+                }
+            }
+        }
         Ok(changed)
     }
 }
 impl Drop for StudyRunner {
     fn drop(&mut self) {
-        let Some(state) = self.state.take() else { return };
+        let Some(mut state) = self.state.take() else { return };
+        state.checkpoint_writer.take();
         if state.active.is_empty() { return }
         // Do not release the Store lock merely because a GPUI entity was
         // closed. A background reaper owns the children and the journal.
@@ -831,6 +846,7 @@ mod tests {
                 "tools":names,
                 "library_scope":lease.literature_scope_details(),
                 "workspace_scope":lease.workspace_scope_details(),
+                "todo_scope":lease.todo_scope_details(),
             }),Some(serde_json::json!({
                 "project_id":snapshot.id,"generation":snapshot.generation,
                 "project_metadata":{"name":snapshot.name,"description":snapshot.description},
@@ -912,6 +928,106 @@ mod tests {
         let result=task(&runner,&id);
         assert_eq!(result.status,TaskStatus::Succeeded,"{:?}",result.last_output);
         assert_eq!(result.last_output.as_deref(),Some("OWNED_PROJECT_VERIFIED"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn actual_scheduled_checkpoint_native_live_writer_owner_gate_and_role(){
+        use litshop_core::Library;
+        use litshop_plugins::agent_profiles::{AgentRegistry,ResearchAccess};
+        use litshop_research::{study_tools::StudyToolReview,study_todo_tools::StudyTodoReview};
+        let script=br#"#!/usr/bin/env python3
+import json,sys,time
+CAP="litshop.researchTools"
+def read():return json.loads(sys.stdin.readline())
+def emit(data):print(json.dumps(dict(jsonrpc="2.0",**data)),flush=True)
+def reply(r,result):emit(dict(id=r["id"],result=result))
+r=read();reply(r,{"protocolVersion":1,"agentCapabilities":{"_meta":{CAP:{"version":1}},"sessionCapabilities":{"systemPrompt":{}}}})
+r=read()
+assert r["params"]["mcpServers"]==[]
+assert {t["name"] for t in r["params"]["_meta"][CAP]["tools"]}=={"list_study_tasks","append_study_task_checkpoint"}
+reply(r,{"sessionId":"checkpoint-fixture"})
+r=read();turn=r["params"]["_meta"][CAP]["turnId"]
+assert "Owner-assigned study role: Verify (Verifier)" in r["params"]["prompt"][-1]["text"]
+def call(i,name,args):
+    emit(dict(id=i,method="_litshop/research/call",params=dict(sessionId="checkpoint-fixture",turnId=turn,callId=str(i),name=name,arguments=args)))
+    result=read();assert result["id"]==i
+    return result
+v=call(1,"list_study_tasks",dict(offset=0,limit=32))["result"]["value"]
+t=next(x for x in v["items"] if x["status"]=="running")
+assert t["active_attempt"]
+result=call(2,"append_study_task_checkpoint",dict(id=t["id"],expected_revision=t["revision"],expected_schedule_revision=v["schedule_revision"],stage="observation",narrative="Synthetic live observation",blockers=[],sources=[]))
+out="CHECKPOINT_DENIED"
+if "result" in result:
+    receipt=result["result"]["value"]
+    assert receipt["committed"] and receipt["task"]["status"]=="running"
+    assert receipt["task"]["revision"]==t["revision"] and receipt["checkpoint_count"]==1
+    out="CHECKPOINT_COMMITTED"
+emit(dict(method="session/update",params={"sessionId":"checkpoint-fixture","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":out}}}))
+reply(r,{"stopReason":"end_turn"})
+time.sleep(30)
+"#;
+        for case in ["approve","deny","cancel","retire"] {
+            let tmp=tempfile::tempdir().unwrap();let library=tmp.path().join("library");
+            let _library=Library::open(&library).unwrap();
+            let project=StudyProject::create(&tmp.path().join("projects"),&library,"Owned study","Live checkpoints").unwrap();
+            let mut profile=executable_fixture(tmp.path(),script);
+            profile.research_access=ResearchAccess::ReadWrite;
+            let names=BTreeSet::from(["list_study_tasks".into(),"append_study_task_checkpoint".into()]);
+            profile.research_tools=Some(names.clone());
+            let registry_path=tmp.path().join("registry.json");
+            let mut registry=AgentRegistry::default();registry.insert(profile).unwrap();registry.save(&registry_path).unwrap();
+            let profile=AgentRegistry::load(&registry_path).unwrap().profiles[0].clone();
+            let p=project.declare_agent(1,StudyAgentRole::Verifier,"Verify",&profile.id,&profile.name).unwrap();
+            let binding=p.agent_bindings[0].clone();
+            let mut runner=project_runner(&project);
+            let id=runner.store_mut().unwrap().add_task(spec("Observation","Record progress",vec![])).unwrap();
+            let next=runner.store_mut().unwrap().add_task(spec("Next","Dependency",vec![id.clone()])).unwrap();
+            let project_grant=StudyToolReview::prepare_scope_only(&project,"checkpoint").unwrap().approve(true).unwrap();
+            let todo_review=StudyTodoReview::prepare(&project,"checkpoint",&names).unwrap();
+            let pending=Arc::new(AtomicBool::new(false));let release=Arc::new(AtomicBool::new(false));
+            let noticed=pending.clone();let go=release.clone();let approve=case!="deny";
+            let todo=todo_review.approve(true,move|r|{
+                assert_eq!(r.payload()["todo"]["writer"],"live_board");
+                assert_eq!(r.payload()["todo"]["event"]["observed_status"],"running");
+                noticed.store(true,Ordering::Release);
+                let end=Instant::now()+Duration::from_secs(10);
+                while !go.load(Ordering::Acquire)&&Instant::now()<end {thread::sleep(Duration::from_millis(5));}
+                Ok(approve&&go.load(Ordering::Acquire))
+            }).unwrap();
+            let lease=ResearchSessionLease::with_todo(None,Some(project_grant),None,None,None,None,Some(todo)).unwrap();
+            let review=bind_review(runner.review(&id,profile.review().unwrap()).unwrap().with_agent_role(project.clone(),binding.clone(),registry_path).unwrap(),&project,&lease);
+            let run=runner.approve_with_research(review,lease,true).unwrap();
+            let deadline=Instant::now()+Duration::from_secs(12);
+            while !pending.load(Ordering::Acquire) {
+                assert!(runner.active_count()>0,"live checkpoint {case} exited before exact owner review: {:?}",task(&runner,&id));
+                assert!(Instant::now()<deadline,"live checkpoint review timeout: {case}");
+                runner.poll().unwrap();thread::sleep(Duration::from_millis(10));
+            }
+            let running=task(&runner,&id);
+            assert_eq!(running.status,TaskStatus::Running);
+            assert_eq!(task(&runner,&next).blocked_by,vec![id.clone()]);
+            assert!(!runner.history(0,100).unwrap().iter().any(|e|e.kind=="checkpoint"));
+            if case=="cancel"{runner.cancel(&id,&run).unwrap();}
+            if case=="retire"{project.retire_agent(p.generation,&binding.id).unwrap();runner.poll().unwrap();}
+            release.store(true,Ordering::Release);
+            poll_until(&mut runner,|r|r.active_count()==0);
+            let terminal=task(&runner,&id);
+            let history=runner.history(0,100).unwrap();
+            let checkpoints:Vec<_>=history.iter().filter(|e|e.kind=="checkpoint").collect();
+            assert_eq!(checkpoints.len(),if case=="approve"{1}else{0},"{case}");
+            match case{
+                "approve"=>{assert_eq!(terminal.status,TaskStatus::Succeeded);assert_eq!(terminal.last_output.as_deref(),Some("CHECKPOINT_COMMITTED"));assert_eq!(checkpoints[0].payload["expected"],running.revision);assert_eq!(checkpoints[0].payload["observed_status"],"running");},
+                "deny"=>{assert_eq!(terminal.status,TaskStatus::Succeeded);assert_eq!(terminal.last_output.as_deref(),Some("CHECKPOINT_DENIED"));},
+                "cancel"=>assert_eq!(terminal.status,TaskStatus::Cancelled),
+                "retire"=>assert_eq!(terminal.status,TaskStatus::Interrupted),
+                _=>unreachable!(),
+            }
+            let snapshot=runner.snapshot().unwrap();let root=runner.root().to_owned();
+            drop(runner);let reopened=StudyStore::open(&root).unwrap();assert_eq!(reopened.snapshot().unwrap(),snapshot);
+            assert_eq!(reopened.history(0,100).unwrap().iter().filter(|e|e.kind=="checkpoint").count(),checkpoints.len());
+            assert_eq!(snapshot.tasks.iter().find(|t|t.id==next).unwrap().status,TaskStatus::Pending);
+        }
     }
 
     #[cfg(unix)]

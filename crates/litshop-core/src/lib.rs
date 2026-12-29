@@ -71,7 +71,7 @@ mod unit_pack;
 pub use backup::{
     verify_library_snapshot, LibraryRestoreReport, LibrarySnapshotCatalog, SnapshotUnit,
 };
-pub use index::{CurrentManifestWitness,DesktopSortField,DesktopSortDirection,DesktopSort,DesktopCursor,DesktopItemRow,DesktopItemPage,
+pub use index::{CurrentManifestWitness,DesktopSortField,DesktopSortDirection,DesktopSort,DesktopCursor,DesktopItemRow,DesktopItemPage,TagFacetCursor,TagFacetPage,
     public_item_url,
     InitialProjectionProfile, IndexProfile, IndexRefresh, IndexStatus, ItemPage, DeletedItemPage, ListCursor, PageText, PdfIndexOptions, PdfIndexOcrOptions, PdfIndexCursor, PdfIndexProgress, PdfPageReceipt, PdfPageReceiptKind, SearchHit, SearchKind,
     SearchQuery, PlaintextIndexCursor, PlaintextIndexProgress, SemanticIndexCursor, SemanticIndexProgress, SemanticPosition, SourceCoverage, SourceCoverageKind, SourceCoverageState, SourceCoverageRange, SourceCoverageSummary,

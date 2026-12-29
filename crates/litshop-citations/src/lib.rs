@@ -1338,6 +1338,9 @@ pub fn render(library: &impl CitationSource, request: &CitationRequest) -> Resul
     let mut projected = BTreeMap::new();
     for id in ids {
         let m = library.load_unit(id).with_context(|| format!("referenced unit {id} missing"))?;
+        // A current tombstone is not an available citation source. Its
+        // retained historical metadata must never appear as a live reference.
+        ensure!(!m.deleted && m.id == id, "referenced unit {id} missing or deleted");
         projected.insert(id.to_owned(), (m.revision, unit_to_csl(&m)));
     }
     render_projected(&projected, request)
@@ -1752,32 +1755,22 @@ pub enum CitationBackend {
     Pandoc(std::path::PathBuf),
 }
 impl CitationBackend {
-    /// Validate only the user-supplied local binary path; no subprocess,
-    /// discovery, download or credential access. Runtime checks at render.
+    /// Accept only the contained native engine. Keep the legacy Pandoc
+    /// selector for explicit diagnostic compatibility, never as execution.
     pub fn validate(&self) -> Result<()> {
         match self {
             Self::Native => Ok(()),
-            Self::Pandoc(path) => {
-                ensure!(
-                    path.is_absolute() && path.is_file(),
-                    "configure an absolute trusted local Pandoc executable"
-                );
-                ensure!(
-                    path.canonicalize()?.is_file(),
-                    "trusted local Pandoc executable missing"
-                );
-                Ok(())
-            }
+            Self::Pandoc(_) => bail!(pandoc::MXC_REQUIRED),
         }
     }
     /// Public capability summary: no executable path or user information.
     pub fn capabilities(&self) -> Value {
         match self {
             Self::Native => {
-                json!({"engine":"native","date_intervals":false,"note_styles":true,"custom_locale_files":true})
+                json!({"engine":"native","available":true,"date_intervals":false,"note_styles":true,"custom_locale_files":true,"external_pandoc":"disabled_requires_mxc"})
             }
             Self::Pandoc(_) => {
-                json!({"engine":"pandoc","date_intervals":true,"note_styles":false,"custom_locale_files":false,"locator_scope":"english-numeric-page"})
+                json!({"engine":"pandoc","available":false,"reason":"mxc_required","date_intervals":false,"note_styles":false,"custom_locale_files":false})
             }
         }
     }

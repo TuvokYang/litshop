@@ -192,7 +192,7 @@
     "message": "请在浏览器手动完成登录或验证，打开文献后再保存。"
   },
   "providerMetadataOnly": {
-    "message": "已保存文献信息及可访问的 PDF，不保存含登录状态的网页。"
+    "message": "已保存文献元数据及用户选择的 PDF，不包含登录页面内容。"
   },
   "browserPreviewButton": {
     "message": "预览"
@@ -226,5 +226,64 @@
   },
   "browserUpdate": {
     "message": "请启动支持网页共享的桌面连接器。"
+  },
+  "providerFields": {
+    "message": "字段"
+  },
+  "providerFileLabel": {
+    "message": "已下载 PDF"
+  },
+  "providerOpenButton": {
+    "message": "打开"
+  },
+  "providerOpenArticle": {
+    "message": "手动登录或验证后打开文献页，可选择已正常下载的 PDF。"
+  },
+  "providerChanged": {
+    "message": "文献或分类已变化，请重新预览。"
+  },
+  "providerUpdate": {
+    "message": "请更新桌面连接器后预览文献。"
+  },
+  "providerUnknown": {
+    "message": "未知"
+  },
+  "providerStrong": {
+    "message": "标识完整"
+  },
+  "providerPartial": {
+    "message": "信息不全"
+  },
+  "providerDestination": {
+    "message": "分类：$DESTINATION$",
+    "placeholders": {
+      "destination": {
+        "content": "$1"
+      }
+    }
+  },
+  "providerLibrary": {
+    "message": "文献库"
+  },
+  "providerExactDuplicate": {
+    "message": "保存时检查精确标识，不会覆盖已有文献。"
+  },
+  "providerUnknownDuplicate": {
+    "message": "缺少精确标识，重复状态未知，请核对标题。"
+  },
+  "providerReview": {
+    "message": "核对字段，可选已下载 PDF，再保存。"
+  },
+  "providerBadPdf": {
+    "message": "请选择 48 MiB 以内的有效 PDF。"
+  },
+  "providerIdentityConflict": {
+    "message": "文献标识冲突，请打开对应文献页。"
+  },
+  "providerHint": {
+    "message": "先核对文献，仅选择已正常下载的 PDF。"
+  },
+  "providerPreviewButton": {
+    "message": "预览"
   }
 }

@@ -1,6 +1,6 @@
 # litshop — Rust 文献研究工作台
 
-**开发版本：0.1.0-alpha.13。** litshop 采用 MITNC-1.0 许可证；历史验证数据在源码仓库之外。请见 [开发状态](docs/DEVELOPMENT_STATE.md) 和 [更名与兼容性](docs/RENAME.md)。Windows 实机验收尚未完成。研究项目、文献关联及共享任务计划见 [研究项目](docs/STUDY_PROJECTS.md)。
+**开发版本：0.1.0-alpha.14。** litshop 采用 MITNC-1.0 许可证；历史验证数据在源码仓库之外。请见 [开发状态](docs/DEVELOPMENT_STATE.md) 和 [更名与兼容性](docs/RENAME.md)。Windows 实机验收尚未完成。研究项目、文献关联及共享任务计划见 [研究项目](docs/STUDY_PROJECTS.md)。
 
 > **Windows 交付门槛：** 每个开发版、修补版或正式构建必须用准确待交付的 EXE 在真实 Windows 桌面通过启动、检索、新增、保存及关闭重开验收。仅编译通过不算交付。详见 [Windows 交付验收](docs/WINDOWS_DELIVERY_GATE.md)。开发版必须区分 Windows 交叉构建与实机运行验收。
 
@@ -170,8 +170,7 @@ if ($queue.Count -gt 0) {
 & $lit import-bibliography "D:\papers\references.bib"
 & $lit csl-styles
 & $lit csl-render "document-citation-request.json"
-# 文档连接器默认原生 Rust CSL；只有操作者显式选择可信本地程序时才用 Pandoc：
-# & $lit citation-connector --pandoc "C:\Program Files\Pandoc\pandoc.exe"
+# 文档连接器使用原生 Rust CSL；外部 Pandoc 在 MXC 沙箱完成前不可用。
 & $lit dav-head-unit $id
 & $lit dav-push-unit $id
 & $lit dav-pull-unit $id

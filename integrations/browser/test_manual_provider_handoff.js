@@ -37,7 +37,7 @@ async function collect(url,{meta={},ld={},title='Fixture',password=false,offline
   a=await collect('https://ieeexplore.ieee.org/document/1234?unknown=signed',{meta:citation});
   assert.equal(a.url,'https://ieeexplore.ieee.org/document/1234');
   assert.equal(a.html,null);assert.equal(a.selection,null);
-  assert.equal((await collect('https://kns.cnki.net/detail/detail.aspx?filename=invalid%20id',{meta:citation})).url,'https://kns.cnki.net/detail/detail.aspx');
+  assert.equal((await collect('https://kns.cnki.net/detail/detail.aspx?filename=invalid%20id',{meta:citation})).url,'https://kns.cnki.net/');
   assert.equal((await collect('https://ieeexplore.ieee.org/file.pdf',{contentType:'application/pdf',pdf:false})).capture_error,'provider_article_required');
   const url='https://ieeexplore.ieee.org/document/1234';
   a=await collect(url,{ld:{'@type':'ScholarlyArticle',url,headline:'Synthetic paper',doi:'10.1234/fixture',author:[{name:'Fixture Author'}]}});

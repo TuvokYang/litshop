@@ -43,7 +43,7 @@ const REGISTRY:&[TodoToolDescriptor]=&[
     TodoToolDescriptor{name:"update_study_task",requires_write:true,description:"Propose updating one pending TODO and its direct DAG dependencies at exact revisions. Independent owner confirmation, append-only; no execution or claim. Denied if scheduler writer busy."},
     TodoToolDescriptor{name:"invalidate_study_task",requires_write:true,description:"Propose marking a nonactive TODO invalid at exact task and schedule revisions with a reason; historical information remains. Independent owner confirmation; no cancellation or deletion. Denied if scheduler busy."},
     TodoToolDescriptor{name:"list_study_task_checkpoints",requires_write:false,description:"Read bounded chronological research checkpoints for one exact task and schedule revision. Includes narrative, blockers, recorded reference identities and metadata-only verification status. Continue next_after until null. No claim of scientific correctness."},
-    TodoToolDescriptor{name:"append_study_task_checkpoint",requires_write:true,description:"Propose a new append-only research checkpoint, observation/milestone/blocker/decision/next step. Reference sources only by existing bound project reference identity and generation. Independent owner confirmation; no changes to task status, revision, dependencies, attempt, output or dispatch. Idle scheduler writer required."},
+    TodoToolDescriptor{name:"append_study_task_checkpoint",requires_write:true,description:"Propose a new append-only research checkpoint, observation/milestone/blocker/decision/next step. Reference sources only by existing bound project reference identity and generation. Independent owner confirmation; no changes to task status, revision, dependencies, attempt, output or dispatch. Uses the live board writer when available; otherwise idle scheduler writer required."},
 ];
 pub fn study_todo_tool_registry() -> &'static [TodoToolDescriptor] {
     REGISTRY
@@ -198,7 +198,7 @@ impl StudyTodoReview {
         let owner = json!({"project_id":snapshot.id,"generation":snapshot.generation,"project_name":snapshot.name,
             "schedule_title":todo.title,"schedule_revision_at_review":todo.revision,"task_count":todo.tasks.len(),
             "tools":names,"scope":"current_project_schedule_including_future_appended_tasks",
-            "per_mutation_confirmation":true,"append_only":true,"writes_require_idle_writer":true,"no_dispatch_or_recovery":true});
+            "per_mutation_confirmation":true,"append_only":true,"plan_writes_require_idle_writer":true,"checkpoint_uses_live_board_writer":true,"no_dispatch_or_recovery":true});
         Ok(Self {
             project: project.clone(),
             snapshot,
@@ -247,6 +247,7 @@ impl StudyTodoReview {
             label: self.label,
             names: self.names,
             definitions: self.definitions,
+            scope: self.owner,
             owner: Box::new(owner),
             deadline: Instant::now() + LEASE_TTL,
             revoked: AtomicBool::new(false),
@@ -260,11 +261,13 @@ pub struct StudyTodoLease {
     label: String,
     names: Vec<String>,
     definitions: Vec<Value>,
+    scope: Value,
     owner: Box<Owner>,
     deadline: Instant,
     revoked: AtomicBool,
 }
 impl StudyTodoLease {
+    pub(crate) fn scope_details(&self) -> &Value { &self.scope }
     pub fn tool_definitions(&self) -> &[Value] {
         &self.definitions
     }
@@ -614,7 +617,7 @@ impl StudyTodoLease {
         let view: StudyScheduleView = self.binding.read(None)?;
         let mutation = view.prepare_edit(expected_schedule, edit)?;
         let payload = json!({"project_id":self.snapshot.id,"generation":self.snapshot.generation,"project_name":self.snapshot.name,
-            "todo":mutation.owner_scope(),"no_execution":true,"requires_idle_scheduler_writer":true});
+            "todo":mutation.owner_scope(),"no_execution":true,"requires_idle_scheduler_writer":mutation.owner_scope()["writer"]=="idle","checkpoint_uses_live_board_writer":mutation.owner_scope()["writer"]=="live_board"});
         ensure!(
             serde_json::to_vec(&payload)?.len() <= MAX_REVIEW,
             "TODO exact review exceeds display budget"
@@ -628,28 +631,19 @@ impl StudyTodoLease {
                     .is_none_or(|s| self.verify_checkpoint_sources(s).is_ok())
                 && local_guard()
         };
-        ensure!(
-            guard()
-                && session()
-                && self.authorized()
-                && (self.owner)(StudyTodoCallReview {
-                    label: self.label.clone(),
-                    payload,
-                    deadline
-                })
-                .unwrap_or(false),
-            "TODO owner denied"
-        );
-        ensure!(
-            guard() && session() && self.authorized(),
-            "TODO authority changed during review"
-        );
+        if !guard() || !session() || !self.authorized() ||
+            !(self.owner)(StudyTodoCallReview {
+                label:self.label.clone(),payload,deadline
+            }).unwrap_or(false) {
+            return Err(litshop_plugins::acp::native_research_denied());
+        }
+        if !guard() || !session() || !self.authorized() {
+            return Err(litshop_plugins::acp::native_research_denied());
+        }
         // The project lock is held only AFTER approval; no callback or GUI
         // network request while held. Exact scheduler head/DAG and cancellation
         // rechecked by the sole SQLite writer, including just before commit.
-        let result = self
-            .project
-            .with_reviewed_snapshot(&self.snapshot, || mutation.apply_idle(&guard))?;
+        let result = mutation.apply_reviewed(&self.project, &self.snapshot, &guard)?;
         ensure!(
             guard() && session() && self.authorized(),
             "TODO outcome uncertain; inspect journal before retry"
@@ -909,6 +903,127 @@ mod tests {
         let after = binding.read(None)?.snapshot();
         assert_eq!(after.revision, revision);
         assert!(after.tasks.is_empty());
+        Ok(())
+    }
+    #[test]
+    fn live_checkpoint_sole_board_writer_running_attempt_cancellation_and_restart() -> Result<()> {
+        use crate::study_scheduler::LiveCheckpointWriter;
+        use std::{sync::mpsc, thread, time::Duration};
+        let (_tmp, project, mut store) = setup()?;
+        let id = store.add_task(spec("experiment", vec![]))?;
+        let dependent = store.add_task(spec("comparison", vec![id.clone()]))?;
+        let pending = store.snapshot()?;
+        let claims = store.claim_ready(1, &BTreeMap::from([(id.clone(), pending.tasks.iter().find(|t|t.id==id).unwrap().revision)]))?;
+        let run = claims[0].run_id.clone();
+        store.mark_running(&id, &run)?;
+        let before = store.snapshot()?;
+        let task = before.tasks.iter().find(|t|t.id==id).unwrap().clone();
+        let mut writer = LiveCheckpointWriter::register(&store)?;
+        assert!(LiveCheckpointWriter::register(&store).is_err());
+        let names = BTreeSet::from(["append_study_task_checkpoint".to_owned()]);
+        let args = json!({"id":id,"expected_revision":task.revision,"expected_schedule_revision":before.revision,
+            "stage":"observation","narrative":"Preliminary result", "blockers":[],"sources":[]});
+        let denied = StudyTodoReview::prepare(&project,"denied",&names)?.approve(true, |_|Ok(false))?;
+        assert!(denied.call_tool("append_study_task_checkpoint",&args).is_err());
+        assert!(!writer.poll(&mut store)?);
+        let make = || StudyTodoReview::prepare(&project,"live",&names)?.approve(true, |_|Ok(true));
+        let lease = Arc::new(make()?);
+        let spawn = |lease:Arc<StudyTodoLease>, args:Value| {
+            let (tx,rx)=mpsc::channel();
+            thread::spawn(move|| {let _=tx.send(lease.call_tool("append_study_task_checkpoint",&args));});
+            rx
+        };
+        let rx=spawn(lease.clone(),args.clone());
+        let deadline=Instant::now()+Duration::from_secs(6);
+        let result=loop {
+            writer.poll(&mut store)?;
+            if let Ok(result)=rx.try_recv(){break result?;}
+            ensure!(Instant::now()<deadline,"live checkpoint did not complete");
+            thread::sleep(Duration::from_millis(5));
+        };
+        let after=store.snapshot()?;
+        assert_eq!(after.revision,before.revision+1);
+        assert_eq!(after.tasks,before.tasks,"checkpoint cannot change any task/dependency/attempt field");
+        assert_eq!(result["checkpoint_count"],1);
+        assert_eq!(result["task"]["status"],"running");
+        assert!(lease.call_tool("append_study_task_checkpoint",&args).is_err(),"stale schedule rejected");
+        let mut next=args.clone();next["expected_schedule_revision"]=json!(after.revision);
+        let cancelled=Arc::new(make()?);
+        let rx=spawn(cancelled.clone(),next.clone());
+        cancelled.revoke();
+        assert!(rx.recv_timeout(Duration::from_secs(6))?.is_err());
+        assert!(!writer.poll(&mut store)?);
+        assert_eq!(store.snapshot()?,after);
+        let closing=Arc::new(make()?);
+        let rx=spawn(closing,next);
+        // Closing the board unregisters and discards queued edits. Even a
+        // racing idle fallback cannot acquire the still-held authoritative lock.
+        drop(writer);
+        assert!(rx.recv_timeout(Duration::from_secs(6))?.is_err());
+        assert_eq!(store.snapshot()?,after);
+        store.finish(&id,&run,TaskStatus::Succeeded,"Reviewed output")?;
+        let finished=store.snapshot()?;
+        let root=store.root().to_path_buf();
+        drop(store);
+        let reopened=StudyStore::open(&root)?;
+        assert_eq!(reopened.snapshot()?,finished);
+        assert!(reopened.snapshot()?.tasks.iter().find(|t|t.id==dependent).unwrap().blocked_by.is_empty());
+        let events=reopened.history(0,100)?;
+        assert_eq!(events.iter().filter(|e|e.kind=="checkpoint").count(),1);
+        Ok(())
+    }
+    #[test]
+    fn live_review_pins_writer_and_rejects_changed_head_without_fallback() -> Result<()> {
+        use crate::study_scheduler::LiveCheckpointWriter;
+        use std::{sync::mpsc, thread, time::Duration};
+        let (_tmp,project,mut store)=setup()?;
+        let id=store.add_task(spec("first",vec![]))?;
+        let other=store.add_task(spec("other",vec![]))?;
+        let mut writer=LiveCheckpointWriter::register(&store)?;
+        let names=BTreeSet::from(["append_study_task_checkpoint".to_owned()]);
+        let start=|store:&StudyStore| -> Result<(mpsc::Receiver<()>,Arc<AtomicBool>,mpsc::Receiver<Result<Value>>)> {
+            let before=store.snapshot()?;
+            let task=before.tasks.iter().find(|t|t.id==id).unwrap();
+            let args=json!({"id":id,"expected_revision":task.revision,"expected_schedule_revision":before.revision,
+                "stage":"observation","narrative":"Must not commit stale review","blockers":[],"sources":[]});
+            let (notified,entered)=mpsc::sync_channel(1);
+            let gate=Arc::new(AtomicBool::new(false));let release=gate.clone();
+            let lease=StudyTodoReview::prepare(&project,"live",&names)?.approve(true,move|r|{
+                assert_eq!(r.payload()["todo"]["writer"],"live_board");
+                let _=notified.try_send(());
+                let deadline=Instant::now()+Duration::from_secs(5);
+                while !release.load(Ordering::Acquire)&&Instant::now()<deadline{thread::sleep(Duration::from_millis(5));}
+                Ok(release.load(Ordering::Acquire))
+            })?;
+            let (tx,rx)=mpsc::channel();
+            thread::spawn(move||{let _=tx.send(lease.call_tool("append_study_task_checkpoint",&args));});
+            Ok((entered,gate,rx))
+        };
+        let (entered,release,rx)=start(&store)?;
+        entered.recv_timeout(Duration::from_secs(5))?;
+        let revision=store.snapshot()?.tasks.iter().find(|t|t.id==other).unwrap().revision;
+        store.edit_task(&other,revision,spec("updated other",vec![]))?;
+        let before=store.snapshot()?;
+        release.store(true,Ordering::Release);
+        let deadline=Instant::now()+Duration::from_secs(6);
+        loop{
+            assert!(!writer.poll(&mut store)?);
+            if let Ok(result)=rx.try_recv(){assert!(result.is_err(),"old exact head cannot publish");break;}
+            ensure!(Instant::now()<deadline,"stale checkpoint did not reject");
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert_eq!(store.snapshot()?,before);
+        let (entered,release,rx)=start(&store)?;
+        entered.recv_timeout(Duration::from_secs(5))?;
+        let root=store.root().to_owned();
+        // Board and its writer are gone before owner decision returns, but
+        // the review pins the original route. No late idle fallback.
+        drop(writer);drop(store);
+        release.store(true,Ordering::Release);
+        assert!(rx.recv_timeout(Duration::from_secs(6))?.is_err());
+        let reopened=StudyStore::open(&root)?;
+        assert_eq!(reopened.snapshot()?,before);
+        assert!(!reopened.history(0,100)?.iter().any(|e|e.kind=="checkpoint"));
         Ok(())
     }
     #[test]

@@ -1344,6 +1344,10 @@
     "compact": "网页",
     "full": "网页"
   },
+  "citation.external-mxc-unavailable": {
+    "compact": "停用",
+    "full": "外部 Pandoc 暂不可用（需要 MXC 沙箱）"
+  },
   "citation-native": {
     "compact": "内置",
     "full": "使用内置 CSL"
@@ -9353,7 +9357,7 @@
   },
   "study.task.grant-mutation-hint": {
     "compact": "说明",
-    "full": "此处项目和文献工具只读。工作区每次变更都需单独授权。"
+    "full": "文献只读。工作区变更和检查点均需单独授权。"
   },
   "study.task.grant-review": {
     "compact": "审查",
@@ -9377,7 +9381,7 @@
   },
   "study.task.granted-scope-value": {
     "compact": "范围",
-    "full": "只为本次任务授予精确审查的原生工具。项目与文献只读；工作区变更需单独授权。禁止 ACP 直接文件、终端和 MCP；临时工作目录不是操作系统沙箱。"
+    "full": "只为本次任务授予精确审查的原生工具。文献只读；工作区变更和检查点需单独授权。禁止 ACP 直接文件、终端和 MCP；临时工作目录不是操作系统沙箱。"
   },
   "research.public.scope": {
     "full": "公共检索",
@@ -9634,5 +9638,77 @@
   "study.agent.no-profiles": {
     "full": "暂无可用配置",
     "compact": "暂无"
+  },
+  "tag.filter.first": {
+    "compact": "首页",
+    "full": "返回标签首页"
+  },
+  "tag.filter.title": {
+    "compact": "标签",
+    "full": "按标签筛选文献"
+  },
+  "tag.filter.lookup": {
+    "compact": "查找",
+    "full": "查找标签"
+  },
+  "tag.filter.shown": {
+    "compact": "当前",
+    "full": "当前展示搜索结果中的不重复文献数，并非完整搜索总数"
+  },
+  "tag.filter.units": {
+    "compact": "文献",
+    "full": "符合筛选条件的不重复文献"
+  },
+  "tag.filter.reset": {
+    "compact": "重置",
+    "full": "清除侧栏选中标签"
+  },
+  "tag.filter.next": {
+    "compact": "下页",
+    "full": "下一页标签"
+  },
+  "tag.filter.retry": {
+    "compact": "重试",
+    "full": "重新加载当前标签筛选"
+  },
+  "tag.filter.loading": {
+    "compact": "加载",
+    "full": "加载标签"
+  },
+  "tag.filter.empty": {
+    "compact": "暂无",
+    "full": "没有匹配的标签"
+  },
+  "tag.filter.unavailable": {
+    "compact": "失效",
+    "full": "标签统计不可用，请重试"
+  },
+  "tag.filter.busy": {
+    "compact": "忙碌",
+    "full": "请等待当前操作完成"
+  },
+  "tag.filter.invalid": {
+    "compact": "无效",
+    "full": "标签无效或查询上下文缺失"
+  },
+  "tag.filter.limit": {
+    "compact": "上限",
+    "full": "最多选择 64 个精确筛选项"
+  },
+  "tag.filter.results": {
+    "compact": "结果",
+    "full": "检索结果"
+  },
+  "tag.filter.library": {
+    "compact": "文献",
+    "full": "全部文献"
+  },
+  "tag.filter.searching": {
+    "compact": "检索",
+    "full": "检索中"
+  },
+  "tag.filter.no-items": {
+    "compact": "暂无",
+    "full": "没有文献"
   }
 }

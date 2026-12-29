@@ -84,6 +84,55 @@ fn header(request: &Request, name: &str) -> Option<String> {
         .find(|h| h.field.as_str().as_str().eq_ignore_ascii_case(name))
         .map(|h| h.value.as_str().to_owned())
 }
+/// Exact, bounded reference labels for editing a previously linked cluster.
+/// This is not an item export API: only live ID/title/revision are returned.
+fn item_labels(reader: &LibraryReader, url: &Url) -> Result<Value> {
+    let pairs = url.query_pairs().collect::<Vec<_>>();
+    if pairs.iter().any(|(key, _)| key == "id") {
+        ensure!(
+            !pairs.is_empty() && pairs.len() <= 128 && pairs.iter().all(|(key, _)| key == "id"),
+            "exact item identity lookup requires 1–128 id parameters only"
+        );
+        let mut seen = BTreeSet::new();
+        let mut items = Vec::with_capacity(pairs.len());
+        let mut unavailable = vec![];
+        for (_, id) in pairs {
+            ensure!(
+                id.len() == 36
+                    && id.bytes().enumerate().all(|(i, b)| {
+                        if matches!(i, 8 | 13 | 18 | 23) {
+                            b == b'-'
+                        } else {
+                            b.is_ascii_digit() || matches!(b, b'a'..=b'f')
+                        }
+                    })
+                    && seen.insert(id.clone()),
+                "invalid or duplicate exact item identity"
+            );
+            match reader.load(&id) {
+                Ok(item) if !item.deleted => items.push(json!({
+                    "id":item.id,"title":item.title,"revision":item.revision
+                })),
+                // Do not reveal a tombstone or unrelated native path to the
+                // document adapter. An unresolved reference can be removed
+                // explicitly in the draft; it is never silently substituted.
+                _ => unavailable.push(id.into_owned()),
+            }
+        }
+        return Ok(json!({"items":items,"unavailable":unavailable}));
+    }
+    let q = pairs
+        .iter()
+        .find(|(key, _)| key == "q")
+        .map(|(_, value)| value.as_ref())
+        .unwrap_or("");
+    ensure!(q.len() <= 4096, "search too long");
+    reader.search(q).map(|items| {
+        json!({"items":items.into_iter().take(100)
+        .map(|i|json!({"id":i.id,"title":i.title,"revision":i.revision})).collect::<Vec<_>>()})
+    })
+}
+
 fn handle(
     mut req: Request,
     reader: &LibraryReader,
@@ -157,20 +206,10 @@ fn handle(
     }
     let result: Result<Value> = match (req.method(), path) {
         (&Method::Get, "/v1/status") => Ok(
-            json!({"api_version":API_VERSION,"ready":true,"citation_backend":backend.capabilities()}),
+            json!({"api_version":API_VERSION,"ready":true,"citation_backend":backend.capabilities(),"item_lookup_by_id":true}),
         ),
         (&Method::Get, "/v1/styles") => Ok(json!({"styles":list_styles()})),
-        (&Method::Get, "/v1/items") => {
-            let q = url
-                .query_pairs()
-                .find(|(k, _)| k == "q")
-                .map(|(_, v)| v.into_owned())
-                .unwrap_or_default();
-            if q.len() > 4096 {
-                bail!("search too long")
-            };
-            reader.search(&q).map(|items|json!({"items":items.into_iter().take(100).map(|i|json!({"id":i.id,"title":i.title,"revision":i.revision})).collect::<Vec<_>>()}))
-        }
+        (&Method::Get, "/v1/items") => item_labels(reader, &url),
         (&Method::Post, "/v1/render") => {
             if !header(&req, "Content-Type")
                 .is_some_and(|s| s.split(';').next() == Some("application/json"))
@@ -252,10 +291,6 @@ pub fn serve_document_connector_with_backend(
     backend: CitationBackend,
 ) -> Result<()> {
     backend.validate()?;
-    let backend = match backend {
-        CitationBackend::Pandoc(path) => CitationBackend::Pandoc(path.canonicalize()?),
-        native => native,
-    };
     ensure!(
         port != 0 && validated_token(token),
         "nonzero port and 32–256 character random URL-safe token required"
@@ -289,19 +324,34 @@ mod tests {
     fn authenticated_document_endpoint_while_writer_open() -> Result<()> {
         let dir = tempfile::tempdir()?;
         let mut l = Library::open(dir.path())?;
-        let id = l.create("Live reference")?;
+        let id = l.create_with_metadata("Live reference", litshop_core::Metadata {
+            creators: vec!["Jane Doe".into()],
+            date: Some("2024".into()),
+            publication: Some("Fixture Journal".into()),
+            item_type: Some("journalArticle".into()),
+            ..Default::default()
+        })?;
+        let second = l.create_with_metadata("Another reference", litshop_core::Metadata {
+            creators: vec!["Alice Other".into()],
+            date: Some("2023".into()),
+            item_type: Some("book".into()),
+            ..Default::default()
+        })?;
+        let deleted = l.create("Private deleted reference")?;
+        l.delete(&deleted)?;
+        let before = [l.load(&id)?, l.load(&second)?, l.load(&deleted)?];
         let reader = LibraryReader::open(dir.path())?;
         let s = Server::http("127.0.0.1:0").map_err(|e| anyhow!("{e}"))?;
         let port = s.server_addr().to_ip().unwrap().port();
         let token = "local_test_token_123456789012345678901234";
         let thread = std::thread::spawn(move || -> Result<()> {
-            for _ in 0..3 {
+            for _ in 0..9 {
                 let r = s.recv()?;
                 handle(r, &reader, token, port, false, &CitationBackend::Native)?;
             }
             Ok(())
         });
-        let client = reqwest::blocking::Client::new();
+        let client = reqwest::blocking::Client::builder().timeout(std::time::Duration::from_secs(10)).build()?;
         let base = format!("http://127.0.0.1:{port}");
         assert_eq!(client.get(format!("{base}/v1/items")).send()?.status(), 401);
         let res = client
@@ -310,106 +360,103 @@ mod tests {
             .send()?
             .json::<Value>()?;
         assert_eq!(res["items"][0]["id"], id);
-        let req = json!({"api_version":1,"document_id":"fixture","document_revision":1,"style":"ieee","clusters":[{"id":"insert","items":[{"unit_id":id}]}]});
-        let render = client
-            .post(format!("{base}/v1/render"))
+        let missing = "00000000-0000-4000-8000-000000000099";
+        let exact = client
+            .get(format!(
+                "{base}/v1/items?id={second}&id={deleted}&id={missing}&id={id}"
+            ))
             .bearer_auth(token)
-            .json(&req)
             .send()?
             .json::<Value>()?;
+        assert_eq!(exact["items"][0]["id"], second);
+        assert_eq!(exact["items"][1]["id"], id);
+        assert_eq!(exact["unavailable"], json!([deleted, missing]));
+        assert!(!exact.to_string().contains("Private deleted reference"));
+        assert_eq!(
+            client
+                .get(format!("{base}/v1/items?id={id}&id={id}"))
+                .bearer_auth(token)
+                .send()?
+                .status(),
+            422
+        );
+        assert_eq!(
+            client
+                .get(format!("{base}/v1/items?id={id}&q=Live"))
+                .bearer_auth(token)
+                .send()?
+                .status(),
+            422
+        );
+        // Actual native CSL, not a synthetic text generator: one stable
+        // cluster, independent locator types, Unicode literal affixes and
+        // exact native revision mapping. A later edit uses the same identity.
+        let mut req = json!({"api_version":1,"document_id":"fixture","document_revision":1,"style":"apa","locale":"en-US","clusters":[{"id":"insert","prefix":"参见 <&> ","suffix":"（综述）","items":[{"unit_id":id,"locator":"42","label":"page"},{"unit_id":second,"locator":"7","label":"chapter"}]}]});
+        let post = |request: &Value| -> Result<reqwest::blocking::Response> {
+            Ok(client.post(format!("{base}/v1/render")).bearer_auth(token).json(request).send()?)
+        };
+        let render = post(&req)?.error_for_status()?.json::<Value>()?;
         assert_eq!(render["document_id"], "fixture");
         assert_eq!(render["clusters"][0]["id"], "insert");
+        assert_eq!(render["document_revision"],1);
+        let plain = render["clusters"][0]["text"]["plain"].as_str().unwrap();
+        let html = render["clusters"][0]["text"]["html"].as_str().unwrap();
+        assert!(plain.starts_with("参见 <&> ") && plain.ends_with("（综述）"),"{plain}");
+        for part in ["Doe","Other","42","7"] { assert!(plain.contains(part),"{plain}"); }
+        assert!(html.starts_with("参见 &lt;&amp;&gt; ") && html.ends_with("（综述）"),"{html}");
+        assert_eq!(render["unit_revisions"][&id],before[0].revision);
+        assert_eq!(render["unit_revisions"][&second],before[1].revision);
+        assert_eq!(render["unit_revisions"].as_object().unwrap().len(),2);
+        assert_eq!(render["bibliography"].as_array().unwrap().len(),2);
+        req["document_revision"]=json!(2);
+        req["clusters"][0]["items"]=json!([{"unit_id":second,"locator":"8","label":"chapter"},{"unit_id":id,"locator":"43","label":"page"}]);
+        let edited = post(&req)?.error_for_status()?.json::<Value>()?;
+        assert_eq!(edited["document_revision"],2);
+        assert_eq!(edited["clusters"].as_array().unwrap().len(),1);
+        assert_eq!(edited["clusters"][0]["id"],"insert");
+        let revised=edited["clusters"][0]["text"]["plain"].as_str().unwrap();
+        for part in ["Doe","Other","43","8"] { assert!(revised.contains(part),"{revised}"); }
+        assert!(revised.starts_with("参见 <&> ") && revised.ends_with("（综述）"));
+        assert_eq!(edited["unit_revisions"],render["unit_revisions"]);
+        assert_eq!(edited["bibliography"],render["bibliography"]);
+        // A tombstone and a missing unit must both fail the native render,
+        // even though the deleted unit's historical title is still retained.
+        for unavailable in [deleted.as_str(),missing] {
+            req["clusters"][0]["items"]=json!([{"unit_id":unavailable}]);
+            let response=post(&req)?;
+            assert_eq!(response.status(),422);
+            let error=response.json::<Value>()?;
+            assert!(!error.to_string().contains("Private deleted reference"));
+            assert!(error.get("clusters").is_none());
+        }
+        for original in before {
+            assert_eq!(serde_json::to_value(l.load(&original.id)?)?,serde_json::to_value(&original)?);
+            l.verify_unit(&original.id)?;
+        }
         thread.join().unwrap()?;
         Ok(())
     }
 
     #[test]
-    #[ignore = "requires explicitly trusted LIT_TEST_PANDOC executable"]
-    fn actual_operator_selected_backend_http_and_empty_refresh() -> Result<()> {
-        let path = std::path::PathBuf::from(
-            std::env::var_os("LIT_TEST_PANDOC").context("trusted LIT_TEST_PANDOC required")?,
-        );
-        let backend = CitationBackend::Pandoc(path);
-        backend.validate()?;
+    fn external_backend_refused_before_connector_start() -> Result<()> {
         let dir = tempfile::tempdir()?;
-        let mut library = Library::open(dir.path())?;
-        let id = library.create_with_metadata(
-            "Local interval",
-            litshop_core::Metadata {
-                creators: vec!["Jane Doe".into()],
-                date: Some("2022-11/2023-02-03".into()),
-                publication: Some("Fixture Journal".into()),
-                item_type: Some("article-journal".into()),
-                ..Default::default()
-            },
-        )?;
-        let revision = library.load(&id)?.revision;
-        let reader = LibraryReader::open(dir.path())?;
-        let server = Server::http("127.0.0.1:0").map_err(|e| anyhow!("{e}"))?;
-        let port = server.server_addr().to_ip().unwrap().port();
-        let token = "local_test_token_123456789012345678901234";
-        let worker = std::thread::spawn(move || -> Result<()> {
-            for _ in 0..5 {
-                handle(server.recv()?, &reader, token, port, false, &backend)?;
-            }
-            Ok(())
-        });
-        let client = reqwest::blocking::Client::new();
-        let base = format!("http://127.0.0.1:{port}");
-        assert_eq!(
-            client.get(format!("{base}/v1/status")).send()?.status(),
-            401
-        );
-        let status = client
-            .get(format!("{base}/v1/status"))
-            .bearer_auth(token)
-            .send()?
-            .json::<Value>()?;
-        assert_eq!(status["citation_backend"]["engine"], "pandoc");
-        assert_eq!(status["citation_backend"]["date_intervals"], true);
-        assert!(!status.to_string().contains("executable"));
-        let mut request = json!({"api_version":1,"document_id":"office-interval","document_revision":8,"style":"apa","locale":"en-US","clusters":[{"id":"c1","items":[{"unit_id":id,"locator":"42"}]}]});
-        request["pandoc"] = json!("/untrusted/document/executable");
-        let injected = client
-            .post(format!("{base}/v1/render"))
-            .bearer_auth(token)
-            .json(&request)
-            .send()?;
-        assert_eq!(injected.status(), 422);
-        assert!(injected.text()?.contains("server operator"));
-        request.as_object_mut().unwrap().remove("pandoc");
-        let response = client
-            .post(format!("{base}/v1/render"))
-            .bearer_auth(token)
-            .json(&request)
-            .send()?;
-        assert_eq!(response.status(), 200);
-        let output: Value = response.json()?;
-        assert_eq!(
-            output["clusters"][0]["text"]["plain"],
-            "(Doe, 2022–2023, p. 42)"
-        );
-        assert_eq!(output["unit_revisions"][&id], revision);
-        assert!(output["bibliography"][0]["text"]["html"]
-            .as_str()
-            .unwrap()
-            .contains("<i>Fixture Journal</i>"));
-        request["document_revision"] = json!(9);
-        request["clusters"] = json!([]);
-        let cleared = client
-            .post(format!("{base}/v1/render"))
-            .bearer_auth(token)
-            .json(&request)
-            .send()?;
-        assert_eq!(cleared.status(), 200);
-        let cleared: Value = cleared.json()?;
-        assert_eq!(cleared["clusters"], json!([]));
-        assert_eq!(cleared["bibliography"], json!([]));
-        assert_eq!(cleared["document_revision"], 9);
-        assert_eq!(library.load(&id)?.revision, revision);
-        library.verify_unit(&id)?;
-        worker.join().unwrap()?;
-        println!("Actual authenticated local HTTP citeproc: exact interval/locator and italic bibliography, immutable unit, document executable injection denied, empty refresh clears last bibliography");
+        let configured = dir.path().join("configured-pandoc");
+        fs::write(&configured,b"unused")?;
+        // The root and TLS paths intentionally do not exist. Fail before
+        // binding the port, touching an executable, or reading any source.
+        let backend=CitationBackend::Pandoc(configured.clone());
+        let error=serve_document_connector_with_backend(
+            &dir.path().join("missing-library"),17654,
+            "local_test_token_123456789012345678901234",
+            Some((&dir.path().join("missing-cert"),&dir.path().join("missing-key"))),
+            backend.clone(),
+        ).unwrap_err();
+        assert!(error.to_string().contains("MXC sandbox containment"));
+        let capability=backend.capabilities();
+        assert_eq!(capability["available"],false);
+        assert_eq!(capability["reason"],"mxc_required");
+        assert!(!capability.to_string().contains("configured-pandoc"));
+        assert_eq!(fs::read(configured)?,b"unused");
         Ok(())
     }
 }

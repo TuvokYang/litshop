@@ -1344,6 +1344,10 @@
     "compact": "Web",
     "full": "Web"
   },
+  "citation.external-mxc-unavailable": {
+    "compact": "Unavailable",
+    "full": "External Pandoc unavailable (requires MXC sandbox)"
+  },
   "citation-native": {
     "compact": "Native",
     "full": "Use the built-in CSL processor"
@@ -9353,7 +9357,7 @@
   },
   "study.task.grant-mutation-hint": {
     "compact": "Review",
-    "full": "Project and literature tools are read-only here. Every workspace mutation requires its own approval."
+    "full": "Literature is read-only. Each workspace mutation or checkpoint requires separate approval."
   },
   "study.task.grant-review": {
     "compact": "Review",
@@ -9377,7 +9381,7 @@
   },
   "study.task.granted-scope-value": {
     "compact": "Scope",
-    "full": "Only these exact reviewed native tools are granted for one attempt. Project and literature are read-only; workspace mutations require separate approval. Direct ACP filesystem, terminal and MCP are disabled. Temporary working directory is not an OS sandbox."
+    "full": "Only these exact reviewed native tools are granted for one attempt. Literature is read-only; workspace mutations and checkpoints require separate approval. Direct ACP filesystem, terminal and MCP are disabled. Temporary working directory is not an OS sandbox."
   },
   "research.public.scope": {
     "full": "Public literature search",
@@ -9634,5 +9638,77 @@
   "study.agent.no-profiles": {
     "full": "No enabled saved profiles",
     "compact": "Empty"
+  },
+  "tag.filter.first": {
+    "compact": "First",
+    "full": "Return to first tag page"
+  },
+  "tag.filter.title": {
+    "compact": "Tags",
+    "full": "Filter literature by tags"
+  },
+  "tag.filter.lookup": {
+    "compact": "Find",
+    "full": "Find tags"
+  },
+  "tag.filter.shown": {
+    "compact": "Shown",
+    "full": "Distinct literature in displayed search hits; not the whole query"
+  },
+  "tag.filter.units": {
+    "compact": "Items",
+    "full": "Distinct matching literature units"
+  },
+  "tag.filter.reset": {
+    "compact": "Reset",
+    "full": "Clear sidebar tag selection"
+  },
+  "tag.filter.next": {
+    "compact": "Next",
+    "full": "Next tag page"
+  },
+  "tag.filter.retry": {
+    "compact": "Retry",
+    "full": "Reload scoped tag counts"
+  },
+  "tag.filter.loading": {
+    "compact": "Loading",
+    "full": "Loading tags"
+  },
+  "tag.filter.empty": {
+    "compact": "Empty",
+    "full": "No matching tags"
+  },
+  "tag.filter.unavailable": {
+    "compact": "Unavailable",
+    "full": "Tag counts unavailable; retry"
+  },
+  "tag.filter.busy": {
+    "compact": "Busy",
+    "full": "Wait for the current operation"
+  },
+  "tag.filter.invalid": {
+    "compact": "Invalid",
+    "full": "Invalid tag or missing query context"
+  },
+  "tag.filter.limit": {
+    "compact": "Limit",
+    "full": "At most 64 typed facet values"
+  },
+  "tag.filter.results": {
+    "compact": "Results",
+    "full": "Search results"
+  },
+  "tag.filter.library": {
+    "compact": "Library",
+    "full": "All literature"
+  },
+  "tag.filter.searching": {
+    "compact": "Searching",
+    "full": "Searching"
+  },
+  "tag.filter.no-items": {
+    "compact": "Empty",
+    "full": "No literature"
   }
 }

@@ -9,12 +9,12 @@ const STATUS_KEYS={"Capture exceeds connector request limit":"captureWireLimit",
 const PENDING_KEY='lit_pending_capture_v1';
 const SCOPE=/^[a-f0-9]{64}$/i;
 const OP=/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
-let pending=null,pendingBody=null,busy=false,articlePicker=null;
+let pending=null,pendingBody=null,busy=false,articlePicker=null,providerPreview=null;
 function config(){const port=Number(byId('port').value);const token=byId('token').value.trim();if(!Number.isInteger(port)||port<1||port>65535)throw Error('Invalid connector port');if(!/^[A-Za-z0-9_-]{32,256}$/.test(token))throw Error('A random connector token of 32+ URL-safe characters is required');return {port,token};}
 function pendingValid(p){return !!p&&OP.test(p.operation_id)&&SCOPE.test(p.scope)&&SCOPE.test(p.request_sha256)&&Number.isInteger(p.port)&&p.port>=1&&p.port<=65535;}
 function refreshPending(){byId('pending_controls').hidden=!pending;}
-function updateArticlePdf(){const box=byId('article_pdf'),select=byId('article_select');if(!box||!select)return;const value=select.value;const picked=articlePicker&&/^(0|[1-9]\d*)$/.test(value)?articlePicker.records[Number(value)]:null;box.disabled=busy||!picked?.associated_pdf;if(!picked?.associated_pdf)box.checked=false;}
-function setBusy(value){busy=value;for(const id of ['save','check','forget','recover','discard','browser_preview','browser_share','browser_clear','browser_cancel'])if(byId(id))byId(id).disabled=value;if(byId('article_select'))byId('article_select').disabled=value;updateArticlePdf();}
+function updateArticlePdf(){const box=byId('article_pdf'),select=byId('article_select');if(!box||!select)return;const value=select.value;const picked=articlePicker&&/^(0|[1-9]\d*)$/.test(value)?articlePicker.records[Number(value)]:null;box.disabled=busy||!picked?.associated_pdf;if(byId('article_pdf_option'))byId('article_pdf_option').hidden=!!articlePicker&&!!providerName(articlePicker.url);if(!picked?.associated_pdf)box.checked=false;}
+function setBusy(value){busy=value;for(const id of ['save','check','forget','recover','discard','browser_preview','browser_share','browser_clear','browser_cancel','provider_confirm','provider_cancel','provider_open','provider_file'])if(byId(id))byId(id).disabled=value;if(byId('article_select'))byId('article_select').disabled=value;updateArticlePdf();}
 function clearArticlePicker(){articlePicker=null;const box=byId('article_picker');if(box)box.hidden=true;const options=byId('page_options');if(options)options.hidden=false;updateArticlePdf();}
 function showArticlePicker(tab,records){
   const box=byId('article_picker'),select=byId('article_select');if(!box||!select||!Array.isArray(records)||records.length<2||records.length>32)return false;
@@ -60,6 +60,13 @@ async function init(){
     else {pending=c[PENDING_KEY];status('Previous save may already be committed. Check it before saving a different page.');}
   }
   refreshPending();
+  if(byId('provider_hint')){
+    const tab=(await api.tabs.query({active:true,currentWindow:true}))[0];
+    if(providerName(tab?.url)){
+      byId('provider_hint').hidden=false;byId('page_options').hidden=true;
+      byId('save').textContent=msg('providerPreviewButton','Review');
+    }
+  }
 }
 async function rememberPending(record){if(!pendingValid(record))throw Error('Invalid capture retry identity');await api.storage.local.set({[PENDING_KEY]:record});pending=record;refreshPending();}
 async function clearPending(){await api.storage.local.remove(PENDING_KEY);pending=null;pendingBody=null;refreshPending();}
@@ -214,12 +221,102 @@ if(byId('browser_preview')){
     status(msg('browserCleared','Shared page revoked.'));
   }));
 }
+// IEEE/CNKI are always ordinary user-driven browser workflows. No hidden
+// requests to provider endpoints, including PDF viewers. Preview is local to
+// this popup and a normal file picker transfers only the selected PDF bytes.
+function providerName(raw){
+  try{const u=new URL(raw),h=u.hostname.toLowerCase().replace(/\.$/,'');
+    if(/(?:^|\.)cnki\.net$/.test(h))return 'CNKI';
+    if(/(?:^|\.)ieee\.org$/.test(h))return 'IEEE';
+  }catch{}return null;
+}
+function stableProviderIdentity(data){
+  if(/^10\.\d{4,9}\/[^\s]+$/i.test(data.metadata?.DOI||''))return true;
+  try{const u=new URL(data.url);if(u.hostname==='ieeexplore.ieee.org'&&/^\/document\/\d{1,20}$/.test(u.pathname))return true;
+    return /(?:^|\.)cnki\.net$/.test(u.hostname)&&/^\/(?:detail\/detail\.aspx|kcms\/detail\/detail\.aspx|article\/abstract|kcms2\/article\/abstract)\/?$/i.test(u.pathname)&&!!u.searchParams.get('filename')&&!!(u.searchParams.get('dbcode')||u.searchParams.get('dbname'));
+  }catch{return false;}
+}
+function clearProviderPreview(){
+  providerPreview=null;
+  if(byId('provider_review'))byId('provider_review').hidden=true;
+  if(byId('provider_file'))byId('provider_file').value='';
+  if(byId('provider_link'))byId('provider_link').textContent='';
+  if(byId('save'))byId('save').hidden=false;
+  if(byId('page_options')&&!articlePicker)byId('page_options').hidden=byId('provider_hint')?.hidden===false;
+  if(byId('article_picker')&&articlePicker)byId('article_picker').hidden=false;
+}
+function showProviderPreview(tab,data,info,picked){
+  if(!byId('provider_review')||info.provider_capture_review!==true||typeof info.capture_collection!=='string'&&info.capture_collection!==null)throw Error(msg('providerUpdate','Update the desktop connector before reviewing provider captures.'));
+  if(typeof data.provider_document_epoch!=='number'||!Number.isFinite(data.provider_document_epoch))throw Error(msg('providerChanged','Article changed. Preview it again.'));
+  if(data.html||data.selection||data.resources?.length||data.pdf||providerName(data.url)!==providerName(tab.url))throw Error(msg('providerChanged','Article changed. Preview it again.'));
+  const {provider_pdf_link,provider_document_epoch,...body}=data;
+  providerPreview={tab:{id:tab.id,url:tab.url},raw:data,body,picked,scope:info.capture_scope,collection:info.capture_collection,link:provider_pdf_link||null};
+  byId('provider_review').hidden=false;byId('save').hidden=true;byId('page_options').hidden=true;if(byId('article_picker'))byId('article_picker').hidden=true;
+  const m=data.metadata||{},authors=Array.isArray(m.author)?m.author.map(a=>a.literal||[a.given,a.family].filter(Boolean).join(' ')).join('; '):'';
+  const localizedUnknown=msg('providerUnknown','Unknown');
+  const complete=stableProviderIdentity(data)&&authors&&m.date;
+  const confidence=complete?msg('providerStrong','Strong identifiers'):msg('providerPartial','Partial metadata');
+  const rows=[data.title,providerName(tab.url)+' · '+(m.provider_evidence||localizedUnknown)+' · '+confidence,authors||localizedUnknown,m.date||localizedUnknown,m.DOI||localizedUnknown,m['container-title']||'',data.url].filter(Boolean);
+  byId('provider_exact').textContent=JSON.stringify(m,null,2);
+  byId('provider_details').textContent=rows.join('\n');
+  byId('provider_destination').textContent=msg('providerDestination','Collection: '+(info.capture_collection??msg('providerLibrary','Library')),info.capture_collection??msg('providerLibrary','Library'));
+  byId('provider_duplicate').textContent=stableProviderIdentity(data)?msg('providerExactDuplicate','Exact identifiers checked on save; existing literature is never overwritten.'):msg('providerUnknownDuplicate','No exact identifier; duplicate status unknown. Check the title before saving.');
+  byId('provider_link').textContent=provider_pdf_link||'';
+  byId('provider_open').hidden=!provider_pdf_link;
+  status(msg('providerReview','Review bibliographic fields, select a normally downloaded PDF if desired, then save.'));
+}
+async function providerActive(preview){
+  const [tab]=await api.tabs.query({active:true,currentWindow:true});
+  if(tab?.id!==preview.tab.id||tab.url!==preview.tab.url)throw Error(msg('providerChanged','Article changed. Preview it again.'));
+  const args=preview.picked?[false,tab.url,false,JSON.stringify(preview.picked)]:[false,tab.url,false];
+  const result=(await api.scripting.executeScript({target:{tabId:tab.id},func:collectPage,args}))[0]?.result;
+  if(!result||JSON.stringify(result)!==JSON.stringify(preview.raw))throw Error(msg('providerChanged','Article changed. Preview it again.'));
+  const [final]=await api.tabs.query({active:true,currentWindow:true});
+  if(final?.id!==tab.id||final.url!==tab.url)throw Error(msg('providerChanged','Article changed. Preview it again.'));
+}
+async function selectedLocalPdf(file){
+  const max=48*1024*1024;
+  if(!file||!/^.+\.pdf$/i.test(file.name||'')||!['','application/pdf'].includes(file.type)||!Number.isSafeInteger(file.size)||file.size<14||file.size>max)throw Error(msg('providerBadPdf','Choose a valid PDF up to 48 MiB.'));
+  const arr=new Uint8Array(await file.arrayBuffer());
+  const d=new TextDecoder();let end=arr.length;while(end&&[0,9,10,13,32].includes(arr[end-1]))end--;
+  if(arr.byteLength!==file.size||!/^%PDF-(?:1\.[0-7]|2\.0)[\r\n]$/.test(d.decode(arr.subarray(0,9)))||d.decode(arr.subarray(Math.max(0,end-5),end))!=='%%EOF')throw Error(msg('providerBadPdf','Choose a valid PDF up to 48 MiB.'));
+  const digest=new Uint8Array(await crypto.subtle.digest('SHA-256',arr));
+  let binary='';for(let i=0;i<arr.length;i+=32768)binary+=String.fromCharCode(...arr.subarray(i,i+32768));
+  return {mime:'application/pdf',sha256:[...digest].map(x=>x.toString(16).padStart(2,'0')).join(''),data_base64:btoa(binary)};
+}
+if(byId('provider_confirm')){
+  byId('provider_cancel').addEventListener('click',()=>clearProviderPreview());
+  byId('provider_open').addEventListener('click',()=>runAction(async()=>{
+    const p=providerPreview;if(!p?.link)return;await providerActive(p);
+    // Exactly the visible reviewed URL, one owner click, normal browser tab.
+    // No browser scripting, request interception, redirects followed by us,
+    // cookie extraction or access-parameter reconstruction.
+    await api.tabs.create({url:p.link,active:true});
+    clearProviderPreview();
+  }));
+  byId('provider_confirm').addEventListener('click',()=>runAction(async()=>{
+    const p=providerPreview;if(!p)return;
+    const c=config(),info=await authenticatedStatus(c);
+    if(info.provider_capture_review!==true||info.capture_scope!==p.scope||info.capture_collection!==p.collection)throw Error(msg('providerChanged','Article or destination changed. Preview it again.'));
+    await providerActive(p);
+    const data=JSON.parse(JSON.stringify(p.body));
+    let warnings=data.warnings||[];delete data.warnings;
+    const file=byId('provider_file').files?.[0];
+    if(file){
+      if(info.pdf_capture!==true)throw Error('Update the native connector for PDF capture');
+      data.pdf=await selectedLocalPdf(file);data.metadata.provider_pdf_source='owner_selected_file';
+    }
+    await providerActive(p);
+    await submitCapture(c,info,data,warnings);
+    clearProviderPreview();
+  }));
+}
 // Some native PDF viewers prohibit content scripts. With activeTab only,
 // attempt the clicked HTTP(S) tab URL from the extension popup. Never a
 // candidate on another origin, never redirects or injected auth headers.
 async function directPdfTab(tab){
   const sameTab=async()=>{const current=await api.tabs.get(tab.id);if(current?.url!==tab.url)throw Error('The active page navigated before capture. Open the connector again on the intended page.');};await sameTab();
-  const url=new URL(tab.url);if(!['http:','https:'].includes(url.protocol)||url.username||url.password)throw Error('This page cannot be captured');url.hash='';
+  const url=new URL(tab.url);if(/(?:^|\.)(?:cnki\.net|ieee\.org)$/.test(url.hostname.toLowerCase().replace(/\.$/,'')))throw Error('Open the article page and select a normally downloaded PDF.');if(!['http:','https:'].includes(url.protocol)||url.username||url.password)throw Error('This page cannot be captured');url.hash='';
   const response=await fetch(url,{credentials:'include',redirect:'error',cache:'no-store',signal:AbortSignal.timeout(45000)});
   const max=48*1024*1024;
   if(response.status!==200||(response.headers.get('content-type')||'').split(';')[0].trim().toLowerCase()!=='application/pdf'||Number(response.headers.get('content-length'))>max)throw Error('Direct PDF is not accessible');
@@ -254,10 +351,11 @@ async function collectPage(offline,expectedUrl=null,wantPdf=false,selectedArticl
   const directProviderPdf=(document.contentType||'').toLowerCase().split(';')[0]==='application/pdf';
   if(manualProvider){
     const challengeRoute=/(?:^|[./_-])(?:login|logon|signin|sign-in|sso|passport|oauth|captcha|challenge|verify|verification)(?:[./_-]|$)/i;
-    if(challengeRoute.test(providerHost+providerUrl.pathname)||document.querySelector('input[type="password"],input[autocomplete="one-time-code"]'))return {capture_error:'provider_article_required'};
+    let decodedPath='';try{decodedPath=decodeURIComponent(providerUrl.pathname);}catch{return {capture_error:'provider_article_required'};}
+    if(providerUrl.protocol!=='https:'||providerUrl.username||providerUrl.password||providerUrl.port||directProviderPdf||decodedPath.toLowerCase().endsWith('.pdf')||challengeRoute.test(providerHost+decodedPath)||document.querySelector('input[type="password"],input[autocomplete="one-time-code"],[data-sitekey],[id*="captcha" i],[class*="captcha" i],iframe[src*="captcha" i]'))return {capture_error:'provider_article_required'};
     // Never retain the authenticated site shell, account widgets, hidden
     // delivery links or challenge markup as an offline snapshot.
-    offline=false;
+    offline=false;wantPdf=false;
   }
   const selectedText=manualProvider?null:globalThis.getSelection()?.toString().slice(0,256*1024)||null;
   const MAX_RESOURCE=16*1024*1024;let TOTAL=32*1024*1024,bytes=0,nextAsset=0;const deadline=Date.now()+60000;const warnings=[];const resources=[];const cache=new Map();
@@ -281,19 +379,24 @@ async function collectPage(offline,expectedUrl=null,wantPdf=false,selectedArticl
   if(pageUrl.hash&&/(?:token|secret|password|auth|session)=/i.test(pageUrl.hash))redacted=true;
   pageUrl.hash='';
   if(manualProvider){
-    // CNKI detail URLs may carry stable bibliographic coordinates; retain
-    // only these strictly typed identifiers. Remove all other parameters
-    // (including unknown or signed access/session locators).
-    const cnki=/(?:^|\.)cnki\.net$/.test(providerHost);
-    for(const key of [...pageUrl.searchParams.keys()]){
-      const values=pageUrl.searchParams.getAll(key);
-      if(!cnki||!['dbname','dbcode','filename'].includes(key.toLowerCase())||values.length!==1||!/^[A-Za-z0-9_-]{1,128}$/.test(values[0])){
-        pageUrl.searchParams.delete(key);redacted=true;
-      }
+    const stableIeee=providerHost==='ieeexplore.ieee.org'&&/^\/document\/\d{1,20}\/?$/.test(pageUrl.pathname);
+    const stableCnki=/(?:^|\.)cnki\.net$/.test(providerHost)&&/^\/(?:detail\/detail\.aspx|kcms\/detail\/detail\.aspx|article\/abstract|kcms2\/article\/abstract)\/?$/i.test(pageUrl.pathname);
+    // Evaluate all original recognized coordinates together. Never remove
+    // same-case duplicates first and accidentally promote a differently
+    // cased third value to a stable record identity. An invalid or repeated
+    // coordinate prevents fallback to another key (including dbname).
+    const grouped=new Map();let ambiguous=false;
+    for(const [raw,value] of pageUrl.searchParams){
+      const key=raw.toLowerCase();
+      if(!stableCnki||!['dbname','dbcode','filename'].includes(key)){redacted=true;continue;}
+      if(grouped.has(key)||!/^[A-Za-z0-9_-]{1,128}$/.test(value)){ambiguous=true;redacted=true;}
+      grouped.set(key,value);
     }
-  }
-  if(manualProvider&&directProviderPdf){
-    pageUrl.pathname='/';pageUrl.search='';redacted=true;
+    const exactCnki=stableCnki&&!ambiguous&&grouped.has('filename')&&(grouped.has('dbcode')||grouped.has('dbname'));
+    pageUrl.search='';
+    if(stableIeee){pageUrl.pathname=pageUrl.pathname.replace(/\/$/,'');}
+    else if(exactCnki){for(const key of [...grouped.keys()].sort())pageUrl.searchParams.append(key,grouped.get(key));}
+    else{pageUrl.pathname='/';}
   }
   const publicUrl=pageUrl.href;
   if(redacted)warnings.push('Credential-like URL parameters were omitted from bibliographic metadata.');
@@ -322,7 +425,7 @@ async function collectPage(offline,expectedUrl=null,wantPdf=false,selectedArticl
   const pageTitle=normalizedTitle(meta('citation_title','dc.title','dcterms.title','og:title')||document.title);
   const explicitTitle=normalizedTitle(meta('citation_title','dc.title','dcterms.title'));
   const normalizedDoi=x=>compact(x).replace(/^https?:\/\/(?:dx\.)?doi.org\//i,'').replace(/^doi:\s*/i,'').toLowerCase();
-  const explicitDois=[...new Set(metas('citation_doi').map(normalizedDoi).filter(x=>/^10\.\d{4,9}\/[^\s]+$/.test(x)))];
+  const explicitDois=[...new Set([...metas('citation_doi'),...metas('dc.identifier'),...metas('prism.doi')].map(normalizedDoi).filter(x=>/^10\.\d{4,9}\/[^\s]+$/.test(x)))];
 
   const conflictingDoi=x=>explicitDois.length===1&&typeof x.doi==='string'&&normalizedDoi(x.doi)&&normalizedDoi(x.doi)!==explicitDois[0];
   const identityUrl=x=>{try{const raw=typeof x==='string'?x:x?.['@id'];if(typeof raw!=='string'||!raw.trim()||raw.trim().startsWith('#'))return '';const u=new URL(raw,capturedUrl);if(!['http:','https:'].includes(u.protocol)||u.username||u.password||u.hash)return '';return u.href;}catch{return '';}};
@@ -354,10 +457,10 @@ async function collectPage(offline,expectedUrl=null,wantPdf=false,selectedArticl
       const title=compact(x.headline||x.name).slice(0,4096);
       const rawDoi=normalizedDoi(x.doi);
       const doi=/^10\.\d{4,9}\/[^\s]+$/.test(rawDoi)&&rawDoi.length<=512?rawDoi:'';
-      const links=[...new Set(urls(x).filter(u=>{try{const p=new URL(u);return !p.search&&!p.hash&&u.length<=4096;}catch{return false;}}))];
+      const links=[...new Set(urls(x).filter(u=>{try{const p=new URL(u);if(manualProvider)return p.origin===providerUrl.origin&&p.protocol==='https:'&&!p.search&&!p.hash&&((providerHost==='ieeexplore.ieee.org'&&/^\/document\/\d{1,20}\/?$/.test(p.pathname))||(/(?:^|\.)cnki\.net$/.test(providerHost)&&/^\/(?:detail\/detail\.aspx|kcms\/detail\/detail\.aspx|article\/abstract|kcms2\/article\/abstract)\/?$/i.test(p.pathname)));return !p.search&&!p.hash&&u.length<=4096;}catch{return false;}}))];
       // Multiple distinct link identities are not silently resolved by rank.
       if(!title||links.length>1||(!doi&&!links.length))continue;
-      const url=links[0]||('https://doi.org/'+encodeURIComponent(doi).replace('%2F','/'));
+      const url=links[0]||(manualProvider?providerUrl.origin+'/':('https://doi.org/'+encodeURIComponent(doi).replace('%2F','/')));
       if(url===requiredUrl)continue;
       const metadata={title,URL:url,type:typeOf(x)[1]};
       if(doi)metadata.DOI=doi;
@@ -371,15 +474,16 @@ async function collectPage(offline,expectedUrl=null,wantPdf=false,selectedArticl
       if(people.length)metadata.author=people;
       const fields={'container-title':compact(x.isPartOf?.name),publisher:compact(x.publisher?.name)||compact(x.publisher),date:compact(x.datePublished)||compact(x.dateCreated),ISBN:compact(x.isbn),ISSN:compact(x.issn),page:compact(String(x.pagination??'')),volume:compact(String(x.volumeNumber??'')),issue:compact(String(x.issueNumber??''))};
       for(const [key,value] of Object.entries(fields))if(value)metadata[key]=value;
-      const data={api_version:1,title,url,html:null,selection:null,metadata,resources:[],warnings:[]};
+      if(manualProvider)metadata.provider_evidence='json-ld';
+      const data={api_version:1,title,url,html:null,selection:null,metadata,resources:[],warnings:manualProvider?['provider_metadata_only']:[],...(manualProvider&&typeof performance!=='undefined'?{provider_document_epoch:performance.timeOrigin}:{})};
       const declared=[...new Set(declaredPdfPaths(x))];
       // Also refuse paths shared by any other result, even one ineligible
       // for the picker, or identifying another article itself.
-      if(declared.length===1&&!articles.some(y=>y!==x&&(declaredPdfPaths(y).includes(declared[0])||urls(y).includes(declared[0]))))data.associated_pdf=declared[0];
+      if(!manualProvider&&declared.length===1&&!articles.some(y=>y!==x&&(declaredPdfPaths(y).includes(declared[0])||urls(y).includes(declared[0]))))data.associated_pdf=declared[0];
       // Keep popup transfers bounded; no arbitrary LD payload is returned.
       if(JSON.stringify(data).length<=32768)rows.push(data);
     }
-    return rows.filter(a=>rows.filter(b=>b.url===a.url||(a.metadata.DOI&&b.metadata.DOI===a.metadata.DOI)).length===1);
+    return rows.filter(a=>rows.filter(b=>(b.url===a.url&&(!manualProvider||a.url!==providerUrl.origin+'/'))||(a.metadata.DOI&&b.metadata.DOI===a.metadata.DOI)||a===b).length===1);
   };
   const ambiguous=()=>({capture_error:'ambiguous_articles',capture_candidates:resultRecords()});
   if(selectedArticle!==null){
@@ -406,7 +510,7 @@ async function collectPage(offline,expectedUrl=null,wantPdf=false,selectedArticl
       return data;
     }catch{return {capture_error:'article_pdf_unavailable'};}
   }
-  if(new Set(metas('citation_title').map(normalizedTitle)).size>1||explicitDois.length>1)return ambiguous();
+  if(new Set(metas('citation_title').map(normalizedTitle)).size>1||explicitDois.length>1)return manualProvider?{capture_error:'provider_identity_conflict'}:ambiguous();
   const matchesUrl=articles.filter(x=>requiredUrl&&urls(x).includes(requiredUrl));
   const matchesTitle=articles.filter(x=>pageTitle&&articleTitle(x)===pageTitle);
   let ld=candidates[0]||{};
@@ -446,11 +550,15 @@ async function collectPage(offline,expectedUrl=null,wantPdf=false,selectedArticl
   for(const[k,v]of Object.entries(fields))if(v)metadata[k]=v;
   if(meta('citation_journal_title'))metadata.type='article-journal';else if(metadata.ISBN)metadata.type='book';else if(typeOf(ld)[0]&&typeOf(ld)[1]!=='webpage')metadata.type=typeOf(ld)[1];
   if(manualProvider&&!directProviderPdf){
+    delete metadata.abstract;delete metadata.keyword;
     const explicitScholarly=!!meta('citation_title')&&(!!meta('citation_author','citation_doi','citation_journal_title','citation_isbn','citation_issn')||!!metadata.DOI);
     const structuredScholarly=articles.includes(ld)&&typeOf(ld)[0]>=8&&!!articleTitle(ld)&&(!!metadata.DOI||!!authors.length)&&
       (matchesUrl.includes(ld)||matchesTitle.includes(ld));
-    const dcScholarly=!!meta('dc.title','dcterms.title')&&!!metadata.DOI&&!!authors.length;
+    const dcScholarly=!!meta('dc.title','dcterms.title')&&!!authors.length&&(!!metadata.DOI||!!meta('dc.source','dcterms.ispartof','dc.date','dcterms.issued'));
     if(!explicitScholarly&&!structuredScholarly&&!dcScholarly)return {capture_error:'provider_article_required'};
+    metadata.provider_evidence=explicitScholarly?(structuredScholarly?'citation+json-ld':'citation'):dcScholarly?(structuredScholarly?'dublin-core+json-ld':'dublin-core'):'json-ld';
+    if(!metadata['container-title'])metadata['container-title']=meta('dc.source','dcterms.ispartof')||undefined;
+    if(metadata['container-title']===undefined)delete metadata['container-title'];
   }
   const sp=meta('citation_firstpage'),ep=meta('citation_lastpage');if(sp)metadata.page=ep?`${sp}-${ep}`:sp;else if(ld.pagination)metadata.page=compact(String(ld.pagination));
   // Keep the complete bibliographic date. The native capture parser is the
@@ -487,7 +595,11 @@ async function collectPage(offline,expectedUrl=null,wantPdf=false,selectedArticl
     }else warnings.push('pdf_unavailable');
   }
   if(manualProvider&&directProviderPdf&&!pdf)return {capture_error:'provider_article_required'};
-  if(manualProvider)warnings.push('provider_metadata_only');
+  if(manualProvider){
+    warnings.push('provider_metadata_only');
+    // No access probes or file requests. A declared safe public PDF link can
+    // only be shown for explicit browser navigation; never persisted.
+  }
   let html=null;
   if(offline&&!((document.contentType||'').toLowerCase().split(';')[0]==='application/pdf'||new URL(capturedUrl).pathname.toLowerCase().endsWith('.pdf'))){
     // A detached clone still belongs to the live page document: assigning a
@@ -563,13 +675,42 @@ async function collectPage(offline,expectedUrl=null,wantPdf=false,selectedArticl
   }
   resources.sort((a,b)=>a.path.localeCompare(b.path));
   if(location.href!==capturedUrl)throw Error('The active page navigated during capture. Open the connector again on the intended page.');
-  return {api_version:1,title:metadata.title,url:publicUrl,html,selection:selectedText,metadata,resources,...(pdf?{pdf}:{}),warnings};
+  let provider_pdf_link;
+  if(manualProvider){
+    try{
+      const declarations=[...new Set(metas('citation_pdf_url'))];
+      if(declarations.length===1){const u=new URL(declarations[0],capturedUrl);
+        const decoded=decodeURIComponent(u.pathname);
+        if(u.protocol==='https:'&&u.origin===providerUrl.origin&&!u.username&&!u.password&&!u.search&&!u.hash&&!u.port&&u.href.length<=2048&&/\.pdf$/i.test(decoded)&&!/(?:token|signature|auth|session|private|captcha|challenge|verify|login|sign-in)/i.test(decoded))provider_pdf_link=u.href;
+      }
+    }catch{}
+  }
+  return {api_version:1,title:metadata.title,url:publicUrl,html,selection:selectedText,metadata,resources,...(pdf?{pdf}:{}),...(provider_pdf_link?{provider_pdf_link}:{}),...(manualProvider&&typeof performance!=='undefined'?{provider_document_epoch:performance.timeOrigin}:{}),warnings};
 }
 byId('check').addEventListener('click',()=>runAction(async()=>{status('Checking local connector…');const c=config();await authenticatedStatus(c);status(pending?'Connected. Check previous save before another capture.':'Connected.');}));
 if(byId('article_select'))byId('article_select').addEventListener('change',()=>{if(byId('article_pdf'))byId('article_pdf').checked=false;updateArticlePdf();});
 byId('forget').addEventListener('click',()=>runAction(async()=>{await api.storage.local.remove(['token','remember_token']);byId('token').value='';byId('remember').checked=false;status('Saved token removed from this browser. Library and retry record unchanged.');}));
 byId('recover').addEventListener('click',()=>runAction(async()=>{const c=config();const info=await authenticatedStatus(c);await recoverPending(c,info);}));
 byId('discard').addEventListener('click',()=>runAction(async()=>{if(!pending)return;if(globalThis.confirm(localized('Forget this local retry record? It does not delete any saved literature unit. A later save is a distinct capture.'))){await clearPending();status('Retry record forgotten; no library data changed.');}}));
+async function submitCapture(c,info,data,warnings){
+  // Combined decoded limits are checked by native code. An unusually escaped
+  // HTML snapshot can still exceed the HTTP JSON bound; preserve PDF and
+  // metadata by omitting that optional snapshot before computing retry SHA.
+  const wireSize=()=>new TextEncoder().encode(JSON.stringify(data)).byteLength;
+  if(wireSize()>94*1024*1024&&data.html){data.html=null;data.resources=[];warnings.push('snapshot_wire_limit');}
+  if(wireSize()>94*1024*1024)throw Error('Capture exceeds connector request limit');
+  const digest=await bodyDigest(data);
+  if(pending&&digest!==pending.request_sha256)throw Error('The page, selection or resources changed since the earlier save. No new unit was created. Check the prior save or explicitly forget its retry record.');
+  const operation_id=pending?.operation_id||crypto.randomUUID();
+  // Persist only operation UUID, scope, port and digest BEFORE sending. No
+  // captured page content is written into extension storage.
+  if(!pending)await rememberPending({operation_id,scope:info.capture_scope,port:c.port,request_sha256:digest});
+  pendingBody={operation_id,data,warnings};
+  status('Saving literature unit…');
+  const result=await localRequest('capture',c,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...data,operation_id,expected_capture_scope:info.capture_scope})});
+  if(result.api_version!==1||result.capture_scope!==info.capture_scope||result.unit_id!==operation_id)throw Error('Save response identity could not be verified. Check previous save before resubmitting.');
+  await clearPending();clearArticlePicker();const omissions=warnings.filter(w=>w!=='pdf_unavailable'&&w!=='provider_metadata_only').length;status(msg('saved',`Saved ${result.unit_id}`,result.unit_id)+(data.pdf?'\n'+msg('pdfSaved','PDF saved'):warnings.includes('pdf_unavailable')?'\n'+msg('pdfUnavailable','PDF unavailable; metadata saved'):'')+(warnings.includes('provider_metadata_only')?'\n'+msg('providerMetadataOnly','Provider capture saved bibliographic metadata and any owner-selected PDF, without authenticated page markup.'):'')+(omissions?'\n'+msg('resourceOmissions',`${omissions} resources unavailable, omitted or redacted`,String(omissions)):''));
+}
 byId('save').addEventListener('click',()=>runAction(async()=>{
   const c=config();
   // Start the active-tab query at the Save click, not after the local HTTP
@@ -589,9 +730,11 @@ byId('save').addEventListener('click',()=>runAction(async()=>{
     const tab=await tabAtClick;
     if(!Number.isInteger(tab?.id)||tab.id<0||!/^https?:/.test(tab.url||''))throw Error('This page cannot be captured');
     if(picked&&(tab.id!==articlePicker.tabId||tab.url!==articlePicker.url)){clearArticlePicker();throw Error(msg('articleChanged','Article list changed. Open the connector again.'));}
-    if(wantPdf&&info.pdf_capture!==true)throw Error('Update the native connector for PDF capture');
-    try{const results=await api.scripting.executeScript({target:{tabId:tab.id},func:collectPage,args:picked?[false,tab.url,wantPdf,JSON.stringify(picked)]:[offline,tab.url,wantPdf]});data=results[0]?.result;if(!data)throw Error('Browser returned no page');}
-    catch(e){if(picked||!wantPdf)throw e;const u=new URL(tab.url);const manualProvider=/(?:^|\.)cnki\.net$/.test(u.hostname.replace(/\.$/,''))||/(?:^|\.)ieee\.org$/.test(u.hostname.replace(/\.$/,''));
+    const provider=providerName(tab.url);
+    if(wantPdf&&!provider&&info.pdf_capture!==true)throw Error('Update the native connector for PDF capture');
+    if(provider&&info.provider_capture_review!==true)throw Error(msg('providerUpdate','Update the desktop connector before reviewing provider captures.'));
+    try{const results=await api.scripting.executeScript({target:{tabId:tab.id},func:collectPage,args:picked?[false,tab.url,provider?false:wantPdf,JSON.stringify(picked)]:[provider?false:offline,tab.url,provider?false:wantPdf]});data=results[0]?.result;if(!data)throw Error('Browser returned no page');}
+    catch(e){if(provider)throw Error(msg('providerOpenArticle','Open the article page and select a normally downloaded PDF.'));if(picked||!wantPdf)throw e;const u=new URL(tab.url);const manualProvider=/(?:^|\.)cnki\.net$/.test(u.hostname.replace(/\.$/,''))||/(?:^|\.)ieee\.org$/.test(u.hostname.replace(/\.$/,''));
       // Do not refetch an ordinary authenticated provider page just because
       // its content script failed, and do not fabricate inaccessible PDF metadata.
       if(manualProvider&&!u.pathname.toLowerCase().endsWith('.pdf'))throw Error(msg('providerArticleRequired','Open the article after manual sign-in/verification, then Save.'));
@@ -603,29 +746,15 @@ byId('save').addEventListener('click',()=>runAction(async()=>{
     }}
     if(picked){const active=(await api.tabs.query({active:true,currentWindow:true}))[0];if(active?.id!==tab.id||active?.url!==tab.url){clearArticlePicker();throw Error(msg('articleChanged','Article list changed. Open the connector again.'));}}
     if(picked&&data.capture_error==='article_pdf_unavailable')throw Error(msg('articlePdfUnavailable','Selected PDF unavailable. Uncheck PDF to save metadata only.'));
-    if(picked){const {associated_pdf,...expected}=picked;const {pdf,...actual}=data;if(data.capture_error||JSON.stringify(actual)!==JSON.stringify(expected)||!!pdf!==wantPdf){clearArticlePicker();throw Error(msg('articleChanged','Article list changed. Open the connector again.'));}}
+    if(picked){const {associated_pdf,...expected}=picked;const {pdf,...actual}=data;if(data.capture_error||JSON.stringify(actual)!==JSON.stringify(expected)||!!pdf!==(provider?false:wantPdf)){clearArticlePicker();throw Error(msg('articleChanged','Article list changed. Open the connector again.'));}}
     if(data.capture_error==='ambiguous_articles'){if(showArticlePicker(tab,data.capture_candidates)){status(msg('chooseArticleHint','Select an article, then Save.'));return;}throw Error(msg('ambiguousArticles','Multiple articles found. Open the intended article and save again.'));}
-    if(data.capture_error==='provider_article_required')throw Error(msg('providerArticleRequired','Open the article after manual sign-in/verification, then Save.'));
+    if(data.capture_error==='provider_article_required')throw Error(msg('providerOpenArticle','Open the article page after manual sign-in/verification; choose a normally downloaded PDF if needed.'));
+    if(data.capture_error==='provider_identity_conflict')throw Error(msg('providerIdentityConflict','Conflicting article identifiers. Open the intended article page.'));
     if(data.capture_error)throw Error('Browser returned no page');
+    if(provider){showProviderPreview(tab,data,info,picked);return;}
     warnings=data.warnings||[];delete data.warnings;
   }
-  // Combined decoded limits are checked by native code. An unusually escaped
-  // HTML snapshot can still exceed the HTTP JSON bound; preserve PDF and
-  // metadata by omitting that optional snapshot before computing retry SHA.
-  const wireSize=()=>new TextEncoder().encode(JSON.stringify(data)).byteLength;
-  if(wireSize()>94*1024*1024&&data.html){data.html=null;data.resources=[];warnings.push('snapshot_wire_limit');}
-  if(wireSize()>94*1024*1024)throw Error('Capture exceeds connector request limit');
-  const digest=await bodyDigest(data);
-  if(pending&&digest!==pending.request_sha256)throw Error('The page, selection or resources changed since the earlier save. No new unit was created. Check the prior save or explicitly forget its retry record.');
-  const operation_id=pending?.operation_id||crypto.randomUUID();
-  // Persist only operation UUID, scope, port and digest BEFORE sending. No
-  // captured page content is written into extension storage.
-  if(!pending)await rememberPending({operation_id,scope:info.capture_scope,port:c.port,request_sha256:digest});
-  pendingBody={operation_id,data,warnings};
-  status('Saving literature unit…');
-  const result=await localRequest('capture',c,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...data,operation_id,expected_capture_scope:info.capture_scope})});
-  if(result.api_version!==1||result.capture_scope!==info.capture_scope||result.unit_id!==operation_id)throw Error('Save response identity could not be verified. Check previous save before resubmitting.');
-  await clearPending();clearArticlePicker();const omissions=warnings.filter(w=>w!=='pdf_unavailable'&&w!=='provider_metadata_only').length;status(msg('saved',`Saved ${result.unit_id}`,result.unit_id)+(data.pdf?'\n'+msg('pdfSaved','PDF saved'):warnings.includes('pdf_unavailable')?'\n'+msg('pdfUnavailable','PDF unavailable; metadata saved'):'')+(warnings.includes('provider_metadata_only')?'\n'+msg('providerMetadataOnly','Provider capture saved bibliographic metadata and any accessible PDF, without authenticated page markup.'):'')+(omissions?'\n'+msg('resourceOmissions',`${omissions} resources unavailable, omitted or redacted`,String(omissions)):''));
+  await submitCapture(c,info,data,warnings);
 }));
 // If persistent storage is unreadable, the pending retry identity is unknown.
 // Fail closed rather than allowing a new duplicate capture. Reopen to retry.

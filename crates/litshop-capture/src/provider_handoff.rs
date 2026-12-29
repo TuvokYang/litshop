@@ -116,6 +116,8 @@ impl CaptureCollectionTarget {
         hash.update(self.path.as_bytes());
         hex::encode(hash.finalize())
     }
+    /// Owner-reviewed logical collection label only, not a filesystem path.
+    pub(crate) fn display_label(&self) -> &str { &self.path }
     pub(crate) fn verify_root(&self, root: &std::path::Path) -> Result<()> {
         ensure!(
             crate::capture_scope_for_root(root)? == self.library_scope,

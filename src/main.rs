@@ -1288,7 +1288,7 @@ enum Command {
         certificate: Option<PathBuf>,
         #[arg(long, requires = "certificate")]
         private_key: Option<PathBuf>,
-        /// Explicit absolute path of a trusted local Pandoc installation; never downloaded.
+        /// Reserved legacy external backend; unavailable until MXC sandbox containment.
         #[arg(long)]
         pandoc: Option<PathBuf>,
     },
@@ -1301,7 +1301,7 @@ enum Command {
     /// Render real CSL citation clusters + bibliography from a versioned JSON request.
     CslRender {
         request: PathBuf,
-        /// Optional explicitly trusted local independent citeproc executable. Defaults to native Rust CSL.
+        /// Reserved legacy external backend; unavailable until MXC sandbox containment.
         #[arg(long)]
         pandoc: Option<PathBuf>,
     },
@@ -2103,12 +2103,13 @@ fn main() -> Result<()> {
             private_key,
             pandoc,
         } => {
-            let token=env::var("LIT_CITATION_TOKEN").context("Set LIT_CITATION_TOKEN to a secure shared token for approved local document integration")?;
-            let tls = certificate.as_deref().zip(private_key.as_deref());
             let backend = pandoc
                 .as_ref()
                 .map(|path| litshop_citations::CitationBackend::Pandoc(path.clone()))
                 .unwrap_or(litshop_citations::CitationBackend::Native);
+            backend.validate()?;
+            let token=env::var("LIT_CITATION_TOKEN").context("Set LIT_CITATION_TOKEN to a secure shared token for approved local document integration")?;
+            let tls = certificate.as_deref().zip(private_key.as_deref());
             return litshop_citations::serve_document_connector_with_backend(
                 &root, *port, &token, tls, backend,
             );
@@ -4662,20 +4663,14 @@ fn main() -> Result<()> {
             }
         }
         Command::CslRender { request, pandoc } => {
+            if let Some(path)=pandoc.as_ref(){
+                litshop_citations::CitationBackend::Pandoc(path.clone()).validate()?;
+            }
             if fs::metadata(&request)?.len() > 8 * 1024 * 1024 {
                 bail!("Citation request too large")
             }
             let req: litshop_citations::CitationRequest = serde_json::from_slice(&fs::read(request)?)?;
-            let rendered = match pandoc {
-                Some(path) => {
-                    ensure!(
-                        path.is_absolute(),
-                        "--pandoc requires an explicitly trusted absolute executable path"
-                    );
-                    litshop_citations::render_with_pandoc(&lib, &req, &path)?
-                }
-                None => litshop_citations::render(&lib, &req)?,
-            };
+            let rendered=litshop_citations::render(&lib,&req)?;
             print_json(&rendered)?;
         }
         Command::CslStyles => {

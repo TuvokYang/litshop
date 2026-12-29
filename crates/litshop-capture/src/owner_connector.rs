@@ -93,7 +93,7 @@ fn handle_stream(stream:&mut TcpStream,token:&str,port:u16,scope:&str,library_sc
  if !admission.running(){return send_json(stream,503,json!({"error":"connector stopped"}),cors)}
  if method=="OPTIONS"&&cors.is_some(){return send_json(stream,204,json!({}),cors)}
  if !fields.get("authorization").and_then(|s|s.strip_prefix("Bearer ")).is_some_and(|v|token_matches(token,v)){return send_json(stream,401,json!({"error":"authorization required"}),cors)}
- if path=="/v1/status"&&method=="GET"{return send_json(stream,200,json!({"api_version":API_VERSION,"ready":true,"idempotent_capture":true,"capture_scope":scope,"pdf_capture":true,"max_pdf_bytes":MAX_PDF,"browser_snapshot":true}),cors)}
+ if path=="/v1/status"&&method=="GET"{return send_json(stream,200,json!({"api_version":API_VERSION,"ready":true,"idempotent_capture":true,"capture_scope":scope,"pdf_capture":true,"max_pdf_bytes":MAX_PDF,"browser_snapshot":true,"provider_capture_review":true,"capture_collection":collection.map(|target|target.display_label())}),cors)}
  if let Some(id)=status_id{if method!="GET"{return send_json(stream,405,json!({"error":"method not allowed"}),cors)}return match capture_operation_status(root,id){Ok(status)=>send_json(stream,200,json!({"api_version":API_VERSION,"operation_id":id,"capture_scope":scope,"status":status}),cors),Err(_)=>send_json(stream,503,json!({"error":"capture status cannot be determined safely"}),cors)}}
  if browser_path{
   let Some(extension)=cors else{return send_json(stream,403,json!({"error":"extension origin required"}),None)};
@@ -215,7 +215,8 @@ mod tests{
   let temp=tempfile::tempdir()?;let mut owner=Library::open(temp.path().join("library"))?;
   let selected=owner.create_collection(0,"Research",None)?;let target=CaptureCollectionTarget::review(&owner,1,&selected)?;
   let service=OwnerConnector::start_with_collection(owner.root(),0,TOKEN,Some(target))?;let scope=service.scope().to_owned();let port=service.port();
-  let mut req=request(&scope,ID);req.url=Some("https://kns.cnki.net/detail/detail.aspx?filename=DEMO2026&dbcode=CJFQ&opaque=DO_NOT_PERSIST#private".into());
+  let status=ready_get(port,TOKEN,"/v1/status")?.1;assert_eq!(status["provider_capture_review"],true);assert_eq!(status["capture_collection"],"Research");
+ let mut req=request(&scope,ID);req.url=Some("https://kns.cnki.net/detail/detail.aspx?filename=DEMO2026&dbcode=CJFQ&opaque=DO_NOT_PERSIST#private".into());
   req.metadata=json!({"title":"Synthetic scholarly record","DOI":"10.1234/demo","URL":"https://other.invalid/signed/DO_NOT_PERSIST","source-bibliographic-meta":{"secret":"DO_NOT_PERSIST"}});
   let rejected=post(port,TOKEN,req.clone());assert!(next(&service)?.execute(&mut owner).is_err());assert_eq!(rejected.join().unwrap().0,422);assert!(owner.list()?.is_empty());
   let _=ready_get(port,TOKEN,"/v1/status")?;

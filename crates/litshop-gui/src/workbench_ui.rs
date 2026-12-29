@@ -770,9 +770,35 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Result<()> {
         anyhow::ensure!((1..=500).contains(&query.limit), "本机查询上限须为1–500");
-        self.stable_org.active_collection = None;
+        self.tag_facets.bind_root(&self.root);
+        // A search within the selected collection retains that exact UUID
+        // only if its typed query still contains the corresponding key.
+        // Saved searches have their own independent navigation scope.
+        let old_collection=self.stable_org.active_collection.clone();
+        let collection=old_collection.clone().filter(|id|saved.is_none()&&litshop_core::collection_membership_key(id).ok().is_some_and(|key|query.collections.contains(&key)));
+        let same_scope=old_collection==collection&&self.stable_org.active_saved==saved;
+        let sidebar_tags=if same_scope{self.tag_facets.tags()}else{vec![]};
+        let effective=crate::tag_facets_ui::effective_query(query.clone(),&sidebar_tags)?;
+        if !same_scope{self.tag_facets.clear();}
+        self.stable_org.active_collection = collection.clone();
         self.typed_query_baseline = Some(query.clone());
         self.stable_org.active_saved = saved.clone();
+        self.tag_facets.search_phrase=phrase;
+        let plain_collection=collection.as_ref().and_then(|id|litshop_core::collection_membership_key(id).ok()).into_iter().collect::<Vec<_>>();
+        if saved.is_none()&&!phrase&&query.text.is_empty()&&query.tags.is_empty()&&query.creators.is_empty()&&query.kinds.is_empty()&&query.collections==plain_collection{
+            // Clearing a simple text search returns to native sorted pages:
+            // selected sidebar tags remain exact, not a capped search result.
+            self.search_generation=self.search_generation.wrapping_add(1);
+            self.search_pending=false;self.search_hits=None;
+            self.tag_facets.invalidate();self.refresh_rows()?;
+            self.prune_inspector_by_facets(&effective,cx);
+            Ok(())
+        }else{self.execute_typed_query(effective,phrase,saved,cx)}
+    }
+    /// Sidebar filters call this with an effective typed query, while the
+    /// saved definition and advanced draft remain unchanged.
+    pub(super) fn execute_typed_query(&mut self,query:SearchQuery,phrase:bool,saved:Option<litshop_core::SavedSearchDefinition>,cx:&mut Context<Self>)->Result<()> {
+        anyhow::ensure!((1..=500).contains(&query.limit),"本机查询上限须为1–500");
         self.search_generation = self.search_generation.wrapping_add(1);
         let generation = self.search_generation;
         if saved.is_none()
@@ -798,12 +824,10 @@ impl Workbench {
             );
         }
         self.search_pending = true;
-        if saved.is_some() {
-            self.search_hits = Some(vec![]);
-        }
+        self.search_hits = Some(vec![]);
         let root = self.root.clone();
-        let name = saved.as_ref().map(|s| s.name.clone());
-        let limit = query.limit;
+        let reviewed_root=root.clone();
+        let inspector_query=query.clone();
         let task = cx.background_executor().spawn(async move {
             let reader = litshop_core::LibraryReader::open(root)?;
             if let Some(expected) = saved.as_ref() {
@@ -814,8 +838,9 @@ impl Workbench {
                         .any(|actual| actual == expected && !actual.deleted),
                     "保存搜索定义已变化，请刷新后重新选择"
                 );
-                // Do not reconstruct exact stored facets from a semicolon-joined input or replace a saved limit.
-                reader.search_advanced(&expected.query)
+                // The caller composes typed sidebar tags over the exact saved
+                // definition; verify the stored definition before using that query.
+                reader.search_advanced(&query)
             } else if phrase {
                 reader.search_literal_phrase(&query)
             } else {
@@ -825,28 +850,19 @@ impl Workbench {
         cx.spawn(async move |weak, cx| {
             let outcome = task.await;
             let _ = weak.update(cx, |this, cx| {
-                if this.search_generation != generation {
+                if this.search_generation != generation || this.root!=reviewed_root {
                     return;
                 }
                 this.search_pending = false;
+                this.tag_facets.invalidate();
                 match outcome {
                     Ok(hits) => {
-                        this.report(
-                            Ok(()),
-                            format!(
-                                "{}返回 {} 条搜索结果（存储/查询上限 {}）",
-                                name.as_ref()
-                                    .map(|n| crate::i18n::format_text("dynamic.library.saved-search",&[("name",format!("{n}"))]))
-                                    .unwrap_or_else(|| if phrase {
-                                        "连续字面短语".into()
-                                    } else {
-                                        "普通搜索".into()
-                                    }),
-                                hits.len(),
-                                limit
-                            ),
-                        );
+                        // The result table and distinct scope count already
+                        // acknowledge success. Do not cover the workbench
+                        // with generic query-completed notifications.
+                        this.report(Ok(()),"");
                         this.search_hits = Some(hits);
+                        this.prune_inspector_by_facets(&inspector_query,cx);
                     }
                     Err(e) => {
                         this.report(Err(e), "");
@@ -1264,19 +1280,10 @@ impl Workbench {
                     },
                 )
                 .on_click(cx.listener(|this, _, _, cx| {
+                    // Change the draft input mode only. Until the owner
+                    // runs it, the existing query, collection and tags remain
+                    // the exact displayed scope.
                     this.search_literal_phrase = !this.search_literal_phrase;
-                    this.stable_org.active_saved = None;
-                    this.search_generation = this.search_generation.wrapping_add(1);
-                    this.search_pending = false;
-                    this.search_hits = None;
-                    this.report(
-                        Ok(()),
-                        if this.search_literal_phrase {
-                            "连续字面短语：保留输入空格，不将分词视作连续命中。点击搜索。"
-                        } else {
-                            "已切换普通搜索。"
-                        },
-                    );
                     cx.notify();
                 })),
             )
@@ -1329,32 +1336,7 @@ impl Workbench {
                             ))
                         }),
                     ))
-                    .children((!self.facets_tags.is_empty()).then(|| {
-                        div().flex().flex_wrap().gap_1().children(
-                            self.facets_tags
-                                .iter()
-                                .take(8)
-                                .enumerate()
-                                .map(|(ix, tag)| {
-                                    let value = tag.value.clone();
-                                    button(
-                                        ("facet-tag", ix),
-                                        crate::i18n::data(format!("{} ({})", tag.value, tag.count)),
-                                    )
-                                    .on_click(cx.listener(
-                                        move |this, _, window, cx| {
-                                            this.query_tags.update(cx, |s, cx| {
-                                                s.set_value(value.clone(), window, cx)
-                                            });
-                                            if let Err(e) = this.run_search(cx) {
-                                                this.report(Err(e), "");
-                                            }
-                                            cx.notify();
-                                        },
-                                    ))
-                                }),
-                        )
-                    }))
+
             }))
             .child(button("clear-search", crate::i18n::action("clear-search")).on_click(cx.listener(
                 |this, _, window, cx| {
@@ -1376,6 +1358,7 @@ impl Workbench {
                     this.stable_org.active_collection = None;
                     this.stable_org.active_saved = None;
                     this.typed_query_baseline = None;
+                    this.tag_facets.clear();
                     if let Err(e) = this.refresh_rows() {
                         this.report(Err(e), "");
                     }
@@ -1467,7 +1450,8 @@ impl Workbench {
             })).into_any_element()
     }
     pub(super) fn refresh_facets(&mut self) -> Result<()> {
-        self.facets_tags = self.lib()?.list_facets(FacetKind::Tag)?;
+        self.tag_facets.bind_root(&self.root);
+        self.tag_facets.invalidate();
         self.facets_collections = self.lib()?.list_facets(FacetKind::Collection)?;
         Ok(())
     }

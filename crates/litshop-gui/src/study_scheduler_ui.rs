@@ -67,7 +67,7 @@ fn selectable_tools(profile: &AgentProfile) -> Vec<SelectableTool> {
             write: false,
         })
         .collect();
-    rows.extend(litshop_research::study_todo_tools::study_todo_tool_registry().iter().filter(|d|!d.requires_write).map(|d|SelectableTool{name:d.name,domain:GrantDomain::Project,write:false}));
+    rows.extend(litshop_research::study_todo_tools::study_todo_tool_registry().iter().filter(|d|!d.requires_write || d.name=="append_study_task_checkpoint").map(|d|SelectableTool{name:d.name,domain:GrantDomain::Project,write:d.requires_write}));
     rows.extend(
         litshop_research::tool_runtime::tool_registry()
             .iter()
@@ -851,21 +851,22 @@ impl AgentWindow {
         );
         if let Some(grant) = grant {
             let workspace = grant.owner_workspace()?.is_some();
+            let todo = grant.has_todo();
             let id = review.task().id.clone();
             let label = format!("Research task-{}-r{}", id, review.task().revision);
             // Queue gate is unique for this exact attempt review. If issuing
             // a lease or dispatch fails, deny every late card for this label.
             let result = (|| {
                 let reviewer = self.workspace_reviews.reviewer_for_session(&label);
-                let lease =
-                    grant.approve_with_workspace(self.research_control.as_ref(), reviewer)?;
+                let todo_reviewer = todo.then(|| self.workspace_reviews.external_reviewer_for_session(&label,"research.todo.action"));
+                let lease = grant.approve_with_todo_reviewer(self.research_control.as_ref(),Some(reviewer),None,None,None,todo_reviewer)?;
                 self.scheduler_ui
                     .current_runner()?
                     .approve_with_research(review, lease, true)
             })();
             match result {
                 Ok(run) => {
-                    if workspace {
+                    if workspace || todo {
                         self.scheduler_ui
                             .workspace_sessions
                             .insert(run, (id, label));
@@ -2197,6 +2198,7 @@ impl Render for TaskAttemptDialog {
 fn tool_label(name: &str) -> &'static str {
     match name {
         "list_study_task_checkpoints" => "agent.tool.checkpoints",
+        "append_study_task_checkpoint" => "agent.tool.checkpoint-add",
         "list_study_tasks" => "agent.tool.todo-list",
         "get_study_task" => "agent.tool.todo-task",
         "list_study_task_history" => "agent.tool.todo-history",

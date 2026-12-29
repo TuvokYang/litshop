@@ -86,47 +86,20 @@ the stored metadata. Exact ranges remain exportable in CSL JSON and
 BibLaTeX. Until an engine supporting intervals is integrated, a separate
 record with a deliberately chosen single date is required to cite it.
 
-## V11 optional local citeproc service (date interval rendering)
+## External citeproc availability
 
-Native Rust Hayagriva remains the default engine. Its date-interval guard
-remains active rather than misrendering or crashing. For a document that
-needs actual intervals, the Rust citation service optionally accepts an
-**explicitly installed, trusted local Pandoc executable** via
-`render_with_pandoc(source, request, absolute_executable_path)`; the CLI
-option is `csl-render request.json --pandoc /absolute/path/to/pandoc`.
-The executable never comes from the request JSON or remote connector.
-No binary is bundled, downloaded or automatically selected. No service
-account is required.
+Native Rust Hayagriva is the supported citation engine. Its date-interval
+guard remains active: the stored range is preserved for exact export, and
+unsupported interval rendering fails rather than inventing a date.
 
-The adapter runs Pandoc's independent citeproc processor with `--sandbox`,
-a private temporary working/data directory, explicitly local CSL XML and
-CSL JSON references, bounded input/output and deadline, no shell, filters,
-scripts, remote style lookup or resources. Pandoc's own sandbox is not
-an OS guarantee against a malicious executable; select only a trusted
-installation. It validates actual citation cluster and bibliography unit
-IDs/order, and accepts only safe native inline markup (links remain
-visible text, not active hrefs). The default engine is not silently
-substituted if this adapter fails.
-
-Actual Linux integration uses independently installed Pandoc 3.1.11.1
-(JSON AST 1.23.1). It produced an exact CSL interval citation
-`(Doe, 2022–2023, p. 42)` and bibliography with native italic journal text
-from the stored two date endpoints without mutation. Run the real test
-with `LIT_TEST_PANDOC=/usr/bin/pandoc cargo test -p litshop-citations --test pandoc_local -- --ignored --nocapture`.
-Current adapter gates: in-text styles, normal/prose citation purposes,
-English numeric page locators, no note-numbered clusters or separate
-custom locale XML. Other features remain native-engine capabilities or
-explicitly unsupported, not silently approximated. External Word/Docs
-adapters still use the native default service; this optional CLI/library
-service is not claimed to be installed in those hosts.
-
-Expanded actual integration additionally verified a sorted multi-item APA
-cluster, narrative/prose citation, IEEE numeric citation and native
-bibliography ordering with a month-level interval, and a dependent style
-with an exact locally supplied parent. See
-`（external validation archive）`. The actual IEEE
-bibliography retained `Nov. 2022–Feb. 2023`; this is independent CSL
-processor output, not an interval synthesized by litshop.
+The former direct external Pandoc adapter is disabled until an actual MXC
+sandbox execution service can provide the required cross-platform containment.
+The legacy `--pandoc` selectors and `render_with_pandoc` API return an explicit
+unavailable error before reading the executable or citation source. There is
+no launch, implicit alternative engine, command fallback or automatic
+download. Historical external-render test results do not establish current
+availability. The active `pandoc_local` test asserts the configured program
+is not invoked.
 
 ### V11 BibLaTeX date qualifiers
 
@@ -134,36 +107,23 @@ Native single-date EDTF approximation (for example `2022~`) now maps to
 CSL date-parts with `circa:true` and exports the exact BibLaTeX qualifier.
 Uncertainty (`2022?`, `2022%`), open intervals (`2022/..`) and unspecified
 digits (`19XX`) retain their exact source/native value and export through
-CSL JSON's literal date and exact BibLaTeX syntax; neither citation engine
-silently turns them into a definite year. They require explicit correction
+CSL JSON's literal date and exact BibLaTeX syntax; the native citation engine
+does not silently turn them into a definite year. They require explicit correction
 before rendering. Qualifiers do not generate a misleading parallel legacy
 BibTeX year field. Approximate structured CSL intervals with ambiguous
 endpoint semantics are refused for BibLaTeX export; CSL JSON remains an
 exact transfer format. This is deliberately a bounded subset, not full
 EDTF validation or rendering.
 
-### V12 local document service engine selection
+### Local document service engine selection
 
-The read-only authenticated loopback connector accepts an operator-selected
-backend on startup. Native Rust remains the default. For actual local
-interval rendering, an explicitly installed trusted Pandoc may be chosen:
-
-    litshop --library /path/to/library citation-connector --port 17654 --pandoc /absolute/path/to/pandoc
-
-Keep the normal LIT_CITATION_TOKEN and certificate startup rules. The same
-/v1/render document API serves Word, Writer and the Docs bridge. The
-authenticated /v1/status returns a capability summary (selected engine,
-date intervals, note styles, separate locale files) without exposing the
-executable path. Requests containing backend, engine or executable selection
-fields are rejected rather than changing trusted server configuration.
-No remote document/API client chooses an executable. No implicit switch
-or fallback occurs. Empty-document refresh is valid in the optional backend
-and requires no processor invocation, allowing the last citation to be
-unlinked and managed bibliography cleared.
-
-The executable path is validated locally at startup (absolute existing
-file, canonicalized); runtime compatibility remains checked when rendering.
-The optional engine's in-text, locator and locale limitations still apply.
+The read-only authenticated loopback connector uses native Rust CSL.
+The legacy external selector is refused before binding, opening a library,
+or reading TLS credentials. The authenticated /v1/status reports the
+native engine, supported features, and unavailable external Pandoc status
+without exposing an executable path. Requests containing backend, engine
+or executable selection fields are rejected. Empty native refresh clears
+the managed bibliography after the final linked citation is removed.
 
 ### V13 type-aware migration projection
 

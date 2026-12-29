@@ -1,5 +1,12 @@
 # Document citation adapters / 文档引用适配器
 
+**Current external-engine status:** Native Rust CSL is the supported in-app
+citation service. The old external Pandoc backend and legacy `--pandoc` flags
+fail closed until MXC sandbox containment is implemented. Historical
+Pandoc/LibreOffice fixture results below are records of earlier development,
+not current external-render availability or instructions to bypass containment.
+
+
 The native `litshop-citations` service renders all ordered citation clusters and bibliography in a single Hayagriva CSL driver request, using a built-in independent style or supplied independent/dependent CSL XML with exact local parent, locale and locators. The returned `CitationOutput` JSON contains API version, document ID/revision, ordered citation markers and formatted plain/HTML citations. This directory supplies independent file adapters, not Zotero Office binary add-ins.
 
 ## Word / LibreOffice, local files
@@ -46,11 +53,11 @@ The offline Word/ODT adapter supports the native citation service's exact safe i
 
 Actual native CLI bibliography round-trip plus actual LibreOffice DOCX and ODT conversion **passed**, and the actual generated PDFs retain APA journal italics as italic font spans inspected with PyMuPDF, not only XML formatting claims. Reproduce with `python3 integrations/office/test_native_bibliography_roundtrip.py /path/to/litshop`; PyMuPDF optionally adds the actual PDF font check. The adapter unit suite covers rich-to-plain repeat refresh, malformed/unsafe markup rejection, and unchanged source/archive data. This scope is simple rich managed controls/bookmarks, not complete Word desktop GUI/OOXML fields/footnotes or live Google Docs.
 
-### V12 optional local citation backend for document adapters
+### Local citation backend for document adapters
 
-The authenticated native connector operator may explicitly select a trusted
-installed local Pandoc executable with `citation-connector --pandoc /absolute/path/to/pandoc`.
-The native Rust default remains unchanged when the flag is omitted.
+The authenticated connector uses native Rust CSL. External execution is
+unavailable: the legacy `--pandoc` flag is refused until MXC containment.
+Omit the flag to use the native renderer.
 The document request format and insert/refresh/unlink protocol remain the
 same. A document cannot select an executable or backend. The authenticated
 status response identifies engine and available capability flags without

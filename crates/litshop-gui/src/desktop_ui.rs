@@ -604,6 +604,7 @@ impl Workbench {
         self.stable_org.active_collection = None;
         self.stable_org.active_saved = None;
         self.typed_query_baseline = None;
+        self.tag_facets.clear();
         self.refresh_rows()
     }
 
@@ -1042,18 +1043,7 @@ impl Workbench {
                     .child(ds::action("desktop-trash","trash",crate::i18n::action("desktop-trash"),true).justify_start().on_click(cx.listener(|this,_,_,cx|{let r=if this.trash.open{this.trash.close();Ok(())}else{this.open_trash(cx)};if let Err(e)=r{this.report(Err(e),"");}cx.notify();}))),
             )
             .child(ds::divider())
-            .child(div().h(px(168.)).flex_shrink_0().flex().flex_col().gap_1()
-                .child(div().id("desktop-tag-scroll").overflow_y_scroll().flex_1().min_h_0().flex().flex_wrap().gap_1()
-                    .children(self.facets_tags.is_empty().then(||div().w_full().py_3().text_center().text_sm().text_color(rgb(ds::MUTED)).child(crate::i18n::text("ui.desktop-ui.no-tags"))))
-                    .children(self.facets_tags.iter().take(200).enumerate().map(|(i,t)|{
-                        let tag=t.value.clone();
-                        div().id(("desktop-tag",i)).text_xs().px_1().py_1().cursor_pointer().rounded_sm().hover(|s|s.bg(rgb(ds::HOVER))).child(display_untrusted(&t.value,80))
-                            .on_click(cx.listener(move|this,_,window,cx|{this.query_tags.update(cx,|s,cx|s.set_value(tag.clone(),window,cx));this.search_advanced_open=true;if let Err(e)=this.run_search(cx){this.report(Err(e),"");}cx.notify();}))
-                    })))
-                .child(div().flex().items_center().gap_1().child(div().flex_1().min_w_0().child(Input::new(
-                    self.desktop.parent_search_inputs.as_ref().map(|(_,tags)|tags).unwrap_or(&self.query_tags)
-                )))
-                    .child(ds::action("desktop-tag-search","filter",crate::i18n::action("desktop-tag-search"),false).on_click(cx.listener(|this,_,_,cx|{this.search_advanced_open=true;if let Err(e)=this.run_search(cx){this.report(Err(e),"");}cx.notify();})))))
+            .child(self.render_tag_facets(cx))
     }
 
     fn desktop_row_order(&self) -> Vec<usize> {
@@ -1265,9 +1255,9 @@ impl Workbench {
             .map(|c| c.name.clone())
             .unwrap_or_else(|| {
                 if self.search_hits.is_some() {
-                    "检索结果".into()
+                    crate::i18n::text("tag.filter.results").into()
                 } else {
-                    "全部文献".into()
+                    crate::i18n::text("tag.filter.library").into()
                 }
             });
         let mut view = div()
@@ -1315,9 +1305,9 @@ impl Workbench {
                     .gap_2()
                     .child(ds::icon("library", ds::MUTED, 46.))
                     .child(heading(if self.search_pending {
-                        "检索中"
+                        crate::i18n::text("tag.filter.searching")
                     } else {
-                        "没有文献"
+                        crate::i18n::text("tag.filter.no-items")
                     }))
                     ,
             );
@@ -1378,7 +1368,9 @@ impl Workbench {
                                         .as_ref()
                                         .map(|c| c.attachment_count.to_string())
                                         .unwrap_or_else(|| "…".into());
-                                    let details = hit.as_ref().map(|h| {
+                                    // Metadata hits are already identified by the
+                                    // literature title; never show raw metadata JSON.
+                                    let details = hit.as_ref().filter(|h|h.kind!=litshop_core::SearchKind::Metadata).map(|h| {
                                         format!(
                                             "{} · {}",
                                             format!("{:?}", h.kind),
@@ -1420,9 +1412,15 @@ impl Workbench {
                                             div()
                                                 .flex_1()
                                                 .min_w_0()
+                                                .h_full()
+                                                .flex()
+                                                .items_center()
+                                                .gap_2()
                                                 .overflow_hidden()
                                                 .child(
                                                     div()
+                                                        .flex_1()
+                                                        .min_w_0()
                                                         .text_sm()
                                                         .text_color(rgb(if active {0xFFFFFF}else{ds::INK}))
                                                         .truncate()
@@ -1430,10 +1428,11 @@ impl Workbench {
                                                 )
                                                 .children(details.map(|x| {
                                                     div()
+                                                        .min_w_0()
+                                                        .max_w(px(180.))
                                                         .text_xs()
-                                                        .text_color(rgb(ds::MUTED))
-                                                        .whitespace_nowrap()
-                                                        .overflow_hidden()
+                                                        .text_color(rgb(if active{0xFFFFFF}else{ds::MUTED}))
+                                                        .truncate()
                                                         .child(x)
                                                 })),
                                         );
@@ -1624,7 +1623,7 @@ impl Workbench {
     pub fn render_desktop_inspector(&self, cx: &mut Context<Self>) -> Div {
         let mut out=div().w(px(ds::INSPECTOR_WIDTH)).flex_shrink_0().h_full().flex().flex_col().bg(rgb(ds::SIDEBAR)).border_l_1().border_color(rgb(ds::LINE));
         let Some(m)=&self.item else {
-            return out.child(div().flex_1().flex().items_center().justify_center().text_sm().child(format!("{} {}",self.rows_total,crate::i18n::text(if self.rows_total==1{"footer.item"}else{"footer.items"}))));
+            return out.child(div().flex_1().flex().items_center().justify_center().text_sm().child(self.visible_unit_count_label()));
         };
         out=out.child(div().px_3().py_2().border_b_1().border_color(rgb(ds::LINE)).text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(display_untrusted(&m.title,220)));
         let mut body = div()

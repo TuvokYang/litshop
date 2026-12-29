@@ -987,6 +987,7 @@ fn permission(method: &str) -> Option<&'static str> {
         | "items.searchConditions"
         | "collections.list"
         | "collections.items"
+        | "collections.itemsExact"
         | "collections.children"
         | "notes.document"
         | "annotations.count"
@@ -1232,6 +1233,10 @@ fn run_worker_plan(
     }
     bridge.begin_run();
     let mut host_context = bridge.bootstrap_context(&options.permissions)?;
+    if !options.permissions.contains(READ) {
+        if let Some(context) = host_context.as_object_mut() { context.remove("collectionItemsSnapshot"); }
+    }
+
     // The native runner, not a custom bootstrap provider, owns this
     // synchronous disclosure gate; styles/results cannot enter a worker
     // with partial citation permissions.
@@ -1468,6 +1473,7 @@ mod tests {
     mod exact_key { include!("tests/exact_key.rs"); }
     mod exact_annotations { include!("tests/exact_annotations.rs"); }
     mod quick_copy { include!("tests/quick_copy.rs"); }
+    mod collection_items { include!("tests/collection_items.rs"); }
     use zip::{write::SimpleFileOptions, ZipWriter};
     fn package(path: &Path, manifest: &str, entry: (&str, &str)) -> Result<()> {
         let mut zip = ZipWriter::new(File::create(path)?);
@@ -2736,7 +2742,8 @@ mod tests {
             if((await Zotero.File.getContentsAsync(await attachment.getFilePathAsync()))!=='explicit resource text')throw Error('resource mismatch');
             let blocked=false;try{await Zotero.File.getContentsAsync('/etc/passwd');}catch(e){blocked=true;}if(!blocked)throw Error('path leak');
             const c=pane.getSelectedCollection();
-            const children=await c.getChildItems(true);if(!children.includes(item.id))throw Error('collection membership missing');
+            const children=c.getChildItems(true),childObjects=c.getChildItems();if(!Array.isArray(children)||!children.includes(item.id)||!childObjects.includes(item))throw Error('synchronous collection membership missing');
+            const liveChildren=await c.getChildItemsAsync(true);if(JSON.stringify(children)!==JSON.stringify(liveChildren))throw Error('live collection alias mismatch');
             const s=new Zotero.Search();s.libraryID=Zotero.Libraries.userLibraryID;s.addCondition('tag','is','review');
             const hits=await s.search();if(!hits.includes(item.id))throw Error('search alias mismatch');
             const other=(await Zotero.Items.search('Other evidence'))[0];

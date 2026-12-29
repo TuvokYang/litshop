@@ -11,6 +11,7 @@
 //! same-user sandbox. Hash chains detect accidental damage, not maliciously
 //! reconstructed databases. Corruption is reported, never auto-repaired/deleted.
 use anyhow::{anyhow, ensure, Context, Result};
+use crate::study_project::{StudyProject, StudySnapshot as ProjectSnapshot};
 use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
@@ -19,7 +20,8 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     fs::{self, File, OpenOptions},
     path::{Path, PathBuf},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
+    sync::{Mutex, OnceLock, mpsc},
 };
 use uuid::Uuid;
 
@@ -1537,6 +1539,7 @@ pub(crate) struct StudyScheduleEdit {
     head: Head,
     action: Action,
     owner: Value,
+    live_endpoint: Option<LiveEndpoint>,
 }
 impl StudyScheduleBinding {
     pub(crate) fn open(control: &Path) -> Result<Self> {
@@ -1742,14 +1745,21 @@ impl StudyScheduleView {
             (depends||old.blocked_by!=task.blocked_by||old.status!=task.status).then(||serde_json::json!({"id":task.id,"title":task.title,
                   "depends_on_changed_task":depends,"before_blocked_by":old.blocked_by,"after_blocked_by":task.blocked_by,"before_status":old.status,"after_status":task.status}))
         }).collect::<Vec<_>>();
+        let live_endpoint = if kind == "checkpoint" {
+            let route = live_writers().lock().map_err(|_| anyhow!("Scheduler writer registry unavailable"))?
+                .get(&self.binding.root).cloned();
+            ensure!(route.as_ref().is_none_or(|e|e.binding == self.binding),"Live scheduler identity changed");
+            route
+        } else { None };
         let owner = serde_json::json!({"operation":kind,"expected_schedule_revision":self.head.seq,
             "before":before,"after":after,"affected_tasks":affected,"event":serde_json::to_value(&action)?,
-            "append_only":true,"does_not_execute_or_retry":true});
+            "append_only":true,"does_not_execute_or_retry":true,"writer":if live_endpoint.is_some(){"live_board"}else{"idle"}});
         Ok(StudyScheduleEdit {
             binding: self.binding.clone(),
             head: self.head.clone(),
             action,
             owner,
+            live_endpoint,
         })
     }
 }
@@ -1763,6 +1773,18 @@ pub(crate) struct StudyScheduleCommit {
 impl StudyScheduleEdit {
     pub(crate) fn owner_scope(&self) -> &Value {
         &self.owner
+    }
+    pub(crate) fn is_checkpoint(&self) -> bool {
+        matches!(self.action, Action::Checkpoint { .. })
+    }
+    pub(crate) fn apply_reviewed(mut self, project: &StudyProject, snapshot: &ProjectSnapshot, guard: &dyn Fn() -> bool) -> Result<StudyScheduleCommit> {
+        // The route is pinned before the owner reviews the edit; closing
+        // that board never silently converts the approval to an idle edit.
+        if let Some(endpoint) = self.live_endpoint.take() {
+            ensure!(self.is_checkpoint() && endpoint.binding == self.binding, "Live scheduler identity changed");
+            return endpoint.submit(self, project.clone(), snapshot.clone(), guard);
+        }
+        project.with_reviewed_snapshot(snapshot, || self.apply_idle(guard))
     }
     pub(crate) fn apply_idle(self, guard: &dyn Fn() -> bool) -> Result<StudyScheduleCommit> {
         ensure!(guard(), "Reviewed TODO edit revoked");
@@ -1804,6 +1826,105 @@ impl StudyScheduleEdit {
             kind,
             checkpoint_count,
         })
+    }
+}
+
+// In-process routing only. The board retains the actual OS lock, database
+// connection and mutable projection. The queue conveys a consumed exact
+// reviewed edit, never a second writer, file path, or executable closure.
+#[derive(Clone)]
+struct LiveEndpoint {
+    binding: StudyScheduleBinding,
+    token: String,
+    tx: mpsc::SyncSender<LiveRequest>,
+}
+struct LiveRequest {
+    edit: StudyScheduleEdit,
+    project: StudyProject,
+    snapshot: ProjectSnapshot,
+    replies: mpsc::SyncSender<LiveReply>,
+}
+enum LiveReply {
+    Fence(mpsc::SyncSender<bool>),
+    Done(Result<StudyScheduleCommit>),
+}
+fn live_writers() -> &'static Mutex<BTreeMap<PathBuf, LiveEndpoint>> {
+    static WRITERS: OnceLock<Mutex<BTreeMap<PathBuf, LiveEndpoint>>> = OnceLock::new();
+    WRITERS.get_or_init(|| Mutex::new(BTreeMap::new()))
+}
+impl LiveEndpoint {
+    fn submit(&self, edit: StudyScheduleEdit, project: StudyProject, snapshot: ProjectSnapshot, guard: &dyn Fn() -> bool) -> Result<StudyScheduleCommit> {
+        ensure!(guard(), "Reviewed checkpoint revoked");
+        let (replies, receive) = mpsc::sync_channel(1);
+        self.tx.try_send(LiveRequest { edit, project, snapshot, replies }).map_err(|_| anyhow!("Live scheduler unavailable or checkpoint queue full; refresh before retry"))?;
+        // The caller retains its exact source/turn guard. The board owns
+        // the short project lock and asks this worker at each commit fence.
+        // Dropping the receiver denies all further fences. No fallback/replay.
+        let deadline = Instant::now() + Duration::from_secs(5);
+        loop {
+            match receive.recv_timeout(Duration::from_millis(100)) {
+                Ok(LiveReply::Fence(answer)) => {
+                    let _ = answer.try_send(Instant::now() < deadline && guard());
+                }
+                Ok(LiveReply::Done(result)) => return result,
+                Err(mpsc::RecvTimeoutError::Timeout) if Instant::now() < deadline && guard() => continue,
+                Err(_) => anyhow::bail!("Live checkpoint cancelled or scheduler closed; inspect journal before retry"),
+            }
+        }
+    }
+}
+/// Scoped registration owned by the board with the existing StudyStore.
+/// This is a routing handle, not an independent authority to edit the store.
+pub struct LiveCheckpointWriter {
+    binding: StudyScheduleBinding,
+    token: String,
+    rx: mpsc::Receiver<LiveRequest>,
+}
+impl LiveCheckpointWriter {
+    pub fn register(store: &StudyStore) -> Result<Self> {
+        store.healthy()?;
+        let binding = StudyScheduleBinding::open(store.root())?;
+        ensure!(binding.db_id == store.db_id && binding.lock_id == store.lock_id, "Scheduler identity changed");
+        let token = new_id();
+        let (tx, rx) = mpsc::sync_channel(8);
+        let mut registry = live_writers().lock().map_err(|_| anyhow!("Scheduler writer registry unavailable"))?;
+        ensure!(!registry.contains_key(&binding.root), "Scheduler already has a board writer");
+        registry.insert(binding.root.clone(), LiveEndpoint { binding: binding.clone(), token: token.clone(), tx });
+        Ok(Self { binding, token, rx })
+    }
+    /// Service at most one queued checkpoint per poll. All other changes
+    /// continue through the board's existing plan and attempt APIs.
+    pub fn poll(&mut self, store: &mut StudyStore) -> Result<bool> {
+        ensure!(store.root == self.binding.root && store.db_id == self.binding.db_id && store.lock_id == self.binding.lock_id,
+            "Live checkpoint board identity changed");
+        let request = match self.rx.try_recv() {
+            Ok(request) => request,
+            Err(mpsc::TryRecvError::Empty) => return Ok(false),
+            Err(mpsc::TryRecvError::Disconnected) => anyhow::bail!("Live checkpoint writer disconnected"),
+        };
+        let guard = || {
+            let (tx, rx) = mpsc::sync_channel(1);
+            request.replies.try_send(LiveReply::Fence(tx)).is_ok() &&
+                rx.recv_timeout(Duration::from_millis(500)).unwrap_or(false)
+        };
+        let result = if request.edit.is_checkpoint() {
+            request.project.try_with_reviewed_snapshot(&request.snapshot, || request.edit.apply(store, &guard))
+        } else { Err(anyhow!("Live writer accepts only reviewed checkpoints")) };
+        let changed = result.is_ok();
+        let _ = request.replies.try_send(LiveReply::Done(result));
+        store.healthy()?;
+        Ok(changed)
+    }
+}
+impl Drop for LiveCheckpointWriter {
+    fn drop(&mut self) {
+        if let Ok(mut registry) = live_writers().lock() {
+            if registry.get(&self.binding.root).is_some_and(|e| e.token == self.token) {
+                registry.remove(&self.binding.root);
+            }
+        }
+        // Dropping the receiver discards all pending edits before release
+        // of the board's authoritative writer. No queued edit is replayed.
     }
 }
 

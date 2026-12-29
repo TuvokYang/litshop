@@ -1186,6 +1186,85 @@ impl<'a> LibraryBridge<'a> {
         })?;
         Ok(json!(out.into_values().collect::<Vec<_>>()))
     }
+    /// The synchronous collection contract is complete for the granted scope,
+    /// never a partial selected-item or search-result approximation.
+    fn collection_scope_ids(&self, max: usize) -> Result<Vec<String>> {
+        if let Some(scope) = &self.read_scope {
+            ensure!(scope.len() <= max, "collection snapshot scope exceeds budget");
+            return Ok(scope.iter().cloned().collect());
+        }
+        let mut ids = BTreeSet::new();
+        let mut cursor = None;
+        loop {
+            let page = self.reader.list_page_indexed_only(cursor.as_ref(), 256)?;
+            for row in page.items {
+                ensure!(ids.insert(row.id), "ambiguous collection scope listing");
+                ensure!(ids.len() <= max, "collection snapshot scope exceeds budget");
+            }
+            cursor = match page.next { Some(next) => Some(next), None => break };
+        }
+        Ok(ids.into_iter().collect())
+    }
+    fn collection_items_exact(&mut self, collection_id: &str, max_scope: usize, max_bytes: usize) -> Result<Value> {
+        ensure!(!collection_id.is_empty() && collection_id.len() <= 4096, "canonical collection required");
+        let ids = self.collection_scope_ids(max_scope)?;
+        let check_org = |reader: &LibraryReader, expected: [u8;32]| -> Result<()> {
+            ensure!(<[u8;32]>::from(Sha256::digest(serde_json::to_vec(&reader.organization()?)?)) == expected,
+                "native collection hierarchy changed; reopen plugin invocation");
+            Ok(())
+        };
+        check_org(&self.reader, self.organization_sha256)?;
+        // Match the collection identity from the same bounded manifest set,
+        // rather than calling the general catalog (which can rebuild a
+        // missing global projection). Whole-library grants can also see
+        // explicit empty organization definitions.
+        let mut memberships = BTreeSet::new();
+        if self.read_scope.is_none() {
+            memberships.extend(self.organization_collections.iter().filter(|(_, dto)| dto["id"] == collection_id).map(|(key, _)| key.clone()));
+        }
+        let mut digests = BTreeMap::new();
+        let mut rows = Vec::new();
+        let mut bytes = 0usize;
+        for id in &ids {
+            self.check_read(id)?;
+            let m = self.reader.load(id)?;
+            ensure!(m.id == *id, "collection manifest identity changed");
+            let digest = Sha256::digest(serde_json::to_vec(&m)?);
+            digests.insert(id.clone(), digest);
+            if m.deleted { continue; }
+            let direct = m.metadata.collections.iter().filter(|key|
+                self.collection_dto(key,Some(&m.metadata)).is_some_and(|dto|dto["id"] == collection_id))
+                .cloned().collect::<Vec<_>>();
+            if direct.is_empty() { continue; }
+            memberships.extend(direct);
+            ensure!(memberships.len() == 1,"collection unavailable or ambiguous");
+            ensure!(m.revision > 0 && m.revision <= 9_007_199_254_740_991, "collection item revision exceeds compatibility range");
+            let dto = self.manifest_value(&m);
+            ensure!(dto["kind"] == "item" && !matches!(dto["itemType"].as_str(), Some("note" | "attachment" | "annotation")),
+                "Direct nonbibliographic collection member is unsupported by this facade");
+            ensure!(dto["collections"].as_array().is_some_and(|cs| cs.iter().any(|c| c == collection_id)), "collection projection changed");
+            bytes = bytes.checked_add(serde_json::to_vec(&dto)?.len() + 1).context("collection projection size overflow")?;
+            ensure!(bytes <= max_bytes && rows.len() < MAX_RESULTS, "collection response exceeds compatibility budget");
+            rows.push(dto);
+        }
+        ensure!(memberships.len() == 1,"collection unavailable or ambiguous");
+        let membership = memberships.into_iter().next().context("collection unavailable or ambiguous")?;
+        // Include nonmembers in the exact check; a concurrent membership
+        // addition must not become a misleading complete result.
+        for id in &ids {
+            self.check_read(id)?;
+            let m = self.reader.load(id)?;
+            let digest = Sha256::digest(serde_json::to_vec(&m)?);
+            ensure!(digests.get(id) == Some(&digest),
+                "collection membership or metadata changed during query");
+            if !m.deleted && m.metadata.collections.contains(&membership) { self.insert_children(&m); }
+        }
+        ensure!(ids == self.collection_scope_ids(max_scope)?, "collection read scope changed during query");
+        check_org(&self.reader, self.organization_sha256)?;
+        let result = json!({"collectionID":collection_id,"items":rows});
+        ensure!(serde_json::to_vec(&result)?.len() <= max_bytes, "collection response exceeds compatibility budget");
+        Ok(result)
+    }
     fn collection_catalog(&self) -> Result<BTreeMap<String, Value>> {
         let mut names = if self.read_scope.is_none() { self.organization_collections.clone() } else { BTreeMap::new() };
         let mut add_unit = |id: &str| -> Result<()> {
@@ -1738,6 +1817,17 @@ impl Bridge for LibraryBridge<'_> {
                 }
             }
         }
+        let collection_snapshot = if permissions.contains(READ) {
+            visible_selected_collection.as_deref().and_then(|id| {
+                self.collection_items_exact(id, 64, 128 * 1024).ok()
+            }).filter(|snapshot| {
+                // Do not silently replace a selected object's older startup
+                // snapshot with a different revision or projection.
+                snapshot["items"].as_array().is_some_and(|rows| rows.iter().all(|row|
+                    selected.iter().find(|item| item["nativeID"] == row["nativeID"])
+                        .is_none_or(|item| item == row)))
+            })
+        } else { None };
         let mut ui_tabs = Vec::new();
         let mut ui_allowed = BTreeSet::new();
         if permissions.contains(READ) && permissions.contains(UI_CONTEXT) {
@@ -1796,6 +1886,11 @@ impl Bridge for LibraryBridge<'_> {
             }
         }
         let mut output=json!({"outputs":outputs,"selection":selected,"childNotes":child_notes,"collections":collection_objects,"selectedCollection":visible_selected_collection,"resources":resources,"permissions":permissions,"uiTabs":ui_tabs,"uiSelectedTab":ui_selected,"uiEvents":ui_events,"citationStyles":citation_styles});
+        if let Some(snapshot) = collection_snapshot {
+            if serde_json::to_vec(&output)?.len() + serde_json::to_vec(&snapshot)?.len() <= MAX_LINE - 64 * 1024 {
+                output["collectionItemsSnapshot"] = snapshot;
+            }
+        }
         // Optional cached formatting must not overflow the existing host line
         // budget or make unrelated plugin startup fail.
         if serde_json::to_vec(&output)?.len()+serde_json::to_vec(&quick_copy_snapshot)?.len()<=MAX_LINE-64*1024{
@@ -2043,6 +2138,11 @@ impl Bridge for LibraryBridge<'_> {
                 ensure!(serde_json::to_vec(&result)?.len()<=512*1024,"child collection response exceeds bridge budget");
                 ensure!(<[u8;32]>::from(Sha256::digest(serde_json::to_vec(&self.reader.organization()?)?))==self.organization_sha256,"native collection hierarchy changed; reopen plugin invocation");
                 Ok(result)
+            }
+            "collections.itemsExact" => {
+                ensure!(p.as_object().is_some_and(|v| v.len() == 1 && v.contains_key("collectionID")), "invalid exact collection query");
+                let id = p["collectionID"].as_str().context("canonical collection required")?;
+                self.collection_items_exact(id, MAX_RESULTS, 512 * 1024)
             }
             "collections.items" => {
                 let value = p

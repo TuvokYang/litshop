@@ -35,6 +35,8 @@ pub struct DesktopCursor {
     pub sort: DesktopSort,
     pub collection: Option<String>,
     pub scope_revision: Option<u64>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    pub tags: Vec<String>,
     pub missing: bool,
     pub key: String,
     pub id: String,
@@ -297,6 +299,19 @@ fn sparse_collection_page_mode(
     )?)
 }
 
+/// Canonical exact AND tags, never a semicolon-delimited display string.
+fn normalized_tags(tags:&[String])->Result<Vec<String>> {
+    ensure!(tags.len()<=64,"too many tag filters");
+    let tags=tags.iter().map(|s|fold(s)).collect::<BTreeSet<_>>();
+    ensure!(tags.iter().all(|s|!s.is_empty()&&s.len()<=1024),"invalid tag filter");
+    Ok(tags.into_iter().collect())
+}
+fn tag_predicates(sql:&mut String,args:&mut Vec<SqlValue>,column:&str,tags:&[String]) {
+    for tag in tags {
+        sql.push_str(&format!(" AND EXISTS(SELECT 1 FROM facets t WHERE t.kind='tag' AND t.folded=? AND t.unit_id={column})"));
+        args.push(SqlValue::Text(tag.clone()));
+    }
+}
 fn page_group_query(
     missing: &str,
     key: &str,
@@ -306,6 +321,7 @@ fn page_group_query(
     group: usize,
     after: Option<&DesktopCursor>,
     membership_key: Option<&str>,
+    tags:&[String],
     sparse: bool,
     deferred: bool,
     remaining: usize,
@@ -336,6 +352,7 @@ fn page_group_query(
         sql.push_str(" AND EXISTS(SELECT 1 FROM public_metadata_membership cm WHERE cm.unit_id=d.unit_id AND cm.raw_key=?)");
         args.push(SqlValue::Text(c.into()));
     }
+    tag_predicates(&mut sql,&mut args,"d.unit_id",tags);
     sql.push_str(&format!(" ORDER BY d.{key} {order},d.unit_id {order} LIMIT ?"));
     if sparse && deferred && membership_key.is_some() {
         sql.push_str(&format!(") {projection} FROM selected s CROSS JOIN desktop_items d ON d.unit_id=s.unit_id ORDER BY d.{key} {order},d.unit_id {order}"));
@@ -349,6 +366,7 @@ fn page(
     root: &Path,
     sort: DesktopSort,
     collection: Option<&str>,
+    tags:&[String],
     after: Option<&DesktopCursor>,
     limit: usize,
 ) -> Result<DesktopItemPage> {
@@ -358,6 +376,7 @@ fn page(
             .is_none_or(|s| !s.is_empty() && s.len() <= 1024 && !s.chars().any(char::is_control)),
         "invalid desktop collection scope"
     );
+    let tags=normalized_tags(tags)?;
     with_search_snapshot(db, |db| {
         let g = generation(db)?;
         ensure!(
@@ -388,7 +407,7 @@ fn page(
                 c.generation == g.generation
                     && c.sort == sort
                     && c.collection.as_deref() == collection
-                    && c.scope_revision == scope_revision,
+                    && c.scope_revision == scope_revision && c.tags==tags,
                 "desktop cursor stale; reload table"
             );
             ensure!(
@@ -412,9 +431,11 @@ fn page(
             DesktopSortDirection::Descending => ("DESC", "<"),
         };
         if let Some(c) = after {
-            let sql=format!("SELECT {missing},{key} FROM desktop_items WHERE unit_id=?1 AND (?2 IS NULL OR EXISTS(SELECT 1 FROM public_metadata_membership cm WHERE cm.unit_id=desktop_items.unit_id AND cm.raw_key=?2))");
+            let mut sql=format!("SELECT {missing},{key} FROM desktop_items WHERE unit_id=?1 AND (?2 IS NULL OR EXISTS(SELECT 1 FROM public_metadata_membership cm WHERE cm.unit_id=desktop_items.unit_id AND cm.raw_key=?2))");
+            let mut args=vec![SqlValue::Text(c.id.clone()),membership_key.as_ref().map_or(SqlValue::Null,|s|SqlValue::Text(s.clone()))];
+            tag_predicates(&mut sql,&mut args,"desktop_items.unit_id",&tags);
             let actual: Option<(bool, String)> = db
-                .query_row(&sql, params![c.id, membership_key.as_deref()], |r| {
+                .query_row(&sql, params_from_iter(args), |r| {
                     Ok((r.get(0)?, r.get(1)?))
                 })
                 .optional()?;
@@ -433,7 +454,7 @@ fn page(
             }
             let (sql, args) = page_group_query(
                 missing, key, idx, order, cmp, group, after,
-                membership_key.as_deref(), sparse, deferred, limit + 1 - rows.len(),
+                membership_key.as_deref(), &tags, sparse, deferred, limit + 1 - rows.len(),
             );
             let mut q = db.prepare_cached(&sql)?;
             let mut result = q.query(params_from_iter(args))?;
@@ -465,6 +486,7 @@ fn page(
                 sort,
                 collection: collection.map(str::to_string),
                 scope_revision,
+                tags:tags.clone(),
                 missing: *m,
                 key: k.clone(),
                 id: r.id.clone(),
@@ -494,7 +516,11 @@ impl LibraryReader {
         limit: usize,
     ) -> Result<DesktopItemPage> {
         let db = read_only_db(&self.root)?;
-        page(&db, &self.root, sort, collection, after, limit)
+        page(&db, &self.root, sort, collection, &[], after, limit)
+    }
+    pub fn desktop_page_tagged(&self,sort:DesktopSort,collection:Option<&str>,tags:&[String],after:Option<&DesktopCursor>,limit:usize)->Result<DesktopItemPage>{
+        let db=read_only_db(&self.root)?;
+        page(&db,&self.root,sort,collection,tags,after,limit)
     }
 }
 impl Library {
@@ -505,10 +531,114 @@ impl Library {
         after: Option<&DesktopCursor>,
         limit: usize,
     ) -> Result<DesktopItemPage> {
-        page(&self.db, &self.root, sort, collection, after, limit)
+        page(&self.db, &self.root, sort, collection, &[], after, limit)
+    }
+    pub fn desktop_page_tagged(&self,sort:DesktopSort,collection:Option<&str>,tags:&[String],after:Option<&DesktopCursor>,limit:usize)->Result<DesktopItemPage>{
+        page(&self.db,&self.root,sort,collection,tags,after,limit)
     }
 }
 
+/// Tag counts are from exact distinct live literature units in the bound
+/// scope. A selected search viewport may pass its explicit hit IDs; an empty
+/// list really means no hits, never an unrestricted library.
+#[derive(Debug,Clone,Serialize,Deserialize,PartialEq,Eq)]
+pub struct TagFacetCursor {pub generation:String,pub scope_sha256:String,pub after:String}
+#[derive(Debug,Clone,Serialize,Deserialize,PartialEq,Eq)]
+pub struct TagFacetPage {pub values:Vec<FacetValue>,pub next:Option<TagFacetCursor>,pub matching_units:u64}
+fn tag_scope_snapshot(db:&Connection,root:&Path,collection:Option<&str>)->Result<(String,Option<u64>,Option<String>)>{
+    let g=generation(db)?;
+    ensure!(!g.dirty&&public_metadata::ready(db)?,"tag projection unavailable");
+    let mark=read_marker(root)?;
+    ensure!(mark.format==1 && mark.generation==g.generation && mark.units_identity==stat_identity(&root.join("units"),true)?,"tag projection marker differs");
+    let (revision,key)=if let Some(id)=collection{
+        validate_id(id)?;
+        let org=LibraryReader::open(root)?.organization()?;
+        ensure!(org.collections.iter().any(|c| c.id==id&&!c.deleted),"tag collection unavailable");
+        (Some(org.revision),Some(collection_membership_key(id)?))
+    }else{(None,None)};
+    Ok((g.generation,revision,key))
+}
+fn tag_scope_units(key:Option<&str>,tags:&[String],ids:Option<&[String]>)->(String,Vec<SqlValue>){
+    let(mut sql,mut args)=if let Some(first)=tags.first(){
+        ("SELECT d.unit_id FROM (SELECT DISTINCT unit_id FROM facets WHERE kind='tag' AND folded=?) t CROSS JOIN desktop_items d ON d.unit_id=t.unit_id WHERE 1=1".to_owned(),vec![SqlValue::Text(first.clone())])
+    }else{
+        ("SELECT d.unit_id FROM desktop_items d WHERE 1=1".to_owned(),Vec::new())
+    };
+    if let Some(key)=key{
+        sql.push_str(" AND EXISTS(SELECT 1 FROM public_metadata_membership cm WHERE cm.unit_id=d.unit_id AND cm.raw_key=?)");
+        args.push(SqlValue::Text(key.into()));
+    }
+    tag_predicates(&mut sql,&mut args,"d.unit_id",tags.get(1..).unwrap_or(&[]));
+    if let Some(ids)=ids{
+        sql.push_str(" AND d.unit_id IN (SELECT value FROM json_each(?))");
+        args.push(SqlValue::Text(serde_json::to_string(ids).expect("string array")));
+    }
+    (sql,args)
+}
+fn tag_scope_count(db:&Connection,root:&Path,collection:Option<&str>,tags:&[String])->Result<u64>{
+    let tags=normalized_tags(tags)?;
+    with_search_snapshot(db,|db|{
+        let (_,revision,key)=tag_scope_snapshot(db,root,collection)?;
+        let (scope,args)=tag_scope_units(key.as_deref(),&tags,None);
+        let count=db.query_row(&format!("SELECT count(*) FROM ({scope})"),params_from_iter(args),|r|r.get(0))?;
+        if let Some(rev)=revision{ensure!(LibraryReader::open(root)?.organization()?.revision==rev,"tag collection scope changed");}
+        Ok(count)
+    })
+}
+fn tag_facets_page(db:&Connection,root:&Path,collection:Option<&str>,tags:&[String],unit_ids:Option<&[String]>,lookup:&str,after:Option<&TagFacetCursor>,limit:usize)->Result<TagFacetPage>{
+    ensure!((1..=200).contains(&limit),"tag page limit 1..200");
+    let tags=normalized_tags(tags)?;
+    let lookup=fold(lookup);
+    ensure!(lookup.len()<=1024,"tag lookup too long");
+    let ids=unit_ids.map(|ids|->Result<Vec<String>>{
+        ensure!(ids.len()<=500,"tag search viewport too large");
+        for id in ids{validate_id(id)?;}
+        Ok(ids.iter().cloned().collect::<BTreeSet<_>>().into_iter().collect())
+    }).transpose()?;
+    with_search_snapshot(db,|db|{
+        let (generation,revision,key)=tag_scope_snapshot(db,root,collection)?;
+        let scope_sha256=format!("{:x}",Sha256::digest(serde_json::to_vec(&(collection,revision,&tags,&ids,&lookup))?));
+        if let Some(c)=after{ensure!(c.generation==generation&&c.scope_sha256==scope_sha256&&c.after.len()<=1024,"tag facet cursor stale; reload");}
+        let (scope,mut args)=tag_scope_units(key.as_deref(),&tags,ids.as_deref());
+        let matching_units=db.query_row(&format!("SELECT count(*) FROM ({scope})"),params_from_iter(args.clone()),|r|r.get(0))?;
+        let mut sql=format!("SELECT min(f.value),count(DISTINCT f.unit_id),f.folded FROM ({scope}) scoped JOIN facets f ON f.unit_id=scoped.unit_id WHERE f.kind='tag'");
+        if !lookup.is_empty(){sql.push_str(" AND instr(f.folded,?)>0");args.push(SqlValue::Text(lookup.clone()));}
+        if let Some(c)=after{sql.push_str(" AND f.folded>?");args.push(SqlValue::Text(c.after.clone()));}
+        sql.push_str(" GROUP BY f.folded ORDER BY f.folded LIMIT ?");
+        args.push(SqlValue::Integer((limit+1)as i64));
+        let mut stmt=db.prepare_cached(&sql)?;
+        let mut rows=stmt.query(params_from_iter(args))?;
+        let mut values=Vec::new();
+        let mut last=None;
+        let mut bytes=0usize;
+        while let Some(r)=rows.next()?{
+            if values.len()==limit{
+                let next=last.map(|after|TagFacetCursor{generation:generation.clone(),scope_sha256:scope_sha256.clone(),after});
+                if let Some(rev)=revision{ensure!(LibraryReader::open(root)?.organization()?.revision==rev,"tag collection scope changed");}
+                return Ok(TagFacetPage{values,next,matching_units});
+            }
+            let value:String=r.get(0)?;
+            let folded:String=r.get(2)?;
+            bytes=bytes.saturating_add(value.len()+folded.len());
+            ensure!(bytes<=1024*1024,"tag page byte budget exceeded");
+            last=Some(folded);
+            values.push(FacetValue{value,count:r.get(1)?});
+        }
+        if let Some(rev)=revision{ensure!(LibraryReader::open(root)?.organization()?.revision==rev,"tag collection scope changed");}
+        Ok(TagFacetPage{values,next:None,matching_units})
+    })
+}
+impl LibraryReader {
+    pub fn tag_facets_page(&self,collection:Option<&str>,tags:&[String],unit_ids:Option<&[String]>,lookup:&str,after:Option<&TagFacetCursor>,limit:usize)->Result<TagFacetPage>{
+        let db=read_only_db(&self.root)?;
+        tag_facets_page(&db,&self.root,collection,tags,unit_ids,lookup,after,limit)
+    }
+}
+impl Library {
+    pub fn desktop_tagged_count(&self,collection:Option<&str>,tags:&[String])->Result<u64>{
+        tag_scope_count(&self.db,&self.root,collection,tags)
+    }
+}
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -559,7 +689,7 @@ mod tests {
                 for group in 0..=1{
                     if field=="0"&&group==1{continue}
                     let read=|sparse|->Result<_>{
-                        let (sql,args)=page_group_query(field,key,idx,order,cmp,group,None,Some("medium"),sparse,true,101);
+                        let (sql,args)=page_group_query(field,key,idx,order,cmp,group,None,Some("medium"),&[],sparse,true,101);
                         let mut stmt=db.prepare(&sql)?;
                         let rows=stmt.query_map(params_from_iter(args),|r|Ok((r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,u64>(3)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;
                         Ok((rows,stmt.get_status(StatementStatus::VmStep)))
@@ -570,7 +700,7 @@ mod tests {
             }
         }
         let read = |missing, key, idx, order, cmp, group, after: Option<&DesktopCursor>, sparse, remaining| -> Result<_> {
-            let (sql, args) = page_group_query(missing,key,idx,order,cmp,group,after,Some("sparse"),sparse,true,remaining);
+            let (sql, args) = page_group_query(missing,key,idx,order,cmp,group,after,Some("sparse"),&[],sparse,true,remaining);
             let mut stmt = db.prepare(&sql)?;
             let rows = stmt.query_map(params_from_iter(args), |r| Ok((
                 r.get::<_,String>(0)?,r.get::<_,String>(1)?,r.get::<_,String>(2)?,r.get::<_,u64>(3)?
@@ -597,7 +727,7 @@ mod tests {
                     if let Some(row)=old.first() {
                         let cursor=DesktopCursor{
                             generation:String::new(),sort:DesktopSort::default(),collection:None,
-                            scope_revision:None,missing:group==1,key:row.1.clone(),id:row.2.clone(),
+                            scope_revision:None,tags:vec![],missing:group==1,key:row.1.clone(),id:row.2.clone(),
                         };
                         assert_eq!(
                             read(missing,key,idx,order,cmp,group,Some(&cursor),false,7)?.0,
@@ -607,6 +737,70 @@ mod tests {
                 }
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn scoped_tag_facets_exact_and_counts_cursor_binding()->Result<()> {
+        let td=tempfile::tempdir()?;
+        let root=td.path().join("lib");
+        let mut lib=Library::open(&root)?;
+        let cid=lib.create_collection(lib.organization()?.revision,"Scope",None)?;
+        let key=collection_membership_key(&cid)?;
+        let mut ids=Vec::new();
+        for(title,tags,in_scope) in [
+            ("A",vec!["Alpha","Beta","beta","a;literal"],true),
+            ("B",vec!["alpha","Beta"],true),
+            ("C",vec!["Alpha","Gamma"],true),
+            ("D",vec!["Alpha","Beta","Outside"],false),
+        ]{
+            ids.push(lib.create_with_metadata(title,Metadata{tags:tags.into_iter().map(str::to_owned).collect(),collections:if in_scope{vec![key.clone()]}else{vec![]},..Default::default()})?);
+        }
+        let chosen=vec!["ALPHA".into(),"beta".into(),"Beta".into()];
+        assert_eq!(lib.desktop_tagged_count(Some(&cid),&chosen)?,2);
+        let page=lib.desktop_page_tagged(Default::default(),Some(&cid),&chosen,None,1)?;
+        assert_eq!(page.items[0].id,ids[0]);
+        let cursor=page.next.unwrap();
+        assert_eq!(cursor.tags,vec!["alpha","beta"]);
+        assert!(lib.desktop_page_tagged(Default::default(),Some(&cid),&["alpha".into()],Some(&cursor),1).is_err());
+        assert!(lib.desktop_page(Default::default(),Some(&cid),Some(&cursor),1).is_err());
+        let second=lib.desktop_page_tagged(Default::default(),Some(&cid),&chosen,Some(&cursor),1)?;
+        assert_eq!(second.items[0].id,ids[1]);assert!(second.next.is_none());
+        // Filter before every sort/pagination limit; compare all native
+        // ascending/descending orders against the unfiltered exact order.
+        for collection in [None,Some(cid.as_str())]{
+            let expected_ids=if collection.is_some(){vec![ids[0].clone(),ids[1].clone()]}else{vec![ids[0].clone(),ids[1].clone(),ids[3].clone()]};
+            assert_eq!(lib.desktop_tagged_count(collection,&chosen)?,expected_ids.len() as u64);
+            for field in [DesktopSortField::Title,DesktopSortField::Creator,DesktopSortField::Year,DesktopSortField::ItemType,DesktopSortField::AttachmentStatus]{
+                for direction in [DesktopSortDirection::Ascending,DesktopSortDirection::Descending]{
+                    let sort=DesktopSort{field,direction};
+                    let expected=lib.desktop_page(sort,collection,None,20)?.items.into_iter().filter(|r|expected_ids.contains(&r.id)).map(|r|r.id).collect::<Vec<_>>();
+                    let mut cursor=None;let mut actual=Vec::new();
+                    loop{
+                        let page=lib.desktop_page_tagged(sort,collection,&chosen,cursor.as_ref(),1)?;
+                        actual.extend(page.items.into_iter().map(|r|r.id));
+                        cursor=page.next;
+                        if cursor.is_none(){break;}
+                        assert!(actual.len()<expected_ids.len(),"cursor repeated or inconsistent");
+                    }
+                    assert_eq!(actual,expected);
+                }
+            }
+        }
+        let reader=LibraryReader::open(&root)?;
+        let f=reader.tag_facets_page(Some(&cid),&chosen,None,"",None,1)?;
+        assert_eq!(f.matching_units,2);assert_eq!(f.values[0].value,"a;literal");
+        let cur=f.next.unwrap();
+        let f=reader.tag_facets_page(Some(&cid),&chosen,None,"",Some(&cur),20)?;
+        assert_eq!(f.values.iter().map(|v|(fold(&v.value),v.count)).collect::<Vec<_>>(),[("alpha".into(),2),("beta".into(),2)]);
+        assert!(reader.tag_facets_page(Some(&cid),&chosen,None,"beta",Some(&cur),10).is_err());
+        let exact=reader.tag_facets_page(None,&[],Some(&ids[..1]),"BETA",None,20)?;
+        assert_eq!(exact.matching_units,1);assert_eq!(exact.values.len(),1);assert_eq!(exact.values[0].count,1);
+        let empty=reader.tag_facets_page(None,&[],Some(&[]),"",None,20)?;
+        assert_eq!(empty.matching_units,0);assert!(empty.values.is_empty());
+        lib.set_metadata(&ids[0],Metadata{tags:vec!["Alpha".into()],collections:vec![key],..Default::default()})?;
+        assert!(reader.tag_facets_page(Some(&cid),&chosen,None,"",Some(&cur),10).is_err());
+        assert!(lib.desktop_page_tagged(Default::default(),Some(&cid),&chosen,Some(&cursor),1).is_err());
         Ok(())
     }
 
