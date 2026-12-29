@@ -14,6 +14,26 @@ use study_runner::{StudyAttemptReview, StudyRunner};
 const PAGE: usize = 24;
 const HISTORY_PAGE: usize = 24;
 
+fn eligible_task_profile(profile:&AgentProfile,role:Option<&StudyAgentBinding>)->bool{
+    role.map_or_else(||profile.allows_role(AgentRoleKind::Executor),
+        |binding|!binding.retired&&binding.profile_id==profile.id&&binding.role.allows_profile(profile))
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct SchedulerProfileChoice{
+    role:Option<String>,profile_id:String,revision:u64,label:String,
+}
+fn scheduler_profile_choices(registry:&AgentRegistry,bindings:&[StudyAgentBinding])->Vec<SchedulerProfileChoice>{
+    if bindings.is_empty(){
+        return registry.profiles.iter().filter(|p|eligible_task_profile(p,None))
+            .map(|p|SchedulerProfileChoice{role:None,profile_id:p.id.clone(),revision:p.revision,
+                label:format!("{} · {}",p.name,p.id.chars().take(8).collect::<String>())}).collect();
+    }
+    bindings.iter().filter_map(|binding|{
+        let p=registry.profiles.iter().find(|p|eligible_task_profile(p,Some(binding)))?;
+        Some(SchedulerProfileChoice{role:Some(binding.id.clone()),profile_id:p.id.clone(),revision:p.revision,label:format!("{} · {}",binding.name,p.name)})
+    }).collect()
+}
+
 struct TaskForm {
     target: Option<(String, u64)>,
     title: Entity<InputState>,
@@ -309,8 +329,11 @@ impl SchedulerUi {
                         review.task().revision == p.revision,
                         "Task changed during review"
                     );
+                    let registry_path=litshop_plugins::agent_profiles::default_registry_path()?;
                     if let Some(role)=p.role{
-                        review=review.with_agent_role(project,role,litshop_plugins::agent_profiles::default_registry_path()?)?;
+                        review=review.with_agent_role(project,role,registry_path)?;
+                    }else{
+                        review=review.with_saved_executor(project,registry_path)?;
                     }
                     if let Some(grant) = grant {
                         let binding = grant
@@ -688,7 +711,7 @@ impl AgentWindow {
             .registry
             .profiles
             .iter()
-            .find(|p| p.enabled && Some(&p.id) == state.profile_id.as_ref())
+            .find(|p| Some(&p.id) == state.profile_id.as_ref()&&eligible_task_profile(p,role.as_ref()))
             .context(i18n::text("study.task.choose-agent"))?
             .clone();
         anyhow::ensure!(
@@ -747,7 +770,7 @@ impl AgentWindow {
             .registry
             .profiles
             .iter()
-            .find(|p| p.enabled && Some(&p.id) == state.profile_id.as_ref())
+            .find(|p| Some(&p.id) == state.profile_id.as_ref()&&eligible_task_profile(p,role.as_ref()))
             .context(i18n::text("study.task.choose-agent"))?
             .clone();
         let preparation = if let Some(form) = form {
@@ -990,38 +1013,40 @@ impl AgentWindow {
         let page = state.page;
         let pages = snap.tasks.len().div_ceil(PAGE).max(1);
         let idle = state.idle_edit();
-        let profiles:Vec<(Option<String>,String,String)>=if state.role_bindings.is_empty(){
-            self.registry.profiles.iter().filter(|p|p.enabled)
-                .map(|p|(None,p.id.clone(),format!("{} · {}",p.name,p.id.chars().take(8).collect::<String>()))).collect()
-        }else{
-            state.role_bindings.iter().filter(|b|!b.retired).filter_map(|b|{
-                let p=self.registry.profiles.iter().find(|p|p.enabled&&p.id==b.profile_id)?;
-                Some((Some(b.id.clone()),p.id.clone(),format!("{} · {}",b.name,p.name)))
-            }).collect()
-        };
-        let chosen=profiles.iter().find(|p|p.0==state.role_id&&Some(&p.1)==state.profile_id.as_ref())
-            .map(|p|approval_visible(&p.2))
-            .unwrap_or_else(||i18n::text(if state.role_bindings.is_empty(){"study.task.choose-agent"}else{"study.agent.choose-role"}).into());
+        let profiles=scheduler_profile_choices(&self.registry,&state.role_bindings);
+        let chosen=profiles.iter().find(|p|p.role==state.role_id&&Some(&p.profile_id)==state.profile_id.as_ref())
+            .map(|p|approval_visible(&p.label))
+            .unwrap_or_else(||i18n::text(if profiles.is_empty(){"study.agent.no-eligible-profiles"}else if state.role_bindings.is_empty(){"study.task.choose-agent"}else{"study.agent.choose-role"}).into());
         let weak = cx.weak_entity();
         let cap = state.runner.as_ref().map_or(2, StudyRunner::max_active);
         let menu = Button::new("study-task-agent")
             .small()
             .label(chosen)
             .dropdown_menu(move |menu, _, _| {
-                let mut m = menu;
-                for (role,id,name) in profiles.clone() {
-                    let w = weak.clone();
-                    m = m.item(PopupMenuItem::new(approval_visible(&name)).on_click(
-                        move |_, _, cx| {
-                            let _ = w.update(cx, |this, cx| {
-                                if this.scheduler_ui.pending.is_some()||this.scheduler_ui.review.is_some()||this.scheduler_ui.grant_form.is_some(){return;}
-                                this.scheduler_ui.role_id=role.clone();
-                                this.scheduler_ui.profile_id = Some(id.clone());
-                                this.scheduler_ui.profile_auth = false;
-                                cx.notify();
+                let mut m=menu;
+                if profiles.is_empty(){
+                    m=m.item(PopupMenuItem::new(i18n::text("study.agent.no-eligible-profiles")).disabled(true));
+                }
+                for choice in profiles.clone(){
+                    let w=weak.clone();
+                    m=m.item(PopupMenuItem::new(approval_visible(&choice.label)).on_click(move|_,_,cx|{
+                        let _=w.update(cx,|this,cx|{
+                            if this.scheduler_ui.pending.is_some()||this.scheduler_ui.review.is_some()||this.scheduler_ui.grant_form.is_some(){return;}
+                            let result=this.reload().and_then(|_|{
+                                let current=scheduler_profile_choices(&this.registry,&this.scheduler_ui.role_bindings);
+                                anyhow::ensure!(current.contains(&choice),i18n::text("study.agent.ineligible"));
+                                Ok(())
                             });
-                        },
-                    ));
+                            if let Err(error)=result{
+                                this.scheduler_ui.role_id=None;this.scheduler_ui.profile_id=None;
+                                this.scheduler_ui.profile_auth=false;this.scheduler_ui.report(Err(error));cx.notify();return;
+                            }
+                            this.scheduler_ui.role_id=choice.role.clone();
+                            this.scheduler_ui.profile_id=Some(choice.profile_id.clone());
+                            this.scheduler_ui.profile_auth=false;
+                            cx.notify();
+                        });
+                    }));
                 }
                 m
             });
@@ -2348,6 +2373,26 @@ fn attempt_review_rows(r: &StudyAttemptReview) -> Vec<(bool, String)> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn scheduler_picker_requires_matching_enabled_role_or_legacy_executor(){
+        let dir=tempfile::tempdir().unwrap();
+        let mut coordinator=AgentProfile::new("Coordinator".into(),dir.path().join("coord")).unwrap();
+        coordinator.roles.executor=false;coordinator.roles.reviewer=false;
+        let executor=AgentProfile::new("Executor".into(),dir.path().join("exec")).unwrap();
+        let mut registry=AgentRegistry::default();registry.profiles.extend([coordinator.clone(),executor.clone()]);
+        let legacy=scheduler_profile_choices(&registry,&[]);
+        assert_eq!(legacy.len(),1);assert_eq!(legacy[0].profile_id,executor.id);
+        let role=|kind,profile:&AgentProfile|StudyAgentBinding{id:AgentProfile::new_id(),revision:1,role:kind,name:"Role".into(),profile_id:profile.id.clone(),profile_name_hint:profile.name.clone(),retired:false};
+        use litshop_research::study_project::StudyAgentRole;
+        let good=role(StudyAgentRole::Coordinator,&coordinator);
+        let bad=role(StudyAgentRole::Executor,&coordinator);
+        let custom=role(StudyAgentRole::Custom,&executor);
+        assert_eq!(scheduler_profile_choices(&registry,&[good.clone(),bad.clone(),custom]).len(),1);
+        assert!(eligible_task_profile(&coordinator,Some(&good)));assert!(!eligible_task_profile(&coordinator,Some(&bad)));
+        registry.profiles[0].enabled=false;
+        assert!(scheduler_profile_choices(&registry,&[good,bad]).is_empty());
+    }
+
     #[test]
     fn declared_roles_have_exact_selection_and_no_implicit_profile_fallback(){
         let td=tempfile::tempdir().unwrap();

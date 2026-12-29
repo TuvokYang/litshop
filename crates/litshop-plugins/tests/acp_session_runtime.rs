@@ -312,24 +312,80 @@ fn actual_legacy_config_exact_wire_no_guessed_ids_or_fallback(){
     profile.args=vec!["--legacy-config".into()];
     profile.timeout_seconds=10;
     let mut manager=SessionManager::new();
-    manager.open_new("legacy".into(),profile.review().unwrap(),vec![],true,|_|None).unwrap();
+    manager.open_new("legacy".into(),profile.review().unwrap(),vec![
+        litshop_plugins::acp::AcpConfigChoice{config_id:"mode".into(),value:serde_json::json!("plan"),kind:None}
+    ],true,|_|None).unwrap();
     let ready=|s:&SessionStatus|s.phase==SessionPhase::Ready&&!s.config_pending;
     let a=wait(&manager,"legacy",ready);
     let model=LegacySelector::Model.local_id();let mode=LegacySelector::Mode.local_id();
     assert_eq!(current(&a,model),select("old"));assert_eq!(current(&a,mode),select("review"));
+    assert!(a.runtime_error.as_ref().unwrap().contains("Ignored 1"));
+    assert!(!a.negotiated.as_ref().unwrap().options.iter().find(|o|o.id==mode).unwrap().research_control_allowed());
     assert!(manager.set_config_option("legacy",a.config_revision,model,select("guessed")).is_err());
     manager.set_config_option("legacy",a.config_revision,model,select("new")).unwrap();
     let b=wait(&manager,"legacy",|s|ready(s)&&current(s,model)==select("new"));
     assert!(b.runtime_error.is_none());
     assert!(manager.set_config_option("legacy",a.config_revision,mode,select("plan")).is_err());
-    manager.set_config_option("legacy",b.config_revision,mode,select("plan")).unwrap();
-    let c=wait(&manager,"legacy",|s|ready(s)&&current(s,mode)==select("chat"));
-    assert!(c.runtime_error.is_some(),"actual notification supersedes requested choice");
-    manager.set_config_option("legacy",c.config_revision,model,select("old")).unwrap();
+    assert!(manager.set_config_option("legacy",b.config_revision,mode,select("plan")).is_err());
+    assert_eq!(current(&manager.status("legacy").unwrap(),mode),select("review"));
+    manager.set_config_option("legacy",b.config_revision,model,select("old")).unwrap();
     let d=wait(&manager,"legacy",|s|ready(s)&&s.negotiated.as_ref().unwrap().options.iter().all(|o|o.id!=model));
     assert_eq!(d.negotiated.as_ref().unwrap().current_model.as_deref(),Some("new"));
     assert!(d.runtime_error.is_some());assert_eq!(current(&d,mode),select("chat"));
     assert!(manager.set_config_option("legacy",d.config_revision,model,select("old")).is_err());
     manager.close("legacy").unwrap();
     wait(&manager,"legacy",|s|s.phase==SessionPhase::Closed);
+}
+
+#[test]
+fn live_context_breakdown_is_replaced_not_accumulated_or_saved() {
+    let mut profile=AgentProfile::new("Context breakdown fixture".into(),PathBuf::from(env!("CARGO_BIN_EXE_lit-acp-fixture"))).unwrap();
+    profile.args=vec!["--fixture-context-breakdown".into()];
+    profile.timeout_seconds=10;
+    let mut manager=SessionManager::new();
+    manager.open_new("context".into(),profile.review().unwrap(),vec![],true,|_|None).unwrap();
+    let before=wait(&manager,"context",|s|s.phase==SessionPhase::Ready&&
+        s.usage.context.as_ref().is_some_and(|c|c.used==80));
+    let context=before.usage.context.as_ref().unwrap();
+    assert_eq!(context.breakdown.as_ref().unwrap().unclassified,25);
+    assert!(before.usage.account_quota.is_none()&&before.usage.turn.is_none());
+    let turn=manager.send("context","owned context fixture".into(),true).unwrap();
+    let after=wait(&manager,"context",|s|s.phase==SessionPhase::Ready&&s.completed_turn==Some(turn));
+    let context=after.usage.context.as_ref().unwrap();
+    assert_eq!((context.used,context.size),(55,200));
+    assert!(context.breakdown.is_none());
+    assert!(after.usage.account_quota.is_none());
+    assert!(after.runtime_revision>before.runtime_revision);
+    let saved=serde_json::to_string(&manager.history("context").unwrap()).unwrap();
+    assert!(!saved.contains("unclassified")&&!saved.contains("contextBreakdown"));
+    manager.close("context").unwrap();
+    wait(&manager,"context",|s|s.phase==SessionPhase::Closed);
+}
+
+#[test]
+fn actual_research_config_restricted_launch_and_live_wire(){
+    use litshop_plugins::acp::AcpConfigChoice;
+    use serde_json::json;
+    let mut profile=AgentProfile::new("Restricted fixture".into(),PathBuf::from(env!("CARGO_BIN_EXE_lit-acp-runtime-fixture"))).unwrap();
+    profile.args=vec!["--restricted-config".into()];profile.timeout_seconds=10;
+    let choice=|id:&str,value:serde_json::Value|AcpConfigChoice{config_id:id.into(),kind:value.is_boolean().then(||"boolean".into()),value};
+    let choices=vec![choice("mode",json!("plan")),choice("generic",json!(true)),choice("gitWorktree",json!(true)),choice("unknown",json!(true)),choice("model",json!("large"))];
+    let mut manager=SessionManager::new();
+    manager.open_new("restricted".into(),profile.review().unwrap(),choices,true,|_|None).unwrap();
+    let ready=|s:&SessionStatus|s.phase==SessionPhase::Ready&&!s.config_pending;
+    let opened=wait(&manager,"restricted",ready);
+    assert_eq!(current(&opened,"model"),select("large"));
+    assert!(opened.runtime_error.as_ref().unwrap().contains("Ignored 4"));
+    let opts=&opened.negotiated.as_ref().unwrap().options;
+    assert_eq!(opts.iter().filter(|o|o.research_control_allowed()).map(|o|o.id.as_str()).collect::<Vec<_>>(),vec!["model"]);
+    assert!(manager.set_config_option("restricted",opened.config_revision,"mode",select("plan")).is_err());
+    for denied in ["generic","gitWorktree","unknown"]{
+        assert!(manager.set_config_option("restricted",opened.config_revision,denied,ConfigValue::Boolean(true)).is_err());
+    }
+    manager.set_config_option("restricted",opened.config_revision,"model",select("small")).unwrap();
+    let changed=wait(&manager,"restricted",|s|ready(s)&&current(s,"model")==select("small"));
+    assert!(changed.runtime_error.is_none());
+    let turn=manager.send("restricted","owned fixture".into(),true).unwrap();
+    wait(&manager,"restricted",|s|ready(s)&&s.completed_turn==Some(turn));
+    manager.close("restricted").unwrap();wait(&manager,"restricted",|s|s.phase==SessionPhase::Closed);
 }

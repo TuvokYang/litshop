@@ -3,7 +3,7 @@
 use super::*;
 use crate::owned_dialog::{self, DialogOwner, DialogSpec};
 use gpui_component::{
-    Sizable,
+    Sizable,Disableable,
     button::{Button, ButtonVariants},
     menu::{DropdownMenu, PopupMenuItem},
 };
@@ -14,10 +14,17 @@ pub(super) fn role_key(role: StudyAgentRole) -> &'static str {
     match role {
         StudyAgentRole::Coordinator => "study.agent.coordinator",
         StudyAgentRole::Executor => "study.agent.executor",
-        StudyAgentRole::Verifier => "study.agent.verifier",
+        StudyAgentRole::Verifier => "study.agent.reviewer",
         StudyAgentRole::Reviewer => "study.agent.reviewer",
         StudyAgentRole::Custom => "study.agent.custom",
     }
+}
+fn eligible_profiles(registry:&AgentRegistry,role:Option<StudyAgentRole>)->Vec<AgentProfile>{
+    registry.profiles.iter().filter(|p|role.is_some_and(|r|r.allows_profile(p))).cloned().collect()
+}
+fn retained_profile(registry:&AgentRegistry,role:Option<StudyAgentRole>,selected:&AgentProfile)->bool{
+    role.is_some_and(|r|r.allows_profile(selected))
+        &&registry.profiles.iter().any(|p|p==selected)
 }
 fn profile_label(profile: &AgentProfile) -> String {
     format!(
@@ -119,7 +126,7 @@ impl StudyAgentsDialog {
                 self.error = None;
                 if let Some(d) = self.draft.as_mut() {
                     if let Some(p) = d.profile.as_ref() {
-                        if !self.registry.profiles.iter().any(|x| x == p && x.enabled) {
+                        if !retained_profile(&self.registry,d.role,p) {
                             d.profile = None;
                         }
                     }
@@ -128,6 +135,7 @@ impl StudyAgentsDialog {
             Err(e) => {
                 self.error = Some(format!("{e:#}"));
                 self.registry = AgentRegistry::default();
+                if let Some(d)=self.draft.as_mut(){d.profile=None;}
             }
         }
         cx.notify();
@@ -149,7 +157,7 @@ impl StudyAgentsDialog {
                 self.registry
                     .profiles
                     .iter()
-                    .find(|p| p.id == b.profile_id && p.enabled)
+                    .find(|p| p.id == b.profile_id && b.role.allows_profile(p))
             })
             .cloned();
         let name = cx.new(|cx| {
@@ -211,6 +219,9 @@ impl StudyAgentsDialog {
         if name.is_empty() {
             return;
         }
+        if !retained_profile(&self.registry,Some(role),&profile){
+            self.error=Some(i18n::text("study.agent.ineligible").into());cx.notify();return;
+        }
         let operation = if let Some(id) = d.id.clone() {
             AgentRoleOp::Edit {
                 id,
@@ -229,6 +240,8 @@ impl StudyAgentsDialog {
     }
     fn render_draft(&self, d: &Draft, cx: &mut Context<Self>) -> Div {
         let weak = cx.weak_entity();
+        let draft_id=d.name.entity_id();
+        let expected_role=d.role;
         let role_menu = Button::new("study-role-kind")
             .small()
             .label(
@@ -239,14 +252,15 @@ impl StudyAgentsDialog {
             )
             .dropdown_menu(move |menu, _, _| {
                 let mut m = menu;
-                for role in StudyAgentRole::ALL {
+                for role in StudyAgentRole::SELECTABLE {
                     let w = weak.clone();
                     m = m.item(PopupMenuItem::new(i18n::text(role_key(role))).on_click(
                         move |_, _, cx| {
                             let _ = w.update(cx, |this, cx| {
                                 if !this.pending {
-                                    if let Some(d) = this.draft.as_mut() {
+                                    if let Some(d) = this.draft.as_mut().filter(|d|d.name.entity_id()==draft_id){
                                         d.role = Some(role);
+                                        if d.profile.as_ref().is_some_and(|p|!retained_profile(&this.registry,Some(role),p)){d.profile=None;}
                                     }
                                     cx.notify();
                                 }
@@ -257,43 +271,34 @@ impl StudyAgentsDialog {
                 m
             });
         let weak = cx.weak_entity();
-        let candidates = self
-            .registry
-            .profiles
-            .iter()
-            .filter(|p| p.enabled)
-            .cloned()
-            .collect::<Vec<_>>();
+        let candidates=eligible_profiles(&self.registry,d.role);
+        let have_candidates=!candidates.is_empty();
         let profile_menu = Button::new("study-role-profile")
             .small()
+            .disabled(!have_candidates||self.pending)
             .label(
-                d.profile
-                    .as_ref()
+                d.profile.as_ref().filter(|p|retained_profile(&self.registry,d.role,p))
                     .map(profile_label)
-                    .unwrap_or_else(|| i18n::text("study.agent.choose-profile").into()),
+                    .unwrap_or_else(||i18n::compact(if expected_role.is_some()&&!have_candidates{"study.agent.no-eligible-profiles"}else{"study.agent.choose-profile"}).into()),
             )
             .dropdown_menu(move |menu, _, _| {
-                let mut m = menu;
-                for profile in candidates.clone() {
-                    let w = weak.clone();
-                    m = m.item(PopupMenuItem::new(profile_label(&profile)).on_click(
-                        move |_, _, cx| {
-                            let _ = w.update(cx, |this, cx| {
-                                if !this.pending {
-                                    if let Some(d) = this.draft.as_mut() {
-                                        d.profile = Some(profile.clone());
-                                    }
-                                    cx.notify();
-                                }
-                            });
-                        },
-                    ));
+                let mut m=menu;
+                for profile in candidates.clone(){
+                    let w=weak.clone();
+                    m=m.item(PopupMenuItem::new(profile_label(&profile)).on_click(move|_,_,cx|{
+                        let _=w.update(cx,|this,cx|{
+                            if this.pending{return;}
+                            if let Some(d)=this.draft.as_mut().filter(|d|d.name.entity_id()==draft_id&&d.role==expected_role){
+                                if retained_profile(&this.registry,d.role,&profile){d.profile=Some(profile.clone());}
+                            }
+                            cx.notify();
+                        });
+                    }));
                 }
                 m
             });
         let ready = !self.pending
-            && d.role.is_some()
-            && d.profile.is_some()
+            && d.profile.as_ref().is_some_and(|p|retained_profile(&self.registry,d.role,p))
             && !d.name.read(cx).value().trim().is_empty();
         div()
             .flex()
@@ -494,7 +499,8 @@ impl Render for StudyAgentsDialog {
                                     "study.agent.retired"
                                 } else {
                                     match profile {
-                                        Some(p) if p.enabled => "study.agent.linked",
+                                        Some(p) if b.role.allows_profile(p) => "study.agent.linked",
+                                        Some(p) if p.enabled => "study.agent.ineligible",
                                         Some(_) => "study.agent.disabled",
                                         None => "study.agent.missing",
                                     }
@@ -545,7 +551,7 @@ impl Render for StudyAgentsDialog {
                                         div()
                                             .text_xs()
                                             .text_color(rgb(
-                                                if !b.retired && profile.is_none_or(|p| !p.enabled)
+                                                if !b.retired && profile.is_none_or(|p| !b.role.allows_profile(p))
                                                 {
                                                     ds::DANGER
                                                 } else {
@@ -634,5 +640,33 @@ impl AgentWindow {
             move |owner, _, cx| StudyAgentsDialog::new(owner, root, snapshot, registry, cx),
         )?;
         Ok(())
+    }
+}
+
+
+#[cfg(test)]
+mod eligibility_tests{
+    use super::*;
+    #[test]
+    fn role_picker_uses_only_exact_enabled_matching_profiles(){
+        let dir=tempfile::tempdir().unwrap();
+        let mut coordinator=AgentProfile::new("Coordinator only".into(),dir.path().join("coordinator")).unwrap();
+        coordinator.roles.executor=false;coordinator.roles.reviewer=false;
+        let mut executor=AgentProfile::new("Executor only".into(),dir.path().join("executor")).unwrap();
+        executor.roles.coordinator=false;executor.roles.reviewer=false;
+        let mut disabled=AgentProfile::new("Disabled".into(),dir.path().join("disabled")).unwrap();
+        disabled.enabled=false;
+        let reviewer=AgentProfile::new("All roles".into(),dir.path().join("reviewer")).unwrap();
+        let mut registry=AgentRegistry::default();registry.profiles.extend([coordinator.clone(),executor.clone(),disabled.clone(),reviewer.clone()]);
+        assert!(eligible_profiles(&registry,None).is_empty());
+        assert_eq!(eligible_profiles(&registry,Some(StudyAgentRole::Coordinator)),vec![coordinator.clone(),reviewer.clone()]);
+        assert_eq!(eligible_profiles(&registry,Some(StudyAgentRole::Executor)),vec![executor.clone(),reviewer.clone()]);
+        assert_eq!(eligible_profiles(&registry,Some(StudyAgentRole::Reviewer)),vec![reviewer.clone()]);
+        assert_eq!(eligible_profiles(&registry,Some(StudyAgentRole::Verifier)),vec![reviewer.clone()]);
+        assert!(eligible_profiles(&registry,Some(StudyAgentRole::Custom)).is_empty());
+        assert!(!retained_profile(&registry,Some(StudyAgentRole::Executor),&coordinator));
+        assert!(retained_profile(&registry,Some(StudyAgentRole::Coordinator),&coordinator));
+        registry.profiles[0].roles.coordinator=false;registry.profiles[0].revision+=1;
+        assert!(!retained_profile(&registry,Some(StudyAgentRole::Coordinator),&coordinator));
     }
 }

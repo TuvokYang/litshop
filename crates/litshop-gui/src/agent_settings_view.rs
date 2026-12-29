@@ -30,6 +30,28 @@ fn template_key(t:ResearchTemplate)->&'static str{match t{
     ResearchTemplate::None=>"agent.settings.none",ResearchTemplate::DeepRead=>"agent.settings.deep-read",ResearchTemplate::Review=>"agent.settings.review-template",
     ResearchTemplate::Evidence=>"agent.settings.evidence",ResearchTemplate::Methods=>"agent.settings.methods",ResearchTemplate::Gaps=>"agent.settings.gaps",
     ResearchTemplate::Verify=>"agent.settings.verify",ResearchTemplate::Synthesis=>"agent.settings.synthesis"}}
+const PROFILE_ROLE_OPTIONS:[AgentRoleKind;3]=[AgentRoleKind::Coordinator,AgentRoleKind::Executor,AgentRoleKind::Reviewer];
+fn role_checkbox_key(role:AgentRoleKind)->&'static str{match role{
+    AgentRoleKind::Coordinator=>"study.agent.coordinator",AgentRoleKind::Executor=>"study.agent.executor",AgentRoleKind::Reviewer=>"study.agent.reviewer",
+}}
+fn role_checkbox_checked(roles:&AgentRoles,role:AgentRoleKind)->bool{match role{
+    AgentRoleKind::Coordinator=>roles.coordinator,AgentRoleKind::Executor=>roles.executor,AgentRoleKind::Reviewer=>roles.reviewer,
+}}
+/// Role-local checkbox uses Litshop's embedded SVG rather than the
+/// component's unavailable bundled check asset. Both checked and unchecked
+/// states are visible, and the entire labelled control is keyboard/clickable.
+fn role_checkbox_view(index:usize,role:AgentRoleKind,checked:bool)->gpui::Stateful<Div>{
+    let key=role_checkbox_key(role);let tip=i18n::action(key).full;
+    div().id(("agent-profile-role",index)).tab_index(0).h(px(24.)).flex().flex_shrink_0().items_center().gap_1().rounded_sm().px_1().cursor_pointer()
+        .hover(|s|s.bg(rgb(ds::HOVER))).focus(|s|s.border_1().border_color(rgb(ds::ACCENT)))
+        .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
+        .child(div().size(px(16.)).flex_shrink_0().rounded_sm().border_1().border_color(rgb(if checked{ds::ACCENT}else{0x9299A3})).bg(rgb(if checked{ds::ACCENT}else{ds::SURFACE}))
+            .flex().items_center().justify_center().children(checked.then(||ds::icon("check",0xFFFFFF,13.))))
+        .child(div().text_sm().child(i18n::compact(key)))
+}
+fn set_role_checkbox(roles:&mut AgentRoles,role:AgentRoleKind,value:bool){match role{
+    AgentRoleKind::Coordinator=>roles.coordinator=value,AgentRoleKind::Executor=>roles.executor=value,AgentRoleKind::Reviewer=>roles.reviewer=value,
+}}
 fn config_label(value:&ConfigValue)->String{match value{
     ConfigValue::Select(s)=>approval_visible(s),ConfigValue::Boolean(b)=>i18n::compact(if *b{"agent.settings.on"}else{"agent.settings.off"}).into()}}
 impl AgentWindow{
@@ -164,6 +186,14 @@ impl AgentWindow{
                 .child(row("agent.settings.default",onoff("agent-profile-default",self.form.default_requested).on_click(cx.listener(|this,_,_,cx|{
                     if this.form.enabled{this.form.default_requested=!this.form.default_requested;}cx.notify();
                 })),compact))
+                .child(row("study.agent.role",div().flex().flex_wrap().items_center().gap_3()
+                    .children(PROFILE_ROLE_OPTIONS.into_iter().enumerate().map(|(index,role)|{
+                        role_checkbox_view(index,role,role_checkbox_checked(&self.form.roles,role))
+                            .on_click(cx.listener(move|this,_,_,cx|{
+                                let next=!role_checkbox_checked(&this.form.roles,role);
+                                set_role_checkbox(&mut this.form.roles,role,next);cx.notify();
+                            }))
+                    })),compact))
                 .child(row("agent.settings.protocol",div().flex().child(status_chip("agent.settings.stdio")),compact))))
             .child(section("agent.settings.launch","plug",div().flex().flex_col()
                 .children(self.form.managed_pin.as_ref().map(|pin|div().flex().flex_col().gap_1().px_3().py_2()
@@ -215,12 +245,11 @@ impl AgentWindow{
                 .child(row("agent.settings.resume-capability",cap(view.resume),compact))
                 .child(row("agent.settings.auth-methods",muted(view.auth_method_count.to_string()),compact));
             if let Some(model)=&view.current_model{body=body.child(row("agent.settings.model",muted(approval_visible(model)),compact));}
-            if let Some(mode)=&view.current_mode{body=body.child(row("agent.settings.mode",muted(approval_visible(mode)),compact));}
         }else{body=body.child(div().p_3().child(muted(i18n::text("agent.settings.probe-hint"))));}
         let mut defaults=div().flex().flex_col().min_w_0();
         let advertised=snapshot.filter(|s|s.option_defaults);
         if let Some(view)=snapshot{
-            for (i,option) in view.options.iter().enumerate(){
+            for (i,option) in view.options.iter().enumerate().filter(|(_,o)|o.research_control_allowed()){
                 let chosen=self.form.choices.iter().find(|c|c.id==option.id).map(|c|config_label(&c.value));
                 let current=config_label(&option.current);
                 let id=option.id.clone();let values=option.values.clone();
@@ -238,7 +267,7 @@ impl AgentWindow{
                         let name=match &value{ConfigValue::Boolean(_)=>config_label(&value),ConfigValue::Select(_)=>approval_visible(&name)};
                         menu=menu.item(PopupMenuItem::new(name).on_click(move|_,_,cx|{
                             let _=weak.update(cx,|this,cx|{
-                                if this.form.edit==edit&&this.current_probe().and_then(|p|p.capabilities.as_ref()).is_some_and(|v|v.option_defaults&&v.options.iter().any(|o|o.id==option_id&&o.values.iter().any(|(val,_)|val==&value))){
+                                if this.form.edit==edit&&this.current_probe().and_then(|p|p.capabilities.as_ref()).is_some_and(|v|v.option_defaults&&v.options.iter().any(|o|o.research_control_allowed()&&o.id==option_id&&o.values.iter().any(|(val,_)|val==&value))){
                                     this.form.choices.retain(|c|c.id!=option_id);this.form.choices.push(ProfileChoice{id:option_id.clone(),value:value.clone()});cx.notify();
                                 }
                             });
@@ -255,17 +284,19 @@ impl AgentWindow{
         // Saved but no longer advertised overrides are removable, never
         // silently reinterpreted as supported. Backend revalidates fresh preflight.
         for (i,choice) in self.form.choices.iter().enumerate(){
-            if advertised.is_some_and(|v|v.options.iter().any(|o|o.id==choice.id&&o.values.iter().any(|(v,_)|v==&choice.value))){continue}
+            if advertised.is_some_and(|v|v.options.iter().any(|o|o.research_control_allowed()&&o.id==choice.id&&o.values.iter().any(|(v,_)|v==&choice.value))){continue}
             let id=choice.id.clone();
             defaults=defaults.child(div().flex().min_w_0().items_center().gap_2().px_3().py_2()
-                .child(div().flex_1().min_w_0().text_sm().child(format!("{} = {}",approval_visible(&choice.id),config_label(&choice.value))))
+                // Stale/blocked options can only be removed. Do not expose
+                // provider permission/plan/execution names as controls.
+                .child(div().flex_1().min_w_0().text_sm().child(format!("{} #{}",i18n::text("agent.settings.unverified"),i+1)))
                 .child(status_chip("agent.settings.unverified"))
                 .child(ds::action(("agent-option-clear",i),"close",i18n::action("agent.remove"),false).on_click(cx.listener(move|this,_,_,cx|{
                     this.form.choices.retain(|c|c.id!=id);cx.notify();
                 }))));
         }
-        if snapshot.is_none_or(|s|s.options.is_empty())&&self.form.choices.is_empty(){defaults=defaults.child(div().p_3().child(muted(i18n::text(if no_probe{"agent.settings.probe-hint"}else{"agent.settings.options-none"}))));}
-        if snapshot.is_some_and(|s|!s.option_defaults&&!s.options.is_empty()){defaults=defaults.child(div().p_3().child(muted(i18n::text("agent.settings.options-readonly"))));}
+        if snapshot.is_none_or(|s|!s.options.iter().any(|o|o.research_control_allowed()))&&self.form.choices.is_empty(){defaults=defaults.child(div().p_3().child(muted(i18n::text(if no_probe{"agent.settings.probe-hint"}else{"agent.settings.options-none"}))));}
+        if snapshot.is_some_and(|s|!s.option_defaults&&s.options.iter().any(|o|o.research_control_allowed())){defaults=defaults.child(div().p_3().child(muted(i18n::text("agent.settings.options-readonly"))));}
         div().flex().flex_col().gap_3().min_w_0()
             .child(section("agent.settings.negotiated","plug",body))
             .child(section("agent.settings.config-options","layout",defaults))
@@ -393,5 +424,22 @@ impl AgentWindow{
             if let Some(caps)=&probe.capabilities{body=body.child(row("agent.settings.protocol",muted(format!("ACP v{}",caps.protocol_version)),compact));}
         }else{body=body.child(div().p_3().child(muted(i18n::text("agent.settings.no-log"))));}
         div().flex().flex_col().gap_3().min_w_0().child(section("agent.settings.test-log","history",body))
+    }
+}
+
+
+#[cfg(test)]
+mod role_checkbox_tests{
+    use super::*;
+    #[test]
+    fn independent_role_checkboxes_preserve_other_bits(){
+        let mut roles=AgentRoles::default();
+        assert!(PROFILE_ROLE_OPTIONS.iter().all(|&r|role_checkbox_checked(&roles,r)));
+        set_role_checkbox(&mut roles,AgentRoleKind::Executor,false);
+        assert!(roles.coordinator&&!roles.executor&&roles.reviewer);
+        set_role_checkbox(&mut roles,AgentRoleKind::Coordinator,false);
+        assert!(!roles.coordinator&&!roles.executor&&roles.reviewer);
+        set_role_checkbox(&mut roles,AgentRoleKind::Executor,true);
+        assert!(!roles.coordinator&&roles.executor&&roles.reviewer);
     }
 }

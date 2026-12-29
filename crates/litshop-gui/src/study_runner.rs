@@ -87,7 +87,7 @@ impl ActiveGrant {
     }
     fn stop(&self) { self.gate.store(false,Ordering::Release); }
     fn revoke(&self)->Result<()> { self.stop(); self.lease.revoke() }
-    fn setup(&self, role:Option<ReviewedStudyRole>)->Result<AcpSessionSetup>{
+    fn setup(&self, role:Option<ReviewedStudyRole>, executor:Option<ReviewedExecutor>)->Result<AcpSessionSetup>{
         let dispatch=self.lease.clone();
         let call_gate=self.gate.clone();
         let native=AcpNativeTools::new_guarded(self.lease.tool_definitions().to_vec(),move|name,args,turn_guard|{
@@ -95,7 +95,8 @@ impl ActiveGrant {
             // only the independently saved profile here; the scoped
             // provider itself checks the exact project generation.
             let guard=||call_gate.load(Ordering::Acquire)&&turn_guard()
-                &&role.as_ref().is_none_or(ReviewedStudyRole::profile_current);
+                &&role.as_ref().is_none_or(ReviewedStudyRole::profile_current)
+                &&executor.as_ref().is_none_or(ReviewedExecutor::profile_current);
             ensure!(guard(),"Scheduled native tool authority revoked");
             let result=dispatch.call_tool_guarded(name,args,&guard)?;
             ensure!(guard()&&dispatch.authorized(),"Scheduled native tool authority changed");
@@ -121,13 +122,29 @@ struct ReviewedStudyRole{
 impl ReviewedStudyRole{
     fn profile_current(&self)->bool{
         litshop_plugins::agent_profiles::AgentRegistry::load(&self.registry_path)
-            .is_ok_and(|r|r.profiles.iter().any(|p|p==&self.profile&&p.enabled))
+            .is_ok_and(|r|r.profiles.iter().any(|p|p==&self.profile&&self.binding.role.allows_profile(p)))
     }
     fn current(&self)->bool{
         self.project.is_agent_binding_current(&self.project_id,self.generation,&self.binding)
             &&self.profile_current()
     }
     fn receipt(&self)->AttemptRoleReceipt{AttemptRoleReceipt{project_id:self.project_id.clone(),project_generation:self.generation,binding_id:self.binding.id.clone(),binding_revision:self.binding.revision,role:self.binding.role,name:self.binding.name.clone()}}
+}
+/// Exact legacy (undeclared project) Executor binding. Eligibility is not
+/// a grant; the owner must review each independent attempt and tool scope.
+#[derive(Clone)]
+struct ReviewedExecutor{
+    project:StudyProject,project_id:String,generation:u64,
+    registry_path:PathBuf,profile:litshop_plugins::agent_profiles::AgentProfile,
+}
+impl ReviewedExecutor{
+    fn profile_current(&self)->bool{
+        litshop_plugins::agent_profiles::AgentRegistry::load(&self.registry_path).is_ok_and(|registry|
+            registry.profiles.iter().any(|p|p==&self.profile&&p.allows_role(litshop_plugins::agent_profiles::AgentRoleKind::Executor)))
+    }
+    fn current(&self)->bool{
+        self.project.is_unbound_executor_current(&self.project_id,self.generation)&&self.profile_current()
+    }
 }
 fn role_instruction(binding:&StudyAgentBinding)->String{
     let instruction=match binding.role{
@@ -157,6 +174,7 @@ pub struct StudyAttemptReview {
     allows_profile_auth: bool,
     research: Option<StudyAttemptResearch>,
     role:Option<ReviewedStudyRole>,
+    executor:Option<ReviewedExecutor>,
 }
 impl StudyAttemptReview {
     pub fn task(&self) -> &StudyTask { &self.task }
@@ -167,13 +185,21 @@ impl StudyAttemptReview {
     pub fn research(&self)->Option<&StudyAttemptResearch>{self.research.as_ref()}
     pub fn agent_role(&self)->Option<&StudyAgentBinding>{self.role.as_ref().map(|r|&r.binding)}
     pub fn with_agent_role(mut self,project:StudyProject,binding:StudyAgentBinding,registry_path:PathBuf)->Result<Self>{
-        ensure!(self.role.is_none()&&!binding.retired&&binding.profile_id==self.launch.profile().id,"Invalid study Agent role binding");
+        ensure!(self.role.is_none()&&self.executor.is_none()&&!binding.retired&&binding.profile_id==self.launch.profile().id&&binding.role.allows_profile(self.launch.profile()),"Invalid study Agent role binding");
         let snapshot=project.snapshot()?;
         ensure!(snapshot.agent_bindings.iter().any(|b|b==&binding&&!b.retired),"Study Agent role changed; review again");
         let role=ReviewedStudyRole{project,project_id:snapshot.id,generation:snapshot.generation,binding,registry_path,profile:self.launch.profile().clone()};
         ensure!(role.current(),"Study Agent role or saved profile changed; review again");
         self.prompt=prompt_with_role(self.prompt,Some(&role))?;
         self.role=Some(role);Ok(self)
+    }
+    pub fn with_saved_executor(mut self,project:StudyProject,registry_path:PathBuf)->Result<Self>{
+        ensure!(self.role.is_none()&&self.executor.is_none(),"Attempt role already reviewed");
+        let snapshot=project.snapshot()?;
+        ensure!(snapshot.agent_bindings.is_empty(),"Named project role required; no fallback");
+        let executor=ReviewedExecutor{project,project_id:snapshot.id,generation:snapshot.generation,registry_path,profile:self.launch.profile().clone()};
+        ensure!(executor.current(),"Reviewed Executor profile or project changed");
+        self.executor=Some(executor);Ok(self)
     }
     /// Bind a separately prepared local research disclosure to this exact
     /// pending attempt. It confers no authority until the final approval
@@ -289,11 +315,12 @@ struct Active {
     dependencies: DependencyFence,
     grant: Option<ActiveGrant>,
     role: Option<ReviewedStudyRole>,
+    executor: Option<ReviewedExecutor>,
     phase: Phase,
 }
 impl Active {
     fn current(&self,store:&StudyStore,run:&str)->bool{
-        if self.grant.as_ref().is_some_and(|g|!g.lease.authorized()) || self.role.as_ref().is_some_and(|role|!role.current()){return false;}
+        if self.grant.as_ref().is_some_and(|g|!g.lease.authorized()) || self.role.as_ref().is_some_and(|role|!role.current()) || self.executor.as_ref().is_some_and(|executor|!executor.current()){return false;}
         let Ok(snapshot)=store.snapshot()else{return false};
         let Some(task)=snapshot.tasks.iter().find(|t|t.id==self.task_id)else{return false};
         task.status==TaskStatus::Running && task.active_run.as_deref()==Some(run) &&
@@ -306,7 +333,7 @@ impl Active {
 fn finish_terminal(store:&mut StudyStore, active:&Active,run:&str,mut terminal:Terminal)->Result<()>{
     if terminal.status==TaskStatus::Succeeded {
         if store.finish_success_guarded(&active.task_id,run,&terminal.output,
-            &||active.role.as_ref().is_none_or(ReviewedStudyRole::current))?{
+            &||active.role.as_ref().is_none_or(ReviewedStudyRole::current)&&active.executor.as_ref().is_none_or(ReviewedExecutor::current))?{
             return Ok(());
         }
         terminal=Terminal::stale();
@@ -548,7 +575,7 @@ impl StudyRunner {
         let prompt = exact_prompt(&task, &dependencies, &launch)?;
         let outputs = dependencies.iter().map(|(id, _, text)| (id.clone(), text.clone())).collect();
         Ok(StudyAttemptReview { owner: s.owner.clone(), task, dependencies,
-            dependency_outputs: outputs, launch, prompt, allows_profile_auth: allow_profile_auth, research:None,role:None })
+            dependency_outputs: outputs, launch, prompt, allows_profile_auth: allow_profile_auth, research:None,role:None,executor:None })
     }
     pub fn approve(&mut self, review: StudyAttemptReview, approved: bool) -> Result<String> {
         self.approve_inner(review,None,approved)
@@ -572,6 +599,18 @@ impl StudyRunner {
             "Task or dependency result changed; review again");
         if let Some(role)=&review.role{
             ensure!(role.current()&&s.store.root().parent()==Some(role.project.root())&&s.store.root().file_name().is_some_and(|n|n=="schedule"),"Reviewed study Agent role changed");
+        }else{
+            ensure!(review.launch.profile().allows_role(litshop_plugins::agent_profiles::AgentRoleKind::Executor),
+                "The selected profile is not eligible to execute research tasks");
+            // Production scheduler entry points must bind the current
+            // saved Executor before owner approval. Unbound fixture-only
+            // tests explicitly construct synthetic unsaved programs.
+            #[cfg(not(test))]
+            ensure!(review.executor.is_some(),"Saved Executor review required");
+            if let Some(executor)=&review.executor{
+                ensure!(executor.current()&&s.store.root().parent()==Some(executor.project.root())&&s.store.root().file_name().is_some_and(|n|n=="schedule"),
+                    "Reviewed Executor profile or project changed");
+            }
         }
         let mut setup=match (&review.research,&grant){
             (None,None)=>AcpSessionSetup::default(),
@@ -589,12 +628,14 @@ impl StudyRunner {
                     grant.lease.workspace_scope_details().unwrap_or(Value::Null)==binding.owner_scope["workspace_scope"] &&
                     grant.lease.todo_scope_details().unwrap_or(Value::Null)==binding.owner_scope["todo_scope"] &&
                     grant.lease.authorized(),"Reviewed research definitions, scope or project changed");
-                grant.setup(review.role.clone())?
+                grant.setup(review.role.clone(),review.executor.clone())?
             }
             _=>return Err(anyhow!("The independently reviewed research authority is missing or unexpected")),
         };
         if let Some(role)=review.role.clone(){setup=setup.with_session_authority_guard(move||role.current());}
+        if let Some(executor)=review.executor.clone(){setup=setup.with_session_authority_guard(move||executor.current());}
         let agent_receipt=AttemptAgentReceipt{profile_id:review.launch.profile().id.clone(),profile_revision:review.launch.profile().revision,profile_name:review.launch.profile().name.clone(),executable_sha256:review.launch.sha256().to_owned(),prompt_sha256:format!("{:x}",Sha256::digest(review.prompt.as_bytes())),role:review.role.as_ref().map(ReviewedStudyRole::receipt)};
+        ensure!(review.executor.as_ref().is_none_or(ReviewedExecutor::current)&&review.role.as_ref().is_none_or(ReviewedStudyRole::current),"Reviewed Agent changed before claim");
         let allowed = BTreeMap::from([(task.id.clone(), task.revision)]);
         let mut claims = s.store.claim_ready(s.max_active, &allowed)?;
         let claim = claims.pop().context("Reviewed task is no longer ready or capacity unavailable")?;
@@ -611,7 +652,7 @@ impl StudyRunner {
         // Recheck project authority after the durable claim, immediately
         // before launching. The worker repeats the session guard before
         // external process spawn/attach and tool/prompt dispatch.
-        if grant.as_ref().is_some_and(|g|!g.lease.authorized())||review.role.as_ref().is_some_and(|r|!r.current()){
+        if grant.as_ref().is_some_and(|g|!g.lease.authorized())||review.role.as_ref().is_some_and(|r|!r.current())||review.executor.as_ref().is_some_and(|r|!r.current()){
             if let Err(e)=s.store.finish(&task.id,&run,TaskStatus::Interrupted,&Terminal::stale().output) {
                 s.faulted=true;
                 return Err(e.context("Could not record stale prelaunch attempt; reopen to recover"));
@@ -626,7 +667,7 @@ impl StudyRunner {
             }
             return Err(anyhow!("ACP launch could not be started"));
         }
-        s.active.insert(run.clone(), Active { task_id: task.id.clone(), task, dependencies:deps, grant, role:review.role,
+        s.active.insert(run.clone(), Active { task_id: task.id.clone(), task, dependencies:deps, grant, role:review.role,executor:review.executor,
             phase: Phase::Opening { prompt: review.prompt } });
         Ok(run)
     }
@@ -928,6 +969,69 @@ mod tests {
         let result=task(&runner,&id);
         assert_eq!(result.status,TaskStatus::Succeeded,"{:?}",result.last_output);
         assert_eq!(result.last_output.as_deref(),Some("OWNED_PROJECT_VERIFIED"));
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn persisted_unbound_executor_review_rejects_checkbox_and_project_drift_before_claim(){
+        use litshop_core::Library;
+        use litshop_plugins::agent_profiles::AgentRegistry;
+        for drift in ["unchecked","deleted","declaration"]{
+            let tmp=tempfile::tempdir().unwrap();let library=tmp.path().join("library");
+            let _lib=Library::open(&library).unwrap();
+            let project=StudyProject::create(&tmp.path().join("projects"),&library,"Study","Unbound executor").unwrap();
+            let profile=executable_fixture(tmp.path(),b"#!/bin/sh\nexit 93\n");
+            let registry_path=tmp.path().join("profiles.json");let mut registry=AgentRegistry::default();
+            registry.insert(profile).unwrap();registry.save(&registry_path).unwrap();
+            let mut registry=AgentRegistry::load(&registry_path).unwrap();let profile=registry.profiles[0].clone();
+            let mut runner=project_runner(&project);let id=runner.store_mut().unwrap().add_task(spec("Study","Exact prompt",vec![])).unwrap();
+            let review=runner.review(&id,profile.review().unwrap()).unwrap().with_saved_executor(project.clone(),registry_path.clone()).unwrap();
+            match drift{
+                "unchecked"=>{let mut changed=profile.clone();changed.revision+=1;changed.roles.executor=false;
+                    registry.update(changed,profile.revision).unwrap();registry.save(&registry_path).unwrap();},
+                "deleted"=>{registry.remove(&profile.id,profile.revision).unwrap();registry.save(&registry_path).unwrap();},
+                "declaration"=>{project.declare_agent(1,StudyAgentRole::Executor,"Execute",&profile.id,&profile.name).unwrap();},
+                _=>unreachable!(),
+            }
+            assert!(runner.approve(review,true).is_err(),"{drift}");
+            assert_eq!(task(&runner,&id).status,TaskStatus::Pending);
+            assert!(!runner.history(0,100).unwrap().iter().any(|e|e.kind=="claim"));
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn role_eligibility_is_checked_before_claim_and_does_not_grant_tools(){
+        use litshop_core::Library;
+        use litshop_plugins::agent_profiles::{AgentRegistry,AgentRoles};
+        let tmp=tempfile::tempdir().unwrap();let library=tmp.path().join("library");
+        let _library=Library::open(&library).unwrap();
+        let project=StudyProject::create(&tmp.path().join("projects"),&library,"Study","Role eligibility").unwrap();
+        // This fixture must never spawn: every attempted mismatched
+        // launch is rejected before any durable claim.
+        let mut profile=executable_fixture(tmp.path(),b"#!/bin/sh\nexit 93\n");
+        profile.roles=AgentRoles{coordinator:false,executor:false,reviewer:true};
+        let registry_path=tmp.path().join("profiles.json");
+        let mut registry=AgentRegistry::default();registry.insert(profile).unwrap();registry.save(&registry_path).unwrap();
+        let profile=AgentRegistry::load(&registry_path).unwrap().profiles[0].clone();
+        assert!(profile.tool_ceiling().is_empty());
+        let p=project.declare_agent(1,StudyAgentRole::Executor,"Execute",&profile.id,&profile.name).unwrap();
+        let p=project.declare_agent(p.generation,StudyAgentRole::Verifier,"Verify",&profile.id,&profile.name).unwrap();
+        let p=project.declare_agent(p.generation,StudyAgentRole::Custom,"Old custom",&profile.id,&profile.name).unwrap();
+        let mut runner=project_runner(&project);let id=runner.store_mut().unwrap().add_task(spec("Task","Check",vec![])).unwrap();
+        let review=runner.review(&id,profile.review().unwrap()).unwrap();
+        assert!(runner.approve(review,true).is_err(),"unbound task is execution, not review");
+        for b in [&p.agent_bindings[0],&p.agent_bindings[2]]{
+            assert!(runner.review(&id,profile.review().unwrap()).unwrap().with_agent_role(project.clone(),b.clone(),registry_path.clone()).is_err());
+        }
+        let review=runner.review(&id,profile.review().unwrap()).unwrap().with_agent_role(project.clone(),p.agent_bindings[1].clone(),registry_path.clone()).unwrap();
+        assert!(review.research().is_none(),"role eligibility cannot grant native tools");
+        let mut registry=AgentRegistry::load(&registry_path).unwrap();
+        let mut changed=profile.clone();changed.revision+=1;changed.roles.reviewer=false;
+        registry.update(changed,profile.revision).unwrap();registry.save(&registry_path).unwrap();
+        assert!(runner.approve(review,true).is_err(),"unchecked eligibility changed after review");
+        assert_eq!(task(&runner,&id).status,TaskStatus::Pending);
+        assert!(!runner.history(0,100).unwrap().iter().any(|e|e.kind=="claim"));
     }
 
     #[cfg(unix)]

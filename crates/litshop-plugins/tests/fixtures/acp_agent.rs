@@ -8,6 +8,10 @@ fn emit(value: Value) {
     out.flush().unwrap();
 }
 fn main() {
+    if std::env::args().any(|a|a=="--fixture-context-breakdown"||a=="--fixture-context-unadvertised"){
+        context_breakdown_main(std::env::args().any(|a|a=="--fixture-context-breakdown"));
+        return;
+    }
     if std::env::args().any(|a|a=="--fixture-telemetry"||a=="--fixture-telemetry-no-quota"){
         telemetry_main(std::env::args().any(|a|a=="--fixture-telemetry"));
         return;
@@ -235,6 +239,19 @@ fn main() {
                 let reply: Value = serde_json::from_str(&input.next().unwrap().unwrap()).unwrap();
                 assert_eq!(reply["id"], "permission-1");
                 assert_eq!(reply["result"]["outcome"]["optionId"], "deny");
+                // The same opaque ID in a rejection and approval option
+                // cannot identify what the provider would actually select.
+                for (suffix,session_id,options) in [
+                    ("duplicate",session,json!([{"kind":"reject_once","optionId":"ambiguous","name":"Deny"},{"kind":"allow_always","optionId":"ambiguous","name":"Always allow"}])),
+                    ("malformed",session,json!([{"kind":"reject_once","optionId":"","name":"Deny"}])),
+                    ("wrong-session","unowned",json!([{"kind":"reject_once","optionId":"deny","name":"Deny"}])),
+                    ("persistent-only",session,json!([{"kind":"reject_always","optionId":"always-deny","name":"Always deny"}])),
+                ]{
+                    let permission_id=format!("permission-{suffix}");
+                    emit(json!({"jsonrpc":"2.0","id":permission_id,"method":"session/request_permission","params":{"sessionId":session_id,"options":options,"toolCall":{"toolCallId":"test"}}}));
+                    let reply:Value=serde_json::from_str(&input.next().unwrap().unwrap()).unwrap();
+                    assert_eq!(reply["id"],permission_id);assert_eq!(reply["result"]["outcome"],json!({"outcome":"cancelled"}));
+                }
                 emit(
                     json!({"jsonrpc":"2.0","id":"read-1","method":"fs/read_text_file",
                     "params":{"path":"/private/file","sessionId":session}}),
@@ -363,6 +380,41 @@ fn telemetry_main(supports_quota:bool){
                 idle_denied=true;
             },
             _=>panic!("Unexpected telemetry fixture method"),
+        }
+    }
+}
+
+
+// Exact synthetic peer, not a claim that any managed commercial provider
+// emits the Litshop extension. No actual provider account or model call.
+fn context_breakdown_main(advertised:bool){
+    const EXT:&str="litshop.contextBreakdown";
+    let usage=|session:&str,used:u64,meta:Value|emit(json!({
+        "jsonrpc":"2.0","method":"session/update","params":{"sessionId":session,
+        "update":{"sessionUpdate":"usage_update","used":used,"size":200,"_meta":meta}}
+    }));
+    for line in io::stdin().lock().lines(){
+        let req:Value=serde_json::from_str(&line.unwrap()).unwrap();
+        let id=req["id"].clone();
+        match req["method"].as_str(){
+            Some("initialize")=>{
+                assert_eq!(req["params"]["clientCapabilities"]["_meta"][EXT],json!({"version":1}));
+                let caps=if advertised{json!({"_meta":{(EXT):{"version":1}}})}else{json!({})};
+                emit(json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1,"agentCapabilities":caps}}));
+            },
+            Some("session/new")=>{
+                emit(json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":"breakdown"}}));
+                usage("foreign",99,json!({(EXT):{"version":1,"tools":99}}));
+                usage("breakdown",80,json!({(EXT):{"version":1,"tools":12,"conversation":30,"systemPrompt":8,"mcp":5}}));
+            },
+            Some("session/prompt")=>{
+                assert_eq!(req["params"]["sessionId"],"breakdown");
+                usage("breakdown",75,json!({(EXT):{"version":1,"tools":0,"conversation":30}}));
+                usage("breakdown",65,json!({(EXT):{"version":1,"tools":40,"conversation":60}}));
+                usage("breakdown",55,json!({}));
+                emit(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}));
+            },
+            _=>panic!("Unexpected context-breakdown fixture RPC"),
         }
     }
 }

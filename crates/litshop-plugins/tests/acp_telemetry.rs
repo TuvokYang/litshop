@@ -104,3 +104,36 @@ fn actual_acp_quota_not_advertised_never_requests() {
         }
     )));
 }
+
+#[test]
+fn actual_context_breakdown_is_exact_session_bound_and_requires_negotiation() {
+    for (flag,advertised) in [("--fixture-context-breakdown",true),("--fixture-context-unadvertised",false)]{
+        let mut c=client(flag);
+        let session=c.new_session().unwrap();
+        let mut initial=vec![];
+        let deadline=Instant::now()+Duration::from_secs(2);
+        while initial.is_empty()&&Instant::now()<deadline{
+            c.drain_idle_events(&session,|event|{
+                if let AcpEvent::Telemetry{update:TelemetryUpdate::Context(context)}=event{initial.push(context)}
+            }).unwrap();
+            if initial.is_empty(){std::thread::sleep(Duration::from_millis(10));}
+        }
+        assert_eq!(initial.len(),1);
+        assert_eq!((initial[0].used,initial[0].size),(80,200));
+        if advertised {
+            let parts=initial[0].breakdown.as_ref().unwrap();
+            assert_eq!((parts.tools,parts.conversation,parts.system_prompt,parts.mcp,parts.unclassified),
+                (Some(12),Some(30),Some(8),Some(5),25));
+        }else{assert!(initial[0].breakdown.is_none());}
+        let mut updates=vec![];
+        c.prompt_with_events(&session,"owned breakdown fixture",|event|{
+            if let AcpEvent::Telemetry{update:TelemetryUpdate::Context(context)}=event{updates.push(context)}
+        }).unwrap();
+        assert_eq!(updates.iter().map(|c|c.used).collect::<Vec<_>>(),vec![75,65,55]);
+        if advertised {
+            let p=updates[0].breakdown.as_ref().unwrap();
+            assert_eq!((p.tools,p.conversation,p.system_prompt,p.mcp,p.unclassified),(Some(0),Some(30),None,None,45));
+        }else{assert!(updates[0].breakdown.is_none());}
+        assert!(updates[1].breakdown.is_none()&&updates[2].breakdown.is_none());
+    }
+}

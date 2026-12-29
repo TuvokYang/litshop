@@ -148,6 +148,12 @@ pub struct AgentOptionView {
     pub description:Option<String>,
     pub current:ConfigValue,
     pub values:Vec<(ConfigValue,String)>,
+    research_control_allowed:bool,
+}
+impl AgentOptionView {
+    /// Explicit composer policy, including original grouped metadata.
+    /// Provider option display is not a host authorization.
+    pub fn research_control_allowed(&self)->bool{self.research_control_allowed}
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct NegotiatedCapabilities {
@@ -221,7 +227,8 @@ fn parse_config_options(value:&Value)->Vec<AgentOptionView>{
             _=>continue
         };
         options.push(AgentOptionView{id,legacy:None,label,category:bounded_label(&row["category"]),
-            description:bounded_description(&row["description"]),current,values});
+            description:bounded_description(&row["description"]),current,values,
+            research_control_allowed:crate::research_controls::raw_option_allowed(row)});
     }
     options
 }
@@ -247,6 +254,7 @@ impl NegotiatedCapabilities {
                     id:selector.local_id().into(),legacy:Some(selector),
                     label:match selector{LegacySelector::Model=>"Model",LegacySelector::Mode=>"Mode"}.into(),
                     category:Some(selector.category().into()),description:None,
+                    research_control_allowed:selector==LegacySelector::Model&&choices.iter().all(|(id,label)|crate::research_controls::option_value_allowed(id,label)),
                     current:ConfigValue::Select(current),
                     values:choices.into_iter().map(|(id,label)|(ConfigValue::Select(id),label)).collect(),
                 });
@@ -585,6 +593,7 @@ impl SessionManager{
                 ensure!(setup.session_authorized(),"Reviewed research session authority unavailable");
                 if worker_state.lock().unwrap().status.phase==SessionPhase::Closing{return Ok(())}
                 let mut client=AcpClient::spawn_reviewed(&review,approved)?;
+                client.restrict_to_research_controls();
                 {let mut s=worker_state.lock().unwrap();if s.status.phase==SessionPhase::Closing{return Ok(())}s.cancel=Some(client.cancel_handle());}
                 client.initialize()?;
                 // Direct native calls are permitted only while this exact reviewed
@@ -620,6 +629,8 @@ impl SessionManager{
                 let managed=guard.bind_after_attach(&id)?;
                 {let mut s=worker_state.lock().unwrap();s.status.binding.managed=managed;if s.status.phase==SessionPhase::Closing{return Ok(())}s.status.remote_id=Some(id.clone());s.status.negotiated=Some(negotiated);s.fallback_prompt=fallback;s.status.phase=SessionPhase::Ready;s.cancel=Some(client.cancel_handle());
                     s.status.config_revision=1;s.status.supports_account_quota=client.supports_account_quota();
+                    let omitted=client.ignored_saved_config_choices();
+                    if omitted>0{s.status.runtime_error=Some(format!("Ignored {omitted} disallowed or unavailable saved configuration choice(s); no mode or approval switch was sent."));}
                     Arc::make_mut(&mut s.status.usage).account_quota=client.account_quota().cloned();
                     s.runtime_changed();
                     if attached.replay_truncated{s.status.updates_truncated=true;}
@@ -916,6 +927,7 @@ impl SessionManager{
         ensure!(s.status.config_revision==expected_config_revision&&expected_config_revision>0&&expected_config_revision<u64::MAX,"stale session configuration");
         let option=s.status.negotiated.as_ref().context("session capabilities unavailable")?.options.iter()
             .find(|o|o.id==option_id).context("config option not advertised")?;
+        ensure!(option.research_control_allowed(),"Config option is not an allowed research control");
         ensure!(option.values.iter().any(|(v,_)|v==&value),"config value not advertised");
         if option.current==value{return Ok(());}
         let legacy=option.legacy;

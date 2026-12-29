@@ -456,7 +456,7 @@ fn bounded(value: &Value, max: usize) -> String {
         .take(max)
         .collect()
 }
-fn user_event(update: &Value) -> Option<AcpEvent> {
+fn user_event(update: &Value, context_breakdown: bool) -> Option<AcpEvent> {
     Some(match update["sessionUpdate"].as_str()? {
         "agent_message_chunk" if update["content"]["type"] == "text" => AcpEvent::AgentText {
             text: update["content"]["text"].as_str()?.to_owned(),
@@ -491,7 +491,7 @@ fn user_event(update: &Value) -> Option<AcpEvent> {
                 .map(|v| v.chars().take(4096).collect()),
         },
         "usage_update" => AcpEvent::Telemetry { update: crate::agent_telemetry::TelemetryUpdate::Context(
-            crate::agent_telemetry::parse_context_usage(update).ok()?) },
+            crate::agent_telemetry::parse_context_usage_with_breakdown(update,context_breakdown).ok()?) },
         "token_usage" => AcpEvent::Telemetry { update: crate::agent_telemetry::TelemetryUpdate::ModelCall(
             crate::agent_telemetry::parse_model_call_usage(update).ok()?) },
         "config_option_update" => {
@@ -565,6 +565,8 @@ pub struct AcpClient {
     reference_terminal:Option<crate::reference_wire::ReferenceCommitReceipt>,
     account_quota: Option<crate::agent_telemetry::AccountQuota>,
     gemini_0741_meta: bool,
+    research_config_policy: bool,
+    ignored_saved_config_choices: usize,
 }
 
 impl AcpClient {
@@ -749,6 +751,8 @@ impl AcpClient {
             native_calls: HashSet::new(),
             reference_terminal:None,
             account_quota: None,
+            research_config_policy:false,
+            ignored_saved_config_choices:0,
             gemini_0741_meta: reviewed.and_then(|r|r.profile().managed_pin.as_ref()).is_some_and(|p|p.kind==crate::agent_catalog::AgentKind::Gemini && p.version=="0.74.1"),
         })
     }
@@ -870,16 +874,15 @@ impl AcpClient {
             return sent;
         }
         if request["method"].as_str() == Some("session/request_permission") {
-            let rejected_option = if cancelled {
+            // Only a live prompt for the matching session may choose a
+            // one-time explicit rejection. No persistent provider policy,
+            // approval, or ambiguous option ID is ever selected.
+            let rejected_option = if cancelled || self.cancel.load(Ordering::Acquire)
+                || Instant::now()>=turn_deadline || active_session.is_none()
+                || request["params"]["sessionId"].as_str()!=active_session {
                 None
             } else {
-                request["params"]["options"].as_array().and_then(|options| {
-                    options
-                        .iter()
-                        .find(|o| o["kind"] == "reject_once")
-                        .or_else(|| options.iter().find(|o| o["kind"] == "reject_always"))
-                        .and_then(|o| o["optionId"].as_str())
-                })
+                rejection_option_id(&request["params"]["options"])
             };
             let outcome = match rejected_option {
                 Some(option_id) => json!({"outcome":"selected", "optionId":option_id}),
@@ -1030,7 +1033,7 @@ impl AcpClient {
                         && session.is_some()
                         && value["params"]["sessionId"].as_str() == session
                     {
-                        if let Some(event) = user_event(&value["params"]["update"]) {
+                        if let Some(event) = user_event(&value["params"]["update"],crate::agent_telemetry::context_breakdown_advertised(&self.capabilities)) {
                             // ACP v1 resume must not replay history. A load
                             // may replay text but it is buffered by the caller.
                             if method == "session/resume"
@@ -1172,7 +1175,7 @@ impl AcpClient {
     pub fn initialize(&mut self) -> Result<Value> {
         ensure!(!self.initialized, "ACP connection already initialized");
         let (result, _) = self.exchange("initialize", json!({
-            "protocolVersion":1,"clientCapabilities":{"session":{"notices":{},"configOptions":{"boolean":{}},"tokenUsage":{}},"_meta":{(RESEARCH_EXTENSION):{"version":1}}},
+            "protocolVersion":1,"clientCapabilities":{"session":{"notices":{},"configOptions":{"boolean":{}},"tokenUsage":{}},"_meta":{(RESEARCH_EXTENSION):{"version":1},(crate::agent_telemetry::CONTEXT_BREAKDOWN_EXTENSION):{"version":1}}},
             "clientInfo":{"name":"litshop","title":"litshop","version":env!("CARGO_PKG_VERSION")}
         }), None, &mut |_| {})?;
         if result["protocolVersion"].as_u64() != Some(1) {
@@ -1358,7 +1361,7 @@ impl AcpClient {
                 }
                 if self.handle_connection_telemetry(&value,&mut on_event){continue;}
                 if value["method"]!="session/update"||value["params"]["sessionId"].as_str()!=Some(id){continue;}
-                if let Some(event)=user_event(&value["params"]["update"]){
+                if let Some(event)=user_event(&value["params"]["update"],crate::agent_telemetry::context_breakdown_advertised(&self.capabilities)){
                     match &event {
                         AcpEvent::ConfigOptions{options}=>{
                             if let Some(state)=self.session_states.get_mut(id){replace_session_config(state,options.clone());}
@@ -1506,6 +1509,14 @@ impl AcpClient {
         }
     }
 
+    /// The desktop conversation actor limits provider configuration to
+    /// research model parameters. Low-level ACP compatibility remains
+    /// available for explicitly trusted non-workbench clients, but never
+    /// changes native permission dispatch.
+    pub(crate) fn restrict_to_research_controls(&mut self){
+        self.research_config_policy=true;
+    }
+    pub(crate) fn ignored_saved_config_choices(&self)->usize{self.ignored_saved_config_choices}
     pub fn new_session(&mut self) -> Result<String> {
         self.new_session_with_config(&[])
     }
@@ -1516,7 +1527,25 @@ impl AcpClient {
         let mut p = json!({"cwd":self.workspace_path,"mcpServers":[]});
         ensure!(!self.setup_consumed, "ACP native research setup already bound to a session");
         self.session_setup.params(&self.capabilities,&mut p)?;
-        if !choices.is_empty() {
+        if self.research_config_policy {
+            // An obsolete saved permission/mode/worktree control never
+            // travels over the wire. Filter only from this launch request,
+            // leaving the saved profile intact. If defaults aren't advertised,
+            // there is no authority to select any of its old choices.
+            let mut allowed=choices.iter().filter(|choice|
+                !crate::research_controls::forbidden_descriptor(&choice.config_id)
+                    && choice.value.as_str().is_none_or(|v|!crate::research_controls::forbidden_descriptor(v))
+            ).cloned().collect::<Vec<_>>();
+            if !allowed.is_empty() {
+                if self.capability("/sessionCapabilities/options") {
+                    let options=self.session_options(None)?;
+                    allowed.retain(|choice|crate::research_controls::raw_choice_allowed(&options,&choice.config_id));
+                    if !allowed.is_empty(){validate_config_choices(&options,&allowed)?;}
+                }else{allowed.clear();}
+            }
+            self.ignored_saved_config_choices=choices.len()-allowed.len();
+            if !allowed.is_empty(){p["configOptions"]=serde_json::to_value(&allowed)?;}
+        }else if !choices.is_empty() {
             let options = self.session_options(None)?;
             validate_config_choices(&options, choices)?;
             p["configOptions"] = serde_json::to_value(choices)?;
@@ -1551,6 +1580,8 @@ impl AcpClient {
             .session_states
             .get(id)
             .context("Agent did not advertise session config options")?;
+        ensure!(!self.research_config_policy||crate::research_controls::raw_choice_allowed(state,&choice.config_id),
+            "Config option is not an allowed research control");
         validate_config_choices(state, std::slice::from_ref(&choice))?;
         let mut params = serde_json::to_value(choice)?;
         params["sessionId"] = json!(id);
@@ -1572,6 +1603,8 @@ impl AcpClient {
     pub fn set_legacy_selection_with_events(&mut self,id:&str,selector:LegacySelector,value:&str,mut on_event:impl FnMut(AcpEvent))->Result<Value>{
         let state=self.session_state(id).context("Unknown ACP session")?;
         let (_,choices)=legacy_selection(state,selector).context("Legacy session selection not advertised")?;
+        ensure!(!self.research_config_policy||(selector==LegacySelector::Model&&choices.iter().all(|(id,label)|crate::research_controls::option_value_allowed(id,label))),
+            "Legacy config option is not an allowed research control");
         ensure!(choices.iter().any(|(v,_)|v==value),"Legacy session value not advertised");
         let (root,_,current,_,method)=selector.fields();
         let param=match selector{LegacySelector::Model=>"modelId",LegacySelector::Mode=>"modeId"};
@@ -1826,6 +1859,25 @@ impl AcpClient {
             &format!("Translate faithfully into {target_language}. Preserve numbers, units, technical terms and source marker."),
             &[source])
     }
+}
+
+/// Choose only an unambiguous one-time rejection from a bounded, entirely
+/// valid provider option list. Malformed/duplicate IDs can alias an approval
+/// option, so the safe protocol outcome in every such case is cancelled.
+fn rejection_option_id(value:&Value)->Option<&str>{
+    let options=value.as_array().filter(|rows|!rows.is_empty()&&rows.len()<=64)?;
+    let mut seen=HashSet::new();
+    let mut rejected=None;
+    for option in options{
+        let id=bounded_config_id(&option["optionId"])?;
+        if id.trim()!=id||!seen.insert(id){return None;}
+        match option["kind"].as_str()?{
+            "allow_once"|"allow_always"|"reject_always"=>{},
+            "reject_once"=>{if rejected.is_none(){rejected=Some(id);}},
+            _=>return None,
+        }
+    }
+    rejected
 }
 
 fn check_session_id(id: &str) -> Result<()> {

@@ -47,10 +47,28 @@ pub enum CumulativeUsage {
     Clear,
     Reported(TokenUsage),
 }
+/// Optional exact disjoint counts reported by a peer that negotiated the
+/// Litshop context breakdown extension. Missing is unknown, not zero.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ContextBreakdown {
+    pub tools: Option<u64>,
+    pub conversation: Option<u64>,
+    pub system_prompt: Option<u64>,
+    pub mcp: Option<u64>,
+    /// Used tokens not assigned to these reported, disjoint categories.
+    pub unclassified: u64,
+}
+pub const CONTEXT_BREAKDOWN_EXTENSION: &str = "litshop.contextBreakdown";
+pub fn context_breakdown_advertised(caps: &Value) -> bool {
+    caps.get("_meta").and_then(|m|m.get(CONTEXT_BREAKDOWN_EXTENSION))
+        == Some(&serde_json::json!({"version":1}))
+}
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct ContextUsage {
     pub used: u64,
     pub size: u64,
+    #[serde(default)]
+    pub breakdown: Option<ContextBreakdown>,
     pub cost: Option<ReportedCost>,
     pub cumulative: CumulativeUsage,
 }
@@ -193,7 +211,40 @@ fn tokens(value: &Value) -> Result<TokenUsage> {
     Ok(result)
 }
 
+/// Strict v1 extension snapshot. Counts are current context occupancy and
+/// mutually exclusive. In particular tools excludes MCP; conversation
+/// excludes the separately counted system/tool/MCP tokens. A malformed
+/// extension cannot erase a valid standard context total.
+fn parse_context_breakdown(value: &Value, used: u64) -> Result<Option<ContextBreakdown>> {
+    let Some(value) = value.get("_meta").and_then(|m|m.get(CONTEXT_BREAKDOWN_EXTENSION)) else {
+        return Ok(None);
+    };
+    let obj = value.as_object().context("Invalid context breakdown")?;
+    ensure!(
+        value["version"].as_u64()==Some(1) && obj.keys().all(|k|matches!(
+            k.as_str(), "version" | "tools" | "conversation" | "systemPrompt" | "mcp"
+        )),
+        "Unreviewed context breakdown version or field"
+    );
+    let tools=opt_count(value,"tools")?;
+    let conversation=opt_count(value,"conversation")?;
+    let system_prompt=opt_count(value,"systemPrompt")?;
+    let mcp=opt_count(value,"mcp")?;
+    let parts=[tools,conversation,system_prompt,mcp];
+    if parts.iter().all(Option::is_none) {
+        return Ok(None);
+    }
+    let known=parts.into_iter().flatten().try_fold(0u64, |sum,n|sum.checked_add(n))
+        .context("Context breakdown overflow")?;
+    let unclassified=used.checked_sub(known).context("Context breakdown exceeds used tokens")?;
+    Ok(Some(ContextBreakdown{tools,conversation,system_prompt,mcp,unclassified}))
+}
+
+/// Standard ACP context usage only. Non-negotiated extensions are ignored.
 pub fn parse_context_usage(value: &Value) -> Result<ContextUsage> {
+    parse_context_usage_with_breakdown(value,false)
+}
+pub(crate) fn parse_context_usage_with_breakdown(value: &Value, negotiated:bool) -> Result<ContextUsage> {
     bounded_payload(value)?;
     ensure!(
         value["sessionUpdate"] == "usage_update",
@@ -214,9 +265,11 @@ pub fn parse_context_usage(value: &Value) -> Result<ContextUsage> {
         Some(Value::Null) => CumulativeUsage::Clear,
         Some(v) => CumulativeUsage::Reported(tokens(v)?),
     };
+    let breakdown=if negotiated {parse_context_breakdown(value,used).ok().flatten()}else{None};
     Ok(ContextUsage {
         used,
         size,
+        breakdown,
         cost,
         cumulative,
     })
@@ -447,6 +500,45 @@ mod tests {
         assert_eq!(q.pools[0].state, Some(QuotaPoolState::Unavailable));
         assert_eq!(q.pools[0].meters[0].status, Some(QuotaMeterStatus::Unknown));
         assert_eq!(q.pools[0].meters[0].used_percent, Some(105.));
+    }
+    #[test]
+    fn context_breakdown_is_negotiated_disjoint_optional_and_never_guessed() {
+        let cap=json!({"_meta":{(CONTEXT_BREAKDOWN_EXTENSION):{"version":1}}});
+        assert!(context_breakdown_advertised(&cap));
+        assert!(!context_breakdown_advertised(&json!({"_meta":{(CONTEXT_BREAKDOWN_EXTENSION):{"version":2}}})));
+        assert!(!context_breakdown_advertised(&json!({"_meta":{(CONTEXT_BREAKDOWN_EXTENSION):true}})));
+        let mut value=json!({"sessionUpdate":"usage_update","used":100,"size":200,
+            "cumulativeUsage":{"totalTokens":800},
+            "_meta":{(CONTEXT_BREAKDOWN_EXTENSION):{"version":1,"tools":20,"conversation":40,"systemPrompt":null,"mcp":0}}});
+        assert!(parse_context_usage(&value).unwrap().breakdown.is_none());
+        let actual=parse_context_usage_with_breakdown(&value,true).unwrap();
+        assert_eq!(actual.breakdown,Some(ContextBreakdown{
+            tools:Some(20),conversation:Some(40),system_prompt:None,mcp:Some(0),unclassified:40
+        }));
+        assert!(matches!(actual.cumulative,CumulativeUsage::Reported(v) if v.total_tokens==800));
+        for malformed in [
+            json!({"version":1,"tools":101}),
+            json!({"version":1,"tools":51,"conversation":50}),
+            json!({"version":1,"tools":"20"}),
+            json!({"version":1,"tools":-1}),
+            json!({"version":1,"tools":1.5}),
+            json!({"version":1,"tools":MAX_INTEGER+1}),
+            json!({"version":2,"tools":20}),
+            json!({"version":1,"tools":20,"unknownTokens":10}),
+            json!({"version":1,"tools":null}),
+            json!({"version":1}),
+        ] {
+            value["_meta"][CONTEXT_BREAKDOWN_EXTENSION]=malformed;
+            let context=parse_context_usage_with_breakdown(&value,true).unwrap();
+            assert_eq!((context.used,context.size),(100,200));
+            assert!(context.breakdown.is_none());
+        }
+        value["_meta"]=json!({});
+        assert!(parse_context_usage_with_breakdown(&value,true).unwrap().breakdown.is_none());
+        // Explicit zero is a genuine report, not a missing category.
+        value["used"]=json!(0);
+        value["_meta"][CONTEXT_BREAKDOWN_EXTENSION]=json!({"version":1,"tools":0});
+        assert_eq!(parse_context_usage_with_breakdown(&value,true).unwrap().breakdown.unwrap().unclassified,0);
     }
     #[test]
     fn usage_channels_are_separate_and_exact() {

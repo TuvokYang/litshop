@@ -11,7 +11,8 @@ use std::{
     path::{Path, PathBuf},
 };
 
-const FORMAT: u32 = 3;
+const FORMAT: u32 = 4;
+const EXACT_TOOL_CEILING_FORMAT:u32=3;
 // Frozen V101 catalog; old profiles must never inherit later capabilities.
 pub const LEGACY_READ_TOOLS: &[&str] = &[
     "search_library","get_item","get_verified_excerpt","get_attachment_info","get_attachment_excerpt",
@@ -69,6 +70,26 @@ const MAX_ENV_REFS: usize = 32;
 // Device settings are an upper bound, never a session grant. Legacy profiles
 // preserve the previously permitted *reviewed* research modes.
 fn default_true() -> bool { true }
+/// Routing eligibility only; these switches never grant a process,
+/// authentication, a tool or any project/workspace permission.
+#[derive(Debug,Clone,Copy,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(rename_all="snake_case")]
+pub enum AgentRoleKind { Coordinator, Executor, Reviewer }
+#[derive(Debug,Clone,Copy,Serialize,Deserialize,PartialEq,Eq)]
+#[serde(deny_unknown_fields)]
+pub struct AgentRoles {
+    pub coordinator:bool,
+    pub executor:bool,
+    pub reviewer:bool,
+}
+impl Default for AgentRoles{
+    fn default()->Self{Self{coordinator:true,executor:true,reviewer:true}}
+}
+impl AgentRoles{
+    pub fn allows(self,kind:AgentRoleKind)->bool{
+        match kind{AgentRoleKind::Coordinator=>self.coordinator,AgentRoleKind::Executor=>self.executor,AgentRoleKind::Reviewer=>self.reviewer}
+    }
+}
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all="snake_case")]
 pub enum ResearchAccess { Off, Read, #[default] ReadWrite }
@@ -129,6 +150,9 @@ pub struct AgentProfile {
     pub persistent_auth_home: bool,
     #[serde(default="default_true")]
     pub enabled:bool,
+    /// Missing on legacy registries: all three eligible, no permissions added.
+    #[serde(default)]
+    pub roles:AgentRoles,
     #[serde(default)]
     pub research_access:ResearchAccess,
     #[serde(default)]
@@ -136,7 +160,7 @@ pub struct AgentProfile {
     #[serde(default="default_true")]
     pub allow_library_scope:bool,
     /// Explicit per-tool upper bound. Missing in pre-V102 data; absence in
-    /// schema 3 or a standalone deserialized profile grants no tool.
+    /// schema 3+ or a standalone deserialized profile grants no tool.
     #[serde(default,deserialize_with="deserialize_tool_ceiling",skip_serializing_if="Option::is_none")]
     pub research_tools:Option<BTreeSet<String>>,
     #[serde(default)]
@@ -181,9 +205,10 @@ impl AgentProfile {
     /// It does not write the registry or grant access.
     pub fn new_id()->String{uuid::Uuid::new_v4().to_string()}
     pub fn new(name: String, program: PathBuf) -> Result<Self> {
-        let p=Self{id:Self::new_id(),revision:1,name,program,args:vec![],managed_pin:None,cwd:None,environment_refs:vec![],timeout_seconds:180,persistent_auth_home:false,enabled:true,research_access:ResearchAccess::Off,research_transport:ResearchTransport::default(),allow_library_scope:false,research_tools:Some(BTreeSet::new()),research_template:ResearchTemplate::None,custom_prompt:String::new(),config_choices:vec![]};
+        let p=Self{id:Self::new_id(),revision:1,name,program,args:vec![],managed_pin:None,cwd:None,environment_refs:vec![],timeout_seconds:180,persistent_auth_home:false,enabled:true,roles:AgentRoles::default(),research_access:ResearchAccess::Off,research_transport:ResearchTransport::default(),allow_library_scope:false,research_tools:Some(BTreeSet::new()),research_template:ResearchTemplate::None,custom_prompt:String::new(),config_choices:vec![]};
         p.validate()?; Ok(p)
     }
+    pub fn allows_role(&self,kind:AgentRoleKind)->bool{self.enabled&&self.roles.allows(kind)}
     /// Copy only executable/model configuration into a new UUID. Never
     /// inherit authentication references, working directory, default role or
     /// research permission ceilings from another profile.
@@ -486,12 +511,12 @@ impl AgentRegistry {
     pub fn load(path:&Path)->Result<Self>{
         let Some(bytes)=read_registry(path)? else{return Ok(Self::default())};
         let mut stored:StoredRegistry=serde_json::from_slice(&bytes).context("Invalid agent registry JSON")?;
-        ensure!(matches!(stored.format_version,1|2|FORMAT),"Unsupported agent registry format");
+        ensure!(matches!(stored.format_version,1|2|3|FORMAT),"Unsupported agent registry format");
         for p in &mut stored.profiles{
             // Freeze only the prior grouped permissions. Saving v3 persists
             // the exact set; future catalog additions remain off.
             if p.research_tools.is_none(){
-                p.research_tools=Some(if stored.format_version<FORMAT {
+                p.research_tools=Some(if stored.format_version<EXACT_TOOL_CEILING_FORMAT {
                     legacy_tool_ceiling(p.research_access,p.allow_library_scope)
                 }else{BTreeSet::new()});
             }
@@ -627,6 +652,41 @@ mod tests {
         p.enabled=false;p.revision=3;loaded.update(p.clone(),2)?;
         assert!(loaded.default_id.is_none());assert!(p.review().is_err());assert!(loaded.set_default(Some("agent")).is_err());
         loaded.save(&path)?;assert!(!AgentRegistry::load(&path)?.profiles[0].enabled);
+        Ok(())
+    }
+    #[test]
+    fn profile_role_eligibility_defaults_and_round_trips_without_permission_expansion()->Result<()>{
+        let td=tempfile::tempdir()?;let path=td.path().join("agents.json");
+        let p=AgentProfile::new("Role".into(),td.path().join("agent.exe"))?;
+        let mut value=serde_json::to_value(&p)?;
+        value.as_object_mut().unwrap().remove("roles");
+        value.as_object_mut().unwrap().remove("research_tools");
+        value["research_access"]=serde_json::json!("read_write");
+        for schema in [1,2,3]{
+            fs::write(&path,serde_json::to_vec(&serde_json::json!({"format_version":schema,"profiles":[value.clone()]}))?)?;
+            let loaded=AgentRegistry::load(&path)?;
+            let p=&loaded.profiles[0];
+            assert_eq!(p.roles,AgentRoles::default());
+            assert!(p.allows_role(AgentRoleKind::Coordinator)&&p.allows_role(AgentRoleKind::Executor)&&p.allows_role(AgentRoleKind::Reviewer));
+            if schema==3{assert!(p.tool_ceiling().is_empty(),"v3 missing ceiling must not expand during role migration");}
+        }
+        let mut registry=AgentRegistry::load(&path)?;
+        let mut p=registry.profiles[0].clone();p.revision+=1;p.roles=AgentRoles{coordinator:false,executor:true,reviewer:false};
+        registry.update(p.clone(),p.revision-1)?;registry.save(&path)?;
+        let mut registry=AgentRegistry::load(&path)?;
+        assert_eq!(registry.profiles[0],p);
+        assert_eq!(serde_json::from_slice::<serde_json::Value>(&fs::read(&path)?)?["format_version"],FORMAT);
+        assert!(!p.allows_role(AgentRoleKind::Coordinator)&&p.allows_role(AgentRoleKind::Executor)&&!p.allows_role(AgentRoleKind::Reviewer));
+        assert!(p.tool_ceiling().is_empty());
+        let mut disabled=p.clone();disabled.revision+=1;disabled.enabled=false;
+        registry.update(disabled.clone(),p.revision)?;registry.save(&path)?;
+        assert!(!AgentRegistry::load(&path)?.profiles[0].allows_role(AgentRoleKind::Executor));
+        let copy=p.fresh_copy("Copy".into())?;assert_eq!(copy.roles,AgentRoles::default());assert!(copy.tool_ceiling().is_empty());
+        for bad in [serde_json::json!({"executor":true}),serde_json::json!({"coordinator":true,"executor":true,"reviewer":true,"custom":true}),serde_json::Value::Null]{
+            value["roles"]=bad;
+            fs::write(&path,serde_json::to_vec(&serde_json::json!({"format_version":FORMAT,"profiles":[value.clone()]}))?)?;
+            assert!(AgentRegistry::load(&path).is_err());
+        }
         Ok(())
     }
     #[test]

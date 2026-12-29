@@ -5,7 +5,7 @@ use super::*;
 use crate::i18n;
 use crate::design_system as ds;
 use crate::research_activity::{ActivityStore,Origin,Phase};
-use litshop_plugins::agent_profiles::{AgentRegistry, AgentProfile, AgentLaunchReview,ResearchAccess,ResearchTransport,ResearchTemplate,ProfileChoice,ConfigValue};
+use litshop_plugins::agent_profiles::{AgentRegistry, AgentProfile,AgentRoles,AgentRoleKind, AgentLaunchReview,ResearchAccess,ResearchTransport,ResearchTemplate,ProfileChoice,ConfigValue};
 use litshop_plugins::acp_sessions::{SessionManager, SessionPhase, SavedConversation, HistoryRestoreBlock, NegotiatedCapabilities};
 use litshop_plugins::acp::{AcpAuthMethod,AcpEvent};
 use gpui_component::button::{Button,ButtonVariants};
@@ -281,7 +281,7 @@ struct ProfileForm{
     program_path:Option<PathBuf>,cwd_path:Option<PathBuf>,
     cwd:Entity<InputState>,env_refs:Vec<Entity<InputState>>,timeout:Entity<InputState>,custom_prompt:Entity<InputState>,
     edit:Option<(String,u64)>,draft_id:Option<String>,managed_pin:Option<litshop_plugins::agent_catalog::ManagedAgentPin>,
-    enabled:bool,default_requested:bool,access:ResearchAccess,transport:ResearchTransport,whole_library:bool,persistent_auth_home:bool,
+    enabled:bool,default_requested:bool,roles:AgentRoles,access:ResearchAccess,transport:ResearchTransport,whole_library:bool,persistent_auth_home:bool,
     template:ResearchTemplate,choices:Vec<ProfileChoice>,tools:BTreeSet<String>,
     subscriptions:Vec<gpui::Subscription>,
 }
@@ -289,7 +289,7 @@ impl ProfileForm{
     fn new(window:&mut Window,cx:&mut Context<AgentWindow>)->Self{
         let mut this=Self{name:input_hint(window,cx,1,"",i18n::text("agent.profile-name")),program:input_hint(window,cx,1,"",i18n::text("agent.settings.program-hint")),args:vec![],
             program_path:None,cwd_path:None,cwd:input_hint(window,cx,1,"",i18n::text("agent.settings.temp-workspace")),env_refs:vec![],timeout:input(window,cx,1,"180"),
-            custom_prompt:input_hint(window,cx,5,"",i18n::text("agent.settings.prompt-hint")),edit:None,draft_id:None,managed_pin:None,enabled:true,default_requested:false,
+            custom_prompt:input_hint(window,cx,5,"",i18n::text("agent.settings.prompt-hint")),edit:None,draft_id:None,managed_pin:None,enabled:true,default_requested:false,roles:AgentRoles::default(),
             access:ResearchAccess::Off,transport:ResearchTransport::Both,whole_library:false,persistent_auth_home:false,
             template:ResearchTemplate::None,choices:vec![],tools:BTreeSet::new(),subscriptions:vec![]};
         this.observe(cx);this
@@ -309,7 +309,7 @@ impl ProfileForm{
         ]{field.update(cx,|s,cx|s.set_value(value,window,cx));}
         self.args=p.args.iter().map(|s|input(window,cx,1,s)).collect();
         self.env_refs=p.environment_refs.iter().map(|s|input(window,cx,1,s)).collect();
-        self.enabled=p.enabled;self.access=p.research_access;self.transport=p.research_transport;
+        self.enabled=p.enabled;self.roles=p.roles.clone();self.access=p.research_access;self.transport=p.research_transport;
         self.whole_library=p.allow_library_scope;self.persistent_auth_home=p.persistent_auth_home;self.tools=p.tool_ceiling();self.template=p.research_template;self.choices=p.config_choices.clone();self.observe(cx);
     }
     fn profile(&self,cx:&Context<AgentWindow>)->Result<AgentProfile>{
@@ -326,7 +326,7 @@ impl ProfileForm{
             .cloned().unwrap_or_else(||PathBuf::from(cwd)));
         p.environment_refs=self.env_refs.iter().map(|field|field.read(cx).value().trim().to_owned()).collect();
         p.timeout_seconds=self.timeout.read(cx).value().trim().parse::<u64>().context(i18n::text("agent.timeout-invalid"))?;
-        p.enabled=self.enabled;p.research_access=self.access;p.research_transport=self.transport;
+        p.enabled=self.enabled;p.roles=self.roles.clone();p.research_access=self.access;p.research_transport=self.transport;
         p.allow_library_scope=self.whole_library;p.managed_pin=self.managed_pin.clone();p.persistent_auth_home=self.persistent_auth_home;p.research_tools=Some(self.tools.clone());p.research_template=self.template;p.custom_prompt=self.custom_prompt.read(cx).value().to_string();
         p.config_choices=self.choices.clone();p.validate()?;Ok(p)
     }
@@ -334,7 +334,7 @@ impl ProfileForm{
         self.name.read(cx).value().is_empty()&&self.program.read(cx).value().is_empty()
             &&self.args.is_empty()&&self.env_refs.is_empty()&&self.cwd.read(cx).value().is_empty()
             &&self.custom_prompt.read(cx).value().is_empty()&&self.choices.is_empty()&&self.tools.is_empty()
-            &&self.timeout.read(cx).value().to_string()=="180"&&self.enabled&&!self.default_requested&&!self.whole_library
+            &&self.timeout.read(cx).value().to_string()=="180"&&self.enabled&&!self.default_requested&&self.roles==AgentRoles::default()&&!self.whole_library
             &&self.managed_pin.is_none()&&!self.persistent_auth_home&&self.access==ResearchAccess::Off&&self.transport==ResearchTransport::Both&&self.template==ResearchTemplate::None
     }
 }
@@ -1260,6 +1260,7 @@ impl AgentWindow{
     fn verification_button(&self,_c:&Conversation,_cx:&mut Context<Self>)->Option<gpui::AnyElement>{None}
     fn render_chat(&self,viewport:gpui::Size<gpui::Pixels>,cx:&mut Context<Self>)->Div{
         let c=&self.conversations[&self.active];
+        let compact_composer=session_controls::composer_is_compact(f32::from(viewport.width),self.embedded,self.floating,self.sidebar_collapsed);
         let weak=cx.weak_entity();
         let picker=agent_picker_choices(&self.registry);
         let profile_title=c.profile_name.clone().unwrap_or_else(||i18n::text("agent.choose").to_owned());
@@ -1515,12 +1516,11 @@ impl AgentWindow{
                          .child(i18n::compact(card.phase.key()))
                  }))
                  .child(div().flex_1())
-                 .children(runtime_status.as_ref().filter(|s|s.negotiated.is_some()&&c.connected).map(|s|self.render_live_quota_badge(s,cx)))
                  .children((!at_tail&&!empty).then(||ds::chat_action("agent-jump-latest","chevron-down",i18n::action("agent.latest"),true)
                      .on_click(cx.listener(|this,_,_,cx|{
                          if let Some(c)=this.conversations.get(&this.active){c.scroll.request_tail();}cx.notify();
                      })))))
-               .children(c.local_history.is_none().then(||div().rounded(px(20.)).border_1().border_color(rgb(0xD9D9DE)).bg(rgb(0xFFFFFF)).p_2().flex().flex_col().gap_1()
+               .children(c.local_history.is_none().then(||div().rounded(px(24.)).border_1().border_color(rgb(0xD9D9DE)).bg(rgb(0xF7F7F8)).p_3().flex().flex_col().gap_1()
                  .children(show_source.then(||div().rounded_md().bg(rgb(0xF5F5F6)).p_2().flex().flex_col().gap_1()
                     .child(div().flex().items_center().gap_2().child(ds::icon("attachment",0x71717A,15.))
                       .child(muted(i18n::text("agent.source"))).child(div().flex_1())
@@ -1531,21 +1531,24 @@ impl AgentWindow{
                     .child(Input::new(&c.source).disabled(c.busy).appearance(false))))
                  .child(Input::new(&c.composer).disabled(c.busy).appearance(false))
                  .child(div().flex().items_center().gap_2()
-                    .child(ds::chat_action("agent-source-toggle","attachment",i18n::action("agent.add-source"),editable)
+                    .child(session_controls::composer_action("agent-source-toggle","attachment",i18n::action("agent.add-source"),editable,compact_composer)
                        .when(editable,|el|el.on_click(cx.listener(|this,_,_,cx|{
                          let c=this.conversations.get_mut(&this.active).expect("active conversation");
                          c.source_open=!c.source_open;cx.notify();
                        }))))
-                    .children(runtime_status.as_ref().filter(|s|s.negotiated.is_some()&&c.connected).map(|s|self.render_live_session_controls(s,self.floating||f32::from(viewport.width)<1000.,cx)))
+                    .children(runtime_status.as_ref().filter(|s|s.negotiated.is_some()&&c.connected).map(|s|self.render_live_session_controls(s,compact_composer,cx)))
                     .child(div().flex_1())
-                    .children(runtime_status.as_ref().filter(|s|s.negotiated.is_some()&&c.connected).map(|s|self.render_live_session_usage(s,self.floating||f32::from(viewport.width)<1000.,cx)))
+                    .children(runtime_status.as_ref().filter(|s|s.negotiated.is_some()&&c.connected).map(|s|self.render_live_session_usage(s,compact_composer,cx)))
                     .children((c.busy&&c.turn.is_some()).then(||ds::chat_primary_action("agent-cancel","stop",i18n::action("agent.cancel"),true).on_click(cx.listener(|this,_,_,cx|{
                         let r=this.cancel();this.report(r,cx);
                     }))))
                     .children((!c.busy||c.turn.is_none()).then(||ds::chat_primary_action("agent-send","send",i18n::action("agent.send"),can_send)
                         .when(can_send,|el|el.on_click(cx.listener(|this,_,window,cx|{
                            let r=this.send(window,cx);this.report(r,cx);
-                        }))))))))))
+                        }))))))))
+               .children(runtime_status.as_ref().filter(|s|s.negotiated.is_some()&&c.connected)
+                   .and_then(|s|self.render_live_quota_badge(s,compact_composer,cx))
+                   .map(|quota|div().w_full().flex().items_center().justify_end().px_2().child(quota)))))
     }
 
 }

@@ -100,14 +100,14 @@ impl ProjectUi {
         anyhow::ensure!(self.form.is_none()&&self.current.as_ref().is_some_and(|p|p.root==root&&p.snapshot.generation==expected),i18n::text("study.stale"));
         self.launch(false,move||{
             let store=StudyProject::open(&root,&library)?;
-            let valid_profile=|profile:&AgentProfile|->Result<()>{
+            let valid_profile=|role:StudyAgentRole,profile:&AgentProfile|->Result<()>{
                 let registry=AgentRegistry::load(&litshop_plugins::agent_profiles::default_registry_path()?)?;
-                anyhow::ensure!(registry.profiles.iter().any(|p|p==profile&&p.enabled),"{}",
+                anyhow::ensure!(registry.profiles.iter().any(|p|p==profile&&role.allows_profile(p)),"{}",
                     i18n::text("study.agent.profile-stale"));Ok(())
             };
             let result=match operation{
-                AgentRoleOp::Declare{role,name,profile}=>valid_profile(&profile).and_then(|_|store.declare_agent(expected,role,&name,&profile.id,&profile.name)),
-                AgentRoleOp::Edit{id,role,name,profile}=>valid_profile(&profile).and_then(|_|store.edit_agent(expected,&id,role,&name,&profile.id,&profile.name)),
+                AgentRoleOp::Declare{role,name,profile}=>valid_profile(role,&profile).and_then(|_|store.declare_agent(expected,role,&name,&profile.id,&profile.name)),
+                AgentRoleOp::Edit{id,role,name,profile}=>valid_profile(role,&profile).and_then(|_|store.edit_agent(expected,&id,role,&name,&profile.id,&profile.name)),
                 AgentRoleOp::Retire{id}=>store.retire_agent(expected,&id),
             };
             mutation_reply(&store,result)

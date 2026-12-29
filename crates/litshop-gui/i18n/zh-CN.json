@@ -9568,8 +9568,8 @@
     "compact": "核验"
   },
   "study.agent.reviewer": {
-    "full": "评审代理",
-    "compact": "评审"
+    "full": "审查代理",
+    "compact": "审查"
   },
   "study.agent.custom": {
     "full": "自定角色",
@@ -9578,6 +9578,14 @@
   "study.agent.role": {
     "full": "角色",
     "compact": "角色"
+  },
+  "study.agent.no-eligible-profiles": {
+    "compact": "暂无",
+    "full": "没有支持该角色的启用配置"
+  },
+  "study.agent.ineligible": {
+    "compact": "失效",
+    "full": "该配置不支持当前角色"
   },
   "study.agent.choose-profile": {
     "full": "选择配置",
@@ -9710,5 +9718,25 @@
   "tag.filter.no-items": {
     "compact": "暂无",
     "full": "没有文献"
+  },
+  "agent.context.tools": {
+    "compact": "工具",
+    "full": "工具"
+  },
+  "agent.context.conversation": {
+    "compact": "对话",
+    "full": "对话"
+  },
+  "agent.context.system": {
+    "compact": "指令",
+    "full": "系统提示词"
+  },
+  "agent.context.mcp": {
+    "compact": "服务",
+    "full": "MCP 服务"
+  },
+  "agent.context.unknown": {
+    "compact": "未知",
+    "full": "未分类用量"
   }
 }

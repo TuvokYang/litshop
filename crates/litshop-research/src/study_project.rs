@@ -177,6 +177,18 @@ impl StudyReference {
 pub enum StudyAgentRole { Coordinator, Executor, Verifier, Reviewer, Custom }
 impl StudyAgentRole {
     pub const ALL:[Self;5]=[Self::Coordinator,Self::Executor,Self::Verifier,Self::Reviewer,Self::Custom];
+    pub const SELECTABLE:[Self;3]=[Self::Coordinator,Self::Executor,Self::Reviewer];
+    pub fn profile_role(self)->Option<litshop_plugins::agent_profiles::AgentRoleKind>{
+        use litshop_plugins::agent_profiles::AgentRoleKind as Kind;
+        Some(match self{
+            Self::Coordinator=>Kind::Coordinator,Self::Executor=>Kind::Executor,
+            Self::Verifier|Self::Reviewer=>Kind::Reviewer,
+            Self::Custom=>return None,
+        })
+    }
+    pub fn allows_profile(self,profile:&litshop_plugins::agent_profiles::AgentProfile)->bool{
+        self.profile_role().is_some_and(|kind|profile.allows_role(kind))
+    }
 }
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -1014,6 +1026,13 @@ impl StudyProject {
         !binding.retired&&self.try_snapshot().is_ok_and(|s|s.id==project_id&&s.generation==generation&&s.agent_bindings.iter().any(|b|b==binding&&!b.retired))
     }
 
+    /// Legacy project without named declarations may use an explicitly
+    /// reviewed Executor profile. A concurrent declaration or project
+    /// generation change must end that unbound authority, never fall back.
+    pub fn is_unbound_executor_current(&self,project_id:&str,generation:u64)->bool{
+        self.try_snapshot().is_ok_and(|s|s.id==project_id&&s.generation==generation&&s.agent_bindings.is_empty())
+    }
+
     pub fn snapshot(&self) -> Result<StudySnapshot> {
         let _lock = self.read_lock()?;
         Ok(self.load_locked()?.0)
@@ -1488,6 +1507,25 @@ mod tests {
         assert!(project.try_snapshot().is_err(),"writer must exclude guard");
         drop(exclusive);
         assert_eq!(project.try_snapshot()?,expected);
+        Ok(())
+    }
+    #[test]
+    fn study_role_eligibility_maps_legacy_verifier_without_rewriting_history()->Result<()>{
+        use litshop_plugins::agent_profiles::{AgentProfile,AgentRoles};
+        let(_td,library,base)=setup()?;
+        let project=StudyProject::create(&base,&library,"Study","Roles")?;
+        let mut profile=AgentProfile::new("Local".into(),library.join("synthetic-agent"))?;
+        let snapshot=project.declare_agent(1,StudyAgentRole::Verifier,"Legacy verifier",&profile.id,&profile.name)?;
+        let legacy=snapshot.agent_bindings[0].clone();
+        assert!(legacy.role.allows_profile(&profile));
+        assert_eq!(StudyAgentRole::SELECTABLE,[StudyAgentRole::Coordinator,StudyAgentRole::Executor,StudyAgentRole::Reviewer]);
+        profile.roles=AgentRoles{coordinator:false,executor:false,reviewer:true};
+        assert!(StudyAgentRole::Verifier.allows_profile(&profile)&&StudyAgentRole::Reviewer.allows_profile(&profile));
+        assert!(!StudyAgentRole::Coordinator.allows_profile(&profile)&&!StudyAgentRole::Executor.allows_profile(&profile));
+        assert!(!StudyAgentRole::Custom.allows_profile(&profile));
+        profile.enabled=false;
+        assert!(!legacy.role.allows_profile(&profile));
+        assert_eq!(project.snapshot()?,snapshot,"eligibility must never rewrite role history");
         Ok(())
     }
     #[test]

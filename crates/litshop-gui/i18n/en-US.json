@@ -9579,6 +9579,14 @@
     "full": "Role",
     "compact": "Role"
   },
+  "study.agent.no-eligible-profiles": {
+    "compact": "None",
+    "full": "No enabled profile supports this role"
+  },
+  "study.agent.ineligible": {
+    "compact": "Ineligible",
+    "full": "Profile does not support this role"
+  },
   "study.agent.choose-profile": {
     "full": "Select profile",
     "compact": "Profile"
@@ -9710,5 +9718,25 @@
   "tag.filter.no-items": {
     "compact": "Empty",
     "full": "No literature"
+  },
+  "agent.context.tools": {
+    "compact": "Tools",
+    "full": "Tools"
+  },
+  "agent.context.conversation": {
+    "compact": "Chat",
+    "full": "Conversation"
+  },
+  "agent.context.system": {
+    "compact": "System",
+    "full": "System prompt"
+  },
+  "agent.context.mcp": {
+    "compact": "MCP",
+    "full": "MCP"
+  },
+  "agent.context.unknown": {
+    "compact": "Unknown",
+    "full": "Unclassified"
   }
 }

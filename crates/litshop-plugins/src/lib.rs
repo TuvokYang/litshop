@@ -3,6 +3,7 @@
 pub mod acp;
 pub mod acp_sessions;
 pub mod agent_telemetry;
+mod research_controls;
 pub mod agent_profiles;
 mod agent_home;
 mod workspace_wire;

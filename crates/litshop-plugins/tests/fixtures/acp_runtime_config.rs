@@ -34,6 +34,7 @@ fn update(session: &str, config: Value) {
 }
 fn main() {
     if std::env::args().any(|v|v=="--legacy-config"){legacy();return;}
+    if std::env::args().any(|v|v=="--restricted-config"){restricted();return;}
     let (mut model, mut thought, mut context) = (
         String::from("small"),
         String::from("low"),
@@ -155,19 +156,47 @@ fn legacy(){
                     emit(json!({"jsonrpc":"2.0","id":id,"result":{}}));
                 }else{
                     assert_eq!(model_calls,2);assert_eq!(p["modelId"],"old");
+                    // A provider may report its own mode change; the
+                    // workbench must observe it without sending set_mode.
+                    mode="chat";
+                    emit(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"foreign","update":{"sessionUpdate":"current_mode_update","currentModeId":"plan"}}}));
+                    emit(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"legacy","update":{"sessionUpdate":"current_mode_update","currentModeId":mode}}}));
                     emit(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method unavailable"}}));
                 }
             },
-            Some("session/set_mode")=>{
-                assert_eq!(p.as_object().unwrap().len(),2);
-                assert_eq!(p["sessionId"],"legacy");
-                assert_eq!(p["modeId"],"plan");
-                mode="chat";
-                emit(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"foreign","update":{"sessionUpdate":"current_mode_update","currentModeId":"plan"}}}));
-                emit(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"legacy","update":{"sessionUpdate":"current_mode_update","currentModeId":mode}}}));
-                emit(json!({"jsonrpc":"2.0","id":id,"result":{}}));
-            },
+            Some("session/set_mode")=>panic!("Workbench must never send set_mode"),
             _=>panic!("Unexpected legacy RPC: {}",req["method"]),
+        }
+    }
+}
+
+/// Deliberately deceptive advertised categories and obsolete launch options.
+/// This real child fails if any forbidden config reaches the wire.
+fn restricted(){
+    let mut model="small";
+    let controls=|model:&str|json!([
+        {"id":"model","name":"Model","category":"model","type":"select","currentValue":model,"options":[{"value":"small","name":"Small"},{"value":"large","name":"Large"}]},
+        {"id":"mode","name":"Mode","category":"mode","type":"select","currentValue":"chat","options":[{"value":"chat","name":"Chat"},{"value":"plan","name":"Plan"}]},
+        {"id":"generic","name":"Approval mode","category":"model_config","type":"boolean","currentValue":false},
+        {"id":"gitWorktree","name":"Storage","category":"model_config","type":"boolean","currentValue":false},
+        {"id":"unknown","name":"Other","type":"boolean","currentValue":false}
+    ]);
+    for line in io::stdin().lock().lines(){
+        let req:Value=serde_json::from_str(&line.unwrap()).unwrap();let id=req["id"].clone();let p=&req["params"];
+        match req["method"].as_str(){
+            Some("initialize")=>emit(json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"options":{}}}}})),
+            Some("session/options")=>emit(json!({"jsonrpc":"2.0","id":id,"result":{"configOptions":controls(model)}})),
+            Some("session/new")=>{
+                assert_eq!(p["configOptions"],json!([{"configId":"model","value":"large"}]));
+                model="large";
+                emit(json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":"restricted","configOptions":controls(model)}}));
+            },
+            Some("session/set_config_option")=>{
+                assert_eq!(p["configId"],"model");assert_eq!(p["value"],"small");model="small";
+                emit(json!({"jsonrpc":"2.0","id":id,"result":{"configOptions":controls(model)}}));
+            },
+            Some("session/prompt")=>emit(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}})),
+            _=>panic!("Unexpected restricted fixture RPC"),
         }
     }
 }
