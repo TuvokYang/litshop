@@ -6509,7 +6509,7 @@
   },
   "agent.empty-hint": {
     "compact": "Ask",
-    "full": "Choose an Agent to start a research conversation"
+    "full": "Choose your agent, start your research."
   },
   "agent.empty-ready": {
     "compact": "Ask",

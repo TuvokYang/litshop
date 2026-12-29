@@ -17,3 +17,8 @@ V106: project name and Cargo package names updated; locked Linux CLI/Core/resear
 - Durable shared task plan and DAG claim engine with atomic history, revision/attempt fencing and interrupted-process recovery; owner CLI supports actual manual plans and results.
 - Typed nine-tool native literature registry, duplicate-safe ACP/ XML JSON boundary, separate explicitly reviewed three-tool project provider, and Linux-only reviewed workspace file operations with recoverable deletion/overwrites.
 - Project provider, workspace file provider and scheduler are not yet connected to automatic ACP Agent execution. Windows native desktop and Windows mediated workspace file I/O remain unverified/unavailable respectively. See [study projects and task plans](STUDY_PROJECTS.md).
+
+## 0.1.0-alpha.3 — Agent discovery hotfix
+
+- Discover VS Code-installed Antigravity ACP CLI in the actual user home `.gemini/bin` on Windows, Linux and macOS, without needing PATH. Discovery still only inspects native executables; a separately reviewed ACP handshake is required.
+- Clarify the research empty-state invitation in both locales. Actual Linux plugin regression suite: 85 passed, 6 optional ignored; Windows-target plugin test typecheck passed. Native Windows execution was not tested.

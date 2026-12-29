@@ -340,6 +340,14 @@ fn native_executable(path:&Path)->Option<PathBuf>{
 fn add_dir(out:&mut Vec<PathBuf>,seen:&mut HashSet<PathBuf>,p:PathBuf){
     if out.len()<MAX_PATH_DIRS&&clean_path(&p)&&seen.insert(p.clone()){out.push(p)}
 }
+// VS Code's Antigravity extension installs its ACP CLI under
+// ~/.gemini/bin, even when that directory has not been added to PATH.
+// Keep these exact home locations shared across supported platforms.
+fn add_home_dirs(out:&mut Vec<PathBuf>,seen:&mut HashSet<PathBuf>,home:&Path){
+    for leaf in [".gemini/bin",".local/bin",".opencode/bin",".agy/bin",".antigravity/bin",".npm-global/bin",".cargo/bin"]{
+        add_dir(out,seen,home.join(leaf));
+    }
+}
 fn search_dirs(managed_root:&Path)->Vec<PathBuf>{
     let mut out=Vec::new();let mut seen=HashSet::new();
     if clean_path(managed_root){
@@ -358,12 +366,12 @@ fn search_dirs(managed_root:&Path)->Vec<PathBuf>{
         if let Some(roaming)=env::var_os("APPDATA").map(PathBuf::from){add_dir(&mut out,&mut seen,roaming.join("npm"));}
         for key in ["ProgramFiles","ProgramFiles(x86)"]{if let Some(p)=env::var_os(key).map(PathBuf::from){add_dir(&mut out,&mut seen,p.join("nodejs"));}}
         if let Some(home)=env::var_os("USERPROFILE").map(PathBuf::from){
-            for leaf in [".local/bin",".opencode/bin",".cargo/bin"]{add_dir(&mut out,&mut seen,home.join(leaf));}
+            add_home_dirs(&mut out,&mut seen,&home);
         }
     }
     #[cfg(not(windows))]{
         if let Some(home)=env::var_os("HOME").map(PathBuf::from){
-            for leaf in [".local/bin",".opencode/bin",".agy/bin",".antigravity/bin",".npm-global/bin",".cargo/bin"]{add_dir(&mut out,&mut seen,home.join(leaf));}
+            add_home_dirs(&mut out,&mut seen,&home);
         }
     }
     if let Some(path)=env::var_os("PATH"){for dir in env::split_paths(&path).take(MAX_PATH_DIRS){add_dir(&mut out,&mut seen,dir)}}
@@ -647,6 +655,59 @@ mod tests{
         assert_eq!(rows[0].status,AgentStatus::Unsupported);
         assert_eq!(rows[1].status,AgentStatus::Missing);
         assert!(!td.path().join("BAD").exists());Ok(())
+    }
+    #[test]
+    fn vscode_antigravity_discovery_uses_gemini_bin_without_path()->Result<()>{
+        const CHILD_HOME:&str="LITSHOP_TEST_AGY_HOME";
+        if let Some(home)=env::var_os(CHILD_HOME).map(PathBuf::from){
+            let bin=home.join(".gemini").join("bin");
+            let executable=bin.join(executable_name("agy"));
+            let managed=home.join("managed");
+            let dirs=search_dirs(&managed);
+            assert!(dirs.contains(&bin));
+            assert_eq!(dirs.iter().filter(|d|*d==&bin).count(),1);
+            let rows=discover_agents(&managed);
+            let agy=rows.iter().find(|d|d.entry.kind==AgentKind::Antigravity).unwrap();
+            assert_eq!(agy.status,AgentStatus::Found);
+            let candidate=agy.candidate.as_ref().unwrap();
+            assert_eq!(candidate.program,executable.canonicalize()?);
+            assert_eq!(candidate.args,["acp"]);
+            return Ok(())
+        }
+        let td=tempfile::tempdir()?;
+        let home=td.path().join("user profile");
+        let bin=home.join(".gemini").join("bin");
+        fs::create_dir_all(&bin)?;
+        let executable=bin.join(executable_name("agy"));
+        #[cfg(windows)]
+        fs::write(&executable,b"MZ\0\0 synthetic metadata-only fixture")?;
+        #[cfg(target_os="linux")]
+        fs::write(&executable,b"\x7fELF synthetic metadata-only fixture")?;
+        #[cfg(target_os="macos")]
+        fs::write(&executable,b"\xfe\xed\xfa\xcf synthetic metadata-only fixture")?;
+        #[cfg(not(any(windows,target_os="linux",target_os="macos")))]
+        fs::write(&executable,b"synthetic metadata-only fixture")?;
+        #[cfg(unix)]{
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&executable,fs::Permissions::from_mode(0o755))?;
+        }
+        // Run the real discovery entrypoint in a separate process without
+        // PATH or another installed provider masking the home-directory case.
+        // No test changes the parent's process-wide environment.
+        let child=Command::new(env::current_exe()?)
+            .args(["--exact","agent_catalog::tests::vscode_antigravity_discovery_uses_gemini_bin_without_path","--nocapture"])
+            .env(CHILD_HOME,&home)
+            .env("HOME",&home)
+            .env("USERPROFILE",&home)
+            .env("LOCALAPPDATA",home.join("local-appdata"))
+            .env("APPDATA",home.join("appdata"))
+            .env("ProgramFiles",home.join("program-files"))
+            .env("ProgramFiles(x86)",home.join("program-files-x86"))
+            .env("PATH","")
+            .output()?;
+        ensure!(child.status.success()&&String::from_utf8_lossy(&child.stdout).contains("1 passed"),
+            "isolated AGY discovery failed: {} {}",String::from_utf8_lossy(&child.stdout),String::from_utf8_lossy(&child.stderr));
+        Ok(())
     }
     #[test]
     fn npm_manifest_cannot_point_outside_package()->Result<()>{

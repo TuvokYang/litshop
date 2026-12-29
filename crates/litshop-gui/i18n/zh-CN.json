@@ -6509,7 +6509,7 @@
   },
   "agent.empty-hint": {
     "compact": "提问",
-    "full": "选择 Agent，开始研究对话"
+    "full": "选择你的 Agent，开始你的研究。"
   },
   "agent.empty-ready": {
     "compact": "提问",
