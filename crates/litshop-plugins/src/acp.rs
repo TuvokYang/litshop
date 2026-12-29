@@ -502,19 +502,41 @@ impl AcpClient {
                 .env("XDG_CACHE_HOME", workspace.path());
         }
         if let Some(review) = reviewed {
+            if review.profile().persistent_auth_home {
+                ensure!(!config.inherit_environment, "Persistent isolated auth state requires an isolated environment");
+                review.reverify()?;
+                let registry = crate::agent_profiles::default_registry_path()?;
+                let base = registry.parent().context("Device configuration directory unavailable")?;
+                let identity = serde_json::to_string(&(review.program(), review.sha256(), review.auxiliary_hashes()))?;
+                let home = crate::agent_home::prepare_agent_home(review.profile(), &identity, base)?;
+                cmd.env("HOME", &home).env("USERPROFILE", &home)
+                    .env("XDG_CONFIG_HOME", home.join("config"))
+                    .env("XDG_CACHE_HOME", home.join("cache"))
+                    .env("XDG_DATA_HOME", home.join("data"));
+                #[cfg(windows)] {
+                    cmd.env("APPDATA", home.join("config")).env("LOCALAPPDATA", home.join("data"));
+                }
+            }
             // Only the explicitly selected names are resolved. Values remain
             // in process memory and are never included in errors or review DTOs.
             for name in &review.profile().environment_refs {
-                let value = std::env::var_os(name)
-                    .with_context(|| format!("Required agent environment variable is missing: {name}"))?;
+                let value = review.reviewed_environment_value(name)?;
                 ensure!(value.as_encoded_bytes().len() <= 32768, "Agent environment variable exceeds size limit: {name}");
                 cmd.env(name, value);
             }
+            // Apply the immutable reviewed module route; none of these
+            // environment settings are a network sandbox for third-party ACP.
+            review.network_route().apply_to_command(&mut cmd)?;
             // Last-moment SHA and canonical cwd/path check. As with path-based
             // OS execution, a hostile concurrent replacement after the check
             // is not prevented by this API; no sandbox or race-free pin claim.
             review.reverify()?;
             ensure!(program == review.program(), "Agent program no longer matches reviewed path");
+        } else {
+            // Legacy explicit-trust CLI launches have no saved profile ID:
+            // honor the Agent default route, never inherit an ambient proxy.
+            litshop_network::resolve_device_route(&litshop_network::ProxyTarget::AgentDefault)?
+                .apply_to_command(&mut cmd)?;
         }
         let mut child = cmd
             .spawn()

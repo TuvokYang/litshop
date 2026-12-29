@@ -1,7 +1,11 @@
 name: Rust build and test
-on: [push, pull_request, workflow_dispatch]
+on:
+  push:
+    branches: [main]
+  workflow_dispatch:
 jobs:
   headless:
+    if: github.ref == 'refs/heads/main'
     strategy:
       matrix:
         os: [ubuntu-latest, windows-latest]
@@ -14,6 +18,7 @@ jobs:
       - run: cargo test --locked -p litshop-core -p litshop-external -p litshop-import -p litshop-sync -p litshop-sync-native -p litshop-plugins -p litshop-mcp -p litshop-capture -p litshop-citations -p litshop-plugin-host -p litshop-pdf -p litshop-publication -p litshop-media -p litshop
       - run: cargo test --locked -p litshop-plugins --features test-agent
   windows-gpui:
+    if: github.ref == 'refs/heads/main'
     needs: headless
     runs-on: windows-latest
     steps:
@@ -56,6 +61,7 @@ jobs:
           path: verified-windows-release.zip
           if-no-files-found: error
   windows-gpui-debug:
+    if: github.ref == 'refs/heads/main'
     needs: headless
     runs-on: windows-latest
     steps:

@@ -8,12 +8,31 @@ fn emit(value: Value) {
     out.flush().unwrap();
 }
 fn main() {
+    if std::env::args().any(|a|a=="--version"){
+        println!("owned-acp-fixture 0.99.1");
+        return;
+    }
+    let named_old_gemini=std::env::current_exe().ok().and_then(|p|p.file_stem().map(|n|n=="gemini")).unwrap_or(false);
+    if named_old_gemini&&std::env::args().any(|a|a=="--acp"){
+        std::process::exit(2);
+    }
     if std::env::args().any(|a|a=="--fixture-env-check"){
         assert_eq!(std::env::var("LIT_AGENT_TEST_ALLOWED").as_deref(),Ok("owned-ref-value"));
         assert!(std::env::var_os("LIT_AGENT_TEST_AMBIENT").is_none());
     }
+    if std::env::args().any(|a|a=="--fixture-proxy-check"){
+        assert_eq!(std::env::var("HTTP_PROXY").as_deref(),Ok("http://127.0.0.1:19993/"));
+        assert_eq!(std::env::var("HTTPS_PROXY").as_deref(),Ok("http://127.0.0.1:19993/"));
+        assert_eq!(std::env::var("ALL_PROXY").as_deref(),Ok("http://127.0.0.1:19993/"));
+        assert!(std::env::var("NO_PROXY").unwrap().contains("localhost"));
+        assert!(std::env::var("NO_PROXY").unwrap().contains("fixture.test"));
+        assert_eq!(std::env::var("npm_config_proxy").as_deref(),Ok("http://127.0.0.1:19993/"));
+    }
     let requires_auth = std::env::args().any(|arg| arg == "--fixture-auth-required");
-    let mut authenticated = !requires_auth;
+    let persistent_marker = std::env::args().any(|arg| arg == "--fixture-persistent-auth").then(|| {
+        std::path::PathBuf::from(std::env::var_os("HOME").expect("fixture isolated HOME")).join("synthetic-auth-marker")
+    });
+    let mut authenticated = !requires_auth || persistent_marker.as_ref().is_some_and(|p|p.is_file());
     let mut model = String::from("fixture-small");
     let mut safe_mode = true;
     let options = |model: &str, safe: bool| {
@@ -53,10 +72,12 @@ fn main() {
             Some("authenticate") => {
                 assert_eq!(v["params"]["methodId"], "fixture-login");
                 authenticated = true;
+                if let Some(marker)=persistent_marker.as_ref(){std::fs::write(marker,b"synthetic local login").unwrap();}
                 emit(json!({"jsonrpc":"2.0","id":id,"result":{}}));
             }
             Some("logout") => {
                 authenticated = false;
+                if let Some(marker)=persistent_marker.as_ref(){let _=std::fs::remove_file(marker);}
                 emit(json!({"jsonrpc":"2.0","id":id,"result":{}}));
             }
             Some("session/options") => {

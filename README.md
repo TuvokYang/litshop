@@ -1,10 +1,10 @@
 # litshop — Rust 文献研究工作台
 
-**最新开发源码：V105。** PDF 批注定位、Writer 引用及检索验证实验见 [V105 更新说明](external version validation report)。V101 的无终端修复保留，Windows 实机验收尚未完成。
+**开发基线：V106。** litshop 采用 MITNC-1.0 许可证；历史验证数据在源码仓库之外。请见 [开发状态](docs/DEVELOPMENT_STATE.md) 和 [更名与兼容性](docs/RENAME.md)。Windows 实机验收尚未完成。
 
 > **Windows 交付门槛：** 每个开发版、修补版或正式构建必须用准确待交付的 EXE 在真实 Windows 桌面通过启动、检索、新增、保存及关闭重开验收。仅编译通过不算交付。详见 [Windows 交付验收](docs/WINDOWS_DELIVERY_GATE.md)。目前 v97 修补候选尚未实际运行 Windows，不是已验收的可用包。
 
-独立 Rust/GPUI 工程（暂用项目代号 litshop，正式名称尚未确定）。
+litshop 是独立 Rust/GPUI 文献研究工作台。
 本地优先，无 Zotero 官方账号依赖。不使用 Zotero 程序代码和原数据库作为原生存储，不使用全库 CAS。Zotero 仅用作只读迁移来源。
 
 > 这是可迭代的开发版源码，不是完整生产级 Zotero 替代品。请先用独立测试库和备份验证，**不要用尚无备份的真实研究库作首次同步测试**。详细已实现/未实现功能和测试结果见 `docs/STATUS.md`。
@@ -13,7 +13,7 @@
 
 1. 安装 [Rust stable](https://rustup.rs/)（Windows MSVC 工具链）。
 2. 安装 Visual Studio 2022 Build Tools，选择“使用 C++ 的桌面开发（Desktop development with C++）”，包括 MSVC x64/x86、Windows 10/11 SDK（提供 GPUI release 所需的 fxc.exe）。建议使用 x64 Native Tools Command Prompt/PowerShell。若找不到 fxc.exe，设置 GPUI_FXC_PATH 为 SDK 中的 x64 fxc.exe 完整路径，或使用 -Debug 测试开发版。
-3. 解压整个源码压缩包，在源码根目录运行：
+3. 克隆仓库，在源码根目录运行：
 
 ```powershell
 rustup update stable
@@ -40,7 +40,7 @@ cargo build --locked -p litshop-gui --release
 
 默认新库：Windows 系统实际 Documents 目录（通常 `%USERPROFILE%\Documents\litshop`，支持重定向）、
 `$XDG_DATA_HOME/litshop/library` 或 `~/.local/share/litshop/library` (Linux)。
-旧版已有 `%LOCALAPPDATA%\litshop\library` 时继续打开旧库，不自动移动或覆盖。
+已有旧版文献库时保留原有路径，不自动移动或覆盖。
 设置 `LIT_LIBRARY` 可指定其他位置；GUI 与 CLI 使用同一个默认解析器，显式路径优先。设备配置仍保存在 AppData。
 若 Documents 已被 OneDrive 等云盘重定向，请选不受其他文件同步工具管理的本地文献库路径，避免多个同步机制同时写入 SQLite 和事务文件。
 原生库具有本地排他写锁，CLI 与 GUI 同时写时应收到明确错误；开发版不承诺多人协作。受控本机读取服务不会取得写锁；GUI 后台任务按写入队列调度。
