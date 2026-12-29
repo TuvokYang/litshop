@@ -1401,11 +1401,25 @@ mod tests {
         Ok(())
     }
 
+    /// Test-only route selection. Direct is always the default. A developer
+    /// can consciously select the same System route exposed in device settings
+    /// without saving/altering any user's proxy configuration or auto-fallback.
+    fn test_public_route() -> Result<ResolvedRoute> {
+        match std::env::var("LITSHOP_TEST_PUBLIC_ROUTE") {
+            Ok(mode) if mode == "system" => {
+                ResolvedRoute::from_route(&litshop_network::ProxyRoute::System)
+            }
+            Ok(mode) if mode == "direct" => Ok(ResolvedRoute::direct()),
+            Err(std::env::VarError::NotPresent) => Ok(ResolvedRoute::direct()),
+            _ => bail!("invalid explicit public test route"),
+        }
+    }
+
     #[test]
     #[ignore = "explicit public-network smoke; one nonsecret query, no downloads"]
     fn real_europe_pmc_public_search() -> Result<()> {
         let query = LiteratureQuery::new(SearchProvider::EuropePmc, "TITLE:\"open science\"", 1)?;
-        let page = search_literature(&query, &ResolvedRoute::direct(), &AtomicBool::new(false))?;
+        let page = search_literature(&query, &test_public_route()?, &AtomicBool::new(false))?;
         ensure!(
             !page.hits.is_empty(),
             "public Europe PMC fixture returned no metadata"
@@ -1424,7 +1438,7 @@ mod tests {
     fn real_arxiv_public_search() -> Result<()> {
         let page = search_literature(
             &query(SearchProvider::Arxiv, 1),
-            &ResolvedRoute::direct(),
+            &test_public_route()?,
             &AtomicBool::new(false),
         )?;
         ensure!(
@@ -1445,7 +1459,7 @@ mod tests {
     fn real_crossref_ieee_public_search() -> Result<()> {
         let query =
             LiteratureQuery::new(SearchProvider::CrossrefIeee, "digital signal processing", 1)?;
-        let page = search_literature(&query, &ResolvedRoute::direct(), &AtomicBool::new(false))?;
+        let page = search_literature(&query, &test_public_route()?, &AtomicBool::new(false))?;
         ensure!(
             !page.hits.is_empty(),
             "public Crossref IEEE fixture returned no metadata"

@@ -3,6 +3,7 @@
 //! arbitrary URLs or interprets HTML/script. Files stay in the unit directory.
 pub mod literature_search;
 mod owner_connector;
+pub mod acquisition;
 pub use owner_connector::{OwnerCapture, OwnerConnector, capture_scope_for_root};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::Engine;

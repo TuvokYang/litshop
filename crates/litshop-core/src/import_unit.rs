@@ -94,9 +94,23 @@ impl Library {
     /// is overwritten; general untrusted/cross-volume recovery is unchanged.
     pub fn publish_import_unit(
         &mut self,
-        mut stage: ImportUnitStage,
+        stage: ImportUnitStage,
         metadata: Metadata,
     ) -> Result<String> {
+        self.publish_import_unit_guarded(stage, metadata, &|| true)
+    }
+
+    /// Cancellation/owner authority guard for private initial imports. The
+    /// guard must be non-blocking and never re-enter the library writer.
+    /// Once durable authority rename starts, finish projection/recovery:
+    /// cancellation cannot undo an already committed unit.
+    pub fn publish_import_unit_guarded(
+        &mut self,
+        mut stage: ImportUnitStage,
+        metadata: Metadata,
+        current: &dyn Fn() -> bool,
+    ) -> Result<String> {
+        ensure!(current(), "import publication canceled");
         ensure!(
             !self.private_import_stage && stage.destination == self.root,
             "import stage belongs to another library"
@@ -129,8 +143,13 @@ impl Library {
         };
         ensure_absent()?;
         sync_tree_directories(&unit)?;
+        ensure!(current(), "import publication canceled before mutation");
         self.begin_mutation()?;
         ensure_absent()?;
+        ensure!(
+            current(),
+            "import publication canceled before authority rename"
+        );
         fs::rename(&unit, &target).context("publish verified private import unit")?;
         // After the rename, only the destination owns the canonical unit. If
         // either sync or projection fails, the dirty intent ensures reopening
@@ -147,6 +166,27 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn guarded_private_import_cancellation_at_final_rename_preserves_no_unit() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let temp = tempfile::tempdir()?;
+        let mut library = Library::open(temp.path())?;
+        let stage = library.begin_import_unit("cancel final publication")?;
+        let id = stage.id().to_owned();
+        let checks = AtomicUsize::new(0);
+        assert!(library
+            .publish_import_unit_guarded(stage, Metadata::default(), &|| checks
+                .fetch_add(1, Ordering::AcqRel)
+                < 2)
+            .is_err());
+        assert!(checks.load(Ordering::Acquire) >= 3);
+        assert!(!library.root().join("units").join(&id).exists());
+        drop(library);
+        let library = Library::open(temp.path())?;
+        assert!(library.list()?.is_empty());
+        Ok(())
+    }
 
     #[test]
     fn private_import_stage_full_verification_and_exact_root_binding() -> Result<()> {
