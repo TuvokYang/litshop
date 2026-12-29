@@ -2,10 +2,34 @@
 
 ## 建议 Windows x64 MSVC 环境
 
-- 安装 stable Rust（`rustup`，目标 `x86_64-pc-windows-msvc`）与 Visual Studio Build Tools 的 C++ 桌面构建工具、相应 Windows SDK。不要用 debug 检查替代正式 release 编译或实际桌面验收。
-- 在解压后的项目目录，用 Developer PowerShell `powershell -File scripts/build-windows.ps1 -Debug` 构建调试 CLI + GPUI，或不加 `-Debug` 构建 release。`-CliOnly` 只构建命令行工具，不代表完整软件。
-- 原生 PDFium 和 libmpv 按 `scripts/install-pdfium-windows.ps1`、`scripts/install-mpv-windows.ps1` 安装已记录 SHA-256 的指定上游 Windows 动态库，使用对应环境路径或脚本选项。仅根据实际需要安装 Tesseract 和语言包，配置可信本机路径。测试运行 `scripts/test-windows.ps1`，完整原生运行验证请明确 `-RequireNative` 并满足全部运行时依赖；跳过不算通过。不要从陌生 DLL 网站下载运行库，也不要在未审查环境中启用不受限插件。
-- GUI release 的 GPUI Windows shader build 需要 Windows SDK `fxc.exe`；脚本尝试定位它，也可明确指定 `GPUI_FXC_PATH`。实际安装打包、GPU/DirectX、DPI、多屏、输入法、读写及悬停和触屏交互仍须在 Windows 机器上逐项验证。
+- 安装 stable Rust（`rustup`，目标 `x86_64-pc-windows-msvc`）和 Visual Studio Build Tools 的 C++ 桌面构建工具、Windows 10/11 SDK（含 x64 `fxc.exe`）。不需要 PowerShell 脚本或调整系统执行策略。
+- 正常在 x64 Native Tools Command Prompt 或已安装 MSVC/SDK 的终端，从源码根目录执行：
+
+```bat
+cargo build --locked -p litshop -p litshop-gui --release
+```
+
+输出：`target\release\litshop.exe`（CLI）和 `target\release\litshop-gui.exe`（GUI）。去掉 `--release` 即调试构建，输出位于 `target\debug\`。此默认路径适用于未配置其他 target-dir/target 的原生 Cargo；自定义 `CARGO_TARGET_DIR` 或 `--target` 时，请使用对应实际输出目录。
+
+可选 CMD 入口（不依赖 Python 或 PowerShell）：
+
+```bat
+scripts\build-windows.cmd
+scripts\build-windows.cmd --debug
+scripts\build-windows.cmd --cli-only
+```
+
+CMD 显式使用 `x86_64-pc-windows-msvc` 和工作区 `target`，因此输出位于 `target\x86_64-pc-windows-msvc\release\` 或 `debug\`。编译后使用 Rust 检查器验证两个 x64 PE 子系统（CLI=3，GUI=2）。旧 `build-windows.ps1` 仅是可选兼容包装，普通编译不需要运行它。
+
+### 原生 SDK 与运行库
+
+- GPUI release 使用 Windows SDK `fxc.exe` 编译 HLSL。构建先寻找明确的 `GPUI_FXC_PATH`、绝对 PATH 路径，再从 Developer 环境及标准 Windows Kits 版本目录自动选择最新数字版本的 x64 编译器。不可用时检查 SDK 安装；不下载编译器、不执行 PowerShell、不以 debug 结果冒充 release。
+- Windows x64 的 PDFium 和 libmpv 由 Cargo 构建阶段自动准备：固定 PDFium 8179 和 LGPL libmpv 0.42.0 的上游归档与成员 SHA-256 校验、版本化缓存、许可证、来源记录，运行库与 EXE 位于同一构建 profile 目录。没有单独的安装步骤，不在应用启动时下载动态库；若已有文件与固定版本不符，构建拒绝覆盖。FFmpeg 测试工具、Tesseract 与 OCR 语言包仍按需要单独配置。
+- `LIT_NATIVE_RUNTIME_OFFLINE=1` 使用已经校验的缓存（Cargo 的 `--offline` 另行控制 Rust 依赖）。`LIT_NATIVE_RUNTIME_CACHE` 可指定绝对缓存目录；默认缓存位于 profile 的父级 `.litshop-native-cache`，同一 target 的调试和 release 共用缓存。所需缓存归档名称：`pdfium-win-x64-8179.tgz`、`libmpv-v0.42.0-x86_64-w64-mingw32-lgpl.zip`。不得从来历不明的 DLL 网站获取文件。
+- `LIT_NATIVE_RUNTIME_SKIP=1` 只适用于不需要原生运行库的开发检查/交叉检查，不能据此声称完整原生功能通过或作为发布包。明确使用 `LIT_PDFIUM_PATH`、`LIT_MPV_PATH` 可选择自己信任的本机运行库（运行应用时仍须保留环境变量）；不会把自定义 DLL 复制到输出或冒充已验证可再分发的运行库。
+- 正常构建保留 digest 绑定的 `pdfium-notices-<sha256>/`、`mpv-notices-<sha256>/` 目录和对应 `*-runtime-reference.txt`。发布者仍须完成源代码/许可证义务与实际桌面验收，详见 [交付验收门槛](WINDOWS_DELIVERY_GATE.md)。本地 PE 子系统检查不能替代完整的 `verify-windows-manifest.py` 与实际运行证明。Windows 正式 QA 可用 `python scripts/verify-windows-runtime.py target/release` 独立检查构建产物和全部通知、副本引用的确切哈希（普通 Cargo 编译不需要 Python）。
+- 可选 `scripts/test-windows.ps1` 仅用于原生验证环境（它不是编译的必需步骤），`-RequireNative` 要求全部原生依赖实际运行；跳过不算通过。实际安装、GPU/DirectX、DPI、多屏、输入法、读写及交互仍须在 Windows 机器上逐项验收。
+
 
 ## 已实际完成的 Linux→Windows 交叉链接证据
 
@@ -16,7 +40,7 @@ rustup target add x86_64-pc-windows-gnu
 export CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER=x86_64-w64-mingw32-gcc
 export CC_x86_64_pc_windows_gnu=x86_64-w64-mingw32-gcc
 export AR_x86_64_pc_windows_gnu=x86_64-w64-mingw32-ar
-cargo build --locked --offline -p litshop --target x86_64-pc-windows-gnu
+LIT_NATIVE_RUNTIME_SKIP=1 cargo build --locked --offline -p litshop --target x86_64-pc-windows-gnu
 ```
 
 若 Debian 使用 `x86_64-w64-mingw32-gcc-posix`，上面两个 gcc 变量设成该实际可执行文件名即可。实际使用真正的 bundled SQLite C build 和 TLS/Crypto C 依赖，未用空 stub/跳过本机链接；产物 `litshop.exe` 经 `file`、`objdump -p` 查验为 x86-64 PE32+ console executable，导入系统 DLL，SHA-256 `f887b6fe5def8ffa40ce81e10a4b4b306fe10066a736357287b9ca8170c98a33`（本次 debug build，含调试信息，非可发布发行包）。原始构建日志 `（external validation archive）`。它证明 Windows GNU CLI 已成功真实交叉编译链接，不证明 Windows 实机执行或 Windows MSVC/GPUI release 安装成功。此开发检查未提供该中间二进制作为 V1 产品。

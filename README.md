@@ -1,6 +1,6 @@
 # litshop — Rust 文献研究工作台
 
-**开发版本：0.1.0-alpha.4。** litshop 采用 MITNC-1.0 许可证；历史验证数据在源码仓库之外。请见 [开发状态](docs/DEVELOPMENT_STATE.md) 和 [更名与兼容性](docs/RENAME.md)。Windows 实机验收尚未完成。研究项目、文献关联及共享任务计划见 [研究项目](docs/STUDY_PROJECTS.md)。
+**开发版本：0.1.0-alpha.5。** litshop 采用 MITNC-1.0 许可证；历史验证数据在源码仓库之外。请见 [开发状态](docs/DEVELOPMENT_STATE.md) 和 [更名与兼容性](docs/RENAME.md)。Windows 实机验收尚未完成。研究项目、文献关联及共享任务计划见 [研究项目](docs/STUDY_PROJECTS.md)。
 
 > **Windows 交付门槛：** 每个开发版、修补版或正式构建必须用准确待交付的 EXE 在真实 Windows 桌面通过启动、检索、新增、保存及关闭重开验收。仅编译通过不算交付。详见 [Windows 交付验收](docs/WINDOWS_DELIVERY_GATE.md)。开发版必须区分 Windows 交叉构建与实机运行验收。
 
@@ -11,32 +11,27 @@ litshop 是独立 Rust/GPUI 文献研究工作台。
 
 ## Windows x64 构建
 
-1. 安装 [Rust stable](https://rustup.rs/)（Windows MSVC 工具链）。
-2. 安装 Visual Studio 2022 Build Tools，选择“使用 C++ 的桌面开发（Desktop development with C++）”，包括 MSVC x64/x86、Windows 10/11 SDK（提供 GPUI release 所需的 fxc.exe）。建议使用 x64 Native Tools Command Prompt/PowerShell。若找不到 fxc.exe，设置 GPUI_FXC_PATH 为 SDK 中的 x64 fxc.exe 完整路径，或使用 -Debug 测试开发版。
-3. 克隆仓库，在源码根目录运行：
+1. 安装 [Rust stable](https://rustup.rs/)（Windows x64 MSVC 工具链）。
+2. 安装 Visual Studio 2022 Build Tools，选择“使用 C++ 的桌面开发（Desktop development with C++）”，包括 MSVC x64/x86 和 Windows 10/11 SDK。建议从 x64 Native Tools Command Prompt 进入源码根目录。
+3. 直接运行 Cargo（**不需要 PowerShell 脚本，也无需修改执行策略**）：
 
-```powershell
-rustup update stable
-cargo --version
-powershell -File .\scripts\build-windows.ps1
+```bat
+cargo build --locked -p litshop -p litshop-gui --release
 ```
 
-需要联网下载 Rust 依赖，GPUI 首次编译可能耗时。输出位于 `target\release\`。
-如果暂时只需要验证内核和 CLI：
+首次构建需要联网下载 Rust 依赖以及固定版本 PDFium 8179、libmpv 0.42.0 LGPL 原生运行库。Cargo 的构建步骤自动选择已安装的 SDK x64 着色器编译器，下载或复用 SHA-256 校验通过的运行库，保存对应上游许可证与来源记录，并把运行文件放在可执行文件旁。无须先运行任何安装脚本。
 
-```powershell
-powershell -File .\scripts\build-windows.ps1 -CliOnly
-cargo test --locked -p litshop-core -p litshop-external -p litshop-import -p litshop-sync -p litshop-plugins -p litshop-mcp -p litshop
+普通原生 Cargo release 输出在 `target\release\`，调试构建去掉 `--release`，输出在 `target\debug\`。可直接从资源管理器打开 `litshop-gui.exe`（GUI），或在终端运行 `litshop.exe --help`（CLI）。
+
+可选的 CMD 构建入口在编译后额外检查两个 EXE 的 PE 子系统：
+
+```bat
+scripts\build-windows.cmd
+scripts\build-windows.cmd --debug
+scripts\build-windows.cmd --cli-only
 ```
 
-直接构建/运行：
-
-```powershell
-cargo build --locked -p litshop --release
-cargo build --locked -p litshop-gui --release
-.\target\release\litshop.exe --help
-.\target\release\litshop-gui.exe
-```
+CMD 入口显式选择 x64 MSVC 目标，输出位于 `target\x86_64-pc-windows-msvc\release\`（调试为 `debug`）；直接 Cargo 的默认输出路径不变。只需要 CLI 时也可以直接执行 `cargo build --locked -p litshop --release`。如果 SDK 安装在特殊位置，可明确设置 `GPUI_FXC_PATH` 为可信 SDK 的 x64 `fxc.exe` 完整路径。离线构建、运行库覆盖与验收见 [Windows 构建说明](docs/WINDOWS_BUILD.md)。
 
 默认新库：Windows 系统实际 Documents 目录（通常 `%USERPROFILE%\Documents\litshop`，支持重定向）、
 `$XDG_DATA_HOME/litshop/library` 或 `~/.local/share/litshop/library` (Linux)。
@@ -151,12 +146,7 @@ GPUI Linux 图形构建需额外安装系统依赖，详见 [GPUI 官方仓库](
 
 Windows 构建、同步恢复、浏览器及真实插件测试的最新证据见 `docs/DEVELOPMENT_STATE.md`。此分支仍处于实施与联调，不能称为完整 V1.0 或宣称 10 倍 Zotero 性能。待测试项见 `docs/V1_ACCEPTANCE.json` 和 `docs/DEVELOPMENT_STATE.md`；执行 `python scripts/release-gate.py` 会在任何未验收项存在时拒绝标记 V1 已完成。
 
-Windows PDFium 安装（用户显式运行）：
-```powershell
-powershell -File .\scripts\install-pdfium-windows.ps1
-powershell -File .\scripts\build-windows.ps1
-```
-安装脚本下载 upstream 固定版本包、核验记录的 SHA-256、将 DLL 放到 runtime/pdfium；构建脚本自动复制到构建目录。也可从可信固定版本手动安装并给 build-windows.ps1 传 -PdfiumPath。编译并不证明 Windows 原生阅读器已测试。
+Windows PDFium 8179 由 Cargo 在原生构建时自动准备，固定上游包和 DLL/通知文件均按 SHA-256 校验。默认 DLL 在构建输出目录，与 EXE 相邻。若需要离线预置，可使用已校验缓存；显式设置 `LIT_PDFIUM_PATH` 可使用自己审阅的本机运行库（仅本机使用，保持该环境变量到应用启动，不复制或声称已获发布许可）。编译成功不代表 Windows 原生阅读器已经完成实机测试。
 
 新增命令示例（完整命令及参数以 --help 为准）：
 ```powershell
@@ -233,7 +223,7 @@ if ($queue.Count -gt 0) {
 
 确保存档、远端版本和独立备份不放在同一个失效域，且恢复密钥独立备份。不存在所有副本损坏后仍能重建无损文件的算法。应用开发版不自动删除未被验证的旧历史。
 
-Windows 内置媒体播放器使用可显式安装的 libmpv 2.x 运行库。Linux 已使用实际 Debian libmpv 0.40.0 测试解码、RGBA 帧、播放暂停、寻址、时间锚点、原附件不变；Windows 官方 LGPL 运行库 v0.42.0 下载路径及观测 SHA-256 已固定，不在应用启动时隐式下载。可运行 scripts/install-mpv-windows.ps1，再设置 LIT_MPV_PATH 或重新执行 build-windows.ps1。媒体 GUI 集成与 Windows 原生运行仍须单独验证。
+Windows 内置媒体播放器使用 libmpv 2.x。Linux 已使用实际 Debian libmpv 0.40.0 测试解码、RGBA 帧、播放暂停、寻址、时间锚点、原附件不变；Windows 原生构建自动准备固定 SHA-256 的上游 LGPL v0.42.0 运行库与通知文件，不在应用启动时隐式下载。可通过 `LIT_MPV_PATH` 明确指定受信任的本机 DLL。媒体 GUI 集成与 Windows 原生运行仍须单独验证；原生库来源记录不等于完成再分发许可审查。
 
 ### Development-stage sync/recovery update
 See [docs/SYNC_WORKFLOW.md](docs/SYNC_WORKFLOW.md) for the exact persisted device-baseline, conflict-review, explicit merge provenance, resumable transaction, integrity scrub and non-destructive reset CLI flow. The native adapter is shared by CLI and GPUI; remote protocol implementation does not depend on the native data model. The Windows validation script `scripts/test-windows.ps1` distinguishes real native PDF/OCR/media tests from skips. This is still a development checkpoint, not a V1 release.

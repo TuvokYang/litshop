@@ -30,3 +30,9 @@ V106: project name and Cargo package names updated; locked Linux CLI/Core/resear
 - Zotero migration displays real grouped-unit progress and a bounded scrolling conversion log. Cancel at safe boundaries; completed units remain durable and retry skips exact previously migrated source identities.
 - Choose one library location. A disk root receives a `litshop` child; empty/new targets trigger verified literature/organization copy migration, existing native targets require reviewed merge, unrelated nonempty targets are rejected. No automatic source deletion or same-ID divergent history overwrite. The source remains a safety copy; device-local identity/secrets are not copied by the snapshot-based migration. GUI and CLI honor the same verified preferred root.
 - Native Windows runtime remains a separate acceptance gate.
+
+## 0.1.0-alpha.5 — automatic native Windows runtimes
+
+- Default Windows x64 Cargo builds prepare pinned PDFium 8179 and LGPL libmpv 0.42.0 runtime files beside CLI/GUI output, with bounded HTTPS download, archive and member SHA-256 verification, safe extraction, cache reuse, notices and provenance. No mandatory PowerShell scripts or execution policy changes.
+- Direct Cargo is the normal build entry; optional CMD verifies exact PE subsystem fields. Installed Windows SDK x64 shader compiler discovery uses the actual SDK path/version. Main-only CI retains independent runtime and executable verification; no dev/feature workflows are enabled.
+- An explicitly selected custom DLL is local-use only; developer skip is explicit. Runtime verification does not establish native Windows execution or redistribution clearance.

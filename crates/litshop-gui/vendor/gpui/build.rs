@@ -6,6 +6,9 @@
 
 use std::env;
 
+#[cfg(target_os = "windows")]
+mod fxc_discovery;
+
 fn main() {
     let target = env::var("CARGO_CFG_TARGET_OS");
     println!("cargo::rustc-check-cfg=cfg(gles)");
@@ -325,41 +328,42 @@ mod windows {
         }
     }
 
-    /// You can set the `GPUI_FXC_PATH` environment variable to specify the path to the fxc.exe compiler.
-    fn find_fxc_compiler() -> String {
-        // Check environment variable
-        if let Ok(path) = std::env::var("GPUI_FXC_PATH")
-            && Path::new(&path).exists()
-        {
-            return path;
+    /// Use the installed SDK in an ordinary Cargo/MSVC build; no external
+    /// PowerShell discovery script or shell execution policy is required.
+    fn find_fxc_compiler() -> PathBuf {
+        for name in ["GPUI_FXC_PATH", "PATH", "WindowsSdkDir", "WindowsSdkBinPath",
+            "WindowsSdkVerBinPath", "ProgramFiles(x86)", "ProgramW6432", "ProgramFiles"] {
+            println!("cargo:rerun-if-env-changed={name}");
         }
-
-        // Try to find in PATH
-        // NOTE: This has to be `where.exe` on Windows, not `where`, it must be ended with `.exe`
-        if let Ok(output) = std::process::Command::new("where.exe")
-            .arg("fxc.exe")
-            .output()
-            && output.status.success()
-        {
-            let path = String::from_utf8_lossy(&output.stdout);
-            return path.trim().to_string();
+        let mut roots = Vec::new();
+        if let Some(root) = std::env::var_os("WindowsSdkDir") {
+            roots.push(PathBuf::from(root).join("bin"));
         }
-
-        // Check the default path
-        if Path::new(r"C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\fxc.exe")
-            .exists()
-        {
-            return r"C:\Program Files (x86)\Windows Kits\10\bin\10.0.26100.0\x64\fxc.exe"
-                .to_string();
+        for name in ["WindowsSdkBinPath", "WindowsSdkVerBinPath"] {
+            if let Some(root) = std::env::var_os(name) {
+                roots.push(PathBuf::from(root));
+            }
         }
-
-        panic!("Failed to find fxc.exe");
+        for name in ["ProgramFiles(x86)", "ProgramW6432", "ProgramFiles"] {
+            if let Some(root) = std::env::var_os(name) {
+                let kits = PathBuf::from(root).join("Windows Kits");
+                roots.push(kits.join("10").join("bin"));
+                roots.push(kits.join("8.1").join("bin"));
+            }
+        }
+        roots.push(PathBuf::from(r"C:\Program Files (x86)\Windows Kits\10\bin"));
+        roots.retain(|p|p.is_absolute());
+        let path = super::fxc_discovery::choose_compiler(
+            std::env::var_os("GPUI_FXC_PATH"), std::env::var_os("PATH"), &roots,
+        ).unwrap_or_else(|error|panic!("{error}"));
+        println!("cargo:rerun-if-changed={}", path.display());
+        path
     }
 
     fn compile_shader_for_module(
         module: &str,
         out_dir: &str,
-        fxc_path: &str,
+        fxc_path: &Path,
         shader_path: &str,
         rust_binding_path: &str,
     ) {
@@ -391,7 +395,7 @@ mod windows {
     }
 
     fn compile_shader_impl(
-        fxc_path: &str,
+        fxc_path: &Path,
         entry_point: &str,
         output_path: &str,
         var_name: &str,

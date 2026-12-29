@@ -3792,7 +3792,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "litshop"
-version = "0.1.0-alpha.4"
+version = "0.1.0-alpha.5"
 dependencies = [
  "anyhow",
  "clap",
@@ -3894,7 +3894,7 @@ dependencies = [
 
 [[package]]
 name = "litshop-gui"
-version = "0.1.0-alpha.4"
+version = "0.1.0-alpha.5"
 dependencies = [
  "anyhow",
  "futures",
@@ -3976,8 +3976,23 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "libloading",
+ "litshop-native-runtime-build",
  "serde",
  "tempfile",
+]
+
+[[package]]
+name = "litshop-native-runtime-build"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "flate2",
+ "fs2",
+ "reqwest",
+ "sha2 0.10.9",
+ "tar",
+ "tempfile",
+ "zip",
 ]
 
 [[package]]
@@ -4005,6 +4020,7 @@ dependencies = [
  "image",
  "latex2mathml",
  "litshop-core",
+ "litshop-native-runtime-build",
  "litshop-publication",
  "lopdf",
  "pdfium-render",

@@ -26,11 +26,11 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
         with:
           toolchain: '1.101.0'
-      - shell: pwsh
-        run: ./scripts/build-windows.ps1
+      - run: cargo build --locked -p litshop -p litshop-gui --release
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
+      - run: python scripts/verify-windows-runtime.py target/release
       - run: python scripts/verify-windows-manifest.py target/release/litshop-gui.exe --cli target/release/litshop.exe
       - run: python -m unittest discover -s scripts/tests
       - run: python scripts/test-windows-visible-ui-smoke.py
@@ -48,10 +48,7 @@ jobs:
             windows-ui-evidence/*.ocr.json
             windows-ui-evidence/*.log
       - shell: pwsh
-        run: |
-          ./scripts/install-pdfium-windows.ps1
-          ./scripts/install-mpv-windows.ps1
-          ./scripts/test-windows.ps1
+        run: ./scripts/test-windows.ps1
       - name: Package only verified exact executables
         run: python scripts/package-windows-verified.py --exe target/release/litshop-gui.exe --cli target/release/litshop.exe --evidence windows-ui-evidence/ui-smoke.json --out verified-windows-release.zip
       - name: Upload verified exact Windows release
@@ -73,6 +70,7 @@ jobs:
         with:
           python-version: "3.12"
       - run: cargo build --locked -p litshop-gui -p litshop
+      - run: python scripts/verify-windows-runtime.py target/debug
       - run: python scripts/verify-windows-manifest.py target/debug/litshop-gui.exe --cli target/debug/litshop.exe
       - run: python -m unittest discover -s scripts/tests
       - run: python scripts/test-windows-visible-ui-smoke.py

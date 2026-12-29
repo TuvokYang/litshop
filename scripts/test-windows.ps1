@@ -21,8 +21,8 @@ function Resolve-Runtime([string]$Explicit, [string]$EnvValue, [string]$Default)
     if (-not (Test-Path $candidate -PathType Leaf)) { throw "Configured runtime missing: $candidate" }
     return (Resolve-Path $candidate).Path
 }
-$env:LIT_PDFIUM_PATH = Resolve-Runtime $PdfiumPath $env:LIT_PDFIUM_PATH 'runtime/pdfium/pdfium.dll'
-$env:LIT_MPV_PATH = Resolve-Runtime $MpvPath $env:LIT_MPV_PATH 'runtime/mpv/libmpv-2.dll'
+$env:LIT_PDFIUM_PATH = Resolve-Runtime $PdfiumPath $env:LIT_PDFIUM_PATH ''
+$env:LIT_MPV_PATH = Resolve-Runtime $MpvPath $env:LIT_MPV_PATH ''
 $env:LIT_TESSERACT_PATH = Resolve-Runtime $TesseractPath $env:LIT_TESSERACT_PATH 'runtime/tesseract/tesseract.exe'
 $env:LIT_TEST_PYTHON = Resolve-Runtime $TestPythonPath $env:LIT_TEST_PYTHON ''
 $env:LIT_TEST_CHROMIUM = Resolve-Runtime $TestChromiumPath $env:LIT_TEST_CHROMIUM ''
@@ -33,6 +33,33 @@ if ($TessdataDir) {
 $skips = [System.Collections.Generic.List[string]]::new()
 Invoke-CargoChecked @('test','--locked','-p','litshop-core','-p','litshop-external','-p','litshop-import','-p','litshop-sync','-p','litshop-sync-native','-p','litshop-plugins','-p','litshop-mcp','-p','litshop-capture','-p','litshop-citations','-p','litshop-plugin-host','-p','litshop-pdf','-p','litshop-publication','-p','litshop-media','-p','litshop')
 Invoke-CargoChecked @('test','--locked','-p','litshop-plugins','--features','test-agent')
+# The first Cargo test invocation has prepared pinned DLLs in the profile
+# directory. Test binaries live under deps/, so pass their verified adjacent
+# profile DLLs explicitly for the ignored native integration test invocations.
+$targetBase = if ($env:CARGO_TARGET_DIR) { $env:CARGO_TARGET_DIR } else { 'target' }
+$testProfile = if ($env:CARGO_BUILD_TARGET) { Join-Path $targetBase "$($env:CARGO_BUILD_TARGET)/debug" } else { Join-Path $targetBase 'debug' }
+$runtimeQa = @()
+if (-not $env:LIT_PDFIUM_PATH) {
+    $env:LIT_PDFIUM_PATH = Resolve-Runtime '' '' (Join-Path $testProfile 'pdfium.dll')
+    if ($env:LIT_PDFIUM_PATH) {
+        if ((Get-FileHash -LiteralPath $env:LIT_PDFIUM_PATH -Algorithm SHA256).Hash.ToLowerInvariant() -ne 'b9324fe77556753e24443b8ff1d03b39a3aa01ccd6e56e7debb82922438e8965') { throw 'Prepared PDFium DLL digest differs' }
+        $runtimeQa += @('--runtime','pdfium')
+    }
+}
+if (-not $env:LIT_MPV_PATH) {
+    $env:LIT_MPV_PATH = Resolve-Runtime '' '' (Join-Path $testProfile 'libmpv-2.dll')
+    if ($env:LIT_MPV_PATH) {
+        if ((Get-FileHash -LiteralPath $env:LIT_MPV_PATH -Algorithm SHA256).Hash.ToLowerInvariant() -ne '94fb87247732c59915cd59808bc582e843a71c22214b7b6c1e5563aa8149cef4') { throw 'Prepared libmpv DLL digest differs' }
+        $runtimeQa += @('--runtime','mpv')
+    }
+}
+# Formal QA (Python available on the main-only Windows validation runner)
+# independently verifies every pinned DLL/notice/reference before loading.
+if ($runtimeQa.Count -gt 0 -and (Get-Command python -ErrorAction SilentlyContinue)) {
+    & python scripts/verify-windows-runtime.py $testProfile @runtimeQa
+    if ($LASTEXITCODE -ne 0) { throw 'Prepared runtime QA failed' }
+}
+
 if ($env:LIT_RUN_64MIB_SYNC_TEST -eq '1') {
     Invoke-CargoChecked @('test','--locked','-p','litshop-sync','--test','webdav','--','--ignored','--exact','actual_64mib_note_only_incremental_transfer','--nocapture')
     Invoke-CargoChecked @('test','--locked','-p','litshop-sync','--test','webdav','--','--ignored','--exact','packed_v2_actual_64mib_media_append_faults','--nocapture')

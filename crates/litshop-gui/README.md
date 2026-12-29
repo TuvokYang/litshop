@@ -5,19 +5,14 @@
 ## Windows 构建
 
 1. 安装 Visual Studio 2022 Build Tools，选择 **Desktop development with C++**，包括 MSVC x64/x86 工具及 Windows SDK。
-2. 安装最新稳定 Rust MSVC 工具链：`rustup default stable-x86_64-pc-windows-msvc`。
-3. 在 Developer PowerShell 中，进入工程根目录执行：
+2. 安装稳定 Rust MSVC 工具链。
+3. 从 x64 Native Tools Command Prompt 进入工程根目录，直接执行：
 
-```powershell
-cargo build -p litshop-gui
-cargo run -p litshop-gui -- "D:\ResearchLibrary"
+```bat
+cargo build --locked -p litshop -p litshop-gui --release
 ```
 
-发行版 GPUI 会预编译 DirectX HLSL 着色器，需要 SDK 的 `fxc.exe`。如找不到，设置 `GPUI_FXC_PATH` 为实际完整路径，再执行：
-
-```powershell
-cargo build -p litshop-gui --release
-```
+Cargo 自动配置固定、SHA-256 验证的 Windows x64 PDFium 与 libmpv 运行库及来源记录，也自动搜索已安装 Windows SDK 的 x64 `fxc.exe`，不需要 PowerShell 或单独运行安装脚本。特殊 SDK 路径可通过 `GPUI_FXC_PATH` 显式指定。去掉 `--release` 为调试构建；可选 `scripts\build-windows.cmd` 还会执行 PE 子系统检查（显式 MSVC 目标的输出在 `target\x86_64-pc-windows-msvc\release\`）。
 
 可执行文件位于 `target/debug/litshop-gui.exe` 或 `target/release/litshop-gui.exe`。无参数时新库默认使用 Windows 实际 Documents 目录下的 `litshop`（通常 `%USERPROFILE%\Documents\litshop`，支持重定向）；旧版已有 AppData 库继续使用原位，不自动迁移。可通过显式路径或 `LIT_LIBRARY` 环境变量覆盖。设备配置仍位于 AppData。将 .lit 文件路径作为第一参数时，导入默认库。由于 .lit 是已有其他应用可能使用的文件后缀，请自行决定是否设置文件关联，应用不会擅自修改系统关联。
 
@@ -34,10 +29,10 @@ cargo run -p litshop-gui
 
 - GPUI 原生三栏界面、200 项键集分页及可滚动虚拟化文献列表、分面及内容类型搜索，元数据编辑、批量标签/分类预览提交。
 - 完整 .lit 导入导出、单元恢复及校验、Zotero 原库只读转换；原件和注释独立保存。
-- PDFium 本机嵌入阅读：单页按需位图、导航和缩放、文本提取、矩形选区和独立批注、全文索引、注释导出。可明确选择可信本机 Tesseract 程序，配置已安装语言包，OCR 当前页或整篇，后台取消时保留已完成页面独立索引。请将兼容的 pdfium.dll 放在程序旁边，或配置 LIT_PDFIUM_PATH；Linux 可指定 libpdfium.so。
+- PDFium 本机嵌入阅读：单页按需位图、导航和缩放、文本提取、矩形选区和独立批注、全文索引、注释导出。可明确选择可信本机 Tesseract 程序，配置已安装语言包，OCR 当前页或整篇，后台取消时保留已完成页面独立索引。Windows Cargo 构建自动准备固定 PDFium DLL；另可明确配置可信 LIT_PDFIUM_PATH。Linux 可指定 libpdfium.so。
 - 外部 PDF 查看器只使用校验的只读副本；明确的另存目录由后台监测，稳定文件再保存独立显示修订。不能假定任意 PDF 内容改写均可转成矢量差分。
 - HTML / EPUB 的离线安全文本阅读（无脚本、无外部请求），EPUB 按章提取；并不是完整 HTML/CSS 排版引擎。
-- native libmpv 音视频后台解码、播放暂停、跳转、音量及时间点独立批注。请提供兼容的 libmpv-2.dll 或 LIT_MPV_PATH；Linux 可指定 libmpv.so.2。媒体后端及 GPU/音频驱动需在目标机器上验证。
+- native libmpv 音视频后台解码、播放暂停、跳转、音量及时间点独立批注。Windows Cargo 构建自动准备固定 libmpv-2.dll；另可明确配置可信 LIT_MPV_PATH。Linux 可指定 libmpv.so.2。媒体后端及 GPU/音频驱动需在目标机器上验证。
 - 可视块式结构化笔记编辑：标题、块插入、文本/内联标记、列表/任务/表格/公式/代码、图片资源、阅读来源、上下移动、删除、Markdown 预览/导出，以及高级 JSON 编辑；文献笔记历史预览和单笔记恢复产生新修订。不是完整 WYSIWYG 富文本排版，公式与图片在笔记编辑界面仍以结构化文本/资源表示。
 - 内置 MCP 本地授权窗口与权限撤销；WebDAV 远端版本检查、确认上传、增量恢复、64 MiB 默认加密分片及远程深度校验；安全本机非秘密配置、认证目录列表及元数据预览、精确单个/全部活动单元恢复、显式目录发布；不经用户批准自动修复远端，也不自动使用删除标记删除本地数据。
 - CSL 引用样式、书目导入、标识符/RSS 预览；ACP 外部代理明确授权、草稿审阅、取消；本机 XPI 安装清单、沙箱或用户明确授权可信代码只读运行、卸载。插件只兼容已实现版本化 ABI，并非完整 Gecko/Zotero 插件环境。

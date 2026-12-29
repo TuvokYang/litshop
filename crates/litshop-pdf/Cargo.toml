@@ -27,3 +27,6 @@ image = { version = "=0.25.10", default-features = false, features = ["png", "jp
 
 [dev-dependencies]
 litshop-core = { path = "../litshop-core" }
+
+[build-dependencies]
+litshop-native-runtime-build = { path = "../litshop-native-runtime-build" }

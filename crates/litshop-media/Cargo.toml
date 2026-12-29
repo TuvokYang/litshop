@@ -12,3 +12,6 @@ libloading = "=0.8.9"
 
 [dev-dependencies]
 tempfile = "3"
+
+[build-dependencies]
+litshop-native-runtime-build = { path = "../litshop-native-runtime-build" }
