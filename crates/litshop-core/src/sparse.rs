@@ -33,6 +33,55 @@ impl VerifiedReceipt {
         Ok(())
     }
 }
+#[cfg(test)]
+thread_local! { static IMPORT_PROOF_HITS: std::cell::Cell<usize> = const { std::cell::Cell::new(0) }; }
+#[cfg(test)]
+pub(crate) fn take_import_proof_hits() -> usize { IMPORT_PROOF_HITS.with(|count|count.replace(0)) }
+/// Disposable proof from the immediately preceding *full* verification of
+/// a private initial import, before the same-volume authority rename.
+/// Never loaded from a persistent cache, never usable for another library or
+/// unit, and never a replacement for the final full destination verification.
+pub(crate) struct ImportSourceProof<'a> {
+    root: &'a Path,
+    id: &'a str,
+    files: &'a BTreeMap<String, StoredFile>,
+    identities: &'a BTreeMap<String, String>,
+    scope: Option<verified_cache::Scope>,
+}
+impl<'a> ImportSourceProof<'a> {
+    pub(crate) fn new(
+        root: &'a Path,
+        id: &'a str,
+        files: &'a BTreeMap<String, StoredFile>,
+        identities: &'a BTreeMap<String, String>,
+    ) -> Self {
+        Self { root, id, files, identities, scope: verified_cache::scope(root, id).ok() }
+    }
+    /// A new PDF's pending/derived coverage projection needs source
+    /// integrity, not a third identical byte scan between the two complete
+    /// import verifications. The tested local-filesystem proof requires the
+    /// exact opened single-link inode, device, size, mtime and ctime after
+    /// rename. Any mismatch, unsupported filesystem/OS or path failure
+    /// falls back to the ordinary cryptographic source verification.
+    pub(crate) fn verified_pdf_path(&self, root: &Path, m: &UnitManifest, unit: &Path, a: &Attachment) -> Option<PathBuf> {
+        if self.root != root || self.id != m.id || unit != root.join("units").join(&m.id)
+            || a.media_type != "application/pdf" {
+            return None;
+        }
+        let file = self.files.get(&a.relative_path)?;
+        let identity = self.identities.get(&a.relative_path)?;
+        if file != &a.stored_file() || !verified_cache::cacheable(self.scope.as_ref()?, unit, &a.relative_path, identity) {
+            return None;
+        }
+        let path=checked_file(unit, &a.relative_path).ok()?;
+        #[cfg(test)] IMPORT_PROOF_HITS.with(|count|count.set(count.get()+1));
+        Some(path)
+    }
+    #[cfg(test)]
+    pub(crate) fn supports_local_reuse(&self)->bool {
+        self.scope.as_ref().is_some_and(|s|s.local_device.is_some())
+    }
+}
 /// Create a cache record only from pre/post identities captured by actual full verification.
 pub(crate) fn remember_verified(
     root: &Path,

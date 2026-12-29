@@ -5,6 +5,7 @@ mod note_html;
 mod parallel_import;
 mod source_scope;
 mod document_refs;
+mod legacy_annotation_records;
 pub use document_refs::{resolve_document_references, DocumentReferenceRequest};
 use anyhow::{anyhow, bail, Context, Result};
 use litshop_core::{
@@ -279,6 +280,7 @@ struct LegacyData {
     notes: HashMap<i64, Note>,
     attachments: HashMap<i64, Attachment>,
     annotations: HashMap<i64, Annotation>,
+    legacy_annotation_records: legacy_annotation_records::LegacyAnnotationRecords,
 }
 impl LegacyData {
     fn read(conn: &Connection) -> Result<Self> {
@@ -402,11 +404,13 @@ impl LegacyData {
                 annotations.insert(id, ann);
             }
         }
+        let legacy_annotation_records = legacy_annotation_records::LegacyAnnotationRecords::read(conn, &items, &attachments)?;
         Ok(Self {
             items,
             notes,
             attachments,
             annotations,
+            legacy_annotation_records,
         })
     }
     fn parent(&self, id: i64) -> Option<i64> {
@@ -2091,8 +2095,6 @@ fn import_zotero_with_workers_impl(
     for (table_name, label) in [
         ("savedSearches", "saved searches"),
         ("feeds", "Zotero feed subscriptions"),
-        ("annotations", "legacy Zotero annotation records"),
-        ("highlights", "legacy Zotero highlight records"),
     ] {
         if table(&conn, table_name)? {
             let count = conn.query_row(&format!("SELECT count(*) FROM {table_name}"), [], |r| {
@@ -2114,6 +2116,19 @@ fn import_zotero_with_workers_impl(
                 item.key
             ));
         }
+    }
+    // Legacy records remain unsupported for rendering, even where their raw
+    // evidence can be preserved in the owning unit. Count unbound and
+    // orphaned-parent records separately rather than claim they were migrated.
+    let legacy = &data.legacy_annotation_records;
+    if legacy.total > 0 {
+        let grouped = groups.values().flat_map(|members| members.iter())
+            .map(|item| legacy.for_attachment(item.id).len()).sum::<usize>();
+        report.unsupported_records += legacy.total;
+        report.diagnostics.push(format!(
+            "{} legacy annotation/highlight records: {} eligible for exact inert unit receipts (no native geometry); {} cannot be bound to imported units ({} missing/nonattachment/deleted item IDs). Older completed imports are not rewritten automatically.",
+            legacy.total, grouped, legacy.total - grouped, legacy.unbound
+        ));
     }
     let total = groups.len();
     notify_progress(&mut progress, ImportProgress::Grouped { total })?;
@@ -2196,6 +2211,55 @@ Citation Key: Doe2024'),(6,'Opaque schema field');
         INSERT INTO collectionItems VALUES(2,1,0);
         CREATE TABLE itemRelations(itemID INTEGER,predicateID INTEGER,object TEXT); CREATE TABLE relationPredicates(predicateID INTEGER,predicate TEXT);
         INSERT INTO relationPredicates VALUES(1,'dc:relation');INSERT INTO itemRelations VALUES(1,1,'http://zotero.org/users/999/items/DELETED1'),(1,1,'http://zotero.org/users/999/items/STANDAL1');")?;
+        Ok(())
+    }
+    #[test]
+    fn legacy_annotation_rows_survive_independent_unit_export_and_rebuild() -> Result<()> {
+        let source=tempfile::tempdir()?;
+        let db=rich_progress_source(source.path())?;
+        let conn=Connection::open(&db)?;
+        conn.execute_batch("CREATE TABLE annotations(annotationID INTEGER,itemID INTEGER,parent TEXT,text TEXT,x REAL,extra BLOB);
+            INSERT INTO annotations VALUES(11,5,'/html/body/p[1]','旧批注',1.125,X'00ff');
+            INSERT INTO annotations VALUES(12,6,'missing','missing attachment',NULL,NULL);
+            INSERT INTO annotations VALUES(13,8,'deleted','unbound deleted item',NULL,NULL);
+            CREATE TABLE highlights(highlightID INTEGER,itemID INTEGER,startParent TEXT,startTextNode INTEGER,startOffset INTEGER,endParent TEXT,endOffset INTEGER);
+            INSERT INTO highlights VALUES(21,5,'p',3,4,'span',8);
+            INSERT INTO highlights VALUES(22,1,'unbound root',0,0,'unbound root',1);")?;
+        drop(conn);
+        let before=hash(&db)?;
+        let original=source.path().join("storage/HTML0001/page.html");
+        let original_hash=hash(&original)?;
+        let target=tempfile::tempdir()?;
+        let mut library=Library::open(target.path())?;
+        let report=import_zotero(&mut library,source.path())?;
+        assert_eq!(report.unsupported_records,5);
+        assert!(report.diagnostics.iter().any(|d|d.contains("3 eligible") && d.contains("2 cannot")));
+        let id=library.search("Study A")?.into_iter().next().unwrap().id;
+        let manifest=library.load(&id)?;
+        let raw:Value=serde_json::from_str(&manifest.metadata.extra["zotero_metadata"])?;
+        let rows=raw["legacy_annotation_records_v1"].as_array().unwrap();
+        assert_eq!(rows.len(),3);
+        let html=rows.iter().filter(|r|r["source_attachment_key"]=="HTML0001").collect::<Vec<_>>();
+        assert_eq!(html.len(),2);
+        assert!(html.iter().all(|r|r["native_attachment_id"].is_string() && r["geometry_status"]=="unsupported_legacy_anchor"));
+        let row=html.iter().find(|r|r["source_table"]=="annotations").unwrap();
+        assert!(row["cells"].as_array().unwrap().iter().any(|c| c["column"]=="text" && c["cell"]==json!({"type":"text","value":"旧批注"})));
+        assert!(row["cells"].as_array().unwrap().iter().any(|c| c["column"]=="x" && c["cell"]==json!({"type":"real","bits":"3ff2000000000000"})));
+        assert!(row["cells"].as_array().unwrap().iter().any(|c| c["column"]=="extra" && c["cell"]==json!({"type":"blob","encoding":"hex","value":"00ff"})));
+        assert!(rows.iter().any(|r|r["source_attachment_key"]=="MISSING1" && r["native_attachment_id"].is_null()));
+        assert_eq!(manifest.annotations.len(),1,"legacy geometry was not invented");
+        let archive=target.path().join("study.lit");
+        library.export_lit(&id,&archive)?;
+        let independent=tempfile::tempdir()?;
+        let mut recovered=Library::open(independent.path())?;
+        assert_eq!(recovered.import_lit(&archive)?,id);
+        recovered.rebuild_index()?;
+        recovered.verify_index()?;
+        recovered.verify_unit(&id)?;
+        assert_eq!(recovered.search("Study A")?[0].id,id);
+        assert_eq!(recovered.load(&id)?.metadata.extra["zotero_metadata"],manifest.metadata.extra["zotero_metadata"]);
+        assert_eq!(hash(&db)?,before);
+        assert_eq!(hash(&original)?,original_hash);
         Ok(())
     }
     #[test]

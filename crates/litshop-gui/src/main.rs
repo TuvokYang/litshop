@@ -45,6 +45,7 @@ mod maintenance_ui;
 mod trash_ui;
 mod workbench_ui;
 mod desktop_ui;
+mod duplicate_merge_ui;
 mod tag_facets_ui;
 mod operation_dialog;
 mod design_system;

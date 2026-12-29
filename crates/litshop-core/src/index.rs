@@ -757,6 +757,7 @@ fn docs_for(
     m: &UnitManifest,
     full: bool,
     retained: &BTreeMap<String, resumable::RetainedSource>,
+    import_proof: Option<&sparse::ImportSourceProof<'_>>,
 ) -> Result<(Vec<Doc>, Vec<String>, Vec<SourceCoverage>)> {
     let unit = root.join("units").join(&m.id);
     let metadata = serde_json::to_string(&m.metadata)?;
@@ -896,7 +897,8 @@ fn docs_for(
             // Verify the source for expected PDF extraction coverage, even
             // when no page cache exists; don't equate a cached ordinal with
             // complete text or silently trust corrupted source bytes.
-            match source_coverage::verify_source(&unit, a) {
+            let verified = import_proof.and_then(|proof| proof.verified_pdf_path(root, m, &unit, a));
+            match verified.map_or_else(|| source_coverage::verify_source(&unit, a), Ok) {
                 Err(e) => warnings.push(source_coverage::source_error(m, a, &mut r, e)),
                 Ok(_) => {
                     let task = pdf_index::read_task(root, &m.id, a);
@@ -1037,7 +1039,7 @@ fn prepare_projection(
     digest: &str,
     full: bool,
 ) -> Result<PreparedProjection> {
-    prepare_projection_with_retained(root, m, digest, full, BTreeMap::new())
+    prepare_projection_with_retained(root, m, digest, full, BTreeMap::new(), None)
 }
 fn prepare_projection_with_retained(
     root: &Path,
@@ -1045,20 +1047,22 @@ fn prepare_projection_with_retained(
     digest: &str,
     full: bool,
     retained_sources: BTreeMap<String, resumable::RetainedSource>,
+    import_proof: Option<&sparse::ImportSourceProof<'_>>,
 ) -> Result<PreparedProjection> {
     let signature = signature(root, &m.id, m.revision)?;
-    prepare_projection_with_signature(root,m,digest,full,retained_sources,signature,None)
+    prepare_projection_with_signature(root,m,digest,full,retained_sources,signature,None,import_proof)
 }
 fn prepare_projection_with_signature(
     root: &Path, m: &UnitManifest, digest: &str, full: bool,
     retained_sources: BTreeMap<String,resumable::RetainedSource>, signature:String,
     initial_guard: Option<InitialProjectionGuard>,
+    import_proof: Option<&sparse::ImportSourceProof<'_>>,
 ) -> Result<PreparedProjection> {
     let complete = full || m.deleted;
     let (raw_docs, warnings, coverage) = if m.deleted {
         (vec![], vec![], vec![])
     } else {
-        docs_for(root, m, full, &retained_sources)?
+        docs_for(root, m, full, &retained_sources, import_proof)?
     };
     let mut facets = Vec::new();
     if !m.deleted {
@@ -1914,10 +1918,11 @@ fn project_row(
     defer_negative: bool,
     reuse: Option<(&ProjectionState, &UnitManifest)>,
     retained_sources: BTreeMap<String, resumable::RetainedSource>,
+    import_proof: Option<&sparse::ImportSourceProof<'_>>,
 ) -> Result<(Vec<String>, negative::Writer)> {
     write_projection(
         db,
-        prepare_projection_with_retained(root, m, digest, full, retained_sources)?,
+        prepare_projection_with_retained(root, m, digest, full, retained_sources, import_proof)?,
         replace,
         defer_negative,
         reuse,
@@ -2007,6 +2012,7 @@ fn prepare_initial_projection(
         BTreeMap::new(),
         signature,
         Some(guard),
+        None,
     )?;
     prepared.initial_profile = InitialProjectionProfile {
         units: 1,
@@ -2373,6 +2379,12 @@ pub(crate) fn project_new_metadata_batch(
 }
 
 pub(crate) fn project(db: &Connection, m: &UnitManifest, root: &Path) -> Result<Vec<String>> {
+    project_inner(db,m,root,None)
+}
+pub(crate) fn project_import(db: &Connection, m: &UnitManifest, root: &Path, proof: &sparse::ImportSourceProof<'_>) -> Result<Vec<String>> {
+    project_inner(db,m,root,Some(proof))
+}
+fn project_inner(db: &Connection, m: &UnitManifest, root: &Path, import_proof:Option<&sparse::ImportSourceProof<'_>>) -> Result<Vec<String>> {
     let tx = db.unchecked_transaction()?;
     let public_seal = public_metadata::begin(&tx, false)?;
     let previous = generation(&tx)?;
@@ -2410,6 +2422,7 @@ pub(crate) fn project(db: &Connection, m: &UnitManifest, root: &Path) -> Result<
         pending > 0,
         reuse,
         retained_sources,
+        import_proof.filter(|_|old.is_none()),
     )?;
     let gen = Uuid::new_v4().to_string();
     negative.finish(&tx, &gen, pending)?;

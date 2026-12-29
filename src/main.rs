@@ -2436,7 +2436,7 @@ fn main() -> Result<()> {
             if !confirm {
                 bail!("Review merge preview and use --confirm explicitly")
             }
-            let p: litshop_core::MergePreview = serde_json::from_slice(&fs::read(preview)?)?;
+            let p: litshop_core::MergePreview = bounded_json(&preview)?;
             let report = lib.merge_duplicates(&p)?;
             print_json(&report)?;
             if !report.errors.is_empty() {

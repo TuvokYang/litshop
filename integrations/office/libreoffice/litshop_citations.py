@@ -32,7 +32,7 @@ def call(path,data=None):
     if len(token)<32:raise ValueError('Set LIT_CITATION_TOKEN in the environment before starting LibreOffice')
     body=None if data is None else json.dumps(data,ensure_ascii=False).encode('utf-8')
     req=urllib.request.Request(base.rstrip('/')+'/v1/'+path,data=body,headers={'Authorization':'Bearer '+token,'Content-Type':'application/json'})
-    with urllib.request.build_opener(NoRedirect()).open(req,timeout=35) as response:return json.loads(response.read(32*1024*1024))
+    with urllib.request.build_opener(urllib.request.ProxyHandler({}),NoRedirect()).open(req,timeout=35) as response:return json.loads(response.read(32*1024*1024))
 
 def document():return XSCRIPTCONTEXT.getDocument()  # provided by Writer's Python macro host
 
@@ -450,42 +450,135 @@ def unlink_citation(doc):
     if result['warning']:notify('Unlinked and displayed text retained; remaining citations need refresh: '+result['warning'])
     else:notify(f"Unlinked; updated {result['updated']} remaining citations")
 
+CLUSTER_ACTIONS=('Edit reference','Add reference','Replace reference','Remove reference','Move reference','Affixes','Apply changes')
+
+def _choose_lists(title,lists):
+    """Native UNO scrollable list controls; no typed indexes or clipped labels.
+    Each entry is its immutable row index, not a title matched back to an ID.
+    """
+    if not lists or any(not rows or len(rows)>128 for _,rows in lists):raise ValueError('Invalid citation choice list')
+    ctx=XSCRIPTCONTEXT.getComponentContext();sm=ctx.ServiceManager
+    model=sm.createInstanceWithContext('com.sun.star.awt.UnoControlDialogModel',ctx)
+    model.Width=340;model.Height=55+95*len(lists);model.Title=title
+    for i,(caption,rows) in enumerate(lists):
+        y=5+95*i
+        label=model.createInstance('com.sun.star.awt.UnoControlFixedTextModel')
+        label.PositionX=7;label.PositionY=y;label.Width=326;label.Height=12;label.Label=caption
+        model.insertByName('label'+str(i),label)
+        box=model.createInstance('com.sun.star.awt.UnoControlListBoxModel')
+        box.PositionX=7;box.PositionY=y+15;box.Width=326;box.Height=75
+        box.Dropdown=False;box.MultiSelection=False;box.StringItemList=tuple(rows);box.SelectedItems=(0,)
+        model.insertByName('list'+str(i),box)
+    y=model.Height-24
+    for name,x,caption,t in [('ok',210,'OK',1),('cancel',271,'Cancel',2)]:
+        button=model.createInstance('com.sun.star.awt.UnoControlButtonModel')
+        button.PositionX=x;button.PositionY=y;button.Width=62;button.Height=16;button.Label=caption;button.PushButtonType=t
+        model.insertByName(name,button)
+    dialog=sm.createInstanceWithContext('com.sun.star.awt.UnoControlDialog',ctx);dialog.setModel(model)
+    toolkit=sm.createInstanceWithContext('com.sun.star.awt.ExtToolkit',ctx);dialog.createPeer(toolkit,None)
+    try:
+        if dialog.execute()!=1:return None
+        selected=tuple(dialog.getControl('list'+str(i)).getSelectedItemPos() for i in range(len(lists)))
+        if any(not 0<=at<len(lists[i][1]) for i,at in enumerate(selected)):raise ValueError('Select a citation row and action')
+        return selected
+    finally:dialog.dispose()
+
+def _reference_title(title):
+    # Display only inert one-line text; an unknown identity is never silently
+    # replaced by a title match. Existing IDs remain distinct by row position.
+    return ' '.join(title.split())[:160] if isinstance(title,str) else ''
+
+def _cluster_labels(items):
+    ids=list(dict.fromkeys(x['unit_id'] for x in items))
+    result=call('items?'+urllib.parse.urlencode([('id',x) for x in ids]))
+    labels={}
+    for entry in result['items']:
+        id=entry['id']
+        if id not in ids or id in labels:raise ValueError('Unexpected reference in exact identity lookup')
+        labels[id]=_reference_title(entry.get('title'))
+    unavailable=result.get('unavailable',[])
+    if len(unavailable)!=len(set(unavailable)) or set(labels).intersection(unavailable) or set(labels).union(unavailable)!=set(ids):raise ValueError('Incomplete exact identity lookup')
+    return labels
+
+def _cluster_rows(items,labels):
+    rows=[]
+    for i,item in enumerate(items):
+        id=item['unit_id'];title=labels.get(id) or ('Unavailable reference '+id)
+        options=' · '.join(str(x) for x in (item.get('locator'),item.get('label'),item.get('purpose')) if x)
+        rows.append(f'{i+1}. {title}'+(' · '+options if options else ''))
+    return rows
+
+def _choose_reference():
+    query=input_dialog('Find reference','Search local library:')
+    if query is None:return None
+    hits=call('items?q='+urllib.parse.quote(query))['items'][:100]
+    if not hits:notify('No references found');return None
+    ids=[x['id'] for x in hits]
+    if any(not isinstance(i,str) or not i for i in ids) or len(ids)!=len(set(ids)):raise ValueError('Invalid reference search result')
+    picked=_choose_lists('Choose reference',[('Search results',[f'{i+1}. '+(_reference_title(x.get('title')) or x['id']) for i,x in enumerate(hits)])])
+    if picked is None:return None
+    hit=hits[picked[0]]
+    return {'unit_id':hit['id']},_reference_title(hit.get('title'))
+
+def _edit_item_dialog(item):
+    locator=input_dialog('Citation locator','Locator (empty clears):',item.get('locator') or '')
+    if locator is None:return None
+    if locator.strip():
+        label=input_dialog('Locator label','CSL label (page, chapter, section, figure, etc.):',item.get('label') or 'page')
+        if label is None:return None
+    else:label=''
+    purpose=input_dialog('Citation purpose','CSL purpose: normal, prose, author, year, full.',item.get('purpose') or 'normal')
+    if purpose is None:return None
+    return edit_reference_options(item,locator,label,purpose)
+
+def _edit_cluster(doc,cluster,before):
+    """An in-memory ordered draft. Only Apply returns a prospective cluster.
+    Closing the editor discards every change, even after prior add/reorder.
+    """
+    items=copy.deepcopy(cluster['items'])
+    if not 1<=len(items)<=128:raise ValueError('Select between 1 and 128 references')
+    labels=_cluster_labels(items)
+    affixes=citation_affixes(cluster.get('prefix') or '',cluster.get('suffix') or '')
+    for _ in range(512):
+        check_dialog_context(doc,before)
+        picked=_choose_lists('Edit citation cluster',[('References in citation order',_cluster_rows(items,labels)),('Action',CLUSTER_ACTIONS)])
+        if picked is None:return None
+        at,action=picked;check_dialog_context(doc,before)
+        if action==6:return items,affixes
+        if action==0:
+            edited=_edit_item_dialog(items[at])
+            if edited is not None:items[at]=edited
+        elif action in (1,2):
+            if action==1 and len(items)>=128:notify('Maximum 128 references');continue
+            new=_choose_reference()
+            if new is None:continue
+            item,title=new;labels[item['unit_id']]=title
+            if action==1:items.insert(at+1,item)
+            else:items[at]={**items[at],**item}
+        elif action==3:
+            if len(items)==1:notify('Keep at least one reference; use Remove citation for the whole cluster');continue
+            del items[at]
+        elif action==4:
+            dest=_choose_lists('Move reference',[('New position',_cluster_rows(items,labels))])
+            if dest is not None:items.insert(dest[0],items.pop(at))
+        elif action==5:
+            prefix=input_dialog('Citation prefix','Text before the complete citation:',affixes['prefix'])
+            if prefix is None:continue
+            suffix=input_dialog('Citation suffix','Text after the complete citation:',affixes['suffix'])
+            if suffix is not None:affixes=citation_affixes(prefix,suffix)
+    raise ValueError('Citation edit action limit reached; start again')
+
 @guarded
 def edit_citation(doc):
-    before=dialog_context(doc);name=selected_bookmark(doc);s=state(doc);cluster=s['clusters'][name[len(PREFIX):]];items=copy.deepcopy(cluster['items'])
-    index=input_dialog('Edit citation','Reference position in selected cluster (1–%d):'%len(items),'1')
-    if index is None:return
-    i=int(index)-1
-    if not 0<=i<len(items):raise ValueError('Invalid reference position')
-    query=input_dialog('Edit citation','Find replacement reference (empty keeps current reference):','')
-    if query is None:return
-    if query.strip():
-        hits=call('items?q='+urllib.parse.quote(query))['items'][:12]
-        if not hits:return notify('No references found')
-        listing='\n'.join(f'{j+1}: {x["title"][:45]}' for j,x in enumerate(hits))
-        selected=input_dialog('Choose replacement','Reference number:\n'+listing,'1')
-        if selected is None:return
-        choice=int(selected)-1
-        if not 0<=choice<len(hits):raise ValueError('Invalid reference number')
-        items[i]['unit_id']=hits[choice]['id']
-    locator=input_dialog('Edit citation locator','Locator (empty clears):',items[i].get('locator') or '')
-    if locator is None:return
-    if locator.strip():
-        label=input_dialog('Locator label','CSL label (page, chapter, section, figure, etc.):',items[i].get('label') or 'page')
-        if label is None:return
-    else:label=''
-    purpose=input_dialog('Citation purpose','CSL purpose: normal, prose, author, year, full. Backend may restrict available modes.',items[i].get('purpose') or 'normal')
-    if purpose is None:return
-    items[i]=edit_reference_options(items[i],locator,label,purpose)
-    prefix=input_dialog('Citation prefix','Text before the complete citation:',cluster.get('prefix') or '')
-    if prefix is None:return
-    suffix=input_dialog('Citation suffix','Text after the complete citation:',cluster.get('suffix') or '')
-    if suffix is None:return
-    # Modal dialogs may return after native document changes. Never use a
-    # different newly selected citation or stale state for this edit.
+    before=dialog_context(doc);name=selected_bookmark(doc);s=state(doc);cluster=s['clusters'][name[len(PREFIX):]]
+    result=_edit_cluster(doc,cluster,before)
+    if result is None:return
+    items,affixes=result
+    # The complete draft remains local; a changed selection/body/state never
+    # reaches the native render or transactional publication.
     check_dialog_context(doc,before)
     if selected_bookmark(doc)!=name or state(doc)!=s:raise ValueError('Selected citation changed; reopen the edit dialog')
-    notify(f'Updated {edit_document(doc,items,affixes=citation_affixes(prefix,suffix))} citations and bibliography')
+    notify(f'Updated {edit_document(doc,items,affixes=affixes)} citations and bibliography')
 
 @guarded
 def remove_citation(doc):

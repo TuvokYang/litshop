@@ -9,9 +9,36 @@ $env:LIT_CITATION_URL = 'http://127.0.0.1:17654'
 # In a second shell set LIT_CITATION_TOKEN to the same token, then launch Writer.
 ```
 
-Writer → Tools → Macros → Organize Macros → Python → My Macros → litshop_citations. Entrypoints: `insert_citation`, `refresh_citations`, `bibliography`, `change_style`, `edit_citation`, `remove_citation`, `unlink_citation`. Insert/edit dialogs expose exact cluster-level prefix/suffix (outside the complete rendered citation), and edit exposes locator label plus per-reference CSL purpose. The native backend supports normal/prose/author/year/full; a Pandoc backend may refuse unsupported options before document mutation. The same cluster ID, note number and other reference metadata are retained on edit. Modal insertion/edit reject changed body, raw metadata, managed bookmark text or selection before mutation. Search and selection use native UNO dialogs; references are attached to persistent Writer bookmarks ordered by native `compareRegionStarts`. State is kept in document user properties and survives an ODT save, while the connector token remains environment-local. Refresh is version-checked and uses native CSL rich inline formatting with exact plain-text validation. Unlink removes the bookmark while preserving displayed text. Body ranges only; inside incompatible tables/headers the macro fails closed instead of guessing. The offline ODT adapter is also supplied for independently verifiable file mutations.
+Writer → Tools → Macros → Organize Macros → Python → My Macros → litshop_citations. Entrypoints: `insert_citation`, `refresh_citations`, `bibliography`, `change_style`, `edit_citation`, `remove_citation`, `unlink_citation`. Insert/edit dialogs expose exact cluster-level prefix/suffix (outside the complete rendered citation), and edit exposes locator label plus per-reference CSL purpose. The native CSL backend supports normal/prose/author/year/full where the reviewed style permits; unsupported rendering is refused before document mutation. External Pandoc execution is disabled pending native sandbox acceptance. The same cluster ID, note number and other reference metadata are retained on edit. Modal insertion/edit reject changed body, raw metadata, managed bookmark text or selection before mutation. Search and selection use native UNO dialogs; references are attached to persistent Writer bookmarks ordered by native `compareRegionStarts`. State is kept in document user properties and survives an ODT save, while the connector token remains environment-local. Refresh is version-checked and uses native CSL rich inline formatting with exact plain-text validation. Unlink removes the bookmark while preserving displayed text. Body ranges only; inside incompatible tables/headers the macro fails closed instead of guessing. The offline ODT adapter is also supplied for independently verifiable file mutations.
 
 `python -m unittest -v test_lit_citations.py` verifies document ordering/revision/mapping logic. Actual UNO rendering/dialogs require a local installed LibreOffice instance; not verified in the Linux fixture environment.
+
+## Ordered cluster editor
+
+Place the cursor in an existing linked body citation and run `edit_citation`.
+The native list dialogs display the exact linked references in order (unavailable
+IDs remain explicit), and allow adding after the selected row, replacing,
+removing, moving to a selected position, editing per-reference locator/purpose,
+and setting cluster affixes. Choose **Apply changes** to publish the entire
+draft as one prospective native CSL render; **Cancel** in the cluster editor
+discards all draft edits. Cancelling an individual operation returns to the
+draft. The cluster can contain 1–128 references. Existing stable cluster ID,
+note number, other item metadata, and every other linked citation remain intact.
+The original body, selection, managed ranges and raw metadata must still match
+before applying. The connector is contacted directly on loopback, ignoring
+ambient HTTP proxy settings, and its response is never applied on cancel.
+
+Native list model and selection API follow the official
+[UNO ListBox model](https://api.libreoffice.org/docs/idl/ref/servicecom_1_1sun_1_1star_1_1awt_1_1UnoControlListBoxModel.html)
+and [XListBox](https://api.libreoffice.org/docs/idl/ref/interfacecom_1_1sun_1_1star_1_1awt_1_1XListBox.html).
+To test the actual macro command and native CSL bridge in a fresh temporary
+library without a Writer document:
+
+`python test_cluster_native.py /path/to/litshop`
+
+This tests the real connector and production draft/transaction functions with
+controlled dialog and document host doubles. It does not prove the native
+Writer dialog presentation or physical Windows Office runtime.
 
 ## Actual Writer UNO integration smoke test
 

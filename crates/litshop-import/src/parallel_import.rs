@@ -688,7 +688,17 @@ fn convert_unit(
         "zotero_source".into(),
         serde_json::to_string(&provenance(source, root))?,
     );
+    let legacy_annotation_records = members.iter().flat_map(|item| {
+        data.legacy_annotation_records.for_attachment(item.id).iter().cloned().map(|mut record| {
+            record["native_attachment_id"] = json!(attachment_ids.get(&item.id));
+            record
+        }).collect::<Vec<_>>()
+    }).collect::<Vec<_>>();
     let mut migration_meta = json!({"created":root.date_added,"modified":root.date_modified,"creators":creators_data,"tags":tags_data,"collections":collections_data,"relations":rel,"legacy_children":children,"unresolved_annotations":unresolved_annotations,"note_reference_links":note_links,"annotation_reference_links":annotation_links,"migration_diagnostics":missing,"migration_complete":missing.is_empty()});
+    if !legacy_annotation_records.is_empty() {
+        legacy_annotation_records::LegacyAnnotationRecords::check_unit_receipt(&legacy_annotation_records)?;
+        migration_meta["legacy_annotation_records_v1"] = json!(legacy_annotation_records);
+    }
     if !reserved_source_fields.is_empty() {
         migration_meta["reserved_source_fields"] =
             serde_json::Value::Object(reserved_source_fields);

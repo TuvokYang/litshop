@@ -43,7 +43,8 @@
         "Wave19 exact optimized dedicated 10k paired native import, 2.226x median29.499→13.253s. All exact full CSL metadata, full verified backup and only-units rebuild each sample. Not Zotero comparison or stable general10x.",
         "Wave23 actual Core54/54 and exact globally typed title/creator/year/type/attachment cursor scope+generation. Native 10k exact authority order (83 subprocesses), only-unit recovery; actual GUI260 creator inverse title and cross-200 boundary, stable six-member collection. Wave24 durable parent sync/minimal new staging integrated Core58/58 and actual fault paths; no complete CRUD and ecosystem parity claim.",
         "v82 combined Core lib80/0/4 ignored; actual scoped batch recovery with partial authority/projection failure, fresh resume and abort. Non-atomic per unit.",
-        "v84 combined Core lib81/0/4 ignored, exact desktop sparse scope and only units reconstruction. Batch preserved explicit per-unit non-atomic semantics."
+        "v84 combined Core lib81/0/4 ignored, exact desktop sparse scope and only units reconstruction. Batch preserved explicit per-unit non-atomic semantics.",
+        "Alpha16 recoverable native delete exact owner approval and retained revision tests passed; Alpha17 scoped canonical collection Key/ID and live membership revocation actual TS/XPI fixture8/8."
       ]
     },
     {
@@ -90,7 +91,8 @@
         "Wave22 exact final CLI actual plaintext no-key WebDAV and encrypted legacy full remote-only17 typed queries/rebuilt index both exact, separate old encrypted parent unchanged. Actual plaintext six-history provider-absent independent backup and default64MiB adaptive413 17MiB clear media restore. No encryption/downgrade of existing encrypted mode. Full GUI and aggregate pending.",
         "Wave24 live integrated native119 actual full workspace359/0/68 and enabled Core58/0, seven real kill points, old/new checked ancestor layout, nested original/HTML/note and independent archives. Actual keyless genuine multi-device/fault and no Catalog four units exact, source-only standalone recovery; no physical power-loss/Windows runtime.",
         "v85/v86 actual Core typed evidence-note source revision + note SHA receipt survives standalone .lit recovery and rebuilt index. No runtime Zotero database reuse.",
-        "v100 source preserved, Linux importer10 pass including progress cancellation and idempotent retry with intact source; Windows reported v99 import freeze, v100 nonblocking path selection and progress manual candidate pending."
+        "v100 source preserved, Linux importer10 pass including progress cancellation and idempotent retry with intact source; Windows reported v99 import freeze, v100 nonblocking path selection and progress manual candidate pending.",
+        "Alpha17 selected-annotation structured note retained exact source, PDF and all annotation bodies through native independent .lit export/fresh import/reindex. Known unsupported legacy records remain a migration diagnostic."
       ]
     },
     {
@@ -128,7 +130,8 @@
         "Wave25 actual frozen v70 GPUI owner Start/Copy/Stop, real sandboxed Chromium PDF capture into same library, second writer refusal, restart token rotation, one-unit replay and standalone .lit exact original PDF/note; installed browser toolbar and physical Windows remain unverified.",
         "v85 production connector rejects ambiguous multiple JSON-LD/identity mismatch before native POST; deterministic Chromium/Firefox package and Node identity tests. Real installed toolbar/marketplace still pending.",
         "v88 selected record associated PDF explicit opt-in, exact native capture + independent .lit restore; real installed browser still pending.",
-        "v89 selected article PDF interaction precise disabled/unchecked, production handler real native exact restore; installed Chromium blocked by environment, no bypass."
+        "v89 selected article PDF interaction precise disabled/unchecked, production handler real native exact restore; installed Chromium blocked by environment, no bypass.",
+        "Alpha17 actual native GUI exported both unpacked Chromium/Firefox0.6.1 packages exact10 files each, repeated export no overwrite and source library unchanged. Installed-browser runtime still pending."
       ]
     },
     {
@@ -240,7 +243,8 @@
         "Wave25 native PDFium outline2/2 and actual v71 GPUI hierarchical bookmarks, fold, local named/rotated destinations, five inert rows and separate empty source. Exact original PDFs and whole manifests unchanged. Concurrent GUI cancellation-race and PDF destination zoom not verified; compact presentation follow-up pending actual build.",
         "v85 pinned PDFium8179 strict annotation export actual: no unknown kind mapped to highlight, exact regions, omissions explicit, original retained.",
         "v90 native GPUI annotation text/comment search and current-page exact navigation; pinned PDFium 10 actual native tests pass, original immutable.",
-        "V105 actual pinned PDFium10 and verified source extraction2; real native GUI filtered annotated-page next/prev skip duplicate and unrelated page, current-page only, open card; exact immutable PDF/manifest/annotation resources, CLI verify. Anchor geometry unit-only."
+        "V105 actual pinned PDFium10 and verified source extraction2; real native GUI filtered annotated-page next/prev skip duplicate and unrelated page, current-page only, open card; exact immutable PDF/manifest/annotation resources, CLI verify. Anchor geometry unit-only.",
+        "Alpha17 actual original PDF page2 receipt jump and separate selected annotation note with verified unchanged bytes."
       ]
     },
     {
@@ -268,7 +272,8 @@
         "Wave12 final exact current native CLI mixed receiver valid17 query groups and malformed EPUB15 (authority intact and incomplete report), missing PDFium explicit pending. 76MiB GUI pause/reopen/tail actual on early current build; final relink pending.",
         "Wave13 actual final native CLI source-only HTML29 blocks, EPUB8 chapters, VTT21 and SRT21 cues, whole-block true phrase/typed exact locations; remote-only, SQLite deletion, offline continuation and fresh automatic plus 1+3 interrupted exact. Earlier actual GUI typed three source clicks and literal phrase, final linked GUI pending.",
         "Wave13 exact latest Linux GUI SHA5ff8caf0... actual final complete typed HTML block10030 anchor and explicit literal phrase byte4194294–4194333; ordinary two vs literal one, all four native unit hashes unchanged. Earlier current actual EPUB and VTT source click verified.",
-        "Wave15 actual Core semantic rebind1/1 exact all four HTML/EPUB/VTT/SRT partial and complete native revision retention, cursor rotation, unchanged source rows, isolated corruption fallback and .lit recovery. Verified public v11 metadata projection additive v10 migration preserves semantic/PDF rowids and cursors, scoped fields/hidden URL and tamper readiness targeted2/2; source-only privacy test PASS. Full root/optimized performance pending."
+        "Wave15 actual Core semantic rebind1/1 exact all four HTML/EPUB/VTT/SRT partial and complete native revision retention, cursor rotation, unchanged source rows, isolated corruption fallback and .lit recovery. Verified public v11 metadata projection additive v10 migration preserves semantic/PDF rowids and cursors, scoped fields/hidden URL and tamper readiness targeted2/2; source-only privacy test PASS. Full root/optimized performance pending.",
+        "Alpha16 actual scoped SVG/diff and Alpha17 inert native HTML static document projection including tables verified; no JS/CSS/resource loading or full interactive browser claim."
       ]
     },
     {
@@ -315,7 +320,8 @@
         "v90 cross-unit reviewed receipt v2 with exact target and authorized source, standalone missing redacted until separate source import; actual Core and MCP tests.",
         "v91 compact explicit verified foreign receipt Open/定位, fresh exact source and target checks, stale/draft handling. opens current literature not historic edition.",
         "v92 compact native note full text search (Unicode) count/bounded pages and exact stale note edit binding, GUI57/0.",
-        "V105 exact read-only annotation sidebar filter-navigation UX and anchor coordinate helper; full manifest unchanged."
+        "V105 exact read-only annotation sidebar filter-navigation UX and anchor coordinate helper; full manifest unchanged.",
+        "Alpha17 real selected PDF annotations generated one structured note, exact historical hash/revision/geometry receipt, standalone .lit recovery and index verified."
       ]
     },
     {
@@ -412,7 +418,8 @@
         "v92 exact retained control pack reuse after physical hash/history/current head; same size damaged local preserved with verified remote candidate. Full native HTTP9 pass.",
         "v99 synthetic encrypted loopback HTTP organization-control fallback now uses exact manifest-bound staging. Faulted 9,284,010-byte control pack split at test-only 8MiB: corrupted second chunk rejected; fresh invocation zero repeat GET for verified prefix, exact 140 saved searches plus empty collection and ordinary index, zero remote PUT/DELETE. Two staged complete/corrupt reuse tests pass. Product default64MiB unchanged; not real server validation.",
         "V103 real encrypted loopback completed-transfer late HEAD fault, deterministic candidate retained/retry no media GET, no remote mutations; native HTTP13/0.",
-        "V104 actual encrypted loopback recovery published candidate after local adoption failure, restart exact no repeated payload GET; damage preserved/fresh transfer; native HTTP14/0."
+        "V104 actual encrypted loopback recovery published candidate after local adoption failure, restart exact no repeated payload GET; damage preserved/fresh transfer; native HTTP14/0.",
+        "Alpha17 real loopback no-Catalog independent recovery regression5/5 incl 64MiB segmentation and incremental note upload, exact live/tombstone vs divergence."
       ]
     },
     {
@@ -481,7 +488,8 @@
         "v91 actual native HTTP8/0 including catalog-free retry exact unit/index/no remote mutations, prior stale/large plaintext checks.",
         "v92 actual duplicate control stage avoided on identical retry; explicit damage repair and full index exact, zero remote mutations; not remote file count claim.",
         "V103 ordinary/control deterministic complete staging retained until remote HEAD review, independent catalog-free proof; later review-rename crash reuse not guaranteed.",
-        "V104 durable local manifest-bound review locator, ordinary/control exact revalidation, 128 bounded candidates, no remote changes; candidate may be reused without new copy."
+        "V104 durable local manifest-bound review locator, ordinary/control exact revalidation, 128 bounded candidates, no remote changes; candidate may be reused without new copy.",
+        "Alpha17 stale derived projection repaired only after authenticated complete remote inventory and unchanged local native physical verification; corrupt index repaired without source or remote mutation."
       ]
     },
     {
@@ -525,7 +533,8 @@
         "v89 actual owned TS and legacy XPI child collection scoped native bridge tests, whole organization digest and READ denial/stale move; full XPI ecosystem open.",
         "v90 exact authorized native direct note and attachment IDs with count/has, owned TS/XPI actual tests 41/0; common unsupported APIs explicit.",
         "v91 exact scoped parent item async TS/XPI compatible query, annotation parent version checks and owned Node 43/0 including private/forged/stale denied.",
-        "v92 scoped native canonical Zotero key lookup and exact revision, owned TS/XPI actual45/0 and forged/private/stale denial."
+        "v92 scoped native canonical Zotero key lookup and exact revision, owned TS/XPI actual45/0 and forged/private/stale denial.",
+        "Alpha17 actual owned TS/XPI fixture8/8 includes canonical collection identity and live membership/cache revocation; strict third-party sandbox still unavailable."
       ]
     },
     {
@@ -588,7 +597,8 @@
         "v99 exact Linux GPUI with 5 synthetic items and one selected UUID: two actual ACP stdio sessions, native and XML, each read exact 45-byte original attachment, both native separately approved write and fresh readback. Native scoped search returns one of five, no create tool. Same item rev2→3→4, independently reopened exact previous CLI with both notes and original SHA unchanged, mcpServers=[] for both. 14 trace events. Reference adapter authentic child; no real external model, no MCP.",
         "v100 direct ACP trusted status-only local cards, bounded XML details and structured reviews; plugins50 pass including actual child forgery/failure checks; current native GUI functional run pending.",
         "V103 exact native scoped >64MiB plaintext fixture streaming with full hash and late revalidation; 512MiB ceiling (upper bound not physically tested). Linux managed owner artifact receipt review/reopen and tamper refusal actual GUI and restored lease integration; no code execution.",
-        "V104 managed Linux native reviewed hash jobs asynchronous, actual 60MB GUI cancel no receipts, explicit approval and exact reopen; no code execution or Windows enable."
+        "V104 managed Linux native reviewed hash jobs asynchronous, actual 60MB GUI cancel no receipts, explicit approval and exact reopen; no code execution or Windows enable.",
+        "Alpha16 actual Native/XML Queue and workflow tools completion/question/phase with abrupt crash recovery/no stale replay, task DAG, exact private usage/history. Alpha17 47 opt-in catalog entries, real local HTTP7/7 and native/XML8/8 selected-browser handoff/identifier. Installed browser, real external provider and MXC containment pending."
       ]
     },
     {
@@ -663,7 +673,8 @@
         "Actual Linux final GUI66/0 (review scope prioritized and visible; changed scope copy fixed after observed live UI), tests opened exact final GPUI binary, selected scoped grant, native and XML attachment tools and note writes. Raw XML result review still text-heavy; future compact tool cards, preserve exact evidence. Windows runnable release blocked.",
         "v100 Windows x64 cross-build + offline identical hashes, fixed light component palette, in-app import and worker chooser; Windows actual test pending; second cloud reset interrupted Linux GUI build.",
         "V103 actual native GPUI managed session verification workflow; 1785 locale pairs, GUI72/0; Windows managed disabled, physical Windows launch pending.",
-        "V104 GUI72/0, native actual async review/approval/reopen, 1787 pairs; Windows x64 cross-link GUI2 CLI3, physical Windows pending."
+        "V104 GUI72/0, native actual async review/approval/reopen, 1787 pairs; Windows x64 cross-link GUI2 CLI3, physical Windows pending.",
+        "Alpha16 actual shared task and artifact dock, width adaptation and durable archive. Alpha17 real annotation note and browser package export modal. Native Windows remains unverified."
       ]
     },
     {
@@ -751,7 +762,8 @@
         "v92 Core90+46, MCP61+SDK1, plugin45, GUI57, full sync70, ACP34 pass; stable 10x and full gates remain open.",
         "V103 Windows x64 actual cross-link PE GUI2/CLI3 v6 manifest, Linux GUI72/plugins59/research21/WebDAV13, package gates28; no Windows runtime or 10x global claim.",
         "V104 official Zotero 11 exact Linux 10000 synthetic title fixture actual local API: 11 hits5.94x,19 hits4.49x,empty14.71x,broad1006.73x P95, all exact and audit140/140. Global 10x not met; no GUI/Windows parity. Core91/plugins60/GUI72/WebDAV14/PE28.",
-        "V105 real GUI73/Core91/MCP61/citation19/PE28, actual PDFium10+research2; Windows PE2/3 v6, no Windows native. Medium verification experimental off by default, actual debug paired P95 mixed, no new global speed claim."
+        "V105 real GUI73/Core91/MCP61/citation19/PE28, actual PDFium10+research2; Windows PE2/3 v6, no Windows native. Medium verification experimental off by default, actual debug paired P95 mixed, no new global speed claim.",
+        "Alpha17 exact final Linux GUI160 passed/2 ignored, Windows GNU x64 cross-build and pinned native runtime+manifest verification passed. No native Windows claim or verified tenfold overall ratio."
       ]
     }
   ]

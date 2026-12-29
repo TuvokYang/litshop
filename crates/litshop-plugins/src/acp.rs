@@ -437,6 +437,7 @@ impl NativeResearchReceipt{
             "read_reviewed_mcp_resource"=>value["result"]["contents"].as_array().map(Vec::len),
             "list_selected_browser_page" if value["page"].is_object()=>Some(1),
             "list_selected_browser_links"=>value["entries"].as_array().map(Vec::len),
+            "find_attachment_text"=>value["matches"].as_array().map(Vec::len),
             "find_selected_browser_identifiers"=>value["candidates"].as_array().map(Vec::len),
             _=>None,
         };
@@ -897,6 +898,7 @@ impl AcpClient {
                 accepted=Some((call_id.to_owned(),name.to_owned()));
                 on_event(AcpEvent::NativeResearchTool {call_id:call_id.to_owned(),name:name.to_owned(),phase:NativeResearchPhase::Running});
                 if !args.is_object() || serde_json::to_vec(args)?.len()>512*1024{return Err(native_research_denied());}
+                if name==crate::evidence_wire::TOOL{crate::evidence_wire::parse(args).map_err(|_|native_research_denied())?;}
                 if crate::workspace_wire::is_workspace_tool(name) {
                     crate::workspace_wire::validate(name,args).map_err(|_|native_research_denied())?;
                 }

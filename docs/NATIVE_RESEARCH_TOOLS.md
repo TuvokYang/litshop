@@ -1,8 +1,8 @@
 # Native research tools (not MCP)
 
-Direct in-process litshop-research -> litshop-core read/write. No MCP service, socket, HTTP, OAuth, bearer, or arbitrary filesystem/terminal capability is involved. The separate external-facing MCP feature remains optional and independent.
+The literature tools are direct in-process litshop-research -> litshop-core read/write, not calls to the local MCP server. Other separately reviewed native providers can read project/workspace data, request a fixed public metadata query or a browser handoff, or call a specifically reviewed external MCP descriptor. They never grant arbitrary filesystem, terminal, browser or network access. The separate inbound MCP server remains optional and independent.
 
-Native research tools: search_library, get_item, get_verified_excerpt, get_attachment_info, get_attachment_excerpt, add_note, update_item, update_tags, add_item. A read-only grant omits write tools; restricted read/write grants additionally omit add_item. Whole-library, explicitly selected literature IDs, or exact reviewed stable collection membership are available. The last two capture a bounded immutable approval set and recheck current membership at dispatch and release/write. Scope is explicitly reviewed and disclosed; no hidden export of private paths or opaque metadata. Exact source/revision and late witness verification, per-session expiring/revocable grant, one native write confirmation per operation; Workbench's existing owner writer performs all changes. Audit is local, redacted, fsynced. Never infer a successful commit from an uncertain reply.
+The original literature tool subset is search_library, get_item, get_verified_excerpt, get_attachment_info, get_attachment_excerpt, add_note, update_item, update_tags, add_item. A read-only grant omits write tools; restricted read/write grants additionally omit add_item. Whole-library, explicitly selected literature IDs, or exact reviewed stable collection membership are available. The last two capture a bounded immutable approval set and recheck current membership at dispatch and release/write. Scope is explicitly reviewed and disclosed; no hidden export of private paths or opaque metadata. Exact source/revision and late witness verification, per-session expiring/revocable grant, one native write confirmation per operation; Workbench's existing owner writer performs all changes. Audit is local, redacted, fsynced. Never infer a successful commit from an uncertain reply.
 
 ACP v1 custom extension (litshop-specific, not an ACP standard native-tool feature):
 - Initialization advertises clientCapabilities._meta["litshop.researchTools"] = {"version":1}. Native-mode setup requires the same exact advertised capability under agentCapabilities._meta.
@@ -66,3 +66,38 @@ Independent exact v93 CLI reopening proved both notes persisted and original
 attachment bytes/SHA unchanged. Proof in `（external validation archive）`.
 No actual model or Windows runtime was exercised. The raw XML visual review
 still needs structured compact result cards; exact values must remain available.
+
+## Research workflow and external-provider boundary
+
+The profile catalog is an exact allowlist, not a session-wide grant. New tools
+require their own explicit profile permission and the relevant reviewed
+resource/session lease. Legacy profile migrations preserve the original
+ceiling rather than automatically granting later tools. The native and strict
+XML descriptor catalogs and GUI presentation are regression-tested for exact
+parity. See `crates/litshop-plugins/src/agent_profiles.rs` and the individual
+provider schemas for the authoritative names and argument boundaries.
+
+| Provider | Available operations in alpha.17 |
+|---|---|
+| Literature | Search/item, verified excerpt, attachment info/excerpt, list children, create/edit item, tags, ordinary notes/comment edits, reviewed recoverable deletion |
+| Citation | Exact citation metadata and reviewed APA/IEEE/BibTeX/RIS/CSL JSON bibliography export |
+| Study | Project/ref snapshot, independently reviewed candidate link/replace, task read/history, reviewed add/edit/invalidate and append-only checkpoint; scheduler dispatch is not a tool |
+| Lifecycle | Exact owner question, phase report and complete; completion is a provider claim, not scientific verification |
+| Workspace | Scoped list/read, reviewed mkdir/write/recoverable delete/restore, transaction history; physically separate library |
+| Public search | Fixed public registry metadata query after exact provider/query/route approval |
+| Browser | List/read owner-selected snapshot, literal identifier candidates, bounded visible same-origin links, navigation request after desktop review and explicit extension confirmation |
+| Outbound MCP | Exact owner-reviewed call/read of a selected descriptor, no arbitrary endpoint or credential access |
+
+Alpha.17 has 47 catalog entries across these providers, including the
+lifecycle tools. Not every profile or session receives all entries. A browser
+navigation handoff is not proof of navigation or page-load success; installed
+extension acceptance is still separate. Untrusted external tool content does
+not change the local grant or become system instructions. Neither the catalog
+nor a trusted ACP process is an OS sandbox. General program execution and
+network-enabled command execution are unavailable until the independent
+MXC native containment gate is accepted.
+
+Alpha.18 adds the separately enabled read-only `find_attachment_text` tool to
+the catalog (48 entries). It searches literal, verified segment bytes rather
+than untrusted index cache text. See [Attachment evidence search](ATTACHMENT_EVIDENCE_SEARCH.md)
+for the exact identity, offset, lookahead, coverage and output bounds.

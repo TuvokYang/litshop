@@ -467,27 +467,41 @@ fn styled_block(block: &BlockContent) -> Div {
     }
 }
 fn block_label(block: &BlockContent) -> &'static str {
-    match block {
-        BlockContent::Paragraph { .. } => "段落",
-        BlockContent::Heading { .. } => "标题",
-        BlockContent::Quote { .. } => "引用",
-        BlockContent::Bulleted { .. } => "项目列表",
-        BlockContent::Numbered { .. } => "编号列表",
-        BlockContent::Task { done, .. } => {
-            if *done {
-                "☑ 任务"
-            } else {
-                "☐ 任务"
-            }
-        }
-        BlockContent::Code { .. } => "代码",
-        BlockContent::Formula { .. } => "公式",
-        BlockContent::Table { .. } => "表格",
-        BlockContent::Image { .. } => "图片",
-        BlockContent::Reference { .. } => "来源",
-        BlockContent::Divider => "分隔线",
-        BlockContent::ImportedMarkup { .. } => "原始标记",
-    }
+    crate::i18n::compact(match block {
+        BlockContent::Paragraph { .. } => "note.editor.paragraph",
+        BlockContent::Heading { .. } => "note.editor.heading",
+        BlockContent::Quote { .. } => "note.editor.quote",
+        BlockContent::Bulleted { .. } => "note.editor.bulleted",
+        BlockContent::Numbered { .. } => "note.editor.numbered",
+        BlockContent::Task { done, .. } => if *done{"note.editor.task-done"}else{"note.editor.task"},
+        BlockContent::Code { .. } => "note.editor.code",
+        BlockContent::Formula { .. } => "note.editor.formula",
+        BlockContent::Table { .. } => "note.editor.table",
+        BlockContent::Image { .. } => "note.editor.image",
+        BlockContent::Reference { .. } => "note.editor.source",
+        BlockContent::Divider => "note.editor.divider",
+        BlockContent::ImportedMarkup { .. } => "note.editor.markup",
+    })
+}
+/// Both pending native input and structural history are part of the typed
+/// draft; an invalid pending edit can never be treated as clean.
+fn rich_editor_dirty(editor:&RichEditor,cx:&Context<Workbench>)->bool{
+    editor.history.model_dirty()||editor.draft(cx).map_or(true,|doc|doc!=editor.model)
+}
+/// One menu is the complete insertion registry. Source-dependent options
+/// remain visible but disabled until the owner has an actual reader source.
+const NOTE_INSERT_CHOICES:[(u8,&str);14]=[
+    (0,"note.editor.paragraph"),(1,"note.editor.heading"),(2,"note.editor.quote"),(7,"note.editor.bulleted"),
+    (3,"text.task"),(4,"text.code"),(5,"text.formula"),(6,"text.table"),(8,"text.divider"),(9,"text.image-resource"),
+    (10,"text.reader-source-link"),(11,"text.numbered-list"),(12,"text.pdf-source-excerpt"),(13,"text.reader-inline-citation"),
+];
+#[cfg(test)]
+#[test]
+fn compact_note_insert_menu_retains_all_exact_actions(){
+    let mut ids=NOTE_INSERT_CHOICES.map(|(id,_)|id);
+    ids.sort_unstable();
+    assert_eq!(ids,std::array::from_fn::<_,14,_>(|i|i as u8));
+    for (_,key) in NOTE_INSERT_CHOICES{assert!(!crate::i18n::text(key).is_empty());}
 }
 impl Workbench {
     pub fn open_rich_note(
@@ -618,9 +632,15 @@ impl Workbench {
             .history_step(redo, window, cx)
     }
     pub fn save_rich_note(&mut self, close: bool, cx: &mut Context<Self>) -> Result<()> {
+        anyhow::ensure!(self.job.is_none(),"note save already running");
         let e = self.rich_note.as_ref().context("未打开笔记")?;
         let id = e.unit_id.clone();
         anyhow::ensure!(close || !e.advanced, "高级 JSON 模式请使用保存关闭");
+        if e.existing.is_some()&&!rich_editor_dirty(e,cx){
+            if close{self.rich_note=None;self.rich_visible=false;}
+            cx.notify();
+            return Ok(());
+        }
         let mut doc = e.draft(cx)?;
         if !e.advanced {
             doc.title = e.title_input.read(cx).value().to_string();
@@ -1059,18 +1079,6 @@ impl Workbench {
                 e.history.remember_view(view);
         }
         Ok(())
-    }
-    fn save_code_language(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Result<()> {
-        anyhow::ensure!(self.job.is_none(), "等待后台写任务");
-        let e = self.rich_note.as_mut().context("未打开笔记")?;
-        let mut doc = e.draft(cx)?;
-        let i = e.selected_block.context("请选择代码块")?;
-        let BlockContent::Code { language, .. } = &mut doc.blocks[i].content else {
-            return Err(anyhow!("请选择代码块"));
-        };
-        let value = e.code_language.read(cx).value().trim().to_owned();
-        *language = (!value.is_empty()).then_some(value);
-        e.put(&doc, window, cx)
     }
     fn list_item_action(
         &mut self,
@@ -1747,19 +1755,7 @@ impl Workbench {
                         );
                 }
                 if matches!(block, BlockContent::Code { .. }) {
-                    panel = panel.child(
-                        div()
-                            .flex()
-                            .gap_1()
-                            .child(div().flex_1().child(Input::new(&e.code_language)))
-                            .child(button("apply-code-language", crate::i18n::action("apply-code-language")).on_click(
-                                cx.listener(|this, _, window, cx| {
-                                    let res = this.save_code_language(window, cx);
-                                    this.report(res, crate::i18n::text("status.code-language-updated"));
-                                    cx.notify();
-                                }),
-                            )),
-                    );
+                    panel=panel.child(Input::new(&e.code_language));
                 }
                 if matches!(
                     block,
@@ -1785,13 +1781,7 @@ impl Workbench {
                             ))),
                     );
                 }
-                panel = panel.child(crate::design_system::action("apply-block-edit","check",crate::i18n::action("apply-block-edit"),true).justify_start().on_click(
-                    cx.listener(|this, _, window, cx| {
-                        let res = this.edit_rich_block(0, window, cx);
-                        this.report(res, crate::i18n::text("status.draft-text-applied"));
-                        cx.notify();
-                    }),
-                ));
+
             }
         }
         panel.child(
@@ -1799,9 +1789,14 @@ impl Workbench {
                 .flex()
                 .flex_wrap()
                 .gap_1()
-                .children([(4, crate::i18n::action("block-up")), (5, crate::i18n::action("block-down")), (6, crate::i18n::action("block-delete"))].into_iter().map(
+                .children((e.selected_block.and_then(|i|e.model.blocks.get(i)).is_some_and(|original|&original.content!=block)
+                    &&!matches!(block,BlockContent::Table{..}|BlockContent::Divider)).then(||
+                    crate::design_system::action("apply-block-edit","check",crate::i18n::action("apply-block-edit"),false).on_click(
+                        cx.listener(|this,_,window,cx|{let res=this.edit_rich_block(0,window,cx);this.report(res,"");cx.notify();}))))
+                .children([(4, crate::i18n::action("block-up")), (5, crate::i18n::action("block-down")), (6, crate::i18n::action("block-delete"))].into_iter().filter(|(op,_)|
+                    e.selected_block.is_some_and(|index|match op{4=>index>0,5=>index+1<e.model.blocks.len(),_=>true})).map(
                     |(i, label)| {
-                        button(("block-structure", u32::from(i)), label).on_click(cx.listener(
+                        crate::design_system::action(("block-structure",u32::from(i)),if i==6{"trash"}else{"sort"},label,i!=6).on_click(cx.listener(
                             move |this, _, window, cx| {
                                 let res = this.edit_rich_block(i, window, cx);
                                 this.report(res, crate::i18n::text("status.draft-structure-updated"));
@@ -1906,6 +1901,7 @@ impl Workbench {
         }
         let draft = e.draft(cx);
         let valid = draft.is_ok();
+        let dirty=!valid||e.history.model_dirty()||draft.as_ref().is_ok_and(|doc|doc!=&e.model);
         // No JSON parsing in visual mode. Invalid pending edits still display the
         // last valid typed document and the editable text; they cannot save.
         let doc = draft.as_ref().unwrap_or(&e.model);
@@ -1944,7 +1940,8 @@ impl Workbench {
                 .child(
                     button("rich-cancel", crate::i18n::action("rich-cancel")).on_click(cx.listener(
                         |this, _, _, cx| {
-                            if MessageDialog::new()
+                            let dirty=this.rich_note.as_ref().is_some_and(|e|rich_editor_dirty(e,cx));
+                            if !dirty||MessageDialog::new()
                                 .set_title(crate::i18n::text("dialog.rich-ui.discard-the-unsaved-draft"))
                                 .set_description(crate::i18n::text("dialog.rich-ui.saved-note-revisions-and-resources-remain-unchanged"))
                                 .set_buttons(MessageButtons::YesNo)
@@ -1960,7 +1957,7 @@ impl Workbench {
                 )
                 .children(valid.then(|| {
                     Button::new("rich-share")
-                        .label(crate::i18n::compact("rich-share")).tooltip(crate::i18n::text("rich-share")).ghost().small()
+                        .child(crate::design_system::icon("export",MUTED,17.)).tooltip(crate::i18n::text("rich-share")).ghost().small()
                         .dropdown_menu(move |menu,_,_| {
                             [("rich-copy",0),("rich-lossless-copy",1),("rich-export",2),("rich-html",3)]
                                 .into_iter().fold(menu,|menu,(key,kind)| {
@@ -1979,13 +1976,9 @@ impl Workbench {
                         })
                 }))
                 .child(
-                    button(
-                        "rich-preview-toggle",
-                        if e.show_markdown {
-                            crate::i18n::action("rich-preview-toggle-collapse")
-                        } else {
-                            crate::i18n::action("rich-preview-toggle")
-                        },
+                    crate::design_system::action(
+                        "rich-preview-toggle","layout",
+                        crate::i18n::selected(if e.show_markdown{crate::i18n::action("rich-preview-toggle-collapse")}else{crate::i18n::action("rich-preview-toggle")},e.show_markdown),false,
                     )
                     .on_click(cx.listener(|this, _, _, cx| {
                         if let Some(e) = this.rich_note.as_mut() {
@@ -1994,22 +1987,21 @@ impl Workbench {
                         cx.notify();
                     })),
                 )
+                .child(div().flex_1())
+                .child(div().id("note-editor-state").flex_shrink_0().flex().items_center().text_xs()
+                    .text_color(rgb(if !valid{0xB42318}else if dirty{0xB45309}else{MUTED}))
+                    .child(crate::i18n::compact(if !valid{"note.editor.invalid"}else if dirty{"note.editor.dirty"}else{"note.editor.saved"}))
+                    .tooltip(move|w,cx|gpui_component::tooltip::Tooltip::new(crate::i18n::text(if !valid{"note.editor.invalid"}else if dirty{"note.editor.dirty"}else{"note.editor.saved"})).build(w,cx)))
         };
         let mut out = div()
             .id("rich-note-panel")
             .flex_1()
             .min_w_0()
             .overflow_y_scroll()
-            .p_4()
+            .p_3()
             .flex()
             .flex_col()
             .gap_2()
-            .child(heading(if e.existing.is_some() {
-                crate::i18n::text("reader-label.note.edit-heading")
-            } else {
-                crate::i18n::text("reader-label.note.draft-heading")
-            }))
-            .child(muted(crate::i18n::format_text("dynamic.note.save-hint",&[("state",format!("{}",if !valid || doc != &e.model || e.history.model_dirty(){crate::i18n::text("reader-label.note.unsaved")}else{crate::i18n::text("reader-label.note.saved")}))])))
             .children(e.history.truncated().then(|| muted(crate::i18n::text("reader-label.note.history-limited"))))
             .children(self.desktop.show_diagnostics.then(||muted(crate::i18n::format_text("dynamic.note.version-blocks",&[("revision",format!("{}",e.revision)),("count",format!("{}",count))]))))
             .children(draft.as_ref().err().map(|error| {
@@ -2018,90 +2010,58 @@ impl Workbench {
                     .bg(rgb(0xFFF0D9))
                     .child(crate::i18n::format_text("dynamic.note.draft-save-error",&[("error",format!("{error:#}"))]))
             }))
-            .child(
-                div()
-                    .flex()
-                    .flex_wrap()
-                    .gap_1()
-                    .children((!e.advanced).then(|| {
-                        crate::design_system::action("rich-undo","undo",crate::i18n::action("rich-undo"),true).on_click(cx.listener(
-                            |this, _, window, cx| {
-                                let res = this.undo_rich_draft(false, window, cx);
-                                this.report(res, crate::i18n::text("status.draft-step-undone"));
-                                cx.notify();
-                            },
-                        ))
-                    }))
-                    .children((!e.advanced).then(|| {
-                        crate::design_system::action("rich-redo","redo",crate::i18n::action("rich-redo"),true).on_click(cx.listener(
-                            |this, _, window, cx| {
-                                let res = this.undo_rich_draft(true, window, cx);
-                                this.report(res, crate::i18n::text("status.draft-step-redone"));
-                                cx.notify();
-                            },
-                        ))
-                    }))
-                    .child(
-                        button(
-                            "toggle-advanced",
-                            if e.advanced {
-                                crate::i18n::action("toggle-advanced-back")
-                            } else {
-                                crate::i18n::action("toggle-advanced")
-                            },
-                        )
-                        .on_click(cx.listener(|this, _, window, cx| {
-                            let res = this.switch_rich_mode(window, cx);
-                            if let Err(e) = res {
-                                this.report(Err(e), "");
-                            }
-                            cx.notify();
-                        })),
-                    ),
-            );
-        if !e.advanced {
-            if let Some(block)=selected.and_then(|i|doc.blocks.get(i)).filter(|_|e.existing.is_some()) {
-                let target=litshop_core::NoteLinkTarget{unit_id:e.unit_id.clone(),attachment_id:None,attachment_version:None,annotation_id:None,block_id:Some(block.id.to_string())};
-                out=out.child(crate::design_system::action("note-block-backlinks","backlink",crate::i18n::action("note-block-backlinks"),true).justify_start().on_click(cx.listener(move|this,_,_,cx|{
-                    let r=this.open_note_backlinks(target.clone(),cx);this.report(r,crate::i18n::text("status.verifying"));cx.notify();
+            ;
+        if !e.advanced{out=out.child(Input::new(&e.title_input).w_full());}
+        let mut toolbar=div().flex().flex_wrap().items_center().gap_1();
+        if !e.advanced{
+            use gpui_component::{button::{Button,ButtonVariants},menu::{DropdownMenu,PopupMenuItem},Sizable};
+            toolbar=toolbar
+                .child(crate::design_system::action("rich-undo","undo",crate::i18n::action("rich-undo"),false).on_click(cx.listener(|this,_,w,cx|{
+                    let r=this.undo_rich_draft(false,w,cx);this.report(r,"");cx.notify();
+                })))
+                .child(crate::design_system::action("rich-redo","redo",crate::i18n::action("rich-redo"),false).on_click(cx.listener(|this,_,w,cx|{
+                    let r=this.undo_rich_draft(true,w,cx);this.report(r,"");cx.notify();
                 })));
-            }
-            out=out.child(crate::design_system::action("open-note-citation-picker","quote",crate::i18n::action("open-note-citation-picker"),true).justify_start().on_click(cx.listener(|this,_,_,cx|{
-                let r=this.open_citation_picker(cx);this.report(r,"");cx.notify();
-            })));
+            let weak=cx.weak_entity();let identity=(e.unit_id.clone(),e.id.clone(),e.revision);
+            let has_source=self.publication.is_some()||self.media.is_some()||self.reader.is_some();
+            toolbar=toolbar.child(Button::new("rich-insert-dropdown").small().ghost()
+                .child(crate::design_system::icon("add",MUTED,18.)).tooltip(crate::i18n::text("note.editor.insert"))
+                .dropdown_menu(move|menu,_,_|{
+                    NOTE_INSERT_CHOICES.into_iter().fold(menu,|menu,(kind,key)|{
+                        let weak=weak.clone();let identity=identity.clone();
+                        menu.item(PopupMenuItem::new(crate::i18n::text(key)).disabled(matches!(kind,10|12|13)&&!has_source).on_click(move|_,w,cx|{
+                            let _=weak.update(cx,|this,cx|{
+                                if this.rich_visible&&this.rich_note.as_ref().is_some_and(|e|e.unit_id==identity.0&&e.id==identity.1&&e.revision==identity.2&&!e.advanced){
+                                    if let Err(err)=this.append_rich_template(kind,w,cx){this.report(Err(err),"");}
+                                    cx.notify();
+                                }
+                            });
+                        }))
+                    })
+                }))
+                .child(crate::design_system::action("open-note-citation-picker","link",crate::i18n::action("open-note-citation-picker"),false).on_click(cx.listener(|this,_,_,cx|{
+                    let r=this.open_citation_picker(cx);this.report(r,"");cx.notify();
+                })))
+                .children(selected.and_then(|i|doc.blocks.get(i)).filter(|_|e.existing.is_some()).map(|block|{
+                    let target=litshop_core::NoteLinkTarget{unit_id:e.unit_id.clone(),attachment_id:None,attachment_version:None,annotation_id:None,block_id:Some(block.id.to_string())};
+                    crate::design_system::action("note-block-backlinks","backlink",crate::i18n::action("note-block-backlinks"),false).on_click(cx.listener(move|this,_,_,cx|{
+                        let r=this.open_note_backlinks(target.clone(),cx);this.report(r,"");cx.notify();
+                    }))
+                }))
+                .children(e.existing.is_none().then(||crate::design_system::action("note-import-md","import",crate::i18n::action("note-import-md"),false).on_click(cx.listener(|this,_,w,cx|{
+                    let r=this.import_markdown_draft(w,cx);this.report(r,"");cx.notify();
+                }))));
         }
+        toolbar=toolbar.child(crate::design_system::action("toggle-advanced","code-file",crate::i18n::selected(if e.advanced{crate::i18n::action("toggle-advanced-back")}else{crate::i18n::action("toggle-advanced")},e.advanced),false).on_click(cx.listener(|this,_,w,cx|{
+            let r=this.switch_rich_mode(w,cx);this.report(r,"");cx.notify();
+        })));
+        out=out.child(toolbar);
         if e.advanced {
             out=out.child(muted(crate::i18n::text("ui.rich-ui.advanced-structure-editing-must-preserve-note-id-base-revision-and-block")))
                 .child(Input::new(&e.input));
         } else {
-            out = out
-                .child({
-                    use gpui_component::{button::{Button,ButtonVariants},menu::{DropdownMenu,PopupMenuItem},Sizable,Icon};
-                    let weak=cx.weak_entity();
-                    div().flex().items_center().gap_1()
-                        .children([(0,"document",crate::i18n::action("template-paragraph")),(1,"document",crate::i18n::action("template-heading")),(2,"quote",crate::i18n::action("template-quote")),(7,"list",crate::i18n::action("template-list"))].into_iter().map(|(i,icon,label)|
-                            crate::design_system::action(("rich-template",i as usize),icon,label,true).on_click(cx.listener(move|this,_,window,cx|{if let Err(e)=this.append_rich_template(i,window,cx){this.report(Err(e),"");}cx.notify();}))))
-                        .child(Button::new("rich-insert-dropdown").label(crate::i18n::compact("text.more-insert-options"))
-                            .tooltip(crate::i18n::text("text.more-insert-options")).ghost().small()
-                            .dropdown_menu(move|menu,_,_|{
-                                [(3,crate::i18n::text("text.task")),(4,crate::i18n::text("text.code")),(5,crate::i18n::text("text.formula")),(6,crate::i18n::text("text.table")),(8,crate::i18n::text("text.divider")),(9,crate::i18n::text("text.image-resource")),(10,crate::i18n::text("text.reader-source-link")),(11,crate::i18n::text("text.numbered-list")),(12,crate::i18n::text("text.pdf-source-excerpt")),(13,crate::i18n::text("text.reader-inline-citation"))].into_iter().fold(menu,|menu,(i,label)|{
-                                    let this=weak.clone();menu.item(PopupMenuItem::new(label).on_click(move|_,window,cx|{let _=this.update(cx,|this,cx|{if let Err(e)=this.append_rich_template(i,window,cx){this.report(Err(e),"");}cx.notify();});}))
-                                })
-                            }))
-                })
-                .children(e.existing.is_none().then(|| {
-                    crate::design_system::action("note-import-md","import",crate::i18n::action("note-import-md"),true).on_click(cx.listener(
-                        |this, _, window, cx| {
-                            let res = this.import_markdown_draft(window, cx);
-                            this.report(res, crate::i18n::text("status.markdown-parsed-into-independent-draft-blocks"));
-                            cx.notify();
-                        },
-                    ))
-                }))
-                .child(muted(crate::i18n::text("ui.rich-ui.note-title")))
-                .child(Input::new(&e.title_input))
-                .child(
-                    div()
+            out=out
+                .children((start>0||end<count).then(||div()
                         .flex()
                         .gap_1()
                         .items_center()
@@ -2125,8 +2085,7 @@ impl Workbench {
                                     cx.notify();
                                 },
                             ))
-                        })),
-                )
+                        }))))
                 .children(
                     doc.blocks
                         .iter()
@@ -2190,8 +2149,7 @@ impl Workbench {
                                         button(
                                             ("select-block", i),
                                             crate::i18n::data(format!(
-                                                "{}{} · {}",
-                                                if selected == Some(i) { "● " } else { "" },
+                                                "{} · {}",
                                                 i + 1,
                                                 block_label(&b.content)
                                             )),
@@ -2234,7 +2192,7 @@ impl Workbench {
                                 .children(sources.into_iter().enumerate().map(|(j, source)| {
                                     let jump = source.clone();
                                     let uri = source.clone();
-                                    let label = source.label.chars().take(64).collect::<String>();
+                                    let label=display_untrusted(&source.label,96);
                                     div()
                                         .flex()
                                         .flex_wrap()
@@ -2243,7 +2201,7 @@ impl Workbench {
                                         .child(
                                             button(
                                                 ("source-jump", i * 1000 + j),
-                                                crate::i18n::data(format!("{} · {label}",crate::i18n::text("text-source"))),
+                                                crate::i18n::data(label.clone()),
                                             )
                                             .on_click(
                                                 cx.listener(move |this, _, _, cx| {
@@ -2257,9 +2215,9 @@ impl Workbench {
                                             ),
                                         )
                                         .child(
-                                            button(
-                                                ("source-copy-uri", i * 1000 + j),
-                                                crate::i18n::action("source-copy-uri"),
+                                            crate::design_system::action(
+                                                ("source-copy-uri", i * 1000 + j),"copy",
+                                                crate::i18n::action("source-copy-uri"),false,
                                             )
                                             .on_click(
                                                 cx.listener(move |this, _, _, cx| {

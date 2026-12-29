@@ -22,6 +22,7 @@ pub const LEGACY_WRITE_TOOLS: &[&str] = &["add_note","update_tags","update_item"
 pub const CHILD_READ_TOOLS: &[&str] = &["list_item_children"];
 pub const CHILD_WRITE_TOOLS: &[&str] = &["update_note_text","update_annotation_comment"];
 pub const RECOVERABLE_DELETE_TOOLS: &[&str] = &["delete_item"];
+pub const EVIDENCE_READ_TOOLS:&[&str]=&[crate::evidence_wire::TOOL];
 pub const CITATION_READ_TOOLS: &[&str] = &["get_citation_metadata","export_bibliography"];
 pub const REFERENCE_READ_TOOLS:&[&str]=crate::reference_wire::READ_TOOLS;
 pub const REFERENCE_WRITE_TOOLS:&[&str]=crate::reference_wire::WRITE_TOOLS;
@@ -46,7 +47,7 @@ pub const BROWSER_NAVIGATION_TOOLS:&[&str]=&["request_selected_browser_navigatio
 pub const BROWSER_TOOLS: &[&str] = &["list_selected_browser_page","read_selected_browser_page","find_selected_browser_identifiers","list_selected_browser_links","request_selected_browser_navigation"];
 pub const LIFECYCLE_TOOLS:&[&str]=crate::lifecycle_wire::TOOLS;
 pub fn known_research_tool(name:&str)->bool{
-    LEGACY_READ_TOOLS.contains(&name)||LEGACY_WRITE_TOOLS.contains(&name)||CHILD_READ_TOOLS.contains(&name)||CHILD_WRITE_TOOLS.contains(&name)||RECOVERABLE_DELETE_TOOLS.contains(&name)||CITATION_READ_TOOLS.contains(&name)||REFERENCE_READ_TOOLS.contains(&name)||REFERENCE_WRITE_TOOLS.contains(&name)||TODO_READ_TOOLS.contains(&name)||TODO_WRITE_TOOLS.contains(&name)||PROJECT_READ_TOOLS.contains(&name)
+    LEGACY_READ_TOOLS.contains(&name)||LEGACY_WRITE_TOOLS.contains(&name)||CHILD_READ_TOOLS.contains(&name)||CHILD_WRITE_TOOLS.contains(&name)||RECOVERABLE_DELETE_TOOLS.contains(&name)||CITATION_READ_TOOLS.contains(&name)||EVIDENCE_READ_TOOLS.contains(&name)||REFERENCE_READ_TOOLS.contains(&name)||REFERENCE_WRITE_TOOLS.contains(&name)||TODO_READ_TOOLS.contains(&name)||TODO_WRITE_TOOLS.contains(&name)||PROJECT_READ_TOOLS.contains(&name)
         ||WORKSPACE_READ_TOOLS.contains(&name)||WORKSPACE_WRITE_TOOLS.contains(&name)||PUBLIC_NETWORK_TOOLS.contains(&name)||OUTBOUND_MCP_TOOLS.contains(&name)||BROWSER_TOOLS.contains(&name)||LIFECYCLE_TOOLS.contains(&name)
 }
 fn deserialize_tool_ceiling<'de,D:serde::Deserializer<'de>>(d:D)->std::result::Result<Option<BTreeSet<String>>,D::Error>{
@@ -719,7 +720,7 @@ mod tests {
         assert!(REFERENCE_READ_TOOLS.iter().chain(REFERENCE_WRITE_TOOLS).all(|n|known_research_tool(n)&&!names.contains(*n)));
         assert!(TODO_READ_TOOLS.iter().chain(TODO_WRITE_TOOLS).all(|n|known_research_tool(n)&&!names.contains(*n)));
         assert!(RECOVERABLE_DELETE_TOOLS.iter().all(|n|known_research_tool(n)&&!names.contains(*n)));
-        assert!(CITATION_READ_TOOLS.iter().all(|n|known_research_tool(n)&&!names.contains(*n)));
+        assert!(CITATION_READ_TOOLS.iter().chain(EVIDENCE_READ_TOOLS).all(|n|known_research_tool(n)&&!names.contains(*n)));
         assert!(PROJECT_READ_TOOLS.iter().all(|n| known_research_tool(n) && !names.contains(*n)));
         assert!(WORKSPACE_READ_TOOLS.iter().chain(WORKSPACE_WRITE_TOOLS).all(|n|known_research_tool(n)&&!names.contains(*n)));
         assert!(PUBLIC_NETWORK_TOOLS.iter().all(|n| known_research_tool(n) && !names.contains(*n)));
@@ -727,7 +728,7 @@ mod tests {
         value["research_tools"]=serde_json::json!(["list_selected_browser_page","read_selected_browser_page"]);
         fs::write(&path,serde_json::to_vec(&serde_json::json!({"format_version":FORMAT,"profiles":[value.clone()]}))?)?;
         let old_browser=AgentRegistry::load(&path)?.profiles[0].tool_ceiling();assert_eq!(old_browser.len(),2);assert!(!old_browser.contains("find_selected_browser_identifiers")&&!old_browser.contains("request_selected_browser_navigation"));
-        let explicit: BTreeSet<String> = PROJECT_READ_TOOLS.iter().chain(REFERENCE_READ_TOOLS).chain(REFERENCE_WRITE_TOOLS).chain(TODO_READ_TOOLS).chain(TODO_WRITE_TOOLS).chain(CITATION_READ_TOOLS).chain(CHILD_READ_TOOLS).chain(CHILD_WRITE_TOOLS).chain(RECOVERABLE_DELETE_TOOLS).chain(WORKSPACE_READ_TOOLS)
+        let explicit: BTreeSet<String> = PROJECT_READ_TOOLS.iter().chain(REFERENCE_READ_TOOLS).chain(REFERENCE_WRITE_TOOLS).chain(TODO_READ_TOOLS).chain(TODO_WRITE_TOOLS).chain(CITATION_READ_TOOLS).chain(EVIDENCE_READ_TOOLS).chain(CHILD_READ_TOOLS).chain(CHILD_WRITE_TOOLS).chain(RECOVERABLE_DELETE_TOOLS).chain(WORKSPACE_READ_TOOLS)
             .chain(WORKSPACE_WRITE_TOOLS).chain(PUBLIC_NETWORK_TOOLS).chain(OUTBOUND_MCP_TOOLS).chain(BROWSER_TOOLS).chain(LIFECYCLE_TOOLS).map(|n|n.to_string()).collect();
         value["research_tools"]=serde_json::to_value(&explicit)?;
         fs::write(&path,serde_json::to_vec(&serde_json::json!({"format_version":FORMAT,"profiles":[value.clone()]}))?)?;

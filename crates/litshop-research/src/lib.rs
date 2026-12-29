@@ -23,6 +23,7 @@ mod scope;
 pub use scope::{ResearchScopeRequest,MAX_RESEARCH_SCOPE_ITEMS,MAX_RESEARCH_SCOPE_COLLECTIONS};
 use scope::{GrantedScope,EffectiveScope};
 mod attachment_source;
+mod evidence_search;
 mod citation_tools;
 mod child_tools;
 use attachment_source::{AgentAttachmentIdentity,AgentAttachmentSelection,AgentAttachmentInfo,AgentAttachmentSnapshot,
@@ -277,6 +278,13 @@ impl NativeResearchLease{
                 let (approved,keys)=scope.exact_params();
                 let snap=r.capture_agent_source_exact(&selection,approved,keys)?;
                 Ok((serde_json::to_value(&snap)?,vec![],Some(ReadWitness::Source(snap))))
+            }
+            ToolId::FindAttachmentText=>{
+                let args=litshop_plugins::evidence_wire::parse(args)?;scope.ensure_id(&args.id)?;
+                let selection=evidence_search::selection(&args);let (approved,keys)=scope.exact_params();
+                let snapshot=capture_attachment_excerpt(&r,&selection,approved,keys)?;
+                let data=evidence_search::locate(&args,&snapshot)?;
+                Ok((data,vec![],Some(ReadWitness::AttachmentExcerpt(args.id,snapshot))))
             }
             ToolId::GetAttachmentInfo|ToolId::GetAttachmentExcerpt=>{
                 let excerpt=tool==ToolId::GetAttachmentExcerpt;

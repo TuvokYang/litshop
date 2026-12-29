@@ -10056,5 +10056,99 @@
   },
   "research.browser.links": {"compact": "Links", "full": "Read visible links of shared page"},
   "research.browser.navigate": {"compact": "Navigate", "full": "Request selected-tab navigation; confirm in browser"},
-  "research.browser.identifiers": {"compact": "IDs", "full": "Find literal DOI, arXiv and PMID candidates in the selected page (unverified)"}
+  "research.browser.identifiers": {"compact": "IDs", "full": "Find literal DOI, arXiv and PMID candidates in the selected page (unverified)"},
+  "note.editor.paragraph": {
+    "compact": "Text",
+    "full": "Paragraph"
+  },
+  "note.editor.heading": {
+    "compact": "Heading",
+    "full": "Heading"
+  },
+  "note.editor.quote": {
+    "compact": "Quote",
+    "full": "Quote block"
+  },
+  "note.editor.bulleted": {
+    "compact": "Bullets",
+    "full": "Bulleted list"
+  },
+  "note.editor.numbered": {
+    "compact": "Numbers",
+    "full": "Numbered list"
+  },
+  "note.editor.task": {
+    "compact": "Task",
+    "full": "Task (unchecked)"
+  },
+  "note.editor.task-done": {
+    "compact": "Done",
+    "full": "Task (checked)"
+  },
+  "note.editor.code": {
+    "compact": "Code",
+    "full": "Code"
+  },
+  "note.editor.formula": {
+    "compact": "Formula",
+    "full": "Formula"
+  },
+  "note.editor.table": {
+    "compact": "Table",
+    "full": "Table"
+  },
+  "note.editor.image": {
+    "compact": "Image",
+    "full": "Image"
+  },
+  "note.editor.source": {
+    "compact": "Source",
+    "full": "Source reference"
+  },
+  "note.editor.divider": {
+    "compact": "Divider",
+    "full": "Divider"
+  },
+  "note.editor.markup": {
+    "compact": "Markup",
+    "full": "Imported markup"
+  },
+  "note.editor.insert": {
+    "compact": "Insert",
+    "full": "Insert a note block"
+  },
+  "note.editor.saved": {
+    "compact": "Saved",
+    "full": "Saved note · Ctrl+S to save"
+  },
+  "note.editor.dirty": {
+    "compact": "Draft",
+    "full": "Unsaved note · Ctrl+S to save"
+  },
+  "note.editor.invalid": {
+    "compact": "Error",
+    "full": "Draft has an invalid edit; cannot save"
+  },
+  "agent.tool.attachment-find": {"compact": "Find", "full": "Find exact evidence text in an attachment"},
+  "duplicate.finder": {"compact": "Duplicates", "full": "Find duplicate literature"},
+  "duplicate.scanning": {"compact": "Scan", "full": "Scanning duplicate literature"},
+  "duplicate.merging": {"compact": "Merge", "full": "Merging reviewed literature"},
+  "duplicate.changed": {"compact": "Refresh", "full": "Library or reviewed items changed; refresh"},
+  "duplicate.worker-lost": {"compact": "Failed", "full": "Worker did not return a result; inspect the library"},
+  "duplicate.wait": {"compact": "Wait", "full": "Wait for the current operation"},
+  "duplicate.select": {"compact": "Select", "full": "Choose the surviving item and sources in merge order"},
+  "duplicate.keep": {"compact": "Keep", "full": "Keep this item"},
+  "duplicate.source": {"compact": "Source", "full": "Select merge source"},
+  "duplicate.selected": {"compact": "Chosen", "full": "Remove selected source"},
+  "duplicate.preview": {"compact": "Review", "full": "Review proposed merge"},
+  "duplicate.merge": {"compact": "Merge", "full": "Confirm merge and recoverable trash"},
+  "duplicate.doi": {"compact": "DOI", "full": "Matching DOI"},
+  "duplicate.title": {"compact": "Title", "full": "Matching normalized title; verify identity"},
+  "duplicate.empty": {"compact": "Empty", "full": "No duplicate candidates found"},
+  "duplicate.trash-notice": {"compact": "Trash", "full": "Sources move to recoverable trash; original data and history retained"},
+  "duplicate.review-large": {"compact": "Large", "full": "Review too large; choose fewer sources"},
+  "duplicate.finished": {"compact": "Done", "full": "Merge operation finished"},
+  "duplicate.inspect": {"compact": "Inspect", "full": "Merge may be partial; refresh and inspect"},
+  "duplicate.result": {"compact": "Result", "full": "Copied {copied} · Trash {trashed} · Errors {errors}"},
+  "duplicate.conflicts": {"compact": "Conflicts", "full": "Conflicting fields"}
 }

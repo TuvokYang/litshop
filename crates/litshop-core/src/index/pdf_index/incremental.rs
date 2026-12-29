@@ -353,7 +353,7 @@ pub(super) fn publish(
     {
         return Ok(false);
     }
-    let p = prepare_projection_with_retained(root, &disk, &digest, true, retained)?;
+    let p = prepare_projection_with_retained(root, &disk, &digest, true, retained, None)?;
     let mut expected_warnings = old.warnings.clone();
     expected_warnings.sort();
     let mut actual_warnings = p.warnings.clone();

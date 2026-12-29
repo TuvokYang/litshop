@@ -222,7 +222,8 @@ impl Library {
         checked_dir(&root.join("units"))?;
         stage.library.set_metadata(&id, metadata)?;
         let unit = stage.library.unit_path(&id)?;
-        let (latest, _) = verify_directory(&unit)?;
+        let mut identities = BTreeMap::new();
+        let (latest, files) = directory_inventory_record(&unit, true, Some(&mut identities))?;
         ensure!(
             latest.id == id && !latest.deleted,
             "invalid staged import identity"
@@ -248,9 +249,17 @@ impl Library {
         // reconciles the authority instead of silently treating it as absent.
         sync_dir(&self.root.join("units"))?;
         sync_dir(&root.join("units"))?;
-        self.project(&latest)
+        let proof = sparse::ImportSourceProof::new(&self.root, &id, &files, &identities);
+        self.warnings = index::project_import(&self.db, &latest, &self.root, &proof)
             .context("import authority stored safely; SQLite projection needs rebuilding")?;
-        self.verify_unit(&id)?;
+        // Retain the independent complete destination verification, including
+        // every payload SHA and packed history. A failure must not leave a
+        // previously published clean projection advertised to readers.
+        if let Err(error) = self.verify_unit(&id) {
+            self.db.execute("UPDATE index_generation SET dirty=1 WHERE singleton=1", [])
+                .with_context(|| format!("import final verification failed ({error:#}); could not mark projection dirty"))?;
+            return Err(error.context("import final verification failed; projection marked dirty for recovery"));
+        }
         Ok(id)
     }
 }
@@ -258,6 +267,45 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn initial_import_pdf_projection_reuses_only_fresh_local_file_identity() -> Result<()> {
+        let td=tempfile::tempdir()?;
+        let mut lib=Library::open(td.path().join("lib"))?;
+        let source=td.path().join("original.pdf");
+        let bytes=b"%PDF owned synthetic import payload";
+        fs::write(&source,bytes)?;
+        let mut stage=lib.begin_import_unit("reviewed original")?;
+        stage.add_attachment(&source)?;
+        let _=sparse::take_import_proof_hits();
+        let id=lib.publish_import_unit(stage,Metadata::default())?;
+        let unit=lib.unit_path(&id)?;
+        let mut identities=BTreeMap::new();
+        let (m,files)=directory_inventory_record(&unit,true,Some(&mut identities))?;
+        let proof=sparse::ImportSourceProof::new(lib.root(),&id,&files,&identities);
+        let hits=sparse::take_import_proof_hits();
+        let a=m.attachments.first().unwrap();
+        assert_eq!(a.media_type,"application/pdf");
+        if proof.supports_local_reuse(){
+            assert_eq!(hits,1,"exact atomic rename should retain the fully verified PDF inode");
+            assert_eq!(proof.verified_pdf_path(lib.root(),&m,&unit,a),Some(unit.join(&a.relative_path)));
+        }else{
+            assert_eq!(hits,0,"unsupported local identity must use full hash");
+            assert!(proof.verified_pdf_path(lib.root(),&m,&unit,a).is_none());
+        }
+        assert!(proof.verified_pdf_path(td.path(),&m,&unit,a).is_none());
+        let mut wrong=a.clone();wrong.sha256="0".repeat(64);
+        assert!(proof.verified_pdf_path(lib.root(),&m,&unit,&wrong).is_none());
+        // Changed data of identical length cannot be accepted using an old
+        // operation-local proof. Original bytes in source never change.
+        let dest=unit.join(&a.relative_path);
+        let mut changed=bytes.to_vec();let last=changed.len()-1;changed[last]^=1;
+        fs::write(&dest,&changed)?;
+        assert!(proof.verified_pdf_path(lib.root(),&m,&unit,a).is_none());
+        assert!(lib.verify_unit(&id).is_err(),"final independent verification must hash and reject corrupted payload");
+        assert_eq!(fs::read(source)?,bytes);
+        Ok(())
+    }
 
     #[test]
     fn reviewed_snapshot_copies_only_exact_resources_and_rejects_mismatch() -> Result<()> {

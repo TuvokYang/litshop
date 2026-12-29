@@ -48,6 +48,41 @@ class TestWriter(unittest.TestCase):
     else:
      check.assert_called_once_with(doc,'bound')
      insert.assert_called_once_with(doc,[{'unit_id':'A','locator':'42','label':'page'}],prefix='参见 & < ',suffix=' > 补注')
+ def test_cluster_editor_all_operations_and_cancel(self):
+  original={'id':'a','note_number':7,'items':[{'unit_id':'A','retained':'metadata'},{'unit_id':'B'}],'prefix':'old '}
+  results={'items':[{'id':'A','title':'Alpha'},{'id':'B','title':'Beta'}],'unavailable':[]}
+  picks=[(0,1),(0,),(1,4),(0,),(2,0),(1,3),(0,2),(0,),(0,5),(0,6)]
+  # A,B -> A,C,B -> C,A,B -> edit B -> C,B -> D,B -> affixes -> Apply.
+  strings=['Gamma query','8','section','prose','Delta query','参见 ',' suffix']
+  def call(path):
+   if path.startswith('items?id='):return results
+   if path=='items?q=Gamma%20query':return {'items':[{'id':'C','title':'Gamma'}]}
+   if path=='items?q=Delta%20query':return {'items':[{'id':'D','title':'Delta'}]}
+   raise AssertionError(path)
+  with patch.object(adapter,'call',side_effect=call),patch.object(adapter,'check_dialog_context'),patch.object(adapter,'_choose_lists',side_effect=picks),patch.object(adapter,'input_dialog',side_effect=strings):
+   output=adapter._edit_cluster(object(),original,'bound')
+  self.assertEqual(output,([{'unit_id':'D'},{'unit_id':'B','locator':'8','label':'section','purpose':'prose'}],{'prefix':'参见 ','suffix':' suffix'}))
+  self.assertEqual(original,{'id':'a','note_number':7,'items':[{'unit_id':'A','retained':'metadata'},{'unit_id':'B'}],'prefix':'old '})
+  with patch.object(adapter,'call',return_value=results),patch.object(adapter,'check_dialog_context'),patch.object(adapter,'_choose_lists',side_effect=[(0,3),None]):
+   self.assertIsNone(adapter._edit_cluster(object(),original,'bound'))
+  self.assertEqual(len(original['items']),2)
+ def test_cluster_editor_exact_lookup_and_stale_dispatch(self):
+  cluster={'id':'a','items':[{'unit_id':'A'},{'unit_id':'A'},{'unit_id':'B'}]}
+  expected={'items':[{'id':'A','title':'Alpha'}],'unavailable':['B']}
+  with patch.object(adapter,'call',return_value=expected) as lookup:
+   self.assertEqual(adapter._cluster_labels(cluster['items']),{'A':'Alpha'})
+   lookup.assert_called_once_with('items?id=A&id=B')
+  for bad in [{'items':[],'unavailable':[]},{'items':[{'id':'foreign'}],'unavailable':['A','B']},{'items':[{'id':'A'}],'unavailable':['A','B']}]:
+   with patch.object(adapter,'call',return_value=bad):
+    with self.assertRaises(ValueError):adapter._cluster_labels(cluster['items'])
+  current={'document_id':'d','revision':1,'clusters':{'a':cluster}}
+  doc=object()
+  output=(cluster['items'],{'prefix':'','suffix':''})
+  with patch.object(adapter,'document',return_value=doc),patch.object(adapter,'state',return_value=current),patch.object(adapter,'selected_bookmark',return_value='lit:cite:a'),patch.object(adapter,'dialog_context',return_value='bound'),patch.object(adapter,'_edit_cluster',return_value=output),patch.object(adapter,'check_dialog_context',side_effect=ValueError('Document changed')),patch.object(adapter,'edit_document') as edit,patch.object(adapter,'notify') as notify:
+   adapter.edit_citation()
+   edit.assert_not_called();notify.assert_called_once_with('Citation command failed: Document changed')
+  with patch.object(adapter,'document',return_value=doc),patch.object(adapter,'state',return_value=current),patch.object(adapter,'selected_bookmark',return_value='lit:cite:a'),patch.object(adapter,'dialog_context',return_value='bound'),patch.object(adapter,'_edit_cluster',return_value=None),patch.object(adapter,'edit_document') as edit:
+   adapter.edit_citation();edit.assert_not_called()
  def test_safe_rich_inline(self):
   self.assertEqual(inline_runs({'plain':'A title & journal','html':'A <b><i>title</i></b> &amp; <u>journal</u>'}),[
     ('A ',frozenset()),('title',frozenset({'bold','italic'})),(' & ',frozenset()),('journal',frozenset({'underline'}))])

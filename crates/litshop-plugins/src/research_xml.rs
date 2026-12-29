@@ -23,7 +23,7 @@ pub struct XmlToolCall {
 /// review workflows; the XML adapter does not grant additional privileges.
 pub const XML_LITERATURE_TOOLS: &[&str] = &[
     "search_library", "get_item", "get_verified_excerpt",
-    "get_attachment_info", "get_attachment_excerpt",
+    "get_attachment_info", "get_attachment_excerpt", "find_attachment_text",
     "add_note", "update_item", "update_tags", "add_item",
     "get_citation_metadata","export_bibliography",
     "list_item_children","update_note_text","update_annotation_comment","delete_item",
@@ -32,7 +32,7 @@ pub const XML_LITERATURE_TOOLS: &[&str] = &[
 /// exact names, and each call uses the same typed authority as ACP native.
 pub const XML_RESEARCH_TOOLS: &[&str] = &[
     "search_library", "get_item", "get_verified_excerpt",
-    "get_attachment_info", "get_attachment_excerpt",
+    "get_attachment_info", "get_attachment_excerpt", "find_attachment_text",
     "add_note", "update_item", "update_tags", "add_item",
     "get_study_project", "list_study_references", "get_study_reference",
     "list_workspace", "read_workspace_file", "create_workspace_directory",
@@ -190,6 +190,7 @@ pub fn parse_tool_call(response: &str, allowed: &[&str]) -> Result<Option<XmlToo
         "get_verified_excerpt"=>&["id","expected_revision","kind","source_id","comment","offset","length"],
         "get_attachment_info"=>ATTACHMENT_IDENTITY_KEYS,
         "get_attachment_excerpt"=>&["id","expected_revision","attachment_id","version","sha256","segment","offset","length"],
+        "find_attachment_text"=>crate::evidence_wire::KEYS,
         "add_note"=>&["id","expected_revision","text"],
         "update_item"=>&["id","expected_revision","title","doi","date","publication","item_type","abstract_text","tags"],
         "update_tags"=>&["id","expected_revision","tags"],
@@ -216,6 +217,7 @@ pub fn parse_tool_call(response: &str, allowed: &[&str]) -> Result<Option<XmlToo
     // Mirror the restricted native schema's overlapping tags field. The
     // dispatcher independently repeats this test before native mutation review.
     ensure!(!matches!(name,"add_item"|"update_item")||!obj.contains_key("tags")||allowed.contains(&"update_tags"),"XML tag tool is not approved");
+    if name==crate::evidence_wire::TOOL{crate::evidence_wire::parse(&arguments)?;}
     if matches!(name, "get_attachment_info" | "get_attachment_excerpt") {
         validate_attachment_arguments(name, obj)?;
     }

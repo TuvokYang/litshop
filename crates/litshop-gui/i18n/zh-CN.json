@@ -10056,5 +10056,99 @@
   },
   "research.browser.links": {"compact": "链接", "full": "读取已共享页面的可见链接"},
   "research.browser.navigate": {"compact": "导航", "full": "申请选中标签页导航，仍需浏览器内确认"},
-  "research.browser.identifiers": {"compact": "标识", "full": "提取选定网页的 DOI、arXiv、PMID 候选标识（未验证）"}
+  "research.browser.identifiers": {"compact": "标识", "full": "提取选定网页的 DOI、arXiv、PMID 候选标识（未验证）"},
+  "note.editor.paragraph": {
+    "compact": "段落",
+    "full": "段落"
+  },
+  "note.editor.heading": {
+    "compact": "标题",
+    "full": "标题"
+  },
+  "note.editor.quote": {
+    "compact": "引用",
+    "full": "引用块"
+  },
+  "note.editor.bulleted": {
+    "compact": "列表",
+    "full": "项目列表"
+  },
+  "note.editor.numbered": {
+    "compact": "编号",
+    "full": "编号列表"
+  },
+  "note.editor.task": {
+    "compact": "任务",
+    "full": "未完成任务"
+  },
+  "note.editor.task-done": {
+    "compact": "完成",
+    "full": "已完成任务"
+  },
+  "note.editor.code": {
+    "compact": "代码",
+    "full": "代码"
+  },
+  "note.editor.formula": {
+    "compact": "公式",
+    "full": "公式"
+  },
+  "note.editor.table": {
+    "compact": "表格",
+    "full": "表格"
+  },
+  "note.editor.image": {
+    "compact": "图片",
+    "full": "图片"
+  },
+  "note.editor.source": {
+    "compact": "来源",
+    "full": "来源定位"
+  },
+  "note.editor.divider": {
+    "compact": "分隔",
+    "full": "分隔线"
+  },
+  "note.editor.markup": {
+    "compact": "标记",
+    "full": "原始标记"
+  },
+  "note.editor.insert": {
+    "compact": "插入",
+    "full": "插入笔记块"
+  },
+  "note.editor.saved": {
+    "compact": "已存",
+    "full": "已保存 · Ctrl+S 保存"
+  },
+  "note.editor.dirty": {
+    "compact": "未存",
+    "full": "未保存草稿 · Ctrl+S 保存"
+  },
+  "note.editor.invalid": {
+    "compact": "错误",
+    "full": "草稿包含无效修改，不能保存"
+  },
+  "agent.tool.attachment-find": {"compact": "定位", "full": "定位附件中的精确证据文本"},
+  "duplicate.finder": {"compact": "查重", "full": "重复文献"},
+  "duplicate.scanning": {"compact": "扫描", "full": "扫描重复文献"},
+  "duplicate.merging": {"compact": "合并", "full": "正在合并已确认文献"},
+  "duplicate.changed": {"compact": "刷新", "full": "文献库或条目已变化，请刷新"},
+  "duplicate.worker-lost": {"compact": "失败", "full": "任务未返回结果，请检查文献库"},
+  "duplicate.wait": {"compact": "等待", "full": "等待当前操作完成"},
+  "duplicate.select": {"compact": "选择", "full": "选择保留条目及来源，来源按选择顺序合并"},
+  "duplicate.keep": {"compact": "保留", "full": "保留此条目"},
+  "duplicate.source": {"compact": "来源", "full": "选择合并来源"},
+  "duplicate.selected": {"compact": "已选", "full": "移除已选来源"},
+  "duplicate.preview": {"compact": "预览", "full": "预览合并内容"},
+  "duplicate.merge": {"compact": "合并", "full": "确认合并并移入回收站"},
+  "duplicate.doi": {"compact": "标识", "full": "相同 DOI"},
+  "duplicate.title": {"compact": "标题", "full": "相同规范化标题，需核实"},
+  "duplicate.empty": {"compact": "为空", "full": "未发现重复文献"},
+  "duplicate.trash-notice": {"compact": "回收", "full": "来源移入回收站，原始数据与历史保留"},
+  "duplicate.review-large": {"compact": "过大", "full": "审阅内容超限，请减少来源"},
+  "duplicate.finished": {"compact": "完成", "full": "合并任务结束"},
+  "duplicate.inspect": {"compact": "检查", "full": "合并可能部分完成，请刷新检查"},
+  "duplicate.result": {"compact": "结果", "full": "复制 {copied} · 回收 {trashed} · 错误 {errors}"},
+  "duplicate.conflicts": {"compact": "冲突", "full": "冲突字段"}
 }

@@ -100,11 +100,24 @@ pub struct DuplicateGroup {
     pub reason: String,
     pub candidates: Vec<ItemSummary>,
 }
+const DUPLICATE_MERGE_REVIEW_VERSION:u32=2;
+const MAX_DUPLICATE_MERGE_SOURCES:usize=128;
+const MAX_DUPLICATE_MERGE_REVIEW_BYTES:usize=16*1024*1024;
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(deny_unknown_fields)]
 pub struct MergePreview {
+    pub review_version: u32,
     pub target: ItemSummary,
+    pub target_manifest_sha256: String,
     pub sources: Vec<ItemSummary>,
+    pub source_manifest_sha256: BTreeMap<String,String>,
+    /// Active sources already copied by a previous committed target
+    /// revision whose source tombstone was interrupted. No second copy.
+    pub already_merged: Vec<String>,
     pub conflicts: BTreeMap<String, Vec<String>>,
+    /// Exact ordered metadata result, including retained alternatives,
+    /// collection memberships, and merge receipts.
+    pub metadata_after: Metadata,
     pub attachments: usize,
     pub notes: usize,
     pub annotations: usize,
@@ -410,10 +423,16 @@ impl Library {
     pub fn preview_merge(&self, target: &str, sources: &[String]) -> Result<MergePreview> {
         let target = self.load(target)?;
         ensure!(!target.deleted, "merge target is deleted");
+        ensure!(!sources.is_empty()&&sources.len()<=MAX_DUPLICATE_MERGE_SOURCES,"merge source count outside review budget");
         let mut preview = MergePreview {
+            review_version:DUPLICATE_MERGE_REVIEW_VERSION,
             target: summary(&target),
+            target_manifest_sha256: merge_manifest_digest(&target)?,
             sources: vec![],
+            source_manifest_sha256:BTreeMap::new(),
+            already_merged:vec![],
             conflicts: BTreeMap::new(),
+            metadata_after:target.metadata.clone(),
             attachments: 0,
             notes: 0,
             annotations: 0,
@@ -421,129 +440,105 @@ impl Library {
         };
         let mut ids = BTreeSet::new();
         for source in sources {
-            ensure!(
-                source != &target.id && ids.insert(source),
-                "duplicate or target unit in merge"
-            );
+            ensure!(source != &target.id && ids.insert(source),"duplicate or target unit in merge");
             let m = self.load(source)?;
             ensure!(!m.deleted, "merge source is deleted");
+            let digest=merge_manifest_digest(&m)?;
             preview.sources.push(summary(&m));
-            preview.attachments += m.attachments.len();
-            preview.notes += m.notes.len();
-            preview.annotations += m.annotations.len();
-            preview.deltas += m.deltas.len();
-            for (k, a, b) in scalar_pairs(&target.metadata, &m.metadata) {
-                if let (Some(a), Some(b)) = (a, b) {
-                    if a != b {
-                        preview
-                            .conflicts
-                            .entry(k.into())
-                            .or_default()
-                            .extend([a.clone(), b.clone()]);
-                    }
-                }
+            preview.source_manifest_sha256.insert(m.id.clone(),digest.clone());
+            if prior_merge_receipt(&target.metadata,&m,&digest)? {
+                preview.already_merged.push(m.id.clone());
+                continue;
             }
-            if target.title != m.title {
-                preview
-                    .conflicts
-                    .entry("title".into())
-                    .or_default()
-                    .extend([target.title.clone(), m.title.clone()]);
+            preview.attachments = preview.attachments.checked_add(m.attachments.len()).context("attachment review count overflow")?;
+            preview.notes = preview.notes.checked_add(m.notes.len()).context("note review count overflow")?;
+            preview.annotations = preview.annotations.checked_add(m.annotations.len()).context("annotation review count overflow")?;
+            preview.deltas = preview.deltas.checked_add(m.deltas.len()).context("delta review count overflow")?;
+            // Review conflicts against the evolving ordered result, not
+            // merely the original target. Missing target fields may be
+            // filled by the first source and conflict with subsequent ones.
+            for (k,a,b) in scalar_pairs(&preview.metadata_after,&m.metadata){
+                if let (Some(a),Some(b))=(a,b){if a!=b{
+                    preview.conflicts.entry(k.into()).or_default().extend([a.clone(),b.clone()]);
+                }}
             }
+            for (k,b) in &m.metadata.extra{
+                if k.starts_with("lit.merge/"){continue;}
+                if let Some(a)=preview.metadata_after.extra.get(k){if a!=b{
+                    preview.conflicts.entry(format!("extra/{k}")).or_default().extend([a.clone(),b.clone()]);
+                }}
+            }
+            if target.title!=m.title{
+                preview.conflicts.entry("title".into()).or_default().extend([target.title.clone(),m.title.clone()]);
+            }
+            merge_metadata(&mut preview.metadata_after,&m.metadata,&m.id)?;
+            record_merge_receipt(&mut preview.metadata_after,&target.title,&m,&digest);
+            // Refuse oversized reviews rather than display a lossy preview.
+            ensure!(serde_json::to_vec(&preview)?.len()<=MAX_DUPLICATE_MERGE_REVIEW_BYTES,
+                "merge review exceeds byte budget; select fewer sources");
         }
-        ensure!(!preview.sources.is_empty(), "no merge sources");
-        for values in preview.conflicts.values_mut() {
-            values.sort();
-            values.dedup();
-        }
+        for values in preview.conflicts.values_mut(){values.sort();values.dedup();}
+        ensure!(serde_json::to_vec(&preview)?.len()<=MAX_DUPLICATE_MERGE_REVIEW_BYTES,"merge review exceeds byte budget");
         Ok(preview)
     }
     /// Preserve every source unit/history, even after tombstoning. Copy and verify all
     /// latest resources into target, remap references, publish target once, then
     /// tombstone sources. Conflicts preserve target values and source provenance.
     pub fn merge_duplicates(&mut self, preview: &MergePreview) -> Result<MergeReport> {
-        let mut target = self.load(&preview.target.id)?;
-        ensure!(
-            !target.deleted && target.revision == preview.target.revision,
-            "stale merge target preview"
-        );
-        let mut source_manifests = Vec::new();
-        let mut ids = BTreeSet::new();
-        ensure!(!preview.sources.is_empty(), "no merge sources");
-        let mut report = MergeReport {
-            target_id: target.id.clone(),
-            target_revision: target.revision,
-            ..Default::default()
-        };
-        for source in &preview.sources {
-            ensure!(
-                source.id != target.id && ids.insert(source.id.clone()),
-                "duplicate or target in merge list"
-            );
-            let m = self.load(&source.id)?;
-            let key = format!("lit.merge/{}", source.id);
-            if target
-                .metadata
-                .extra
-                .get(&key)
-                .is_some_and(|v| v == &source.revision.to_string())
-            {
-                ensure!(
-                    m.revision == source.revision
-                        || (m.deleted && m.revision == source.revision + 1),
-                    "previously merged source changed; review required"
-                );
-                report.already_merged.push(source.id.clone());
-                continue;
-            }
-            ensure!(
-                !m.deleted && m.revision == source.revision,
-                "stale merge source preview"
-            );
-            ensure!(
-                !target.metadata.extra.contains_key(&key),
-                "source has changed since previous merge"
-            );
+        ensure!(preview.review_version==DUPLICATE_MERGE_REVIEW_VERSION,"merge review version changed; preview again");
+        let ids=preview.sources.iter().map(|s|s.id.clone()).collect::<Vec<_>>();
+        // A serialized review is data, not authority. Reconstruct every
+        // displayed value, exact ordered metadata result and revision
+        // digest against authoritative units before writing any payload.
+        let actual=self.preview_merge(&preview.target.id,&ids)?;
+        ensure!(&actual==preview,"merge review changed; preview again");
+        let mut target=self.load(&preview.target.id)?;
+        ensure!(merge_manifest_digest(&target)?==preview.target_manifest_sha256,"merge target changed after review");
+        let mut source_manifests=Vec::new();
+        let mut report=MergeReport{target_id:target.id.clone(),target_revision:target.revision,..Default::default()};
+        for source in &preview.sources{
+            let m=self.load(&source.id)?;
+            let digest=merge_manifest_digest(&m)?;
+            ensure!(!m.deleted&&m.revision==source.revision&&preview.source_manifest_sha256.get(&m.id)==Some(&digest),"merge source changed after review");
             self.verify_unit(&m.id)?;
-            source_manifests.push(m);
+            if preview.already_merged.contains(&m.id){
+                ensure!(prior_merge_receipt(&target.metadata,&m,&digest)?,"prior merge receipt changed");
+                report.already_merged.push(m.id.clone());
+            }else{
+                source_manifests.push(m);
+            }
         }
         self.verify_unit(&target.id)?;
-        let unit = self.unit_path(&target.id)?;
-        for source in &source_manifests {
-            let src = self.unit_path(&source.id)?;
-            merge_content(&unit, &mut target, &src, source)?;
-            merge_metadata(&mut target.metadata, &source.metadata, &source.id)?;
-            if target.title != source.title {
-                target.metadata.extra.insert(
-                    format!("lit.merge-conflict/{}/title", source.id),
-                    source.title.clone(),
-                );
-            }
-            target.metadata.extra.insert(
-                format!("lit.merge/{}", source.id),
-                source.revision.to_string(),
-            );
+        let unit=self.unit_path(&target.id)?;
+        for source in &source_manifests{
+            let src=self.unit_path(&source.id)?;
+            merge_content(&unit,&mut target,&src,source)?;
             report.merged_sources.push(source.id.clone());
         }
-        if !source_manifests.is_empty() {
+        if !source_manifests.is_empty(){
+            // Publish only the exact metadata the owner reviewed, not a
+            // second merge implementation with subtly different semantics.
+            target.metadata=preview.metadata_after.clone();
             self.commit(target)?;
-            self.verify_unit(&report.target_id)?; // Never hide sources before verifying published target.
+            self.verify_unit(&report.target_id)?;
         }
-        report.target_revision = self.load(&report.target_id)?.revision;
-        // Even if a crash occurs here, all content exists in both units. Re-preview can
-        // retry the source tombstone using the merge receipt rather than recopying content.
-        let to_delete = report
-            .merged_sources
-            .iter()
-            .chain(report.already_merged.iter())
-            .cloned()
-            .collect::<Vec<_>>();
-        for id in to_delete {
-            match self.delete(&id) {
-                Ok(()) => report.tombstoned.push(id),
-                Err(e) => {
-                    report.errors.insert(id, format!("{e:#}"));
-                }
+        report.target_revision=self.load(&report.target_id)?.revision;
+        // Even if a crash occurs here, all content exists in both units.
+        // Active sources from a previously committed exact receipt may be
+        // re-reviewed for recoverable trash without a second copy.
+        let to_delete=report.merged_sources.iter().chain(report.already_merged.iter()).cloned().collect::<Vec<_>>();
+        for id in to_delete{
+            let deleted=(||->Result<()>{
+                let current=self.load(&id)?;
+                ensure!(!current.deleted&&preview.source_manifest_sha256.get(&id)==Some(&merge_manifest_digest(&current)?),
+                    "source changed after target commit; source retained for fresh review");
+                // The sole writer appends a tombstone only for this exact
+                // reviewed source head; newer source data is never hidden.
+                self.delete(&id)
+            })();
+            match deleted{
+                Ok(())=>report.tombstoned.push(id),
+                Err(e)=>{report.errors.insert(id,format!("{e:#}"));},
             }
         }
         Ok(report)
@@ -756,6 +751,47 @@ pub fn inspect_unit_directory(path: &Path) -> Result<UnitDirectoryInfo> {
         files: files.into_values().collect(),
     })
 }
+fn merge_manifest_digest(m:&UnitManifest)->Result<String>{
+    // Hash the complete deterministic semantic manifest including all
+    // attachment/note/annotation checksums and retained metadata.
+    Ok(hex::encode(Sha256::digest(serde_json::to_vec(m)?)))
+}
+fn prior_merge_receipt(target:&Metadata,source:&UnitManifest,digest:&str)->Result<bool>{
+    let key=format!("lit.merge/{}",source.id);
+    let hash_key=format!("{key}/manifest_sha256");
+    match (target.extra.get(&key),target.extra.get(&hash_key)){
+        (None,None)=>Ok(false),
+        (Some(revision),Some(sha))=>{
+            ensure!(revision==&source.revision.to_string()&&sha==digest,"source has changed since previous merge");
+            Ok(true)
+        }
+        // Older revision-only receipts cannot establish that current source
+        // bytes match the previously copied contents. Keep source active;
+        // owner may review retained history independently.
+        (Some(_),None)=>bail!("legacy partial merge receipt lacks manifest identity; source retained for manual recovery"),
+        _=>bail!("incomplete prior merge receipt; source retained"),
+    }
+}
+fn record_merge_receipt(target:&mut Metadata,target_title:&str,source:&UnitManifest,digest:&str){
+    if target_title!=source.title{
+        target.extra.insert(format!("lit.merge-conflict/{}/title",source.id),source.title.clone());
+    }
+    let key=format!("lit.merge/{}",source.id);
+    target.extra.insert(key.clone(),source.revision.to_string());
+    target.extra.insert(format!("{key}/manifest_sha256"),digest.to_owned());
+}
+fn merge_collection_memberships(target:&mut Vec<String>,source:&[String])->Result<()>{
+    // Collection authority consumes exact raw keys, not folded display
+    // names. Preserve distinct legacy keys differing only in case/spacing.
+    let mut seen=BTreeSet::new();
+    let mut kept=Vec::new();
+    for value in target.iter().chain(source.iter()){
+        ensure!(!value.trim().is_empty()&&value.len()<=4096&&!value.chars().any(char::is_control),"invalid collection membership");
+        if seen.insert(value.clone()){kept.push(value.clone());}
+    }
+    *target=kept;
+    Ok(())
+}
 fn scalar_pairs<'a>(
     target: &'a Metadata,
     source: &'a Metadata,
@@ -776,11 +812,7 @@ fn scalar_pairs<'a>(
 fn merge_metadata(target: &mut Metadata, source: &Metadata, id: &str) -> Result<()> {
     target.creators = normalized_list(std::mem::take(&mut target.creators), &source.creators, &[])?;
     target.tags = normalized_list(std::mem::take(&mut target.tags), &source.tags, &[])?;
-    target.collections = normalized_list(
-        std::mem::take(&mut target.collections),
-        &source.collections,
-        &[],
-    )?;
+    merge_collection_memberships(&mut target.collections,&source.collections)?;
     macro_rules! merge_scalar {($($f:ident),*)=>{$(match (&target.$f,&source.$f){
         (None,Some(v))=>target.$f=Some(v.clone()),
         (Some(a),Some(b)) if a!=b=>{target.extra.insert(format!("lit.merge-conflict/{id}/{}",stringify!($f)),b.clone());},
@@ -947,4 +979,137 @@ fn merge_content(
             )?);
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod duplicate_merge_review_tests{
+    use super::*;
+    fn fixture()->Result<(tempfile::TempDir,Library,String,String,String)>{
+        let t=tempfile::tempdir()?;
+        let mut l=Library::open(t.path().join("lib"))?;
+        let collection=l.create_collection(0,"Native",None)?;
+        let key=collection_membership_key(&collection)?;
+        let a=l.create_with_metadata("Target",Metadata{collections:vec!["Archive".into(),key.clone()],..Default::default()})?;
+        let b=l.create_with_metadata("First",Metadata{
+            doi:Some("10.1234/first".into()),collections:vec!["archive".into(),key],
+            extra:BTreeMap::from([("ISBN".into(),"0306406152".into())]),..Default::default()})?;
+        let c=l.create_with_metadata("Second",Metadata{
+            doi:Some("10.1234/second".into()),collections:vec!["ARCHIVE".into()],
+            extra:BTreeMap::from([("ISBN".into(),"9781861972712".into())]),..Default::default()})?;
+        let path=t.path().join("source.txt");fs::write(&path,b"synthetic immutable source evidence")?;
+        l.add_attachment(&b,&path)?;
+        let attachment=l.load(&b)?.attachments[0].id.clone();
+        l.add_annotation(&b,AnnotationInput{
+            attachment_id:attachment,kind:"highlight".into(),text:"quoted fixture".into(),comment:"retained annotation".into(),
+            page:None,timestamp_ms:None,anchor:serde_json::Value::Null,color:None})?;
+        l.add_note(&b,"retained first note")?;
+        l.add_note(&c,"retained second note")?;
+        Ok((t,l,a,b,c))
+    }
+    #[test]
+    fn duplicate_merge_reviews_all_ordered_conflicts_exact_collections_and_recoverable_units()->Result<()>{
+        let(t,mut l,a,b,c)=fixture()?;
+        let pre=[l.load(&a)?,l.load(&b)?,l.load(&c)?];
+        let inventory=pre.iter().map(|m|l.unit_inventory(&m.id,true)).collect::<Result<Vec<_>>>()?;
+        let preview=l.preview_merge(&a,&[b.clone(),c.clone()])?;
+        assert_eq!(preview.conflicts["doi"],vec!["10.1234/first","10.1234/second"]);
+        assert_eq!(preview.conflicts["extra/ISBN"],vec!["0306406152","9781861972712"]);
+        assert_eq!(preview.metadata_after.doi.as_deref(),Some("10.1234/first"));
+        assert_eq!(preview.metadata_after.extra["ISBN"],"0306406152");
+        assert_eq!(preview.metadata_after.extra[&format!("lit.merge-conflict/{c}/extra/ISBN")],"9781861972712");
+        assert_eq!(preview.metadata_after.collections[0],"Archive");
+        assert_eq!(preview.metadata_after.collections[1],pre[0].metadata.collections[1]);
+        assert_eq!(preview.metadata_after.collections[2..],["archive","ARCHIVE"]);
+        let reversed=l.preview_merge(&a,&[c.clone(),b.clone()])?;
+        assert_eq!(reversed.metadata_after.doi.as_deref(),Some("10.1234/second"));
+        assert_ne!(reversed,preview);
+        // Serialized review must equal the complete current prospective plan.
+        // Tampering visible conflicts/counts, metadata, hashes or source order
+        // creates no payloads/revisions and cannot hide either source.
+        let mut forged=preview.clone();forged.conflicts.clear();
+        assert!(l.merge_duplicates(&forged).is_err());
+        let mut forged=preview.clone();forged.metadata_after.collections.clear();
+        assert!(l.merge_duplicates(&forged).is_err());
+        let mut forged=preview.clone();forged.source_manifest_sha256.insert(b.clone(),"0".repeat(64));
+        assert!(l.merge_duplicates(&forged).is_err());
+        let mut forged=preview.clone();forged.sources.reverse();
+        assert!(l.merge_duplicates(&forged).is_err());
+        for (m,inv) in pre.iter().zip(inventory.iter()){
+            assert_eq!(l.load(&m.id)?,*m);assert_eq!(l.unit_inventory(&m.id,true)?,*inv);
+        }
+        let roundtrip:MergePreview=serde_json::from_slice(&serde_json::to_vec(&preview)?)?;
+        let report=l.merge_duplicates(&roundtrip)?;
+        assert_eq!(report.tombstoned,vec![b.clone(),c.clone()]);
+        let merged=l.load(&a)?;
+        assert_eq!(merged.metadata,preview.metadata_after);
+        assert_eq!(merged.attachments.len(),1);
+        assert_eq!(merged.notes.len(),2);
+        assert_eq!(merged.annotations[0].attachment_id,merged.attachments[0].id);
+        assert_eq!(fs::read(l.verified_attachment_path(&a,&merged.attachments[0].id)?)?,b"synthetic immutable source evidence");
+        for m in &pre[1..]{
+            assert!(l.load(&m.id)?.deleted);
+            assert_eq!(l.load_revision(&m.id,m.revision)?,*m);
+            l.verify_unit(&m.id)?;
+        }
+        l.verify_unit(&a)?;
+        l.rebuild_index()?;
+        assert_eq!(l.list()?.iter().map(|m|m.id.as_str()).collect::<Vec<_>>(),vec![a.as_str()]);
+        assert_eq!(l.search("retained second note")?[0].id,a);
+        // A single exported source unit alone supplies original metadata,
+        // original bytes and the historical restoration needed to rebuild.
+        let package=t.path().join("source.lit");
+        l.export_lit(&b,&package)?;
+        let mut restored=Library::open(t.path().join("independent"))?;
+        assert_eq!(restored.import_lit(&package)?,b);
+        assert!(restored.load(&b)?.deleted);
+        assert_eq!(restored.load_revision(&b,pre[1].revision)?,pre[1]);
+        restored.restore_revision(&b,pre[1].revision)?;
+        restored.rebuild_index()?;
+        restored.verify_unit(&b)?;
+        restored.verify_index()?;
+        assert_eq!(restored.search("retained first note")?[0].id,b);
+        assert_eq!(restored.load(&b)?.metadata,pre[1].metadata);
+        assert_eq!(fs::read(restored.verified_attachment_path(&b,&pre[1].attachments[0].id)?)?,b"synthetic immutable source evidence");
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_merge_interrupted_exact_receipt_retries_without_recopy_and_legacy_stays_live()->Result<()>{
+        let(_t,mut l,a,b,c)=fixture()?;
+        let original=l.load(&b)?;
+        let preview=l.preview_merge(&a,&[b.clone()])?;
+        // Simulate the durable interruption boundary: exact target revision
+        // committed and verified, source tombstone never started.
+        let mut target=l.load(&a)?;
+        let unit=l.unit_path(&a)?;let source=l.unit_path(&b)?;
+        merge_content(&unit,&mut target,&source,&original)?;
+        target.metadata=preview.metadata_after.clone();
+        l.commit(target)?;
+        l.verify_unit(&a)?;
+        assert!(!l.load(&b)?.deleted);
+        let published=l.load(&a)?;
+        let retry=l.preview_merge(&a,&[b.clone()])?;
+        assert_eq!(retry.already_merged,vec![b.clone()]);
+        assert_eq!((retry.attachments,retry.notes,retry.annotations,retry.deltas),(0,0,0,0));
+        let report=l.merge_duplicates(&retry)?;
+        assert_eq!(report.already_merged,vec![b.clone()]);
+        assert!(report.merged_sources.is_empty());
+        assert_eq!(l.load(&a)?,published);
+        assert!(l.load(&b)?.deleted);
+        assert_eq!(l.load_revision(&b,original.revision)?,original);
+        // A genuine edit after review must retain the newer source.
+        let stale=l.preview_merge(&a,&[c.clone()])?;
+        l.add_note(&c,"new source revision after review")?;
+        assert!(l.merge_duplicates(&stale).is_err());
+        assert_eq!(l.load(&a)?,published);
+        assert!(!l.load(&c)?.deleted);
+        // A history receipt created by older releases that only binds a
+        // revision number is not proof of exact content. Do not hide source.
+        let mut existing=l.load(&a)?;
+        existing.metadata.extra.insert(format!("lit.merge/{c}"),l.load(&c)?.revision.to_string());
+        l.commit(existing)?;
+        assert!(l.preview_merge(&a,&[c.clone()]).is_err());
+        assert!(!l.load(&c)?.deleted);
+        Ok(())
+    }
 }
