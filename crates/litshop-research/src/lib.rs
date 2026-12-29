@@ -1,5 +1,7 @@
 //! In-process native research tools. No HTTP, MCP, bearer, or external process authority.
 use anyhow::{anyhow, bail, ensure, Context, Result};
+pub mod tool_runtime;
+use tool_runtime::{ToolId,ToolSelection,LiteratureInvocation};
 mod scope;
 pub use scope::{ResearchScopeRequest,MAX_RESEARCH_SCOPE_ITEMS,MAX_RESEARCH_SCOPE_COLLECTIONS};
 use scope::{GrantedScope,EffectiveScope};
@@ -47,7 +49,7 @@ impl Host{
 }
 #[derive(Clone)]
 pub struct ResearchHost(Arc<Host>);
-pub struct ResearchGrantReview{host:Arc<Host>,write:bool,label:String,scope:GrantedScope,defs:Vec<Value>,deadline:Instant}
+pub struct ResearchGrantReview{host:Arc<Host>,write:bool,label:String,scope:GrantedScope,selection:ToolSelection,defs:Vec<Value>,deadline:Instant}
 impl ResearchGrantReview{
     pub fn scope(&self)->&'static str{self.scope.scope_name(self.write)}
     pub fn session_label(&self)->&str{&self.label}
@@ -95,20 +97,10 @@ impl ResearchHost{
     }
     fn prepare_review(&self,write:bool,session_label:&str,scope:GrantedScope,names:Option<&BTreeSet<String>>)->Result<ResearchGrantReview>{
         self.0.current()?;ensure!(!session_label.trim().is_empty()&&session_label.len()<=128&&!session_label.chars().any(char::is_control),"invalid research session label");
-        let mut defs=catalog(write,scope.is_library());
-        if let Some(names)=names{
-            ensure!(!names.is_empty()&&names.len()<=64&&names.iter().all(|n|defs.iter().any(|d|d["name"].as_str()==Some(n.as_str()))),"native tool selection is empty or unavailable");
-            defs.retain(|d|d["name"].as_str().is_some_and(|n|names.contains(n)));
-            // Metadata edits and creation also accept tags. Disabling the
-            // tag tool must not be bypassed through overlapping fields.
-            if !names.contains("update_tags"){
-                for d in defs.iter_mut().filter(|d|matches!(d["name"].as_str(),Some("update_item"|"add_item"))){
-                    d["inputSchema"]["properties"].as_object_mut().expect("catalog object").remove("tags");
-                }
-            }
-        }
-        let write=defs.iter().any(|d|d["name"].as_str().is_some_and(is_write_tool));
-        Ok(ResearchGrantReview{host:self.0.clone(),write,label:session_label.into(),scope,defs,deadline:Instant::now()+Duration::from_secs(180)})
+        let selection=ToolSelection::prepare(write,scope.is_library(),names)?;
+        let defs=selection.definitions();
+        let write=selection.write();
+        Ok(ResearchGrantReview{host:self.0.clone(),write,label:session_label.into(),scope,selection,defs,deadline:Instant::now()+Duration::from_secs(180)})
     }
     pub fn issue(&self,review:ResearchGrantReview,approved:bool)->Result<NativeResearchLease>{
         ensure!(approved&&Arc::ptr_eq(&self.0,&review.host)&&Instant::now()<review.deadline,"explicit current research approval required");
@@ -119,13 +111,13 @@ impl ResearchHost{
         let id=uuid::Uuid::new_v4().to_string();
         self.0.audit(&id,"consent",if review.write{"read_write"}else{"read_only"})?;
         let defs=review.defs;
-        let names:Vec<String>=defs.iter().map(|v|v["name"].as_str().expect("catalog name").to_owned()).collect();
+        let names=review.selection.names();
         for name in &names{self.0.audit(&id,name,"consent_granted")?;}
         ensure!(Instant::now()<review.deadline,"research review expired recording exact tools");
-        Ok(NativeResearchLease{authority:Arc::new(Authority{host:self.0.clone(),id,write:review.write,scope:review.scope,names:names.iter().cloned().collect(),deadline:Instant::now()+Duration::from_secs(3600),live:Mutex::new(true)}),defs,names})
+        Ok(NativeResearchLease{authority:Arc::new(Authority{host:self.0.clone(),id,write:review.write,scope:review.scope,selection:review.selection,deadline:Instant::now()+Duration::from_secs(3600),live:Mutex::new(true)}),defs,names})
     }
 }
-struct Authority{host:Arc<Host>,id:String,write:bool,scope:GrantedScope,names:BTreeSet<String>,deadline:Instant,live:Mutex<bool>}
+struct Authority{host:Arc<Host>,id:String,write:bool,scope:GrantedScope,selection:ToolSelection,deadline:Instant,live:Mutex<bool>}
 impl Authority{
     fn check(&self,live:bool)->Result<()>{ensure!(live&&Instant::now()<self.deadline,"research authorization expired");self.host.current()}
 }
@@ -145,9 +137,10 @@ impl NativeResearchLease{
     }
     pub fn call_tool(&self,name:&str,args:&Value)->Result<Value>{
         let a=&self.authority;
-        ensure!(a.names.contains(name)&&args.is_object()&&serde_json::to_vec(args)?.len()<=CAP,"native tool denied");
+        let id=a.selection.resolve(name)?;
+        ensure!(args.is_object(),"native tool denied");
         {let l=a.live.lock().map_err(|_|anyhow!("authorization unavailable"))?;a.check(*l)?;a.host.audit(&a.id,name,"request")?;}
-        let result=self.run(name,args);
+        let result=a.selection.validate(id,args).and_then(|call|self.run(call));
         let l=a.live.lock().map_err(|_|anyhow!("authorization unavailable"))?;
         a.check(*l)?;
         a.host.audit(&a.id,name,if result.is_ok(){"result_prepared"}else{"denied_or_error"})?;
@@ -175,13 +168,14 @@ impl NativeResearchLease{
         a.check(*l)?;
         Ok(v)
     }
-    fn run(&self,name:&str,args:&Value)->Result<(Value,Vec<UnitManifest>,Option<ReadWitness>)>{
+    fn run(&self,call:LiteratureInvocation<'_>)->Result<(Value,Vec<UnitManifest>,Option<ReadWitness>)>{
+        let (tool,args)=call.into_parts();
         let a=&self.authority;
         let r=LibraryReader::open(&a.host.root)?;
         let scope=a.scope.effective(&r)?;
-        match name{
-            "search_library"=>{
-                keys(args,&["query"])?;let q=string(args,"query",1024)?;
+        match tool{
+            ToolId::SearchLibrary=>{
+                let q=string(args,"query",1024)?;
                 ensure!(!q.trim().is_empty(),"query is empty");
                 if scope.is_empty(){return Ok((json!({"items":[],"limit":32}),vec![],None));}
                 let ids=scope.ids.map(|ids|ids.iter().cloned().collect::<Vec<_>>());
@@ -198,11 +192,10 @@ impl NativeResearchLease{
                 let data=json!({"items":manifests.iter().map(|m|json!({"id":m.id,"title":trunc(&m.title,8192),"revision":m.revision})).collect::<Vec<_>>(),"limit":32});
                 verify_current(&r,&scope,&manifests)?;Ok((data,manifests,None))
             }
-            "get_item"=>{
-                keys(args,&["id"])?;let m=exact(&r,&scope,&string(args,"id",128)?)?;let data=project(&m);verify_current(&r,&scope,std::slice::from_ref(&m))?;Ok((data,vec![m],None))
+            ToolId::GetItem=>{
+                let m=exact(&r,&scope,&string(args,"id",128)?)?;let data=project(&m);verify_current(&r,&scope,std::slice::from_ref(&m))?;Ok((data,vec![m],None))
             }
-            "get_verified_excerpt"=>{
-                keys(args,&["id","expected_revision","kind","source_id","comment","offset","length"])?;
+            ToolId::GetVerifiedExcerpt=>{
                 let id=string(args,"id",128)?;
                 let revision=positive(args,"expected_revision")?;
                 let offset=args["offset"].as_u64().context("byte offset required")?;
@@ -220,10 +213,8 @@ impl NativeResearchLease{
                 let snap=r.capture_agent_source_exact(&selection,approved,keys)?;
                 Ok((serde_json::to_value(&snap)?,vec![],Some(ReadWitness::Source(snap))))
             }
-            "get_attachment_info"|"get_attachment_excerpt"=>{
-                let excerpt=name=="get_attachment_excerpt";
-                let allowed:&[&str]=if excerpt{&["id","expected_revision","attachment_id","version","sha256","segment","offset","length"]}else{&["id","expected_revision","attachment_id","version","sha256"]};
-                keys(args,allowed)?;
+            ToolId::GetAttachmentInfo|ToolId::GetAttachmentExcerpt=>{
+                let excerpt=tool==ToolId::GetAttachmentExcerpt;
                 let id=string(args,"id",128)?;
                 scope.ensure_id(&id)?;
                 let revision=positive(args,"expected_revision")?;
@@ -247,10 +238,10 @@ impl NativeResearchLease{
                     Ok((serde_json::to_value(&snapshot)?,vec![],Some(ReadWitness::AttachmentInfo(id,snapshot))))
                 }
             }
-            "add_note"|"update_tags"|"update_item"|"add_item"=>{
-                ensure!(a.write&&a.names.contains(name),"write not approved");
-                ensure!(!matches!(name,"update_item"|"add_item")||args.get("tags").is_none()||a.names.contains("update_tags"),"tag replacement tool not approved");
-                let request=plan(a.clone(),&r,&scope,name,args)?;
+            ToolId::AddNote|ToolId::UpdateTags|ToolId::UpdateItem|ToolId::AddItem=>{
+                ensure!(a.write&&a.selection.contains(tool),"write not approved");
+                ensure!(!matches!(tool,ToolId::UpdateItem|ToolId::AddItem)||args.get("tags").is_none()||a.selection.contains(ToolId::UpdateTags),"tag replacement tool not approved");
+                let request=plan(a.clone(),&r,&scope,tool,args)?;
                 let intended_id=request.id.clone();
                 let intended_revision=request.expected.map(|(r,_)|r.checked_add(1).context("revision overflow")).transpose()?.unwrap_or(1);
                 let result=(a.host.handler)(request)?;
@@ -267,7 +258,6 @@ impl NativeResearchLease{
                 ensure!(m.revision==intended_revision,"native write changed after commit");
                 Ok((json!({"id":m.id,"revision":m.revision,"committed":true}),vec![m],None))
             }
-            _=>bail!("unsupported tool"),
         }
     }
 }
@@ -298,17 +288,16 @@ fn project(m:&UnitManifest)->Value{
         "attachments":m.attachments.iter().take(32).map(|x|json!({"id":x.id,"file_name":trunc(&x.file_name,512),"media_type":x.media_type,"version":x.version,"sha256":x.sha256,"size":x.size})).collect::<Vec<_>>(),
         "notes_count":m.notes.len(),"annotations_count":m.annotations.len(),"attachments_count":m.attachments.len()})
 }
-fn keys(args:&Value,allowed:&[&str])->Result<()>{ensure!(args.as_object().is_some_and(|m|m.keys().all(|k|allowed.contains(&k.as_str()))),"unknown argument");Ok(())}
 fn string(a:&Value,k:&str,limit:usize)->Result<String>{let s=a[k].as_str().context("invalid text argument")?;ensure!(s.len()<=limit&&!s.contains('\0'),"invalid text length");Ok(s.to_owned())}
 fn positive(a:&Value,key:&str)->Result<u64>{let v=a[key].as_u64().context("invalid positive integer argument")?;ensure!(v>0,"integer must be positive");Ok(v)}
 fn tags(a:&Value)->Result<Vec<String>>{let list=a["tags"].as_array().context("invalid tags")?;ensure!(list.len()<=128,"tag count");list.iter().map(|v|{let s=v.as_str().context("invalid tag")?;ensure!(!s.trim().is_empty()&&s.len()<=256&&!s.chars().any(char::is_control),"invalid tag");Ok(s.to_owned())}).collect()}
 enum Edit{Note(String),Fields(Option<String>,Metadata),Create(String,Metadata)}
-pub struct ResearchWriteRequest{authority:Arc<Authority>,tool:String,id:Option<String>,expected:Option<(u64,[u8;32])>,edit:Edit,review:Value,deadline:Instant}
+pub struct ResearchWriteRequest{authority:Arc<Authority>,tool:ToolId,id:Option<String>,expected:Option<(u64,[u8;32])>,edit:Edit,review:Value,deadline:Instant}
 impl ResearchWriteRequest{
     pub fn review(&self)->&Value{&self.review}
     pub fn apply(self,library:&mut Library)->Result<Value>{
         let a=&self.authority;let l=a.live.lock().map_err(|_|anyhow!("authorization unavailable"))?;
-        a.check(*l)?;ensure!(a.write&&a.names.contains(&self.tool)&&Instant::now()<self.deadline&&library.root()==a.host.root,"stale native write review");
+        a.check(*l)?;ensure!(a.write&&a.selection.contains(self.tool)&&Instant::now()<self.deadline&&library.root()==a.host.root,"stale native write review");
         let reader=LibraryReader::open(&a.host.root)?;
         let live=a.scope.effective(&reader)?;
         if let Some(id)=&self.id{
@@ -320,7 +309,7 @@ impl ResearchWriteRequest{
         }else{ensure!(a.scope.is_library(),"creation requires whole-library approval");}
         ensure!(a.scope.effective(&reader)?.live_keys==live.live_keys,"live collection scope changed after review");
         a.check(*l)?;
-        a.host.audit(&a.id,&self.tool,"native_apply_approved")?;
+        a.host.audit(&a.id,self.tool.name(),"native_apply_approved")?;
         // The audit fsync may block. Repeat the exact current authority check
         // immediately afterward, before invoking the sole native writer.
         let final_scope=a.scope.effective(&reader)?;
@@ -339,7 +328,7 @@ impl ResearchWriteRequest{
             Edit::Create(title,meta)=>library.create_with_metadata(&title,meta)?,
         };
         let m=library.load(&id)?;
-        a.host.audit(&a.id,&self.tool,"committed")?;
+        a.host.audit(&a.id,self.tool.name(),"committed")?;
         Ok(json!({"id":m.id,"revision":m.revision,"committed":true}))
     }
 }
@@ -349,10 +338,10 @@ fn patch(a:&Value,m:&mut Metadata)->Result<()>{
     }
     if a.get("tags").is_some(){m.tags=tags(a)?;}Ok(())
 }
-fn plan(a:Arc<Authority>,r:&LibraryReader,scope:&EffectiveScope<'_>,name:&str,args:&Value)->Result<ResearchWriteRequest>{
-    let (id,expected,edit,review)=if name=="add_item"{
+fn plan(a:Arc<Authority>,r:&LibraryReader,scope:&EffectiveScope<'_>,tool:ToolId,args:&Value)->Result<ResearchWriteRequest>{
+    let name=tool.name();
+    let (id,expected,edit,review)=if tool==ToolId::AddItem{
         ensure!(a.scope.is_library(),"creation requires whole-library approval");
-        keys(args,&["title","doi","date","publication","item_type","abstract_text","tags"])?;
         let title=string(args,"title",8192)?;ensure!(!title.trim().is_empty(),"title required");
         let mut meta=Metadata::default();patch(args,&mut meta)?;
         (None,None,Edit::Create(title,meta),json!({"action":name,"new":args}))
@@ -360,10 +349,10 @@ fn plan(a:Arc<Authority>,r:&LibraryReader,scope:&EffectiveScope<'_>,name:&str,ar
         let id=string(args,"id",128)?;let m=exact(r,scope,&id)?;
         let rev=args["expected_revision"].as_u64().context("expected revision required")?;
         ensure!(rev==m.revision,"stale item");
-        let edit=match name{
-            "add_note"=>{keys(args,&["id","expected_revision","text"])?;let text=string(args,"text",65536)?;ensure!(!text.trim().is_empty(),"note required");Edit::Note(text)}
-            "update_tags"=>{keys(args,&["id","expected_revision","tags"])?;let mut meta=m.metadata.clone();meta.tags=tags(args)?;Edit::Fields(None,meta)}
-            "update_item"=>{keys(args,&["id","expected_revision","title","doi","date","publication","item_type","abstract_text","tags"])?;ensure!(args.as_object().unwrap().len()>2,"no metadata fields provided");let mut meta=m.metadata.clone();patch(args,&mut meta)?;let title=if args.get("title").is_some(){let t=string(args,"title",8192)?;ensure!(!t.trim().is_empty(),"title required");Some(t)}else{None};Edit::Fields(title,meta)}
+        let edit=match tool{
+            ToolId::AddNote=>{let text=string(args,"text",65536)?;ensure!(!text.trim().is_empty(),"note required");Edit::Note(text)}
+            ToolId::UpdateTags=>{let mut meta=m.metadata.clone();meta.tags=tags(args)?;Edit::Fields(None,meta)}
+            ToolId::UpdateItem=>{ensure!(args.as_object().unwrap().len()>2,"no metadata fields provided");let mut meta=m.metadata.clone();patch(args,&mut meta)?;let title=if args.get("title").is_some(){let t=string(args,"title",8192)?;ensure!(!t.trim().is_empty(),"title required");Some(t)}else{None};Edit::Fields(title,meta)}
             _=>bail!("unsupported mutation"),
         };
         let mut old=json!({"title":m.title,"tags":m.metadata.tags,"doi":m.metadata.doi,"date":m.metadata.date,"publication":m.metadata.publication,"item_type":m.metadata.item_type,"abstract_text":m.metadata.abstract_text});
@@ -372,33 +361,12 @@ fn plan(a:Arc<Authority>,r:&LibraryReader,scope:&EffectiveScope<'_>,name:&str,ar
         (Some(id),Some((rev,digest(&m)?)),edit,review)
     };
     ensure!(serde_json::to_vec(&review)?.len()<=CAP,"review too large");
-    Ok(ResearchWriteRequest{authority:a,tool:name.into(),id,expected,edit,review,deadline:Instant::now()+Duration::from_secs(120)})
+    Ok(ResearchWriteRequest{authority:a,tool,id,expected,edit,review,deadline:Instant::now()+Duration::from_secs(120)})
 }
-fn is_write_tool(name:&str)->bool{matches!(name,"add_note"|"update_tags"|"update_item"|"add_item")}
-fn tool(name:&str,desc:&str,props:Value,required:&[&str])->Value{json!({"name":name,"description":desc,"inputSchema":{"type":"object","properties":props,"required":required,"additionalProperties":false}})}
 /// Read-only public catalog for the native settings view. These schemas
 /// describe possible capabilities; they carry no library scope or authority.
-pub fn research_tool_catalog(write:bool,whole_library:bool)->Vec<Value>{catalog(write,whole_library)}
-fn catalog(write:bool,whole_library:bool)->Vec<Value>{
-    let id=json!({"type":"string","maxLength":128});
-    let rev=json!({"type":"integer","minimum":1});
-    let tags=json!({"type":"array","maxItems":128,"items":{"type":"string","maxLength":256}});
-    let mut out=vec![
-        tool("search_library","Search visible literature and sources; bounded 32 results.",json!({"query":{"type":"string","maxLength":1024}}),&["query"]),
-        tool("get_item","Read verified current literature metadata, notes and annotations, without paths.",json!({"id":id}),&["id"]),
-        tool("get_verified_excerpt","Read byte-exact bounded UTF-8 excerpt from title, abstract, note or annotation at current revision; no arbitrary paths. Use source_id for note/annotation, comment to select annotation comment.",json!({"id":id,"expected_revision":rev,"kind":{"type":"string","enum":["title","abstract","note","annotation"]},"source_id":id,"comment":{"type":"boolean"},"offset":{"type":"integer","minimum":0},"length":{"type":"integer","minimum":1,"maximum":65536}}),&["id","expected_revision","kind","offset","length"]),
-        tool("get_attachment_info","Inspect exact attachment at current item revision, version and SHA-256. Verify source type, available segments and extraction coverage; no paths. A missing extractor or unsupported source is reported with explicit availability, never invented.",json!({"id":id,"expected_revision":rev,"attachment_id":id,"version":rev,"sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"}}),&["id","expected_revision","attachment_id","version","sha256"]),
-        tool("get_attachment_excerpt","Read verified bounded UTF-8 attachment text at exact current revision, attachment version and source SHA-256. Segment is one-based page/chapter/section/cue when required; byte offset and length refer to the extracted text, not the binary source. Report actual source kind and coverage; no invented quotes or arbitrary paths.",json!({"id":id,"expected_revision":rev,"attachment_id":id,"version":rev,"sha256":{"type":"string","pattern":"^[0-9a-f]{64}$"},"segment":rev,"offset":{"type":"integer","minimum":0},"length":{"type":"integer","minimum":1,"maximum":65536}}),&["id","expected_revision","attachment_id","version","sha256","offset","length"]),
-    ];
-    if write{
-        out.push(tool("add_note","Propose exact note write; native confirmation required.",json!({"id":id,"expected_revision":rev,"text":{"type":"string","maxLength":65536}}),&["id","expected_revision","text"]));
-        out.push(tool("update_tags","Propose replacing tags; native confirmation required.",json!({"id":id,"expected_revision":rev,"tags":tags}),&["id","expected_revision","tags"]));
-        let mut fields=json!({"title":{"type":"string","maxLength":8192},"tags":tags});
-        for k in ["doi","date","publication","item_type","abstract_text"]{fields[k]=json!({"type":["string","null"],"maxLength":8192});}
-        if whole_library{out.push(tool("add_item","Propose adding literature; native confirmation required.",fields.clone(),&["title"]));}
-        fields["id"]=id;fields["expected_revision"]=rev;
-        out.push(tool("update_item","Propose metadata/title change at exact revision; native confirmation required.",fields,&["id","expected_revision"]));
-    }out
+pub fn research_tool_catalog(write:bool,whole_library:bool)->Vec<Value>{
+    ToolSelection::prepare(write,whole_library,None).expect("built-in catalog is valid").definitions()
 }
 
 #[cfg(test)]
@@ -410,6 +378,61 @@ mod tests{
         let mut lib=Library::open(&root)?;
         let id=lib.create_with_metadata("Native paper",Metadata{abstract_text:Some("原始摘要".into()),extra:std::collections::BTreeMap::from([("secret".into(),"/private/location".into())]),..Default::default()})?;
         Ok((tmp,Arc::new(Mutex::new(lib)),id,root))
+    }
+    #[test]
+    fn native_and_xml_transport_share_exact_registry_and_writer_admission()->Result<()>{
+        use litshop_plugins::research_xml::{parse_tool_call,XML_LITERATURE_TOOLS};
+        let (_tmp,lib,id,root)=initialized()?;
+        let count=Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let calls=count.clone();
+        let writer=lib.clone();
+        let host=ResearchHost::new(root,move|request|{
+            calls.fetch_add(1,Ordering::SeqCst);
+            // Explicit denial in the native writer callback applies to both
+            // wire formats, and only valid reviewed inputs reach it.
+            assert_eq!(request.review()["action"],"add_note");
+            let _writer=writer.lock().unwrap();
+            bail!("user denied")
+        })?;
+        let all=research_tool_catalog(true,true);
+        let names=all.iter().map(|d|d["name"].as_str().unwrap()).collect::<BTreeSet<_>>();
+        assert_eq!(names,XML_LITERATURE_TOOLS.iter().copied().collect());
+        let granted=BTreeSet::from(["get_item".to_owned(),"add_note".to_owned()]);
+        let lease=host.issue(host.prepare_restricted(true,"wire test",None,&granted)?,true)?;
+        let allowed=lease.tool_names().iter().map(String::as_str).collect::<Vec<_>>();
+        fn xml(name:&str,args:&Value)->String{
+            let raw=args.to_string().replace('&',"&amp;").replace('<',"&lt;").replace('>',"&gt;").replace('"',"&quot;").replace('\'',"&apos;");
+            format!("<tool_call name=\"{name}\" id=\"test-1\"><arguments>{raw}</arguments></tool_call>")
+        }
+        let args=json!({"id":id});
+        let parsed=parse_tool_call(&xml("get_item",&args),&allowed)?.context("XML tool frame")?;
+        assert_eq!(lease.call_tool("get_item",&args)?,lease.call_tool(&parsed.name,&parsed.arguments)?);
+        for args in [
+            json!({"id":id,"expected_revision":1,"text":"", "unknown":"denied"}),
+            json!({"id":id,"expected_revision":1,"text":false}),
+            json!({"id":id,"expected_revision":1,"text":"甲".repeat(21846)}),
+        ]{
+            assert!(lease.call_tool("add_note",&args).is_err());
+            if let Ok(Some(parsed))=parse_tool_call(&xml("add_note",&args),&allowed){
+                assert!(lease.call_tool(&parsed.name,&parsed.arguments).is_err());
+            }
+        }
+        assert_eq!(count.load(Ordering::SeqCst),0);
+        let denied=json!({"id":id,"expected_revision":1,"text":"reviewed"});
+        assert!(lease.call_tool("add_note",&denied).is_err());
+        let parsed=parse_tool_call(&xml("add_note",&denied),&allowed)?.context("XML write frame")?;
+        assert!(lease.call_tool(&parsed.name,&parsed.arguments).is_err());
+        assert_eq!(count.load(Ordering::SeqCst),2);
+        assert_eq!(lib.lock().unwrap().load(&id)?.revision,1);
+        assert!(parse_tool_call(&xml("update_tags",&json!({"id":id,"expected_revision":1,"tags":[]})),&allowed).is_err());
+        assert!(lease.call_tool("update_tags",&json!({"id":id,"expected_revision":1,"tags":[]})).is_err());
+        // Duplicate keys are rejected in the XML transport before Value is
+        // constructed. The ACP strict JSON decoder applies its own parser.
+        let duplicate=r#"<tool_call name="get_item" id="test-2"><arguments>{&quot;id&quot;:&quot;first&quot;,&quot;id&quot;:&quot;second&quot;}</arguments></tool_call>"#;
+        assert!(parse_tool_call(duplicate,&allowed).is_err());
+        lease.revoke()?;
+        assert!(lease.call_tool("get_item",&args).is_err());
+        Ok(())
     }
     #[test]
     fn native_session_consent_and_exact_direct_read()->Result<()>{

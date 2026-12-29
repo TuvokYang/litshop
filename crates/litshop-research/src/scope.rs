@@ -334,8 +334,10 @@ verified")?;
         let lease=host.issue(host.prepare_scoped(false,"Late read scope",ResearchScopeRequest::Collections{keys:ids(&[&key])})?,true)?;
         // Prepare a real read, then change only the stable collection
         // definition before the exact late-release verification step.
-        let (_,manifests,_)=lease.run("get_item",&json!({"id":id}))?;
-        let (_,_,source)=lease.run("get_verified_excerpt",&json!({"id":id,"expected_revision":1,"kind":"title","offset":0,"length":1}))?;
+        let (_,manifests,_)=lease.run(lease.authority.selection.validate(
+            crate::tool_runtime::ToolId::GetItem,&json!({"id":id}))?)?;
+        let (_,_,source)=lease.run(lease.authority.selection.validate(
+            crate::tool_runtime::ToolId::GetVerifiedExcerpt,&json!({"id":id,"expected_revision":1,"kind":"title","offset":0,"length":1}))?)?;
         assert_eq!(manifests[0].revision,1);
         lib.delete_collection(1,&collection)?;
         assert_eq!(lib.load(&id)?.revision,1);
