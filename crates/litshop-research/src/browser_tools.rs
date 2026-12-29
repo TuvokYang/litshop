@@ -1,18 +1,23 @@
 //! Read-only native tools for one owner-shared browser snapshot. Browser
 //! transport credentials are never available to this module or to ACP.
-//! No browser navigation, clicks, HTML, arbitrary scripts or network access.
+//! Optional navigation is only a bounded visible-link handoff to the same
+//! selected extension tab, independently reviewed by the desktop owner and
+//! explicitly confirmed in the extension. No hidden navigation or scripts.
 use anyhow::{anyhow, ensure, Context, Result};
 use litshop_capture::browser_session::{BrowserPage, BrowserSelection};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::{
     collections::BTreeSet,
-    sync::atomic::{AtomicBool, AtomicUsize, Ordering},
+    sync::{Arc,Mutex,atomic::{AtomicBool, AtomicUsize, Ordering}},
     time::{Duration, Instant},
 };
 
 pub const LIST_TOOL: &str = "list_selected_browser_page";
 pub const READ_TOOL: &str = "read_selected_browser_page";
+pub const IDENTIFIERS_TOOL:&str="find_selected_browser_identifiers";
+pub const LINKS_TOOL:&str="list_selected_browser_links";
+pub const NAVIGATION_TOOL:&str="request_selected_browser_navigation";
 const MAX_TEXT_BYTES: usize = 64 * 1024;
 const MAX_CHUNK_BYTES: usize = 8192;
 const MAX_CALLS: usize = 32;
@@ -20,7 +25,7 @@ const REVIEW_LIFETIME: Duration = Duration::from_secs(300);
 const LEASE_LIFETIME: Duration = Duration::from_secs(30 * 60);
 const ACTION_LIFETIME: Duration = Duration::from_secs(90);
 
-pub fn definitions() -> [Value; 2] {
+pub fn definitions() -> [Value; 5] {
     [
         json!({
             "name":LIST_TOOL,
@@ -36,6 +41,9 @@ pub fn definitions() -> [Value; 2] {
                     "max_bytes":{"type":"integer","minimum":1,"maximum":MAX_CHUNK_BYTES}
                 }}
         }),
+        json!({"name":IDENTIFIERS_TOOL,"description":"Return up to 32 literal DOI, modern arXiv and PMID candidates from the reviewed text snapshot, with exact UTF-8 byte offsets. No web requests, verification, import or page text. Each disclosure requires owner approval.","inputSchema":{"type":"object","additionalProperties":false,"properties":{}}}),
+        json!({"name":LINKS_TOOL,"description":"List bounded literal same-origin links explicitly shared from one visible page, after owner disclosure review. These are untrusted link candidates, not verified references or navigation authority.","inputSchema":{"type":"object","additionalProperties":false,"properties":{}}}),
+        json!({"name":NAVIGATION_TOOL,"description":"Request a single owner-reviewed visible-link handoff on the one shared tab. Only the exact link_id is accepted. Owner also must confirm in the extension. A pending handoff is not navigation or page-load success.","inputSchema":{"type":"object","additionalProperties":false,"required":["link_id"],"properties":{"link_id":{"type":"string","pattern":"^L([1-9]|1[0-6])$"}}}}),
     ]
 }
 
@@ -95,7 +103,8 @@ pub struct BrowserToolLease {
     definitions: Vec<Value>,
     label: String,
     deadline: Instant,
-    revoked: AtomicBool,
+    revoked: Arc<AtomicBool>,
+    navigation_action:Mutex<Option<String>>,
     calls: AtomicUsize,
     owner: Box<OwnerReview>,
 }
@@ -138,7 +147,7 @@ fn page_digest(page: &BrowserPage) -> Result<String> {
     // or guessed identifier. The raw tab/session identifiers stay local.
     let bytes = serde_json::to_vec(&json!({
         "generation":page.generation(),"tab_id":page.tab_id(),"origin":page.origin(),
-        "title":page.title(),"text":page.text()
+        "title":page.title(),"text":page.text(),"navigation_source":page.navigation_source(),"navigation_links":page.navigation_links()
     }))?;
     Ok(format!("{:x}", Sha256::digest(bytes)))
 }
@@ -170,9 +179,10 @@ impl BrowserToolReview {
         ensure!(
             !selected.is_empty()
                 && selected.len() == selected_tools.len()
-                && selected.iter().all(|n| matches!(*n, LIST_TOOL | READ_TOOL)),
+                && selected.iter().all(|n| matches!(*n, LIST_TOOL | READ_TOOL|IDENTIFIERS_TOOL|LINKS_TOOL|NAVIGATION_TOOL)),
             "invalid browser tool selection"
         );
+        ensure!(!selected.iter().any(|n|matches!(*n,LINKS_TOOL|NAVIGATION_TOOL))||selection.page().navigation_supported(),"selected snapshot does not support navigation handoff");
         let digest = page_digest(selection.page())?;
         exact_page(&selection, &digest)?;
         let definitions = definitions()
@@ -226,7 +236,8 @@ impl BrowserToolReview {
             definitions: self.definitions,
             label: self.label,
             deadline: Instant::now() + LEASE_LIFETIME,
-            revoked: AtomicBool::new(false),
+            revoked: Arc::new(AtomicBool::new(false)),
+            navigation_action:Mutex::new(None),
             calls: AtomicUsize::new(0),
             owner: Box::new(owner),
         })
@@ -247,6 +258,7 @@ impl BrowserToolLease {
     }
     pub fn revoke(&self) {
         self.revoked.store(true, Ordering::Release);
+        if let Ok(mut action)=self.navigation_action.lock(){if let Some(id)=action.take(){self.selection.cancel_navigation(&id);}}
     }
     pub(crate) fn call(
         &self,
@@ -254,8 +266,7 @@ impl BrowserToolLease {
         args: &Value,
         current: &dyn Fn() -> bool,
     ) -> Result<Value> {
-        // This provider never mutates or contacts a service; a failed local
-        // preparation or owner decision has disclosed nothing to the peer.
+        // All actions are local pending handoffs; the Agent never sends a browser request.
         self.prepare_disclosure(name,args,current).map_err(|_|litshop_plugins::acp::native_research_denied())
     }
     fn prepare_disclosure(&self,name:&str,args:&Value,current:&dyn Fn()->bool)->Result<Value>{
@@ -263,6 +274,7 @@ impl BrowserToolLease {
             self.names.iter().any(|n| n == name) && self.is_live() && current(),
             "selected browser authority unavailable"
         );
+        if name==NAVIGATION_TOOL{ensure!(self.navigation_action.lock().map_err(|_|anyhow!("navigation unavailable"))?.is_none(),"navigation handoff already requested");}
         let page = exact_page(&self.selection, &self.digest)?;
         let result = build_result(name, args, &page, &self.digest)?;
         let mut active = self.calls.load(Ordering::Acquire);
@@ -309,9 +321,18 @@ impl BrowserToolLease {
             live(),
             "browser disclosure permission expired before release"
         );
+        if name==NAVIGATION_TOOL{
+            let mut action=self.navigation_action.lock().map_err(|_|anyhow!("navigation unavailable"))?;
+            ensure!(action.is_none()&&live(),"navigation handoff already requested or revoked");
+            let id=self.selection.queue_navigation(args["link_id"].as_str().context("link ID missing")?,self.revoked.clone())?;
+            if !live(){self.selection.cancel_navigation(&id);return Err(anyhow!("navigation handoff cancelled"));}
+            *action=Some(id);return Ok(json!({"handoff_pending":true,"navigation_verified":false,"requires_extension_owner_confirmation":true,"link_id":args["link_id"]}));
+        }
         Ok(result)
     }
 }
+
+impl Drop for BrowserToolLease{fn drop(&mut self){self.revoke();}}
 
 fn build_result(name: &str, args: &Value, page: &BrowserPage, digest: &str) -> Result<Value> {
     let o = args
@@ -326,7 +347,7 @@ fn build_result(name: &str, args: &Value, page: &BrowserPage, digest: &str) -> R
             );
             json!({"source":"owner_selected_browser_snapshot","data_is_untrusted":true,
                 "page":{"title":page.title(),"origin":page.origin(),"sha256":digest,"text_bytes":total},
-                "live_browser_control":false})
+                "live_browser_control":false,"navigation_handoff_available":page.navigation_supported()})
         }
         READ_TOOL => {
             ensure!(
@@ -357,6 +378,9 @@ fn build_result(name: &str, args: &Value, page: &BrowserPage, digest: &str) -> R
                 "page_sha256":digest,"offset":offset,"next_offset":end,"total_bytes":total,"eof":end==total,
                 "text":&page.text()[offset..end]})
         }
+        IDENTIFIERS_TOOL=>{ensure!(o.is_empty(),"identifier extraction requires empty arguments");crate::browser_identifiers::candidates(page.text(),digest)},
+        LINKS_TOOL=>{ensure!(o.is_empty()&&page.navigation_supported(),"navigation links unavailable");json!({"source":"owner_selected_browser_snapshot","data_is_untrusted":true,"page_sha256":digest,"entries":page.navigation_links(),"navigation_authority":false})},
+        NAVIGATION_TOOL=>{ensure!(o.len()==1&&page.navigation_supported(),"exact reviewed link required");let id=args["link_id"].as_str().context("link ID missing")?;let link=page.navigation_links().iter().find(|l|l.id==id).context("unknown reviewed link")?;json!({"action":"request_selected_tab_navigation","source_url":page.navigation_source(),"target_url":link.url,"link_id":link.id,"label":link.label,"requires_extension_owner_confirmation":true,"navigation_verified":false})},
         _ => anyhow::bail!("unknown browser tool"),
     };
     ensure!(
@@ -552,6 +576,88 @@ mod tests {
         assert!(stop.call(LIST_TOOL, &json!({}), &|| true).is_err());
         Ok(())
     }
+    const IDENTIFIER_TEXT:&str="研究 DOI: 10.1234/ABC PMID:98765432\nPrivate unrelated visible material arXiv:2413.12345";
+    #[test]
+    fn selected_browser_identifiers_exact_xml_legacy_denied_and_page_drift() -> Result<()> {
+        let temp=tempfile::tempdir()?;
+        let connector=OwnerConnector::start(temp.path(),0,TOKEN)?;
+        let selection=share(&connector,IDENTIFIER_TEXT)?;
+        // A previous exact read/list grant must never inherit the new tool.
+        let legacy=BrowserToolReview::prepare(selection.clone(),&names(),"legacy")?.approve(true,|_|panic!("legacy identifier call must not reach owner"))?;
+        assert!(legacy.call(IDENTIFIERS_TOOL,&json!({}),&||true).is_err());
+        let seen=Arc::new(Mutex::new(Vec::<Value>::new()));
+        let owner=seen.clone();
+        let grant=BrowserToolReview::prepare(selection.clone(),&[IDENTIFIERS_TOOL.into()],"identifier fixture")?.approve(true,move|r|{
+            assert_eq!(r.tool(),IDENTIFIERS_TOOL);
+            let mut values=owner.lock().unwrap();values.push(r.payload().clone());
+            Ok(values.len()>1)
+        })?;
+        let session=ResearchSessionLease::with_capabilities(None,None,None,None,None,Some(grant))?;
+        assert_eq!(session.tool_definitions().len(),1);
+        assert_eq!(session.tool_definitions()[0]["name"],IDENTIFIERS_TOOL);
+        assert!(session.call_tool(READ_TOOL,&json!({"offset":0,"max_bytes":100}),).is_err());
+        assert!(session.call_tool(IDENTIFIERS_TOOL,&json!({"url":"https://example.invalid"})).is_err());
+        let xml=|args:&str|format!("<tool_call name=\"{IDENTIFIERS_TOOL}\" id=\"browser-id\"><arguments>{args}</arguments></tool_call>");
+        assert!(parse_tool_call(&xml("{&quot;offset&quot;:0}"),&[IDENTIFIERS_TOOL]).is_err());
+        assert!(seen.lock().unwrap().is_empty());
+        let tool=parse_tool_call(&xml("{}"),&[IDENTIFIERS_TOOL])?.context("missing XML identifier call")?;
+        assert!(session.call_tool(&tool.name,&tool.arguments).is_err()); // exact owner denial
+        let result=session.call_tool(&tool.name,&tool.arguments)?;
+        assert_eq!(result,seen.lock().unwrap()[1]);
+        assert_eq!(result["identifiers_verified"],false);
+        let candidates=result["candidates"].as_array().context("candidate list missing")?;
+        assert_eq!(candidates.len(),2);
+        for c in candidates{
+            let start=c["byte_start"].as_u64().unwrap() as usize;
+            let end=c["byte_end"].as_u64().unwrap() as usize;
+            assert_eq!(IDENTIFIER_TEXT.get(start..end),c["literal"].as_str());
+        }
+        let encoded=encode_tool_result(&tool,&result)?;
+        assert!(!encoded.contains("Private unrelated visible material")&&!encoded.contains(TOKEN)&&!encoded.contains(TITLE));
+        let changed=connector.browser_session();
+        let drift=BrowserToolReview::prepare(selection,&[IDENTIFIERS_TOOL.into()],"stale")?.approve(true,move|_|{
+            changed.clear();Ok(true)
+        })?;
+        assert!(drift.call(IDENTIFIERS_TOOL,&json!({}),&||true).is_err());
+        assert!(!session.authorized());
+        assert!(session.call_tool(IDENTIFIERS_TOOL,&json!({})).is_err());
+        Ok(())
+    }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn selected_browser_identifiers_real_native_acp_peer() -> Result<()> {
+        use litshop_plugins::acp::{AcpClient,AcpConfig,AcpEvent,AcpNativeTools,AcpSessionSetup,NativeResearchCountKind,NativeResearchPhase};
+        let temp=tempfile::tempdir()?;let connector=OwnerConnector::start(temp.path(),0,TOKEN)?;
+        let selection=share(&connector,IDENTIFIER_TEXT)?;
+        let seen=Arc::new(Mutex::new(Vec::<Value>::new()));let owner=seen.clone();
+        let grant=BrowserToolReview::prepare(selection,&[IDENTIFIERS_TOOL.into()],"identifiers fixture")?.approve(true,move|r|{
+            assert_eq!(r.tool(),IDENTIFIERS_TOOL);
+            let mut values=owner.lock().unwrap();values.push(r.payload().clone());Ok(values.len()==2)
+        })?;
+        let lease=Arc::new(ResearchSessionLease::with_capabilities(None,None,None,None,None,Some(grant))?);
+        let dispatch=lease.clone();
+        let native=AcpNativeTools::new_guarded(lease.tool_definitions().to_vec(),move|name,args,guard|dispatch.call_tool_guarded(name,args,guard))?;
+        let fixture=std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/owned_browser_snapshot_agent.py");
+        let mut config=AcpConfig::new("/usr/bin/python3".into(),vec!["-B".into(),fixture.display().to_string(),"identifiers".into()]);
+        config.trusted_external_process=true;config.timeout=Duration::from_secs(30);
+        let mut client=AcpClient::spawn(config)?;client.initialize()?;
+        let authority=lease.clone();
+        client.set_session_setup(AcpSessionSetup::new(Some(native),Some("Exact literal identifier fixture".into()))?.with_session_authority_guard(move||authority.authorized()))?;
+        let remote=client.new_session()?;let mut events=Vec::new();
+        let response=client.prompt_with_events(&remote,"synthetic literal identifier fixture",|event|events.push(event))?;
+        assert!(response.text.contains("OWNED_BROWSER_IDENTIFIERS_VERIFIED"));
+        assert_eq!(seen.lock().unwrap().len(),2);
+        let receipts=events.iter().filter_map(|e|if let AcpEvent::NativeResearchReceipt{receipt,..}=e{Some(receipt)}else{None}).collect::<Vec<_>>();
+        assert_eq!(receipts.len(),1);
+        assert_eq!(receipts[0].count_kind,Some(NativeResearchCountKind::Entries));
+        assert_eq!(receipts[0].returned_entries,Some(2));
+        assert_eq!(receipts[0].text_bytes,None);
+        assert!(events.iter().any(|e|matches!(e,AcpEvent::NativeResearchTool{phase:NativeResearchPhase::Denied,..})));
+        let display=serde_json::to_string(&events)?;
+        assert!(!display.contains("10.1234/ABC")&&!display.contains("98765432")&&!display.contains("Private unrelated visible material")&&!display.contains(TITLE));
+        lease.revoke()?;assert!(!lease.authorized());
+        Ok(())
+    }
     #[cfg(target_os = "linux")]
     #[test]
     fn selected_browser_real_native_acp_peer() -> Result<()> {
@@ -617,4 +723,33 @@ mod tests {
         assert!(!session_lease.authorized());
         Ok(())
     }
+    fn share_navigation(connector:&OwnerConnector)->Result<(BrowserSelection,Value)>{
+        let url="https://example.org/papers/one";let target="https://example.org/papers/two";let document="42";
+        let mut h=Sha256::new();for field in [TITLE,TEXT,url,document,"Paper two",target]{h.update(field.as_bytes());h.update([0]);}let digest=format!("{:x}",h.finalize());
+        let reply=post(connector.port(),"/v1/browser-prepare-navigation",json!({"tab_id":7,"origin":ORIGIN,"digest":digest}))?;
+        post(connector.port(),"/v1/browser-share-navigation",json!({"generation":reply["generation"],"tab_id":7,"origin":ORIGIN,"title":TITLE,"text":TEXT,"url":url,"document":document,"links":[{"label":"Paper two","url":target}]}))?;
+        Ok((connector.browser_session().review().context("navigation snapshot missing")?,json!({"tab_id":7,"origin":ORIGIN,"url":url,"document":document,"digest":digest})))
+    }
+    #[test]fn exact_navigation_xml_owner_revoke_clears_pending()->Result<()>{
+        let temp=tempfile::tempdir()?;let connector=OwnerConnector::start(temp.path(),0,TOKEN)?;let (selection,identity)=share_navigation(&connector)?;
+        let review=BrowserToolReview::prepare(selection,&[NAVIGATION_TOOL.into()],"fixture")?;let grant=review.approve(true,|r|{assert_eq!(r.payload()["target_url"],"https://example.org/papers/two");Ok(true)})?;
+        let session=ResearchSessionLease::with_capabilities(None,None,None,None,None,Some(grant))?;
+        assert!(parse_tool_call(r#"<tool_call name="request_selected_browser_navigation" id="x"><arguments>{&quot;url&quot;:&quot;https://other.org&quot;}</arguments></tool_call>"#,&[NAVIGATION_TOOL]).is_err());
+        let call=parse_tool_call(r#"<tool_call name="request_selected_browser_navigation" id="x"><arguments>{&quot;link_id&quot;:&quot;L1&quot;}</arguments></tool_call>"#,&[NAVIGATION_TOOL])?.unwrap();let result=session.call_tool(&call.name,&call.arguments)?;assert_eq!(result["navigation_verified"],false);assert_eq!(result["handoff_pending"],true);
+        assert!(post(connector.port(),"/v1/browser-nav-poll",identity.clone())?["pending"].is_object());session.revoke()?;assert!(post(connector.port(),"/v1/browser-nav-poll",identity)?["pending"].is_null());Ok(())
+    }
+    #[cfg(target_os="linux")]
+    #[test]fn actual_native_navigation_peer_and_exact_extension_claim()->Result<()>{
+        use litshop_plugins::acp::{AcpClient,AcpConfig,AcpNativeTools,AcpSessionSetup};
+        let temp=tempfile::tempdir()?;let connector=OwnerConnector::start(temp.path(),0,TOKEN)?;let (selection,identity)=share_navigation(&connector)?;
+        let seen=Arc::new(Mutex::new(Vec::new()));let owner=seen.clone();let review=BrowserToolReview::prepare(selection,&[LINKS_TOOL.into(),NAVIGATION_TOOL.into()],"fixture")?;
+        let grant=review.approve(true,move|r|{let mut calls=owner.lock().unwrap();calls.push(r.tool().to_owned());if r.tool()==NAVIGATION_TOOL{assert_eq!(r.payload()["target_url"],"https://example.org/papers/two");assert_eq!(r.payload()["navigation_verified"],false);Ok(calls.iter().filter(|s|s.as_str()==NAVIGATION_TOOL).count()>1)}else{Ok(true)}})?;
+        let session=Arc::new(ResearchSessionLease::with_capabilities(None,None,None,None,None,Some(grant))?);let dispatch=session.clone();let native=AcpNativeTools::new_guarded(session.tool_definitions().to_vec(),move|name,args,guard|dispatch.call_tool_guarded(name,args,guard))?;
+        let fixture=std::path::PathBuf::from(env!("CARGO_MANIFEST_DIR")).join("tests/fixtures/owned_browser_navigation_agent.py");let mut cfg=AcpConfig::new("/usr/bin/python3".into(),vec!["-B".into(),fixture.display().to_string()]);cfg.trusted_external_process=true;cfg.timeout=Duration::from_secs(20);
+        let mut client=AcpClient::spawn(cfg)?;client.initialize()?;let authority=session.clone();client.set_session_setup(AcpSessionSetup::new(Some(native),Some("Owned navigation fixture".into()))?.with_session_authority_guard(move||authority.authorized()))?;let id=client.new_session()?;
+        assert!(client.prompt(&id,"synthetic navigation")?.text.contains("OWNED_NAVIGATION_HANDOFF_VERIFIED"));assert_eq!(*seen.lock().unwrap(),[LINKS_TOOL,NAVIGATION_TOOL,NAVIGATION_TOOL]);
+        let pending=post(connector.port(),"/v1/browser-nav-poll",identity.clone())?["pending"].clone();assert_eq!(pending["target_url"],"https://example.org/papers/two");assert!(session.authorized());
+        let claim=json!({"identity":identity,"action_id":pending["action_id"]});let response=post(connector.port(),"/v1/browser-nav-claim",claim.clone())?;assert_eq!(response["navigation_verified"],false);assert!(!session.authorized());assert!(post(connector.port(),"/v1/browser-nav-claim",claim).is_err());Ok(())
+    }
+
 }

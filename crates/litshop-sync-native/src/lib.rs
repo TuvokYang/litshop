@@ -730,6 +730,39 @@ fn local_authoritative_unit(library: &Library, id: &str) -> Result<Option<litsho
     }))
 }
 
+/// Independent receive accepts existing authority by exact physical
+/// verification, never by a disposable projection row. The caller has already
+/// authenticated the remote manifest and must fence HEAD again before repair.
+fn verified_independent_local(
+    library: &Library,
+    id: &str,
+) -> Result<Option<(litshop_core::UnitManifest, Vec<InventoryFile>, Option<litshop_sync::UnitTransportDescriptor>)>> {
+    ordinary_id(id)?;
+    let root = library.root().join("units").join(id);
+    match fs::symlink_metadata(&root) {
+        Ok(_) => checked_dir(&root)?,
+        Err(e) if e.kind()==ErrorKind::NotFound => return Ok(None),
+        Err(e) => return Err(e.into()),
+    }
+    let (head, info, transport) = if library.is_unit_packed(id)? {
+        let info = library.unit_pack_inventory(id,true)?;
+        let head = litshop_core::inspect_unit_pack_head(&root)?;
+        let descriptor = litshop_sync::UnitTransportDescriptor {
+            kind: litshop_sync::UnitTransportKind::PackedV2,
+            tombstone: head.deleted,
+        };
+        (head,info,Some(descriptor))
+    } else {
+        // A legacy unit has no typed tombstone flag. Verify all actual
+        // history/resources, and inspect the immutable latest native head.
+        let info = library.unit_inventory(id,true)?;
+        let head = litshop_core::inspect_unit_head(&root)?;
+        (head,info,None)
+    };
+    ensure!(head.id==id && info.id==id && head.revision==info.revision,
+        "verified local authority identity changed");
+    Ok(Some((head,transport_inventory(info),transport)))
+}
 fn recover_full_authoritative_unit(
     library: &mut Library,
     id: &str,
@@ -1699,29 +1732,23 @@ pub fn recover_independent_units(
             // Device journals are separate failure domains: the caller may
             // be recovering precisely because identity/baseline was lost.
             // Do not create, validate, reset, or consult that state here.
-            if let Some(local) = local_authoritative_unit(library, id)? {
+            if let Some((head, local_inventory, transport)) = verified_independent_local(library, id)? {
                 ensure!(
-                    manifests_equal(&stored_inventory(&local.inventory), &inv)
-                        && authoritative_transport_descriptor(library, id)? == manifest.transport,
-                    "existing local unit differs; explicit conflict review required"
-                );
-                // The coordinator's cheap inventory may contain the manifest's
-                // declared media hash rather than the bytes on disk. Recovery
-                // must not mark damaged local authority unchanged merely
-                // because its declared inventory matches the remote revision.
-                // Read every physical source and historical record again, and
-                // preserve a damaged unit for explicit repair/conflict review.
-                let checked = if library.is_unit_packed(id)? {
-                    library.unit_pack_inventory(id, true)?
-                } else {
-                    library.unit_inventory(id, true)?
-                };
-                ensure!(
-                    manifests_equal(&stored_inventory(&transport_inventory(checked)), &inv)
-                        && authoritative_transport_descriptor(library, id)? == manifest.transport,
-                    "existing local authority differs after full verification; explicit conflict review required"
+                    manifests_equal(&stored_inventory(&local_inventory), &inv)
+                        && transport == manifest.transport,
+                    "existing local unit differs after full verification; explicit conflict review required"
                 );
                 require_discovered_head(client, manifest, key)?;
+                if !library.load(id).is_ok_and(|projected|projected == head) {
+                    // A valid remote unit plus exact, fully verified local
+                    // physical bytes is stronger evidence than an erroneous
+                    // derived projection row. Repair only this projection.
+                    // Any divergent/corrupt local authority was rejected above.
+                    library.reconcile_verified_unit_projection(
+                        id,&stored_inventory(&inv),head.deleted,
+                    ).context("authenticated unchanged unit retained; derived projection repair failed")?;
+                    require_discovered_head(client, manifest, key)?;
+                }
                 return Ok(false);
             }
             let ready = run.join(format!("{}-{}", manifest.unit_id, manifest.plan_id));

@@ -322,7 +322,7 @@ impl AgentWindow{
         read.extend(litshop_plugins::agent_profiles::TODO_READ_TOOLS.iter().map(|n|n.to_string()));
         read.extend(litshop_plugins::agent_profiles::REFERENCE_READ_TOOLS.iter().map(|n|n.to_string()));
         read.extend(litshop_plugins::agent_profiles::WORKSPACE_READ_TOOLS.iter().map(|n|n.to_string()));
-        read.extend(litshop_plugins::agent_profiles::BROWSER_TOOLS.iter().map(|n|n.to_string()));
+        read.extend(litshop_plugins::agent_profiles::BROWSER_READ_TOOLS.iter().map(|n|n.to_string()));
         read.insert(litshop_research::public_search::TOOL_NAME.to_owned());
         read.insert(litshop_research::outbound_mcp::READ_RESOURCE.to_owned());
         // This is a presentation-only grouping. The backend permission

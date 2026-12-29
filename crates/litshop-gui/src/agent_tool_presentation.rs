@@ -58,6 +58,9 @@ pub(super) const TOOLS:&[ToolPresentation]=&[
     tool!("search_public_literature",Network,"research.public.scope","search"),
     tool!("list_selected_browser_page",External,"research.browser.list","browser"),
     tool!("read_selected_browser_page",External,"research.browser.read","document"),
+    tool!("find_selected_browser_identifiers",External,"research.browser.identifiers","link"),
+    tool!("list_selected_browser_links",External,"research.browser.links","link"),
+    tool!("request_selected_browser_navigation",External,"research.browser.navigate","popout"),
     tool!("call_reviewed_mcp_tool",External,"research.mcp.call","plug"),
     tool!("read_reviewed_mcp_resource",External,"research.mcp.read","link"),
 ];

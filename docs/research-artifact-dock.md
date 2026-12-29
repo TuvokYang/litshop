@@ -33,16 +33,35 @@ are refused. Native pixel tests verify exact output for an owned synthetic SVG
 and refusal of remote/file/script cases. It is intentionally not a full SVG,
 HTML or browser implementation.
 
+HTML now supports an explicitly **static document projection**, not browser
+layout or interactivity. It reuses the native publication parser with a fixed
+synthetic document name and no resource reads, then creates a separate bounded
+DTO containing only inert document text, structural headings, paragraphs,
+quotes, code, list markers, formulas, table cells and dividers. It discards
+media/image descriptors, links, resource paths, anchors and metadata. The
+GPUI pane paints native text and table cells, not HTML or WebView content.
+Script, style, frame, form, hidden and unsupported resource content are not
+executed or loaded. Merged table spans, inconsistent adjacent row widths,
+oversized text, more than 512 blocks or more than 512 table cells are refused
+rather than displayed as an inaccurate scientific table. List markers are
+not fabricated source ordinal numbers. The pane explicitly labels its static
+status and retains the exact original source view.
+
 Interactive HTML/JavaScript is **not yet available**. The renderer provider
 receives only immutable exact artifact bytes, has no path lookup, host callback
-or browser launch interface, and explicitly reports SourceOnly when an audited
-interactive backend is absent. JS is never evaluated by the native process.
-No system browser or shell fallback is permitted.
+or browser launch interface. Standalone scripts remain SourceOnly. JS is never
+evaluated by the native process; CSS is not executed or applied by the static
+document projection. No system browser or shell fallback is permitted.
 
 On Linux the earlier separate native WebKitGTK 4.1 prototype loaded actual
 runtime version 2.54.3; the controlled ephemeral native window with WebKit
 sandbox enabled failed bubblewrap setup (missing /sys/block) and WebKit
-credentials IPC startup in the cloud. It did not verify rendering or JS. On
+credentials IPC startup in the cloud. It did not verify rendering or JS.
+The Alpha.17 preflight rechecked the current environment: private user/network
+namespace creation succeeds, but /sys/block is still unavailable and an
+ephemeral private read-only actual sysfs mount is denied by VFS ("Mount too
+revealing", exit 32). No host mount was changed, no isolation disabled and
+no synthetic sysfs substitute was used. On
 Windows the official WebView2 Evergreen registry probe was cross-type-checked,
 but no official SDK Win32 controller/loader is present in the pinned product
 build and native Windows execution remains untested. Neither runtime
@@ -54,12 +73,19 @@ profile, explicit no-host bridge, no local/remote file or navigation authority,
 no external network (including subresources/workers/WebSockets), denied
 permissions/downloads, controlled process lifetime, exact revision and owner
 close/revoke semantics. Upstream sandbox/profile settings alone are insufficient
-as an egress proof. Test synthetic harmless local interactive pages, attempted
+as an egress proof. WebKitGTK resource cancellation requires a WebProcess
+extension request callback (plus independent network containment); the
+WebView2 request-source filter applies to supported document/worker sources
+within the relevant profile, not every operating-system network path.
+Test synthetic harmless local interactive pages, attempted
 network/file/navigation/host-bridge access and process failure on each supported
 native OS; never disable isolation to pass the fixture.
 
 Primary platform references:
 - [WebKitGTK WebContext](https://webkitgtk.org/reference/webkit2gtk/stable/class.WebContext.html)
+- [WebKitGTK WebProcess request cancellation](https://webkitgtk.org/reference/webkitgtk-web-process-extension/stable/signal.WebPage.send-request.html)
 - [WebKitGTK sandbox policy](https://webkitgtk.org/reference/webkit2gtk/2.42.0/method.WebContext.set_sandbox_enabled.html)
 - [Microsoft WebView2 distribution](https://learn.microsoft.com/en-us/microsoft-edge/webview2/concepts/distribution)
 - [WebView2 Win32 API](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/webview2-idl)
+
+- [WebView2 request-source filter scope](https://learn.microsoft.com/en-us/microsoft-edge/webview2/reference/win32/icorewebview2_22)

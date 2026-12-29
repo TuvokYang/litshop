@@ -436,6 +436,8 @@ impl NativeResearchReceipt{
             "call_reviewed_mcp_tool"=>value["result"]["content"].as_array().map(Vec::len),
             "read_reviewed_mcp_resource"=>value["result"]["contents"].as_array().map(Vec::len),
             "list_selected_browser_page" if value["page"].is_object()=>Some(1),
+            "list_selected_browser_links"=>value["entries"].as_array().map(Vec::len),
+            "find_selected_browser_identifiers"=>value["candidates"].as_array().map(Vec::len),
             _=>None,
         };
         let count_kind=returned_entries.map(|_|match name{

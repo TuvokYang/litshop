@@ -9977,5 +9977,84 @@
   "agent.archive.persist-failed": {
     "compact": "记录",
     "full": "研究对话记录保存失败，请先检查记录。"
-  }
+  },
+  "browser.extension.title": {
+    "compact": "插件",
+    "full": "浏览器扩展"
+  },
+  "browser.extension.chromium": {
+    "compact": "谷歌",
+    "full": "导出 Chrome / Edge 扩展"
+  },
+  "browser.extension.firefox": {
+    "compact": "火狐",
+    "full": "导出 Firefox 扩展"
+  },
+  "browser.extension.choose-folder": {
+    "compact": "目录",
+    "full": "选择扩展导出位置（创建新版目录）"
+  },
+  "browser.extension.exporting": {
+    "compact": "导出",
+    "full": "正在导出扩展"
+  },
+  "browser.extension.saved": {
+    "compact": "完成",
+    "full": "扩展已导出，请按步骤在浏览器中加载。"
+  },
+  "browser.extension.failed": {
+    "compact": "失败",
+    "full": "无法导出扩展。请选择文献库外的不同目录。已有文件未覆盖，未完成的新目录保留。"
+  },
+  "browser.extension.outside-library": {
+    "compact": "目录",
+    "full": "请选择文献库外的目录"
+  },
+  "browser.extension.chromium-help": {
+    "compact": "帮助",
+    "full": "Chrome：chrome://extensions；Edge：edge://extensions。开启开发者模式，加载已解压的扩展，选择上面的目录。此扩展未在应用商店签名发布。"
+  },
+  "browser.extension.firefox-help": {
+    "compact": "帮助",
+    "full": "Firefox：about:debugging#/runtime/this-firefox。临时加载附加组件，选择上面目录中的 manifest.json；浏览器重启后需重新加载。正式安装需要 Mozilla 签名。"
+  },
+  "browser.extension.copy": {
+    "compact": "复制",
+    "full": "复制扩展目录"
+  },
+  "browser.extension.copied": {
+    "compact": "完成",
+    "full": "已复制扩展目录"
+  },
+  "reader.annotation-note.title": {
+    "compact": "笔记",
+    "full": "由所选批注创建笔记"
+  },
+  "reader.annotation-note.save": {
+    "compact": "保存",
+    "full": "保存已审核笔记"
+  },
+  "reader.annotation-note.selected": {
+    "compact": "已选",
+    "full": "选中的批注数量"
+  },
+  "reader.annotation-note.clear": {
+    "compact": "清空",
+    "full": "清空批注选择"
+  },
+  "reader.annotation-note.select": {
+    "compact": "选择",
+    "full": "选择该批注创建笔记"
+  },
+  "reader.annotation-note.selection-error": {
+    "compact": "选择",
+    "full": "最多选择32条批注，文本不超过256 KiB"
+  },
+  "reader.annotation-note.title-error": {
+    "compact": "标题",
+    "full": "请输入有效笔记标题"
+  },
+  "research.browser.links": {"compact": "链接", "full": "读取已共享页面的可见链接"},
+  "research.browser.navigate": {"compact": "导航", "full": "申请选中标签页导航，仍需浏览器内确认"},
+  "research.browser.identifiers": {"compact": "标识", "full": "提取选定网页的 DOI、arXiv、PMID 候选标识（未验证）"}
 }

@@ -84,7 +84,7 @@ fn send_json(stream:&mut TcpStream,code:u16,body:Value,cors:Option<&str>)->Resul
 fn handle_stream(stream:&mut TcpStream,token:&str,port:u16,scope:&str,library_scope:&str,collection:Option<&provider_handoff::CaptureCollectionTarget>,root:&Path,admission:&Arc<Admission>,events:&mpsc::SyncSender<OwnerCapture>)->Result<()>{
  let header=match read_header(stream,admission){Ok(h)=>h,Err(_)=>return send_json(stream,400,json!({"error":"invalid or incomplete HTTP request"}),None)};let Header{method,path,fields,mut prefix}=header;let origin=fields.get("origin").map(String::as_str);let cors=origin.filter(|v|extension_origin(v));let host=format!("127.0.0.1:{port}");
  if origin.is_some()&&cors.is_none()||fields.get("host").map(String::as_str)!=Some(host.as_str()){return send_json(stream,403,json!({"error":"origin or host denied"}),None)}
- let status_id=path.strip_prefix("/v1/capture-status/").filter(|id|valid_capture_operation(id));let browser_path=matches!(path.as_str(),"/v1/browser-prepare"|"/v1/browser-share"|"/v1/browser-clear");if path!="/v1/capture"&&path!="/v1/status"&&status_id.is_none()&&!browser_path{return send_json(stream,404,json!({"error":"not found"}),cors)}
+ let status_id=path.strip_prefix("/v1/capture-status/").filter(|id|valid_capture_operation(id));let browser_path=matches!(path.as_str(),"/v1/browser-prepare"|"/v1/browser-share"|"/v1/browser-clear"|"/v1/browser-prepare-navigation"|"/v1/browser-share-navigation"|"/v1/browser-nav-poll"|"/v1/browser-nav-claim"|"/v1/browser-nav-deny");if path!="/v1/capture"&&path!="/v1/status"&&status_id.is_none()&&!browser_path{return send_json(stream,404,json!({"error":"not found"}),cors)}
  // No chunked or ambiguous framing. Browser JSON fetch has concrete length.
  if fields.contains_key("transfer-encoding")||fields.contains_key("expect"){return send_json(stream,400,json!({"error":"unsupported HTTP framing"}),cors)}
  let length=match fields.get("content-length"){None=>0,Some(s) if !s.is_empty()&&s.bytes().all(|b|b.is_ascii_digit())=>match s.parse::<usize>(){Ok(n)=>n,Err(_)=>return send_json(stream,413,json!({"error":"capture request too large"}),cors)},_=>return send_json(stream,400,json!({"error":"invalid Content-Length"}),cors)};
@@ -93,7 +93,7 @@ fn handle_stream(stream:&mut TcpStream,token:&str,port:u16,scope:&str,library_sc
  if !admission.running(){return send_json(stream,503,json!({"error":"connector stopped"}),cors)}
  if method=="OPTIONS"&&cors.is_some(){return send_json(stream,204,json!({}),cors)}
  if !fields.get("authorization").and_then(|s|s.strip_prefix("Bearer ")).is_some_and(|v|token_matches(token,v)){return send_json(stream,401,json!({"error":"authorization required"}),cors)}
- if path=="/v1/status"&&method=="GET"{return send_json(stream,200,json!({"api_version":API_VERSION,"ready":true,"idempotent_capture":true,"capture_scope":scope,"pdf_capture":true,"max_pdf_bytes":MAX_PDF,"browser_snapshot":true,"provider_capture_review":true,"capture_collection":collection.map(|target|target.display_label())}),cors)}
+ if path=="/v1/status"&&method=="GET"{return send_json(stream,200,json!({"api_version":API_VERSION,"ready":true,"idempotent_capture":true,"capture_scope":scope,"pdf_capture":true,"max_pdf_bytes":MAX_PDF,"browser_snapshot":true,"browser_navigation_handoff":true,"provider_capture_review":true,"capture_collection":collection.map(|target|target.display_label())}),cors)}
  if let Some(id)=status_id{if method!="GET"{return send_json(stream,405,json!({"error":"method not allowed"}),cors)}return match capture_operation_status(root,id){Ok(status)=>send_json(stream,200,json!({"api_version":API_VERSION,"operation_id":id,"capture_scope":scope,"status":status}),cors),Err(_)=>send_json(stream,503,json!({"error":"capture status cannot be determined safely"}),cors)}}
  if browser_path{
   let Some(extension)=cors else{return send_json(stream,403,json!({"error":"extension origin required"}),None)};
@@ -103,6 +103,10 @@ fn handle_stream(stream:&mut TcpStream,token:&str,port:u16,scope:&str,library_sc
   let response=match path.as_str(){
    "/v1/browser-prepare"=>serde_json::from_slice::<browser_session::Prepare>(&prefix).map_err(anyhow::Error::from).and_then(|p|admission.browser.prepare(extension,p)).map(|generation|json!({"generation":generation})),
    "/v1/browser-share"=>serde_json::from_slice::<browser_session::Publish>(&prefix).map_err(anyhow::Error::from).and_then(|p|admission.browser.publish(extension,p)).map(|generation|json!({"generation":generation})),
+   "/v1/browser-prepare-navigation"=>serde_json::from_slice::<browser_session::Prepare>(&prefix).map_err(anyhow::Error::from).and_then(|p|admission.browser.prepare_navigation(extension,p)).map(|generation|json!({"generation":generation})),
+   "/v1/browser-share-navigation"=>serde_json::from_slice::<crate::browser_navigation::NavigationPublish>(&prefix).map_err(anyhow::Error::from).and_then(|p|admission.browser.publish_navigation(extension,p)).map(|generation|json!({"generation":generation})),
+   "/v1/browser-nav-poll"=>serde_json::from_slice::<crate::browser_navigation::NavigationIdentity>(&prefix).map_err(anyhow::Error::from).and_then(|p|admission.browser.navigation_poll(extension,p)).map(|pending|json!({"pending":pending})),
+   "/v1/browser-nav-claim"|"/v1/browser-nav-deny"=>serde_json::from_slice::<crate::browser_navigation::NavigationDecision>(&prefix).map_err(anyhow::Error::from).and_then(|p|admission.browser.navigation_decide(extension,p,path=="/v1/browser-nav-claim")).map(|claimed|json!({"claimed":claimed,"navigation_verified":false})),
    "/v1/browser-clear"=>serde_json::from_slice::<BTreeMap<String,String>>(&prefix).map_err(anyhow::Error::from).and_then(|p|{ensure!(p.is_empty(),"unexpected clear body");admission.browser.clear();Ok(json!({"cleared":true}))}),
    _=>unreachable!(),
   };
@@ -156,6 +160,20 @@ mod tests{
   assert_eq!(post_json("browser-share",TOKEN,Some(ORIGIN),publish)?.0,422);
   assert_eq!(post_json("browser-clear",TOKEN,Some(ORIGIN),json!({}))?.0,200);
   assert!(review.read().is_err());assert!(browser.snapshot().is_none());
+  assert!(owner.list()?.is_empty());service.stop();finished(&service)?;Ok(())
+ }
+ #[test]fn browser_navigation_real_loopback_exact_handoff_no_replay()->Result<()>{
+  let tmp=tempfile::tempdir()?;let owner=Library::open(tmp.path().join("library"))?;let service=OwnerConnector::start(owner.root(),0,TOKEN)?;let port=service.port();let browser=service.browser_session();
+  let post=|path:&str,token:&str,origin:&str,value:Value|->Result<(u16,Value)>{let response=client().post(format!("http://127.0.0.1:{port}/v1/{path}")).bearer_auth(token).header("Origin",origin).json(&value).send()?;let status=response.status().as_u16();let data=response.json()?;thread::sleep(Duration::from_millis(35));Ok((status,data))};
+  assert_eq!(ready_get(port,TOKEN,"/v1/status")?.1["browser_navigation_handoff"],true);
+  let origin="https://example.org";let url="https://example.org/papers/one";let document="123.45";let links=vec![crate::browser_navigation::InputLink{label:"Paper two".into(),url:"https://example.org/papers/two".into()}];let digest=crate::browser_navigation::digest("Title","Visible Paper two",url,document,&links);
+  let prepare=json!({"tab_id":7,"origin":origin,"digest":digest});let(code,data)=post("browser-prepare-navigation",TOKEN,ORIGIN,prepare)?;assert_eq!(code,200);
+  let share=json!({"generation":data["generation"],"tab_id":7,"origin":origin,"title":"Title","text":"Visible Paper two","url":url,"document":document,"links":links});assert_eq!(post("browser-share-navigation",TOKEN,ORIGIN,share)?.0,200);
+  let selected=browser.review().unwrap();let flag=Arc::new(std::sync::atomic::AtomicBool::new(false));let id=selected.queue_navigation("L1",flag.clone())?;
+  let identity=json!({"tab_id":7,"origin":origin,"url":url,"document":document,"digest":digest});assert_eq!(post("browser-nav-poll","wrong",ORIGIN,identity.clone())?.0,401);
+  let different="chrome-extension://aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa";assert!(post("browser-nav-poll",TOKEN,different,identity.clone())?.1["pending"].is_null());
+  let mut stale=identity.clone();stale["document"]=json!("999");assert!(post("browser-nav-poll",TOKEN,ORIGIN,stale.clone())?.1["pending"].is_null());assert_eq!(post("browser-nav-claim",TOKEN,ORIGIN,json!({"identity":stale,"action_id":id}))?.0,422);
+  let pending=post("browser-nav-poll",TOKEN,ORIGIN,identity.clone())?.1;assert_eq!(pending["pending"]["target_url"],"https://example.org/papers/two");let claim=json!({"identity":identity,"action_id":id});let(code,value)=post("browser-nav-claim",TOKEN,ORIGIN,claim.clone())?;assert_eq!(code,200);assert_eq!(value["navigation_verified"],false);assert!(!selected.current());assert_eq!(post("browser-nav-claim",TOKEN,ORIGIN,claim)?.0,422);
   assert!(owner.list()?.is_empty());service.stop();finished(&service)?;Ok(())
  }
  #[test]fn existing_owner_capture_busy_wrong_scope_and_restart_retry()->Result<()>{
@@ -225,6 +243,53 @@ mod tests{
   let manifest=owner.load(ID)?;assert_eq!(manifest.metadata.url.as_deref(),Some("https://kns.cnki.net/detail/detail.aspx?dbcode=CJFQ&filename=DEMO2026"));assert!(!serde_json::to_string(&manifest)?.contains("DO_NOT_PERSIST"));assert!(manifest.notes.is_empty());owner.verify_unit(ID)?;
   assert_eq!(public_capture_url("https://ieeexplore.ieee.org/private/secret.pdf?opaque=h").as_deref(),Some("https://ieeexplore.ieee.org/"));
   assert_eq!(public_capture_url("https://cnki.net/article?filename=one&FILENAME=two").as_deref(),Some("https://cnki.net/article"));
+  service.stop();finished(&service)?;Ok(())
+ }
+ #[test]fn owner_reviewed_provider_pdf_http_classification_and_duplicate_no_clobber()->Result<()>{
+  use provider_handoff::CaptureCollectionTarget;
+  let temp=tempfile::tempdir()?;let mut owner=Library::open(temp.path().join("library"))?;
+  let selected=owner.create_collection(0,"Research",None)?;
+  let other=owner.create_collection(1,"Other",None)?;
+  let target=CaptureCollectionTarget::review(&owner,owner.organization()?.revision,&selected)?;
+  let service=OwnerConnector::start_with_collection(owner.root(),0,TOKEN,Some(target))?;
+  let scope=service.scope().to_owned();let port=service.port();
+  let info=ready_get(port,TOKEN,"/v1/status")?.1;
+  assert_eq!(info["capture_collection"],"Research");assert_eq!(info["provider_capture_review"],true);
+  // Self-authored one-page valid PDF container with exact xref offsets.
+  let mut bytes=b"%PDF-1.4\n".to_vec();let mut offsets=vec![];
+  for (i,obj) in ["<< /Type /Catalog /Pages 2 0 R >>","<< /Type /Pages /Kids [3 0 R] /Count 1 >>","<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>"].iter().enumerate(){
+   offsets.push(bytes.len());bytes.extend_from_slice(format!("{} 0 obj\n{obj}\nendobj\n",i+1).as_bytes());
+  }
+  let xref=bytes.len();bytes.extend_from_slice(b"xref\n0 4\n0000000000 65535 f \n");
+  for offset in offsets{bytes.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());}
+  bytes.extend_from_slice(format!("trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+  let pdf=CapturedPdf{mime:"application/pdf".into(),sha256:hex::encode(Sha256::digest(&bytes)),data_base64:base64::engine::general_purpose::STANDARD.encode(&bytes)};
+  let mut req=request(&scope,ID);req.url=Some("https://ieeexplore.ieee.org/document/1234?opaque=DO_NOT_PERSIST".into());req.html=None;req.selection=None;req.pdf=Some(pdf.clone());
+  req.metadata=json!({"title":"Synthetic scholarly record","DOI":"10.1234/owned","provider_evidence":"citation"});
+  let denied=post(port,TOKEN,req.clone());assert!(next(&service)?.execute(&mut owner).is_err());assert_eq!(denied.join().unwrap().0,422);assert!(owner.list()?.is_empty());
+  let _=ready_get(port,TOKEN,"/v1/status")?;
+  req.metadata["provider_pdf_source"]=json!("owner_selected_file");
+  let admitted=post(port,TOKEN,req.clone());assert_eq!(next(&service)?.execute(&mut owner)?,ID);assert_eq!(admitted.join().unwrap().0,201);
+  let before=owner.load(ID)?;
+  assert_eq!(before.metadata.extra["lit_provider_pdf_source"],"owner_selected_file");
+  assert_eq!(before.metadata.extra["lit_provider_identity"],"ieee:1234");
+  assert_eq!(before.metadata.url.as_deref(),Some("https://ieeexplore.ieee.org/document/1234"));
+  assert!(!serde_json::to_string(&before)?.contains("DO_NOT_PERSIST"));
+  assert_eq!(before.attachments.len(),1);let a=&before.attachments[0];let path=owner.unit_path(ID)?.join(&a.relative_path);
+  assert_eq!(a.sha256,pdf.sha256);assert_eq!(fs::read(&path)?,bytes);
+  assert_eq!(owner.collection_members(&selected)?.len(),1);assert!(owner.collection_members(&other)?.is_empty());
+  assert_eq!(owner.load_revision(ID,1)?.metadata.collections,before.metadata.collections);
+  let _=ready_get(port,TOKEN,"/v1/status")?;
+  let retry=post(port,TOKEN,req.clone());assert_eq!(next(&service)?.execute(&mut owner)?,ID);assert_eq!(retry.join().unwrap().0,201);
+  let _=ready_get(port,TOKEN,"/v1/status")?;
+  let duplicate_id="8d2eb0c8-82fc-4509-b0ab-51631c7fb803";
+  req.operation_id=Some(duplicate_id.into());req.title="Another title for same DOI".into();req.url=Some("https://kns.cnki.net/detail/detail.aspx?dbcode=CJFQ&filename=OTHER".into());
+  let duplicate=post(port,TOKEN,req);assert!(next(&service)?.execute(&mut owner).is_err());
+  let (status,error)=duplicate.join().unwrap();assert_eq!(status,422);
+  assert!(error["error"].as_str().unwrap().contains("matching literature identity already exists"));
+  assert!(!error.to_string().contains(ID));assert!(!operation_path_exists(owner.root(),duplicate_id)?);
+  assert_eq!(owner.load(ID)?,before);assert_eq!(fs::read(&path)?,bytes);owner.verify_unit(ID)?;
+  assert_eq!(owner.collection_members(&selected)?.len(),1);assert!(owner.collection_members(&other)?.is_empty());
   service.stop();finished(&service)?;Ok(())
  }
  fn raw(port:u16,request:&str)->Result<String>{let mut s=TcpStream::connect((std::net::Ipv4Addr::LOCALHOST,port))?;s.set_read_timeout(Some(Duration::from_secs(2)))?;s.write_all(request.as_bytes())?;let mut data=String::new();let _=s.read_to_string(&mut data);Ok(data)}

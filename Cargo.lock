@@ -3792,7 +3792,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "litshop"
-version = "0.1.0-alpha.16"
+version = "0.1.0-alpha.17"
 dependencies = [
  "anyhow",
  "clap",
@@ -3897,7 +3897,7 @@ dependencies = [
 
 [[package]]
 name = "litshop-gui"
-version = "0.1.0-alpha.16"
+version = "0.1.0-alpha.17"
 dependencies = [
  "anyhow",
  "chrono",
@@ -3917,6 +3917,7 @@ dependencies = [
  "litshop-pdf",
  "litshop-plugin-host",
  "litshop-plugins",
+ "litshop-publication",
  "litshop-research",
  "litshop-sync",
  "litshop-sync-native",
@@ -4142,6 +4143,7 @@ dependencies = [
  "hex",
  "litshop-core",
  "litshop-sync",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",

@@ -285,5 +285,13 @@
   },
   "providerPreviewButton": {
     "message": "预览"
-  }
+  },
+  "browserNavEnable": {"message": "共享同源可见链接用于导航审核"},
+  "browserNavCheck": {"message": "导航"},
+  "browserNavOpen": {"message": "打开"},
+  "browserNavDeny": {"message": "拒绝"},
+  "browserNavNone": {"message": "当前标签页没有匹配的导航申请。"},
+  "browserNavReview": {"message": "核对目标网址，再决定是否导航当前标签页。"},
+  "browserNavOpened": {"message": "已请求在当前标签页导航，请手动核对并共享新页面。"},
+  "browserNavDenied": {"message": "已拒绝导航申请。"}
 }

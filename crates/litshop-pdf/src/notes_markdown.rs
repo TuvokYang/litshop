@@ -968,6 +968,7 @@ mod tests {
             chapter: None,
             fragment: None,
             annotation_id: Some("n".into()),
+            unit_revision:None,annotation_sha256:None,source_sha256:None,
             block_id: Some(Uuid::new_v4()),
             anchor: Some(PdfAnchor {
                 page: 2,

@@ -14,7 +14,7 @@ function config(){const port=Number(byId('port').value);const token=byId('token'
 function pendingValid(p){return !!p&&OP.test(p.operation_id)&&SCOPE.test(p.scope)&&SCOPE.test(p.request_sha256)&&Number.isInteger(p.port)&&p.port>=1&&p.port<=65535;}
 function refreshPending(){byId('pending_controls').hidden=!pending;}
 function updateArticlePdf(){const box=byId('article_pdf'),select=byId('article_select');if(!box||!select)return;const value=select.value;const picked=articlePicker&&/^(0|[1-9]\d*)$/.test(value)?articlePicker.records[Number(value)]:null;box.disabled=busy||!picked?.associated_pdf;if(byId('article_pdf_option'))byId('article_pdf_option').hidden=!!articlePicker&&!!providerName(articlePicker.url);if(!picked?.associated_pdf)box.checked=false;}
-function setBusy(value){busy=value;for(const id of ['save','check','forget','recover','discard','browser_preview','browser_share','browser_clear','browser_cancel','provider_confirm','provider_cancel','provider_open','provider_file'])if(byId(id))byId(id).disabled=value;if(byId('article_select'))byId('article_select').disabled=value;updateArticlePdf();}
+function setBusy(value){busy=value;for(const id of ['save','check','forget','recover','discard','browser_preview','browser_share','browser_clear','browser_cancel','browser_navigation_enable','browser_nav_check','browser_nav_confirm','browser_nav_deny','provider_confirm','provider_cancel','provider_open','provider_file'])if(byId(id))byId(id).disabled=value;if(byId('article_select'))byId('article_select').disabled=value;updateArticlePdf();}
 function clearArticlePicker(){articlePicker=null;const box=byId('article_picker');if(box)box.hidden=true;const options=byId('page_options');if(options)options.hidden=false;updateArticlePdf();}
 function showArticlePicker(tab,records){
   const box=byId('article_picker'),select=byId('article_select');if(!box||!select||!Array.isArray(records)||records.length<2||records.length>32)return false;
@@ -82,9 +82,10 @@ async function recoverPending(c,info){
 }
 async function runAction(fn){if(busy)return;setBusy(true);try{await fn();}catch(e){status(e.message||String(e));}finally{setBusy(false);}}
 // One-shot evidence only. This function runs in the extension's isolated
-// world on the owner-clicked top-level tab. No HTML, links, forms, cookies,
+// world on the owner-clicked top-level tab. Text-only by default; an explicit
+// navigation preview adds tightly bounded visible same-origin ordinary links. No HTML, forms, cookies,
 // storage, frames, script, images or hidden/ offscreen text are returned.
-function collectVisibleBrowserPage(expectedUrl) {
+function collectVisibleBrowserPage(expectedUrl,includeNavigation=false) {
   if(location.href!==expectedUrl||window!==window.top)throw Error('page changed');
   const u=new URL(location.href);
   if(u.protocol!=='https:'||u.port||u.username||u.password)throw Error('unsupported page');
@@ -108,6 +109,9 @@ function collectVisibleBrowserPage(expectedUrl) {
       /^(?:key|apikey|privatekey|accesskey|code|sid|sig|state|codeverifier|codechallenge|xamz.+|xgoog.+)$/.test(compact);
   };
   const path=decode(u.pathname),fragment=decode(u.hash);
+  const navBlocked=new Set(['auth','oauth','sso','login','logon','signin','signout','logout','signup','register','account','accounts','profile','settings','password','reset','captcha','challenge','verify','verification','passport','checkout','payment','pay','purchase','cart','order','orders','admin','delete','remove','unsubscribe','subscribe','confirm','accept','reject','token','session','callback','private','download','export','upload','api','rpc','execute']);
+  const safeNav=raw=>{try{const v=new URL(raw);return raw.length<=768&&/^[\x20-\x7e]+$/.test(raw)&&!/[\\%]/.test(raw)&&v.href===raw&&!raw.includes('?')&&!raw.includes('#')&&v.protocol==='https:'&&v.origin===u.origin&&!v.port&&!v.username&&!v.password&&!v.search&&!v.hash&&/^\/[A-Za-z0-9/_~.-]*$/.test(v.pathname)&&!v.pathname.includes('//')&&!v.pathname.toLowerCase().split(/[^a-z0-9]+/).some(s=>navBlocked.has(s))&&!v.pathname.toLowerCase().split('/').some(s=>navBlocked.has(s.replace(/[-_.]/g,'')));}catch{return false;}};
+  if(includeNavigation&&!safeNav(u.href))throw Error('navigation unavailable on this URL');
   if(challenged.test(host)||challenged.test(path)||challenged.test(fragment)||[...u.searchParams.keys()].some(k=>privateParam(decode(k)))||
      fragment.split(/[?&#;]/).some(pair=>privateParam(pair.split('=')[0])&&pair.includes('=')))throw Error('private page');
   if(document.querySelector('input[type="password"],input[autocomplete*="password"],input[autocomplete="one-time-code"],input[autocomplete="username"],[data-sitekey],[id*="captcha" i],[class*="captcha" i],iframe[src*="captcha" i],iframe[src*="challenge" i],form[action*="login" i],form[action*="signin" i],form[action*="auth" i]'))throw Error('manual verification required');
@@ -124,7 +128,7 @@ function collectVisibleBrowserPage(expectedUrl) {
   if(!document.body||document.querySelector('[aria-modal="true"],dialog[open]'))throw Error('private or modal page');
   const styleTransparent=color=>color==='transparent'||/^rgba\([^)]*,\s*0(?:\.0+)?\)$/.test(color||'');
   const walker=document.createTreeWalker(document.body,NodeFilter.SHOW_TEXT);
-  const max=32768;let size=0,parts=[],count=0,node;
+  const max=32768;let size=0,parts=[],count=0,node;const links=[],linkUrls=new Set();
   while((node=walker.nextNode())){
     if(++count>12000)break;
     const parent=node.parentElement;if(!parent||parent.closest(excluded))continue;
@@ -159,6 +163,7 @@ function collectVisibleBrowserPage(expectedUrl) {
     const piece=sanitize(node.nodeValue||'',max-size-1);
     if(!piece)continue;
     parts.push(piece);size+=encoder.encode(piece).byteLength+1;
+    if(includeNavigation&&links.length<16){const anchor=parent.closest('a[href]');if(anchor&&!anchor.hasAttribute('download')&&!anchor.hasAttribute('onclick')){const url=anchor.href;const label=sanitize(piece,256);if(label&&safeNav(url)&&url!==u.href&&!linkUrls.has(url)){links.push({label,url});linkUrls.add(url);}}}
     if(size>=max-4)break;
   }
   const text=parts.join('\n'),safeTitle=sanitize(title,512);
@@ -167,59 +172,87 @@ function collectVisibleBrowserPage(expectedUrl) {
   const credential=/(?:\b(?:password|access token|api key|one.time code|private key)\s*[:：]|authorization:\s*bearer|-----begin (?:rsa |openssh |ec )?private key-----|(?:access_token|api_key)\s*=|(?:密码|访问令牌|密钥)\s*[:：])/i;
   if(!text||authWords.test(text)||credential.test(text)||credential.test(safeTitle))throw Error('private or empty page');
   if(location.href!==expectedUrl)throw Error('page changed');
-  return {origin:u.origin,title:safeTitle,text,document:performance.timeOrigin};
+  return {origin:u.origin,title:safeTitle,text,document:performance.timeOrigin,...(includeNavigation?{navigation:{url:u.href,links}}:{})};
 }
 let browserPreview=null;
-function clearBrowserPreview(){browserPreview=null;if(byId('browser_review'))byId('browser_review').hidden=true;if(byId('browser_text'))byId('browser_text').value='';}
+function clearBrowserPreview(){browserPreview=null;if(byId('browser_review'))byId('browser_review').hidden=true;if(byId('browser_text'))byId('browser_text').value='';if(byId('browser_links')){byId('browser_links').textContent='';byId('browser_links').hidden=true;}}
 async function activeBrowserTab(){
   const [tab]=await api.tabs.query({active:true,currentWindow:true});
   if(!Number.isSafeInteger(tab?.id)||tab.id<0||!/^https:/.test(tab.url||''))throw Error(msg('browserUnsupported','Select an ordinary web page.'));
   return {id:tab.id,url:tab.url};
 }
-async function extractBrowserPage(tab){
+async function extractBrowserPage(tab,includeNavigation=false){
   try{
-    const results=await api.scripting.executeScript({target:{tabId:tab.id},func:collectVisibleBrowserPage,args:[tab.url]});
+    const results=await api.scripting.executeScript({target:{tabId:tab.id},func:collectVisibleBrowserPage,args:[tab.url,includeNavigation]});
     const p=results[0]?.result;
-    if(results.length!==1||!p||p.origin!==new URL(tab.url).origin||typeof p.title!=='string'||typeof p.text!=='string'||!Number.isFinite(p.document))throw Error('no page');
+    if(results.length!==1||!p||p.origin!==new URL(tab.url).origin||typeof p.title!=='string'||typeof p.text!=='string'||!Number.isFinite(p.document)||includeNavigation&&(!p.navigation||p.navigation.url!==tab.url||!Array.isArray(p.navigation.links)||p.navigation.links.length>16))throw Error('no page');
     const active=await activeBrowserTab();if(active.id!==tab.id||active.url!==tab.url)throw Error('page changed');
     return p;
   }catch{throw Error(msg('browserBlocked','Page unavailable, private, or requires manual verification.'));}
 }
-function sameBrowserPage(a,b){return a.origin===b.origin&&a.title===b.title&&a.text===b.text&&a.document===b.document;}
+function sameBrowserPage(a,b){return a.origin===b.origin&&a.title===b.title&&a.text===b.text&&a.document===b.document&&JSON.stringify(a.navigation||null)===JSON.stringify(b.navigation||null);}
 function browserPost(path,c,body){return localRequest(path,c,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(body)});}
 async function browserDigest(p){
   const h=new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(p.title+'\0'+p.text)));
   return Array.from(h,b=>b.toString(16).padStart(2,'0')).join('');
 }
+async function navigationDigest(p){const n=p.navigation;const fields=[p.title,p.text,n.url,String(p.document),...n.links.flatMap(l=>[l.label,l.url])];const h=new Uint8Array(await crypto.subtle.digest('SHA-256',new TextEncoder().encode(fields.join('\0')+'\0')));return Array.from(h,b=>b.toString(16).padStart(2,'0')).join('');}
+function strictNavigationUrl(raw,origin){try{const v=new URL(raw);const blocked=new Set(['auth','oauth','sso','login','logon','signin','signout','logout','signup','register','account','accounts','profile','settings','password','reset','captcha','challenge','verify','verification','passport','checkout','payment','pay','purchase','cart','order','orders','admin','delete','remove','unsubscribe','subscribe','confirm','accept','reject','token','session','callback','private','download','export','upload','api','rpc','execute']);return raw.length<=768&&/^[\x20-\x7e]+$/.test(raw)&&!/[\\%]/.test(raw)&&v.href===raw&&!raw.includes('?')&&!raw.includes('#')&&v.protocol==='https:'&&v.origin===origin&&!v.port&&!v.username&&!v.password&&!v.search&&!v.hash&&/^\/[A-Za-z0-9/_~.-]*$/.test(v.pathname)&&!v.pathname.includes('//')&&!v.pathname.toLowerCase().split(/[^a-z0-9]+/).some(s=>blocked.has(s))&&!v.pathname.toLowerCase().split('/').some(s=>blocked.has(s.replace(/[-_.]/g,'')));}catch{return false;}}
+async function navigationIdentity(tab,p){if(!p.navigation||!strictNavigationUrl(tab.url,p.origin)||p.navigation.url!==tab.url)throw Error(msg('browserBlocked','Page unavailable or requires manual verification.'));return {tab_id:tab.id,origin:p.origin,url:tab.url,document:String(p.document),digest:await navigationDigest(p)};}
+let navigationPreview=null;
+function clearNavigationPreview(){navigationPreview=null;if(byId('browser_nav_review'))byId('browser_nav_review').hidden=true;if(byId('browser_nav_exact'))byId('browser_nav_exact').textContent='';}
+async function checkNavigationContext(review){const tab=await activeBrowserTab();if(tab.id!==review.tab.id||tab.url!==review.tab.url)throw Error(msg('browserChanged','Page changed. Preview it again.'));const p=await extractBrowserPage(tab,true);if(!sameBrowserPage(p,review.p))throw Error(msg('browserChanged','Page changed. Preview it again.'));return navigationIdentity(tab,p);}
+if(byId('browser_navigation_enable'))byId('browser_navigation_enable').addEventListener('change',()=>{clearBrowserPreview();clearNavigationPreview();});
 if(byId('browser_preview')){
   byId('browser_preview').addEventListener('click',()=>runAction(async()=>{
-    clearBrowserPreview();const tab=await activeBrowserTab();const p=await extractBrowserPage(tab);
-    browserPreview={tab,p};byId('browser_identity').textContent=p.origin+' · '+p.title;
-    byId('browser_text').value=p.text;byId('browser_review').hidden=false;
+    clearBrowserPreview();clearNavigationPreview();const tab=await activeBrowserTab(),navigation=byId('browser_navigation_enable')?.checked===true;if(navigation&&typeof api.tabs.update!=='function')throw Error(msg('browserUpdate','Navigation is unavailable in this browser.'));const p=await extractBrowserPage(tab,navigation);
+    browserPreview={tab,p,navigation};byId('browser_identity').textContent=p.origin+' · '+p.title;
+    byId('browser_text').value=p.text;byId('browser_review').hidden=false;if(navigation&&byId('browser_links')){byId('browser_links').textContent=p.navigation.url+'\n'+p.navigation.links.map((l,i)=>'L'+(i+1)+' '+l.label+'\n'+l.url).join('\n');byId('browser_links').hidden=false;}
     status(msg('browserReview','Review exactly what will be shared for five minutes.'));
   }));
   byId('browser_cancel').addEventListener('click',()=>{clearBrowserPreview();});
   byId('browser_share').addEventListener('click',()=>runAction(async()=>{
     const reviewed=browserPreview;if(!reviewed)throw Error(msg('browserChanged','Page changed. Preview it again.'));
     // Review binds exact tab, full URL locally, document epoch, title and text.
-    const check=async()=>{const tab=await activeBrowserTab();if(tab.id!==reviewed.tab.id||tab.url!==reviewed.tab.url)throw Error(msg('browserChanged','Page changed. Preview it again.'));const p=await extractBrowserPage(tab);if(!sameBrowserPage(p,reviewed.p))throw Error(msg('browserChanged','Page changed. Preview it again.'));};
+    const check=async()=>{const tab=await activeBrowserTab();if(tab.id!==reviewed.tab.id||tab.url!==reviewed.tab.url)throw Error(msg('browserChanged','Page changed. Preview it again.'));const p=await extractBrowserPage(tab,reviewed.navigation);if(!sameBrowserPage(p,reviewed.p))throw Error(msg('browserChanged','Page changed. Preview it again.'));};
     try{
       await check();const c=config();const info=await authenticatedStatus(c);
       if(info.browser_snapshot!==true)throw Error(msg('browserUpdate','Start the desktop browser connector with page sharing support.'));
-      const {p,tab}=reviewed;const {generation}=await browserPost('browser-prepare',c,{tab_id:tab.id,origin:p.origin,digest:await browserDigest(p)});
+      const {p,tab,navigation}=reviewed;if(navigation&&info.browser_navigation_handoff!==true)throw Error(msg('browserUpdate','Start the desktop connector with navigation handoff support.'));const {generation}=await browserPost(navigation?'browser-prepare-navigation':'browser-prepare',c,{tab_id:tab.id,origin:p.origin,digest:navigation?await navigationDigest(p):await browserDigest(p)});
       if(!OP.test(generation||''))throw Error(msg('browserChanged','Page changed. Preview it again.'));
       await check();
-      const reply=await browserPost('browser-share',c,{generation,tab_id:tab.id,origin:p.origin,title:p.title,text:p.text});
+      const reply=await browserPost(navigation?'browser-share-navigation':'browser-share',c,{generation,tab_id:tab.id,origin:p.origin,title:p.title,text:p.text,...(navigation?{url:p.navigation.url,document:String(p.document),links:p.navigation.links}:{})});
       if(reply.generation!==generation)throw Error(msg('browserChanged','Page changed. Preview it again.'));
       status(msg('browserShared','Shared with desktop for five minutes. Agent access requires separate approval.'));
     }finally{clearBrowserPreview();}
   }));
   byId('browser_clear').addEventListener('click',()=>runAction(async()=>{
-    clearBrowserPreview();const c=config();const info=await localRequest('status',c);
+    clearBrowserPreview();clearNavigationPreview();const c=config();const info=await localRequest('status',c);
     if(info.ready!==true||info.api_version!==1||info.browser_snapshot!==true)throw Error(msg('browserUpdate','Start the desktop browser connector with page sharing support.'));
     const reply=await browserPost('browser-clear',c,{});if(reply.cleared!==true)throw Error(msg('browserChanged','Page changed. Preview it again.'));
     status(msg('browserCleared','Shared page revoked.'));
   }));
+}
+// The popup must be explicitly opened and clicked by the owner. No polling
+// timer, background worker, page script execution from the model or automatic
+// navigation. The page is re-extracted before disclosure, claim and tab.update.
+if(byId('browser_nav_check')){
+  byId('browser_nav_check').addEventListener('click',()=>runAction(async()=>{
+    clearNavigationPreview();if(typeof api.tabs.update!=='function')throw Error(msg('browserUpdate','Navigation is unavailable in this browser.'));const tab=await activeBrowserTab();const p=await extractBrowserPage(tab,true);const identity=await navigationIdentity(tab,p);const c=config();const info=await authenticatedStatus(c);
+    if(info.browser_navigation_handoff!==true)throw Error(msg('browserUpdate','Start the desktop connector with navigation handoff support.'));
+    const {pending}=await browserPost('browser-nav-poll',c,identity);if(!pending){status(msg('browserNavNone','No exact navigation request for this tab.'));return;}
+    const index=typeof pending.link_id==='string'&&/^L(?:[1-9]|1[0-6])$/.test(pending.link_id)?Number(pending.link_id.slice(1))-1:-1;
+    const link=p.navigation.links[index];if(!OP.test(pending.action_id||'')||pending.source_url!==tab.url||!link||pending.target_url!==link.url||pending.label!==link.label||!strictNavigationUrl(pending.target_url,p.origin)||pending.target_url===tab.url)throw Error(msg('browserChanged','Page changed. Preview it again.'));
+    navigationPreview={tab,p,identity,pending};byId('browser_nav_exact').textContent=pending.source_url+'\n→ '+pending.target_url+'\n'+pending.label;byId('browser_nav_review').hidden=false;status(msg('browserNavReview','Review exact destination. Open only if you intend to navigate this tab.'));
+  }));
+  byId('browser_nav_confirm').addEventListener('click',()=>runAction(async()=>{
+    const reviewed=navigationPreview;if(!reviewed)throw Error(msg('browserChanged','Page changed. Preview it again.'));
+    try{const identity=await checkNavigationContext(reviewed);const c=config();const reply=await browserPost('browser-nav-claim',c,{identity,action_id:reviewed.pending.action_id});const claimed=reply.claimed;
+      if(reply.navigation_verified!==false||!claimed||['action_id','source_url','target_url','link_id','label'].some(k=>claimed[k]!==reviewed.pending[k])||!strictNavigationUrl(claimed.target_url,reviewed.p.origin))throw Error(msg('browserChanged','Page changed. Preview it again.'));
+      await checkNavigationContext(reviewed);await api.tabs.update(reviewed.tab.id,{url:claimed.target_url});status(msg('browserNavOpened','Navigation requested in this tab. Review and share the new page manually.'));
+    }finally{clearNavigationPreview();clearBrowserPreview();}
+  }));
+  byId('browser_nav_deny').addEventListener('click',()=>runAction(async()=>{const reviewed=navigationPreview;if(!reviewed)return;try{const identity=await checkNavigationContext(reviewed);await browserPost('browser-nav-deny',config(),{identity,action_id:reviewed.pending.action_id});status(msg('browserNavDenied','Navigation request denied.'));}finally{clearNavigationPreview();}}));
 }
 // IEEE/CNKI are always ordinary user-driven browser workflows. No hidden
 // requests to provider endpoints, including PDF viewers. Preview is local to

@@ -1414,7 +1414,28 @@ impl Workbench {
                 return Ok(());
             }
         }
-        if let Some(annotation_id) = source.annotation_id.as_ref() {
+        if let (Some(revision),Some(annotation_id),Some(annotation_sha),Some(source_sha))=(source.unit_revision,source.annotation_id.as_ref(),source.annotation_sha256.as_ref(),source.source_sha256.as_ref()){
+            let historical=self.lib()?.load_revision(&source.unit_id,revision)?;
+            let annotation=self.lib()?.verify_historical_annotation_receipt(&source.unit_id,revision,annotation_id,annotation_sha)?;
+            anyhow::ensure!(source.attachment_id.as_ref()==Some(&annotation.attachment_id)&&source.attachment_version==Some(annotation.attachment_version)
+                &&source.page==annotation.page.and_then(|p|p.checked_add(1))
+                &&source.delta_id.as_deref()==annotation.anchor.get("delta_id").and_then(|v|v.as_str()),"saved annotation locator differs");
+            if let Some(anchor)=source.anchor.as_ref(){
+                anyhow::ensure!(annotation.anchor.get("coordinate_space").and_then(|v|v.as_str())==Some("normalized-visible-top-left-v1")
+                    &&reader::rect_from_anchor(&annotation.anchor)==Some(anchor.rect)
+                    &&reader::rects_from_anchor(&annotation.anchor)==anchor.effective_rects()
+                    &&anchor.quote.as_ref().is_none_or(|quote|quote==&annotation.text),"saved annotation geometry differs");
+            }
+            let historical_attachment=historical.attachments.iter().find(|a|Some(&a.id)==source.attachment_id.as_ref()&&Some(a.version)==source.attachment_version).context("historical attachment missing")?;
+            let historical_sha=if let Some(delta)=source.delta_id.as_ref(){historical.deltas.iter().find(|d|&d.id==delta&&d.attachment_id==historical_attachment.id&&d.attachment_version==historical_attachment.version).map(|d|&d.sha256).context("historical PDF version missing")?}else{&historical_attachment.sha256};
+            anyhow::ensure!(historical_sha==source_sha,"saved historical PDF identity differs");
+            // A retained source link must never inherit changed current
+            // annotation geometry. The existing PDF reader also requires its
+            // exact current attachment/delta identity before opening.
+            let current_sha=if let Some(delta)=source.delta_id.as_ref(){item.deltas.iter().find(|d|&d.id==delta&&d.attachment_id==historical_attachment.id&&d.attachment_version==historical_attachment.version).map(|d|&d.sha256)}
+                else{item.attachments.iter().find(|a|a.id==historical_attachment.id&&a.version==historical_attachment.version).map(|a|&a.sha256)};
+            anyhow::ensure!(current_sha==Some(source_sha),"saved PDF version unavailable; source receipt retained");
+        }else         if let Some(annotation_id) = source.annotation_id.as_ref() {
             let annotation = item.annotations.iter().find(|a| &a.id == annotation_id);
             if let Some(a) = annotation {
                 anyhow::ensure!(

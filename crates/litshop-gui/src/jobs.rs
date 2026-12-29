@@ -237,6 +237,7 @@ pub struct Outcome {
     pub conflict: Option<crate::conflict_ui::ConflictReview>,
     pub annotation_review: Option<crate::annotation_merge_ui::AnnotationReview>,
     pub clear_annotation_review: bool,
+    pub clear_annotation_note_selection:Option<u64>,
     pub clear_record_review: bool,
     pub sync_preview: Option<litshop_sync::LibrarySyncPreview>,
     pub sync_binding: Option<[u8; 32]>,

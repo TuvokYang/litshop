@@ -30,6 +30,7 @@ mod publication_ui;
 mod reader;
 mod reader_tabs;
 mod reader_ui;
+mod reader_annotation_note;
 mod pdf_external_ui;
 mod records_ui;
 mod rich_edit;
@@ -978,6 +979,7 @@ impl Workbench {
                             self.annotation_review = Some(review);
                         }
                         if outcome.clear_record_review { self.records.clear(); }
+                        if let Some(serial)=outcome.clear_annotation_note_selection {if let Some(r)=self.reader.as_mut().filter(|r|r.open_serial==serial){r.sidebar_ann_selected.clear();}}
                         if outcome.clear_annotation_review {
                             self.annotation_review = None;
                         }

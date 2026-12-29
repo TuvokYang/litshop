@@ -564,6 +564,46 @@ impl Library {
             files: files.into_values().collect(),
         })
     }
+    /// Explicit recovery-only projection reconciliation. The caller supplies
+    /// an independently authenticated complete native physical inventory, not
+    /// a digest taken from the disposable index. Recheck every authority byte
+    /// and tombstone before replacing only this unit's derived projection.
+    ///
+    /// Ordinary reads/edits and normal sync deliberately retain their indexed
+    /// immutable-history fence. Do not use this operation to accept a divergent
+    /// local branch or to clear an unexplained index warning.
+    pub fn reconcile_verified_unit_projection(
+        &mut self,
+        id: &str,
+        expected_inventory: &[StoredFile],
+        expected_tombstone: bool,
+    ) -> Result<()> {
+        let root = self.unit_path(id)?;
+        let packed = unit_pack::is_packed(&root);
+        let (head, logical) = verify_directory(&root)?;
+        ensure!(head.id == id && head.deleted == expected_tombstone,
+            "verified projection recovery unit/tombstone differs");
+        // Packed transport inventory describes physical pack/head + payloads,
+        // not the legacy logical revision file list.
+        let actual = if packed {
+            self.unit_pack_inventory(id, true)?.files
+        } else {
+            logical.into_values().collect()
+        };
+        let mut actual = actual;
+        let mut expected = expected_inventory.to_vec();
+        actual.sort_by(|a,b|a.relative_path.cmp(&b.relative_path));
+        expected.sort_by(|a,b|a.relative_path.cmp(&b.relative_path));
+        ensure!(actual == expected, "verified projection recovery inventory differs");
+        // No authoritative file mutation or history reset. The ordinary
+        // projection transaction rebinds exact retained source extraction
+        // receipts where possible and rebuilds materialized metadata/FTS.
+        self.begin_mutation()?;
+        self.project(&head)?;
+        ensure!(self.load(id)? == head, "verified projection remains inconsistent");
+        Ok(())
+    }
+
     /// Export only files referenced by finalized manifests, excluding orphan/staging files.
     /// Stage beside destination, validate each copied byte and history, then rename.
     pub fn export_unit_directory(&self, id: &str, dest: &Path) -> Result<()> {
@@ -628,6 +668,50 @@ impl Library {
         let path = checked_file(&self.unit_path(id)?, &d.relative_path)?;
         ensure!(fs::metadata(&path)?.len() == d.size, "delta size mismatch");
         Ok(path)
+    }
+    /// Verify a bounded, owner-selected set of current immutable annotation
+    /// records, including their packed body and exact manifest projection.
+    /// No verification of unrelated attachments or historical revisions is
+    /// necessary to construct a linked note from these selected records.
+    pub fn verify_annotation_selection(&self,id:&str,revision:u64,expected:&[Annotation])->Result<()> {
+        ensure!((1..=256).contains(&expected.len()),"invalid annotation selection count");
+        let manifest=self.load(id)?;
+        ensure!(!manifest.deleted&&manifest.revision==revision,"annotation selection changed");
+        let mut seen=BTreeSet::new();
+        let mut bytes_total=0u64;
+        let unit=self.unit_path(id)?;
+        for reviewed in expected{
+            validate_id(&reviewed.id)?;
+            ensure!(seen.insert(reviewed.id.as_str()),"duplicate reviewed annotation");
+            let live=manifest.annotations.iter().find(|a|a.id==reviewed.id).context("reviewed annotation missing")?;
+            ensure!(live==reviewed,"reviewed annotation changed");
+            let stored=StoredFile{relative_path:live.relative_path.clone(),sha256:live.sha256.clone(),size:live.size};
+            validate_stored(&stored,"annotations/")?;
+            bytes_total=bytes_total.checked_add(live.size).context("annotation byte budget overflow")?;
+            ensure!(live.size<=1024*1024&&bytes_total<=8*1024*1024,"annotation selection exceeds byte budget");
+            let raw=read_unit_bytes(&unit,&live.relative_path,live.size)?;
+            ensure!(raw.len() as u64==live.size&&hex::encode(Sha256::digest(&raw))==live.sha256,"reviewed annotation checksum differs");
+            let decoded:AnnotationInput=serde_json::from_slice(&raw)?;
+            verify_annotation_projection(&decoded,live)?;
+        }
+        ensure!(self.load(id)?==manifest,"annotation selection changed during verification");
+        Ok(())
+    }
+    /// Check one immutable historical annotation receipt without treating a
+    /// same-ID current annotation as the original selected evidence.
+    pub fn verify_historical_annotation_receipt(&self,id:&str,revision:u64,annotation_id:&str,expected_sha256:&str)->Result<Annotation>{
+        validate_id(annotation_id)?;
+        let manifest=self.load_revision(id,revision)?;
+        ensure!(!manifest.deleted,"historical annotation unit deleted");
+        let live=manifest.annotations.iter().find(|a|a.id==annotation_id).context("historical annotation absent")?;
+        ensure!(live.sha256==expected_sha256&&live.size<=1024*1024,"historical annotation identity differs");
+        let stored=StoredFile{relative_path:live.relative_path.clone(),sha256:live.sha256.clone(),size:live.size};
+        validate_stored(&stored,"annotations/")?;
+        let raw=read_unit_bytes(&self.unit_path(id)?,&live.relative_path,live.size)?;
+        ensure!(raw.len() as u64==live.size&&hex::encode(Sha256::digest(&raw))==live.sha256,"historical annotation body differs");
+        let decoded:AnnotationInput=serde_json::from_slice(&raw)?;
+        verify_annotation_projection(&decoded,live)?;
+        Ok(live.clone())
     }
     pub fn verified_attachment_path(&self, id: &str, attachment_id: &str) -> Result<PathBuf> {
         let m = self.load(id)?;

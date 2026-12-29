@@ -29,6 +29,14 @@ pub struct SourceLink {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub fragment: Option<String>,
     pub annotation_id: Option<String>,
+    /// Immutable selected annotation receipt. All three fields are present
+    /// together for newly reviewed PDF annotation notes; legacy links remain unchanged.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub unit_revision: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub annotation_sha256: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub source_sha256: Option<String>,
     pub block_id: Option<Uuid>,
     pub anchor: Option<PdfAnchor>,
     pub label: String,
@@ -541,6 +549,12 @@ fn validate_source(s: &SourceLink) -> Result<()> {
     {
         ensure!(resource_id(id), "invalid source id");
     }
+    let has_receipt=s.unit_revision.is_some()||s.annotation_sha256.is_some()||s.source_sha256.is_some();
+    if has_receipt{
+        let valid_digest=|value:&Option<String>|value.as_ref().is_some_and(|v|v.len()==64&&v.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)));
+        ensure!(s.unit_revision.is_some_and(|r|r>0)&&valid_digest(&s.annotation_sha256)&&valid_digest(&s.source_sha256)
+            &&s.annotation_id.is_some()&&s.attachment_id.is_some()&&s.attachment_version.is_some(),"incomplete annotation source receipt");
+    }
     if let Some(v) = s.attachment_version {
         ensure!(
             v > 0 && s.attachment_id.is_some(),
@@ -963,6 +977,7 @@ mod tests {
             chapter: None,
             fragment: None,
             annotation_id: None,
+            unit_revision:None,annotation_sha256:None,source_sha256:None,
             block_id: None,
             anchor: Some(PdfAnchor {
                 page: 2,

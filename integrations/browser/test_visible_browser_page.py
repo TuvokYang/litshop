@@ -22,6 +22,7 @@ def main(chromium, unsandboxed):
         <div contenteditable>EDIT_SECRET</div><div aria-hidden="true">ARIA_SECRET</div>
         <iframe srcdoc="<p>FRAME_SECRET</p>"></iframe>
         <div style="margin-top:2000px">BELOW_SECRET</div></main>''',
+      '/navigation': '''<title>Fixture links</title><main><p>Visible science</p><a href="/papers/two">Paper two</a><a href="https://other.org/paper">Other</a><a href="/papers/three?token=secret">Query</a><a href="/papers/three#section">Fragment</a><a href="/log-out">Action</a><a hidden href="/papers/hidden">Hidden</a><a href="/papers/covered" style="position:absolute;left:-2000px">Offscreen</a><form><a href="/papers/form">Form link</a></form></main>''',
       '/login':'<title>Fixture</title><p>Visible account</p>',
       '/password':'<title>Fixture Science</title><input type=password value=FAKESECRET><p>Visible evidence</p>',
       '/captcha-page':'<title>Fixture</title><p>Robot verification</p>',
@@ -49,6 +50,13 @@ def main(chromium, unsandboxed):
                 captured=page.evaluate(f'({extract})',page.url)
                 assert captured['origin']==base and captured['title']=='Fixture science'
                 assert captured['text']=='Visible evidence.',captured
+            page.goto(base+'/navigation')
+            nav=page.evaluate(f'([url,nav])=>({extract})(url,nav)',[page.url,True])
+            assert nav['navigation']['links']==[{'label':'Paper two','url':base+'/papers/two'}],nav
+            page.goto(base+'/navigation?query=paper')
+            try: page.evaluate(f'([url,nav])=>({extract})(url,nav)',[page.url,True])
+            except Error: pass
+            else: raise AssertionError('query navigation capability accepted')
             for url in [base+path for path in ['/login','/password','/captcha-page','/challenge-shaped','/modal','/hidden',
                    '/credential','/ambiguous','/lo%67in','/article?access%5Ftoken=FAKESECRET','/article#access_token=FAKESECRET',
                    '/article#/oauth/return']]+['http://example.org/article','https://127.0.0.1/article',

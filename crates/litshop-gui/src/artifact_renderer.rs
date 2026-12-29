@@ -4,15 +4,19 @@
 use litshop_research::workspace_artifact::ArtifactSnapshot;
 #[path="artifact_svg.rs"]
 mod svg;
+#[path="artifact_static_html.rs"]
+pub(super) mod static_html;
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
 pub(super) enum PreviewBlocker{
     UnsupportedType,
     RestrictedSvg,
+    RestrictedHtml,
     InteractiveDriverUnavailable,
 }
 pub(super) enum Preview {
     NativeSvg(svg::Raster),
+    NativeHtml(static_html::StaticHtmlDocument),
     SourceOnly(PreviewBlocker),
 }
 pub(super) trait ArtifactRendererProvider{
@@ -28,9 +32,13 @@ impl ArtifactRendererProvider for NativeArtifactRenderer {
                 Ok(raster)=>Preview::NativeSvg(raster),
                 Err(_)=>Preview::SourceOnly(PreviewBlocker::RestrictedSvg),
             },
-            // Deliberately unsupported: no unsafe browser/shell launch,
-            // script evaluator or placeholder interactive result.
-            Some("html"|"htm"|"js"|"mjs"|"jsx"|"ts"|"tsx")=>Preview::SourceOnly(PreviewBlocker::InteractiveDriverUnavailable),
+            // Inert structure only. No JS/CSS, resource fetch or browser.
+            Some("html"|"htm")=>match static_html::parse(artifact.bytes()){
+                Ok(doc)=>Preview::NativeHtml(doc),
+                Err(_)=>Preview::SourceOnly(PreviewBlocker::RestrictedHtml),
+            },
+            // Standalone scripts remain source-only. No unsafe evaluator.
+            Some("js"|"mjs"|"jsx"|"ts"|"tsx")=>Preview::SourceOnly(PreviewBlocker::InteractiveDriverUnavailable),
             _=>Preview::SourceOnly(PreviewBlocker::UnsupportedType),
         }
     }

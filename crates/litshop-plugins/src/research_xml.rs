@@ -39,7 +39,7 @@ pub const XML_RESEARCH_TOOLS: &[&str] = &[
     "write_workspace_file", "delete_workspace_file", "list_workspace_transactions",
     "restore_workspace_file", "search_public_literature",
     "call_reviewed_mcp_tool","read_reviewed_mcp_resource",
-    "list_selected_browser_page","read_selected_browser_page",
+    "list_selected_browser_page","read_selected_browser_page","find_selected_browser_identifiers","list_selected_browser_links","request_selected_browser_navigation",
     "get_citation_metadata","export_bibliography",
     "list_item_children","update_note_text","update_annotation_comment","delete_item",
     "list_study_tasks","get_study_task","list_study_task_history",
@@ -200,8 +200,9 @@ pub fn parse_tool_call(response: &str, allowed: &[&str]) -> Result<Option<XmlToo
         "search_public_literature"=>&["query","limit"],
         "call_reviewed_mcp_tool"=>&["selection_id","arguments"],
         "read_reviewed_mcp_resource"=>&["selection_id"],
-        "list_selected_browser_page"=>&[],
+        "list_selected_browser_page"|"list_selected_browser_links"|"find_selected_browser_identifiers"=>&[],
         "read_selected_browser_page"=>&["offset","max_bytes"],
+        "request_selected_browser_navigation"=>&["link_id"],
         _=>crate::lifecycle_wire::allowed_keys(name).or_else(||crate::reference_wire::allowed_keys(name)).or_else(||crate::todo_wire::allowed_keys(name)).or_else(||crate::workspace_wire::allowed_keys(name)).context("unsupported XML tool")?,
     };
     ensure!(obj.keys().all(|key|allowed_keys.contains(&key.as_str())), "unknown XML tool argument property");

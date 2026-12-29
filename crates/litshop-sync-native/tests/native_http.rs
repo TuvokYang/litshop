@@ -1997,3 +1997,83 @@ fn independent_recovery_reuses_published_review_after_adoption_failure() -> Resu
     }
     Ok(())
 }
+
+/// The remote unit alone authenticates an existing complete local unit even
+/// if the disposable SQLite witness was accidentally damaged. The independent
+/// receiver repairs only the verified projection, not native unit bytes, and
+/// preserves the ordinary read/sync immutable-history guard until review.
+#[test]
+fn native_recovery_repairs_damaged_projection_for_exact_existing_units_only() -> Result<()> {
+    let server = Server::start();
+    {
+        let mut s=server.state.lock().unwrap();
+        s.fail_second=false;
+        s.clean_listing=true;
+    }
+    let tmp=tempfile::tempdir()?;
+    let key=[91u8;32];
+    let client=DavClient::new(&server.addr,None,None)?;
+    let options=SyncOptions::new(key);
+    let mut source=Library::open(tmp.path().join("source"))?;
+    let a=source.create("verifiedexistingalpha")?;
+    source.add_note(&a,"rebuildauthenticatednote")?;
+    let b=source.create("verifiedexistingdeleted")?;
+    source.delete(&b)?;
+    let c=source.create("conflictinglocaloriginal")?;
+    source.create_collection(0,"Empty retained recovery collection",None)?;
+    let preview=preview(&client,&mut source,&key)?;
+    execute(&client,&mut source,&options,&preview,&[])?;
+    let mut target=Library::open(tmp.path().join("target"))?;
+    let discovery=client.list_remote_units(&key)?;
+    assert!(discovery.errors.is_empty());
+    let first=litshop_sync_native::recover_independent_units(&client,&mut target,&key,&discovery,false)?;
+    assert!(first.organization_restored&&first.index_verified&&first.failures.is_empty());
+    // Capture exact physical source packs; no authority is modified by
+    // deliberate SQLite projection corruption in this disposable fixture.
+    let before_a=target.unit_pack_inventory(&a,true)?;
+    let before_b=target.unit_pack_inventory(&b,true)?;
+    // Real divergent local branch, retained throughout recovery.
+    target.set_title(&c,"locallydivergentretained")?;
+    let before_c=target.unit_pack_inventory(&c,true)?;
+    {
+        let db=rusqlite::Connection::open(target.root().join("library.sqlite"))?;
+        assert_eq!(db.execute("UPDATE unit_projection SET manifest_sha256=?1 WHERE id=?2",rusqlite::params!["0".repeat(64),&a])?,1);
+        assert_eq!(db.execute("UPDATE unit_projection SET revision=9999 WHERE id=?1",rusqlite::params![&b])?,1);
+    }
+    // Ordinary read remains guarded; independent authenticated recovery is
+    // what allows repairing this particular stale witness.
+    assert!(target.load(&a).is_err());
+    assert!(target.load(&b).is_err());
+    // An incomplete/incorrect reviewed inventory cannot clear the witness.
+    let mut wrong=before_a.files.clone();
+    wrong.first_mut().context("fixture inventory empty")?.sha256="f".repeat(64);
+    assert!(target.reconcile_verified_unit_projection(&a,&wrong,false).is_err());
+    assert!(target.reconcile_verified_unit_projection(&a,&before_a.files,true).is_err());
+    assert!(target.load(&a).is_err());
+    let (puts,deletes,remote)={
+        let mut s=server.state.lock().unwrap();
+        // Delete only the synthetic catalog to prove no reliance on it.
+        s.files.retain(|path,_|!path.starts_with("/catalog/"));
+        (s.put_body_bytes,s.delete_paths.len(),s.files.clone())
+    };
+    let report=litshop_sync_native::recover_independent_units(&client,&mut target,&key,&discovery,false)?;
+    assert!(report.unchanged.contains(&a)&&report.unchanged.contains(&b),"exact native authority must be accepted: {:?}",report.failures);
+    assert_eq!(report.failures.len(),1);
+    assert!(report.failures.contains_key(&c));
+    assert!(report.restored.is_empty()&&report.organization_restored&&report.index_verified,"{:?}",report.index_warnings);
+    assert_eq!(before_a,target.unit_pack_inventory(&a,true)?);
+    assert_eq!(before_b,target.unit_pack_inventory(&b,true)?);
+    assert_eq!(before_c,target.unit_pack_inventory(&c,true)?);
+    assert_eq!(target.load(&a)?.title,"verifiedexistingalpha");
+    assert!(target.load(&b)?.deleted);
+    assert_eq!(target.load(&c)?.title,"locallydivergentretained");
+    assert!(target.search("rebuildauthenticatednote")?.iter().any(|item|item.id==a));
+    assert!(target.search("verifiedexistingdeleted")?.iter().all(|item|item.id!=b));
+    {
+        let s=server.state.lock().unwrap();
+        assert_eq!(puts,s.put_body_bytes);
+        assert_eq!(deletes,s.delete_paths.len());
+        assert_eq!(remote,s.files);
+    }
+    Ok(())
+}

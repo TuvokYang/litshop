@@ -3,6 +3,8 @@
 //! arbitrary URLs or interprets HTML/script. Files stay in the unit directory.
 pub mod literature_search;
 pub mod browser_session;
+pub mod extension_bundle;
+pub mod browser_navigation;
 mod owner_connector;
 pub mod provider_handoff;
 pub mod acquisition;

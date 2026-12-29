@@ -1,11 +1,12 @@
 //! Ephemeral, owner-published browser evidence, never a live browser controller.
 //! Only the authenticated desktop connector can publish; research callers can
 //! review and read the exact immutable snapshot until replacement/revocation.
-use anyhow::{anyhow, ensure, Result};
+use anyhow::{anyhow, ensure, Context, Result};
+use crate::browser_navigation::{self,ReviewedNavigation,BrowserLink,NavigationPublish,NavigationIdentity,NavigationDecision,NavigationHandoff};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use std::{
-    sync::{Arc, Mutex},
+    sync::{Arc, Mutex,atomic::{AtomicBool,Ordering}},
     time::{Duration, Instant},
 };
 use url::{Host, Url};
@@ -24,6 +25,8 @@ pub struct BrowserPage {
     origin: String,
     title: String,
     text: String,
+    #[serde(skip)]
+    navigation:Option<ReviewedNavigation>,
 }
 impl BrowserPage {
     pub fn generation(&self) -> &str {
@@ -41,6 +44,9 @@ impl BrowserPage {
     pub fn text(&self) -> &str {
         &self.text
     }
+    pub fn navigation_links(&self)->&[BrowserLink]{self.navigation.as_ref().map(|n|n.links.as_slice()).unwrap_or_default()}
+    pub fn navigation_supported(&self)->bool{self.navigation.as_ref().is_some_and(|n|!n.links.is_empty())}
+    pub fn navigation_source(&self)->Option<&str>{self.navigation.as_ref().map(|n|n.identity.url.as_str())}
 }
 
 #[derive(Clone)]
@@ -49,7 +55,9 @@ struct Session {
     running: bool,
     pending: Option<Pending>,
     page: Option<(BrowserPage, Instant)>,
+    navigation:Option<PendingNavigation>,
 }
+struct PendingNavigation{revoked:Arc<AtomicBool>,generation:String,identity:NavigationIdentity,extension:String,handoff:NavigationHandoff,expires:Instant}
 struct Pending {
     generation: String,
     extension: String,
@@ -57,6 +65,7 @@ struct Pending {
     tab_id: u64,
     digest: String,
     expires: Instant,
+    navigation:bool,
 }
 
 #[derive(Deserialize)]
@@ -110,6 +119,17 @@ impl BrowserSelection {
     pub fn page(&self) -> &BrowserPage {
         &self.page
     }
+    /// Queue one exact desktop-reviewed link for explicit extension-owner
+    /// confirmation. This does not navigate or certify a remote page load.
+    pub fn queue_navigation(&self,link_id:&str,revoked:Arc<AtomicBool>)->Result<String>{
+        let mut s=self.session.0.lock().map_err(|_|anyhow!("browser selection unavailable"))?;ensure!(s.running,"browser connector stopped");
+        let (page,expires)=s.page.as_ref().context("browser page absent")?;ensure!(Instant::now()<*expires&&page.generation==self.page.generation&&page.tab_id==self.page.tab_id&&page.origin==self.page.origin,"browser page selection changed");
+        let n=page.navigation.as_ref().context("selected tab has no navigation capability")?;let link=n.links.iter().find(|l|l.id==link_id).context("unknown reviewed visible link")?;
+        let action_id=Uuid::new_v4().to_string();let handoff=NavigationHandoff{action_id:action_id.clone(),source_url:n.identity.url.clone(),target_url:link.url.clone(),label:link.label.clone(),link_id:link.id.clone()};
+        let pending=PendingNavigation{revoked:revoked.clone(),generation:page.generation.clone(),identity:n.identity.clone(),extension:n.extension.clone(),handoff,expires:Instant::now()+Duration::from_secs(90)};
+        ensure!(!revoked.load(Ordering::Acquire)&&s.navigation.as_ref().is_none_or(|p|Instant::now()>=p.expires||p.revoked.load(Ordering::Acquire)),"another navigation is awaiting owner confirmation");s.navigation=Some(pending);Ok(action_id)
+    }
+    pub fn cancel_navigation(&self,action_id:&str){if let Ok(mut s)=self.session.0.lock(){if s.navigation.as_ref().is_some_and(|p|p.generation==self.page.generation&&p.handoff.action_id==action_id){s.navigation=None;}}}
     pub fn read(&self) -> Result<BrowserPage> {
         self.session.read_reviewed(
             self.page.generation(),
@@ -172,7 +192,7 @@ fn ordinary_https_host(host: &str) -> bool {
     !PRIVATE_SUFFIXES.contains(labels.last().unwrap())
         && !labels.iter().any(|label| AUTH_LABELS.contains(label))
 }
-fn canonical_origin(origin: &str) -> bool {
+pub(crate) fn canonical_origin(origin: &str) -> bool {
     if origin.len() > 512 || origin.chars().any(char::is_control) {
         return false;
     }
@@ -190,7 +210,7 @@ fn invisible_format(c: char) -> bool {
     matches!(c, '\u{061c}' | '\u{200b}'..='\u{200f}' | '\u{202a}'..='\u{202e}' |
         '\u{2060}'..='\u{206f}' | '\u{feff}')
 }
-fn safe_text(s: &str, limit: usize) -> bool {
+pub(crate) fn safe_text(s: &str, limit: usize) -> bool {
     !s.trim().is_empty()
         && s.len() <= limit
         && !s
@@ -200,7 +220,7 @@ fn safe_text(s: &str, limit: usize) -> bool {
 // Best-effort rejection of unmistakable credential/challenge content even
 // if a local sender bypasses the extension's DOM check. This is not a DLP
 // classifier or proof that all visible data is public.
-fn sensitive_content(s: &str) -> bool {
+pub(crate) fn sensitive_content(s: &str) -> bool {
     let lower = s.to_lowercase();
     let text = lower.split_whitespace().collect::<Vec<_>>().join(" ");
     [
@@ -254,6 +274,7 @@ impl BrowserSession {
             running: true,
             pending: None,
             page: None,
+            navigation:None,
         })))
     }
     /// Returns only current, unexpired owner-published evidence.
@@ -267,6 +288,7 @@ impl BrowserSession {
             .is_some_and(|(_, expiry)| Instant::now() >= *expiry)
         {
             s.page = None;
+            s.navigation=None;
         }
         s.page.as_ref().map(|(page, _)| page.clone())
     }
@@ -296,6 +318,7 @@ impl BrowserSession {
         if let Ok(mut s) = self.0.lock() {
             s.pending = None;
             s.page = None;
+            s.navigation=None;
         }
     }
     pub(crate) fn stop(&self) {
@@ -303,9 +326,12 @@ impl BrowserSession {
             s.running = false;
             s.pending = None;
             s.page = None;
+            s.navigation=None;
         }
     }
-    pub(crate) fn prepare(&self, extension: &str, p: Prepare) -> Result<String> {
+    pub(crate) fn prepare(&self, extension: &str, p: Prepare) -> Result<String> {self.prepare_mode(extension,p,false)}
+    pub(crate) fn prepare_navigation(&self,extension:&str,p:Prepare)->Result<String>{self.prepare_mode(extension,p,true)}
+    fn prepare_mode(&self, extension: &str, p: Prepare,navigation:bool) -> Result<String> {
         ensure!(
             canonical_origin(&p.origin)
                 && p.tab_id <= 9_007_199_254_740_991
@@ -328,6 +354,7 @@ impl BrowserSession {
             tab_id: p.tab_id,
             digest: p.digest,
             expires: Instant::now() + PREPARE_TTL,
+            navigation,
         });
         Ok(generation)
     }
@@ -346,7 +373,7 @@ impl BrowserSession {
                 && expected.generation == p.generation
                 && expected.extension == extension
                 && expected.tab_id == p.tab_id
-                && expected.origin == p.origin,
+                && expected.origin == p.origin && !expected.navigation,
             "browser capability mismatch or expired"
         );
         // A matching attempt consumes the permission even on malformed content.
@@ -360,6 +387,7 @@ impl BrowserSession {
             "browser preview changed or exceeded limits"
         );
         let generation = p.generation.clone();
+        s.navigation=None;
         s.page = Some((
             BrowserPage {
                 generation: p.generation,
@@ -367,10 +395,31 @@ impl BrowserSession {
                 origin: p.origin,
                 title: p.title,
                 text: p.text,
+                navigation:None,
             },
             Instant::now() + PAGE_TTL,
         ));
         Ok(generation)
+    }
+    pub(crate) fn publish_navigation(&self,extension:&str,p:NavigationPublish)->Result<String>{
+        let mut s=self.0.lock().map_err(|_|anyhow!("browser selection unavailable"))?;ensure!(s.running,"browser connector stopped");
+        let expected=s.pending.as_ref().context("browser navigation preview absent")?;
+        ensure!(Instant::now()<expected.expires&&expected.navigation&&expected.generation==p.generation&&expected.extension==extension&&expected.tab_id==p.tab_id&&expected.origin==p.origin,"browser navigation preview mismatch");
+        let expected=s.pending.take().unwrap();ensure!(safe_text(&p.title,MAX_TITLE)&&safe_text(&p.text,MAX_TEXT)&&!sensitive_content(&p.title)&&!sensitive_content(&p.text),"browser preview denied");
+        let navigation=browser_navigation::validate_publish(&p,extension,&expected.digest)?;let generation=p.generation.clone();s.navigation=None;
+        s.page=Some((BrowserPage{generation:p.generation,tab_id:p.tab_id,origin:p.origin,title:p.title,text:p.text,navigation:Some(navigation)},Instant::now()+PAGE_TTL));Ok(generation)
+    }
+    pub(crate) fn navigation_poll(&self,extension:&str,identity:NavigationIdentity)->Result<Option<NavigationHandoff>>{
+        ensure!(browser_navigation::valid_identity(&identity),"invalid navigation context");let mut s=self.0.lock().map_err(|_|anyhow!("browser selection unavailable"))?;ensure!(s.running,"browser connector stopped");
+        if s.navigation.as_ref().is_some_and(|n|Instant::now()>=n.expires||n.revoked.load(Ordering::Acquire)){s.navigation=None;}
+        let Some(n)=s.navigation.as_ref()else{return Ok(None)};
+        if n.extension!=extension||n.identity!=identity||!s.page.as_ref().is_some_and(|(p,expires)|Instant::now()<*expires&&p.generation==n.generation){return Ok(None)}
+        Ok(Some(n.handoff.clone()))
+    }
+    pub(crate) fn navigation_decide(&self,extension:&str,decision:NavigationDecision,claim:bool)->Result<NavigationHandoff>{
+        ensure!(browser_navigation::valid_identity(&decision.identity),"invalid navigation context");let mut s=self.0.lock().map_err(|_|anyhow!("browser selection unavailable"))?;ensure!(s.running,"browser connector stopped");
+        let n=s.navigation.as_ref().context("navigation handoff absent")?;ensure!(!n.revoked.load(Ordering::Acquire)&&Instant::now()<n.expires&&n.handoff.action_id==decision.action_id&&n.extension==extension&&n.identity==decision.identity&&s.page.as_ref().is_some_and(|(p,expires)|Instant::now()<*expires&&p.generation==n.generation),"navigation handoff stale");
+        let n=s.navigation.take().unwrap();if claim{s.page=None;s.pending=None;}Ok(n.handoff)
     }
 }
 
@@ -476,4 +525,32 @@ mod tests {
         assert!(reviewed.read().is_err());
         assert!(s.snapshot().is_none());
     }
+    fn nav_snapshot(s:&BrowserSession)->(BrowserSelection,NavigationIdentity){
+        let links=vec![browser_navigation::InputLink{label:"Paper two".into(),url:"https://example.org/papers/two".into()}];
+        let url="https://example.org/papers/one";let document="123.45";let d=browser_navigation::digest("Title","Visible Paper two",url,document,&links);
+        let generation=s.prepare_navigation(EXT,Prepare{tab_id:7,origin:ORIGIN.into(),digest:d.clone()}).unwrap();
+        s.publish_navigation(EXT,NavigationPublish{generation,tab_id:7,origin:ORIGIN.into(),title:"Title".into(),text:"Visible Paper two".into(),url:url.into(),document:document.into(),links}).unwrap();
+        (s.review().unwrap(),NavigationIdentity{tab_id:7,origin:ORIGIN.into(),url:url.into(),document:document.into(),digest:d})
+    }
+    #[test]fn navigation_handoff_exact_single_use_context_and_revoke(){
+        let s=BrowserSession::new();let (selection,identity)=nav_snapshot(&s);let revoked=Arc::new(AtomicBool::new(false));
+        assert!(selection.page().navigation_supported());assert_eq!(selection.page().navigation_links()[0].id,"L1");
+        assert!(selection.queue_navigation("L2",revoked.clone()).is_err());let id=selection.queue_navigation("L1",revoked.clone()).unwrap();
+        assert!(selection.queue_navigation("L1",revoked.clone()).is_err());
+        let mut wrong=identity.clone();wrong.document="123.46".into();assert!(s.navigation_poll(EXT,wrong.clone()).unwrap().is_none());
+        assert!(s.navigation_poll("chrome-extension://bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb",identity.clone()).unwrap().is_none());
+        let pending=s.navigation_poll(EXT,identity.clone()).unwrap().unwrap();assert_eq!(pending.action_id,id);assert_eq!(pending.target_url,"https://example.org/papers/two");
+        assert!(s.navigation_decide(EXT,NavigationDecision{identity:wrong,action_id:id.clone()},true).is_err());assert!(selection.current());
+        assert!(s.navigation_decide(EXT,NavigationDecision{identity:identity.clone(),action_id:id.clone()},true).is_ok());assert!(!selection.current());
+        assert!(s.navigation_decide(EXT,NavigationDecision{identity:identity.clone(),action_id:id},true).is_err());
+        let (selection,identity)=nav_snapshot(&s);let id=selection.queue_navigation("L1",revoked.clone()).unwrap();revoked.store(true,Ordering::Release);
+        assert!(s.navigation_decide(EXT,NavigationDecision{identity:identity.clone(),action_id:id},true).is_err());assert!(s.navigation_poll(EXT,identity.clone()).unwrap().is_none());assert!(selection.current());
+        let grant=Arc::new(AtomicBool::new(false));let id=selection.queue_navigation("L1",grant).unwrap();assert!(s.navigation_decide(EXT,NavigationDecision{identity,action_id:id},false).is_ok());assert!(selection.current());
+    }
+    #[test]fn navigation_snapshot_is_opt_in_and_bound_to_exact_digest(){
+        let s=BrowserSession::new();let old=prepare(&s,"Old text");s.publish(EXT,publish(old,"Old text")).unwrap();let old=s.review().unwrap();assert!(!old.page().navigation_supported());assert!(old.queue_navigation("L1",Arc::new(AtomicBool::new(false))).is_err());
+        let links=vec![browser_navigation::InputLink{label:"Other site".into(),url:"https://other.org/paper".into()}];let d=browser_navigation::digest("Title","Visible text","https://example.org/paper","1",&links);
+        let generation=s.prepare_navigation(EXT,Prepare{tab_id:1,origin:ORIGIN.into(),digest:d}).unwrap();assert!(s.publish_navigation(EXT,NavigationPublish{generation,tab_id:1,origin:ORIGIN.into(),title:"Title".into(),text:"Visible text".into(),url:"https://example.org/paper".into(),document:"1".into(),links}).is_err());assert!(old.current());
+    }
+
 }

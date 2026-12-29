@@ -40,6 +40,8 @@ enum DesktopDirection {
 
 #[derive(Subcommand)]
 enum Command {
+    /// Report owner-local MXC prerequisites without launching a sandbox or opening a library.
+    MxcStatus,
     /// Independent study projects, associations and durable task plans.
     Study {
         #[command(subcommand)]
@@ -1717,6 +1719,9 @@ fn independent_ancestry_directory(root: &Path, path: &Path) -> Result<PathBuf> {
 }
 fn main() -> Result<()> {
     let cli = Cli::parse();
+    if matches!(&cli.command, Command::MxcStatus) {
+        return print_json(&litshop_research::execution_availability::ExecutionDiagnostic::inspect());
+    }
     let root = match cli.library {
         Some(path) => path,
         None => litshop_core::default_library_root()?,
@@ -4924,7 +4929,8 @@ fn main() -> Result<()> {
         | Command::DavReclaimVerify { .. }
         | Command::DavReclaimBackupPlan { .. }
         | Command::DavReclaimRestore { .. }
-        | Command::Study { .. } => unreachable!(),
+        | Command::Study { .. }
+        | Command::MxcStatus => unreachable!(),
     }
     Ok(())
 }

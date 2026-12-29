@@ -69,6 +69,9 @@ pub(super) fn build_uri(s: &SourceLink) -> String {
     if let Some(v) = s.attachment_version {
         query.push(format!("version={v}"));
     }
+    if let Some(v)=s.unit_revision{query.push(format!("unit_revision={v}"));}
+    if let Some(v)=&s.annotation_sha256{query.push(format!("annotation_sha256={v}"));}
+    if let Some(v)=&s.source_sha256{query.push(format!("source_sha256={v}"));}
     if let Some(v) = &s.delta_id {
         query.push(format!("delta={v}"));
     }
@@ -121,6 +124,7 @@ impl SourceLink {
             chapter: None,
             fragment: None,
             annotation_id: None,
+            unit_revision:None,annotation_sha256:None,source_sha256:None,
             block_id: None,
             anchor: None,
             label: label.into(),
@@ -168,6 +172,9 @@ impl SourceLink {
                         rects = Some(v.split(';').map(parse_rect).collect::<Result<Vec<_>>>()?)
                     }
                     "version" => link.attachment_version = Some(v.parse()?),
+                    "unit_revision" => link.unit_revision=Some(v.parse()?),
+                    "annotation_sha256" => link.annotation_sha256=Some(v.to_owned()),
+                    "source_sha256" => link.source_sha256=Some(v.to_owned()),
                     "delta" => link.delta_id = Some(v.into()),
                     "time_ms" => link.timestamp_ms = Some(v.parse()?),
                     "end_ms" => link.end_timestamp_ms = Some(v.parse()?),

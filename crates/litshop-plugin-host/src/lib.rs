@@ -988,6 +988,7 @@ fn permission(method: &str) -> Option<&'static str> {
         | "collections.list"
         | "collections.items"
         | "collections.itemsExact"
+        | "collections.key"
         | "collections.children"
         | "notes.document"
         | "annotations.count"

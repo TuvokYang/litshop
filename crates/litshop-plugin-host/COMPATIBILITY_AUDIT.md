@@ -238,3 +238,27 @@ The official [Zotero JavaScript API](https://www.zotero.org/support/dev/client_c
 The independent getChildItemsAsync() extension is the live counterpart (including previously asynchronous callers), using the READ-gated collections.itemsExact bridge with a canonical collection identity, 1,000-unit scan/512 KiB response cap, exact scoped manifest digests including nonmembers, organization identity and before/after scope checks. Worker identity/revision checks prohibit overwriting local drafts or replacing known instances. The same read scope applies regardless of caller arguments. No arbitrary SQL, filesystem/network access, deleted-item or recursive flags; no claim of full Zotero or third-party plugin parity. Owned TS and legacy XPI fixtures cover synchronous arrays, canonical aliases, scope, direct vs nested membership, stale live reads, pending edits and over-budget refusal.
 
 The selected-collection snapshot additionally fences canonical collection/item aliases (including their numeric/string/key identity), refuses unsupported direct nonbibliographic units and avoids implicit full index reconstruction for whole-library enumeration. The native READ capability is independent of any worker-furnished snapshot. The existing bundled legacy XPI selection/membership workflow now exercises both the documented synchronous arrays and the explicit live extension. Owned fixtures attempt private IDs, tampered canonical identities, unsupported flags and arbitrary SQL/transaction/file/Node access; these unapproved operations fail closed. This remains a narrow independently implemented adapter, not a Gecko runtime or a claim that an untested third-party plugin works.
+
+### Canonical collection keys and identity translation
+
+The public Zotero DataObjects API
+([upstream API definitions](https://github.com/zotero/zotero/blob/main/chrome/content/zotero/xpcom/data/dataObjects.js))
+defines library/key lookup and key-to-ID translation. The independently
+implemented Collection facade now supports canonical eight-character
+key lookup and `getIDFromLibraryAndKey`, plus explicit asynchronous lookup
+and ID translation. Synchronous values describe the invocation's hydrated
+scope only; they are not a live catalog query. Live lookup returns false for
+missing and ungranted keys alike. A previously cached collection that a live
+query can no longer authorize is invalidated. UUID, path, name and numeric
+aliases, unsupported options, foreign libraries and ambiguous identities
+are not accepted as canonical keys.
+
+The READ-gated live bridge uses at most 1,000 scoped native units and a
+64 KiB result. It compares the same bounded manifest set, every manifest
+digest (including nonmembers), and the organization identity before/after
+lookup. No generic index rebuild, arbitrary SQL, file access, network access
+or new permission grant occurs. Whole-library authority may see explicitly
+defined empty collections; a selected-item scope cannot infer private or
+empty siblings. Legacy numeric IDs and native string IDs refer to the same
+canonical collection. These are controlled API subsets, not remote Zotero
+identity or a guarantee of untested third-party plugin execution.

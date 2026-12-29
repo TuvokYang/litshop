@@ -13,12 +13,12 @@ with tempfile.TemporaryDirectory() as d:
         filename=f'lit-connector-{name}.zip';raw=(a/filename).read_bytes();assert raw==(b/filename).read_bytes();hashes[name]=hashlib.sha256(raw).hexdigest()
         with zipfile.ZipFile(a/filename) as z:
             assert z.testzip() is None and len(z.namelist())==len(set(z.namelist()));m=json.loads(z.read('manifest.json'))
-            assert m['default_locale']=='en' and m['permissions']==['activeTab','scripting','storage'] and m['host_permissions']==['http://127.0.0.1/*']
+            assert m['version']=='0.6.1' and m['default_locale']=='en' and m['permissions']==['activeTab','scripting','storage'] and m['host_permissions']==['http://127.0.0.1/*']
             assert name=='firefox' if 'browser_specific_settings' in m else name=='chromium'
             en=json.loads(z.read('_locales/en/messages.json'));zh=json.loads(z.read('_locales/zh_CN/messages.json'));assert set(en)==set(zh)
             for key in re.findall(r'__MSG_([A-Za-z0-9_]+)__',json.dumps(m)):assert key in en
             for key in re.findall(r'data-i18n(?:-placeholder)?="([A-Za-z0-9_]+)"',z.read('popup.html').decode()):assert key in en
-            for key in ('saveButton','checkButton','forgetButton','recoverButton','discardButton'):assert len(zh[key]['message'])==2 and len(en[key]['message'].split())==1
+            for key in ('saveButton','checkButton','forgetButton','recoverButton','discardButton','browserNavCheck','browserNavOpen','browserNavDeny'):assert len(zh[key]['message'])==2 and len(en[key]['message'].split())==1
             for n,path in m['icons'].items():
                 png=z.read(path);assert png[:8]==b'\x89PNG\r\n\x1a\n' and struct.unpack('>II',png[16:24])==(int(n),int(n))
                 assert m['action']['default_icon'][n]==path

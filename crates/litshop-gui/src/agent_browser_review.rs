@@ -22,9 +22,14 @@ pub(super) fn prepare(
     let names = [
         litshop_research::browser_tools::LIST_TOOL,
         litshop_research::browser_tools::READ_TOOL,
+        litshop_research::browser_tools::IDENTIFIERS_TOOL,
+        litshop_research::browser_tools::LINKS_TOOL,
+        litshop_research::browser_tools::NAVIGATION_TOOL,
     ]
     .into_iter()
     .filter(|name| ceiling.contains(*name)
+        && (!matches!(*name,litshop_research::browser_tools::LINKS_TOOL|litshop_research::browser_tools::NAVIGATION_TOOL)||selection.page().navigation_supported())
+        && (*name!=litshop_research::browser_tools::NAVIGATION_TOOL||mode.write())
         && (!mode.xml() || litshop_plugins::research_xml::XML_RESEARCH_TOOLS.contains(name)))
     .map(str::to_owned)
     .collect::<Vec<_>>();
@@ -41,7 +46,7 @@ pub(super) fn owner_scope(review: &BrowserToolReview) -> Result<Value> {
         "origin":page.origin(), "title":page.title(),
         "sha256":review.sha256(), "text":page.text(),
         "tools":review.tool_definitions(), "data_is_untrusted":true,
-        "snapshot_only":true, "each_disclosure_requires_confirmation":true,
+        "snapshot_only":!review.tool_definitions().iter().any(|d|d["name"]==litshop_research::browser_tools::NAVIGATION_TOOL), "navigation_source":page.navigation_source(),"reviewed_links":page.navigation_links(), "each_disclosure_requires_confirmation":true, "navigation_requires_extension_owner_confirmation":true,
     });
     anyhow::ensure!(
         agent_review_view::exact_json(&value).len() <= 100 * 1024,
@@ -50,11 +55,12 @@ pub(super) fn owner_scope(review: &BrowserToolReview) -> Result<Value> {
     Ok(value)
 }
 pub(super) fn action_document(review: &BrowserCallReview) -> Value {
-    json!({
+    let mut value=json!({
         "session":review.session_label(), "tool":review.tool(),
         "page_sha256":review.page_sha256(), "page_title":review.page_title(),
-        "page_origin":review.page_origin(), "exact_result":review.payload(),
-    })
+        "page_origin":review.page_origin(),
+    });
+    value[if review.tool()==litshop_research::browser_tools::NAVIGATION_TOOL{"proposed_navigation"}else{"exact_result"}]=review.payload().clone();value
 }
 
 pub(super) fn reviewer(callback: workspace_review_ui::ExternalReviewer) -> BrowserReviewer {

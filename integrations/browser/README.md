@@ -11,6 +11,31 @@ The protocol is `POST /v1/capture`, `Authorization: Bearer <token>`, JSON `{api_
 
 `node --check popup.js` verifies JavaScript syntax. Rust connector tests run actual local HTTP requests, denied tokens/origins, and successful capture incl. self-contained resource verification. Real Chrome/Edge/Firefox UI installation and browser-platform combinations are not validated in the Linux fixture tests.
 
+## Export from litshop (no Python or source checkout)
+
+In the desktop Browser Connector settings choose **Chromium** (Chrome/Edge)
+or **Firefox**, and select an existing parent folder outside the literature
+library. The app writes the exact embedded extension source into a new
+versioned `litshop-connector-<browser>-<version>` directory. A same-named
+existing directory is never changed. Incomplete new exports are not silently
+deleted; choose a different parent or remove the incomplete folder yourself.
+The export contains no session token or library data. Copy the displayed
+folder location, then use the browser's supported local installation steps:
+
+- [Chrome local extension](https://developer.chrome.com/docs/extensions/get-started/tutorial/hello-world):
+  enable Developer mode at `chrome://extensions`, use Load unpacked, and choose the exported directory.
+- [Edge sideload](https://learn.microsoft.com/microsoft-edge/extensions/getting-started/extension-sideloading):
+  enable Developer mode at `edge://extensions`, then Load unpacked.
+- [Firefox temporary add-on](https://extensionworkshop.com/documentation/develop/temporary-installation-in-firefox/):
+  at `about:debugging#/runtime/this-firefox`, choose Load Temporary Add-on
+  and select the exported `manifest.json`. Temporary extensions are removed
+  on restart; permanent end-user installation requires Mozilla signing.
+
+These are unpacked local developer installations, not automatically installed
+or store-signed extensions. No browser policy, profile or trust setting is
+changed by litshop. On upgrades, review and load the newly exported version;
+litshop does not silently replace files in a previously installed directory.
+
 ## V2 headless reproduction
 
 `python integrations/browser/test_headless_capture.py --help` describes the independent end-to-end test. With Python Playwright, an actual Chromium binary, and the compiled Lit CLI, this test serves only a local synthetic scholarly page, runs the same popup capture function against an actual DOM, collects local assets and a selection, submits the native capture request and checks the persisted native unit. This does not replace manual extension toolbar/active-tab installation verification. The bundled browser executable and Playwright CDN download were initially unavailable (HTTP 403), but an independently extracted authenticated Debian snapshot headless Chromium package subsequently enabled the successful V4 test below.
@@ -465,3 +490,52 @@ hidden provider request, exact selected PDF hash, stale page/scope rejection,
 duplicate rejection and owner-triggered normal tab navigation. It does not
 claim live provider HTML or installed extension validation. Actual native
 bridge and duplicate/attachment tests are separate Rust tests.
+
+## 0.6.1 owner-confirmed selected-tab navigation
+
+The default **Preview / Share** remains text-only and compatible with earlier
+native connectors. Explicitly tick the optional same-origin visible-links
+checkbox before previewing to include (at most 16) literal eligible links and
+the exact source URL/document identity. The complete selected disclosure is
+shown in the popup; links with queries, fragments, credentials, encoded or
+private/action routes, cross-origin destinations, hidden/covered or offscreen
+text, and ambiguous links are not accepted. This is a conservative eligibility
+gate, not a guarantee that every same-origin GET is harmless or public.
+
+With a fresh native profile separately permitting the navigation tool and an
+exact reviewed selected-page grant, the Agent may request only a listed `L1`–
+`L16` link ID. The desktop owner reviews the exact source and destination;
+acceptance creates a 90-second pending **handoff**, not a navigation result.
+Open the extension on the same unchanged tab, click **Navigation**, review the
+exact destination and click **Open** (or **Deny**). The popup verifies the live
+tab, full URL, document epoch and exact visible snapshot digest before the
+single-use claim and again before asking the browser to update that tab. The
+old snapshot is revoked at claim. No new page is read automatically; inspect
+and share it manually. No background polling, arbitrary URL or tab selection,
+script calls from an Agent, credential access, publisher/paywall bypass,
+CAPTCHA automation, or automatic success claim is provided. If a page requires
+verification, use the normal browser interface manually.
+
+The bridge requires the authenticated extension origin and connector token for
+every endpoint. Old installed extensions and text-only shares have no
+navigation capability. Install the versioned 0.6.1 source package explicitly;
+no existing installation is automatically overwritten. Native read-only link
+disclosure and navigation requests have independent profile switches, and the
+navigation switch requires read/write-level reviewed scope.
+
+Tests: `node integrations/browser/test_browser_navigation_commands.js` checks
+the exact production popup command paths using local tab/bridge doubles,
+including initial opt-in, deny, stale tab/document, changed claim and one-shot
+navigation. The native connector and ACP integration tests separately exercise
+actual local HTTP and stdio. Neither the synthetic popup test nor a claimed
+handoff proves actual installed browser navigation or successful remote page
+load. An actual Chromium toolbar runtime requires a working headed Chromium
+installation and disposable test profile; no sandbox bypass is used.
+
+The separate read-only `find_selected_browser_identifiers` tool accepts no
+arguments and returns at most 32 literal DOI, modern arXiv and PMID candidates
+with exact UTF-8 offsets in the selected owner-reviewed text. These are not
+verified bibliographic records; the tool performs no resolution, web request,
+normalization, import or unrelated text disclosure. Every candidate result
+requires independent owner confirmation. Existing exact profile ceilings do
+not gain this tool automatically.

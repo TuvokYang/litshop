@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 #[path="artifact_renderer.rs"]
 mod renderer;
-use renderer::{ArtifactRendererProvider,NativeArtifactRenderer,Preview,PreviewBlocker};
+use renderer::{ArtifactRendererProvider,NativeArtifactRenderer,Preview,PreviewBlocker,static_html::{StaticHtmlDocument,Block as HtmlBlock,TextKind as HtmlTextKind}};
 const MAX_TABS:usize=8;
 const MIN_WIDTH:f32=300.;
 const MAX_WIDTH:f32=680.;
@@ -43,12 +43,14 @@ impl FileKind {
 struct PreparedArtifact{
     snapshot:ArtifactSnapshot,
     preview:Option<super::super::reader::PageImage>,
+    html:Option<StaticHtmlDocument>,
     blocker:Option<PreviewBlocker>,
 }
 impl PreparedArtifact{
     fn new(snapshot:ArtifactSnapshot)->Self{
         match NativeArtifactRenderer.preview(&snapshot){
-            Preview::SourceOnly(blocker)=>Self{snapshot,preview:None,blocker:Some(blocker)},
+            Preview::SourceOnly(blocker)=>Self{snapshot,preview:None,html:None,blocker:Some(blocker)},
+            Preview::NativeHtml(html)=>Self{snapshot,preview:None,html:Some(html),blocker:None},
             Preview::NativeSvg(raster)=>{
                 let mut rgba=raster.rgba;
                 for p in rgba.chunks_exact_mut(4){p.swap(0,2);}
@@ -56,7 +58,7 @@ impl PreparedArtifact{
                     super::super::reader::PageImage{image:Arc::new(gpui::RenderImage::new(smallvec::smallvec![image::Frame::new(img)])),width:raster.width,height:raster.height}
                 });
                 let blocker=preview.is_none().then_some(PreviewBlocker::RestrictedSvg);
-                Self{snapshot,preview,blocker}
+                Self{snapshot,preview,html:None,blocker}
             }
         }
     }
@@ -294,7 +296,7 @@ impl AgentWindow{
             body=body.child(strip).children(self.render_research_graph_body(cx));
         }else if let Some(i)=dock.selected.filter(|i|artifact_live&&*i<dock.tabs.len()){
             let tab=&dock.tabs[i];let mode=tab.mode;
-            for (view,icon,label,available) in [(ViewMode::Source,"code-file",tr("Source","源码"),true),(ViewMode::Preview,"region",tr("Preview","预览"),tab.artifact.preview.is_some()||tab.artifact.blocker.is_some_and(|b|b!=PreviewBlocker::UnsupportedType)),(ViewMode::Diff,"diff",tr("Diff","差异"),tab.artifact.snapshot.previous_bytes().is_some())]{
+            for (view,icon,label,available) in [(ViewMode::Source,"code-file",tr("Source","源码"),true),(ViewMode::Preview,"region",tr("Preview","预览"),tab.artifact.preview.is_some()||tab.artifact.html.is_some()||tab.artifact.blocker.is_some_and(|b|b!=PreviewBlocker::UnsupportedType)),(ViewMode::Diff,"diff",tr("Diff","差异"),tab.artifact.snapshot.previous_bytes().is_some())]{
                 if !available{continue;}
                 let id=c.id.clone();
                 strip=strip.child(mini(("artifact-mode",view as usize),icon,label,mode==view).on_click(cx.listener(move|this,_,_,cx|{
@@ -312,9 +314,12 @@ impl AgentWindow{
                     if let Some(preview)=&tab.artifact.preview{
                         let factor=((width-24.)/preview.width as f32).min(1.);
                         content=content.child(gpui::img(preview.image.clone()).w(px(preview.width as f32*factor)).h(px(preview.height as f32*factor)));
+                    }else if let Some(html)=&tab.artifact.html{
+                        content=content.child(render_static_html(html));
                     }else{
                         content=content.child(muted(match tab.artifact.blocker{
                             Some(PreviewBlocker::InteractiveDriverUnavailable)=>tr("Isolated interactive renderer unavailable. Source only.","隔离交互渲染器不可用，仅显示源码。"),
+                            Some(PreviewBlocker::RestrictedHtml)=>tr("HTML is outside the bounded static subset. Source only.","HTML 超出静态预览范围，仅显示源码。"),
                             _=>tr("SVG preview is outside the safe subset.","SVG 超出安全预览范围。"),
                         }));
                     }
@@ -349,6 +354,54 @@ impl AgentWindow{
         panel=panel.child(body);
         Some(panel)
     }
+}
+/// Render only the inert typed document. Never call publication link/media
+/// rendering or WebView APIs from this owner artifact pane.
+fn html_visible(text:&str)->String{
+    text.split('\n').map(approval_visible).collect::<Vec<_>>().join("\n")
+}
+fn render_static_html(doc:&StaticHtmlDocument)->Div{
+    let mut body=div().flex().flex_col().min_w_0().gap_2()
+        .child(div().flex().items_center().gap_1().text_xs().text_color(rgb(ds::MUTED))
+            .child(ds::icon("info",ds::MUTED,13.))
+            .child(div().id("artifact-static-html-kind").child(tr("Static · JS/CSS not run","静态 · 未运行 JS/CSS"))
+                .tooltip({let tip=format!("{} ({})",tr("External resources are never loaded; resource descriptors omitted","不加载外部资源；已忽略资源描述符"),doc.omitted_resources);
+                    move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx)})));
+    let mut i=0usize;
+    while i<doc.blocks.len(){
+        match &doc.blocks[i]{
+            HtmlBlock::Text{kind,text}=>{
+                let visible=html_visible(text);
+                let text=div().min_w_0().text_color(rgb(ds::INK)).child(visible);
+                let block=match kind{
+                    HtmlTextKind::Heading(level)=>text.text_size(px(if *level<=1{20.}else if *level==2{17.}else{14.})).font_weight(gpui::FontWeight::SEMIBOLD).pt_1(),
+                    HtmlTextKind::Quote=>text.border_l_2().border_color(rgb(LINE)).pl_2().text_sm(),
+                    HtmlTextKind::Code|HtmlTextKind::Formula=>text.bg(rgb(0xF5F6F7)).p_2().font_family("monospace").text_xs(),
+                    HtmlTextKind::ListItem=>div().flex().gap_2().items_start().child(div().flex_shrink_0().child("•")).child(text.flex_1().text_sm()),
+                    HtmlTextKind::Paragraph=>text.text_sm(),
+                };
+                body=body.child(block);
+            }
+            HtmlBlock::Divider=>{body=body.child(div().h(px(1.)).bg(rgb(LINE)));}
+            HtmlBlock::TableRow(row)=>{
+                let count=row.len();let start=i;
+                while i+1<doc.blocks.len()&&matches!(doc.blocks[i+1],HtmlBlock::TableRow(_)){i+=1;}
+                let grid=div().flex().flex_col().w_full().min_w(px(count as f32*88.)).border_1().border_color(rgb(LINE))
+                    .children(doc.blocks[start..=i].iter().filter_map(|b|if let HtmlBlock::TableRow(row)=b{Some(row)}else{None}).map(|row|{
+                        div().flex().border_b_1().border_color(rgb(LINE))
+                            .children(row.iter().map(|cell|{
+                                div().flex_1().min_w_0().p_2().border_r_1().border_color(rgb(LINE)).text_xs()
+                                    .when(cell.header,|el|el.bg(rgb(0xF4F5F6)).font_weight(gpui::FontWeight::SEMIBOLD))
+                                    .child(html_visible(&cell.text))
+                            }))
+                    }));
+                body=body.child(div().id(("artifact-static-table",start)).min_w_0().overflow_x_scroll().child(grid));
+            }
+        }
+        i+=1;
+    }
+    if doc.blocks.is_empty(){body=body.child(muted(tr("No static document content.","无静态文档内容。")));}
+    body
 }
 fn code_line(prefix:&str,text:&str,bg:u32)->Div{
     div().flex().min_w_0().bg(rgb(bg)).gap_2().font_family("monospace").text_xs().line_height(px(18.))
@@ -397,8 +450,14 @@ mod tests{
         assert!(!dock.observe_latest(&[latest.clone()]));
         dock.insert(next);assert_eq!(dock.tabs.len(),1);
         assert!(!dock.observe_latest(&[latest]));assert!(dock.tabs[0].superseded.is_none());
-        let html=prepare("demo.html","missing","<script>throw Error('not executed')</script>")?;
-        assert_eq!(html.blocker,Some(PreviewBlocker::InteractiveDriverUnavailable));assert!(html.preview.is_none());
+        let html=prepare("demo.html","missing","<h1>Owned report</h1><script>throw Error('not executed')</script><p>Exact report text.</p><table><tr><th>Sample</th><th>Value</th></tr><tr><td>A</td><td>3</td></tr></table>")?;
+        assert!(html.blocker.is_none()&&html.preview.is_none());
+        let doc=html.html.as_ref().expect("native static document");
+        assert!(doc.blocks.iter().any(|b|matches!(b,HtmlBlock::Text{kind:HtmlTextKind::Heading(1),text} if text=="Owned report")));
+        assert!(doc.blocks.iter().any(|b|matches!(b,HtmlBlock::TableRow(row) if row.len()==2&&row[1].text=="3")));
+        assert!(!format!("{doc:?}").contains("not executed"),"script text must not execute or appear in static projection");
+        let js=prepare("demo.js","missing","throw Error('not executed')")?;
+        assert_eq!(js.blocker,Some(PreviewBlocker::InteractiveDriverUnavailable));assert!(js.html.is_none());
         dock.graph_selected=true;dock.insert(html);assert_eq!(dock.tabs.len(),2);assert!(dock.graph_selected);
         dock.close(1);assert_eq!(dock.selected,Some(0));dock.close(0);assert!(dock.dock_width().is_none());
         Ok(())

@@ -1596,6 +1596,7 @@ fn project_note_links(library: &mut Library, unit: &str, meta: &mut Value) -> Re
                 } else {
                     None
                 },
+                unit_revision:None,annotation_sha256:None,source_sha256:None,
                 block_id: None,
                 anchor,
                 label: label.to_owned(),

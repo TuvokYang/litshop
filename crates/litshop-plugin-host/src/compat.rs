@@ -1265,6 +1265,57 @@ impl<'a> LibraryBridge<'a> {
         ensure!(serde_json::to_vec(&result)?.len() <= max_bytes, "collection response exceeds compatibility budget");
         Ok(result)
     }
+    /// Resolve a canonical collection key, never a name/path/numeric alias.
+    /// Only the explicitly granted manifests (or bounded committed index for
+    /// whole-library access) contribute authority to the current result.
+    fn exact_collection_key(&self, p: &Value) -> Result<Value> {
+        ensure!(p.as_object().is_some_and(|v|v.len()==2&&v.contains_key("libraryID")&&v.contains_key("key")),
+            "invalid collection key query");
+        ensure!(p["libraryID"].as_u64()==Some(1), "only native user library is available");
+        let key=p["key"].as_str().filter(|s|s.len()==8&&s.bytes().all(|b|b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ".contains(&b)))
+            .context("canonical collection key required")?;
+        let check_org=||->Result<()> {
+            ensure!(<[u8;32]>::from(Sha256::digest(serde_json::to_vec(&self.reader.organization()?)?))==self.organization_sha256,
+                "native collection hierarchy changed; reopen plugin invocation");
+            Ok(())
+        };
+        check_org()?;
+        let ids=self.collection_scope_ids(MAX_RESULTS)?;
+        let mut found:Option<Value>=None;
+        let mut consider=|dto:Value|->Result<()> {
+            if dto["key"]==key {
+                if let Some(previous)=&found {
+                    ensure!(previous==&dto,"collection unavailable or ambiguous");
+                } else {found=Some(dto);}
+            }
+            Ok(())
+        };
+        if self.read_scope.is_none() {
+            for dto in self.organization_collections.values() {consider(dto.clone())?;}
+        }
+        let mut digests=BTreeMap::new();
+        for id in &ids {
+            self.check_read(id)?;
+            let m=self.reader.load(id)?;
+            ensure!(m.id==*id,"collection manifest identity changed");
+            digests.insert(id.clone(),Sha256::digest(serde_json::to_vec(&m)?));
+            if m.deleted {continue;}
+            for membership in &m.metadata.collections {
+                if let Some(dto)=self.collection_dto(membership,Some(&m.metadata)) {consider(dto)?;}
+            }
+        }
+        let dto=found.unwrap_or(Value::Bool(false));
+        ensure!(serde_json::to_vec(&dto)?.len()<=64*1024,"collection key response exceeds byte budget");
+        for id in &ids {
+            self.check_read(id)?;
+            let m=self.reader.load(id)?;
+            ensure!(digests.get(id)==Some(&Sha256::digest(serde_json::to_vec(&m)?)),
+                "collection membership or metadata changed during query");
+        }
+        ensure!(ids==self.collection_scope_ids(MAX_RESULTS)?,"collection read scope changed during query");
+        check_org()?;
+        Ok(dto)
+    }
     fn collection_catalog(&self) -> Result<BTreeMap<String, Value>> {
         let mut names = if self.read_scope.is_none() { self.organization_collections.clone() } else { BTreeMap::new() };
         let mut add_unit = |id: &str| -> Result<()> {
@@ -2123,6 +2174,7 @@ impl Bridge for LibraryBridge<'_> {
                 ensure!(catalog.len()<=MAX_RESULTS,"collection list exceeds compatibility budget");
                 Ok(json!(catalog.into_values().collect::<Vec<_>>()))
             },
+            "collections.key" => self.exact_collection_key(&p),
             "collections.children" => {
                 ensure!(p.as_object().is_some_and(|v|v.len()==1&&v.contains_key("parentID")),"invalid child collection query");
                 let id=p["parentID"].as_str().filter(|s|!s.is_empty()&&s.len()<=4096).context("invalid native collection identity")?;

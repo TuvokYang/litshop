@@ -12,6 +12,7 @@ pub mod lifecycle_archive;
 pub mod public_search;
 pub mod outbound_mcp;
 pub mod browser_tools;
+mod browser_identifiers;
 pub use research_session::ResearchSessionLease;
 pub mod study_workspace;
 pub mod study_workspace_tools;

@@ -285,5 +285,13 @@
   },
   "providerPreviewButton": {
     "message": "Review"
-  }
+  },
+  "browserNavEnable": {"message": "Share visible same-origin links for navigation review"},
+  "browserNavCheck": {"message": "Navigation"},
+  "browserNavOpen": {"message": "Open"},
+  "browserNavDeny": {"message": "Deny"},
+  "browserNavNone": {"message": "No exact navigation request for this tab."},
+  "browserNavReview": {"message": "Review exact destination. Open only if you intend to navigate this tab."},
+  "browserNavOpened": {"message": "Navigation requested in this tab. Review and share the new page manually."},
+  "browserNavDenied": {"message": "Navigation request denied."}
 }

@@ -9977,5 +9977,84 @@
   "agent.archive.persist-failed": {
     "compact": "Archive",
     "full": "Conversation archive could not be saved. Review history before continuing."
-  }
+  },
+  "browser.extension.title": {
+    "compact": "Extension",
+    "full": "Browser extension"
+  },
+  "browser.extension.chromium": {
+    "compact": "Chromium",
+    "full": "Export unpacked Chrome / Edge extension"
+  },
+  "browser.extension.firefox": {
+    "compact": "Firefox",
+    "full": "Export unpacked Firefox extension"
+  },
+  "browser.extension.choose-folder": {
+    "compact": "Folder",
+    "full": "Choose a parent folder for the new unpacked extension"
+  },
+  "browser.extension.exporting": {
+    "compact": "Export",
+    "full": "Exporting extension"
+  },
+  "browser.extension.saved": {
+    "compact": "Done",
+    "full": "Extension exported. Follow the browser loading instructions."
+  },
+  "browser.extension.failed": {
+    "compact": "Failed",
+    "full": "Cannot export extension. Choose a different folder outside the library. Existing files are unchanged; any incomplete new folder is retained."
+  },
+  "browser.extension.outside-library": {
+    "compact": "Folder",
+    "full": "Choose a folder outside the literature library"
+  },
+  "browser.extension.chromium-help": {
+    "compact": "Help",
+    "full": "Chrome: chrome://extensions; Edge: edge://extensions. Enable developer mode and choose Load unpacked, then select the folder above. This is not a store-signed release."
+  },
+  "browser.extension.firefox-help": {
+    "compact": "Help",
+    "full": "Firefox: about:debugging#/runtime/this-firefox. Load Temporary Add-on and select manifest.json in the folder above. Reload after Firefox restarts; permanent installation requires Mozilla signing."
+  },
+  "browser.extension.copy": {
+    "compact": "Copy",
+    "full": "Copy extension folder"
+  },
+  "browser.extension.copied": {
+    "compact": "Done",
+    "full": "Extension folder copied"
+  },
+  "reader.annotation-note.title": {
+    "compact": "Note",
+    "full": "Note from selected annotations"
+  },
+  "reader.annotation-note.save": {
+    "compact": "Save",
+    "full": "Save the reviewed note"
+  },
+  "reader.annotation-note.selected": {
+    "compact": "Selected",
+    "full": "Selected annotation count"
+  },
+  "reader.annotation-note.clear": {
+    "compact": "Clear",
+    "full": "Clear selected annotations"
+  },
+  "reader.annotation-note.select": {
+    "compact": "Select",
+    "full": "Select this annotation for a note"
+  },
+  "reader.annotation-note.selection-error": {
+    "compact": "Selection",
+    "full": "Select up to 32 annotations and 256 KiB text"
+  },
+  "reader.annotation-note.title-error": {
+    "compact": "Title",
+    "full": "Enter a valid note title"
+  },
+  "research.browser.links": {"compact": "Links", "full": "Read visible links of shared page"},
+  "research.browser.navigate": {"compact": "Navigate", "full": "Request selected-tab navigation; confirm in browser"},
+  "research.browser.identifiers": {"compact": "IDs", "full": "Find literal DOI, arXiv and PMID candidates in the selected page (unverified)"}
 }

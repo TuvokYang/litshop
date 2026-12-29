@@ -41,7 +41,9 @@ pub const WORKSPACE_WRITE_TOOLS: &[&str] = &[
 ];
 pub const PUBLIC_NETWORK_TOOLS: &[&str] = &["search_public_literature"];
 pub const OUTBOUND_MCP_TOOLS: &[&str] = &["call_reviewed_mcp_tool","read_reviewed_mcp_resource"];
-pub const BROWSER_TOOLS: &[&str] = &["list_selected_browser_page","read_selected_browser_page"];
+pub const BROWSER_READ_TOOLS:&[&str]=&["list_selected_browser_page","read_selected_browser_page","find_selected_browser_identifiers","list_selected_browser_links"];
+pub const BROWSER_NAVIGATION_TOOLS:&[&str]=&["request_selected_browser_navigation"];
+pub const BROWSER_TOOLS: &[&str] = &["list_selected_browser_page","read_selected_browser_page","find_selected_browser_identifiers","list_selected_browser_links","request_selected_browser_navigation"];
 pub const LIFECYCLE_TOOLS:&[&str]=crate::lifecycle_wire::TOOLS;
 pub fn known_research_tool(name:&str)->bool{
     LEGACY_READ_TOOLS.contains(&name)||LEGACY_WRITE_TOOLS.contains(&name)||CHILD_READ_TOOLS.contains(&name)||CHILD_WRITE_TOOLS.contains(&name)||RECOVERABLE_DELETE_TOOLS.contains(&name)||CITATION_READ_TOOLS.contains(&name)||REFERENCE_READ_TOOLS.contains(&name)||REFERENCE_WRITE_TOOLS.contains(&name)||TODO_READ_TOOLS.contains(&name)||TODO_WRITE_TOOLS.contains(&name)||PROJECT_READ_TOOLS.contains(&name)
@@ -721,6 +723,10 @@ mod tests {
         assert!(PROJECT_READ_TOOLS.iter().all(|n| known_research_tool(n) && !names.contains(*n)));
         assert!(WORKSPACE_READ_TOOLS.iter().chain(WORKSPACE_WRITE_TOOLS).all(|n|known_research_tool(n)&&!names.contains(*n)));
         assert!(PUBLIC_NETWORK_TOOLS.iter().all(|n| known_research_tool(n) && !names.contains(*n)));
+        assert!(BROWSER_TOOLS.iter().all(|n|known_research_tool(n)&&!names.contains(*n)));
+        value["research_tools"]=serde_json::json!(["list_selected_browser_page","read_selected_browser_page"]);
+        fs::write(&path,serde_json::to_vec(&serde_json::json!({"format_version":FORMAT,"profiles":[value.clone()]}))?)?;
+        let old_browser=AgentRegistry::load(&path)?.profiles[0].tool_ceiling();assert_eq!(old_browser.len(),2);assert!(!old_browser.contains("find_selected_browser_identifiers")&&!old_browser.contains("request_selected_browser_navigation"));
         let explicit: BTreeSet<String> = PROJECT_READ_TOOLS.iter().chain(REFERENCE_READ_TOOLS).chain(REFERENCE_WRITE_TOOLS).chain(TODO_READ_TOOLS).chain(TODO_WRITE_TOOLS).chain(CITATION_READ_TOOLS).chain(CHILD_READ_TOOLS).chain(CHILD_WRITE_TOOLS).chain(RECOVERABLE_DELETE_TOOLS).chain(WORKSPACE_READ_TOOLS)
             .chain(WORKSPACE_WRITE_TOOLS).chain(PUBLIC_NETWORK_TOOLS).chain(OUTBOUND_MCP_TOOLS).chain(BROWSER_TOOLS).chain(LIFECYCLE_TOOLS).map(|n|n.to_string()).collect();
         value["research_tools"]=serde_json::to_value(&explicit)?;

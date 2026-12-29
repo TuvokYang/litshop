@@ -1,7 +1,7 @@
 [package]
 license-file.workspace = true
 name = "litshop-gui"
-version = "0.1.0-alpha.16"
+version = "0.1.0-alpha.17"
 edition = "2024"
 
 [[bin]]
@@ -36,6 +36,7 @@ resvg = { version = "=0.45.1", default-features = false, features = ["text"] }
 roxmltree = "=0.20.0"
 litshop-plugin-host = { path = "../litshop-plugin-host" }
 litshop-media = { path = "../litshop-media" }
+litshop-publication = { path = "../litshop-publication" }
 litshop-sync-native = { path = "../litshop-sync-native" }
 
 [target.'cfg(windows)'.dependencies]

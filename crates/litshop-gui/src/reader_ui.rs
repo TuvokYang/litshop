@@ -971,15 +971,32 @@ impl Workbench {
                     .children(reader::ANNOTATION_COLORS.into_iter().enumerate().map(|(i,(color,label))|annotation_swatch(("ann-filter-color",i),color,label,r.sidebar_ann_filter.color==Some(color)).on_click(cx.listener(move|this,_,_,cx|{
                         if let Some(r)=this.reader.as_mut(){r.sidebar_ann_filter.color=if r.sidebar_ann_filter.color==Some(color){None}else{Some(color)};r.sidebar_ann_limit=100;}cx.notify();
                     })))));
+            if !r.sidebar_ann_selected.is_empty(){
+                panel=panel.child(div().flex().items_center().gap_1().px_1().py_1()
+                    .child(div().flex_1().text_xs().text_color(rgb(ds::MUTED)).child(format!("{} {}",crate::i18n::compact("reader.annotation-note.selected"),r.sidebar_ann_selected.len())))
+                    .child(ds::action("annotation-note-clear","close",crate::i18n::action("reader.annotation-note.clear"),false).on_click(cx.listener(|this,_,_,cx|{
+                        if let Some(r)=this.reader.as_mut(){r.sidebar_ann_selected.clear();}cx.notify();
+                    })))
+                    .child(ds::action("annotation-note-create","note",crate::i18n::action("reader.annotation-note.title"),false).on_click(cx.listener(|this,_,window,cx|{
+                        let result=this.open_annotation_note(window,cx);this.report(result,"");cx.notify();
+                    }))));
+            }
             panel=panel.child(div().id("reader-side-annotations").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_1().px_1()
                 .children((count==0).then(||muted(crate::i18n::text(if query.trim().is_empty()&&page.is_none()&&r.sidebar_ann_filter==Default::default(){"reader.empty-annotations"}else{"reader.no-results"}))))
                 .children(annotations.into_iter().take(r.sidebar_ann_limit).enumerate().map(|(i,a)|{
                     let p=reader::sidebar_page(a,r.pages);
                     let id=a.id.clone();let serial=r.open_serial;
+                    let select_id=a.id.clone();let sha=a.sha256.clone();let checked=r.sidebar_ann_selected.get(&a.id)==Some(&a.sha256);
                     let style=reader::AnnotationStyle::from_kind(&a.kind);
                     let color=reader::annotation_color(a);
                     let mut card=div().border_1().border_color(rgb(BORDER)).bg(rgb(0xffffff)).rounded_md().p_2().flex().flex_col().gap_1();
-                    card=card.child(div().flex().items_center().gap_1().child(ds::icon(style.icon(),color.unwrap_or(ds::MUTED),17.))
+                    card=card.child(div().flex().items_center().gap_1()
+                        .child(div().id(("annotation-note-check",i)).size(px(19.)).rounded_sm().border_1().border_color(rgb(if checked{ds::ACCENT}else{BORDER}))
+                            .bg(rgb(if checked{ds::ACCENT}else{ds::SURFACE})).flex().items_center().justify_center().cursor_pointer().tab_index(0)
+                            .children(checked.then(||ds::icon("check",0xFFFFFF,13.)))
+                            .tooltip(|w,cx|gpui_component::tooltip::Tooltip::new(crate::i18n::text("reader.annotation-note.select")).build(w,cx))
+                            .on_click(cx.listener(move|this,_,_,cx|this.toggle_annotation_note(serial,select_id.clone(),sha.clone(),cx))))
+                        .child(ds::icon(style.icon(),color.unwrap_or(ds::MUTED),17.))
                         .child(div().flex_1().text_sm().child(p.map(|p|format!("{} {p}",crate::i18n::text("text-page"))).unwrap_or_else(||crate::i18n::text("text-annotations").into())))
                         .children(color.map(|color| annotation_swatch(("ann-card-color",i),color,"reader.annotation.filter.color",r.sidebar_ann_filter.color==Some(color)).on_click(cx.listener(move|this,_,_,cx|{
                             if let Some(r)=this.reader.as_mut().filter(|r|r.open_serial==serial){r.sidebar_ann_filter.color=if r.sidebar_ann_filter.color==Some(color){None}else{Some(color)};r.sidebar_ann_limit=100;}cx.notify();

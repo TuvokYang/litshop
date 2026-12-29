@@ -1,6 +1,6 @@
 [package]
 name = "litshop"
-version = "0.1.0-alpha.16"
+version = "0.1.0-alpha.17"
 edition = "2021"
 description = "Local-first literature workbench"
 publish = false
@@ -10,7 +10,7 @@ license-file = "LICENSE"
 resolver = "2"
 members = ["crates/litshop-network", "crates/litshop-research", "crates/litshop-core", "crates/litshop-index-native", "crates/litshop-external", "crates/litshop-import", "crates/litshop-sync", "crates/litshop-sync-native", "crates/litshop-plugins", "crates/litshop-mcp", "crates/litshop-gui", "crates/litshop-capture", "crates/litshop-citations", "crates/litshop-plugin-host", "crates/litshop-pdf", "crates/litshop-media", "crates/litshop-publication", "crates/litshop-native-runtime-build"]
 default-members = ["."]
-exclude = ["crates/litshop-gui/vendor/xattr", "crates/litshop-gui/vendor/gpui"]
+exclude = ["crates/litshop-gui/vendor/xattr", "crates/litshop-gui/vendor/gpui", "crates/litshop-mxc"]
 
 [workspace.package]
 license-file = "LICENSE"

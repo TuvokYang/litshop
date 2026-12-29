@@ -911,6 +911,45 @@ const Tags=Object.freeze({
     return rows.map(r=>legacy?r.numericId:r.nativeID);
   },
 });
+function exactCollectionKey(libraryID,key){
+  if(libraryID!==1||typeof key!=='string'||!/^[23456789ABCDEFGHJKLMNPQRSTUVWXYZ]{8}$/.test(key))throw Error('Canonical native library collection key required');
+}
+function cachedCollectionKey(libraryID,key){
+  exactCollectionKey(libraryID,key);
+  const c=collections.get(key);
+  if(c===undefined)return false;
+  if(!canonicalCollection(c)||c.key!==key)throw Error('Canonical collection key unavailable');
+  return c;
+}
+async function queryCollectionKey(libraryID,key){
+  exactCollectionKey(libraryID,key);
+  const before=collections.get(key);
+  if(before===null||(before&&(!canonicalCollection(before)||before.key!==key)))throw Error('Ambiguous collection key');
+  const dto=await bridge('collections.key',{libraryID,key});
+  if(dto===false){
+    // A complete live scan disproved this old scoped identity. The async
+    // result has no authority over unrelated cache identities.
+    if(before&&collections.get(key)===before){
+      for(const [alias,value] of collections)if(value===before)collections.delete(alias);
+      if(canonicalCollections.get(before._data.id)===before)canonicalCollections.delete(before._data.id);
+      if(collectionsHydrated)collectionsHydrated=collectionsHydrated.filter(c=>c!==before);
+      if(collectionItemsSnapshot?.collectionID===before._data.id)collectionItemsSnapshot=null;
+    }
+    return false;
+  }
+  if(!dto||dto.key!==key||dto.libraryID!==1||typeof dto.id!=='string'||!dto.id||
+     typeof dto.membership!=='string'||!dto.membership||typeof dto.path!=='string'||typeof dto.name!=='string'||
+     !Number.isSafeInteger(dto.numericId)||dto.numericId<1||
+     Buffer.byteLength(JSON.stringify(dto))>64*1024)throw Error('Invalid native collection key response');
+  const existing=canonicalCollections.get(dto.id);
+  if(before&&before!==existing||existing&&(!canonicalCollection(existing)||existing.key!==key||existing.collectionID!==dto.numericId))
+    throw Error('Collection key identity changed');
+  for(const id of [dto.id,dto.path,dto.membership,dto.numericId,key]){
+    const alias=collections.get(String(id));
+    if(alias!==undefined&&alias!==existing)throw Error('Ambiguous collection identity');
+  }
+  return cacheCollection(dto);
+}
 let collectionsHydrated=null;
 const Collections=Object.freeze({
   async getAll(libraryID=1){checkLibrary(libraryID);const rows=(await bridge('collections.list')).map(cacheCollection);collectionsHydrated=rows;return rows;},
@@ -921,8 +960,10 @@ const Collections=Object.freeze({
 
   get(id){const c=lookupCollection(id);if(!c)throw Error('Collection not cached; await getAsync');return c;},
   async getAsync(id){if(!lookupCollection(id))await Collections.getAll();return lookupCollection(id);},
-  getByLibraryAndKey(libraryID,key){checkLibrary(libraryID);return Collections.get(key);},
-  async getByLibraryAndKeyAsync(libraryID,key){checkLibrary(libraryID);return Collections.getAsync(key);}
+  getByLibraryAndKey(libraryID,key,...unsupported){if(unsupported.length)throw Error('Collection key options unsupported');return cachedCollectionKey(libraryID,key);},
+  async getByLibraryAndKeyAsync(libraryID,key,...unsupported){if(unsupported.length)throw Error('Collection key options unsupported');return queryCollectionKey(libraryID,key);},
+  getIDFromLibraryAndKey(libraryID,key,...unsupported){if(unsupported.length)throw Error('Collection key options unsupported');return cachedCollectionKey(libraryID,key)?.id||false;},
+  async getIDFromLibraryAndKeyAsync(libraryID,key,...unsupported){if(unsupported.length)throw Error('Collection key options unsupported');return (await queryCollectionKey(libraryID,key))?.id||false;}
 });
 class Search{
   constructor(){this.libraryID=1;this.conditions=[];}
