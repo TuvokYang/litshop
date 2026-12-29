@@ -77,8 +77,8 @@ impl AcpNativeTools {
         // Old literature-only callers retain their exact behavior. Workspace
         // calls must explicitly pass the current turn guard into the typed
         // dispatcher (in particular after a blocking owner approval).
-        ensure!(!definitions.iter().any(|d|d["name"].as_str().is_some_and(|n|crate::workspace_wire::is_workspace_tool(n)||crate::public_search_wire::is_public_search_tool(n)||crate::external_tool_wire::is_external_tool(n))),
-            "Workspace and external tools require the guarded native dispatcher");
+        ensure!(!definitions.iter().any(|d|d["name"].as_str().is_some_and(|n|crate::workspace_wire::is_workspace_tool(n)||crate::public_search_wire::is_public_search_tool(n)||crate::external_tool_wire::is_external_tool(n)||crate::todo_wire::is_todo_tool(n)||crate::reference_wire::is_reference_tool(n))),
+            "Workspace, external and TODO tools require the guarded native dispatcher");
         Self::new_guarded(definitions,move |name,args,_guard|dispatch(name,args))
     }
 
@@ -502,6 +502,7 @@ pub struct AcpClient {
     session_setup: AcpSessionSetup,
     setup_consumed: bool,
     native_calls: HashSet<String>,
+    reference_terminal:Option<crate::reference_wire::ReferenceCommitReceipt>,
 }
 
 impl AcpClient {
@@ -684,6 +685,7 @@ impl AcpClient {
             session_setup: AcpSessionSetup::default(),
             setup_consumed: false,
             native_calls: HashSet::new(),
+            reference_terminal:None,
         })
     }
 
@@ -764,6 +766,8 @@ impl AcpClient {
                     crate::public_search_wire::validate(args).map_err(|_|native_research_denied())?;
                 }
                 if crate::external_tool_wire::is_external_tool(name){crate::external_tool_wire::validate(name,args).map_err(|_|native_research_denied())?;}
+                if crate::todo_wire::is_todo_tool(name){crate::todo_wire::parse(name,args).map_err(|_|native_research_denied())?;}
+                if crate::reference_wire::is_reference_tool(name){crate::reference_wire::parse(name,args).map_err(|_|native_research_denied())?;}
                 // This callback may be checked inside the provider's exact
                 // project commit lock. Never take a project/session lock or
                 // do disk-backed authorization in the borrowed turn guard.
@@ -773,7 +777,14 @@ impl AcpClient {
                 if !grant_current() || !self.session_setup.authorized(){return Err(native_research_denied());}
                 let value=(native.dispatch)(name,args,&grant_current)?;
                 let result_bytes=serde_json::to_vec(&value)?.len();
-                ensure!(grant_current() && self.session_setup.authorized() && result_bytes<=2*1024*1024,"Native result unavailable or outcome uncertain");
+                if let Some(terminal)=crate::reference_wire::terminal_receipt(name,args,&value){
+                    // Committed mutation closes the old generation: only
+                    // this bounded terminal receipt may leave the dispatcher.
+                    self.reference_terminal=Some(terminal);
+                    ensure!(grant_current(),"Reference committed locally; cancelled turn cannot send receipt");
+                }else{
+                    ensure!(grant_current() && self.session_setup.authorized() && result_bytes<=2*1024*1024,"Native result unavailable or outcome uncertain");
+                }
                 receipt=NativeResearchReceipt::from_value(name,&value,result_bytes);
                 Ok(json!({"value":value}))
             })();
@@ -781,6 +792,10 @@ impl AcpClient {
             let definite_denial=response.as_ref().err().is_some_and(|e|e.is::<NativeResearchDenied>());
             let sent=match response {
                 Ok(result)=>self.send(json!({"jsonrpc":"2.0","id":id,"result":result})),
+                // A cancelled turn after confirmed publication cannot send
+                // its receipt, but should not tell the child to retry a
+                // mutation that is already committed. Close instead.
+                Err(_) if self.reference_terminal.is_some()=>Ok(()),
                 Err(_)=>self.send(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"Native tool denied, unavailable or outcome uncertain; inspect current state before retrying"}}))
             };
             if let Some((call_id,name))=accepted {
@@ -927,6 +942,24 @@ impl AcpClient {
                     }
                     if value.get("id").is_some() {
                         self.reply_to_agent(&value, cancellation_deadline.is_some(), deadline, session.filter(|_|method=="session/prompt"),active_turn.as_deref(),on_event)?;
+                        if self.reference_terminal.is_some(){
+                            // Give the child a brief chance to consume the
+                            // already-flushed terminal receipt and finish its
+                            // outstanding prompt. Never dispatch another tool
+                            // or expose any subsequent agent text.
+                            let grace=(Instant::now()+Duration::from_millis(500)).min(deadline);
+                            for _ in 0..8{
+                                if self.cancel.load(Ordering::Acquire)||Instant::now()>=grace{break;}
+                                match self.reader.recv_timeout(grace.saturating_duration_since(Instant::now())){
+                                    Ok(ReadEvent::Line(line))=>{
+                                        let Ok(message)=crate::strict_json::decode(&line,crate::strict_json::JsonPolicy::Acp)else{break;};
+                                        if message.get("id").is_some(){break;}
+                                    }
+                                    _=>break,
+                                }
+                            }
+                            return Ok((json!({"stopReason":"reference_committed"}),String::new()));
+                        }
                     } else if value["method"] == "session/update"
                         && session.is_some()
                         && value["params"]["sessionId"].as_str() == session
@@ -1519,6 +1552,12 @@ impl AcpClient {
         // Retire this handle even after a remote error or protocol failure.
         // A late cancel from the previous UI task cannot cancel a new turn.
         self.cancel = Arc::new(AtomicBool::new(false));
+        if self.reference_terminal.is_some(){
+            self.stop();
+            // The local commit is authoritative even if the child exited
+            // before observing its receipt. Do not expose old agent drafts.
+            return Ok(PromptResult{text:String::new(),stop_reason:"reference_committed".into()});
+        }
         let (result, text) = exchanged?;
         ensure!(self.session_setup.session_authorized(),"Reviewed research session authority unavailable");
         let stop_reason = result["stopReason"]

@@ -7723,6 +7723,62 @@
     "compact": "Comment",
     "full": "Edit annotation comment only"
   },
+  "agent.tool.reference-candidates": {
+    "compact": "Candidates",
+    "full": "Read selected reference candidates"
+  },
+  "agent.tool.reference-link": {
+    "compact": "Link",
+    "full": "Link selected reference"
+  },
+  "agent.tool.reference-replace": {
+    "compact": "Replace",
+    "full": "Replace reference preserving history"
+  },
+  "research.references.scope": {
+    "compact": "Candidates",
+    "full": "Selected reference candidates and terminal scope"
+  },
+  "research.references.action": {
+    "compact": "Reference",
+    "full": "Review project reference change"
+  },
+  "research.references.committed": {
+    "compact": "Committed",
+    "full": "Reference committed; fresh project authorization required"
+  },
+  "agent.tool.todo-list": {
+    "compact": "TODO",
+    "full": "List shared research tasks"
+  },
+  "agent.tool.todo-task": {
+    "compact": "Task",
+    "full": "Read exact research task"
+  },
+  "agent.tool.todo-history": {
+    "compact": "History",
+    "full": "Read append-only attempt history"
+  },
+  "agent.tool.todo-add": {
+    "compact": "Add",
+    "full": "Propose pending research task"
+  },
+  "agent.tool.todo-update": {
+    "compact": "Edit",
+    "full": "Propose pending task update"
+  },
+  "agent.tool.todo-invalidate": {
+    "compact": "Invalid",
+    "full": "Mark research task invalid"
+  },
+  "research.todo.scope": {
+    "compact": "TODO",
+    "full": "Shared research TODO scope"
+  },
+  "research.todo.action": {
+    "compact": "TODO",
+    "full": "Review shared TODO change"
+  },
   "agent.tool.citation-metadata": {
     "compact": "Citation",
     "full": "Read citation metadata"

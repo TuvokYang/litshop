@@ -887,6 +887,10 @@ impl StudyProject {
     }
 
     fn publish(&self, state: &StudySnapshot, previous: Option<Identity>) -> Result<()> {
+        self.publish_guarded(state,previous,&||Ok(()))
+    }
+    fn publish_guarded(&self,state:&StudySnapshot,previous:Option<Identity>,guard:&dyn Fn()->Result<()>)->Result<()>{
+        guard()?;
         validate_state(state)?;
         self.revalidate()?;
         let envelope = Envelope {
@@ -923,6 +927,7 @@ impl StudyProject {
                 Ok(_) => bail!("study state already exists"),
             },
         }
+        guard()?;
         publish_atomic(&temp_path, &path, previous.is_some())?;
         // After rename the new state is authoritative. If a later durability
         // check fails, the caller must reload rather than retry blindly.
@@ -1116,6 +1121,60 @@ impl StudyProject {
             ReferenceStatus::Attached,
             Some(literature),
         )
+    }
+}
+
+/// A local exact plan, never deserialized from agent arguments. Prior
+/// reference history remains immutable; only the new event is appended.
+pub(crate) struct StudyReferenceEdit{
+    before:StudySnapshot,
+    after:StudySnapshot,
+    pub(crate) reference_id:String,
+    pub(crate) owner:serde_json::Value,
+}
+impl StudyProject{
+    pub(crate) fn prepare_reference_edit(&self,expected:&StudySnapshot,replace:Option<&str>,literature:LiteratureSnapshot)->Result<StudyReferenceEdit>{
+        use serde_json::json;
+        literature.validate()?;
+        ensure!(self.try_snapshot()?==*expected,"Reviewed project state changed");
+        let generation=expected.generation.checked_add(1).context("study generation overflow")?;
+        let mut after=expected.clone();
+        let (reference_id,old,history_count,event)=if let Some(id)=replace{
+            check_uuid(id)?;
+            let reference=after.references.iter_mut().find(|r|r.id==id).context("unknown reviewed project reference")?;
+            let previous=reference.current().context("reference history missing")?.clone();
+            let event=ReferenceVersion{generation,status:ReferenceStatus::Attached,event:ReferenceEvent::Replace,literature};
+            check_transition(Some(&previous),&event)?;
+            let history_count=reference.history.len();
+            reference.history.push(event.clone());
+            (id.to_owned(),Some(previous),history_count,event)
+        }else{
+            ensure!(after.references.len()<MAX_PROJECT_REFERENCES,"reference limit reached");
+            let id=Uuid::new_v4().to_string();
+            let event=ReferenceVersion{generation,status:ReferenceStatus::Attached,event:ReferenceEvent::Link,literature};
+            after.references.push(StudyReference{id:id.clone(),history:vec![event.clone()]});
+            (id,None,0,event)
+        };
+        after.generation=generation;
+        validate_state(&after)?;
+        let owner=json!({"project_id":expected.id,"expected_project_generation":expected.generation,"project_name":expected.name,
+            "reference_id":reference_id,"previous":old,"new":event,"previous_history_count":history_count,
+            "history_preserved":true,"library_unchanged":true,"fresh_project_approval_required_after_commit":true});
+        Ok(StudyReferenceEdit{before:expected.clone(),after,reference_id,owner})
+    }
+    /// Called after local owner approval, never while awaiting UI. The guard
+    /// must not re-enter the project lock. It checks current exact selected
+    /// literature and cancellation again at the publication fence. This is
+    /// not a distributed transaction with the independent library: the
+    /// retained snapshot always names the exact verified revision observed at
+    /// that fence, even if the library later advances.
+    pub(crate) fn apply_reference_edit(&self,edit:StudyReferenceEdit,guard:&dyn Fn()->Result<()>)->Result<StudySnapshot>{
+        guard()?;
+        let _lock=self.lock()?;
+        let(current,previous)=self.load_locked()?;
+        ensure!(current==edit.before,"Reviewed project changed before reference commit");
+        self.publish_guarded(&edit.after,Some(previous),guard)?;
+        Ok(edit.after)
     }
 }
 

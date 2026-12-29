@@ -371,6 +371,9 @@ pub(super) struct AgentWindow{
     research_context:ResearchContext,
     grant_review:Option<project_review::SessionReview>,
     workspace_reviews:workspace_review_ui::WorkspaceReviewQueue,
+    reference_commit_tx:mpsc::Sender<litshop_research::study_reference_tools::StudyReferenceCommitNotice>,
+    reference_commit_rx:mpsc::Receiver<litshop_research::study_reference_tools::StudyReferenceCommitNotice>,
+    reference_refresh_pending:Option<String>,
     library_root:PathBuf,
     #[cfg(target_os="linux")]
     managed_preview:Option<litshop_plugins::managed_workspace::WorkspacePreview>,
@@ -449,7 +452,8 @@ impl AgentWindow{
             Ok(r)=>(r,None),Err(e)=>(AgentRegistry::default(),Some(format!("{e:#}"))),
         };
         let (auth_tx,auth_rx)=mpsc::channel();
-        let mut this=Self{manager:SessionManager::new(),outbound_mcp_manager:crate::mcp_manager_ui::shared_manager(cx),research_control:None,research_context:ResearchContext::default(),grant_review:None,workspace_reviews:workspace_review_ui::WorkspaceReviewQueue::default(),library_root,
+        let (reference_commit_tx,reference_commit_rx)=mpsc::channel();
+        let mut this=Self{manager:SessionManager::new(),outbound_mcp_manager:crate::mcp_manager_ui::shared_manager(cx),research_control:None,research_context:ResearchContext::default(),grant_review:None,workspace_reviews:workspace_review_ui::WorkspaceReviewQueue::default(),reference_commit_tx,reference_commit_rx,reference_refresh_pending:None,library_root,
             #[cfg(target_os="linux")] managed_preview:None,
             #[cfg(target_os="linux")] managed_restore_preview:None,
             #[cfg(target_os="linux")] verification:None,
@@ -700,6 +704,8 @@ impl AgentWindow{
             if let Some(public)=grant.owner_public(){data["public_search_scope"]=public;}
             if let Some(mcp)=grant.owner_mcp(){data["outbound_mcp_scope"]=mcp;}
             if let Some(browser)=grant.owner_browser()?{data["browser_scope"]=browser;}
+            if let Some(todo)=grant.owner_todo(){data["todo_scope"]=todo;}
+            if let Some(references)=grant.owner_references(){data["reference_candidate_scope"]=references;}
             data["research_tools"]=serde_json::json!({"prompt":reviewed_prompt.as_ref()});
         }
         // JSON escapes line breaks and control characters; explicit Unicode
@@ -770,7 +776,10 @@ impl AgentWindow{
             let public=grant.public_provider().map(|_|self.workspace_reviews.public_reviewer_for_session(&label));
             let mcp=grant.has_mcp().then(||self.workspace_reviews.mcp_reviewer_for_session(&label));
             let browser=grant.has_browser().then(||{let callback=self.workspace_reviews.external_reviewer_for_session(&label,"research.browser.action"); browser_review::reviewer(callback)});
-            let lease=Arc::new(match grant.approve_with_capability_reviewers(self.research_control.as_ref(),workspace,public,mcp,browser){
+            let todo=grant.has_todo().then(||self.workspace_reviews.external_reviewer_for_session(&label,"research.todo.action"));
+            let references=grant.has_references().then(||self.workspace_reviews.external_reviewer_for_session(&label,"research.references.action"));
+            let commit_observer=grant.has_references().then(||self.reference_commit_tx.clone());
+            let lease=Arc::new(match grant.approve_with_reference_reviewers(self.research_control.as_ref(),workspace,public,mcp,browser,todo,references,commit_observer){
                 Ok(lease)=>lease,Err(error)=>{self.workspace_reviews.deny_session(&label);return Err(error);}
             });
             anyhow::ensure!(compose_research_prompt(mode,lease.tool_definitions(),profile_prompt.as_deref())?==prompt,"reviewed research prompt changed");
@@ -959,6 +968,28 @@ impl AgentWindow{
     }
     fn poll(&mut self)->bool{
         let mut changed=self.catalog.poll();
+        // The durable receipt arrives independently of stale project grants
+        // or a cancelled ACP/XML transport. Never silently rebind an agent.
+        while let Ok(notice)=self.reference_commit_rx.try_recv(){
+            if let Some(id)=notice.session_label.strip_prefix("Research "){
+                if let Some(c)=self.conversations.get_mut(id){
+                    let data=serde_json::to_value(&notice.receipt).unwrap_or(serde_json::Value::Null);
+                    let origin=if c.research_mode.xml(){Origin::Xml}else{Origin::Native};
+                    c.activity.committed_reference(c.messages.len(),origin,&notice.operation,&data);
+                    if c.research_mode.xml(){let _=self.manager.close(id);}
+                }
+            }
+            self.reference_refresh_pending=Some(notice.project_id);
+            self.settings_notice=Some(format!("{} · {} · {}",i18n::text("research.references.committed"),notice.receipt.reference_id,notice.receipt.generation));
+            changed=true;
+        }
+        if let Some(project)=self.reference_refresh_pending.as_ref(){
+            if self.project_ui.current_binding().as_ref().is_none_or(|binding|binding.id!=*project){self.reference_refresh_pending=None;}
+            else if !self.project_ui.busy(){
+                let result=self.project_ui.refresh(self.library_root.clone());
+                if result.is_ok(){self.reference_refresh_pending=None;changed=true;}
+            }
+        }
         changed|=self.project_ui.poll();
         changed|=self.scheduler_ui.poll();
         for label in self.scheduler_ui.drain_finished_workspace_sessions(){self.workspace_reviews.deny_session(&label);changed=true;}
@@ -1036,6 +1067,7 @@ impl AgentWindow{
                         match t.result.stop_reason.as_str(){
                             ""|"end_turn"=>{},
                             "cancelled"=>c.response.push_str(&format!("\n{}",i18n::text("agent.cancelled"))),
+                            "reference_committed"=>c.response.push_str(&format!("\n{}",i18n::text("research.references.committed"))),
                             other=>c.response.push_str(&format!("\n[{}]",other)),
                         }
                     }

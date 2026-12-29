@@ -33,6 +33,15 @@ pub(super) const TOOLS:&[ToolPresentation]=&[
     tool!("get_study_project",Research,"agent.tool.study-project","research"),
     tool!("list_study_references",Research,"agent.tool.study-list","list"),
     tool!("get_study_reference",Research,"agent.tool.study-reference","link"),
+    tool!("list_study_reference_candidates",Research,"agent.tool.reference-candidates","list"),
+    tool!("link_study_reference",Research,"agent.tool.reference-link","link"),
+    tool!("replace_study_reference",Research,"agent.tool.reference-replace","sync"),
+    tool!("list_study_tasks",Research,"agent.tool.todo-list","list"),
+    tool!("get_study_task",Research,"agent.tool.todo-task","note"),
+    tool!("list_study_task_history",Research,"agent.tool.todo-history","history"),
+    tool!("add_study_task",Research,"agent.tool.todo-add","add"),
+    tool!("update_study_task",Research,"agent.tool.todo-update","compose"),
+    tool!("invalidate_study_task",Research,"agent.tool.todo-invalidate","close"),
     tool!("list_workspace",Workspace,"agent.tool.workspace-list","folder"),
     tool!("read_workspace_file",Workspace,"agent.tool.workspace-read","document"),
     tool!("create_workspace_directory",Workspace,"agent.tool.workspace-mkdir","folder-add"),
@@ -53,7 +62,7 @@ mod tests{
     use litshop_plugins::agent_profiles::*;
     use std::collections::BTreeSet;
     #[test]fn exact_supported_tool_registry_has_one_group_per_name(){
-        let backend: BTreeSet<&str>=LEGACY_READ_TOOLS.iter().chain(LEGACY_WRITE_TOOLS).chain(CHILD_READ_TOOLS).chain(CHILD_WRITE_TOOLS).chain(CITATION_READ_TOOLS).chain(PROJECT_READ_TOOLS).chain(WORKSPACE_READ_TOOLS).chain(WORKSPACE_WRITE_TOOLS).chain(PUBLIC_NETWORK_TOOLS).chain(BROWSER_TOOLS).chain(OUTBOUND_MCP_TOOLS).copied().collect();
+        let backend: BTreeSet<&str>=LEGACY_READ_TOOLS.iter().chain(LEGACY_WRITE_TOOLS).chain(CHILD_READ_TOOLS).chain(CHILD_WRITE_TOOLS).chain(CITATION_READ_TOOLS).chain(TODO_READ_TOOLS).chain(TODO_WRITE_TOOLS).chain(REFERENCE_READ_TOOLS).chain(REFERENCE_WRITE_TOOLS).chain(PROJECT_READ_TOOLS).chain(WORKSPACE_READ_TOOLS).chain(WORKSPACE_WRITE_TOOLS).chain(PUBLIC_NETWORK_TOOLS).chain(BROWSER_TOOLS).chain(OUTBOUND_MCP_TOOLS).copied().collect();
         let ui=TOOLS.iter().map(|t|t.name).collect::<BTreeSet<_>>();
         assert_eq!(ui,backend);assert_eq!(TOOLS.len(),ui.len());
         for group in ToolGroup::ALL{assert!(TOOLS.iter().any(|t|t.group==group));}

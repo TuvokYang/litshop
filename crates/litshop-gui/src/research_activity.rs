@@ -7,11 +7,11 @@ const MAX_VALUE:usize=32*1024;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Origin {Native,Xml}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum Phase {Pending,Running,ReviewResult,Returned,Denied,Uncertain}
+pub enum Phase {Pending,Running,ReviewResult,Returned,Committed,Denied,Uncertain}
 impl Phase {
     pub fn key(self)->&'static str {match self{
         Self::Pending=>"research.card.pending",Self::Running=>"research.card.running",
-        Self::ReviewResult=>"research.card.review-result",Self::Returned=>"research.card.returned",
+        Self::ReviewResult=>"research.card.review-result",Self::Returned=>"research.card.returned",Self::Committed=>"research.references.committed",
         Self::Denied=>"research.card.denied",Self::Uncertain=>"research.card.uncertain",
     }}
 }
@@ -51,11 +51,22 @@ impl ActivityStore {
         self.cards.push(Card{anchor,origin:Origin::Xml,id,name,phase:Phase::Pending,arguments,result:None,receipt:None,limited,expanded:false});
         Some(index)
     }
-    pub fn change(&mut self,index:Option<usize>,phase:Phase){if let Some(c)=index.and_then(|i|self.cards.get_mut(i)){c.phase=phase;}}
+    pub fn change(&mut self,index:Option<usize>,phase:Phase){if let Some(c)=index.and_then(|i|self.cards.get_mut(i)){if c.phase!=Phase::Committed{c.phase=phase;}}}
     pub fn result(&mut self,index:Option<usize>,value:&Value){
         if let Some(i)=index.filter(|i|*i<self.cards.len()){
             let result=self.retain(value);let c=&mut self.cards[i];c.limited|=result.is_none();c.result=result;c.phase=Phase::ReviewResult;
         }
+    }
+    pub fn committed_reference(&mut self,anchor:usize,origin:Origin,name:&str,value:&Value){
+        // Tiny typed terminal receipts have a separate bounded reserve so a
+        // previously exhausted untrusted tool-output budget cannot conceal a
+        // confirmed owner mutation.
+        let retained=serde_json::to_vec(value).ok().filter(|v|v.len()<=1024).map(|_|value.clone());
+        let limited=retained.is_none();
+        if let Some(card)=self.cards.iter_mut().rev().find(|c|c.name==name&&c.origin==origin&&matches!(c.phase,Phase::Running|Phase::Uncertain|Phase::ReviewResult|Phase::Returned)){
+            card.result=retained;card.limited|=limited;card.phase=Phase::Committed;return;
+        }
+        if self.cards.len()<MAX_CARDS+16{self.cards.push(Card{anchor,origin,id:"terminal-reference".into(),name:name.into(),phase:Phase::Committed,arguments:None,result:retained,limited,expanded:true});}
     }
     pub fn finish_native(&mut self){for card in &mut self.cards{if card.origin==Origin::Native&&card.phase==Phase::Running{card.phase=Phase::Uncertain;}}}
     pub fn hides(&self,index:usize)->bool{self.cards.iter().any(|c|c.origin==Origin::Xml&&c.anchor==index)}

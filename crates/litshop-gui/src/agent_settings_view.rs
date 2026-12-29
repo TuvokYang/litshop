@@ -286,6 +286,8 @@ impl AgentWindow{
         let mut catalogue=div().flex().flex_col().gap_2();
         let mut read=litshop_research::research_tool_catalog(false,true).into_iter().filter_map(|v|v["name"].as_str().map(str::to_owned)).collect::<BTreeSet<_>>();
         read.extend(litshop_plugins::agent_profiles::PROJECT_READ_TOOLS.iter().map(|n|n.to_string()));
+        read.extend(litshop_plugins::agent_profiles::TODO_READ_TOOLS.iter().map(|n|n.to_string()));
+        read.extend(litshop_plugins::agent_profiles::REFERENCE_READ_TOOLS.iter().map(|n|n.to_string()));
         read.extend(litshop_plugins::agent_profiles::WORKSPACE_READ_TOOLS.iter().map(|n|n.to_string()));
         read.extend(litshop_plugins::agent_profiles::BROWSER_TOOLS.iter().map(|n|n.to_string()));
         read.insert(litshop_research::public_search::TOOL_NAME.to_owned());

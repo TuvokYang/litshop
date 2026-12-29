@@ -457,7 +457,7 @@ impl SessionManager{
                             s.cancel=Some(client.cancel_handle());
                             s.status.active_turn=None;
                             if s.status.phase==SessionPhase::Closing{break;}
-                            match result{Ok(result)=>s.finish(turn,text,result),Err(_)=>{s.status.error=Some("ACP turn failed; reconnect explicitly".into());s.status.phase=SessionPhase::Failed;break;}}
+                            match result{Ok(result)=>{let terminal=result.stop_reason=="reference_committed";s.finish(turn,text,result);if terminal{s.status.phase=SessionPhase::Closed;break;}},Err(_)=>{s.status.error=Some("ACP turn failed; reconnect explicitly".into());s.status.phase=SessionPhase::Failed;break;}}
                             if s.status.phase==SessionPhase::Closing{break;}s.status.phase=SessionPhase::Ready;
                         }
                     }

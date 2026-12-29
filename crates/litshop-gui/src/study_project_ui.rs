@@ -89,7 +89,7 @@ impl ProjectUi {
         let current=self.current.as_ref()?;
         Some((&current.root,&current.snapshot))
     }
-    fn busy(&self) -> bool {
+    pub(super) fn busy(&self) -> bool {
         self.pending.is_some()
     }
     fn upsert(&mut self, project: OpenProject) {
@@ -216,7 +216,7 @@ impl ProjectUi {
             .project_page
             .min(self.rows.len().saturating_sub(1) / PROJECTS_PAGE);
     }
-    fn refresh(&mut self, library: PathBuf) -> Result<()> {
+    pub(super) fn refresh(&mut self, library: PathBuf) -> Result<()> {
         let active = self.current.as_ref().map(|p| p.root.clone());
         self.launch(false, move || catalog(&library, active.as_deref()))
     }

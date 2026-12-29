@@ -7723,6 +7723,62 @@
     "compact": "批注",
     "full": "仅修改批注评论"
   },
+  "agent.tool.reference-candidates": {
+    "compact": "候选",
+    "full": "读取选定的文献候选"
+  },
+  "agent.tool.reference-link": {
+    "compact": "关联",
+    "full": "关联选定文献"
+  },
+  "agent.tool.reference-replace": {
+    "compact": "替换",
+    "full": "替换关联并保留历史"
+  },
+  "research.references.scope": {
+    "compact": "候选",
+    "full": "选定文献候选及变更范围"
+  },
+  "research.references.action": {
+    "compact": "关联",
+    "full": "确认项目文献关联变更"
+  },
+  "research.references.committed": {
+    "compact": "已提交",
+    "full": "文献关联已提交，继续研究需重新授权"
+  },
+  "agent.tool.todo-list": {
+    "compact": "待办",
+    "full": "分页读取研究待办"
+  },
+  "agent.tool.todo-task": {
+    "compact": "任务",
+    "full": "读取精确研究任务"
+  },
+  "agent.tool.todo-history": {
+    "compact": "历史",
+    "full": "读取不可删除的执行历史"
+  },
+  "agent.tool.todo-add": {
+    "compact": "新增",
+    "full": "提出新增待办"
+  },
+  "agent.tool.todo-update": {
+    "compact": "编辑",
+    "full": "提出更新待办"
+  },
+  "agent.tool.todo-invalidate": {
+    "compact": "失效",
+    "full": "提出标记任务失效"
+  },
+  "research.todo.scope": {
+    "compact": "待办",
+    "full": "共享研究待办授权范围"
+  },
+  "research.todo.action": {
+    "compact": "待办",
+    "full": "确认共享待办变更"
+  },
   "agent.tool.citation-metadata": {
     "compact": "引文",
     "full": "读取引文元数据"

@@ -4,6 +4,8 @@ pub mod tool_runtime;
 pub mod study_project;
 pub mod study_scheduler;
 pub mod study_tools;
+pub mod study_todo_tools;
+pub mod study_reference_tools;
 mod research_session;
 pub mod public_search;
 pub mod outbound_mcp;

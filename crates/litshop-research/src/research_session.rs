@@ -2,7 +2,7 @@
 //! This is the only dispatcher used by a combined native ACP / XML session;
 //! no MCP server, token, global registry or external path is registered.
 use crate::{
-    study_tools::StudyToolLease, study_workspace_tools::StudyWorkspaceToolLease,
+    study_tools::StudyToolLease, study_workspace_tools::StudyWorkspaceToolLease, study_todo_tools::StudyTodoLease, study_reference_tools::StudyReferenceLease,
     NativeResearchLease, public_search::PublicSearchLease, outbound_mcp::OutboundMcpLease, browser_tools::BrowserToolLease,
 };
 use anyhow::{bail, ensure, Result};
@@ -16,6 +16,8 @@ pub struct ResearchSessionLease {
     public_search: Option<PublicSearchLease>,
     outbound_mcp: Option<OutboundMcpLease>,
     browser: Option<BrowserToolLease>,
+    todo: Option<StudyTodoLease>,
+    references: Option<StudyReferenceLease>,
     definitions: Vec<Value>,
     names: Vec<String>,
 }
@@ -55,10 +57,28 @@ impl ResearchSessionLease {
         Self::with_capabilities(literature,project,workspace,public_search,outbound_mcp,None)
     }
     pub fn with_capabilities(literature:Option<NativeResearchLease>,project:Option<StudyToolLease>,workspace:Option<StudyWorkspaceToolLease>,public_search:Option<PublicSearchLease>,outbound_mcp:Option<OutboundMcpLease>,browser:Option<BrowserToolLease>)->Result<Self>{
+        Self::with_todo(literature,project,workspace,public_search,outbound_mcp,browser,None)
+    }
+    pub fn with_todo(literature:Option<NativeResearchLease>,project:Option<StudyToolLease>,workspace:Option<StudyWorkspaceToolLease>,public_search:Option<PublicSearchLease>,outbound_mcp:Option<OutboundMcpLease>,browser:Option<BrowserToolLease>,todo:Option<StudyTodoLease>)->Result<Self>{
+        Self::with_references(literature,project,workspace,public_search,outbound_mcp,browser,todo,None)
+    }
+    pub fn with_references(literature:Option<NativeResearchLease>,project:Option<StudyToolLease>,workspace:Option<StudyWorkspaceToolLease>,public_search:Option<PublicSearchLease>,outbound_mcp:Option<OutboundMcpLease>,browser:Option<BrowserToolLease>,todo:Option<StudyTodoLease>,references:Option<StudyReferenceLease>)->Result<Self>{
+
+
         ensure!(
             literature.is_some() || project.is_some() || public_search.is_some() || outbound_mcp.is_some() || browser.is_some(),
             "research consent required"
         );
+        if let Some(references)=&references{
+            let p=project.as_ref().ok_or_else(||anyhow::anyhow!("reference mutation grant requires independently reviewed project scope"))?;
+            ensure!(references.bound_project_root()==p.bound_project_root()&&references.bound_library()==p.bound_library()&&references.bound_snapshot()==p.bound_snapshot(),
+                "reference candidates and project grants bind different reviewed scopes");
+        }
+        if let Some(todo)=&todo{
+            let p=project.as_ref().ok_or_else(||anyhow::anyhow!("TODO grant requires independently reviewed project scope"))?;
+            ensure!(todo.bound_project_root()==p.bound_project_root()&&todo.bound_library()==p.bound_library()&&todo.bound_snapshot()==p.bound_snapshot(),
+                "TODO and project grants bind different reviewed scopes");
+        }
         if let Some(workspace) = &workspace {
             let project = project.as_ref().ok_or_else(|| {
                 anyhow::anyhow!("workspace grant requires independently reviewed project scope")
@@ -104,6 +124,8 @@ impl ResearchSessionLease {
         }
         if let Some(mcp)=&outbound_mcp{definitions.extend_from_slice(mcp.tool_definitions());names.extend_from_slice(mcp.tool_names());}
         if let Some(browser)=&browser{definitions.extend_from_slice(browser.tool_definitions());names.extend_from_slice(browser.tool_names());}
+        if let Some(todo)=&todo{definitions.extend_from_slice(todo.tool_definitions());names.extend_from_slice(todo.tool_names());}
+        if let Some(references)=&references{definitions.extend_from_slice(references.tool_definitions());names.extend_from_slice(references.tool_names());}
         ensure!(
             !names.is_empty() && names.len() <= 64 && names.len() == definitions.len(),
             "empty or oversized research session catalog"
@@ -128,7 +150,7 @@ impl ResearchSessionLease {
             project,
             workspace,
             public_search,
-            outbound_mcp,browser,
+            outbound_mcp,browser,todo,references,
             definitions,
             names,
         };
@@ -168,6 +190,8 @@ impl ResearchSessionLease {
             .as_ref()
             .map(StudyWorkspaceToolLease::scope_details)
     }
+    pub fn has_references(&self)->bool{self.references.is_some()}
+    pub fn has_todo(&self)->bool{self.todo.is_some()}
     pub fn has_outbound_mcp(&self)->bool{self.outbound_mcp.is_some()}
     pub fn has_browser(&self)->bool{self.browser.is_some()}
     pub fn has_public_search(&self) -> bool { self.public_search.is_some() }
@@ -185,6 +209,8 @@ impl ResearchSessionLease {
             && self.public_search.as_ref().is_none_or(PublicSearchLease::is_live)
             && self.outbound_mcp.as_ref().is_none_or(OutboundMcpLease::is_live)
             && self.browser.as_ref().is_none_or(BrowserToolLease::is_live)
+            && self.todo.as_ref().is_none_or(StudyTodoLease::is_live)
+            && self.references.as_ref().is_none_or(StudyReferenceLease::is_live)
     }
     /// Exact current grant guard used both before and after each dispatch;
     /// the transports must also check this before sending data.
@@ -193,6 +219,8 @@ impl ResearchSessionLease {
             && self.project.as_ref().is_none_or(|p| p.is_live())
             && self.workspace.as_ref().is_none_or(|w| w.is_live())
             && self.outbound_mcp.as_ref().is_none_or(OutboundMcpLease::authorized)
+            && self.todo.as_ref().is_none_or(StudyTodoLease::authorized)
+            && self.references.as_ref().is_none_or(StudyReferenceLease::authorized)
             && self.is_live()
     }
 
@@ -202,6 +230,8 @@ impl ResearchSessionLease {
         if let Some(search) = &self.public_search { search.revoke(); }
         if let Some(mcp)=&self.outbound_mcp{mcp.revoke();}
         if let Some(browser)=&self.browser{browser.revoke();}
+        if let Some(todo)=&self.todo{todo.revoke();}
+        if let Some(references)=&self.references{references.revoke();}
         let workspace = self
             .workspace
             .as_ref()
@@ -258,6 +288,17 @@ impl ResearchSessionLease {
             search.call(name,args,&|| grant_current() && self.authorized())?
         } else if let Some(mcp)=self.outbound_mcp.as_ref().filter(|m|m.tool_names().iter().any(|n|n==name)){
             mcp.call(name,args,&||grant_current()&&self.project.as_ref().is_none_or(StudyToolLease::try_is_live),&||self.authorized())?
+        } else if let Some(references)=self.references.as_ref().filter(|r|r.tool_names().iter().any(|n|n==name)){
+            let result=references.call_with_guards(name,args,grant_current,&||self.authorized())?;
+            // Exactly one tiny local receipt may survive retirement of this
+            // generation's authority. All other results still require scope.
+            if litshop_plugins::reference_wire::terminal_receipt(name,args,&result).is_some(){
+                let _=self.revoke();
+                return Ok(result);
+            }
+            result
+        } else if let Some(todo)=self.todo.as_ref().filter(|t|t.tool_names().iter().any(|n|n==name)){
+            todo.call_with_guards(name,args,grant_current,&||self.authorized())?
         } else if let Some(browser)=self.browser.as_ref().filter(|b|b.tool_names().iter().any(|n|n==name)){
             browser.call(name,args,&||grant_current()&&self.authorized())?
         } else {
