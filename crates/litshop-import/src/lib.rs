@@ -7,6 +7,7 @@ mod source_scope;
 mod document_refs;
 mod legacy_annotation_records;
 mod saved_search_receipts;
+mod feed_receipts;
 pub use document_refs::{resolve_document_references, DocumentReferenceRequest};
 use anyhow::{anyhow, bail, Context, Result};
 use litshop_core::{
@@ -282,9 +283,10 @@ struct LegacyData {
     attachments: HashMap<i64, Attachment>,
     annotations: HashMap<i64, Annotation>,
     legacy_annotation_records: legacy_annotation_records::LegacyAnnotationRecords,
+    feed_data: feed_receipts::FeedData,
 }
 impl LegacyData {
-    fn read(conn: &Connection) -> Result<Self> {
+    fn read(conn: &Connection, check: &dyn Fn()->Result<()>) -> Result<Self> {
         let items = items(conn)?;
         let mut notes = HashMap::new();
         if table(conn, "itemNotes")? {
@@ -406,12 +408,14 @@ impl LegacyData {
             }
         }
         let legacy_annotation_records = legacy_annotation_records::LegacyAnnotationRecords::read(conn, &items, &attachments)?;
+        let feed_data = feed_receipts::FeedData::read(conn,&items,check)?;
         Ok(Self {
             items,
             notes,
             attachments,
             annotations,
             legacy_annotation_records,
+            feed_data,
         })
     }
     fn parent(&self, id: i64) -> Option<i64> {
@@ -2077,7 +2081,7 @@ fn import_zotero_with_workers_impl(
         bail!("Zotero snapshot integrity check failed: {integrity}")
     }
     check()?;
-    let data = LegacyData::read(&conn)?;
+    let data = LegacyData::read(&conn,check)?;
     check()?;
     let reader = MetadataReader::new(&conn)?;
     let scopes = source_scope::Scopes::read(&conn)?;
@@ -2092,20 +2096,6 @@ fn import_zotero_with_workers_impl(
         report.skipped_deleted = conn.query_row("SELECT count(*) FROM deletedItems", [], |r| {
             r.get::<_, i64>(0)
         })? as usize;
-    }
-    for (table_name, label) in [
-        ("feeds", "Zotero feed subscriptions"),
-        ("feedItems", "Zotero feed entry state records (GUID/read/translated state; existing item import behavior unchanged)"),
-    ] {
-        if table(&conn, table_name)? {
-            let count = conn.query_row(&format!("SELECT count(*) FROM {table_name}"), [], |r| {
-                r.get::<_, i64>(0)
-            })? as usize;
-            if count > 0 {
-                report.unsupported_records += count;
-                report.diagnostics.push(format!("{count} {label} require manual migration (no native equivalent in this initialization importer)"));
-            }
-        }
     }
     for item in &data.items {
         check()?;
@@ -2135,6 +2125,7 @@ fn import_zotero_with_workers_impl(
     notify_progress(&mut progress, ImportProgress::Grouped { total })?;
     let native_collections = migrate_collections(&reader, &source, library, &mut report, check)?;
     saved_search_receipts::migrate(&conn, &source, library, &mut report, check)?;
+    data.feed_data.report_and_migrate(&source,library,&mut report,&groups,check)?;
     let has_references = parallel_import::import_units(
         library, &db, &source, &data, &reader, &scopes,
         &native_collections, groups, &mut report, &mut progress, workers, check,
@@ -2215,6 +2206,124 @@ Citation Key: Doe2024'),(6,'Opaque schema field');
         INSERT INTO relationPredicates VALUES(1,'dc:relation');INSERT INTO itemRelations VALUES(1,1,'http://zotero.org/users/999/items/DELETED1'),(1,1,'http://zotero.org/users/999/items/STANDAL1');")?;
         Ok(())
     }
+    #[test]
+    fn feed_receipts_preserve_entry_and_subscription_state_without_url_credentials() -> Result<()> {
+        use litshop_core::FeedArchiveCell;
+        let source=tempfile::tempdir()?;
+        let db=source.path().join("zotero.sqlite");
+        let conn=Connection::open(&db)?;
+        fixture(&conn)?;
+        conn.execute_batch("DELETE FROM items; DELETE FROM itemData; DELETE FROM collections;
+            INSERT INTO items VALUES(10,10,1,'FEED0001','2024','2025'),(11,20,1,'FEED0002','2024','2025'),(12,99,1,'FEED0003','2024','2025'),(8,10,1,'DELETED1','2024','2025');
+            INSERT INTO fields VALUES(6,'url');
+            INSERT INTO itemDataValues VALUES(101,'Feed paper one'),(102,'Feed paper two'),(103,'Feed paper three'),(104,'https://example.org/public-paper'),(105,'10.1000/feed-public');
+            INSERT INTO itemData VALUES(10,1,101),(11,1,102),(12,1,103),(10,6,104),(10,2,105);
+            CREATE TABLE feeds(libraryID INTEGER PRIMARY KEY,name TEXT NOT NULL,url TEXT NOT NULL,lastUpdate TIMESTAMP,lastCheck TIMESTAMP,lastCheckError TEXT,cleanupReadAfter INT,cleanupUnreadAfter INT,refreshInterval INT);
+            INSERT INTO feeds VALUES(10,'Science daily','https://user:secret-feed-pass@example.invalid/private/feed?token=secret-feed-token','2026-01-02 03:04:05','2026-01-03 09:00:00','failed https://example.invalid/?token=secret-error-token',7,30,60),
+                (20,'https://example.invalid/secret-name-token','https://example.invalid/secret-path-token',NULL,NULL,NULL,0,15,30),
+                (30,'Empty feed','https://example.invalid/secret-empty-token',NULL,NULL,NULL,NULL,NULL,NULL);
+            CREATE TABLE feedItems(itemID INTEGER PRIMARY KEY,guid TEXT NOT NULL UNIQUE,readTime TIMESTAMP,translatedTime TIMESTAMP);
+            INSERT INTO feedItems VALUES(10,'urn:uuid:feed-item-one','2026-01-05 01:02:03',NULL),
+                (11,'https://example.invalid/path?token=secret-guid-token',NULL,'2026-01-06T04:05:06Z'),
+                (12,'entry-no-confirmed-subscription',123,NULL),
+                (8,'deleted-entry',NULL,NULL),(999,'missing-entry',NULL,NULL);")?;
+        drop(conn);
+        let source_hash=hash(&db)?;
+        let target=tempfile::tempdir()?;
+        let mut lib=Library::open(target.path())?;
+        let report=import_zotero(&mut lib,source.path())?;
+        assert_eq!(report.imported_units,3);
+        assert_eq!(report.unsupported_records,8);
+        assert!(report.diagnostics.iter().any(|d|d.contains("3 eligible") && d.contains("2 cannot") && d.contains("1 potential-secret GUID")));
+        assert!(report.diagnostics.iter().any(|d|d.contains("3 subscription endpoints") && d.contains("1 raw errors") && d.contains("1 unsafe names")));
+        let org=lib.organization_snapshot()?;
+        assert!(org.saved_searches.is_empty());
+        assert_eq!(org.source_feed_subscription_receipts.len(),3);
+        let first=org.source_feed_subscription_receipts.iter().find(|r|r.source_library_id==10).unwrap();
+        assert_eq!(first.fields.name,FeedArchiveCell::Text("Science daily".into()));
+        assert_eq!(first.fields.cleanup_read_after,FeedArchiveCell::Integer(7));
+        assert_eq!(first.fields.last_update,FeedArchiveCell::Text("2026-01-02 03:04:05".into()));
+        assert!(first.fields.endpoint_present_but_withheld && first.fields.last_check_error_present_but_withheld);
+        let second=org.source_feed_subscription_receipts.iter().find(|r|r.source_library_id==20).unwrap();
+        assert_eq!(second.fields.name,FeedArchiveCell::WithheldPotentialSecret);
+        let bad_markers=["secret-feed-pass","secret-feed-token","secret-error-token","secret-name-token","secret-path-token","secret-empty-token","secret-guid-token"];
+        let org_bytes=serde_json::to_string(&org)?;
+        assert!(bad_markers.iter().all(|secret|!org_bytes.contains(secret)));
+        let one=lib.search("Feed paper one")?[0].id.clone();
+        let two=lib.search("Feed paper two")?[0].id.clone();
+        let three=lib.search("Feed paper three")?[0].id.clone();
+        let receipt=|library:&Library,id:&str|->Result<Value>{
+            let m=library.load(id)?;
+            let raw:Value=serde_json::from_str(&m.metadata.extra["zotero_metadata"])?;
+            let entries=raw["source_feed_entry_receipts_v1"].as_array().unwrap();
+            assert_eq!(entries.len(),1);
+            Ok(entries[0].clone())
+        };
+        let a=receipt(&lib,&one)?;
+        let b=receipt(&lib,&two)?;
+        let c=receipt(&lib,&three)?;
+        assert_eq!(a["source_item_key"],"FEED0001");
+        assert_eq!(a["source_library_id"],10);
+        assert_eq!(a["source_namespace"],first.source_namespace);
+        assert_eq!(a["source_subscription_library_confirmed"],true);
+        assert_eq!(a["guid"]["value"],"urn:uuid:feed-item-one");
+        assert_eq!(a["read_time"]["value"],"2026-01-05 01:02:03");
+        assert_eq!(a["translated_time"]["type"],"null");
+        assert_eq!(b["guid"]["type"],"withheld_potential_secret");
+        assert_eq!(b["translated_time"]["value"],"2026-01-06T04:05:06Z");
+        assert_eq!(c["source_subscription_library_confirmed"],false);
+        assert_eq!(c["read_time"]["value"],123);
+        assert!(bad_markers.iter().all(|secret|!b.to_string().contains(secret)));
+        let m=lib.load(&one)?;
+        assert_eq!(m.metadata.url.as_deref(),Some("https://example.org/public-paper"));
+        assert_eq!(m.metadata.doi.as_deref(),Some("10.1000/feed-public"));
+        let rev=lib.organization()?.revision;
+        let retry=import_zotero(&mut lib,source.path())?;
+        assert_eq!(retry.skipped_units,3);
+        assert_eq!(lib.organization()?.revision,rev);
+        let export=tempfile::tempdir()?;
+        let archive=export.path().join("entry.lit");
+        lib.export_lit(&two,&archive)?;
+        let unit_restore=tempfile::tempdir()?;
+        let mut independent=Library::open(unit_restore.path())?;
+        assert_eq!(independent.import_lit(&archive)?,two);
+        independent.rebuild_index()?;
+        independent.verify_index()?;
+        independent.verify_unit(&two)?;
+        assert_eq!(receipt(&independent,&two)?,b);
+        assert_eq!(independent.search("Feed paper two")?[0].id,two);
+        assert!(independent.organization_snapshot()?.source_feed_subscription_receipts.is_empty());
+        let control=export.path().join("organization.control");
+        lib.export_organization_control(&org,None,None,&control)?;
+        let org_restore=tempfile::tempdir()?;
+        let mut recovered=Library::open(org_restore.path())?;
+        recovered.restore_organization_control(&control)?;
+        assert_eq!(recovered.organization_snapshot()?,org);
+        assert!(recovered.list()?.is_empty());
+        let prev=recovered.organization()?.revision;
+        recovered.restore_organization_revision(prev,0)?;
+        assert_eq!(recovered.organization_snapshot()?,org);
+        let mut forged=org.clone();
+        forged.source_feed_subscription_receipts[0].fields.name=FeedArchiveCell::Text("https://secret.invalid/path".into());
+        assert!(canonical_organization_snapshot(&forged).is_err());
+        let mut left=litshop_core::OrganizationSnapshot::default();
+        left.source_feed_subscription_receipts.push(first.clone());
+        let mut right=litshop_core::OrganizationSnapshot::default();
+        right.source_feed_subscription_receipts.extend(org.source_feed_subscription_receipts.iter().filter(|r|r.source_library_id!=10).cloned());
+        let union=litshop_core::preview_organization_merge(None,&left,&right)?;
+        assert_eq!(union.candidate.as_ref(),Some(&org));
+        let backup=export.path().join("backup");
+        lib.export_library_snapshot(&backup)?;
+        let restore=export.path().join("restored");
+        Library::restore_snapshot_new(&backup,&restore)?;
+        let restored=Library::open(&restore)?;
+        assert_eq!(restored.organization_snapshot()?,org);
+        assert_eq!(receipt(&restored,&one)?,a);
+        restored.verify_index()?;
+        assert_eq!(hash(&db)?,source_hash);
+        Ok(())
+    }
+
     #[test]
     fn saved_search_receipts_recover_without_units_and_never_execute() -> Result<()> {
         let source=tempfile::tempdir()?;

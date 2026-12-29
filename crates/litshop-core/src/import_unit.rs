@@ -2,6 +2,8 @@
 //! only the fully verified canonical unit becomes live. We never create a
 //! provisional SQLite projection for each intermediate imported revision.
 use super::*;
+mod stage_witness;
+use stage_witness::TreeWitness;
 
 /// A disposable import stage bound to one destination root and one unit ID.
 /// It grants no ability to move an arbitrary external/recovered directory.
@@ -13,7 +15,85 @@ pub struct ImportUnitStage {
     destination: PathBuf,
     id: String,
 }
+/// Opaque, single-use result from a bounded conversion worker. It owns the
+/// same private TempDir and never grants access to the destination writer.
+pub struct PreparedImportUnit {
+    stage: ImportUnitStage,
+    worker_proof: Option<WorkerProof>,
+}
+
+struct VerifiedStage {
+    latest: UnitManifest,
+    files: BTreeMap<String, StoredFile>,
+    identities: BTreeMap<String, String>,
+}
+
+impl VerifiedStage {
+    fn verify(unit: &Path, id: &str) -> Result<Self> {
+        let mut identities=BTreeMap::new();
+        let (latest, files)=directory_inventory_record(unit,true,Some(&mut identities))?;
+        ensure!(latest.id == id && !latest.deleted, "invalid staged import identity");
+        Ok(Self{latest,files,identities})
+    }
+}
+
+struct WorkerProof {
+    verified: VerifiedStage,
+    witness: TreeWitness,
+}
+
+fn worker_proof(stage: &ImportUnitStage, root: &Path) -> Result<Option<WorkerProof>> {
+    let Some(before)=TreeWitness::capture(root,&stage.id)? else {return Ok(None);};
+    if !before.within_worker_budget(){return Ok(None);}
+    let unit=stage.library.unit_path(&stage.id)?;
+    let verified=VerifiedStage::verify(&unit,&stage.id)?;
+    let path_bytes=verified.files.keys().try_fold(0usize,|n,path|n.checked_add(path.len()));
+    let latest_size=verified.files.get(&revision_path(verified.latest.revision))
+        .context("verified stage latest revision missing")?.size;
+    if verified.files.len()>8192 || path_bytes.is_none_or(|n|n>2*1024*1024)
+        || latest_size>8*1024*1024 {
+        return Ok(None);
+    }
+    // The verified logical pack records and physical payloads have exact
+    // closure. Physical pack prefixes are independently checked; their sizes
+    // must equal actual file lengths, so a tail cannot ride a witness.
+    ensure!(unit_pack::is_packed(&unit),"private import stage is not native packed authority");
+    let physical=unit_pack::physical_inventory(&unit,&verified.files,true)?;
+    before.require_inventory(&physical)?;
+    let after=TreeWitness::capture(root,&stage.id)?
+        .context("private import witness became unavailable during verification")?;
+    ensure!(before==after,"private import tree changed during worker verification");
+    Ok(Some(WorkerProof{verified,witness:after}))
+}
+
+#[cfg(test)]
+thread_local!{static WORKER_PROOF_REUSED:std::cell::Cell<usize>=const{std::cell::Cell::new(0)};}
+
 impl ImportUnitStage {
+    fn checked_root(&self, destination:&Path) -> Result<PathBuf> {
+        ensure!(self.destination==destination,"import stage belongs to another library");
+        validate_id(&self.id)?;
+        let root=fs::canonicalize(self.temporary.path())?;
+        ensure!(root==self.library.root && root.parent()==Some(destination.join("staging").as_path()),
+            "import stage identity changed");
+        checked_dir(&root)?;
+        checked_dir(&root.join("units"))?;
+        Ok(root)
+    }
+
+    /// Finalize the private metadata and, only on a supported checked local
+    /// filesystem, fully hash the staged authority in its bounded worker.
+    /// Unsupported systems keep the ordinary entire writer-side verification.
+    pub fn prepare_checked(mut self, metadata:Metadata, check:&dyn Fn()->Result<()>) -> Result<PreparedImportUnit> {
+        check()?;
+        let root=self.checked_root(&self.destination)?;
+        self.library.set_metadata(&self.id,metadata)?;
+        check()?;
+        let worker_proof=worker_proof(&self,&root)?;
+        check()?;
+        Ok(PreparedImportUnit{stage:self,worker_proof})
+    }
+
     pub fn id(&self) -> &str {
         &self.id
     }
@@ -140,9 +220,17 @@ impl Library {
         );
         let staging = self.root.join("staging");
         checked_dir(&staging)?;
-        let temporary = tempfile::Builder::new()
-            .prefix("import-")
-            .tempdir_in(staging)?;
+        let mut builder = tempfile::Builder::new();
+        builder.prefix("import-");
+        #[cfg(target_os = "linux")]
+        {
+            // Create with private permissions atomically (not chmod after an
+            // observable directory appears). Tempfile's default follows the
+            // caller's umask and is not necessarily owner-only.
+            use std::os::unix::fs::PermissionsExt;
+            builder.permissions(fs::Permissions::from_mode(0o700));
+        }
+        let temporary = builder.tempdir_in(staging)?;
         let root = fs::canonicalize(temporary.path())?;
         checked_dir(&root)?;
         ensure!(
@@ -206,28 +294,55 @@ impl Library {
         check: &dyn Fn() -> Result<()>,
     ) -> Result<String> {
         check()?;
-        ensure!(
-            !self.private_import_stage && stage.destination == self.root,
-            "import stage belongs to another library"
-        );
-        let id = stage.id.clone();
-        validate_id(&id)?;
-        let root = fs::canonicalize(stage.temporary.path())?;
-        ensure!(
-            root == stage.library.root
-                && root.parent() == Some(self.root.join("staging").as_path()),
-            "import stage identity changed"
-        );
-        checked_dir(&root)?;
-        checked_dir(&root.join("units"))?;
-        stage.library.set_metadata(&id, metadata)?;
-        let unit = stage.library.unit_path(&id)?;
-        let mut identities = BTreeMap::new();
-        let (latest, files) = directory_inventory_record(&unit, true, Some(&mut identities))?;
-        ensure!(
-            latest.id == id && !latest.deleted,
-            "invalid staged import identity"
-        );
+        ensure!(!self.private_import_stage,"nested import publication not allowed");
+        stage.checked_root(&self.root)?;
+        stage.library.set_metadata(&stage.id,metadata)?;
+        self.publish_finalized_import_stage(PreparedImportUnit{stage,worker_proof:None},check)
+    }
+
+    /// Publish a single finalized worker stage, using exactly the same
+    /// ordered authority boundary as nonparallel/unsupported imports.
+    pub fn publish_prepared_import_unit_checked(
+        &mut self,
+        prepared: PreparedImportUnit,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<String> {
+        check()?;
+        self.publish_finalized_import_stage(prepared,check)
+    }
+
+    fn publish_finalized_import_stage(
+        &mut self,
+        prepared: PreparedImportUnit,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<String> {
+        ensure!(!self.private_import_stage,"nested import publication not allowed");
+        let PreparedImportUnit{stage,worker_proof:prior}=prepared;
+        let root=stage.checked_root(&self.root)?;
+        let id=stage.id.clone();
+        let unit=stage.library.unit_path(&id)?;
+        // A stale (e.g. timestamp-only changed) worker witness never silently
+        // grants reuse. Full fresh verification can recover only the exact
+        // same logical inventory and strict physical closure. If the witness
+        // cannot be reestablished or extra files appear, reject this stage.
+        let (verified,witness)=match prior {
+            None=>(VerifiedStage::verify(&unit,&id)?,None),
+            Some(prior)=>{
+                let actual=TreeWitness::capture(&root,&id)?;
+                if actual.as_ref()==Some(&prior.witness){
+                    #[cfg(test)] WORKER_PROOF_REUSED.with(|hits|hits.set(hits.get()+1));
+                    (prior.verified,Some(prior.witness))
+                }else{
+                    let fresh=worker_proof(&stage,&root)?
+                        .context("private import worker witness cannot be reestablished")?;
+                    ensure!(fresh.verified.latest==prior.verified.latest
+                        && fresh.verified.files==prior.verified.files,
+                        "private import authority changed after worker verification");
+                    (fresh.verified,Some(fresh.witness))
+                }
+            }
+        };
+        let VerifiedStage{latest,files,identities:_}=verified;
         let target = self.root.join("units").join(&id);
         checked_dir(&self.root.join("units"))?;
         let ensure_absent = || -> Result<()> {
@@ -243,6 +358,21 @@ impl Library {
         self.begin_mutation()?;
         ensure_absent()?;
         self.check_import_commit_guard(check)?;
+        // The last check after the durable dirty intent and owner boundary is
+        // the exact complete tree, not a cached file size/mtime. Do not attempt
+        // an unbounded retry or publish a stage which changed in this window.
+        if let Some(witness)=witness {
+            let rechecked=(||->Result<()>{
+                stage.checked_root(&self.root)?;
+                ensure!(TreeWitness::capture(&root,&id)?.as_ref()==Some(&witness),
+                    "private import tree changed before authority rename");
+                Ok(())
+            })();
+            if let Err(error)=rechecked {
+                self.refresh_index().context("import stopped before authority rename; index recovery failed")?;
+                return Err(error);
+            }
+        }
         fs::rename(&unit, &target).context("publish verified private import unit")?;
         // After the rename, only the destination owns the canonical unit. If
         // either sync or projection fails, the dirty intent ensures reopening
@@ -255,10 +385,16 @@ impl Library {
         // clean projection/marker may be advertised. On failure the canonical
         // bytes are preserved in place for recovery; never delete or retry a
         // published authority as though its rename had not happened.
-        self.verify_unit(&id).context(
+        let final_verified=VerifiedStage::verify(&target,&id).context(
             "import final verification failed; authority retained and projection remains dirty for recovery",
         )?;
-        let proof = sparse::ImportSourceProof::new(&self.root, &id, &files, &identities);
+        ensure!(final_verified.latest==latest && final_verified.files==files,
+            "import final verification failed; destination authority differs from verified stage; projection remains dirty");
+        sparse::remember_verified(&self.root,&id,&final_verified.files,&final_verified.identities);
+        // The projection can reuse only fresh identities of the actually
+        // verified destination, not the worker's potentially older witness.
+        let proof = sparse::ImportSourceProof::new(&self.root, &id,
+            &final_verified.files,&final_verified.identities);
         self.warnings = index::project_import(&self.db, &latest, &self.root, &proof)
             .context("import authority stored safely; SQLite projection needs rebuilding")?;
         Ok(id)
@@ -268,6 +404,142 @@ impl Library {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn prepared_fixture(library:&Library, source:&Path, title:&str) -> Result<(PreparedImportUnit,String,Attachment)> {
+        let mut stage=library.begin_import_unit(title)?;
+        stage.add_attachment(source)?;
+        stage.add_note("worker-owned independent evidence")?;
+        let id=stage.id().to_owned();
+        let attachment=stage.load()?.attachments[0].clone();
+        let prepared=stage.prepare_checked(Metadata::default(),&||Ok(()))?;
+        Ok((prepared,id,attachment))
+    }
+
+    #[test]
+    fn worker_stage_witness_and_ordinary_fallback_publish_exact_authority() -> Result<()> {
+        let td=tempfile::tempdir()?;
+        let source=td.path().join("source.pdf");
+        fs::write(&source,b"%PDF owned worker payload")?;
+        let mut lib=Library::open(td.path().join("lib"))?;
+        let (prepared,id,attachment)=prepared_fixture(&lib,&source,"worker publication")?;
+        let supported=prepared.worker_proof.is_some();
+        eprintln!("worker local physical witness supported: {supported}");
+        WORKER_PROOF_REUSED.with(|hits|hits.set(0));
+        assert_eq!(lib.publish_prepared_import_unit_checked(prepared,&||Ok(()))?,id);
+        assert_eq!(WORKER_PROOF_REUSED.with(|hits|hits.replace(0)),usize::from(supported));
+        lib.verify_unit(&id)?;
+        assert_eq!(lib.load(&id)?.attachments,vec![attachment]);
+        let (mut fallback,id,attachment)=prepared_fixture(&lib,&source,"ordinary writer fallback")?;
+        // Explicitly exercise the same path as an unsupported OS, filesystem,
+        // kernel mount witness or over-budget logical inventory.
+        fallback.worker_proof=None;
+        assert_eq!(lib.publish_prepared_import_unit_checked(fallback,&||Ok(()))?,id);
+        assert_eq!(WORKER_PROOF_REUSED.with(|hits|hits.replace(0)),0);
+        lib.verify_unit(&id)?;
+        assert_eq!(lib.load(&id)?.attachments,vec![attachment]);
+        assert_eq!(fs::read(&source)?,b"%PDF owned worker payload");
+        assert_eq!(lib.list()?.len(),2);
+        Ok(())
+    }
+
+    #[test]
+    fn worker_witness_rejects_payload_and_tree_drift_preserves_source() -> Result<()> {
+        let td=tempfile::tempdir()?;
+        let source=td.path().join("source.bin");
+        let original=b"owned stage original";
+        fs::write(&source,original)?;
+        let mut lib=Library::open(td.path().join("lib"))?;
+        for change in ["bytes","extra-file","extra-dir","delete","rename","hardlink"] {
+            let (prepared,id,attachment)=prepared_fixture(&lib,&source,change)?;
+            let unit=prepared.stage.unit_path()?;
+            let path=unit.join(&attachment.relative_path);
+            if prepared.worker_proof.is_none() && matches!(change,"extra-file"|"extra-dir"|"hardlink") {
+                // Ordinary unsupported-platform behavior has no transferred
+                // witness; the supported-branch tests assert physical closure.
+                continue;
+            }
+            match change {
+                "bytes"=>{let mut corrupt=original.to_vec();corrupt[0]^=1;fs::write(&path,corrupt)?;},
+                "extra-file"=>fs::write(unit.join("unreferenced.bin"),b"unknown evidence")?,
+                "extra-dir"=>fs::create_dir(unit.join("unreferenced"))?,
+                "delete"=>fs::remove_file(&path)?,
+                "rename"=>fs::rename(&path,unit.join("renamed.bin"))?,
+                "hardlink"=>fs::hard_link(&path,unit.join("alias.bin"))?,
+                _=>unreachable!(),
+            }
+            ensure!(lib.publish_prepared_import_unit_checked(prepared,&||Ok(())).is_err(),
+                "changed private proof published: {change}");
+            assert!(!lib.root().join("units").join(&id).exists());
+            assert_eq!(fs::read(&source)?,original);
+        }
+        assert!(lib.list()?.is_empty());
+        assert!(fs::read_dir(lib.root().join("staging"))?.next().is_none());
+        Ok(())
+    }
+
+    #[cfg(target_os="linux")]
+    #[test]
+    fn worker_witness_revalidates_same_bytes_and_rejects_final_guard_drift() -> Result<()> {
+        let td=tempfile::tempdir()?;
+        let source=td.path().join("source.bin");
+        let original=b"owned stage original";
+        fs::write(&source,original)?;
+        let mut lib=Library::open(td.path().join("lib"))?;
+        let (prepared,id,attachment)=prepared_fixture(&lib,&source,"same bytes full recheck")?;
+        if prepared.worker_proof.is_none(){return Ok(());}
+        let path=prepared.stage.unit_path()?.join(&attachment.relative_path);
+        std::thread::sleep(std::time::Duration::from_millis(12));
+        fs::write(&path,original)?;
+        WORKER_PROOF_REUSED.with(|hits|hits.set(0));
+        assert_eq!(lib.publish_prepared_import_unit_checked(prepared,&||Ok(()))?,id);
+        assert_eq!(WORKER_PROOF_REUSED.with(|hits|hits.replace(0)),0,
+            "changed stat identity requires the ordinary full SHA recheck");
+        lib.verify_unit(&id)?;
+
+        let (prepared,id,attachment)=prepared_fixture(&lib,&source,"final guard drift")?;
+        assert!(prepared.worker_proof.is_some());
+        let path=prepared.stage.unit_path()?.join(&attachment.relative_path);
+        let checkpoint=std::cell::Cell::new(0);
+        let result=lib.publish_prepared_import_unit_checked(prepared,&||{
+            let n=checkpoint.get()+1; checkpoint.set(n);
+            if n==3 { let mut corrupt=original.to_vec();corrupt[0]^=1;fs::write(&path,corrupt)?; }
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert_eq!(checkpoint.get(),3);
+        assert!(!lib.root().join("units").join(&id).exists());
+        assert_eq!(lib.list()?.len(),1);
+        assert!(lib.index_status()?.complete);
+        assert_eq!(fs::read(&source)?,original);
+        Ok(())
+    }
+
+    #[test]
+    fn worker_proof_wrong_destination_and_cancellation_never_publish() -> Result<()> {
+        let td=tempfile::tempdir()?;
+        let source=td.path().join("source.bin");
+        fs::write(&source,b"owned source")?;
+        let mut first=Library::open(td.path().join("a"))?;
+        let mut other=Library::open(td.path().join("b"))?;
+        let (prepared,id,_)=prepared_fixture(&first,&source,"wrong destination")?;
+        assert!(other.publish_prepared_import_unit_checked(prepared,&||Ok(())).is_err());
+        assert!(!first.root().join("units").join(&id).exists());
+        assert!(!other.root().join("units").join(&id).exists());
+
+        let (prepared,id,_)=prepared_fixture(&first,&source,"cancel at durable intent")?;
+        let checkpoint=std::cell::Cell::new(0);
+        assert!(first.publish_prepared_import_unit_checked(prepared,&||{
+            let n=checkpoint.get()+1;checkpoint.set(n);
+            ensure!(n!=3,"cancel after dirty intent");
+            Ok(())
+        }).is_err());
+        assert!(!first.root().join("units").join(&id).exists());
+        assert!(first.index_status()?.complete);
+        assert!(first.list()?.is_empty());
+        assert!(other.list()?.is_empty());
+        assert_eq!(fs::read(&source)?,b"owned source");
+        Ok(())
+    }
 
     #[test]
     fn initial_import_pdf_projection_reuses_only_fresh_local_file_identity() -> Result<()> {

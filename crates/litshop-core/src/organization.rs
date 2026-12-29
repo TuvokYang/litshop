@@ -1,6 +1,9 @@
 //! Authoritative library organization. Unit memberships remain in self-contained
 //! manifests; definitions and empty folders live in a separate immutable journal.
 use super::*;
+mod source_feed;
+pub use source_feed::{FeedArchiveCell, SourceFeedSubscriptionFields, SourceFeedSubscriptionReceipt};
+pub(super) use source_feed::union_source_feed_receipts;
 
 const ORGANIZATION_MAGIC: &str = "LIT-LIBRARY-ORGANIZATION";
 const ORGANIZATION_VERSION: u32 = 1;
@@ -105,11 +108,13 @@ pub(super) fn union_source_search_receipts<'a>(
     }
     Ok(result.into_values().collect())
 }
-pub(super) fn ensure_source_search_receipts_retained(
+pub(super) fn ensure_archived_source_receipts_retained(
     previous: &OrganizationSnapshot, next: &OrganizationSnapshot,
 ) -> Result<()> {
     ensure!(union_source_search_receipts([previous,next])? == next.source_saved_search_receipts,
         "archived source search evidence cannot be removed or rewritten");
+    ensure!(union_source_feed_receipts([previous,next])? == next.source_feed_subscription_receipts,
+        "archived source feed evidence cannot be removed or rewritten");
     Ok(())
 }
 
@@ -122,6 +127,8 @@ pub struct OrganizationSnapshot {
     pub saved_searches: Vec<SavedSearchDefinition>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_saved_search_receipts: Vec<SourceSavedSearchReceipt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_feed_subscription_receipts: Vec<SourceFeedSubscriptionReceipt>,
 }
 impl Default for OrganizationSnapshot {
     fn default() -> Self {
@@ -130,6 +137,7 @@ impl Default for OrganizationSnapshot {
             collections: vec![],
             saved_searches: vec![],
             source_saved_search_receipts: vec![],
+            source_feed_subscription_receipts: vec![],
         }
     }
 }
@@ -141,6 +149,8 @@ pub struct LibraryOrganization {
     pub saved_searches: Vec<SavedSearchDefinition>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub source_saved_search_receipts: Vec<SourceSavedSearchReceipt>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub source_feed_subscription_receipts: Vec<SourceFeedSubscriptionReceipt>,
 }
 impl LibraryOrganization {
     pub fn snapshot(&self) -> OrganizationSnapshot {
@@ -149,6 +159,7 @@ impl LibraryOrganization {
             collections: self.collections.clone(),
             saved_searches: self.saved_searches.clone(),
             source_saved_search_receipts: self.source_saved_search_receipts.clone(),
+            source_feed_subscription_receipts: self.source_feed_subscription_receipts.clone(),
         }
     }
 }
@@ -222,6 +233,7 @@ fn store_state(record: &OrganizationRecord) -> LibraryOrganization {
         collections: record.snapshot.collections.clone(),
         saved_searches: record.snapshot.saved_searches.clone(),
         source_saved_search_receipts: record.snapshot.source_saved_search_receipts.clone(),
+        source_feed_subscription_receipts: record.snapshot.source_feed_subscription_receipts.clone(),
     }
 }
 
@@ -388,6 +400,9 @@ pub fn canonical_organization_snapshot(
     out.source_saved_search_receipts.sort_by(|a,b| a.sha256.cmp(&b.sha256));
     let receipts = union_source_search_receipts([&out])?;
     ensure!(receipts == out.source_saved_search_receipts, "duplicate archived source search receipt");
+    out.source_feed_subscription_receipts.sort_by(|a,b| a.sha256.cmp(&b.sha256));
+    let feeds = union_source_feed_receipts([&out])?;
+    ensure!(feeds == out.source_feed_subscription_receipts, "duplicate archived source feed receipt");
     Ok(out)
 }
 pub fn organization_content_digest(snapshot: &OrganizationSnapshot) -> Result<String> {
@@ -469,7 +484,7 @@ fn visit_records(
                 && organization_content_digest(&record.snapshot)? == record.content_sha256,
             "organization content digest mismatch"
         );
-        ensure_source_search_receipts_retained(&previous_snapshot, &record.snapshot)?;
+        ensure_archived_source_receipts_retained(&previous_snapshot, &record.snapshot)?;
         if let Some(audit) = &record.merge_audit {
             audit.verify(rev, &previous_snapshot, &record.snapshot)?;
         }
@@ -494,6 +509,7 @@ fn state_from_record(record: Option<&OrganizationRecord>) -> LibraryOrganization
         collections: vec![],
         saved_searches: vec![],
         source_saved_search_receipts: vec![],
+        source_feed_subscription_receipts: vec![],
     })
 }
 fn publish(root: &Path, record: &OrganizationRecord) -> Result<()> {
@@ -652,7 +668,7 @@ impl Library {
         let current = state_from_record(previous.as_ref());
         ensure!(current.revision == expected, "stale organization revision");
         let next = canonical_organization_snapshot(next)?;
-        ensure_source_search_receipts_retained(&current.snapshot(), &next)?;
+        ensure_archived_source_receipts_retained(&current.snapshot(), &next)?;
         if current.snapshot() == next {
             return Ok(());
         }
@@ -679,6 +695,8 @@ impl Library {
         let mut snapshot = snapshot.ok_or_else(|| anyhow!("organization revision unknown"))?;
         snapshot.source_saved_search_receipts =
             union_source_search_receipts([&snapshot, &self.organization()?.snapshot()])?;
+        snapshot.source_feed_subscription_receipts =
+            union_source_feed_receipts([&snapshot, &self.organization()?.snapshot()])?;
         self.commit_organization(expected, &snapshot)
     }
     pub fn create_collection(

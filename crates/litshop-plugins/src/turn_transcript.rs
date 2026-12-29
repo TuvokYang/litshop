@@ -60,6 +60,17 @@ pub struct TranscriptTerminal{
     pub start_sha256:String,pub outcome:TurnOutcome,pub ended_at_unix_ms:u64,
     pub assistant_text:String,pub truncated:bool,pub telemetry_id:Option<String>,
 }
+/// A compact, order-independent digest of immutable task starts through a
+/// particular cursor. Detects backdated/same-timestamp insertions or removal
+/// inside an already scanned prefix without reading assistant payloads.
+#[derive(Clone,Copy,Default,Debug,PartialEq,Eq)]
+pub struct TaskArchiveStamp{count:u64,digest:[u8;32]}
+impl TaskArchiveStamp{
+    fn add(&mut self,digest:[u8;32]){self.count+=1;for(a,b)in self.digest.iter_mut().zip(digest){*a^=b;}}
+}
+pub struct TaskArchivePage{
+    pub rows:Vec<TranscriptSummary>,pub more:bool,pub stamp:TaskArchiveStamp,pub archive_changed:bool,
+}
 #[derive(Clone)]
 pub struct TranscriptRecord{pub start:TranscriptStart,pub terminal:Option<TranscriptTerminal>}
 impl TranscriptRecord{
@@ -226,6 +237,84 @@ impl TurnTranscriptStore{
     pub fn list_session(&self,local_id:&str,limit:usize)->Result<Vec<TranscriptSummary>>{
         ensure!(valid_id(local_id),"invalid transcript session");self.summaries(limit,|s|s.local_id==local_id)
     }
+    /// Read the next older page of one exact task, newest first. The cursor
+    /// must still identify a real start (and any already-final terminal).
+    /// A newer concurrent start cannot shift the exclusive keyset boundary.
+    pub fn list_task_before(&self,project_id:&str,task_id:&str,limit:usize,before:Option<&TranscriptSummary>)->Result<Vec<TranscriptSummary>>{
+        Ok(self.task_page_checked(project_id,task_id,limit,before,false,None)?.rows)
+    }
+    /// Read later records oldest first, so a burst exceeding one page cannot
+    /// silently leave a gap between a loaded history and its live tail.
+    pub fn list_task_after(&self,project_id:&str,task_id:&str,limit:usize,after:&TranscriptSummary)->Result<Vec<TranscriptSummary>>{
+        Ok(self.task_page_checked(project_id,task_id,limit,Some(after),true,None)?.rows)
+    }
+    /// GUI uses an exact previously scanned tail prefix to detect wall-clock
+    /// regression/same-time insertions. A changed prefix requires an explicit
+    /// reload, not an apparently gap-free append that could lose history.
+    pub fn task_page_checked(&self,project_id:&str,task_id:&str,limit:usize,cursor:Option<&TranscriptSummary>,later:bool,audit:Option<(&TranscriptSummary,TaskArchiveStamp)>)->Result<TaskArchivePage>{
+        ensure!(valid_id(project_id)&&valid_id(task_id)&&(1..=1024).contains(&limit),"invalid task transcript page");
+        private_dir(&self.root,false,true)?;
+        let in_scope=|s:&TranscriptStart|s.scope.project_id.as_deref()==Some(project_id)&&s.scope.task_id.as_deref()==Some(task_id);
+        let key=|s:&TranscriptStart|(s.started_at_unix_ms,s.session_epoch.clone(),s.turn);
+        let checked_key=|c:&TranscriptSummary|->Result<(u64,String,u64)>{
+            let r=self.read(&c.session_epoch,c.turn)?;
+            let actual=r.summary();
+            ensure!(in_scope(&r.start)&&r.start.scope.task_attempt_id.as_deref()==Some(r.start.local_id.as_str())
+                &&actual.local_id==c.local_id&&actual.scope==c.scope&&actual.started_at_unix_ms==c.started_at_unix_ms
+                &&(c.outcome.is_none()||(actual.outcome==c.outcome&&actual.telemetry_id==c.telemetry_id)),
+                "task archive cursor identity changed");
+            Ok(key(&r.start))
+        };
+        let boundary=cursor.map(&checked_key).transpose()?;
+        let audit_key=audit.as_ref().map(|(c,_)|checked_key(c)).transpose()?;
+        let mut prefix=TaskArchiveStamp::default();let mut all=TaskArchiveStamp::default();let mut candidates=0usize;
+        let mut selected=std::collections::BTreeMap::new();
+        let mut entries=0usize;let mut bytes=0u64;
+        // Rank only verified starts. Do not read every earlier multi-MB
+        // assistant response just to display a small history page.
+        for ep in fs::read_dir(&self.root)?{
+            let ep=ep?;entries+=1;ensure!(entries<=MAX_ENTRIES,"transcript scan entry budget");
+            let epoch=ep.file_name().to_string_lossy().into_owned();if !uuid(&epoch){continue}
+            for f in fs::read_dir(self.epoch_dir(&epoch,false)?)?{
+                let f=f?;entries+=1;ensure!(entries<=MAX_ENTRIES,"transcript scan entry budget");
+                let name=f.file_name().to_string_lossy().into_owned();
+                let Some(turn)=name.strip_suffix(".start.json").and_then(|v|v.parse::<u64>().ok())else{continue};
+                let m=fs::symlink_metadata(f.path())?;check_file(&m)?;
+                bytes=bytes.checked_add(m.len()).context("task transcript scan overflow")?;
+                ensure!(bytes<=MAX_SCAN,"transcript scan byte budget");
+                let start:TranscriptStart=read(&f.path())?;validate_start(&start)?;
+                ensure!(start.session_epoch==epoch&&start.turn==turn,"transcript identity mismatch");
+                if !in_scope(&start){continue}
+                ensure!(start.scope.task_attempt_id.as_deref()==Some(start.local_id.as_str()),"task archive attempt identity mismatch");
+                let k=key(&start);
+                let digest:[u8;32]=Sha256::digest(serde_json::to_vec(&start)?).into();
+                all.add(digest);
+                if audit_key.as_ref().is_some_and(|b|&k<=b){prefix.add(digest);}
+                if boundary.as_ref().is_some_and(|b|if later{&k<=b}else{&k>=b}){continue}
+                // Retain only exact immutable start identities, not raw prompts.
+                candidates+=1;
+                selected.insert(k,digest);
+                if selected.len()>limit{if later{selected.pop_last();}else{selected.pop_first();}}
+            }
+        }
+        if audit.as_ref().is_some_and(|(_,expected)|*expected!=prefix){
+            return Ok(TaskArchivePage{rows:Vec::new(),more:false,stamp:prefix,archive_changed:true});
+        }
+        let mut stamp=if later{prefix}else if cursor.is_none(){all}else{prefix};
+        let mut out=Vec::with_capacity(selected.len());
+        for ((time,epoch,turn),digest) in selected{
+            let terminal=self.epoch_dir(&epoch,false)?.join(format!("{turn}.end.json"));
+            match fs::symlink_metadata(terminal){Ok(m)=>{check_file(&m)?;bytes=bytes.checked_add(m.len()).context("task transcript scan overflow")?;},Err(e)if e.kind()==std::io::ErrorKind::NotFound=>{},Err(e)=>return Err(e.into())}
+            ensure!(bytes<=MAX_SCAN,"transcript scan byte budget");
+            let record=self.read(&epoch,turn)?;
+            let actual:[u8;32]=Sha256::digest(serde_json::to_vec(&record.start)?).into();
+            ensure!(record.start.started_at_unix_ms==time&&actual==digest,"task archive page identity changed");
+            if later{stamp.add(digest);}
+            out.push(record.summary());
+        }
+        if !later{out.reverse();}
+        Ok(TaskArchivePage{rows:out,more:candidates>limit,stamp,archive_changed:false})
+    }
     /// Owner history discovery. Same local numeric label across process
     /// restarts is not the same conversation epoch; group by session_epoch.
     pub fn list_recent(&self,limit:usize)->Result<Vec<TranscriptSummary>>{
@@ -254,6 +343,66 @@ mod tests{
         let second=store.list_ordinary_before(2,first.last()).unwrap();assert_eq!(second.iter().map(|r|r.turn).collect::<Vec<_>>(),vec![3,2]);
         let last=store.list_ordinary_before(2,second.last()).unwrap();assert_eq!(last.len(),1);assert_eq!(last[0].turn,1);
         assert_eq!(store.list_task("p","t",10).unwrap().len(),1);
+    }
+
+    #[test]
+    fn task_cursor_pages_more_than_32_real_records_across_attempts_and_tail_growth(){
+        let dir=tempfile::tempdir().unwrap();let store=TurnTranscriptStore::open(dir.path()).unwrap();
+        let mut expected=std::collections::BTreeSet::new();
+        for attempt in 0..2{
+            let local=uuid::Uuid::new_v4().to_string();let epoch=uuid::Uuid::new_v4().to_string();
+            let scope=TranscriptScope{project_id:Some("p".into()),project_revision:Some(attempt+1),task_id:Some("t".into()),task_attempt_id:Some(local.clone())};
+            for turn in 1..=20{
+                let start=store.begin(local.clone(),epoch.clone(),turn,scope.clone(),format!("Attempt {attempt} turn {turn}")).unwrap();
+                store.finish(&start,if turn%2==0{TurnOutcome::Completed}else{TurnOutcome::Cancelled},format!("Response {turn}"),false,None).unwrap();
+                expected.insert((epoch.clone(),turn));
+            }
+        }
+        let wrong=uuid::Uuid::new_v4().to_string();
+        store.begin(wrong.clone(),uuid::Uuid::new_v4().to_string(),1,TranscriptScope{project_id:Some("p".into()),project_revision:Some(1),task_id:Some("other".into()),task_attempt_id:Some(wrong)},"Different task".into()).unwrap();
+        let first=store.list_task_before("p","t",32,None).unwrap();assert_eq!(first.len(),32);
+        let boundary=first.last().unwrap().clone();let tail=first.first().unwrap().clone();
+        std::thread::sleep(std::time::Duration::from_millis(2));
+        let local=uuid::Uuid::new_v4().to_string();let epoch=uuid::Uuid::new_v4().to_string();
+        let scope=TranscriptScope{project_id:Some("p".into()),project_revision:Some(3),task_id:Some("t".into()),task_attempt_id:Some(local.clone())};
+        let new=store.begin(local,epoch.clone(),1,scope,"Live next attempt".into()).unwrap();
+        let second=store.list_task_before("p","t",32,Some(&boundary)).unwrap();assert_eq!(second.len(),8);
+        let all=first.iter().chain(second.iter()).map(|r|(r.session_epoch.clone(),r.turn)).collect::<std::collections::BTreeSet<_>>();
+        assert_eq!(all,expected);assert_eq!(first.len()+second.len(),all.len());
+        let tail_rows=store.list_task_after("p","t",32,&tail).unwrap();assert_eq!(tail_rows.len(),1);assert_eq!(tail_rows[0].session_epoch,epoch);
+        assert!(tail_rows[0].outcome.is_none());
+        store.finish(&new,TurnOutcome::Failed,"actual failure".into(),false,None).unwrap();
+        assert!(store.list_task_after("p","t",32,&tail_rows[0]).unwrap().is_empty());
+        assert!(store.list_task_before("p","other",32,Some(&boundary)).is_err());
+        let mut forged=boundary.clone();forged.scope.task_attempt_id=Some(uuid::Uuid::new_v4().to_string());
+        assert!(store.list_task_before("p","t",32,Some(&forged)).is_err());
+        drop(store);let store=TurnTranscriptStore::open(dir.path()).unwrap();
+        assert_eq!(store.list_task_before("p","t",32,None).unwrap()[0].outcome,Some(TurnOutcome::Failed));
+        let corrupt=store.root.join(&boundary.session_epoch).join(format!("{}.end.json",boundary.turn));
+        fs::write(corrupt,b"broken receipt").unwrap();
+        assert!(store.list_task_before("p","t",32,Some(&boundary)).is_err());
+    }
+
+    #[test]
+    fn task_prefix_audit_detects_backdated_start_in_already_loaded_range(){
+        let dir=tempfile::tempdir().unwrap();let store=TurnTranscriptStore::open(dir.path()).unwrap();
+        let local=uuid::Uuid::new_v4().to_string();let epoch=uuid::Uuid::new_v4().to_string();
+        let scope=TranscriptScope{project_id:Some("p".into()),project_revision:Some(1),task_id:Some("t".into()),task_attempt_id:Some(local.clone())};
+        let start=store.begin(local.clone(),epoch.clone(),1,scope.clone(),"first".into()).unwrap();
+        let snapshot=store.task_page_checked("p","t",32,None,false,None).unwrap();
+        assert!(!snapshot.archive_changed);let tail=snapshot.rows[0].clone();
+        // Explicit fixture of system wall-clock rollback, published with the
+        // same validated immutable format, never rewrite a previous start.
+        let earlier=TranscriptStart{local_id:local,session_epoch:epoch.clone(),turn:2,scope,
+            started_at_unix_ms:start.started_at_unix_ms.saturating_sub(1),user_text:"backdated".into()};
+        validate_start(&earlier).unwrap();
+        publish(&store.epoch_dir(&epoch,false).unwrap().join("2.start.json"),&earlier).unwrap();
+        let checked=store.task_page_checked("p","t",32,Some(&tail),true,Some((&tail,snapshot.stamp))).unwrap();
+        assert!(checked.archive_changed&&checked.rows.is_empty());
+        let refreshed=store.task_page_checked("p","t",32,None,false,None).unwrap();
+        assert_eq!(refreshed.rows.len(),2);assert_eq!(refreshed.rows[1].turn,2);
+        let checked=store.task_page_checked("p","t",32,Some(&refreshed.rows[0]),true,Some((&refreshed.rows[0],refreshed.stamp))).unwrap();
+        assert!(!checked.archive_changed&&checked.rows.is_empty());
     }
 
     #[test]

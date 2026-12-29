@@ -25,6 +25,7 @@ pub use scope::{ResearchScopeRequest,MAX_RESEARCH_SCOPE_ITEMS,MAX_RESEARCH_SCOPE
 use scope::{GrantedScope,EffectiveScope};
 mod attachment_source;
 mod evidence_search;
+mod evidence_receipt;
 mod citation_tools;
 mod child_tools;
 use attachment_source::{AgentAttachmentIdentity,AgentAttachmentSelection,AgentAttachmentInfo,AgentAttachmentSnapshot,
@@ -161,6 +162,7 @@ enum ReadWitness {
     AttachmentInfo(String,AgentAttachmentInfo),
     AttachmentExcerpt(String,AgentAttachmentSnapshot),
     DeletedUnit(UnitManifest),
+    EvidenceReceipt(evidence_receipt::EvidenceReceiptWitness),
 }
 pub struct NativeResearchLease{authority:Arc<Authority>,defs:Vec<Value>,names:Vec<String>}
 impl NativeResearchLease{
@@ -202,6 +204,7 @@ impl NativeResearchLease{
                     ReadWitness::AttachmentInfo(id,s)=>{scope.ensure_id(&id)?;revalidate_attachment_info(&reader,&s,approved,keys)?;}
                     ReadWitness::AttachmentExcerpt(id,s)=>{scope.ensure_id(&id)?;revalidate_attachment_excerpt(&reader,&s,approved,keys)?;}
                     ReadWitness::DeletedUnit(m)=>verify_deleted_receipt(&reader,&scope,&m)?,
+                    ReadWitness::EvidenceReceipt(w)=>w.revalidate(&reader,scope.ids,scope.live_keys.as_ref(),a.selection.contains(ToolId::GetAttachmentExcerpt))?,
                 }
             }
             ensure!(a.scope.effective(&reader)?.live_keys==scope.live_keys,"live collection scope changed before result release");
@@ -279,6 +282,17 @@ impl NativeResearchLease{
                 let (approved,keys)=scope.exact_params();
                 let snap=r.capture_agent_source_exact(&selection,approved,keys)?;
                 Ok((serde_json::to_value(&snap)?,vec![],Some(ReadWitness::Source(snap))))
+            }
+            ToolId::VerifyEvidenceNote=>{
+                let args=litshop_plugins::evidence_receipt_wire::parse(args)?;
+                let allow=a.selection.contains(ToolId::GetAttachmentExcerpt);
+                if args.include_attachments&&!allow{return Err(litshop_plugins::acp::native_research_denied());}
+                // Receipt sources are discovered inside Core, unlike a
+                // single requested item. Preserve selected-only IDs as an
+                // independent ceiling even with no collection keys.
+                let witness=evidence_receipt::EvidenceReceiptWitness::capture(&r,&args,scope.ids,scope.live_keys.as_ref(),allow)?;
+                let result=witness.projection()?;
+                Ok((result,vec![],Some(ReadWitness::EvidenceReceipt(witness))))
             }
             ToolId::FindAttachmentText=>{
                 let args=litshop_plugins::evidence_wire::parse(args)?;scope.ensure_id(&args.id)?;

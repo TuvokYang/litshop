@@ -43,6 +43,10 @@ impl SyncConfig {
             WireEncoding::Plaintext(token)=>DavClient::for_plaintext(&self.server,user,password,token),
         }
     }
+    pub(super) fn history_remote_locator(&self) -> Option<litshop_sync_native::recovery_history::RemoteLocator> {
+        use litshop_sync_native::recovery_history::remote_locator_digest;
+        match self.key {WireEncoding::Encrypted(_)=>remote_locator_digest(&self.server,true,None),WireEncoding::Plaintext(token)=>remote_locator_digest(&self.server,false,Some(&token.library_id()))}.ok()
+    }
     pub(super) fn binding(&self) -> [u8; 32] {
         let mut digest = Sha256::new();
         digest.update(b"lit-gui-dav-reviewed-config-v1");
@@ -97,6 +101,7 @@ pub struct Services {
     pub(super) gate_repair_review: Option<crate::sync_recovery_ui::GateRepairReview>,
     pub(super) maintenance_review: Option<crate::maintenance_ui::MaintenanceReview>,
     pub(super) independent_recovery: Option<crate::sync_recovery_ui::IndependentRecoveryView>,
+    pub(super) recovery_history: crate::recovery_history_ui::HistoryState,
     pub(super) fulltext_recovery: Option<crate::sync_recovery_ui::FullTextRecovery>,
     pub merged_approvals: std::collections::BTreeMap<String, litshop_sync::MergedPushApproval>,
     pub sync_status: Option<litshop_sync::DeviceSyncStatus>,
@@ -184,6 +189,7 @@ impl Services {
             gate_repair_review: None,
             maintenance_review: None,
             independent_recovery: None,
+            recovery_history: Default::default(),
             fulltext_recovery: None,
             merged_approvals: Default::default(),
             sync_status: None,
@@ -211,6 +217,18 @@ impl Services {
             identifier,
             feed_url,
 
+        }
+    }
+    /// Snapshot only the known non-secret remote locator. The historical
+    /// display never needs to load a key/password or connect to a remote.
+    pub(super) fn recovery_history_locator(&self, cx:&App)->Option<litshop_sync_native::recovery_history::RemoteLocator>{
+        use litshop_sync_native::recovery_history::remote_locator_digest;
+        let server=self.sync_url.read(cx).value().trim().to_owned();
+        if server.is_empty(){return None;}
+        if self.encrypted_compat {remote_locator_digest(&server,true,None).ok()} else {
+            let user=self.sync_user.read(cx).value().to_string();
+            let connection=self.plain_connection.filter(|c|c.endpoint==endpoint_binding(&server,&user))?;
+            remote_locator_digest(&server,false,Some(&connection.token.library_id())).ok()
         }
     }
     pub(super) fn config(&self, selected: Option<&str>, cx: &App) -> Result<SyncConfig> {

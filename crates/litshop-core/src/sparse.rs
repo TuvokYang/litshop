@@ -82,6 +82,11 @@ impl<'a> ImportSourceProof<'a> {
         self.scope.as_ref().is_some_and(|s|s.local_device.is_some())
     }
 }
+/// Match the existing restricted local-filesystem trust policy. A stage's
+/// separate ephemeral tree witness also verifies mount ID of each entry.
+pub(crate) fn supports_import_stage_witness(root: &Path, id: &str) -> bool {
+    verified_cache::scope(root, id).is_ok_and(|scope| scope.local_device.is_some())
+}
 /// Create a cache record only from pre/post identities captured by actual full verification.
 pub(crate) fn remember_verified(
     root: &Path,

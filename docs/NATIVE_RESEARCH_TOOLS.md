@@ -106,3 +106,9 @@ Alpha.19 additionally includes the opt-in read-only `inspect_study_task_dependen
 (49 catalog entries). It explains the verified scheduler's scoped predecessor closure,
 current usability, blocking frontier and revision-bound pagination without executing or
 mutating tasks. See [Dependency inspection](STUDY_DEPENDENCY_INSPECTION.md).
+
+Alpha.20 includes independent opt-in `verify_evidence_note` (50 catalog entries),
+which checks exact current note receipts against the permitted stored source history.
+Original plaintext attachment verification requires a separate grant. See
+[Native evidence-note verification](NATIVE_EVIDENCE_NOTE_VERIFICATION.md) for its
+scope, withheld historical content and verification limits.

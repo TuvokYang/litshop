@@ -17,13 +17,13 @@ mod adoption;
 mod agent_source;
 pub use agent_source::{AgentSourceLocator, AgentSourceSelection, AgentSourceSnapshot};
 mod evidence_note;
-pub use evidence_note::{EvidenceNoteReceipt, VerifiedSourceReceipt, EvidenceSourceCheck, EvidenceVerificationReport};
+pub use evidence_note::{EvidenceNoteReceipt, VerifiedSourceReceipt, EvidenceSourceCheck, EvidenceVerificationReport, RecordedAnnotationLocation};
 mod attachment_resources;
 mod attachment_ingest;
 mod import_unit;
 mod writer_lock;
 use writer_lock::WriterLock;
-pub use import_unit::ImportUnitStage;
+pub use import_unit::{ImportUnitStage, PreparedImportUnit};
 pub use attachment_ingest::{AttachmentIngestPlan, AttachmentIngestResult, MAX_DIRECT_ATTACHMENT_BYTES, MAX_STAGED_ATTACHMENT_BYTES, original_attachment_media_type};
 pub use attachment_resources::{AttachmentResource, AttachmentRange, MAX_ATTACHMENT_RESOURCE_RANGE, MAX_ATTACHMENT_RESOURCE_SOURCE};
 mod library_location;
@@ -48,7 +48,8 @@ pub use organization::{
     collection_path_hint, inspect_organization_control, organization_content_digest,
     CollectionDefinition, LibraryOrganization, OrganizationControlInfo,
     OrganizationControlMergeRequest, OrganizationMergeAudit, OrganizationSnapshot,
-    SavedSearchDefinition, SourceSavedSearchReceipt,
+    SavedSearchDefinition, SourceSavedSearchReceipt, FeedArchiveCell,
+    SourceFeedSubscriptionFields, SourceFeedSubscriptionReceipt,
 };
 pub use organization_merge::{
     preview_organization_merge, preview_organization_merge_with_choices,

@@ -29,11 +29,15 @@ struct Job<'a> {
     stage: Option<ImportUnitStage>,
 }
 
+enum PreparedAuthority {
+    Stage(litshop_core::PreparedImportUnit),
+    Metadata(Metadata),
+}
+
 struct PreparedUnit {
-    stage: Option<ImportUnitStage>,
+    authority: PreparedAuthority,
     title: String,
     key: String,
-    metadata: Metadata,
     attachments: usize,
     notes: usize,
     annotations: usize,
@@ -695,6 +699,10 @@ fn convert_unit(
         }).collect::<Vec<_>>()
     }).collect::<Vec<_>>();
     let mut migration_meta = json!({"created":root.date_added,"modified":root.date_modified,"creators":creators_data,"tags":tags_data,"collections":collections_data,"relations":rel,"legacy_children":children,"unresolved_annotations":unresolved_annotations,"note_reference_links":note_links,"annotation_reference_links":annotation_links,"migration_diagnostics":missing,"migration_complete":missing.is_empty()});
+    let feed = data.feed_data.unit_receipts(&members,&source.namespace)?;
+    if !feed.is_empty() {
+        migration_meta["source_feed_entry_receipts_v1"] = json!(feed);
+    }
     if !legacy_annotation_records.is_empty() {
         legacy_annotation_records::LegacyAnnotationRecords::check_unit_receipt(&legacy_annotation_records)?;
         migration_meta["legacy_annotation_records_v1"] = json!(legacy_annotation_records);
@@ -765,11 +773,14 @@ fn convert_unit(
         extra,
     };
     check()?;
+    let authority=match staging {
+        Some(stage)=>PreparedAuthority::Stage(stage.prepare_checked(metadata,check)?),
+        None=>PreparedAuthority::Metadata(metadata),
+    };
     Ok(PreparedUnit {
-        stage: staging,
+        authority,
         title,
         key: root.key.clone(),
-        metadata,
         attachments: unit_attachments,
         notes: unit_notes,
         annotations: unit_annotations,
@@ -815,10 +826,9 @@ fn publish(
         }
         Outcome::Prepared(unit) => {
             let PreparedUnit {
-                stage,
+                authority,
                 title,
                 key,
-                metadata,
                 attachments,
                 notes,
                 annotations,
@@ -829,14 +839,15 @@ fn publish(
             // Only this caller, and only in original source order, transfers
             // fully verified staged authority and builds the destination projection.
             // Core keeps its existing durable dirty marker, fsync, and recovery.
-            if let Some(stage) = stage {
-                library
-                    .publish_import_unit_checked(stage, metadata, check)
-                    .with_context(|| format!("publish migrated unit {key}"))?;
-            } else {
-                library
-                    .create_import_metadata_checked(&title, metadata, check)
-                    .with_context(|| format!("publish metadata-only migrated unit {key}"))?;
+            match authority {
+                PreparedAuthority::Stage(prepared)=> {
+                    library.publish_prepared_import_unit_checked(prepared,check)
+                        .with_context(|| format!("publish migrated unit {key}"))?;
+                }
+                PreparedAuthority::Metadata(metadata)=>{
+                    library.create_import_metadata_checked(&title,metadata,check)
+                        .with_context(|| format!("publish metadata-only migrated unit {key}"))?;
+                }
             }
             report.imported_units += 1;
             report.attachments += attachments;

@@ -177,28 +177,6 @@ impl IndependentRecoveryView {
     }
 }
 
-/// Persist exact diagnostics locally without any WebDAV credentials or keys.
-fn persist_local_report(lib: &Library, kind: &str, value: &serde_json::Value) -> Result<PathBuf> {
-    use std::io::Write;
-    let dir = lib.root().join("device").join("recovery-reports");
-    std::fs::create_dir_all(&dir)?;
-    let canonical = dir.canonicalize()?;
-    let root = lib.root().canonicalize()?;
-    anyhow::ensure!(
-        canonical.starts_with(&root) && !canonical.starts_with(root.join("units")),
-        "报告必须位于本机非文献设备目录"
-    );
-    let now = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)?
-        .as_nanos();
-    let path = canonical.join(format!("{kind}-{now}.json"));
-    let mut temp = tempfile::NamedTempFile::new_in(&canonical)?;
-    serde_json::to_writer_pretty(temp.as_file_mut(), value)?;
-    temp.write_all(b"\n")?;
-    temp.as_file().sync_all()?;
-    temp.persist_noclobber(&path).context("发布独立恢复报告")?;
-    Ok(path)
-}
 fn text_value(text: &FullTextRecovery) -> serde_json::Value {
     serde_json::json!({"indexed_pdf_attachments":text.indexed_pdf_attachments,
         "indexed_pages":text.indexed_pages,"pending":text.pending,"cancelled":text.cancelled,
@@ -359,7 +337,7 @@ pub(super) fn rebuild_fulltext_scope_report(
     control: &jobs::Control,
 ) -> FullTextRecovery {
     let mut report = all_pdf_index(lib, scope, ocr, languages, control);
-    match persist_local_report(lib, "local-index", &text_value(&report)) {
+    match litshop_sync_native::recovery_history::persist(lib.root(), litshop_sync_native::recovery_history::ReportKind::LocalIndex, &text_value(&report),None) {
         Ok(path) => report.report_path = Some(path),
         Err(e) => report.report_issue = Some(format!("{e:#}")),
     }
@@ -479,7 +457,7 @@ impl Workbench {
             };
             let mut report=IndependentRecoveryView{binding:cfg.binding(),authority,text:text.clone(),report_path:None,report_issue:None};
             let value=serde_json::json!({"recovery":report.authority,"text":text_value(&report.text),"complete_discovered_native_pdf_index":report.complete_discovered_index(),"atomic_library_snapshot":false});
-            match persist_local_report(lib,"independent-recovery",&value){
+            match litshop_sync_native::recovery_history::persist(lib.root(),litshop_sync_native::recovery_history::ReportKind::Independent,&value,cfg.history_remote_locator()){
                 Ok(p)=>report.report_path=Some(p),Err(e)=>report.report_issue=Some(format!("{e:#}")),
             }
             Ok(jobs::Outcome{message:report.summary(),service_output:Some(report.details()),independent_recovery:Some(report),fulltext_recovery:Some(text),pdf_index_queue:pdf_queue,index_changed:true,clear_sync_preview:true,..Default::default()})
@@ -711,11 +689,12 @@ impl Workbench {
     }
 
     pub fn render_independent_recovery(&self, cx: &mut Context<Self>) -> Div {
+        if self.services.recovery_history.is_open_for(&self.root){return self.render_recovery_history(cx);}
         let view = self.services.independent_discovery.as_ref();
         let recovery = self.services.independent_recovery.as_ref();
         crate::services_ui::pref_group(crate::i18n::text("text.independent-literature-recovery"))
 
-            .child(div().flex().child(crate::services_ui::pref_button("independent-discover",crate::i18n::action("independent-discover")).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.discover_independent(cx){this.report(Err(e),"");}cx.notify();}))))
+            .child(div().flex().gap_1().child(self.render_recovery_history_button(cx)).child(crate::services_ui::pref_button("independent-discover",crate::i18n::action("independent-discover")).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.discover_independent(cx){this.report(Err(e),"");}cx.notify();}))))
             .children(view.map(|v|{
                 let d=&v.discovery;let n=d.units.len();let incomplete=!d.errors.is_empty()||!d.unpublished.is_empty();
                 div().flex().flex_col().gap_1()

@@ -223,12 +223,9 @@ fn grant_options(form: &TaskGrantForm) -> Result<(ResearchMode, ResearchScopeCho
 }
 
 struct TaskComposer{revision:u64,input:Entity<InputState>,_subscription:gpui::Subscription}
-struct TaskArchive {
-    key:(String,String,Option<String>,TaskStatus),
-    rx:Option<mpsc::Receiver<Result<Vec<litshop_plugins::turn_transcript::TranscriptRecord>>>>,
-    records:Vec<litshop_plugins::turn_transcript::TranscriptRecord>,
-    error:bool,
-}
+#[path = "study_task_archive.rs"]
+mod task_archive;
+use task_archive::{ArchiveScope,TaskArchive,TailSignature};
 struct PendingReview {
     task_id: String,
     revision: u64,
@@ -289,36 +286,16 @@ impl SchedulerUi {
         self.root.is_some()
     }
     fn poll_archive(&mut self)->bool{
-        let Some(project)=self.project_id.clone()else{return false;};
-        let Some(task)=self.selected_task().cloned()else{return false;};
+        let Some(root)=self.root.clone()else{return self.archive.take().is_some();};
+        let Some(project)=self.project_id.clone()else{return self.archive.take().is_some();};
+        let Some(task)=self.selected_task().cloned()else{return self.archive.take().is_some();};
         let run=self.runner.as_ref().and_then(|r|r.dashboard().ok()).and_then(|d|d.timelines.get(&task.id).and_then(|t|t.last_run.clone()));
-        let key=(project,task.id.clone(),run,task.status);
-        if self.archive.as_ref().is_none_or(|archive|archive.key!=key){
-            if let Some(old)=self.archive.as_mut().and_then(|a|a.rx.as_ref()){
-                match old.try_recv(){Ok(_)|Err(mpsc::TryRecvError::Disconnected)=>{},Err(mpsc::TryRecvError::Empty)=>return false}
-            }
-            let (tx,rx)=mpsc::channel();let request=key.clone();
-            let spawn=std::thread::Builder::new().name("study-task-transcript".into()).spawn(move||{
-                let result=(||{
-                    let Some(store)=litshop_plugins::turn_transcript::TurnTranscriptStore::device_existing()? else{return Ok(Vec::new());};
-                    let summaries=store.list_task(&request.0,&request.1,32)?;
-                    let mut rows=summaries.iter().rev().map(|s|store.read(&s.session_epoch,s.turn)).collect::<Result<Vec<_>>>()?;
-                    rows.retain(|r|r.start.scope.project_id.as_deref()==Some(request.0.as_str())&&r.start.scope.task_id.as_deref()==Some(request.1.as_str())&&r.start.scope.task_attempt_id.as_deref()==Some(r.start.local_id.as_str()));
-                    Ok(rows)
-                })();
-                let _=tx.send(result);
-            });
-            let error=spawn.is_err();
-            self.archive=Some(TaskArchive{key,rx:spawn.ok().map(|_|rx),records:Vec::new(),error});
-            return true;
-        }
-        let archive=self.archive.as_mut().unwrap();
-        let Some(rx)=archive.rx.as_ref()else{return false;};
-        match rx.try_recv(){
-            Ok(result)=>{archive.rx=None;match result{Ok(rows)=>archive.records=rows,Err(_)=>archive.error=true}true}
-            Err(mpsc::TryRecvError::Disconnected)=>{archive.rx=None;archive.error=true;true}
-            Err(mpsc::TryRecvError::Empty)=>false,
-        }
+        let scope=ArchiveScope{root,project,task:task.id.clone()};
+        let replaced=self.archive.as_ref().is_none_or(|a|a.scope!=scope);
+        if replaced{self.archive=Some(TaskArchive::new(scope));}
+        let tail=self.runner.as_ref().and_then(|r|r.live_task_text(&task.id)).or(task.last_output);
+        let signature=TailSignature{run,status:task.status,revision:task.revision};
+        self.archive.as_mut().unwrap().poll(signature,tail)||replaced
     }
     pub(super) fn navigation_blocked(&self)->bool{
         self.form.is_some()||self.mutation.is_some()||self.pending.is_some()||self.review.is_some()||self.grant_form.is_some()
@@ -341,7 +318,7 @@ impl SchedulerUi {
     pub(super) fn select_tree_task(&mut self,root:&std::path::Path,id:&str)->bool{
         if self.root.as_deref()!=Some(root)||self.form.is_some()||self.mutation.is_some()||self.pending.is_some()||self.review.is_some()||self.grant_form.is_some(){return false;}
         if self.snapshot.as_ref().is_some_and(|s|s.tasks.iter().any(|t|t.id==id)){
-            self.selected=Some(id.to_owned());self.history=None;true
+            if self.selected.as_deref()!=Some(id){self.archive=None;}self.selected=Some(id.to_owned());self.history=None;true
         }else{false}
     }
     fn apply_checklist(&mut self,root:&std::path::Path,expected_project:&ProjectSnapshot,schedule:u64,task:&StudyTask,edit:StudyTodoEdit)->Result<()>{
@@ -1242,15 +1219,64 @@ impl AgentWindow {
                 .unwrap_or_else(||div().flex_1().min_w_0().flex().items_center().justify_center().child(muted(i18n::text("study.task.choose")))))
 
     }
+    fn render_task_archive_item(&self,index:usize,cx:&mut Context<Self>)->Div{
+        let state=&self.scheduler_ui;
+        let Some(t)=state.selected_task()else{return div();};
+        let Some(archive)=state.archive.as_ref().filter(|a|a.scope.task==t.id&&state.project_id.as_ref()==Some(&a.scope.project)&&state.root.as_ref()==Some(&a.scope.root))else{return div();};
+        let task_prompt=|text:String|div().w_full().flex().justify_end().child(div().max_w(px(700.)).bg(rgb(0xF0F1F3)).rounded_lg().px_3().py_2().text_sm().child(approval_visible(&text)));
+        let assistant_text=|text:String|div().w_full().min_w_0().flex().items_start().gap_2()
+            .child(ds::icon("agent",ds::MUTED,16.))
+            .child(div().flex_1().min_w_0().text_sm().child(approval_visible(&text)));
+        let row=if index==0{
+            let retry_scope=archive.scope.clone();let older_scope=archive.scope.clone();let refresh_scope=archive.scope.clone();
+            div().flex().items_center().justify_center().gap_2()
+                .children(archive.refresh_required.then(||muted(i18n::text("agent.archive.changed"))))
+                .children(archive.refresh_required.then(||ds::chat_action("task-archive-refresh","refresh",i18n::action("agent.refresh"),true).on_click(cx.listener(move|this,_,_,cx|{if let Some(a)=this.scheduler_ui.archive.as_mut().filter(|a|a.scope==refresh_scope){a.refresh();}cx.notify();}))))
+                .children(archive.error.then(||muted(i18n::text("agent.archive.error"))))
+                .children(archive.error.then(||ds::chat_action("task-archive-retry","refresh",i18n::action("agent.refresh"),true).on_click(cx.listener(move|this,_,_,cx|{if let Some(a)=this.scheduler_ui.archive.as_mut().filter(|a|a.scope==retry_scope){a.retry();}cx.notify();}))))
+                .children((!archive.error&&archive.loading()).then(||muted(i18n::compact("agent.archive.loading"))))
+                .children((!archive.error&&!archive.loading()&&!archive.refresh_required&&archive.older).then(||button("task-archive-older",i18n::action("agent.archive.older")).on_click(cx.listener(move|this,_,_,cx|{if let Some(a)=this.scheduler_ui.archive.as_mut().filter(|a|a.scope==older_scope){a.load_older();}cx.notify();}))))
+        }else if let Some(record)=archive.records.get(index-1){
+            let summary=record.summary.clone();let clicked_scope=archive.scope.clone();let status=transcript_history_ui::outcome_key(summary.outcome);
+            let id=SharedString::from(format!("task-turn-receipt-{}-{}",summary.session_epoch,summary.turn));
+            div().flex().flex_col().gap_2().child(task_prompt(record.prompt.clone()))
+                .children((!record.response.is_empty()).then(||assistant_text(record.response.clone())))
+                .child(div().flex().items_center().gap_2()
+                    .child(div().text_xs().text_color(rgb(ds::MUTED)).child(format!("{} {} · {}",i18n::compact("agent.archive.turn"),summary.turn,i18n::compact(status))))
+                    .children(record.preview.then(||muted(i18n::compact("agent.archive.preview"))))
+                    .children(record.truncated.then(||muted(i18n::text("agent.history-truncated"))))
+                    .child(ds::chat_action(id,"history",i18n::action("agent.archive.turn-details"),true)
+                        .on_click(cx.listener(move|this,_,window,cx|{
+                            // The visible row may have been virtualized or the task
+                            // switched. Never let a stale callback open another scope.
+                            let current=this.scheduler_ui.archive.as_ref().is_some_and(|a|a.scope==clicked_scope&&a.scope.project==summary.scope.project_id.as_deref().unwrap_or("")&&a.scope.task==summary.scope.task_id.as_deref().unwrap_or("")
+                                &&this.scheduler_ui.selected.as_deref()==Some(a.scope.task.as_str())&&a.records.iter().any(|r|r.summary==summary));
+                            if current{let r=this.open_task_turn_receipt(summary.clone(),window,cx);this.scheduler_ui.report(r);cx.notify();}
+                        }))))
+        }else{
+            let run=archive.run();
+            let current_archive_complete=run.is_some_and(|run|archive.records.iter().rev().find(|r|r.summary.scope.task_attempt_id.as_deref()==Some(run)).is_some_and(|r|r.summary.outcome.is_some()));
+            let live=state.runner.as_ref().and_then(|r|r.live_task_text(&t.id));
+            let pending_archived=run.is_some_and(|run|archive.records.iter().any(|r|r.summary.scope.task_attempt_id.as_deref()==Some(run)));
+            let refresh_scope=archive.scope.clone();let retry_scope=archive.scope.clone();
+            div().flex().flex_col().gap_4()
+                .children(archive.refresh_required.then(||div().flex().items_center().gap_1()
+                    .child(muted(i18n::text("agent.archive.changed")))
+                    .child(ds::chat_action("task-archive-tail-refresh","refresh",i18n::action("agent.refresh"),true).on_click(cx.listener(move|this,_,_,cx|{if let Some(a)=this.scheduler_ui.archive.as_mut().filter(|a|a.scope==refresh_scope){a.refresh();}cx.notify();})))))
+                .children(archive.error.then(||div().flex().items_center().gap_1()
+                    .child(muted(i18n::text("agent.archive.error")))
+                    .child(ds::chat_action("task-archive-tail-retry","refresh",i18n::action("agent.refresh"),true).on_click(cx.listener(move|this,_,_,cx|{if let Some(a)=this.scheduler_ui.archive.as_mut().filter(|a|a.scope==retry_scope){a.retry();}cx.notify();})))))
+                .children((!pending_archived&&t.status!=TaskStatus::Pending).then(||task_prompt(t.prompt.clone())))
+                .children((!current_archive_complete).then(||live.clone()).flatten().map(assistant_text))
+                .children((live.is_none()&&!current_archive_complete).then(||t.last_output.clone()).flatten().map(assistant_text))
+                .children((!t.blocked_by.is_empty()).then(||muted(i18n::text("study.task.blocked"))))
+        };
+        div().w_full().flex().justify_center().px_3().child(div().max_w(px(800.)).w_full().min_w_0().pb_3().child(row))
+    }
     fn render_task_detail(&self,t:&StudyTask,snap:&StudySnapshot,cx:&mut Context<Self>)->Div{
         let state=&self.scheduler_ui;let idle=state.idle_edit();
         let can_run=state.selected_ready()&&state.active_count()<state.runner.as_ref().map_or(0,StudyRunner::max_active);
         let task_id=t.id.clone();let token=t.active_run.clone();let task_status=t.status;
-        let archive=state.archive.as_ref().filter(|a|a.key.1==t.id).map(|a|a.records.as_slice()).unwrap_or_default();
-        let archive_error=state.archive.as_ref().is_some_and(|a|a.key.1==t.id&&a.error);
-        let live=state.runner.as_ref().and_then(|r|r.live_task_text(&t.id));
-        let current_archive_complete=state.archive.as_ref().filter(|a|a.key.1==t.id).and_then(|a|a.key.2.as_ref())
-            .is_some_and(|run|archive.iter().any(|r|r.start.scope.task_attempt_id.as_ref()==Some(run)&&r.terminal.is_some()));
         let deps=t.dependencies.iter().filter_map(|id|snap.tasks.iter().find(|p|&p.id==id).map(|p|approval_visible(&p.title))).collect::<Vec<_>>();
         let weak=cx.weak_entity();
         let action_menu=Button::new("task-more").small().ghost().child(ds::icon("more",ds::MUTED,16.)).tooltip(i18n::text("agent.more"))
@@ -1268,39 +1294,15 @@ impl AgentWindow {
                 }
                 m
             });
-        let task_prompt=|text:String|div().w_full().flex().justify_end().child(div().max_w(px(700.)).bg(rgb(0xF0F1F3)).rounded_lg().px_3().py_2().text_sm().child(approval_visible(&text)));
-        let assistant_text=|text:String|div().w_full().min_w_0().flex().items_start().gap_2()
-            .child(ds::icon("agent",ds::MUTED,16.))
-            .child(div().flex_1().min_w_0().text_sm().child(approval_visible(&text)));
         div().flex_1().min_h_0().min_w_0().flex().flex_col()
             .child(div().flex().items_center().gap_2().px_3().py_1()
                 .child(div().text_xs().text_color(rgb(status_color(t.status))).child(i18n::compact(status_key(t.status))))
                 .children((!deps.is_empty()).then(||div().flex_1().min_w_0().text_xs().truncate().text_color(rgb(ds::MUTED)).child(format!("{} · {}",i18n::text("study.task.dependencies"),deps.join(", ")))))
                 .child(div().flex_1()).child(action_menu))
-            .child(div().id("task-dialogue-scroll").flex_1().min_h_0().min_w_0().overflow_y_scroll().flex().flex_col().items_center().p_3()
-                .child(div().max_w(px(800.)).w_full().flex().flex_col().gap_4()
-                    .children(archive_error.then(||div().flex().items_center().gap_1()
-                        .child(muted(i18n::text("agent.archive.error")))
-                        .child(ds::chat_action("task-archive-retry","refresh",i18n::action("agent.refresh"),true).on_click(cx.listener(|this,_,_,cx|{this.scheduler_ui.archive=None;cx.notify();})))))
-                    .children(archive.iter().enumerate().map(|(i,record)|{
-                        let summary=record.summary();
-                        let status=transcript_history_ui::outcome_key(summary.outcome);
-                        let truncated=record.terminal.as_ref().is_some_and(|end|end.truncated);
-                        let mut row=div().flex().flex_col().gap_2().child(task_prompt(record.start.user_text.clone()));
-                        if let Some(end)=&record.terminal{if !end.assistant_text.is_empty(){row=row.child(assistant_text(end.assistant_text.clone()));}}
-                        row.child(div().flex().items_center().gap_2()
-                            .child(div().text_xs().text_color(rgb(ds::MUTED)).child(format!("{} {} · {}",i18n::compact("agent.archive.turn"),summary.turn,i18n::compact(status))))
-                            .children(truncated.then(||muted(i18n::text("agent.history-truncated"))))
-                            .child(ds::chat_action(("task-turn-receipt",i),"history",i18n::action("agent.archive.turn-details"),true)
-                                .on_click(cx.listener(move|this,_,window,cx|{
-                                    let r=this.open_task_turn_receipt(summary.clone(),window,cx);
-                                    this.scheduler_ui.report(r);cx.notify();
-                                }))))
-                    }))
-                    .children((t.status!=TaskStatus::Pending&&archive.is_empty()).then(||task_prompt(t.prompt.clone())))
-                    .children((!current_archive_complete).then(||live.clone()).flatten().map(assistant_text))
-                    .children((live.is_none()&&!current_archive_complete).then(||t.last_output.clone()).flatten().map(assistant_text))
-                    .children((!t.blocked_by.is_empty()).then(||muted(i18n::text("study.task.blocked"))))))
+            .child(div().flex_1().min_h_0().min_w_0()
+                .children(state.archive.as_ref().filter(|a|a.scope.task==t.id&&state.project_id.as_ref()==Some(&a.scope.project)&&state.root.as_ref()==Some(&a.scope.root)).map(|a|{
+                    gpui::list(a.list.clone(),cx.processor(|this,index,_,cx|this.render_task_archive_item(index,cx).into_any_element())).size_full().min_h_0()
+                })))
             .children(state.composers.get(&t.id).filter(|c|c.revision==t.revision).map(|c|{
                 let draft=c.input.read(cx).value().to_string();
                 let ready=can_run&&!draft.trim().is_empty()&&(idle||draft==t.prompt);
@@ -2144,6 +2146,7 @@ fn tool_label(name: &str) -> &'static str {
         "export_bibliography" => "agent.tool.bibliography",
         "get_verified_excerpt" => "agent.tool.excerpt",
         "get_attachment_info" => "agent.tool.attachment",
+        "verify_evidence_note" => "agent.tool.evidence-verify",
         "get_attachment_excerpt" => "agent.tool.attachment-text",
         "list_workspace" => "agent.tool.workspace-list",
         "read_workspace_file" => "agent.tool.workspace-read",

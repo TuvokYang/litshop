@@ -589,6 +589,9 @@ pub fn preview_organization_merge_with_choices(
     merged.source_saved_search_receipts = organization::union_source_search_receipts(
         base.iter().chain([&local, &remote])
     )?;
+    merged.source_feed_subscription_receipts = organization::union_source_feed_receipts(
+        base.iter().chain([&local, &remote])
+    )?;
     let (candidate, validation_error) = match canonical_organization_snapshot(&merged) {
         Ok(candidate) if !unresolved => (Some(candidate), None),
         Ok(_) => (None, None),

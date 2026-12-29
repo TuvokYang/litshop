@@ -134,6 +134,18 @@ pub struct EvidenceSourceCheck {
     #[serde(skip_serializing_if="Option::is_none")]
     pub receipt:Option<VerifiedSourceReceipt>,
     pub status:String,
+    /// The verified stored annotation's recorded coordinates, not a claim
+    /// that the original document contains this quote at these coordinates.
+    #[serde(skip_serializing_if="Option::is_none")]
+    pub recorded_annotation_location:Option<RecordedAnnotationLocation>,
+}
+#[derive(Clone,Debug,Serialize,PartialEq,Eq)]
+pub struct RecordedAnnotationLocation{
+    pub attachment_id:String,
+    pub attachment_version:u64,
+    pub attachment_sha256:String,
+    pub page:Option<u32>,
+    pub timestamp_ms:Option<u64>,
 }
 #[derive(Clone,Debug,Serialize,PartialEq,Eq)]
 pub struct EvidenceVerificationReport{
@@ -181,6 +193,14 @@ fn historical_text_digest(unit:&Path,m:&UnitManifest,s:&AgentSourceSelection)->R
         },
         AgentSourceLocator::Annotation{annotation_id,comment}=>{
             let a=m.annotations.iter().find(|a|a.id==*annotation_id).context("source unavailable")?;
+            // A manifest quote is not enough: independently verify the
+            // historical immutable annotation record and projection. This
+            // still does not establish the underlying PDF quote or geometry.
+            ensure!(a.size<=512*1024,"historical annotation exceeds verification budget");
+            let bytes=read_unit_bytes(unit,&a.relative_path,512*1024)?;
+            ensure!(bytes.len() as u64==a.size&&hash(&bytes)==a.sha256,"historical annotation digest differs");
+            let input:AnnotationInput=serde_json::from_slice(&bytes)?;
+            verify_annotation_projection(&input,a)?;
             if *comment{a.comment.as_str()}else{a.text.as_str()}
         },
         _=>bail!("unsupported historical source"),
@@ -189,6 +209,21 @@ fn historical_text_digest(unit:&Path,m:&UnitManifest,s:&AgentSourceSelection)->R
     Ok(hash(body.get(start..end).context("invalid historical UTF8 boundary")?.as_bytes()))
 }
 impl LibraryReader{
+    /// Receipt verification discovers source IDs from the target receipt, so
+    /// every exact read must enforce the immutable selected-item ceiling,
+    /// even when it has no collection predicates. The generic loader accepts
+    /// paired IDs/collection keys or neither; adapt selected-only here by
+    /// validating every requested ID *before* opening its index or unit.
+    fn evidence_scoped_load(&self,expected:&[(String,u64)],approved:Option<&BTreeSet<String>>,keys:Option<&BTreeSet<String>>)->Result<Vec<UnitManifest>>{
+        if let (Some(ids),None)=(approved,keys){
+            ensure!(expected.iter().all(|(id,_)|ids.contains(id)),"evidence source unavailable");
+            let manifests=self.load_many_exact(expected,None,None)?;
+            ensure!(manifests.len()==expected.len()&&manifests.iter().zip(expected).all(|(m,(id,rev))|&m.id==id&&m.revision==*rev&&ids.contains(&m.id)&&!m.deleted),"evidence scope changed");
+            return Ok(manifests);
+        }
+        self.load_many_exact(expected,approved,keys)
+    }
+
     /// Seal exact current target independently of source receipts.
     pub fn evidence_target_fingerprint_exact(&self,id:&str,revision:u64,
         approved:Option<&BTreeSet<String>>,keys:Option<&BTreeSet<String>>)->Result<String>{
@@ -203,7 +238,7 @@ impl LibraryReader{
         // projection membership BEFORE opening authoritative source files.
         let db=index::reader_db(self.root()).context("source unavailable")?;
         let revision:u64=db.query_row("SELECT revision FROM items WHERE id=?1",[id],|r|r.get(0))?;
-        self.load_many_exact(&[(id.to_owned(),revision)],approved,keys)?.pop().context("source unavailable")
+        self.evidence_scoped_load(&[(id.to_owned(),revision)],approved,keys)?.pop().context("source unavailable")
     }
     /// Verify only receipts of one exact currently authorized note, not
     /// arbitrary historical selections. No historical text or path leaves
@@ -214,7 +249,7 @@ impl LibraryReader{
         validate_id(note_id)?;
         ensure!(!include_attachments||allow_attachment,"attachment permission required");
         let expected=[(id.to_owned(),revision)];
-        let current=self.load_many_exact(&expected,approved,keys)?.pop().context("note unavailable")?;
+        let current=self.evidence_scoped_load(&expected,approved,keys)?.pop().context("note unavailable")?;
         let unit=self.root().join("units").join(id);
         let note=current.notes.iter().find(|n|n.id==note_id).context("note unavailable")?;
         validate_receipt(note)?;
@@ -238,29 +273,29 @@ impl LibraryReader{
         for src in &receipt.sources{
             let selection=&src.selection;
             let attachment=matches!(selection.locator,AgentSourceLocator::AttachmentUtf8{..});
-            if attachment&&!include_attachments{
-                sources.push(EvidenceSourceCheck{receipt:None,status:"attachment_not_requested".into()});continue;
-            }
             if selection.unit_id!=id{
                 let allowed=self.evidence_current_source(&selection.unit_id,approved,keys);
                 let Ok(allowed)=allowed else{
                     // Missing and denied are deliberately indistinguishable:
                     // no descriptor, historical access or membership oracle.
-                    sources.push(EvidenceSourceCheck{receipt:None,status:"source_unavailable".into()});continue;
+                    sources.push(EvidenceSourceCheck{receipt:None,status:"source_unavailable".into(),recorded_annotation_location:None});continue;
                 };
                 if allowed.revision<selection.revision{
-                    sources.push(EvidenceSourceCheck{receipt:None,status:"source_unavailable".into()});continue;
+                    sources.push(EvidenceSourceCheck{receipt:None,status:"source_unavailable".into(),recorded_annotation_location:None});continue;
                 }
                 if let Some(previous)=current_sources.insert(selection.unit_id.clone(),allowed.clone()){
                     ensure!(previous==allowed,"source changed during verification");
                 }
             }
+            if attachment&&!include_attachments{
+                sources.push(EvidenceSourceCheck{receipt:None,status:"attachment_not_requested".into(),recorded_annotation_location:None});continue;
+            }
             if attachment{
                 attachment_checks+=1;
-                if attachment_checks>2{sources.push(EvidenceSourceCheck{receipt:Some(src.clone()),status:"verification_budget_exceeded".into()});continue;}
+                if attachment_checks>2{sources.push(EvidenceSourceCheck{receipt:Some(src.clone()),status:"verification_budget_exceeded".into(),recorded_annotation_location:None});continue;}
             }
             let source_unit=self.root().join("units").join(&selection.unit_id);
-            let verified=(||->Result<()>{
+            let verified=(||->Result<Option<RecordedAnnotationLocation>>{
                 let m:UnitManifest=read_unit_json(&source_unit,&revision_path(selection.revision))?;
                 ensure!(m.id==selection.unit_id&&m.revision==selection.revision&&!m.deleted,"historical identity differs");
                 validate_manifest(&m)?;
@@ -268,13 +303,20 @@ impl LibraryReader{
                 ensure!(historical_text_digest(&source_unit,&m,selection)?==src.text_sha256,"historical source digest differs");
                 let late:UnitManifest=read_unit_json(&source_unit,&revision_path(selection.revision))?;
                 ensure!(fingerprint(&late)?==src.manifest_fingerprint,"historical manifest changed");
-                Ok(())
-            })().is_ok();
-            sources.push(EvidenceSourceCheck{receipt:Some(src.clone()),status:if verified{"verified"}else{"unverified"}.into()});
+                let location=if let AgentSourceLocator::Annotation{annotation_id,..}=&selection.locator{
+                    let a=m.annotations.iter().find(|a|a.id==*annotation_id).context("annotation locator unavailable")?;
+                    let attachment=m.attachments.iter().find(|original|original.id==a.attachment_id&&original.version==a.attachment_version).context("annotation attachment identity unavailable")?;
+                    Some(RecordedAnnotationLocation{attachment_id:attachment.id.clone(),attachment_version:attachment.version,
+                        attachment_sha256:attachment.sha256.clone(),page:a.page,timestamp_ms:a.timestamp_ms})
+                }else{None};
+                Ok(location)
+            })();
+            let status=if verified.is_ok(){"verified"}else{"unverified"};
+            sources.push(EvidenceSourceCheck{receipt:Some(src.clone()),status:status.into(),recorded_annotation_location:verified.ok().flatten()});
         }
         current_sources.insert(id.to_owned(),current.clone());
         let expected=current_sources.iter().map(|(id,m)|(id.clone(),m.revision)).collect::<Vec<_>>();
-        let late=self.load_many_exact(&expected,approved,keys)?;
+        let late=self.evidence_scoped_load(&expected,approved,keys)?;
         ensure!(late.len()==current_sources.len()&&late.iter().all(|m|current_sources.get(&m.id)==Some(m)),
             "note or source changed during evidence verification");
         // Current note resource may have changed without a manifest edit.
@@ -346,6 +388,12 @@ mod tests {
         assert_eq!(hidden.sources[0].status,"source_unavailable");
         assert!(hidden.sources[0].receipt.is_none());
         assert!(!serde_json::to_string(&hidden)?.contains(&b));
+        // A selected-only grant has no collection keys. It must still
+        // hide foreign history, not widen to the generic whole-library loader.
+        let selected_only=reader.verify_evidence_note_exact(&a,2,&note,Some(&limited),None,false,false)?;
+        assert_eq!(selected_only,hidden);
+        assert_eq!(reader.verify_evidence_note_exact(&a,2,&note,Some(&ids),None,false,false)?,report);
+        assert!(reader.verify_evidence_note_exact(&a,2,&note,Some(&BTreeSet::from([b.clone()])),None,false,false).is_err());
         // Target-only package cannot prove a distinct source.
         let target_package=td.path().join("target.lit");lib.export_lit(&a,&target_package)?;
         let source_package=td.path().join("source.lit");lib.export_lit(&b,&source_package)?;

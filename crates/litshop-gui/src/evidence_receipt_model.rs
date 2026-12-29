@@ -150,7 +150,7 @@ mod tests{
         let mut r=litshop_core::EvidenceVerificationReport{unit_id:"target".into(),unit_revision:8,note_id:n.id.clone(),
             reviewed_note_sha256:n.sha256.clone(),uncertainty:receipt.uncertainty.clone(),
             sources:receipt.sources.iter().enumerate().map(|(i,x)|litshop_core::EvidenceSourceCheck{
-                receipt:Some(x.clone()),status:if i==4{"unverified"}else{"verified"}.into()}).collect()};
+                receipt:Some(x.clone()),recorded_annotation_location:None,status:if i==4{"unverified"}else{"verified"}.into()}).collect()};
         let labels=verification_labels("target",8,&n,&r).unwrap();assert_eq!(labels[4],"note.evidence.unverified");
         assert!(verification_labels("target",9,&n,&r).is_none());
         r.sources.swap(0,1);assert!(verification_labels("target",8,&n,&r).is_none());r.sources.swap(0,1);
@@ -163,9 +163,9 @@ mod tests{
         assert!(receipt_view(&n).is_ok());
         let mut r=litshop_core::EvidenceVerificationReport{unit_id:"target".into(),unit_revision:8,note_id:n.id.clone(),
             reviewed_note_sha256:n.sha256.clone(),uncertainty:receipt.uncertainty.clone(),
-            sources:receipt.sources.iter().map(|x|litshop_core::EvidenceSourceCheck{receipt:Some(x.clone()),status:"verified".into()}).collect()};
+            sources:receipt.sources.iter().map(|x|litshop_core::EvidenceSourceCheck{receipt:Some(x.clone()),status:"verified".into(),recorded_annotation_location:None}).collect()};
         assert!(!show_source_details(&n,"target",0,None));
-        r.sources[0]=litshop_core::EvidenceSourceCheck{receipt:None,status:"source_unavailable".into()};
+        r.sources[0]=litshop_core::EvidenceSourceCheck{receipt:None,status:"source_unavailable".into(),recorded_annotation_location:None};
         let labels=verification_labels("target",8,&n,&r).unwrap();
         assert_eq!(labels[0],"note.evidence.unavailable");
         assert!(!show_source_details(&n,"target",0,Some(labels[0])));

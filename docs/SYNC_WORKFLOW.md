@@ -176,3 +176,11 @@ CLI 与 GUI 的完整恢复验收仍要求该定义权威。
 文献的新 Catalog。正常恢复已经持久化的同一事务仍按原候选执行。
 独立头本身不由全库 Catalog 锁全部串行化，因此不是独立头的全库原子
 快照；无法认证或未被发现的远端数据永远不能当成删除。
+
+### Recovery history after restart
+
+The Recovery settings window has a **History** list for the current target's local `device/recovery-reports` directory (independent receive and local full-text rebuild). It performs no WebDAV request, opens no additional library writer, creates no sync identity, and does not restore a previous discovery/approval. Every new receive or catalog publication still requires the existing fresh authenticated discovery and review.
+
+New reports remain a single JSON document, with the existing top-level recovery/text result plus a versioned `history_receipt` containing a local content checksum and non-secret location fingerprints. The candidate is recorded relative to the target when possible. The target fingerprint is for a canonical *location*, not an immutable library identity. The remote fingerprint uses only canonical HTTP(S) origin (scheme, host, port) and wire mode (plus a known public plaintext library ID); it deliberately excludes usernames, passwords, encryption keys, and the live credential binding. A matching origin without a public marker does not identify the remote library, and neither observation authenticates an account or establishes current health. Legacy reports without this receipt are recognized as unbound historical records. The checksum detects local damage, not authenticity; a report is never an authorization. No unknown or malformed receipt grants authority.
+
+The list distinguishes past complete, paused, incomplete, damaged and unavailable records, displays counts and bounded exact unstarted IDs, and leaves full reports and retained candidates untouched. Reads reject linked/non-regular files including Windows reparse points and hard links. Browsing is bounded (100 rows, 32 MiB per report, 64 MiB total and bounded directory enumeration), with larger/unreadable records retained rather than erased. Other-location records are historical information, not a lock or a restriction on moving a library.

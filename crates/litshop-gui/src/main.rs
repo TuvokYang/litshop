@@ -40,6 +40,7 @@ mod services_ui;
 mod browser_connector_ui;
 mod literature_search_ui;
 mod stable_organization;
+mod recovery_history_ui;
 mod sync_recovery_ui;
 mod maintenance_ui;
 mod trash_ui;

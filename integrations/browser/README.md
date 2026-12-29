@@ -539,3 +539,37 @@ verified bibliographic records; the tool performs no resolution, web request,
 normalization, import or unrelated text disclosure. Every candidate result
 requires independent owner confirmation. Existing exact profile ceilings do
 not gain this tool automatically.
+
+## 0.6.2 publisher result selection and ordinary link handoff
+
+CNKI structured results can now be reviewed and saved even without a DOI when
+their same-origin detail URL declares a unique valid database and filename.
+Only the native duplicate check's typed publisher coordinates are retained.
+Unknown query fields, credentials, tracking/delivery parameters, fragments,
+and competing coordinates are never used as an exact identity. IEEE result
+links use the same canonical document-number rules as direct article capture.
+Distinct records claiming the same typed publisher identity are excluded from
+the result picker. Selecting an eligible result remains an explicit action
+followed by the existing exact bibliographic and collection review; it does
+not imply full-text acquisition.
+
+When a provider page lacks usable structured article records, an alternative
+**Open** picker lists bounded currently visible ordinary same-origin article
+anchors. It excludes hidden, transparent, covered and off-viewport links,
+download controls, foreign hosts, conflicting labels and coordinates, and
+any URL with unknown query fields. Choosing a link does not save a metadata
+record. On the owner's separate Open click, the active tab, exact
+document epoch, selected label and canonical URL are checked again before
+opening the ordinary browser tab; nothing is fetched by the extension itself.
+The popup independently checks the exact provider path and allowed
+coordinates before requesting navigation. Publisher browser redirects or
+login/challenge steps still belong to the user, not to this tool. Review and
+save the article from the newly opened page normally. No CAPTCHA handling,
+credential access, guessed search URL or publisher API key is added.
+
+`node integrations/browser/test_provider_result_links.js /path/to/litshop`
+exercises the actual production picker and owner capture commands against a
+controlled publisher-shaped DOM and actual local native connector. It
+requires no publisher account or live website, tests CNKI exact URLs without
+DOIs and ordinary CNKI/IEEE link handoff, and verifies a native committed unit.
+Installed toolbar/real publisher site runtime is not established by this test.

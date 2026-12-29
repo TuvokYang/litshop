@@ -13,7 +13,7 @@ with tempfile.TemporaryDirectory() as d:
         filename=f'lit-connector-{name}.zip';raw=(a/filename).read_bytes();assert raw==(b/filename).read_bytes();hashes[name]=hashlib.sha256(raw).hexdigest()
         with zipfile.ZipFile(a/filename) as z:
             assert z.testzip() is None and len(z.namelist())==len(set(z.namelist()));m=json.loads(z.read('manifest.json'))
-            assert m['version']=='0.6.1' and m['default_locale']=='en' and m['permissions']==['activeTab','scripting','storage'] and m['host_permissions']==['http://127.0.0.1/*']
+            assert m['version']=='0.6.2' and m['default_locale']=='en' and m['permissions']==['activeTab','scripting','storage'] and m['host_permissions']==['http://127.0.0.1/*']
             assert name=='firefox' if 'browser_specific_settings' in m else name=='chromium'
             en=json.loads(z.read('_locales/en/messages.json'));zh=json.loads(z.read('_locales/zh_CN/messages.json'));assert set(en)==set(zh)
             for key in re.findall(r'__MSG_([A-Za-z0-9_]+)__',json.dumps(m)):assert key in en

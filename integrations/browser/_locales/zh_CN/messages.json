@@ -293,5 +293,8 @@
   "browserNavNone": {"message": "当前标签页没有匹配的导航申请。"},
   "browserNavReview": {"message": "核对目标网址，再决定是否导航当前标签页。"},
   "browserNavOpened": {"message": "已请求在当前标签页导航，请手动核对并共享新页面。"},
-  "browserNavDenied": {"message": "已拒绝导航申请。"}
+  "browserNavDenied": {"message": "已拒绝导航申请。"},
+  "providerOpenArticleButton": {"message": "打开"},
+  "providerArticleOpened": {"message": "文献已打开。请在浏览器审核后采集。"},
+  "providerLinkHint": {"message": "选择可见文献链接后打开，尚未入库。"}
 }

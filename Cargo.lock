@@ -3792,7 +3792,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "litshop"
-version = "0.1.0-alpha.19"
+version = "0.1.0-alpha.20"
 dependencies = [
  "anyhow",
  "clap",
@@ -3897,7 +3897,7 @@ dependencies = [
 
 [[package]]
 name = "litshop-gui"
-version = "0.1.0-alpha.19"
+version = "0.1.0-alpha.20"
 dependencies = [
  "anyhow",
  "chrono",
@@ -4141,6 +4141,7 @@ version = "0.1.0"
 dependencies = [
  "anyhow",
  "hex",
+ "libc",
  "litshop-core",
  "litshop-sync",
  "rusqlite",
@@ -4148,7 +4149,9 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "url",
  "uuid",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]

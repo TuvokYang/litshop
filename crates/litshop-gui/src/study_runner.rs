@@ -61,7 +61,7 @@ fn profile_allows_catalog(launch:&AgentLaunchReview, definitions:&[Value]) -> Re
         // guarded workspace provider. Literature writes require additional
         // per-action project/turn fencing, not merely a profile ceiling.
         match name {
-            "search_library"|"get_item"|"get_verified_excerpt"|"get_attachment_info"|"get_attachment_excerpt"|
+            "search_library"|"get_item"|"get_verified_excerpt"|"get_attachment_info"|"get_attachment_excerpt"|"verify_evidence_note"|
             "get_study_project"|"list_study_references"|"get_study_reference"|
             "get_citation_metadata"|"export_bibliography"|"list_item_children"|
             "list_study_tasks"|"get_study_task"|"list_study_task_history"|"list_study_task_checkpoints"|"inspect_study_task_dependencies"|

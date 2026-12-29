@@ -899,6 +899,7 @@ impl AcpClient {
                 on_event(AcpEvent::NativeResearchTool {call_id:call_id.to_owned(),name:name.to_owned(),phase:NativeResearchPhase::Running});
                 if !args.is_object() || serde_json::to_vec(args)?.len()>512*1024{return Err(native_research_denied());}
                 if name==crate::evidence_wire::TOOL{crate::evidence_wire::parse(args).map_err(|_|native_research_denied())?;}
+                if name==crate::evidence_receipt_wire::TOOL{crate::evidence_receipt_wire::parse(args).map_err(|_|native_research_denied())?;}
                 if crate::workspace_wire::is_workspace_tool(name) {
                     crate::workspace_wire::validate(name,args).map_err(|_|native_research_denied())?;
                 }

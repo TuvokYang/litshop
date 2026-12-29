@@ -1,6 +1,7 @@
 //! Adapter between the protocol-only sync coordinator and the authoritative native
 //! library. Owns a borrowed exclusive Core writer, never writes SQLite directly.
 //! The device identity and transaction journal are neither unit data nor backup data.
+pub mod recovery_history;
 use anyhow::{anyhow, ensure, Context, Result};
 use litshop_core::{Library, StoredFile, UnitManifest};
 use litshop_sync::{DirectoryManifest, InventoryFile};

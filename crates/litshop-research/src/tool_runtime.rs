@@ -18,6 +18,7 @@ pub enum ToolId {
     GetAttachmentInfo,
     GetAttachmentExcerpt,
     FindAttachmentText,
+    VerifyEvidenceNote,
     AddNote,
     UpdateTags,
     AddItem,
@@ -117,6 +118,7 @@ impl ToolDescriptor {
                 }
                 validate_range(args)?;
             },
+            ToolId::VerifyEvidenceNote=>{litshop_plugins::evidence_receipt_wire::parse(args)?;}
             ToolId::FindAttachmentText=>{litshop_plugins::evidence_wire::parse(args)?;}
             ToolId::GetAttachmentInfo|ToolId::GetAttachmentExcerpt=>{
                 let id=args["attachment_id"].as_str().context("attachment id")?;
@@ -289,6 +291,8 @@ const REGISTRY:&[ToolDescriptor]=&[
         Notes,LiteratureWrite,ReviewedMutation,GrantedItems,&[ID,REVISION,field("annotation_id",text(36),true),field("annotation_sha256",FieldKind::Sha256,true),ATTACHMENT_ID,ATTACHMENT_VERSION,SHA,field("comment",nonblank(65536),true)]),
     descriptor(FindAttachmentText,litshop_plugins::evidence_wire::TOOL,"Find literal case-sensitive evidence in one exact verified attachment segment or plaintext window. Query, byte offset, bounded scan and context return exact match/excerpt byte coordinates and hashes; next_offset resumes without losing boundary-crossing matches. No whole-document coverage claim, OCR guess, FTS cache or external access.",
         Source,LiteratureRead,VerifiedSource,GrantedItems,&[ID,REVISION,ATTACHMENT_ID,ATTACHMENT_VERSION,SHA,field("segment",FieldKind::Unsigned{min:1,max:Some(u32::MAX as u64)},false),field("query",nonblank(litshop_plugins::evidence_wire::MAX_QUERY),true),OFFSET,field("scan_bytes",FieldKind::Unsigned{min:litshop_plugins::evidence_wire::MIN_SCAN as u64,max:Some(litshop_plugins::evidence_wire::MAX_SCAN as u64)},false),field("context_bytes",FieldKind::Unsigned{min:0,max:Some(litshop_plugins::evidence_wire::MAX_CONTEXT as u64)},false),field("limit",FieldKind::Unsigned{min:1,max:Some(litshop_plugins::evidence_wire::MAX_MATCHES as u64)},false)]),
+    descriptor(VerifyEvidenceNote,litshop_plugins::evidence_receipt_wire::TOOL,"Verify receipts of one exact current evidence-bound note against authorized stored source history. Returns receipt locator/digests and status only, no historical text or paths. Attachment checks require explicit include_attachments=true and separately granted get_attachment_excerpt; stored annotation text does not verify original PDF geometry or scientific validity.",
+        Source,LiteratureRead,VerifiedSource,GrantedItems,&[ID,REVISION,field("note_id",text(36),true),field("include_attachments",FieldKind::Bool,false)]),
     descriptor(DeleteItem,"delete_item","Propose moving exactly one live literature unit at its current revision to recoverable trash. Requires independent owner confirmation; preserves original attachments, notes, annotations and all immutable history. No permanent erasure or batch deletion.",
         Metadata,LiteratureWrite,ReviewedMutation,GrantedItems,&[ID,REVISION]),
 ];
@@ -345,7 +349,7 @@ mod tests{
     use super::*;
     #[test]
     fn registry_names_are_unique_and_frozen_legacy_order(){
-        let expected=["search_library","get_item","get_verified_excerpt","get_attachment_info","get_attachment_excerpt","add_note","update_tags","add_item","update_item","get_citation_metadata","export_bibliography","list_item_children","update_note_text","update_annotation_comment","find_attachment_text","delete_item"];
+        let expected=["search_library","get_item","get_verified_excerpt","get_attachment_info","get_attachment_excerpt","add_note","update_tags","add_item","update_item","get_citation_metadata","export_bibliography","list_item_children","update_note_text","update_annotation_comment","find_attachment_text","verify_evidence_note","delete_item"];
         assert_eq!(REGISTRY.iter().map(|d|d.name).collect::<Vec<_>>(),expected);
         assert_eq!(REGISTRY.iter().map(|d|d.id).collect::<BTreeSet<_>>().len(),expected.len());
         assert_eq!(REGISTRY.iter().map(|d|d.name).collect::<BTreeSet<_>>().len(),expected.len());
