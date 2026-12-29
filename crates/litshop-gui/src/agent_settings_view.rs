@@ -36,6 +36,7 @@ fn tool_label(name:&str)->Option<&'static str>{
         "create_workspace_directory"=>"agent.tool.workspace-mkdir","write_workspace_file"=>"agent.tool.workspace-write",
         "delete_workspace_file"=>"agent.tool.workspace-delete","list_workspace_transactions"=>"agent.tool.workspace-history",
         "restore_workspace_file"=>"agent.tool.workspace-restore",
+        "search_public_literature"=>"research.public.scope",
         _=>return None,
     })
 }
@@ -304,9 +305,11 @@ impl AgentWindow{
         let mut read=litshop_research::research_tool_catalog(false,true).into_iter().filter_map(|v|v["name"].as_str().map(str::to_owned)).collect::<BTreeSet<_>>();
         read.extend(project_tools.iter().map(|t|t.name.to_owned()));
         read.extend(litshop_plugins::agent_profiles::WORKSPACE_READ_TOOLS.iter().map(|t|(*t).to_owned()));
+        read.insert(litshop_research::public_search::TOOL_NAME.to_owned());
         let mut tools=litshop_research::research_tool_catalog(true,true);
         tools.extend(project_tools.iter().map(|t|t.definition()));
         tools.extend(workspace_tools.iter().map(|t|t.definition()));
+        tools.push(litshop_research::public_search::definition());
         // Always render the actual complete catalog; grouped scope/access/
         // transport remains a second ceiling, not a substitute for switches.
         for (i,item) in tools.into_iter().enumerate(){
@@ -332,7 +335,7 @@ impl AgentWindow{
                 .child(div().flex_1().min_w_0().flex().flex_col().gap_1()
                     .child(div().text_sm().child(i18n::text(label)))
                     .child(muted(name.to_owned())))
-                .child(status_chip(if !allowed{"agent.settings.tool-blocked"}else if project{"research.project.scope"}else if workspace&&readonly{"workspace.review.scope"}else if readonly{"agent.settings.read"}else{"agent.settings.confirm"}))
+                .child(status_chip(if !allowed{"agent.settings.tool-blocked"}else if project{"research.project.scope"}else if workspace&&readonly{"workspace.review.scope"}else if name==litshop_research::public_search::TOOL_NAME{"research.public.action"}else if readonly{"agent.settings.read"}else{"agent.settings.confirm"}))
                 .child(control));
         }
         catalogue=catalogue.child(div().px_3().py_2().child(muted(i18n::text("agent.settings.tool-note"))));

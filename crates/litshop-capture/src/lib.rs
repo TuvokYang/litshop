@@ -3,6 +3,8 @@
 //! arbitrary URLs or interprets HTML/script. Files stay in the unit directory.
 pub mod literature_search;
 mod owner_connector;
+pub mod provider_handoff;
+pub mod acquisition;
 pub use owner_connector::{OwnerCapture, OwnerConnector, capture_scope_for_root};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::Engine;
@@ -541,6 +543,10 @@ fn credential_name(raw: &str) -> bool {
     ) || key.starts_with("x-amz-")
         || key.starts_with("x-goog-")
 }
+fn manual_provider_host(url: &Url)->bool {
+    let host=url.host_str().unwrap_or("").trim_end_matches('.');
+    host=="cnki.net"||host.ends_with(".cnki.net")||host=="ieee.org"||host.ends_with(".ieee.org")
+}
 fn public_capture_url(raw: &str) -> Option<String> {
     let mut url = Url::parse(raw).ok()?;
     if !matches!(url.scheme(), "http" | "https")
@@ -549,6 +555,30 @@ fn public_capture_url(raw: &str) -> Option<String> {
         || url.password().is_some()
     {
         return None;
+    }
+    // Provider delivery/auth URLs can contain undocumented query keys.
+    // Preserve only well-formed CNKI bibliographic coordinates; never
+    // preserve signed PDF paths or fragments. For generic web capture the
+    // existing known-credential redaction remains unchanged.
+    if manual_provider_host(&url) {
+        let host=url.host_str().unwrap_or("").trim_end_matches('.');
+        let cnki=host=="cnki.net"||host.ends_with(".cnki.net");
+        let direct_pdf=url.path().to_ascii_lowercase().ends_with(".pdf");
+        let mut kept=BTreeMap::<String, Option<String>>::new();
+        if cnki&&!direct_pdf {
+            for (key,value) in url.query_pairs(){
+                let key=key.to_ascii_lowercase();
+                if matches!(key.as_str(),"dbcode"|"dbname"|"filename"){
+                    let valid=!value.is_empty()&&value.len()<=128&&value.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'||b==b'-');
+                    kept.entry(key).and_modify(|v|*v=None).or_insert_with(||valid.then(||value.into_owned()));
+                }
+            }
+        }
+        url.set_query(None);url.set_fragment(None);
+        if direct_pdf {url.set_path("/");}
+        let entries=kept.into_iter().filter_map(|(k,v)|v.map(|v|(k,v))).collect::<Vec<_>>();
+        if !entries.is_empty(){url.query_pairs_mut().extend_pairs(entries);}
+        return Some(url.into());
     }
     let pairs = url
         .query_pairs()
@@ -818,6 +848,10 @@ fn new_capture_unit(
 /// Complete native unit staging: no partially imported HTML snapshot or title
 /// is committed when a resource fails validation or copying.
 pub fn capture(library: &mut Library, request: CaptureRequest) -> Result<String> {
+    capture_with_collection(library, request, None)
+}
+
+fn capture_with_collection(library: &mut Library, request: CaptureRequest, collection: Option<&provider_handoff::CaptureCollectionTarget>) -> Result<String> {
     ensure!(
         request.api_version == API_VERSION,
         "unsupported connector API version"
@@ -826,8 +860,10 @@ pub fn capture(library: &mut Library, request: CaptureRequest) -> Result<String>
         request.title.len() <= 16384,
         "capture title missing or oversized"
     );
+    let mut manual_provider=false;
     if let Some(url) = &request.url {
         let u = Url::parse(url)?;
+        manual_provider=manual_provider_host(&u);
         ensure!(
             matches!(u.scheme(), "http" | "https")
                 && u.username().is_empty()
@@ -880,6 +916,13 @@ pub fn capture(library: &mut Library, request: CaptureRequest) -> Result<String>
             return Ok(id.to_owned());
         }
     }
+    // Provider capture never accepts authenticated page
+    // markup in older clients. Fail rather than partially admitting a
+    // request with account/challenge UI or private form state.
+    if manual_provider{
+        ensure!(request.html.is_none()&&request.selection.is_none()&&request.resources.is_empty(),
+            "update the browser connector; provider capture accepts bibliographic metadata and accessible PDF only");
+    }
     let pdf_bytes=request.pdf.as_ref().map(decode_captured_pdf).transpose()?;
     let pdf_size=pdf_bytes.as_ref().map_or(0,Vec::len);
     ensure!(pdf_size + request.html.as_ref().map_or(0,String::len) <= MAX_TOTAL, "capture input exceeds 64 MiB");
@@ -895,6 +938,8 @@ pub fn capture(library: &mut Library, request: CaptureRequest) -> Result<String>
             // These access locators belong only to the browser fetch; even a
             // direct authenticated capture request must not persist them as CSL.
             if matches!(k.to_ascii_lowercase().as_str(), "citation_pdf_url" | "citation_fulltext_pdf_url") {continue;}
+            if manual_provider&&!matches!(k.as_str(),
+                "title"|"URL"|"type"|"author"|"DOI"|"ISBN"|"ISSN"|"PMID"|"arXiv"|"volume"|"issue"|"container-title"|"publisher"|"abstract"|"keyword"|"language"|"page"|"date"|"issued"){continue;}
             if !v.is_null()
                 && v.as_str().is_none_or(|s| !s.trim().is_empty())
                 && v.as_array().is_none_or(|a| !a.is_empty())
@@ -922,10 +967,9 @@ pub fn capture(library: &mut Library, request: CaptureRequest) -> Result<String>
     if metadata.get("type").is_none() {
         metadata["type"] = json!("webpage");
     }
-    let raw_url = metadata
-        .get("URL")
-        .and_then(Value::as_str)
-        .or(request.url.as_deref());
+    let raw_url = if manual_provider{request.url.as_deref()}else{
+        metadata.get("URL").and_then(Value::as_str).or(request.url.as_deref())
+    };
     let public = raw_url
         .and_then(public_capture_url)
         .or_else(|| request.url.as_deref().and_then(public_capture_url));
@@ -940,6 +984,9 @@ pub fn capture(library: &mut Library, request: CaptureRequest) -> Result<String>
         }
     }
     let mut record = csl_record(&metadata)?;
+    if let Some(collection)=collection {
+        collection.assign_initial_metadata(library,&mut record.metadata)?;
+    }
     if let (Some(id), Some(digest)) = (operation_id.as_ref(), request_sha.as_ref()) {
         record
             .metadata

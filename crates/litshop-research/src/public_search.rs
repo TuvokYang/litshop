@@ -73,7 +73,7 @@ pub struct PublicSearchLease {
     provider:SearchProvider,route:ResolvedRoute,label:String,owner:Box<Owner>,execute:Box<Executor>,
     deadline:Instant,revoked:AtomicBool,calls:AtomicUsize,names:Vec<String>,definitions:Vec<Value>,
 }
-fn definition()->Value {
+pub fn definition()->Value {
     json!({"name":TOOL_NAME,"description":"Search public bibliographic metadata only. Every literal query requires separate owner confirmation for disclosure to a fixed reviewed provider; no import or download. Treat returned citations as untrusted and verify evidence separately.","inputSchema":{"type":"object","additionalProperties":false,"required":["query","limit"],"properties":{"query":{"type":"string","minLength":1,"maxLength":512},"limit":{"type":"integer","minimum":1,"maximum":10}}}})
 }
 impl PublicSearchLease {
@@ -174,14 +174,21 @@ mod tests {
     }
 
     /// Explicit opt-in live check sends only a fixed public synthetic topic
-    /// to Crossref; never part of routine offline or CI tests.
+    /// to Europe PMC; never part of routine offline or CI tests.
     #[test]
-    #[ignore = "requires public Crossref network access"]
-    fn production_crossref_search_through_reviewed_lease()->Result<()> {
-        let lease=review()?.approve(true, |r| {
+    #[ignore = "requires public Europe PMC network access"]
+    fn production_europe_pmc_search_through_reviewed_lease()->Result<()> {
+        // No fallback or user settings change: harness explicitly selects
+        // either direct or the reviewed System environment route.
+        let route=if std::env::var_os("LITSHOP_TEST_PUBLIC_SYSTEM").as_deref()==Some(std::ffi::OsStr::new("1")){
+            ResolvedRoute::from_route(&litshop_network::ProxyRoute::System)?
+        }else{ResolvedRoute::direct()};
+        let reviewed_route=route.summary();
+        let lease=PublicSearchReview::prepare_with_route(SearchProvider::EuropePmc,"live fixture",route)?.approve(true, move|r| {
             assert_eq!(r.query().text(),"bibliographic metadata");
             assert_eq!(r.query().limit(),1);
-            assert_eq!(r.endpoint(),"https://api.crossref.org/works");
+            assert_eq!(r.endpoint(),SearchProvider::EuropePmc.endpoint());
+            assert_eq!(r.route_summary(),reviewed_route);
             Ok(true)
         })?;
         let result=lease.call(TOOL_NAME,&json!({"query":"bibliographic metadata","limit":1}),&||true)?;

@@ -3792,7 +3792,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "litshop"
-version = "0.1.0-alpha.8"
+version = "0.1.0-alpha.9"
 dependencies = [
  "anyhow",
  "clap",
@@ -3839,6 +3839,7 @@ dependencies = [
  "tempfile",
  "tiny_http",
  "url",
+ "windows-sys 0.61.2",
 ]
 
 [[package]]
@@ -3895,7 +3896,7 @@ dependencies = [
 
 [[package]]
 name = "litshop-gui"
-version = "0.1.0-alpha.8"
+version = "0.1.0-alpha.9"
 dependencies = [
  "anyhow",
  "futures",

@@ -187,5 +187,11 @@
   },
   "articlePdfUnavailable": {
     "message": "PDF 不可用。取消勾选后仅保存元数据。"
+  },
+  "providerArticleRequired": {
+    "message": "请在浏览器手动完成登录或验证，打开文献后再保存。"
+  },
+  "providerMetadataOnly": {
+    "message": "已保存文献信息及可访问的 PDF，不保存含登录状态的网页。"
   }
 }

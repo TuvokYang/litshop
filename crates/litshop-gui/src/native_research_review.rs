@@ -20,7 +20,7 @@ impl PendingWrite {
 
 // Every scalar/control survives presentation exactly; unlike a text preview
 // this cannot conceal a bidi suffix or zero-width character.
-fn exact_json(value: &serde_json::Value) -> String {
+pub(super) fn exact_json(value: &serde_json::Value) -> String {
     use std::fmt::Write;
     let serialized = serde_json::to_string_pretty(value).expect("JSON Value serializes");
     let mut out = String::with_capacity(serialized.len());
@@ -41,7 +41,7 @@ fn exact_json(value: &serde_json::Value) -> String {
     out
 }
 
-fn lines(text: &str, columns: usize) -> Vec<String> {
+pub(super) fn lines(text: &str, columns: usize) -> Vec<String> {
     let mut rows = Vec::new();
     for line in text.split('\n') {
         let mut row = String::new();

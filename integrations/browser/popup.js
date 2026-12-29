@@ -91,7 +91,12 @@ async function directPdfTab(tab){
   const digest=new Uint8Array(await crypto.subtle.digest('SHA-256',arr));const sha256=[...digest].map(x=>x.toString(16).padStart(2,'0')).join('');let binary='';for(let i=0;i<arr.length;i+=32768)binary+=String.fromCharCode(...arr.subarray(i,i+32768));
   // Never retain a credential-bearing download URL. In the direct-viewer
   // fallback, preserve the safe origin/path only; native metadata is minimal.
-  await sameTab();url.search='';const title=(url.pathname.split('/').pop()||'PDF').slice(0,4096);
+  await sameTab();url.search='';
+  const provider=/(?:^|\.)cnki\.net$/.test(url.hostname.replace(/\.$/,''))||/(?:^|\.)ieee\.org$/.test(url.hostname.replace(/\.$/,''));
+  // The direct viewer may have been opened at a signed delivery path. For
+  // these providers do not persist the path or use its opaque ID as a title.
+  const title=provider?'PDF':(url.pathname.split('/').pop()||'PDF').slice(0,4096);
+  if(provider)url.pathname='/';
   return {api_version:1,title,url:url.href,html:null,selection:null,metadata:{title,URL:url.href,type:'document'},resources:[],pdf:{mime:'application/pdf',sha256,data_base64:btoa(binary)},warnings:[]};
 }
 // Runs only after the user's explicit click, inside the current tab's isolated
@@ -101,7 +106,20 @@ async function collectPage(offline,expectedUrl=null,wantPdf=false,selectedArticl
   // connector round trip. Refuse a navigation race before collecting content.
   const capturedUrl=location.href;
   if(expectedUrl!==null&&new URL(expectedUrl).href!==new URL(capturedUrl).href)throw Error('The active page navigated before capture. Open the connector again on the intended page.');
-  const selectedText=globalThis.getSelection()?.toString().slice(0,256*1024)||null;
+  // On manually authenticated scholarly providers, never treat a sign-in/
+  // challenge page as a literature unit. This is a conservative capture gate,
+  // not CAPTCHA detection or verification automation.
+  const providerUrl=new URL(capturedUrl),providerHost=providerUrl.hostname.toLowerCase().replace(/\.$/,'');
+  const manualProvider=/(?:^|\.)cnki\.net$/.test(providerHost)||/(?:^|\.)ieee\.org$/.test(providerHost);
+  const directProviderPdf=(document.contentType||'').toLowerCase().split(';')[0]==='application/pdf';
+  if(manualProvider){
+    const challengeRoute=/(?:^|[./_-])(?:login|logon|signin|sign-in|sso|passport|oauth|captcha|challenge|verify|verification)(?:[./_-]|$)/i;
+    if(challengeRoute.test(providerHost+providerUrl.pathname)||document.querySelector('input[type="password"],input[autocomplete="one-time-code"]'))return {capture_error:'provider_article_required'};
+    // Never retain the authenticated site shell, account widgets, hidden
+    // delivery links or challenge markup as an offline snapshot.
+    offline=false;
+  }
+  const selectedText=manualProvider?null:globalThis.getSelection()?.toString().slice(0,256*1024)||null;
   const MAX_RESOURCE=16*1024*1024;let TOTAL=32*1024*1024,bytes=0,nextAsset=0;const deadline=Date.now()+60000;const warnings=[];const resources=[];const cache=new Map();
   // Bounded metadata-only capture uses the same conservative principles as the
   // native inert HTML importer. Highwire/DC/explicit page meta takes precedence;
@@ -122,6 +140,21 @@ async function collectPage(offline,expectedUrl=null,wantPdf=false,selectedArticl
   }
   if(pageUrl.hash&&/(?:token|secret|password|auth|session)=/i.test(pageUrl.hash))redacted=true;
   pageUrl.hash='';
+  if(manualProvider){
+    // CNKI detail URLs may carry stable bibliographic coordinates; retain
+    // only these strictly typed identifiers. Remove all other parameters
+    // (including unknown or signed access/session locators).
+    const cnki=/(?:^|\.)cnki\.net$/.test(providerHost);
+    for(const key of [...pageUrl.searchParams.keys()]){
+      const values=pageUrl.searchParams.getAll(key);
+      if(!cnki||!['dbname','dbcode','filename'].includes(key.toLowerCase())||values.length!==1||!/^[A-Za-z0-9_-]{1,128}$/.test(values[0])){
+        pageUrl.searchParams.delete(key);redacted=true;
+      }
+    }
+  }
+  if(manualProvider&&directProviderPdf){
+    pageUrl.pathname='/';pageUrl.search='';redacted=true;
+  }
   const publicUrl=pageUrl.href;
   if(redacted)warnings.push('Credential-like URL parameters were omitted from bibliographic metadata.');
   const nameText=value=>{
@@ -272,6 +305,13 @@ async function collectPage(offline,expectedUrl=null,wantPdf=false,selectedArticl
   const fields={ISBN:meta('citation_isbn')||compact(ld.isbn)||firstIdentifier(ids('ISBN'),'ISBN'),ISSN:meta('citation_issn')||compact(ld.issn),PMID:meta('citation_pmid')||firstIdentifier(ids('PMID'),'PMID'),arXiv:meta('citation_arxiv_id')||firstIdentifier(ids('arXiv'),'arXiv'),volume:meta('citation_volume')||compact(String(ld.volumeNumber??'')),issue:meta('citation_issue')||compact(String(ld.issueNumber??'')),'container-title':meta('citation_journal_title','prism.publicationname')||compact(ld.isPartOf?.name),publisher:meta('citation_publisher','dc.publisher')||compact(ld.publisher?.name)||compact(ld.publisher),abstract:meta('description','og:description')||compact(ld.description),keyword:meta('keywords')||(Array.isArray(ld.keywords)?ld.keywords.map(compact).filter(Boolean).join('; '):compact(ld.keywords)),language:document.documentElement.lang||compact(ld.inLanguage)};
   for(const[k,v]of Object.entries(fields))if(v)metadata[k]=v;
   if(meta('citation_journal_title'))metadata.type='article-journal';else if(metadata.ISBN)metadata.type='book';else if(typeOf(ld)[0]&&typeOf(ld)[1]!=='webpage')metadata.type=typeOf(ld)[1];
+  if(manualProvider&&!directProviderPdf){
+    const explicitScholarly=!!meta('citation_title')&&(!!meta('citation_author','citation_doi','citation_journal_title','citation_isbn','citation_issn')||!!metadata.DOI);
+    const structuredScholarly=articles.includes(ld)&&typeOf(ld)[0]>=8&&!!articleTitle(ld)&&(!!metadata.DOI||!!authors.length)&&
+      (matchesUrl.includes(ld)||matchesTitle.includes(ld));
+    const dcScholarly=!!meta('dc.title','dcterms.title')&&!!metadata.DOI&&!!authors.length;
+    if(!explicitScholarly&&!structuredScholarly&&!dcScholarly)return {capture_error:'provider_article_required'};
+  }
   const sp=meta('citation_firstpage'),ep=meta('citation_lastpage');if(sp)metadata.page=ep?`${sp}-${ep}`:sp;else if(ld.pagination)metadata.page=compact(String(ld.pagination));
   // Keep the complete bibliographic date. The native capture parser is the
   // single authority for exact dates, ranges, circa and literal uncertainty,
@@ -306,6 +346,8 @@ async function collectPage(offline,expectedUrl=null,wantPdf=false,selectedArticl
       }catch{warnings.push('pdf_unavailable');}
     }else warnings.push('pdf_unavailable');
   }
+  if(manualProvider&&directProviderPdf&&!pdf)return {capture_error:'provider_article_required'};
+  if(manualProvider)warnings.push('provider_metadata_only');
   let html=null;
   if(offline&&!((document.contentType||'').toLowerCase().split(';')[0]==='application/pdf'||new URL(capturedUrl).pathname.toLowerCase().endsWith('.pdf'))){
     // A detached clone still belongs to the live page document: assigning a
@@ -409,7 +451,12 @@ byId('save').addEventListener('click',()=>runAction(async()=>{
     if(picked&&(tab.id!==articlePicker.tabId||tab.url!==articlePicker.url)){clearArticlePicker();throw Error(msg('articleChanged','Article list changed. Open the connector again.'));}
     if(wantPdf&&info.pdf_capture!==true)throw Error('Update the native connector for PDF capture');
     try{const results=await api.scripting.executeScript({target:{tabId:tab.id},func:collectPage,args:picked?[false,tab.url,wantPdf,JSON.stringify(picked)]:[offline,tab.url,wantPdf]});data=results[0]?.result;if(!data)throw Error('Browser returned no page');}
-    catch(e){if(picked||!wantPdf)throw e;try{data=await directPdfTab(tab);}catch{
+    catch(e){if(picked||!wantPdf)throw e;const u=new URL(tab.url);const manualProvider=/(?:^|\.)cnki\.net$/.test(u.hostname.replace(/\.$/,''))||/(?:^|\.)ieee\.org$/.test(u.hostname.replace(/\.$/,''));
+      // Do not refetch an ordinary authenticated provider page just because
+      // its content script failed, and do not fabricate inaccessible PDF metadata.
+      if(manualProvider&&!u.pathname.toLowerCase().endsWith('.pdf'))throw Error(msg('providerArticleRequired','Open the article after manual sign-in/verification, then Save.'));
+      try{data=await directPdfTab(tab);}catch{
+      if(manualProvider)throw Error(msg('providerArticleRequired','Open the article after manual sign-in/verification, then Save.'));
       // A protected PDF viewer can deny both scripting and PDF fetch. Keep
       // minimal safe visibly selected PDF metadata only, not a guessed URL.
       const current=await api.tabs.get(tab.id);const url=new URL(tab.url);if(current?.url!==tab.url||!url.pathname.toLowerCase().endsWith('.pdf')||url.username||url.password)throw e;url.search='';url.hash='';const title=(url.pathname.split('/').pop()||'PDF').slice(0,4096);data={api_version:1,title,url:url.href,html:null,selection:null,metadata:{title,URL:url.href,type:'document'},resources:[],warnings:['pdf_unavailable']};
@@ -418,6 +465,7 @@ byId('save').addEventListener('click',()=>runAction(async()=>{
     if(picked&&data.capture_error==='article_pdf_unavailable')throw Error(msg('articlePdfUnavailable','Selected PDF unavailable. Uncheck PDF to save metadata only.'));
     if(picked){const {associated_pdf,...expected}=picked;const {pdf,...actual}=data;if(data.capture_error||JSON.stringify(actual)!==JSON.stringify(expected)||!!pdf!==wantPdf){clearArticlePicker();throw Error(msg('articleChanged','Article list changed. Open the connector again.'));}}
     if(data.capture_error==='ambiguous_articles'){if(showArticlePicker(tab,data.capture_candidates)){status(msg('chooseArticleHint','Select an article, then Save.'));return;}throw Error(msg('ambiguousArticles','Multiple articles found. Open the intended article and save again.'));}
+    if(data.capture_error==='provider_article_required')throw Error(msg('providerArticleRequired','Open the article after manual sign-in/verification, then Save.'));
     if(data.capture_error)throw Error('Browser returned no page');
     warnings=data.warnings||[];delete data.warnings;
   }
@@ -437,7 +485,7 @@ byId('save').addEventListener('click',()=>runAction(async()=>{
   status('Saving literature unit…');
   const result=await localRequest('capture',c,{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({...data,operation_id,expected_capture_scope:info.capture_scope})});
   if(result.api_version!==1||result.capture_scope!==info.capture_scope||result.unit_id!==operation_id)throw Error('Save response identity could not be verified. Check previous save before resubmitting.');
-  await clearPending();clearArticlePicker();const omissions=warnings.filter(w=>w!=='pdf_unavailable').length;status(msg('saved',`Saved ${result.unit_id}`,result.unit_id)+(data.pdf?'\n'+msg('pdfSaved','PDF saved'):warnings.includes('pdf_unavailable')?'\n'+msg('pdfUnavailable','PDF unavailable; metadata saved'):'')+(omissions?'\n'+msg('resourceOmissions',`${omissions} resources unavailable, omitted or redacted`,String(omissions)):''));
+  await clearPending();clearArticlePicker();const omissions=warnings.filter(w=>w!=='pdf_unavailable'&&w!=='provider_metadata_only').length;status(msg('saved',`Saved ${result.unit_id}`,result.unit_id)+(data.pdf?'\n'+msg('pdfSaved','PDF saved'):warnings.includes('pdf_unavailable')?'\n'+msg('pdfUnavailable','PDF unavailable; metadata saved'):'')+(warnings.includes('provider_metadata_only')?'\n'+msg('providerMetadataOnly','Provider capture saved bibliographic metadata and any accessible PDF, without authenticated page markup.'):'')+(omissions?'\n'+msg('resourceOmissions',`${omissions} resources unavailable, omitted or redacted`,String(omissions)):''));
 }));
 // If persistent storage is unreadable, the pending retry identity is unknown.
 // Fail closed rather than allowing a new duplicate capture. Reopen to retry.

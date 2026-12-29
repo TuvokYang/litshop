@@ -28,9 +28,11 @@ impl ProjectBinding {
 pub(super) struct SessionReview{
     pub(super) mode:ResearchMode,
     pub(super) binding:Option<ProjectBinding>,
+    pub(super) public_context:Option<ProjectBinding>,
     literature:Option<ResearchGrantReview>,
     project:Option<StudyToolReview>,
     workspace:Option<StudyWorkspaceToolReview>,
+    public:Option<litshop_research::public_search::PublicSearchReview>,
     pub(super) prompt:String,
     project_disclosure:Option<Value>,
     workspace_disclosure:Option<Value>,
@@ -40,6 +42,7 @@ impl SessionReview{
         let mut defs=self.literature.as_ref().map(ResearchGrantReview::tool_definitions).unwrap_or_default();
         if let Some(project)=&self.project {defs.extend_from_slice(project.tool_definitions());}
         if let Some(workspace)=&self.workspace {defs.extend_from_slice(workspace.tool_definitions());}
+        if self.public.is_some(){defs.push(litshop_research::public_search::definition());}
         defs
     }
     pub(super) fn owner_scope(&self,mode:ResearchMode)->Result<Value>{
@@ -66,15 +69,17 @@ impl SessionReview{
             "tools":g.tool_names()
         }))
     }
+    pub(super) fn public_provider(&self)->Option<litshop_capture::literature_search::SearchProvider>{self.public.as_ref().map(|p|p.provider())}
+    pub(super) fn owner_public(&self)->Option<Value>{self.public.as_ref().map(|p|json!({"provider":p.provider().label(),"endpoint":p.endpoint(),"network_route":p.route_summary(),"max_calls":p.max_calls(),"per_query_confirmation":true,"lease_minutes":30,"query_limit":512,"result_limit":10}))}
     pub(super) fn has_workspace(&self)->bool{self.workspace.is_some()}
     pub(super) fn approve(self,host:Option<&ResearchHost>)->Result<ResearchSessionLease>{
         anyhow::ensure!(self.workspace.is_none(),i18n::text("workspace.review.required"));
-        self.approve_inner(host,None)
+        self.approve_with_reviewers(host,None,None)
     }
     pub(super) fn approve_with_workspace(self,host:Option<&ResearchHost>,reviewer:workspace_review_ui::WorkspaceReviewer)->Result<ResearchSessionLease>{
-        self.approve_inner(host,Some(reviewer))
+        self.approve_with_reviewers(host,Some(reviewer),None)
     }
-    fn approve_inner(self,host:Option<&ResearchHost>,reviewer:Option<workspace_review_ui::WorkspaceReviewer>)->Result<ResearchSessionLease>{
+    pub(super) fn approve_with_reviewers(self,host:Option<&ResearchHost>,reviewer:Option<workspace_review_ui::WorkspaceReviewer>,public_reviewer:Option<workspace_review_ui::PublicReviewer>)->Result<ResearchSessionLease>{
         // Consume each exact review before constructing one dispatch
         // authority. A failed later approval leaves no externally usable
         // lease. Workspace root lock is retained by the provider, never
@@ -85,7 +90,8 @@ impl SessionReview{
             let callback=reviewer.context(i18n::text("workspace.review.required"))?;
             g.approve(true,move |review|callback(review))
         }).transpose()?;
-        ResearchSessionLease::with_workspace(literature,project,workspace)
+        let public=self.public.map(|g|{let callback=public_reviewer.context(i18n::text("research.public.required"))?;g.approve(true,move|r|callback(r))}).transpose()?;
+        ResearchSessionLease::with_public_search(literature,project,workspace,public)
     }
 }
 
@@ -164,7 +170,11 @@ impl GrantPreparation {
         let scope=self.binding.scope;
         let context=&self.binding.context;
         let label=format!("Research {}",self.binding.local_id);
-        let mut combined=SessionReview{mode,binding:self.binding.project.clone(),literature:None,project:None,workspace:None,prompt:String::new(),project_disclosure:None,workspace_disclosure:None};
+        let mut combined=SessionReview{mode,binding:self.binding.project.clone(),public_context:self.binding.public_context.clone(),literature:None,project:None,workspace:None,public:None,prompt:String::new(),project_disclosure:None,workspace_disclosure:None};
+        if let Some(provider)=self.binding.public_search{
+            anyhow::ensure!(profile.allows_research(mode.write(),mode.xml(),false)&&profile.tool_ceiling().contains(litshop_research::public_search::TOOL_NAME),i18n::text("agent.settings.policy-denied"));
+            combined.public=Some(litshop_research::public_search::PublicSearchReview::prepare(provider,&label)?);
+        }
         if let Some(binding)=&self.binding.project{
             // A project intersection is never a whole-library permission,
             // even when the user chooses all currently attached references.
@@ -176,6 +186,7 @@ impl GrantPreparation {
             let review=if names.is_empty(){StudyToolReview::prepare_scope_only(&project,&label)?}
                 else{StudyToolReview::prepare(&project,&label,&names)?};
             anyhow::ensure!(review.snapshot()==snapshot,i18n::text("research.project.stale"));
+            anyhow::ensure!(scope!=ResearchScopeChoice::PublicOnly,i18n::text("research.public.required"));
             if scope!=ResearchScopeChoice::ProjectOnly{
                 let literature_names=allowed_literature_tools(profile,mode,false)?;
                 if !literature_names.is_empty(){
@@ -205,9 +216,12 @@ impl GrantPreparation {
         }else{
             anyhow::ensure!(!self.binding.workspace,i18n::text("research.project.required"));
             anyhow::ensure!(scope!=ResearchScopeChoice::ProjectOnly,i18n::text("research.project.required"));
-            let host=self.host.as_ref().context(i18n::text("research.service-required"))?;
-            let names=effective_tool_names(profile,mode,scope==ResearchScopeChoice::Library)?;
-            combined.literature=Some(host.prepare_restricted(mode.write(),&label,scope.request(context)?,&names)?);
+            if scope==ResearchScopeChoice::PublicOnly{anyhow::ensure!(combined.public.is_some(),i18n::text("research.public.required"));}
+            else{
+                let names=effective_tool_names(profile,mode,scope==ResearchScopeChoice::Library)?;
+                let host=self.host.as_ref().context(i18n::text("research.service-required"))?;
+                combined.literature=Some(host.prepare_restricted(mode.write(),&label,scope.request(context)?,&names)?);
+            }
         }
         anyhow::ensure!(!combined.definitions().is_empty(),i18n::text("agent.settings.tool-empty"));
         // Reject excessively large disclosures before the foreground begins
@@ -267,13 +281,12 @@ impl AgentWindow {
         // A stale draft keeps the old identity visible and cannot approve
         // another project on its behalf. Invalidate a pending preparation
         // only when it actually carries that draft, not unrelated reviews.
-        let pending=self.launch_review_job.as_ref().is_some_and(|j|!j.invalidated()&&j.binding.project.as_ref().is_some_and(|p|current.as_ref()!=Some(p)))
-            || self.grant_review.as_ref().is_some_and(|g|g.binding.as_ref().is_some_and(|p|current.as_ref()!=Some(p)));
+        let pending=self.launch_review_job.as_ref().is_some_and(|j|!j.invalidated()&&(j.binding.project.as_ref().is_some_and(|p|current.as_ref()!=Some(p))||(j.binding.public_search.is_some()&&j.binding.public_context!=current)))
+            || self.grant_review.as_ref().is_some_and(|g|g.binding.as_ref().is_some_and(|p|current.as_ref()!=Some(p))||(g.public_provider().is_some()&&g.public_context!=current));
         if pending{self.clear_review();self.error=Some(i18n::text("research.project.stale").into());}
         let mut changed=pending;
         for c in self.conversations.values_mut(){
-            if c.research_lease.as_ref().is_some_and(|l|l.has_project())&&
-                c.project_binding.as_ref().is_some_and(|p|current.as_ref()!=Some(p)){
+            if c.research_lease.as_ref().is_some_and(|l| (l.has_project()&&c.project_binding.as_ref().is_some_and(|p|current.as_ref()!=Some(p)))||(l.has_public_search()&&c.public_context!=current)){
                 self.workspace_reviews.deny_session(&format!("Research {}",c.id));
                 c.revoke_research();changed=true;
             }
@@ -286,6 +299,28 @@ impl AgentWindow {
 mod tests{
     use super::*;
     use litshop_research::study_project::{LiteratureSnapshot,ReferenceEvent,ReferenceVersion,StudyReference};
+    #[test]
+    fn public_only_profile_grant_never_implies_local_access()->Result<()>{
+        use litshop_capture::literature_search::SearchProvider;
+        let dir=tempfile::tempdir()?;
+        let mut profile=AgentProfile::new("Fixture".into(),dir.path().join("agent"))?;
+        profile.research_access=ResearchAccess::Read;
+        let mut binding=LaunchReviewBinding{local_id:"public".into(),profile,mode:ResearchMode::NativeRead,
+            scope:ResearchScopeChoice::PublicOnly,project:None,workspace:false,public_search:Some(SearchProvider::Crossref),public_context:None,
+            context:ResearchContext::default(),test:false,history:None};
+        let prepare=|binding:LaunchReviewBinding|GrantPreparation{binding,project_snapshot:None,library_root:dir.path().into(),host:None}.prepare();
+        assert!(prepare(binding.clone()).is_err());
+        binding.profile.research_tools=Some(BTreeSet::from([litshop_research::public_search::TOOL_NAME.to_owned()]));
+        let review=prepare(binding.clone())?;
+        assert_eq!(review.definitions().len(),1);
+        assert_eq!(review.owner_public().unwrap()["endpoint"],"https://api.crossref.org/works");
+        assert!(review.owner_scope(ResearchMode::NativeRead)?["library_scope"].is_null());
+        assert!(review.approve(None).is_err());
+        let grant=prepare(binding)?.approve_with_reviewers(None,None,Some(Arc::new(|_|Ok(false))))?;
+        assert!(grant.has_public_search()&&!grant.has_project()&&!grant.has_workspace());
+        assert!(grant.call_tool("search_public_literature",&json!({"query":"owner denies","limit":1})).is_err());
+        Ok(())
+    }
     fn snapshot()->StudySnapshot {
         let reference=|id:&str,status:ReferenceStatus,title:&str|StudyReference{
             id:id.into(),history:vec![ReferenceVersion{generation:1,status,event:ReferenceEvent::Link,literature:LiteratureSnapshot{
@@ -338,7 +373,7 @@ mod tests{
         // No library-host access for metadata-only; no whole-library permission.
         assert!(!profile.allow_library_scope);
         let binding=LaunchReviewBinding{local_id:"1".into(),profile:profile.clone(),mode:ResearchMode::XmlRead,scope:ResearchScopeChoice::ProjectOnly,
-            project:Some(ProjectBinding::from_snapshot(project.root(),&current)),workspace:false,context:ResearchContext::default(),test:false,history:None};
+            project:Some(ProjectBinding::from_snapshot(project.root(),&current)),workspace:false,public_search:None,public_context:None,context:ResearchContext::default(),test:false,history:None};
         let meta=GrantPreparation{binding:binding.clone(),project_snapshot:Some(current.clone()),library_root:library_path.clone(),host:None}.prepare()?;
         let owner=meta.owner_project()?.unwrap();
         assert_eq!(owner["generation"],current.generation);

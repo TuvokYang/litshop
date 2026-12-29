@@ -1,4 +1,192 @@
 {
+  "acquisition.open": {
+    "compact": "Acquire",
+    "full": "Search and acquire literature"
+  },
+  "acquisition.provider.crossref": {
+    "compact": "Crossref",
+    "full": "Crossref"
+  },
+  "acquisition.provider.ieee": {
+    "compact": "IEEE",
+    "full": "IEEE · Crossref"
+  },
+  "acquisition.provider.pmc": {
+    "compact": "PMC",
+    "full": "Europe PMC"
+  },
+  "acquisition.provider.arxiv": {
+    "compact": "arXiv",
+    "full": "arXiv"
+  },
+  "acquisition.provider.cnki": {
+    "compact": "CNKI",
+    "full": "CNKI · Browser"
+  },
+  "acquisition.provider.xplore": {
+    "compact": "IEEE",
+    "full": "IEEE Xplore · Browser"
+  },
+  "acquisition.query": {
+    "compact": "Query",
+    "full": "Title, DOI, keywords"
+  },
+  "acquisition.collection.filter": {
+    "compact": "Filter",
+    "full": "Find folder"
+  },
+  "acquisition.collection.all": {
+    "compact": "Library",
+    "full": "All Library (unclassified)"
+  },
+  "acquisition.collection.required": {
+    "compact": "Folder",
+    "full": "Select a collection"
+  },
+  "acquisition.review.bound": {
+    "compact": "Large",
+    "full": "Review exceeds the exact display limit"
+  },
+  "acquisition.stale": {
+    "compact": "Expired",
+    "full": "Library or collection has changed. Reopen the dialog."
+  },
+  "acquisition.busy": {
+    "compact": "Busy",
+    "full": "An operation is running"
+  },
+  "acquisition.worker.failed": {
+    "compact": "Failed",
+    "full": "Background operation failed"
+  },
+  "acquisition.cancelled": {
+    "compact": "Stopped",
+    "full": "Cancelled"
+  },
+  "acquisition.cancelling": {
+    "compact": "Cancel",
+    "full": "Cancelling…"
+  },
+  "acquisition.saved": {
+    "compact": "Saved",
+    "full": "Literature saved"
+  },
+  "acquisition.manual": {
+    "compact": "Manual",
+    "full": "Search in the official browser. Complete login or verification manually."
+  },
+  "acquisition.capture.ready": {
+    "compact": "Ready",
+    "full": "Browser capture connected"
+  },
+  "acquisition.capture.instructions": {
+    "compact": "Capture",
+    "full": "Use the installed Litshop extension to save the intended article."
+  },
+  "acquisition.copy.query": {
+    "compact": "Copy",
+    "full": "Copy search query"
+  },
+  "acquisition.open.browser": {
+    "compact": "Open",
+    "full": "Open official website"
+  },
+  "acquisition.capture": {
+    "compact": "Connect",
+    "full": "Connect browser capture to the selected collection"
+  },
+  "acquisition.copy.token": {
+    "compact": "Token",
+    "full": "Copy connector token"
+  },
+  "acquisition.search": {
+    "compact": "Search",
+    "full": "Search metadata"
+  },
+  "acquisition.results": {
+    "compact": "Results",
+    "full": "Results"
+  },
+  "acquisition.searching": {
+    "compact": "Search",
+    "full": "Searching…"
+  },
+  "acquisition.empty": {
+    "compact": "Empty",
+    "full": "No matching records"
+  },
+  "acquisition.start": {
+    "compact": "Search",
+    "full": "Search for literature"
+  },
+  "acquisition.select": {
+    "compact": "Select",
+    "full": "Select a result"
+  },
+  "acquisition.metadata": {
+    "compact": "Metadata",
+    "full": "Metadata only"
+  },
+  "acquisition.pdf": {
+    "compact": "PDF",
+    "full": "Verified public PDF"
+  },
+  "acquisition.pdf.unavailable": {
+    "compact": "NoPDF",
+    "full": "No verified public PDF"
+  },
+  "acquisition.preview": {
+    "compact": "Preview",
+    "full": "Review selected literature"
+  },
+  "acquisition.final.review": {
+    "compact": "Review",
+    "full": "Final acquisition review"
+  },
+  "acquisition.review.remaining": {
+    "compact": "Review",
+    "full": "Review all rows to confirm"
+  },
+  "acquisition.preparing": {
+    "compact": "Prepare",
+    "full": "Preparing exact preview…"
+  },
+  "acquisition.downloading": {
+    "compact": "Download",
+    "full": "Downloading verified public PDF…"
+  },
+  "acquisition.publishing": {
+    "compact": "Save",
+    "full": "Saving literature…"
+  },
+  "acquisition.cancel": {
+    "compact": "Cancel",
+    "full": "Cancel"
+  },
+  "acquisition.close": {
+    "compact": "Close",
+    "full": "Close"
+  },
+  "acquisition.back": {
+    "compact": "Back",
+    "full": "Back"
+  },
+  "acquisition.review": {
+    "compact": "Review",
+    "full": "Review metadata and destination"
+  },
+  "acquisition.download": {
+    "compact": "Download",
+    "full": "Approve verified public download"
+  },
+  "acquisition.stage": {
+    "compact": "Prepare",
+    "full": "Prepare metadata acquisition"
+  },
+  "acquisition.save": {
+    "compact": "Save",
+    "full": "Confirm and save literature"
+  },
   "operation.review-first": {
     "compact": "Review",
     "full": "Complete the pending authorization review first."
@@ -8550,5 +8738,33 @@
   "study.task.granted-scope-value": {
     "compact": "Scope",
     "full": "Only these exact reviewed native tools are granted for one attempt. Project and literature are read-only; workspace mutations require separate approval. Direct ACP filesystem, terminal and MCP are disabled. Temporary working directory is not an OS sandbox."
+  },
+  "research.public.scope": {
+    "full": "Public literature search",
+    "compact": "Public"
+  },
+  "research.scope.public-only": {
+    "full": "Public literature only",
+    "compact": "Public"
+  },
+  "research.public.action": {
+    "full": "Approve query disclosure",
+    "compact": "Review"
+  },
+  "research.public.required": {
+    "full": "Independent public search grant required",
+    "compact": "Grant"
+  },
+  "research.public.provider": {
+    "full": "Search provider",
+    "compact": "Provider"
+  },
+  "research.public.destination": {
+    "full": "Destination",
+    "compact": "Destination"
+  },
+  "research.public.disclosure": {
+    "full": "The exact query and limit are sent to this provider, which may log the request. No local notes or attachments are sent automatically.",
+    "compact": "Disclosure"
   }
 }

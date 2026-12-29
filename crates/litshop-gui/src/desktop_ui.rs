@@ -827,6 +827,11 @@ impl Workbench {
                 .child(ds::action("desktop-collection-search-bar","search",crate::i18n::action("desktop-collection-search-bar"),false).on_click(cx.listener(|this,_,window,cx|{if let Err(e)=this.open_operation(OperationKind::Search,window,cx){this.report(Err(e),"");}cx.notify();})))))
             .child(new_menu)
             .child(import_menu)
+            .children((!reading).then(||ds::action("literature-online-search","download",crate::i18n::action("acquisition.open"),true)
+                .on_click(cx.listener(|this,_,window,cx|{
+                    if let Err(error)=this.open_literature_search(window,cx){this.report(Err(error),"");}
+                    cx.notify();
+                }))))
             .child(export_menu)
             .child(ds::action("desktop-attach-bar","attachment",crate::i18n::action("desktop-attach-bar"),false).on_click(cx.listener(|this,_,window,cx|{if let Err(e)=this.pick_paths(crate::file_picker::Request::files(),window,cx,|this,paths,_,cx|this.add_attachments(paths,cx)){this.report(Err(e),"");cx.notify();}})))
             .child(ds::action("desktop-note-bar","note",crate::i18n::action("desktop-note-bar"),false).on_click(cx.listener(|this,_,window,cx|{if let Err(e)=this.open_rich_note(None,window,cx){this.report(Err(e),"");}cx.notify();})))

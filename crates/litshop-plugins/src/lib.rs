@@ -7,6 +7,7 @@ mod agent_home;
 mod workspace_wire;
 mod public_search_wire;
 pub mod agent_catalog;
+pub mod mcp_client;
 pub mod agent_installer;
 #[cfg(target_os = "linux")]
 pub mod managed_workspace;

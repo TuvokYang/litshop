@@ -1,4 +1,192 @@
 {
+  "acquisition.open": {
+    "compact": "获取",
+    "full": "在线检索与获取文献"
+  },
+  "acquisition.provider.crossref": {
+    "compact": "索引",
+    "full": "Crossref"
+  },
+  "acquisition.provider.ieee": {
+    "compact": "索引",
+    "full": "IEEE · Crossref"
+  },
+  "acquisition.provider.pmc": {
+    "compact": "医学",
+    "full": "Europe PMC"
+  },
+  "acquisition.provider.arxiv": {
+    "compact": "预印",
+    "full": "arXiv"
+  },
+  "acquisition.provider.cnki": {
+    "compact": "知网",
+    "full": "知网 · 浏览器"
+  },
+  "acquisition.provider.xplore": {
+    "compact": "期刊",
+    "full": "IEEE Xplore · 浏览器"
+  },
+  "acquisition.query": {
+    "compact": "检索",
+    "full": "标题、DOI、关键词"
+  },
+  "acquisition.collection.filter": {
+    "compact": "筛选",
+    "full": "查找文献分类"
+  },
+  "acquisition.collection.all": {
+    "compact": "全部",
+    "full": "全部文献（不分类）"
+  },
+  "acquisition.collection.required": {
+    "compact": "分类",
+    "full": "选择文献分类"
+  },
+  "acquisition.review.bound": {
+    "compact": "超限",
+    "full": "审阅内容超过完整展示限制"
+  },
+  "acquisition.stale": {
+    "compact": "过期",
+    "full": "文献库或分类已变更，请重新打开窗口。"
+  },
+  "acquisition.busy": {
+    "compact": "忙碌",
+    "full": "正在处理其他操作"
+  },
+  "acquisition.worker.failed": {
+    "compact": "失败",
+    "full": "后台任务失败"
+  },
+  "acquisition.cancelled": {
+    "compact": "取消",
+    "full": "已取消"
+  },
+  "acquisition.cancelling": {
+    "compact": "取消",
+    "full": "正在取消…"
+  },
+  "acquisition.saved": {
+    "compact": "完成",
+    "full": "文献已保存"
+  },
+  "acquisition.manual": {
+    "compact": "手动",
+    "full": "在官方网页检索，手动完成登录或验证。"
+  },
+  "acquisition.capture.ready": {
+    "compact": "就绪",
+    "full": "浏览器采集已连接"
+  },
+  "acquisition.capture.instructions": {
+    "compact": "采集",
+    "full": "在目标文献页面使用已安装的 Litshop 浏览器插件保存。"
+  },
+  "acquisition.copy.query": {
+    "compact": "复制",
+    "full": "复制检索词"
+  },
+  "acquisition.open.browser": {
+    "compact": "打开",
+    "full": "打开官方网站"
+  },
+  "acquisition.capture": {
+    "compact": "连接",
+    "full": "连接浏览器采集到指定分类"
+  },
+  "acquisition.copy.token": {
+    "compact": "令牌",
+    "full": "复制连接令牌"
+  },
+  "acquisition.search": {
+    "compact": "检索",
+    "full": "检索元数据"
+  },
+  "acquisition.results": {
+    "compact": "结果",
+    "full": "检索结果"
+  },
+  "acquisition.searching": {
+    "compact": "检索",
+    "full": "正在检索…"
+  },
+  "acquisition.empty": {
+    "compact": "无果",
+    "full": "未找到匹配文献"
+  },
+  "acquisition.start": {
+    "compact": "检索",
+    "full": "检索文献"
+  },
+  "acquisition.select": {
+    "compact": "选择",
+    "full": "选择文献条目"
+  },
+  "acquisition.metadata": {
+    "compact": "条目",
+    "full": "仅文献元数据"
+  },
+  "acquisition.pdf": {
+    "compact": "全文",
+    "full": "经核验的公开 PDF"
+  },
+  "acquisition.pdf.unavailable": {
+    "compact": "缺文",
+    "full": "无已核验的公开 PDF"
+  },
+  "acquisition.preview": {
+    "compact": "预览",
+    "full": "审阅选中的文献"
+  },
+  "acquisition.final.review": {
+    "compact": "审阅",
+    "full": "最终获取审阅"
+  },
+  "acquisition.review.remaining": {
+    "compact": "审阅",
+    "full": "审阅全部内容后确认"
+  },
+  "acquisition.preparing": {
+    "compact": "准备",
+    "full": "正在准备审阅…"
+  },
+  "acquisition.downloading": {
+    "compact": "下载",
+    "full": "正在下载公开 PDF…"
+  },
+  "acquisition.publishing": {
+    "compact": "保存",
+    "full": "正在保存文献…"
+  },
+  "acquisition.cancel": {
+    "compact": "取消",
+    "full": "取消"
+  },
+  "acquisition.close": {
+    "compact": "关闭",
+    "full": "关闭"
+  },
+  "acquisition.back": {
+    "compact": "返回",
+    "full": "返回"
+  },
+  "acquisition.review": {
+    "compact": "审阅",
+    "full": "审阅元数据及目标分类"
+  },
+  "acquisition.download": {
+    "compact": "下载",
+    "full": "确认下载公开 PDF"
+  },
+  "acquisition.stage": {
+    "compact": "准备",
+    "full": "确认准备文献元数据"
+  },
+  "acquisition.save": {
+    "compact": "保存",
+    "full": "确认保存文献"
+  },
   "operation.review-first": {
     "compact": "审阅",
     "full": "请先完成待处理的授权审阅。"
@@ -8550,5 +8738,33 @@
   "study.task.granted-scope-value": {
     "compact": "范围",
     "full": "只为本次任务授予精确审查的原生工具。项目与文献只读；工作区变更需单独授权。禁止 ACP 直接文件、终端和 MCP；临时工作目录不是操作系统沙箱。"
+  },
+  "research.public.scope": {
+    "full": "公共检索",
+    "compact": "检索"
+  },
+  "research.scope.public-only": {
+    "full": "仅公共文献",
+    "compact": "公网"
+  },
+  "research.public.action": {
+    "full": "确认发送查询",
+    "compact": "确认"
+  },
+  "research.public.required": {
+    "full": "需要单独授权公共检索",
+    "compact": "授权"
+  },
+  "research.public.provider": {
+    "full": "检索来源",
+    "compact": "来源"
+  },
+  "research.public.destination": {
+    "full": "发送地址",
+    "compact": "地址"
+  },
+  "research.public.disclosure": {
+    "full": "查询文本及数量将发往指定服务，对方可能记录请求。不会自动发送本地笔记或附件。",
+    "compact": "披露"
   }
 }

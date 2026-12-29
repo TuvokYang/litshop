@@ -755,6 +755,8 @@ impl AgentWindow {
                 test: false,
                 history: None,
                 workspace,
+                public_search:None,
+                public_context:None,
             };
             Some((
                 project_review::GrantPreparation {

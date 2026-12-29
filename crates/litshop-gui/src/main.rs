@@ -34,6 +34,7 @@ mod rich_ui;
 mod note_backlink_ui;
 mod services_ui;
 mod browser_connector_ui;
+mod literature_search_ui;
 mod stable_organization;
 mod sync_recovery_ui;
 mod maintenance_ui;
