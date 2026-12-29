@@ -21,4 +21,5 @@ cssparser = "=0.38.0"
 tiny_http = "0.12"
 biblatex = "0.12"
 litshop-core = { path="../litshop-core" }
+litshop-network = { path="../litshop-network" }
 quick-xml = "=0.38.4"

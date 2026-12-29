@@ -1,6 +1,7 @@
 //! Independent capture/import connector. Browser content is supplied by the
 //! user's explicit extension action; the native connector never fetches
 //! arbitrary URLs or interprets HTML/script. Files stay in the unit directory.
+pub mod literature_search;
 mod owner_connector;
 pub use owner_connector::{OwnerCapture, OwnerConnector, capture_scope_for_root};
 use anyhow::{anyhow, bail, ensure, Context, Result};

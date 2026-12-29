@@ -3828,6 +3828,7 @@ dependencies = [
  "hex",
  "html5ever 0.27.0",
  "litshop-core",
+ "litshop-network",
  "markup5ever_rcdom",
  "quick-xml 0.38.4",
  "reqwest",
