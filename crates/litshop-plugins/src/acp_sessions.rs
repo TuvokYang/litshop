@@ -400,6 +400,8 @@ impl SessionManager{
         let worker=thread::Builder::new().name("lit-acp-conversation".into()).spawn(move||{
             let work=(||->Result<()>{
                 guard.verify(&review)?;
+                ensure!(setup.session_authorized(),"Reviewed research session authority unavailable");
+                if worker_state.lock().unwrap().status.phase==SessionPhase::Closing{return Ok(())}
                 let mut client=AcpClient::spawn_reviewed(&review,approved)?;
                 {let mut s=worker_state.lock().unwrap();if s.status.phase==SessionPhase::Closing{return Ok(())}s.cancel=Some(client.cancel_handle());}
                 client.initialize()?;

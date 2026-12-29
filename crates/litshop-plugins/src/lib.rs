@@ -4,6 +4,7 @@ pub mod acp;
 pub mod acp_sessions;
 pub mod agent_profiles;
 mod agent_home;
+mod workspace_wire;
 pub mod agent_catalog;
 pub mod agent_installer;
 #[cfg(target_os = "linux")]

@@ -59,7 +59,9 @@ fn valid_tool_name(name: &str) -> bool {
 fn research_capability(caps: &Value) -> bool {
     caps.get("_meta").and_then(|m|m.get(RESEARCH_EXTENSION)) == Some(&json!({"version":1}))
 }
-type NativeDispatch = dyn Fn(&str, &Value) -> Result<Value> + Send + Sync;
+// The guard is borrowed only for this synchronous call. It is not a token,
+// cannot be serialized, and must be rechecked after an owner mutation review.
+type NativeDispatch = dyn Fn(&str, &Value, &dyn Fn() -> bool) -> Result<Value> + Send + Sync;
 
 /// Local callback, never serialized into ACP history or delivered to the agent.
 pub struct AcpNativeTools {
@@ -71,6 +73,18 @@ impl AcpNativeTools {
     pub fn new(
         definitions: Vec<Value>,
         dispatch: impl Fn(&str, &Value) -> Result<Value> + Send + Sync + 'static,
+    ) -> Result<Self> {
+        // Old literature-only callers retain their exact behavior. Workspace
+        // calls must explicitly pass the current turn guard into the typed
+        // dispatcher (in particular after a blocking owner approval).
+        ensure!(!definitions.iter().any(|d|d["name"].as_str().is_some_and(crate::workspace_wire::is_workspace_tool)),
+            "Workspace tools require the guarded native dispatcher");
+        Self::new_guarded(definitions,move |name,args,_guard|dispatch(name,args))
+    }
+
+    pub fn new_guarded(
+        definitions: Vec<Value>,
+        dispatch: impl Fn(&str, &Value, &dyn Fn() -> bool) -> Result<Value> + Send + Sync + 'static,
     ) -> Result<Self> {
         ensure!(
             !definitions.is_empty() && definitions.len() <= 64
@@ -142,7 +156,7 @@ impl AcpSessionSetup {
         }));
         self
     }
-    fn session_authorized(&self) -> bool {
+    pub(crate) fn session_authorized(&self) -> bool {
         self.session_guard.as_ref().is_none_or(|g| g())
     }
     fn authorized(&self) -> bool {
@@ -651,7 +665,7 @@ impl AcpClient {
         }
     }
 
-    fn reply_to_agent(&mut self, request: &Value, cancelled: bool, active_session:Option<&str>, active_turn:Option<&str>, on_event:&mut dyn FnMut(AcpEvent)) -> Result<()> {
+    fn reply_to_agent(&mut self, request: &Value, cancelled: bool, turn_deadline:Instant, active_session:Option<&str>, active_turn:Option<&str>, on_event:&mut dyn FnMut(AcpEvent)) -> Result<()> {
         let id = &request["id"];
         ensure!(
             id.as_str()
@@ -665,7 +679,7 @@ impl AcpClient {
             let response=(||->Result<Value>{
                 let active=active_session.context("Native tool outside active prompt")?;
                 let turn=active_turn.context("Native turn token required")?;
-                ensure!(!cancelled && !self.cancel.load(Ordering::Acquire) && self.sessions.contains(active)
+                ensure!(!cancelled && Instant::now()<turn_deadline && !self.cancel.load(Ordering::Acquire) && self.sessions.contains(active)
                     && self.setup_consumed && self.session_setup.authorized() && research_capability(&self.capabilities),"Native tool authority unavailable");
                 let native=self.session_setup.native.as_ref().context("Native tools not authorized")?;
                 let p=request["params"].as_object().context("Native tool params required")?;
@@ -681,10 +695,20 @@ impl AcpClient {
                 let args=&p["arguments"];
                 ensure!(native.names.contains(name) && args.is_object() && serde_json::to_vec(args)?.len()<=512*1024,"Unauthorized native tool or invalid arguments");
                 ensure!(self.native_calls.len()<256 && self.native_calls.insert(call_id.to_owned()),"Duplicate native call or call budget exhausted");
+                if crate::workspace_wire::is_workspace_tool(name) {
+                    crate::workspace_wire::validate(name,args)?;
+                }
                 accepted=Some((call_id.to_owned(),name.to_owned()));
                 on_event(AcpEvent::NativeResearchTool {call_id:call_id.to_owned(),name:name.to_owned(),phase:NativeResearchPhase::Running});
-                let value=(native.dispatch)(name,args)?;
-                ensure!(!self.cancel.load(Ordering::Acquire) && self.session_setup.authorized() && serde_json::to_vec(&value)?.len()<=2*1024*1024,"Native result unavailable or outcome uncertain");
+                // This callback may be checked inside the provider's exact
+                // project commit lock. Never take a project/session lock or
+                // do disk-backed authorization in the borrowed turn guard.
+                // The synchronous worker cannot advance the validated turn
+                // during dispatch. Cancellation/close sets this same atomic.
+                let grant_current=|| !cancelled && Instant::now()<turn_deadline && !self.cancel.load(Ordering::Acquire);
+                ensure!(grant_current() && self.session_setup.authorized(),"Native turn authorization unavailable");
+                let value=(native.dispatch)(name,args,&grant_current)?;
+                ensure!(grant_current() && self.session_setup.authorized() && serde_json::to_vec(&value)?.len()<=2*1024*1024,"Native result unavailable or outcome uncertain");
                 Ok(json!({"value":value}))
             })();
             let success=response.is_ok();
@@ -833,7 +857,7 @@ impl AcpClient {
                         }
                     }
                     if value.get("id").is_some() {
-                        self.reply_to_agent(&value, cancellation_deadline.is_some(), session.filter(|_|method=="session/prompt"),active_turn.as_deref(),on_event)?;
+                        self.reply_to_agent(&value, cancellation_deadline.is_some(), deadline, session.filter(|_|method=="session/prompt"),active_turn.as_deref(),on_event)?;
                     } else if value["method"] == "session/update"
                         && session.is_some()
                         && value["params"]["sessionId"].as_str() == session
@@ -1427,6 +1451,7 @@ impl AcpClient {
         // A late cancel from the previous UI task cannot cancel a new turn.
         self.cancel = Arc::new(AtomicBool::new(false));
         let (result, text) = exchanged?;
+        ensure!(self.session_setup.session_authorized(),"Reviewed research session authority unavailable");
         let stop_reason = result["stopReason"]
             .as_str()
             .context("ACP response lacks stop reason")?
