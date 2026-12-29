@@ -36,7 +36,7 @@ CMD 入口显式选择 x64 MSVC 目标，输出位于 `target\x86_64-pc-windows-
 默认新库：Windows 系统实际 Documents 目录（通常 `%USERPROFILE%\Documents\litshop`，支持重定向）、
 `$XDG_DATA_HOME/litshop/library` 或 `~/.local/share/litshop/library` (Linux)。
 已有旧版文献库时保留原有路径，不自动移动或覆盖。
-设置 `LIT_LIBRARY` 可指定其他位置；GUI 与 CLI 使用同一个默认解析器，显式路径优先。设备配置仍保存在 AppData。
+设置 `LIT_LIBRARY` 可覆盖默认位置；GUI 与 CLI 使用同一个默认解析器，显式路径优先。GUI 中选择新的目录时，若环境变量指向其他库，会明确提示先取消该变量并重启，避免下次启动又回到旧路径。设备配置仍保存在 AppData。
 若 Documents 已被 OneDrive 等云盘重定向，请选不受其他文件同步工具管理的本地文献库路径，避免多个同步机制同时写入 SQLite 和事务文件。
 原生库具有本地排他写锁，CLI 与 GUI 同时写时应收到明确错误；开发版不承诺多人协作。受控本机读取服务不会取得写锁；GUI 后台任务按写入队列调度。
 

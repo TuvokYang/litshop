@@ -16,18 +16,22 @@ pub struct LibraryLocationConfig {
     pub preferred: Option<PathBuf>,
 }
 
-/// Per-user shared GUI/CLI location file. A missing configuration environment
-/// leaves the existing platform fallback available.
-pub fn library_location_config_path() -> Option<PathBuf> {
+/// Per-user shared GUI/CLI location file. On Windows resolve the actual
+/// LocalAppData known folder if the environment is absent. Resolution errors
+/// are propagated so a configured library cannot silently fall back to Documents.
+pub fn library_location_config_path() -> Result<Option<PathBuf>> {
     #[cfg(target_os = "windows")]
     {
-        env::var_os("LOCALAPPDATA")
-            .filter(|v| !v.is_empty())
-            .map(|p| PathBuf::from(p).join("litshop/profiles.json"))
+        let base = match env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()) {
+            Some(base) => PathBuf::from(base),
+            None => windows::local_app_data()?,
+        };
+        anyhow::ensure!(base.is_absolute(), "LocalAppData configuration path is not absolute");
+        Ok(Some(base.join("litshop/profiles.json")))
     }
     #[cfg(not(target_os = "windows"))]
     {
-        env::var_os("XDG_CONFIG_HOME")
+        Ok(env::var_os("XDG_CONFIG_HOME")
             .filter(|v| !v.is_empty())
             .map(PathBuf::from)
             .or_else(|| {
@@ -35,7 +39,7 @@ pub fn library_location_config_path() -> Option<PathBuf> {
                     .filter(|v| !v.is_empty())
                     .map(|p| PathBuf::from(p).join(".config"))
             })
-            .map(|p| p.join("litshop/profiles.json"))
+            .map(|p| p.join("litshop/profiles.json")))
     }
 }
 
@@ -306,6 +310,10 @@ mod windows {
         Ok(path)
     }
 
+    pub(super) fn local_app_data() -> Result<PathBuf> {
+        known_folder(&LOCAL_APP_DATA, "LocalAppData")
+    }
+
     pub(super) fn root() -> Result<PathBuf> {
         let local = env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty());
         let mut legacy = Vec::new();
@@ -351,7 +359,7 @@ mod windows {
 
 /// Resolve the platform default. Callers first honor explicit and environment paths.
 pub fn default_library_root() -> Result<PathBuf> {
-    if let Some(config) = library_location_config_path() {
+    if let Some(config) = library_location_config_path()? {
         if let Some(root) = preferred_library_root_at(&config)? {
             return Ok(root);
         }
