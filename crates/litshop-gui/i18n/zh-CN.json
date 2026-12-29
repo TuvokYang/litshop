@@ -4327,6 +4327,14 @@
     "compact": "保留",
     "full": "保留定义"
   },
+  "literature-tree-expand": {
+    "compact": "展开",
+    "full": "展开文献附件和笔记"
+  },
+  "literature-tree-collapse": {
+    "compact": "收起",
+    "full": "收起文献附件和笔记"
+  },
   "stable-collapse": {
     "compact": "切换",
     "full": "展开/折叠集合"

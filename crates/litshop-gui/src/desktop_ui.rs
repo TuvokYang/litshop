@@ -46,6 +46,7 @@ struct CellData {
     year: String,
     publication: String,
     attachment_count: usize,
+    note_count: usize,
     kind: String,
 }
 impl CellData {
@@ -55,6 +56,7 @@ impl CellData {
             year: m.year.map(|y| y.to_string()).unwrap_or_default(),
             publication: m.publication.clone().unwrap_or_default(),
             attachment_count: m.attachment_count,
+            note_count: m.note_count,
             kind: m.item_type.clone().unwrap_or_default(),
         }
     }
@@ -71,10 +73,112 @@ impl CellData {
                 .collect(),
             publication: m.metadata.publication.clone().unwrap_or_default(),
             attachment_count: m.attachments.len(),
+            note_count: m.notes.len(),
             kind: m.metadata.item_type.clone().unwrap_or_default(),
         }
     }
 }
+// The row index disambiguates repeated full-text hits for the same unit.
+// No manifest is retained here, only small immutable display identities.
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+struct TreeKey {
+    search: bool,
+    row: usize,
+    id: String,
+    revision: u64,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum TreeKind { Attachment, Note }
+#[derive(Debug, Clone)]
+struct TreeChild {
+    kind: TreeKind,
+    id: String,
+    title: String,
+    icon: &'static str,
+    sha: String,
+    version: u64,
+}
+#[derive(Debug)]
+struct TreeEntry {
+    request: u64,
+    children: Option<Vec<TreeChild>>, // None while loading
+}
+#[derive(Clone, Debug, PartialEq, Eq)]
+enum FlatRow {
+    Parent(usize),
+    Child(TreeKey, usize),
+}
+fn flatten_tree(order: impl IntoIterator<Item=(usize, Option<TreeKey>)>, entries: &BTreeMap<TreeKey, TreeEntry>) -> Vec<FlatRow> {
+    let mut rows = Vec::new();
+    for (ix,key) in order {
+        rows.push(FlatRow::Parent(ix));
+        if let Some(key) = key {
+            if let Some(children) = entries.get(&key).and_then(|e|e.children.as_ref()) {
+                rows.extend((0..children.len()).map(|i|FlatRow::Child(key.clone(),i)));
+            }
+        }
+    }
+    rows
+}
+fn tree_children(m: &UnitManifest) -> Vec<TreeChild> {
+    m.attachments.iter().map(|a| TreeChild {
+        kind: TreeKind::Attachment, id: a.id.clone(), title: a.file_name.chars().take(500).collect(),
+        icon: if a.media_type == "application/pdf" { "pdf" }
+            else if a.media_type == "text/html" || a.media_type == "application/epub+zip" { "document" }
+            else { "attachment" },
+        sha: a.sha256.clone(), version: a.version,
+    }).chain(m.notes.iter().map(|n| TreeChild {
+        kind: TreeKind::Note, id: n.id.clone(),
+        title: n.text.lines().find(|l| !l.trim().is_empty()).unwrap_or("").trim_start_matches('#').trim().chars().take(90).collect(),
+        icon: "note", sha: n.sha256.clone(), version: 0,
+    })).collect()
+}
+
+#[cfg(test)]
+mod literature_tree_tests {
+    use super::*;
+
+    #[test]
+    fn literature_tree_real_unit_children_and_exact_flattening() -> Result<()> {
+        let temp=tempfile::tempdir()?;
+        let mut lib=Library::open(temp.path().join("library"))?;
+        let id=lib.create("A")?;
+        let empty=lib.create("B")?;
+        for name in ["a.pdf","b.html","c.mp4"] {
+            let path=temp.path().join(name);
+            std::fs::write(&path,b"attachment fixture")?;
+            lib.add_attachment(&id,&path)?;
+        }
+        lib.add_note(&id,"# Research note\nBody")?;
+        let m=lib.load(&id)?;
+        let children=tree_children(&m);
+        assert_eq!(children.iter().map(|c|c.title.as_str()).collect::<Vec<_>>(),vec!["a.pdf","b.html","c.mp4","Research note"]);
+        assert_eq!(children.iter().map(|c|c.kind).collect::<Vec<_>>(),vec![TreeKind::Attachment,TreeKind::Attachment,TreeKind::Attachment,TreeKind::Note]);
+        assert_eq!(children[0].version,m.attachments[0].version);
+        assert_eq!(children[0].sha,m.attachments[0].sha256);
+        assert_eq!(children[3].id,m.notes[0].id);
+        assert_eq!(children[3].sha,m.notes[0].sha256);
+        assert!(tree_children(&lib.load(&empty)?).is_empty());
+        let key=TreeKey{search:false,row:0,id:id.clone(),revision:m.revision};
+        let order=[(1,None),(0,Some(key.clone()))];
+        let mut entries=BTreeMap::new();
+        assert_eq!(flatten_tree(order.clone(),&entries),vec![FlatRow::Parent(1),FlatRow::Parent(0)]);
+        entries.insert(key.clone(),TreeEntry{request:1,children:None});
+        assert_eq!(flatten_tree(order.clone(),&entries),vec![FlatRow::Parent(1),FlatRow::Parent(0)]);
+        entries.get_mut(&key).unwrap().children=Some(children);
+        let mut expected=vec![FlatRow::Parent(1),FlatRow::Parent(0)];
+        expected.extend((0..4).map(|i|FlatRow::Child(key.clone(),i)));
+        assert_eq!(flatten_tree(order.clone(),&entries),expected);
+        let mut stale=key.clone();stale.revision+=1;
+        assert_eq!(flatten_tree([(0,Some(stale))],&entries),vec![FlatRow::Parent(0)]);
+        let mut hit=key.clone();hit.search=true;
+        assert_eq!(flatten_tree([(0,Some(hit))],&entries),vec![FlatRow::Parent(0)]);
+        entries.remove(&key);
+        assert_eq!(flatten_tree(order,&entries),vec![FlatRow::Parent(1),FlatRow::Parent(0)]);
+        Ok(())
+    }
+}
+
 pub struct DesktopState {
     pub details: bool,
     pub menu_open: bool,
@@ -100,6 +204,8 @@ pub struct DesktopState {
     revisions: BTreeMap<String, u64>,
     cells: BTreeMap<String, (u64, Option<CellData>)>,
     epoch: u64,
+    tree_entries: BTreeMap<TreeKey, TreeEntry>,
+    tree_request: u64,
     pending: bool,
     sort: SortColumn,
     desc: bool,
@@ -131,6 +237,8 @@ impl Default for DesktopState {
             revisions: BTreeMap::new(),
             cells: BTreeMap::new(),
             epoch: 0,
+            tree_entries: BTreeMap::new(),
+            tree_request: 0,
             pending: false,
             sort: SortColumn::Title,
             desc: false,
@@ -169,6 +277,7 @@ impl DesktopState {
         self.pending = false;
         self.revisions.clear();
         self.cells.clear();
+        self.tree_entries.clear();
         self.extend_page(items);
     }
     pub fn extend_page(&mut self, items: &[litshop_core::DesktopItemRow]) {
@@ -1035,8 +1144,107 @@ impl Workbench {
         el
     }
 
+    fn tree_key(&self, ix: usize) -> Option<TreeKey> {
+        let (id, revision) = if let Some(hits) = &self.search_hits {
+            let h = hits.get(ix)?;
+            (h.item_id.clone(), h.revision)
+        } else {
+            let id = &self.rows.get(ix)?.0;
+            (id.clone(), *self.desktop.revisions.get(id)?)
+        };
+        Some(TreeKey { search: self.search_hits.is_some(), row: ix, id, revision })
+    }
+
+    fn tree_toggle(&mut self, key: TreeKey, cx: &mut Context<Self>) {
+        if self.desktop.tree_entries.remove(&key).is_some() {
+            cx.notify();
+            return;
+        }
+        if self.tree_key(key.row).as_ref() != Some(&key) || self.library.is_none() { return; }
+        // Drop noncurrent bindings and bound the cache (and concurrent loads).
+        let stale: Vec<_> = self.desktop.tree_entries.keys().filter(|k| self.tree_key(k.row).as_ref() != Some(k)).cloned().collect();
+        for k in stale { self.desktop.tree_entries.remove(&k); }
+        if self.desktop.tree_entries.len() >= 64 {
+            if let Some(old) = self.desktop.tree_entries.iter().min_by_key(|(_, e)|e.request).map(|(k,_)|k.clone()) {
+                self.desktop.tree_entries.remove(&old);
+            }
+        }
+        self.desktop.tree_request = self.desktop.tree_request.wrapping_add(1);
+        let request = self.desktop.tree_request;
+        let epoch = self.desktop.epoch;
+        self.desktop.tree_entries.insert(key.clone(), TreeEntry {request, children:None});
+        let root = self.root.clone();
+        let expected = key.clone();
+        let task = cx.background_executor().spawn(async move {
+            let reader = litshop_core::LibraryReader::open(root)?;
+            let m = reader.load(&expected.id)?;
+            anyhow::ensure!(!m.deleted && m.revision == expected.revision, "文献修订已变化");
+            Ok::<_, anyhow::Error>(tree_children(&m))
+        });
+        cx.spawn(async move |weak,cx| {
+            let result = task.await;
+            let _ = weak.update(cx, |this,cx| {
+                if this.desktop.epoch != epoch || this.tree_key(key.row).as_ref()!=Some(&key)
+                    || this.desktop.tree_entries.get(&key).is_none_or(|entry|entry.request!=request) { return; }
+                match result {
+                    Ok(children) if !children.is_empty() => {
+                        this.desktop.tree_entries.get_mut(&key).unwrap().children=Some(children);
+                    }
+                    Ok(_) => {this.desktop.tree_entries.remove(&key);}
+                    Err(e) => {this.desktop.tree_entries.remove(&key);this.report(Err(e),"");}
+                }
+                cx.notify();
+            });
+        }).detach();
+        cx.notify();
+    }
+
+    fn render_tree_child(&self, key: &TreeKey, index: usize, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
+        let child = self.desktop.tree_entries.get(key)?.children.as_ref()?.get(index)?.clone();
+        let row_key = key.clone();
+        let title = if child.title.is_empty() { crate::i18n::text("text-notes").to_owned() } else { display_untrusted(&child.title, 500) };
+        let row_id = SharedString::from(format!("desktop-child-{}-{}-{}", key.row, key.id, child.id));
+        let icon = child.icon;
+        Some(div().id(row_id).w_full().h(px(ds::ROW_HEIGHT)).tab_index(0)
+            .flex().items_center().pl(px(46.)).pr_2().gap_2().rounded_sm().cursor_pointer()
+            .bg(rgb(ds::SURFACE)).hover(|s|s.bg(rgb(ds::ACCENT_HOVER)))
+            .focus(|s|s.bg(rgb(ds::SELECTED)))
+            .child(ds::icon(icon, ds::MUTED, 15.))
+            .child(div().min_w_0().flex_1().truncate().text_sm().text_color(rgb(ds::INK)).child(title))
+            .on_click(cx.listener(move|this,event:&gpui::ClickEvent,window,cx|{
+                if this.tree_key(row_key.row).as_ref()!=Some(&row_key) {return;}
+                if !this.guard_switch(cx) {return;}
+                let result=(|| -> Result<()> {
+                    let m=this.lib()?.load(&row_key.id)?;
+                    anyhow::ensure!(!m.deleted && m.revision==row_key.revision,"文献修订已变化");
+                    match child.kind {
+                        TreeKind::Attachment => {
+                            let a=m.attachments.iter().find(|a|a.id==child.id && a.version==child.version && a.sha256==child.sha).cloned().context("附件已变化")?;
+                            this.select_loaded(m)?;
+                            this.desktop.inspector=Inspector::Attachments;
+                            this.desktop.inspector_visible=true;
+                            if event.click_count()>=2 || matches!(event,gpui::ClickEvent::Keyboard(_)) {this.desktop_open_attachment(a,cx)?;}
+                        }
+                        TreeKind::Note => {
+                            let n=m.notes.iter().find(|n|n.id==child.id && n.sha256==child.sha).cloned().context("笔记已变化")?;
+                            this.select_loaded(m)?;
+                            this.desktop.inspector=Inspector::Notes;
+                            this.desktop.inspector_visible=true;
+                            if event.click_count()>=2 || matches!(event,gpui::ClickEvent::Keyboard(_)) {
+                                if n.document.is_some() {this.open_rich_note(Some(n.id),window,cx)?;}
+                                else {this.desktop.details=true;this.start_plain_note_edit(&n.id,window,cx)?;}
+                            }
+                        }
+                    }
+                    Ok(())
+                })();
+                if let Err(e)=result {this.report(Err(e),"");}
+                cx.notify();
+            })).into_any_element())
+    }
+
     pub fn render_desktop_table(&self, cx: &mut Context<Self>) -> gpui::AnyElement {
-        let order = self.desktop_row_order();
+        let order = flatten_tree(self.desktop_row_order().into_iter().map(|ix|(ix,self.tree_key(ix))),&self.desktop.tree_entries);
         let n = order.len();
         let set_name = self
             .stable_org
@@ -1116,7 +1324,10 @@ impl Workbench {
                         move |this: &mut Workbench, range: std::ops::Range<usize>, _, cx| {
                             range
                                 .filter_map(|pos| {
-                                    let ix = *order.get(pos)?;
+                                    let ix = match order.get(pos)? {
+                                        FlatRow::Parent(ix) => *ix,
+                                        FlatRow::Child(key,index) => return this.render_tree_child(key,*index,cx),
+                                    };
                                     let (id, title, rev, hit) = if let Some(hits) =
                                         &this.search_hits
                                     {
@@ -1171,6 +1382,20 @@ impl Workbench {
                                     // A literature unit can contain PDF, HTML, video,
                                     // notes and annotations; not a single file/type icon.
                                     let icon = "lit-unit";
+                                    let key = this.tree_key(ix);
+                                    let expanded = key.as_ref().is_some_and(|k|this.desktop.tree_entries.contains_key(k));
+                                    let has_children = key.is_some() && (data.as_ref().is_none_or(|c|c.attachment_count+c.note_count>0) || expanded);
+                                    let chevron = if has_children {
+                                        let key=key.unwrap();
+                                        let tip=crate::i18n::action(if expanded {"literature-tree-collapse"} else {"literature-tree-expand"}).full;
+                                        div().id(("desktop-tree-toggle",ix)).size(px(20.)).flex_shrink_0().tab_index(0)
+                                            .flex().items_center().justify_center().rounded_sm().cursor_pointer()
+                                            .hover(|s|s.bg(rgb(ds::HOVER)))
+                                            .focus(|s|s.border_1().border_color(rgb(ds::ACCENT)))
+                                            .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
+                                            .child(ds::icon(if expanded {"chevron-down"} else {"chevron-right"},if active {0xffffff}else{ds::MUTED},12.))
+                                            .on_click(cx.listener(move |this,_,_,cx| {cx.stop_propagation();this.tree_toggle(key.clone(),cx);})).into_any_element()
+                                    } else {div().size(px(20.)).flex_shrink_0().into_any_element()};
                                     let title_cell = div()
                                         .flex_1()
                                         .min_w_0()
@@ -1179,6 +1404,7 @@ impl Workbench {
                                         .gap_2()
                                         .px_2()
                                         .overflow_hidden()
+                                        .child(chevron)
                                         .child(ds::icon(
                                             icon,
                                             if active { 0xFFFFFF } else { ds::ACCENT },
@@ -1309,7 +1535,7 @@ impl Workbench {
                                                     .item(PopupMenuItem::new(crate::i18n::text("text.toggle-batch-selection")).on_click(move|_,_,cx|{let _=w3.update(cx,|this,cx|{if !this.batch_selected.insert(id3.clone()){this.batch_selected.remove(&id3);}this.batch_preview=None;cx.notify();});}))
                                                 }
                                             }),
-                                    )
+                                    ).map(|row|row.into_any_element())
                                 })
                                 .collect::<Vec<_>>()
                         },

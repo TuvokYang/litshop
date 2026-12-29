@@ -4327,6 +4327,14 @@
     "compact": "Keep",
     "full": "Keep this collection definition"
   },
+  "literature-tree-expand": {
+    "compact": "Expand",
+    "full": "Expand literature attachments and notes"
+  },
+  "literature-tree-collapse": {
+    "compact": "Collapse",
+    "full": "Collapse literature attachments and notes"
+  },
   "stable-collapse": {
     "compact": "Toggle",
     "full": "Expand or collapse collection"
