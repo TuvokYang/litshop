@@ -4,6 +4,8 @@ pub mod tool_runtime;
 pub mod study_project;
 pub mod study_scheduler;
 pub mod study_tools;
+mod research_session;
+pub use research_session::ResearchSessionLease;
 pub mod study_workspace;
 use tool_runtime::{ToolId,ToolSelection,LiteratureInvocation};
 mod scope;
@@ -102,6 +104,15 @@ impl ResearchHost{
             None=>GrantedScope::Library,
             Some(r)=>GrantedScope::prepare(&LibraryReader::open(&self.0.root)?,r)?,
         };
+        self.prepare_review(write,session_label,scope,Some(names))
+    }
+    /// Project-linked literature is restricted to a reviewed active
+    /// reference set. Neither whole-library creation nor an unrelated
+    /// selected item is granted by project authority.
+    pub fn prepare_project_intersection(&self,write:bool,session_label:&str,request:Option<ResearchScopeRequest>,project_ids:&BTreeSet<String>,names:&BTreeSet<String>)->Result<ResearchGrantReview>{
+        self.0.current()?;
+        let reader=LibraryReader::open(&self.0.root)?;
+        let scope=GrantedScope::prepare_project_intersection(&reader,request,project_ids)?;
         self.prepare_review(write,session_label,scope,Some(names))
     }
     fn prepare_review(&self,write:bool,session_label:&str,scope:GrantedScope,names:Option<&BTreeSet<String>>)->Result<ResearchGrantReview>{

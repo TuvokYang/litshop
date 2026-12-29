@@ -794,6 +794,10 @@ impl StudyProject {
     pub fn root(&self) -> &Path {
         &self.root
     }
+    /// Native-only binding used to restrict composite research grants.
+    pub(crate) fn bound_library(&self) -> &Path {
+        &self.library
+    }
     pub fn workspace(&self) -> &Path {
         &self.workspace
     }

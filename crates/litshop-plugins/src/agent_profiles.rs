@@ -18,9 +18,11 @@ pub const LEGACY_READ_TOOLS: &[&str] = &[
 ];
 pub const LEGACY_WRITE_TOOLS: &[&str] = &["add_note","update_tags","update_item","add_item"];
 // Add later catalog capabilities here; never extend the migration constants.
-const ADDITIONAL_RESEARCH_TOOLS:&[&str]=&[];
+pub const PROJECT_READ_TOOLS: &[&str] = &[
+    "get_study_project", "list_study_references", "get_study_reference",
+];
 pub fn known_research_tool(name:&str)->bool{
-    LEGACY_READ_TOOLS.contains(&name)||LEGACY_WRITE_TOOLS.contains(&name)||ADDITIONAL_RESEARCH_TOOLS.contains(&name)
+    LEGACY_READ_TOOLS.contains(&name)||LEGACY_WRITE_TOOLS.contains(&name)||PROJECT_READ_TOOLS.contains(&name)
 }
 fn deserialize_tool_ceiling<'de,D:serde::Deserializer<'de>>(d:D)->std::result::Result<Option<BTreeSet<String>>,D::Error>{
     let input=Vec::<String>::deserialize(d)?;
@@ -588,6 +590,11 @@ mod tests {
         assert_eq!(AgentRegistry::load(&path)?.profiles[0],edited);
         fs::write(&path,serde_json::to_vec(&serde_json::json!({"format_version":FORMAT,"profiles":[value.clone()]}))?)?;
         assert!(AgentRegistry::load(&path)?.profiles[0].tool_ceiling().is_empty());
+        assert!(PROJECT_READ_TOOLS.iter().all(|n| known_research_tool(n) && !names.contains(*n)));
+        let explicit: BTreeSet<String> = PROJECT_READ_TOOLS.iter().map(|n|n.to_string()).collect();
+        value["research_tools"]=serde_json::to_value(&explicit)?;
+        fs::write(&path,serde_json::to_vec(&serde_json::json!({"format_version":FORMAT,"profiles":[value.clone()]}))?)?;
+        assert_eq!(AgentRegistry::load(&path)?.profiles[0].tool_ceiling(),explicit);
         for bad in [serde_json::json!(["future_tool"]),serde_json::json!(["get_item","get_item"]),serde_json::Value::Null]{
             value["research_tools"]=bad;
             fs::write(&path,serde_json::to_vec(&serde_json::json!({"format_version":FORMAT,"profiles":[value.clone()]}))?)?;

@@ -26,7 +26,7 @@ pub(crate) struct CollectionDetail {
 pub(crate) enum GrantedScope {
     Library,
     Selected { ids:BTreeSet<String> },
-    Collections { ids:BTreeSet<String>, keys:BTreeSet<String>, details:Vec<CollectionDetail> },
+    Collections { ids:BTreeSet<String>, keys:BTreeSet<String>, details:Vec<CollectionDetail>, project_bound:Option<BTreeSet<String>> },
 }
 impl GrantedScope {
     pub(crate) fn is_library(&self)->bool { matches!(self,Self::Library) }
@@ -52,8 +52,12 @@ impl GrantedScope {
         match self {
             Self::Library=>json!({"kind":"whole_library"}),
             Self::Selected{ids}=>json!({"kind":"selected_items","approved_ids":ids}),
-            Self::Collections{ids,details,..}=>json!({"kind":"reviewed_collections","approved_ids":ids,
-                "collections":details.iter().map(|d|json!({"key":d.key,"display_path":d.display_path})).collect::<Vec<_>>()}),
+            Self::Collections{ids,details,project_bound,..}=>{
+                let mut value=json!({"kind":"reviewed_collections","approved_ids":ids,
+                    "collections":details.iter().map(|d|json!({"key":d.key,"display_path":d.display_path})).collect::<Vec<_>>()});
+                if project_bound.is_some(){value["project_intersection"]=json!(true);}
+                value
+            },
         }
     }
     pub(crate) fn prepare(reader:&LibraryReader,request:ResearchScopeRequest)->Result<Self> {
@@ -69,7 +73,31 @@ impl GrantedScope {
                 ensure!(details.iter().all(|d|d.display_path.is_some()),"requested collection is not active");
                 let ids=reader.collection_approval_ids(&keys,MAX_RESEARCH_SCOPE_ITEMS)?;
                 ensure!(collection_details(reader,&keys)?==details,"collection definitions changed during review preparation");
-                Ok(Self::Collections{ids,keys,details})
+                Ok(Self::Collections{ids,keys,details,project_bound:None})
+            }
+        }
+    }
+    /// Restrict the caller's original scope to currently attached IDs from
+    /// the reviewed project snapshot, without giving collection membership
+    /// precedence over that bound. A broad collection is never enumerated.
+    pub(crate) fn prepare_project_intersection(reader:&LibraryReader,request:Option<ResearchScopeRequest>,project_ids:&BTreeSet<String>)->Result<Self>{
+        ensure!(!project_ids.is_empty() && project_ids.len() <= crate::study_project::MAX_PROJECT_REFERENCES,
+            "invalid project reference scope");
+        for id in project_ids { validate_id(id)?; }
+        match request {
+            None=>Self::prepare(reader,ResearchScopeRequest::SelectedItems{ids:project_ids.clone()}),
+            Some(ResearchScopeRequest::SelectedItems{ids})=>{
+                ensure!(!ids.is_empty() && ids.len()<=MAX_RESEARCH_SCOPE_ITEMS,"invalid selected review scope");
+                Self::prepare(reader,ResearchScopeRequest::SelectedItems{ids:ids.intersection(project_ids).cloned().collect()})
+            },
+            Some(ResearchScopeRequest::Collections{keys})=>{
+                validate_keys(&keys)?;
+                let details=collection_details(reader,&keys)?;
+                ensure!(details.iter().all(|d|d.display_path.is_some()),"requested collection is not active");
+                let ids=project_collection_ids(reader,project_ids,&keys)?;
+                ensure!(!ids.is_empty(),"no attached project references in requested collection");
+                ensure!(collection_details(reader,&keys)?==details,"collection definitions changed during review preparation");
+                Ok(Self::Collections{ids,keys,details,project_bound:Some(project_ids.clone())})
             }
         }
     }
@@ -77,9 +105,10 @@ impl GrantedScope {
         match self {
             Self::Library=>Ok(()),
             Self::Selected{ids}=>verify_selected(reader,ids),
-            Self::Collections{ids,keys,details}=>{
+            Self::Collections{ids,keys,details,project_bound}=>{
                 ensure!(&collection_details(reader,keys)?==details,"collection definitions changed; review again");
-                ensure!(&reader.collection_approval_ids(keys,MAX_RESEARCH_SCOPE_ITEMS)?==ids,"collection membership changed; review again");
+                let current=match project_bound {Some(bound)=>project_collection_ids(reader,bound,keys)?,None=>reader.collection_approval_ids(keys,MAX_RESEARCH_SCOPE_ITEMS)?};
+                ensure!(&current==ids,"collection membership changed; review again");
                 ensure!(&collection_details(reader,keys)?==details,"collection definitions changed; review again");
                 Ok(())
             }
@@ -160,6 +189,22 @@ fn verify_selected(reader:&LibraryReader,ids:&BTreeSet<String>)->Result<()> {
         ensure!(exact.len()==1&&exact[0]==current,"selected item changed while preparing review");
     }
     Ok(())
+}
+fn project_collection_ids(reader:&LibraryReader,bound:&BTreeSet<String>,keys:&BTreeSet<String>)->Result<BTreeSet<String>> {
+    // The explicit native review budget also limits target witness reads.
+    // Do not enumerate an arbitrary collection just to compute an intersection.
+    ensure!(bound.len()<=MAX_RESEARCH_SCOPE_ITEMS,"project collection candidate count exceeds review budget");
+    let mut matched=BTreeSet::new();
+    for id in bound {
+        let current=reader.load(id)?;
+        ensure!(!current.deleted && current.id==*id,"attached project item unavailable");
+        let exact=reader.load_many_exact(&[(id.clone(),current.revision)],None,None)?;
+        ensure!(exact.len()==1 && exact[0]==current,"project item changed while preparing review");
+        if current.metadata.collections.iter().any(|key|keys.contains(key)) {
+            matched.insert(id.clone());
+        }
+    }
+    Ok(matched)
 }
 fn collection_details(reader:&LibraryReader,keys:&BTreeSet<String>)->Result<Vec<CollectionDetail>> {
     let org=if keys.iter().any(|k|k.starts_with("lit-collection:")) {Some(reader.organization()?)} else {None};
