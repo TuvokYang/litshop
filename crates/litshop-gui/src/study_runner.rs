@@ -13,6 +13,7 @@ use litshop_research::study_scheduler::{StudyEvent, StudySnapshot, StudyStore, S
 use std::{
     collections::BTreeMap,
     path::Path,
+    panic::{catch_unwind, AssertUnwindSafe},
     sync::{Arc, Mutex},
     thread,
     time::Duration,
@@ -140,7 +141,8 @@ impl RunnerState {
         // The terminal decision is private until the actual worker has
         // finished and been joined. Closing kills the direct owned child
         // through the existing ACP worker's cancellation/Drop path.
-        self.sessions.close(run)?;
+        catch_unwind(AssertUnwindSafe(|| self.sessions.close(run)))
+            .map_err(|_| anyhow!("ACP worker state became unavailable"))??;
         self.active.get_mut(run).context("Unknown active attempt")?.phase =
             Phase::Closing { terminal, joined: false };
         Ok(())
@@ -163,6 +165,17 @@ impl RunnerState {
                 return Ok(true);
             }
             _ => {}
+        }
+        // A worker can return unexpectedly before publishing its normal
+        // terminal status. Check the join before trusting status so a panic
+        // cannot leave a durable Running attempt forever. A live worker is
+        // never removed by forget_closed.
+        if self.sessions.forget_closed(run).is_ok() {
+            self.active.get_mut(run).unwrap().phase = Phase::Closing {
+                terminal: Terminal::failed("ACP worker returned before the reviewed task was finalized."),
+                joined: true,
+            };
+            return Ok(true);
         }
         let status = self.sessions.status(run).context("Owned ACP session disappeared")?;
         // SessionManager buffers a bounded update stream. Scheduled tasks
@@ -209,8 +222,15 @@ impl RunnerState {
     fn request_shutdown(&mut self, terminal: Terminal) -> Result<()> {
         let running: Vec<_> = self.active.iter().filter_map(|(run, a)|
             (!matches!(a.phase, Phase::Closing { .. })).then(|| run.clone())).collect();
-        for run in running { self.close(&run, terminal.clone())?; }
-        Ok(())
+        let mut error = None;
+        for run in running {
+            if let Err(e) = self.close(&run, terminal.clone()) {
+                // A failed cancellation cannot prevent requesting shutdown
+                // for the other independently owned attempts.
+                if error.is_none() { error = Some(e); }
+            }
+        }
+        if let Some(e) = error { Err(e) } else { Ok(()) }
     }
     // Used by Drop only. All direct worker threads are joined before releasing
     // the scheduler's exclusive lock, even if the journal has faulted.
@@ -223,8 +243,11 @@ impl RunnerState {
                 _ => (Terminal::interrupted(), false),
             };
             if !joined {
-                let _ = self.sessions.close(&run);
-                while self.sessions.status(&run).is_some() && self.sessions.forget_closed(&run).is_err() {
+                let _ = catch_unwind(AssertUnwindSafe(|| self.sessions.close(&run)));
+                // Do not require a healthy SessionStatus mutex to join a
+                // returned worker (the failure may itself have poisoned it).
+                while self.sessions.forget_closed(&run).is_err() {
+                    if matches!(catch_unwind(AssertUnwindSafe(|| self.sessions.status(&run))), Ok(None)) { break }
                     thread::sleep(Duration::from_millis(20));
                 }
             }
@@ -338,7 +361,9 @@ impl StudyRunner {
         ensure!(!s.faulted, "Scheduler faulted; close and reopen to recover");
         let mut changed = false;
         for run in s.active.keys().cloned().collect::<Vec<_>>() {
-            match s.poll_one(&run) {
+            let result = catch_unwind(AssertUnwindSafe(|| s.poll_one(&run)))
+                .unwrap_or_else(|_| Err(anyhow!("ACP worker state became unavailable")));
+            match result {
                 Ok(c) => changed |= c,
                 Err(e) => {
                     s.faulted = true;
