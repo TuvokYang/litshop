@@ -2,6 +2,7 @@
 //! user's explicit extension action; the native connector never fetches
 //! arbitrary URLs or interprets HTML/script. Files stay in the unit directory.
 mod owner_connector;
+pub mod provider_handoff;
 pub use owner_connector::{OwnerCapture, OwnerConnector, capture_scope_for_root};
 use anyhow::{anyhow, bail, ensure, Context, Result};
 use base64::Engine;
@@ -817,6 +818,10 @@ fn new_capture_unit(
 /// Complete native unit staging: no partially imported HTML snapshot or title
 /// is committed when a resource fails validation or copying.
 pub fn capture(library: &mut Library, request: CaptureRequest) -> Result<String> {
+    capture_with_collection(library, request, None)
+}
+
+fn capture_with_collection(library: &mut Library, request: CaptureRequest, collection: Option<&provider_handoff::CaptureCollectionTarget>) -> Result<String> {
     ensure!(
         request.api_version == API_VERSION,
         "unsupported connector API version"
@@ -939,6 +944,9 @@ pub fn capture(library: &mut Library, request: CaptureRequest) -> Result<String>
         }
     }
     let mut record = csl_record(&metadata)?;
+    if let Some(collection)=collection {
+        collection.assign_initial_metadata(library,&mut record.metadata)?;
+    }
     if let (Some(id), Some(digest)) = (operation_id.as_ref(), request_sha.as_ref()) {
         record
             .metadata

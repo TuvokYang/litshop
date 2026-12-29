@@ -187,5 +187,11 @@
   },
   "articlePdfUnavailable": {
     "message": "Selected PDF unavailable. Uncheck PDF to save metadata only."
+  },
+  "providerArticleRequired": {
+    "message": "Open the article after manual sign-in/verification, then Save."
+  },
+  "providerMetadataOnly": {
+    "message": "Provider capture saved bibliographic metadata and any accessible PDF, without authenticated page markup."
   }
 }

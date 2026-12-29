@@ -1,6 +1,13 @@
 //! Browser capture preferences. All mutations dispatch to the existing single
 //! native library owner job, never a second writer.
 use super::*;use gpui::ClipboardItem;
+/// Ephemeral owner-only credentials for the existing loopback connector.
+/// Never include this in an external URL, Agent context, or persisted setting.
+pub(crate) struct BrowserCaptureAccess {
+    pub port: u16,
+    pub token: String,
+    pub scope: String,
+}
 pub(super) struct BrowserConnectorUi{port:Entity<InputState>,service:Option<litshop_capture::OwnerConnector>,token:Option<String>}
 impl BrowserConnectorUi{
  pub(super) fn rebind_inputs(&mut self,window:&mut Window,cx:&mut Context<Workbench>){crate::operation_dialog::rebind_input(&mut self.port,window,cx,"",false)}
@@ -8,11 +15,24 @@ impl BrowserConnectorUi{
  pub(super) fn stop(&mut self){if let Some(service)=&self.service{service.stop();}self.token=None;}
 }
 impl Workbench{
- fn start_browser_connector(&mut self,cx:&mut Context<Self>)->Result<()>{
+ /// Called only by an explicit native Connect action. Reuse the existing
+ /// writer-bound service only when its scope exactly matches the active library.
+ pub(super) fn prepare_literature_capture(&mut self,collection:Option<(&str,u64)>,cx:&mut Context<Self>)->Result<BrowserCaptureAccess>{
+  let collection=collection.map(|(id,revision)|litshop_capture::provider_handoff::CaptureCollectionTarget::review(self.lib()?,revision,id)).transpose()?;
+  let scope=collection.as_ref().map(|target|target.capture_scope()).unwrap_or(litshop_capture::capture_scope_for_root(self.lib()?.root())?);
+  anyhow::ensure!(self.job.is_none(),crate::i18n::text("status.browser-connector-library-busy"));
+  if self.browser_connector.service.is_none(){self.start_browser_connector_for(collection,cx)?;}
+  let service=self.browser_connector.service.as_ref().context(crate::i18n::text("status.browser-connector-stopped"))?;
+  anyhow::ensure!(service.running()&&service.scope()==scope,crate::i18n::text("status.browser-connector-wait-stop"));
+  let token=self.browser_connector.token.as_ref().context(crate::i18n::text("status.browser-connector-stopped"))?.clone();
+  Ok(BrowserCaptureAccess{port:service.port(),token,scope})
+ }
+ fn start_browser_connector(&mut self,cx:&mut Context<Self>)->Result<()>{self.start_browser_connector_for(None,cx)}
+ fn start_browser_connector_for(&mut self,collection:Option<litshop_capture::provider_handoff::CaptureCollectionTarget>,cx:&mut Context<Self>)->Result<()>{
   self.lib()?;anyhow::ensure!(self.browser_connector.service.is_none(),crate::i18n::text("status.browser-connector-wait-stop"));anyhow::ensure!(self.job.is_none(),crate::i18n::text("status.browser-connector-library-busy"));
   let port=self.browser_connector.port.read(cx).value().trim().parse::<u16>().ok().filter(|p|*p>=1024).context(crate::i18n::text("status.browser-connector-invalid-port"))?;
   // Existing OS-backed CSPRNG. Ephemeral token, not a sync encryption key.
-  let token=litshop_sync::generate_key().iter().map(|b|format!("{b:02x}")).collect::<String>();let service=litshop_capture::OwnerConnector::start(self.lib()?.root(),port,&token)?;
+  let token=litshop_sync::generate_key().iter().map(|b|format!("{b:02x}")).collect::<String>();let service=litshop_capture::OwnerConnector::start_with_collection(self.lib()?.root(),port,&token,collection)?;
   self.browser_connector.service=Some(service);self.browser_connector.token=Some(token);self.report(Ok(()),crate::i18n::format_text("dynamic.browser-connector-listening",&[("port",port.to_string())]));let executor=cx.background_executor().clone();
   cx.spawn(async move|weak,cx|loop{executor.timer(Duration::from_millis(100)).await;let keep=weak.update(cx,|this,cx|this.poll_browser_connector(cx));if !matches!(keep,Ok(true)){break}}).detach();Ok(())
  }
