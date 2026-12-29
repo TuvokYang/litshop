@@ -1,0 +1,2150 @@
+//! Mediated, project-owned research files. No execution, absolute-path tool
+//! inputs, or direct Agent filesystem authority. Linux only until equivalent
+//! handle-relative operations can be verified on another platform.
+//!
+//! Exclusive leases serialize cooperating Litshop writers. Private ownership,
+//! O_NOFOLLOW/openat2 and mount-boundary checks reject unsafe paths. A separate
+//! process running as the same OS user is not an adversary this API can fence:
+//! no ordinary file API provides a hash-conditional rename against that actor.
+//! Such concurrent changes are detected where possible; displaced data remains
+//! in the transaction directory rather than being destroyed.
+use anyhow::{bail, ensure, Result};
+use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
+use std::path::{Path, PathBuf};
+use uuid::Uuid;
+
+pub const MAX_READ_BYTES: usize = 128 * 1024;
+pub const MAX_WRITE_BYTES: usize = 16 * 1024 * 1024;
+pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+pub const MAX_LIST_ENTRIES: usize = 256;
+const CONTROL: &str = ".litshop-workspace";
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct RelativePath(String);
+impl RelativePath {
+    pub fn new(value: impl Into<String>) -> Result<Self> {
+        let value = value.into();
+        ensure!(
+            !value.is_empty() && value.len() <= 1024,
+            "invalid workspace path length"
+        );
+        ensure!(
+            !value.contains(['\\', ':', '\0']) && !value.chars().any(char::is_control),
+            "invalid workspace path characters"
+        );
+        let parts: Vec<_> = value.split('/').collect();
+        ensure!(parts.len() <= 32, "workspace path depth exceeded");
+        for part in parts {
+            ensure!(
+                !part.is_empty()
+                    && part.len() <= 255
+                    && part != "."
+                    && part != ".."
+                    && !part.ends_with([' ', '.'])
+                    && !part.eq_ignore_ascii_case(CONTROL),
+                "invalid or reserved workspace path component"
+            );
+            // Portable document names: avoid Win32 reserved devices and characters.
+            ensure!(
+                !part.contains(['<', '>', '"', '|', '?', '*']),
+                "invalid workspace filename"
+            );
+            let stem = part.split('.').next().unwrap_or("").to_ascii_uppercase();
+            ensure!(
+                !matches!(
+                    stem.as_str(),
+                    "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
+                ) && !["COM", "LPT"]
+                    .iter()
+                    .any(|p| stem.strip_prefix(p).is_some_and(|s| matches!(
+                        s,
+                        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
+                    ))),
+                "reserved workspace filename"
+            );
+        }
+        Ok(Self(value))
+    }
+    pub fn as_str(&self) -> &str {
+        &self.0
+    }
+    fn parent_and_name(&self) -> (&str, &str) {
+        self.0.rsplit_once('/').unwrap_or(("", &self.0))
+    }
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub struct WorkspaceRights {
+    pub list: bool,
+    pub read: bool,
+    pub write: bool,
+    pub delete: bool,
+}
+impl WorkspaceRights {
+    pub const READ_ONLY: Self = Self {
+        list: true,
+        read: true,
+        write: false,
+        delete: false,
+    };
+    pub const ALL: Self = Self {
+        list: true,
+        read: true,
+        write: true,
+        delete: true,
+    };
+}
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WriteExpectation {
+    Missing,
+    Sha256(String),
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum EntryKind {
+    File,
+    Directory,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WorkspaceEntry {
+    pub path: String,
+    pub kind: EntryKind,
+    pub size: Option<u64>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WorkspaceList {
+    pub entries: Vec<WorkspaceEntry>,
+    pub truncated: bool,
+    pub skipped_unsafe: usize,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct WorkspaceRead {
+    pub path: String,
+    pub offset: u64,
+    pub bytes: Vec<u8>,
+    pub total_bytes: u64,
+    pub sha256: String,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum MutationKind {
+    Create,
+    Replace,
+    Delete,
+    Restore,
+    CreateDirectory,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MutationReceipt {
+    pub id: Uuid,
+    pub project_id: Uuid,
+    pub kind: MutationKind,
+    pub target: String,
+    pub before_sha256: Option<String>,
+    pub after_sha256: Option<String>,
+    pub restore_of: Option<Uuid>,
+    pub source_was_pending: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TransactionEntry {
+    pub receipt: MutationReceipt,
+    /// Intent with matching durable commit marker. Incomplete transactions
+    /// may still retain original content after a process or I/O failure.
+    pub committed: bool,
+    /// A file is present; it is not yet verified until a restore review.
+    pub retained_content: bool,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+pub struct TransactionList {
+    pub entries: Vec<TransactionEntry>,
+    pub truncated: bool,
+    pub skipped_invalid: usize,
+}
+fn hash(data: &[u8]) -> String {
+    format!("{:x}", Sha256::digest(data))
+}
+fn valid_sha(value: &str) -> Result<()> {
+    ensure!(
+        value.len() == 64
+            && value
+                .bytes()
+                .all(|b| b.is_ascii_digit() || (b'a'..=b'f').contains(&b)),
+        "expected lowercase SHA-256 digest"
+    );
+    Ok(())
+}
+
+/// A prospective root and reviewed permission ceiling. Merely constructing the
+/// review never creates project files. It is consumed on explicit approval.
+pub struct WorkspaceRootReview {
+    project_id: Uuid,
+    path: PathBuf,
+    literature: PathBuf,
+    #[cfg(target_os = "linux")]
+    root: linux::RootBinding,
+}
+impl WorkspaceRootReview {
+    pub fn new(project_id: Uuid, root: &Path, literature_root: &Path) -> Result<Self> {
+        ensure!(!project_id.is_nil(), "invalid project ID");
+        #[cfg(target_os = "linux")]
+        {
+            let binding = linux::RootBinding::inspect(root, literature_root)?;
+            Ok(Self {
+                project_id,
+                path: root.to_owned(),
+                literature: literature_root.to_owned(),
+                root: binding,
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (root, literature_root);
+            bail!("secure workspace operations are not yet supported on this platform")
+        }
+    }
+    pub fn project_id(&self) -> Uuid {
+        self.project_id
+    }
+    pub fn path(&self) -> &Path {
+        &self.path
+    }
+    pub fn literature_root(&self) -> &Path {
+        &self.literature
+    }
+    pub fn approve(self, approved: bool, rights: WorkspaceRights) -> Result<WorkspaceLease> {
+        ensure!(approved, "workspace root approval required");
+        #[cfg(target_os = "linux")]
+        {
+            linux::acquire(self, rights)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = rights;
+            bail!("secure workspace operations are not yet supported on this platform")
+        }
+    }
+}
+
+pub struct WriteReview {
+    receipt: MutationReceipt,
+    lease_id: Uuid,
+    data: Vec<u8>,
+    #[cfg(target_os = "linux")]
+    expected: Option<linux::Snapshot>,
+    #[cfg(target_os = "linux")]
+    parent_id: (u64, u64),
+}
+impl WriteReview {
+    pub fn receipt(&self) -> &MutationReceipt {
+        &self.receipt
+    }
+    pub fn data(&self) -> &[u8] {
+        &self.data
+    }
+}
+pub struct DeleteReview {
+    receipt: MutationReceipt,
+    lease_id: Uuid,
+    #[cfg(target_os = "linux")]
+    expected: linux::Snapshot,
+    #[cfg(target_os = "linux")]
+    parent_id: (u64, u64),
+}
+impl DeleteReview {
+    pub fn receipt(&self) -> &MutationReceipt {
+        &self.receipt
+    }
+}
+pub struct RestoreReview {
+    receipt: MutationReceipt,
+    lease_id: Uuid,
+    #[cfg(target_os = "linux")]
+    expected: linux::Snapshot,
+    #[cfg(target_os = "linux")]
+    parent_id: (u64, u64),
+}
+impl RestoreReview {
+    pub fn receipt(&self) -> &MutationReceipt {
+        &self.receipt
+    }
+}
+pub struct DirectoryReview {
+    receipt: MutationReceipt,
+    lease_id: Uuid,
+    #[cfg(target_os = "linux")]
+    parent_id: (u64, u64),
+}
+impl DirectoryReview {
+    pub fn receipt(&self) -> &MutationReceipt {
+        &self.receipt
+    }
+}
+
+/// Non-clonable and process-local. Revocation prevents new operations and
+/// commits not yet started; it cannot undo an already-started atomic rename.
+pub struct WorkspaceLease {
+    project_id: Uuid,
+    lease_id: Uuid,
+    rights: WorkspaceRights,
+    revoked: std::sync::atomic::AtomicBool,
+    #[cfg(target_os = "linux")]
+    inner: linux::Lease,
+}
+impl WorkspaceLease {
+    pub fn project_id(&self) -> Uuid {
+        self.project_id
+    }
+    pub fn rights(&self) -> WorkspaceRights {
+        self.rights
+    }
+    pub fn revoke(&self) {
+        self.revoked
+            .store(true, std::sync::atomic::Ordering::Release);
+    }
+    pub fn is_revoked(&self) -> bool {
+        self.revoked.load(std::sync::atomic::Ordering::Acquire)
+    }
+    fn allow(&self, right: bool) -> Result<()> {
+        ensure!(!self.is_revoked(), "workspace lease revoked");
+        ensure!(right, "workspace permission denied");
+        Ok(())
+    }
+    pub fn list(&self, dir: Option<&RelativePath>, limit: usize) -> Result<WorkspaceList> {
+        self.list_after(dir, None, limit)
+    }
+    /// Ordered page after a previously returned path; not a persistent snapshot.
+    pub fn list_after(
+        &self,
+        dir: Option<&RelativePath>,
+        after: Option<&RelativePath>,
+        limit: usize,
+    ) -> Result<WorkspaceList> {
+        self.allow(self.rights.list)?;
+        if let Some(after) = after {
+            ensure!(
+                after.parent_and_name().0 == dir.map(RelativePath::as_str).unwrap_or(""),
+                "listing cursor is outside directory"
+            );
+        }
+        ensure!(
+            (1..=MAX_LIST_ENTRIES).contains(&limit),
+            "invalid listing limit"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.list(self, dir, after, limit)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = dir;
+            bail!("secure workspace operations unavailable")
+        }
+    }
+    pub fn read(
+        &self,
+        path: &RelativePath,
+        offset: u64,
+        max_bytes: usize,
+    ) -> Result<WorkspaceRead> {
+        self.allow(self.rights.read)?;
+        ensure!(
+            (1..=MAX_READ_BYTES).contains(&max_bytes),
+            "invalid read bound"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.read(self, path, offset, max_bytes)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (path, offset);
+            bail!("secure workspace operations unavailable")
+        }
+    }
+    pub fn review_write(
+        &self,
+        path: &RelativePath,
+        expected: WriteExpectation,
+        data: Vec<u8>,
+    ) -> Result<WriteReview> {
+        self.allow(self.rights.write)?;
+        ensure!(
+            data.len() <= MAX_WRITE_BYTES,
+            "workspace write limit exceeded"
+        );
+        if let WriteExpectation::Sha256(h) = &expected {
+            valid_sha(h)?;
+        }
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.review_write(self, path, expected, data)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (path, expected, data);
+            bail!("secure workspace operations unavailable")
+        }
+    }
+    pub fn apply_write(&self, review: WriteReview, approved: bool) -> Result<MutationReceipt> {
+        self.allow(self.rights.write)?;
+        ensure!(
+            approved && review.lease_id == self.lease_id,
+            "exact workspace write approval required"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.apply_write(self, review)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            bail!("secure workspace operations unavailable")
+        }
+    }
+    pub fn review_delete(
+        &self,
+        path: &RelativePath,
+        expected_sha256: &str,
+    ) -> Result<DeleteReview> {
+        self.allow(self.rights.delete)?;
+        valid_sha(expected_sha256)?;
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.review_delete(self, path, expected_sha256)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = path;
+            bail!("secure workspace operations unavailable")
+        }
+    }
+    pub fn apply_delete(&self, review: DeleteReview, approved: bool) -> Result<MutationReceipt> {
+        self.allow(self.rights.delete)?;
+        ensure!(
+            approved && review.lease_id == self.lease_id,
+            "exact workspace delete approval required"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.apply_delete(self, review)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            bail!("secure workspace operations unavailable")
+        }
+    }
+    /// List durable transaction receipts, including incomplete intents. No
+    /// original-content assurance is implied by presence alone.
+    pub fn transactions(&self, limit: usize) -> Result<TransactionList> {
+        self.transactions_after(None, limit)
+    }
+    /// Ordered page after a returned transaction UUID.
+    pub fn transactions_after(&self, after: Option<Uuid>, limit: usize) -> Result<TransactionList> {
+        self.allow(self.rights.list)?;
+        ensure!(
+            (1..=MAX_LIST_ENTRIES).contains(&limit),
+            "invalid transaction listing limit"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.transactions(self, after, limit)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            bail!("secure workspace operations unavailable")
+        }
+    }
+    /// Restore original bytes of a committed or interrupted deletion or
+    /// replacement to a reviewed missing path. The exact preview identifies
+    /// pending source receipts. No overwrite and no consumption of backup.
+
+    pub fn review_restore(
+        &self,
+        receipt_id: Uuid,
+        destination: &RelativePath,
+        expected_sha256: &str,
+    ) -> Result<RestoreReview> {
+        self.allow(self.rights.write)?;
+        valid_sha(expected_sha256)?;
+        #[cfg(target_os = "linux")]
+        {
+            self.inner
+                .review_restore(self, receipt_id, destination, expected_sha256)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (receipt_id, destination);
+            bail!("secure workspace operations unavailable")
+        }
+    }
+    pub fn apply_restore(&self, review: RestoreReview, approved: bool) -> Result<MutationReceipt> {
+        self.allow(self.rights.write)?;
+        ensure!(
+            approved && review.lease_id == self.lease_id,
+            "exact workspace restore approval required"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.apply_restore(self, review)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            bail!("secure workspace operations unavailable")
+        }
+    }
+    pub fn review_create_dir(&self, path: &RelativePath) -> Result<DirectoryReview> {
+        self.allow(self.rights.write)?;
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.review_create_dir(self, path)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = path;
+            bail!("secure workspace operations unavailable")
+        }
+    }
+    pub fn apply_create_dir(
+        &self,
+        review: DirectoryReview,
+        approved: bool,
+    ) -> Result<MutationReceipt> {
+        self.allow(self.rights.write)?;
+        ensure!(
+            approved && review.lease_id == self.lease_id,
+            "exact workspace directory approval required"
+        );
+        #[cfg(target_os = "linux")]
+        {
+            self.inner.apply_create_dir(self, review)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            bail!("secure workspace operations unavailable")
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::*;
+    use anyhow::{anyhow, Context};
+    use std::{
+        ffi::{CStr, CString},
+        fs::{File, Metadata},
+        io::{self, Read, Write},
+        os::{
+            fd::{AsRawFd, FromRawFd, RawFd},
+            unix::{ffi::OsStrExt, fs::MetadataExt},
+        },
+        sync::Mutex,
+    };
+    const DIR_FLAGS: i32 = libc::O_RDONLY | libc::O_DIRECTORY | libc::O_CLOEXEC | libc::O_NOFOLLOW;
+    const RESOLVE_NO_XDEV: u64 = 0x01;
+    const RESOLVE_NO_MAGICLINKS: u64 = 0x02;
+    const RESOLVE_NO_SYMLINKS: u64 = 0x04;
+    const RESOLVE_BENEATH: u64 = 0x08;
+    const REL_RESOLVE: u64 =
+        RESOLVE_NO_XDEV | RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS | RESOLVE_BENEATH;
+    const MAX_RECORD: usize = 16 * 1024;
+    const MAX_SCAN: usize = 8192;
+    const MAX_TRANSACTION_SCAN: usize = 65_536;
+    const LOCK: &str = "lease.lock";
+    const PROJECT: &str = "project.json";
+    const TXNS: &str = "transactions";
+    const INTENT: &str = "intent.json";
+    const COMMITTED: &str = "committed.json";
+    const CONTENT: &str = "content";
+    #[repr(C)]
+    struct OpenHow {
+        flags: u64,
+        mode: u64,
+        resolve: u64,
+    }
+    fn euid() -> u32 {
+        unsafe { libc::geteuid() }
+    }
+    fn id(m: &Metadata) -> (u64, u64) {
+        (m.dev(), m.ino())
+    }
+    fn open_how(dir: RawFd, name: &[u8], flags: i32, mode: u32, resolve: u64) -> io::Result<File> {
+        let name = CString::new(name)?;
+        let how = OpenHow {
+            flags: flags as u64,
+            mode: mode as u64,
+            resolve,
+        };
+        let fd = unsafe {
+            libc::syscall(
+                libc::SYS_openat2,
+                dir,
+                name.as_ptr(),
+                &how,
+                std::mem::size_of::<OpenHow>(),
+            )
+        };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        Ok(unsafe { File::from_raw_fd(fd as RawFd) })
+    }
+    fn absolute_dir(path: &Path) -> Result<File> {
+        ensure!(
+            path.is_absolute() && path.canonicalize()? == path,
+            "workspace directory must be absolute and canonical"
+        );
+        let f = open_how(
+            libc::AT_FDCWD,
+            path.as_os_str().as_bytes(),
+            DIR_FLAGS,
+            0,
+            RESOLVE_NO_MAGICLINKS | RESOLVE_NO_SYMLINKS,
+        )
+        .context("secure Linux directory access unavailable")?;
+        // Never use a group/other-writable ancestor as an identity anchor.
+        for ancestor in path.ancestors() {
+            let m = std::fs::symlink_metadata(ancestor)?;
+            ensure!(
+                m.is_dir() && (m.uid() == 0 || m.uid() == euid()) && m.mode() & 0o022 == 0,
+                "unsafe workspace root ancestor"
+            );
+        }
+        Ok(f)
+    }
+    fn private_dir(f: &File) -> Result<Metadata> {
+        let m = f.metadata()?;
+        ensure!(
+            m.is_dir() && m.uid() == euid() && m.mode() & 0o777 == 0o700,
+            "workspace root/control directory is not private"
+        );
+        Ok(m)
+    }
+    fn ordinary_dir(f: &File) -> Result<Metadata> {
+        let m = f.metadata()?;
+        ensure!(
+            m.is_dir() && m.uid() == euid() && m.mode() & 0o022 == 0,
+            "unsafe workspace directory"
+        );
+        Ok(m)
+    }
+    fn ordinary_file(f: &File) -> Result<Metadata> {
+        let m = f.metadata()?;
+        ensure!(
+            m.is_file() && m.uid() == euid() && m.nlink() == 1 && m.mode() & 0o022 == 0,
+            "unsafe workspace file (special, linked, or externally writable)"
+        );
+        Ok(m)
+    }
+    fn dir_at(parent: &File, name: &str) -> Result<File> {
+        let mut f = parent.try_clone()?;
+        if name.is_empty() {
+            return Ok(f);
+        }
+        for component in name.split('/') {
+            f = open_how(
+                f.as_raw_fd(),
+                component.as_bytes(),
+                DIR_FLAGS,
+                0,
+                REL_RESOLVE,
+            )?;
+            ordinary_dir(&f)?;
+        }
+        Ok(f)
+    }
+    // O_PATH does not open a device/FIFO for I/O. Only a verified ordinary
+    // file is reopened, via its own still-held /proc/self/fd reference.
+    fn entry_at(parent: &File, name: &str) -> io::Result<File> {
+        open_how(
+            parent.as_raw_fd(),
+            name.as_bytes(),
+            libc::O_PATH | libc::O_CLOEXEC | libc::O_NOFOLLOW,
+            0,
+            REL_RESOLVE,
+        )
+    }
+    fn reopen_file(entry: &File, flags: i32) -> io::Result<File> {
+        let before = ordinary_file(entry).map_err(io::Error::other)?;
+        let path = CString::new(format!("/proc/self/fd/{}", entry.as_raw_fd()))?;
+        let fd = unsafe { libc::open(path.as_ptr(), flags | libc::O_CLOEXEC | libc::O_NONBLOCK) };
+        if fd < 0 {
+            return Err(io::Error::last_os_error());
+        }
+        let file = unsafe { File::from_raw_fd(fd) };
+        let after = ordinary_file(&file).map_err(io::Error::other)?;
+        if id(&before) != id(&after) {
+            return Err(io::Error::other("opened file identity changed"));
+        }
+        Ok(file)
+    }
+    fn file_at(parent: &File, name: &str) -> io::Result<File> {
+        reopen_file(&entry_at(parent, name)?, libc::O_RDONLY)
+    }
+    fn new_file(parent: &File, name: &str) -> Result<File> {
+        Ok(open_how(
+            parent.as_raw_fd(),
+            name.as_bytes(),
+            libc::O_WRONLY | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_CREAT | libc::O_EXCL,
+            0o600,
+            REL_RESOLVE,
+        )?)
+    }
+    fn mkdir(parent: &File, name: &str) -> io::Result<()> {
+        let s = CString::new(name)?;
+        if unsafe { libc::mkdirat(parent.as_raw_fd(), s.as_ptr(), 0o700) } == 0 {
+            Ok(())
+        } else {
+            Err(io::Error::last_os_error())
+        }
+    }
+    fn private_child(parent: &File, name: &str, create: bool) -> Result<File> {
+        if create {
+            match mkdir(parent, name) {
+                Ok(()) => parent.sync_all()?,
+                Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        let f = dir_at(parent, name)?;
+        private_dir(&f)?;
+        Ok(f)
+    }
+    fn rename(src: &File, s: &str, dst: &File, d: &str, flags: u32) -> Result<()> {
+        let s = CString::new(s)?;
+        let d = CString::new(d)?;
+        let r = unsafe {
+            libc::syscall(
+                libc::SYS_renameat2,
+                src.as_raw_fd(),
+                s.as_ptr(),
+                dst.as_raw_fd(),
+                d.as_ptr(),
+                flags,
+            )
+        };
+        ensure!(
+            r == 0,
+            "secure workspace rename failed: {}",
+            io::Error::last_os_error()
+        );
+        Ok(())
+    }
+    fn local_fs(f: &File) -> Result<()> {
+        let mut stat = std::mem::MaybeUninit::<libc::statfs>::uninit();
+        ensure!(
+            unsafe { libc::fstatfs(f.as_raw_fd(), stat.as_mut_ptr()) } == 0,
+            "workspace filesystem identity unavailable"
+        );
+        let ty = unsafe { stat.assume_init() }.f_type as u64;
+        ensure!(
+            matches!(ty, 0xef53 | 0x58465342 | 0x9123683e),
+            "workspace requires a verified local ext/XFS/Btrfs filesystem"
+        );
+        Ok(())
+    }
+    fn mount_id(file: &File) -> Result<u64> {
+        let mut st = std::mem::MaybeUninit::<libc::statx>::zeroed();
+        let r = unsafe {
+            libc::statx(
+                file.as_raw_fd(),
+                b"\0".as_ptr().cast(),
+                libc::AT_EMPTY_PATH,
+                libc::STATX_MNT_ID,
+                st.as_mut_ptr(),
+            )
+        };
+        ensure!(r == 0, "workspace mount identity unavailable");
+        let st = unsafe { st.assume_init() };
+        ensure!(
+            st.stx_mask & libc::STATX_MNT_ID != 0,
+            "workspace mount identity unsupported"
+        );
+        Ok(st.stx_mnt_id)
+    }
+    fn decode_mount_path(input: &[u8]) -> Result<PathBuf> {
+        use std::os::unix::ffi::OsStringExt;
+        let mut out = Vec::new();
+        let mut i = 0;
+        while i < input.len() {
+            if input[i] == b'\\' {
+                ensure!(
+                    i + 3 < input.len()
+                        && input[i + 1..i + 4]
+                            .iter()
+                            .all(|b| (b'0'..=b'7').contains(b)),
+                    "invalid mount identity path"
+                );
+                let value = u16::from(input[i + 1] - b'0') * 64
+                    + u16::from(input[i + 2] - b'0') * 8
+                    + u16::from(input[i + 3] - b'0');
+                ensure!(value != 0 && value <= 255, "invalid mount identity path");
+                out.push(value as u8);
+                i += 4;
+            } else {
+                out.push(input[i]);
+                i += 1;
+            }
+        }
+        Ok(PathBuf::from(std::ffi::OsString::from_vec(out)))
+    }
+    // Conservatively reject same-device roots exposed via distinct mount
+    // aliases, and other mounts of the workspace volume beneath literature.
+    // Descendant access is independently restricted by RESOLVE_NO_XDEV.
+    fn verify_volume_separation(
+        root: &File,
+        library: &File,
+        literature: &Path,
+    ) -> Result<(u64, u64)> {
+        let root_mount = mount_id(root)?;
+        let library_mount = mount_id(library)?;
+        let root_dev = root.metadata()?.dev();
+        let library_dev = library.metadata()?.dev();
+        ensure!(
+            root_dev != library_dev || root_mount == library_mount,
+            "workspace and literature use ambiguous same-volume mount aliases"
+        );
+        let mut bytes = Vec::new();
+        File::open("/proc/self/mountinfo")?
+            .take(1024 * 1024 + 1)
+            .read_to_end(&mut bytes)?;
+        ensure!(
+            bytes.len() <= 1024 * 1024,
+            "mount identity table exceeds limit"
+        );
+        let device = format!("{}:{}", libc::major(root_dev), libc::minor(root_dev));
+        let mut seen_root = false;
+        let mut seen_library = false;
+        for line in bytes.split(|b| *b == b'\n').filter(|v| !v.is_empty()) {
+            let fields: Vec<_> = line.split(|b| *b == b' ').take(5).collect();
+            ensure!(fields.len() == 5, "invalid mount identity table");
+            let mnt = std::str::from_utf8(fields[0])?.parse::<u64>()?;
+            if mnt == root_mount {
+                seen_root = true
+            }
+            if mnt == library_mount {
+                seen_library = true
+            }
+            if fields[2] == device.as_bytes() && mnt != root_mount {
+                let mount_path = decode_mount_path(fields[4])?;
+                ensure!(
+                    !mount_path.starts_with(literature),
+                    "workspace volume has a mount alias inside literature storage"
+                );
+            }
+        }
+        ensure!(
+            seen_root && seen_library,
+            "workspace mount changed during review"
+        );
+        Ok((root_mount, library_mount))
+    }
+    #[derive(Debug)]
+    pub(super) struct RootBinding {
+        root: File,
+        root_id: (u64, u64),
+        library_id: (u64, u64),
+        mounts: (u64, u64),
+        path: PathBuf,
+        literature: PathBuf,
+    }
+    impl RootBinding {
+        pub(super) fn inspect(root: &Path, literature: &Path) -> Result<Self> {
+            let root_fd = absolute_dir(root)?;
+            let root_id = id(&private_dir(&root_fd)?);
+            local_fs(&root_fd)?;
+            let library_fd = absolute_dir(literature)?;
+            let library_id = id(&library_fd.metadata()?);
+            let mounts = verify_volume_separation(&root_fd, &library_fd, literature)?;
+            ensure!(
+                !root.starts_with(literature)
+                    && !literature.starts_with(root)
+                    && root_id != library_id,
+                "workspace must be independent of literature storage"
+            );
+            for ancestor in root.ancestors() {
+                ensure!(
+                    id(&std::fs::metadata(ancestor)?) != library_id,
+                    "workspace root overlaps literature storage"
+                );
+            }
+            for ancestor in literature.ancestors() {
+                ensure!(
+                    id(&std::fs::metadata(ancestor)?) != root_id,
+                    "literature storage overlaps workspace"
+                );
+            }
+            Ok(Self {
+                root: root_fd,
+                root_id,
+                library_id,
+                mounts,
+                path: root.to_owned(),
+                literature: literature.to_owned(),
+            })
+        }
+        fn verify(&self) -> Result<()> {
+            let current = Self::inspect(&self.path, &self.literature)?;
+            ensure!(
+                current.root_id == self.root_id
+                    && current.library_id == self.library_id
+                    && current.mounts == self.mounts
+                    && id(&self.root.metadata()?) == self.root_id,
+                "workspace root or literature binding changed after review"
+            );
+            Ok(())
+        }
+    }
+    #[derive(Serialize, Deserialize, PartialEq, Eq)]
+    #[serde(deny_unknown_fields)]
+    struct ProjectBinding {
+        schema: u32,
+        project_id: Uuid,
+        device: u64,
+        inode: u64,
+    }
+    fn save_record<T: Serialize>(dir: &File, name: &str, record: &T) -> Result<()> {
+        let data = serde_json::to_vec(record)?;
+        ensure!(data.len() <= MAX_RECORD, "oversized workspace record");
+        let staged = format!(".pending-{}", Uuid::new_v4());
+        let mut file = new_file(dir, &staged)?;
+        file.write_all(&data)?;
+        file.sync_all()?;
+        rename(dir, &staged, dir, name, libc::RENAME_NOREPLACE)?;
+        dir.sync_all()?;
+        Ok(())
+    }
+    fn read_record<T: serde::de::DeserializeOwned>(dir: &File, name: &str) -> Result<T> {
+        let f = file_at(dir, name)?;
+        ordinary_file(&f)?;
+        let mut data = Vec::new();
+        f.take((MAX_RECORD + 1) as u64).read_to_end(&mut data)?;
+        ensure!(data.len() <= MAX_RECORD, "oversized workspace record");
+        Ok(serde_json::from_slice(&data)?)
+    }
+    fn acquire_lock(control: &File) -> Result<File> {
+        let f = match open_how(
+            control.as_raw_fd(),
+            LOCK.as_bytes(),
+            libc::O_RDWR | libc::O_CLOEXEC | libc::O_NOFOLLOW | libc::O_CREAT | libc::O_EXCL,
+            0o600,
+            REL_RESOLVE,
+        ) {
+            Ok(f) => {
+                f.sync_all()?;
+                control.sync_all()?;
+                f
+            }
+            Err(e) if e.kind() == io::ErrorKind::AlreadyExists => {
+                reopen_file(&entry_at(control, LOCK)?, libc::O_RDWR)?
+            }
+            Err(e) => return Err(e.into()),
+        };
+        ordinary_file(&f)?;
+        ensure!(
+            unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } == 0,
+            "workspace already leased"
+        );
+        Ok(f)
+    }
+    pub(super) fn acquire(
+        review: WorkspaceRootReview,
+        rights: WorkspaceRights,
+    ) -> Result<WorkspaceLease> {
+        review.root.verify()?;
+        let control = private_child(&review.root.root, CONTROL, true)?;
+        let lock = acquire_lock(&control)?;
+        let binding = ProjectBinding {
+            schema: 1,
+            project_id: review.project_id,
+            device: review.root.root_id.0,
+            inode: review.root.root_id.1,
+        };
+        match file_at(&control, PROJECT) {
+            Ok(_) => ensure!(
+                read_record::<ProjectBinding>(&control, PROJECT)? == binding,
+                "workspace already bound to another project or location"
+            ),
+            Err(e) if e.kind() == io::ErrorKind::NotFound => {
+                // Missing project binding beside journal data is damage, not
+                // authorization to adopt an existing project's workspace.
+                ensure_missing(&control, TXNS)?;
+                save_record(&control, PROJECT, &binding)?
+            }
+            Err(e) => return Err(e.into()),
+        }
+        let txns = private_child(&control, TXNS, true)?;
+        let inner = Lease {
+            binding: review.root,
+            control,
+            txns,
+            lock,
+            project: binding,
+            gate: Mutex::new(()),
+        };
+        let lease = WorkspaceLease {
+            project_id: review.project_id,
+            lease_id: Uuid::new_v4(),
+            rights,
+            revoked: std::sync::atomic::AtomicBool::new(false),
+            inner,
+        };
+        lease.inner.verify(&lease)?;
+        Ok(lease)
+    }
+    pub(super) struct Lease {
+        binding: RootBinding,
+        control: File,
+        txns: File,
+        lock: File,
+        project: ProjectBinding,
+        gate: Mutex<()>,
+    }
+    #[derive(Clone, Debug, PartialEq, Eq)]
+    pub(super) struct Snapshot {
+        device: u64,
+        inode: u64,
+        size: u64,
+        mtime: i64,
+        mtime_ns: i64,
+        ctime: i64,
+        ctime_ns: i64,
+        sha256: String,
+    }
+    fn unchanged(a: &Metadata, b: &Metadata) -> bool {
+        id(a) == id(b)
+            && a.len() == b.len()
+            && a.mtime() == b.mtime()
+            && a.mtime_nsec() == b.mtime_nsec()
+            && a.ctime() == b.ctime()
+            && a.ctime_nsec() == b.ctime_nsec()
+    }
+    fn capture(
+        parent: &File,
+        name: &str,
+        range: Option<(u64, usize)>,
+    ) -> Result<(Snapshot, Vec<u8>)> {
+        let mut f = file_at(parent, name)?;
+        let before = ordinary_file(&f)?;
+        ensure!(
+            before.len() <= MAX_FILE_BYTES,
+            "workspace file exceeds verified read limit"
+        );
+        let (start, max) = range.unwrap_or((0, 0));
+        ensure!(
+            start <= before.len(),
+            "workspace read offset beyond end of file"
+        );
+        let end = start.saturating_add(max as u64).min(before.len());
+        let mut selected = Vec::with_capacity((end - start) as usize);
+        let mut digest = Sha256::new();
+        let mut buf = [0u8; 64 * 1024];
+        let mut pos = 0u64;
+        loop {
+            let n = f.read(&mut buf)?;
+            if n == 0 {
+                break;
+            }
+            ensure!(
+                pos + n as u64 <= MAX_FILE_BYTES,
+                "workspace file grew beyond verified read limit"
+            );
+            digest.update(&buf[..n]);
+            let lo = start.max(pos);
+            let hi = end.min(pos + n as u64);
+            if lo < hi {
+                selected.extend_from_slice(&buf[(lo - pos) as usize..(hi - pos) as usize]);
+            }
+            pos += n as u64;
+        }
+        let after = ordinary_file(&f)?;
+        ensure!(
+            pos == before.len() && unchanged(&before, &after),
+            "workspace file changed during read"
+        );
+        let current = file_at(parent, name)?;
+        let current = ordinary_file(&current)?;
+        ensure!(
+            unchanged(&after, &current),
+            "workspace file changed during verification"
+        );
+        Ok((
+            Snapshot {
+                device: before.dev(),
+                inode: before.ino(),
+                size: pos,
+                mtime: before.mtime(),
+                mtime_ns: before.mtime_nsec(),
+                ctime: before.ctime(),
+                ctime_ns: before.ctime_nsec(),
+                sha256: format!("{:x}", digest.finalize()),
+            },
+            selected,
+        ))
+    }
+    fn same_moved(a: &Snapshot, b: &Snapshot) -> bool {
+        a.device == b.device && a.inode == b.inode && a.size == b.size && a.sha256 == b.sha256
+    }
+    fn ensure_missing(parent: &File, name: &str) -> Result<()> {
+        match entry_at(parent, name) {
+            Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
+            Ok(_) => bail!("workspace destination already exists"),
+            Err(_) => bail!("workspace destination is unsafe or unavailable"),
+        }
+    }
+    fn receipt(
+        lease: &WorkspaceLease,
+        kind: MutationKind,
+        path: &RelativePath,
+        before: Option<String>,
+        after: Option<String>,
+        restore_of: Option<Uuid>,
+    ) -> MutationReceipt {
+        MutationReceipt {
+            id: Uuid::new_v4(),
+            project_id: lease.project_id,
+            kind,
+            target: path.as_str().to_owned(),
+            before_sha256: before,
+            after_sha256: after,
+            restore_of,
+            source_was_pending: false,
+        }
+    }
+    // Linux fdopendir owns the duplicated descriptor. Resetting a shared
+    // directory read offset would interfere with another operation; instead
+    // reopen "." to obtain an independent open file description.
+    struct DirStream(*mut libc::DIR);
+    impl Drop for DirStream {
+        fn drop(&mut self) {
+            unsafe {
+                libc::closedir(self.0);
+            }
+        }
+    }
+    fn names(dir: &File, max_scan: usize) -> Result<Vec<String>> {
+        let f = open_how(dir.as_raw_fd(), b".", DIR_FLAGS, 0, REL_RESOLVE)?;
+        use std::os::fd::IntoRawFd;
+        let fd = f.into_raw_fd();
+        let d = unsafe { libc::fdopendir(fd) };
+        if d.is_null() {
+            unsafe {
+                libc::close(fd);
+            }
+            bail!("directory listing unavailable");
+        }
+        let stream = DirStream(d);
+        let mut values = Vec::new();
+        loop {
+            unsafe { *libc::__errno_location() = 0 };
+            let e = unsafe { libc::readdir(stream.0) };
+            if e.is_null() {
+                ensure!(
+                    unsafe { *libc::__errno_location() } == 0,
+                    "directory listing failed"
+                );
+                break;
+            }
+            let bytes = unsafe { CStr::from_ptr((*e).d_name.as_ptr()) }.to_bytes();
+            if bytes == b"." || bytes == b".." {
+                continue;
+            }
+            ensure!(
+                values.len() < max_scan,
+                "workspace directory exceeds scan limit"
+            );
+            // Invalid UTF-8 names cannot become valid user tool paths.
+            values.push(String::from_utf8(bytes.to_vec()).unwrap_or_default());
+        }
+        values.sort();
+        Ok(values)
+    }
+    impl Lease {
+        fn verify(&self, lease: &WorkspaceLease) -> Result<()> {
+            ensure!(!lease.is_revoked(), "workspace lease revoked");
+            self.binding.verify()?;
+            let current = private_child(&self.binding.root, CONTROL, false)?;
+            ensure!(
+                id(&current.metadata()?) == id(&private_dir(&self.control)?),
+                "workspace control directory changed"
+            );
+            let current = private_child(&self.control, TXNS, false)?;
+            ensure!(
+                id(&current.metadata()?) == id(&private_dir(&self.txns)?),
+                "workspace transaction directory changed"
+            );
+            let lock = file_at(&self.control, LOCK)?;
+            ensure!(
+                id(&ordinary_file(&lock)?) == id(&ordinary_file(&self.lock)?),
+                "workspace lease lock changed"
+            );
+            ensure!(
+                read_record::<ProjectBinding>(&self.control, PROJECT)? == self.project,
+                "project root binding changed"
+            );
+            Ok(())
+        }
+        fn parent(&self, path: &RelativePath) -> Result<(File, String)> {
+            let (parent, name) = path.parent_and_name();
+            let parent = dir_at(&self.binding.root, parent)?;
+            Ok((parent, name.into()))
+        }
+        fn verify_parent(&self, path: &RelativePath, parent: &File) -> Result<()> {
+            let (current, _) = self.parent(path)?;
+            ensure!(
+                id(&current.metadata()?) == id(&ordinary_dir(parent)?),
+                "workspace parent changed"
+            );
+            Ok(())
+        }
+        pub(super) fn list(
+            &self,
+            lease: &WorkspaceLease,
+            dir: Option<&RelativePath>,
+            after: Option<&RelativePath>,
+            limit: usize,
+        ) -> Result<WorkspaceList> {
+            let _gate = self
+                .gate
+                .lock()
+                .map_err(|_| anyhow!("workspace gate unavailable"))?;
+            self.verify(lease)?;
+            let f = dir_at(
+                &self.binding.root,
+                dir.map(RelativePath::as_str).unwrap_or(""),
+            )?;
+            let mut entries = Vec::new();
+            let mut skipped = 0;
+            for name in names(&f, MAX_SCAN)? {
+                if name.eq_ignore_ascii_case(CONTROL) {
+                    continue;
+                }
+                let path = dir
+                    .map(|p| format!("{}/{name}", p.as_str()))
+                    .unwrap_or_else(|| name.clone());
+                if RelativePath::new(&path).is_err() {
+                    skipped += 1;
+                    continue;
+                }
+                if after.is_some_and(|cursor| path.as_str() <= cursor.as_str()) {
+                    continue;
+                }
+                let Ok(entry) = entry_at(&f, &name) else {
+                    skipped += 1;
+                    continue;
+                };
+                let m = entry.metadata()?;
+                let (kind, size) = if m.is_file() && ordinary_file(&entry).is_ok() {
+                    (EntryKind::File, Some(m.len()))
+                } else if m.is_dir() && ordinary_dir(&entry).is_ok() {
+                    (EntryKind::Directory, None)
+                } else {
+                    skipped += 1;
+                    continue;
+                };
+                entries.push(WorkspaceEntry { path, kind, size });
+                if entries.len() > limit {
+                    break;
+                }
+            }
+            entries.sort_by(|a, b| a.path.cmp(&b.path));
+            let truncated = entries.len() > limit;
+            entries.truncate(limit);
+            self.verify(lease)?;
+            let current = dir_at(
+                &self.binding.root,
+                dir.map(RelativePath::as_str).unwrap_or(""),
+            )?;
+            ensure!(
+                id(&current.metadata()?) == id(&f.metadata()?),
+                "workspace directory changed"
+            );
+            Ok(WorkspaceList {
+                entries,
+                truncated,
+                skipped_unsafe: skipped,
+            })
+        }
+        pub(super) fn read(
+            &self,
+            lease: &WorkspaceLease,
+            path: &RelativePath,
+            offset: u64,
+            max: usize,
+        ) -> Result<WorkspaceRead> {
+            let _gate = self
+                .gate
+                .lock()
+                .map_err(|_| anyhow!("workspace gate unavailable"))?;
+            self.verify(lease)?;
+            let (parent, name) = self.parent(path)?;
+            let (snapshot, bytes) = capture(&parent, &name, Some((offset, max)))?;
+            self.verify(lease)?;
+            self.verify_parent(path, &parent)?;
+            Ok(WorkspaceRead {
+                path: path.as_str().into(),
+                offset,
+                bytes,
+                total_bytes: snapshot.size,
+                sha256: snapshot.sha256,
+            })
+        }
+        pub(super) fn review_write(
+            &self,
+            lease: &WorkspaceLease,
+            path: &RelativePath,
+            expected: WriteExpectation,
+            data: Vec<u8>,
+        ) -> Result<WriteReview> {
+            let _gate = self
+                .gate
+                .lock()
+                .map_err(|_| anyhow!("workspace gate unavailable"))?;
+            self.verify(lease)?;
+            let (parent, name) = self.parent(path)?;
+            let snapshot = match expected {
+                WriteExpectation::Missing => {
+                    ensure_missing(&parent, &name)?;
+                    None
+                }
+                WriteExpectation::Sha256(h) => {
+                    let (s, _) = capture(&parent, &name, None)?;
+                    ensure!(s.sha256 == h, "workspace write conflict: digest mismatch");
+                    Some(s)
+                }
+            };
+            self.verify(lease)?;
+            self.verify_parent(path, &parent)?;
+            let kind = if snapshot.is_some() {
+                MutationKind::Replace
+            } else {
+                MutationKind::Create
+            };
+            Ok(WriteReview {
+                receipt: receipt(
+                    lease,
+                    kind,
+                    path,
+                    snapshot.as_ref().map(|s| s.sha256.clone()),
+                    Some(hash(&data)),
+                    None,
+                ),
+                lease_id: lease.lease_id,
+                data,
+                expected: snapshot,
+                parent_id: id(&parent.metadata()?),
+            })
+        }
+        fn begin(&self, record: &MutationReceipt) -> Result<File> {
+            let name = record.id.to_string();
+            mkdir(&self.txns, &name)?;
+            self.txns.sync_all()?;
+            let d = private_child(&self.txns, &name, false)?;
+            save_record(&d, INTENT, record)?;
+            Ok(d)
+        }
+        fn finish(
+            &self,
+            tx: &File,
+            parent: &File,
+            record: &MutationReceipt,
+        ) -> Result<MutationReceipt> {
+            (|| -> Result<()> {
+                parent.sync_all()?;
+                tx.sync_all()?;
+                save_record(tx, COMMITTED, record)?;
+                Ok(())
+            })()
+            .with_context(|| {
+                format!(
+                    "mutation may already be committed; inspect retained transaction {}",
+                    record.id
+                )
+            })?;
+            Ok(record.clone())
+        }
+        fn verify_expected(
+            &self,
+            parent: &File,
+            name: &str,
+            expected: Option<&Snapshot>,
+        ) -> Result<()> {
+            if let Some(expected) = expected {
+                ensure!(
+                    capture(parent, name, None)?.0 == *expected,
+                    "workspace file changed since exact review"
+                );
+            } else {
+                ensure_missing(parent, name)?
+            }
+            Ok(())
+        }
+        fn prepare_bytes(&self, tx: &File, bytes: &[u8]) -> Result<Snapshot> {
+            let mut f = new_file(tx, CONTENT)?;
+            f.write_all(bytes)?;
+            f.sync_all()?;
+            tx.sync_all()?;
+            Ok(capture(tx, CONTENT, None)?.0)
+        }
+        pub(super) fn apply_write(
+            &self,
+            lease: &WorkspaceLease,
+            review: WriteReview,
+        ) -> Result<MutationReceipt> {
+            let _gate = self
+                .gate
+                .lock()
+                .map_err(|_| anyhow!("workspace gate unavailable"))?;
+            self.verify(lease)?;
+            let path = RelativePath::new(&review.receipt.target)?;
+            let (parent, name) = self.parent(&path)?;
+            ensure!(
+                id(&parent.metadata()?) == review.parent_id,
+                "workspace parent replaced since review"
+            );
+            self.verify_expected(&parent, &name, review.expected.as_ref())?;
+            let tx = self.begin(&review.receipt)?;
+            let prepared = self.prepare_bytes(&tx, &review.data)?;
+            ensure!(
+                Some(&prepared.sha256) == review.receipt.after_sha256.as_ref(),
+                "workspace staged digest mismatch"
+            );
+            self.verify_expected(&parent, &name, review.expected.as_ref())?;
+            self.verify(lease)?;
+            self.verify_parent(&path, &parent)?;
+            if let Some(expected) = review.expected {
+                rename(&tx, CONTENT, &parent, &name, libc::RENAME_EXCHANGE)?;
+                // Old bytes remain in tx/CONTENT. If an external same-UID
+                // writer raced the exchange, attempt a no-loss rollback only
+                // while both entries still match the observed exchanged files.
+                let old = capture(&tx, CONTENT, None);
+                let new = capture(&parent, &name, None);
+                if !old.as_ref().is_ok_and(|(o, _)| same_moved(o, &expected))
+                    || !new.as_ref().is_ok_and(|(n, _)| same_moved(n, &prepared))
+                {
+                    if let (Ok((old, _)), Ok((new, _))) = (&old, &new) {
+                        if same_moved(new, &prepared)
+                            && capture(&tx, CONTENT, None).is_ok_and(|(v, _)| same_moved(&v, old))
+                            && capture(&parent, &name, None).is_ok_and(|(v, _)| same_moved(&v, new))
+                        {
+                            let _ = rename(&tx, CONTENT, &parent, &name, libc::RENAME_EXCHANGE);
+                        }
+                    }
+                    let _ = parent.sync_all();
+                    let _ = tx.sync_all();
+                    bail!(
+                        "concurrent workspace alteration; retained transaction {}",
+                        review.receipt.id
+                    );
+                }
+            } else {
+                rename(&tx, CONTENT, &parent, &name, libc::RENAME_NOREPLACE)?;
+                ensure!(
+                    capture(&parent, &name, None).is_ok_and(|(s, _)| same_moved(&s, &prepared)),
+                    "workspace file changed during creation; retained transaction {}",
+                    review.receipt.id
+                );
+            }
+            self.finish(&tx, &parent, &review.receipt)
+        }
+        pub(super) fn review_delete(
+            &self,
+            lease: &WorkspaceLease,
+            path: &RelativePath,
+            expected: &str,
+        ) -> Result<DeleteReview> {
+            let _gate = self
+                .gate
+                .lock()
+                .map_err(|_| anyhow!("workspace gate unavailable"))?;
+            self.verify(lease)?;
+            let (parent, name) = self.parent(path)?;
+            let (s, _) = capture(&parent, &name, None)?;
+            ensure!(
+                s.sha256 == expected,
+                "workspace delete conflict: digest mismatch"
+            );
+            self.verify(lease)?;
+            self.verify_parent(path, &parent)?;
+            Ok(DeleteReview {
+                receipt: receipt(
+                    lease,
+                    MutationKind::Delete,
+                    path,
+                    Some(s.sha256.clone()),
+                    None,
+                    None,
+                ),
+                lease_id: lease.lease_id,
+                expected: s,
+                parent_id: id(&parent.metadata()?),
+            })
+        }
+        pub(super) fn apply_delete(
+            &self,
+            lease: &WorkspaceLease,
+            review: DeleteReview,
+        ) -> Result<MutationReceipt> {
+            let _gate = self
+                .gate
+                .lock()
+                .map_err(|_| anyhow!("workspace gate unavailable"))?;
+            self.verify(lease)?;
+            let path = RelativePath::new(&review.receipt.target)?;
+            let (parent, name) = self.parent(&path)?;
+            ensure!(
+                id(&parent.metadata()?) == review.parent_id,
+                "workspace parent replaced since review"
+            );
+            self.verify_expected(&parent, &name, Some(&review.expected))?;
+            let tx = self.begin(&review.receipt)?;
+            self.verify_expected(&parent, &name, Some(&review.expected))?;
+            self.verify(lease)?;
+            self.verify_parent(&path, &parent)?;
+            rename(&parent, &name, &tx, CONTENT, libc::RENAME_NOREPLACE)?;
+            if !capture(&tx, CONTENT, None).is_ok_and(|(s, _)| same_moved(&s, &review.expected)) {
+                // Never overwrite a newer destination while attempting rollback.
+                let _ = rename(&tx, CONTENT, &parent, &name, libc::RENAME_NOREPLACE);
+                let _ = parent.sync_all();
+                let _ = tx.sync_all();
+                bail!(
+                    "concurrent workspace alteration; retained transaction {}",
+                    review.receipt.id
+                );
+            }
+            self.finish(&tx, &parent, &review.receipt)
+        }
+        fn transaction_record(
+            &self,
+            lease: &WorkspaceLease,
+            receipt_id: Uuid,
+        ) -> Result<(File, MutationReceipt, bool)> {
+            let tx = private_child(&self.txns, &receipt_id.to_string(), false)?;
+            let intent: MutationReceipt = read_record(&tx, INTENT)?;
+            ensure!(
+                intent.id == receipt_id && intent.project_id == lease.project_id,
+                "invalid workspace transaction receipt"
+            );
+            RelativePath::new(&intent.target)?;
+            let committed = match entry_at(&tx, COMMITTED) {
+                Ok(_) => {
+                    let commit: MutationReceipt = read_record(&tx, COMMITTED)?;
+                    ensure!(intent == commit, "workspace transaction marker mismatch");
+                    true
+                }
+                Err(e) if e.kind() == io::ErrorKind::NotFound => false,
+                Err(e) => return Err(e.into()),
+            };
+            Ok((tx, intent, committed))
+        }
+        pub(super) fn transactions(
+            &self,
+            lease: &WorkspaceLease,
+            after: Option<Uuid>,
+            limit: usize,
+        ) -> Result<TransactionList> {
+            let _gate = self
+                .gate
+                .lock()
+                .map_err(|_| anyhow!("workspace gate unavailable"))?;
+            self.verify(lease)?;
+            let mut entries = Vec::new();
+            let mut skipped = 0;
+            for name in names(&self.txns, MAX_TRANSACTION_SCAN)? {
+                let Ok(id) = Uuid::parse_str(&name) else {
+                    skipped += 1;
+                    continue;
+                };
+                if id.to_string() != name {
+                    skipped += 1;
+                    continue;
+                }
+                if after.is_some_and(|cursor| id <= cursor) {
+                    continue;
+                }
+                let Ok((tx, receipt, committed)) = self.transaction_record(lease, id) else {
+                    skipped += 1;
+                    continue;
+                };
+                let retained_content = entry_at(&tx, CONTENT)
+                    .ok()
+                    .is_some_and(|f| ordinary_file(&f).is_ok());
+                entries.push(TransactionEntry {
+                    receipt,
+                    committed,
+                    retained_content,
+                });
+                if entries.len() > limit {
+                    break;
+                }
+            }
+            entries.sort_by_key(|e| e.receipt.id);
+            let truncated = entries.len() > limit;
+            entries.truncate(limit);
+            self.verify(lease)?;
+            Ok(TransactionList {
+                entries,
+                truncated,
+                skipped_invalid: skipped,
+            })
+        }
+        fn restore_source(
+            &self,
+            lease: &WorkspaceLease,
+            receipt_id: Uuid,
+        ) -> Result<(File, MutationReceipt, Snapshot, bool)> {
+            let (tx, intent, committed) = self.transaction_record(lease, receipt_id)?;
+            ensure!(
+                matches!(intent.kind, MutationKind::Delete | MutationKind::Replace),
+                "transaction has no original content for restore"
+            );
+            let (s, _) = capture(&tx, CONTENT, None)?;
+            ensure!(
+                Some(&s.sha256) == intent.before_sha256.as_ref(),
+                "workspace trash content failed verification"
+            );
+            Ok((tx, intent, s, !committed))
+        }
+        pub(super) fn review_restore(
+            &self,
+            lease: &WorkspaceLease,
+            receipt_id: Uuid,
+            path: &RelativePath,
+            expected: &str,
+        ) -> Result<RestoreReview> {
+            let _gate = self
+                .gate
+                .lock()
+                .map_err(|_| anyhow!("workspace gate unavailable"))?;
+            self.verify(lease)?;
+            let (_, _, s, pending) = self.restore_source(lease, receipt_id)?;
+            ensure!(s.sha256 == expected, "workspace restore digest mismatch");
+            let (parent, name) = self.parent(path)?;
+            ensure_missing(&parent, &name)?;
+            self.verify(lease)?;
+            self.verify_parent(path, &parent)?;
+            let mut record = receipt(
+                lease,
+                MutationKind::Restore,
+                path,
+                None,
+                Some(s.sha256.clone()),
+                Some(receipt_id),
+            );
+            record.source_was_pending = pending;
+            Ok(RestoreReview {
+                receipt: record,
+                lease_id: lease.lease_id,
+                expected: s,
+                parent_id: id(&parent.metadata()?),
+            })
+        }
+        pub(super) fn apply_restore(
+            &self,
+            lease: &WorkspaceLease,
+            review: RestoreReview,
+        ) -> Result<MutationReceipt> {
+            let _gate = self
+                .gate
+                .lock()
+                .map_err(|_| anyhow!("workspace gate unavailable"))?;
+            self.verify(lease)?;
+            let path = RelativePath::new(&review.receipt.target)?;
+            let (parent, name) = self.parent(&path)?;
+            ensure!(
+                id(&parent.metadata()?) == review.parent_id,
+                "workspace parent replaced since review"
+            );
+            ensure_missing(&parent, &name)?;
+            let (source, _, s, pending) = self.restore_source(
+                lease,
+                review
+                    .receipt
+                    .restore_of
+                    .context("missing restore source")?,
+            )?;
+            ensure!(
+                s == review.expected && pending == review.receipt.source_was_pending,
+                "workspace trash changed since review"
+            );
+            let tx = self.begin(&review.receipt)?;
+            // Preserve original tombstone and content across every restore.
+            let mut input = file_at(&source, CONTENT)?;
+            let mut output = new_file(&tx, CONTENT)?;
+            ordinary_file(&input)?;
+            let n = io::copy(&mut (&mut input).take(MAX_FILE_BYTES + 1), &mut output)?;
+            ensure!(n == review.expected.size, "workspace trash size mismatch");
+            output.sync_all()?;
+            tx.sync_all()?;
+            let prepared = capture(&tx, CONTENT, None)?.0;
+            ensure!(
+                prepared.sha256 == review.expected.sha256
+                    && capture(&source, CONTENT, None)?.0 == review.expected,
+                "workspace trash changed during restore"
+            );
+            ensure_missing(&parent, &name)?;
+            self.verify(lease)?;
+            self.verify_parent(&path, &parent)?;
+            rename(&tx, CONTENT, &parent, &name, libc::RENAME_NOREPLACE)?;
+            ensure!(
+                capture(&parent, &name, None).is_ok_and(|(v, _)| same_moved(&v, &prepared)),
+                "workspace file changed during restore; retained transaction {}",
+                review.receipt.id
+            );
+            self.finish(&tx, &parent, &review.receipt)
+        }
+        pub(super) fn review_create_dir(
+            &self,
+            lease: &WorkspaceLease,
+            path: &RelativePath,
+        ) -> Result<DirectoryReview> {
+            let _gate = self
+                .gate
+                .lock()
+                .map_err(|_| anyhow!("workspace gate unavailable"))?;
+            self.verify(lease)?;
+            let (parent, name) = self.parent(path)?;
+            ensure_missing(&parent, &name)?;
+            self.verify(lease)?;
+            self.verify_parent(path, &parent)?;
+            Ok(DirectoryReview {
+                receipt: receipt(lease, MutationKind::CreateDirectory, path, None, None, None),
+                lease_id: lease.lease_id,
+                parent_id: id(&parent.metadata()?),
+            })
+        }
+        pub(super) fn apply_create_dir(
+            &self,
+            lease: &WorkspaceLease,
+            review: DirectoryReview,
+        ) -> Result<MutationReceipt> {
+            let _gate = self
+                .gate
+                .lock()
+                .map_err(|_| anyhow!("workspace gate unavailable"))?;
+            self.verify(lease)?;
+            let path = RelativePath::new(&review.receipt.target)?;
+            let (parent, name) = self.parent(&path)?;
+            ensure!(
+                id(&parent.metadata()?) == review.parent_id,
+                "workspace parent replaced since review"
+            );
+            ensure_missing(&parent, &name)?;
+            let tx = self.begin(&review.receipt)?;
+            ensure_missing(&parent, &name)?;
+            self.verify(lease)?;
+            self.verify_parent(&path, &parent)?;
+            mkdir(&parent, &name)?;
+            let new = dir_at(&parent, &name)?;
+            private_dir(&new)?;
+            new.sync_all()?;
+            self.finish(&tx, &parent, &review.receipt)
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn paths_are_strict_and_portable() {
+        for bad in [
+            "",
+            "/abs",
+            "a//b",
+            "a/",
+            "..",
+            "../outside",
+            "a/../b",
+            "./a",
+            "a/./b",
+            "a\\b",
+            "C:hi",
+            "a:stream",
+            "a\0b",
+            "a\nb",
+            "a.",
+            "a ",
+            "a/NUL.txt",
+            "COM¹.txt",
+            "a/CONOUT$",
+            ".litshop-workspace",
+            "a/.LITSHOP-WORKSPACE/x",
+            "a/<bad>",
+        ] {
+            assert!(RelativePath::new(bad).is_err(), "accepted {bad:?}");
+        }
+        assert!(RelativePath::new("data/结果.csv").is_ok());
+        assert!(RelativePath::new(".gitignore").is_ok());
+    }
+
+    #[cfg(target_os = "linux")]
+    mod linux_tests {
+        use super::*;
+        use std::{
+            fs,
+            os::unix::{
+                fs::{symlink, DirBuilderExt, PermissionsExt},
+                io::AsRawFd,
+            },
+        };
+
+        struct Fixture {
+            _temp: tempfile::TempDir,
+            root: PathBuf,
+            library: PathBuf,
+            project: Uuid,
+        }
+        impl Fixture {
+            fn new() -> Self {
+                // The implementation deliberately refuses group/world-writable
+                // ancestors, including the usual system /tmp.
+                let temp = tempfile::tempdir_in(std::env::current_dir().unwrap()).unwrap();
+                let root = temp.path().join("project");
+                let library = temp.path().join("library");
+                fs::DirBuilder::new().mode(0o700).create(&root).unwrap();
+                fs::DirBuilder::new().mode(0o700).create(&library).unwrap();
+                Self {
+                    _temp: temp,
+                    root,
+                    library,
+                    project: Uuid::new_v4(),
+                }
+            }
+            fn review(&self) -> WorkspaceRootReview {
+                WorkspaceRootReview::new(self.project, &self.root, &self.library).unwrap()
+            }
+            fn lease(&self, rights: WorkspaceRights) -> WorkspaceLease {
+                self.review().approve(true, rights).unwrap()
+            }
+            fn write(&self, name: &str, bytes: &[u8]) {
+                fs::write(self.root.join(name), bytes).unwrap();
+            }
+        }
+        fn p(path: &str) -> RelativePath {
+            RelativePath::new(path).unwrap()
+        }
+
+        #[test]
+        fn deny_no_side_effect_and_scope_permissions_revocation() {
+            let f = Fixture::new();
+            assert!(f.review().approve(false, WorkspaceRights::ALL).is_err());
+            assert!(!f.root.join(CONTROL).exists());
+            f.write("a.txt", b"hello");
+            let lease = f.lease(WorkspaceRights::READ_ONLY);
+            assert_eq!(lease.read(&p("a.txt"), 1, 2).unwrap().bytes, b"el");
+            assert_eq!(lease.list(None, 8).unwrap().entries.len(), 1);
+            assert!(lease
+                .review_write(&p("b"), WriteExpectation::Missing, b"no".to_vec())
+                .is_err());
+            assert!(lease.review_delete(&p("a.txt"), &hash(b"hello")).is_err());
+            assert!(f.review().approve(true, WorkspaceRights::ALL).is_err());
+            lease.revoke();
+            assert!(lease.read(&p("a.txt"), 0, 2).is_err());
+            assert!(lease.list(None, 8).is_err());
+            drop(lease);
+            let lease = f.lease(WorkspaceRights::ALL);
+            let review = lease
+                .review_write(&p("b"), WriteExpectation::Missing, b"yes".to_vec())
+                .unwrap();
+            assert!(lease.apply_write(review, false).is_err());
+            assert!(!f.root.join("b").exists());
+            let review = lease
+                .review_write(&p("b"), WriteExpectation::Missing, b"yes".to_vec())
+                .unwrap();
+            lease.revoke();
+            assert!(lease.apply_write(review, true).is_err());
+            assert!(!f.root.join("b").exists());
+        }
+
+        #[test]
+        fn create_replace_delete_restore_and_reopen() {
+            let f = Fixture::new();
+            let lease = f.lease(WorkspaceRights::ALL);
+            let dir = lease.review_create_dir(&p("data")).unwrap();
+            lease.apply_create_dir(dir, true).unwrap();
+            let path = p("data/result.csv");
+            let r = lease
+                .review_write(&path, WriteExpectation::Missing, b"original".to_vec())
+                .unwrap();
+            assert_eq!(r.data(), b"original");
+            let created = lease.apply_write(r, true).unwrap();
+            assert_eq!(created.kind, MutationKind::Create);
+            assert_eq!(lease.read(&path, 0, 64).unwrap().sha256, hash(b"original"));
+            let r = lease
+                .review_write(
+                    &path,
+                    WriteExpectation::Sha256(hash(b"original")),
+                    b"revision".to_vec(),
+                )
+                .unwrap();
+            let changed = lease.apply_write(r, true).unwrap();
+            assert_eq!(changed.kind, MutationKind::Replace);
+            assert_eq!(fs::read(f.root.join(path.as_str())).unwrap(), b"revision");
+            let r = lease.review_delete(&path, &hash(b"revision")).unwrap();
+            let deleted = lease.apply_delete(r, true).unwrap();
+            assert!(!f.root.join(path.as_str()).exists());
+            assert_eq!(deleted.kind, MutationKind::Delete);
+            let txns = lease.transactions(32).unwrap();
+            assert_eq!(txns.entries.len(), 4);
+            assert!(txns.entries.iter().all(|e| e.committed));
+            assert!(txns
+                .entries
+                .iter()
+                .any(|e| e.receipt.id == changed.id && e.retained_content));
+            drop(lease);
+            let lease = f.lease(WorkspaceRights::ALL);
+            let r = lease
+                .review_restore(deleted.id, &path, &hash(b"revision"))
+                .unwrap();
+            assert!(!r.receipt().source_was_pending);
+            let restored = lease.apply_restore(r, true).unwrap();
+            assert_eq!(restored.restore_of, Some(deleted.id));
+            assert_eq!(fs::read(f.root.join(path.as_str())).unwrap(), b"revision");
+            let old = p("data/original.csv");
+            let r = lease
+                .review_restore(changed.id, &old, &hash(b"original"))
+                .unwrap();
+            lease.apply_restore(r, true).unwrap();
+            assert_eq!(fs::read(f.root.join(old.as_str())).unwrap(), b"original");
+            assert!(lease
+                .review_restore(changed.id, &old, &hash(b"original"))
+                .is_err());
+            // Restoring does not consume backup or tombstone metadata.
+            assert!(lease
+                .transactions(32)
+                .unwrap()
+                .entries
+                .iter()
+                .any(|e| e.receipt.id == changed.id && e.retained_content));
+            assert!(
+                WorkspaceRootReview::new(Uuid::new_v4(), &f.root, &f.library)
+                    .unwrap()
+                    .approve(true, WorkspaceRights::ALL)
+                    .is_err()
+            );
+        }
+
+        #[test]
+        fn stale_reviews_cannot_overwrite_new_file_or_replaced_parent() {
+            let f = Fixture::new();
+            let lease = f.lease(WorkspaceRights::ALL);
+            let a = p("a");
+            let r = lease
+                .review_write(&a, WriteExpectation::Missing, b"ours".to_vec())
+                .unwrap();
+            f.write("a", b"theirs");
+            assert!(lease.apply_write(r, true).is_err());
+            assert_eq!(fs::read(f.root.join("a")).unwrap(), b"theirs");
+            let r = lease
+                .review_write(
+                    &a,
+                    WriteExpectation::Sha256(hash(b"theirs")),
+                    b"ours".to_vec(),
+                )
+                .unwrap();
+            f.write("a", b"other!");
+            assert!(lease.apply_write(r, true).is_err());
+            assert_eq!(fs::read(f.root.join("a")).unwrap(), b"other!");
+            let d = lease.review_delete(&a, &hash(b"other!")).unwrap();
+            fs::rename(f.root.join("a"), f.root.join("moved")).unwrap();
+            f.write("a", b"other!");
+            assert!(lease.apply_delete(d, true).is_err());
+            assert!(f.root.join("a").exists());
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(f.root.join("dir"))
+                .unwrap();
+            let pending = lease
+                .review_write(&p("dir/new"), WriteExpectation::Missing, b"data".to_vec())
+                .unwrap();
+            fs::rename(f.root.join("dir"), f.root.join("dir-old")).unwrap();
+            fs::DirBuilder::new()
+                .mode(0o700)
+                .create(f.root.join("dir"))
+                .unwrap();
+            assert!(lease.apply_write(pending, true).is_err());
+            assert!(!f.root.join("dir/new").exists());
+        }
+
+        #[test]
+        fn symlink_hardlink_fifo_and_unsafe_directories_fail_closed() {
+            let f = Fixture::new();
+            let lease = f.lease(WorkspaceRights::ALL);
+            let secret = f.library.join("secret");
+            fs::write(&secret, b"outside").unwrap();
+            symlink(&secret, f.root.join("symlink")).unwrap();
+            symlink(&f.library, f.root.join("linkdir")).unwrap();
+            symlink(f.library.join("missing"), f.root.join("dangling")).unwrap();
+            fs::hard_link(&secret, f.root.join("hard")).unwrap();
+            let fifo =
+                std::ffi::CString::new(f.root.join("fifo").as_os_str().as_encoded_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+            fs::create_dir(f.root.join("public")).unwrap();
+            fs::set_permissions(f.root.join("public"), fs::Permissions::from_mode(0o777)).unwrap();
+            fs::create_dir(f.root.join("public/sub")).unwrap();
+            f.write("public/sub/inner", b"safe?");
+            for path in [
+                "symlink",
+                "linkdir/secret",
+                "hard",
+                "fifo",
+                "public/sub/inner",
+            ] {
+                assert!(lease.read(&p(path), 0, 64).is_err(), "{path}");
+                assert!(
+                    lease.review_delete(&p(path), &hash(b"outside")).is_err(),
+                    "{path}"
+                );
+            }
+            for path in ["symlink", "linkdir/new", "dangling", "hard", "fifo"] {
+                assert!(
+                    lease
+                        .review_write(&p(path), WriteExpectation::Missing, b"bad".to_vec())
+                        .is_err(),
+                    "{path}"
+                );
+            }
+            assert!(lease.list(Some(&p("linkdir")), 8).is_err());
+            let listing = lease.list(None, 32).unwrap();
+            assert!(listing.entries.is_empty());
+            assert_eq!(listing.skipped_unsafe, 6);
+            assert_eq!(fs::read(secret).unwrap(), b"outside");
+            assert!(!f.library.join("new").exists());
+        }
+
+        #[test]
+        fn approved_root_replacement_and_cross_lease_review_are_denied() {
+            let f = Fixture::new();
+            let review = f.review();
+            fs::rename(&f.root, f.root.with_file_name("old-root")).unwrap();
+            fs::DirBuilder::new().mode(0o700).create(&f.root).unwrap();
+            assert!(review.approve(true, WorkspaceRights::ALL).is_err());
+            assert!(!f.root.join(CONTROL).exists());
+            let lease = f.lease(WorkspaceRights::ALL);
+            let r = lease
+                .review_write(&p("file"), WriteExpectation::Missing, b"hi".to_vec())
+                .unwrap();
+            drop(lease);
+            let lease = f.lease(WorkspaceRights::ALL);
+            assert!(lease.apply_write(r, true).is_err());
+            fs::rename(&f.root, f.root.with_file_name("another-root")).unwrap();
+            symlink(&f.library, &f.root).unwrap();
+            assert!(lease.list(None, 8).is_err());
+            assert!(WorkspaceRootReview::new(Uuid::new_v4(), &f.library, &f.library).is_err());
+        }
+
+        #[test]
+        fn pending_delete_can_restore_but_tampered_trash_is_denied() {
+            let f = Fixture::new();
+            f.write("gone", b"original");
+            let lease = f.lease(WorkspaceRights::ALL);
+            let r = lease.review_delete(&p("gone"), &hash(b"original")).unwrap();
+            let deletion = lease.apply_delete(r, true).unwrap();
+            drop(lease);
+            // Simulate interruption after source move, before durable commit.
+            let tx = f
+                .root
+                .join(CONTROL)
+                .join("transactions")
+                .join(deletion.id.to_string());
+            fs::remove_file(tx.join("committed.json")).unwrap();
+            let lease = f.lease(WorkspaceRights::ALL);
+            let row = lease.transactions(8).unwrap().entries.pop().unwrap();
+            assert!(!row.committed && row.retained_content);
+            let r = lease
+                .review_restore(deletion.id, &p("recovered"), &hash(b"original"))
+                .unwrap();
+            assert!(r.receipt().source_was_pending);
+            lease.apply_restore(r, true).unwrap();
+            assert_eq!(fs::read(f.root.join("recovered")).unwrap(), b"original");
+            let review = lease
+                .review_restore(deletion.id, &p("again"), &hash(b"original"))
+                .unwrap();
+            fs::write(tx.join("content"), b"tampered").unwrap();
+            assert!(lease.apply_restore(review, true).is_err());
+            assert!(lease
+                .review_restore(deletion.id, &p("again"), &hash(b"original"))
+                .is_err());
+            assert!(!f.root.join("again").exists());
+        }
+
+        #[test]
+        fn stable_ordered_pages_and_lost_binding_are_not_silently_adopted() {
+            let f = Fixture::new();
+            let lease = f.lease(WorkspaceRights::ALL);
+            for name in ["c", "a", "b"] {
+                let r = lease
+                    .review_write(
+                        &p(name),
+                        WriteExpectation::Missing,
+                        name.as_bytes().to_vec(),
+                    )
+                    .unwrap();
+                lease.apply_write(r, true).unwrap();
+            }
+            let page = lease.list(None, 2).unwrap();
+            assert!(page.truncated);
+            assert_eq!(
+                page.entries
+                    .iter()
+                    .map(|e| e.path.as_str())
+                    .collect::<Vec<_>>(),
+                vec!["a", "b"]
+            );
+            let next = lease.list_after(None, Some(&p("b")), 2).unwrap();
+            assert!(!next.truncated);
+            assert_eq!(next.entries[0].path, "c");
+            assert!(lease
+                .list_after(None, Some(&p("elsewhere/file")), 2)
+                .is_err());
+            let page = lease.transactions(2).unwrap();
+            assert!(page.truncated);
+            let cursor = page.entries.last().unwrap().receipt.id;
+            let next = lease.transactions_after(Some(cursor), 2).unwrap();
+            assert!(!next.truncated);
+            assert_eq!(next.entries.len(), 1);
+            assert!(next.entries[0].receipt.id > cursor);
+            drop(lease);
+            fs::remove_file(f.root.join(CONTROL).join("project.json")).unwrap();
+            assert!(f.review().approve(true, WorkspaceRights::ALL).is_err());
+            assert!(!f.root.join(CONTROL).join("project.json").exists());
+            assert_eq!(fs::read(f.root.join("a")).unwrap(), b"a");
+        }
+
+        #[test]
+        fn bounded_read_and_hidden_transaction_metadata() {
+            let f = Fixture::new();
+            let lease = f.lease(WorkspaceRights::ALL);
+            let bytes = vec![7; MAX_READ_BYTES + 1];
+            f.write("big", &bytes);
+            let part = lease.read(&p("big"), MAX_READ_BYTES as u64, 2).unwrap();
+            assert_eq!(part.bytes, vec![7]);
+            assert_eq!(part.sha256, hash(&bytes));
+            assert!(lease.read(&p("big"), 0, MAX_READ_BYTES + 1).is_err());
+            assert!(lease
+                .read(&p("big"), (MAX_READ_BYTES + 2) as u64, 1)
+                .is_err());
+            let file = fs::OpenOptions::new()
+                .write(true)
+                .open(f.root.join("big"))
+                .unwrap();
+            file.set_len(MAX_FILE_BYTES + 1).unwrap();
+            assert!(lease.read(&p("big"), 0, 1).is_err());
+            assert!(!lease
+                .list(None, 8)
+                .unwrap()
+                .entries
+                .iter()
+                .any(|e| e.path == CONTROL));
+            assert!(lease
+                .review_write(
+                    &p("huge"),
+                    WriteExpectation::Missing,
+                    vec![0; MAX_WRITE_BYTES + 1]
+                )
+                .is_err());
+            let _ = file.as_raw_fd();
+        }
+    }
+}

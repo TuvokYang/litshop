@@ -1,6 +1,10 @@
 //! In-process native research tools. No HTTP, MCP, bearer, or external process authority.
 use anyhow::{anyhow, bail, ensure, Context, Result};
 pub mod tool_runtime;
+pub mod study_project;
+pub mod study_scheduler;
+pub mod study_tools;
+pub mod study_workspace;
 use tool_runtime::{ToolId,ToolSelection,LiteratureInvocation};
 mod scope;
 pub use scope::{ResearchScopeRequest,MAX_RESEARCH_SCOPE_ITEMS,MAX_RESEARCH_SCOPE_COLLECTIONS};

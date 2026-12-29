@@ -87,3 +87,46 @@ fn actual_stdio_dispatch_only_during_authorized_prompt_and_no_notification_or_re
     assert_eq!(c.prompt_with_updates(&session,"cancel", |_|handle.cancel()).unwrap().stop_reason,"cancelled");
     assert_eq!(counter.load(Ordering::SeqCst),2);
 }
+
+#[test]
+fn duplicate_raw_native_argument_is_rejected_before_dispatch() {
+    // This fixture emits raw JSON instead of serializing a Python dict (a
+    // dict could not represent both decoded spellings of the same key).
+    const DUPLICATE_CHILD:&str=r#"
+import json,sys
+def read(): return json.loads(sys.stdin.readline())
+def reply(r,result): print(json.dumps(dict(jsonrpc='2.0',id=r['id'],result=result)),flush=True)
+r=read()
+assert r['method']=='initialize'
+reply(r,dict(protocolVersion=1,agentCapabilities={'_meta':{'litshop.researchTools':{'version':1}},'sessionCapabilities':{'systemPrompt':{}}},futureProtocolWeight=0.25))
+r=read()
+assert r['method']=='session/new'
+reply(r,dict(sessionId='S'))
+r=read()
+assert r['method']=='session/prompt'
+turn=r['params']['_meta']['litshop.researchTools']['turnId']
+params=dict(sessionId='S',turnId=turn,callId='duplicate-raw',name='search_library')
+prefix=json.dumps(dict(jsonrpc='2.0',id='duplicate',method='_litshop/research/call',params=params))
+print(prefix[:-2]+r', "arguments":{"query":"first","\u0071uery":"second"}}}',flush=True)
+# If an old permissive host resolves the duplicate, it would send a response
+# and dispatch before this synthetic agent returns successfully.
+if sys.stdin.readline(): reply(r,dict(stopReason='end_turn'))
+"#;
+    let counter=Arc::new(AtomicUsize::new(0));
+    let calls=counter.clone();
+    let native=AcpNativeTools::new(vec![json!({"name":"search_library","inputSchema":{"type":"object"}})],move|_,_|{
+        calls.fetch_add(1,Ordering::SeqCst);
+        Ok(json!({"must_not_dispatch":true}))
+    }).unwrap();
+    let mut cfg=AcpConfig::new(PathBuf::from("/usr/bin/python3"),vec!["-c".into(),DUPLICATE_CHILD.into()]);
+    cfg.trusted_external_process=true;cfg.timeout=Duration::from_secs(5);
+    let mut client=AcpClient::spawn(cfg).unwrap();
+    let init=client.initialize().unwrap();
+    assert_eq!(init["futureProtocolWeight"],0.25);
+    client.set_session_setup(AcpSessionSetup::new(Some(native),Some("Synthetic duplicate fixture".into())).unwrap()).unwrap();
+    let session=client.new_session().unwrap();
+    let result=client.prompt(&session,"read");
+    let error=result.expect_err("duplicate raw object key must reject ACP frame");
+    assert!(format!("{error:#}").contains("duplicate"),"{error:#}");
+    assert_eq!(counter.load(Ordering::SeqCst),0);
+}

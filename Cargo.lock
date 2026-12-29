@@ -3807,6 +3807,7 @@ dependencies = [
  "litshop-pdf",
  "litshop-plugin-host",
  "litshop-plugins",
+ "litshop-research",
  "litshop-sync",
  "litshop-sync-native",
  "serde",
@@ -4074,10 +4075,12 @@ name = "litshop-research"
 version = "0.1.0"
 dependencies = [
  "anyhow",
+ "libc",
  "litshop-core",
  "litshop-pdf",
  "litshop-plugins",
  "litshop-publication",
+ "rusqlite",
  "serde",
  "serde_json",
  "sha2 0.10.9",

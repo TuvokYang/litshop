@@ -35,6 +35,7 @@ litshop-citations = { path = "crates/litshop-citations" }
 litshop-plugin-host = { path = "crates/litshop-plugin-host" }
 litshop-pdf = { path = "crates/litshop-pdf" }
 litshop-media = { path = "crates/litshop-media" }
+litshop-research = { path = "crates/litshop-research" }
 
 [profile.release]
 lto = "thin"

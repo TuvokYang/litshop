@@ -789,7 +789,7 @@ impl AcpClient {
                     "ACP transport update budget exceeded"
                 );
                 let value: Value =
-                    serde_json::from_slice(&line).context("Malformed ACP JSON-RPC response")?;
+                    crate::strict_json::decode(&line,crate::strict_json::JsonPolicy::Acp).context("Malformed ACP JSON-RPC response")?;
                 ensure!(
                     value.is_object() && value["jsonrpc"] == "2.0",
                     "Invalid ACP JSON-RPC envelope"

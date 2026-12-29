@@ -1,0 +1,1661 @@
+//! Durable local research TODO and dependency scheduler. The scheduler has no
+//! authority to execute code, access literature, spawn agents, or grant tools.
+//! Claims are inert, revision-fenced work intents for an independently reviewed
+//! dispatcher. A new exclusive owner interrupts abandoned attempts, never replays
+//! them. All task mutations (including invalidation) remain in a single SQLite
+//! event journal; the in-memory task projection is disposable.
+//!
+//! The owner must supply an existing, private, local project control directory
+//! (not its agent workspace or literature library). SQLite and OS advisory locks
+//! require a cooperative local filesystem; this is not a WebDAV lock or hostile
+//! same-user sandbox. Hash chains detect accidental damage, not maliciously
+//! reconstructed databases. Corruption is reported, never auto-repaired/deleted.
+use anyhow::{anyhow, ensure, Context, Result};
+use rusqlite::{params, Connection, OpenFlags, TransactionBehavior};
+use serde::{Deserialize, Serialize};
+use serde_json::Value;
+use sha2::{Digest, Sha256};
+use std::{
+    collections::{BTreeMap, BTreeSet},
+    fs::{self, File, OpenOptions},
+    path::{Path, PathBuf},
+    time::{SystemTime, UNIX_EPOCH},
+};
+use uuid::Uuid;
+
+const DB: &str = "study-scheduler.sqlite3";
+const LOCK: &str = ".study-scheduler.lock";
+const SCHEMA: i64 = 1;
+pub const MAX_STUDY_TASKS: usize = 4096;
+pub const MAX_STUDY_DEPENDENCIES: usize = 64;
+pub const MAX_STUDY_CONCURRENCY: usize = 32;
+pub const MAX_STUDY_EVENTS: u64 = 100_000;
+pub const MAX_STUDY_HISTORY_PAGE: usize = 1000;
+const MAX_TEXT: usize = 16 * 1024;
+const MAX_TITLE: usize = 512;
+const MAX_EVENT: usize = 200 * 1024;
+const MAX_JOURNAL: u64 = 512 * 1024 * 1024;
+// A successfully encoded record can expand a string's control characters up to
+// sixfold. MAX_EVENT also covers dependencies and the bounded event metadata.
+const ZERO_HASH: &str = "0000000000000000000000000000000000000000000000000000000000000000";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum TaskStatus {
+    Pending,
+    Claimed,
+    Running,
+    Succeeded,
+    Failed,
+    Cancelled,
+    Interrupted,
+    Invalidated,
+}
+impl TaskStatus {
+    pub fn is_active(self) -> bool {
+        matches!(self, Self::Claimed | Self::Running)
+    }
+    fn retryable(self) -> bool {
+        matches!(self, Self::Failed | Self::Cancelled | Self::Interrupted)
+    }
+    fn finishable(self) -> bool {
+        matches!(
+            self,
+            Self::Succeeded | Self::Failed | Self::Cancelled | Self::Interrupted
+        )
+    }
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskSpec {
+    pub title: String,
+    pub prompt: String,
+    /// Direct predecessors. Parent hierarchy is organizational only.
+    pub dependencies: Vec<String>,
+    pub parent_id: Option<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StudyTask {
+    pub id: String,
+    pub title: String,
+    pub prompt: String,
+    pub dependencies: Vec<String>,
+    pub parent_id: Option<String>,
+    pub status: TaskStatus,
+    pub revision: u64,
+    pub last_output: Option<String>,
+    pub active_run: Option<String>,
+    /// Direct dependencies whose recorded results are not usable (including
+    /// succeeded predecessors made stale by later upstream invalidation).
+    pub blocked_by: Vec<String>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StudySnapshot {
+    pub title: String,
+    pub goal: String,
+    pub revision: u64,
+    pub tasks: Vec<StudyTask>,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct StudyClaim {
+    pub task: StudyTask,
+    pub run_id: String,
+    pub dependency_outputs: Vec<(String, String)>,
+}
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct StudyEvent {
+    pub seq: u64,
+    pub task_id: Option<String>,
+    pub kind: String,
+    pub payload: Value,
+    /// Unix milliseconds; ordering is by seq, not system clock.
+    pub time: u64,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct DependencyFence {
+    id: String,
+    revision: u64,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
+enum Action {
+    Create {
+        title: String,
+        goal: String,
+    },
+    Add {
+        id: String,
+        spec: TaskSpec,
+    },
+    Edit {
+        id: String,
+        expected: u64,
+        spec: TaskSpec,
+    },
+    Claim {
+        id: String,
+        expected: u64,
+        run: String,
+        dependencies: Vec<DependencyFence>,
+    },
+    Running {
+        id: String,
+        run: String,
+    },
+    Finish {
+        id: String,
+        run: String,
+        status: TaskStatus,
+        output: String,
+    },
+    Cancel {
+        id: String,
+        expected: u64,
+        reason: String,
+    },
+    Invalidate {
+        id: String,
+        expected: u64,
+        reason: String,
+    },
+    Retry {
+        id: String,
+        expected: u64,
+        reason: String,
+    },
+    Recover {
+        id: String,
+        run: String,
+    },
+}
+impl Action {
+    fn parts(&self) -> (Option<&str>, &'static str) {
+        match self {
+            Self::Create { .. } => (None, "create"),
+            Self::Add { id, .. } => (Some(id), "add"),
+            Self::Edit { id, .. } => (Some(id), "edit"),
+            Self::Claim { id, .. } => (Some(id), "claim"),
+            Self::Running { id, .. } => (Some(id), "running"),
+            Self::Finish { id, .. } => (Some(id), "finish"),
+            Self::Cancel { id, .. } => (Some(id), "cancel"),
+            Self::Invalidate { id, .. } => (Some(id), "invalidate"),
+            Self::Retry { id, .. } => (Some(id), "retry"),
+            Self::Recover { id, .. } => (Some(id), "recover"),
+        }
+    }
+}
+#[derive(Clone)]
+struct TaskRecord {
+    task: StudyTask,
+    /// The exact dependency results consumed by the latest attempt. Preserved
+    /// when it succeeds; reset on explicit retry. Prior fences live in history.
+    consumed: Vec<DependencyFence>,
+    created: u64,
+}
+#[derive(Clone, Default)]
+struct Projection {
+    title: String,
+    goal: String,
+    revision: u64,
+    tasks: BTreeMap<String, TaskRecord>,
+    runs: BTreeSet<String>,
+}
+
+fn bounded(text: &str, limit: usize, empty: bool, field: &str) -> Result<()> {
+    ensure!(
+        text.len() <= limit && !text.contains('\0') && (empty || !text.trim().is_empty()),
+        "Invalid {field}"
+    );
+    Ok(())
+}
+fn valid_id(id: &str) -> bool {
+    Uuid::parse_str(id).is_ok_and(|parsed| parsed.to_string() == id)
+}
+fn new_id() -> String {
+    Uuid::new_v4().to_string()
+}
+
+impl Projection {
+    fn task(&self, id: &str) -> Result<&TaskRecord> {
+        self.tasks
+            .get(id)
+            .ok_or_else(|| anyhow!("Unknown research task"))
+    }
+    fn current(&self, id: &str, expected: u64) -> Result<&TaskRecord> {
+        let record = self.task(id)?;
+        ensure!(
+            record.task.revision == expected,
+            "Research task changed; review current revision"
+        );
+        Ok(record)
+    }
+    fn attempt(&self, id: &str, run: &str) -> Result<&TaskRecord> {
+        let record = self.task(id)?;
+        ensure!(
+            record.task.status.is_active() && record.task.active_run.as_deref() == Some(run),
+            "Stale or completed research attempt"
+        );
+        Ok(record)
+    }
+    fn validate_spec(&self, id: &str, spec: &TaskSpec) -> Result<()> {
+        bounded(&spec.title, MAX_TITLE, false, "task title")?;
+        bounded(&spec.prompt, MAX_TEXT, false, "task prompt")?;
+        ensure!(
+            spec.dependencies.len() <= MAX_STUDY_DEPENDENCIES,
+            "Too many dependencies"
+        );
+        let mut unique = BTreeSet::new();
+        for dep in &spec.dependencies {
+            ensure!(
+                dep != id && valid_id(dep) && unique.insert(dep),
+                "Invalid or duplicate dependency"
+            );
+            let record = self.task(dep)?;
+            ensure!(
+                record.task.status != TaskStatus::Invalidated,
+                "Invalidated task cannot be a new dependency"
+            );
+        }
+        if let Some(parent) = &spec.parent_id {
+            ensure!(
+                parent != id
+                    && valid_id(parent)
+                    && self.task(parent)?.task.status != TaskStatus::Invalidated,
+                "Invalid parent task"
+            );
+        }
+        // Walk the proposed dependencies and parent chain separately; both
+        // graphs must remain acyclic. Iterative traversal avoids stack overflow.
+        let mut pending: Vec<&str> = spec.dependencies.iter().map(String::as_str).collect();
+        let mut seen = BTreeSet::new();
+        while let Some(node) = pending.pop() {
+            ensure!(node != id, "Research dependency cycle");
+            if seen.insert(node) {
+                pending.extend(
+                    self.task(node)?
+                        .task
+                        .dependencies
+                        .iter()
+                        .map(String::as_str),
+                );
+            }
+        }
+        let mut node = spec.parent_id.as_deref();
+        let mut seen = BTreeSet::new();
+        while let Some(parent) = node {
+            ensure!(parent != id && seen.insert(parent), "Research parent cycle");
+            node = self.task(parent)?.task.parent_id.as_deref();
+        }
+        Ok(())
+    }
+    /// Topologically evaluate succeeded results including transitive fences.
+    /// Invalidating an upstream node never erases a downstream historical
+    /// result but makes it ineligible to authorize a new claim.
+    fn usable(&self) -> BTreeSet<String> {
+        let mut remaining = BTreeMap::<&str, usize>::new();
+        let mut children = BTreeMap::<&str, Vec<&str>>::new();
+        for (id, record) in &self.tasks {
+            remaining.insert(id, record.task.dependencies.len());
+            for dep in &record.task.dependencies {
+                children.entry(dep).or_default().push(id);
+            }
+        }
+        let mut ready: Vec<&str> = remaining
+            .iter()
+            .filter_map(|(&id, &n)| (n == 0).then_some(id))
+            .collect();
+        let mut usable = BTreeSet::new();
+        while let Some(id) = ready.pop() {
+            let record = &self.tasks[id];
+            if record.task.status == TaskStatus::Succeeded
+                && record.consumed.len() == record.task.dependencies.len()
+                && record
+                    .consumed
+                    .iter()
+                    .zip(&record.task.dependencies)
+                    .all(|(f, dep)| {
+                        &f.id == dep
+                            && usable.contains(dep)
+                            && self.tasks[dep].task.revision == f.revision
+                    })
+            {
+                usable.insert(id.to_owned());
+            }
+            for &child in children.get(id).into_iter().flatten() {
+                let count = remaining.get_mut(child).expect("validated dependency");
+                *count -= 1;
+                if *count == 0 {
+                    ready.push(child);
+                }
+            }
+        }
+        usable
+    }
+    fn fences(&self, id: &str) -> Result<Vec<DependencyFence>> {
+        let record = self.task(id)?;
+        let usable = self.usable();
+        ensure!(
+            record
+                .task
+                .dependencies
+                .iter()
+                .all(|dep| usable.contains(dep)),
+            "Research dependencies are not ready"
+        );
+        Ok(record
+            .task
+            .dependencies
+            .iter()
+            .map(|dep| DependencyFence {
+                id: dep.clone(),
+                revision: self.tasks[dep].task.revision,
+            })
+            .collect())
+    }
+    fn active_descendant(&self, id: &str) -> bool {
+        let mut descendants = BTreeSet::from([id]);
+        let mut children = BTreeMap::<&str, Vec<&str>>::new();
+        for (child, record) in &self.tasks {
+            for dep in &record.task.dependencies {
+                children.entry(dep).or_default().push(child);
+            }
+        }
+        let mut stack = vec![id];
+        while let Some(node) = stack.pop() {
+            for &child in children.get(node).into_iter().flatten() {
+                if self.tasks[child].task.status.is_active() {
+                    return true;
+                }
+                if descendants.insert(child) {
+                    stack.push(child);
+                }
+            }
+        }
+        false
+    }
+    fn snapshot(&self) -> StudySnapshot {
+        let usable = self.usable();
+        let mut records: Vec<_> = self.tasks.values().collect();
+        records.sort_unstable_by_key(|r| r.created);
+        let tasks = records
+            .into_iter()
+            .map(|r| {
+                let mut task = r.task.clone();
+                task.blocked_by = task
+                    .dependencies
+                    .iter()
+                    .filter(|dep| !usable.contains(*dep))
+                    .cloned()
+                    .collect();
+                task
+            })
+            .collect();
+        StudySnapshot {
+            title: self.title.clone(),
+            goal: self.goal.clone(),
+            revision: self.revision,
+            tasks,
+        }
+    }
+    fn update(&mut self, id: &str, seq: u64, f: impl FnOnce(&mut TaskRecord)) {
+        let record = self.tasks.get_mut(id).expect("validated task");
+        f(record);
+        record.task.revision = seq;
+    }
+    fn apply(&mut self, seq: u64, action: &Action) -> Result<()> {
+        ensure!(
+            seq == self.revision + 1 && seq <= MAX_STUDY_EVENTS,
+            "Research journal sequence mismatch/limit"
+        );
+        ensure!(
+            matches!(action, Action::Create { .. }) == (seq == 1),
+            "Missing or repeated research journal creation"
+        );
+        match action {
+            Action::Create { title, goal } => {
+                bounded(title, MAX_TITLE, false, "study title")?;
+                bounded(goal, MAX_TEXT, true, "study goal")?;
+                self.title = title.clone();
+                self.goal = goal.clone();
+            }
+            Action::Add { id, spec } => {
+                ensure!(
+                    valid_id(id)
+                        && !self.tasks.contains_key(id)
+                        && self.tasks.len() < MAX_STUDY_TASKS,
+                    "Invalid or excessive research task IDs"
+                );
+                self.validate_spec(id, spec)?;
+                self.tasks.insert(
+                    id.clone(),
+                    TaskRecord {
+                        task: StudyTask {
+                            id: id.clone(),
+                            title: spec.title.clone(),
+                            prompt: spec.prompt.clone(),
+                            dependencies: spec.dependencies.clone(),
+                            parent_id: spec.parent_id.clone(),
+                            status: TaskStatus::Pending,
+                            revision: seq,
+                            last_output: None,
+                            active_run: None,
+                            blocked_by: vec![],
+                        },
+                        consumed: vec![],
+                        created: seq,
+                    },
+                );
+            }
+            Action::Edit { id, expected, spec } => {
+                ensure!(
+                    self.current(id, *expected)?.task.status == TaskStatus::Pending,
+                    "Only pending research tasks can be edited; retry or create a new task"
+                );
+                self.validate_spec(id, spec)?;
+                self.update(id, seq, |r| {
+                    r.task.title = spec.title.clone();
+                    r.task.prompt = spec.prompt.clone();
+                    r.task.dependencies = spec.dependencies.clone();
+                    r.task.parent_id = spec.parent_id.clone();
+                });
+            }
+            Action::Claim {
+                id,
+                expected,
+                run,
+                dependencies,
+            } => {
+                ensure!(
+                    self.current(id, *expected)?.task.status == TaskStatus::Pending,
+                    "Research task not pending"
+                );
+                ensure!(
+                    valid_id(run)
+                        && !self.runs.contains(run)
+                        && self
+                            .tasks
+                            .values()
+                            .filter(|r| r.task.status.is_active())
+                            .count()
+                            < MAX_STUDY_CONCURRENCY,
+                    "Invalid attempt or concurrency limit"
+                );
+                ensure!(
+                    &self.fences(id)? == dependencies,
+                    "Research dependency result changed"
+                );
+                self.runs.insert(run.clone());
+                self.update(id, seq, |r| {
+                    r.task.status = TaskStatus::Claimed;
+                    r.task.active_run = Some(run.clone());
+                    r.consumed = dependencies.clone();
+                });
+            }
+            Action::Running { id, run } => {
+                ensure!(
+                    self.attempt(id, run)?.task.status == TaskStatus::Claimed,
+                    "Attempt was already started"
+                );
+                self.update(id, seq, |r| r.task.status = TaskStatus::Running);
+            }
+            Action::Finish {
+                id,
+                run,
+                status,
+                output,
+            } => {
+                let record = self.attempt(id, run)?;
+                ensure!(
+                    status.finishable()
+                        && (*status != TaskStatus::Succeeded
+                            || record.task.status == TaskStatus::Running),
+                    "Invalid research attempt completion"
+                );
+                bounded(output, MAX_TEXT, true, "task output")?;
+                if *status == TaskStatus::Succeeded {
+                    ensure!(
+                        record.consumed == self.fences(id)?,
+                        "Research dependencies changed during attempt"
+                    );
+                }
+                self.update(id, seq, |r| {
+                    r.task.status = *status;
+                    r.task.last_output = Some(output.clone());
+                    r.task.active_run = None;
+                });
+            }
+            Action::Cancel {
+                id,
+                expected,
+                reason,
+            } => {
+                let status = self.current(id, *expected)?.task.status;
+                bounded(reason, MAX_TEXT, false, "cancel reason")?;
+                // An active worker must first acknowledge termination via
+                // finish(token, Cancelled). Otherwise cancellation could free
+                // a slot while the previous external execution remains live.
+                ensure!(status == TaskStatus::Pending, "Only pending tasks can cancel directly; running attempts require worker termination acknowledgement");
+                self.update(id, seq, |r| r.task.status = TaskStatus::Cancelled);
+            }
+            Action::Invalidate {
+                id,
+                expected,
+                reason,
+            } => {
+                let status = self.current(id, *expected)?.task.status;
+                bounded(reason, MAX_TEXT, false, "invalidation reason")?;
+                ensure!(
+                    !status.is_active()
+                        && status != TaskStatus::Invalidated
+                        && !self.active_descendant(id),
+                    "Cannot invalidate active attempt or prerequisite of active work"
+                );
+                self.update(id, seq, |r| r.task.status = TaskStatus::Invalidated);
+            }
+            Action::Retry {
+                id,
+                expected,
+                reason,
+            } => {
+                let status = self.current(id, *expected)?.task.status;
+                bounded(reason, MAX_TEXT, false, "retry reason")?;
+                // A succeeded task can be explicitly rerun only if no active
+                // dependents consume it. This makes downstream results stale
+                // until their own explicit rerun, never silently replayed.
+                ensure!(
+                    (status.retryable() || status == TaskStatus::Succeeded)
+                        && !self.active_descendant(id),
+                    "Research task cannot be retried"
+                );
+                self.update(id, seq, |r| {
+                    r.task.status = TaskStatus::Pending;
+                    r.task.last_output = None;
+                    r.task.active_run = None;
+                    r.consumed.clear();
+                });
+            }
+            Action::Recover { id, run } => {
+                self.attempt(id, run)?;
+                self.update(id, seq, |r| {
+                    r.task.status = TaskStatus::Interrupted;
+                    r.task.active_run = None;
+                });
+            }
+        }
+        self.revision = seq;
+        Ok(())
+    }
+}
+
+fn millis() -> Result<u64> {
+    Ok(SystemTime::now()
+        .duration_since(UNIX_EPOCH)?
+        .as_millis()
+        .try_into()?)
+}
+fn hash(seq: u64, time: u64, previous: &str, body: &str) -> String {
+    let mut h = Sha256::new();
+    h.update(b"litshop-study-journal-v1\0");
+    h.update(seq.to_be_bytes());
+    h.update(time.to_be_bytes());
+    h.update(previous.as_bytes());
+    h.update(body.as_bytes());
+    format!("{:x}", h.finalize())
+}
+#[derive(Clone)]
+struct Head {
+    seq: u64,
+    digest: String,
+    bytes: u64,
+}
+impl Default for Head {
+    fn default() -> Self {
+        Self {
+            seq: 0,
+            digest: ZERO_HASH.into(),
+            bytes: 0,
+        }
+    }
+}
+
+fn safe_dir(path: &Path) -> Result<PathBuf> {
+    let metadata = fs::symlink_metadata(path)?;
+    ensure!(
+        metadata.is_dir() && !metadata.file_type().is_symlink(),
+        "Invalid scheduler control directory"
+    );
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        ensure!(
+            metadata.file_attributes() & 0x400 == 0,
+            "Scheduler control directory is a reparse point"
+        );
+    }
+    Ok(path.canonicalize()?)
+}
+fn safe_file(path: &Path, required: bool) -> Result<()> {
+    let metadata = match fs::symlink_metadata(path) {
+        Ok(m) => m,
+        Err(e) if !required && e.kind() == std::io::ErrorKind::NotFound => return Ok(()),
+        Err(e) => return Err(e.into()),
+    };
+    ensure!(
+        metadata.is_file() && !metadata.file_type().is_symlink(),
+        "Unexpected scheduler control file type"
+    );
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        ensure!(
+            metadata.nlink() == 1,
+            "Linked scheduler control file is not allowed"
+        );
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::MetadataExt;
+        ensure!(
+            metadata.file_attributes() & 0x400 == 0,
+            "Reparse scheduler control file is not allowed"
+        );
+    }
+    Ok(())
+}
+// Bind the live lock and DB to physical file identities as well as paths.
+// This catches accidental directory/lock replacement, without claiming to
+// defend against a hostile local process with equivalent filesystem authority.
+fn file_identity(file: &File) -> Result<(u64, u64)> {
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::MetadataExt;
+        let m = file.metadata()?;
+        ensure!(
+            m.is_file() && m.nlink() == 1,
+            "Invalid linked scheduler file"
+        );
+        Ok((m.dev(), m.ino()))
+    }
+    #[cfg(windows)]
+    {
+        use std::os::windows::io::AsRawHandle;
+        use windows_sys::Win32::{
+            Foundation::HANDLE,
+            Storage::FileSystem::{
+                GetFileInformationByHandle, BY_HANDLE_FILE_INFORMATION, FILE_ATTRIBUTE_DIRECTORY,
+                FILE_ATTRIBUTE_REPARSE_POINT,
+            },
+        };
+        let mut info = BY_HANDLE_FILE_INFORMATION::default();
+        ensure!(
+            unsafe { GetFileInformationByHandle(file.as_raw_handle() as HANDLE, &mut info) } != 0
+                && info.nNumberOfLinks == 1
+                && info.dwFileAttributes
+                    & (FILE_ATTRIBUTE_REPARSE_POINT | FILE_ATTRIBUTE_DIRECTORY)
+                    == 0,
+            "Invalid linked scheduler file"
+        );
+        Ok((
+            info.dwVolumeSerialNumber as u64,
+            ((info.nFileIndexHigh as u64) << 32) | info.nFileIndexLow as u64,
+        ))
+    }
+    #[cfg(not(any(unix, windows)))]
+    anyhow::bail!("Scheduler file identity is unavailable")
+}
+fn path_identity(path: &Path) -> Result<(u64, u64)> {
+    safe_file(path, true)?;
+    let mut opts = OpenOptions::new();
+    opts.read(true);
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::OpenOptionsExt;
+        use windows_sys::Win32::Storage::FileSystem::FILE_FLAG_OPEN_REPARSE_POINT;
+        opts.custom_flags(FILE_FLAG_OPEN_REPARSE_POINT);
+    }
+    file_identity(&opts.open(path)?)
+}
+fn open_connection(path: &Path) -> Result<Connection> {
+    let connection = Connection::open_with_flags(
+        path,
+        OpenFlags::SQLITE_OPEN_READ_WRITE | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+    )?;
+    connection.busy_timeout(std::time::Duration::from_millis(500))?;
+    connection.execute_batch(
+        "PRAGMA trusted_schema=OFF; PRAGMA synchronous=FULL; PRAGMA temp_store=MEMORY;",
+    )?;
+    let mode: String = connection.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+    ensure!(
+        mode.eq_ignore_ascii_case("delete"),
+        "Unsupported scheduler journal mode"
+    );
+    Ok(connection)
+}
+fn sync_dir(path: &Path) -> Result<()> {
+    #[cfg(unix)]
+    {
+        File::open(path)?.sync_all()?;
+    }
+    #[cfg(not(unix))]
+    let _ = path;
+    Ok(())
+}
+
+// Explicit unlock after SQLite drops also releases the advisory lock if a
+// concurrently forked child briefly inherited a copy before exec. On crash,
+// the operating system closes the process's handles instead.
+struct Lease(File);
+impl Drop for Lease {
+    fn drop(&mut self) {
+        let _ = self.0.unlock();
+    }
+}
+
+/// Owns an exclusive scheduler lease for its whole lifetime. Multiple local
+/// workers may coordinate via one StudyStore behind a Mutex; opening a second
+/// writer is rejected immediately. No lease timeout can steal a live owner.
+pub struct StudyStore {
+    root: PathBuf,
+    connection: Connection,
+    // Dropped after connection so the next owner cannot race DB shutdown.
+    _lease: Lease,
+    lock_id: (u64, u64),
+    db_id: (u64, u64),
+    state: Projection,
+    head: Head,
+    faulted: bool,
+}
+impl StudyStore {
+    pub fn create(control_dir: &Path, title: &str, goal: &str) -> Result<Self> {
+        // Reject malformed inputs before touching the project.
+        let initial = Action::Create {
+            title: title.into(),
+            goal: goal.into(),
+        };
+        Projection::default().apply(1, &initial)?;
+        Self::connect(control_dir, Some(initial))
+    }
+    pub fn open(control_dir: &Path) -> Result<Self> {
+        let mut store = Self::connect(control_dir, None)?;
+        let actions: Vec<_> = store
+            .state
+            .tasks
+            .values()
+            .filter_map(|record| {
+                record.task.active_run.as_ref().map(|run| Action::Recover {
+                    id: record.task.id.clone(),
+                    run: run.clone(),
+                })
+            })
+            .collect();
+        // The previous owner can no longer hold the lock. An attempt may have
+        // performed an irreversible effect before its receipt was committed;
+        // require explicit retry and a fresh review, never automatically claim.
+        store.append(actions)?;
+        Ok(store)
+    }
+    fn connect(control_dir: &Path, initial: Option<Action>) -> Result<Self> {
+        let root = safe_dir(control_dir)?;
+        let db = root.join(DB);
+        let lock_path = root.join(LOCK);
+        safe_file(&lock_path, false)?;
+        let mut opts = OpenOptions::new();
+        opts.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::OpenOptionsExt;
+            opts.mode(0o600);
+        }
+        let lease = opts.open(&lock_path)?;
+        safe_file(&lock_path, true)?;
+        lease
+            .try_lock()
+            .map_err(|e| anyhow!("Research scheduler already owned or lock unavailable: {e:?}"))?;
+        let lease = Lease(lease);
+        let lock_id = file_identity(&lease.0)?;
+        ensure!(
+            path_identity(&lock_path)? == lock_id,
+            "Scheduler lease path changed"
+        );
+        // WAL databases are not used by this component. Never adopt/mutate an
+        // unexpected sidecar. A SQLite rollback journal may legitimately exist
+        // after a crash and SQLite must recover it while holding the lease.
+        for suffix in ["-wal", "-shm"] {
+            let path = root.join(format!("{DB}{suffix}"));
+            ensure!(
+                matches!(fs::symlink_metadata(path), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
+                "Unexpected scheduler WAL state"
+            );
+        }
+        safe_file(&root.join(format!("{DB}-journal")), false)?;
+        if let Some(initial) = initial {
+            ensure!(
+                matches!(fs::symlink_metadata(&db), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
+                "Research scheduler already exists"
+            );
+            ensure!(
+                matches!(fs::symlink_metadata(root.join(format!("{DB}-journal"))), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
+                "Unexpected scheduler journal"
+            );
+            // Stage the complete, already committed database under a unique
+            // temporary name. The final pathname is never an empty schema or
+            // incomplete Create. A crash can leave an unpublished temp file,
+            // which is never silently adopted or used as the real journal.
+            let staged = tempfile::Builder::new()
+                .prefix(".study-init-")
+                .suffix(".sqlite3")
+                .tempfile_in(&root)?
+                .into_temp_path();
+            let mut connection = open_connection(&staged)?;
+            let now = millis()?;
+            let body = serde_json::to_string(&initial)?;
+            ensure!(
+                body.len() <= MAX_EVENT,
+                "Research creation event exceeds limit"
+            );
+            let digest = hash(1, now, ZERO_HASH, &body);
+            let tx = connection.transaction_with_behavior(TransactionBehavior::Immediate)?;
+            tx.execute_batch("CREATE TABLE scheduler_head(id INTEGER PRIMARY KEY CHECK(id=1), seq INTEGER NOT NULL, digest TEXT NOT NULL, bytes INTEGER NOT NULL);
+                CREATE TABLE scheduler_events(seq INTEGER PRIMARY KEY, time INTEGER NOT NULL, body TEXT NOT NULL, previous TEXT NOT NULL, digest TEXT NOT NULL);
+                CREATE TRIGGER scheduler_no_update BEFORE UPDATE ON scheduler_events BEGIN SELECT RAISE(ABORT,'immutable scheduler journal'); END;
+                CREATE TRIGGER scheduler_no_delete BEFORE DELETE ON scheduler_events BEGIN SELECT RAISE(ABORT,'immutable scheduler journal'); END;
+                PRAGMA user_version=1;")?;
+            tx.execute(
+                "INSERT INTO scheduler_events VALUES(1,?1,?2,?3,?4)",
+                params![now, body, ZERO_HASH, digest],
+            )?;
+            tx.execute(
+                "INSERT INTO scheduler_head VALUES(1,1,?1,?2)",
+                params![digest, body.len() as u64],
+            )?;
+            tx.commit()?;
+            connection.close().map_err(|(_, e)| e)?;
+            OpenOptions::new().write(true).open(&staged)?.sync_all()?;
+            ensure!(
+                path_identity(&lock_path)? == lock_id,
+                "Scheduler lease path changed before creation"
+            );
+            staged.persist_noclobber(&db).map_err(|e| e.error)?;
+            sync_dir(&root)?;
+        }
+        let db_id = path_identity(&db)?;
+        let connection = open_connection(&db)?;
+        ensure!(
+            path_identity(&db)? == db_id,
+            "Scheduler DB path changed while opening"
+        );
+        let mut store = Self {
+            root,
+            connection,
+            _lease: lease,
+            lock_id,
+            db_id,
+            state: Projection::default(),
+            head: Head::default(),
+            faulted: false,
+        };
+        store.load()?;
+        Ok(store)
+    }
+    fn load(&mut self) -> Result<()> {
+        let version: i64 = self
+            .connection
+            .query_row("PRAGMA user_version", [], |r| r.get(0))?;
+        ensure!(version == SCHEMA, "Unsupported scheduler schema");
+        let check: String = self
+            .connection
+            .query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+        ensure!(
+            check == "ok",
+            "Research scheduler database integrity check failed"
+        );
+        // Reject arbitrary replacement schema or additional executable objects.
+        let objects: Vec<(String, String)> = self
+            .connection
+            .prepare(
+                "SELECT type,name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name",
+            )?
+            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+            .collect::<rusqlite::Result<_>>()?;
+        ensure!(
+            objects
+                == [
+                    ("table".into(), "scheduler_events".into()),
+                    ("table".into(), "scheduler_head".into()),
+                    ("trigger".into(), "scheduler_no_delete".into()),
+                    ("trigger".into(), "scheduler_no_update".into())
+                ],
+            "Unexpected scheduler schema"
+        );
+        let head = self.read_head()?;
+        ensure!(
+            head.seq > 0 && head.seq <= MAX_STUDY_EVENTS && head.bytes <= MAX_JOURNAL,
+            "Invalid scheduler journal head"
+        );
+        let (count, total, max): (u64, u64, u64) = self.connection.query_row("SELECT count(*),coalesce(sum(length(CAST(body AS BLOB))),0),coalesce(max(length(CAST(body AS BLOB))),0) FROM scheduler_events", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+        ensure!(
+            count == head.seq && total == head.bytes && max <= MAX_EVENT as u64,
+            "Scheduler journal length mismatch"
+        );
+        let mut state = Projection::default();
+        let mut verified = Head::default();
+        let mut statement = self
+            .connection
+            .prepare("SELECT seq,time,body,previous,digest FROM scheduler_events ORDER BY seq")?;
+        let mut rows = statement.query([])?;
+        while let Some(row) = rows.next()? {
+            let seq: u64 = row.get(0)?;
+            let time: u64 = row.get(1)?;
+            let body: String = row.get(2)?;
+            let previous: String = row.get(3)?;
+            let digest: String = row.get(4)?;
+            ensure!(
+                seq == verified.seq + 1
+                    && previous == verified.digest
+                    && body.len() <= MAX_EVENT
+                    && digest == hash(seq, time, &previous, &body),
+                "Research journal checksum/sequence mismatch at event {seq}"
+            );
+            let action: Action =
+                serde_json::from_str(&body).context("Invalid research journal action")?;
+            state
+                .apply(seq, &action)
+                .with_context(|| format!("Invalid research journal transition at event {seq}"))?;
+            verified.seq = seq;
+            verified.digest = digest;
+            verified.bytes += body.len() as u64;
+        }
+        ensure!(
+            verified.seq == head.seq
+                && verified.digest == head.digest
+                && verified.bytes == head.bytes,
+            "Research journal head mismatch"
+        );
+        drop(rows);
+        drop(statement);
+        self.state = state;
+        self.head = verified;
+        Ok(())
+    }
+    fn read_head(&self) -> Result<Head> {
+        let count: u64 =
+            self.connection
+                .query_row("SELECT count(*) FROM scheduler_head", [], |r| r.get(0))?;
+        ensure!(count == 1, "Invalid scheduler journal head count");
+        Ok(self.connection.query_row(
+            "SELECT seq,digest,bytes FROM scheduler_head WHERE id=1",
+            [],
+            |r| {
+                Ok(Head {
+                    seq: r.get(0)?,
+                    digest: r.get(1)?,
+                    bytes: r.get(2)?,
+                })
+            },
+        )?)
+    }
+    fn healthy(&self) -> Result<()> {
+        ensure!(
+            !self.faulted,
+            "Scheduler write outcome uncertain; close and reopen to validate journal"
+        );
+        ensure!(
+            safe_dir(&self.root)? == self.root,
+            "Scheduler control directory changed"
+        );
+        ensure!(
+            path_identity(&self.root.join(DB))? == self.db_id
+                && path_identity(&self.root.join(LOCK))? == self.lock_id
+                && file_identity(&self._lease.0)? == self.lock_id,
+            "Scheduler control file identity changed"
+        );
+        let head = self.read_head()?;
+        ensure!(
+            head.seq == self.head.seq
+                && head.digest == self.head.digest
+                && head.bytes == self.head.bytes,
+            "Research journal changed outside its exclusive owner"
+        );
+        Ok(())
+    }
+    fn append(&mut self, actions: Vec<Action>) -> Result<()> {
+        self.healthy()?;
+        if actions.is_empty() {
+            return Ok(());
+        }
+        let mut next = self.state.clone();
+        let mut head = self.head.clone();
+        let mut rows = Vec::with_capacity(actions.len());
+        for action in actions {
+            let previous = head.digest.clone();
+            let seq = head.seq + 1;
+            next.apply(seq, &action)?;
+            let body = serde_json::to_string(&action)?;
+            ensure!(
+                body.len() <= MAX_EVENT && head.bytes + body.len() as u64 <= MAX_JOURNAL,
+                "Research journal full; no history was removed"
+            );
+            let time = millis()?;
+            let digest = hash(seq, time, &previous, &body);
+            head = Head {
+                seq,
+                digest: digest.clone(),
+                bytes: head.bytes + body.len() as u64,
+            };
+            rows.push((seq, time, body, previous, digest));
+        }
+        // Reserve enough journal capacity for terminal/recovery records for
+        // every live attempt. A rejected claim never consumes a scheduler slot.
+        let active = next
+            .tasks
+            .values()
+            .filter(|r| r.task.status.is_active())
+            .count() as u64;
+        ensure!(
+            head.seq + active <= MAX_STUDY_EVENTS
+                && head.bytes + active * MAX_EVENT as u64 <= MAX_JOURNAL,
+            "Research journal capacity reserved for attempt completion"
+        );
+        let result = (|| -> Result<()> {
+            let tx = self
+                .connection
+                .transaction_with_behavior(TransactionBehavior::Immediate)?;
+            for (seq, time, body, previous, digest) in rows {
+                tx.execute(
+                    "INSERT INTO scheduler_events VALUES(?1,?2,?3,?4,?5)",
+                    params![seq, time, body, previous, digest],
+                )?;
+            }
+            let updated = tx.execute("UPDATE scheduler_head SET seq=?1,digest=?2,bytes=?3 WHERE id=1 AND seq=?4 AND digest=?5 AND bytes=?6", params![head.seq,head.digest,head.bytes,self.head.seq,self.head.digest,self.head.bytes])?;
+            ensure!(updated == 1, "Research journal head changed");
+            tx.commit()?;
+            sync_dir(&self.root)?;
+            Ok(())
+        })();
+        // After an uncertain I/O/commit outcome the current projection must
+        // never be used to dispatch work. Preserve bytes and re-open to recover.
+        if result.is_err() {
+            self.faulted = true;
+        }
+        result?;
+        self.state = next;
+        self.head = head;
+        Ok(())
+    }
+    pub fn root(&self) -> &Path {
+        &self.root
+    }
+    pub fn snapshot(&self) -> Result<StudySnapshot> {
+        self.healthy()?;
+        Ok(self.state.snapshot())
+    }
+    pub fn add_task(&mut self, spec: TaskSpec) -> Result<String> {
+        let id = new_id();
+        self.append(vec![Action::Add {
+            id: id.clone(),
+            spec,
+        }])?;
+        Ok(id)
+    }
+    pub fn edit_task(&mut self, id: &str, expected_revision: u64, spec: TaskSpec) -> Result<()> {
+        self.append(vec![Action::Edit {
+            id: id.into(),
+            expected: expected_revision,
+            spec,
+        }])
+    }
+    pub fn invalidate(&mut self, id: &str, expected_revision: u64, reason: &str) -> Result<()> {
+        self.append(vec![Action::Invalidate {
+            id: id.into(),
+            expected: expected_revision,
+            reason: reason.into(),
+        }])
+    }
+    pub fn retry(&mut self, id: &str, expected_revision: u64, reason: &str) -> Result<()> {
+        self.append(vec![Action::Retry {
+            id: id.into(),
+            expected: expected_revision,
+            reason: reason.into(),
+        }])
+    }
+    pub fn cancel(&mut self, id: &str, expected_revision: u64, reason: &str) -> Result<()> {
+        self.append(vec![Action::Cancel {
+            id: id.into(),
+            expected: expected_revision,
+            reason: reason.into(),
+        }])
+    }
+    /// Claim only exact caller-reviewed pending revisions. Batch claims commit
+    /// atomically in creation order. No dependency becomes ready on claim.
+    /// `max_active` counts claimed+running globally across the shared TODO.
+    pub fn claim_ready(
+        &mut self,
+        max_active: usize,
+        allowed: &BTreeMap<String, u64>,
+    ) -> Result<Vec<StudyClaim>> {
+        self.healthy()?;
+        ensure!(
+            max_active > 0
+                && max_active <= MAX_STUDY_CONCURRENCY
+                && allowed.len() <= MAX_STUDY_TASKS,
+            "Invalid scheduler claim budget"
+        );
+        ensure!(
+            allowed.keys().all(|id| valid_id(id)),
+            "Invalid task approval ID"
+        );
+        let active = self
+            .state
+            .tasks
+            .values()
+            .filter(|r| r.task.status.is_active())
+            .count();
+        let slots = max_active.saturating_sub(active);
+        let ready = self.state.usable();
+        let mut selected: Vec<_> = self
+            .state
+            .tasks
+            .values()
+            .filter(|r| {
+                r.task.status == TaskStatus::Pending
+                    && allowed.get(&r.task.id) == Some(&r.task.revision)
+                    && r.task.dependencies.iter().all(|dep| ready.contains(dep))
+            })
+            .collect();
+        selected.sort_unstable_by_key(|r| r.created);
+        let actions: Vec<_> = selected
+            .into_iter()
+            .take(slots)
+            .map(|r| {
+                let id = r.task.id.clone();
+                Ok(Action::Claim {
+                    dependencies: self.state.fences(&id)?,
+                    id,
+                    expected: r.task.revision,
+                    run: new_id(),
+                })
+            })
+            .collect::<Result<_>>()?;
+        let identifiers: Vec<_> = actions
+            .iter()
+            .filter_map(|a| match a {
+                Action::Claim { id, run, .. } => Some((id.clone(), run.clone())),
+                _ => None,
+            })
+            .collect();
+        self.append(actions)?;
+        Ok(identifiers
+            .into_iter()
+            .map(|(id, run_id)| {
+                let task = self.state.tasks[&id].task.clone();
+                let dependency_outputs = task
+                    .dependencies
+                    .iter()
+                    .map(|dep| {
+                        (
+                            dep.clone(),
+                            self.state.tasks[dep]
+                                .task
+                                .last_output
+                                .clone()
+                                .expect("successful dependency output"),
+                        )
+                    })
+                    .collect();
+                StudyClaim {
+                    task,
+                    run_id,
+                    dependency_outputs,
+                }
+            })
+            .collect())
+    }
+    /// Persist before external dispatch. A second call with the same token is
+    /// rejected; a caller that crashes after this commit cannot auto-replay.
+    pub fn mark_running(&mut self, id: &str, run_id: &str) -> Result<()> {
+        self.append(vec![Action::Running {
+            id: id.into(),
+            run: run_id.into(),
+        }])
+    }
+    /// Completion requires the exact live attempt token. Cancellation of
+    /// running external work must be confirmed by the executor/owner first.
+    pub fn finish(
+        &mut self,
+        id: &str,
+        run_id: &str,
+        status: TaskStatus,
+        output: &str,
+    ) -> Result<()> {
+        self.append(vec![Action::Finish {
+            id: id.into(),
+            run: run_id.into(),
+            status,
+            output: output.into(),
+        }])
+    }
+    pub fn history(&self, after: u64, limit: usize) -> Result<Vec<StudyEvent>> {
+        self.healthy()?;
+        ensure!(
+            limit > 0 && limit <= MAX_STUDY_HISTORY_PAGE,
+            "Invalid scheduler history page size"
+        );
+        if after >= self.head.seq {
+            return Ok(vec![]);
+        }
+        let mut previous = if after == 0 {
+            ZERO_HASH.to_owned()
+        } else {
+            self.connection.query_row(
+                "SELECT digest FROM scheduler_events WHERE seq=?1",
+                [after],
+                |r| r.get(0),
+            )?
+        };
+        let mut current = after;
+        let mut statement = self.connection.prepare("SELECT seq,time,body,previous,digest FROM scheduler_events WHERE seq>?1 ORDER BY seq LIMIT ?2")?;
+        let mut rows = statement.query(params![after, limit as u64])?;
+        let mut result = Vec::new();
+        let mut page_bytes = 0usize;
+        while let Some(row) = rows.next()? {
+            let seq: u64 = row.get(0)?;
+            let time: u64 = row.get(1)?;
+            let body: String = row.get(2)?;
+            let prev: String = row.get(3)?;
+            let digest: String = row.get(4)?;
+            ensure!(
+                seq == current + 1
+                    && prev == previous
+                    && body.len() <= MAX_EVENT
+                    && digest == hash(seq, time, &prev, &body),
+                "Research history is damaged"
+            );
+            page_bytes = page_bytes
+                .checked_add(body.len())
+                .context("Research history page overflow")?;
+            ensure!(
+                page_bytes <= 16 * 1024 * 1024,
+                "Research history page too large; request a smaller page"
+            );
+            let action: Action = serde_json::from_str(&body)?;
+            let (task_id, kind) = action.parts();
+            result.push(StudyEvent {
+                seq,
+                time,
+                task_id: task_id.map(str::to_owned),
+                kind: kind.into(),
+                payload: serde_json::to_value(&action)?,
+            });
+            current = seq;
+            previous = digest;
+        }
+        ensure!(
+            result.len() as u64 == (self.head.seq - after).min(limit as u64)
+                && (current != self.head.seq || previous == self.head.digest),
+            "Research history is incomplete"
+        );
+        Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use tempfile::TempDir;
+
+    fn spec(title: &str, dependencies: &[&str]) -> TaskSpec {
+        TaskSpec {
+            title: title.into(),
+            prompt: format!("Research {title}"),
+            dependencies: dependencies.iter().map(|s| s.to_string()).collect(),
+            parent_id: None,
+        }
+    }
+    fn setup() -> (TempDir, StudyStore) {
+        let dir = tempfile::tempdir().unwrap();
+        let study = StudyStore::create(dir.path(), "Study", "Goal").unwrap();
+        (dir, study)
+    }
+    fn task(study: &StudyStore, id: &str) -> StudyTask {
+        study
+            .snapshot()
+            .unwrap()
+            .tasks
+            .into_iter()
+            .find(|t| t.id == id)
+            .unwrap()
+    }
+    fn approve(study: &StudyStore) -> BTreeMap<String, u64> {
+        study
+            .snapshot()
+            .unwrap()
+            .tasks
+            .into_iter()
+            .map(|t| (t.id, t.revision))
+            .collect()
+    }
+    fn succeed(study: &mut StudyStore, claim: &StudyClaim, output: &str) {
+        study.mark_running(&claim.task.id, &claim.run_id).unwrap();
+        study
+            .finish(&claim.task.id, &claim.run_id, TaskStatus::Succeeded, output)
+            .unwrap();
+    }
+
+    #[test]
+    fn parallel_and_serial_shared_todo_exact_revision_claims() {
+        let (_dir, mut study) = setup();
+        let a = study.add_task(spec("A", &[])).unwrap();
+        let b = study.add_task(spec("B", &[])).unwrap();
+        let c = study.add_task(spec("C", &[&a, &b])).unwrap();
+        let d = study.add_task(spec("D", &[])).unwrap();
+        let allowed = approve(&study);
+        let claims = study.claim_ready(2, &allowed).unwrap();
+        assert_eq!(
+            claims
+                .iter()
+                .map(|c| c.task.id.as_str())
+                .collect::<Vec<_>>(),
+            [a.as_str(), b.as_str()]
+        );
+        assert_ne!(claims[0].run_id, claims[1].run_id);
+        assert!(study.claim_ready(2, &allowed).unwrap().is_empty());
+        assert_eq!(task(&study, &c).blocked_by, vec![a.clone(), b.clone()]);
+        succeed(&mut study, &claims[0], "A result");
+        let extra = study.claim_ready(2, &allowed).unwrap();
+        assert_eq!(extra.len(), 1);
+        assert_eq!(extra[0].task.id, d);
+        assert_eq!(task(&study, &c).blocked_by, vec![b.clone()]);
+        succeed(&mut study, &claims[1], "B result");
+        let next = study.claim_ready(2, &allowed).unwrap();
+        assert_eq!(next.len(), 1);
+        assert_eq!(next[0].task.id, c);
+        assert_eq!(
+            next[0].dependency_outputs,
+            vec![(a, "A result".into()), (b, "B result".into())]
+        );
+        succeed(&mut study, &next[0], "C result");
+        succeed(&mut study, &extra[0], "D result");
+        assert!(study
+            .snapshot()
+            .unwrap()
+            .tasks
+            .iter()
+            .all(|t| t.status == TaskStatus::Succeeded));
+    }
+    #[test]
+    fn stale_edits_cycles_parent_and_malformed_inputs() {
+        let (_dir, mut study) = setup();
+        let a = study.add_task(spec("A", &[])).unwrap();
+        let mut child = spec("B", &[&a]);
+        child.parent_id = Some(a.clone());
+        let b = study.add_task(child).unwrap();
+        let original = task(&study, &a).revision;
+        assert!(study.edit_task(&a, original, spec("cycle", &[&b])).is_err());
+        let mut hierarchy = spec("hierarchy", &[]);
+        hierarchy.parent_id = Some(b.clone());
+        assert!(study.edit_task(&a, original, hierarchy).is_err());
+        assert!(study.edit_task(&a, original, spec("self", &[&a])).is_err());
+        assert!(study.add_task(spec("duplicate", &[&a, &a])).is_err());
+        assert!(study.add_task(spec("unknown", &[&new_id()])).is_err());
+        assert!(study.add_task(spec("", &[])).is_err());
+        assert!(study
+            .add_task(TaskSpec {
+                prompt: "x".repeat(MAX_TEXT + 1),
+                ..spec("oversize", &[])
+            })
+            .is_err());
+        let stale = approve(&study);
+        study.edit_task(&a, original, spec("edited", &[])).unwrap();
+        assert!(study.edit_task(&a, original, spec("stale", &[])).is_err());
+        assert!(study.claim_ready(2, &stale).unwrap().is_empty());
+        assert!(study
+            .claim_ready(MAX_STUDY_CONCURRENCY + 1, &approve(&study))
+            .is_err());
+        assert_eq!(study.history(0, 100).unwrap().len(), 4);
+    }
+    #[test]
+    fn failure_cancellation_invalidation_and_transitive_staleness() {
+        let (_dir, mut study) = setup();
+        let a = study.add_task(spec("A", &[])).unwrap();
+        let b = study.add_task(spec("B", &[&a])).unwrap();
+        let c = study.add_task(spec("C", &[&b])).unwrap();
+        let claims = study.claim_ready(1, &approve(&study)).unwrap();
+        assert!(study.cancel(&a, task(&study, &a).revision, "stop").is_err());
+        assert!(study
+            .finish(
+                &a,
+                &claims[0].run_id,
+                TaskStatus::Succeeded,
+                "not dispatched"
+            )
+            .is_err());
+        study.mark_running(&a, &claims[0].run_id).unwrap();
+        assert!(study.mark_running(&a, &claims[0].run_id).is_err());
+        study
+            .finish(&a, &claims[0].run_id, TaskStatus::Failed, "failed")
+            .unwrap();
+        assert_eq!(task(&study, &b).blocked_by, vec![a.clone()]);
+        assert_eq!(task(&study, &c).blocked_by, vec![b.clone()]);
+        assert!(study.claim_ready(2, &approve(&study)).unwrap().is_empty());
+        study
+            .retry(&a, task(&study, &a).revision, "explicit retry")
+            .unwrap();
+        let next = study.claim_ready(1, &approve(&study)).unwrap();
+        assert_ne!(next[0].run_id, claims[0].run_id);
+        assert!(study
+            .finish(&a, &claims[0].run_id, TaskStatus::Failed, "late result")
+            .is_err());
+        succeed(&mut study, &next[0], "A2");
+        let next = study.claim_ready(1, &approve(&study)).unwrap();
+        assert_eq!(next[0].task.id, b);
+        assert!(study
+            .invalidate(&a, task(&study, &a).revision, "upstream active")
+            .is_err());
+        assert!(study
+            .retry(&a, task(&study, &a).revision, "upstream active")
+            .is_err());
+        succeed(&mut study, &next[0], "B1");
+        study
+            .invalidate(&a, task(&study, &a).revision, "withdraw evidence")
+            .unwrap();
+        assert_eq!(task(&study, &a).status, TaskStatus::Invalidated);
+        assert_eq!(task(&study, &a).last_output.as_deref(), Some("A2"));
+        assert_eq!(task(&study, &b).status, TaskStatus::Succeeded);
+        assert_eq!(task(&study, &c).blocked_by, vec![b.clone()]);
+        assert!(study.claim_ready(1, &approve(&study)).unwrap().is_empty());
+        assert!(study
+            .retry(&a, task(&study, &a).revision, "invalidated cannot return")
+            .is_err());
+        study
+            .cancel(&c, task(&study, &c).revision, "abandon downstream")
+            .unwrap();
+        assert_eq!(task(&study, &c).status, TaskStatus::Cancelled);
+        assert_eq!(study.snapshot().unwrap().tasks.len(), 3);
+        let history = study.history(0, 100).unwrap();
+        assert!(history
+            .iter()
+            .any(|e| e.kind == "invalidate" && e.payload["reason"] == "withdraw evidence"));
+        assert!(history.iter().any(|e| e.payload["output"] == "A2"));
+    }
+    #[test]
+    fn restart_interrupts_and_preserves_old_token_and_output_history() {
+        let (dir, mut study) = setup();
+        let a = study.add_task(spec("A", &[])).unwrap();
+        let b = study.add_task(spec("B", &[])).unwrap();
+        let claims = study.claim_ready(2, &approve(&study)).unwrap();
+        study.mark_running(&a, &claims[0].run_id).unwrap();
+        assert!(StudyStore::open(dir.path()).is_err());
+        assert!(StudyStore::create(dir.path(), "overwrite", "").is_err());
+        let before = study.history(0, 100).unwrap();
+        drop(study);
+        let mut study = StudyStore::open(dir.path()).unwrap();
+        assert_eq!(task(&study, &a).status, TaskStatus::Interrupted);
+        assert_eq!(task(&study, &b).status, TaskStatus::Interrupted);
+        assert_eq!(&study.history(0, 100).unwrap()[..before.len()], &before[..]);
+        assert_eq!(study.history(before.len() as u64, 10).unwrap().len(), 2);
+        assert!(study.claim_ready(2, &approve(&study)).unwrap().is_empty());
+        assert!(study
+            .finish(&a, &claims[0].run_id, TaskStatus::Succeeded, "stale")
+            .is_err());
+        study
+            .retry(
+                &a,
+                task(&study, &a).revision,
+                "owner verified abandoned attempt",
+            )
+            .unwrap();
+        let next = study.claim_ready(1, &approve(&study)).unwrap();
+        assert_ne!(next[0].run_id, claims[0].run_id);
+        succeed(&mut study, &next[0], "fresh result");
+        let expected = study.snapshot().unwrap();
+        let first = study.history(0, 2).unwrap();
+        let tail = study.history(first.last().unwrap().seq, 100).unwrap();
+        assert_eq!(first.len() + tail.len(), expected.revision as usize);
+        drop(study);
+        assert_eq!(
+            StudyStore::open(dir.path()).unwrap().snapshot().unwrap(),
+            expected
+        );
+    }
+    #[test]
+    fn cross_process_lifetime_lease_and_crash_recovery() {
+        let (dir, study) = setup();
+        let exe = std::env::current_exe().unwrap();
+        let run = |mode: &str| {
+            std::process::Command::new(&exe)
+                .args([
+                    "--exact",
+                    "study_scheduler::tests::scheduler_child_process",
+                    "--nocapture",
+                ])
+                .env("LITSHOP_SCHEDULER_TEST_DIR", dir.path())
+                .env("LITSHOP_SCHEDULER_TEST_MODE", mode)
+                .output()
+                .unwrap()
+        };
+        let denied = run("denied");
+        assert!(
+            denied.status.success(),
+            "{}",
+            String::from_utf8_lossy(&denied.stderr)
+        );
+        assert!(String::from_utf8_lossy(&denied.stdout).contains("SCHEDULER_LOCK_DENIED"));
+        drop(study);
+        let crashed = run("crash");
+        assert!(
+            crashed.status.success(),
+            "{}",
+            String::from_utf8_lossy(&crashed.stderr)
+        );
+        assert!(String::from_utf8_lossy(&crashed.stdout).contains("SCHEDULER_CRASH_POINT"));
+        let mut next = StudyStore::open(dir.path()).unwrap();
+        let snap = next.snapshot().unwrap();
+        assert_eq!(snap.tasks.len(), 1);
+        assert_eq!(snap.tasks[0].status, TaskStatus::Interrupted);
+        assert!(next.claim_ready(1, &approve(&next)).unwrap().is_empty());
+        assert_eq!(
+            next.history(snap.revision - 1, 1).unwrap()[0].kind,
+            "recover"
+        );
+    }
+    #[test]
+    fn scheduler_child_process() {
+        let Ok(path) = std::env::var("LITSHOP_SCHEDULER_TEST_DIR") else {
+            return;
+        };
+        let mode = std::env::var("LITSHOP_SCHEDULER_TEST_MODE").unwrap();
+        if mode == "denied" {
+            assert!(StudyStore::open(Path::new(&path)).is_err());
+            println!("SCHEDULER_LOCK_DENIED");
+            return;
+        }
+        assert_eq!(mode, "crash");
+        let mut study = StudyStore::open(Path::new(&path)).unwrap();
+        let id = study.add_task(spec("In-flight", &[])).unwrap();
+        let claims = study.claim_ready(1, &approve(&study)).unwrap();
+        study.mark_running(&id, &claims[0].run_id).unwrap();
+        println!("SCHEDULER_CRASH_POINT");
+        // Simulate process termination without running any StudyStore destructor.
+        std::process::exit(0);
+    }
+    #[test]
+    fn damaged_journal_fails_closed_no_history_replacement() {
+        let (dir, mut study) = setup();
+        study.add_task(spec("Preserve", &[])).unwrap();
+        assert!(study
+            .connection
+            .execute("DELETE FROM scheduler_events WHERE seq=2", [])
+            .is_err());
+        assert!(study
+            .connection
+            .execute("UPDATE scheduler_events SET body='{}' WHERE seq=2", [])
+            .is_err());
+        drop(study);
+        let db = Connection::open(dir.path().join(DB)).unwrap();
+        db.execute_batch("DROP TRIGGER scheduler_no_update; UPDATE scheduler_events SET body=replace(body,'Preserve','Corrupt!') WHERE seq=2; CREATE TRIGGER scheduler_no_update BEFORE UPDATE ON scheduler_events BEGIN SELECT RAISE(ABORT,'immutable scheduler journal'); END;").unwrap();
+        drop(db);
+        assert!(StudyStore::open(dir.path()).is_err());
+        assert!(StudyStore::create(dir.path(), "Reset", "").is_err());
+        let db = Connection::open(dir.path().join(DB)).unwrap();
+        let count: i64 = db
+            .query_row("SELECT count(*) FROM scheduler_events", [], |r| r.get(0))
+            .unwrap();
+        assert_eq!(count, 2);
+        let body: String = db
+            .query_row("SELECT body FROM scheduler_events WHERE seq=2", [], |r| {
+                r.get(0)
+            })
+            .unwrap();
+        assert!(body.contains("Corrupt!"));
+    }
+    #[test]
+    fn creation_never_overwrites_and_invalid_title_never_publishes() {
+        let dir = tempfile::tempdir().unwrap();
+        assert!(StudyStore::create(dir.path(), "", "").is_err());
+        assert!(!dir.path().join(DB).exists());
+        let study = StudyStore::create(dir.path(), "Valid", "Goal").unwrap();
+        assert_eq!(study.history(0, 1).unwrap()[0].kind, "create");
+        drop(study);
+        let before = fs::read(dir.path().join(DB)).unwrap();
+        assert!(StudyStore::create(dir.path(), "Unexpected", "").is_err());
+        assert_eq!(fs::read(dir.path().join(DB)).unwrap(), before);
+    }
+    #[cfg(unix)]
+    #[test]
+    fn replacing_live_lock_or_database_fences_old_owner() {
+        let (dir, mut study) = setup();
+        study.add_task(spec("Original", &[])).unwrap();
+        let lock = dir.path().join(LOCK);
+        fs::rename(&lock, dir.path().join("old-lock")).unwrap();
+        File::create(&lock).unwrap();
+        assert!(study.snapshot().is_err());
+        assert!(study.add_task(spec("Cannot mutate", &[])).is_err());
+        drop(study);
+        let mut study = StudyStore::open(dir.path()).unwrap();
+        assert_eq!(study.snapshot().unwrap().tasks.len(), 1);
+        let db = dir.path().join(DB);
+        let original = dir.path().join("old-db");
+        fs::rename(&db, &original).unwrap();
+        fs::copy(&original, &db).unwrap();
+        assert!(study.claim_ready(1, &BTreeMap::new()).is_err());
+        assert!(study.add_task(spec("Cannot mutate", &[])).is_err());
+    }
+    #[cfg(unix)]
+    #[test]
+    fn linked_control_files_are_refused() {
+        use std::os::unix::fs::symlink;
+        let (dir, study) = setup();
+        drop(study);
+        let original = dir.path().join(DB);
+        let moved = dir.path().join("preserved.sqlite3");
+        fs::rename(&original, &moved).unwrap();
+        symlink(&moved, &original).unwrap();
+        assert!(StudyStore::open(dir.path()).is_err());
+        fs::remove_file(&original).unwrap();
+        fs::hard_link(&moved, &original).unwrap();
+        assert!(StudyStore::open(dir.path()).is_err());
+        assert!(moved.exists());
+    }
+}
