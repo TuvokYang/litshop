@@ -21,6 +21,8 @@ mod evidence_note;
 pub use evidence_note::{EvidenceNoteReceipt, VerifiedSourceReceipt, EvidenceSourceCheck, EvidenceVerificationReport};
 mod attachment_resources;
 mod attachment_ingest;
+mod import_unit;
+pub use import_unit::ImportUnitStage;
 pub use attachment_ingest::{AttachmentIngestPlan, AttachmentIngestResult, MAX_DIRECT_ATTACHMENT_BYTES, MAX_STAGED_ATTACHMENT_BYTES, original_attachment_media_type};
 pub use attachment_resources::{AttachmentResource, AttachmentRange, MAX_ATTACHMENT_RESOURCE_RANGE, MAX_ATTACHMENT_RESOURCE_SOURCE};
 mod library_location;
@@ -268,6 +270,9 @@ pub struct Library {
     _writer_lock: File,
     warnings: Vec<String>,
     last_refresh: IndexRefresh,
+    // True only inside the narrow, Core-owned import stage wrapper. Its
+    // authority is disposable and never directly opened as a public library.
+    private_import_stage: bool,
 }
 impl Library {
     pub fn open(path: impl AsRef<Path>) -> Result<Self> {
@@ -319,6 +324,7 @@ impl Library {
             _writer_lock: lock,
             warnings: Vec::new(),
             last_refresh: IndexRefresh::default(),
+            private_import_stage: false,
         };
         if let Err(e) = lib.open_index_refresh(metadata_only) {
             if !index::is_corruption(&e) {
@@ -477,7 +483,12 @@ impl Library {
         index::search_items(&self.db, query)
     }
     pub fn load(&self, id: &str) -> Result<UnitManifest> {
-        index::load_current(&self.root, id, index::projection_state(&self.db, id)?)
+        let projection = if self.private_import_stage {
+            None
+        } else {
+            index::projection_state(&self.db, id)?
+        };
+        index::load_current(&self.root, id, projection)
     }
     /// Ordinary edits must never mutate a tombstoned current unit, even
     /// by creating an uncommitted resource before the revision is rejected.
@@ -1205,6 +1216,9 @@ impl Library {
         Ok(())
     }
     fn begin_mutation(&mut self) -> Result<()> {
+        if self.private_import_stage {
+            return Ok(());
+        }
         ensure!(
             !adoption::has_pending(&self.root)?,
             "pending canonical adoption; reopen library to recover"
@@ -1217,6 +1231,9 @@ impl Library {
         Ok(())
     }
     fn project(&mut self, m: &UnitManifest) -> Result<()> {
+        if self.private_import_stage {
+            return Ok(());
+        }
         self.warnings=index::project(&self.db,m,&self.root)?;
         Ok(())
     }
