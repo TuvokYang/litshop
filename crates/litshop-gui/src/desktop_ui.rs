@@ -1718,7 +1718,10 @@ impl Workbench {
                 )
                 .children(m.attachments.iter().map(|a| {
                     let attachment = a.clone();
-                    div()
+                    let id=a.id.clone();
+                    div().flex().items_center().gap_1().rounded_md().bg(rgb(ds::SURFACE))
+                    .child(div()
+                        .flex_1().min_w_0()
                         .id(SharedString::from(format!("desktop-attach-{}", a.id)))
                         .p_2()
                         .rounded_md()
@@ -1757,7 +1760,9 @@ impl Workbench {
                                 this.report(Err(e), "");
                             }
                             cx.notify();
-                        }))
+                        })))
+                    .children((a.media_type=="application/pdf").then(||ds::action(SharedString::from(format!("desktop-attach-external-{}",a.id)),"popout",crate::i18n::action("pdf.external.open"),false)
+                        .on_click(cx.listener(move|this,_,window,cx|{if let Err(e)=this.review_external_attachment(&id,window,cx){this.report(Err(e),"");}cx.notify();}))))
                 }))
 ;
         } else if self.desktop.inspector==Inspector::Abstract {

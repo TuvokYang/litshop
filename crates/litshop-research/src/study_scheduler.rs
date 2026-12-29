@@ -112,6 +112,84 @@ pub struct StudyEvent {
     pub time: u64,
 }
 
+/// A checkpoint records a research observation, not executor state or a
+/// scientific verification. Sequence and journal time are authoritative
+/// append order; no agent can supply a historical timestamp or rewrite it.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointStage {
+    Observation,
+    Milestone,
+    Blocked,
+    Decision,
+    NextStep,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum CheckpointSourceState {
+    VerifiedCurrentMetadata,
+    RetainedCitationOnly,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointSource {
+    pub reference_id: String,
+    pub reference_generation: u64,
+    pub is_current_reference: bool,
+    pub reference_status: crate::study_project::ReferenceStatus,
+    pub literature: crate::study_project::LiteratureSnapshot,
+    pub source_state: CheckpointSourceState,
+}
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CheckpointSpec {
+    pub project_id: String,
+    pub project_generation: u64,
+    pub stage: CheckpointStage,
+    pub narrative: String,
+    pub blockers: Vec<String>,
+    pub sources: Vec<CheckpointSource>,
+}
+impl CheckpointSpec {
+    fn validate(&self) -> Result<()> {
+        ensure!(
+            valid_id(&self.project_id) && self.project_generation > 0,
+            "invalid checkpoint project identity"
+        );
+        bounded(&self.narrative, MAX_TEXT, false, "checkpoint narrative")?;
+        ensure!(
+            self.blockers.len() <= 16 && self.sources.len() <= 8,
+            "checkpoint blocker/source limit"
+        );
+        ensure!(
+            self.stage != CheckpointStage::Blocked || !self.blockers.is_empty(),
+            "blocked checkpoint requires blocker text"
+        );
+        for blocker in &self.blockers {
+            bounded(blocker, 1024, false, "checkpoint blocker")?;
+        }
+        let mut seen = BTreeSet::new();
+        for source in &self.sources {
+            ensure!(
+                valid_id(&source.reference_id)
+                    && source.reference_generation > 1
+                    && source.reference_generation <= self.project_generation
+                    && seen.insert((&source.reference_id, source.reference_generation)),
+                "invalid or duplicate checkpoint reference identity"
+            );
+            source.literature.validate()?;
+            ensure!(
+                source.source_state != CheckpointSourceState::VerifiedCurrentMetadata
+                    || (source.is_current_reference
+                        && source.reference_status
+                            == crate::study_project::ReferenceStatus::Attached),
+                "invalid current checkpoint verification state"
+            );
+        }
+        Ok(())
+    }
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 struct DependencyFence {
@@ -169,6 +247,12 @@ enum Action {
         id: String,
         run: String,
     },
+    Checkpoint {
+        id: String,
+        expected: u64,
+        observed_status: TaskStatus,
+        spec: CheckpointSpec,
+    },
 }
 impl Action {
     fn parts(&self) -> (Option<&str>, &'static str) {
@@ -183,6 +267,7 @@ impl Action {
             Self::Invalidate { id, .. } => (Some(id), "invalidate"),
             Self::Retry { id, .. } => (Some(id), "retry"),
             Self::Recover { id, .. } => (Some(id), "recover"),
+            Self::Checkpoint { id, .. } => (Some(id), "checkpoint"),
         }
     }
 }
@@ -193,6 +278,8 @@ struct TaskRecord {
     /// when it succeeds; reset on explicit retry. Prior fences live in history.
     consumed: Vec<DependencyFence>,
     created: u64,
+    checkpoints: u64,
+    last_checkpoint: Option<u64>,
 }
 #[derive(Clone, Default)]
 struct Projection {
@@ -445,6 +532,8 @@ impl Projection {
                         },
                         consumed: vec![],
                         created: seq,
+                        checkpoints: 0,
+                        last_checkpoint: None,
                     },
                 );
             }
@@ -575,6 +664,27 @@ impl Projection {
                     r.task.active_run = None;
                     r.consumed.clear();
                 });
+            }
+            Action::Checkpoint {
+                id,
+                expected,
+                observed_status,
+                spec,
+            } => {
+                let current = self.current(id, *expected)?;
+                ensure!(
+                    current.task.status == *observed_status,
+                    "checkpoint task status differs"
+                );
+                spec.validate()?;
+                // Never update task revision, attempts, consumed dependency
+                // fences, last output or execution status for a checkpoint.
+                let record = self.tasks.get_mut(id).context("checkpoint task missing")?;
+                record.checkpoints = record
+                    .checkpoints
+                    .checked_add(1)
+                    .context("checkpoint count overflow")?;
+                record.last_checkpoint = Some(seq);
             }
             Action::Recover { id, run } => {
                 self.attempt(id, run)?;
@@ -775,10 +885,10 @@ impl StudyStore {
             goal: goal.into(),
         };
         Projection::default().apply(1, &initial)?;
-        Self::connect(control_dir, Some(initial))
+        Self::connect(control_dir, Some(initial), true)
     }
     pub fn open(control_dir: &Path) -> Result<Self> {
-        let mut store = Self::connect(control_dir, None)?;
+        let mut store = Self::connect(control_dir, None, true)?;
         let actions: Vec<_> = store
             .state
             .tasks
@@ -796,13 +906,16 @@ impl StudyStore {
         store.append(actions)?;
         Ok(store)
     }
-    fn connect(control_dir: &Path, initial: Option<Action>) -> Result<Self> {
+    fn connect(control_dir: &Path, initial: Option<Action>, allow_recovery: bool) -> Result<Self> {
         let root = safe_dir(control_dir)?;
         let db = root.join(DB);
         let lock_path = root.join(LOCK);
         safe_file(&lock_path, false)?;
         let mut opts = OpenOptions::new();
-        opts.read(true).write(true).create(true).truncate(false);
+        opts.read(true)
+            .write(true)
+            .create(allow_recovery)
+            .truncate(false);
         #[cfg(unix)]
         {
             use std::os::unix::fs::OpenOptionsExt;
@@ -829,7 +942,14 @@ impl StudyStore {
                 "Unexpected scheduler WAL state"
             );
         }
-        safe_file(&root.join(format!("{DB}-journal")), false)?;
+        let journal = root.join(format!("{DB}-journal"));
+        safe_file(&journal, false)?;
+        if !allow_recovery {
+            ensure!(
+                matches!(fs::symlink_metadata(&journal),Err(e) if e.kind()==std::io::ErrorKind::NotFound),
+                "Scheduler requires explicit owner recovery; reviewed TODO edit denied"
+            );
+        }
         if let Some(initial) = initial {
             ensure!(
                 matches!(fs::symlink_metadata(&db), Err(e) if e.kind() == std::io::ErrorKind::NotFound),
@@ -900,101 +1020,13 @@ impl StudyStore {
         Ok(store)
     }
     fn load(&mut self) -> Result<()> {
-        let version: i64 = self
-            .connection
-            .query_row("PRAGMA user_version", [], |r| r.get(0))?;
-        ensure!(version == SCHEMA, "Unsupported scheduler schema");
-        let check: String = self
-            .connection
-            .query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
-        ensure!(
-            check == "ok",
-            "Research scheduler database integrity check failed"
-        );
-        // Reject arbitrary replacement schema or additional executable objects.
-        let objects: Vec<(String, String)> = self
-            .connection
-            .prepare(
-                "SELECT type,name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name",
-            )?
-            .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
-            .collect::<rusqlite::Result<_>>()?;
-        ensure!(
-            objects
-                == [
-                    ("table".into(), "scheduler_events".into()),
-                    ("table".into(), "scheduler_head".into()),
-                    ("trigger".into(), "scheduler_no_delete".into()),
-                    ("trigger".into(), "scheduler_no_update".into())
-                ],
-            "Unexpected scheduler schema"
-        );
-        let head = self.read_head()?;
-        ensure!(
-            head.seq > 0 && head.seq <= MAX_STUDY_EVENTS && head.bytes <= MAX_JOURNAL,
-            "Invalid scheduler journal head"
-        );
-        let (count, total, max): (u64, u64, u64) = self.connection.query_row("SELECT count(*),coalesce(sum(length(CAST(body AS BLOB))),0),coalesce(max(length(CAST(body AS BLOB))),0) FROM scheduler_events", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
-        ensure!(
-            count == head.seq && total == head.bytes && max <= MAX_EVENT as u64,
-            "Scheduler journal length mismatch"
-        );
-        let mut state = Projection::default();
-        let mut verified = Head::default();
-        let mut statement = self
-            .connection
-            .prepare("SELECT seq,time,body,previous,digest FROM scheduler_events ORDER BY seq")?;
-        let mut rows = statement.query([])?;
-        while let Some(row) = rows.next()? {
-            let seq: u64 = row.get(0)?;
-            let time: u64 = row.get(1)?;
-            let body: String = row.get(2)?;
-            let previous: String = row.get(3)?;
-            let digest: String = row.get(4)?;
-            ensure!(
-                seq == verified.seq + 1
-                    && previous == verified.digest
-                    && body.len() <= MAX_EVENT
-                    && digest == hash(seq, time, &previous, &body),
-                "Research journal checksum/sequence mismatch at event {seq}"
-            );
-            let action: Action =
-                serde_json::from_str(&body).context("Invalid research journal action")?;
-            state
-                .apply(seq, &action)
-                .with_context(|| format!("Invalid research journal transition at event {seq}"))?;
-            verified.seq = seq;
-            verified.digest = digest;
-            verified.bytes += body.len() as u64;
-        }
-        ensure!(
-            verified.seq == head.seq
-                && verified.digest == head.digest
-                && verified.bytes == head.bytes,
-            "Research journal head mismatch"
-        );
-        drop(rows);
-        drop(statement);
+        let (state, head) = load_projection(&self.connection)?;
         self.state = state;
-        self.head = verified;
+        self.head = head;
         Ok(())
     }
     fn read_head(&self) -> Result<Head> {
-        let count: u64 =
-            self.connection
-                .query_row("SELECT count(*) FROM scheduler_head", [], |r| r.get(0))?;
-        ensure!(count == 1, "Invalid scheduler journal head count");
-        Ok(self.connection.query_row(
-            "SELECT seq,digest,bytes FROM scheduler_head WHERE id=1",
-            [],
-            |r| {
-                Ok(Head {
-                    seq: r.get(0)?,
-                    digest: r.get(1)?,
-                    bytes: r.get(2)?,
-                })
-            },
-        )?)
+        read_head(&self.connection)
     }
     fn healthy(&self) -> Result<()> {
         ensure!(
@@ -1021,7 +1053,11 @@ impl StudyStore {
         Ok(())
     }
     fn append(&mut self, actions: Vec<Action>) -> Result<()> {
+        self.append_guarded(actions, &|| true)
+    }
+    fn append_guarded(&mut self, actions: Vec<Action>, guard: &dyn Fn() -> bool) -> Result<()> {
         self.healthy()?;
+        ensure!(guard(), "Reviewed scheduler edit revoked");
         if actions.is_empty() {
             return Ok(());
         }
@@ -1058,6 +1094,7 @@ impl StudyStore {
                 && head.bytes + active * MAX_EVENT as u64 <= MAX_JOURNAL,
             "Research journal capacity reserved for attempt completion"
         );
+        let mut denied = false;
         let result = (|| -> Result<()> {
             let tx = self
                 .connection
@@ -1070,13 +1107,18 @@ impl StudyStore {
             }
             let updated = tx.execute("UPDATE scheduler_head SET seq=?1,digest=?2,bytes=?3 WHERE id=1 AND seq=?4 AND digest=?5 AND bytes=?6", params![head.seq,head.digest,head.bytes,self.head.seq,self.head.digest,self.head.bytes])?;
             ensure!(updated == 1, "Research journal head changed");
+            if !guard() {
+                tx.rollback()?;
+                denied = true;
+                anyhow::bail!("Reviewed scheduler edit revoked before durable commit");
+            }
             tx.commit()?;
             sync_dir(&self.root)?;
             Ok(())
         })();
         // After an uncertain I/O/commit outcome the current projection must
         // never be used to dispatch work. Preserve bytes and re-open to recover.
-        if result.is_err() {
+        if result.is_err() && !denied {
             self.faulted = true;
         }
         result?;
@@ -1238,65 +1280,471 @@ impl StudyStore {
     }
     pub fn history(&self, after: u64, limit: usize) -> Result<Vec<StudyEvent>> {
         self.healthy()?;
+        read_history(&self.connection, &self.head, after, limit)
+    }
+}
+
+fn load_projection(connection: &Connection) -> Result<(Projection, Head)> {
+    let version: i64 = connection.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+    ensure!(version == SCHEMA, "Unsupported scheduler schema");
+    let check: String = connection.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
+    ensure!(
+        check == "ok",
+        "Research scheduler database integrity check failed"
+    );
+    // Reject arbitrary replacement schema or additional executable objects.
+    let objects: Vec<(String, String)> = connection
+        .prepare(
+            "SELECT type,name FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%' ORDER BY name",
+        )?
+        .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))?
+        .collect::<rusqlite::Result<_>>()?;
+    ensure!(
+        objects
+            == [
+                ("table".into(), "scheduler_events".into()),
+                ("table".into(), "scheduler_head".into()),
+                ("trigger".into(), "scheduler_no_delete".into()),
+                ("trigger".into(), "scheduler_no_update".into())
+            ],
+        "Unexpected scheduler schema"
+    );
+    let head = read_head(connection)?;
+    ensure!(
+        head.seq > 0 && head.seq <= MAX_STUDY_EVENTS && head.bytes <= MAX_JOURNAL,
+        "Invalid scheduler journal head"
+    );
+    let (count, total, max): (u64, u64, u64) = connection.query_row("SELECT count(*),coalesce(sum(length(CAST(body AS BLOB))),0),coalesce(max(length(CAST(body AS BLOB))),0) FROM scheduler_events", [], |r| Ok((r.get(0)?,r.get(1)?,r.get(2)?)))?;
+    ensure!(
+        count == head.seq && total == head.bytes && max <= MAX_EVENT as u64,
+        "Scheduler journal length mismatch"
+    );
+    let mut state = Projection::default();
+    let mut verified = Head::default();
+    let mut statement = connection
+        .prepare("SELECT seq,time,body,previous,digest FROM scheduler_events ORDER BY seq")?;
+    let mut rows = statement.query([])?;
+    while let Some(row) = rows.next()? {
+        let seq: u64 = row.get(0)?;
+        let time: u64 = row.get(1)?;
+        let body: String = row.get(2)?;
+        let previous: String = row.get(3)?;
+        let digest: String = row.get(4)?;
         ensure!(
-            limit > 0 && limit <= MAX_STUDY_HISTORY_PAGE,
-            "Invalid scheduler history page size"
+            seq == verified.seq + 1
+                && previous == verified.digest
+                && body.len() <= MAX_EVENT
+                && digest == hash(seq, time, &previous, &body),
+            "Research journal checksum/sequence mismatch at event {seq}"
         );
-        if after >= self.head.seq {
-            return Ok(vec![]);
-        }
-        let mut previous = if after == 0 {
-            ZERO_HASH.to_owned()
-        } else {
-            self.connection.query_row(
-                "SELECT digest FROM scheduler_events WHERE seq=?1",
-                [after],
-                |r| r.get(0),
-            )?
+        let action: Action =
+            serde_json::from_str(&body).context("Invalid research journal action")?;
+        state
+            .apply(seq, &action)
+            .with_context(|| format!("Invalid research journal transition at event {seq}"))?;
+        verified.seq = seq;
+        verified.digest = digest;
+        verified.bytes += body.len() as u64;
+    }
+    ensure!(
+        verified.seq == head.seq && verified.digest == head.digest && verified.bytes == head.bytes,
+        "Research journal head mismatch"
+    );
+    drop(rows);
+    drop(statement);
+    Ok((state, verified))
+}
+
+fn read_head(connection: &Connection) -> Result<Head> {
+    let count: u64 =
+        connection.query_row("SELECT count(*) FROM scheduler_head", [], |r| r.get(0))?;
+    ensure!(count == 1, "Invalid scheduler journal head count");
+    Ok(connection.query_row(
+        "SELECT seq,digest,bytes FROM scheduler_head WHERE id=1",
+        [],
+        |r| {
+            Ok(Head {
+                seq: r.get(0)?,
+                digest: r.get(1)?,
+                bytes: r.get(2)?,
+            })
+        },
+    )?)
+}
+
+fn read_history(
+    connection: &Connection,
+    head: &Head,
+    after: u64,
+    limit: usize,
+) -> Result<Vec<StudyEvent>> {
+    ensure!(
+        limit > 0 && limit <= MAX_STUDY_HISTORY_PAGE,
+        "Invalid scheduler history page size"
+    );
+    if after >= head.seq {
+        return Ok(vec![]);
+    }
+    let mut previous = if after == 0 {
+        ZERO_HASH.to_owned()
+    } else {
+        connection.query_row(
+            "SELECT digest FROM scheduler_events WHERE seq=?1",
+            [after],
+            |r| r.get(0),
+        )?
+    };
+    let mut current = after;
+    let mut statement = connection.prepare("SELECT seq,time,body,previous,digest FROM scheduler_events WHERE seq>?1 ORDER BY seq LIMIT ?2")?;
+    let mut rows = statement.query(params![after, limit as u64])?;
+    let mut result = Vec::new();
+    let mut page_bytes = 0usize;
+    while let Some(row) = rows.next()? {
+        let seq: u64 = row.get(0)?;
+        let time: u64 = row.get(1)?;
+        let body: String = row.get(2)?;
+        let prev: String = row.get(3)?;
+        let digest: String = row.get(4)?;
+        ensure!(
+            seq == current + 1
+                && prev == previous
+                && body.len() <= MAX_EVENT
+                && digest == hash(seq, time, &prev, &body),
+            "Research history is damaged"
+        );
+        page_bytes = page_bytes
+            .checked_add(body.len())
+            .context("Research history page overflow")?;
+        ensure!(
+            page_bytes <= 16 * 1024 * 1024,
+            "Research history page too large; request a smaller page"
+        );
+        let action: Action = serde_json::from_str(&body)?;
+        let (task_id, kind) = action.parts();
+        result.push(StudyEvent {
+            seq,
+            time,
+            task_id: task_id.map(str::to_owned),
+            kind: kind.into(),
+            payload: serde_json::to_value(&action)?,
+        });
+        current = seq;
+        previous = digest;
+    }
+    ensure!(
+        result.len() as u64 == (head.seq - after).min(limit as u64)
+            && (current != head.seq || previous == head.digest),
+        "Research history is incomplete"
+    );
+    Ok(result)
+}
+
+// A read-only identity binding never owns or creates the scheduler lease.
+// It can observe a consistent committed SQLite snapshot while a live board
+// owns the exclusive writer, without triggering abandoned-attempt recovery.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) struct StudyScheduleBinding {
+    root: PathBuf,
+    db_id: (u64, u64),
+    lock_id: (u64, u64),
+}
+pub(crate) struct StudyScheduleView {
+    binding: StudyScheduleBinding,
+    state: Projection,
+    head: Head,
+    pub(crate) events: Vec<StudyEvent>,
+}
+#[derive(Clone, Debug)]
+pub(crate) enum TodoEdit {
+    Add(TaskSpec),
+    Update {
+        id: String,
+        expected: u64,
+        spec: TaskSpec,
+    },
+    Invalidate {
+        id: String,
+        expected: u64,
+        reason: String,
+    },
+    Checkpoint {
+        id: String,
+        expected: u64,
+        spec: CheckpointSpec,
+    },
+}
+pub(crate) struct StudyScheduleEdit {
+    binding: StudyScheduleBinding,
+    head: Head,
+    action: Action,
+    owner: Value,
+}
+impl StudyScheduleBinding {
+    pub(crate) fn open(control: &Path) -> Result<Self> {
+        let root = safe_dir(control)?;
+        let binding = Self {
+            db_id: path_identity(&root.join(DB))?,
+            lock_id: path_identity(&root.join(LOCK))?,
+            root,
         };
-        let mut current = after;
-        let mut statement = self.connection.prepare("SELECT seq,time,body,previous,digest FROM scheduler_events WHERE seq>?1 ORDER BY seq LIMIT ?2")?;
-        let mut rows = statement.query(params![after, limit as u64])?;
-        let mut result = Vec::new();
-        let mut page_bytes = 0usize;
-        while let Some(row) = rows.next()? {
-            let seq: u64 = row.get(0)?;
-            let time: u64 = row.get(1)?;
-            let body: String = row.get(2)?;
-            let prev: String = row.get(3)?;
-            let digest: String = row.get(4)?;
-            ensure!(
-                seq == current + 1
-                    && prev == previous
-                    && body.len() <= MAX_EVENT
-                    && digest == hash(seq, time, &prev, &body),
-                "Research history is damaged"
-            );
-            page_bytes = page_bytes
-                .checked_add(body.len())
-                .context("Research history page overflow")?;
-            ensure!(
-                page_bytes <= 16 * 1024 * 1024,
-                "Research history page too large; request a smaller page"
-            );
-            let action: Action = serde_json::from_str(&body)?;
-            let (task_id, kind) = action.parts();
-            result.push(StudyEvent {
-                seq,
-                time,
-                task_id: task_id.map(str::to_owned),
-                kind: kind.into(),
-                payload: serde_json::to_value(&action)?,
-            });
-            current = seq;
-            previous = digest;
-        }
+        binding.current()?;
+        Ok(binding)
+    }
+    pub(crate) fn current(&self) -> Result<()> {
         ensure!(
-            result.len() as u64 == (self.head.seq - after).min(limit as u64)
-                && (current != self.head.seq || previous == self.head.digest),
-            "Research history is incomplete"
+            safe_dir(&self.root)? == self.root
+                && path_identity(&self.root.join(DB))? == self.db_id
+                && path_identity(&self.root.join(LOCK))? == self.lock_id,
+            "Reviewed scheduler identity changed"
         );
-        Ok(result)
+        for suffix in ["-wal", "-shm"] {
+            ensure!(
+                matches!(fs::symlink_metadata(self.root.join(format!("{DB}{suffix}"))),Err(e) if e.kind()==std::io::ErrorKind::NotFound),
+                "Unexpected scheduler WAL state"
+            );
+        }
+        safe_file(&self.root.join(format!("{DB}-journal")), false)?;
+        Ok(())
+    }
+    pub(crate) fn read(&self, history: Option<(u64, usize)>) -> Result<StudyScheduleView> {
+        self.read_filtered(history, None)
+    }
+    pub(crate) fn read_checkpoints(
+        &self,
+        task_id: &str,
+        after: u64,
+        limit: usize,
+    ) -> Result<StudyScheduleView> {
+        ensure!(
+            valid_id(task_id) && (1..=32).contains(&limit),
+            "invalid checkpoint cursor"
+        );
+        self.read_filtered(None, Some((task_id, after, limit)))
+    }
+    fn read_filtered(
+        &self,
+        history: Option<(u64, usize)>,
+        checkpoints: Option<(&str, u64, usize)>,
+    ) -> Result<StudyScheduleView> {
+        self.current()?;
+        let mut connection = Connection::open_with_flags(
+            self.root.join(DB),
+            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
+        )?;
+        connection.busy_timeout(std::time::Duration::from_millis(500))?;
+        connection.execute_batch(
+            "PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA temp_store=MEMORY;",
+        )?;
+        let mode: String = connection.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
+        ensure!(
+            mode.eq_ignore_ascii_case("delete"),
+            "Unsupported scheduler journal mode"
+        );
+        let tx = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let (state, head) = load_projection(&tx)?;
+        let events = if let Some((id, after, limit)) = checkpoints {
+            // Full chain already replayed in the same SQLite snapshot. A
+            // targeted bounded page skips unrelated historical task events.
+            let mut statement=tx.prepare("SELECT seq,time,body FROM scheduler_events WHERE seq>?1 AND json_extract(body,'$.kind')='checkpoint' AND json_extract(body,'$.id')=?2 ORDER BY seq LIMIT ?3")?;
+            let mut rows = statement.query(params![after, id, (limit + 1) as u64])?;
+            let mut out = Vec::new();
+            while let Some(row) = rows.next()? {
+                let seq: u64 = row.get(0)?;
+                let time: u64 = row.get(1)?;
+                let body: String = row.get(2)?;
+                let action: Action = serde_json::from_str(&body)?;
+                ensure!(
+                    matches!(&action,Action::Checkpoint{id:task,..} if task==id),
+                    "checkpoint history selection differs"
+                );
+                out.push(StudyEvent {
+                    seq,
+                    time,
+                    task_id: Some(id.into()),
+                    kind: "checkpoint".into(),
+                    payload: serde_json::to_value(action)?,
+                });
+            }
+            out
+        } else if let Some((after, limit)) = history {
+            read_history(&tx, &head, after, limit)?
+        } else {
+            vec![]
+        };
+        tx.commit()?;
+        self.current()?;
+        Ok(StudyScheduleView {
+            binding: self.clone(),
+            state,
+            head,
+            events,
+        })
+    }
+    fn open_idle_for_review(&self) -> Result<StudyStore> {
+        self.current()?;
+        let store = StudyStore::connect(&self.root, None, false)?;
+        ensure!(
+            store.db_id == self.db_id && store.lock_id == self.lock_id,
+            "Reviewed scheduler identity changed"
+        );
+        ensure!(!store.state.tasks.values().any(|record|record.task.status.is_active()),"Unfinished scheduler attempts require explicit owner recovery; no TODO edit dispatched");
+        Ok(store)
+    }
+}
+impl StudyScheduleView {
+    pub(crate) fn snapshot(&self) -> StudySnapshot {
+        self.state.snapshot()
+    }
+    pub(crate) fn checkpoint_summary(&self, id: &str) -> Result<(u64, Option<u64>)> {
+        let record = self.state.task(id)?;
+        Ok((record.checkpoints, record.last_checkpoint))
+    }
+    pub(crate) fn stamp(&self) -> (u64, String) {
+        (self.head.seq, self.head.digest.clone())
+    }
+    pub(crate) fn prepare_edit(
+        &self,
+        expected_schedule: u64,
+        edit: TodoEdit,
+    ) -> Result<StudyScheduleEdit> {
+        ensure!(
+            self.head.seq == expected_schedule,
+            "Scheduler revision changed; refresh TODO"
+        );
+        let action = match edit {
+            TodoEdit::Add(spec) => Action::Add { id: new_id(), spec },
+            TodoEdit::Update { id, expected, spec } => Action::Edit { id, expected, spec },
+            TodoEdit::Invalidate {
+                id,
+                expected,
+                reason,
+            } => Action::Invalidate {
+                id,
+                expected,
+                reason,
+            },
+            TodoEdit::Checkpoint { id, expected, spec } => {
+                let observed_status = self.state.current(&id, expected)?.task.status;
+                Action::Checkpoint {
+                    id,
+                    expected,
+                    observed_status,
+                    spec,
+                }
+            }
+        };
+        let (id, kind) = action.parts();
+        let target = id.context("TODO edit task identity")?;
+        let previous = self.state.snapshot();
+        let before = previous.tasks.iter().find(|t| t.id == target);
+        let mut next = self.state.clone();
+        next.apply(self.head.seq + 1, &action)?;
+        let proposed = next.snapshot();
+        let after = proposed
+            .tasks
+            .iter()
+            .find(|t| t.id == target)
+            .context("reviewed TODO target missing")?;
+        let previous_by_id = previous
+            .tasks
+            .iter()
+            .map(|t| (t.id.as_str(), t))
+            .collect::<BTreeMap<_, _>>();
+        // Even a previously blocked dependent may become permanently
+        // unusable after invalidating its prerequisite. Show every transitive
+        // dependency affected by the changed plan, not just status changes.
+        let mut reverse = BTreeMap::<&str, Vec<&str>>::new();
+        for task in &proposed.tasks {
+            for dep in &task.dependencies {
+                reverse
+                    .entry(dep.as_str())
+                    .or_default()
+                    .push(task.id.as_str());
+            }
+        }
+        let mut descendants = BTreeSet::new();
+        let mut pending = if kind == "checkpoint" {
+            vec![]
+        } else {
+            vec![target]
+        };
+        while let Some(id) = pending.pop() {
+            if let Some(children) = reverse.get(id) {
+                for child in children {
+                    if descendants.insert(*child) {
+                        pending.push(*child);
+                    }
+                }
+            }
+        }
+        let affected=proposed.tasks.iter().filter(|t|t.id!=target).filter_map(|task|{
+            let old=previous_by_id.get(task.id.as_str())?;
+            let depends=descendants.contains(task.id.as_str());
+            (depends||old.blocked_by!=task.blocked_by||old.status!=task.status).then(||serde_json::json!({"id":task.id,"title":task.title,
+                  "depends_on_changed_task":depends,"before_blocked_by":old.blocked_by,"after_blocked_by":task.blocked_by,"before_status":old.status,"after_status":task.status}))
+        }).collect::<Vec<_>>();
+        let owner = serde_json::json!({"operation":kind,"expected_schedule_revision":self.head.seq,
+            "before":before,"after":after,"affected_tasks":affected,"event":serde_json::to_value(&action)?,
+            "append_only":true,"does_not_execute_or_retry":true});
+        Ok(StudyScheduleEdit {
+            binding: self.binding.clone(),
+            head: self.head.clone(),
+            action,
+            owner,
+        })
+    }
+}
+pub(crate) struct StudyScheduleCommit {
+    pub(crate) task: StudyTask,
+    pub(crate) schedule_revision: u64,
+    pub(crate) event_seq: u64,
+    pub(crate) kind: &'static str,
+    pub(crate) checkpoint_count: u64,
+}
+impl StudyScheduleEdit {
+    pub(crate) fn owner_scope(&self) -> &Value {
+        &self.owner
+    }
+    pub(crate) fn apply_idle(self, guard: &dyn Fn() -> bool) -> Result<StudyScheduleCommit> {
+        ensure!(guard(), "Reviewed TODO edit revoked");
+        let mut store = self.binding.open_idle_for_review()?;
+        self.apply(&mut store, guard)
+    }
+    fn apply(
+        self,
+        store: &mut StudyStore,
+        guard: &dyn Fn() -> bool,
+    ) -> Result<StudyScheduleCommit> {
+        ensure!(guard(), "Reviewed TODO edit revoked");
+        self.binding.current()?;
+        store.healthy()?;
+        ensure!(
+            store.root == self.binding.root
+                && store.db_id == self.binding.db_id
+                && store.lock_id == self.binding.lock_id
+                && store.head.seq == self.head.seq
+                && store.head.digest == self.head.digest
+                && store.head.bytes == self.head.bytes,
+            "Reviewed scheduler head changed; no edit applied"
+        );
+        let (id, kind) = self.action.parts();
+        let id = id.context("Reviewed TODO task missing")?.to_owned();
+        store.append_guarded(vec![self.action], guard)?;
+        let task = store
+            .state
+            .snapshot()
+            .tasks
+            .into_iter()
+            .find(|t| t.id == id)
+            .context("Committed TODO task missing")?;
+        let checkpoint_count = store.state.task(&id)?.checkpoints;
+        Ok(StudyScheduleCommit {
+            task,
+            schedule_revision: store.head.seq,
+            event_seq: store.head.seq,
+            kind,
+            checkpoint_count,
+        })
     }
 }
 

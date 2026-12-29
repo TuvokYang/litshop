@@ -974,7 +974,7 @@ pub(crate) fn bounded_field(v: &Value, name: &str, max: usize) -> Result<Option<
 }
 fn permission(method: &str) -> Option<&'static str> {
     match method {
-        "citation.export" => Some(CITATION_EXPORT),
+        "citation.export" | "citation.quickCopy" => Some(CITATION_EXPORT),
         "items.get"
         | "items.versions"
         | "items.children"
@@ -1232,6 +1232,15 @@ fn run_worker_plan(
     }
     bridge.begin_run();
     let mut host_context = bridge.bootstrap_context(&options.permissions)?;
+    // The native runner, not a custom bootstrap provider, owns this
+    // synchronous disclosure gate; styles/results cannot enter a worker
+    // with partial citation permissions.
+    if !options.permissions.contains(READ)||!options.permissions.contains(CITATION_EXPORT){
+        if let Some(context)=host_context.as_object_mut(){
+            context.remove("citationStyles");context.remove("quickCopySnapshot");
+        }
+    }
+
     let (lifecycle,native_notification)=match lifecycle {
         LifecycleInvocation::Notification{action,event_type,item_ids}=>{
             ensure!(options.permissions.contains(READ),"native notification requires read permission");
@@ -1344,7 +1353,7 @@ fn run_worker_plan(
                 let result = if permission(method)
                     .map(|p| options.permissions.contains(p))
                     .unwrap_or(false)
-                    && (method != "citation.export" || options.permissions.contains(READ))
+                    && (!matches!(method,"citation.export"|"citation.quickCopy") || options.permissions.contains(READ))
                 {
                     bridge.invoke(method, params)
                 } else {
@@ -1458,6 +1467,7 @@ mod tests {
     mod exact_parent { include!("tests/exact_parent.rs"); }
     mod exact_key { include!("tests/exact_key.rs"); }
     mod exact_annotations { include!("tests/exact_annotations.rs"); }
+    mod quick_copy { include!("tests/quick_copy.rs"); }
     use zip::{write::SimpleFileOptions, ZipWriter};
     fn package(path: &Path, manifest: &str, entry: (&str, &str)) -> Result<()> {
         let mut zip = ZipWriter::new(File::create(path)?);

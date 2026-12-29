@@ -350,6 +350,8 @@ pub enum Job {
     },
     Export {
         source:Source,
+        library_root:PathBuf,
+        readonly_view:bool,
         output: PathBuf,
         annotations: Vec<litshop_pdf::ExportAnnotation>,
     },
@@ -448,10 +450,12 @@ impl Worker {
                             ensure!(identity==engine.inspect_viewport_source(&source.path,&source.sha256,source.bytes,None)? && anchor.page==page,"PDF selection source changed");
                             Ok(Reply::Region(anchor))
                         },
-                        Job::Export{source,output,annotations}=>{
-                            engine.inspect_viewport_source(&source.path,&source.sha256,source.bytes,None)?;
+                        Job::Export{source,library_root,readonly_view,output,annotations}=>{
+                            let output=crate::pdf_external_ui::export_target(&library_root,output,readonly_view)?;
+                            let identity=engine.inspect_viewport_source(&source.path,&source.sha256,source.bytes,None)?;
                             let report=engine.export_annotated_pdf(&source.path,&output,&annotations)?;
-                            engine.inspect_viewport_source(&source.path,&source.sha256,source.bytes,None)?;
+                            ensure!(report.original_sha256==source.sha256&&report.output==output&&identity==engine.inspect_viewport_source(&source.path,&source.sha256,source.bytes,None)?,"PDF export source changed");
+                            if readonly_view{crate::pdf_external_ui::seal_viewer_export(&report)?;}
                             Ok(Reply::Exported(report))
                         },
                         Job::Search{source,query}=>{

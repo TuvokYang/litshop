@@ -119,17 +119,64 @@ fn overlaps(a: &Path, b: &Path) -> Result<bool> {
     let bb = check_chain(b)?;
     Ok(a.starts_with(b) || b.starts_with(a) || aa.contains(&bb[0]) || bb.contains(&aa[0]))
 }
-fn reject_nested_library(path: &Path) -> Result<()> {
-    for p in path.ancestors().skip(1) {
-        ensure!(
-            !(p.join("units").is_dir()
-                && p.join("staging").is_dir()
-                && p.join(".writer.lock").is_file()),
-            "target must not be nested within a library"
-        );
+/// A genuinely nested library target is unsafe. The dedicated litshop
+/// child selected from a filesystem root is independent of any *legacy*
+/// library markers at that drive/share root: its files are not under the
+/// ancestor's managed units/staging directories. Source overlap/identity
+/// checks are still mandatory at the transfer review and commit boundaries.
+#[derive(Debug)]
+pub struct NestedLibraryTarget;
+impl std::fmt::Display for NestedLibraryTarget {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str("target is nested within an existing library; choose a separate directory")
+    }
+}
+impl std::error::Error for NestedLibraryTarget {}
+
+fn dedicated_root_child(path: &Path, ancestor: &Path) -> bool {
+    ancestor.is_absolute()
+        && ancestor.parent().is_none()
+        && path.parent() == Some(ancestor)
+        && path
+            .file_name()
+            .and_then(|name| name.to_str())
+            .is_some_and(|name| name.eq_ignore_ascii_case("litshop"))
+}
+fn reject_nested_library_by(
+    path: &Path,
+    has_library_markers: impl Fn(&Path) -> bool,
+) -> Result<()> {
+    for ancestor in path
+        .ancestors()
+        .skip(1)
+        .filter(|ancestor| ancestor.is_absolute())
+    {
+        if has_library_markers(ancestor) && !dedicated_root_child(path, ancestor) {
+            return Err(NestedLibraryTarget.into());
+        }
     }
     Ok(())
 }
+fn reject_nested_library(path: &Path) -> Result<()> {
+    reject_nested_library_by(path, |p| {
+        // Generic folder names and a stale lock file are not enough to
+        // identify a library. Require the same native SQLite signature
+        // used by Existing::capture; actual source overlap is separately
+        // checked using physical directory identities.
+        if !(p.join("units").is_dir()
+            && p.join("staging").is_dir()
+            && p.join(".writer.lock").is_file())
+        {
+            return false;
+        }
+        let mut header = [0u8; 16];
+        File::open(p.join("library.sqlite"))
+            .and_then(|mut file| file.read_exact(&mut header))
+            .is_ok()
+            && &header == b"SQLite format 3\0"
+    })
+}
+
 fn require_absent(path: &Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Err(e) if e.kind() == io::ErrorKind::NotFound => Ok(()),
@@ -354,7 +401,7 @@ pub fn export_existing_library_snapshot(
             && identity(&lock_path, false)? == target.writer,
         "library lock changed"
     );
-    fs2::FileExt::try_lock_exclusive(&lock)
+    let _lock = WriterLock::try_acquire(lock)
         .context("target library is already open; close its writer before review")?;
     target.verify()?;
     let catalog = backup::export_snapshot_at(&target.path, dest)?;
@@ -840,6 +887,59 @@ mod tests {
         assert!(target.load(&other).is_ok());
         Ok(())
     }
+    #[test]
+    fn dedicated_filesystem_root_child_ignores_only_legacy_root_markers() -> Result<()> {
+        #[cfg(unix)]
+        let roots = [PathBuf::from("/")];
+        #[cfg(windows)]
+        let roots = [
+            PathBuf::from("F:\\"),
+            PathBuf::from(r"\\?\F:\"),
+            PathBuf::from(r"\\server\share\"),
+            PathBuf::from(r"\\?\UNC\server\share\"),
+        ];
+        for root in roots {
+            let dedicated = root.join("litshop");
+            assert!(dedicated_root_child(&dedicated, &root));
+            reject_nested_library_by(&dedicated, |p| p == root)?;
+            // Direct non-dedicated names and all deeper targets remain
+            // fenced when the ancestor really represents a library.
+            for bad in [
+                root.join("arbitrary"),
+                root.join("units").join("litshop"),
+                root.join("staging").join("litshop"),
+                root.join("ordinary").join("litshop"),
+                dedicated.join("nested"),
+            ] {
+                assert!(
+                    reject_nested_library_by(&bad, |p| p == root).is_err(),
+                    "{bad:?}"
+                );
+            }
+            let ordinary = root.join("ordinary");
+            let nested = ordinary.join("litshop");
+            assert!(reject_nested_library_by(&nested, |p| p == ordinary).is_err());
+        }
+        // Actual non-root marker fixture: ordinary library ancestor still
+        // cannot become a hidden nested target.
+        let tmp = tempfile::tempdir()?;
+        let ancestor = tmp.path().join("ancestor");
+        fs::create_dir_all(ancestor.join("units"))?;
+        fs::create_dir(ancestor.join("staging"))?;
+        fs::write(ancestor.join(".writer.lock"), b"")?;
+        let ancestor = ancestor.canonicalize()?;
+        let nested = ancestor.join("litshop");
+        // Leftover generic names do not constitute an active library.
+        reject_nested_library(&nested)?;
+        fs::write(ancestor.join("library.sqlite"), b"not a database")?;
+        reject_nested_library(&nested)?;
+        // A recognized ancestor still fences genuinely nested targets.
+        fs::write(ancestor.join("library.sqlite"), b"SQLite format 3\0")?;
+        let error = reject_nested_library(&nested).unwrap_err();
+        assert!(error.downcast_ref::<NestedLibraryTarget>().is_some());
+        Ok(())
+    }
+
     #[test]
     fn selected_empty_dir_auto_migrates_and_disk_root_is_normalized() -> Result<()> {
         let tmp = tempfile::tempdir()?;

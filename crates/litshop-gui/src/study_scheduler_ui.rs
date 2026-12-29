@@ -66,6 +66,7 @@ fn selectable_tools(profile: &AgentProfile) -> Vec<SelectableTool> {
             write: false,
         })
         .collect();
+    rows.extend(litshop_research::study_todo_tools::study_todo_tool_registry().iter().filter(|d|!d.requires_write).map(|d|SelectableTool{name:d.name,domain:GrantDomain::Project,write:false}));
     rows.extend(
         litshop_research::tool_runtime::tool_registry()
             .iter()
@@ -304,6 +305,7 @@ impl SchedulerUi {
                             "Attempt project changed"
                         );
                         let mut scope = grant.owner_scope(grant.mode)?;
+                        if let Some(todo)=grant.owner_todo(){scope["todo_scope"]=todo;}
                         scope["workspace_scope"] = grant
                             .workspace_scope_details()
                             .unwrap_or(serde_json::Value::Null);
@@ -1624,19 +1626,16 @@ impl AgentWindow {
                     .flex_col()
                     .gap_2()
                     .children(events.iter().map(|e| {
+                        let checkpoint=e.kind=="checkpoint";
+                        let label=if checkpoint{i18n::text("study.task.checkpoint")}else{e.kind.as_str()};
+                        let detail=if checkpoint{serde_json::json!({"time_unix_ms":e.time,"event":e.payload})}else{e.payload.clone()};
                         div()
                             .p_2()
                             .border_b_1()
                             .border_color(rgb(ds::LINE))
-                            .child(muted(format!(
-                                "#{} · {} · {}",
-                                e.seq,
-                                e.task_id.as_deref().unwrap_or(""),
-                                e.kind
-                            )))
-                            .child(div().text_sm().child(full_text(
-                                &serde_json::to_string_pretty(&e.payload).unwrap_or_default(),
-                            )))
+                            .child(muted(format!("#{} · {} · {}",e.seq,e.task_id.as_deref().unwrap_or(""),label)))
+                            .children(checkpoint.then(||div().text_sm().child(full_text(e.payload["spec"]["narrative"].as_str().unwrap_or("")))))
+                            .child(div().text_xs().child(full_text(&serde_json::to_string_pretty(&detail).unwrap_or_default())))
                     })),
             )
             .child(
@@ -2170,6 +2169,10 @@ impl Render for TaskAttemptDialog {
 }
 fn tool_label(name: &str) -> &'static str {
     match name {
+        "list_study_task_checkpoints" => "agent.tool.checkpoints",
+        "list_study_tasks" => "agent.tool.todo-list",
+        "get_study_task" => "agent.tool.todo-task",
+        "list_study_task_history" => "agent.tool.todo-history",
         "get_study_project" => "agent.tool.study-project",
         "list_study_references" => "agent.tool.study-list",
         "get_study_reference" => "agent.tool.study-reference",

@@ -1,4 +1,64 @@
 {
+  "feedback.dismiss": {
+    "compact": "关闭",
+    "full": "关闭提示"
+  },
+  "pdf.external.browse": {
+    "compact": "浏览",
+    "full": "选择 PDF 保存位置"
+  },
+  "pdf.external.save": {
+    "compact": "保存",
+    "full": "另存新的批注 PDF"
+  },
+  "pdf.external.save-as": {
+    "compact": "另存",
+    "full": "另存带批注的 PDF"
+  },
+  "pdf.external.open": {
+    "compact": "外部",
+    "full": "用外部阅读器打开独立只读 PDF 副本"
+  },
+  "pdf.external.source": {
+    "compact": "源件",
+    "full": "打开当前 PDF 源件的独立只读副本"
+  },
+  "pdf.external.marked": {
+    "compact": "批注",
+    "full": "打开带独立批注的只读 PDF 副本"
+  },
+  "pdf.external.warning": {
+    "compact": "只读",
+    "full": "只读副本。修改请另存，不会自动导入。"
+  },
+  "pdf.external.annotation-count": {
+    "compact": "批注",
+    "full": "包含 {included} 条批注 · 略过 {omitted} 条"
+  },
+  "pdf.external.cancel": {
+    "compact": "取消",
+    "full": "取消外部阅读"
+  },
+  "pdf.external.destination": {
+    "compact": "路径",
+    "full": "选择新的 PDF 保存位置"
+  },
+  "pdf.external.outside": {
+    "compact": "另存",
+    "full": "请另存到文献库之外"
+  },
+  "pdf.external.no-overwrite": {
+    "compact": "已存",
+    "full": "文件已存在，请使用新的 PDF 文件名"
+  },
+  "pdf.external.busy": {
+    "compact": "忙碌",
+    "full": "请等待当前 PDF 操作完成"
+  },
+  "pdf.external.preparing": {
+    "compact": "准备",
+    "full": "正在准备经核验的只读副本"
+  },
   "reader.annotation.stale": {
     "compact": "失效",
     "full": "PDF 来源已变更，请重新打开后保存批注。"
@@ -2747,6 +2807,14 @@
   "dynamic.recovery.organization-issue": {
     "compact": "详情",
     "full": "\n组织问题：{error}"
+  },
+  "dynamic.recovery.membership-evidence": {
+    "compact": "详情",
+    "full": "\n历史分类：{items} 个已校验文献，{groups} 个成员分组。路径见报告，非当前定义。"
+  },
+  "recovery.membership-evidence-incomplete": {
+    "compact": "详情",
+    "full": "\n历史分类证据不完整，请查看本机报告。"
   },
   "dynamic.recovery.pdfium-unavailable": {
     "compact": "详情",
@@ -6711,6 +6779,10 @@
     "compact": "配置",
     "full": "Agent 配置"
   },
+  "agent.add-agent": {
+    "compact": "添加",
+    "full": "添加 Agent 或下载内置预设"
+  },
   "agent.choose": {
     "compact": "连接",
     "full": "选择并连接 Agent"
@@ -6806,6 +6878,10 @@
   "agent.message": {
     "compact": "消息",
     "full": "输入消息"
+  },
+  "agent.latest": {
+    "compact": "最新",
+    "full": "滚动到最新消息"
   },
   "agent.cancelled": {
     "compact": "取消",
@@ -7257,7 +7333,7 @@
   },
   "research.card.denied": {
     "compact": "拒绝",
-    "full": "未执行或未发送结果"
+    "full": "执行或披露前已拒绝"
   },
   "research.card.uncertain": {
     "compact": "未知",
@@ -7699,6 +7775,30 @@
     "compact": "受限",
     "full": "当前总权限不可用"
   },
+  "agent.settings.mxc-execution": {
+    "compact": "执行",
+    "full": "MXC 执行"
+  },
+  "agent.settings.mxc-network": {
+    "compact": "联网",
+    "full": "执行联网"
+  },
+  "agent.settings.mxc-not-packaged": {
+    "compact": "缺失",
+    "full": "当前版本未集成 MXC 运行时，需通过本机沙箱验收。"
+  },
+  "agent.settings.mxc-security-hold": {
+    "compact": "阻断",
+    "full": "Windows PSEC 安全验收未完成，程序执行禁用，无降级方案。"
+  },
+  "agent.settings.mxc-unsupported": {
+    "compact": "受限",
+    "full": "当前平台暂无已验收的 MXC 后端。"
+  },
+  "agent.settings.mxc-network-blocked": {
+    "compact": "禁用",
+    "full": "联网执行必须单独授权且后端通过验收，目前未启用。"
+  },
   "agent.settings.tool-note": {
     "compact": "上限",
     "full": "工具上限（非字段隔离）。每会话仍须授权；修改或创建条目时附带标签须启用标签工具。"
@@ -7722,6 +7822,70 @@
   "agent.tool.edit-annotation": {
     "compact": "批注",
     "full": "仅修改批注评论"
+  },
+  "agent.tool.reference-candidates": {
+    "compact": "候选",
+    "full": "读取选定的文献候选"
+  },
+  "agent.tool.reference-link": {
+    "compact": "关联",
+    "full": "关联选定文献"
+  },
+  "agent.tool.reference-replace": {
+    "compact": "替换",
+    "full": "替换关联并保留历史"
+  },
+  "research.references.scope": {
+    "compact": "候选",
+    "full": "选定文献候选及变更范围"
+  },
+  "research.references.action": {
+    "compact": "关联",
+    "full": "确认项目文献关联变更"
+  },
+  "research.references.committed": {
+    "compact": "提交",
+    "full": "文献关联已提交，继续研究需重新授权"
+  },
+  "agent.tool.checkpoints": {
+    "compact": "进度",
+    "full": "读取研究任务的进度记录"
+  },
+  "agent.tool.checkpoint-add": {
+    "compact": "记录",
+    "full": "追加经确认的研究进度"
+  },
+  "agent.tool.todo-list": {
+    "compact": "待办",
+    "full": "分页读取研究待办"
+  },
+  "agent.tool.todo-task": {
+    "compact": "任务",
+    "full": "读取精确研究任务"
+  },
+  "agent.tool.todo-history": {
+    "compact": "历史",
+    "full": "读取不可删除的执行历史"
+  },
+  "agent.tool.todo-add": {
+    "compact": "新增",
+    "full": "提出新增待办"
+  },
+  "agent.tool.todo-update": {
+    "compact": "编辑",
+    "full": "提出更新待办"
+  },
+  "agent.tool.todo-invalidate": {
+    "compact": "失效",
+    "full": "提出标记任务失效"
+  },
+  "research.todo.scope": {
+    "compact": "待办",
+    "full": "共享研究待办授权范围"
+  },
+  "research.todo.action": {
+    "compact": "待办",
+    "full": "确认共享待办变更"
   },
   "agent.tool.citation-metadata": {
     "compact": "引文",
@@ -8743,6 +8907,10 @@
     "compact": "临时",
     "full": "仅本次打开选定库，不修改默认位置"
   },
+  "library.transfer.nested-target": {
+    "compact": "目录",
+    "full": "目标位于已有文献库内部。请选择独立的文献库目录。"
+  },
   "library.transfer.path": {
     "compact": "目录",
     "full": "目标文献库绝对路径"
@@ -8798,6 +8966,10 @@
   "study.task.add": {
     "compact": "新建",
     "full": "新建研究任务"
+  },
+  "study.task.checkpoint": {
+    "compact": "进度",
+    "full": "研究进度记录"
   },
   "study.task.history": {
     "compact": "历史",
@@ -9254,5 +9426,9 @@
   "research.card.more-text": {
     "full": "仍有后续文字",
     "compact": "后续"
+  },
+  "research.card.withheld": {
+    "compact": "未发",
+    "full": "结果未发送；工具可能已经执行或提交变更。"
   }
 }

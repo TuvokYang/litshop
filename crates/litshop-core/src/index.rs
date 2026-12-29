@@ -2638,14 +2638,8 @@ fn search_match_clause(
         values.push(SqlValue::Text(fts_match(terms)));
     } else {
         sql.push_str(" WHERE 1=1");
-        for term in terms {
-            sql.push_str(" AND instr(d.folded, ?) > 0");
-            values.push(SqlValue::Text(term.to_lowercase()));
-        }
     }
-    if !terms.is_empty() {
-        sql.push_str(" AND NOT (d.kind='text_segment' AND EXISTS(SELECT 1 FROM plaintext_resumed p WHERE p.unit_id=d.unit_id AND p.attachment_id=d.attachment_id))");
-    }
+    document_match_predicates(&mut sql, &mut values, terms, fts_table.is_none());
     facets_clause(query, &mut sql, &mut values)?;
     if let Some(scope) = scope {
         scope.clause(&mut sql, &mut values);
@@ -2657,6 +2651,25 @@ fn search_match_clause(
         values.push(SqlValue::Text(after.id.clone()));
     }
     Ok((sql, values))
+}
+
+/// Keep the literal document and resumed-source predicates identical for
+/// the ordinary join and the bounded local summary optimization.
+fn document_match_predicates(
+    sql: &mut String,
+    values: &mut Vec<SqlValue>,
+    terms: &[String],
+    literal: bool,
+) {
+    if literal {
+        for term in terms {
+            sql.push_str(" AND instr(d.folded, ?) > 0");
+            values.push(SqlValue::Text(term.to_lowercase()));
+        }
+    }
+    if !terms.is_empty() {
+        sql.push_str(" AND NOT (d.kind='text_segment' AND EXISTS(SELECT 1 FROM plaintext_resumed p WHERE p.unit_id=d.unit_id AND p.attachment_id=d.attachment_id))");
+    }
 }
 
 fn search_rows_exist(
@@ -2704,7 +2717,7 @@ fn search_rows_scoped(
         sql.push_str(" LIMIT ?");
         values.push(SqlValue::Integer(limit as i64));
     }
-    let mut stmt = db.prepare(&sql)?;
+    let mut stmt = db.prepare_cached(&sql)?;
     let rows = stmt.query_map(params_from_iter(values), |r| {
         Ok(RawHit {
             id: r.get(0)?,
@@ -2735,6 +2748,97 @@ struct RawHit {
     timestamp_ms: Option<u64>,
     exact_offset: Option<usize>,
 }
+/// An exact prefix of the global title order, materialized before any
+/// document predicates. The EXISTS stops on the first qualifying document
+/// per candidate unit. Filling all requested output slots proves that no
+/// later item could precede them; otherwise discard the probe and perform
+/// the established whole-library query. No FTS mode, scope, facet, ranking,
+/// negative proof or resumed-source merge is changed.
+fn literal_summary_prefix_query(
+    terms: &[String],
+    after: Option<&ListCursor>,
+    limit: usize,
+    cap: usize,
+    document_cap: usize,
+) -> Result<(String, Vec<SqlValue>)> {
+    let mut sql = "WITH prefix AS MATERIALIZED (SELECT id,title,revision FROM items INDEXED BY items_title_order".to_string();
+    let mut values = Vec::new();
+    if let Some(after) = after {
+        validate_id(&after.id)?;
+        sql.push_str(" WHERE (title COLLATE NOCASE,id) > (?,?)");
+        values.extend([
+            SqlValue::Text(after.title.clone()),
+            SqlValue::Text(after.id.clone()),
+        ]);
+    }
+    // Bound the prefix's total candidate documents independently of how
+    // many long PDF/text sources each unit contains. This preliminary
+    // index-only count stops at document_cap+1; an oversized prefix
+    // declines the optimization, never drops a potentially earlier match.
+    // CROSS JOIN keeps the one-row budget gate ahead of the prefix scan.
+    sql.push_str(" ORDER BY title COLLATE NOCASE,id LIMIT ?), budget(ok) AS MATERIALIZED (SELECT count(*)<=? FROM (SELECT 1 FROM prefix p CROSS JOIN search_docs d INDEXED BY search_docs_unit ON d.unit_id=p.id LIMIT ?)) SELECT i.id,i.title,i.revision,'metadata',i.id,NULL,NULL,'',NULL,NULL FROM budget CROSS JOIN prefix i WHERE budget.ok AND EXISTS(SELECT 1 FROM search_docs d WHERE d.unit_id=i.id");
+    values.extend([
+        SqlValue::Integer(cap as i64),
+        SqlValue::Integer(document_cap as i64),
+        SqlValue::Integer((document_cap + 1) as i64),
+    ]);
+    document_match_predicates(&mut sql, &mut values, terms, true);
+    sql.push_str(") ORDER BY i.title COLLATE NOCASE,i.id LIMIT ?");
+    values.push(SqlValue::Integer(limit as i64));
+    Ok((sql, values))
+}
+
+fn literal_summary_prefix(
+    db: &Connection,
+    terms: &[String],
+    after: Option<&ListCursor>,
+    limit: usize,
+) -> Result<Option<Vec<RawHit>>> {
+    // A rare term must not trigger an unbounded preliminary library scan.
+    // Bound both candidate units and document-count work. Individual
+    // document body lengths can still vary; this is not a time deadline.
+    let cap = limit.saturating_mul(4).clamp(64, 1024);
+    let document_cap = cap.saturating_mul(16).clamp(512, 8192);
+    let (sql, values) = literal_summary_prefix_query(terms, after, limit, cap, document_cap)?;
+    let mut stmt = db.prepare_cached(&sql)?;
+    let rows = stmt
+        .query_map(params_from_iter(values), |r| {
+            let id: String = r.get(0)?;
+            Ok(RawHit {
+                source_id: id.clone(),
+                id,
+                title: r.get(1)?,
+                revision: r.get(2)?,
+                kind: "metadata".into(),
+                attachment_id: None,
+                page: None,
+                body: String::new(),
+                anchor: None,
+                timestamp_ms: None,
+                exact_offset: None,
+            })
+        })?
+        .collect::<rusqlite::Result<Vec<_>>>()?;
+    Ok((rows.len() == limit).then_some(rows))
+}
+
+fn local_literal_summary_prefix_eligible(
+    query: &SearchQuery,
+    terms: &[String],
+    limit: Option<usize>,
+    summaries: bool,
+    g: &Generation,
+) -> bool {
+    summaries
+        && limit.is_some_and(|n| (8..=256).contains(&n))
+        && g.unit_count >= 4096
+        && !terms.is_empty()
+        && query.kinds.is_empty()
+        && query.tags.is_empty()
+        && query.collections.is_empty()
+        && query.creators.is_empty()
+}
+
 // A negative proof is used only when the original mode selection chooses
 // literal fallback. Preserve the original facets/cursor validation even when
 // the proven result is empty.
@@ -2753,6 +2857,11 @@ fn literal_rows(
             validate_id(&cursor.id)?;
         }
         return Ok(vec![]);
+    }
+    if local_literal_summary_prefix_eligible(query, terms, limit, summaries, g) {
+        if let Some(rows) = literal_summary_prefix(db, terms, after, limit.unwrap())? {
+            return Ok(rows);
+        }
     }
     search_rows(db, query, terms, None, limit, summaries, after)
 }
@@ -4031,6 +4140,220 @@ mod pagination_probe_tests {
         assert!(!scoped(&absent, Some(&scope), "search_trigram")?);
         let invalid = SearchQuery { tags: vec!["".into()], ..q };
         assert!(search_rows_exist(&db, &invalid, &query_terms(&invalid.text)?, "search_fts", Some(&scope)).is_err());
+        Ok(())
+    }
+
+    #[test]
+    fn bounded_literal_summary_prefix_matches_whole_query_and_defers_rare_misses() -> Result<()> {
+        let db = open_db(Path::new(":memory:"))?;
+        let tx = db.unchecked_transaction()?;
+        // Intentionally scrambled ID vs NOCASE title order, including ties.
+        // A few units have no current matching document because their sole
+        // evidence is an already-resumed text segment.
+        for n in 1..=4096 {
+            let label = match n % 19 {
+                0 => "中文",
+                1 => "É",
+                2 => "é",
+                _ if n % 2 == 0 => "A",
+                _ => "a",
+            };
+            let title = format!("{label} {:04}", (4097 - n) % 307);
+            let unit = add_item(&tx, n, &title)?;
+            let resumed = n % 17 == 0;
+            for j in 0..6 {
+                let body = if n % 173 == 0 {
+                    "文 RESEARCH rare"
+                } else if n % 13 == 0 {
+                    // Terms in separate documents do not satisfy the
+                    // established per-document AND.
+                    if j % 2 == 0 {
+                        "文"
+                    } else {
+                        "RESEARCH"
+                    }
+                } else {
+                    "文 RESEARCH"
+                };
+                tx.execute(
+                    "INSERT INTO search_docs(unit_id,kind,source_id,attachment_id,body,folded) VALUES(?1,?2,?3,?4,?5,?6)",
+                    params![unit, if resumed {"text_segment"} else {"note"}, j.to_string(),
+                        if resumed { Some("resumed") } else {None}, body, body.to_lowercase()],
+                )?;
+            }
+            if resumed {
+                tx.execute("INSERT INTO source_coverage(unit_id,unit_revision,attachment_id,attachment_version,attachment_sha256,expected_fulltext,state,coverage_json) VALUES(?1,1,'resumed',1,'sha',1,'partial','{}')", [&unit])?;
+                tx.execute(
+                    "INSERT INTO plaintext_resumed VALUES(?1,'resumed')",
+                    [&unit],
+                )?;
+            }
+        }
+        tx.commit()?;
+        let comparable = |rows: &[RawHit]| {
+            rows.iter()
+                .map(|r| {
+                    (
+                        r.id.clone(),
+                        r.title.clone(),
+                        r.revision,
+                        r.kind.clone(),
+                        r.source_id.clone(),
+                        r.attachment_id.clone(),
+                        r.page,
+                        r.body.clone(),
+                        r.anchor.clone(),
+                        r.timestamp_ms,
+                        r.exact_offset,
+                    )
+                })
+                .collect::<Vec<_>>()
+        };
+        let q = SearchQuery {
+            text: "文 research".into(),
+            ..Default::default()
+        };
+        let terms = query_terms(&q.text)?;
+        let g = Generation {
+            unit_count: 4096,
+            ..generation(&db)?
+        };
+        assert!(local_literal_summary_prefix_eligible(
+            &q,
+            &terms,
+            Some(64),
+            true,
+            &g
+        ));
+        for (candidate, summaries) in [
+            (
+                SearchQuery {
+                    tags: vec!["x".into()],
+                    ..q.clone()
+                },
+                true,
+            ),
+            (
+                SearchQuery {
+                    collections: vec!["x".into()],
+                    ..q.clone()
+                },
+                true,
+            ),
+            (
+                SearchQuery {
+                    creators: vec!["x".into()],
+                    ..q.clone()
+                },
+                true,
+            ),
+            (
+                SearchQuery {
+                    kinds: vec![SearchKind::Note],
+                    ..q.clone()
+                },
+                true,
+            ),
+            (q.clone(), false),
+        ] {
+            assert!(!local_literal_summary_prefix_eligible(
+                &candidate,
+                &terms,
+                Some(64),
+                summaries,
+                &g
+            ));
+        }
+        let mut cursor = None;
+        for page in 0..3 {
+            let old = search_rows(&db, &q, &terms, None, Some(64), true, cursor.as_ref())?;
+            let new = literal_summary_prefix(&db, &terms, cursor.as_ref(), 64)?
+                .context("dense prefix did not fill page")?;
+            assert_eq!(comparable(&old), comparable(&new));
+            let routed = literal_rows(&db, &q, &terms, Some(64), true, cursor.as_ref(), &g)?;
+            assert_eq!(comparable(&old), comparable(&routed));
+            assert_eq!(old.len(), 64);
+            if page == 0 {
+                let (clause, mut args) = search_match_clause(&q, &terms, None, None, None)?;
+                args.push(SqlValue::Integer(64));
+                let mut before = db.prepare(&format!("SELECT DISTINCT i.id,i.title,i.revision,'metadata',i.id,NULL,NULL,'',NULL,NULL{clause} ORDER BY i.title COLLATE NOCASE,i.id LIMIT ?"))?;
+                let exact = before
+                    .query_map(params_from_iter(args), |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                let (query, args) = literal_summary_prefix_query(&terms, None, 64, 256, 4096)?;
+                let mut after = db.prepare(&query)?;
+                let prefix = after
+                    .query_map(params_from_iter(args), |r| r.get::<_, String>(0))?
+                    .collect::<rusqlite::Result<Vec<_>>>()?;
+                assert_eq!(exact, prefix);
+                let (old_steps, new_steps) = (
+                    before.get_status(StatementStatus::VmStep),
+                    after.get_status(StatementStatus::VmStep),
+                );
+                eprintln!("local_literal_prefix units=4096 docs=24576 old_steps={old_steps} prefix_steps={new_steps}");
+                assert!(
+                    old_steps > new_steps * 4,
+                    "the dense bounded probe must avoid global materialization"
+                );
+            }
+            let last = old.last().unwrap();
+            cursor = Some(ListCursor {
+                title: last.title.clone(),
+                id: last.id.clone(),
+            });
+        }
+        let unicode = ListCursor {
+            title: "É 0010".into(),
+            id: id(4096),
+        };
+        let old = search_rows(&db, &q, &terms, None, Some(64), true, Some(&unicode))?;
+        let new = literal_rows(&db, &q, &terms, Some(64), true, Some(&unicode), &g)?;
+        assert_eq!(comparable(&old), comparable(&new));
+        // A cursor beyond all UTF-8 title keys must not create a new page.
+        let tail = ListCursor {
+            title: "🦉".into(),
+            id: id(4096),
+        };
+        assert!(literal_summary_prefix(&db, &terms, Some(&tail), 64)?.is_none());
+        let invalid = ListCursor {
+            title: "a".into(),
+            id: "not-a-unit".into(),
+        };
+        assert!(literal_summary_prefix(&db, &terms, Some(&invalid), 64).is_err());
+        for text in ["rare", "不存在"] {
+            let q = SearchQuery {
+                text: text.into(),
+                ..Default::default()
+            };
+            let terms = query_terms(&q.text)?;
+            assert!(literal_summary_prefix(&db, &terms, None, 64)?.is_none());
+            let historical = search_rows(&db, &q, &terms, None, Some(64), true, None)?;
+            let fallback = literal_rows(&db, &q, &terms, Some(64), true, None, &g)?;
+            assert_eq!(comparable(&historical), comparable(&fallback));
+        }
+        // A single unit with a very large page/segment count must not make
+        // an opportunistic prefix duplicate unbounded full-library work.
+        // The cap is a route decision only, never a filtering criterion.
+        let first: String = db.query_row(
+            "SELECT id FROM items ORDER BY title COLLATE NOCASE,id LIMIT 1",
+            [],
+            |r| r.get(0),
+        )?;
+        let tx = db.unchecked_transaction()?;
+        for j in 0..4097 {
+            tx.execute("INSERT INTO search_docs(unit_id,kind,source_id,body,folded) VALUES(?1,'note',?2,'extra','extra')",
+                params![first,format!("extra-{j}")])?;
+        }
+        tx.commit()?;
+        let q = SearchQuery {
+            text: "文 research".into(),
+            ..Default::default()
+        };
+        let terms = query_terms(&q.text)?;
+        assert!(literal_summary_prefix(&db, &terms, None, 64)?.is_none());
+        let historical = search_rows(&db, &q, &terms, None, Some(64), true, None)?;
+        let fallback = literal_rows(&db, &q, &terms, Some(64), true, None, &g)?;
+        assert_eq!(comparable(&historical), comparable(&fallback));
         Ok(())
     }
 

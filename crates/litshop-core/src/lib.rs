@@ -1,7 +1,6 @@
 //! Native, self-contained literature units. SQLite is a disposable projection;
 //! immutable revision manifests and files under units/<UUID> are authoritative.
 use anyhow::{anyhow, bail, ensure, Context, Result};
-use fs2::FileExt;
 use rusqlite::{params, Connection};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -22,6 +21,8 @@ pub use evidence_note::{EvidenceNoteReceipt, VerifiedSourceReceipt, EvidenceSour
 mod attachment_resources;
 mod attachment_ingest;
 mod import_unit;
+mod writer_lock;
+use writer_lock::WriterLock;
 pub use import_unit::ImportUnitStage;
 pub use attachment_ingest::{AttachmentIngestPlan, AttachmentIngestResult, MAX_DIRECT_ATTACHMENT_BYTES, MAX_STAGED_ATTACHMENT_BYTES, original_attachment_media_type};
 pub use attachment_resources::{AttachmentResource, AttachmentRange, MAX_ATTACHMENT_RESOURCE_RANGE, MAX_ATTACHMENT_RESOURCE_SOURCE};
@@ -29,7 +30,7 @@ mod library_location;
 pub use library_location::{default_library_root,library_location_config_path,read_library_location_config,read_library_location_config_at,preferred_library_root_at,LibraryLocationConfig,LibraryLocationProfile,MAX_LIBRARY_LOCATIONS};
 mod backup;
 mod library_transfer;
-pub use library_transfer::{LibraryTransferMode, LibraryTransferReview, LibraryTransferApplied, export_existing_library_snapshot, validate_existing_library_root, normalize_library_location};
+pub use library_transfer::{LibraryTransferMode, LibraryTransferReview, LibraryTransferApplied, NestedLibraryTarget, export_existing_library_snapshot, validate_existing_library_root, normalize_library_location};
 pub use adoption::{AdoptMergedPreview, AdoptMergedResult};
 pub mod identifier;
 mod index;
@@ -265,9 +266,10 @@ impl LibraryReader {
 }
 pub struct Library {
     root: PathBuf,
+    // Declaration order is teardown order: the SQLite connection MUST
+    // close before releasing the lifetime writer lock.
     db: Connection,
-    // Lock held for the entire lifetime, including index rebuilding. Never wait indefinitely.
-    _writer_lock: File,
+    _writer_lock: WriterLock,
     warnings: Vec<String>,
     last_refresh: IndexRefresh,
     // True only inside the narrow, Core-owned import stage wrapper. Its
@@ -296,7 +298,7 @@ impl Library {
             .write(true)
             .truncate(false)
             .open(root.join(".writer.lock"))?;
-        lock.try_lock_exclusive()
+        let lock = WriterLock::try_acquire(lock)
             .context("Library is already in use by another writer")?;
         let migrated = unit_pack::recover_migrations(&root)?;
         let recovered = adoption::recover_pending(&root)?;
@@ -1148,6 +1150,26 @@ impl Library {
             a.resources.is_empty(),
             "open HTML snapshot via isolated viewer; a single copy would omit resources"
         );
+        self.copy_readonly_source(&unit,&a.relative_path,&a.file_name,&a.sha256,a.size,dir)
+    }
+
+    /// Open a reviewed current PDF original or independent display version.
+    /// Exact attachment identity/version and source digest must still match.
+    /// No capture session is created and no managed source path is returned.
+    pub fn open_readonly_pdf_version(&self,id:&str,attachment_id:&str,version:u64,delta_id:Option<&str>,expected_sha256:&str,expected_size:u64,dir:&Path)->Result<PathBuf>{
+        let m=self.load(id)?;
+        ensure!(!m.deleted,"PDF source is deleted");
+        let a=m.attachments.iter().find(|a|a.id==attachment_id&&a.version==version&&a.media_type=="application/pdf").context("reviewed PDF attachment changed")?;
+        let (relative_path,file_name,sha,size)=if let Some(delta_id)=delta_id{
+            let d=m.deltas.iter().find(|d|d.id==delta_id&&d.attachment_id==attachment_id&&d.attachment_version==version).context("reviewed PDF display version changed")?;
+            (&d.relative_path,&d.file_name,&d.sha256,d.size)
+        }else{(&a.relative_path,&a.file_name,&a.sha256,a.size)};
+        ensure!(Path::new(file_name).extension().is_some_and(|e|e.eq_ignore_ascii_case("pdf")),"reviewed source is not a PDF filename");
+        ensure!(sha==expected_sha256&&size==expected_size,"reviewed PDF digest changed");
+        // This API always hands the system a PDF, never a filename-controlled executable extension.
+        self.copy_readonly_source(&self.unit_path(id)?,relative_path,"source.pdf",sha,size,dir)
+    }
+    fn copy_readonly_source(&self,unit:&Path,relative_path:&str,file_name:&str,expected_sha256:&str,expected_size:u64,dir:&Path)->Result<PathBuf>{
         // Output directories may be newly created; first protect the nearest
         // existing canonical ancestor so no new path is created in authority.
         let units = fs::canonicalize(self.root.join("units"))?;
@@ -1189,11 +1211,11 @@ impl Library {
         let name = format!(
             "{}{}",
             Uuid::new_v4(),
-            safe_extension(Path::new(&a.file_name))
+            safe_extension(Path::new(file_name))
         );
         let target = dir.join(&name);
-        let original = checked_file(&unit, &a.relative_path)?;
-        let identity = unit_file_identity(&unit, &a.relative_path)?;
+        let original = checked_file(unit, relative_path)?;
+        let identity = unit_file_identity(unit, relative_path)?;
         // Create exclusively before claiming ownership of the output. A
         // random-name collision is not permission to replace/delete it.
         let mut out = create_new(&target)?;
@@ -1212,15 +1234,15 @@ impl Library {
                 size = size
                     .checked_add(n as u64)
                     .ok_or_else(|| anyhow!("display size overflow"))?;
-                ensure!(size <= a.size, "original attachment grew during copying");
+                ensure!(size <= expected_size, "original attachment grew during copying");
                 hash.update(&buf[..n]);
                 out.write_all(&buf[..n])?;
             }
             out.sync_all()?;
             ensure!(
-                size == a.size
-                    && hex::encode(hash.finalize()) == a.sha256
-                    && unit_file_identity(&unit, &a.relative_path)? == identity,
+                size == expected_size
+                    && hex::encode(hash.finalize()) == expected_sha256
+                    && unit_file_identity(unit, relative_path)? == identity,
                 "original attachment changed or display checksum mismatch"
             );
             Ok(())

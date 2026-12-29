@@ -1,6 +1,6 @@
 # litshop — Rust 文献研究工作台
 
-**开发版本：0.1.0-alpha.11。** litshop 采用 MITNC-1.0 许可证；历史验证数据在源码仓库之外。请见 [开发状态](docs/DEVELOPMENT_STATE.md) 和 [更名与兼容性](docs/RENAME.md)。Windows 实机验收尚未完成。研究项目、文献关联及共享任务计划见 [研究项目](docs/STUDY_PROJECTS.md)。
+**开发版本：0.1.0-alpha.12。** litshop 采用 MITNC-1.0 许可证；历史验证数据在源码仓库之外。请见 [开发状态](docs/DEVELOPMENT_STATE.md) 和 [更名与兼容性](docs/RENAME.md)。Windows 实机验收尚未完成。研究项目、文献关联及共享任务计划见 [研究项目](docs/STUDY_PROJECTS.md)。
 
 > **Windows 交付门槛：** 每个开发版、修补版或正式构建必须用准确待交付的 EXE 在真实 Windows 桌面通过启动、检索、新增、保存及关闭重开验收。仅编译通过不算交付。详见 [Windows 交付验收](docs/WINDOWS_DELIVERY_GATE.md)。开发版必须区分 Windows 交叉构建与实机运行验收。
 
@@ -147,6 +147,8 @@ GPUI Linux 图形构建需额外安装系统依赖，详见 [GPUI 官方仓库](
 Windows 构建、同步恢复、浏览器及真实插件测试的最新证据见 `docs/DEVELOPMENT_STATE.md`。此分支仍处于实施与联调，不能称为完整 V1.0 或宣称 10 倍 Zotero 性能。待测试项见 `docs/V1_ACCEPTANCE.json` 和 `docs/DEVELOPMENT_STATE.md`；执行 `python scripts/release-gate.py` 会在任何未验收项存在时拒绝标记 V1 已完成。
 
 Windows PDFium 8179 由 Cargo 在原生构建时自动准备，固定上游包和 DLL/通知文件均按 SHA-256 校验。默认 DLL 在构建输出目录，与 EXE 相邻。若需要离线预置，可使用已校验缓存；显式设置 `LIT_PDFIUM_PATH` 可使用自己审阅的本机运行库（仅本机使用，保持该环境变量到应用启动，不复制或声称已获发布许可）。编译成功不代表 Windows 原生阅读器已经完成实机测试。
+
+Linux x86_64 GNU/libc 目标上的 PDFium 8179 也由普通 Cargo 构建自动准备：`cargo build --locked -p litshop -p litshop-gui --release`。固定 Linux 上游包、`libpdfium.so`、完整许可/来源记录均经 SHA-256 校验，输出位置与可执行文件相邻。不需要手工下载 PDFium。离线使用 `LIT_NATIVE_RUNTIME_CACHE` 指定绝对缓存路径（文件名 `pdfium-linux-x64-8179.tgz`），并设置 `LIT_NATIVE_RUNTIME_OFFLINE=1`；`LIT_PDFIUM_PATH` 仍支持显式审阅的绝对本地库路径，非 x64 或非 GNU libc 目标需要兼容本地运行库或开发检查跳过。Linux GPUI 系统图形库及可选 libmpv 仍按系统发行版提供，本步骤不自动安装系统包。
 
 新增命令示例（完整命令及参数以 --help 为准）：
 ```powershell

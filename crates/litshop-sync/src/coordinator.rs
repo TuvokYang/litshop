@@ -729,7 +729,7 @@ fn build_preview(
         remote.and_then(|c| c.metadata.as_ref()),
     )?;
     let warnings = if remote.is_none() {
-        vec!["No published remote library catalog. Old archive/uncataloged directory heads are not automatically adopted; inspect discovery before initial sync if this is an existing remote root.".into()]
+        vec!["No published remote library catalog. Initial synchronization requires a verified empty independent-unit discovery; existing roots require explicit recovery and catalog reconstruction.".into()]
     } else {
         vec![]
     };
@@ -1057,6 +1057,22 @@ impl DavClient {
         })
     }
 
+    /// A missing Catalog proves neither a new library nor an empty unit
+    /// collection. A fresh device cannot silently adopt or hide independent
+    /// committed heads, failed uploads, or listing errors. Explicit discovery
+    /// and reviewed recovery/reconstruction are the only adoption path.
+    fn ensure_initial_remote_empty(&self, key: &dyn WireKey) -> Result<()> {
+        let observed = self.list_remote_units(key)?;
+        ensure!(
+            observed.units.is_empty()
+                && observed.organization_control.is_none()
+                && observed.unpublished.is_empty()
+                && observed.errors.is_empty(),
+            "no published remote catalog, but independent units, organization control, incomplete uploads or discovery errors exist; recover and explicitly rebuild the catalog before new synchronization"
+        );
+        Ok(())
+    }
+
     /// Read-only remote three-way preview using the device's last
     /// successfully synchronized authenticated catalog. Initial preview
     /// creates only the local encrypted device state, never remote files.
@@ -1090,6 +1106,9 @@ impl DavClient {
         }
         let remote = self.read_library_catalog(key)?;
         self.verify_baseline_ancestry(&state, remote.as_ref(), key)?;
+        if remote.is_none() {
+            self.ensure_initial_remote_empty(key)?;
+        }
         build_preview(&state, remote.as_ref(), local, local_metadata)
     }
 
@@ -1227,6 +1246,12 @@ impl DavClient {
         );
         let remote = self.read_library_catalog(&options.key)?;
         self.verify_baseline_ancestry(&state, remote.as_ref(), &options.key)?;
+        if remote.is_none() {
+            // Recheck before saving a new active transaction or making any
+            // remote mutation; a published standalone unit may have appeared
+            // after approval. Resume uses its already frozen plan instead.
+            self.ensure_initial_remote_empty(&options.key)?;
+        }
         let local = library.list_units()?;
         let fresh = build_preview(
             &state,

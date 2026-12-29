@@ -101,6 +101,17 @@ pub fn list_styles() -> Vec<String> {
         .map(|s| (*s).to_owned())
         .collect()
 }
+/// Actual bundled independent style identity/title, without exposing CSL XML,
+/// external files or network resolution. Callers select their own approved
+/// subset; styles without a bibliography are not Quick Copy candidates.
+pub fn bundled_bibliography_style(name:&str)->Option<(String,String)> {
+    let archived=archive::ArchivedStyle::by_name(name)?;
+    match archived.get(){
+        Style::Independent(style) if style.bibliography.is_some()=>Some((style.info.id,style.info.title.value)),
+        _=>None,
+    }
+}
+
 fn style(request: &CitationRequest) -> Result<IndependentStyle> {
     let requested = if let Some(xml) = &request.style_xml {
         ensure!(xml.len() <= 4 * 1024 * 1024, "CSL style exceeds 4 MiB");

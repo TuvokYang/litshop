@@ -176,7 +176,8 @@ impl AgentWindow{
                         let original=this.form.program.read(cx).value().to_string();
                         let result=this.pick_agent_path(crate::file_picker::Request::file(),window,cx,move|this,path,window,cx|{
                             anyhow::ensure!(this.form.program.entity_id()==field&&this.form.program.read(cx).value().to_string()==original,"File picker selection expired; retry");
-                            let value=path.to_str().context("Selected path is not valid UTF-8")?.to_owned();
+                            let value=crate::path_display::visible_text(path.to_str().context("Selected path is not valid UTF-8")?);
+                            this.form.program_path=Some(path);
                             this.form.program.update(cx,|s,cx|s.set_value(value,window,cx));Ok(())
                         });
                         if let Err(error)=result{this.report(Err(error),cx);}
@@ -188,13 +189,14 @@ impl AgentWindow{
                         let original=this.form.cwd.read(cx).value().to_string();
                         let result=this.pick_agent_path(crate::file_picker::Request::folder(),window,cx,move|this,path,window,cx|{
                             anyhow::ensure!(this.form.cwd.entity_id()==field&&this.form.cwd.read(cx).value().to_string()==original,"File picker selection expired; retry");
-                            let value=path.to_str().context("Selected path is not valid UTF-8")?.to_owned();
+                            let value=crate::path_display::visible_text(path.to_str().context("Selected path is not valid UTF-8")?);
+                            this.form.cwd_path=Some(path);
                             this.form.cwd.update(cx,|s,cx|s.set_value(value,window,cx));Ok(())
                         });
                         if let Err(error)=result{this.report(Err(error),cx);}
                     })))
                     .child(ds::action("agent-clear-cwd","close",i18n::action("agent.clear"),false).on_click(cx.listener(|this,_,window,cx|{
-                        this.form.cwd.update(cx,|s,cx|s.set_value("",window,cx));cx.notify();
+                        this.form.cwd_path=None;this.form.cwd.update(cx,|s,cx|s.set_value("",window,cx));cx.notify();
                     }))),compact))))
             .child(section("agent.settings.argv","list",args))
             .child(section("agent.settings.env","shield",env))
@@ -286,6 +288,8 @@ impl AgentWindow{
         let mut catalogue=div().flex().flex_col().gap_2();
         let mut read=litshop_research::research_tool_catalog(false,true).into_iter().filter_map(|v|v["name"].as_str().map(str::to_owned)).collect::<BTreeSet<_>>();
         read.extend(litshop_plugins::agent_profiles::PROJECT_READ_TOOLS.iter().map(|n|n.to_string()));
+        read.extend(litshop_plugins::agent_profiles::TODO_READ_TOOLS.iter().map(|n|n.to_string()));
+        read.extend(litshop_plugins::agent_profiles::REFERENCE_READ_TOOLS.iter().map(|n|n.to_string()));
         read.extend(litshop_plugins::agent_profiles::WORKSPACE_READ_TOOLS.iter().map(|n|n.to_string()));
         read.extend(litshop_plugins::agent_profiles::BROWSER_TOOLS.iter().map(|n|n.to_string()));
         read.insert(litshop_research::public_search::TOOL_NAME.to_owned());
@@ -325,12 +329,27 @@ impl AgentWindow{
             catalogue=catalogue.child(section(group.key(),group.icon(),body));
         }
         catalogue=catalogue.child(div().px_3().py_2().child(muted(i18n::text("agent.settings.tool-note"))));
+        // Read-only build state, intentionally not a selectable Agent tool.
+        // Merely finding bwrap/PSEC on the host is not runtime acceptance.
+        use litshop_research::execution_availability::{ExecutionAvailability,ExecutionBlock};
+        let execution=ExecutionAvailability::current_build();
+        let execution_key=match execution.block{
+            ExecutionBlock::NotPackaged=>"agent.settings.mxc-not-packaged",
+            ExecutionBlock::WindowsPsecSecurityHold=>"agent.settings.mxc-security-hold",
+            ExecutionBlock::UnsupportedPlatform=>"agent.settings.mxc-unsupported",
+        };
+        let execution_status=div().id("mxc-execution-status").child(status_chip(execution_key))
+            .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(i18n::text(execution_key)).build(window,cx));
+        let network_status=div().id("mxc-network-status").child(status_chip("agent.settings.mxc-network-blocked"))
+            .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(i18n::text("agent.settings.mxc-network-blocked")).build(window,cx));
         div().flex().flex_col().gap_3().min_w_0()
             .child(section("agent.settings.policy","shield",div().flex().flex_col()
                 .child(row("agent.settings.access",access,compact))
                 .child(row("agent.settings.transport",transport,compact))
                 .child(row("agent.settings.whole-library",onoff("agent-settings-whole-library",self.form.whole_library).on_click(cx.listener(|this,_,_,cx|{this.form.whole_library=!this.form.whole_library;cx.notify();})),compact))
                 .child(row("agent.settings.write-approval",status_chip("agent.settings.confirm"),compact))
+                .child(row("agent.settings.mxc-execution",execution_status,compact))
+                .child(row("agent.settings.mxc-network",network_status,compact))
                 .child(div().px_3().py_2().child(muted(i18n::text("agent.settings.permission-note"))))))
             .child(section("agent.settings.catalogue","book",catalogue))
     }

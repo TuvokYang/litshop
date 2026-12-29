@@ -201,6 +201,21 @@ fn citation_projection(m:&UnitManifest)->Value{
     }
     v
 }
+const QUICK_COPY_STYLES:[&str;2]=["apa","ieee"];
+const QUICK_COPY_MAX_ITEMS:usize=32;
+const QUICK_COPY_SYNC_ITEMS:usize=8;
+const QUICK_COPY_INPUT_BYTES:usize=128*1024;
+const QUICK_COPY_OUTPUT_BYTES:usize=128*1024;
+fn quick_copy_style_catalog()->Vec<Value>{
+    QUICK_COPY_STYLES.into_iter().filter_map(|name|{
+        litshop_citations::bundled_bibliography_style(name).map(|(id,title)|json!({"styleID":id,"title":title,"hasBibliography":true}))
+    }).collect()
+}
+fn quick_copy_style_name(id:&str)->Result<&'static str>{
+    QUICK_COPY_STYLES.into_iter().find(|name|
+        litshop_citations::bundled_bibliography_style(name).is_some_and(|(style_id,_)|style_id==id)
+    ).context("Unsupported bundled Quick Copy style")
+}
 fn object_identity(r: &ObjectRef) -> Value {
     let seed = r.seed();
     json!({"id":r.native(),"nativeID":r.native(),"numericId":numeric_alias(&seed),"key":key_alias(&seed),"libraryID":1,"kind":r.kind()})
@@ -494,6 +509,61 @@ impl<'a> LibraryBridge<'a> {
         ensure!(total.saturating_add(grant.body.len())<=1024*1024,"HTTP response grant aggregate budget exceeded");
         self.http_responses.insert(grant.url.clone(),grant);
         Ok(())
+    }
+    /// Render only the exact known scoped bibliographic revisions. Unlike
+    /// document rendering from the whole library, this uses the existing
+    /// credential-filtered public citation projection, not raw native CSL.
+    fn quick_copy_bundle(&self,items:&[Value],style_id:&str)->Result<Value>{
+        use litshop_citations::{API_VERSION,CitationRequest,CitationCluster,CitationItemRequest,render_projected};
+        let style=quick_copy_style_name(style_id)?;
+        ensure!(!items.is_empty()&&items.len()<=QUICK_COPY_MAX_ITEMS,"Quick Copy item limit");
+        let mut requested=Vec::with_capacity(items.len());let mut seen=BTreeSet::new();
+        for input in items{
+            let args=input.as_object().context("Quick Copy expected item revision")?;
+            ensure!(args.len()==2&&args.contains_key("id")&&args.contains_key("revision"),"Invalid Quick Copy item identity");
+            let id=input["id"].as_str().filter(|s|!s.is_empty()&&s.len()<=128).context("Canonical Quick Copy item ID required")?;
+            let revision=input["revision"].as_u64().filter(|v|*v>0&&*v<=9_007_199_254_740_991).context("Exact Quick Copy revision required")?;
+            ensure!(matches!(self.identities.by_native.get(id),Some(ObjectRef::Unit(unit)) if unit==id),"Known bibliographic item required");
+            self.check_read(id)?;
+            ensure!(seen.insert(id),"Duplicate Quick Copy item");
+            requested.push((id.to_owned(),revision));
+        }
+        let mut projected=BTreeMap::new();let mut digests=BTreeMap::new();let mut budget=0usize;
+        for (id,expected) in &requested{
+            let m=self.reader.load(id)?;
+            ensure!(!m.deleted&&m.id==*id&&m.revision==*expected,"Quick Copy item changed; reload");
+            let mut record=citation_projection(&m);
+            record["id"]=json!(id);
+            // APA/IEEE render the bibliography fields; do not include note,
+            // abstract or tag text in a citation-only request.
+            if let Some(obj)=record.as_object_mut(){obj.remove("abstract");obj.remove("keyword");}
+            budget=budget.checked_add(serde_json::to_vec(&record)?.len()).context("Quick Copy input budget")?;
+            ensure!(budget<=QUICK_COPY_INPUT_BYTES,"Quick Copy input too large");
+            digests.insert(id.clone(),Sha256::digest(serde_json::to_vec(&m)?));
+            projected.insert(id.clone(),(*expected,record));
+        }
+        let request=CitationRequest{
+            api_version:API_VERSION,document_id:"native-plugin-quick-copy".into(),document_revision:1,style:style.into(),
+            clusters:vec![CitationCluster{id:"quickcopy".into(),items:requested.iter().map(|(id,_)|CitationItemRequest{unit_id:id.clone(),..Default::default()}).collect(),..Default::default()}],
+            ..Default::default()
+        };
+        let output=render_projected(&projected,&request)?;
+        ensure!(output.clusters.len()==1&&output.bibliography.len()==requested.len(),"Incomplete native Quick Copy output");
+        let entries=output.bibliography.iter().map(|entry|entry.unit_id.as_str()).collect::<BTreeSet<_>>();
+        ensure!(entries.len()==requested.len()&&requested.iter().all(|(id,_)|entries.contains(id.as_str())),"Unexpected Quick Copy bibliography identity");
+        for (id,revision) in &requested{
+            self.check_read(id)?;
+            let current=self.reader.load(id)?;
+            ensure!(!current.deleted&&current.revision==*revision&&digests.get(id)==Some(&Sha256::digest(serde_json::to_vec(&current)?)),
+                "Quick Copy item changed during rendering; reload");
+        }
+        let bib_text=output.bibliography.iter().map(|entry|entry.text.plain.as_str()).collect::<Vec<_>>().join("
+");
+        let bib_html=format!(r#"<div class="csl-bib-body">{}</div>"#,output.bibliography.iter().map(|entry|format!(r#"<div class="csl-entry">{}</div>"#,entry.text.html)).collect::<String>());
+        let cite=&output.clusters[0].text;
+        let result=json!({"bibliography":{"text":bib_text,"html":bib_html},"citation":{"text":cite.plain,"html":cite.html}});
+        ensure!(serde_json::to_vec(&result)?.len()<=QUICK_COPY_OUTPUT_BYTES,"Quick Copy output too large");
+        Ok(result)
     }
     fn check_read(&self, id: &str) -> Result<()> {
         ensure!(
@@ -1702,12 +1772,48 @@ impl Bridge for LibraryBridge<'_> {
             vec![]
         };
         let outputs=if permissions.contains(OUTPUT_PROPOSE){self.output_grants.values().map(|g|json!({"id":g.id,"name":g.name,"uri":g.uri(),"maxBytes":g.max_bytes})).collect::<Vec<_>>()}else{vec![]};
-        Ok(
-            json!({"outputs":outputs,"selection":selected,"childNotes":child_notes,"collections":collection_objects,"selectedCollection":visible_selected_collection,"resources":resources,"permissions":permissions,"uiTabs":ui_tabs,"uiSelectedTab":ui_selected,"uiEvents":ui_events}),
-        )
+        let mut citation_styles=Vec::new();
+        let mut quick_copy_snapshot=Vec::new();
+        if permissions.contains(READ)&&permissions.contains(CITATION_EXPORT){
+            citation_styles=quick_copy_style_catalog();
+            // The synchronous documented Quick Copy API can only describe
+            // an already authorized startup snapshot; it must never block
+            // the JS event loop on native IPC or silently adapt a stale draft.
+            if !selected.is_empty()&&selected.len()<=QUICK_COPY_SYNC_ITEMS
+                &&selected.iter().all(|v|v["nativeID"].is_string()&&v["revision"].as_u64().is_some_and(|r|r>0)){
+                let exact=selected.iter().map(|v|json!({"id":v["nativeID"],"revision":v["revision"]})).collect::<Vec<_>>();
+                for style in &citation_styles{
+                    let Some(id)=style["styleID"].as_str()else{continue;};
+                    // If native data cannot render, keep the style listed;
+                    // explicit asynchronous rendering reports the real error.
+                    if let Ok(bundle)=self.quick_copy_bundle(&exact,id){
+                        let record=json!({"styleID":id,"items":exact,"output":bundle});
+                        let size=serde_json::to_vec(&record)?.len();
+                        let used=serde_json::to_vec(&quick_copy_snapshot)?.len();
+                        if used+size<=64*1024{quick_copy_snapshot.push(record);}
+                    }
+                }
+            }
+        }
+        let mut output=json!({"outputs":outputs,"selection":selected,"childNotes":child_notes,"collections":collection_objects,"selectedCollection":visible_selected_collection,"resources":resources,"permissions":permissions,"uiTabs":ui_tabs,"uiSelectedTab":ui_selected,"uiEvents":ui_events,"citationStyles":citation_styles});
+        // Optional cached formatting must not overflow the existing host line
+        // budget or make unrelated plugin startup fail.
+        if serde_json::to_vec(&output)?.len()+serde_json::to_vec(&quick_copy_snapshot)?.len()<=MAX_LINE-64*1024{
+            output["quickCopySnapshot"]=json!(quick_copy_snapshot);
+        }
+        Ok(output)
     }
     fn invoke(&mut self, method: &str, p: Value) -> Result<Value> {
         match method {
+            "citation.quickCopy"=>{
+                let args=p.as_object().context("Quick Copy arguments required")?;
+                ensure!(args.len()==3&&["items","styleID","asCitation"].iter().all(|k|args.contains_key(*k)),"Invalid Quick Copy arguments");
+                let items=p["items"].as_array().context("Quick Copy items required")?;
+                let style=p["styleID"].as_str().context("Bundled style required")?;
+                let as_citation=p["asCitation"].as_bool().context("Quick Copy mode required")?;
+                let bundle=self.quick_copy_bundle(items,style)?;
+                Ok(bundle[if as_citation{"citation"}else{"bibliography"}].clone())
+            }
             "citation.export" => {
                 use litshop_citations::BibliographyFormat;
                 let format=match p.get("format").and_then(Value::as_str){

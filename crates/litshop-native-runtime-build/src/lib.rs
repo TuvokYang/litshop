@@ -18,6 +18,8 @@ use std::{
 use tempfile::{NamedTempFile, TempDir};
 
 const PDF_NOTICES: &str = include_str!("../../../scripts/pdfium-8179-notices.sha256");
+const PDF_LINUX_NOTICES: &str = include_str!("../../../scripts/pdfium-8179-linux-notices.sha256");
+const PDF_LINUX_SO: &str = "2132a56ef078b6f27ba38849ac7ea13cac80f808e9f054dc5a8450075397a393";
 const MPV_MEMBERS: &str = include_str!("../../../scripts/mpv-0.42.0-lgpl-runtime.sha256");
 const PDF_DLL: &str = "b9324fe77556753e24443b8ff1d03b39a3aa01ccd6e56e7debb82922438e8965";
 const MPV_DLL: &str = "94fb87247732c59915cd59808bc582e843a71c22214b7b6c1e5563aa8149cef4";
@@ -33,60 +35,69 @@ const MANIFEST: &str = "UPSTREAM-SHA256SUMS.txt";
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Runtime {
     Pdfium,
+    PdfiumLinux,
     Mpv,
 }
 impl Runtime {
     fn label(self) -> &'static str {
         match self {
             Self::Pdfium => "PDFium 8179",
+            Self::PdfiumLinux => "PDFium 8179 Linux",
             Self::Mpv => "libmpv 0.42.0 LGPL",
         }
     }
     fn key(self) -> &'static str {
         match self {
             Self::Pdfium => "pdfium",
+            Self::PdfiumLinux => "pdfium",
             Self::Mpv => "mpv",
         }
     }
     fn url(self) -> &'static str {
         match self {
         Self::Pdfium=>"https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F8179/pdfium-win-x64.tgz",
+        Self::PdfiumLinux=>"https://github.com/bblanchon/pdfium-binaries/releases/download/chromium%2F8179/pdfium-linux-x64.tgz",
         Self::Mpv=>"https://github.com/mpv-player/mpv/releases/download/v0.42.0/libmpv-v0.42.0-x86_64-w64-mingw32-lgpl.zip",
     }
     }
     fn archive_name(self) -> &'static str {
         match self {
             Self::Pdfium => "pdfium-win-x64-8179.tgz",
+            Self::PdfiumLinux => "pdfium-linux-x64-8179.tgz",
             Self::Mpv => "libmpv-v0.42.0-x86_64-w64-mingw32-lgpl.zip",
         }
     }
     fn archive_sha(self) -> &'static str {
         match self {
             Self::Pdfium => "836a77c9053f624839c66010cddea7b675628a36b8831d2330178bb169d241b6",
+            Self::PdfiumLinux => "b4766a6bf2856efbcc6c3cc7d6ae9022bdc6bb36ddc1acdd92d1f1873f773f4b",
             Self::Mpv => "8e5f77430efc53ef175804ba6618527e3af0448a0dcabf04d3cc72659d1a6fce",
         }
     }
     fn dll(self) -> &'static str {
         match self {
             Self::Pdfium => "pdfium.dll",
+            Self::PdfiumLinux => "libpdfium.so",
             Self::Mpv => "libmpv-2.dll",
         }
     }
     fn dll_member(self) -> &'static str {
         match self {
             Self::Pdfium => "bin/pdfium.dll",
+            Self::PdfiumLinux => "lib/libpdfium.so",
             Self::Mpv => "libmpv-2.dll",
         }
     }
     fn dll_sha(self) -> &'static str {
         match self {
             Self::Pdfium => PDF_DLL,
+            Self::PdfiumLinux => PDF_LINUX_SO,
             Self::Mpv => MPV_DLL,
         }
     }
     fn override_var(self) -> &'static str {
         match self {
-            Self::Pdfium => "LIT_PDFIUM_PATH",
+            Self::Pdfium | Self::PdfiumLinux => "LIT_PDFIUM_PATH",
             Self::Mpv => "LIT_MPV_PATH",
         }
     }
@@ -99,13 +110,14 @@ impl Runtime {
     fn manifest(self) -> &'static str {
         match self {
             Self::Pdfium => PDF_NOTICES,
+            Self::PdfiumLinux => PDF_LINUX_NOTICES,
             Self::Mpv => MPV_MEMBERS,
         }
     }
     fn members(self) -> Result<BTreeMap<String, String>> {
         let mut m = parse_manifest(self.manifest())?;
         match self {
-            Self::Pdfium => {
+            Self::Pdfium | Self::PdfiumLinux => {
                 ensure!(m.len() == 21, "Incomplete PDFium notice manifest");
                 ensure!(
                     m.insert(self.dll_member().into(), self.dll_sha().into())
@@ -142,7 +154,12 @@ impl Runtime {
         m
     }
     fn provenance(self) -> String {
-        format!("Upstream release URL: {}\nArchive SHA-256: {}\nDLL SHA-256: {}\nPinned local runtime; independently verified required upstream members and complete notice set.\nPinned hashes protect reproducibility, not a publisher signature. Retaining these notices is not a complete corresponding-source or redistribution determination.\n",self.url(),self.archive_sha(),self.dll_sha())
+        let text = format!("Upstream release URL: {}\nArchive SHA-256: {}\nDLL SHA-256: {}\nPinned local runtime; independently verified required upstream members and complete notice set.\nPinned hashes protect reproducibility, not a publisher signature. Retaining these notices is not a complete corresponding-source or redistribution determination.\n",self.url(),self.archive_sha(),self.dll_sha());
+        if self == Self::PdfiumLinux {
+            text.replace("DLL SHA-256:", "Library SHA-256:")
+        } else {
+            text
+        }
     }
     fn reference_text(self, runtime: &BTreeMap<String, String>) -> String {
         let mut s=format!("DLL SHA-256: {}\nArchive SHA-256: {}\nVerified upstream notices: {}\n{}\nRuntime members:\n",self.dll_sha(),self.archive_sha(),self.notice_dir(),self.url());
@@ -150,7 +167,11 @@ impl Runtime {
             s.push_str(&format!("{hash}  {name}\n"));
         }
         s.push_str("Local usage only; redistribution requires separate license/corresponding-source review.\n");
-        s
+        if self == Self::PdfiumLinux {
+            s.replace("DLL SHA-256:", "Library SHA-256:")
+        } else {
+            s
+        }
     }
 }
 fn digest_bytes(bytes: &[u8]) -> String {
@@ -700,7 +721,7 @@ pub fn provision(runtime: Runtime, profile: &Path, cache: &Path, offline: bool) 
     let extracted = stage.path().join("members");
     fs::create_dir(&extracted)?;
     match runtime {
-        Runtime::Pdfium => extract_pdf(&archive, &extracted, &members)?,
+        Runtime::Pdfium | Runtime::PdfiumLinux => extract_pdf(&archive, &extracted, &members)?,
         Runtime::Mpv => extract_mpv(&archive, &extracted, &members)?,
     }
     check_tree(&extracted, &members)?;
@@ -840,18 +861,50 @@ fn local_override(runtime: Runtime, path: PathBuf, arch: &str) -> Result<PathBuf
         path
     };
     regular(&selected, false)?;
-    validate_windows_dll(&selected, arch)?;
+    if runtime == Runtime::PdfiumLinux {
+        validate_linux_so(&selected, arch)?;
+    } else {
+        validate_windows_dll(&selected, arch)?;
+    }
     Ok(selected)
 }
+fn validate_linux_so(path: &Path, arch: &str) -> Result<()> {
+    // An explicit override is still owner-trusted unverified native code.
+    // ELF magic/class, endianness, type, machine and version are structural
+    // checks, not proof of loader compatibility.
+    let (class, machine) = match arch {
+        "x86_64" => (2, 62u16),
+        "x86" => (1, 3),
+        "aarch64" => (2, 183),
+        _ => bail!("Unsupported explicit Linux runtime target architecture"),
+    };
+    let mut head = [0u8; 24];
+    File::open(path)?.read_exact(&mut head)?;
+    ensure!(
+        &head[..4] == b"\x7fELF"
+            && head[4] == class
+            && head[5] == 1
+            && head[6] == 1
+            && u16::from_le_bytes(head[16..18].try_into()?) == 3
+            && u16::from_le_bytes(head[18..20].try_into()?) == machine
+            && u32::from_le_bytes(head[20..24].try_into()?) == 1,
+        "Local runtime override is not a shared ELF object of the target Linux architecture"
+    );
+    Ok(())
+}
 /// Called by the PDF and media crates' build.rs, covering both final binaries.
-/// All env/path instructions are emitted only for relevant Windows-target builds.
+/// Windows runtimes and Linux GNU PDFium are selected by Cargo TARGET.
 pub fn cargo_provision(runtime: Runtime) -> Result<()> {
     // Ensure builds do not rerun because arbitrary source/library files change.
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_OS");
-    if env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
-        return Ok(());
-    }
+    println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_ARCH");
+    println!("cargo:rerun-if-env-changed=CARGO_CFG_TARGET_ENV");
+    let runtime = match (env::var("CARGO_CFG_TARGET_OS").as_deref(), runtime) {
+        (Ok("windows"), Runtime::Pdfium | Runtime::Mpv) => runtime,
+        (Ok("linux"), Runtime::Pdfium) => Runtime::PdfiumLinux,
+        _ => return Ok(()),
+    };
     for key in [
         "LIT_NATIVE_RUNTIME_CACHE",
         "LIT_NATIVE_RUNTIME_OFFLINE",
@@ -889,7 +942,12 @@ pub fn cargo_provision(runtime: Runtime) -> Result<()> {
         println!("cargo:warning={} explicit local runtime override; no pinned copy/notice set installed or overwritten. Keep {} set when launching. Not a verified redistributable runtime.", runtime.label(),runtime.override_var());
         return Ok(());
     }
-    ensure!(arch=="x86_64","Pinned native runtime is Windows x64 only; select a compatible local {} or explicit developer skip",runtime.override_var());
+    ensure!(arch == "x86_64",
+        "Pinned native runtime is x64 only; select a compatible local {} or explicit developer skip",runtime.override_var());
+    if runtime == Runtime::PdfiumLinux {
+        ensure!(env::var("CARGO_CFG_TARGET_ENV").as_deref() == Ok("gnu"),
+            "Pinned Linux PDFium requires a GNU libc target; select a compatible local {} or explicit developer skip",runtime.override_var());
+    }
     let cache = match env::var_os("LIT_NATIVE_RUNTIME_CACHE") {
         Some(p) => {
             let p = PathBuf::from(p);
@@ -1152,6 +1210,78 @@ mod tests {
         assert!(provision(Runtime::Pdfium, &profile, &cache, true).is_err());
         assert_eq!(fs::read(dir.path().join("unrelated")).unwrap(), b"preserve");
     }
+    #[test]
+    fn linux_pdfium_structural_override_and_offline_fail_closed() {
+        let dir = tempfile::tempdir().unwrap();
+        let profile = dir.path().join("profile");
+        let cache = dir.path().join("cache");
+        fs::create_dir(&profile).unwrap();
+        let runtime = Runtime::PdfiumLinux;
+        assert_eq!(runtime.members().unwrap().len(), 22);
+        assert!(!profile.join("libpdfium.so").exists());
+        assert!(format!(
+            "{:#}",
+            provision(runtime, &profile, &cache, true).unwrap_err()
+        )
+        .contains("Offline runtime cache missing"));
+        fs::write(cache.join(runtime.archive_name()), b"wrong archive").unwrap();
+        assert!(provision(runtime, &profile, &cache, true).is_err());
+        assert!(!profile.join("libpdfium.so").exists());
+        let mut elf = [0u8; 64];
+        elf[..7].copy_from_slice(b"\x7fELF\x02\x01\x01");
+        elf[16..18].copy_from_slice(&3u16.to_le_bytes());
+        elf[18..20].copy_from_slice(&62u16.to_le_bytes());
+        elf[20..24].copy_from_slice(&1u32.to_le_bytes());
+        let so = profile.join("libpdfium.so");
+        fs::write(&so, elf).unwrap();
+        assert_eq!(
+            local_override(runtime, profile.clone(), "x86_64").unwrap(),
+            so
+        );
+        assert!(local_override(runtime, profile.clone(), "aarch64").is_err());
+        assert!(local_override(Runtime::Pdfium, so.clone(), "x86_64").is_err());
+        assert!(provision(runtime, &profile, &cache, true).is_err());
+        assert_eq!(fs::read(&so).unwrap(), elf);
+        assert!(!profile.join(runtime.notice_dir()).exists());
+    }
+
+    /// Offline acceptance with the exact custodian-provided official archive.
+    /// No network requests or execution of the downloaded library.
+    #[test]
+    #[ignore = "requires the verified official Linux x64 archive"]
+    fn official_pinned_linux_pdfium_provision_and_offline_reuse() {
+        let archive = PathBuf::from(
+            env::var_os("LIT_TEST_LINUX_PDFIUM_ARCHIVE")
+                .expect("set LIT_TEST_LINUX_PDFIUM_ARCHIVE"),
+        );
+        let runtime = Runtime::PdfiumLinux;
+        check_file(&archive, runtime.archive_sha(), MAX_ARCHIVE).unwrap();
+        let dir = tempfile::tempdir().unwrap();
+        let cache = dir.path().join("cache");
+        let profile = dir.path().join("profile");
+        fs::create_dir(&cache).unwrap();
+        fs::create_dir(&profile).unwrap();
+        fs::copy(archive, cache.join(runtime.archive_name())).unwrap();
+        provision(runtime, &profile, &cache, true).unwrap();
+        check_file(&profile.join("libpdfium.so"), runtime.dll_sha(), MAX_MEMBER).unwrap();
+        validate_linux_so(&profile.join("libpdfium.so"), "x86_64").unwrap();
+        let members = runtime.members().unwrap();
+        check_tree(
+            &profile.join(runtime.notice_dir()),
+            &runtime.notices(&members),
+        )
+        .unwrap();
+        assert!(profile.join(runtime.reference()).is_file());
+        // Reuse exact installed members even when there is no archive/cache.
+        fs::remove_dir_all(&cache).unwrap();
+        provision(runtime, &profile, &cache, true).unwrap();
+        assert!(!cache.exists());
+        // Changed output cannot be silently overwritten or repaired.
+        fs::write(profile.join("libpdfium.so"), b"changed").unwrap();
+        assert!(provision(runtime, &profile, &cache, true).is_err());
+        assert_eq!(fs::read(profile.join("libpdfium.so")).unwrap(), b"changed");
+    }
+
     /// Opt-in actual upstream network/verified-cache acceptance, never executes
     /// downloaded code. External evidence path must already be explicitly set.
     #[test]

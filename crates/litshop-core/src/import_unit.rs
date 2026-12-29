@@ -151,8 +151,7 @@ impl Library {
         );
         fs::create_dir(root.join("units"))?;
         fs::create_dir(root.join("staging"))?;
-        let lock = create_new(&root.join(".writer.lock"))?;
-        lock.try_lock_exclusive()?;
+        let lock = WriterLock::try_acquire(create_new(&root.join(".writer.lock"))?)?;
         let mut library = Library {
             root,
             db: Connection::open_in_memory()?,

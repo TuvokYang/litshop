@@ -524,6 +524,54 @@ impl DavClient {
         self.validate_remote_files(&manifest.unit_id, &manifest.files, key)
     }
 
+    /// The first automatic Catalog must cover every independently
+    /// discovered current head, including its own resumed uploads. Called
+    /// while the Catalog pointer lock is held immediately before CAS. A
+    /// standalone writer not coordinated by this lock can still advance a
+    /// unit afterwards; recovery remains independent and never assumes a
+    /// missing unit is deleted.
+    fn verify_initial_catalog_discovery(
+        &self,
+        catalog: &LibraryCatalog,
+        key: &dyn WireKey,
+    ) -> Result<()> {
+        let observed = self.list_remote_units(key)?;
+        ensure!(
+            observed.errors.is_empty() && observed.unpublished.is_empty()
+                && observed.units.len() == catalog.entries.len()
+                && observed.organization_control.is_some() == catalog.organization_control.is_some(),
+            "initial catalog discovery changed or incomplete; prepared revisions retained, no catalog published"
+        );
+        let entries = catalog.entries.iter()
+            .map(|entry| (entry.unit_id.as_str(), entry))
+            .collect::<BTreeMap<_, _>>();
+        let check = |manifest: &DirectoryManifest, entry: &CatalogEntry| -> Result<()> {
+            ensure!(
+                manifest.unit_id == entry.unit_id && manifest.plan_id == entry.plan_id
+                    && manifest.tree_sha256 == entry.tree_sha256
+                    && manifest.transport == entry.transport,
+                "initial catalog unit head differs from reviewed candidate; preserve independent revisions"
+            );
+            let (head, _) = self.get_head_at(&manifest.unit_id, key, DIR_HEAD, DIR_CONTEXT)?
+                .context("initial catalog unit head disappeared")?;
+            ensure!(
+                head.plan_id.as_deref() == Some(entry.plan_id.as_str())
+                    && head.manifest_sha256.as_deref() == Some(entry.manifest_sha256.as_str()),
+                "initial catalog unit digest changed; preserve independent revisions"
+            );
+            Ok(())
+        };
+        for manifest in &observed.units {
+            let entry = entries.get(manifest.unit_id.as_str())
+                .context("unreviewed independent unit appeared before initial catalog commit")?;
+            check(manifest, entry)?;
+        }
+        if let (Some(control), Some(entry)) = (&observed.organization_control, &catalog.organization_control) {
+            check(control, entry)?;
+        }
+        Ok(())
+    }
+
     fn publish_catalog_candidate(
         &self,
         current: &Head,
@@ -596,7 +644,16 @@ impl DavClient {
             plan_id: Some(catalog.catalog_id.clone()),
             manifest_sha256: Some(sha(&bytes)),
         };
-        self.publish_pointer(CATALOG_POINTER, baseline, &next, key, CATALOG_CONTEXT)?;
+        if candidate_id.is_some() && previous.is_none() {
+            self.publish_pointer_guarded(
+                CATALOG_POINTER, baseline, &next, key, CATALOG_CONTEXT,
+                || self.verify_initial_catalog_discovery(&catalog, key),
+            )?;
+        } else {
+            // Explicit reviewed rebuild/history operations keep their own
+            // selection semantics; this guard is for automatic initialization.
+            self.publish_pointer(CATALOG_POINTER, baseline, &next, key, CATALOG_CONTEXT)?;
+        }
         Ok(catalog)
     }
 

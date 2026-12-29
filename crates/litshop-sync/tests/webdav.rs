@@ -531,10 +531,133 @@ fn directory_adaptive_413_and_resume_verified_part() {
     assert_eq!(std::fs::read(restored.join("large.bin")).unwrap(), bytes);
 }
 
+/// User-default plaintext transport: a lower-than-Cloudflare HTTP cap
+/// forces adaptive pieces; an interrupted update cannot replace its prior
+/// published head or its prior Catalog. Restart with public marker + exact
+/// local journal, then recover a deliberately lost DIRHEAD confirmation.
+#[test]
+fn plaintext_adaptive_interrupted_update_resumes_exact_prefix_and_lost_ack() {
+    let server=Server::start();
+    {
+        let mut s=server.state.lock().unwrap();
+        s.fail_second=false;
+        s.max_put_bytes=10*1024*1024;
+    }
+    let root=tempfile::tempdir().unwrap();
+    let source=root.path().join("source");
+    std::fs::create_dir(&source).unwrap();
+    let old=b"prior immutable note";
+    std::fs::write(source.join("note.md"),old).unwrap();
+    let (writer,token)=DavClient::create_plaintext(&server.addr,None,None).unwrap();
+    let options=SyncOptions::plaintext(token);
+    assert_eq!(options.chunk_size,64*1024*1024);
+    assert!(options.chunk_size+40 < 100_000_000);
+    let previous=writer.upload_unit_inventory(
+        "resume-plaintext",&source,&[inventory_file("note.md",old)],
+        &options,&root.path().join("first.enc"),None,
+    ).unwrap();
+    let pinned=writer.publish_library_catalog(&token,None,&[previous.clone()],&[]).unwrap();
+    let commits_before=server.state.lock().unwrap().successful_conditional_commits;
+    let bytes=(0..17*1024*1024).map(|i|((i*31+19)%251) as u8).collect::<Vec<_>>();
+    let new=b"exact updated note";
+    std::fs::write(source.join("large.bin"),&bytes).unwrap();
+    std::fs::write(source.join("note.md"),new).unwrap();
+    let inventory=vec![inventory_file("large.bin",&bytes),inventory_file("note.md",new)];
+    let journal=root.path().join("update.enc");
+    server.state.lock().unwrap().fail_second=true;
+    assert!(writer.upload_unit_inventory("resume-plaintext",&source,&inventory,&options,&journal,Some(&previous.plan_id)).is_err());
+    assert!(journal.is_file());
+    assert_eq!(writer.read_remote_unit_manifest("resume-plaintext",&token).unwrap(),Some(previous.clone()));
+    assert_eq!(writer.read_library_catalog(&token).unwrap(),Some(pinned.clone()));
+    let ns="/lit-plaintext-v1/units/resume-plaintext/";
+    let prefix_len=8*1024*1024;
+    let (first_part,first_value,first_puts)={
+        let s=server.state.lock().unwrap();
+        assert!(s.rejected>=1);
+        assert_eq!(s.successful_conditional_commits,commits_before);
+        let (path,value)=s.files.iter().find(|(path,(wire,_))|
+            path.starts_with(ns)&&path.ends_with("000000000000.part.enc")
+                &&wire.starts_with(b"LITPLN01")&&wire.get(40..)==Some(&bytes[..prefix_len])
+        ).expect("verified first adaptive clear chunk");
+        assert_eq!(s.puts[path],1);
+        assert!(!s.files.contains_key(&path.replace("000000000000.part.enc","000000000001.part.enc")));
+        (path.clone(),value.clone(),s.puts[path])
+    };
+    // A changed source cannot reuse the approved journal or issue any PUT.
+    let changed=b"unreviewed edit";
+    std::fs::write(source.join("note.md"),changed).unwrap();
+    let changed_inventory=vec![inventory_file("large.bin",&bytes),inventory_file("note.md",changed)];
+    let before=server.state.lock().unwrap().put_body_bytes;
+    assert!(writer.upload_unit_inventory("resume-plaintext",&source,&changed_inventory,&options,&journal,Some(&previous.plan_id)).is_err());
+    assert_eq!(server.state.lock().unwrap().put_body_bytes,before);
+    assert!(journal.is_file());
+    std::fs::write(source.join("note.md"),new).unwrap();
+    drop(writer);
+    // New client obtains only the public marker, reuses the exact local
+    // journal/piece plan despite its default 64 MiB setting.
+    let (peer,public)=DavClient::open_plaintext(&server.addr,None,None).unwrap();
+    assert_eq!(public,token);
+    let restart=SyncOptions::plaintext(public);
+    {
+        let mut s=server.state.lock().unwrap();
+        s.fail_second=false;
+        s.fail_after_unit_commit_get=true;
+    }
+    // The update actually commits but its final readback confirmation is lost.
+    assert!(peer.upload_unit_inventory("resume-plaintext",&source,&inventory,&restart,&journal,Some(&previous.plan_id)).is_err());
+    assert!(journal.is_file());
+    let committed=peer.read_remote_unit_manifest("resume-plaintext",&public).unwrap().unwrap();
+    assert_eq!(committed.parent_plan_id.as_deref(),Some(previous.plan_id.as_str()));
+    assert_ne!(committed.plan_id,previous.plan_id);
+    assert_eq!(peer.read_library_catalog(&public).unwrap(),Some(pinned));
+    let media=committed.files.iter().find(|f|f.relative_path=="large.bin").unwrap();
+    assert_eq!(media.chunk_size,prefix_len);
+    assert_eq!(media.chunks.len(),3);
+    {
+        let s=server.state.lock().unwrap();
+        assert_eq!(s.files[&first_part],first_value);
+        assert_eq!(s.puts[&first_part],first_puts);
+        assert_eq!(s.successful_conditional_commits,commits_before+1);
+        for chunk in &media.chunks {
+            let path=format!("{ns}files/{}/{:012}.part.enc",media.file_plan_id,chunk.index);
+            let wire=&s.files[&path].0;
+            assert!(wire.len()<=10*1024*1024);
+            assert_eq!(&wire[..8],b"LITPLN01");
+            assert_eq!(wire.len(),chunk.length as usize+40);
+            let start=chunk.offset as usize;
+            assert_eq!(&wire[40..],&bytes[start..start+chunk.length as usize]);
+        }
+    }
+    drop(peer);
+    let (final_peer,public)=DavClient::open_plaintext(&server.addr,None,None).unwrap();
+    let per_unit_puts={
+        let s=server.state.lock().unwrap();
+        s.puts.iter().filter(|(path,_)|path.starts_with(ns)).map(|(p,n)|(p.clone(),*n)).collect::<std::collections::BTreeMap<_,_>>()
+    };
+    let retry=final_peer.upload_unit_inventory("resume-plaintext",&source,&inventory,&SyncOptions::plaintext(public),&journal,Some(&previous.plan_id)).unwrap();
+    assert_eq!(retry,committed);
+    assert!(!journal.exists());
+    {
+        let s=server.state.lock().unwrap();
+        assert_eq!(s.puts.iter().filter(|(path,_)|path.starts_with(ns)).map(|(p,n)|(p.clone(),*n)).collect::<std::collections::BTreeMap<_,_>>(),per_unit_puts);
+        assert_eq!(s.successful_conditional_commits,commits_before+1);
+    }
+    let restored=root.path().join("current");
+    let historic=root.path().join("historical");
+    final_peer.download_unit_dir("resume-plaintext",&restored,&public).unwrap();
+    final_peer.download_unit_revision("resume-plaintext",&previous.plan_id,&historic,&public).unwrap();
+    assert_eq!(std::fs::read(restored.join("large.bin")).unwrap(),bytes);
+    assert_eq!(std::fs::read(restored.join("note.md")).unwrap(),new);
+    assert_eq!(std::fs::read(source.join("note.md")).unwrap(),new);
+    assert_eq!(std::fs::read(historic.join("note.md")).unwrap(),old);
+    eprintln!("Plaintext default64MiB adaptive 413+interrupted update: old HEAD/Catalog preserved; exact first 8MiB not re-PUT, changed source rejected, three clear chunks, lost commit acknowledgement resumed without a duplicate unit PUT/HEAD, historic/current bytes restored.");
+}
+
 #[test]
 fn directory_discovery_authenticates_each_published_head() {
     let server = Server::start();
     server.state.lock().unwrap().fail_second = false;
+    server.state.lock().unwrap().clean_listing = false;
     let d = tempfile::tempdir().unwrap();
     let source = d.path().join("unit");
     std::fs::create_dir(&source).unwrap();
@@ -2349,6 +2472,144 @@ fn coordinator_metadata_semantic_merge_proof_and_response_loss() {
             .unwrap(),
         before
     );
+}
+
+/// Lost Catalog must not let a fresh normal sync hide independent units.
+#[test]
+fn initial_coordinator_refuses_uncataloged_remote_before_mutation() {
+    use litshop_sync::SyncLibrary;
+    let server=Server::start();
+    server.state.lock().unwrap().fail_second=false;
+    let d=tempfile::tempdir().unwrap();
+    let key=[151u8;32];
+    let options=SyncOptions::new(key);
+    let client=DavClient::new(&server.addr,None,None).unwrap();
+    let mut fresh=CoordinatorFixture::new(d.path(),"fresh");
+    fresh.make_unit("new-local",b"local only",false);
+    // Initially empty remote can be reviewed. A standalone committed unit
+    // appearing after that review must block execution before any mutation.
+    let preview=coordinator_preview(&client,&fresh,&key);
+    let remote=d.path().join("independent");
+    std::fs::create_dir(&remote).unwrap();
+    std::fs::write(remote.join("note.md"),b"unlisted existing literature").unwrap();
+    let unit=client.upload_unit_inventory("surviving",&remote,&[inventory_file("note.md",b"unlisted existing literature")],&options,&d.path().join("survivor.enc"),None).unwrap();
+    assert!(client.read_library_catalog(&key).unwrap().is_none());
+    let (files,puts,deletes,locks)={
+        let s=server.state.lock().unwrap();
+        (s.files.clone(),s.put_body_bytes,s.delete_paths.len(),s.locks.clone())
+    };
+    let state=fresh.state();let identity=fresh.library_identity().unwrap();
+    let error=client.execute_library_sync(&state,&options,&mut fresh,&preview,&[],None).unwrap_err();
+    assert!(error.to_string().contains("independent units"),"{error:#}");
+    assert!(client.read_sync_status(&state,&identity,&key).unwrap().pending_transaction_id.is_none());
+    let error=client.preview_library_sync_with_metadata(&state,&identity,&key,&fresh.list_units().unwrap(),fresh.metadata.as_ref()).unwrap_err();
+    assert!(error.to_string().contains("explicitly rebuild"),"{error:#}");
+    {
+        let s=server.state.lock().unwrap();
+        assert_eq!(s.files,files);assert_eq!(s.put_body_bytes,puts);
+        assert_eq!(s.delete_paths.len(),deletes);assert_eq!(s.locks,locks);
+    }
+    assert!(client.read_library_catalog(&key).unwrap().is_none());
+    assert_eq!(client.read_remote_unit_manifest("surviving",&key).unwrap(),Some(unit.clone()));
+    assert_eq!(fresh.read_note("new-local"),b"local only");
+    // Explicit reviewed catalog publication is still available, not a normal
+    // sync side effect. The ordinary surviving unit is included exactly.
+    let rebuilt=client.publish_library_catalog(&key,None,&[unit],&[]).unwrap();
+    assert_eq!(rebuilt.entries.len(),1);
+    assert_eq!(rebuilt.entries[0].unit_id,"surviving");
+    assert!(client.read_library_catalog(&key).unwrap().is_some());
+}
+
+#[test]
+fn initial_coordinator_refuses_unpublished_or_ambiguous_discovery() {
+    use litshop_sync::SyncLibrary;
+    for mode in ["unpublished","denied","foreign","control"] {
+        let server=Server::start();
+        server.state.lock().unwrap().fail_second=false;
+        let d=tempfile::tempdir().unwrap();
+        let key=[152u8;32];let options=SyncOptions::new(key);
+        let client=DavClient::new(&server.addr,None,None).unwrap();
+        let local=CoordinatorFixture::new(d.path(),mode);
+        local.make_unit("new-local",b"local",false);
+        if mode=="unpublished" {
+            // Archive-only legacy unit is not an authenticated directory HEAD.
+            let archive=d.path().join("old.lit");
+            std::fs::write(&archive,b"legacy independent fixture").unwrap();
+            client.upload_lit("legacy-only",&archive,&options).unwrap();
+        }else if mode=="control" {
+            let remote=d.path().join("remote-control-fixture");
+            std::fs::create_dir(&remote).unwrap();
+            std::fs::write(remote.join("organization.control"),b"organization authority fixture").unwrap();
+            let desc=litshop_sync::UnitTransportDescriptor{kind:litshop_sync::UnitTransportKind::OrganizationControl,tombstone:false};
+            client.upload_unit_inventory_typed(litshop_sync::ORGANIZATION_CONTROL_UNIT_ID,&remote,&[inventory_file("organization.control",b"organization authority fixture")],&options,&d.path().join("control.enc"),None,&desc).unwrap();
+        }else if mode=="denied" {
+            let remote=d.path().join("remote-hidden-fixture");
+            std::fs::create_dir(&remote).unwrap();
+            std::fs::write(remote.join("note.md"),b"hidden").unwrap();
+            client.upload_unit_inventory("hidden",&remote,&[inventory_file("note.md",b"hidden")],&options,&d.path().join("hidden.enc"),None).unwrap();
+            server.state.lock().unwrap().discovery_propstat_status.insert("hidden".into(),403);
+        }else{
+            server.state.lock().unwrap().clean_listing=false;
+        }
+        let before={let s=server.state.lock().unwrap();(s.files.clone(),s.put_body_bytes,s.delete_paths.len())};
+        let error=client.preview_library_sync_with_metadata(&local.state(),&local.library_identity().unwrap(),&key,&local.list_units().unwrap(),local.metadata.as_ref()).unwrap_err();
+        assert!(error.to_string().contains("explicitly rebuild"),"{mode}: {error:#}");
+        let s=server.state.lock().unwrap();
+        assert_eq!(s.files,before.0);assert_eq!(s.put_body_bytes,before.1);assert_eq!(s.delete_paths.len(),before.2);
+    }
+}
+
+#[test]
+fn initial_catalog_commit_guard_refuses_concurrent_independent_unit_and_retains_pending() {
+    use litshop_sync::{SyncControl,SyncLibrary,SyncPhase};
+    use std::cell::Cell;
+    let server=Server::start();
+    server.state.lock().unwrap().fail_second=false;
+    let d=tempfile::tempdir().unwrap();
+    let key=[153u8;32];let options=SyncOptions::new(key);
+    let client=DavClient::new(&server.addr,None,None).unwrap();
+    let mut local=CoordinatorFixture::new(d.path(),"initial-race");
+    local.make_unit("approved",b"approved local unit",false);
+    let preview=coordinator_preview(&client,&local,&key);
+    let remote=d.path().join("concurrent-source");
+    std::fs::create_dir(&remote).unwrap();
+    std::fs::write(remote.join("note.md"),b"independent concurrent unit").unwrap();
+    let inserted=Cell::new(false);
+    let progress=|p:&litshop_sync::SyncProgress|{
+        if p.phase==SyncPhase::PublishingCatalog&&!inserted.replace(true) {
+            // Real standalone unit publication after the initial execute
+            // emptiness check and after the prepared native unit's commit,
+            // before the final Catalog-pointer CAS. No synthetic manifest.
+            client.upload_unit_inventory("concurrent",&remote,&[inventory_file("note.md",b"independent concurrent unit")],&options,&d.path().join("race-unit.enc"),None).unwrap();
+        }
+    };
+    let control=SyncControl{cancel:None,progress:Some(&progress)};
+    let state=local.state();
+    let result=client.execute_library_sync(&state,&options,&mut local,&preview,&[],Some(&control));
+    assert!(inserted.get());
+    let error=result.unwrap_err();
+    assert!(error.to_string().contains("initial catalog discovery"),"{error:#}");
+    assert!(client.read_library_catalog(&key).unwrap().is_none());
+    let first=client.read_remote_unit_manifest("approved",&key).unwrap().unwrap();
+    let second=client.read_remote_unit_manifest("concurrent",&key).unwrap().unwrap();
+    let status=client.read_sync_status(&state,&local.library_identity().unwrap(),&key).unwrap();
+    assert_eq!(status.phase,Some(SyncPhase::PublishingCatalog));
+    let pending=status.pending_transaction_id.unwrap();
+    let before={let s=server.state.lock().unwrap();(s.files.clone(),s.delete_paths.len())};
+    assert!(coordinator_resume(&client,&mut local,&options).is_err(),"pending plan may not omit independent unit");
+    {
+        let s=server.state.lock().unwrap();
+        assert_eq!(s.files,before.0);assert_eq!(s.delete_paths.len(),before.1);
+    }
+    assert!(client.read_library_catalog(&key).unwrap().is_none());
+    assert_eq!(client.read_remote_unit_manifest("approved",&key).unwrap(),Some(first.clone()));
+    assert_eq!(client.read_remote_unit_manifest("concurrent",&key).unwrap(),Some(second.clone()));
+    assert_eq!(local.read_note("approved"),b"approved local unit");
+    // Owner must explicitly abandon the refused plan, then can intentionally
+    // rebuild a coherent catalog with BOTH independent committed revisions.
+    client.abandon_library_sync(&state,&local.library_identity().unwrap(),&key,&pending).unwrap();
+    let rebuilt=client.publish_library_catalog(&key,None,&[first,second],&[]).unwrap();
+    assert_eq!(rebuilt.entries.len(),2);
 }
 
 #[test]

@@ -736,63 +736,24 @@ impl Workbench {
         .detach();
         Ok(())
     }
-    fn export_annotated(&mut self, mut output: PathBuf, cx: &mut Context<Self>) -> Result<()> {
-        let r = self.reader.as_mut().context(crate::i18n::text("reader-label.reader.no-pdf"))?;
-        if r.loading || r.exporting {
-            return Err(anyhow!("阅读后台正在执行任务"));
-        }
-        if !output
-            .extension()
-            .and_then(|s| s.to_str())
-            .is_some_and(|s| s.eq_ignore_ascii_case("pdf"))
-        {
-            output.set_extension("pdf");
-        }
-        if output.exists() {
-            return Err(anyhow!("请选择新文件，不能覆盖已有 PDF"));
-        }
-        let parent = output.parent().context("无效导出路径")?.canonicalize()?;
-        if parent.starts_with(self.root.join("units").canonicalize()?) {
-            return Err(anyhow!("禁止将导出文件直接写入不可变文献目录"));
-        }
-        let item = self.item.as_ref().filter(|item| item.id == r.source.unit_id)
-            .context(crate::i18n::text("reader-label.reader.export-source-changed"))?;
-        let mut annotations = Vec::new();
-        let mut omitted = 0usize;
-        for a in &item.annotations {
-            if a.attachment_id != r.source.attachment_id
-                || a.attachment_version != r.source.attachment_version {
-                continue;
-            }
-            match a.anchor.get("delta_id") {
-                None | Some(serde_json::Value::Null) if r.source.delta_id.is_none() => {},
-                Some(serde_json::Value::String(delta))
-                    if r.source.delta_id.as_deref() == Some(delta.as_str()) => {},
-                None | Some(serde_json::Value::Null | serde_json::Value::String(_)) => continue,
-                Some(_) => { omitted += 1; continue; }
-            }
-            match litshop_pdf::project_stored_annotation(
-                &a.kind, a.page, a.timestamp_ms, &a.anchor, a.color.as_deref(),
-                &a.text, &a.comment,
-            ) {
-                Ok(annotation) => annotations.push(annotation),
-                Err(_) => omitted += 1,
-            }
-        }
-        if annotations.is_empty() {
-            return Err(anyhow!("{}", crate::i18n::format_text(
-                "dynamic.reader.no-exportable-annotations",
-                &[("omitted", omitted.to_string())],
-            )));
+    pub(super) fn begin_annotated_export(&mut self,output:PathBuf,annotations:Vec<litshop_pdf::ExportAnnotation>,omitted:usize,readonly_view:bool,cx:&mut Context<Self>)->Result<()>{
+        let r=self.reader.as_mut().context(crate::i18n::text("reader-label.reader.no-pdf"))?;
+        anyhow::ensure!(!r.loading&&!r.exporting,"{}",crate::i18n::text("pdf.external.busy"));
+        let output=crate::pdf_external_ui::export_target(&self.root,output,readonly_view)?;
+        if annotations.is_empty(){
+            return Err(anyhow!("{}",crate::i18n::format_text("dynamic.reader.no-exportable-annotations",&[("omitted",omitted.to_string())])));
         }
         let path = r.source.clone();
         let open_serial=r.open_serial;
+        let export_root=self.root.clone();
         let receiver = self
             .reader_worker
             .as_ref()
             .context(crate::i18n::text("reader-label.reader.worker-off"))?
             .submit(reader::Job::Export {
                 source:path.clone(),
+                library_root:export_root.clone(),
+                readonly_view,
                 output,
                 annotations,
             })?;
@@ -803,18 +764,17 @@ impl Workbench {
                 .map_err(|_| anyhow!("导出任务已中断"))
                 .and_then(|r| r);
             let _ = weak.update(cx, |this, cx| {
-                if let Some(r) = this.reader.as_mut().filter(|r|r.open_serial==open_serial&&r.source_matches(&path)) {
-                    r.exporting = false;
-                }
-                match result {
-                    Ok(reader::Reply::Exported(report)) => this.report(
-                        Ok(()),
-                        if omitted == 0 {
-                            crate::i18n::format_text("dynamic.reader.annotated-pdf-exported",&[("count",report.annotations_written.to_string()),("path",report.output.display().to_string())])
-                        } else {
-                            crate::i18n::format_text("dynamic.reader.annotated-pdf-partial",&[("count",report.annotations_written.to_string()),("omitted",omitted.to_string()),("path",report.output.display().to_string())])
-                        },
-                    ),
+                let still_current=this.root==export_root&&this.reader.as_ref().is_some_and(|r|r.open_serial==open_serial&&r.source_matches(&path));
+                if let Some(r) = this.reader.as_mut().filter(|r|r.open_serial==open_serial&&r.source_matches(&path)){r.exporting=false;}
+                match result{
+                    Ok(reader::Reply::Exported(report))=>{
+                        if readonly_view&&still_current{
+                            // This path is the verified independent, read-only output.
+                            cx.open_with_system(&report.output);
+                        }
+                        this.report(Ok(()),if omitted==0{crate::i18n::format_text("dynamic.reader.annotated-pdf-exported",&[("count",report.annotations_written.to_string()),("path",report.output.display().to_string())])}
+                            else{crate::i18n::format_text("dynamic.reader.annotated-pdf-partial",&[("count",report.annotations_written.to_string()),("omitted",omitted.to_string()),("path",report.output.display().to_string())])});
+                    }
                     Ok(_) => this.report(Err(anyhow!("PDF 后台返回非导出结果")), ""),
                     Err(e) => this.report(Err(e), ""),
                 }
@@ -1067,6 +1027,10 @@ impl Workbench {
                 .child(div().flex_1())
                 .child(ds::action("reader-agent","quote",crate::i18n::action("agent.selection"),false).on_click(cx.listener(|this,_,window,cx|{let source=this.reader.as_ref().map(|r|r.selected_text.clone()).unwrap_or_default();if let Err(e)=crate::agent_ui::open_floating_agent_window_with_control(source,this.root.clone(),window,this.native_research_host(),this.research_context(),cx){this.report(Err(e),"");}cx.notify();})))
                 .child(ds::action("reader-search-toggle","search",crate::i18n::action("reader-search-toggle"),false).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.search_open=!r.search_open;}cx.notify();})))
+                .child(ds::action("reader-external-pdf","popout",crate::i18n::action("pdf.external.open"),false).when(r.loading||r.exporting,|d|d.opacity(0.4)).on_click(cx.listener(|this,_,window,cx|{let res=this.review_external_reader(window,cx);this.report(res,"");cx.notify();})))
+                .child(ds::action("reader-export-annotated","export",crate::i18n::action("annotated-export"),false).when(r.loading||r.exporting,|d|d.opacity(0.4)).on_click(cx.listener(|this,_,window,cx|{
+                    if let Err(e)=this.review_save_annotated(window,cx){this.report(Err(e),"");}cx.notify();
+                })))
                 .child(ds::action("reader-tools-toggle","more",crate::i18n::action("reader-tools-toggle"),false).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.tools_expanded=!r.tools_expanded;}cx.notify();})))
                 .child(ds::action("reader-right-toggle","info",crate::i18n::action("reader-right-toggle"),false).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.right_open=!r.right_open;r.fit_pending=r.auto_fit;}this.desktop.inspector=crate::desktop_ui::Inspector::Info;cx.notify();}))))
             .children((r.search_open || r.tools_expanded || r.search_loading).then(|| {
@@ -1172,32 +1136,7 @@ impl Workbench {
                             .child(button("cancel-reader-pdf-reset",crate::i18n::action("cancel-reader-pdf-reset")).on_click(cx.listener(|this,_,_,cx|{this.pdf_index_reset_review=None;cx.notify();})))
                             .child(button("confirm-reader-pdf-reset",crate::i18n::action("confirm-reader-pdf-reset")).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.reset_reader_pdf_index(cx){this.report(Err(e),"");}cx.notify();}))))))
             }))
-            .children(self.render_ocr_review(cx))
-            .children(
-                (r.tools_expanded || r.exporting).then(|| {
-                    div()
-                        .flex()
-                        .flex_wrap()
-                        .gap_1()
-                        .child(
-                            button(
-                                "annotated-export",
-                                if r.exporting {
-                                    crate::i18n::action("annotated-export-export")
-                                } else {
-                                    crate::i18n::action("annotated-export")
-                                },
-                            )
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                let serial=this.reader_serial;
-                                if let Err(e)=this.pick_path(crate::file_picker::Request::save().filter("PDF",&["pdf"]).name("annotated.pdf"),window,cx,move|this,path,_,cx|{
-                                    anyhow::ensure!(this.reader_serial==serial,"Reader changed; reopen exported PDF destination");
-                                    this.export_annotated(path,cx)
-                                }){this.report(Err(e),"");cx.notify();}
-                            })),
-                        )
-                }),
-            );
+            .children(self.render_ocr_review(cx));
 
         let results = if r.search_hits.is_empty() {
             muted(if r.search_loading {

@@ -7,12 +7,12 @@ const MAX_VALUE:usize=32*1024;
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub enum Origin {Native,Xml}
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
-pub enum Phase {Pending,Running,ReviewResult,Returned,Denied,Uncertain}
+pub enum Phase {Pending,Running,ReviewResult,Returned,Committed,Denied,Withheld,Uncertain}
 impl Phase {
     pub fn key(self)->&'static str {match self{
         Self::Pending=>"research.card.pending",Self::Running=>"research.card.running",
-        Self::ReviewResult=>"research.card.review-result",Self::Returned=>"research.card.returned",
-        Self::Denied=>"research.card.denied",Self::Uncertain=>"research.card.uncertain",
+        Self::ReviewResult=>"research.card.review-result",Self::Returned=>"research.card.returned",Self::Committed=>"research.references.committed",
+        Self::Denied=>"research.card.denied",Self::Withheld=>"research.card.withheld",Self::Uncertain=>"research.card.uncertain",
     }}
 }
 #[derive(Debug)]
@@ -51,19 +51,45 @@ impl ActivityStore {
         self.cards.push(Card{anchor,origin:Origin::Xml,id,name,phase:Phase::Pending,arguments,result:None,receipt:None,limited,expanded:false});
         Some(index)
     }
-    pub fn change(&mut self,index:Option<usize>,phase:Phase){if let Some(c)=index.and_then(|i|self.cards.get_mut(i)){c.phase=phase;}}
+    pub fn change(&mut self,index:Option<usize>,phase:Phase){if let Some(c)=index.and_then(|i|self.cards.get_mut(i)){if c.phase!=Phase::Committed{c.phase=phase;}}}
     pub fn result(&mut self,index:Option<usize>,value:&Value){
         if let Some(i)=index.filter(|i|*i<self.cards.len()){
             let result=self.retain(value);let c=&mut self.cards[i];c.limited|=result.is_none();c.result=result;c.phase=Phase::ReviewResult;
         }
     }
+    pub fn committed_reference(&mut self,anchor:usize,origin:Origin,name:&str,value:&Value){
+        // Tiny typed terminal receipts have a separate bounded reserve so a
+        // previously exhausted untrusted tool-output budget cannot conceal a
+        // confirmed owner mutation.
+        let retained=serde_json::to_vec(value).ok().filter(|v|v.len()<=1024).map(|_|value.clone());
+        let limited=retained.is_none();
+        // The durable owner notice does not carry a validated ACP call ID.
+        // It must never relabel an earlier same-name activity card. Keep a
+        // distinct, exact committed receipt even if transport closes before
+        // its matching Running/Returned event reaches the transcript.
+        if self.cards.iter().any(|c|c.phase==Phase::Committed&&c.name==name&&c.origin==origin&&c.result.as_ref()==retained.as_ref()){return;}
+        if self.cards.len()<MAX_CARDS+16{self.cards.push(Card{anchor,origin,id:"terminal-reference".into(),name:name.into(),phase:Phase::Committed,arguments:None,result:retained,receipt:None,limited,expanded:true});}
+    }
     pub fn finish_native(&mut self){for card in &mut self.cards{if card.origin==Origin::Native&&card.phase==Phase::Running{card.phase=Phase::Uncertain;}}}
-    pub fn hides(&self,index:usize)->bool{self.cards.iter().any(|c|c.origin==Origin::Xml&&c.anchor==index)}
+    pub fn hides(&self,index:usize)->bool{self.cards.iter().any(|c|c.origin==Origin::Xml&&c.anchor==index&&c.id!="terminal-reference")}
 }
 #[cfg(test)]
 mod tests {
     use super::*;
     use serde_json::json;
+    #[test] fn terminal_reference_does_not_relabel_previous_same_tool(){
+        let mut s=ActivityStore::default();
+        s.native(0,"old".into(),"replace_study_reference".into(),NativeResearchPhase::Running);
+        s.finish_native();
+        let receipt=json!({"reference_id":"fixture","generation":3,"committed":true,"terminal":true,"requires_fresh_scope":true});
+        s.committed_reference(1,Origin::Native,"replace_study_reference",&receipt);
+        s.committed_reference(1,Origin::Native,"replace_study_reference",&receipt);
+        assert_eq!(s.cards.len(),2);
+        assert_eq!(s.cards[0].phase,Phase::Uncertain);
+        assert_eq!(s.cards[1].phase,Phase::Committed);
+        let mut xml=ActivityStore::default();xml.committed_reference(2,Origin::Xml,"replace_study_reference",&receipt);
+        assert!(!xml.hides(2));
+    }
     #[test] fn native_is_status_only_and_missing_finish_is_uncertain(){
         let mut s=ActivityStore::default();s.native(0,"id".into(),"search_library".into(),NativeResearchPhase::Running);
         s.finish_native();assert_eq!(s.cards[0].phase,Phase::Uncertain);assert!(s.cards[0].arguments.is_none()&&s.cards[0].result.is_none());
@@ -74,6 +100,15 @@ mod tests {
         let i=s.xml(2,"a".into(),"search_library".into(),&args);assert!(s.hides(2));assert_eq!(s.cards[0].arguments.as_ref(),Some(&args));
         s.result(i,&json!({"content":"x".repeat(MAX_VALUE)}));assert!(s.cards[0].limited);assert!(s.cards[0].result.is_none());assert_eq!(s.cards[0].phase,Phase::ReviewResult);
         assert!(s.xml(3,"b".into(),"search_library".into(),&json!("x".repeat(MAX_VALUE))).is_none());assert!(!s.hides(3));
+    }
+    #[test] fn withheld_xml_result_remains_distinct_from_denied_call(){
+        let mut s=ActivityStore::default();
+        let index=s.xml(0,"xml".into(),"add_note".into(),&json!({"text":"owned review"}));
+        s.result(index,&json!({"committed":true}));
+        s.change(index,Phase::Withheld);
+        assert_eq!(s.cards[0].phase,Phase::Withheld);
+        assert_eq!(s.cards[0].result,Some(json!({"committed":true})));
+        assert_ne!(Phase::Withheld.key(),Phase::Denied.key());
     }
     #[test] fn native_receipts_are_bound_to_returned_native_card(){
         let mut s=ActivityStore::default();

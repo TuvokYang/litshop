@@ -322,8 +322,7 @@ impl Workbench {
                         |this, _, _, cx| {
                             if this.job.is_none() {
                                 this.plugin_menu_review = None;
-                                this.status = "已拒绝，未运行菜单代码".into();
-                                this.error = false;
+                                this.report(Ok(()), "已拒绝，未运行菜单代码");
                             }
                             cx.notify();
                         },

@@ -174,6 +174,7 @@ impl Workbench {
             !self.pending_native_review() && self.research_writes.is_empty(),
             crate::i18n::text("operation.review-first")
         );
+        self.clear_operation_feedback();
         self.desktop.operation_serial = self.desktop.operation_serial.wrapping_add(1);
         let serial = self.desktop.operation_serial;
         self.desktop.operation = Some(kind);
@@ -301,6 +302,7 @@ impl Workbench {
         self.desktop.close_operation_for_review = false;
         self.set_operation_flag(kind, false);
         self.desktop.operation = None;
+        self.clear_operation_feedback();
         self.picker_epoch = self.picker_epoch.wrapping_add(1);
         cx.notify();
     }
@@ -560,7 +562,7 @@ impl Workbench {
                     && !self.services.sync_review_open)
                     .then(|| self.render_operation_diagnostics(cx)),
             )
-            .child(self.render_operation_status(cx))
+            .children((self.job.is_some() || !self.status.is_empty()).then(|| self.render_operation_status(cx)))
             .into_any_element()
     }
     /// Render the sole Core writer's actual progress in the operation that
@@ -586,8 +588,11 @@ impl Workbench {
             .bg(rgb(if job.is_some() { 0xDDEEF8 } else { 0xffffff }))
             .child(
                 div()
+                    .id("operation-status-message")
                     .flex_1()
                     .min_w_0()
+                    .max_h(px(136.))
+                    .overflow_y_scroll()
                     .text_xs()
                     .text_color(rgb(if job.is_none() && self.error {
                         0xB42318

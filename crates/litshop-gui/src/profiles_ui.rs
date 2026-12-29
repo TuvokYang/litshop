@@ -43,6 +43,13 @@ fn ordinary(meta: &std::fs::Metadata) -> bool {
     }
     true
 }
+fn localized_location_error(error: anyhow::Error) -> anyhow::Error {
+    if error.downcast_ref::<litshop_core::NestedLibraryTarget>().is_some() {
+        anyhow::anyhow!("{}", crate::i18n::text("library.transfer.nested-target"))
+    } else {
+        error
+    }
+}
 fn read_config() -> Result<Config> {
     litshop_core::read_library_location_config()
 }
@@ -129,7 +136,7 @@ impl Profiles {
     }
     pub(super) fn require_current(&self) -> Result<()> {
         if let Some(path) = self.superseded_target() {
-            anyhow::bail!("{}", crate::i18n::format_text("library.transfer.superseded", &[("path", path.display().to_string())]));
+            anyhow::bail!("{}", crate::i18n::format_text("library.transfer.superseded", &[("path", crate::path_display::visible_path(path))]));
         }
         Ok(())
     }
@@ -278,7 +285,7 @@ impl StartupLibraryRecovery {
         self.busy = true;
         self.error = None;
         let task = cx.background_executor().spawn(async move {
-            let root = litshop_core::validate_existing_library_root(&path)?;
+            let root = litshop_core::validate_existing_library_root(&path).map_err(localized_location_error)?;
             Library::open_metadata_ready(&root)
         });
         cx.spawn_in(window, async move |weak, cx| {
@@ -320,7 +327,7 @@ impl gpui::Render for StartupLibraryRecovery {
                             match result {
                                 Ok(Some(paths)) if paths.len()==1 => {
                                     match paths[0].to_str() {
-                                        Some(text) => {this.input.update(cx, |input,cx| input.set_value(text.to_owned(),window,cx)); this.error=None;}
+                                        Some(text) => {this.input.update(cx, |input,cx| input.set_value(crate::path_display::visible_text(text),window,cx)); this.error=None;}
                                         None => this.error=Some(crate::i18n::text("library.recovery.absolute").into()),
                                     }
                                 }
@@ -445,10 +452,9 @@ impl Workbench {
         );
         let path = litshop_core::normalize_library_location(&entered)?;
         check_environment_override(std::env::var_os("LIT_LIBRARY").map(PathBuf::from), &path)?;
-        let text = path
+        let text = crate::path_display::visible_text(path
             .to_str()
-            .context("Target location cannot be represented as text")?
-            .to_owned();
+            .context("Target location cannot be represented as text")?);
         self.profiles
             .target
             .update(cx, |state, cx| state.set_value(text, window, cx));
@@ -460,7 +466,7 @@ impl Workbench {
             self.profiles.error = None;
             let text = crate::i18n::format_text(
                 "library.transfer.default-saved",
-                &[("path", self.lib()?.root().display().to_string())],
+                &[("path", crate::path_display::visible_path(self.lib()?.root()))],
             );
             self.profiles.notice = Some(text.clone());
             self.report(Ok(()), text);
@@ -472,11 +478,11 @@ impl Workbench {
             crate::i18n::text("library.transfer.preparing"),
             false,
             move |source, _| {
-                let review = LibraryTransferReview::prepare_location(source, &path)?;
+                let review = LibraryTransferReview::prepare_location(source, &path).map_err(localized_location_error)?;
                 if review.mode() == Mode::Migrate {
                     // Choosing the absolute empty/new location already authorizes
                     // the verified copy. Only an existing library needs merge review.
-                    let result = review.apply(source, true)?;
+                    let result = review.apply(source, true).map_err(localized_location_error)?;
                     Ok(jobs::Outcome {
                         library_transfer_applied: Some(result),
                         skip_refresh: true,
@@ -531,7 +537,7 @@ impl Workbench {
             crate::i18n::text("library.transfer.applying"),
             false,
             move |source, _| {
-                let result = review.apply(source, true)?;
+                let result = review.apply(source, true).map_err(localized_location_error)?;
                 Ok(jobs::Outcome {
                     library_transfer_applied: Some(result),
                     skip_refresh: true,
@@ -595,10 +601,10 @@ impl Workbench {
             let opened = open_library_window_with(root.clone(), None, Some(library), cx);
             let text = match opened {
                 Ok(()) => crate::i18n::format_text(
-                    "library.transfer.opened", &[("path", root.display().to_string())]),
+                    "library.transfer.opened", &[("path", crate::path_display::visible_path(&root))]),
                 Err(ref e) => format!(
                     "{}: {e:#}",
-                    crate::i18n::format_text("library.transfer.restart-target", &[("path", root.display().to_string())])
+                    crate::i18n::format_text("library.transfer.restart-target", &[("path", crate::path_display::visible_path(&root))])
                 ),
             };
             self.profiles.notice = Some(text.clone());
@@ -641,7 +647,7 @@ impl Workbench {
             .gap_3()
             .child(muted(crate::i18n::format_text(
                 "dynamic.library.current",
-                &[("path", current.display().to_string())],
+                &[("path", crate::path_display::visible_path(current))],
             )))
             .children(
                 p.config
@@ -651,7 +657,7 @@ impl Workbench {
                     .map(|saved| {
                         muted(crate::i18n::format_text(
                             "library.transfer.saved-default",
-                            &[("path", saved.display().to_string())],
+                            &[("path", crate::path_display::visible_path(saved))],
                         ))
                     }),
             )
@@ -674,8 +680,8 @@ impl Workbench {
                 .child(muted(crate::i18n::format_text(
                     "library.transfer.direction",
                     &[
-                        ("source", review.source().display().to_string()),
-                        ("target", review.target().display().to_string()),
+                        ("source", crate::path_display::visible_path(review.source())),
+                        ("target", crate::path_display::visible_path(review.target())),
                     ],
                 )))
                 .child(muted(crate::i18n::format_text(

@@ -5,6 +5,8 @@ pub mod acp_sessions;
 pub mod agent_profiles;
 mod agent_home;
 mod workspace_wire;
+pub mod todo_wire;
+pub mod reference_wire;
 mod public_search_wire;
 mod external_tool_wire;
 pub mod agent_catalog;

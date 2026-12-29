@@ -8,6 +8,7 @@ mod backup_ui;
 mod conflict_ui;
 mod external_monitor;
 mod file_picker;
+mod path_display;
 mod evidence_receipt_model;
 mod evidence_receipt_ui;
 mod jobs;
@@ -29,6 +30,7 @@ mod publication_ui;
 mod reader;
 mod reader_tabs;
 mod reader_ui;
+mod pdf_external_ui;
 mod records_ui;
 mod rich_edit;
 mod rich_ui;
@@ -261,6 +263,16 @@ impl WorkbenchMode {
         if pending_native_review { Self::Library } else { self }
     }
 }
+fn feedback_deadline(error: bool, now: Instant) -> Instant {
+    now + Duration::from_secs(if error { 20 } else { 5 })
+}
+fn feedback_is_live(deadline: Option<Instant>, now: Instant) -> bool {
+    deadline.is_some_and(|deadline| now < deadline)
+}
+fn show_main_feedback(message: &str, operation_open: bool, deadline: Option<Instant>, now: Instant) -> bool {
+    !operation_open && !message.is_empty() && feedback_is_live(deadline, now)
+}
+
 struct Workbench {
     library: Option<Library>,
     root: PathBuf,
@@ -274,6 +286,8 @@ struct Workbench {
     research_host: Option<litshop_research::ResearchHost>,
     research_rx: Option<mpsc::Receiver<native_research_review::PendingWrite>>,
     research_writes: VecDeque<native_research_review::PendingWrite>,
+    research_dialog: Option<Arc<()>>,
+    research_dialog_attempted: Option<Arc<()>>,
     rows_next: Option<litshop_core::DesktopCursor>,
     rows_total: u64,
     selected: Option<String>,
@@ -376,6 +390,7 @@ struct Workbench {
 
     status: String,
     error: bool,
+    feedback_until: Option<Instant>,
     mcp_rx: Option<mpsc::Receiver<McpEvent>>,
     mcp_shutdown: Option<Arc<AtomicBool>>,
     mcp_control: Option<litshop_mcp::McpControl>,
@@ -476,6 +491,8 @@ impl Workbench {
             research_host: None,
             research_rx: None,
             research_writes: VecDeque::new(),
+            research_dialog:None,
+            research_dialog_attempted:None,
             rows_next: None,
             rows_total: 0,
             selected: None,
@@ -575,8 +592,9 @@ impl Workbench {
             services,
             browser_connector,
 
-            status: "正在打开本地文献库…".into(),
+            status: String::new(),
             error: false,
+            feedback_until: None,
             mcp_rx: None,
             mcp_shutdown: None,
             mcp_control: None,
@@ -607,6 +625,7 @@ impl Workbench {
         if self.job.is_some() || self.library.is_some() {
             return;
         }
+        self.clear_operation_feedback();
         let root = self.root.clone();
         self.job = Some(jobs::State::start(
             prepared,
@@ -671,8 +690,7 @@ impl Workbench {
                 }
             },
         ));
-        self.status = label.to_owned();
-        self.error = false;
+        self.clear_operation_feedback();
         self.schedule_job_poll(cx);
         Ok(())
     }
@@ -1100,6 +1118,11 @@ impl Workbench {
             executor.timer(Duration::from_secs(3)).await;
             if weak
                 .update(cx, |this, cx| {
+                    if this.desktop.operation.is_none() && this.feedback_until.is_some()
+                        && !feedback_is_live(this.feedback_until, Instant::now()) {
+                        this.clear_operation_feedback();
+                        cx.notify();
+                    }
                     this.pending_capture.extend(this.external_monitor.changed());
                     if this.job.is_none() && this.library.is_some() {
                         if let Some(path) = this.pending_capture.pop_first() {
@@ -1362,25 +1385,6 @@ impl Workbench {
             }
         }
         cx.notify();
-    }
-    fn prepare_external_pdf(
-        &mut self,
-        attachment_id: String,
-        cx: &mut Context<Self>,
-    ) -> Result<()> {
-        let id = self.selected_id()?;
-        let dir = self.root.join("ExternalEdits");
-        self.start_job(
-            "创建原件只读副本与独立另存目录",
-            false,
-            move |lib, _| {
-                let session = litshop_external::prepare_session(lib, &id, &attachment_id, &dir)?;
-                let mut outcome = jobs::Outcome::message("已创建授权外部阅读会话。");
-                outcome.external = Some(session);
-                Ok(outcome)
-            },
-            cx,
-        )
     }
     fn external_session_card(&self, cx: &mut Context<Self>) -> Div {
         card().child(heading(crate::i18n::text("ui.main.authorized-external-save-as-sessions")))
@@ -1699,6 +1703,7 @@ impl Workbench {
                             self.mcp_active_port.unwrap_or(38445)
                         );
                         self.error = false;
+                        self.feedback_until = Some(feedback_deadline(false, Instant::now()));
                         changed = true;
                     }
                     Ok(McpEvent::ScopePreparation(rows)) => {
@@ -1857,17 +1862,42 @@ impl Workbench {
             self.external_active.remove(&path);
         }
     }
+    fn clear_operation_feedback(&mut self) {
+        self.status.clear();
+        self.error = false;
+        self.feedback_until = None;
+    }
     fn report(&mut self, result: Result<()>, success: impl Into<String>) {
-        match result {
-            Ok(()) => {
-                self.error = false;
-                self.status = success.into();
-            }
-            Err(err) => {
-                self.error = true;
-                self.status = format!("{err:#}");
-            }
+        let (message, error) = match result {
+            Ok(()) => (success.into(), false),
+            Err(err) => (format!("{err:#}"), true),
+        };
+        self.status = message;
+        self.error = error;
+        self.feedback_until = (!self.status.is_empty()).then(|| feedback_deadline(error, Instant::now()));
+    }
+    fn render_main_feedback(&self, cx: &mut Context<Self>) -> Option<Stateful<Div>> {
+        // The owned operation renders its own progress/result and keeps its
+        // exception visible until close. Generic main feedback is ephemeral.
+        if !show_main_feedback(&self.status, self.desktop.operation.is_some(), self.feedback_until, Instant::now()) {
+            return None;
         }
+        let color = if self.error { 0xB42318 } else { MUTED };
+        Some(div().id("main-operation-feedback")
+            .absolute().top(px(10.)).right(px(12.))
+            .w(px(420.)).max_w(gpui::relative(0.95)).max_h(px(180.))
+            .block_mouse_except_scroll().rounded_md().shadow_md()
+            .border_1().border_color(rgb(if self.error { 0xE7ADAA } else { BORDER }))
+            .bg(rgb(0xFFFFFF)).p_2().flex().items_start().gap_2()
+            .child(div().id("main-operation-feedback-message").flex_1().min_w_0()
+                .max_h(px(152.)).overflow_y_scroll().text_sm().text_color(rgb(color))
+                .child(self.status.clone()))
+            .child(design_system::action("dismiss-main-feedback", "close",
+                crate::i18n::action("feedback.dismiss"), false)
+                .on_click(cx.listener(|this, _, _, cx| {
+                    this.clear_operation_feedback();
+                    cx.notify();
+                }))))
     }
     const INITIAL_PAGE: usize = 200;
     pub fn refresh_rows(&mut self) -> Result<()> {
@@ -1969,6 +1999,7 @@ impl Workbench {
         self.picker_epoch=self.picker_epoch.wrapping_add(1);
         anyhow::ensure!(!item.deleted, "此文献为删除标记，请在回收站审阅恢复");
         let id=item.id.clone();
+        if self.selected.as_deref() != Some(id.as_str()) && self.desktop.operation.is_none() { self.clear_operation_feedback(); }
         self.trash.close();
         self.desktop.invalidate_evidence_receipt();
         self.desktop.details = false;
@@ -2332,6 +2363,7 @@ impl Workbench {
             }
         }
         if self.mode!=mode {
+            self.clear_operation_feedback();
             self.picker_epoch=self.picker_epoch.wrapping_add(1);
             crate::file_picker::cancel(window);
         }
@@ -2407,9 +2439,11 @@ impl Workbench {
             .bg(rgb(BG))
             .text_color(rgb(INK))
             .child(header)
+            .children(self.render_research_review_banner(cx))
             .child(div().flex().flex_1().min_w_0().min_h_0()
                 .child(nav)
-                .child(div().flex_1().min_w_0().min_h_0().h_full().child(body)));
+                .child(div().relative().flex_1().min_w_0().min_h_0().h_full().child(body)
+                    .children(self.render_main_feedback(cx))));
         crate::owned_dialog::guard_content(shell,window,cx)
     }
 }
@@ -2418,7 +2452,7 @@ impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         if let Some(path) = self.profiles.superseded_target() {
             let message = crate::i18n::format_text(
-                "library.transfer.superseded", &[("path", path.display().to_string())]);
+                "library.transfer.superseded", &[("path", crate::path_display::visible_path(path))]);
             let body = div().size_full().flex().flex_col()
                 .child(div().p_3().text_sm().text_color(rgb(0xB42318)).child(message))
                 .children((self.mode == WorkbenchMode::Chat).then(|| self.embedded_agent.clone()).flatten());
@@ -2427,16 +2461,15 @@ impl Render for Workbench {
         // The normal library renderer owns native MCP review cards. Surface
         // them even when a request arrives while the conversation is active;
         // keep the existing conversation entity available for returning later.
-        if self.pending_native_review()||!self.research_writes.is_empty(){self.yield_operation_for_native_review(cx);}else{self.maybe_open_operation_review(window,cx);}
-        let reviewed_mode=self.mode.reviewed(self.pending_native_review());
+        if self.pending_native_review(){self.yield_operation_for_native_review(cx);}
+        else if !self.research_writes.is_empty(){self.maybe_open_research_review(window,cx);}
+        else{self.research_dialog_attempted=None;self.maybe_open_operation_review(window,cx);}
+        let reviewed_mode=self.mode.reviewed(self.pending_native_review()&&self.research_dialog.is_none());
         if self.mode!=reviewed_mode {
             self.picker_epoch=self.picker_epoch.wrapping_add(1);
             crate::file_picker::cancel(window);
         }
         self.mode=reviewed_mode;
-        if !self.pending_native_review() && !self.research_writes.is_empty() {
-            return self.workspace_shell(self.render_research_review(window, cx), window,cx);
-        }
         if self.mode == WorkbenchMode::Chat {
             if let Some(agent) = &self.embedded_agent {
                 return self.workspace_shell(agent.clone(), window,cx);
@@ -2530,7 +2563,6 @@ impl Render for Workbench {
                     }))))
                 .child(card()
                     .child(heading(crate::i18n::text("ui.main.original-materials")))
-                    .child(muted(crate::i18n::text("ui.main.originals-are-read-only-external-viewing-uses-an-independent-copy-save-e")))
                     .children(item.attachments.iter().map(|a| {
                         let id = a.id.clone();
                         let annotate_id = id.clone();
@@ -2548,8 +2580,8 @@ impl Render for Workbench {
                             row=row.child(button(SharedString::from(format!("native-read-{reader_id}")),crate::i18n::action("native-read")).on_click(cx.listener(move|this,_,_,cx|{
                                 let res=this.open_pdf(reader_id.clone(),None,1,cx);if let Err(e)=res{this.report(Err(e),"");}cx.notify();
                             })))
-                            .child(button(SharedString::from(format!("external-session-{external_id}")),crate::i18n::action("external-session")).on_click(cx.listener(move|this,_,_,cx|{
-                                let res=this.prepare_external_pdf(external_id.clone(),cx);if let Err(e)=res{this.report(Err(e),"");}cx.notify();
+                            .child(crate::design_system::action(SharedString::from(format!("external-pdf-{external_id}")),"popout",crate::i18n::action("pdf.external.open"),false).on_click(cx.listener(move|this,_,window,cx|{
+                                let res=this.review_external_attachment(&external_id,window,cx);if let Err(e)=res{this.report(Err(e),"");}cx.notify();
                             })));
                         }
                         let epub = a.media_type=="application/epub+zip" || a.file_name.to_lowercase().ends_with(".epub");
@@ -2631,7 +2663,6 @@ impl Render for Workbench {
                             .child(button(SharedString::from(format!("annotation-backlinks-{backlink_id}")),crate::i18n::action("annotation-backlinks")).on_click(cx.listener(move|this,_,_,cx|{let r=this.open_note_backlinks(backlink_target.clone(),cx);this.report(r,crate::i18n::text("status.verifying"));cx.notify();})))
                     })))
                 .child(card().child(heading(crate::i18n::text("ui.main.externally-modified-versions")))
-                    .child(muted(crate::i18n::text("ui.main.stable-pdfs-in-authorized-save-as-folders-are-registered-as-complete-ind")))
                     .children(item.deltas.iter().map(|d|{
                         let (id,a)=(d.id.clone(),d.attachment_id.clone());let review_id=id.clone();
                         div().flex().flex_wrap().items_center().gap_2().child(div().flex_1().child(muted(crate::i18n::format_text("dynamic.library.file-size",&[("name",format!("{}",d.file_name)),("bytes",format!("{}",d.size))]))))
@@ -2641,7 +2672,7 @@ impl Render for Workbench {
                             }))))
                     })))
                 .children(self.render_annotation_review(cx))
-                .child(self.external_session_card(cx))
+                .children((self.external_session_issue.is_some()||self.external_sessions.iter().any(|s|Some(&s.unit_id)==self.selected.as_ref())).then(||self.external_session_card(cx)))
                 .into_any_element()
         } else {
             div()
@@ -3023,7 +3054,7 @@ impl Render for Workbench {
                     .child(div().flex().items_center().gap_1().text_color(rgb(MUTED))
                         .child(design_system::icon("library",ACCENT,13.))
                         .child(format!("{} · {} {}",self.root.file_name().and_then(|n|n.to_str()).unwrap_or(crate::i18n::text("footer.library")),self.rows_total,crate::i18n::text(if self.rows_total==1{"footer.item"}else{"footer.items"}))))
-                    .child(div().flex_1().min_w_0().text_color(rgb(if self.error { 0xB42318 } else { MUTED })).child(self.status.clone()))
+                    .child(div().flex_1().min_w_0())
                     .children(self.operation_review_button(cx))
                     .children(self.index_status.as_ref().map(|s|div().text_color(rgb(if s.complete&&s.source_coverage_complete{ACCENT}else{design_system::WARN})).child(if s.complete&&s.source_coverage_complete{crate::i18n::text("footer.index-ready")}else if s.pending>0{crate::i18n::text("footer.indexing")}else{crate::i18n::text("footer.coverage-incomplete")}))),
             );
@@ -3085,6 +3116,23 @@ fn main() -> ExitCode {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn main_operation_feedback_is_transient_and_dismissable() {
+        let now = Instant::now();
+        assert!(!feedback_is_live(None, now));
+        let success = Some(feedback_deadline(false, now));
+        assert!(feedback_is_live(success, now));
+        assert!(!feedback_is_live(success, now + Duration::from_secs(5)));
+        let error = Some(feedback_deadline(true, now));
+        assert!(feedback_is_live(error, now + Duration::from_secs(5)));
+        assert!(!feedback_is_live(error, now + Duration::from_secs(20)));
+        assert!(!feedback_is_live(None, now + Duration::from_secs(1)));
+        assert!(show_main_feedback("target must not be nested within a library", false, error, now));
+        assert!(!show_main_feedback("target must not be nested within a library", true, error, now));
+        assert!(!show_main_feedback("target must not be nested within a library", false, error, now + Duration::from_secs(20)));
+        assert!(!show_main_feedback("", false, error, now));
+    }
+
     use super::*;
 
     #[test]

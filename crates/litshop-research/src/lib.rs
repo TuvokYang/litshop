@@ -4,6 +4,8 @@ pub mod tool_runtime;
 pub mod study_project;
 pub mod study_scheduler;
 pub mod study_tools;
+pub mod study_todo_tools;
+pub mod study_reference_tools;
 mod research_session;
 pub mod public_search;
 pub mod outbound_mcp;
@@ -11,6 +13,7 @@ pub mod browser_tools;
 pub use research_session::ResearchSessionLease;
 pub mod study_workspace;
 pub mod study_workspace_tools;
+pub mod execution_availability;
 use tool_runtime::{ToolId,ToolSelection,LiteratureInvocation};
 mod scope;
 pub use scope::{ResearchScopeRequest,MAX_RESEARCH_SCOPE_ITEMS,MAX_RESEARCH_SCOPE_COLLECTIONS};
@@ -205,6 +208,18 @@ impl NativeResearchLease{
         let a=&self.authority;
         let r=LibraryReader::open(&a.host.root)?;
         let scope=a.scope.effective(&r)?;
+        // A known item ID outside the exact selected/collection scope is
+        // a definite local refusal before reads, review queues or mutation.
+        // Do not change the later post-commit scope checks (their outcome
+        // may already include a committed effect).
+        if let Some(id)=args.get("id").and_then(Value::as_str){
+            scope.ensure_id(id).map_err(|_|litshop_plugins::acp::native_research_denied())?;
+        }
+        if tool==ToolId::ExportBibliography{
+            if let Some(items)=args.get("items").and_then(Value::as_array){
+                for item in items{if let Some(id)=item.get("id").and_then(Value::as_str){scope.ensure_id(id).map_err(|_|litshop_plugins::acp::native_research_denied())?;}}
+            }
+        }
         match tool{
             ToolId::SearchLibrary=>{
                 let q=string(args,"query",1024)?;
@@ -347,7 +362,12 @@ impl ResearchWriteRequest{
             &&!a.cancelled.load(Ordering::Acquire)&&!a.host.faulted.load(Ordering::Acquire)&&a.write&&a.selection.contains(self.tool)
             &&a.live.try_lock().is_ok_and(|live|*live)
     }
-    pub fn apply(self,library:&mut Library)->Result<Value>{
+    pub fn apply(self,library:&mut Library)->Result<Value>{self.apply_guarded(library,&||true)}
+    /// Independent owner-dialog lifetime gate. Checked before any native
+    /// writer invocation and at the existing exact child commit fence.
+    /// A caller may never use it to extend the original lease/deadline.
+    pub fn apply_guarded(self,library:&mut Library,review_current:&dyn Fn()->bool)->Result<Value>{
+        if !review_current(){return Err(litshop_plugins::acp::native_research_denied());}
         let a=&self.authority;let l=a.live.lock().map_err(|_|anyhow!("authorization unavailable"))?;
         a.check(*l)?;ensure!(a.write&&a.selection.contains(self.tool)&&Instant::now()<self.deadline&&library.root()==a.host.root,"stale native write review");
         let reader=LibraryReader::open(&a.host.root)?;
@@ -374,11 +394,11 @@ impl ResearchWriteRequest{
         }else{ensure!(a.scope.is_library(),"creation requires whole-library approval");}
         ensure!(a.scope.effective(&reader)?.live_keys==final_scope.live_keys,"live collection scope changed before write");
         a.check(*l)?;
-        ensure!(Instant::now()<self.deadline,"native write review expired before apply");
+        if Instant::now()>=self.deadline||!review_current(){return Err(litshop_plugins::acp::native_research_denied());}
         let id=match self.edit{
             Edit::Note(text)=>{let id=self.id.context("review ID missing")?;library.add_note(&id,&text)?;id}
-            Edit::NoteText{note_id,sha,text}=>{let id=self.id.context("review ID missing")?;let(rev,digest)=self.expected.context("review missing")?;library.update_reviewed_agent_note_text(&id,rev,digest,&note_id,&sha,&text,&||!a.cancelled.load(Ordering::Acquire)&&Instant::now()<self.deadline&&a.check(*l).is_ok())?;id}
-            Edit::AnnotationComment{annotation_id,annotation_sha,attachment_id,version,sha,comment}=>{let id=self.id.context("review ID missing")?;let(rev,digest)=self.expected.context("review missing")?;library.update_reviewed_agent_annotation_comment(&id,rev,digest,&annotation_id,&annotation_sha,&attachment_id,version,&sha,&comment,&||!a.cancelled.load(Ordering::Acquire)&&Instant::now()<self.deadline&&a.check(*l).is_ok())?;id}
+            Edit::NoteText{note_id,sha,text}=>{let id=self.id.context("review ID missing")?;let(rev,digest)=self.expected.context("review missing")?;library.update_reviewed_agent_note_text(&id,rev,digest,&note_id,&sha,&text,&||review_current()&&!a.cancelled.load(Ordering::Acquire)&&Instant::now()<self.deadline&&a.check(*l).is_ok())?;id}
+            Edit::AnnotationComment{annotation_id,annotation_sha,attachment_id,version,sha,comment}=>{let id=self.id.context("review ID missing")?;let(rev,digest)=self.expected.context("review missing")?;library.update_reviewed_agent_annotation_comment(&id,rev,digest,&annotation_id,&annotation_sha,&attachment_id,version,&sha,&comment,&||review_current()&&!a.cancelled.load(Ordering::Acquire)&&Instant::now()<self.deadline&&a.check(*l).is_ok())?;id}
             Edit::Fields(title,meta)=>{let id=self.id.context("review ID missing")?;library.set_item_fields(&id,self.expected.unwrap().0,title.as_deref(),meta)?;id}
             Edit::Create(title,meta)=>library.create_with_metadata(&title,meta)?,
         };

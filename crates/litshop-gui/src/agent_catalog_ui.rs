@@ -154,7 +154,7 @@ fn candidate_review(review:&AgentCandidateReview,columns:usize)->Div{
     let candidate=review.candidate();
     let mut view=review_scroll("agent-catalog-probe-review")
         .child(review_row("agent.review-operation",i18n::text("agent.catalog.review-operation"),columns))
-        .child(review_row("agent.program",&candidate.program.to_string_lossy(),columns))
+        .child(review_list("agent.program",&agent_review_view::path_review_text(&candidate.program.to_string_lossy()),columns))
         .child(review_row("agent.review-sha256",review.program_sha256(),columns))
         .child(review_list("agent.args",&review_lines(&candidate.args),columns))
         .child(review_list("agent.catalog.review-version-args",&review_lines(&candidate.version_args),columns))
@@ -163,10 +163,10 @@ fn candidate_review(review:&AgentCandidateReview,columns:usize)->Div{
         view=view.child(review_list("agent.catalog.review-fallback-args",&review_lines(args),columns));
     }
     if let Some(path)=&candidate.codex_path{
-        view=view.child(review_row("agent.catalog.review-codex-path",&path.to_string_lossy(),columns));
+        view=view.child(review_list("agent.catalog.review-codex-path",&agent_review_view::path_review_text(&path.to_string_lossy()),columns));
     }
     for (path,hash) in review.auxiliary_hashes(){
-        view=view.child(review_row("agent.catalog.review-auxiliary",&path.to_string_lossy(),columns))
+        view=view.child(review_list("agent.catalog.review-auxiliary",&agent_review_view::path_review_text(&path.to_string_lossy()),columns))
             .child(review_row("agent.review-sha256",&hash,columns));
     }
     div().min_w_0().child(view)

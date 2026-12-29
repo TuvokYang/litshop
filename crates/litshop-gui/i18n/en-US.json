@@ -1,4 +1,64 @@
 {
+  "feedback.dismiss": {
+    "compact": "Close",
+    "full": "Dismiss message"
+  },
+  "pdf.external.browse": {
+    "compact": "Browse",
+    "full": "Choose a PDF destination"
+  },
+  "pdf.external.save": {
+    "compact": "Save",
+    "full": "Save annotated PDF as a new file"
+  },
+  "pdf.external.save-as": {
+    "compact": "Save",
+    "full": "Save annotated PDF as a new file"
+  },
+  "pdf.external.open": {
+    "compact": "External",
+    "full": "Open an independent read-only PDF in an external reader"
+  },
+  "pdf.external.source": {
+    "compact": "Source",
+    "full": "Open current PDF source as a read-only copy"
+  },
+  "pdf.external.marked": {
+    "compact": "Annotated",
+    "full": "Open a read-only PDF with stored annotations"
+  },
+  "pdf.external.warning": {
+    "compact": "Read-only",
+    "full": "Read-only copy. Save edits as a separate file; nothing is imported."
+  },
+  "pdf.external.annotation-count": {
+    "compact": "Marks",
+    "full": "{included} annotations included · {omitted} omitted"
+  },
+  "pdf.external.cancel": {
+    "compact": "Cancel",
+    "full": "Cancel external viewing"
+  },
+  "pdf.external.destination": {
+    "compact": "Path",
+    "full": "Choose a new PDF destination"
+  },
+  "pdf.external.outside": {
+    "compact": "Outside",
+    "full": "Save outside the managed literature library"
+  },
+  "pdf.external.no-overwrite": {
+    "compact": "Exists",
+    "full": "A file already exists; choose a new PDF name"
+  },
+  "pdf.external.busy": {
+    "compact": "Busy",
+    "full": "Wait for the current PDF operation"
+  },
+  "pdf.external.preparing": {
+    "compact": "Prepare",
+    "full": "Preparing verified read-only copy"
+  },
   "reader.annotation.stale": {
     "compact": "Stale",
     "full": "The PDF source changed. Reopen it before saving an annotation."
@@ -2747,6 +2807,14 @@
   "dynamic.recovery.organization-issue": {
     "compact": "Info",
     "full": "\nOrganization issue: {error}"
+  },
+  "dynamic.recovery.membership-evidence": {
+    "compact": "Info",
+    "full": "\nHistorical membership: {groups} groups from {items} verified live items. See report for hints; not current definitions."
+  },
+  "recovery.membership-evidence-incomplete": {
+    "compact": "Info",
+    "full": "\nMembership evidence incomplete; inspect the local report."
   },
   "dynamic.recovery.pdfium-unavailable": {
     "compact": "Info",
@@ -6711,6 +6779,10 @@
     "compact": "Settings",
     "full": "Agent settings"
   },
+  "agent.add-agent": {
+    "compact": "Add",
+    "full": "Add or install an Agent"
+  },
   "agent.choose": {
     "compact": "Connect",
     "full": "Choose and connect an Agent"
@@ -6806,6 +6878,10 @@
   "agent.message": {
     "compact": "Message",
     "full": "Type a message"
+  },
+  "agent.latest": {
+    "compact": "Latest",
+    "full": "Scroll to the latest message"
   },
   "agent.cancelled": {
     "compact": "Cancel",
@@ -7257,7 +7333,7 @@
   },
   "research.card.denied": {
     "compact": "Denied",
-    "full": "Denied or not disclosed"
+    "full": "Refused locally before execution or disclosure"
   },
   "research.card.uncertain": {
     "compact": "Uncertain",
@@ -7699,6 +7775,30 @@
     "compact": "Blocked",
     "full": "Unavailable under current overall permissions"
   },
+  "agent.settings.mxc-execution": {
+    "compact": "Execution",
+    "full": "MXC execution"
+  },
+  "agent.settings.mxc-network": {
+    "compact": "Network",
+    "full": "Execution network"
+  },
+  "agent.settings.mxc-not-packaged": {
+    "compact": "Unavailable",
+    "full": "MXC runtime is not packaged in this build. Native sandbox acceptance is required."
+  },
+  "agent.settings.mxc-security-hold": {
+    "compact": "Blocked",
+    "full": "Windows PSEC security acceptance is pending. Program execution is disabled; no fallback."
+  },
+  "agent.settings.mxc-unsupported": {
+    "compact": "Unsupported",
+    "full": "No accepted MXC backend for this platform."
+  },
+  "agent.settings.mxc-network-blocked": {
+    "compact": "Disabled",
+    "full": "Network execution requires a separate accepted backend and explicit authorization. It is not enabled."
+  },
   "agent.settings.tool-note": {
     "compact": "Ceiling",
     "full": "Tool limits, not field secrecy. Each session requires approval. Metadata or new-item tags also require the tag tool."
@@ -7722,6 +7822,70 @@
   "agent.tool.edit-annotation": {
     "compact": "Comment",
     "full": "Edit annotation comment only"
+  },
+  "agent.tool.reference-candidates": {
+    "compact": "Candidates",
+    "full": "Read selected reference candidates"
+  },
+  "agent.tool.reference-link": {
+    "compact": "Link",
+    "full": "Link selected reference"
+  },
+  "agent.tool.reference-replace": {
+    "compact": "Replace",
+    "full": "Replace reference preserving history"
+  },
+  "research.references.scope": {
+    "compact": "Candidates",
+    "full": "Selected reference candidates and terminal scope"
+  },
+  "research.references.action": {
+    "compact": "Reference",
+    "full": "Review project reference change"
+  },
+  "research.references.committed": {
+    "compact": "Committed",
+    "full": "Reference committed; fresh project authorization required"
+  },
+  "agent.tool.checkpoints": {
+    "compact": "Progress",
+    "full": "Read task research checkpoints"
+  },
+  "agent.tool.checkpoint-add": {
+    "compact": "Checkpoint",
+    "full": "Append reviewed research checkpoint"
+  },
+  "agent.tool.todo-list": {
+    "compact": "TODO",
+    "full": "List shared research tasks"
+  },
+  "agent.tool.todo-task": {
+    "compact": "Task",
+    "full": "Read exact research task"
+  },
+  "agent.tool.todo-history": {
+    "compact": "History",
+    "full": "Read append-only attempt history"
+  },
+  "agent.tool.todo-add": {
+    "compact": "Add",
+    "full": "Propose pending research task"
+  },
+  "agent.tool.todo-update": {
+    "compact": "Edit",
+    "full": "Propose pending task update"
+  },
+  "agent.tool.todo-invalidate": {
+    "compact": "Invalid",
+    "full": "Mark research task invalid"
+  },
+  "research.todo.scope": {
+    "compact": "TODO",
+    "full": "Shared research TODO scope"
+  },
+  "research.todo.action": {
+    "compact": "TODO",
+    "full": "Review shared TODO change"
   },
   "agent.tool.citation-metadata": {
     "compact": "Citation",
@@ -8743,6 +8907,10 @@
     "compact": "Once",
     "full": "Open selected library once without changing the default"
   },
+  "library.transfer.nested-target": {
+    "compact": "Location",
+    "full": "Choose a separate library directory, not one inside an existing library."
+  },
   "library.transfer.path": {
     "compact": "Target",
     "full": "Absolute library directory"
@@ -8798,6 +8966,10 @@
   "study.task.add": {
     "compact": "Add",
     "full": "Add research task"
+  },
+  "study.task.checkpoint": {
+    "compact": "Checkpoint",
+    "full": "Research progress checkpoint"
   },
   "study.task.history": {
     "compact": "History",
@@ -9254,5 +9426,9 @@
   "research.card.more-text": {
     "full": "More text available",
     "compact": "More"
+  },
+  "research.card.withheld": {
+    "compact": "Withheld",
+    "full": "Result not disclosed; the tool may already have executed or committed changes."
   }
 }

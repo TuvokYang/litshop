@@ -974,6 +974,65 @@ class ExportTranslation {
   setLocation(uri){const spec=uriSpec(uri);if(typeof spec!=='string'||!spec.startsWith('lit-output://')||!outputGrants.has(spec.slice(13)))throw Error('Native export location requires explicit output proposal');this.location=spec;}
   async translate(){if(!this.format||!this.items.length)throw Error('Select native format and items first');try{this.string=(await bridge('citation.export',{ids:this.items,format:this.format})).text;if(this.location)await FileAPI.putContentsAsync(this.location,this.string);}catch(e){const fn=this.handlers.get('done');if(fn)await fn(this,false);throw e;}const fn=this.handlers.get('done');if(fn)await fn(this,true);return true;}
 }
+// Native CSL Quick Copy. The upstream synchronous bibliography method is
+// available only for the exact explicitly granted startup snapshot. Other
+// current item sets use the clearly named asynchronous extension.
+const quickCopyStyles=new Map(),quickCopySnapshots=new Map();
+function quickCopyValue(value){
+  if(!value||typeof value.text!=='string'||typeof value.html!=='string'||
+      Buffer.byteLength(JSON.stringify(value))>128*1024)throw Error('Invalid native Quick Copy output');
+  return Object.freeze({text:value.text,html:value.html});
+}
+function quickCopyItems(items){
+  if(!Array.isArray(items)||!items.length||items.length>32)throw Error('Quick Copy requires 1–32 saved items');
+  const seen=new Set(),exact=[];
+  for(const item of items){
+    if(!(item instanceof Item)||!item.isRegularItem()||item._new||!item.nativeID||objects.get(item.nativeID)!==item||
+       item._dirty.size||item._saving||!Number.isSafeInteger(item.version)||item.version<1||seen.has(item.nativeID))throw Error('Quick Copy requires distinct clean current bibliographic items');
+    seen.add(item.nativeID);exact.push({id:item.nativeID,revision:item.version});
+  }
+  return exact;
+}
+function quickCopyStyle(format){
+  if(typeof format!=='string'||!format.startsWith('bibliography=')||format.length>512)throw Error('Explicit bundled bibliography format required');
+  const id=format.slice('bibliography='.length);
+  if(!quickCopyStyles.has(id))throw Error('Unavailable or unauthorized bundled Quick Copy style');
+  return id;
+}
+function installQuickCopy(host){
+  quickCopyStyles.clear();quickCopySnapshots.clear();
+  for(const s of host?.citationStyles||[]){
+    if(!s||typeof s.styleID!=='string'||!/^https?:\/\/www\.zotero\.org\/styles\/(apa|ieee)$/.test(s.styleID)||typeof s.title!=='string'||!s.title||s.title.length>256||
+       s.hasBibliography!==true||quickCopyStyles.has(s.styleID)||quickCopyStyles.size>=2)throw Error('Invalid host Quick Copy style catalog');
+    quickCopyStyles.set(s.styleID,Object.freeze({styleID:s.styleID,title:s.title,hasBibliography:true}));
+  }
+  for(const row of host?.quickCopySnapshot||[]){
+    if(!row||!quickCopyStyles.has(row.styleID)||quickCopySnapshots.has(row.styleID)||quickCopySnapshots.size>=2)throw Error('Invalid host Quick Copy snapshot');
+    const exact=quickCopyItems(selected);
+    if(JSON.stringify(row.items)!==JSON.stringify(exact))throw Error('Quick Copy snapshot differs from reviewed selection');
+    quickCopySnapshots.set(row.styleID,Object.freeze({items:JSON.stringify(exact),bibliography:quickCopyValue(row.output?.bibliography),citation:quickCopyValue(row.output?.citation)}));
+  }
+}
+const Styles=Object.freeze({
+  getVisible(){if(!quickCopyStyles.size)throw Error('Citation style permission unavailable');return [...quickCopyStyles.values()].map(style=>({...style}));},
+  get(styleID){if(typeof styleID!=='string')throw Error('Expected bundled style identity');const s=quickCopyStyles.get(styleID);return s?{...s}:false;}
+});
+const QuickCopy=Object.freeze({
+  getContentFromItems(items,format,callback=null,asCitation=false){
+    if(callback!==null&&callback!==undefined||typeof asCitation!=='boolean')throw Error('Only synchronous bibliography/citation mode supported; no translator callback');
+    const id=quickCopyStyle(format),exact=quickCopyItems(items),snapshot=quickCopySnapshots.get(id);
+    if(!snapshot||snapshot.items!==JSON.stringify(exact))throw Error('Quick Copy startup snapshot unavailable for this set; await getContentFromItemsAsync');
+    const value=asCitation?snapshot.citation:snapshot.bibliography;
+    return {...value};
+  },
+  async getContentFromItemsAsync(items,format,asCitation=false){
+    if(typeof asCitation!=='boolean')throw Error('Expected citation mode flag');
+    const id=quickCopyStyle(format),exact=quickCopyItems(items);
+    const result=await bridge('citation.quickCopy',{items:exact,styleID:id,asCitation});
+    if(JSON.stringify(quickCopyItems(items))!==JSON.stringify(exact))throw Error('Quick Copy item changed while rendering');
+    return {...quickCopyValue(result)};
+  }
+});
 const Tabs=Object.freeze({
   get selectedID(){return uiSelected;},
   getTab(id){const t=uiTabs.get(String(id));if(!t)return null;return Object.freeze({id:t.id,type:t.type,data:Object.freeze({itemID:legacy?t.item.numericId:t.item.nativeID})});}
@@ -1179,7 +1238,7 @@ async function invokeMenu(params){
   throw Error('Menu result must be a bounded scalar');
 }
 const Zotero=Object.freeze({
-  version:'lit-compat-api-1',MenuManager,ItemTreeManager,ItemPaneManager,Item,Items,Collections,Tags,Search,CreatorTypes,ItemTypes,ItemFields,File:FileAPI,HTTP,Prefs,Reader,Notes,initializationPromise:Promise.resolve(),Translate:Object.freeze({Export:ExportTranslation}),
+  version:'lit-compat-api-1',MenuManager,ItemTreeManager,ItemPaneManager,Item,Items,Collections,Tags,Search,CreatorTypes,ItemTypes,ItemFields,File:FileAPI,HTTP,Prefs,Reader,Notes,Styles,QuickCopy,Schema:Object.freeze({schemaUpdatePromise:Promise.resolve()}),initializationPromise:Promise.resolve(),Translate:Object.freeze({Export:ExportTranslation}),
   Utilities:Object.freeze({...dataUtilities,trim:s=>boundedUtilityString(s,256*1024).trim(),trimInternal:s=>String(s).replace(/\s+/g,' ').trim(),removeDiacritics:s=>String(s).normalize('NFD').replace(/[\u0300-\u036f]/g,''),cleanAuthor(name,role='author',comma=false){let firstName='',lastName=String(name).trim();if(comma&&lastName.includes(',')){[lastName,firstName]=lastName.split(',',2).map(s=>s.trim());}else if(lastName.includes(' ')){const words=lastName.split(/\s+/);lastName=words.pop();firstName=words.join(' ');}return{firstName,lastName,creatorType:role};}}),
   Promise:Object.freeze({delay(ms){if(!Number.isFinite(ms)||ms<0||ms>5000)throw Error('Delay exceeds bounded runtime');return new Promise(resolve=>setTimeout(resolve,ms));}}),
   DB:Object.freeze({queryAsync(){throw Error('Arbitrary SQL denied; use typed Item APIs');},executeTransaction(){throw Error('Multi-item arbitrary transaction not supported; use Item.saveTx');}}),
@@ -1321,6 +1380,7 @@ async function start(params){
   lifecycleKind=params.lifecycle?.kind||'startup';
   for(const col of params.hostContext?.collections||[])cacheCollection(col);
   selected=(params.hostContext?.selection||[]).map(materialize);
+  installQuickCopy(params.hostContext);
   for(const c of params.hostContext?.childNotes||[])materialize(c);
   selectedCollection=params.hostContext?.selectedCollection||null;
   resources=new Map((params.hostContext?.resources||[]).map(r=>[r.id,r]));

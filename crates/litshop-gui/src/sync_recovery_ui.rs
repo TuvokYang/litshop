@@ -136,6 +136,15 @@ impl IndependentRecoveryView {
         if let Some(issue) = self.authority.organization_issue.as_ref() {
             s.push_str(&crate::i18n::format_text("dynamic.recovery.organization-issue",&[("error",format!("{issue}"))]));
         }
+        if let Some(evidence)=self.authority.historical_membership_evidence.as_ref() {
+            s.push_str(&crate::i18n::format_text("dynamic.recovery.membership-evidence",&[
+                ("groups",evidence.groups.len().to_string()),
+                ("items",evidence.verified_live_units.to_string()),
+            ]));
+            if !evidence.evidence_complete {
+                s.push_str(crate::i18n::text("recovery.membership-evidence-incomplete"));
+            }
+        }
         for (id, issue) in self.authority.failures.iter().take(2000) {
             s.push_str(&format!("\n{id}: {issue}"));
         }

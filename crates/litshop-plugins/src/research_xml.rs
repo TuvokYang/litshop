@@ -42,6 +42,10 @@ pub const XML_RESEARCH_TOOLS: &[&str] = &[
     "list_selected_browser_page","read_selected_browser_page",
     "get_citation_metadata","export_bibliography",
     "list_item_children","update_note_text","update_annotation_comment",
+    "list_study_tasks","get_study_task","list_study_task_history",
+    "add_study_task","update_study_task","invalidate_study_task",
+    "list_study_reference_candidates","link_study_reference","replace_study_reference",
+    "list_study_task_checkpoints","append_study_task_checkpoint",
 ];
 pub fn is_xml_research_tool(name: &str) -> bool { XML_RESEARCH_TOOLS.contains(&name) }
 
@@ -197,7 +201,7 @@ pub fn parse_tool_call(response: &str, allowed: &[&str]) -> Result<Option<XmlToo
         "read_reviewed_mcp_resource"=>&["selection_id"],
         "list_selected_browser_page"=>&[],
         "read_selected_browser_page"=>&["offset","max_bytes"],
-        _=>crate::workspace_wire::allowed_keys(name).context("unsupported XML tool")?,
+        _=>crate::reference_wire::allowed_keys(name).or_else(||crate::todo_wire::allowed_keys(name)).or_else(||crate::workspace_wire::allowed_keys(name)).context("unsupported XML tool")?,
     };
     ensure!(obj.keys().all(|key|allowed_keys.contains(&key.as_str())), "unknown XML tool argument property");
     // Mirror the restricted native schema's overlapping tags field. The
@@ -215,6 +219,8 @@ pub fn parse_tool_call(response: &str, allowed: &[&str]) -> Result<Option<XmlToo
     if crate::public_search_wire::is_public_search_tool(name) {
         crate::public_search_wire::validate(&arguments)?;
     }
+    if crate::reference_wire::is_reference_tool(name){crate::reference_wire::parse(name,&arguments)?;}
+    if crate::todo_wire::is_todo_tool(name){crate::todo_wire::parse(name,&arguments)?;}
     if crate::external_tool_wire::is_external_tool(name){crate::external_tool_wire::validate(name,&arguments)?;}
     Ok(Some(XmlToolCall{name:name.into(),id:id.into(),arguments}))
 }

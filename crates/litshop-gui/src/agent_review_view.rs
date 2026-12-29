@@ -13,6 +13,8 @@ const FIELDS: &[(&str,&str)] = &[
     ("wire","research.card.wire"),
     ("research_scope","research.scope.review"),
     ("project_scope","research.project.review"),
+    ("todo_scope","research.todo.scope"),
+    ("reference_candidate_scope","research.references.scope"),
     ("workspace_scope","workspace.review.scope"),
     ("public_search_scope","research.public.scope"),
     ("outbound_mcp_scope","research.mcp.scope"),
@@ -20,6 +22,7 @@ const FIELDS: &[(&str,&str)] = &[
     ("name","agent.profile-name"),
     ("revision","agent.review-revision"),
     ("program","agent.program"),
+    ("auxiliary_hashes","agent.catalog.review-auxiliary"),
     ("sha256","agent.review-sha256"),
     ("args","agent.args"),
     ("cwd","agent.cwd"),
@@ -42,6 +45,7 @@ struct Field {
     key:String,
     label:Option<&'static str>,
     exact:String,
+    readable:Option<String>,
 }
 
 // Serialize each field value so strings, null, empty arrays, empty strings,
@@ -67,20 +71,52 @@ pub(super) fn exact_json(value:&Value)->String {
     out
 }
 
+/// A known native path is not arbitrary JSON or argv. Show ordinary DOS/
+/// UNC spelling and literal separators if every character is visible.
+/// Unusual/invisible paths retain the exact JSON/escaped review instead.
+pub(super) fn readable_path(value:&str)->Option<String>{
+    if value.is_empty(){return None;}
+    let text=crate::path_display::visible_text(value);
+    (approval_visible(&text)==text.replace('\\',"\\\\")).then_some(text)
+}
+pub(super) fn path_review_text(value:&str)->String{
+    readable_path(value).unwrap_or_else(||approval_visible(value))
+}
+fn readable_field(key:&str,value:&Value)->Option<String>{
+    match key{
+        "program"|"cwd"|"managed_workspace"=>readable_path(value.as_str()?),
+        "auxiliary_hashes"=>{
+            let paths=value.as_array()?;
+            if paths.is_empty(){return None;}
+            let mut lines=Vec::new();
+            for row in paths{
+                let pair=row.as_array()?;
+                if pair.len()!=2{return None;}
+                let path=readable_path(pair[0].as_str()?)?;
+                let hash=pair[1].as_str()?;
+                if hash.len()!=64||!hash.bytes().all(|b|b.is_ascii_hexdigit()){return None;}
+                lines.push(format!("{path}\n{hash}"));
+            }
+            Some(lines.join("\n"))
+        }
+        _=>None,
+    }
+}
+
 fn fields(text:&str)->Option<Vec<Field>>{
     let document:Value=serde_json::from_str(text).ok()?;
     let obj=document.as_object()?;
     let mut rows=Vec::with_capacity(obj.len());
     for &(key,label) in FIELDS {
         if let Some(value)=obj.get(key){
-            rows.push(Field{key:key.to_owned(),label:Some(label),exact:exact_json(value)});
+            rows.push(Field{key:key.to_owned(),label:Some(label),exact:exact_json(value),readable:readable_field(key,value)});
         }
     }
     // Do not discard fields introduced by a future schema, including extension
     // keys. Render their exact escaped key rather than an ambiguous translation.
     for (key,value) in obj {
         if !FIELDS.iter().any(|&(known,_)|known==key){
-            rows.push(Field{key:key.clone(),label:None,exact:exact_json(value)});
+            rows.push(Field{key:key.clone(),label:None,exact:exact_json(value),readable:None});
         }
     }
     Some(rows)
@@ -129,7 +165,7 @@ pub(super) fn render(text:&str,floating:bool)->Div {
                     .child(div().text_xs().text_color(rgb(MUTED)).flex_shrink_0().min_w_0().flex().flex_col()
                         .when(!stacked,|d|d.w(px(136.)))
                         .children(lines(&label,if stacked{columns}else{18}).into_iter().map(|l|div().child(l))))
-                    .child(value_view(&row.exact,columns).flex_1());
+                    .child(value_view(row.readable.as_deref().unwrap_or(&row.exact),columns).flex_1());
                 container=container.child(field);
             }
         }
@@ -180,6 +216,26 @@ mod tests {
         assert!(shown.contains("\\udb40\\udc01"));
         assert_eq!(serde_json::from_str::<Value>(&shown).unwrap(),original);
         assert!(fields("invalid").is_none());
+    }
+    #[test]
+    fn exact_launch_path_has_readable_projection_without_mutating_json_or_argv(){
+        let raw=r"\\?\E:\tools\agy.exe";
+        let payload=json!({"program":raw,"cwd":r"C:\work","args":[raw],
+            "auxiliary_hashes":[[raw,"a".repeat(64)]],"profile_prompt":"line\ntext"});
+        let original=payload.to_string();
+        let rows=fields(&original).unwrap();
+        let program=rows.iter().find(|r|r.key=="program").unwrap();
+        #[cfg(windows)]
+        assert_eq!(program.readable.as_deref(),Some(r"E:\tools\agy.exe"));
+        #[cfg(not(windows))]
+        assert_eq!(program.readable.as_deref(),Some(raw));
+        assert_eq!(serde_json::from_str::<Value>(&program.exact).unwrap(),json!(raw));
+        assert!(rows.iter().find(|r|r.key=="args").unwrap().readable.is_none());
+        assert!(rows.iter().find(|r|r.key=="auxiliary_hashes").unwrap().readable.is_some());
+        assert!(readable_path("path\u{202e}hidden").is_none());
+        let reconstructed:serde_json::Map<String,Value>=rows.into_iter().map(|r|
+            (r.key,serde_json::from_str(&r.exact).unwrap())).collect();
+        assert_eq!(Value::Object(reconstructed),payload);
     }
     #[test]
     fn visual_chunking_retains_every_character(){

@@ -57,3 +57,47 @@ fn exports_cannot_write_into_any_authoritative_unit_or_symlink_alias() -> Result
     l.verify_unit(&b)?;
     Ok(())
 }
+
+#[test]
+fn read_only_pdf_versions_are_exact_unique_non_capture_copies()->Result<()> {
+    let t=tempdir()?;
+    let mut lib=Library::open(t.path().join("library"))?;
+    let id=lib.create("PDF viewer")?;
+    let original=t.path().join("original.pdf");
+    let display=t.path().join("display.pdf");
+    fs::write(&original,b"%PDF-1.7\noriginal fixture")?;
+    fs::write(&display,b"%PDF-1.7\nseparate display fixture")?;
+    lib.add_attachment(&id,&original)?;
+    let a=lib.load(&id)?.attachments[0].clone();
+    lib.add_delta(&id,&a.id,&display)?;
+    let executable=t.path().join("not-a-pdf.cmd");
+    fs::write(&executable,b"not a PDF")?;
+    lib.add_delta(&id,&a.id,&executable)?;
+    let before=lib.load(&id)?;
+    let d=&before.deltas[0];
+    let unsafe_name=&before.deltas[1];
+    let folder=lib.root().join("exports").join("viewer-copies");
+    let first=lib.open_readonly_pdf_version(&id,&a.id,a.version,None,&a.sha256,a.size,&folder)?;
+    let second=lib.open_readonly_pdf_version(&id,&a.id,a.version,None,&a.sha256,a.size,&folder)?;
+    let delta=lib.open_readonly_pdf_version(&id,&a.id,a.version,Some(&d.id),&d.sha256,d.size,&folder)?;
+    assert_ne!(first,second);
+    assert_ne!(first,delta);
+    assert!(first.starts_with(&folder.canonicalize()?));
+    assert_eq!(fs::read(&first)?,fs::read(&original)?);
+    assert_eq!(fs::read(&delta)?,fs::read(&display)?);
+    for path in [&first,&second,&delta]{assert!(fs::metadata(path)?.permissions().readonly());}
+    assert!(lib.open_readonly_pdf_version(&id,&a.id,a.version+1,None,&a.sha256,a.size,&folder).is_err());
+    assert!(lib.open_readonly_pdf_version(&id,&a.id,a.version,Some(&d.id),&a.sha256,a.size,&folder).is_err());
+    assert!(lib.open_readonly_pdf_version(&id,&a.id,a.version,Some(&unsafe_name.id),&unsafe_name.sha256,unsafe_name.size,&folder).is_err());
+    assert!(lib.open_readonly_pdf_version(&id,&a.id,a.version,None,&a.sha256,a.size,&lib.unit_path(&id)?.join("forbidden")).is_err());
+    // Even viewers that ignore permissions can only alter independent copies.
+    #[allow(clippy::permissions_set_readonly_false)]
+    {let mut permissions=fs::metadata(&first)?.permissions();permissions.set_readonly(false);fs::set_permissions(&first,permissions)?;}
+    fs::write(&first,b"external copy changed")?;
+    assert_eq!(lib.load(&id)?,before);
+    lib.verify_unit(&id)?;
+    assert_eq!(fs::read(lib.verified_attachment_path(&id,&a.id)?)?,fs::read(&original)?);
+    assert_eq!(fs::read(lib.verified_delta_path(&id,&d.id)?)?,fs::read(&display)?);
+    assert!(!lib.root().join("ExternalEdits").exists());
+    Ok(())
+}

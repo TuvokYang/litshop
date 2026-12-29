@@ -6,6 +6,8 @@ use super::*;
 use litshop_research::{
     study_project::{ReferenceStatus, StudyProject, StudySnapshot},
     study_tools::StudyToolReview,
+    study_todo_tools::StudyTodoReview,
+    study_reference_tools::{StudyReferenceReview,StudyReferenceCommitNotice},
     study_workspace_tools::StudyWorkspaceToolReview,
     ResearchGrantReview, ResearchHost, ResearchSessionLease,
 };
@@ -36,6 +38,8 @@ pub(super) struct SessionReview{
     literature:Option<ResearchGrantReview>,
     project:Option<StudyToolReview>,
     workspace:Option<StudyWorkspaceToolReview>,
+    todo:Option<StudyTodoReview>,
+    references:Option<StudyReferenceReview>,
     public:Option<litshop_research::public_search::PublicSearchReview>,
     mcp:Option<litshop_research::outbound_mcp::OutboundMcpReview>,
     browser:Option<litshop_research::browser_tools::BrowserToolReview>,
@@ -48,6 +52,8 @@ impl SessionReview{
         let mut defs=self.literature.as_ref().map(ResearchGrantReview::tool_definitions).unwrap_or_default();
         if let Some(project)=&self.project {defs.extend_from_slice(project.tool_definitions());}
         if let Some(workspace)=&self.workspace {defs.extend_from_slice(workspace.tool_definitions());}
+        if let Some(todo)=&self.todo {defs.extend_from_slice(todo.tool_definitions());}
+        if let Some(references)=&self.references{defs.extend_from_slice(references.tool_definitions());}
         if self.public.is_some(){defs.push(litshop_research::public_search::definition());}
         if let Some(g)=&self.mcp{defs.extend_from_slice(g.tool_definitions());}
         if let Some(g)=&self.browser{defs.extend_from_slice(g.tool_definitions());}
@@ -83,6 +89,10 @@ impl SessionReview{
     pub(super) fn owner_mcp(&self)->Option<Value>{self.mcp.as_ref().map(|g|g.owner_scope().clone())}
     pub(super) fn has_browser(&self)->bool{self.browser.is_some()}
     pub(super) fn owner_browser(&self)->Result<Option<Value>>{self.browser.as_ref().map(browser_review::owner_scope).transpose()}
+    pub(super) fn has_references(&self)->bool{self.references.is_some()}
+    pub(super) fn owner_references(&self)->Option<Value>{self.references.as_ref().map(|g|g.owner_scope().clone())}
+    pub(super) fn has_todo(&self)->bool{self.todo.is_some()}
+    pub(super) fn owner_todo(&self)->Option<Value>{self.todo.as_ref().map(|g|g.owner_scope().clone())}
     pub(super) fn has_workspace(&self)->bool{self.workspace.is_some()}
     pub(super) fn approve(self,host:Option<&ResearchHost>)->Result<ResearchSessionLease>{
         anyhow::ensure!(self.workspace.is_none(),i18n::text("workspace.review.required"));
@@ -98,6 +108,14 @@ impl SessionReview{
         self.approve_with_capability_reviewers(host,reviewer,public_reviewer,mcp_reviewer,None)
     }
     pub(super) fn approve_with_capability_reviewers(self,host:Option<&ResearchHost>,reviewer:Option<workspace_review_ui::WorkspaceReviewer>,public_reviewer:Option<workspace_review_ui::PublicReviewer>,mcp_reviewer:Option<workspace_review_ui::McpReviewer>,browser_reviewer:Option<browser_review::BrowserReviewer>)->Result<ResearchSessionLease>{
+        self.approve_with_todo_reviewer(host,reviewer,public_reviewer,mcp_reviewer,browser_reviewer,None)
+    }
+    pub(super) fn approve_with_todo_reviewer(self,host:Option<&ResearchHost>,reviewer:Option<workspace_review_ui::WorkspaceReviewer>,public_reviewer:Option<workspace_review_ui::PublicReviewer>,mcp_reviewer:Option<workspace_review_ui::McpReviewer>,browser_reviewer:Option<browser_review::BrowserReviewer>,todo_reviewer:Option<workspace_review_ui::ExternalReviewer>)->Result<ResearchSessionLease>{
+        self.approve_with_reference_reviewers(host,reviewer,public_reviewer,mcp_reviewer,browser_reviewer,todo_reviewer,None,None)
+    }
+    pub(super) fn approve_with_reference_reviewers(self,host:Option<&ResearchHost>,reviewer:Option<workspace_review_ui::WorkspaceReviewer>,public_reviewer:Option<workspace_review_ui::PublicReviewer>,mcp_reviewer:Option<workspace_review_ui::McpReviewer>,browser_reviewer:Option<browser_review::BrowserReviewer>,todo_reviewer:Option<workspace_review_ui::ExternalReviewer>,reference_reviewer:Option<workspace_review_ui::ExternalReviewer>,commit_observer:Option<mpsc::Sender<StudyReferenceCommitNotice>>)->Result<ResearchSessionLease>{
+
+
         // Consume each exact review before constructing one dispatch
         // authority. A failed later approval leaves no externally usable
         // lease. Workspace root lock is retained by the provider, never
@@ -111,7 +129,18 @@ impl SessionReview{
         let public=self.public.map(|g|{let callback=public_reviewer.context(i18n::text("research.public.required"))?;g.approve(true,move|r|callback(r))}).transpose()?;
         let mcp=self.mcp.map(|g|{let callback=mcp_reviewer.context(i18n::text("research.mcp.required"))?;g.approve(true,move|r|callback(r))}).transpose()?;
         let browser=self.browser.map(|g|{let callback=browser_reviewer.context(i18n::text("research.browser.required"))?;g.approve(true,move|r|callback(r))}).transpose()?;
-        ResearchSessionLease::with_capabilities(literature,project,workspace,public,mcp,browser)
+        let todo=self.todo.map(|g|{
+            let writes=g.tool_names().iter().any(|n|litshop_plugins::agent_profiles::TODO_WRITE_TOOLS.contains(&n.as_str()));
+            anyhow::ensure!(!writes||todo_reviewer.is_some(),"TODO write review unavailable");
+            g.approve(true,move|r|match &todo_reviewer{Some(callback)=>callback(r.session_label(),r.payload().clone(),r.deadline()),None=>Ok(false)})
+        }).transpose()?;
+        let references=self.references.map(|g|{
+            let writes=g.tool_names().iter().any(|n|litshop_plugins::agent_profiles::REFERENCE_WRITE_TOOLS.contains(&n.as_str()));
+            anyhow::ensure!(!writes||(reference_reviewer.is_some()&&commit_observer.is_some()),"Reference write review unavailable");
+            g.approve(true,move|r|match &reference_reviewer{Some(callback)=>callback(r.session_label(),r.payload().clone(),r.deadline()),None=>Ok(false)},
+                move|notice|{if let Some(tx)=&commit_observer{let _=tx.send(notice);}})
+        }).transpose()?;
+        ResearchSessionLease::with_references(literature,project,workspace,public,mcp,browser,todo,references)
     }
 }
 
@@ -191,7 +220,7 @@ impl GrantPreparation {
         let scope=self.binding.scope;
         let context=&self.binding.context;
         let label=format!("Research {}",self.binding.local_id);
-        let mut combined=SessionReview{mode,binding:self.binding.project.clone(),public_context:self.binding.public_context.clone(),mcp_selections:self.binding.mcp_selections.clone(),mcp_context:self.binding.mcp_context.clone(),browser_share:self.binding.browser_share.clone(),browser_context:self.binding.browser_context.clone(),literature:None,project:None,workspace:None,public:None,mcp:None,browser:None,prompt:String::new(),project_disclosure:None,workspace_disclosure:None};
+        let mut combined=SessionReview{mode,binding:self.binding.project.clone(),public_context:self.binding.public_context.clone(),mcp_selections:self.binding.mcp_selections.clone(),mcp_context:self.binding.mcp_context.clone(),browser_share:self.binding.browser_share.clone(),browser_context:self.binding.browser_context.clone(),literature:None,project:None,workspace:None,todo:None,references:None,public:None,mcp:None,browser:None,prompt:String::new(),project_disclosure:None,workspace_disclosure:None};
         if let Some(provider)=self.binding.public_search{
             anyhow::ensure!(profile.allows_research(mode.write(),mode.xml(),false)&&profile.tool_ceiling().contains(litshop_research::public_search::TOOL_NAME),i18n::text("agent.settings.policy-denied"));
             combined.public=Some(litshop_research::public_search::PublicSearchReview::prepare(provider,&label)?);
@@ -240,6 +269,24 @@ impl GrantPreparation {
                     "mutations_require_separate_review":true
                 }));
                 combined.workspace=Some(workspace);
+            }
+            let todo_names=litshop_research::study_todo_tools::study_todo_tool_registry().iter()
+                .filter(|d|(!d.requires_write||mode.write())&&profile.tool_ceiling().contains(d.name)&&(!mode.xml()||litshop_plugins::research_xml::XML_RESEARCH_TOOLS.contains(&d.name)))
+                .map(|d|d.name.to_owned()).collect::<BTreeSet<_>>();
+            if !todo_names.is_empty(){
+                let todo=StudyTodoReview::prepare(&project,&label,&todo_names)?;
+                anyhow::ensure!(todo.project_snapshot()==review.snapshot(),i18n::text("research.project.stale"));
+                combined.todo=Some(todo);
+            }
+            let reference_names=litshop_research::study_reference_tools::study_reference_tool_registry().iter()
+                .filter(|d|(!d.requires_write||mode.write())&&profile.tool_ceiling().contains(d.name)&&(!mode.xml()||litshop_plugins::research_xml::XML_RESEARCH_TOOLS.contains(&d.name)))
+                .map(|d|d.name.to_owned()).collect::<BTreeSet<_>>();
+            if !reference_names.is_empty(){
+                // Explicit owner-selected library candidates are independent
+                // of the project-intersected attached-literature grant.
+                let candidates=StudyReferenceReview::prepare(&project,&label,&context.selected_ids,&reference_names)?;
+                anyhow::ensure!(candidates.project_snapshot()==review.snapshot(),i18n::text("research.project.stale"));
+                combined.references=Some(candidates);
             }
             combined.project=Some(review);
         }else{

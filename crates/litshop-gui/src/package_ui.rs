@@ -796,7 +796,7 @@ impl PackageDialog {
             )
             .child(data_row(
                 i18n::text("package.dialog.library"),
-                &self.target.library.to_string_lossy(),
+                &crate::path_display::visible_path(&self.target.library),
                 "package-dialog-library",
             ))
             .child(
