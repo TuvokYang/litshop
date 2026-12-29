@@ -7101,7 +7101,7 @@
   },
   "package.zotero-index": {
     "compact": "索引",
-    "full": "重建索引"
+    "full": "校验并补全索引"
   },
   "research.card.native": {
     "compact": "原生",

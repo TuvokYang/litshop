@@ -2204,13 +2204,13 @@ impl Workbench {
             crate::i18n::text("package.zotero-snapshot"),
             true,
             move |lib, control| {
-                let report = litshop_import::import_zotero_with_progress(lib, &source, &litshop_import::ImportOptions::default(), |phase| {
+                let report = litshop_import::import_zotero_with_progress_and_cancel(lib, &source, &litshop_import::ImportOptions::default(), |phase| {
                     let boundary=phase.is_cancel_boundary();
                     control.report(package_ui::progress_line(&phase));
                     control.report_import(phase);
                     if boundary {control.check()?;}
                     Ok(())
-                })?;
+                }, || control.check())?;
                 control.report(crate::i18n::text("package.dialog.report-saving"));
                 let dest = lib.root().join("last-zotero-import-report.json");
                 let saved=(||->Result<()>{

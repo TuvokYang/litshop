@@ -3,7 +3,7 @@
 use super::*;
 use anyhow::Context as _;
 use std::{
-    panic::{catch_unwind, AssertUnwindSafe},
+    panic::{AssertUnwindSafe, catch_unwind},
     sync::mpsc::{self, Receiver, SyncSender},
     thread,
 };
@@ -67,8 +67,8 @@ enum Message {
 
 struct Context<'a> {
     db: &'a Path,
-    temp: &'a Path,
     source: &'a Source,
+    check: &'a (dyn Fn() -> Result<()> + Sync),
     data: &'a LegacyData,
     scopes: &'a source_scope::Scopes,
     native_collections: &'a BTreeMap<i64, (String, String)>,
@@ -152,13 +152,14 @@ fn convert_unit(
         ..
     } = job;
     let Context {
-        temp,
         source,
+        check,
         data,
         scopes,
         native_collections,
         ..
     } = *context;
+    check()?;
     let root_tags = tags(reader, root.id)?;
     notify_progress(
         &mut progress,
@@ -184,6 +185,7 @@ fn convert_unit(
     let mut ordered_members = members.clone();
     ordered_members.sort_by_key(|item| (data.notes.contains_key(&item.id), item.id));
     for item in &ordered_members {
+        check()?;
         if data.annotations.contains_key(&item.id) {
             continue;
         }
@@ -239,7 +241,7 @@ fn convert_unit(
                 Ok(Some(path)) => {
                     // Preserve exact source bytes. A source attachment can change
                     // independently of sqlite, so reject an inconsistent copy.
-                    let before = hash(&path)?;
+                    let before = hash_checked(&path, check)?;
                     let old = staging.load()?.attachments.len();
                     let is_html = attachment
                         .mime
@@ -257,25 +259,33 @@ fn convert_unit(
                             .is_some_and(|s| s.starts_with("storage:"));
                     if can_snapshot {
                         let source_root = path.parent().unwrap();
-                        let tree_before = snapshot_files(source_root)?;
-                        let clean = tempfile::tempdir_in(temp)?;
-                        for (rel, expected) in &tree_before {
-                            let dest = clean.path().join(rel);
-                            fs::create_dir_all(dest.parent().unwrap())?;
-                            fs::copy(source_root.join(rel), &dest)?;
-                            if hash(&dest)? != *expected {
-                                bail!("Zotero snapshot {} changed while copying", item.key)
-                            }
-                        }
-                        if tree_before != snapshot_files(source_root)? {
+                        let tree_before = snapshot_files(source_root, check)?;
+                        let entry = Path::new(path.file_name().unwrap());
+                        anyhow::ensure!(
+                            tree_before.get(entry) == Some(&before),
+                            "Zotero snapshot entry {} changed before staging",
+                            item.key
+                        );
+                        // The exact filtered resource set is copied once into
+                        // the isolated unit. Core separately checks each
+                        // stored digest against the reviewed source inventory.
+                        staging.add_verified_snapshot_checked(
+                            source_root,
+                            entry,
+                            &tree_before,
+                            check,
+                        )?;
+                        if tree_before != snapshot_files(source_root, check)? {
                             bail!("Zotero snapshot {} changed while copying", item.key)
                         }
-                        staging.add_snapshot(&clean.path().join(path.file_name().unwrap()))?;
                     } else {
-                        staging.add_attachment(&path)?;
+                        staging.add_attachment_checked(&path, check)?;
                     }
                     let m = staging.load()?;
-                    if before != hash(&path)? {
+                    // For HTML, the complete post-copy tree hash already
+                    // includes the exact primary digest, so avoid a fourth
+                    // redundant primary-file scan.
+                    if !can_snapshot && before != hash_checked(&path, check)? {
                         bail!(
                             "Zotero attachment changed while importing {}; close Zotero and retry",
                             item.key
@@ -444,6 +454,7 @@ fn convert_unit(
         }
     }
     for item in &members {
+        check()?;
         if let Some(a) = data.annotations.get(&item.id) {
             let mut ann = a.data.clone();
             ann["source_key"] = json!(item.key);
@@ -457,10 +468,12 @@ fn convert_unit(
                 scopes.relation(relation, item.library);
             }
             ann["relations"] = json!(annotation_relations);
-            ann["attachment_source_key"] = json!(members
-                .iter()
-                .find(|x| x.id == a.parent)
-                .map(|x| x.key.as_str()));
+            ann["attachment_source_key"] = json!(
+                members
+                    .iter()
+                    .find(|x| x.id == a.parent)
+                    .map(|x| x.key.as_str())
+            );
             if let Some(position) = ann.get("position").and_then(Value::as_str) {
                 if let Ok(p) = serde_json::from_str::<Value>(position) {
                     ann["position"] = p;
@@ -558,6 +571,7 @@ fn convert_unit(
             }
         }
     }
+    check()?;
     let mut rel = relations(reader, root.id)?;
     for r in &mut rel {
         scopes.relation(r, root.library);
@@ -740,6 +754,7 @@ fn convert_unit(
         abstract_text: str_field("abstractNote"),
         extra,
     };
+    check()?;
     Ok(PreparedUnit {
         stage: staging,
         title,
@@ -760,7 +775,9 @@ fn publish(
     has_references: &mut bool,
     outcome: Outcome,
     progress: &mut impl FnMut(ImportProgress) -> Result<()>,
+    check: &dyn Fn() -> Result<()>,
 ) -> Result<()> {
+    check()?;
     let event = match outcome {
         Outcome::AlreadyImported { key } => {
             report.skipped_units += 1;
@@ -804,11 +821,11 @@ fn publish(
             // Core keeps its existing durable dirty marker, fsync, and recovery.
             if let Some(stage) = stage {
                 library
-                    .publish_import_unit(stage, metadata)
+                    .publish_import_unit_checked(stage, metadata, check)
                     .with_context(|| format!("publish migrated unit {key}"))?;
             } else {
                 library
-                    .create_with_metadata(&title, metadata)
+                    .create_import_metadata_checked(&title, metadata, check)
                     .with_context(|| format!("publish metadata-only migrated unit {key}"))?;
             }
             report.imported_units += 1;
@@ -834,7 +851,6 @@ fn publish(
 pub(super) fn import_units<'a>(
     library: &mut Library,
     db: &Path,
-    temp: &Path,
     source: &Source,
     data: &LegacyData,
     reader: &MetadataReader<'_>,
@@ -844,9 +860,11 @@ pub(super) fn import_units<'a>(
     report: &mut ImportReport,
     progress: &mut impl FnMut(ImportProgress) -> Result<()>,
     workers: usize,
+    check: &(dyn Fn() -> Result<()> + Sync),
     #[cfg(test)] panic_on_key: Option<&str>,
 ) -> Result<bool> {
-    let (mut existing, mut has_references) = existing_sources(library, &source.namespace)?;
+    check()?;
+    let (mut existing, mut has_references) = existing_sources(library, &source.namespace, check)?;
     let total = groups.len();
     // This event means exactly zero units have been considered in order, even
     // though descendant conversion events may later overlap across workers.
@@ -857,8 +875,8 @@ pub(super) fn import_units<'a>(
     let workers = workers.clamp(1, MAX_WORKERS).min(total);
     let context = Context {
         db,
-        temp,
         source,
+        check,
         data,
         scopes,
         native_collections,
@@ -900,9 +918,11 @@ pub(super) fn import_units<'a>(
         let mut free = (0..workers).rev().collect::<Vec<_>>();
         let mut ready = BTreeMap::<usize, Result<Outcome>>::new();
         while next < total {
+            check()?;
             // Do not let a fast worker queue unlimited completed stages while a
             // large earlier unit is still converting or being published.
             while assigned < total && assigned - next < workers && !free.is_empty() {
+                check()?;
                 let (ordinal, (root_id, members)) = groups
                     .next()
                     .ok_or_else(|| anyhow!("migration source order exhausted"))?;
@@ -970,43 +990,55 @@ pub(super) fn import_units<'a>(
                 assigned += 1;
             }
             if let Some(outcome) = ready.remove(&next) {
-                publish(library, report, &mut has_references, outcome?, progress)?;
+                publish(
+                    library,
+                    report,
+                    &mut has_references,
+                    outcome?,
+                    progress,
+                    check,
+                )?;
                 next += 1;
                 // Owner cancellation always precedes any subsequent authority
                 // publication; this also handles staged results ready out of order.
                 notify_progress(progress, ImportProgress::Units { done: next, total })?;
                 continue;
             }
-            match messages
-                .recv()
-                .map_err(|_| anyhow!("all migration workers stopped"))?
-            {
-                Message::Progress { event, acknowledge } => {
-                    notify_progress(progress, event)?;
-                    if let Some(acknowledge) = acknowledge {
-                        acknowledge
-                            .send(())
-                            .map_err(|_| anyhow!("migration worker stopped before boundary"))?;
+            // Poll owner cancellation even while every worker is hashing,
+            // decoding or awaiting I/O, not just at the next telemetry event.
+            match messages.recv_timeout(std::time::Duration::from_millis(50)) {
+                Err(mpsc::RecvTimeoutError::Timeout) => continue,
+                Err(mpsc::RecvTimeoutError::Disconnected) => {
+                    return Err(anyhow!("all migration workers stopped"));
+                }
+                Ok(message) => match message {
+                    Message::Progress { event, acknowledge } => {
+                        notify_progress(progress, event)?;
+                        if let Some(acknowledge) = acknowledge {
+                            acknowledge
+                                .send(())
+                                .map_err(|_| anyhow!("migration worker stopped before boundary"))?;
+                        }
                     }
-                }
-                Message::Done {
-                    worker,
-                    ordinal,
-                    outcome,
-                } => {
-                    anyhow::ensure!(
-                        ordinal >= next
-                            && ordinal < assigned
-                            && !free.contains(&worker)
-                            && !ready.contains_key(&ordinal),
-                        "unexpected migration worker result"
-                    );
-                    free.push(worker);
-                    ready.insert(ordinal, outcome);
-                }
-                Message::WorkerFailed { worker, error } => {
-                    return Err(error.context(format!("migration worker {worker} failed")));
-                }
+                    Message::Done {
+                        worker,
+                        ordinal,
+                        outcome,
+                    } => {
+                        anyhow::ensure!(
+                            ordinal >= next
+                                && ordinal < assigned
+                                && !free.contains(&worker)
+                                && !ready.contains_key(&ordinal),
+                            "unexpected migration worker result"
+                        );
+                        free.push(worker);
+                        ready.insert(ordinal, outcome);
+                    }
+                    Message::WorkerFailed { worker, error } => {
+                        return Err(error.context(format!("migration worker {worker} failed")));
+                    }
+                },
             }
         }
         Ok(())

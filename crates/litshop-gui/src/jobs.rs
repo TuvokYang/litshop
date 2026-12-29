@@ -164,8 +164,17 @@ impl Control {
             state.get_or_insert_with(ImportLog::default).push(event);
         }
     }
+    #[cfg(test)]
     pub fn import_progress(&self) -> Option<ImportProgressView> {
-        self.import.lock().ok()?.as_ref().map(ImportLog::view)
+        self.import_progress_since(None)
+    }
+    /// A stable ring revision means the entire bounded event list is unchanged.
+    /// Avoid cloning filenames and rebuilding the scroll presentation merely
+    /// because the periodic job poll woke during a large copy.
+    pub fn import_progress_since(&self, known: Option<u64>) -> Option<ImportProgressView> {
+        let ring=self.import.lock().ok()?;
+        let log=ring.as_ref()?;
+        if known==Some(log.view.revision) { None } else { Some(log.view()) }
     }
     pub fn text(&self) -> String {
         self.progress.lock().map(|p| p.clone()).unwrap_or_default()
@@ -344,6 +353,8 @@ mod import_progress_tests {
             });
         }
         let view = control.import_progress().unwrap();
+        assert!(control.import_progress_since(Some(view.revision)).is_none());
+        assert_eq!(control.import_progress_since(None), Some(view.clone()));
         assert_eq!(view.events.len(), IMPORT_LOG_CAPACITY);
         assert!(view.dropped > 0);
         assert_eq!(view.done, 0);

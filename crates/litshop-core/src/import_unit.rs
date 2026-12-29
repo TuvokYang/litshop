@@ -29,6 +29,88 @@ impl ImportUnitStage {
     pub fn add_snapshot(&mut self, path: &Path) -> Result<()> {
         self.library.add_snapshot(&self.id, path)
     }
+    pub fn add_attachment_checked(
+        &mut self,
+        path: &Path,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        self.library.add_attachment_checked(&self.id, path, check)
+    }
+
+    /// Copy the caller's exact reviewed snapshot resource names and digests
+    /// straight into this disposable unit. No preliminary clean directory
+    /// copy and no implicit collection of unreviewed source files. The caller
+    /// must compare its complete source inventory before and after this step.
+    pub fn add_verified_snapshot_checked(
+        &mut self,
+        source_root: &Path,
+        entry: &Path,
+        expected: &BTreeMap<PathBuf, String>,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<()> {
+        fn relative_name(path: &Path) -> Result<String> {
+            use std::path::Component;
+            let parts = path
+                .components()
+                .map(|p| match p {
+                    Component::Normal(part) => part.to_str().context("snapshot path is not UTF-8"),
+                    _ => bail!("invalid reviewed snapshot relative path"),
+                })
+                .collect::<Result<Vec<_>>>()?;
+            let rel = parts.join("/");
+            validate_relative(&rel)?;
+            Ok(rel)
+        }
+        check()?;
+        ensure!(
+            !expected.is_empty() && expected.len() <= MAX_PACKAGE_ENTRIES,
+            "reviewed snapshot resource count"
+        );
+        ensure!(
+            expected.contains_key(entry),
+            "reviewed snapshot entry is missing"
+        );
+        checked_dir(source_root)?;
+        let entry_path = relative_name(entry)?;
+        let entry_name = file_name(entry)?;
+        let root = self.library.unit_path(&self.id)?;
+        let prefix = format!("attachments/{}-v1", Uuid::new_v4());
+        let mut m = self.library.load_live_for_edit(&self.id)?;
+        let mut resources = Vec::with_capacity(expected.len());
+        for (rel, sha) in expected {
+            check()?;
+            let relative = relative_name(rel)?;
+            let source = checked_file(source_root, &relative)?;
+            let stored =
+                store_file_checked(&root, &format!("{prefix}/{relative}"), &source, check)?;
+            ensure!(
+                &stored.sha256 == sha,
+                "reviewed snapshot resource changed during copy"
+            );
+            resources.push(stored);
+        }
+        let relative_path = format!("{prefix}/{entry_path}");
+        let primary = resources
+            .iter()
+            .find(|f| f.relative_path == relative_path)
+            .context("reviewed snapshot entry missing")?
+            .clone();
+        m.attachments.push(Attachment {
+            id: prefix
+                .trim_start_matches("attachments/")
+                .trim_end_matches("-v1")
+                .to_owned(),
+            file_name: entry_name,
+            relative_path,
+            sha256: primary.sha256,
+            size: primary.size,
+            version: 1,
+            media_type: "text/html".into(),
+            resources,
+        });
+        check()?;
+        self.library.commit(m)
+    }
     pub fn add_note(&mut self, text: &str) -> Result<()> {
         self.library.add_note(&self.id, text)
     }
@@ -106,11 +188,25 @@ impl Library {
     /// cancellation cannot undo an already committed unit.
     pub fn publish_import_unit_guarded(
         &mut self,
-        mut stage: ImportUnitStage,
+        stage: ImportUnitStage,
         metadata: Metadata,
         current: &dyn Fn() -> bool,
     ) -> Result<String> {
-        ensure!(current(), "import publication canceled");
+        self.publish_import_unit_checked(stage, metadata, &|| {
+            ensure!(current(), "import publication canceled");
+            Ok(())
+        })
+    }
+
+    /// Same authority boundary with an error-returning checkpoint: a typed
+    /// owner cancellation propagates without conflating corruption or I/O.
+    pub fn publish_import_unit_checked(
+        &mut self,
+        mut stage: ImportUnitStage,
+        metadata: Metadata,
+        check: &dyn Fn() -> Result<()>,
+    ) -> Result<String> {
+        check()?;
         ensure!(
             !self.private_import_stage && stage.destination == self.root,
             "import stage belongs to another library"
@@ -143,13 +239,10 @@ impl Library {
         };
         ensure_absent()?;
         sync_tree_directories(&unit)?;
-        ensure!(current(), "import publication canceled before mutation");
+        check()?;
         self.begin_mutation()?;
         ensure_absent()?;
-        ensure!(
-            current(),
-            "import publication canceled before authority rename"
-        );
+        self.check_import_commit_guard(check)?;
         fs::rename(&unit, &target).context("publish verified private import unit")?;
         // After the rename, only the destination owns the canonical unit. If
         // either sync or projection fails, the dirty intent ensures reopening
@@ -168,6 +261,100 @@ mod tests {
     use super::*;
 
     #[test]
+    fn reviewed_snapshot_copies_only_exact_resources_and_rejects_mismatch() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let mut library = Library::open(temp.path().join("lib"))?;
+        let source = temp.path().join("snapshot");
+        fs::create_dir_all(source.join("nested"))?;
+        fs::write(source.join("index.html"), b"<p>snapshot evidence</p>")?;
+        fs::write(source.join("nested/image.png"), b"sample image bytes")?;
+        fs::write(source.join(".zotero-private"), b"do not import")?;
+        let expected = BTreeMap::from([
+            (
+                PathBuf::from("index.html"),
+                hex::encode(Sha256::digest(b"<p>snapshot evidence</p>")),
+            ),
+            (
+                PathBuf::from("nested/image.png"),
+                hex::encode(Sha256::digest(b"sample image bytes")),
+            ),
+        ]);
+        let mut wrong = library.begin_import_unit("mismatch")?;
+        let mut invalid = expected.clone();
+        invalid.insert(PathBuf::from("nested/image.png"), "00".repeat(32));
+        assert!(
+            wrong
+                .add_verified_snapshot_checked(&source, Path::new("index.html"), &invalid, &|| Ok(
+                    ()
+                ))
+                .is_err()
+        );
+        assert!(wrong.load()?.attachments.is_empty());
+        drop(wrong);
+        let mut stage = library.begin_import_unit("verified")?;
+        stage.add_verified_snapshot_checked(
+            &source,
+            Path::new("index.html"),
+            &expected,
+            &|| Ok(()),
+        )?;
+        let manifest = stage.load()?;
+        assert_eq!(manifest.attachments.len(), 1);
+        let attachment = &manifest.attachments[0];
+        assert_eq!(attachment.resources.len(), 2);
+        for resource in &attachment.resources {
+            let prefix = attachment.relative_path.rsplit_once('/').unwrap().0;
+            let rel = resource
+                .relative_path
+                .strip_prefix(&format!("{prefix}/"))
+                .unwrap();
+            assert_eq!(expected[Path::new(rel)], resource.sha256);
+        }
+        let unit = library.publish_import_unit(stage, Metadata::default())?;
+        library.verify_unit(&unit)?;
+        assert_eq!(fs::read(source.join(".zotero-private"))?, b"do not import");
+        Ok(())
+    }
+
+    #[test]
+    fn checked_attachment_copy_and_final_metadata_intent_cancel_without_authority() -> Result<()> {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        let temp = tempfile::tempdir()?;
+        let mut library = Library::open(temp.path().join("library"))?;
+        let source = temp.path().join("large.bin");
+        fs::write(&source, vec![42; 3 * 1024 * 1024])?;
+        let mut stage = library.begin_import_unit("cancel copy")?;
+        let checks = AtomicUsize::new(0);
+        let result = stage.add_attachment_checked(&source, &|| {
+            ensure!(
+                checks.fetch_add(1, Ordering::AcqRel) < 5,
+                "owner stopped copy"
+            );
+            Ok(())
+        });
+        assert!(result.is_err());
+        assert!(stage.load()?.attachments.is_empty());
+        drop(stage);
+        assert!(library.list()?.is_empty());
+        let calls = AtomicUsize::new(0);
+        let cancelled = library.create_import_metadata_checked(
+            "metadata canceled",
+            Metadata::default(),
+            &|| {
+                ensure!(
+                    calls.fetch_add(1, Ordering::AcqRel) < 2,
+                    "owner stopped final creation"
+                );
+                Ok(())
+            },
+        );
+        assert!(cancelled.is_err());
+        assert!(library.list()?.is_empty());
+        assert!(library.index_status()?.complete);
+        Ok(())
+    }
+
+    #[test]
     fn guarded_private_import_cancellation_at_final_rename_preserves_no_unit() -> Result<()> {
         use std::sync::atomic::{AtomicUsize, Ordering};
         let temp = tempfile::tempdir()?;
@@ -175,11 +362,13 @@ mod tests {
         let stage = library.begin_import_unit("cancel final publication")?;
         let id = stage.id().to_owned();
         let checks = AtomicUsize::new(0);
-        assert!(library
-            .publish_import_unit_guarded(stage, Metadata::default(), &|| checks
-                .fetch_add(1, Ordering::AcqRel)
-                < 2)
-            .is_err());
+        assert!(
+            library
+                .publish_import_unit_guarded(stage, Metadata::default(), &|| checks
+                    .fetch_add(1, Ordering::AcqRel)
+                    < 2)
+                .is_err()
+        );
         assert!(checks.load(Ordering::Acquire) >= 3);
         assert!(!library.root().join("units").join(&id).exists());
         drop(library);
@@ -206,9 +395,11 @@ mod tests {
 
         let mut wrong = lib.begin_import_unit("wrong target")?;
         wrong.add_note("not published")?;
-        assert!(other
-            .publish_import_unit(wrong, Metadata::default())
-            .is_err());
+        assert!(
+            other
+                .publish_import_unit(wrong, Metadata::default())
+                .is_err()
+        );
         assert!(other.list()?.is_empty());
         let mut damaged = lib.begin_import_unit("damage")?;
         damaged.add_attachment(&source)?;
@@ -217,9 +408,10 @@ mod tests {
             damaged.unit_path()?.join(&m.attachments[0].relative_path),
             b"tampered",
         )?;
-        assert!(lib
-            .publish_import_unit(damaged, Metadata::default())
-            .is_err());
+        assert!(
+            lib.publish_import_unit(damaged, Metadata::default())
+                .is_err()
+        );
         assert!(lib.list()?.is_empty());
 
         let mut stage = lib.begin_import_unit("correct title")?;
@@ -259,9 +451,11 @@ mod tests {
         library.db.execute_batch(
             "CREATE TRIGGER reject_import_projection BEFORE INSERT ON items              BEGIN SELECT RAISE(ABORT, 'injected projection failure'); END;",
         )?;
-        assert!(library
-            .publish_import_unit(stage, Metadata::default())
-            .is_err());
+        assert!(
+            library
+                .publish_import_unit(stage, Metadata::default())
+                .is_err()
+        );
         assert!(library.unit_path(&id)?.is_dir());
         assert_eq!(
             fs::read(library.unit_path(&id)?.join(&attachment.relative_path))?,

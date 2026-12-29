@@ -379,6 +379,23 @@ impl Library {
         metadata: Metadata,
         id: &str,
     ) -> Result<String> {
+        self.create_with_metadata_and_id_checked(title, metadata, id, &|| Ok(()))
+    }
+
+    /// Import-only cooperative pre-publication checkpoint. The ordinary
+    /// metadata-only revision history is preserved; a cancellation before
+    /// authority rename publishes nothing, while a committed unit finishes
+    /// its projection.
+    pub fn create_import_metadata_checked(
+        &mut self, title: &str, metadata: Metadata, check: &dyn Fn() -> Result<()>,
+    ) -> Result<String> {
+        self.create_with_metadata_and_id_checked(title, metadata, &Uuid::new_v4().to_string(), check)
+    }
+
+    fn create_with_metadata_and_id_checked(
+        &mut self, title: &str, metadata: Metadata, id: &str, check: &dyn Fn() -> Result<()>,
+    ) -> Result<String> {
+        check()?;
         validate_id(id)?;
         let id = id.to_owned();
         let target = self.root.join("units").join(&id);
@@ -429,7 +446,9 @@ impl Library {
         // immutable directory rename. A symlink/dangling link or tombstone
         // is an existing identity, never a new local unit.
         ensure_absent()?;
+        check()?;
         self.begin_mutation()?;
+        self.check_import_commit_guard(check)?;
         fs::rename(&stage.path, &target)?;
         sync_dir(&self.root.join("units"))?;
         self.project(&m)?;
@@ -586,12 +605,16 @@ impl Library {
         self.commit(m)
     }
     pub fn add_attachment(&mut self, id: &str, path: &Path) -> Result<()> {
+        self.add_attachment_checked(id, path, &|| Ok(()))
+    }
+    fn add_attachment_checked(&mut self, id: &str, path: &Path, check: &dyn Fn() -> Result<()>) -> Result<()> {
+        check()?;
         let root = self.unit_path(id)?;
         let mut m = self.load_live_for_edit(id)?;
         let original_name = file_name(path)?;
         let aid = Uuid::new_v4().to_string();
         let relative_path = format!("attachments/{aid}-v1{}", safe_extension(path));
-        let f = store_file(&root, &relative_path, path)?;
+        let f = store_file_checked(&root, &relative_path, path, check)?;
         m.attachments.push(Attachment {
             id: aid,
             file_name: original_name,
@@ -604,6 +627,7 @@ impl Library {
                 .to_string(),
             resources: Vec::new(),
         });
+        check()?;
         self.commit(m)
     }
 
@@ -1224,6 +1248,18 @@ impl Library {
             "pending canonical adoption; reopen library to recover"
         );
         index::begin_mutation(&mut self.db, &self.root)
+    }
+    fn check_import_commit_guard(&mut self, check: &dyn Fn() -> Result<()>) -> Result<()> {
+        if let Err(error) = check() {
+            // Intent was marked dirty but no authority changed. Reconcile
+            // before returning the writer; do not leave healthy readers
+            // blocked solely because the owner cancelled at that boundary.
+            if !self.private_import_stage {
+                self.refresh_index().context("import stopped before authority rename; index recovery failed")?;
+            }
+            return Err(error);
+        }
+        Ok(())
     }
     fn refresh_index(&mut self) -> Result<()> {
         self.last_refresh = index::refresh(&mut self.db, &self.root, false)?;
@@ -2100,6 +2136,10 @@ fn create_new(path: &Path) -> Result<File> {
         .with_context(|| format!("create {}", path.display()))?)
 }
 fn store_file(root: &Path, rel: &str, source: &Path) -> Result<StoredFile> {
+    store_file_checked(root, rel, source, &|| Ok(()))
+}
+fn store_file_checked(root: &Path, rel: &str, source: &Path, check: &dyn Fn() -> Result<()>) -> Result<StoredFile> {
+    check()?;
     let md = fs::symlink_metadata(source)?;
     ensure!(
         md.is_file() && !md.file_type().is_symlink(),
@@ -2107,25 +2147,28 @@ fn store_file(root: &Path, rel: &str, source: &Path) -> Result<StoredFile> {
     );
     ensure!(md.len() <= MAX_PACKAGE_BYTES, "source exceeds size limit");
     let input = File::open(source)?;
-    store_stream(root, rel, input)
+    store_stream_checked(root, rel, input, check)
 }
 fn store_bytes(root: &Path, rel: &str, bytes: &[u8]) -> Result<StoredFile> {
     store_stream(root, rel, bytes)
 }
 fn store_stream(root: &Path, rel: &str, input: impl Read) -> Result<StoredFile> {
+    store_stream_checked(root, rel, input, &|| Ok(()))
+}
+fn store_stream_checked(root: &Path, rel: &str, input: impl Read, check: &dyn Fn() -> Result<()>) -> Result<StoredFile> {
     if unit_pack::is_packed(root) && unit_pack::generated_metadata_path(rel) {
         ensure!(
             unit_pack::stored(root, rel)?.is_none(),
             "immutable packed resource already exists"
         );
-        let f = store_stream_physical(root, &unit_pack::staging_rel(rel), input)?;
+        let f = store_stream_physical_checked(root, &unit_pack::staging_rel(rel), input, check)?;
         return Ok(StoredFile {
             relative_path: rel.into(),
             sha256: f.sha256,
             size: f.size,
         });
     }
-    store_stream_physical(root, rel, input)
+    store_stream_physical_checked(root, rel, input, check)
 }
 /// Walk resource ancestors using the same no-reparse/type rule as native
 /// files. Every directory entry must be durable in its *parent* before
@@ -2197,7 +2240,11 @@ fn durability_checkpoint(point: &str) -> Result<()> {
     }
     Ok(())
 }
-fn store_stream_physical(root: &Path, rel: &str, mut input: impl Read) -> Result<StoredFile> {
+fn store_stream_physical(root: &Path, rel: &str, input: impl Read) -> Result<StoredFile> {
+    store_stream_physical_checked(root, rel, input, &|| Ok(()))
+}
+fn store_stream_physical_checked(root: &Path, rel: &str, mut input: impl Read, check: &dyn Fn() -> Result<()>) -> Result<StoredFile> {
+    check()?;
     let (parent, target) = durable_resource_parent(root, rel)?;
     require_resource_absent(&target)?;
     let temp = parent.join(format!(".staging-{}", Uuid::new_v4()));
@@ -2207,6 +2254,7 @@ fn store_stream_physical(root: &Path, rel: &str, mut input: impl Read) -> Result
         let mut size = 0u64;
         let mut buf = vec![0u8; 1024 * 1024];
         loop {
+            check()?;
             let n = input.read(&mut buf)?;
             if n == 0 {
                 break;
@@ -2218,8 +2266,10 @@ fn store_stream_physical(root: &Path, rel: &str, mut input: impl Read) -> Result
             sha.update(&buf[..n]);
             out.write_all(&buf[..n])?;
         }
+        check()?;
         out.sync_all()?;
         drop(out);
+        check()?;
         // Unique generated names under the writer lock. A crash before manifest publication
         // can leave an unreferenced immutable file, never an incomplete committed revision.
         checked_dir(&parent)?;

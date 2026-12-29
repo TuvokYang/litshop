@@ -18,7 +18,7 @@ use serde_json::{json, Map, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::fs::{self, File};
-use std::io::{BufReader, Read};
+use std::io::{BufReader, Read, Write};
 use std::path::{Component, Path, PathBuf};
 
 #[derive(Debug, Default, Clone, Serialize, Deserialize)]
@@ -109,10 +109,15 @@ impl Source {
     }
 }
 fn hash(path: &Path) -> Result<String> {
+    hash_checked(path, &|| Ok(()))
+}
+fn hash_checked(path: &Path, check: &dyn Fn() -> Result<()>) -> Result<String> {
+    check()?;
     let mut reader = BufReader::new(File::open(path)?);
     let mut h = Sha256::new();
-    let mut buf = [0u8; 65536];
+    let mut buf = vec![0u8; 1024*1024];
     loop {
+        check()?;
         let n = reader.read(&mut buf)?;
         if n == 0 {
             break;
@@ -126,7 +131,26 @@ fn sidecar(base: &Path, suffix: &str) -> PathBuf {
     p.push(suffix);
     PathBuf::from(p)
 }
+/// Destination is a private newly-created snapshot file. Chunk checkpoints
+/// let cancel stop a large Zotero database/WAL copy without touching source.
+fn copy_checked(source: &Path, target: &Path, check: &dyn Fn() -> Result<()>) -> Result<()> {
+    check()?;
+    let mut input = File::open(source)?;
+    let mut output = fs::OpenOptions::new().write(true).create_new(true).open(target)?;
+    let mut buffer = vec![0u8; 1024*1024];
+    loop {
+        check()?;
+        let n=input.read(&mut buffer)?;
+        if n==0 { break; }
+        output.write_all(&buffer[..n])?;
+    }
+    check()?;
+    Ok(())
+}
 fn snapshot(source: &Source, temp: &Path) -> Result<PathBuf> {
+    snapshot_checked(source, temp, &|| Ok(()))
+}
+fn snapshot_checked(source: &Source, temp: &Path, check: &dyn Fn() -> Result<()>) -> Result<PathBuf> {
     let target = temp.join("snapshot.sqlite");
     let wal = sidecar(&source.db, "-wal");
     let target_wal = sidecar(&target, "-wal");
@@ -135,28 +159,28 @@ fn snapshot(source: &Source, temp: &Path) -> Result<PathBuf> {
     if journal.exists() {
         bail!("Zotero source has a rollback journal; close Zotero before importing")
     }
-    let before = hash(&source.db)?;
+    let before = hash_checked(&source.db,check)?;
     let wal_before = if wal.exists() {
-        Some(hash(&wal)?)
+        Some(hash_checked(&wal,check)?)
     } else {
         None
     };
-    fs::copy(&source.db, &target)?;
+    copy_checked(&source.db,&target,check)?;
     if wal_before.is_some() {
-        fs::copy(&wal, &target_wal)?;
+        copy_checked(&wal,&target_wal,check)?;
     }
-    let after = hash(&source.db)?;
+    let after = hash_checked(&source.db,check)?;
     let wal_after = if wal.exists() {
-        Some(hash(&wal)?)
+        Some(hash_checked(&wal,check)?)
     } else {
         None
     };
     if before != after
-        || before != hash(&target)?
+        || before != hash_checked(&target,check)?
         || wal_before != wal_after
         || journal.exists()
         || match &wal_before {
-            Some(h) => *h != hash(&target_wal)?,
+            Some(h) => *h != hash_checked(&target_wal,check)?,
             None => target_wal.exists(),
         }
     {
@@ -783,7 +807,9 @@ fn migrate_collections(
     source: &Source,
     library: &mut Library,
     report: &mut ImportReport,
+    check: &dyn Fn() -> Result<()>,
 ) -> Result<BTreeMap<i64, (String, String)>> {
+    check()?;
     if !reader.table("collections")? {
         return Ok(BTreeMap::new());
     }
@@ -836,6 +862,7 @@ fn migrate_collections(
         let mut next = Vec::new();
         let mut progressed = false;
         for row @ (sid, _, _, parent, lib) in pending {
+            check()?;
             let (_, key, raw, _, _) = &row;
             let parent_id: Option<String> = match parent {
                 Some(p) => match source_to_native.get(&p) {
@@ -924,6 +951,7 @@ fn migrate_collections(
     match canonical_organization_snapshot(&proposed) {
         Ok(snapshot) => {
             report.imported_collections = snapshot.collections.len() - before.collections.len();
+            check()?;
             library.apply_organization_snapshot(&before, &snapshot)?;
         }
         Err(_) => {
@@ -933,6 +961,7 @@ fn migrate_collections(
     }
     let mut result = BTreeMap::new();
     for (source_id, native_id) in source_to_native {
+        check()?;
         let mut parts = vec![];
         let mut cursor = Some(native_id.as_str());
         while let Some(id) = cursor {
@@ -1097,9 +1126,11 @@ fn resolve_attachment(
 
 /// Verify every HTML snapshot resource remains stable during import, and never
 /// follow symlinks out of the Zotero-managed snapshot directory.
-fn snapshot_files(root: &Path) -> Result<BTreeMap<PathBuf, String>> {
-    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, String>) -> Result<()> {
+fn snapshot_files(root: &Path, check: &dyn Fn() -> Result<()>) -> Result<BTreeMap<PathBuf, String>> {
+    fn walk(root: &Path, dir: &Path, out: &mut BTreeMap<PathBuf, String>, check: &dyn Fn() -> Result<()>) -> Result<()> {
+        check()?;
         for entry in fs::read_dir(dir)? {
+            check()?;
             let entry = entry?;
             let path = entry.path();
             let ty = entry.file_type()?;
@@ -1108,13 +1139,20 @@ fn snapshot_files(root: &Path) -> Result<BTreeMap<PathBuf, String>> {
             if name.starts_with(".zotero") || name == ".DS_Store" || name == "Thumbs.db" {
                 continue;
             }
+            #[cfg(windows)]
+            {
+                use std::os::windows::fs::MetadataExt;
+                if fs::symlink_metadata(&path)?.file_attributes() & 0x400 != 0 {
+                    bail!("reparse point inside Zotero HTML snapshot");
+                }
+            }
             if ty.is_symlink() {
                 bail!("symbolic link inside Zotero HTML snapshot")
             }
             if ty.is_dir() {
-                walk(root, &path, out)?;
+                walk(root, &path, out, check)?;
             } else if ty.is_file() {
-                out.insert(path.strip_prefix(root)?.to_owned(), hash(&path)?);
+                out.insert(path.strip_prefix(root)?.to_owned(), hash_checked(&path,check)?);
             } else {
                 bail!("nonregular file inside Zotero snapshot")
             }
@@ -1122,7 +1160,7 @@ fn snapshot_files(root: &Path) -> Result<BTreeMap<PathBuf, String>> {
         Ok(())
     }
     let mut out = BTreeMap::new();
-    walk(root, root, &mut out)?;
+    walk(root, root, &mut out, check)?;
     Ok(out)
 }
 
@@ -1224,10 +1262,11 @@ fn has_legacy_references(meta: &Value) -> bool {
                     .any(|v| v["relations"].as_array().is_some_and(|v| !v.is_empty()))
             })
 }
-fn resolve_native_relations(library: &mut Library, namespace: &str) -> Result<(usize, usize)> {
+fn resolve_native_relations(library: &mut Library, namespace: &str, check: &dyn Fn() -> Result<()>) -> Result<(usize, usize)> {
     let mut targets: BTreeMap<String, Vec<NativeTarget>> = BTreeMap::new();
     let mut selected = Vec::new();
     for summary in library.list()? {
+        check()?;
         let m = library.load(&summary.id)?;
         let Some(source) = m
             .metadata
@@ -1406,6 +1445,7 @@ fn resolve_native_relations(library: &mut Library, namespace: &str) -> Result<(u
         }
     }
     for id in selected {
+        check()?;
         let manifest = library.load(&id)?;
         let mut md = manifest.metadata;
         let source_library = md
@@ -1719,10 +1759,12 @@ fn project_note_links(library: &mut Library, unit: &str, meta: &mut Value) -> Re
 fn existing_sources(
     library: &Library,
     namespace: &str,
+    check: &dyn Fn() -> Result<()>,
 ) -> Result<(BTreeSet<(String, i64, String)>, bool)> {
     let mut out = BTreeSet::new();
     let mut has_references = false;
     for item in library.list()? {
+        check()?;
         let m = library.load(&item.id)?;
         if let Some(v) = m
             .metadata
@@ -1949,15 +1991,49 @@ fn notify_progress(
         Ok(())
     }
 }
+/// Every published unit already has a full, durable projection. Reconcile
+/// current signatures and missing/pending units instead of unconditionally
+/// deleting the complete search index and extracting every attachment again.
+/// Fall back to the ordinary authoritative full rebuild on any inconsistency.
+fn finish_import_index(library: &mut Library) -> Result<()> {
+    let reconciled=(||->Result<()>{
+        let refresh=library.refresh_projection(false)?;
+        anyhow::ensure!(refresh.pending==0 && refresh.warnings.is_empty(),
+            "import index requires full reconciliation");
+        library.verify_index()
+    })();
+    if reconciled.is_err() {
+        library.rebuild_index()?;
+        library.verify_index()?;
+    }
+    Ok(())
+}
+
 pub fn import_zotero_with_progress(
     library: &mut Library,
     source: &Path,
     options: &ImportOptions,
     progress: impl FnMut(ImportProgress) -> Result<()>,
 ) -> Result<ImportReport> {
-    import_zotero_with_workers(library, source, options, progress, parallel_import::default_workers())
+    import_zotero_with_progress_and_cancel(library, source, options, progress, || Ok(()))
 }
 
+/// Cancellation is a read-only, thread-safe owner checkpoint, independent
+/// of detail callbacks. Workers never invoke the progress observer. The
+/// caller may return a typed cancellation error that remains intact.
+pub fn import_zotero_with_progress_and_cancel(
+    library: &mut Library, source: &Path, options: &ImportOptions,
+    progress: impl FnMut(ImportProgress) -> Result<()>,
+    check: impl Fn() -> Result<()> + Sync,
+) -> Result<ImportReport> {
+    import_zotero_with_workers_impl(
+        library, source, options, progress, parallel_import::default_workers(), &check,
+        #[cfg(test)]
+        None,
+    )
+}
+
+#[cfg(test)]
 fn import_zotero_with_workers(
     library: &mut Library,
     source: &Path,
@@ -1966,7 +2042,7 @@ fn import_zotero_with_workers(
     workers: usize,
 ) -> Result<ImportReport> {
     import_zotero_with_workers_impl(
-        library, source, options, progress, workers,
+        library, source, options, progress, workers, &|| Ok(()),
         #[cfg(test)]
         None,
     )
@@ -1978,12 +2054,14 @@ fn import_zotero_with_workers_impl(
     options: &ImportOptions,
     mut progress: impl FnMut(ImportProgress) -> Result<()>,
     workers: usize,
+    check: &(dyn Fn() -> Result<()> + Sync),
     #[cfg(test)] panic_on_key: Option<&str>,
 ) -> Result<ImportReport> {
+    check()?;
     notify_progress(&mut progress, ImportProgress::Snapshot)?;
     let source = Source::locate(source, options)?;
     let temp = tempfile::tempdir().context("create private migration staging")?;
-    let db = snapshot(&source, temp.path()).context("create source snapshot")?;
+    let db = snapshot_checked(&source, temp.path(), check).context("create source snapshot")?;
     let conn = Connection::open_with_flags(
         &db,
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
@@ -1992,7 +2070,9 @@ fn import_zotero_with_workers_impl(
     if integrity != "ok" {
         bail!("Zotero snapshot integrity check failed: {integrity}")
     }
+    check()?;
     let data = LegacyData::read(&conn)?;
+    check()?;
     let reader = MetadataReader::new(&conn)?;
     let scopes = source_scope::Scopes::read(&conn)?;
     let known = data
@@ -2024,6 +2104,7 @@ fn import_zotero_with_workers_impl(
         }
     }
     for item in &data.items {
+        check()?;
         if let Some(root) = data.root(item.id, &known) {
             groups.entry(root).or_default().push(item);
         } else {
@@ -2035,10 +2116,10 @@ fn import_zotero_with_workers_impl(
     }
     let total = groups.len();
     notify_progress(&mut progress, ImportProgress::Grouped { total })?;
-    let native_collections = migrate_collections(&reader, &source, library, &mut report)?;
+    let native_collections = migrate_collections(&reader, &source, library, &mut report, check)?;
     let has_references = parallel_import::import_units(
-        library, &db, temp.path(), &source, &data, &reader, &scopes,
-        &native_collections, groups, &mut report, &mut progress, workers,
+        library, &db, &source, &data, &reader, &scopes,
+        &native_collections, groups, &mut report, &mut progress, workers, check,
         #[cfg(test)]
         panic_on_key,
     )?;
@@ -2046,7 +2127,7 @@ fn import_zotero_with_workers_impl(
     // unchanged. The bounded conversion pipeline has already closed all workers.
     if has_references {
         notify_progress(&mut progress, ImportProgress::Relations)?;
-        let (resolved, unresolved) = resolve_native_relations(library, &source.namespace)?;
+        let (resolved, unresolved) = resolve_native_relations(library, &source.namespace, check)?;
         report.resolved_relations = resolved;
         report.unresolved_relations = unresolved;
         notify_progress(
@@ -2057,8 +2138,9 @@ fn import_zotero_with_workers_impl(
             },
         )?;
     }
+    check()?;
     notify_progress(&mut progress, ImportProgress::Index)?;
-    library.rebuild_index()?;
+    finish_import_index(library)?;
     notify_progress(
         &mut progress,
         ImportProgress::Finished {
@@ -2440,6 +2522,69 @@ Citation Key: Doe2024'),(6,'Opaque schema field');
     }
 
     #[test]
+    fn independent_cancellation_checkpoint_disposes_stages_and_retains_source() -> Result<()> {
+        use std::sync::atomic::{AtomicBool,Ordering};
+        let source=tempfile::tempdir()?;
+        let db=rich_progress_source(source.path())?;
+        let before=hash(&db)?;
+        let target=tempfile::tempdir()?;
+        let mut lib=Library::open(target.path())?;
+        let cancelled=AtomicBool::new(false);
+        let mut seen=false;
+        let result=import_zotero_with_progress_and_cancel(
+            &mut lib,source.path(),&ImportOptions::default(),|event|{
+                if matches!(event,ImportProgress::AttachmentStarted{..}){
+                    seen=true;
+                    cancelled.store(true,Ordering::Release);
+                }
+                // Return success: only the independent owner checkpoint is
+                // responsible for interrupting in-progress conversion.
+                Ok(())
+            },||{
+                anyhow::ensure!(!cancelled.load(Ordering::Acquire),"independent cancellation");
+                Ok(())
+            }
+        );
+        assert!(seen);
+        assert!(format!("{:#}",result.unwrap_err()).contains("independent cancellation"));
+        assert!(lib.list()?.is_empty());
+        assert!(fs::read_dir(lib.root().join("staging"))?.next().is_none());
+        assert_eq!(hash(&db)?,before);
+        let report=import_zotero(&mut lib,source.path())?;
+        assert_eq!(report.imported_units,2);
+        assert_eq!(report.attachments,2);
+        assert_eq!(hash(&db)?,before);
+        Ok(())
+    }
+
+    #[test]
+    fn final_incremental_index_keeps_exact_search_equivalent_to_authoritative_rebuild() -> Result<()> {
+        let source=tempfile::tempdir()?;
+        rich_progress_source(source.path())?;
+        let target=tempfile::tempdir()?;
+        let mut lib=Library::open(target.path())?;
+        let report=import_zotero(&mut lib,source.path())?;
+        assert_eq!(report.imported_units,2);
+        let refresh=lib.last_index_refresh();
+        assert_eq!(refresh.scanned,2);
+        assert_eq!(refresh.reused,2,"all fully projected units should be reused");
+        assert_eq!(refresh.reindexed,0);
+        lib.verify_index()?;
+        let query_results=|library:&Library|->Result<Vec<Vec<String>>>{
+            ["Study A","standalone","research","note","comment","link"].iter().map(|query|{
+                Ok(library.search(query)?.into_iter().map(|row|row.id).collect())
+            }).collect()
+        };
+        let before=query_results(&lib)?;
+        assert!(!before.iter().flatten().collect::<Vec<_>>().is_empty());
+        lib.rebuild_index()?;
+        lib.verify_index()?;
+        assert_eq!(query_results(&lib)?,before);
+        for row in lib.list()? {lib.verify_unit(&row.id)?;}
+        Ok(())
+    }
+
+    #[test]
     fn parallel_worker_failure_never_publishes_later_ready_unit() -> Result<()> {
         let src = tempfile::tempdir()?;
         let db = rich_progress_source(src.path())?;
@@ -2491,7 +2636,7 @@ Citation Key: Doe2024'),(6,'Opaque schema field');
         let mut lib = Library::open(dst.path())?;
         let result = import_zotero_with_workers_impl(
             &mut lib, src.path(), &ImportOptions::default(), |_| Ok(()), 4,
-            Some("ARTICLE1"),
+            &|| Ok(()), Some("ARTICLE1"),
         );
         let error = result.expect_err("injected worker panic must fail import");
         assert!(format!("{error:#}").contains("conversion worker panicked"));
