@@ -2,7 +2,7 @@
 
 ## 建议 Windows x64 MSVC 环境
 
-- 安装 stable Rust（`rustup`，目标 `x86_64-pc-windows-msvc`）和 Visual Studio Build Tools 的 C++ 桌面构建工具、Windows 10/11 SDK（含 x64 `fxc.exe`）。不需要 PowerShell 脚本或调整系统执行策略。
+- 安装 stable Rust（`rustup`，目标 `x86_64-pc-windows-msvc`）和 Visual Studio Build Tools 的 C++ 桌面构建工具、Windows 10/11 SDK（常规链接工具）。不需要 PowerShell 脚本或调整系统执行策略。
 - 正常在 x64 Native Tools Command Prompt 或已安装 MSVC/SDK 的终端，从源码根目录执行：
 
 ```bat
@@ -23,7 +23,9 @@ CMD 显式使用 `x86_64-pc-windows-msvc` 和工作区 `target`，因此输出�
 
 ### 原生 SDK 与运行库
 
-- GPUI release 使用 Windows SDK `fxc.exe` 编译 HLSL。构建先寻找明确的 `GPUI_FXC_PATH`、绝对 PATH 路径，再从 Developer 环境及标准 Windows Kits 版本目录自动选择最新数字版本的 x64 编译器。不可用时检查 SDK 安装；不下载编译器、不执行 PowerShell、不以 debug 结果冒充 release。
+- GPUI 原生 Windows release 使用系统自带的 `D3DCompiler_47.dll`，通过系统目录绝对路径与 `LOAD_LIBRARY_SEARCH_SYSTEM32` 加载，在构建时将 8 组 × 2 阶段（`vs_4_1` / `ps_4_1`）HLSL 按 O3 编译为实际 DXBC 并嵌入程序。不需要 `fxc.exe`、PATH、`GPUI_FXC_PATH`、PowerShell 或额外编译器下载。系统组件缺失或任一着色器编译失败时构建明确报错，不生成空/伪造字节码。
+- Windows debug 仍使用现有的嵌入源码调试着色器。Linux 等非 Windows 环境交叉编译 Windows release 时，由于宿主不能调用 Windows 系统 DLL，目标程序在 Windows 首次使用每个着色器时进行同样的 O3 编译并按进程缓存。原生 Windows release 不采用该运行时路径。选择以实际 Cargo 目标的 debug-assertions 为准，而非构建脚本宿主的编译配置。
+- 官方技术依据：[D3DCompile](https://learn.microsoft.com/windows/win32/api/d3dcompiler/nf-d3dcompiler-d3dcompile)、[优化标志](https://learn.microsoft.com/windows/win32/direct3dhlsl/d3dcompile-constants)、[系统 DLL 搜索](https://learn.microsoft.com/windows/win32/api/libloaderapi/nf-libloaderapi-loadlibraryexw)。原生 Windows 编译、启动和 16 个实际着色器的编译验证仍需要 Windows 10/11 实机；Linux 的 Windows PE 交叉链接不代表已运行。
 - Windows x64 的 PDFium 和 libmpv 由 Cargo 构建阶段自动准备：固定 PDFium 8179 和 LGPL libmpv 0.42.0 的上游归档与成员 SHA-256 校验、版本化缓存、许可证、来源记录，运行库与 EXE 位于同一构建 profile 目录。没有单独的安装步骤，不在应用启动时下载动态库；若已有文件与固定版本不符，构建拒绝覆盖。FFmpeg 测试工具、Tesseract 与 OCR 语言包仍按需要单独配置。
 - `LIT_NATIVE_RUNTIME_OFFLINE=1` 使用已经校验的缓存（Cargo 的 `--offline` 另行控制 Rust 依赖）。`LIT_NATIVE_RUNTIME_CACHE` 可指定绝对缓存目录；默认缓存位于 profile 的父级 `.litshop-native-cache`，同一 target 的调试和 release 共用缓存。所需缓存归档名称：`pdfium-win-x64-8179.tgz`、`libmpv-v0.42.0-x86_64-w64-mingw32-lgpl.zip`。不得从来历不明的 DLL 网站获取文件。
 - `LIT_NATIVE_RUNTIME_SKIP=1` 只适用于不需要原生运行库的开发检查/交叉检查，不能据此声称完整原生功能通过或作为发布包。明确使用 `LIT_PDFIUM_PATH`、`LIT_MPV_PATH` 可选择自己信任的本机运行库（运行应用时仍须保留环境变量）；不会把自定义 DLL 复制到输出或冒充已验证可再分发的运行库。

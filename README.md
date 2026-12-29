@@ -1,6 +1,6 @@
 # litshop — Rust 文献研究工作台
 
-**开发版本：0.1.0-alpha.9。** litshop 采用 MITNC-1.0 许可证；历史验证数据在源码仓库之外。请见 [开发状态](docs/DEVELOPMENT_STATE.md) 和 [更名与兼容性](docs/RENAME.md)。Windows 实机验收尚未完成。研究项目、文献关联及共享任务计划见 [研究项目](docs/STUDY_PROJECTS.md)。
+**开发版本：0.1.0-alpha.9.1。** litshop 采用 MITNC-1.0 许可证；历史验证数据在源码仓库之外。请见 [开发状态](docs/DEVELOPMENT_STATE.md) 和 [更名与兼容性](docs/RENAME.md)。Windows 实机验收尚未完成。研究项目、文献关联及共享任务计划见 [研究项目](docs/STUDY_PROJECTS.md)。
 
 > **Windows 交付门槛：** 每个开发版、修补版或正式构建必须用准确待交付的 EXE 在真实 Windows 桌面通过启动、检索、新增、保存及关闭重开验收。仅编译通过不算交付。详见 [Windows 交付验收](docs/WINDOWS_DELIVERY_GATE.md)。开发版必须区分 Windows 交叉构建与实机运行验收。
 
@@ -31,7 +31,7 @@ scripts\build-windows.cmd --debug
 scripts\build-windows.cmd --cli-only
 ```
 
-CMD 入口显式选择 x64 MSVC 目标，输出位于 `target\x86_64-pc-windows-msvc\release\`（调试为 `debug`）；直接 Cargo 的默认输出路径不变。只需要 CLI 时也可以直接执行 `cargo build --locked -p litshop --release`。如果 SDK 安装在特殊位置，可明确设置 `GPUI_FXC_PATH` 为可信 SDK 的 x64 `fxc.exe` 完整路径。离线构建、运行库覆盖与验收见 [Windows 构建说明](docs/WINDOWS_BUILD.md)。
+CMD 入口显式选择 x64 MSVC 目标，输出位于 `target\x86_64-pc-windows-msvc\release\`（调试为 `debug`）；直接 Cargo 的默认输出路径不变。只需要 CLI 时也可以直接执行 `cargo build --locked -p litshop --release`。GPUI 直接使用 Windows 自带的 D3DCompiler_47.dll 预编译优化版 HLSL，普通 release 构建不再依赖 SDK 的 fxc.exe、PATH 或配置脚本。离线构建、运行库覆盖与验收见 [Windows 构建说明](docs/WINDOWS_BUILD.md)。
 
 默认新库：Windows 系统实际 Documents 目录（通常 `%USERPROFILE%\Documents\litshop`，支持重定向）、
 `$XDG_DATA_HOME/litshop/library` 或 `~/.local/share/litshop/library` (Linux)。

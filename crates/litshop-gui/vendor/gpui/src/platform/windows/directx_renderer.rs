@@ -1388,7 +1388,14 @@ fn report_live_objects(device: &ID3D11Device) -> Result<()> {
 
 const BUFFER_COUNT: usize = 3;
 
+#[path = "shader_catalog.rs"]
+mod shader_catalog;
+#[cfg(all(not(debug_assertions), not(gpui_precompiled_shaders)))]
+#[path = "system_shader_compiler.rs"]
+mod system_shader_compiler;
+
 pub(crate) mod shader_resources {
+    pub(crate) use super::shader_catalog::{ShaderModule, ShaderTarget};
     use anyhow::Result;
     #[cfg(debug_assertions)]
     use anyhow::Context;
@@ -1402,24 +1409,6 @@ pub(crate) mod shader_resources {
         core::PCSTR,
     };
 
-    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-    pub(crate) enum ShaderModule {
-        Quad,
-        Shadow,
-        Underline,
-        PathRasterization,
-        PathSprite,
-        MonochromeSprite,
-        PolychromeSprite,
-        EmojiRasterization,
-    }
-
-    #[derive(Copy, Clone, Debug, Eq, PartialEq)]
-    pub(crate) enum ShaderTarget {
-        Vertex,
-        Fragment,
-    }
-
     pub(crate) struct RawShaderBytes<'t> {
         inner: &'t [u8],
 
@@ -1429,9 +1418,14 @@ pub(crate) mod shader_resources {
 
     impl<'t> RawShaderBytes<'t> {
         pub(crate) fn new(module: ShaderModule, target: ShaderTarget) -> Result<Self> {
-            #[cfg(not(debug_assertions))]
+            #[cfg(gpui_precompiled_shaders)]
             {
                 Ok(Self::from_bytes(module, target))
+            }
+            #[cfg(all(not(debug_assertions), not(gpui_precompiled_shaders)))]
+            {
+                let bytes = optimized_runtime_shader(module, target)?;
+                Ok(Self { inner: bytes })
             }
             #[cfg(debug_assertions)]
             {
@@ -1450,7 +1444,7 @@ pub(crate) mod shader_resources {
             self.inner
         }
 
-        #[cfg(not(debug_assertions))]
+        #[cfg(gpui_precompiled_shaders)]
         fn from_bytes(module: ShaderModule, target: ShaderTarget) -> Self {
             let bytes = match module {
                 ShaderModule::Quad => match target {
@@ -1490,38 +1484,26 @@ pub(crate) mod shader_resources {
         }
     }
 
-    // Both shaders use the same single, local include. Resolve it from bytes
-    // embedded at build time, never from a build machine or working directory.
-    #[cfg(debug_assertions)]
-    fn embedded_shader_source(module: ShaderModule) -> Result<(&'static str, String)> {
-        let (name, body) = if matches!(module, ShaderModule::EmojiRasterization) {
-            ("color_text_raster.hlsl", include_str!("color_text_raster.hlsl"))
-        } else {
-            ("shaders.hlsl", include_str!("shaders.hlsl"))
-        };
-        let alpha = include_str!("alpha_correction.hlsl");
-        let prefix = "#include \"alpha_correction.hlsl\"";
-        let body = body.strip_prefix(prefix).context("unexpected embedded shader include")?;
-        anyhow::ensure!(!alpha.contains("#include") && !body.contains("#include"),
-            "unsupported additional shader include");
-        // Keep the newline following the include, support CRLF or LF source.
-        anyhow::ensure!(body.starts_with('\n') || body.starts_with("\r\n"),
-            "unexpected embedded shader include suffix");
-        Ok((name, format!("{alpha}\n{body}")))
+    // Cross-host release has no Windows compiler at build time. Compile
+    // exactly the same embedded source with O3 on Windows, and cache each
+    // successful shader once per process, not once per native window.
+    #[cfg(all(not(debug_assertions), not(gpui_precompiled_shaders)))]
+    fn optimized_runtime_shader(module:ShaderModule,target:ShaderTarget)->Result<&'static [u8]>{
+        use std::sync::OnceLock;
+        static SHADERS:[OnceLock<std::result::Result<Vec<u8>,String>>;16]=[const{OnceLock::new()};16];
+        let entry=&SHADERS[module as usize*2 + target as usize];
+        match entry.get_or_init(||super::system_shader_compiler::SystemCompiler::load()?.compile(module,target)){
+            Ok(bytes)=>Ok(bytes),
+            Err(error)=>Err(anyhow::anyhow!("optimized Windows shader compilation: {error}")),
+        }
     }
 
     #[cfg(debug_assertions)]
     pub(super) fn build_shader_blob(module: ShaderModule, target: ShaderTarget) -> Result<ID3DBlob> {
-        let (shader_name, source) = embedded_shader_source(module)?;
+        let (shader_name, source) = module.source().map_err(anyhow::Error::msg)?;
         let source_name = format!("{shader_name}\0");
-        let entry = format!("{}_{}\0", module.as_str(), match target {
-            ShaderTarget::Vertex => "vertex",
-            ShaderTarget::Fragment => "fragment",
-        });
-        let profile = match target {
-            ShaderTarget::Vertex => "vs_4_1\0",
-            ShaderTarget::Fragment => "ps_4_1\0",
-        };
+        let entry = format!("{}\0", target.entry(module));
+        let profile = format!("{}\0", target.profile());
         let mut compile_blob = None;
         let mut error_blob = None;
         let result = unsafe {
@@ -1562,21 +1544,19 @@ pub(crate) mod shader_resources {
         }
     }
 
-    #[cfg(not(debug_assertions))]
+    // This cfg is emitted only after all 16 native Windows O3 shaders
+    // have been compiled successfully by the build script.
+    #[cfg(gpui_precompiled_shaders)]
     include!(concat!(env!("OUT_DIR"), "/shaders_bytes.rs"));
 
-    #[cfg(debug_assertions)]
-    impl ShaderModule {
-        pub fn as_str(&self) -> &str {
-            match self {
-                ShaderModule::Quad => "quad",
-                ShaderModule::Shadow => "shadow",
-                ShaderModule::Underline => "underline",
-                ShaderModule::PathRasterization => "path_rasterization",
-                ShaderModule::PathSprite => "path_sprite",
-                ShaderModule::MonochromeSprite => "monochrome_sprite",
-                ShaderModule::PolychromeSprite => "polychrome_sprite",
-                ShaderModule::EmojiRasterization => "emoji_rasterization",
+    #[cfg(all(test, not(debug_assertions)))]
+    #[test]
+    fn optimized_shader_resources_have_all_dxbc_entries(){
+        for module in super::shader_catalog::MODULES {
+            for target in super::shader_catalog::TARGETS {
+                let raw=RawShaderBytes::new(module,target).unwrap();
+                let bytes=raw.as_bytes();
+                assert!(bytes.starts_with(b"DXBC")&&bytes.len()>32);
             }
         }
     }
