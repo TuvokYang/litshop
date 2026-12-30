@@ -1,5 +1,6 @@
 //! Versioned, in-process first-party service contracts. An external agent is a
 //! separate, explicitly trusted process; it is NOT an OS-level sandbox.
+mod agy_session;
 pub mod acp;
 pub mod acp_sessions;
 pub mod acp_queue;

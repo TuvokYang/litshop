@@ -660,6 +660,7 @@ pub struct AcpClient {
     next_id: u64,
     session_setup: AcpSessionSetup,
     setup_consumed: bool,
+    agy_append_attached: bool,
     native_calls: HashSet<String>,
     reference_terminal:Option<crate::reference_wire::ReferenceCommitReceipt>,
     lifecycle_terminal:bool,
@@ -864,6 +865,7 @@ impl AcpClient {
             next_id: 1,
             session_setup: AcpSessionSetup::default(),
             setup_consumed: false,
+            agy_append_attached: false,
             native_calls: HashSet::new(),
             reference_terminal:None,
             lifecycle_terminal:false,
@@ -1404,13 +1406,14 @@ impl AcpClient {
         if setup.native.is_some() { ensure!(research_capability(&self.capabilities),"Agent lacks direct native research tool extension"); }
         self.session_setup=setup;
         self.setup_consumed=false;
+        self.agy_append_attached=false;
         self.native_calls.clear();
         Ok(())
     }
     /// Missing system capability does not trigger an autonomous message.
     /// Native host may present this text with the first user-reviewed turn.
     pub fn fallback_system_prompt(&self)->Option<&str>{
-        if !self.capabilities.pointer("/sessionCapabilities/systemPrompt").is_some_and(Value::is_object) {
+        if !self.agy_append_attached && !self.capabilities.pointer("/sessionCapabilities/systemPrompt").is_some_and(Value::is_object) {
             self.session_setup.system_prompt.as_deref()
         } else {None}
     }
@@ -1681,6 +1684,11 @@ impl AcpClient {
         let mut p = json!({"cwd":self.workspace_path,"mcpServers":[]});
         ensure!(!self.setup_consumed, "ACP native research setup already bound to a session");
         self.session_setup.params(&self.capabilities,&mut p)?;
+        // The AGY-specific field is documented by the adapter for session/new,
+        // not load/resume. Prefer the generic carrier when already populated.
+        let agy_append = crate::agy_session::append_on_new(
+            &self.capabilities, self.session_setup.system_prompt.as_deref(), &mut p,
+        );
         if self.research_config_policy {
             // An obsolete saved permission/mode/worktree control never
             // travels over the wire. Filter only from this launch request,
@@ -1715,6 +1723,7 @@ impl AcpClient {
             bail!("Agent returned an invalid or reused session ID");
         }
         self.session_states.insert(id.clone(), result);
+        self.agy_append_attached=agy_append;
         self.setup_consumed=self.session_setup.native.is_some()||self.session_setup.system_prompt.is_some();
         // Most ACP adapters publish configOptions on session/new, not via
         // preflight session/options. Apply only now, before the first prompt,
