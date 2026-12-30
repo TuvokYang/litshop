@@ -119,6 +119,13 @@ impl AcpNativeTools {
     }
 }
 
+/// Hook into a SessionManager-owned logical attempt, only after all existing
+/// transport/host validations. Consumer never runs a tool itself.
+pub(crate) trait NativeLoopHost:Send+Sync{
+    fn authorize(&self,call:&crate::research_xml::XmlToolCall)->Result<crate::agent_loop::LoopPermit>;
+    fn returned(&self,permit:&crate::agent_loop::LoopPermit,result:crate::agent_loop::ToolResult)->Result<crate::agent_loop::LoopPermit>;
+    fn sent(&self,permit:&crate::agent_loop::LoopPermit)->Result<()>;
+}
 /// Fresh, native-reviewed setup specific to a single ACP session.
 #[derive(Default)]
 pub struct AcpSessionSetup {
@@ -127,6 +134,9 @@ pub struct AcpSessionSetup {
     guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     session_guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     lifecycle_renewal:Option<Arc<dyn Fn()->Result<()>+Send+Sync>>,
+    pub(crate) project_launch:Option<crate::turn_transcript::TranscriptScope>,
+    pub(crate) native_loop:Option<Arc<dyn NativeLoopHost>>,
+    pub(crate) xml_catalog:Option<(std::collections::BTreeSet<String>,bool)>,
 }
 impl AcpSessionSetup {
     pub fn new(
@@ -140,9 +150,25 @@ impl AcpSessionSetup {
                 "Invalid bounded research prompt"
             );
         }
-        Ok(Self { native, system_prompt, guard: None, session_guard: None, lifecycle_renewal:None })
+        Ok(Self { native, system_prompt, guard: None, session_guard: None, lifecycle_renewal:None,xml_catalog:None,native_loop:None,project_launch:None })
     }
 
+    /// Bind an app-launched research conversation before any process spawn.
+    /// This labels ownership; it grants no library or workspace access.
+    pub fn for_project(mut self,project_id:&str,project_revision:u64)->Result<Self>{
+        let scope=crate::turn_transcript::TranscriptScope{project_id:Some(project_id.to_owned()),project_revision:Some(project_revision),task_id:None,task_attempt_id:None};
+        scope.validate()?;ensure!(self.project_launch.as_ref().is_none_or(|p|*p==scope),"Project launch already bound");
+        self.project_launch=Some(scope);Ok(self)
+    }
+    /// The host explicitly selects XML at launch. A system prompt or provider
+    /// output that merely contains XML never enables this mode.
+    pub fn with_xml_loop(mut self,names:&[String],requires_complete:bool)->Result<Self>{
+        let catalog:std::collections::BTreeSet<String>=names.iter().filter(|n|crate::research_xml::is_xml_research_tool(n)).cloned().collect();
+        ensure!(self.native.is_none()&&!catalog.is_empty()&&catalog.len()<=64&&(!requires_complete||catalog.contains("complete")),"Invalid reviewed XML loop setup");
+        self.xml_catalog=Some((catalog,requires_complete));Ok(self)
+    }
+    pub(crate) fn native_loop_names(&self)->Option<std::collections::BTreeSet<String>>{self.native.as_ref().map(|n|n.names.iter().cloned().collect())}
+    pub(crate) fn xml_guard(&self)->Option<Arc<dyn Fn()->bool+Send+Sync>>{self.session_guard.clone()}
     /// Compose guards instead of replacing an existing host revocation check.
     pub fn with_authority_guard(
         mut self,
@@ -481,6 +507,9 @@ pub enum AcpEvent {
     },
     // Only emitted by the local verified dispatch path, never from agent updates.
     NativeResearchTool { call_id:String, name:String, phase:NativeResearchPhase },
+    /// Only typed, successfully dispatched owner-visible lifecycle reports; never
+    /// a source of loop termination, general tool arguments, or machine authority.
+    NativeLifecycleReport {call_id:String, name:String, arguments:Value},
     // Counts only; emitted after an authorized result is queued, not parsed from peer updates.
     NativeResearchReceipt {call_id:String, receipt:NativeResearchReceipt},
     ToolStatus {
@@ -616,6 +645,8 @@ pub struct AcpClient {
     writer: mpsc::SyncSender<Vec<u8>>,
     reader: mpsc::Receiver<ReadEvent>,
     workspace: tempfile::TempDir,
+    // Provider state/temp files must never be discovered as project files.
+    _private_home: tempfile::TempDir,
     workspace_path: String,
     timeout: Duration,
     cancel: Arc<AtomicBool>,
@@ -689,6 +720,9 @@ impl AcpClient {
             "Windows batch files are not supported; use an executable"
         );
         let workspace = tempfile::Builder::new().prefix("lit-acp-").tempdir()?;
+        let private_home=tempfile::Builder::new().prefix("lit-agent-state-").tempdir()?;
+        let home=private_home.path();
+        for name in ["config","cache","data","tmp"]{std::fs::create_dir(home.join(name))?;}
         let working_directory = reviewed
             .and_then(|review| review.cwd())
             .unwrap_or(workspace.path());
@@ -717,13 +751,16 @@ impl AcpClient {
                     cmd.env(name, value);
                 }
             }
-            cmd.env("HOME", workspace.path())
-                .env("USERPROFILE", workspace.path())
-                .env("TMP", workspace.path())
-                .env("TEMP", workspace.path())
-                .env("TMPDIR", workspace.path())
-                .env("XDG_CONFIG_HOME", workspace.path())
-                .env("XDG_CACHE_HOME", workspace.path());
+            cmd.env("HOME",home)
+                .env("USERPROFILE",home)
+                .env("TMP",home.join("tmp"))
+                .env("TEMP",home.join("tmp"))
+                .env("TMPDIR",home.join("tmp"))
+                .env("XDG_CONFIG_HOME",home.join("config"))
+                .env("XDG_CACHE_HOME",home.join("cache"))
+                .env("XDG_DATA_HOME",home.join("data"));
+            #[cfg(windows)]
+            cmd.env("APPDATA",home.join("config")).env("LOCALAPPDATA",home.join("data"));
         }
         if let Some(review) = reviewed {
             if review.profile().persistent_auth_home {
@@ -761,6 +798,11 @@ impl AcpClient {
             // honor the Agent default route, never inherit an ambient proxy.
             litshop_network::resolve_device_route(&litshop_network::ProxyTarget::AgentDefault)?
                 .apply_to_command(&mut cmd)?;
+        }
+        // A managed AGY restore can have retained files. Do not expose them
+        // as active project hooks or delete them: fail before spawning.
+        if reviewed.is_some_and(|r|r.profile().is_agy()){
+            ensure!(std::fs::read_dir(working_directory)?.next().is_none(),"AGY requires an empty process workspace; retained files were not changed");
         }
         let mut child = cmd
             .spawn()
@@ -805,6 +847,7 @@ impl AcpClient {
             writer: write_tx,
             reader: events_rx,
             workspace,
+            _private_home:private_home,
             workspace_path,
             timeout: config.timeout,
             cancel: Arc::new(AtomicBool::new(false)),
@@ -886,7 +929,7 @@ impl AcpClient {
         );
         if matches!(request["method"].as_str(),Some(RESEARCH_LIST|RESEARCH_CALL)){
             let mut accepted:Option<(String,String)>=None;
-            let mut receipt=None;
+            let mut receipt=None;let mut lifecycle_args=None;let mut logical_reply=None;
             let response=(||->Result<Value>{
                 let active=active_session.context("Native tool outside active prompt")?;
                 let turn=active_turn.context("Native turn token required")?;
@@ -932,7 +975,20 @@ impl AcpClient {
                 let cancel=self.cancel.clone();
                 let grant_current:OwnedTurnGuard=Arc::new(move|| !cancelled && Instant::now()<turn_deadline && !cancel.load(Ordering::Acquire));
                 if !grant_current() || !self.session_setup.authorized(){return Err(native_research_denied());}
-                let value=(native.dispatch)(name,args,grant_current.clone())?;
+                let permit=self.session_setup.native_loop.as_ref().map(|host|host.authorize(&crate::research_xml::XmlToolCall{
+                    name:name.into(),id:call_id.into(),arguments:args.clone()
+                })).transpose()?;
+                let tool_guard=if let Some(p)=permit.clone(){let g=grant_current.clone();Arc::new(move||p.guard_current()&&g()) as OwnedTurnGuard}else{grant_current.clone()};
+                let result=(native.dispatch)(name,args,tool_guard);
+                // A genuinely published local edit must still close the old
+                // generation, even if the logical attempt was just cancelled.
+                if let Ok(value)=&result{if let Some(r)=crate::reference_wire::terminal_receipt(name,args,value){self.reference_terminal=Some(r);}}
+                if let (Some(host),Some(p))=(&self.session_setup.native_loop,&permit){
+                    use crate::agent_loop::ToolResult;
+                    let msg=match &result{Ok(v)=>ToolResult::Returned(v.clone()),Err(e) if e.is::<NativeResearchDenied>()=>ToolResult::Denied,Err(_)=>ToolResult::Uncertain};
+                    logical_reply=Some(host.returned(p,msg)?);
+                }
+                let value=result?;
                 let result_bytes=serde_json::to_vec(&value)?.len();
                 if crate::lifecycle_wire::terminal_receipt(name,args,&value){
                     self.lifecycle_terminal=true;
@@ -946,6 +1002,7 @@ impl AcpClient {
                     ensure!(grant_current() && self.session_setup.authorized() && result_bytes<=2*1024*1024,"Native result unavailable or outcome uncertain");
                 }
                 receipt=NativeResearchReceipt::from_value(name,&value,result_bytes);
+                if crate::lifecycle_wire::is_tool(name){lifecycle_args=Some(args.clone());}
                 Ok(json!({"value":value}))
             })();
             let success=response.is_ok();
@@ -958,10 +1015,11 @@ impl AcpClient {
                 Err(_) if self.reference_terminal.is_some()=>Ok(()),
                 Err(_)=>self.send(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"Native tool denied, unavailable or outcome uncertain; inspect current state before retrying"}}))
             };
+            if sent.is_ok()&&(success||definite_denial){if let (Some(host),Some(p))=(&self.session_setup.native_loop,&logical_reply){host.sent(p)?;}}
             if let Some((call_id,name))=accepted {
                 let returned=success&&sent.is_ok();
-                on_event(AcpEvent::NativeResearchTool {call_id:call_id.clone(),name,phase:if returned{NativeResearchPhase::Returned}else if definite_denial{NativeResearchPhase::Denied}else{NativeResearchPhase::DeniedOrUncertain}});
-                if returned{if let Some(receipt)=receipt{on_event(AcpEvent::NativeResearchReceipt {call_id,receipt});}}
+                on_event(AcpEvent::NativeResearchTool {call_id:call_id.clone(),name:name.clone(),phase:if returned{NativeResearchPhase::Returned}else if definite_denial{NativeResearchPhase::Denied}else{NativeResearchPhase::DeniedOrUncertain}});
+                if returned{if let Some(arguments)=lifecycle_args{on_event(AcpEvent::NativeLifecycleReport{call_id:call_id.clone(),name,arguments});}if let Some(receipt)=receipt{on_event(AcpEvent::NativeResearchReceipt {call_id,receipt});}}
             }
             return sent;
         }

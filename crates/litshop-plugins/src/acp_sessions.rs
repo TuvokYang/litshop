@@ -350,7 +350,13 @@ pub struct SessionStatus{
 }
 #[derive(Clone,Debug)]
 pub struct SessionUpdate{pub local_id:String,pub turn:Option<u64>,pub event:AcpEvent}
+#[path="session_logical.rs"] mod session_logical;
+use session_logical::SessionLoop;
+pub use session_logical::XmlExecution;
+use crate::agent_loop::{LoopEvent,LoopEffect,LoopPermit,LoopPhase,ProviderEnd,ToolResult,TerminalReason};
+use crate::research_xml::XmlToolCall;
 struct State{
+    logical:SessionLoop,
     status:SessionStatus,cancel:Option<CancelHandle>,cancel_requested:bool,next_turn:u64,
     queue:Option<QueueStore>,turn_observer:Option<TurnAccumulator>,
     transcript_scope:Option<TranscriptScope>,transcript_scope_frozen:bool,
@@ -369,6 +375,17 @@ impl State{
     fn queue_pause(&mut self,reason:&str){
         if let Some(q)=self.queue.as_mut(){if q.pause(reason).is_err(){self.status.runtime_error=Some("Queue persistence failed; automatic dispatch disabled".into());}self.runtime_changed();}
     }
+    fn publish_logical(&mut self){
+        if let Some(r)=self.logical.take_receipt(){
+            let Some((first,last))=r.initial_turn.zip(r.final_turn)else{return;};
+            let ok=r.queue_may_advance && !self.cancel_requested && !self.status.transcript_persist_failed && self.logical.authorized()
+                && self.logical.config_current(self.status.config_revision);
+            self.logical.boundary=ok.then_some(last);
+            let state=if ok{QueueEntryState::Completed{turn:last}}else if matches!(r.reason,TerminalReason::Interrupted){QueueEntryState::Uncertain{turn:last}}else{QueueEntryState::Stopped{turn:last}};
+            if let Some(q)=self.queue.as_mut(){if q.finish_logical(first,last,state,ok).is_err(){self.status.runtime_error=Some("Logical queue receipt unavailable".into());}}
+            self.runtime_changed();
+        }
+    }
     fn queue_finish(&mut self,turn:u64,state:QueueEntryState,normal:bool){
         if let Some(q)=self.queue.as_mut(){if q.finish(turn,state,normal).is_err(){self.status.runtime_error=Some("Queue receipt persistence failed; automatic dispatch disabled".into());}self.runtime_changed();}
     }
@@ -384,6 +401,7 @@ impl State{
         });
         self.status.negotiated=Some(Arc::new(next));
         self.status.config_revision=self.status.config_revision.saturating_add(1);
+        self.logical.revoke();self.publish_logical();
         // Merely changing a display label or available list still invalidates
         // stale menus. An actual selection change additionally invalidates
         // measurements tied to the earlier model/config. Last completed turn
@@ -486,6 +504,10 @@ struct LaunchGuard {
     proof:Mutex<Option<(ManagedHistoryProof,String)>>,
 }
 impl LaunchGuard {
+    fn has_managed_lease(&self)->bool{
+        #[cfg(target_os="linux")] {self.managed.is_some()}
+        #[cfg(not(target_os="linux"))] {false}
+    }
     fn verify(&self,review:&AgentLaunchReview)->Result<()> {
         #[cfg(target_os="linux")]
         if let Some((lease,original))=&self.managed{
@@ -631,14 +653,18 @@ impl SessionManager{
         let attach=if resume{AcpAttach::Resume{session_id:remote.clone()}}else{AcpAttach::Load{session_id:remote.clone()}};
         self.open(history.local_id.clone(),history.binding.clone(),launch,attach,Some(history),setup,approved,auth,LaunchGuard{managed:Some((lease,original)),proof:Mutex::new(Some((proof,remote)))})
     }
-    fn open(&mut self,local_id:String,binding:SessionBinding,review:AgentLaunchReview,attach:AcpAttach,saved:Option<SavedConversation>,setup:AcpSessionSetup,approved:bool,auth:impl FnOnce(&[AcpAuthMethod])->Option<String>+Send+'static,guard:LaunchGuard)->Result<()>{
+    fn open(&mut self,local_id:String,binding:SessionBinding,review:AgentLaunchReview,attach:AcpAttach,saved:Option<SavedConversation>,mut setup:AcpSessionSetup,approved:bool,auth:impl FnOnce(&[AcpAuthMethod])->Option<String>+Send+'static,guard:LaunchGuard)->Result<()>{
         ensure!(approved,"explicit native trust and session approval required");
         binding.validate()?;ensure!(valid_id(&local_id)&&self.entries.len()<MAX_SESSIONS&&!self.entries.contains_key(&local_id),"conversation ID or capacity invalid");
+        let project_launch=setup.project_launch.clone();
+        ensure!((project_launch.is_none()&&!review.profile().is_agy())||review.cwd().is_none()||guard.has_managed_lease(),
+            "Project and AGY sessions require private temporary or reviewed managed workspace; fixed profile working directory was not disclosed");
         let history=saved.as_ref().map(|h|h.turns.clone()).unwrap_or_default();
         let next_turn=history.last().map_or(1,|t|t.turn.saturating_add(1));
         ensure!(next_turn<u64::MAX,"conversation turn limit");
-        let shared=Arc::new(Mutex::new(State{status:SessionStatus{local_id:local_id.clone(),session_epoch:uuid::Uuid::new_v4().to_string(),binding,phase:SessionPhase::Opening,active_turn:None,completed_turn:history.last().map(|t|t.turn),remote_id:None,error:None,updates_truncated:false,negotiated:None,config_revision:0,runtime_revision:0,config_pending:false,quota_pending:false,
-            supports_account_quota:false,usage:Arc::new(SessionUsageSnapshot::default()),turn_statistics:None,last_turn_telemetry:None,telemetry_persist_failed:false,transcript_persist_failed:false,runtime_error:None},cancel:None,cancel_requested:false,next_turn,queue:None,turn_observer:None,transcript_scope:None,transcript_scope_frozen:false,fallback_prompt:None,last_turn:history.last().cloned(),history:history.into(),history_truncated:saved.as_ref().is_some_and(|h|h.truncated),updates:VecDeque::new(),update_bytes:0,#[cfg(target_os="linux")] verification_job:None}));
+        let shared=Arc::new(Mutex::new(State{logical:SessionLoop::new(setup.xml_catalog.clone(),setup.native_loop_names(),setup.xml_guard()),status:SessionStatus{local_id:local_id.clone(),session_epoch:uuid::Uuid::new_v4().to_string(),binding,phase:SessionPhase::Opening,active_turn:None,completed_turn:history.last().map(|t|t.turn),remote_id:None,error:None,updates_truncated:false,negotiated:None,config_revision:0,runtime_revision:0,config_pending:false,quota_pending:false,
+            supports_account_quota:false,usage:Arc::new(SessionUsageSnapshot::default()),turn_statistics:None,last_turn_telemetry:None,telemetry_persist_failed:false,transcript_persist_failed:false,runtime_error:None},cancel:None,cancel_requested:false,next_turn,queue:None,turn_observer:None,transcript_scope:project_launch,transcript_scope_frozen:false,fallback_prompt:None,last_turn:history.last().cloned(),history:history.into(),history_truncated:saved.as_ref().is_some_and(|h|h.truncated),updates:VecDeque::new(),update_bytes:0,#[cfg(target_os="linux")] verification_job:None}));
+        if setup.native_loop_names().is_some(){setup.native_loop=Some(Arc::new(session_logical::NativeHost(Arc::downgrade(&shared))));}
         let (tx,rx)=mpsc::sync_channel(1);
         let worker_state=shared.clone();
         let guard=Arc::new(guard);
@@ -704,6 +730,7 @@ impl SessionManager{
                         }
                     };
                     if worker_state.lock().unwrap().status.phase==SessionPhase::Closing{break;}
+                    {let mut s=worker_state.lock().unwrap();s.logical.idle_tick();s.publish_logical();}
                     // Consume idle notifications before starting the next
                     // command. Never knowingly send a stale config selection
                     // or interpret queued idle text as the next prompt's text.
@@ -837,7 +864,9 @@ impl SessionManager{
                                 let valid=s.status.phase==SessionPhase::Running&&s.status.active_turn==Some(turn)&&!s.cancel_requested&&
                                     s.queue.as_ref().is_some_and(|q|s.queue_owner(q.scope().clone()).is_ok_and(|o|q.valid_claim(entry_id,turn,&o)));
                                 if !valid{
-                                    s.queue_finish(turn,QueueEntryState::Stopped{turn},false);s.status.active_turn=None;
+                                    if s.logical.enabled(){s.logical.session_ended();s.publish_logical();}
+                                    else{s.queue_finish(turn,QueueEntryState::Stopped{turn},false);}
+                                    s.status.active_turn=None;
                                     if s.status.phase==SessionPhase::Closing{break;}
                                     s.status.phase=SessionPhase::Ready;
                                     s.status.runtime_error=Some("Queued dispatch was stopped before sending; review remaining entries".into());
@@ -883,6 +912,7 @@ impl SessionManager{
                                     ensure!(s.status.phase==SessionPhase::Running&&s.status.active_turn==Some(turn)&&!s.cancel_requested,"turn stopped before sending");
                                     s.start_observer(turn);
                                 }
+                                {let s=worker_state.lock().unwrap();s.logical.claim_provider(turn,wire_text)?;}
                                 prompt_attempted=true;
                                 client.prompt_with_events(&id,wire_text,|event|{
                                 if let AcpEvent::AgentText{text:chunk}=&event{
@@ -899,7 +929,8 @@ impl SessionManager{
                             s.status.active_turn=None;
                             let normal=matches!(&result,Ok(r) if r.stop_reason=="end_turn")&&!s.cancel_requested&&s.status.phase!=SessionPhase::Closing;
                             let queue_outcome=match &result{Ok(_) if normal=>QueueEntryState::Completed{turn},Ok(_)=>QueueEntryState::Stopped{turn},Err(_) if !prompt_attempted=>QueueEntryState::Stopped{turn},Err(_)=>QueueEntryState::Uncertain{turn}};
-                            s.queue_finish(turn,queue_outcome,normal);
+                            // A physical transcript is finalized below BEFORE a logical
+                            // queue receipt. XML intermediate turns are never queue completion.
                             let outcome=match &result{
                                 Ok(_) if normal=>TurnOutcome::Completed,
                                 Ok(r) if r.stop_reason=="cancelled"=>TurnOutcome::Cancelled,
@@ -920,6 +951,14 @@ impl SessionManager{
                             if let Some(record)=telemetry{s.receipt_published(record,persisted);}
                             if archive_failed{s.status.transcript_persist_failed=true;s.queue_pause("Conversation archive receipt failed; queue paused");s.runtime_changed();}
 
+                            if s.logical.enabled(){
+                                let end=match &result{
+                                    Ok(r) if normal&&!archive_failed=>ProviderEnd::EndTurn{text:r.text.clone(),truncated:false},
+                                    Ok(r) if r.stop_reason=="cancelled"=>ProviderEnd::Cancelled,
+                                    Ok(r) if r.stop_reason=="refusal"=>ProviderEnd::Refusal,
+                                    _=>ProviderEnd::Interrupted};
+                                s.logical.provider_finished(turn,end);s.publish_logical();
+                            }else{s.queue_finish(turn,if archive_failed{QueueEntryState::Uncertain{turn}}else{queue_outcome},normal&&!archive_failed);}
                             if s.status.phase==SessionPhase::Closing{break;}
                             match result{Ok(result)=>{let terminal=result.stop_reason=="reference_committed";s.finish(turn,text,result);if terminal{s.status.phase=SessionPhase::Closed;break;}},Err(_)=>{s.status.error=Some(if s.status.transcript_persist_failed{"Conversation archive unavailable; turn not sent or final receipt not saved"}else{"ACP turn failed; reconnect explicitly"}.into());s.status.phase=SessionPhase::Failed;break;}}
                             if s.status.phase==SessionPhase::Closing{break;}s.status.phase=SessionPhase::Ready;
@@ -933,7 +972,8 @@ impl SessionManager{
                 drop(s);let persisted=TurnTelemetryStore::default_device().and_then(|store|store.append(&record)).is_ok();
                 s=worker_state.lock().unwrap();s.receipt_published(record,persisted);
             }
-            if let Some(turn)=s.status.active_turn{s.queue_finish(turn,QueueEntryState::Uncertain{turn},false);}
+            if s.logical.enabled(){s.logical.session_ended();s.publish_logical();}
+            else if let Some(turn)=s.status.active_turn{s.queue_finish(turn,QueueEntryState::Uncertain{turn},false);}
             s.queue_pause("Session closed; queued work cannot automatically resume");
             s.cancel=None;s.fallback_prompt=None;s.status.active_turn=None;
             s.status.config_pending=false;s.status.quota_pending=false;
@@ -1107,6 +1147,7 @@ impl SessionManager{
         scope.validate()?;
         let entry=self.entries.get(id).context("unknown conversation")?;let mut s=entry.shared.lock().unwrap();
         ensure!(matches!(s.status.phase,SessionPhase::Ready|SessionPhase::Running),"session not attached");
+        if let Some(t)=&s.transcript_scope{ensure!(t.task_attempt_id.is_none(),"A scheduler task requires its own reviewed attempt; ordinary conversation queue unavailable");ensure!(t.project_id==scope.project_id&&t.project_revision==scope.project_revision&&t.task_id==scope.task_id,"Queue and conversation project scopes differ");}
         let owner=s.queue_owner(scope)?;
         if let Some(q)=&s.queue{ensure!(q.current_owner(&owner),"queue authority changed");return Ok(());}
         s.queue=Some(QueueStore::open(root,owner)?);s.runtime_changed();Ok(())
@@ -1134,15 +1175,19 @@ impl SessionManager{
         ensure!(!s.cancel_requested&&matches!(s.status.phase,SessionPhase::Running|SessionPhase::Ready),"queue session is not live");
         let boundary=if s.status.phase==SessionPhase::Running{s.status.active_turn.context("active turn missing")?}
         else{let t=s.last_turn.as_ref().context("normal completion required")?;ensure!(t.result.stop_reason=="end_turn"&&s.status.completed_turn==Some(t.turn),"normal completion required");t.turn};
+        ensure!(s.status.phase==SessionPhase::Running||s.logical.can_advance(boundary),"not a completed logical attempt");
         let scope=s.queue.as_ref().context("queue not configured")?.scope().clone();let owner=s.queue_owner(scope)?;
         let result=s.queue.as_mut().unwrap().resume(&owner,boundary);s.runtime_changed();result
     }
     /// Called only after the presentation has integrated this exact terminal
     /// turn. This is an acknowledgement, not a new permission. No next-round
     /// injection is inferred from ACP streaming, since none was negotiated.
+    pub fn can_dispatch_after(&self,id:&str,turn:u64)->bool{
+        self.entries.get(id).and_then(|e|e.shared.lock().ok()).is_some_and(|s|s.runtime_idle()&&!s.cancel_requested&&s.logical.can_advance(turn)&&s.status.completed_turn==Some(turn)&&s.last_turn.as_ref().is_some_and(|t|t.turn==turn&&t.result.stop_reason=="end_turn"))
+    }
     pub fn dispatch_queued_after(&self,id:&str,completed_turn:u64,scope:&QueueScope)->Result<Option<QueueDispatch>>{
         let entry=self.entries.get(id).context("unknown conversation")?;let mut s=entry.shared.lock().unwrap();
-        if !s.runtime_idle()||s.cancel_requested||s.status.completed_turn!=Some(completed_turn)||s.last_turn.as_ref().is_none_or(|t|t.turn!=completed_turn||t.result.stop_reason!="end_turn"){return Ok(None);}
+        if !s.logical.can_advance(completed_turn)||!s.runtime_idle()||s.cancel_requested||s.status.completed_turn!=Some(completed_turn)||s.last_turn.as_ref().is_none_or(|t|t.turn!=completed_turn||t.result.stop_reason!="end_turn"){return Ok(None);}
         #[cfg(target_os="linux")] if s.verification_job.is_some(){return Ok(None);}
         let owner=s.queue_owner(scope.clone())?;
         if s.queue.as_ref().is_none_or(|q|!q.has_pending()){return Ok(None);}
@@ -1151,7 +1196,7 @@ impl SessionManager{
         let turn=s.next_turn;ensure!(turn<u64::MAX&&turn>completed_turn,"queue turn limit");
         let claim=s.queue.as_mut().unwrap().claim(&owner,completed_turn,turn);s.runtime_changed();
         let Some((dispatch,prompt))=claim?else{return Ok(None);};
-        if let Err(e)=Self::send_locked(entry,&mut s,prompt,dispatch.display.clone(),Some(dispatch.entry_id.clone())){
+        if let Err(e)=Self::send_locked(entry,&mut s,prompt,dispatch.display.clone(),Some(dispatch.entry_id.clone()),None){
             s.queue_finish(turn,QueueEntryState::Stopped{turn},false);return Err(e);
         }
         Ok(Some(dispatch))
@@ -1167,7 +1212,7 @@ impl SessionManager{
         ensure!(explicit_send_approved&&!text.trim().is_empty()&&text.len()<=MAX_PROMPT&&!visible.trim().is_empty()&&visible.len()<=MAX_PROMPT,"explicit bounded turn approval required");
         let entry=self.entries.get(id).context("unknown conversation")?;let mut s=entry.shared.lock().unwrap();
         ensure!(s.queue.as_ref().is_none_or(QueueStore::permits_manual),"queued research work is waiting; pause the queue before sending another prompt");
-        Self::send_locked(entry,&mut s,text,visible,None)
+        Self::send_locked(entry,&mut s,text,visible,None,None)
     }
     /// A local archive label, never a tool grant. Explicitly frozen before
     /// the first send; no retroactive reclassification of old turns.
@@ -1176,32 +1221,34 @@ impl SessionManager{
         ensure!(scope.task_attempt_id.as_deref().is_none_or(|v|v==id),"task run does not match session");
         let entry=self.entries.get(id).context("unknown conversation")?;let mut s=entry.shared.lock().unwrap();
         if s.transcript_scope.as_ref()==Some(scope){return Ok(())}
-        ensure!(!s.transcript_scope_frozen&&s.transcript_scope.is_none()&&matches!(s.status.phase,SessionPhase::Opening|SessionPhase::Ready),"transcript scope already bound");
+        ensure!(!s.transcript_scope_frozen&&s.transcript_scope.as_ref().is_none_or(|p|p.project_id==scope.project_id&&p.project_revision==scope.project_revision&&p.task_id.is_none())&&matches!(s.status.phase,SessionPhase::Opening|SessionPhase::Ready),"transcript scope already bound");
         s.transcript_scope=Some(scope.clone());Ok(())
     }
-    fn send_locked(entry:&Entry,s:&mut State,text:String,visible:String,queue_claim:Option<String>)->Result<u64>{
+    fn send_locked(entry:&Entry,s:&mut State,text:String,visible:String,queue_claim:Option<String>,continuation:Option<u64>)->Result<u64>{
         ensure!(s.runtime_idle(),"conversation is not idle and ready");
         #[cfg(target_os="linux")] ensure!(s.verification_job.is_none(),"verification in progress");
         let turn=s.next_turn;ensure!(turn<u64::MAX,"conversation turn limit");
         let wire=s.fallback_prompt.as_deref().map(|p|fallback_wire(p,&text)).transpose()?;
+        let (status,scope)=(s.status.clone(),s.transcript_scope.clone());
+        s.logical.begin(&status,&scope,turn,wire.as_deref().unwrap_or(&text),queue_claim.as_deref(),continuation)?;
         s.transcript_scope_frozen=true;s.status.transcript_persist_failed=false;s.next_turn+=1;s.cancel_requested=false;s.status.phase=SessionPhase::Running;s.status.active_turn=Some(turn);
         s.status.turn_statistics=None;
         {let usage=Arc::make_mut(&mut s.status.usage);usage.model_call=None;usage.turn=None;}
         s.status.runtime_error=None;s.runtime_changed();
-        if entry.tx.try_send(Command::Turn{turn,text,visible,wire,queue_claim}).is_err(){s.status.phase=SessionPhase::Failed;s.status.active_turn=None;anyhow::bail!("conversation worker unavailable");}
+        if entry.tx.try_send(Command::Turn{turn,text,visible,wire,queue_claim}).is_err(){s.logical.session_ended();s.publish_logical();s.status.phase=SessionPhase::Failed;s.status.active_turn=None;anyhow::bail!("conversation worker unavailable");}
         s.fallback_prompt=None;Ok(turn)
     }
     pub fn cancel(&self,id:&str,turn:u64)->Result<()>{
         let entry=self.entries.get(id).context("unknown conversation")?;let mut s=entry.shared.lock().unwrap();
         ensure!(s.status.phase==SessionPhase::Running&&s.status.active_turn==Some(turn),"stale cancellation");
-        s.cancel_requested=true;s.queue_pause("Active turn cancelled; queue paused");
+        s.cancel_requested=true;s.logical.stop();s.queue_pause("Active turn cancelled; queue paused");
         s.cancel.as_ref().context("cancel unavailable")?.cancel();Ok(())
     }
     pub fn close(&self,id:&str)->Result<()>{
         let entry=self.entries.get(id).context("unknown conversation")?;let mut s=entry.shared.lock().unwrap();
         if matches!(s.status.phase,SessionPhase::Closed|SessionPhase::Failed){return Ok(())}
         #[cfg(target_os="linux")] if let Some(job)=&s.verification_job{job.cancel();}
-        s.cancel_requested=true;s.queue_pause("Session closing; queue paused");s.status.phase=SessionPhase::Closing;if let Some(handle)=&s.cancel{handle.cancel();}
+        s.cancel_requested=true;s.logical.stop();s.publish_logical();s.queue_pause("Session closing; queue paused");s.status.phase=SessionPhase::Closing;if let Some(handle)=&s.cancel{handle.cancel();}
         let _=entry.tx.try_send(Command::Close);Ok(())
     }
     /// Only remove a returned worker, never join a running child on UI thread.

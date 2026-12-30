@@ -129,3 +129,93 @@ fn close(m:&mut SessionManager,id:&str){
  let store=TurnTranscriptStore::default_device().unwrap();let list=store.list_attempt("archive-project","archive-task",&id,10).unwrap();
  assert_eq!(list.len(),1);assert_eq!(list[0].session_epoch,epoch);assert_eq!(list[0].turn,t);
 }
+
+#[test]fn xml_claim_spans_provider_end_then_disclosure_and_rebases_remaining_queue(){
+ use litshop_plugins::{acp::AcpSessionSetup,agent_loop::ToolResult};
+ let root=tempfile::tempdir().unwrap();let mut m=SessionManager::new();let id="xml-queue";let scope=QueueScope::default();
+ let setup=AcpSessionSetup::new(None,None).unwrap().with_xml_loop(&["get_item".into()],false).unwrap();
+ m.open_new_with_setup(id.into(),profile().review().unwrap(),vec![],setup,true,|_|None).unwrap();
+ wait(&m,id,|s|s.phase==SessionPhase::Ready);m.configure_queue(id,&root.path().join("queues"),scope.clone()).unwrap();
+ let t=m.send(id,"initial".into(),true).unwrap();
+ let a=m.enqueue_after(id,t,"xml-queued".into(),"show".into(),true).unwrap();
+ let b=m.enqueue_after(id,t,"trailing".into(),"show".into(),true).unwrap();complete(&m,id,t);
+ let q=m.dispatch_queued_after(id,t,&scope).unwrap().unwrap();complete(&m,id,q.turn);
+ let snapshot=m.queue_status(id).unwrap();assert_eq!(snapshot.entries[0].id,a.id);
+ assert_eq!(snapshot.entries[0].state,QueueEntryState::Dispatching{turn:q.turn});
+ assert!(m.dispatch_queued_after(id,q.turn,&scope).unwrap().is_none());assert!(m.logical_terminal(id).is_none());
+ let call=m.xml_pending_call(id,q.turn).unwrap();let mut tamper=call.clone();tamper.id="other".into();
+ assert!(m.xml_authorize_tool(id,&tamper).is_err());let effect=m.xml_authorize_tool(id,&call).unwrap();
+ assert!(m.xml_authorize_tool(id,&call).is_err());assert!(effect.guard().guard_current());
+ let wire=effect.finish(ToolResult::Returned(serde_json::json!({"title":"example"}))).unwrap().unwrap();
+ assert!(m.send_xml_continuation(id,q.turn,"changed","result".into(),true).is_err());
+ assert!(m.send_xml_continuation(id,q.turn,&wire,"result".into(),false).is_err());
+ let t=m.send_xml_continuation(id,q.turn,&wire,"result".into(),true).unwrap();complete(&m,id,t);
+ assert_eq!(m.last_turn(id).unwrap().result.text,"XML final");let receipt=m.logical_terminal(id).unwrap();assert_eq!(receipt.initial_turn,Some(q.turn));assert_eq!(receipt.final_turn,Some(t));assert_eq!(receipt.provider_rounds,2);let snapshot=m.queue_status(id).unwrap();
+ assert_eq!(snapshot.entries.len(),1);assert_eq!(snapshot.entries[0].id,b.id);assert_eq!(snapshot.entries[0].after_turn,t);
+ let tail=m.dispatch_queued_after(id,t,&scope).unwrap().unwrap();assert_eq!(tail.entry_id,b.id);complete(&m,id,tail.turn);close(&mut m,id);
+}
+#[test]fn withholding_xml_call_stops_original_queued_claim_not_next(){
+ use litshop_plugins::acp::AcpSessionSetup;
+ let root=tempfile::tempdir().unwrap();let mut m=SessionManager::new();let id="xml-denied";let scope=QueueScope::default();
+ let setup=AcpSessionSetup::default().with_xml_loop(&["get_item".into()],false).unwrap();
+ m.open_new_with_setup(id.into(),profile().review().unwrap(),vec![],setup,true,|_|None).unwrap();
+ wait(&m,id,|s|s.phase==SessionPhase::Ready);m.configure_queue(id,&root.path().join("queues"),scope.clone()).unwrap();
+ let t=m.send(id,"first".into(),true).unwrap();m.enqueue_after(id,t,"xml-queued".into(),"xml".into(),true).unwrap();
+ let b=m.enqueue_after(id,t,"must not run".into(),"next".into(),true).unwrap();complete(&m,id,t);
+ let q=m.dispatch_queued_after(id,t,&scope).unwrap().unwrap();complete(&m,id,q.turn);
+ m.xml_withhold(id,q.turn).unwrap();assert!(m.xml_pending_call(id,q.turn).is_none());
+ assert!(m.dispatch_queued_after(id,q.turn,&scope).unwrap().is_none());assert!(m.resume_queue(id,true).is_err());
+ let snapshot=m.queue_status(id).unwrap();assert!(snapshot.paused);assert_eq!(snapshot.entries.len(),1);assert_eq!(snapshot.entries[0].id,b.id);
+ let disk:serde_json::Value=serde_json::from_reader(std::fs::File::open(root.path().join("queues").join(id).join("queue.json")).unwrap()).unwrap();
+ assert_eq!(disk["entries"][0]["state"]["stopped"]["turn"],q.turn);
+ close(&mut m,id);
+}
+
+#[test]fn queue_cannot_be_rebound_to_another_project_or_revision(){
+ use litshop_plugins::turn_transcript::TranscriptScope;
+ let root=tempfile::tempdir().unwrap();let mut m=SessionManager::new();let id="project-queue";
+ m.open_new(id.into(),profile().review().unwrap(),vec![],true,|_|None).unwrap();
+ let transcript=TranscriptScope{project_id:Some("research-a".into()),project_revision:Some(1),task_id:None,task_attempt_id:None};
+ m.bind_transcript_scope(id,&transcript).unwrap();wait(&m,id,|s|s.phase==SessionPhase::Ready);
+ let scope=QueueScope{project_id:transcript.project_id.clone(),project_revision:Some(1),..Default::default()};
+ m.configure_queue(id,&root.path().join("queues"),scope.clone()).unwrap();
+ assert!(m.configure_queue(id,&root.path().join("other"),QueueScope{project_id:Some("research-b".into()),..scope.clone()}).is_err());
+ assert!(m.configure_queue(id,&root.path().join("other"),QueueScope{project_revision:Some(2),..scope}).is_err());
+ close(&mut m,id);
+}
+
+#[test]fn project_launch_uses_distinct_private_provider_directories_no_library_cwd(){
+ use litshop_plugins::acp::AcpSessionSetup;
+ let root=tempfile::tempdir().unwrap();let library=root.path().join("library");std::fs::create_dir(&library).unwrap();
+ let mut m=SessionManager::new();let mut p=profile();
+ p.cwd=Some(library.clone());
+ assert!(m.open_new_with_setup("a".into(),p.review().unwrap(),vec![],AcpSessionSetup::default().for_project("p1",1).unwrap(),true,|_|None).is_err());
+ assert!(m.status("a").is_none());
+ p.cwd=None;let mut scratches=vec![];
+ for (id,project) in [("a","p1"),("b","p2")]{
+  m.open_new_with_setup(id.into(),p.review().unwrap(),vec![],AcpSessionSetup::default().for_project(project,1).unwrap(),true,|_|None).unwrap();
+  wait(&m,id,|s|s.phase==SessionPhase::Ready);let t=m.send(id,"scratch-identity".into(),true).unwrap();complete(&m,id,t);
+  let path=PathBuf::from(m.last_turn(id).unwrap().result.text);assert!(path.is_absolute()&&path.is_dir()&&!path.starts_with(&library));
+  assert!(m.configure_queue(id,&root.path().join("queues"),QueueScope{project_id:Some("different".into()),project_revision:Some(1),..Default::default()}).is_err());
+  scratches.push(path);
+ }
+ assert_ne!(scratches[0],scratches[1]);close(&mut m,"a");assert!(!scratches[0].exists()&&scratches[1].exists());
+ close(&mut m,"b");assert!(!scratches[1].exists());
+}
+
+#[test]fn native_normal_stop_without_successful_required_report_cannot_advance_queue(){
+ use litshop_plugins::acp::{AcpNativeTools,AcpSessionSetup};
+ for (id,request) in [("absent","no report"),("blocked","blocked lifecycle")]{
+     let root=tempfile::tempdir().unwrap();let mut m=SessionManager::new();let scope=QueueScope::default();
+     let mut profile=profile();profile.args=vec!["--queue-lifecycle".into()];
+     let native=AcpNativeTools::new_guarded(vec![litshop_plugins::lifecycle_wire::definition("complete").unwrap()],
+       |_,_,current|{assert!(current());Ok(serde_json::json!({"report_recorded":true,"terminal":true,"success_verified":false}))}).unwrap();
+     m.open_new_with_setup(id.into(),profile.review().unwrap(),vec![],AcpSessionSetup::new(Some(native),None).unwrap(),true,|_|None).unwrap();
+     wait(&m,id,|s|s.phase==SessionPhase::Ready);m.configure_queue(id,&root.path().join("queues"),scope.clone()).unwrap();
+     let t=m.send(id,request.into(),true).unwrap();m.enqueue_after(id,t,"never sent".into(),"next".into(),true).unwrap();complete(&m,id,t);
+     assert_eq!(m.last_turn(id).unwrap().result.stop_reason,"end_turn");
+     assert_eq!(m.logical_terminal(id).unwrap().reason,if id=="blocked"{litshop_plugins::agent_loop::TerminalReason::Blocked}else{litshop_plugins::agent_loop::TerminalReason::Failed});
+     assert!(!m.can_dispatch_after(id,t));assert!(m.queue_status(id).unwrap().paused);
+     assert!(m.dispatch_queued_after(id,t,&scope).unwrap().is_none());close(&mut m,id);
+ }
+}

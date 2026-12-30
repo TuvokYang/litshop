@@ -1,0 +1,182 @@
+//! SessionManager-owned state for one reviewed logical input. No GUI callback
+//! may fabricate a provider terminal or turn a pending XML result into a grant.
+use super::*;
+use crate::agent_loop::{payload_sha256,LoopBinding,LoopMachine,LoopPolicy,LoopProtocol,LoopTerminal,ReviewToken,StartOrigin};
+use std::{collections::BTreeSet,time::Instant};
+
+pub(super) struct SessionLoop {
+    pub(super) boundary:Option<u64>,
+    protocol:LoopProtocol,
+    catalog:Option<(BTreeSet<String>,bool)>,
+    live:Option<Arc<dyn Fn()->bool+Send+Sync>>,
+    machine:Option<LoopMachine>,
+    provider:Option<(u64,LoopPermit)>,
+    review:Option<(ReviewToken,XmlToolCall)>,
+    disclosure:Option<(ReviewToken,String)>,
+    receipt:Option<LoopTerminal>,
+    awaiting_worker:bool,
+}
+impl SessionLoop {
+    pub(super) fn new(catalog:Option<(BTreeSet<String>,bool)>,native:Option<BTreeSet<String>>,live:Option<Arc<dyn Fn()->bool+Send+Sync>>)->Self{
+        let protocol=if native.is_some(){LoopProtocol::Native}else{LoopProtocol::Xml};
+        let catalog=native.map(|n|{let required=n.contains("complete");(n,required)}).or(catalog);
+        Self{boundary:None,protocol,catalog,live,machine:None,provider:None,review:None,disclosure:None,receipt:None,awaiting_worker:false}
+    }
+    pub(super) fn enabled(&self)->bool{self.catalog.is_some()}
+    pub(super) fn authorized(&self)->bool{self.live.as_ref().is_none_or(|g|g())}
+    pub(super) fn config_current(&self,revision:u64)->bool{self.machine.as_ref().is_some_and(|m|m.binding().config_revision==revision)}
+    pub(super) fn can_advance(&self,turn:u64)->bool{!self.enabled()||self.boundary==Some(turn)}
+    pub(super) fn take_receipt(&mut self)->Option<LoopTerminal>{self.receipt.take()}
+    fn apply(&mut self,event:LoopEvent)->Result<Option<LoopPermit>>{
+        let m=self.machine.as_mut().context("No reviewed logical attempt")?;
+        let effects=m.apply(&m.key().clone(),Instant::now(),event)?;
+        let mut permit=None;
+        for e in effects{
+            match e{
+                LoopEffect::DispatchProvider{turn,permit:p,..}=>{self.provider=Some((turn,p));self.disclosure=None;}
+                LoopEffect::ReviewXmlTool{ticket,call}=>{self.provider=None;self.review=Some((ticket,call));}
+                LoopEffect::ExecuteXmlTool{permit:p,..}=>{self.review=None;self.awaiting_worker=true;permit=Some(p);}
+                LoopEffect::ReviewXmlResult{ticket,wire,..}=>{self.disclosure=Some((ticket,wire));}
+                LoopEffect::Terminal(t)=>{self.receipt=Some(t);self.review=None;self.disclosure=None;self.provider=None;}
+                LoopEffect::PauseQueue|LoopEffect::StopWorker=>{self.provider=None;self.review=None;self.disclosure=None;}
+                LoopEffect::PermitNativeTool{permit:p,..}=>{permit=Some(p);}
+                LoopEffect::ReplyNative{permit:p,reply}=>{p.claim_native_reply(&reply)?;permit=Some(p);}
+
+            }
+        }
+        Ok(permit)
+    }
+    pub(super) fn begin(&mut self,status:&SessionStatus,scope:&Option<TranscriptScope>,turn:u64,wire:&str,claim:Option<&str>,previous:Option<u64>)->Result<()>{
+        let Some((tools,requires))=&self.catalog else{ensure!(previous.is_none(),"XML not selected");return Ok(())};
+        ensure!(self.authorized(),"Reviewed logical scope revoked");
+        if let Some(previous)=previous{
+            ensure!(self.config_current(status.config_revision),"Reviewed configuration changed");
+            let(ticket,saved)=self.disclosure.as_ref().context("No result approved for disclosure")?;
+            ensure!(ticket.turn()==previous&&saved==wire,"XML result or turn changed");
+            self.apply(LoopEvent::DecideXmlDisclosure{ticket:ticket.clone(),approved:true,next_turn:turn})?;
+        }else{
+            ensure!(self.machine.as_ref().is_none_or(|m|m.phase()==LoopPhase::Terminal),"Previous logical turn is still open");
+            let origin=claim.map_or(StartOrigin::OwnerReviewed,|id|StartOrigin::QueueReviewed{entry_id:id.into()});
+            // Project/scope, provider generation, launch and exact tools are frozen.
+            // A missing project here is possible only for low-level callers;
+            // task-bound scheduler launches must use their native lifecycle.
+            ensure!(self.protocol!=LoopProtocol::Xml||scope.as_ref().is_none_or(|s|s.task_attempt_id.is_none()),"XML cannot inherit a scheduler attempt");
+            let binding=LoopBinding{local_id:status.local_id.clone(),session_epoch:status.session_epoch.clone(),profile_id:status.binding.profile_id.clone(),
+                profile_revision:status.binding.profile_revision,config_revision:status.config_revision,protocol:self.protocol,
+                authority_fingerprint:payload_sha256(&serde_json::to_vec(&(&status.binding,scope,&status.session_epoch,tools))?),
+                task_attempt:None,allowed_tools:tools.clone(),requires_completion_report:*requires};
+            self.machine=Some(LoopMachine::new(binding,LoopPolicy::default(),Instant::now())?);
+            self.apply(LoopEvent::Start{turn,origin,input_sha256:payload_sha256(wire.as_bytes()),input_bytes:wire.len()})?;
+        }
+        ensure!(self.provider.as_ref().is_some_and(|(t,_)|*t==turn),"Logical turn refused dispatch");self.boundary=None;Ok(())
+    }
+    pub(super) fn claim_provider(&self,turn:u64,wire:&str)->Result<()>{
+        if self.enabled(){ensure!(self.authorized(),"Session authority revoked");
+            self.provider.as_ref().filter(|(t,_)|*t==turn).context("Stale provider dispatch")?.1.claim_payload(wire.as_bytes())?;}
+        Ok(())
+    }
+    pub(super) fn provider_finished(&mut self,turn:u64,result:ProviderEnd){
+        if self.apply(LoopEvent::ProviderFinished{turn,result}).is_err(){self.stop();}
+        if self.machine.as_ref().is_some_and(|m|m.phase()==LoopPhase::Stopping){
+            let _=self.apply(LoopEvent::StopAcknowledged{uncertain:true});
+        }
+    }
+    pub(super) fn idle_tick(&mut self){if self.enabled(){let _=self.apply(LoopEvent::Tick);}}
+    pub(super) fn revoke(&mut self){if self.enabled(){let _=self.apply(LoopEvent::AuthorityRevoked);}}
+    pub(super) fn stop(&mut self){if self.enabled(){let _=self.apply(LoopEvent::Stop);}}
+    pub(super) fn session_ended(&mut self){
+        let awaiting_xml=self.awaiting_worker;
+        self.stop();
+        if awaiting_xml{return;}
+        // Never label a detached XML worker as proven stopped/successful. Its
+        // permit is invalid now; Uncertain prevents redispatch even on reopen.
+        if self.machine.as_ref().is_some_and(|m|m.phase()==LoopPhase::Stopping){let _=self.apply(LoopEvent::StopAcknowledged{uncertain:true});}
+    }
+}
+impl SessionManager{
+    /// Host-side classification, independently of the last physical ACP reply.
+    /// Never an authority to retry a mutation or declare scientific success.
+    pub fn logical_terminal(&self,id:&str)->Option<LoopTerminal>{
+        let s=self.entries.get(id)?.shared.lock().ok()?;
+        s.logical.machine.as_ref()?.terminal().cloned()
+    }
+    pub fn xml_pending_call(&self,id:&str,turn:u64)->Option<XmlToolCall>{
+        let s=self.entries.get(id)?.shared.lock().ok()?;
+        let(t,c)=s.logical.review.as_ref()?;(t.turn()==turn).then(||c.clone())
+    }
+    pub fn xml_authorize_tool(&self,id:&str,call:&XmlToolCall)->Result<XmlExecution>{
+        let entry=self.entries.get(id).context("Unknown conversation")?;
+        let mut s=entry.shared.lock().unwrap();
+        ensure!(s.runtime_idle()&&s.logical.authorized()&&s.logical.config_current(s.status.config_revision),"XML authority changed");
+        let(ticket,expected)=s.logical.review.as_ref().context("No XML tool pending")?;
+        ensure!(expected==call,"XML call changed");
+        let t=ticket.clone();let result=s.logical.apply(LoopEvent::DecideXmlTool{ticket:t,approved:true});
+        s.publish_logical();let permit=result?.context("XML tool not admitted")?;permit.claim_tool(call)?;Ok(XmlExecution{permit,state:entry.shared.clone(),returned:false})
+    }
+    pub fn send_xml_continuation(&self,id:&str,turn:u64,wire:&str,visible:String,approved:bool)->Result<u64>{
+        ensure!(approved&&!visible.trim().is_empty()&&visible.len()<=MAX_PROMPT&&wire.len()<=MAX_PROMPT,"Explicit bounded result disclosure required");
+        let entry=self.entries.get(id).context("Unknown conversation")?;let mut s=entry.shared.lock().unwrap();
+        let r=Self::send_locked(entry,&mut s,wire.into(),visible,None,Some(turn));
+        s.publish_logical();r
+    }
+    pub fn xml_withhold(&self,id:&str,turn:u64)->Result<()>{
+        let entry=self.entries.get(id).context("Unknown conversation")?;let mut s=entry.shared.lock().unwrap();
+        let e=if let Some((t,_))=&s.logical.review{
+            ensure!(t.turn()==turn,"stale tool review");LoopEvent::DecideXmlTool{ticket:t.clone(),approved:false}
+        }else if let Some((t,_))=&s.logical.disclosure{
+            ensure!(t.turn()==turn,"stale result review");LoopEvent::DecideXmlDisclosure{ticket:t.clone(),approved:false,next_turn:0}
+        }else{anyhow::bail!("No XML review pending")};
+        s.logical.apply(e)?;s.publish_logical();Ok(())
+    }
+}
+
+/// Never hold State while a host effect or owner dialog is executing. A
+/// borrowed turn guard is atomic and safe under a project writer's lock.
+pub(super) struct NativeHost(pub(super) std::sync::Weak<Mutex<State>>);
+impl crate::acp::NativeLoopHost for NativeHost{
+    fn authorize(&self,call:&XmlToolCall)->Result<LoopPermit>{
+        let arc=self.0.upgrade().context("Session removed")?;let mut s=arc.lock().unwrap();
+        let turn=s.status.active_turn.context("No active provider")?;
+        ensure!(!s.cancel_requested&&s.logical.config_current(s.status.config_revision),"Turn or config revoked");
+        let p=s.logical.apply(LoopEvent::NativeTool{turn,call:call.clone()})?.context("Native logical call refused")?;
+        p.claim_tool(call)?;Ok(p)
+    }
+    fn returned(&self,p:&LoopPermit,result:ToolResult)->Result<LoopPermit>{
+        let arc=self.0.upgrade().context("Session removed")?;let mut s=arc.lock().unwrap();
+        s.logical.apply(LoopEvent::NativeResult{ticket:p.token().clone(),result})?.context("Native result cannot be disclosed")
+    }
+    fn sent(&self,p:&LoopPermit)->Result<()>{
+        let arc=self.0.upgrade().context("Session removed")?;let mut s=arc.lock().unwrap();
+        s.logical.apply(LoopEvent::NativeReplyAcknowledged{ticket:p.token().clone()})?;Ok(())
+    }
+}
+
+/// The exact effect follows the worker, not its view: record a completion or
+/// uncertainty even if the dialog closes or its response channel is dropped.
+pub struct XmlExecution{permit:LoopPermit,state:Arc<Mutex<State>>,returned:bool}
+impl XmlExecution{
+    pub fn guard(&self)->LoopPermit{self.permit.clone()}
+    pub fn finish(mut self,result:ToolResult)->Result<Option<String>>{
+        self.returned=true;
+        let mut s=self.state.lock().unwrap();s.logical.awaiting_worker=false;
+        if !s.logical.authorized()||!s.logical.config_current(s.status.config_revision){let _=s.logical.apply(LoopEvent::AuthorityRevoked);}
+        let result=s.logical.apply(LoopEvent::XmlResult{ticket:self.permit.token().clone(),result});
+        if s.logical.machine.as_ref().is_some_and(|m|m.phase()==LoopPhase::Stopping){
+            // This API receives a returned tool-worker result, not a cancel-button event.
+            let _=s.logical.apply(LoopEvent::StopAcknowledged{uncertain:true});
+        }
+        s.publish_logical();result?;
+        Ok(s.logical.disclosure.as_ref().map(|(_,wire)|wire.clone()))
+    }
+}
+impl Drop for XmlExecution{
+    fn drop(&mut self){
+        if self.returned{return;}
+        if let Ok(mut s)=self.state.lock(){
+            s.logical.awaiting_worker=false;
+            let _=s.logical.apply(LoopEvent::XmlResult{ticket:self.permit.token().clone(),result:ToolResult::Uncertain});
+            if s.logical.machine.as_ref().is_some_and(|m|m.phase()==LoopPhase::Stopping){let _=s.logical.apply(LoopEvent::StopAcknowledged{uncertain:true});}
+            s.publish_logical();
+        }
+    }
+}

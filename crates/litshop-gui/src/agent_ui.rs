@@ -138,7 +138,7 @@ struct XmlPending {
 }
 struct XmlResult {
     token:ReviewToken,
-    result:Result<(String,serde_json::Value)>,
+    result:Result<(Option<String>,serde_json::Value)>,
 }
 struct XmlResultReview { token:ReviewToken, wire:String, data:serde_json::Value, show_wire:bool }
 // Each conversation owns its scroll offset. GPUI's handle retains the previous
@@ -507,6 +507,7 @@ pub(super) struct AgentWindow{
     config_open:bool,
     form:ProfileForm,
     settings_page:SettingsPage,
+    tools_group_open:Option<tool_presentation::ToolGroup>,
     profile_search:Entity<InputState>,
     _profile_search_subscription:gpui::Subscription,
     profile_probes:BTreeMap<String,ProfileProbe>,
@@ -572,7 +573,7 @@ impl AgentWindow{
             #[cfg(target_os="linux")] verification:None,
             #[cfg(target_os="linux")] managed_root_form:None,catalog:catalog_ui::CatalogUi::default(),project_ui:study_project_ui::ProjectUi::default(),scheduler_ui:study_scheduler_ui::SchedulerUi::default(),registry,registry_error,
             conversations:BTreeMap::from([("1".into(),conversation)]),active:"1".into(),
-            next_id:2,config_open:explicit_settings,form,settings_page:SettingsPage::Connection,profile_search,_profile_search_subscription:profile_search_subscription,profile_probes:BTreeMap::new(),settings_notice:None,floating,embedded:false,caption_minimizable:!floating,sidebar_collapsed:floating,error:None,review:None,launch_review_job:None,auth_tx,auth_rx,auth_pending:VecDeque::new(),closing:Arc::new(AtomicBool::new(false)),reviewed_history:None,test_review:false,test_return:None,closing_conversations:BTreeSet::new()};
+            next_id:2,config_open:explicit_settings,form,settings_page:SettingsPage::Connection,tools_group_open:None,profile_search,_profile_search_subscription:profile_search_subscription,profile_probes:BTreeMap::new(),settings_notice:None,floating,embedded:false,caption_minimizable:!floating,sidebar_collapsed:floating,error:None,review:None,launch_review_job:None,auth_tx,auth_rx,auth_pending:VecDeque::new(),closing:Arc::new(AtomicBool::new(false)),reviewed_history:None,test_review:false,test_return:None,closing_conversations:BTreeSet::new()};
         this.catalog.opened();
         // Settings entry chooses a stable default/first record; no process starts.
         if let Some(p)=this.registry.profiles.iter().find(|p|Some(&p.id)==this.registry.default_id.as_ref()).or_else(||this.registry.profiles.first()).cloned(){
@@ -819,6 +820,9 @@ impl AgentWindow{
             data["lifecycle_control"]=serde_json::json!({"binding":binding,"transport":i18n::text(control_mode.key()),"tools":lifecycle_review_ui::definitions(),"prompt":prompt,"external_authority":false});
             Some(lifecycle_review_ui::LifecycleLaunch{binding,mode:control_mode,prompt})
         }else{None};
+        if lifecycle_launch.as_ref().is_some_and(|l|l.mode.xml()) {
+            data["xml_session_delivery"]=serde_json::json!(i18n::text("research.delivery.policy"));
+        }
         let reviewed_prompt=if let Some(l)=&lifecycle_launch{grant.as_ref().map(|_|l.prompt.clone())}else{grant.as_ref().map(|g|compose_research_prompt(mode,&g.definitions(),profile_prompt.as_deref())).transpose()?};
         if grant.is_none(){ if let Some(prompt)=&profile_prompt {data["profile_prompt"]=serde_json::json!(prompt);} }
         if !self.test_review&&self.reviewed_history.is_none()&&!p.config_choices.is_empty(){data["config_choices"]=serde_json::to_value(&p.config_choices)?;}
@@ -918,7 +922,7 @@ impl AgentWindow{
             let lease=Arc::new(if let Some(control)=control.clone(){lease.with_lifecycle(control)?}else{lease});
             anyhow::ensure!(compose_research_prompt(mode,lease.tool_definitions(),profile_prompt.as_deref())?==prompt,"reviewed research prompt changed");
             let setup=if mode.xml(){
-                litshop_plugins::acp::AcpSessionSetup::new(None,Some(prompt))?
+                litshop_plugins::acp::AcpSessionSetup::new(None,Some(prompt))?.with_xml_loop(lease.tool_names(),control.is_some())?
             }else{
                 let call_lease=lease.clone();
                 // Direct native dispatcher: no service, HTTP endpoint or bearer.
@@ -934,6 +938,7 @@ impl AgentWindow{
             anyhow::ensure!(compose_research_prompt(lifecycle.mode,lease.tool_definitions(),profile_prompt.as_deref())?==lifecycle.prompt,"lifecycle prompt changed");
             let native=if lifecycle.mode.xml(){None}else{let dispatch=lease.clone();Some(litshop_plugins::acp::AcpNativeTools::new_guarded(lease.tool_definitions().to_vec(),move|n,a,g|dispatch.call_tool_guarded(n,a,g))?)};
             let live=lease.clone();let setup=litshop_plugins::acp::AcpSessionSetup::new(native,Some(lifecycle.prompt))?.with_session_authority_guard(move||live.authorized()).with_lifecycle_renewal(move||control.renew_ordinary_attempt());
+            let setup=if lifecycle.mode.xml(){setup.with_xml_loop(lease.tool_names(),true)?}else{setup};
             Some((lease,setup))
         }else{None};
         if let Some((mut history,resume))=self.reviewed_history.take(){
@@ -1211,10 +1216,10 @@ impl AgentWindow{
                 match rx.try_recv(){
                     Ok(result)=>{if same_review(token,&result.token){
                         match result.result{
-                            Ok((wire,data))=>{c.activity.result(c.active_xml_card,&data);if c.research_lease.as_ref().is_some_and(|l|l.lifecycle_terminal()){
+                            Ok((wire,data))=>{c.activity.result(c.active_xml_card,&data);if wire.is_none(){
                                     c.activity.change(c.active_xml_card.take(),Phase::Returned);
                                     c.last_completed_normal_turn=c.xml_complete_candidate_turn.take();
-                                }else{c.xml_result=Some(XmlResultReview{token:result.token,wire,data,show_wire:false});}},
+                                }else if let Some(wire)=wire{c.xml_result=Some(XmlResultReview{token:result.token,wire,data,show_wire:false});}},
                             Err(error)=>{c.xml_complete_candidate_turn=None;let denied=error.is::<litshop_plugins::acp::NativeResearchDenied>();c.activity.change(c.active_xml_card.take(),if denied{Phase::Denied}else{Phase::Uncertain});self.error=Some(i18n::text(if denied{"research.card.denied"}else{"research.call-failed"}).into());}
                         }
                     }c.xml_worker=None;changed=true;},
@@ -1256,6 +1261,7 @@ impl AgentWindow{
                     match update.event{
                         AcpEvent::AgentText{text}=>{if c.transcript_bytes().saturating_add(text.len())<=MAX_TRANSCRIPT_BYTES{c.response.push_str(&text);changed=true;}},
                         AcpEvent::NativeResearchTool{call_id,name,phase}=>{c.activity.native(c.messages.len(),call_id,name,phase);changed=true;},
+                        AcpEvent::NativeLifecycleReport{call_id,name,arguments}=>{c.activity.native_lifecycle(&call_id,&name,&arguments);changed=true;},
                         AcpEvent::NativeResearchReceipt{call_id,receipt}=>{c.activity.native_receipt(&call_id,receipt);changed=true;},
                         _=>{}
                     }
@@ -1278,9 +1284,8 @@ impl AgentWindow{
                         }
                         if c.research_mode.xml() && c.research_lease.is_some() && status.phase==SessionPhase::Ready &&
                             t.result.stop_reason=="end_turn" && end==t.result.text.len() {
-                            let allowed=c.research_lease.as_ref().unwrap().tool_names().iter().map(String::as_str).filter(|n|litshop_plugins::research_xml::XML_RESEARCH_TOOLS.contains(n)).collect::<Vec<_>>();
-                            match litshop_plugins::research_xml::parse_tool_call(&t.result.text,&allowed){
-                                Ok(Some(call))=>{
+                            match self.manager.xml_pending_call(&c.id,t.turn){
+                                Some(call)=>{
                                     // An XML tool request is a continuation, not
                                     // an end of the user's whole research turn.
                                     completed_normally=None;
@@ -1292,7 +1297,7 @@ impl AgentWindow{
                                     }
                                 }
                                 // Malformed or embedded tool syntax fails closed.
-                                Ok(None) if !t.result.text.contains("<tool_call")=>{},
+                                None if !t.result.text.contains("<tool_call")=>{},
                                 _=>{completed_normally=None;}
                             }
                         }
@@ -1307,19 +1312,22 @@ impl AgentWindow{
                 }
                 if !c.response.is_empty(){c.messages.push((false,std::mem::take(&mut c.response)));}
                 c.activity.finish_native();c.turn=None;c.last_completed_normal_turn=completed_normally;changed=true;
-                if let Some(completed)=completed_normally.filter(|_|c.xml_pending.is_none()&&c.xml_result.is_none()&&c.xml_worker.is_none()
-                    &&c.transcript_bytes()<=MAX_TRANSCRIPT_BYTES-512*1024
-                    &&(c.research_mode==ResearchMode::None||c.research_lease.as_ref().is_some_and(|lease|lease.authorized()))){
+                if completed_normally.is_none()&&c.xml_worker.is_none()&&c.xml_pending.is_none()&&c.xml_result.is_none()&&self.manager.queue_status(&c.id).is_some(){let _=self.manager.pause_queue(&c.id);}
+            }
+            // An XML complete report arrives on the tool worker, after the
+            // original physical turn has left c.turn. Use the actor's exact
+            // logical boundary for BOTH native and XML paths.
+            if !busy&&c.xml_pending.is_none()&&c.xml_result.is_none()&&c.xml_worker.is_none()&&c.transcript_bytes()<=MAX_TRANSCRIPT_BYTES-512*1024 {
+                if let Some(completed)=c.last_completed_normal_turn.filter(|t|self.manager.can_dispatch_after(&c.id,*t)){
                     if self.manager.queue_status(&c.id).is_some_and(|q|!q.paused&&q.entries.iter().any(|e|matches!(e.state,litshop_plugins::acp_queue::QueueEntryState::Pending))){
-                        if renew_completed_xml_attempt(c).is_err(){let _=self.manager.pause_queue(&c.id);self.error=Some(i18n::text("agent.queue.paused").into());}
-                        else{match self.manager.dispatch_queued_after(&c.id,completed,&queue_scope(c)){
-                            Ok(Some(dispatch))=>{c.messages.push((true,dispatch.display));c.turn=Some(dispatch.turn);busy=true;c.scroll.request_tail();},
-                            Ok(None)=>{},
-                            Err(_)=>{let _=self.manager.pause_queue(&c.id);self.error=Some(i18n::text("agent.queue.paused").into());},
+                        if c.research_mode!=ResearchMode::None&&!c.research_lease.as_ref().is_some_and(|l|l.authorized())||renew_completed_xml_attempt(c).is_err(){
+                            let _=self.manager.pause_queue(&c.id);
+                        }else{match self.manager.dispatch_queued_after(&c.id,completed,&queue_scope(c)){
+                            Ok(Some(dispatch))=>{c.messages.push((true,dispatch.display));c.turn=Some(dispatch.turn);busy=true;changed=true;c.scroll.request_tail();},
+                            Ok(None)=>{},Err(_)=>{let _=self.manager.pause_queue(&c.id);self.error=Some(i18n::text("agent.queue.paused").into());},
                         }}
                     }
-                }else if self.manager.queue_status(&c.id).is_some(){let _=self.manager.pause_queue(&c.id);}
-
+                }
             }
             if matches!(status.phase,SessionPhase::Closed|SessionPhase::Failed|SessionPhase::Closing) && c.research_lease.is_some(){
                 let _=self.manager.pause_queue(&c.id);self.workspace_reviews.deny_session(&format!("Research {}",c.id));c.revoke_research();changed=true;
@@ -1336,6 +1344,28 @@ impl AgentWindow{
             if self.active==id{if let Some(previous)=self.test_return.take().filter(|p|self.conversations.contains_key(p)&&!self.closing_conversations.contains(p)){self.active=previous;}else if let Some(next)=self.conversations.keys().filter(|k|!self.closing_conversations.contains(*k)).min_by_key(|k|k.parse::<u64>().unwrap_or(u64::MAX)).cloned(){self.active=next;}}
             changed=true;
         }
+        // Execute/return only the closed subset covered by this active session's
+        // launch disclosure. A subsequent user-facing scope/confirmation remains
+        // mandatory for other tools. Never drive background or restored chats.
+        let automatic=self.conversations.get(&self.active).filter(|c|!c.busy&&c.connected&&c.local_history.is_none()&&c.research_mode.xml()&&c.research_lease.as_ref().is_some_and(|l|l.authorized())).and_then(|c|{
+            let card=c.active_xml_card.and_then(|i|c.activity.cards.get(i))?;
+            if card.origin!=Origin::Xml||!semantic_tool::covered(&card.name){return None;}
+            if let Some(p)=&c.xml_pending {return (card.phase==Phase::Pending&&card.id==p.call.id&&card.name==p.call.name).then(||(true,p.token.clone()));}
+            let r=c.xml_result.as_ref()?;
+            (card.phase==Phase::ReviewResult&&!card.limited).then(||(false,r.token.clone()))
+        });
+        if let Some((execute,token))=automatic {
+            let result=if execute{self.execute_xml(&token)}else{self.send_xml_result(&token)};
+            if result.is_err(){
+                if let Some(c)=self.conversations.get_mut(&self.active){
+                    if let Some(turn)=self.manager.status(&c.id).and_then(|s|s.completed_turn){let _=self.manager.xml_withhold(&c.id,turn);}
+                    if execute {c.xml_pending=None;c.xml_complete_candidate_turn=None;}else{c.xml_result=None;}
+                    c.activity.change(c.active_xml_card.take(),if execute{Phase::Denied}else{Phase::Withheld});
+                }
+                self.error=Some(i18n::text("research.call-failed").into());
+            }
+            changed=true;
+        }
         changed
     }
     fn execute_xml(&mut self,token:&ReviewToken)->Result<()> {
@@ -1345,6 +1375,8 @@ impl AgentWindow{
         let lease=c.research_lease.as_ref().filter(|l|l.is_live()).context(i18n::text("research.revoked"))?.clone();
         let XmlPending{call,token}=c.xml_pending.take().unwrap();
         anyhow::ensure!(c.xml_seen.len()<256&&c.xml_seen.insert(call.id.clone()),"duplicate or excessive XML tool call");
+        let effect=self.manager.xml_authorize_tool(&c.id,&call)?;
+        let permit=effect.guard();
         let (tx,rx)=mpsc::sync_channel(1);
         let worker_token=token.clone();
         let gate=Arc::new(AtomicBool::new(true));
@@ -1352,10 +1384,10 @@ impl AgentWindow{
         let evidence_deadline=Instant::now()+Duration::from_secs(120);
         std::thread::Builder::new().name("lit-xml-tool".into()).spawn(move||{
             let result=(||{
-                let data=if call.name==litshop_plugins::evidence_note_write_wire::TOOL{
-                    lease.call_tool_owned_guarded(&call.name,&call.arguments,Arc::new(move||worker_gate.load(Ordering::Acquire)&&Instant::now()<evidence_deadline))?
-                }else{lease.call_tool(&call.name,&call.arguments)?};
-                let wire=litshop_plugins::research_xml::encode_tool_result(&call,&data)?;
+                let data=match lease.call_tool_owned_guarded(&call.name,&call.arguments,Arc::new(move||permit.guard_current()&&worker_gate.load(Ordering::Acquire)&&Instant::now()<evidence_deadline)){
+                    Ok(data)=>data,Err(err)=>{let kind=if err.is::<litshop_plugins::acp::NativeResearchDenied>(){litshop_plugins::agent_loop::ToolResult::Denied}else{litshop_plugins::agent_loop::ToolResult::Uncertain};let _=effect.finish(kind);return Err(err);}
+                };
+                let wire=effect.finish(litshop_plugins::agent_loop::ToolResult::Returned(data.clone()))?;
                 Ok((wire,data))
             })();
             let _=tx.send(XmlResult{token:worker_token,result});
@@ -1370,22 +1402,23 @@ impl AgentWindow{
         anyhow::ensure!(!c.research_lease.as_ref().is_some_and(|l|l.lifecycle_terminal()),"attempt report is terminal");
         let text=c.xml_result.as_ref().unwrap().wire.clone();
         anyhow::ensure!(c.transcript_bytes().saturating_add(text.len())<=MAX_TRANSCRIPT_BYTES-512*1024,i18n::text("agent.history-limit"));
-        let turn=self.manager.send_visible(&c.id,text,i18n::text("research.sent-result").into(),true)?;
+        let turn=self.manager.send_xml_continuation(&c.id,self.manager.status(&c.id).and_then(|s|s.completed_turn).context("XML turn no longer current")?,&text,i18n::text("research.sent-result").into(),true)?;
         c.xml_result=None;c.activity.change(c.active_xml_card.take(),Phase::Returned);
-        c.messages.push((true,i18n::text("research.sent-result").into()));
+        // The returned tool card already records delivery. Do not invent an
+        // extra human chat bubble for the transport continuation.
         c.turn=Some(turn);c.busy=true;c.response.clear();Ok(())
     }
     fn render_xml(&self,cx:&mut Context<Self>)->Div{
         let c=&self.conversations[&self.active];
-        let mut panel=div().flex().flex_col().flex_1().min_w_0().min_h_0().gap_3().p_3();
+        let mut panel=div().id("research-xml-review").w_full().max_h(px(if self.floating{160.}else{240.})).overflow_y_scroll().flex().flex_col().min_w_0().gap_1().p_2();
         if let Some(p)=&c.xml_pending{
             let run=p.token.clone();let deny=p.token.clone();
-            panel=panel.child(heading(i18n::text("research.call-review")))
-                .child(muted(i18n::text("research.call-warning")))
-                .child(agent_review_view::render(&serde_json::json!({"tool":p.call.name,"id":p.call.id,"arguments":p.call.arguments}).to_string(),self.floating))
+            let title=tool_presentation::presentation(&p.call.name).map(|t|i18n::compact(t.label)).unwrap_or(i18n::compact("research.call-review"));
+            panel=panel.child(heading(title))
+                .child(semantic_tool::report(&p.call.name,&p.call.arguments).map(|r|r.render()).unwrap_or_else(||semantic_tool::values(&p.call.arguments)))
                 .child(div().flex().justify_end().gap_2()
                     .child(ds::action("research-deny","close",i18n::action("agent.deny"),true).on_click(cx.listener(move|this,_,_,cx|{
-                        if let Some(c)=this.conversations.get_mut(&this.active){if c.xml_pending.as_ref().is_some_and(|p|same_review(&p.token,&deny)){c.xml_pending=None;c.xml_complete_candidate_turn=None;c.activity.change(c.active_xml_card.take(),Phase::Denied);}}cx.notify();
+                        if let Some(c)=this.conversations.get_mut(&this.active){if c.xml_pending.as_ref().is_some_and(|p|same_review(&p.token,&deny)){if let Some(turn)=this.manager.status(&c.id).and_then(|s|s.completed_turn){let _=this.manager.xml_withhold(&c.id,turn);}c.xml_pending=None;c.xml_complete_candidate_turn=None;c.activity.change(c.active_xml_card.take(),Phase::Denied);}}cx.notify();
                     })))
                     .child(ds::action("research-execute","check",i18n::action("research.execute"),true).on_click(cx.listener(move|this,_,_,cx|{
                         let r=this.execute_xml(&run);this.report(r,cx);
@@ -1394,13 +1427,13 @@ impl AgentWindow{
             let send=result.token.clone();let deny=result.token.clone();let toggle=result.token.clone();
             panel=panel.child(heading(i18n::text("research.result-review")))
                 .child(muted(i18n::text("research.result-warning")))
-                .child(agent_review_view::render(&if result.show_wire{serde_json::json!({"wire":result.wire})}else{serde_json::json!({"result":result.data})}.to_string(),self.floating))
+                .child(if result.show_wire{agent_review_view::value_view(&agent_review_view::exact_json(&serde_json::Value::String(result.wire.clone())),if self.floating{30}else{64})}else{semantic_tool::values(&result.data)})
                 .child(ds::action("research-wire-toggle","chevron-down",i18n::action("research.card.wire"),true).on_click(cx.listener(move|this,_,_,cx|{
                     if let Some(r)=this.conversations.get_mut(&this.active).and_then(|c|c.xml_result.as_mut()).filter(|r|same_review(&r.token,&toggle)){r.show_wire=!r.show_wire;}cx.notify();
                 })))
                 .child(div().flex().justify_end().gap_2()
                     .child(ds::action("research-result-deny","close",i18n::action("agent.deny"),true).on_click(cx.listener(move|this,_,_,cx|{
-                        if let Some(c)=this.conversations.get_mut(&this.active){if c.xml_result.as_ref().is_some_and(|r|same_review(&r.token,&deny)){c.xml_result=None;c.activity.change(c.active_xml_card.take(),Phase::Withheld);}}cx.notify();
+                        if let Some(c)=this.conversations.get_mut(&this.active){if c.xml_result.as_ref().is_some_and(|r|same_review(&r.token,&deny)){if let Some(turn)=this.manager.status(&c.id).and_then(|s|s.completed_turn){let _=this.manager.xml_withhold(&c.id,turn);}c.xml_result=None;c.activity.change(c.active_xml_card.take(),Phase::Withheld);}}cx.notify();
                     })))
                     .child(ds::action("research-result-send","send",i18n::action("agent.send"),true).on_click(cx.listener(move|this,_,_,cx|{
                         let r=this.send_xml_result(&send);this.report(r,cx);
@@ -1412,7 +1445,7 @@ impl AgentWindow{
                     if this.active==id{let r=this.disconnect();this.report(r,cx);}
                 })));
         }
-        panel
+        div().w_full().child(panel)
     }
     fn render_auth(&self,cx:&mut Context<Self>)->Div{
         let request=&self.auth_pending[0];let token=request.token.clone();let deny_token=token.clone();
@@ -1633,8 +1666,11 @@ impl AgentWindow{
                    for (i,card) in c.activity.cards.iter().enumerate().filter(|(_,card)|card.anchor==index){
                        let id=c.id.clone();
                        let presentation=tool_presentation::presentation(&card.name);
-                       let title=presentation.map(|t|i18n::text(t.label).to_owned()).unwrap_or_else(||approval_visible(&card.name));
+                       let report=card.arguments.as_ref().and_then(|args|semantic_tool::report(&card.name,args));
+                       let title=report.as_ref().map(|r|i18n::compact(r.title).to_owned()).or_else(||presentation.map(|t|i18n::text(t.label).to_owned())).unwrap_or_else(||approval_visible(&card.name));
                        let (phase_icon,phase_color)=match card.phase{
+                           Phase::Returned if report.as_ref().is_some_and(|r|r.title=="lifecycle.card.failed")=>("close",0xB42318),
+                           Phase::Returned if report.as_ref().is_some_and(|r|r.title=="lifecycle.card.blocked")=>("warning",0xB45309),
                            Phase::Returned if card.receipt.as_ref().is_some_and(|r|r.tool_reported_error)=>("warning",0xB45309),
                            Phase::Returned|Phase::Committed=>("check",0x177245),
                            Phase::Running=>("clock",0x2563EB),
@@ -1643,7 +1679,9 @@ impl AgentWindow{
                            Phase::Withheld=>("shield",0x78716C),
                            Phase::Uncertain=>("warning",0x78716C),
                        };
-                       let phase_key=if card.receipt.as_ref().is_some_and(|r|r.tool_reported_error){"research.card.reported-error"}else{card.phase.key()};
+                       let phase_key=if card.phase==Phase::Returned&&card.name=="complete"&&report.is_some(){match report.as_ref().map(|r|r.title){
+                           Some("lifecycle.card.failed")=>"lifecycle.outcome.failed",Some("lifecycle.card.blocked")=>"lifecycle.outcome.blocked",_=>"lifecycle.outcome.completed",
+                       }}else if card.receipt.as_ref().is_some_and(|r|r.tool_reported_error){"research.card.reported-error"}else{card.phase.key()};
                        // Bare inline local activity: a typed operation, actual status,
                        // optional exact relative path, and an inspect toggle. No
                        // invented diff counts or provider-supplied raw path authority.
@@ -1662,10 +1700,12 @@ impl AgentWindow{
                                    .children(artifact))
                                .child(div().id(("research-card-phase",i)).flex_shrink_0().tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(i18n::text(phase_key)).build(window,cx))
                                    .child(ds::icon(phase_icon,phase_color,14.)))
-                               .child(ds::chat_action(("research-card-toggle",i),if card.expanded{"chevron-left"}else{"chevron-down"},i18n::action("research.card.details"),true).on_click(cx.listener(move|this,_,_,cx|{
+                               .children((report.is_none()&&(card.receipt.is_some()||card.arguments.is_some()||card.result.is_some()||card.limited)).then(||ds::chat_action(("research-card-toggle",i),if card.expanded{"chevron-left"}else{"chevron-down"},i18n::action("research.card.details"),true).on_click(cx.listener(move|this,_,_,cx|{
                                    if let Some(c)=this.conversations.get_mut(&id){if let Some(card)=c.activity.cards.get_mut(i){card.expanded=!card.expanded;}}cx.notify();
-                               }))));
-                       if let Some(receipt)=card.receipt.as_ref().filter(|_|card.expanded){
+                               })))));
+                       let lifecycle=report.is_some();
+                       if let Some(body)=report{row=row.child(body.render());}
+                       if let Some(receipt)=card.receipt.as_ref().filter(|_|card.expanded&&!lifecycle){
                            let size=if receipt.result_bytes<1024{format!("{} B",receipt.result_bytes)}else{format!("{:.1} KiB",receipt.result_bytes as f64/1024.)};
                            let mut summary=div().flex().flex_wrap().items_center().gap_3().pl(px(22.)).text_xs().text_color(rgb(MUTED))
                                 .child(format!("{} {}",i18n::compact("research.card.response-size"),size));
@@ -1679,13 +1719,10 @@ impl AgentWindow{
                            if receipt.committed==Some(true){summary=summary.child(i18n::compact("research.card.committed"));}
                            row=row.child(summary);
                        }
-                       if card.expanded{
-                           row=row.child(div().pl(px(22.)).flex().flex_col().gap_1()
-                               .child(muted(format!("{}: {}",i18n::compact("research.card.tool"),approval_visible(&card.name))))
-                               .child(muted(format!("{}: {}",i18n::compact("research.card.call-id"),card.id))));
-                           if card.origin==Origin::Native{row=row.child(muted(i18n::text("research.card.native-local-only")));}
+                       if card.expanded&&!lifecycle{
+
                            for (key,value) in [("research.card.arguments",&card.arguments),("research.card.result",&card.result)]{
-                               if let Some(value)=value{row=row.child(muted(i18n::compact(key))).child(agent_review_view::value_view(&agent_review_view::exact_json(value),if self.floating{30}else{70}));}
+                               if let Some(value)=value{row=row.child(muted(i18n::compact(key))).child(semantic_tool::values(value));}
                            }
                            if card.limited{row=row.child(muted(i18n::text("research.card.limited")));}
                        }
@@ -1697,6 +1734,7 @@ impl AgentWindow{
                .children((!c.response.is_empty()&&!c.research_mode.xml()).then(||message_row(false,c.response.clone())))))
           .child(div().w_full().flex_none().flex().flex_col().items_center().px_3().pb_3()
              .child(div().w_full().max_w(px(800.)).flex().flex_col().gap_1()
+               .children((c.xml_pending.is_some()||c.xml_result.is_some()).then(||self.render_xml(cx)))
                .children((!at_tail&&!empty).then(||div().w_full().flex().justify_end()
                    .child(ds::chat_action("agent-jump-latest","chevron-down",i18n::action("agent.latest"),true)
                      .on_click(cx.listener(|this,_,_,cx|{
@@ -1894,7 +1932,7 @@ impl Render for AgentWindow{
         let body=if project_visible{self.render_study_projects(cx)}else if !self.auth_pending.is_empty(){self.render_auth(cx)}else if let Some((_,_,text,token))=&self.review{self.render_review(text,token,cx)}
                  else if self.active_launch_review(){self.render_pending_launch_review(cx)}
                  else if self.config_open&&self.catalog.has_dialog(){self.render_catalog_dialog(cx)}
-                 else if self.config_open{self.render_config(f32::from(window.viewport_size().width)<760.,cx)}else if self.conversations.get(&self.active).is_some_and(|c|c.xml_pending.is_some()||c.xml_result.is_some()||c.xml_worker.is_some()){self.render_xml(cx)}else{
+                 else if self.config_open{self.render_config(f32::from(window.viewport_size().width)<760.,cx)}else{
                      #[cfg(target_os="linux")] {if self.managed_root_form.is_some(){self.render_managed_root(cx)}else if self.verification.is_some(){self.render_verification(cx)}else{self.render_chat(window,cx)}}
                      #[cfg(not(target_os="linux"))] {self.render_chat(window,cx)}
                  };
@@ -1931,6 +1969,8 @@ mod verification_view;
 mod settings_view;
 #[path="agent_catalog_ui.rs"]
 mod catalog_ui;
+#[path="agent_semantic_tool.rs"]
+mod semantic_tool;
 #[path="agent_review_view.rs"]
 mod agent_review_view;
 #[path="study_project_ui.rs"]

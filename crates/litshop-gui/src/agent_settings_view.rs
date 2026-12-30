@@ -330,6 +330,16 @@ impl AgentWindow{
         for group in tool_presentation::ToolGroup::ALL{
             let tools=tool_presentation::TOOLS.iter().filter(|t|t.group==group).collect::<Vec<_>>();
             let selected_count=tools.iter().filter(|t|self.form.tools.contains(t.name)).count();
+            // Opening a group changes display only; never turn on a capability
+            // via a category wildcard or grant it to an existing session.
+            let expanded=self.tools_group_open==Some(group);
+            catalogue=catalogue.child(div().id(group.key()).h(px(32.)).tab_index(0).flex().items_center().gap_2()
+                .border_b_1().border_color(rgb(ds::LINE)).px_2().cursor_pointer().hover(|s|s.bg(rgb(ds::HOVER)))
+                .child(ds::icon(if expanded{"chevron-down"}else{"chevron-right"},ds::MUTED,14.))
+                .child(div().flex_1().text_sm().child(i18n::compact(group.key())))
+                .child(muted(format!("{selected_count} / {}",tools.len())))
+                .on_click(cx.listener(move|this,_,_,cx|{this.tools_group_open=if this.tools_group_open==Some(group){None}else{Some(group)};cx.notify();})));
+            if !expanded{continue;}
             let mut body=div().flex().flex_col();
             for item in &tools{
                 let name=item.name;let label=item.label;
@@ -356,8 +366,7 @@ impl AgentWindow{
                         .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(format!("{} · {}",i18n::text(label),name)).build(window,cx)))
                     .child(status_chip(status)).child(control));
             }
-            let body=body.child(div().px_3().py_1().text_xs().text_color(rgb(ds::MUTED)).child(format!("{} / {}",selected_count,tools.len())));
-            catalogue=catalogue.child(section(group.key(),group.icon(),body));
+            catalogue=catalogue.child(body);
         }
         catalogue=catalogue.child(div().px_3().py_2().child(muted(i18n::text("agent.settings.tool-note"))));
         // Read-only build state, intentionally not a selectable Agent tool.

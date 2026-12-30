@@ -211,7 +211,18 @@ fn queue_proof(){
         let req:Value=serde_json::from_str(&line).unwrap();let id=req["id"].clone();let p=&req["params"];
         match req["method"].as_str(){
             Some("initialize")=>emit(json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1,"agentCapabilities":{}}})),
-            Some("session/new")=>emit(json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":"queue-session","configOptions":model("a")}})),
+            Some("session/new")=>{
+                // Emulate a vendor client writing process preferences. The
+                // file belongs to its isolated HOME, never project discovery.
+                let cwd=std::env::current_dir().unwrap();
+                let home=std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+                assert_ne!(home,cwd);assert!(!home.starts_with(&cwd)&&!cwd.starts_with(&home));
+                std::fs::write(home.join("vendor-test-preferences"),b"scoped").unwrap();
+                assert!(std::fs::read_dir(&cwd).unwrap().next().is_none());
+                // Exercise actual process cwd and the exact ACP attach parameter.
+                assert_eq!(std::path::Path::new(p["cwd"].as_str().unwrap()).canonicalize().unwrap(),std::env::current_dir().unwrap().canonicalize().unwrap());
+                emit(json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":"queue-session","configOptions":model("a")}}));
+            },
             Some("session/prompt")=>{
                 assert_eq!(p["sessionId"],"queue-session");
                 let text=p["prompt"][0]["text"].as_str().unwrap();
@@ -225,7 +236,8 @@ fn queue_proof(){
                 if text=="abnormal-fixture"{
                     emit(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"max_tokens"}}));continue;
                 }
-                emit(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"queue-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":format!("ACK:{text}")}}}}));
+                let response=match text{"scratch-identity"=>std::env::current_dir().unwrap().to_str().unwrap().into(),"xml-queued"=>r#"<tool_call name="get_item" id="read-1"><arguments>{&quot;id&quot;:&quot;entry&quot;}</arguments></tool_call>"#.into(),s if s.starts_with("<tool_result")=>"XML final".into(),other=>format!("ACK:{other}")};
+                emit(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"queue-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":response}}}}));
                 emit(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"queue-session","update":{"sessionUpdate":"usage_update","used":11,"size":100}}}));
                 emit(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}));
             },
@@ -246,10 +258,13 @@ fn queue_lifecycle(){
                 prompts+=1;assert!(prompts<=2);
                 assert_eq!(p["sessionId"],"queue-lifecycle");
                 let text=p["prompt"][0]["text"].as_str().unwrap();
-                assert_eq!(text,if prompts==1{"first lifecycle"}else{"queued lifecycle"});
+                let blocked=text=="blocked lifecycle";let absent=text=="no report";
+                assert!(blocked||absent||text==if prompts==1{"first lifecycle"}else{"queued lifecycle"});
                 let turn=p["_meta"]["litshop.researchTools"]["turnId"].as_str().unwrap();
                 thread::sleep(Duration::from_millis(250));
-                emit(json!({"jsonrpc":"2.0","id":"owned-complete","method":"_litshop/research/call","params":{"sessionId":"queue-lifecycle","turnId":turn,"callId":format!("complete-{prompts}"),"name":"complete","arguments":{"outcome":"completed","report":"fixture report","checklist":[{"item":"review","done":true}],"dependencies":[]}}}));
+                if absent{emit(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}));continue;}
+                let outcome=if blocked{"blocked"}else{"completed"};
+                emit(json!({"jsonrpc":"2.0","id":"owned-complete","method":"_litshop/research/call","params":{"sessionId":"queue-lifecycle","turnId":turn,"callId":format!("complete-{prompts}"),"name":"complete","arguments":{"outcome":outcome,"report":"fixture report","checklist":[{"item":"review","done":true}],"dependencies":[]}}}));
                 let r:Value=serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
                 assert_eq!(r["result"]["value"],json!({"report_recorded":true,"terminal":true,"success_verified":false}));
                 emit(json!({"jsonrpc":"2.0","id":"post-complete","method":"_litshop/research/list","params":{"sessionId":"queue-lifecycle","turnId":turn}}));

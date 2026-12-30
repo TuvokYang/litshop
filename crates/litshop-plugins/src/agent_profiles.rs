@@ -208,6 +208,11 @@ fn looks_like_secret(arg: &str) -> bool {
         || a.split_once("://").is_some_and(|(_,r)|r.split('/').next().is_some_and(|authority|authority.contains('@')))
 }
 impl AgentProfile {
+    pub(crate) fn is_agy(&self)->bool{
+        self.managed_pin.as_ref().is_some_and(|p|p.kind==crate::agent_catalog::AgentKind::Antigravity)
+            ||self.program.file_stem().and_then(|n|n.to_str()).is_some_and(|n|n.eq_ignore_ascii_case("agy"))
+    }
+
     /// Allocate one stable identity for an explicitly created profile draft.
     /// It does not write the registry or grant access.
     pub fn new_id()->String{uuid::Uuid::new_v4().to_string()}

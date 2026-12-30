@@ -140,3 +140,37 @@ if sys.stdin.readline(): reply(r,dict(stopReason='end_turn'))
     assert!(format!("{error:#}").contains("duplicate"),"{error:#}");
     assert_eq!(counter.load(Ordering::SeqCst),0);
 }
+
+/// The displayed report is submitted by the authorized dispatcher, never an
+/// arbitrary provider notification or a stale/rejected tool invocation.
+#[test]
+fn native_report_body_only_for_the_accepted_exact_completion() {
+    const CHILD_REPORT:&str=r#"
+import json,sys
+def read(): return json.loads(sys.stdin.readline())
+def emit(v): print(json.dumps(dict(jsonrpc='2.0',**v)),flush=True)
+def reply(r,v): emit(dict(id=r['id'],result=v))
+r=read();reply(r,dict(protocolVersion=1,agentCapabilities={'_meta':{'litshop.researchTools':{'version':1}},'sessionCapabilities':{'systemPrompt':{}}}))
+r=read();reply(r,dict(sessionId='R'))
+r=read();t=r['params']['_meta']['litshop.researchTools']['turnId']
+args={'outcome':'completed','report':'Owner-facing report, not raw JSON','checklist':[{'item':'Recorded','done':True}],'dependencies':[]}
+def call(cid,turn,a,ok):
+ emit(dict(id=cid,method='_litshop/research/call',params={'sessionId':'R','turnId':turn,'callId':cid,'name':'complete','arguments':a}))
+ assert ('result' in read())==ok
+call('stale','previous',args,False)
+call('invalid',t,dict(args,outcome='invalid'),False)
+call('complete_1',t,args,True)
+reply(r,dict(stopReason='end_turn'))
+"#;
+    let tools=AcpNativeTools::new_guarded(vec![litshop_plugins::lifecycle_wire::definition("complete").unwrap()],|_,_,current| {anyhow::ensure!(current(),"stale turn"); Ok(json!({"report_recorded":true,"terminal":true,"success_verified":false}))}).unwrap();
+    let mut cfg=AcpConfig::new(PathBuf::from("/usr/bin/python3"),vec!["-B".into(),"-c".into(),CHILD_REPORT.into()]);
+    cfg.trusted_external_process=true;cfg.timeout=Duration::from_secs(8);
+    let mut c=AcpClient::spawn(cfg).unwrap();c.initialize().unwrap();
+    c.set_session_setup(AcpSessionSetup::new(Some(tools),Some("Local receipt fixture".into())).unwrap()).unwrap();
+    let sid=c.new_session().unwrap();let mut reports=vec![];
+    c.prompt_with_events(&sid,"hello",|event|{
+        if let AcpEvent::NativeLifecycleReport{call_id,name,arguments}=event {reports.push((call_id,name,arguments));}
+    }).unwrap();
+    assert_eq!(reports.len(),1); assert_eq!(reports[0].0,"complete_1");assert_eq!(reports[0].1,"complete");
+    assert_eq!(reports[0].2["report"],"Owner-facing report, not raw JSON");assert_eq!(reports[0].2["checklist"][0]["done"],true);
+}

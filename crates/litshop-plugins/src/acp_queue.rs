@@ -241,10 +241,22 @@ impl QueueStore{
         !self.faulted&&!self.snapshot.paused&&self.current_owner(o)&&self.snapshot.entries.iter().any(|e|e.id==id&&e.owner==*o&&e.state==(QueueEntryState::Dispatching{turn}))
     }
     pub(crate) fn finish(&mut self,turn:u64,outcome:QueueEntryState,normal:bool)->Result<()>{
-        let claimed=self.snapshot.entries.iter().any(|e|e.state==(QueueEntryState::Dispatching{turn}));
-        if !claimed&&normal{return Ok(());}
+        self.finish_logical(turn,turn,outcome,normal)
+    }
+    /// One owner input may span multiple XML provider turns. Keep the
+    /// original claim in Dispatching throughout, atomically publish its
+    /// terminal receipt AND rebase remaining same-attempt queue boundaries.
+    pub(crate) fn finish_logical(&mut self,initial:u64,last:u64,outcome:QueueEntryState,normal:bool)->Result<()>{
+        ensure!(initial>0&&last>=initial,"invalid logical queue boundary");
+        ensure!(matches!(outcome,QueueEntryState::Completed{turn}|QueueEntryState::Stopped{turn}|QueueEntryState::Uncertain{turn} if turn==last),"invalid logical queue receipt");
+        let claimed=self.snapshot.entries.iter().any(|e|e.state==(QueueEntryState::Dispatching{turn:initial}));
+        let moved=normal&&last!=initial&&self.snapshot.entries.iter().any(|e|e.state==QueueEntryState::Pending&&e.after_turn>=initial&&e.after_turn<last);
+        if !claimed&&!moved&&normal{return Ok(());}
         self.mutate(|s|{
-            for e in &mut s.entries{if e.state==(QueueEntryState::Dispatching{turn}){e.state=outcome;}}
+            for e in &mut s.entries{
+                if e.state==(QueueEntryState::Dispatching{turn:initial}){e.state=outcome;}
+                else if normal&&e.state==QueueEntryState::Pending&&(initial..last).contains(&e.after_turn){e.after_turn=last;}
+            }
             if !normal{s.paused=true;s.paused_reason=Some("Previous turn did not complete normally".into());}
             Ok(())
         })
