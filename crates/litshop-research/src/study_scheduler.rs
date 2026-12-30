@@ -27,6 +27,8 @@ use uuid::Uuid;
 #[path="study_progress_replay.rs"] mod progress_replay;
 #[path="study_progress_events.rs"] mod progress_events;
 pub use progress_events::{ProgressEvent,ProgressEventKind};
+#[path="project_coordinator.rs"] mod coordinator;
+pub use coordinator::*;
 pub(crate) use progress_replay::{ProgressCapture, ProgressAttempt, RecordedDelegation};
 
 const DB: &str = "study-scheduler.sqlite3";
@@ -426,6 +428,7 @@ struct DependencyFence {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case", deny_unknown_fields)]
 enum Action {
+    Coordinator { operation: coordinator::CoordinatorEvent },
     Create {
         title: String,
         goal: String,
@@ -509,6 +512,7 @@ enum Action {
 impl Action {
     fn parts(&self) -> (Option<&str>, &'static str) {
         match self {
+            Self::Coordinator { .. } => (None, "coordinator"),
             Self::Create { .. } => (None, "create"),
             Self::Add { id, .. } => (Some(id), "add"),
             Self::Edit { id, .. } => (Some(id), "edit"),
@@ -560,6 +564,7 @@ struct Projection {
     runs: BTreeSet<String>,
     todos:BTreeMap<String,StudyTodo>,
     owner_task_inputs:BTreeMap<String,OwnerTaskInput>,
+    coordinator: coordinator::CoordinatorProjection,
 }
 
 fn bounded(text: &str, limit: usize, empty: bool, field: &str) -> Result<()> {
@@ -777,6 +782,7 @@ impl Projection {
     }
     fn observe_time(&mut self, action:&Action,time:u64) {
         match action{
+            Action::Coordinator { operation } => { self.observe_coordinator(operation,time); return; },
             Action::OwnerTaskInput{message_id,..}=>{
                 if let Some(input)=self.owner_task_inputs.get_mut(message_id){input.created_ms=time;}
                 return; // no fake work time/task activity or model delivery
@@ -848,6 +854,7 @@ impl Projection {
             "Missing or repeated research journal creation"
         );
         match action {
+            Action::Coordinator { operation } => self.apply_coordinator(seq, operation, current)?,
             Action::Create { title, goal } => {
                 bounded(title, MAX_TITLE, false, "study title")?;
                 bounded(goal, MAX_TEXT, true, "study goal")?;
@@ -868,6 +875,7 @@ impl Projection {
                 ensure!(
                     valid_id(id)
                         && !self.tasks.contains_key(id)
+                        && self.coordinator.main.as_ref().is_none_or(|m|m.conversation_id!=*id)
                         && self.tasks.len() < MAX_STUDY_TASKS,
                     "Invalid or excessive research task IDs"
                 );
@@ -980,6 +988,8 @@ impl Projection {
             }
             Action::Running { id, run, agent } => {
                 if let Some(agent)=agent{agent.validate()?;}
+                ensure!(self.coordinator.main.is_none()||agent.as_ref().and_then(|a|a.role.as_ref()).is_none_or(|r|r.role!=crate::study_project::StudyAgentRole::Coordinator),
+                    "Research uses a distinct main Coordinator; a child cannot claim that role");
                 if let Some(choice) = &self.attempt(id, run)?.task.assigned_agent {
                     ensure!(agent.as_ref().is_some_and(|a| choice.matches(a)), "Launch does not match the assigned task profile");
                 }
@@ -1371,7 +1381,7 @@ impl StudyStore {
     }
     pub fn open(control_dir: &Path) -> Result<Self> {
         let mut store = Self::connect(control_dir, None, true)?;
-        let actions: Vec<_> = store
+        let mut actions: Vec<_> = store
             .state
             .tasks
             .values()
@@ -1385,6 +1395,9 @@ impl StudyStore {
         // The previous owner can no longer hold the lock. An attempt may have
         // performed an irreversible effect before its receipt was committed;
         // require explicit retry and a fresh review, never automatically claim.
+        if let Some(main)=store.state.coordinator.main.as_ref().filter(|m|m.phase.is_open()) {
+            actions.push(Action::Coordinator {operation: coordinator::CoordinatorEvent::Recover {expected:main.revision} });
+        }
         store.append(actions)?;
         Ok(store)
     }
@@ -1571,7 +1584,7 @@ impl StudyStore {
             .tasks
             .values()
             .filter(|r| r.task.status.is_active())
-            .count() as u64;
+            .count() as u64 + u64::from(next.coordinator.main.as_ref().is_some_and(|m|m.phase.is_open()));
         ensure!(
             head.seq + active <= MAX_STUDY_EVENTS
                 && head.bytes + active * MAX_EVENT as u64 <= MAX_JOURNAL,

@@ -398,7 +398,7 @@ impl StudyTodoLease {
                     // Retained private owner messages have NOT been delivered
                     // to any Agent. Advance the cursor, but never disclose
                     // their private records through task tools.
-                    if event.kind=="owner_task_input"{scanned=event.seq;continue;}
+                    if matches!(event.kind.as_str(),"owner_task_input"|"coordinator"){scanned=event.seq;continue;}
                     if task_id
                         .as_ref()
                         .is_some_and(|id| event.task_id.as_ref() != Some(id))

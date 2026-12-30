@@ -1365,6 +1365,18 @@ impl SessionManager{
         let e=self.entries.get(id).context("unknown conversation")?;ensure!(e.worker.is_finished(),"conversation worker still active");
         let e=self.entries.remove(id).unwrap();let _=e.worker.join();Ok(())
     }
+    /// Host-only exact project session observation; no remote ID, paths,
+    /// tool grants or mutation. Main Coordinator is not a scheduler child.
+    pub fn project_main_status(&self,id:&str,project:&str,generation:u64)->Option<SessionStatus>{
+        let entry=self.entries.get(id)?;let s=entry.shared.lock().ok()?;
+        let scope=s.transcript_scope.as_ref()?;
+        if scope.project_id.as_deref()!=Some(project)||scope.project_revision!=Some(generation)
+            ||scope.task_id.is_some()||scope.task_attempt_id.is_some(){return None}
+        Some(s.status.clone())
+    }
+    pub fn worker_reaped(&self,id:&str,epoch:&str)->bool{
+        self.entries.get(id).is_some_and(|e|e.worker.is_finished()&&e.shared.lock().is_ok_and(|s|s.status.session_epoch==epoch))
+    }
     pub fn status(&self,id:&str)->Option<SessionStatus>{self.entries.get(id).map(|e|e.shared.lock().unwrap().status.clone())}
     /// Exact active-turn wall clock for owner UI. Independent of usage
     /// events, preserves the observed statistics and final receipt verbatim.
