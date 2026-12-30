@@ -2,7 +2,7 @@
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {create,toBinary} from '@bufbuild/protobuf';
-import {ReviewMetadataMutationSchema, ResearchTaskStatus, ResearchTodoStatus, ResearchRole, ResearchWorkCoverage, ResearchTurnOutcome, ResearchTokenBasis} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
+import {ReviewMetadataMutationSchema, ResearchProgressEventKind, ResearchTaskStatus, ResearchTodoStatus, ResearchRole, ResearchWorkCoverage, ResearchTurnOutcome, ResearchTokenBasis} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 import { FrameDecoder, encode, PreviewAvailability, DocumentKind, MutationDisposition, RecoveryState, RecoveryAction } from '../src/rpc';
 const args=process.argv.slice(2);
 if(args.length<2||args[0]!=='--library'||!path.isAbsolute(args[1]))process.exit(91);
@@ -17,7 +17,7 @@ const reply=(case_: string,value:object,forcedId=id)=>{
 };
 const owner='e0f8d148-203a-4077-8f65-0e7b652e5315';
 let activeWriter=writer;
-const cap=()=>reply('capabilities',{protocolVersion:1,libraryRead:true,researchRead:research,...(research&&mode.startsWith('progress')&&mode!=='progress-legacy'?{researchProgress:true,researchProgressSession:progressSession,researchProgressMaxViews:2,researchProgressMaxPage:32,researchProgressIdleMs:300000}:{}),maxFrameBytes:512*1024,maxPage:64,hostPdfPreview:PreviewAvailability.UNSUPPORTED,...((activeWriter&&mode!=='writer-denied')||mode==='unsolicited-writer'?{mutation:true,committedEventPoll:true,ownerSession:owner,metadataRecovery:mode.startsWith('recovery')&&mode!=='recovery-legacy'}:{})});
+const cap=()=>reply('capabilities',{protocolVersion:1,libraryRead:true,researchRead:research,...(research&&mode.startsWith('progress')&&mode!=='progress-legacy'?{researchProgress:true,researchProgressSession:progressSession,researchProgressMaxViews:2,researchProgressMaxPage:32,researchProgressIdleMs:300000,researchProgressEvents:mode.startsWith("progress-events")}:{}),maxFrameBytes:512*1024,maxPage:64,hostPdfPreview:PreviewAvailability.UNSUPPORTED,...((activeWriter&&mode!=='writer-denied')||mode==='unsolicited-writer'?{mutation:true,committedEventPoll:true,ownerSession:owner,metadataRecovery:mode.startsWith('recovery')&&mode!=='recovery-legacy'}:{})});
 let pending:any;let recoveryPending:any;let recoveryStatus:any;let saved:any;let seq=0n;const epoch='4a2c5014-6277-4506-8c92-fbd5ac47b082';const sha='1'.repeat(64);
 const fixedItem={id:'00000000-0000-0000-0000-000000000001',title:'Synthetic item',revision:7n};
 const editable={title:fixedItem.title,creators:['Synthetic author'],tags:[],collections:[]};
@@ -61,6 +61,19 @@ const decoder=new FrameDecoder(frame=>{
   if(method.case==='openResearchProgress'){
     if(!research||!mode.startsWith('progress')||mode==='progress-legacy'||method.value.progressSession!==progressSession||method.value.projectId!==projectId||method.value.expectedProjectGeneration!==5n||progressOpen)process.exit(114);
     progressOpen=true;reply('researchProgressOpened',{scope,projectName:projectSummary.name,scheduleInitialized:true,totalTasks:2,totalTodos:2,totalAttempts:1,taskProgress:counts(0,2),todoProgress:counts(1,2)});return;
+  }
+  if(method.case==='readResearchProgressEvents'){
+    const v=method.value;
+    if(!progressOpen||!mode.startsWith('progress-events')||v.progressSession!==progressSession||v.scope?.viewId!==scope.viewId||v.scope.scheduleSha256!==scope.scheduleSha256||v.limit<1||v.limit>32||v.afterSequence>12n)process.exit(121);
+    // Framed protocol-only synthetic peer; not real scheduler evidence.
+    const todo='00000000-0000-0000-0000-000000000041';
+    const events=[{sequence:11n,timeMs:1700000001000n,kind:ResearchProgressEventKind.TODO_STATUS,taskId:taskA,attemptId,todoId:todo,todoStatus:ResearchTodoStatus.RUNNING},
+      {sequence:12n,timeMs:1700000002200n,kind:ResearchProgressEventKind.TODO_STATUS,taskId:taskA,attemptId,todoId:todo,todoStatus:ResearchTodoStatus.DONE}];
+    const remaining=events.filter(e=>e.sequence>v.afterSequence),page=remaining.slice(0,v.limit);
+    if(mode==='progress-events-malformed'&&page.length)Object.assign(page[0],{parentAttemptId:attemptId});
+    const discarded=mode==='progress-events-gap'?10n:0n;
+    reply('researchProgressEventsPage',{scope,afterSequence:v.afterSequence,highWaterSequence:12n,discardedThrough:discarded,historyGap:v.afterSequence<discarded,events:page,
+      nextAfterSequence:remaining.length>page.length?page.at(-1)?.sequence:undefined});return;
   }
   if(method.case==='readResearchProgressPage'){
     const v=method.value;

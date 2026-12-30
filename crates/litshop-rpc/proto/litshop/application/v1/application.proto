@@ -46,6 +46,7 @@ message Capabilities {
   uint32 research_progress_max_views = 72;
   uint32 research_progress_max_page = 73;
   uint32 research_progress_idle_ms = 74;
+  bool research_progress_events = 75; // verified scheduler metadata only
 }
 message HostCapabilities {
   bool preview_capability = 1;
@@ -106,6 +107,7 @@ message ApplicationRequest {
     OpenResearchProgress open_research_progress = 70;
     ReadResearchProgressPage read_research_progress_page = 71;
     ReleaseResearchProgress release_research_progress = 72;
+    ReadResearchProgressEvents read_research_progress_events = 75;
   }
 }
 message ApplicationResponse {
@@ -125,6 +127,7 @@ message ApplicationResponse {
     RecoveryOutcome recovery_outcome = 13;
     ResearchProgressHeader research_progress_opened = 70;
     ResearchProgressPage research_progress_page = 71;
+    ResearchProgressEventsPage research_progress_events_page = 75;
   }
 }
 
@@ -580,4 +583,53 @@ message ApplicationEvent {
     ItemSummary item_changed = 2;
     ResearchSummary project_changed = 3;
   }
+}
+
+// Additive read-only actual scheduler transitions. No raw payloads, no
+// Coordinator-main, A2A, external tool calls or invented Agent attribution.
+// A gap requires a new non-animated baseline. Only commit high_water_sequence
+// after consuming every page of this exact retained view.
+message ReadResearchProgressEvents {
+  string progress_session = 1;
+  ResearchProgressScope scope = 2;
+  uint64 after_sequence = 3;
+  uint32 limit = 4;
+}
+enum ResearchProgressEventKind {
+  RESEARCH_PROGRESS_EVENT_KIND_UNSPECIFIED = 0;
+  RESEARCH_PROGRESS_EVENT_KIND_TASK_ADDED = 1;
+  RESEARCH_PROGRESS_EVENT_KIND_TASK_DELEGATED = 2;
+  RESEARCH_PROGRESS_EVENT_KIND_TASK_ASSIGNED = 3;
+  RESEARCH_PROGRESS_EVENT_KIND_TASK_CLAIMED = 4;
+  RESEARCH_PROGRESS_EVENT_KIND_TASK_RUNNING = 5;
+  RESEARCH_PROGRESS_EVENT_KIND_TASK_FINISHED = 6;
+  RESEARCH_PROGRESS_EVENT_KIND_TASK_CANCEL_REQUESTED = 7;
+  RESEARCH_PROGRESS_EVENT_KIND_TASK_INVALIDATED = 8;
+  RESEARCH_PROGRESS_EVENT_KIND_TASK_RETRIED = 9;
+  RESEARCH_PROGRESS_EVENT_KIND_TASK_RECOVERED = 10;
+  RESEARCH_PROGRESS_EVENT_KIND_TODO_ADDED = 11;
+  RESEARCH_PROGRESS_EVENT_KIND_TODO_STATUS = 12;
+  RESEARCH_PROGRESS_EVENT_KIND_TODO_RENAMED = 13;
+  RESEARCH_PROGRESS_EVENT_KIND_LIFECYCLE = 14;
+}
+message ResearchProgressEvent {
+  uint64 sequence = 1;
+  uint64 time_ms = 2;
+  ResearchProgressEventKind kind = 3;
+  string task_id = 4;
+  optional string attempt_id = 5;
+  optional string parent_task_id = 6;
+  optional string parent_attempt_id = 7;
+  optional string todo_id = 8;
+  optional ResearchTaskStatus task_status = 9;
+  optional ResearchTodoStatus todo_status = 10;
+}
+message ResearchProgressEventsPage {
+  ResearchProgressScope scope = 1;
+  uint64 after_sequence = 2;
+  uint64 high_water_sequence = 3;
+  uint64 discarded_through = 4;
+  bool history_gap = 5;
+  repeated ResearchProgressEvent events = 6;
+  optional uint64 next_after_sequence = 7;
 }

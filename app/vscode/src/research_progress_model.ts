@@ -109,6 +109,8 @@ export class ResearchProgressModel{
   private generation=0;
   private serial:Promise<unknown>=Promise.resolve();
   get snapshot(){return this.current?.snapshot;}
+  /** Read-only exact live project lease, never a caller-supplied wire scope. */
+  reviewedBoardProject(projectId:string,revision:number){const active=this.current,s=active?.snapshot,scope=active?.header.scope;if(!active||!s||!scope||active.client.isClosed||s.projectId!==projectId||s.taskId!==projectId||s.progress?.selection!=='project'||s.revision!==revision||scope.projectId!==projectId)return undefined;return {header:active.header,snapshot:s};}
   private async release(){
     const old=this.current;this.current=undefined;
     if(old&&!old.client.isClosed&&old.client.canReadProgress)await old.client.releaseResearchProgress(old.header);

@@ -37,6 +37,40 @@ test('read-only project and task projections preserve real status and measuremen
  assert.equal(decodeHostMessage({...project,snapshot:{...project.snapshot,progress:{...project.snapshot.progress,todoCounts:{done:301,total:300}}}}),undefined);
  assert.equal(decodeHostMessage({...read,snapshot:{...read.snapshot,progress:{...read.snapshot.progress,effectiveWork:{...work,coverage:'unknown'}}}}),undefined);
 });
+test('read-only progress never forwards unapproved prompt, result, path or nested raw fields',()=>{
+ const privateText='SYNTHETIC_PRIVATE_NOT_IN_PROGRESS';
+ const turn={attemptId:'a',turn:2,startedMs:100,endedMs:150,outcome:'completed',tokenBasis:'provider_turn',observedModelCalls:1,elapsedMs:50,
+   stats:{read:100,readCache:0,write:10,averageTps:20},providerTools:{started:1,completed:1,failed:0,denied:0,unresolved:0}};
+ const work={coverage:'partial',measuredMs:20,observedIntervals:1,clockEpochs:1,agentTimeUnknown:true};
+ const task={id:'task',title:'Task',status:'claimed',todoCounts:{done:0,total:1},times:{createdMs:1},effectiveWork:work,latestTurn:turn,actualAgent:{name:'Reviewer',role:'reviewer'}};
+ const attempt={id:'a',status:'completed',times:{startedMs:100,endedMs:150},latestTurn:turn};
+ const todo={id:'todo',title:'Invalidated',status:'invalidated',invalidatedMs:200,reason:'Explicit authorized TODO invalidation reason'};
+ const progress={selection:'project',projectTitle:'Research',taskCounts:{done:0,total:1},todoCounts:{done:0,total:1},transcriptAvailable:false,canSelectTask:true,tasks:[task],attempts:[attempt]};
+ const snapshot={...base.snapshot,taskId:'p',todos:[todo],progress};
+ const readonly={...base,snapshot};
+ assert.deepEqual(decodeHostMessage(readonly),readonly);
+ const artifact={projectId:'p',receiptId:'5d0bd3e9-657b-4ae9-aa17-1e5a161042d3',file:{workspaceId:'opaque-workspace',generation:1,relativePath:'private/report.md',sha256:'a'.repeat(64)},kind:'source',actions:[]};
+ const summary={title:'Raw report',overview:privateText,committedAtMs:1};
+ const mutations=[
+   {taskPrompt:privateText},{summary},{output:privateText},{absolutePath:'/synthetic/private/file'},
+   {artifacts:[artifact]},{artifactCapabilities:{source:['open']}},{stats:{balance:{amount:1,currency:'USD'}}},
+   {progress:{...progress,rawEvent:{prompt:privateText}}},
+   {progress:{...progress,tasks:[{...task,output:privateText}]}},
+   {progress:{...progress,tasks:[{...task,todoCounts:{...task.todoCounts,raw:privateText}}]}},
+   {progress:{...progress,tasks:[{...task,actualAgent:{...task.actualAgent,programPath:'/synthetic/private/program'}}]}},
+   {progress:{...progress,tasks:[{...task,effectiveWork:{...work,raw:privateText}}]}},
+   {progress:{...progress,tasks:[{...task,latestTurn:{...turn,stats:{...turn.stats,raw:privateText}}}]}},
+   {progress:{...progress,tasks:[{...task,latestTurn:{...turn,providerTools:{...turn.providerTools,raw:privateText}}}]}},
+   {progress:{...progress,attempts:[{...attempt,output:privateText}]}},
+   {todos:[{...todo,sourcePath:'/synthetic/private/todo'}]},
+ ];
+ for(const mutation of mutations) assert.equal(decodeHostMessage({...readonly,snapshot:{...snapshot,...mutation}}),undefined,
+   'read-only boundary accepted '+Object.keys(mutation).join(','));
+ // Actual separately authorized conversation payloads retain their existing
+ // prompt/summary/artifact contract; the redacted progress rule is not a
+ // generic blanket prohibition on those features.
+ assert.ok(decodeHostMessage({...base,snapshot:{...base.snapshot,taskPrompt:privateText,summary,artifacts:[artifact]}}));
+});
 test('artifact controls require exact committed receipt and host capability; stale or forged intent never matches',async()=>{
  const {isArtifactRef,visibleArtifactActions,matchArtifactIntent}=await import('../dist/contracts.js');
  const artifact={projectId:'p',receiptId:'5d0bd3e9-657b-4ae9-aa17-1e5a161042d3',file:{workspaceId:'opaque-workspace',generation:2,relativePath:'src/results.svg',sha256:'a'.repeat(64)},kind:'svg',documentHandle:'opaque-handle-0001',actions:['open','preview']};

@@ -25,6 +25,10 @@ pub(crate) struct ProgressCapture {
     pub stamp:(u64,String),
     pub attempts:Vec<ProgressAttempt>,
     pub delegations:BTreeMap<String,RecordedDelegation>,
+    pub events:Vec<ProgressEvent>,
+    pub events_discarded_through:u64,
+    /// Actual current source revision for each task with a stored summary.
+    pub summary_source_revisions:BTreeMap<String,u64>,
 }
 impl StudyScheduleBinding {
     pub(super) fn read_only_connection(&self)->Result<Connection>{
@@ -42,10 +46,12 @@ impl StudyScheduleBinding {
         let tx=connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
         let mut attempts=BTreeMap::<String,ProgressAttempt>::new();
         let mut delegations=BTreeMap::new();
+        let mut events=progress_events::EventCapture::default();
         let (projection,head)=load_projection_observing(&tx,|action,seq,time|{
             // All events have already passed the same canonical transition
             // validation and hash-chain checks. Capture only bounded metadata,
             // not prompts, output, owner inbox, or arbitrary event payloads.
+            events.observe(action,seq,time)?;
             match action{
                 Action::Delegate{id,spec,parent_run,..}=>{
                     let parent=spec.parent_id.clone().context("Delegation parent unavailable")?;
@@ -77,7 +83,10 @@ impl StudyScheduleBinding {
         self.current()?;
         let mut attempts=attempts.into_values().collect::<Vec<_>>();
         attempts.sort_unstable_by_key(|a|std::cmp::Reverse(a.claim_revision));
-        Ok(ProgressCapture{dashboard:projection.dashboard(),stamp:(head.seq,head.digest),attempts,delegations})
+        let (events,events_discarded_through)=events.finish();
+        let summary_source_revisions=projection.tasks.iter().filter_map(|(id,record)|
+            record.summary.as_ref().map(|_|(id.clone(),record.summary_source_revision))).collect();
+        Ok(ProgressCapture{dashboard:projection.dashboard(),stamp:(head.seq,head.digest),attempts,delegations,events,events_discarded_through,summary_source_revisions})
     }
     /// Lightweight publication fence against a newer committed journal head.
     /// The actual frozen rows were verified by capture_progress. A changed

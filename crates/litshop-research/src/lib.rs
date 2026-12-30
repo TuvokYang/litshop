@@ -6,6 +6,7 @@ pub mod task_summary;
 pub mod reviewer_policy;
 pub mod study_scheduler;
 pub mod research_progress_service;
+pub mod task_projection_metadata;
 pub mod study_tools;
 pub mod study_todo_tools;
 mod study_dependency_inspection;

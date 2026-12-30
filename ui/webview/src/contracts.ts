@@ -132,6 +132,42 @@ const stats=(x:unknown)=>isRecord(x)&&optionalNumber(x,['read','write','readCach
  &&opt(x.balance,y=>isRecord(y)&&finite(y.amount)&&typeof y.currency==='string'&&/^[A-Z]{3}$/.test(y.currency))
  &&opt(x.context,y=>isRecord(y)&&uint(y.used)&&uint(y.size)&&y.size>0&&optionalNumber(y,['systemPrompt','conversation','tools','mcp']));
 const policy=(x:unknown)=>isRecord(x)&&enums(modes,x.mode)&&array(x.allowedModes,3,y=>enums(modes,y))&&array(x.rows,6,y=>isRecord(y)&&enums(operations,y.operation)&&typeof y.inside==='boolean'&&typeof y.outside==='boolean'&&typeof y.editable==='boolean');
+/** The ordinary progress RPC is a redacted metadata projection, not a
+ * conversation/history or artifact capability. In addition to validating
+ * field values below, reject fields not explicitly projected by this lane.
+ * Otherwise a newly added raw field silently crosses the Host/HTTP boundary
+ * when the decoded object is returned unchanged, even if no DOM renders it.
+ * Authorized future summary/event capabilities need their own explicit DTO. */
+function isReadOnlyProgressShape(s:ResearchSnapshot):boolean{
+  const only=(v:unknown,keys:readonly string[])=>isRecord(v)&&Object.keys(v).every(k=>keys.includes(k));
+  const countShape=(v:unknown)=>only(v,['done','total']);
+  const timeShape=(v:unknown)=>only(v,['createdMs','updatedMs','claimedMs','startedMs','endedMs','invalidatedMs','attemptCount']);
+  const workShape=(v:unknown)=>only(v,['coverage','measuredMs','observedIntervals','clockEpochs','agentTimeUnknown']);
+  const agentShape=(v:unknown)=>only(v,['name','role','roleName']);
+  const toolShape=(v:unknown)=>only(v,['started','completed','failed','denied','unresolved']);
+  // Archived progress supplies only these observed numeric statistics.
+  // Account balance, quotas, context, provider payloads and live config
+  // belong to a separately authorized session projection.
+  const statsShape=(v:unknown)=>only(v,['read','write','readCache','writeCache','rounds','toolCalls','averageTps','currentTps','peakTps','cacheHitPercent','rpm']);
+  const turnShape=(v:RecordedTurn)=>only(v,['attemptId','turn','startedMs','endedMs','outcome','tokenBasis','observedModelCalls','elapsedMs','stats','inputTotal','providerTools','nativeTools','toolCountsTruncated'])
+    &&opt(v.stats,statsShape)&&opt(v.providerTools,toolShape)&&opt(v.nativeTools,toolShape);
+  const metadataShape=(v:Pick<ReadProgress,'times'|'effectiveWork'|'latestTurn'|'actualAgent'>)=>
+    opt(v.times,timeShape)&&opt(v.effectiveWork,workShape)
+    &&(v.latestTurn===undefined||turnShape(v.latestTurn))&&opt(v.actualAgent,agentShape);
+  const taskShape=(v:ProgressTaskRow)=>only(v,['id','title','status','parentId','todoCounts','times','effectiveWork','latestTurn','actualAgent','dependencies','blockedBy','resultUsable'])
+    &&countShape(v.todoCounts)&&metadataShape(v);
+  const attemptShape=(v:ProgressAttemptRow)=>only(v,['id','status','times','actualAgent','effectiveWork','latestTurn'])&&metadataShape(v);
+  // TODO invalidation reason is an explicit field of the existing authorized
+  // RPC projection. Do not confuse it with a raw lifecycle report or event.
+  const todoShape=(v:TodoRow)=>only(v,['id','title','status','startMs','endMs','invalidatedMs','effectiveWork','elapsedMs','toolCalls','rounds','reason'])
+    &&opt(v.effectiveWork,workShape);
+  const p=s.progress;
+  return !!p&&only(s,['projectId','taskId','revision','locale','taskTitle','role','status','progress','todos','messages','canSend','canStop','canAttach','canVoice','voiceActive','queueModes','queue','attachments'])
+    &&only(p,['selection','projectTitle','taskCounts','todoCounts','transcriptAvailable','tasks','attempts','canSelectTask','hasMoreTodos','hasMoreTasks','hasMoreAttempts','times','effectiveWork','latestTurn','actualAgent'])
+    &&countShape(p.taskCounts)&&countShape(p.todoCounts)&&metadataShape(p)
+    &&(p.tasks===undefined||p.tasks.every(taskShape))&&(p.attempts===undefined||p.attempts.every(attemptShape))
+    &&s.todos.every(todoShape);
+}
 export function decodeHostMessage(value:unknown):HostMessage|undefined{
   if(!isRecord(value)||value.version!==1)return undefined;
   if(value.type==='research.clear')return {version:1,type:'research.clear'};
@@ -149,7 +185,7 @@ export function decodeHostMessage(value:unknown):HostMessage|undefined{
   const typed=s as unknown as ResearchSnapshot;
   // A read projection is not an Agent session. Reject inconsistent payloads
   // rather than showing actionable controls or a fabricated transcript.
-  if(typed.progress&&!typed.progress.transcriptAvailable&&(typed.messages.length||typed.canSend||typed.canStop||typed.canAttach||typed.canVoice||typed.voiceActive||typed.contextChoices?.length||typed.contexts?.length||typed.queueModes.length||typed.queue.length||typed.attachments.length||typed.agents||typed.models||typed.thinking||typed.policy||typed.pendingPermission))return undefined;
+  if(typed.progress&&!typed.progress.transcriptAvailable&&(!isReadOnlyProgressShape(typed)||typed.messages.length||typed.canSend||typed.canStop||typed.canAttach||typed.canVoice||typed.voiceActive||typed.queueModes.length||typed.queue.length||typed.attachments.length))return undefined;
   const publishedArtifacts=[...(typed.artifacts??[]),...typed.messages.flatMap(m=>m.artifacts??[])];
   if(publishedArtifacts.length>256||publishedArtifacts.some(a=>a.projectId!==typed.projectId))return undefined;
   const handles=new Map<string,ArtifactRef>();

@@ -6,6 +6,7 @@ import os from 'node:os';
 import http from 'node:http';
 import {openPreview,previewScope} from '../src/server';
 import {launchOptions} from '../src/launch_options';
+import {decodeBoardEventBatch} from '../../../ui/webview/src/research-board-events';
 const daemon=process.env.LITSHOP_PREVIEW_DAEMON,root=process.env.LITSHOP_PREVIEW_ROOT;
 const assets=path.resolve(__dirname,'../../../ui/webview/dist');
 test('managed strict port arguments honor loopback only and fail conflicts',()=>{
@@ -29,6 +30,7 @@ test('actual localhost bridge reads persisted daemon item and task projections; 
   const server=await openPreview({root:root!,daemon:daemon!,assets,port:0,locale:'en-US',visibleOrigin:'http://127.0.0.1:4173'});
   // Optional native fixture receipt is an assertion source only, never served.
   const receipt=await readFile(path.join(root!,'fixture_receipt.json'),'utf8').then(JSON.parse,()=>undefined);
+  const journalReceipt=await readFile(path.join(root!,'fixture.json'),'utf8').then(JSON.parse,()=>undefined);
   const {port}=server,origin='http://127.0.0.1:'+port,header={'X-Litshop-Preview':'1'};
   const get=(route:string)=>request(port,'/api/preview/'+route,'GET',header);
   const post=(route:string,x:unknown)=>request(port,'/api/preview/'+route,'POST',{...header,Origin:origin,'Content-Type':'application/json'},JSON.stringify(x));
@@ -48,16 +50,29 @@ test('actual localhost bridge reads persisted daemon item and task projections; 
     assert.equal((await request(port,'/api/preview/library','GET',{...header,Host:'127.0.0.1:4173','Sec-Fetch-Site':'cross-site'})).status,403);
     assert.equal((await request(port,'/api/preview/library','GET',{...header,'Sec-Fetch-Site':'cross-site'})).status,403);
     assert.equal((await request(port,'/api/preview/library/select','POST',{...header,'Content-Type':'application/json'},'{}')).status,403);
-    const caps=await ok(get('capabilities'));assert.deepEqual(caps,{version:1,readOnly:true,library:true,researchProgress:true});
+    const caps=await ok(get('capabilities'));assert(caps.researchProgressEvents===undefined||caps.researchProgressEvents===true);assert.deepEqual(caps,{version:1,readOnly:true,library:true,researchProgress:true,...(caps.researchProgressEvents===true?{researchProgressEvents:true}:{})});
+    if(journalReceipt?.actualSchedulerOnly===true)assert.equal(caps.researchProgressEvents,true,'known native RPC75 fixture requires event capability');
     const listed=await ok(get('library'));assert(listed.items.length>0);if(receipt?.items)assert.deepEqual([...listed.items].map((i:any)=>i.id).sort(),receipt.items.map((i:any)=>i.id).sort());const item=receipt?.items?listed.items.find((i:any)=>i.id===receipt.items[0].id):listed.items[0];assert(item);assert.match(item.revision,/^\d+$/);assert(item.title);
     assert.equal((await post('library/select',{itemId:item.id,revision:(BigInt(item.revision)+1n).toString()})).status,409);
     assert.equal((await request(port,'/api/preview/library/select','POST',{...header,Origin:origin,'Content-Type':'application/json'},`{"itemId":"${item.id}","itemId":"${item.id}","revision":"${item.revision}"}`)).status,400);
     const detail=await ok(post('library/select',{itemId:item.id,revision:item.revision}));assert.equal(detail.type,'library.snapshot');assert.equal(detail.snapshot.detail.summary.title,item.title);assert.equal(detail.snapshot.detail.summary.revision,item.revision);assert.equal(detail.snapshot.canReviewMetadata,false);assert.equal(detail.snapshot.detail.editable,undefined);assert.equal(detail.snapshot.detail.manifestSha256,undefined);if(receipt?.items){assert.equal(detail.snapshot.detail.attachments,receipt.items[0].attachment_count);assert.equal(detail.snapshot.detail.notes,receipt.items[0].note_count);assert.equal(detail.snapshot.detail.doi,receipt.items[0].metadata.doi);}
     assert.equal((await post('library/commit',{itemId:item.id})).status,404);
-    const research=await ok(get('research'));assert(research.projects.length>0);const project=receipt?.project_id?research.projects.find((p:any)=>p.id===receipt.project_id):research.projects[0];assert(project);
+    const research=await ok(get('research'));assert(research.projects.length>0);const projectId=receipt?.project_id??(journalReceipt?.actualSchedulerOnly===true?journalReceipt.projectId:undefined);const project=projectId?research.projects.find((p:any)=>p.id===projectId):research.projects[0];assert(project);
     assert.equal((await post('research/select',{projectId:project.id,generation:(BigInt(project.generation)+1n).toString()})).status,409);
     const selected=await ok(post('research/select',{projectId:project.id,generation:project.generation}));assert.equal(selected.type,'research.snapshot');const s=selected.snapshot;assert.equal(s.projectId,project.id);assert.equal(s.progress.projectTitle,project.name);assert.equal(s.progress.transcriptAvailable,false);assert(!s.canSend&&!s.canAttach);assert(s.progress.tasks.length>0);if(receipt){assert.equal(s.revision,receipt.schedule_revision);assert.equal(s.progress.tasks.length,receipt.task_count);assert.equal(s.todos.length,receipt.todo_count);assert.deepEqual(s.progress.taskCounts,receipt.task_progress);assert.deepEqual(s.progress.todoCounts,receipt.todo_progress);}
+    const eventRequest={projectId:project.id,revision:s.revision,afterSequence:'0'};
+    if(caps.researchProgressEvents===true){
+      assert.equal((await post('research/events',{...eventRequest,afterSequence:'1'})).status,409,'unknown first cursor');
+      assert.equal((await post('research/events',{...eventRequest,projectId:'11111111-1111-4111-8111-111111111111'})).status,409,'foreign project');
+      assert.equal((await post('research/events',{...eventRequest,afterSequence:'-1'})).status,400);
+      assert.equal((await post('research/events',{...eventRequest,rawPrompt:'invalid'})).status,400);
+      const batch=decodeBoardEventBatch(await ok(post('research/events',eventRequest)));assert(batch,'strict structural scheduler event projection');assert.equal(batch.projectId,project.id);assert.equal(batch.generation,project.generation);assert.equal(batch.revision,s.revision);assert.equal(batch.afterSequence,'0');assert.equal(new Set(batch.events.map(e=>e.sequence)).size,batch.events.length);
+      if(journalReceipt?.actualSchedulerOnly===true&&!journalReceipt.liveLocalFixture){assert.equal(batch.events.length,journalReceipt.journalEventCount);assert.equal(batch.highWaterSequence,String(journalReceipt.scheduleHighWater));assert.equal(batch.historyGap,false);assert.deepEqual([...new Set(batch.events.map(e=>e.taskId))].sort(),[...journalReceipt.taskIds].sort());}
+      const incremental=decodeBoardEventBatch(await ok(post('research/events',{...eventRequest,afterSequence:batch.highWaterSequence})));assert(incremental);assert.equal(incremental.highWaterSequence,batch.highWaterSequence);assert.equal(incremental.events.length,0,'no fabricated increment on frozen scope');
+      if(BigInt(batch.highWaterSequence)<18446744073709551615n)assert.equal((await post('research/events',{...eventRequest,afterSequence:(BigInt(batch.highWaterSequence)+1n).toString()})).status,409);
+    }else assert.equal((await post('research/events',eventRequest)).status,503,'legacy daemon without event capability');
     const task=s.progress.tasks[0];const chosen=await ok(post('research/task',{projectId:project.id,taskId:task.id,revision:s.revision}));assert.equal(chosen.snapshot.taskId,task.id);assert.equal(chosen.snapshot.taskTitle,task.title);assert.equal(chosen.snapshot.progress.selection,'task');assert(!chosen.snapshot.canSend);
+    if(caps.researchProgressEvents===true)assert.equal((await post('research/events',eventRequest)).status,409,'task selection is not a reviewed project event scope');
     assert.equal((await post('research/task',{projectId:project.id,taskId:task.id,revision:s.revision})).status,409);assert.deepEqual(await ok(post('clear',{view:'research'})),{ok:true});
   }finally{await server.close();}
 });

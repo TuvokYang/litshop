@@ -170,3 +170,70 @@ fn raw_wire_cross_epoch_wrong_scope_cursor_and_unauthorized_root_fail_closed()->
     error(a.call(Method::ReadResearchProgressPage(query(a_session,scope)))?,-32031);
     Ok(())
 }
+
+/// Actual daemon read of the verified scheduler journal. The fixture makes
+/// real local owner/scheduler transitions, never manually inserts log rows
+/// or fabricates an Agent communication receipt.
+#[test]
+fn actual_daemon_incremental_progress_events_exact_order_and_no_payload()->Result<()> {
+    let mut f=fixture()?;
+    let p=f.project.snapshot()?;
+    let mut c=Client::connect_with_progress_archive(opts(&f,true),f.archive.clone())?;
+    assert!(c.capabilities().research_progress_events);
+    let base=c.open_research_progress(p.id.clone(),p.generation)?.scope.context("Actual baseline scope")?;
+    let high=base.schedule_revision.context("Actual baseline journal head")?;
+    let mut after=0;let mut baseline_rows=vec![];
+    loop {
+        let page=c.read_research_progress_events(base.clone(),after,2)?;
+        assert_no_paths(&page,&f);
+        assert_eq!(page.high_water_sequence,high);
+        assert!(!page.history_gap);
+        for row in &page.events {assert!(row.sequence>after&&row.sequence<=high);}
+        baseline_rows.extend(page.events);
+        match page.next_after_sequence{Some(next)=>{assert!(next>after);after=next},None=>break}
+    }
+    assert!(baseline_rows.windows(2).all(|rows|rows[0].sequence<rows[1].sequence));
+    assert!(baseline_rows.iter().any(|row|row.kind==ResearchProgressEventKind::TaskRunning as i32&&row.attempt_id.as_deref()==Some(f.run.as_str())));
+    assert!(c.read_research_progress_events(base.clone(),high,1)?.events.is_empty());
+
+    // Real reviewed mutations using exact actual scheduler/TODO revisions on
+    // the active synthetic run. Two distinct chronological increments.
+    let dash=f.store.dashboard()?;
+    let item_rev=dash.todos.iter().find(|t|t.id==f.todo).context("Actual TODO")?.revision;
+    let task_rev=rev(&f.store,&f.task)?;
+    f.store.set_todo_status(dash.schedule.revision,&f.task,task_rev,Some(f.run.clone()),&f.todo,item_rev,TodoStatus::Running,"PRIVATE_EVENT_REASON",&||true)?;
+    let dash=f.store.dashboard()?;
+    let item_rev=dash.todos.iter().find(|t|t.id==f.todo).unwrap().revision;
+    let task_rev=rev(&f.store,&f.task)?;
+    f.store.set_todo_status(dash.schedule.revision,&f.task,task_rev,Some(f.run.clone()),&f.todo,item_rev,TodoStatus::Done,"PRIVATE_EVENT_REASON",&||true)?;
+    // Old snapshot cannot be silently rebound to the new journal.
+    typed_error(c.read_research_progress_events(base.clone(),high,1),-32031);
+    c.release_research_progress(base)?;
+
+    let current=c.open_research_progress(p.id.clone(),p.generation)?.scope.context("Actual current scope")?;
+    let first=c.read_research_progress_events(current.clone(),high,1)?;
+    let second=c.read_research_progress_events(current.clone(),first.next_after_sequence.context("Actual continuation")?,1)?;
+    assert_no_paths(&first,&f);assert_no_paths(&second,&f);
+    assert!(!String::from_utf8_lossy(&first.encode_to_vec()).contains("PRIVATE_EVENT_REASON"));
+    assert!(!String::from_utf8_lossy(&second.encode_to_vec()).contains("PRIVATE_EVENT_REASON"));
+    assert_eq!(first.events.len(),1);assert_eq!(second.events.len(),1);
+    let(a,b)=(&first.events[0],&second.events[0]);
+    assert_eq!(a.sequence,high+1);assert_eq!(b.sequence,high+2);
+    assert_eq!(a.todo_status,Some(ResearchTodoStatus::Running as i32));
+    assert_eq!(b.todo_status,Some(ResearchTodoStatus::Done as i32));
+    for row in [a,b]{
+        assert_eq!(row.kind,ResearchProgressEventKind::TodoStatus as i32);
+        assert_eq!(row.task_id,f.task);
+        assert_eq!(row.todo_id.as_deref(),Some(f.todo.as_str()));
+        assert_eq!(row.attempt_id.as_deref(),Some(f.run.as_str()));
+        assert!(row.parent_task_id.is_none()&&row.parent_attempt_id.is_none());
+    }
+    assert!(second.next_after_sequence.is_none());
+    assert_eq!(second.high_water_sequence,high+2);
+    let duplicate=c.read_research_progress_events(current.clone(),high,2)?;
+    assert_eq!(duplicate.events,vec![a.clone(),b.clone()]);
+    let empty=c.read_research_progress_events(current.clone(),second.high_water_sequence,2)?;
+    assert!(empty.events.is_empty()&&empty.next_after_sequence.is_none());
+    c.release_research_progress(current)?;
+    Ok(())
+}

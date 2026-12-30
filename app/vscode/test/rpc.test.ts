@@ -346,6 +346,39 @@ for(const mode of ['progress-stale','progress-mismatch','progress-bad-cursor','p
     }finally{await c.dispose();}
   });
 });
+test('RPC75 synthetic framed peer: exact held view, chronological pages, gap and repeated read',{skip:process.platform==='win32'},async()=>{
+  await fixture('progress-events',async scope=>{
+    const c=await ApplicationClient.connect(scope,noPdf);
+    try{
+      assert(c.canReadProgressEvents);const view=await c.openResearchProgress((await c.studies()).projects[0]);
+      await assert.rejects(c.readResearchProgressEvents({...view},10n,1),/changed or busy/);
+      const first=await c.readResearchProgressEvents(view,10n,1);
+      assert.equal(first.events[0].sequence,11n);assert.equal(first.nextAfterSequence,11n);assert.equal(first.highWaterSequence,12n);
+      const second=await c.readResearchProgressEvents(view,first.nextAfterSequence!,1);
+      assert.equal(second.events[0].sequence,12n);assert.equal(second.nextAfterSequence,undefined);
+      const repeated=await c.readResearchProgressEvents(view,10n,2);assert.deepEqual(repeated.events.map(x=>x.sequence),[11n,12n]);
+      const empty=await c.readResearchProgressEvents(view,12n,2);assert.equal(empty.events.length,0);
+      await c.releaseResearchProgress(view);
+    }finally{await c.dispose();}
+  });
+  await fixture('progress-events-gap',async scope=>{
+    const c=await ApplicationClient.connect(scope,noPdf);
+    try{
+      const view=await c.openResearchProgress((await c.studies()).projects[0]);
+      const page=await c.readResearchProgressEvents(view,0n,2);assert(page.historyGap);assert.equal(page.discardedThrough,10n);
+      await c.releaseResearchProgress(view);
+    }finally{await c.dispose();}
+  });
+});
+test('RPC75 synthetic malformed structural event fails closed',{skip:process.platform==='win32'},async()=>{
+  await fixture('progress-events-malformed',async scope=>{
+    const c=await ApplicationClient.connect(scope,noPdf);
+    try{
+      const view=await c.openResearchProgress((await c.studies()).projects[0]);
+      await assert.rejects(c.readResearchProgressEvents(view,10n,2),/Malformed structural/);assert(c.isClosed);
+    }finally{await c.dispose();}
+  });
+});
 const progressDaemon=process.env.LITSHOP_TEST_PROGRESS_DAEMON,progressLibrary=process.env.LITSHOP_TEST_PROGRESS_LIBRARY,progressResearch=process.env.LITSHOP_TEST_PROGRESS_RESEARCH,progressProjectId=process.env.LITSHOP_TEST_PROGRESS_PROJECT_ID;
 test('actual Rust daemon read-only study progress mapped into shared WebView presentation',{
   skip:!(progressDaemon&&progressLibrary&&progressResearch&&progressProjectId),

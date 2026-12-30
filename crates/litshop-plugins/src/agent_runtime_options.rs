@@ -109,6 +109,10 @@ impl AgyOptions {
             "AGY options require the acp subcommand"
         );
         ensure!(
+            !args.iter().any(|arg| arg == "--"),
+            "Cannot place AGY runtime options after an argument terminator"
+        );
+        ensure!(
             self.agent.len() <= 128
                 && (self.agent.is_empty() || self.agent.as_bytes()[0].is_ascii_alphanumeric())
                 && self
@@ -206,6 +210,10 @@ mod tests {
         assert!(o
             .append(&mut vec!["acp".into(), "--sandbox=false".into()])
             .is_err());
+        let mut terminated = vec!["acp".into(), "--".into(), "positional".into()];
+        let original = terminated.clone();
+        assert!(o.append(&mut terminated).is_err());
+        assert_eq!(terminated, original, "Rejected options must not change arguments");
         let mut bad = o;
         bad.agent = "--other".into();
         assert!(bad.append(&mut vec!["acp".into()]).is_err());

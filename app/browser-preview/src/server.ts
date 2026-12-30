@@ -9,6 +9,7 @@ import {LiveAssets,plainPath,type WatchSource} from './assets';
 import {LibraryInspectorModel} from '../../vscode/src/library_inspector_model';
 import {ResearchProgressModel} from '../../vscode/src/research_progress_model';
 import {decodeHostMessage} from '../../../ui/webview/src/contracts';
+import {boardSequence,decodeBoardEventBatch,type BoardEventBatch,type BoardEvent} from '../../../ui/webview/src/research-board-events';
 import type {ItemSummary,ResearchSummary} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 
 const marker={version:1,purpose:'litshop-dev-preview'};
@@ -65,13 +66,14 @@ export async function openPreview(options:{root:string;daemon:string;assets:stri
   }
   let library=new Map<string,ItemSummary>(),projects=new Map<string,ResearchSummary>();
   const literature=new LibraryInspectorModel(),progress=new ResearchProgressModel();
+  let journalCheckpoint:{projectId:string;generation:string;watermark:string}|undefined;
   const locale=options.locale??'zh-CN';
   // Single explicit local preview owner, serial selection state, bounded admission.
   let tail:Promise<unknown>=Promise.resolve();
   async function api(req:IncomingMessage,url:string){
     if(client.isClosed)throw unavailable();
     const method=req.method;
-    if(method==='GET'&&url==='/api/preview/capabilities')return {version:1,readOnly:true,library:true,researchProgress:client.canReadProgress};
+    if(method==='GET'&&url==='/api/preview/capabilities')return {version:1,readOnly:true,library:true,researchProgress:client.canReadProgress,...(client.canReadProgressEvents?{researchProgressEvents:true}:{})};
     if(method==='GET'&&url==='/api/preview/library'){
       library.clear();const page=await client.list();library=exactRows(page.items);
       return {items:page.items.map(i=>({id:i.id,title:i.title,revision:i.revision.toString()})),hasMore:!!page.next};
@@ -82,7 +84,7 @@ export async function openPreview(options:{root:string;daemon:string;assets:stri
       return {projects:page.projects.map(p=>({id:p.id,name:p.name,generation:p.generation.toString()})),hasMore:!!page.next};
     }
     if(method!=='POST')throw new Problem(404,'not_found');
-    if(!['/api/preview/library/select','/api/preview/research/select','/api/preview/research/task','/api/preview/clear'].includes(url))throw new Problem(404,'not_found');
+    if(!['/api/preview/library/select','/api/preview/research/select','/api/preview/research/task','/api/preview/research/events','/api/preview/clear'].includes(url))throw new Problem(404,'not_found');
     const data=await body(req);
     if(url==='/api/preview/library/select'){
       if(!exact(data,['itemId','revision'])||!isUuid(data.itemId)||!decimal(data.revision))throw bad();
@@ -100,8 +102,23 @@ export async function openPreview(options:{root:string;daemon:string;assets:stri
       if(!client.canReadProgress)throw unavailable();
       try{const snapshot=await progress.selectTask(data.projectId,data.revision,data.taskId);const message=decodeHostMessage({version:1,type:'research.snapshot',snapshot});if(!message||message.type!=='research.snapshot')throw stale();return message;}catch{await progress.clear();throw stale();}
     }
+    if(url==='/api/preview/research/events'){
+      if(!exact(data,['projectId','revision','afterSequence'])||!isUuid(data.projectId)||typeof data.revision!=='number'||!Number.isSafeInteger(data.revision)||data.revision<=0||!boardSequence(data.afterSequence))throw bad();
+      if(!client.canReadProgressEvents)throw unavailable();const held=progress.reviewedBoardProject(data.projectId,data.revision),scope=held?.header.scope;
+      if(!held||!scope||scope.projectId!==data.projectId)throw stale();const generation=scope.projectGeneration.toString(),after=data.afterSequence;
+      if(after!=='0'&&(!journalCheckpoint||journalCheckpoint.projectId!==data.projectId||journalCheckpoint.generation!==generation||journalCheckpoint.watermark!==after))throw stale();
+      const events:BoardEvent[]=[],initial=BigInt(after),high=scope.scheduleRevision??0n;let cursor=initial,discarded:bigint|undefined,gap=false,ended=false;
+      // Every page belongs to the same held exact view. Do not publish or
+      // advance high-water until the full bounded retained suffix is drained.
+      try{for(let i=0;i<128;i++){const page=await client.readResearchProgressEvents(held.header,cursor);if(page.highWaterSequence!==high||page.afterSequence!==cursor||discarded!==undefined&&discarded!==page.discardedThrough)throw stale();if(discarded===undefined){discarded=page.discardedThrough;gap=page.historyGap}
+       for(const event of page.events){const timeMs=Number(event.timeMs);if(!Number.isSafeInteger(timeMs)||timeMs<=0||events.length>=4096)throw unavailable();events.push({sequence:event.sequence.toString(),timeMs,kind:event.kind,taskId:event.taskId,...(event.attemptId?{attemptId:event.attemptId}:{}),...(event.parentTaskId?{parentTaskId:event.parentTaskId}:{}),...(event.parentAttemptId?{parentAttemptId:event.parentAttemptId}:{}),...(event.todoId?{todoId:event.todoId}:{}),...(event.taskStatus!==undefined?{taskStatus:event.taskStatus}:{}),...(event.todoStatus!==undefined?{todoStatus:event.todoStatus}:{})});}
+       if(page.nextAfterSequence===undefined){ended=true;break}if(page.nextAfterSequence<=cursor||page.nextAfterSequence>high)throw stale();cursor=page.nextAfterSequence;
+      }if(!ended||discarded===undefined)throw unavailable();const batch:BoardEventBatch={projectId:data.projectId,generation,revision:data.revision,afterSequence:after,highWaterSequence:high.toString(),discardedThrough:discarded.toString(),historyGap:gap,events};
+       if(Buffer.byteLength(JSON.stringify(batch))>MAX_JSON||!decodeBoardEventBatch(batch))throw unavailable();journalCheckpoint={projectId:data.projectId,generation,watermark:batch.highWaterSequence};return batch;
+      }catch(e){journalCheckpoint=undefined;if(e instanceof Problem)throw e;throw stale()}
+    }
     if(!exact(data,['view'])||(data.view!=='library'&&data.view!=='research'))throw bad();
-    if(data.view==='library')literature.clear();else await progress.clear();return {ok:true};
+    if(data.view==='library')literature.clear();else{journalCheckpoint=undefined;await progress.clear()}return {ok:true};
   }
   const server=http.createServer({maxHeaderSize:8192,requestTimeout:25000},(req,res)=>{
     headers(res);const reject=(e:unknown)=>{if(res.headersSent){res.destroy();return;}const p=e instanceof Problem?e:unavailable();json(res,p.status,{error:p.code});};

@@ -176,6 +176,19 @@ fn page(p:domain::ProgressPage)->WireResult<ResearchProgressPage>{
     Ok(ResearchProgressPage{scope:Some(scope_to_wire(p.scope)),rows:Some(rows),total:count(p.total)?,
         next:p.next.map(cursor_to_wire).transpose()?})
 }
+fn progress_event(row:litshop_research::study_scheduler::ProgressEvent)->ResearchProgressEvent{
+    use litshop_research::study_scheduler::ProgressEventKind as K;
+    use ResearchProgressEventKind as W;
+    let kind=match row.kind{
+        K::TaskAdded=>W::TaskAdded,K::TaskDelegated=>W::TaskDelegated,K::TaskAssigned=>W::TaskAssigned,
+        K::TaskClaimed=>W::TaskClaimed,K::TaskRunning=>W::TaskRunning,K::TaskFinished=>W::TaskFinished,
+        K::TaskCancelRequested=>W::TaskCancelRequested,K::TaskInvalidated=>W::TaskInvalidated,K::TaskRetried=>W::TaskRetried,
+        K::TaskRecovered=>W::TaskRecovered,K::TodoAdded=>W::TodoAdded,K::TodoStatus=>W::TodoStatus,K::TodoRenamed=>W::TodoRenamed,K::Lifecycle=>W::Lifecycle,
+    };
+    ResearchProgressEvent{sequence:row.sequence,time_ms:row.time_ms,kind:kind as i32,
+        task_id:row.task_id,attempt_id:row.attempt_id,parent_task_id:row.parent_task_id,parent_attempt_id:row.parent_attempt_id,
+        todo_id:row.todo_id,task_status:row.task_status.map(task_status),todo_status:row.todo_status.map(todo_status)}
+}
 struct Entry{
     scope:domain::ProgressScope,
     view:domain::ResearchProgressView,
@@ -259,6 +272,21 @@ impl ProgressViews{
         }
         entry.touched=Instant::now();
         Ok(reply)
+    }
+    pub(crate) fn read_events(&mut self,library:&RootBinding,studies:Option<&RootBinding>,req:ReadResearchProgressEvents)->WireResult<ResearchProgressEventsPage>{
+        self.authorize(&req.progress_session)?;
+        let studies=studies.ok_or_else(unavailable)?;
+        let scope=scope_from_wire(req.scope)?;
+        if !(1..=MAX_PROGRESS_PAGE).contains(&req.limit)||req.after_sequence>scope.schedule_revision.unwrap_or(0){return Err(invalid());}
+        let current=||roots_current(library,studies,self.archive.as_ref());
+        let entry=self.entries.get_mut(&scope.view_id).ok_or_else(stale)?;
+        if entry.scope!=scope{return Err(stale());}
+        let p=entry.view.progress_events(&scope,req.after_sequence,req.limit as usize,&current).map_err(|_|stale())?;
+        let reply=ResearchProgressEventsPage{scope:Some(scope_to_wire(p.scope)),after_sequence:p.after_sequence,
+            high_water_sequence:p.high_water_sequence,discarded_through:p.discarded_through,history_gap:p.history_gap,
+            events:p.rows.into_iter().map(progress_event).collect(),next_after_sequence:p.next_after_sequence};
+        if reply.encoded_len()>domain::MAX_PROGRESS_PAGE_BYTES{return Err(RpcError::new(-32012,"Research progress event page exceeds wire budget"));}
+        entry.touched=Instant::now();Ok(reply)
     }
     pub(crate) fn release(&mut self,req:ReleaseResearchProgress)->WireResult<Empty>{
         self.authorize(&req.progress_session)?;

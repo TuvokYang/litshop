@@ -15,6 +15,7 @@ use litshop_plugins::{
     turn_transcript::TurnTranscriptStore,
 };
 pub use litshop_plugins::turn_telemetry::{TurnStatistics,TurnOutcome,TokenBasis,ToolCounts};
+pub use crate::task_projection_metadata::{AssignedRole,CommittedTaskSummary};
 use serde::{Serialize,Deserialize};
 use std::{collections::{BTreeMap,BTreeSet},fs};
 use uuid::Uuid;
@@ -126,6 +127,8 @@ pub struct TaskProjection{
     pub dependencies:Vec<String>,pub blocked_by:Vec<String>,pub status:TaskStatus,pub result_usable:bool,
     pub active_run:Option<String>,pub times:TaskTimes,pub todo_progress:ProgressCounts,
     pub assigned_agent:Option<TaskAgentChoice>,pub actual_attempt_agent:Option<AgentReceipt>,
+    pub assigned_role:Option<AssignedRole>,
+    pub committed_summary:Option<CommittedTaskSummary>,
     pub delegation:Option<DelegationReceipt>,
     pub effective_work:Option<MeasuredWork>,
     pub latest_recorded_turn:Option<RecordedTurnStatistics>,
@@ -169,6 +172,17 @@ pub struct ProgressPage{
     pub scope:ProgressScope,pub rows:ProgressRows,pub total:usize,pub next:Option<ProgressCursor>,
 }
 
+#[derive(Clone,Debug,Serialize)]
+pub struct ProgressEventsPage {
+    pub scope:ProgressScope,
+    pub after_sequence:u64,
+    pub high_water_sequence:u64,
+    pub discarded_through:u64,
+    pub history_gap:bool,
+    pub rows:Vec<crate::study_scheduler::ProgressEvent>,
+    pub next_after_sequence:Option<u64>,
+}
+
 // Intentionally not serializable, not Debug, and not a filesystem grant.
 // A server must hold it under the already authenticated owner's context,
 // rather than reconstructing it from arbitrary RPC-supplied IDs or paths.
@@ -179,6 +193,8 @@ pub struct ResearchProgressView{
     tasks:Vec<TaskProjection>,
     todos:Vec<TodoProjection>,
     attempts:Vec<AttemptProjection>,
+    events:Vec<crate::study_scheduler::ProgressEvent>,
+    events_discarded_through:u64,
 }
 
 fn no_schedule(project:&StudyProject)->Result<bool>{
@@ -289,10 +305,11 @@ impl ResearchProgressView{
             project_name:project_state.name.clone(),schedule_initialized:false,schedule_title:None,
             total_tasks:0,total_todos:0,total_attempts:0,task_progress:(0,0).into(),todo_progress:(0,0).into(),
             effective_work_archive:ArchiveAvailability::Missing,telemetry_archive:ArchiveAvailability::Missing,transcript_text_available:false,
-        },tasks:vec![],todos:vec![],attempts:vec![]};
+        },tasks:vec![],todos:vec![],attempts:vec![],events:vec![],events_discarded_through:0};
         if !absent{
             let binding=unavailable(StudyScheduleBinding::open(&project.root().join("schedule")))?;
-            let ProgressCapture{dashboard,stamp,attempts,delegations}=unavailable(binding.capture_progress())?;
+            let ProgressCapture{dashboard,stamp,attempts,delegations,events,events_discarded_through,summary_source_revisions}=unavailable(binding.capture_progress())?;
+            view.events=events;view.events_discarded_through=events_discarded_through;
             ensure!(current(),"Progress request cancelled");
             let (work_state,work)=work_metrics(project,&dashboard);
             ensure!(current(),"Progress request cancelled");
@@ -317,6 +334,9 @@ impl ResearchProgressView{
                     dependencies:t.dependencies.clone(),blocked_by:t.blocked_by.clone(),status:t.status,result_usable:t.result_usable,
                     active_run:t.active_run.clone(),times:timeline.into(),todo_progress:progress.get(t.id.as_str()).copied().unwrap_or_default().into(),
                     assigned_agent:t.assigned_agent.clone(),actual_attempt_agent:timeline.last_agent.as_ref().map(|a|agent_receipt(a,&project_state.id)),
+                    assigned_role:crate::task_projection_metadata::assigned_role(&project_state,t),
+                    committed_summary:crate::task_projection_metadata::committed_summary(&project_state,t,timeline,
+                        summary_source_revisions.get(&t.id).copied(),dashboard.task_summaries.get(&t.id)),
                     delegation:delegations.get(&t.id).map(Into::into),effective_work:lookup_work(&dashboard,&work,&t.id,None),
                     latest_recorded_turn:statistics.get(&t.id).cloned()});
             }
@@ -341,6 +361,24 @@ impl ResearchProgressView{
         let p_after=unavailable(self.project.snapshot())?;
         ensure!(same&&p_after.id==p.id&&p_after.generation==p.generation&&current(),"Progress snapshot changed; refresh progress");
         Ok(())
+    }
+    /// Read only the verified frozen event suffix. A gap is explicit and
+    /// must establish a fresh baseline, never animate omitted/replayed rows.
+    /// Advance to high_water_sequence only after the final page.
+    pub fn progress_events(&self,scope:&ProgressScope,after:u64,limit:usize,current:&dyn Fn()->bool)->Result<ProgressEventsPage>{
+        ensure!(scope==&self.header.scope&&(1..=MAX_PROGRESS_PAGE).contains(&limit),"Invalid progress event scope or page limit");
+        self.check_current(current)?;
+        let high=scope.schedule_revision.unwrap_or(0);
+        ensure!(after<=high,"Event watermark exceeds verified head");
+        let start=self.events.partition_point(|row|row.sequence<=after);
+        let end=start.saturating_add(limit).min(self.events.len());
+        let rows=self.events[start..end].to_vec();
+        let next=if end<self.events.len(){rows.last().map(|row|row.sequence)}else{None};
+        let page=ProgressEventsPage{scope:scope.clone(),after_sequence:after,high_water_sequence:high,
+            discarded_through:self.events_discarded_through,history_gap:after<self.events_discarded_through,
+            rows,next_after_sequence:next};
+        ensure!(serde_json::to_vec(&page)?.len()<=MAX_PROGRESS_PAGE_BYTES,"Progress event page exceeds budget");
+        self.check_current(current)?;Ok(page)
     }
     pub fn header(&self,current:&dyn Fn()->bool)->Result<ProgressHeader>{
         self.check_current(current)?;Ok(self.header.clone())

@@ -3,6 +3,10 @@
 import {LibraryView} from './library-view.js';
 import {matchLibraryIntent,type LibrarySnapshot,type LibraryIntent,type LibraryItemSummary} from './library-contracts.js';
 import {ResearchView} from './research-view.js';
+import {ResearchBoardShell,projectBoardProjection} from './research-board-shell.js';
+import {createBoardGraphMount} from './research-board-graph.js';
+import {layoutTopologyForViewport,topologyFitScale} from './topology-layout.js';
+import {createBoardTrackMount,projectBoardEvents,type BoardStreamRecord} from './research-board-events.js';
 import type {CommandEnvelope,ResearchSnapshot} from './contracts.js';
 import {BrowserReadHost,previewErrorCategory,parsePreviewSelection,refreshedStylesheet,type AssetsVersion,type PreviewSelection,type BrowserCapabilities,type LibraryPage,type ProjectPage,type ResearchProject} from './browser-host.js';
 type Mode='library'|'research';
@@ -37,6 +41,10 @@ class BrowserWorkbench{
  private status=el('div','browser-status');
  private libraryView?:LibraryView;
  private researchView?:ResearchView;
+ private researchBoard?:ResearchBoardShell<BoardStreamRecord>;
+ private boardScope?:{projectId:string;generation:string;cursor:string;baseline:boolean;entrance:boolean};
+ private boardTimer?:number;
+ private boardPoll?:AbortController;
  private libraryPage?:LibraryPage;
  private librarySnapshot?:LibrarySnapshot;
  private projectPage?:ProjectPage;
@@ -130,6 +138,7 @@ class BrowserWorkbench{
  }
  async switchMode(mode:Mode,restore?:PreviewSelection){
   const previous=this.mode;
+  this.stopBoardPoll();this.researchBoard?.dispose();this.researchBoard=undefined;this.boardScope=undefined;
   this.mode=mode;this.openMenu=undefined;this.renderMenu();this.expanded=true;this.renderNav();this.tree.replaceChildren();this.content.replaceChildren();
   this.librarySnapshot=undefined;this.project=undefined;this.projectSnapshot=undefined;this.researchSnapshot=undefined;this.libraryPage=undefined;this.projectPage=undefined;
   this.libraryView=mode==='library'?new LibraryView(this.content,{send:intent=>this.onLibraryIntent(intent)}):undefined;
@@ -203,28 +212,59 @@ class BrowserWorkbench{
   }
   if(this.projectPage.hasMore){const note=el('small','browser-truncated','…');note.title='仅显示已加载研究';this.tree.append(note)}
  }
- private publishResearch(snapshot:ResearchSnapshot){
+ private publishResearch(snapshot:ResearchSnapshot,animateArchive=false){
   if(!this.researchView)return;
+  // Project rows open the actual dependency board. Individual task selection
+  // still uses the original verified task projection and existing ResearchView.
+  const project=this.project,board=project?projectBoardProjection(project,snapshot):undefined;
+  if(project&&board){
+   const same=this.researchBoard&&this.boardScope?.projectId===board.projectId&&this.boardScope.generation===board.generation;
+   if(same&&this.researchBoard!.update(board)){/* exact same journal scope; retain visual queue and graph coordinates */}
+   else{this.researchBoard?.dispose();this.researchView.applyHostMessage({version:1,type:'research.clear'});
+    const mount=createBoardGraphMount({layout:(input,viewport)=>layoutTopologyForViewport(input,viewport),fit:topologyFitScale},()=>this.locale);
+    // Capability absence is real. Do not derive a fake event timeline from
+    // current-state project tasks/checklists or create an inferred Coordinator.
+    const track=this.caps?.researchProgressEvents===true?createBoardTrackMount(()=>this.researchBoard?.graph,()=>this.locale):undefined;
+    this.researchBoard=new ResearchBoardShell(this.content,board,mount,track,id=>{const p=this.project;if(p)void this.selectTask(p,id)});
+    this.boardScope={projectId:board.projectId,generation:board.generation,cursor:'0',baseline:false,entrance:animateArchive};
+   }
+   this.researchSnapshot=snapshot;this.renderResearchTree();this.rememberSelection();this.scheduleBoardPoll(80);return;
+  }
+  this.stopBoardPoll();this.researchBoard?.dispose();this.researchBoard=undefined;this.boardScope=undefined;
   // New explicit host fetch may use same journal revision for another view.
   // Clear presentation only on explicit navigation; no old data is rebound.
   if(this.researchSnapshot?.projectId!==snapshot.projectId||this.researchSnapshot.taskId!==snapshot.taskId||this.researchSnapshot.revision>=snapshot.revision)this.researchView.applyHostMessage({version:1,type:'research.clear'});
   if(!this.researchView.applyHostMessage({version:1,type:'research.snapshot',snapshot}))throw new Error('Invalid research projection');
   this.researchSnapshot=snapshot;this.renderResearchTree();this.rememberSelection();
  }
+ private stopBoardPoll(){if(this.boardTimer!==undefined){clearTimeout(this.boardTimer);this.boardTimer=undefined}this.boardPoll?.abort();this.boardPoll=undefined}
+ private scheduleBoardPoll(delay=1500){if(!this.researchBoard||!this.caps?.researchProgressEvents||this.mode!=='research'||this.boardTimer!==undefined||this.boardPoll)return;this.boardTimer=window.setTimeout(()=>{this.boardTimer=undefined;void this.pollBoard()},delay)}
+ private async pollBoard(){
+  if(!this.researchBoard||!this.boardScope||!this.project||!this.caps?.researchProgressEvents||this.mode!=='research')return;
+  if(this.busy||document.hidden){this.scheduleBoardPoll();return}const id=this.project.id,c=new AbortController();this.boardPoll=c;const signal=c.signal,valid=()=>this.boardPoll===c&&!signal.aborted&&this.mode==='research'&&this.project?.id===id&&!!this.researchBoard;
+  try{const page=await this.backend.projects(signal);if(!valid())return;const p=page.projects.find(row=>row.id===id);if(!p)return;
+   const scoped=await this.backend.selectProject(p,signal);if(!valid())return;this.project=p;this.projectPage=page;this.projectSnapshot=scoped;this.publishResearch(scoped);if(!valid()||!this.boardScope)return;
+   const scope=this.boardScope,graph=projectBoardProjection(p,scoped);if(!graph)return;const batch=await this.backend.boardEvents(p,scoped,scope.cursor,signal);if(!valid()||scope!==this.boardScope)return;const records=projectBoardEvents(batch,graph,this.locale);if(!records)return;
+   const shell=this.researchBoard!;
+   if(!scope.baseline||batch.historyGap){await shell.baseline(records,scope.entrance&&!batch.historyGap);scope.baseline=true;scope.entrance=false}
+   else for(const record of records){if(!valid()||scope!==this.boardScope)return;await shell.append(record,record.id)}
+   if(valid()&&scope===this.boardScope)scope.cursor=batch.highWaterSequence;
+  }catch{/* Stale/failed view requires a new non-animated baseline; no replay. */if(valid()&&this.boardScope){this.boardScope.cursor='0';this.boardScope.baseline=false;this.boardScope.entrance=false}}
+  finally{if(this.boardPoll===c){this.boardPoll=undefined;this.scheduleBoardPoll()}}
+ }
  private async selectProject(project:ResearchProject){
   if(this.mode!=='research'||!this.caps?.researchProgress||!this.projectPage?.projects.some(p=>p.id===project.id&&p.generation===project.generation))return;
-  await this.work(async(signal,c)=>{
+  this.stopBoardPoll();await this.work(async(signal,c)=>{
    const snapshot=await this.backend.selectProject(project,signal);if(!this.current(c))return;
-   this.project=project;this.expanded=true;this.projectSnapshot=snapshot;this.publishResearch(snapshot);
+   this.project=project;this.expanded=true;this.projectSnapshot=snapshot;this.publishResearch(snapshot,true);
   });
  }
  private async selectTask(project:ResearchProject,taskId:string){
   if(this.mode!=='research'||!this.caps?.researchProgress||project.id!==this.project?.id||!this.projectSnapshot?.progress?.canSelectTask||!this.projectSnapshot.progress.tasks?.some(task=>task.id===taskId))return;
-  await this.work(async(signal,c)=>{
-   // Switch from an individual task via a fresh exact project selection;
-   // never reuse an expired view/cursor merely because the task name matches.
-   let scoped=this.projectSnapshot!;
-   if(this.researchSnapshot!==scoped)scoped=await this.backend.selectProject(project,signal);
+  this.stopBoardPoll();await this.work(async(signal,c)=>{
+   // Always reopen exact project scope: a polling read can otherwise have
+   // replaced the held view just before the user's real task selection.
+   const scoped=await this.backend.selectProject(project,signal);
    if(!this.current(c))return;
    const selected=await this.backend.selectTask(project,scoped,taskId,signal);if(!this.current(c))return;
    this.projectSnapshot=scoped;this.publishResearch(selected);

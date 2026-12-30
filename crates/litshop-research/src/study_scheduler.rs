@@ -25,6 +25,8 @@ use std::{
 };
 use uuid::Uuid;
 #[path="study_progress_replay.rs"] mod progress_replay;
+#[path="study_progress_events.rs"] mod progress_events;
+pub use progress_events::{ProgressEvent,ProgressEventKind};
 pub(crate) use progress_replay::{ProgressCapture, ProgressAttempt, RecordedDelegation};
 
 const DB: &str = "study-scheduler.sqlite3";

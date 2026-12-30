@@ -4,11 +4,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import { create, fromBinary, toBinary, type MessageInitShape } from '@bufbuild/protobuf';
 import {
-  ApplicationRequestSchema, FrameSchema, HostResponseSchema, EditableMetadataSchema, MutationReviewSchema, ReviewMetadataMutationSchema, InspectMetadataRecoverySchema, RecoveryStatusSchema, RecoveryReviewSchema, ResearchProgressScopeSchema, ResearchProgressHeaderSchema, ResearchProgressSelectionSchema, ResearchProgressCursorSchema, ResearchTaskStatus, ResearchTodoStatus, PreviewAvailability, DocumentKind, MutationDisposition, RecoveryState, RecoveryAction,
+  ApplicationRequestSchema, FrameSchema, HostResponseSchema, EditableMetadataSchema, MutationReviewSchema, ReviewMetadataMutationSchema, InspectMetadataRecoverySchema, RecoveryStatusSchema, RecoveryReviewSchema, ResearchProgressScopeSchema, ResearchProgressHeaderSchema, ResearchProgressSelectionSchema, ResearchProgressCursorSchema, ResearchProgressEventKind, ResearchTaskStatus, ResearchTodoStatus, PreviewAvailability, DocumentKind, MutationDisposition, RecoveryState, RecoveryAction,
   type ApplicationResponse, type Capabilities, type Frame, type ItemCursor, type ItemPage, type ItemDetail, type ResearchPage,
   type EditableMetadata, type MutationReview, type MutationReceipt, type EventCursor, type CommittedEvents,
   type InspectMetadataRecovery, type RecoveryStatus, type RecoveryReview, type RecoveryOutcome,
-  type ResearchSummary, type ResearchProgressHeader, type ResearchProgressScope, type ResearchProgressPage, type ResearchProgressSelection, type ResearchProgressCursor,
+  type ResearchSummary, type ResearchProgressHeader, type ResearchProgressScope, type ResearchProgressPage, type ResearchProgressEventsPage, type ResearchProgressSelection, type ResearchProgressCursor,
 } from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 
 export const MAX_FRAME = 512 * 1024;
@@ -16,7 +16,7 @@ const MAX_ID = BigInt(Number.MAX_SAFE_INTEGER);
 const MAX_PENDING = 16;
 type Method = NonNullable<MessageInitShape<typeof ApplicationRequestSchema>['method']>;
 type Result = ApplicationResponse['result'];
-type ResponseValues = { itemPage:ItemPage; itemDetail:ItemDetail; researchPage:ResearchPage; mutationReview:MutationReview; mutationReceipt:MutationReceipt; completed:object; committedEvents:CommittedEvents; recoveryStatus:RecoveryStatus; recoveryReview:RecoveryReview; recoveryOutcome:RecoveryOutcome; researchProgressOpened:ResearchProgressHeader; researchProgressPage:ResearchProgressPage };
+type ResponseValues = { itemPage:ItemPage; itemDetail:ItemDetail; researchPage:ResearchPage; mutationReview:MutationReview; mutationReceipt:MutationReceipt; completed:object; committedEvents:CommittedEvents; recoveryStatus:RecoveryStatus; recoveryReview:RecoveryReview; recoveryOutcome:RecoveryOutcome; researchProgressOpened:ResearchProgressHeader; researchProgressPage:ResearchProgressPage; researchProgressEventsPage:ResearchProgressEventsPage };
 export type MetadataInput=MessageInitShape<typeof EditableMetadataSchema>;
 export type ProgressSelectionInput=NonNullable<MessageInitShape<typeof ResearchProgressSelectionSchema>['kind']>;
 export type RecoveryTarget={operationId:string;reviewSha256:string;original?:MutationOperation};
@@ -180,6 +180,39 @@ function validateRecoveryStatus(status:RecoveryStatus,target:RecoveryTarget){
   return status;
 }
 const exactBytes=(a:Uint8Array,b:Uint8Array)=>Buffer.from(a).equals(Buffer.from(b));
+function validateProgressEventsPage(page:ResearchProgressEventsPage,scopeWire:Uint8Array,after:bigint,high:bigint,limit:number){
+  demand(page.scope&&exactBytes(scopeWire,toBinary(ResearchProgressScopeSchema,page.scope))&&page.afterSequence===after&&page.highWaterSequence===high&&page.discardedThrough>=0n&&page.discardedThrough<=high&&page.historyGap===(after<page.discardedThrough)&&page.events.length<=limit,'Invalid research progress event scope/watermark');
+  let prior=after>page.discardedThrough?after:page.discardedThrough;
+  const K=ResearchProgressEventKind;
+  for(const row of page.events){
+    const kind=row.kind;
+    demand(row.sequence>prior&&row.sequence<=high&&row.timeMs>0n&&row.timeMs<=MAX_ID&&canonicalUuid(row.taskId),'Invalid research progress event identity');
+    prior=row.sequence;
+    for(const id of [row.attemptId,row.parentTaskId,row.parentAttemptId,row.todoId])demand(id===undefined||canonicalUuid(id),'Invalid event target');
+    const delegated=kind===K.TASK_DELEGATED,todo=[K.TODO_ADDED,K.TODO_STATUS,K.TODO_RENAMED].includes(kind);
+    const attempt=[K.TASK_CLAIMED,K.TASK_RUNNING,K.TASK_FINISHED,K.TASK_RECOVERED,K.LIFECYCLE].includes(kind);
+    const taskStatus=[K.TASK_ADDED,K.TASK_DELEGATED,K.TASK_CLAIMED,K.TASK_RUNNING,K.TASK_FINISHED,K.TASK_INVALIDATED,K.TASK_RETRIED,K.TASK_RECOVERED].includes(kind);
+    demand([K.TASK_ADDED,K.TASK_DELEGATED,K.TASK_ASSIGNED,K.TASK_CLAIMED,K.TASK_RUNNING,K.TASK_FINISHED,K.TASK_CANCEL_REQUESTED,K.TASK_INVALIDATED,K.TASK_RETRIED,K.TASK_RECOVERED,K.TODO_ADDED,K.TODO_STATUS,K.TODO_RENAMED,K.LIFECYCLE].includes(kind)
+      &&(row.parentTaskId!==undefined)===delegated&&(row.parentAttemptId!==undefined)===delegated&&(!delegated||row.parentTaskId!==row.taskId)
+      &&(row.todoId!==undefined)===todo&&(!attempt||row.attemptId!==undefined)&&(attempt||todo||row.attemptId===undefined)
+      &&(row.taskStatus!==undefined)===taskStatus&&(row.todoStatus!==undefined)===[K.TODO_ADDED,K.TODO_STATUS].includes(kind),'Malformed structural research event');
+    if(row.taskStatus!==undefined){
+      demand([ResearchTaskStatus.PENDING,ResearchTaskStatus.CLAIMED,ResearchTaskStatus.RUNNING,ResearchTaskStatus.SUCCEEDED,ResearchTaskStatus.FAILED,ResearchTaskStatus.CANCELLED,ResearchTaskStatus.INTERRUPTED,ResearchTaskStatus.INVALIDATED].includes(row.taskStatus),'Unknown task event status');
+      if(kind===K.TASK_ADDED||kind===K.TASK_DELEGATED||kind===K.TASK_RETRIED)demand(row.taskStatus===ResearchTaskStatus.PENDING,'Invalid creation/retry status');
+      if(kind===K.TASK_CLAIMED)demand(row.taskStatus===ResearchTaskStatus.CLAIMED,'Invalid claim status');
+      if(kind===K.TASK_RUNNING)demand(row.taskStatus===ResearchTaskStatus.RUNNING,'Invalid start status');
+      if(kind===K.TASK_INVALIDATED)demand(row.taskStatus===ResearchTaskStatus.INVALIDATED,'Invalid invalidation status');
+      if(kind===K.TASK_RECOVERED)demand(row.taskStatus===ResearchTaskStatus.INTERRUPTED,'Invalid recovery status');
+      if(kind===K.TASK_FINISHED)demand([ResearchTaskStatus.SUCCEEDED,ResearchTaskStatus.FAILED,ResearchTaskStatus.CANCELLED,ResearchTaskStatus.INTERRUPTED].includes(row.taskStatus),'Invalid terminal event');
+    }
+    if(row.todoStatus!==undefined){
+      demand([ResearchTodoStatus.PENDING,ResearchTodoStatus.RUNNING,ResearchTodoStatus.DONE,ResearchTodoStatus.INVALIDATED].includes(row.todoStatus),'Unknown TODO status');
+      if(kind===K.TODO_ADDED)demand(row.todoStatus===ResearchTodoStatus.PENDING,'Invalid TODO creation status');
+    }
+  }
+  demand(page.nextAfterSequence===undefined||page.events.length===limit&&page.nextAfterSequence===prior&&prior<high,'Invalid progress event continuation');
+}
+
 function validateProgressHeader(header:ResearchProgressHeader,project:ResearchSummary){
   const scope=header.scope;
   demand(scope&&canonicalUuid(scope.viewId)&&scope.projectId===project.id&&scope.projectGeneration===project.generation,'Research progress scope differs from selected project');
@@ -277,6 +310,7 @@ export class ApplicationClient {
       const c = r.value;
       demand(c.protocolVersion === 1 && c.libraryRead && !c.eventSubscription && !c.workspaceBridge && !c.agentRuntimeBridge && c.maxFrameBytes === MAX_FRAME && c.maxPage === 64, 'Unsupported application daemon capabilities');
       demand(scope.metadataWrites===true ? c.mutation && c.committedEventPoll && opaque(c.ownerSession) : !c.mutation && !c.committedEventPoll && !c.ownerSession && !c.metadataRecovery, 'Writer capability differs from exact owner-reviewed connection');
+      demand(!c.researchProgressEvents||c.researchProgress,'Unsupported research progress event capability');
       demand(c.researchProgress?c.researchRead&&!!scope.researchBase&&canonicalUuid(c.researchProgressSession)&&c.researchProgressMaxViews>0&&c.researchProgressMaxViews<=2&&c.researchProgressMaxPage>0&&c.researchProgressMaxPage<=32&&c.researchProgressIdleMs>0&&c.researchProgressIdleMs<=300000:!c.researchProgressSession&&!c.researchProgressMaxViews&&!c.researchProgressMaxPage&&!c.researchProgressIdleMs,'Unsupported research progress capability');
       client.caps = c;client.writerSession=scope.metadataWrites===true?c.ownerSession:undefined;
       return client;
@@ -287,6 +321,7 @@ export class ApplicationClient {
   get canWrite(){return !this.closed&&!!this.writerSession&&!!this.caps?.mutation;}
   get canRecover(){return this.canWrite&&!!this.caps?.metadataRecovery;}
   get canReadProgress(){return !this.closed&&!!this.caps?.researchProgress;}
+  get canReadProgressEvents(){return this.canReadProgress&&!!this.caps?.researchProgressEvents;}
   onClose(callback: () => void) { void this.exited.then(callback); }
   async list(after?: ItemCursor, signal?: AbortSignal) {
     const r = await this.request({case:'listLibrary',value:{limit:64,after}},signal);
@@ -471,6 +506,25 @@ export class ApplicationClient {
       const page=this.expected(await this.request({case:'readResearchProgressPage',value:{progressSession:caps.researchProgressSession,scope:held.scope,selection,cursor,limit}}),'researchProgressPage');
       validateProgressPage(page,held.header,held.scopeWire,selection,offset,limit);
       if(page.next){held.issued.set(key,toBinary(ResearchProgressCursorSchema,page.next));while(held.issued.size>128)held.issued.delete(held.issued.keys().next().value!);}
+      return page;
+    }catch(e){
+      if(e instanceof RpcProblem&&e.code===-32031)throw new RpcProblem('Research progress changed or expired; refresh to open a new snapshot.',e.code);
+      if(!(e instanceof RpcProblem&&e.code!==undefined))await this.dispose();throw e;
+    }finally{held.busy=false;}
+  }
+  /** Actual scheduler journal metadata; not a model/Coordinator stream.
+   * Caller advances the high-water mark only when nextAfterSequence is absent.
+   * historyGap requires a new nonanimated baseline, never a replay.
+   */
+  async readResearchProgressEvents(header:ResearchProgressHeader,afterSequence:bigint,limit?:number):Promise<ResearchProgressEventsPage>{
+    const caps=this.requireProgress(),scope=header.scope,held=scope?this.progressViews.get(scope.viewId):undefined;
+    demand(this.canReadProgressEvents&&held&&held.header===header&&scope&&!held.busy&&exactBytes(held.headerWire,toBinary(ResearchProgressHeaderSchema,header))&&exactBytes(held.scopeWire,toBinary(ResearchProgressScopeSchema,scope)),'Research progress event view unavailable, changed or busy');
+    const high=held.scope.scheduleRevision??0n,extent=limit??caps.researchProgressMaxPage;
+    demand(typeof afterSequence==='bigint'&&afterSequence>=0n&&afterSequence<=high&&Number.isInteger(extent)&&extent>=1&&extent<=caps.researchProgressMaxPage,'Invalid research progress event watermark or limit');
+    held.busy=true;
+    try{
+      const page=this.expected(await this.request({case:'readResearchProgressEvents',value:{progressSession:caps.researchProgressSession,scope:held.scope,afterSequence,limit:extent}}),'researchProgressEventsPage');
+      validateProgressEventsPage(page,held.scopeWire,afterSequence,high,extent);
       return page;
     }catch(e){
       if(e instanceof RpcProblem&&e.code===-32031)throw new RpcProblem('Research progress changed or expired; refresh to open a new snapshot.',e.code);
