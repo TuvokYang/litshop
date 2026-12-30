@@ -23,8 +23,9 @@ fn card_height(has_todo:bool,has_metrics:bool)->f32{
         +if has_metrics{METRIC_GRID_H+CARD_GAP}else{0.}
 }
 
-pub(super) fn task_color(status:TaskStatus)->u32{
-    match status{
+pub(super) fn task_color(task:&StudyTask)->u32{
+    if task.status==TaskStatus::Succeeded&&!task.result_usable{return 0x8A8A92;}
+    match task.status{
         TaskStatus::Succeeded=>0x278757,
         TaskStatus::Failed=>0xC93C3C,
         TaskStatus::Cancelled|TaskStatus::Interrupted|TaskStatus::Invalidated=>0x8A8A92,
@@ -32,8 +33,9 @@ pub(super) fn task_color(status:TaskStatus)->u32{
         TaskStatus::Pending|TaskStatus::Claimed=>0xC99524,
     }
 }
-fn status_key(status:TaskStatus)->&'static str{
-    match status{
+pub(super) fn task_status_key(task:&StudyTask)->&'static str{
+    if task.status==TaskStatus::Succeeded&&!task.result_usable{return "study.task.stale";}
+    match task.status{
         TaskStatus::Pending=>"study.task.pending",
         TaskStatus::Claimed=>"study.task.claimed",
         TaskStatus::Running=>"study.task.running",
@@ -265,7 +267,7 @@ fn speed_color(tps:Option<f64>)->u32{
     // Color is merely a visualization of actual measured wall-turn TPS.
     match tps{Some(v) if v>=60.=>0x8655CF,Some(v) if v>=20.=>0x1596B9,_=>0x497FE7}
 }
-pub(super) fn render_graph_body(data:Option<&StudyDashboard>,statistics:&BTreeMap<String,super::TaskRunStatistics>,_cx:&mut Context<AgentWindow>)->Div{
+pub(super) fn render_graph_body(data:Option<&StudyDashboard>,statistics:&BTreeMap<String,super::TaskRunStatistics>,root:&std::path::Path,project_id:&str,selected:Option<&str>,enabled:bool,cx:&mut Context<AgentWindow>)->Div{
     let mut shell=div().flex_1().min_w_0().min_h_0().h_full().flex().flex_col()
         .children(data.map(|d|{let(done,total)=d.progress();div().flex().justify_end().items_center().gap_1().p_2().child(ring(done,total)).child(muted(format!("{done}/{total}")))}));
     let Some(data)=data else{return shell.child(div().p_3().text_sm().text_color(rgb(ds::MUTED)).child(i18n::text("study.task.init-hint")));};
@@ -316,7 +318,7 @@ pub(super) fn render_graph_body(data:Option<&StudyDashboard>,statistics:&BTreeMa
             .children(data.schedule.tasks.iter().map(|task|{
                 let (x,y)=points[&task.id];
                 let stats=statistics.get(&task.id);
-                let color=if task.status==TaskStatus::Running{speed_color(stats.and_then(|s|s.statistics.average_tps))}else{task_color(task.status)};
+                let color=if task.status==TaskStatus::Running{speed_color(stats.and_then(|s|s.statistics.average_tps))}else{task_color(task)};
                 let metrics=stats.map(metric_lines);
                 let todos=data.todos.iter().filter(|t|t.task_id==task.id).map(|t|{
                     let mut detail=format!("{}: {} · {} {}",approval_visible(&t.title),i18n::compact(todo_status_key(t.status)),i18n::text("study.todo.history.created"),stamp(t.created_ms));
@@ -326,16 +328,32 @@ pub(super) fn render_graph_body(data:Option<&StudyDashboard>,statistics:&BTreeMa
                     if let Some(ms)=t.elapsed_ms(now_ms()){detail.push_str(&format!(" · {} {:.2}s",i18n::text("study.task.duration"),ms as f64/1000.));}
                     detail
                 }).collect::<Vec<_>>().join("\n");
-                let tip:SharedString=format!("{}\n{}\n{}\n{}",approval_visible(&task.title),timeline(data,task),stats.map(metric_details).unwrap_or_else(||i18n::text("agent.live.unreported").to_owned()),todos).into();
+                let tip:SharedString=format!("{} · {}\n{}\n{}\n{}",approval_visible(&task.title),i18n::compact(task_status_key(task)),timeline(data,task),stats.map(metric_details).unwrap_or_else(||i18n::text("agent.live.unreported").to_owned()),todos).into();
                 let (done,total)=data.todo_progress(Some(&task.id));
                 let current=data.todos.iter().find(|item|item.task_id==task.id&&item.status==TodoStatus::Running)
                     .or_else(||data.todos.iter().find(|item|item.task_id==task.id&&item.status==TodoStatus::Pending))
                     .map(|item|approval_visible(&item.title));
+                let target=super::TreeTaskTarget{root:root.to_path_buf(),project_id:project_id.to_owned(),task_id:task.id.clone(),from_graph:true};
+                let keyboard_target=target.clone();
                 div().id(SharedString::from(format!("study-graph-node-{}",task.id))).absolute().top(px(y)).left(px(x)).w(px(CARD_W)).h(px(card_heights[&task.id]))
                     .flex().flex_col().gap(px(CARD_GAP)).p(px(CARD_PAD)).rounded_md().bg(rgb(ds::SURFACE)).border_1().border_color(rgb(color))
+                    .when(selected==Some(task.id.as_str()),|d|d.bg(rgb(0xEAF0F8)))
+                    .when(enabled,|d|d.cursor_pointer().tab_index(0).hover(|s|s.bg(rgb(0xEFF4FA))).focus(|s|s.bg(rgb(0xEAF0F8))))
                     .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
+                    .on_click(cx.listener(move|this,_,_,cx|{
+                        if enabled{
+                            let result=this.select_tree_target(target.clone());
+                            this.project_ui.report(result);cx.notify();
+                        }
+                    }))
+                    .on_key_down(cx.listener(move|this,event:&gpui::KeyDownEvent,_,cx|{
+                        if enabled&&matches!(event.keystroke.key.as_str(),"enter"|"space"){
+                            let result=this.select_tree_target(keyboard_target.clone());
+                            this.project_ui.report(result);cx.notify();cx.stop_propagation();
+                        }
+                    }))
                     .child(div().h(px(TITLE_H)).line_height(px(TITLE_H)).flex_shrink_0().text_sm().truncate().font_weight(gpui::FontWeight::SEMIBOLD).child(approval_visible(&task.title)))
-                    .child(div().h(px(STATUS_H)).flex_shrink_0().flex().items_center().gap_1().child(ring(done,total)).child(muted(format!("{done}/{total}"))).child(div().text_xs().text_color(rgb(color)).child(i18n::compact(status_key(task.status)))))
+                    .child(div().h(px(STATUS_H)).flex_shrink_0().flex().items_center().gap_1().child(ring(done,total)).child(muted(format!("{done}/{total}"))).child(div().text_xs().text_color(rgb(color)).child(i18n::compact(task_status_key(task)))))
                     .children(current.map(|todo|div().h(px(TODO_H)).line_height(px(TODO_H)).flex_shrink_0().text_xs().truncate().text_color(rgb(ds::MUTED)).child(todo)))
                     .children(metrics.map(metric_grid))
             }))
@@ -348,7 +366,18 @@ mod tests{
     use super::*;
     fn task(id:&str,deps:&[&str])->StudyTask{
         StudyTask{id:id.into(),title:id.into(),prompt:String::new(),dependencies:deps.iter().map(|d|d.to_string()).collect(),parent_id:None,
-            status:TaskStatus::Pending,revision:1,last_output:None,active_run:None,blocked_by:vec![]}
+            status:TaskStatus::Pending,revision:1,last_output:None,active_run:None,blocked_by:vec![],result_usable:false}
+    }
+    #[test]
+    fn stale_historical_success_is_never_a_green_current_result(){
+        let mut t=task("a",&[]);
+        assert_eq!(task_status_key(&t),"study.task.pending");
+        t.status=TaskStatus::Succeeded;
+        assert_eq!(task_status_key(&t),"study.task.stale");
+        assert_eq!(task_color(&t),0x8A8A92);
+        t.result_usable=true;
+        assert_eq!(task_status_key(&t),"study.task.succeeded");
+        assert_eq!(task_color(&t),0x278757);
     }
     #[test]
     fn layered_graph_geometry_reserves_metrics_and_current_todo_without_overlap(){
