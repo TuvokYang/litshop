@@ -498,6 +498,29 @@ message ResearchCommittedTaskSummary {
   string overview = 4;
   uint64 committed_at_ms = 5;
 }
+// Sum of only exact linked durable physical turn receipts. Coverage counts
+// describe archived starts/attempts, not complete provider history; absence
+// is unknown. No per-TODO/model-only duration or logical-round inference.
+message ResearchObservedExecution {
+  uint64 started_attempts = 1;
+  uint64 recorded_attempts = 2;
+  uint64 archived_physical_starts = 3;
+  uint64 linked_physical_turns = 4;
+  uint64 provider_turns = 5;
+  uint64 observed_call_turns = 6;
+  uint64 unreported_turns = 7;
+  ResearchTokens tokens = 8;
+  optional uint64 observed_model_calls = 9;
+  optional uint64 provider_tool_calls = 10;
+  optional uint64 native_tool_calls = 11;
+  optional uint64 distinct_observed_tool_calls = 12;
+  optional uint64 tool_rounds = 13;
+  optional uint64 linked_wall_ms = 14;
+  optional double average_wall_tps = 15;
+  optional double peak_reported_tps = 16;
+  optional double observed_wall_rpm = 17;
+  optional double cache_hit_percent = 18;
+}
 message ResearchTaskProjection {
   string id = 1;
   uint64 revision = 2;
@@ -517,6 +540,7 @@ message ResearchTaskProjection {
   ResearchRecordedTurn latest_recorded_turn = 16;
   ResearchAssignedRole assigned_role = 17; // exact current binding, not actual attempt
   ResearchCommittedTaskSummary committed_summary = 18; // absent if stale/unrecorded
+  ResearchObservedExecution execution = 19; // observed history across all actual task attempts
 }
 message ResearchTodoProjection {
   string id = 1;
@@ -543,6 +567,7 @@ message ResearchAttemptProjection {
   ResearchAgentReceipt actual_agent = 8;
   ResearchMeasuredWork effective_work = 9;
   ResearchRecordedTurn latest_recorded_turn = 10;
+  ResearchObservedExecution execution = 11; // same attempt only
 }
 message ResearchTaskRows { repeated ResearchTaskProjection rows = 1; }
 message ResearchTodoRows { repeated ResearchTodoProjection rows = 1; }

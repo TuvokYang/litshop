@@ -162,6 +162,17 @@ fn turn(p:domain::RecordedTurnStatistics)->ResearchRecordedTurn{
             elapsed_ms:stats.elapsed_ms,average_tps:stats.average_tps,max_tps:stats.max_tps,rpm:stats.rpm,cache_hit_percent:stats.cache_hit_percent,
         })}
 }
+fn execution(p:domain::ObservedExecution)->ResearchObservedExecution{
+    ResearchObservedExecution{started_attempts:p.started_attempts,recorded_attempts:p.recorded_attempts,
+        archived_physical_starts:p.archived_physical_starts,linked_physical_turns:p.linked_physical_turns,
+        provider_turns:p.provider_turns,observed_call_turns:p.observed_call_turns,unreported_turns:p.unreported_turns,
+        tokens:Some(ResearchTokens{read:p.tokens.read,write:p.tokens.write,read_cache:p.tokens.read_cache,
+            write_cache:p.tokens.write_cache,input_total:p.tokens.input_total}),
+        observed_model_calls:p.observed_model_calls,provider_tool_calls:p.provider_tool_calls,
+        native_tool_calls:p.native_tool_calls,distinct_observed_tool_calls:p.distinct_observed_tool_calls,
+        tool_rounds:p.tool_rounds,linked_wall_ms:p.linked_wall_ms,average_wall_tps:p.average_wall_tps,
+        peak_reported_tps:p.peak_reported_tps,observed_wall_rpm:p.observed_wall_rpm,cache_hit_percent:p.cache_hit_percent}
+}
 fn task(p:domain::TaskProjection)->WireResult<ResearchTaskProjection>{
     Ok(ResearchTaskProjection{id:p.id,revision:p.revision,title:p.title,parent_id:p.parent_id,
         dependencies:p.dependencies,blocked_by:p.blocked_by,status:task_status(p.status),result_usable:p.result_usable,
@@ -169,7 +180,7 @@ fn task(p:domain::TaskProjection)->WireResult<ResearchTaskProjection>{
         assigned_agent:p.assigned_agent.map(choice),actual_attempt_agent:p.actual_attempt_agent.map(agent),
         assigned_role:p.assigned_role.map(assigned_role),committed_summary:p.committed_summary.map(committed_summary),
         delegation:p.delegation.map(|d|ResearchDelegationReceipt{event_revision:d.event_revision,parent_task_id:d.parent_task_id,parent_attempt_id:d.parent_attempt_id}),
-        effective_work:p.effective_work.map(work),latest_recorded_turn:p.latest_recorded_turn.map(turn)})
+        effective_work:p.effective_work.map(work),latest_recorded_turn:p.latest_recorded_turn.map(turn),execution:p.execution.map(execution)})
 }
 fn todo(p:domain::TodoProjection)->ResearchTodoProjection{
     ResearchTodoProjection{id:p.id,task_id:p.task_id,title:p.title,revision:p.revision,status:todo_status(p.status),
@@ -179,7 +190,7 @@ fn todo(p:domain::TodoProjection)->ResearchTodoProjection{
 fn attempt(p:domain::AttemptProjection)->ResearchAttemptProjection{
     ResearchAttemptProjection{task_id:p.task_id,attempt_id:p.attempt_id,claim_revision:p.claim_revision,status:task_status(p.status),
         claimed_ms:p.claimed_ms,started_ms:p.started_ms,ended_ms:p.ended_ms,actual_agent:p.actual_agent.map(agent),
-        effective_work:p.effective_work.map(work),latest_recorded_turn:p.latest_recorded_turn.map(turn)}
+        effective_work:p.effective_work.map(work),latest_recorded_turn:p.latest_recorded_turn.map(turn),execution:p.execution.map(execution)}
 }
 fn page(p:domain::ProgressPage)->WireResult<ResearchProgressPage>{
     use research_progress_page::Rows;

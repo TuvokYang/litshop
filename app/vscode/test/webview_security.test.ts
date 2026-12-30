@@ -80,3 +80,34 @@ test('read-only progress bridge permits only exact issued project task selection
   assert(bridge.publish(snapshot));assert(!bridge.receive(intent)); // duplicate request after republish
   assert(!bridge.publish({...snapshot,canSend:true}));assert.equal(sent.at(-1)?.type,'research.clear');
 });
+
+import {create,type MessageInitShape} from '@bufbuild/protobuf';
+import {ResearchProgressHeaderSchema,ResearchTaskProjectionSchema,ResearchTaskStatus} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
+import {projectSnapshot} from '../src/research_progress_model';
+import {decodeHostMessage} from '../../../ui/webview/src/contracts';
+test('observed execution totals stay separate from latest physical turn and reject fabricated coverage',()=>{
+  const project='4d285f55-4806-4a2e-9d6e-2f9eb106a911',task='5d285f55-4806-4a2e-9d6e-2f9eb106a911';
+  const header=create(ResearchProgressHeaderSchema,{scope:{projectId:project,projectGeneration:2n,viewId:'6d285f55-4806-4a2e-9d6e-2f9eb106a911',scheduleRevision:7n,scheduleSha256:'a'.repeat(64)},projectName:'Fixture research',
+    scheduleInitialized:true,totalTasks:1,taskProgress:{done:0,total:1},todoProgress:{done:0,total:1}});
+  const make=(execution?:MessageInitShape<typeof ResearchTaskProjectionSchema>['execution'])=>create(ResearchTaskProjectionSchema,{id:task,revision:2n,title:'Observed task',status:ResearchTaskStatus.RUNNING,todoProgress:{done:0,total:1},execution});
+  const snapshot=(row:ReturnType<typeof make>,selected=false)=>projectSnapshot(header,{rows:[row],total:1},{rows:[],total:0},selected?row:undefined);
+  const message=(s:ResearchSnapshot)=>({version:1,type:'research.snapshot',snapshot:s});
+  const execution={startedAttempts:2n,recordedAttempts:1n,archivedPhysicalStarts:3n,linkedPhysicalTurns:2n,
+    providerTurns:1n,observedCallTurns:1n,unreportedTurns:0n,tokens:{read:150n,write:150n,readCache:150n,inputTotal:300n},
+    observedModelCalls:2n,providerToolCalls:2n,nativeToolCalls:1n,linkedWallMs:4000n,averageWallTps:37.5,observedWallRpm:30,cacheHitPercent:50};
+  for(const selected of [true,false]){
+    const view=snapshot(make(execution),selected);
+    const totals=(selected?view.progress!:view.progress!.tasks![0]).execution!;
+    assert.equal(totals.coverage,'observed_only');assert.equal(totals.linkedPhysicalTurns,2);
+    assert.equal(totals.write,150);assert.equal(totals.writeCache,undefined);assert.equal(totals.peakReportedTps,undefined);
+    assert.equal(totals.distinctObservedToolCalls,undefined);assert.equal(totals.averageWallTps,37.5);
+    assert.equal(view.stats,undefined);assert.equal(decodeHostMessage(message(view))?.type,'research.snapshot');
+    const dirty=structuredClone(view);const changed=(selected?dirty.progress!:dirty.progress!.tasks![0]).execution!;
+    Object.assign(changed,{credential:'forbidden'});assert.equal(decodeHostMessage(message(dirty)),undefined);
+  }
+  for(const invalid of [
+    {...execution,recordedAttempts:3n},{...execution,linkedPhysicalTurns:4n},
+    {...execution,unreportedTurns:1n},{...execution,distinctObservedToolCalls:4n},
+  ])assert.equal(snapshot(make(invalid)).progress!.tasks![0].execution,undefined);
+  assert.equal(snapshot(make()).progress!.tasks![0].execution,undefined);
+});

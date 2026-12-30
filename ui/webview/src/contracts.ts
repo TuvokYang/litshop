@@ -16,12 +16,21 @@ export type TaskState='pending'|'claimed'|'running'|'completed'|'failed'|'cancel
 export interface ProgressCounts {done:number;total:number}
 export interface EffectiveWork {coverage:'unknown'|'partial';measuredMs?:number;observedIntervals:number;clockEpochs:number;agentTimeUnknown:boolean}
 export interface ProgressTimes {createdMs?:number;updatedMs?:number;claimedMs?:number;startedMs?:number;endedMs?:number;invalidatedMs?:number;attemptCount?:number}
+/** Cumulative recorded evidence, not full provider/Agent totals. */
+export interface ObservedExecution {
+  coverage:'observed_only'; startedAttempts:number; recordedAttempts:number;
+  archivedPhysicalStarts:number; linkedPhysicalTurns:number;
+  providerTurns:number; observedCallTurns:number; unreportedTurns:number;
+  read?:number;write?:number;readCache?:number;writeCache?:number;inputTotal?:number;
+  observedModelCalls?:number;providerToolCalls?:number;nativeToolCalls?:number;distinctObservedToolCalls?:number;toolRounds?:number;
+  linkedWallMs?:number;averageWallTps?:number;peakReportedTps?:number;observedWallRpm?:number;cacheHitPercent?:number;
+}
 export interface RecordedTurn {attemptId:string;turn:number;startedMs:number;endedMs:number;outcome:'completed'|'cancelled'|'failed'|'interrupted';tokenBasis:'provider_turn'|'observed_model_calls'|'legacy_response_unknown_scope'|'unreported';observedModelCalls:number;elapsedMs:number;stats?:Statistics;inputTotal?:number;providerTools?:ToolCounts;nativeTools?:ToolCounts;toolCountsTruncated?:boolean}
 export interface ToolCounts {started:number;completed:number;failed:number;denied:number;unresolved:number}
 export interface ActualAgent {name:string;role?:Role;roleName?:string}
-export interface ProgressTaskRow {id:string;title:string;status:TaskState;parentId?:string;todoCounts:ProgressCounts;times?:ProgressTimes;effectiveWork?:EffectiveWork;latestTurn?:RecordedTurn;actualAgent?:ActualAgent;dependencies?:string[];blockedBy?:string[];resultUsable?:boolean}
-export interface ProgressAttemptRow {id:string;status:TaskState;times:ProgressTimes;actualAgent?:ActualAgent;effectiveWork?:EffectiveWork;latestTurn?:RecordedTurn}
-export interface ReadProgress {selection:'project'|'task';projectTitle:string;taskCounts:ProgressCounts;todoCounts:ProgressCounts;transcriptAvailable:boolean;tasks?:ProgressTaskRow[];attempts?:ProgressAttemptRow[];canSelectTask?:boolean;hasMoreTodos?:boolean;hasMoreTasks?:boolean;hasMoreAttempts?:boolean;times?:ProgressTimes;effectiveWork?:EffectiveWork;latestTurn?:RecordedTurn;actualAgent?:ActualAgent}
+export interface ProgressTaskRow {id:string;title:string;status:TaskState;parentId?:string;todoCounts:ProgressCounts;times?:ProgressTimes;effectiveWork?:EffectiveWork;execution?:ObservedExecution;latestTurn?:RecordedTurn;actualAgent?:ActualAgent;dependencies?:string[];blockedBy?:string[];resultUsable?:boolean}
+export interface ProgressAttemptRow {id:string;status:TaskState;times:ProgressTimes;actualAgent?:ActualAgent;effectiveWork?:EffectiveWork;execution?:ObservedExecution;latestTurn?:RecordedTurn}
+export interface ReadProgress {selection:'project'|'task';projectTitle:string;taskCounts:ProgressCounts;todoCounts:ProgressCounts;transcriptAvailable:boolean;tasks?:ProgressTaskRow[];attempts?:ProgressAttemptRow[];canSelectTask?:boolean;hasMoreTodos?:boolean;hasMoreTasks?:boolean;hasMoreAttempts?:boolean;times?:ProgressTimes;effectiveWork?:EffectiveWork;execution?:ObservedExecution;latestTurn?:RecordedTurn;actualAgent?:ActualAgent}
 export interface TodoRow { id:string; title:string; status:TodoState; startMs?:number; endMs?:number; invalidatedMs?:number; effectiveWork?:EffectiveWork; elapsedMs?:number; toolCalls?:number; rounds?:number; reason?:string }
 export interface ConversationItem { id:string; kind:'user'|'coordinator_input'|'assistant'|'api_result'|'report'|'tool'; text:string; role?:Role; file?:WorkspaceFileRef; artifacts?:ArtifactRef[] }
 export interface ContextUsage { used:number; size:number; systemPrompt?:number; conversation?:number; tools?:number; mcp?:number }
@@ -122,10 +131,22 @@ const progressTimes=(x:unknown)=>isRecord(x)&&optionalNumber(x,['createdMs','upd
 const boolean=(x:unknown)=>typeof x==='boolean';
 const toolCounts=(x:unknown)=>isRecord(x)&&['started','completed','failed','denied','unresolved'].every(k=>uint(x[k]));
 const actualAgent=(x:unknown)=>isRecord(x)&&validText(x.name,256)&&opt(x.role,y=>enums(roles,y))&&opt(x.roleName,y=>validText(y,256));
+const usageOnly=(x:unknown,keys:readonly string[])=>isRecord(x)&&Object.keys(x).every(k=>keys.includes(k));
+const executionCounters=['read','write','readCache','writeCache','inputTotal','observedModelCalls','providerToolCalls','nativeToolCalls','distinctObservedToolCalls','toolRounds','linkedWallMs'] as const;
+const executionRates=['averageWallTps','peakReportedTps','observedWallRpm','cacheHitPercent'] as const;
+export const observedExecution=(x:unknown):x is ObservedExecution=>isRecord(x)&&usageOnly(x,['coverage','startedAttempts','recordedAttempts','archivedPhysicalStarts','linkedPhysicalTurns','providerTurns','observedCallTurns','unreportedTurns',...executionCounters,...executionRates])
+  &&x.coverage==='observed_only'&&uint(x.startedAttempts)&&x.startedAttempts>0&&uint(x.recordedAttempts)&&x.recordedAttempts>0&&x.recordedAttempts<=x.startedAttempts
+  &&uint(x.archivedPhysicalStarts)&&x.archivedPhysicalStarts>=x.recordedAttempts&&uint(x.linkedPhysicalTurns)&&x.linkedPhysicalTurns<=x.archivedPhysicalStarts
+  &&uint(x.providerTurns)&&uint(x.observedCallTurns)&&uint(x.unreportedTurns)&&x.providerTurns+x.observedCallTurns+x.unreportedTurns===x.linkedPhysicalTurns
+  &&executionCounters.every(k=>opt(x[k],uint))&&executionRates.every(k=>opt(x[k],finite))
+  &&(x.cacheHitPercent===undefined||Number(x.cacheHitPercent)<=100)
+  &&(x.linkedPhysicalTurns>0||[...executionCounters,...executionRates].every(k=>x[k]===undefined))
+  &&(x.providerTurns+x.observedCallTurns===x.linkedPhysicalTurns||['read','write','readCache','writeCache','inputTotal','cacheHitPercent','averageWallTps'].every(k=>x[k]===undefined))
+  &&(x.distinctObservedToolCalls===undefined||(typeof x.providerToolCalls==='number'&&typeof x.nativeToolCalls==='number'&&x.distinctObservedToolCalls===x.providerToolCalls+x.nativeToolCalls));
 const recordedTurn=(x:unknown)=>isRecord(x)&&id(x.attemptId)&&uint(x.turn)&&uint(x.startedMs)&&uint(x.endedMs)&&enums(['completed','cancelled','failed','interrupted'],x.outcome)&&enums(['provider_turn','observed_model_calls','legacy_response_unknown_scope','unreported'],x.tokenBasis)&&uint(x.observedModelCalls)&&uint(x.elapsedMs)&&opt(x.stats,stats)&&opt(x.inputTotal,uint)&&opt(x.providerTools,toolCounts)&&opt(x.nativeTools,toolCounts)&&opt(x.toolCountsTruncated,boolean);
-const taskRow=(x:unknown)=>isRecord(x)&&id(x.id)&&validText(x.title,4096)&&enums(taskStates,x.status)&&opt(x.parentId,id)&&counts(x.todoCounts)&&opt(x.times,progressTimes)&&opt(x.effectiveWork,effective)&&opt(x.latestTurn,recordedTurn)&&opt(x.actualAgent,actualAgent)&&opt(x.dependencies,y=>array(y,256,id))&&opt(x.blockedBy,y=>array(y,256,id))&&opt(x.resultUsable,boolean);
-const attemptRow=(x:unknown)=>isRecord(x)&&id(x.id)&&enums(taskStates,x.status)&&progressTimes(x.times)&&opt(x.effectiveWork,effective)&&opt(x.latestTurn,recordedTurn)&&opt(x.actualAgent,actualAgent);
-const progress=(x:unknown)=>isRecord(x)&&enums(['project','task'],x.selection)&&validText(x.projectTitle,4096)&&counts(x.taskCounts)&&counts(x.todoCounts)&&typeof x.transcriptAvailable==='boolean'&&opt(x.tasks,y=>array(y,256,taskRow))&&opt(x.attempts,y=>array(y,256,attemptRow))&&['canSelectTask','hasMoreTodos','hasMoreTasks','hasMoreAttempts'].every(k=>opt(x[k],boolean))&&opt(x.times,progressTimes)&&opt(x.effectiveWork,effective)&&opt(x.latestTurn,recordedTurn)&&opt(x.actualAgent,actualAgent);
+const taskRow=(x:unknown)=>isRecord(x)&&id(x.id)&&validText(x.title,4096)&&enums(taskStates,x.status)&&opt(x.parentId,id)&&counts(x.todoCounts)&&opt(x.times,progressTimes)&&opt(x.effectiveWork,effective)&&opt(x.execution,observedExecution)&&opt(x.latestTurn,recordedTurn)&&opt(x.actualAgent,actualAgent)&&opt(x.dependencies,y=>array(y,256,id))&&opt(x.blockedBy,y=>array(y,256,id))&&opt(x.resultUsable,boolean);
+const attemptRow=(x:unknown)=>isRecord(x)&&id(x.id)&&enums(taskStates,x.status)&&progressTimes(x.times)&&opt(x.effectiveWork,effective)&&opt(x.execution,observedExecution)&&opt(x.latestTurn,recordedTurn)&&opt(x.actualAgent,actualAgent);
+const progress=(x:unknown)=>isRecord(x)&&enums(['project','task'],x.selection)&&validText(x.projectTitle,4096)&&counts(x.taskCounts)&&counts(x.todoCounts)&&typeof x.transcriptAvailable==='boolean'&&opt(x.tasks,y=>array(y,256,taskRow))&&opt(x.attempts,y=>array(y,256,attemptRow))&&['canSelectTask','hasMoreTodos','hasMoreTasks','hasMoreAttempts'].every(k=>opt(x[k],boolean))&&opt(x.times,progressTimes)&&opt(x.effectiveWork,effective)&&opt(x.execution,observedExecution)&&opt(x.latestTurn,recordedTurn)&&opt(x.actualAgent,actualAgent);
 const todo=(x:unknown)=>isRecord(x)&&id(x.id)&&validText(x.title,4096)&&enums(['pending','running','done','invalidated','failed'],x.status)&&optionalNumber(x,['startMs','endMs','invalidatedMs','elapsedMs','toolCalls','rounds'])&&opt(x.effectiveWork,effective)&&opt(x.reason,y=>validText(y,4096));
 const item=(x:unknown)=>isRecord(x)&&id(x.id)&&enums(['user','coordinator_input','assistant','api_result','report','tool'],x.kind)&&validText(x.text)&&opt(x.role,y=>enums(roles,y))&&opt(x.file,isWorkspaceFileRef)&&opt(x.artifacts,y=>array(y,16,isArtifactRef));
 const stats=(x:unknown)=>isRecord(x)&&optionalNumber(x,['read','write','readCache','writeCache','rounds','toolCalls'])&&optionalNumber(x,['averageTps','currentTps','peakTps','cacheHitPercent','rpm','quotaRemainingPercent'],finite)
@@ -151,19 +172,19 @@ function isReadOnlyProgressShape(s:ResearchSnapshot):boolean{
   const statsShape=(v:unknown)=>only(v,['read','write','readCache','writeCache','rounds','toolCalls','averageTps','currentTps','peakTps','cacheHitPercent','rpm']);
   const turnShape=(v:RecordedTurn)=>only(v,['attemptId','turn','startedMs','endedMs','outcome','tokenBasis','observedModelCalls','elapsedMs','stats','inputTotal','providerTools','nativeTools','toolCountsTruncated'])
     &&opt(v.stats,statsShape)&&opt(v.providerTools,toolShape)&&opt(v.nativeTools,toolShape);
-  const metadataShape=(v:Pick<ReadProgress,'times'|'effectiveWork'|'latestTurn'|'actualAgent'>)=>
+  const metadataShape=(v:Pick<ReadProgress,'times'|'effectiveWork'|'latestTurn'|'actualAgent'|'execution'>)=>
     opt(v.times,timeShape)&&opt(v.effectiveWork,workShape)
-    &&(v.latestTurn===undefined||turnShape(v.latestTurn))&&opt(v.actualAgent,agentShape);
-  const taskShape=(v:ProgressTaskRow)=>only(v,['id','title','status','parentId','todoCounts','times','effectiveWork','latestTurn','actualAgent','dependencies','blockedBy','resultUsable'])
+    &&opt(v.execution,observedExecution)&&(v.latestTurn===undefined||turnShape(v.latestTurn))&&opt(v.actualAgent,agentShape);
+  const taskShape=(v:ProgressTaskRow)=>only(v,['id','title','status','parentId','todoCounts','times','effectiveWork','execution','latestTurn','actualAgent','dependencies','blockedBy','resultUsable'])
     &&countShape(v.todoCounts)&&metadataShape(v);
-  const attemptShape=(v:ProgressAttemptRow)=>only(v,['id','status','times','actualAgent','effectiveWork','latestTurn'])&&metadataShape(v);
+  const attemptShape=(v:ProgressAttemptRow)=>only(v,['id','status','times','actualAgent','effectiveWork','execution','latestTurn'])&&metadataShape(v);
   // TODO invalidation reason is an explicit field of the existing authorized
   // RPC projection. Do not confuse it with a raw lifecycle report or event.
   const todoShape=(v:TodoRow)=>only(v,['id','title','status','startMs','endMs','invalidatedMs','effectiveWork','elapsedMs','toolCalls','rounds','reason'])
     &&opt(v.effectiveWork,workShape);
   const p=s.progress;
   return !!p&&only(s,['projectId','taskId','revision','locale','taskTitle','role','status','progress','todos','messages','canSend','canStop','canAttach','canVoice','voiceActive','queueModes','queue','attachments'])
-    &&only(p,['selection','projectTitle','taskCounts','todoCounts','transcriptAvailable','tasks','attempts','canSelectTask','hasMoreTodos','hasMoreTasks','hasMoreAttempts','times','effectiveWork','latestTurn','actualAgent'])
+    &&only(p,['selection','projectTitle','taskCounts','todoCounts','transcriptAvailable','tasks','attempts','canSelectTask','hasMoreTodos','hasMoreTasks','hasMoreAttempts','times','effectiveWork','execution','latestTurn','actualAgent'])
     &&countShape(p.taskCounts)&&countShape(p.todoCounts)&&metadataShape(p)
     &&(p.tasks===undefined||p.tasks.every(taskShape))&&(p.attempts===undefined||p.attempts.every(attemptShape))
     &&s.todos.every(todoShape);

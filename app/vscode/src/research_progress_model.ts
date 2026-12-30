@@ -2,9 +2,9 @@
 // No transcript text, active composer or fictional live metrics in this slice.
 import {
   ResearchTaskStatus,ResearchTodoStatus,ResearchRole,ResearchWorkCoverage,ResearchTurnOutcome,ResearchTokenBasis,
-  type ResearchProgressHeader,type ResearchProgressPage,type ResearchTaskProjection,type ResearchTodoProjection,type ResearchAttemptProjection,type ResearchSummary,type ResearchTaskTimes,type ResearchMeasuredWork,type ResearchRecordedTurn,type ResearchToolCounts,type ResearchAgentReceipt,
+  type ResearchProgressHeader,type ResearchProgressPage,type ResearchTaskProjection,type ResearchTodoProjection,type ResearchAttemptProjection,type ResearchSummary,type ResearchTaskTimes,type ResearchMeasuredWork,type ResearchRecordedTurn,type ResearchObservedExecution,type ResearchToolCounts,type ResearchAgentReceipt,
 } from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
-import type {ResearchSnapshot,ProgressTaskRow,TodoRow,ProgressAttemptRow,ProgressTimes,EffectiveWork,RecordedTurn,ActualAgent,ToolCounts,TaskState,Role,Statistics} from '../../../ui/webview/src/contracts';
+import {observedExecution,type ObservedExecution,type ResearchSnapshot,type ProgressTaskRow,type TodoRow,type ProgressAttemptRow,type ProgressTimes,type EffectiveWork,type RecordedTurn,type ActualAgent,type ToolCounts,type TaskState,type Role,type Statistics} from '../../../ui/webview/src/contracts';
 import type {ProgressSelectionInput,ApplicationClient} from './rpc';
 
 const MAX_ROWS=256;
@@ -54,15 +54,27 @@ function recorded(t?:ResearchRecordedTurn):RecordedTurn|undefined{
   const v=t.statistics,st:Statistics={read:number(v.tokens?.read),write:number(v.tokens?.write),readCache:number(v.tokens?.readCache),writeCache:number(v.tokens?.writeCache),rounds:number(v.tools?.rounds),averageTps:finite(v.averageTps),peakTps:finite(v.maxTps),rpm:finite(v.rpm),cacheHitPercent:finite(v.cacheHitPercent)};
   return {attemptId:t.attemptId,turn,startedMs,endedMs,outcome,tokenBasis,observedModelCalls,elapsedMs,stats:Object.values(st).some(x=>x!==undefined)?st:undefined,inputTotal:number(v.tokens?.inputTotal),providerTools:tools(v.tools?.provider),nativeTools:tools(v.tools?.native),toolCountsTruncated:v.tools?.truncated};
 }
+function execution(r?:ResearchObservedExecution):ObservedExecution|undefined {
+  if(!r)return undefined;
+  const result={coverage:'observed_only' as const,
+    startedAttempts:number(r.startedAttempts),recordedAttempts:number(r.recordedAttempts),
+    archivedPhysicalStarts:number(r.archivedPhysicalStarts),linkedPhysicalTurns:number(r.linkedPhysicalTurns),
+    providerTurns:number(r.providerTurns),observedCallTurns:number(r.observedCallTurns),unreportedTurns:number(r.unreportedTurns),
+    read:number(r.tokens?.read),write:number(r.tokens?.write),readCache:number(r.tokens?.readCache),writeCache:number(r.tokens?.writeCache),inputTotal:number(r.tokens?.inputTotal),
+    observedModelCalls:number(r.observedModelCalls),providerToolCalls:number(r.providerToolCalls),nativeToolCalls:number(r.nativeToolCalls),
+    distinctObservedToolCalls:number(r.distinctObservedToolCalls),toolRounds:number(r.toolRounds),linkedWallMs:number(r.linkedWallMs),
+    averageWallTps:finite(r.averageWallTps),peakReportedTps:finite(r.peakReportedTps),observedWallRpm:finite(r.observedWallRpm),cacheHitPercent:finite(r.cacheHitPercent)};
+  return observedExecution(result)?result:undefined;
+}
 function count(c?:{done:number;total:number}){if(!c)throw Error('Research counts unavailable');return {done:c.done,total:c.total};}
 function projectTask(row:ResearchTaskProjection):ProgressTaskRow{
-  return {id:row.id,title:row.title,status:taskStatus(row.status),parentId:row.parentId,todoCounts:count(row.todoProgress),times:times(row.times),actualAgent:actualAgent(row.actualAttemptAgent),effectiveWork:work(row.effectiveWork),latestTurn:recorded(row.latestRecordedTurn),dependencies:[...row.dependencies],blockedBy:[...row.blockedBy],resultUsable:row.resultUsable};
+  return {id:row.id,title:row.title,status:taskStatus(row.status),parentId:row.parentId,todoCounts:count(row.todoProgress),times:times(row.times),actualAgent:actualAgent(row.actualAttemptAgent),effectiveWork:work(row.effectiveWork),execution:execution(row.execution),latestTurn:recorded(row.latestRecordedTurn),dependencies:[...row.dependencies],blockedBy:[...row.blockedBy],resultUsable:row.resultUsable};
 }
 function todo(row:ResearchTodoProjection):TodoRow{
   return {id:row.id,title:row.title,status:todoStatus(row.status),startMs:millis(row.startedMs),endMs:millis(row.endedMs),invalidatedMs:millis(row.invalidatedMs),effectiveWork:work(row.effectiveWork),reason:row.invalidatedReason};
 }
 function attempt(row:ResearchAttemptProjection):ProgressAttemptRow{
-  return {id:row.attemptId,status:taskStatus(row.status),times:{claimedMs:millis(row.claimedMs),startedMs:millis(row.startedMs),endedMs:millis(row.endedMs)},actualAgent:actualAgent(row.actualAgent),effectiveWork:work(row.effectiveWork),latestTurn:recorded(row.latestRecordedTurn)};
+  return {id:row.attemptId,status:taskStatus(row.status),times:{claimedMs:millis(row.claimedMs),startedMs:millis(row.startedMs),endedMs:millis(row.endedMs)},actualAgent:actualAgent(row.actualAgent),effectiveWork:work(row.effectiveWork),execution:execution(row.execution),latestTurn:recorded(row.latestRecordedTurn)};
 }
 interface PageSet<T>{rows:T[];total:number;}
 export function projectSnapshot(header:ResearchProgressHeader,tasks:PageSet<ResearchTaskProjection>,todos:PageSet<ResearchTodoProjection>,task?:ResearchTaskProjection,attempts?:PageSet<ResearchAttemptProjection>):ResearchSnapshot{
@@ -73,7 +85,7 @@ export function projectSnapshot(header:ResearchProgressHeader,tasks:PageSet<Rese
   // the shared renderer suppresses single-task status in project mode.
   const progress={selection:task?'task' as const:'project' as const,projectTitle:header.projectName,taskCounts:count(header.taskProgress),todoCounts:count(task?task.todoProgress:header.todoProgress),transcriptAvailable:false,
     hasMoreTodos:todos.rows.length<todos.total,
-    ...(task?{times:times(task.times),actualAgent:actualAgent(task.actualAttemptAgent),effectiveWork:work(task.effectiveWork),latestTurn:recorded(task.latestRecordedTurn),attempts:attempts?.rows.map(attempt),hasMoreAttempts:attempts?attempts.rows.length<attempts.total:undefined}:{tasks:tasks.rows.map(projectTask),canSelectTask:tasks.rows.length>0,hasMoreTasks:tasks.rows.length<tasks.total}),
+    ...(task?{times:times(task.times),actualAgent:actualAgent(task.actualAttemptAgent),effectiveWork:work(task.effectiveWork),execution:execution(task.execution),latestTurn:recorded(task.latestRecordedTurn),attempts:attempts?.rows.map(attempt),hasMoreAttempts:attempts?attempts.rows.length<attempts.total:undefined}:{tasks:tasks.rows.map(projectTask),canSelectTask:tasks.rows.length>0,hasMoreTasks:tasks.rows.length<tasks.total}),
   };
   return {projectId:scope.projectId,taskId:task?.id??scope.projectId,revision,taskTitle:task?.title??header.projectName,status:task?taskStatus(task.status):'pending',role:task?actualRole(task.actualAttemptAgent?.role?.role):undefined,
     progress,todos:todos.rows.map(todo),messages:[],canSend:false,canStop:false,canAttach:false,queueModes:[],queue:[],attachments:[]};

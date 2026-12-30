@@ -227,6 +227,24 @@ impl TurnTranscriptStore{
         }
         Ok(out.into_values().rev().collect())
     }
+    /// One bounded read-only scan for the scheduler's already verified
+    /// attempt identities. Never silently return a newest-only subset for
+    /// totals. Legacy files have no SQL index; exceed the archive budget =>
+    /// unavailable, rather than a plausible-looking incomplete total.
+    pub fn summaries_for_attempts(&self,project_id:&str,attempts:&std::collections::BTreeMap<String,String>)->Result<Vec<TranscriptSummary>>{
+        ensure!(valid_id(project_id)&&attempts.len()<=4096&&attempts.iter().all(|(run,task)|uuid(run)&&valid_id(task)), "Invalid telemetry attempt scope");
+        if attempts.is_empty(){return Ok(vec![]);}
+        let mut count=0usize;
+        let rows=self.summaries(1024,|s|{
+            let matched=s.scope.project_id.as_deref()==Some(project_id)&&
+                s.scope.task_attempt_id.as_deref()==Some(s.local_id.as_str())&&
+                attempts.get(&s.local_id).is_some_and(|task|Some(task.as_str())==s.scope.task_id.as_deref());
+            if matched{count+=1;}
+            matched
+        })?;
+        ensure!(count==rows.len(),"Attempt transcript aggregation exceeds archive budget");
+        Ok(rows)
+    }
     pub fn list_attempt(&self,project_id:&str,task_id:&str,attempt_id:&str,limit:usize)->Result<Vec<TranscriptSummary>>{
         ensure!(valid_id(project_id)&&valid_id(task_id)&&uuid(attempt_id),"invalid transcript attempt");
         self.summaries(limit,|s|s.scope.project_id.as_deref()==Some(project_id)&&s.scope.task_id.as_deref()==Some(task_id)&&s.scope.task_attempt_id.as_deref()==Some(attempt_id))
