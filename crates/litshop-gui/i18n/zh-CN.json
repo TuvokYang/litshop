@@ -9743,6 +9743,8 @@
     "full": "研究代理",
     "compact": "代理"
   },
+  "study.agent.writer": {"compact": "写作", "full": "写作者"},
+  "agent.settings.roles": {"compact": "角色", "full": "角色"},
   "study.agent.coordinator": {
     "full": "协调代理",
     "compact": "协调"
@@ -9751,10 +9753,7 @@
     "full": "执行代理",
     "compact": "执行"
   },
-  "study.agent.verifier": {
-    "full": "核验代理",
-    "compact": "核验"
-  },
+  "study.agent.verifier": {"compact": "验证", "full": "验证器"},
   "study.agent.reviewer": {
     "full": "审查代理",
     "compact": "审查"

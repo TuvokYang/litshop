@@ -96,21 +96,30 @@ fn default_true() -> bool { true }
 /// authentication, a tool or any project/workspace permission.
 #[derive(Debug,Clone,Copy,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(rename_all="snake_case")]
-pub enum AgentRoleKind { Coordinator, Executor, Reviewer }
+pub enum AgentRoleKind { Coordinator, Executor, Verifier, Writer, Reviewer }
 #[derive(Debug,Clone,Copy,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AgentRoles {
     pub coordinator:bool,
     pub executor:bool,
+    #[serde(default)]
+    pub verifier:bool,
+    #[serde(default)]
+    pub writer:bool,
     pub reviewer:bool,
 }
 impl Default for AgentRoles{
-    fn default()->Self{Self{coordinator:true,executor:true,reviewer:true}}
+    fn default()->Self{Self{coordinator:true,executor:true,verifier:true,writer:true,reviewer:true}}
 }
 impl AgentRoles{
+    pub const fn legacy()->Self{Self{coordinator:true,executor:true,verifier:false,writer:false,reviewer:true}}
+    pub const ALL:[AgentRoleKind;5]=[AgentRoleKind::Coordinator,AgentRoleKind::Executor,AgentRoleKind::Verifier,AgentRoleKind::Writer,AgentRoleKind::Reviewer];
     pub fn allows(self,kind:AgentRoleKind)->bool{
-        match kind{AgentRoleKind::Coordinator=>self.coordinator,AgentRoleKind::Executor=>self.executor,AgentRoleKind::Reviewer=>self.reviewer}
+        match kind{AgentRoleKind::Coordinator=>self.coordinator,AgentRoleKind::Executor=>self.executor,AgentRoleKind::Verifier=>self.verifier,AgentRoleKind::Writer=>self.writer,AgentRoleKind::Reviewer=>self.reviewer}
     }
+    pub fn set(&mut self,kind:AgentRoleKind,eligible:bool){match kind{
+        AgentRoleKind::Coordinator=>self.coordinator=eligible,AgentRoleKind::Executor=>self.executor=eligible,AgentRoleKind::Verifier=>self.verifier=eligible,AgentRoleKind::Writer=>self.writer=eligible,AgentRoleKind::Reviewer=>self.reviewer=eligible,
+    }}
 }
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all="snake_case")]
@@ -177,8 +186,9 @@ pub struct AgentProfile {
     pub persistent_auth_home: bool,
     #[serde(default="default_true")]
     pub enabled:bool,
-    /// Missing on legacy registries: all three eligible, no permissions added.
-    #[serde(default)]
+    /// Old profiles keep their three previous eligibilities. New roles
+    /// require explicit opt-in on old declarations; no historical rewrite.
+    #[serde(default="AgentRoles::legacy")]
     pub roles:AgentRoles,
     #[serde(default)]
     pub research_access:ResearchAccess,
@@ -766,12 +776,12 @@ mod tests {
             fs::write(&path,serde_json::to_vec(&serde_json::json!({"format_version":schema,"profiles":[value.clone()]}))?)?;
             let loaded=AgentRegistry::load(&path)?;
             let p=&loaded.profiles[0];
-            assert_eq!(p.roles,AgentRoles::default());
+            assert_eq!(p.roles,AgentRoles::legacy());
             assert!(p.allows_role(AgentRoleKind::Coordinator)&&p.allows_role(AgentRoleKind::Executor)&&p.allows_role(AgentRoleKind::Reviewer));
             if schema==3{assert!(p.tool_ceiling().is_empty(),"v3 missing ceiling must not expand during role migration");}
         }
         let mut registry=AgentRegistry::load(&path)?;
-        let mut p=registry.profiles[0].clone();p.revision+=1;p.roles=AgentRoles{coordinator:false,executor:true,reviewer:false};
+        let mut p=registry.profiles[0].clone();p.revision+=1;p.roles=AgentRoles{coordinator:false,executor:true,verifier:false,writer:false,reviewer:false};
         registry.update(p.clone(),p.revision-1)?;registry.save(&path)?;
         let mut registry=AgentRegistry::load(&path)?;
         assert_eq!(registry.profiles[0],p);

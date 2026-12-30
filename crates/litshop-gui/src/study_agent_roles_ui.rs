@@ -14,7 +14,8 @@ pub(super) fn role_key(role: StudyAgentRole) -> &'static str {
     match role {
         StudyAgentRole::Coordinator => "study.agent.coordinator",
         StudyAgentRole::Executor => "study.agent.executor",
-        StudyAgentRole::Verifier => "study.agent.reviewer",
+        StudyAgentRole::Verifier => "study.agent.verifier",
+        StudyAgentRole::Writer => "study.agent.writer",
         StudyAgentRole::Reviewer => "study.agent.reviewer",
         StudyAgentRole::Custom => "study.agent.custom",
     }
@@ -670,18 +671,23 @@ mod eligibility_tests{
     fn role_picker_uses_only_exact_enabled_matching_profiles(){
         let dir=tempfile::tempdir().unwrap();
         let mut coordinator=AgentProfile::new("Coordinator only".into(),dir.path().join("coordinator")).unwrap();
-        coordinator.roles.executor=false;coordinator.roles.reviewer=false;
+        coordinator.roles.executor=false;coordinator.roles.verifier=false;coordinator.roles.writer=false;coordinator.roles.reviewer=false;
         let mut executor=AgentProfile::new("Executor only".into(),dir.path().join("executor")).unwrap();
-        executor.roles.coordinator=false;executor.roles.reviewer=false;
+        executor.roles.coordinator=false;executor.roles.verifier=false;executor.roles.writer=false;executor.roles.reviewer=false;
         let mut disabled=AgentProfile::new("Disabled".into(),dir.path().join("disabled")).unwrap();
         disabled.enabled=false;
         let reviewer=AgentProfile::new("All roles".into(),dir.path().join("reviewer")).unwrap();
-        let mut registry=AgentRegistry::default();registry.profiles.extend([coordinator.clone(),executor.clone(),disabled.clone(),reviewer.clone()]);
+        let mut verifier=AgentProfile::new("Only verifier".into(),dir.path().join("verifier")).unwrap();
+        for role in AgentRoles::ALL{verifier.roles.set(role,role==AgentRoleKind::Verifier);}
+        let mut writer=AgentProfile::new("Only writer".into(),dir.path().join("writer")).unwrap();
+        for role in AgentRoles::ALL{writer.roles.set(role,role==AgentRoleKind::Writer);}
+        let mut registry=AgentRegistry::default();registry.profiles.extend([coordinator.clone(),executor.clone(),disabled.clone(),reviewer.clone(),verifier.clone(),writer.clone()]);
         assert!(eligible_profiles(&registry,None).is_empty());
         assert_eq!(eligible_profiles(&registry,Some(StudyAgentRole::Coordinator)),vec![coordinator.clone(),reviewer.clone()]);
         assert_eq!(eligible_profiles(&registry,Some(StudyAgentRole::Executor)),vec![executor.clone(),reviewer.clone()]);
         assert_eq!(eligible_profiles(&registry,Some(StudyAgentRole::Reviewer)),vec![reviewer.clone()]);
-        assert_eq!(eligible_profiles(&registry,Some(StudyAgentRole::Verifier)),vec![reviewer.clone()]);
+        assert_eq!(eligible_profiles(&registry,Some(StudyAgentRole::Verifier)),vec![reviewer.clone(),verifier]);
+        assert_eq!(eligible_profiles(&registry,Some(StudyAgentRole::Writer)),vec![reviewer.clone(),writer]);
         assert!(eligible_profiles(&registry,Some(StudyAgentRole::Custom)).is_empty());
         assert!(!retained_profile(&registry,Some(StudyAgentRole::Executor),&coordinator));
         assert!(retained_profile(&registry,Some(StudyAgentRole::Coordinator),&coordinator));

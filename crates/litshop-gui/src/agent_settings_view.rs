@@ -178,6 +178,15 @@ impl AgentWindow{
                 .child(row("agent.settings.enabled",onoff("agent-profile-enabled",self.form.enabled).on_click(cx.listener(|this,_,_,cx|{
                     this.form.enabled=!this.form.enabled;cx.notify();
                 })),compact))
+                .child(row("agent.settings.roles",div().flex().flex_wrap().items_center().gap_2().children(AgentRoles::ALL.into_iter().enumerate().map(|(index,role)|{
+                    let label=match role{AgentRoleKind::Coordinator=>"study.agent.coordinator",AgentRoleKind::Executor=>"study.agent.executor",AgentRoleKind::Verifier=>"study.agent.verifier",AgentRoleKind::Writer=>"study.agent.writer",AgentRoleKind::Reviewer=>"study.agent.reviewer"};
+                    let checked=self.form.roles.allows(role);
+                    div().id(("profile-role",index)).tab_index(0).flex().items_center().gap_1().px_1().h(px(24.)).rounded_sm().cursor_pointer().hover(|style|style.bg(rgb(ds::HOVER)))
+                        .child(div().size(px(15.)).border_1().rounded_sm().border_color(rgb(if checked{ds::ACCENT}else{ds::LINE})).bg(rgb(if checked{ds::ACCENT}else{ds::SURFACE}))
+                            .flex().items_center().justify_center().children(checked.then(||ds::icon("check",0xFFFFFF,12.))))
+                        .child(div().text_xs().child(i18n::compact(label)))
+                        .on_click(cx.listener(move|this,_,_,cx|{let next=!this.form.roles.allows(role);this.form.roles.set(role,next);cx.notify();}))
+                })),compact))
                 .child(row("agent.settings.protocol",div().flex().child(status_chip("agent.settings.stdio")),compact))))
             .child(section("agent.settings.launch","plug",div().flex().flex_col()
                 .children(self.form.managed_pin.as_ref().map(|pin|div().flex().flex_col().gap_1().px_3().py_2()
