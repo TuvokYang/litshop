@@ -1,4 +1,5 @@
 import {decodeHostMessage,formatTokens,formatBalance,toolbarStatistics,progressLabels,isWorkspaceFileRef,visibleArtifactActions,type ArtifactRef,type Command,type ResearchHost,type ResearchSnapshot,type ChoiceGroup,type TodoRow,type Statistics,type Role,type TaskState,type ProgressCounts,type ProgressTimes,type EffectiveWork,type RecordedTurn,type ActualAgent,type ProgressTaskRow,type ToolCounts} from './contracts.js';
+import {ArtifactTabPanel,validateArtifactDocument} from './artifact-tab-panel.js';
 const el=<K extends keyof HTMLElementTagNameMap>(tag:K,cls='',text?:string):HTMLElementTagNameMap[K]=>{
   const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n;
 };
@@ -14,6 +15,7 @@ const duration=(ms?:number)=>ms===undefined?'—':ms>=3_600_000?Math.floor(ms/3_
 const formatDecimal=(v:number)=>v.toFixed(2);
 export class ResearchView {
   private snapshot?:ResearchSnapshot;
+  private documentPanel?:ArtifactTabPanel;
   private overlay?:'progress'|'task';
   private panel?:'policy'|'usage'|'agent'|'model'|'thinking'|'queue'|'context'|'quota'|'balance';
   private drafts=new Map<string,string>();
@@ -22,7 +24,7 @@ export class ResearchView {
   constructor(private readonly root:HTMLElement,private readonly host:ResearchHost,private readonly iconBase=new URL('icons/',import.meta.url)){}
   applyHostMessage(raw:unknown):boolean {
     const m=decodeHostMessage(raw);if(!m)return false;
-    if(m.type==='research.clear'){this.snapshot=undefined;this.overlay=undefined;this.panel=undefined;this.root.replaceChildren();return true}
+    if(m.type==='research.clear'){this.documentPanel?.clear();this.snapshot=undefined;this.overlay=undefined;this.panel=undefined;this.root.replaceChildren();return true}
     const old=this.snapshot,s=m.snapshot;
     if(old&&old.projectId===s.projectId&&old.taskId===s.taskId&&s.revision<=old.revision)return false;
     if(!old||old.projectId!==s.projectId||old.taskId!==s.taskId){this.overlay=undefined;this.panel=undefined}
@@ -31,7 +33,18 @@ export class ResearchView {
       if(s.submissionResult.accepted&&this.drafts.get(key)===pending.text)this.drafts.delete(key);
       this.pendingSubmissions.delete(key);
     }
-    this.snapshot=s;this.render();return true;
+    this.snapshot=s;this.documentPanel?.retain(s);this.render();return true;
+  }
+  // A trusted owner host may provide a separately verified, exact artifact.
+  // The ordinary read-only HTTP/VSCode projection never issues such grants.
+  async applyArtifactDocument(value:unknown):Promise<boolean>{
+    const snapshot=this.snapshot;if(!snapshot)return false;const doc=await validateArtifactDocument(snapshot,value);
+    if(!doc||this.snapshot!==snapshot)return false;
+    this.documentPanel??=new ArtifactTabPanel(()=>this.render(),this.iconBase);
+    return this.documentPanel.show(doc,snapshot);
+  }
+  private mountArtifactView(view:HTMLElement){
+    if(this.documentPanel?.available){const workspace=el('div','research-with-artifact-panel');workspace.append(view,this.documentPanel.element);this.root.replaceChildren(workspace)}else this.root.replaceChildren(view);
   }
   private key(s=this.snapshot){return s?s.projectId+'/'+s.taskId:''}
   private intent(command:Command,beforeSend?:(id:string)=>void){const s=this.snapshot;if(!s)return;
@@ -209,7 +222,7 @@ export class ResearchView {
     if(s.progress?.transcriptAvailable!==false&&s.todos.length){const done=s.todos.filter(t=>t.status==='done').length,total=s.todos.filter(t=>t.status!=='invalidated').length;const todo=button('','ghost',()=>this.switchOverlay('progress'));todo.setAttribute('aria-expanded',String(this.overlay==='progress'));todo.setAttribute('aria-label','研究进度');todo.append(this.ring(done,total),el('span','',done+'/'+total),this.glyph('chevron-down'));title.append(todo)}
     head.append(title);if(s.summary?.overview)head.append(el('div','summary-overview',s.summary.overview));view.append(head);
     const pane=el('div','conversation-pane');
-    if(s.progress&&!s.progress.transcriptAvailable){const read=el('div','conversation progress-scroll');read.append(this.progressView(s));pane.append(read);view.append(pane);this.root.replaceChildren(view);read.scrollTop=oldScroll?.scrollTop??0;return}
+    if(s.progress&&!s.progress.transcriptAvailable){const read=el('div','conversation progress-scroll');read.append(this.progressView(s));pane.append(read);view.append(pane);this.mountArtifactView(view);read.scrollTop=oldScroll?.scrollTop??0;return}
     const conversation=el('div','conversation');conversation.setAttribute('role','log');
     for(const m of s.messages){const text=el('div','message-text',m.text);const klass=m.kind==='user'||m.kind==='coordinator_input'?'message human':m.kind==='api_result'?'message api-result':'message agent';
       const bubble=el('article',klass);bubble.dataset.kind=m.kind;if(m.role&&klass==='message agent'){const g=this.glyph('agent-'+m.role);g.title=roleNames[m.role];bubble.append(g)}
@@ -217,6 +230,6 @@ export class ResearchView {
     const artifacts=this.artifacts(s);if(artifacts)conversation.append(artifacts);const permission=this.permissionCard(s);if(permission)conversation.append(permission);
     pane.append(conversation);if(this.overlay==='progress'&&s.todos.length)pane.append(this.todoOverlay(s));if(this.overlay==='task')pane.append(this.taskOverlay(s));view.append(pane);
     if(s.queue.length){const queue=el('div','queuepanel');for(const q of s.queue){const row=el('div','queue-row');row.append(el('small','',q.when==='next_turn'?'下一轮':'完成后'),el('span','queued-text',q.text),this.iconButton('close','移除排队',()=>this.intent({kind:'remove_queue',entryId:q.id})));queue.append(row)}view.append(queue)}
-    view.append(this.composer(s));this.root.replaceChildren(view);requestAnimationFrame(()=>{conversation.scrollTop=bottom?conversation.scrollHeight:oldScroll?.scrollTop??0;if(wasFocused){const input=this.root.querySelector('textarea');input?.focus();if(caret!==undefined&&caret!==null)input?.setSelectionRange(caret,caret)}})
+    view.append(this.composer(s));this.mountArtifactView(view);requestAnimationFrame(()=>{conversation.scrollTop=bottom?conversation.scrollHeight:oldScroll?.scrollTop??0;if(wasFocused){const input=this.root.querySelector('textarea');input?.focus();if(caret!==undefined&&caret!==null)input?.setSelectionRange(caret,caret)}})
   }
 }

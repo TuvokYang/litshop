@@ -18,6 +18,6 @@ if(built.status!==0)process.exit(built.status??1);
 const destination=path.join(here,'dist','webview');
 rmSync(destination,{recursive:true,force:true});
 mkdirSync(destination,{recursive:true});
-for(const name of ['index.html','index.js','research-view.js','contracts.js','gallery.css','research.css','library.html','library-index.js','library-view.js','library-contracts.js','library.css','icons']){
+for(const name of ['index.html','index.js','research-view.js','contracts.js','artifact-tab-panel.js','artifact-document.js','gallery.css','research.css','library.html','library-index.js','library-view.js','library-contracts.js','library.css','icons']){
   cpSync(path.join(shared,'dist',name),path.join(destination,name),{recursive:true});
 }

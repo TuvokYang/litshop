@@ -24,6 +24,7 @@ pub mod workspace_sync;
 pub mod workspace_sync_service;
 pub mod study_workspace_tools;
 pub mod workspace_artifact;
+pub mod artifact_preview;
 pub mod research_result;
 pub mod research_result_service;
 pub mod research_result_controller;

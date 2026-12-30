@@ -5,7 +5,7 @@ import {spawn,type ChildProcess} from 'node:child_process';
 import path from 'node:path';
 import os from 'node:os';
 
-const scripts=['browser.js','browser-host.js','contracts.js','research-view.js','library-view.js','library-contracts.js','research-board-shell.js','research-board-graph.js','topology-layout.js','two-phase-conveyor.js','projected-conveyor.js','projected-scrollbar.js','research-board-events.js'];
+const scripts=['browser.js','browser-host.js','contracts.js','research-view.js','library-view.js','library-contracts.js','research-board-shell.js','research-board-graph.js','topology-layout.js','two-phase-conveyor.js','projected-conveyor.js','projected-scrollbar.js','research-board-events.js','artifact-tab-panel.js','artifact-document.js'];
 const styles=['browser.css','gallery.css','research.css','library.css','projected-conveyor.css'];
 const fixed=['browser.html',...styles];
 const cssRoutes=new Set(styles.map(name=>'/'+name));

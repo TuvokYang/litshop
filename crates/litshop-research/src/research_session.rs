@@ -275,6 +275,20 @@ impl ResearchSessionLease {
             .as_ref()
             .map(|l| l.authority.scope.details())
     }
+    /// Exact local UI scope of this independently reviewed workspace READ
+    /// lease. Project-only/main views use project identity as task identity;
+    /// a scheduled child must match its actual lifecycle task binding.
+    pub(crate) fn artifact_preview_scope(&self) -> Option<(&str,&str,u64)> {
+        if !self.authorized() || self.workspace.is_none() || !self.names.iter().any(|n|n=="read_workspace_file") { return None; }
+        let (project,generation)=self.project_binding()?;
+        let task=if let Some(lifecycle)=&self.lifecycle {
+            let binding=lifecycle.binding();
+            if binding.project.as_deref()!=Some(project) { return None; }
+            binding.task.as_deref().unwrap_or(project)
+        } else { project };
+        Some((project,task,generation))
+    }
+
     /// Owner-only: no new registered tool or raw filesystem path. A stale
     /// receipt cannot select another revision or widen the reviewed scope.
     pub fn read_workspace_artifact(&self,receipt:litshop_plugins::acp::WorkspaceArtifactReceipt)
