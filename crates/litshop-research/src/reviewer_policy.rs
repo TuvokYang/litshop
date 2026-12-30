@@ -187,7 +187,7 @@ fn independent(
         && role_current(r, p, registry)
         && s.requester.profile_id != r.profile_id
         && matches!((s.requester.role.as_ref(),r.role.as_ref()),(Some(a),Some(b))
-            if a.binding_id!=b.binding_id&&matches!(b.role,StudyAgentRole::Reviewer|StudyAgentRole::Verifier))
+            if a.binding_id!=b.binding_id&&b.role==StudyAgentRole::Reviewer)
 }
 fn valid(s: &ReviewSubject) -> bool {
     let f = &s.facts;
@@ -385,6 +385,7 @@ mod tests {
             generation: 1,
             references: vec![],
             agent_bindings: vec![b1, b2],
+            summary_settings: None,
         };
         let s = ReviewSubject {
             project_id: project,
@@ -595,6 +596,25 @@ mod tests {
             )
             .err(),
             Some(ReviewBlocked::InvalidResponse)
+        );
+    }
+    #[test]
+    fn verifier_role_does_not_substitute_for_permission_reviewer() {
+        let (s, mut r, mut p, reg) = fixture();
+        p.agent_bindings[1].role = StudyAgentRole::Verifier;
+        r.role.as_mut().unwrap().role = StudyAgentRole::Verifier;
+        assert_eq!(
+            PendingReview::begin(
+                ReviewSelection::Reviewer(r),
+                s,
+                &p,
+                &reg,
+                |_, _| Gate::Eligible,
+                Duration::from_secs(20),
+                false
+            )
+            .err(),
+            Some(ReviewBlocked::Stale)
         );
     }
 }

@@ -56,6 +56,22 @@ impl TaskSummaryProfile {
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct TaskSummarySettings {
+    pub profile: TaskSummaryProfile,
+    pub interval_seconds: u64,
+}
+impl TaskSummarySettings {
+    pub fn validate(&self) -> Result<()> {
+        ensure!(
+            self.profile.valid() && (180..=300).contains(&self.interval_seconds),
+            "invalid task summary settings"
+        );
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SummaryTodo {
     pub title: String,
     pub status: TodoStatus,
@@ -391,6 +407,211 @@ impl SummaryScheduler {
     }
 }
 
+/// This adapter processes background replies from an explicitly supplied
+/// trusted, independently isolated one-shot port on the existing task tick.
+/// Stock ACP processes have OS authority and are NOT certified such a port.
+/// Passing None is an honest disabled state and never starts a subprocess.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SummaryAvailability {
+    NotConfigured,
+    ProfileUnavailable,
+    ProviderUnavailable,
+    Ready,
+}
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct SummaryTick {
+    pub availability: SummaryAvailability,
+    pub pending: usize,
+    pub committed: usize,
+    pub failed: usize,
+}
+struct WorkerJob {
+    work: SummaryWork,
+    rx: std::sync::mpsc::Receiver<Result<Vec<u8>>>,
+}
+#[derive(Default)]
+pub struct SummaryWorker {
+    scheduler: SummaryScheduler,
+    jobs: BTreeMap<uuid::Uuid, WorkerJob>,
+    project_id: Option<String>,
+    next_scan: Option<Instant>,
+    scan_cursor: usize,
+}
+impl SummaryWorker {
+    pub fn cancel_all(&mut self) {
+        self.scheduler.cancel_all();
+    }
+    /// Called on the existing authoritative task worker, not from UI render.
+    /// Port is injected by the host only after reviewed isolation; it has
+    /// model transport but no filesystem, tool, terminal or arbitrary network
+    /// API. A normal ACP session is not an acceptable substitute.
+    ///
+    /// The grant guard must verify the still-live owner scope and exact
+    /// profile (including a current profile registry fence) at the journal
+    /// publication boundary, without reacquiring the locked project store.
+    #[allow(clippy::too_many_arguments)]
+    pub fn tick(
+        &mut self,
+        store: &mut crate::study_scheduler::StudyStore,
+        project: &crate::study_project::StudyProject,
+        snapshot: &crate::study_project::StudySnapshot,
+        registry: &AgentRegistry,
+        port: Option<Arc<dyn TaskSummaryPort>>,
+        now: Instant,
+        guard: impl Fn(&TaskSummaryProfile, &SummarySource) -> bool,
+    ) -> Result<SummaryTick> {
+        if self.project_id.as_deref() != Some(snapshot.id.as_str()) {
+            self.scheduler.cancel_all();
+            self.project_id = Some(snapshot.id.clone());
+            self.scan_cursor = 0;
+            self.next_scan = None;
+        }
+        let settings = snapshot.summary_settings.as_ref();
+        let availability = match settings {
+            None => SummaryAvailability::NotConfigured,
+            Some(s) if !s.profile.available(registry) => SummaryAvailability::ProfileUnavailable,
+            Some(_) if port.is_none() => SummaryAvailability::ProviderUnavailable,
+            Some(_) => SummaryAvailability::Ready,
+        };
+        if let Some(s) = settings {
+            s.validate()?;
+        }
+        let selected = settings.filter(|_| availability == SummaryAvailability::Ready);
+        self.scheduler.configure(
+            Duration::from_secs(settings.map_or(180, |s| s.interval_seconds)),
+            selected.map(|s| s.profile.clone()),
+        )?;
+        let mut tick = SummaryTick {
+            availability,
+            pending: 0,
+            committed: 0,
+            failed: 0,
+        };
+        for nonce in self.jobs.keys().cloned().collect::<Vec<_>>() {
+            let Some(job) = self.jobs.get(&nonce) else {
+                continue;
+            };
+            let source = &job.work.input.source;
+            let current = if source.project_id == snapshot.id {
+                store
+                    .summary_input(project, snapshot, &source.task_id)?
+                    .map(|i| i.source)
+            } else {
+                None
+            };
+            if now >= job.work.deadline
+                || current.as_ref() != Some(source)
+                || !guard(&job.work.profile, source)
+            {
+                job.work.cancelled.store(true, Ordering::Release);
+            }
+            let response = match job.rx.try_recv() {
+                Ok(result) => result,
+                Err(std::sync::mpsc::TryRecvError::Empty) => continue,
+                Err(std::sync::mpsc::TryRecvError::Disconnected) => {
+                    Err(anyhow::anyhow!("summary worker unavailable"))
+                }
+            };
+            let job = self.jobs.remove(&nonce).expect("checked worker");
+            let original = job.work.input.source.clone();
+            let profile = job.work.profile.clone();
+            let source = current.as_ref().unwrap_or(&original);
+            let result =
+                self.scheduler
+                    .finish(job.work, response, source, registry, now, |p, s| {
+                        guard(p, s) && current.is_some()
+                    });
+            match result {
+                Ok(Some(candidate)) => {
+                    // A newly committed source record or revoked profile
+                    // between receipt and the SQLite fence cannot publish.
+                    match store.commit_task_summary(project, snapshot, candidate, &|| {
+                        guard(&profile, source)
+                    }) {
+                        Ok(()) => tick.committed += 1,
+                        Err(_) => tick.failed += 1,
+                    }
+                }
+                Ok(None) => {}
+                Err(_) => tick.failed += 1,
+            }
+        }
+        if let Some((port, _)) = port.zip(selected) {
+            // Bounded background threads, per-task single flight. No new
+            // worker if the previous port has not acknowledged cancellation.
+            let scan_due = self.next_scan.is_none_or(|at| now >= at);
+            if !scan_due {
+                tick.pending = self.jobs.len();
+                return Ok(tick);
+            }
+            self.next_scan = now.checked_add(Duration::from_secs(2));
+            let tasks = store.snapshot()?.tasks;
+            let count = tasks.len();
+            let mut scanned = 0usize;
+            while scanned < count.min(16) {
+                let index = (self.scan_cursor + scanned) % count;
+                let task = &tasks[index];
+                scanned += 1;
+                if !eligible(task.status) {
+                    continue;
+                }
+                if self.jobs.len() >= MAX_PENDING {
+                    break;
+                }
+                let Some(input) = store.summary_input(project, snapshot, &task.id)? else {
+                    continue;
+                };
+                let previous = store.task_summary(&task.id)?;
+                let Some(work) = self.scheduler.prepare(
+                    input,
+                    previous.as_ref(),
+                    registry,
+                    now,
+                    Duration::from_secs(90),
+                    &guard,
+                )?
+                else {
+                    continue;
+                };
+                let worker = work.clone();
+                let port = port.clone();
+                let (tx, rx) = std::sync::mpsc::sync_channel(1);
+                if std::thread::Builder::new()
+                    .name("task-summary".into())
+                    .spawn(move || {
+                        let result = worker.run(port.as_ref());
+                        let _ = tx.send(result);
+                    })
+                    .is_err()
+                {
+                    let current = work.input.source.clone();
+                    let _ = self.scheduler.finish(
+                        work,
+                        Err(anyhow::anyhow!("summary worker launch failed")),
+                        &current,
+                        registry,
+                        now,
+                        &guard,
+                    );
+                    tick.failed += 1;
+                } else {
+                    self.jobs.insert(work.nonce, WorkerJob { work, rx });
+                }
+            }
+            if count > 0 {
+                self.scan_cursor = (self.scan_cursor + scanned) % count;
+            }
+        }
+        tick.pending = self.jobs.len();
+        Ok(tick)
+    }
+}
+impl Drop for SummaryWorker {
+    fn drop(&mut self) {
+        self.cancel_all();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -712,6 +933,130 @@ mod tests {
             .commit_task_summary(&project, &ps, candidate, &|| false)
             .is_err());
         assert!(store.task_summary(&task)?.is_none());
+        Ok(())
+    }
+    #[test]
+    fn existing_tick_with_reviewed_worker_commits_and_persists_settings() -> Result<()> {
+        let temp = tempfile::tempdir()?;
+        let library = litshop_core::Library::open(temp.path().join("library"))?;
+        let base = temp.path().join("projects");
+        fs::create_dir(&base)?;
+        let project = StudyProject::create(&base, library.root(), "Study", "Goal")?;
+        let initial = project.snapshot()?;
+        assert!(initial.summary_settings.is_none());
+        let (profile, registry) = profile();
+        assert!(project
+            .save_summary_settings(
+                initial.generation,
+                Some(TaskSummarySettings {
+                    profile: profile.clone(),
+                    interval_seconds: 1
+                })
+            )
+            .is_err());
+        let ps = project.save_summary_settings(
+            initial.generation,
+            Some(TaskSummarySettings {
+                profile: profile.clone(),
+                interval_seconds: 180,
+            }),
+        )?;
+        assert_eq!(project.snapshot()?.summary_settings, ps.summary_settings);
+        assert!(project
+            .save_summary_settings(initial.generation, None)
+            .is_err());
+        let control = project.root().join("schedule");
+        fs::create_dir(&control)?;
+        let mut store = StudyStore::create(&control, "Study", "Goal")?;
+        let task = store.add_task(TaskSpec {
+            title: "Evidence".into(),
+            prompt: "PRIVATE prompt".into(),
+            dependencies: vec![],
+            parent_id: None,
+        })?;
+        let revision = store.snapshot()?.tasks[0].revision;
+        let claimed = store
+            .claim_ready(1, &BTreeMap::from([(task.clone(), revision)]))?
+            .remove(0);
+        store.mark_running(&task, &claimed.run_id)?;
+        store.finish(&task, &claimed.run_id, TaskStatus::Succeeded, "Milestone")?;
+        let mut worker = SummaryWorker::default();
+        let now = Instant::now();
+        let report = worker.tick(&mut store, &project, &ps, &registry, None, now, |_, _| true)?;
+        assert_eq!(
+            report.availability,
+            SummaryAvailability::ProviderUnavailable
+        );
+        assert_eq!(report.pending, 0);
+        assert!(store.task_summary(&task)?.is_none());
+        let peer = Arc::new(Peer(AtomicUsize::new(0)));
+        let selected =
+            |p: &TaskSummaryProfile, s: &SummarySource| p == &profile && s.task_id == task;
+        assert_eq!(
+            worker
+                .tick(
+                    &mut store,
+                    &project,
+                    &ps,
+                    &registry,
+                    Some(peer.clone()),
+                    now,
+                    selected
+                )?
+                .pending,
+            1
+        );
+        let mut complete = false;
+        for _ in 0..200 {
+            let tick = worker.tick(
+                &mut store,
+                &project,
+                &ps,
+                &registry,
+                Some(peer.clone()),
+                Instant::now(),
+                selected,
+            )?;
+            if tick.committed == 1 {
+                complete = true;
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            complete,
+            "summary worker must publish via the live task writer"
+        );
+        assert_eq!(peer.0.load(Ordering::Acquire), 1);
+        let result = store.task_summary(&task)?.unwrap();
+        assert_eq!(result.title, "Literature check");
+        assert_eq!(result.overview, "Reviewed task milestones");
+        worker.tick(
+            &mut store,
+            &project,
+            &ps,
+            &registry,
+            Some(peer.clone()),
+            now + Duration::from_secs(181),
+            selected,
+        )?;
+        assert_eq!(peer.0.load(Ordering::Acquire), 1);
+        let cleared = project.save_summary_settings(ps.generation, None)?;
+        assert_eq!(
+            worker
+                .tick(
+                    &mut store,
+                    &project,
+                    &cleared,
+                    &registry,
+                    Some(peer),
+                    Instant::now(),
+                    selected
+                )?
+                .availability,
+            SummaryAvailability::NotConfigured
+        );
+        assert_eq!(store.task_summary(&task)?.unwrap(), result);
         Ok(())
     }
 }

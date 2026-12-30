@@ -20,7 +20,7 @@ use std::{
     panic::{catch_unwind, AssertUnwindSafe},
     sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
     thread,
-    time::Duration,
+    time::{Duration,Instant},
 };
 
 // SessionManager supports eight independent owned processes. The scheduler
@@ -459,6 +459,7 @@ fn observed_statistics(run:&str,status:&litshop_plugins::acp_sessions::SessionSt
 struct RunnerState {
     checkpoint_writer: Option<LiveCheckpointWriter>,
     store: StudyStore,
+    summaries:litshop_research::task_summary::SummaryWorker,
     sessions: SessionManager,
     active: BTreeMap<String, Active>, // exact run token -> owned local child
     statistics:BTreeMap<String,TaskRunStatistics>, // exact run and turn, observed only
@@ -669,6 +670,7 @@ impl RunnerState {
         Ok(true)
     }
     fn request_shutdown(&mut self, terminal: Terminal) -> Result<()> {
+        self.summaries.cancel_all();
         self.checkpoint_writer.take();
         let running: Vec<_> = self.active.iter().filter_map(|(run, a)|
             (!matches!(a.phase, Phase::Closing { .. })).then(|| run.clone())).collect();
@@ -724,7 +726,7 @@ impl StudyRunner {
             "Study has active attempts; reopen to recover abandoned attempts before scheduling");
         let checkpoint_writer = Some(LiveCheckpointWriter::register(&store)?);
         Ok(Self { state: Some(RunnerState {
-            checkpoint_writer, store, sessions: SessionManager::new(), active: BTreeMap::new(), statistics:BTreeMap::new(),
+            checkpoint_writer, store, summaries:Default::default(), sessions: SessionManager::new(), active: BTreeMap::new(), statistics:BTreeMap::new(),
             owner: Arc::new(()), max_active, faulted: false,
         }) })
     }
@@ -734,6 +736,19 @@ impl StudyRunner {
     pub fn snapshot(&self) -> Result<StudySnapshot> { self.state().store.snapshot() }
     pub fn dashboard(&self) -> Result<litshop_research::study_scheduler::StudyDashboard> {
         self.state().store.dashboard()
+    }
+    /// Existing task-worker tick seam. The host may supply only a reviewed,
+    /// independently isolated one-shot summary provider; stock ACP has no
+    /// verified zero-tool isolation and remains unavailable (port None).
+    pub fn poll_task_summaries(&mut self,project:&litshop_research::study_project::StudyProject,
+        snapshot:&litshop_research::study_project::StudySnapshot,
+        registry:&litshop_plugins::agent_profiles::AgentRegistry,
+        port:Option<Arc<dyn litshop_research::task_summary::TaskSummaryPort>>,now:Instant,
+        guard:impl Fn(&litshop_research::task_summary::TaskSummaryProfile,&litshop_research::task_summary::SummarySource)->bool)
+        ->Result<litshop_research::task_summary::SummaryTick>{
+        let s=self.state_mut();
+        ensure!(!s.faulted&&s.checkpoint_writer.is_some(),"Scheduler unavailable");
+        s.summaries.tick(&mut s.store,project,snapshot,registry,port,now,guard)
     }
     pub fn apply_owner_todo(&mut self,project:&litshop_research::study_project::StudyProject,expected_project:&litshop_research::study_project::StudySnapshot,expected_schedule:u64,task:&StudyTask,edit:litshop_research::study_scheduler::StudyTodoEdit)->Result<Option<String>>{
         let s=self.state_mut();
@@ -955,6 +970,7 @@ impl StudyRunner {
         s.close(run, Terminal::cancelled())
     }
     pub fn shutdown(&mut self) -> Result<()> {
+        self.state_mut().summaries.cancel_all();
         self.state_mut().request_shutdown(Terminal::cancelled())
     }
     /// Nonblocking event-loop poll. May perform a bounded SQLite journal
