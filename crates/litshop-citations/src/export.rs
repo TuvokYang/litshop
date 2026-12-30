@@ -1,10 +1,11 @@
 //! Portable metadata-only exports. Uses the native CSL projection; arbitrary
 //! source metadata, account linkage, file paths and attachments are not exported.
-use crate::{unit_to_csl, CitationSource};
-use anyhow::{ensure, Result};
+use crate::{unit_to_csl, CitationSource, CITATION_KEY_STATUS_FIELD};
+use crate::citation_key::{portable_key,MAX_PROJECTED_KEY};
+use anyhow::{anyhow, bail, ensure, Result};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap,BTreeSet};
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
@@ -79,23 +80,38 @@ pub fn export_projected_bibliography(values:&[Value],format:BibliographyFormat,m
         return Ok(out);
     }
     let mut out = String::new();
-    let mut keys = BTreeSet::new();
+    let mut keys = BTreeMap::<String,(String,String)>::new();
     if format==BibliographyFormat::Csv{
         csv_row(&mut out,&["id","citation-key","type","title","author","editor","translator","issued","container-title","publisher","publisher-place","edition","volume","issue","page","DOI","URL","ISBN","ISSN","language"]);
     }
-    for v in values {
+    for (index,v) in values.iter().enumerate() {
+        let label=record_label(v,index);
+        let mut checked_key=None;
         if format == BibliographyFormat::BibTex {
             let issued = &v["issued"];
             ensure!(!(issued.get("circa").is_some_and(|v|v==true||v==1||v=="true")
                 && issued["date-parts"].as_array().is_some_and(|a|a.len()>1)),
                 "CSL approximate date intervals cannot be faithfully mapped to a BibLaTeX endpoint qualifier; export CSL JSON instead");
-            let key=bib_key(v);
-            ensure!(!key.is_empty()&&key.len()<=256&&key.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.'|b':')),"unsafe bibliography citation key");
-            ensure!(keys.insert(key),"duplicate bibliography citation key; resolve the collision before export");
+            checked_key=Some(bib_key(v,&label)?);
+        }else if format==BibliographyFormat::Csv{
+            checked_key=explicit_key(v,&label)?.map(str::to_owned);
+            ensure!(!checked_key.as_deref().is_some_and(|key|key.starts_with('-')),
+                "{label} has a citation key that CSV spreadsheet protection would change; export BibTeX or CSL JSON to preserve the exact spelling");
+        }
+        if let Some(key)=checked_key.as_ref(){
+            let folded=key.to_ascii_lowercase();
+            if let Some((prior,prior_label))=keys.get(&folded){
+                if prior==key{
+                    bail!("Duplicate bibliography citation key '{key}' in {prior_label} and {label}; edit one citation key before export");
+                }else{
+                    bail!("Bibliography citation keys '{prior}' and '{key}' differ only by ASCII case in {prior_label} and {label}; some tools treat these as a collision. Preserve spelling and edit one key before export");
+                }
+            }
+            keys.insert(folded,(key.clone(),label));
         }
         match format {
             BibliographyFormat::Ris => ris(v, &mut out),
-            BibliographyFormat::BibTex => bib(v, &mut out),
+            BibliographyFormat::BibTex => bib(v, checked_key.as_deref().ok_or_else(||anyhow!("bibliography key was not validated"))?, &mut out),
             BibliographyFormat::EndNoteTagged => endnote(v, &mut out),
             BibliographyFormat::Csv => csv_record(v,&mut out),
             BibliographyFormat::CslJson => unreachable!(),
@@ -450,18 +466,31 @@ fn bib_escape(s: &str) -> String {
     }
     out
 }
-fn bib_key(v: &Value) -> String {
-    if let Some(key) = get(v, "citation-key") {
-        return key.to_owned();
-    }
-    let id = get(v, "id").unwrap_or("record");
-    let key: String = id
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_'))
-        .collect();
-    format!("lit-{key}")
+fn record_label(v:&Value,index:usize)->String {
+    let position=format!("selected record {}",index+1);
+    get(v,"id").filter(|s|portable_key(s,128)).map_or(position.clone(),|id|format!("{position} ({id})"))
 }
-fn bib(v: &Value, out: &mut String) {
+fn explicit_key<'a>(v:&'a Value,label:&str)->Result<Option<&'a str>> {
+    if let Some(status)=v.get(CITATION_KEY_STATUS_FIELD){
+        let condition=if status.as_str()==Some("ambiguous"){"conflicting explicit keys"}else{"invalid or unsupported explicit key"};
+        bail!("{label} has {condition}; set a single citation key in literature details before export (no key was generated)");
+    }
+    match v.get("citation-key"){
+        None=>Ok(None),
+        Some(value)=>value.as_str().filter(|s|portable_key(s,MAX_PROJECTED_KEY)).map(Some)
+            .ok_or_else(||anyhow!("{label} has an invalid or unsupported explicit citation key; correct it before export (no key was generated)")),
+    }
+}
+fn bib_key(v:&Value,label:&str)->Result<String> {
+    if let Some(key)=explicit_key(v,label)?{return Ok(key.to_owned());}
+    // A generated key is only appropriate where no explicit key exists.
+    // Require the entire stable identity instead of stripping characters
+    // and potentially turning distinct source identities into one key.
+    let id=get(v,"id").filter(|s|!s.is_empty()&&s.len()<=MAX_PROJECTED_KEY-4&&s.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_')))
+        .ok_or_else(||anyhow!("{label} lacks a safe stable identity; set an explicit citation key before export"))?;
+    Ok(format!("lit-{id}"))
+}
+fn bib(v: &Value, key:&str,out: &mut String) {
     let ty = match get(v, "type").unwrap_or("") {
         "article-journal" | "article-magazine" | "article-newspaper" => "article",
         "book" => "book",
@@ -480,7 +509,6 @@ fn bib(v: &Value, out: &mut String) {
         "legislation" => "legislation",
         _ => "misc",
     };
-    let key = bib_key(v);
     out.push_str(&format!("@{ty}{{{key},\n"));
     let mut field = |key: &str, s: &str| {
         if !s.is_empty() {
@@ -711,7 +739,7 @@ mod portable_fields_tests {
             assert!(e.contains(field), "missing {field}: {e}");
         }
         let mut b = String::new();
-        bib(&v, &mut b);
+        bib(&v, &bib_key(&v,"portable fixture").unwrap(), &mut b);
         assert!(
             !b.contains("  year ="),
             "range must not become exact legacy year: {b}"

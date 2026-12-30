@@ -707,6 +707,7 @@
     "compact": "Delete",
     "full": "Delete file"
   },
+  "agent.tool.workspace-verify": {"compact": "Verify", "full": "Verify exact workspace artifact receipt and digests"},
   "agent.tool.workspace-history": {
     "compact": "History",
     "full": "List transactions"

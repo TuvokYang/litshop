@@ -68,6 +68,7 @@ fn actual_workspace_acp_native_and_xml_share_exact_reviewed_authority()->Result<
         ("write_workspace_file",&["path","expected_sha256","encoding","data"][..],&["path","expected_sha256","encoding","data"][..]),
         ("delete_workspace_file",&["path","expected_sha256"][..],&["path","expected_sha256"][..]),
         ("list_workspace_transactions",&["after","limit"][..],&[][..]),
+        ("verify_workspace_artifact",&["receipt_id","path","expected_sha256","expected_previous_sha256"][..],&["receipt_id","path","expected_sha256"][..]),
         ("restore_workspace_file",&["receipt_id","path","expected_sha256"][..],&["receipt_id","path","expected_sha256"][..]),
     ] {
         let schema=&defs.iter().find(|d|d["name"]==name).context("definition absent")?["inputSchema"];

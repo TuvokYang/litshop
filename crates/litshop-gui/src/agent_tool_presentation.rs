@@ -57,6 +57,7 @@ pub(super) const TOOLS:&[ToolPresentation]=&[
     tool!("create_workspace_directory",Workspace,"agent.tool.workspace-mkdir","folder-add"),
     tool!("write_workspace_file",Workspace,"agent.tool.workspace-write","compose"),
     tool!("delete_workspace_file",Workspace,"agent.tool.workspace-delete","trash"),
+    tool!("verify_workspace_artifact",Workspace,"agent.tool.workspace-verify","check"),
     tool!("list_workspace_transactions",Workspace,"agent.tool.workspace-history","history"),
     tool!("restore_workspace_file",Workspace,"agent.tool.workspace-restore","undo"),
     tool!("search_public_literature",Network,"research.public.scope","search"),

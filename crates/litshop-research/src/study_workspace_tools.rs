@@ -42,6 +42,7 @@ pub enum StudyWorkspaceToolId {
     DeleteWorkspaceFile,
     ListWorkspaceTransactions,
     RestoreWorkspaceFile,
+    VerifyWorkspaceArtifact,
 }
 #[derive(Debug, Clone, Copy)]
 pub struct StudyWorkspaceToolDescriptor {
@@ -77,6 +78,10 @@ const REGISTRY: &[StudyWorkspaceToolDescriptor] = &[
     StudyWorkspaceToolDescriptor {
         id: ListWorkspaceTransactions, name: "list_workspace_transactions", requires_write: false,
         description: "List a bounded page of durable workspace mutation receipts (including interrupted intents). Follow next_after until null. Retained content presence is not a digest verification.",
+    },
+    StudyWorkspaceToolDescriptor {
+        id: VerifyWorkspaceArtifact, name: "verify_workspace_artifact", requires_write: false,
+        description: "Verify exact committed workspace artifact receipt, current full file SHA-256 and (for a replacement) retained previous full digest. Supply receipt_id, path, expected_sha256 and optionally expected_previous_sha256. Read-only, bounded 64 MiB per file, no current or historical file content, execution, network, or scientific correctness claim. Restore checks its own receipt and current bytes only, not restoration lineage.",
     },
     StudyWorkspaceToolDescriptor {
         id: RestoreWorkspaceFile, name: "restore_workspace_file", requires_write: true,
@@ -143,6 +148,10 @@ impl StudyWorkspaceToolDescriptor {
                 json!({"after":uuid_schema(),"limit":page_schema()}),
                 json!([]),
             ),
+            VerifyWorkspaceArtifact => (
+                json!({"path":path_schema(),"receipt_id":uuid_schema(),"expected_sha256":sha_schema(false),"expected_previous_sha256":sha_schema(false)}),
+                json!(["path","receipt_id","expected_sha256"]),
+            ),
             RestoreWorkspaceFile => (
                 json!({"path":path_schema(),"receipt_id":uuid_schema(),"expected_sha256":sha_schema(false)}),
                 json!(["path", "receipt_id", "expected_sha256"]),
@@ -173,7 +182,7 @@ impl Selection {
             .collect::<Result<BTreeSet<_>>>()?;
         let rights = WorkspaceRights {
             list: ids.contains(&ListWorkspace) || ids.contains(&ListWorkspaceTransactions),
-            read: ids.contains(&ReadWorkspaceFile),
+            read: ids.contains(&ReadWorkspaceFile)||ids.contains(&VerifyWorkspaceArtifact),
             write: [
                 CreateWorkspaceDirectory,
                 WriteWorkspaceFile,
@@ -272,6 +281,7 @@ enum Invocation {
         after: Option<Uuid>,
         limit: usize,
     },
+    VerifyArtifact{receipt_id:Uuid,path:RelativePath,sha:String,expected_previous:Option<String>},
     Restore {
         receipt_id: Uuid,
         path: RelativePath,
@@ -345,6 +355,7 @@ fn invocation(id: StudyWorkspaceToolId, args: &Value) -> Result<Invocation> {
         DeleteWorkspaceFile => &["path", "expected_sha256"],
         ListWorkspaceTransactions => &["after", "limit"],
         RestoreWorkspaceFile => &["receipt_id", "path", "expected_sha256"],
+        VerifyWorkspaceArtifact=>&["receipt_id","path","expected_sha256","expected_previous_sha256"],
     };
     // Reject nested structures and unknown fields before encoding budget check.
     ensure!(
@@ -399,6 +410,11 @@ fn invocation(id: StudyWorkspaceToolId, args: &Value) -> Result<Invocation> {
             after: args.get("after").map(|_| uuid(args, "after")).transpose()?,
             limit: limit(args)?,
         },
+        VerifyWorkspaceArtifact=>{
+            ensure!(serde_json::to_vec(args)?.len()<=2*1024,"artifact verification arguments too large");
+            Invocation::VerifyArtifact{receipt_id:uuid(args,"receipt_id")?,path:path(args,"path")?,sha:sha(text(args,"expected_sha256")?)?,
+                expected_previous:args.get("expected_previous_sha256").map(|_|sha(text(args,"expected_previous_sha256")?)).transpose()?}
+        }
         RestoreWorkspaceFile => Invocation::Restore {
             receipt_id: uuid(args, "receipt_id")?,
             path: path(args, "path")?,
@@ -786,6 +802,25 @@ impl StudyWorkspaceToolLease {
                 value["data"] = json!(encoding.encode(read.bytes)?);
                 value["next_offset"] = json!(next);
             }
+            Invocation::VerifyArtifact{receipt_id,path,sha,expected_previous}=>{
+                let proof=self.lease.verify_committed_artifact(receipt_id,&path,&sha,expected_previous.as_deref(),&||grant()&&self.is_locally_live())?;
+                // The internally scoped low-level proof already checks the
+                // exact intent/commit markers, current bytes and retained
+                // replacement bytes. Return only explicit digest metadata.
+                value["receipt_id"]=json!(proof.receipt.id);
+                value["kind"]=json!(proof.receipt.kind);
+                value["path"]=json!(proof.receipt.target);
+                value["committed_receipt_verified"]=json!(true);
+                value["current_sha256"]=json!(proof.receipt.after_sha256);
+                value["current_bytes"]=json!(proof.current_bytes);
+                value["current_digest_verified"]=json!(true);
+                value["previous_sha256"]=json!(proof.receipt.before_sha256);
+                value["previous_bytes"]=json!(proof.previous_bytes);
+                value["previous_digest_verified"]=json!(proof.previous_bytes.is_some());
+                value["restore_lineage_verified"]=json!(false);
+                value["execution_verified"]=json!(false);
+                value["scientific_validity_verified"]=json!(false);
+            }
             Invocation::Transactions { after, limit } => {
                 let page = self.lease.transactions_after(after, limit)?;
                 let next = if page.truncated {
@@ -873,7 +908,7 @@ mod tests {
     #[test]
     fn exact_workspace_registry_schema_and_bounds() {
         let all: BTreeSet<_> = REGISTRY.iter().map(|d| d.name).collect();
-        assert_eq!(all.len(), 7);
+        assert_eq!(all.len(), 8);
         for d in REGISTRY {
             let schema = d.definition();
             assert_eq!(schema["name"], d.name);
@@ -1041,7 +1076,9 @@ mod tests {
             let lease = ResearchSessionLease::with_workspace(None, Some(project), Some(workspace))?;
             assert!(lease.has_workspace() && lease.has_project());
             assert_eq!(lease.project_root(), Some(f.project.root()));
-            assert_eq!(lease.tool_names().len(), 7);
+            assert_eq!(lease.tool_names().iter().map(String::as_str).collect::<BTreeSet<_>>(),
+                REGISTRY.iter().map(|d|d.name).collect::<BTreeSet<_>>());
+            assert!(lease.tool_names().iter().any(|name|name=="verify_workspace_artifact"));
             assert!(lease.call_tool("get_study_project", &json!({})).is_err());
             assert!(lease.call_tool("add_item", &json!({})).is_err());
             let create = lease.call_tool("create_workspace_directory", &json!({"path":"data"}))?;

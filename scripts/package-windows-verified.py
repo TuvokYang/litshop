@@ -1,10 +1,11 @@
 #!/usr/bin/env python3
-"""Fail-closed packaging for an exact Windows executable with native UI proof.
+"""Fail-closed local Windows candidate packaging with native UI and runtime proof.
 
 Run on the same Windows runner immediately after windows-visible-ui-smoke.py. This
 validates consistency and evidence, not an independent attestation of where
 the runner executed. The workflow itself must execute on an authorized
-native Windows desktop. No untested executable is put in a release ZIP.
+native Windows desktop. No untested executable is put in the local candidate.
+Redistribution of bundled third-party runtimes remains on separate review hold.
 """
 import argparse
 import hashlib
@@ -84,7 +85,7 @@ def verify_proof(exe, cli, evidence):
                 "artifact digest missing")
         name = a.get("path")
         path = proof_member(root, name)
-        require(name.casefold() not in folded and name.casefold() not in {"ui-smoke.json", "manifest-verification.json"}, "duplicate or reserved artifact filename")
+        require(name.casefold() not in folded and name.casefold() not in {"ui-smoke.json", "manifest-verification.json", "runtime-verification.json"}, "duplicate or reserved artifact filename")
         folded.add(name.casefold())
         count += path.stat().st_size
         require(count <= ARTIFACT_LIMIT, "evidence exceeds packaging budget")
@@ -135,67 +136,131 @@ def verify_proof(exe, cli, evidence):
     require(any(n.lower().endswith(".log") for n in files), "missing native runtime logs")
     return receipt, files
 
+def bytes_digest(data):
+    return hashlib.sha256(data).hexdigest()
+
+
+def verify_archive(path, hashes, sums):
+    with zipfile.ZipFile(path) as z:
+        names = z.namelist()
+        require(len(names) == len(hashes) + 1 and set(names) == set(hashes) | {"SHA256SUMS.txt"},
+                "unexpected, duplicate or missing member in candidate ZIP")
+        require(z.testzip() is None, "packaged ZIP CRC failure")
+        require(z.read("SHA256SUMS.txt") == sums, "packaged hash manifest differs")
+        for name, expected in hashes.items():
+            with z.open(name) as f:
+                require(hashlib.file_digest(f, "sha256").hexdigest() == expected,
+                        "packaged member differs from exact reviewed bytes: " + name)
+
+
+def create_local_candidate(exe, cli, evidence, out, runtime, verifier):
+    """Pure package logic. `main` alone admits a native Windows invocation.
+
+    Module arguments let offline unit tests substitute synthetic runtime pins,
+    never via the CLI. Production uses only the repository's pinned verifier.
+    """
+    require(not out.exists() and out.suffix == ".zip", "output must be a fresh ZIP")
+    require(exe.parent == cli.parent, "GUI/CLI must share one runtime profile")
+    require(evidence.is_file() and not evidence.is_symlink()
+            and evidence.stat().st_size <= 4 * 1024 * 1024, "missing or oversized evidence receipt")
+    receipt_sha = digest(evidence)
+    receipt, files = verify_proof(exe, cli, evidence)
+    runtime_report = runtime["verify_profile"](exe.parent)
+    require(receipt.get("runtime_profile") == runtime_report,
+            "pinned runtime profile differs from native UI receipt or receipt predates runtime binding")
+    require(runtime_report.get("redistribution_review_required") is True,
+            "independent redistribution review hold must be retained")
+    require(runtime_report.get("native_pdf_media_load_verified") is False,
+            "basic UI smoke cannot attest native media/PDF load")
+    manifest = verifier["verify"](exe)
+    manifest["cli"] = verifier["verify_cli"](cli)
+    require(manifest["pe_sha256"] == receipt["exe_sha256"] and
+            manifest["cli"]["pe_sha256"] == receipt["cli_sha256"], "PE witness not exact")
+
+    source_files = {}
+    generated_files = {}
+    archive_hashes = {}
+    folded = {"sha256sums.txt"}
+    def register(name, expected):
+        require(name.casefold() not in folded, "candidate member filename collision: " + name)
+        require(SHA.fullmatch(expected) is not None, "candidate member digest missing")
+        folded.add(name.casefold())
+        archive_hashes[name] = expected
+    def add_path(name, path, expected):
+        register(name, expected)
+        source_files[name] = path
+    def add_bytes(name, content):
+        register(name, bytes_digest(content))
+        generated_files[name] = content
+    add_path("litshop-gui.exe", exe, receipt["exe_sha256"])
+    add_path("litshop.exe", cli, receipt["cli_sha256"])
+    license_path = Path(__file__).resolve().parents[1] / "LICENSE"
+    add_path("LICENSE", license_path, digest(license_path))
+    for name, expected in sorted(runtime_report["package_members"].items()):
+        # The names and hashes originate only from pinned manifests and exact
+        # generated metadata; do not follow names supplied by the UI receipt.
+        add_path(name, runtime["member"](exe.parent, name), expected)
+    add_path("evidence/ui-smoke.json", evidence, receipt_sha)
+    add_bytes("evidence/manifest-verification.json", json.dumps(manifest, indent=2).encode("utf-8"))
+    add_bytes("evidence/runtime-verification.json", json.dumps(runtime_report, indent=2).encode("utf-8"))
+    for artifact in receipt["artifacts"]:
+        name = artifact["path"]
+        add_path("evidence/" + name, files[name], artifact["sha256"])
+    add_bytes("README-zh-CN.txt", (
+        "本地 Windows 验收候选，仅用于本机测试，不是正式发布包。\n"
+        "本构建通过 Windows 原生桌面启动和基础文献操作验收。\n"
+        "包含经固定 SHA-256 核验的 PDFium、libmpv、相关运行文件和完整上游许可声明。\n"
+        "基础操作未验证 PDF 渲染或视频播放，也不等于全部 V1 功能或性能目标完成。\n"
+        "再分发必须另行完成第三方许可、对应源代码等审查；本包未获再分发许可确认。\n"
+        "具体测试范围和程序、运行文件 SHA-256 见 evidence/ 及 SHA256SUMS.txt。\n"
+    ).encode("utf-8"))
+    sums = "".join(f"{sha}  {name}\n" for name, sha in sorted(archive_hashes.items())).encode("utf-8")
+    out.parent.mkdir(parents=True, exist_ok=True)
+    temp = out.with_suffix(".partial")
+    require(not temp.exists(), "partial archive exists")
+    owned_temp = False
+    try:
+        with zipfile.ZipFile(temp, "x", zipfile.ZIP_DEFLATED, compresslevel=4) as z:
+            owned_temp = True
+            for name, path in sorted(source_files.items()):
+                z.write(path, name)
+            for name, data in sorted(generated_files.items()):
+                z.writestr(name, data)
+            z.writestr("SHA256SUMS.txt", sums)
+        verify_archive(temp, archive_hashes, sums)
+        # Recheck exact source profile (including notices), programs, receipt
+        # and original proof after writing. Do not publish changed inputs.
+        require(runtime["verify_profile"](exe.parent) == runtime_report,
+                "runtime profile changed while packaging")
+        for name, path in source_files.items():
+            require(digest(path) == archive_hashes[name], "source changed while packaging: " + name)
+        temp.rename(out)
+        owned_temp = False
+        return {"passed": True, "zip_sha256": digest(out),
+                "exe_sha256": receipt["exe_sha256"], "cli_sha256": receipt["cli_sha256"],
+                "windows": receipt["windows"], "package_members": len(archive_hashes),
+                "redistribution_review_required": True, "distribution": "local_verified_candidate_only"}
+    finally:
+        if owned_temp and temp.exists():
+            temp.unlink()
+
+
 def main():
-    p = argparse.ArgumentParser()
+    p = argparse.ArgumentParser(description=__doc__)
     p.add_argument("--exe", type=Path, required=True)
     p.add_argument("--cli", type=Path, required=True)
     p.add_argument("--evidence", type=Path, required=True)
     p.add_argument("--out", type=Path, required=True)
     args = p.parse_args()
     if sys.platform != "win32":
-        p.error("same native Windows runner required to package a release; Linux cannot release")
+        p.error("same native Windows runner required to package a candidate; Linux cannot release")
     out = args.out.resolve()
     try:
         exe, cli = (x.resolve(strict=True) for x in (args.exe, args.cli))
         evidence = args.evidence.resolve(strict=True)
-        require(not out.exists() and out.suffix == ".zip", "output must be a fresh ZIP")
-        receipt, files = verify_proof(exe, cli, evidence)
         verifier = runpy.run_path(str(Path(__file__).with_name("verify-windows-manifest.py")))
-        manifest = verifier["verify"](exe)
-        manifest["cli"] = verifier["verify_cli"](cli)
-        require(manifest["pe_sha256"] == receipt["exe_sha256"] and
-                manifest["cli"]["pe_sha256"] == receipt["cli_sha256"], "PE witness not exact")
-        archive_hashes = {"litshop-gui.exe": receipt["exe_sha256"], "litshop.exe": receipt["cli_sha256"]}
-        out.parent.mkdir(parents=True, exist_ok=True)
-        temp = out.with_suffix(".partial")
-        require(not temp.exists(), "partial archive exists")
-        owned_temp = False
-        try:
-            with zipfile.ZipFile(temp, "x", zipfile.ZIP_DEFLATED, compresslevel=4) as z:
-                owned_temp = True
-                z.write(exe, "litshop-gui.exe")
-                z.write(cli, "litshop.exe")
-                z.write(Path(__file__).resolve().parents[1] / "LICENSE", "LICENSE")
-                z.write(evidence, "evidence/ui-smoke.json")
-                z.writestr("evidence/manifest-verification.json", json.dumps(manifest, indent=2))
-                for name, path in sorted(files.items()):
-                    z.write(path, "evidence/" + name)
-                z.writestr("README-zh-CN.txt",
-                          "本构建通过 Windows 原生桌面启动和基础文献操作验收。\n"
-                          "具体测试范围、Windows 版本及程序 SHA-256 见 evidence/ui-smoke.json。\n"
-                          "基础操作验收不等于全部 V1 功能或性能目标完成。\n")
-                z.writestr("SHA256SUMS.txt", "".join(f"{v}  {k}\n" for k,v in archive_hashes.items()))
-            with zipfile.ZipFile(temp) as z:
-                require(z.testzip() is None, "packaged ZIP CRC failure")
-                for name, expected in archive_hashes.items():
-                    with z.open(name) as f:
-                        require(hashlib.file_digest(f, "sha256").hexdigest() == expected,
-                                "packaged program differs from exact tested executable")
-                for a in receipt["artifacts"]:
-                    with z.open("evidence/" + a["path"]) as f:
-                        require(hashlib.file_digest(f, "sha256").hexdigest() == a["sha256"],
-                                "packaged evidence differs")
-            # Check current executable after packaging; do not publish a modified binary.
-            require(digest(exe) == receipt["exe_sha256"] and digest(cli) == receipt["cli_sha256"],
-                    "tested program changed while packaging")
-            temp.rename(out)
-            owned_temp = False
-            print(json.dumps({"passed": True, "zip_sha256": digest(out),
-                              "exe_sha256": receipt["exe_sha256"], "windows": receipt["windows"]},
-                             indent=2))
-        finally:
-            if owned_temp and temp.exists():
-                temp.unlink()
+        runtime = runpy.run_path(str(Path(__file__).with_name("verify-windows-runtime.py")))
+        print(json.dumps(create_local_candidate(exe, cli, evidence, out, runtime, verifier), indent=2))
     except (OSError, ValueError, KeyError, TypeError, zipfile.BadZipFile, struct.error, ET.ParseError) as e:
         p.exit(1, f"Windows package BLOCKED: {e}\n")
     return 0

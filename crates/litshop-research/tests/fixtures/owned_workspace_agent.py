@@ -44,7 +44,7 @@ cancel_mode = "--cancel" in sys.argv
 stale_mode = "--stale" in sys.argv
 expect = {"write_workspace_file"} if cancel_mode or stale_mode else {
     "list_workspace","read_workspace_file","create_workspace_directory","write_workspace_file",
-    "delete_workspace_file","list_workspace_transactions","restore_workspace_file"}
+    "delete_workspace_file","list_workspace_transactions","restore_workspace_file","verify_workspace_artifact"}
 assert {d["name"] for d in definitions} == expect
 reply(r, dict(sessionId=SESSION))
 r = read()
@@ -83,7 +83,11 @@ else:
     entries = tool("list_workspace_transactions", {"limit":32})["entries"]
     deleted = next(e for e in entries if e["receipt"]["target"] == "results/a.txt" and e["receipt"]["kind"] == "delete")
     assert deleted["committed"]
-    tool("restore_workspace_file", {"receipt_id":deleted["receipt"]["id"],"path":"results/restored.txt","expected_sha256":file["sha256"]})
+    restored_receipt=tool("restore_workspace_file", {"receipt_id":deleted["receipt"]["id"],"path":"results/restored.txt","expected_sha256":file["sha256"]})["receipt"]
+    verified=tool("verify_workspace_artifact",{"receipt_id":restored_receipt["id"],"path":"results/restored.txt","expected_sha256":file["sha256"]})
+    assert verified["current_digest_verified"] and verified["committed_receipt_verified"]
+    assert not verified["restore_lineage_verified"] and not verified["execution_verified"]
+    assert verified["previous_sha256"] is None and "data" not in verified
     restored = tool("read_workspace_file", {"path":"results/restored.txt","encoding":"utf8"})
     assert restored["data"] == fresh
     tool("get_study_project", {}, True)

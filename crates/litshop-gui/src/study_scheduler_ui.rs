@@ -2152,6 +2152,7 @@ fn tool_label(name: &str) -> &'static str {
         "get_attachment_excerpt" => "agent.tool.attachment-text",
         "list_workspace" => "agent.tool.workspace-list",
         "read_workspace_file" => "agent.tool.workspace-read",
+        "verify_workspace_artifact" => "agent.tool.workspace-verify",
         "list_workspace_transactions" => "agent.tool.workspace-history",
         "create_workspace_directory" => "agent.tool.workspace-mkdir",
         "write_workspace_file" => "agent.tool.workspace-write",

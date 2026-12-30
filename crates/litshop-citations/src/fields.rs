@@ -94,10 +94,7 @@ impl BibliographicField {
             Self::Arxiv => normalize_arxiv(v).ok_or_else(|| anyhow!("invalid arXiv identifier"))?,
             Self::CitationKey => {
                 ensure!(
-                    v.len() <= 128
-                        && v.bytes()
-                            .all(|b| b.is_ascii_alphanumeric()
-                                || matches!(b, b'_' | b'-' | b':' | b'.')),
+                    super::citation_key::valid_native_key(v),
                     "invalid citation key"
                 );
                 v.to_owned()
@@ -116,6 +113,9 @@ fn managed(md: &Metadata) -> Result<BTreeSet<BibliographicField>> {
         "malformed native bibliographic override marker"
     );
     Ok(serde_json::from_str(raw)?)
+}
+pub(super) fn is_managed(md:&Metadata,field:BibliographicField)->Result<bool>{
+    Ok(managed(md)?.contains(&field))
 }
 fn raw_source(md: &Metadata) -> Map<String, Value> {
     md.extra

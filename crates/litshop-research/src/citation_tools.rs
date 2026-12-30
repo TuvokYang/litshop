@@ -179,6 +179,13 @@ fn projection(manifest: &UnitManifest) -> Result<(Value, Vec<String>)> {
     let csl = unit_to_csl(manifest);
     let mut result = Map::new();
     let mut warnings = Vec::new();
+    // Preserve only the fixed native unresolved-key signal, never raw key
+    // evidence. Key-bearing projected exports must fail closed consistently.
+    if let Some(status)=csl.get(litshop_citations::CITATION_KEY_STATUS_FIELD) {
+        ensure!(matches!(status.as_str(),Some("invalid"|"ambiguous")),"invalid citation key status");
+        result.insert(litshop_citations::CITATION_KEY_STATUS_FIELD.into(),status.clone());
+        warnings.push("Explicit citation key requires owner correction before key-bearing export.".into());
+    }
     for field in SCALARS {
         if let Some(v) = csl.get(*field) {
             ensure!(scalar(v), "invalid citation scalar");
@@ -351,6 +358,43 @@ mod tests {
     use litshop_core::{Library, Metadata};
     use litshop_plugins::research_xml::parse_tool_call;
     use std::collections::BTreeSet;
+    #[test]
+    fn scoped_key_status_blocks_bibtex_without_revealing_raw_source_or_breaking_styles() -> Result<()> {
+        let tmp=tempfile::tempdir()?;
+        let root=tmp.path().join("library");
+        let mut lib=Library::open(&root)?;
+        let id=lib.create_with_metadata("Evidence article",Metadata {
+            creators:vec!["Jane Doe".into()],date:Some("2024".into()),publication:Some("Journal".into()),
+            item_type:Some("article-journal".into()),
+            extra:BTreeMap::from([
+                ("citation_key_validation".into(),"conflicting source keys retained".into()),
+                ("source_citation_key".into(),"PRIVATE-RAW KEY".into()),
+            ]),..Default::default()
+        })?;
+        let before=lib.load(&id)?;
+        let names=BTreeSet::from(["get_citation_metadata".into(),"export_bibliography".into()]);
+        let host=ResearchHost::new(root,|_|panic!("read-only citation tools must not write"))?;
+        let lease=host.issue(host.prepare_restricted(false,"key proof",Some(ResearchScopeRequest::SelectedItems{ids:BTreeSet::from([id.clone()])}),&names)?,true)?;
+        let meta=lease.call_tool("get_citation_metadata",&json!({"id":id,"expected_revision":before.revision}))?;
+        assert_eq!(meta["csl"][litshop_citations::CITATION_KEY_STATUS_FIELD],"ambiguous");
+        assert!(meta["csl"].get("citation-key").is_none());
+        assert!(!meta.to_string().contains("PRIVATE-RAW"));
+        assert!(meta["warnings"].as_array().unwrap().iter().any(|w|
+            w["id"]==id && w["message"].as_str().is_some_and(|s|s.contains("Explicit citation key requires owner correction"))));
+        let args=json!({"items":[{"id":id,"expected_revision":before.revision}],"format":"bibtex"});
+        let err=format!("{:#}",lease.call_tool("export_bibliography",&args).unwrap_err());
+        // The scoped transport deliberately redacts arbitrary backend errors.
+        // Its safe metadata warning above is actionable; failed export stays generic.
+        assert!(err.contains("native tool failed or denied")&&!err.contains("PRIVATE-RAW"));
+        let xml=format!("<tool_call name=\"export_bibliography\" id=\"keyproof\"><arguments>{}</arguments></tool_call>",args);
+        let parsed=parse_tool_call(&xml,&["export_bibliography"])?.unwrap();
+        assert!(lease.call_tool(&parsed.name,&parsed.arguments).is_err());
+        let output=lease.call_tool("export_bibliography",&json!({"items":[{"id":id,"expected_revision":before.revision}],"format":"apa"}))?;
+        assert!(output["text"].as_str().unwrap().contains("Evidence article"));
+        assert_eq!(lib.load(&id)?,before);
+        Ok(())
+    }
+
     #[test]
     fn exact_scoped_citations_formats_privacy_no_mutation_and_xml() -> Result<()> {
         let tmp = tempfile::tempdir()?;

@@ -158,8 +158,37 @@ def verify_runtime(profile, pin):
             found.add((current / file).relative_to(root).as_posix())
     require(found == set(notices) | {"SOURCE.txt", "UPSTREAM-SHA256SUMS.txt"},
             f"unexpected or missing runtime notice members: {root}")
-    return {"runtime": pin.key, "dll_sha256": pin.dll_sha, "runtime_members": runtime,
-            "notices": pin.notices, "notice_file_count": len(found)}
+    # Bind every byte needed by the exact local portable profile. Preserve
+    # original upstream notices, including duplicate companion JARs within
+    # the notice directory, plus Cargo's generated provenance records.
+    package_members = dict(runtime)
+    package_members.update({f"{pin.notices}/{name}": sha for name, sha in notices.items()})
+    for name, data in ((f"{pin.notices}/SOURCE.txt", source_record(pin)),
+                       (f"{pin.notices}/UPSTREAM-SHA256SUMS.txt", manifest),
+                       (pin.reference, reference_record(pin, runtime))):
+        package_members[name] = hashlib.sha256(data).hexdigest()
+    return {"runtime": pin.key, "dll_sha256": pin.dll_sha,
+            "archive_sha256": pin.archive_sha, "upstream_url": pin.url,
+            "runtime_members": runtime, "notices": pin.notices,
+            "notice_file_count": len(found), "package_members": package_members}
+
+
+def verify_profile(profile, pins=PINS):
+    """Both default runtime families, exact member closure (not load/license proof)."""
+    profile = checked(profile.absolute(), directory=True)
+    require(tuple(pin.key for pin in pins) == ("pdfium", "mpv"),
+            "both default Windows runtime families are required")
+    results = [verify_runtime(profile, pin) for pin in pins]
+    members = {}
+    folded = set()
+    for result in results:
+        for name, sha in result["package_members"].items():
+            require(name.casefold() not in folded, "runtime package filename collision")
+            folded.add(name.casefold())
+            members[name] = sha
+    return {"schema": 1, "pinned_runtime_bytes_verified": results,
+            "package_members": members, "redistribution_review_required": True,
+            "native_pdf_media_load_verified": False}
 
 
 def main():
@@ -170,10 +199,13 @@ def main():
     args = parser.parse_args()
     try:
         profile = checked(args.profile.absolute(), directory=True)
-        results = [verify_runtime(profile, pin) for pin in PINS
-                   if not args.runtime or pin.key in args.runtime]
-        print(json.dumps({"pinned_runtime_bytes_verified": results,
-                          "redistribution_review_required": True}, indent=2))
+        if args.runtime:
+            report = {"pinned_runtime_bytes_verified": [verify_runtime(profile, pin) for pin in PINS
+                      if pin.key in args.runtime], "redistribution_review_required": True,
+                      "native_pdf_media_load_verified": False}
+        else:
+            report = verify_profile(profile)
+        print(json.dumps(report, indent=2))
         return 0
     except (ValueError, OSError, UnicodeError) as error:
         print(f"Windows runtime verification failed: {error}", file=sys.stderr)

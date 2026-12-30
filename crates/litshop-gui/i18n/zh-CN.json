@@ -707,6 +707,7 @@
     "compact": "删除",
     "full": "删除工作区文件"
   },
+  "agent.tool.workspace-verify": {"compact": "核验", "full": "核验工作区产物的提交凭证和摘要"},
   "agent.tool.workspace-history": {
     "compact": "记录",
     "full": "工作区变更记录"

@@ -2,7 +2,8 @@
 
 This test executes the delivered GUI PE with native user input and native screen
 capture, not a headless Rust test or cross-compile. It records evidence for the
-exact GUI and companion CLI SHA-256. It must run in a **dedicated unlocked
+exact GUI and companion CLI SHA-256, plus the closed pinned runtime profile
+verified before and after the UI steps. It must run in a **dedicated unlocked
 interactive Windows desktop** (not Session 0, a locked RDP session, Wine, or a
 headless runner). The desktop must have at least a 1280×720 effective client
 area, the Windows English OCR recognition capability (Windows.Media.Ocr),
@@ -14,7 +15,7 @@ On the same runner immediately after building the exact release:
 
     python -m pip install Pillow==11.3.0
     python scripts/windows-visible-ui-smoke.py --exe target/release/litshop-gui.exe --cli target/release/litshop.exe --out windows-ui-evidence --dedicated-desktop
-    python scripts/package-windows-verified.py --exe target/release/litshop-gui.exe --cli target/release/litshop.exe --evidence windows-ui-evidence/ui-smoke.json --out verified-windows-release.zip
+    python scripts/package-windows-verified.py --exe target/release/litshop-gui.exe --cli target/release/litshop.exe --evidence windows-ui-evidence/ui-smoke.json --out verified-windows-local-release.zip
 
 A fresh disposable library under the evidence directory is seeded with two
 unrelated synthetic titles by the CLI. The acceptance sequence:
@@ -44,7 +45,10 @@ blocks the release. Windows desktop automation has not been run from Linux;
 the pure predicate tests are not a substitute for native evidence.
 
 The CI workflow builds both release and debug, exercises the exact binaries,
-and uploads only a verified archive. A hosted windows-latest runner without
+and verifies a local portable archive with pinned PDFium/MPV runtime members,
+companion files, notices and per-member hashes. It uploads only evidence, not
+the runtime-bearing ZIP, because redistribution/corresponding-source review is
+still required. This basic UI smoke does not verify native PDF/media loading. A hosted windows-latest runner without
 an interactive desktop or native OCR fails closed; use a dedicated interactive
 Windows runner to satisfy the gate. This is a basic-operations gate, not
 complete Zotero parity, performance, PDF, sync, or plugin acceptance.

@@ -30,7 +30,7 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: "3.12"
-      - run: python scripts/verify-windows-runtime.py target/release
+      - run: python scripts/verify-windows-runtime.py target/release > windows-runtime-verification.json
       - run: python scripts/verify-windows-manifest.py target/release/litshop-gui.exe --cli target/release/litshop.exe
       - run: python -m unittest discover -s scripts/tests
       - run: python scripts/test-windows-visible-ui-smoke.py
@@ -47,16 +47,13 @@ jobs:
             windows-ui-evidence/*.png
             windows-ui-evidence/*.ocr.json
             windows-ui-evidence/*.log
+            windows-runtime-verification.json
       - shell: pwsh
         run: ./scripts/test-windows.ps1
-      - name: Package only verified exact executables
-        run: python scripts/package-windows-verified.py --exe target/release/litshop-gui.exe --cli target/release/litshop.exe --evidence windows-ui-evidence/ui-smoke.json --out verified-windows-release.zip
-      - name: Upload verified exact Windows release
-        uses: actions/upload-artifact@v4
-        with:
-          name: verified-windows-release
-          path: verified-windows-release.zip
-          if-no-files-found: error
+      # Check the portable local candidate, but do not upload a binary ZIP
+      # containing third-party runtimes before separate redistribution review.
+      - name: Verify local portable Windows release candidate (no distribution)
+        run: python scripts/package-windows-verified.py --exe target/release/litshop-gui.exe --cli target/release/litshop.exe --evidence windows-ui-evidence/ui-smoke.json --out verified-windows-local-release.zip
   windows-gpui-debug:
     if: github.ref == 'refs/heads/main'
     needs: headless
@@ -70,21 +67,15 @@ jobs:
         with:
           python-version: "3.12"
       - run: cargo build --locked -p litshop-gui -p litshop
-      - run: python scripts/verify-windows-runtime.py target/debug
+      - run: python scripts/verify-windows-runtime.py target/debug > windows-debug-runtime-verification.json
       - run: python scripts/verify-windows-manifest.py target/debug/litshop-gui.exe --cli target/debug/litshop.exe
       - run: python -m unittest discover -s scripts/tests
       - run: python scripts/test-windows-visible-ui-smoke.py
       - run: python -m pip install Pillow==11.3.0
       - name: Exercise portable debug GUI on interactive native Windows
         run: python scripts/windows-visible-ui-smoke.py --exe target/debug/litshop-gui.exe --cli target/debug/litshop.exe --out windows-debug-ui-evidence --dedicated-desktop
-      - name: Package only verified exact debug executables
-        run: python scripts/package-windows-verified.py --exe target/debug/litshop-gui.exe --cli target/debug/litshop.exe --evidence windows-debug-ui-evidence/ui-smoke.json --out verified-windows-debug.zip
-      - name: Upload verified exact Windows debug
-        uses: actions/upload-artifact@v4
-        with:
-          name: verified-windows-debug
-          path: verified-windows-debug.zip
-          if-no-files-found: error
+      - name: Verify local portable Windows debug candidate (no distribution)
+        run: python scripts/package-windows-verified.py --exe target/debug/litshop-gui.exe --cli target/debug/litshop.exe --evidence windows-debug-ui-evidence/ui-smoke.json --out verified-windows-local-debug.zip
       - name: Preserve native debug UI evidence
         if: always()
         uses: actions/upload-artifact@v4
@@ -95,3 +86,4 @@ jobs:
             windows-debug-ui-evidence/*.png
             windows-debug-ui-evidence/*.ocr.json
             windows-debug-ui-evidence/*.log
+            windows-debug-runtime-verification.json

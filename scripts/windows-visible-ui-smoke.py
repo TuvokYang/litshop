@@ -12,6 +12,7 @@ from ctypes import wintypes as W
 import hashlib
 import json
 import os
+import runpy
 from pathlib import Path
 import subprocess
 import sys
@@ -376,6 +377,12 @@ class Gate:
         self.hwnd = None
 
     def run(self):
+        # Exact side-by-side runtime bytes are part of the portable candidate.
+        # This smoke does not exercise PDFium/MPV loading, so it cannot certify
+        # their native rendering/playback or redistribution clearance.
+        require(self.exe.parent == self.cli.parent, "GUI/CLI must share one runtime profile")
+        runtime = runpy.run_path(str(Path(__file__).with_name("verify-windows-runtime.py")))
+        self.report["runtime_profile"] = runtime["verify_profile"](self.exe.parent)
         self.desktop = Desktop()
         self.report["interactive_session_id"] = self.desktop.session.value
         self.run_cli("fixture-init", "init")
@@ -423,6 +430,8 @@ class Gate:
                       excluded=[TITLES["seed_title"], TITLES["distractor_title"]], clean_exit=True)
         require(digest(self.exe) == self.report["exe_sha256"] and digest(self.cli) == self.report["cli_sha256"],
                 "GUI or CLI executable changed during run")
+        require(runtime["verify_profile"](self.exe.parent) == self.report["runtime_profile"],
+                "pinned runtime profile changed during native UI run")
         self.report["passed"] = True
 
     def finish(self):

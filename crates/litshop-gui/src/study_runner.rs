@@ -65,7 +65,7 @@ fn profile_allows_catalog(launch:&AgentLaunchReview, definitions:&[Value]) -> Re
             "get_study_project"|"list_study_references"|"get_study_reference"|
             "get_citation_metadata"|"export_bibliography"|"list_item_children"|
             "list_study_tasks"|"get_study_task"|"list_study_task_history"|"list_study_task_checkpoints"|"inspect_study_task_dependencies"|
-            "list_workspace"|"read_workspace_file"|"list_workspace_transactions"=>{},
+            "list_workspace"|"read_workspace_file"|"list_workspace_transactions"|"verify_workspace_artifact"=>{},
             "create_workspace_directory"|"write_workspace_file"|"delete_workspace_file"|"restore_workspace_file"|"append_study_task_checkpoint"=>write=true,
             _=>return Err(anyhow!("Tool not supported by the scheduled research adapter")),
         }

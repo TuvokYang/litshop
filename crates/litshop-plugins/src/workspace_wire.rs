@@ -29,6 +29,7 @@ pub(crate) fn allowed_keys(name:&str)->Option<&'static [&'static str]>{
         "write_workspace_file"=>&["path","expected_sha256","encoding","data"],
         "delete_workspace_file"=>&["path","expected_sha256"],
         "list_workspace_transactions"=>&["after","limit"],
+        "verify_workspace_artifact"=>&["receipt_id","path","expected_sha256","expected_previous_sha256"],
         "restore_workspace_file"=>&["receipt_id","path","expected_sha256"],
         _=>return None,
     })
@@ -122,6 +123,13 @@ pub(crate) fn validate(name:&str,args:&Value)->Result<()>{
             if let Some(after)=args.get("after"){canonical_uuid(after)?;}
             optional_uint(args,"limit",1,MAX_PAGE)?;
         }
+        "verify_workspace_artifact"=>{
+            canonical_uuid(args.get("receipt_id").context("artifact receipt ID required")?)?;
+            portable_path(args.get("path").context("artifact relative path required")?)?;
+            exact_sha(args.get("expected_sha256").context("artifact expected SHA required")?,false)?;
+            if let Some(previous)=args.get("expected_previous_sha256"){exact_sha(previous,false)?;}
+            ensure!(serde_json::to_vec(args)?.len()<=2*1024,"artifact verification arguments too large");
+        }
         "restore_workspace_file"=>{
             canonical_uuid(args.get("receipt_id").context("workspace receipt ID required")?)?;
             portable_path(args.get("path").context("workspace restore destination required")?)?;
@@ -137,6 +145,17 @@ pub(crate) fn validate(name:&str,args:&Value)->Result<()>{
 mod tests{
     use super::*;
     use serde_json::json;
+    #[test]
+    fn digest_only_artifact_wire_is_exact(){
+        let args=json!({"receipt_id":uuid::Uuid::new_v4().to_string(),"path":"output.csv","expected_sha256":"a".repeat(64)});
+        assert!(validate("verify_workspace_artifact",&args).is_ok());
+        let mut prior=args.clone();prior["expected_previous_sha256"]=json!("b".repeat(64));
+        assert!(validate("verify_workspace_artifact",&prior).is_ok());
+        for (key,value) in [("receipt_id",json!(uuid::Uuid::nil().to_string())),("path",json!("../output.csv")),("expected_sha256",json!("missing")),
+            ("expected_previous_sha256",json!("B".repeat(64))),("expected_previous_sha256",Value::Null),("root",json!("/tmp"))]{
+            let mut invalid=args.clone();invalid[key]=value;assert!(validate("verify_workspace_artifact",&invalid).is_err(),"{key}");
+        }
+    }
     #[test]
     fn exact_portable_paths_and_bounded_workspace_payloads(){
         for path in ["/tmp/file","../file","a/..","a//b","C:/x","a\\b","a/CON.txt","a/COM¹","LPT2.foo",

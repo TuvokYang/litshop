@@ -121,3 +121,8 @@ Alpha.21 includes independent opt-in `read_pdf_region` (51 catalog entries)
 for one bounded selected region of an exact current original PDF page.
 See [Native PDF region reading](NATIVE_PDF_REGION_READING.md) for the
 normalized coordinate system, native glyph limits and unavailable text behavior.
+
+Alpha.23 adds independently enabled read-only `verify_workspace_artifact`
+(52 catalog entries). It checks exact project-scoped current file and durable
+transaction receipt, including retained predecessor digest for Replace, without
+returning file contents or executing programs. See [workspace artifact verification](NATIVE_WORKSPACE_ARTIFACT_VERIFICATION.md).
