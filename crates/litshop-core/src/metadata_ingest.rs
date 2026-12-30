@@ -407,6 +407,49 @@ impl Library {
     ) -> Result<MetadataBatchReceipt> {
         self.ingest_metadata_batch_inner(operation_id, records, Some(origin), |_| Ok(()))
     }
+    /// Explicit single-unit recovery of an existing, reviewed unpublished
+    /// metadata plan. Return proof that this call actually renamed a staged
+    /// authority; verifying preexisting history is not a new publication.
+    pub fn resume_reviewed_metadata_batch(
+        &mut self,operation_id:&str,record:&MetadataBatchRecord,origin:&MetadataBatchOrigin,
+        check:&dyn Fn()->Result<()>,
+    )->Result<(MetadataBatchReceipt,bool)>{
+        let records=std::slice::from_ref(record);
+        let (p,_)=planned(operation_id,records,Some(origin))?;
+        let dir=operation_dir(&self.root,operation_id,false)?;
+        ensure!(present(&dir)?&&load_plan(&dir,operation_id)?==p&&!is_complete(&dir,&p)?,"Reviewed pending metadata plan changed");
+        ensure!(p.entries.len()==1&&!verify_entry(&self.root,&p.entries[0])?,"Existing metadata authority must be reconciled, not republished");
+        let target=self.root.join("units").join(&p.entries[0].unit_id);
+        check()?;
+        let mut published=false;
+        let receipt=self.ingest_metadata_batch_inner(operation_id,records,Some(origin),|phase|{
+            check()?;
+            if phase=="dirty_intent"{ensure!(!present(&target)?,"Metadata authority appeared before recovery publication");}
+            if phase=="rename_1"{published=true;}
+            Ok(())
+        })?;
+        Ok((receipt,published))
+    }
+    /// Reconcile a previously published initial authority and completion
+    /// marker without staging, renaming or recreating any unit. A disappeared
+    /// or changed historical manifest fails closed even if the plan exists.
+    pub fn reconcile_published_metadata_batch(
+        &mut self,operation_id:&str,record:&MetadataBatchRecord,origin:&MetadataBatchOrigin,
+        check:&dyn Fn()->Result<()>,
+    )->Result<MetadataBatchReceipt>{
+        let (p,_)=planned(operation_id,std::slice::from_ref(record),Some(origin))?;
+        let dir=operation_dir(&self.root,operation_id,false)?;
+        ensure!(present(&dir)?&&load_plan(&dir,operation_id)?==p&&p.entries.len()==1,"Reviewed metadata reconcile plan changed");
+        ensure!(verify_entry(&self.root,&p.entries[0])?,"Published metadata authority missing");
+        check()?;
+        self.open_index_refresh(false)?;
+        ensure!(verify_entry(&self.root,&p.entries[0])?,"Published metadata authority changed");
+        index::verify_retried_metadata_projection(&self.db,&self.root,&p.entries[0].unit_id)?;
+        check()?;
+        ensure!(load_plan(&dir,operation_id)?==p&&verify_entry(&self.root,&p.entries[0])?,"Reviewed metadata authority changed before acknowledgement");
+        publish_completion(&dir,&p)?;
+        Ok(receipt(&p,true))
+    }
     fn ingest_metadata_batch_inner(
         &mut self,
         operation_id: &str,
@@ -523,6 +566,52 @@ impl Library {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn explicit_recovery_distinguishes_unpublished_and_already_published_authority()->Result<()>{
+        let td=tempfile::tempdir()?;let root=td.path().join("library");
+        let mut lib=Library::open(&root)?;
+        let record=MetadataBatchRecord{title:"Reviewed recovery fixture".into(),metadata:Metadata::default()};
+        let origin=MetadataBatchOrigin{source_sha256:"a".repeat(64),start_ordinal:0};
+        let op=new_metadata_batch_operation_id();
+        // A real native checkpoint fails after durable intent but before any
+        // publication. Recovery may then publish this exact pending plan.
+        ensure!(lib.ingest_metadata_batch_inner(&op,std::slice::from_ref(&record),Some(&origin),|phase|{
+            if phase=="dirty_intent"{bail!("fixture interrupted before rename")}Ok(())
+        }).is_err(),"fixture should interrupt");
+        let pending=lib.inspect_metadata_batch(&op)?;
+        ensure!(pending.states==[MetadataBatchEntryState::Unpublished]&&!pending.receipt.complete,"missing pending state");
+        ensure!(lib.resume_reviewed_metadata_batch(&op,&record,&origin,&||Err(anyhow!("owner canceled"))).is_err());
+        ensure!(lib.inspect_metadata_batch(&op)?.states==[MetadataBatchEntryState::Unpublished]);
+        let (receipt,published)=lib.resume_reviewed_metadata_batch(&op,&record,&origin,&||Ok(()))?;
+        ensure!(published&&receipt.complete&&receipt.entries==pending.receipt.entries,"pending recovery did not publish exact identity");
+        ensure!(lib.resume_reviewed_metadata_batch(&op,&record,&origin,&||Ok(())).is_err(),"completed plan replay must fail");
+        let second=new_metadata_batch_operation_id();
+        ensure!(lib.ingest_metadata_batch_inner(&second,std::slice::from_ref(&record),Some(&origin),|phase|{
+            if phase=="rename_1"{bail!("fixture interrupted after native rename")}Ok(())
+        }).is_err());
+        let published=lib.inspect_metadata_batch(&second)?;
+        ensure!(published.states==[MetadataBatchEntryState::Published]&&!published.receipt.complete);
+        let unit=published.receipt.entries[0].unit_id.clone();
+        let before=lib.load_revision(&unit,1)?;
+        ensure!(lib.resume_reviewed_metadata_batch(&second,&record,&origin,&||Ok(())).is_err(),"published authority must not restart creation");
+        let repaired=lib.reconcile_published_metadata_batch(&second,&record,&origin,&||Ok(()))?;
+        ensure!(repaired.complete&&lib.load_revision(&unit,1)?==before,"reconcile changed existing authority");
+        ensure!(lib.list()?.len()==2);
+        // Deliberate isolated storage damage: previously published authority
+        // disappears before reconciliation. Do not reconstruct the lost unit.
+        let third=new_metadata_batch_operation_id();
+        ensure!(lib.ingest_metadata_batch_inner(&third,std::slice::from_ref(&record),Some(&origin),|phase|{
+            if phase=="rename_1"{bail!("fixture interrupted after native rename")}Ok(())
+        }).is_err());
+        let observed=lib.inspect_metadata_batch(&third)?;
+        ensure!(observed.states==[MetadataBatchEntryState::Published]);
+        let path=root.join("units").join(&observed.receipt.entries[0].unit_id);
+        fs::rename(&path,td.path().join("isolated-authority"))?;
+        ensure!(lib.reconcile_published_metadata_batch(&third,&record,&origin,&||Ok(())).is_err());
+        ensure!(!present(&path)?,"reconciliation recreated missing authority");
+        Ok(())
+    }
+
     use super::*;
     use std::{
         process::{Command, Stdio},

@@ -21,6 +21,7 @@ use std::{
 use uuid::Uuid;
 
 type Wire<T> = Result<T, RpcError>;
+mod recovery;
 const MAX_REVIEWS: usize = 16;
 const MAX_EVENTS: usize = 128;
 fn invalid() -> RpcError {
@@ -176,7 +177,6 @@ enum Plan {
     Edit {
         change: MetadataChange,
         core_digest: String,
-        existing: bool,
     },
 }
 struct Pending {
@@ -189,6 +189,7 @@ pub(crate) struct Engine {
     proof: WriterProof,
     owner_session: String,
     reviews: BTreeMap<String, Pending>,
+    recovery_reviews: BTreeMap<String, recovery::PendingRecovery>,
     sequence: u64,
     events: VecDeque<CommittedEvent>,
 }
@@ -202,6 +203,7 @@ impl Engine {
             proof,
             owner_session: Uuid::new_v4().to_string(),
             reviews: BTreeMap::new(),
+            recovery_reviews: BTreeMap::new(),
             sequence: 0,
             events: VecDeque::new(),
         })
@@ -336,6 +338,12 @@ impl Engine {
                     answer.existing = Some(prior);
                     return Ok(answer);
                 }
+                if present(&self.library.root().join("metadata-ingest").join(&id))? {
+                    return Err(RpcError::new(
+                        -32024,
+                        "Unresolved native operation requires explicit recovery review",
+                    ));
+                }
                 Plan::Create(MetadataBatchRecord {
                     title: v.title.clone(),
                     metadata: after_metadata(&v, None),
@@ -385,11 +393,13 @@ impl Engine {
                         answer.existing = Some(prior);
                         return Ok(answer);
                     }
-                    Plan::Edit {
-                        change: ch,
-                        core_digest,
-                        existing: true,
-                    }
+                    // A durable but unresolved native operation needs the
+                    // explicit recovery state review, not ordinary retry.
+                    let _ = core_digest;
+                    return Err(RpcError::new(
+                        -32024,
+                        "Unresolved native operation requires explicit recovery review",
+                    ));
                 } else {
                     let reader = LibraryReader::open(root.path()).map_err(|_| unavailable())?;
                     let plan = reader
@@ -398,7 +408,6 @@ impl Engine {
                     Plan::Edit {
                         change: ch,
                         core_digest: plan.plan_sha256,
-                        existing: false,
                     }
                 }
             }
@@ -427,7 +436,9 @@ impl Engine {
     }
     pub(crate) fn cancel(&mut self, req: CancelMutationReview) -> Wire<Empty> {
         self.authorize(&req.owner_session)?;
-        if self.reviews.remove(&req.review_id).is_none() {
+        if self.reviews.remove(&req.review_id).is_none()
+            && self.recovery_reviews.remove(&req.review_id).is_none()
+        {
             return Err(stale());
         }
         Ok(Empty {})
@@ -454,6 +465,12 @@ impl Engine {
                 if let Some(prior) = self.prior_create(id, d)? {
                     return Ok(prior);
                 }
+                if present(&root.path().join("metadata-ingest").join(id))? {
+                    return Err(RpcError::new(
+                        -32024,
+                        "Unresolved native operation requires explicit recovery review",
+                    ));
+                }
                 let origin = MetadataBatchOrigin {
                     source_sha256: d.clone(),
                     start_ordinal: 0,
@@ -476,7 +493,6 @@ impl Engine {
             Plan::Edit {
                 change,
                 core_digest,
-                existing,
             } => {
                 if present(&root.path().join("metadata-ingest").join(id))? {
                     return Err(conflict());
@@ -494,24 +510,20 @@ impl Engine {
                 {
                     return Err(stale());
                 }
-                let prior = self.prior_edit(id, d, &change)?;
-                if existing {
-                    if !matches!(prior,Some((ref digest,None)) if digest==&core_digest) {
-                        return Err(stale());
-                    }
-                } else {
-                    if prior.is_some() {
-                        return Err(conflict());
-                    }
-                    self.library
-                        .prepare_metadata_edit_batch_guarded(
-                            id,
-                            std::slice::from_ref(&change),
-                            Some(&core_digest),
-                            || self.proof.verify(root),
-                        )
-                        .map_err(|_| stale())?;
+                if self.prior_edit(id, d, &change)?.is_some() {
+                    return Err(RpcError::new(
+                        -32024,
+                        "Unresolved native operation requires explicit recovery review",
+                    ));
                 }
+                self.library
+                    .prepare_metadata_edit_batch_guarded(
+                        id,
+                        std::slice::from_ref(&change),
+                        Some(&core_digest),
+                        || self.proof.verify(root),
+                    )
+                    .map_err(|_| stale())?;
                 let r = self.library.resume_metadata_edit_batch_guarded(
                     id,
                     &core_digest,
@@ -552,19 +564,28 @@ impl Engine {
             return Ok(self.receipt(id, d, MutationDisposition::InDoubt, None));
         }
         if result.disposition == MutationDisposition::Committed as i32 {
-            if self.sequence == MAX_SAFE_ID {
+            if self.record_committed(&result).is_err() {
                 return Ok(self.receipt(id, d, MutationDisposition::InDoubt, None));
-            }
-            self.sequence += 1;
-            self.events.push_back(CommittedEvent {
-                sequence: self.sequence,
-                receipt: Some(result.clone()),
-            });
-            while self.events.len() > MAX_EVENTS {
-                self.events.pop_front();
             }
         }
         Ok(result)
+    }
+    fn record_committed(&mut self, receipt: &MutationReceipt) -> Wire<()> {
+        if self.sequence == MAX_SAFE_ID {
+            return Err(RpcError::new(
+                -32025,
+                "Event cursor exhausted; reconnect and reload",
+            ));
+        }
+        self.sequence += 1;
+        self.events.push_back(CommittedEvent {
+            sequence: self.sequence,
+            receipt: Some(receipt.clone()),
+        });
+        while self.events.len() > MAX_EVENTS {
+            self.events.pop_front();
+        }
+        Ok(())
     }
     pub(crate) fn poll(&self, req: PollCommittedEvents) -> Wire<CommittedEvents> {
         self.authorize(&req.owner_session)?;

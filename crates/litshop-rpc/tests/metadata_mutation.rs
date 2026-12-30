@@ -305,3 +305,267 @@ fn cancellation_and_root_drift_publish_nothing() -> Result<()> {
     }
     Ok(())
 }
+
+fn inspect_request(c: &Client, r: &MutationReview) -> InspectMetadataRecovery {
+    InspectMetadataRecovery {
+        original: None,
+        expected_review_sha256: r.review_sha256.clone(),
+        owner_session: c.capabilities().owner_session.clone(),
+        operation_id: r.operation_id.clone(),
+    }
+}
+fn recover_request(c: &Client, r: &RecoveryReview) -> CommitMetadataRecovery {
+    CommitMetadataRecovery {
+        owner_session: c.capabilities().owner_session.clone(),
+        recovery_id: r.recovery_id.clone(),
+        state_sha256: r.status.as_ref().unwrap().state_sha256.clone(),
+    }
+}
+fn prepare_edit_journal(root: &Path, r: &MutationReview) -> Result<()> {
+    let mut w = litshop_core::Library::open(root)?;
+    let patch = litshop_core::MetadataPatch {
+        title: Some(r.after.as_ref().unwrap().title.clone()),
+        ..Default::default()
+    };
+    let change = w.preview_metadata_patch(&r.item_id, &patch)?;
+    assert_eq!(change.expected_revision, r.expected_revision);
+    w.prepare_metadata_edit_batch(&r.operation_id, &[change])?;
+    Ok(())
+}
+fn held_edit_review(c: &mut Client, id: &str, title: &str) -> Result<MutationReview> {
+    let view = c.get(GetItem { id: id.into() })?;
+    let review = c.review_metadata(request(c, &op(), edit(&view, title)))?;
+    // Only the review digest and operation ID survive the frontend restart.
+    c.cancel_review(CancelMutationReview {
+        owner_session: c.capabilities().owner_session.clone(),
+        review_id: review.review_id.clone(),
+    })?;
+    Ok(review)
+}
+#[test]
+fn recovery_pending_exact_state_and_ledger_only_reconstruction() -> Result<()> {
+    let td = tempfile::tempdir()?;
+    let root = td.path().join("library");
+    let mut w = litshop_core::Library::open(&root)?;
+    let id = w.create("Before")?;
+    w.add_note(&id, "Keep this note")?;
+    let original = w.load(&id)?;
+    drop(w);
+    let mut c = Client::connect(opts(&root, true))?;
+    assert!(c.capabilities().metadata_recovery);
+    let review = held_edit_review(&mut c, &id, "Recover pending edit")?;
+    let absent = c.inspect_metadata_recovery(inspect_request(&c, &review))?;
+    assert_eq!(absent.state, RecoveryState::NoJournal as i32);
+    assert_eq!(absent.action, RecoveryAction::None as i32);
+    c.stop();
+    // A real native journal is durably prepared, without publishing a revision.
+    prepare_edit_journal(&root, &review)?;
+    let mut c = Client::connect(opts(&root, true))?;
+    let inspect = inspect_request(&c, &review);
+    let s = c.inspect_metadata_recovery(inspect.clone())?;
+    assert_eq!(s.state, RecoveryState::Pending as i32);
+    assert_eq!(s.action, RecoveryAction::ResumeEdit as i32);
+    assert_eq!(s.before, review.before);
+    assert_eq!(s.after, review.after);
+    assert_eq!(s.current, review.before);
+    assert_eq!(s.current_manifest_sha256, review.expected_manifest_sha256);
+    assert!(!s.requires_original_proposal);
+    err_code(
+        c.review_metadata_recovery(ReviewMetadataRecovery {
+            inspect: Some(inspect.clone()),
+            expected_state_sha256: "0".repeat(64),
+        }),
+        -32021,
+    );
+    let rr = c.review_metadata_recovery(ReviewMetadataRecovery {
+        inspect: Some(inspect.clone()),
+        expected_state_sha256: s.state_sha256.clone(),
+    })?;
+    c.cancel_review(CancelMutationReview {
+        owner_session: c.capabilities().owner_session.clone(),
+        review_id: rr.recovery_id.clone(),
+    })?;
+    err_code(c.commit_metadata_recovery(recover_request(&c, &rr)), -32021);
+    let rr = c.review_metadata_recovery(ReviewMetadataRecovery {
+        inspect: Some(inspect.clone()),
+        expected_state_sha256: s.state_sha256,
+    })?;
+    let cursor = poll(&mut c, None)?.cursor;
+    let result = c.commit_metadata_recovery(recover_request(&c, &rr))?;
+    assert_eq!(
+        result.receipt.as_ref().unwrap().disposition,
+        MutationDisposition::Committed as i32
+    );
+    let after = result.status.unwrap();
+    assert_eq!(after.state, RecoveryState::Committed as i32);
+    assert_eq!(after.action, RecoveryAction::None as i32);
+    assert_eq!(poll(&mut c, cursor)?.events.len(), 1);
+    err_code(c.commit_metadata_recovery(recover_request(&c, &rr)), -32021);
+    let s = c.inspect_metadata_recovery(inspect.clone())?;
+    assert_eq!(s.action, RecoveryAction::None as i32);
+    c.stop();
+    let w = litshop_core::Library::open(&root)?;
+    let m = w.load(&id)?;
+    assert_eq!(m.title, "Recover pending edit");
+    assert_eq!(m.notes, original.notes);
+    assert_eq!(m.revision, original.revision + 1);
+    assert_eq!(
+        w.inspect_metadata_edit_batch(&review.operation_id)?
+            .terminal,
+        Some(litshop_core::MetadataEditTerminal::Completed)
+    );
+    Ok(())
+}
+#[test]
+fn recovery_observed_equivalence_never_republishes_and_drift_denied() -> Result<()> {
+    let td = tempfile::tempdir()?;
+    let root = td.path().join("library");
+    let mut w = litshop_core::Library::open(&root)?;
+    let id = w.create("Before")?;
+    drop(w);
+    let mut c = Client::connect(opts(&root, true))?;
+    let review = held_edit_review(&mut c, &id, "Equivalent existing revision")?;
+    c.stop();
+    prepare_edit_journal(&root, &review)?;
+    let mut w = litshop_core::Library::open(&root)?;
+    let plan = w.inspect_metadata_edit_batch(&review.operation_id)?;
+    // Native committed authority and intent/receipt, terminal acknowledgement
+    // deliberately interrupted. Remove the synthetic receipt to reproduce
+    // the native earlier lost-ack marker boundary; no production authority
+    // is modified, and the immutable real Core revision is verified below.
+    assert!(w
+        .resume_metadata_edit_batch_guarded(
+            &review.operation_id,
+            &plan.plan_sha256,
+            false,
+            |entry| {
+                if entry.is_none() {
+                    anyhow::bail!("fixture terminal interruption")
+                }
+                Ok(())
+            }
+        )
+        .is_err());
+    let m = w.load(&id)?;
+    let receipt = root
+        .join("metadata-edit-batches")
+        .join(&review.operation_id)
+        .join("000-receipt.json");
+    assert!(receipt.is_file());
+    std::fs::remove_file(receipt)?;
+    assert_eq!(
+        w.inspect_metadata_edit_batch(&review.operation_id)?.entries[0].state,
+        litshop_core::MetadataEditState::ObservedExactAfter
+    );
+    drop(w);
+    let mut c = Client::connect(opts(&root, true))?;
+    let inspect = inspect_request(&c, &review);
+    let s = c.inspect_metadata_recovery(inspect.clone())?;
+    assert_eq!(s.state, RecoveryState::ObservedEquivalent as i32);
+    assert_eq!(s.action, RecoveryAction::AcknowledgeEquivalentEdit as i32);
+    let cursor = poll(&mut c, None)?.cursor;
+    let rr = c.review_metadata_recovery(ReviewMetadataRecovery {
+        inspect: Some(inspect.clone()),
+        expected_state_sha256: s.state_sha256,
+    })?;
+    let result = c.commit_metadata_recovery(recover_request(&c, &rr))?;
+    assert_eq!(
+        result.receipt.unwrap().disposition,
+        MutationDisposition::ObservedEquivalent as i32
+    );
+    assert_eq!(result.status.unwrap().action, RecoveryAction::None as i32);
+    assert!(poll(&mut c, cursor)?.events.is_empty());
+    assert_eq!(
+        c.get(GetItem { id: id.clone() })?.summary.unwrap().revision,
+        m.revision
+    );
+    let drift = held_edit_review(&mut c, &id, "Do not apply if head changed")?;
+    c.stop();
+    prepare_edit_journal(&root, &drift)?;
+    let mut c = Client::connect(opts(&root, true))?;
+    let inspect = inspect_request(&c, &drift);
+    let s = c.inspect_metadata_recovery(inspect.clone())?;
+    let rr = c.review_metadata_recovery(ReviewMetadataRecovery {
+        inspect: Some(inspect.clone()),
+        expected_state_sha256: s.state_sha256,
+    })?;
+    let detail = c.get(GetItem { id: id.clone() })?;
+    let ordinary =
+        c.review_metadata(request(&c, &op(), edit(&detail, "Newer reviewed metadata")))?;
+    let cmt = c.commit_metadata(commit_req(&c, &ordinary))?;
+    assert_eq!(cmt.disposition, MutationDisposition::Committed as i32);
+    assert!(c
+        .commit_metadata_recovery(recover_request(&c, &rr))
+        .is_err());
+    assert_eq!(
+        c.get(GetItem { id: id.clone() })?.summary.unwrap().title,
+        "Newer reviewed metadata"
+    );
+    let s = c.inspect_metadata_recovery(inspect)?;
+    assert_eq!(s.state, RecoveryState::Conflict as i32);
+    assert_eq!(s.action, RecoveryAction::None as i32);
+    c.stop();
+    Ok(())
+}
+
+#[test]
+fn recovery_published_create_reconstructs_original_and_only_finalizes() -> Result<()> {
+    let td = tempfile::tempdir()?;
+    let root = td.path().join("library");
+    drop(litshop_core::Library::open(&root)?);
+    let mut c = Client::connect(opts(&root, true))?;
+    let review = c.review_metadata(request(&c, &op(), create("Created authority")))?;
+    let committed = c.commit_metadata(commit_req(&c, &review))?;
+    let unit = committed.item.unwrap();
+    c.stop();
+    // Synthetic lost completion marker: the actual native plan and exact
+    // initial revision remain. This models an interrupted acknowledgement,
+    // not deletion/recreation of authority.
+    let marker = root
+        .join("metadata-ingest")
+        .join(&review.operation_id)
+        .join("complete.json");
+    assert!(marker.is_file());
+    std::fs::remove_file(marker)?;
+    let w = litshop_core::Library::open(&root)?;
+    let before = w.load(&unit.id)?;
+    let native = w.inspect_metadata_batch(&review.operation_id)?;
+    assert!(!native.receipt.complete);
+    assert_eq!(
+        native.states,
+        [litshop_core::MetadataBatchEntryState::Published]
+    );
+    drop(w);
+    let mut c = Client::connect(opts(&root, true))?;
+    let inspect = inspect_request(&c, &review);
+    let s = c.inspect_metadata_recovery(inspect.clone())?;
+    assert_eq!(s.state, RecoveryState::AuthorityProjectionPending as i32);
+    assert_eq!(s.action, RecoveryAction::ReconcileCreatedProjection as i32);
+    assert_eq!(s.after, review.after);
+    assert_eq!(s.current_item.as_ref().unwrap().id, unit.id);
+    assert!(!s.requires_original_proposal);
+    let cursor = poll(&mut c, None)?.cursor;
+    let rr = c.review_metadata_recovery(ReviewMetadataRecovery {
+        inspect: Some(inspect),
+        expected_state_sha256: s.state_sha256,
+    })?;
+    let outcome = c.commit_metadata_recovery(recover_request(&c, &rr))?;
+    assert_eq!(
+        outcome.receipt.unwrap().disposition,
+        MutationDisposition::AlreadyCommitted as i32
+    );
+    let s = outcome.status.unwrap();
+    assert_eq!(s.state, RecoveryState::Committed as i32);
+    assert_eq!(s.action, RecoveryAction::None as i32);
+    assert!(poll(&mut c, cursor)?.events.is_empty());
+    assert_eq!(count(&mut c), 1);
+    c.stop();
+    let w = litshop_core::Library::open(&root)?;
+    assert_eq!(w.load(&unit.id)?, before);
+    assert!(
+        w.inspect_metadata_batch(&review.operation_id)?
+            .receipt
+            .complete
+    );
+    Ok(())
+}
