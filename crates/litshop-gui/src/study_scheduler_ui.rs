@@ -2149,6 +2149,7 @@ fn tool_label(name: &str) -> &'static str {
         "get_attachment_info" => "agent.tool.attachment",
         "read_pdf_region" => "agent.tool.pdf-region",
         "verify_evidence_note" => "agent.tool.evidence-verify",
+        "read_evidence_receipt_quote" => "agent.tool.evidence-quote",
         "get_attachment_excerpt" => "agent.tool.attachment-text",
         "list_workspace" => "agent.tool.workspace-list",
         "read_workspace_file" => "agent.tool.workspace-read",

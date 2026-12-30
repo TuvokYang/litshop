@@ -10161,6 +10161,7 @@
     "full": "Draft has an invalid edit; cannot save"
   },
   "agent.tool.evidence-add": {"compact": "Evidence", "full": "Add reviewed evidence note"},
+  "agent.tool.evidence-quote": {"compact": "Quote", "full": "Read retained evidence quote"},
   "agent.tool.evidence-verify": {
     "compact": "Verify",
     "full": "Verify evidence note receipts"

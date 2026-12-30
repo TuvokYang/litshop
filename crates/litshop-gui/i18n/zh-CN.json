@@ -10161,6 +10161,7 @@
     "full": "草稿包含无效修改，不能保存"
   },
   "agent.tool.evidence-add": {"compact": "证据", "full": "添加经审核的证据笔记"},
+  "agent.tool.evidence-quote": {"compact": "引文", "full": "读取已核验历史证据引文"},
   "agent.tool.evidence-verify": {
     "compact": "核验",
     "full": "核验笔记证据凭证"
