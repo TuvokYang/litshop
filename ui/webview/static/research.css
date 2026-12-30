@@ -1,0 +1,53 @@
+/* Shared WebView overrides only document/host sizing and final approved
+   research alignment. Base controls, tokens and overlays come from gallery.css. */
+html,body{width:100%;height:100%;margin:0;overflow:hidden;background:var(--surface)}
+body{display:flex;flex-direction:column}
+#workspace{width:100%;min-width:0;min-height:0;flex:1;display:flex;flex-direction:column}
+.fixture-mark{height:27px;flex:none;padding:4px 12px;font-size:12px;color:var(--muted);border-bottom:1px solid var(--line);background:var(--app)}
+.research-view.mock-chat{width:100%;max-width:none;height:100%;min-height:0;min-width:0;border:0;border-radius:0;background:var(--surface)}
+.research-view .task-head{flex:none;box-sizing:border-box;max-width:780px;width:calc(100% - 24px)}
+.research-view .task-title{min-width:0}
+.research-view .task-text-trigger{min-width:0;text-overflow:ellipsis;overflow:hidden;white-space:nowrap}
+.research-view .summary-overview{padding:4px 0 6px;color:var(--muted);font-size:12px;max-height:80px;overflow:auto;white-space:pre-wrap}
+.research-view .conversation-pane{box-sizing:border-box;max-width:780px;width:calc(100% - 24px);min-height:0;flex:1;position:relative}
+.research-view .conversation{min-width:0;display:flex;flex-direction:column;gap:14px;padding:12px 0;flex:1;overflow:auto;min-height:0;scrollbar-gutter:stable}
+.research-view .message{box-sizing:border-box;min-width:0;font-size:14px;line-height:1.65;overflow-wrap:anywhere;white-space:pre-wrap}
+.research-view .message.human{max-width:70%;align-self:flex-end}
+.research-view .message.api-result{max-width:90%;align-self:flex-end;padding:7px 12px;border-radius:7px;background:var(--app)}
+.research-view .message.agent{max-width:100%;align-self:stretch;display:flex;gap:8px}
+.research-view .message-body{min-width:0;flex:1;white-space:pre-wrap}
+.research-view .message.agent>.glyph{height:18px;width:18px;margin-top:3px}
+.research-view .glyph{width:16px;height:16px;display:inline-block;flex:none;vertical-align:middle}
+.research-view .task-title>.glyph{width:18px;height:18px}
+:root[data-theme=dark] .research-view .glyph{filter:invert(1)}
+.research-view .progress-overlay,.research-view .task-detail{position:absolute;inset:0 0 auto;max-height:100%;overflow:auto;z-index:8;border:1px solid var(--line);border-top:0;border-radius:0 0 8px 8px;background:var(--surface);box-shadow:var(--shadow);padding:8px 12px;box-sizing:border-box}
+.progress-table{width:100%;border-collapse:collapse;text-align:left;font-size:12px;font-variant-numeric:tabular-nums}
+.progress-table th,.progress-table td{padding:6px 4px;border-bottom:1px solid var(--line);white-space:nowrap}
+.progress-table th{font-size:11px;font-weight:500;color:var(--muted)}
+.progress-table td:first-child{white-space:normal;min-width:120px;width:100%}
+.progress-label{display:flex;align-items:center;gap:6px;overflow-wrap:anywhere}
+.progress-table .active-time{text-align:right;color:var(--muted)}
+.progress-table .todo-invalidated .progress-text{text-decoration:line-through;color:var(--muted)}
+.progress-table .todo-running .todo-dot{background:#39805b}
+.progress-table .todo-failed .todo-dot{background:var(--danger)}
+.progress-table .todo-pending .todo-dot{background:var(--warn)}
+.progress-table .invalid-reason{display:block;color:var(--muted);margin-left:22px}
+.research-view .composer-shell,.research-view .queuepanel{width:calc(100% - 24px);max-width:780px;flex-shrink:0;box-sizing:border-box;min-width:0}
+.research-view .composer-shell .composer{width:100%;box-sizing:border-box;flex:none;min-height:0}
+.research-view .composer textarea{height:72px;min-height:72px;max-height:144px;flex-shrink:0;box-sizing:border-box}
+.research-view .composer-toolbar{display:flex;align-items:center;gap:2px;flex-shrink:0;height:32px}
+.research-view .composer-toolbar .meta-control,.research-view .composer-toolbar .iconbtn{height:32px;min-height:32px}
+.research-view .composer-toolbar .wide-value{max-width:145px;overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.research-view .composer-toolbar .narrow-value{display:none}
+.research-view .quota-text{white-space:nowrap;font-size:12px;color:var(--muted);font-variant-numeric:tabular-nums;padding:0 3px}
+.research-view .queue-select{font-size:12px;max-width:104px;height:26px;border:0;background:transparent;color:var(--muted)}
+.research-view .queue-row{display:flex;align-items:center;gap:6px;min-width:0}
+.research-view .queued-text{overflow:hidden;text-overflow:ellipsis;white-space:nowrap;flex:1}
+.research-view .attachments{display:flex;gap:6px;overflow-x:auto}
+.research-view .chip{display:flex;align-items:center;gap:3px;border:1px solid var(--line);border-radius:6px;white-space:nowrap}
+.research-view .artifact-file{display:block;text-align:left;padding:4px 8px;font-size:12px;background:var(--app);border:0;border-radius:4px}
+.research-view .permission-card{border:1px solid var(--line);border-radius:7px;padding:10px 12px;align-self:stretch;min-width:0}
+.research-view .permission-card p{font-size:13px;white-space:pre-wrap;overflow-wrap:anywhere;margin:6px 0 8px}
+.research-view .permission-card .inline{justify-content:flex-end;flex-wrap:wrap}
+.research-view .policy-panel{position:absolute;inset:auto 0 calc(100% + 4px);z-index:15;background:var(--surface)}
+@media(max-width:880px){.research-view .composer-toolbar .meta-control .wide-value{display:none}.research-view .composer-toolbar .meta-control .narrow-value{display:inline-flex!important}.research-view .composer-toolbar .meta-control{width:28px;padding:0}}

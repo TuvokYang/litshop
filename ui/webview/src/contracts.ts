@@ -1,0 +1,89 @@
+// Presentation/intent contract, not an RPC or a grant. Host is authoritative.
+export type Role='coordinator'|'executor'|'verifier'|'writer'|'reviewer';
+export type TodoState='pending'|'running'|'done'|'invalidated'|'failed';
+export type QueueWhen='next_turn'|'after_completion';
+export type PermissionMode='manual'|'scoped_auto'|'reviewer';
+export type Operation='read'|'edit'|'delete'|'execute'|'external'|'network';
+export interface WorkspaceFileRef { workspaceId:string; generation:number; relativePath:string; sha256?:string }
+export interface TodoRow { id:string; title:string; status:TodoState; startMs?:number; endMs?:number; elapsedMs?:number; toolCalls?:number; rounds?:number; reason?:string }
+export interface ConversationItem { id:string; kind:'user'|'coordinator_input'|'assistant'|'api_result'|'report'|'tool'; text:string; role?:Role; file?:WorkspaceFileRef }
+export interface ContextUsage { used:number; size:number; systemPrompt?:number; conversation?:number; tools?:number; mcp?:number }
+export interface Statistics { read?:number; write?:number; readCache?:number; writeCache?:number; rounds?:number; toolCalls?:number; averageTps?:number; peakTps?:number; cacheHitPercent?:number; rpm?:number; context?:ContextUsage; quotaRemainingPercent?:number; balance?:{amount:number; currency:string} }
+export interface Choice { id:string; label:string }
+export interface ChoiceGroup { currentId?:string; choices:Choice[] }
+export interface PermissionPolicy { mode:PermissionMode; allowedModes:PermissionMode[]; rows:{ operation:Operation; inside:boolean; outside:boolean; editable:boolean }[] }
+export interface PendingPermission { id:string; title:string; description?:string; options:{id:string; label:string}[] }
+export interface QueueEntry { id:string; text:string; when:QueueWhen }
+export interface ResearchSnapshot {
+  projectId:string; taskId:string; revision:number; taskTitle:string; taskPrompt?:string; summary?:{title:string;overview:string;committedAtMs:number};
+  role?:Role; status:'pending'|'running'|'completed'|'failed'|'cancelled'; todos:TodoRow[]; messages:ConversationItem[];
+  canSend:boolean; canStop:boolean; canAttach:boolean; queueModes:QueueWhen[]; queue:QueueEntry[]; attachments:WorkspaceFileRef[];
+  agents?:ChoiceGroup; models?:ChoiceGroup; thinking?:ChoiceGroup; policy?:PermissionPolicy; pendingPermission?:PendingPermission; stats?:Statistics;
+  submissionResult?:{requestId:string; accepted:boolean};
+}
+export type Command=
+ | {kind:'submit'; text:string; when?:QueueWhen}
+ | {kind:'stop'}
+ | {kind:'pick_attachment'}
+ | {kind:'remove_attachment'; file:WorkspaceFileRef}
+ | {kind:'open_file'; file:WorkspaceFileRef}
+ | {kind:'choose'; field:'agent'|'model'|'thinking'; id:string}
+ | {kind:'set_mode'; mode:PermissionMode}
+ | {kind:'set_policy'; operation:Operation; scope:'inside'|'outside'; enabled:boolean}
+ | {kind:'answer_permission'; requestId:string; optionId:string}
+ | {kind:'remove_queue'; entryId:string};
+export interface CommandEnvelope { version:1; type:'research.intent'; projectId:string; taskId:string; expectedRevision:number; requestId:string; command:Command }
+export interface ResearchHost { send(intent:CommandEnvelope):void }
+export type HostMessage={version:1;type:'research.snapshot';snapshot:ResearchSnapshot}|{version:1;type:'research.clear'};
+const isRecord=(v:unknown):v is Record<string,unknown> => !!v&&typeof v==='object'&&!Array.isArray(v);
+const validText=(v:unknown,limit=65536):v is string=>typeof v==='string'&&v.length<=limit&&!v.includes('\0');
+const id=(v:unknown):v is string=>typeof v==='string'&&/^[A-Za-z0-9_.:-]{1,128}$/.test(v);
+const uint=(v:unknown):v is number=>typeof v==='number'&&Number.isSafeInteger(v)&&v>=0;
+const finite=(v:unknown):v is number=>typeof v==='number'&&Number.isFinite(v)&&v>=0;
+const opt=(v:unknown,test:(x:unknown)=>boolean)=>v===undefined||test(v);
+const enums=<T extends string>(choices:readonly T[],v:unknown):v is T=>typeof v==='string'&&(choices as readonly string[]).includes(v);
+const roles=['coordinator','executor','verifier','writer','reviewer'] as const;
+const modes=['manual','scoped_auto','reviewer'] as const;
+const operations=['read','edit','delete','execute','external','network'] as const;
+const queueModes=['next_turn','after_completion'] as const;
+const array=(v:unknown,cap:number,test:(x:unknown)=>boolean):v is unknown[]=>Array.isArray(v)&&v.length<=cap&&v.every(test);
+const optionalNumber=(obj:Record<string,unknown>,fields:string[],test:(v:unknown)=>boolean=uint)=>fields.every(k=>opt(obj[k],test));
+const choices=(v:unknown):v is ChoiceGroup=>isRecord(v)&&opt(v.currentId,id)&&array(v.choices,128,c=>isRecord(c)&&id(c.id)&&validText(c.label,256));
+// A portable relative identifier, never a URL or resolved absolute path.
+// NFC/NFKC are validation fences only: do not rewrite opaque file spellings.
+export function isWorkspaceRelativePath(path:unknown):path is string{
+  if(typeof path!=='string'||!path||path.length>1024||new TextEncoder().encode(path).length>1024)return false;
+  const parts=path.split('/');
+  if(parts.length>32)return false;
+  const safe=(p:string)=>!!p&&p!=='.'&&p!=='..'&&!/[^\S ]|[\\:\u0000-\u001f\u007f<>"|?*]/.test(p)&&!/[ .]$/.test(p)
+    &&!p.includes('/')&&!/%(?:2e|2f|5c|3a|00)/i.test(p)&&p.toLowerCase()!=='.litshop-workspace'
+    &&!/^(?:CON|PRN|AUX|NUL|CONIN\$|CONOUT\$|(?:COM|LPT)[1-9¹²³])(?:\.|$)/i.test(p)
+    &&new TextEncoder().encode(p).length<=255;
+  return parts.every(p=>safe(p)&&safe(p.normalize('NFKC')));
+}
+export function isWorkspaceFileRef(v:unknown):v is WorkspaceFileRef{
+  return isRecord(v)&&Object.keys(v).every(k=>['workspaceId','generation','relativePath','sha256'].includes(k))&&typeof v.workspaceId==="string"&&/^[A-Za-z0-9_-]{1,128}$/.test(v.workspaceId)&&uint(v.generation)&&v.generation>0&&isWorkspaceRelativePath(v.relativePath)&&opt(v.sha256,x=>typeof x==='string'&&/^[0-9a-f]{64}$/.test(x));
+}
+const todo=(x:unknown)=>isRecord(x)&&id(x.id)&&validText(x.title,4096)&&enums(['pending','running','done','invalidated','failed'],x.status)&&optionalNumber(x,['startMs','endMs','elapsedMs','toolCalls','rounds'])&&opt(x.reason,y=>validText(y,4096));
+const item=(x:unknown)=>isRecord(x)&&id(x.id)&&enums(['user','coordinator_input','assistant','api_result','report','tool'],x.kind)&&validText(x.text)&&opt(x.role,y=>enums(roles,y))&&opt(x.file,isWorkspaceFileRef);
+const stats=(x:unknown)=>isRecord(x)&&optionalNumber(x,['read','write','readCache','writeCache','rounds','toolCalls'])&&optionalNumber(x,['averageTps','peakTps','cacheHitPercent','rpm','quotaRemainingPercent'],finite)
+ &&opt(x.balance,y=>isRecord(y)&&finite(y.amount)&&typeof y.currency==='string'&&/^[A-Z]{3}$/.test(y.currency))
+ &&opt(x.context,y=>isRecord(y)&&uint(y.used)&&uint(y.size)&&y.size>0&&optionalNumber(y,['systemPrompt','conversation','tools','mcp']));
+const policy=(x:unknown)=>isRecord(x)&&enums(modes,x.mode)&&array(x.allowedModes,3,y=>enums(modes,y))&&array(x.rows,6,y=>isRecord(y)&&enums(operations,y.operation)&&typeof y.inside==='boolean'&&typeof y.outside==='boolean'&&typeof y.editable==='boolean');
+export function decodeHostMessage(value:unknown):HostMessage|undefined{
+  if(!isRecord(value)||value.version!==1)return undefined;
+  if(value.type==='research.clear')return {version:1,type:'research.clear'};
+  if(value.type!=='research.snapshot'||!isRecord(value.snapshot))return undefined;
+  const s=value.snapshot;
+  if(!id(s.projectId)||!id(s.taskId)||!uint(s.revision)||!validText(s.taskTitle,4096)||!opt(s.taskPrompt,x=>validText(x))
+    ||!opt(s.role,x=>enums(roles,x))||!enums(['pending','running','completed','failed','cancelled'],s.status)
+    ||!opt(s.summary,x=>isRecord(x)&&validText(x.title,4096)&&validText(x.overview,8192)&&uint(x.committedAtMs))
+    ||!array(s.todos,256,todo)||!array(s.messages,1024,item)||typeof s.canSend!=='boolean'||typeof s.canStop!=='boolean'||typeof s.canAttach!=='boolean'
+    ||!array(s.queueModes,2,x=>enums(queueModes,x))||!array(s.queue,64,x=>isRecord(x)&&id(x.id)&&validText(x.text)&&enums(queueModes,x.when))||!array(s.attachments,16,isWorkspaceFileRef)
+    ||!opt(s.agents,choices)||!opt(s.models,choices)||!opt(s.thinking,choices)||!opt(s.policy,policy)||!opt(s.stats,stats)
+    ||!opt(s.submissionResult,x=>isRecord(x)&&id(x.requestId)&&typeof x.accepted==='boolean')||!opt(s.pendingPermission,x=>isRecord(x)&&id(x.id)&&validText(x.title,4096)&&opt(x.description,y=>validText(y,8192))&&array(x.options,16,y=>isRecord(y)&&id(y.id)&&validText(y.label,128))))return undefined;
+  const typed=s as unknown as ResearchSnapshot;
+  if(typed.messages.reduce((n,m)=>n+m.text.length,0)+typed.queue.reduce((n,m)=>n+m.text.length,0)>4*1024*1024)return undefined;
+  return {version:1,type:'research.snapshot',snapshot:typed};
+}
+export function formatTokens(v:number):string{const [n,suffix]=v>=1_000_000?[v/1_000_000,'M']:v>=1000?[v/1000,'K']:[v,''];return n.toFixed(2)+suffix}
