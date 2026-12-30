@@ -170,3 +170,16 @@ fn close(m:&mut SessionManager,id:&str){
  assert_eq!(disk["entries"][0]["state"]["stopped"]["turn"],q.turn);
  close(&mut m,id);
 }
+
+#[test]fn queue_cannot_be_rebound_to_another_project_or_revision(){
+ use litshop_plugins::turn_transcript::TranscriptScope;
+ let root=tempfile::tempdir().unwrap();let mut m=SessionManager::new();let id="project-queue";
+ m.open_new(id.into(),profile().review().unwrap(),vec![],true,|_|None).unwrap();
+ let transcript=TranscriptScope{project_id:Some("research-a".into()),project_revision:Some(1),task_id:None,task_attempt_id:None};
+ m.bind_transcript_scope(id,&transcript).unwrap();wait(&m,id,|s|s.phase==SessionPhase::Ready);
+ let scope=QueueScope{project_id:transcript.project_id.clone(),project_revision:Some(1),..Default::default()};
+ m.configure_queue(id,&root.path().join("queues"),scope.clone()).unwrap();
+ assert!(m.configure_queue(id,&root.path().join("other"),QueueScope{project_id:Some("research-b".into()),..scope.clone()}).is_err());
+ assert!(m.configure_queue(id,&root.path().join("other"),QueueScope{project_revision:Some(2),..scope}).is_err());
+ close(&mut m,id);
+}

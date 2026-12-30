@@ -1312,19 +1312,22 @@ impl AgentWindow{
                 }
                 if !c.response.is_empty(){c.messages.push((false,std::mem::take(&mut c.response)));}
                 c.activity.finish_native();c.turn=None;c.last_completed_normal_turn=completed_normally;changed=true;
-                if let Some(completed)=completed_normally.filter(|_|c.xml_pending.is_none()&&c.xml_result.is_none()&&c.xml_worker.is_none()
-                    &&c.transcript_bytes()<=MAX_TRANSCRIPT_BYTES-512*1024
-                    &&(c.research_mode==ResearchMode::None||c.research_lease.as_ref().is_some_and(|lease|lease.authorized()))){
+                if completed_normally.is_none()&&c.xml_worker.is_none()&&c.xml_pending.is_none()&&c.xml_result.is_none()&&self.manager.queue_status(&c.id).is_some(){let _=self.manager.pause_queue(&c.id);}
+            }
+            // An XML complete report arrives on the tool worker, after the
+            // original physical turn has left c.turn. Use the actor's exact
+            // logical boundary for BOTH native and XML paths.
+            if !busy&&c.xml_pending.is_none()&&c.xml_result.is_none()&&c.xml_worker.is_none()&&c.transcript_bytes()<=MAX_TRANSCRIPT_BYTES-512*1024 {
+                if let Some(completed)=c.last_completed_normal_turn.filter(|t|self.manager.can_dispatch_after(&c.id,*t)){
                     if self.manager.queue_status(&c.id).is_some_and(|q|!q.paused&&q.entries.iter().any(|e|matches!(e.state,litshop_plugins::acp_queue::QueueEntryState::Pending))){
-                        if renew_completed_xml_attempt(c).is_err(){let _=self.manager.pause_queue(&c.id);self.error=Some(i18n::text("agent.queue.paused").into());}
-                        else{match self.manager.dispatch_queued_after(&c.id,completed,&queue_scope(c)){
-                            Ok(Some(dispatch))=>{c.messages.push((true,dispatch.display));c.turn=Some(dispatch.turn);busy=true;c.scroll.request_tail();},
-                            Ok(None)=>{},
-                            Err(_)=>{let _=self.manager.pause_queue(&c.id);self.error=Some(i18n::text("agent.queue.paused").into());},
+                        if c.research_mode!=ResearchMode::None&&!c.research_lease.as_ref().is_some_and(|l|l.authorized())||renew_completed_xml_attempt(c).is_err(){
+                            let _=self.manager.pause_queue(&c.id);
+                        }else{match self.manager.dispatch_queued_after(&c.id,completed,&queue_scope(c)){
+                            Ok(Some(dispatch))=>{c.messages.push((true,dispatch.display));c.turn=Some(dispatch.turn);busy=true;changed=true;c.scroll.request_tail();},
+                            Ok(None)=>{},Err(_)=>{let _=self.manager.pause_queue(&c.id);self.error=Some(i18n::text("agent.queue.paused").into());},
                         }}
                     }
-                }else if c.xml_worker.is_none()&&c.xml_pending.is_none()&&c.xml_result.is_none()&&self.manager.queue_status(&c.id).is_some(){let _=self.manager.pause_queue(&c.id);}
-
+                }
             }
             if matches!(status.phase,SessionPhase::Closed|SessionPhase::Failed|SessionPhase::Closing) && c.research_lease.is_some(){
                 let _=self.manager.pause_queue(&c.id);self.workspace_reviews.deny_session(&format!("Research {}",c.id));c.revoke_research();changed=true;

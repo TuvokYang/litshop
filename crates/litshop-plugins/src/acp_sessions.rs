@@ -1173,6 +1173,9 @@ impl SessionManager{
     /// Called only after the presentation has integrated this exact terminal
     /// turn. This is an acknowledgement, not a new permission. No next-round
     /// injection is inferred from ACP streaming, since none was negotiated.
+    pub fn can_dispatch_after(&self,id:&str,turn:u64)->bool{
+        self.entries.get(id).and_then(|e|e.shared.lock().ok()).is_some_and(|s|s.runtime_idle()&&!s.cancel_requested&&s.logical.can_advance(turn)&&s.status.completed_turn==Some(turn)&&s.last_turn.as_ref().is_some_and(|t|t.turn==turn&&t.result.stop_reason=="end_turn"))
+    }
     pub fn dispatch_queued_after(&self,id:&str,completed_turn:u64,scope:&QueueScope)->Result<Option<QueueDispatch>>{
         let entry=self.entries.get(id).context("unknown conversation")?;let mut s=entry.shared.lock().unwrap();
         if !s.logical.can_advance(completed_turn)||!s.runtime_idle()||s.cancel_requested||s.status.completed_turn!=Some(completed_turn)||s.last_turn.as_ref().is_none_or(|t|t.turn!=completed_turn||t.result.stop_reason!="end_turn"){return Ok(None);}
