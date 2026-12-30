@@ -24,7 +24,7 @@ struct ProfileRegistryChanged;
 impl gpui::Global for ProfileRegistryChanged {}
 
 #[derive(Default)]
-struct SettingsWindows(BTreeMap<u64,gpui::AnyWindowHandle>);
+struct SettingsWindows(BTreeMap<(u64,bool),gpui::AnyWindowHandle>);
 impl gpui::Global for SettingsWindows {}
 
 const MAX_TRANSCRIPT_BYTES:usize=2*1024*1024;
@@ -505,6 +505,7 @@ pub(super) struct AgentWindow{
     conversations:BTreeMap<String,Conversation>,
     active:String,
     config_open:bool,
+    add_profile_dialog:bool,
     form:ProfileForm,
     settings_page:SettingsPage,
     profile_search:Entity<InputState>,
@@ -573,9 +574,9 @@ impl AgentWindow{
             #[cfg(target_os="linux")] verification:None,
             #[cfg(target_os="linux")] managed_root_form:None,catalog:catalog_ui::CatalogUi::default(),project_ui:study_project_ui::ProjectUi::entry(!explicit_settings),scheduler_ui:study_scheduler_ui::SchedulerUi::default(),registry,registry_error,
             conversations:BTreeMap::from([(initial_id.clone(),conversation)]),active:initial_id,
-            config_open:explicit_settings,form,settings_page:SettingsPage::Connection,profile_search,_profile_search_subscription:profile_search_subscription,profile_probes:BTreeMap::new(),settings_notice:None,floating,embedded:false,caption_minimizable:!floating,sidebar_collapsed:floating,error:None,review:None,launch_review_job:None,auth_tx,auth_rx,auth_pending:VecDeque::new(),closing:Arc::new(AtomicBool::new(false)),reviewed_history:None,test_review:false,test_return:None,closing_conversations:BTreeSet::new()};
+            config_open:explicit_settings,add_profile_dialog:false,form,settings_page:SettingsPage::Connection,profile_search,_profile_search_subscription:profile_search_subscription,profile_probes:BTreeMap::new(),settings_notice:None,floating,embedded:false,caption_minimizable:!floating,sidebar_collapsed:floating,error:None,review:None,launch_review_job:None,auth_tx,auth_rx,auth_pending:VecDeque::new(),closing:Arc::new(AtomicBool::new(false)),reviewed_history:None,test_review:false,test_return:None,closing_conversations:BTreeSet::new()};
         this.catalog.opened();
-        if !explicit_settings {
+        {
             cx.observe_global::<ProfileRegistryChanged>(|this,cx|{
                 // The settings window owns its draft. Refresh only the picker's registry;
                 // never retarget a running session or replace the current conversation.
@@ -1563,7 +1564,7 @@ impl AgentWindow{
                         let weak=weak.clone();
                         menu=menu.item(PopupMenuItem::new(i18n::compact("agent.add-agent")).on_click(move|_,window,cx|{
                             let _=weak.update(cx,|this,cx|{
-                                let r=this.open_settings(window,cx);
+                                let r=open_agent_add_owned(this.library_root.clone(),window,cx);
                                 this.report(r,cx);
                             });
                         }));
@@ -1931,13 +1932,14 @@ impl Render for AgentWindow{
         let body=if project_visible{self.render_study_projects(cx)}else if !self.auth_pending.is_empty(){self.render_auth(cx)}else if let Some((_,_,text,token))=&self.review{self.render_review(text,token,cx)}
                  else if self.active_launch_review(){self.render_pending_launch_review(cx)}
                  else if self.config_open&&self.catalog.has_dialog(){self.render_catalog_dialog(cx)}
+                 else if self.add_profile_dialog{self.render_add_agent_picker(cx)}
                  else if self.config_open{self.render_config(f32::from(window.viewport_size().width)<760.,cx)}else if self.conversations.get(&self.active).is_some_and(|c|c.xml_pending.is_some()||c.xml_result.is_some()||c.xml_worker.is_some()){self.render_xml(cx)}else{
                      #[cfg(target_os="linux")] {if self.managed_root_form.is_some(){self.render_managed_root(cx)}else if self.verification.is_some(){self.render_verification(cx)}else{self.render_chat(window,cx)}}
                      #[cfg(not(target_os="linux"))] {self.render_chat(window,cx)}
                  };
         let shell=div().size_full().min_h_0().bg(rgb(0xFFFFFF)).flex().flex_col()
          .children((!self.embedded).then(||crate::window_chrome::standalone_header(window,
-            format!("litshop · {}",i18n::text("agent.name")),self.caption_minimizable,true)))
+            format!("litshop · {}",i18n::text(if self.add_profile_dialog{"agent.add-agent"}else if self.config_open{"agent.config"}else{"agent.name"})),self.caption_minimizable,true)))
          .children(crate::file_picker::active(window).then(||div().px_2().py_1().flex().items_center().justify_between()
             .child(muted(crate::file_picker::cancel_label()))
             .children(crate::file_picker::manual_available(window).then(||button("agent-manual-native-picker",crate::file_picker::manual_action()).on_click(cx.listener(|_,_,window,cx|{
@@ -2014,43 +2016,49 @@ pub(super) fn open_floating_agent_window_with_control(source:String,library_root
 }
 pub(super) fn open_agent_config(library_root:PathBuf,cx:&mut App)->Result<()>{open_window(false,String::new(),library_root,true,None,None,None,ResearchContext::default(),cx)}
 pub(super) fn open_agent_config_owned(library_root:PathBuf,parent:&Window,cx:&mut App)->Result<()>{
+    open_agent_settings_surface(library_root,parent,false,cx)
+}
+pub(super) fn open_agent_add_owned(library_root:PathBuf,parent:&Window,cx:&mut App)->Result<()>{
+    open_agent_settings_surface(library_root,parent,true,cx)
+}
+fn open_agent_settings_surface(library_root:PathBuf,parent:&Window,adding:bool,cx:&mut App)->Result<()>{
     // Linux's native transient owner is selected from the focused window.
     // Keep this Agent settings child modeless: it must not obstruct an
     // unrelated external research authorization arriving in the Workbench.
     #[cfg(any(target_os="linux",target_os="freebsd"))]
     anyhow::ensure!(cx.active_window().is_some_and(|h|h.window_id()==parent.window_handle().window_id()),"Agent settings requires its focused owner window");
-    let parent_id=parent.window_handle().window_id().as_u64();
+    let parent_id=(parent.window_handle().window_id().as_u64(),adding);
     let existing=cx.try_global::<SettingsWindows>().and_then(|g|g.0.get(&parent_id)).copied();
     if let Some(handle)=existing {
         if handle.update(cx,|_,window,_|window.activate_window()).is_ok(){return Ok(());}
     }
     let owner=owned_window::Owner::capture(parent)?;
     let display=parent.display(cx).map(|d|d.id());
-    let handle=open_window_handle(false,String::new(),library_root,true,Some(owner),display,None,ResearchContext::default(),cx)?;
+    let handle=open_window_handle(false,String::new(),library_root,true,adding,Some(owner),display,None,ResearchContext::default(),cx)?;
     let live=cx.windows();
     let map=&mut cx.default_global::<SettingsWindows>().0;
     map.retain(|_,v|live.contains(v));map.insert(parent_id,handle);Ok(())
 }
 
 fn open_window(floating:bool,source:String,library_root:PathBuf,config_open:bool,owner:Option<owned_window::Owner>,display:Option<gpui::DisplayId>,control:Option<litshop_research::ResearchHost>,context:ResearchContext,cx:&mut App)->Result<()>{
-    open_window_handle(floating,source,library_root,config_open,owner,display,control,context,cx).map(|_|())
+    open_window_handle(floating,source,library_root,config_open,false,owner,display,control,context,cx).map(|_|())
 }
-fn open_window_handle(floating:bool,source:String,library_root:PathBuf,config_open:bool,owner:Option<owned_window::Owner>,display:Option<gpui::DisplayId>,control:Option<litshop_research::ResearchHost>,context:ResearchContext,cx:&mut App)->Result<gpui::AnyWindowHandle>{
-    let bounds=Bounds::centered(display,if config_open{size(px(780.),px(560.))}else if floating{size(px(580.),px(680.))}else{size(px(1024.),px(760.))},cx);
+fn open_window_handle(floating:bool,source:String,library_root:PathBuf,config_open:bool,adding:bool,owner:Option<owned_window::Owner>,display:Option<gpui::DisplayId>,control:Option<litshop_research::ResearchHost>,context:ResearchContext,cx:&mut App)->Result<gpui::AnyWindowHandle>{
+    let bounds=Bounds::centered(display,if adding{size(px(560.),px(440.))}else if config_open{size(px(780.),px(560.))}else if floating{size(px(580.),px(680.))}else{size(px(1024.),px(760.))},cx);
     let caption_minimizable=!floating&&owner.is_none();
     let show_owned_after_binding=cfg!(windows)&&owner.is_some();
     let handle=cx.open_window(WindowOptions{
         window_bounds:Some(WindowBounds::Windowed(bounds)),
-        window_min_size:Some(size(px(480.),px(520.))),
+        window_min_size:Some(if adding{size(px(400.),px(320.))}else{size(px(480.),px(520.))}),
         kind:if floating||owner.is_some(){gpui::WindowKind::Floating}else{gpui::WindowKind::Normal},
         display_id:display,
         focus:!floating&&!show_owned_after_binding,
         show:!show_owned_after_binding,
         is_minimizable:caption_minimizable,
-        titlebar:Some(crate::window_chrome::titlebar(format!("litshop · {}",i18n::text("agent.name")))),
+        titlebar:Some(crate::window_chrome::titlebar(format!("litshop · {}",i18n::text(if adding{"agent.add-agent"}else if config_open{"agent.config"}else{"agent.name"})))),
         app_id:Some("org.litshop.desktop.agent".into()),..Default::default()
     },move|window,cx|{
-        let view=cx.new(|cx|{let mut v=AgentWindow::new(floating,source,library_root,config_open,window,cx);v.caption_minimizable=caption_minimizable;v.research_control=control;v.research_context=context;v});
+        let view=cx.new(|cx|{let mut v=AgentWindow::new(floating,source,library_root,config_open,window,cx);v.add_profile_dialog=adding;if adding{v.reset_profile_form(None,window,cx);}v.caption_minimizable=caption_minimizable;v.research_control=control;v.research_context=context;v});
         let closing_view=view.downgrade();
         window.on_window_should_close(cx,move|_,cx|{
             closing_view.update(cx,|view,cx|{
