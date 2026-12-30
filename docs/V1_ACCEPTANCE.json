@@ -832,7 +832,8 @@
         "Alpha23 final Windows GNU x64 locked cross-build reduced optimization and complete independently pinned 40-member runtime closure with per-member SHA-256 plus PE GUI2/CLI3 Common Controls v6 passed. Redistribution review held; native PDF/media load and physical Windows execution remain unverified.",
         "Alpha24 failed performance experiment reverted after paired tests; final same-source timing sanity was inconclusive. Windows GNU x64 locked cross-build, pinned 40-member closure, PE GUI2/CLI3 Common Controls v6 verified; no native Windows run or 10x claim.",
         "Alpha25 final locked Linux CLI/GUI and reduced-optimization Windows GNU x64 cross-build passed, pinned runtime40/PE GUI2/CLI3/Common Controls v6 verified; native Windows and redistribution review pending. Slower experimental metadata batch rejected; final source/data/search parity passed, no established overall speedup or 10x claim.",
-        "Alpha26 final ordinary locked Linux GUI/CLI passed; precision profile and rejected cache experiment exact correctness and ten controlled imports, 35 paired query sets passed. No general speed improvement claim. Physical Windows acceptance remains open."
+        "Alpha26 final ordinary locked Linux GUI/CLI passed; precision profile and rejected cache experiment exact correctness and ten controlled imports, 35 paired query sets passed. No general speed improvement claim. Physical Windows acceptance remains open.",
+        "Alpha26 final Windows GNU x64 locked cross-link with reduced optimization, all 40 pinned runtime members, GUI PE2/CLI PE3/Common Controls v6 passed. Native Windows and redistribution review remain pending."
       ]
     }
   ]
