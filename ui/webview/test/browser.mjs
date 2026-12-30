@@ -30,6 +30,12 @@ try{
   const bounds=await evaluate(`(()=>{const c=document.querySelector('.conversation'),u=c.querySelector('[data-kind="coordinator_input"]'),a=c.querySelector('[data-kind="api_result"]'),i=document.querySelector('textarea');return {column:c.clientWidth,user:u.offsetWidth,api:a.offsetWidth,input:i.offsetHeight,fixture:document.body.textContent.includes('合成测试数据')}})()`);
   assert.ok(bounds.column<=780&&bounds.user<=bounds.column*.70+2&&bounds.api<=bounds.column*.90+2&&bounds.input>=72&&bounds.fixture,JSON.stringify(bounds));
   await capture('desktop.png');
+  // Only the labeled fixture supplies a simulated native handle. No URI or
+  // actual filesystem is used by the WebView.
+  await evaluate("document.querySelector('[aria-label=\"预览 results/method-check.md\"]').click()");
+  await wait("document.querySelector('.permission-card')?.textContent.includes('仅验收宿主意图')");
+  await evaluate("document.querySelector('.permission-card button').click()");await wait("!document.querySelector('.permission-card')");
+
   const rect=await evaluate("document.querySelector('.composer-shell').getBoundingClientRect().y");
   await evaluate("document.querySelector('[aria-label=研究进度]').click()");
   await wait("!!document.querySelector('.progress-overlay .progress-table')");
@@ -53,6 +59,7 @@ try{
   const readonlySnapshot={projectId:'test-project',taskId:'test-project',revision:1,taskTitle:'研究',status:'pending',todos:[{id:'todo-a',title:'核对方法',status:'invalidated',invalidatedMs:2000,effectiveWork:{coverage:'partial',measuredMs:1000,observedIntervals:1,clockEpochs:1,agentTimeUnknown:true}}],messages:[],canSend:false,canStop:false,canAttach:false,queueModes:[],queue:[],attachments:[],progress:{selection:'project',projectTitle:'研究',taskCounts:{done:1,total:2},todoCounts:{done:1,total:4},transcriptAvailable:false,canSelectTask:true,tasks:[{id:'x',title:'子任务',status:'interrupted',todoCounts:{done:1,total:2}}]}};
   assert.equal(await evaluate(`(async()=>{const {ResearchView}=await import('./research-view.js');const root=document.getElementById('workspace');window.testIntents=[];const v=new ResearchView(root,{send:i=>window.testIntents.push(i)});return v.applyHostMessage({version:1,type:'research.snapshot',snapshot:${JSON.stringify(readonlySnapshot)}})})()`),true);
   const read=await evaluate("({content:document.querySelector('.recorded-progress').textContent,composer:!!document.querySelector('.composer-shell'),messages:document.querySelectorAll('.message').length})");
+  assert.equal(await evaluate("document.querySelectorAll('.artifact-receipt-row button').length"),0);
   assert.ok(read.content.includes('中断')&&read.content.includes('失效')&&read.content.includes('1/4')&&read.content.includes('（部分）')&&!read.composer&&!read.messages,JSON.stringify(read));
   await evaluate("document.querySelector('.projection-task-tree button').click()");assert.equal(await evaluate("window.testIntents[0].command.taskId"),'x');await capture('readonly-progress.png');
 

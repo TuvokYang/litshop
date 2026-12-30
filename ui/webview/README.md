@@ -47,3 +47,35 @@ A latest recorded turn is not total/live statistics; token basis and actual
 provider/native counts are retained. Missing fields are not inferred. A bounded
 page is not represented as the full set: use host aggregate counts and hasMore
 flags. These are presentation types, not a separate task store or runtime.
+
+## Receipt-based artifact actions
+The shared component does not implement another source editor, PDF viewer, HTML
+iframe or browser. VS Code opens a verified artifact in its existing native
+editor/preview; another native host may use its already-existing artifact dock.
+Present metadata via `ArtifactRef`: exact canonical durable receipt UUID,
+current project ID, opaque workspace ID, positive generation, validated portable
+relative path and mandatory SHA-256. A document handle is a host-issued opaque
+session capability, not a URI or resolved local path. Metadata without a handle
+or live capability is a non-actionable row. Legacy `message.file` and attachment
+path labels are plain text, not arbitrary file open commands.
+
+The host advertises **actual** per-kind modes in `artifactCapabilities` and issues
+modes for each receipt independently. The renderer shows only their intersection.
+An artifact click emits `open_artifact` with exact published receipt and
+`open` (read-only native open) or `preview`. `matchArtifactIntent` is a first
+layer for host adapters: exact project/task/revision/current row, digest,
+generation, capability and opaque handle. The native owner still must establish
+the real live session, check ticket and workspace lease, verify durable committed
+receipt/bytes, reject revoked/stale/superseded handles, and consume the handle or
+authorize repeat opening under its own rules. Never resolve an untrusted path
+from the UI or agent text, launch a URL, or pass host absolute paths back to the
+projection. Native `OpenDocument` must be wired and advertised only after these
+checks exist. The current reverse RPC declares this operation but does not yet
+implement it; therefore the production VS Code adapter must not advertise it.
+
+Interactive HTML/JS preview remains a native isolation task. It needs separately
+verified sandboxing (no host API, credentials, ambient local reads, network,
+popups, or unreviewed external resources). A filename/HTML mime or installed
+extension does not establish that capability. Do not mount a script, HTML string,
+file URL or artifact iframe in this shared WebView. The isolated fixture tests
+intent dispatch only, and never opens a real file or runs artifact code.

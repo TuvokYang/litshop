@@ -1,4 +1,4 @@
-import {decodeHostMessage,formatTokens,isWorkspaceFileRef,type Command,type ResearchHost,type ResearchSnapshot,type ChoiceGroup,type TodoRow,type Statistics,type Role,type TaskState,type ProgressCounts,type ProgressTimes,type EffectiveWork,type RecordedTurn,type ActualAgent,type ProgressTaskRow,type ToolCounts} from './contracts.js';
+import {decodeHostMessage,formatTokens,isWorkspaceFileRef,visibleArtifactActions,type ArtifactRef,type Command,type ResearchHost,type ResearchSnapshot,type ChoiceGroup,type TodoRow,type Statistics,type Role,type TaskState,type ProgressCounts,type ProgressTimes,type EffectiveWork,type RecordedTurn,type ActualAgent,type ProgressTaskRow,type ToolCounts} from './contracts.js';
 const el=<K extends keyof HTMLElementTagNameMap>(tag:K,cls='',text?:string):HTMLElementTagNameMap[K]=>{
   const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n;
 };
@@ -96,7 +96,7 @@ export class ResearchView {
       const top=this.turnMeta(p.latestTurn);if(top)section.append(top);
       if(p.attempts?.length){section.append(el('div','projection-section-title','尝试记录'));for(const attempt of p.attempts){const row=el('div','projection-record');row.append(el('small','projection-label',attempt.id),this.taskMeta(attempt.status,attempt.times,attempt.actualAgent,attempt.effectiveWork));const turn=this.turnMeta(attempt.latestTurn);if(turn&&attempt.latestTurn?.attemptId!==p.latestTurn?.attemptId)row.append(turn);section.append(row)}}
       if(p.hasMoreAttempts)section.append(el('small','projection-more','仅显示已加载尝试'));
-    }return section;
+    }const artifacts=this.artifacts(s);if(artifacts)section.append(artifacts);return section;
   }
   private taskOverlay(s:ResearchSnapshot){const box=el('div','task-detail');const meta=el('div','task-detail-meta');meta.append(el('b','',s.taskId),el('span','',s.status));if(s.stats?.rounds!==undefined)meta.append(el('span','','轮次 '+s.stats.rounds));if(s.stats?.toolCalls!==undefined)meta.append(el('span','','工具 '+s.stats.toolCalls));box.append(meta,el('div','task-fulltext',s.taskPrompt??s.taskTitle));return box}
   private choiceControl(field:'agent'|'model'|'thinking',group:ChoiceGroup,iconName:string,label:string){
@@ -120,9 +120,25 @@ export class ResearchView {
   private permissionCard(s:ResearchSnapshot){const p=s.pendingPermission;if(!p)return undefined;
     const card=el('section','permission-card');card.setAttribute('role','group');card.setAttribute('aria-label',p.title);card.append(el('strong','',p.title));if(p.description)card.append(el('p','',p.description));const actions=el('div','inline');for(const o of p.options)actions.append(button(o.label,'flat',()=>this.intent({kind:'answer_permission',requestId:p.id,optionId:o.id})));card.append(actions);return card;
   }
+  private artifactRow(s:ResearchSnapshot,artifact:ArtifactRef){
+    const row=el('div','artifact-receipt-row');const path=el('span','artifact-relative',artifact.file.relativePath);path.title=artifact.file.relativePath;
+    row.append(this.glyph(artifact.kind==='pdf'?'pdf':artifact.kind==='source'?'code-file':'document'),path);
+    for(const mode of visibleArtifactActions(s,artifact)){
+      const label=(mode==='open'?'打开':'预览')+' '+artifact.file.relativePath;
+      row.append(this.iconButton(mode==='open'?'code-file':'region',label,()=>{
+        // Detached UI from a previous revision/task must not dispatch intent.
+        if(this.snapshot!==s)return;
+        this.intent({kind:'open_artifact',artifact,mode});
+      }));
+    }return row;
+  }
+  private artifacts(s:ResearchSnapshot){
+    if(!s.artifacts?.length)return undefined;
+    const list=el('div','artifact-receipts');list.setAttribute('aria-label','成果');for(const artifact of s.artifacts)list.append(this.artifactRow(s,artifact));return list;
+  }
   private composer(s:ResearchSnapshot){
     const shell=el('div','composer-shell');const authority=el('div','composer-authority');if(s.policy){const b=button('','meta-control menu-trigger',()=>this.toggle('policy'));b.title='项目权限';b.setAttribute('aria-expanded',String(this.panel==='policy'));b.append(this.glyph('shield'),el('span','wide-value',modeLabels[s.policy.mode]),this.glyph('chevron-down'));authority.append(b);if(this.panel==='policy'){const p=this.policyPanel(s);if(p)authority.append(p)}shell.append(authority)}
-    const comp=el('div','composer');const key=this.key(s);if(s.attachments.length){const attachments=el('div','attachments');for(const file of s.attachments){const chip=el('div','chip');const open=button(file.relativePath,'ghost',()=>this.intent({kind:'open_file',file}));open.title=file.relativePath;chip.append(open,this.iconButton('close','移除附件',()=>this.intent({kind:'remove_attachment',file})));attachments.append(chip)}comp.append(attachments)}
+    const comp=el('div','composer');const key=this.key(s);if(s.attachments.length){const attachments=el('div','attachments');for(const file of s.attachments){const chip=el('div','chip');const name=el('span','artifact-relative',file.relativePath);name.title=file.relativePath;chip.append(name,this.iconButton('close','移除附件',()=>this.intent({kind:'remove_attachment',file})));attachments.append(chip)}comp.append(attachments)}
     const input=el('textarea');input.value=this.drafts.get(key)??'';input.rows=3;input.maxLength=65536;input.placeholder='输入研究内容';input.setAttribute('aria-label','研究输入');
     const resize=()=>{input.style.height='auto';input.style.height=Math.min(144,Math.max(72,input.scrollHeight))+'px'};
     input.oninput=()=>{this.drafts.set(key,input.value);resize();send.disabled=s.canStop?false:(!s.canSend||!input.value.trim()||this.pendingSubmissions.has(key))};input.disabled=!s.canSend&&!s.canStop&&s.queueModes.length===0;
@@ -150,8 +166,8 @@ export class ResearchView {
     const conversation=el('div','conversation');conversation.setAttribute('role','log');
     for(const m of s.messages){const text=el('div','message-text',m.text);const klass=m.kind==='user'||m.kind==='coordinator_input'?'message human':m.kind==='api_result'?'message api-result':'message agent';
       const bubble=el('article',klass);bubble.dataset.kind=m.kind;if(m.role&&klass==='message agent'){const g=this.glyph('agent-'+m.role);g.title=roleNames[m.role];bubble.append(g)}
-      const body=el('div','message-body');body.append(text);if(m.file&&isWorkspaceFileRef(m.file)){const file=m.file;body.append(button(file.relativePath,'artifact-file',()=>this.intent({kind:'open_file',file})))}bubble.append(body);conversation.append(bubble)}
-    const permission=this.permissionCard(s);if(permission)conversation.append(permission);
+      const body=el('div','message-body');body.append(text);if(m.file&&isWorkspaceFileRef(m.file)&&!m.artifacts?.some(a=>a.file.relativePath===m.file!.relativePath&&a.file.workspaceId===m.file!.workspaceId&&a.file.generation===m.file!.generation)){const path=el('span','artifact-legacy',m.file.relativePath);path.title=m.file.relativePath;body.append(path)}for(const artifact of m.artifacts??[])body.append(this.artifactRow(s,artifact));bubble.append(body);conversation.append(bubble)}
+    const artifacts=this.artifacts(s);if(artifacts)conversation.append(artifacts);const permission=this.permissionCard(s);if(permission)conversation.append(permission);
     pane.append(conversation);if(this.overlay==='progress'&&s.todos.length)pane.append(this.todoOverlay(s));if(this.overlay==='task')pane.append(this.taskOverlay(s));view.append(pane);
     if(s.queue.length){const queue=el('div','queuepanel');for(const q of s.queue){const row=el('div','queue-row');row.append(el('small','',q.when==='next_turn'?'下一轮':'完成后'),el('span','queued-text',q.text),this.iconButton('close','移除排队',()=>this.intent({kind:'remove_queue',entryId:q.id})));queue.append(row)}view.append(queue)}
     view.append(this.composer(s));this.root.replaceChildren(view);requestAnimationFrame(()=>{conversation.scrollTop=bottom?conversation.scrollHeight:oldScroll?.scrollTop??0;if(wasFocused){const input=this.root.querySelector('textarea');input?.focus();if(caret!==undefined&&caret!==null)input?.setSelectionRange(caret,caret)}})

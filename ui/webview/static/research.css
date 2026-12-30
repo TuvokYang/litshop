@@ -67,3 +67,11 @@ body{display:flex;flex-direction:column}
 .projection-status.status-failed{color:var(--danger)}
 .projection-status.status-pending,.projection-status.status-claimed{color:var(--warn)}
 .progress-inline{min-width:0;overflow:auto}
+/* Receipt rows only: no editor or iframe is embedded in the conversation.
+   VS Code / native host chooses its own actual preview/editor surface. */
+.research-view .artifact-receipts{display:flex;flex-direction:column;gap:2px;min-width:0}
+.research-view .artifact-receipt-row{min-width:0;display:flex;align-items:center;gap:6px;padding:2px 0;font-size:12px;line-height:24px}
+.research-view .artifact-relative{min-width:0;flex:1;white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.research-view .artifact-receipt-row>.iconbtn{width:26px;height:26px;min-height:26px;flex:none;background:transparent;border-radius:4px}
+.research-view .artifact-receipt-row>.iconbtn:hover{background:var(--com-hover)}
+.research-view .artifact-legacy{display:block;color:var(--muted);font-size:12px;overflow-wrap:anywhere}

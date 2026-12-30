@@ -5,6 +5,13 @@ export type QueueWhen='next_turn'|'after_completion';
 export type PermissionMode='manual'|'scoped_auto'|'reviewer';
 export type Operation='read'|'edit'|'delete'|'execute'|'external'|'network';
 export interface WorkspaceFileRef { workspaceId:string; generation:number; relativePath:string; sha256?:string }
+// Verified committed mutation receipt plus a scoped presentation capability.
+// This is neither a local path nor a provider-supplied link; native host owns
+// opening/displaying the exact bytes. Action "open" is always read-only.
+export type ArtifactKind='source'|'pdf'|'image'|'svg'|'html';
+export type ArtifactAction='open'|'preview';
+export interface ArtifactRef {projectId:string;receiptId:string;file:WorkspaceFileRef&{sha256:string};kind:ArtifactKind;documentHandle?:string;actions:ArtifactAction[]}
+export type ArtifactCapabilities=Partial<Record<ArtifactKind,ArtifactAction[]>>;
 export type TaskState='pending'|'claimed'|'running'|'completed'|'failed'|'cancelled'|'interrupted'|'invalidated';
 export interface ProgressCounts {done:number;total:number}
 export interface EffectiveWork {coverage:'unknown'|'partial';measuredMs?:number;observedIntervals:number;clockEpochs:number;agentTimeUnknown:boolean}
@@ -16,7 +23,7 @@ export interface ProgressTaskRow {id:string;title:string;status:TaskState;parent
 export interface ProgressAttemptRow {id:string;status:TaskState;times:ProgressTimes;actualAgent?:ActualAgent;effectiveWork?:EffectiveWork;latestTurn?:RecordedTurn}
 export interface ReadProgress {selection:'project'|'task';projectTitle:string;taskCounts:ProgressCounts;todoCounts:ProgressCounts;transcriptAvailable:boolean;tasks?:ProgressTaskRow[];attempts?:ProgressAttemptRow[];canSelectTask?:boolean;hasMoreTodos?:boolean;hasMoreTasks?:boolean;hasMoreAttempts?:boolean;times?:ProgressTimes;effectiveWork?:EffectiveWork;latestTurn?:RecordedTurn;actualAgent?:ActualAgent}
 export interface TodoRow { id:string; title:string; status:TodoState; startMs?:number; endMs?:number; invalidatedMs?:number; effectiveWork?:EffectiveWork; elapsedMs?:number; toolCalls?:number; rounds?:number; reason?:string }
-export interface ConversationItem { id:string; kind:'user'|'coordinator_input'|'assistant'|'api_result'|'report'|'tool'; text:string; role?:Role; file?:WorkspaceFileRef }
+export interface ConversationItem { id:string; kind:'user'|'coordinator_input'|'assistant'|'api_result'|'report'|'tool'; text:string; role?:Role; file?:WorkspaceFileRef; artifacts?:ArtifactRef[] }
 export interface ContextUsage { used:number; size:number; systemPrompt?:number; conversation?:number; tools?:number; mcp?:number }
 export interface Statistics { read?:number; write?:number; readCache?:number; writeCache?:number; rounds?:number; toolCalls?:number; averageTps?:number; peakTps?:number; cacheHitPercent?:number; rpm?:number; context?:ContextUsage; quotaRemainingPercent?:number; balance?:{amount:number; currency:string} }
 export interface Choice { id:string; label:string }
@@ -30,6 +37,7 @@ export interface ResearchSnapshot {
   canSend:boolean; canStop:boolean; canAttach:boolean; queueModes:QueueWhen[]; queue:QueueEntry[]; attachments:WorkspaceFileRef[];
   agents?:ChoiceGroup; models?:ChoiceGroup; thinking?:ChoiceGroup; policy?:PermissionPolicy; pendingPermission?:PendingPermission; stats?:Statistics;
   submissionResult?:{requestId:string; accepted:boolean};
+  artifacts?:ArtifactRef[]; artifactCapabilities?:ArtifactCapabilities;
 }
 export type Command=
  | {kind:'submit'; text:string; when?:QueueWhen}
@@ -37,7 +45,7 @@ export type Command=
  | {kind:'stop'}
  | {kind:'pick_attachment'}
  | {kind:'remove_attachment'; file:WorkspaceFileRef}
- | {kind:'open_file'; file:WorkspaceFileRef}
+ | {kind:'open_artifact'; artifact:ArtifactRef; mode:ArtifactAction}
  | {kind:'choose'; field:'agent'|'model'|'thinking'; id:string}
  | {kind:'set_mode'; mode:PermissionMode}
  | {kind:'set_policy'; operation:Operation; scope:'inside'|'outside'; enabled:boolean}
@@ -75,6 +83,35 @@ export function isWorkspaceRelativePath(path:unknown):path is string{
 export function isWorkspaceFileRef(v:unknown):v is WorkspaceFileRef{
   return isRecord(v)&&Object.keys(v).every(k=>['workspaceId','generation','relativePath','sha256'].includes(k))&&typeof v.workspaceId==="string"&&/^[A-Za-z0-9_-]{1,128}$/.test(v.workspaceId)&&uint(v.generation)&&v.generation>0&&isWorkspaceRelativePath(v.relativePath)&&opt(v.sha256,x=>typeof x==='string'&&/^[0-9a-f]{64}$/.test(x));
 }
+const artifactKinds=['source','pdf','image','svg','html'] as const;
+const artifactActions=['open','preview'] as const;
+const uniqueActions=(v:unknown):v is ArtifactAction[]=>array(v,2,x=>enums(artifactActions,x))&&new Set(v).size===v.length;
+const opaqueHandle=(x:unknown):x is string=>typeof x==='string'&&/^[A-Za-z0-9_-]{16,128}$/.test(x);
+const uuid=(x:unknown):x is string=>typeof x==='string'&&/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(x)&&x!=='00000000-0000-0000-0000-000000000000';
+export function isArtifactRef(x:unknown):x is ArtifactRef{
+  return isRecord(x)&&Object.keys(x).every(k=>['projectId','receiptId','file','kind','documentHandle','actions'].includes(k))&&id(x.projectId)&&uuid(x.receiptId)&&isWorkspaceFileRef(x.file)&&typeof x.file.sha256==='string'&&enums(artifactKinds,x.kind)&&uniqueActions(x.actions)&&opt(x.documentHandle,opaqueHandle)&&(x.actions.length===0||opaqueHandle(x.documentHandle));
+}
+const artifactCapabilities=(x:unknown)=>isRecord(x)&&Object.entries(x).every(([k,v])=>enums(artifactKinds,k)&&uniqueActions(v));
+// A capability must be declared globally by the host and on this exact
+// current row. HTML/JS preview is not inferred from a filename or text.
+export function visibleArtifactActions(snapshot:ResearchSnapshot,artifact:ArtifactRef):ArtifactAction[]{
+  if(artifact.projectId!==snapshot.projectId||!artifact.documentHandle)return [];
+  const declared=snapshot.artifactCapabilities?.[artifact.kind]??[];
+  return artifact.actions.filter(mode=>declared.includes(mode));
+}
+const sameArtifact=(a:ArtifactRef,b:ArtifactRef)=>a.projectId===b.projectId&&a.receiptId===b.receiptId&&a.kind===b.kind&&a.documentHandle===b.documentHandle&&a.file.workspaceId===b.file.workspaceId&&a.file.generation===b.file.generation&&a.file.relativePath===b.file.relativePath&&a.file.sha256===b.file.sha256&&a.actions.length===b.actions.length&&a.actions.every(mode=>b.actions.includes(mode));
+// Native host can reuse this first-layer exact-current-row check. This does
+// NOT grant access or verify the durable receipt/hash; the native owner must
+// still revalidate the independently held ticket, workspace lease and bytes.
+export function matchArtifactIntent(snapshot:ResearchSnapshot,value:unknown):{artifact:ArtifactRef;mode:ArtifactAction}|undefined{
+  if(!isRecord(value)||value.version!==1||value.type!=='research.intent'||value.projectId!==snapshot.projectId||value.taskId!==snapshot.taskId||value.expectedRevision!==snapshot.revision||!id(value.requestId)||!isRecord(value.command))return undefined;
+  const c=value.command;if(c.kind!=='open_artifact'||!isArtifactRef(c.artifact)||!enums(artifactActions,c.mode))return undefined;
+  const requested=c.artifact,mode=c.mode;const published=[...(snapshot.artifacts??[]),...snapshot.messages.flatMap(m=>m.artifacts??[])];
+  const matches=published.filter(a=>sameArtifact(a,requested)&&visibleArtifactActions(snapshot,a).includes(mode));
+  // Duplicate rows can refer to the same receipt; conflicting identities for
+  // one opaque handle are rejected by decodeHostMessage below.
+  return matches[0]?{artifact:matches[0],mode}:undefined;
+}
 const taskStates=['pending','claimed','running','completed','failed','cancelled','interrupted','invalidated'] as const;
 const counts=(x:unknown)=>isRecord(x)&&uint(x.done)&&uint(x.total)&&x.done<=x.total;
 const effective=(x:unknown)=>isRecord(x)&&enums(['unknown','partial'],x.coverage)&&opt(x.measuredMs,uint)&&uint(x.observedIntervals)&&uint(x.clockEpochs)&&typeof x.agentTimeUnknown==='boolean'&&(x.coverage!=='unknown'||x.measuredMs===undefined);
@@ -87,7 +124,7 @@ const taskRow=(x:unknown)=>isRecord(x)&&id(x.id)&&validText(x.title,4096)&&enums
 const attemptRow=(x:unknown)=>isRecord(x)&&id(x.id)&&enums(taskStates,x.status)&&progressTimes(x.times)&&opt(x.effectiveWork,effective)&&opt(x.latestTurn,recordedTurn)&&opt(x.actualAgent,actualAgent);
 const progress=(x:unknown)=>isRecord(x)&&enums(['project','task'],x.selection)&&validText(x.projectTitle,4096)&&counts(x.taskCounts)&&counts(x.todoCounts)&&typeof x.transcriptAvailable==='boolean'&&opt(x.tasks,y=>array(y,256,taskRow))&&opt(x.attempts,y=>array(y,256,attemptRow))&&['canSelectTask','hasMoreTodos','hasMoreTasks','hasMoreAttempts'].every(k=>opt(x[k],boolean))&&opt(x.times,progressTimes)&&opt(x.effectiveWork,effective)&&opt(x.latestTurn,recordedTurn)&&opt(x.actualAgent,actualAgent);
 const todo=(x:unknown)=>isRecord(x)&&id(x.id)&&validText(x.title,4096)&&enums(['pending','running','done','invalidated','failed'],x.status)&&optionalNumber(x,['startMs','endMs','invalidatedMs','elapsedMs','toolCalls','rounds'])&&opt(x.effectiveWork,effective)&&opt(x.reason,y=>validText(y,4096));
-const item=(x:unknown)=>isRecord(x)&&id(x.id)&&enums(['user','coordinator_input','assistant','api_result','report','tool'],x.kind)&&validText(x.text)&&opt(x.role,y=>enums(roles,y))&&opt(x.file,isWorkspaceFileRef);
+const item=(x:unknown)=>isRecord(x)&&id(x.id)&&enums(['user','coordinator_input','assistant','api_result','report','tool'],x.kind)&&validText(x.text)&&opt(x.role,y=>enums(roles,y))&&opt(x.file,isWorkspaceFileRef)&&opt(x.artifacts,y=>array(y,16,isArtifactRef));
 const stats=(x:unknown)=>isRecord(x)&&optionalNumber(x,['read','write','readCache','writeCache','rounds','toolCalls'])&&optionalNumber(x,['averageTps','peakTps','cacheHitPercent','rpm','quotaRemainingPercent'],finite)
  &&opt(x.balance,y=>isRecord(y)&&finite(y.amount)&&typeof y.currency==='string'&&/^[A-Z]{3}$/.test(y.currency))
  &&opt(x.context,y=>isRecord(y)&&uint(y.used)&&uint(y.size)&&y.size>0&&optionalNumber(y,['systemPrompt','conversation','tools','mcp']));
@@ -102,12 +139,17 @@ export function decodeHostMessage(value:unknown):HostMessage|undefined{
     ||!opt(s.summary,x=>isRecord(x)&&validText(x.title,4096)&&validText(x.overview,8192)&&uint(x.committedAtMs))
     ||!array(s.todos,256,todo)||!array(s.messages,1024,item)||typeof s.canSend!=='boolean'||typeof s.canStop!=='boolean'||typeof s.canAttach!=='boolean'
     ||!array(s.queueModes,2,x=>enums(queueModes,x))||!array(s.queue,64,x=>isRecord(x)&&id(x.id)&&validText(x.text)&&enums(queueModes,x.when))||!array(s.attachments,16,isWorkspaceFileRef)
+    ||!opt(s.artifacts,x=>array(x,256,isArtifactRef))||!opt(s.artifactCapabilities,artifactCapabilities)
     ||!opt(s.agents,choices)||!opt(s.models,choices)||!opt(s.thinking,choices)||!opt(s.policy,policy)||!opt(s.stats,stats)
     ||!opt(s.submissionResult,x=>isRecord(x)&&id(x.requestId)&&typeof x.accepted==='boolean')||!opt(s.pendingPermission,x=>isRecord(x)&&id(x.id)&&validText(x.title,4096)&&opt(x.description,y=>validText(y,8192))&&array(x.options,16,y=>isRecord(y)&&id(y.id)&&validText(y.label,128))))return undefined;
   const typed=s as unknown as ResearchSnapshot;
   // A read projection is not an Agent session. Reject inconsistent payloads
   // rather than showing actionable controls or a fabricated transcript.
   if(typed.progress&&!typed.progress.transcriptAvailable&&(typed.messages.length||typed.canSend||typed.canStop||typed.canAttach||typed.queueModes.length||typed.queue.length||typed.attachments.length||typed.agents||typed.models||typed.thinking||typed.policy||typed.pendingPermission))return undefined;
+  const publishedArtifacts=[...(typed.artifacts??[]),...typed.messages.flatMap(m=>m.artifacts??[])];
+  if(publishedArtifacts.length>256||publishedArtifacts.some(a=>a.projectId!==typed.projectId))return undefined;
+  const handles=new Map<string,ArtifactRef>();
+  for(const artifact of publishedArtifacts){if(artifact.documentHandle){const prior=handles.get(artifact.documentHandle);if(prior&&!sameArtifact(prior,artifact))return undefined;handles.set(artifact.documentHandle,artifact)}}
   if(typed.messages.reduce((n,m)=>n+m.text.length,0)+typed.queue.reduce((n,m)=>n+m.text.length,0)>4*1024*1024)return undefined;
   return {version:1,type:'research.snapshot',snapshot:typed};
 }
