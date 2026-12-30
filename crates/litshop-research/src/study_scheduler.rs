@@ -2149,7 +2149,7 @@ impl StudyScheduleBinding {
             events,
         })
     }
-    fn open_idle_for_review(&self) -> Result<StudyStore> {
+    pub(crate) fn open_idle_for_review(&self) -> Result<StudyStore> {
         self.current()?;
         let store = StudyStore::connect(&self.root, None, false)?;
         ensure!(
