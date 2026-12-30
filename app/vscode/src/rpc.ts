@@ -325,6 +325,7 @@ export class ApplicationClient {
       demand(c.protocolVersion === 1 && c.libraryRead && !c.eventSubscription && !c.workspaceBridge && !c.agentRuntimeBridge && c.maxFrameBytes === MAX_FRAME && c.maxPage === 64, 'Unsupported application daemon capabilities');
       demand(scope.metadataWrites===true ? c.mutation && c.committedEventPoll && opaque(c.ownerSession) : !c.mutation && !c.committedEventPoll && !c.ownerSession && !c.metadataRecovery, 'Writer capability differs from exact owner-reviewed connection');
       demand(!c.agentSettingsOwner&&!c.agentSettingsSession&&!c.agentRoleReview,'Owner settings unavailable on ordinary connection');
+      demand(!c.inboundMcpOwner&&!c.inboundMcpSession,'Inbound MCP owner unavailable on ordinary connection');
       demand(!c.researchCoordinatorHistory||!!scope.progressArchiveBase&&c.researchCoordinatorProgress,'Unexpected Coordinator archive capability');
       demand(!c.researchTaskHistory||!!scope.progressArchiveBase&&c.researchProgress,'Unexpected task archive capability');
       demand((!c.researchProgressEvents||c.researchProgress)&&(!c.researchCoordinatorProgress||c.researchProgress)&&(!c.researchProgressCoordinatorEvents||c.researchProgressEvents&&c.researchCoordinatorProgress),'Unsupported research progress event capability');

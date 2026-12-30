@@ -7,6 +7,8 @@ fn run() -> anyhow::Result<()> {
     let mut agent_settings_root=None;
     let mut agent_role_writes=false;
     let mut write_metadata = false;
+    let mut mcp_store=None;
+    let mut mcp_port=None;
     let mut args = std::env::args_os().skip(1);
     while let Some(flag) = args.next() {
         let value = args
@@ -24,17 +26,26 @@ fn run() -> anyhow::Result<()> {
             anyhow::ensure!(!agent_role_writes&&value==OsStr::new("allow"),"Explicit agent role review option required");
             agent_role_writes=true;continue;
         }
+        if flag==OsStr::new("--inbound-mcp-owner-port"){
+            anyhow::ensure!(mcp_port.is_none(),"Duplicate native MCP port");
+            mcp_port=Some(value.to_str().ok_or_else(||anyhow::anyhow!("Invalid native MCP port"))?.parse::<u16>()?);
+            continue;
+        }
         let field = match flag.as_os_str() {
             v if v == OsStr::new("--library") => &mut library,
             v if v == OsStr::new("--research-base") => &mut research,
             v if v == OsStr::new("--research-progress-archive-base") => &mut archive,
             v if v == OsStr::new("--agent-settings-root") => &mut agent_settings_root,
+            v if v == OsStr::new("--inbound-mcp-owner-store") => &mut mcp_store,
             _ => anyhow::bail!("Unknown startup argument"),
         };
         anyhow::ensure!(field.is_none(), "Duplicate startup path");
         *field = Some(PathBuf::from(value));
     }
     let library = library.ok_or_else(|| anyhow::anyhow!("Explicit --library is required"))?;
+    anyhow::ensure!(mcp_store.is_some()==mcp_port.is_some(),"Native MCP owner requires both startup parameters");
+    anyhow::ensure!(mcp_store.is_none()||(!write_metadata&&research.is_none()&&archive.is_none()&&agent_settings_root.is_none()&&!agent_role_writes),
+        "Native MCP owner requires a separate restricted daemon");
     let scope = if write_metadata {
         ReadScope::open_metadata_writer(&library, research.as_deref())?
     } else {
@@ -43,6 +54,7 @@ fn run() -> anyhow::Result<()> {
     let scope=if let Some(base)=archive{scope.with_reviewed_progress_archive_base(&base)?}else{scope};
     anyhow::ensure!(!agent_role_writes||agent_settings_root.is_some(),"Reviewed settings root required");
     let scope=if let Some(root)=agent_settings_root{scope.with_reviewed_agent_settings_root(&root,agent_role_writes)?}else{scope};
+    let scope=if let (Some(store),Some(port))=(mcp_store,mcp_port){scope.with_reviewed_inbound_mcp(&store,port)?}else{scope};
     serve(scope, io::stdin().lock(), io::stdout().lock())
 }
 fn main() {

@@ -127,6 +127,9 @@ test('writer opt-in, exact review, separate commit, bounded event cursor reset a
 for(const mode of ['writer-denied','unsolicited-writer'])test('reject mismatched writer capabilities: '+mode,{skip:process.platform==='win32'},async()=>{
   await fixture(mode,async scope=>{await assert.rejects(ApplicationClient.connect(mode==='writer-denied'?{...scope,metadataWrites:true}:scope,noPdf),/capability differs/);});
 });
+for(const mode of ['unsolicited-inbound-mcp','unsolicited-inbound-mcp-session'])test('ordinary connection rejects unexpected inbound MCP capability: '+mode,{skip:process.platform==='win32'},async()=>{
+  await fixture(mode,async scope=>{await assert.rejects(ApplicationClient.connect(scope,noPdf),/Inbound MCP owner unavailable on ordinary connection/)});
+});
 test('default read-only cannot review, even with caller-created typed operation',{skip:process.platform==='win32'},async()=>{
   await fixture('good',async scope=>{const c=await ApplicationClient.connect(scope,noPdf);try{assert(!c.canWrite);await assert.rejects(c.review(createOperation({title:'Denied'})),/not authorized/);}finally{await c.dispose();}});
 });

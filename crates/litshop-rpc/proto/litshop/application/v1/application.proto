@@ -54,6 +54,9 @@ message Capabilities {
   bool agent_settings_owner = 80; // explicitly bound native stdio only
   string agent_settings_session = 81;
   bool agent_role_review = 82;
+  // Separate owner-only private stdio mode; no default listener or writer.
+  bool inbound_mcp_owner = 90;
+  string inbound_mcp_session = 91;
 }
 message HostCapabilities {
   bool preview_capability = 1;
@@ -64,6 +67,7 @@ message HostCapabilities {
   bool watch_workspace = 6;
   bool agent_settings_owner = 80;
   bool agent_role_review = 81;
+  bool inbound_mcp_review = 90;
 }
 message ItemCursor { string title = 1; string id = 2; }
 message ListItems { ItemCursor after = 1; uint32 limit = 2; }
@@ -122,6 +126,8 @@ message ApplicationRequest {
     ReadTaskHistory read_task_history = 79;
     ListAgentSettingsProfiles list_agent_settings_profiles = 80;
     ChangeAgentSettingsRole change_agent_settings_role = 81;
+    InboundMcpStatusRequest inbound_mcp_status = 90;
+    InboundMcpControlRequest inbound_mcp_control = 91;
   }
 }
 message ApplicationResponse {
@@ -147,6 +153,8 @@ message ApplicationResponse {
     TaskHistoryPage task_history_page = 79;
     AgentSettingsProfiles agent_settings_profiles = 80;
     AgentSettingsRoleResult agent_settings_role_result = 81;
+    InboundMcpStatus inbound_mcp_status = 90;
+    InboundMcpControlResult inbound_mcp_control_result = 91;
   }
 }
 
@@ -645,6 +653,7 @@ message HostRequest {
     Empty workspace_current = 6;
     WatchWorkspace workspace_watch = 7;
     ReviewAgentSettingsRole review_agent_settings_role = 80;
+    ReviewInboundMcpControl review_inbound_mcp_control = 90;
   }
 }
 message HostResponse {
@@ -657,6 +666,7 @@ message HostResponse {
     WorkspaceBinding workspace = 6;
     WatchReceipt watch = 7;
     AgentSettingsRoleDecision agent_settings_role_decision = 80;
+    InboundMcpControlDecision inbound_mcp_control_decision = 90;
   }
 }
 message ApplicationEvent {
@@ -948,4 +958,94 @@ message AgentSettingsRoleDecision {
 message AgentSettingsRoleResult {
   bool applied = 1;
   AgentSettingsProfiles snapshot = 2; // actual refreshed registry on success or denial
+}
+
+// Inbound MCP: only explicitly owner-enabled private inherited stdio.
+// OAuth browser clients have no access to this management protocol. No
+// request ID, code, access/refresh token, PKCE challenge, or filesystem path
+// is projected. Names are client self-declarations, not verified identities.
+enum InboundMcpState {
+  INBOUND_MCP_STATE_UNSPECIFIED = 0;
+  INBOUND_MCP_STATE_STOPPED = 1;
+  INBOUND_MCP_STATE_STARTING = 2;
+  INBOUND_MCP_STATE_RUNNING = 3;
+  INBOUND_MCP_STATE_FAILED = 4;
+}
+enum InboundMcpOperation {
+  INBOUND_MCP_OPERATION_UNSPECIFIED = 0;
+  INBOUND_MCP_OPERATION_START = 1;
+  INBOUND_MCP_OPERATION_STOP = 2;
+  INBOUND_MCP_OPERATION_APPROVE = 3;
+  INBOUND_MCP_OPERATION_DENY = 4;
+  INBOUND_MCP_OPERATION_REVOKE = 5;
+}
+message InboundMcpCollection {
+  string membership_key = 1;
+  optional string native_id = 2;
+  optional string display_path = 3; // logical collection, not a filesystem path
+  string status = 4;
+}
+message InboundMcpApproval {
+  string client_name = 1;
+  string redirect_uri = 2;
+  string scope = 3;
+  repeated InboundMcpCollection collections = 4;
+  bool refresh_allowed = 5;
+  uint64 grant_expires_in_seconds = 6;
+  uint64 approved_items = 7;
+  bool attachment_read_allowed = 8;
+  string client_registration_sha256 = 9; // distinct registrations, no secret
+}
+message InboundMcpGrant {
+  string client_name = 1;
+  string scope = 2;
+  repeated InboundMcpCollection collections = 3;
+  uint64 expires_unix_seconds = 4;
+  bool revoked = 5;
+  string client_registration_sha256 = 6;
+}
+message InboundMcpEntry {
+  string id = 1; // opaque management row; not the browser request or token
+  oneof value {
+    InboundMcpApproval pending = 2;
+    InboundMcpGrant grant = 3;
+  }
+}
+message InboundMcpStatusRequest {
+  string owner_session = 1;
+  string after_id = 2;
+  uint32 limit = 3;
+}
+message InboundMcpStatus {
+  string owner_session = 1;
+  string view_id = 2;
+  InboundMcpState state = 3;
+  string resource = 4; // fixed startup-reviewed loopback origin + /mcp
+  repeated InboundMcpEntry entries = 5;
+  string next_after_id = 6;
+  uint32 pending_count = 7;
+  uint32 grant_count = 8;
+}
+message InboundMcpControlRequest {
+  string owner_session = 1;
+  string view_id = 2;
+  InboundMcpOperation operation = 3;
+  string target_id = 4; // required only for pending decision or exact grant revoke
+}
+message ReviewInboundMcpControl {
+  string review_id = 1;
+  InboundMcpControlRequest requested = 2;
+  string resource = 3;
+  InboundMcpEntry entry = 4;
+  // Always read-only service. Attachment reads additionally require their
+  // exact OAuth scope; lifetime and offline refresh enforced by OAuth.
+}
+message InboundMcpControlDecision {
+  ReviewInboundMcpControl reviewed = 1;
+  bool confirmed = 2;
+}
+message InboundMcpControlResult {
+  // True means owner operation accepted (not token issuance; OAuth separately
+  // audits and commits consent, validates PKCE and exact client/resource).
+  bool accepted = 1;
 }

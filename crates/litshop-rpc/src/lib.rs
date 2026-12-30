@@ -5,6 +5,7 @@
 pub mod client;
 mod framing;
 mod agent_settings_owner;
+mod inbound_mcp_owner;
 mod mutation;
 mod progress;
 mod roots;
