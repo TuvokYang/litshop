@@ -2,6 +2,7 @@
 use anyhow::{anyhow, bail, ensure, Context, Result};
 pub mod tool_runtime;
 pub mod study_project;
+pub mod reviewer_policy;
 pub mod study_scheduler;
 pub mod study_tools;
 pub mod study_todo_tools;
