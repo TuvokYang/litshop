@@ -33,6 +33,12 @@ fn update(session: &str, config: Value) {
     );
 }
 fn main() {
+    if std::env::args().nth(1).as_deref()==Some("acp"){
+        let args=std::env::args().skip(1).collect::<Vec<_>>();
+        if args==["acp","--help"]{println!("  --agent NAME\n  --sandbox\n  --process-per-session");return;}
+        assert_eq!(args,["acp","--process-per-session","--sandbox","--agent","papers"]);
+        queue_proof();return;
+    }
     if std::env::args().any(|v|v=="--queue-lifecycle"){queue_lifecycle();return;}
     if std::env::args().any(|v|v=="--queue-proof"){queue_proof();return;}
     if std::env::args().any(|v|v=="--legacy-config"){legacy();return;}
@@ -220,7 +226,9 @@ fn queue_proof(){
                 std::fs::write(home.join("vendor-test-preferences"),b"scoped").unwrap();
                 assert!(std::fs::read_dir(&cwd).unwrap().next().is_none());
                 // Exercise actual process cwd and the exact ACP attach parameter.
-                assert_eq!(std::path::Path::new(p["cwd"].as_str().unwrap()).canonicalize().unwrap(),std::env::current_dir().unwrap().canonicalize().unwrap());
+                let root=std::path::Path::new(p["cwd"].as_str().expect("ACP workspace path"));
+                assert!(root.is_absolute()&&root.is_dir());
+                assert_eq!(root.canonicalize().unwrap(),cwd.canonicalize().unwrap());
                 emit(json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":"queue-session","configOptions":model("a")}}));
             },
             Some("session/prompt")=>{

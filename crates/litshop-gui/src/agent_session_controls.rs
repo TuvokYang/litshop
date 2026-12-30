@@ -347,6 +347,9 @@ impl AgentWindow{
     }
     pub(super) fn render_live_session_usage(&self,status:&SessionStatus,compact:bool,cx:&mut Context<Self>)->Div{
         let mut display=usage_display(&status.usage);
+        if status.host_context_budget.0.is_some(){
+            display.details.push(format!("{}: {}",i18n::text("agent.budget.label"),status.host_context_budget.display()));
+        }
         if let Some(stats)=status.turn_statistics.as_deref(){append_turn_statistics(&mut display,stats);}
         div().flex().items_center().gap_1().flex_shrink_0()
             .child(display.render(compact,status.local_id.clone(),cx))

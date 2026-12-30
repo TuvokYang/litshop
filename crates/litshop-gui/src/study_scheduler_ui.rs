@@ -2237,7 +2237,7 @@ fn attempt_review_rows(r: &StudyAttemptReview) -> Vec<(bool, String)> {
     add("study.task.hash", launch.sha256());
     add(
         "study.task.args",
-        &serde_json::to_string_pretty(&profile.args).unwrap_or_default(),
+        &profile.launch_args().and_then(|args| Ok(serde_json::to_string_pretty(&args)?)).unwrap_or_default(),
     );
     for (path, sha) in launch.auxiliary_hashes() {
         add(

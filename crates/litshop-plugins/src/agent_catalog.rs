@@ -627,6 +627,14 @@ fn local_command(review:&AgentLaunchReview,program:&Path,args:&[String])->Result
     }
     Ok(String::from_utf8_lossy(&data).into_owned())
 }
+/// Probe only the exact reviewed binary, with a disposable HOME and no credentials.
+pub(crate) fn check_agy_runtime_options(review:&AgentLaunchReview)->Result<()> {
+    if !review.profile().agy.is_default(){
+        let help=local_command(review,review.program(),&["acp".into(),"--help".into()])?;
+        review.profile().agy.check_help(&help)?;
+    }
+    Ok(())
+}
 fn initialize_reviewed(review:&AgentLaunchReview)->Result<(u32,Vec<AcpAuthMethod>)>{
     let mut client=AcpClient::spawn_reviewed(review,true)?;
     let result=client.initialize()?;

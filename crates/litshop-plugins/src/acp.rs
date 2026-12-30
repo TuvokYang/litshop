@@ -642,6 +642,7 @@ impl CancelHandle {
 
 pub struct AcpClient {
     child: Child,
+    _profile_use:Option<crate::agent_profiles::ProfileUseLease>,
     writer: mpsc::SyncSender<Vec<u8>>,
     reader: mpsc::Receiver<ReadEvent>,
     workspace: tempfile::TempDir,
@@ -683,7 +684,8 @@ impl AcpClient {
     ) -> Result<Self> {
         ensure!(confirmed, "Explicit trust in the reviewed ACP process is required");
         let p = review.profile();
-        let mut config = AcpConfig::new(review.program().to_path_buf(), p.args.clone());
+        crate::agent_catalog::check_agy_runtime_options(review)?;
+        let mut config = AcpConfig::new(review.program().to_path_buf(), p.launch_args()?);
         config.timeout = Duration::from_secs(p.timeout_seconds);
         config.trusted_external_process = true;
         Self::spawn_inner(config, Some(review))
@@ -719,6 +721,7 @@ impl AcpClient {
             extension != "bat" && extension != "cmd",
             "Windows batch files are not supported; use an executable"
         );
+        let profile_use=reviewed.map(|r|crate::agent_profiles::ProfileUseLease::shared(&r.profile().id)).transpose()?;
         let workspace = tempfile::Builder::new().prefix("lit-acp-").tempdir()?;
         let private_home=tempfile::Builder::new().prefix("lit-agent-state-").tempdir()?;
         let home=private_home.path();
@@ -844,6 +847,7 @@ impl AcpClient {
 
         Ok(Self {
             child,
+            _profile_use:profile_use,
             writer: write_tx,
             reader: events_rx,
             workspace,
@@ -1681,7 +1685,7 @@ impl AcpClient {
             // An obsolete saved permission/mode/worktree control never
             // travels over the wire. Filter only from this launch request,
             // leaving the saved profile intact. If defaults aren't advertised,
-            // there is no authority to select any of its old choices.
+            // nothing is sent to session/new. A distinct live path below revalidates.
             let mut allowed=choices.iter().filter(|choice|
                 !crate::research_controls::forbidden_descriptor(&choice.config_id)
                     && choice.value.as_str().is_none_or(|v|!crate::research_controls::forbidden_descriptor(v))
@@ -1712,6 +1716,36 @@ impl AcpClient {
         }
         self.session_states.insert(id.clone(), result);
         self.setup_consumed=self.session_setup.native.is_some()||self.session_setup.system_prompt.is_some();
+        // Most ACP adapters publish configOptions on session/new, not via
+        // preflight session/options. Apply only now, before the first prompt,
+        // re-reading the full provider catalog after each acknowledged change.
+        if self.research_config_policy && !self.capability("/sessionCapabilities/options") && !choices.is_empty(){
+            ensure!(choices.len()<=32,"Too many saved options");
+            let order=|c:&&AcpConfigChoice|{
+                self.session_state(&id).and_then(|s|s["configOptions"].as_array())
+                    .and_then(|opts|opts.iter().find(|o|o["id"].as_str()==Some(c.config_id.as_str())))
+                    .is_none_or(|o|o["category"]!="model")
+            };
+            let mut sorted=choices.iter().collect::<Vec<_>>();sorted.sort_by_key(order);
+            for c in sorted{
+                let Some(state)=self.session_state(&id) else{bail!("New session config unavailable")};
+                if choices.iter().filter(|v|v.config_id==c.config_id).count()!=1 ||
+                    !crate::research_controls::raw_choice_allowed(state,&c.config_id) ||
+                    validate_config_choices(state,std::slice::from_ref(c)).is_err(){continue;}
+                let current=|s:&Value|s["configOptions"].as_array().is_some_and(|rows|
+                    rows.iter().any(|r|r["id"]==c.config_id && r["currentValue"]==c.value));
+                if !current(state){
+                    ensure!(self.session_setup.session_authorized(),"Reviewed research session authority unavailable");
+                    match self.set_config_option(&id,c.clone()){
+                        Ok(result) if current(&result)=>{},
+                        Ok(_)=>continue,
+                        Err(e) if e.downcast_ref::<AcpRemoteError>().is_some()=>continue,
+                        Err(e)=>return Err(e),
+                    }
+                }
+                self.ignored_saved_config_choices=self.ignored_saved_config_choices.saturating_sub(1);
+            }
+        }
         Ok(id)
     }
     pub fn session_state(&self, id: &str) -> Option<&Value> {

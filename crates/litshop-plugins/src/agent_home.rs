@@ -45,7 +45,7 @@ fn home_key(profile: &AgentProfile, launch_fingerprint: &str) -> Result<String> 
     ensure!(!launch_fingerprint.is_empty() && launch_fingerprint.len() <= 8192, "Missing reviewed Agent launch identity");
     let mut h = Sha256::new();
     h.update(b"litshop-agent-home-v1\0");
-    h.update(serde_json::to_vec(&(profile.id.as_str(), &profile.program, &profile.args, launch_fingerprint))?);
+    h.update(serde_json::to_vec(&(profile.id.as_str(), &profile.program, &profile.launch_args()?, launch_fingerprint))?);
     Ok(format!("{:x}", h.finalize()))
 }
 
