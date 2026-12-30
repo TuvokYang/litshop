@@ -288,6 +288,36 @@ impl std::fmt::Display for AcpRemoteError {
     }
 }
 impl std::error::Error for AcpRemoteError {}
+/// Bounded, host-classified connection diagnostics. Do not render raw
+/// provider errors, paths, stderr, credentials, or arbitrary response text.
+#[derive(Debug,Clone,Copy,PartialEq,Eq)]
+pub enum AcpConnectFailure{
+    Launch,Handshake,NativeToolsUnavailable,AuthenticationRequired,AuthenticationUnavailable,
+    AuthenticationDeclined,AuthenticationFailed,LoadUnsupported,ResumeUnsupported,ConfigRejected,Attach,
+}
+impl AcpConnectFailure{
+    pub fn message(self)->&'static str{match self{
+        Self::Launch=>"Cannot start the reviewed agent. Check its installation and profile.",
+        Self::Handshake=>"ACP handshake failed. Check the selected agent and protocol version.",
+        Self::NativeToolsUnavailable=>"Agent does not advertise the required native tool protocol. Review the profile.",
+        Self::AuthenticationRequired=>"Agent still requires authentication. Review its login method and reconnect.",
+        Self::AuthenticationUnavailable=>"Agent requires authentication but offers no supported agent-handled login. Review the agent profile.",
+        Self::AuthenticationDeclined=>"Authentication was not approved. Reconnect when ready.",
+        Self::AuthenticationFailed=>"Agent authentication failed. Review login and reconnect.",
+        Self::LoadUnsupported=>"Agent does not advertise history loading. Open the local history or start a new conversation.",
+        Self::ResumeUnsupported=>"Agent does not advertise session resume. Open the local history or start a new conversation.",
+        Self::ConfigRejected=>"Agent rejected the reviewed configuration. Review its advertised settings.",
+        Self::Attach=>"Agent could not open the requested session. Review its profile and reconnect.",
+    }}
+    pub fn from_error(e:&anyhow::Error)->Self{
+        if e.downcast_ref::<AcpRemoteError>().is_some_and(|v|v.code==-32000){return Self::AuthenticationRequired;}
+        e.downcast_ref::<Self>().copied().unwrap_or(Self::Attach)
+    }
+}
+impl std::fmt::Display for AcpConnectFailure{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str(self.message())}
+}
+impl std::error::Error for AcpConnectFailure{}
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct AcpAuthMethod {
     pub id: String,
@@ -1410,7 +1440,7 @@ impl AcpClient {
     pub fn set_session_setup(&mut self, setup: AcpSessionSetup) -> Result<()> {
         ensure!(self.initialized && !self.terminated && self.sessions.is_empty(),
             "ACP setup requires initialized connection without attached sessions");
-        if setup.native.is_some() { ensure!(research_capability(&self.capabilities),"Agent lacks direct native research tool extension"); }
+        if setup.native.is_some() && !research_capability(&self.capabilities) { return Err(AcpConnectFailure::NativeToolsUnavailable.into()); }
         self.session_setup=setup;
         self.setup_consumed=false;
         self.agy_append_attached=false;
@@ -1656,18 +1686,13 @@ impl AcpClient {
                     .filter(|m| m.kind == "agent")
                     .cloned()
                     .collect();
-                ensure!(
-                    !methods.is_empty(),
-                    "No supported agent-handled authentication method"
-                );
-                let selected =
-                    choose_method(&methods).context("ACP authentication denied by user")?;
-                ensure!(
-                    methods.iter().any(|m| m.id == selected),
-                    "Authentication method was not offered to the user"
-                );
-                self.authenticate(&selected)?;
-                attach(self, &operation)
+                if methods.is_empty(){return Err(AcpConnectFailure::AuthenticationUnavailable.into());}
+                let selected=choose_method(&methods).context(AcpConnectFailure::AuthenticationDeclined)?;
+                if !methods.iter().any(|m|m.id==selected){return Err(AcpConnectFailure::AuthenticationDeclined.into());}
+                // The RPC can fail with auth-required again, but it is still
+                // a failed login; never loop or launch a terminal flow.
+                self.authenticate(&selected).map_err(|_|AcpConnectFailure::AuthenticationFailed)?;
+                attach(self,&operation)
             }
             result => result,
         }
@@ -1707,16 +1732,16 @@ impl AcpClient {
             ).cloned().collect::<Vec<_>>();
             if !allowed.is_empty() {
                 if self.capability("/sessionCapabilities/options") {
-                    let options=self.session_options(None)?;
+                    let options=self.session_options(None).context(AcpConnectFailure::ConfigRejected)?;
                     allowed.retain(|choice|crate::research_controls::raw_choice_allowed(&options,&choice.config_id));
-                    if !allowed.is_empty(){validate_config_choices(&options,&allowed)?;}
+                    if !allowed.is_empty(){validate_config_choices(&options,&allowed).context(AcpConnectFailure::ConfigRejected)?;}
                 }else{allowed.clear();}
             }
             self.ignored_saved_config_choices=choices.len()-allowed.len();
             if !allowed.is_empty(){p["configOptions"]=serde_json::to_value(&allowed)?;}
         }else if !choices.is_empty() {
-            let options = self.session_options(None)?;
-            validate_config_choices(&options, choices)?;
+            let options = self.session_options(None).context(AcpConnectFailure::ConfigRejected)?;
+            validate_config_choices(&options, choices).context(AcpConnectFailure::ConfigRejected)?;
             p["configOptions"] = serde_json::to_value(choices)?;
         }
         ensure!(self.session_setup.session_authorized(),"Reviewed research session authority unavailable");
@@ -1848,17 +1873,14 @@ impl AcpClient {
         choices: &[AcpConfigChoice],
         mut on_event: impl FnMut(AcpEvent),
     ) -> Result<Value> {
-        ensure!(
-            self.capability("/loadSession"),
-            "Agent did not advertise session/load"
-        );
+        if !self.capability("/loadSession"){return Err(AcpConnectFailure::LoadUnsupported.into());}
         check_session_id(id)?;
         ensure!(!self.sessions.contains(id), "ACP session already attached");
         let mut params = json!({"sessionId":id,"cwd":self.workspace_path,"mcpServers":[]});
         ensure!(!self.setup_consumed, "ACP native research setup already bound to a session");
         self.session_setup.params(&self.capabilities,&mut params)?;
         if !choices.is_empty() {
-            validate_config_choices(&self.session_options(Some(id))?, choices)?;
+            validate_config_choices(&self.session_options(Some(id)).context(AcpConnectFailure::ConfigRejected)?,choices).context(AcpConnectFailure::ConfigRejected)?;
             params["configOptions"] = serde_json::to_value(choices)?;
         }
         // Buffer the bounded history until the operation succeeds. Direct
@@ -1896,17 +1918,14 @@ impl AcpClient {
         id: &str,
         choices: &[AcpConfigChoice],
     ) -> Result<Value> {
-        ensure!(
-            self.capability("/sessionCapabilities/resume"),
-            "Agent did not advertise session/resume"
-        );
+        if !self.capability("/sessionCapabilities/resume"){return Err(AcpConnectFailure::ResumeUnsupported.into());}
         check_session_id(id)?;
         ensure!(!self.sessions.contains(id), "ACP session already attached");
         let mut params = json!({"sessionId":id,"cwd":self.workspace_path,"mcpServers":[]});
         ensure!(!self.setup_consumed, "ACP native research setup already bound to a session");
         self.session_setup.params(&self.capabilities,&mut params)?;
         if !choices.is_empty() {
-            validate_config_choices(&self.session_options(Some(id))?, choices)?;
+            validate_config_choices(&self.session_options(Some(id)).context(AcpConnectFailure::ConfigRejected)?,choices).context(AcpConnectFailure::ConfigRejected)?;
             params["configOptions"] = serde_json::to_value(choices)?;
         }
         ensure!(self.session_setup.session_authorized(),"Reviewed research session authority unavailable");

@@ -220,6 +220,36 @@ fn close(m:&mut SessionManager,id:&str){
  }
 }
 
+#[test]fn missing_complete_preserves_queue_until_new_reviewed_attempt_then_resume(){
+ use litshop_plugins::{acp::{AcpNativeTools,AcpSessionSetup},acp_sessions::QueueResumeReadiness as R,agent_loop::TerminalReason};
+ use std::sync::{Arc,atomic::{AtomicUsize,Ordering}};
+ for (id,request) in [("absent-recovery","no report"),("blocked-recovery","blocked lifecycle")]{
+    let root=tempfile::tempdir().unwrap();let mut m=SessionManager::new();let scope=QueueScope::default();
+    let mut profile=profile();profile.args=vec!["--queue-lifecycle".into()];
+    let calls=Arc::new(AtomicUsize::new(0));let c=calls.clone();
+    let native=AcpNativeTools::new_guarded(vec![litshop_plugins::lifecycle_wire::definition("complete").unwrap()],
+      move|_,_,current|{assert!(current());c.fetch_add(1,Ordering::SeqCst);Ok(serde_json::json!({"report_recorded":true,"terminal":true,"success_verified":false}))}).unwrap();
+    let setup=AcpSessionSetup::new(Some(native),None).unwrap().with_lifecycle_renewal(||Ok(()));
+    m.open_new_with_setup(id.into(),profile.review().unwrap(),vec![],setup,true,|_|None).unwrap();
+    wait(&m,id,|s|s.phase==SessionPhase::Ready);m.configure_queue(id,&root.path().join("queues"),scope.clone()).unwrap();
+    let t=m.send(id,request.into(),true).unwrap();let a=m.enqueue_after(id,t,"queued lifecycle".into(),"original reviewed queue".into(),true).unwrap();
+    assert_eq!(m.queue_resume_readiness(id),R::Running);complete(&m,id,t);
+    let failed=m.logical_terminal(id).unwrap();assert!(matches!(failed.reason,TerminalReason::Failed|TerminalReason::Blocked));
+    assert_eq!(m.queue_resume_readiness(id),R::NeedsNewCompletedTurn);assert!(m.resume_queue(id,true).is_err());
+    assert!(!m.can_dispatch_after(id,t));assert!(m.dispatch_queued_after(id,t,&scope).unwrap().is_none());
+    assert_eq!(m.queue_status(id).unwrap().entries[0].id,a.id);
+    let recovery=m.send(id,"reviewed recovery".into(),true).unwrap();complete(&m,id,recovery);
+    assert!(m.queue_status(id).unwrap().paused);assert_eq!(m.queue_resume_readiness(id),R::Completed);
+    assert!(m.dispatch_queued_after(id,recovery,&scope).unwrap().is_none());
+    assert!(m.resume_queue(id,false).is_err());m.resume_queue(id,true).unwrap();
+    let d=m.dispatch_queued_after(id,recovery,&scope).unwrap().unwrap();assert_eq!(d.entry_id,a.id);complete(&m,id,d.turn);
+    assert!(m.queue_status(id).unwrap().entries.is_empty());
+    assert_eq!(calls.load(Ordering::SeqCst),if request=="no report"{2}else{3});
+    assert_eq!(m.history(id).unwrap().turns.iter().map(|x|x.user_text.as_str()).collect::<Vec<_>>(),vec![request,"reviewed recovery","queued lifecycle"]);
+    close(&mut m,id);
+ }
+}
+
 #[test]fn actual_typed_prompt_capability_and_exact_durable_queue_snapshot(){
  use litshop_plugins::prompt_content::PromptAttachment;
  let root=tempfile::tempdir().unwrap();let mut m=SessionManager::new();let id="content-proof";let scope=QueueScope::default();
@@ -262,4 +292,26 @@ fn close(m:&mut SessionManager,id:&str){
  let out=c.prompt_with_attachments(&id,"typed-proof",&[PromptAttachment::Text{name:"Draft.txt".into(),text:"Must not cross pipe".into()}],|_|{}).unwrap();
  assert_eq!(out.stop_reason,"cancelled");assert!(out.text.is_empty());
  assert_eq!(c.prompt(&id,"accepted").unwrap().text,"ACK:accepted");
+}
+
+#[test]fn actual_connect_failures_are_typed_bounded_no_credentials_no_retry_loop(){
+ use litshop_plugins::acp::{AcpConnectFailure as F,AcpClient,AcpAttach};
+ for (mode,expected) in [("handshake",F::Handshake),("unsupported",F::AuthenticationUnavailable),
+     ("denied",F::AuthenticationDeclined),("failed",F::AuthenticationFailed),("retry",F::AuthenticationRequired)]{
+    let mut m=SessionManager::new();let mut p=profile();p.args=vec![format!("--connect-failure-{mode}")];
+    let mode=mode.to_owned();let id=mode.clone();
+    m.open_new(id.clone(),p.review().unwrap(),vec![],true,move|methods|{
+        assert!(!matches!(mode.as_str(),"handshake"|"unsupported"));assert_eq!(methods.len(),1);
+        (mode!="denied").then(||methods[0].id.clone())
+    }).unwrap();
+    let status=wait(&m,&id,|s|s.phase==SessionPhase::Failed);
+    assert_eq!(status.connection_failure,Some(expected));assert_eq!(status.error.as_deref(),Some(expected.message()));
+    assert!(!status.error.unwrap().contains("DO_NOT_DISPLAY"));
+ }
+ let mut p=profile();p.args=vec!["--connect-failure-unsupported".into()];let mut client=AcpClient::spawn_reviewed(&p.review().unwrap(),true).unwrap();
+ client.initialize().unwrap();
+ for (op,expected) in [(AcpAttach::Load{session_id:"prior".into()},F::LoadUnsupported),(AcpAttach::Resume{session_id:"prior".into()},F::ResumeUnsupported)]{
+    let e=client.attach_with_native_consent(op,|_|panic!("Unsupported capability must not ask for login")).unwrap_err();
+    assert_eq!(F::from_error(&e),expected);
+ }
 }

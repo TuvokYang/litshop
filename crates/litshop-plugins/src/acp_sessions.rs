@@ -1,6 +1,6 @@
 //! Concurrent, independently attached ACP conversations. A worker owns its
 //! child and isolated workspace. No automatic context transfer or replay.
-use crate::acp::{AcpAttach,AcpAuthMethod,AcpClient,AcpConfigChoice,AcpEvent,AcpRemoteError,AcpSessionSetup,CancelHandle,PromptResult,LegacySelector};
+use crate::acp::{AcpAttach,AcpAuthMethod,AcpClient,AcpConfigChoice,AcpConnectFailure,AcpEvent,AcpRemoteError,AcpSessionSetup,CancelHandle,PromptResult,LegacySelector};
 use crate::agent_telemetry::{AccountQuota,ContextUsage,CumulativeUsage,ModelCallUsage,TelemetryUpdate,TurnUsage};
 use crate::agent_profiles::{AgentLaunchReview,ConfigValue};
 use crate::prompt_content::{self,PromptAttachment,PromptCapabilities};
@@ -343,7 +343,8 @@ pub struct SessionStatus{
     pub session_epoch:String,
     pub binding:SessionBinding,pub phase:SessionPhase,
     pub active_turn:Option<u64>,pub completed_turn:Option<u64>,pub remote_id:Option<String>,
-    pub error:Option<String>,pub updates_truncated:bool,pub negotiated:Option<Arc<NegotiatedCapabilities>>,
+    pub error:Option<String>,
+    pub connection_failure:Option<AcpConnectFailure>,pub updates_truncated:bool,pub negotiated:Option<Arc<NegotiatedCapabilities>>,
     /// Compare-and-set revision of the provider's full editable config state.
     pub config_revision:u64,
     /// Any runtime data change, including telemetry on an idle session.
@@ -360,6 +361,10 @@ pub struct SessionStatus{
     /// Recoverable provider/configuration refusal; no arbitrary raw child error.
     pub runtime_error:Option<String>,
 }
+/// Read-only projection of the actor's queue resume admission. A failed
+/// logical attempt stays failed; the owner may send a new reviewed message.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum QueueResumeReadiness{Running,Completed,NeedsNewCompletedTurn,Unavailable}
 #[derive(Clone,Debug)]
 pub struct SessionUpdate{pub local_id:String,pub turn:Option<u64>,pub event:AcpEvent}
 #[path="session_logical.rs"] mod session_logical;
@@ -383,6 +388,22 @@ impl State{
         Ok(QueueOwner{local_id:self.status.local_id.clone(),session_epoch:self.status.session_epoch.clone(),
             remote_sha256:format!("{:x}",Sha256::digest(self.status.remote_id.as_ref().context("session not attached")?.as_bytes())),
             binding:self.status.binding.clone(),scope,config_revision:self.status.config_revision})
+    }
+    fn queue_resume_boundary(&self)->(QueueResumeReadiness,Option<u64>){
+        use QueueResumeReadiness::*;
+        let Some(q)=&self.queue else{return (Unavailable,None)};
+        if !self.logical.authorized()||!self.queue_owner(q.scope().clone()).is_ok_and(|o|q.may_resume(&o)){
+            return (Unavailable,None);
+        }
+        #[cfg(target_os="linux")] if self.verification_job.is_some(){return (Unavailable,None);}
+        if self.status.phase==SessionPhase::Running&&!self.cancel_requested{
+            return self.status.active_turn.map_or((Unavailable,None),|turn|(Running,Some(turn)));
+        }
+        if !self.runtime_idle(){return (Unavailable,None);}
+        let completed=self.last_turn.as_ref().filter(|t|
+            !self.cancel_requested&&t.result.stop_reason=="end_turn"&&self.status.completed_turn==Some(t.turn)&&self.logical.can_advance(t.turn));
+        if let Some(t)=completed{return (Completed,Some(t.turn));}
+        if self.logical.permits_new_attempt(){(NeedsNewCompletedTurn,None)}else{(Unavailable,None)}
     }
     fn queue_pause(&mut self,reason:&str){
         if let Some(q)=self.queue.as_mut(){if q.pause(reason).is_err(){self.status.runtime_error=Some("Queue persistence failed; automatic dispatch disabled".into());}self.runtime_changed();}
@@ -680,7 +701,7 @@ impl SessionManager{
         let history=saved.as_ref().map(|h|h.turns.clone()).unwrap_or_default();
         let next_turn=history.last().map_or(1,|t|t.turn.saturating_add(1));
         ensure!(next_turn<u64::MAX,"conversation turn limit");
-        let shared=Arc::new(Mutex::new(State{logical:SessionLoop::new(setup.xml_catalog.clone(),setup.native_loop_names(),setup.task_attempt.clone(),setup.xml_guard()),status:SessionStatus{local_id:local_id.clone(),session_epoch:uuid::Uuid::new_v4().to_string(),binding,phase:SessionPhase::Opening,active_turn:None,completed_turn:history.last().map(|t|t.turn),remote_id:None,error:None,updates_truncated:false,negotiated:None,config_revision:0,runtime_revision:0,config_pending:false,quota_pending:false,
+        let shared=Arc::new(Mutex::new(State{logical:SessionLoop::new(setup.xml_catalog.clone(),setup.native_loop_names(),setup.task_attempt.clone(),setup.xml_guard()),status:SessionStatus{local_id:local_id.clone(),session_epoch:uuid::Uuid::new_v4().to_string(),binding,phase:SessionPhase::Opening,active_turn:None,completed_turn:history.last().map(|t|t.turn),remote_id:None,error:None,connection_failure:None,updates_truncated:false,negotiated:None,config_revision:0,runtime_revision:0,config_pending:false,quota_pending:false,
             supports_account_quota:false,host_context_budget:review.profile().context_budget,usage:Arc::new(SessionUsageSnapshot::default()),turn_statistics:None,last_turn_telemetry:None,telemetry_persist_failed:false,transcript_persist_failed:false,runtime_error:None},cancel:None,cancel_requested:false,next_turn,queue:None,turn_observer:None,transcript_scope:project_launch,transcript_scope_frozen:false,fallback_prompt:None,last_turn:history.last().cloned(),history:history.into(),history_truncated:saved.as_ref().is_some_and(|h|h.truncated),updates:VecDeque::new(),update_bytes:0,#[cfg(target_os="linux")] verification_job:None}));
         if setup.native_loop_names().is_some(){setup.native_loop=Some(Arc::new(session_logical::NativeHost(Arc::downgrade(&shared))));}
         let (tx,rx)=mpsc::sync_channel(1);
@@ -692,10 +713,10 @@ impl SessionManager{
                 guard.verify(&review)?;
                 ensure!(setup.session_authorized(),"Reviewed research session authority unavailable");
                 if worker_state.lock().unwrap().status.phase==SessionPhase::Closing{return Ok(())}
-                let mut client=AcpClient::spawn_reviewed(&review,approved)?;
+                let mut client=AcpClient::spawn_reviewed(&review,approved).context(AcpConnectFailure::Launch)?;
                 client.restrict_to_research_controls();
                 {let mut s=worker_state.lock().unwrap();if s.status.phase==SessionPhase::Closing{return Ok(())}s.cancel=Some(client.cancel_handle());}
-                client.initialize()?;
+                client.initialize().context(AcpConnectFailure::Handshake)?;
                 // Direct native calls are permitted only while this exact reviewed
                 // conversation has a currently approved prompt, never during
                 // attach/replay or following cancellation. Do not hold the
@@ -1000,7 +1021,11 @@ impl SessionManager{
             s.status.config_pending=false;s.status.quota_pending=false;
             s.status.supports_account_quota=false;Arc::make_mut(&mut s.status.usage).account_quota=None;s.runtime_changed();
             if s.status.phase==SessionPhase::Closing{s.status.phase=SessionPhase::Closed;}
-            else if work.is_err(){s.status.error=Some(if s.status.remote_id.is_some(){"ACP session operation failed; reconnect explicitly"}else{"ACP process or session attach failed"}.into());s.status.phase=SessionPhase::Failed;}
+            else if let Err(error)=work{
+                if s.status.remote_id.is_some(){s.status.error=Some("ACP session operation failed; reconnect explicitly".into());}
+                else{let failure=AcpConnectFailure::from_error(&error);s.status.connection_failure=Some(failure);s.status.error=Some(failure.message().into());}
+                s.status.phase=SessionPhase::Failed;
+            }
             else if s.status.phase!=SessionPhase::Failed{s.status.phase=SessionPhase::Closed;}
         })?;
         self.entries.insert(local_id,Entry{shared,tx,worker,#[cfg(target_os="linux")] guard:weak_guard});Ok(())
@@ -1197,13 +1222,16 @@ impl SessionManager{
         let entry=self.entries.get(id).context("unknown conversation")?;let mut s=entry.shared.lock().unwrap();
         let result=s.queue.as_mut().context("queue not configured")?.pause("Owner paused queued work");s.runtime_changed();result
     }
+    pub fn queue_resume_readiness(&self,id:&str)->QueueResumeReadiness{
+        self.entries.get(id).filter(|e|!e.worker.is_finished()).and_then(|e|e.shared.lock().ok()).map_or(QueueResumeReadiness::Unavailable,|s|s.queue_resume_boundary().0)
+    }
     pub fn resume_queue(&self,id:&str,approved:bool)->Result<()>{
         ensure!(approved,"explicit queue resume required");
         let entry=self.entries.get(id).context("unknown conversation")?;let mut s=entry.shared.lock().unwrap();
-        ensure!(!s.cancel_requested&&matches!(s.status.phase,SessionPhase::Running|SessionPhase::Ready),"queue session is not live");
-        let boundary=if s.status.phase==SessionPhase::Running{s.status.active_turn.context("active turn missing")?}
-        else{let t=s.last_turn.as_ref().context("normal completion required")?;ensure!(t.result.stop_reason=="end_turn"&&s.status.completed_turn==Some(t.turn),"normal completion required");t.turn};
-        ensure!(s.status.phase==SessionPhase::Running||s.logical.can_advance(boundary),"not a completed logical attempt");
+        ensure!(!entry.worker.is_finished(),"queue worker unavailable");
+        let (readiness,boundary)=s.queue_resume_boundary();
+        ensure!(readiness!=QueueResumeReadiness::NeedsNewCompletedTurn,"Previous attempt did not complete. Send a new reviewed message, then resume the queue after it completes.");
+        let boundary=boundary.context("Queue cannot resume: authority, configuration, or active work changed")?;
         let scope=s.queue.as_ref().context("queue not configured")?.scope().clone();let owner=s.queue_owner(scope)?;
         let result=s.queue.as_mut().unwrap().resume(&owner,boundary);s.runtime_changed();result
     }

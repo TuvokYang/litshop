@@ -26,6 +26,7 @@ impl SessionLoop {
     pub(super) fn enabled(&self)->bool{self.catalog.is_some()}
     pub(super) fn authorized(&self)->bool{self.live.as_ref().is_none_or(|g|g())}
     pub(super) fn config_current(&self,revision:u64)->bool{self.machine.as_ref().is_some_and(|m|m.binding().config_revision==revision)}
+    pub(super) fn permits_new_attempt(&self)->bool{self.machine.as_ref().is_none_or(|m|m.phase()==LoopPhase::Terminal)}
     pub(super) fn can_advance(&self,turn:u64)->bool{!self.enabled()||self.boundary==Some(turn)}
     pub(super) fn take_receipt(&mut self)->Option<LoopTerminal>{self.receipt.take()}
     fn apply(&mut self,event:LoopEvent)->Result<Option<LoopPermit>>{

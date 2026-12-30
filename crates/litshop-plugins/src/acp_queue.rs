@@ -219,8 +219,11 @@ impl QueueStore{
         if self.snapshot.paused{return Ok(());}
         self.mutate(|s|{s.paused=true;s.paused_reason=Some(reason.into());Ok(())})
     }
+    pub(crate) fn may_resume(&self,o:&QueueOwner)->bool{
+        !self.faulted&&self.current_owner(o)&&self.snapshot.entries.iter().filter(|e|e.state==QueueEntryState::Pending).all(|e|e.owner==*o)
+    }
     pub(crate) fn resume(&mut self,o:&QueueOwner,boundary:u64)->Result<()>{
-        ensure!(self.current_owner(o)&&boundary>0,"queue owner changed");
+        ensure!(self.may_resume(o)&&boundary>0,"Queue owner, configuration or persistence changed; review pending work");
         self.mutate(|s|{
             ensure!(s.entries.iter().filter(|e|e.state==QueueEntryState::Pending).all(|e|e.owner==*o),"queued configuration changed; remove or review a new entry");
             for e in &mut s.entries{if e.state==QueueEntryState::Pending{e.after_turn=boundary;}}
