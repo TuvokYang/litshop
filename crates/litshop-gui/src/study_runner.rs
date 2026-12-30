@@ -276,7 +276,7 @@ fn dependency_fence(snapshot:&StudySnapshot,task:&StudyTask)->Result<DependencyF
     for id in &task.dependencies {
         let predecessor = snapshot.tasks.iter().find(|p| p.id == *id)
             .context("Missing task dependency")?;
-        ensure!(predecessor.status == TaskStatus::Succeeded && predecessor.blocked_by.is_empty(),
+        ensure!(predecessor.result_usable,
             "A dependency result is unavailable or stale");
         let output = predecessor.last_output.clone().context("Dependency output missing")?;
         ensure!(output.len() <= MAX_OUTPUT && !output.contains('\0'), "Invalid dependency output");

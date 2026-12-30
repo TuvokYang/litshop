@@ -684,7 +684,7 @@ fn summary_with_checkpoints(view: &StudyScheduleView, task: &StudyTask) -> Resul
 }
 fn task_summary(task: &StudyTask) -> Value {
     json!({"id":task.id,"title":task.title,"status":task.status,"revision":task.revision,"dependencies":task.dependencies,
-        "parent_id":task.parent_id,"blocked_by":task.blocked_by,"has_output":task.last_output.is_some(),"active_attempt":task.active_run.is_some()})
+        "parent_id":task.parent_id,"blocked_by":task.blocked_by,"result_usable":task.result_usable,"has_output":task.last_output.is_some(),"active_attempt":task.active_run.is_some()})
 }
 
 #[cfg(test)]
