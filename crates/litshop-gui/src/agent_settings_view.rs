@@ -2,6 +2,7 @@
 //! through the existing exact review path; capability data is a live probe,
 //! not a library grant or optimistic model/provider catalog.
 use super::*;
+use gpui_component::Disableable;
 use gpui::IntoElement;
 
 fn section(title:&'static str,icon:&'static str,body:Div)->Div{
