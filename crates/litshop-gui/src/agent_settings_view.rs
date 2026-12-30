@@ -41,7 +41,7 @@ impl AgentWindow{
     fn probe_key(&self)->&'static str{
         match self.current_probe().map(|p|p.phase){
             Some(SessionPhase::Ready)=>"agent.settings.tested",
-            Some(SessionPhase::Failed)=>"agent.test-failed",
+            Some(SessionPhase::Failed)=>self.current_probe().and_then(|p|p.failure).map(connection_failure_key).unwrap_or("agent.test-failed"),
             Some(SessionPhase::Closed)=>"agent.closed",
             _=>"agent.settings.not-tested",
         }
@@ -120,7 +120,8 @@ impl AgentWindow{
                     .child(div().size(px(40.)).rounded_lg().bg(rgb(0xE9F0FC)).flex().items_center().justify_center().flex_shrink_0().child(ds::icon("agent",ds::ACCENT,24.)))
                     .child(div().flex_1().min_w_0().flex().flex_col()
                         .child(div().truncate().text_size(px(19.)).font_weight(gpui::FontWeight::SEMIBOLD).child(title))
-                        .child(div().flex().flex_wrap().items_center().gap_1().child(muted("ACP · stdio")).child(status_chip(self.probe_key()))))
+                        .child(div().flex().flex_wrap().items_center().gap_1().child(muted("ACP · stdio"))
+                            .child({let key=self.probe_key();div().id("agent-profile-test-status").tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(i18n::text(key)).build(window,cx)).child(status_chip(key))})))
                     .child(ds::action("agent-profile-test","plug",i18n::action("agent.test"),!is_compact)
                         .when(!test_ready,|d|d.opacity(0.45))
                         .on_click(cx.listener(|this,_,window,cx|{
@@ -428,6 +429,7 @@ impl AgentWindow{
         if let Some(probe)=self.current_probe(){
             body=body.child(row("agent.settings.status",status_chip(self.probe_key()),compact))
                 .child(row("agent.review-revision",muted(probe.revision.to_string()),compact));
+            if let Some(failure)=probe.failure{body=body.child(div().px_3().py_2().child(muted(i18n::text(connection_failure_key(failure)))));}
             if let Some(caps)=&probe.capabilities{body=body.child(row("agent.settings.protocol",muted(format!("ACP v{}",caps.protocol_version)),compact));}
         }else{body=body.child(div().p_3().child(muted(i18n::text("agent.settings.no-log"))));}
         div().flex().flex_col().gap_3().min_w_0().child(section("agent.settings.test-log","history",body))

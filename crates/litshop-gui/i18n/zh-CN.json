@@ -10509,5 +10509,17 @@
   "agent.voice.stop": {"compact": "停止", "full": "结束录音并转写"},
   "agent.attachment.files": {"compact": "附件", "full": "附件"},
   "agent.paste.filename": {"compact": "文本", "full": "粘贴文本.txt"},
-  "agent.paste.limit": {"compact": "超限", "full": "粘贴文本超过 2 MiB，未保存、未截断，原剪贴板内容仍保留。"}
+  "agent.paste.limit": {"compact": "超限", "full": "粘贴文本超过 2 MiB，未保存、未截断，原剪贴板内容仍保留。"},
+  "agent.queue.new-completion": {"compact": "续接", "full": "先发送新消息，完成后继续队列。"},
+  "agent.connection.launch": {"compact": "启动", "full": "无法启动 Agent。检查组件和配置。"},
+  "agent.connection.handshake": {"compact": "握手", "full": "ACP 握手失败。检查 Agent 和协议版本。"},
+  "agent.connection.native-tools": {"compact": "工具", "full": "Agent 不支持所需的原生工具。检查配置。"},
+  "agent.connection.auth-required": {"compact": "登录", "full": "Agent 尚未登录。检查登录方式后重连。"},
+  "agent.connection.auth-unavailable": {"compact": "授权", "full": "没有可用的 Agent 登录方式。检查配置。"},
+  "agent.connection.auth-declined": {"compact": "取消", "full": "未批准登录。需要时重连。"},
+  "agent.connection.auth-failed": {"compact": "认证", "full": "登录失败。检查登录后重连。"},
+  "agent.connection.load": {"compact": "加载", "full": "Agent 不支持加载历史。打开本地历史或新建会话。"},
+  "agent.connection.resume": {"compact": "续接", "full": "Agent 不支持恢复会话。打开本地历史或新建会话。"},
+  "agent.connection.config": {"compact": "配置", "full": "Agent 拒绝配置。检查可用选项。"},
+  "agent.connection.attach": {"compact": "连接", "full": "无法打开会话。检查配置并重连。"}
 }

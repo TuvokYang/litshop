@@ -408,6 +408,7 @@ struct ProfileProbe{
     revision:u64,
     phase:SessionPhase,
     capabilities:Option<Arc<NegotiatedCapabilities>>,
+    failure:Option<litshop_plugins::acp::AcpConnectFailure>,
 }
 // Each review has its own unforgeable UI identity, including successive
 // authentication requests from the same child/conversation.
@@ -455,6 +456,21 @@ fn finish_auth(queue:&mut VecDeque<AuthReview>,token:&ReviewToken,method:Option<
     let request=queue.pop_front().expect("front checked");
     let _=request.reply.try_send(method);
     true
+}
+/// Typed, bounded connection diagnostics only. Provider stderr and arbitrary
+/// error text never become a presentation string.
+fn connection_failure_key(failure:litshop_plugins::acp::AcpConnectFailure)->&'static str{
+    use litshop_plugins::acp::AcpConnectFailure::*;
+    match failure{
+        Launch=>"agent.connection.launch",Handshake=>"agent.connection.handshake",
+        NativeToolsUnavailable=>"agent.connection.native-tools",
+        AuthenticationRequired=>"agent.connection.auth-required",
+        AuthenticationUnavailable=>"agent.connection.auth-unavailable",
+        AuthenticationDeclined=>"agent.connection.auth-declined",
+        AuthenticationFailed=>"agent.connection.auth-failed",
+        LoadUnsupported=>"agent.connection.load",ResumeUnsupported=>"agent.connection.resume",
+        ConfigRejected=>"agent.connection.config",Attach=>"agent.connection.attach",
+    }
 }
 fn conversation_phase_key(local_history:bool,phase:Option<SessionPhase>)->&'static str{
     if local_history{return "agent.history-local";}
@@ -1220,13 +1236,16 @@ impl AgentWindow{
         let c=self.conversations.get_mut(&self.active).context("conversation missing")?;
         anyhow::ensure!(c.connected&&c.local_history.is_none()&&c.xml_pending.is_none()&&c.xml_worker.is_none()&&c.xml_result.is_none(),"conversation not ready");
         anyhow::ensure!(c.research_mode==ResearchMode::None||c.research_lease.as_ref().is_some_and(|lease|lease.authorized()),i18n::text("research.revoked"));
+        use litshop_plugins::acp_sessions::QueueResumeReadiness;
+        let readiness=self.manager.queue_resume_readiness(&c.id);
+        anyhow::ensure!(readiness!=QueueResumeReadiness::NeedsNewCompletedTurn,i18n::text("agent.queue.new-completion"));
         let status=self.manager.status(&c.id).context("session missing")?;
         if c.busy{
-            anyhow::ensure!(c.turn.is_some()&&status.phase==SessionPhase::Running&&status.active_turn==c.turn,"active turn changed");
+            anyhow::ensure!(readiness==QueueResumeReadiness::Running&&c.turn.is_some()&&status.phase==SessionPhase::Running&&status.active_turn==c.turn,"active turn changed");
             return self.manager.resume_queue(&c.id,true);
         }
         let completed=c.last_completed_normal_turn.context("normal completion required")?;
-        anyhow::ensure!(c.turn.is_none()&&status.phase==SessionPhase::Ready&&status.completed_turn==Some(completed)&&!status.config_pending&&!status.quota_pending
+        anyhow::ensure!(readiness==QueueResumeReadiness::Completed&&c.turn.is_none()&&status.phase==SessionPhase::Ready&&status.completed_turn==Some(completed)&&!status.config_pending&&!status.quota_pending
             &&c.transcript_bytes()<=MAX_TRANSCRIPT_BYTES-512*1024,"normal completion required");
         anyhow::ensure!(self.manager.last_turn(&c.id).is_some_and(|t|t.turn==completed&&t.result.stop_reason=="end_turn"),"normal completion changed");
         self.manager.resume_queue(&c.id,true)?;
@@ -1335,7 +1354,7 @@ impl AgentWindow{
 
             if c.test_only&&matches!(status.phase,SessionPhase::Ready|SessionPhase::Failed|SessionPhase::Closed){
                 if let (Some(id),Some(revision))=(&c.profile_id,c.profile_revision){
-                    self.profile_probes.insert(id.clone(),ProfileProbe{revision,phase:status.phase,capabilities:status.negotiated.clone()});
+                    self.profile_probes.insert(id.clone(),ProfileProbe{revision,phase:status.phase,capabilities:status.negotiated.clone(),failure:status.connection_failure});
                 }
             }
             if c.test_only&&status.phase==SessionPhase::Ready{
@@ -1369,7 +1388,7 @@ impl AgentWindow{
             let connected=matches!(status.phase,SessionPhase::Ready|SessionPhase::Running);
             let label=match status.phase{SessionPhase::Opening=>"agent.opening",SessionPhase::Ready=>"agent.ready",
                 SessionPhase::Running=>"agent.running",SessionPhase::Closing=>"agent.closing",SessionPhase::Closed=>"agent.closed",SessionPhase::Failed=>"agent.failed"};
-            let state=match status.error{Some(e)=>format!("{} · {e}",i18n::text(label)),None=>i18n::text(label).to_owned()};
+            let state=status.connection_failure.map(|failure|i18n::text(connection_failure_key(failure))).unwrap_or_else(||i18n::text(label)).to_owned();
             if !busy&&c.turn.is_some(){
                 let mut completed_normally=None;
                 if let Some(t)=self.manager.last_turn(&c.id){
@@ -1603,13 +1622,19 @@ impl AgentWindow{
         let editable=owner_current&&(!c.busy||can_queue)&&c.local_history.is_none()&&!c.prompt_draft.busy;
         let has_input=!c.composer.read(cx).value().trim().is_empty()||c.prompt_draft.has_files();
         let runtime_status=self.manager.status(&c.id);
+        let connect_failure=runtime_status.as_ref().and_then(|s|s.connection_failure);
         let runtime_pending=runtime_status.as_ref().is_some_and(|s|s.config_pending||s.quota_pending);
         let can_send=!c.busy&&editable&&c.connected&&!runtime_pending&&(c.research_mode==ResearchMode::None||c.research_lease.as_ref().is_some_and(|l|l.is_live()))&&has_input&&c.prompt_draft.loaded;
         let queue_snapshot=self.manager.queue_status(&c.id);
         let queue_entries=queue_snapshot.as_ref().map(|q|q.entries.iter().filter(|entry|matches!(entry.state,litshop_plugins::acp_queue::QueueEntryState::Pending|litshop_plugins::acp_queue::QueueEntryState::Retained|litshop_plugins::acp_queue::QueueEntryState::Uncertain{..})).collect::<Vec<_>>()).unwrap_or_default();
+        use litshop_plugins::acp_sessions::QueueResumeReadiness;
+        let queue_paused_pending=queue_snapshot.as_ref().is_some_and(|q|q.paused&&q.entries.iter().any(|e|matches!(e.state,litshop_plugins::acp_queue::QueueEntryState::Pending)));
+        let queue_readiness=if queue_paused_pending{self.manager.queue_resume_readiness(&c.id)}else{QueueResumeReadiness::Unavailable};
         let queue_resume_idle=owner_current&&!c.busy&&c.connected&&c.turn.is_none()&&!runtime_pending&&c.last_completed_normal_turn.is_some()
             &&runtime_status.as_ref().is_some_and(|s|s.phase==SessionPhase::Ready&&s.completed_turn==c.last_completed_normal_turn);
-        let queue_can_resume=(can_queue||queue_resume_idle)&&queue_snapshot.as_ref().is_some_and(|q|q.paused&&q.entries.iter().any(|e|matches!(e.state,litshop_plugins::acp_queue::QueueEntryState::Pending)));
+        let queue_can_resume=queue_paused_pending&&((can_queue&&queue_readiness==QueueResumeReadiness::Running)
+            ||(queue_resume_idle&&queue_readiness==QueueResumeReadiness::Completed));
+        let queue_needs_completion=owner_current&&c.connected&&!c.busy&&queue_paused_pending&&queue_readiness==QueueResumeReadiness::NeedsNewCompletedTurn;
         let queue_typed=can_queue&&editable&&has_input&&c.prompt_draft.loaded;
         let draft=self.writable_chat(c)&&!c.connected&&!c.busy&&c.messages.is_empty()&&c.local_history.is_none();
         let research_id=c.id.clone();
@@ -1643,15 +1668,21 @@ impl AgentWindow{
             let row=div().flex().flex_none().items_start().w_full().min_w_0();
             let card=div().min_w_0().text_base().text_color(rgb(0x27272A));
             if human {
-                // A bounded explicit width avoids the text intrinsic-width
-                // collapse seen in a flex row on the native GPUI backend.
-                // The percentage cap still wraps within the small float.
-                let natural=text.lines().map(|line|line.chars().take(80)
-                    .map(|ch|if ch.is_ascii(){9u32}else{17u32}).sum::<u32>())
-                    .max().unwrap_or(0);
-                let width=(natural.saturating_add(32)).clamp(72,600) as f32;
-                row.justify_end().child(card.flex_none().w(px(width)).max_w(gpui::relative(0.85))
-                    .px_4().py_3().rounded(px(18.)).bg(rgb(0xF0F1F2)).child(text))
+                // Measure with the same font and pixel size used to draw
+                // the bubble. Character counts undermeasure wide glyphs
+                // (QUEUE-HOLD split its final D); explicit width prevents
+                // GPUI intrinsic-width collapse. The 85% row cap tracks
+                // the actual, responsive 780px transcript column.
+                let style=window.text_style();
+                let font_size=window.rem_size();
+                let padding=f32::from(font_size);
+                let width=message_width::bubble_width(&text,padding,CHAT_COLUMN_WIDTH*0.85,|line|{
+                    if line.is_empty(){return 0.;}
+                    let shape=window.text_system().shape_line(SharedString::from(line.to_owned()),font_size,&[style.to_run(line.len())],None);
+                    f32::from(shape.width)
+                });
+                row.justify_end().child(card.font(style.font()).text_size(font_size).flex_none().w(px(width)).max_w(gpui::relative(0.85))
+                    .pl(px(padding)).pr(px(padding)).py_3().rounded(px(18.)).bg(rgb(0xF0F1F2)).child(text))
             } else {row.items_start().gap_3()
                   .child(div().flex_shrink_0().size(px(30.)).rounded_full().border_1().border_color(rgb(0xE4E4E7)).flex().items_center().justify_center().child(ds::icon("chat",0x52525B,15.)))
                   .child(div().flex_1().min_w_0().pt_1().child(card.w_full().child(text)))}
@@ -1752,6 +1783,12 @@ impl AgentWindow{
                     }
                     menu
                 })))
+             .children((!empty).then_some(connect_failure).flatten().map(|failure|{
+                 let key=connection_failure_key(failure);
+                 div().id("agent-connection-failure").text_xs().text_color(rgb(ds::DANGER)).truncate()
+                     .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(i18n::text(key)).build(window,cx))
+                     .child(i18n::compact(key))
+             }))
              .child(div().flex_1())
              .children(self.verification_button(c,cx))
              .children(((c.local_history.is_some()||self.manager.status(&c.id).is_some_and(|s|s.remote_id.is_some()))&&!c.busy).then(||ds::chat_action("agent-history-save","export",i18n::action("agent.history-save"),true).on_click(cx.listener(|this,_,window,cx|{
@@ -1777,8 +1814,8 @@ impl AgentWindow{
              .child(div().w_full().max_w(px(CHAT_COLUMN_WIDTH)).min_w_0().flex_none().flex().flex_col().gap_6().px_3().py_6()
                .children(empty.then(||div().flex_none().w_full().min_h(px(180.)).flex().flex_col().items_center().justify_center().gap_3()
                  .child(div().size(px(44.)).rounded_full().border_1().border_color(rgb(0xE4E4E7)).flex().items_center().justify_center().child(ds::icon("chat",0x52525B,24.)))
-                 .child(div().text_lg().font_weight(gpui::FontWeight::SEMIBOLD).child(i18n::text("agent.empty-title")))
-                 .child(muted(i18n::text(if c.connected{"agent.empty-ready"}else{"agent.empty-hint"})))))
+                 .child(div().text_lg().font_weight(gpui::FontWeight::SEMIBOLD).child(i18n::text(if connect_failure.is_some(){"agent.failed"}else{"agent.empty-title"})))
+                 .child(muted(i18n::text(connect_failure.map(connection_failure_key).unwrap_or(if c.connected{"agent.empty-ready"}else{"agent.empty-hint"}))))))
                .children((0..=c.messages.len()).flat_map(|index|{
                    let mut rows=Vec::new();
                    for (i,card) in c.activity.cards.iter().enumerate().filter(|(_,card)|card.anchor==index){
@@ -1864,6 +1901,7 @@ impl AgentWindow{
                         .child(div().flex_1().text_xs().text_color(rgb(ds::MUTED)).child(format!("{} {}",i18n::compact(if queue_snapshot.as_ref().is_some_and(|q|q.paused){"agent.queue.paused"}else{"agent.queue.pending"}),queue_entries.len())))
                         .children(queue_can_resume.then(||session_controls::composer_action("agent-queue-resume","play",i18n::action("agent.queue.resume"),true,false)
                             .on_click(cx.listener(|this,_,_,cx|{let r=this.resume_composer_queue();this.report(r,cx);})))) )
+                    .children(queue_needs_completion.then(||div().px_2().text_xs().text_color(rgb(ds::MUTED)).child(i18n::text("agent.queue.new-completion"))))
                     .children(queue_entries.into_iter().map(|entry|{
                         let entry_id=entry.id.clone();
                         let boundary=match entry.state{
@@ -2095,6 +2133,8 @@ mod verification_view;
 mod chat_filing;
 #[path="agent_composer_ui.rs"]
 mod composer_ui;
+#[path="agent_message_width.rs"]
+mod message_width;
 #[path="agent_voice_ui.rs"]
 mod agent_voice_ui;
 #[path="agent_voice_settings.rs"]
