@@ -1,0 +1,8 @@
+node_modules/**
+src/**
+test/**
+tsconfig.json
+build.mjs
+package-lock.json
+dist/rpc.test.js
+dist/peer.js

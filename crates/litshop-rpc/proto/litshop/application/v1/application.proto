@@ -1,0 +1,317 @@
+syntax = "proto3";
+package litshop.application.v1;
+
+// Formal application/host contract, separate from the ACP JSON-RPC transport.
+// Each stdio frame is a 4-byte unsigned big-endian length followed by one
+// serialized Frame. Both peers enforce a 512 KiB length before allocating,
+// direction-specific bodies, and positive increasing request ids <= 2^53-1.
+// IDs are separate for frontend -> daemon and daemon -> active frontend.
+// No service/HTTP listener is implied by this schema.
+message Frame {
+  oneof direction {
+    ApplicationRequest application_request = 1;
+    ApplicationResponse application_response = 2;
+    HostRequest host_request = 3;
+    HostResponse host_response = 4;
+    ApplicationEvent application_event = 5; // reserved until implemented and advertised
+  }
+}
+
+message RpcError { int32 code = 1; string message = 2; }
+message Empty {}
+message Initialize {
+  uint32 protocol_version = 1;
+  string client_name = 2;
+  HostCapabilities host = 3;
+}
+message Capabilities {
+  uint32 protocol_version = 1;
+  bool library_read = 2;
+  bool research_read = 3;
+  bool mutation = 4;
+  bool event_subscription = 5;
+  bool workspace_bridge = 6;
+  bool agent_runtime_bridge = 7;
+  uint32 max_frame_bytes = 8;
+  uint32 max_page = 9;
+  PreviewAvailability host_pdf_preview = 10;
+  // Present only when a reviewed metadata writer was opened on startup.
+  string owner_session = 11;
+  bool committed_event_poll = 12;
+  bool metadata_recovery = 13;
+}
+message HostCapabilities {
+  bool preview_capability = 1;
+  bool open_document = 2;
+  bool show_diff = 3;
+  bool pick_file = 4;
+  bool current_workspace = 5;
+  bool watch_workspace = 6;
+}
+message ItemCursor { string title = 1; string id = 2; }
+message ListItems { ItemCursor after = 1; uint32 limit = 2; }
+message SearchItems { string query = 1; ItemCursor after = 2; uint32 limit = 3; }
+message GetItem { string id = 1; }
+message ItemSummary { string id = 1; string title = 2; uint64 revision = 3; }
+message ItemPage { repeated ItemSummary items = 1; ItemCursor next = 2; }
+message OptionalString { string value = 1; }
+message ItemDetail {
+  ItemSummary summary = 1;
+  repeated string creators = 2;
+  OptionalString doi = 3;
+  OptionalString date = 4;
+  OptionalString publication = 5;
+  OptionalString item_type = 6;
+  uint32 attachments = 7;
+  uint32 notes = 8;
+  uint32 annotations = 9;
+  // Only a writer-mode connection receives the editable projection and full
+  // logical manifest digest. Extra/reserved metadata and paths are excluded.
+  EditableMetadata editable = 10;
+  string manifest_sha256 = 11;
+}
+message ListResearch { OptionalString after = 1; uint32 limit = 2; }
+message ResearchSummary {
+  string id = 1;
+  string name = 2;
+  uint64 generation = 3;
+  uint32 references = 4;
+}
+message ResearchPage { repeated ResearchSummary projects = 1; OptionalString next = 2; }
+
+message ApplicationRequest {
+  uint64 request_id = 1;
+  oneof method {
+    Initialize initialize = 2;
+    Empty capabilities = 3;
+    ListItems list_library = 4;
+    SearchItems search_library = 5;
+    GetItem get_item = 6;
+    ListResearch list_research = 7;
+    ReviewMetadataMutation review_metadata = 8;
+    CommitMetadataMutation commit_metadata = 9;
+    CancelMutationReview cancel_review = 10;
+    RevokeMetadataWriter revoke_writer = 11;
+    PollCommittedEvents poll_committed_events = 12;
+    InspectMetadataRecovery inspect_metadata_recovery = 13;
+    ReviewMetadataRecovery review_metadata_recovery = 14;
+    CommitMetadataRecovery commit_metadata_recovery = 15;
+  }
+}
+message ApplicationResponse {
+  uint64 request_id = 1;
+  oneof result {
+    RpcError error = 2;
+    Capabilities capabilities = 3;
+    ItemPage item_page = 4;
+    ItemDetail item_detail = 5;
+    ResearchPage research_page = 6;
+    MutationReview mutation_review = 7;
+    MutationReceipt mutation_receipt = 8;
+    Empty completed = 9;
+    CommittedEvents committed_events = 10;
+    RecoveryStatus recovery_status = 11;
+    RecoveryReview recovery_review = 12;
+    RecoveryOutcome recovery_outcome = 13;
+  }
+}
+
+// Single-item metadata workflow. Every edit replaces this whitelisted view;
+// non-editable existing metadata (including reserved extra fields), notes,
+// attachments, versions, and annotations are preserved by Core.
+message EditableMetadata {
+  string title = 1;
+  repeated string creators = 2;
+  repeated string tags = 3;
+  repeated string collections = 4;
+  OptionalString doi = 5;
+  OptionalString date = 6;
+  OptionalString publication = 7;
+  OptionalString item_type = 8;
+  OptionalString url = 9;
+  OptionalString abstract_text = 10;
+}
+message CreateMetadata { EditableMetadata after = 1; }
+message EditMetadata {
+  string item_id = 1;
+  uint64 expected_revision = 2;
+  string expected_manifest_sha256 = 3;
+  EditableMetadata after = 4;
+}
+message ReviewMetadataMutation {
+  string owner_session = 1;
+  string operation_id = 2; // stable canonical UUID, retained by the owner
+  oneof operation { CreateMetadata create = 3; EditMetadata edit = 4; }
+}
+message MutationReview {
+  string operation_id = 1;
+  string review_id = 2; // opaque, ephemeral, single-use, connection-bound
+  string review_sha256 = 3;
+  EditableMetadata before = 4;
+  EditableMetadata after = 5;
+  string item_id = 6;
+  uint64 expected_revision = 7;
+  string expected_manifest_sha256 = 8;
+  MutationReceipt existing = 9; // previous disposition; no review_id if terminal
+}
+message CommitMetadataMutation {
+  string owner_session = 1;
+  string review_id = 2;
+  string review_sha256 = 3;
+}
+message CancelMutationReview { string owner_session = 1; string review_id = 2; }
+message RevokeMetadataWriter { string owner_session = 1; }
+enum MutationDisposition {
+  MUTATION_DISPOSITION_UNSPECIFIED = 0;
+  MUTATION_DISPOSITION_COMMITTED = 1;
+  MUTATION_DISPOSITION_ALREADY_COMMITTED = 2;
+  MUTATION_DISPOSITION_AUTHORITY_PROJECTION_PENDING = 3;
+  MUTATION_DISPOSITION_OBSERVED_EQUIVALENT = 4;
+  MUTATION_DISPOSITION_IN_DOUBT = 5;
+}
+message MutationReceipt {
+  string operation_id = 1;
+  MutationDisposition disposition = 2;
+  ItemSummary item = 3; // exact committed revision when verified; never guessed
+  string review_sha256 = 4; // canonical reviewed operation digest
+}
+message EventCursor { string epoch = 1; uint64 sequence = 2; }
+message PollCommittedEvents { string owner_session = 1; EventCursor after = 2; uint32 limit = 3; }
+message CommittedEvent { uint64 sequence = 1; MutationReceipt receipt = 2; }
+message CommittedEvents {
+  EventCursor cursor = 1;
+  bool reset_required = 2; // reconnect, missing cursor or replay gap: requery
+  repeated CommittedEvent events = 3;
+}
+
+// Recovery never replays an unknown request. The caller must retain the exact
+// original typed proposal and its review SHA, inspect current native authority,
+// and explicitly review a fresh state digest. Same writer lease, separate
+// single-use review token, no automatic recovery or rollback.
+message InspectMetadataRecovery {
+  ReviewMetadataMutation original = 1; // optional exact re-entered proposal
+  string expected_review_sha256 = 2;
+  // Ledger-only alternative, when the native journal can reconstruct the
+  // exact approved proposal; no frontend persistence of metadata is needed.
+  string owner_session = 3;
+  string operation_id = 4;
+}
+enum RecoveryState {
+  RECOVERY_STATE_UNSPECIFIED = 0;
+  RECOVERY_STATE_NO_JOURNAL = 1;
+  RECOVERY_STATE_PENDING = 2;
+  RECOVERY_STATE_OBSERVED_EQUIVALENT = 3;
+  RECOVERY_STATE_AUTHORITY_PROJECTION_PENDING = 4;
+  RECOVERY_STATE_COMMITTED = 5;
+  RECOVERY_STATE_ABORTED = 6;
+  RECOVERY_STATE_CONFLICT = 7;
+}
+enum RecoveryAction {
+  RECOVERY_ACTION_NONE = 0;
+  RECOVERY_ACTION_RESUME_CREATE = 1;
+  RECOVERY_ACTION_RECONCILE_CREATED_PROJECTION = 2;
+  RECOVERY_ACTION_RESUME_EDIT = 3;
+  RECOVERY_ACTION_ACKNOWLEDGE_EQUIVALENT_EDIT = 4;
+  RECOVERY_ACTION_FINALIZE_EDIT_RECEIPT = 5;
+}
+message RecoveryStatus {
+  string operation_id = 1;
+  string review_sha256 = 2;
+  RecoveryState state = 3;
+  RecoveryAction action = 4;
+  string state_sha256 = 5; // exact bounded verified state, including current head
+  EditableMetadata before = 6;
+  EditableMetadata after = 7;
+  ItemSummary current_item = 8;
+  string current_manifest_sha256 = 9;
+  bool current_deleted = 10;
+  MutationReceipt existing = 11;
+  string native_plan_sha256 = 12; // exact Core edit plan digest when available
+  string native_journal_sha256 = 13; // canonical exposed native status witness
+  string planned_item_id = 14;
+  bool requires_original_proposal = 15;
+  EditableMetadata current = 16; // verified current projection, absent if not safely bounded
+}
+message ReviewMetadataRecovery {
+  InspectMetadataRecovery inspect = 1;
+  string expected_state_sha256 = 2;
+}
+message RecoveryReview {
+  RecoveryStatus status = 1;
+  string recovery_id = 2;
+}
+message CommitMetadataRecovery {
+  string owner_session = 1;
+  string recovery_id = 2;
+  string state_sha256 = 3;
+}
+message RecoveryOutcome {
+  RecoveryStatus status = 1;
+  MutationReceipt receipt = 2; // Committed only when this recovery publishes a new revision
+}
+
+// Backend -> the currently attached host process. No unrestricted host command,
+// path, clipboard contents, authentication material, model or Agent API.
+enum DocumentKind {
+  DOCUMENT_KIND_UNSPECIFIED = 0;
+  DOCUMENT_KIND_PDF = 1;
+  DOCUMENT_KIND_TEXT = 2;
+  DOCUMENT_KIND_IMAGE = 3;
+  DOCUMENT_KIND_HTML = 4;
+}
+enum PreviewAvailability {
+  PREVIEW_AVAILABILITY_UNSPECIFIED = 0;
+  PREVIEW_AVAILABILITY_SUPPORTED = 1;
+  PREVIEW_AVAILABILITY_UNSUPPORTED = 2;
+}
+enum OpenMode {
+  OPEN_MODE_UNSPECIFIED = 0;
+  OPEN_MODE_PREVIEW = 1;
+  OPEN_MODE_READ_ONLY = 2;
+  OPEN_MODE_EDIT = 3;
+}
+message PreviewCapability { DocumentKind kind = 1; }
+message PreviewResult { PreviewAvailability availability = 1; }
+// opaque_uri is an owner-issued and session-scoped reference; it is not an
+// arbitrary file:// URL. A host must validate its binding and capability.
+message DocumentRef { string opaque_uri = 1; DocumentKind kind = 2; }
+message OpenDocument { DocumentRef document = 1; OpenMode mode = 2; }
+message ShowDiff { DocumentRef before = 1; DocumentRef after = 2; }
+message PickFile { repeated DocumentKind kinds = 1; bool multiple = 2; }
+message PickedFiles { repeated DocumentRef files = 1; }
+message WorkspaceBinding {
+  string project_id = 1;
+  uint64 generation = 2;
+  string opaque_capability_id = 3;
+}
+message WatchWorkspace { WorkspaceBinding binding = 1; }
+message WatchReceipt { string subscription_id = 1; }
+message HostRequest {
+  uint64 request_id = 1;
+  oneof method {
+    PreviewCapability preview_capability = 2;
+    OpenDocument open_document = 3;
+    ShowDiff show_diff = 4;
+    PickFile pick_file = 5;
+    Empty workspace_current = 6;
+    WatchWorkspace workspace_watch = 7;
+  }
+}
+message HostResponse {
+  uint64 request_id = 1;
+  oneof result {
+    RpcError error = 2;
+    PreviewResult preview = 3;
+    Empty completed = 4;
+    PickedFiles files = 5;
+    WorkspaceBinding workspace = 6;
+    WatchReceipt watch = 7;
+  }
+}
+message ApplicationEvent {
+  uint64 sequence = 1;
+  oneof change {
+    ItemSummary item_changed = 2;
+    ResearchSummary project_changed = 3;
+  }
+}
