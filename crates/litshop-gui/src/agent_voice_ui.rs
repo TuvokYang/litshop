@@ -36,6 +36,73 @@ trait VoiceBackend {
     fn recorder(&self, dir: &Path) -> Command;
     fn transcriber(&self, dir: &Path) -> Command;
 }
+const CONFIG_KEYS: [&str; 4] = [
+    "LITSHOP_VOICE_FFMPEG",
+    "LITSHOP_VOICE_WHISPER",
+    "LITSHOP_VOICE_MODEL",
+    "LITSHOP_VOICE_MIC",
+];
+#[derive(Clone, Default)]
+pub(super) struct VoicePaths(pub(super) [String; 4]);
+impl VoicePaths {
+    fn path() -> Result<PathBuf, String> {
+        #[cfg(windows)]
+        let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
+        #[cfg(not(windows))]
+        let base = std::env::var_os("XDG_CONFIG_HOME")
+            .filter(|s| !s.is_empty())
+            .map(PathBuf::from)
+            .or_else(|| {
+                std::env::var_os("HOME")
+                    .map(PathBuf::from)
+                    .map(|p| p.join(".config"))
+            });
+        let base = base
+            .filter(|p| p.is_absolute())
+            .ok_or_else(|| "Local voice configuration directory unavailable.".to_string())?;
+        Ok(base.join("litshop").join("voice-input.json"))
+    }
+    pub(super) fn load() -> Result<Self, String> {
+        let mut fallback = Self::default();
+        for (i, key) in CONFIG_KEYS.iter().enumerate() {
+            fallback.0[i] = std::env::var(key).unwrap_or_default();
+        }
+        let path = Self::path()?;
+        match std::fs::symlink_metadata(&path) {
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(fallback),
+            Ok(meta) if meta.is_file() && meta.len() <= 16_384 => {
+                let input = std::fs::read(&path)
+                    .map_err(|_| "Unable to read local voice settings.".to_string())?;
+                serde_json::from_slice::<[String; 4]>(&input)
+                    .map(Self)
+                    .map_err(|_| "Invalid local voice settings.".into())
+            }
+            _ => Err("Invalid local voice settings file.".into()),
+        }
+    }
+    pub(super) fn persist(&self) -> Result<(), String> {
+        LocalVoice::from_paths(self)?;
+        let path = Self::path()?;
+        let parent = path
+            .parent()
+            .ok_or_else(|| "Invalid voice settings path.".to_string())?;
+        std::fs::create_dir_all(parent)
+            .map_err(|_| "Cannot create voice settings directory.".to_string())?;
+        let bytes = serde_json::to_vec(&self.0)
+            .map_err(|_| "Cannot serialize voice settings.".to_string())?;
+        if bytes.len() > 16_384 {
+            return Err("Voice settings too large.".into());
+        }
+        let mut out = tempfile::NamedTempFile::new_in(parent)
+            .map_err(|_| "Cannot create voice settings file.".to_string())?;
+        out.write_all(&bytes)
+            .and_then(|_| out.as_file().sync_all())
+            .map_err(|_| "Cannot save voice settings.".to_string())?;
+        out.persist(path)
+            .map_err(|_| "Cannot replace voice settings.".to_string())?;
+        Ok(())
+    }
+}
 struct LocalVoice {
     ffmpeg: PathBuf,
     whisper: PathBuf,
@@ -43,9 +110,10 @@ struct LocalVoice {
     device: OsString,
 }
 impl LocalVoice {
-    fn checked_file(key: &str) -> Result<PathBuf, String> {
-        let raw = std::env::var_os(key)
-            .ok_or_else(|| format!("Set {key} to an installed local file."))?;
+    fn checked_file(key: &str, raw: &str) -> Result<PathBuf, String> {
+        if raw.is_empty() {
+            return Err(format!("Set {key} to an installed local file."));
+        }
         let path = PathBuf::from(raw);
         if !path.is_absolute() {
             return Err(format!("{key} must be an absolute local path."));
@@ -97,14 +165,15 @@ impl LocalVoice {
         Ok(path)
     }
     fn from_owner_config() -> Result<Self, String> {
-        let ffmpeg = Self::checked_file("LITSHOP_VOICE_FFMPEG")?;
-        let whisper = Self::checked_file("LITSHOP_VOICE_WHISPER")?;
-        let model = Self::checked_file("LITSHOP_VOICE_MODEL")?;
+        Self::from_paths(&VoicePaths::load()?)
+    }
+    fn from_paths(paths: &VoicePaths) -> Result<Self, String> {
+        let ffmpeg = Self::checked_file(CONFIG_KEYS[0], &paths.0[0])?;
+        let whisper = Self::checked_file(CONFIG_KEYS[1], &paths.0[1])?;
+        let model = Self::checked_file(CONFIG_KEYS[2], &paths.0[2])?;
         #[cfg(windows)]
         let device = {
-            let name = std::env::var("LITSHOP_VOICE_MIC").map_err(|_| {
-                "Set LITSHOP_VOICE_MIC to your DirectShow microphone name.".to_string()
-            })?;
+            let name = &paths.0[3];
             if name.trim().is_empty() || name.len() > 1024 || name.contains(['\r', '\n', '\0', ':'])
             {
                 return Err("Invalid DirectShow microphone name.".into());
@@ -113,9 +182,7 @@ impl LocalVoice {
         };
         #[cfg(target_os = "macos")]
         let device = {
-            let value = std::env::var("LITSHOP_VOICE_MIC").map_err(|_| {
-                "Set LITSHOP_VOICE_MIC to your AVFoundation audio input index.".to_string()
-            })?;
+            let value = &paths.0[3];
             let n = value
                 .parse::<u32>()
                 .map_err(|_| "Invalid AVFoundation audio input index.".to_string())?;
@@ -261,6 +328,13 @@ pub(super) struct VoiceCapture {
     retiring: Option<JoinHandle<()>>,
 }
 impl VoiceCapture {
+    /// Does not start a recorder or probe a device: only reads owner local config.
+    pub(super) fn configured() -> bool {
+        VoicePaths::load().is_ok_and(|p| {
+            p.0[..3].iter().all(|v| !v.is_empty())
+                && (!cfg!(any(windows, target_os = "macos")) || !p.0[3].is_empty())
+        })
+    }
     /// Metadata-only availability; callers should only use this on demand.
     pub(super) fn available() -> Result<(), String> {
         LocalVoice::from_owner_config().map(|_| ())
