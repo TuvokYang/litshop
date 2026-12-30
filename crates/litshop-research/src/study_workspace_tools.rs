@@ -756,7 +756,8 @@ impl StudyWorkspaceToolLease {
                 self.current()?;
             }
         }
-        let result = self.dispatch(id, call, grant_current, session_current);
+        let result = if !id.descriptor().requires_write{crate::effective_work::measure(crate::effective_work::WorkKind::WorkspaceRead,||self.dispatch(id,call,grant_current,session_current))}
+            else{self.dispatch(id,call,grant_current,session_current)};
         // Neither OS errors nor callbacks may disclose host path/error details.
         // An unavailable result may follow a committed action; never encourage
         // an automatic retry, retained transaction history is the authority.
@@ -897,7 +898,7 @@ impl StudyWorkspaceToolLease {
                     return Err(litshop_plugins::acp::native_research_denied());
                 }
                 self.current()?;
-                let receipt = self.project.with_reviewed_snapshot(&self.snapshot, || {
+                let receipt = crate::effective_work::measure(crate::effective_work::WorkKind::WorkspaceCommit,||self.project.with_reviewed_snapshot(&self.snapshot, || {
                     ensure!(
                         Instant::now() < deadline && grant() && self.is_locally_live(),
                         "workspace mutation review expired or revoked"
@@ -908,7 +909,7 @@ impl StudyWorkspaceToolLease {
                     mutation.apply(&self.lease, &|| {
                         Instant::now() < deadline && grant() && self.is_locally_live()
                     })
-                })?;
+                }))?;
                 value["receipt"] = json!(receipt);
                 value["committed"] = json!(true);
             }
