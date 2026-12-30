@@ -28,6 +28,7 @@ impl AgentWindow {
         let weak=cx.weak_entity();let state_weak=weak.clone();let open_id=id.clone();
         let trigger=Button::new("agent-composer-authorization").ghost().small().h(px(26.))
             .child(div().flex().items_center().gap_1().text_xs().text_color(rgb(palette.muted))
+                .child(ds::icon("shield",palette.muted,14.))
                 .child(i18n::text("agent.permission.auto"))
                 .child(ds::icon(if open{"chevron-down"}else{"chevron-up"},palette.muted,14.)));
         div().w_full().child(gpui_component::popover::Popover::new(SharedString::from(format!("agent-policy-{}",id)))
