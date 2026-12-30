@@ -1,9 +1,10 @@
 import * as vscode from 'vscode';
 import {
-  ApplicationClient, canonicalScope, type Scope, RpcProblem,
+  ApplicationClient, canonicalScope, createOperation, editOperation, type MutationOperation, type Scope, RpcProblem,
 } from './rpc';
 import { currentWorkspace, hostProbe } from './host';
-import type { ItemCursor, ItemSummary, ResearchSummary } from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
+import { editMetadata, receiptLabel, ReviewDocuments, uncertainReceipt } from './metadata_ui';
+import type { ItemCursor, ItemSummary, ResearchSummary, MutationReceipt, MutationReview } from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 
 type Row =
   | {kind:'item'; item:ItemSummary; generation:number}
@@ -90,6 +91,9 @@ class ReadTree implements vscode.TreeDataProvider<Row>, vscode.Disposable {
     this.loading=work().finally(()=>{if(generation===this.generation)this.loading=undefined;});
     return this.loading;
   }
+  currentItem(candidate:unknown):ItemSummary|undefined{
+    return this.rows.find((row):row is Extract<Row,{kind:'item'}>=>row===candidate&&row.kind==='item'&&row.generation===this.generation)?.item;
+  }
   async more(generation:number){
     if(generation!==this.generation||this.cursor===undefined)return;
     await this.page(); if(generation===this.generation)this.change.fire(undefined);
@@ -97,7 +101,7 @@ class ReadTree implements vscode.TreeDataProvider<Row>, vscode.Disposable {
   getTreeItem(row:Row):vscode.TreeItem{
     if(row.kind==='item'){
       const item=new vscode.TreeItem(safeLabel(row.item.title)||'Untitled',vscode.TreeItemCollapsibleState.Collapsed);
-      item.id=`literature:${row.item.id}`;item.iconPath=new vscode.ThemeIcon('book');item.description=`r${row.item.revision}`;
+      item.id=`literature:${row.item.id}`;item.contextValue='litshop.item';item.iconPath=new vscode.ThemeIcon('book');item.description=`r${row.item.revision}`;
       return item;
     }
     if(row.kind==='study'){
@@ -114,6 +118,12 @@ class ReadTree implements vscode.TreeDataProvider<Row>, vscode.Disposable {
 }
 class Workbench implements vscode.Disposable {
   private client?:ApplicationClient;
+  private scope?:Scope;
+  private reviewDocs=new ReviewDocuments();
+  private operationBusy=false;
+  private eventTimer?:ReturnType<typeof setTimeout>;
+  private receipts=new Map<string,MutationReceipt>();
+  private uncertain?:{scope:Scope;operation:MutationOperation};
   private active=false;
   private disposed=false;
   private connectAbort?:AbortController;
@@ -126,10 +136,15 @@ class Workbench implements vscode.Disposable {
     this.research=new ReadTree('research',()=>this.client,report);
     const libView=vscode.window.createTreeView('litshop.library',{treeDataProvider:this.library});
     const studyView=vscode.window.createTreeView('litshop.research',{treeDataProvider:this.research});
-    this.disposables.push(this.library,this.research,libView,studyView);
+    this.disposables.push(this.library,this.research,libView,studyView,this.reviewDocs);
     const handle=(func:()=>unknown)=>()=>Promise.resolve().then(func).catch(e=>report(userError(e)));
     this.disposables.push(
-      vscode.commands.registerCommand('litshop.connect',handle(()=>this.connect())),
+      vscode.commands.registerCommand('litshop.connect',handle(()=>this.connect(false))),
+      vscode.commands.registerCommand('litshop.connectWriter',handle(()=>this.connect(true))),
+      vscode.commands.registerCommand('litshop.createItem',handle(()=>this.mutate())),
+      vscode.commands.registerCommand('litshop.editItem',(row:unknown)=>row===undefined?report('Choose a current literature item'):this.mutate(row).catch(e=>report(userError(e)))),
+      vscode.commands.registerCommand('litshop.revokeWriter',handle(()=>this.revoke())),
+      vscode.commands.registerCommand('litshop.reconcileMutation',handle(()=>this.reconcile())),
       vscode.commands.registerCommand('litshop.disconnect',handle(()=>this.disconnect())),
       vscode.commands.registerCommand('litshop.refresh',handle(()=>this.refresh())),
       vscode.commands.registerCommand('litshop.search',handle(()=>this.search())),
@@ -155,7 +170,7 @@ class Workbench implements vscode.Disposable {
     if(uri.scheme!=='file'||uri.authority)throw new RpcProblem('Choose a local filesystem path');
     return uri.fsPath;
   }
-  private async connect(){
+  private async connect(writer:boolean){
     if(this.active||this.disposed)return;
     if(this.client&&!this.client.isClosed)throw new RpcProblem('Disconnect before choosing a different library');
     if(!vscode.workspace.isTrusted)throw new RpcProblem('Trust this workspace before connecting');
@@ -173,10 +188,11 @@ class Workbench implements vscode.Disposable {
         researchBase=await this.pick('Select Litshop research root',false);
         if(!researchBase||controller.signal.aborted)return;
       }
-      const scope:Scope=await canonicalScope({executable,library,researchBase});
-      const review=await vscode.window.showInformationMessage('Connect to Litshop?',{modal:true,detail:
-        `Executable: ${scope.executable}\nLibrary (read-only): ${scope.library}\nResearch (read-only): ${scope.researchBase??'Not selected'}\n\nStarts one private local daemon. No workspace files, login, network, or Agent execution are granted.`},'Connect');
-      if(review!=='Connect'||controller.signal.aborted||this.disposed)return;
+      const scope:Scope=await canonicalScope({executable,library,researchBase,...(writer?{metadataWrites:true as const}:{})});
+      const action=writer?'Enable metadata writer':'Connect';
+      const review=await vscode.window.showInformationMessage(writer?'Connect with metadata write access?':'Connect to Litshop?',{modal:true,detail:
+        `Executable: ${scope.executable}\nLibrary (${writer?'metadata writer':'read-only'}): ${scope.library}\nResearch (read-only): ${scope.researchBase??'Not selected'}\n\n${writer?'Each creation or edit requires an exact separate review and Commit. No delete, attachment, or workspace write permission is granted.':'Starts one private local read-only daemon.'} No login, network, or Agent execution is granted.`},action);
+      if(review!==action||controller.signal.aborted||this.disposed)return;
       const commandIds=await vscode.commands.getCommands(true);
       const host=hostProbe(commandIds,typeof vscode.window.showTextDocument==='function');
       const client=await vscode.window.withProgress({location:vscode.ProgressLocation.Notification,title:'Connecting to Litshop',cancellable:true},async(_p,token)=>{
@@ -185,22 +201,137 @@ class Workbench implements vscode.Disposable {
         try{ return await ApplicationClient.connect(scope,host,controller.signal); }finally{subscription.dispose();}
       });
       if(controller.signal.aborted||this.disposed){await client.dispose();return;}
-      this.client=client;this.library.query='';this.refresh();
+      this.client=client;this.scope=scope;this.library.query='';this.refresh();
+      if(client.canWrite)this.scheduleEvents(client);
       client.onClose(()=>{
         if(this.client!==client||this.disposed)return;
-        this.client=undefined; this.refresh();
+        this.client=undefined;this.scope=undefined;this.stopEvents(); this.refresh();
+        void vscode.commands.executeCommand('setContext','litshop.writer',false);
         void vscode.commands.executeCommand('setContext','litshop.connected',false);
         void vscode.window.showWarningMessage('Litshop disconnected. Connect again to resume.');
       });
       await vscode.commands.executeCommand('setContext','litshop.connected',true);
-      if(this.client!==client||client.isClosed)await vscode.commands.executeCommand('setContext','litshop.connected',false);
+      await vscode.commands.executeCommand('setContext','litshop.writer',client.canWrite);
+      await this.pendingContext();
+      if(this.client!==client||client.isClosed){await vscode.commands.executeCommand('setContext','litshop.connected',false);await vscode.commands.executeCommand('setContext','litshop.writer',false);}
     }finally{
       this.active=false;if(this.connectAbort===controller)this.connectAbort=undefined;
     }
   }
+  private stopEvents(){if(this.eventTimer)clearTimeout(this.eventTimer);this.eventTimer=undefined;}
+  private record(receipt:MutationReceipt){
+    this.receipts.set(receipt.operationId,receipt);
+    while(this.receipts.size>64)this.receipts.delete(this.receipts.keys().next().value!);
+  }
+  private scheduleEvents(client:ApplicationClient){
+    this.stopEvents();
+    const tick=async()=>{
+      if(this.disposed||this.client!==client||!client.canWrite)return;
+      try{
+        if(!this.operationBusy){
+          const page=await client.pollCommitted();
+          if(this.client!==client||!client.canWrite)return;
+          for(const event of page.events)if(event.receipt)this.record(event.receipt);
+          if(page.resetRequired||page.events.length)this.library.reset();
+        }
+      }catch{
+        if(this.client===client){
+          this.library.reset();
+          await client.dispose(); // no optimistic/replayed writes after unknown event state.
+        }
+      }finally{
+        if(!this.disposed&&this.client===client&&client.canWrite)this.eventTimer=setTimeout(()=>{void tick();},3000);
+      }
+    };
+    this.eventTimer=setTimeout(()=>{void tick();},1000);
+  }
+  private async pendingContext(){
+    await vscode.commands.executeCommand('setContext','litshop.pendingMutation',!!this.uncertain&&!!this.scope&&JSON.stringify(this.uncertain.scope)===JSON.stringify(this.scope));
+  }
+  private activeWriter(){
+    if(!this.client?.canWrite||!this.scope||this.disposed)throw new RpcProblem('Connect with explicitly reviewed metadata write access first');
+    if(this.operationBusy)throw new RpcProblem('A metadata review is already open');
+    return {client:this.client,scope:this.scope};
+  }
+  private async mutate(row?:unknown){
+    const {client,scope}=this.activeWriter();
+    if(this.uncertain)throw new RpcProblem('Resolve the uncertain operation before creating another');
+    this.operationBusy=true;
+    try{
+      let detail:Awaited<ReturnType<ApplicationClient['get']>>|undefined;
+      if(row!==undefined){
+        const item=this.library.currentItem(row);
+        if(!item)throw new RpcProblem('Choose a current literature item');
+        detail=await client.get(item.id);
+        if(!detail.summary||detail.summary.id!==item.id||detail.summary.revision!==item.revision||!detail.editable){
+          this.library.reset();throw new RpcProblem('Item changed; refresh before editing');
+        }
+      }
+      const after=await editMetadata(detail?.editable,detail?'Edit Metadata':'New Literature');
+      if(!after||this.client!==client||!client.canWrite)return;
+      const operation=detail?editOperation(detail,after):createOperation(after);
+      await this.reviewAndCommit(client,scope,operation);
+    }finally{this.operationBusy=false;await this.pendingContext();}
+  }
+  private async reviewAndCommit(client:ApplicationClient,scope:Scope,operation:MutationOperation){
+    let review:MutationReview|undefined;
+    let commitStarted=false;
+    try{
+      review=await client.review(operation);
+      if(this.client!==client||!client.canWrite)return;
+      if(review.existing){this.applyReceipt(review.existing,scope,operation);return;}
+      await this.reviewDocs.open(review);
+      if(this.client!==client||!client.canWrite)return;
+      // Nonmodal first: the virtual document remains inspectable while owner decides.
+      const choice=await vscode.window.showInformationMessage('Inspect the read-only exact metadata review.','Review Commit','Cancel');
+      if(choice!=='Review Commit'||this.client!==client||!client.canWrite)return;
+      const confirm=await vscode.window.showWarningMessage('Commit this exact metadata review?',{modal:true,detail:
+        `Operation: ${review.operationId}\n${review.itemId?'Item: '+review.itemId+' · r'+review.expectedRevision:'New literature item'}\nReview SHA-256: ${review.reviewSha256}\nOnly the typed fields shown in the read-only review are changed.`},'Commit');
+      if(confirm!=='Commit'||this.client!==client||!client.canWrite)return;
+      // Only here, following two explicit owner actions, can commit be dispatched.
+      commitStarted=true;
+      this.uncertain={scope,operation};
+      const receipt=await client.commit(review);
+      this.applyReceipt(receipt,scope,operation);
+    }catch(e){
+      // A rejected review is not a write. A transport failure after commit is unknown.
+      if(commitStarted){this.uncertain={scope,operation};this.library.reset();}
+      throw e;
+    }finally{
+      if(review&&!review.existing&&!commitStarted&&client.canWrite){
+        try{await client.cancelReview(review);}catch{await client.dispose();}
+      }
+    }
+  }
+  private applyReceipt(receipt:MutationReceipt,scope:Scope,operation:MutationOperation){
+    this.record(receipt);
+    this.uncertain=uncertainReceipt(receipt)?{scope,operation}:undefined;
+    this.library.reset();
+    if(this.uncertain)void vscode.window.showWarningMessage(receiptLabel(receipt));
+    else void vscode.window.showInformationMessage(receiptLabel(receipt));
+  }
+  private async reconcile(){
+    const {client,scope}=this.activeWriter(),pending=this.uncertain;
+    if(!pending||JSON.stringify(scope)!==JSON.stringify(pending.scope))throw new RpcProblem('Reconnect to the original reviewed library to reconcile this operation');
+    const selected=await vscode.window.showInformationMessage('Re-review the same retained operation?',{modal:true,detail:pending.operation.operationId+'\nOnly the prior operation ID and original exact metadata are submitted. Any new Commit is separately confirmed.'},'Review');
+    if(selected!=='Review'||this.client!==client)return;
+    this.operationBusy=true;
+    try{await this.reviewAndCommit(client,scope,pending.operation);}
+    finally{this.operationBusy=false;await this.pendingContext();}
+  }
+  private async revoke(){
+    const {client}=this.activeWriter();
+    const confirm=await vscode.window.showInformationMessage('Disable metadata writes?',{modal:true},'Revoke');
+    if(confirm!=='Revoke'||this.client!==client)return;
+    this.operationBusy=true;
+    try{this.stopEvents();await client.revokeWriter();}
+    finally{this.operationBusy=false;await vscode.commands.executeCommand('setContext','litshop.writer',false);this.library.reset();}
+  }
   async disconnect(){
     this.connectAbort?.abort();
-    const c=this.client;this.client=undefined;this.library.query='';this.refresh();
+    const c=this.client;this.client=undefined;this.scope=undefined;this.stopEvents();this.library.query='';this.refresh();
+    await vscode.commands.executeCommand('setContext','litshop.writer',false);
+    await this.pendingContext();
     await vscode.commands.executeCommand('setContext','litshop.connected',false);
     await c?.dispose();
   }
@@ -213,6 +344,8 @@ class Workbench implements vscode.Disposable {
 let workbench:Workbench|undefined;
 export async function activate(context:vscode.ExtensionContext){
   await vscode.commands.executeCommand('setContext','litshop.connected',false);
+  await vscode.commands.executeCommand('setContext','litshop.writer',false);
+  await vscode.commands.executeCommand('setContext','litshop.pendingMutation',false);
   workbench=new Workbench(context);
 }
 export async function deactivate(){

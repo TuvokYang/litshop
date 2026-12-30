@@ -1,6 +1,6 @@
 # Litshop for VS Code — Application RPC foundation
 
-This desktop extension uses VS Code's native activity bar and two Tree Views: Literature and Research. It never links Rust Core directly or edits the library. It starts a single explicitly selected, locally built `litshopd` child and uses the same single generated TypeScript schema as the native backend contract in `crates/litshop-rpc/proto`. No JSON adapter, custom editor, duplicated PDF viewer, browser, unpacked document access, workspace filesystem binding or Agent runtime.
+This desktop extension uses VS Code's native activity bar and two Tree Views: Literature and Research. It never links Rust Core directly or edits the library filesystem. The default connection is read-only; an explicitly reviewed metadata writer uses the typed daemon workflow. It starts a single explicitly selected, locally built `litshopd` child and uses the same single generated TypeScript schema as the native backend contract in `crates/litshop-rpc/proto`. No JSON adapter, custom editor, duplicated PDF viewer, browser, unpacked document access, workspace filesystem binding or Agent runtime.
 
 ## Build and test
 
@@ -34,8 +34,29 @@ To test in a VS Code desktop development host, use the built extension folder as
 4. Literature expands into nonempty read-only metadata; use the search, refresh or Load More buttons. Research shows existing project names and reference counts. Pages are fetched on demand, capped at 64 per request and 4096 displayed entries.
 5. Disconnect stops the owned child. Cancellation of an active request also stops it; an unsent canceled request is not transmitted. No replay, background auto-connect, discovery, saved path or remote service is used.
 
+## Optional metadata writer
+
+Read-only **Connect** remains the default. Disconnect first, then use **Connect Metadata Writer** from the command palette or Literature menu. Review the chosen local daemon and exact library; only that explicit choice adds `--metadata-writes allow` to the child invocation. Research remains read-only. A denied capability negotiation closes the child rather than silently substituting another connection.
+
+Use **New Literature** or a current literature item's **Edit Metadata** action. Native quick picks edit only the typed projection: title, authors, tags, collections, DOI, date, publication, type, URL and abstract. Existing fields not edited remain unchanged; each edit uses the exact item revision and full logical manifest SHA-256. The daemon returns the exact before/after snapshot and a single-use review token. The extension opens a read-only virtual document with the human-readable full values and review digest; it is not a working copy. Choose **Review Commit** only after inspection, then explicitly confirm **Commit**, or cancel the review. There are no attachment writes, deletions, implicit edits, or auto-approved commits.
+
+Only committed event pages are pulled, at most 64 each, with one live cursor. A reset requires a fresh tree query. The client retains at most 64 recent receipts, and reports ambiguous outcomes without claiming success. A lost commit response is never resent automatically; **Re-review Uncertain Operation** on the same explicitly reviewed writable connection submits the retained original operation ID and projection for reconciliation, not an automatic commit. The current extension retains the unresolved operation in memory while its Extension Host remains running; preserve the shown UUID for diagnosis. Daemon receipts survive restart independently of this client. **Revoke Metadata Writer** closes the write gate and checks the read-only capability response.
+
+A real cross-language writer fixture uses a newly initialized temporary library (never your real data) and the actual Rust daemon:
+
+```sh
+# Create a new temporary library using the native litshop CLI, then:
+cd app/vscode
+npm test
+LITSHOP_TEST_WRITE_DAEMON=/absolute/temporary/litshopd \
+LITSHOP_TEST_WRITE_LIBRARY=/absolute/temporary/EMPTY-fixture-library \
+  node --test --test-name-pattern='actual Rust daemon typed metadata writer' dist/rpc.test.js
+```
+
+The fixture checks committed creation and edit, fresh revision and digest, same-operation receipt without a second write, canceled review, committed-event poll and revocation. Synthetic framed peer tests separately reject mismatched writer capabilities, tampered review, lost commit reply and event sequence gap.
+
 ## Host bridge and limitations
 
 `host.ts` snapshots current workspace folders into URI/scheme/location records (local, remote, virtual), but this is host-local metadata only; it grants no workspace capability and is not sent to the daemon. Remote/virtual workspaces and untrusted workspaces are not connected. Reverse Host RPC is an independent direction of the same binary duplex. The one supported query is preview **capability**, not execution: it returns unsupported for PDF because the public VS Code API cannot prove a particular contributed custom PDF editor has been registered and is available for that scoped document. A native text editor is considered available only with the registered `vscode.open` command and actual native text editor API. No document-opening capability is advertised or executed; all other current reverse requests return unsupported.
 
-Version 1 only supports the read-only application RPC. Mutations, event subscription, openDocument/showDiff/pickFile, workspace binding/watch, Agent runtime and remote/shared daemon registration are not implemented; the extension does not advertise them. The current GPUI migration is separate. This code is type-checked and bundled; native desktop extension-window acceptance, actual PDF editor integration and Windows/macOS host verification remain required.
+Version 1 includes an opt-in reviewed single-item metadata writer and pull-based committed receipts. Unsolicited event subscription, openDocument/showDiff/pickFile, workspace binding/watch, Agent runtime and remote/shared daemon registration are not implemented; the extension does not advertise them. The current GPUI migration is separate. This code is type-checked and bundled; native desktop extension-window acceptance, actual PDF editor integration and Windows/macOS host verification remain required.

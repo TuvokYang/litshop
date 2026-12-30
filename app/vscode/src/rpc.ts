@@ -1,10 +1,12 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import path from 'node:path';
+import { randomUUID } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import { create, fromBinary, toBinary, type MessageInitShape } from '@bufbuild/protobuf';
 import {
-  ApplicationRequestSchema, FrameSchema, HostResponseSchema, PreviewAvailability, DocumentKind,
+  ApplicationRequestSchema, FrameSchema, HostResponseSchema, EditableMetadataSchema, MutationReviewSchema, PreviewAvailability, DocumentKind, MutationDisposition,
   type ApplicationResponse, type Capabilities, type Frame, type ItemCursor, type ItemPage, type ItemDetail, type ResearchPage,
+  type EditableMetadata, type MutationReview, type MutationReceipt, type EventCursor, type CommittedEvents,
 } from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 
 export const MAX_FRAME = 512 * 1024;
@@ -12,10 +14,12 @@ const MAX_ID = BigInt(Number.MAX_SAFE_INTEGER);
 const MAX_PENDING = 16;
 type Method = NonNullable<MessageInitShape<typeof ApplicationRequestSchema>['method']>;
 type Result = ApplicationResponse['result'];
-type ResponseValues = { itemPage:ItemPage; itemDetail:ItemDetail; researchPage:ResearchPage };
+type ResponseValues = { itemPage:ItemPage; itemDetail:ItemDetail; researchPage:ResearchPage; mutationReview:MutationReview; mutationReceipt:MutationReceipt; completed:object; committedEvents:CommittedEvents };
+export type MetadataInput=MessageInitShape<typeof EditableMetadataSchema>;
+export type MutationOperation = {kind:"create";operationId:string;after:EditableMetadata}|{kind:"edit";operationId:string;detail:ItemDetail;after:EditableMetadata};
 export type HostProbe = { preview(kind: DocumentKind): PreviewAvailability };
-export type Scope = { executable: string; library: string; researchBase?: string };
-export { DocumentKind, PreviewAvailability };
+export type Scope = { executable: string; library: string; researchBase?: string; metadataWrites?: true };
+export { DocumentKind, PreviewAvailability, MutationDisposition };
 export class RpcProblem extends Error {
   constructor(message: string, readonly code?: number) { super(message); }
 }
@@ -110,7 +114,28 @@ export async function canonicalScope(scope: Scope): Promise<Scope> {
   };
   const executable = await clean(scope.executable, 'file');
   demand(path.basename(executable).toLowerCase() === (process.platform === 'win32' ? 'litshopd.exe' : 'litshopd'), 'Choose the native Litshop daemon executable');
-  return { executable, library: await clean(scope.library,'directory'), researchBase: scope.researchBase ? await clean(scope.researchBase,'directory') : undefined };
+  demand(scope.metadataWrites===undefined||scope.metadataWrites===true, "Invalid metadata writer opt-in");
+  return { executable, library: await clean(scope.library,'directory'), researchBase: scope.researchBase ? await clean(scope.researchBase,'directory') : undefined, ...(scope.metadataWrites===true?{metadataWrites:true as const}:{}) };
+}
+const canonicalUuid=(s:string)=>/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(s);
+const digest=(s:string)=>/^[0-9a-f]{64}$/.test(s);
+const opaque=(s:string)=>s.length>0&&s.length<=128&&!/[\u0000-\u001f\u007f]/.test(s);
+const wireEqual=(a:EditableMetadata,b:EditableMetadata)=>Buffer.from(toBinary(EditableMetadataSchema,a)).equals(Buffer.from(toBinary(EditableMetadataSchema,b)));
+export const metadataCopy=(m:MetadataInput):EditableMetadata=>fromBinary(EditableMetadataSchema,toBinary(EditableMetadataSchema,create(EditableMetadataSchema,m)),{readUnknownFields:false});
+function validateReceipt(r:MutationReceipt,operation?:string,sha?:string){
+  demand(canonicalUuid(r.operationId)&&digest(r.reviewSha256)&&(!operation||r.operationId===operation)&&(!sha||r.reviewSha256===sha),'Invalid mutation receipt identity');
+  demand([MutationDisposition.COMMITTED,MutationDisposition.ALREADY_COMMITTED,MutationDisposition.AUTHORITY_PROJECTION_PENDING,MutationDisposition.OBSERVED_EQUIVALENT,MutationDisposition.IN_DOUBT].includes(r.disposition),'Invalid mutation disposition');
+  if(r.item) demand(canonicalUuid(r.item.id)&&r.item.revision>0n,'Invalid committed revision');
+  if(r.disposition===MutationDisposition.COMMITTED||r.disposition===MutationDisposition.ALREADY_COMMITTED) demand(r.item,'Verified receipt missing committed item');
+  return r;
+}
+/** Immutable operation receipt shape is created before owner review, never on retry. */
+export function createOperation(after:MetadataInput):MutationOperation{
+  return {kind:'create',operationId:randomUUID(),after:metadataCopy(after)};
+}
+export function editOperation(detail:ItemDetail,after:MetadataInput):MutationOperation{
+  demand(detail.summary&&canonicalUuid(detail.summary.id)&&detail.summary.revision>0n&&detail.editable&&digest(detail.manifestSha256),'Item has no reviewed editable manifest');
+  return {kind:'edit',operationId:randomUUID(),detail:{...detail,summary:{...detail.summary},editable:metadataCopy(detail.editable)},after:metadataCopy(after)};
 }
 export class ApplicationClient {
   private current?: { id: bigint; resolve: (v: Result) => void; reject: (e: Error) => void; timer: NodeJS.Timeout };
@@ -123,6 +148,10 @@ export class ApplicationClient {
   private closing?: Promise<void>;
   private readonly exited: Promise<void>;
   private caps?: Capabilities;
+  private writerSession?:string;
+  private pendingReview?:{reviewId:string;sha:string;operationId:string;review:MutationReview;wire:Uint8Array};
+  private mutationBusy=false;
+  private eventCursor?:EventCursor;
   private constructor(private readonly child: ChildProcessWithoutNullStreams, private readonly host: HostProbe, private readonly timeout: number) {
     this.exited = new Promise(resolve => child.once('close', () => resolve()));
     const decoder = new FrameDecoder(frame => this.receive(frame));
@@ -152,19 +181,22 @@ export class ApplicationClient {
     }
     const argv = ['--library',scope.library];
     if (scope.researchBase) argv.push('--research-base',scope.researchBase);
+    if(scope.metadataWrites===true)argv.push('--metadata-writes','allow');
     const child = spawn(scope.executable,argv,{cwd:path.dirname(scope.executable),env,stdio:['pipe','pipe','pipe'],shell:false,windowsHide:true});
     const client = new ApplicationClient(child,host,timeout);
     try {
       const r = await client.exchange({case:'initialize',value:{protocolVersion:1,clientName:'litshop-vscode',host:{previewCapability:true}}}, signal);
       demand(r.case === 'capabilities', 'Expected application capabilities');
       const c = r.value;
-      demand(c.protocolVersion === 1 && c.libraryRead && !c.mutation && !c.eventSubscription && !c.workspaceBridge && !c.agentRuntimeBridge && c.maxFrameBytes === MAX_FRAME && c.maxPage === 64, 'Unsupported application daemon capabilities');
-      client.caps = c;
+      demand(c.protocolVersion === 1 && c.libraryRead && !c.eventSubscription && !c.workspaceBridge && !c.agentRuntimeBridge && c.maxFrameBytes === MAX_FRAME && c.maxPage === 64, 'Unsupported application daemon capabilities');
+      demand(scope.metadataWrites===true ? c.mutation && c.committedEventPoll && opaque(c.ownerSession) : !c.mutation && !c.committedEventPoll && !c.ownerSession, 'Writer capability differs from exact owner-reviewed connection');
+      client.caps = c;client.writerSession=scope.metadataWrites===true?c.ownerSession:undefined;
       return client;
     } catch (error) { await client.dispose(); throw error; }
   }
   get capabilities() { demand(this.caps, 'RPC is not initialized'); return this.caps; }
   get isClosed() { return this.closed; }
+  get canWrite(){return !this.closed&&!!this.writerSession&&!!this.caps?.mutation;}
   onClose(callback: () => void) { void this.exited.then(callback); }
   async list(after?: ItemCursor, signal?: AbortSignal) {
     const r = await this.request({case:'listLibrary',value:{limit:64,after}},signal);
@@ -181,6 +213,80 @@ export class ApplicationClient {
     demand(this.capabilities.researchRead,'No reviewed research root');
     const r = await this.request({case:'listResearch',value:{limit:64,after:after === undefined ? undefined : {value:after}}},signal);
     return this.expected(r,'researchPage');
+  }
+  private requireWriter(){demand(this.canWrite&&this.writerSession,'Metadata writer not authorized');return this.writerSession;}
+  /** Review only; no implicit write or retry. Keep the authoritative exact response token private. */
+  async review(operation:MutationOperation):Promise<MutationReview>{
+    const ownerSession=this.requireWriter();
+    demand(!this.pendingReview&&!this.mutationBusy&&canonicalUuid(operation.operationId),'Resolve current review first');
+    const after=metadataCopy(operation.after), operationId=operation.operationId;
+    const op=operation.kind==='create'?{case:'create' as const,value:{after}}:(()=>{
+      const d=operation.detail;
+      demand(d.summary&&canonicalUuid(d.summary.id)&&d.summary.revision>0n&&d.editable&&digest(d.manifestSha256),'Item has no reviewed editable manifest');
+      return {case:'edit' as const,value:{itemId:d.summary.id,expectedRevision:d.summary.revision,expectedManifestSha256:d.manifestSha256,after}};
+    })();
+    // Snapshot expected before and fence before awaiting any daemon calls.
+    const before=operation.kind==='edit'?metadataCopy(operation.detail.editable!):undefined;
+    this.mutationBusy=true;
+    try{
+      const r=this.expected(await this.request({case:'reviewMetadata',value:{ownerSession,operationId,operation:op}}),'mutationReview');
+      demand(r.operationId===operationId&&digest(r.reviewSha256),'Review identity mismatch');
+      if(r.existing){
+        demand(!r.reviewId,'Terminal receipt must not carry a live review');
+        validateReceipt(r.existing,operationId,r.reviewSha256);return r;
+      }
+      demand(opaque(r.reviewId)&&r.after&&wireEqual(r.after,after),'Reviewed metadata differs from submitted metadata');
+      if(op.case==='edit'){
+        demand(r.before&&before&&wireEqual(r.before,before)&&r.itemId===op.value.itemId&&r.expectedRevision===op.value.expectedRevision&&r.expectedManifestSha256===op.value.expectedManifestSha256,'Reviewed item changed; refresh before editing');
+      }else{demand(!r.before&&!r.itemId&&r.expectedRevision===0n&&!r.expectedManifestSha256,'Unexpected creation identity');}
+      this.pendingReview={reviewId:r.reviewId,sha:r.reviewSha256,operationId,review:r,wire:toBinary(MutationReviewSchema,r)};
+      return r;
+    }catch(e){if(!(e instanceof RpcProblem&&e.code!==undefined))await this.dispose();throw e;}finally{this.mutationBusy=false;}
+  }
+  /** The only path that writes. The very review object presented to the owner must be passed explicitly. */
+  async commit(review:MutationReview):Promise<MutationReceipt>{
+    const ownerSession=this.requireWriter(), pending=this.pendingReview;
+    demand(pending&&pending.review===review&&!this.mutationBusy&&review.reviewId===pending.reviewId&&review.reviewSha256===pending.sha&&review.operationId===pending.operationId&&Buffer.from(toBinary(MutationReviewSchema,review)).equals(Buffer.from(pending.wire)),'No matching owner review to commit');
+    // Consume before transport; uncertain results are never auto replayed.
+    this.pendingReview=undefined;this.mutationBusy=true;
+    try{
+      const r=this.expected(await this.request({case:'commitMetadata',value:{ownerSession,reviewId:pending.reviewId,reviewSha256:pending.sha}}),'mutationReceipt');
+      return validateReceipt(r,pending.operationId,pending.sha);
+    }catch(e){await this.dispose();throw new RpcProblem("Commit outcome unconfirmed. Reconnect and re-review operation "+pending.operationId);}
+    finally{this.mutationBusy=false;}
+  }
+  async cancelReview(review:MutationReview):Promise<void>{
+    const ownerSession=this.requireWriter(),pending=this.pendingReview;
+    demand(pending&&pending.review===review&&!this.mutationBusy,'No matching review to cancel');
+    this.pendingReview=undefined;this.mutationBusy=true;
+    try{this.expected(await this.request({case:'cancelReview',value:{ownerSession,reviewId:pending.reviewId}}),'completed');}
+    catch(e){await this.dispose();throw e;}finally{this.mutationBusy=false;}
+  }
+  async revokeWriter():Promise<void>{
+    const ownerSession=this.requireWriter();demand(!this.mutationBusy,'Metadata operation in progress');
+    this.pendingReview=undefined;this.writerSession=undefined;this.eventCursor=undefined;
+    this.mutationBusy=true;
+    try{
+      this.expected(await this.request({case:'revokeWriter',value:{ownerSession}}),'completed');
+      const c=await this.request({case:'capabilities',value:{}});
+      demand(c.case==='capabilities'&&!c.value.mutation&&!c.value.committedEventPoll&&!c.value.ownerSession,'Writer revocation not verified');this.caps=c.value;
+    }catch(e){await this.dispose();throw e;}finally{this.mutationBusy=false;}
+  }
+  /** Pull bounded committed receipts; reset means refetch the owner-visible tree, not replay a mutation. */
+  async pollCommitted():Promise<CommittedEvents>{
+    const ownerSession=this.requireWriter(),after=this.eventCursor;
+    const page=this.expected(await this.request({case:'pollCommittedEvents',value:{ownerSession,after,limit:64}}),'committedEvents');
+    try{
+      demand(page.cursor&&opaque(page.cursor.epoch)&&page.events.length<=64,'Invalid committed event page');
+      if(page.resetRequired){demand(page.events.length===0,'Reset response must be re-queried');}
+      else{
+        demand(after&&page.cursor.epoch===after.epoch&&page.cursor.sequence>=after.sequence,'Committed event cursor invalid');
+        let previous=after.sequence;
+        for(const event of page.events){demand(event.sequence===previous+1n&&event.receipt,'Committed event sequence gap');validateReceipt(event.receipt);previous=event.sequence;}
+        demand(page.cursor.sequence===previous,'Committed event cursor does not match received events');
+      }
+      this.eventCursor={...page.cursor};return page;
+    }catch(e){await this.dispose();throw e;}
   }
   private expected<C extends keyof ResponseValues>(r:Result,c:C): ResponseValues[C] {
     if (r.case !== c) {
@@ -249,7 +355,7 @@ export class ApplicationClient {
   }
   dispose():Promise<void> {
     if (this.closing) return this.closing;
-    this.closed = true;
+    this.closed = true;this.writerSession=undefined;this.pendingReview=undefined;this.eventCursor=undefined;
     if (this.current) {
       const p=this.current; this.current=undefined; clearTimeout(p.timer); p.reject(new RpcProblem('Application RPC disconnected'));
     }
