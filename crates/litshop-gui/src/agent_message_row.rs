@@ -56,20 +56,20 @@ pub(super) fn text(window: &Window, origin: Origin, text: &str) -> Div {
         .min_w_0()
         .child(card)
 }
-/// Native report content is a provider-shaped structured body. Keep its
-/// existing report formatting, not a second decorated card or tool header.
-pub(super) fn api_content(body: impl IntoElement) -> Div {
-    div()
-        .flex()
-        .flex_none()
-        .justify_end()
-        .w_full()
-        .min_w_0()
-        .child(
-            div()
-                .w_full()
-                .min_w_0()
-                .max_w(gpui::relative(MessageOrigin::ApiResponse.max_fraction()))
-                .child(body),
-        )
+/// Native report content needs an explicit measured pixel width on its
+/// root as well as its wrapping text blocks. A percentage-only nested flex
+/// wrapper collapsed to a single glyph at the actual 780px column.
+pub(super) fn api_content(report: super::semantic_tool::Report, actual_column: f32) -> Div {
+    let row = div().flex().flex_none().justify_end().w_full().min_w_0();
+    if !actual_column.is_finite() || actual_column <= 0. {
+        // Initial measurement repaints the next frame; never use a guessed
+        // wide width while a narrow column is still being laid out.
+        return row;
+    }
+    let width = MessageOrigin::ApiResponse.cap_for_column(actual_column, CHAT_COLUMN_WIDTH);
+    row.child(
+        report
+            .render_transcript(width)
+            .max_w(gpui::relative(MessageOrigin::ApiResponse.max_fraction())),
+    )
 }

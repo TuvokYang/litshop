@@ -516,6 +516,7 @@ pub(super) struct AgentWindow{
     workspace_reviews:workspace_review_ui::WorkspaceReviewQueue,
     workspace_policy_open:Option<String>,
     composer_policy_column:research_column::ColumnMeasure,
+    transcript_column:research_column::ColumnMeasure,
     study_column:research_column::ColumnMeasure,
     lifecycle_questions:lifecycle_review_ui::LifecycleQuestions,
     lifecycle_launch:Option<lifecycle_review_ui::LifecycleLaunch>,
@@ -606,7 +607,7 @@ impl AgentWindow{
         };
         let (auth_tx,auth_rx)=mpsc::channel();
         let (reference_commit_tx,reference_commit_rx)=mpsc::channel();
-        let mut this=Self{manager:SessionManager::new(),outbound_mcp_manager:crate::mcp_manager_ui::shared_manager(cx),research_control:None,research_context:ResearchContext::default(),grant_review:None,reviewed_workspace_policy:None,workspace_reviews:workspace_review_ui::WorkspaceReviewQueue::default(),workspace_policy_open:None,composer_policy_column:Default::default(),study_column:Default::default(),lifecycle_questions:Default::default(),lifecycle_launch:None,reference_commit_tx,reference_commit_rx,reference_refresh_pending:None,library_root,
+        let mut this=Self{manager:SessionManager::new(),outbound_mcp_manager:crate::mcp_manager_ui::shared_manager(cx),research_control:None,research_context:ResearchContext::default(),grant_review:None,reviewed_workspace_policy:None,workspace_reviews:workspace_review_ui::WorkspaceReviewQueue::default(),workspace_policy_open:None,composer_policy_column:Default::default(),transcript_column:Default::default(),study_column:Default::default(),lifecycle_questions:Default::default(),lifecycle_launch:None,reference_commit_tx,reference_commit_rx,reference_refresh_pending:None,library_root,
             #[cfg(target_os="linux")] managed_preview:None,
             #[cfg(target_os="linux")] managed_restore_preview:None,
             #[cfg(target_os="linux")] verification:None,
@@ -1828,7 +1829,8 @@ impl AgentWindow{
           .child(div().id(scroll_id).flex_1().min_h_0().overflow_y_scroll().track_scroll(&c.scroll.handle)
              .on_scroll_wheel(cx.listener(|_,_:&gpui::ScrollWheelEvent,_,cx|cx.notify()))
              .flex().flex_col().items_center().px_3().when(empty,|el|el.justify_center())
-             .child(div().w_full().max_w(px(CHAT_COLUMN_WIDTH)).min_w_0().flex_none().flex().flex_col().gap_6().py_6()
+             .child(div().relative().w_full().max_w(px(CHAT_COLUMN_WIDTH)).min_w_0().flex_none().flex().flex_col().gap_6().py_6()
+               .child(self.transcript_column.observe(cx))
                .children(empty.then(||div().flex_none().w_full().min_h(px(180.)).flex().flex_col().items_center().justify_center().gap_3()
                  .child(div().size(px(44.)).rounded_full().border_1().border_color(rgb(0xE4E4E7)).flex().items_center().justify_center().child(ds::icon("chat",0x52525B,24.)))
                  .child(div().text_lg().font_weight(gpui::FontWeight::SEMIBOLD).child(i18n::text(if connect_failure.is_some(){"agent.failed"}else{"agent.empty-title"})))
@@ -1876,7 +1878,7 @@ impl AgentWindow{
                                    if let Some(c)=this.conversations.get_mut(&id){if let Some(card)=c.activity.cards.get_mut(i){card.expanded=!card.expanded;}}cx.notify();
                                })))));
                        let lifecycle=report.is_some();
-                       if let Some(body)=report{row=row.child(message_row::api_content(body.render()));}
+                       if let Some(body)=report{row=row.child(message_row::api_content(body,self.transcript_column.width()));}
                        if let Some(receipt)=card.receipt.as_ref().filter(|_|card.expanded&&!lifecycle){
                            let size=if receipt.result_bytes<1024{format!("{} B",receipt.result_bytes)}else{format!("{:.1} KiB",receipt.result_bytes as f64/1024.)};
                            let mut summary=div().flex().flex_wrap().items_center().gap_3().pl(px(22.)).text_xs().text_color(rgb(MUTED))
