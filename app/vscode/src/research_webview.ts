@@ -40,7 +40,7 @@ export class SharedResearchViewProvider implements vscode.WebviewViewProvider,vs
         cspSource:view.webview.cspSource,scriptUri:asset('index.js'),styles:{'gallery.css':asset('gallery.css'),'research.css':asset('research.css')},
       });
       this.refresh();
-      if(this.model.snapshot)bridge.publish(this.model.snapshot);
+      if(this.model.snapshot&&!bridge.publish(this.model.snapshot))throw Error("Progress presentation invalid");
     }catch{
       if(this.active?.view===view&&!this.disposed){
         view.description='Shared component bundle unavailable';
@@ -63,7 +63,7 @@ export class SharedResearchViewProvider implements vscode.WebviewViewProvider,vs
     try{
       const snapshot=await this.model.selectProject(client,project);
       if(snapshot&&this.client()===client&&!this.disposed){
-        this.active?.bridge.publish(snapshot);this.refresh();
+        if(this.active&&!this.active.bridge.publish(snapshot))throw Error("Progress presentation invalid");this.refresh();
       }
     }catch(e){this.progressFailed(e);}
   }
@@ -71,12 +71,12 @@ export class SharedResearchViewProvider implements vscode.WebviewViewProvider,vs
     const client=this.client();if(!client?.canReadProgress||this.disposed)return;
     try{
       const snapshot=await this.model.selectTask(selection.projectId,selection.expectedRevision,selection.taskId);
-      if(snapshot&&this.client()===client&&!this.disposed){this.active?.bridge.publish(snapshot);this.refresh();}
+      if(snapshot&&this.client()===client&&!this.disposed){if(this.active&&!this.active.bridge.publish(snapshot))throw Error("Progress presentation invalid");this.refresh();}
     }catch(e){this.progressFailed(e);}
   }
   private progressFailed(error:unknown){
     if(this.disposed)return;
-    this.active?.bridge.clear();if(this.active)this.active.view.description='Progress unavailable; refresh and select a project';
+    this.active?.bridge.clear();void this.model.clear().catch(()=>undefined);if(this.active)this.active.view.description='Progress unavailable; refresh and select a project';
     // Do not display remote error strings; the user's next step is explicit.
     void vscode.window.showWarningMessage('Litshop research progress changed or could not be read. Refresh, then select the project again.');
     void error;

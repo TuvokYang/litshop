@@ -32,7 +32,9 @@ async function fixture(mode:string, run:(scope:Awaited<ReturnType<typeof canonic
     const binary=path.join(root,'litshopd'),library=path.join(root,mode);
     await mkdir(library);
     await writeFile(binary,Buffer.concat([Buffer.from(`#!${process.execPath}\n`),await readFile(path.join(__dirname,'peer.js'))]),{mode:0o700});
-    await run(await canonicalScope({executable:binary,library}));
+    let researchBase:string|undefined;
+    if(mode.startsWith('progress')){researchBase=path.join(root,'research');await mkdir(researchBase);}
+    await run(await canonicalScope({executable:binary,library,researchBase}));
   }finally{await rm(root,{recursive:true,force:true});}
 }
 test('persistent subprocess: reverse Host query, multiple queued read requests, dispose and scope identity', {skip:process.platform==='win32'}, async()=>{
@@ -290,5 +292,77 @@ test('actual Rust daemon ledger-only native pending recovery over framed protobu
     const verified=await c.inspectRecovery(target);assert.equal(verified.action,RecoveryAction.NONE);
     assert.equal((await c.pollCommitted()).events.length,0);
     await c.revokeWriter();assert(!c.canRecover);await assert.rejects(c.inspectRecovery(target),/not authorized/);
+  }finally{await c.dispose();}
+});
+
+import {ResearchProgressModel} from '../src/research_progress_model';
+import {decodeHostMessage} from '../../../ui/webview/src/contracts';
+test('actual framed project/task/TODO/attempt reads map to shared evidence without transcript or fake composer',{skip:process.platform==='win32'},async()=>{
+  await fixture('progress-good',async scope=>{
+    const c=await ApplicationClient.connect(scope,noPdf),model=new ResearchProgressModel();
+    try{
+      assert(c.canReadProgress);assert(!c.canWrite);
+      const project=(await c.studies()).projects[0],initial=await model.selectProject(c,project);
+      assert(initial);assert(decodeHostMessage({version:1,type:'research.snapshot',snapshot:initial}));
+      assert.equal(initial.taskId,project.id);assert.equal(initial.progress?.selection,'project');assert.deepEqual(initial.progress.taskCounts,{done:0,total:2});assert.deepEqual(initial.progress.todoCounts,{done:1,total:2});
+      assert.equal(initial.progress.tasks?.length,2);assert.equal(initial.progress.tasks?.[1].status,'interrupted');
+      assert.equal(initial.canSend,false);assert.equal(initial.canAttach,false);assert.equal(initial.canStop,false);assert.equal(initial.messages.length,0);assert.equal(initial.progress.transcriptAvailable,false);assert.equal(initial.stats,undefined);
+      await assert.rejects(async()=>model.selectTask(initial.projectId,initial.revision+1,initial.progress!.tasks![1].id),/stale/);
+      await assert.rejects(async()=>model.selectTask(initial.projectId,initial.revision,randomUUID()),/not in the reviewed/);
+      const selected=await model.selectTask(initial.projectId,initial.revision,initial.progress.tasks![1].id);
+      assert(selected);assert(decodeHostMessage({version:1,type:'research.snapshot',snapshot:selected}));
+      assert.equal(selected.status,'interrupted');assert.equal(selected.role,'verifier');assert.equal(selected.progress?.actualAgent?.name,'Actual profile');assert.equal(selected.progress?.attempts?.length,1);
+      assert.equal(selected.todos.length,1);assert.equal(selected.todos[0].effectiveWork?.measuredMs,33);assert.equal(selected.todos[0].elapsedMs,undefined);
+      assert.equal(selected.progress?.latestTurn?.stats?.read,12);assert.equal(selected.stats,undefined);assert.equal(selected.progress?.latestTurn?.stats?.context,undefined);
+      await model.clear();assert.equal(model.snapshot,undefined);assert(c.canReadProgress);
+    }finally{await c.dispose();}
+  });
+});
+test('issued cursor is selection-bound, single-use and held to exact snapshot',{skip:process.platform==='win32'},async()=>{
+  await fixture('progress-good',async scope=>{
+    const c=await ApplicationClient.connect(scope,noPdf);
+    try{
+      const project=(await c.studies()).projects[0],view=await c.openResearchProgress(project);
+      const first=await c.readResearchProgress(view,{case:'tasks',value:{}});assert(first.next);
+      await assert.rejects(c.readResearchProgress(view,{case:'todos',value:{}},first.next),/not issued/);
+      await assert.rejects(c.readResearchProgress(view,{case:'tasks',value:{}},{...first.next,nextOffset:2}),/not issued/);
+      const second=await c.readResearchProgress(view,{case:'tasks',value:{}},first.next);assert.equal(second.next,undefined);
+      await assert.rejects(c.readResearchProgress(view,{case:'tasks',value:{}},first.next),/not issued/);
+      await c.releaseResearchProgress(view);
+      await assert.rejects(c.readResearchProgress(view,{case:'tasks',value:{}}),/closed/);
+    }finally{await c.dispose();}
+  });
+});
+for(const mode of ['progress-stale','progress-mismatch','progress-bad-cursor','progress-legacy'])test('progress fail closed '+mode,{skip:process.platform==='win32'},async()=>{
+  await fixture(mode,async scope=>{
+    const c=await ApplicationClient.connect(scope,noPdf);
+    try{
+      const project=(await c.studies()).projects[0];
+      if(mode==='progress-legacy'){assert(!c.canReadProgress);await assert.rejects(c.openResearchProgress(project),/unavailable/);return;}
+      const view=await c.openResearchProgress(project);
+      await assert.rejects(c.readResearchProgress(view,{case:'tasks',value:{}}),mode==='progress-stale'?/refresh/:/scope|cursor/);
+      if(mode==='progress-stale'){assert(!c.isClosed);await c.releaseResearchProgress(view);}
+      else assert(c.isClosed);
+    }finally{await c.dispose();}
+  });
+});
+const progressDaemon=process.env.LITSHOP_TEST_PROGRESS_DAEMON,progressLibrary=process.env.LITSHOP_TEST_PROGRESS_LIBRARY,progressResearch=process.env.LITSHOP_TEST_PROGRESS_RESEARCH,progressProjectId=process.env.LITSHOP_TEST_PROGRESS_PROJECT_ID;
+test('actual Rust daemon read-only study progress mapped into shared WebView presentation',{
+  skip:!(progressDaemon&&progressLibrary&&progressResearch&&progressProjectId),
+},async()=>{
+  const c=await ApplicationClient.connect(await canonicalScope({executable:progressDaemon!,library:progressLibrary!,researchBase:progressResearch!}),noPdf);
+  const model=new ResearchProgressModel();
+  try{
+    assert(c.canReadProgress);assert(!c.canWrite);
+    const project=(await c.studies()).projects.find(p=>p.id===progressProjectId);
+    assert(project);const snapshot=await model.selectProject(c,project);assert(snapshot?.progress?.tasks?.length);
+    assert(decodeHostMessage({version:1,type:'research.snapshot',snapshot}));
+    if(process.env.LITSHOP_TEST_PROGRESS_TASKS)assert.equal(snapshot.progress.taskCounts.total,Number(process.env.LITSHOP_TEST_PROGRESS_TASKS));
+    const task=snapshot.progress.tasks.find(t=>t.id===process.env.LITSHOP_TEST_PROGRESS_TASK_ID)??snapshot.progress.tasks[0];
+    const selected=await model.selectTask(snapshot.projectId,snapshot.revision,task.id);
+    assert(selected);assert.equal(selected.taskId,task.id);assert.equal(selected.status,task.status);
+    assert(decodeHostMessage({version:1,type:'research.snapshot',snapshot:selected}));assert(!selected.canSend&&!selected.canStop&&!selected.canAttach&&!selected.messages.length);
+    if(process.env.LITSHOP_TEST_PROGRESS_TODOS)assert.equal(selected.progress?.todoCounts.total,Number(process.env.LITSHOP_TEST_PROGRESS_TODOS));
+    await model.clear();assert.equal(model.snapshot,undefined);
   }finally{await c.dispose();}
 });

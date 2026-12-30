@@ -82,12 +82,12 @@ type Reader=Pick<ApplicationClient,'canReadProgress'|'isClosed'|'openResearchPro
 type Kind='tasks'|'todos'|'attempts';
 type Rows={tasks:ResearchTaskProjection;todos:ResearchTodoProjection;attempts:ResearchAttemptProjection};
 async function boundedPages<K extends Kind>(client:Reader,header:ResearchProgressHeader,selection:ProgressSelectionInput,kind:K,stillCurrent:()=>boolean):Promise<PageSet<Rows[K]>>{
-  const rows:Rows[K][]=[];let total=0;
+  const rows:Rows[K][]=[];let total=0,pages=0;
   let cursor:ResearchProgressPage['next'];
   const seen=new Set<string>();
   do{
     if(!stillCurrent())throw Error('Research selection superseded');
-    const page=await client.readResearchProgress(header,selection,cursor);
+    const page=await client.readResearchProgress(header,selection,cursor);pages++;
     if(page.rows.case!==kind)throw Error('Research selection mismatch');
     const next=page.rows.value.rows as Rows[K][];
     // Cap all presentation rows, never silently hide that more exist.
@@ -98,7 +98,7 @@ async function boundedPages<K extends Kind>(client:Reader,header:ResearchProgres
       if(seen.has(identity))throw Error('Duplicate retained progress row');seen.add(identity);rows.push(row);
     }
     total=page.total;cursor=page.next;
-  }while(cursor&&rows.length+32<=MAX_ROWS);
+  }while(cursor&&pages<8&&rows.length+32<=MAX_ROWS);
   return {rows,total};
 }
 type Active={client:Reader;header:ResearchProgressHeader;tasks:PageSet<ResearchTaskProjection>;snapshot?:ResearchSnapshot};
@@ -116,7 +116,7 @@ export class ResearchProgressModel{
   private enqueue<T>(operation:()=>Promise<T>):Promise<T>{
     const result=this.serial.then(operation);this.serial=result.catch(()=>undefined);return result;
   }
-  clear():Promise<void>{++this.generation;return this.enqueue(()=>this.release());}
+  clear():Promise<void>{++this.generation;if(this.current)this.current.snapshot=undefined;return this.enqueue(()=>this.release());}
   selectProject(client:Reader,project:ResearchSummary):Promise<ResearchSnapshot|undefined>{
     const ticket=++this.generation,valid=()=>ticket===this.generation&&!client.isClosed;
     return this.enqueue(async()=>{
@@ -125,8 +125,8 @@ export class ResearchProgressModel{
       const active:Active={client,header,tasks:{rows:[],total:0}};this.current=active;
       try{
         if(!valid())throw Error('Research selection superseded');
-        active.tasks=await boundedPages(client,header,{case:'tasks',value:{}},'tasks',valid);
-        const todos=await boundedPages(client,header,{case:'todos',value:{}},'todos',valid);
+        active.tasks=header.totalTasks?await boundedPages(client,header,{case:'tasks',value:{}},'tasks',valid):{rows:[],total:0};
+        const todos=header.totalTodos?await boundedPages(client,header,{case:'todos',value:{}},'todos',valid):{rows:[],total:0};
         if(!valid())throw Error('Research selection superseded');
         active.snapshot=projectSnapshot(header,active.tasks,todos);
         return active.snapshot;

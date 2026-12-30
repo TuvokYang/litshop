@@ -2,12 +2,14 @@
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {create,toBinary} from '@bufbuild/protobuf';
-import {ReviewMetadataMutationSchema} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
+import {ReviewMetadataMutationSchema, ResearchTaskStatus, ResearchTodoStatus, ResearchRole, ResearchWorkCoverage, ResearchTurnOutcome, ResearchTokenBasis} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 import { FrameDecoder, encode, PreviewAvailability, DocumentKind, MutationDisposition, RecoveryState, RecoveryAction } from '../src/rpc';
 const args=process.argv.slice(2);
-if((args.length!==2&&args.length!==4)||args[0]!=='--library'||!path.isAbsolute(args[1]))process.exit(91);
-const writer=args.length===4&&args[2]==='--metadata-writes'&&args[3]==='allow';
-if(args.length===4&&!writer)process.exit(91);
+if(args.length<2||args[0]!=='--library'||!path.isAbsolute(args[1]))process.exit(91);
+let tail=args.slice(2),research=false;
+if(tail[0]==='--research-base'&&path.isAbsolute(tail[1]??'')){research=true;tail=tail.slice(2);}
+const writer=tail.length===2&&tail[0]==='--metadata-writes'&&tail[1]==='allow';
+if(tail.length&&!writer)process.exit(91);
 const mode=path.basename(args[1]);
 let id=0n;let reverseId=0n;
 const reply=(case_: string,value:object,forcedId=id)=>{
@@ -15,10 +17,25 @@ const reply=(case_: string,value:object,forcedId=id)=>{
 };
 const owner='e0f8d148-203a-4077-8f65-0e7b652e5315';
 let activeWriter=writer;
-const cap=()=>reply('capabilities',{protocolVersion:1,libraryRead:true,maxFrameBytes:512*1024,maxPage:64,hostPdfPreview:PreviewAvailability.UNSUPPORTED,...((activeWriter&&mode!=='writer-denied')||mode==='unsolicited-writer'?{mutation:true,committedEventPoll:true,ownerSession:owner,metadataRecovery:mode.startsWith('recovery')&&mode!=='recovery-legacy'}:{})});
+const cap=()=>reply('capabilities',{protocolVersion:1,libraryRead:true,researchRead:research,...(research&&mode.startsWith('progress')&&mode!=='progress-legacy'?{researchProgress:true,researchProgressSession:progressSession,researchProgressMaxViews:2,researchProgressMaxPage:32,researchProgressIdleMs:300000}:{}),maxFrameBytes:512*1024,maxPage:64,hostPdfPreview:PreviewAvailability.UNSUPPORTED,...((activeWriter&&mode!=='writer-denied')||mode==='unsolicited-writer'?{mutation:true,committedEventPoll:true,ownerSession:owner,metadataRecovery:mode.startsWith('recovery')&&mode!=='recovery-legacy'}:{})});
 let pending:any;let recoveryPending:any;let recoveryStatus:any;let saved:any;let seq=0n;const epoch='4a2c5014-6277-4506-8c92-fbd5ac47b082';const sha='1'.repeat(64);
 const fixedItem={id:'00000000-0000-0000-0000-000000000001',title:'Synthetic item',revision:7n};
 const editable={title:fixedItem.title,creators:['Synthetic author'],tags:[],collections:[]};
+const progressSession='00000000-0000-0000-0000-000000000011';
+const projectId='00000000-0000-0000-0000-000000000012';
+const taskA='00000000-0000-0000-0000-000000000021',taskB='00000000-0000-0000-0000-000000000022';
+const attemptId='00000000-0000-0000-0000-000000000031';
+const projectSummary={id:projectId,name:'Actual synthetic research',generation:5n,references:0};
+const scope={viewId:'00000000-0000-0000-0000-000000000013',projectId,projectGeneration:5n,scheduleRevision:12n,scheduleSha256:'7'.repeat(64)};
+const counts=(done:number,total:number)=>({done,total});
+const times={createdMs:1700000000000n,updatedMs:1700000001000n,attemptCount:1n,lastRun:attemptId,startedMs:1700000000001n,endedMs:1700000001000n};
+const measured={attemptId,coverage:ResearchWorkCoverage.PARTIAL,measuredMs:33n,observedIntervals:1n,clockEpochs:1n,agentTimeUnknown:true};
+const actualAgent={profileId:'00000000-0000-0000-0000-000000000033',profileRevision:1n,profileName:'Actual profile',role:{projectId,projectGeneration:5n,bindingId:'00000000-0000-0000-0000-000000000034',bindingRevision:1n,name:'Scientific verifier',role:ResearchRole.VERIFIER}};
+const turn={attemptId,sessionEpoch:'00000000-0000-0000-0000-000000000035',telemetryId:'00000000-0000-0000-0000-000000000036',turn:1n,projectGeneration:5n,startedMs:1700000000001n,endedMs:1700000001000n,outcome:ResearchTurnOutcome.COMPLETED,statistics:{tokens:{read:12n,write:5n},tokenBasis:ResearchTokenBasis.PROVIDER_TURN,observedModelCalls:1n,elapsedMs:999n}};
+const taskRows=[{id:taskA,revision:3n,title:'Coordinator task',status:ResearchTaskStatus.CLAIMED,todoProgress:counts(0,1),resultUsable:false},{id:taskB,revision:4n,title:'Interrupted task',parentId:taskA,status:ResearchTaskStatus.INTERRUPTED,todoProgress:counts(1,1),times,actualAttemptAgent:actualAgent,effectiveWork:measured,latestRecordedTurn:turn,resultUsable:false}];
+const todoRows=[{id:'00000000-0000-0000-0000-000000000041',taskId:taskA,title:'Waiting evidence',revision:1n,status:ResearchTodoStatus.PENDING},{id:'00000000-0000-0000-0000-000000000042',taskId:taskB,title:'Actual finished evidence',revision:1n,status:ResearchTodoStatus.DONE,startedMs:times.startedMs,endedMs:times.endedMs,effectiveWork:measured}];
+const attemptRows=[{taskId:taskB,attemptId,claimRevision:2n,status:ResearchTaskStatus.INTERRUPTED,claimedMs:times.createdMs,startedMs:times.startedMs,endedMs:times.endedMs,actualAgent,effectiveWork:measured,latestRecordedTurn:turn}];
+let progressOpen=false;let progressReads=0;
 const decoder=new FrameDecoder(frame=>{
   const d=frame.direction;
   if(d.case==='hostResponse'){
@@ -40,6 +57,30 @@ const decoder=new FrameDecoder(frame=>{
   if(mode==='oversize'){process.stdout.write(Buffer.from([0,8,0,1]));return;}
   if(mode==='duplicate-id'){process.stdout.write(Buffer.from([0,0,0,8,0x12,0x06,0x08,1,0x08,2,0x22,0]));return;}
   const method=d.value.method;
+  if(method.case==='listResearch'){if(!research)process.exit(113);reply('researchPage',{projects:[projectSummary]});return;}
+  if(method.case==='openResearchProgress'){
+    if(!research||!mode.startsWith('progress')||mode==='progress-legacy'||method.value.progressSession!==progressSession||method.value.projectId!==projectId||method.value.expectedProjectGeneration!==5n||progressOpen)process.exit(114);
+    progressOpen=true;reply('researchProgressOpened',{scope,projectName:projectSummary.name,scheduleInitialized:true,totalTasks:2,totalTodos:2,totalAttempts:1,taskProgress:counts(0,2),todoProgress:counts(1,2)});return;
+  }
+  if(method.case==='readResearchProgressPage'){
+    const v=method.value;
+    if(!progressOpen||v.progressSession!==progressSession||v.scope?.viewId!==scope.viewId||v.scope.scheduleSha256!==scope.scheduleSha256||!v.selection||v.limit!==32)process.exit(115);
+    progressReads++;
+    if(mode==='progress-stale'){reply('error',{code:-32031,message:'Stale progress view'});return;}
+    const selection=v.selection.kind;
+    let rows:any[];
+    if(selection.case==='tasks')rows=taskRows;
+    else if(selection.case==='todos')rows=todoRows.filter(t=>!selection.value.taskId||t.taskId===selection.value.taskId);
+    else if(selection.case==='attempts')rows=attemptRows.filter(t=>t.taskId===selection.value.taskId);
+    else process.exit(116);
+    const offset=v.cursor?.nextOffset??0;
+    const next=offset+1<rows.length?{viewId:mode==='progress-bad-cursor'?projectId:scope.viewId,selection:v.selection,nextOffset:offset+1}:undefined;
+    reply('researchProgressPage',{scope:mode==='progress-mismatch'?{...scope,projectGeneration:6n}:scope,rows:{case:selection.case,value:{rows:rows.slice(offset,offset+1)}},total:rows.length,next});return;
+  }
+  if(method.case==='releaseResearchProgress'){
+    if(!progressOpen||method.value.progressSession!==progressSession||method.value.scope?.viewId!==scope.viewId)process.exit(117);
+    progressOpen=false;reply('completed',{});return;
+  }
   if(method.case==='capabilities'){cap();return;}
   if(method.case==='getItem'){reply('itemDetail',{summary:fixedItem,editable:activeWriter?editable:undefined,manifestSha256:activeWriter?sha:''});return;}
   if(method.case==='inspectMetadataRecovery'){
