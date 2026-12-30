@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,mkdir,writeFile,rm} from 'node:fs/promises';
+import {mkdtemp,mkdir,writeFile,rm,readFile} from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import http from 'node:http';
@@ -18,6 +18,8 @@ function request(port:number,route:string,method='GET',headers:Record<string,str
 }
 test('actual localhost bridge reads persisted daemon item and task projections; no write or foreign access',{skip:!(daemon&&root)},async()=>{
   const server=await openPreview({root:root!,daemon:daemon!,assets,port:0,locale:'en-US'});
+  // Optional native fixture receipt is an assertion source only, never served.
+  const receipt=await readFile(path.join(root!,'fixture_receipt.json'),'utf8').then(JSON.parse,()=>undefined);
   const {port}=server,origin='http://127.0.0.1:'+port,header={'X-Litshop-Preview':'1'};
   const get=(route:string)=>request(port,'/api/preview/'+route,'GET',header);
   const post=(route:string,x:unknown)=>request(port,'/api/preview/'+route,'POST',{...header,Origin:origin,'Content-Type':'application/json'},JSON.stringify(x));
@@ -31,14 +33,14 @@ test('actual localhost bridge reads persisted daemon item and task projections; 
     assert.equal((await request(port,'/api/preview/library','GET',{...header,'Sec-Fetch-Site':'cross-site'})).status,403);
     assert.equal((await request(port,'/api/preview/library/select','POST',{...header,'Content-Type':'application/json'},'{}')).status,403);
     const caps=await ok(get('capabilities'));assert.deepEqual(caps,{version:1,readOnly:true,library:true,researchProgress:true});
-    const listed=await ok(get('library'));assert(listed.items.length>0);const item=listed.items[0];assert.match(item.revision,/^\d+$/);assert(item.title);
+    const listed=await ok(get('library'));assert(listed.items.length>0);if(receipt?.items)assert.deepEqual([...listed.items].map((i:any)=>i.id).sort(),receipt.items.map((i:any)=>i.id).sort());const item=receipt?.items?listed.items.find((i:any)=>i.id===receipt.items[0].id):listed.items[0];assert(item);assert.match(item.revision,/^\d+$/);assert(item.title);
     assert.equal((await post('library/select',{itemId:item.id,revision:(BigInt(item.revision)+1n).toString()})).status,409);
     assert.equal((await request(port,'/api/preview/library/select','POST',{...header,Origin:origin,'Content-Type':'application/json'},`{"itemId":"${item.id}","itemId":"${item.id}","revision":"${item.revision}"}`)).status,400);
-    const detail=await ok(post('library/select',{itemId:item.id,revision:item.revision}));assert.equal(detail.type,'library.snapshot');assert.equal(detail.snapshot.detail.summary.title,item.title);assert.equal(detail.snapshot.detail.summary.revision,item.revision);assert.equal(detail.snapshot.canReviewMetadata,false);assert.equal(detail.snapshot.detail.editable,undefined);assert.equal(detail.snapshot.detail.manifestSha256,undefined);
+    const detail=await ok(post('library/select',{itemId:item.id,revision:item.revision}));assert.equal(detail.type,'library.snapshot');assert.equal(detail.snapshot.detail.summary.title,item.title);assert.equal(detail.snapshot.detail.summary.revision,item.revision);assert.equal(detail.snapshot.canReviewMetadata,false);assert.equal(detail.snapshot.detail.editable,undefined);assert.equal(detail.snapshot.detail.manifestSha256,undefined);if(receipt?.items){assert.equal(detail.snapshot.detail.attachments,receipt.items[0].attachment_count);assert.equal(detail.snapshot.detail.notes,receipt.items[0].note_count);assert.equal(detail.snapshot.detail.doi,receipt.items[0].metadata.doi);}
     assert.equal((await post('library/commit',{itemId:item.id})).status,404);
-    const research=await ok(get('research'));assert(research.projects.length>0);const project=research.projects[0];
+    const research=await ok(get('research'));assert(research.projects.length>0);const project=receipt?.project_id?research.projects.find((p:any)=>p.id===receipt.project_id):research.projects[0];assert(project);
     assert.equal((await post('research/select',{projectId:project.id,generation:(BigInt(project.generation)+1n).toString()})).status,409);
-    const selected=await ok(post('research/select',{projectId:project.id,generation:project.generation}));assert.equal(selected.type,'research.snapshot');const s=selected.snapshot;assert.equal(s.projectId,project.id);assert.equal(s.progress.projectTitle,project.name);assert.equal(s.progress.transcriptAvailable,false);assert(!s.canSend&&!s.canAttach);assert(s.progress.tasks.length>0);
+    const selected=await ok(post('research/select',{projectId:project.id,generation:project.generation}));assert.equal(selected.type,'research.snapshot');const s=selected.snapshot;assert.equal(s.projectId,project.id);assert.equal(s.progress.projectTitle,project.name);assert.equal(s.progress.transcriptAvailable,false);assert(!s.canSend&&!s.canAttach);assert(s.progress.tasks.length>0);if(receipt){assert.equal(s.revision,receipt.schedule_revision);assert.equal(s.progress.tasks.length,receipt.task_count);assert.equal(s.todos.length,receipt.todo_count);assert.deepEqual(s.progress.taskCounts,receipt.task_progress);assert.deepEqual(s.progress.todoCounts,receipt.todo_progress);}
     const task=s.progress.tasks[0];const chosen=await ok(post('research/task',{projectId:project.id,taskId:task.id,revision:s.revision}));assert.equal(chosen.snapshot.taskId,task.id);assert.equal(chosen.snapshot.taskTitle,task.title);assert.equal(chosen.snapshot.progress.selection,'task');assert(!chosen.snapshot.canSend);
     assert.equal((await post('research/task',{projectId:project.id,taskId:task.id,revision:s.revision})).status,409);assert.deepEqual(await ok(post('clear',{view:'research'})),{ok:true});
   }finally{await server.close();}
