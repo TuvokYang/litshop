@@ -28,11 +28,12 @@ try{
   await call('Emulation.setDeviceMetricsOverride',{width:1140,height:780,deviceScaleFactor:1,mobile:false});
   await call('Page.navigate',{url:base+'/preview.html'});await wait("!!document.querySelector('.composer textarea')");
   const bounds=await evaluate(`(()=>{const c=document.querySelector('.conversation'),u=c.querySelector('[data-kind="coordinator_input"]'),a=c.querySelector('[data-kind="api_result"]'),i=document.querySelector('textarea');return {column:c.clientWidth,user:u.offsetWidth,api:a.offsetWidth,input:i.offsetHeight,fixture:document.body.textContent.includes('合成测试数据')}})()`);
+  assert.equal(await evaluate("document.querySelectorAll('.artifact-receipt-row button').length"),1);assert.equal(await evaluate("!!document.querySelector('.composer-input-actions [aria-label=语音输入]')"),true);assert.equal(await evaluate("document.querySelector('.toolbar-stats').textContent"),'轮次 8 · 工具 12 · 速度 42.12 TPS');assert.equal(await evaluate("document.querySelector('.composer-toolbar').textContent.includes('￥12.34')"),true);
   assert.ok(bounds.column<=780&&bounds.user<=bounds.column*.70+2&&bounds.api<=bounds.column*.90+2&&bounds.input>=72&&bounds.fixture,JSON.stringify(bounds));
   await capture('desktop.png');
   // Only the labeled fixture supplies a simulated native handle. No URI or
   // actual filesystem is used by the WebView.
-  await evaluate("document.querySelector('[aria-label=\"预览 results/method-check.md\"]').click()");
+  await evaluate("document.querySelector('.artifact-link').click()");
   await wait("document.querySelector('.permission-card')?.textContent.includes('仅验收宿主意图')");
   await evaluate("document.querySelector('.permission-card button').click()");await wait("!document.querySelector('.permission-card')");
 
