@@ -315,3 +315,68 @@ fn close(m:&mut SessionManager,id:&str){
     assert_eq!(F::from_error(&e),expected);
  }
 }
+
+const PCM_FIXTURE:&str="UklGRiwAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQgAAAAAAHgAiP8AAA==";
+fn voice()->litshop_plugins::prompt_content::PromptAttachment{
+    litshop_plugins::prompt_content::PromptAttachment::Audio{name:"Voice.wav".into(),mime:"audio/wav".into(),data_base64:PCM_FIXTURE.into()}
+}
+#[test]fn actual_acp_audio_capability_exact_immutable_queue_and_cancellation(){
+ use litshop_plugins::acp::{AcpClient,AcpConfig};
+ let root=tempfile::tempdir().unwrap();let mut m=SessionManager::new();let mut p=profile();p.args=vec!["--prompt-audio".into()];
+ let id="audio-proof";let scope=QueueScope::default();
+ let summary=voice().summary().unwrap();
+ assert_eq!(summary.sha256,"972f043e4067393d18a4e9329f6537be911f838241728ad0f6c3c5ca794b6d03");assert_eq!(summary.bytes,52);
+ m.open_new(id.into(),p.review().unwrap(),vec![],true,|_|None).unwrap();
+ wait(&m,id,|s|s.phase==SessionPhase::Ready);assert!(m.attachment_capabilities(id).unwrap().audio);
+ assert!(m.send_with_attachments(id,"audio-proof".into(),"Bad approval".into(),vec![voice()],false).is_err());
+ let t=m.send_with_attachments(id,"audio-proof".into(),"Voice prompt".into(),vec![voice()],true).unwrap();complete(&m,id,t);
+ assert_eq!(m.last_turn(id).unwrap().result.text,"ACK:audio-proof");assert_eq!(m.last_turn(id).unwrap().user_text,"Voice prompt");
+ m.configure_queue(id,&root.path().join("queues"),scope.clone()).unwrap();
+ let initial=m.send(id,"initial".into(),true).unwrap();
+ let mut source=vec![voice()];
+ let q=m.enqueue_with_attachments(id,initial,"audio-proof".into(),"Queued voice".into(),source.clone(),true).unwrap();
+ source.clear();assert_eq!(q.attachments,vec![summary]);complete(&m,id,initial);
+ let dispatch=m.dispatch_queued_after(id,initial,&scope).unwrap().unwrap();
+ assert_eq!(dispatch.entry_id,q.id);assert_eq!(dispatch.attachments,q.attachments);complete(&m,id,dispatch.turn);
+ assert_eq!(m.last_turn(id).unwrap().result.text,"ACK:audio-proof");
+ close(&mut m,id);
+ for (id,arg) in [("audio-missing","--queue-proof"),("audio-wrong","--prompt-audio-wrong-cap")]{
+    p.args=vec![arg.into()];m.open_new(id.into(),p.review().unwrap(),vec![],true,|_|None).unwrap();
+    wait(&m,id,|s|s.phase==SessionPhase::Ready);assert!(!m.attachment_capabilities(id).unwrap().audio);
+    assert!(m.send_with_attachments(id,"audio-proof".into(),"Voice prompt".into(),vec![voice()],true).is_err());
+    assert!(m.status(id).unwrap().completed_turn.is_none());
+    m.configure_queue(id,&root.path().join("queues"),scope.clone()).unwrap();
+    let t=m.send(id,"ordinary".into(),true).unwrap();
+    assert!(m.enqueue_with_attachments(id,t,"audio-proof".into(),"Queued voice".into(),vec![voice()],true).is_err());
+    complete(&m,id,t);assert!(m.queue_status(id).unwrap().entries.is_empty());close(&mut m,id);
+ }
+ let mut cfg=AcpConfig::new(PathBuf::from(env!("CARGO_BIN_EXE_lit-acp-runtime-fixture")),vec!["--prompt-audio-pre-cancel".into()]);
+ cfg.trusted_external_process=true;let mut c=AcpClient::spawn(cfg).unwrap();c.initialize().unwrap();let id=c.new_session().unwrap();
+ c.cancel_handle().cancel();
+ let cancelled=c.prompt_with_attachments(&id,"audio-proof",&[voice()],|_|{}).unwrap();
+ assert_eq!(cancelled.stop_reason,"cancelled");assert!(cancelled.text.is_empty());
+ assert_eq!(c.prompt(&id,"accepted").unwrap().text,"ACK:accepted");
+}
+#[test]fn strict_wav_rejects_metadata_size_mime_and_aggregate_overflow(){
+ use litshop_plugins::prompt_content::{PromptAttachment,validate_pcm_wave,MAX_ATTACHMENT_BYTES};
+ fn pcm(n:usize)->Vec<u8>{
+    let mut b=Vec::new();b.extend_from_slice(b"RIFF");b.extend_from_slice(&(36+n as u32).to_le_bytes());b.extend_from_slice(b"WAVEfmt ");
+    b.extend_from_slice(&16u32.to_le_bytes());b.extend_from_slice(&1u16.to_le_bytes());b.extend_from_slice(&1u16.to_le_bytes());
+    b.extend_from_slice(&16000u32.to_le_bytes());b.extend_from_slice(&32000u32.to_le_bytes());b.extend_from_slice(&2u16.to_le_bytes());b.extend_from_slice(&16u16.to_le_bytes());b.extend_from_slice(b"data");b.extend_from_slice(&(n as u32).to_le_bytes());b.resize(44+n,0);b
+ }
+ use base64::{Engine as _,engine::general_purpose::STANDARD};
+ let valid=pcm(8);assert!(validate_pcm_wave(&valid).is_ok());
+ let mut corrupt=valid.clone();corrupt[40]^=2;assert!(validate_pcm_wave(&corrupt).is_err());
+ let mut trailing=valid.clone();trailing.push(0);assert!(validate_pcm_wave(&trailing).is_err());
+ let mut rate=valid.clone();rate[24]=0;assert!(validate_pcm_wave(&rate).is_err());
+ assert!(validate_pcm_wave(&pcm(MAX_ATTACHMENT_BYTES)).is_err());
+ let attachment=|name:&str,mime:&str,b:&[u8]| PromptAttachment::Audio{name:name.into(),mime:mime.into(),data_base64:STANDARD.encode(b)};
+ assert!(attachment("../Voice.wav","audio/wav",&valid).validate().is_err());
+ assert!(attachment("Voice.wav","audio/mp3",&valid).validate().is_err());
+ assert!(attachment("Voice.wav","audio/wav",b"not a wave").validate().is_err());
+ let mut p=profile();p.args=vec!["--prompt-audio".into()];let mut m=SessionManager::new();let id="wav-budget";
+ m.open_new(id.into(),p.review().unwrap(),vec![],true,|_|None).unwrap();wait(&m,id,|s|s.phase==SessionPhase::Ready);
+ let long=pcm(1_500_000);let a=attachment("Audio.wav","audio/wav",&long);assert!(a.validate().is_ok());
+ assert!(m.send_with_attachments(id,"audio-proof".into(),"Over limit".into(),vec![a.clone(),a],true).is_err());
+ assert!(m.status(id).unwrap().completed_turn.is_none());close(&mut m,id);
+}

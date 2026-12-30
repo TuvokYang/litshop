@@ -93,7 +93,7 @@ fn check(snapshot:&QueueDiskSnapshot)->Result<()>{
         check_owner(&e.owner)?;
         ensure!(valid_uuid(&e.id)&&ids.insert(e.id.as_str())&&e.owner.local_id==snapshot.owner.local_id&&e.after_turn>0&&e.queued_during_turn>0,"invalid queue identity");
         ensure!((!e.prompt.trim().is_empty()||!e.attachments.is_empty())&&e.prompt.len()<=MAX_TEXT&&!e.display.trim().is_empty()&&e.display.len()<=MAX_TEXT,"invalid queued prompt");
-        if !e.attachments.is_empty(){crate::prompt_content::blocks(&e.prompt,&e.attachments,PromptCapabilities{text:true,image:true,embedded_resource:true})?;}
+        if !e.attachments.is_empty(){crate::prompt_content::blocks(&e.prompt,&e.attachments,PromptCapabilities{text:true,image:true,embedded_resource:true,audio:true})?;}
         ensure!(e.summaries==e.attachments.iter().map(PromptAttachment::summary).collect::<Result<Vec<_>>>()?,"Queue attachment summary differs from immutable payload");
         match e.state{
             QueueEntryState::Pending=>{pending+=1;ensure!(e.owner.session_epoch==snapshot.owner.session_epoch,"stale pending queue owner");}

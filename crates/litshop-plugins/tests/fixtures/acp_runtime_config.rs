@@ -41,7 +41,7 @@ fn main() {
         queue_proof();return;
     }
     if std::env::args().any(|v|v=="--queue-lifecycle"){queue_lifecycle();return;}
-    if std::env::args().any(|v|v=="--queue-proof"||v=="--prompt-attachments"){queue_proof();return;}
+    if std::env::args().any(|v|v=="--queue-proof"||v=="--prompt-attachments"||v=="--prompt-audio"||v=="--prompt-audio-wrong-cap"||v=="--prompt-audio-pre-cancel"){queue_proof();return;}
     if std::env::args().any(|v|v=="--legacy-config"){legacy();return;}
     if std::env::args().any(|v|v=="--restricted-config"){restricted();return;}
     let (mut model, mut thought, mut context) = (
@@ -213,12 +213,15 @@ fn restricted(){
 
 fn queue_proof(){
     let typed=std::env::args().any(|v|v=="--prompt-attachments");
+    let pre_cancel_audio=std::env::args().any(|v|v=="--prompt-audio-pre-cancel");
+    let audio=pre_cancel_audio||std::env::args().any(|v|v=="--prompt-audio");
+    let wrong_audio=std::env::args().any(|v|v=="--prompt-audio-wrong-cap");
     let mut lines=io::stdin().lock().lines();
     let model=|current:&str|json!([{"id":"model","name":"Model","category":"model","type":"select","currentValue":current,"options":[{"value":"a","name":"A"},{"value":"b","name":"B"}]}]);
     while let Some(Ok(line))=lines.next(){
         let req:Value=serde_json::from_str(&line).unwrap();let id=req["id"].clone();let p=&req["params"];
         match req["method"].as_str(){
-            Some("initialize")=>emit(json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1,"agentCapabilities":if typed{json!({"promptCapabilities":{"image":true,"embeddedContext":true}})}else{json!({})}}})),
+            Some("initialize")=>emit(json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1,"agentCapabilities":if typed{json!({"promptCapabilities":{"image":true,"embeddedContext":true}})}else if audio{json!({"promptCapabilities":{"audio":true}})}else if wrong_audio{json!({"promptCapabilities":{"audio":"true"}})}else{json!({})}}})),
             Some("session/new")=>{
                 // Emulate a vendor client writing process preferences. The
                 // file belongs to its isolated HOME, never project discovery.
@@ -246,6 +249,14 @@ fn queue_proof(){
                     assert_eq!(blocks[5]["resource"]["blob"],"JVBERi0xLjcK");
                     let uri=blocks[5]["resource"]["uri"].as_str().unwrap();assert!(uri.starts_with("litshop-attachment://sha256/")&&!uri.contains("file:"));
                     assert_eq!(p.get("_meta"),None);
+                }
+                if text=="audio-proof"{
+                    assert!(audio&&!pre_cancel_audio,"unadvertised or pre-cancelled audio prompt crossed the wire");
+                    let blocks=p["prompt"].as_array().unwrap();
+                    assert_eq!(blocks.len(),3);
+                    assert_eq!(blocks[1],json!({"type":"text","text":"Owner-attached audio data: \"Voice.wav\""}));
+                    assert_eq!(blocks[2],json!({"type":"audio","mimeType":"audio/wav","data":"UklGRiwAAABXQVZFZm10IBAAAAABAAEAgD4AAAB9AAACABAAZGF0YQgAAAAAAHgAiP8AAA=="}));
+                    assert!(p.get("_meta").is_none());
                 }
                 if text=="cancel-fixture"{
                     let line=lines.next().unwrap().unwrap();let cancel:Value=serde_json::from_str(&line).unwrap();
