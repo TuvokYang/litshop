@@ -1751,14 +1751,14 @@ impl AgentWindow{
              .children((c.connected||c.busy).then(||session_controls::composer_action_themed("agent-disconnect","disconnect",i18n::action("agent.disconnect"),true,true,cx).on_click(cx.listener(|this,_,_,cx|{
                  let r=this.disconnect();this.report(r,cx);
              }))))
-             .child(self.render_conversation_settings(runtime_status.as_ref().filter(|_|c.connected),cx))
+             .child(self.render_conversation_settings(runtime_status.as_ref().filter(|_|c.connected),cx));
+        let telemetry_controls=div().flex_shrink_0().flex().items_center().gap_1().h(px(34.))
              .children(runtime_status.as_ref().filter(|s|s.negotiated.is_some()&&c.connected).and_then(|s|self.render_live_quota_badge(s,compact_composer,cx)))
              .children(runtime_status.as_ref().filter(|s|s.negotiated.is_some()&&c.connected&&session_controls::has_reported_usage(s)).map(|s|self.render_live_session_usage(s,compact_composer,cx)));
 
-        let grant_controls=div().min_w_0().flex().flex_wrap().items_center().gap_1()
-             .children(draft.then(||Button::new("agent-research-mode").small().ghost().h(px(34.))
-                 .when(compact_composer,|b|b.w(px(34.)).child(ds::icon("shield",palette.ink,17.)))
-                 .when(!compact_composer,|b|b.label(i18n::compact(if c.research_mode==ResearchMode::None{"agent.permission.label"}else{c.research_mode.key()})))
+        let grant_controls=div().flex_1().min_w_0().flex().items_center().overflow_x_scroll().gap_1().h(px(26.))
+             .children(draft.then(||Button::new("agent-research-mode").small().ghost().size(px(26.)).px_0()
+                 .child(ds::icon("folder",palette.ink,16.))
                  .tooltip(i18n::text("agent.permission.label")).dropdown_menu(move|menu,_,_|{
                     let mut menu=menu;
                     for mode in [ResearchMode::None,ResearchMode::NativeRead,ResearchMode::NativeWrite,ResearchMode::XmlRead,ResearchMode::XmlWrite]{
@@ -1998,7 +1998,7 @@ impl AgentWindow{
                     .child(self.render_context_picker(c,editable,cx))
                     .child(session_controls::composer_action_themed("agent-add-attachment","add",i18n::action("agent.attachment.add"),editable&&c.prompt_draft.loaded,true,cx)
                         .when(editable,|el|el.on_click(cx.listener(|this,_,window,cx|{let r=this.pick_prompt_paths(window,cx);this.report(r,cx);}))))
-                    .child(model_controls))))))
+                    .child(model_controls).child(telemetry_controls))))))
 
     }
 
