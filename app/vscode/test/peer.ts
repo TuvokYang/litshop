@@ -1,6 +1,9 @@
 // Synthetic local peer for lifecycle/negative tests. Never shipped in the extension.
 import path from 'node:path';
-import { FrameDecoder, encode, PreviewAvailability, DocumentKind, MutationDisposition } from '../src/rpc';
+import {createHash} from 'node:crypto';
+import {create,toBinary} from '@bufbuild/protobuf';
+import {ReviewMetadataMutationSchema} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
+import { FrameDecoder, encode, PreviewAvailability, DocumentKind, MutationDisposition, RecoveryState, RecoveryAction } from '../src/rpc';
 const args=process.argv.slice(2);
 if((args.length!==2&&args.length!==4)||args[0]!=='--library'||!path.isAbsolute(args[1]))process.exit(91);
 const writer=args.length===4&&args[2]==='--metadata-writes'&&args[3]==='allow';
@@ -12,8 +15,8 @@ const reply=(case_: string,value:object,forcedId=id)=>{
 };
 const owner='e0f8d148-203a-4077-8f65-0e7b652e5315';
 let activeWriter=writer;
-const cap=()=>reply('capabilities',{protocolVersion:1,libraryRead:true,maxFrameBytes:512*1024,maxPage:64,hostPdfPreview:PreviewAvailability.UNSUPPORTED,...((activeWriter&&mode!=='writer-denied')||mode==='unsolicited-writer'?{mutation:true,committedEventPoll:true,ownerSession:owner}:{})});
-let pending:any;let saved:any;let seq=0n;const epoch='4a2c5014-6277-4506-8c92-fbd5ac47b082';const sha='1'.repeat(64);
+const cap=()=>reply('capabilities',{protocolVersion:1,libraryRead:true,maxFrameBytes:512*1024,maxPage:64,hostPdfPreview:PreviewAvailability.UNSUPPORTED,...((activeWriter&&mode!=='writer-denied')||mode==='unsolicited-writer'?{mutation:true,committedEventPoll:true,ownerSession:owner,metadataRecovery:mode.startsWith('recovery')&&mode!=='recovery-legacy'}:{})});
+let pending:any;let recoveryPending:any;let recoveryStatus:any;let saved:any;let seq=0n;const epoch='4a2c5014-6277-4506-8c92-fbd5ac47b082';const sha='1'.repeat(64);
 const fixedItem={id:'00000000-0000-0000-0000-000000000001',title:'Synthetic item',revision:7n};
 const editable={title:fixedItem.title,creators:['Synthetic author'],tags:[],collections:[]};
 const decoder=new FrameDecoder(frame=>{
@@ -39,6 +42,43 @@ const decoder=new FrameDecoder(frame=>{
   const method=d.value.method;
   if(method.case==='capabilities'){cap();return;}
   if(method.case==='getItem'){reply('itemDetail',{summary:fixedItem,editable:activeWriter?editable:undefined,manifestSha256:activeWriter?sha:''});return;}
+  if(method.case==='inspectMetadataRecovery'){
+    const v=method.value;
+    if(!activeWriter||v.ownerSession!==owner||!mode.startsWith('recovery')||mode==='recovery-legacy')process.exit(108);
+    if(v.original){
+      if(v.original.ownerSession!==owner||v.original.operationId!==v.operationId)process.exit(109);
+      const original=create(ReviewMetadataMutationSchema,{...v.original,ownerSession:''});
+      const exact=createHash('sha256').update('litshop-metadata-rpc-v1\0').update(toBinary(ReviewMetadataMutationSchema,original)).digest('hex');
+      if(exact!==v.expectedReviewSha256)process.exit(109);
+    }
+    if(saved?.operationId===v.operationId){
+      recoveryStatus={operationId:v.operationId,reviewSha256:v.expectedReviewSha256,state:RecoveryState.COMMITTED,action:RecoveryAction.NONE,stateSha256:'4'.repeat(64),existing:saved,currentItem:saved.item,currentManifestSha256:'2'.repeat(64),current:{title:saved.item.title}};
+    }else if(mode==='recovery-nojournal'){
+      recoveryStatus={operationId:v.operationId,reviewSha256:v.expectedReviewSha256,state:RecoveryState.NO_JOURNAL,action:RecoveryAction.NONE,stateSha256:'3'.repeat(64)};
+    }else if(mode==='recovery-original'&&!v.original){
+      recoveryStatus={operationId:v.operationId,reviewSha256:v.expectedReviewSha256,state:RecoveryState.PENDING,action:RecoveryAction.NONE,stateSha256:'3'.repeat(64),requiresOriginalProposal:true};
+    }else{
+      const after=v.original?.operation.case==='create'?v.original.operation.value.after:{title:'Native interrupted synthetic'};
+      recoveryStatus={operationId:v.operationId,reviewSha256:v.expectedReviewSha256,state:RecoveryState.PENDING,action:mode==='recovery-finalize'?RecoveryAction.FINALIZE_EDIT_RECEIPT:RecoveryAction.RESUME_CREATE,stateSha256:'3'.repeat(64),after,plannedItemId:fixedItem.id,nativeJournalSha256:'5'.repeat(64)};
+    }
+    reply('recoveryStatus',recoveryStatus);return;
+  }
+  if(method.case==='reviewMetadataRecovery'){
+    const v=method.value;
+    if(!activeWriter||!recoveryStatus||!v.inspect||v.inspect.ownerSession!==owner||v.inspect.operationId!==recoveryStatus.operationId||v.inspect.expectedReviewSha256!==recoveryStatus.reviewSha256||v.expectedStateSha256!==recoveryStatus.stateSha256||recoveryStatus.action===RecoveryAction.NONE)process.exit(110);
+    const status=mode==='recovery-tamper'?{...recoveryStatus,after:{title:'Unreviewed edit'}}:mode==='recovery-stale'?{...recoveryStatus,stateSha256:'9'.repeat(64)}:recoveryStatus;
+    recoveryPending={status,recoveryId:'recover-'+id.toString()};reply('recoveryReview',recoveryPending);return;
+  }
+  if(method.case==='commitMetadataRecovery'){
+    const v=method.value;
+    if(!activeWriter||!recoveryPending||v.ownerSession!==owner||v.recoveryId!==recoveryPending.recoveryId||v.stateSha256!==recoveryPending.status.stateSha256)process.exit(111);
+    if(mode==='recovery-unknown')process.exit(0);
+    saved={operationId:recoveryPending.status.operationId,reviewSha256:recoveryPending.status.reviewSha256,disposition:mode==='recovery-finalize'?MutationDisposition.ALREADY_COMMITTED:MutationDisposition.COMMITTED,item:{...fixedItem,title:recoveryPending.status.after.title,revision:8n}};
+    if(mode!=='recovery-finalize')seq++;
+    recoveryPending=undefined;
+    const status={operationId:saved.operationId,reviewSha256:saved.reviewSha256,state:RecoveryState.COMMITTED,action:RecoveryAction.NONE,stateSha256:'4'.repeat(64),existing:saved,currentItem:saved.item,currentManifestSha256:'2'.repeat(64),current:{title:saved.item.title}};
+    reply('recoveryOutcome',{status,receipt:saved});return;
+  }
   if(method.case==='reviewMetadata'){
     if(!activeWriter||method.value.ownerSession!==owner)process.exit(96);
     const operation=method.value.operation;
@@ -58,8 +98,11 @@ const decoder=new FrameDecoder(frame=>{
     seq++;pending=undefined;reply('mutationReceipt',saved);return;
   }
   if(method.case==='cancelReview'){
-    if(!activeWriter||!pending||method.value.ownerSession!==owner||method.value.reviewId!==pending.reviewId)process.exit(99);
-    pending=undefined;reply('completed',{});return;
+    if(!activeWriter||method.value.ownerSession!==owner)process.exit(99);
+    if(recoveryPending?.recoveryId===method.value.reviewId)recoveryPending=undefined;
+    else if(pending?.reviewId===method.value.reviewId)pending=undefined;
+    else process.exit(99);
+    reply('completed',{});return;
   }
   if(method.case==='revokeWriter'){
     if(method.value.ownerSession!==owner||!activeWriter)process.exit(100);

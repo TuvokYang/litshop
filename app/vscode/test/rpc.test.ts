@@ -2,8 +2,9 @@ import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, readFile, rm, realpath } from 'node:fs/promises';
 import path from 'node:path';
+import {randomUUID} from 'node:crypto';
 import os from 'node:os';
-import { ApplicationClient, canonicalScope, FrameDecoder, encode, PreviewAvailability, DocumentKind, createOperation, editOperation, metadataCopy, MutationDisposition } from '../src/rpc';
+import { ApplicationClient, canonicalScope, FrameDecoder, encode, PreviewAvailability, DocumentKind, createOperation, editOperation, metadataCopy, MutationDisposition, canonicalRecoveryProposalDigest, RecoveryState, RecoveryAction } from '../src/rpc';
 import { currentWorkspace, hostProbe } from '../src/host';
 const noPdf=hostProbe(['vscode.open'],true);
 test('frame decoder fragments and concatenates; denies duplicate id/direction and excessive size',()=>{
@@ -165,5 +166,129 @@ test('actual Rust daemon typed metadata writer over framed protobuf',{skip:!(wri
     assert.equal((await c.get(edited.item.id)).summary?.title,updated.after.title);
     assert.equal((await c.get(edited.item.id)).editable,undefined);
     await assert.rejects(c.review(createOperation({title:'Denied after revoke'})),/not authorized/);
+  }finally{await c.dispose();}
+});
+
+const recoveryTarget=()=>({operationId:randomUUID(),reviewSha256:'a'.repeat(64)});
+test('typed native recovery inspection, exact separate review and commit; new event only for actual publish',{skip:process.platform==='win32'},async()=>{
+  await fixture('recovery-publish',async scope=>{
+    const c=await ApplicationClient.connect({...scope,metadataWrites:true},noPdf);
+    try{
+      assert(c.canRecover);assert((await c.pollCommitted()).resetRequired);
+      const target=recoveryTarget();
+      const inspected=await c.inspectRecovery(target);
+      assert.equal(inspected.state,RecoveryState.PENDING);assert.equal(inspected.action,RecoveryAction.RESUME_CREATE);
+      // Altering the inspected state cannot obtain a review.
+      inspected.after!.title='Tampered';
+      await assert.rejects(c.reviewRecovery(target,inspected),/freshly inspected/);
+      inspected.after!.title='Native interrupted synthetic';
+      const first=await c.reviewRecovery(target,inspected);await c.cancelRecoveryReview(first);
+      await assert.rejects(c.commitRecovery(first),/No matching/);
+      const fresh=await c.inspectRecovery(target);const review=await c.reviewRecovery(target,fresh);
+      review.status!.action=RecoveryAction.RESUME_EDIT;
+      await assert.rejects(c.commitRecovery(review),/No matching/);
+      review.status!.action=RecoveryAction.RESUME_CREATE;
+      const outcome=await c.commitRecovery(review);assert.equal(outcome.receipt?.disposition,MutationDisposition.COMMITTED);
+      assert.equal(outcome.status?.current?.title,'Native interrupted synthetic');
+      assert.equal((await c.pollCommitted()).events.length,1);
+      await assert.rejects(c.commitRecovery(review),/No matching/);
+      const terminal=await c.inspectRecovery(target);assert.equal(terminal.action,RecoveryAction.NONE);
+      await assert.rejects(c.reviewRecovery(target,terminal),/No verified action/);
+      assert.equal((await c.pollCommitted()).events.length,0);
+    }finally{await c.dispose();}
+  });
+});
+test('recovery finalization does not fabricate a new commit event',{skip:process.platform==='win32'},async()=>{
+  await fixture('recovery-finalize',async scope=>{
+    const c=await ApplicationClient.connect({...scope,metadataWrites:true},noPdf);
+    try{
+      await c.pollCommitted();const target=recoveryTarget();const status=await c.inspectRecovery(target);
+      assert.equal(status.action,RecoveryAction.FINALIZE_EDIT_RECEIPT);
+      const review=await c.reviewRecovery(target,status);const outcome=await c.commitRecovery(review);
+      assert.equal(outcome.receipt?.disposition,MutationDisposition.ALREADY_COMMITTED);assert.equal((await c.pollCommitted()).events.length,0);
+    }finally{await c.dispose();}
+  });
+});
+test('ledger-only unpublished creation requires exact re-entered proposal; reject differing proposal locally',{skip:process.platform==='win32'},async()=>{
+  await fixture('recovery-original',async scope=>{
+    const c=await ApplicationClient.connect({...scope,metadataWrites:true},noPdf);
+    try{
+      const original=createOperation({title:'Interrupted create',tags:['first','second'],doi:{value:''}});
+      const target={operationId:original.operationId,reviewSha256:canonicalRecoveryProposalDigest(original)};
+      const incomplete=await c.inspectRecovery(target);
+      assert.equal(incomplete.requiresOriginalProposal,true);assert.equal(incomplete.action,RecoveryAction.NONE);
+      await assert.rejects(c.reviewRecovery(target,incomplete),/No verified action/);
+      const wrong={...original,after:{...original.after,doi:undefined}};
+      await assert.rejects(c.inspectRecovery({...target,original:wrong}),/does not match reviewed digest/);
+      assert(c.canRecover);
+      const bound={...target,original};
+      const status=await c.inspectRecovery(bound);assert.equal(status.after?.title,'Interrupted create');assert.equal(status.action,RecoveryAction.RESUME_CREATE);
+      const reviewed=await c.reviewRecovery(bound,status);
+      await c.cancelRecoveryReview(reviewed);
+    }finally{await c.dispose();}
+  });
+});
+test('legacy daemon normal writer capability remains; no unsupported recover RPC',{skip:process.platform==='win32'},async()=>{
+  await fixture('recovery-legacy',async scope=>{
+    const c=await ApplicationClient.connect({...scope,metadataWrites:true},noPdf);
+    try{assert(c.canWrite);assert(!c.canRecover);await assert.rejects(c.inspectRecovery(recoveryTarget()),/does not advertise/);}
+    finally{await c.dispose();}
+  });
+});
+test('NoJournal inspection cannot produce a recovery review or mutation',{skip:process.platform==='win32'},async()=>{
+  await fixture('recovery-nojournal',async scope=>{
+    const c=await ApplicationClient.connect({...scope,metadataWrites:true},noPdf);
+    try{
+      const target=recoveryTarget();const result=await c.inspectRecovery(target);
+      assert.equal(result.state,RecoveryState.NO_JOURNAL);assert.equal(result.action,RecoveryAction.NONE);
+      await assert.rejects(c.reviewRecovery(target,result),/No verified action/);
+      assert(c.canRecover);
+    }finally{await c.dispose();}
+  });
+});
+for(const mode of ['recovery-stale','recovery-tamper','recovery-unknown'])test('recovery fail closed '+mode,{skip:process.platform==='win32'},async()=>{
+  await fixture(mode,async scope=>{
+    const c=await ApplicationClient.connect({...scope,metadataWrites:true},noPdf);
+    try{
+      const target=recoveryTarget();const status=await c.inspectRecovery(target);
+      if(mode==='recovery-unknown'){
+        const review=await c.reviewRecovery(target,status);
+        await assert.rejects(c.commitRecovery(review),new RegExp(target.operationId));
+      }else await assert.rejects(c.reviewRecovery(target,status),/state changed/);
+      assert(c.isClosed);
+    }finally{await c.dispose();}
+  });
+});
+
+const recoveryDaemon=process.env.LITSHOP_TEST_RECOVERY_DAEMON;
+const recoveryLibrary=process.env.LITSHOP_TEST_RECOVERY_LIBRARY;
+const recoveryId=process.env.LITSHOP_TEST_RECOVERY_OPERATION_ID;
+const recoverySha=process.env.LITSHOP_TEST_RECOVERY_REVIEW_SHA;
+const recoveryAction=process.env.LITSHOP_TEST_RECOVERY_ACTION;
+test('actual Rust daemon ledger-only native pending recovery over framed protobuf',{
+  skip:!(recoveryDaemon&&recoveryLibrary&&recoveryId&&recoverySha&&recoveryAction),
+},async()=>{
+  const scope=await canonicalScope({executable:recoveryDaemon!,library:recoveryLibrary!,metadataWrites:true});
+  const c=await ApplicationClient.connect(scope,noPdf);
+  try{
+    assert(c.canRecover);assert((await c.pollCommitted()).resetRequired);
+    const target={operationId:recoveryId!,reviewSha256:recoverySha!};
+    const status=await c.inspectRecovery(target);
+    assert.equal(status.action,Number(recoveryAction));assert(status.after);assert(!status.requiresOriginalProposal);
+    const cancel=await c.reviewRecovery(target,status);await c.cancelRecoveryReview(cancel);
+    const fresh=await c.inspectRecovery(target);
+    assert.equal(fresh.stateSha256,status.stateSha256);assert(fresh.after);
+    const plannedTitle=fresh.after.title;
+    const review=await c.reviewRecovery(target,fresh),outcome=await c.commitRecovery(review);
+    assert(outcome.status);assert.equal(outcome.status.action,RecoveryAction.NONE);
+    const receipt=outcome.receipt??outcome.status.existing;
+    assert(receipt);assert.equal(receipt.operationId,target.operationId);
+    const item=receipt.item??outcome.status.currentItem;
+    assert(item);assert.equal((await c.get(item.id)).summary?.title,plannedTitle);
+    const events=await c.pollCommitted();
+    assert.equal(events.events.length,outcome.receipt?.disposition===MutationDisposition.COMMITTED?1:0);
+    const verified=await c.inspectRecovery(target);assert.equal(verified.action,RecoveryAction.NONE);
+    assert.equal((await c.pollCommitted()).events.length,0);
+    await c.revokeWriter();assert(!c.canRecover);await assert.rejects(c.inspectRecovery(target),/not authorized/);
   }finally{await c.dispose();}
 });

@@ -104,3 +104,19 @@ test('separate recovery state is durable without replacing original hash; NoJour
   await assert.rejects(restarted.dispatch(binding({kind:'create',operationId:record.operationId,after:createOperation({title:'Private synthetic title'}).after})),/binding changed|already terminal/);
   assert.equal(restarted.find(record.operationId,record.scopeFingerprint)?.reviewSha256,record.reviewSha256);
 });
+
+test('committed authority receipt with a native action is NOT a terminal recovery record',async()=>{
+  const s=store(),ledger=new RecoveryLedger(s.storage);
+  const entry=await ledger.dispatch(binding(),1);
+  const terminal=await ledger.observe(fingerprint,receipt(entry,MutationDisposition.COMMITTED),2);
+  assert(terminal&&!unresolved(terminal));
+  const waiting=await ledger.noteActionable(terminal,sha('native finalize receipt state'),3);
+  assert(unresolved(waiting));assert.equal(waiting.disposition,'committed');
+  // Even a committed event cannot clear the still-required native action.
+  const event=await ledger.observe(fingerprint,receipt(entry,MutationDisposition.COMMITTED),4);
+  assert(event&&unresolved(event));
+  const recovery=await ledger.recoveryDispatch(waiting,sha('native finalize review'),5);
+  assert(unresolved(recovery));
+  const done=await ledger.observe(fingerprint,receipt(entry,MutationDisposition.ALREADY_COMMITTED),6,true);
+  assert(done&&!unresolved(done));assert.equal(done.disposition,'committed');
+});

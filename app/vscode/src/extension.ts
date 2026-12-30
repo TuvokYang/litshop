@@ -1,11 +1,12 @@
 import * as vscode from 'vscode';
 import {
-  ApplicationClient, canonicalScope, createOperation, editOperation, type MutationOperation, type Scope, RpcProblem,
+  ApplicationClient, canonicalScope, canonicalRecoveryProposalDigest, createOperation, editOperation, type MutationOperation, type RecoveryTarget, type Scope, RpcProblem, RecoveryState, RecoveryAction,
 } from './rpc';
 import { currentWorkspace, hostProbe } from './host';
-import { editMetadata, receiptLabel, ReviewDocuments, uncertainReceipt } from './metadata_ui';
-import { RecoveryLedger, LEDGER_KEY, scopeFingerprint, proposalFingerprint, unresolved } from './recovery_ledger';
-import type { ItemCursor, ItemSummary, ResearchSummary, MutationReceipt, MutationReview } from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
+import { editMetadata, receiptLabel, ReviewDocuments, uncertainReceipt, recoveryActionLabel, recoveryStateLabel } from './metadata_ui';
+import { RecoveryLedger, LEDGER_KEY, scopeFingerprint, proposalFingerprint, unresolved, type LedgerEntry } from './recovery_ledger';
+import { create } from '@bufbuild/protobuf';
+import { ItemDetailSchema, type ItemCursor, type ItemSummary, type ResearchSummary, type MutationReceipt, type MutationReview, type RecoveryReview, type RecoveryStatus } from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 
 type Row =
   | {kind:'item'; item:ItemSummary; generation:number}
@@ -259,7 +260,8 @@ class Workbench implements vscode.Disposable {
     void vscode.window.showWarningMessage('Litshop recovery record unavailable. Metadata commits require a durable recovery record; keep the operation ID for inspection.');
   }
   private async pendingContext(){
-    await vscode.commands.executeCommand('setContext','litshop.pendingMutation',!!this.uncertain&&!!this.scope&&JSON.stringify(this.uncertain.scope)===JSON.stringify(this.scope));
+    const pending=!!this.scope&&this.ledger.valid&&this.ledger.forScope(scopeFingerprint(this.scope)).some(unresolved);
+    await vscode.commands.executeCommand('setContext','litshop.pendingMutation',pending);
   }
   private activeWriter(){
     if(!this.client?.canWrite||!this.scope||this.disposed)throw new RpcProblem('Connect with explicitly reviewed metadata write access first');
@@ -329,14 +331,132 @@ class Workbench implements vscode.Disposable {
     if(this.uncertain)void vscode.window.showWarningMessage(receiptLabel(receipt));
     else void vscode.window.showInformationMessage(receiptLabel(receipt));
   }
+  private async reenterOriginal(entry:LedgerEntry,scope:Scope):Promise<MutationOperation|undefined>{
+    const retained=this.uncertain;
+    const matches=retained&&this.ledger.matchesProposal(entry,scope,retained.operation);
+    const options=['Re-enter original creation','Re-enter original edit',...(matches?['Use retained exact proposal']:[]),'Cancel'];
+    const choice=await vscode.window.showQuickPick(options,{title:'Original proposal required',placeHolder:'Nothing is sent unless the exact retained digest matches'});
+    if(!choice||choice==='Cancel')return undefined;
+    let op:MutationOperation|undefined;
+    if(choice==='Use retained exact proposal'&&matches&&retained)op=retained.operation;
+    else if(choice==='Re-enter original creation'){
+      const after=await editMetadata(undefined,'Re-enter exact original creation');
+      if(after)op={kind:'create',operationId:entry.operationId,after};
+    }else if(choice==='Re-enter original edit'){
+      const id=await vscode.window.showInputBox({title:'Original item UUID',validateInput:v=>/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(v)?undefined:'Enter the exact UUID'});
+      if(!id)return undefined;
+      const revision=await vscode.window.showInputBox({title:'Original expected revision',validateInput:v=>/^[1-9][0-9]{0,19}$/.test(v)&&BigInt(v)<=18446744073709551615n?undefined:'Enter exact original revision'});
+      if(!revision)return undefined;
+      const manifestSha256=await vscode.window.showInputBox({title:'Original expected manifest SHA-256',validateInput:v=>/^[0-9a-f]{64}$/.test(v)?undefined:'Enter the exact original digest'});
+      if(!manifestSha256)return undefined;
+      const after=await editMetadata(undefined,'Re-enter exact original after metadata');
+      if(after)op={kind:'edit',operationId:entry.operationId,detail:create(ItemDetailSchema,{summary:{id,revision:BigInt(revision)},manifestSha256}),after};
+    }
+    if(!op)return undefined;
+    if(!this.ledger.matchesProposal(entry,scope,op)||canonicalRecoveryProposalDigest(op)!==entry.reviewSha256)throw new RpcProblem('Original proposal does not match the retained digests. Nothing was submitted.');
+    return op;
+  }
+  private async inspectAndRecover(client:ApplicationClient,scope:Scope,record:LedgerEntry){
+    const fingerprint=scopeFingerprint(scope);
+    if(record.scopeFingerprint!==fingerprint||!this.ledger.find(record.operationId,fingerprint))throw new RpcProblem('Reconnect to the original exact reviewed scope');
+    let target:RecoveryTarget={operationId:record.operationId,reviewSha256:record.reviewSha256};
+    let status=await client.inspectRecovery(target);
+    if(this.client!==client||!client.canRecover)return;
+    await this.reviewDocs.openRecovery(status,false);
+    if(status.requiresOriginalProposal){
+      const request=await vscode.window.showInformationMessage('The native journal cannot reconstruct the exact original proposal.','Enter exact proposal','Cancel');
+      if(request!=='Enter exact proposal'||this.client!==client)return;
+      const original=await this.reenterOriginal(record,scope);
+      if(!original||this.client!==client||!client.canRecover)return;
+      target={...target,original};
+      status=await client.inspectRecovery(target);
+      if(this.client!==client||!client.canRecover)return;
+      await this.reviewDocs.openRecovery(status,false);
+    }
+    if(status.action!==RecoveryAction.NONE){
+      record=await this.ledger.noteActionable(record,status.stateSha256);
+    }
+    if(status.existing&&status.action===RecoveryAction.NONE){
+      try{await this.ledger.observe(fingerprint,status.existing,Date.now(),true);}catch{this.warnLedger();}
+      this.record(status.existing);this.library.reset();
+      if(!uncertainReceipt(status.existing)&&this.uncertain?.operation.operationId===record.operationId)this.uncertain=undefined;
+    }
+    if(status.action===RecoveryAction.NONE){
+      if(status.state===RecoveryState.NO_JOURNAL&&unresolved(record)){
+        const choice=await vscode.window.showInformationMessage('No native journal was found. No mutation is authorized.','Mark inspected','Keep unresolved');
+        if(choice==='Mark inspected'&&this.client===client&&client.canRecover){
+          await this.ledger.acknowledgeNoJournal(record,status.stateSha256);
+          if(this.uncertain?.operation.operationId===record.operationId)this.uncertain=undefined;
+          void vscode.window.showInformationMessage('Marked inspected; no successful commit was verified.');
+        }
+      }else void vscode.window.showInformationMessage(recoveryStateLabel(status.state)+'. '+recoveryActionLabel(status.action)+'.');
+      return;
+    }
+    if(!unresolved(record))throw new RpcProblem('The retained record has no authorized recovery action');
+    const requested=await vscode.window.showInformationMessage('Inspect the exact native state and recovery action.','Review recovery','Cancel');
+    if(requested!=='Review recovery'||this.client!==client||!client.canRecover)return;
+    let reviewed:RecoveryReview|undefined;let started=false;
+    try{
+      reviewed=await client.reviewRecovery(target,status);
+      if(!reviewed.status||this.client!==client||!client.canRecover)return;
+      await this.reviewDocs.openRecovery(reviewed.status,true);
+      const action=await vscode.window.showInformationMessage('Inspect the fresh read-only recovery review.','Review Commit','Cancel');
+      if(action!=='Review Commit'||this.client!==client||!client.canRecover)return;
+      const confirm=await vscode.window.showWarningMessage('Commit this exact native recovery action?',{modal:true,detail:
+        `${recoveryActionLabel(reviewed.status.action)}\nOperation: ${record.operationId}\nNative state SHA-256: ${reviewed.status.stateSha256}\nNo other operation will be replayed.${reviewed.status.action===RecoveryAction.RESUME_CREATE?'\nOriginal publishing history is unknown. If previously published or damage is suspected, restore a backup instead.':''}`},'Commit recovery');
+      if(confirm!=='Commit recovery'||this.client!==client||!client.canRecover)return;
+      try{await this.ledger.recoveryDispatch(record,reviewed.status.stateSha256);}
+      catch{throw new RpcProblem('Recovery state record could not be saved; no recovery Commit was sent.');}
+      if(this.client!==client||!client.canRecover)return;
+      started=true;
+      const outcome=await client.commitRecovery(reviewed);
+      if(outcome.status)await this.reviewDocs.openRecovery(outcome.status,false);
+      const receipt=outcome.receipt??outcome.status?.existing;
+      if(outcome.status&&outcome.status.action!==RecoveryAction.NONE){
+        try{await this.ledger.noteActionable(record,outcome.status.stateSha256);}catch{this.warnLedger();}
+      }
+      if(receipt){
+        this.record(receipt);
+        try{await this.ledger.observe(fingerprint,receipt,Date.now(),outcome.status?.action===RecoveryAction.NONE);}catch{this.warnLedger();}
+        if(outcome.status?.action===RecoveryAction.NONE&&!uncertainReceipt(receipt)&&this.uncertain?.operation.operationId===record.operationId)this.uncertain=undefined;
+        const message=receiptLabel(receipt);
+        if(uncertainReceipt(receipt)||outcome.status?.action!==RecoveryAction.NONE)void vscode.window.showWarningMessage(message+' · Inspect remaining recovery action.');
+        else void vscode.window.showInformationMessage(message);
+      }else{
+        void vscode.window.showWarningMessage('Recovery returned an inspected state but no verified mutation receipt. Inspect again before taking another action.');
+      }
+      this.library.reset();
+    }finally{
+      if(reviewed&&!started&&client.canRecover)try{await client.cancelRecoveryReview(reviewed);}catch{await client.dispose();}
+    }
+  }
   private async reconcile(){
-    const {client,scope}=this.activeWriter(),pending=this.uncertain;
-    if(!pending||JSON.stringify(scope)!==JSON.stringify(pending.scope))throw new RpcProblem('Reconnect to the original reviewed library to reconcile this operation');
-    const selected=await vscode.window.showInformationMessage('Re-review the same retained operation?',{modal:true,detail:pending.operation.operationId+'\nOnly the prior operation ID and original exact metadata are submitted. Any new Commit is separately confirmed.'},'Review');
-    if(selected!=='Review'||this.client!==client)return;
+    const {client,scope}=this.activeWriter();
+    if(!this.ledger.valid)throw new RpcProblem('Recovery index invalid; no recovery will be sent');
+    const records=this.ledger.forScope(scopeFingerprint(scope));
+    if(!records.length){
+      const other=this.ledger.all().some(unresolved);
+      void vscode.window.showInformationMessage(other?'No records in this exact scope. Reconnect the original reviewed library to inspect its records.':'No retained recovery records in this reviewed library.');
+      return;
+    }
     this.operationBusy=true;
-    try{await this.reviewAndCommit(client,scope,pending.operation);}
-    finally{this.operationBusy=false;await this.pendingContext();}
+    try{
+      const options=[...records].sort((a,b)=>Number(unresolved(b))-Number(unresolved(a))||b.updatedAtMs-a.updatedAtMs).map(record=>({
+        label:record.operationId,description:record.disposition,detail:'Review SHA-256: '+record.reviewSha256+' · '+new Date(record.updatedAtMs).toISOString(),record,
+      }));
+      const selected=await vscode.window.showQuickPick(options,{title:'Metadata recovery records',placeHolder:'Choose an operation in this exact reviewed library'});
+      if(!selected||this.client!==client||!client.canWrite)return;
+      if(!client.canRecover){
+        // Old writer peers remain compatible; no unsupported request is sent.
+        const pending=this.uncertain;
+        if(pending&&unresolved(selected.record)&&this.ledger.matchesProposal(selected.record,scope,pending.operation)){
+          const choice=await vscode.window.showInformationMessage('This daemon does not advertise native recovery. Explicitly re-review the same retained original operation?',{modal:true,detail:selected.record.operationId+'\nNo automatic Commit is sent.'},'Review original');
+          if(choice==='Review original'&&this.client===client)await this.reviewAndCommit(client,scope,pending.operation);
+        }else void vscode.window.showWarningMessage('This daemon does not advertise typed recovery. Upgrade it to inspect this retained operation; no replay was attempted.');
+        return;
+      }
+      await this.inspectAndRecover(client,scope,selected.record);
+    }finally{this.operationBusy=false;await this.pendingContext();}
   }
   private async revoke(){
     const {client}=this.activeWriter();

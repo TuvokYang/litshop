@@ -1,12 +1,13 @@
 import { spawn, type ChildProcessWithoutNullStreams } from 'node:child_process';
 import path from 'node:path';
-import { randomUUID } from 'node:crypto';
+import { createHash, randomUUID } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import { create, fromBinary, toBinary, type MessageInitShape } from '@bufbuild/protobuf';
 import {
-  ApplicationRequestSchema, FrameSchema, HostResponseSchema, EditableMetadataSchema, MutationReviewSchema, PreviewAvailability, DocumentKind, MutationDisposition,
+  ApplicationRequestSchema, FrameSchema, HostResponseSchema, EditableMetadataSchema, MutationReviewSchema, ReviewMetadataMutationSchema, InspectMetadataRecoverySchema, RecoveryStatusSchema, RecoveryReviewSchema, PreviewAvailability, DocumentKind, MutationDisposition, RecoveryState, RecoveryAction,
   type ApplicationResponse, type Capabilities, type Frame, type ItemCursor, type ItemPage, type ItemDetail, type ResearchPage,
   type EditableMetadata, type MutationReview, type MutationReceipt, type EventCursor, type CommittedEvents,
+  type InspectMetadataRecovery, type RecoveryStatus, type RecoveryReview, type RecoveryOutcome,
 } from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 
 export const MAX_FRAME = 512 * 1024;
@@ -14,12 +15,13 @@ const MAX_ID = BigInt(Number.MAX_SAFE_INTEGER);
 const MAX_PENDING = 16;
 type Method = NonNullable<MessageInitShape<typeof ApplicationRequestSchema>['method']>;
 type Result = ApplicationResponse['result'];
-type ResponseValues = { itemPage:ItemPage; itemDetail:ItemDetail; researchPage:ResearchPage; mutationReview:MutationReview; mutationReceipt:MutationReceipt; completed:object; committedEvents:CommittedEvents };
+type ResponseValues = { itemPage:ItemPage; itemDetail:ItemDetail; researchPage:ResearchPage; mutationReview:MutationReview; mutationReceipt:MutationReceipt; completed:object; committedEvents:CommittedEvents; recoveryStatus:RecoveryStatus; recoveryReview:RecoveryReview; recoveryOutcome:RecoveryOutcome };
 export type MetadataInput=MessageInitShape<typeof EditableMetadataSchema>;
+export type RecoveryTarget={operationId:string;reviewSha256:string;original?:MutationOperation};
 export type MutationOperation = {kind:"create";operationId:string;after:EditableMetadata}|{kind:"edit";operationId:string;detail:ItemDetail;after:EditableMetadata};
 export type HostProbe = { preview(kind: DocumentKind): PreviewAvailability };
 export type Scope = { executable: string; library: string; researchBase?: string; metadataWrites?: true };
-export { DocumentKind, PreviewAvailability, MutationDisposition };
+export { DocumentKind, PreviewAvailability, MutationDisposition, RecoveryState, RecoveryAction };
 export class RpcProblem extends Error {
   constructor(message: string, readonly code?: number) { super(message); }
 }
@@ -137,6 +139,45 @@ export function editOperation(detail:ItemDetail,after:MetadataInput):MutationOpe
   demand(detail.summary&&canonicalUuid(detail.summary.id)&&detail.summary.revision>0n&&detail.editable&&digest(detail.manifestSha256),'Item has no reviewed editable manifest');
   return {kind:'edit',operationId:randomUUID(),detail:{...detail,summary:{...detail.summary},editable:metadataCopy(detail.editable)},after:metadataCopy(after)};
 }
+/** Canonical native proposal digest (owner session deliberately empty).
+ * Kept separate from the local ledger's domain-separated request fingerprint. */
+export function canonicalRecoveryProposalDigest(op:MutationOperation):string{
+  const original=originalProposal(op,'');
+  return createHash('sha256').update('litshop-metadata-rpc-v1\0').update(toBinary(ReviewMetadataMutationSchema,original)).digest('hex');
+}
+function originalProposal(op:MutationOperation,ownerSession:string){
+  demand(canonicalUuid(op.operationId),'Invalid original operation ID');
+  const after=metadataCopy(op.after);
+  const operation=op.kind==='create'?{case:'create' as const,value:{after}}:(()=>{
+    const d=op.detail;
+    demand(d.summary&&canonicalUuid(d.summary.id)&&d.summary.revision>0n&&digest(d.manifestSha256),'Original edit identity is incomplete');
+    return {case:'edit' as const,value:{itemId:d.summary.id,expectedRevision:d.summary.revision,expectedManifestSha256:d.manifestSha256,after}};
+  })();
+  return create(ReviewMetadataMutationSchema,{ownerSession,operationId:op.operationId,operation});
+}
+function recoveryRequest(target:RecoveryTarget,ownerSession:string):InspectMetadataRecovery{
+  demand(canonicalUuid(target.operationId)&&digest(target.reviewSha256),'Invalid recovery operation identity');
+  if(target.original){
+    demand(target.original.operationId===target.operationId&&canonicalRecoveryProposalDigest(target.original)===target.reviewSha256,'Re-entered original proposal does not match reviewed digest');
+  }
+  return create(InspectMetadataRecoverySchema,{ownerSession,operationId:target.operationId,expectedReviewSha256:target.reviewSha256,original:target.original?originalProposal(target.original,ownerSession):undefined});
+}
+function validateRecoveryStatus(status:RecoveryStatus,target:RecoveryTarget){
+  demand(status.operationId===target.operationId&&status.reviewSha256===target.reviewSha256&&digest(status.stateSha256),'Recovery status does not match retained operation');
+  demand([RecoveryState.NO_JOURNAL,RecoveryState.PENDING,RecoveryState.OBSERVED_EQUIVALENT,RecoveryState.AUTHORITY_PROJECTION_PENDING,RecoveryState.COMMITTED,RecoveryState.ABORTED,RecoveryState.CONFLICT].includes(status.state),'Unknown recovery state');
+  demand([RecoveryAction.NONE,RecoveryAction.RESUME_CREATE,RecoveryAction.RECONCILE_CREATED_PROJECTION,RecoveryAction.RESUME_EDIT,RecoveryAction.ACKNOWLEDGE_EQUIVALENT_EDIT,RecoveryAction.FINALIZE_EDIT_RECEIPT].includes(status.action),'Unknown recovery action');
+  if(status.requiresOriginalProposal||[RecoveryState.NO_JOURNAL,RecoveryState.ABORTED,RecoveryState.CONFLICT].includes(status.state))demand(status.action===RecoveryAction.NONE,'Unverified recovery action');
+  if(status.action!==RecoveryAction.NONE)demand(status.after,'Action is missing exact metadata proposal');
+  if(status.plannedItemId)demand(canonicalUuid(status.plannedItemId),'Invalid planned item');
+  if(status.currentItem)demand(canonicalUuid(status.currentItem.id)&&status.currentItem.revision>0n&&digest(status.currentManifestSha256),'Invalid verified current item');
+  if(status.current)demand(status.currentItem&&digest(status.currentManifestSha256),'Unbound current metadata');
+  if(status.currentManifestSha256)demand(digest(status.currentManifestSha256),'Invalid current manifest digest');
+  if(status.nativeJournalSha256)demand(digest(status.nativeJournalSha256),'Invalid native journal digest');
+  if(status.nativePlanSha256)demand(digest(status.nativePlanSha256),'Invalid native plan digest');
+  if(status.existing)validateReceipt(status.existing,target.operationId,target.reviewSha256);
+  return status;
+}
+const exactBytes=(a:Uint8Array,b:Uint8Array)=>Buffer.from(a).equals(Buffer.from(b));
 export class ApplicationClient {
   private current?: { id: bigint; resolve: (v: Result) => void; reject: (e: Error) => void; timer: NodeJS.Timeout };
   private nextId = 1n;
@@ -151,6 +192,8 @@ export class ApplicationClient {
   private writerSession?:string;
   private pendingReview?:{reviewId:string;sha:string;operationId:string;review:MutationReview;wire:Uint8Array};
   private mutationBusy=false;
+  private recoveryInspection?:{request:Uint8Array;status:RecoveryStatus;wire:Uint8Array};
+  private pendingRecovery?:{review:RecoveryReview;wire:Uint8Array;recoveryId:string;stateSha256:string;operationId:string;reviewSha256:string};
   private eventCursor?:EventCursor;
   private constructor(private readonly child: ChildProcessWithoutNullStreams, private readonly host: HostProbe, private readonly timeout: number) {
     this.exited = new Promise(resolve => child.once('close', () => resolve()));
@@ -189,7 +232,7 @@ export class ApplicationClient {
       demand(r.case === 'capabilities', 'Expected application capabilities');
       const c = r.value;
       demand(c.protocolVersion === 1 && c.libraryRead && !c.eventSubscription && !c.workspaceBridge && !c.agentRuntimeBridge && c.maxFrameBytes === MAX_FRAME && c.maxPage === 64, 'Unsupported application daemon capabilities');
-      demand(scope.metadataWrites===true ? c.mutation && c.committedEventPoll && opaque(c.ownerSession) : !c.mutation && !c.committedEventPoll && !c.ownerSession, 'Writer capability differs from exact owner-reviewed connection');
+      demand(scope.metadataWrites===true ? c.mutation && c.committedEventPoll && opaque(c.ownerSession) : !c.mutation && !c.committedEventPoll && !c.ownerSession && !c.metadataRecovery, 'Writer capability differs from exact owner-reviewed connection');
       client.caps = c;client.writerSession=scope.metadataWrites===true?c.ownerSession:undefined;
       return client;
     } catch (error) { await client.dispose(); throw error; }
@@ -197,6 +240,7 @@ export class ApplicationClient {
   get capabilities() { demand(this.caps, 'RPC is not initialized'); return this.caps; }
   get isClosed() { return this.closed; }
   get canWrite(){return !this.closed&&!!this.writerSession&&!!this.caps?.mutation;}
+  get canRecover(){return this.canWrite&&!!this.caps?.metadataRecovery;}
   onClose(callback: () => void) { void this.exited.then(callback); }
   async list(after?: ItemCursor, signal?: AbortSignal) {
     const r = await this.request({case:'listLibrary',value:{limit:64,after}},signal);
@@ -218,7 +262,7 @@ export class ApplicationClient {
   /** Review only; no implicit write or retry. Keep the authoritative exact response token private. */
   async review(operation:MutationOperation):Promise<MutationReview>{
     const ownerSession=this.requireWriter();
-    demand(!this.pendingReview&&!this.mutationBusy&&canonicalUuid(operation.operationId),'Resolve current review first');
+    demand(!this.pendingReview&&!this.pendingRecovery&&!this.mutationBusy&&canonicalUuid(operation.operationId),'Resolve current review first');
     const after=metadataCopy(operation.after), operationId=operation.operationId;
     const op=operation.kind==='create'?{case:'create' as const,value:{after}}:(()=>{
       const d=operation.detail;
@@ -264,12 +308,12 @@ export class ApplicationClient {
   }
   async revokeWriter():Promise<void>{
     const ownerSession=this.requireWriter();demand(!this.mutationBusy,'Metadata operation in progress');
-    this.pendingReview=undefined;this.writerSession=undefined;this.eventCursor=undefined;
+    this.pendingReview=undefined;this.pendingRecovery=undefined;this.recoveryInspection=undefined;this.writerSession=undefined;this.eventCursor=undefined;
     this.mutationBusy=true;
     try{
       this.expected(await this.request({case:'revokeWriter',value:{ownerSession}}),'completed');
       const c=await this.request({case:'capabilities',value:{}});
-      demand(c.case==='capabilities'&&!c.value.mutation&&!c.value.committedEventPoll&&!c.value.ownerSession,'Writer revocation not verified');this.caps=c.value;
+      demand(c.case==='capabilities'&&!c.value.mutation&&!c.value.committedEventPoll&&!c.value.ownerSession&&!c.value.metadataRecovery,'Writer revocation not verified');this.caps=c.value;
     }catch(e){await this.dispose();throw e;}finally{this.mutationBusy=false;}
   }
   /** Pull bounded committed receipts; reset means refetch the owner-visible tree, not replay a mutation. */
@@ -287,6 +331,59 @@ export class ApplicationClient {
       }
       this.eventCursor={...page.cursor};return page;
     }catch(e){await this.dispose();throw e;}
+  }
+  private requireRecovery(){
+    const owner=this.requireWriter();demand(this.canRecover,'This daemon does not advertise metadata recovery');return owner;
+  }
+  /** Explicit read-only inspection, scoped to one ledger operation. No replay. */
+  async inspectRecovery(target:RecoveryTarget):Promise<RecoveryStatus>{
+    const owner=this.requireRecovery(),inspect=recoveryRequest(target,owner);
+    demand(!this.pendingReview&&!this.pendingRecovery&&!this.mutationBusy,'Resolve the current owner review first');
+    this.recoveryInspection=undefined;
+    this.mutationBusy=true;
+    try{
+      const status=validateRecoveryStatus(this.expected(await this.request({case:'inspectMetadataRecovery',value:inspect}),'recoveryStatus'),target);
+      this.recoveryInspection={request:toBinary(InspectMetadataRecoverySchema,inspect),status,wire:toBinary(RecoveryStatusSchema,status)};
+      return status;
+    }catch(e){if(!(e instanceof RpcProblem&&e.code!==undefined))await this.dispose();throw e;}finally{this.mutationBusy=false;}
+  }
+  /** Review a freshly inspected native action only. A changed current head
+   * requires a new inspection and owner decision, not an automatic retry. */
+  async reviewRecovery(target:RecoveryTarget,status:RecoveryStatus):Promise<RecoveryReview>{
+    const owner=this.requireRecovery(),inspect=recoveryRequest(target,owner),prior=this.recoveryInspection;
+    demand(!this.pendingReview&&!this.pendingRecovery&&!this.mutationBusy&&prior&&prior.status===status&&exactBytes(prior.request,toBinary(InspectMetadataRecoverySchema,inspect))&&exactBytes(prior.wire,toBinary(RecoveryStatusSchema,status)),'Recovery state was not freshly inspected');
+    demand(status.action!==RecoveryAction.NONE&&!status.requiresOriginalProposal,'No verified action available to review');
+    this.recoveryInspection=undefined;this.mutationBusy=true;
+    try{
+      const review=this.expected(await this.request({case:'reviewMetadataRecovery',value:{inspect,expectedStateSha256:status.stateSha256}}),'recoveryReview');
+      demand(review.status&&opaque(review.recoveryId),'Recovery review token missing');
+      validateRecoveryStatus(review.status,target);
+      demand(exactBytes(prior.wire,toBinary(RecoveryStatusSchema,review.status)),'Native recovery state changed; inspect again');
+      this.pendingRecovery={review,wire:toBinary(RecoveryReviewSchema,review),recoveryId:review.recoveryId,stateSha256:status.stateSha256,operationId:status.operationId,reviewSha256:status.reviewSha256};
+      return review;
+    }catch(e){if(!(e instanceof RpcProblem&&e.code!==undefined))await this.dispose();throw e;}finally{this.mutationBusy=false;}
+  }
+  async cancelRecoveryReview(review:RecoveryReview):Promise<void>{
+    const ownerSession=this.requireRecovery(),pending=this.pendingRecovery;
+    demand(pending&&pending.review===review&&!this.mutationBusy,'No matching recovery review to cancel');
+    this.pendingRecovery=undefined;this.mutationBusy=true;
+    try{this.expected(await this.request({case:'cancelReview',value:{ownerSession,reviewId:pending.recoveryId}}),'completed');}
+    catch(e){await this.dispose();throw e;}finally{this.mutationBusy=false;}
+  }
+  /** The only recovery mutation. Consume the owner-reviewed state token before
+   * sending it; uncertain outcomes must be explicitly inspected again. */
+  async commitRecovery(review:RecoveryReview):Promise<RecoveryOutcome>{
+    const ownerSession=this.requireRecovery(),pending=this.pendingRecovery;
+    demand(pending&&pending.review===review&&!this.mutationBusy&&exactBytes(pending.wire,toBinary(RecoveryReviewSchema,review)),'No matching recovery review to commit');
+    this.pendingRecovery=undefined;this.mutationBusy=true;
+    try{
+      const outcome=this.expected(await this.request({case:'commitMetadataRecovery',value:{ownerSession,recoveryId:pending.recoveryId,stateSha256:pending.stateSha256}}),'recoveryOutcome');
+      const target={operationId:pending.operationId,reviewSha256:pending.reviewSha256};
+      demand(outcome.status,'Recovery outcome missing inspected state');validateRecoveryStatus(outcome.status,target);
+      if(outcome.receipt)validateReceipt(outcome.receipt,pending.operationId,pending.reviewSha256);
+      return outcome;
+    }catch{await this.dispose();throw new RpcProblem('Recovery outcome unconfirmed. Reconnect and inspect operation '+pending.operationId);}
+    finally{this.mutationBusy=false;}
   }
   private expected<C extends keyof ResponseValues>(r:Result,c:C): ResponseValues[C] {
     if (r.case !== c) {
@@ -355,7 +452,7 @@ export class ApplicationClient {
   }
   dispose():Promise<void> {
     if (this.closing) return this.closing;
-    this.closed = true;this.writerSession=undefined;this.pendingReview=undefined;this.eventCursor=undefined;
+    this.closed = true;this.writerSession=undefined;this.pendingReview=undefined;this.pendingRecovery=undefined;this.recoveryInspection=undefined;this.eventCursor=undefined;
     if (this.current) {
       const p=this.current; this.current=undefined; clearTimeout(p.timer); p.reject(new RpcProblem('Application RPC disconnected'));
     }
