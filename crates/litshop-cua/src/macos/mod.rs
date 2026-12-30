@@ -337,6 +337,13 @@ impl CuaBackend for MacosBackend {
             .map(|b| b.capabilities())
             .unwrap_or_default()
     }
+    fn release_surface(&self, identity: &SurfaceIdentity) {
+        // Broker revocation/expiry/drop can only release its own exact
+        // selection. No waiting behind a native worker or another picker.
+        if let Ok(selected) = self.selected(identity) {
+            self.revoke_exact(&selected);
+        }
+    }
     fn owner_surfaces(&self, ctx: &CallContext) -> Result<Vec<SurfaceCandidate>> {
         let driver = self.driver(ctx)?;
         ensure!(self.instance != 0, "macOS scoped bridge unavailable");
@@ -912,6 +919,22 @@ mod tests {
         assert_ne!(fresh.as_str(), selected.as_str());
         assert_eq!(mock.effects.load(Ordering::Acquire), 0);
     }
+    #[test]
+    fn broker_release_is_exact_idempotent_and_does_not_release_new_picker() {
+        let mock = MockBridge::new();
+        let b = MacosBackend::with_mock(mock.clone());
+        let first = pick(&b);
+        let second = pick(&b);
+        assert_eq!(mock.releases.load(Ordering::Acquire), 1);
+        b.release_surface(&first);
+        assert_eq!(mock.releases.load(Ordering::Acquire), 1);
+        assert!(b.validate_surface(&second, &context()).is_ok());
+        b.release_surface(&second);
+        b.release_surface(&second);
+        assert_eq!(mock.releases.load(Ordering::Acquire), 2);
+        assert!(b.validate_surface(&second, &context()).is_err());
+    }
+
     #[test]
     fn late_read_and_duplicate_keys_fail_closed() {
         let mock = MockBridge::new();
