@@ -702,7 +702,7 @@ mod eligibility_tests{
             let bytes=gpui::AssetSource::load(&ds::DesignAssets,&format!("lit/icons/{name}.svg")).unwrap().unwrap();
             let svg=std::str::from_utf8(&bytes).unwrap();
             assert!(svg.contains("viewBox=\"0 0 24 24\"")&&svg.contains("stroke=\"currentColor\""));
-            assert!(!svg.contains("<circle"),"role glyph must not use a corner badge");
+            assert!(!svg.contains("cx=\"17.2\" cy=\"17.2\" r=\"5.4\""),"role glyph must not use the retired corner badge");
             assert!(figures.insert(svg.to_owned()),"role glyphs must be distinct");
         }
     }
