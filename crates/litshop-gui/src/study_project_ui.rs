@@ -1833,7 +1833,7 @@ mod tests {
         assert!(!target.matches_project(other,"project-a"));
         let mut data=StudyDashboard{schedule:StudySnapshot{title:"study".into(),goal:String::new(),revision:1,tasks:vec![
             StudyTask{id:"task-a".into(),title:"Evidence".into(),prompt:String::new(),dependencies:vec![],parent_id:None,status:TaskStatus::Pending,
-                revision:1,last_output:None,active_run:None,blocked_by:vec![],result_usable:false}
+                revision:1,last_output:None,active_run:None,blocked_by:vec![],result_usable:false,assigned_agent:None}
         ]},timelines:Default::default(),todos:vec![]};
         assert!(target.exists_in(Some(&data)));
         assert!(!target.exists_in(None));
@@ -1867,7 +1867,7 @@ mod tests {
         use litshop_research::study_scheduler::{StudySnapshot,StudyTask,TaskTimeline};
         let mut data=StudyDashboard{schedule:StudySnapshot{title:"study".into(),goal:String::new(),revision:1,tasks:vec![
             StudyTask{id:"task".into(),title:"task".into(),prompt:String::new(),dependencies:vec![],parent_id:None,status:TaskStatus::Succeeded,
-                revision:1,last_output:None,active_run:None,blocked_by:vec![],result_usable:true}
+                revision:1,last_output:None,active_run:None,blocked_by:vec![],result_usable:true,assigned_agent:None}
         ]},timelines:BTreeMap::from([("task".into(),TaskTimeline{last_run:Some("old".into()),..Default::default()})]),todos:vec![]};
         let old=TaskRunStatistics{run:"old".into(),epoch:"old-epoch".into(),turn:1,terminal:true,live_elapsed_ms:None,statistics:sample_metrics(10)};
         let cached=BTreeMap::from([("task".into(),old.clone())]);let empty=BTreeMap::new();

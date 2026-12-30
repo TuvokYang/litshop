@@ -673,6 +673,13 @@ impl StudyRunner {
         self.state_mut().max_active = max_active;
         Ok(())
     }
+    /// A pending task can be assigned while unrelated tasks run. This grants
+    /// no tools and does not start an ACP process.
+    pub fn assign_agent(&mut self, id: &str, revision: u64, choice: litshop_research::study_scheduler::TaskAgentChoice) -> Result<()> {
+        let s = self.state_mut();
+        ensure!(!s.faulted && s.checkpoint_writer.is_some(), "Scheduler unavailable");
+        s.store.assign_agent(id, revision, choice)
+    }
     pub fn store_mut(&mut self) -> Result<&mut StudyStore> {
         ensure!(self.active_count() == 0 && !self.state().faulted && self.state().checkpoint_writer.is_some(),
             "Task plan editing is disabled while attempts are active or scheduler faulted");
@@ -751,6 +758,7 @@ impl StudyRunner {
             _=>return Err(anyhow!("The independently reviewed research authority is missing or unexpected")),
         }
         let agent_receipt=AttemptAgentReceipt{profile_id:review.launch.profile().id.clone(),profile_revision:review.launch.profile().revision,profile_name:review.launch.profile().name.clone(),executable_sha256:review.launch.sha256().to_owned(),prompt_sha256:format!("{:x}",Sha256::digest(review.prompt.as_bytes())),role:review.role.as_ref().map(ReviewedStudyRole::receipt)};
+        ensure!(task.assigned_agent.as_ref().is_none_or(|a| a.matches(&agent_receipt)), "Task assignment changed; select the assigned profile");
         ensure!(review.executor.as_ref().is_none_or(ReviewedExecutor::current)&&review.role.as_ref().is_none_or(ReviewedStudyRole::current),"Reviewed Agent changed before claim");
         let allowed = BTreeMap::from([(task.id.clone(), task.revision)]);
         let mut claims = s.store.claim_ready(s.max_active, &allowed)?;
