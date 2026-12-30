@@ -505,12 +505,14 @@ impl RunnerState {
         let active = self.active.get(run).context("Unknown active attempt")?;
         match &active.phase {
             Phase::Closing { terminal, joined } => {
-                if !*joined {
-                    let terminal=terminal.clone();
-                    if active.xml_job.as_ref().is_some_and(|j|!j.is_finished()){return Ok(observation);}
-                    if let Some(j)=self.active.get_mut(run).unwrap().xml_job.take(){let _=j.join();}
-                    // A phase value alone is not a termination acknowledgement.
-                    // forget_closed checks worker.is_finished and joins it.
+                let terminal=terminal.clone();
+                let joined=*joined;
+                // Provider and local XML tool are separate owned workers.
+                // Even an unexpectedly reaped provider cannot make a live
+                // local effect safe to publish or abandon.
+                if active.xml_job.as_ref().is_some_and(|j|!j.is_finished()){return Ok(observation);}
+                if let Some(j)=self.active.get_mut(run).unwrap().xml_job.take(){let _=j.join();}
+                if !joined {
                     if self.sessions.forget_closed(run).is_err() { return Ok(observation); }
                     self.active.get_mut(run).unwrap().phase = Phase::Closing { terminal, joined: true };
                 }

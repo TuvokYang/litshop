@@ -9463,7 +9463,7 @@
   },
   "study.task.grant-unavailable": {
     "compact": "Denied",
-    "full": "This profile has no allowed native project, literature read, or workspace tools."
+    "full": "No tools available"
   },
   "study.task.grant-project": {
     "compact": "Project",

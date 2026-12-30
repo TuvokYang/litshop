@@ -9463,7 +9463,7 @@
   },
   "study.task.grant-unavailable": {
     "compact": "拒绝",
-    "full": "此配置未允许原生项目、文献读取或工作区工具。"
+    "full": "无可用工具"
   },
   "study.task.grant-project": {
     "compact": "项目",

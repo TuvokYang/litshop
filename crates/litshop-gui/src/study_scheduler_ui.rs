@@ -2300,7 +2300,7 @@ fn attempt_review_rows(r: &StudyAttemptReview) -> Vec<(bool, String)> {
         ),
     );
     if let Some(scope) = r.research() {
-        add("study.task.system-instructions", &scope.system_prompt);
+        if !study_runner::scheduled_xml(profile){add("study.task.system-instructions", &scope.system_prompt);}
         add(
             "study.task.tool-definitions",
             &serde_json::to_string_pretty(&scope.definitions).unwrap_or_default(),
