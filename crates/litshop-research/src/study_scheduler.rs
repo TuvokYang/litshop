@@ -168,6 +168,10 @@ pub struct StudyTodo {
     pub started_ms:Option<u64>,
     pub ended_ms:Option<u64>,
     pub invalidated_ms:Option<u64>,
+    /// Exact reason recorded by the immutable invalidation Status event.
+    /// Old serialized projections without the field remain readable.
+    #[serde(default, skip_serializing_if="Option::is_none")]
+    pub invalidated_reason:Option<String>,
 }
 impl StudyTodo {
     pub fn elapsed_ms(&self,now:u64)->Option<u64>{
@@ -1012,7 +1016,7 @@ impl Projection {
                 self.todo_task(task,*expected_task,run,current)?;
                 bounded(title,MAX_TITLE,false,"checklist item")?;
                 ensure!(valid_id(id)&&!self.todos.contains_key(id)&&self.todos.len()<MAX_STUDY_TODOS&&self.todos.values().filter(|x|x.task_id==*task).count()<MAX_TODOS_PER_TASK,"Checklist limit or duplicate ID");
-                self.todos.insert(id.clone(),StudyTodo{id:id.clone(),task_id:task.clone(),title:title.clone(),status:TodoStatus::Pending,revision:seq,created_ms:0,updated_ms:0,started_ms:None,ended_ms:None,invalidated_ms:None});
+                self.todos.insert(id.clone(),StudyTodo{id:id.clone(),task_id:task.clone(),title:title.clone(),status:TodoStatus::Pending,revision:seq,created_ms:0,updated_ms:0,started_ms:None,ended_ms:None,invalidated_ms:None,invalidated_reason:None});
             }
             Action::TodoStatus{id,task,expected_task,run,expected,status,reason}=>{
                 self.todo_task(task,*expected_task,run,current)?;
@@ -1026,6 +1030,9 @@ impl Projection {
                     _=>false,
                 },"Invalid checklist transition");
                 let item=self.todos.get_mut(id).expect("checked item");item.status=*status;item.revision=seq;
+                // Project only the exact invalidation reason; ordinary
+                // start/done/reopen reasons remain in the append-only history.
+                if *status==TodoStatus::Invalidated{item.invalidated_reason=Some(reason.clone());}
             }
             Action::TodoRename{id,task,expected_task,run,expected,title,reason}=>{
                 self.todo_task(task,*expected_task,run,current)?;
@@ -2572,7 +2579,17 @@ mod tests {
         let done=store.dashboard().unwrap();
         assert_eq!(done.progress(),(1,1));assert_eq!(done.task_progress(),(1,1));
         assert_eq!(done.todos.len(),2);
-        assert!(done.todos.iter().find(|t|t.id==other).unwrap().invalidated_ms.is_some());
+        let invalidated=done.todos.iter().find(|t|t.id==other).unwrap();
+        assert!(invalidated.invalidated_ms.is_some());
+        assert_eq!(invalidated.invalidated_reason.as_deref(),Some("superseded"));
+        assert!(done.todos.iter().find(|t|t.id==todo).unwrap().invalidated_reason.is_none());
+        let legacy:StudyTodo=serde_json::from_value(serde_json::json!({
+            "id":invalidated.id,"task_id":invalidated.task_id,"title":invalidated.title,
+            "status":"invalidated","revision":invalidated.revision,"created_ms":invalidated.created_ms,
+            "updated_ms":invalidated.updated_ms,"started_ms":invalidated.started_ms,
+            "ended_ms":invalidated.ended_ms,"invalidated_ms":invalidated.invalidated_ms
+        })).unwrap();
+        assert!(legacy.invalidated_reason.is_none()); // old projection, never fabricate a reason
         assert!(done.todos.iter().find(|t|t.id==todo).unwrap().elapsed_ms(u64::MAX).is_some());
         let history=store.history(0,100).unwrap();
         assert_eq!(history.iter().filter(|e|e.kind.starts_with("todo_")).count(),5);
@@ -2610,6 +2627,11 @@ mod tests {
         assert!(matches!(&events[3].change,TodoHistoryChange::Status{status:TodoStatus::Pending,reason} if reason=="reopen"));
         assert_eq!(events[4].time,final_item.started_ms.unwrap());
         assert_eq!(events[6].time,final_item.invalidated_ms.unwrap());assert_eq!(events[6].attempt.as_deref(),Some(claim.run_id.as_str()));
+        assert_eq!(final_item.invalidated_reason.as_deref(),Some("discard obsolete"));
+        assert!(matches!(&events[6].change,TodoHistoryChange::Status{status:TodoStatus::Invalidated,reason} if reason=="discard obsolete"));
+        let event_body=store.history(0,100).unwrap().into_iter().find(|e|e.seq==events[6].seq).unwrap().payload;
+        assert_eq!(event_body["reason"],"discard obsolete");
+        assert!(event_body.get("invalidated_reason").is_none()); // old event format unchanged
         assert!(matches!(&events[5].change,TodoHistoryChange::Renamed{title,reason} if title=="Renamed title"&&reason=="clarify"));
         assert!(reader.page(other_rev,2).is_err());
         let mut wrong=final_item.clone();wrong.task_id=b;
@@ -2621,6 +2643,8 @@ mod tests {
         assert_eq!(task(&store,&a).status,TaskStatus::Running);
         store.finish(&a,&claim.run_id,TaskStatus::Cancelled,"stop").unwrap();
         drop(store);
+        let reopened_dashboard=read_study_dashboard(dir.path()).unwrap();
+        assert_eq!(reopened_dashboard.todos.iter().find(|t|t.id==id),Some(&final_item));
         let reopened=TodoHistoryReader::open(dir.path(),final_item.clone()).unwrap().page(0,32).unwrap();
         assert_eq!(reopened.events,events);assert!(reopened.next_after.is_none());
         let conn=Connection::open(dir.path().join(DB)).unwrap();
