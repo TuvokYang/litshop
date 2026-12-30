@@ -1,0 +1,2 @@
+# Preserve official generators' bytes, including their final newline.
+**/*.ts text eol=lf whitespace=-blank-at-eof

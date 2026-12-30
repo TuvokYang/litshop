@@ -1,0 +1,160 @@
+syntax = "proto3";
+package litshop.application.v1;
+
+// Formal application/host contract, separate from the ACP JSON-RPC transport.
+// Each stdio frame is a 4-byte unsigned big-endian length followed by one
+// serialized Frame. Both peers enforce a 512 KiB length before allocating,
+// direction-specific bodies, and positive increasing request ids <= 2^53-1.
+// IDs are separate for frontend -> daemon and daemon -> active frontend.
+// No service/HTTP listener is implied by this schema.
+message Frame {
+  oneof direction {
+    ApplicationRequest application_request = 1;
+    ApplicationResponse application_response = 2;
+    HostRequest host_request = 3;
+    HostResponse host_response = 4;
+    ApplicationEvent application_event = 5; // reserved until implemented and advertised
+  }
+}
+
+message RpcError { int32 code = 1; string message = 2; }
+message Empty {}
+message Initialize {
+  uint32 protocol_version = 1;
+  string client_name = 2;
+  HostCapabilities host = 3;
+}
+message Capabilities {
+  uint32 protocol_version = 1;
+  bool library_read = 2;
+  bool research_read = 3;
+  bool mutation = 4;
+  bool event_subscription = 5;
+  bool workspace_bridge = 6;
+  bool agent_runtime_bridge = 7;
+  uint32 max_frame_bytes = 8;
+  uint32 max_page = 9;
+  PreviewAvailability host_pdf_preview = 10;
+}
+message HostCapabilities {
+  bool preview_capability = 1;
+  bool open_document = 2;
+  bool show_diff = 3;
+  bool pick_file = 4;
+  bool current_workspace = 5;
+  bool watch_workspace = 6;
+}
+message ItemCursor { string title = 1; string id = 2; }
+message ListItems { ItemCursor after = 1; uint32 limit = 2; }
+message SearchItems { string query = 1; ItemCursor after = 2; uint32 limit = 3; }
+message GetItem { string id = 1; }
+message ItemSummary { string id = 1; string title = 2; uint64 revision = 3; }
+message ItemPage { repeated ItemSummary items = 1; ItemCursor next = 2; }
+message OptionalString { string value = 1; }
+message ItemDetail {
+  ItemSummary summary = 1;
+  repeated string creators = 2;
+  OptionalString doi = 3;
+  OptionalString date = 4;
+  OptionalString publication = 5;
+  OptionalString item_type = 6;
+  uint32 attachments = 7;
+  uint32 notes = 8;
+  uint32 annotations = 9;
+}
+message ListResearch { OptionalString after = 1; uint32 limit = 2; }
+message ResearchSummary {
+  string id = 1;
+  string name = 2;
+  uint64 generation = 3;
+  uint32 references = 4;
+}
+message ResearchPage { repeated ResearchSummary projects = 1; OptionalString next = 2; }
+
+message ApplicationRequest {
+  uint64 request_id = 1;
+  oneof method {
+    Initialize initialize = 2;
+    Empty capabilities = 3;
+    ListItems list_library = 4;
+    SearchItems search_library = 5;
+    GetItem get_item = 6;
+    ListResearch list_research = 7;
+  }
+}
+message ApplicationResponse {
+  uint64 request_id = 1;
+  oneof result {
+    RpcError error = 2;
+    Capabilities capabilities = 3;
+    ItemPage item_page = 4;
+    ItemDetail item_detail = 5;
+    ResearchPage research_page = 6;
+  }
+}
+
+// Backend -> the currently attached host process. No unrestricted host command,
+// path, clipboard contents, authentication material, model or Agent API.
+enum DocumentKind {
+  DOCUMENT_KIND_UNSPECIFIED = 0;
+  DOCUMENT_KIND_PDF = 1;
+  DOCUMENT_KIND_TEXT = 2;
+  DOCUMENT_KIND_IMAGE = 3;
+  DOCUMENT_KIND_HTML = 4;
+}
+enum PreviewAvailability {
+  PREVIEW_AVAILABILITY_UNSPECIFIED = 0;
+  PREVIEW_AVAILABILITY_SUPPORTED = 1;
+  PREVIEW_AVAILABILITY_UNSUPPORTED = 2;
+}
+enum OpenMode {
+  OPEN_MODE_UNSPECIFIED = 0;
+  OPEN_MODE_PREVIEW = 1;
+  OPEN_MODE_READ_ONLY = 2;
+  OPEN_MODE_EDIT = 3;
+}
+message PreviewCapability { DocumentKind kind = 1; }
+message PreviewResult { PreviewAvailability availability = 1; }
+// opaque_uri is an owner-issued and session-scoped reference; it is not an
+// arbitrary file:// URL. A host must validate its binding and capability.
+message DocumentRef { string opaque_uri = 1; DocumentKind kind = 2; }
+message OpenDocument { DocumentRef document = 1; OpenMode mode = 2; }
+message ShowDiff { DocumentRef before = 1; DocumentRef after = 2; }
+message PickFile { repeated DocumentKind kinds = 1; bool multiple = 2; }
+message PickedFiles { repeated DocumentRef files = 1; }
+message WorkspaceBinding {
+  string project_id = 1;
+  uint64 generation = 2;
+  string opaque_capability_id = 3;
+}
+message WatchWorkspace { WorkspaceBinding binding = 1; }
+message WatchReceipt { string subscription_id = 1; }
+message HostRequest {
+  uint64 request_id = 1;
+  oneof method {
+    PreviewCapability preview_capability = 2;
+    OpenDocument open_document = 3;
+    ShowDiff show_diff = 4;
+    PickFile pick_file = 5;
+    Empty workspace_current = 6;
+    WatchWorkspace workspace_watch = 7;
+  }
+}
+message HostResponse {
+  uint64 request_id = 1;
+  oneof result {
+    RpcError error = 2;
+    PreviewResult preview = 3;
+    Empty completed = 4;
+    PickedFiles files = 5;
+    WorkspaceBinding workspace = 6;
+    WatchReceipt watch = 7;
+  }
+}
+message ApplicationEvent {
+  uint64 sequence = 1;
+  oneof change {
+    ItemSummary item_changed = 2;
+    ResearchSummary project_changed = 3;
+  }
+}

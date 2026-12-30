@@ -1,0 +1,50 @@
+//! Bounded application Protobuf RPC, separate from ACP JSON-RPC and Dline.
+//! v1 implements a read-only local application daemon and the reverse active
+//! Host PDF preview capability probe. No writer, listener, or Agent execution.
+pub mod client;
+mod framing;
+mod roots;
+mod server;
+pub use framing::{read_frame, write_frame};
+pub use server::{serve, ReadScope};
+pub mod proto {
+    include!(concat!(env!("OUT_DIR"), "/litshop.application.v1.rs"));
+}
+pub use proto::*;
+pub const PROTOCOL_VERSION: u32 = 1;
+pub const MAX_FRAME_BYTES: usize = 512 * 1024;
+pub const MAX_PAGE: u32 = 64;
+pub const MAX_SAFE_ID: u64 = 9_007_199_254_740_991;
+impl RpcError {
+    pub(crate) fn new(code: i32, message: &str) -> Self {
+        Self {
+            code,
+            message: message.into(),
+        }
+    }
+}
+impl std::fmt::Display for RpcError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "RPC {}: {}", self.code, self.message)
+    }
+}
+impl std::error::Error for RpcError {}
+/// Active host (GPUI or VS Code). Capability probe is non-mutating and must
+/// return promptly; do not launch external commands during initialization.
+pub trait HostBridge: Send + 'static {
+    fn capabilities(&self) -> HostCapabilities;
+    fn preview_capability(&mut self, kind: DocumentKind) -> PreviewAvailability;
+}
+pub struct NoHost;
+impl HostBridge for NoHost {
+    fn capabilities(&self) -> HostCapabilities {
+        HostCapabilities::default()
+    }
+    fn preview_capability(&mut self, _: DocumentKind) -> PreviewAvailability {
+        PreviewAvailability::Unsupported
+    }
+}
+/// Workspace capability boundary, deliberately not enabled in v1.
+pub trait WorkspaceBridge {
+    fn binding(&self) -> Option<WorkspaceBinding>;
+}

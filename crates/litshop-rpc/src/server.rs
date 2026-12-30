@@ -1,0 +1,364 @@
+use crate::{
+    application_request::Method, application_response::Result as Reply, frame::Direction,
+    host_request::Method as HostMethod, host_response::Result as HostReply, roots::RootBinding, *,
+};
+use anyhow::{ensure, Result};
+use litshop_core::{LibraryReader, ListCursor};
+use litshop_research::study_project::{list_project_paths, validate_disjoint, StudyProject};
+use prost::Message;
+use std::{
+    io::{Read, Write},
+    path::Path,
+};
+type WireResult<T> = std::result::Result<T, RpcError>;
+fn invalid() -> RpcError {
+    RpcError::new(-32602, "Invalid parameters")
+}
+fn storage() -> RpcError {
+    RpcError::new(
+        -32010,
+        "Reviewed library or projection unavailable; check storage and rebuild index with litshop",
+    )
+}
+fn research() -> RpcError {
+    RpcError::new(-32011, "Reviewed study storage unavailable")
+}
+fn size_error() -> RpcError {
+    RpcError::new(-32012, "Stored metadata exceeds RPC representation limits")
+}
+fn uuid(value: &str) -> bool {
+    value.len() == 36
+        && value.bytes().enumerate().all(|(i, b)| {
+            if matches!(i, 8 | 13 | 18 | 23) {
+                b == b'-'
+            } else {
+                b.is_ascii_digit() || matches!(b, b'a'..=b'f')
+            }
+        })
+}
+fn text(value: &str, max: usize) -> bool {
+    value.len() <= max && !value.chars().any(char::is_control)
+}
+fn cursor(after: Option<ItemCursor>, limit: u32) -> WireResult<Option<ListCursor>> {
+    if !(1..=MAX_PAGE).contains(&limit) {
+        return Err(invalid());
+    }
+    after
+        .map(|a| {
+            if !uuid(&a.id) || !text(&a.title, 8192) {
+                return Err(invalid());
+            }
+            Ok(ListCursor {
+                title: a.title,
+                id: a.id,
+            })
+        })
+        .transpose()
+}
+fn bounded_summary(s: litshop_core::ItemSummary) -> WireResult<ItemSummary> {
+    if !uuid(&s.id) || !text(&s.title, 8192) {
+        return Err(size_error());
+    }
+    Ok(ItemSummary {
+        id: s.id,
+        title: s.title,
+        revision: s.revision,
+    })
+}
+fn page(p: litshop_core::ItemPage) -> WireResult<ItemPage> {
+    let items = p
+        .items
+        .into_iter()
+        .map(bounded_summary)
+        .collect::<WireResult<Vec<_>>>()?;
+    let next = p.next.map(|c| ItemCursor {
+        title: c.title,
+        id: c.id,
+    });
+    Ok(ItemPage { items, next })
+}
+fn opt(s: Option<String>) -> Option<OptionalString> {
+    s.map(|value| OptionalString { value })
+}
+fn count(v: usize) -> WireResult<u32> {
+    u32::try_from(v).map_err(|_| size_error())
+}
+
+/// Exactly one startup-reviewed library and optional explicitly selected
+/// study base; no default Documents/home probing or path parameter on RPC.
+pub struct ReadScope {
+    library: RootBinding,
+    reader: LibraryReader,
+    studies: Option<RootBinding>,
+}
+impl ReadScope {
+    pub fn open(library: &Path, research_base: Option<&Path>) -> Result<Self> {
+        let library = RootBinding::open(library)?;
+        library.verify_projection()?;
+        let reader = LibraryReader::open(library.path())?;
+        let studies = research_base.map(RootBinding::open).transpose()?;
+        if let Some(s) = &studies {
+            validate_disjoint(s.path(), library.path())?;
+        }
+        Ok(Self {
+            library,
+            reader,
+            studies,
+        })
+    }
+    fn capabilities(&self, preview: PreviewAvailability) -> Capabilities {
+        Capabilities {
+            protocol_version: PROTOCOL_VERSION,
+            library_read: true,
+            research_read: self.studies.is_some(),
+            mutation: false,
+            event_subscription: false,
+            workspace_bridge: false,
+            agent_runtime_bridge: false,
+            max_frame_bytes: MAX_FRAME_BYTES as u32,
+            max_page: MAX_PAGE,
+            host_pdf_preview: preview as i32,
+        }
+    }
+    fn guarded<F: FnOnce() -> WireResult<Reply>>(&self, action: F) -> WireResult<Reply> {
+        self.library.verify_projection().map_err(|_| storage())?;
+        let result = action()?;
+        self.library.verify_projection().map_err(|_| storage())?;
+        Ok(result)
+    }
+    fn dispatch(&self, method: Method, preview: PreviewAvailability) -> WireResult<Reply> {
+        match method {
+            Method::Initialize(_) => Err(RpcError::new(-32002, "Session already initialized")),
+            Method::Capabilities(_) => Ok(Reply::Capabilities(self.capabilities(preview))),
+            Method::ListLibrary(p) => {
+                let after = cursor(p.after, p.limit)?;
+                self.guarded(|| {
+                    Ok(Reply::ItemPage(page(
+                        self.reader
+                            .list_page_indexed_only(after.as_ref(), p.limit as usize)
+                            .map_err(|_| storage())?,
+                    )?))
+                })
+            }
+            Method::SearchLibrary(p) => {
+                let after = cursor(p.after, p.limit)?;
+                if p.query.trim().is_empty() || !text(&p.query, 4096) {
+                    return Err(invalid());
+                }
+                self.guarded(|| {
+                    Ok(Reply::ItemPage(page(
+                        self.reader
+                            .search_page_visible_metadata(
+                                &p.query,
+                                after.as_ref(),
+                                p.limit as usize,
+                                None,
+                            )
+                            .map_err(|_| storage())?,
+                    )?))
+                })
+            }
+            Method::GetItem(p) => {
+                if !uuid(&p.id) {
+                    return Err(invalid());
+                }
+                self.guarded(|| {
+                    let m = self.reader.load(&p.id).map_err(|_| {
+                        RpcError::new(-32004, "Item not available in reviewed library")
+                    })?;
+                    if m.deleted {
+                        return Err(RpcError::new(
+                            -32004,
+                            "Item not available in reviewed library",
+                        ));
+                    }
+                    let summary = bounded_summary(litshop_core::ItemSummary {
+                        id: m.id,
+                        title: m.title,
+                        revision: m.revision,
+                    })?;
+                    let metadata = m.metadata;
+                    if metadata.creators.len() > 128
+                        || metadata.creators.iter().any(|v| !text(v, 4096))
+                        || [
+                            &metadata.doi,
+                            &metadata.date,
+                            &metadata.publication,
+                            &metadata.item_type,
+                        ]
+                        .iter()
+                        .any(|value| value.as_ref().is_some_and(|v| !text(v, 8192)))
+                    {
+                        return Err(size_error());
+                    }
+                    Ok(Reply::ItemDetail(ItemDetail {
+                        summary: Some(summary),
+                        creators: metadata.creators,
+                        doi: opt(metadata.doi),
+                        date: opt(metadata.date),
+                        publication: opt(metadata.publication),
+                        item_type: opt(metadata.item_type),
+                        attachments: count(m.attachments.len())?,
+                        notes: count(m.notes.len())?,
+                        annotations: count(m.annotations.len())?,
+                    }))
+                })
+            }
+            Method::ListResearch(p) => {
+                let after = p.after.map(|s| s.value);
+                if !(1..=MAX_PAGE).contains(&p.limit) || after.as_ref().is_some_and(|s| !uuid(s)) {
+                    return Err(invalid());
+                }
+                let base = self.studies.as_ref().ok_or_else(|| {
+                    RpcError::new(-32003, "Research root was not authorized at startup")
+                })?;
+                self.guarded(|| {
+                    base.verify().map_err(|_| research())?;
+                    validate_disjoint(base.path(), self.library.path()).map_err(|_| research())?;
+                    let paths = list_project_paths(base.path(), self.library.path())
+                        .map_err(|_| research())?;
+                    let mut paths = paths.into_iter().filter(|path| {
+                        after.as_ref().is_none_or(|a| {
+                            path.file_name()
+                                .and_then(|n| n.to_str())
+                                .is_some_and(|n| n > a.as_str())
+                        })
+                    });
+                    let mut projects = Vec::new();
+                    for root in paths.by_ref().take(p.limit as usize) {
+                        let snapshot =
+                            StudyProject::recover_snapshot(&root).map_err(|_| research())?;
+                        projects.push(ResearchSummary {
+                            id: snapshot.id,
+                            name: snapshot.name,
+                            generation: snapshot.generation,
+                            references: count(snapshot.references.len())?,
+                        });
+                    }
+                    let next = if paths.next().is_some() {
+                        opt(projects.last().map(|p| p.id.clone()))
+                    } else {
+                        None
+                    };
+                    base.verify().map_err(|_| research())?;
+                    Ok(Reply::ResearchPage(ResearchPage { projects, next }))
+                })
+            }
+        }
+    }
+}
+fn reply(id: u64, result: WireResult<Reply>) -> Frame {
+    let result = result.unwrap_or_else(Reply::Error);
+    let mut frame = Frame {
+        direction: Some(Direction::ApplicationResponse(ApplicationResponse {
+            request_id: id,
+            result: Some(result),
+        })),
+    };
+    if frame.encoded_len() > MAX_FRAME_BYTES {
+        frame = Frame {
+            direction: Some(Direction::ApplicationResponse(ApplicationResponse {
+                request_id: id,
+                result: Some(Reply::Error(RpcError::new(
+                    -32012,
+                    "Result exceeds RPC frame; request fewer records",
+                ))),
+            })),
+        };
+    }
+    frame
+}
+/// Private inherited full-duplex stream. The only implemented reverse Host
+/// method is an actual read-only preview capability query. Other methods in
+/// the schema are not enabled; no shell/editor action occurs in this slice.
+pub fn serve(scope: ReadScope, mut input: impl Read, mut output: impl Write) -> Result<()> {
+    let mut initialized = false;
+    let mut last = 0;
+    let mut preview = PreviewAvailability::Unspecified;
+    while let Some(frame) = read_frame(&mut input)? {
+        let Some(Direction::ApplicationRequest(req)) = frame.direction else {
+            anyhow::bail!("Unexpected RPC direction")
+        };
+        let method = match req.method {
+            Some(method) => method,
+            None => {
+                let error = if req.request_id <= last {
+                    RpcError::new(-32600, "Request ID must increase")
+                } else {
+                    last = req.request_id;
+                    RpcError::new(-32601, "Application method unsupported in protocol v1")
+                };
+                write_frame(&mut output, &reply(req.request_id, Err(error)))?;
+                continue;
+            }
+        };
+        let result = if req.request_id <= last {
+            Err(RpcError::new(-32600, "Request ID must increase"))
+        } else {
+            last = req.request_id;
+            if !initialized {
+                match method {
+                    Method::Initialize(p) if p.protocol_version != PROTOCOL_VERSION => Err(
+                        RpcError::new(-32001, "Unsupported application protocol version"),
+                    ),
+                    Method::Initialize(p)
+                        if p.client_name.trim().is_empty() || !text(&p.client_name, 64) =>
+                    {
+                        Err(invalid())
+                    }
+                    Method::Initialize(p) => {
+                        if p.host.is_some_and(|h| h.preview_capability) {
+                            // This is a daemon-originated Host request, not a
+                            // request echo. IDs are separate by direction.
+                            write_frame(
+                                &mut output,
+                                &Frame {
+                                    direction: Some(Direction::HostRequest(HostRequest {
+                                        request_id: 1,
+                                        method: Some(HostMethod::PreviewCapability(
+                                            PreviewCapability {
+                                                kind: DocumentKind::Pdf as i32,
+                                            },
+                                        )),
+                                    })),
+                                },
+                            )?;
+                            let answer = read_frame(&mut input)?.ok_or_else(|| {
+                                anyhow::anyhow!("Host disconnected during reverse request")
+                            })?;
+                            let Some(Direction::HostResponse(answer)) = answer.direction else {
+                                anyhow::bail!("Unexpected Host RPC direction")
+                            };
+                            ensure!(answer.request_id == 1, "Mismatched reverse Host RPC ID");
+                            preview = match answer.result {
+                                Some(HostReply::Preview(r)) => {
+                                    match PreviewAvailability::try_from(r.availability) {
+                                        Ok(PreviewAvailability::Supported) => {
+                                            PreviewAvailability::Supported
+                                        }
+                                        Ok(PreviewAvailability::Unsupported) => {
+                                            PreviewAvailability::Unsupported
+                                        }
+                                        _ => anyhow::bail!("Invalid Host preview result"),
+                                    }
+                                }
+                                Some(HostReply::Error(_)) => PreviewAvailability::Unsupported,
+                                _ => anyhow::bail!("Invalid Host capability response"),
+                            };
+                        }
+                        initialized = true;
+                        Ok(Reply::Capabilities(scope.capabilities(preview)))
+                    }
+                    _ => Err(RpcError::new(
+                        -32002,
+                        "Initialize application protocol first",
+                    )),
+                }
+            } else {
+                scope.dispatch(method, preview)
+            }
+        };
+        write_frame(&mut output, &reply(req.request_id, result))?;
+    }
+    Ok(())
+}

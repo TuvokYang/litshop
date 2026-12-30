@@ -1,0 +1,23 @@
+[package]
+name = "litshop-rpc"
+version = "0.1.0"
+edition = "2021"
+license-file.workspace = true
+description = "Local application RPC contract and read-only litshopd foundation"
+
+[dependencies]
+anyhow = "1"
+prost = "=0.13.5"
+litshop-core = { path = "../litshop-core" }
+litshop-research = { path = "../litshop-research" }
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61.2", features = ["Win32_Foundation", "Win32_Storage_FileSystem"] }
+[build-dependencies]
+prost-build = "=0.13.5"
+protoc-bin-vendored = "=3.2.0"
+[dev-dependencies]
+tempfile = "3"
+
+[[bin]]
+name = "litshopd"
+path = "src/bin/litshopd.rs"
