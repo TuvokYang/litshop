@@ -10608,7 +10608,7 @@
   "workspace.sync.head-review": {"compact": "检查", "full": "确认上方地址和代理后读取该工作区的远端清单。"},
   "workspace.sync.check": {"compact": "检查", "full": "读取工作区远端 HEAD 和清单"},
   "workspace.sync.head": {"compact": "远端", "full": "远端快照版本"},
-  "workspace.sync.head-none": {"compact": "暂无", "full": "远端暂无已发布快照"},
+  "workspace.sync.head-none": {"compact": "暂无", "full": "检查时无已发布快照"},
   "workspace.sync.manifest-hash": {"compact": "校验", "full": "远端清单 SHA-256"},
   "workspace.sync.workspace-id": {"compact": "工区", "full": "工作区 UUID"},
   "workspace.sync.source-generation": {"compact": "版本", "full": "研究项目源版本"},

@@ -10608,7 +10608,7 @@
   "workspace.sync.head-review": {"compact": "Check", "full": "Approve the displayed endpoint/route to read only this workspace's remote manifest."},
   "workspace.sync.check": {"compact": "Check", "full": "Read workspace HEAD and manifest"},
   "workspace.sync.head": {"compact": "Remote", "full": "Remote snapshot revision"},
-  "workspace.sync.head-none": {"compact": "None", "full": "No published remote snapshot"},
+  "workspace.sync.head-none": {"compact": "None", "full": "No published snapshot at check"},
   "workspace.sync.manifest-hash": {"compact": "Hash", "full": "Remote manifest SHA-256"},
   "workspace.sync.workspace-id": {"compact": "Workspace", "full": "Workspace UUID"},
   "workspace.sync.source-generation": {"compact": "Source", "full": "Source project generation"},

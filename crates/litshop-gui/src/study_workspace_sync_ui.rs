@@ -10,7 +10,7 @@ use litshop_research::workspace_sync_service::{
     WorkspaceRestoreOperation, WorkspaceUploadOperation,
 };
 use litshop_sync::workspace_webdav::{
-    WorkspaceSnapshotManifest, WorkspaceSnapshotRef, WorkspaceTransferPhase,
+    WorkspacePublication, WorkspaceSnapshotManifest, WorkspaceSnapshotRef, WorkspaceTransferPhase,
 };
 use std::{
     collections::BTreeSet,
@@ -50,7 +50,7 @@ enum Reply {
     Head(Result<Option<WorkspaceRestoreOperation>>),
     Scanned(Result<Scan>),
     Prepared(Result<WorkspaceUploadOperation>),
-    Published(WorkspaceUploadOperation, bool),
+    Published(WorkspaceUploadOperation, Option<WorkspacePublication>),
     Staged(
         WorkspaceRestoreOperation,
         Option<FreshWorkspaceBindingReview>,
@@ -289,11 +289,23 @@ impl WorkspaceSyncDialog {
                 self.page = 0;
             }
             Reply::Prepared(Err(_)) => self.error = Some("workspace.sync.error.capture"),
-            Reply::Published(op, ok) => {
-                self.operation = Some(Operation::Upload(op));
-                if !ok {
+            Reply::Published(op, receipt) => {
+                let status = op.handle().status().ok();
+                if controller::accept_publication_head(
+                    &mut self.head,
+                    receipt.as_ref(),
+                    status.as_ref(),
+                    op.inventory().workspace_id,
+                    op.inventory().revision_id,
+                ) {
+                    // The old restore preview was for the preflight HEAD.
+                    // Never reuse it after a verified publication.
+                    self.checked = true;
+                    self.restore = None;
+                } else {
                     self.error = Some("workspace.sync.error.operation");
                 }
+                self.operation = Some(Operation::Upload(op));
             }
             Reply::Staged(op, review) => {
                 self.operation = Some(Operation::Restore(op));
@@ -431,8 +443,8 @@ impl WorkspaceSyncDialog {
         match op {
             Operation::Upload(mut op) => self.start(
                 move || {
-                    let ok = op.execute(id, true).is_ok();
-                    Reply::Published(op, ok)
+                    let receipt = op.execute(id, true).ok();
+                    Reply::Published(op, receipt)
                 },
                 cx,
             ),
