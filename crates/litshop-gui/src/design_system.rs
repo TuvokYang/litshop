@@ -22,6 +22,11 @@ pub const LEFT_WIDTH: f32 = 200.;
 pub const INSPECTOR_WIDTH: f32 = 320.;
 
 const ASSETS: &[(&str, &[u8])] = &[
+    ("lit/icons/agent-coordinator.svg", include_bytes!("design/icons/agent-coordinator.svg")),
+    ("lit/icons/agent-executor.svg", include_bytes!("design/icons/agent-executor.svg")),
+    ("lit/icons/agent-verifier.svg", include_bytes!("design/icons/agent-verifier.svg")),
+    ("lit/icons/agent-writer.svg", include_bytes!("design/icons/agent-writer.svg")),
+    ("lit/icons/agent-reviewer.svg", include_bytes!("design/icons/agent-reviewer.svg")),
     ("lit/icons/at-sign.svg", include_bytes!("design/icons/at-sign.svg")),
     ("lit/icons/mic.svg", include_bytes!("design/icons/mic.svg")),
     ("lit/icons/agent.svg", include_bytes!("design/icons/agent.svg")),

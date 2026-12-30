@@ -10508,7 +10508,7 @@
   "agent.connection.config": {"compact": "Config", "full": "Agent rejected the configuration. Review its options."},
   "agent.connection.attach": {"compact": "Connect", "full": "Could not open the session. Check the profile and reconnect."},
   "agent.permission.label": {"compact": "Access", "full": "Select tools and reviewed scope"},
-  "agent.permission.auto": {"compact": "Auto approval", "full": "Automatic approval"},
+  "agent.permission.auto": {"compact": "Approval", "full": "Automatic approval"},
   "agent.permission.inside": {"compact": "Inside", "full": "Inside"},
   "agent.permission.outside": {"compact": "Outside", "full": "Outside"},
   "agent.permission.read": {"compact": "Read", "full": "Read"},
@@ -10520,7 +10520,7 @@
   "agent.permission.locked": {"compact": "Locked", "full": "Connected policy is locked. Disconnect and review again to change it."},
   "agent.audio.filename": {"compact": "Audio", "full": "Recording.wav"},
   "agent.audio.unsupported": {"compact": "Audio", "full": "The Agent has not declared audio input support. Choose an audio-capable Agent before sending."},
-  "study.todo.empty": {"compact": "No entries", "full": "No progress entries"},
+  "study.todo.empty": {"compact": "Empty", "full": "No progress entries"},
   "study.progress.table": {"compact": "Progress", "full": "Progress"},
   "study.task.work-time": {"compact": "Work", "full": "Working time"},
   "study.task.wall-time": {"compact": "Elapsed", "full": "Elapsed time"}

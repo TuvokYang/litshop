@@ -1264,6 +1264,8 @@ impl AgentWindow {
         div().flex_1().min_h_0().min_w_0().flex().flex_col()
             .child(div().px_3().py_1().flex().items_center().gap_2()
                 .child(ds::chat_action("task-new","add",i18n::action("study.task.add"),idle).on_click(cx.listener(|this,_,window,cx|this.task_form(false,window,cx))))
+                .children(selected.and_then(|t|super::study_agent_roles_ui::task_role_icon(t,task_dashboard.as_ref(),&state.role_bindings))
+                    .map(|glyph|ds::icon(glyph,ds::MUTED,18.)))
                 .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(state.selected_task().map(|t|approval_visible(&t.title)).unwrap_or_default()))
                 .children(selected.is_some().then_some(menu)).child(settings))

@@ -20,6 +20,31 @@ pub(super) fn role_key(role: StudyAgentRole) -> &'static str {
         StudyAgentRole::Custom => "study.agent.custom",
     }
 }
+/// Shared neutral, outlined pictograms: presentation only. A glyph never
+/// grants a role or changes whether a selected profile can dispatch work.
+pub(super) fn profile_role_icon_name(role:litshop_plugins::agent_profiles::AgentRoleKind)->&'static str {
+    use litshop_plugins::agent_profiles::AgentRoleKind::*;
+    match role {Coordinator=>"agent-coordinator",Executor=>"agent-executor",Verifier=>"agent-verifier",Writer=>"agent-writer",Reviewer=>"agent-reviewer"}
+}
+pub(super) fn role_icon_name(role:StudyAgentRole)->&'static str{
+    role.profile_role().map(profile_role_icon_name).unwrap_or("agent")
+}
+/// Prefer the actual current attempt receipt. For a task not yet launched,
+/// show only its exact saved nonretired role binding, not a guessed label.
+pub(super) fn task_role_icon(
+    task:&litshop_research::study_scheduler::StudyTask,
+    dashboard:Option<&litshop_research::study_scheduler::StudyDashboard>,
+    bindings:&[StudyAgentBinding],
+)->Option<&'static str>{
+    if let Some(role)=dashboard.and_then(|d|d.timelines.get(&task.id)).and_then(|t|t.last_agent.as_ref())
+        .and_then(|a|a.role.as_ref()).map(|r|r.role){
+        return Some(role_icon_name(role))
+    }
+    let assignment=task.assigned_agent.as_ref()?;
+    let (id,revision)=assignment.binding.as_ref()?;
+    let binding=bindings.iter().find(|b|!b.retired&&&b.id==id&&b.revision==*revision&&b.profile_id==assignment.profile_id)?;
+    Some(role_icon_name(binding.role))
+}
 fn eligible_profiles(registry:&AgentRegistry,role:Option<StudyAgentRole>)->Vec<AgentProfile>{
     registry.profiles.iter().filter(|p|role.is_some_and(|r|r.allows_profile(p))).cloned().collect()
 }
@@ -266,6 +291,7 @@ impl StudyAgentsDialog {
     fn pool_header(&self, role:StudyAgentRole, cx:&mut Context<Self>) -> Div {
         let can_add= !self.pending && self.draft.is_none() && self.retire.is_none();
         div().w_full().h(px(30.)).px_1().flex().items_center().gap_2()
+            .child(ds::icon(role_icon_name(role),ds::MUTED,22.))
             .child(div().flex_1().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(i18n::text(role_key(role))))
             .child(ds::chat_action(SharedString::from(format!("pool-add-{}",role_key(role))),"add",i18n::action("study.agent.add"),can_add)
                 .on_click(cx.listener(move|this,_,window,cx|{
@@ -537,9 +563,9 @@ impl Render for StudyAgentsDialog {
                                     .gap_2()
                                     .min_w_0()
                                     .child(ds::icon(
-                                        "agent",
-                                        if b.retired { ds::MUTED } else { ds::ACCENT },
-                                        17.,
+                                        role_icon_name(b.role),
+                                        ds::MUTED,
+                                        22.,
                                     ))
                                     .child(
                                         div()
@@ -667,6 +693,17 @@ impl AgentWindow {
 #[cfg(test)]
 mod eligibility_tests{
     use super::*;
+    #[test]
+    fn all_five_role_glyphs_are_distinct_embedded_and_neutral(){
+        let glyphs=StudyAgentRole::SELECTABLE.map(role_icon_name);
+        assert_eq!(glyphs,["agent-coordinator","agent-executor","agent-verifier","agent-writer","agent-reviewer"]);
+        for name in glyphs {
+            let bytes=gpui::AssetSource::load(&ds::DesignAssets,&format!("lit/icons/{name}.svg")).unwrap().unwrap();
+            let svg=std::str::from_utf8(&bytes).unwrap();
+            assert!(svg.contains("viewBox=\"0 0 24 24\"")&&svg.contains("stroke=\"currentColor\""));
+            assert!(svg.contains("cx=\"17.2\" cy=\"17.2\" r=\"5.4\""));
+        }
+    }
     #[test]
     fn role_picker_uses_only_exact_enabled_matching_profiles(){
         let dir=tempfile::tempdir().unwrap();
