@@ -11650,3 +11650,148 @@ fn real_webdav_plaintext_default64mib_adaptive413_clear_media() {
     );
     eprintln!("plaintext actual64MiB default, 17MiB visible unencrypted original, genuine 10MiB provider cap, adaptive8MiB 3 exact clear pieces and no-Catalog independent restore");
 }
+
+// Small loopback-only regressions for resumable restore data integrity. No
+// user directories, real WebDAV service, or external network are involved.
+#[test]
+fn restore_archive_rejects_hardlinked_partial_and_can_resume() {
+    let server = Server::start();
+    let td = tempfile::tempdir().unwrap();
+    let source = td.path().join("source.lit");
+    let journal = td.path().join("journal.json");
+    let bytes = b"complete remote archive";
+    std::fs::write(&source, bytes).unwrap();
+    let key = [89; 32];
+    let client = DavClient::new(&server.addr, None, None).unwrap();
+    let manifest = client.upload_lit_with_journal("safe-archive", &source, &SyncOptions::new(key), &journal).unwrap();
+    let remote_chunk = format!("/units/safe-archive/archives/{}/000000000000.part.enc", manifest.plan_id);
+    let saved = server.state.lock().unwrap().files.remove(&remote_chunk).unwrap();
+    let destination = td.path().join("restored.lit");
+    assert!(client.download_lit("safe-archive", &destination, &key).is_err());
+    let partial = std::fs::read_dir(td.path()).unwrap().flatten().map(|e|e.path())
+        .find(|p|p.file_name().unwrap().to_string_lossy().starts_with(".lit-download-")).unwrap();
+    let original = td.path().join("prior.lit");
+    let original_bytes = b"previously recovered independent literature must not change";
+    std::fs::write(&original, original_bytes).unwrap();
+    std::fs::remove_file(&partial).unwrap();
+    std::fs::hard_link(&original, &partial).unwrap();
+    server.state.lock().unwrap().files.insert(remote_chunk,saved);
+    let error = client.download_lit("safe-archive",&destination,&key).unwrap_err();
+    assert!(format!("{error:#}").contains("hard links"));
+    assert_eq!(std::fs::read(&original).unwrap(), original_bytes);
+    assert_eq!(std::fs::read(&partial).unwrap(), original_bytes);
+    assert!(!destination.exists());
+    // Only the synthetic test's owner removes the suspect alias, not the
+    // production restore implementation. A subsequent clean restore works.
+    std::fs::remove_file(&partial).unwrap();
+    assert_eq!(client.download_lit("safe-archive",&destination,&key).unwrap(),manifest);
+    assert_eq!(std::fs::read(&destination).unwrap(),bytes);
+    assert_eq!(std::fs::read(&original).unwrap(), original_bytes);
+}
+
+#[test]
+fn restore_directory_rejects_hardlinked_stage_and_can_resume() {
+    let server = Server::start();
+    let td = tempfile::tempdir().unwrap();
+    let source = td.path().join("unit");
+    std::fs::create_dir(&source).unwrap();
+    let bytes = b"independent remote document";
+    std::fs::write(source.join("note.md"),bytes).unwrap();
+    let key = [91;32];
+    let client = DavClient::new(&server.addr,None,None).unwrap();
+    let manifest = client.upload_unit_dir("safe-directory",&source,&SyncOptions::new(key),&td.path().join("dir-journal.enc"),None).unwrap();
+    let remote_chunk=format!("/units/safe-directory/files/{}/000000000000.part.enc",manifest.files[0].file_plan_id);
+    let saved=server.state.lock().unwrap().files.remove(&remote_chunk).unwrap();
+    let destination=td.path().join("restored-unit");
+    assert!(client.download_unit_dir("safe-directory",&destination,&key).is_err());
+    let stage=std::fs::read_dir(td.path()).unwrap().flatten().map(|e|e.path())
+        .find(|p|p.file_name().unwrap().to_string_lossy().starts_with(".lit-dir-download-")).unwrap();
+    let staged=stage.join("note.md");
+    let original=td.path().join("prior-note.md");
+    let original_bytes=b"previously recovered note remains immutable and independent of staging";
+    std::fs::write(&original,original_bytes).unwrap();
+    std::fs::remove_file(&staged).unwrap();
+    std::fs::hard_link(&original,&staged).unwrap();
+    server.state.lock().unwrap().files.insert(remote_chunk,saved);
+    let error=client.download_unit_dir("safe-directory",&destination,&key).unwrap_err();
+    assert!(format!("{error:#}").contains("hard links"));
+    assert_eq!(std::fs::read(&original).unwrap(),original_bytes);
+    assert_eq!(std::fs::read(&staged).unwrap(),original_bytes);
+    assert!(!destination.exists());
+    std::fs::remove_file(&staged).unwrap();
+    assert_eq!(client.download_unit_dir("safe-directory",&destination,&key).unwrap(),manifest);
+    assert_eq!(std::fs::read(destination.join("note.md")).unwrap(),bytes);
+    assert_eq!(std::fs::read(&original).unwrap(),original_bytes);
+}
+
+#[test]
+fn restore_same_destination_lock_covers_both_archive_and_directory() {
+    use std::fs::OpenOptions;
+    let server=Server::start();
+    let td=tempfile::tempdir().unwrap();
+    let source=td.path().join("archive.lit");
+    std::fs::write(&source,b"archive").unwrap();
+    let unit=td.path().join("unit");std::fs::create_dir(&unit).unwrap();
+    std::fs::write(unit.join("note.md"),b"unit file").unwrap();
+    let key=[92;32];let opt=SyncOptions::new(key);
+    let client=DavClient::new(&server.addr,None,None).unwrap();
+    client.upload_lit_with_journal("lock-archive",&source,&opt,&td.path().join("archive.json")).unwrap();
+    client.upload_unit_dir("lock-directory",&unit,&opt,&td.path().join("directory.enc"),None).unwrap();
+    let dest=td.path().join("Target.lit");
+    let lock_name=format!(".litshop-restore-{}.lock", &hex::encode(Sha256::digest(b"target.lit"))[..32]);
+    let lock=OpenOptions::new().create_new(true).read(true).write(true).open(td.path().join(lock_name)).unwrap();
+    lock.try_lock().unwrap();
+    let before=server.state.lock().unwrap().request_count;
+    let error=client.download_lit("lock-archive",&dest,&key).unwrap_err();
+    assert!(format!("{error:#}").contains("another local restore"));
+    assert_eq!(server.state.lock().unwrap().request_count,before);
+    let error=client.download_unit_dir("lock-directory",&td.path().join(".").join("target.lit"),&key).unwrap_err();
+    assert!(format!("{error:#}").contains("another local restore"));
+    assert!(!dest.exists());
+    assert!(!std::fs::read_dir(td.path()).unwrap().flatten().any(|e|e.file_name().to_string_lossy().starts_with(".lit-download-")||e.file_name().to_string_lossy().starts_with(".lit-dir-download-")));
+    drop(lock);
+    client.download_lit("lock-archive",&dest,&key).unwrap();
+    assert_eq!(std::fs::read(&dest).unwrap(),b"archive");
+    assert!(client.download_unit_dir("lock-directory",&dest,&key).is_err());
+    assert_eq!(std::fs::read(&dest).unwrap(),b"archive");
+}
+
+#[test]
+fn interrupted_archive_changed_source_retains_exact_journal_without_remote_requests() {
+    // Both encrypted legacy and the current default plaintext mode; the
+    // latter normally makes a marker GET before every remote operation.
+    let server=Server::start();
+    let key=[93;32];
+    let client=DavClient::new(&server.addr,None,None).unwrap();
+    changed_archive_journal_case(&server,&client,SyncOptions{key,chunk_size:litshop_sync::MIN_CHUNK_SIZE});
+    let server=Server::start();
+    let (client,key)=DavClient::create_plaintext(&server.addr,None,None).unwrap();
+    changed_archive_journal_case(&server,&client,SyncOptions{key,chunk_size:litshop_sync::MIN_CHUNK_SIZE});
+}
+fn changed_archive_journal_case(server:&Server, client:&DavClient, opt:SyncOptions<impl litshop_sync::WireKey>) {
+    let td=tempfile::tempdir().unwrap();
+    let source=td.path().join("source.lit");
+    let journal=td.path().join("pending.json");
+    let original=vec![0x5a;litshop_sync::MIN_CHUNK_SIZE+1];
+    std::fs::write(&source,&original).unwrap();
+
+    assert!(client.upload_lit_with_journal("changed-source",&source,&opt,&journal).is_err());
+    let prior=std::fs::read(&journal).unwrap();
+    let (before, remote)={let s=server.state.lock().unwrap(); (s.request_count,s.files.clone())};
+    std::fs::write(&source,b"different local revision").unwrap();
+    let error=client.upload_lit_with_journal("changed-source",&source,&opt,&journal).unwrap_err();
+    assert!(format!("{error:#}").contains("local source changed"));
+    assert_eq!(std::fs::read(&journal).unwrap(),prior);
+    {let s=server.state.lock().unwrap();assert_eq!(s.request_count,before);assert_eq!(s.files,remote);}
+    // A separately chosen journal is a new operation; the old interrupted
+    // journal and already staged immutable remote chunks are retained.
+    server.state.lock().unwrap().fail_second=false;
+    let fresh=td.path().join("reviewed-new.json");
+    let updated=client.upload_lit_with_journal("changed-source",&source,&opt,&fresh).unwrap();
+    assert_eq!(updated.size,b"different local revision".len() as u64);
+    assert_eq!(std::fs::read(&journal).unwrap(),prior);
+    assert!(!fresh.exists());
+    let s=server.state.lock().unwrap();
+    assert_eq!(s.successful_conditional_commits,1);
+    for (path,value) in remote.iter().filter(|(p,_)|p.ends_with(".part.enc")){assert_eq!(s.files.get(path),Some(value));}
+}

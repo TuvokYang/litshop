@@ -36,6 +36,7 @@ pub use coordinator::{
 };
 mod catalog;
 mod directory;
+mod local_restore;
 mod relocation;
 pub use catalog::{CatalogEntry, LibraryCatalog, LibraryMetadataSnapshot, VerifiedLibraryCatalog};
 pub use directory::{
@@ -1462,7 +1463,6 @@ impl DavClient {
         source: &Path,
         options: &SyncOptions<impl WireKey>,
     ) -> Result<Manifest> {
-        self.ensure_wire_key(&options.key)?;
         validate_unit(unit_id)?;
         let canonical = fs::canonicalize(source)?;
         let name = format!(
@@ -1498,7 +1498,6 @@ impl DavClient {
         options: &SyncOptions<impl WireKey>,
         journal_file: &Path,
     ) -> Result<Manifest> {
-        self.ensure_wire_key(&options.key)?;
         self.upload_lit_with_journal_expected(unit, source, options, journal_file, None)
     }
 
@@ -1514,7 +1513,6 @@ impl DavClient {
         journal_file: &Path,
         expected_remote_plan: Option<&str>,
     ) -> Result<Manifest> {
-        self.ensure_wire_key(&options.key)?;
         validate_unit(unit)?;
         if let Some(plan) = expected_remote_plan {
             validate_plan(plan)?;
@@ -1556,11 +1554,15 @@ impl DavClient {
                     && (MIN_CHUNK_SIZE..=MAX_CHUNK_SIZE).contains(&j.chunk_size),
                 "upload journal belongs to a different server/unit or uses an unsupported format"
             );
+            ensure!(j.source_size == size && j.source_sha256 == digest,
+                "local source changed since interrupted transfer; preserve journal and use a new path after reviewing remote state");
         }
+        // The exact local journal/source preflight must precede even the
+        // plaintext library-marker GET, so a stale source never contacts DAV.
+        self.ensure_wire_key(&options.key)?;
         self.prepare_unit(unit)?;
         let (head, tag) = self.ensure_head(unit, &options.key)?;
-        let current_plan = existing.filter(|j| j.source_size == size && j.source_sha256 == digest);
-        let mut journal = if let Some(j) = current_plan {
+        let mut journal = if let Some(j) = existing {
             validate_plan(&j.plan_id)?;
             if head.plan_id.as_deref() == Some(j.plan_id.as_str()) {
                 let m = self.read_manifest(unit, &head, &options.key)?;
@@ -1663,26 +1665,21 @@ impl DavClient {
     ) -> Result<Manifest> {
         self.ensure_wire_key(key)?;
         validate_unit(unit)?;
-        ensure!(!destination.exists(), "destination already exists");
+        let guard = local_restore::RestoreGuard::acquire(destination)?;
         let (head, _) = self.get_head(unit, key)?.context("no remote unit")?;
         let manifest = self.read_manifest(unit, &head, key)?;
-        let partial = partial_path(destination, &manifest.plan_id);
-        if let Ok(meta) = fs::symlink_metadata(&partial) {
-            ensure!(
-                meta.is_file() && !meta.file_type().is_symlink(),
-                "partial download is not a regular file"
-            );
-        }
-        let mut output = OpenOptions::new()
-            .create(true)
-            .truncate(false)
-            .read(true)
-            .write(true)
-            .open(&partial)?;
+        // Preserve the existing partial naming scheme for interrupted older
+        // downloads, but resolve it under the canonical destination parent.
+        let partial_name = partial_path(destination, &manifest.plan_id);
+        let partial = guard.path().with_file_name(partial_name.file_name().context("partial filename")?);
+        guard.verify()?;
+        let mut output = local_restore::open_resume_file(&partial)?;
         let mut hasher = Sha256::new();
         let mut prefix_valid = true;
         let mut original_len = output.metadata()?.len();
         if original_len > manifest.size {
+            guard.verify()?;
+            local_restore::verify_resume_file(&partial, &output)?;
             output.set_len(manifest.size)?;
             original_len = manifest.size;
         }
@@ -1700,9 +1697,12 @@ impl DavClient {
             if prefix_valid {
                 hasher.update(&existing);
             } else {
+                // Fetch and authenticate before truncating a valid prefix.
+                let piece = self.get_chunk(&manifest, c, key)?;
+                guard.verify()?;
+                local_restore::verify_resume_file(&partial, &output)?;
                 output.set_len(c.offset)?;
                 output.seek(SeekFrom::Start(c.offset))?;
-                let piece = self.get_chunk(&manifest, c, key)?;
                 output.write_all(&piece)?;
                 output.sync_data()?;
                 hasher.update(&piece);
@@ -1717,10 +1717,12 @@ impl DavClient {
             "restored archive size differs"
         );
         output.sync_all()?;
+        guard.verify()?;
+        local_restore::verify_resume_file(&partial, &output)?;
         drop(output);
         // Hard-link publication is atomic and fails if a file already exists.
         // Both files are in the same directory; no destructive overwrite.
-        fs::hard_link(&partial, destination)
+        fs::hard_link(&partial, guard.path())
             .context("publish downloaded archive (destination must not exist)")?;
         fs::remove_file(&partial).context("archive published, but partial cleanup failed")?;
         Ok(manifest)
