@@ -149,7 +149,7 @@ fn actual_auth_negotiation_config_options_and_session_events() {
 
 #[test]
 fn actual_child_attach_native_consent_denial_and_single_retry() {
-    use litshop_plugins::acp::{AcpAttach, AcpEvent};
+    use litshop_plugins::acp::{AcpAttach, AcpEvent,AcpConnectFailure};
     let mut config = AcpConfig::new(
         PathBuf::from(env!("CARGO_BIN_EXE_lit-acp-fixture")),
         vec!["--fixture-auth-required".into()],
@@ -159,13 +159,11 @@ fn actual_child_attach_native_consent_denial_and_single_retry() {
     let mut c = AcpClient::spawn(config).unwrap();
     c.initialize().unwrap();
     let operation = AcpAttach::New { choices: vec![] };
-    assert!(c
-        .attach_with_native_consent(operation.clone(), |methods| {
-            assert!(methods.iter().any(|m| m.id == "fixture-login"));
-            assert!(methods.iter().all(|m| m.kind == "agent"));
-            None
-        })
-        .is_err());
+    let denied=c.attach_with_native_consent(operation.clone(), |methods| {
+        assert!(methods.iter().any(|m|m.id=="fixture-login"));
+        assert!(methods.iter().all(|m|m.kind=="agent"));None
+    }).unwrap_err();
+    assert_eq!(AcpConnectFailure::from_error(&denied),AcpConnectFailure::AuthenticationDeclined);
     assert_eq!(c.auth_status().unwrap()["state"], "unauthenticated");
     assert!(c
         .attach_with_native_consent(operation.clone(), |_| Some("unknown".into()))
@@ -388,9 +386,8 @@ fn actual_historic_session_preflight_choices_native_auth_and_resume() {
         value: json!("not-advertised"),
         kind: None,
     };
-    assert!(c
-        .resume_session_with_config("configured-auth", &[invalid])
-        .is_err());
+    let error=c.resume_session_with_config("configured-auth",&[invalid]).unwrap_err();
+    assert_eq!(litshop_plugins::acp::AcpConnectFailure::from_error(&error),litshop_plugins::acp::AcpConnectFailure::ConfigRejected);
     assert!(c.session_state("configured-auth").is_none());
     let resumed = c
         .attach_with_native_consent(

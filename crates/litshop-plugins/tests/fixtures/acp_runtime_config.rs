@@ -33,6 +33,7 @@ fn update(session: &str, config: Value) {
     );
 }
 fn main() {
+    if let Some(mode)=std::env::args().find_map(|a|a.strip_prefix("--connect-failure-").map(str::to_owned)){connect_failure(&mode);return;}
     if std::env::args().nth(1).as_deref()==Some("acp"){
         let args=std::env::args().skip(1).collect::<Vec<_>>();
         if args==["acp","--help"]{println!("  --agent NAME\n  --sandbox\n  --process-per-session\n  --include-default-customizations (default true)");return;}
@@ -275,11 +276,11 @@ fn queue_lifecycle(){
             Some("initialize")=>emit(json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1,"agentCapabilities":{"_meta":{"litshop.researchTools":{"version":1}},"sessionCapabilities":{"systemPrompt":{}}}}})),
             Some("session/new")=>emit(json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":"queue-lifecycle"}})),
             Some("session/prompt")=>{
-                prompts+=1;assert!(prompts<=2);
+                prompts+=1;assert!(prompts<=3);
                 assert_eq!(p["sessionId"],"queue-lifecycle");
                 let text=p["prompt"][0]["text"].as_str().unwrap();
                 let blocked=text=="blocked lifecycle";let absent=text=="no report";
-                assert!(blocked||absent||text==if prompts==1{"first lifecycle"}else{"queued lifecycle"});
+                assert!(blocked||absent||text==if prompts==1{"first lifecycle"}else{"queued lifecycle"}||text=="reviewed recovery"&&prompts==2);
                 let turn=p["_meta"]["litshop.researchTools"]["turnId"].as_str().unwrap();
                 thread::sleep(Duration::from_millis(250));
                 if absent{emit(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}));continue;}
@@ -292,6 +293,31 @@ fn queue_lifecycle(){
                 emit(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}));
             },
             _=>panic!("Unexpected lifecycle queue RPC: {}",req["method"]),
+        }
+    }
+}
+
+/// Actual bounded host diagnostic tests; remote messages deliberately carry
+/// a sentinel that must never become the owner's status or error string.
+fn connect_failure(mode:&str){
+    let mut authenticated=false;
+    for line in io::stdin().lock().lines(){
+        let q:Value=serde_json::from_str(&line.unwrap()).unwrap();let id=q["id"].clone();
+        match q["method"].as_str(){
+            Some("initialize")=>emit(json!({"jsonrpc":"2.0","id":id,"result":{
+                "protocolVersion":if mode=="handshake"{2}else{1},
+                "agentCapabilities":{},"authMethods":if mode=="unsupported"{json!([{"id":"terminal","type":"terminal","name":"Terminal only","command":"DO_NOT_RUN"}])}else{json!([{"id":"login","name":"Synthetic login"}])}
+            }})),
+            Some("session/new")=>{
+                assert!(!authenticated||mode=="retry");
+                emit(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"DO_NOT_DISPLAY_REMOTE_MESSAGE"}}));
+            }
+            Some("authenticate")=>{
+                assert!(matches!(mode,"failed"|"retry")&&!authenticated);assert_eq!(q["params"]["methodId"],"login");authenticated=true;
+                if mode=="failed"{emit(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"DO_NOT_DISPLAY_REMOTE_MESSAGE"}}));}
+                else{emit(json!({"jsonrpc":"2.0","id":id,"result":{}}));}
+            }
+            _=>panic!("unexpected request before failed attach")
         }
     }
 }
