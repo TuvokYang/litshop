@@ -7,8 +7,8 @@ use litshop_research::lifecycle_tools::{LifecycleBinding,LifecycleLease,Question
 use litshop_research::lifecycle_archive::{LifecycleArchive,RetainedQuestion,RetainedAttempt};
 
 struct Pending{review:QuestionReview,live:Arc<AtomicBool>,reply:mpsc::SyncSender<Option<OwnerAnswer>>}
-pub(super) struct LifecycleQuestions{tx:mpsc::SyncSender<Pending>,rx:mpsc::Receiver<Pending>,pending:VecDeque<Pending>,gates:BTreeMap<String,Arc<AtomicBool>>,bindings:BTreeMap<String,LifecycleBinding>,retained:Vec<RetainedQuestion>,attempts:Vec<RetainedAttempt>,scan:Option<mpsc::Receiver<Result<(Vec<RetainedQuestion>,Vec<RetainedAttempt>)>>>,next_scan:Instant,recovery:Option<mpsc::Receiver<Result<LifecycleSnapshot>>>,notice:Option<&'static str>,notice_until:Option<Instant>,completion_notice:Option<(String,Instant)>,seen_completions:BTreeSet<String>}
-impl Default for LifecycleQuestions{fn default()->Self{let(tx,rx)=mpsc::sync_channel(4);Self{tx,rx,pending:VecDeque::new(),gates:BTreeMap::new(),bindings:BTreeMap::new(),retained:vec![],attempts:vec![],scan:None,next_scan:Instant::now(),recovery:None,notice:None,notice_until:None,completion_notice:None,seen_completions:BTreeSet::new()}}}
+pub(super) struct LifecycleQuestions{tx:mpsc::SyncSender<Pending>,rx:mpsc::Receiver<Pending>,pending:VecDeque<Pending>,gates:BTreeMap<String,Arc<AtomicBool>>,bindings:BTreeMap<String,LifecycleBinding>,retained:Vec<RetainedQuestion>,attempts:Vec<RetainedAttempt>,scan:Option<mpsc::Receiver<Result<(Vec<RetainedQuestion>,Vec<RetainedAttempt>)>>>,next_scan:Instant,recovery:Option<mpsc::Receiver<Result<LifecycleSnapshot>>>,notice:Option<&'static str>,notice_until:Option<Instant>}
+impl Default for LifecycleQuestions{fn default()->Self{let(tx,rx)=mpsc::sync_channel(4);Self{tx,rx,pending:VecDeque::new(),gates:BTreeMap::new(),bindings:BTreeMap::new(),retained:vec![],attempts:vec![],scan:None,next_scan:Instant::now(),recovery:None,notice:None,notice_until:None}}}
 fn current(p:&Pending)->bool{p.live.load(Ordering::Acquire)&&Instant::now()<p.review.deadline}
 impl LifecycleQuestions{
     pub(super) fn lease(&mut self,binding:LifecycleBinding)->Result<LifecycleLease>{
@@ -30,7 +30,7 @@ impl LifecycleQuestions{
     }
     pub(super) fn cancel(&mut self,id:&str){if let Some(g)=self.gates.remove(id){g.store(false,Ordering::Release);}self.bindings.remove(id);self.pending.retain(|p|p.review.binding.conversation!=id);self.next_scan=Instant::now()+Duration::from_millis(500);}
     pub(super) fn prune_tasks(&mut self,active:impl Fn(&LifecycleBinding)->bool){let stale=self.bindings.iter().filter(|(_,b)|b.task.is_some()&&!active(b)).map(|(id,_)|id.clone()).collect::<Vec<_>>();for id in stale{self.cancel(&id);}}
-    pub(super) fn poll(&mut self)->bool{let mut changed=false;if self.completion_notice.as_ref().is_some_and(|(_,until)|Instant::now()>=*until){self.completion_notice=None;changed=true;}if self.notice_until.is_some_and(|t|Instant::now()>=t){self.notice=None;self.notice_until=None;changed=true;}
+    pub(super) fn poll(&mut self)->bool{let mut changed=false;if self.notice_until.is_some_and(|t|Instant::now()>=t){self.notice=None;self.notice_until=None;changed=true;}
         if let Some(rx)=&self.recovery{match rx.try_recv(){Ok(Ok(snapshot))=>{self.retained.retain(|q|q.binding!=snapshot.binding);self.recovery=None;self.notice=Some("lifecycle.recovery.saved");self.notice_until=Some(Instant::now()+Duration::from_secs(5));self.scan=None;self.next_scan=Instant::now();changed=true;},Ok(Err(_))|Err(mpsc::TryRecvError::Disconnected)=>{self.recovery=None;self.notice=Some("lifecycle.recovery.failed");self.notice_until=Some(Instant::now()+Duration::from_secs(8));self.scan=None;self.next_scan=Instant::now();changed=true;},Err(mpsc::TryRecvError::Empty)=>{}}}
         if let Some(rx)=&self.scan{match rx.try_recv(){Ok(Ok((questions,attempts)))=>{changed|=self.retained!=questions||self.attempts!=attempts;self.retained=questions;self.attempts=attempts;self.scan=None;},Ok(Err(_))|Err(mpsc::TryRecvError::Disconnected)=>{self.scan=None;self.notice=Some("lifecycle.recovery.failed");self.notice_until=Some(Instant::now()+Duration::from_secs(8));changed=true;},Err(mpsc::TryRecvError::Empty)=>{}}}
         if self.scan.is_none()&&Instant::now()>=self.next_scan{let(tx,rx)=mpsc::sync_channel(1);if std::thread::Builder::new().name("lifecycle-archive-view".into()).spawn(move||{let result=(||{if let Some(a)=LifecycleArchive::device_existing()?{Ok((a.pending_questions()?,a.retained_attempts()?))}else{Ok((vec![],vec![]))}})();let _=tx.send(result);}).is_ok(){self.scan=Some(rx);}self.next_scan=Instant::now()+Duration::from_secs(45);}
@@ -98,15 +98,7 @@ impl AgentWindow{
             )
     }
     pub(super) fn open_lifecycle_history(&mut self,window:&mut Window,cx:&mut Context<Self>)->Result<()>{let rows=self.lifecycle_questions.attempts.clone();owned_dialog::open(window,cx,DialogSpec::new(i18n::text("lifecycle.history"),720.,540.).min_size(460.,320.),move|_,_,_|HistoryDialog{rows,selected:None,loading:None,notice:None}).map(|_|())}
-    pub(super) fn observe_lifecycle_completion(&mut self)->bool{
-        let Some(snapshot)=self.conversations.get(&self.active).and_then(|c|c.research_lease.as_ref()).and_then(|l|l.lifecycle()).and_then(|l|l.snapshot().ok()) else{return false};
-        if snapshot.completion.is_some()&&self.lifecycle_questions.seen_completions.insert(snapshot.binding.attempt.clone()) {self.lifecycle_questions.completion_notice=Some((snapshot.binding.attempt,Instant::now()+Duration::from_secs(4)));return true;}false
-    }
-    pub(super) fn render_lifecycle_progress(&self)->Option<Div>{let c=self.conversations.get(&self.active)?;let lease=c.research_lease.as_ref()?.lifecycle()?;let snap=lease.snapshot().ok()?;
-        let transient=self.lifecycle_questions.completion_notice.as_ref().is_some_and(|(id,until)|id==&snap.binding.attempt&&Instant::now()<*until);
-        if !c.busy&&!transient{return None;}
-        if snap.completion.is_some()&&!transient{return None;}
-let last=snap.events.iter().rev().find_map(|e|match e{LifecycleEvent::Phase{report}=>Some(("lifecycle.phase",&report.report)),LifecycleEvent::Completion{report}=>Some((match report.outcome{lifecycle_wire::CompletionOutcome::Completed=>"lifecycle.outcome.completed",lifecycle_wire::CompletionOutcome::Failed=>"lifecycle.outcome.failed",lifecycle_wire::CompletionOutcome::Blocked=>"lifecycle.outcome.blocked"},&report.report)),_=>None})?;let text=format!("{} · {}",i18n::text(last.0),literal(last.1));let tip=text.clone();Some(div().child(div().id("lifecycle-progress-summary").px_3().py_1().text_xs().text_color(rgb(ds::MUTED)).truncate().child(text).tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))))}
+
 }
 
 #[derive(Clone)]pub(super) struct LifecycleLaunch{pub binding:LifecycleBinding,pub mode:ResearchMode,pub prompt:String}
