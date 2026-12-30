@@ -227,9 +227,18 @@ impl StudyAgentsDialog {
         let (Some(role), Some(profile)) = (d.role, d.profile.clone()) else {
             return;
         };
-        if name.is_empty() {
-            return;
-        }
+        // A saved profile is sufficient. A user-supplied role alias is
+        // optional; default to its actual name plus role, never an empty entry.
+        let name=if name.is_empty() {
+            let mut base=format!("{} · {}", profile.name, i18n::compact(role_key(role)));
+            if base.len()>112 {
+                let mut end=112;while !base.is_char_boundary(end){end-=1;}base.truncate(end);
+            }
+            if self.snapshot.agent_bindings.iter().any(|b|!b.retired && Some(&b.id)!=d.id.as_ref() && b.name.eq_ignore_ascii_case(&base)) {
+                base.push(' ');base.push_str(&profile.id.chars().take(8).collect::<String>());
+            }
+            base
+        }else{name};
         if !retained_profile(&self.registry,Some(role),&profile){
             self.error=Some(i18n::text("study.agent.ineligible").into());cx.notify();return;
         }
@@ -322,8 +331,7 @@ impl StudyAgentsDialog {
                 m
             });
         let ready = !self.pending
-            && d.profile.as_ref().is_some_and(|p|retained_profile(&self.registry,d.role,p))
-            && !d.name.read(cx).value().trim().is_empty();
+            && d.profile.as_ref().is_some_and(|p|retained_profile(&self.registry,d.role,p));
         div()
             .flex()
             .flex_col()
@@ -419,20 +427,6 @@ impl Render for StudyAgentsDialog {
                         )
                         .on_click(cx.listener(|this, _, _, cx| this.refresh_profiles(cx))),
                     )
-                    .child(
-                        ds::action(
-                            "study-role-add",
-                            "add",
-                            i18n::action("study.agent.add"),
-                            true,
-                        )
-                        .when(!editable, |d| d.opacity(0.45))
-                        .on_click(cx.listener(move |this, _, window, cx| {
-                            if editable {
-                                this.edit(None, window, cx);
-                            }
-                        })),
-                    ),
             )
             .children(
                 self.registry
