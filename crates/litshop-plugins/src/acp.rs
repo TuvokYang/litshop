@@ -134,6 +134,7 @@ pub struct AcpSessionSetup {
     guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     session_guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     lifecycle_renewal:Option<Arc<dyn Fn()->Result<()>+Send+Sync>>,
+    pub(crate) task_attempt:Option<crate::agent_loop::TaskAttemptBinding>,
     pub(crate) project_launch:Option<crate::turn_transcript::TranscriptScope>,
     pub(crate) native_loop:Option<Arc<dyn NativeLoopHost>>,
     pub(crate) xml_catalog:Option<(std::collections::BTreeSet<String>,bool)>,
@@ -150,7 +151,7 @@ impl AcpSessionSetup {
                 "Invalid bounded research prompt"
             );
         }
-        Ok(Self { native, system_prompt, guard: None, session_guard: None, lifecycle_renewal:None,xml_catalog:None,native_loop:None,project_launch:None })
+        Ok(Self { native, system_prompt, guard: None, session_guard: None, lifecycle_renewal:None,xml_catalog:None,native_loop:None,project_launch:None,task_attempt:None })
     }
 
     /// Bind an app-launched research conversation before any process spawn.
@@ -159,6 +160,12 @@ impl AcpSessionSetup {
         let scope=crate::turn_transcript::TranscriptScope{project_id:Some(project_id.to_owned()),project_revision:Some(project_revision),task_id:None,task_attempt_id:None};
         scope.validate()?;ensure!(self.project_launch.as_ref().is_none_or(|p|*p==scope),"Project launch already bound");
         self.project_launch=Some(scope);Ok(self)
+    }
+    /// Scheduler binds the exact durable task attempt before any child launch.
+    pub fn for_task(mut self,attempt:crate::agent_loop::TaskAttemptBinding)->Result<Self>{
+        self=self.for_project(&attempt.project_id,attempt.project_revision)?;
+        ensure!(attempt.task_revision>0&&uuid::Uuid::parse_str(&attempt.run_id).is_ok()&&uuid::Uuid::parse_str(&attempt.task_id).is_ok(),"Invalid task attempt");
+        self.task_attempt=Some(attempt);Ok(self)
     }
     /// The host explicitly selects XML at launch. A system prompt or provider
     /// output that merely contains XML never enables this mode.

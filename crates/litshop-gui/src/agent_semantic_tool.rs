@@ -5,14 +5,7 @@ use litshop_plugins::lifecycle_wire::{self, LifecycleCall, CompletionOutcome};
 
 /// Only these launch-reviewed local disclosures can use the same consent
 /// as native transport. Unknown/future names and all external actions fail closed.
-pub(super) fn session_read(name: &str) -> bool {
-    matches!(name, "search_library" | "get_item" | "get_citation_metadata" |
-        "list_item_children" | "get_study_project" | "get_study_reference" |
-        "list_study_references" | "get_study_task" | "list_study_tasks")
-}
-pub(super) fn session_control(name: &str) -> bool {
-    matches!(name, "phase_report" | "complete" | "ask_question")
-}
+pub(super) use litshop_plugins::research_xml::{session_read,session_control};
 pub(super) fn covered(name: &str) -> bool { session_read(name) || session_control(name) }
 
 /// Ordinary text remains readable; don't let bidi controls or literal escape

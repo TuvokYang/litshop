@@ -179,13 +179,13 @@ fn selectable_tools(profile: &AgentProfile) -> Vec<SelectableTool> {
                 write: true,
             }),
     );
-    rows.retain(|r| ceiling.contains(r.name) && profile.allows_research(r.write, false, false));
+    rows.retain(|r| ceiling.contains(r.name) && profile.allows_research(r.write, study_runner::scheduled_xml(profile), false)&&(!study_runner::scheduled_xml(profile)||study_runner::scheduled_xml_tool(r.name)));
     rows
 }
 fn role_tools(profile:&AgentProfile,role:Option<&StudyAgentBinding>)->Vec<SelectableTool>{
     let mut rows=selectable_tools(profile);
     if role.is_some_and(|r|!r.retired&&r.role==litshop_research::study_project::StudyAgentRole::Coordinator) &&
-        profile.tool_ceiling().contains(litshop_plugins::todo_wire::DELEGATE) && profile.allows_research(true,false,false) {
+        !study_runner::scheduled_xml(profile)&&profile.tool_ceiling().contains(litshop_plugins::todo_wire::DELEGATE) && profile.allows_research(true,false,false) {
         rows.push(SelectableTool{name:litshop_plugins::todo_wire::DELEGATE,domain:GrantDomain::Project,write:true});
     }
     rows
@@ -229,7 +229,7 @@ fn grant_options(form: &TaskGrantForm) -> Result<(ResearchMode, ResearchScopeCho
         );
     }
     Ok((
-        if write {
+        if study_runner::scheduled_xml(&form.profile){ResearchMode::XmlRead}else if write {
             ResearchMode::NativeWrite
         } else {
             ResearchMode::NativeRead
@@ -1018,13 +1018,14 @@ impl AgentWindow {
                 })();
                 let _ = tx.send(result);
             })?;
+        let lifecycle=state.lifecycle_control||study_runner::scheduled_xml(&profile);
         state.pending = Some(PendingReview {
             task_id: id,
             revision,
             profile,
             role,
             profile_auth: state.profile_auth,
-            lifecycle:state.lifecycle_control,
+            lifecycle,
             rx,
         });
         Ok(())
@@ -2299,12 +2300,13 @@ fn attempt_review_rows(r: &StudyAttemptReview) -> Vec<(bool, String)> {
         ),
     );
     if let Some(scope) = r.research() {
-        add("study.task.system-instructions", scope.system_prompt);
+        if !study_runner::scheduled_xml(profile){add("study.task.system-instructions", &scope.system_prompt);}
         add(
             "study.task.tool-definitions",
             &serde_json::to_string_pretty(&scope.definitions).unwrap_or_default(),
         );
     }
+    if let Ok(Some(prompt))=r.xml_system_prompt(){add("study.task.system-instructions",&prompt);}
     if let Some(definitions)=r.lifecycle_definitions(){
         add("study.task.lifecycle",&serde_json::to_string_pretty(definitions).unwrap_or_default());
     }

@@ -7,6 +7,7 @@ use std::{collections::BTreeSet,time::Instant};
 pub(super) struct SessionLoop {
     pub(super) boundary:Option<u64>,
     protocol:LoopProtocol,
+    task_attempt:Option<crate::agent_loop::TaskAttemptBinding>,
     catalog:Option<(BTreeSet<String>,bool)>,
     live:Option<Arc<dyn Fn()->bool+Send+Sync>>,
     machine:Option<LoopMachine>,
@@ -17,10 +18,10 @@ pub(super) struct SessionLoop {
     awaiting_worker:bool,
 }
 impl SessionLoop {
-    pub(super) fn new(catalog:Option<(BTreeSet<String>,bool)>,native:Option<BTreeSet<String>>,live:Option<Arc<dyn Fn()->bool+Send+Sync>>)->Self{
+    pub(super) fn new(catalog:Option<(BTreeSet<String>,bool)>,native:Option<BTreeSet<String>>,task_attempt:Option<crate::agent_loop::TaskAttemptBinding>,live:Option<Arc<dyn Fn()->bool+Send+Sync>>)->Self{
         let protocol=if native.is_some(){LoopProtocol::Native}else{LoopProtocol::Xml};
         let catalog=native.map(|n|{let required=n.contains("complete");(n,required)}).or(catalog);
-        Self{boundary:None,protocol,catalog,live,machine:None,provider:None,review:None,disclosure:None,receipt:None,awaiting_worker:false}
+        Self{boundary:None,protocol,task_attempt,catalog,live,machine:None,provider:None,review:None,disclosure:None,receipt:None,awaiting_worker:false}
     }
     pub(super) fn enabled(&self)->bool{self.catalog.is_some()}
     pub(super) fn authorized(&self)->bool{self.live.as_ref().is_none_or(|g|g())}
@@ -60,11 +61,14 @@ impl SessionLoop {
             // Project/scope, provider generation, launch and exact tools are frozen.
             // A missing project here is possible only for low-level callers;
             // task-bound scheduler launches must use their native lifecycle.
-            ensure!(self.protocol!=LoopProtocol::Xml||scope.as_ref().is_none_or(|s|s.task_attempt_id.is_none()),"XML cannot inherit a scheduler attempt");
+            if let Some(task)=&self.task_attempt{
+                ensure!(scope.as_ref().is_some_and(|s|s.project_id.as_deref()==Some(task.project_id.as_str())&&s.project_revision==Some(task.project_revision)&&s.task_id.as_deref()==Some(task.task_id.as_str())&&s.task_attempt_id.as_deref()==Some(task.run_id.as_str())),"Exact task attempt scope changed");
+                ensure!(claim.is_none()&&*requires,"Scheduled task must have exact completion control");
+            }else{ensure!(self.protocol!=LoopProtocol::Xml||scope.as_ref().is_none_or(|s|s.task_attempt_id.is_none()),"XML scheduler requires bound attempt");}
             let binding=LoopBinding{local_id:status.local_id.clone(),session_epoch:status.session_epoch.clone(),profile_id:status.binding.profile_id.clone(),
                 profile_revision:status.binding.profile_revision,config_revision:status.config_revision,protocol:self.protocol,
                 authority_fingerprint:payload_sha256(&serde_json::to_vec(&(&status.binding,scope,&status.session_epoch,tools))?),
-                task_attempt:None,allowed_tools:tools.clone(),requires_completion_report:*requires};
+                task_attempt:self.task_attempt.clone(),allowed_tools:tools.clone(),requires_completion_report:*requires};
             self.machine=Some(LoopMachine::new(binding,LoopPolicy::default(),Instant::now())?);
             self.apply(LoopEvent::Start{turn,origin,input_sha256:payload_sha256(wire.as_bytes()),input_bytes:wire.len()})?;
         }
