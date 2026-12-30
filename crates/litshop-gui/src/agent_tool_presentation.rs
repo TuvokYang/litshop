@@ -47,6 +47,7 @@ pub(super) const TOOLS:&[ToolPresentation]=&[
     tool!("replace_study_reference",Research,"agent.tool.reference-replace","sync"),
     tool!("inspect_study_task_dependencies",Research,"agent.tool.dependencies","list"),
     tool!("list_study_task_checkpoints",Research,"agent.tool.checkpoints","history"),
+    tool!("delegate_study_task",Research,"study.task.delegate","agent"),
     tool!("append_study_task_checkpoint",Research,"agent.tool.checkpoint-add","note"),
     tool!("list_study_tasks",Research,"agent.tool.todo-list","list"),
     tool!("get_study_task",Research,"agent.tool.todo-task","note"),

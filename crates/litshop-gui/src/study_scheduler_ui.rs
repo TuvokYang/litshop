@@ -182,6 +182,14 @@ fn selectable_tools(profile: &AgentProfile) -> Vec<SelectableTool> {
     rows.retain(|r| ceiling.contains(r.name) && profile.allows_research(r.write, false, false));
     rows
 }
+fn role_tools(profile:&AgentProfile,role:Option<&StudyAgentBinding>)->Vec<SelectableTool>{
+    let mut rows=selectable_tools(profile);
+    if role.is_some_and(|r|!r.retired&&r.role==litshop_research::study_project::StudyAgentRole::Coordinator) &&
+        profile.tool_ceiling().contains(litshop_plugins::todo_wire::DELEGATE) && profile.allows_research(true,false,false) {
+        rows.push(SelectableTool{name:litshop_plugins::todo_wire::DELEGATE,domain:GrantDomain::Project,write:true});
+    }
+    rows
+}
 fn attached_ref_ids(snapshot: &ProjectSnapshot) -> BTreeSet<String> {
     snapshot
         .references
@@ -192,7 +200,7 @@ fn attached_ref_ids(snapshot: &ProjectSnapshot) -> BTreeSet<String> {
         .collect()
 }
 fn grant_options(form: &TaskGrantForm) -> Result<(ResearchMode, ResearchScopeChoice, bool)> {
-    let tools = selectable_tools(&form.profile);
+    let tools = role_tools(&form.profile,form.role.as_ref());
     anyhow::ensure!(
         !form.selected_tools.is_empty(),
         i18n::text("study.task.grant-empty")
@@ -897,7 +905,7 @@ impl AgentWindow {
         );
         let profile = state.assigned_profile(&self.registry, role.as_ref())?.clone();
         anyhow::ensure!(
-            !selectable_tools(&profile).is_empty(),
+            !role_tools(&profile,role.as_ref()).is_empty(),
             i18n::text("study.task.grant-unavailable")
         );
         state.grant_form = Some(TaskGrantForm {
@@ -1704,7 +1712,7 @@ impl TaskAttemptDialog {
                 if !f.selected_tools.remove(name) {
                     f.selected_tools.insert(name.into());
                 }
-                if !selectable_tools(&f.profile).iter().any(|r| {
+                if !role_tools(&f.profile,f.role.as_ref()).iter().any(|r| {
                     r.domain == GrantDomain::Literature && f.selected_tools.contains(r.name)
                 }) {
                     f.selected_refs.clear();
@@ -1714,7 +1722,7 @@ impl TaskAttemptDialog {
         });
     }
     fn chooser(&self, form: &TaskGrantForm, cx: &mut Context<Self>) -> Div {
-        let rows = selectable_tools(&form.profile);
+        let rows = role_tools(&form.profile,form.role.as_ref());
         let literature = rows
             .iter()
             .any(|r| r.domain == GrantDomain::Literature && form.selected_tools.contains(r.name));
@@ -2154,6 +2162,7 @@ fn tool_label(name: &str) -> &'static str {
     match name {
         "inspect_study_task_dependencies" => "agent.tool.dependencies",
         "list_study_task_checkpoints" => "agent.tool.checkpoints",
+        "delegate_study_task" => "study.task.delegate",
         "append_study_task_checkpoint" => "agent.tool.checkpoint-add",
         "list_study_tasks" => "agent.tool.todo-list",
         "get_study_task" => "agent.tool.todo-task",

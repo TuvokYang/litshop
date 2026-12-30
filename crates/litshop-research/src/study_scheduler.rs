@@ -401,6 +401,7 @@ enum Action {
         expected: u64,
         spec: TaskSpec,
     },
+    Delegate { id:String, spec:TaskSpec, parent_run:String, agent:TaskAgentChoice },
     Assign { id: String, expected: u64, agent: TaskAgentChoice },
     Claim {
         id: String,
@@ -467,6 +468,7 @@ impl Action {
             Self::Create { .. } => (None, "create"),
             Self::Add { id, .. } => (Some(id), "add"),
             Self::Edit { id, .. } => (Some(id), "edit"),
+            Self::Delegate {id,..} => (Some(id),"delegate"),
             Self::Assign { id, .. } => (Some(id), "assign"),
             Self::Claim { id, .. } => (Some(id), "claim"),
             Self::Running { id, .. } => (Some(id), "running"),
@@ -739,7 +741,7 @@ impl Projection {
         let t=&mut record.timeline;
         t.updated_ms=time;
         match action {
-            Action::Add{..}=>t.created_ms=time,
+            Action::Add{..}|Action::Delegate{..}=>t.created_ms=time,
             Action::Claim{run,..}=>{
                 t.attempt_count+=1;t.claimed_ms=Some(time);t.started_ms=None;t.ended_ms=None;t.last_run=Some(run.clone());t.last_agent=None;
             }
@@ -790,7 +792,17 @@ impl Projection {
                 self.title = title.clone();
                 self.goal = goal.clone();
             }
-            Action::Add { id, spec } => {
+            Action::Add { id, spec } | Action::Delegate { id, spec, .. } => {
+                let assigned=if let Action::Delegate { agent, parent_run, .. }=action {
+                    agent.validate()?;
+                    let parent=spec.parent_id.as_deref().context("Missing parent task")?;
+                    let record=self.attempt(parent,parent_run)?;
+                    ensure!(record.task.status==TaskStatus::Running &&
+                        record.timeline.last_agent.as_ref().and_then(|a|a.role.as_ref()).is_some_and(|r|r.role==crate::study_project::StudyAgentRole::Coordinator),
+                        "Delegation requires the exact running coordinator");
+                    ensure!(agent.binding.is_some(),"Child requires a saved project role");
+                    Some(agent.clone())
+                }else{None};
                 ensure!(
                     valid_id(id)
                         && !self.tasks.contains_key(id)
@@ -812,7 +824,7 @@ impl Projection {
                             last_output: None,
                             active_run: None,
                             blocked_by: vec![],
-                            result_usable:false, assigned_agent:None,
+                            result_usable:false, assigned_agent:assigned,
                         },
                         consumed: vec![],
                         created: seq,
@@ -1877,6 +1889,7 @@ pub(crate) struct StudyScheduleView {
 }
 #[derive(Clone, Debug)]
 pub(crate) enum TodoEdit {
+    Delegate {spec:TaskSpec,agent:TaskAgentChoice,parent_run:String},
     Add(TaskSpec),
     Update {
         id: String,
@@ -2062,6 +2075,7 @@ impl StudyScheduleView {
             "Scheduler revision changed; refresh TODO"
         );
         let action = match edit {
+            TodoEdit::Delegate{spec,agent,parent_run}=>Action::Delegate{id:new_id(),spec,agent,parent_run},
             TodoEdit::Add(spec) => Action::Add { id: new_id(), spec },
             TodoEdit::Update { id, expected, spec } => Action::Edit { id, expected, spec },
             TodoEdit::Invalidate {
@@ -2133,12 +2147,13 @@ impl StudyScheduleView {
             (depends||old.blocked_by!=task.blocked_by||old.status!=task.status||old.result_usable!=task.result_usable).then(||serde_json::json!({"id":task.id,"title":task.title,
                   "depends_on_changed_task":depends,"before_blocked_by":old.blocked_by,"after_blocked_by":task.blocked_by,"before_status":old.status,"after_status":task.status,"before_result_usable":old.result_usable,"after_result_usable":task.result_usable}))
         }).collect::<Vec<_>>();
-        let live_endpoint = if kind == "checkpoint" {
+        let live_endpoint = if matches!(kind,"checkpoint"|"delegate") {
             let route = live_writers().lock().map_err(|_| anyhow!("Scheduler writer registry unavailable"))?
                 .get(&self.binding.root).cloned();
             ensure!(route.as_ref().is_none_or(|e|e.binding == self.binding),"Live scheduler identity changed");
             route
         } else { None };
+        ensure!(kind!="delegate"||live_endpoint.is_some(),"Delegation requires a live study owner");
         let owner = serde_json::json!({"operation":kind,"expected_schedule_revision":self.head.seq,
             "before":before,"after":after,"affected_tasks":affected,"event":serde_json::to_value(&action)?,
             "append_only":true,"does_not_execute_or_retry":true,"writer":if live_endpoint.is_some(){"live_board"}else{"idle"}});
@@ -2162,14 +2177,14 @@ impl StudyScheduleEdit {
     pub(crate) fn owner_scope(&self) -> &Value {
         &self.owner
     }
-    pub(crate) fn is_checkpoint(&self) -> bool {
-        matches!(self.action, Action::Checkpoint { .. })
+    pub(crate) fn supports_live_writer(&self) -> bool {
+        matches!(self.action, Action::Checkpoint { .. }|Action::Delegate {..})
     }
     pub(crate) fn apply_reviewed(mut self, project: &StudyProject, snapshot: &ProjectSnapshot, guard: &dyn Fn() -> bool) -> Result<StudyScheduleCommit> {
         // The route is pinned before the owner reviews the edit; closing
         // that board never silently converts the approval to an idle edit.
         if let Some(endpoint) = self.live_endpoint.take() {
-            ensure!(self.is_checkpoint() && endpoint.binding == self.binding, "Live scheduler identity changed");
+            ensure!(self.supports_live_writer() && endpoint.binding == self.binding, "Live scheduler identity changed");
             return endpoint.submit(self, project.clone(), snapshot.clone(), guard);
         }
         project.with_reviewed_snapshot(snapshot, || self.apply_idle(guard))
@@ -2295,7 +2310,7 @@ impl LiveCheckpointWriter {
             request.replies.try_send(LiveReply::Fence(tx)).is_ok() &&
                 rx.recv_timeout(Duration::from_millis(500)).unwrap_or(false)
         };
-        let result = if request.edit.is_checkpoint() {
+        let result = if request.edit.supports_live_writer() {
             request.project.try_with_reviewed_snapshot(&request.snapshot, || request.edit.apply(store, &guard))
         } else { Err(anyhow!("Live writer accepts only reviewed checkpoints")) };
         let changed = result.is_ok();

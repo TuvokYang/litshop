@@ -9669,6 +9669,7 @@
   "study.chat.move-detail": { "full": "Associate “{chat}” with “{project}”? No tool access is granted and the original record stays unchanged.", "compact": "Associate" },
   "study.agent.purpose": { "full": "Capability and scope", "compact": "Scope" },
   "study.agent.preferred": { "full": "Preferred for this role", "compact": "Preferred" },
+  "study.task.delegate": { "full": "Delegate child task", "compact": "Delegate" },
   "study.agent.role": {
     "full": "Role",
     "compact": "Role"

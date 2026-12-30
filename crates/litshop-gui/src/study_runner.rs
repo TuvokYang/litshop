@@ -66,7 +66,7 @@ fn profile_allows_catalog(launch:&AgentLaunchReview, definitions:&[Value]) -> Re
             "get_citation_metadata"|"export_bibliography"|"list_item_children"|
             "list_study_tasks"|"get_study_task"|"list_study_task_history"|"list_study_task_checkpoints"|"inspect_study_task_dependencies"|
             "list_workspace"|"read_workspace_file"|"list_workspace_transactions"|"verify_workspace_artifact"=>{},
-            "create_workspace_directory"|"write_workspace_file"|"delete_workspace_file"|"restore_workspace_file"|"append_study_task_checkpoint"=>write=true,
+            "create_workspace_directory"|"write_workspace_file"|"delete_workspace_file"|"restore_workspace_file"|"append_study_task_checkpoint"|"delegate_study_task"=>write=true,
             _=>return Err(anyhow!("Tool not supported by the scheduled research adapter")),
         }
     }
@@ -107,7 +107,7 @@ impl ActiveGrant {
     }
     fn stop(&self) { self.gate.store(false,Ordering::Release); }
     fn revoke(&self)->Result<()> { self.stop(); self.lease.revoke() }
-    fn setup(&self, role:Option<ReviewedStudyRole>, executor:Option<ReviewedExecutor>)->Result<AcpSessionSetup>{
+    fn setup(&self, role:Option<ReviewedStudyRole>, executor:Option<ReviewedExecutor>, task:String, run:String)->Result<AcpSessionSetup>{
         let dispatch=self.lease.clone();
         let call_gate=self.gate.clone();
         let native=AcpNativeTools::new_guarded(self.lease.tool_definitions().to_vec(),move|name,args,turn_guard|{
@@ -118,7 +118,10 @@ impl ActiveGrant {
                 &&role.as_ref().is_none_or(ReviewedStudyRole::profile_current)
                 &&executor.as_ref().is_none_or(ReviewedExecutor::profile_current);
             ensure!(guard(),"Scheduled native tool authority revoked");
-            let result=dispatch.call_tool_guarded(name,args,&guard)?;
+            let result=if name==litshop_plugins::todo_wire::DELEGATE {
+                let r=role.as_ref().filter(|r|r.binding.role==StudyAgentRole::Coordinator).context("Only a reviewed coordinator can delegate")?;
+                dispatch.delegate_scheduled(args,&task,&run,&r.candidates,&r.registry_path,&guard)?
+            }else{dispatch.call_tool_guarded(name,args,&guard)?};
             ensure!(guard()&&dispatch.authorized(),"Scheduled native tool authority changed");
             Ok(result)
         })?;
@@ -803,7 +806,7 @@ impl StudyRunner {
             Err(error)=>{s.store.finish(&task.id,&run,TaskStatus::Interrupted,"Reviewed lifecycle authority unavailable; no process started")?;return Err(error);}
         };
         let setup=(||->Result<AcpSessionSetup>{
-            let mut setup=if let Some(grant)=&grant{grant.setup(review.role.clone(),review.executor.clone())?}else{AcpSessionSetup::default()};
+            let mut setup=if let Some(grant)=&grant{grant.setup(review.role.clone(),review.executor.clone(),task.id.clone(),run.clone())?}else{AcpSessionSetup::default()};
             if let Some(role)=review.role.clone(){setup=setup.with_session_authority_guard(move||role.current());}
             if let Some(executor)=review.executor.clone(){setup=setup.with_session_authority_guard(move||executor.current());}
             Ok(setup)

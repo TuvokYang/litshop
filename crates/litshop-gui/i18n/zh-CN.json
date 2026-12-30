@@ -9669,6 +9669,7 @@
   "study.chat.move-detail": { "full": "将「{chat}」关联到「{project}」？不会授予工具权限，也不会改写原始记录。", "compact": "关联" },
   "study.agent.purpose": { "full": "能力与适用范围", "compact": "用途" },
   "study.agent.preferred": { "full": "此角色的首选配置", "compact": "首选" },
+  "study.task.delegate": { "full": "委派研究子任务", "compact": "委派" },
   "study.agent.role": {
     "full": "角色",
     "compact": "角色"

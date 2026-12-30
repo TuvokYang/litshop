@@ -5,7 +5,7 @@ use crate::{
     study_tools::StudyToolLease, study_workspace_tools::StudyWorkspaceToolLease, study_todo_tools::StudyTodoLease, study_reference_tools::StudyReferenceLease,
     NativeResearchLease, public_search::PublicSearchLease, outbound_mcp::OutboundMcpLease, browser_tools::BrowserToolLease,
 };
-use anyhow::{bail, ensure, Result};
+use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
 use std::{collections::BTreeSet,sync::Arc};
 
@@ -304,6 +304,15 @@ impl ResearchSessionLease {
         // evidence write review. Use the explicit owned-turn entry point.
         if name==litshop_plugins::evidence_note_write_wire::TOOL{return Err(litshop_plugins::acp::native_research_denied());}
         self.call_tool_inner(name,args,grant_current,None)
+    }
+
+    /// Host-only: the ACP adapter provides attempt identity and a previously
+    /// reviewed candidate pool; these are never accepted from Agent input.
+    pub fn delegate_scheduled(&self,args:&Value,task:&str,run:&str,candidates:&[crate::study_project::RoleCandidate],
+        registry:&std::path::Path,guard:&dyn Fn()->bool)->Result<Value>{
+        let _dispatch=self.lifecycle.as_ref().map(|l|l.try_dispatch()).transpose()?;
+        ensure!(guard() && self.lifecycle.as_ref().is_none_or(|l|l.may_dispatch()) && self.authorized(),"Delegation unavailable");
+        self.todo.as_ref().context("No task delegation lease")?.delegate(args,task,run,candidates,registry,guard,&||self.authorized())
     }
 
     pub fn call_tool_owned_guarded(&self,name:&str,args:&Value,guard:litshop_plugins::acp::OwnedTurnGuard)->Result<Value>{
