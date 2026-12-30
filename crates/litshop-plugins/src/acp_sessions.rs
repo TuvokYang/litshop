@@ -380,6 +380,7 @@ impl State{
             let Some((first,last))=r.initial_turn.zip(r.final_turn)else{return;};
             let ok=r.queue_may_advance && !self.cancel_requested && !self.status.transcript_persist_failed && self.logical.authorized()
                 && self.logical.config_current(self.status.config_revision);
+            self.logical.boundary=ok.then_some(last);
             let state=if ok{QueueEntryState::Completed{turn:last}}else if matches!(r.reason,TerminalReason::Interrupted|TerminalReason::LocalReferenceCommitted){QueueEntryState::Uncertain{turn:last}}else{QueueEntryState::Stopped{turn:last}};
             if let Some(q)=self.queue.as_mut(){if q.finish_logical(first,last,state,ok).is_err(){self.status.runtime_error=Some("Logical queue receipt unavailable".into());}}
             self.runtime_changed();
@@ -400,6 +401,7 @@ impl State{
         });
         self.status.negotiated=Some(Arc::new(next));
         self.status.config_revision=self.status.config_revision.saturating_add(1);
+        self.logical.revoke();self.publish_logical();
         // Merely changing a display label or available list still invalidates
         // stale menus. An actual selection change additionally invalidates
         // measurements tied to the earlier model/config. Last completed turn
@@ -721,6 +723,7 @@ impl SessionManager{
                         }
                     };
                     if worker_state.lock().unwrap().status.phase==SessionPhase::Closing{break;}
+                    {let mut s=worker_state.lock().unwrap();s.logical.idle_tick();s.publish_logical();}
                     // Consume idle notifications before starting the next
                     // command. Never knowingly send a stale config selection
                     // or interpret queued idle text as the next prompt's text.

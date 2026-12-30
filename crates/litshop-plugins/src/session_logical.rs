@@ -5,6 +5,7 @@ use crate::agent_loop::{payload_sha256,LoopBinding,LoopMachine,LoopPolicy,LoopPr
 use std::{collections::BTreeSet,time::Instant};
 
 pub(super) struct SessionLoop {
+    pub(super) boundary:Option<u64>,
     protocol:LoopProtocol,
     catalog:Option<(BTreeSet<String>,bool)>,
     live:Option<Arc<dyn Fn()->bool+Send+Sync>>,
@@ -19,12 +20,12 @@ impl SessionLoop {
     pub(super) fn new(catalog:Option<(BTreeSet<String>,bool)>,native:Option<BTreeSet<String>>,live:Option<Arc<dyn Fn()->bool+Send+Sync>>)->Self{
         let protocol=if native.is_some(){LoopProtocol::Native}else{LoopProtocol::Xml};
         let catalog=native.map(|n|{let required=n.contains("complete");(n,required)}).or(catalog);
-        Self{protocol,catalog,live,machine:None,provider:None,review:None,disclosure:None,receipt:None,awaiting_worker:false}
+        Self{boundary:None,protocol,catalog,live,machine:None,provider:None,review:None,disclosure:None,receipt:None,awaiting_worker:false}
     }
     pub(super) fn enabled(&self)->bool{self.catalog.is_some()}
     pub(super) fn authorized(&self)->bool{self.live.as_ref().is_none_or(|g|g())}
     pub(super) fn config_current(&self,revision:u64)->bool{self.machine.as_ref().is_some_and(|m|m.binding().config_revision==revision)}
-    pub(super) fn can_advance(&self,turn:u64)->bool{!self.enabled()||self.machine.as_ref().and_then(|m|m.terminal()).is_some_and(|t|t.queue_may_advance&&t.final_turn==Some(turn))}
+    pub(super) fn can_advance(&self,turn:u64)->bool{!self.enabled()||self.boundary==Some(turn)}
     pub(super) fn take_receipt(&mut self)->Option<LoopTerminal>{self.receipt.take()}
     fn apply(&mut self,event:LoopEvent)->Result<Option<LoopPermit>>{
         let m=self.machine.as_mut().context("No reviewed logical attempt")?;
@@ -47,7 +48,7 @@ impl SessionLoop {
     }
     pub(super) fn begin(&mut self,status:&SessionStatus,scope:&Option<TranscriptScope>,turn:u64,wire:&str,claim:Option<&str>,previous:Option<u64>)->Result<()>{
         let Some((tools,requires))=&self.catalog else{ensure!(previous.is_none(),"XML not selected");return Ok(())};
-        ensure!(self.authorized(),"Reviewed XML scope revoked");
+        ensure!(self.authorized(),"Reviewed logical scope revoked");
         if let Some(previous)=previous{
             ensure!(self.config_current(status.config_revision),"Reviewed configuration changed");
             let(ticket,saved)=self.disclosure.as_ref().context("No result approved for disclosure")?;
@@ -67,7 +68,7 @@ impl SessionLoop {
             self.machine=Some(LoopMachine::new(binding,LoopPolicy::default(),Instant::now())?);
             self.apply(LoopEvent::Start{turn,origin,input_sha256:payload_sha256(wire.as_bytes()),input_bytes:wire.len()})?;
         }
-        ensure!(self.provider.as_ref().is_some_and(|(t,_)|*t==turn),"Logical turn refused dispatch");Ok(())
+        ensure!(self.provider.as_ref().is_some_and(|(t,_)|*t==turn),"Logical turn refused dispatch");self.boundary=None;Ok(())
     }
     pub(super) fn claim_provider(&self,turn:u64,wire:&str)->Result<()>{
         if self.enabled(){ensure!(self.authorized(),"Session authority revoked");
@@ -80,6 +81,8 @@ impl SessionLoop {
             let _=self.apply(LoopEvent::StopAcknowledged{uncertain:true});
         }
     }
+    pub(super) fn idle_tick(&mut self){if self.enabled(){let _=self.apply(LoopEvent::Tick);}}
+    pub(super) fn revoke(&mut self){if self.enabled(){let _=self.apply(LoopEvent::AuthorityRevoked);}}
     pub(super) fn stop(&mut self){if self.enabled(){let _=self.apply(LoopEvent::Stop);}}
     pub(super) fn session_ended(&mut self){
         let awaiting_xml=self.awaiting_worker;
