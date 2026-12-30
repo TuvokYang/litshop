@@ -10,6 +10,8 @@ LITSHOP_PREVIEW_ROOT=/absolute/isolated/development-fixture \
 PORT=4173 npm --prefix app/browser-preview run dev
 ```
 
+Managed local tooling may equivalently pass `npm --prefix app/browser-preview run dev -- --host 127.0.0.1 --port 4173 --strictPort`. The port must match `PORT` if both are specified; any other host or port conflict fails closed.
+
 Open the printed `http://127.0.0.1:4173` in a local browser. No public listen, remote origins, CORS, external connections or reverse-proxy trust. Only exact localhost Host and same-origin API requests with `X-Litshop-Preview: 1` are accepted. POST is only selection state: JSON same-origin Origin required. The server serializes bounded read requests and stops the child when closed; no permanent data directories are created by the preview itself.
 
 The source can also run its same-process HTTP + genuine daemon verification using the above fixture and `npm --prefix app/browser-preview test`. The actual test requires nonempty fixture literature and research tasks. Missing fixture configuration skips only that actual test; it does not fabricate a successful preview.

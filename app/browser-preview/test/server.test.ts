@@ -5,8 +5,15 @@ import path from 'node:path';
 import os from 'node:os';
 import http from 'node:http';
 import {openPreview,previewScope} from '../src/server';
+import {launchOptions} from '../src/launch_options';
 const daemon=process.env.LITSHOP_PREVIEW_DAEMON,root=process.env.LITSHOP_PREVIEW_ROOT;
 const assets=path.resolve(__dirname,'../../../ui/webview/dist');
+test('managed strict port arguments honor loopback only and fail conflicts',()=>{
+  assert.deepEqual(launchOptions(['--host','127.0.0.1','--port','3000','--strictPort'],{}),{port:3000});
+  assert.deepEqual(launchOptions([],{PORT:'4174'}),{port:4174});assert.deepEqual(launchOptions(['--port','3000'],{PORT:'3000'}),{port:3000});
+  for(const args of [['--host','0.0.0.0'],['--host','localhost'],['--port','0'],['--port','65536'],['--port','3000','--port','3000'],['--strictPort','--strictPort'],['--host'],['--unknown']])assert.throws(()=>launchOptions(args,{}));
+  assert.throws(()=>launchOptions(['--port','3000'],{PORT:'4173'}));
+});
 test('explicit marked fixture is mandatory; invalid markers never start a daemon',async()=>{
   const fixture=await mkdtemp(path.join(os.tmpdir(),'litshop-preview-invalid-'));
   try{await mkdir(path.join(fixture,'library'));await assert.rejects(previewScope(fixture,'/unknown/litshopd'));
