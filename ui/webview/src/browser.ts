@@ -4,7 +4,7 @@ import {LibraryView} from './library-view.js';
 import {matchLibraryIntent,type LibrarySnapshot,type LibraryIntent,type LibraryItemSummary} from './library-contracts.js';
 import {ResearchView} from './research-view.js';
 import type {CommandEnvelope,ResearchSnapshot} from './contracts.js';
-import {BrowserReadHost,type BrowserCapabilities,type LibraryPage,type ProjectPage,type ResearchProject} from './browser-host.js';
+import {BrowserReadHost,previewErrorCategory,type BrowserCapabilities,type LibraryPage,type ProjectPage,type ResearchProject} from './browser-host.js';
 type Mode='library'|'research';
 const el=<K extends keyof HTMLElementTagNameMap>(tag:K,cls='',text?:string)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n};
 const button=(text:string,action:()=>void,cls='')=>{const b=el('button',cls,text);b.type='button';b.onclick=action;return b};
@@ -12,8 +12,11 @@ class BrowserWorkbench{
  private caps?:BrowserCapabilities;
  private mode?:Mode;
  private active?:AbortController;
+ private shell=el('div','browser-shell');
  private nav=el('nav','browser-nav');
+ private sidebar=el('aside','browser-sidebar');
  private tree=el('div','browser-tree');
+ private expanded=true;
  private content=el('main','browser-content');
  private status=el('div','browser-status');
  private libraryView?:LibraryView;
@@ -26,23 +29,28 @@ class BrowserWorkbench{
  private researchSnapshot?:ResearchSnapshot;
  private revision=0;
  constructor(root:HTMLElement,private readonly backend:BrowserReadHost){
-  const shell=el('div','browser-shell');const side=el('aside','browser-sidebar');side.append(this.nav,this.tree);
+  const header=el('header','browser-header');const mark=el('div','browser-mark');mark.append(this.glyph('app-mark'));header.append(mark);
   this.status.setAttribute('role','status');this.status.hidden=true;
-  const surface=el('div','browser-surface');surface.append(this.status,this.content);shell.append(side,surface);root.replaceChildren(shell);this.renderNav();
+  const surface=el('div','browser-surface');surface.append(this.status,this.content);this.sidebar.append(this.tree);const body=el('div','browser-workbench-body');body.append(this.nav,this.sidebar,surface);
+  this.shell.append(header,body);root.replaceChildren(this.shell);this.renderNav();
  }
+ private glyph(name:string){const image=el('img','browser-glyph');image.src=new URL('icons/'+name+'.svg',import.meta.url).href;image.alt='';image.setAttribute('aria-hidden','true');return image}
  private renderNav(){
-  this.nav.replaceChildren();for(const [mode,label] of [['library','文献'],['research','研究']] as const){const b=button(label,()=>void this.switchMode(mode),'browser-nav-item');b.classList.toggle('active',mode===this.mode);b.setAttribute('aria-current',mode===this.mode?'page':'false');this.nav.append(b)}
+  this.shell.dataset.mode=this.mode??'library';this.nav.replaceChildren();this.nav.setAttribute('aria-label','工作台');
+  for(const [mode,label] of [['library','文献'],['research','研究']] as const){
+   const b=button('',()=>void this.switchMode(mode),'browser-nav-item');b.append(this.glyph(mode));b.title=label;b.setAttribute('aria-label',label);b.classList.toggle('active',mode===this.mode);b.setAttribute('aria-current',mode===this.mode?'page':'false');this.nav.append(b);
+  }
  }
  private current(controller:AbortController){return this.active===controller&&!controller.signal.aborted}
  private showError(){this.status.textContent='连接失败';this.status.hidden=false}
  private resetError(){this.status.hidden=true;this.status.textContent=''}
  private async work(operation:(signal:AbortSignal,controller:AbortController)=>Promise<void>){
   this.active?.abort();const c=new AbortController();this.active=c;this.resetError();
-  try{await operation(c.signal,c)}catch{if(this.current(c))this.showError()}
+  try{await operation(c.signal,c)}catch(error){if(this.current(c)){console.warn('[litshop-preview]',previewErrorCategory(error));this.showError()}}
  }
  async switchMode(mode:Mode){
   const previous=this.mode;
-  this.mode=mode;this.renderNav();this.tree.replaceChildren();this.content.replaceChildren();
+  this.mode=mode;this.expanded=true;this.renderNav();this.tree.replaceChildren();this.content.replaceChildren();
   this.librarySnapshot=undefined;this.project=undefined;this.projectSnapshot=undefined;this.researchSnapshot=undefined;this.libraryPage=undefined;this.projectPage=undefined;
   this.libraryView=mode==='library'?new LibraryView(this.content,{send:intent=>this.onLibraryIntent(intent)}):undefined;
   this.researchView=mode==='research'?new ResearchView(this.content,{send:intent=>this.onResearchIntent(intent)}):undefined;
@@ -63,7 +71,8 @@ class BrowserWorkbench{
   if(!this.libraryView.applyHostMessage({version:1,type:'library.snapshot',snapshot}))throw new Error('Invalid library projection');this.librarySnapshot=snapshot;
   // The bridge exposes the first bounded page only; don't pretend there is a
   // working next-page operation. Indicate additional records without a button.
-  this.tree.replaceChildren();if(this.libraryPage.hasMore){const note=el('small','browser-truncated','…');note.title='仅显示已加载文献';this.tree.append(note)}
+  this.tree.replaceChildren();const all=button('我的文献',()=>void this.switchMode('library'),'browser-all-library');all.classList.add('selected');this.tree.append(all);
+  if(this.libraryPage.hasMore){const note=el('small','browser-truncated','…');note.title='仅显示已加载文献';this.tree.append(note)}
  }
  private async fetchLibraryItem(item:LibraryItemSummary,signal:AbortSignal,c:AbortController){
   const message=await this.backend.selectItem(item,signal);if(!this.current(c))return;
@@ -77,16 +86,26 @@ class BrowserWorkbench{
  }
  private renderResearchTree(){
   this.tree.replaceChildren();if(!this.projectPage)return;
+  this.tree.append(el('div','browser-research-heading','研究'));
   const projectRows=this.projectPage.projects;
   for(const p of projectRows){
-   const active=p.id===this.project?.id;
-   const row=this.caps?.researchProgress?button(p.name,()=>void this.selectProject(p),'browser-tree-row'):el('div','browser-tree-row static',p.name);
-   row.title=p.name;row.classList.toggle('selected',active&&this.researchSnapshot?.taskId===p.id);this.tree.append(row);
-   if(active&&this.projectSnapshot?.progress?.tasks){
+   const active=p.id===this.project?.id;const expanded=active&&this.expanded;
+   const row=el('div','browser-project-row');row.classList.toggle('selected',active);
+   if(this.caps?.researchProgress){
+    const toggle=button('',()=>{if(active){this.expanded=!this.expanded;this.renderResearchTree()}else void this.selectProject(p)},'browser-tree-toggle');
+    toggle.append(this.glyph(expanded?'chevron-down':'chevron-right'));toggle.title=expanded?'折叠':'展开';toggle.setAttribute('aria-label',toggle.title+' '+p.name);toggle.setAttribute('aria-expanded',String(expanded));row.append(toggle);
+   }
+   const item=this.caps?.researchProgress?button('',()=>void this.selectProject(p),'browser-tree-row'):el('div','browser-tree-row static');
+   item.title=p.name;item.append(this.glyph('folder'),el('span','browser-row-title',p.name));
+   if(active&&this.projectSnapshot?.progress){const counts=this.projectSnapshot.progress.taskCounts;item.append(el('small','browser-count',counts.done+'/'+counts.total))}row.append(item);this.tree.append(row);
+   if(expanded&&this.projectSnapshot?.progress?.tasks){
     const tasks=this.projectSnapshot.progress.tasks,ids=new Map(tasks.map(t=>[t.id,t]));const emitted=new Set<string>();
     const emit=(id:string,depth:number)=>{const task=ids.get(id);if(!task||emitted.has(id))return;emitted.add(id);
-     const item=this.projectSnapshot?.progress?.canSelectTask?button(task.title,()=>void this.selectTask(p,task.id),'browser-tree-row task'):el('div','browser-tree-row task static',task.title);
-     item.style.paddingInlineStart=(18+Math.min(depth,6)*10)+'px';item.title=task.title;item.classList.toggle('selected',this.researchSnapshot?.taskId===task.id);this.tree.append(item);
+     const item=this.projectSnapshot?.progress?.canSelectTask?button('',()=>void this.selectTask(p,task.id),'browser-tree-row task'):el('div','browser-tree-row task static');
+     item.style.paddingInlineStart=(16+Math.min(depth,6)*10)+'px';item.title=task.title;item.classList.toggle('selected',this.researchSnapshot?.taskId===task.id);
+     const status=el('span','browser-task-status status-'+task.status);status.title=task.status;item.append(status);
+     if(task.actualAgent?.role)item.append(this.glyph('agent-'+task.actualAgent.role));
+     item.append(el('span','browser-row-title',task.title),el('small','browser-count',task.todoCounts.done+'/'+task.todoCounts.total));this.tree.append(item);
      for(const child of tasks)if(child.parentId===id)emit(child.id,depth+1);
     };
     for(const task of tasks)if(!task.parentId||!ids.has(task.parentId))emit(task.id,0);for(const task of tasks)emit(task.id,0);
@@ -107,7 +126,7 @@ class BrowserWorkbench{
   if(this.mode!=='research'||!this.caps?.researchProgress||!this.projectPage?.projects.some(p=>p.id===project.id&&p.generation===project.generation))return;
   await this.work(async(signal,c)=>{
    const snapshot=await this.backend.selectProject(project,signal);if(!this.current(c))return;
-   this.project=project;this.projectSnapshot=snapshot;this.publishResearch(snapshot);
+   this.project=project;this.expanded=true;this.projectSnapshot=snapshot;this.publishResearch(snapshot);
   });
  }
  private async selectTask(project:ResearchProject,taskId:string){

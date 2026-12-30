@@ -28,6 +28,7 @@ body{display:flex;flex-direction:column}
 .progress-label{display:flex;align-items:center;gap:6px;overflow-wrap:anywhere}
 .progress-table .active-time{text-align:right;color:var(--muted)}
 .progress-table .todo-invalidated .progress-text{text-decoration:line-through;color:var(--muted)}
+.research-view .progress-table .todo-invalidated .todo-dot{background:var(--muted)}
 .progress-table .todo-running .todo-dot{background:#39805b}
 .progress-table .todo-failed .todo-dot{background:var(--danger)}
 .progress-table .todo-pending .todo-dot{background:var(--warn)}
@@ -108,3 +109,8 @@ body{display:flex;flex-direction:column}
 .research-view .composer-toolbar .narrow-value .glyph{width:16px;height:16px}
 .research-view .composer-authority .policy-shield .glyph{width:14px;height:14px}
 .research-view .composer-authority .policy-chevron .glyph{width:12px;height:12px}
+/* Real table cells must not inherit the old gallery's inline time-chip layout.
+   Keep legacy div-based overlay unchanged: this is scoped to actual table td. */
+.research-view .progress-table{table-layout:auto;min-width:0}
+.research-view .progress-table td.active-time{display:table-cell;min-width:0;margin-left:0;white-space:nowrap;vertical-align:middle;text-align:right}
+.research-view .progress-table .progress-text{min-width:0;overflow-wrap:anywhere}

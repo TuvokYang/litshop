@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
-import {decodeLibraryHostMessage,metadataRows,writableFields,matchLibraryIntent,isItemRevision} from '../dist/library-contracts.js';
+import {decodeLibraryHostMessage,metadataRows,writableFields,matchLibraryIntent,isItemRevision,displayItemType} from '../dist/library-contracts.js';
 const item={id:'321e1794-9eeb-4f19-b41a-1aa1ac00c498',title:'Article',revision:'18446744073709551615'};
 const detail={summary:item,creators:['Author'],date:'2026',attachments:2,notes:1,annotations:0,manifestSha256:'a'.repeat(64),editable:{title:item.title,creators:['Author'],date:'2026',tags:['Research'],collections:[],doi:''}};
 const state={viewRevision:2,locale:'en-US',mode:'list_detail',items:[item],selectedItemId:item.id,detail:{...detail,doi:''},canSelect:true,canSearch:true,hasMore:false,canReviewMetadata:true};
@@ -35,4 +35,11 @@ test('production library view has no fixture or direct filesystem/network openin
  const script=await readFile(new URL('../dist/library-index.js',import.meta.url),'utf8');const html=await readFile(new URL('../dist/library.html',import.meta.url),'utf8');const preview=await readFile(new URL('../dist/library-preview.html',import.meta.url),'utf8');
  assert.ok(!script.includes('preview')&&!html.includes('library-preview.js'));
  assert.ok(html.includes("connect-src 'none'")&&preview.includes('合成测试数据')&&preview.includes('library-preview.js'));
+});
+
+test('native exact item-type labels localize presentation only',()=>{
+ assert.equal(displayItemType('journalArticle','zh-CN'),'期刊论文');assert.equal(displayItemType('article-journal','en-US'),'Journal article');
+ assert.equal(displayItemType('researchResult','zh-CN'),'研究成果');assert.equal(displayItemType('researchResult','en-US'),'Research results');
+ assert.equal(displayItemType('conferencePaper','zh-CN'),'会议论文');assert.equal(displayItemType('unmappedCustomType','zh-CN'),'unmappedCustomType');
+ const d={summary:item,creators:[],itemType:'journalArticle',attachments:0,notes:0,annotations:0};assert.equal(metadataRows(d).find(r=>r.field==='itemType').value,'journalArticle');
 });

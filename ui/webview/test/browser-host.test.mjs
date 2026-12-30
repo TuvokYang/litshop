@@ -2,7 +2,7 @@ import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
 import {BrowserReadHost} from '../dist/browser-host.js';
-import {formatBalance,toolbarStatistics} from '../dist/contracts.js';
+import {formatBalance,toolbarStatistics,progressLabels} from '../dist/contracts.js';
 const id='321e1794-9eeb-4f19-b41a-1aa1ac00c498';
 const taskId='321e1794-9eeb-4f19-b41a-1aa1ac00c499';
 const summary={id,title:'Actual typed record',revision:'18446744073709551615'};
@@ -33,4 +33,14 @@ test('toolbar labels use actual cumulative counters and current TPS; no guessed 
  assert.equal(toolbarStatistics({rounds:8,toolCalls:12,currentTps:42.12},'en-US'),'Turns 8 · Tools 12 · Speed 42.12 TPS');
  assert.equal(toolbarStatistics({averageTps:42.12}),'');
  assert.equal(formatBalance(12.34,'CNY'),'￥12.34');assert.equal(formatBalance(12.3,'USD'),'$12.30');assert.equal(formatBalance(12,'CRD'),undefined);
+});
+test('default browser fetch retains its native global receiver',async()=>{
+ const original=globalThis.fetch;let actualCall=false;
+ globalThis.fetch=function(url,options){assert.equal(this,globalThis);assert.equal(url,'/api/preview/capabilities');assert.equal(options.headers['X-Litshop-Preview'],'1');actualCall=true;return Promise.resolve(Response.json({version:1,readOnly:true,library:true,researchProgress:false}))};
+ try{assert.equal((await new BrowserReadHost().capabilities()).researchProgress,false);assert.equal(actualCall,true)}finally{globalThis.fetch=original}
+});
+
+test('progress terminology preserves elapsed vs work and uses the requested heading',()=>{
+ assert.deepEqual([progressLabels().table,progressLabels().elapsed,progressLabels().work],['进度表','历时','工作时间']);
+ assert.deepEqual([progressLabels('en-US').table,progressLabels('en-US').elapsed,progressLabels('en-US').work],['Progress table','Elapsed','Work time']);
 });

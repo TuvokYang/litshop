@@ -10,7 +10,7 @@ const temporary=await mkdtemp(path.join(tmpdir(),'litshop-webview-chrome-'));
 const evidence=process.env.EVIDENCE_DIR??temporary;await mkdir(evidence,{recursive:true});
 const port=Number(process.env.TEST_PORT??4176),debug=Number(process.env.CDP_PORT??9241),base='http://127.0.0.1:'+port;
 const server=spawn(process.execPath,['serve.mjs'],{env:{...process.env,PORT:String(port),HOST:'127.0.0.1'},stdio:['ignore','pipe','pipe']});
-let browser,ws,cmd=0,errors=[];
+let browser,ws,cmd=0,errors=[],network=[];
 try{
   for(let i=0;i<50;i++){try{if((await fetch(base+'/preview.html')).ok)break}catch{}await delay(100)}
   assert.ok((await fetch(base+'/preview.html')).ok,'fixture server reachable');
@@ -19,12 +19,12 @@ try{
   for(let i=0;i<100;i++){try{const list=await(await fetch('http://127.0.0.1:'+debug+'/json/list')).json();endpoint=list.find(t=>t.type==='page')?.webSocketDebuggerUrl;if(endpoint)break}catch{}await delay(100)}
   assert.ok(endpoint,'Chromium CDP available');ws=new WebSocket(endpoint);await new Promise((resolve,reject)=>{ws.addEventListener('open',resolve,{once:true});ws.addEventListener('error',reject,{once:true})});
   const pending=new Map();
-  ws.addEventListener('message',event=>{const m=JSON.parse(event.data);if(m.id){const call=pending.get(m.id);pending.delete(m.id);if(m.error)call?.reject(Error(m.error.message));else call?.resolve(m.result)}else if(m.method==='Runtime.exceptionThrown')errors.push(JSON.stringify(m.params.exceptionDetails))});
+  ws.addEventListener('message',event=>{const m=JSON.parse(event.data);if(m.id){const call=pending.get(m.id);pending.delete(m.id);if(m.error)call?.reject(Error(m.error.message));else call?.resolve(m.result)}else if(m.method==='Runtime.exceptionThrown')errors.push(JSON.stringify(m.params.exceptionDetails));else if(m.method==='Network.requestWillBeSent')network.push(m.params.request.url)});
   const call=(method,params={})=>new Promise((resolve,reject)=>{const id=++cmd;pending.set(id,{resolve,reject});ws.send(JSON.stringify({id,method,params}))});
   const evaluate=async(expression)=>{const r=await call('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true});if(r.exceptionDetails)throw Error(JSON.stringify(r.exceptionDetails));return r.result.value};
   const capture=async(name)=>{const png=await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:false});await writeFile(path.join(evidence,name),Buffer.from(png.data,'base64'))};
   const wait=async(expr)=>{for(let i=0;i<80;i++){if(await evaluate(expr))return;await delay(50)}throw Error('Wait failed '+expr)};
-  await call('Page.enable');await call('Runtime.enable');
+  await call('Page.enable');await call('Runtime.enable');await call('Network.enable');
   await call('Emulation.setDeviceMetricsOverride',{width:1140,height:780,deviceScaleFactor:1,mobile:false});
   await call('Page.navigate',{url:base+'/preview.html'});await wait("!!document.querySelector('.composer textarea')");
   const bounds=await evaluate(`(()=>{const c=document.querySelector('.conversation'),u=c.querySelector('[data-kind="coordinator_input"]'),a=c.querySelector('[data-kind="api_result"]'),i=document.querySelector('textarea');return {column:c.clientWidth,user:u.offsetWidth,api:a.offsetWidth,input:i.offsetHeight,fixture:document.body.textContent.includes('合成测试数据')}})()`);
@@ -41,6 +41,9 @@ try{
   await evaluate("document.querySelector('[aria-label=研究进度]').click()");
   await wait("!!document.querySelector('.progress-overlay .progress-table')");
   const overlay=await evaluate("({y:document.querySelector('.composer-shell').getBoundingClientRect().y,rows:document.querySelectorAll('.progress-table tbody tr').length})");
+  const readCells=()=>evaluate("(()=>{const row=document.querySelector('.progress-table tbody tr'),cells=[...row.querySelectorAll('td.active-time')];return cells.map(c=>({display:getComputedStyle(c).display,margin:getComputedStyle(c).marginLeft,minWidth:getComputedStyle(c).minWidth,top:c.getBoundingClientRect().top,rowTop:row.getBoundingClientRect().top,left:c.getBoundingClientRect().left}))})()");
+  const checkCells=cells=>{assert.ok(cells.length>1);assert.ok(cells.every((c,i)=>c.display==='table-cell'&&c.margin==='0px'&&c.minWidth==='0px'&&Math.abs(c.top-c.rowTop)<1&&(!i||c.left>cells[i-1].left)),JSON.stringify(cells))};
+  checkCells(await readCells());
   assert.ok(Math.abs(overlay.y-rect)<1&&overlay.rows===5,JSON.stringify(overlay));await capture('progress.png');
   await evaluate("document.querySelector('[aria-label=研究进度]').click()");
   await evaluate("(()=>{const i=document.querySelector('textarea');i.value='受控验收输入';i.dispatchEvent(new Event('input',{bubbles:true}));document.querySelector('[aria-label=发送]').click()})()");
@@ -59,14 +62,15 @@ try{
   // Actual production class, explicit synthetic host injection in this test only.
   const readonlySnapshot={projectId:'test-project',taskId:'test-project',revision:1,taskTitle:'研究',status:'pending',todos:[{id:'todo-a',title:'核对方法',status:'invalidated',invalidatedMs:2000,effectiveWork:{coverage:'partial',measuredMs:1000,observedIntervals:1,clockEpochs:1,agentTimeUnknown:true}}],messages:[],canSend:false,canStop:false,canAttach:false,queueModes:[],queue:[],attachments:[],progress:{selection:'project',projectTitle:'研究',taskCounts:{done:1,total:2},todoCounts:{done:1,total:4},transcriptAvailable:false,canSelectTask:true,tasks:[{id:'x',title:'子任务',status:'interrupted',todoCounts:{done:1,total:2}}]}};
   assert.equal(await evaluate(`(async()=>{const {ResearchView}=await import('./research-view.js');const root=document.getElementById('workspace');window.testIntents=[];const v=new ResearchView(root,{send:i=>window.testIntents.push(i)});return v.applyHostMessage({version:1,type:'research.snapshot',snapshot:${JSON.stringify(readonlySnapshot)}})})()`),true);
+  checkCells(await readCells());
   const read=await evaluate("({content:document.querySelector('.recorded-progress').textContent,composer:!!document.querySelector('.composer-shell'),messages:document.querySelectorAll('.message').length})");
   assert.equal(await evaluate("document.querySelectorAll('.artifact-receipt-row button').length"),0);
-  assert.ok(read.content.includes('中断')&&read.content.includes('失效')&&read.content.includes('1/4')&&read.content.includes('（部分）')&&!read.composer&&!read.messages,JSON.stringify(read));
+  assert.ok(read.content.includes('进度表')&&read.content.includes('历时')&&read.content.includes('工作时间')&&read.content.includes('中断')&&read.content.includes('失效')&&read.content.includes('1/4')&&read.content.includes('（部分）')&&!read.composer&&!read.messages,JSON.stringify(read));
   await evaluate("document.querySelector('.projection-task-tree button').click()");assert.equal(await evaluate("window.testIntents[0].command.taskId"),'x');await capture('readonly-progress.png');
 
   await call('Page.navigate',{url:base+'/library-preview.html'});await wait("document.querySelectorAll('.lit-row').length===3");
-  const lit=await evaluate("({fields:[...document.querySelectorAll('.shared-library-inspector dt')].map(e=>e.textContent),counts:document.querySelectorAll('.library-count').length,fixture:document.body.textContent.includes('合成测试数据')})");
-  assert.ok(lit.fixture&&lit.counts===3&&lit.fields.includes('DOI')&&!lit.fields.includes('URL')&&!lit.fields.includes('出版物'),JSON.stringify(lit));
+  const lit=await evaluate("({fields:[...document.querySelectorAll('.shared-library-inspector dt')].map(e=>e.textContent),counts:document.querySelectorAll('.library-count').length,values:document.querySelector('.shared-library-inspector dl').textContent,fixture:document.body.textContent.includes('合成测试数据')})");
+  assert.ok(lit.fixture&&lit.counts===3&&lit.values.includes('期刊论文')&&!lit.values.includes('journalArticle')&&lit.fields.includes('DOI')&&!lit.fields.includes('URL')&&!lit.fields.includes('出版物'),JSON.stringify(lit));
   await evaluate("document.querySelector('.library-add-menu>button').click()");await wait("!!document.querySelector('.library-add-menu [role=menuitem]')");
   assert.ok(await evaluate("[...document.querySelectorAll('.library-add-menu [role=menuitem]')].some(e=>e.textContent==='URL')"));
   await evaluate("[...document.querySelectorAll('.library-add-menu [role=menuitem]')].find(e=>e.textContent==='URL').click()");
@@ -76,5 +80,13 @@ try{
   assert.equal(await evaluate("document.querySelectorAll('.library-count').length"),1);await capture('literature.png');
   await call('Page.navigate',{url:base+'/library.html'});await wait("document.readyState==='complete' && document.title==='Litshop'");
   assert.equal(await evaluate("document.querySelector('#workspace').childElementCount"),0);
+  // Static fixture has no backend API; this deliberately checks that actual
+  // browser default fetch sends an HTTP request and gets a non-success HTTP
+  // classification, not Chromium's Illegal invocation before network.
+  await call('Page.navigate',{url:base+'/browser.html'});await wait("!!document.querySelector('.browser-nav-item')");
+  const rail=await evaluate("({header:document.querySelector('.browser-header').getBoundingClientRect().height,rail:document.querySelector('.browser-nav').getBoundingClientRect().width,button:document.querySelector('.browser-nav-item').getBoundingClientRect().width,height:document.querySelector('.browser-nav-item').getBoundingClientRect().height,glyph:document.querySelector('.browser-nav-item img').getBoundingClientRect().width,caption:document.querySelector('.browser-nav-item').textContent})");
+  assert.deepEqual(rail,{header:34,rail:64,button:56,height:52,glyph:20,caption:''});
+  const transportCategory=await evaluate("(async()=>{const {BrowserReadHost,previewErrorCategory}=await import('./browser-host.js');try{await new BrowserReadHost().capabilities();return 'unexpected-success'}catch(e){return previewErrorCategory(e)}})()");
+  assert.equal(transportCategory,'http-unavailable');assert.ok(network.includes(base+'/api/preview/capabilities'));
   assert.ok(!errors.length,errors.join('\n'));console.log(JSON.stringify({desktop:bounds,overlay,narrow,productionEmpty:true,evidence},null,2));
 }finally{try{ws?.close()}catch{};browser?.kill();server.kill();await delay(500);if(evidence!==temporary)await rm(temporary,{recursive:true,force:true})}
