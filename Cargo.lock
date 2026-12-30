@@ -3882,6 +3882,21 @@ dependencies = [
 ]
 
 [[package]]
+name = "litshop-cua"
+version = "0.1.0"
+dependencies = [
+ "anyhow",
+ "async-io",
+ "futures-lite 2.7.0",
+ "png 0.17.16",
+ "serde",
+ "serde_json",
+ "sha2 0.10.9",
+ "uuid",
+ "zbus",
+]
+
+[[package]]
 name = "litshop-external"
 version = "0.1.0"
 dependencies = [
