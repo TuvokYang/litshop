@@ -72,6 +72,7 @@ impl AgentWindow{
                         self.project_ui.reveal_sidebar_project(&target);
                         self.chat_filing.invalidate_list();
                     }
+                    if let Some(c)=self.conversations.get_mut(&id){c.prompt_draft.flush_message_links(&id,&row.body.messages);}
                     self.chat_filing.snapshot.insert(id.clone(),flight.stamp);
                     self.chat_filing.saved.insert(id,row);
                 },
@@ -163,7 +164,7 @@ impl AgentWindow{
         anyhow::ensure!(self.conversation_navigation_enabled()&&!self.closing_conversations.contains(id)&&self.project_ui.contains_sidebar_project(&target),i18n::text("study.stale"));
         let c=self.conversations.get(id).context(i18n::text("study.not-found"))?;
         let queued=self.manager.queue_status(id).is_some_and(|q|q.entries.iter().any(|e|matches!(e.state,Q::Pending|Q::Retained|Q::Dispatching{..}|Q::Uncertain{..})));
-        anyhow::ensure!(!c.busy&&!c.connected&&!queued&&c.xml_worker.is_none()&&c.turn.is_none()&&!self.chat_filing.frozen(id)&&!self.chat_filing.dirty.contains_key(id)&&!self.chat_filing.inflight.contains_key(id),i18n::text("agent.chat.move-idle"));
+        anyhow::ensure!(!c.busy&&!c.connected&&!queued&&!c.prompt_draft.busy&&c.xml_worker.is_none()&&c.turn.is_none()&&!self.chat_filing.frozen(id)&&!self.chat_filing.dirty.contains_key(id)&&!self.chat_filing.inflight.contains_key(id),i18n::text("agent.chat.move-idle"));
         let current=self.chat_filing.saved.get(id).cloned();
         anyhow::ensure!(current.is_some()||c.local_history.is_some(),i18n::text("study.busy"));
         let marker=current.as_ref().map(|r|Stamp::from_body(&r.body)).unwrap_or_default();

@@ -22,6 +22,8 @@ pub const LEFT_WIDTH: f32 = 200.;
 pub const INSPECTOR_WIDTH: f32 = 320.;
 
 const ASSETS: &[(&str, &[u8])] = &[
+    ("lit/icons/at-sign.svg", include_bytes!("design/icons/at-sign.svg")),
+    ("lit/icons/mic.svg", include_bytes!("design/icons/mic.svg")),
     ("lit/icons/agent.svg", include_bytes!("design/icons/agent.svg")),
     ("lit/icons/app-mark.svg", include_bytes!("design/icons/app-mark.svg")),
     ("lit/icons/chat.svg", include_bytes!("design/icons/chat.svg")),
