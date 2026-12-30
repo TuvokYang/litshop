@@ -1,5 +1,6 @@
 import * as vscode from 'vscode';
 import { metadataCopy, MutationDisposition, RecoveryState, RecoveryAction } from './rpc';
+import type { MetadataField } from '../../../ui/webview/src/library-contracts';
 import type { EditableMetadata, MutationReceipt, MutationReview, RecoveryStatus } from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 
 const scalars = [
@@ -59,6 +60,35 @@ export async function editMetadata(initial:EditableMetadata|undefined,title:stri
       if(value!==undefined){const next=metadataCopy({...draft,[k]:{value}});draft[k]=next[k];}
     }
   }
+}
+/** Selected inspector field only. All other typed values, ordering, and
+ * optional-field presence are inherited unchanged from fresh ItemDetail. */
+export async function editMetadataField(initial:EditableMetadata,field:MetadataField,action:'add'|'edit'):Promise<EditableMetadata|undefined>{
+  const draft=metadataCopy(initial);
+  const raw=draft[field],populated=Array.isArray(raw)?raw.some(v=>v.trim().length>0):typeof raw==='string'?raw.trim().length>0:!!raw?.value.trim();
+  if((field==='title'||populated?'edit':'add')!==action)throw Error('Metadata field presence changed');
+  if(field==='title'){
+    const value=await vscode.window.showInputBox({title:'Title',value:draft.title,ignoreFocusOut:true,validateInput:v=>!v||!bounded(v,2048)?'Enter a nonempty trimmed title':undefined});
+    if(value===undefined||value===draft.title)return undefined;
+    return metadataCopy({...draft,title:value});
+  }
+  const list=lists.find(([k])=>k===field);
+  if(list){
+    const key=list[0],before=draft[key],after=await editList(before,list[1]);
+    if(!after||JSON.stringify(before)===JSON.stringify(after))return undefined;
+    return metadataCopy({...draft,[key]:after});
+  }
+  const scalar=scalars.find(([k])=>k===field);
+  if(!scalar)throw Error('Metadata field unsupported');
+  const key=scalar[0],label=scalar[1];
+  if(action==='edit'){
+    const choice=await vscode.window.showQuickPick(['Set value','Clear','Cancel'],{title:label,ignoreFocusOut:true});
+    if(choice==='Clear')return metadataCopy({...draft,[key]:undefined});
+    if(choice!=='Set value')return undefined;
+  }
+  const value=await vscode.window.showInputBox({title:label,value:draft[key]?.value??'',ignoreFocusOut:true,validateInput:v=>!bounded(v)||action==='add'&&!v?'Enter a trimmed value without control characters':undefined});
+  if(value===undefined||value===draft[key]?.value)return undefined;
+  return metadataCopy({...draft,[key]:{value}});
 }
 function section(name:string,m:EditableMetadata|undefined,missing="No previous item"):string[]{
   if(!m)return [name,'  '+missing,''];

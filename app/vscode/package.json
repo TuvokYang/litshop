@@ -10,10 +10,10 @@
   "capabilities": { "untrustedWorkspaces": { "supported": false }, "virtualWorkspaces": { "supported": false } },
   "categories": ["Other"],
   "main": "./dist/extension.js",
-  "activationEvents": ["onView:litshop.library", "onView:litshop.research", "onView:litshop.researchWorkbench", "onCommand:litshop.connect"],
+  "activationEvents": ["onView:litshop.library", "onView:litshop.research", "onView:litshop.researchWorkbench", "onView:litshop.libraryInspector", "onCommand:litshop.connect"],
   "contributes": {
     "viewsContainers": { "activitybar": [{ "id": "litshop", "title": "Litshop", "icon": "media/litshop.svg" }] },
-    "views": { "litshop": [{ "id": "litshop.library", "name": "Literature" }, { "id": "litshop.research", "name": "Research" }, { "id": "litshop.researchWorkbench", "name": "Research Workbench", "type": "webview" }]  },
+    "views": { "litshop": [{ "id": "litshop.library", "name": "Literature" }, { "id": "litshop.libraryInspector", "name": "Literature Details", "type": "webview" }, { "id": "litshop.research", "name": "Research" }, { "id": "litshop.researchWorkbench", "name": "Research Workbench", "type": "webview" }]  },
     "viewsWelcome": [{ "view": "litshop.library", "contents": "No library connected.\n[Connect](command:litshop.connect)", "when": "!litshop.connected" }],
     "commands": [
       { "command": "litshop.connect", "title": "Litshop: Connect", "icon": "$(plug)" },
@@ -25,7 +25,9 @@
       {"command": "litshop.createItem", "title": "Litshop: New Literature", "icon": "$(add)"},
       {"command": "litshop.editItem", "title": "Litshop: Edit Metadata", "icon": "$(edit)"},
       {"command": "litshop.revokeWriter", "title": "Litshop: Revoke Metadata Writer", "icon": "$(lock)"},
-      {"command": "litshop.reconcileMutation", "title": "Litshop: Inspect Metadata Recovery"}
+      {"command": "litshop.reconcileMutation", "title": "Litshop: Inspect Metadata Recovery"},
+      {"command": "litshop.openResearchProgress", "title": "Litshop: Open Research Progress"},
+      {"command": "litshop.openLibraryInspector", "title": "Litshop: Open Literature Details"}
     ],
     "menus": {
       "view/title": [
@@ -48,11 +50,12 @@
         {"command": "litshop.editItem", "when": "false"},
         {"command": "litshop.revokeWriter", "when": "litshop.writer"},
         {"command": "litshop.reconcileMutation", "when": "litshop.writer"},
-        {"command": "litshop.openResearchProgress", "when": "false"}
+        {"command": "litshop.openResearchProgress", "when": "false"},
+        {"command": "litshop.openLibraryInspector", "when": "false"}
       ]
     }
   },
-  "scripts": { "build": "node build.mjs", "typecheck": "tsc -p tsconfig.json", "test": "node build.mjs --test && node --test dist/rpc.test.js dist/recovery_ledger.test.js dist/webview_security.test.js" },
+  "scripts": { "build": "node build.mjs", "typecheck": "tsc -p tsconfig.json", "test": "node build.mjs --test && node --test dist/rpc.test.js dist/recovery_ledger.test.js dist/webview_security.test.js dist/library_inspector.test.js" },
   "dependencies": { "@bufbuild/protobuf": "2.2.5" },
   "devDependencies": { "@types/node": "22.10.0", "@types/vscode": "1.96.0", "esbuild": "0.24.2", "typescript": "5.7.3" }
 }

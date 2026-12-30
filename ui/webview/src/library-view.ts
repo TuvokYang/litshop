@@ -1,0 +1,79 @@
+import {decodeLibraryHostMessage,metadataRows,writableFields,type LibrarySnapshot,type LibraryHost,type LibraryCommand,type MetadataField,type Locale,type LibraryItemDetail} from './library-contracts.js';
+const el=<K extends keyof HTMLElementTagNameMap>(tag:K,cls='',text?:string)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n};
+const btn=(label:string,cls:string,action?:()=>void)=>{const b=el('button',cls,label);b.type='button';if(action)b.onclick=action;return b};
+const labels:Record<Locale,Record<MetadataField,string>&{info:string;add:string;edit:string;attachments:string;notes:string;annotations:string;search:string;more:string}>={
+ 'zh-CN':{title:'标题',creators:'作者',date:'日期',publication:'出版物',itemType:'类型',doi:'DOI',url:'URL',abstractText:'摘要',tags:'标签',collections:'分类',info:'文献信息',add:'添加',edit:'编辑',attachments:'附件',notes:'笔记',annotations:'批注',search:'搜索文献',more:'更多'},
+ 'en-US':{title:'Title',creators:'Authors',date:'Date',publication:'Publication',itemType:'Type',doi:'DOI',url:'URL',abstractText:'Abstract',tags:'Tags',collections:'Collections',info:'Details',add:'Add',edit:'Edit',attachments:'Attachments',notes:'Notes',annotations:'Annotations',search:'Search literature',more:'More'}
+};
+export class LibraryView {
+ private state?:LibrarySnapshot;
+ private request=0;
+ private fieldMenu=false;
+ constructor(private readonly root:HTMLElement,private readonly host:LibraryHost,private readonly iconBase=new URL('icons/',import.meta.url)){}
+ applyHostMessage(raw:unknown):boolean{
+  const message=decodeLibraryHostMessage(raw);if(!message)return false;
+  if(message.type==='library.clear'){this.state=undefined;this.fieldMenu=false;this.root.replaceChildren();return true}
+  if(this.state&&message.snapshot.viewRevision<=this.state.viewRevision)return false;
+  this.state=message.snapshot;this.fieldMenu=false;this.render();return true;
+ }
+ private intent(state:LibrarySnapshot,command:LibraryCommand){
+  if(this.state!==state)return;
+  this.host.send({version:1,type:'library.intent',expectedViewRevision:state.viewRevision,requestId:'library-'+(++this.request),command});
+ }
+ private glyph(name:string){const icon=el('img','library-glyph');icon.alt='';icon.setAttribute('aria-hidden','true');icon.src=new URL(name+'.svg',this.iconBase).href;return icon}
+ private icon(name:string,label:string,action:()=>void){const b=btn('','iconbtn',action);b.title=label;b.setAttribute('aria-label',label);b.append(this.glyph(name));return b}
+ private review(s:LibrarySnapshot,field:MetadataField,action:'add'|'edit'){
+  const d=s.detail;if(!d?.editable||!d.manifestSha256||!s.canReviewMetadata)return;
+  this.fieldMenu=false;
+  this.intent(s,{kind:'review_field',itemId:d.summary.id,expectedRevision:d.summary.revision,expectedManifestSha256:d.manifestSha256,field,action});
+ }
+ private list(s:LibrarySnapshot){
+  const l=labels[s.locale],pane=el('section','lib-table shared-library-list');
+  if(s.canSearch){const form=el('form','lib-tools');const search=el('label','searchbox');search.append(this.glyph('search'));const input=el('input');input.type='search';input.maxLength=1024;input.value=s.query??'';input.placeholder=l.search;input.setAttribute('aria-label',l.search);search.append(input);form.append(search);form.onsubmit=e=>{e.preventDefault();this.intent(s,{kind:'search',query:input.value})};pane.append(form)}
+  const head=el('div','lib-col',l.title);pane.append(head);
+  const rows=el('div','shared-library-rows');rows.setAttribute('role','listbox');rows.setAttribute('aria-label',l.title);
+  for(const item of s.items){
+    const selected=item.id===s.selectedItemId;
+    const row=s.canSelect?btn('','lit-row',()=>this.intent(s,{kind:'select_item',itemId:item.id,expectedRevision:item.revision})):el('div','lit-row');
+    if(selected)row.classList.add('selected');row.setAttribute('role','option');row.setAttribute('aria-selected',String(selected));
+    const title=el('span','row-title');const compound=this.glyph('lit-unit');compound.classList.add('compound');title.append(compound,el('span','library-title',item.title));row.title=item.title;row.append(title);rows.append(row);
+  }
+  pane.append(rows);if(s.hasMore)pane.append(btn(l.more,'ghost library-more',()=>this.intent(s,{kind:'load_more'})));return pane;
+ }
+ private counts(s:LibrarySnapshot,d:LibraryItemDetail){
+  const l=labels[s.locale],box=el('div','library-counts');
+  for(const [count,key,icon] of [[d.attachments,'attachments','attachment'],[d.notes,'notes','note'],[d.annotations,'annotations','highlight']] as const){
+   if(count===0)continue;const item=el('span','library-count');const label=l[key]+' '+count;item.title=label;item.setAttribute('aria-label',label);item.append(this.glyph(icon),el('span','',String(count)));box.append(item);
+  }
+  return box.childElementCount?box:undefined;
+ }
+ private inspector(s:LibrarySnapshot){
+  const l=labels[s.locale],inspector=el('aside','inspector shared-library-inspector');
+  const d=s.detail;if(!d)return inspector;
+  const head=el('div','library-inspector-head');head.append(el('b','',l.info),el('span','spacer'));
+  const capabilities=writableFields(s),missing=capabilities.filter(f=>f.action==='add');
+  if(missing.length){
+   const dropdown=el('div','dropdown library-add-menu');const add=this.icon('add',l.add,()=>{this.fieldMenu=!this.fieldMenu;this.render();if(this.fieldMenu)this.root.querySelector<HTMLButtonElement>('.library-add-menu [role=menuitem]')?.focus()});
+   add.setAttribute('aria-expanded',String(this.fieldMenu));add.setAttribute('aria-haspopup','menu');dropdown.append(add);
+   if(this.fieldMenu){const menu=el('div','popup');menu.setAttribute('role','menu');menu.onkeydown=e=>{if(e.key==='Escape'){e.preventDefault();this.fieldMenu=false;this.render();this.root.querySelector<HTMLButtonElement>('.library-add-menu>button')?.focus()}};
+    for(const option of missing){const action=btn(l[option.field],'ghost',()=>{this.review(s,option.field,'add');if(this.state===s)this.render()});action.setAttribute('role','menuitem');menu.append(action)}
+    dropdown.append(menu);
+   }head.append(dropdown);
+  }
+  inspector.append(head);
+  const dl=el('dl');
+  for(const {field,value} of metadataRows(d)){
+   dl.append(el('dt','',l[field]));const dd=el('dd','library-field');const text=el('span','library-value',Array.isArray(value)?value.join('\n'):value);dd.append(text);
+   if(capabilities.some(c=>c.field===field&&c.action==='edit'))dd.append(this.icon('compose',l.edit+' '+l[field],()=>this.review(s,field,'edit')));dl.append(dd);
+  }
+  inspector.append(dl);const counts=this.counts(s,d);if(counts)inspector.append(counts);return inspector;
+ }
+ private render(){
+  const s=this.state;if(!s)return;
+  const pane=el('div','shared-library-view '+(s.mode==='detail'?'detail-only':'list-detail'));
+  pane.lang=s.locale;
+  if(s.mode==='list_detail')pane.append(this.list(s));
+  if(s.detail)pane.append(this.inspector(s));
+  this.root.replaceChildren(pane);
+ }
+}

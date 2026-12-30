@@ -3,9 +3,12 @@ import {
   ApplicationClient, canonicalScope, canonicalRecoveryProposalDigest, createOperation, editOperation, type MutationOperation, type RecoveryTarget, type Scope, RpcProblem, RecoveryState, RecoveryAction,
 } from './rpc';
 import { currentWorkspace, hostProbe } from './host';
-import { editMetadata, receiptLabel, ReviewDocuments, uncertainReceipt, recoveryActionLabel, recoveryStateLabel } from './metadata_ui';
+import { editMetadata, editMetadataField, receiptLabel, ReviewDocuments, uncertainReceipt, recoveryActionLabel, recoveryStateLabel } from './metadata_ui';
 import { RecoveryLedger, LEDGER_KEY, scopeFingerprint, proposalFingerprint, unresolved, type LedgerEntry } from './recovery_ledger';
 import {SharedResearchViewProvider} from './research_webview';
+import {SharedLibraryInspectorProvider} from './library_inspector_webview';
+import {librarySnapshot,type FieldReview} from './library_inspector_model';
+import {matchLibraryIntent} from '../../../ui/webview/src/library-contracts';
 import { create } from '@bufbuild/protobuf';
 import { ItemDetailSchema, type ItemCursor, type ItemSummary, type ResearchSummary, type MutationReceipt, type MutationReview, type RecoveryReview, type RecoveryStatus } from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 
@@ -108,6 +111,7 @@ class ReadTree implements vscode.TreeDataProvider<Row>, vscode.Disposable {
     if(row.kind==='item'){
       const item=new vscode.TreeItem(safeLabel(row.item.title)||'Untitled',vscode.TreeItemCollapsibleState.Collapsed);
       item.id=`literature:${row.item.id}`;item.contextValue='litshop.item';item.iconPath=new vscode.ThemeIcon('book');item.description=`r${row.item.revision}`;
+      item.command={command:'litshop.openLibraryInspector',title:'Open literature details',arguments:[row]};
       return item;
     }
     if(row.kind==='study'){
@@ -139,6 +143,7 @@ class Workbench implements vscode.Disposable {
   private library:ReadTree;
   private research:ReadTree;
   private sharedResearch:SharedResearchViewProvider;
+  private libraryInspector:SharedLibraryInspectorProvider;
   private disposables:vscode.Disposable[]=[];
   constructor(context:vscode.ExtensionContext){
     // VS Code extension-scoped local state; this key is never registered for settings sync.
@@ -150,7 +155,9 @@ class Workbench implements vscode.Disposable {
     const studyView=vscode.window.createTreeView('litshop.research',{treeDataProvider:this.research});
     this.sharedResearch=new SharedResearchViewProvider(context.extensionUri,()=>this.client);
     const sharedView=vscode.window.registerWebviewViewProvider(SharedResearchViewProvider.viewId,this.sharedResearch,{webviewOptions:{retainContextWhenHidden:false}});
-    this.disposables.push(this.library,this.research,libView,studyView,this.reviewDocs,sharedView,this.sharedResearch);
+    this.libraryInspector=new SharedLibraryInspectorProvider(context.extensionUri,()=>this.client,()=>this.mayReviewMetadata(),(command,revision)=>this.inspectFieldReview(command,revision));
+    const inspector=vscode.window.registerWebviewViewProvider(SharedLibraryInspectorProvider.viewId,this.libraryInspector,{webviewOptions:{retainContextWhenHidden:false}});
+    this.disposables.push(this.library,this.research,libView,studyView,this.reviewDocs,sharedView,this.sharedResearch,inspector,this.libraryInspector);
     const handle=(func:()=>unknown)=>()=>Promise.resolve().then(func).catch(e=>report(userError(e)));
     this.disposables.push(
       vscode.commands.registerCommand('litshop.connect',handle(()=>this.connect(false))),
@@ -160,6 +167,7 @@ class Workbench implements vscode.Disposable {
       vscode.commands.registerCommand('litshop.revokeWriter',handle(()=>this.revoke())),
       vscode.commands.registerCommand('litshop.reconcileMutation',handle(()=>this.reconcile())),
       vscode.commands.registerCommand('litshop.openResearchProgress',(row:unknown)=>this.openResearchProgress(row).catch(e=>report(userError(e)))),
+      vscode.commands.registerCommand('litshop.openLibraryInspector',(row:unknown)=>this.openLibraryInspector(row).catch(e=>report(userError(e)))),
       vscode.commands.registerCommand('litshop.disconnect',handle(()=>this.disconnect())),
       vscode.commands.registerCommand('litshop.refresh',handle(()=>this.refresh())),
       vscode.commands.registerCommand('litshop.search',handle(()=>this.search())),
@@ -171,7 +179,33 @@ class Workbench implements vscode.Disposable {
     );
     context.subscriptions.push(this);
   }
-  private refresh(){this.library.reset();this.research.reset();this.sharedResearch.reset();}
+  private refresh(){this.library.reset();this.research.reset();this.sharedResearch.reset();void this.libraryInspector.refresh();}
+  private mayReviewMetadata(){
+    return !!this.client?.canWrite&&!!this.scope&&!this.operationBusy&&this.ledger.valid&&!this.ledger.forScope(scopeFingerprint(this.scope)).some(unresolved);
+  }
+  private async openLibraryInspector(row:unknown){
+    const item=this.library.currentItem(row);
+    if(!item||!this.client||this.client.isClosed)throw new RpcProblem('Choose a current literature item');
+    void vscode.commands.executeCommand(SharedLibraryInspectorProvider.viewId+".focus");
+    await this.libraryInspector.select(item);
+  }
+  private async inspectFieldReview(command:FieldReview,viewRevision:number){
+    const {client,scope}=this.activeWriter();
+    if(!this.mayReviewMetadata()||!this.libraryInspector.matches(client,command,viewRevision))throw new RpcProblem('Metadata item or review scope changed');
+    this.operationBusy=true;
+    try{
+      // Presentation-bound intent is not a grant. Re-get exact typed metadata
+      // from the same writer and check both full manifest digest and revision.
+      const detail=await client.get(command.itemId);
+      if(detail.summary?.id!==command.itemId||detail.summary.revision.toString()!==command.expectedRevision||
+         detail.manifestSha256!==command.expectedManifestSha256||!detail.editable)throw new RpcProblem('Item changed; inspect its fresh metadata first');
+      const exact=librarySnapshot(detail,viewRevision,this.libraryInspector.locale,true,true);
+      if(!matchLibraryIntent(exact,{version:1,type:'library.intent',expectedViewRevision:viewRevision,requestId:'native-recheck',command}))throw new RpcProblem('Metadata field availability changed');
+      const after=await editMetadataField(detail.editable,command.field,command.action);
+      if(!after||this.client!==client||!client.canWrite||!this.libraryInspector.matches(client,command,viewRevision))return;
+      await this.reviewAndCommit(client,scope,editOperation(detail,after));
+    }finally{this.operationBusy=false;await this.pendingContext();await this.libraryInspector.refresh();}
+  }
   private async openResearchProgress(row:unknown){
     const project=this.research.currentStudy(row);
     if(!project||!this.client?.canReadProgress)throw new RpcProblem("Choose a current research project with progress read capability");
@@ -256,7 +290,7 @@ class Workbench implements vscode.Disposable {
             this.record(event.receipt);
             if(this.scope&&this.ledger.valid){try{await this.ledger.observe(scopeFingerprint(this.scope),event.receipt);}catch{this.warnLedger();}}
           }
-          if(page.resetRequired||page.events.length)this.library.reset();
+          if(page.resetRequired||page.events.length){this.library.reset();void this.libraryInspector.refresh();}
         }
       }catch{
         if(this.client===client){
@@ -302,7 +336,7 @@ class Workbench implements vscode.Disposable {
       if(!after||this.client!==client||!client.canWrite)return;
       const operation=detail?editOperation(detail,after):createOperation(after);
       await this.reviewAndCommit(client,scope,operation);
-    }finally{this.operationBusy=false;await this.pendingContext();}
+    }finally{this.operationBusy=false;await this.pendingContext();void this.libraryInspector.refresh();}
   }
   private async reviewAndCommit(client:ApplicationClient,scope:Scope,operation:MutationOperation){
     let review:MutationReview|undefined;
@@ -342,7 +376,7 @@ class Workbench implements vscode.Disposable {
     this.record(receipt);
     if(this.ledger.valid){try{await this.ledger.observe(scopeFingerprint(scope),receipt);}catch{this.warnLedger();}}
     this.uncertain=uncertainReceipt(receipt)?{scope,operation}:undefined;
-    this.library.reset();
+    this.library.reset();void this.libraryInspector.refresh();
     if(this.uncertain)void vscode.window.showWarningMessage(receiptLabel(receipt));
     else void vscode.window.showInformationMessage(receiptLabel(receipt));
   }
@@ -471,7 +505,7 @@ class Workbench implements vscode.Disposable {
         return;
       }
       await this.inspectAndRecover(client,scope,selected.record);
-    }finally{this.operationBusy=false;await this.pendingContext();}
+    }finally{this.operationBusy=false;await this.pendingContext();void this.libraryInspector.refresh();}
   }
   private async revoke(){
     const {client}=this.activeWriter();
@@ -479,7 +513,7 @@ class Workbench implements vscode.Disposable {
     if(confirm!=='Revoke'||this.client!==client)return;
     this.operationBusy=true;
     try{this.stopEvents();await client.revokeWriter();}
-    finally{this.operationBusy=false;await vscode.commands.executeCommand('setContext','litshop.writer',false);this.library.reset();}
+    finally{this.operationBusy=false;await vscode.commands.executeCommand('setContext','litshop.writer',false);this.library.reset();void this.libraryInspector.refresh();}
   }
   async disconnect(){
     this.connectAbort?.abort();
