@@ -49,5 +49,12 @@ try{
   assert.ok(narrow.scrollWidth<=narrow.width&&narrow.shell<=narrow.width&&narrow.input>=72,JSON.stringify(narrow));await capture('narrow.png');
   await call('Page.navigate',{url:base+'/index.html'});await wait("document.readyState==='complete' && document.title==='Litshop'");
   assert.equal(await evaluate("document.querySelector('#workspace').childElementCount"),0);
+  // Actual production class, explicit synthetic host injection in this test only.
+  const readonlySnapshot={projectId:'test-project',taskId:'test-project',revision:1,taskTitle:'研究',status:'pending',todos:[{id:'todo-a',title:'核对方法',status:'invalidated',invalidatedMs:2000,effectiveWork:{coverage:'partial',measuredMs:1000,observedIntervals:1,clockEpochs:1,agentTimeUnknown:true}}],messages:[],canSend:false,canStop:false,canAttach:false,queueModes:[],queue:[],attachments:[],progress:{selection:'project',projectTitle:'研究',taskCounts:{done:1,total:2},todoCounts:{done:1,total:4},transcriptAvailable:false,canSelectTask:true,tasks:[{id:'x',title:'子任务',status:'interrupted',todoCounts:{done:1,total:2}}]}};
+  assert.equal(await evaluate(`(async()=>{const {ResearchView}=await import('./research-view.js');const root=document.getElementById('workspace');window.testIntents=[];const v=new ResearchView(root,{send:i=>window.testIntents.push(i)});return v.applyHostMessage({version:1,type:'research.snapshot',snapshot:${JSON.stringify(readonlySnapshot)}})})()`),true);
+  const read=await evaluate("({content:document.querySelector('.recorded-progress').textContent,composer:!!document.querySelector('.composer-shell'),messages:document.querySelectorAll('.message').length})");
+  assert.ok(read.content.includes('中断')&&read.content.includes('失效')&&read.content.includes('1/4')&&read.content.includes('（部分）')&&!read.composer&&!read.messages,JSON.stringify(read));
+  await evaluate("document.querySelector('.projection-task-tree button').click()");assert.equal(await evaluate("window.testIntents[0].command.taskId"),'x');await capture('readonly-progress.png');
+
   assert.ok(!errors.length,errors.join('\n'));console.log(JSON.stringify({desktop:bounds,overlay,narrow,productionEmpty:true,evidence},null,2));
 }finally{try{ws?.close()}catch{};browser?.kill();server.kill();await delay(500);if(evidence!==temporary)await rm(temporary,{recursive:true,force:true})}

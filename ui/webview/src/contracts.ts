@@ -5,7 +5,17 @@ export type QueueWhen='next_turn'|'after_completion';
 export type PermissionMode='manual'|'scoped_auto'|'reviewer';
 export type Operation='read'|'edit'|'delete'|'execute'|'external'|'network';
 export interface WorkspaceFileRef { workspaceId:string; generation:number; relativePath:string; sha256?:string }
-export interface TodoRow { id:string; title:string; status:TodoState; startMs?:number; endMs?:number; elapsedMs?:number; toolCalls?:number; rounds?:number; reason?:string }
+export type TaskState='pending'|'claimed'|'running'|'completed'|'failed'|'cancelled'|'interrupted'|'invalidated';
+export interface ProgressCounts {done:number;total:number}
+export interface EffectiveWork {coverage:'unknown'|'partial';measuredMs?:number;observedIntervals:number;clockEpochs:number;agentTimeUnknown:boolean}
+export interface ProgressTimes {createdMs?:number;updatedMs?:number;claimedMs?:number;startedMs?:number;endedMs?:number;invalidatedMs?:number;attemptCount?:number}
+export interface RecordedTurn {attemptId:string;turn:number;startedMs:number;endedMs:number;outcome:'completed'|'cancelled'|'failed'|'interrupted';tokenBasis:'provider_turn'|'observed_model_calls'|'legacy_response_unknown_scope'|'unreported';observedModelCalls:number;elapsedMs:number;stats?:Statistics;inputTotal?:number;providerTools?:ToolCounts;nativeTools?:ToolCounts;toolCountsTruncated?:boolean}
+export interface ToolCounts {started:number;completed:number;failed:number;denied:number;unresolved:number}
+export interface ActualAgent {name:string;role?:Role;roleName?:string}
+export interface ProgressTaskRow {id:string;title:string;status:TaskState;parentId?:string;todoCounts:ProgressCounts;times?:ProgressTimes;effectiveWork?:EffectiveWork;latestTurn?:RecordedTurn;actualAgent?:ActualAgent;dependencies?:string[];blockedBy?:string[];resultUsable?:boolean}
+export interface ProgressAttemptRow {id:string;status:TaskState;times:ProgressTimes;actualAgent?:ActualAgent;effectiveWork?:EffectiveWork;latestTurn?:RecordedTurn}
+export interface ReadProgress {selection:'project'|'task';projectTitle:string;taskCounts:ProgressCounts;todoCounts:ProgressCounts;transcriptAvailable:boolean;tasks?:ProgressTaskRow[];attempts?:ProgressAttemptRow[];canSelectTask?:boolean;hasMoreTodos?:boolean;hasMoreTasks?:boolean;hasMoreAttempts?:boolean;times?:ProgressTimes;effectiveWork?:EffectiveWork;latestTurn?:RecordedTurn;actualAgent?:ActualAgent}
+export interface TodoRow { id:string; title:string; status:TodoState; startMs?:number; endMs?:number; invalidatedMs?:number; effectiveWork?:EffectiveWork; elapsedMs?:number; toolCalls?:number; rounds?:number; reason?:string }
 export interface ConversationItem { id:string; kind:'user'|'coordinator_input'|'assistant'|'api_result'|'report'|'tool'; text:string; role?:Role; file?:WorkspaceFileRef }
 export interface ContextUsage { used:number; size:number; systemPrompt?:number; conversation?:number; tools?:number; mcp?:number }
 export interface Statistics { read?:number; write?:number; readCache?:number; writeCache?:number; rounds?:number; toolCalls?:number; averageTps?:number; peakTps?:number; cacheHitPercent?:number; rpm?:number; context?:ContextUsage; quotaRemainingPercent?:number; balance?:{amount:number; currency:string} }
@@ -16,13 +26,14 @@ export interface PendingPermission { id:string; title:string; description?:strin
 export interface QueueEntry { id:string; text:string; when:QueueWhen }
 export interface ResearchSnapshot {
   projectId:string; taskId:string; revision:number; taskTitle:string; taskPrompt?:string; summary?:{title:string;overview:string;committedAtMs:number};
-  role?:Role; status:'pending'|'running'|'completed'|'failed'|'cancelled'; todos:TodoRow[]; messages:ConversationItem[];
+  role?:Role; status:TaskState; progress?:ReadProgress; todos:TodoRow[]; messages:ConversationItem[];
   canSend:boolean; canStop:boolean; canAttach:boolean; queueModes:QueueWhen[]; queue:QueueEntry[]; attachments:WorkspaceFileRef[];
   agents?:ChoiceGroup; models?:ChoiceGroup; thinking?:ChoiceGroup; policy?:PermissionPolicy; pendingPermission?:PendingPermission; stats?:Statistics;
   submissionResult?:{requestId:string; accepted:boolean};
 }
 export type Command=
  | {kind:'submit'; text:string; when?:QueueWhen}
+ | {kind:'select_task';taskId:string}
  | {kind:'stop'}
  | {kind:'pick_attachment'}
  | {kind:'remove_attachment'; file:WorkspaceFileRef}
@@ -64,7 +75,18 @@ export function isWorkspaceRelativePath(path:unknown):path is string{
 export function isWorkspaceFileRef(v:unknown):v is WorkspaceFileRef{
   return isRecord(v)&&Object.keys(v).every(k=>['workspaceId','generation','relativePath','sha256'].includes(k))&&typeof v.workspaceId==="string"&&/^[A-Za-z0-9_-]{1,128}$/.test(v.workspaceId)&&uint(v.generation)&&v.generation>0&&isWorkspaceRelativePath(v.relativePath)&&opt(v.sha256,x=>typeof x==='string'&&/^[0-9a-f]{64}$/.test(x));
 }
-const todo=(x:unknown)=>isRecord(x)&&id(x.id)&&validText(x.title,4096)&&enums(['pending','running','done','invalidated','failed'],x.status)&&optionalNumber(x,['startMs','endMs','elapsedMs','toolCalls','rounds'])&&opt(x.reason,y=>validText(y,4096));
+const taskStates=['pending','claimed','running','completed','failed','cancelled','interrupted','invalidated'] as const;
+const counts=(x:unknown)=>isRecord(x)&&uint(x.done)&&uint(x.total)&&x.done<=x.total;
+const effective=(x:unknown)=>isRecord(x)&&enums(['unknown','partial'],x.coverage)&&opt(x.measuredMs,uint)&&uint(x.observedIntervals)&&uint(x.clockEpochs)&&typeof x.agentTimeUnknown==='boolean'&&(x.coverage!=='unknown'||x.measuredMs===undefined);
+const progressTimes=(x:unknown)=>isRecord(x)&&optionalNumber(x,['createdMs','updatedMs','claimedMs','startedMs','endedMs','invalidatedMs','attemptCount']);
+const boolean=(x:unknown)=>typeof x==='boolean';
+const toolCounts=(x:unknown)=>isRecord(x)&&['started','completed','failed','denied','unresolved'].every(k=>uint(x[k]));
+const actualAgent=(x:unknown)=>isRecord(x)&&validText(x.name,256)&&opt(x.role,y=>enums(roles,y))&&opt(x.roleName,y=>validText(y,256));
+const recordedTurn=(x:unknown)=>isRecord(x)&&id(x.attemptId)&&uint(x.turn)&&uint(x.startedMs)&&uint(x.endedMs)&&enums(['completed','cancelled','failed','interrupted'],x.outcome)&&enums(['provider_turn','observed_model_calls','legacy_response_unknown_scope','unreported'],x.tokenBasis)&&uint(x.observedModelCalls)&&uint(x.elapsedMs)&&opt(x.stats,stats)&&opt(x.inputTotal,uint)&&opt(x.providerTools,toolCounts)&&opt(x.nativeTools,toolCounts)&&opt(x.toolCountsTruncated,boolean);
+const taskRow=(x:unknown)=>isRecord(x)&&id(x.id)&&validText(x.title,4096)&&enums(taskStates,x.status)&&opt(x.parentId,id)&&counts(x.todoCounts)&&opt(x.times,progressTimes)&&opt(x.effectiveWork,effective)&&opt(x.latestTurn,recordedTurn)&&opt(x.actualAgent,actualAgent)&&opt(x.dependencies,y=>array(y,256,id))&&opt(x.blockedBy,y=>array(y,256,id))&&opt(x.resultUsable,boolean);
+const attemptRow=(x:unknown)=>isRecord(x)&&id(x.id)&&enums(taskStates,x.status)&&progressTimes(x.times)&&opt(x.effectiveWork,effective)&&opt(x.latestTurn,recordedTurn)&&opt(x.actualAgent,actualAgent);
+const progress=(x:unknown)=>isRecord(x)&&enums(['project','task'],x.selection)&&validText(x.projectTitle,4096)&&counts(x.taskCounts)&&counts(x.todoCounts)&&typeof x.transcriptAvailable==='boolean'&&opt(x.tasks,y=>array(y,256,taskRow))&&opt(x.attempts,y=>array(y,256,attemptRow))&&['canSelectTask','hasMoreTodos','hasMoreTasks','hasMoreAttempts'].every(k=>opt(x[k],boolean))&&opt(x.times,progressTimes)&&opt(x.effectiveWork,effective)&&opt(x.latestTurn,recordedTurn)&&opt(x.actualAgent,actualAgent);
+const todo=(x:unknown)=>isRecord(x)&&id(x.id)&&validText(x.title,4096)&&enums(['pending','running','done','invalidated','failed'],x.status)&&optionalNumber(x,['startMs','endMs','invalidatedMs','elapsedMs','toolCalls','rounds'])&&opt(x.effectiveWork,effective)&&opt(x.reason,y=>validText(y,4096));
 const item=(x:unknown)=>isRecord(x)&&id(x.id)&&enums(['user','coordinator_input','assistant','api_result','report','tool'],x.kind)&&validText(x.text)&&opt(x.role,y=>enums(roles,y))&&opt(x.file,isWorkspaceFileRef);
 const stats=(x:unknown)=>isRecord(x)&&optionalNumber(x,['read','write','readCache','writeCache','rounds','toolCalls'])&&optionalNumber(x,['averageTps','peakTps','cacheHitPercent','rpm','quotaRemainingPercent'],finite)
  &&opt(x.balance,y=>isRecord(y)&&finite(y.amount)&&typeof y.currency==='string'&&/^[A-Z]{3}$/.test(y.currency))
@@ -76,13 +98,16 @@ export function decodeHostMessage(value:unknown):HostMessage|undefined{
   if(value.type!=='research.snapshot'||!isRecord(value.snapshot))return undefined;
   const s=value.snapshot;
   if(!id(s.projectId)||!id(s.taskId)||!uint(s.revision)||!validText(s.taskTitle,4096)||!opt(s.taskPrompt,x=>validText(x))
-    ||!opt(s.role,x=>enums(roles,x))||!enums(['pending','running','completed','failed','cancelled'],s.status)
+    ||!opt(s.role,x=>enums(roles,x))||!enums(taskStates,s.status)||!opt(s.progress,progress)
     ||!opt(s.summary,x=>isRecord(x)&&validText(x.title,4096)&&validText(x.overview,8192)&&uint(x.committedAtMs))
     ||!array(s.todos,256,todo)||!array(s.messages,1024,item)||typeof s.canSend!=='boolean'||typeof s.canStop!=='boolean'||typeof s.canAttach!=='boolean'
     ||!array(s.queueModes,2,x=>enums(queueModes,x))||!array(s.queue,64,x=>isRecord(x)&&id(x.id)&&validText(x.text)&&enums(queueModes,x.when))||!array(s.attachments,16,isWorkspaceFileRef)
     ||!opt(s.agents,choices)||!opt(s.models,choices)||!opt(s.thinking,choices)||!opt(s.policy,policy)||!opt(s.stats,stats)
     ||!opt(s.submissionResult,x=>isRecord(x)&&id(x.requestId)&&typeof x.accepted==='boolean')||!opt(s.pendingPermission,x=>isRecord(x)&&id(x.id)&&validText(x.title,4096)&&opt(x.description,y=>validText(y,8192))&&array(x.options,16,y=>isRecord(y)&&id(y.id)&&validText(y.label,128))))return undefined;
   const typed=s as unknown as ResearchSnapshot;
+  // A read projection is not an Agent session. Reject inconsistent payloads
+  // rather than showing actionable controls or a fabricated transcript.
+  if(typed.progress&&!typed.progress.transcriptAvailable&&(typed.messages.length||typed.canSend||typed.canStop||typed.canAttach||typed.queueModes.length||typed.queue.length||typed.attachments.length||typed.agents||typed.models||typed.thinking||typed.policy||typed.pendingPermission))return undefined;
   if(typed.messages.reduce((n,m)=>n+m.text.length,0)+typed.queue.reduce((n,m)=>n+m.text.length,0)>4*1024*1024)return undefined;
   return {version:1,type:'research.snapshot',snapshot:typed};
 }
