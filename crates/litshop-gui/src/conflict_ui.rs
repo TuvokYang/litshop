@@ -41,22 +41,21 @@ impl Workbench {
         // Native review shows exact base/local/remote choices and requires
         // an explicit submit action; the core revalidates all source revisions.
         self.start_job(
-            "验证双方清单和选择，提交本地合并",
+            crate::i18n::text("sync.dialog.reviewing"),
             false,
             move |lib, _| {
                 let result = lib.merge_unit(&review.preview, &review.stage, &review.choices)?;
                 Ok(jobs::Outcome {
-                    message: format!(
-                        "已合并为修订 {}，完整远端历史归档 {}。重新预览同步后再上传。",
-                        result.revision, result.branch_archive_path
-                    ),
+                    message: crate::i18n::format_text("sync.dialog.merge-local",&[("revision",result.revision.to_string()),("archive",format!("{}",result.branch_archive_path))]),
                     clear_conflict: true,
                     selected: Some(review.preview.unit_id.clone()),
                     ..Default::default()
                 })
             },
             cx,
-        )
+        )?;
+        self.begin_sync_modal_job(crate::sync_dialog_ui::SyncRun::Review,None);
+        Ok(())
     }
     pub fn render_conflict(&self, cx: &mut Context<Self>) -> Option<Div> {
         let review = self.conflict.as_ref()?;
@@ -69,24 +68,13 @@ impl Workbench {
         Some(
             card()
                 .child(heading(crate::i18n::text("ui.conflict-ui.merge-divergent-literature-records-choose-each-difference")))
-                .child(muted(format!(
-                    "{} · 本地 {} · 远端 {} · 共同基准 {} · 远端计划 {}",
-                    preview.unit_id,
-                    preview.local_revision,
-                    preview.remote_revision,
-                    preview.base_revision,
-                    review.remote_plan
-                )))
-                .child(muted(format!(
-                    "冲突 {} 项，已选择 {} 项。没有冲突的字段由核心自动合并；远端完整分支保留为可恢复历史，不自动写回 WebDAV。",
-                    preview.conflicts.len(),
-                    review.choices.len()
-                )))
+                .child(muted(crate::i18n::format_text("sync.dialog.conflict-identities",&[("id",preview.unit_id.clone()),("local",preview.local_revision.to_string()),("remote",preview.remote_revision.to_string()),("base",preview.base_revision.to_string()),("plan",review.remote_plan.clone())])))
+                .child(muted(crate::i18n::format_text("sync.dialog.conflict-count",&[("count",preview.conflicts.len().to_string()),("selected",review.choices.len().to_string())])))
                 .child(div().flex().gap_2().items_center()
                     .child(button("open-conflict-candidate", crate::i18n::action("open-conflict-candidate")).on_click(cx.listener({ let stage=review.stage.clone(); move |_,_,_,cx| cx.open_with_system(&stage) })))
-                    .child(button("copy-conflict-identities", crate::i18n::action("copy-conflict-identities")).on_click(cx.listener({ let details=format!("本地 {}\n远端 {}\n共同基准 {}\n远端计划 {}",preview.local_sha256,preview.remote_sha256,preview.base_sha256,review.remote_plan); move |_,_,_,cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(details.clone())) }))))
+                    .child(button("copy-conflict-identities", crate::i18n::action("copy-conflict-identities")).on_click(cx.listener({ let details=crate::i18n::format_text("sync.dialog.conflict-copy",&[("local",preview.local_sha256.clone()),("remote",preview.remote_sha256.clone()),("base",preview.base_sha256.clone()),("plan",review.remote_plan.clone())]); move |_,_,_,cx| cx.write_to_clipboard(gpui::ClipboardItem::new_string(details.clone())) }))))
                 .child(div().flex().flex_wrap().gap_1().items_center()
-                    .child(muted(format!("当前 {}–{} / {}",if end==0{0}else{start+1},end,preview.conflicts.len())))
+                    .child(muted(format!("{}–{} / {}",if end==0{0}else{start+1},end,preview.conflicts.len())))
                     .children((start>0).then(||button("conflict-prev-page",crate::i18n::action("conflict-prev-page")).on_click(cx.listener(move|this,_,_,cx|{if let Some(r)=this.conflict.as_mut(){r.page_offset=start.saturating_sub(PAGE_SIZE);}cx.notify();}))))
                     .children((end<preview.conflicts.len()).then(||button("conflict-next-page",crate::i18n::action("conflict-next-page")).on_click(cx.listener(move|this,_,_,cx|{if let Some(r)=this.conflict.as_mut(){r.page_offset=end;}cx.notify();}))))
                     .children((review.choices.len()<preview.conflicts.len()).then(||button("conflict-first-unresolved",crate::i18n::action("conflict-first-unresolved")).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.conflict.as_mut(){if let Some(i)=r.preview.conflicts.iter().position(|c|!r.choices.contains_key(&c.id)){r.page_offset=i/PAGE_SIZE*PAGE_SIZE;}}cx.notify();})))))
@@ -104,7 +92,7 @@ impl Workbench {
                         .flex()
                         .flex_col()
                         .gap_1()
-                        .child(heading(format!("{} · {:?}", c.path, c.kind)))
+                        .child(heading(format!("{} · {}",c.path,crate::i18n::text(match c.kind{litshop_core::UnitConflictKind::ConcurrentEdit=>"sync.dialog.concurrent-edit",litshop_core::UnitConflictKind::DeletionVsEdit=>"sync.dialog.delete-edit",litshop_core::UnitConflictKind::ConcurrentAdd=>"sync.dialog.concurrent-add",litshop_core::UnitConflictKind::BlockOrder=>"sync.dialog.block-order",litshop_core::UnitConflictKind::Dependency=>"sync.dialog.dependency"}))))
                         .children(c.preview_truncated.then(|| {
                             muted(crate::i18n::text("ui.conflict-ui.preview-truncated-the-complete-original-branches-remain-in-the-candidate"))
                         }))
@@ -113,7 +101,7 @@ impl Workbench {
                                 let id = c.id.clone();
                                 let selected = review.choices.get(&id) == Some(&choice);
                                 let display = serde_json::to_string_pretty(value)
-                                    .unwrap_or_else(|_| "无法预览".into());
+                                    .unwrap_or_else(|_| crate::i18n::text("sync.dialog.preview-failed").into());
                                 div()
                                     .flex()
                                     .flex_col()

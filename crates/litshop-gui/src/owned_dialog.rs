@@ -164,6 +164,21 @@ impl<T: 'static> DialogOwner<T> {
         );
         self.model.update(cx, update)
     }
+    /// During an explicit owner-bound dialog handoff, return Linux keyboard
+    /// focus to the exact live parent before destroying the active child.
+    /// Never activate the parent for an inactive/stale child or a background
+    /// update. The new floating dialog must still pass `open`'s focus guard.
+    #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+    pub(crate) fn return_active_child_focus(&self, child: &Window, cx: &mut App) {
+        let child_id = id(child);
+        if !self.is_current(cx)
+            || !entry(cx, self.binding).and_then(|e| e.child).is_some_and(|h| handle_id(h) == child_id)
+            || !cx.active_window().is_some_and(|h| handle_id(h) == child_id)
+        {
+            return;
+        }
+        let _ = self.parent.update(cx, |_, parent, _| parent.activate_window());
+    }
     /// Register one cleanup callback, including during construction. It runs
     /// after the actual child closes, only when the exact owner remains live
     /// and no new modal has replaced this generation. Not a close veto.
@@ -281,6 +296,16 @@ pub(crate) fn guard_content(body: impl IntoElement, window: &Window, cx: &mut Ap
 pub(crate) fn active(window: &Window, cx: &App) -> bool {
     cx.try_global::<Registry>()
         .is_some_and(|r| r.entries.contains_key(&id(window)))
+}
+/// Identity of the exact live registered child for a pointer-triggered
+/// nested owner action. No activation or ownership inference is performed.
+#[cfg(any(target_os = "linux", target_os = "freebsd"))]
+pub(crate) fn incoming_child_identity(window: &Window, cx: &App) -> Option<(u64,u64)> {
+    let child = id(window);
+    cx.try_global::<Registry>()?.entries.values().find_map(|entry| {
+        entry.child.filter(|h| handle_id(*h)==child)
+            .map(|_| (entry.binding.parent,entry.binding.generation))
+    })
 }
 pub(crate) fn focus_active(window: &Window, cx: &mut App) -> bool {
     let Some(binding) = cx

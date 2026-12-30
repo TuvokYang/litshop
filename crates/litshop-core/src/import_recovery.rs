@@ -57,6 +57,10 @@ struct StageMarker {
 /// Read-only owner review of the actual currently present valid authority.
 /// The exact combined logical+physical digest is required again to explicitly
 /// accept it instead of trusting any damaged or ambiguous local receipt.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all="snake_case")]
+pub enum ImportRecoveryReceiptKind { Pending, Quarantined }
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct ImportRecoveryReview {
     pub unit_id:String,
@@ -64,7 +68,36 @@ pub struct ImportRecoveryReview {
     pub inventory_sha256:String,
     pub logical_sha256:String,
     pub physical_sha256:String,
+    pub receipt_kind:ImportRecoveryReceiptKind,
+    pub receipt_sha256:String,
 }
+
+/// Owner-facing, bounded device-local diagnostics. Only canonical UUIDs and
+/// fixed status/availability fields are exposed; never raw receipt fields,
+/// untrusted stage locators, source paths, credentials, or file contents.
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, PartialOrd, Ord)]
+#[serde(rename_all="snake_case")]
+pub enum ImportRecoveryState { Unsafe, Malformed, Pending, Quarantined, Unpublished, Resolved }
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ImportRecoveryItem {
+    pub unit_id:String,
+    pub state:ImportRecoveryState,
+    pub current_present:bool,
+    pub current_safe:bool,
+    pub quarantine_present:bool,
+    pub can_review_current:bool,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ImportRecoverySummary {
+    pub items:Vec<ImportRecoveryItem>,
+    pub scanned:usize,
+    pub unrecognized:usize,
+    pub truncated:bool,
+    pub unsafe_journal:bool,
+}
+
 
 #[derive(Debug, Default)]
 pub(crate) struct RecoveryReport {
@@ -502,7 +535,8 @@ pub(crate) fn is_nonblocking_notice(warning:&str)->bool{
         || warning.split_once(':').is_some_and(|(id,_)|validate_id(id).is_ok() && warning==unpublished_warning(id))
 }
 
-fn verify_current_review(root:&Path,id:&str)->Result<ImportRecoveryReview>{
+fn verify_current_review(root:&Path,id:&str,receipt_kind:ImportRecoveryReceiptKind,
+    receipt_sha256:String)->Result<ImportRecoveryReview>{
     let unit=root.join("units").join(id);
     let (latest,logical)=verify_directory(&unit)?;
     ensure!(latest.id==id,"current import recovery authority identity differs");
@@ -519,7 +553,8 @@ fn verify_current_review(root:&Path,id:&str)->Result<ImportRecoveryReview>{
     digest.update(logical_sha256.as_bytes());
     digest.update(physical_sha256.as_bytes());
     Ok(ImportRecoveryReview{unit_id:id.to_owned(),revision:latest.revision,
-        inventory_sha256:hex::encode(digest.finalize()),logical_sha256,physical_sha256})
+        inventory_sha256:hex::encode(digest.finalize()),logical_sha256,physical_sha256,
+        receipt_kind,receipt_sha256})
 }
 
 fn safe_active_path(root:&Path,id:&str)->Result<PathBuf>{
@@ -534,28 +569,52 @@ fn safe_active_path(root:&Path,id:&str)->Result<PathBuf>{
     Ok(path)
 }
 
-pub(crate) fn review_current(root:&Path,id:&str)->Result<ImportRecoveryReview>{
-    safe_active_path(root,id)?;
-    verify_current_review(root,id)
-}
-
-/// Explicitly adopt a fully verified current authority after owner review,
-/// not an assertion that it matches the initial intended import. Preserve
-/// the raw damaged/ambiguous receipt exactly, without deserializing/trusting it.
-pub(crate) fn accept_current(root:&Path,id:&str,reviewed_sha:&str)->Result<ImportRecoveryReview>{
-    ensure!(safe_digest(reviewed_sha),"invalid reviewed inventory SHA");
+fn reviewed_current(root:&Path,id:&str)->Result<(ImportRecoveryReview,PathBuf,Vec<u8>)>{
     let active=safe_active_path(root,id)?;
     let before=receipt_raw(&active)?;
-    let current=verify_current_review(root,id)?;
-    ensure!(current.inventory_sha256==reviewed_sha,
-        "current verified inventory differs from owner-reviewed SHA");
+    let kind=if active.file_name().and_then(|name|name.to_str())==Some(ACTIVE){
+        ImportRecoveryReceiptKind::Pending
+    }else{ImportRecoveryReceiptKind::Quarantined};
+    let sha=hex::encode(Sha256::digest(&before));
+    let current=verify_current_review(root,id,kind,sha)?;
     ensure!(safe_active_path(root,id)?==active && receipt_raw(&active)?==before,
         "pending import receipt changed during owner verification");
+    Ok((current,active,before))
+}
+
+pub(crate) fn review_current(root:&Path,id:&str)->Result<ImportRecoveryReview>{
+    Ok(reviewed_current(root,id)?.0)
+}
+
+fn commit_reviewed_current(root:&Path,current:ImportRecoveryReview,active:PathBuf,before:Vec<u8>)
+    ->Result<ImportRecoveryReview>{
+    ensure!(safe_active_path(root,&current.unit_id)?==active && receipt_raw(&active)?==before,
+        "pending import receipt changed before owner acceptance");
     let txn=active.parent().context("missing import receipt directory")?;
     let name=active.file_name().and_then(|n|n.to_str()).context("invalid recovery receipt name")?;
     let archive=if name==ACTIVE{"owner-verified.json"}else{"owner-verified-quarantine.json"};
     archive_raw(txn,name,archive)?;
     Ok(current)
+}
+
+/// Existing explicit CLI inventory-digest review remains compatible. Current
+/// authority is independently fully rehashed and raw receipt is preserved.
+pub(crate) fn accept_current(root:&Path,id:&str,reviewed_sha:&str)->Result<ImportRecoveryReview>{
+    ensure!(safe_digest(reviewed_sha),"invalid reviewed inventory SHA");
+    let (current,active,before)=reviewed_current(root,id)?;
+    ensure!(current.inventory_sha256==reviewed_sha,
+        "current verified inventory differs from owner-reviewed SHA");
+    commit_reviewed_current(root,current,active,before)
+}
+
+/// GUI review additionally binds the exact receipt kind and raw SHA. Neither
+/// a changed current authority nor a replaced receipt can ride an old review.
+pub(crate) fn accept_exact_review(root:&Path,review:&ImportRecoveryReview)->Result<ImportRecoveryReview>{
+    ensure!(safe_digest(&review.inventory_sha256)&&safe_digest(&review.receipt_sha256),
+        "invalid exact import recovery review");
+    let (current,active,before)=reviewed_current(root,&review.unit_id)?;
+    ensure!(current==*review,"import recovery review changed; review the exact current authority again");
+    commit_reviewed_current(root,current,active,before)
 }
 
 
@@ -576,6 +635,60 @@ pub(crate) fn active_for_id(root:&Path,id:&str)->Result<bool>{
 pub(crate) fn guard_unit(root:&Path,id:&str)->Result<()>{
     ensure!(!active_for_id(root,id)?, "{}",blocked_warning(id));
     Ok(())
+}
+
+/// Bounded diagnostics without opening the library as a second writer or
+/// trusting any local receipt's contents. Unsafe journal paths never expose
+/// external entries; unrecognized entries contribute only a count.
+pub(crate) fn summary(root:&Path)->Result<ImportRecoverySummary>{
+    const SCAN_LIMIT:usize=4096;
+    const RESULT_LIMIT:usize=256;
+    let mut result=ImportRecoverySummary::default();
+    let journal=match existing_journal(root){
+        Ok(Some(journal))=>journal,
+        Ok(None)=>return Ok(result),
+        Err(_)=>{result.unsafe_journal=true;return Ok(result);}
+    };
+    for entry in fs::read_dir(journal)?{
+        if result.scanned>=SCAN_LIMIT{result.truncated=true;break;}
+        result.scanned+=1;
+        let entry=entry?;
+        let Ok(id)=entry.file_name().into_string() else{result.unrecognized+=1;continue;};
+        if validate_id(&id).is_err(){result.unrecognized+=1;continue;}
+        let txn=entry.path();
+        let safe_txn=checked_dir(&txn).is_ok();
+        let current=root.join("units").join(&id);
+        let current_present=present(&current).unwrap_or(true);
+        let current_safe=current_present&&checked_dir(&current).is_ok();
+        let quarantine_present=safe_txn&&checked_dir(&txn.join(QUARANTINE_UNIT)).is_ok();
+        let (state,reviewable)=if !safe_txn{
+            (ImportRecoveryState::Unsafe,false)
+        }else if pending_active_for_id(root,&id)?||quarantine_unresolved(root,&id)?{
+            match safe_active_path(root,&id){
+                Ok(path)=>{
+                    let kind=if path.file_name().and_then(|name|name.to_str())==Some(ACTIVE){
+                        ImportRecoveryState::Pending
+                    }else{ImportRecoveryState::Quarantined};
+                    let receipt=if kind==ImportRecoveryState::Pending{
+                        read_active(root,&id)
+                    }else{read_quarantine(root,&id)};
+                    (if receipt.is_ok(){kind}else{ImportRecoveryState::Malformed},current_safe)
+                }
+                Err(_)=>(ImportRecoveryState::Unsafe,false),
+            }
+        }else if present(&txn.join(UNPUBLISHED))?{
+            (ImportRecoveryState::Unpublished,false)
+        }else if quarantine_present{
+            (ImportRecoveryState::Resolved,false)
+        }else{
+            continue;
+        };
+        result.items.push(ImportRecoveryItem{unit_id:id,state,current_present,current_safe,
+            quarantine_present,can_review_current:reviewable});
+    }
+    result.items.sort_by(|a,b|a.state.cmp(&b.state).then_with(||a.unit_id.cmp(&b.unit_id)));
+    if result.items.len()>RESULT_LIMIT{result.items.truncate(RESULT_LIMIT);result.truncated=true;}
+    Ok(result)
 }
 
 /// Checked at sync inventory enumeration. A quarantined/ambiguous missing

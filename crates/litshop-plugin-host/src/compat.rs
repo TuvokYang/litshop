@@ -1328,6 +1328,78 @@ impl<'a> LibraryBridge<'a> {
         ensure!(serde_json::to_vec(&result)?.len() <= max_bytes, "collection response exceeds compatibility budget");
         Ok(result)
     }
+    /// Reverse direct membership: collections containing every explicitly
+    /// requested regular item at the caller's exact hydrated revision.
+    /// Never scan the surrounding catalog or infer ancestral membership.
+    fn collections_containing_items(&self,p:&Value)->Result<Value>{
+        ensure!(p.as_object().is_some_and(|a|a.len()==1&&a.contains_key("items")),"invalid collection membership query");
+        let input=p["items"].as_array().context("collection membership items required")?;
+        ensure!(input.len()<=128,"collection membership item limit");
+        if input.is_empty(){return Ok(json!([]));}
+        let mut requested=BTreeMap::new();
+        // Validate the complete explicit item set and its scope before the
+        // first authority load. No alias, parent or partial-result fallback.
+        for row in input{
+            ensure!(row.as_object().is_some_and(|o|o.len()==2&&o.contains_key("id")&&o.contains_key("revision")),"invalid collection membership item");
+            let id=row["id"].as_str().filter(|s|s.len()<=128).context("collection item unavailable or changed")?;
+            let revision=row["revision"].as_u64().filter(|r|*r>0&&*r<=9_007_199_254_740_991).context("collection item unavailable or changed")?;
+            self.check_read(id).map_err(|_|anyhow!("collection item unavailable or changed"))?;
+            ensure!(matches!(self.identities.by_native.get(id),Some(ObjectRef::Unit(unit)) if unit==id),"collection item unavailable or changed");
+            if let Some(prior)=requested.insert(id.to_owned(),revision){ensure!(prior==revision,"collection item unavailable or changed");}
+        }
+        let check_org=||->Result<()>{
+            ensure!(<[u8;32]>::from(Sha256::digest(serde_json::to_vec(&self.reader.organization()?)?))==self.organization_sha256,
+                "native collection hierarchy changed; reopen plugin invocation");
+            Ok(())
+        };
+        check_org()?;
+        let mut proofs=BTreeMap::new();
+        let mut common:Option<BTreeMap<String,Value>>=None;
+        for (id,revision) in &requested{
+            self.check_read(id)?;
+            let m=self.reader.load(id).map_err(|_|anyhow!("collection item unavailable or changed"))?;
+            ensure!(!m.deleted&&m.id==*id&&m.revision==*revision,"collection item unavailable or changed");
+            let item_type=m.metadata.item_type.as_deref().unwrap_or("document");
+            ensure!(!matches!(schema::type_name(item_type).unwrap_or(item_type),"note"|"attachment"|"annotation"),"collection item unavailable or changed");
+            ensure!(m.metadata.collections.len()<=MAX_RESULTS,"collection membership exceeds budget");
+            let mut direct=BTreeMap::new();
+            for membership in &m.metadata.collections{
+                let Some(dto)=self.collection_dto(membership,Some(&m.metadata))else{continue;};
+                // Missing historical definitions and tombstones are not
+                // current collections, even if a manifest retains the hint.
+                if dto["historical"]==true{continue;}
+                if let Some(old)=direct.insert(membership.clone(),dto.clone()){ensure!(old==dto,"ambiguous collection membership");}
+            }
+            common=Some(match common{
+                None=>direct,
+                Some(mut prior)=>{
+                    for (key,value) in &prior{
+                        if let Some(current)=direct.get(key){ensure!(value==current,"ambiguous collection membership");}
+                    }
+                    prior.retain(|key,_|direct.contains_key(key));prior
+                }
+            });
+            proofs.insert(id.clone(),Sha256::digest(serde_json::to_vec(&m)?));
+        }
+        // No skipped members even when intersection becomes empty: each
+        // supplied item's identity and revision must still be authorized.
+        let rows=common.unwrap_or_default().into_values().collect::<Vec<_>>();
+        ensure!(rows.len()<=MAX_RESULTS&&serde_json::to_vec(&rows)?.len()<=128*1024,"collection membership response exceeds budget");
+        let mut ids=BTreeSet::new();let mut keys=BTreeSet::new();let mut numeric=BTreeSet::new();
+        for row in &rows{
+            ensure!(ids.insert(row["id"].as_str().context("invalid collection identity")?)
+                &&keys.insert(row["key"].as_str().context("invalid collection identity")?)
+                &&numeric.insert(row["numericId"].as_u64().context("invalid collection identity")?),"ambiguous collection identity");
+        }
+        for (id,revision) in &requested{
+            self.check_read(id)?;
+            let m=self.reader.load(id).map_err(|_|anyhow!("collection item unavailable or changed"))?;
+            ensure!(!m.deleted&&m.id==*id&&m.revision==*revision&&proofs.get(id)==Some(&Sha256::digest(serde_json::to_vec(&m)?)),
+                "collection item unavailable or changed");
+        }
+        check_org()?;
+        Ok(json!(rows))
+    }
     /// Resolve a canonical collection key, never a name/path/numeric alias.
     /// Only the explicitly granted manifests (or bounded committed index for
     /// whole-library access) contribute authority to the current result.
@@ -2239,6 +2311,7 @@ impl Bridge for LibraryBridge<'_> {
                 Ok(json!(catalog.into_values().collect::<Vec<_>>()))
             },
             "collections.key" => self.exact_collection_key(&p),
+            "collections.containingItems" => self.collections_containing_items(&p),
             "collections.children" => {
                 ensure!(p.as_object().is_some_and(|v|v.len()==1&&v.contains_key("parentID")),"invalid child collection query");
                 let id=p["parentID"].as_str().filter(|s|!s.is_empty()&&s.len()<=4096).context("invalid native collection identity")?;

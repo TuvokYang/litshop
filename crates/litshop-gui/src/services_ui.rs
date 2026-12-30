@@ -14,7 +14,7 @@ pub(super) fn pref_group(title: &'static str) -> Div {
 pub(super) fn pref_button(id:impl Into<ElementId>,text:crate::i18n::ActionText)->Stateful<Div>{
     button(id,text).h(px(28.)).flex_shrink_0().flex().items_center().justify_center().px_2().py_0().text_color(rgb(INK)).rounded_sm()
 }
-fn adaptive_chunk_summary(report:&litshop_sync::DirectoryChunkAdaptation)->Option<String>{
+pub(super) fn adaptive_chunk_summary(report:&litshop_sync::DirectoryChunkAdaptation)->Option<String>{
     let ceiling=report.learned_chunk_ceiling?;
     let mib=ceiling as f64/(1024.*1024.);
     let mib=if mib.fract()==0.{format!("{mib:.0}")}else{format!("{mib:.2}")};
@@ -23,10 +23,6 @@ fn adaptive_chunk_summary(report:&litshop_sync::DirectoryChunkAdaptation)->Optio
     }else{
         crate::i18n::format_text("dynamic.sync.adaptive-chunk",&[("mib",mib),("count",report.observed_http_413.to_string())])
     })
-}
-fn preference_review(body:impl IntoElement)->Div {
-    div().flex().flex_1().min_w_0().h_full().bg(rgb(BG)).items_center().justify_center().p_3()
-        .child(div().w_full().max_w(px(800.)).h_full().max_h(px(600.)).rounded_md().border_1().border_color(rgb(BORDER)).bg(rgb(crate::design_system::SIDEBAR)).child(body))
 }
 #[derive(Clone, Debug)]
 pub struct RemotePlan {
@@ -99,6 +95,7 @@ pub struct Services {
     pub open: bool,
     mcp_prompts_open: bool,
     pub sync_review_open: bool,
+    pub(super) sync_dialog:crate::sync_dialog_ui::SyncDialogState,
     pub last_local_merge: Option<String>,
     pub output: String,
     pub output_open: bool,
@@ -187,6 +184,7 @@ impl Services {
             mcp_prompts_open:false,
             open: false,
             sync_review_open: false,
+            sync_dialog:Default::default(),
             last_local_merge: None,
             output: String::new(),
             output_open:false,
@@ -321,6 +319,7 @@ impl Workbench {
         self.services.sync_preview=None;
         self.services.sync_binding=None;
         self.services.sync_review_open=false;
+        self.services.sync_dialog=Default::default();
         self.services.independent_discovery=None;
         self.services.independent_recovery=None;
         self.services.gate_repair_review=None;
@@ -442,16 +441,18 @@ impl Workbench {
         self.services.sync_status = None;
         Ok(())
     }
-    fn coordinated_preview(&mut self, cx: &mut Context<Self>) -> Result<()> {
+    pub(super) fn coordinated_preview(&mut self, cx: &mut Context<Self>) -> Result<()> {
         use litshop_sync::SyncLibrary;
         let cfg = self.services.config(Some("catalog"), cx)?;
         self.start_job(
-            "对比本机基线、全部本地单元与认证远端目录",
-            false,
+            crate::i18n::text("sync.dialog.previewing"),
+            true,
             move |lib, control| {
+                control.check()?;
                 let adapter = litshop_sync_native::NativeSyncLibrary::new(lib)?;
-                control.report("枚举本地已提交文献清单");
+                control.report(crate::i18n::text("sync.dialog.previewing"));
                 let local = adapter.list_units()?;
+                control.check()?;
                 let client = cfg.client()?;
                 let metadata = adapter.read_library_metadata()?;
                 let preview = client.preview_library_sync_with_metadata(
@@ -461,19 +462,25 @@ impl Workbench {
                     &local,
                     metadata.as_ref(),
                 )?;
+                control.check()?;
                 let status =
                     client.read_sync_status(&adapter.state_dir(), adapter.identity(), &cfg.key)?;
+                control.check()?;
                 Ok(jobs::Outcome {
                     sync_preview: Some(preview),
                     sync_binding: Some(cfg.binding()),
                     sync_status: Some(status),
-                    message: "全库同步预览已生成；未修改远端。".into(),
+                    message: crate::i18n::text("sync.dialog.review-ready").into(),
                     skip_refresh: true,
                     ..Default::default()
                 })
             },
             cx,
-        )
+        )?;
+        self.discard_sync_preview_authority();
+        self.begin_sync_modal_job(crate::sync_dialog_ui::SyncRun::Preview,None);
+        self.request_sync_dialog(cx);
+        Ok(())
     }
     fn reviewed_coordinator_config(&self, cx: &App) -> Result<SyncConfig> {
         let cfg = self.services.config(Some("catalog"), cx)?;
@@ -526,8 +533,10 @@ impl Workbench {
         }
         // The native preview lists exact reviewed actions and the button is
         // the explicit commit/resume. Core verifies stale proofs before writes.
+        let observation=std::sync::Arc::new(std::sync::Mutex::new(None));
+        let worker_observation=observation.clone();
         self.start_job(
-            "执行持久化全库同步",
+            crate::i18n::text("sync.dialog.syncing"),
             true,
             move |lib, control| {
                 let mut adapter = litshop_sync_native::NativeSyncLibrary::new(lib)?;
@@ -539,9 +548,8 @@ impl Workbench {
                 };
                 let cancel = control.flag();
                 let progress = |p: &litshop_sync::SyncProgress| {
-                    let mut message=format!("{:?} · {}/{} · {}",p.phase,p.completed_units,p.total_units,p.message);
-                    if let Some(chunk)=adaptive_chunk_summary(&p.chunk_adaptation){message.push_str(" · ");message.push_str(&chunk);}
-                    control.report(message)
+                    *worker_observation.lock().unwrap_or_else(|poison|poison.into_inner())=Some(p.clone());
+                    control.report(crate::sync_dialog_ui::progress_message(p))
                 };
                 let callbacks = litshop_sync::SyncControl {
                     cancel: Some(cancel.as_ref()),
@@ -572,21 +580,23 @@ impl Workbench {
                         )?
                     }
                 };
-                let status = client.read_sync_status(&state, adapter.identity(), &cfg.key)?;
+                // The committed outcome is authoritative even if a secondary
+                // status read fails. Do not discard successful sync evidence.
+                let status=client.read_sync_status(&state, adapter.identity(), &cfg.key).ok();
                 Ok(jobs::Outcome {
                     clear_sync_preview: true,
-                    sync_status: Some(status),
-                    message: {
-                        let mut message=format!("全库同步完成：上传 {} 下载 {}，基线更新 {}",result.pushed.len(),result.pulled.len(),result.baseline_updated);
-                        if let Some(chunk)=adaptive_chunk_summary(&result.chunk_adaptation){message.push_str(" · ");message.push_str(&chunk);}
-                        message
-                    },
+                    sync_status_unavailable:status.is_none(),
+                    sync_status: status,
+                    sync_result:Some(result.clone()),
+                    message:crate::sync_dialog_ui::result_message(&result),
                     service_output: Some(serde_json::to_string_pretty(&result)?),
                     ..Default::default()
                 })
             },
             cx,
-        )
+        )?;
+        self.begin_sync_modal_job(crate::sync_dialog_ui::SyncRun::Execute,Some(observation));
+        Ok(())
     }
     fn coordinated_stage_conflict(&mut self, id: String, cx: &mut Context<Self>) -> Result<()> {
         let cfg = self.reviewed_coordinator_config(cx)?;
@@ -596,7 +606,7 @@ impl Workbench {
             .clone()
             .context("先生成全库同步预览")?;
         self.start_job(
-            "下载认证目录的确切冲突分支",
+            crate::i18n::text("sync.dialog.reviewing"),
             false,
             move |lib, _| {
                 let entry = preview
@@ -618,13 +628,15 @@ impl Workbench {
                         stage,
                         manifest.plan_id,
                     )),
-                    message: "已暂存确切远端冲突分支；逐项选择后仅合并到本机。".into(),
+                    message: crate::i18n::text("sync.dialog.conflict-staged").into(),
                     skip_refresh: true,
                     ..Default::default()
                 })
             },
             cx,
-        )
+        )?;
+        self.begin_sync_modal_job(crate::sync_dialog_ui::SyncRun::Review,None);
+        Ok(())
     }
     fn coordinated_approve_merge(&mut self, id: String, cx: &mut Context<Self>) -> Result<()> {
         let cfg = self.reviewed_coordinator_config(cx)?;
@@ -657,7 +669,7 @@ impl Workbench {
         // Approval is not a commit. Verify native proof now rather than
         // allowing a raw divergent branch to appear approved in the UI.
         self.start_job(
-            "核验精确远端分支、本地合并证明（不上传）",
+            crate::i18n::text("sync.dialog.reviewing"),
             false,
             move |lib, control| {
                 let client = cfg.client()?;
@@ -666,15 +678,15 @@ impl Workbench {
                 )?;
                 Ok(jobs::Outcome {
                     merged_approval: Some((preview.preview_id, approval)),
-                    message:
-                        "本地合并证明已通过，并记录确切版本的推送批准；尚未上传，仍需确认执行同步。"
-                            .into(),
+                    message:crate::i18n::text("sync.dialog.merge-approved").into(),
                     skip_refresh: true,
                     ..Default::default()
                 })
             },
             cx,
-        )
+        )?;
+        self.begin_sync_modal_job(crate::sync_dialog_ui::SyncRun::Review,None);
+        Ok(())
     }
     fn coordinated_abandon(&mut self, confirmed: bool, cx: &mut Context<Self>) -> Result<()> {
         let cfg = self.reviewed_coordinator_config(cx)?;
@@ -695,7 +707,7 @@ impl Workbench {
         );
         self.services.pending_abandon = None;
         self.start_job(
-            "保留证据并解除活动事务",
+            crate::i18n::text("sync.dialog.releasing"),
             false,
             move |lib, _| {
                 let adapter = litshop_sync_native::NativeSyncLibrary::new(lib)?;
@@ -706,13 +718,15 @@ impl Workbench {
                 Ok(jobs::Outcome {
                     clear_sync_preview: true,
                     sync_status: Some(status),
-                    message: "活动事务已解除；证据保留，请重新预览".into(),
+                    message: crate::i18n::text("sync.dialog.released").into(),
                     skip_refresh: true,
                     ..Default::default()
                 })
             },
             cx,
-        )
+        )?;
+        self.begin_sync_modal_job(crate::sync_dialog_ui::SyncRun::Release,None);
+        Ok(())
     }
     fn refresh_sync_status(&mut self, cx: &mut Context<Self>) -> Result<()> {
         let cfg = self.services.config(Some("catalog"), cx)?;
@@ -850,19 +864,21 @@ impl Workbench {
         }
         self.services.organization_approval = None;
         self.start_job(
-            "逐定义审阅组织三方合并（不修改本机或远端）",
+            crate::i18n::text("sync.dialog.reviewing"),
             false,
             move |_, _| {
                 let reviewed = litshop_sync_native::preview_organization_merge(&preview, &choices)?;
                 Ok(jobs::Outcome {
                     organization_review: Some(reviewed),
-                    message: "组织候选已重新计算；解决所有字段和结构分歧后仍须明确批准".into(),
+                    message: crate::i18n::text("sync.dialog.organization-reviewed").into(),
                     skip_refresh: true,
                     ..Default::default()
                 })
             },
             cx,
-        )
+        )?;
+        self.begin_sync_modal_job(crate::sync_dialog_ui::SyncRun::Review,None);
+        Ok(())
     }
     fn approve_organization_candidate(&mut self, cx: &mut Context<Self>) -> Result<()> {
         let preview = self
@@ -881,7 +897,7 @@ impl Workbench {
             .context("尚未处理所有组织冲突或结构无效")?;
         if MessageDialog::new().set_title(crate::i18n::text("dialog.services-ui.approve-the-exact-organization-merge-candidate")).set_description(crate::i18n::format_text("dynamic.sync.organization-review",&[("plan",format!("{}",review.plan_id)),("collections",format!("{}",candidate.collections.len())),("searches",format!("{}",candidate.saved_searches.len()))])).set_buttons(MessageButtons::YesNo).show()!=MessageDialogResult::Yes{return Ok(())}
         self.start_job(
-            "生成经过审阅的组织合并证明（尚未提交）",
+            crate::i18n::text("sync.dialog.reviewing"),
             false,
             move |_, _| {
                 let approval = litshop_sync_native::approve_organization_merge(
@@ -891,13 +907,15 @@ impl Workbench {
                 )?;
                 Ok(jobs::Outcome {
                     organization_approval: Some(approval),
-                    message: "组织候选证明已生成；下一步明确确认全库同步".into(),
+                    message: crate::i18n::text("sync.dialog.organization-approved").into(),
                     skip_refresh: true,
                     ..Default::default()
                 })
             },
             cx,
-        )
+        )?;
+        self.begin_sync_modal_job(crate::sync_dialog_ui::SyncRun::Review,None);
+        Ok(())
     }
     fn render_organization_merge_review(&self, cx: &mut Context<Self>) -> Div {
         let review = self.services.organization_review.as_ref();
@@ -936,14 +954,7 @@ impl Workbench {
                 .min(count.saturating_sub(1));
             let end = (start + 12).min(count);
             card = card
-                .child(muted(format!(
-                    "计划 {} · 未决 {} / 共 {} 项 · {}–{} 项",
-                    r.plan_id,
-                    r.unresolved().len(),
-                    count,
-                    start,
-                    end
-                )))
+                .child(muted(crate::i18n::format_text("sync.dialog.organization-plan",&[("plan",r.plan_id.to_string()),("unresolved",r.unresolved().len().to_string()),("total",count.to_string()),("start",(if end==0{0}else{start+1}).to_string()),("end",end.to_string())])))
                 .children(r.validation_error.as_ref().map(|e| {
                     div()
                         .p_2()
@@ -982,18 +993,18 @@ impl Workbench {
                         row = row.child(muted(crate::i18n::format_text("dynamic.sync.superseded",&[("choice",format!("{superseded}"))])));
                     }
                     for (side, label, v) in [
-                        (0, "基准", &c.base),
-                        (1, "本地", &c.local),
-                        (2, "远端", &c.remote),
+                        (0, crate::i18n::text("sync.dialog.base"), &c.base),
+                        (1, crate::i18n::text("sync.dialog.local"), &c.local),
+                        (2, crate::i18n::text("sync.dialog.remote"), &c.remote),
                     ] {
                         let shown = v
                             .as_ref()
                             .map(|v| serde_json::to_string_pretty(v).unwrap_or_default())
-                            .unwrap_or_else(|| "无定义/值".into());
+                            .unwrap_or_else(|| crate::i18n::text("sync.dialog.no-definition").into());
                         let display = if shown.chars().count() > 3000 {
                             format!(
-                                "{}\n…请复制完整值查看",
-                                shown.chars().take(3000).collect::<String>()
+                                "{}\n…{}",
+                                shown.chars().take(3000).collect::<String>(),crate::i18n::text("sync.dialog.copy-complete")
                             )
                         } else {
                             shown
@@ -1072,11 +1083,7 @@ impl Workbench {
                 }));
             if let Some(candidate) = r.candidate.as_ref() {
                 card = card
-                    .child(heading(format!(
-                        "候选有效 · {} 分类 · {} 搜索",
-                        candidate.collections.len(),
-                        candidate.saved_searches.len()
-                    )))
+                    .child(heading(crate::i18n::format_text("sync.dialog.organization-candidate",&[("collections",candidate.collections.len().to_string()),("searches",candidate.saved_searches.len().to_string())])))
                     .child(
                         button(
                             "copy-organization-merged-candidate",
@@ -1127,10 +1134,7 @@ impl Workbench {
                 let q = v.content["saved_searches"].as_array().map_or(0, Vec::len);
                 let bytes = serde_json::to_vec(v).unwrap_or_default();
                 let digest = format!("{:x}", Sha256::digest(&bytes));
-                format!(
-                    "{label}: {n} 分类定义 · {q} 搜索定义 · SHA256 {}",
-                    &digest[..16]
-                )
+                crate::i18n::format_text("sync.dialog.organization-summary",&[("label",label.to_owned()),("collections",n.to_string()),("searches",q.to_string()),("sha",digest[..16].to_owned())])
             } else {
                 crate::i18n::format_text("dynamic.sync.unknown-previous",&[("label",format!("{label}"))])
             }
@@ -1142,11 +1146,11 @@ impl Workbench {
 
         let mut card = card()
             .child(heading(crate::i18n::text("ui.services-ui.library-organization-sync-preview")))
-            .child(muted(format!("{:?}: {}", meta.action, meta.reason)));
+            .child(muted(format!("{}: {}", sync_action_label(meta.action),display_untrusted(&meta.reason,300))));
         for (i, (label, value)) in [
-            ("基准", &meta.base),
-            ("本地", &meta.local),
-            ("远端", &meta.remote),
+            (crate::i18n::text("sync.dialog.base"), &meta.base),
+            (crate::i18n::text("sync.dialog.local"), &meta.local),
+            (crate::i18n::text("sync.dialog.remote"), &meta.remote),
         ]
         .into_iter()
         .enumerate()
@@ -1179,7 +1183,7 @@ impl Workbench {
         if conflict {
             card=card.child(muted(crate::i18n::text("ui.services-ui.organization-definitions-diverge-review-complete-snapshots-and-choose-th")))
                 .child(div().flex().gap_1().children([("采用本地定义",litshop_sync::MetadataConflictChoice::Local),("采用远端定义",litshop_sync::MetadataConflictChoice::Remote)].into_iter().enumerate().map(|(i,(label,choice))|button(("organization-conflict-choice",i),crate::i18n::selected(crate::i18n::choice_label(label), self.services.metadata_choice==Some(choice))).on_click(cx.listener(move|this,_,_,cx|{
-                    if MessageDialog::new().set_title(label).set_description(crate::i18n::text("dialog.services-ui.confirm-this-authenticated-snapshot-the-preview-is-revalidated-at")).set_buttons(MessageButtons::YesNo).show()==MessageDialogResult::Yes{this.services.metadata_choice=Some(choice);this.services.organization_approval=None;}cx.notify();
+                    if MessageDialog::new().set_title(crate::i18n::choice_label(label).full.to_string()).set_description(crate::i18n::text("dialog.services-ui.confirm-this-authenticated-snapshot-the-preview-is-revalidated-at")).set_buttons(MessageButtons::YesNo).show()==MessageDialogResult::Yes{this.services.metadata_choice=Some(choice);this.services.organization_approval=None;}cx.notify();
                 })))));
         }
         if conflict
@@ -1193,7 +1197,7 @@ impl Workbench {
         }
         Some(card)
     }
-    fn render_coordinated_sync(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_coordinated_sync(&self, cx: &mut Context<Self>) -> Div {
         let preview = self.services.sync_preview.as_ref();
         let reviewed_config = self
             .services
@@ -1217,7 +1221,7 @@ impl Workbench {
             && self.services.organization_approval.is_none();
         let idle = self.job.is_none();
         let can_commit = idle && reviewed_config && unresolved == 0 && !org_unresolved;
-        pref_group(crate::i18n::text("text.synchronization"))
+        div().flex().flex_col().gap_2()
           .children(self.services.sync_status.as_ref().map(|s|muted(if s.pending_transaction_id.is_some(){crate::i18n::text("sync-status-pending")}else if s.baseline_catalog_id.is_some(){crate::i18n::text("sync-status-complete")}else{crate::i18n::text("sync-status-none")})))
           .child(div().flex().flex_wrap().gap_1()
              .children(idle.then(||pref_button("coordinator-preview",crate::i18n::action("coordinator-preview")).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.coordinated_preview(cx){this.report(Err(e),"");}cx.notify();}))))
@@ -1244,8 +1248,8 @@ impl Workbench {
                    range.filter_map(|i|this.services.sync_preview.as_ref()?.units.get(i).cloned().map(|unit|{
                        let stage=unit.unit_id.clone();let approve=unit.unit_id.clone();
                        let approved=this.services.merged_approvals.contains_key(&unit.unit_id);
-                       let title=this.rows.iter().find(|(id,_)|id==&unit.unit_id).map(|(_,title)|title.as_str()).unwrap_or("认证文献单元");
-                       div().h(px(if conflicts>0{100.}else{28.})).flex().flex_col().gap_1().border_b_1().border_color(rgb(BORDER))
+                       let title=this.rows.iter().find(|(id,_)|id==&unit.unit_id).map(|(_,title)|title.as_str()).unwrap_or(crate::i18n::text("sync.dialog.unit"));
+                       div().h(px(if conflicts>0{172.}else{28.})).flex().flex_col().gap_1().border_b_1().border_color(rgb(BORDER)).pb_1()
                         .child(div().text_sm().truncate().child(format!("{}  ·  {}",sync_action_label(unit.action),title)))
                         .children((this.desktop.show_diagnostics || unit.action==litshop_sync::SyncAction::Conflict).then(||muted(display_untrusted(&unit.reason,150))))
                         .children((unit.action==litshop_sync::SyncAction::Conflict).then(||muted(crate::i18n::format_text("dynamic.sync.conflict-identities",&[("local",format!("{}",unit.local.as_ref().map(|s|s.tree_sha256.as_str()).unwrap_or(crate::i18n::text("dynamic-label.none")))),("remote",format!("{}",unit.remote.as_ref().map(|s|s.plan_id.as_str()).unwrap_or(crate::i18n::text("dynamic-label.none"))))]))))
@@ -1253,7 +1257,7 @@ impl Workbench {
                            .children((!approved).then(||pref_button(("coordinator-stage",i),crate::i18n::action("coordinator-stage")).on_click(cx.listener(move|this,_,_,cx|{if let Err(e)=this.coordinated_stage_conflict(stage.clone(),cx){this.report(Err(e),"");}cx.notify();}))))
                            .child(pref_button(("coordinator-approve-merge",i),if approved{crate::i18n::action("coordinator-approve-merge-revoke")}else{crate::i18n::action("coordinator-approve-merge")}).on_click(cx.listener(move|this,_,_,cx|{if let Err(e)=this.coordinated_approve_merge(approve.clone(),cx){this.report(Err(e),"");}cx.notify();})))))
                    })).collect::<Vec<_>>()
-               })).h(px((count.clamp(1,6) as f32)*if conflicts>0{100.}else{28.})))
+               })).h(px((count.clamp(1,6) as f32)*if conflicts>0{172.}else{28.})))
           }))
           .children(self.render_organization_sync_preview(cx))
     }
@@ -1844,49 +1848,6 @@ impl Workbench {
     pub(super) fn render_services(&self, cx: &mut Context<Self>) -> AnyElement {
         let s = &self.services;
         let busy = self.job.is_some();
-        if let Some(conflict) = self.render_conflict(cx) {
-            return preference_review(div().id("service-conflict-review-pane").flex_1().min_w_0().h_full().overflow_y_scroll().p_3().flex().flex_col().gap_3()
-                .child(heading(crate::i18n::text("ui.services-ui.sync-conflict-local-review")))
-                .child(muted(crate::i18n::text("ui.services-ui.commit-locally-only")))
-                .child(conflict)).into_any_element();
-        }
-        if s.sync_review_open {
-            return preference_review(div()
-                .id("service-sync-review-pane")
-                .flex_1()
-                .min_w_0()
-                .h_full()
-                .overflow_y_scroll()
-                .p_3()
-                .flex()
-                .flex_col()
-                .gap_3()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap_2()
-                        .child(div().flex_1().child(heading(crate::i18n::text("sync-preview-heading"))))
-                        .child(
-                            pref_button("sync-review-back", crate::i18n::action("sync-review-back")).on_click(cx.listener(
-                                |this, _, _, cx| {
-                                    this.services.sync_review_open = false;
-                                    cx.notify();
-                                },
-                            )),
-                        ),
-                )
-                .children(s.last_local_merge.as_ref().map(|msg| {
-                    card()
-                        .child(heading(crate::i18n::text("ui.services-ui.local-merge-committed-not-uploaded")))
-                        .child(muted(msg.clone()))
-                        .child(muted(
-                            crate::i18n::text("ui.services-ui.preview-required"),
-                        ))
-                }))
-                .child(self.render_coordinated_sync(cx)))
-                .into_any_element();
-        }
         let field = |label:&str,input:&Entity<InputState>| div().flex().items_center().gap_2().min_h(px(36.)).items_start()
             .child(div().w(px(82.)).flex_shrink_0().text_right().text_sm().text_color(rgb(MUTED)).pt_2().child(label.to_owned()))
             .child(div().flex_1().min_w_0().child(Input::new(input).disabled(busy)));
@@ -1950,12 +1911,16 @@ impl Workbench {
                 .children(self.desktop.show_diagnostics.then(||field(crate::i18n::text("setting-field-6"),&s.sync_unit)))
                 .children(s.remote_plan.as_ref().map(|p|muted(p.details.clone())))
                 .child(div().flex().gap_2().child(pref_button("coordinator-preview",crate::i18n::action("coordinator-preview-sync")).on_click(cx.listener(|this,_,_,cx| { if let Err(e)=this.coordinated_preview(cx){this.report(Err(e),"");}cx.notify(); })))
-                        .children(s.sync_preview.is_some().then(||pref_button("open-sync-review",crate::i18n::action("open-sync-review")).on_click(cx.listener(|this,_,_,cx| { this.services.sync_review_open=true;cx.notify(); })))))
+                        .children(s.sync_preview.is_some().then(||pref_button("open-sync-review",crate::i18n::action("open-sync-review")).on_click(cx.listener(|this,_,_,cx| { this.request_sync_dialog(cx);cx.notify(); })))))
                 .children(s.sync_advanced.then(||div().flex().flex_wrap().gap_2()
                     .child(ds::action("remote-inspect","info",crate::i18n::action("remote-inspect"),true).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.sync_inspect(cx){this.report(Err(e),"");}cx.notify();})))
                     .child(ds::action("remote-push","sync",crate::i18n::action("remote-push"),true).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.sync_upload(cx){this.report(Err(e),"");}cx.notify();})))
                     .child(ds::action("remote-conflict-preview","sort",crate::i18n::action("remote-conflict-preview"),true).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.sync_preview_conflict(cx){this.report(Err(e),"");}cx.notify();}))))))) 
             .children((tab==ServiceTab::Recovery).then(||self.library_backup_card(cx)))
+            .children((tab==ServiceTab::Recovery).then(||pref_group(crate::i18n::text("import-recovery.title"))
+                .child(div().flex().child(pref_button("import-recovery-open",crate::i18n::action("import-recovery.open")).on_click(cx.listener(|this,_,window,cx|{
+                    if let Err(e)=this.open_import_recovery(window,cx){this.report(Err(e),"");}cx.notify();
+                }))))))
             .children((tab==ServiceTab::Recovery).then(||self.render_independent_recovery(cx)))
             .children((tab==ServiceTab::Recovery).then(||div().flex().items_center().gap_2()
                 .child(ds::action("recover-directory","folder",crate::i18n::action("recover-directory"),true).on_click(cx.listener(|this,_,window,cx|{if let Err(e)=this.open_package_panel(package_ui::PackageMode::RecoverDirectory,window,cx){this.report(Err(e),"");}cx.notify();})))

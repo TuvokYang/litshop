@@ -4,10 +4,24 @@ use super::*;
 use litshop_research::study_scheduler::{StudyDashboard,StudyTask,TaskStatus,TodoStatus};
 
 const CARD_W:f32=164.;
-const CARD_H:f32=224.;
 const X_STEP:f32=188.;
-const Y_STEP:f32=262.;
+const LAYER_GAP:f32=38.;
 const PAD:f32=12.;
+const CARD_PAD:f32=8.;
+const CARD_GAP:f32=4.;
+const TITLE_H:f32=20.;
+const STATUS_H:f32=26.;
+const TODO_H:f32=18.;
+const METRIC_LINE_H:f32=16.;
+const METRIC_ROW_GAP:f32=3.;
+const METRIC_GRID_H:f32=4.*2.*METRIC_LINE_H+3.*METRIC_ROW_GAP;
+fn card_height(has_todo:bool,has_metrics:bool)->f32{
+    // Border and padding included. Every child has the same exact fixed
+    // height used by this geometry; the last metrics cannot cross the border.
+    2.+2.*CARD_PAD+TITLE_H+CARD_GAP+STATUS_H
+        +if has_todo{TODO_H+CARD_GAP}else{0.}
+        +if has_metrics{METRIC_GRID_H+CARD_GAP}else{0.}
+}
 
 pub(super) fn task_color(status:TaskStatus)->u32{
     match status{
@@ -37,9 +51,11 @@ fn timeline(d:&StudyDashboard,t:&StudyTask)->String{
     let Some(time)=d.timelines.get(&t.id) else{return String::new()};
     let mut items=Vec::new();
     // Actual journal epoch milliseconds, not fabricated provider timestamps.
-    if let Some(start)=time.started_ms {items.push(format!("{} {}",i18n::text("study.task.started-at"),stamp(start)));}
-    if let Some(end)=time.ended_ms {items.push(format!("{} {}",i18n::text("study.task.ended-at"),stamp(end)));}
-    if let Some(ms)=time.elapsed_ms(now_ms()){items.push(format!("{} {:.2}s",i18n::text("study.task.duration"),ms as f64/1000.));}
+    if t.status!=TaskStatus::Pending{
+        if let Some(start)=time.started_ms {items.push(format!("{} {}",i18n::text("study.task.started-at"),stamp(start)));}
+        if let Some(end)=time.ended_ms {items.push(format!("{} {}",i18n::text("study.task.ended-at"),stamp(end)));}
+        if let Some(ms)=time.elapsed_ms(now_ms()){items.push(format!("{} {:.2}s",i18n::text("study.task.duration"),ms as f64/1000.));}
+    }
     if let Some(at)=time.invalidated_ms{items.push(format!("{} {}",i18n::text("study.task.invalidated-at"),stamp(at)));}
     items.push(format!("{} {} · {} {}",i18n::text("study.task.attempts"),time.attempt_count,i18n::text("study.task.checkpoint"),time.checkpoints));
     items.join(" · ")
@@ -50,7 +66,7 @@ fn stamp(ms:u64)->String{
         .unwrap_or_else(||ms.to_string())
 }
 /// Layered deterministic DAG coordinates, independent of parent hierarchy.
-fn positions(tasks:&[StudyTask])->BTreeMap<String,(f32,f32)>{
+fn positions(tasks:&[StudyTask],heights:&BTreeMap<String,f32>)->BTreeMap<String,(f32,f32)>{
     let mut indegree:BTreeMap<&str,usize>=tasks.iter().map(|t|(t.id.as_str(),t.dependencies.len())).collect();
     let mut children=BTreeMap::<&str,Vec<&str>>::new();
     let mut levels=BTreeMap::<&str,usize>::new();
@@ -66,11 +82,18 @@ fn positions(tasks:&[StudyTask])->BTreeMap<String,(f32,f32)>{
             if *n==0{ready.insert(child);}
         }
     }
+    let mut layer_heights=BTreeMap::<usize,f32>::new();
+    for task in tasks{
+        let level=levels.get(task.id.as_str()).copied().unwrap_or_default();
+        let height=layer_heights.entry(level).or_default();*height=height.max(heights[&task.id]);
+    }
+    let mut layer_y=BTreeMap::new();let mut y=PAD;
+    for (level,height) in layer_heights{layer_y.insert(level,y);y+=height+LAYER_GAP;}
     let mut rows=BTreeMap::<usize,usize>::new();
     tasks.iter().map(|task|{
         let level=levels.get(task.id.as_str()).copied().unwrap_or_default();
         let row=rows.entry(level).or_default();
-        let pos=(PAD+*row as f32*X_STEP,PAD+level as f32*Y_STEP);
+        let pos=(PAD+*row as f32*X_STEP,layer_y[&level]);
         *row+=1;(task.id.clone(),pos)
     }).collect()
 }
@@ -183,49 +206,82 @@ pub(in crate::agent_ui) fn render_task_todo(data:&StudyDashboard,task:Option<&st
             }))
         ))
 }
-fn metric_lines(stats:&litshop_plugins::turn_telemetry::TurnStatistics)->Vec<(String,String)>{
+fn metric_lines(metric:&super::TaskRunStatistics)->Vec<(String,String)>{
+    let stats=&metric.statistics;
     let token=|n:Option<u64>|n.map(litshop_plugins::agent_telemetry::format_token_count).unwrap_or_else(||"—".into());
     let number=|n:Option<f64>|n.map(|n|format!("{n:.2}")).unwrap_or_else(||"—".into());
     let tokens=&stats.tokens;
     let cache=stats.cache_hit_percent.map(|n|format!("{n:.2}%")).unwrap_or_else(||"—".into());
     vec![
         (i18n::compact("agent.live.input").into(),token(tokens.input_total)),(i18n::compact("agent.live.output").into(),token(tokens.write)),
-        (i18n::compact("agent.metrics.cache-hit").into(),cache),(i18n::compact("study.task.duration").into(),format!("{:.2}s",stats.elapsed_ms as f64/1000.)),
+        (i18n::compact("agent.metrics.cache-hit").into(),cache),(i18n::compact("study.task.duration").into(),format!("{:.2}s",metric.live_elapsed_ms.unwrap_or(stats.elapsed_ms) as f64/1000.)),
         ("TPS".into(),number(stats.average_tps)),("RPM".into(),number(stats.rpm)),
-        (i18n::compact("study.task.tool-calls").into(),format!("{}/{}",stats.tools.native.started,stats.tools.provider.started)),
+        (i18n::compact("study.graph.tools-order").into(),format!("{}{}/{}{}",if stats.tools.truncated{"≥"}else{""},stats.tools.native.started,if stats.tools.truncated{"≥"}else{""},stats.tools.provider.started)),
         (i18n::compact("study.task.rounds").into(),stats.tools.rounds.map(|n|n.to_string()).unwrap_or_else(||"—".into()))
     ]
 }
 fn metric_grid(rows:Vec<(String,String)>)->Div{
-    div().flex().flex_col().flex_shrink_0().gap(px(3.)).children(rows.chunks(2).map(|pair|{
-        div().flex().items_center().flex_shrink_0().gap_1().children(pair.iter().map(|(label,value)|{
-            div().flex_1().min_w_0().flex().flex_col().gap(px(0.))
-                .child(div().flex_shrink_0().text_xs().text_color(rgb(ds::MUTED)).child(label.clone()))
-                .child(div().flex_shrink_0().text_xs().text_color(rgb(ds::INK)).child(value.clone()))
+    div().h(px(METRIC_GRID_H)).flex().flex_col().flex_shrink_0().gap(px(METRIC_ROW_GAP)).children(rows.chunks(2).map(|pair|{
+        div().h(px(2.*METRIC_LINE_H)).flex().items_center().flex_shrink_0().gap_1().children(pair.iter().map(|(label,value)|{
+            div().flex_1().min_w_0().flex().flex_col()
+                .child(div().h(px(METRIC_LINE_H)).flex_shrink_0().text_xs().line_height(px(METRIC_LINE_H)).truncate().text_color(rgb(ds::MUTED)).child(label.clone()))
+                .child(div().h(px(METRIC_LINE_H)).flex_shrink_0().text_xs().line_height(px(METRIC_LINE_H)).truncate().text_color(rgb(ds::INK)).child(value.clone()))
         }))
     }))
+}
+fn metric_details(metric:&super::TaskRunStatistics)->String{
+    let stats=&metric.statistics;
+    use litshop_plugins::turn_telemetry::TokenBasis;
+    let basis=match stats.token_basis{
+        TokenBasis::ProviderTurn=>"agent.archive.basis.provider",
+        TokenBasis::ObservedModelCalls=>"agent.archive.basis.observed",
+        TokenBasis::LegacyResponseUnknownScope=>"agent.metrics.reported-response",
+        TokenBasis::Unreported=>"agent.live.unreported",
+    };
+    let unknown=||i18n::text("agent.live.unreported").to_owned();
+    let token=|n:Option<u64>|n.map(|n|n.to_string()).unwrap_or_else(unknown);
+    let decimal=|n:Option<f64>|n.map(|n|format!("{n:.2}")).unwrap_or_else(unknown);
+    let t=&stats.tokens;
+    let mut rows=vec![format!("{}: {}",i18n::text("agent.archive.token-basis"),i18n::text(basis))];
+    for (key,n) in [("agent.metrics.input-total",t.input_total),("agent.metrics.read",t.read),("agent.metrics.write",t.write),("agent.metrics.read-cache",t.read_cache),("agent.metrics.write-cache",t.write_cache)]{rows.push(format!("{}: {}",i18n::text(key),token(n)));}
+    for (key,n) in [("agent.metrics.avg-tps",stats.average_tps),("agent.metrics.max-tps",stats.max_tps),("agent.metrics.rpm",stats.rpm)]{rows.push(format!("{}: {}",i18n::text(key),decimal(n)));}
+        if let Some(elapsed)=metric.live_elapsed_ms{
+        rows.push(format!("{}: {} ms",i18n::text("agent.archive.elapsed"),elapsed));
+    }
+    rows.push(format!("{}: {} ms · {}: {}",i18n::text(if metric.live_elapsed_ms.is_some(){"study.graph.observed-interval"}else{"agent.archive.elapsed"}),stats.elapsed_ms,i18n::text("agent.metrics.model-calls"),stats.observed_model_calls));
+    rows.push(format!("{}: {}",i18n::text("agent.metrics.cache-hit"),stats.cache_hit_percent.map(|v|format!("{v:.2}%")).unwrap_or_else(unknown)));
+    rows.push(format!("{}: {}",i18n::text("agent.metrics.rounds"),token(stats.tools.rounds)));
+    rows.push(i18n::text("agent.archive.tool-count-order").into());
+    for (key,c) in [("agent.metrics.provider-tools",&stats.tools.provider),("agent.metrics.native-tools",&stats.tools.native)]{
+        rows.push(format!("{}: {} / {} / {} / {} / {}",i18n::compact(key),c.started,c.completed,c.failed,c.denied,c.unresolved));
+    }
+    if stats.tools.truncated{rows.push(i18n::text("study.graph.tools-truncated").into());}
+    rows.join("\n")
+}
+fn todo_status_key(status:TodoStatus)->&'static str{
+    match status{TodoStatus::Pending=>"study.task.pending",TodoStatus::Running=>"study.task.running",TodoStatus::Done=>"study.todo.history.completed",TodoStatus::Invalidated=>"study.task.invalidated"}
 }
 fn speed_color(tps:Option<f64>)->u32{
     // Color is merely a visualization of actual measured wall-turn TPS.
     match tps{Some(v) if v>=60.=>0x8655CF,Some(v) if v>=20.=>0x1596B9,_=>0x497FE7}
 }
-pub(super) fn render_graph_body(data:Option<&StudyDashboard>,statistics:&BTreeMap<String,litshop_plugins::turn_telemetry::TurnStatistics>,_cx:&mut Context<AgentWindow>)->Div{
+pub(super) fn render_graph_body(data:Option<&StudyDashboard>,statistics:&BTreeMap<String,super::TaskRunStatistics>,_cx:&mut Context<AgentWindow>)->Div{
     let mut shell=div().flex_1().min_w_0().min_h_0().h_full().flex().flex_col()
         .children(data.map(|d|{let(done,total)=d.progress();div().flex().justify_end().items_center().gap_1().p_2().child(ring(done,total)).child(muted(format!("{done}/{total}")))}));
     let Some(data)=data else{return shell.child(div().p_3().text_sm().text_color(rgb(ds::MUTED)).child(i18n::text("study.task.init-hint")));};
-    let points=positions(&data.schedule.tasks);
     let card_heights=data.schedule.tasks.iter().map(|task|{
         let has_todo=data.todos.iter().any(|item|item.task_id==task.id&&matches!(item.status,TodoStatus::Running|TodoStatus::Pending));
-        let height=if statistics.contains_key(&task.id){CARD_H}else if has_todo{92.}else{72.};
+        let height=card_height(has_todo,statistics.contains_key(&task.id));
         (task.id.clone(),height)
     }).collect::<BTreeMap<_,_>>();
+    let points=positions(&data.schedule.tasks,&card_heights);
     let width=points.values().map(|p|p.0+CARD_W+PAD).fold(390.,f32::max);
     let height=points.iter().map(|(id,p)|p.1+card_heights[id]+PAD).fold(100.,f32::max);
     let mut edges=Vec::new();
     for task in &data.schedule.tasks{
         for dep in &task.dependencies{
             if let (Some(a),Some(z))=(points.get(dep),points.get(&task.id)){
-                edges.push((*a,*z,card_heights[dep],task.status==TaskStatus::Running));
+                edges.push((*a,*z,card_heights[dep],task.status==TaskStatus::Running&&!task.blocked_by.contains(dep)));
             }
         }
     }
@@ -260,29 +316,50 @@ pub(super) fn render_graph_body(data:Option<&StudyDashboard>,statistics:&BTreeMa
             .children(data.schedule.tasks.iter().map(|task|{
                 let (x,y)=points[&task.id];
                 let stats=statistics.get(&task.id);
-                let color=if task.status==TaskStatus::Running{speed_color(stats.and_then(|s|s.average_tps))}else{task_color(task.status)};
+                let color=if task.status==TaskStatus::Running{speed_color(stats.and_then(|s|s.statistics.average_tps))}else{task_color(task.status)};
                 let metrics=stats.map(metric_lines);
                 let todos=data.todos.iter().filter(|t|t.task_id==task.id).map(|t|{
-                    let mut detail=format!("{}: {:?}",approval_visible(&t.title),t.status);
+                    let mut detail=format!("{}: {} · {} {}",approval_visible(&t.title),i18n::compact(todo_status_key(t.status)),i18n::text("study.todo.history.created"),stamp(t.created_ms));
                     if let Some(ms)=t.started_ms{detail.push_str(&format!(" · {} {}",i18n::text("study.task.started-at"),stamp(ms)));}
                     if let Some(ms)=t.ended_ms{detail.push_str(&format!(" · {} {}",i18n::text("study.task.ended-at"),stamp(ms)));}
                     if let Some(ms)=t.invalidated_ms{detail.push_str(&format!(" · {} {}",i18n::text("study.task.invalidated-at"),stamp(ms)));}
                     if let Some(ms)=t.elapsed_ms(now_ms()){detail.push_str(&format!(" · {} {:.2}s",i18n::text("study.task.duration"),ms as f64/1000.));}
                     detail
                 }).collect::<Vec<_>>().join("\n");
-                let tip:SharedString=format!("{}\n{}\n{}\n{}\n{}\n{}",approval_visible(&task.title),timeline(data,task),approval_visible(&task.prompt),task.last_output.as_deref().map(approval_visible).unwrap_or_default(),todos,metrics.as_ref().map(|m|m.iter().map(|(k,v)|format!("{k} {v}")).collect::<Vec<_>>().join(" · ")).unwrap_or_default()).into();
+                let tip:SharedString=format!("{}\n{}\n{}\n{}",approval_visible(&task.title),timeline(data,task),stats.map(metric_details).unwrap_or_else(||i18n::text("agent.live.unreported").to_owned()),todos).into();
                 let (done,total)=data.todo_progress(Some(&task.id));
                 let current=data.todos.iter().find(|item|item.task_id==task.id&&item.status==TodoStatus::Running)
                     .or_else(||data.todos.iter().find(|item|item.task_id==task.id&&item.status==TodoStatus::Pending))
                     .map(|item|approval_visible(&item.title));
                 div().id(SharedString::from(format!("study-graph-node-{}",task.id))).absolute().top(px(y)).left(px(x)).w(px(CARD_W)).h(px(card_heights[&task.id]))
-                    .flex().flex_col().gap_1().p_2().rounded_md().bg(rgb(ds::SURFACE)).border_1().border_color(rgb(color))
+                    .flex().flex_col().gap(px(CARD_GAP)).p(px(CARD_PAD)).rounded_md().bg(rgb(ds::SURFACE)).border_1().border_color(rgb(color))
                     .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
-                    .child(div().flex_shrink_0().text_sm().truncate().font_weight(gpui::FontWeight::SEMIBOLD).child(approval_visible(&task.title)))
-                    .child(div().flex_shrink_0().flex().items_center().gap_1().child(ring(done,total)).child(muted(format!("{done}/{total}"))).child(div().text_xs().text_color(rgb(color)).child(i18n::compact(status_key(task.status)))))
-                    .children(current.map(|todo|div().flex_shrink_0().text_xs().truncate().text_color(rgb(ds::MUTED)).child(todo)))
+                    .child(div().h(px(TITLE_H)).line_height(px(TITLE_H)).flex_shrink_0().text_sm().truncate().font_weight(gpui::FontWeight::SEMIBOLD).child(approval_visible(&task.title)))
+                    .child(div().h(px(STATUS_H)).flex_shrink_0().flex().items_center().gap_1().child(ring(done,total)).child(muted(format!("{done}/{total}"))).child(div().text_xs().text_color(rgb(color)).child(i18n::compact(status_key(task.status)))))
+                    .children(current.map(|todo|div().h(px(TODO_H)).line_height(px(TODO_H)).flex_shrink_0().text_xs().truncate().text_color(rgb(ds::MUTED)).child(todo)))
                     .children(metrics.map(metric_grid))
             }))
         ));
     shell
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    fn task(id:&str,deps:&[&str])->StudyTask{
+        StudyTask{id:id.into(),title:id.into(),prompt:String::new(),dependencies:deps.iter().map(|d|d.to_string()).collect(),parent_id:None,
+            status:TaskStatus::Pending,revision:1,last_output:None,active_run:None,blocked_by:vec![]}
+    }
+    #[test]
+    fn layered_graph_geometry_reserves_metrics_and_current_todo_without_overlap(){
+        let tasks=vec![task("a",&[]),task("b",&[]),task("c",&["a","b"]),task("d",&["c"])];
+        let heights=BTreeMap::from([("a".into(),card_height(true,true)),("b".into(),card_height(false,false)),("c".into(),card_height(false,true)),("d".into(),card_height(true,false))]);
+        assert_eq!(card_height(false,true)-card_height(false,false),METRIC_GRID_H+CARD_GAP);
+        assert_eq!(card_height(true,true)-card_height(false,true),TODO_H+CARD_GAP);
+        assert_eq!(METRIC_GRID_H,4.*2.*METRIC_LINE_H+3.*METRIC_ROW_GAP);
+        let p=positions(&tasks,&heights);
+        assert_eq!(p["a"].1,p["b"].1);assert!(p["b"].0>=p["a"].0+CARD_W);
+        assert_eq!(p["c"].1,p["a"].1+heights["a"]+LAYER_GAP);
+        assert_eq!(p["d"].1,p["c"].1+heights["c"]+LAYER_GAP);
+    }
 }

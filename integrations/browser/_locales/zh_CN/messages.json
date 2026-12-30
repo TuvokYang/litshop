@@ -296,5 +296,13 @@
   "browserNavDenied": {"message": "已拒绝导航申请。"},
   "providerOpenArticleButton": {"message": "打开"},
   "providerArticleOpened": {"message": "文献已打开。请在浏览器审核后采集。"},
-  "providerLinkHint": {"message": "选择可见文献链接后打开，尚未入库。"}
+  "providerLinkHint": {"message": "选择可见文献链接后打开，尚未入库。"},
+  "localFileButton": {"message": "文件"},
+  "localFileUpdate": {"message": "请更新连接器后选择文件。"},
+  "localFileArticle": {"message": "请打开目标文献页面。"},
+  "localFileChanged": {"message": "页面或分类已变化，请重新预览。"},
+  "localFileNewUnit": {"message": "新建条目，不修改已有文献。"},
+  "localFileReview": {"message": "核对信息，选择已下载的 PDF 后保存。"},
+  "localFileRequired": {"message": "请选择已下载的 PDF。"},
+  "localFileNotSent": {"message": "未发送。请检查或放弃重试记录。"}
 }

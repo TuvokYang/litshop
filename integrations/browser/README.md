@@ -573,3 +573,21 @@ controlled publisher-shaped DOM and actual local native connector. It
 requires no publisher account or live website, tests CNKI exact URLs without
 DOIs and ordinary CNKI/IEEE link handoff, and verifies a native committed unit.
 Installed toolbar/real publisher site runtime is not established by this test.
+
+## 0.6.3 owner-selected PDF for ordinary articles
+
+On an ordinary article HTML page, choose **File** (文件), review the
+bibliographic fields and current native collection, select a PDF that you
+downloaded normally, then Save. This path does not request the publisher,
+read page selection, collect an offline snapshot, or invoke the automatic
+PDF fetch path. The popup checks exact tab ID, URL, document epoch and
+re-collected fields before and after hashing the selected file; the native
+connector checks its current collection authority, byte length and SHA-256
+and commits the original PDF and metadata to one new literature unit.
+Existing literature is not automatically merged or modified. The provenance
+is explicitly a user-selected file assertion, not publisher authentication.
+
+The provider-specific IEEE/CNKI review remains separate. No CAPTCHA handling,
+credential recovery, publisher download automation or new browser permissions
+are introduced. The source package and production popup handler tests use
+local fixtures; installed toolbar validation still needs a full browser.

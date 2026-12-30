@@ -290,3 +290,34 @@ revision. Owned TS and legacy XPI fixtures cover the native scope, malformed
 and foreign inputs, exact children, draft and removal invalidation, and READ
 denial at the host boundary. These authored fixtures are explicitly trusted
 test inputs, not validation of untrusted third-party sandbox execution.
+
+### Exact reverse direct collection membership
+
+The upstream [Zotero Collections API](https://github.com/zotero/zotero/blob/main/chrome/content/zotero/xpcom/data/collections.js)
+offers `Collections.getCollectionsContainingItems(itemIDs, asIDs)`, which
+returns the collections directly containing **every** supplied item. Litshop
+implements this asynchronous intersection (not a union or recursive ancestor
+lookup) for 1–128 clean, saved, currently hydrated regular-literature IDs;
+duplicate IDs are deduplicated and an empty input returns an empty array.
+The default returns canonical collection instances; `asIDs=true` returns
+legacy numeric or native string IDs in the invocation's local identity model.
+No child membership inheritance, trashed collections, key aliases, remote
+library IDs or arbitrary SQL are accepted.
+
+The independent native READ gate validates the complete requested item set
+before loading; each current scoped manifest must match its exact expected
+revision, and the complete manifest digests and current organization
+identity are revalidated before release. Only those requested items'
+current direct membership facts contribute to the result, not other
+library records or the global index. A deleted, ungranted, unknown, stale
+or ambiguous item rejects the full query, even if its intersection would
+be empty. Deleted and missing-historical collection definitions do not
+contribute. Results are bounded and all canonical identities are checked
+before any worker cache hydration. The API does not grant new permissions,
+perform writes or expose a native file or network channel.
+
+Owned TypeScript and legacy XPI fixtures exercise intersection vs union,
+direct vs ancestor, empty and duplicate inputs, canonical object and ID
+results, permission denial, private/child/deleted items, dirty drafts and
+concurrent membership/organization changes. The test fixtures are local
+authored trusted code, not certification of arbitrary third-party plugins.

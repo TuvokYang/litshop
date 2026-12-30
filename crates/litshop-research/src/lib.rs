@@ -29,7 +29,7 @@ mod evidence_receipt;
 mod citation_tools;
 mod child_tools;
 use attachment_source::{AgentAttachmentIdentity,AgentAttachmentSelection,AgentAttachmentInfo,AgentAttachmentSnapshot,
-    capture_attachment_info,capture_attachment_excerpt,revalidate_attachment_info,revalidate_attachment_excerpt};
+    capture_attachment_info_guarded,capture_attachment_excerpt_guarded,revalidate_attachment_info_guarded,revalidate_attachment_excerpt_guarded};
 use std::collections::BTreeSet;
 use litshop_core::{Library, LibraryReader, UnitManifest, Metadata, AgentSourceLocator,AgentSourceSelection,AgentSourceSnapshot};
 use serde_json::{json,Value};
@@ -195,6 +195,7 @@ impl NativeResearchLease{
         // returned witness after the native approval/audit path. A removed
         // member or revoked grant cannot leak a previously prepared result.
         let late=(||->Result<()>{
+            let current=||!a.cancelled.load(Ordering::Acquire)&&Instant::now()<a.deadline&&!a.host.faulted.load(Ordering::Acquire);
             let reader=LibraryReader::open(&a.host.root)?;
             let scope=a.scope.effective(&reader)?;
             if !witnesses.is_empty(){verify_current(&reader,&scope,&witnesses)?;}
@@ -202,10 +203,10 @@ impl NativeResearchLease{
                 let (approved,keys)=scope.exact_params();
                 match source{
                     ReadWitness::Source(s)=>{scope.ensure_id(&s.selection.unit_id)?;reader.revalidate_agent_source_exact(&s,approved,keys)?;}
-                    ReadWitness::AttachmentInfo(id,s)=>{scope.ensure_id(&id)?;revalidate_attachment_info(&reader,&s,approved,keys)?;}
-                    ReadWitness::AttachmentExcerpt(id,s)=>{scope.ensure_id(&id)?;revalidate_attachment_excerpt(&reader,&s,approved,keys)?;}
+                    ReadWitness::AttachmentInfo(id,s)=>{scope.ensure_id(&id)?;revalidate_attachment_info_guarded(&reader,&s,approved,keys,&current)?;}
+                    ReadWitness::AttachmentExcerpt(id,s)=>{scope.ensure_id(&id)?;revalidate_attachment_excerpt_guarded(&reader,&s,approved,keys,&current)?;}
                     ReadWitness::DeletedUnit(m)=>verify_deleted_receipt(&reader,&scope,&m)?,
-                    ReadWitness::PdfRegion(w)=>{scope.ensure_id(w.unit_id())?;attachment_source::revalidate_pdf_region(&reader,&w,approved,keys)?;}
+                    ReadWitness::PdfRegion(w)=>{scope.ensure_id(w.unit_id())?;attachment_source::revalidate_pdf_region(&reader,&w,approved,keys,&current)?;}
                     ReadWitness::EvidenceReceipt(w)=>w.revalidate(&reader,scope.ids,scope.live_keys.as_ref(),a.selection.contains(ToolId::GetAttachmentExcerpt))?,
                 }
             }
@@ -219,6 +220,7 @@ impl NativeResearchLease{
     fn run(&self,call:LiteratureInvocation<'_>)->Result<(Value,Vec<UnitManifest>,Option<ReadWitness>)>{
         let (tool,args)=call.into_parts();
         let a=&self.authority;
+        let current=||!a.cancelled.load(Ordering::Acquire)&&Instant::now()<a.deadline&&!a.host.faulted.load(Ordering::Acquire);
         let r=LibraryReader::open(&a.host.root)?;
         let scope=a.scope.effective(&r)?;
         // A known item ID outside the exact selected/collection scope is
@@ -288,7 +290,7 @@ impl NativeResearchLease{
             ToolId::ReadPdfRegion=>{
                 let args=litshop_plugins::pdf_region_wire::parse(args)?;scope.ensure_id(&args.id)?;
                 let (approved,keys)=scope.exact_params();
-                let witness=attachment_source::capture_pdf_region(&r,&args,approved,keys)?;
+                let witness=attachment_source::capture_pdf_region(&r,&args,approved,keys,&current)?;
                 Ok((serde_json::to_value(&witness)?,vec![],Some(ReadWitness::PdfRegion(witness))))
             }
             ToolId::VerifyEvidenceNote=>{
@@ -305,7 +307,7 @@ impl NativeResearchLease{
             ToolId::FindAttachmentText=>{
                 let args=litshop_plugins::evidence_wire::parse(args)?;scope.ensure_id(&args.id)?;
                 let selection=evidence_search::selection(&args);let (approved,keys)=scope.exact_params();
-                let snapshot=capture_attachment_excerpt(&r,&selection,approved,keys)?;
+                let snapshot=capture_attachment_excerpt_guarded(&r,&selection,approved,keys,&current)?;
                 let data=evidence_search::locate(&args,&snapshot)?;
                 Ok((data,vec![],Some(ReadWitness::AttachmentExcerpt(args.id,snapshot))))
             }
@@ -327,10 +329,10 @@ impl NativeResearchLease{
                     let length=u32::try_from(positive(args,"length")?)?;
                     ensure!(length<=65536&&offset.checked_add(length as u64).is_some(),"attachment excerpt byte limit");
                     let selection=AgentAttachmentSelection{identity,segment,offset,length};
-                    let snapshot=capture_attachment_excerpt(&r,&selection,approved,keys)?;
+                    let snapshot=capture_attachment_excerpt_guarded(&r,&selection,approved,keys,&current)?;
                     Ok((serde_json::to_value(&snapshot)?,vec![],Some(ReadWitness::AttachmentExcerpt(id,snapshot))))
                 }else{
-                    let snapshot=capture_attachment_info(&r,&identity,approved,keys)?;
+                    let snapshot=capture_attachment_info_guarded(&r,&identity,approved,keys,&current)?;
                     Ok((serde_json::to_value(&snapshot)?,vec![],Some(ReadWitness::AttachmentInfo(id,snapshot))))
                 }
             }

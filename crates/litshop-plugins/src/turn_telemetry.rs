@@ -264,6 +264,12 @@ impl TurnAccumulator{
             tools:ToolObservation{provider:counts(&self.provider_calls),native:counts(&self.native_calls),rounds:None,truncated:self.truncated},
             elapsed_ms,average_tps,max_tps:None,rpm,cache_hit_percent}
     }
+    /// Owner display clock only: no counters are inferred and no receipt is
+    /// changed. An obsolete actor or turn can never read another turn clock.
+    pub(crate) fn elapsed_for(&self,epoch:&str,turn:u64)->Option<u64>{
+        (self.session_epoch.as_deref()==Some(epoch)&&self.turn==turn&&turn>0)
+            .then(||u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX))
+    }
     pub fn statistics(&self)->TurnStatistics{self.statistics_at(u64::try_from(self.started.elapsed().as_millis()).unwrap_or(u64::MAX))}
     pub fn finish(self,status:&SessionStatus,outcome:TurnOutcome)->TurnTelemetryRecord{
         let statistics=self.statistics();
@@ -483,6 +489,17 @@ mod tests{
             started:Instant::now(),started_at_unix_ms:123,config_before:TurnConfigSnapshot::default(),
             before:None,after:None,quota_before:None,quota_after:None,raw_turn:None,model_calls:vec![],
             observed_model_calls:0,aggregate:None,provider_calls:BTreeMap::new(),native_calls:BTreeMap::new(),truncated:false}
+    }
+    #[test]
+    fn silent_turn_elapsed_is_monotonic_and_exact_without_changing_statistics(){
+        let mut a=accumulator();let epoch=a.session_epoch.clone().unwrap();
+        let observed=a.statistics_at(0);
+        a.started=Instant::now()-std::time::Duration::from_secs(4);
+        assert!(a.elapsed_for(&epoch,a.turn).unwrap()>=4000);
+        assert!(a.elapsed_for(&epoch,a.turn+1).is_none());
+        assert!(a.elapsed_for("another-epoch",a.turn).is_none());
+        assert_eq!(a.statistics_at(0),observed);
+        assert!(observed.average_tps.is_none()&&observed.rpm.is_none()&&observed.max_tps.is_none());
     }
     #[test]
     fn turn_observer_keeps_calls_counters_and_rates_separate(){

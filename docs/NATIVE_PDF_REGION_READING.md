@@ -9,7 +9,18 @@ All fields required: exact live literature `id`, `expected_revision`, original
 `rect_ppm:[x0,y0,x1,y1]`. Integer coordinates 0–1,000,000 in normalized visible
 page coordinates (top-left origin) must increase strictly. No cross-page
 selection, arbitrary paths, modified display PDF, scripts, or network.
-Existing native Core origin verification limits original PDF to 64 MiB.
+On Unix systems with a checked owner-only private directory, native original
+PDF streaming/staging is bounded at 256 MiB. Windows and other platforms
+retain the prior 64 MiB PDF path until owner-only staging can be verified;
+native Windows large-PDF staging is unavailable. Core hashes
+the complete exact original using a 64 KiB buffer while creating one
+private, read-only temporary copy outside the authoritative library. That
+copy is verified before/after parsing and removed on scope exit; late
+release checks re-hash the original (no second successful-read staging copy).
+This bounds Rust source buffering, not the PDF engine's internal memory.
+Streaming checksum/copy checks cancellation per chunk. Bounded in-process
+PDFium operations cannot be guaranteed interruptible at an arbitrary native
+call; current authority is checked again before delivering any result.
 An explicitly reviewed immutable original is staged privately and checked;
 PDFium verifies its pinned runtime digest, page inventory, and source
 identity. Native selection is bounded to at most 250,000 page glyphs,

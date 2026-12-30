@@ -16,7 +16,7 @@ pub(super) struct ArchiveScope{
     pub root:PathBuf,pub project:String,pub task:String,
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
-pub(super) struct TailSignature{pub run:Option<String>,pub status:TaskStatus,pub revision:u64}
+pub(super) struct TailSignature{pub run:Option<String>,pub status:TaskStatus,pub revision:u64,pub started:bool}
 #[derive(Clone)]
 pub(super) struct ArchiveRow{
     pub summary:TranscriptSummary,pub prompt:String,pub response:String,
@@ -81,6 +81,7 @@ impl TaskArchive{
     }
     pub fn loading(&self)->bool{self.rx.is_some()}
     pub fn run(&self)->Option<&str>{self.signature.as_ref().and_then(|s|s.run.as_deref())}
+    pub fn started(&self)->bool{self.signature.as_ref().is_some_and(|s|s.started)}
     fn launch(&mut self,direction:Direction){
         if self.rx.is_some(){return}
         let cursor=match direction{Direction::Initial=>None,Direction::Older=>self.records.first().map(|r|r.summary.clone()),Direction::Tail=>self.records.last().map(|r|r.summary.clone())};

@@ -240,6 +240,8 @@ pub struct Outcome {
     pub clear_annotation_note_selection:Option<u64>,
     pub clear_record_review: bool,
     pub sync_preview: Option<litshop_sync::LibrarySyncPreview>,
+    pub sync_result:Option<litshop_sync::LibrarySyncOutcome>,
+    pub sync_status_unavailable:bool,
     pub sync_binding: Option<[u8; 32]>,
     pub merged_approval: Option<(String, litshop_sync::MergedPushApproval)>,
     pub independent_discovery: Option<crate::sync_recovery_ui::IndependentDiscoveryView>,

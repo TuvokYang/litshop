@@ -98,8 +98,9 @@ pub struct StudySnapshot {
     pub revision: u64,
     pub tasks: Vec<StudyTask>,
 }
-/// Read-only scheduler dashboard; latest attempt times come from the verified
-/// append-only journal, not the viewer clock. Invalidations remain visible.
+/// Read-only scheduler dashboard; current attempt times come from verified
+/// append-only history, not the viewer clock. Explicit retry clears only the
+/// current attempt projection; prior runs remain in the immutable journal.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct TaskTimeline {
     pub created_ms: u64,
@@ -700,6 +701,12 @@ impl Projection {
                 t.attempt_count+=1;t.claimed_ms=Some(time);t.started_ms=None;t.ended_ms=None;t.last_run=Some(run.clone());t.last_agent=None;
             }
             Action::Running{agent,..}=>{t.started_ms=Some(time);t.last_agent=agent.clone();}
+            Action::Retry{..}=>{
+                // Pending after explicit retry has no dispatched current run.
+                // A subsequent pending cancel/invalidate must not inherit
+                // the completed prior run, its identity, or its timings.
+                t.claimed_ms=None;t.started_ms=None;t.ended_ms=None;t.last_run=None;t.last_agent=None;
+            }
             Action::Finish{..}|Action::Recover{..}=>t.ended_ms=Some(time),
             Action::Invalidate{..}=>t.invalidated_ms=Some(time),
             Action::Checkpoint{..}=>t.checkpoints=record.checkpoints,
@@ -2515,6 +2522,25 @@ mod tests {
             .claim_ready(MAX_STUDY_CONCURRENCY + 1, &approve(&study))
             .is_err());
         assert_eq!(study.history(0, 100).unwrap().len(), 4);
+    }
+    #[test]
+    fn retry_then_cancel_before_dispatch_never_reuses_previous_attempt_projection(){
+        let (dir,mut study)=setup();let a=study.add_task(spec("A",&[])).unwrap();
+        let claim=study.claim_ready(1,&approve(&study)).unwrap().remove(0);
+        study.mark_running(&a,&claim.run_id).unwrap();
+        study.finish(&a,&claim.run_id,TaskStatus::Succeeded,"old result").unwrap();
+        let old=study.dashboard().unwrap().timelines[&a].clone();
+        assert_eq!(old.last_run.as_deref(),Some(claim.run_id.as_str()));assert!(old.started_ms.is_some()&&old.ended_ms.is_some());
+        let history=study.history(0,100).unwrap();
+        study.retry(&a,task(&study,&a).revision,"new attempt").unwrap();
+        let current=study.dashboard().unwrap().timelines[&a].clone();
+        assert_eq!(current.attempt_count,old.attempt_count);assert_eq!(current.checkpoints,old.checkpoints);
+        assert!(current.last_run.is_none()&&current.last_agent.is_none()&&current.started_ms.is_none()&&current.ended_ms.is_none()&&current.claimed_ms.is_none());
+        study.cancel(&a,task(&study,&a).revision,"cancel before dispatch").unwrap();
+        let done=study.dashboard().unwrap();
+        assert_eq!(done.schedule.tasks[0].status,TaskStatus::Cancelled);assert!(done.timelines[&a].last_run.is_none());
+        let after=study.history(0,100).unwrap();assert_eq!(&after[..history.len()],history.as_slice());assert_eq!(after.len(),history.len()+2);
+        drop(study);assert_eq!(read_study_dashboard(dir.path()).unwrap(),done);
     }
     #[test]
     fn failure_cancellation_invalidation_and_transitive_staleness() {
