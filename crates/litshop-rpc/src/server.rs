@@ -93,6 +93,7 @@ pub struct ReadScope {
     writer: Option<crate::mutation::Engine>,
     progress: Option<crate::progress::ProgressViews>,
     agent_settings:Option<crate::agent_settings_owner::AgentSettingsOwner>,
+    inbound_mcp:Option<crate::inbound_mcp_owner::InboundMcpOwner>,
 }
 impl ReadScope {
     pub fn open(library: &Path, research_base: Option<&Path>) -> Result<Self> {
@@ -122,6 +123,7 @@ impl ReadScope {
             writer,
             progress,
             agent_settings:None,
+            inbound_mcp:None,
         })
     }
     /// Optional explicitly reviewed configuration/archive base supplied by
@@ -135,12 +137,24 @@ impl ReadScope {
     /// Independent of progress and metadata writer; ordinary launches never
     /// probe the device's default config or advertise this authority.
     pub fn with_reviewed_agent_settings_root(mut self,root:&Path,allow_role_writes:bool)->Result<Self>{
+        ensure!(self.inbound_mcp.is_none(),"Owner settings require a separate daemon from inbound MCP");
         let binding=RootBinding::open(root)?;
         validate_disjoint(binding.path(),self.library.path())?;
         if let Some(studies)=&self.studies{validate_disjoint(binding.path(),studies.path())?;}
         let settings=crate::agent_settings_owner::AgentSettingsOwner::open(binding.path(),allow_role_writes)?;
         binding.verify()?;
         self.agent_settings=Some(settings);
+        Ok(self)
+    }
+    /// Separate native owner-only mode. Neither network clients nor an
+    /// ordinary daemon can bind the authorization store/port through RPC.
+    pub fn with_reviewed_inbound_mcp(mut self,store:&Path,port:u16)->Result<Self>{
+        ensure!(self.studies.is_none()&&self.writer.is_none()&&self.agent_settings.is_none()&&self.inbound_mcp.is_none(),
+            "Inbound MCP owner requires a separate restricted daemon");
+        self.library.verify_projection()?;
+        let owner=crate::inbound_mcp_owner::InboundMcpOwner::open(self.library.path(),store,port)?;
+        self.library.verify_projection()?;
+        self.inbound_mcp=Some(owner);
         Ok(self)
     }
     fn capabilities(&self, preview: PreviewAvailability) -> Capabilities {
@@ -155,6 +169,8 @@ impl ReadScope {
             agent_settings_owner:self.agent_settings.as_ref().is_some_and(|s|s.active()),
             agent_settings_session:self.agent_settings.as_ref().map(|s|s.session().to_owned()).unwrap_or_default(),
             agent_role_review:self.agent_settings.as_ref().is_some_and(|s|s.can_review()),
+            inbound_mcp_owner:self.inbound_mcp.as_ref().is_some_and(|s|s.active()),
+            inbound_mcp_session:self.inbound_mcp.as_ref().map(|s|s.session().to_owned()).unwrap_or_default(),
             max_frame_bytes: MAX_FRAME_BYTES as u32,
             max_page: MAX_PAGE,
             host_pdf_preview: preview as i32,
@@ -190,6 +206,8 @@ impl ReadScope {
             Method::Capabilities(_) => Ok(Reply::Capabilities(self.capabilities(preview))),
             Method::ListAgentSettingsProfiles(request)=>self.agent_settings.as_mut().ok_or_else(||RpcError::new(-32070,"Owner agent settings were not enabled at startup"))?.list(request).map(Reply::AgentSettingsProfiles),
             Method::ChangeAgentSettingsRole(_)=>Err(RpcError::new(-32070,"Exact native owner role review unavailable")),
+            Method::InboundMcpStatus(request)=>self.inbound_mcp.as_mut().ok_or_else(||RpcError::new(-32090,"Owner inbound MCP not enabled"))?.status(request).map(Reply::InboundMcpStatus),
+            Method::InboundMcpControl(_)=>Err(RpcError::new(-32090,"Exact native inbound MCP owner review unavailable")),
             Method::ListLibrary(p) => {
                 let after = cursor(p.after, p.limit)?;
                 self.guarded(|| {
@@ -459,6 +477,7 @@ pub fn serve(mut scope: ReadScope, mut input: impl Read, mut output: impl Write)
                     }
                     Method::Initialize(p) => {
                         if let Some(settings)=scope.agent_settings.as_mut(){settings.activate(p.host.as_ref());}
+                        if let Some(mcp)=scope.inbound_mcp.as_mut(){mcp.activate(p.host.as_ref());}
                         if p.host.as_ref().is_some_and(|h| h.preview_capability) {
                             host_id+=1;
                             // This is a daemon-originated Host request, not a
@@ -506,6 +525,25 @@ pub fn serve(mut scope: ReadScope, mut input: impl Read, mut output: impl Write)
                         -32002,
                         "Initialize application protocol first",
                     )),
+                }
+            } else if let Method::InboundMcpControl(request)=method {
+                match scope.inbound_mcp.as_mut(){
+                    None=>Err(RpcError::new(-32090,"Owner inbound MCP not enabled")),
+                    Some(mcp)=>match mcp.prepare(request){
+                        Err(error)=>Err(error),
+                        Ok(prepared)=>{
+                            host_id=host_id.checked_add(1).context("Reverse Host request ID exhausted")?;
+                            ensure!(host_id<=MAX_SAFE_ID,"Reverse Host request ID exhausted");
+                            write_frame(&mut output,&Frame{direction:Some(Direction::HostRequest(HostRequest{request_id:host_id,method:Some(HostMethod::ReviewInboundMcpControl(prepared.challenge.clone()))}))})?;
+                            let frame=read_frame(&mut input)?.context("Host disconnected during native MCP review")?;
+                            let Some(Direction::HostResponse(answer))=frame.direction else{anyhow::bail!("Unexpected Host RPC direction")};
+                            ensure!(answer.request_id==host_id,"Mismatched reverse Host review ID");
+                            match answer.result{
+                                Some(HostReply::InboundMcpControlDecision(decision))=>mcp.finish(prepared,decision).map(Reply::InboundMcpControlResult),
+                                _=>Err(RpcError::new(-32092,"Native owner review unavailable or cancelled")),
+                            }
+                        }
+                    }
                 }
             } else if let Method::ChangeAgentSettingsRole(request)=method {
                 match scope.agent_settings.as_mut(){

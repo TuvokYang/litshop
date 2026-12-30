@@ -235,6 +235,7 @@ impl Client {
                 } else {
                     caps.owner_session.is_empty()
                 })
+                && !caps.inbound_mcp_owner && caps.inbound_mcp_session.is_empty()
                 && !caps.event_subscription
                 && caps.agent_settings_owner==settings.is_some()
                 && caps.agent_role_review==settings.as_ref().is_some_and(|(_,allow)|*allow)
