@@ -42,7 +42,7 @@ export class ResearchView {
   private iconButton(name:string,label:string,action:()=>void,disabled=false){const b=button('','iconbtn',action);b.title=label;b.setAttribute('aria-label',label);b.disabled=disabled;b.append(this.glyph(name));return b}
   private toggle(panel:typeof this.panel){this.panel=this.panel===panel?undefined:panel;this.render()}
   private switchOverlay(overlay:typeof this.overlay){this.overlay=this.overlay===overlay?undefined:overlay;this.render()}
-  private ring(used:number,total:number){const r=el('span','ring mini-ring');r.style.setProperty('--used',Math.max(0,Math.min(100,total?used/total*100:0))+'%');return r}
+  private ring(used:number,total:number,mini=true){const r=el('span',mini?'ring mini-ring':'ring');r.style.setProperty('--used',Math.max(0,Math.min(100,total?used/total*100:0))+'%');return r}
   private todoOverlay(s:ResearchSnapshot,inline=false){
     const box=el('div',inline?'todo-content progress-inline':'todo-content progress-overlay');box.setAttribute('role','region');box.setAttribute('aria-label','研究进度');
     const table=el('table','progress-table');const head=el('thead');const tr=el('tr');
@@ -105,9 +105,17 @@ export class ResearchView {
     const wrap=el('div','dropdown up');wrap.append(b);if(this.panel===field){const menu=el('div','popup');menu.setAttribute('role','menu');for(const c of group.choices)menu.append(button(c.label,'ghost',()=>{this.panel=undefined;this.intent({kind:'choose',field,id:c.id});this.render()}));wrap.append(menu)}return wrap;
   }
   private usagePanel(stats:Statistics){
-    const wrap=el('div','popup usage-panel align-right');const list=el('dl');const row=(k:string,v:number|undefined,formatter=formatTokens)=>{if(v!==undefined)list.append(el('dt','',k),el('dd','',formatter(v)))};
-    if(stats.context){const c=stats.context;wrap.append(el('b','',formatTokens(c.used)+' / '+formatTokens(c.size)));row('系统提示词',c.systemPrompt);row('对话',c.conversation);row('工具',c.tools);row('MCP',c.mcp)}
-    row('Read',stats.read);row('Write',stats.write);row('Read cache',stats.readCache);row('Write cache',stats.writeCache);row('轮次',stats.rounds,v=>String(v));row('工具调用',stats.toolCalls,v=>String(v));row('平均 TPS',stats.averageTps,formatDecimal);row('最高 TPS',stats.peakTps,formatDecimal);row('RPM',stats.rpm,formatDecimal);row('缓存命中',stats.cacheHitPercent,v=>v.toFixed(2)+'%');wrap.append(list);return wrap;
+    const wrap=el('div','popup usage-panel align-right');const breakdown=el('dl');const usage=el('dl');
+    const row=(list:HTMLElement,k:string,v:number|undefined,formatter=formatTokens)=>{if(v!==undefined)list.append(el('dt','',k),el('dd','',formatter(v)))};
+    if(stats.context){const c=stats.context;wrap.append(el('b','',formatTokens(c.used)+' / '+formatTokens(c.size)));
+      const bar=el('div','usagebar'),fill=el('span');fill.style.width=Math.max(0,Math.min(100,c.used/c.size*100))+'%';bar.append(fill);wrap.append(bar);
+      row(breakdown,'系统提示词',c.systemPrompt);row(breakdown,'对话',c.conversation);row(breakdown,'工具',c.tools);row(breakdown,'MCP',c.mcp);if(breakdown.childElementCount)wrap.append(breakdown)
+    }
+    row(usage,'Read',stats.read);row(usage,'Write',stats.write);row(usage,'Read cache',stats.readCache);row(usage,'Write cache',stats.writeCache);
+    if(stats.averageTps!==undefined&&stats.peakTps!==undefined)usage.append(el('dt','','平均 / 最高 TPS'),el('dd','',formatDecimal(stats.averageTps)+' / '+formatDecimal(stats.peakTps)));
+    else {row(usage,'平均 TPS',stats.averageTps,formatDecimal);row(usage,'最高 TPS',stats.peakTps,formatDecimal)}
+    row(usage,'工具轮次',stats.rounds,v=>String(v));row(usage,'工具调用',stats.toolCalls,v=>String(v));row(usage,'RPM',stats.rpm,formatDecimal);row(usage,'缓存命中率',stats.cacheHitPercent,v=>v.toFixed(2)+'%');
+    if(usage.childElementCount){if(stats.context)wrap.append(el('hr'));wrap.append(usage)}return wrap;
   }
   private policyPanel(s:ResearchSnapshot){
     const p=s.policy;if(!p)return undefined;const pop=el('div','popup policy-panel');pop.setAttribute('role','group');pop.setAttribute('aria-label','项目授权');
@@ -163,8 +171,9 @@ export class ResearchView {
     if(s.queueModes.length){
       queueWrap=el('div','dropdown up');queueWrap.hidden=!input.value.trim()||this.pendingSubmissions.has(key);
       const q=this.iconButton('list','排队',()=>this.toggle('queue'));q.setAttribute('aria-expanded',String(this.panel==='queue'));queueWrap.append(q);
-      if(this.panel==='queue'){const menu=el('div','popup align-right');menu.setAttribute('role','menu');for(const mode of s.queueModes){const item=button(mode==='next_turn'?'下一轮':'完成后','ghost',()=>submit(mode));item.setAttribute('role','menuitem');menu.append(item)}queueWrap.append(menu)}actions.append(queueWrap);
+      if(this.panel==='queue'){const menu=el('div','popup align-right');menu.setAttribute('role','menu');for(const mode of s.queueModes){const item=button(mode==='next_turn'?'下一轮发送':'完成后发送','ghost',()=>submit(mode));item.setAttribute('role','menuitem');menu.append(item)}queueWrap.append(menu)}actions.append(queueWrap);
     }
+    if(s.canVoice&&s.voiceActive)actions.append(el('span','voice-status recording','录音中'));
     if(s.canVoice)actions.append(this.iconButton(s.voiceActive?'stop':'mic',s.voiceActive?'停止录音':'语音输入',()=>this.intent({kind:'voice_input'})));
     const send=this.iconButton(s.canStop?'stop':'send',s.canStop?'暂停':'发送',()=>s.canStop?this.intent({kind:'stop'}):submit(),s.canStop?false:(!s.canSend||!input.value.trim()||this.pendingSubmissions.has(key)));actions.append(send);
     input.disabled=!s.canSend&&!s.canStop&&s.queueModes.length===0;
@@ -186,7 +195,7 @@ export class ResearchView {
       if(stat.quotaRemainingPercent!==undefined)right.append(this.miniUsage('quota',Math.round(stat.quotaRemainingPercent)+'%','clock','剩余额度'));
       if(stat.balance){const balance=formatBalance(stat.balance.amount,stat.balance.currency);if(balance!==undefined)right.append(this.miniUsage('balance',balance,'document','余额'))}
       if(stat.context||stat.read!==undefined||stat.write!==undefined||stat.readCache!==undefined||stat.writeCache!==undefined||stat.rounds!==undefined||stat.toolCalls!==undefined||stat.averageTps!==undefined||stat.peakTps!==undefined||stat.rpm!==undefined||stat.cacheHitPercent!==undefined){
-        const usage=button('','meta-control ring-button',()=>this.toggle('usage'));usage.title='上下文和统计';usage.setAttribute('aria-label','上下文和统计');usage.setAttribute('aria-expanded',String(this.panel==='usage'));usage.append(stat.context?this.ring(stat.context.used,stat.context.size):this.glyph('info'));const wrap=el('div','dropdown up');wrap.append(usage);if(this.panel==='usage')wrap.append(this.usagePanel(stat));right.append(wrap)
+        const usage=button('','meta-control ring-button',()=>this.toggle('usage'));usage.title='上下文和统计';usage.setAttribute('aria-label','上下文和统计');usage.setAttribute('aria-expanded',String(this.panel==='usage'));usage.append(stat.context?this.ring(stat.context.used,stat.context.size,false):this.glyph('info'));const wrap=el('div','dropdown up');wrap.append(usage);if(this.panel==='usage')wrap.append(this.usagePanel(stat));right.append(wrap)
       }bar.append(right)
     }
     shell.append(bar);requestAnimationFrame(resize);return shell;
