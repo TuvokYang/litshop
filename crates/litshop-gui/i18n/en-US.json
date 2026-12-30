@@ -9353,6 +9353,10 @@
     "compact": "Success",
     "full": "Succeeded"
   },
+  "study.task.stale": {
+    "compact": "Stale",
+    "full": "Result stale; retry explicitly"
+  },
   "study.task.failed": {
     "compact": "Failed",
     "full": "Failed"

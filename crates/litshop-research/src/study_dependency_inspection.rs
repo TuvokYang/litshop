@@ -93,7 +93,7 @@ mod tests {
     use super::*;
     fn task(id:String,dep:Option<String>,status:TaskStatus,blocked:bool)->StudyTask{
         let dependencies=dep.into_iter().collect::<Vec<_>>();
-        StudyTask{id,title:"untrusted title".into(),prompt:"private prompt".into(),dependencies:dependencies.clone(),parent_id:None,status,revision:1,last_output:None,active_run:None,blocked_by:if blocked {dependencies} else {vec![]}}
+        StudyTask{id,title:"untrusted title".into(),prompt:"private prompt".into(),dependencies:dependencies.clone(),parent_id:None,status,revision:1,last_output:None,active_run:None,blocked_by:if blocked {dependencies} else {vec![]},result_usable:false}
     }
     #[test]
     fn deep_chain_has_bounded_pages_and_unique_pointer_depths()->Result<()> {

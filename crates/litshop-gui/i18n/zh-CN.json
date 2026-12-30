@@ -9353,6 +9353,10 @@
     "compact": "成功",
     "full": "成功"
   },
+  "study.task.stale": {
+    "compact": "过期",
+    "full": "结果已过期，请明确重试"
+  },
   "study.task.failed": {
     "compact": "失败",
     "full": "失败"

@@ -758,7 +758,7 @@ impl AgentWindow {
         let root=project.root().to_owned();
         let dashboard=self.scheduler_ui.runner.as_ref().context("Schedule unavailable")?.dashboard()?;
         let task=dashboard.schedule.tasks.iter().find(|t|t.id==task_id).cloned().context("Task changed")?;
-        anyhow::ensure!(task.status!=TaskStatus::Invalidated,"Invalidated task cannot change checklist");
+        anyhow::ensure!(!matches!(task.status,TaskStatus::Invalidated|TaskStatus::Succeeded),"Completed task checklist is frozen; explicitly retry before editing");
         if let ChecklistOperation::Rename(item)|ChecklistOperation::Status(item,_)=&operation{
             anyhow::ensure!(dashboard.todos.contains(item)&&item.task_id==task.id&&item.status!=TodoStatus::Invalidated,"Checklist item changed");
         }
@@ -1214,7 +1214,7 @@ impl AgentWindow {
                 .child(ds::chat_action("task-new","add",i18n::action("study.task.add"),idle).on_click(cx.listener(|this,_,window,cx|this.task_form(false,window,cx))))
                 .child(div().flex_1()).child(menu).child(settings))
             .children(state.runner.as_ref().and_then(|r|r.dashboard().ok()).map(|d|super::study_project_ui::dashboard::render_task_todo(
-                &d,state.selected.as_deref(),state.todo_collapsed,true,state.root.as_ref().zip(state.project_id.as_ref()).map(|(root,id)|project_review::ProjectBinding{root:root.clone(),id:id.clone(),generation:state.project_generation,name:state.project_name.clone()}),cx,|this,cx| {this.scheduler_ui.todo_collapsed=!this.scheduler_ui.todo_collapsed;cx.notify();}
+                &d,state.selected.as_deref(),state.todo_collapsed,state.selected_task().is_some_and(|t|!matches!(t.status,TaskStatus::Succeeded|TaskStatus::Invalidated)),state.root.as_ref().zip(state.project_id.as_ref()).map(|(root,id)|project_review::ProjectBinding{root:root.clone(),id:id.clone(),generation:state.project_generation,name:state.project_name.clone()}),cx,|this,cx| {this.scheduler_ui.todo_collapsed=!this.scheduler_ui.todo_collapsed;cx.notify();}
             )))
             .child(state.selected_task().map(|t|self.render_task_detail(t,snap,cx))
                 .unwrap_or_else(||div().flex_1().min_w_0().flex().items_center().justify_center().child(muted(i18n::text("study.task.choose")))))
@@ -1297,7 +1297,7 @@ impl AgentWindow {
             });
         div().flex_1().min_h_0().min_w_0().flex().flex_col()
             .child(div().flex().items_center().gap_2().px_3().py_1()
-                .child(div().text_xs().text_color(rgb(status_color(t.status))).child(i18n::compact(status_key(t.status))))
+                .child(div().text_xs().text_color(rgb(if t.status==TaskStatus::Succeeded&&!t.result_usable{ds::MUTED}else{status_color(t.status)})).child(i18n::compact(if t.status==TaskStatus::Succeeded&&!t.result_usable{"study.task.stale"}else{status_key(t.status)})))
                 .children((!deps.is_empty()).then(||div().flex_1().min_w_0().text_xs().truncate().text_color(rgb(ds::MUTED)).child(format!("{} · {}",i18n::text("study.task.dependencies"),deps.join(", ")))))
                 .child(div().flex_1()).child(action_menu))
             .child(div().flex_1().min_h_0().min_w_0()
