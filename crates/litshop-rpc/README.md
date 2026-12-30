@@ -159,16 +159,22 @@ typed proposal and SHA re-entered explicitly. No metadata or path persistence
 is required in the frontend for operations recoverable from the native
 journal. All reconstruction is verified against the original proposal SHA:
 a native edit plan retains the exact approved change; a published create
-has verified historical revision 1. An unpublished create has only the
-native plan mapping/initial digest, not the original plaintext: inspect
+has verified historical revision 1. A create with an incomplete journal and currently absent authority has only
+the native plan mapping/initial digest, not the original plaintext: inspect
 returns Pending with `requires_original_proposal` and no recovery action
 until the owner supplies the exact proposal matching the original SHA.
+Core v1 has no durable per-unit historical rename marker. Such Pending
+means **currently absent / original publication history unknown**, not proof
+of never having been published. If a previously published unit or its
+completion marker might have been lost to external damage, inspect and
+restore original authority from a verified backup before resuming this plan.
 Without a journal, no prior operation is established and there is **no**
 automatic replay or inferred success.
 
 Every inspect response contains the current observed state, optional exact
 recovery action, the original approved proposal SHA and a state SHA binding
-the native journal witness, current revision/digest/tombstone and safe
+the canonical Core-verified status witness (not a byte digest of every raw
+journal marker), current revision/digest/tombstone and safe
 bounded before/after/current metadata (current projection may be absent
 while its exact head SHA remains). Inspect and Review create no durable
 records or authority. To recover, the owner must approve the reported action
@@ -182,11 +188,14 @@ directs the caller to the explicit recovery workflow.
 
 Supported exact actions:
 
-- **Pending, unpublished create:** resume the existing, matching native plan
-  only with the original proposal. A narrow native wrapper observes whether
-  this recovery truly renamed its staged unit. It cannot overwrite an
-  existing identity. If the journal proves authority already published,
-  use reconciliation instead, not resume-create.
+- **Pending create, current authority absent / prior publication unknown:**
+  resume the existing, matching native plan for the same deterministic UUID
+  only with the original proposal and fresh explicit review acknowledging this
+  uncertainty. A narrow native wrapper observes whether this recovery truly
+  renamed its staged unit. It cannot overwrite an existing identity. The
+  resulting commit event records only this recovery publication, not a claim
+  of first-ever or lossless publication. If the journal proves authority
+  already published, use reconciliation instead, not resume-create.
 - **Published but completion/projection marker missing (create):** verify
   the exact retained native initial revision, repair its derived projection
   through Core and complete its journal marker. This path cannot stage or
