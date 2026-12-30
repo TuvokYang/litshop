@@ -9947,6 +9947,18 @@
     "compact": "Rounds",
     "full": "Tool rounds"
   },
+  "agent.metrics.started-turns": {
+    "compact": "Turns",
+    "full": "Total started ACP conversation rounds (including tool continuations)"
+  },
+  "agent.metrics.current-turn-tps": {
+    "compact": "TPS",
+    "full": "Current round average TPS (output tokens / elapsed round time)"
+  },
+  "agent.metrics.latest-turn-tps": {
+    "compact": "TPS",
+    "full": "Latest round average TPS (output tokens / elapsed round time)"
+  },
   "agent.metrics.model-calls": {
     "compact": "Calls",
     "full": "Observed model calls"

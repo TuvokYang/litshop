@@ -342,7 +342,12 @@ pub struct SessionStatus{
     /// the same conversation ID creates a new epoch.
     pub session_epoch:String,
     pub binding:SessionBinding,pub phase:SessionPhase,
-    pub active_turn:Option<u64>,pub completed_turn:Option<u64>,pub remote_id:Option<String>,
+    pub active_turn:Option<u64>,pub completed_turn:Option<u64>,
+    /// Count of ACP prompt rounds admitted to this conversation (including
+    /// tool continuations). Turn IDs are identities, not a count; a truncated
+    /// restored history cannot establish an exact lifetime count.
+    pub started_turn_count:Option<u64>,
+    pub remote_id:Option<String>,
     pub error:Option<String>,
     pub connection_failure:Option<AcpConnectFailure>,pub updates_truncated:bool,pub negotiated:Option<Arc<NegotiatedCapabilities>>,
     /// Compare-and-set revision of the provider's full editable config state.
@@ -699,9 +704,10 @@ impl SessionManager{
         ensure!((project_launch.is_none()&&!review.profile().is_agy())||review.cwd().is_none()||guard.has_managed_lease(),
             "Project and AGY sessions require private temporary or reviewed managed workspace; fixed profile working directory was not disclosed");
         let history=saved.as_ref().map(|h|h.turns.clone()).unwrap_or_default();
+        let started_turn_count=(!saved.as_ref().is_some_and(|h|h.truncated)).then_some(history.len() as u64);
         let next_turn=history.last().map_or(1,|t|t.turn.saturating_add(1));
         ensure!(next_turn<u64::MAX,"conversation turn limit");
-        let shared=Arc::new(Mutex::new(State{logical:SessionLoop::new(setup.xml_catalog.clone(),setup.native_loop_names(),setup.task_attempt.clone(),setup.xml_guard()),status:SessionStatus{local_id:local_id.clone(),session_epoch:uuid::Uuid::new_v4().to_string(),binding,phase:SessionPhase::Opening,active_turn:None,completed_turn:history.last().map(|t|t.turn),remote_id:None,error:None,connection_failure:None,updates_truncated:false,negotiated:None,config_revision:0,runtime_revision:0,config_pending:false,quota_pending:false,
+        let shared=Arc::new(Mutex::new(State{logical:SessionLoop::new(setup.xml_catalog.clone(),setup.native_loop_names(),setup.task_attempt.clone(),setup.xml_guard()),status:SessionStatus{local_id:local_id.clone(),session_epoch:uuid::Uuid::new_v4().to_string(),binding,phase:SessionPhase::Opening,active_turn:None,completed_turn:history.last().map(|t|t.turn),started_turn_count,remote_id:None,error:None,connection_failure:None,updates_truncated:false,negotiated:None,config_revision:0,runtime_revision:0,config_pending:false,quota_pending:false,
             supports_account_quota:false,host_context_budget:review.profile().context_budget,usage:Arc::new(SessionUsageSnapshot::default()),turn_statistics:None,last_turn_telemetry:None,telemetry_persist_failed:false,transcript_persist_failed:false,runtime_error:None},cancel:None,cancel_requested:false,next_turn,queue:None,turn_observer:None,transcript_scope:project_launch,transcript_scope_frozen:false,fallback_prompt:None,last_turn:history.last().cloned(),history:history.into(),history_truncated:saved.as_ref().is_some_and(|h|h.truncated),updates:VecDeque::new(),update_bytes:0,#[cfg(target_os="linux")] verification_job:None}));
         if setup.native_loop_names().is_some(){setup.native_loop=Some(Arc::new(session_logical::NativeHost(Arc::downgrade(&shared))));}
         let (tx,rx)=mpsc::sync_channel(1);
@@ -1300,6 +1306,10 @@ impl SessionManager{
         {let usage=Arc::make_mut(&mut s.status.usage);usage.model_call=None;usage.turn=None;}
         s.status.runtime_error=None;s.runtime_changed();
         if entry.tx.try_send(Command::Turn{turn,text,visible,wire,attachments,queue_claim}).is_err(){s.logical.session_ended();s.publish_logical();s.status.phase=SessionPhase::Failed;s.status.active_turn=None;anyhow::bail!("conversation worker unavailable");}
+        // Only admitted, actual worker turns increment this count. Queue
+        // staging, config refusal and idle provider/tool events never do.
+        s.status.started_turn_count=s.status.started_turn_count.and_then(|n|n.checked_add(1));
+        s.runtime_changed();
         s.fallback_prompt=None;Ok(turn)
     }
     pub fn cancel(&self,id:&str,turn:u64)->Result<()>{
