@@ -117,7 +117,7 @@ impl AgentWindow{
         div().size_full().min_w_0().min_h_0().flex().bg(rgb(ds::SURFACE)).child(profile_list)
             .child(div().flex_1().min_w_0().min_h_0().flex().flex_col()
                 .child(div().flex().flex_wrap().items_center().gap_2().min_w_0().px_4().pt_3().pb_2()
-                    .child(div().size(px(40.)).rounded_lg().bg(rgb(0xE9F0FC)).flex().items_center().justify_center().flex_shrink_0().child(ds::icon("agent",ds::ACCENT,24.)))
+                    .child(div().size(px(40.)).rounded_lg().bg(rgb(ds::SIDEBAR)).flex().items_center().justify_center().flex_shrink_0().child(ds::icon("agent",ds::ACCENT,24.)))
                     .child(div().flex_1().min_w_0().flex().flex_col()
                         .child(div().truncate().text_size(px(19.)).font_weight(gpui::FontWeight::SEMIBOLD).child(title))
                         .child(div().flex().flex_wrap().items_center().gap_1().child(muted("ACP · stdio"))

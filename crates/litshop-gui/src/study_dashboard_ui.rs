@@ -154,7 +154,7 @@ pub(in crate::agent_ui) fn render_task_todo(data:&StudyDashboard,task:Option<&st
                 if let Some(ms)=item.elapsed_ms(now_ms()){details.push(format!("{} {:.2}s",i18n::text("study.task.duration"),ms as f64/1000.));}
                 if let Some(at)=item.invalidated_ms{details.push(format!("{} {}",i18n::text("study.task.invalidated-at"),stamp(at)));}
                 div().flex().flex_col().gap_1().py_1()
-                    .child(div().flex().items_center().gap_2().child(ds::icon("check",color,14.))
+                    .child(div().flex().items_center().gap_2().child(ds::state_icon("check",color,14.))
                         .child(div().flex_1().min_w_0().text_sm().when(invalid,|el|el.text_color(rgb(ds::MUTED)).line_through()).child(title))
                         .child(muted(i18n::compact(key)))
                         .children((!editable||invalid).then(||direct_history.map(|binding|ds::chat_action(SharedString::from(format!("todo-history-{}",direct_item.id)),"history",i18n::action("study.todo.history"),true)

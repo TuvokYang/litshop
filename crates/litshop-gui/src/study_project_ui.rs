@@ -1028,7 +1028,7 @@ impl AgentWindow {
                                                 .h(px(27.)).min_w_0().flex().items_center().gap_1().pl_1().rounded_md().cursor_pointer().tab_index(0)
                                                 .when(chosen,|d|d.bg(rgb(0xE6E7E9)))
                                                 .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
-                                                .child(ds::icon("check",dashboard::task_color(t),13.))
+                                                .child(ds::state_icon("check",dashboard::task_color(t),13.))
                                                 .child(div().flex_1().min_w_0().truncate().text_sm().child(approval_visible(&t.title)))
                                                 .child(muted(format!("{done}/{total}")))
                                                 .on_click(cx.listener(move|this,_,_,cx|{

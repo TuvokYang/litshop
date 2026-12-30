@@ -1859,7 +1859,7 @@ impl AgentWindow{
                                    .children(path.map(|path|div().min_w_0().text_xs().text_color(rgb(MUTED)).truncate().child(path)))
                                    .children(artifact))
                                .child(div().id(("research-card-phase",i)).flex_shrink_0().tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(i18n::text(phase_key)).build(window,cx))
-                                   .child(ds::icon(phase_icon,phase_color,14.)))
+                                   .child(ds::state_icon(phase_icon,phase_color,14.)))
                                .children((report.is_none()&&(card.receipt.is_some()||card.arguments.is_some()||card.result.is_some()||card.limited)).then(||ds::chat_action(("research-card-toggle",i),if card.expanded{"chevron-left"}else{"chevron-down"},i18n::action("research.card.details"),true).on_click(cx.listener(move|this,_,_,cx|{
                                    if let Some(c)=this.conversations.get_mut(&id){if let Some(card)=c.activity.cards.get_mut(i){card.expanded=!card.expanded;}}cx.notify();
                                })))));
@@ -2044,7 +2044,7 @@ impl AgentWindow{
                 .when(active,|el|el.bg(rgb(0xE6E7E9))).hover(|s|s.bg(rgb(0xEBECEE))).focus(|s|s.border_1().border_color(rgb(ds::ACCENT)))
                 .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
                 .on_drag(drag, |row, _, _, cx| cx.new(|_| row.clone()))
-                .child(ds::icon("chat", match state { "agent.running" => ds::ACCENT, "agent.failed" => ds::DANGER, _ => ds::MUTED }, 15.))
+                .child(ds::state_icon("chat", match state { "agent.running" => ds::ACCENT, "agent.failed" => ds::DANGER, _ => ds::MUTED }, 15.))
                 .child(div().flex_1().min_w_0().text_sm().truncate().child(row.label))
                 .when(!navigation_enabled,|el|el.opacity(0.55))
                 .on_click(cx.listener(move|this,_,_,cx|{

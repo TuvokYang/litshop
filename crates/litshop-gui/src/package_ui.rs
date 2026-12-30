@@ -953,7 +953,7 @@ impl PackageDialog {
                     .gap_2()
                     // Determinate progress already moves the bar; do not
                     // continuously redraw the full scrolling log for a spinner.
-                    .child(ds::icon(icon, color, 24.))
+                    .child(ds::state_icon(icon, color, 24.))
                     .child(
                         div()
                             .w(phase_width)
