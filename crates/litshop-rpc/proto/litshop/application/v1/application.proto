@@ -35,6 +35,9 @@ message Capabilities {
   uint32 max_frame_bytes = 8;
   uint32 max_page = 9;
   PreviewAvailability host_pdf_preview = 10;
+  // Present only when a reviewed metadata writer was opened on startup.
+  string owner_session = 11;
+  bool committed_event_poll = 12;
 }
 message HostCapabilities {
   bool preview_capability = 1;
@@ -61,6 +64,10 @@ message ItemDetail {
   uint32 attachments = 7;
   uint32 notes = 8;
   uint32 annotations = 9;
+  // Only a writer-mode connection receives the editable projection and full
+  // logical manifest digest. Extra/reserved metadata and paths are excluded.
+  EditableMetadata editable = 10;
+  string manifest_sha256 = 11;
 }
 message ListResearch { OptionalString after = 1; uint32 limit = 2; }
 message ResearchSummary {
@@ -80,6 +87,11 @@ message ApplicationRequest {
     SearchItems search_library = 5;
     GetItem get_item = 6;
     ListResearch list_research = 7;
+    ReviewMetadataMutation review_metadata = 8;
+    CommitMetadataMutation commit_metadata = 9;
+    CancelMutationReview cancel_review = 10;
+    RevokeMetadataWriter revoke_writer = 11;
+    PollCommittedEvents poll_committed_events = 12;
   }
 }
 message ApplicationResponse {
@@ -90,7 +102,79 @@ message ApplicationResponse {
     ItemPage item_page = 4;
     ItemDetail item_detail = 5;
     ResearchPage research_page = 6;
+    MutationReview mutation_review = 7;
+    MutationReceipt mutation_receipt = 8;
+    Empty completed = 9;
+    CommittedEvents committed_events = 10;
   }
+}
+
+// Single-item metadata workflow. Every edit replaces this whitelisted view;
+// non-editable existing metadata (including reserved extra fields), notes,
+// attachments, versions, and annotations are preserved by Core.
+message EditableMetadata {
+  string title = 1;
+  repeated string creators = 2;
+  repeated string tags = 3;
+  repeated string collections = 4;
+  OptionalString doi = 5;
+  OptionalString date = 6;
+  OptionalString publication = 7;
+  OptionalString item_type = 8;
+  OptionalString url = 9;
+  OptionalString abstract_text = 10;
+}
+message CreateMetadata { EditableMetadata after = 1; }
+message EditMetadata {
+  string item_id = 1;
+  uint64 expected_revision = 2;
+  string expected_manifest_sha256 = 3;
+  EditableMetadata after = 4;
+}
+message ReviewMetadataMutation {
+  string owner_session = 1;
+  string operation_id = 2; // stable canonical UUID, retained by the owner
+  oneof operation { CreateMetadata create = 3; EditMetadata edit = 4; }
+}
+message MutationReview {
+  string operation_id = 1;
+  string review_id = 2; // opaque, ephemeral, single-use, connection-bound
+  string review_sha256 = 3;
+  EditableMetadata before = 4;
+  EditableMetadata after = 5;
+  string item_id = 6;
+  uint64 expected_revision = 7;
+  string expected_manifest_sha256 = 8;
+  MutationReceipt existing = 9; // previous disposition; no review_id if terminal
+}
+message CommitMetadataMutation {
+  string owner_session = 1;
+  string review_id = 2;
+  string review_sha256 = 3;
+}
+message CancelMutationReview { string owner_session = 1; string review_id = 2; }
+message RevokeMetadataWriter { string owner_session = 1; }
+enum MutationDisposition {
+  MUTATION_DISPOSITION_UNSPECIFIED = 0;
+  MUTATION_DISPOSITION_COMMITTED = 1;
+  MUTATION_DISPOSITION_ALREADY_COMMITTED = 2;
+  MUTATION_DISPOSITION_AUTHORITY_PROJECTION_PENDING = 3;
+  MUTATION_DISPOSITION_OBSERVED_EQUIVALENT = 4;
+  MUTATION_DISPOSITION_IN_DOUBT = 5;
+}
+message MutationReceipt {
+  string operation_id = 1;
+  MutationDisposition disposition = 2;
+  ItemSummary item = 3; // exact committed revision when verified; never guessed
+  string review_sha256 = 4; // canonical reviewed operation digest
+}
+message EventCursor { string epoch = 1; uint64 sequence = 2; }
+message PollCommittedEvents { string owner_session = 1; EventCursor after = 2; uint32 limit = 3; }
+message CommittedEvent { uint64 sequence = 1; MutationReceipt receipt = 2; }
+message CommittedEvents {
+  EventCursor cursor = 1;
+  bool reset_required = 2; // reconnect, missing cursor or replay gap: requery
+  repeated CommittedEvent events = 3;
 }
 
 // Backend -> the currently attached host process. No unrestricted host command,
