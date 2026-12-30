@@ -67,6 +67,26 @@ fn no_session_bus_probe_fails_closed() -> Result<()> {
     Ok(())
 }
 
+/// Explicit actual headless status test. Never run on a real desktop.
+#[test]
+#[ignore = "requires isolated headless environment without session or display"]
+fn actual_headless_backend_reports_no_surface() -> Result<()> {
+    ensure!(
+        std::env::var_os("DBUS_SESSION_BUS_ADDRESS").is_none()
+            && std::env::var_os("DISPLAY").is_none()
+            && std::env::var_os("WAYLAND_DISPLAY").is_none(),
+        "Headless environment required"
+    );
+    let backend = super::super::LinuxBackend;
+    let current = CallContext::new(Duration::from_secs(3), Cancellation::new())?;
+    let report = backend.probe(&current)?;
+    assert_eq!(report.session_bus, ProbeState::Unavailable);
+    assert!(!report.window_selection_candidate);
+    assert!(!backend.capabilities().any());
+    assert!(backend.review_window_selection(&current, true).is_err());
+    Ok(())
+}
+
 #[derive(Default)]
 struct State {
     events: Mutex<Vec<&'static str>>,
@@ -260,13 +280,16 @@ impl ScreenMock {
         assert_keys(&options, &["handle_token"]);
         self.0.event("start");
         let mode = self.0.mode.load(Ordering::SeqCst);
-        let properties = Fields::from([
+        let mut properties = Fields::from([
             (
                 "source_type".into(),
                 OwnedValue::from(if mode == 1 { 1u32 } else { 2u32 }),
             ),
             ("pipewire-serial".into(), OwnedValue::from(987u64)),
         ]);
+        if mode == 9 {
+            properties.remove("pipewire-serial");
+        }
         let mut streams = vec![(42u32, properties.clone())];
         if mode == 5 {
             streams.push((43, properties));
@@ -278,15 +301,32 @@ impl ScreenMock {
         if mode == 6 {
             result.insert("restore_token".into(), test_value("unexpected-token"));
         }
-        self.response(
-            conn,
-            &header,
-            &options,
-            if mode == 2 { 1 } else { 0 },
-            result,
-            mode != 3,
-        )
-        .await
+        if mode == 8 {
+            conn.emit_signal(
+                Some(header.sender().unwrap().as_str()),
+                session.as_str(),
+                SESSION,
+                "Closed",
+                &(Fields::new(),),
+            )
+            .await
+            .unwrap();
+        }
+        let response = self
+            .response(
+                conn,
+                &header,
+                &options,
+                if mode == 2 { 1 } else { 0 },
+                result,
+                mode != 3 && mode != 8,
+            )
+            .await;
+        if mode == 7 {
+            OwnedObjectPath::try_from("/wrong/request").unwrap()
+        } else {
+            response
+        }
     }
 }
 // Production rejects TCP. This cfg(test)-only transport permits an
@@ -381,7 +421,7 @@ fn private_bus_real_wire_portal_scope_and_cleanup() -> Result<()> {
 
         // Monitor substitution, owner cancellation, missing Response,
         // wrong session, multiple streams and persistence all fail closed.
-        for mode in [1, 2, 3, 4, 5, 6] {
+        for mode in [1, 2, 3, 4, 5, 6, 7, 8, 9] {
             state.mode.store(mode, Ordering::SeqCst);
             state.events.lock().unwrap().clear();
             let conn =
