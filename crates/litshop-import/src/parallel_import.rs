@@ -25,6 +25,7 @@ struct Job<'a> {
     root: &'a LegacyItem,
     members: Vec<&'a LegacyItem>,
     fields: Map<String, Value>,
+    source_keys: citation_key::SourceCitationKeys,
     title: String,
     stage: Option<ImportUnitStage>,
 }
@@ -151,6 +152,7 @@ fn convert_unit(
         root,
         members,
         fields: f,
+        source_keys,
         title,
         stage: mut staging,
         ..
@@ -589,6 +591,9 @@ fn convert_unit(
             "lit_citation_field_overrides_v1"
                 | "lit_citation_field_source_before_edit_v1"
                 | "lit_source_date_display_v1"
+                | "source_citation_key"
+                | "source_citation_keys_v1"
+                | "citation_key_validation"
         ) {
             // Unknown source schema names are evidence, not native edit authority.
             reserved_source_fields.insert(k.clone(), v.clone());
@@ -610,25 +615,8 @@ fn convert_unit(
             })
         })
     };
-    if let Some(raw) = str_field("citationKey")
-        .or_else(|| extra_field("Citation Key"))
-        .or_else(|| extra_field("CitationKey"))
-    {
-        extra.insert("source_citation_key".into(), raw.clone());
-        if !raw.is_empty()
-            && raw.len() <= 128
-            && raw
-                .bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.'))
-        {
-            extra.insert("citationKey".into(), raw);
-        } else {
-            extra.remove("citationKey");
-            extra.insert(
-                "citation_key_validation".into(),
-                "invalid source key retained".into(),
-            );
-        }
+    if let Some(reason)=source_keys.project(&mut extra)? {
+        missing.push(format!("{}: {reason}; review citation key before key-based export",progress_key(&root.key)));
     }
     let raw_doi = str_field("DOI").or_else(|| extra_field("DOI"));
     let doi = raw_doi.as_deref().and_then(normalize_doi);
@@ -969,7 +957,8 @@ pub(super) fn import_units<'a>(
                     // publish two native units in the same initialization run.
                     existing.insert(identity);
                     let prepare = (|| -> Result<Job<'a>> {
-                        let f = fields(reader, root.id)?;
+                        let mut source_keys=citation_key::SourceCitationKeys::default();
+                        let f=read_fields(reader,root.id,Some(&mut source_keys))?;
                         let title = title_from(root, &f, data);
                         let needs_staging = members.iter().any(|item| {
                             data.notes.contains_key(&item.id)
@@ -989,6 +978,7 @@ pub(super) fn import_units<'a>(
                             root,
                             members,
                             fields: f,
+                            source_keys,
                             title,
                             stage,
                         })

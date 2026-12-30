@@ -9,6 +9,7 @@ mod legacy_annotation_records;
 mod saved_search_receipts;
 mod feed_receipts;
 mod annotation_position;
+mod citation_key;
 pub use document_refs::{resolve_document_references, DocumentReferenceRequest};
 use anyhow::{anyhow, bail, Context, Result};
 use litshop_core::{
@@ -557,16 +558,25 @@ impl<'a> MetadataReader<'a> {
     }
 }
 fn fields(reader: &MetadataReader, id: i64) -> Result<Map<String, Value>> {
+    read_fields(reader,id,None)
+}
+fn read_fields(reader:&MetadataReader,id:i64,mut keys:Option<&mut citation_key::SourceCitationKeys>)->Result<Map<String,Value>>{
     let conn = reader.conn;
     let mut fields = Map::new();
     let combined = reader.table("fieldsCombined")?;
     let base = reader.table("fields")?;
     if reader.table("itemData")? && reader.table("itemDataValues")? && (combined || base) {
         let (joins,name)=match(combined,base){(true,true)=>("LEFT JOIN fieldsCombined fc ON fc.fieldID=d.fieldID LEFT JOIN fields f ON f.fieldID=d.fieldID","coalesce(fc.fieldName,f.fieldName,'unknown-field-' || d.fieldID)"),(true,false)=>("LEFT JOIN fieldsCombined f ON f.fieldID=d.fieldID","coalesce(f.fieldName,'unknown-field-' || d.fieldID)"),_=>("LEFT JOIN fields f ON f.fieldID=d.fieldID","coalesce(f.fieldName,'unknown-field-' || d.fieldID)")};
-        let mut s=conn.prepare_cached(&format!("SELECT {name},v.value FROM itemData d {joins} LEFT JOIN itemDataValues v ON v.valueID=d.valueID WHERE d.itemID=?1"))?;
-        for row in s.query_map([id], |r| Ok((r.get::<_, String>(0)?, read_value(r, 1)?)))? {
-            let (k, v) = row?;
-            fields.insert(k, v);
+        let mut s=conn.prepare_cached(&format!("SELECT {name},v.value,d.fieldID,d.valueID FROM itemData d {joins} LEFT JOIN itemDataValues v ON v.valueID=d.valueID WHERE d.itemID=?1"))?;
+        let mut rows=s.query([id])?;
+        while let Some(row)=rows.next()?{
+            let k:String=row.get(0)?;
+            if let Some(keys)=keys.as_deref_mut(){
+                if matches!(k.as_str(),"citationKey"|"extra"){
+                    keys.observe(&k,row.get(2)?,row.get(3)?,row.get_ref(1)?)?;
+                }
+            }
+            fields.insert(k,read_value(row,1)?);
         }
     }
     Ok(fields)
@@ -3083,6 +3093,100 @@ Citation Key: Doe2024'),(6,'Opaque schema field');
             assert_eq!(progress_title(text), "[title omitted]");
         }
     }
+    #[test]
+    fn native_and_legacy_citation_keys_preserve_all_source_claims_without_invention() -> Result<()> {
+        let src=tempfile::tempdir()?;
+        let db=src.path().join("zotero.sqlite");
+        let conn=Connection::open(&db)?;
+        conn.execute_batch("CREATE TABLE items(itemID INTEGER PRIMARY KEY,libraryID INTEGER,itemTypeID INTEGER,key TEXT,dateAdded TEXT,dateModified TEXT);
+          CREATE TABLE itemTypes(itemTypeID INTEGER,typeName TEXT); INSERT INTO itemTypes VALUES(1,'journalArticle');
+          CREATE TABLE itemData(itemID INTEGER,fieldID INTEGER,valueID INTEGER);
+          CREATE TABLE itemDataValues(valueID INTEGER PRIMARY KEY,value);
+          CREATE TABLE fields(fieldID INTEGER,fieldName TEXT);
+          INSERT INTO fields VALUES(1,'title'),(2,'citationKey'),(3,'extra'),(4,'citationKey'),(5,'citation_key_validation'),(6,'source_citation_keys_v1');")?;
+        let cases=[
+            ("native","Native2024:paper",None,None),
+            ("matching","Match2024",Some("Citation Key: Match2024\r\nCitationKey: Match2024 "),None),
+            ("native-extra-conflict","Native2025",Some("Citation Key: Old2025"),Some("conflicting source keys retained")),
+            ("duplicate-native","First2024",None,Some("conflicting source keys retained")),
+            ("duplicate-extra","",Some("Citation Key: First2024\nCitationKey: Second2024"),Some("conflicting source keys retained")),
+            ("invalid-native","bad key",None,Some("invalid source key retained")),
+            ("empty-native","",Some("Citation Key: ExactLegacy2024"),None),
+            ("raw-text","",None,Some("invalid source key retained")),
+            ("typed-blob","",None,Some("invalid source key retained")),
+            ("cross-unit-collision","Native2024:paper",None,None),
+            ("sql-null","",None,Some("invalid source key retained")),
+            ("dangling-value","",None,Some("invalid source key retained")),
+        ];
+        for (i,(title,native,legacy,_)) in cases.iter().enumerate(){
+            let id=i as i64+1;
+            conn.execute("INSERT INTO items VALUES(?1,1,1,?2,'2024','2025')",rusqlite::params![id,format!("KEY{id:05}")])?;
+            let base=id*100;
+            for (off,field,value) in [(1,1,*title),(2,2,*native)]{
+                conn.execute("INSERT INTO itemDataValues VALUES(?1,?2)",rusqlite::params![base+off,value])?;
+                conn.execute("INSERT INTO itemData VALUES(?1,?2,?3)",rusqlite::params![id,field,base+off])?;
+            }
+            if let Some(legacy)=legacy{
+                conn.execute("INSERT INTO itemDataValues VALUES(?1,?2)",rusqlite::params![base+3,legacy])?;
+                conn.execute("INSERT INTO itemData VALUES(?1,3,?2)",rusqlite::params![id,base+3])?;
+            }
+        }
+        // Two rows with the same native field name must not disappear in Map.
+        conn.execute_batch("INSERT INTO itemDataValues VALUES(404,'SecondNative2024'),(804,CAST(X'FFFE' AS TEXT)),(904,X'00ff'),(105,'fake invalid marker'),(106,'forged raw evidence');
+          INSERT INTO itemData VALUES(4,4,404),(8,4,804),(9,4,904),(1,5,105),(1,6,106);
+          INSERT INTO itemDataValues VALUES(1104,NULL);
+          INSERT INTO itemData VALUES(11,4,1104),(12,4,1204);")?;
+        drop(conn);
+        let before=hash(&db)?;
+        let dest=tempfile::tempdir()?;
+        let mut lib=Library::open(dest.path())?;
+        let report=import_zotero(&mut lib,src.path())?;
+        assert_eq!(report.imported_units,cases.len());
+        assert_eq!(report.diagnostics.iter().filter(|s|s.contains("review citation key")).count(),8);
+        assert!(!report.diagnostics.iter().any(|s|s.contains("First2024")||s.contains("Old2025")||s.contains("bad key")));
+        let rows=lib.list()?;
+        assert_eq!(rows.len(),cases.len());
+        let lookup=|title:&str|rows.iter().find(|u|u.title==title).unwrap().id.clone();
+        for (title,native,_,reason) in cases{
+            let id=lookup(title);
+            let manifest=lib.load(&id)?;
+            let extra=&manifest.metadata.extra;
+            assert_eq!(extra.get("citation_key_validation").map(String::as_str),reason);
+            let expected=if reason.is_some(){None}else if title=="empty-native"{Some("ExactLegacy2024")}else{Some(native)};
+            assert_eq!(extra.get("citationKey").map(String::as_str),expected);
+            let claims:Value=serde_json::from_str(&extra["source_citation_keys_v1"])?;
+            assert!(claims.is_array()&&!claims.as_array().unwrap().is_empty());
+            match title{
+                "native"=>{
+                    assert_eq!(claims[0]["raw"],"Native2024:paper");
+                    let original:Value=serde_json::from_str(&extra["zotero_metadata"])?;
+                    assert_eq!(original["reserved_source_fields"]["citation_key_validation"],"fake invalid marker");
+                    assert_eq!(original["reserved_source_fields"]["source_citation_keys_v1"],"forged raw evidence");
+                },
+                "matching"=>assert!(claims.as_array().unwrap().iter().any(|c|c["raw"]=="Citation Key: Match2024\r\n")),
+                "duplicate-native"=>{
+                    assert!(claims.as_array().unwrap().iter().any(|c|c["raw"]=="First2024"));
+                    assert!(claims.as_array().unwrap().iter().any(|c|c["raw"]=="SecondNative2024"));
+                },
+                "duplicate-extra"=>assert_eq!(claims.as_array().unwrap().iter().filter(|c|c["source"]=="extra").count(),2),
+                "raw-text"=>assert!(claims.as_array().unwrap().iter().any(|c|c["raw"]==json!({"type":"text","encoding":"hex","value":"fffe"}))),
+                "typed-blob"=>assert!(claims.as_array().unwrap().iter().any(|c|c["raw"]==json!({"type":"blob","encoding":"hex","value":"00ff"}))),
+                "sql-null"|"dangling-value"=>assert!(claims.as_array().unwrap().iter().any(|c|c["raw"].is_null()&&c["invalid"]==true)),
+                _=>{}
+            }
+            lib.verify_unit(&id)?;
+        }
+        let conflict=lookup("native-extra-conflict");
+        let file=dest.path().join("conflict.lit");
+        lib.export_lit(&conflict,&file)?;
+        let restored=tempfile::tempdir()?;
+        let mut restored=Library::open(restored.path())?;
+        assert_eq!(restored.import_lit(&file)?,conflict);
+        assert_eq!(restored.load(&conflict)?.metadata.extra,lib.load(&conflict)?.metadata.extra);
+        assert_eq!(hash(&db)?,before);
+        Ok(())
+    }
+
     #[test]
     fn read_only_wal_migration_self_contained_and_idempotent() -> Result<()> {
         let src = tempfile::tempdir()?;

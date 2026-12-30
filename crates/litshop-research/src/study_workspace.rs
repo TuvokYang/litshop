@@ -147,6 +147,33 @@ pub struct MutationReceipt {
     pub restore_of: Option<Uuid>,
     pub source_was_pending: bool,
 }
+/// A digest-only proof of a committed workspace artifact. Contains no
+/// current/prior bytes, storage path, command result, or execution claim.
+#[derive(Debug,Clone,PartialEq,Eq)]
+pub(crate) struct WorkspaceArtifactVerification{
+    pub receipt:MutationReceipt,
+    pub current_bytes:u64,
+    pub previous_bytes:Option<u64>,
+}
+fn validate_workspace_artifact_receipt(receipt:&MutationReceipt,project_id:Uuid,id:Uuid,
+    path:&RelativePath,expected_sha:&str,expected_previous:Option<&str>)->Result<()>{
+    ensure!(!id.is_nil()&&receipt.id==id&&receipt.project_id==project_id&&receipt.target==path.as_str()
+        &&receipt.after_sha256.as_deref()==Some(expected_sha),"workspace committed artifact receipt mismatch");
+    valid_sha(expected_sha)?;
+    if let Some(previous)=expected_previous{valid_sha(previous)?;}
+    match receipt.kind{
+        MutationKind::Create=>ensure!(receipt.before_sha256.is_none()&&receipt.restore_of.is_none()&&!receipt.source_was_pending&&expected_previous.is_none(),"invalid create artifact receipt"),
+        MutationKind::Replace=>{
+            let before=receipt.before_sha256.as_deref().ok_or_else(||anyhow::anyhow!("replacement prior digest missing"))?;
+            valid_sha(before)?;
+            ensure!(receipt.restore_of.is_none()&&!receipt.source_was_pending&&expected_previous.is_none_or(|sha|sha==before),"replacement prior digest or receipt differs");
+        }
+        MutationKind::Restore=>ensure!(receipt.before_sha256.is_none()&&expected_previous.is_none()&&
+            receipt.restore_of.is_some_and(|source|!source.is_nil()&&source!=id),"invalid restored artifact receipt"),
+        _=>bail!("transaction is not a committed file artifact"),
+    }
+    Ok(())
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct TransactionEntry {
     pub receipt: MutationReceipt,
@@ -389,6 +416,20 @@ impl WorkspaceLease {
         {self.inner.read_committed_artifact(self,id,path,sha,max)}
         #[cfg(not(any(target_os="linux",windows)))]
         {let _=(id,path,sha,max);bail!("secure workspace operations unavailable")}
+    }
+    /// Exact receipt + digest verification only, confined to the currently
+    /// reviewed workspace. Never reads a user-supplied absolute path or
+    /// discloses file contents; no platform fallback.
+    pub(crate) fn verify_committed_artifact(&self,id:Uuid,path:&RelativePath,sha:&str,expected_previous:Option<&str>,current:&dyn Fn()->bool)
+        ->Result<WorkspaceArtifactVerification>{
+        self.allow(self.rights.read)?;
+        valid_sha(sha)?;
+        if let Some(previous)=expected_previous{valid_sha(previous)?;}
+        ensure!(!id.is_nil()&&current(),"workspace artifact authority unavailable");
+        #[cfg(any(target_os="linux",windows))]
+        {self.inner.verify_committed_artifact(self,id,path,sha,expected_previous,current)}
+        #[cfg(not(any(target_os="linux",windows)))]
+        {let _=(id,path,sha,expected_previous,current);bail!("secure workspace operations unavailable")}
     }
     pub fn review_write(
         &self,
@@ -1092,10 +1133,15 @@ mod linux {
             && a.ctime_nsec() == b.ctime_nsec()
     }
     fn capture(
+        parent: &File,name:&str,range:Option<(u64,usize)>,
+    )->Result<(Snapshot,Vec<u8>)>{capture_guarded(parent,name,range,&||true)}
+    fn capture_guarded(
         parent: &File,
         name: &str,
         range: Option<(u64, usize)>,
-    ) -> Result<(Snapshot, Vec<u8>)> {
+        current:&dyn Fn()->bool,
+    )->Result<(Snapshot,Vec<u8>)>{
+        ensure!(current(),"workspace artifact verification revoked");
         let mut f = file_at(parent, name)?;
         let before = ordinary_file(&f)?;
         ensure!(
@@ -1113,6 +1159,7 @@ mod linux {
         let mut buf = [0u8; 64 * 1024];
         let mut pos = 0u64;
         loop {
+            ensure!(current(),"workspace artifact verification revoked");
             let n = f.read(&mut buf)?;
             if n == 0 {
                 break;
@@ -1134,10 +1181,10 @@ mod linux {
             pos == before.len() && unchanged(&before, &after),
             "workspace file changed during read"
         );
-        let current = file_at(parent, name)?;
-        let current = ordinary_file(&current)?;
+        let reopened = file_at(parent, name)?;
+        let reopened = ordinary_file(&reopened)?;
         ensure!(
-            unchanged(&after, &current),
+            current() && unchanged(&after, &reopened),
             "workspace file changed during verification"
         );
         Ok((
@@ -1640,6 +1687,34 @@ mod linux {
             let (_,again,done)=self.transaction_record(lease,id)?;
             ensure!(done&&again==receipt,"artifact committed receipt changed");
             Ok((receipt,WorkspaceRead{path:path.as_str().into(),offset:0,bytes,total_bytes:current.size,sha256:current.sha256},before))
+        }
+        pub(super) fn verify_committed_artifact(&self,lease:&WorkspaceLease,receipt_id:Uuid,path:&RelativePath,sha:&str,expected_previous:Option<&str>,current:&dyn Fn()->bool)
+            ->Result<WorkspaceArtifactVerification>{
+            let _gate=self.gate.lock().map_err(|_|anyhow!("workspace gate unavailable"))?;
+            let live=||current()&&!lease.is_revoked();
+            ensure!(live(),"workspace artifact authorization unavailable");
+            self.verify(lease)?;
+            let (tx,receipt,committed)=self.transaction_record(lease,receipt_id)?;
+            ensure!(committed,"workspace artifact transaction not committed");
+            validate_workspace_artifact_receipt(&receipt,lease.project_id,receipt_id,path,sha,expected_previous)?;
+            let (parent,name)=self.parent(path)?;
+            let (snapshot,_)=capture_guarded(&parent,&name,None,&live)?;
+            ensure!(snapshot.sha256==sha,"workspace artifact current digest mismatch");
+            let previous=if receipt.kind==MutationKind::Replace{
+                let (previous,_)=capture_guarded(&tx,CONTENT,None,&live)?;
+                ensure!(receipt.before_sha256.as_deref()==Some(previous.sha256.as_str()),"retained workspace artifact digest mismatch");
+                Some(previous)
+            }else{None};
+            let (again_current,_)=capture_guarded(&parent,&name,None,&live)?;
+            ensure!(again_current==snapshot,"workspace artifact current bytes changed");
+            if let Some(previous)=&previous{
+                ensure!(capture_guarded(&tx,CONTENT,None,&live)?.0==*previous,"retained workspace artifact changed");
+            }
+            self.verify(lease)?;self.verify_parent(path,&parent)?;
+            let (again_tx,again,done)=self.transaction_record(lease,receipt_id)?;
+            ensure!(done&&again==receipt&&id(&again_tx.metadata()?)==id(&tx.metadata()?)&&live(),
+                "workspace artifact committed receipt changed");
+            Ok(WorkspaceArtifactVerification{receipt,current_bytes:snapshot.size,previous_bytes:previous.map(|p|p.size)})
         }
         pub(super) fn transactions(
             &self,

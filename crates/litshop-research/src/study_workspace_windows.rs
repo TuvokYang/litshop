@@ -806,6 +806,14 @@ fn attrs(file: &File) -> Result<(Identity, u64, i64, i64)> {
     ))
 }
 fn capture_handle(file: &mut File, range: Option<(u64, usize)>) -> Result<(Snapshot, Vec<u8>)> {
+    capture_handle_guarded(file, range, &|| true)
+}
+fn capture_handle_guarded(
+    file: &mut File,
+    range: Option<(u64, usize)>,
+    current: &dyn Fn() -> bool,
+) -> Result<(Snapshot, Vec<u8>)> {
+    ensure!(current(), "workspace verification authorization unavailable");
     let before = attrs(file)?;
     ensure!(
         before.1 <= MAX_FILE_BYTES,
@@ -823,7 +831,9 @@ fn capture_handle(file: &mut File, range: Option<(u64, usize)>) -> Result<(Snaps
     let mut pos = 0u64;
     file.seek(SeekFrom::Start(0))?;
     loop {
+        ensure!(current(), "workspace verification authorization unavailable");
         let n = file.read(&mut buf)?;
+        ensure!(current(), "workspace verification authorization unavailable");
         if n == 0 {
             break;
         }
@@ -843,6 +853,7 @@ fn capture_handle(file: &mut File, range: Option<(u64, usize)>) -> Result<(Snaps
         pos == before.1 && before == attrs(file)?,
         "workspace file changed during verification"
     );
+    ensure!(current(), "workspace verification authorization unavailable");
     Ok((
         Snapshot {
             id: before.0,
@@ -1482,6 +1493,123 @@ impl Lease {
         ensure!(done&&again==receipt,"artifact committed receipt changed");
         Ok((receipt,WorkspaceRead{path:path.as_str().into(),offset:0,bytes,total_bytes:current.size,sha256:current.sha256},before))
     }
+    /// Digest-only native evidence. All paths are opened via the existing
+    /// checked relative NT/Win32 handles. Keep the current file, retained
+    /// replacement file, and intent/commit marker handles pinned (no write
+    /// or delete sharing) until the complete proof is released.
+    pub(super) fn verify_committed_artifact(
+        &self,
+        lease: &WorkspaceLease,
+        id: Uuid,
+        path: &RelativePath,
+        sha: &str,
+        expected_previous: Option<&str>,
+        current: &dyn Fn() -> bool,
+    ) -> Result<WorkspaceArtifactVerification> {
+        let active = || current() && !lease.is_revoked();
+        ensure!(active(), "workspace verification authorization unavailable");
+        let _g = self.gate()?;
+        ensure!(active(), "workspace verification authorization unavailable");
+        self.verify(lease)?;
+        let (tx, receipt, committed) = self.transaction_record(lease, id)?;
+        ensure!(committed, "artifact committed receipt mismatch");
+        validate_workspace_artifact_receipt(
+            &receipt, lease.project_id, id, path, sha, expected_previous,
+        )?;
+
+        // Reopen each exact marker using the pinned tx handle, authenticate
+        // its complete bounded JSON and hold both read handles. No attacker
+        // controlled filename, path concatenation, or file content release.
+        let mut intent_file = open_file(&tx, INTENT, false)?;
+        let mut commit_file = open_file(&tx, COMMITTED, false)?;
+        let marker = |file: &mut File| -> Result<Snapshot> {
+            ensure!(
+                attrs(file)?.1 <= MAX_RECORD as u64,
+                "artifact transaction marker exceeds bound"
+            );
+            let (snapshot, bytes) =
+                capture_handle_guarded(file, Some((0, MAX_RECORD)), &active)?;
+            ensure!(
+                snapshot.size == bytes.len() as u64,
+                "artifact transaction marker exceeds bound"
+            );
+            let actual: MutationReceipt = serde_json::from_slice(&bytes)?;
+            ensure!(actual == receipt, "artifact committed receipt changed");
+            Ok(snapshot)
+        };
+        let intent_snapshot = marker(&mut intent_file)?;
+        let commit_snapshot = marker(&mut commit_file)?;
+
+        let (parent, name) = self.parent(path)?;
+        let mut file = open_file(&parent, &name, false)?;
+        let current_snapshot = capture_handle_guarded(&mut file, None, &active)?.0;
+        ensure!(current_snapshot.sha256 == sha, "artifact revision changed");
+
+        let mut retained = if receipt.kind == MutationKind::Replace {
+            let mut previous_file = open_file(&tx, CONTENT, false)?;
+            let prior = capture_handle_guarded(&mut previous_file, None, &active)?.0;
+            ensure!(
+                receipt.before_sha256.as_deref() == Some(prior.sha256.as_str()),
+                "retained artifact digest mismatch"
+            );
+            Some((previous_file, prior))
+        } else {
+            None
+        };
+
+        // Verify the full byte digests again, not just names or timestamps.
+        // The read handles remain pinned across both passes and root/marker
+        // checks, with cancellation and revocation checked per 64KiB chunk.
+        ensure!(
+            capture_handle_guarded(&mut file, None, &active)?.0 == current_snapshot,
+            "artifact changed during verification"
+        );
+        if let Some((previous_file, prior)) = &mut retained {
+            ensure!(
+                capture_handle_guarded(previous_file, None, &active)?.0 == *prior,
+                "retained artifact changed during verification"
+            );
+        }
+        ensure!(active(), "workspace verification authorization unavailable");
+        self.verify(lease)?;
+        self.verify_parent(path, &parent)?;
+        let (again_tx, again, done) = self.transaction_record(lease, id)?;
+        ensure!(
+            done && again == receipt && again_tx.id == tx.id && ids(&again_tx)? == ids(&tx)?,
+            "artifact committed receipt changed"
+        );
+        validate_workspace_artifact_receipt(
+            &again, lease.project_id, id, path, sha, expected_previous,
+        )?;
+        // Confirm the exact pinned handles still have their canonical names
+        // and secure file identities. attrs() also rechecks DACL, reparse,
+        // link-count and alternate stream policy on each opened file.
+        let check_pinned = |file: &File, name: &str, snapshot: &Snapshot| -> Result<()> {
+            check_name(file, name)?;
+            ensure!(
+                attrs(file)? == (snapshot.id, snapshot.size, snapshot.mtime, snapshot.ctime),
+                "artifact pinned file changed"
+            );
+            Ok(())
+        };
+        check_pinned(&file, &name, &current_snapshot)?;
+        if let Some((previous_file, prior)) = &retained {
+            check_pinned(previous_file, CONTENT, prior)?;
+        }
+        ensure!(
+            marker(&mut intent_file)? == intent_snapshot
+                && marker(&mut commit_file)? == commit_snapshot,
+            "artifact pinned transaction marker changed"
+        );
+        check_pinned(&intent_file, INTENT, &intent_snapshot)?;
+        check_pinned(&commit_file, COMMITTED, &commit_snapshot)?;
+        ensure!(active(), "workspace verification authorization unavailable");
+        Ok(WorkspaceArtifactVerification {
+            receipt,
+            current_bytes: current_snapshot.size,
+            previous_bytes: retained.as_ref().map(|(_, prior)| prior.size),
+        })
+    }
     pub(super) fn transactions(
         &self,
         lease: &WorkspaceLease,
@@ -1792,6 +1920,91 @@ mod tests {
             .entries
             .iter()
             .any(|e| e.receipt.id == replaced.id && e.retained_content));
+        Ok(())
+    }
+
+    // Native Windows-only regression. Cross-typing this test is not proof
+    // that Windows DACL/share-mode/NTFS behavior has been exercised.
+    #[test]
+    fn ntfs_digest_only_artifact_verifies_full_retained_bytes_and_cancels() -> Result<()> {
+        use std::cell::Cell;
+        let f = Fixture::new()?;
+        let lease = f.lease()?;
+        let path = p("result.bin");
+        let old = vec![0x41; MAX_READ_BYTES + 17];
+        let new = vec![0x42; MAX_READ_BYTES * 2 + 23];
+        let old_sha = hash(&old);
+        let new_sha = hash(&new);
+        let created = lease.apply_write(
+            lease.review_write(&path, WriteExpectation::Missing, old.clone())?,
+            true,
+        )?;
+        let original = lease.verify_committed_artifact(
+            created.id, &path, &old_sha, None, &|| true,
+        )?;
+        assert_eq!(original.current_bytes, old.len() as u64);
+        assert_eq!(original.previous_bytes, None);
+        let replaced = lease.apply_write(
+            lease.review_write(&path, WriteExpectation::Sha256(old_sha.clone()), new.clone())?,
+            true,
+        )?;
+        let check = |previous: Option<&str>| {
+            lease.verify_committed_artifact(
+                replaced.id, &path, &new_sha, previous, &|| true,
+            )
+        };
+        let verified = check(Some(&old_sha))?;
+        assert_eq!(verified.receipt, replaced);
+        assert_eq!(verified.current_bytes, new.len() as u64);
+        assert_eq!(verified.previous_bytes, Some(old.len() as u64));
+        assert_eq!(check(None)?.previous_bytes, Some(old.len() as u64));
+        assert!(check(Some(&hash(b"not previous"))).is_err());
+        assert!(lease.verify_committed_artifact(
+            created.id, &path, &old_sha, None, &|| true,
+        ).is_err());
+        assert!(lease.verify_committed_artifact(
+            replaced.id, &p("other.bin"), &new_sha, Some(&old_sha), &|| true,
+        ).is_err());
+        assert!(lease.verify_committed_artifact(
+            replaced.id, &path, &new_sha, Some(&old_sha), &|| false,
+        ).is_err());
+
+        // Verify cancellation is checked while hashing a large held file,
+        // not merely once before opening it or after the final digest.
+        let (parent, name) = lease.inner.parent(&path)?;
+        let mut handle = open_file(&parent, &name, false)?;
+        let calls = Cell::new(0u32);
+        let live = || {
+            calls.set(calls.get() + 1);
+            calls.get() < 4
+        };
+        assert!(capture_handle_guarded(&mut handle, None, &live).is_err());
+        assert!(calls.get() >= 4);
+        drop(handle);
+
+        let tx = f.root.join(CONTROL).join(TXNS).join(replaced.id.to_string());
+        // Since these are test-owned bytes, mutate the retained evidence and
+        // the terminal marker deliberately to ensure they fail closed.
+        let retained = tx.join(CONTENT);
+        fs::write(&retained, b"tampered")?;
+        assert!(check(None).is_err());
+        assert_eq!(fs::read(f.root.join(path.as_str()))?, new);
+        fs::write(&retained, &old)?;
+        assert!(check(Some(&old_sha)).is_ok());
+        fs::remove_file(tx.join(COMMITTED))?;
+        assert!(check(None).is_err());
+        assert_eq!(fs::read(&retained)?, old);
+        assert_eq!(fs::read(f.root.join(path.as_str()))?, new);
+        lease.revoke();
+        assert!(check(None).is_err());
+        drop(lease);
+        let denied = f.review()?.approve(true, WorkspaceRights {
+            list: true, read: false, write: false, delete: false,
+        })?;
+        let denied_error = denied.verify_committed_artifact(
+            replaced.id, &path, &new_sha, None, &|| true,
+        ).unwrap_err();
+        assert!(denied_error.to_string().contains("workspace permission denied"));
         Ok(())
     }
 

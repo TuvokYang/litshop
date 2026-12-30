@@ -19,6 +19,8 @@ use serde_json::{json, Map, Value};
 use std::collections::{BTreeMap, BTreeSet};
 
 mod fields;
+mod citation_key;
+pub use citation_key::CITATION_KEY_STATUS_FIELD;
 pub use fields::{
     apply_bibliographic_field_overrides, bibliographic_field_value, bibliographic_field_values,
     BibliographicField,
@@ -912,14 +914,6 @@ pub fn unit_to_csl(m: &UnitManifest) -> Value {
         map.insert("abstract".into(), json!(text));
     }
     map.remove("citation-key");
-    if let Some(key) = md.extra.get("citationKey").filter(|s| {
-        !s.is_empty()
-            && s.len() <= 128
-            && s.bytes()
-                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b':' | b'.'))
-    }) {
-        map.insert("citation-key".into(), json!(key));
-    }
     map.remove("DOI");
     if let Some(doi) = md.doi.as_deref().and_then(normalize_doi) {
         map.insert("DOI".into(), json!(doi));
@@ -1096,6 +1090,7 @@ pub fn unit_to_csl(m: &UnitManifest) -> Value {
         }
     }
     fields::project_overrides(md, publication_field, &mut map);
+    citation_key::project(md,&mut map);
     Value::Object(map)
 }
 fn escape_html(s: &str) -> String {
@@ -1360,6 +1355,8 @@ pub fn render_projected(projected: &BTreeMap<String,(u64,Value)>, request:&Citat
         ensure!(revision>0 && csl["id"].as_str()==Some(id), "projected citation identity/revision differs");
         unit_revisions.insert(id.to_owned(), revision);
         prepare_citable_dates(&mut csl, id)?;
+        // Unresolved portable key evidence is not a CSL style variable.
+        if let Some(m)=csl.as_object_mut(){m.remove(CITATION_KEY_STATUS_FIELD);}
         let typed: Item = serde_json::from_value(csl)
             .with_context(|| format!("unit {id} has invalid CSL data"))?;
         // Hayagriva 0.10.1's CSL JSON resolver panics on any valid date

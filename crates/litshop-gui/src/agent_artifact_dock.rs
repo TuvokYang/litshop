@@ -8,6 +8,8 @@ use std::sync::Arc;
 
 #[path="artifact_renderer.rs"]
 mod renderer;
+#[path="artifact_diff.rs"]
+mod artifact_diff;
 use renderer::{ArtifactRendererProvider,NativeArtifactRenderer,Preview,PreviewBlocker,static_html::{StaticHtmlDocument,Block as HtmlBlock,TextKind as HtmlTextKind}};
 const MAX_TABS:usize=8;
 const MIN_WIDTH:f32=300.;
@@ -45,12 +47,18 @@ struct PreparedArtifact{
     preview:Option<super::super::reader::PageImage>,
     html:Option<StaticHtmlDocument>,
     blocker:Option<PreviewBlocker>,
+    source:Option<Arc<Vec<String>>>,
+    diff:Option<std::result::Result<Arc<artifact_diff::View>,artifact_diff::Unavailable>>,
 }
 impl PreparedArtifact{
     fn new(snapshot:ArtifactSnapshot)->Self{
+        // Already in the artifact background worker. No re-comparison or
+        // line formatting per frame, and no second read of workspace bytes.
+        let source=safe_lines(snapshot.bytes()).map(Arc::new);
+        let diff=snapshot.previous_bytes().map(|old|artifact_diff::compare(old,snapshot.bytes()).map(Arc::new));
         match NativeArtifactRenderer.preview(&snapshot){
-            Preview::SourceOnly(blocker)=>Self{snapshot,preview:None,html:None,blocker:Some(blocker)},
-            Preview::NativeHtml(html)=>Self{snapshot,preview:None,html:Some(html),blocker:None},
+            Preview::SourceOnly(blocker)=>Self{snapshot,preview:None,html:None,blocker:Some(blocker),source,diff},
+            Preview::NativeHtml(html)=>Self{snapshot,preview:None,html:Some(html),blocker:None,source,diff},
             Preview::NativeSvg(raster)=>{
                 let mut rgba=raster.rgba;
                 for p in rgba.chunks_exact_mut(4){p.swap(0,2);}
@@ -58,7 +66,7 @@ impl PreparedArtifact{
                     super::super::reader::PageImage{image:Arc::new(gpui::RenderImage::new(smallvec::smallvec![image::Frame::new(img)])),width:raster.width,height:raster.height}
                 });
                 let blocker=preview.is_none().then_some(PreviewBlocker::RestrictedSvg);
-                Self{snapshot,preview,html:None,blocker}
+                Self{snapshot,preview,html:None,blocker,source,diff}
             }
         }
     }
@@ -67,8 +75,17 @@ struct ArtifactTab {
     artifact:PreparedArtifact,
     mode:ViewMode,
     superseded:Option<WorkspaceArtifactReceipt>,
+    source_list:gpui::ListState,
+    diff_list:gpui::ListState,
 }
 impl ArtifactTab {
+    fn new(artifact:PreparedArtifact)->Self{
+        let source_count=artifact.source.as_ref().map_or(0,|lines|lines.len());
+        let diff_count=artifact.diff.as_ref().and_then(|d|d.as_ref().ok()).map_or(0,|d|d.rows.len());
+        Self{artifact,mode:ViewMode::Source,superseded:None,
+            source_list:gpui::ListState::new(source_count,gpui::ListAlignment::Top,px(140.)),
+            diff_list:gpui::ListState::new(diff_count,gpui::ListAlignment::Top,px(140.))}
+    }
     fn tooltip(&self)->String{
         let r=self.artifact.snapshot.receipt();
         let mut tip=format!("{}\n{}: {}\n{}: {}\n{}: {}",approval_visible(&r.path),
@@ -112,12 +129,12 @@ impl ArtifactDock{
         if let Some(i)=existing{
             let tab=&mut self.tabs[i];
             if tab.artifact.snapshot.receipt()!=snapshot.receipt() {
-                *tab=ArtifactTab{artifact,mode:ViewMode::Source,superseded:None};
+                *tab=ArtifactTab::new(artifact);
             }
             self.selected=Some(i);return;
         }
         if self.tabs.len()>=MAX_TABS{self.error=Some(tr("Close a tab first","请先关闭一个标签"));return;}
-        self.tabs.push(ArtifactTab{artifact,mode:ViewMode::Source,superseded:None});
+        self.tabs.push(ArtifactTab::new(artifact));
         self.selected=Some(self.tabs.len()-1);
     }
     fn observe_latest(&mut self,receipts:&[WorkspaceArtifactReceipt])->bool{
@@ -176,13 +193,6 @@ fn safe_lines(bytes:&[u8])->Option<Vec<String>>{
         }
         Some(lines)
     }else{Some(bytes.chunks(16).map(|b|b.iter().map(|x|format!("{x:02x}")).collect::<Vec<_>>().join(" ")).collect())}
-}
-/// Bounded exact prior/current line comparison. A changed contiguous middle
-/// is presented as removals then insertions; never infer historical lines.
-fn diff_middle(before:&[String],after:&[String])->(usize,usize){
-    let prefix=before.iter().zip(after).take_while(|(a,b)|a==b).count();
-    let suffix=before[prefix..].iter().rev().zip(after[prefix..].iter().rev()).take_while(|(a,b)|a==b).count();
-    (prefix,suffix)
 }
 struct ResizeArtifact;
 struct EmptyDrag;
@@ -325,19 +335,34 @@ impl AgentWindow{
                     }
                 }
                 ViewMode::Diff=>{
-                    if let Some(previous)=tab.artifact.snapshot.previous_bytes(){
-                        if let (Some(old),Some(new))=(safe_lines(previous),safe_lines(tab.artifact.snapshot.bytes())){
-                            let (prefix,suffix)=diff_middle(&old,&new);
-                            content=content.children(old[..prefix].iter().map(|s|code_line(" ",s,EDITOR_BG)))
-                                .children(old[prefix..old.len()-suffix].iter().map(|s|code_line("-",s,0xFDECEC)))
-                                .children(new[prefix..new.len()-suffix].iter().map(|s|code_line("+",s,0xE9F6ED)))
-                                .children(new[new.len()-suffix..].iter().map(|s|code_line(" ",s,EDITOR_BG)));
-                        }else{content=content.child(muted(tr("Diff exceeds line budget.","差异超出行数上限。")));}
+                    match tab.artifact.diff.as_ref(){
+                        Some(Ok(diff))=>{
+                            let view=diff.clone();let hex=view.mode==artifact_diff::Mode::Hex;let label=if hex{tr("Blocks","分块")}else{tr("Lines","行数")};
+                            let counts=format!("{label}  +{}  −{}",view.additions,view.removals);
+                            // A fixed header plus native virtual rows preserves
+                            // both offsets and all text, even for long code.
+                            content=content.overflow_hidden().gap_1()
+                                .child(div().h(px(22.)).flex_shrink_0().flex().items_center().gap_1().text_xs().text_color(rgb(ds::MUTED))
+                                    .child(div().w(px(34.)).child(if hex{tr("Old","旧址")}else{tr("Old","旧行")}))
+                                    .child(div().w(px(34.)).child(if hex{tr("New","新址")}else{tr("New","新行")}))
+                                    .child(div().id("artifact-diff-counts").flex_1().child(counts).tooltip(move|window,cx|{
+                                        gpui_component::tooltip::Tooltip::new(if hex{tr("Exact 16-byte blocks; hexadecimal offsets","精确16字节块；十六进制偏移")}else{tr("Exact line insertions/removals; LF/CRLF/EOF distinguish line endings","精确增删行；LF、CRLF、EOF 区分行尾")}).build(window,cx)
+                                    })))
+                                .child(gpui::list(tab.diff_list.clone(),move|index,_,_|{
+                                    view.rows.get(index).map(|row|diff_line(row,view.mode)).unwrap_or_else(div).into_any_element()
+                                }).flex_1().min_h_0().w_full());
+                        }
+                        Some(Err(artifact_diff::Unavailable::Rows))=>{content=content.child(muted(tr("Diff exceeds line/block budget.","差异超出行数或分块上限。")));}
+                        Some(Err(artifact_diff::Unavailable::Cost))=>{content=content.child(muted(tr("Exact diff exceeds comparison budget.","精确差异超出比较预算。")));}
+                        None=>{}
                     }
                 }
                 ViewMode::Source=>{
-                    if let Some(lines)=safe_lines(tab.artifact.snapshot.bytes()){
-                        content=content.children(lines.iter().enumerate().map(|(i,s)|code_line(&(i+1).to_string(),s,EDITOR_BG)));
+                    if let Some(lines)=tab.artifact.source.as_ref(){
+                        let lines=lines.clone();
+                        content=content.overflow_hidden().child(gpui::list(tab.source_list.clone(),move|index,_,_|{
+                            lines.get(index).map(|s|code_line(&(index+1).to_string(),s,EDITOR_BG)).unwrap_or_else(div).into_any_element()
+                        }).flex_1().min_h_0().w_full());
                     }else{content=content.child(muted(tr("Source exceeds line budget.","源码超出行数上限。")));}
                 }
             }
@@ -403,6 +428,18 @@ fn render_static_html(doc:&StaticHtmlDocument)->Div{
     if doc.blocks.is_empty(){body=body.child(muted(tr("No static document content.","无静态文档内容。")));}
     body
 }
+fn diff_line(row:&artifact_diff::Row,mode:artifact_diff::Mode)->Div{
+    use artifact_diff::{Ending,Kind,Mode};
+    let (mark,bg,color)=match row.kind{Kind::Equal=>(" ",EDITOR_BG,ds::MUTED),Kind::Remove=>("-",0xFDECEC,0xB42318),Kind::Add=>("+",0xE9F6ED,0x177245)};
+    let offset=|i:Option<usize>|i.map(|n|if mode==Mode::Hex{format!("{:04x}",n*16)}else{(n+1).to_string()}).unwrap_or_default();
+    let ending=row.ending.and_then(|e|match e{Ending::Lf if row.kind==Kind::Equal=>None,Ending::Lf=>Some("LF"),Ending::Crlf=>Some("CRLF"),Ending::None=>Some("EOF")});
+    div().flex().items_start().min_w_0().bg(rgb(bg)).gap_1().font_family("monospace").text_xs().line_height(px(18.))
+        .child(div().w(px(34.)).flex_shrink_0().text_color(rgb(ds::MUTED)).child(offset(row.old)))
+        .child(div().w(px(34.)).flex_shrink_0().text_color(rgb(ds::MUTED)).child(offset(row.new)))
+        .child(div().w(px(10.)).flex_shrink_0().text_color(rgb(color)).child(mark))
+        .child(div().flex_1().min_w_0().child(row.text.clone()))
+        .children(ending.map(|label|div().flex_shrink_0().text_color(rgb(ds::MUTED)).child(label)))
+}
 fn code_line(prefix:&str,text:&str,bg:u32)->Div{
     div().flex().min_w_0().bg(rgb(bg)).gap_2().font_family("monospace").text_xs().line_height(px(18.))
         .child(div().w(px(38.)).flex_shrink_0().text_color(rgb(ds::MUTED)).child(prefix.to_owned()))
@@ -450,6 +487,12 @@ mod tests{
         assert!(!dock.observe_latest(&[latest.clone()]));
         dock.insert(next);assert_eq!(dock.tabs.len(),1);
         assert!(!dock.observe_latest(&[latest]));assert!(dock.tabs[0].superseded.is_none());
+        let code=prepare("verify.py","missing","import math\na = 1\nkeep = math.pi\nb = 2\nprint(keep)\n")?;
+        let code_sha=code.snapshot.receipt().sha256.clone();
+        let changed=prepare("verify.py",&code_sha,"import math\na = 3\nkeep = math.pi\nb = 4\nprint(keep)\n")?;
+        let diff=changed.diff.as_ref().unwrap().as_ref().unwrap();
+        assert_eq!((diff.additions,diff.removals),(2,2));
+        assert!(diff.rows.iter().any(|row|row.kind==artifact_diff::Kind::Equal&&row.text=="keep = math.pi"&&row.old==Some(2)&&row.new==Some(2)));
         let html=prepare("demo.html","missing","<h1>Owned report</h1><script>throw Error('not executed')</script><p>Exact report text.</p><table><tr><th>Sample</th><th>Value</th></tr><tr><td>A</td><td>3</td></tr></table>")?;
         assert!(html.blocker.is_none()&&html.preview.is_none());
         let doc=html.html.as_ref().expect("native static document");
@@ -462,12 +505,7 @@ mod tests{
         dock.close(1);assert_eq!(dock.selected,Some(0));dock.close(0);assert!(dock.dock_width().is_none());
         Ok(())
     }
-    #[test]fn artifact_diff_exact_middle(){
-        let a=vec!["same".into(),"old".into(),"end".into()];
-        let b=vec!["same".into(),"new".into(),"extra".into(),"end".into()];
-        assert_eq!(diff_middle(&a,&b),(1,1));
-        assert_eq!(diff_middle(&a,&a),(3,0));
-        assert_eq!(diff_middle(&[],&b),(0,0));
+    #[test]fn artifact_dock_empty_state_and_file_kind(){
         assert_eq!(FileKind::from_name("a.SVG"),FileKind::Svg);
         let mut dock=ArtifactDock::default();assert!(dock.dock_width().is_none());
         dock.error=Some("error");assert_eq!(dock.dock_width(),Some(DEFAULT_WIDTH));assert!(dock.poll(false));assert!(dock.dock_width().is_none());

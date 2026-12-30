@@ -225,3 +225,19 @@ separators are normalized only for a valid single calendar endpoint.
 Qualified/literal values may remain text in portable formats rather than
 claiming false precision. No URL is fetched by this transfer. CSL JSON and
 .lit remain the richer exact interchange; EndNote and CSV formats are unchanged.
+
+### Explicit citation keys and existing documents
+
+Native citation keys, retained CSL citation-key fields and recognized legacy
+Zotero **Citation Key** / **CitationKey** Extra fields retain their exact
+supported spelling when they converge. The portable native key subset is
+bounded ASCII letters, digits, underscore, hyphen, colon and period (at most
+128 bytes). Unresolved explicit source keys are not replaced by a generated
+`lit-...` key. BibTeX and key-bearing CSV export instead identify the selected
+record requiring correction; exact and case-only collisions are also errors.
+CSL JSON includes only a fixed `lit-citation-key-status` diagnostic for
+unresolved keys, not the unsafe raw key. Normal author-date/numeric styling
+continues to use native unit identity. An explicit native citation-key edit
+can resolve the preserved source conflict; an explicit clear intentionally
+allows a new stable export key. Original source evidence is retained.
+No existing document or external bibliography is rewritten or guessed.
