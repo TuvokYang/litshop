@@ -1756,7 +1756,7 @@ impl AgentWindow{
              .children(runtime_status.as_ref().filter(|s|s.negotiated.is_some()&&c.connected).and_then(|s|self.render_live_quota_badge(s,compact_composer,cx)))
              .children(runtime_status.as_ref().filter(|s|s.negotiated.is_some()&&c.connected&&session_controls::has_reported_usage(s)).map(|s|self.render_live_session_usage(s,compact_composer,cx)));
 
-        let grant_controls=div().flex_1().min_w_0().flex().items_center().overflow_x_scroll().gap_1().h(px(26.))
+        let grant_controls=div().id("agent-composer-grant-bar").flex_1().min_w_0().flex().items_center().overflow_x_scroll().gap_1().h(px(26.))
              .children(draft.then(||Button::new("agent-research-mode").small().ghost().size(px(26.)).px_0()
                  .child(ds::icon("folder",palette.ink,16.))
                  .tooltip(i18n::text("agent.permission.label")).dropdown_menu(move|menu,_,_|{
