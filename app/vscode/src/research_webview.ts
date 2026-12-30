@@ -1,16 +1,19 @@
 import * as vscode from 'vscode';
 import type { ApplicationClient } from './rpc';
+import type {ResearchSummary} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
+import {ResearchProgressModel} from './research_progress_model';
 import { productionWebviewHtml } from './webview_security';
 import { SharedResearchBridge } from './shared_research_bridge';
 
 /** Official VS Code host for the shared ui/webview production component.
  * Native Literature/Research trees continue to supply the actual RPC reads.
- * This daemon version has no task/session snapshot contract, so never make
- * up a project/task/research message or enable an action from webview input. */
+ * Only the capability-negotiated task/TODO read projection can populate the
+ * shared component. No transcript, writable composer or agent command bridge. */
 export class SharedResearchViewProvider implements vscode.WebviewViewProvider,vscode.Disposable{
   static readonly viewId='litshop.researchWorkbench';
   private active?:{view:vscode.WebviewView;bridge:SharedResearchBridge;subscriptions:vscode.Disposable[]};
   private disposed=false;
+  private model=new ResearchProgressModel();
   private generation=0;
   constructor(private readonly extensionUri:vscode.Uri,private readonly client:()=>ApplicationClient|undefined){}
   async resolveWebviewView(view:vscode.WebviewView,_context:vscode.WebviewViewResolveContext,token:vscode.CancellationToken){
@@ -22,10 +25,10 @@ export class SharedResearchViewProvider implements vscode.WebviewViewProvider,vs
     // command: URIs, or preview fixture scripts are available to this view.
     view.webview.options={enableScripts:true,enableCommandUris:false,localResourceRoots:[root]};
     const asset=(name:'index.js'|'gallery.css'|'research.css')=>view.webview.asWebviewUri(vscode.Uri.joinPath(root,name)).toString();
-    const bridge=new SharedResearchBridge(message=>{void view.webview.postMessage(message);});
+    const bridge=new SharedResearchBridge(message=>{void view.webview.postMessage(message);},selection=>{void this.selectTask(selection);});
     const subscriptions=[
       view.webview.onDidReceiveMessage(raw=>{if(this.active?.bridge===bridge)bridge.receive(raw);}),
-      view.onDidDispose(()=>{if(this.active?.view===view)this.release();}),
+      view.onDidDispose(()=>{if(this.active?.view===view){this.release();this.reset();}}),
       view.onDidChangeVisibility(()=>{if(view.visible&&this.active?.view===view)this.refresh();}),
     ];
     this.active={view,bridge,subscriptions};
@@ -37,6 +40,7 @@ export class SharedResearchViewProvider implements vscode.WebviewViewProvider,vs
         cspSource:view.webview.cspSource,scriptUri:asset('index.js'),styles:{'gallery.css':asset('gallery.css'),'research.css':asset('research.css')},
       });
       this.refresh();
+      if(this.model.snapshot&&!bridge.publish(this.model.snapshot))throw Error("Progress presentation invalid");
     }catch{
       if(this.active?.view===view&&!this.disposed){
         view.description='Shared component bundle unavailable';
@@ -48,13 +52,41 @@ export class SharedResearchViewProvider implements vscode.WebviewViewProvider,vs
   }
   refresh(){
     const current=this.active;if(!current||this.disposed)return;
+    const client=this.client(),snapshot=this.model.snapshot;
+    current.view.description=!client||client.isClosed?'Connect to Litshop':!client.capabilities.researchRead?'No research root selected':!client.canReadProgress?'Task view requires a daemon task projection':snapshot?undefined:'Select a research project';
+  }
+  /** Explicit tree selection; immutable server view fenced to project generation. */
+  async selectProject(project:ResearchSummary){
     const client=this.client();
-    current.view.description=!client||client.isClosed?'Connect to Litshop':!client.capabilities.researchRead?'No research root selected':'Task view requires a daemon task projection';
-    current.bridge.clear();
+    if(!client?.canReadProgress||this.disposed)return;
+    this.active?.bridge.clear();this.refresh();
+    try{
+      const snapshot=await this.model.selectProject(client,project);
+      if(snapshot&&this.client()===client&&!this.disposed){
+        if(this.active&&!this.active.bridge.publish(snapshot))throw Error("Progress presentation invalid");this.refresh();
+      }
+    }catch(e){this.progressFailed(e);}
+  }
+  private async selectTask(selection:{projectId:string;expectedRevision:number;taskId:string}){
+    const client=this.client();if(!client?.canReadProgress||this.disposed)return;
+    try{
+      const snapshot=await this.model.selectTask(selection.projectId,selection.expectedRevision,selection.taskId);
+      if(snapshot&&this.client()===client&&!this.disposed){if(this.active&&!this.active.bridge.publish(snapshot))throw Error("Progress presentation invalid");this.refresh();}
+    }catch(e){this.progressFailed(e);}
+  }
+  private progressFailed(error:unknown){
+    if(this.disposed)return;
+    this.active?.bridge.clear();void this.model.clear().catch(()=>undefined);if(this.active)this.active.view.description='Progress unavailable; refresh and select a project';
+    // Do not display remote error strings; the user's next step is explicit.
+    void vscode.window.showWarningMessage('Litshop research progress changed or could not be read. Refresh, then select the project again.');
+    void error;
+  }
+  reset(){
+    this.active?.bridge.clear();void this.model.clear().catch(()=>undefined);this.refresh();
   }
   private release(){
     const old=this.active;this.active=undefined;++this.generation;
     if(!old)return;old.bridge.dispose();old.subscriptions.forEach(s=>s.dispose());
   }
-  dispose(){this.disposed=true;this.release();}
+  dispose(){this.disposed=true;this.release();void this.model.clear().catch(()=>undefined);}
 }

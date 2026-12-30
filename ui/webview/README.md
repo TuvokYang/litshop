@@ -31,3 +31,51 @@ Host may instantiate ResearchView(root,host,iconBase) or load index.js (uses a n
 - User intents research.intent, version 1, include projectId, taskId, expectedRevision, unique view-local requestId and typed Command. Host MUST enforce real identity/revision, dispatch policy and authority. Frontend is presentation, never a capability grant. A submitted draft remains local until the host returns submissionResult {requestId, accepted}; host advances revision on acknowledgement or rejection. A rejection retains the draft. A real host must report accepted/rejected results; unresolved requests must not silently become new execution intents.
 - WorkspaceFileRef contains opaque workspaceId, generation, relativePath, optional exact SHA-256. The adapter rejects drive/UNC/file URI, traversal and incompatible normalized paths. The actual host must validate the authorized workspace, generation, path, identity and current operation rights, resolve locally, and never send the resulting absolute filesystem path back across this boundary. No string file paths are inferred from untrusted prose.
 - Only declared actual choices and actions display. User/coordinator input aligns right (70% max), API result aligns right (90% max), shared column ≤780px, task summary optional, progress overlay scrolls within conversation and does not displace the composer; draft input stays 3–6 rows, independently scrollable; child-task identity is the actual host task ID. No sample quota or simulated action appears in the production entry.
+
+## Read-only progress projection (Alpha33)
+`ResearchSnapshot.progress` is additive, carries actual project/task counts,
+bounded task/TODO/attempt projections and recorded-turn evidence. For project
+selection use the project ID as the snapshot taskId and set selection=project;
+no synthesized task status is displayed. For task selection use exact task ID.
+With transcriptAvailable=false, messages and all Agent/write affordances must
+be absent; the renderer shows real progress records in the same column and no
+composer. The native host task tree remains primary navigation. An optional
+project row may issue select_task only when canSelectTask is true; host validates
+membership, current revision and selection before fetching another snapshot.
+Partial/unknown measured effective work is separate from wall-clock duration.
+A latest recorded turn is not total/live statistics; token basis and actual
+provider/native counts are retained. Missing fields are not inferred. A bounded
+page is not represented as the full set: use host aggregate counts and hasMore
+flags. These are presentation types, not a separate task store or runtime.
+
+## Receipt-based artifact actions
+The shared component does not implement another source editor, PDF viewer, HTML
+iframe or browser. VS Code opens a verified artifact in its existing native
+editor/preview; another native host may use its already-existing artifact dock.
+Present metadata via `ArtifactRef`: exact canonical durable receipt UUID,
+current project ID, opaque workspace ID, positive generation, validated portable
+relative path and mandatory SHA-256. A document handle is a host-issued opaque
+session capability, not a URI or resolved local path. Metadata without a handle
+or live capability is a non-actionable row. Legacy `message.file` and attachment
+path labels are plain text, not arbitrary file open commands.
+
+The host advertises **actual** per-kind modes in `artifactCapabilities` and issues
+modes for each receipt independently. The renderer shows only their intersection.
+An artifact click emits `open_artifact` with exact published receipt and
+`open` (read-only native open) or `preview`. `matchArtifactIntent` is a first
+layer for host adapters: exact project/task/revision/current row, digest,
+generation, capability and opaque handle. The native owner still must establish
+the real live session, check ticket and workspace lease, verify durable committed
+receipt/bytes, reject revoked/stale/superseded handles, and consume the handle or
+authorize repeat opening under its own rules. Never resolve an untrusted path
+from the UI or agent text, launch a URL, or pass host absolute paths back to the
+projection. Native `OpenDocument` must be wired and advertised only after these
+checks exist. The current reverse RPC declares this operation but does not yet
+implement it; therefore the production VS Code adapter must not advertise it.
+
+Interactive HTML/JS preview remains a native isolation task. It needs separately
+verified sandboxing (no host API, credentials, ambient local reads, network,
+popups, or unreviewed external resources). A filename/HTML mime or installed
+extension does not establish that capability. Do not mount a script, HTML string,
+file URL or artifact iframe in this shared WebView. The isolated fixture tests
+intent dispatch only, and never opens a real file or runs artifact code.

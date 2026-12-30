@@ -4,10 +4,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import { create, fromBinary, toBinary, type MessageInitShape } from '@bufbuild/protobuf';
 import {
-  ApplicationRequestSchema, FrameSchema, HostResponseSchema, EditableMetadataSchema, MutationReviewSchema, ReviewMetadataMutationSchema, InspectMetadataRecoverySchema, RecoveryStatusSchema, RecoveryReviewSchema, PreviewAvailability, DocumentKind, MutationDisposition, RecoveryState, RecoveryAction,
+  ApplicationRequestSchema, FrameSchema, HostResponseSchema, EditableMetadataSchema, MutationReviewSchema, ReviewMetadataMutationSchema, InspectMetadataRecoverySchema, RecoveryStatusSchema, RecoveryReviewSchema, ResearchProgressScopeSchema, ResearchProgressHeaderSchema, ResearchProgressSelectionSchema, ResearchProgressCursorSchema, ResearchTaskStatus, ResearchTodoStatus, PreviewAvailability, DocumentKind, MutationDisposition, RecoveryState, RecoveryAction,
   type ApplicationResponse, type Capabilities, type Frame, type ItemCursor, type ItemPage, type ItemDetail, type ResearchPage,
   type EditableMetadata, type MutationReview, type MutationReceipt, type EventCursor, type CommittedEvents,
   type InspectMetadataRecovery, type RecoveryStatus, type RecoveryReview, type RecoveryOutcome,
+  type ResearchSummary, type ResearchProgressHeader, type ResearchProgressScope, type ResearchProgressPage, type ResearchProgressSelection, type ResearchProgressCursor,
 } from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 
 export const MAX_FRAME = 512 * 1024;
@@ -15,8 +16,9 @@ const MAX_ID = BigInt(Number.MAX_SAFE_INTEGER);
 const MAX_PENDING = 16;
 type Method = NonNullable<MessageInitShape<typeof ApplicationRequestSchema>['method']>;
 type Result = ApplicationResponse['result'];
-type ResponseValues = { itemPage:ItemPage; itemDetail:ItemDetail; researchPage:ResearchPage; mutationReview:MutationReview; mutationReceipt:MutationReceipt; completed:object; committedEvents:CommittedEvents; recoveryStatus:RecoveryStatus; recoveryReview:RecoveryReview; recoveryOutcome:RecoveryOutcome };
+type ResponseValues = { itemPage:ItemPage; itemDetail:ItemDetail; researchPage:ResearchPage; mutationReview:MutationReview; mutationReceipt:MutationReceipt; completed:object; committedEvents:CommittedEvents; recoveryStatus:RecoveryStatus; recoveryReview:RecoveryReview; recoveryOutcome:RecoveryOutcome; researchProgressOpened:ResearchProgressHeader; researchProgressPage:ResearchProgressPage };
 export type MetadataInput=MessageInitShape<typeof EditableMetadataSchema>;
+export type ProgressSelectionInput=NonNullable<MessageInitShape<typeof ResearchProgressSelectionSchema>['kind']>;
 export type RecoveryTarget={operationId:string;reviewSha256:string;original?:MutationOperation};
 export type MutationOperation = {kind:"create";operationId:string;after:EditableMetadata}|{kind:"edit";operationId:string;detail:ItemDetail;after:EditableMetadata};
 export type HostProbe = { preview(kind: DocumentKind): PreviewAvailability };
@@ -178,6 +180,46 @@ function validateRecoveryStatus(status:RecoveryStatus,target:RecoveryTarget){
   return status;
 }
 const exactBytes=(a:Uint8Array,b:Uint8Array)=>Buffer.from(a).equals(Buffer.from(b));
+function validateProgressHeader(header:ResearchProgressHeader,project:ResearchSummary){
+  const scope=header.scope;
+  demand(scope&&canonicalUuid(scope.viewId)&&scope.projectId===project.id&&scope.projectGeneration===project.generation,'Research progress scope differs from selected project');
+  demand(header.scheduleInitialized?scope.scheduleRevision!==undefined&&!!scope.scheduleSha256&&digest(scope.scheduleSha256):scope.scheduleRevision===undefined&&scope.scheduleSha256===undefined,'Research schedule fence invalid');
+  demand(header.taskProgress&&header.todoProgress&&header.taskProgress.done<=header.taskProgress.total&&header.todoProgress.done<=header.todoProgress.total&&header.taskProgress.total<=header.totalTasks&&header.todoProgress.total<=header.totalTodos,'Research progress counts invalid');
+  if(!header.scheduleInitialized)demand(header.totalTasks===0&&header.totalTodos===0&&header.totalAttempts===0,'Uninitialized schedule cannot have retained rows');
+  // This capability has no transcript or agent runtime; never trust a future
+  // claim as permission to load or fabricate unsupported data.
+  demand(!header.transcriptTextAvailable,'Unexpected transcript capability on read-only progress protocol');
+}
+function validateProgressPage(page:ResearchProgressPage,header:ResearchProgressHeader,scopeWire:Uint8Array,selection:ResearchProgressSelection,offset:number,limit:number){
+  demand(page.scope&&exactBytes(scopeWire,toBinary(ResearchProgressScopeSchema,page.scope))&&page.rows.case===selection.kind.case,'Research progress response scope or selection changed');
+  const rows=page.rows.value?.rows;
+  demand(rows&&rows.length<=limit&&offset+rows.length<=page.total,'Invalid bounded research progress page');
+  if(selection.kind.case==='tasks'){
+    demand(page.total===header.totalTasks,'Task total differs from reviewed header');
+    for(const row of page.rows.case==='tasks'?page.rows.value.rows:[]){
+      demand(canonicalUuid(row.id)&&row.revision>0n&&row.todoProgress&&row.todoProgress.done<=row.todoProgress.total,'Invalid task projection');
+      demand([ResearchTaskStatus.PENDING,ResearchTaskStatus.CLAIMED,ResearchTaskStatus.RUNNING,ResearchTaskStatus.SUCCEEDED,ResearchTaskStatus.FAILED,ResearchTaskStatus.CANCELLED,ResearchTaskStatus.INTERRUPTED,ResearchTaskStatus.INVALIDATED].includes(row.status),'Invalid task status');
+      if(row.parentId!==undefined)demand(canonicalUuid(row.parentId),'Invalid task parent');
+      if(row.activeRun!==undefined)demand(canonicalUuid(row.activeRun),'Invalid active attempt');
+    }
+  }
+  if(selection.kind.case==='todos'){
+    const task=selection.kind.value.taskId;
+    demand(task?page.total<=header.totalTodos:page.total===header.totalTodos,'Progress TODO total differs from reviewed header');
+    for(const row of page.rows.case==='todos'?page.rows.value.rows:[]){
+      demand(canonicalUuid(row.id)&&canonicalUuid(row.taskId)&&(!task||row.taskId===task)&&row.revision>0n,'Invalid TODO projection');
+      demand([ResearchTodoStatus.PENDING,ResearchTodoStatus.RUNNING,ResearchTodoStatus.DONE,ResearchTodoStatus.INVALIDATED].includes(row.status),'Invalid TODO status');
+    }
+  }
+  if(selection.kind.case==='attempts'){
+    const task=selection.kind.value.taskId;
+    demand(page.total<=header.totalAttempts,'Attempt total differs from reviewed header');
+    for(const row of page.rows.case==='attempts'?page.rows.value.rows:[])demand(row.taskId===task&&canonicalUuid(row.attemptId)&&row.claimRevision>0n,'Invalid attempt projection');
+  }
+  if(page.next){
+    demand(page.next.viewId===header.scope!.viewId&&page.next.selection&&exactBytes(toBinary(ResearchProgressSelectionSchema,selection),toBinary(ResearchProgressSelectionSchema,page.next.selection))&&page.next.nextOffset===offset+rows.length&&page.next.nextOffset>offset&&page.next.nextOffset<page.total,'Invalid research progress cursor');
+  }else demand(offset+rows.length===page.total,'Research progress page ended before declared total');
+}
 export class ApplicationClient {
   private current?: { id: bigint; resolve: (v: Result) => void; reject: (e: Error) => void; timer: NodeJS.Timeout };
   private nextId = 1n;
@@ -195,6 +237,8 @@ export class ApplicationClient {
   private recoveryInspection?:{request:Uint8Array;status:RecoveryStatus;wire:Uint8Array};
   private pendingRecovery?:{review:RecoveryReview;wire:Uint8Array;recoveryId:string;stateSha256:string;operationId:string;reviewSha256:string};
   private eventCursor?:EventCursor;
+  private progressViews=new Map<string,{header:ResearchProgressHeader;headerWire:Uint8Array;scope:ResearchProgressScope;scopeWire:Uint8Array;busy:boolean;issued:Map<string,Uint8Array>}>();
+  private progressOpening=0;
   private constructor(private readonly child: ChildProcessWithoutNullStreams, private readonly host: HostProbe, private readonly timeout: number) {
     this.exited = new Promise(resolve => child.once('close', () => resolve()));
     const decoder = new FrameDecoder(frame => this.receive(frame));
@@ -233,6 +277,7 @@ export class ApplicationClient {
       const c = r.value;
       demand(c.protocolVersion === 1 && c.libraryRead && !c.eventSubscription && !c.workspaceBridge && !c.agentRuntimeBridge && c.maxFrameBytes === MAX_FRAME && c.maxPage === 64, 'Unsupported application daemon capabilities');
       demand(scope.metadataWrites===true ? c.mutation && c.committedEventPoll && opaque(c.ownerSession) : !c.mutation && !c.committedEventPoll && !c.ownerSession && !c.metadataRecovery, 'Writer capability differs from exact owner-reviewed connection');
+      demand(c.researchProgress?c.researchRead&&!!scope.researchBase&&canonicalUuid(c.researchProgressSession)&&c.researchProgressMaxViews>0&&c.researchProgressMaxViews<=2&&c.researchProgressMaxPage>0&&c.researchProgressMaxPage<=32&&c.researchProgressIdleMs>0&&c.researchProgressIdleMs<=300000:!c.researchProgressSession&&!c.researchProgressMaxViews&&!c.researchProgressMaxPage&&!c.researchProgressIdleMs,'Unsupported research progress capability');
       client.caps = c;client.writerSession=scope.metadataWrites===true?c.ownerSession:undefined;
       return client;
     } catch (error) { await client.dispose(); throw error; }
@@ -241,6 +286,7 @@ export class ApplicationClient {
   get isClosed() { return this.closed; }
   get canWrite(){return !this.closed&&!!this.writerSession&&!!this.caps?.mutation;}
   get canRecover(){return this.canWrite&&!!this.caps?.metadataRecovery;}
+  get canReadProgress(){return !this.closed&&!!this.caps?.researchProgress;}
   onClose(callback: () => void) { void this.exited.then(callback); }
   async list(after?: ItemCursor, signal?: AbortSignal) {
     const r = await this.request({case:'listLibrary',value:{limit:64,after}},signal);
@@ -385,6 +431,59 @@ export class ApplicationClient {
     }catch{await this.dispose();throw new RpcProblem('Recovery outcome unconfirmed. Reconnect and inspect operation '+pending.operationId);}
     finally{this.mutationBusy=false;}
   }
+  private requireProgress(){
+    demand(this.canReadProgress&&this.caps?.researchProgressSession,'Research progress read capability unavailable');
+    return this.caps!;
+  }
+  /** Owner-selected project summary exact generation. No ambient project discovery. */
+  async openResearchProgress(project:ResearchSummary):Promise<ResearchProgressHeader>{
+    const caps=this.requireProgress();
+    demand(canonicalUuid(project.id)&&project.generation>0n,'Choose a current research project');
+    demand(this.progressViews.size+this.progressOpening<caps.researchProgressMaxViews,'Release another research progress view before opening');
+    this.progressOpening++;
+    try{
+      const header=this.expected(await this.request({case:'openResearchProgress',value:{progressSession:caps.researchProgressSession,projectId:project.id,expectedProjectGeneration:project.generation}}),'researchProgressOpened');
+      validateProgressHeader(header,project);
+      const scope=fromBinary(ResearchProgressScopeSchema,toBinary(ResearchProgressScopeSchema,header.scope!));
+      demand(!this.progressViews.has(scope.viewId),'Reused research progress view ID');
+      this.progressViews.set(scope.viewId,{header,headerWire:toBinary(ResearchProgressHeaderSchema,header),scope,scopeWire:toBinary(ResearchProgressScopeSchema,scope),busy:false,issued:new Map()});
+      return header;
+    }catch(e){if(!(e instanceof RpcProblem&&e.code!==undefined))await this.dispose();throw e;}
+    finally{this.progressOpening--;}
+  }
+  /** Fetch one bounded row page with the exact held scope and a cursor issued
+   * for this very selection. A stale head requires explicit Refresh/Open. */
+  async readResearchProgress(header:ResearchProgressHeader,kind:ProgressSelectionInput,cursor?:ResearchProgressCursor):Promise<ResearchProgressPage>{
+    const caps=this.requireProgress(),scope=header.scope,held=scope?this.progressViews.get(scope.viewId):undefined;
+    demand(held&&held.header===header&&scope&&exactBytes(held.headerWire,toBinary(ResearchProgressHeaderSchema,header))&&exactBytes(held.scopeWire,toBinary(ResearchProgressScopeSchema,scope))&&!held.busy,'Research progress view is closed, changed or busy');
+    const selection=create(ResearchProgressSelectionSchema,{kind});
+    demand(['tasks','todos','attempts'].includes(selection.kind.case??''),'Choose a research projection');
+    if(selection.kind.case==='todos'&&selection.kind.value.taskId!==undefined)demand(canonicalUuid(selection.kind.value.taskId),'Invalid selected task');
+    if(selection.kind.case==='attempts')demand(canonicalUuid(selection.kind.value.taskId),'Invalid selected task');
+    const key=Buffer.from(toBinary(ResearchProgressSelectionSchema,selection)).toString('hex');
+    if(cursor){
+      const prior=held.issued.get(key);
+      demand(prior&&exactBytes(prior,toBinary(ResearchProgressCursorSchema,cursor)),'Cursor was not issued for this held view and selection');
+    }
+    held.issued.delete(key);held.busy=true;const limit=caps.researchProgressMaxPage;
+    const offset=cursor?.nextOffset??0;
+    try{
+      const page=this.expected(await this.request({case:'readResearchProgressPage',value:{progressSession:caps.researchProgressSession,scope:held.scope,selection,cursor,limit}}),'researchProgressPage');
+      validateProgressPage(page,held.header,held.scopeWire,selection,offset,limit);
+      if(page.next){held.issued.set(key,toBinary(ResearchProgressCursorSchema,page.next));while(held.issued.size>128)held.issued.delete(held.issued.keys().next().value!);}
+      return page;
+    }catch(e){
+      if(e instanceof RpcProblem&&e.code===-32031)throw new RpcProblem('Research progress changed or expired; refresh to open a new snapshot.',e.code);
+      if(!(e instanceof RpcProblem&&e.code!==undefined))await this.dispose();throw e;
+    }finally{held.busy=false;}
+  }
+  async releaseResearchProgress(header:ResearchProgressHeader):Promise<void>{
+    const caps=this.requireProgress(),scope=header.scope,held=scope?this.progressViews.get(scope.viewId):undefined;
+    demand(held&&held.header===header&&!held.busy,'No exact held research progress view');
+    this.progressViews.delete(held.scope.viewId);
+    try{this.expected(await this.request({case:'releaseResearchProgress',value:{progressSession:caps.researchProgressSession,scope:held.scope}}),'completed');}
+    catch(e){if(!(e instanceof RpcProblem&&e.code===-32031))throw e;}
+  }
   private expected<C extends keyof ResponseValues>(r:Result,c:C): ResponseValues[C] {
     if (r.case !== c) {
       const e = new RpcProblem('Unexpected typed application response'); this.fail(e); throw e;
@@ -452,7 +551,7 @@ export class ApplicationClient {
   }
   dispose():Promise<void> {
     if (this.closing) return this.closing;
-    this.closed = true;this.writerSession=undefined;this.pendingReview=undefined;this.pendingRecovery=undefined;this.recoveryInspection=undefined;this.eventCursor=undefined;
+    this.closed = true;this.writerSession=undefined;this.pendingReview=undefined;this.pendingRecovery=undefined;this.recoveryInspection=undefined;this.eventCursor=undefined;this.progressViews.clear();
     if (this.current) {
       const p=this.current; this.current=undefined; clearTimeout(p.timer); p.reject(new RpcProblem('Application RPC disconnected'));
     }

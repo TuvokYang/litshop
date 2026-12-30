@@ -24,9 +24,9 @@ test('reject injected CSP, nonce, fixture, scripts and external resource referen
   assert.match(page,/a=&quot;x&quot;&amp;b=&lt;x&gt;/);assert(!page.includes('a="x"'));
 });
 
-import { SharedResearchBridge, type ResearchClear } from '../src/shared_research_bridge';
+import { SharedResearchBridge } from '../src/shared_research_bridge';
 test('unavailable read-only task bridge responds only to exact ready; all intents are denied',()=>{
-  const sent:ResearchClear[]=[];const bridge=new SharedResearchBridge(m=>sent.push(m));
+  const sent:unknown[]=[];const bridge=new SharedResearchBridge(m=>sent.push(m));
   bridge.clear();assert.equal(sent.length,0);
   for(const malformed of [null,{type:'research.ready'},{version:2,type:'research.ready'},{version:1,type:'research.ready',command:'send'},{version:1,type:'research.intent',command:'send'}])assert(!bridge.receive(malformed));
   assert(bridge.receive({version:1,type:'research.ready'}));assert.deepEqual(sent,[{version:1,type:'research.clear'}]);
@@ -51,4 +51,28 @@ test('actual packaged shared production component is loaded; fixture and separat
   assert(!script.includes('preview.js'));
   const icons=await readdir(path.join(root,'icons'));
   assert(icons.some(name=>name.endsWith('.svg')));
+});
+
+import type {ResearchSnapshot,HostMessage} from '../../../ui/webview/src/contracts';
+test('read-only progress bridge permits only exact issued project task selection; all agent/artifact intents denied',()=>{
+  const sent:HostMessage[]=[],selected:unknown[]=[];
+  const bridge=new SharedResearchBridge(m=>sent.push(m),x=>selected.push(x));
+  const snapshot:ResearchSnapshot={projectId:'project-id',taskId:'project-id',revision:7,taskTitle:'Synthetic research project',status:'pending',
+    progress:{selection:'project',projectTitle:'Synthetic research project',taskCounts:{done:0,total:1},todoCounts:{done:0,total:0},transcriptAvailable:false,
+      canSelectTask:true,tasks:[{id:'known-task',title:'Known issued task',status:'claimed',todoCounts:{done:0,total:0}}]},
+    todos:[],messages:[],canSend:false,canStop:false,canAttach:false,queueModes:[],queue:[],attachments:[]};
+  assert(bridge.publish(snapshot));assert.equal(sent.length,0);
+  assert(bridge.receive({version:1,type:'research.ready'}));assert.equal(sent[0].type,'research.snapshot');
+  const intent={version:1,type:'research.intent',projectId:'project-id',taskId:'project-id',expectedRevision:7,requestId:'intent-1',command:{kind:'select_task',taskId:'known-task'}};
+  for(const invalid of [
+    {...intent,expectedRevision:8},{...intent,projectId:'elsewhere'},{...intent,taskId:'elsewhere'},
+    {...intent,command:{kind:'select_task',taskId:'unknown-task'}},
+    {...intent,command:{kind:'submit',text:'Run'}},{...intent,command:{kind:'stop'}},
+    {...intent,command:{kind:'open_artifact',artifact:{},mode:'open'}},{...intent,command:{kind:'set_policy',enabled:true}},
+  ])assert(!bridge.receive(invalid));
+  assert.equal(selected.length,0);assert(bridge.receive(intent));assert.equal(selected.length,1);
+  assert.deepEqual(selected[0],{projectId:'project-id',expectedRevision:7,taskId:'known-task'});
+  assert.equal(sent.at(-1)?.type,'research.clear');assert(!bridge.receive(intent));
+  assert(bridge.publish(snapshot));assert(!bridge.receive(intent)); // duplicate request after republish
+  assert(!bridge.publish({...snapshot,canSend:true}));assert.equal(sent.at(-1)?.type,'research.clear');
 });

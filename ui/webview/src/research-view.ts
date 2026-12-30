@@ -1,4 +1,4 @@
-import {decodeHostMessage,formatTokens,isWorkspaceFileRef,type Command,type ResearchHost,type ResearchSnapshot,type ChoiceGroup,type TodoRow,type Statistics,type Role} from './contracts.js';
+import {decodeHostMessage,formatTokens,isWorkspaceFileRef,visibleArtifactActions,type ArtifactRef,type Command,type ResearchHost,type ResearchSnapshot,type ChoiceGroup,type TodoRow,type Statistics,type Role,type TaskState,type ProgressCounts,type ProgressTimes,type EffectiveWork,type RecordedTurn,type ActualAgent,type ProgressTaskRow,type ToolCounts} from './contracts.js';
 const el=<K extends keyof HTMLElementTagNameMap>(tag:K,cls='',text?:string):HTMLElementTagNameMap[K]=>{
   const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n;
 };
@@ -7,7 +7,9 @@ const roleNames:Record<Role,string>={coordinator:'协调',executor:'执行',veri
 const operations={read:'读取',edit:'编辑',delete:'删除',execute:'执行',external:'外部连接',network:'联网'} as const;
 const modeLabels={manual:'手动',scoped_auto:'自动授权',reviewer:'审查'} as const;
 const stateLabels={pending:'等待',running:'进行中',done:'完成',invalidated:'失效',failed:'失败'} as const;
-const time=(ms?:number)=>ms===undefined?'—':new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}).format(ms);
+const taskStates:Record<TaskState,string>={pending:'等待',claimed:'已领取',running:'进行中',completed:'完成',failed:'失败',cancelled:'取消',interrupted:'中断',invalidated:'失效'};
+const fullTime=(ms:number)=>new Date(ms).toLocaleString('zh-CN',{hour12:false});
+const time=(ms?:number)=>ms===undefined||ms>8.64e15?'—':new Intl.DateTimeFormat('zh-CN',{hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false}).format(ms);
 const duration=(ms?:number)=>ms===undefined?'—':ms>=3_600_000?Math.floor(ms/3_600_000)+'h '+Math.floor(ms/60_000%60)+'m':Math.floor(ms/60_000)+'m '+Math.floor(ms/1000%60).toString().padStart(2,'0')+'s';
 const formatDecimal=(v:number)=>v.toFixed(2);
 export class ResearchView {
@@ -41,18 +43,60 @@ export class ResearchView {
   private toggle(panel:typeof this.panel){this.panel=this.panel===panel?undefined:panel;this.render()}
   private switchOverlay(overlay:typeof this.overlay){this.overlay=this.overlay===overlay?undefined:overlay;this.render()}
   private ring(used:number,total:number){const r=el('span','ring mini-ring');r.style.setProperty('--used',Math.max(0,Math.min(100,total?used/total*100:0))+'%');return r}
-  private todoOverlay(s:ResearchSnapshot){
-    const box=el('div','todo-content progress-overlay');box.setAttribute('role','region');box.setAttribute('aria-label','研究进度');
+  private todoOverlay(s:ResearchSnapshot,inline=false){
+    const box=el('div',inline?'todo-content progress-inline':'todo-content progress-overlay');box.setAttribute('role','region');box.setAttribute('aria-label','研究进度');
     const table=el('table','progress-table');const head=el('thead');const tr=el('tr');
-    for(const h of ['事项','开始','结束','耗时','轮次','工具'])tr.append(el('th','',h));head.append(tr);table.append(head);
+    for(const h of ['事项','开始','结束',...(s.progress?['失效','墙钟','有效工作']:['耗时']),'轮次','工具'])tr.append(el('th','',h));head.append(tr);table.append(head);
     const body=el('tbody');
     for(const item of s.todos){
       const row=el('tr','todo-'+item.status);const title=el('td');const label=el('span','progress-label');
       if(item.status==='done')label.append(this.glyph('check'));else label.append(el('span','todo-dot '+(item.status==='pending'?'waiting':'')));
       label.append(el('span','progress-text',item.title));label.title=stateLabels[item.status];title.append(label);
       if(item.reason)title.append(el('small','invalid-reason',item.reason));row.append(title);
-      for(const x of [time(item.startMs),time(item.endMs),duration(item.elapsedMs),item.rounds?.toString()??'—',item.toolCalls?.toString()??'—'])row.append(el('td','active-time',x));body.append(row);
-    }table.append(body);box.append(table);return box;
+      const vals=[time(item.startMs),time(item.endMs),...(s.progress?[time(item.invalidatedMs),duration(item.elapsedMs),this.workText(item.effectiveWork)]:[duration(item.elapsedMs)]),item.rounds?.toString()??'—',item.toolCalls?.toString()??'—'];
+      vals.forEach((v,i)=>{const cell=el('td','active-time',v);const timestamp=i===0?item.startMs:i===1?item.endMs:s.progress&&i===2?item.invalidatedMs:undefined;if(timestamp!==undefined)cell.title=fullTime(timestamp);row.append(cell)});body.append(row);
+    }table.append(body);box.append(table);if(s.progress?.hasMoreTodos)box.append(el('small','projection-more','仅显示已加载事项'));return box;
+  }
+  private workText(work?:EffectiveWork){return work?.measuredMs===undefined?'—':duration(work.measuredMs)+(work.coverage==='partial'?'（部分）':'')}
+  private countLabel(counts:ProgressCounts){const cap=el('span','projection-count');cap.append(this.ring(counts.done,counts.total),el('span','',counts.done+'/'+counts.total));return cap}
+  private appendMetric(where:HTMLElement,label:string,value:string|undefined){if(value!==undefined){const row=el('span','projection-metric');row.append(el('span','projection-label',label),el('span','',value));where.append(row)}}
+  private taskMeta(status:TaskState,times?:ProgressTimes,agent?:ActualAgent,work?:EffectiveWork,resultUsable?:boolean){
+    const box=el('div','projection-meta');box.append(el('span','projection-status status-'+status,taskStates[status]));
+    if(agent){if(agent.role){const g=this.glyph('agent-'+agent.role);g.title=roleNames[agent.role];box.append(g)}this.appendMetric(box,'',agent.name+(agent.roleName?' · '+agent.roleName:''))}
+    if(times){for(const [k,label] of [['claimedMs','领取'],['startedMs','开始'],['endedMs','结束'],['invalidatedMs','失效']] as const){const ms=times[k];if(ms!==undefined)this.appendMetric(box,label,fullTime(ms))}if(times.attemptCount!==undefined)this.appendMetric(box,'尝试',String(times.attemptCount))}
+    if(work?.measuredMs!==undefined){const row=el('span','projection-metric');row.title='已观测的本地工具区间之并集，不含未测得的 Agent 时间';row.append(el('span','projection-label','有效工作'),el('span','',this.workText(work)));box.append(row)}
+    if(resultUsable!==undefined)this.appendMetric(box,'结果',resultUsable?'可用':'不可用');return box;
+  }
+  private turnMeta(turn?:RecordedTurn){
+    if(!turn)return undefined;const box=el('div','projection-turn');const top=el('div','projection-meta');
+    const statuses={completed:'完成',cancelled:'取消',failed:'失败',interrupted:'中断'};const bases={provider_turn:'供应商单轮',observed_model_calls:'观测模型调用',legacy_response_unknown_scope:'旧记录（范围未知）',unreported:'未报告'};
+    top.append(el('span','projection-label','最近记录轮次 '+turn.turn+' · '+statuses[turn.outcome]));this.appendMetric(top,'开始',fullTime(turn.startedMs));this.appendMetric(top,'结束',fullTime(turn.endedMs));this.appendMetric(top,'墙钟',duration(turn.elapsedMs));this.appendMetric(top,'模型调用',String(turn.observedModelCalls));box.append(top);
+    const metrics=el('div','projection-meta');const st=turn.stats;
+    this.appendMetric(metrics,'Token 口径',bases[turn.tokenBasis]);
+    if(turn.inputTotal!==undefined)this.appendMetric(metrics,'Input',formatTokens(turn.inputTotal));
+    if(st){for(const [k,label] of [['read','Read'],['write','Write'],['readCache','Read cache'],['writeCache','Write cache']] as const)if(st[k]!==undefined)this.appendMetric(metrics,label,formatTokens(st[k]!));
+      for(const [k,label] of [['rounds','工具轮次'],['toolCalls','工具调用']] as const)if(st[k]!==undefined)this.appendMetric(metrics,label,String(st[k]));
+      for(const [k,label] of [['averageTps','TPS'],['peakTps','最高 TPS'],['rpm','RPM'],['cacheHitPercent','缓存命中']] as const)if(st[k]!==undefined)this.appendMetric(metrics,label,formatDecimal(st[k]!)+(k==='cacheHitPercent'?'%':''));}
+    const tool=(title:string,counts?:ToolCounts)=>{if(!counts)return;this.appendMetric(metrics,title,counts.started+' / '+counts.completed+' / '+counts.failed+' / '+counts.denied+' / '+counts.unresolved)};tool('Provider 工具（始/完/败/拒/未决）',turn.providerTools);tool('Native 工具（始/完/败/拒/未决）',turn.nativeTools);if(turn.toolCountsTruncated)metrics.append(el('small','projection-label','工具记录不完整'));box.append(metrics);return box;
+  }
+  private progressView(s:ResearchSnapshot){
+    const p=s.progress!;const section=el('section','recorded-progress');section.setAttribute('aria-label','研究记录');
+    if(p.selection==='project'){
+      const overall=el('div','projection-section-title');overall.append(el('span','','研究进度'),this.countLabel(p.taskCounts));section.append(overall);
+      const tasks=p.tasks??[];const byId=new Map(tasks.map(t=>[t.id,t]));const ancestors=(task:ProgressTaskRow)=>{const seen=new Set([task.id]);let depth=0,id=task.parentId;while(id&&byId.has(id)&&!seen.has(id)&&depth<16){seen.add(id);depth++;id=byId.get(id)?.parentId}return depth};
+      const tree=el('div','projection-task-tree');tree.setAttribute('role','list');const emitted=new Set<string>();
+      const emit=(task:ProgressTaskRow)=>{if(emitted.has(task.id))return;emitted.add(task.id);const row=el('div','projection-record');row.setAttribute('role','listitem');row.style.paddingInlineStart=Math.min(ancestors(task)*16,64)+'px';
+       const heading=el('div','projection-section-title');heading.append(p.canSelectTask?button(task.title,'task-text-trigger',()=>this.intent({kind:'select_task',taskId:task.id})):el('span','',task.title),this.countLabel(task.todoCounts));row.append(heading,this.taskMeta(task.status,task.times,task.actualAgent,task.effectiveWork,task.resultUsable));
+       if(task.blockedBy?.length){const labels=task.blockedBy.map(id=>byId.get(id)?.title??id);row.append(el('small','projection-label','等待 '+labels.join('，')))}const t=this.turnMeta(task.latestTurn);if(t)row.append(t);tree.append(row);for(const child of tasks.filter(t=>t.parentId===task.id))emit(child)};
+      for(const task of tasks)if(!task.parentId||!byId.has(task.parentId))emit(task);for(const task of tasks)emit(task);section.append(tree);if(p.hasMoreTasks)section.append(el('small','projection-more','仅显示已加载任务'));
+    }else section.append(this.taskMeta(s.status,p.times,p.actualAgent,p.effectiveWork));
+    const todo=el('div','projection-section-title');todo.append(el('span','','事项'),this.countLabel(p.todoCounts));section.append(todo);if(s.todos.length)section.append(this.todoOverlay(s,true));
+    if(!s.todos.length&&p.hasMoreTodos)section.append(el('small','projection-more','事项未加载'));
+    if(p.selection==='task'){
+      const top=this.turnMeta(p.latestTurn);if(top)section.append(top);
+      if(p.attempts?.length){section.append(el('div','projection-section-title','尝试记录'));for(const attempt of p.attempts){const row=el('div','projection-record');row.append(el('small','projection-label',attempt.id),this.taskMeta(attempt.status,attempt.times,attempt.actualAgent,attempt.effectiveWork));const turn=this.turnMeta(attempt.latestTurn);if(turn&&attempt.latestTurn?.attemptId!==p.latestTurn?.attemptId)row.append(turn);section.append(row)}}
+      if(p.hasMoreAttempts)section.append(el('small','projection-more','仅显示已加载尝试'));
+    }const artifacts=this.artifacts(s);if(artifacts)section.append(artifacts);return section;
   }
   private taskOverlay(s:ResearchSnapshot){const box=el('div','task-detail');const meta=el('div','task-detail-meta');meta.append(el('b','',s.taskId),el('span','',s.status));if(s.stats?.rounds!==undefined)meta.append(el('span','','轮次 '+s.stats.rounds));if(s.stats?.toolCalls!==undefined)meta.append(el('span','','工具 '+s.stats.toolCalls));box.append(meta,el('div','task-fulltext',s.taskPrompt??s.taskTitle));return box}
   private choiceControl(field:'agent'|'model'|'thinking',group:ChoiceGroup,iconName:string,label:string){
@@ -76,9 +120,25 @@ export class ResearchView {
   private permissionCard(s:ResearchSnapshot){const p=s.pendingPermission;if(!p)return undefined;
     const card=el('section','permission-card');card.setAttribute('role','group');card.setAttribute('aria-label',p.title);card.append(el('strong','',p.title));if(p.description)card.append(el('p','',p.description));const actions=el('div','inline');for(const o of p.options)actions.append(button(o.label,'flat',()=>this.intent({kind:'answer_permission',requestId:p.id,optionId:o.id})));card.append(actions);return card;
   }
+  private artifactRow(s:ResearchSnapshot,artifact:ArtifactRef){
+    const row=el('div','artifact-receipt-row');const path=el('span','artifact-relative',artifact.file.relativePath);path.title=artifact.file.relativePath;
+    row.append(this.glyph(artifact.kind==='pdf'?'pdf':artifact.kind==='source'?'code-file':'document'),path);
+    for(const mode of visibleArtifactActions(s,artifact)){
+      const label=(mode==='open'?'打开':'预览')+' '+artifact.file.relativePath;
+      row.append(this.iconButton(mode==='open'?'code-file':'region',label,()=>{
+        // Detached UI from a previous revision/task must not dispatch intent.
+        if(this.snapshot!==s)return;
+        this.intent({kind:'open_artifact',artifact,mode});
+      }));
+    }return row;
+  }
+  private artifacts(s:ResearchSnapshot){
+    if(!s.artifacts?.length)return undefined;
+    const list=el('div','artifact-receipts');list.setAttribute('aria-label','成果');for(const artifact of s.artifacts)list.append(this.artifactRow(s,artifact));return list;
+  }
   private composer(s:ResearchSnapshot){
     const shell=el('div','composer-shell');const authority=el('div','composer-authority');if(s.policy){const b=button('','meta-control menu-trigger',()=>this.toggle('policy'));b.title='项目权限';b.setAttribute('aria-expanded',String(this.panel==='policy'));b.append(this.glyph('shield'),el('span','wide-value',modeLabels[s.policy.mode]),this.glyph('chevron-down'));authority.append(b);if(this.panel==='policy'){const p=this.policyPanel(s);if(p)authority.append(p)}shell.append(authority)}
-    const comp=el('div','composer');const key=this.key(s);if(s.attachments.length){const attachments=el('div','attachments');for(const file of s.attachments){const chip=el('div','chip');const open=button(file.relativePath,'ghost',()=>this.intent({kind:'open_file',file}));open.title=file.relativePath;chip.append(open,this.iconButton('close','移除附件',()=>this.intent({kind:'remove_attachment',file})));attachments.append(chip)}comp.append(attachments)}
+    const comp=el('div','composer');const key=this.key(s);if(s.attachments.length){const attachments=el('div','attachments');for(const file of s.attachments){const chip=el('div','chip');const name=el('span','artifact-relative',file.relativePath);name.title=file.relativePath;chip.append(name,this.iconButton('close','移除附件',()=>this.intent({kind:'remove_attachment',file})));attachments.append(chip)}comp.append(attachments)}
     const input=el('textarea');input.value=this.drafts.get(key)??'';input.rows=3;input.maxLength=65536;input.placeholder='输入研究内容';input.setAttribute('aria-label','研究输入');
     const resize=()=>{input.style.height='auto';input.style.height=Math.min(144,Math.max(72,input.scrollHeight))+'px'};
     input.oninput=()=>{this.drafts.set(key,input.value);resize();send.disabled=s.canStop?false:(!s.canSend||!input.value.trim()||this.pendingSubmissions.has(key))};input.disabled=!s.canSend&&!s.canStop&&s.queueModes.length===0;
@@ -98,14 +158,16 @@ export class ResearchView {
     const oldInput=this.root.querySelector('textarea');const wasFocused=document.activeElement===oldInput;
     const caret=wasFocused?oldInput?.selectionStart:undefined;const oldScroll=this.root.querySelector('.conversation');const bottom=!oldScroll||oldScroll.scrollHeight-oldScroll.scrollTop-oldScroll.clientHeight<64;
     const view=el('div','mock-chat research-view');const head=el('div','task-head');const title=el('div','task-title');if(s.role){const g=this.glyph('agent-'+s.role);g.title=roleNames[s.role];title.append(g)}
-    const task=button(s.summary?.title??s.taskTitle,'task-text-trigger',()=>this.switchOverlay('task'));task.setAttribute('aria-expanded',String(this.overlay==='task'));title.append(task,el('span','spacer'));
-    if(s.todos.length){const done=s.todos.filter(t=>t.status==='done').length,total=s.todos.filter(t=>t.status!=='invalidated').length;const todo=button('','ghost',()=>this.switchOverlay('progress'));todo.setAttribute('aria-expanded',String(this.overlay==='progress'));todo.setAttribute('aria-label','研究进度');todo.append(this.ring(done,total),el('span','',done+'/'+total),this.glyph('chevron-down'));title.append(todo)}
+    const task=s.progress&&!s.progress.transcriptAvailable?el('span','task-title-text',s.summary?.title??s.taskTitle):button(s.summary?.title??s.taskTitle,'task-text-trigger',()=>this.switchOverlay('task'));if(task instanceof HTMLButtonElement)task.setAttribute('aria-expanded',String(this.overlay==='task'));title.append(task,el('span','spacer'));
+    if(s.progress?.transcriptAvailable!==false&&s.todos.length){const done=s.todos.filter(t=>t.status==='done').length,total=s.todos.filter(t=>t.status!=='invalidated').length;const todo=button('','ghost',()=>this.switchOverlay('progress'));todo.setAttribute('aria-expanded',String(this.overlay==='progress'));todo.setAttribute('aria-label','研究进度');todo.append(this.ring(done,total),el('span','',done+'/'+total),this.glyph('chevron-down'));title.append(todo)}
     head.append(title);if(s.summary?.overview)head.append(el('div','summary-overview',s.summary.overview));view.append(head);
-    const pane=el('div','conversation-pane');const conversation=el('div','conversation');conversation.setAttribute('role','log');
+    const pane=el('div','conversation-pane');
+    if(s.progress&&!s.progress.transcriptAvailable){const read=el('div','conversation progress-scroll');read.append(this.progressView(s));pane.append(read);view.append(pane);this.root.replaceChildren(view);read.scrollTop=oldScroll?.scrollTop??0;return}
+    const conversation=el('div','conversation');conversation.setAttribute('role','log');
     for(const m of s.messages){const text=el('div','message-text',m.text);const klass=m.kind==='user'||m.kind==='coordinator_input'?'message human':m.kind==='api_result'?'message api-result':'message agent';
       const bubble=el('article',klass);bubble.dataset.kind=m.kind;if(m.role&&klass==='message agent'){const g=this.glyph('agent-'+m.role);g.title=roleNames[m.role];bubble.append(g)}
-      const body=el('div','message-body');body.append(text);if(m.file&&isWorkspaceFileRef(m.file)){const file=m.file;body.append(button(file.relativePath,'artifact-file',()=>this.intent({kind:'open_file',file})))}bubble.append(body);conversation.append(bubble)}
-    const permission=this.permissionCard(s);if(permission)conversation.append(permission);
+      const body=el('div','message-body');body.append(text);if(m.file&&isWorkspaceFileRef(m.file)&&!m.artifacts?.some(a=>a.file.relativePath===m.file!.relativePath&&a.file.workspaceId===m.file!.workspaceId&&a.file.generation===m.file!.generation)){const path=el('span','artifact-legacy',m.file.relativePath);path.title=m.file.relativePath;body.append(path)}for(const artifact of m.artifacts??[])body.append(this.artifactRow(s,artifact));bubble.append(body);conversation.append(bubble)}
+    const artifacts=this.artifacts(s);if(artifacts)conversation.append(artifacts);const permission=this.permissionCard(s);if(permission)conversation.append(permission);
     pane.append(conversation);if(this.overlay==='progress'&&s.todos.length)pane.append(this.todoOverlay(s));if(this.overlay==='task')pane.append(this.taskOverlay(s));view.append(pane);
     if(s.queue.length){const queue=el('div','queuepanel');for(const q of s.queue){const row=el('div','queue-row');row.append(el('small','',q.when==='next_turn'?'下一轮':'完成后'),el('span','queued-text',q.text),this.iconButton('close','移除排队',()=>this.intent({kind:'remove_queue',entryId:q.id})));queue.append(row)}view.append(queue)}
     view.append(this.composer(s));this.root.replaceChildren(view);requestAnimationFrame(()=>{conversation.scrollTop=bottom?conversation.scrollHeight:oldScroll?.scrollTop??0;if(wasFocused){const input=this.root.querySelector('textarea');input?.focus();if(caret!==undefined&&caret!==null)input?.setSelectionRange(caret,caret)}})
