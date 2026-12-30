@@ -252,6 +252,11 @@ fn open_library_window_with(
         },
         move |window, cx| {
             let view = cx.new(|cx| Workbench::new(root, startup, prepared, window, cx));
+            let weak=view.downgrade();
+            window.on_window_should_close(cx,move|window,cx|{
+                let agent=weak.upgrade().and_then(|view|view.read(cx).embedded_agent.clone());
+                agent.is_none_or(|agent|agent.update(cx,|agent,cx|agent.may_close_filed_window(window,cx)))
+            });
             cx.new(|cx| Root::new(view, window, cx))
         },
     )?;

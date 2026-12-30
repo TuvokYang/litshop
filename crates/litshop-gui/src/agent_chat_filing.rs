@@ -29,6 +29,8 @@ pub(super) struct Filing {
     listed:Option<ChatProject>,
     rows:Vec<ChatRecord>,
     page:usize,
+    force_flush:bool,
+    closing_window:bool,
 }
 impl Filing {
     pub(super) fn polling(&self)->bool{self.listing.is_some()||!self.inflight.is_empty()||!self.dirty.is_empty()}
@@ -49,7 +51,7 @@ fn body(c:&Conversation,marker:&Stamp)->ChatBody{
     ChatBody{title,draft:marker.draft.clone(),messages:c.messages.clone()}
 }
 impl AgentWindow{
-    pub(super) fn update_filing(&mut self,window:&mut Window,cx:&mut Context<Self>){
+    pub(super) fn update_filing(&mut self,cx:&mut Context<Self>){
         if self.config_open{return;}
         let mut done=Vec::new();
         for (id,flight) in &self.chat_filing.inflight {
@@ -110,7 +112,7 @@ impl AgentWindow{
             let saved=self.chat_filing.saved.get(id);
             // Message history is flushed at each committed turn; only a typing
             // burst is debounced. A queued snapshot never overwrites a newer edit.
-            if saved.is_some_and(|row|row.body.messages.len()==marker.count)
+            if !self.chat_filing.force_flush&&saved.is_some_and(|row|row.body.messages.len()==marker.count)
                 && now.duration_since(*self.chat_filing.dirty.entry(id.clone()).or_insert(now))<Duration::from_millis(300){continue;}
             self.chat_filing.dirty.remove(id);
             let existing=self.chat_filing.leases.get(id).cloned();let rev=saved.map(|r|r.revision);let p=project(owner);let payload=body(c,&marker);let key=id.clone();
@@ -121,7 +123,40 @@ impl AgentWindow{
                 Ok((row,Some(lease)))
             }){self.chat_filing.failed.insert(id.clone());self.error=Some(format!("{e:#}"));}
         }
-        let _=window;
+        self.chat_filing.force_flush=false;
+    }
+    pub(super) fn dirty_chat_pending(&self,id:&str)->bool{
+        self.chat_filing.inflight.contains_key(id)||self.chat_filing.dirty.contains_key(id)||self.chat_filing.failed.contains(id)
+    }
+    pub(super) fn may_close_filed_window(&mut self,window:&mut Window,cx:&mut Context<Self>)->bool{
+        if self.config_open{return true;}
+        self.chat_filing.force_flush=true;self.update_filing(cx);
+        if !self.chat_filing.failed.is_empty(){
+            if self.chat_filing.closing_window{return false;}
+            self.chat_filing.closing_window=true;
+            let confirm=window.prompt(gpui::PromptLevel::Warning,i18n::text("agent.chat.close-unsaved"),None,
+                &[gpui::PromptButton::cancel(i18n::compact("agent.cancel")),gpui::PromptButton::new(i18n::compact("agent.close-chat"))],cx);
+            let handle=window.window_handle();
+            cx.spawn(async move|weak,cx|{let discard=confirm.await==Ok(1);
+                let _=weak.update(cx,|this,cx|{this.chat_filing.closing_window=false;cx.notify();});
+                if discard{let _=handle.update(cx,|_,window,_|window.remove_window());}
+            }).detach();return false;
+        }
+        if self.chat_filing.inflight.is_empty()&&self.chat_filing.dirty.is_empty(){return true;}
+        if self.chat_filing.closing_window{return false;}
+        self.chat_filing.closing_window=true;
+        let handle=window.window_handle();let executor=cx.background_executor().clone();
+        cx.spawn(async move|weak,cx|loop{
+            executor.timer(Duration::from_millis(35)).await;
+            let Ok((ready,failed))=weak.update(cx,|this,cx|{
+                this.chat_filing.force_flush=true;this.update_filing(cx);
+                let done=this.chat_filing.inflight.is_empty()&&this.chat_filing.dirty.is_empty();
+                let failed=!this.chat_filing.failed.is_empty();
+                if done||failed{this.chat_filing.closing_window=false;}cx.notify();(done,failed)
+            })else{break;};
+            if failed{break;}
+            if ready {let _=handle.update(cx,|_,window,_|window.remove_window());break;}
+        }).detach();false
     }
     pub(super) fn move_chat_to_project(&mut self,id:&str,target:project_review::ProjectBinding)->Result<()>{
         use litshop_plugins::acp_queue::QueueEntryState as Q;

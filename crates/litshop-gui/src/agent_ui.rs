@@ -594,7 +594,8 @@ impl AgentWindow{
         cx.spawn(async move|weak,cx|loop{
             executor.timer(Duration::from_millis(100)).await;
             if weak.update(cx,|this,cx|{
-                if this.poll(){cx.notify();}
+                let filing_dirty=this.chat_filing.polling();this.update_filing(cx);
+                if this.poll()||filing_dirty{cx.notify();}
             }).is_err(){break;}
         }).detach();
         this
@@ -1377,6 +1378,7 @@ impl AgentWindow{
             if c.busy!=busy||c.connected!=connected||c.status!=state{c.busy=busy;c.connected=connected;c.status=state;changed=true;}
         }
         let reclaimed=self.closing_conversations.iter().filter(|id|{
+            if self.dirty_chat_pending(id){return false;}
             self.manager.status(id).is_none()||matches!(self.manager.status(id).map(|s|s.phase),Some(SessionPhase::Closed|SessionPhase::Failed))
         }).cloned().collect::<Vec<_>>();
         for id in reclaimed {
@@ -1665,6 +1667,15 @@ impl AgentWindow{
              .children(((c.local_history.is_some()||self.manager.status(&c.id).is_some_and(|s|s.remote_id.is_some()))&&!c.busy).then(||ds::chat_action("agent-history-save","export",i18n::action("agent.history-save"),true).on_click(cx.listener(|this,_,window,cx|{
                  let r=this.save_history(window,cx);this.report(r,cx);
              }))))
+             .children((c.local_history.is_some()&&c.owner_project.is_none()).then(||current_project.clone()).flatten().map(|target|{
+                 let id=c.id.clone();let weak=cx.weak_entity();let name=approval_visible(&target.name);
+                 Button::new("agent-file-local-history").small().ghost().child(ds::icon("folder",ds::MUTED,16.)).tooltip(i18n::text("agent.chat.file-readonly"))
+                    .dropdown_menu(move|menu,_,_|{let target=target.clone();let id=id.clone();let weak=weak.clone();
+                        menu.item(PopupMenuItem::new(format!("{} · {}",i18n::compact("agent.chat.file-readonly"),name)).on_click(move|_,_,cx|{
+                            let _=weak.update(cx,|this,cx|{let r=this.move_chat_to_project(&id,target.clone());this.report(r,cx);});
+                        }))
+                    })
+             }))
              .children((c.connected||c.busy).then(||ds::chat_action("agent-disconnect","disconnect",i18n::action("agent.disconnect"),true).on_click(cx.listener(|this,_,_,cx|{
                  let r=this.disconnect();this.report(r,cx);
              }))))
@@ -1904,7 +1915,7 @@ impl Render for AgentWindow{
         if !self.floating && !self.config_open && !self.sidebar_collapsed && !self.project_navigation_blocked() {
             self.ensure_project_catalog();
         }
-        self.update_filing(window,cx);
+        self.update_filing(cx);
         self.open_selected_task_if_requested(window,cx);
         self.ensure_task_composer(window,cx);
         let project_visible=self.project_ui.is_open()&&!self.project_navigation_blocked();
@@ -2080,8 +2091,9 @@ fn open_window_handle(floating:bool,source:String,library_root:PathBuf,config_op
     },move|window,cx|{
         let view=cx.new(|cx|{let mut v=AgentWindow::new(floating,source,library_root,config_open,window,cx);v.caption_minimizable=caption_minimizable;v.research_control=control;v.research_context=context;v});
         let closing_view=view.downgrade();
-        window.on_window_should_close(cx,move|_,cx|{
+        window.on_window_should_close(cx,move|window,cx|{
             closing_view.update(cx,|view,cx|{
+                if !view.may_close_filed_window(window,cx){return false;}
                 if view.config_open&&!view.confirm_discard_settings(cx){return false;}
                 view.shutdown();true
             }).unwrap_or(true)
