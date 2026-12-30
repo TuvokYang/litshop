@@ -629,9 +629,10 @@ fn local_command(review:&AgentLaunchReview,program:&Path,args:&[String])->Result
 }
 /// Probe only the exact reviewed binary, with a disposable HOME and no credentials.
 pub(crate) fn check_agy_runtime_options(review:&AgentLaunchReview)->Result<()> {
-    if !review.profile().agy.is_default(){
+    let isolated=review.profile().agy_host_customizations_disabled();
+    if isolated||!review.profile().agy.is_default(){
         let help=local_command(review,review.program(),&["acp".into(),"--help".into()])?;
-        review.profile().agy.check_help(&help)?;
+        review.profile().agy.check_help_with_isolation(&help,isolated)?;
     }
     Ok(())
 }

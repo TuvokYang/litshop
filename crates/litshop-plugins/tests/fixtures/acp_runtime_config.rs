@@ -35,8 +35,8 @@ fn update(session: &str, config: Value) {
 fn main() {
     if std::env::args().nth(1).as_deref()==Some("acp"){
         let args=std::env::args().skip(1).collect::<Vec<_>>();
-        if args==["acp","--help"]{println!("  --agent NAME\n  --sandbox\n  --process-per-session");return;}
-        assert_eq!(args,["acp","--process-per-session","--sandbox","--agent","papers"]);
+        if args==["acp","--help"]{println!("  --agent NAME\n  --sandbox\n  --process-per-session\n  --include-default-customizations (default true)");return;}
+        assert_eq!(args,["acp","--process-per-session","--sandbox","--agent","papers","--include-default-customizations=false"]);
         queue_proof();return;
     }
     if std::env::args().any(|v|v=="--queue-lifecycle"){queue_lifecycle();return;}
