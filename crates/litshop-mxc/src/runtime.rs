@@ -16,6 +16,9 @@ use std::{
 };
 
 const PROBE_CHILD: &str = "--internal-litshop-mxc-probe-v1";
+#[cfg(target_os = "linux")]
+#[path = "linux_acceptance.rs"]
+mod linux_acceptance;
 const PROBE_ARGS: &[&str] = &[
     "",
     "white space",
@@ -267,14 +270,23 @@ fn run_sdk(
     ensure!(!cancel.load(Ordering::Acquire), "cancelled before launch");
     let mut process = start_sdk(request)?;
     drop(process.take_stdin());
-    let out_closer = process
-        .stdout_closer()
-        .context("MXC stdout cancellation endpoint unavailable")?;
-    let err_closer = process
-        .stderr_closer()
-        .context("MXC stderr cancellation endpoint unavailable")?;
-    let stdout = process.take_stdout().context("MXC stdout unavailable")?;
-    let stderr = process.take_stderr().context("MXC stderr unavailable")?;
+    let endpoints = (|| -> Result<_> {
+        Ok((
+            process.stdout_closer().context("MXC stdout cancellation endpoint unavailable")?,
+            process.stderr_closer().context("MXC stderr cancellation endpoint unavailable")?,
+            process.take_stdout().context("MXC stdout unavailable")?,
+            process.take_stderr().context("MXC stderr unavailable")?,
+        ))
+    })();
+    let (out_closer, err_closer, stdout, stderr) = match endpoints {
+        Ok(endpoints) => endpoints,
+        Err(error) => {
+            // Even a partially initialized diagnostic launch must be reaped.
+            let _ = process.kill();
+            let _ = process.wait_detailed();
+            return Err(error);
+        }
+    };
     let (out_tx, out_rx) = mpsc::sync_channel(1);
     let (err_tx, err_rx) = mpsc::sync_channel(1);
     let out_thread = thread::spawn(move || {
@@ -375,6 +387,10 @@ struct ProbeResult {
 /// performs no arbitrary file mutation outside the current run directory.
 #[doc(hidden)]
 pub fn selftest_child(args: &[String]) -> Result<()> {
+    #[cfg(target_os = "linux")]
+    if linux_acceptance::handles(args) {
+        return linux_acceptance::child(args);
+    }
     ensure!(
         args.len() == 5 + PROBE_ARGS.len() && args[0] == PROBE_CHILD
             && args[5..].iter().map(String::as_str).eq(PROBE_ARGS.iter().copied()),
@@ -583,6 +599,8 @@ fn actual_probe() -> Result<Runtime> {
             && fs::read(run.path.join("allowed-output.bin"))? == b"mxc-probe-ok",
         "physical canary verification failed"
     );
+    #[cfg(target_os = "linux")]
+    linux_acceptance::verify(&host, &helper, &project, &library, &workspace)?;
     host.reverify()?;
     helper.reverify(MAX_PROGRAM_BYTES)?;
     Ok(Runtime { host, helper })
@@ -790,6 +808,43 @@ mod tests {
         assert_eq!(result.bytes.len(), MAX_OUTPUT_BYTES);
         assert!(result.truncated && result.bytes.iter().all(|b| *b == 42));
     }
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn exact_approved_offline_or_network_run_remains_held_before_staging() -> Result<()> {
+        use std::os::unix::fs::PermissionsExt;
+        let fixture = tempfile::tempdir()?;
+        let id = Uuid::new_v4();
+        let project = fixture.path().join(id.to_string());
+        let workspace = project.join("workspace");
+        let library = fixture.path().join("library");
+        fs::create_dir_all(&workspace)?;
+        fs::create_dir(&library)?;
+        let program = workspace.join("experiment");
+        fs::copy("/usr/bin/printf", &program)?;
+        fs::set_permissions(&program, fs::Permissions::from_mode(0o700))?;
+        fs::write(workspace.join("input.txt"), b"unchanged")?;
+        let binding = ProjectBinding::review(id, &project, &workspace, &library)?;
+        // Deliberately construct a private witness in a unit test, proving
+        // that even a future accidental leak of this opaque diagnostic
+        // object cannot admit a workload. No fake witness is exported.
+        let helper = FileReview::review(&program, MAX_PROGRAM_BYTES)?;
+        for backend in [Backend::Bubblewrap, Backend::ProcessContainer] {
+            let runtime = Runtime { host: HostWitness { backend, bwrap: helper.clone() }, helper: helper.clone() };
+            for intent in [NetworkIntent::Denied, NetworkIntent::DirectTcp { address: "8.8.8.8".parse()?, port: 443 }] {
+                let review = RunReview::prepare(binding.clone(), &program,
+                    vec!["%s".into(), "synthetic".into()], &["input.txt".into()], Duration::from_secs(1), intent.clone())?;
+                let network = if intent == NetworkIntent::Denied { None } else { Some(review.approve_network(true)?) };
+                let approved = review.approve(true, network)?;
+                let err = runtime.execute(approved, &AtomicBool::new(false)).expect_err("workload must remain held");
+                assert_eq!(err.to_string(), workload_hold_reason(backend));
+                assert_eq!(fs::read_dir(&workspace)?.count(), 2);
+                assert_eq!(fs::read(workspace.join("input.txt"))?, b"unchanged");
+                assert_eq!(fs::read_dir(&library)?.count(), 0);
+            }
+        }
+        Ok(())
+    }
+
     #[test]
     fn sdk_request_is_explicit_offline_and_only_run_is_writable() {
         let td = tempfile::tempdir().unwrap();
