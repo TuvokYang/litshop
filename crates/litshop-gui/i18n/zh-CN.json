@@ -10475,5 +10475,13 @@
   "sync.reason.org-disappeared": {"compact": "缺失", "full": "已知远端组织消失；须显式恢复本地组织。"},
   "sync.reason.org-diverged": {"compact": "分歧", "full": "组织存在独立编辑或无共同基线；须审阅并明确选择版本。"},
   "sync.reason.warning-pending": {"compact": "待续", "full": "设备事务尚未完成；须继续或明确释放，才能重新批准。"},
-  "sync.reason.unknown": {"compact": "未知", "full": "诊断类型未知；通过详情查看原文。"}
+  "sync.reason.unknown": {"compact": "未知", "full": "诊断类型未知；通过详情查看原文。"},
+  "agent.attachment.add": {"compact": "附件", "full": "添加图片、PDF 或 TXT"},
+  "agent.attachment.unsupported": {"compact": "不符", "full": "当前 Agent 未声明支持该附件类型。文件仍保留。"},
+  "agent.attachment.limit": {"compact": "超限", "full": "发送附件超过 ACP 传输限制（单项 2 MiB，总量约 3 MiB）。本地文件仍保留，请选用更小文件。"},
+  "agent.attachment.retained": {"compact": "留存", "full": "留存附件（未绑定到已发送消息）"},
+  "agent.composer.hint": {"compact": "输入", "full": "输入 @ 添加上下文，拖入文件或图片"},
+  "agent.voice.start": {"compact": "语音", "full": "开始语音输入"},
+  "agent.voice.stop": {"compact": "停止", "full": "结束录音并转写"},
+  "agent.attachment.files": {"compact": "附件", "full": "附件"}
 }

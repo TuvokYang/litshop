@@ -10475,5 +10475,13 @@
   "sync.reason.org-disappeared": {"compact": "Missing", "full": "Known remote organization disappeared; explicit local recovery is required."},
   "sync.reason.org-diverged": {"compact": "Conflict", "full": "Independent or unbased organization edits; explicitly review the exact version."},
   "sync.reason.warning-pending": {"compact": "Pending", "full": "An unfinished device transaction must be resumed or explicitly released before new approval."},
-  "sync.reason.unknown": {"compact": "Unknown", "full": "Unrecognized diagnostic; open Details to review the original."}
+  "sync.reason.unknown": {"compact": "Unknown", "full": "Unrecognized diagnostic; open Details to review the original."},
+  "agent.attachment.add": {"compact": "Attach", "full": "Attach an image, PDF or TXT"},
+  "agent.attachment.unsupported": {"compact": "Unsupported", "full": "The Agent has not declared support for this attachment type. The file is retained."},
+  "agent.attachment.limit": {"compact": "Oversize", "full": "ACP attachment limit exceeded (2 MiB per file, about 3 MiB total). Local originals are retained; choose smaller files."},
+  "agent.attachment.retained": {"compact": "Retained", "full": "Retained attachments (not linked to a sent message)"},
+  "agent.composer.hint": {"compact": "Input", "full": "Type @ for context, or drop files and images"},
+  "agent.voice.start": {"compact": "Voice", "full": "Start voice input"},
+  "agent.voice.stop": {"compact": "Stop", "full": "Stop recording and transcribe"},
+  "agent.attachment.files": {"compact": "Files", "full": "Attachments"}
 }

@@ -1,0 +1,367 @@
+//! Owner-selected composition attachments. Original filesystem paths remain
+//! local to the picker/import worker; the provider receives immutable content.
+use super::*;
+use base64::{engine::general_purpose::STANDARD,Engine};
+use litshop_research::prompt_attachments::{AttachmentStore,AttachmentKind,DraftAttachment,SentAttachment};
+use litshop_plugins::prompt_content::{PromptAttachment,PromptCapabilities};
+use crate::prompt_attachment_preview::{AttachmentPreview,load_preview};
+
+struct DraftEntry{meta:DraftAttachment,preview:Option<Arc<AttachmentPreview>>}
+#[derive(Default)]
+pub(super) struct PromptDraftUi {
+    pub(super) loaded:bool,
+    pub(super) busy:bool,
+    failed:bool,
+    refresh_after:bool,
+    draft:Vec<DraftEntry>,
+    history:Vec<SentAttachment>,
+    receipts:Vec<mpsc::Receiver<Result<()>>>,
+}
+impl PromptDraftUi{
+    pub(super) fn has_files(&self)->bool{!self.draft.is_empty()}
+    pub(super) fn bind_queue(&mut self,id:String,queue:String,index:u64){
+        let (tx,rx)=mpsc::sync_channel(1);
+        let job=std::thread::Builder::new().name("litshop-prompt-queue-link".into()).spawn(move||{
+            let result=(||{let store=AttachmentStore::device()?;
+                // The queue may dispatch while its accepted durable entry is
+                // being associated on the receipt worker. Retry boundedly.
+                for _ in 0..20{if store.bind_queue_message(&id,&queue,index).is_ok(){return Ok(());}
+                    std::thread::sleep(Duration::from_millis(100));}
+                store.bind_queue_message(&id,&queue,index)
+            })();let _=tx.send(result);
+        });
+        if job.is_ok(){self.receipts.push(rx);}else{self.loaded=false;}
+    }
+    pub(super) fn poll_receipts(&mut self)->Option<Result<()>>{
+        let mut completed=None;
+        self.receipts.retain(|rx|match rx.try_recv(){
+            Ok(result)=>{completed=Some(result);false},
+            Err(mpsc::TryRecvError::Disconnected)=>{completed=Some(Err(anyhow::anyhow!(i18n::text("study.worker-failed"))));false},
+            Err(mpsc::TryRecvError::Empty)=>true,
+        });
+        if completed.is_some(){self.loaded=false;self.failed=false;self.refresh_after=self.busy;}
+        completed
+    }
+}
+struct Snapshot{draft:Vec<DraftEntry>,history:Vec<SentAttachment>}
+fn snapshot(id:&str)->Result<Snapshot>{
+    let store=AttachmentStore::device()?;
+    let draft=store.list_draft(id)?.into_iter().map(|meta|{
+        let preview=load_preview(id,&meta.id).ok().map(Arc::new);DraftEntry{meta,preview}
+    }).collect();
+    Ok(Snapshot{draft,history:store.list_history(id)?})
+}
+fn worker<T:Send+'static>(
+    window:&mut Window,cx:&mut Context<AgentWindow>,job:impl FnOnce()->Result<T>+Send+'static,
+    finish:impl FnOnce(&mut AgentWindow,Result<T>,&mut Window,&mut Context<AgentWindow>)+'static,
+)->Result<()>{
+    let (tx,rx)=mpsc::sync_channel(1);
+    std::thread::Builder::new().name("litshop-prompt-attachment".into()).spawn(move||{let _=tx.send(job());})?;
+    let executor=cx.background_executor().clone();
+    cx.spawn_in(window,async move|weak,cx|{
+        let result=loop{match rx.try_recv(){
+            Ok(r)=>break r,Err(mpsc::TryRecvError::Disconnected)=>break Err(anyhow::anyhow!(i18n::text("study.worker-failed"))),
+            Err(mpsc::TryRecvError::Empty)=>executor.timer(Duration::from_millis(60)).await,
+        }};
+        let _=cx.update(|window,app|{let _=weak.update(app,|this,cx|finish(this,result,window,cx));});
+    }).detach();Ok(())
+}
+fn kind_icon(kind:AttachmentKind)->&'static str{match kind{
+    AttachmentKind::Image=>"vector-file",AttachmentKind::Pdf=>"pdf",AttachmentKind::Text=>"document",
+}}
+#[derive(Clone)]
+struct SendIntent{
+    id:String, owner:project_review::ProjectBinding,epoch:String,turn:Option<u64>,queue:bool,
+    prompt:String,display:String,draft:Vec<DraftAttachment>,
+    composer:String,source:String,capabilities:PromptCapabilities,
+}
+struct Prepared{attempt:String,attachments:Vec<PromptAttachment>}
+fn prepare(intent:&SendIntent)->Result<Prepared>{
+    let store=AttachmentStore::device()?;
+    let mut attachments=Vec::with_capacity(intent.draft.len());
+    for meta in &intent.draft{
+        let item=store.read_verified(&intent.id,&meta.id)?;
+        anyhow::ensure!(&item.meta==meta,i18n::text("study.stale"));
+        let attachment=match meta.kind{
+            AttachmentKind::Text=>{anyhow::ensure!(intent.capabilities.text,i18n::text("agent.attachment.unsupported"));PromptAttachment::Text{name:meta.display_name.clone(),text:String::from_utf8(item.bytes)?}},
+            AttachmentKind::Image=>{anyhow::ensure!(intent.capabilities.image,i18n::text("agent.attachment.unsupported"));PromptAttachment::Image{name:meta.display_name.clone(),mime:meta.media_type.clone(),data_base64:STANDARD.encode(item.bytes)}},
+            AttachmentKind::Pdf=>{anyhow::ensure!(intent.capabilities.embedded_resource,i18n::text("agent.attachment.unsupported"));PromptAttachment::Pdf{name:meta.display_name.clone(),data_base64:STANDARD.encode(item.bytes)}},
+        };
+        attachment.validate()?;attachments.push(attachment);
+    }
+    // Validate actual encoded size before retaining the attempt. Large local
+    // previews remain available; never silently truncate or strip a file.
+    anyhow::ensure!(attachments.len()<=8&&serde_json::to_vec(&(&intent.prompt,&attachments))?.len()<=3*1024*1024,i18n::text("agent.attachment.limit"));
+    let attempt=uuid::Uuid::new_v4().to_string();
+    store.mark_sent(&intent.id,&intent.draft,&attempt)?;
+    Ok(Prepared{attempt,attachments})
+}
+
+impl AgentWindow{
+    pub(super) fn ensure_prompt_draft(&mut self,window:&mut Window,cx:&mut Context<Self>){
+        if self.config_open{return;}
+        let Some(c)=self.conversations.get(&self.active)else{return;};
+        if c.owner_project.is_none()||c.prompt_draft.loaded||c.prompt_draft.busy||c.prompt_draft.failed{return;}
+        self.reload_prompt_draft(c.id.clone(),window,cx);
+    }
+    fn reload_prompt_draft(&mut self,id:String,window:&mut Window,cx:&mut Context<Self>){
+        let Some(c)=self.conversations.get_mut(&id)else{return;};
+        c.prompt_draft.busy=true;let work=id.clone();let callback=id.clone();
+        if let Err(e)=worker(window,cx,move||snapshot(&work),move|this,result,_,cx|this.finish_prompt_snapshot(&callback,result,cx)){
+            self.finish_prompt_snapshot(&id,Err(e),cx);
+        }
+    }
+    fn finish_prompt_snapshot(&mut self,id:&str,result:Result<Snapshot>,cx:&mut Context<Self>){
+        if let Some(c)=self.conversations.get_mut(id){
+            c.prompt_draft.busy=false;
+            match result{
+                Ok(s)=>{c.prompt_draft.loaded=!std::mem::take(&mut c.prompt_draft.refresh_after);c.prompt_draft.failed=false;c.prompt_draft.draft=s.draft;c.prompt_draft.history=s.history;},
+                Err(e)=>{c.prompt_draft.failed=true;c.prompt_draft.loaded=false;self.error=Some(format!("{e:#}"));}
+            }
+        }
+        cx.notify();
+    }
+    fn editable_prompt_target(&self,id:&str)->Result<project_review::ProjectBinding>{
+        anyhow::ensure!(self.active==id,i18n::text("study.stale"));
+        self.require_active_project()?;
+        let c=self.conversations.get(id).context(i18n::text("study.stale"))?;
+        anyhow::ensure!(c.local_history.is_none()&&!c.prompt_draft.busy&&c.prompt_draft.loaded
+            &&(!c.busy||(c.connected&&c.turn.is_some())),i18n::text("study.busy"));
+        c.owner_project.clone().context(i18n::text("study.choose"))
+    }
+    pub(super) fn pick_prompt_paths(&mut self,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        let id=self.active.clone();let owner=self.editable_prompt_target(&id)?;
+        let req=crate::file_picker::Request::files().title(i18n::text("agent.attachment.add"))
+            .filter("PDF / TXT / Image",&["pdf","txt","png","jpg","jpeg","gif","webp"]);
+        crate::file_picker::request(req,window,cx,move|this,result,window,cx|{
+            let r=result.and_then(|paths|{if let Some(paths)=paths{anyhow::ensure!(this.editable_prompt_target(&id)?==owner,i18n::text("study.stale"));this.add_prompt_paths(&id,paths,window,cx)}else{Ok(())}});
+            this.report(r,cx);
+        })
+    }
+    pub(super) fn add_prompt_paths(&mut self,id:&str,paths:Vec<PathBuf>,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        self.editable_prompt_target(id)?;
+        anyhow::ensure!(!paths.is_empty()&&paths.len()<=8,i18n::text("agent.attachment.limit"));
+        self.conversations.get_mut(id).unwrap().prompt_draft.busy=true;
+        let key=id.to_owned();let callback=key.clone();
+        let r=worker(window,cx,move||{
+            let store=AttachmentStore::device()?;let mut failure=None;
+            for path in paths{if let Err(e)=store.import_file(&key,&path){failure=Some(format!("{e:#}"));break;}}
+            Ok((snapshot(&key)?,failure))
+        },move|this,result,_,cx|match result{
+            Ok((s,error))=>{this.finish_prompt_snapshot(&callback,Ok(s),cx);if let Some(error)=error{this.error=Some(error);cx.notify();}},
+            Err(e)=>this.finish_prompt_snapshot(&callback,Err(e),cx),
+        });
+        if r.is_err(){self.conversations.get_mut(id).unwrap().prompt_draft.busy=false;}r
+    }
+    fn remove_prompt_attachment(&mut self,id:&str,file:&str,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        self.editable_prompt_target(id)?;
+        let c=self.conversations.get_mut(id).unwrap();
+        anyhow::ensure!(c.prompt_draft.draft.iter().any(|e|e.meta.id==file),i18n::text("study.stale"));
+        c.prompt_draft.busy=true;
+        let key=id.to_owned();let file=file.to_owned();let callback=key.clone();
+        let r=worker(window,cx,move||{
+            AttachmentStore::device()?.remove_draft(&key,&file)?;snapshot(&key)
+        },move|this,result,_,cx|this.finish_prompt_snapshot(&callback,result,cx));
+        if r.is_err(){self.conversations.get_mut(id).unwrap().prompt_draft.busy=false;}r
+    }
+    fn open_prompt_preview(&mut self,id:&str,file:&str,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        anyhow::ensure!(self.active==id&&self.conversations.contains_key(id),i18n::text("study.stale"));
+        let key=id.to_owned();let file=file.to_owned();let callback=key.clone();
+        worker(window,cx,move||load_preview(&key,&file),move|this,result,window,cx|{
+            if this.active!=callback{return;}
+            let result=result.and_then(|preview|preview.open(window,cx));this.report(result,cx);
+        })
+    }
+    pub(super) fn render_prompt_drafts(&self,c:&Conversation,editable:bool,cx:&mut Context<Self>)->Option<Div>{
+        let draft=&c.prompt_draft;
+        if draft.failed{return Some(div().child(session_controls::composer_action("prompt-draft-retry","refresh",i18n::action("study.reload"),true,true)
+            .on_click(cx.listener(|this,_,window,cx|{let id=this.active.clone();this.reload_prompt_draft(id,window,cx);}))))}
+        if draft.draft.is_empty()&&!draft.busy{return None;}
+        Some(div().child(div().id("agent-attachment-drafts").overflow_x_scroll().flex().gap_2().px_1().children(draft.draft.iter().map(|entry|{
+            let id=c.id.clone();let file=entry.meta.id.clone();let rm_id=id.clone();let rm_file=file.clone();
+            let name=approval_visible(&entry.meta.display_name);let tip:SharedString=name.clone().into();
+            let supported=entry.meta.size<=2*1024*1024&&self.manager.attachment_capabilities(&c.id).is_none_or(|caps|match entry.meta.kind{
+                AttachmentKind::Image=>caps.image,AttachmentKind::Pdf=>caps.embedded_resource,AttachmentKind::Text=>caps.text,
+            });
+            div().flex_shrink_0().max_w(px(250.)).rounded_md().border_1().border_color(rgb(if supported{ds::LINE}else{0xB42318})).bg(rgb(0xFFFFFF)).p_1().flex().items_center().gap_1()
+                .child(div().id(SharedString::from(format!("prompt-preview-{file}"))).flex().min_w_0().items_center().gap_2().cursor_pointer().tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
+                    .child(div().w(px(108.)).h(px(72.)).flex_shrink_0().overflow_hidden().rounded_sm().flex().items_center().justify_center()
+                        .child(entry.preview.as_ref().map(|p|p.thumbnail()).unwrap_or_else(||div().child(ds::icon(kind_icon(entry.meta.kind),ds::MUTED,26.)))))
+                    .child(div().min_w_0().flex().flex_col().child(div().text_xs().truncate().child(name))
+                        .child(div().text_xs().text_color(rgb(ds::MUTED)).child(format!("{:.2} KB",entry.meta.size as f64/1024.))))
+                    .on_click(cx.listener(move|this,_,window,cx|{let r=this.open_prompt_preview(&id,&file,window,cx);this.report(r,cx);})))
+                .children(editable.then(||session_controls::composer_action(SharedString::from(format!("prompt-remove-{rm_file}")),"close",i18n::action("agent.clear"),true,true)
+                    .on_click(cx.listener(move|this,_,window,cx|{let r=this.remove_prompt_attachment(&rm_id,&rm_file,window,cx);this.report(r,cx);}))))
+        }))))
+    }
+    pub(super) fn render_prompt_history(&self,c:&Conversation,index:usize,cx:&mut Context<Self>)->Option<Div>{
+        let matches=c.prompt_draft.history.iter().filter(|e|e.message_index==Some(index as u64));
+        let rows:Vec<_>=matches.collect();if rows.is_empty(){return None;}
+        Some(div().flex().flex_wrap().gap_2().justify_end().children(rows.into_iter().map(|e|{
+            let id=c.id.clone();let file=e.attachment.id.clone();let name=approval_visible(&e.attachment.display_name);
+            div().id(SharedString::from(format!("prompt-history-{file}"))).max_w(px(220.)).flex().items_center().gap_1().rounded_md().border_1().border_color(rgb(ds::LINE)).p_2().cursor_pointer()
+                .child(ds::icon(kind_icon(e.attachment.kind),ds::MUTED,18.)).child(div().min_w_0().truncate().text_xs().child(name))
+                .on_click(cx.listener(move|this,_,window,cx|{let r=this.open_prompt_preview(&id,&file,window,cx);this.report(r,cx);}))
+        })))
+    }
+    // Retained attempts may not have reached the provider. Explicit owner
+    // inspection remains possible without presenting them as successful chat.
+    pub(super) fn render_retained_prompt_files(&self,c:&Conversation,cx:&mut Context<Self>)->Option<Div>{
+        let queue=self.manager.queue_status(&c.id);
+        let files=c.prompt_draft.history.iter().filter(|e|e.message_index.is_none()&&!e.queue_id.as_ref().is_some_and(|id|queue.as_ref().is_some_and(|q|q.entries.iter().any(|e|&e.id==id)))).collect::<Vec<_>>();
+        if files.is_empty(){return None;}
+        Some(div().flex().flex_wrap().gap_1().child(muted(i18n::text("agent.attachment.retained"))).children(files.into_iter().rev().take(16).map(|e|{
+            let id=c.id.clone();let file=e.attachment.id.clone();let name=approval_visible(&e.attachment.display_name);
+            div().id(SharedString::from(format!("prompt-retained-{file}"))).max_w(px(180.)).flex().items_center().gap_1().cursor_pointer().child(ds::icon(kind_icon(e.attachment.kind),ds::MUTED,16.)).child(div().text_xs().truncate().child(name))
+                .on_click(cx.listener(move|this,_,window,cx|{let r=this.open_prompt_preview(&id,&file,window,cx);this.report(r,cx);}))
+        })))
+    }
+    fn add_prompt_reference(&mut self,id:&str,reference:&str,expected:&litshop_research::study_project::LiteratureSnapshot,remove_at:bool,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        self.editable_prompt_target(id)?;
+        let (_,snapshot)=self.project_ui.current_for_grant().context(i18n::text("study.stale"))?;
+        anyhow::ensure!(snapshot.references.iter().any(|r|r.id==reference&&r.current().is_some_and(|v|&v.literature==expected)),i18n::text("study.stale"));
+        let mut citation=approval_visible(&expected.title);
+        if let Some(doi)=&expected.doi{citation.push_str(&format!("\nDOI: {}",approval_visible(doi)));}
+        if let Some(url)=&expected.url{citation.push_str(&format!("\nURL: {}",approval_visible(url)));}
+        citation.push_str(&format!("\nID: {}",reference));
+        let c=self.conversations.get_mut(id).unwrap();
+        let existing=c.source.read(cx).value().to_string();
+        let value=if existing.is_empty(){citation}else{format!("{existing}\n\n{citation}")};
+        anyhow::ensure!(value.len()<=448*1024,i18n::text("agent.input-limit"));
+        if remove_at{
+            let typed=c.composer.read(cx).value().to_string();
+            anyhow::ensure!(typed.ends_with('@'),i18n::text("study.stale"));
+            c.composer.update(cx,|state,cx|state.set_value(typed.trim_end_matches('@').to_owned(),window,cx));
+        }
+        c.source.update(cx,|state,cx|state.set_value(value,window,cx));c.source_open=true;Ok(())
+    }
+    pub(super) fn render_context_suggestions(&self,c:&Conversation,enabled:bool,cx:&mut Context<Self>)->Option<Div>{
+        if !enabled||!c.composer.read(cx).value().ends_with('@'){return None;}
+        let (_,snapshot)=self.project_ui.current_for_grant()?;
+        let id=c.id.clone();
+        let rows=snapshot.references.iter().filter_map(|r|r.current().map(|v|(r.id.clone(),v.literature.clone()))).take(8).collect::<Vec<_>>();
+        if rows.is_empty(){return None;}
+        Some(div().rounded_md().border_1().border_color(rgb(ds::LINE)).bg(rgb(0xFFFFFF)).p_1().flex().flex_col()
+           .children(rows.into_iter().map(|(reference,meta)|{
+                let id=id.clone();let label=approval_visible(&meta.title);
+                div().id(SharedString::from(format!("agent-context-suggestion-{reference}"))).h(px(28.)).rounded_sm().px_2().flex().items_center().gap_1().cursor_pointer().hover(|s|s.bg(rgb(ds::ACCENT_HOVER)))
+                    .child(ds::icon("quote",ds::MUTED,14.)).child(div().min_w_0().truncate().text_sm().child(label))
+                    .on_click(cx.listener(move|this,_,window,cx|{let result=this.add_prompt_reference(&id,&reference,&meta,true,window,cx);this.report(result,cx);}))
+           })))
+    }
+    pub(super) fn render_context_picker(&self,c:&Conversation,enabled:bool,cx:&mut Context<Self>)->Div{
+        let id=c.id.clone();let weak=cx.weak_entity();
+        let choices=self.project_ui.current_for_grant().map(|(_,s)|s.references.iter().filter_map(|r|r.current().map(|v|(r.id.clone(),v.literature.clone()))).take(40).collect::<Vec<_>>()).unwrap_or_default();
+        div().children((!enabled).then(||session_controls::composer_action("agent-context-disabled","at-sign",i18n::action("agent.add-source"),false,true))).children(enabled.then(||Button::new("agent-context-picker").ghost().small().w(px(34.)).h(px(34.)).child(ds::icon("at-sign",ds::INK,19.)).tooltip(i18n::text("agent.add-source"))
+            .dropdown_menu(move|menu,_,_|{
+                let mut menu=menu.item(PopupMenuItem::new(i18n::text("agent.source")).on_click({let id=id.clone();let weak=weak.clone();move|_,_,cx|{let _=weak.update(cx,|this,cx|if this.active==id{if let Some(c)=this.conversations.get_mut(&id){c.source_open=!c.source_open;cx.notify();}});}}));
+                for (reference,meta) in &choices{
+                    let label=approval_visible(&meta.title);let expected=meta.clone();let reference=reference.clone();let id=id.clone();let weak=weak.clone();
+                    menu=menu.item(PopupMenuItem::new(label).on_click(move|_,window,cx|{
+                        let _=weak.update(cx,|this,cx|{
+                            let result=this.add_prompt_reference(&id,&reference,&expected,false,window,cx);this.report(result,cx);
+                        });
+                    }));
+                }menu
+            })))
+    }
+    pub(super) fn render_voice_action(&self,c:&Conversation,editable:bool,cx:&mut Context<Self>)->gpui::Stateful<Div>{
+        use agent_voice_ui::VoiceState;
+        let state=c.voice.state();
+        let active=state!=VoiceState::Idle;
+        session_controls::composer_action("agent-voice","mic",i18n::action(if active{"agent.voice.stop"}else{"agent.voice.start"}),editable||active,true)
+            .when(active,|el|el.bg(rgb(ds::ACCENT_HOVER)))
+            .on_click(cx.listener(|this,_,window,cx|{let r=this.toggle_voice(window,cx);this.report(r,cx);}))
+    }
+    fn toggle_voice(&mut self,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        use agent_voice_ui::VoiceState;
+        let id=self.active.clone();let c=self.conversations.get_mut(&id).context(i18n::text("study.stale"))?;
+        if c.voice.state()!=VoiceState::Idle{c.voice.stop();cx.notify();return Ok(());}
+        let owner=self.editable_prompt_target(&id)?;
+        if !agent_voice_ui::VoiceCapture::configured(){return voice_settings::open_voice_settings(window,cx);}
+        self.conversations.get_mut(&id).unwrap().voice.start().map_err(anyhow::Error::msg)?;
+        let executor=cx.background_executor().clone();
+        cx.spawn_in(window,async move|weak,cx|loop{
+            executor.timer(Duration::from_millis(100)).await;
+            let keep=cx.update(|window,app|weak.update(app,|this,cx|{
+                let current=this.active==id&&this.project_ui.current_binding().as_ref()==Some(&owner);
+                let Some(c)=this.conversations.get_mut(&id)else{return false;};
+                if !current{c.voice.cancel();cx.notify();return false;}
+                let result=c.voice.poll();
+                if let Some(result)=result{
+                    match result{
+                        Ok(text)=>{let old=c.composer.read(cx).value().to_string();let next=if old.is_empty(){text}else{format!("{old} {text}")};
+                            if next.len()<=32*1024{c.composer.update(cx,|s,cx|s.set_value(next,window,cx));}
+                            else{this.error=Some(i18n::text("agent.input-limit").into());}
+                        },Err(error)=>this.error=Some(error),
+                    }
+                    cx.notify();return false;
+                }
+                cx.notify();c.voice.state()!=VoiceState::Idle
+            }));
+            if !matches!(keep,Ok(Ok(true))){break;}
+        }).detach();Ok(())
+    }
+    pub(super) fn send_prompt_attachments(&mut self,queue:bool,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        let id=self.active.clone();let owner=self.editable_prompt_target(&id)?;
+        let c=self.conversations.get(&id).unwrap();
+        anyhow::ensure!(c.connected&&c.busy==queue&&c.turn.is_some()==queue&&c.xml_worker.is_none()&&c.xml_pending.is_none()&&c.xml_result.is_none(),i18n::text("study.busy"));
+        anyhow::ensure!(c.research_mode==ResearchMode::None||c.research_lease.as_ref().is_some_and(|lease|lease.authorized()),i18n::text("research.revoked"));
+        let capabilities=self.manager.attachment_capabilities(&id).context(i18n::text("agent.attachment.unsupported"))?;
+        let epoch=self.manager.status(&id).context(i18n::text("study.stale"))?.session_epoch;
+        let (prompt,mut display)=composer_message(c,cx)?;
+        let draft=c.prompt_draft.draft.iter().map(|e|e.meta.clone()).collect::<Vec<_>>();
+        anyhow::ensure!(!draft.is_empty(),i18n::text("study.stale"));
+        if display.trim().is_empty(){display=i18n::text("agent.attachment.files").into();}
+        let intent=SendIntent{id:id.clone(),owner,epoch,turn:c.turn,queue,prompt,display,draft,composer:c.composer.read(cx).value().to_string(),source:c.source.read(cx).value().to_string(),capabilities};
+        let c=self.conversations.get_mut(&id).unwrap();c.voice.cancel();c.prompt_draft.busy=true;
+        let work=intent.clone();
+        let r=worker(window,cx,move||prepare(&work),move|this,result,window,cx|{
+            match result{
+                Ok(prepared)=>{
+                    let id=intent.id.clone();
+                    let result=this.dispatch_prompt_attachments(&intent,prepared,window,cx);
+                    if let Err(e)=result{this.error=Some(format!("{e:#}"));}
+                    this.reload_prompt_draft(id,window,cx);
+                },
+                Err(e)=>{if let Some(c)=this.conversations.get_mut(&intent.id){c.prompt_draft.busy=false;}this.report(Err(e),cx);}
+            }
+        });
+        if r.is_err(){self.conversations.get_mut(&id).unwrap().prompt_draft.busy=false;}r
+    }
+    fn dispatch_prompt_attachments(&mut self,intent:&SendIntent,prepared:Prepared,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        // The user may switch projects, close the session, change its turn,
+        // or revoke authority during I/O. Retain the attempted data, never send
+        // to a stale recipient or reuse a consumed draft automatically.
+        self.require_active_project()?;
+        anyhow::ensure!(self.active==intent.id&&self.project_ui.current_binding().as_ref()==Some(&intent.owner),i18n::text("study.stale"));
+        anyhow::ensure!(self.manager.status(&intent.id).is_some_and(|s|s.session_epoch==intent.epoch&&!s.config_pending&&!s.quota_pending),i18n::text("study.stale"));
+        let c=self.conversations.get_mut(&intent.id).context(i18n::text("study.stale"))?;
+        anyhow::ensure!(c.owner_project.as_ref()==Some(&intent.owner)&&c.connected&&c.busy==intent.queue&&c.turn==intent.turn
+            &&c.xml_worker.is_none()&&c.xml_pending.is_none()&&c.xml_result.is_none()
+            &&c.composer.read(cx).value().to_string()==intent.composer&&c.source.read(cx).value().to_string()==intent.source
+            &&(c.research_mode==ResearchMode::None||c.research_lease.as_ref().is_some_and(|l|l.authorized())),i18n::text("study.stale"));
+        let attempt=prepared.attempt;
+        let id=c.id.clone();
+        if intent.queue{
+            if self.manager.queue_status(&id).is_none(){
+                let registry=litshop_plugins::agent_profiles::default_registry_path()?;
+                let root=registry.parent().context("registry location missing")?.join("research-queues");
+                self.manager.configure_queue(&id,&root,queue_scope(c))?;
+            }
+            let q=self.manager.enqueue_with_attachments(&id,intent.turn.context("active turn required")?,intent.prompt.clone(),intent.display.clone(),prepared.attachments,true)?;
+            let key=id.clone();let queue_id=q.id.clone();
+            let (tx,rx)=mpsc::sync_channel(1);let task=std::thread::Builder::new().name("litshop-prompt-queue-receipt".into()).spawn(move||{let _=tx.send(AttachmentStore::device().and_then(|s|s.bind_attempt_queue(&key,&attempt,&queue_id)));});
+            if task.is_ok(){c.prompt_draft.receipts.push(rx);}else{self.error=Some(i18n::text("study.worker-failed").into());}
+        }else{
+            renew_completed_xml_attempt(c)?;
+            let index=c.messages.len() as u64;
+            let turn=self.manager.send_with_attachments(&id,intent.prompt.clone(),intent.display.clone(),prepared.attachments,true)?;
+            c.messages.push((true,intent.display.clone()));c.turn=Some(turn);c.busy=true;c.response.clear();c.scroll.request_tail();
+            let key=id.clone();
+            let (tx,rx)=mpsc::sync_channel(1);let task=std::thread::Builder::new().name("litshop-prompt-message-receipt".into()).spawn(move||{let _=tx.send(AttachmentStore::device().and_then(|s|s.bind_attempt_message(&key,&attempt,index)));});
+            if task.is_ok(){c.prompt_draft.receipts.push(rx);}else{self.error=Some(i18n::text("study.worker-failed").into());}
+        }
+        let c=self.conversations.get_mut(&intent.id).unwrap();c.composer.update(cx,|s,cx|s.set_value("",window,cx));c.source.update(cx,|s,cx|s.set_value("",window,cx));c.source_open=false;cx.notify();Ok(())
+    }
+}
