@@ -613,6 +613,7 @@ impl CancelHandle {
 
 pub struct AcpClient {
     child: Child,
+    _profile_use:Option<crate::agent_profiles::ProfileUseLease>,
     writer: mpsc::SyncSender<Vec<u8>>,
     reader: mpsc::Receiver<ReadEvent>,
     workspace: tempfile::TempDir,
@@ -689,6 +690,7 @@ impl AcpClient {
             extension != "bat" && extension != "cmd",
             "Windows batch files are not supported; use an executable"
         );
+        let profile_use=reviewed.map(|r|crate::agent_profiles::ProfileUseLease::shared(&r.profile().id)).transpose()?;
         let workspace = tempfile::Builder::new().prefix("lit-acp-").tempdir()?;
         let working_directory = reviewed
             .and_then(|review| review.cwd())
@@ -803,6 +805,7 @@ impl AcpClient {
 
         Ok(Self {
             child,
+            _profile_use:profile_use,
             writer: write_tx,
             reader: events_rx,
             workspace,

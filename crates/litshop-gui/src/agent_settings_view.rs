@@ -46,6 +46,21 @@ impl AgentWindow{
         }
     }
     pub(super) fn render_config(&self,compact:bool,cx:&mut Context<Self>)->Div{
+        if let Some((id,rev,busy))=self.pending_delete.as_ref(){
+            let id=id.clone();let rev=*rev;let busy=*busy;
+            let name=self.registry.profiles.iter().find(|p|p.id==id&&p.revision==rev).map(|p|approval_visible(&p.name)).unwrap_or_default();
+            return div().size_full().flex().items_center().justify_center().bg(rgb(ds::SURFACE))
+                .child(div().min_w_0().flex().flex_col().gap_3().p_4()
+                    .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(format!("{} · {}",i18n::text("agent.remove"),name)))
+                    .child(muted(i18n::text("agent.delete.keep-history")))
+                    .child(div().flex().justify_end().gap_2()
+                        .child(Button::new("agent-delete-cancel").small().disabled(busy).label(i18n::compact("agent.cancel")).on_click(cx.listener(|this,_,_,cx|{
+                            if this.pending_delete.as_ref().is_some_and(|p|!p.2){this.pending_delete=None;cx.notify();}
+                        })))
+                        .child(Button::new("agent-delete-confirm").small().disabled(busy).label(i18n::compact("agent.remove")).on_click(cx.listener(move|this,_,window,cx|{
+                            let result=this.confirm_profile_delete(id.clone(),rev,window,cx);this.report(result,cx);
+                        })))));
+        }
         let is_compact=compact||self.floating;
         let search=self.profile_search.read(cx).value().trim().to_lowercase();
         let edited=self.form.edit.as_ref().map(|(id,_)|id.clone());

@@ -6756,6 +6756,18 @@
     "compact": "Timeout",
     "full": "Timeout (seconds, 1–3600)"
   },
+  "agent.delete.busy": {
+    "compact": "Disconnect sessions using this profile first",
+    "full": "Disconnect sessions using this profile first"
+  },
+  "agent.delete.role": {
+    "compact": "Replace this profile in the study role first",
+    "full": "Replace this profile in the study role first"
+  },
+  "agent.delete.keep-history": {
+    "compact": "Studies and conversation history will be kept.",
+    "full": "Studies and conversation history will be kept."
+  },
   "agent.picker.empty": {
     "compact": "No saved profiles",
     "full": "No saved profiles"

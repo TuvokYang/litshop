@@ -5,7 +5,7 @@ use super::*;
 use crate::i18n;
 use crate::design_system as ds;
 use crate::research_activity::{ActivityStore,Origin,Phase};
-use litshop_plugins::agent_profiles::{AgentRegistry, AgentProfile,AgentRoles, AgentLaunchReview,ResearchAccess,ResearchTransport,ResearchTemplate,ProfileChoice,ConfigValue};
+use litshop_plugins::agent_profiles::{AgentRegistry, AgentProfile,AgentRoles,AgentRoleKind, AgentLaunchReview,ResearchAccess,ResearchTransport,ResearchTemplate,ProfileChoice,ConfigValue};
 use litshop_plugins::acp_sessions::{SessionManager, SessionPhase, SavedConversation, HistoryRestoreBlock, NegotiatedCapabilities};
 use litshop_plugins::acp::{AcpAuthMethod,AcpEvent};
 use gpui_component::button::{Button,ButtonVariants};
@@ -331,6 +331,9 @@ impl SettingsPage{
         Self::Prompt=>"agent.settings.prompt",Self::Advanced=>"agent.settings.advanced",Self::Network=>"agent.proxy.title",Self::Logs=>"agent.settings.logs"}}
     fn icon(self)->&'static str{match self{Self::Connection=>"plug",Self::Capabilities=>"layout",Self::Tools=>"shield",Self::Prompt=>"note",Self::Advanced=>"settings",Self::Network=>"plug",Self::Logs=>"history"}}
 }
+#[path="agent_profile_delete.rs"]
+mod agent_profile_delete;
+use agent_profile_delete::remove_profile_checked;
 struct ProfileForm{
     name:Entity<InputState>,program:Entity<InputState>,args:Vec<Entity<InputState>>,
     program_path:Option<PathBuf>,cwd_path:Option<PathBuf>,
@@ -504,6 +507,7 @@ pub(super) struct AgentWindow{
     scheduler_ui:study_scheduler_ui::SchedulerUi,
     registry:AgentRegistry,
     registry_error:Option<String>,
+    pending_delete:Option<(String,u64,bool)>,
     conversations:BTreeMap<String,Conversation>,
     active:String,
     next_id:u64,
@@ -573,7 +577,7 @@ impl AgentWindow{
             #[cfg(target_os="linux")] managed_preview:None,
             #[cfg(target_os="linux")] managed_restore_preview:None,
             #[cfg(target_os="linux")] verification:None,
-            #[cfg(target_os="linux")] managed_root_form:None,catalog:catalog_ui::CatalogUi::default(),project_ui:study_project_ui::ProjectUi::default(),scheduler_ui:study_scheduler_ui::SchedulerUi::default(),registry,registry_error,
+            #[cfg(target_os="linux")] managed_root_form:None,catalog:catalog_ui::CatalogUi::default(),project_ui:study_project_ui::ProjectUi::default(),scheduler_ui:study_scheduler_ui::SchedulerUi::default(),registry,registry_error,pending_delete:None,
             conversations:BTreeMap::from([("1".into(),conversation)]),active:"1".into(),
             next_id:2,config_open:explicit_settings,form,settings_page:SettingsPage::Connection,profile_search,_profile_search_subscription:profile_search_subscription,profile_probes:BTreeMap::new(),settings_notice:None,floating,embedded:false,caption_minimizable:!floating,sidebar_collapsed:floating,error:None,review:None,launch_review_job:None,auth_tx,auth_rx,auth_pending:VecDeque::new(),closing:Arc::new(AtomicBool::new(false)),reviewed_history:None,test_review:false,test_return:None,closing_conversations:BTreeSet::new()};
         this.catalog.opened();
@@ -668,15 +672,37 @@ impl AgentWindow{
         let id=p.id.clone();
         self.form.populate(&p,window,cx);self.form.edit=None;self.form.draft_id=Some(id);self.settings_notice=None;Ok(())
     }
-    fn remove_profile(&mut self,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
-        let (id,rev)=self.form.edit.clone().context(i18n::text("agent.settings.unsaved"))?;
+    fn remove_profile(&mut self,_window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        let(id,rev)=self.form.edit.clone().context(i18n::text("agent.settings.unsaved"))?;
         anyhow::ensure!(!self.settings_dirty(cx),i18n::text("agent.settings.save-first"));
-        if MessageDialog::new().set_title(i18n::text("agent.remove")).set_description(i18n::text("agent.remove-confirm")).set_buttons(MessageButtons::YesNo).show()!=MessageDialogResult::Yes{return Ok(());}
+        self.pending_delete=Some((id,rev,false));self.error=None;cx.notify();Ok(())
+    }
+    /// Never enter a second native message loop with AgentWindow borrowed.
+    /// The selected UUID+revision, not its index, is the confirmation target.
+    fn confirm_profile_delete(&mut self,id:String,rev:u64,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        anyhow::ensure!(self.form.edit.as_ref()==Some(&(id.clone(),rev))&&self.pending_delete.as_ref()==Some(&(id.clone(),rev,false))&&!self.settings_dirty(cx),i18n::text("agent.settings.stale"));
         let path=litshop_plugins::agent_profiles::default_registry_path()?;
-        let mut next=AgentRegistry::load(&path)?;
-        next.remove(&id,rev)?;next.save(&path)?;self.registry=next;self.profile_probes.remove(&id);
-        let id=self.registry.default_id.clone().or_else(||self.registry.profiles.first().map(|p|p.id.clone()));
-        self.reset_profile_form(id.as_deref(),window,cx);Ok(())
+        let library=self.library_root.clone();let target=id.clone();
+        self.pending_delete=Some((id.clone(),rev,true));
+        let task=cx.background_executor().spawn(async move{
+            let base=litshop_research::study_project::default_project_base()?;
+            remove_profile_checked(&path,&base,&library,&target,rev)
+        });
+        cx.spawn_in(window,async move|weak,cx|{
+            let result=task.await;
+            let _=cx.update(|window,app|{let _=weak.update(app,|this,cx|{
+                if this.pending_delete.as_ref()!=Some(&(id.clone(),rev,true)){return;}
+                this.pending_delete=None;
+                let result=result.map(|registry|{
+                    this.registry=registry;this.profile_probes.remove(&id);
+                    let next=this.registry.profiles.first().map(|p|p.id.clone());
+                    this.reset_profile_form(next.as_deref(),window,cx);
+                    cx.set_global(ProfileRegistryChanged);
+                });
+                this.report(result,cx);
+            });});
+        }).detach();
+        cx.notify();Ok(())
     }
     fn save_profile(&mut self,cx:&mut Context<Self>)->Result<()>{
         let path=litshop_plugins::agent_profiles::default_registry_path()?;

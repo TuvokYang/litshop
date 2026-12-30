@@ -6756,6 +6756,18 @@
     "compact": "时限",
     "full": "超时（秒，1–3600）"
   },
+  "agent.delete.busy": {
+    "compact": "先断开使用此配置的会话",
+    "full": "先断开使用此配置的会话"
+  },
+  "agent.delete.role": {
+    "compact": "先替换研究中的角色成员",
+    "full": "先替换研究中的角色成员"
+  },
+  "agent.delete.keep-history": {
+    "compact": "研究和历史对话将保留。",
+    "full": "研究和历史对话将保留。"
+  },
   "agent.picker.empty": {
     "compact": "暂无配置",
     "full": "暂无配置"

@@ -217,7 +217,14 @@ fn queue_proof(){
         let req:Value=serde_json::from_str(&line).unwrap();let id=req["id"].clone();let p=&req["params"];
         match req["method"].as_str(){
             Some("initialize")=>emit(json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1,"agentCapabilities":{}}})),
-            Some("session/new")=>emit(json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":"queue-session","configOptions":model("a")}})),
+            Some("session/new")=>{
+                if std::env::args().nth(1).as_deref()==Some("acp"){
+                    let root=std::path::Path::new(p["cwd"].as_str().expect("ACP workspace path"));
+                    assert!(root.is_absolute()&&root.is_dir());
+                    assert_eq!(root.canonicalize().unwrap(),std::env::current_dir().unwrap().canonicalize().unwrap());
+                }
+                emit(json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":"queue-session","configOptions":model("a")}}));
+            }
             Some("session/prompt")=>{
                 assert_eq!(p["sessionId"],"queue-session");
                 let text=p["prompt"][0]["text"].as_str().unwrap();

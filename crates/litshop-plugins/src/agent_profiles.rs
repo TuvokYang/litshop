@@ -518,6 +518,27 @@ pub fn default_registry_path()->Result<PathBuf>{
     ensure!(base.is_absolute(),"Device configuration directory must be absolute");
     Ok(base.join("agent-profiles.json"))
 }
+/// Cooperating Litshop processes retain a shared lease while running or
+/// binding a profile; removing it uses an exclusive nonblocking lease.
+/// Lock files retain identity across restarts. Never unlink a live lock.
+#[derive(Debug)]
+pub struct ProfileUseLease { _lock:File }
+impl ProfileUseLease {
+    pub fn shared(id:&str)->Result<Self>{Self::at(&default_registry_path()?,id,false)}
+    pub fn exclusive(path:&Path,id:&str)->Result<Self>{Self::at(path,id,true)}
+    fn at(registry:&Path,id:&str,exclusive:bool)->Result<Self>{
+        ensure!(!id.is_empty()&&id.len()<=64&&id.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_'),"Invalid agent profile ID");
+        let parent=registry.parent().context("Missing profile registry directory")?;
+        fs::create_dir_all(parent)?;
+        let path=parent.join(format!("agent-use-{:x}.lock",Sha256::digest(id.as_bytes())));
+        if let Ok(m)=fs::symlink_metadata(&path){ensure!(m.file_type().is_file(),"Invalid agent use lock");}
+        let mut options=OpenOptions::new();options.read(true).write(true).create(true).truncate(false);
+        #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;options.mode(0o600).custom_flags(libc::O_NOFOLLOW);}
+        let file=options.open(path)?;
+        if exclusive{FileExt::try_lock_exclusive(&file)}else{FileExt::try_lock_shared(&file)}.context("Agent profile is in use")?;
+        Ok(Self{_lock:file})
+    }
+}
 fn read_registry(path:&Path)->Result<Option<Vec<u8>>>{
     let meta=match fs::symlink_metadata(path){Ok(m)=>m,Err(e)if e.kind()==std::io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e.into())};
     ensure!(meta.file_type().is_file()&&meta.len()<=MAX_FILE,"Invalid or oversized agent registry file");

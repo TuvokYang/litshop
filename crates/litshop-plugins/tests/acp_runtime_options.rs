@@ -58,6 +58,8 @@ fn saved_profile_launches_exact_agy_args_and_caps_next_turn_before_transmission(
     };
     let s = wait(&manager, |s| s.phase == SessionPhase::Ready);
     assert!(s.usage.context.is_none());
+    assert!(litshop_plugins::agent_profiles::ProfileUseLease::exclusive(
+        &litshop_plugins::agent_profiles::default_registry_path()?, &p.id).is_err());
     assert!(manager.send(id, "𐀀".repeat(7), true).is_err()); // 28 wire bytes, not 7
     assert_eq!(manager.send(id, "first".into(), true)?, 1);
     let s = wait(&manager, |s| s.completed_turn == Some(1));
