@@ -429,7 +429,7 @@ fn fetch(s: &Subscription) -> Result<(Option<Vec<FeedEntry>>, Option<String>, Op
     let host = url.host_str().unwrap().to_owned();
     // Explicitly configured source only: refuse an unexpected cross-origin
     // redirect rather than making a hidden second subscription/credential hop.
-    let client = super::metadata_http_client_builder()
+    let client = super::metadata_http_client_builder()?
         .connect_timeout(Duration::from_secs(8))
         .timeout(Duration::from_secs(30))
         .redirect(reqwest::redirect::Policy::custom(move |a| {

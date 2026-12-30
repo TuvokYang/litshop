@@ -5,6 +5,7 @@
 - Browser integration: [installable Chrome/Edge/Firefox connector](../../integrations/browser/README.md). Explicit current-tab save, bounded same-origin assets, native loopback token/host/origin checks.
 - Import formats: CSL JSON, RIS, BibTeX/BibLaTeX with the maintained `biblatex` parser, and explicit native metadata-only unit creation. All metadata records are parsed before the target write sequence.
 - Identifier resolution: user-initiated DOI (Crossref, DataCite fallback on Crossref 404), ISBN (Open Library, validated ISBN-10/13 check digits), PMID (NCBI PubMed with DOI/PMCID/journal metadata), arXiv (Atom API exact identifier match, PDF URL recorded as a proposal only). These are metadata lookups, not automatic full-text downloads. Public registry availability and metadata completeness vary; the program never manufactures missing fields.
+- Metadata lookup, feed refresh and public search share the device-local **Literature** proxy route. Fresh/default Direct does not inherit ambient proxy variables; configure an explicit route or System via the network manager API when required. Public PDF acquisition uses the independently reviewed Download route. This does not configure the owner's normal browser during CNKI/IEEE manual handoff.
 
 ## Persisted RSS/Atom workflow
 
