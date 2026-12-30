@@ -250,3 +250,16 @@ fn close(m:&mut SessionManager,id:&str){
  assert_eq!(m.status("unsupported").unwrap().completed_turn,None);
  close(&mut m,"unsupported");
 }
+
+#[test]fn pre_cancelled_typed_prompt_never_crosses_real_child_wire(){
+ use litshop_plugins::{acp::{AcpClient,AcpConfig},prompt_content::PromptAttachment};
+ let mut cfg=AcpConfig::new(PathBuf::from(env!("CARGO_BIN_EXE_lit-acp-runtime-fixture")),vec!["--prompt-attachments".into()]);
+ cfg.trusted_external_process=true;
+ let mut c=AcpClient::spawn(cfg).unwrap();c.initialize().unwrap();let id=c.new_session().unwrap();
+ c.cancel_handle().cancel();
+ // If this prompt reached the fixture, it would fail its exact six-block
+ // assertion. Only the deliberately accepted second prompt may be emitted.
+ let out=c.prompt_with_attachments(&id,"typed-proof",&[PromptAttachment::Text{name:"Draft.txt".into(),text:"Must not cross pipe".into()}],|_|{}).unwrap();
+ assert_eq!(out.stop_reason,"cancelled");assert!(out.text.is_empty());
+ assert_eq!(c.prompt(&id,"accepted").unwrap().text,"ACK:accepted");
+}
