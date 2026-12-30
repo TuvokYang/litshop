@@ -54,11 +54,11 @@ pub(super) fn semantic_rows(value:&Value)->Vec<(String,String)> {
     fn walk(value:&Value,path:String,out:&mut Vec<(String,String)>) {
         match value {
             Value::Object(map) if !map.is_empty() => for (k,v) in map {
-                let key=field_name(k); let next=if path.is_empty(){key}else{format!("{path} › {key}")};
+                let key=if !k.is_empty()&&k.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'){field_name(k)}else{super::agent_review_view::exact_json(&Value::String(k.clone()))}; let next=if path.is_empty(){key}else{format!("{path} › {key}")};
                 walk(v,next,out);
             },
             Value::Array(a) if !a.is_empty()=>for (n,v) in a.iter().enumerate(){walk(v,format!("{path} [{}]",n+1),out);},
-            Value::String(s) if !s.is_empty()=>out.push((path,prose(s))),
+            Value::String(s) if !s.is_empty()&&serde_json::from_str::<Value>(s).is_err()=>out.push((path,prose(s))),
             x=>out.push((path,super::agent_review_view::exact_json(x))),
         }
     }

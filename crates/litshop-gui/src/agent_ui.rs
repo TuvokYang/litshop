@@ -1660,6 +1660,8 @@ impl AgentWindow{
                        let report=card.arguments.as_ref().and_then(|args|semantic_tool::report(&card.name,args));
                        let title=report.as_ref().map(|r|i18n::compact(r.title).to_owned()).or_else(||presentation.map(|t|i18n::text(t.label).to_owned())).unwrap_or_else(||approval_visible(&card.name));
                        let (phase_icon,phase_color)=match card.phase{
+                           Phase::Returned if report.as_ref().is_some_and(|r|r.title=="lifecycle.card.failed")=>("close",0xB42318),
+                           Phase::Returned if report.as_ref().is_some_and(|r|r.title=="lifecycle.card.blocked")=>("warning",0xB45309),
                            Phase::Returned if card.receipt.as_ref().is_some_and(|r|r.tool_reported_error)=>("warning",0xB45309),
                            Phase::Returned|Phase::Committed=>("check",0x177245),
                            Phase::Running=>("clock",0x2563EB),
@@ -1668,7 +1670,9 @@ impl AgentWindow{
                            Phase::Withheld=>("shield",0x78716C),
                            Phase::Uncertain=>("warning",0x78716C),
                        };
-                       let phase_key=if card.receipt.as_ref().is_some_and(|r|r.tool_reported_error){"research.card.reported-error"}else{card.phase.key()};
+                       let phase_key=if card.phase==Phase::Returned&&card.name=="complete"&&report.is_some(){match report.as_ref().map(|r|r.title){
+                           Some("lifecycle.card.failed")=>"lifecycle.outcome.failed",Some("lifecycle.card.blocked")=>"lifecycle.outcome.blocked",_=>"lifecycle.outcome.completed",
+                       }}else if card.receipt.as_ref().is_some_and(|r|r.tool_reported_error){"research.card.reported-error"}else{card.phase.key()};
                        // Bare inline local activity: a typed operation, actual status,
                        // optional exact relative path, and an inspect toggle. No
                        // invented diff counts or provider-supplied raw path authority.
