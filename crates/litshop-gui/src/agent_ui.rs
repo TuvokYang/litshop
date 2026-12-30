@@ -1892,7 +1892,8 @@ impl AgentWindow{
                          c.source.update(cx,|s,cx|s.set_value("",window,cx));c.source_open=false;cx.notify();
                       })))))
                     .child(Input::new(&c.source).disabled(!editable).appearance(false))))
-                 .child(Input::new(&c.composer).disabled(!editable).appearance(false).w_full())
+                  .child(div().w_full().capture_action(cx.listener(|this,_:&gpui_component::input::Paste,window,cx|this.capture_prompt_paste(window,cx)))
+                     .child(Input::new(&c.composer).disabled(!editable).appearance(false).w_full()))
                  .child(div().px_2().text_xs().text_color(rgb(ds::MUTED)).truncate().child(i18n::text("agent.composer.hint")))
                  .child(div().h(px(34.)).flex_shrink_0().flex().items_center().gap_1()
                      .child(self.render_context_picker(c,editable,cx))

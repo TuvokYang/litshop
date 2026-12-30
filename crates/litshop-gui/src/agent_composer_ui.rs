@@ -5,6 +5,10 @@ use base64::{engine::general_purpose::STANDARD,Engine};
 use litshop_research::prompt_attachments::{AttachmentStore,AttachmentKind,DraftAttachment,SentAttachment};
 use litshop_plugins::prompt_content::{PromptAttachment,PromptCapabilities};
 use crate::prompt_attachment_preview::{AttachmentPreview,load_preview};
+const TEXT_PASTE_THRESHOLD:usize=16*1024;
+const HISTORY_THUMBNAIL_LIMIT:usize=12;
+const HISTORY_PREVIEW_PARALLEL:usize=2;
+fn paste_as_attachment(text:&str)->bool{text.len()>=TEXT_PASTE_THRESHOLD}
 
 struct DraftEntry{meta:DraftAttachment,preview:Option<Arc<AttachmentPreview>>}
 #[derive(Default)]
@@ -17,6 +21,11 @@ pub(super) struct PromptDraftUi {
     history:Vec<SentAttachment>,
     receipts:Vec<mpsc::Receiver<Result<()>>>,
     message_links:Vec<PendingMessageLink>,
+    history_previews:BTreeMap<String,Arc<AttachmentPreview>>,
+    preview_order:VecDeque<String>,
+    preview_inflight:BTreeSet<String>,
+    preview_attempted:BTreeSet<String>,
+    preview_failed:BTreeSet<String>,
 }
 impl PromptDraftUi{
     pub(super) fn has_files(&self)->bool{!self.draft.is_empty()}
@@ -133,8 +142,12 @@ impl AgentWindow{
     pub(super) fn ensure_prompt_draft(&mut self,window:&mut Window,cx:&mut Context<Self>){
         if self.config_open{return;}
         let Some(c)=self.conversations.get(&self.active)else{return;};
-        if c.owner_project.is_none()||c.prompt_draft.loaded||c.prompt_draft.busy||c.prompt_draft.failed{return;}
-        self.reload_prompt_draft(c.id.clone(),window,cx);
+        if c.owner_project.is_none()||c.prompt_draft.busy||c.prompt_draft.failed{return;}
+        if !c.prompt_draft.loaded{
+            self.reload_prompt_draft(c.id.clone(),window,cx);
+        }else{
+            self.prefetch_prompt_history(window,cx);
+        }
     }
     fn reload_prompt_draft(&mut self,id:String,window:&mut Window,cx:&mut Context<Self>){
         let Some(c)=self.conversations.get_mut(&id)else{return;};
@@ -196,6 +209,75 @@ impl AgentWindow{
         },move|this,result,_,cx|this.finish_prompt_snapshot(&callback,result,cx));
         if r.is_err(){self.conversations.get_mut(id).unwrap().prompt_draft.busy=false;}r
     }
+    /// Capture only the composer's actual Paste action. No background
+    /// clipboard inspection and no conversion of manually typed text.
+    pub(super) fn capture_prompt_paste(&mut self,window:&mut Window,cx:&mut Context<Self>){
+        let Some(text)=cx.read_from_clipboard().and_then(|item|item.text())else{cx.propagate();return;};
+        if !paste_as_attachment(&text){cx.propagate();return;}
+        // The large text becomes a local draft attachment. Do not delete the
+        // current selection, modify the clipboard, truncate bytes or send it.
+        cx.stop_propagation();
+        let id=self.active.clone();
+        let result=self.import_prompt_paste(&id,text,window,cx);self.report(result,cx);
+    }
+    fn import_prompt_paste(&mut self,id:&str,text:String,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        self.editable_prompt_target(id)?;
+        anyhow::ensure!(text.len() as u64<=litshop_research::prompt_attachments::MAX_TEXT_BYTES,i18n::text("agent.paste.limit"));
+        self.conversations.get_mut(id).unwrap().prompt_draft.busy=true;
+        let key=id.to_owned();let callback=key.clone();
+        let r=worker(window,cx,move||{
+            let store=AttachmentStore::device()?;
+            // Preserve exact UTF-8, including whitespace and trailing newline.
+            let error=store.import_bytes(&key,i18n::text("agent.paste.filename"),text.as_bytes()).err().map(|e|format!("{e:#}"));
+            Ok((snapshot(&key)?,error))
+        },move|this,result,_,cx|match result{
+            Ok((s,error))=>{this.finish_prompt_snapshot(&callback,Ok(s),cx);if let Some(error)=error{this.error=Some(error);cx.notify();}},
+            Err(e)=>this.finish_prompt_snapshot(&callback,Err(e),cx),
+        });
+        if r.is_err(){self.conversations.get_mut(id).unwrap().prompt_draft.busy=false;}r
+    }
+    fn prefetch_prompt_history(&mut self,window:&mut Window,cx:&mut Context<Self>){
+        let Some(c)=self.conversations.get(&self.active)else{return;};
+        let available=HISTORY_PREVIEW_PARALLEL.saturating_sub(self.conversations.values().map(|c|c.prompt_draft.preview_inflight.len()).sum::<usize>());
+        if available==0{return;}
+        let id=c.id.clone();
+        // Only the latest bounded set of exact sent receipts are prefetched.
+        // Older cards acquire a verified thumbnail on hover or open on click.
+        let mut recent:Vec<_>=c.prompt_draft.history.iter().filter(|e|e.message_index.is_some()).collect();
+        recent.sort_by_key(|e|std::cmp::Reverse(e.message_index.unwrap_or(0)));
+        let candidates:Vec<_>=recent.into_iter().take(HISTORY_THUMBNAIL_LIMIT)
+            .filter(|e|!c.prompt_draft.preview_attempted.contains(&e.attachment.id)&&!c.prompt_draft.preview_inflight.contains(&e.attachment.id))
+            .take(available).map(|e|e.attachment.id.clone()).collect();
+        for file in candidates{self.load_history_thumbnail(&id,&file,window,cx);}
+    }
+    fn load_history_thumbnail(&mut self,id:&str,file:&str,window:&mut Window,cx:&mut Context<Self>){
+        if self.active!=id||self.conversations.values().map(|c|c.prompt_draft.preview_inflight.len()).sum::<usize>()>=HISTORY_PREVIEW_PARALLEL{return;}
+        let Some(c)=self.conversations.get_mut(id)else{return;};
+        if c.prompt_draft.history_previews.contains_key(file)||c.prompt_draft.preview_inflight.contains(file)||c.prompt_draft.preview_failed.contains(file){return;}
+        let Some(expected)=c.prompt_draft.history.iter().find(|e|e.attachment.id==file&&e.message_index.is_some()).map(|e|e.attachment.clone())else{return;};
+        c.prompt_draft.preview_attempted.insert(file.into());
+        c.prompt_draft.preview_inflight.insert(file.into());
+        let key=id.to_owned();let selected=file.to_owned();let callback=key.clone();let receipt=selected.clone();
+        let r=worker(window,cx,move||{
+            let preview=load_preview(&key,&selected)?;
+            anyhow::ensure!(preview.meta==expected,i18n::text("study.stale"));Ok(preview)
+        },move|this,result,_,cx|{
+            let Some(c)=this.conversations.get_mut(&callback)else{return;};
+            let state=&mut c.prompt_draft;state.preview_inflight.remove(&receipt);
+            match result{
+                Ok(preview) if state.history.iter().any(|e|e.message_index.is_some()&&e.attachment==preview.meta)=>{
+                    while state.history_previews.len()>=HISTORY_THUMBNAIL_LIMIT{
+                        if let Some(old)=state.preview_order.pop_front(){state.history_previews.remove(&old);}else{break;}
+                    }
+                    state.preview_order.push_back(receipt.clone());
+                    state.history_previews.insert(receipt,Arc::new(preview));
+                },
+                _=>{state.preview_failed.insert(receipt);}
+            }
+            cx.notify();
+        });
+        if r.is_err(){if let Some(c)=self.conversations.get_mut(id){c.prompt_draft.preview_inflight.remove(file);c.prompt_draft.preview_failed.insert(file.into());}}
+    }
     fn open_prompt_preview(&mut self,id:&str,file:&str,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
         anyhow::ensure!(self.active==id&&self.conversations.contains_key(id),i18n::text("study.stale"));
         let key=id.to_owned();let file=file.to_owned();let callback=key.clone();
@@ -231,8 +313,15 @@ impl AgentWindow{
         let rows:Vec<_>=matches.collect();if rows.is_empty(){return None;}
         Some(div().flex().flex_wrap().gap_2().justify_end().children(rows.into_iter().map(|e|{
             let id=c.id.clone();let file=e.attachment.id.clone();let name=approval_visible(&e.attachment.display_name);
-            div().id(SharedString::from(format!("prompt-history-{file}"))).max_w(px(220.)).flex().items_center().gap_1().rounded_md().border_1().border_color(rgb(ds::LINE)).p_2().cursor_pointer()
-                .child(ds::icon(kind_icon(e.attachment.kind),ds::MUTED,18.)).child(div().min_w_0().truncate().text_xs().child(name))
+            let hover_id=id.clone();let hover_file=file.clone();let tip:SharedString=name.clone().into();
+            let preview=c.prompt_draft.history_previews.get(&file);
+            div().id(SharedString::from(format!("prompt-history-{file}"))).max_w(px(250.)).flex().items_center().gap_2().rounded_md().border_1().border_color(rgb(ds::LINE)).p_1().cursor_pointer()
+                .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
+                .child(div().w(px(108.)).h(px(72.)).flex_shrink_0().overflow_hidden().rounded_sm().flex().items_center().justify_center()
+                    .child(preview.map(|p|p.thumbnail()).unwrap_or_else(||div().child(ds::icon(kind_icon(e.attachment.kind),ds::MUTED,26.)))))
+                .child(div().min_w_0().flex().flex_col().child(div().truncate().text_xs().child(name))
+                    .child(muted(format!("{:.2} KB",e.attachment.size as f64/1024.))))
+                .on_hover(cx.listener(move|this,inside:&bool,window,cx|{if *inside{this.load_history_thumbnail(&hover_id,&hover_file,window,cx);}}))
                 .on_click(cx.listener(move|this,_,window,cx|{let r=this.open_prompt_preview(&id,&file,window,cx);this.report(r,cx);}))
         })))
     }
@@ -400,6 +489,15 @@ impl AgentWindow{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn large_paste_threshold_uses_exact_utf8_bytes(){
+        assert!(!paste_as_attachment(&"x".repeat(TEXT_PASTE_THRESHOLD-1)));
+        assert!(paste_as_attachment(&"x".repeat(TEXT_PASTE_THRESHOLD)));
+        let input="文献
+".repeat(TEXT_PASTE_THRESHOLD/7+1);
+        assert!(input.len()>=TEXT_PASTE_THRESHOLD&&paste_as_attachment(&input));
+        assert_eq!(String::from_utf8(input.as_bytes().to_vec()).unwrap(),input);
+    }
     #[test]
     fn attachment_receipt_waits_for_exact_durable_human_message(){
         let link=PendingMessageLink{link:ReceiptLink::Attempt("attempt".into()),index:1,display:"owner prompt".into()};
