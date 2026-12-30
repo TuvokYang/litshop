@@ -4,10 +4,11 @@
 //! The public wire-safe DTOs contain broker-generated opaque IDs, never backend
 //! surface or accessibility handles. No platform adapter is enabled by default.
 mod broker;
+mod release;
 mod snapshot;
 mod types;
 
-pub use broker::{CuaBroker, CuaSession, OwnerDiscovery, SessionReview, ActionReview};
+pub use broker::{CuaBroker, CuaSession, OwnerDiscovery, SessionReview, ActionReview, DisclosureReview};
 pub use types::*;
 
 #[cfg(test)]

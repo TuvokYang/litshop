@@ -104,7 +104,7 @@ pub struct BackendSnapshot {
 }
 /// Wire-safe scoped accessibility record. Label/role and screenshot pixels
 /// are untrusted content, not instructions. No native paths/handles included.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct Element {
     pub id:String,
     pub parent_id:Option<String>,
@@ -115,21 +115,74 @@ pub struct Element {
     pub editable:bool,
     pub scrollable:bool,
 }
-#[derive(Clone, PartialEq, Eq, Serialize)]
+#[derive(Clone, PartialEq, Eq)]
 pub struct Screenshot {
     pub png:Vec<u8>,
     pub width:u32,
     pub height:u32,
     pub sha256:String,
 }
-#[derive(Serialize)]
+/// Immutable owner-local observation. Deliberately not Serialize. A session
+/// read gives the owner a local preview, not permission for agent disclosure.
 pub struct Snapshot {
-    pub session_id:String,
-    pub generation:u64,
-    pub digest:String,
-    pub screenshot:Option<Screenshot>,
-    pub elements:Vec<Element>,
-    pub data_is_untrusted:bool,
+    pub(crate) session_id:String,
+    pub(crate) generation:u64,
+    pub(crate) digest:String,
+    pub(crate) screenshot:Option<Screenshot>,
+    pub(crate) elements:Vec<Element>,
+}
+impl Snapshot {
+    pub fn session_id(&self)->&str{&self.session_id}
+    pub fn generation(&self)->u64{self.generation}
+    pub fn digest(&self)->&str{&self.digest}
+    pub fn screenshot(&self)->Option<&Screenshot>{self.screenshot.as_ref()}
+    pub fn elements(&self)->&[Element]{&self.elements}
+}
+/// Wire-safe content only after a separate exact owner disclosure approval.
+/// No constructor, Clone or deserialization: the broker releases this DTO.
+pub struct DisclosedSnapshot {
+    pub(crate) disclosure_review_id:String,
+    pub(crate) session_id:String,
+    pub(crate) generation:u64,
+    pub(crate) digest:String,
+    pub(crate) screenshot:Option<Screenshot>,
+    pub(crate) elements:Vec<Element>,
+    pub(crate) data_is_untrusted:bool,
+}
+/// Owner-local pixel/element types intentionally do not implement Serialize.
+/// Only the disclosed snapshot has a supported wire representation.
+#[derive(Serialize)]
+pub(crate) struct WireElement<'a> {
+    id:&'a str,parent_id:Option<&'a str>,role:&'a str,label:&'a str,
+    enabled:bool,clickable:bool,editable:bool,scrollable:bool,
+}
+impl<'a> From<&'a Element> for WireElement<'a>{
+    fn from(e:&'a Element)->Self{Self{id:&e.id,parent_id:e.parent_id.as_deref(),role:&e.role,label:&e.label,
+        enabled:e.enabled,clickable:e.clickable,editable:e.editable,scrollable:e.scrollable}}
+}
+#[derive(Serialize)]
+struct WireScreenshot<'a>{
+    png:&'a [u8],width:u32,height:u32,sha256:&'a str,
+}
+impl<'a> From<&'a Screenshot> for WireScreenshot<'a>{
+    fn from(s:&'a Screenshot)->Self{Self{png:&s.png,width:s.width,height:s.height,sha256:&s.sha256}}
+}
+impl Serialize for DisclosedSnapshot {
+    fn serialize<S:serde::Serializer>(&self,serializer:S)->std::result::Result<S::Ok,S::Error>{
+        #[derive(Serialize)]
+        struct Wire<'a>{
+            disclosure_review_id:&'a str,session_id:&'a str,generation:u64,digest:&'a str,
+            screenshot:Option<WireScreenshot<'a>>,elements:Vec<WireElement<'a>>,data_is_untrusted:bool,
+        }
+        Wire{disclosure_review_id:&self.disclosure_review_id,session_id:&self.session_id,generation:self.generation,digest:&self.digest,
+            screenshot:self.screenshot.as_ref().map(WireScreenshot::from),elements:self.elements.iter().map(WireElement::from).collect(),data_is_untrusted:self.data_is_untrusted}
+            .serialize(serializer)
+    }
+}
+fn serialize_owner_element<S:serde::Serializer>(e:&Element,s:S)->std::result::Result<S::Ok,S::Error>{
+    // This serializer is only the explicitly local native action review DTO,
+    // not a snapshot/agent result.
+    WireElement::from(e).serialize(s)
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag="kind", rename_all="snake_case", deny_unknown_fields)]
@@ -210,6 +263,12 @@ pub trait CuaBackend: Send+Sync {
     fn validate_surface(&self,identity:&SurfaceIdentity,ctx:&CallContext)->Result<SurfaceIdentity>;
     fn snapshot(&self,identity:&SurfaceIdentity,request:SnapshotRequest,ctx:&CallContext)->Result<BackendSnapshot>;
     fn perform(&self,identity:&SurfaceIdentity,action:&BackendAction,ctx:&CallContext)->Result<ActionOutcome>;
+    /// Release one exact picker lease (a native adapter identity must be
+    /// distinct per picker lease even for the same window). Mark it revoked
+    /// and close or schedule closure of its native resources. Called on a
+    /// bounded cleanup worker, may race a cancelled operation. Must not wait
+    /// behind that operation; default is only for stateless adapters.
+    fn release_surface(&self,_identity:&SurfaceIdentity) {}
 }
 
 #[derive(Clone, Serialize)]
@@ -224,6 +283,7 @@ pub struct ActionPreview {
     pub generation:u64,
     pub snapshot_digest:String,
     pub surface:OwnerSurface,
+    #[serde(serialize_with="serialize_owner_element")]
     pub target:Element,
     pub action:ActionRequest,
 }

@@ -1,4 +1,4 @@
-use crate::{types::*,snapshot::{self,ElementRecord}};
+use crate::{types::*,snapshot::{self,ElementRecord},release::{Releaser,NativeLease}};
 use anyhow::{anyhow,ensure,Result};
 use std::{
     collections::{BTreeMap,BTreeSet},
@@ -16,6 +16,7 @@ struct Inner {
     id:String,
     backend:Arc<dyn CuaBackend>,
     busy:Arc<AtomicBool>,
+    releaser:Option<Releaser>,
 }
 /// Retain the busy gate until the worker actually returns, including after
 /// timeout. A stuck adapter cannot spawn an unbounded number of new workers.
@@ -61,7 +62,7 @@ impl Inner {
 #[derive(Clone)]
 pub struct CuaBroker { inner:Arc<Inner> }
 struct Candidate {
-    native:SurfaceIdentity,
+    native:NativeLease,
     public:OwnerSurface,
 }
 pub struct OwnerDiscovery {
@@ -78,7 +79,7 @@ impl OwnerDiscovery {
 pub struct SessionReview {
     broker:String,
     expires:Instant,
-    native:SurfaceIdentity,
+    native:NativeLease,
     preview:SessionPreview,
 }
 impl SessionReview {
@@ -86,26 +87,40 @@ impl SessionReview {
 }
 impl CuaBroker {
     pub fn new(backend:Arc<dyn CuaBackend>)->Self{
-        Self{inner:Arc::new(Inner{id:snapshot::opaque_id(),backend,busy:Arc::new(AtomicBool::new(false))})}
+        let releaser=Releaser::new(backend.clone()).ok();
+        Self{inner:Arc::new(Inner{id:snapshot::opaque_id(),backend,busy:Arc::new(AtomicBool::new(false)),releaser})}
     }
     /// Nonblocking adapter facts, not authorization. Default unavailable.
-    pub fn capabilities(&self)->Capabilities{self.inner.backend.capabilities()}
+    pub fn capabilities(&self)->Capabilities{if self.inner.releaser.as_ref().is_some_and(Releaser::available){self.inner.backend.capabilities()}else{Capabilities::default()}}
     /// Explicit owner-only picker/discovery. Returns only opaque selection IDs;
     /// not suitable for exposing an OS-wide list to an agent.
     pub fn discover(&self,cancellation:Cancellation,timeout:Duration)->Result<OwnerDiscovery>{
         let ctx=CallContext::new(timeout,cancellation)?;
-        let (caps,candidates)=self.inner.bounded(ctx.clone(),|backend,ctx|{
+        let Some(releaser)=self.inner.releaser.clone()else{
+            return Ok(OwnerDiscovery{broker:self.inner.id.clone(),expires:Instant::now()+REVIEW_TTL,capabilities:Capabilities::default(),candidates:vec![]});
+        };
+        let (caps,candidates)=self.inner.bounded(ctx.clone(),move|backend,ctx|{
             let caps=backend.capabilities();
             if !caps.any(){return Ok((caps,vec![]));}
+            // Reserve cleanup space BEFORE the owner picker. An unresponsive
+            // native resource cannot accumulate unlimited picker leases.
+            let mut reservation=releaser.reserve(MAX_SURFACES)?;
             let candidates=backend.owner_surfaces(ctx).map_err(|_|anyhow!("CUA surface selection unavailable"))?;
-            ensure!(candidates.len()<=MAX_SURFACES,"CUA surface selection exceeds limit");
+            let too_many=candidates.len()>MAX_SURFACES;
             let mut keys=BTreeSet::new();
-            let mut selected=Vec::with_capacity(candidates.len());
+            let mut selected=Vec::with_capacity(candidates.len().min(MAX_SURFACES));
+            let mut duplicate=false;
             for candidate in candidates {
-                ensure!(keys.insert(candidate.identity.as_str().to_owned()),"Duplicate CUA surface candidate");
-                ensure!(snapshot::bounded_text(&candidate.label,512,true)&&snapshot::bounded_text(&candidate.application,256,false),"Invalid CUA surface description");
-                selected.push(Candidate{native:candidate.identity,public:OwnerSurface{id:snapshot::opaque_id(),label:candidate.label,application:candidate.application}});
+                if !keys.insert(candidate.identity.as_str().to_owned()){duplicate=true;continue;}
+                if selected.len()==MAX_SURFACES {
+                    // Faulty trusted adapter exceeded its contract. Retire
+                    // excess selections on this worker (never the caller).
+                    backend.release_surface(&candidate.identity);continue;
+                }
+                selected.push(Candidate{native:reservation.lease(candidate.identity),public:OwnerSurface{id:snapshot::opaque_id(),label:candidate.label,application:candidate.application}});
             }
+            ensure!(!too_many&&!duplicate,"CUA surface selection exceeds limit or duplicates a lease");
+            ensure!(selected.iter().all(|c|snapshot::bounded_text(&c.public.label,512,true)&&snapshot::bounded_text(&c.public.application,256,false)),"Invalid CUA surface description");
             ctx.check()?;
             Ok((caps,selected))
         })?;
@@ -126,7 +141,7 @@ impl CuaBroker {
     pub fn approve_session(&self,review:SessionReview,approved:bool,cancellation:Cancellation,timeout:Duration)->Result<CuaSession>{
         ensure!(approved,"CUA session not approved");
         ensure!(review.broker==self.inner.id&&Instant::now()<review.expires,"CUA session review expired");
-        let native=review.native.clone();let grant=review.preview.grant;
+        let native=review.native.identity().clone();let grant=review.preview.grant;
         let until=review.expires;
         let ctx=CallContext::new(timeout,cancellation)?;
         self.inner.bounded(ctx.clone(),move|backend,ctx|{
@@ -157,7 +172,7 @@ struct State {
 pub struct CuaSession {
     inner:Arc<Inner>,
     id:String,
-    native:SurfaceIdentity,
+    native:NativeLease,
     preview:SessionPreview,
     expires:Instant,
     revoked:Cancellation,
@@ -175,11 +190,22 @@ pub struct ActionReview {
 impl ActionReview {
     pub fn preview(&self)->&ActionPreview{&self.preview}
 }
+/// Exact immutable owner-local disclosure review, consumed by approval. No
+/// Serialize or Clone. Inspect pixels/text in the local owner UI first.
+pub struct DisclosureReview {
+    id:String,
+    expires:Instant,
+    snapshot:Snapshot,
+}
+impl DisclosureReview {
+    pub fn id(&self)->&str{&self.id}
+    pub fn preview(&self)->&Snapshot{&self.snapshot}
+}
 impl CuaSession {
     pub fn id(&self)->&str{&self.id}
     pub fn grant(&self)->Grant{self.preview.grant}
-    pub fn revoke(&self){self.revoked.cancel();}
-    pub fn is_live(&self)->bool{!self.revoked.is_cancelled()&&Instant::now()<self.expires}
+    pub fn revoke(&self){self.revoked.cancel();self.native.release();}
+    pub fn is_live(&self)->bool{!self.revoked.is_cancelled()&&Instant::now()<self.expires&&self.inner.releaser.as_ref().is_some_and(Releaser::available)}
     fn check_live(&self)->Result<()>{
         ensure!(self.is_live(),"CUA session revoked or expired");
         Ok(())
@@ -204,7 +230,7 @@ impl CuaSession {
         ensure!((request.screenshot||request.element_tree)&&(!request.screenshot||grant.screenshot)&&(!request.element_tree||grant.element_tree),
             "CUA snapshot not granted");
         let generation=self.invalidate_snapshot()?;
-        let native=self.native.clone();
+        let native=self.native.identity().clone();
         let result=self.inner.bounded(ctx.clone(),move|backend,ctx|{
             ensure!(backend.capabilities().contains(grant),"CUA capability changed");
             revalidate(backend,&native,ctx)?;
@@ -222,7 +248,29 @@ impl CuaSession {
         if let Err(error)=ctx.check(){self.revoke();return Err(error);}
         ensure!(state.generation==generation,"CUA snapshot generation changed");
         state.elements=records;state.digest=Some(digest.clone());
-        Ok(Snapshot{session_id:self.id.clone(),generation,digest,screenshot,elements,data_is_untrusted:true})
+        Ok(Snapshot{session_id:self.id.clone(),generation,digest,screenshot,elements})
+    }
+    /// Prepare exact owner-local snapshot review for separate disclosure. A
+    /// caller receives no serializable DTO until explicit approval.
+    pub fn prepare_disclosure(&self,snapshot:Snapshot)->Result<DisclosureReview>{
+        self.check_live()?;
+        let state=self.state.lock().map_err(|_|anyhow!("CUA session state unavailable"))?;
+        ensure!(snapshot.session_id==self.id&&snapshot.generation==state.generation&&
+            state.digest.as_deref()==Some(&snapshot.digest),"CUA disclosure snapshot stale or belongs to another session");
+        Ok(DisclosureReview{id:snapshot::opaque_id(),expires:(Instant::now()+REVIEW_TTL).min(self.expires),snapshot})
+    }
+    pub fn approve_disclosure(&self,review:DisclosureReview,approved:bool,cancellation:Cancellation)->Result<DisclosedSnapshot>{
+        ensure!(approved,"CUA disclosure not approved");
+        self.check_live()?;
+        ensure!(!cancellation.is_cancelled()&&Instant::now()<review.expires,"CUA disclosure review expired or cancelled");
+        let state=self.state.lock().map_err(|_|anyhow!("CUA session state unavailable"))?;
+        let snapshot=review.snapshot;
+        ensure!(snapshot.session_id==self.id&&snapshot.generation==state.generation&&
+            state.digest.as_deref()==Some(&snapshot.digest),"CUA disclosure snapshot stale or belongs to another session");
+        self.check_live()?;
+        ensure!(!cancellation.is_cancelled()&&Instant::now()<review.expires,"CUA disclosure review expired or cancelled");
+        Ok(DisclosedSnapshot{disclosure_review_id:review.id,session_id:snapshot.session_id,generation:snapshot.generation,
+            digest:snapshot.digest,screenshot:snapshot.screenshot,elements:snapshot.elements,data_is_untrusted:true})
     }
     /// Prepare one action against the latest exact captured accessibility
     /// snapshot. No effect and no approval merely by preparing this object.
@@ -275,7 +323,7 @@ impl CuaSession {
         // An action can never reuse another review prepared from the same
         // snapshot, even if its outcome is Denied. Require new observation.
         self.invalidate_snapshot()?;
-        let native=self.native.clone();let grant=self.preview.grant;
+        let native=self.native.identity().clone();let grant=self.preview.grant;
         let result=self.inner.bounded(ctx.clone(),move|backend,ctx|{
             if ctx.check().is_err()||Instant::now()>=review.expires||!backend.capabilities().contains(grant)||revalidate(backend,&native,ctx).is_err(){
                 return Ok(ActionOutcome::Denied);

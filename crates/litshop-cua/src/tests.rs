@@ -1,6 +1,7 @@
 use super::*;
 use anyhow::{ensure,Result};
 use std::{
+    collections::BTreeSet,
     sync::{Arc,Mutex,Condvar,atomic::{AtomicBool,AtomicUsize,Ordering}},
     time::{Duration,Instant},
 };
@@ -8,7 +9,7 @@ const TIME:Duration=Duration::from_secs(1);
 fn caps()->Capabilities{
     Capabilities{screenshot:true,element_tree:true,element_click:true,element_set_text:true,element_scroll:true}
 }
-fn surface()->SurfaceIdentity{SurfaceIdentity::new("NATIVE_WINDOW_PID_INCAR_1".into()).unwrap()}
+fn surface(seq:usize)->SurfaceIdentity{SurfaceIdentity::new(format!("NATIVE_WINDOW_PID_INCAR_1_LEASE_{seq}")).unwrap()}
 fn sample_element()->BackendElement{
     BackendElement{key:"PRIVATE_NATIVE_UIA_HANDLE_42".into(),parent_key:None,role:"button".into(),label:"Owner-selected fixture".into(),
         enabled:true,clickable:true,editable:true,scrollable:true}
@@ -25,19 +26,23 @@ struct Fixture {
     unavailable:AtomicBool,stale_surface:AtomicBool,stale_element:AtomicBool,bad_image:AtomicBool,bad_tree:AtomicBool,
     effects:AtomicUsize,snapshots:AtomicUsize,
     slow:AtomicBool,entered:AtomicBool,release:Mutex<bool>,wake:Condvar,
+    picker_seq:AtomicUsize,leases:Mutex<BTreeSet<String>>,released:AtomicUsize,
+    slow_cleanup:AtomicBool,cleanup_entered:AtomicBool,cleanup_release:Mutex<bool>,cleanup_wake:Condvar,
 }
 impl CuaBackend for Fixture{
     fn capabilities(&self)->Capabilities{if self.unavailable.load(Ordering::Acquire){Capabilities::default()}else{caps()}}
     fn owner_surfaces(&self,ctx:&CallContext)->Result<Vec<SurfaceCandidate>>{
         ctx.check()?;
-        Ok(vec![SurfaceCandidate{identity:surface(),label:"Owner surface".into(),application:"Fixture".into()}])
+        let identity=surface(self.picker_seq.fetch_add(1,Ordering::AcqRel));
+        self.leases.lock().unwrap().insert(identity.as_str().to_owned());
+        Ok(vec![SurfaceCandidate{identity,label:"Owner surface".into(),application:"Fixture".into()}])
     }
     fn validate_surface(&self,identity:&SurfaceIdentity,ctx:&CallContext)->Result<SurfaceIdentity>{
-        ctx.check()?;ensure!(identity==&surface(),"unexpected surface");
-        if self.stale_surface.load(Ordering::Acquire){SurfaceIdentity::new("new process incarnation".into())}else{Ok(surface())}
+        ctx.check()?;ensure!(self.leases.lock().unwrap().contains(identity.as_str()),"unexpected surface");
+        if self.stale_surface.load(Ordering::Acquire){SurfaceIdentity::new("new process incarnation".into())}else{Ok(identity.clone())}
     }
     fn snapshot(&self,identity:&SurfaceIdentity,request:SnapshotRequest,ctx:&CallContext)->Result<BackendSnapshot>{
-        ctx.check()?;ensure!(identity==&surface(),"unexpected surface");
+        ctx.check()?;ensure!(self.leases.lock().unwrap().contains(identity.as_str()),"unexpected surface");
         self.snapshots.fetch_add(1,Ordering::AcqRel);
         let mut elements=vec![];if request.element_tree{
             let mut e=sample_element();
@@ -49,7 +54,7 @@ impl CuaBackend for Fixture{
         Ok(BackendSnapshot{screenshot,elements})
     }
     fn perform(&self,identity:&SurfaceIdentity,action:&BackendAction,ctx:&CallContext)->Result<ActionOutcome>{
-        ensure!(identity==&surface(),"unexpected surface");
+        ensure!(self.leases.lock().unwrap().contains(identity.as_str()),"unexpected surface");
         let key=match action{BackendAction::Click{key}|BackendAction::SetText{key,..}|BackendAction::Scroll{key,..}=>key};
         ensure!(key=="PRIVATE_NATIVE_UIA_HANDLE_42","unexpected native key");
         if self.slow.load(Ordering::Acquire){
@@ -62,6 +67,15 @@ impl CuaBackend for Fixture{
         ctx.check()?;
         self.effects.fetch_add(1,Ordering::AcqRel);
         Ok(ActionOutcome::Applied)
+    }
+    fn release_surface(&self,identity:&SurfaceIdentity){
+        if self.slow_cleanup.load(Ordering::Acquire){
+            self.cleanup_entered.store(true,Ordering::Release);
+            let release=self.cleanup_release.lock().unwrap();
+            let _guard=self.cleanup_wake.wait_while(release,|r|!*r).unwrap();
+        }
+        assert!(self.leases.lock().unwrap().remove(identity.as_str()),"candidate released more than once");
+        self.released.fetch_add(1,Ordering::AcqRel);
     }
 }
 fn session(broker:&CuaBroker,grant:Grant)->CuaSession{
@@ -98,11 +112,13 @@ fn opaque_read_only_snapshot_never_exposes_native_keys_or_actions(){
     let got=s.snapshot(SnapshotRequest{screenshot:true,element_tree:true},Cancellation::new(),TIME).unwrap();
     assert_eq!(got.screenshot.as_ref().unwrap().width,1);
     assert_eq!(got.screenshot.as_ref().unwrap().sha256.len(),64);
-    assert!(got.data_is_untrusted);
     assert!(!got.elements[0].clickable&&!got.elements[0].editable&&!got.elements[0].scrollable);
-    let json=serde_json::to_string(&got).unwrap();
-    assert!(!json.contains("PRIVATE_NATIVE_UIA_HANDLE_42")&&!json.contains("NATIVE_WINDOW_PID_INCAR_1"));
     assert!(s.prepare_action(got.generation,click(&got)).is_err());
+    let disclosure=s.prepare_disclosure(got).unwrap();
+    let wire=s.approve_disclosure(disclosure,true,Cancellation::new()).unwrap();
+    let json=serde_json::to_string(&wire).unwrap();
+    assert!(wire.data_is_untrusted);
+    assert!(!json.contains("PRIVATE_NATIVE_UIA_HANDLE_42")&&!json.contains("NATIVE_WINDOW_PID_INCAR_1"));
     s.revoke();assert!(!s.is_live());
     assert!(s.snapshot(SnapshotRequest{screenshot:false,element_tree:true},Cancellation::new(),TIME).is_err());
 }
@@ -183,4 +199,57 @@ fn cross_session_review_and_active_revocation_do_not_dispatch(){
     let deadline=Instant::now()+TIME;
     while broker.discover(Cancellation::new(),TIME).is_err(){assert!(Instant::now()<deadline);std::thread::sleep(Duration::from_millis(5));}
     assert_eq!(f.effects.load(Ordering::Acquire),0);
+}
+
+#[test]
+fn disclosure_is_separately_reviewed_stale_cancelled_and_cross_session_denied(){
+    let f=Arc::new(Fixture::default());let broker=CuaBroker::new(f.clone());
+    let a=session(&broker,caps());let b=session(&broker,caps());
+    let old=a.prepare_disclosure(snap(&a)).unwrap();
+    let new=snap(&a);
+    assert!(a.approve_disclosure(old,true,Cancellation::new()).is_err());
+    assert!(b.prepare_disclosure(new).is_err());
+    let wrong=a.prepare_disclosure(snap(&a)).unwrap();
+    assert!(b.approve_disclosure(wrong,true,Cancellation::new()).is_err());
+    let denied=a.prepare_disclosure(snap(&a)).unwrap();
+    assert!(a.approve_disclosure(denied,false,Cancellation::new()).is_err());
+    let cancelled=a.prepare_disclosure(snap(&a)).unwrap();let cancel=Cancellation::new();cancel.cancel();
+    assert!(a.approve_disclosure(cancelled,true,cancel).is_err());
+    let local=snap(&a);let generation=local.generation();let digest=local.digest().to_owned();
+    let action=a.prepare_action(generation,click(&local)).unwrap();
+    let disclosure=a.prepare_disclosure(local).unwrap();
+    let disclosed=a.approve_disclosure(disclosure,true,Cancellation::new()).unwrap();
+    assert_eq!(disclosed.digest,digest);
+    assert_eq!(f.effects.load(Ordering::Acquire),0); // disclosure isn't action approval
+    assert_eq!(a.approve_action(action,false,Cancellation::new(),TIME).unwrap(),ActionOutcome::Denied);
+    let revoked=a.prepare_disclosure(snap(&a)).unwrap();a.revoke();
+    assert!(a.approve_disclosure(revoked,true,Cancellation::new()).is_err());
+}
+#[test]
+fn picker_lease_raii_is_once_only_and_blocked_cleanup_never_blocks_owner(){
+    let f=Arc::new(Fixture::default());let broker=CuaBroker::new(f.clone());
+    // Unselected picker, denied review and approved session each own a
+    // distinct native selection lease, even though fixture window matches.
+    let discovery=broker.discover(Cancellation::new(),TIME).unwrap();
+    drop(discovery);
+    let discovery=broker.discover(Cancellation::new(),TIME).unwrap();
+    let id=discovery.surfaces()[0].id.clone();
+    let review=broker.prepare_session(discovery,&id,caps()).unwrap();
+    assert!(broker.approve_session(review,false,Cancellation::new(),TIME).is_err());
+    let deadline=Instant::now()+TIME;
+    while f.released.load(Ordering::Acquire)!=2{assert!(Instant::now()<deadline);std::thread::sleep(Duration::from_millis(2));}
+    let s=session(&broker,caps());
+    assert_eq!(f.leases.lock().unwrap().len(),1); // transferred, not prematurely retired
+    f.slow_cleanup.store(true,Ordering::Release);
+    let start=Instant::now();s.revoke();s.revoke();drop(s);
+    let elapsed=start.elapsed();
+    let deadline=Instant::now()+TIME;
+    while !f.cleanup_entered.load(Ordering::Acquire)&&Instant::now()<deadline{std::thread::sleep(Duration::from_millis(2));}
+    let entered=f.cleanup_entered.load(Ordering::Acquire);
+    // Unblock native cleanup even if an assertion would fail.
+    {let mut release=f.cleanup_release.lock().unwrap();*release=true;f.cleanup_wake.notify_all();}
+    assert!(entered&&elapsed<Duration::from_millis(200));
+    let deadline=Instant::now()+TIME;
+    while f.released.load(Ordering::Acquire)!=3{assert!(Instant::now()<deadline);std::thread::sleep(Duration::from_millis(2));}
+    assert!(f.leases.lock().unwrap().is_empty());
 }

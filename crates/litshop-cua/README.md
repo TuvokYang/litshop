@@ -11,7 +11,7 @@ are false. No ACP or MCP tool is registered by the common crate.
 - Session review binds a selected surface and separate screenshot, accessibility
   tree, click, set-text and scroll ceilings. Action ceilings require element-tree
   access. Neither session review nor a read grants permission to act.
-- Snapshots are bounded, generation-tagged untrusted data. Accessibility
+- Snapshots are bounded, generation-tagged **owner-local** untrusted data, not automatically disclosed. A separate one-shot exact snapshot disclosure review (current generation/digest, actual pixels/text, no implicit permission) is required before a serializable result. Accessibility
   elements use opaque snapshot-specific UUIDs; PNGs are dimension/size-checked,
   fully decoded and canonically re-encoded without native ancillary metadata.
 - An action requires immutable preview of target, exact argument, surface and
@@ -24,6 +24,7 @@ are false. No ACP or MCP tool is registered by the common crate.
   The sole per-broker worker gate stays busy until a backend truly returns;
   caller timeout cannot spawn a second competing call. An uncertain effect
   revokes the session and must not be retried automatically.
+- Each picker lease is distinct and released exactly once on drop/rejection/revocation by a bounded independent cleanup worker; adapters must retire the exact native lease. An unresponsive hook cannot block the owner or generate unlimited picker leases. Native cleanup is not assumed complete before the adapter actually acknowledges it.
 - Session revocation is one-way, expires after 30 minutes, has no persisted
   token, and invalidates all old action/snapshot authority. Separate picker
   and action reviews expire after two minutes.

@@ -96,6 +96,6 @@ pub(crate) fn digest(session_id:&str,generation:u64,shot:&Option<Screenshot>,ele
     let mut hash=Sha256::new();hash.update(b"litshop-cua-snapshot-v1\0");
     hash.update(session_id.as_bytes());hash.update(generation.to_be_bytes());
     if let Some(shot)=shot{hash.update([1]);hash.update(shot.sha256.as_bytes());}else{hash.update([0]);}
-    hash.update(serde_json::to_vec(elements)?);
+    hash.update(serde_json::to_vec(&elements.iter().map(WireElement::from).collect::<Vec<_>>())?);
     Ok(format!("{:x}",hash.finalize()))
 }
