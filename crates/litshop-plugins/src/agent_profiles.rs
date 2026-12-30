@@ -212,7 +212,7 @@ fn looks_like_secret(arg: &str) -> bool {
         || a.split_once("://").is_some_and(|(_,r)|r.split('/').next().is_some_and(|authority|authority.contains('@')))
 }
 impl AgentProfile {
-    pub(crate) fn is_agy(&self)->bool{
+    pub fn is_agy(&self)->bool{
         self.managed_pin.as_ref().is_some_and(|p|p.kind==crate::agent_catalog::AgentKind::Antigravity)
             ||self.program.file_stem().and_then(|n|n.to_str()).is_some_and(|n|n.eq_ignore_ascii_case("agy"))
     }
