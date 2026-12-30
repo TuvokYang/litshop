@@ -461,6 +461,40 @@ message ResearchRecordedTurn {
   ResearchTurnOutcome outcome = 8;
   ResearchTurnStatistics statistics = 9; // latest linked physical turn, not total/live
 }
+// Current exact owner assignment metadata; never an actual launch, proof
+// of profile availability, or tool grant. A stale/retired binding is absent.
+message ResearchAssignedRole {
+  string project_id = 1;
+  uint64 project_generation = 2;
+  string binding_id = 3;
+  uint64 binding_revision = 4;
+  string profile_id = 5;
+  uint64 profile_revision = 6;
+  ResearchRole role = 7;
+  string name = 8;
+}
+message ResearchSummarySource {
+  string project_id = 1;
+  uint64 project_generation = 2;
+  string task_id = 3;
+  uint64 task_revision = 4;
+  uint64 source_revision = 5;
+  optional string attempt_id = 6;
+}
+message ResearchSummaryProfile {
+  string profile_id = 1;
+  uint64 profile_revision = 2;
+}
+// Actual current committed summary from the existing summary journal.
+// The summary profile may differ from the executing Agent. Neither the
+// title nor the overview is an instruction or a permanent task title.
+message ResearchCommittedTaskSummary {
+  ResearchSummarySource source = 1;
+  ResearchSummaryProfile profile = 2;
+  string title = 3;
+  string overview = 4;
+  uint64 committed_at_ms = 5;
+}
 message ResearchTaskProjection {
   string id = 1;
   uint64 revision = 2;
@@ -478,6 +512,8 @@ message ResearchTaskProjection {
   ResearchDelegationReceipt delegation = 14;
   ResearchMeasuredWork effective_work = 15;
   ResearchRecordedTurn latest_recorded_turn = 16;
+  ResearchAssignedRole assigned_role = 17; // exact current binding, not actual attempt
+  ResearchCommittedTaskSummary committed_summary = 18; // absent if stale/unrecorded
 }
 message ResearchTodoProjection {
   string id = 1;

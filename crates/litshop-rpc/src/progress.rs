@@ -111,6 +111,20 @@ fn agent(p:domain::AgentReceipt)->ResearchAgentReceipt{
         role:p.role.map(|r|ResearchRoleReceipt{project_id:r.project_id,project_generation:r.project_generation,
             binding_id:r.binding_id,binding_revision:r.binding_revision,role:role(r.role),name:r.name})}
 }
+fn assigned_role(p:domain::AssignedRole)->ResearchAssignedRole{
+    ResearchAssignedRole{project_id:p.project_id,project_generation:p.project_generation,
+        binding_id:p.binding_id,binding_revision:p.binding_revision,profile_id:p.profile_id,
+        profile_revision:p.profile_revision,role:role(p.role),name:p.name}
+}
+fn committed_summary(p:domain::CommittedTaskSummary)->ResearchCommittedTaskSummary{
+    let source=p.source;
+    ResearchCommittedTaskSummary{
+        source:Some(ResearchSummarySource{project_id:source.project_id,project_generation:source.project_generation,
+            task_id:source.task_id,task_revision:source.task_revision,source_revision:source.source_revision,
+            attempt_id:source.attempt_id}),
+        profile:Some(ResearchSummaryProfile{profile_id:p.profile.profile_id,profile_revision:p.profile.profile_revision}),
+        title:p.title,overview:p.overview,committed_at_ms:p.committed_at_ms}
+}
 fn times(t:domain::TaskTimes)->ResearchTaskTimes{
     ResearchTaskTimes{created_ms:t.created_ms,updated_ms:t.updated_ms,attempt_count:t.attempt_count,
         last_run:t.last_run,claimed_ms:t.claimed_ms,started_ms:t.started_ms,ended_ms:t.ended_ms,invalidated_ms:t.invalidated_ms}
@@ -153,6 +167,7 @@ fn task(p:domain::TaskProjection)->WireResult<ResearchTaskProjection>{
         dependencies:p.dependencies,blocked_by:p.blocked_by,status:task_status(p.status),result_usable:p.result_usable,
         active_run:p.active_run,times:Some(times(p.times)),todo_progress:Some(counts(p.todo_progress)?),
         assigned_agent:p.assigned_agent.map(choice),actual_attempt_agent:p.actual_attempt_agent.map(agent),
+        assigned_role:p.assigned_role.map(assigned_role),committed_summary:p.committed_summary.map(committed_summary),
         delegation:p.delegation.map(|d|ResearchDelegationReceipt{event_revision:d.event_revision,parent_task_id:d.parent_task_id,parent_attempt_id:d.parent_attempt_id}),
         effective_work:p.effective_work.map(work),latest_recorded_turn:p.latest_recorded_turn.map(turn)})
 }
