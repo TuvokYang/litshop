@@ -94,6 +94,12 @@ impl SessionLoop {
     }
 }
 impl SessionManager{
+    /// Host-side classification, independently of the last physical ACP reply.
+    /// Never an authority to retry a mutation or declare scientific success.
+    pub fn logical_terminal(&self,id:&str)->Option<LoopTerminal>{
+        let s=self.entries.get(id)?.shared.lock().ok()?;
+        s.logical.machine.as_ref()?.terminal().cloned()
+    }
     pub fn xml_pending_call(&self,id:&str,turn:u64)->Option<XmlToolCall>{
         let s=self.entries.get(id)?.shared.lock().ok()?;
         let(t,c)=s.logical.review.as_ref()?;(t.turn()==turn).then(||c.clone())

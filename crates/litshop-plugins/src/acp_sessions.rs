@@ -381,7 +381,7 @@ impl State{
             let ok=r.queue_may_advance && !self.cancel_requested && !self.status.transcript_persist_failed && self.logical.authorized()
                 && self.logical.config_current(self.status.config_revision);
             self.logical.boundary=ok.then_some(last);
-            let state=if ok{QueueEntryState::Completed{turn:last}}else if matches!(r.reason,TerminalReason::Interrupted|TerminalReason::LocalReferenceCommitted){QueueEntryState::Uncertain{turn:last}}else{QueueEntryState::Stopped{turn:last}};
+            let state=if ok{QueueEntryState::Completed{turn:last}}else if matches!(r.reason,TerminalReason::Interrupted){QueueEntryState::Uncertain{turn:last}}else{QueueEntryState::Stopped{turn:last}};
             if let Some(q)=self.queue.as_mut(){if q.finish_logical(first,last,state,ok).is_err(){self.status.runtime_error=Some("Logical queue receipt unavailable".into());}}
             self.runtime_changed();
         }

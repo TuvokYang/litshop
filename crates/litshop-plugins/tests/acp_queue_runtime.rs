@@ -142,7 +142,7 @@ fn close(m:&mut SessionManager,id:&str){
  let q=m.dispatch_queued_after(id,t,&scope).unwrap().unwrap();complete(&m,id,q.turn);
  let snapshot=m.queue_status(id).unwrap();assert_eq!(snapshot.entries[0].id,a.id);
  assert_eq!(snapshot.entries[0].state,QueueEntryState::Dispatching{turn:q.turn});
- assert!(m.dispatch_queued_after(id,q.turn,&scope).unwrap().is_none());
+ assert!(m.dispatch_queued_after(id,q.turn,&scope).unwrap().is_none());assert!(m.logical_terminal(id).is_none());
  let call=m.xml_pending_call(id,q.turn).unwrap();let mut tamper=call.clone();tamper.id="other".into();
  assert!(m.xml_authorize_tool(id,&tamper).is_err());let effect=m.xml_authorize_tool(id,&call).unwrap();
  assert!(m.xml_authorize_tool(id,&call).is_err());assert!(effect.guard().guard_current());
@@ -150,7 +150,7 @@ fn close(m:&mut SessionManager,id:&str){
  assert!(m.send_xml_continuation(id,q.turn,"changed","result".into(),true).is_err());
  assert!(m.send_xml_continuation(id,q.turn,&wire,"result".into(),false).is_err());
  let t=m.send_xml_continuation(id,q.turn,&wire,"result".into(),true).unwrap();complete(&m,id,t);
- assert_eq!(m.last_turn(id).unwrap().result.text,"XML final");let snapshot=m.queue_status(id).unwrap();
+ assert_eq!(m.last_turn(id).unwrap().result.text,"XML final");let receipt=m.logical_terminal(id).unwrap();assert_eq!(receipt.initial_turn,Some(q.turn));assert_eq!(receipt.final_turn,Some(t));assert_eq!(receipt.provider_rounds,2);let snapshot=m.queue_status(id).unwrap();
  assert_eq!(snapshot.entries.len(),1);assert_eq!(snapshot.entries[0].id,b.id);assert_eq!(snapshot.entries[0].after_turn,t);
  let tail=m.dispatch_queued_after(id,t,&scope).unwrap().unwrap();assert_eq!(tail.entry_id,b.id);complete(&m,id,tail.turn);close(&mut m,id);
 }
@@ -214,6 +214,7 @@ fn close(m:&mut SessionManager,id:&str){
      wait(&m,id,|s|s.phase==SessionPhase::Ready);m.configure_queue(id,&root.path().join("queues"),scope.clone()).unwrap();
      let t=m.send(id,request.into(),true).unwrap();m.enqueue_after(id,t,"never sent".into(),"next".into(),true).unwrap();complete(&m,id,t);
      assert_eq!(m.last_turn(id).unwrap().result.stop_reason,"end_turn");
+     assert_eq!(m.logical_terminal(id).unwrap().reason,if id=="blocked"{litshop_plugins::agent_loop::TerminalReason::Blocked}else{litshop_plugins::agent_loop::TerminalReason::Failed});
      assert!(!m.can_dispatch_after(id,t));assert!(m.queue_status(id).unwrap().paused);
      assert!(m.dispatch_queued_after(id,t,&scope).unwrap().is_none());close(&mut m,id);
  }
