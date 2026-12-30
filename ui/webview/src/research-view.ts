@@ -1,4 +1,4 @@
-import {decodeHostMessage,formatTokens,formatBalance,toolbarStatistics,isWorkspaceFileRef,visibleArtifactActions,type ArtifactRef,type Command,type ResearchHost,type ResearchSnapshot,type ChoiceGroup,type TodoRow,type Statistics,type Role,type TaskState,type ProgressCounts,type ProgressTimes,type EffectiveWork,type RecordedTurn,type ActualAgent,type ProgressTaskRow,type ToolCounts} from './contracts.js';
+import {decodeHostMessage,formatTokens,formatBalance,toolbarStatistics,progressLabels,isWorkspaceFileRef,visibleArtifactActions,type ArtifactRef,type Command,type ResearchHost,type ResearchSnapshot,type ChoiceGroup,type TodoRow,type Statistics,type Role,type TaskState,type ProgressCounts,type ProgressTimes,type EffectiveWork,type RecordedTurn,type ActualAgent,type ProgressTaskRow,type ToolCounts} from './contracts.js';
 const el=<K extends keyof HTMLElementTagNameMap>(tag:K,cls='',text?:string):HTMLElementTagNameMap[K]=>{
   const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n;
 };
@@ -46,7 +46,7 @@ export class ResearchView {
   private todoOverlay(s:ResearchSnapshot,inline=false){
     const box=el('div',inline?'todo-content progress-inline':'todo-content progress-overlay');box.setAttribute('role','region');box.setAttribute('aria-label','研究进度');
     const table=el('table','progress-table');const head=el('thead');const tr=el('tr');
-    for(const h of ['事项','开始','结束',...(s.progress?['失效','墙钟','有效工作']:['耗时']),'轮次','工具'])tr.append(el('th','',h));head.append(tr);table.append(head);
+    const l=progressLabels(s.locale);for(const h of [l.item,l.start,l.end,...(s.progress?[l.invalidated,l.elapsed,l.work]:[l.duration]),l.turns,l.tools])tr.append(el('th','',h));head.append(tr);table.append(head);
     const body=el('tbody');
     for(const item of s.todos){
       const row=el('tr','todo-'+item.status);const title=el('td');const label=el('span','progress-label');
@@ -64,13 +64,13 @@ export class ResearchView {
     const box=el('div','projection-meta');box.append(el('span','projection-status status-'+status,taskStates[status]));
     if(agent){if(agent.role){const g=this.glyph('agent-'+agent.role);g.title=roleNames[agent.role];box.append(g)}this.appendMetric(box,'',agent.name+(agent.roleName?' · '+agent.roleName:''))}
     if(times){for(const [k,label] of [['claimedMs','领取'],['startedMs','开始'],['endedMs','结束'],['invalidatedMs','失效']] as const){const ms=times[k];if(ms!==undefined)this.appendMetric(box,label,fullTime(ms))}if(times.attemptCount!==undefined)this.appendMetric(box,'尝试',String(times.attemptCount))}
-    if(work?.measuredMs!==undefined){const row=el('span','projection-metric');row.title='已观测的本地工具区间之并集，不含未测得的 Agent 时间';row.append(el('span','projection-label','有效工作'),el('span','',this.workText(work)));box.append(row)}
+    if(work?.measuredMs!==undefined){const row=el('span','projection-metric');row.title='已观测的本地工具区间之并集，不含未测得的 Agent 时间';row.append(el('span','projection-label',progressLabels(this.snapshot?.locale).work),el('span','',this.workText(work)));box.append(row)}
     if(resultUsable!==undefined)this.appendMetric(box,'结果',resultUsable?'可用':'不可用');return box;
   }
   private turnMeta(turn?:RecordedTurn){
     if(!turn)return undefined;const box=el('div','projection-turn');const top=el('div','projection-meta');
     const statuses={completed:'完成',cancelled:'取消',failed:'失败',interrupted:'中断'};const bases={provider_turn:'供应商单轮',observed_model_calls:'观测模型调用',legacy_response_unknown_scope:'旧记录（范围未知）',unreported:'未报告'};
-    top.append(el('span','projection-label','最近记录轮次 '+turn.turn+' · '+statuses[turn.outcome]));this.appendMetric(top,'开始',fullTime(turn.startedMs));this.appendMetric(top,'结束',fullTime(turn.endedMs));this.appendMetric(top,'墙钟',duration(turn.elapsedMs));this.appendMetric(top,'模型调用',String(turn.observedModelCalls));box.append(top);
+    top.append(el('span','projection-label','最近记录轮次 '+turn.turn+' · '+statuses[turn.outcome]));this.appendMetric(top,'开始',fullTime(turn.startedMs));this.appendMetric(top,'结束',fullTime(turn.endedMs));this.appendMetric(top,progressLabels(this.snapshot?.locale).elapsed,duration(turn.elapsedMs));this.appendMetric(top,'模型调用',String(turn.observedModelCalls));box.append(top);
     const metrics=el('div','projection-meta');const st=turn.stats;
     this.appendMetric(metrics,'Token 口径',bases[turn.tokenBasis]);
     if(turn.inputTotal!==undefined)this.appendMetric(metrics,'Input',formatTokens(turn.inputTotal));
@@ -90,7 +90,7 @@ export class ResearchView {
        if(task.blockedBy?.length){const labels=task.blockedBy.map(id=>byId.get(id)?.title??id);row.append(el('small','projection-label','等待 '+labels.join('，')))}const t=this.turnMeta(task.latestTurn);if(t)row.append(t);tree.append(row);for(const child of tasks.filter(t=>t.parentId===task.id))emit(child)};
       for(const task of tasks)if(!task.parentId||!byId.has(task.parentId))emit(task);for(const task of tasks)emit(task);section.append(tree);if(p.hasMoreTasks)section.append(el('small','projection-more','仅显示已加载任务'));
     }else section.append(this.taskMeta(s.status,p.times,p.actualAgent,p.effectiveWork));
-    const todo=el('div','projection-section-title');todo.append(el('span','','事项'),this.countLabel(p.todoCounts));section.append(todo);if(s.todos.length)section.append(this.todoOverlay(s,true));
+    const todo=el('div','projection-section-title');todo.append(el('span','',progressLabels(s.locale).table),this.countLabel(p.todoCounts));section.append(todo);if(s.todos.length)section.append(this.todoOverlay(s,true));
     if(!s.todos.length&&p.hasMoreTodos)section.append(el('small','projection-more','事项未加载'));
     if(p.selection==='task'){
       const top=this.turnMeta(p.latestTurn);if(top)section.append(top);

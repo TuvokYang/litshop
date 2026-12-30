@@ -173,3 +173,11 @@ export function toolbarStatistics(stats:Statistics,locale:'zh-CN'|'en-US'='zh-CN
   if(stats.currentTps!==undefined)bits.push((en?'Speed ':'速度 ')+stats.currentTps.toFixed(2)+' TPS');
   return bits.join(' · ');
 }
+
+// Display terms only; elapsed wall duration remains distinct from measured
+// effective work. Unknown work is never inferred from elapsed duration.
+export function progressLabels(locale:'zh-CN'|'en-US'='zh-CN'){
+ return locale==='en-US'
+  ? {table:'Progress table',item:'Item',start:'Start',end:'End',invalidated:'Invalidated',elapsed:'Elapsed',work:'Work time',duration:'Duration',turns:'Turns',tools:'Tools'}
+  : {table:'进度表',item:'事项',start:'开始',end:'结束',invalidated:'失效',elapsed:'历时',work:'工作时间',duration:'耗时',turns:'轮次',tools:'工具'};
+}
