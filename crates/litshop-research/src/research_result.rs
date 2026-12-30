@@ -288,6 +288,19 @@ impl ResearchArchiveReview{
         Ok(Self{origin:project.clone(),project:p,dashboard,workspace,stage,preview})
     }
     pub fn preview(&self)->&ArchivePreview{&self.preview}
+    /// Owner-local preview of an exact selected file in the staged review.
+    /// Revalidate the same handle-relative bytes against the original hash.
+    /// No arbitrary workspace path or unselected sibling is disclosed.
+    pub(crate) fn review_selected_file(&self,relative:&str,approved:bool,current:&dyn Fn()->bool)->Result<Vec<u8>>{
+        ensure!(approved&&current(),"Explicit selected evidence review required");
+        let path=reviewed_path(relative)?;
+        let selected=self.preview.contents.files.iter().find(|f|f.path==path.as_str()).context("File was not selected for this archive review")?;
+        self.workspace.check_current()?;
+        let (bytes,digest)=read_exact(&self.workspace,&path,current)?;
+        ensure!(digest==selected.sha256&&bytes.len() as u64==selected.size&&current(),"Selected evidence changed; review again");
+        self.workspace.check_current()?;
+        Ok(bytes)
+    }
     /// Consumes the private reviewed stage. A failed or denied publication is
     /// not silently retried; caller retains the preview unit ID and inspects
     /// Core recovery if the canonical rename may already have committed.

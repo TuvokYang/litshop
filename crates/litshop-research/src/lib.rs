@@ -20,6 +20,7 @@ pub mod study_workspace;
 pub mod study_workspace_tools;
 pub mod workspace_artifact;
 pub mod research_result;
+pub mod research_result_service;
 pub mod execution_availability;
 use tool_runtime::{ToolId,ToolSelection,LiteratureInvocation};
 mod scope;
