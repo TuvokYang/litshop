@@ -103,7 +103,7 @@ impl StudyWorkspaceToolId {
     }
 }
 fn path_schema() -> Value {
-    json!({"type":"string","minLength":1,"maxLength":1024})
+    json!({"type":"string","minLength":1,"maxLength":1024,"description":"Workspace-relative path with / separators; never an absolute path, drive, UNC, backslash or .. component."})
 }
 fn uuid_schema() -> Value {
     json!({"type":"string","minLength":36,"maxLength":36,

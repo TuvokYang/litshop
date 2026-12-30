@@ -377,6 +377,10 @@ impl LoopMachine {
         let call=n.call.clone();let turn=p.turn;n.permit.invalidate();
         let reply=match result{
             ToolResult::Returned(value)=>{
+                if crate::workspace_wire::is_workspace_tool(&call.name)&&
+                    crate::workspace_wire::validate_result(&call.name,&call.arguments,&value).is_err(){
+                    return Ok(self.stop(TerminalReason::Interrupted));
+                }
                 self.record_receipt(&call,&value)?;
                 let bytes=serde_json::to_vec(&value)?.len();
                 if bytes>2*1024*1024||!self.add_bytes(bytes){return Ok(self.stop(TerminalReason::BudgetExceeded));}
@@ -434,6 +438,10 @@ impl LoopMachine {
             ToolResult::Denied=>return Ok(self.finish(TerminalReason::Denied)),
             ToolResult::Uncertain=>return Ok(self.stop(TerminalReason::Interrupted)),
         };
+        if crate::workspace_wire::is_workspace_tool(&call.name)&&
+            crate::workspace_wire::validate_result(&call.name,&call.arguments,&value).is_err(){
+            return Ok(self.stop(TerminalReason::Interrupted));
+        }
         self.record_receipt(&call,&value)?;
         if self.local_reference_committed{return Ok(self.stop(TerminalReason::LocalReferenceCommitted));}
         let bytes=serde_json::to_vec(&value)?.len();
@@ -577,6 +585,38 @@ mod tests {
         let mut effects=event(m,n,LoopEvent::NativeResult{ticket:permit.token().clone(),result});
         let LoopEffect::ReplyNative{permit,reply}=effects.remove(0)else{panic!()};
         permit.claim_native_reply(&reply).unwrap();permit
+    }
+    #[test]
+    fn malformed_workspace_result_never_disclosed_or_completes_queue(){
+        for protocol in [LoopProtocol::Native,LoopProtocol::Xml]{
+            let (mut m,n)=machine(protocol,&["write_workspace_file"],LoopPolicy::default());
+            start(&mut m,n,StartOrigin::OwnerReviewed);
+            let call=call("write_workspace_file","edit",json!({"path":"result.txt","expected_sha256":"missing","encoding":"utf8","data":"evidence"}));
+            let permit=match protocol{
+                LoopProtocol::Native=>{
+                    let mut effects=event(&mut m,n,LoopEvent::NativeTool{turn:1,call:call.clone()});
+                    let LoopEffect::PermitNativeTool{permit,..}=effects.remove(0)else{panic!()};permit.claim_tool(&call).unwrap();permit
+                }
+                LoopProtocol::Xml=>{
+                    let mut effects=provider(&mut m,n,1,xml_call(&call.id,&call.name,&call.arguments));
+                    let LoopEffect::ReviewXmlTool{ticket,..}=effects.remove(0)else{panic!()};
+                    execute(&mut m,n,ticket)
+                }
+                _=>unreachable!(),
+            };
+            let result=ToolResult::Returned(json!({"committed":true,"workspace_root":"/private-root-sentinel"}));
+            let effects=event(&mut m,n,match protocol{
+                LoopProtocol::Native=>LoopEvent::NativeResult{ticket:permit.token().clone(),result},
+                LoopProtocol::Xml=>LoopEvent::XmlResult{ticket:permit.token().clone(),result},
+                _=>unreachable!(),
+            });
+            // The write might have committed. Do not publish a fabricated
+            // redacted receipt, advance the queue or replay it as a denial.
+            assert!(effects.iter().any(|e|matches!(e,LoopEffect::StopWorker)));
+            assert!(!effects.iter().any(|e|matches!(e,LoopEffect::ReviewXmlResult{..}|LoopEffect::ReplyNative{..}|LoopEffect::DispatchProvider{..})));
+            event(&mut m,n,LoopEvent::StopAcknowledged{uncertain:true});
+            let t=m.terminal().unwrap();assert_eq!(t.reason,TerminalReason::Interrupted);assert!(!t.queue_may_advance);
+        }
     }
     #[test]
     fn native_completion_report_is_proposal_until_actual_provider_terminal(){
