@@ -219,3 +219,34 @@ fn close(m:&mut SessionManager,id:&str){
      assert!(m.dispatch_queued_after(id,t,&scope).unwrap().is_none());close(&mut m,id);
  }
 }
+
+#[test]fn actual_typed_prompt_capability_and_exact_durable_queue_snapshot(){
+ use litshop_plugins::prompt_content::PromptAttachment;
+ let root=tempfile::tempdir().unwrap();let mut m=SessionManager::new();let id="content-proof";let scope=QueueScope::default();
+ let mut profile=profile();profile.args=vec!["--prompt-attachments".into()];
+ let contents=||vec![
+  PromptAttachment::Text{name:"Paste.txt".into(),text:"Exact 中文 text\nsecond line".into()},
+  PromptAttachment::Image{name:"Figure.png".into(),mime:"image/png".into(),data_base64:"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a5n0AAAAASUVORK5CYII=".into()},
+  PromptAttachment::Pdf{name:"Paper.pdf".into(),data_base64:"JVBERi0xLjcK".into()},
+ ];
+ m.open_new(id.into(),profile.review().unwrap(),vec![],true,|_|None).unwrap();
+ wait(&m,id,|s|s.phase==SessionPhase::Ready);
+ let caps=m.attachment_capabilities(id).unwrap();assert!(caps.image&&caps.embedded_resource&&caps.text);
+ assert!(m.send_with_attachments(id,"typed-proof".into(),"reviewed".into(),contents(),false).is_err());
+ let t=m.send_with_attachments(id,"typed-proof".into(),"Reviewed attachments".into(),contents(),true).unwrap();complete(&m,id,t);
+ assert_eq!(m.last_turn(id).unwrap().result.text,"ACK:typed-proof");
+ assert_eq!(m.last_turn(id).unwrap().user_text,"Reviewed attachments");
+ m.configure_queue(id,&root.path().join("queues"),scope.clone()).unwrap();
+ let initial=m.send(id,"initial".into(),true).unwrap();
+ let q=m.enqueue_with_attachments(id,initial,"typed-proof".into(),"Queued attachments".into(),contents(),true).unwrap();
+ assert_eq!(q.attachments.len(),3);complete(&m,id,initial);
+ let d=m.dispatch_queued_after(id,initial,&scope).unwrap().unwrap();assert_eq!(q.id,d.entry_id);assert_eq!(q.attachments,d.attachments);
+ complete(&m,id,d.turn);assert_eq!(m.last_turn(id).unwrap().result.text,"ACK:typed-proof");close(&mut m,id);
+ // Baseline provider did not advertise image or embedded resources. Never
+ // change the prompt silently or consume a physical turn on refusal.
+ profile.args=vec!["--queue-proof".into()];m.open_new("unsupported".into(),profile.review().unwrap(),vec![],true,|_|None).unwrap();
+ wait(&m,"unsupported",|s|s.phase==SessionPhase::Ready);
+ assert!(m.send_with_attachments("unsupported","typed-proof".into(),"reviewed".into(),contents(),true).is_err());
+ assert_eq!(m.status("unsupported").unwrap().completed_turn,None);
+ close(&mut m,"unsupported");
+}

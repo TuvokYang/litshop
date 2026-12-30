@@ -307,7 +307,7 @@ impl LoopMachine {
         }
         match event {
             LoopEvent::Start{turn,origin,input_sha256,input_bytes}=>{
-                ensure!(matches!(self.state,State::Idle)&&turn>0&&sha(&input_sha256)&&input_bytes>0&&input_bytes<=512*1024,"Invalid reviewed initial turn");
+                ensure!(matches!(self.state,State::Idle)&&turn>0&&sha(&input_sha256)&&input_bytes>0&&input_bytes<=crate::prompt_content::MAX_TYPED_PROMPT_BYTES,"Invalid reviewed initial turn");
                 if let StartOrigin::QueueReviewed{entry_id}=&origin{ensure!(uuid(entry_id)&&self.binding.task_attempt.is_none(),"Queue origin must be independently reviewed ordinary request");}
                 self.initial_turn=Some(turn);self.origin=Some(origin);
                 if !self.add_bytes(input_bytes){return Ok(self.finish(TerminalReason::BudgetExceeded));}
