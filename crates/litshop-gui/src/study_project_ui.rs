@@ -127,6 +127,11 @@ pub(super) enum AgentRoleOp{
     Retire{id:String},
 }
 impl ProjectUi {
+    pub(super) fn entry(research:bool)->Self{Self{open:research,..Self::default()}}
+    pub(super) fn select_chat_parent(&mut self,library:&Path,owner:&project_review::ProjectBinding)->Result<()>{
+        anyhow::ensure!(self.contains_sidebar_project(owner),i18n::text("study.not-found"));
+        self.select(library.to_path_buf(),owner.root.clone())
+    }
     /// Identity matching for presentation only. Generation changes do not
     /// move an old conversation to another project or renew its grants.
     pub(super) fn contains_sidebar_project(&self,binding:&project_review::ProjectBinding)->bool{

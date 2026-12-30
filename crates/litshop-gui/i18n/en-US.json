@@ -9970,6 +9970,26 @@
     "compact": "Turn",
     "full": "Turn"
   },
+  "agent.history.project-cwd": {
+    "compact": "Folder",
+    "full": "Research agents use a temporary or verified managed folder. Remove the fixed working folder from this profile."
+  },
+  "agent.chat.close-unsaved": {
+    "compact": "Unsaved",
+    "full": "A research conversation could not be saved. Close without these unsaved changes?"
+  },
+  "agent.chat.file-readonly": {
+    "compact": "File",
+    "full": "File a read-only copy under the selected research project"
+  },
+  "agent.chat.move-idle": {
+    "compact": "Wait",
+    "full": "Disconnect the agent and finish or remove pending input before moving this conversation."
+  },
+  "agent.history.project-readonly": {
+    "compact": "Read-only",
+    "full": "This history does not belong to this research project. Open it read-only."
+  },
   "agent.archive.project": {
     "compact": "Project",
     "full": "Project"

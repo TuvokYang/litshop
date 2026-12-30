@@ -63,6 +63,8 @@ impl SessionBinding{
         Ok(())
     }
 }
+/// Globally stable across windows and process restarts, unlike a UI sequence number.
+pub fn new_conversation_id()->String{uuid::Uuid::new_v4().to_string()}
 const HISTORY_FORMAT:u32=2;
 const MANAGED_HISTORY_FORMAT:u32=3;
 #[derive(Debug,Clone,Copy,PartialEq,Eq)]
@@ -86,11 +88,18 @@ pub struct SavedTurn{pub turn:u64,pub user_text:String,pub result:PromptResult}
 #[serde(deny_unknown_fields)]
 pub struct SavedConversation{
     pub format:u32,pub local_id:String,pub binding:SessionBinding,pub remote_id:String,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub project_scope:Option<TranscriptScope>,
     pub truncated:bool,pub turns:Vec<SavedTurn>,
 }
 impl SavedConversation{
+    /// A portable file is never tool authority. Legacy unfiled and task
+    /// records remain readable/exportable, not resumable in an ordinary chat.
+    pub fn can_resume_in_project(&self,project:&str)->bool{
+        self.project_scope.as_ref().is_some_and(|s|s.project_id.as_deref()==Some(project)&&s.task_id.is_none())
+    }
     fn validate(&self)->Result<()>{
-        self.binding.validate()?;
+        self.binding.validate()?;if let Some(scope)=&self.project_scope{scope.validate()?;}
         ensure!(matches!(self.format,1|HISTORY_FORMAT|MANAGED_HISTORY_FORMAT)&&valid_id(&self.local_id)&&!self.remote_id.is_empty()&&self.remote_id.len()<=1024&&!self.remote_id.chars().any(char::is_control),"invalid saved conversation");
         // Legacy files may be read/re-exported, but cannot invent v2 proof.
         ensure!(self.format!=1||self.binding.cwd_fingerprint.is_none(),"invalid legacy working directory proof");
@@ -1270,7 +1279,7 @@ impl SessionManager{
     pub fn last_turn(&self,id:&str)->Option<SavedTurn>{self.entries.get(id).and_then(|e|e.shared.lock().unwrap().last_turn.clone())}
     pub fn history(&self,id:&str)->Result<SavedConversation>{
         let e=self.entries.get(id).context("unknown conversation")?;let s=e.shared.lock().unwrap();
-        let out=SavedConversation{format:if s.status.binding.managed.is_some(){MANAGED_HISTORY_FORMAT}else{HISTORY_FORMAT},local_id:id.into(),binding:s.status.binding.clone(),remote_id:s.status.remote_id.clone().context("session not attached")?,truncated:s.history_truncated,turns:s.history.iter().cloned().collect()};
+        let out=SavedConversation{format:if s.status.binding.managed.is_some(){MANAGED_HISTORY_FORMAT}else{HISTORY_FORMAT},local_id:id.into(),binding:s.status.binding.clone(),remote_id:s.status.remote_id.clone().context("session not attached")?,project_scope:s.transcript_scope.clone(),truncated:s.history_truncated,turns:s.history.iter().cloned().collect()};
         out.validate()?;Ok(out)
     }
 }

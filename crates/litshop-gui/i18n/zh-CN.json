@@ -9970,6 +9970,26 @@
     "compact": "轮次",
     "full": "轮次"
   },
+  "agent.history.project-cwd": {
+    "compact": "目录",
+    "full": "研究 Agent 只使用临时目录或已验证的托管目录。请先清除这个配置中的固定工作目录。"
+  },
+  "agent.chat.close-unsaved": {
+    "compact": "未存",
+    "full": "有研究对话未能保存。要放弃未保存的更改并关闭吗？"
+  },
+  "agent.chat.file-readonly": {
+    "compact": "归档",
+    "full": "在所选研究项目中归档只读副本"
+  },
+  "agent.chat.move-idle": {
+    "compact": "稍候",
+    "full": "请先断开 Agent，并处理排队输入，再移动对话。"
+  },
+  "agent.history.project-readonly": {
+    "compact": "只读",
+    "full": "这份历史不属于当前研究项目，可只读打开。"
+  },
   "agent.archive.project": {
     "compact": "项目",
     "full": "项目"

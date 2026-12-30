@@ -117,7 +117,7 @@ fn readonly_current(id:&'static str,icon:&'static str,label:&'static str,value:&
 /// sidebar and shell dimensions are subtracted before the composer width cap.
 pub(super) fn composer_is_compact(viewport:f32,embedded:bool,floating:bool,sidebar_collapsed:bool)->bool{
     let sidebar=if sidebar_collapsed{0.}else if floating{142.}else{228.};
-    (viewport-if embedded{64.}else{0.}-sidebar-48.).min(800.)<600.
+    (viewport-if embedded{64.}else{0.}-sidebar-48.).min(super::CHAT_COLUMN_WIDTH)<600.
 }
 pub(super) fn composer_action(id:impl Into<gpui::ElementId>,icon:&'static str,label:i18n::ActionText,enabled:bool,compact:bool)->gpui::Stateful<Div>{
     let tip=label.full;

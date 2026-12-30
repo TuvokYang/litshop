@@ -732,7 +732,7 @@ impl AgentWindow {
         let Some(task)=self.scheduler_ui.selected_task().cloned()else{return;};
         if task.status!=TaskStatus::Pending{self.scheduler_ui.composers.remove(&task.id);return;}
         if self.scheduler_ui.composers.get(&task.id).is_none_or(|c|c.revision!=task.revision){
-            let input=cx.new(|cx|InputState::new(window,cx).auto_grow(5,11).placeholder(i18n::text("agent.message")).default_value(task.prompt.clone()));
+            let input=cx.new(|cx|InputState::new(window,cx).auto_grow(COMPOSER_MIN_ROWS,COMPOSER_MAX_ROWS).placeholder(i18n::text("agent.message")).default_value(task.prompt.clone()));
             let subscription=cx.observe(&input,|_,_,cx|cx.notify());
             self.scheduler_ui.composers.insert(task.id,TaskComposer{revision:task.revision,input,_subscription:subscription});
         }
@@ -1272,7 +1272,7 @@ impl AgentWindow {
                 .children((live.is_none()&&!current_archive_complete).then(||t.last_output.clone()).flatten().map(assistant_text))
                 .children((!t.blocked_by.is_empty()).then(||muted(i18n::text("study.task.blocked"))))
         };
-        div().w_full().flex().justify_center().px_3().child(div().max_w(px(800.)).w_full().min_w_0().pb_3().child(row))
+        div().w_full().flex().justify_center().px_3().child(div().max_w(px(CHAT_COLUMN_WIDTH)).w_full().min_w_0().pb_3().child(row))
     }
     fn render_task_detail(&self,t:&StudyTask,snap:&StudySnapshot,cx:&mut Context<Self>)->Div{
         let state=&self.scheduler_ui;let idle=state.idle_edit();
@@ -1308,26 +1308,25 @@ impl AgentWindow {
                 let draft=c.input.read(cx).value().to_string();
                 let ready=can_run&&!draft.trim().is_empty()&&(idle||draft==t.prompt);
                 div().w_full().flex_none().flex().flex_col().items_center().px_3().pb_3()
-                    .child(div().w_full().max_w(px(800.)).rounded_lg().border_1().border_color(rgb(ds::LINE)).bg(rgb(0xF5F5F6)).p_3().flex().flex_col()
-                        .child(div().flex().items_end().min_h(px(120.)).gap_1()
-                            .child(div().flex_1().min_w_0().child(Input::new(&c.input).appearance(false).disabled(!idle).w_full().min_h(px(120.))))
-                            .child(session_controls::composer_action("task-run","send",i18n::action("study.task.run"),ready,true).on_click(cx.listener(move|this,_,window,cx|{
-                                if ready{let r=this.submit_task_composer(false,window,cx);this.scheduler_ui.report(r);cx.notify();}
-                            }))))
+                    .child(div().w_full().max_w(px(CHAT_COLUMN_WIDTH)).rounded_lg().border_1().border_color(rgb(ds::LINE)).bg(rgb(0xF5F5F6)).p_3().flex().flex_col()
+                        .child(Input::new(&c.input).appearance(false).disabled(!idle).w_full())
                         .child(div().h(px(34.)).flex_shrink_0().flex().items_center().gap_1()
                             .child(session_controls::composer_action("task-grant-run","shield",i18n::action("study.task.grant-tools"),ready,true).on_click(cx.listener(move|this,_,window,cx|{
                                 if ready{let r=this.submit_task_composer(true,window,cx);this.scheduler_ui.report(r);cx.notify();}
+                            })))
+                            .child(div().flex_1())
+                            .child(session_controls::composer_action("task-run","send",i18n::action("study.task.run"),ready,true).on_click(cx.listener(move|this,_,window,cx|{
+                                if ready{let r=this.submit_task_composer(false,window,cx);this.scheduler_ui.report(r);cx.notify();}
                             })))))
             }))
             .children(token.as_ref().map(|run|{
                 let run=run.clone();
                 div().w_full().flex_none().flex().flex_col().items_center().px_3().pb_3()
-                    .child(div().w_full().max_w(px(800.)).rounded_lg().border_1().border_color(rgb(ds::LINE)).bg(rgb(0xF5F5F6)).p_3().flex().flex_col()
-                        .child(div().min_h(px(120.)).flex().items_end().justify_end()
+                    .child(div().w_full().max_w(px(CHAT_COLUMN_WIDTH)).rounded_lg().border_1().border_color(rgb(ds::LINE)).bg(rgb(0xF5F5F6)).p_3().flex().flex_col()
+                        .child(div().h(px(34.)).flex().items_center().justify_end()
                             .child(session_controls::composer_action("task-stop","stop",i18n::action("study.task.stop"),true,true).on_click(cx.listener(move|this,_,_,cx|{
                                 let r=this.task_cancel_active(&task_id,&run);this.scheduler_ui.report(r);cx.notify();
-                            }))))
-                        .child(div().h(px(34.)).flex_shrink_0()))
+                            })))))
             }))
 
     }
