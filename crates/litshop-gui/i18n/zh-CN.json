@@ -10507,5 +10507,7 @@
   "agent.composer.hint": {"compact": "输入", "full": "输入 @ 添加上下文，拖入文件或图片"},
   "agent.voice.start": {"compact": "语音", "full": "开始语音输入"},
   "agent.voice.stop": {"compact": "停止", "full": "结束录音并转写"},
-  "agent.attachment.files": {"compact": "附件", "full": "附件"}
+  "agent.attachment.files": {"compact": "附件", "full": "附件"},
+  "agent.paste.filename": {"compact": "文本", "full": "粘贴文本.txt"},
+  "agent.paste.limit": {"compact": "超限", "full": "粘贴文本超过 2 MiB，未保存、未截断，原剪贴板内容仍保留。"}
 }
