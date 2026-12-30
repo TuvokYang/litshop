@@ -44,6 +44,7 @@ struct StoredEntry{
     id:String,display:String,state:QueueEntryState,after_turn:u64,queued_during_turn:u64,
     prompt:String,owner:QueueOwner,
     #[serde(default,skip_serializing_if="Vec::is_empty")] attachments:Vec<PromptAttachment>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")] summaries:Vec<PromptAttachmentSummary>,
 }
 /// Owner-facing projection. Exact wire content never enters UI snapshots.
 #[derive(Clone)]
@@ -56,7 +57,7 @@ impl StoredEntry{
         // persisted display and wire payload, not this projection.
         let mut end=self.display.len().min(4096);while !self.display.is_char_boundary(end){end-=1;}
         let mut display=self.display[..end].to_owned();if end<self.display.len(){display.push('…');}
-        QueueEntry{id:self.id.clone(),display,state:self.state,after_turn:self.after_turn,queued_during_turn:self.queued_during_turn,attachments:self.attachments.iter().filter_map(|a|a.summary().ok()).collect()}
+        QueueEntry{id:self.id.clone(),display,state:self.state,after_turn:self.after_turn,queued_during_turn:self.queued_during_turn,attachments:self.summaries.clone()}
     }
 }
 impl std::fmt::Debug for QueueEntry{
@@ -93,6 +94,7 @@ fn check(snapshot:&QueueDiskSnapshot)->Result<()>{
         ensure!(valid_uuid(&e.id)&&ids.insert(e.id.as_str())&&e.owner.local_id==snapshot.owner.local_id&&e.after_turn>0&&e.queued_during_turn>0,"invalid queue identity");
         ensure!((!e.prompt.trim().is_empty()||!e.attachments.is_empty())&&e.prompt.len()<=MAX_TEXT&&!e.display.trim().is_empty()&&e.display.len()<=MAX_TEXT,"invalid queued prompt");
         if !e.attachments.is_empty(){crate::prompt_content::blocks(&e.prompt,&e.attachments,PromptCapabilities{text:true,image:true,embedded_resource:true})?;}
+        ensure!(e.summaries==e.attachments.iter().map(PromptAttachment::summary).collect::<Result<Vec<_>>>()?,"Queue attachment summary differs from immutable payload");
         match e.state{
             QueueEntryState::Pending=>{pending+=1;ensure!(e.owner.session_epoch==snapshot.owner.session_epoch,"stale pending queue owner");}
             QueueEntryState::Dispatching{turn}=>{claimed+=1;ensure!(turn>e.after_turn&&e.owner.session_epoch==snapshot.owner.session_epoch,"invalid queue claim");}
@@ -192,13 +194,15 @@ impl QueueStore{
         if let Err(e)=persist(&self.path,&next){self.faulted=true;self.snapshot.paused=true;self.snapshot.paused_reason=Some("Queue persistence failed; no automatic dispatch".into());return Err(e);}
         self.snapshot=next;Ok(())
     }
+    #[cfg(test)]
     pub(crate) fn enqueue(&mut self,o:QueueOwner,turn:u64,prompt:String,display:String)->Result<QueueEntry>{
         self.enqueue_with_attachments(o,turn,prompt,display,vec![])
     }
     pub(crate) fn enqueue_with_attachments(&mut self,o:QueueOwner,turn:u64,prompt:String,display:String,attachments:Vec<PromptAttachment>)->Result<QueueEntry>{
         ensure!(self.current_owner(&o)&&turn>0,"queue owner changed");
         ensure!((!prompt.trim().is_empty()||!attachments.is_empty())&&prompt.len()<=MAX_TEXT&&!display.trim().is_empty()&&display.len()<=MAX_TEXT,"invalid queued input");
-        let entry=StoredEntry{id:uuid::Uuid::new_v4().to_string(),display,state:QueueEntryState::Pending,after_turn:turn,queued_during_turn:turn,prompt,owner:o,attachments};
+        let summaries=attachments.iter().map(PromptAttachment::summary).collect::<Result<Vec<_>>>()?;
+        let entry=StoredEntry{id:uuid::Uuid::new_v4().to_string(),display,state:QueueEntryState::Pending,after_turn:turn,queued_during_turn:turn,prompt,owner:o,attachments,summaries};
         self.mutate(|s|{
             ensure!(s.entries.iter().filter(|e|e.state==QueueEntryState::Pending).count()<MAX_PENDING,"queue is full");
             // Completed/removed receipts need not consume all future slots.
@@ -223,6 +227,7 @@ impl QueueStore{
             s.paused=false;s.paused_reason=None;Ok(())
         })
     }
+    #[cfg(test)]
     pub(crate) fn claim(&mut self,o:&QueueOwner,boundary:u64,turn:u64)->Result<Option<(QueueDispatch,String)>>{
         let claim=self.claim_with_attachments(o,boundary,turn)?;
         match claim {Some((d,p,a))=>{ensure!(a.is_empty(),"Typed queue requires attachment-aware dispatcher");Ok(Some((d,p)))},None=>Ok(None)}
@@ -234,7 +239,7 @@ impl QueueStore{
         if e.owner!=*o||e.after_turn!=boundary{
             self.pause("Queue session, configuration or completion boundary changed")?;return Ok(None);
         }
-        let result=QueueDispatch{entry_id:e.id.clone(),turn,display:e.display.clone(),attachments:e.attachments.iter().map(PromptAttachment::summary).collect::<Result<_>>()?};let prompt=e.prompt.clone();let attachments=e.attachments.clone();let id=e.id.clone();
+        let result=QueueDispatch{entry_id:e.id.clone(),turn,display:e.display.clone(),attachments:e.summaries.clone()};let prompt=e.prompt.clone();let attachments=e.attachments.clone();let id=e.id.clone();
         self.mutate(|s|{
             ensure!(!s.entries.iter().any(|e|matches!(e.state,QueueEntryState::Dispatching{..})),"queued dispatch already in progress");
             for e in &mut s.entries{
