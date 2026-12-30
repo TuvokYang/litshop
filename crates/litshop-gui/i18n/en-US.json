@@ -9665,6 +9665,8 @@
     "full": "Custom",
     "compact": "Custom"
   },
+  "study.chat.move": { "full": "Associate conversation", "compact": "Associate" },
+  "study.chat.move-detail": { "full": "Associate “{chat}” with “{project}”? No tool access is granted and the original record stays unchanged.", "compact": "Associate" },
   "study.agent.role": {
     "full": "Role",
     "compact": "Role"
