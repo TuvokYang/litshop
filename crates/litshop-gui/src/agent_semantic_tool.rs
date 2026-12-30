@@ -33,10 +33,40 @@ pub(super) fn report(name: &str, args: &Value) -> Option<Report> {
         LifecycleCall::Ask(q) => Report { title:"lifecycle.question", body:prose(&q.question), lines:q.options.iter().map(|o|format!("•  {}",prose(&o.label))).collect() },
     })
 }
+#[derive(Debug,PartialEq,Eq)]
+enum Block { Heading(String),Paragraph(String),Bullet(String),Code(String) }
+/// Deliberately local typography rather than a web page. No HTML, external
+/// image fetches, URI-opening actions, script evaluation or tool re-dispatch.
+fn report_blocks(body:&str)->Vec<Block>{
+    let mut out=Vec::new();let mut para=Vec::new();let mut code:Option<Vec<String>>=None;
+    let flush=|out:&mut Vec<Block>,para:&mut Vec<&str>|{
+        if !para.is_empty(){out.push(Block::Paragraph(para.join("\n")));para.clear();}
+    };
+    for line in body.lines(){
+        if let Some(lines)=code.as_mut(){
+            if line.trim()=="```"{out.push(Block::Code(code.take().unwrap().join("\n")));}else{lines.push(line.to_owned());}
+            continue;
+        }
+        if line.starts_with("```"){flush(&mut out,&mut para);code=Some(Vec::new());continue;}
+        if line.trim().is_empty(){flush(&mut out,&mut para);continue;}
+        let n=line.bytes().take_while(|b|*b==b'#').count();
+        if (1..=6).contains(&n)&&line[n..].starts_with(' '){
+            flush(&mut out,&mut para);out.push(Block::Heading(line[n+1..].to_string()));
+        }else if let Some(item)=line.strip_prefix("- ").or_else(||line.strip_prefix("* ")){
+            flush(&mut out,&mut para);out.push(Block::Bullet(item.to_owned()));
+        }else{para.push(line);}
+    }
+    flush(&mut out,&mut para);if let Some(lines)=code{out.push(Block::Code(lines.join("\n")));}out
+}
 impl Report {
     pub fn render(self)->Div {
         div().w_full().min_w_0().flex().flex_col().gap_1().pl(px(22.))
-            .child(div().text_sm().text_color(rgb(ds::INK)).child(self.body))
+            .children(report_blocks(&self.body).into_iter().map(|block|match block{
+                Block::Heading(text)=>div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).text_color(rgb(ds::INK)).child(text),
+                Block::Paragraph(text)=>div().text_sm().text_color(rgb(ds::INK)).child(text),
+                Block::Bullet(text)=>div().text_sm().text_color(rgb(ds::INK)).child(format!("•  {text}")),
+                Block::Code(text)=>div().text_xs().font_family("monospace").text_color(rgb(ds::INK)).child(text),
+            }))
             .children(self.lines.into_iter().map(|line|div().text_xs().text_color(rgb(ds::MUTED)).child(line)))
     }
 }
@@ -74,6 +104,9 @@ pub(super) fn values(value:&Value)->Div {
 mod tests {
  use super::*;
  use serde_json::json;
+ #[test] fn rich_reports_keep_content_inert(){
+    assert_eq!(report_blocks("## 发现\n\n- A\n```html\n<img src=x>\n```"),vec![Block::Heading("发现".into()),Block::Bullet("A".into()),Block::Code("<img src=x>".into())]);
+ }
  #[test] fn authorization_is_closed_not_a_read_prefix_or_group_wildcard() {
     for name in ["get_item","get_study_task","search_library","complete","phase_report","ask_question"] { assert!(covered(name)); }
     for name in ["","get_secret","get_attachment_excerpt","update_item","read_workspace_file","write_workspace_file","search_public_literature","read_selected_browser_page","call_reviewed_mcp_tool","read_reviewed_mcp_resource"] {assert!(!covered(name));}
