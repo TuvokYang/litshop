@@ -390,6 +390,23 @@ impl TurnTelemetryStore{
         // no recursive creation or following an arbitrary Agent path.
         Self::open(base)
     }
+    /// Read-only discovery. Unlike default_device/open this never initializes
+    /// an absent archive or changes the local configuration directory.
+    pub fn device_existing()->Result<Option<Self>>{
+        let path=crate::agent_profiles::default_registry_path()?;
+        let base=path.parent().context("Device configuration directory unavailable")?;
+        match fs::symlink_metadata(base){
+            Ok(_)=>plain_directory(base,false)?,
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(None),
+            Err(e)=>return Err(e.into()),
+        }
+        let root=base.join("turn-telemetry-v1");
+        match fs::symlink_metadata(&root){
+            Ok(_)=>{plain_directory(&root,true)?;Ok(Some(Self{root}))},
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(None),
+            Err(e)=>Err(e.into()),
+        }
+    }
     pub fn append(&self,record:&TurnTelemetryRecord)->Result<()>{
         plain_directory(&self.root,true)?;
         validate(record)?;
