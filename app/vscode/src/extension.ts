@@ -5,6 +5,7 @@ import {
 import { currentWorkspace, hostProbe } from './host';
 import { editMetadata, receiptLabel, ReviewDocuments, uncertainReceipt, recoveryActionLabel, recoveryStateLabel } from './metadata_ui';
 import { RecoveryLedger, LEDGER_KEY, scopeFingerprint, proposalFingerprint, unresolved, type LedgerEntry } from './recovery_ledger';
+import {SharedResearchViewProvider} from './research_webview';
 import { create } from '@bufbuild/protobuf';
 import { ItemDetailSchema, type ItemCursor, type ItemSummary, type ResearchSummary, type MutationReceipt, type MutationReview, type RecoveryReview, type RecoveryStatus } from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 
@@ -133,6 +134,7 @@ class Workbench implements vscode.Disposable {
   private connectAbort?:AbortController;
   private library:ReadTree;
   private research:ReadTree;
+  private sharedResearch:SharedResearchViewProvider;
   private disposables:vscode.Disposable[]=[];
   constructor(context:vscode.ExtensionContext){
     // VS Code extension-scoped local state; this key is never registered for settings sync.
@@ -142,7 +144,9 @@ class Workbench implements vscode.Disposable {
     this.research=new ReadTree('research',()=>this.client,report);
     const libView=vscode.window.createTreeView('litshop.library',{treeDataProvider:this.library});
     const studyView=vscode.window.createTreeView('litshop.research',{treeDataProvider:this.research});
-    this.disposables.push(this.library,this.research,libView,studyView,this.reviewDocs);
+    this.sharedResearch=new SharedResearchViewProvider(context.extensionUri,()=>this.client);
+    const sharedView=vscode.window.registerWebviewViewProvider(SharedResearchViewProvider.viewId,this.sharedResearch,{webviewOptions:{retainContextWhenHidden:false}});
+    this.disposables.push(this.library,this.research,libView,studyView,this.reviewDocs,sharedView,this.sharedResearch);
     const handle=(func:()=>unknown)=>()=>Promise.resolve().then(func).catch(e=>report(userError(e)));
     this.disposables.push(
       vscode.commands.registerCommand('litshop.connect',handle(()=>this.connect(false))),
@@ -162,7 +166,7 @@ class Workbench implements vscode.Disposable {
     );
     context.subscriptions.push(this);
   }
-  private refresh(){this.library.reset();this.research.reset();}
+  private refresh(){this.library.reset();this.research.reset();this.sharedResearch.refresh();}
   private async search(){
     if(!this.client||this.client.isClosed)return;
     const q=await vscode.window.showInputBox({title:'Search Literature',prompt:'Title or metadata',value:this.library.query,validateInput:v=>Buffer.byteLength(v,'utf8')>2048?'Search is too long':undefined});

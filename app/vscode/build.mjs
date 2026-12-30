@@ -1,5 +1,23 @@
 import { build } from 'esbuild';
 import { fileURLToPath } from 'node:url';
 import path from 'node:path';
+import {spawnSync} from 'node:child_process';
+import {cpSync,mkdirSync,rmSync} from 'node:fs';
 const here = path.dirname(fileURLToPath(import.meta.url));
-await build({ absWorkingDir: here, entryPoints: process.argv.includes('--test') ? ['test/rpc.test.ts','test/peer.ts','test/recovery_ledger.test.ts'] : ['src/extension.ts'], outdir: 'dist', bundle: true, target: 'node20', platform: 'node', format: 'cjs', external: ['vscode'], nodePaths: [path.join(here,'node_modules')], sourcemap: false });
+await build({ absWorkingDir: here, entryPoints: process.argv.includes('--test') ? ['test/rpc.test.ts','test/peer.ts','test/recovery_ledger.test.ts','test/webview_security.test.ts'] : ['src/extension.ts'], outdir: 'dist', bundle: true, target: 'node20', platform: 'node', format: 'cjs', external: ['vscode'], nodePaths: [path.join(here,'node_modules')], sourcemap: false });
+
+
+// Build the canonical shared UI once with the same locked TypeScript compiler.
+// Copy only the actual production dependency closure into extension assets.
+// The standalone preview stays in ui/webview/dist and never enters the VSIX.
+const shared=path.resolve(here,'../../ui/webview');
+const built=spawnSync(process.execPath,[path.join(shared,'build.mjs')],{
+  cwd:shared,env:{...process.env,TSC_JS:path.join(here,'node_modules','typescript','lib','tsc.js')},stdio:'inherit',
+});
+if(built.status!==0)process.exit(built.status??1);
+const destination=path.join(here,'dist','webview');
+rmSync(destination,{recursive:true,force:true});
+mkdirSync(destination,{recursive:true});
+for(const name of ['index.html','index.js','research-view.js','contracts.js','gallery.css','research.css','icons']){
+  cpSync(path.join(shared,'dist',name),path.join(destination,name),{recursive:true});
+}

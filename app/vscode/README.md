@@ -43,3 +43,28 @@ Use **New Literature** or a current literature item's **Edit Metadata** action. 
 ost commit response is not retried automatically. Connect to the same reviewed library and choose **Inspect Metadata Recovery** to select a retained operation. A different scope cannot inspect the original record. With a recovery-capable daemon the client first requests a read-only native journal inspection; inspect shows exact verified before/after/current metadata when available, current revision and hashes, state and the single allowed native action. A no-journal state authorizes no replay: the owner may mark it inspected (not committed) without removing its record. A native action requires a separate fresh state review and explicit **Commit recovery** confirmation; its exact state digest is recorded before dispatch. The receipt and required action are distinct: even a verified authority commit is kept unresolved if the native status says finalization or projection repair remains. No automatic rollback or re-dispatch is introduced.
 
 When the backend cannot reconstruct an unpublished original proposal, the owner may re-enter the exact original fields and identity manually; both retained local proposal hash and canonical native review digest must match before anything is submitted. No proposal text survives extension restart. An older daemon without the explicit recovery capability still supports normal reviewed metadata operations; it will never receive an unsupported recovery call. A retained in-memory original proposal may be explicitly re-reviewed under the older workflow, otherwise upgrade the daemon for native recovery inspection. **Revoke Metadata Writer** closes the write gate and checks the read-only capability response.
+
+A real cross-language writer fixture uses a newly initialized temporary library (never your real data) and the actual Rust daemon:
+
+```sh
+# Create a new temporary library using the native litshop CLI, then:
+cd app/vscode
+npm test
+LITSHOP_TEST_WRITE_DAEMON=/absolute/temporary/litshopd \
+LITSHOP_TEST_WRITE_LIBRARY=/absolute/temporary/EMPTY-fixture-library \
+  node --test --test-name-pattern='actual Rust daemon typed metadata writer' dist/rpc.test.js
+```
+
+The fixture checks committed creation and edit, fresh revision and digest, same-operation receipt without a second write, canceled review, committed-event poll and revocation. Synthetic framed peer tests separately reject mismatched writer capabilities, tampered review, lost commit reply and event sequence gap.
+
+## Shared research component host
+
+The native **Research Workbench** Webview view uses the official production entry built from `ui/webview`; it is not a second component implementation or a synthetic preview. `npm run build` compiles the same shared component source with the extension's locked TypeScript compiler and packages only its production HTML, modules, CSS and SVGs under the extension asset root. The standalone preview fixture is excluded from the extension.
+
+At this stage the native daemon provides actual literature/Research summary reads, not a task/transcript/Agent-session presentation projection. Therefore the existing native Literature and Research tree views remain the real connected read interface. The shared research view displays the native unavailable/connection description and receives only a `research.clear` after the typed ready handshake until a genuine task snapshot capability exists. It does not invent a task, transcript, usage figure or authorize renderer-supplied intents. The dedicated Webview provider restricts local resources to its packaged shared assets, denies remote connections and script injection, and does not grant command URI or workspace access.
+
+## Host bridge and limitations
+
+`host.ts` snapshots current workspace folders into URI/scheme/location records (local, remote, virtual), but this is host-local metadata only; it grants no workspace capability and is not sent to the daemon. Remote/virtual workspaces and untrusted workspaces are not connected. Reverse Host RPC is an independent direction of the same binary duplex. The one supported query is preview **capability**, not execution: it returns unsupported for PDF because the public VS Code API cannot prove a particular contributed custom PDF editor has been registered and is available for that scoped document. A native text editor is considered available only with the registered `vscode.open` command and actual native text editor API. No document-opening capability is advertised or executed; all other current reverse requests return unsupported.
+
+Version 1 includes an opt-in reviewed single-item metadata writer, capability-negotiated native recovery, and pull-based committed receipts. Unsolicited event subscription, openDocument/showDiff/pickFile, workspace binding/watch, Agent runtime and remote/shared daemon registration are not implemented; the extension does not advertise them. The current GPUI migration is separate. This code is type-checked and bundled; native desktop extension-window acceptance, actual PDF editor integration and Windows/macOS host verification remain required.

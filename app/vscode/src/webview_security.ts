@@ -1,0 +1,33 @@
+// Load the production document from the shared component bundle, never the
+// independently runnable preview fixture. This module changes only resource
+// transport and CSP; the shared component owns all visual DOM.
+import { randomBytes } from 'node:crypto';
+const escapeAttr=(value:string)=>value.replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]!));
+const styleNames=['gallery.css','research.css'] as const;
+export type ProductionResources={
+  cspSource:string;scriptUri:string;styles:Record<typeof styleNames[number],string>;nonce?:string;
+};
+/** Rewrite only the exact production bundle's three static resource references.
+ * LocalResourceRoots in the provider additionally fence all ES module/icon
+ * loads. CSS inline styles are needed for the shared dynamic ring/input sizing;
+ * script inline/eval, remote connect, frame, command and form access are denied. */
+export function productionWebviewHtml(template:string,resources:ProductionResources){
+  const nonce=resources.nonce??randomBytes(24).toString('base64');
+  if(!/^[A-Za-z0-9+/=_-]{16,128}$/.test(nonce))throw new Error('Invalid Webview nonce');
+  if(!/^[A-Za-z0-9*._:/+@%=-]+$/.test(resources.cspSource))throw new Error('Invalid Webview source');
+  if(template.length>65536||!template.includes('<main id="workspace"></main>')||/preview\.js|<base\b|<iframe\b|\son\w+\s*=/i.test(template))throw new Error('Invalid shared production document');
+  const scripts=[...template.matchAll(/<script\b[^>]*>[\s\S]*?<\/script\s*>/gi)];
+  const expectedScript='<script type="module" src="index.js"></script>';
+  if(scripts.length!==1||scripts[0][0]!==expectedScript)throw new Error('Unexpected script in shared production document');
+  const links=[...template.matchAll(/<(?:link|img)\b[^>]*>/gi)].map(m=>m[0]);
+  if(links.length!==styleNames.length||styleNames.some(name=>!links.includes('<link rel="stylesheet" href="'+name+'">')))throw new Error('Unexpected shared production assets');
+  const policies=[...template.matchAll(/<meta\s+http-equiv="Content-Security-Policy"\s+content="[^"]*"\s*>/gi)];
+  if(policies.length!==1)throw new Error('Shared production CSP missing');
+  const source=resources.cspSource;
+  const policy=["default-src 'none'","base-uri 'none'","object-src 'none'","connect-src 'none'","form-action 'none'",
+    "frame-src 'none'","worker-src 'none'",`img-src ${source}`,`font-src ${source}`,
+    `style-src ${source} 'unsafe-inline'`,`script-src ${source} 'nonce-${nonce}'`].join('; ');
+  let result=template.replace(policies[0][0],'<meta http-equiv="Content-Security-Policy" content="'+escapeAttr(policy)+'">');
+  for(const name of styleNames)result=result.replace('href="'+name+'"','href="'+escapeAttr(resources.styles[name])+'"');
+  return result.replace(expectedScript,'<script type="module" nonce="'+escapeAttr(nonce)+'" src="'+escapeAttr(resources.scriptUri)+'"></script>');
+}

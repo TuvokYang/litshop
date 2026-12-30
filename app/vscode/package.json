@@ -10,10 +10,10 @@
   "capabilities": { "untrustedWorkspaces": { "supported": false }, "virtualWorkspaces": { "supported": false } },
   "categories": ["Other"],
   "main": "./dist/extension.js",
-  "activationEvents": ["onView:litshop.library", "onView:litshop.research", "onCommand:litshop.connect"],
+  "activationEvents": ["onView:litshop.library", "onView:litshop.research", "onView:litshop.researchWorkbench", "onCommand:litshop.connect"],
   "contributes": {
     "viewsContainers": { "activitybar": [{ "id": "litshop", "title": "Litshop", "icon": "media/litshop.svg" }] },
-    "views": { "litshop": [{ "id": "litshop.library", "name": "Literature" }, { "id": "litshop.research", "name": "Research" }] },
+    "views": { "litshop": [{ "id": "litshop.library", "name": "Literature" }, { "id": "litshop.research", "name": "Research" }, { "id": "litshop.researchWorkbench", "name": "Research Workbench", "type": "webview" }]  },
     "viewsWelcome": [{ "view": "litshop.library", "contents": "No library connected.\n[Connect](command:litshop.connect)", "when": "!litshop.connected" }],
     "commands": [
       { "command": "litshop.connect", "title": "Litshop: Connect", "icon": "$(plug)" },
@@ -51,7 +51,7 @@
       ]
     }
   },
-  "scripts": { "build": "node build.mjs", "typecheck": "tsc -p tsconfig.json", "test": "node build.mjs --test && node --test dist/rpc.test.js dist/recovery_ledger.test.js" },
+  "scripts": { "build": "node build.mjs", "typecheck": "tsc -p tsconfig.json", "test": "node build.mjs --test && node --test dist/rpc.test.js dist/recovery_ledger.test.js dist/webview_security.test.js" },
   "dependencies": { "@bufbuild/protobuf": "2.2.5" },
   "devDependencies": { "@types/node": "22.10.0", "@types/vscode": "1.96.0", "esbuild": "0.24.2", "typescript": "5.7.3" }
 }

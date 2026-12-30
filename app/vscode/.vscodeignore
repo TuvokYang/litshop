@@ -6,3 +6,5 @@ build.mjs
 package-lock.json
 dist/rpc.test.js
 dist/peer.js
+dist/recovery_ledger.test.js
+dist/webview_security.test.js
