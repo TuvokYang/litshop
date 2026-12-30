@@ -340,6 +340,7 @@ pub struct SessionStatus{
     pub config_pending:bool,pub quota_pending:bool,
     pub supports_account_quota:bool,
     pub usage:Arc<SessionUsageSnapshot>,
+    pub host_context_budget:crate::agent_runtime_options::ContextBudget,
     /// Current observed turn statistics and last exact device-local receipt.
     pub turn_statistics:Option<Arc<TurnStatistics>>,
     pub last_turn_telemetry:Option<Arc<TurnTelemetryRecord>>,
@@ -638,7 +639,7 @@ impl SessionManager{
         let next_turn=history.last().map_or(1,|t|t.turn.saturating_add(1));
         ensure!(next_turn<u64::MAX,"conversation turn limit");
         let shared=Arc::new(Mutex::new(State{status:SessionStatus{local_id:local_id.clone(),session_epoch:uuid::Uuid::new_v4().to_string(),binding,phase:SessionPhase::Opening,active_turn:None,completed_turn:history.last().map(|t|t.turn),remote_id:None,error:None,updates_truncated:false,negotiated:None,config_revision:0,runtime_revision:0,config_pending:false,quota_pending:false,
-            supports_account_quota:false,usage:Arc::new(SessionUsageSnapshot::default()),turn_statistics:None,last_turn_telemetry:None,telemetry_persist_failed:false,transcript_persist_failed:false,runtime_error:None},cancel:None,cancel_requested:false,next_turn,queue:None,turn_observer:None,transcript_scope:None,transcript_scope_frozen:false,fallback_prompt:None,last_turn:history.last().cloned(),history:history.into(),history_truncated:saved.as_ref().is_some_and(|h|h.truncated),updates:VecDeque::new(),update_bytes:0,#[cfg(target_os="linux")] verification_job:None}));
+            supports_account_quota:false,host_context_budget:review.profile().context_budget,usage:Arc::new(SessionUsageSnapshot::default()),turn_statistics:None,last_turn_telemetry:None,telemetry_persist_failed:false,transcript_persist_failed:false,runtime_error:None},cancel:None,cancel_requested:false,next_turn,queue:None,turn_observer:None,transcript_scope:None,transcript_scope_frozen:false,fallback_prompt:None,last_turn:history.last().cloned(),history:history.into(),history_truncated:saved.as_ref().is_some_and(|h|h.truncated),updates:VecDeque::new(),update_bytes:0,#[cfg(target_os="linux")] verification_job:None}));
         let (tx,rx)=mpsc::sync_channel(1);
         let worker_state=shared.clone();
         let guard=Arc::new(guard);
@@ -1184,6 +1185,8 @@ impl SessionManager{
         #[cfg(target_os="linux")] ensure!(s.verification_job.is_none(),"verification in progress");
         let turn=s.next_turn;ensure!(turn<u64::MAX,"conversation turn limit");
         let wire=s.fallback_prompt.as_deref().map(|p|fallback_wire(p,&text)).transpose()?;
+        let reported=s.status.usage.context.as_ref().map(|v|(v.used,v.size));
+        s.status.host_context_budget.admit(reported,wire.as_deref().unwrap_or(&text).len())?;
         s.transcript_scope_frozen=true;s.status.transcript_persist_failed=false;s.next_turn+=1;s.cancel_requested=false;s.status.phase=SessionPhase::Running;s.status.active_turn=Some(turn);
         s.status.turn_statistics=None;
         {let usage=Arc::make_mut(&mut s.status.usage);usage.model_call=None;usage.turn=None;}

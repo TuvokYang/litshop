@@ -152,6 +152,10 @@ pub struct AgentProfile {
     /// Names only; actual values are resolved transiently after launch confirmation.
     pub environment_refs: Vec<String>,
     pub timeout_seconds: u64,
+    #[serde(default)]
+    pub context_budget: crate::agent_runtime_options::ContextBudget,
+    #[serde(default,skip_serializing_if="crate::agent_runtime_options::AgyOptions::is_default")]
+    pub agy: crate::agent_runtime_options::AgyOptions,
     /// Opt-in isolated vendor auth state; no access to the real user HOME.
     #[serde(default)]
     pub persistent_auth_home: bool,
@@ -212,8 +216,16 @@ impl AgentProfile {
     /// It does not write the registry or grant access.
     pub fn new_id()->String{uuid::Uuid::new_v4().to_string()}
     pub fn new(name: String, program: PathBuf) -> Result<Self> {
-        let p=Self{id:Self::new_id(),revision:1,name,program,args:vec![],managed_pin:None,cwd:None,environment_refs:vec![],timeout_seconds:180,persistent_auth_home:false,enabled:true,roles:AgentRoles::default(),research_access:ResearchAccess::Off,research_transport:ResearchTransport::default(),allow_library_scope:false,research_tools:Some(BTreeSet::new()),research_template:ResearchTemplate::None,custom_prompt:String::new(),config_choices:vec![]};
+        let p=Self{id:Self::new_id(),revision:1,name,program,args:vec![],managed_pin:None,cwd:None,environment_refs:vec![],timeout_seconds:180,context_budget:Default::default(),agy:Default::default(),persistent_auth_home:false,enabled:true,roles:AgentRoles::default(),research_access:ResearchAccess::Off,research_transport:ResearchTransport::default(),allow_library_scope:false,research_tools:Some(BTreeSet::new()),research_template:ResearchTemplate::None,custom_prompt:String::new(),config_choices:vec![]};
         p.validate()?; Ok(p)
+    }
+    pub fn agy_launch(&self)->bool{
+        self.args.first().is_some_and(|v|v=="acp") && (self.managed_pin.as_ref().is_some_and(|p|p.kind==crate::agent_catalog::AgentKind::Antigravity)
+            || self.program.file_stem().and_then(|v|v.to_str()).is_some_and(|s|s.eq_ignore_ascii_case("agy")||s.eq_ignore_ascii_case("antigravity")))
+    }
+    pub fn launch_args(&self)->Result<Vec<String>>{
+        ensure!(self.agy.is_default()||self.agy_launch(),"AGY-specific settings require an Antigravity ACP profile");
+        let mut args=self.args.clone();self.agy.append(&mut args)?;Ok(args)
     }
     pub fn allows_role(&self,kind:AgentRoleKind)->bool{self.enabled&&self.roles.allows(kind)}
     /// Copy only executable/model configuration into a new UUID. Never
@@ -221,7 +233,7 @@ impl AgentProfile {
     /// research permission ceilings from another profile.
     pub fn fresh_copy(&self,name:String)->Result<Self>{
         let mut p=Self::new(name,self.program.clone())?;
-        p.args=self.args.clone();p.managed_pin=self.managed_pin.clone();p.timeout_seconds=self.timeout_seconds;p.config_choices=self.config_choices.clone();
+        p.args=self.args.clone();p.managed_pin=self.managed_pin.clone();p.timeout_seconds=self.timeout_seconds;p.context_budget=self.context_budget;p.agy=self.agy.clone();p.config_choices=self.config_choices.clone();
         p.validate()?;Ok(p)
     }
     pub fn validate(&self) -> Result<()> {
@@ -231,7 +243,8 @@ impl AgentProfile {
         if let Some(pin)=&self.managed_pin{pin.validate()?;}
         if let Some(cwd)=self.cwd.as_ref(){check_path(cwd)?;}
         ensure!((1..=3600).contains(&self.timeout_seconds),"Agent timeout must be 1–3600 seconds");
-        ensure!(self.args.len()<=MAX_ARGS&&self.args.iter().map(String::len).sum::<usize>()<=32768,"Too many or oversized agent arguments");
+        let launch_args=self.launch_args()?;
+        ensure!(launch_args.len()<=MAX_ARGS&&launch_args.iter().map(String::len).sum::<usize>()<=32768,"Too many or oversized agent arguments");
         for arg in &self.args {
             ensure!(safe_text(arg,4096),"Invalid agent argument");
             ensure!(!looks_like_secret(arg),"Credential-like argument refused; use an environment variable reference instead");

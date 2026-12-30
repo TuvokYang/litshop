@@ -6756,6 +6756,46 @@
     "compact": "时限",
     "full": "超时（秒，1–3600）"
   },
+  "agent.budget.heading": {
+    "compact": "上下文",
+    "full": "上下文"
+  },
+  "agent.budget.label": {
+    "compact": "宿主预算",
+    "full": "宿主预算"
+  },
+  "agent.budget.hint": {
+    "compact": "如 128k、1M",
+    "full": "如 128k、1M"
+  },
+  "agent.budget.invalid": {
+    "compact": "填写正整数，可加 k 或 M；留空表示不限制。",
+    "full": "填写正整数，可加 k 或 M；留空表示不限制。"
+  },
+  "agent.budget.note": {
+    "compact": "留空不限制。发送前按 UTF-8 字节估算新增文本，加上已上报的占用量；不更改模型窗口。",
+    "full": "留空不限制。发送前按 UTF-8 字节估算新增文本，加上已上报的占用量；不更改模型窗口。"
+  },
+  "agent.agy.heading": {
+    "compact": "Antigravity ACP",
+    "full": "Antigravity ACP"
+  },
+  "agent.agy.agent": {
+    "compact": "Agent 标识",
+    "full": "Agent 标识"
+  },
+  "agent.agy.isolate": {
+    "compact": "独立进程",
+    "full": "独立进程"
+  },
+  "agent.agy.sandbox": {
+    "compact": "终端沙箱",
+    "full": "终端沙箱"
+  },
+  "agent.agy.telemetry": {
+    "compact": "关闭遥测",
+    "full": "关闭遥测"
+  },
   "agent.timeout-invalid": {
     "compact": "错误",
     "full": "超时必须是 1–3600 秒的整数"

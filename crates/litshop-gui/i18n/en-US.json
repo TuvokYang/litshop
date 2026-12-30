@@ -6756,6 +6756,46 @@
     "compact": "Timeout",
     "full": "Timeout (seconds, 1–3600)"
   },
+  "agent.budget.heading": {
+    "compact": "Context",
+    "full": "Context"
+  },
+  "agent.budget.label": {
+    "compact": "Host budget",
+    "full": "Host budget"
+  },
+  "agent.budget.hint": {
+    "compact": "e.g. 128k, 1M",
+    "full": "e.g. 128k, 1M"
+  },
+  "agent.budget.invalid": {
+    "compact": "Enter a positive integer, optionally followed by k or M, or leave blank",
+    "full": "Enter a positive integer, optionally followed by k or M, or leave blank"
+  },
+  "agent.budget.note": {
+    "compact": "Blank: no host cap. Before sending, Litshop estimates new text from UTF-8 bytes and adds last reported usage when available. This does not resize the model.",
+    "full": "Blank: no host cap. Before sending, Litshop estimates new text from UTF-8 bytes and adds last reported usage when available. This does not resize the model."
+  },
+  "agent.agy.heading": {
+    "compact": "Antigravity ACP",
+    "full": "Antigravity ACP"
+  },
+  "agent.agy.agent": {
+    "compact": "Agent ID",
+    "full": "Agent ID"
+  },
+  "agent.agy.isolate": {
+    "compact": "Isolate sessions",
+    "full": "Isolate sessions"
+  },
+  "agent.agy.sandbox": {
+    "compact": "Terminal sandbox",
+    "full": "Terminal sandbox"
+  },
+  "agent.agy.telemetry": {
+    "compact": "Disable telemetry",
+    "full": "Disable telemetry"
+  },
   "agent.timeout-invalid": {
     "compact": "Error",
     "full": "Timeout must be an integer from 1 to 3600 seconds"

@@ -164,6 +164,11 @@ impl AgentWindow{
             .child(div().flex().justify_end().child(ds::action("agent-arg-add","add",i18n::action("agent.settings.add-arg"),true).on_click(cx.listener(|this,_,window,cx|{
                 if this.form.args.len()<128{this.form.args.push(input(window,cx,1,""));this.form.observe(cx);}cx.notify();
             }))));
+        let agy_program=self.form.program.read(cx).value().to_string();
+        let is_agy=self.form.managed_pin.as_ref().is_some_and(|p|p.kind==litshop_plugins::agent_catalog::AgentKind::Antigravity)
+            || std::path::Path::new(&agy_program).file_stem().and_then(|v|v.to_str()).is_some_and(|s|s.eq_ignore_ascii_case("agy")||s.eq_ignore_ascii_case("antigravity"));
+        let pinned_process=self.form.args.iter().any(|f|f.read(cx).value().as_str()=="--process-per-session");
+        let show_agy=is_agy || !self.form.agy.is_default() || !self.form.agy_agent.read(cx).value().trim().is_empty();
         let env=div().flex().flex_col().min_w_0().gap_1().px_3().py_2()
             .children(self.form.env_refs.iter().enumerate().map(|(i,field)|{
                 div().flex().items_center().gap_1().min_w_0()
@@ -228,6 +233,17 @@ impl AgentWindow{
                     .child(ds::action("agent-clear-cwd","close",i18n::action("agent.clear"),false).on_click(cx.listener(|this,_,window,cx|{
                         this.form.cwd_path=None;this.form.cwd.update(cx,|s,cx|s.set_value("",window,cx));cx.notify();
                     }))),compact))))
+            .children(show_agy.then(||{
+                let mut body=div().flex().flex_col().child(input_row("agent.agy.agent",&self.form.agy_agent,compact));
+                for (idx,key,on) in [(0usize,"agent.agy.isolate",pinned_process||self.form.agy.isolate_sessions),
+                    (1,"agent.agy.sandbox",self.form.agy.sandbox),(2,"agent.agy.telemetry",self.form.agy.disable_telemetry)]{
+                    let locked=idx==0&&pinned_process;
+                    let btn=Button::new(("agy-switch",idx)).small().ghost().label(i18n::compact(if on{"agent.settings.on"}else{"agent.settings.off"})).disabled(locked)
+                        .on_click(cx.listener(move|this,_,_,cx|{if !locked{let a=&mut this.form.agy;match idx{0=>a.isolate_sessions=!a.isolate_sessions,1=>a.sandbox=!a.sandbox,_=>a.disable_telemetry=!a.disable_telemetry}cx.notify();}}));
+                    body=body.child(row(key,btn,compact));
+                }
+                section("agent.agy.heading","plug",body)
+            }))
             .child(section("agent.settings.argv","list",args))
             .child(section("agent.settings.env","shield",env))
     }
@@ -247,7 +263,7 @@ impl AgentWindow{
             if let Some(model)=&view.current_model{body=body.child(row("agent.settings.model",muted(approval_visible(model)),compact));}
         }else{body=body.child(div().p_3().child(muted(i18n::text("agent.settings.probe-hint"))));}
         let mut defaults=div().flex().flex_col().min_w_0();
-        let advertised=snapshot.filter(|s|s.option_defaults);
+        let advertised=snapshot;
         if let Some(view)=snapshot{
             for (i,option) in view.options.iter().enumerate().filter(|(_,o)|o.research_control_allowed()){
                 let chosen=self.form.choices.iter().find(|c|c.id==option.id).map(|c|config_label(&c.value));
@@ -267,7 +283,7 @@ impl AgentWindow{
                         let name=match &value{ConfigValue::Boolean(_)=>config_label(&value),ConfigValue::Select(_)=>approval_visible(&name)};
                         menu=menu.item(PopupMenuItem::new(name).on_click(move|_,_,cx|{
                             let _=weak.update(cx,|this,cx|{
-                                if this.form.edit==edit&&this.current_probe().and_then(|p|p.capabilities.as_ref()).is_some_and(|v|v.option_defaults&&v.options.iter().any(|o|o.research_control_allowed()&&o.id==option_id&&o.values.iter().any(|(val,_)|val==&value))){
+                                if this.form.edit==edit&&this.current_probe().and_then(|p|p.capabilities.as_ref()).is_some_and(|v|v.options.iter().any(|o|o.legacy.is_none()&&o.research_control_allowed()&&o.id==option_id&&o.values.iter().any(|(val,_)|val==&value))){
                                     this.form.choices.retain(|c|c.id!=option_id);this.form.choices.push(ProfileChoice{id:option_id.clone(),value:value.clone()});cx.notify();
                                 }
                             });
@@ -278,13 +294,13 @@ impl AgentWindow{
                 defaults=defaults.child(div().flex().flex_col().min_w_0().gap_1().px_3().py_2().border_b_1().border_color(rgb(0xEEEEF0))
                     .child(div().text_sm().child(approval_visible(&option.label)))
                     .child(div().flex().flex_wrap().items_center().gap_1().child(muted(format!("{}: {}",i18n::compact("agent.settings.current"),current)))
-                        .children(advertised.is_some().then_some(menu))));
+                        .children((advertised.is_some()&&option.legacy.is_none()).then_some(menu))));
             }
         }
         // Saved but no longer advertised overrides are removable, never
         // silently reinterpreted as supported. Backend revalidates fresh preflight.
         for (i,choice) in self.form.choices.iter().enumerate(){
-            if advertised.is_some_and(|v|v.options.iter().any(|o|o.research_control_allowed()&&o.id==choice.id&&o.values.iter().any(|(v,_)|v==&choice.value))){continue}
+            if advertised.is_some_and(|v|v.options.iter().any(|o|o.legacy.is_none()&&o.research_control_allowed()&&o.id==choice.id&&o.values.iter().any(|(v,_)|v==&choice.value))){continue}
             let id=choice.id.clone();
             defaults=defaults.child(div().flex().min_w_0().items_center().gap_2().px_3().py_2()
                 // Stale/blocked options can only be removed. Do not expose
@@ -296,8 +312,11 @@ impl AgentWindow{
                 }))));
         }
         if snapshot.is_none_or(|s|!s.options.iter().any(|o|o.research_control_allowed()))&&self.form.choices.is_empty(){defaults=defaults.child(div().p_3().child(muted(i18n::text(if no_probe{"agent.settings.probe-hint"}else{"agent.settings.options-none"}))));}
-        if snapshot.is_some_and(|s|!s.option_defaults&&s.options.iter().any(|o|o.research_control_allowed())){defaults=defaults.child(div().p_3().child(muted(i18n::text("agent.settings.options-readonly"))));}
+        if snapshot.is_some_and(|s|s.options.iter().any(|o|o.research_control_allowed()&&o.legacy.is_some())){defaults=defaults.child(div().p_3().child(muted(i18n::text("agent.settings.options-readonly"))));}
         div().flex().flex_col().gap_3().min_w_0()
+            .child(section("agent.budget.heading","layout",div().flex().flex_col()
+                .child(input_row("agent.budget.label",&self.form.context_budget,compact))
+                .child(div().px_3().py_1().child(muted(i18n::text("agent.budget.note"))))))
             .child(section("agent.settings.negotiated","plug",body))
             .child(section("agent.settings.config-options","layout",defaults))
     }
