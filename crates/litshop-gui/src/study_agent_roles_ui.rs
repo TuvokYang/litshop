@@ -697,11 +697,13 @@ mod eligibility_tests{
     fn all_five_role_glyphs_are_distinct_embedded_and_neutral(){
         let glyphs=StudyAgentRole::SELECTABLE.map(role_icon_name);
         assert_eq!(glyphs,["agent-coordinator","agent-executor","agent-verifier","agent-writer","agent-reviewer"]);
+        let mut figures=std::collections::BTreeSet::new();
         for name in glyphs {
             let bytes=gpui::AssetSource::load(&ds::DesignAssets,&format!("lit/icons/{name}.svg")).unwrap().unwrap();
             let svg=std::str::from_utf8(&bytes).unwrap();
             assert!(svg.contains("viewBox=\"0 0 24 24\"")&&svg.contains("stroke=\"currentColor\""));
-            assert!(svg.contains("cx=\"17.2\" cy=\"17.2\" r=\"5.4\""));
+            assert!(!svg.contains("<circle"),"role glyph must not use a corner badge");
+            assert!(figures.insert(svg.to_owned()),"role glyphs must be distinct");
         }
     }
     #[test]
