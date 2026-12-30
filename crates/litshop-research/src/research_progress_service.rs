@@ -16,6 +16,7 @@ use litshop_plugins::{
 };
 pub use litshop_plugins::turn_telemetry::{TurnStatistics,TurnOutcome,TokenBasis,ToolCounts};
 pub use crate::task_projection_metadata::{AssignedRole,CommittedTaskSummary};
+pub use crate::coordinator_history::{CoordinatorHistoryPage,HistoryCursor,HistoryOrigin,HistoryChunk,HistoryTelemetry,MAX_HISTORY_PAGE};
 use serde::{Serialize,Deserialize};
 use std::{collections::{BTreeMap,BTreeSet},fs};
 use uuid::Uuid;
@@ -196,6 +197,7 @@ pub struct ResearchProgressView{
     events:Vec<crate::study_scheduler::ProgressEvent>,
     events_discarded_through:u64,
     coordinator:Option<crate::study_scheduler::CoordinatorProgress>,
+    coordinator_history:Option<crate::coordinator_history::CoordinatorHistory>,
 }
 
 fn no_schedule(project:&StudyProject)->Result<bool>{
@@ -306,17 +308,24 @@ impl ResearchProgressView{
             project_name:project_state.name.clone(),schedule_initialized:false,schedule_title:None,
             total_tasks:0,total_todos:0,total_attempts:0,task_progress:(0,0).into(),todo_progress:(0,0).into(),
             effective_work_archive:ArchiveAvailability::Missing,telemetry_archive:ArchiveAvailability::Missing,transcript_text_available:false,
-        },tasks:vec![],todos:vec![],attempts:vec![],events:vec![],events_discarded_through:0,coordinator:None};
+        },tasks:vec![],todos:vec![],attempts:vec![],events:vec![],events_discarded_through:0,coordinator:None,coordinator_history:None};
         if !absent{
             let binding=unavailable(StudyScheduleBinding::open(&project.root().join("schedule")))?;
-            let ProgressCapture{dashboard,stamp,attempts,delegations,events,events_discarded_through,summary_source_revisions,coordinator}=unavailable(binding.capture_progress())?;
+            let ProgressCapture{dashboard,stamp,attempts,delegations,events,events_discarded_through,summary_source_revisions,coordinator,coordinator_actors}=unavailable(binding.capture_progress())?;
             view.events=events;view.events_discarded_through=events_discarded_through;
             ensure!(coordinator.as_ref().is_none_or(|m|m.project_id==project_state.id),"Coordinator journal scope mismatch");
             view.coordinator=coordinator;
             ensure!(current(),"Progress request cancelled");
             let (work_state,work)=work_metrics(project,&dashboard);
             ensure!(current(),"Progress request cancelled");
-            let (telemetry_state,statistics)=metrics(&project_state.id,project_state.generation,&dashboard,archives());
+            let archives=archives();
+            if let Some(main)=view.coordinator.as_ref(){
+                // Retain only reviewed archive handles. Do not read private
+                // conversation text until the owner opens this exact history.
+                let source=archives.as_ref().map(|(t,a)|(t.clone(),a.clone())).map_err(|_|anyhow::anyhow!("Archive unavailable"));
+                view.coordinator_history=Some(crate::coordinator_history::CoordinatorHistory::new(&project_state.id,project_state.generation,main,coordinator_actors,source));
+            }
+            let (telemetry_state,statistics)=metrics(&project_state.id,project_state.generation,&dashboard,archives);
             view.header.scope.schedule_revision=Some(stamp.0);view.header.scope.schedule_sha256=Some(stamp.1.clone());
             view.header.schedule_initialized=true;view.header.schedule_title=Some(dashboard.schedule.title.clone());
             view.header.task_progress=dashboard.task_progress().into();view.header.todo_progress=dashboard.todo_progress(None).into();
@@ -395,6 +404,15 @@ impl ResearchProgressView{
         ensure!(scope==&self.header.scope,"Coordinator progress view mismatch");
         self.check_current(current)?;
         Ok(self.coordinator.as_ref())
+    }
+    pub fn coordinator_history(&mut self,scope:&ProgressScope,conversation:&str,expected_revision:u64,cursor:Option<HistoryCursor>,limit:usize,current:&dyn Fn()->bool)->Result<CoordinatorHistoryPage>{
+        ensure!(scope==&self.header.scope,"Coordinator history scope changed");
+        self.check_current(current)?;
+        let main=self.coordinator.as_ref().context("Coordinator missing")?;
+        ensure!(main.conversation_id==conversation&&main.revision==expected_revision,"Coordinator history identity changed");
+        let page=unavailable(self.coordinator_history.as_mut().context("Coordinator archive unavailable")?.page(main,cursor,limit))?;
+        self.check_current(current)?;
+        Ok(page)
     }
     pub fn header(&self,current:&dyn Fn()->bool)->Result<ProgressHeader>{
         self.check_current(current)?;Ok(self.header.clone())

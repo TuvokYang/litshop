@@ -47,6 +47,7 @@ message Capabilities {
   uint32 research_progress_max_page = 73;
   uint32 research_progress_idle_ms = 74;
   bool research_progress_events = 75; // verified scheduler metadata only
+  bool research_coordinator_history = 77; // explicit reviewed archive; immutable actual visible text
   bool research_coordinator_progress = 76; // distinct verified main Coordinator; read-only
   bool research_progress_coordinator_events = 78; // RPC75 opt-in expanded structural events
 }
@@ -111,6 +112,7 @@ message ApplicationRequest {
     ReleaseResearchProgress release_research_progress = 72;
     ReadResearchProgressEvents read_research_progress_events = 75;
     ReadCoordinatorProgress read_coordinator_progress = 76;
+    ReadCoordinatorHistory read_coordinator_history = 77;
   }
 }
 message ApplicationResponse {
@@ -132,6 +134,7 @@ message ApplicationResponse {
     ResearchProgressPage research_progress_page = 71;
     ResearchProgressEventsPage research_progress_events_page = 75;
     CoordinatorProgressPage coordinator_progress_page = 76;
+    CoordinatorHistoryPage coordinator_history_page = 77;
   }
 }
 
@@ -760,4 +763,55 @@ message CoordinatorProgressPage {
   repeated CoordinatorChecklistRow checklist = 6;
   repeated CoordinatorDelegationRow delegations = 7;
   optional uint32 next_offset = 8;
+}
+
+// Scope and conversation must be the canonical activated main, never a
+// task or arbitrary path/epoch. Cursor traverses a frozen archive index.
+enum CoordinatorHistoryOrigin {
+  COORDINATOR_HISTORY_ORIGIN_UNSPECIFIED = 0;
+  COORDINATOR_HISTORY_ORIGIN_HUMAN = 1;
+  COORDINATOR_HISTORY_ORIGIN_ASSISTANT = 2;
+}
+message CoordinatorHistoryCursor {
+  uint32 turn_index = 1;
+  CoordinatorHistoryOrigin origin = 2;
+  uint32 byte_offset = 3;
+}
+message ReadCoordinatorHistory {
+  string progress_session = 1;
+  ResearchProgressScope scope = 2;
+  string conversation_id = 3;
+  uint64 expected_main_revision = 4;
+  CoordinatorHistoryCursor cursor = 5;
+  uint32 limit = 6; // 1..8
+}
+message CoordinatorHistoryTelemetry {
+  string receipt_id = 1;
+  optional string reported_model = 2;
+  ResearchTurnStatistics statistics = 3;
+}
+message CoordinatorHistoryChunk {
+  string session_epoch = 1;
+  uint64 turn = 2;
+  uint64 project_generation = 3;
+  string profile_name = 4;
+  uint64 started_ms = 5;
+  optional uint64 ended_ms = 6;
+  optional ResearchTurnOutcome outcome = 7;
+  CoordinatorHistoryOrigin origin = 8;
+  uint32 byte_offset = 9;
+  bool message_complete = 10;
+  string text = 11; // exact UTF-8 chunk <= 8192 bytes
+  bool source_truncated = 12;
+  CoordinatorHistoryTelemetry telemetry = 13; // first assistant chunk only
+  uint32 turn_index = 14;
+}
+message CoordinatorHistoryPage {
+  ResearchProgressScope scope = 1;
+  string conversation_id = 2;
+  uint64 main_revision = 3;
+  ResearchArchiveAvailability availability = 4;
+  uint32 total_turns = 5;
+  repeated CoordinatorHistoryChunk chunks = 6;
+  CoordinatorHistoryCursor next = 7;
 }

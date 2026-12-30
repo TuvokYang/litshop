@@ -139,7 +139,7 @@ fn tool_counts(p:domain::ToolCounts)->ResearchToolCounts{
     ResearchToolCounts{started:p.started,completed:p.completed,failed:p.failed,denied:p.denied,unresolved:p.unresolved}
 }
 fn turn(p:domain::RecordedTurnStatistics)->ResearchRecordedTurn{
-    use domain::{TokenBasis,TurnOutcome};
+    use domain::TurnOutcome;
     let stats=p.statistics;
     ResearchRecordedTurn{attempt_id:p.attempt_id,session_epoch:p.session_epoch,turn:p.turn,telemetry_id:p.telemetry_id,
         project_generation:p.project_generation,started_ms:p.started_ms,ended_ms:p.ended_ms,
@@ -147,7 +147,11 @@ fn turn(p:domain::RecordedTurnStatistics)->ResearchRecordedTurn{
             TurnOutcome::Completed=>ResearchTurnOutcome::Completed,TurnOutcome::Cancelled=>ResearchTurnOutcome::Cancelled,
             TurnOutcome::Failed=>ResearchTurnOutcome::Failed,TurnOutcome::Interrupted=>ResearchTurnOutcome::Interrupted,
         }) as i32,
-        statistics:Some(ResearchTurnStatistics{
+        statistics:Some(turn_statistics(stats))}
+}
+fn turn_statistics(stats:domain::TurnStatistics)->ResearchTurnStatistics{
+    use domain::TokenBasis;
+    ResearchTurnStatistics{
             tokens:Some(ResearchTokens{read:stats.tokens.read,write:stats.tokens.write,read_cache:stats.tokens.read_cache,
                 write_cache:stats.tokens.write_cache,input_total:stats.tokens.input_total}),
             token_basis:(match stats.token_basis{
@@ -160,7 +164,32 @@ fn turn(p:domain::RecordedTurnStatistics)->ResearchRecordedTurn{
             tools:Some(ResearchToolObservation{provider:Some(tool_counts(stats.tools.provider)),native:Some(tool_counts(stats.tools.native)),
                 rounds:stats.tools.rounds,truncated:stats.tools.truncated}),
             elapsed_ms:stats.elapsed_ms,average_tps:stats.average_tps,max_tps:stats.max_tps,rpm:stats.rpm,cache_hit_percent:stats.cache_hit_percent,
-        })}
+        }
+}
+fn history_cursor(p:domain::HistoryCursor)->WireResult<CoordinatorHistoryCursor>{
+    Ok(CoordinatorHistoryCursor{turn_index:count(p.turn_index)?,origin:history_origin(p.origin),byte_offset:count(p.byte_offset)?})
+}
+fn history_origin(p:domain::HistoryOrigin)->i32{
+    (match p{domain::HistoryOrigin::Human=>CoordinatorHistoryOrigin::Human,domain::HistoryOrigin::Assistant=>CoordinatorHistoryOrigin::Assistant}) as i32
+}
+fn history_cursor_from_wire(p:CoordinatorHistoryCursor)->WireResult<domain::HistoryCursor>{
+    let origin=match CoordinatorHistoryOrigin::try_from(p.origin).map_err(|_|invalid())?{
+        CoordinatorHistoryOrigin::Human=>domain::HistoryOrigin::Human,
+        CoordinatorHistoryOrigin::Assistant=>domain::HistoryOrigin::Assistant,
+        _=>return Err(invalid()),
+    };
+    Ok(domain::HistoryCursor{turn_index:p.turn_index as usize,origin,byte_offset:p.byte_offset as usize})
+}
+fn history_chunk(p:domain::HistoryChunk)->WireResult<CoordinatorHistoryChunk>{
+    use domain::TurnOutcome;
+    Ok(CoordinatorHistoryChunk{turn_index:count(p.turn_index)?,session_epoch:p.session_epoch,turn:p.turn,project_generation:p.project_generation,
+        profile_name:p.profile_name,started_ms:p.started_ms,ended_ms:p.ended_ms,
+        outcome:p.outcome.map(|o|(match o{TurnOutcome::Completed=>ResearchTurnOutcome::Completed,
+            TurnOutcome::Cancelled=>ResearchTurnOutcome::Cancelled,TurnOutcome::Failed=>ResearchTurnOutcome::Failed,
+            TurnOutcome::Interrupted=>ResearchTurnOutcome::Interrupted}) as i32),
+        origin:history_origin(p.origin),byte_offset:count(p.byte_offset)?,message_complete:p.message_complete,text:p.text,
+        source_truncated:p.source_truncated,telemetry:p.telemetry.map(|t|CoordinatorHistoryTelemetry{
+            receipt_id:t.receipt_id,reported_model:t.reported_model,statistics:Some(turn_statistics(t.statistics))})})
 }
 fn task(p:domain::TaskProjection)->WireResult<ResearchTaskProjection>{
     Ok(ResearchTaskProjection{id:p.id,revision:p.revision,title:p.title,parent_id:p.parent_id,
@@ -221,6 +250,7 @@ struct Entry{
     scope:domain::ProgressScope,
     view:domain::ResearchProgressView,
     touched:Instant,
+    history_next:Option<domain::HistoryCursor>,
 }
 /// Local connection lifetime only. Expiry is checked before dispatch, and
 /// release discards the exact opaque view (even when its journal is stale).
@@ -279,7 +309,7 @@ impl ProgressViews{
         let scope=h.scope.clone();let h=header(h)?;
         // Retain only after exact view/projection is safe to represent.
         if self.entries.contains_key(&scope.view_id){return Err(stale());}
-        self.entries.insert(scope.view_id.clone(),Entry{scope,view,touched:Instant::now()});
+        self.entries.insert(scope.view_id.clone(),Entry{scope,view,touched:Instant::now(),history_next:None});
         Ok(h)
     }
     pub(crate) fn read_page(&mut self,library:&RootBinding,studies:Option<&RootBinding>,req:ReadResearchProgressPage)->WireResult<ResearchProgressPage>{
@@ -363,6 +393,28 @@ impl ProgressViews{
         entry.view.coordinator(&entry.scope,&current).map_err(|_|stale())?;
         if reply.encoded_len()>domain::MAX_PROGRESS_PAGE_BYTES{return Err(RpcError::new(-32012,"Coordinator progress page exceeds wire budget"))}
         entry.touched=Instant::now();Ok(reply)
+    }
+    pub(crate) fn has_reviewed_archive(&self)->bool{self.archive.is_some()}
+    pub(crate) fn read_coordinator_history(&mut self,library:&RootBinding,studies:Option<&RootBinding>,req:ReadCoordinatorHistory)->WireResult<CoordinatorHistoryPage>{
+        self.authorize(&req.progress_session)?;
+        let studies=studies.ok_or_else(unavailable)?;
+        if self.archive.is_none(){return Err(unavailable())}
+        let scope=scope_from_wire(req.scope)?;
+        if !uuid(&req.conversation_id)||req.expected_main_revision==0||!(1..=domain::MAX_HISTORY_PAGE as u32).contains(&req.limit){return Err(invalid())}
+        let cursor=req.cursor.map(history_cursor_from_wire).transpose()?;
+        let current=||roots_current(library,studies,self.archive.as_ref());
+        let entry=self.entries.get_mut(&scope.view_id).ok_or_else(stale)?;
+        if entry.scope!=scope{return Err(stale())}
+        // Continuation must be the exact cursor issued by this view. An owner
+        // can explicitly start again, never jump to arbitrary byte offsets.
+        if cursor.is_some()&&cursor!=entry.history_next{return Err(invalid())}
+        let page=entry.view.coordinator_history(&scope,&req.conversation_id,req.expected_main_revision,cursor,req.limit as usize,&current).map_err(|_|stale())?;
+        let reply=CoordinatorHistoryPage{scope:Some(scope_to_wire(scope)),conversation_id:page.conversation_id,
+            main_revision:page.main_revision,availability:archive(page.availability),total_turns:count(page.total_turns)?,
+            chunks:page.chunks.into_iter().map(history_chunk).collect::<WireResult<_>>()?,
+            next:page.next.clone().map(history_cursor).transpose()?};
+        if reply.encoded_len()>domain::MAX_PROGRESS_PAGE_BYTES{return Err(RpcError::new(-32012,"Coordinator history page exceeds budget"))}
+        entry.history_next=page.next;entry.touched=Instant::now();Ok(reply)
     }
     pub(crate) fn release(&mut self,req:ReleaseResearchProgress)->WireResult<Empty>{
         self.authorize(&req.progress_session)?;
