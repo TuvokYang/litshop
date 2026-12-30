@@ -5,7 +5,7 @@ use super::*;
 use crate::i18n;
 use crate::design_system as ds;
 use crate::research_activity::{ActivityStore,Origin,Phase};
-use litshop_plugins::agent_profiles::{AgentRegistry, AgentProfile,AgentRoles,AgentRoleKind, AgentLaunchReview,ResearchAccess,ResearchTransport,ResearchTemplate,ProfileChoice,ConfigValue};
+use litshop_plugins::agent_profiles::{AgentRegistry, AgentProfile,AgentRoles, AgentLaunchReview,ResearchAccess,ResearchTransport,ResearchTemplate,ProfileChoice,ConfigValue};
 use litshop_plugins::acp_sessions::{SessionManager, SessionPhase, SavedConversation, HistoryRestoreBlock, NegotiatedCapabilities};
 use litshop_plugins::acp::{AcpAuthMethod,AcpEvent};
 use gpui_component::button::{Button,ButtonVariants};
@@ -336,7 +336,7 @@ struct ProfileForm{
     program_path:Option<PathBuf>,cwd_path:Option<PathBuf>,
     cwd:Entity<InputState>,env_refs:Vec<Entity<InputState>>,timeout:Entity<InputState>,context_budget:Entity<InputState>,agy_agent:Entity<InputState>,agy:litshop_plugins::agent_runtime_options::AgyOptions,custom_prompt:Entity<InputState>,
     edit:Option<(String,u64)>,draft_id:Option<String>,managed_pin:Option<litshop_plugins::agent_catalog::ManagedAgentPin>,
-    enabled:bool,default_requested:bool,roles:AgentRoles,access:ResearchAccess,transport:ResearchTransport,whole_library:bool,persistent_auth_home:bool,
+    enabled:bool,roles:AgentRoles,access:ResearchAccess,transport:ResearchTransport,whole_library:bool,persistent_auth_home:bool,
     template:ResearchTemplate,choices:Vec<ProfileChoice>,tools:BTreeSet<String>,
     subscriptions:Vec<gpui::Subscription>,
 }
@@ -344,7 +344,7 @@ impl ProfileForm{
     fn new(window:&mut Window,cx:&mut Context<AgentWindow>)->Self{
         let mut this=Self{name:input_hint(window,cx,1,"",i18n::text("agent.profile-name")),program:input_hint(window,cx,1,"",i18n::text("agent.settings.program-hint")),args:vec![],
             program_path:None,cwd_path:None,cwd:input_hint(window,cx,1,"",i18n::text("agent.settings.temp-workspace")),env_refs:vec![],timeout:input(window,cx,1,"180"),context_budget:input_hint(window,cx,1,"",i18n::text("agent.budget.hint")),agy_agent:input_hint(window,cx,1,"",i18n::text("agent.settings.agent-default")),agy:Default::default(),
-            custom_prompt:input_hint(window,cx,5,"",i18n::text("agent.settings.prompt-hint")),edit:None,draft_id:None,managed_pin:None,enabled:true,default_requested:false,roles:AgentRoles::default(),
+            custom_prompt:input_hint(window,cx,5,"",i18n::text("agent.settings.prompt-hint")),edit:None,draft_id:None,managed_pin:None,enabled:true,roles:AgentRoles::default(),
             access:ResearchAccess::Off,transport:ResearchTransport::Both,whole_library:false,persistent_auth_home:false,
             template:ResearchTemplate::None,choices:vec![],tools:BTreeSet::new(),subscriptions:vec![]};
         this.observe(cx);this
@@ -392,7 +392,7 @@ impl ProfileForm{
             &&self.args.is_empty()&&self.env_refs.is_empty()&&self.cwd.read(cx).value().is_empty()
             &&self.custom_prompt.read(cx).value().is_empty()&&self.choices.is_empty()&&self.tools.is_empty()
             &&self.context_budget.read(cx).value().trim().is_empty()&&self.agy_agent.read(cx).value().trim().is_empty()&&self.agy.is_default()
-            &&self.timeout.read(cx).value().to_string()=="180"&&self.enabled&&!self.default_requested&&self.roles==AgentRoles::default()&&!self.whole_library
+            &&self.timeout.read(cx).value().to_string()=="180"&&self.enabled&&self.roles==AgentRoles::default()&&!self.whole_library
             &&self.managed_pin.is_none()&&!self.persistent_auth_home&&self.access==ResearchAccess::Off&&self.transport==ResearchTransport::Both&&self.template==ResearchTemplate::None
     }
 }
@@ -580,7 +580,6 @@ impl AgentWindow{
         // Settings entry chooses a stable default/first record; no process starts.
         if let Some(p)=this.registry.profiles.iter().find(|p|Some(&p.id)==this.registry.default_id.as_ref()).or_else(||this.registry.profiles.first()).cloned(){
             this.form.populate(&p,window,cx);
-            this.form.default_requested=this.registry.default_id.as_deref()==Some(p.id.as_str());
         }
         let executor=cx.background_executor().clone();
         cx.spawn(async move|weak,cx|loop{
@@ -624,7 +623,6 @@ impl AgentWindow{
         let Some((id,_))=&self.form.edit else{return !self.form.empty(cx);};
         let Some(saved)=self.registry.profiles.iter().find(|p|&p.id==id) else{return true;};
         self.form.profile(cx).map_or(true,|p|&p!=saved)
-            ||self.form.default_requested!=(self.registry.default_id.as_deref()==Some(id.as_str()))
     }
     fn confirm_discard_settings(&self,cx:&Context<Self>)->bool{
         !self.settings_dirty(cx)||MessageDialog::new().set_title(i18n::text("agent.settings.discard-title"))
@@ -651,7 +649,6 @@ impl AgentWindow{
         let mut new=ProfileForm::new(window,cx);
         if let Some(p)=id.and_then(|id|self.registry.profiles.iter().find(|p|p.id==id)){
             new.populate(p,window,cx);
-            new.default_requested=self.registry.default_id.as_deref()==Some(p.id.as_str());
         }else{
             // This is an explicitly opened settings draft only; nothing is
             // written or created when entering the research workbench.
@@ -669,7 +666,7 @@ impl AgentWindow{
         let registry=AgentRegistry::load(&litshop_plugins::agent_profiles::default_registry_path()?)?;
         let p=existing.fresh_copy(registry.next_profile_name(&existing.name))?;
         let id=p.id.clone();
-        self.form.populate(&p,window,cx);self.form.edit=None;self.form.draft_id=Some(id);self.form.default_requested=false;self.settings_notice=None;Ok(())
+        self.form.populate(&p,window,cx);self.form.edit=None;self.form.draft_id=Some(id);self.settings_notice=None;Ok(())
     }
     fn remove_profile(&mut self,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
         let (id,rev)=self.form.edit.clone().context(i18n::text("agent.settings.unsaved"))?;
@@ -692,11 +689,8 @@ impl AgentWindow{
                 next.update(p.clone(),*rev)?;
             }
         }else{next.insert(p.clone())?;}
-        if self.form.default_requested&&p.enabled{next.set_default(Some(&p.id))?;}
-        else if next.default_id.as_deref()==Some(p.id.as_str()){next.set_default(None)?;}
         next.save(&path)?;
         self.form.edit=Some((p.id.clone(),p.revision));self.form.draft_id=None;
-        self.form.default_requested=next.default_id.as_deref()==Some(p.id.as_str());
         self.registry=next;self.registry_error=None;self.settings_notice=Some(i18n::text("agent.settings.saved").to_owned());Ok(())
     }
     fn review_profile(&mut self,id:&str)->Result<()>{

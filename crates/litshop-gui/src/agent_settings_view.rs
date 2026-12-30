@@ -30,28 +30,6 @@ fn template_key(t:ResearchTemplate)->&'static str{match t{
     ResearchTemplate::None=>"agent.settings.none",ResearchTemplate::DeepRead=>"agent.settings.deep-read",ResearchTemplate::Review=>"agent.settings.review-template",
     ResearchTemplate::Evidence=>"agent.settings.evidence",ResearchTemplate::Methods=>"agent.settings.methods",ResearchTemplate::Gaps=>"agent.settings.gaps",
     ResearchTemplate::Verify=>"agent.settings.verify",ResearchTemplate::Synthesis=>"agent.settings.synthesis",ResearchTemplate::Reproduce=>"agent.settings.reproduce"}}
-const PROFILE_ROLE_OPTIONS:[AgentRoleKind;3]=[AgentRoleKind::Coordinator,AgentRoleKind::Executor,AgentRoleKind::Reviewer];
-fn role_checkbox_key(role:AgentRoleKind)->&'static str{match role{
-    AgentRoleKind::Coordinator=>"study.agent.coordinator",AgentRoleKind::Executor=>"study.agent.executor",AgentRoleKind::Reviewer=>"study.agent.reviewer",
-}}
-fn role_checkbox_checked(roles:&AgentRoles,role:AgentRoleKind)->bool{match role{
-    AgentRoleKind::Coordinator=>roles.coordinator,AgentRoleKind::Executor=>roles.executor,AgentRoleKind::Reviewer=>roles.reviewer,
-}}
-/// Role-local checkbox uses Litshop's embedded SVG rather than the
-/// component's unavailable bundled check asset. Both checked and unchecked
-/// states are visible, and the entire labelled control is keyboard/clickable.
-fn role_checkbox_view(index:usize,role:AgentRoleKind,checked:bool)->gpui::Stateful<Div>{
-    let key=role_checkbox_key(role);let tip=i18n::action(key).full;
-    div().id(("agent-profile-role",index)).tab_index(0).h(px(24.)).flex().flex_shrink_0().items_center().gap_1().rounded_sm().px_1().cursor_pointer()
-        .hover(|s|s.bg(rgb(ds::HOVER))).focus(|s|s.border_1().border_color(rgb(ds::ACCENT)))
-        .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
-        .child(div().size(px(16.)).flex_shrink_0().rounded_sm().border_1().border_color(rgb(if checked{ds::ACCENT}else{0x9299A3})).bg(rgb(if checked{ds::ACCENT}else{ds::SURFACE}))
-            .flex().items_center().justify_center().children(checked.then(||ds::icon("check",0xFFFFFF,13.))))
-        .child(div().text_sm().child(i18n::compact(key)))
-}
-fn set_role_checkbox(roles:&mut AgentRoles,role:AgentRoleKind,value:bool){match role{
-    AgentRoleKind::Coordinator=>roles.coordinator=value,AgentRoleKind::Executor=>roles.executor=value,AgentRoleKind::Reviewer=>roles.reviewer=value,
-}}
 fn config_label(value:&ConfigValue)->String{match value{
     ConfigValue::Select(s)=>approval_visible(s),ConfigValue::Boolean(b)=>i18n::compact(if *b{"agent.settings.on"}else{"agent.settings.off"}).into()}}
 impl AgentWindow{
@@ -74,23 +52,19 @@ impl AgentWindow{
         let dirty=self.settings_dirty(cx);
         let title=self.form.name.read(cx).value().trim().to_owned();
         let title=if title.is_empty(){i18n::text("agent.settings.new-profile").to_owned()}else{approval_visible(&title)};
-        let mut rows=self.registry.profiles.iter().enumerate().filter(|(_,p)|search.is_empty()||p.name.to_lowercase().contains(&search)).collect::<Vec<_>>();
-        rows.sort_by_key(|(_,p)|self.registry.default_id.as_ref()!=Some(&p.id));
+        let rows=self.registry.profiles.iter().enumerate().filter(|(_,p)|search.is_empty()||p.name.to_lowercase().contains(&search)).collect::<Vec<_>>();
         let profile_list=div().w(px(if is_compact{142.}else{224.})).flex_shrink_0().min_h_0().flex().flex_col()
             .bg(rgb(0xF6F7F9)).border_r_1().border_color(rgb(ds::LINE)).p_2().gap_2()
             .child(div().flex().items_center().gap_1()
-                .child(ds::action("agent-config-back","chevron-left",i18n::action("agent.back"),false).on_click(cx.listener(|this,_,_,cx|{
-                    if this.confirm_discard_settings(cx){this.config_open=false;this.error=None;cx.notify();}
-                })))
                 .child(div().flex_1().min_w_0().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child("Agent"))
                 .child(ds::action("agent-profile-new","add",i18n::action("agent.new"),false).on_click(cx.listener(|this,_,window,cx|{
-                    let r=this.prepare_profile(None,window,cx);this.report(r,cx);
+                    let r=open_agent_add_owned(this.library_root.clone(),window,cx);this.report(r,cx);
                 }))))
             .child(Input::new(&self.profile_search))
             .child(div().text_xs().text_color(rgb(ds::MUTED)).child(i18n::text("agent.settings.local-profiles")))
             .child(div().id("agent-settings-profiles").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_1()
                 .children(rows.into_iter().map(|(i,p)|{
-                    let id=p.id.clone();let active=edited.as_ref()==Some(&id);let default=self.registry.default_id.as_ref()==Some(&id);
+                    let id=p.id.clone();let active=edited.as_ref()==Some(&id);
                     let tip=approval_visible(&p.name);
                     div().id(("agent-profile-select",i)).tab_index(0).min_w_0().flex().items_center().gap_2().rounded_md().p_2().cursor_pointer()
                         .when(active,|d|d.bg(rgb(0xE3ECFC))).hover(|s|s.bg(rgb(0xEDF0F5))).focus(|s|s.border_1().border_color(rgb(ds::ACCENT)))
@@ -98,13 +72,14 @@ impl AgentWindow{
                         .child(ds::icon("agent",if p.enabled{ds::ACCENT}else{ds::MUTED},20.))
                         .child(div().min_w_0().flex_1().flex().flex_col()
                             .child(div().truncate().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(approval_visible(&p.name)))
-                            .child(div().text_xs().text_color(rgb(ds::MUTED)).child(i18n::compact(if default{"agent.settings.default"}else if p.enabled{"agent.settings.on"}else{"agent.settings.off"}))))
+                            .child(div().text_xs().text_color(rgb(ds::MUTED)).child(i18n::compact(if p.enabled{"agent.settings.on"}else{"agent.settings.off"}))))
                         .on_click(cx.listener(move|this,_,window,cx|{let r=this.prepare_profile(Some(id.clone()),window,cx);this.report(r,cx);}))
                 }))
-                .children((edited.is_none()).then(||div().flex().items_center().rounded_md().p_2().bg(rgb(0xE3ECFC))
-                    .child(div().truncate().text_sm().child(i18n::compact("agent.settings.new-profile"))))))
-            .child(div().flex().items_center().gap_1().child(ds::action("agent-profile-refresh","refresh",i18n::action("agent.refresh"),!is_compact)
-                .on_click(cx.listener(|this,_,window,cx|{let r=this.cancel_settings(window,cx);this.report(r,cx);}))));
+            );
+        if self.registry.profiles.is_empty() && self.form.empty(cx){
+            return div().size_full().min_w_0().min_h_0().flex().bg(rgb(ds::SURFACE)).child(profile_list)
+                .child(div().flex_1().flex().items_center().justify_center().child(muted(i18n::text("agent.picker.empty"))));
+        }
         let test_ready=!dirty&&edited.is_some()&&self.form.enabled;
         let has_saved=edited.is_some();
         let tabs=div().flex().flex_wrap().items_center().gap_1().min_w_0().px_2().py_1().border_b_1().border_color(rgb(ds::LINE))
@@ -182,23 +157,11 @@ impl AgentWindow{
                 if this.form.env_refs.len()<32{this.form.env_refs.push(input_hint(window,cx,1,"",i18n::text("agent.settings.env-example")));this.form.observe(cx);}cx.notify();
             }))));
         div().flex().flex_col().gap_3().min_w_0()
-            .child(self.render_agent_catalog(cx))
             .child(section("agent.settings.basic","agent",div().flex().flex_col()
                 .child(input_row("agent.profile-name",&self.form.name,compact))
                 .child(row("agent.settings.enabled",onoff("agent-profile-enabled",self.form.enabled).on_click(cx.listener(|this,_,_,cx|{
-                    this.form.enabled=!this.form.enabled;if !this.form.enabled{this.form.default_requested=false;}cx.notify();
+                    this.form.enabled=!this.form.enabled;cx.notify();
                 })),compact))
-                .child(row("agent.settings.default",onoff("agent-profile-default",self.form.default_requested).on_click(cx.listener(|this,_,_,cx|{
-                    if this.form.enabled{this.form.default_requested=!this.form.default_requested;}cx.notify();
-                })),compact))
-                .child(row("study.agent.role",div().flex().flex_wrap().items_center().gap_3()
-                    .children(PROFILE_ROLE_OPTIONS.into_iter().enumerate().map(|(index,role)|{
-                        role_checkbox_view(index,role,role_checkbox_checked(&self.form.roles,role))
-                            .on_click(cx.listener(move|this,_,_,cx|{
-                                let next=!role_checkbox_checked(&this.form.roles,role);
-                                set_role_checkbox(&mut this.form.roles,role,next);cx.notify();
-                            }))
-                    })),compact))
                 .child(row("agent.settings.protocol",div().flex().child(status_chip("agent.settings.stdio")),compact))))
             .child(section("agent.settings.launch","plug",div().flex().flex_col()
                 .children(self.form.managed_pin.as_ref().map(|pin|div().flex().flex_col().gap_1().px_3().py_2()
@@ -443,22 +406,5 @@ impl AgentWindow{
             if let Some(caps)=&probe.capabilities{body=body.child(row("agent.settings.protocol",muted(format!("ACP v{}",caps.protocol_version)),compact));}
         }else{body=body.child(div().p_3().child(muted(i18n::text("agent.settings.no-log"))));}
         div().flex().flex_col().gap_3().min_w_0().child(section("agent.settings.test-log","history",body))
-    }
-}
-
-
-#[cfg(test)]
-mod role_checkbox_tests{
-    use super::*;
-    #[test]
-    fn independent_role_checkboxes_preserve_other_bits(){
-        let mut roles=AgentRoles::default();
-        assert!(PROFILE_ROLE_OPTIONS.iter().all(|&r|role_checkbox_checked(&roles,r)));
-        set_role_checkbox(&mut roles,AgentRoleKind::Executor,false);
-        assert!(roles.coordinator&&!roles.executor&&roles.reviewer);
-        set_role_checkbox(&mut roles,AgentRoleKind::Coordinator,false);
-        assert!(!roles.coordinator&&!roles.executor&&roles.reviewer);
-        set_role_checkbox(&mut roles,AgentRoleKind::Executor,true);
-        assert!(!roles.coordinator&&roles.executor&&roles.reviewer);
     }
 }

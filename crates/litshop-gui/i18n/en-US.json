@@ -6756,6 +6756,18 @@
     "compact": "Timeout",
     "full": "Timeout (seconds, 1–3600)"
   },
+  "agent.picker.empty": {
+    "compact": "No saved profiles",
+    "full": "No saved profiles"
+  },
+  "agent.picker.custom": {
+    "compact": "Custom",
+    "full": "Custom"
+  },
+  "agent.picker.provider": {
+    "compact": "Provider",
+    "full": "Provider"
+  },
   "agent.budget.heading": {
     "compact": "Context",
     "full": "Context"

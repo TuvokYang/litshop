@@ -6756,6 +6756,18 @@
     "compact": "时限",
     "full": "超时（秒，1–3600）"
   },
+  "agent.picker.empty": {
+    "compact": "暂无配置",
+    "full": "暂无配置"
+  },
+  "agent.picker.custom": {
+    "compact": "自定义",
+    "full": "自定义"
+  },
+  "agent.picker.provider": {
+    "compact": "提供方",
+    "full": "提供方"
+  },
   "agent.budget.heading": {
     "compact": "上下文",
     "full": "上下文"

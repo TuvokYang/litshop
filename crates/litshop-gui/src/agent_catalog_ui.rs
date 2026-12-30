@@ -214,6 +214,8 @@ impl Job {
 
 #[derive(Default)]
 pub(super) struct CatalogUi{
+    picker_kind:Option<AgentKind>,
+    picker_pending:bool,
     scan_generation:Generation,
     scan:Option<Pending<Result<Vec<AgentDetection>>>>,
     entries:Vec<AgentDetection>,
@@ -365,6 +367,10 @@ impl CatalogUi {
                 }
             }
         }
+        if changed && self.job.is_none() && self.dialog.is_none() && self.scan.is_none() && !self.scan_error && self.picker_pending {
+            self.picker_pending=false;
+            if let Some(kind)=self.picker_kind{if self.select(kind).is_err(){self.scan_error=true;}}
+        }
         let Some(job)=self.job.as_ref()else{return changed};
         let pending=job.pending();
         let (generation,result)=match pending.rx.try_recv(){
@@ -445,46 +451,92 @@ fn panel(title_key:&'static str,icon:&'static str,body:Div)->Div{
         .child(body)
 }
 impl AgentWindow{
-    pub(super) fn render_agent_catalog(&self,cx:&mut Context<Self>)->Div{
+    /// Only mounted inside the explicitly opened Add window. Discovery is
+    /// metadata-only. A selected executable is verified before it is run.
+    pub(super) fn render_add_agent_picker(&self,cx:&mut Context<Self>)->Div {
         let state=&self.catalog;
-        let scan_generation=state.scan_generation.0;
-        let busy=state.scan.is_some()||state.job.is_some()||state.dialog.is_some();
-        let mut body=div().flex().flex_col().gap_1().px_3().py_2();
-        body=body.child(div().flex().gap_2().items_center().child(div().flex_1().min_w_0().child(muted(i18n::text("agent.catalog.notice"))))
-            .child(ds::action("agent-catalog-scan","refresh",i18n::action("agent.refresh"),false)
-                .when(busy,|d|d.opacity(0.45)).on_click(cx.listener(move|this,_,_,cx|{
-                    if !busy&&this.catalog.job.is_none(){this.catalog.scan();cx.notify();}
-                }))));
-        if state.scan.is_some(){body=body.child(chip("agent.catalog.scanning"));}
-        if state.scan_error{body=body.child(div().text_sm().text_color(rgb(ds::DANGER)).child(i18n::text("agent.catalog.scan-failed")));}
-        for (i,entry) in builtin_agent_catalog().into_iter().enumerate(){
-            let detection=state.entries.iter().find(|d|d.entry.kind==entry.kind);
-            let probe=state.verified.get(entry.id);
-            let key=if state.scan.is_some(){"agent.catalog.scanning"}else if let Some(probe)=probe{status_key(&probe.status)}
-                else if let Some(detection)=detection{status_key(&detection.status)}else{"agent.settings.not-tested"};
-            let kind=entry.kind;
-            let can_select=!busy&&detection.is_some();
-            // The exact name is static; versions, paths and status explanations
-            // from metadata and probe are shown as untrusted display data only.
-            let summary=probe.map(|p|p.version.as_deref().map(safe_notice).unwrap_or_else(||catalog_notice(&p.message)))
-                .or_else(||detection.map(|d|catalog_notice(&d.message)));
-            let row=div().id(("agent-builtin-row",i)).min_w_0().flex().items_center().gap_2()
-                .border_t_1().border_color(rgb(ds::LINE)).py_2()
-                .child(ds::icon("agent",ds::ACCENT,18.))
-                .child(div().flex_1().min_w_0().flex().flex_col()
-                    .child(div().truncate().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(entry.name))
-                    .children(summary.filter(|text|!text.is_empty()).map(|text|div().truncate().text_xs().text_color(rgb(ds::MUTED)).child(text))))
-                .child(chip(key))
-                .child(ds::action(("agent-builtin-select",i),if detection.is_some_and(|d|d.candidate.is_some()){"plug"}else{"download"},
-                    i18n::action(if detection.is_some_and(|d|d.candidate.is_some()){"agent.catalog.review"}else{"agent.catalog.install"}),false)
-                    .when(!can_select,|d|d.opacity(0.45)).on_click(cx.listener(move|this,_,_,cx|{
-                        if can_select&&this.catalog.scan_generation.current(scan_generation)&&this.catalog.scan.is_none(){
-                            let r=this.catalog.select(kind);this.report(r,cx);
-                        }
-                    })));
-            body=body.child(row);
+        let weak=cx.weak_entity();
+        let scan_id=state.scan_generation.0;
+        let manual=state.picker_kind.is_none();
+        let choose=Button::new("add-agent-preset").small().label(state.picker_kind.map(title).unwrap_or_else(||i18n::text("agent.picker.custom").into()))
+            .dropdown_menu(move|menu,_,_|{
+                let manual=weak.clone();
+                let mut menu=menu.item(PopupMenuItem::new(i18n::text("agent.picker.custom")).on_click(move|_,window,cx|{
+                    let _=manual.update(cx,|this,cx|{if this.catalog.picker_kind.take().is_some(){this.reset_profile_form(None,window,cx);}cx.notify();});
+                }));
+                for entry in builtin_agent_catalog(){
+                    let weak=weak.clone();let kind=entry.kind;
+                    menu=menu.item(PopupMenuItem::new(entry.name).on_click(move|_,window,cx|{
+                        let _=weak.update(cx,|this,cx|{
+                            if !this.add_profile_dialog||this.catalog.job.is_some()||this.catalog.dialog.is_some(){return;}
+                            this.reset_profile_form(None,window,cx);this.catalog.picker_kind=Some(kind);this.catalog.picker_pending=false;
+                            if this.catalog.scan.is_none()&&this.catalog.scan_generation.current(scan_id)&&!this.catalog.entries.is_empty(){
+                                let r=this.catalog.select(kind);this.report(r,cx);
+                            }else{this.catalog.picker_pending=this.catalog.scan.is_some();cx.notify();}
+                        });
+                    }));
+                }
+                menu
+            });
+        let labelled=|key:&'static str,control:gpui::AnyElement|{
+            div().min_w_0().flex().flex_col().gap_1().child(div().text_sm().text_color(rgb(ds::MUTED)).child(i18n::text(key))).child(control)
+        };
+        let mut body=div().id("add-agent-fields").min_h_0().min_w_0().flex_1().overflow_y_scroll().flex().flex_col().gap_3().p_4()
+            .child(labelled("agent.picker.provider",choose.into_any_element()));
+        if manual{
+            body=body.child(labelled("agent.profile-name",Input::new(&self.form.name).into_any_element()))
+                .child(labelled("agent.program",div().flex().items_center().gap_2().min_w_0()
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.form.program)))
+                    .child(Button::new("add-agent-browse").small().ghost().label(i18n::compact("agent.browse")).on_click(cx.listener(|this,_,window,cx|{
+                        let original=this.form.program.read(cx).value().to_string();
+                        let r=this.pick_agent_path(crate::file_picker::Request::file(),window,cx,move|this,path,window,cx|{
+                            anyhow::ensure!(this.form.program.read(cx).value().as_str()==original,"The program path changed while browsing");
+                            let display=crate::path_display::visible_path(&path);
+                            if this.form.name.read(cx).value().trim().is_empty(){
+                                let stem=path.file_stem().and_then(|n|n.to_str()).unwrap_or("Agent");
+                                let name=this.registry.next_profile_name(stem);
+                                this.form.name.update(cx,|v,cx|v.set_value(name,window,cx));
+                            }
+                            this.form.program_path=Some(path);this.form.program.update(cx,|v,cx|v.set_value(display,window,cx));Ok(())
+                        });this.report(r,cx);
+                    }))).into_any_element()));
+            let mut argv=div().flex().flex_col().gap_1();
+            for (index,arg) in self.form.args.iter().enumerate(){
+                argv=argv.child(div().min_w_0().flex().items_center().gap_1()
+                    .child(div().flex_1().min_w_0().child(Input::new(arg)))
+                    .child(Button::new(("add-agent-unarg",index)).small().ghost().label("−").on_click(cx.listener(move|this,_,_,cx|{
+                        if index<this.form.args.len(){this.form.args.remove(index);this.form.observe(cx);}cx.notify();
+                    }))));
+            }
+            argv=argv.child(Button::new("add-agent-arg").small().ghost().label("+").tooltip(i18n::text("agent.settings.add-arg")).on_click(cx.listener(|this,_,window,cx|{
+                if this.form.args.len()<128{this.form.args.push(input(window,cx,1,""));this.form.observe(cx);}cx.notify();
+            })));
+            body=body.child(labelled("agent.settings.argv",argv.into_any_element()));
+        }else if let Some(kind)=state.picker_kind{
+            let hit=state.entries.iter().find(|d|d.entry.kind==kind);
+            let status=if state.scan.is_some(){"agent.catalog.scanning"}else if state.scan_error{"agent.catalog.scan-failed"}else{hit.map_or("agent.settings.not-tested",|d|status_key(&d.status))};
+            let key=if hit.is_some_and(|d|d.candidate.is_some()){"agent.test"}else{"agent.catalog.install"};
+            body=body.child(div().flex().gap_2().items_center().child(chip(status))
+                .child(Button::new("add-agent-prepare").small().label(i18n::compact(key)).disabled(state.scan.is_some()||state.job.is_some()||hit.is_none())
+                    .on_click(cx.listener(move|this,_,_,cx|{
+                        if this.catalog.picker_kind==Some(kind)&&this.catalog.scan_generation.current(scan_id){let r=this.catalog.select(kind);this.report(r,cx);}
+                    }))));
+            if let Some(candidate)=hit.and_then(|d|d.candidate.as_ref()){body=body.child(muted(crate::path_display::visible_path(&candidate.program)));}
+            if state.scan_error{body=body.child(Button::new("add-agent-rescan").small().ghost().label(i18n::compact("agent.refresh"))
+                .on_click(cx.listener(|this,_,_,cx|{this.catalog.scan();cx.notify();})));}
         }
-        panel("agent.catalog.title","agent",body)
+        let valid=manual&&self.form.profile(cx).is_ok();
+        let controls=div().flex().justify_end().items_center().flex_shrink_0().gap_2().py_2().px_4().border_t_1().border_color(rgb(ds::LINE))
+            .child(Button::new("add-agent-cancel").small().label(i18n::compact("agent.cancel")).on_click(cx.listener(|this,_,window,cx|{
+                this.shutdown();window.remove_window();cx.notify();
+            })))
+            .children(manual.then(||Button::new("add-agent-save").small().label(i18n::compact("agent.add-agent")).disabled(!valid)
+                .on_click(cx.listener(|this,_,window,cx|{
+                    if !this.add_profile_dialog||this.catalog.picker_kind.is_some(){return;}
+                    let result=this.save_profile(cx);
+                    if result.is_ok(){this.shutdown();window.remove_window();}this.report(result,cx);
+                }))));
+        div().size_full().flex().flex_col().min_w_0().min_h_0().bg(rgb(ds::SURFACE)).child(body).child(controls)
     }
     pub(super) fn render_catalog_dialog(&self,cx:&mut Context<Self>)->Div{
         let Some(dialog)=&self.catalog.dialog else{return div()};
@@ -532,12 +584,13 @@ impl AgentWindow{
                 if let Some(version)=&probe.version{body=body.child(safe_notice(version));}
                 if let Some(version)=probe.protocol_version{body=body.child(format!("ACP v{version}"));}
                 if ready{
-                    body=body.child(muted(i18n::text("agent.catalog.ready-hint")));
-                    if !probe.auth_methods.is_empty(){body=body.child(muted(i18n::text("agent.catalog.login-hint")));}
                     if self.settings_dirty(cx){body=body.child(div().text_sm().text_color(rgb(ds::DANGER)).child(i18n::text("agent.catalog.replace-draft")));}
-                    controls=controls.child(ds::action("agent-catalog-apply","check",i18n::action("agent.catalog.apply"),true)
+                    controls=controls.child(ds::action("agent-catalog-apply","check",i18n::action("agent.add-agent"),true)
                         .bg(rgb(0xE3ECFC)).on_click(cx.listener(move|this,_,window,cx|{
-                            if this.catalog.current_dialog(generation,kind){let r=this.apply_catalog_profile(window,cx);this.report(r,cx);}
+                            if this.add_profile_dialog&&this.catalog.current_dialog(generation,kind){
+                                let r=this.apply_catalog_profile(window,cx).and_then(|_|this.save_profile(cx));
+                                if r.is_ok(){this.shutdown();window.remove_window();}this.report(r,cx);
+                            }
                         })));
                 }else{
                     controls=controls.child(ds::action("agent-catalog-retry","refresh",i18n::action("agent.catalog.retry"),true)
@@ -583,7 +636,6 @@ impl AgentWindow{
         form.draft_id=Some(AgentProfile::new_id());
         let generated=self.registry.next_profile_name(&p.name);
         form.name.update(cx,|s,cx|s.set_value(generated,window,cx));
-        form.default_requested=false;
         self.form=form;self.settings_page=SettingsPage::Connection;
         self.settings_notice=Some(i18n::text("agent.catalog.prefilled").into());
         self.catalog.dismiss();
