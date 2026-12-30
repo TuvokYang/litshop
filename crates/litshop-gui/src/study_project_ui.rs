@@ -955,10 +955,12 @@ impl AgentWindow {
                                             let target=TreeTaskTarget{root:root.clone(),project_id:row.id.clone(),task_id:task_id.clone(),from_graph:false};
                                             let chosen=active&&(state.selected_tree_task.as_ref()==Some(&task_id)||self.scheduler_ui.tree_selection(&root)==Some(task_id.as_str()));
                                             let (done,total)=data.as_ref().map(|d|d.todo_progress(Some(&task_id))).unwrap_or_default();
+                                            let tip:SharedString=format!("{} · {}",approval_visible(&t.title),i18n::compact(dashboard::task_status_key(t))).into();
                                             div().id(SharedString::from(format!("study-tree-task-{}",task_id)))
                                                 .min_w_0().flex().items_center().gap_1().pl_2().py_1().rounded_md().cursor_pointer().tab_index(0)
                                                 .when(chosen,|d|d.bg(rgb(0xE6E7E9)))
-                                                .child(ds::icon("check",dashboard::task_color(t.status),13.))
+                                                .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
+                                                .child(ds::icon("check",dashboard::task_color(t),13.))
                                                 .child(div().flex_1().min_w_0().truncate().text_sm().child(approval_visible(&t.title)))
                                                 .child(muted(format!("{done}/{total}")))
                                                 .on_click(cx.listener(move|this,_,_,cx|{
@@ -1826,7 +1828,7 @@ mod tests {
         assert!(!target.matches_project(other,"project-a"));
         let mut data=StudyDashboard{schedule:StudySnapshot{title:"study".into(),goal:String::new(),revision:1,tasks:vec![
             StudyTask{id:"task-a".into(),title:"Evidence".into(),prompt:String::new(),dependencies:vec![],parent_id:None,status:TaskStatus::Pending,
-                revision:1,last_output:None,active_run:None,blocked_by:vec![]}
+                revision:1,last_output:None,active_run:None,blocked_by:vec![],result_usable:false}
         ]},timelines:Default::default(),todos:vec![]};
         assert!(target.exists_in(Some(&data)));
         assert!(!target.exists_in(None));
@@ -1860,12 +1862,12 @@ mod tests {
         use litshop_research::study_scheduler::{StudySnapshot,StudyTask,TaskTimeline};
         let mut data=StudyDashboard{schedule:StudySnapshot{title:"study".into(),goal:String::new(),revision:1,tasks:vec![
             StudyTask{id:"task".into(),title:"task".into(),prompt:String::new(),dependencies:vec![],parent_id:None,status:TaskStatus::Succeeded,
-                revision:1,last_output:None,active_run:None,blocked_by:vec![]}
+                revision:1,last_output:None,active_run:None,blocked_by:vec![],result_usable:true}
         ]},timelines:BTreeMap::from([("task".into(),TaskTimeline{last_run:Some("old".into()),..Default::default()})]),todos:vec![]};
         let old=TaskRunStatistics{run:"old".into(),epoch:"old-epoch".into(),turn:1,terminal:true,live_elapsed_ms:None,statistics:sample_metrics(10)};
         let cached=BTreeMap::from([("task".into(),old.clone())]);let empty=BTreeMap::new();
         assert_eq!(graph_statistics(&data,&cached,&empty)["task"].statistics.tokens.write,Some(10));
-        data.schedule.tasks[0].status=TaskStatus::Pending;
+        data.schedule.tasks[0].status=TaskStatus::Pending;data.schedule.tasks[0].result_usable=false;
         assert!(graph_statistics(&data,&cached,&cached).is_empty());
         data.schedule.tasks[0].status=TaskStatus::Claimed;data.schedule.tasks[0].active_run=Some("new".into());
         data.timelines.get_mut("task").unwrap().last_run=Some("new".into());
@@ -1884,7 +1886,7 @@ mod tests {
         // Even a matching persisted terminal receipt cannot stand in for a
         // running turn that has no actual live observation.
         assert!(graph_statistics(&data,&live,&empty).is_empty());
-        data.schedule.tasks[0].status=TaskStatus::Succeeded;data.schedule.tasks[0].active_run=None;
+        data.schedule.tasks[0].status=TaskStatus::Succeeded;data.schedule.tasks[0].active_run=None;data.schedule.tasks[0].result_usable=true;
         assert!(graph_statistics(&data,&cached,&observed).is_empty());
         assert!(graph_statistics(&data,&cached,&empty).is_empty());
         assert_eq!(graph_statistics(&data,&live,&empty)["task"].statistics.tokens.write,Some(40));
