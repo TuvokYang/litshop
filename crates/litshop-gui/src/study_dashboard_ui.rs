@@ -265,7 +265,7 @@ fn speed_color(tps:Option<f64>)->u32{
     // Color is merely a visualization of actual measured wall-turn TPS.
     match tps{Some(v) if v>=60.=>0x8655CF,Some(v) if v>=20.=>0x1596B9,_=>0x497FE7}
 }
-pub(super) fn render_graph_body(data:Option<&StudyDashboard>,statistics:&BTreeMap<String,super::TaskRunStatistics>,_cx:&mut Context<AgentWindow>)->Div{
+pub(super) fn render_graph_body(data:Option<&StudyDashboard>,statistics:&BTreeMap<String,super::TaskRunStatistics>,root:&std::path::Path,project_id:&str,selected:Option<&str>,enabled:bool,cx:&mut Context<AgentWindow>)->Div{
     let mut shell=div().flex_1().min_w_0().min_h_0().h_full().flex().flex_col()
         .children(data.map(|d|{let(done,total)=d.progress();div().flex().justify_end().items_center().gap_1().p_2().child(ring(done,total)).child(muted(format!("{done}/{total}")))}));
     let Some(data)=data else{return shell.child(div().p_3().text_sm().text_color(rgb(ds::MUTED)).child(i18n::text("study.task.init-hint")));};
@@ -331,9 +331,25 @@ pub(super) fn render_graph_body(data:Option<&StudyDashboard>,statistics:&BTreeMa
                 let current=data.todos.iter().find(|item|item.task_id==task.id&&item.status==TodoStatus::Running)
                     .or_else(||data.todos.iter().find(|item|item.task_id==task.id&&item.status==TodoStatus::Pending))
                     .map(|item|approval_visible(&item.title));
+                let target=super::TreeTaskTarget{root:root.to_path_buf(),project_id:project_id.to_owned(),task_id:task.id.clone(),from_graph:true};
+                let keyboard_target=target.clone();
                 div().id(SharedString::from(format!("study-graph-node-{}",task.id))).absolute().top(px(y)).left(px(x)).w(px(CARD_W)).h(px(card_heights[&task.id]))
                     .flex().flex_col().gap(px(CARD_GAP)).p(px(CARD_PAD)).rounded_md().bg(rgb(ds::SURFACE)).border_1().border_color(rgb(color))
+                    .when(selected==Some(task.id.as_str()),|d|d.bg(rgb(0xEAF0F8)))
+                    .when(enabled,|d|d.cursor_pointer().tab_index(0).hover(|s|s.bg(rgb(0xEFF4FA))).focus(|s|s.bg(rgb(0xEAF0F8))))
                     .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
+                    .on_click(cx.listener(move|this,_,_,cx|{
+                        if enabled{
+                            let result=this.select_tree_target(target.clone());
+                            this.project_ui.report(result);cx.notify();
+                        }
+                    }))
+                    .on_key_down(cx.listener(move|this,event:&gpui::KeyDownEvent,_,cx|{
+                        if enabled&&matches!(event.keystroke.key.as_str(),"enter"|"space"){
+                            let result=this.select_tree_target(keyboard_target.clone());
+                            this.project_ui.report(result);cx.notify();cx.stop_propagation();
+                        }
+                    }))
                     .child(div().h(px(TITLE_H)).line_height(px(TITLE_H)).flex_shrink_0().text_sm().truncate().font_weight(gpui::FontWeight::SEMIBOLD).child(approval_visible(&task.title)))
                     .child(div().h(px(STATUS_H)).flex_shrink_0().flex().items_center().gap_1().child(ring(done,total)).child(muted(format!("{done}/{total}"))).child(div().text_xs().text_color(rgb(color)).child(i18n::compact(status_key(task.status)))))
                     .children(current.map(|todo|div().h(px(TODO_H)).line_height(px(TODO_H)).flex_shrink_0().text_xs().truncate().text_color(rgb(ds::MUTED)).child(todo)))
