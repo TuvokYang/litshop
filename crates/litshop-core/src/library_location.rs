@@ -259,6 +259,37 @@ fn existing_legacy_root(legacy: &[PathBuf]) -> Result<Option<PathBuf>> {
     Ok(None)
 }
 
+/// Canonical LocalAppData is the first legacy-library authority, independent
+/// of a launching shell's environment. Old absolute environment-based
+/// locations remain read-only detection candidates, never fresh defaults.
+#[cfg(any(target_os = "windows", test))]
+fn windows_legacy_candidates(
+    known_local_app_data: &std::path::Path,
+    environment_local_app_data: Option<&std::path::Path>,
+    environment_user_profile: Option<&std::path::Path>,
+) -> Result<Vec<PathBuf>> {
+    // Distinguish unavailable canonical authority from an empty first run.
+    // Do not fall back to a new Documents library if access has been lost.
+    require_accessible_profile_directory(known_local_app_data)?;
+    let mut legacy = Vec::new();
+    let mut append = |base: &std::path::Path| {
+        for name in ["litshop", "LitWorkbench"] {
+            let candidate = base.join(name).join("library");
+            if !legacy.contains(&candidate) {
+                legacy.push(candidate);
+            }
+        }
+    };
+    append(known_local_app_data);
+    if let Some(base) = environment_local_app_data.filter(|p| p.is_absolute()) {
+        append(base);
+    }
+    if let Some(profile) = environment_user_profile.filter(|p| p.is_absolute()) {
+        append(&profile.join("AppData").join("Local"));
+    }
+    Ok(legacy)
+}
+
 #[cfg(any(target_os = "windows", test))]
 fn choose_windows_root(
     legacy: &[PathBuf],
@@ -378,37 +409,10 @@ mod windows {
     }
 
     pub(super) fn root() -> Result<PathBuf> {
-        let local = env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty());
-        let mut legacy = Vec::new();
-        if let Some(p) = local.as_ref() {
-            legacy.push(PathBuf::from(p).join("litshop").join("library"));
-            legacy.push(PathBuf::from(p).join("LitWorkbench").join("library"));
-        }
-        if let Some(p) = env::var_os("USERPROFILE").filter(|v| !v.is_empty()) {
-            for name in ["litshop", "LitWorkbench"] {
-                let candidate = PathBuf::from(&p)
-                    .join("AppData")
-                    .join("Local")
-                    .join(name)
-                    .join("library");
-                if !legacy.contains(&candidate) {
-                    legacy.push(candidate);
-                }
-            }
-        }
-        // Old GUI used USERPROFILE fallback; probe it before a shell lookup.
-        if local.is_none() {
-            if let Some(path) = existing_legacy_root(&legacy)? {
-                return Ok(path);
-            }
-            let base = known_folder(&LOCAL_APP_DATA, "LocalAppData")?;
-            for name in ["litshop", "LitWorkbench"] {
-                let alt = base.join(name).join("library");
-                if !legacy.contains(&alt) {
-                    legacy.push(alt);
-                }
-            }
-        }
+        let canonical = local_app_data()?;
+        let local = env::var_os("LOCALAPPDATA").filter(|v| !v.is_empty()).map(PathBuf::from);
+        let profile = env::var_os("USERPROFILE").filter(|v| !v.is_empty()).map(PathBuf::from);
+        let legacy = windows_legacy_candidates(&canonical, local.as_deref(), profile.as_deref())?;
         choose_windows_root(&legacy, || known_folder(&DOCUMENTS, "Documents"))
     }
 
@@ -459,6 +463,63 @@ mod tests {
         assert_eq!(p, docs.join("litshop"));
         assert!(!p.exists() && !legacy.exists());
     }
+    #[test]
+    fn redirected_known_local_legacy_wins_over_stale_launcher_environment() -> Result<()> {
+        let td = tempfile::tempdir()?;
+        let base = td.path().canonicalize()?;
+        let known_local = base.join("Redirected actual LocalAppData");
+        let env_local = base.join("Launcher supplied LocalAppData");
+        let user_profile = base.join("Old UserProfile");
+        let actual = known_local.join("LitWorkbench/library");
+        let alternate = env_local.join("litshop/library");
+        let profile_legacy = user_profile.join("AppData/Local/litshop/library");
+        for path in [&actual, &alternate, &profile_legacy] {
+            std::fs::create_dir_all(path)?;
+        }
+        let lib = crate::Library::open(&actual)?;
+        let actual = lib.root().to_owned();
+        // Keep other legacy locations intact even when the selected old
+        // library exists. A launcher environment cannot override it.
+        std::fs::write(alternate.join("sentinel"), b"other")?;
+        std::fs::write(profile_legacy.join("sentinel"), b"profile")?;
+        let candidates = windows_legacy_candidates(&known_local, Some(&env_local), Some(&user_profile))?;
+        assert_eq!(choose_windows_root(&candidates, || panic!("must not resolve Documents"))?.canonicalize()?, actual);
+        for (path, bytes) in [(&alternate, b"other".as_slice()), (&profile_legacy, b"profile".as_slice())] {
+            assert_eq!(std::fs::read(path.join("sentinel"))?, bytes);
+        }
+        // A relative environment string is not a usable legacy authority.
+        let candidates = windows_legacy_candidates(&known_local, Some(std::path::Path::new("relative")), None)?;
+        assert_eq!(candidates.len(), 2);
+        assert_eq!(choose_windows_root(&candidates, || panic!("must not resolve Documents"))?.canonicalize()?, actual);
+        Ok(())
+    }
+
+    #[test]
+    fn legacy_detection_keeps_absolute_environment_fallback_and_new_documents_default() -> Result<()> {
+        let td = tempfile::tempdir()?;
+        let base = td.path().canonicalize()?;
+        let known = base.join("Actual LocalAppData");
+        let environment = base.join("Previous launcher");
+        let profile = base.join("Previous profile");
+        let docs = base.join("Redirected Documents");
+        std::fs::create_dir(&known)?;
+        let candidates = windows_legacy_candidates(&known, Some(&environment), Some(&profile))?;
+        assert_eq!(candidates.len(), 6);
+        assert_eq!(choose_windows_root(&candidates, || Ok(docs.clone()))?, docs.join("litshop"));
+        assert!(!docs.exists() && !known.join("litshop").exists() && !environment.exists() && !profile.exists());
+        let previous = environment.join("LitWorkbench/library");
+        std::fs::create_dir_all(&previous)?;
+        assert_eq!(choose_windows_root(&candidates, || panic!("must retain old launcher library"))?, previous);
+        let deduped = windows_legacy_candidates(&known, Some(&known), None)?;
+        assert_eq!(deduped.len(), 2);
+        // Canonical folder disappearance is a visible failure rather than a
+        // different launcher/library/documents choice.
+        std::fs::remove_dir(&known)?;
+        assert!(windows_legacy_candidates(&known, Some(&environment), Some(&profile)).is_err());
+        assert!(!docs.exists());
+        Ok(())
+    }
+
     #[test]
     fn old_documents_library_is_preserved_without_moving() {
         let td = tempfile::tempdir().unwrap();
