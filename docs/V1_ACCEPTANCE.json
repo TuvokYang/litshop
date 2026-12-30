@@ -143,7 +143,8 @@
         "Alpha17 actual native GUI exported both unpacked Chromium/Firefox0.6.1 packages exact10 files each, repeated export no overwrite and source library unchanged. Installed-browser runtime still pending.",
         "Alpha20 connector 0.6.2 adds CNKI result identity from exact permitted dbcode/filename, same-origin visible article link candidates and explicit owner navigation; actual production-popup host double and real native loopback capture verified one synthetic DOI-less CNKI unit. No hidden provider requests; installed browser, actual publisher websites and automatic authenticated search remain unverified.",
         "Alpha22 Browser connector0.6.3 ordinary owner-selected local PDF workflow, 8/8 real native HTTP loopback and 21 new+67 prior popup/API-double controls; exact collection/DOI/bytes/retry receipt and standalone .lit recovery. Actual installed Chromium/live publishers unverified.",
-        "Alpha24 connector 0.6.4 serialized capture receipts across two popup realms with actual production JS and native loopback loss-response tests; installed live browser/publisher acceptance pending."
+        "Alpha24 connector 0.6.4 serialized capture receipts across two popup realms with actual production JS and native loopback loss-response tests; installed live browser/publisher acceptance pending.",
+        "Alpha27 exact selected IEEE DOI-bound classified native connector, native12 direct including actual loopback, extension provider/privacy/file/share/navigation fixtures and deterministic packages passed. Real publisher/installed browser test pending."
       ]
     },
     {
@@ -646,7 +647,8 @@
         "Alpha23 native catalog52 with opt-in digest-only workspace artifact verifier. Plugin18/18, workspace6/6, actual ACP/XML4/4 exact receipt/current/predecessor full SHA, retained128KiB and scope/tamper/revoke. Actual Linux right dock two owner-reviewed writes + exact byte-preserving diff, not code execution. Windows workspace native fixture metadata typecheck only, MXC execution held.",
         "Alpha24 actual native study tree/archive reopened exact reviewed and standalone scopes without new ACP launch or grant, retained immutable transcript and study metadata hashes.",
         "Alpha25 native ACP/XML evidence note (53rd independently enabled tool), actual local peer and owner review passed; optional bilingual Reproduce prompt (MCP11/ACP8), explicit selection/save/reopen without process or grant changes.",
-        "Alpha26 54 native tools. Explicit legacy-safe result_usable scheduler fence: 27 direct native tests, actual CLI historical A/B preserved, C denied until explicit retries, no automatic launch. ACP prefix and actual reviewed native/Node fixtures 11 tests passed."
+        "Alpha26 54 native tools. Explicit legacy-safe result_usable scheduler fence: 27 direct native tests, actual CLI historical A/B preserved, C denied until explicit retries, no automatic launch. ACP prefix and actual reviewed native/Node fixtures 11 tests passed.",
+        "Alpha27 litshop-cua portable owner-reviewed common broker, exact snapshot disclosure, one-shot actions, bounded cleanup, cancellation; integrated19 ordinary plus two isolated opt-in protocol/headless tests passed. Linux portal selection handshake, macOS mock selected-window bridge, Windows isolated UIA diagnostic three tests + GNU typecheck. No production tool or actual desktop visual/control capability enabled."
       ]
     },
     {
@@ -833,7 +835,8 @@
         "Alpha24 failed performance experiment reverted after paired tests; final same-source timing sanity was inconclusive. Windows GNU x64 locked cross-build, pinned 40-member closure, PE GUI2/CLI3 Common Controls v6 verified; no native Windows run or 10x claim.",
         "Alpha25 final locked Linux CLI/GUI and reduced-optimization Windows GNU x64 cross-build passed, pinned runtime40/PE GUI2/CLI3/Common Controls v6 verified; native Windows and redistribution review pending. Slower experimental metadata batch rejected; final source/data/search parity passed, no established overall speedup or 10x claim.",
         "Alpha26 final ordinary locked Linux GUI/CLI passed; precision profile and rejected cache experiment exact correctness and ten controlled imports, 35 paired query sets passed. No general speed improvement claim. Physical Windows acceptance remains open.",
-        "Alpha26 final Windows GNU x64 locked cross-link with reduced optimization, all 40 pinned runtime members, GUI PE2/CLI PE3/Common Controls v6 passed. Native Windows and redistribution review remain pending."
+        "Alpha26 final Windows GNU x64 locked cross-link with reduced optimization, all 40 pinned runtime members, GUI PE2/CLI PE3/Common Controls v6 passed. Native Windows and redistribution review remain pending.",
+        "Alpha27 targeted SQL experiment rejected: exact correctness 34, source/payload/history/public-gram/index and 28 paired searches passed but speed did not robustly improve. No benchmark artifact in repo and no 10x claim."
       ]
     }
   ]
