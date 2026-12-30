@@ -38,7 +38,11 @@ impl VoiceSettings {
         let inputs = std::array::from_fn(|i| {
             cx.new(|cx| InputState::new(window, cx).default_value(paths.0[i].clone()))
         });
-        window.on_window_should_close(cx, move |window, _| {
+        let weak = cx.weak_entity();
+        window.on_window_should_close(cx, move |window, cx| {
+            if weak.update(cx, |this, _| this.pending).unwrap_or(false) {
+                return false;
+            }
             crate::file_picker::cancel(window);
             true
         });

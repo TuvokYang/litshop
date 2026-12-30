@@ -14,8 +14,14 @@ GGML Whisper model locally (for example, base or small). No package, executable,
 or model is downloaded or run automatically. Only configure executables you
 trust. The adapter deliberately does not search PATH for them.
 
-Provide these device-local environment variables before starting Litshop, using
-absolute paths to existing files:
+Click the microphone in Litshop to open its local setup dialog if not configured.
+Choose each existing executable and the model with Browse, or type its absolute
+path. Save validates the paths without starting a recorder. Click microphone
+again to record. The configuration is stored separately from the literature
+library on this device.
+
+Environment variables below are optional seed values for installations without
+a saved local voice configuration:
 
 | Environment variable | Value |
 | --- | --- |
