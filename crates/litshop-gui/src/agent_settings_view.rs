@@ -79,9 +79,6 @@ impl AgentWindow{
         let profile_list=div().w(px(if is_compact{142.}else{224.})).flex_shrink_0().min_h_0().flex().flex_col()
             .bg(rgb(0xF6F7F9)).border_r_1().border_color(rgb(ds::LINE)).p_2().gap_2()
             .child(div().flex().items_center().gap_1()
-                .child(ds::action("agent-config-back","chevron-left",i18n::action("agent.back"),false).on_click(cx.listener(|this,_,_,cx|{
-                    if this.confirm_discard_settings(cx){this.config_open=false;this.error=None;cx.notify();}
-                })))
                 .child(div().flex_1().min_w_0().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child("Agent"))
                 .child(ds::action("agent-profile-new","add",i18n::action("agent.new"),false).on_click(cx.listener(|this,_,window,cx|{
                     let r=this.prepare_profile(None,window,cx);this.report(r,cx);
@@ -105,7 +102,7 @@ impl AgentWindow{
                     .child(div().truncate().text_sm().child(i18n::compact("agent.settings.new-profile"))))))
             .child(div().flex().items_center().gap_1().child(ds::action("agent-profile-refresh","refresh",i18n::action("agent.refresh"),!is_compact)
                 .on_click(cx.listener(|this,_,window,cx|{let r=this.cancel_settings(window,cx);this.report(r,cx);}))));
-        let test_ready=!dirty&&edited.is_some()&&self.form.enabled;
+        let test_ready=!dirty&&edited.is_some()&&self.form.enabled&&self.test_return.is_none()&&self.launch_review_job.is_none();
         let has_saved=edited.is_some();
         let tabs=div().flex().flex_wrap().items_center().gap_1().min_w_0().px_2().py_1().border_b_1().border_color(rgb(ds::LINE))
             .children(SettingsPage::ALL.into_iter().enumerate().map(|(i,page)|{
