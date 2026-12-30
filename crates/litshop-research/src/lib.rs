@@ -974,3 +974,5 @@ mod tests{
     }
 
 }
+
+pub mod agent_chat_catalog;
