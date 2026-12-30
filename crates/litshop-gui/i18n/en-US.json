@@ -10522,6 +10522,8 @@
   "agent.audio.unsupported": {"compact": "Audio", "full": "The Agent has not declared audio input support. Choose an audio-capable Agent before sending."},
   "study.todo.empty": {"compact": "Empty", "full": "No progress entries"},
   "study.progress.table": {"compact": "Progress", "full": "Progress"},
-  "study.task.work-time": {"compact": "Work", "full": "Working time"},
+  "study.task.work-time": {"compact": "Work", "full": "Effective work time"},
+  "study.work.tools-measured": {"compact":"Tools","full":"Tools measured"},
+  "study.work.model": {"compact":"Model","full":"Model"},
   "study.task.wall-time": {"compact": "Elapsed", "full": "Elapsed time"}
 }

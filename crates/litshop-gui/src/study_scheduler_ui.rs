@@ -1271,7 +1271,12 @@ impl AgentWindow {
                 .children(selected.is_some().then_some(menu)).child(settings))
             .children(task_dashboard.as_ref().zip(state.selected_task()).map(|(d,t)|{
                 let stats=state.root.as_ref().map(|root|state.statistics_for(root)).unwrap_or_default();
-                super::study_project_ui::dashboard::render_task_prompt_header(t,d,stats.get(&t.id))
+                let work=state.root.as_ref().zip(state.project_id.as_ref()).and_then(|(root,id)|{
+                    let binding=project_review::ProjectBinding{root:root.clone(),id:id.clone(),generation:state.project_generation,name:state.project_name.clone()};
+                    let lookup=super::study_project_ui::work_cache::WorkLookup::task(d,t)?;
+                    self.project_ui.current_effective_work(&self.library_root,&binding,&lookup)
+                });
+                super::study_project_ui::dashboard::render_task_prompt_header(t,d,stats.get(&t.id),work)
             }))
             .children(task_dashboard.as_ref().map(|d|super::study_project_ui::dashboard::render_task_todo(
                 d,state.selected.as_deref(),state.todo_collapsed,state.selected_task().is_some_and(|t|!matches!(t.status,TaskStatus::Succeeded|TaskStatus::Invalidated)),state.root.as_ref().zip(state.project_id.as_ref()).map(|(root,id)|project_review::ProjectBinding{root:root.clone(),id:id.clone(),generation:state.project_generation,name:state.project_name.clone()}),cx,|this,cx| {this.scheduler_ui.todo_collapsed=!this.scheduler_ui.todo_collapsed;cx.notify();}

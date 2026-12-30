@@ -10522,6 +10522,8 @@
   "agent.audio.unsupported": {"compact": "音频", "full": "当前 Agent 未声明支持音频输入。选择支持音频的 Agent 后再发送。"},
   "study.todo.empty": {"compact": "暂无", "full": "暂无进度条目"},
   "study.progress.table": {"compact": "进度", "full": "进度表"},
-  "study.task.work-time": {"compact": "工作", "full": "工作时间"},
+  "study.task.work-time": {"compact": "有效", "full": "有效工作时间"},
+  "study.work.tools-measured": {"compact":"工具已测","full":"工具已测"},
+  "study.work.model": {"compact":"模型","full":"模型"},
   "study.task.wall-time": {"compact": "经过", "full": "经过时间"}
 }

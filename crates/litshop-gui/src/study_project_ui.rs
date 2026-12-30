@@ -13,6 +13,9 @@ use litshop_research::study_scheduler::TaskStatus;
 pub(super) mod dashboard;
 #[path="study_todo_history_ui.rs"]
 mod todo_history_ui;
+#[path="study_work_cache.rs"]
+pub(super) mod work_cache;
+use work_cache::{WorkCache,WorkLookup,WorkOwner,WorkRequest};
 
 // The store is independent of the literature index; use the current
 // authoritative manifests only for explicit, selected owner actions.
@@ -144,6 +147,9 @@ pub(super) struct ProjectUi {
     selected_tree_task: Option<String>,
     open_task_requested:Option<TreeTaskTarget>,
     todo_collapsed: bool,
+    work_current:WorkCache,
+    work_graph:WorkCache,
+    work_tick_at:Option<std::time::Instant>,
 }
 pub(super) enum AgentRoleOp{
     Declare{role:StudyAgentRole,name:String,profile:AgentProfile,purpose:String,preferred:bool},
@@ -151,6 +157,14 @@ pub(super) enum AgentRoleOp{
     Retire{id:String},
 }
 impl ProjectUi {
+    pub(super) fn current_effective_work(&self,library:&Path,binding:&project_review::ProjectBinding,lookup:&WorkLookup)->Option<&litshop_research::effective_work::EffectiveWorkSummary>{
+        let p=self.current.as_ref()?;
+        if self.busy()||!self.open||self.form.is_some()||p.root!=binding.root||p.snapshot.id!=binding.id||p.snapshot.generation!=binding.generation{return None}
+        self.work_current.get(&WorkOwner::new(&binding.root,library,&binding.id,binding.generation),lookup)
+    }
+    fn graph_work_cache(&self,root:&Path,id:&str,generation:u64)->&WorkCache{
+        if self.open&&!self.busy()&&self.form.is_none()&&self.current.as_ref().is_some_and(|p|p.root==root&&p.snapshot.id==id&&p.snapshot.generation==generation){&self.work_current}else{&self.work_graph}
+    }
     pub(super) fn entry(research:bool)->Self{Self{open:research,..Self::default()}}
     pub(super) fn select_chat_parent(&mut self,library:&Path,owner:&project_review::ProjectBinding)->Result<()>{
         anyhow::ensure!(self.contains_sidebar_project(owner),i18n::text("study.not-found"));
@@ -837,6 +851,31 @@ impl AgentWindow {
     fn project_dashboard(&self, row: &ProjectRow)->Option<StudyDashboard> {
         self.scheduler_ui.dashboard_for(&row.root).or_else(||row.dashboard.clone())
     }
+    pub(super) fn poll_effective_work(&mut self)->bool{
+        let now=std::time::Instant::now();
+        if self.project_ui.work_tick_at.is_some_and(|at|now.saturating_duration_since(at)<std::time::Duration::from_secs(1)){return false}
+        self.project_ui.work_tick_at=Some(now);
+        // Reuse the live scheduler's bounded in-memory dashboard when it
+        // owns this exact project. Closed views reuse their cached snapshot.
+        let current=(!self.project_ui.busy()&&self.project_ui.form.is_none()&&self.project_ui.open).then(||self.project_ui.current.as_ref()).flatten();
+        let current_request=current.and_then(|p|{
+            let owner=WorkOwner::new(&p.root,&self.library_root,&p.snapshot.id,p.snapshot.generation);
+            if let Some(live)=self.scheduler_ui.dashboard_for(&p.root){Some(WorkRequest::from_dashboard(owner,&live))}
+            else{p.dashboard.as_ref().map(|d|WorkRequest::from_dashboard(owner,d))}
+        });
+        let graph_request=self.project_ui.graph_project.as_ref().and_then(|root|{
+            if current.is_some_and(|p|&p.root==root){return None}
+            let row=self.project_ui.rows.iter().find(|r|&r.root==root)?;
+            let owner=WorkOwner::new(root,&self.library_root,&row.id,row.generation);
+            if let Some(live)=self.scheduler_ui.dashboard_for(root){Some(WorkRequest::from_dashboard(owner,&live))}
+            else{row.dashboard.as_ref().map(|d|WorkRequest::from_dashboard(owner,d))}
+        });
+        // Two visible views at most, each has one bounded worker and its own
+        // selection epoch. Both results are read-only owner DTOs.
+        let a=self.project_ui.work_current.poll(current_request,now);
+        let b=self.project_ui.work_graph.poll(graph_request,now);
+        a||b
+    }
     pub(super) fn render_research_graph_body(&self,cx:&mut Context<Self>)->Option<Div>{
         let root=self.project_ui.graph_project.as_ref()?;
         let row=self.project_ui.rows.iter().find(|r| &r.root==root)?;
@@ -847,7 +886,9 @@ impl AgentWindow {
             .then(||self.scheduler_ui.tree_selection(root).or(self.project_ui.selected_tree_task.as_deref())).flatten();
         let bindings=self.project_ui.current.as_ref().filter(|p|p.root==row.root&&p.snapshot.id==row.id)
             .map(|p|p.snapshot.agent_bindings.as_slice()).unwrap_or_default();
-        Some(dashboard::render_graph_body(data.as_ref(),&stats,root,&row.id,bindings,selected,self.conversation_navigation_enabled(),cx))
+        let owner=WorkOwner::new(root,&self.library_root,&row.id,row.generation);
+        let work=self.project_ui.graph_work_cache(root,&row.id,row.generation);
+        Some(dashboard::render_graph_body(data.as_ref(),&stats,root,&row.id,bindings,work,&owner,selected,self.conversation_navigation_enabled(),cx))
     }
     /// Both the existing left tree and the graph use the same navigation.
     /// Re-check the exact target; this never grants Agent access, dispatches
@@ -1119,9 +1160,11 @@ impl AgentWindow {
             if let Some(task)=state.selected_tree_task.as_ref().and_then(|id| project.dashboard.as_ref().and_then(|d|d.schedule.tasks.iter().find(|t|&t.id==id))) {
                 let root=project.root.clone();let name=project.snapshot.name.clone();let generation=project.snapshot.generation;
                 let task_id=task.id.clone();
+                let binding=project_review::ProjectBinding::from_snapshot(&project.root,&project.snapshot);
+                let work=WorkLookup::task(project.dashboard.as_ref().unwrap(),task).and_then(|lookup|state.current_effective_work(&self.library_root,&binding,&lookup));
                 div().flex_1().min_w_0().min_h_0().flex().flex_col().p_3().gap_2()
                     .child(dashboard::render_task_todo(project.dashboard.as_ref().unwrap(),Some(&task_id),state.todo_collapsed,false,Some(project_review::ProjectBinding::from_snapshot(&project.root,&project.snapshot)),cx,|this,cx|{this.project_ui.todo_collapsed=!this.project_ui.todo_collapsed;cx.notify();}))
-                    .child(dashboard::render_task_prompt_header(task,project.dashboard.as_ref().unwrap(),self.scheduler_ui.statistics_for(&project.root).get(&task.id)))
+                    .child(dashboard::render_task_prompt_header(task,project.dashboard.as_ref().unwrap(),self.scheduler_ui.statistics_for(&project.root).get(&task.id),work))
                     .children(task.last_output.as_ref().map(|output|div().text_sm().child(approval_visible(output))))
                     .child(label_action(true,"study-tree-task-open","check","study.task.board").on_click(cx.listener(move|this,_,window,cx|{
                         this.open_scheduler_board(root.clone(),name.clone(),generation,window,cx);

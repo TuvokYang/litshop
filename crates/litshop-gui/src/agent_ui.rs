@@ -1329,6 +1329,7 @@ impl AgentWindow{
         }
         changed|=self.project_ui.poll();
         changed|=self.scheduler_ui.poll();
+        changed|=self.poll_effective_work();
         for label in self.scheduler_ui.drain_finished_workspace_sessions(){self.workspace_reviews.deny_session(&label);changed=true;}
         changed|=self.workspace_reviews.poll();
         {let scheduler=&self.scheduler_ui;self.lifecycle_questions.prune_tasks(|b|scheduler.active_lifecycle_binding(b));}
