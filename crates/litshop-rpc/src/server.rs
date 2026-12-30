@@ -137,6 +137,7 @@ impl ReadScope {
                 .map(|w| w.owner().to_owned())
                 .unwrap_or_default(),
             committed_event_poll: self.writer.is_some(),
+            metadata_recovery: self.writer.is_some(),
         }
     }
     fn guarded<F: FnOnce() -> WireResult<Reply>>(&self, action: F) -> WireResult<Reply> {
@@ -305,6 +306,30 @@ impl ReadScope {
                 self.writer.take();
                 Ok(Reply::Completed(Empty {}))
             }
+            Method::InspectMetadataRecovery(req) => self
+                .writer
+                .as_ref()
+                .ok_or_else(|| {
+                    RpcError::new(-32020, "Reviewed metadata writer unavailable or revoked")
+                })?
+                .inspect_recovery(&self.library, req)
+                .map(Reply::RecoveryStatus),
+            Method::ReviewMetadataRecovery(req) => self
+                .writer
+                .as_mut()
+                .ok_or_else(|| {
+                    RpcError::new(-32020, "Reviewed metadata writer unavailable or revoked")
+                })?
+                .review_recovery(&self.library, req)
+                .map(Reply::RecoveryReview),
+            Method::CommitMetadataRecovery(req) => self
+                .writer
+                .as_mut()
+                .ok_or_else(|| {
+                    RpcError::new(-32020, "Reviewed metadata writer unavailable or revoked")
+                })?
+                .commit_recovery(&self.library, req)
+                .map(Reply::RecoveryOutcome),
             Method::PollCommittedEvents(req) => {
                 self.library.verify().map_err(|_| storage())?;
                 self.writer
