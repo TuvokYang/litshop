@@ -22,6 +22,11 @@ pub const LEFT_WIDTH: f32 = 200.;
 pub const INSPECTOR_WIDTH: f32 = 320.;
 
 const ASSETS: &[(&str, &[u8])] = &[
+    ("lit/icons/agent-coordinator.svg", include_bytes!("design/icons/agent-coordinator.svg")),
+    ("lit/icons/agent-executor.svg", include_bytes!("design/icons/agent-executor.svg")),
+    ("lit/icons/agent-verifier.svg", include_bytes!("design/icons/agent-verifier.svg")),
+    ("lit/icons/agent-writer.svg", include_bytes!("design/icons/agent-writer.svg")),
+    ("lit/icons/agent-reviewer.svg", include_bytes!("design/icons/agent-reviewer.svg")),
     ("lit/icons/at-sign.svg", include_bytes!("design/icons/at-sign.svg")),
     ("lit/icons/mic.svg", include_bytes!("design/icons/mic.svg")),
     ("lit/icons/agent.svg", include_bytes!("design/icons/agent.svg")),
@@ -40,6 +45,8 @@ const ASSETS: &[(&str, &[u8])] = &[
     ("lit/icons/send.svg", include_bytes!("design/icons/send.svg")),
     ("lit/icons/sidebar.svg", include_bytes!("design/icons/sidebar.svg")),
     ("lit/icons/stop.svg", include_bytes!("design/icons/stop.svg")),
+    ("lit/icons/play.svg", include_bytes!("design/icons/play.svg")),
+    ("lit/icons/pause.svg", include_bytes!("design/icons/pause.svg")),
     ("lit/icons/upload.svg", include_bytes!("design/icons/upload.svg")),
     ("lit/icons/add.svg", include_bytes!("design/icons/add.svg")),
     ("lit/icons/attachment.svg", include_bytes!("design/icons/attachment.svg")),
@@ -47,6 +54,7 @@ const ASSETS: &[(&str, &[u8])] = &[
     ("lit/icons/book.svg", include_bytes!("design/icons/book.svg")),
     ("lit/icons/bookmark.svg", include_bytes!("design/icons/bookmark.svg")),
     ("lit/icons/check.svg", include_bytes!("design/icons/check.svg")),
+    ("lit/icons/chevron-up.svg", include_bytes!("design/icons/chevron-up.svg")),
     ("lit/icons/chevron-down.svg", include_bytes!("design/icons/chevron-down.svg")),
     ("lit/icons/chevron-left.svg", include_bytes!("design/icons/chevron-left.svg")),
     ("lit/icons/chevron-right.svg", include_bytes!("design/icons/chevron-right.svg")),
@@ -107,7 +115,18 @@ impl AssetSource for DesignAssets {
     }
 }
 
+/// Neutral foreground for ordinary glyphs. Accent remains a focus/selection
+/// background and interactive border token, not a category/type icon color.
+/// Keep requested muted, white-on-selected and existing neutral contrast.
+pub(super) const fn glyph_color(requested:u32)->u32 {
+    if requested==ACCENT { INK } else { requested }
+}
 pub fn icon(name: &'static str, color: u32, size: f32) -> gpui::Svg {
+    state_icon(name,glyph_color(color),size)
+}
+/// Explicitly preserve the measured state or the user's annotation color.
+/// Use only for a status/annotation indicator, never for category decoration.
+pub fn state_icon(name: &'static str, color: u32, size: f32) -> gpui::Svg {
     svg().path(SharedString::from(format!("lit/icons/{name}.svg")))
         .size(px(size)).flex_shrink_0().text_color(rgb(color))
 }
@@ -211,6 +230,18 @@ pub fn divider() -> Div { div().h(px(1.)).bg(rgb(LINE)).w_full().flex_shrink_0()
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn normal_glyphs_are_monochrome_and_contrast_remains() {
+        assert_eq!(glyph_color(ACCENT),INK);
+        assert_eq!(glyph_color(MUTED),MUTED);
+        assert_eq!(glyph_color(SURFACE),SURFACE);
+        assert_eq!(glyph_color(0x278757),0x278757);
+        assert_eq!(glyph_color(DANGER),DANGER);
+        assert_eq!(glyph_color(WARN),WARN);
+        let agent=include_str!("design/icons/agent.svg");
+        assert!(agent.contains("<rect")&&agent.contains("currentColor"));
+        assert!(!agent.contains("M12 3.5 14.7 9"));
+    }
     #[test]
     fn icon_bundle_is_unique_embedded_vector_only() {
         let mut seen = std::collections::BTreeSet::new();

@@ -675,6 +675,7 @@
     "compact": "Tools",
     "full": "No workspace tools are allowed by this mode and Agent profile."
   },
+  "workspace.review.read": {"compact": "Read", "full": "Read workspace"},
   "workspace.review.action": {
     "compact": "Mutation",
     "full": "Workspace mutation"
@@ -6800,30 +6801,6 @@
     "compact": "Details",
     "full": "Blank: no host cap. Before sending, Litshop estimates new text from UTF-8 bytes and adds last reported usage when available. This does not resize the model."
   },
-  "agent.voice.setup": {
-    "compact": "Voice",
-    "full": "Local voice input"
-  },
-  "agent.voice.model": {
-    "compact": "Model",
-    "full": "Model"
-  },
-  "agent.voice.device": {
-    "compact": "Device",
-    "full": "Microphone"
-  },
-  "agent.voice.local-config": {
-    "compact": "Local",
-    "full": "Select trusted local FFmpeg, whisper-cli and a Whisper model. No automatic downloads."
-  },
-  "agent.voice.dshow": {
-    "compact": "Device",
-    "full": "Enter the DirectShow microphone name."
-  },
-  "agent.voice.avf": {
-    "compact": "Device",
-    "full": "Enter the AVFoundation audio input index."
-  },
   "agent.agy.heading": {
     "compact": "Antigravity",
     "full": "Antigravity ACP"
@@ -8094,8 +8071,8 @@
     "full": "Append reviewed research checkpoint"
   },
   "agent.tool.todo-list": {
-    "compact": "TODO",
-    "full": "List shared research tasks"
+    "compact": "Progress",
+    "full": "List shared research progress"
   },
   "agent.tool.todo-task": {
     "compact": "Task",
@@ -8118,12 +8095,12 @@
     "full": "Mark research task invalid"
   },
   "research.todo.scope": {
-    "compact": "TODO",
-    "full": "Shared research TODO scope"
+    "compact": "Progress",
+    "full": "Shared research Progress scope"
   },
   "research.todo.action": {
-    "compact": "TODO",
-    "full": "Review shared TODO change"
+    "compact": "Progress",
+    "full": "Review shared Progress change"
   },
   "agent.tool.citation-metadata": {
     "compact": "Citation",
@@ -9173,12 +9150,12 @@
     "compact": "Yes",
     "full": "Confirm merging the current library into the selected target"
   },
-  "study.todo.history": {"compact": "History", "full": "Checklist history"},
+  "study.todo.history": {"compact": "History", "full": "Progress history"},
   "study.todo.history.created": {"compact": "Created", "full": "Created"},
   "study.todo.history.renamed": {"compact": "Renamed", "full": "Renamed"},
   "study.todo.history.completed": {"compact": "Done", "full": "Completed"},
   "study.todo.history.reopened": {"compact": "Reopened", "full": "Reopened"},
-  "study.todo.history.error": {"compact": "Error", "full": "History changed or could not be verified. Close and reopen if the checklist changed."},
+  "study.todo.history.error": {"compact": "Error", "full": "History changed or could not be verified. Close and reopen if the progress table changed."},
   "study.todo.add": {
     "compact": "Add",
     "full": "Add"
@@ -9742,6 +9719,8 @@
     "full": "Study Agents",
     "compact": "Agents"
   },
+  "study.agent.writer": {"compact": "Writer", "full": "Writer"},
+  "agent.settings.roles": {"compact": "Roles", "full": "Roles"},
   "study.agent.coordinator": {
     "full": "Coordinator",
     "compact": "Coordinator"
@@ -9750,10 +9729,7 @@
     "full": "Executor",
     "compact": "Executor"
   },
-  "study.agent.verifier": {
-    "full": "Verifier",
-    "compact": "Verifier"
-  },
+  "study.agent.verifier": {"compact": "Verify", "full": "Verifier"},
   "study.agent.reviewer": {
     "full": "Reviewer",
     "compact": "Reviewer"
@@ -10509,13 +10485,13 @@
   "sync.reason.org-diverged": {"compact": "Conflict", "full": "Independent or unbased organization edits; explicitly review the exact version."},
   "sync.reason.warning-pending": {"compact": "Pending", "full": "An unfinished device transaction must be resumed or explicitly released before new approval."},
   "sync.reason.unknown": {"compact": "Unknown", "full": "Unrecognized diagnostic; open Details to review the original."},
-  "agent.attachment.add": {"compact": "Attach", "full": "Attach an image, PDF or TXT"},
+  "agent.attachment.add": {"compact": "Attach", "full": "Attach an image, PDF, TXT or WAV"},
   "agent.attachment.unsupported": {"compact": "Unsupported", "full": "The Agent has not declared support for this attachment type. The file is retained."},
   "agent.attachment.limit": {"compact": "Oversize", "full": "ACP attachment limit exceeded (2 MiB per file, about 3 MiB total). Local originals are retained; choose smaller files."},
   "agent.attachment.retained": {"compact": "Retained", "full": "Retained attachments (not linked to a sent message)"},
   "agent.composer.hint": {"compact": "Input", "full": "Type @ for context, or drop files and images"},
-  "agent.voice.start": {"compact": "Voice", "full": "Start voice input"},
-  "agent.voice.stop": {"compact": "Stop", "full": "Stop recording and transcribe"},
+  "agent.voice.start": {"compact": "Voice", "full": "Start recording"},
+  "agent.voice.stop": {"compact": "Stop", "full": "Stop recording"},
   "agent.attachment.files": {"compact": "Files", "full": "Attachments"},
   "agent.paste.filename": {"compact": "Text", "full": "Pasted text.txt"},
   "agent.paste.limit": {"compact": "Oversize", "full": "The clipboard text exceeds 2 MiB. It has not been saved or truncated; the clipboard remains unchanged."},
@@ -10530,5 +10506,24 @@
   "agent.connection.load": {"compact": "Load", "full": "History loading unsupported. Open local history or a new conversation."},
   "agent.connection.resume": {"compact": "Resume", "full": "Session resume unsupported. Open local history or a new conversation."},
   "agent.connection.config": {"compact": "Config", "full": "Agent rejected the configuration. Review its options."},
-  "agent.connection.attach": {"compact": "Connect", "full": "Could not open the session. Check the profile and reconnect."}
+  "agent.connection.attach": {"compact": "Connect", "full": "Could not open the session. Check the profile and reconnect."},
+  "agent.permission.label": {"compact": "Access", "full": "Select tools and reviewed scope"},
+  "agent.permission.auto": {"compact": "Approval", "full": "Automatic approval"},
+  "agent.permission.inside": {"compact": "Inside", "full": "Inside project"},
+  "agent.permission.outside": {"compact": "Outside", "full": "Outside project"},
+  "agent.permission.read": {"compact": "Read", "full": "Read"},
+  "agent.permission.write": {"compact": "Write", "full": "Write"},
+  "agent.permission.execute": {"compact": "Run", "full": "Execute"},
+  "agent.permission.inside-tip": {"compact": "Scope", "full": "Within an independently reviewed project workspace only; checking grants no new access."},
+  "agent.permission.outside-tip": {"compact": "Outside", "full": "No external path scope is bound. Outside access still requires separate approval."},
+  "agent.permission.execute-tip": {"compact": "Sandbox", "full": "Execution requires an available MXC sandbox and separate review. Network needs separate approval."},
+  "agent.permission.locked": {"compact": "Locked", "full": "Connected policy is locked. Disconnect and review again to change it."},
+  "agent.audio.filename": {"compact": "Audio", "full": "Recording.wav"},
+  "agent.audio.unsupported": {"compact": "Audio", "full": "The Agent has not declared audio input support. Choose an audio-capable Agent before sending."},
+  "study.todo.empty": {"compact": "Empty", "full": "No progress entries"},
+  "study.progress.table": {"compact": "Progress", "full": "Progress"},
+  "study.task.work-time": {"compact": "Work", "full": "Effective work time"},
+  "study.work.tools-measured": {"compact":"Tools","full":"Tools measured"},
+  "study.work.model": {"compact":"Model","full":"Model"},
+  "study.task.wall-time": {"compact": "Elapsed", "full": "Elapsed time"}
 }

@@ -24,6 +24,9 @@ pub struct ChatBody {
     pub title: String,
     pub draft: String,
     pub messages: Vec<(bool, String)>,
+    /// Owner request only; never grants tools or file access by itself.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub workspace_policy:Option<litshop_plugins::approval_policy::WorkspaceAccessPolicy>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -234,6 +237,20 @@ mod tests {
     use super::*;
     fn project(root:&Path)->ChatProject { ChatProject{id:ChatCatalog::new_id(),root:root.into(),generation:1} }
     #[test]
+    fn legacy_body_does_not_gain_new_session_policy_and_preferences_roundtrip()->Result<()>{
+        use litshop_plugins::approval_policy::WorkspaceAccessPolicy;
+        let old:ChatBody=serde_json::from_str(r#"{"title":"Old","draft":"","messages":[]}"#)?;
+        assert_eq!(old.workspace_policy,None);
+        let d=tempfile::tempdir()?;
+        let path=d.path().join("catalog.db");
+        let project=project(&d.path().join("research"));let id=ChatCatalog::new_id();
+        let mut body=old;body.workspace_policy=Some(WorkspaceAccessPolicy::new_session());
+        {let mut db=ChatCatalog::open(&path)?;db.insert(&id,&project,&body)?;}
+        let db=ChatCatalog::open(&path)?;
+        let row=db.get(&id)?.unwrap();assert_eq!(row.body,body);
+        Ok(())
+    }
+    #[test]
     fn owner_drag_survives_restart_without_changing_legacy_bytes_or_granting_write()->Result<()> {
         let d=tempfile::tempdir()?;
         let path=d.path().join("catalog.db");
@@ -241,7 +258,7 @@ mod tests {
         let raw=b"{\"messages\":[\"owner material\"]}";
         fs::write(&old,raw)?;
         let p=project(&d.path().join("B"));
-        let body=ChatBody{title:"Evidence".into(),draft:String::new(),messages:vec![(true,"owner material".into())]};
+        let body=ChatBody{title:"Evidence".into(),draft:String::new(),messages:vec![(true,"owner material".into())],workspace_policy:None};
         let id=ChatCatalog::new_id();
         {
             let mut db=ChatCatalog::open(&path)?;

@@ -7,7 +7,8 @@ use crate::{
 };
 use anyhow::{bail, ensure, Context, Result};
 use serde_json::Value;
-use std::{collections::BTreeSet,sync::Arc};
+use std::{collections::BTreeSet,sync::{Arc,Mutex}};
+use crate::effective_work::{self,WorkRecorder,WorkScope,ReviewedWorkItem,WorkKind};
 
 pub struct ResearchSessionLease {
     literature: Option<NativeResearchLease>,
@@ -23,6 +24,8 @@ pub struct ResearchSessionLease {
     lifecycle: Option<crate::lifecycle_tools::LifecycleLease>,
     definitions: Vec<Value>,
     names: Vec<String>,
+    work_item:Mutex<Option<ReviewedWorkItem>>,
+    work_recorder:Mutex<Option<WorkRecorder>>,
 }
 
 impl ResearchSessionLease {
@@ -156,7 +159,7 @@ impl ResearchSessionLease {
             public_search,
             outbound_mcp,browser,todo,references,lifecycle:None,
             definitions,
-            names,
+            names,work_item:Mutex::new(None),work_recorder:Mutex::new(None),
         };
         ensure!(result.authorized(), "research consent no longer current");
         Ok(result)
@@ -185,7 +188,7 @@ impl ResearchSessionLease {
         self.attach_lifecycle(lease)
     }
     pub fn filed_lifecycle_only(filing:StudyToolLease,lease:crate::lifecycle_tools::LifecycleLease)->Result<Self>{
-        Self{literature:None,project:None,filing:None,workspace:None,public_search:None,outbound_mcp:None,browser:None,todo:None,references:None,names:vec![],definitions:vec![],lifecycle:None}
+        Self{literature:None,project:None,filing:None,workspace:None,public_search:None,outbound_mcp:None,browser:None,todo:None,references:None,names:vec![],definitions:vec![],lifecycle:None,work_item:Mutex::new(None),work_recorder:Mutex::new(None)}
             .with_filed_lifecycle(filing,lease)
     }
     fn attach_lifecycle(mut self, lease: crate::lifecycle_tools::LifecycleLease)->Result<Self>{
@@ -197,14 +200,45 @@ impl ResearchSessionLease {
     }
     pub fn lifecycle_only(lease:crate::lifecycle_tools::LifecycleLease)->Result<Self>{
         ensure!(lease.binding().project.is_none()&&lease.is_live(),"project-bound lifecycle requires reviewed project scope");
-        Ok(Self{literature:None,project:None,filing:None,workspace:None,public_search:None,outbound_mcp:None,browser:None,todo:None,references:None,names:lease.tool_names().to_vec(),definitions:lease.tool_definitions().to_vec(),lifecycle:Some(lease)})
+        Ok(Self{literature:None,project:None,filing:None,workspace:None,public_search:None,outbound_mcp:None,browser:None,todo:None,references:None,names:lease.tool_names().to_vec(),definitions:lease.tool_definitions().to_vec(),lifecycle:Some(lease),work_item:Mutex::new(None),work_recorder:Mutex::new(None)})
     }
     pub fn project_lifecycle_only(project:StudyToolLease,lease:crate::lifecycle_tools::LifecycleLease)->Result<Self>{
         ensure!(lease.binding().project.as_deref()==Some(project.project_id())&&lease.is_live()&&project.is_live(),"lifecycle binding differs from reviewed project");
         let mut names=project.tool_names().to_vec();names.extend_from_slice(lease.tool_names());
         let mut definitions=project.tool_definitions().to_vec();definitions.extend_from_slice(lease.tool_definitions());
         ensure!(names.len()<=64&&names.iter().collect::<BTreeSet<_>>().len()==names.len()&&serde_json::to_vec(&definitions)?.len()<=128*1024,"lifecycle catalog exceeds budget");
-        Ok(Self{literature:None,project:Some(project),filing:None,workspace:None,public_search:None,outbound_mcp:None,browser:None,todo:None,references:None,names,definitions,lifecycle:Some(lease)})
+        Ok(Self{literature:None,project:Some(project),filing:None,workspace:None,public_search:None,outbound_mcp:None,browser:None,todo:None,references:None,names,definitions,lifecycle:Some(lease),work_item:Mutex::new(None),work_recorder:Mutex::new(None)})
+    }
+    /// An item is attributed only by an explicit scheduler-owned review,
+    /// never by the agent or by guessing among multiple running TODOs.
+    pub fn bind_effective_work_item(&self,review:ReviewedWorkItem)->Result<()>{
+        let scope=review.scope();
+        let binding=self.lifecycle.as_ref().context("Scheduled lifecycle required")?.binding();
+        ensure!(self.project_binding()==Some((scope.project_id.as_str(),scope.project_generation))
+            &&binding.task.as_deref()==Some(scope.task_id.as_str())&&binding.attempt==scope.attempt_id&&binding.conversation==scope.attempt_id,
+            "Effective-work item differs from exact task attempt");
+        let mut recorder=self.work_recorder.lock().map_err(|_|anyhow::anyhow!("Work attribution unavailable"))?;
+        *self.work_item.lock().map_err(|_|anyhow::anyhow!("Work attribution unavailable"))?=Some(review);
+        *recorder=None;Ok(())
+    }
+    /// New calls are task-only. Already-started execution retains its exact
+    /// reviewed binding; selecting another item never rewrites receipts.
+    pub fn clear_effective_work_item(&self)->Result<()>{
+        let mut recorder=self.work_recorder.lock().map_err(|_|anyhow::anyhow!("Work attribution unavailable"))?;
+        *self.work_item.lock().map_err(|_|anyhow::anyhow!("Work attribution unavailable"))?=None;
+        *recorder=None;Ok(())
+    }
+    fn effective_work_recorder(&self)->Option<WorkRecorder>{
+        let binding=self.lifecycle.as_ref()?.binding();let task=binding.task.as_ref()?;
+        let project=self.project.as_ref()?;
+        if binding.project.as_deref()!=Some(project.project_id())||binding.attempt!=binding.conversation{return None;}
+        let mut saved=self.work_recorder.try_lock().ok()?;
+        if let Some(r)=saved.as_ref(){return Some(r.clone());}
+        let root=crate::study_project::StudyProject::open(project.bound_project_root(),project.bound_library()).ok()?;
+        let scope=if let Some(item)=self.work_item.try_lock().ok()?.as_ref(){item.scope().clone()}else{WorkScope{
+            project_id:project.project_id().into(),project_generation:project.generation(),task_id:task.clone(),attempt_id:binding.attempt.clone(),item:None}};
+        let recorder=WorkRecorder::for_session(&root,scope).ok()?;
+        *saved=Some(recorder.clone());Some(recorder)
     }
     pub fn lifecycle(&self)->Option<&crate::lifecycle_tools::LifecycleLease>{self.lifecycle.as_ref()}
     pub fn lifecycle_terminal(&self)->bool{self.lifecycle.as_ref().is_some_and(crate::lifecycle_tools::LifecycleLease::is_terminal)}
@@ -247,6 +281,14 @@ impl ResearchSessionLease {
         ->Result<crate::workspace_artifact::ArtifactSnapshot>{
         self.workspace.as_ref().ok_or_else(||anyhow::anyhow!("workspace artifact unavailable"))?
             .read_artifact(receipt,&||self.authorized())
+    }
+    /// Bind a one-call owner reviewer to an already reviewed exact workspace
+    /// scope when the session's automatic-read box is unchecked. Native
+    /// and XML share the same guarded admission before file data is read.
+    pub fn with_workspace_read_reviewer(mut self,reviewer:impl Fn(Value,std::time::Instant)->Result<bool>+Send+Sync+'static)->Result<Self>{
+        let workspace=self.workspace.take().context("No reviewed workspace scope")?;
+        self.workspace=Some(workspace.with_read_reviewer(reviewer)?);
+        Ok(self)
     }
     pub fn workspace_scope_details(&self) -> Option<Value> {
         self.workspace
@@ -355,8 +397,10 @@ impl ResearchSessionLease {
         if !grant_current() || self.lifecycle.as_ref().is_some_and(|l|!l.may_dispatch()) || !self.names.iter().any(|n|n==name) || !self.authorized(){
             return Err(litshop_plugins::acp::native_research_denied());
         }
+        effective_work::with_recorder(self.effective_work_recorder(),||{
         let result = if let Some(lifecycle)=self.lifecycle.as_ref().filter(|l|l.tool_names().iter().any(|n|n==name)){
-            lifecycle.call(name,args,&||grant_current()&&self.authorized())?
+            if matches!(name,"phase_report"|"complete"){effective_work::measure(WorkKind::LifecycleControl,||lifecycle.call(name,args,&||grant_current()&&self.authorized()))?}
+            else{lifecycle.call(name,args,&||grant_current()&&self.authorized())?}
         } else if let Some(lit) = self
             .literature
             .as_ref()
@@ -373,7 +417,7 @@ impl ResearchSessionLease {
             .as_ref()
             .filter(|p| p.tool_names().iter().any(|n| n == name))
         {
-            project.call_tool(name, args)?
+            effective_work::measure(WorkKind::ProjectRead,||project.call_tool(name,args))?
         } else if let Some(workspace) = self
             .workspace
             .as_ref()
@@ -394,7 +438,9 @@ impl ResearchSessionLease {
             }
             result
         } else if let Some(todo)=self.todo.as_ref().filter(|t|t.tool_names().iter().any(|n|n==name)){
-            todo.call_with_guards(name,args,grant_current,&||self.authorized())?
+            if litshop_plugins::agent_profiles::permission_class(name)==Some(litshop_plugins::agent_profiles::PermissionClass::ScopedRead){
+                effective_work::measure(WorkKind::SchedulerRead,||todo.call_with_guards(name,args,grant_current,&||self.authorized()))?
+            }else{todo.call_with_guards(name,args,grant_current,&||self.authorized())?}
         } else if let Some(browser)=self.browser.as_ref().filter(|b|b.tool_names().iter().any(|n|n==name)){
             browser.call(name,args,&||grant_current()&&self.authorized())?
         } else {
@@ -406,6 +452,7 @@ impl ResearchSessionLease {
         );
         if !litshop_plugins::lifecycle_wire::is_tool(name){if let Some(lifecycle)=&self.lifecycle{lifecycle.note_activity();}}
         Ok(result)
+        })
     }
 }
 

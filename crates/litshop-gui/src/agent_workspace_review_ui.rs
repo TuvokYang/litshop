@@ -28,13 +28,25 @@ pub(super) struct WorkspaceAuto{
 }
 impl WorkspaceAuto{
     pub(super) fn new(profile:&AgentProfile,session:&str,scope:&Value,lifecycle:litshop_research::lifecycle_tools::LifecycleLease)->Option<Self>{
+        Self::new_with_session_policy(profile,session,scope,lifecycle,None)
+    }
+    /// This option must come from the exact immutable launch review, never
+    /// the later composer state or a provider request. No change to the
+    /// old saved profile; deletes and all other capabilities remain separate.
+    pub(super) fn new_with_session_policy(profile:&AgentProfile,session:&str,scope:&Value,lifecycle:litshop_research::lifecycle_tools::LifecycleLease,session_policy:Option<litshop_plugins::approval_policy::WorkspaceAccessPolicy>)->Option<Self>{
         use litshop_plugins::approval_policy::*;
         let binding=lifecycle.current_binding().ok()?;
         let project=scope["project_id"].as_str()?.to_owned();
         if binding.project.as_deref()!=Some(&project)||binding.conversation!=session||binding.task.is_some(){return None;}
         let names=scope["tools"].as_array()?.iter().map(|v|v.as_str().map(str::to_owned)).collect::<Option<BTreeSet<_>>>()?;
         let ceiling=profile.tool_ceiling();if !names.iter().all(|n|ceiling.contains(n)){return None;}
-        let policies=profile.approval_policies;
+        let mut policies=profile.approval_policies;
+        if let Some(policy)=session_policy{
+            // An explicitly approved session selection can override this
+            // workspace write route only. It cannot grant a tool or alter
+            // saved profile modes, including the independent delete mode.
+            policies.edit=if policy.inside.write{ApprovalMode::ScopedAuto}else{ApprovalMode::Manual};
+        }
         if policies.edit!=ApprovalMode::ScopedAuto&&policies.delete!=ApprovalMode::ScopedAuto{return None;}
         Some(Self{policies,binding:ApprovalBinding{profile_id:profile.id.clone(),profile_revision:profile.revision,session_id:session.into(),project_id:Some(project.clone()),attempt_id:binding.attempt,scope_fingerprint:encode_hex(&Sha256::digest(serde_json::to_vec(scope).ok()?))},
             lifecycle,project,generation:scope["generation"].as_u64()?,root:PathBuf::from(scope["workspace_root"].as_str()?),names})
@@ -108,6 +120,7 @@ struct ReviewView{
 impl ReviewView{
     fn is_public(&self)->bool{self.public}
     fn is_browser(&self)->bool{self.external_action==Some("research.browser.action")}
+    fn is_workspace_read(&self)->bool{self.external_action==Some("workspace.review.read")}
     fn action_key(&self)->&'static str{if let Some(key)=self.external_action{return key;}if self.is_public(){"research.public.action"}else{"workspace.review.action"}}
     fn current(&self)->bool{
         self.gate.load(Ordering::Acquire)&&self.request_live.load(Ordering::Acquire)&&Instant::now()<self.deadline
@@ -310,7 +323,7 @@ impl WorkspaceMutationDialog{
         let receipt=&parsed["receipt"];
         let workspace=parsed["workspace_root"].as_str().map(super::agent_review_view::path_review_text);
         let is_public=parsed["public_search"]==true;
-        let operation=if review.is_browser(){("browser","research.browser.action")}else if let Some(action)=review.external_action{("shield",action)}else if is_public{("search","research.public.action")}else{match receipt["kind"].as_str(){
+        let operation=if review.is_workspace_read(){("document","workspace.review.read")}else if review.is_browser(){("browser","research.browser.action")}else if let Some(action)=review.external_action{("shield",action)}else if is_public{("search","research.public.action")}else{match receipt["kind"].as_str(){
             Some("create")=>("add","workspace.review.create"),
             Some("replace")=>("compose","workspace.review.replace"),
             Some("delete")=>("trash","agent.tool.workspace-delete"),
@@ -318,12 +331,14 @@ impl WorkspaceMutationDialog{
             Some("create_directory")=>("folder-add","agent.tool.workspace-mkdir"),
             _=>("shield","workspace.review.action")
         }};
-        let target=agent_review_view::exact_json(if review.is_browser(){&parsed["page_title"]}else if review.external_action.is_some(){&parsed["identity"]}else if is_public{&parsed["query"]}else{&receipt["target"]});
+        let target=if review.is_workspace_read(){parsed["arguments"]["path"].as_str().or_else(||parsed["arguments"]["directory"].as_str()).map(approval_visible).unwrap_or_else(||parsed["tool"].as_str().map(approval_visible).unwrap_or_default())}else{agent_review_view::exact_json(if review.is_browser(){&parsed["page_title"]}else if review.external_action.is_some(){&parsed["identity"]}else if is_public{&parsed["query"]}else{&receipt["target"]})};
         let before=if review.is_browser(){parsed["tool"].as_str().unwrap_or("—").to_owned()}else if review.external_action.is_some(){parsed["method"].as_str().unwrap_or("—").to_owned()}else if is_public{parsed["provider"].as_str().unwrap_or("").to_owned()}else{receipt["before_sha256"].as_str().unwrap_or("—").to_owned()};
         let after=if review.is_browser(){parsed["page_origin"].as_str().unwrap_or("—").to_owned()}else if review.external_action.is_some(){parsed["endpoint"].as_str().unwrap_or("—").to_owned()}else if is_public{parsed["endpoint"].as_str().unwrap_or("").to_owned()}else{receipt["after_sha256"].as_str().unwrap_or("—").to_owned()};
         // 62 ASCII characters fit the minimum 560px dialog at small text
         // size with a conservative CJK double-width calculation.
-        let rows=visual_lines(&review.exact,62);
+        let rows=if review.is_workspace_read(){
+            super::semantic_tool::semantic_rows(&parsed).into_iter().flat_map(|(label,value)|visual_lines(&format!("{label}: {value}"),62)).collect()
+        }else{visual_lines(&review.exact,62)};
         let seen=vec![false;rows.len()];
         Self{owner,review,rows,seen,target,workspace,operation,before,after,decided:false}
     }
@@ -361,9 +376,9 @@ impl Render for WorkspaceMutationDialog{
                     .child(div().id("review-workspace-path").min_w_0().flex_1().truncate().child(path.clone())
                         .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx)))
             }))
-            .child(div().flex().flex_col().gap_1().text_xs().text_color(rgb(ds::MUTED))
+            .children((!self.review.is_workspace_read()).then(||div().flex().flex_col().gap_1().text_xs().text_color(rgb(ds::MUTED))
                 .child(div().flex().items_center().gap_2().child(i18n::text(if self.review.is_browser(){"research.browser.tool"}else if self.review.external_action.is_some(){"research.external.method"}else if self.review.is_public(){"research.public.provider"}else{"workspace.review.before"})).child(self.before.clone()))
-                .child(div().flex().items_center().gap_2().child(i18n::text(if self.review.is_browser(){"research.browser.origin"}else if self.review.external_action.is_some()||self.review.is_public(){"research.public.destination"}else{"workspace.review.after"})).child(self.after.clone())))
+                .child(div().flex().items_center().gap_2().child(i18n::text(if self.review.is_browser(){"research.browser.origin"}else if self.review.external_action.is_some()||self.review.is_public(){"research.public.destination"}else{"workspace.review.after"})).child(self.after.clone()))))
             .children((!available).then(||muted(i18n::text("workspace.review.expired"))))
             .child(div().flex_1().min_h_0().w_full().border_1().border_color(rgb(ds::LINE)).rounded_md().p_2()
                 .child(gpui::uniform_list("workspace-mutation-exact",self.rows.len(),
@@ -543,6 +558,31 @@ mod tests{
         lifecycle.revoke();assert!(!auto.covers_tool("write_workspace_file"));
         queue.deny_session("Research A");queue.poll();
         Ok(())
+    }
+    #[cfg(any(unix,windows))]
+    #[test]
+    fn session_defaults_require_the_exact_grant_and_do_not_enable_delete()->Result<()>{
+        use litshop_plugins::approval_policy::WorkspaceAccessPolicy;
+        use litshop_research::{study_project::StudyProject,study_workspace_tools::StudyWorkspaceToolReview,lifecycle_tools::{LifecycleBinding,LifecycleLease}};
+        let temp=tempfile::tempdir_in(std::env::current_dir()?)?;
+        let root=temp.path().canonicalize()?;let library=root.join("library");std::fs::create_dir(&library)?;
+        let project=StudyProject::create(&root.join("projects"),&library,"Policy","")?;
+        let names=BTreeSet::from(["write_workspace_file".to_owned(),"delete_workspace_file".to_owned()]);
+        let grant=StudyWorkspaceToolReview::prepare(&project,"Research S",&names)?;
+        let snapshot=grant.snapshot();let scope=json!({"project_id":snapshot.id,"generation":snapshot.generation,"workspace_root":grant.workspace_root(),"tools":grant.tool_names()});
+        let controls=litshop_plugins::lifecycle_wire::TOOLS.iter().map(|n|n.to_string()).collect();
+        let lifecycle=LifecycleLease::new(LifecycleBinding::ordinary("S".into(),Some(snapshot.id.clone())),&controls,|_,_|Ok(None))?;
+        let mut profile=AgentProfile::new("Owner".into(),root.join("provider"))?;
+        let policy=WorkspaceAccessPolicy::new_session();
+        assert!(WorkspaceAuto::new_with_session_policy(&profile,"S",&scope,lifecycle.clone(),Some(policy)).is_none()); // No exact profile ceiling.
+        profile.research_tools=Some(names);
+        assert!(WorkspaceAuto::new_with_session_policy(&profile,"wrong",&scope,lifecycle.clone(),Some(policy)).is_none());
+        assert!(WorkspaceAuto::new_with_session_policy(&profile,"S",&scope,lifecycle.clone(),Some(WorkspaceAccessPolicy::legacy())).is_none());
+        let auto=WorkspaceAuto::new_with_session_policy(&profile,"S",&scope,lifecycle.clone(),Some(policy)).context("session policy missing")?;
+        assert!(auto.covers_tool("write_workspace_file"));
+        assert!(!auto.covers_tool("delete_workspace_file"));
+        assert!(profile.approval_policies.is_default());
+        lifecycle.revoke();assert!(!auto.covers_tool("write_workspace_file"));Ok(())
     }
     #[test]
     fn queue_denial_and_revocation_fence_old_token(){

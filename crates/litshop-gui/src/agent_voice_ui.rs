@@ -1,24 +1,21 @@
-//! Explicit local-only dictation adapter. No recorder, probe or model ever
-//! starts on render. Text is returned to the composer owner, never submitted.
+//! Owner-clicked local audio capture. The result is a bounded standard WAV
+//! draft, never a transcription, model request, or automatic network upload.
+//! A future provider/ASR adapter consumes this draft only after user consent.
 use std::{
-    ffi::OsString,
-    fs::File,
-    io::{Read, Write},
-    path::{Path, PathBuf},
-    process::{Child, Command, Stdio},
     sync::{
         Arc,
         atomic::{AtomicBool, Ordering},
         mpsc,
     },
     thread::{self, JoinHandle},
-    time::{Duration, Instant},
+    time::Duration,
 };
 
-const MAX_RECORD_SECONDS: u64 = 120;
-const MAX_AUDIO_BYTES: u64 = 32_000 * MAX_RECORD_SECONDS + 65_536;
-const MAX_TEXT_BYTES: u64 = 256 * 1024;
-const WAIT: Duration = Duration::from_millis(40);
+const SAMPLE_RATE: u32 = 16_000;
+const MAX_SECONDS: usize = 60;
+const MAX_PCM: usize = SAMPLE_RATE as usize * 2 * MAX_SECONDS;
+const MIN_PCM: usize = SAMPLE_RATE as usize * 2 / 10;
+const TICK: Duration = Duration::from_millis(30);
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub(super) enum VoiceState {
@@ -26,298 +23,83 @@ pub(super) enum VoiceState {
     Idle,
     Starting,
     Recording,
-    Transcribing,
+    Finalizing,
 }
 
-/// A replaceable backend contract. External adapters execute only explicit,
-/// owner-configured absolute executables. There is no shell, PATH lookup,
-/// URL model, download, online speech API, or filesystem access by an Agent.
-trait VoiceBackend {
-    fn recorder(&self, dir: &Path) -> Command;
-    fn transcriber(&self, dir: &Path) -> Command;
+#[derive(Debug)]
+pub(super) struct RecordedAudio {
+    pub(super) mime: &'static str,
+    pub(super) bytes: Vec<u8>,
+    pub(super) duration_ms: u64,
 }
-const CONFIG_KEYS: [&str; 4] = [
-    "LITSHOP_VOICE_FFMPEG",
-    "LITSHOP_VOICE_WHISPER",
-    "LITSHOP_VOICE_MODEL",
-    "LITSHOP_VOICE_MIC",
-];
-#[derive(Clone, Default)]
-pub(super) struct VoicePaths(pub(super) [String; 4]);
-impl VoicePaths {
-    fn path() -> Result<PathBuf, String> {
-        #[cfg(windows)]
-        let base = std::env::var_os("LOCALAPPDATA").map(PathBuf::from);
-        #[cfg(not(windows))]
-        let base = std::env::var_os("XDG_CONFIG_HOME")
-            .filter(|s| !s.is_empty())
-            .map(PathBuf::from)
-            .or_else(|| {
-                std::env::var_os("HOME")
-                    .map(PathBuf::from)
-                    .map(|p| p.join(".config"))
-            });
-        let base = base
-            .filter(|p| p.is_absolute())
-            .ok_or_else(|| "Local voice configuration directory unavailable.".to_string())?;
-        Ok(base.join("litshop").join("voice-input.json"))
-    }
-    pub(super) fn load() -> Result<Self, String> {
-        let mut fallback = Self::default();
-        for (i, key) in CONFIG_KEYS.iter().enumerate() {
-            fallback.0[i] = std::env::var(key).unwrap_or_default();
+impl RecordedAudio {
+    fn from_pcm(pcm: Vec<u8>) -> Result<Self, String> {
+        if pcm.len() < MIN_PCM || pcm.len() > MAX_PCM || pcm.len() % 2 != 0 {
+            return Err("No usable bounded microphone recording.".into());
         }
-        let path = Self::path()?;
-        match std::fs::symlink_metadata(&path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(fallback),
-            Ok(meta) if meta.is_file() && meta.len() <= 16_384 => {
-                let input = std::fs::read(&path)
-                    .map_err(|_| "Unable to read local voice settings.".to_string())?;
-                serde_json::from_slice::<[String; 4]>(&input)
-                    .map(Self)
-                    .map_err(|_| "Invalid local voice settings.".into())
-            }
-            _ => Err("Invalid local voice settings file.".into()),
-        }
-    }
-    pub(super) fn persist(&self) -> Result<(), String> {
-        LocalVoice::from_paths(self)?;
-        let path = Self::path()?;
-        let parent = path
-            .parent()
-            .ok_or_else(|| "Invalid voice settings path.".to_string())?;
-        std::fs::create_dir_all(parent)
-            .map_err(|_| "Cannot create voice settings directory.".to_string())?;
-        let bytes = serde_json::to_vec(&self.0)
-            .map_err(|_| "Cannot serialize voice settings.".to_string())?;
-        if bytes.len() > 16_384 {
-            return Err("Voice settings too large.".into());
-        }
-        let mut out = tempfile::NamedTempFile::new_in(parent)
-            .map_err(|_| "Cannot create voice settings file.".to_string())?;
-        out.write_all(&bytes)
-            .and_then(|_| out.as_file().sync_all())
-            .map_err(|_| "Cannot save voice settings.".to_string())?;
-        out.persist(path)
-            .map_err(|_| "Cannot replace voice settings.".to_string())?;
-        Ok(())
-    }
-}
-struct LocalVoice {
-    ffmpeg: PathBuf,
-    whisper: PathBuf,
-    model: PathBuf,
-    device: OsString,
-}
-impl LocalVoice {
-    fn checked_file(key: &str, raw: &str) -> Result<PathBuf, String> {
-        if raw.is_empty() {
-            return Err(format!("Set {key} to an installed local file."));
-        }
-        let path = PathBuf::from(raw);
-        if !path.is_absolute() {
-            return Err(format!("{key} must be an absolute local path."));
-        }
-        #[cfg(windows)]
-        {
-            use std::path::{Component, Prefix};
-            if !matches!(path.components().next(),Some(Component::Prefix(p)) if matches!(p.kind(),Prefix::Disk(_)|Prefix::VerbatimDisk(_)))
-            {
-                return Err(format!(
-                    "{key} must be on a local drive; UNC paths are not accepted."
-                ));
-            }
-        }
-        let path = path
-            .canonicalize()
-            .map_err(|_| format!("Cannot find {key}."))?;
-        #[cfg(windows)]
-        {
-            use std::path::{Component, Prefix};
-            if !matches!(path.components().next(),Some(Component::Prefix(p)) if matches!(p.kind(),Prefix::Disk(_)|Prefix::VerbatimDisk(_)))
-            {
-                return Err(format!("{key} resolves to a non-local path."));
-            }
-        }
-        #[cfg(unix)]
-        if key != "LITSHOP_VOICE_MODEL" {
-            use std::os::unix::fs::PermissionsExt;
-            if path
-                .metadata()
-                .map(|m| m.permissions().mode() & 0o111 == 0)
-                .unwrap_or(true)
-            {
-                return Err(format!("{key} is not executable."));
-            }
-        }
-        #[cfg(windows)]
-        if key != "LITSHOP_VOICE_MODEL"
-            && !path
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("exe"))
-        {
-            return Err(format!("{key} must identify a native .exe, not a script."));
-        }
-        let info = path.metadata().map_err(|_| format!("Cannot read {key}."))?;
-        if !info.is_file() || info.len() == 0 {
-            return Err(format!("Invalid local file: {key}."));
-        }
-        Ok(path)
-    }
-    fn from_owner_config() -> Result<Self, String> {
-        Self::from_paths(&VoicePaths::load()?)
-    }
-    fn from_paths(paths: &VoicePaths) -> Result<Self, String> {
-        let ffmpeg = Self::checked_file(CONFIG_KEYS[0], &paths.0[0])?;
-        let whisper = Self::checked_file(CONFIG_KEYS[1], &paths.0[1])?;
-        let model = Self::checked_file(CONFIG_KEYS[2], &paths.0[2])?;
-        #[cfg(windows)]
-        let device = {
-            let name = &paths.0[3];
-            if name.trim().is_empty() || name.len() > 1024 || name.contains(['\r', '\n', '\0', ':'])
-            {
-                return Err("Invalid DirectShow microphone name.".into());
-            }
-            OsString::from(format!("audio={name}"))
-        };
-        #[cfg(target_os = "macos")]
-        let device = {
-            let value = &paths.0[3];
-            let n = value
-                .parse::<u32>()
-                .map_err(|_| "Invalid AVFoundation audio input index.".to_string())?;
-            OsString::from(format!(":{n}"))
-        };
-        #[cfg(target_os = "linux")]
-        let device = OsString::from("default");
-        #[cfg(not(any(target_os = "linux", target_os = "macos", windows)))]
-        return Err("Offline microphone capture is not available on this platform.".into());
+        let n = pcm.len() as u32;
+        let mut bytes = Vec::with_capacity(pcm.len() + 44);
+        bytes.extend_from_slice(b"RIFF");
+        bytes.extend_from_slice(&(36 + n).to_le_bytes());
+        bytes.extend_from_slice(b"WAVEfmt ");
+        bytes.extend_from_slice(&16u32.to_le_bytes());
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // PCM
+        bytes.extend_from_slice(&1u16.to_le_bytes()); // mono
+        bytes.extend_from_slice(&SAMPLE_RATE.to_le_bytes());
+        bytes.extend_from_slice(&(SAMPLE_RATE * 2).to_le_bytes());
+        bytes.extend_from_slice(&2u16.to_le_bytes());
+        bytes.extend_from_slice(&16u16.to_le_bytes()); // s16le
+        bytes.extend_from_slice(b"data");
+        bytes.extend_from_slice(&n.to_le_bytes());
+        bytes.extend_from_slice(&pcm);
         Ok(Self {
-            ffmpeg,
-            whisper,
-            model,
-            device,
+            mime: "audio/wav",
+            bytes,
+            duration_ms: u64::from(n) * 1000 / u64::from(SAMPLE_RATE * 2),
         })
-    }
-    fn format() -> &'static str {
-        #[cfg(windows)]
-        {
-            return "dshow";
-        }
-        #[cfg(target_os = "macos")]
-        {
-            return "avfoundation";
-        }
-        #[cfg(target_os = "linux")]
-        {
-            return "pulse";
-        }
-        #[allow(unreachable_code)]
-        ""
-    }
-}
-impl VoiceBackend for LocalVoice {
-    fn recorder(&self, dir: &Path) -> Command {
-        let mut c = local_command(&self.ffmpeg, dir);
-        c.args([
-            "-hide_banner",
-            "-loglevel",
-            "error",
-            "-y",
-            "-protocol_whitelist",
-            "file,pipe",
-            "-f",
-            Self::format(),
-            "-i",
-        ])
-        .arg(&self.device)
-        .args([
-            "-vn",
-            "-ac",
-            "1",
-            "-ar",
-            "16000",
-            "-c:a",
-            "pcm_s16le",
-            "-t",
-            &MAX_RECORD_SECONDS.to_string(),
-            "-fs",
-            &MAX_AUDIO_BYTES.to_string(),
-            "-flush_packets",
-            "1",
-            "-f",
-            "wav",
-        ])
-        .arg(dir.join("speech.wav"))
-        .stdin(Stdio::piped());
-        c
-    }
-    fn transcriber(&self, dir: &Path) -> Command {
-        let mut c = local_command(&self.whisper, dir);
-        c.arg("-m")
-            .arg(&self.model)
-            .arg("-f")
-            .arg(dir.join("speech.wav"))
-            .args(["-l", "auto", "-nt", "-otxt", "-of"])
-            .arg(dir.join("transcript"));
-        c
-    }
-}
-fn local_command(program: &Path, dir: &Path) -> Command {
-    let mut c = Command::new(program);
-    c.current_dir(dir)
-        .stdin(Stdio::null())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null());
-    // Do not disclose provider API keys, proxy credentials, loader overrides,
-    // research environment, or arbitrary app environment references.
-    c.env_clear();
-    for key in [
-        "SYSTEMROOT",
-        "WINDIR",
-        "USERPROFILE",
-        "HOME",
-        "LOCALAPPDATA",
-        "APPDATA",
-        "XDG_RUNTIME_DIR",
-        "XDG_CONFIG_HOME",
-        "LANG",
-        "LC_ALL",
-        "DISPLAY",
-        "DBUS_SESSION_BUS_ADDRESS",
-    ] {
-        if let Some(value) = std::env::var_os(key) {
-            c.env(key, value);
-        }
-    }
-    c.env("TMP", dir).env("TEMP", dir).env("TMPDIR", dir);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        c.creation_flags(0x0800_0000); // CREATE_NO_WINDOW
-    }
-    c
-}
-// Child is reaped on every worker exit, including cancellation and panic. No
-// process handle is waited on from the UI event loop.
-struct ChildGuard(Child);
-impl Drop for ChildGuard {
-    fn drop(&mut self) {
-        let _ = self.0.kill();
-        let _ = self.0.wait();
     }
 }
 #[derive(Default)]
-struct Signals {
+struct CaptureControl {
     stop: AtomicBool,
     cancel: AtomicBool,
 }
+impl CaptureControl {
+    fn stopped(&self) -> bool {
+        self.stop.load(Ordering::Acquire)
+    }
+    fn canceled(&self) -> bool {
+        self.cancel.load(Ordering::Acquire)
+    }
+}
 enum Event {
     State(VoiceState),
-    Done(Result<String, String>),
+    Done(Result<RecordedAudio, String>),
+}
+
+/// Replaceable local device port. Implementations return mono PCM16LE, never
+/// receive a destination URL, credential, prompt, model or workspace handle.
+trait AudioCapturePort: Send + 'static {
+    fn capture(
+        self: Box<Self>,
+        control: &CaptureControl,
+        events: &mpsc::Sender<Event>,
+    ) -> Result<Vec<u8>, String>;
+}
+fn platform_port() -> Result<Box<dyn AudioCapturePort>, String> {
+    #[cfg(target_os = "linux")]
+    {
+        return linux::create();
+    }
+    #[cfg(windows)]
+    {
+        return windows::create();
+    }
+    #[allow(unreachable_code)]
+    Err("Microphone capture is not available on this platform. Attach a local WAV recording instead.".into())
 }
 struct Job {
-    signal: Arc<Signals>,
+    signal: Arc<CaptureControl>,
     events: mpsc::Receiver<Event>,
     thread: JoinHandle<()>,
 }
@@ -328,68 +110,72 @@ pub(super) struct VoiceCapture {
     retiring: Option<JoinHandle<()>>,
 }
 impl VoiceCapture {
-    /// Does not start a recorder or probe a device: only reads owner local config.
-    pub(super) fn configured() -> bool {
-        VoicePaths::load().is_ok_and(|p| {
-            p.0[..3].iter().all(|v| !v.is_empty())
-                && (!cfg!(any(windows, target_os = "macos")) || !p.0[3].is_empty())
-        })
-    }
-    /// Metadata-only availability; callers should only use this on demand.
     pub(super) fn available() -> Result<(), String> {
-        LocalVoice::from_owner_config().map(|_| ())
+        platform_port().map(|_| ())
     }
     pub(super) fn state(&self) -> VoiceState {
         self.state
     }
     pub(super) fn start(&mut self) -> Result<(), String> {
+        self.spawn(|| platform_port())
+    }
+    fn spawn(
+        &mut self,
+        make: impl FnOnce() -> Result<Box<dyn AudioCapturePort>, String> + Send + 'static,
+    ) -> Result<(), String> {
         if self.job.is_some() || self.retiring.as_ref().is_some_and(|j| !j.is_finished()) {
-            return Err("Voice capture is still active or closing.".into());
+            return Err("Microphone capture is still active or closing.".into());
         }
         self.retiring = None;
-        let signal = Arc::new(Signals::default());
+        let signal = Arc::new(CaptureControl::default());
         let worker = signal.clone();
         let (tx, rx) = mpsc::channel();
-        let thread = thread::Builder::new()
-            .name("litshop-voice".into())
+        let job = thread::Builder::new()
+            .name("litshop-audio-capture".into())
             .spawn(move || {
-                let result =
-                    LocalVoice::from_owner_config().and_then(|backend| run(backend, &worker, &tx));
-                if !worker.cancel.load(Ordering::Acquire) {
+                let result = make()
+                    .and_then(|p| {
+                        if worker.canceled() || worker.stopped() {
+                            return Err("Recording canceled before capture.".into());
+                        }
+                        p.capture(&worker, &tx)
+                    })
+                    .and_then(RecordedAudio::from_pcm);
+                if !worker.canceled() {
                     let _ = tx.send(Event::Done(result));
                 }
             })
-            .map_err(|_| "Could not start local voice worker.".to_string())?;
+            .map_err(|_| "Could not start microphone worker.".to_string())?;
         self.job = Some(Job {
             signal,
             events: rx,
-            thread,
+            thread: job,
         });
         self.state = VoiceState::Starting;
         Ok(())
     }
     pub(super) fn stop(&mut self) {
         if matches!(self.state, VoiceState::Starting | VoiceState::Recording) {
-            if let Some(j) = &self.job {
-                j.signal.stop.store(true, Ordering::Release);
+            if let Some(job) = &self.job {
+                job.signal.stop.store(true, Ordering::Release);
             }
-            self.state = VoiceState::Transcribing;
+            self.state = VoiceState::Finalizing;
         }
     }
     pub(super) fn cancel(&mut self) {
-        if let Some(j) = self.job.take() {
-            j.signal.cancel.store(true, Ordering::Release);
-            self.retiring = Some(j.thread);
+        if let Some(job) = self.job.take() {
+            job.signal.cancel.store(true, Ordering::Release);
+            self.retiring = Some(job.thread);
         }
         self.state = VoiceState::Idle;
     }
-    pub(super) fn poll(&mut self) -> Option<Result<String, String>> {
+    pub(super) fn poll(&mut self) -> Option<Result<RecordedAudio, String>> {
         let job = self.job.as_ref()?;
         loop {
             match job.events.try_recv() {
-                Ok(Event::State(s)) => {
-                    if self.state != VoiceState::Transcribing {
-                        self.state = s;
+                Ok(Event::State(state)) => {
+                    if self.state != VoiceState::Finalizing {
+                        self.state = state;
                     }
                 }
                 Ok(Event::Done(result)) => {
@@ -401,7 +187,9 @@ impl VoiceCapture {
                 Err(mpsc::TryRecvError::Disconnected) => {
                     self.retiring = self.job.take().map(|j| j.thread);
                     self.state = VoiceState::Idle;
-                    return Some(Err("Voice worker ended before completing dictation.".into()));
+                    return Some(Err(
+                        "Microphone worker ended before completing capture.".into()
+                    ));
                 }
             }
         }
@@ -412,264 +200,489 @@ impl Drop for VoiceCapture {
         self.cancel();
     }
 }
-fn bounded_text(path: &Path) -> Result<String, String> {
-    let mut f = File::open(path)
-        .map_err(|_| "Local transcription produced no result.".to_string())?
-        .take(MAX_TEXT_BYTES + 1);
-    let mut raw = String::new();
-    f.read_to_string(&mut raw)
-        .map_err(|_| "Invalid local transcription.".to_string())?;
-    if raw.len() as u64 > MAX_TEXT_BYTES {
-        return Err("Transcription exceeds the local text limit.".into());
+
+#[cfg(target_os = "linux")]
+mod linux {
+    use super::*;
+    use std::{
+        fs,
+        io::Read,
+        os::unix::fs::{FileTypeExt, PermissionsExt},
+        path::{Path, PathBuf},
+        process::{Child, Command, Stdio},
+        sync::Mutex,
+        time::Instant,
+    };
+    struct PulsePort {
+        program: PathBuf,
+        socket: PathBuf,
     }
-    let text = raw.trim().to_owned();
-    if text.is_empty() {
-        return Err("No speech recognized.".into());
-    }
-    Ok(text)
-}
-fn run(backend: LocalVoice, s: &Signals, tx: &mpsc::Sender<Event>) -> Result<String, String> {
-    if s.cancel.load(Ordering::Acquire) || s.stop.load(Ordering::Acquire) {
-        return Err("Recording canceled before audio was captured.".into());
-    }
-    let mut builder = tempfile::Builder::new();
-    builder.prefix("litshop-dictation-");
-    #[cfg(windows)]
-    let result = {
-        // Do not inherit a user-overridden machine-wide TEMP directory.
-        // Windows LocalAppData uses the current user's inherited ACL.
-        let root = std::env::var_os("LOCALAPPDATA")
+    pub(super) fn create() -> Result<Box<dyn AudioCapturePort>, String> {
+        // The standard system PulseAudio client works with local PipeWire's
+        // Pulse server too. No PATH lookup, no third-party model/FFmpeg, and
+        // no remote sound server or environment proxy is used.
+        let program = ["/usr/bin/parec", "/bin/parec"]
+            .into_iter()
+            .find_map(|p| {
+                let p = Path::new(p).canonicalize().ok()?;
+                let m = p.metadata().ok()?;
+                (m.is_file() && m.permissions().mode() & 0o111 != 0).then_some(p)
+            })
+            .ok_or_else(|| {
+                "System PulseAudio capture (parec) is unavailable. Attach a local WAV instead."
+                    .to_string()
+            })?;
+        let base = std::env::var_os("XDG_RUNTIME_DIR")
             .map(PathBuf::from)
             .filter(|p| p.is_absolute())
-            .ok_or_else(|| "LocalAppData unavailable for private voice capture.".to_string())?;
-        builder.tempdir_in(root)
-    };
-    #[cfg(not(windows))]
-    let result = builder.tempdir();
-    let temp = result.map_err(|_| "Could not create private recording directory.".to_string())?;
-    run_prepared(&backend, temp.path(), s, tx)
-}
-fn run_prepared(
-    backend: &impl VoiceBackend,
-    dir: &Path,
-    s: &Signals,
-    tx: &mpsc::Sender<Event>,
-) -> Result<String, String> {
-    let wav = dir.join("speech.wav");
-    let mut rec = ChildGuard(
-        backend
-            .recorder(dir)
-            .spawn()
-            .map_err(|_| "Could not start local FFmpeg microphone capture.".to_string())?,
-    );
-    let start = Instant::now();
-    let mut saw_audio = false;
-    let mut stopping = None;
-    loop {
-        if s.cancel.load(Ordering::Acquire) {
-            return Err("Recording canceled.".into());
+            .ok_or_else(|| {
+                "Local audio session is unavailable. Attach a local WAV instead.".to_string()
+            })?;
+        let socket = base.join("pulse/native");
+        if !fs::symlink_metadata(&socket).is_ok_and(|m| m.file_type().is_socket()) {
+            return Err("Local PulseAudio/PipeWire microphone server is unavailable. Attach a local WAV instead.".into());
         }
-        if !saw_audio && wav.metadata().is_ok_and(|m| m.len() > 128) {
-            saw_audio = true;
-            let _ = tx.send(Event::State(VoiceState::Recording));
+        Ok(Box::new(PulsePort { program, socket }))
+    }
+    struct Guard(Child);
+    impl Drop for Guard {
+        fn drop(&mut self) {
+            let _ = self.0.kill();
+            let _ = self.0.wait();
         }
-        if let Some(status) = rec
+    }
+    impl AudioCapturePort for PulsePort {
+        fn capture(
+            self: Box<Self>,
+            control: &CaptureControl,
+            events: &mpsc::Sender<Event>,
+        ) -> Result<Vec<u8>, String> {
+            let mut c = Command::new(&self.program);
+            c.env_clear();
+            for key in [
+                "HOME",
+                "XDG_RUNTIME_DIR",
+                "XDG_CONFIG_HOME",
+                "LANG",
+                "LC_ALL",
+            ] {
+                if let Some(v) = std::env::var_os(key) {
+                    c.env(key, v);
+                }
+            }
+            let mut server = std::ffi::OsString::from("unix:");
+            server.push(&self.socket);
+            c.arg("--server")
+                .arg(server)
+                .args([
+                    "--record", // parec is often a pacat symlink; use explicit capture mode.
+                    "--device=@DEFAULT_SOURCE@",
+                    "--raw",
+                    "--format=s16le",
+                    "--rate=16000",
+                    "--channels=1",
+                    "--latency-msec=80",
+                    "--client-name=litshop",
+                    "--stream-name=Microphone",
+                ])
+                .stdin(Stdio::null())
+                .stdout(Stdio::piped())
+                .stderr(Stdio::null());
+            capture_raw(c, control, events)
+        }
+    }
+    fn capture_raw(
+        mut command: Command,
+        control: &CaptureControl,
+        events: &mpsc::Sender<Event>,
+    ) -> Result<Vec<u8>, String> {
+        let mut child = Guard(
+            command
+                .spawn()
+                .map_err(|_| "Could not start system microphone capture.".to_string())?,
+        );
+        let mut stdout = child
             .0
-            .try_wait()
-            .map_err(|_| "Recording process unavailable.".to_string())?
-        {
-            if !status.success() {
-                return Err(
-                    "Microphone capture failed. Check device and OS microphone permissions.".into(),
-                );
+            .stdout
+            .take()
+            .ok_or("Microphone PCM pipe unavailable.")?;
+        let data = Arc::new(Mutex::new(Vec::<u8>::new()));
+        let into = data.clone();
+        let reader = thread::spawn(move || {
+            let mut buffer = [0u8; 8192];
+            loop {
+                match stdout.read(&mut buffer) {
+                    Ok(0) | Err(_) => break,
+                    Ok(n) => {
+                        let Ok(mut out) = into.lock() else { break };
+                        let allowed = n.min(MAX_PCM.saturating_sub(out.len()));
+                        out.extend_from_slice(&buffer[..allowed]);
+                        if out.len() >= MAX_PCM {
+                            break;
+                        }
+                    }
+                }
             }
-            break;
-        }
-        if s.stop.load(Ordering::Acquire) && stopping.is_none() {
-            if let Some(mut input) = rec.0.stdin.take() {
-                let _ = input.write_all(b"q\n");
+        });
+        let start = Instant::now();
+        let mut recording = false;
+        let result = loop {
+            if control.canceled() {
+                break Err("Recording canceled.".to_string());
             }
-            stopping = Some(Instant::now());
-        }
-        if stopping.is_some_and(|t| t.elapsed() > Duration::from_secs(5)) {
-            return Err("Microphone did not stop cleanly.".into());
-        }
-        if start.elapsed() > Duration::from_secs(MAX_RECORD_SECONDS + 10)
-            || (!saw_audio && stopping.is_none() && start.elapsed() > Duration::from_secs(10))
-        {
-            return Err("No microphone audio received before timeout.".into());
-        }
-        thread::sleep(WAIT);
-    }
-    drop(rec);
-    let length = wav
-        .metadata()
-        .map_err(|_| "No microphone audio was captured.".to_string())?
-        .len();
-    if !(128..=MAX_AUDIO_BYTES).contains(&length) {
-        return Err("No usable bounded audio recording.".into());
-    }
-    if s.cancel.load(Ordering::Acquire) {
-        return Err("Recording canceled.".into());
-    }
-    let _ = tx.send(Event::State(VoiceState::Transcribing));
-    let mut child = ChildGuard(
-        backend
-            .transcriber(dir)
-            .spawn()
-            .map_err(|_| "Could not start local whisper.cpp.".to_string())?,
-    );
-    let begin = Instant::now();
-    loop {
-        if s.cancel.load(Ordering::Acquire) {
-            return Err("Transcription canceled.".into());
-        }
-        if let Some(status) = child
-            .0
-            .try_wait()
-            .map_err(|_| "Local transcription process unavailable.".to_string())?
-        {
-            if !status.success() {
-                return Err(
-                    "Local transcription failed. Check the installed whisper-cli and model.".into(),
-                );
+            let n = data.lock().map(|d| d.len()).unwrap_or(0);
+            if !recording && n >= MIN_PCM {
+                recording = true;
+                let _ = events.send(Event::State(VoiceState::Recording));
             }
-            return bounded_text(&dir.join("transcript.txt"));
-        }
-        if begin.elapsed() > Duration::from_secs(300) {
-            return Err("Local transcription timed out.".into());
-        }
-        thread::sleep(WAIT);
+            if control.stopped() || n >= MAX_PCM {
+                break Ok(());
+            }
+            if child.0.try_wait().ok().flatten().is_some() {
+                break Err("Microphone device unavailable or recording ended unexpectedly.".into());
+            }
+            if start.elapsed() > Duration::from_secs(MAX_SECONDS as u64 + 10)
+                || (!recording && start.elapsed() > Duration::from_secs(10))
+            {
+                break Err("No microphone audio received before timeout.".into());
+            }
+            thread::sleep(TICK);
+        };
+        // Kill the sole owned capture process before joining the pipe reader.
+        // Closing the PCM pipe also causes parec to terminate on parent death.
+        drop(child);
+        let _ = reader.join();
+        result?;
+        let mut pcm = Arc::try_unwrap(data)
+            .map_err(|_| "Recording buffer still owned.")?
+            .into_inner()
+            .map_err(|_| "Recording buffer unavailable.")?;
+        pcm.truncate(pcm.len() & !1);
+        Ok(pcm)
+    }
+    #[cfg(test)]
+    pub(super) fn fixture(
+        control: &CaptureControl,
+        events: &mpsc::Sender<Event>,
+    ) -> Result<Vec<u8>, String> {
+        // Synthetic PCM producer for pipe/stop tests, never a microphone.
+        let mut c = Command::new("/usr/bin/python3");
+        c.args(["-c","import sys,time\nwhile True:\n sys.stdout.buffer.write(b'\\x00\\x01'*1600);sys.stdout.buffer.flush();time.sleep(.1)"]).stdout(Stdio::piped()).stdin(Stdio::null()).stderr(Stdio::null());
+        capture_raw(c, control, events)
     }
 }
 
-#[cfg(all(test, target_os = "linux"))]
+#[cfg(windows)]
+mod windows {
+    // Windows Multimedia Wave Input is built into Windows (winmm.dll). No
+    // ffmpeg, downloaded DLL, extra console or provider executable.
+    use super::*;
+    use std::{cell::UnsafeCell, ffi::c_void, ptr, time::Instant};
+    type Handle = *mut c_void;
+    const WHDR_DONE: u32 = 1;
+    const WAVE_MAPPER: u32 = u32::MAX;
+    const BUFFER: usize = 3200; // 100 ms
+    #[repr(C)]
+    struct WaveFormat {
+        tag: u16,
+        channels: u16,
+        rate: u32,
+        bytes_per_sec: u32,
+        align: u16,
+        bits: u16,
+        extra: u16,
+    }
+    #[repr(C)]
+    struct Header {
+        data: *mut u8,
+        length: u32,
+        recorded: u32,
+        user: usize,
+        flags: u32,
+        loops: u32,
+        next: *mut Header,
+        reserved: usize,
+    }
+    #[link(name = "winmm")]
+    unsafe extern "system" {
+        fn waveInGetNumDevs() -> u32;
+        fn waveInOpen(
+            out: *mut Handle,
+            device: u32,
+            fmt: *const WaveFormat,
+            callback: usize,
+            instance: usize,
+            flags: u32,
+        ) -> u32;
+        fn waveInPrepareHeader(h: Handle, buffer: *mut Header, size: u32) -> u32;
+        fn waveInUnprepareHeader(h: Handle, buffer: *mut Header, size: u32) -> u32;
+        fn waveInAddBuffer(h: Handle, buffer: *mut Header, size: u32) -> u32;
+        fn waveInStart(h: Handle) -> u32;
+        fn waveInReset(h: Handle) -> u32;
+        fn waveInClose(h: Handle) -> u32;
+    }
+    struct WinPort;
+    pub(super) fn create() -> Result<Box<dyn AudioCapturePort>, String> {
+        if unsafe { waveInGetNumDevs() } == 0 {
+            return Err("No Windows microphone input device. Attach a local WAV instead.".into());
+        }
+        Ok(Box::new(WinPort))
+    }
+    struct Slot {
+        // Driver owns the fixed buffer until WHDR_DONE. UnsafeCell permits
+        // external mutation while no Rust slice/reference accesses it.
+        samples: Box<UnsafeCell<[u8; BUFFER]>>,
+        hdr: Box<UnsafeCell<Header>>,
+        prepared: bool,
+    }
+    impl Slot {
+        fn new() -> Self {
+            let samples = Box::new(UnsafeCell::new([0u8; BUFFER]));
+            let hdr = Box::new(UnsafeCell::new(Header {
+                data: samples.get().cast(),
+                length: BUFFER as u32,
+                recorded: 0,
+                user: 0,
+                flags: 0,
+                loops: 0,
+                next: ptr::null_mut(),
+                reserved: 0,
+            }));
+            Self {
+                samples,
+                hdr,
+                prepared: false,
+            }
+        }
+        fn done(&self) -> bool {
+            let flag = unsafe { ptr::read_volatile(ptr::addr_of!((*self.hdr.get()).flags)) };
+            flag & WHDR_DONE != 0
+        }
+        fn copy(&self, pcm: &mut Vec<u8>) {
+            if !self.done() {
+                return;
+            }
+            // WHDR_DONE is observed before accessing the completed packet.
+            std::sync::atomic::fence(Ordering::Acquire);
+            let n =
+                unsafe { ptr::read_volatile(ptr::addr_of!((*self.hdr.get()).recorded)) } as usize;
+            let n = n.min(BUFFER).min(MAX_PCM.saturating_sub(pcm.len())) & !1;
+            unsafe {
+                pcm.extend_from_slice(&(&*self.samples.get())[..n]);
+            }
+        }
+    }
+    const HDR_SIZE: u32 = std::mem::size_of::<Header>() as u32;
+    struct Device {
+        handle: Handle,
+        slots: Vec<Slot>,
+        reset: bool,
+    }
+    fn checked(code: u32, operation: &str) -> Result<(), String> {
+        if code == 0 {
+            Ok(())
+        } else {
+            Err(format!(
+                "Windows microphone {operation} failed ({code}). Check microphone permissions or attach a local WAV."
+            ))
+        }
+    }
+    impl Device {
+        fn open() -> Result<Self, String> {
+            let fmt = WaveFormat {
+                tag: 1,
+                channels: 1,
+                rate: SAMPLE_RATE,
+                bytes_per_sec: SAMPLE_RATE * 2,
+                align: 2,
+                bits: 16,
+                extra: 0,
+            };
+            let mut raw = ptr::null_mut();
+            checked(
+                unsafe { waveInOpen(&mut raw, WAVE_MAPPER, &fmt, 0, 0, 0) },
+                "open",
+            )?;
+            let mut dev = Self {
+                handle: raw,
+                slots: (0..4).map(|_| Slot::new()).collect(),
+                reset: false,
+            };
+            for slot in &mut dev.slots {
+                checked(
+                    unsafe { waveInPrepareHeader(raw, slot.hdr.get(), HDR_SIZE) },
+                    "prepare",
+                )?;
+                slot.prepared = true;
+                checked(
+                    unsafe { waveInAddBuffer(raw, slot.hdr.get(), HDR_SIZE) },
+                    "queue",
+                )?;
+            }
+            checked(unsafe { waveInStart(raw) }, "start")?;
+            Ok(dev)
+        }
+        fn stop(&mut self) -> Result<(), String> {
+            if !self.reset {
+                checked(unsafe { waveInReset(self.handle) }, "reset")?;
+                self.reset = true;
+            }
+            Ok(())
+        }
+    }
+    impl Drop for Device {
+        fn drop(&mut self) {
+            // Reset must return all pending buffers before their allocations
+            // can be freed. If the driver refuses, deliberately retain those
+            // buffers instead of risking use-after-free in an audio callback.
+            if !self.reset && self.stop().is_err() {
+                std::mem::forget(std::mem::take(&mut self.slots));
+                return;
+            }
+            for slot in &self.slots {
+                if slot.prepared
+                    && unsafe { waveInUnprepareHeader(self.handle, slot.hdr.get(), HDR_SIZE) } != 0
+                {
+                    std::mem::forget(std::mem::take(&mut self.slots));
+                    return;
+                }
+            }
+            let _ = unsafe { waveInClose(self.handle) };
+        }
+    }
+    impl AudioCapturePort for WinPort {
+        fn capture(
+            self: Box<Self>,
+            control: &CaptureControl,
+            events: &mpsc::Sender<Event>,
+        ) -> Result<Vec<u8>, String> {
+            let mut device = Device::open()?;
+            let start = Instant::now();
+            let mut pcm = Vec::new();
+            let mut recording = false;
+            let mut index = 0;
+            loop {
+                if control.canceled() {
+                    return Err("Recording canceled.".into());
+                }
+                if control.stopped() || pcm.len() >= MAX_PCM {
+                    device.stop()?;
+                    // Reset has returned partial final packets in queue order.
+                    for n in 0..device.slots.len() {
+                        device.slots[(index + n) % device.slots.len()].copy(&mut pcm);
+                    }
+                    return Ok(pcm);
+                }
+                let slot = &device.slots[index];
+                if slot.done() {
+                    slot.copy(&mut pcm);
+                    if !recording && pcm.len() >= MIN_PCM {
+                        recording = true;
+                        let _ = events.send(Event::State(VoiceState::Recording));
+                    }
+                    if pcm.len() < MAX_PCM {
+                        checked(
+                            unsafe { waveInAddBuffer(device.handle, slot.hdr.get(), HDR_SIZE) },
+                            "queue",
+                        )?;
+                        index = (index + 1) % device.slots.len();
+                    }
+                } else {
+                    thread::sleep(TICK);
+                }
+                if start.elapsed() > Duration::from_secs(MAX_SECONDS as u64 + 10)
+                    || (!recording && start.elapsed() > Duration::from_secs(10))
+                {
+                    return Err("No microphone audio received before timeout.".into());
+                }
+            }
+        }
+    }
+}
+
+#[cfg(test)]
 mod tests {
     use super::*;
-    use std::fs;
-    // This deterministic fixture is only a process/recording integration
-    // test. Its text is synthetic, not a claim of speech recognition.
-    struct Fixture {
-        ffmpeg: PathBuf,
-        slow: bool,
-    }
-    impl VoiceBackend for Fixture {
-        fn recorder(&self, dir: &Path) -> Command {
-            let mut c = local_command(&self.ffmpeg, dir);
-            c.args([
-                "-hide_banner",
-                "-loglevel",
-                "error",
-                "-re",
-                "-f",
-                "lavfi",
-                "-i",
-                "sine=frequency=440:sample_rate=16000",
-                "-ac",
-                "1",
-                "-t",
-                "4",
-                "-flush_packets",
-                "1",
-            ])
-            .arg(dir.join("speech.wav"))
-            .stdin(Stdio::piped());
-            c
-        }
-        fn transcriber(&self, dir: &Path) -> Command {
-            let mut c = local_command(Path::new("/bin/sh"), dir);
-            if self.slow {
-                c.args(["-c", "exec /bin/sleep 30"]);
-            } else {
-                c.args(["-c", "printf 'fixture transcript' > transcript.txt"]);
+    use std::time::Instant;
+    struct Fixture;
+    impl AudioCapturePort for Fixture {
+        fn capture(
+            self: Box<Self>,
+            s: &CaptureControl,
+            tx: &mpsc::Sender<Event>,
+        ) -> Result<Vec<u8>, String> {
+            let _ = tx.send(Event::State(VoiceState::Recording));
+            while !s.stopped() {
+                if s.canceled() {
+                    return Err("cancel".into());
+                }
+                thread::sleep(TICK);
             }
-            c
+            Ok(vec![1; MIN_PCM * 3])
         }
     }
     #[test]
-    fn bounded_transcription_result() {
-        let d = tempfile::tempdir().unwrap();
-        let p = d.path().join("t");
-        fs::write(&p, " 文字  ").unwrap();
-        assert_eq!(bounded_text(&p).unwrap(), "文字");
-        fs::write(&p, " ".repeat(MAX_TEXT_BYTES as usize + 1)).unwrap();
-        assert!(bounded_text(&p).is_err());
-        fs::write(&p, " ").unwrap();
-        assert!(bounded_text(&p).is_err());
+    fn canonical_bounded_wav() {
+        let audio = RecordedAudio::from_pcm(vec![0; MAX_PCM]).unwrap();
+        assert_eq!(audio.mime, "audio/wav");
+        assert_eq!(audio.duration_ms, 60_000);
+        assert_eq!(&audio.bytes[..4], b"RIFF");
+        assert_eq!(&audio.bytes[8..16], b"WAVEfmt ");
+        assert_eq!(&audio.bytes[36..40], b"data");
+        assert_eq!(audio.bytes.len(), MAX_PCM + 44);
+        assert!(audio.bytes.len() <= 2 * 1024 * 1024);
+        assert!(RecordedAudio::from_pcm(vec![0; MAX_PCM + 2]).is_err());
+        assert!(RecordedAudio::from_pcm(vec![0; MIN_PCM - 2]).is_err());
+    }
+    fn wait(c: &mut VoiceCapture, expected: VoiceState) {
+        let end = Instant::now() + Duration::from_secs(5);
+        while c.state() != expected {
+            assert!(Instant::now() < end);
+            assert!(c.poll().is_none());
+            thread::sleep(TICK);
+        }
     }
     #[test]
-    fn cancel_revokes_stale_terminal_receipt() {
-        let (tx, rx) = mpsc::channel();
-        let signals = Arc::new(Signals::default());
-        let mut capture = VoiceCapture {
-            state: VoiceState::Recording,
-            job: Some(Job {
-                signal: signals.clone(),
-                events: rx,
-                thread: thread::spawn(|| {}),
-            }),
-            retiring: None,
+    fn owner_stop_and_cancel_are_distinct() {
+        let mut v = VoiceCapture::default();
+        v.spawn(|| Ok(Box::new(Fixture))).unwrap();
+        wait(&mut v, VoiceState::Recording);
+        v.stop();
+        assert_eq!(v.state(), VoiceState::Finalizing);
+        let until = Instant::now() + Duration::from_secs(5);
+        let audio = loop {
+            if let Some(out) = v.poll() {
+                break out.unwrap();
+            }
+            assert!(Instant::now() < until);
+            thread::sleep(TICK);
         };
-        tx.send(Event::Done(Ok("stale".into()))).unwrap();
-        capture.cancel();
-        assert!(signals.cancel.load(Ordering::Acquire));
-        assert!(capture.poll().is_none());
-        assert_eq!(capture.state(), VoiceState::Idle);
+        assert_eq!(audio.duration_ms, 300);
+        assert_eq!(v.state(), VoiceState::Idle);
+        while v.retiring.as_ref().is_some_and(|j| !j.is_finished()) {
+            thread::sleep(TICK);
+        }
+        v.spawn(|| Ok(Box::new(Fixture))).unwrap();
+        wait(&mut v, VoiceState::Recording);
+        v.cancel();
+        assert_eq!(v.state(), VoiceState::Idle);
+        assert!(v.poll().is_none());
     }
+    #[cfg(target_os = "linux")]
     #[test]
-    fn actual_ffmpeg_capture_stop_and_synthetic_local_result() {
-        let Some(ffmpeg) = std::env::var_os("LITSHOP_TEST_VOICE_FFMPEG") else {
-            return;
-        }; // explicit test fixture binary
-        let temp = tempfile::tempdir().unwrap();
+    fn linux_real_pipe_stop_returns_pcm_without_asr() {
+        let signals = CaptureControl::default();
         let (tx, rx) = mpsc::channel();
-        let s = Signals::default();
-        let backend = Fixture {
-            ffmpeg: ffmpeg.into(),
-            slow: false,
-        };
         thread::scope(|scope| {
-            let job = scope.spawn(|| run_prepared(&backend, temp.path(), &s, &tx));
+            let job = scope.spawn(|| linux::fixture(&signals, &tx));
             assert!(matches!(
-                rx.recv_timeout(Duration::from_secs(8)).unwrap(),
+                rx.recv_timeout(Duration::from_secs(5)).unwrap(),
                 Event::State(VoiceState::Recording)
             ));
-            s.stop.store(true, Ordering::Release);
-            assert!(matches!(
-                rx.recv_timeout(Duration::from_secs(8)).unwrap(),
-                Event::State(VoiceState::Transcribing)
-            ));
-            assert_eq!(job.join().unwrap().unwrap(), "fixture transcript");
-        });
-    }
-    #[test]
-    fn actual_ffmpeg_transcription_cancel_kills_local_child() {
-        let Some(ffmpeg) = std::env::var_os("LITSHOP_TEST_VOICE_FFMPEG") else {
-            return;
-        };
-        let temp = tempfile::tempdir().unwrap();
-        let (tx, rx) = mpsc::channel();
-        let s = Signals::default();
-        let backend = Fixture {
-            ffmpeg: ffmpeg.into(),
-            slow: true,
-        };
-        thread::scope(|scope| {
-            let job = scope.spawn(|| run_prepared(&backend, temp.path(), &s, &tx));
-            assert!(matches!(
-                rx.recv_timeout(Duration::from_secs(8)).unwrap(),
-                Event::State(VoiceState::Recording)
-            ));
-            s.stop.store(true, Ordering::Release);
-            assert!(matches!(
-                rx.recv_timeout(Duration::from_secs(8)).unwrap(),
-                Event::State(VoiceState::Transcribing)
-            ));
-            thread::sleep(Duration::from_millis(100));
-            let now = Instant::now();
-            s.cancel.store(true, Ordering::Release);
-            assert!(job.join().unwrap().is_err());
-            assert!(now.elapsed() < Duration::from_secs(2));
+            signals.stop.store(true, Ordering::Release);
+            let audio = RecordedAudio::from_pcm(job.join().unwrap().unwrap()).unwrap();
+            assert!(audio.duration_ms >= 100);
+            assert_eq!(audio.mime, "audio/wav");
         });
     }
 }

@@ -675,6 +675,7 @@
     "compact": "工具",
     "full": "当前模式及 Agent 配置没有可用的工作区工具。"
   },
+  "workspace.review.read": {"compact": "读取", "full": "读取工作区"},
   "workspace.review.action": {
     "compact": "变更",
     "full": "工作区变更"
@@ -6800,30 +6801,6 @@
     "compact": "说明",
     "full": "留空不限制。发送前按 UTF-8 字节估算新增文本，加上已上报的占用量；不更改模型窗口。"
   },
-  "agent.voice.setup": {
-    "compact": "语音",
-    "full": "本地语音输入"
-  },
-  "agent.voice.model": {
-    "compact": "模型",
-    "full": "模型"
-  },
-  "agent.voice.device": {
-    "compact": "设备",
-    "full": "麦克风"
-  },
-  "agent.voice.local-config": {
-    "compact": "本地",
-    "full": "选择可信的本地 FFmpeg、whisper-cli 和 Whisper 模型，不自动下载。"
-  },
-  "agent.voice.dshow": {
-    "compact": "设备",
-    "full": "输入 DirectShow 麦克风名称。"
-  },
-  "agent.voice.avf": {
-    "compact": "设备",
-    "full": "输入 AVFoundation 音频输入编号。"
-  },
   "agent.agy.heading": {
     "compact": "代理",
     "full": "Antigravity ACP"
@@ -8094,8 +8071,8 @@
     "full": "追加经确认的研究进度"
   },
   "agent.tool.todo-list": {
-    "compact": "待办",
-    "full": "分页读取研究待办"
+    "compact": "进度",
+    "full": "分页读取研究进度表"
   },
   "agent.tool.todo-task": {
     "compact": "任务",
@@ -8107,23 +8084,23 @@
   },
   "agent.tool.todo-add": {
     "compact": "新增",
-    "full": "提出新增待办"
+    "full": "提出新增进度表"
   },
   "agent.tool.todo-update": {
     "compact": "编辑",
-    "full": "提出更新待办"
+    "full": "提出更新进度表"
   },
   "agent.tool.todo-invalidate": {
     "compact": "失效",
     "full": "提出标记任务失效"
   },
   "research.todo.scope": {
-    "compact": "待办",
-    "full": "共享研究待办授权范围"
+    "compact": "进度",
+    "full": "共享研究进度表授权范围"
   },
   "research.todo.action": {
-    "compact": "待办",
-    "full": "确认共享待办变更"
+    "compact": "进度",
+    "full": "确认共享进度表变更"
   },
   "agent.tool.citation-metadata": {
     "compact": "引文",
@@ -9173,12 +9150,12 @@
     "compact": "同意",
     "full": "确认将当前库合并到所选目标库"
   },
-  "study.todo.history": {"compact": "历史", "full": "待办历史"},
+  "study.todo.history": {"compact": "历史", "full": "进度表历史"},
   "study.todo.history.created": {"compact": "创建", "full": "创建"},
   "study.todo.history.renamed": {"compact": "改名", "full": "改名"},
   "study.todo.history.completed": {"compact": "完成", "full": "完成"},
   "study.todo.history.reopened": {"compact": "重开", "full": "重开"},
-  "study.todo.history.error": {"compact": "错误", "full": "历史已变更或无法验证。待办已修改时，请关闭后重新打开。"},
+  "study.todo.history.error": {"compact": "错误", "full": "历史已变更或无法验证。进度表已修改时，请关闭后重新打开。"},
   "study.todo.add": {
     "compact": "添加",
     "full": "添加"
@@ -9219,12 +9196,12 @@
     "full": "任务流程工具（完成、提问、进展）"
   },
   "study.task.started-at": {
-    "compact": "开始",
-    "full": "开始"
+    "compact": "起始",
+    "full": "起始时间"
   },
   "study.task.ended-at": {
     "compact": "结束",
-    "full": "结束"
+    "full": "结束时间"
   },
   "study.task.duration": {
     "compact": "耗时",
@@ -9439,7 +9416,7 @@
     "full": "授权并启动一次任务"
   },
   "study.task.pending": {
-    "compact": "待办",
+    "compact": "等待",
     "full": "待执行"
   },
   "study.task.claimed": {
@@ -9742,6 +9719,8 @@
     "full": "研究代理",
     "compact": "代理"
   },
+  "study.agent.writer": {"compact": "写作", "full": "写作者"},
+  "agent.settings.roles": {"compact": "角色", "full": "角色"},
   "study.agent.coordinator": {
     "full": "协调代理",
     "compact": "协调"
@@ -9750,10 +9729,7 @@
     "full": "执行代理",
     "compact": "执行"
   },
-  "study.agent.verifier": {
-    "full": "核验代理",
-    "compact": "核验"
-  },
+  "study.agent.verifier": {"compact": "验证", "full": "验证器"},
   "study.agent.reviewer": {
     "full": "审查代理",
     "compact": "审查"
@@ -10509,13 +10485,13 @@
   "sync.reason.org-diverged": {"compact": "分歧", "full": "组织存在独立编辑或无共同基线；须审阅并明确选择版本。"},
   "sync.reason.warning-pending": {"compact": "待续", "full": "设备事务尚未完成；须继续或明确释放，才能重新批准。"},
   "sync.reason.unknown": {"compact": "未知", "full": "诊断类型未知；通过详情查看原文。"},
-  "agent.attachment.add": {"compact": "附件", "full": "添加图片、PDF 或 TXT"},
+  "agent.attachment.add": {"compact": "附件", "full": "添加图片、PDF、TXT 或 WAV"},
   "agent.attachment.unsupported": {"compact": "不符", "full": "当前 Agent 未声明支持该附件类型。文件仍保留。"},
   "agent.attachment.limit": {"compact": "超限", "full": "发送附件超过 ACP 传输限制（单项 2 MiB，总量约 3 MiB）。本地文件仍保留，请选用更小文件。"},
   "agent.attachment.retained": {"compact": "留存", "full": "留存附件（未绑定到已发送消息）"},
   "agent.composer.hint": {"compact": "输入", "full": "输入 @ 添加上下文，拖入文件或图片"},
-  "agent.voice.start": {"compact": "语音", "full": "开始语音输入"},
-  "agent.voice.stop": {"compact": "停止", "full": "结束录音并转写"},
+  "agent.voice.start": {"compact": "语音", "full": "开始录音"},
+  "agent.voice.stop": {"compact": "停止", "full": "结束录音"},
   "agent.attachment.files": {"compact": "附件", "full": "附件"},
   "agent.paste.filename": {"compact": "文本", "full": "粘贴文本.txt"},
   "agent.paste.limit": {"compact": "超限", "full": "粘贴文本超过 2 MiB，未保存、未截断，原剪贴板内容仍保留。"},
@@ -10530,5 +10506,24 @@
   "agent.connection.load": {"compact": "加载", "full": "Agent 不支持加载历史。打开本地历史或新建会话。"},
   "agent.connection.resume": {"compact": "续接", "full": "Agent 不支持恢复会话。打开本地历史或新建会话。"},
   "agent.connection.config": {"compact": "配置", "full": "Agent 拒绝配置。检查可用选项。"},
-  "agent.connection.attach": {"compact": "连接", "full": "无法打开会话。检查配置并重连。"}
+  "agent.connection.attach": {"compact": "连接", "full": "无法打开会话。检查配置并重连。"},
+  "agent.permission.label": {"compact": "授权", "full": "选择工具和授权范围"},
+  "agent.permission.auto": {"compact": "授权", "full": "自动授权"},
+  "agent.permission.inside": {"compact": "内部", "full": "项目内"},
+  "agent.permission.outside": {"compact": "外部", "full": "项目外"},
+  "agent.permission.read": {"compact": "读取", "full": "读取"},
+  "agent.permission.write": {"compact": "写入", "full": "写入"},
+  "agent.permission.execute": {"compact": "执行", "full": "执行"},
+  "agent.permission.inside-tip": {"compact": "范围", "full": "仅限经独立审阅的项目工作区；勾选不授予新权限。"},
+  "agent.permission.outside-tip": {"compact": "外部", "full": "未绑定外部授权范围。项目外访问仍需单独授权。"},
+  "agent.permission.execute-tip": {"compact": "沙箱", "full": "执行须可用 MXC 沙箱和独立审阅；联网另行授权。"},
+  "agent.permission.locked": {"compact": "锁定", "full": "连接后策略锁定；断开并重新审阅后可修改。"},
+  "agent.audio.filename": {"compact": "录音", "full": "录音.wav"},
+  "agent.audio.unsupported": {"compact": "音频", "full": "当前 Agent 未声明支持音频输入。选择支持音频的 Agent 后再发送。"},
+  "study.todo.empty": {"compact": "暂无", "full": "暂无进度条目"},
+  "study.progress.table": {"compact": "进度", "full": "进度表"},
+  "study.task.work-time": {"compact": "有效", "full": "有效工作时间"},
+  "study.work.tools-measured": {"compact":"已测","full":"工具已测"},
+  "study.work.model": {"compact":"模型","full":"模型"},
+  "study.task.wall-time": {"compact": "经过", "full": "经过时间"}
 }

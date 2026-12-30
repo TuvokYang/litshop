@@ -827,7 +827,7 @@ impl PackageDialog {
                                     "package-path-browse",
                                     "folder",
                                     i18n::action("package-path-browse"),
-                                    true,
+                                    false,
                                 )
                                 .when(picker, |d| d.opacity(0.45))
                                 .on_click(cx.listener(
@@ -953,7 +953,7 @@ impl PackageDialog {
                     .gap_2()
                     // Determinate progress already moves the bar; do not
                     // continuously redraw the full scrolling log for a spinner.
-                    .child(ds::icon(icon, color, 24.))
+                    .child(ds::state_icon(icon, color, 24.))
                     .child(
                         div()
                             .w(phase_width)

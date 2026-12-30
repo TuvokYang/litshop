@@ -2,6 +2,7 @@
 use anyhow::{anyhow, bail, ensure, Context, Result};
 pub mod tool_runtime;
 pub mod study_project;
+pub mod task_summary;
 pub mod reviewer_policy;
 pub mod study_scheduler;
 pub mod study_tools;
@@ -21,6 +22,7 @@ pub mod study_workspace_tools;
 pub mod workspace_artifact;
 pub mod research_result;
 pub mod research_result_service;
+pub mod effective_work;
 pub mod execution_availability;
 use tool_runtime::{ToolId,ToolSelection,LiteratureInvocation};
 mod scope;
@@ -199,7 +201,10 @@ impl NativeResearchLease{
         let id=a.selection.resolve(name)?;
         ensure!(args.is_object(),"native tool denied");
         {let l=a.live.lock().map_err(|_|anyhow!("authorization unavailable"))?;a.check(*l)?;a.host.audit(&a.id,name,"request")?;}
-        let result=a.selection.validate(id,args).map_err(|_|litshop_plugins::acp::native_research_denied()).and_then(|call|self.run(call,turn_guard.clone(),project_guard.clone()));
+        let result=a.selection.validate(id,args).map_err(|_|litshop_plugins::acp::native_research_denied()).and_then(|call|{
+            let execute=||self.run(call,turn_guard.clone(),project_guard.clone());
+            if id.descriptor().requires_write(){execute()}else{effective_work::measure(effective_work::WorkKind::LiteratureRead,execute)}
+        });
         if result.as_ref().err().is_some_and(|e|e.is::<litshop_plugins::acp::NativeResearchDenied>()){
             let _=a.host.audit(&a.id,name,"denied_before_execution");
             return Err(litshop_plugins::acp::native_research_denied());
@@ -444,7 +449,7 @@ fn string(a:&Value,k:&str,limit:usize)->Result<String>{let s=a[k].as_str().conte
 fn positive(a:&Value,key:&str)->Result<u64>{let v=a[key].as_u64().context("invalid positive integer argument")?;ensure!(v>0,"integer must be positive");Ok(v)}
 fn tags(a:&Value)->Result<Vec<String>>{let list=a["tags"].as_array().context("invalid tags")?;ensure!(list.len()<=128,"tag count");list.iter().map(|v|{let s=v.as_str().context("invalid tag")?;ensure!(!s.trim().is_empty()&&s.len()<=256&&!s.chars().any(char::is_control),"invalid tag");Ok(s.to_owned())}).collect()}
 enum Edit{Note(String),EvidenceNote(evidence_note_write::EvidenceNoteWrite),NoteText{note_id:String,sha:String,text:String},AnnotationComment{annotation_id:String,annotation_sha:String,attachment_id:String,version:u64,sha:String,comment:String},Fields(Option<String>,Metadata),Create(String,Metadata),Delete{tombstone:Box<UnitManifest>}}
-pub struct ResearchWriteRequest{authority:Arc<Authority>,tool:ToolId,id:Option<String>,expected:Option<(u64,[u8;32])>,edit:Edit,review:Value,deadline:Instant,turn_guard:litshop_plugins::acp::OwnedTurnGuard,project_guard:Option<litshop_plugins::acp::OwnedTurnGuard>}
+pub struct ResearchWriteRequest{authority:Arc<Authority>,tool:ToolId,id:Option<String>,expected:Option<(u64,[u8;32])>,edit:Edit,review:Value,deadline:Instant,turn_guard:litshop_plugins::acp::OwnedTurnGuard,project_guard:Option<litshop_plugins::acp::OwnedTurnGuard>,work:Option<effective_work::WorkRecorder>}
 impl ResearchWriteRequest{
     pub fn review(&self)->&Value{&self.review}
     /// Cheap local availability for the pending owner dialog. Never
@@ -462,6 +467,12 @@ impl ResearchWriteRequest{
     /// writer invocation and at the existing exact child commit fence.
     /// A caller may never use it to extend the original lease/deadline.
     pub fn apply_guarded(self,library:&mut Library,review_current:&dyn Fn()->bool)->Result<Value>{
+        if !review_current()||!(self.turn_guard)()||!self.project_guard.as_ref().is_none_or(|guard|guard()){return Err(litshop_plugins::acp::native_research_denied());}
+        let work=self.work.clone();
+        if let Some(work)=work{work.measure(effective_work::WorkKind::LiteratureCommit,||self.apply_inner(library,review_current))}
+        else{self.apply_inner(library,review_current)}
+    }
+    fn apply_inner(self,library:&mut Library,review_current:&dyn Fn()->bool)->Result<Value>{
         if !review_current()||!(self.turn_guard)()||!self.project_guard.as_ref().is_none_or(|guard|guard()){return Err(litshop_plugins::acp::native_research_denied());}
         let a=&self.authority;let l=a.live.lock().map_err(|_|anyhow!("authorization unavailable"))?;
         a.check(*l)?;ensure!(a.write&&a.selection.contains(self.tool)&&Instant::now()<self.deadline&&library.root()==a.host.root,"stale native write review");
@@ -594,7 +605,7 @@ fn plan(a:Arc<Authority>,r:&LibraryReader,scope:&EffectiveScope<'_>,tool:ToolId,
         (Some(id),Some((rev,digest(&m)?)),edit,review)
     };
     ensure!(serde_json::to_vec(&review)?.len()<=CAP,"review too large");
-    Ok(ResearchWriteRequest{authority:a,tool,id,expected,edit,review,deadline:Instant::now()+Duration::from_secs(120),turn_guard,project_guard})
+    Ok(ResearchWriteRequest{authority:a,tool,id,expected,edit,review,deadline:Instant::now()+Duration::from_secs(120),turn_guard,project_guard,work:effective_work::current_recorder()})
 }
 /// Read-only public catalog for the native settings view. These schemas
 /// describe possible capabilities; they carry no library scope or authority.

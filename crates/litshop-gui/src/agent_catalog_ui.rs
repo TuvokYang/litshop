@@ -488,7 +488,7 @@ impl AgentWindow{
             body=body.child(labelled("agent.profile-name",Input::new(&self.form.name).into_any_element()))
                 .child(labelled("agent.program",div().flex().items_center().gap_2().min_w_0()
                     .child(div().flex_1().min_w_0().child(Input::new(&self.form.program)))
-                    .child(Button::new("add-agent-browse").small().ghost().label(i18n::compact("agent.browse")).on_click(cx.listener(|this,_,window,cx|{
+                    .child(ds::action("add-agent-browse","folder",i18n::action("agent.browse"),false).on_click(cx.listener(|this,_,window,cx|{
                         let original=this.form.program.read(cx).value().to_string();
                         let r=this.pick_agent_path(crate::file_picker::Request::file(),window,cx,move|this,path,window,cx|{
                             anyhow::ensure!(this.form.program.read(cx).value().as_str()==original,"The program path changed while browsing");
