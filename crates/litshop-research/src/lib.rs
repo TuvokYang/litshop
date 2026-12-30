@@ -17,6 +17,7 @@ pub mod browser_tools;
 mod browser_identifiers;
 pub use research_session::ResearchSessionLease;
 pub mod study_workspace;
+pub mod workspace_sync;
 pub mod study_workspace_tools;
 pub mod workspace_artifact;
 pub mod execution_availability;

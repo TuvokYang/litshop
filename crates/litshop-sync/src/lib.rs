@@ -24,6 +24,7 @@ use std::{
 use tempfile::NamedTempFile;
 use uuid::Uuid;
 
+pub mod workspace_webdav;
 mod discovery;
 pub use discovery::{RemoteUnitDiscovery, RemoteUnitError};
 mod coordinator;

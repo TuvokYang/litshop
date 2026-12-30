@@ -4126,6 +4126,7 @@ dependencies = [
  "litshop-pdf",
  "litshop-plugins",
  "litshop-publication",
+ "litshop-sync",
  "rusqlite",
  "serde",
  "serde_json",
@@ -4149,6 +4150,7 @@ dependencies = [
  "serde_json",
  "sha2 0.10.9",
  "tempfile",
+ "unicode-normalization",
  "uuid",
 ]
 
