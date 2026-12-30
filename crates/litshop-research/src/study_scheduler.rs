@@ -92,6 +92,7 @@ pub struct StudyTask {
     pub blocked_by: Vec<String>,
     /// Current usability of a recorded success, never inferred from status
     /// alone. The original status/output remains durable historical evidence.
+    /// This is scheduler dependency authority, not scientific validity.
     #[serde(default)]
     pub result_usable: bool,
 }
@@ -569,6 +570,9 @@ impl Projection {
     /// Topologically evaluate succeeded results including transitive fences.
     /// Invalidating an upstream node never erases a downstream historical
     /// result but makes it ineligible to authorize a new claim.
+    // current=false is exclusively for validating old journal transitions:
+    // they used the historical dependency rule. All visible projections and
+    // newly committed transitions must use the strict current rule.
     fn usable(&self, current:bool) -> BTreeSet<String> {
         let mut remaining = BTreeMap::<&str, usize>::new();
         let mut children = BTreeMap::<&str, Vec<&str>>::new();
