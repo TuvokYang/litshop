@@ -20,36 +20,53 @@ pub(crate) struct BrowserCaptureAccess {
     pub port: u16,
     pub token: String,
     pub scope: String,
+    pub generation: u64,
 }
-pub(super) struct BrowserConnectorUi{port:Entity<InputState>,service:Option<litshop_capture::OwnerConnector>,token:Option<String>,last_selection:Option<BrowserSelection>,extension_export_pending:bool,extension_manual:Option<ExtensionBrowser>,exported_extension:Option<(ExtensionBrowser,PathBuf)>}
+pub(super) struct BrowserConnectorUi{port:Entity<InputState>,service:Option<litshop_capture::OwnerConnector>,token:Option<String>,generation:u64,last_selection:Option<BrowserSelection>,extension_export_pending:bool,extension_manual:Option<ExtensionBrowser>,exported_extension:Option<(ExtensionBrowser,PathBuf)>}
 impl BrowserConnectorUi{
  pub(super) fn rebind_inputs(&mut self,window:&mut Window,cx:&mut Context<Workbench>){crate::operation_dialog::rebind_input(&mut self.port,window,cx,"",false)}
- pub(super) fn new(window:&mut Window,cx:&mut Context<Workbench>)->Self{Self{port:cx.new(|cx|InputState::new(window,cx).default_value("17653")),service:None,token:None,last_selection:None,extension_export_pending:false,extension_manual:None,exported_extension:None}}
+ pub(super) fn new(window:&mut Window,cx:&mut Context<Workbench>)->Self{Self{port:cx.new(|cx|InputState::new(window,cx).default_value("17653")),service:None,token:None,generation:0,last_selection:None,extension_export_pending:false,extension_manual:None,exported_extension:None}}
  pub(super) fn stop(&mut self){if let Some(service)=&self.service{service.stop();}self.token=None;self.last_selection=None;}
 }
 impl Workbench{
  /// True while a browser connector exists, including asynchronous stop.
  pub(super) fn browser_capture_active(&self)->bool{self.browser_connector.service.is_some()}
+ pub(super) fn browser_capture_generation_active(&self,generation:u64)->bool{self.browser_connector.generation==generation&&self.browser_connector.token.is_some()&&self.browser_connector.service.as_ref().is_some_and(|s|s.running())}
  /// Called only by an explicit native Connect action. Reuse the existing
  /// writer-bound service only when its scope exactly matches the active library.
  pub(super) fn prepare_literature_capture(&mut self,collection:Option<(&str,u64)>,cx:&mut Context<Self>)->Result<BrowserCaptureAccess>{
   let collection=collection.map(|(id,revision)|litshop_capture::provider_handoff::CaptureCollectionTarget::review(self.lib()?,revision,id)).transpose()?;
+  self.prepare_capture_target(collection,cx)
+ }
+ /// Explicit selected IEEE metadata result + target choice; the native
+ /// connector independently fences the exact public DOI on every capture.
+ pub(super) fn prepare_ieee_result_capture(&mut self,hit:&litshop_capture::literature_search::LiteratureHit,collection:Option<&str>,revision:u64,cx:&mut Context<Self>)->Result<BrowserCaptureAccess>{
+  let target=litshop_capture::provider_handoff::CaptureCollectionTarget::review_ieee_result(self.lib()?,revision,collection,hit)?;
+  self.prepare_capture_target(Some(target),cx)
+ }
+ fn prepare_capture_target(&mut self,collection:Option<litshop_capture::provider_handoff::CaptureCollectionTarget>,cx:&mut Context<Self>)->Result<BrowserCaptureAccess>{
   let scope=collection.as_ref().map(|target|target.capture_scope()).unwrap_or(litshop_capture::capture_scope_for_root(self.lib()?.root())?);
   anyhow::ensure!(self.job.is_none(),crate::i18n::text("status.browser-connector-library-busy"));
   if self.browser_connector.service.is_none(){self.start_browser_connector_for(collection,cx)?;}
   let service=self.browser_connector.service.as_ref().context(crate::i18n::text("status.browser-connector-stopped"))?;
   anyhow::ensure!(service.running()&&service.scope()==scope,crate::i18n::text("status.browser-connector-wait-stop"));
   let token=self.browser_connector.token.as_ref().context(crate::i18n::text("status.browser-connector-stopped"))?.clone();
-  Ok(BrowserCaptureAccess{port:service.port(),token,scope})
+  Ok(BrowserCaptureAccess{port:service.port(),token,scope,generation:self.browser_connector.generation})
  }
  fn start_browser_connector(&mut self,cx:&mut Context<Self>)->Result<()>{self.start_browser_connector_for(None,cx)}
  fn start_browser_connector_for(&mut self,collection:Option<litshop_capture::provider_handoff::CaptureCollectionTarget>,cx:&mut Context<Self>)->Result<()>{
   self.lib()?;anyhow::ensure!(self.browser_connector.service.is_none(),crate::i18n::text("status.browser-connector-wait-stop"));anyhow::ensure!(self.job.is_none(),crate::i18n::text("status.browser-connector-library-busy"));
   let port=self.browser_connector.port.read(cx).value().trim().parse::<u16>().ok().filter(|p|*p>=1024).context(crate::i18n::text("status.browser-connector-invalid-port"))?;
+  // An owner dialog may revoke only the exact service generation it created
+  // or deliberately reused, never a subsequently replaced listener.
+  let generation=self.browser_connector.generation.checked_add(1).context("browser connector generation exhausted")?;
   // Existing OS-backed CSPRNG. Ephemeral token, not a sync encryption key.
   let token=litshop_sync::generate_key().iter().map(|b|format!("{b:02x}")).collect::<String>();let service=litshop_capture::OwnerConnector::start_with_collection(self.lib()?.root(),port,&token,collection)?;
-  cx.set_global(SharedBrowserSession{root:self.lib()?.root().to_owned(),session:service.browser_session()});self.browser_connector.service=Some(service);self.browser_connector.token=Some(token);self.report(Ok(()),crate::i18n::format_text("dynamic.browser-connector-listening",&[("port",port.to_string())]));let executor=cx.background_executor().clone();
+  cx.set_global(SharedBrowserSession{root:self.lib()?.root().to_owned(),session:service.browser_session()});self.browser_connector.service=Some(service);self.browser_connector.token=Some(token);self.browser_connector.generation=generation;self.report(Ok(()),crate::i18n::format_text("dynamic.browser-connector-listening",&[("port",port.to_string())]));let executor=cx.background_executor().clone();
   cx.spawn(async move|weak,cx|loop{executor.timer(Duration::from_millis(100)).await;let keep=weak.update(cx,|this,cx|this.poll_browser_connector(cx));if !matches!(keep,Ok(true)){break}}).detach();Ok(())
+ }
+ pub(super) fn stop_browser_capture_generation(&mut self,generation:u64,cx:&mut Context<Self>){
+  if self.browser_connector.generation==generation{self.stop_browser_connector();cx.notify();}
  }
  pub(super) fn stop_browser_connector(&mut self){if self.browser_connector.service.is_some(){self.browser_connector.stop();self.report(Ok(()),crate::i18n::text("status.browser-connector-stopping"));}}
  fn poll_browser_connector(&mut self,cx:&mut Context<Self>)->bool{

@@ -75,6 +75,67 @@ impl ProviderHandoff {
     }
 }
 
+/// Explicit handoff from an opaque IEEE Crossref member result. The only
+/// browser destination is the already validated public DOI resolver URL;
+/// normal browser redirects/sign-in/verification belong to the owner.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct IeeeResultHandoff {
+    doi: String,
+    url: Url,
+}
+impl IeeeResultHandoff {
+    pub fn prepare(hit: &crate::literature_search::LiteratureHit) -> Result<Self> {
+        use crate::literature_search::{LiteratureIdentity, SearchProvider};
+        use litshop_core::identifier::normalize_doi;
+        ensure!(
+            hit.provider() == SearchProvider::CrossrefIeee
+                && hit.provenance().provider == SearchProvider::CrossrefIeee
+                && hit.provenance().endpoint == SearchProvider::CrossrefIeee.endpoint(),
+            "selected result is not from the verified IEEE Crossref member search"
+        );
+        let LiteratureIdentity::Doi(doi) = hit.identity() else {
+            anyhow::bail!("IEEE Crossref result has no exact DOI")
+        };
+        let metadata = &hit.record().metadata;
+        ensure!(
+            metadata.extra.get("crossref_member").map(String::as_str) == Some("263"),
+            "selected IEEE member provenance missing"
+        );
+        ensure!(
+            normalize_doi(doi).as_deref() == Some(doi.as_str())
+                && metadata.doi.as_deref().and_then(normalize_doi).as_ref() == Some(doi),
+            "selected IEEE result DOI is ambiguous"
+        );
+        let url = Url::parse(
+            metadata
+                .url
+                .as_deref()
+                .ok_or_else(|| anyhow::anyhow!("selected IEEE result DOI URL missing"))?,
+        )?;
+        ensure!(
+            url.scheme() == "https"
+                && url.host_str() == Some("doi.org")
+                && url.username().is_empty()
+                && url.password().is_none()
+                && url.port().is_none()
+                && url.query().is_none()
+                && url.fragment().is_none()
+                && normalize_doi(url.as_str()).as_ref() == Some(doi),
+            "invalid selected IEEE result DOI resolver URL"
+        );
+        Ok(Self {
+            doi: doi.clone(),
+            url,
+        })
+    }
+    pub fn doi(&self) -> &str {
+        &self.doi
+    }
+    pub fn url(&self) -> &str {
+        self.url.as_str()
+    }
+}
+
 /// Immutable owner-reviewed collection destination. It cannot be constructed
 /// by a browser request. The destination is bound to both the exact library
 /// and its organization revision for the lifespan of the connector.
@@ -84,6 +145,7 @@ pub struct CaptureCollectionTarget {
     collection_id: String,
     organization_revision: u64,
     path: String,
+    expected_ieee: Option<IeeeResultHandoff>,
 }
 impl CaptureCollectionTarget {
     pub fn review(
@@ -101,23 +163,91 @@ impl CaptureCollectionTarget {
             collection_id: id.into(),
             organization_revision,
             path: library.collection_path(id)?,
+            expected_ieee: None,
         })
+    }
+    /// An explicit result-bound capture may target a reviewed collection or
+    /// the owner's explicit unclassified Library choice. No arbitrary DOI
+    /// string can mint this authority: it must come from an opaque search hit.
+    pub fn review_ieee_result(
+        library: &litshop_core::Library,
+        organization_revision: u64,
+        id: Option<&str>,
+        hit: &crate::literature_search::LiteratureHit,
+    ) -> Result<Self> {
+        let expected = IeeeResultHandoff::prepare(hit)?;
+        let mut target = if let Some(id) = id {
+            Self::review(library, organization_revision, id)?
+        } else {
+            ensure!(
+                library.organization()?.revision == organization_revision,
+                "collection selection is stale; select it again"
+            );
+            Self {
+                library_scope: crate::capture_scope_for_root(library.root())?,
+                collection_id: String::new(),
+                organization_revision,
+                path: String::new(),
+                expected_ieee: None,
+            }
+        };
+        target.expected_ieee = Some(expected);
+        Ok(target)
+    }
+    /// Reject unrelated captures before decoding/staging the supplied PDF.
+    /// The exact DOI is a bibliographic assertion, not authenticated publisher
+    /// ownership. Existing provider review still independently validates PDF
+    /// bytes, provenance shape and duplicate identity at the sole writer.
+    pub(crate) fn verify_expected_article(&self, request: &crate::CaptureRequest) -> Result<()> {
+        let Some(expected) = self.expected_ieee.as_ref() else {
+            return Ok(());
+        };
+        use litshop_core::identifier::normalize_doi;
+        let raw = request
+            .url
+            .as_deref()
+            .ok_or_else(|| anyhow::anyhow!("reviewed IEEE article URL required"))?;
+        ensure!(
+            crate::provider_identity(raw).is_some_and(|id| id.starts_with("ieee:"))
+                && request
+                    .metadata
+                    .get("DOI")
+                    .and_then(serde_json::Value::as_str)
+                    .and_then(normalize_doi)
+                    .as_deref()
+                    == Some(expected.doi()),
+            "browser article does not match the reviewed IEEE DOI; no unit created"
+        );
+        Ok(())
+    }
+    pub(crate) fn expected_doi(&self) -> Option<&str> {
+        self.expected_ieee.as_ref().map(IeeeResultHandoff::doi)
     }
     /// Scope includes exact immutable destination; pending browser operations
     /// cannot silently cross libraries or collection selection generations.
     pub fn capture_scope(&self) -> String {
         use sha2::{Digest, Sha256};
         let mut hash = Sha256::new();
-        hash.update(b"litshop-browser-collection-v1\0");
+        if self.expected_ieee.is_some() {
+            hash.update(b"litshop-browser-ieee-result-v1\0");
+        } else {
+            hash.update(b"litshop-browser-collection-v1\0");
+        }
         hash.update(self.library_scope.as_bytes());
         hash.update(self.organization_revision.to_be_bytes());
         hash.update(self.collection_id.as_bytes());
         hash.update([0]);
         hash.update(self.path.as_bytes());
+        if let Some(expected) = &self.expected_ieee {
+            hash.update([0]);
+            hash.update(expected.doi().as_bytes());
+        }
         hex::encode(hash.finalize())
     }
     /// Owner-reviewed logical collection label only, not a filesystem path.
-    pub(crate) fn display_label(&self) -> &str { &self.path }
+    pub(crate) fn display_label(&self) -> Option<&str> {
+        (!self.collection_id.is_empty()).then_some(self.path.as_str())
+    }
     pub(crate) fn verify_root(&self, root: &std::path::Path) -> Result<()> {
         ensure!(
             crate::capture_scope_for_root(root)? == self.library_scope,
@@ -133,21 +263,27 @@ impl CaptureCollectionTarget {
         self.verify_root(library.root())?;
         ensure!(
             library.organization()?.revision == self.organization_revision
-                && library.collection_path(&self.collection_id)? == self.path,
+                && (self.collection_id.is_empty()
+                    || library.collection_path(&self.collection_id)? == self.path),
             "capture collection changed; no unit was created"
         );
         // The only collection authority is the native owner review, not CSL
         // metadata supplied by the browser or provider page.
-        let key = litshop_core::collection_membership_key(&self.collection_id)?;
         metadata.collections.clear();
-        metadata.collections.push(key);
         metadata
             .extra
             .retain(|key, _| !key.starts_with("lit.collection.path/"));
-        metadata.extra.insert(
-            format!("lit.collection.path/{}", self.collection_id),
-            self.path.clone(),
-        );
+        if !self.collection_id.is_empty() {
+            metadata
+                .collections
+                .push(litshop_core::collection_membership_key(
+                    &self.collection_id,
+                )?);
+            metadata.extra.insert(
+                format!("lit.collection.path/{}", self.collection_id),
+                self.path.clone(),
+            );
+        }
         Ok(())
     }
 }

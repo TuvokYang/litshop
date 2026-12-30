@@ -921,6 +921,7 @@ fn capture_with_collection(library: &mut Library, request: CaptureRequest, colle
         request.api_version == API_VERSION,
         "unsupported connector API version"
     );
+    if let Some(target)=collection { target.verify_expected_article(&request)?; }
     ensure!(
         request.title.len() <= 16384,
         "capture title missing or oversized"

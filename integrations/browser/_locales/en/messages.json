@@ -262,6 +262,17 @@
       }
     }
   },
+  "ieeeBoundMismatch": {
+    "message": "Open the reviewed IEEE article with the matching DOI."
+  },
+  "ieeeBoundDoi": {
+    "message": "Reviewed DOI: $DOI$",
+    "placeholders": {
+      "doi": {
+        "content": "$1"
+      }
+    }
+  },
   "providerLibrary": {
     "message": "Library"
   },

@@ -262,6 +262,17 @@
       }
     }
   },
+  "ieeeBoundMismatch": {
+    "message": "请打开与已确认 DOI 一致的 IEEE 文献。"
+  },
+  "ieeeBoundDoi": {
+    "message": "确认 DOI：$DOI$",
+    "placeholders": {
+      "doi": {
+        "content": "$1"
+      }
+    }
+  },
   "providerLibrary": {
     "message": "文献库"
   },

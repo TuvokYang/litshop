@@ -467,6 +467,10 @@
     "compact": "就绪",
     "full": "浏览器采集已连接"
   },
+  "acquisition.ieee.bound-handoff": {
+    "compact": "绑定",
+    "full": "仅采集此 DOI，在浏览器手动验证。"
+  },
   "acquisition.capture.instructions": {
     "compact": "采集",
     "full": "在目标文献页面使用已安装的 Litshop 浏览器插件保存。"
