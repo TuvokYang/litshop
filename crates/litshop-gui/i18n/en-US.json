@@ -10518,5 +10518,17 @@
   "agent.voice.stop": {"compact": "Stop", "full": "Stop recording and transcribe"},
   "agent.attachment.files": {"compact": "Files", "full": "Attachments"},
   "agent.paste.filename": {"compact": "Text", "full": "Pasted text.txt"},
-  "agent.paste.limit": {"compact": "Oversize", "full": "The clipboard text exceeds 2 MiB. It has not been saved or truncated; the clipboard remains unchanged."}
+  "agent.paste.limit": {"compact": "Oversize", "full": "The clipboard text exceeds 2 MiB. It has not been saved or truncated; the clipboard remains unchanged."},
+  "agent.queue.new-completion": {"compact": "Continue", "full": "Send a new message, then resume after it completes."},
+  "agent.connection.launch": {"compact": "Launch", "full": "Cannot start the Agent. Check its installation and profile."},
+  "agent.connection.handshake": {"compact": "Handshake", "full": "ACP handshake failed. Check the Agent and protocol version."},
+  "agent.connection.native-tools": {"compact": "Tools", "full": "Required native tools are unsupported. Review the profile."},
+  "agent.connection.auth-required": {"compact": "Login", "full": "Agent authentication is required. Review login and reconnect."},
+  "agent.connection.auth-unavailable": {"compact": "Auth", "full": "No supported Agent login method. Check the profile."},
+  "agent.connection.auth-declined": {"compact": "Declined", "full": "Authentication was not approved. Reconnect when ready."},
+  "agent.connection.auth-failed": {"compact": "Auth", "full": "Authentication failed. Review login and reconnect."},
+  "agent.connection.load": {"compact": "Load", "full": "History loading unsupported. Open local history or a new conversation."},
+  "agent.connection.resume": {"compact": "Resume", "full": "Session resume unsupported. Open local history or a new conversation."},
+  "agent.connection.config": {"compact": "Config", "full": "Agent rejected the configuration. Review its options."},
+  "agent.connection.attach": {"compact": "Connect", "full": "Could not open the session. Check the profile and reconnect."}
 }
