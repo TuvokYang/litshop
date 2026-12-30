@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,mkdir,writeFile,rm,readFile} from 'node:fs/promises';
+import {mkdtemp,mkdir,writeFile,rm,readFile,cp,realpath} from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import http from 'node:http';
@@ -60,4 +60,40 @@ test('actual localhost bridge reads persisted daemon item and task projections; 
     const task=s.progress.tasks[0];const chosen=await ok(post('research/task',{projectId:project.id,taskId:task.id,revision:s.revision}));assert.equal(chosen.snapshot.taskId,task.id);assert.equal(chosen.snapshot.taskTitle,task.title);assert.equal(chosen.snapshot.progress.selection,'task');assert(!chosen.snapshot.canSend);
     assert.equal((await post('research/task',{projectId:project.id,taskId:task.id,revision:s.revision})).status,409);assert.deepEqual(await ok(post('clear',{view:'research'})),{ok:true});
   }finally{await server.close();}
+});
+
+const sleep=(ms:number)=>new Promise<void>(resolve=>setTimeout(resolve,ms));
+async function until<T>(read:()=>Promise<T>,ready:(v:T)=>boolean,timeout=20000){const deadline=Date.now()+timeout;while(Date.now()<deadline){const result=await read();if(ready(result))return result;await sleep(100);}throw Error('Asset update did not arrive');}
+test('actual local hot reload: CSS-only and compiled JS publish atomically; same real research lease survives',{skip:!(daemon&&root)},async()=>{
+  const scratch=await realpath(await mkdtemp(path.join(os.tmpdir(),'litshop-hot-reload-test-')));
+  const shared=path.resolve(__dirname,'../../../ui/webview');
+  const compiler=path.resolve(__dirname,'../../vscode/node_modules/typescript/lib/tsc.js');
+  for(const name of ['src','static','tsconfig.json'])await cp(path.join(shared,name),path.join(scratch,name),{recursive:true});
+  const events:boolean[]=[];
+  const server=await openPreview({root:root!,daemon:daemon!,assets,port:0,watchSource:{root:scratch,compiler,onBuild:v=>events.push(v)}});
+  const {port}=server,origin='http://127.0.0.1:'+port,header={'X-Litshop-Preview':'1'};
+  const get=(name:string)=>request(port,'/api/preview/'+name,'GET',header);
+  const post=(name:string,x:unknown)=>request(port,'/api/preview/'+name,'POST',{...header,Origin:origin,'Content-Type':'application/json'},JSON.stringify(x));
+  const ok=async(p:Promise<Awaited<ReturnType<typeof request>>>)=>{const r=await p;assert.equal(r.status,200,r.body);return JSON.parse(r.body);};
+  try{
+    const initial=await ok(get('assets-version'));assert.match(initial.cssRevision,/^[a-f0-9]{64}$/);assert.match(initial.jsRevision,/^[a-f0-9]{64}$/);
+    assert.equal((await request(port,'/api/preview/assets-version')).status,403);
+    assert.equal((await request(port,'/browser.js?v='+initial.jsRevision)).status,404);assert.equal((await request(port,'/preview.css?v='+initial.cssRevision)).status,404);assert.equal((await request(port,'/browser.css?v=../x')).status,404);
+    const receipt=await readFile(path.join(root!,'fixture_receipt.json'),'utf8').then(JSON.parse,()=>undefined);
+    const list=await ok(get('research'));const row=receipt?.project_id?list.projects.find((p:any)=>p.id===receipt.project_id):list.projects[0];assert(row);
+    const selected=await ok(post('research/select',{projectId:row.id,generation:row.generation}));assert(selected.snapshot.progress.tasks.length);
+    const css=path.join(scratch,'static','browser.css'),cssSource=await readFile(css,'utf8');
+    await writeFile(css,cssSource+'\n/* HOT_RELOAD_CSS_TEST */\n');
+    const v2=await until(()=>ok(get('assets-version')),v=>v.cssRevision!==initial.cssRevision);assert.equal(v2.jsRevision,initial.jsRevision);
+    const newCss=await request(port,'/browser.css?v='+v2.cssRevision);assert.equal(newCss.status,200);assert(newCss.body.includes('HOT_RELOAD_CSS_TEST'));
+    const js=path.join(scratch,'src','browser.ts'),jsSource=await readFile(js,'utf8');
+    await writeFile(js,jsSource+'\nexport const litshopHotReloadProof = "HOT_RELOAD_JS_TEST";\n');
+    const v3=await until(()=>ok(get('assets-version')),v=>v.jsRevision!==v2.jsRevision);assert.equal(v3.cssRevision,v2.cssRevision);
+    const newJs=await request(port,'/browser.js');assert.equal(newJs.status,200);assert(newJs.body.includes('HOT_RELOAD_JS_TEST'));
+    const signalCount=events.length;await writeFile(js,jsSource+'\nexport const invalidSyntax = ;\n');
+    await until(async()=>events.length,v=>v>signalCount);assert.equal(events.at(-1),false);assert.deepEqual(await ok(get('assets-version')),v3);assert.equal((await request(port,'/browser.js')).body,newJs.body);
+    // The original issued held project view still accepts its exact task after
+    // both source edits and the failed compile; daemon has not been restarted.
+    const task=selected.snapshot.progress.tasks[0];const after=await ok(post('research/task',{projectId:row.id,taskId:task.id,revision:selected.snapshot.revision}));assert.equal(after.snapshot.taskId,task.id);
+  }finally{await server.close();await rm(scratch,{recursive:true,force:true});}
 });

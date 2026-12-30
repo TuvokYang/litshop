@@ -43,7 +43,8 @@ try{
   const overlay=await evaluate("({y:document.querySelector('.composer-shell').getBoundingClientRect().y,rows:document.querySelectorAll('.progress-table tbody tr').length})");
   const readCells=()=>evaluate("(()=>{const row=document.querySelector('.progress-table tbody tr'),cells=[...row.querySelectorAll('td.active-time')];return cells.map(c=>({display:getComputedStyle(c).display,margin:getComputedStyle(c).marginLeft,minWidth:getComputedStyle(c).minWidth,top:c.getBoundingClientRect().top,rowTop:row.getBoundingClientRect().top,left:c.getBoundingClientRect().left}))})()");
   const checkCells=cells=>{assert.ok(cells.length>1);assert.ok(cells.every((c,i)=>c.display==='table-cell'&&c.margin==='0px'&&c.minWidth==='0px'&&Math.abs(c.top-c.rowTop)<1&&(!i||c.left>cells[i-1].left)),JSON.stringify(cells))};
-  checkCells(await readCells());
+  const checkGrid=async()=>{const grid=await evaluate("(()=>{const heads=[...document.querySelectorAll('.progress-table thead th')],cells=[...document.querySelectorAll('.progress-table tbody tr:first-child td')];return {width:document.documentElement.clientWidth,scrollWidth:document.documentElement.scrollWidth,columns:heads.map((h,i)=>{const c=cells[i],hr=h.getBoundingClientRect(),cr=c.getBoundingClientRect();return {head:getComputedStyle(h).textAlign,body:getComputedStyle(c).textAlign,center:Math.abs(hr.left+hr.width/2-cr.left-cr.width/2)}})}})()");assert.ok(grid.scrollWidth<=grid.width&&grid.columns[0].head==='left'&&grid.columns[0].body==='left'&&grid.columns.slice(1).every(c=>c.head==='center'&&c.body==='center'&&c.center<1),JSON.stringify(grid))};
+  checkCells(await readCells());await checkGrid();
   assert.ok(Math.abs(overlay.y-rect)<1&&overlay.rows===5,JSON.stringify(overlay));await capture('progress.png');
   await evaluate("document.querySelector('[aria-label=研究进度]').click()");
   await evaluate("(()=>{const i=document.querySelector('textarea');i.value='受控验收输入';i.dispatchEvent(new Event('input',{bubbles:true}));document.querySelector('[aria-label=发送]').click()})()");
@@ -62,7 +63,7 @@ try{
   // Actual production class, explicit synthetic host injection in this test only.
   const readonlySnapshot={projectId:'test-project',taskId:'test-project',revision:1,taskTitle:'研究',status:'pending',todos:[{id:'todo-a',title:'核对方法',status:'invalidated',invalidatedMs:2000,effectiveWork:{coverage:'partial',measuredMs:1000,observedIntervals:1,clockEpochs:1,agentTimeUnknown:true}}],messages:[],canSend:false,canStop:false,canAttach:false,queueModes:[],queue:[],attachments:[],progress:{selection:'project',projectTitle:'研究',taskCounts:{done:1,total:2},todoCounts:{done:1,total:4},transcriptAvailable:false,canSelectTask:true,tasks:[{id:'x',title:'子任务',status:'interrupted',todoCounts:{done:1,total:2}}]}};
   assert.equal(await evaluate(`(async()=>{const {ResearchView}=await import('./research-view.js');const root=document.getElementById('workspace');window.testIntents=[];const v=new ResearchView(root,{send:i=>window.testIntents.push(i)});return v.applyHostMessage({version:1,type:'research.snapshot',snapshot:${JSON.stringify(readonlySnapshot)}})})()`),true);
-  checkCells(await readCells());
+  checkCells(await readCells());await checkGrid();
   const read=await evaluate("({content:document.querySelector('.recorded-progress').textContent,composer:!!document.querySelector('.composer-shell'),messages:document.querySelectorAll('.message').length})");
   assert.equal(await evaluate("document.querySelectorAll('.artifact-receipt-row button').length"),0);
   assert.ok(read.content.includes('进度表')&&read.content.includes('历时')&&read.content.includes('工作时间')&&read.content.includes('中断')&&read.content.includes('失效')&&read.content.includes('1/4')&&read.content.includes('（部分）')&&!read.composer&&!read.messages,JSON.stringify(read));
@@ -86,6 +87,8 @@ try{
   await call('Page.navigate',{url:base+'/browser.html'});await wait("!!document.querySelector('.browser-nav-item')");
   const rail=await evaluate("({header:document.querySelector('.browser-header').getBoundingClientRect().height,rail:document.querySelector('.browser-nav').getBoundingClientRect().width,button:document.querySelector('.browser-nav-item').getBoundingClientRect().width,height:document.querySelector('.browser-nav-item').getBoundingClientRect().height,glyph:document.querySelector('.browser-nav-item img').getBoundingClientRect().width,caption:document.querySelector('.browser-nav-item').textContent})");
   assert.deepEqual(rail,{header:34,rail:64,button:56,height:52,glyph:20,caption:''});
+  assert.deepEqual(await evaluate("[...document.querySelectorAll('.browser-app-menu .menu-trigger')].map(b=>b.textContent)"),['文件','编辑','视图','工具','帮助']);
+  await evaluate("document.querySelector('.browser-app-menu .menu-trigger').click()");assert.ok(await evaluate("[...document.querySelectorAll('.browser-app-menu .popup button')].every(b=>b.disabled)"));
   const transportCategory=await evaluate("(async()=>{const {BrowserReadHost,previewErrorCategory}=await import('./browser-host.js');try{await new BrowserReadHost().capabilities();return 'unexpected-success'}catch(e){return previewErrorCategory(e)}})()");
   assert.equal(transportCategory,'http-unavailable');assert.ok(network.includes(base+'/api/preview/capabilities'));
   assert.ok(!errors.length,errors.join('\n'));console.log(JSON.stringify({desktop:bounds,overlay,narrow,productionEmpty:true,evidence},null,2));

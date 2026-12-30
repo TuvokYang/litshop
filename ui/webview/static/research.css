@@ -114,3 +114,7 @@ body{display:flex;flex-direction:column}
 .research-view .progress-table{table-layout:auto;min-width:0}
 .research-view .progress-table td.active-time{display:table-cell;min-width:0;margin-left:0;white-space:nowrap;vertical-align:middle;text-align:right}
 .research-view .progress-table .progress-text{min-width:0;overflow-wrap:anywhere}
+/* Align every metric header and corresponding body cell on the same column
+   center, leaving the first title column left-aligned. */
+.research-view .progress-table th:not(:first-child),
+.research-view .progress-table td:not(:first-child){text-align:center;vertical-align:middle}

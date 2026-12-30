@@ -1,10 +1,11 @@
 // Development-only read-only bridge, not a production HTTP RPC service.
 import http,{type IncomingMessage,type ServerResponse} from 'node:http';
-import {lstat,readFile,realpath,readdir} from 'node:fs/promises';
+import {lstat,readFile} from 'node:fs/promises';
 import path from 'node:path';
 import {ApplicationClient,canonicalScope} from '../../vscode/src/rpc';
 import {hostProbe} from '../../vscode/src/host';
 import {localPreviewOrigin} from './launch_options';
+import {LiveAssets,plainPath,type WatchSource} from './assets';
 import {LibraryInspectorModel} from '../../vscode/src/library_inspector_model';
 import {ResearchProgressModel} from '../../vscode/src/research_progress_model';
 import {decodeHostMessage} from '../../../ui/webview/src/contracts';
@@ -20,10 +21,6 @@ class Problem extends Error{constructor(readonly status:number,readonly code:str
 const bad=()=>new Problem(400,'invalid_request');
 const stale=()=>new Problem(409,'stale_selection');
 const unavailable=()=>new Problem(503,'unavailable');
-async function plainPath(p:string,kind:'directory'|'file'){
-  if(!path.isAbsolute(p)||p!==path.resolve(p)||p!==await realpath(p))throw Error('Preview path must be canonical and local');
-  const s=await lstat(p);if(s.isSymbolicLink()||(kind==='directory'?!s.isDirectory():!s.isFile()))throw Error('Preview path type mismatch');return p;
-}
 export async function previewScope(root:string,daemon:string){
   await plainPath(root,'directory');
   // Marker is explicit, opt-in development use only. No discovery or user's default library.
@@ -38,16 +35,6 @@ export async function previewScope(root:string,daemon:string){
   const scope=await canonicalScope({executable:daemon,library,researchBase});
   if(scope.executable!==daemon||scope.library!==library||scope.researchBase!==researchBase||scope.metadataWrites)throw Error('Preview read-only scope mismatch');
   return scope;
-}
-const assets=['browser.html','browser.js','browser-host.js','browser.css','gallery.css','research.css','library.css','contracts.js','research-view.js','library-view.js','library-contracts.js'];
-const contentType=(name:string)=>name.endsWith('.html')?'text/html; charset=utf-8':name.endsWith('.css')?'text/css; charset=utf-8':name.endsWith('.js')?'text/javascript; charset=utf-8':'image/svg+xml';
-async function staticAssets(root:string){
-  const data=new Map<string,{body:Buffer,type:string}>();let bytes=0;
-  const add=async(name:string)=>{const file=await plainPath(path.join(root,name),'file'),st=await lstat(file);if(st.size>1024*1024||(bytes+=st.size)>8*1024*1024)throw Error('Preview asset bound exceeded');data.set('/'+name,{body:await readFile(file),type:contentType(name)});};
-  await plainPath(root,'directory');for(const name of assets)await add(name);
-  const icons=await readdir(await plainPath(path.join(root,'icons'),'directory'));if(icons.length>256)throw Error('Preview asset bound exceeded');
-  for(const name of icons){if(!/^[a-zA-Z0-9_-]+\.svg$/.test(name))throw Error('Invalid preview icon asset');await add('icons/'+name);}
-  data.set('/',data.get('/browser.html')!);return data;
 }
 const headers=(res:ServerResponse)=>{
   res.setHeader('Cache-Control','no-store');res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('Referrer-Policy','no-referrer');res.setHeader('X-Frame-Options','DENY');
@@ -66,10 +53,11 @@ async function body(req:IncomingMessage){
 }
 function exactRows<T extends {id:string}>(rows:T[]){if(rows.length>64||rows.some(r=>!isUuid(r.id))||new Set(rows.map(r=>r.id)).size!==rows.length)throw unavailable();return new Map(rows.map(r=>[r.id,r]));}
 
-export async function openPreview(options:{root:string;daemon:string;assets:string;port:number;locale?:'en-US'|'zh-CN';visibleOrigin?:string;diagnostics?:boolean}){
+export async function openPreview(options:{root:string;daemon:string;assets:string;port:number;locale?:'en-US'|'zh-CN';visibleOrigin?:string;diagnostics?:boolean;watchSource?:WatchSource}){
   const visibleOrigin=localPreviewOrigin(options.visibleOrigin),visibleHost=visibleOrigin?.slice('http://'.length);
-  const scope=await previewScope(options.root,options.daemon),files=await staticAssets(options.assets);
-  const client=await ApplicationClient.connect(scope,hostProbe([],false),undefined,15000);
+  const scope=await previewScope(options.root,options.daemon),files=await LiveAssets.open(options.assets,options.watchSource);
+  let client:ApplicationClient;
+  try{client=await ApplicationClient.connect(scope,hostProbe([],false),undefined,15000);}catch(e){await files.close();throw e;}
   let port=0,closed=false,pending=0,diagnosticCount=0;
   function denied(reason:'transport'|'host'|'fetch-site'|'origin'|'api-header'|'post-origin'):never{
     if(options.diagnostics&&diagnosticCount++<20)process.stderr.write('Preview rejected: '+reason+'\n');
@@ -130,13 +118,14 @@ export async function openPreview(options:{root:string;daemon:string;assets:stri
       }
       if(req.headers['x-litshop-preview']!=='1')denied('api-header');
       if(req.method==='POST'&&!allowedOrigin)denied('post-origin');
+      if(req.method==='GET'&&url==='/api/preview/assets-version'){json(res,200,files.version);return;}
       if(closed||pending>=MAX_WAITING)throw unavailable();pending++;
       const run=tail.then(async()=>{if(closed||req.destroyed&&!req.complete)throw unavailable();json(res,200,await api(req,url));});tail=run.catch(()=>undefined);
       void run.catch(reject).finally(()=>{pending--;});
     }catch(e){reject(e);}
   });
   server.maxConnections=16;server.keepAliveTimeout=1500;server.headersTimeout=5000;server.maxHeadersCount=64;
-  async function close(){if(closed)return;closed=true;server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));await client.dispose();await tail.catch(()=>undefined);}
+  async function close(){if(closed)return;closed=true;server.closeAllConnections();await new Promise<void>(resolve=>server.close(()=>resolve()));await client.dispose();await tail.catch(()=>undefined);await files.close();}
   try{await new Promise<void>((resolve,reject)=>{server.once('error',reject);server.listen(options.port,'127.0.0.1',()=>{server.removeListener('error',reject);resolve();});});const address=server.address();if(!address||typeof address==='string')throw Error('Invalid local preview listener');port=address.port;return {port,close};}
   catch(e){await close();throw e;}
 }
