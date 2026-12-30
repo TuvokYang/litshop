@@ -871,10 +871,16 @@ impl AgentWindow{
         let lifecycle_launch=if !self.test_review&&self.reviewed_history.is_none(){
             let control_mode=if mode!=ResearchMode::None{mode}else if p.research_transport==ResearchTransport::Native{ResearchMode::NativeRead}else{ResearchMode::XmlRead};
             let mut defs=grant.as_ref().map(|g|g.definitions()).unwrap_or_default();defs.extend(lifecycle_review_ui::definitions());
-            let binding=litshop_research::lifecycle_tools::LifecycleBinding::ordinary(self.active.clone(),c.owner_project.as_ref().map(|p|p.id.clone()));
+            let filing=c.owner_project.clone().context(i18n::text("study.choose"))?;
+            anyhow::ensure!(self.project_ui.current_binding().as_ref()==Some(&filing),i18n::text("research.project.stale"));
+            let project=litshop_research::study_project::StudyProject::open(&filing.root,&self.library_root)?;
+            let filing_review=litshop_research::study_tools::StudyToolReview::prepare_scope_only(&project,&format!("Research {}",self.active))?;
+            anyhow::ensure!(project_review::ProjectBinding::from_snapshot(project.root(),filing_review.snapshot())==filing,i18n::text("research.project.stale"));
+            let binding=litshop_research::lifecycle_tools::LifecycleBinding::ordinary(self.active.clone(),Some(filing.id.clone()));
+            data["filing_scope"]=serde_json::json!({"project_id":filing.id,"generation":filing.generation,"name":filing.name,"root":filing.root,"data_authority":false});
             let prompt=compose_research_prompt(control_mode,&defs,profile_prompt.as_deref())?;
             data["lifecycle_control"]=serde_json::json!({"binding":binding,"transport":i18n::text(control_mode.key()),"tools":lifecycle_review_ui::definitions(),"prompt":prompt,"external_authority":false});
-            Some(lifecycle_review_ui::LifecycleLaunch{binding,mode:control_mode,prompt})
+            Some(lifecycle_review_ui::LifecycleLaunch{binding,mode:control_mode,prompt,filing,filing_review})
         }else{None};
         if lifecycle_launch.as_ref().is_some_and(|l|l.mode.xml()) {
             data["xml_session_delivery"]=serde_json::json!(i18n::text("research.delivery.policy"));
@@ -949,9 +955,13 @@ impl AgentWindow{
             }
             None
         };
-        let lifecycle=self.lifecycle_launch.take();
+        let mut lifecycle=self.lifecycle_launch.take();
         let control_mode=lifecycle.as_ref().map(|l|l.mode);
-        let control=if let Some(l)=&lifecycle{anyhow::ensure!(l.binding.conversation==id&&l.binding.project.as_deref()==c.owner_project.as_ref().map(|p|p.id.as_str()),"lifecycle review changed");Some(self.lifecycle_questions.lease(l.binding.clone())?)}else{None};
+        let control=if let Some(l)=&lifecycle{
+            anyhow::ensure!(l.binding.conversation==id&&l.binding.project.as_deref()==Some(l.filing.id.as_str())
+                &&c.owner_project.as_ref()==Some(&l.filing)&&current_project.as_ref()==Some(&l.filing),"lifecycle review changed");
+            Some(self.lifecycle_questions.lease(l.binding.clone())?)
+        }else{None};
         let lease_setup=if let Some(grant)=self.grant_review.take(){
             let mode=grant.mode;
             let prompt=grant.prompt.clone();
@@ -976,7 +986,9 @@ impl AgentWindow{
             let lease=match grant.approve_with_reference_reviewers(self.research_control.as_ref(),workspace,public,mcp,browser,todo,references,commit_observer){
                 Ok(lease)=>lease,Err(error)=>{self.workspace_reviews.deny_session(&label);return Err(error);}
             };
-            let lease=Arc::new(if let Some(control)=control.clone(){lease.with_lifecycle(control)?}else{lease});
+            let lease=Arc::new(if let (Some(control),Some(lifecycle))=(control.clone(),lifecycle.take()){
+                lease.with_filed_lifecycle(lifecycle.filing_review.approve(true)?,control)?
+            }else{lease});
             anyhow::ensure!(compose_research_prompt(mode,lease.tool_definitions(),profile_prompt.as_deref())?==prompt,"reviewed research prompt changed");
             let setup=if mode.xml(){
                 litshop_plugins::acp::AcpSessionSetup::new(None,Some(prompt))?.with_xml_loop(lease.tool_names(),control.is_some())?
@@ -991,7 +1003,7 @@ impl AgentWindow{
             let setup=if let Some(renewed)=renewed{setup.with_lifecycle_renewal(move||renewed.renew_ordinary_attempt())}else{setup};
             Some((lease,setup))
         }else if let (Some(lifecycle),Some(control))=(lifecycle,control){
-            let lease=Arc::new(litshop_research::ResearchSessionLease::lifecycle_only(control.clone())?);
+            let lease=Arc::new(litshop_research::ResearchSessionLease::filed_lifecycle_only(lifecycle.filing_review.approve(true)?,control.clone())?);
             anyhow::ensure!(compose_research_prompt(lifecycle.mode,lease.tool_definitions(),profile_prompt.as_deref())?==lifecycle.prompt,"lifecycle prompt changed");
             let native=if lifecycle.mode.xml(){None}else{let dispatch=lease.clone();Some(litshop_plugins::acp::AcpNativeTools::new_guarded(lease.tool_definitions().to_vec(),move|n,a,g|dispatch.call_tool_guarded(n,a,g))?)};
             let live=lease.clone();let setup=litshop_plugins::acp::AcpSessionSetup::new(native,Some(lifecycle.prompt))?.with_session_authority_guard(move||live.authorized()).with_lifecycle_renewal(move||control.renew_ordinary_attempt());

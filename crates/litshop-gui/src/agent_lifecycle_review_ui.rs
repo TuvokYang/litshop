@@ -109,7 +109,7 @@ impl AgentWindow{
 let last=snap.events.iter().rev().find_map(|e|match e{LifecycleEvent::Phase{report}=>Some(("lifecycle.phase",&report.report)),LifecycleEvent::Completion{report}=>Some((match report.outcome{lifecycle_wire::CompletionOutcome::Completed=>"lifecycle.outcome.completed",lifecycle_wire::CompletionOutcome::Failed=>"lifecycle.outcome.failed",lifecycle_wire::CompletionOutcome::Blocked=>"lifecycle.outcome.blocked"},&report.report)),_=>None})?;let text=format!("{} · {}",i18n::text(last.0),literal(last.1));let tip=text.clone();Some(div().child(div().id("lifecycle-progress-summary").px_3().py_1().text_xs().text_color(rgb(ds::MUTED)).truncate().child(text).tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))))}
 }
 
-#[derive(Clone)]pub(super) struct LifecycleLaunch{pub binding:LifecycleBinding,pub mode:ResearchMode,pub prompt:String}
+pub(super) struct LifecycleLaunch{pub binding:LifecycleBinding,pub mode:ResearchMode,pub prompt:String,pub filing:project_review::ProjectBinding,pub filing_review:litshop_research::study_tools::StudyToolReview}
 pub(super) fn definitions()->Vec<serde_json::Value>{let mut names=lifecycle_wire::TOOLS.to_vec();names.sort_unstable();names.into_iter().filter_map(lifecycle_wire::definition).collect()}
 
 fn receipt_rows(snapshot:LifecycleSnapshot)->Vec<String>{
