@@ -31,3 +31,19 @@ Host may instantiate ResearchView(root,host,iconBase) or load index.js (uses a n
 - User intents research.intent, version 1, include projectId, taskId, expectedRevision, unique view-local requestId and typed Command. Host MUST enforce real identity/revision, dispatch policy and authority. Frontend is presentation, never a capability grant. A submitted draft remains local until the host returns submissionResult {requestId, accepted}; host advances revision on acknowledgement or rejection. A rejection retains the draft. A real host must report accepted/rejected results; unresolved requests must not silently become new execution intents.
 - WorkspaceFileRef contains opaque workspaceId, generation, relativePath, optional exact SHA-256. The adapter rejects drive/UNC/file URI, traversal and incompatible normalized paths. The actual host must validate the authorized workspace, generation, path, identity and current operation rights, resolve locally, and never send the resulting absolute filesystem path back across this boundary. No string file paths are inferred from untrusted prose.
 - Only declared actual choices and actions display. User/coordinator input aligns right (70% max), API result aligns right (90% max), shared column ≤780px, task summary optional, progress overlay scrolls within conversation and does not displace the composer; draft input stays 3–6 rows, independently scrollable; child-task identity is the actual host task ID. No sample quota or simulated action appears in the production entry.
+
+## Read-only progress projection (Alpha33)
+`ResearchSnapshot.progress` is additive, carries actual project/task counts,
+bounded task/TODO/attempt projections and recorded-turn evidence. For project
+selection use the project ID as the snapshot taskId and set selection=project;
+no synthesized task status is displayed. For task selection use exact task ID.
+With transcriptAvailable=false, messages and all Agent/write affordances must
+be absent; the renderer shows real progress records in the same column and no
+composer. The native host task tree remains primary navigation. An optional
+project row may issue select_task only when canSelectTask is true; host validates
+membership, current revision and selection before fetching another snapshot.
+Partial/unknown measured effective work is separate from wall-clock duration.
+A latest recorded turn is not total/live statistics; token basis and actual
+provider/native counts are retained. Missing fields are not inferred. A bounded
+page is not represented as the full set: use host aggregate counts and hasMore
+flags. These are presentation types, not a separate task store or runtime.

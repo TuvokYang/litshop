@@ -51,3 +51,19 @@ body{display:flex;flex-direction:column}
 .research-view .permission-card .inline{justify-content:flex-end;flex-wrap:wrap}
 .research-view .policy-panel{position:absolute;inset:auto 0 calc(100% + 4px);z-index:15;background:var(--surface)}
 @media(max-width:880px){.research-view .composer-toolbar .meta-control .wide-value{display:none}.research-view .composer-toolbar .meta-control .narrow-value{display:inline-flex!important}.research-view .composer-toolbar .meta-control{width:28px;padding:0}}
+/* Read-only projections reuse the conversation column, not a synthetic chat.
+   No composer or writable control is present until a real host grants it. */
+.research-view .task-title-text{min-width:0;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;font-weight:600}
+.recorded-progress{display:flex;flex-direction:column;gap:10px;font-size:12px;min-width:0}
+.projection-section-title{display:flex;align-items:center;gap:6px;justify-content:space-between;font-weight:600;min-width:0;overflow-wrap:anywhere}
+.projection-count{display:flex;align-items:center;gap:4px;flex:none;font-weight:400;font-variant-numeric:tabular-nums}
+.projection-record{border-bottom:1px solid var(--line);padding:5px 0 8px;min-width:0}
+.projection-meta{display:flex;flex-wrap:wrap;align-items:center;gap:4px 10px;color:var(--text);font-variant-numeric:tabular-nums}
+.projection-label,.projection-more{color:var(--muted);overflow-wrap:anywhere}
+.projection-metric{display:inline-flex;align-items:center;gap:4px;max-width:100%;overflow-wrap:anywhere}
+.projection-turn{margin-top:4px;font-size:12px;display:flex;flex-direction:column;gap:4px}
+.projection-status{font-weight:500;color:var(--muted)}
+.projection-status.status-completed,.projection-status.status-running{color:#39805b}
+.projection-status.status-failed{color:var(--danger)}
+.projection-status.status-pending,.projection-status.status-claimed{color:var(--warn)}
+.progress-inline{min-width:0;overflow:auto}
