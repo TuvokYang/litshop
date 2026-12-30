@@ -342,12 +342,34 @@ function clearProviderPreview(){
   if(byId('page_options')&&!articlePicker)byId('page_options').hidden=byId('provider_hint')?.hidden===false;
   if(byId('article_picker')&&articlePicker)byId('article_picker').hidden=false;
 }
+// The desktop is authoritative. A bound token is deliberately not a
+// general collector; check before provider preview and again before POST.
+function boundIeeeDoi(info){
+  const value=info.capture_expected_doi;
+  if(value===undefined||value===null)return null;
+  if(typeof value!=='string'||value.length>1024||!/^10\.[0-9.]+\/[^\s]+$/.test(value))throw Error(msg('providerUpdate','Update the desktop connector before reviewing provider captures.'));
+  return value;
+}
+function boundIeeeArticle(raw){
+  try{const u=new URL(raw);return u.protocol==='https:'&&u.hostname==='ieeexplore.ieee.org'&&!u.username&&!u.password&&!u.port&&/^\/document\/\d{1,20}\/?$/.test(u.pathname);}catch{return false;}
+}
+function checkBoundIeee(info,data){
+  const expected=boundIeeeDoi(info);if(expected===null)return expected;
+  const doi=data.metadata?.DOI;
+  if(!boundIeeeArticle(data.url)||typeof doi!=='string'||!doi||doi.replace(/[A-Z]/g,ch=>ch.toLowerCase())!==expected)throw Error(msg('ieeeBoundMismatch','Open the reviewed IEEE article with the matching DOI.'));
+  return expected;
+}
+function exactProviderDestination(info,p){
+  if(info.provider_capture_review!==true||info.capture_scope!==p.scope||info.capture_collection!==p.collection||boundIeeeDoi(info)!==p.expectedDoi)throw Error(msg('providerChanged','Article or destination changed. Preview it again.'));
+  checkBoundIeee(info,p.body);
+}
 function showProviderPreview(tab,data,info,picked){
   if(!byId('provider_review')||info.provider_capture_review!==true||typeof info.capture_collection!=='string'&&info.capture_collection!==null)throw Error(msg('providerUpdate','Update the desktop connector before reviewing provider captures.'));
   if(typeof data.provider_document_epoch!=='number'||!Number.isFinite(data.provider_document_epoch))throw Error(msg('providerChanged','Article changed. Preview it again.'));
   if(data.html||data.selection||data.resources?.length||data.pdf||providerName(data.url)!==providerName(tab.url))throw Error(msg('providerChanged','Article changed. Preview it again.'));
+  const expectedDoi=checkBoundIeee(info,data);
   const {provider_pdf_link,provider_document_epoch,...body}=data;
-  providerPreview={tab:{id:tab.id,url:tab.url},raw:data,body,picked,scope:info.capture_scope,collection:info.capture_collection,link:provider_pdf_link||null};
+  providerPreview={tab:{id:tab.id,url:tab.url},raw:data,body,picked,scope:info.capture_scope,collection:info.capture_collection,expectedDoi,link:provider_pdf_link||null};
   byId('provider_review').hidden=false;byId('save').hidden=true;byId('page_options').hidden=true;if(byId('article_picker'))byId('article_picker').hidden=true;
   const m=data.metadata||{},authors=Array.isArray(m.author)?m.author.map(a=>a.literal||[a.given,a.family].filter(Boolean).join(' ')).join('; '):'';
   const localizedUnknown=msg('providerUnknown','Unknown');
@@ -357,6 +379,7 @@ function showProviderPreview(tab,data,info,picked){
   byId('provider_exact').textContent=JSON.stringify(m,null,2);
   byId('provider_details').textContent=rows.join('\n');
   byId('provider_destination').textContent=msg('providerDestination','Collection: '+(info.capture_collection??msg('providerLibrary','Library')),info.capture_collection??msg('providerLibrary','Library'));
+  if(expectedDoi!==null)byId('provider_destination').textContent+=' · '+msg('ieeeBoundDoi','Reviewed DOI: '+expectedDoi,expectedDoi);
   byId('provider_duplicate').textContent=stableProviderIdentity(data)?msg('providerExactDuplicate','Exact identifiers checked on save; existing literature is never overwritten.'):msg('providerUnknownDuplicate','No exact identifier; duplicate status unknown. Check the title before saving.');
   byId('provider_link').textContent=provider_pdf_link||'';
   byId('provider_open').hidden=!provider_pdf_link;
@@ -383,7 +406,7 @@ if(byId('local_file'))byId('local_file').addEventListener('click',()=>runCapture
   if(articlePicker||providerPreview)throw Error(msg('localFileArticle','Open the intended ordinary article page.'));
   const c=config(),info=await authenticatedStatus(c);
   if(pending&&await recoverPending(c,info)==='committed')return;
-  if(info.owner_local_pdf_review!==true||info.pdf_capture!==true)throw Error(msg('localFileUpdate','Update the desktop connector before selecting a file.'));
+  if(info.owner_local_pdf_review!==true||info.pdf_capture!==true||boundIeeeDoi(info)!==null)throw Error(msg('localFileUpdate','Update the desktop connector before selecting a file.'));
   const tab=await tabAtClick;
   if(!Number.isSafeInteger(tab?.id)||tab.id<0||!/^https?:/.test(tab.url||'')||providerName(tab.url))throw Error(msg('localFileArticle','Open the intended ordinary article page.'));
   const active=(await api.tabs.query({active:true,currentWindow:true}))[0];
@@ -427,7 +450,7 @@ if(byId('provider_confirm')){
     const p=providerPreview;if(!p)return;
     const c=config(),info=await authenticatedStatus(c);
     if(p.localFile)exactFileDestination(info,p,c);
-    else if(info.provider_capture_review!==true||info.capture_scope!==p.scope||info.capture_collection!==p.collection)throw Error(msg('providerChanged','Article or destination changed. Preview it again.'));
+    else exactProviderDestination(info,p);
     await providerActive(p);
     const data=JSON.parse(JSON.stringify(p.body));
     let warnings=data.warnings||[];delete data.warnings;
@@ -440,13 +463,13 @@ if(byId('provider_confirm')){
       else data.metadata.provider_pdf_source='owner_selected_file';
     }
     await providerActive(p);
-    if(p.localFile){
+    if(p.localFile||p.expectedDoi!=null){
       // Recheck again after the potentially large wire digest and after the
       // durable retry receipt is written, immediately before the native POST.
       const currentFile=()=>{if(byId('provider_file').files?.[0]!==file||config().port!==c.port||config().token!==c.token)throw Error(msg('localFileChanged','Article or destination changed. Preview again.'));};
       const revalidate=async()=>{
         currentFile();
-        const finalInfo=await authenticatedStatus(c);exactFileDestination(finalInfo,p,c);
+        const finalInfo=await authenticatedStatus(c);if(p.localFile)exactFileDestination(finalInfo,p,c);else exactProviderDestination(finalInfo,p);
         await providerActive(p);currentFile();
       };
       await submitCapture(c,info,data,warnings,revalidate);
@@ -991,6 +1014,7 @@ byId('save').addEventListener('click',()=>runCaptureAction(async(tabAtClick)=>{
     if(!Number.isInteger(tab?.id)||tab.id<0||!/^https?:/.test(tab.url||''))throw Error('This page cannot be captured');
     if(picked&&(tab.id!==articlePicker.tabId||tab.url!==articlePicker.url)){clearArticlePicker();throw Error(msg('articleChanged','Article list changed. Open the connector again.'));}
     const provider=providerName(tab.url);
+    if(boundIeeeDoi(info)!==null&&!boundIeeeArticle(tab.url))throw Error(msg('ieeeBoundMismatch','Open the reviewed IEEE article with the matching DOI.'));
     if(wantPdf&&!provider&&info.pdf_capture!==true)throw Error('Update the native connector for PDF capture');
     if(provider&&info.provider_capture_review!==true)throw Error(msg('providerUpdate','Update the desktop connector before reviewing provider captures.'));
     try{const results=await api.scripting.executeScript({target:{tabId:tab.id},func:collectPage,args:picked?[false,tab.url,provider?false:wantPdf,JSON.stringify(picked)]:[provider?false:offline,tab.url,provider?false:wantPdf]});data=results[0]?.result;if(!data)throw Error('Browser returned no page');}

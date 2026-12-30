@@ -467,6 +467,10 @@
     "compact": "Ready",
     "full": "Browser capture connected"
   },
+  "acquisition.ieee.bound-handoff": {
+    "compact": "Bound",
+    "full": "Capture only this DOI. Verify in the browser."
+  },
   "acquisition.capture.instructions": {
     "compact": "Capture",
     "full": "Use the installed Litshop extension to save the intended article."

@@ -9,9 +9,9 @@ use crate::{
     owned_dialog::{self, DialogOwner, DialogSpec},
 };
 use gpui_component::{
-    Disableable, Sizable,
     button::Button,
     menu::{DropdownMenu, PopupMenuItem},
+    Disableable, Sizable,
 };
 use litshop_capture::{
     acquisition::{
@@ -19,10 +19,10 @@ use litshop_capture::{
         AcquisitionReview,
     },
     literature_search::{
-        LiteratureHit, LiteratureQuery, SearchPage, SearchProvider, resolve_literature_route,
-        search_literature,
+        resolve_literature_route, search_literature, LiteratureHit, LiteratureQuery, SearchPage,
+        SearchProvider,
     },
-    provider_handoff::{ManualProvider, ProviderHandoff},
+    provider_handoff::{IeeeResultHandoff, ManualProvider, ProviderHandoff},
 };
 use litshop_core::{LibraryOrganization, LibraryReader};
 use std::collections::BTreeMap;
@@ -210,6 +210,7 @@ struct LiteratureSearchDialog {
     notice: Option<String>,
     error: Option<String>,
     capture_port: Option<u16>,
+    bound_capture_generation: Option<u64>,
 }
 impl LiteratureSearchDialog {
     fn new(
@@ -228,7 +229,7 @@ impl LiteratureSearchDialog {
         });
         let query_subscription = cx.subscribe(&query, |this, _, event, cx| {
             if matches!(event, gpui_component::input::InputEvent::Change) {
-                this.reset_query();
+                this.reset_query(cx);
                 cx.notify();
             }
         });
@@ -292,6 +293,7 @@ impl LiteratureSearchDialog {
             notice: None,
             error: None,
             capture_port: None,
+            bound_capture_generation: None,
         }
     }
     fn busy(&self) -> bool {
@@ -336,10 +338,24 @@ impl LiteratureSearchDialog {
             std::thread::spawn(move || drop(review));
         }
     }
-    fn reset_query(&mut self) {
+    /// A change of a reviewed result/destination revokes only the exact
+    /// bound listener generation, if it still exists. Closing the dialog
+    /// does not revoke the deliberate handoff: the owner may use the browser
+    /// afterward; Stop remains available in Capture settings.
+    fn revoke_result_capture(&mut self, cx: &mut Context<Self>) {
+        if let Some(generation) = self.bound_capture_generation.take() {
+            let _ = self.owner.update_entity(cx, |workbench, cx| {
+                workbench.stop_browser_capture_generation(generation, cx);
+                cx.notify();
+            });
+            self.capture_port = None;
+        }
+    }
+    fn reset_query(&mut self, cx: &mut Context<Self>) {
         if self.phase == Phase::Publishing {
             return;
         }
+        self.revoke_result_capture(cx);
         self.generation = self.generation.wrapping_add(1);
         if let Some(job) = &self.pending {
             job.cancel.store(true, Ordering::Release);
@@ -489,6 +505,7 @@ impl LiteratureSearchDialog {
             self.query.read(cx).value().trim().to_owned(),
             PAGE_LIMIT,
         )?;
+        self.revoke_result_capture(cx);
         self.page = None;
         self.search_route = None;
         self.selected = None;
@@ -499,8 +516,11 @@ impl LiteratureSearchDialog {
             Ok(Reply::Search(page, route.summary()))
         })
     }
-    fn select(&mut self, index: usize) {
+    fn select(&mut self, index: usize, cx: &mut Context<Self>) {
         if self.result_controls() && self.page.as_ref().is_some_and(|p| index < p.hits.len()) {
+            if self.selected != Some(index) {
+                self.revoke_result_capture(cx);
+            }
             self.selected = Some(index);
             self.mode = AcquisitionMode::MetadataOnly;
             self.reset_result();
@@ -646,22 +666,50 @@ impl LiteratureSearchDialog {
         cx.open_url(handoff.url());
         Ok(())
     }
+    fn open_ieee_result(&mut self, cx: &mut Context<Self>) -> Result<()> {
+        self.matches_owner(cx, false)?;
+        anyhow::ensure!(self.result_controls(), i18n::text("acquisition.busy"));
+        let hit = self
+            .selected_hit()
+            .context(i18n::text("acquisition.select"))?;
+        let handoff = IeeeResultHandoff::prepare(hit)?;
+        cx.open_url(handoff.url());
+        Ok(())
+    }
     fn capture(&mut self, copy: bool, cx: &mut Context<Self>) -> Result<()> {
         self.matches_owner(cx, true)?;
-        anyhow::ensure!(
-            matches!(self.source, Source::Manual(_)),
-            i18n::text("acquisition.manual")
-        );
+        anyhow::ensure!(self.result_controls(), i18n::text("acquisition.busy"));
         let target = self
             .target
             .as_ref()
             .context(i18n::text("acquisition.collection.required"))?;
+        let selected_ieee = if self.source == Source::Public(SearchProvider::CrossrefIeee) {
+            let hit = self
+                .selected_hit()
+                .context(i18n::text("acquisition.select"))?;
+            IeeeResultHandoff::prepare(hit)?;
+            Some(hit)
+        } else {
+            anyhow::ensure!(
+                matches!(self.source, Source::Manual(_)),
+                i18n::text("acquisition.manual")
+            );
+            None
+        };
+        let is_ieee = selected_ieee.is_some();
         let access = self.owner.update_entity(cx, |workbench, cx| {
-            let collection =
-                (!target.id.is_empty()).then_some((target.id.as_str(), self.org.revision));
-            workbench.prepare_literature_capture(collection, cx)
+            let collection = (!target.id.is_empty()).then_some(target.id.as_str());
+            if let Some(hit) = selected_ieee {
+                workbench.prepare_ieee_result_capture(hit, collection, self.org.revision, cx)
+            } else {
+                workbench
+                    .prepare_literature_capture(collection.map(|id| (id, self.org.revision)), cx)
+            }
         })??;
         self.capture_port = Some(access.port);
+        if is_ieee {
+            self.bound_capture_generation = Some(access.generation);
+        }
         if copy {
             cx.write_to_clipboard(gpui::ClipboardItem::new_string(access.token));
             self.notice = Some(i18n::text("status.copied").into());
@@ -677,6 +725,7 @@ impl LiteratureSearchDialog {
             cx.notify();
         })?;
         self.capture_port = None;
+        self.bound_capture_generation = None;
         self.notice = Some(i18n::text("status.browser-connector-stopping").into());
         Ok(())
     }
@@ -771,7 +820,7 @@ impl LiteratureSearchDialog {
                             if this.result_controls() && this.source != source {
                                 this.source = source;
                                 this.capture_port = None;
-                                this.reset_query();
+                                this.reset_query(cx);
                             }
                             cx.notify();
                         });
@@ -837,6 +886,9 @@ impl LiteratureSearchDialog {
                         move |_, _, cx| {
                             let _ = weak.update(cx, |this, cx| {
                                 if this.result_controls() {
+                                    if this.target.as_ref() != Some(&target) {
+                                        this.revoke_result_capture(cx);
+                                    }
                                     this.target = Some(target.clone());
                                     this.capture_port = None;
                                     this.reset_result();
@@ -956,7 +1008,7 @@ impl LiteratureSearchDialog {
                                                 .build(window, cx)
                                         })
                                         .on_click(cx.listener(move |this, _, _, cx| {
-                                            this.select(i);
+                                            this.select(i, cx);
                                             cx.notify();
                                         }))
                                 })
@@ -1068,6 +1120,12 @@ impl LiteratureSearchDialog {
                     .children(
                         (!pdf_available).then(|| muted(i18n::text("acquisition.pdf.unavailable"))),
                     )
+                    .children(
+                        (self.source == Source::Public(SearchProvider::CrossrefIeee))
+                            .then(|| IeeeResultHandoff::prepare(hit).ok())
+                            .flatten()
+                            .map(|handoff| self.render_ieee_handoff(&handoff, cx)),
+                    )
             }))
             .children(
                 selected
@@ -1081,6 +1139,90 @@ impl LiteratureSearchDialog {
             .gap_2()
             .child(list)
             .child(panel)
+    }
+    fn render_ieee_handoff(&self, handoff: &IeeeResultHandoff, cx: &mut Context<Self>) -> Div {
+        let valid = self.result_controls();
+        let can_capture = valid && self.target.is_some();
+        let active = self.owner.weak_entity().upgrade().is_some_and(|owner| {
+            owner.read(cx).root == self.owner_root && owner.read(cx).browser_capture_active()
+        });
+        let bound = self.bound_capture_generation.is_some_and(|generation| {
+            self.owner.weak_entity().upgrade().is_some_and(|owner| {
+                owner.read(cx).root == self.owner_root
+                    && owner.read(cx).browser_capture_generation_active(generation)
+            })
+        }) && self.capture_port.is_some();
+        div()
+            .flex()
+            .flex_col()
+            .gap_1()
+            .pt_2()
+            .border_t_1()
+            .border_color(rgb(ds::LINE))
+            .child(muted(approval_visible(handoff.doi())).truncate())
+            .child(
+                div()
+                    .flex()
+                    .flex_wrap()
+                    .gap_1()
+                    .child(
+                        action_control(
+                            "ieee-result-open",
+                            "popout",
+                            "acquisition.open.browser",
+                            valid,
+                        )
+                        .when(valid, |d| {
+                            d.on_click(cx.listener(|this, _, _, cx| {
+                                let result = this.open_ieee_result(cx);
+                                this.report(result, cx);
+                            }))
+                        }),
+                    )
+                    .child(
+                        action_control(
+                            "ieee-result-connect",
+                            "plug",
+                            "acquisition.capture",
+                            can_capture,
+                        )
+                        .when(can_capture, |d| {
+                            d.on_click(cx.listener(|this, _, _, cx| {
+                                let result = this.capture(false, cx);
+                                this.report(result, cx);
+                            }))
+                        }),
+                    )
+                    .children(active.then(|| {
+                        action_control("ieee-result-stop", "stop", "browser-connector-stop", valid)
+                            .when(valid, |d| {
+                                d.on_click(cx.listener(|this, _, _, cx| {
+                                    let result = this.stop_capture(cx);
+                                    this.report(result, cx);
+                                }))
+                            })
+                    }))
+                    .children(bound.then(|| {
+                        action_control(
+                            "ieee-result-token",
+                            "copy",
+                            "acquisition.copy.token",
+                            can_capture,
+                        )
+                        .when(can_capture, |d| {
+                            d.on_click(cx.listener(|this, _, _, cx| {
+                                let result = this.capture(true, cx);
+                                this.report(result, cx);
+                            }))
+                        })
+                    })),
+            )
+            .children(
+                self.capture_port
+                    .filter(|_| bound)
+                    .map(|port| muted(format!("127.0.0.1:{port}"))),
+            )
+            .child(muted(i18n::text("acquisition.ieee.bound-handoff")))
     }
     fn render_manual(&self, cx: &mut Context<Self>) -> Div {
         let Source::Manual(provider) = self.source else {

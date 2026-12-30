@@ -624,3 +624,25 @@ refresh, exact status recovery and unsupported-lock/private-browser denial.
 The two source ZIPs remain deterministic, and permissions are unchanged.
 Installed Chrome/Edge/Firefox extension runtime and live publisher use remain
 unverified in this environment.
+
+## 0.6.5 selected IEEE result handoff
+
+In Literature Search, choose the IEEE public metadata source (Crossref member
+263), select a result and a collection (or explicitly choose Library). **Open**
+opens that result's canonical DOI resolver in the ordinary system browser.
+Complete any institutional access, sign-in or challenge manually. **Connect**
+binds the owner connector to that exact DOI and reviewed destination; copy its
+token into the extension. Confirm the displayed DOI and classification before
+saving the article metadata, optionally with a PDF you downloaded normally and
+selected through the file picker. No IEEE API key, hidden publisher fetch,
+credential copying or automated verification is involved.
+
+This connector is capture-only: unrelated page sharing/navigation, generic
+capture, and a different DOI or provider are rejected by native code. A stale
+collection revision or old token cannot publish a new unit. If you change the
+selected result or destination in the native search dialog, the old connector
+generation is stopped; use Connect and copy the new token. Closing the search
+dialog leaves the explicitly connected capture active until Stop. Saving is
+creation of a new literature unit, not overwriting/attaching to an existing DOI;
+exact duplicates are refused. An owner-selected PDF records user-supplied
+provenance and verified bytes, not a claim that the publisher signed the file.

@@ -93,9 +93,11 @@ fn handle_stream(stream:&mut TcpStream,token:&str,port:u16,scope:&str,library_sc
  if !admission.running(){return send_json(stream,503,json!({"error":"connector stopped"}),cors)}
  if method=="OPTIONS"&&cors.is_some(){return send_json(stream,204,json!({}),cors)}
  if !fields.get("authorization").and_then(|s|s.strip_prefix("Bearer ")).is_some_and(|v|token_matches(token,v)){return send_json(stream,401,json!({"error":"authorization required"}),cors)}
- if path=="/v1/status"&&method=="GET"{return send_json(stream,200,json!({"api_version":API_VERSION,"ready":true,"idempotent_capture":true,"capture_scope":scope,"pdf_capture":true,"max_pdf_bytes":MAX_PDF,"browser_snapshot":true,"browser_navigation_handoff":true,"provider_capture_review":true,"owner_local_pdf_review":true,"capture_collection":collection.map(|target|target.display_label())}),cors)}
+ let bound_ieee=collection.and_then(|target|target.expected_doi());
+ if path=="/v1/status"&&method=="GET"{return send_json(stream,200,json!({"api_version":API_VERSION,"ready":true,"idempotent_capture":true,"capture_scope":scope,"pdf_capture":true,"max_pdf_bytes":MAX_PDF,"browser_snapshot":bound_ieee.is_none(),"browser_navigation_handoff":bound_ieee.is_none(),"provider_capture_review":true,"owner_local_pdf_review":bound_ieee.is_none(),"capture_collection":collection.and_then(|target|target.display_label()),"capture_expected_doi":bound_ieee}),cors)}
  if let Some(id)=status_id{if method!="GET"{return send_json(stream,405,json!({"error":"method not allowed"}),cors)}return match capture_operation_status(root,id){Ok(status)=>send_json(stream,200,json!({"api_version":API_VERSION,"operation_id":id,"capture_scope":scope,"status":status}),cors),Err(_)=>send_json(stream,503,json!({"error":"capture status cannot be determined safely"}),cors)}}
  if browser_path{
+  if bound_ieee.is_some(){return send_json(stream,403,json!({"error":"connector is bound to the reviewed IEEE DOI"}),cors)}
   let Some(extension)=cors else{return send_json(stream,403,json!({"error":"extension origin required"}),None)};
   if method!="POST"{return send_json(stream,405,json!({"error":"method not allowed"}),cors)}
   if !fields.get("content-type").is_some_and(|s|s.split(';').next()==Some("application/json"))||length==0{return send_json(stream,415,json!({"error":"JSON required"}),cors)}
@@ -367,6 +369,93 @@ mod tests{
   assert_eq!(owner.load(ID)?,before);assert_eq!(fs::read(&path)?,bytes);owner.verify_unit(ID)?;
   assert_eq!(owner.collection_members(&selected)?.len(),1);assert!(owner.collection_members(&other)?.is_empty());
   service.stop();finished(&service)?;Ok(())
+ }
+ #[test]fn owner_reviewed_ieee_result_exact_doi_and_collection_http()->Result<()>{
+  use provider_handoff::{CaptureCollectionTarget,IeeeResultHandoff};
+  use crate::literature_search::{LiteratureQuery,SearchProvider,parse_search_fixture};
+  let temp=tempfile::tempdir()?;let mut owner=Library::open(temp.path().join("library"))?;
+  let selected=owner.create_collection(0,"Research",None)?;
+  let other=owner.create_collection(1,"Other",None)?;
+  let rev=owner.organization()?.revision;
+  let mut fixture=json!({"status":"ok","message-type":"work-list","message":{"total-results":2,"items":[
+   {"member":263,"DOI":"10.1234/Owned","title":["Synthetic IEEE paper"],"type":"journal-article"},
+   {"member":263,"DOI":"10.1234/other","title":["Other paper"],"type":"journal-article"}]}});
+  let query=LiteratureQuery::new(SearchProvider::CrossrefIeee,"synthetic",2)?;
+  let page=parse_search_fixture(&query,&serde_json::to_vec(&fixture)?)?;
+  let hit=page.hits.iter().find(|h|h.record().metadata.doi.as_deref()==Some("10.1234/owned")).context("fixture result missing")?;
+  let wrong=page.hits.iter().find(|h|h.record().metadata.doi.as_deref()==Some("10.1234/other")).context("other fixture result missing")?;
+  let handoff=IeeeResultHandoff::prepare(hit)?;
+  assert_eq!(handoff.url(),"https://doi.org/10.1234/owned");
+  let generic=parse_search_fixture(&LiteratureQuery::new(SearchProvider::Crossref,"synthetic",2)?,&serde_json::to_vec(&fixture)?)?;
+  assert!(IeeeResultHandoff::prepare(&generic.hits[0]).is_err());
+  fixture["message"]["items"][0]["member"]=json!(999);
+  assert!(parse_search_fixture(&query,&serde_json::to_vec(&fixture)?).is_err());
+  let target=CaptureCollectionTarget::review_ieee_result(&owner,rev,Some(&selected),hit)?;
+  assert_ne!(target.capture_scope(),CaptureCollectionTarget::review_ieee_result(&owner,rev,Some(&selected),wrong)?.capture_scope());
+  assert_ne!(target.capture_scope(),CaptureCollectionTarget::review_ieee_result(&owner,rev,Some(&other),hit)?.capture_scope());
+  assert_ne!(target.capture_scope(),CaptureCollectionTarget::review_ieee_result(&owner,rev,None,hit)?.capture_scope());
+  assert_ne!(target.capture_scope(),CaptureCollectionTarget::review(&owner,rev,&selected)?.capture_scope());
+  let service=OwnerConnector::start_with_collection(owner.root(),0,TOKEN,Some(target))?;
+  let scope=service.scope().to_owned();let port=service.port();
+  let info=ready_get(port,TOKEN,"/v1/status")?.1;
+  assert_eq!(info["capture_collection"],"Research");assert_eq!(info["capture_expected_doi"],"10.1234/owned");
+  assert_eq!(info["browser_snapshot"],false);assert_eq!(info["browser_navigation_handoff"],false);
+  assert_eq!(info["owner_local_pdf_review"],false);
+  let result=client().post(format!("http://127.0.0.1:{port}/v1/browser-clear")).bearer_auth(TOKEN).header("Origin",ORIGIN).json(&json!({})).send()?;
+  assert_eq!(result.status().as_u16(),403);let _=ready_get(port,TOKEN,"/v1/status")?;
+  // Self-authored one-page valid PDF container with exact xref offsets.
+  let mut bytes=b"%PDF-1.4\n".to_vec();let mut offsets=vec![];
+  for (i,obj) in ["<< /Type /Catalog /Pages 2 0 R >>","<< /Type /Pages /Kids [3 0 R] /Count 1 >>","<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>"].iter().enumerate(){
+   offsets.push(bytes.len());bytes.extend_from_slice(format!("{} 0 obj\n{obj}\nendobj\n",i+1).as_bytes());
+  }
+  let xref=bytes.len();bytes.extend_from_slice(b"xref\n0 4\n0000000000 65535 f \n");
+  for offset in offsets{bytes.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());}
+  bytes.extend_from_slice(format!("trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+  let pdf=CapturedPdf{mime:"application/pdf".into(),sha256:hex::encode(Sha256::digest(&bytes)),data_base64:base64::engine::general_purpose::STANDARD.encode(&bytes)};
+  let mut req=request(&scope,ID);req.url=Some("https://ieeexplore.ieee.org/document/1234?opaque=PRIVATE_URL".into());req.html=None;req.selection=None;
+  req.pdf=Some(pdf.clone());req.metadata=json!({"title":"Synthetic IEEE paper","DOI":"10.1234/owned","provider_pdf_source":"owner_selected_file"});
+  for (url,doi) in [
+   ("https://ieeexplore.ieee.org/document/1234","10.1234/other"),
+   ("https://kns.cnki.net/detail/detail.aspx?dbcode=CJFQ&filename=DEMO","10.1234/owned"),
+   ("https://example.invalid/article","10.1234/owned"),
+   ("https://ieeexplore.ieee.org/paper.pdf","10.1234/owned"),
+   ("https://ieeexplore.ieee.org/document/1234",""),
+  ]{
+   let mut bad=req.clone();bad.url=Some(url.into());bad.metadata["DOI"]=json!(doi);
+   let denied=post(port,TOKEN,bad);assert!(next(&service)?.execute(&mut owner).is_err());assert_eq!(denied.join().unwrap().0,422);
+   assert!(owner.list()?.is_empty());let _=ready_get(port,TOKEN,"/v1/status")?;
+  }
+  let mut bad=req.clone();bad.expected_capture_scope=Some("b".repeat(64));
+  assert_eq!(post(port,TOKEN,bad).join().unwrap().0,409);let _=ready_get(port,TOKEN,"/v1/status")?;
+  assert_eq!(post(port,NEW_TOKEN,req.clone()).join().unwrap().0,401);let _=ready_get(port,TOKEN,"/v1/status")?;
+  let admitted=post(port,TOKEN,req.clone());assert_eq!(next(&service)?.execute(&mut owner)?,ID);assert_eq!(admitted.join().unwrap().0,201);
+  let before=owner.load(ID)?;assert_eq!(before.metadata.doi.as_deref(),Some("10.1234/owned"));
+  assert_eq!(before.metadata.url.as_deref(),Some("https://ieeexplore.ieee.org/document/1234"));
+  assert!(!serde_json::to_string(&before)?.contains("PRIVATE_URL"));
+  assert_eq!(before.attachments.len(),1);let attachment=&before.attachments[0];assert_eq!(attachment.sha256,pdf.sha256);
+  assert_eq!(fs::read(owner.unit_path(ID)?.join(&attachment.relative_path))?,bytes);
+  assert_eq!(owner.collection_members(&selected)?.len(),1);assert!(owner.collection_members(&other)?.is_empty());
+  assert_eq!(owner.load_revision(ID,1)?.metadata.collections,before.metadata.collections);
+  let _=ready_get(port,TOKEN,"/v1/status")?;
+  let replay=post(port,TOKEN,req.clone());assert_eq!(next(&service)?.execute(&mut owner)?,ID);assert_eq!(replay.join().unwrap().0,201);
+  let _=ready_get(port,TOKEN,"/v1/status")?;
+  let mut duplicate=req.clone();duplicate.operation_id=Some("8d2eb0c8-82fc-4509-b0ab-51631c7fb803".into());
+  let denied=post(port,TOKEN,duplicate);assert!(next(&service)?.execute(&mut owner).is_err());assert_eq!(denied.join().unwrap().0,422);
+  assert_eq!(owner.load(ID)?,before);owner.verify_unit(ID)?;
+  service.stop();finished(&service)?;
+  // Changing organization after the result-bound review rejects a new
+  // otherwise valid captured article before the first immutable unit commit.
+  let target=CaptureCollectionTarget::review_ieee_result(&owner,rev,None,wrong)?;
+  let second=OwnerConnector::start_with_collection(owner.root(),port,NEW_TOKEN,Some(target))?;
+  let info=ready_get(port,NEW_TOKEN,"/v1/status")?.1;
+  assert!(info["capture_collection"].is_null());assert_eq!(info["capture_expected_doi"],"10.1234/other");
+  assert_eq!(post(port,TOKEN,req.clone()).join().unwrap().0,401);let _=ready_get(port,NEW_TOKEN,"/v1/status")?;
+  assert_eq!(post(port,NEW_TOKEN,req.clone()).join().unwrap().0,409);let _=ready_get(port,NEW_TOKEN,"/v1/status")?;
+  owner.create_collection(rev,"New organization",None)?;
+  let mut fresh=req;fresh.expected_capture_scope=Some(second.scope().to_owned());fresh.operation_id=Some("8d2eb0c8-82fc-4509-b0ab-51631c7fb803".into());fresh.url=Some("https://ieeexplore.ieee.org/document/5678".into());fresh.metadata["DOI"]=json!("10.1234/other");
+  let denied=post(port,NEW_TOKEN,fresh);assert!(next(&second)?.execute(&mut owner).is_err());assert_eq!(denied.join().unwrap().0,422);
+  assert_eq!(owner.list()?.len(),1);assert_eq!(owner.load(ID)?,before);assert!(owner.collection_members(&other)?.is_empty());second.stop();finished(&second)?;
+  Ok(())
  }
  fn raw(port:u16,request:&str)->Result<String>{let mut s=TcpStream::connect((std::net::Ipv4Addr::LOCALHOST,port))?;s.set_read_timeout(Some(Duration::from_secs(2)))?;s.write_all(request.as_bytes())?;let mut data=String::new();let _=s.read_to_string(&mut data);Ok(data)}
  #[test]fn strict_framing_and_slow_body_stop_releases_listener()->Result<()>{
