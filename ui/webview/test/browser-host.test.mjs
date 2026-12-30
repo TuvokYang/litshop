@@ -1,7 +1,7 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
 import {readFile} from 'node:fs/promises';
-import {BrowserReadHost} from '../dist/browser-host.js';
+import {BrowserReadHost,parsePreviewSelection,refreshedStylesheet} from '../dist/browser-host.js';
 import {formatBalance,toolbarStatistics,progressLabels} from '../dist/contracts.js';
 const id='321e1794-9eeb-4f19-b41a-1aa1ac00c498';
 const taskId='321e1794-9eeb-4f19-b41a-1aa1ac00c499';
@@ -43,4 +43,18 @@ test('default browser fetch retains its native global receiver',async()=>{
 test('progress terminology preserves elapsed vs work and uses the requested heading',()=>{
  assert.deepEqual([progressLabels().table,progressLabels().elapsed,progressLabels().work],['进度表','历时','工作时间']);
  assert.deepEqual([progressLabels('en-US').table,progressLabels('en-US').elapsed,progressLabels('en-US').work],['Progress table','Elapsed','Work time']);
+});
+
+test('hot reload retains only opaque selection identities and fixed revision-qualified styles',async()=>{
+ assert.deepEqual(parsePreviewSelection({mode:'library',itemId:id}),{mode:'library',itemId:id});
+ assert.deepEqual(parsePreviewSelection({mode:'research',projectId:id,taskId}),{mode:'research',projectId:id,taskId});
+ for(const raw of [{mode:'research',taskId},{mode:'library',itemId:'C:/private'},{mode:'library',itemId:id,metadata:{title:'private'}},{mode:'research',projectId:id,workspace:'/host/path'},{mode:'research',projectId:id,generation:'2'}])assert.equal(parsePreviewSelection(raw),undefined);
+ const rev='a'.repeat(64),base='http://127.0.0.1:4174/browser.html';
+ assert.equal(refreshedStylesheet('gallery.css',base,rev),'http://127.0.0.1:4174/gallery.css?v='+rev);
+ assert.equal(refreshedStylesheet('research.css?v='+'b'.repeat(64),base,rev),'http://127.0.0.1:4174/research.css?v='+rev);
+ for(const href of ['https://other.example/gallery.css','../else/gallery.css','file:///tmp/gallery.css','index.js','gallery.css?external=1','gallery.css#x'])assert.equal(refreshedStylesheet(href,base,rev),undefined);
+ assert.equal(refreshedStylesheet('gallery.css',base,'bad'),undefined);
+ const host=new BrowserReadHost(async(url,options)=>{assert.equal(url,'/api/preview/assets-version');assert.equal(options.headers['X-Litshop-Preview'],'1');assert.equal(options.cache,'no-store');return Response.json({version:1,cssRevision:rev,jsRevision:'b'.repeat(64)})});
+ assert.deepEqual(await host.assetsVersion(),{version:1,cssRevision:rev,jsRevision:'b'.repeat(64)});
+ await assert.rejects(()=>new BrowserReadHost(async()=>Response.json({version:1,cssRevision:'bad',jsRevision:rev})).assetsVersion());
 });

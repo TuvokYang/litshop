@@ -129,3 +129,17 @@ non-actionable text; viewer controls stay in the actual viewer header.
 Top-level conversation statistics are actual cumulative rounds and tool calls
 and optional actual current-turn TPS. Never substitute average TPS for current
 speed. The separate latest recorded turn keeps its own stats scope.
+
+## Actual-browser development hot reload
+The browser bridge may advertise its atomic built asset snapshot via fixed
+`GET /api/preview/assets-version` with the existing preview header. Both
+`cssRevision` and `jsRevision` are lowercase SHA-256 hex. The client polls only
+while visible and no actual selection request is in progress. CSS-only change
+loads all four existing same-origin stylesheet links using the exact revision
+query, then swaps them in one turn, preserving DOM, scroll, draft and selection.
+JavaScript/assets change reloads the page. Only the current opaque project,
+task or item UUID and navigation mode are retained in tab-local sessionStorage;
+no metadata, transcript, generation, content, paths or credentials. On reload
+the real list and current generation/revision are fetched anew before selecting
+an exact matching ID. No unavailable/missing item is silently rebound by title.
+If no asset endpoint exists, the normal real backend remains usable.
