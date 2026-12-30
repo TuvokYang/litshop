@@ -231,6 +231,8 @@ pub struct StudyDashboard {
     pub schedule: StudySnapshot,
     pub timelines: BTreeMap<String, TaskTimeline>,
     pub todos: Vec<StudyTodo>,
+    #[serde(default,skip_serializing_if="BTreeMap::is_empty")]
+    pub task_summaries: BTreeMap<String,crate::task_summary::TaskSummary>,
 }
 impl StudyDashboard {
     /// Exact active checklist fraction; no organizational child/task substitutes.
@@ -455,6 +457,10 @@ enum Action {
         id:String, task:String, expected_task:u64, run:Option<String>,
         expected:u64, title:String, reason:String,
     },
+    SummaryCommit {
+        id:String,
+        summary:crate::task_summary::TaskSummary,
+    },
     Checkpoint {
         id: String,
         expected: u64,
@@ -482,6 +488,7 @@ impl Action {
             Self::TodoStatus{task,..}=>(Some(task),"todo_status"),
             Self::TodoRename{task,..}=>(Some(task),"todo_rename"),
             Self::Checkpoint { id, .. } => (Some(id), "checkpoint"),
+            Self::SummaryCommit{id,..}=>(Some(id),"summary_commit"),
         }
     }
 }
@@ -496,6 +503,9 @@ struct TaskRecord {
     last_checkpoint: Option<u64>,
     timeline: TaskTimeline,
     lifecycle_next:u32,
+    summary_source_revision:u64,
+    summary_reports:Vec<String>,
+    summary:Option<crate::task_summary::TaskSummary>,
     // Legacy journals allowed checklist edits after successful completion.
     // Replaying them must preserve bytes/history, but their old success may
     // no longer authorize new work until an explicit retry and later success.
@@ -719,7 +729,10 @@ impl Projection {
     }
     fn dashboard(&self) -> StudyDashboard {
         StudyDashboard { schedule:self.snapshot(), timelines:self.tasks.iter().map(|(id,record)|(id.clone(),record.timeline.clone())).collect(),
-            todos:{let mut v=self.todos.values().cloned().collect::<Vec<_>>();v.sort_by_key(|t|(t.created_ms,t.id.clone()));v} }
+            todos:{let mut v=self.todos.values().cloned().collect::<Vec<_>>();v.sort_by_key(|t|(t.created_ms,t.id.clone()));v},
+            task_summaries:self.tasks.iter().filter_map(|(id,r)|r.summary.as_ref().filter(|summary|
+                summary.source.attempt_id==r.timeline.last_run&&r.task.status!=TaskStatus::Invalidated).map(|s|(id.clone(),s.clone()))).collect() }
+
     }
     fn observe_time(&mut self, action:&Action,time:u64) {
         match action{
@@ -738,6 +751,10 @@ impl Projection {
         }
         let (id,_)=action.parts();
         let Some(record)=id.and_then(|id|self.tasks.get_mut(id)) else{return;};
+        if matches!(action,Action::SummaryCommit{..}){
+            if let Some(summary)=record.summary.as_mut(){summary.committed_at_ms=time;}
+            return;
+        }
         let t=&mut record.timeline;
         t.updated_ms=time;
         match action {
@@ -832,6 +849,9 @@ impl Projection {
                         last_checkpoint: None,
                         timeline: TaskTimeline::default(),
                         lifecycle_next:0,
+                        summary_source_revision:0,
+                        summary_reports:Vec::new(),
+                        summary:None,
                         checklist_changed_after_success:false,
                     },
                 );
@@ -1034,6 +1054,18 @@ impl Projection {
                     .context("checkpoint count overflow")?;
                 record.last_checkpoint = Some(seq);
             }
+            Action::SummaryCommit{id,summary}=>{
+                summary.validate()?;
+                let record=self.task(id)?;
+                ensure!(crate::task_summary::eligible(record.task.status)&&summary.committed_at_ms==0
+                    &&summary.source.task_id==*id&&summary.source.task_revision==record.task.revision
+                    &&summary.source.source_revision==record.summary_source_revision
+                    &&summary.source.attempt_id==record.timeline.last_run,
+                    "task summary source changed");
+                ensure!(record.summary.as_ref().is_none_or(|s|s.source.source_revision<summary.source.source_revision),
+                    "duplicate or obsolete task summary");
+                self.tasks.get_mut(id).expect("checked task").summary=Some(summary.clone());
+            },
             Action::Recover { id, run } => {
                 self.attempt(id, run)?;
                 self.update(id, seq, |r| {
@@ -1042,10 +1074,40 @@ impl Projection {
                 });
             }
         }
+        // Summary commits are derived output, not a new summary signal
+        // and not a dependency/result or task-revision mutation.
+        if !matches!(action,Action::SummaryCommit{..}|Action::Lifecycle{event:
+            crate::lifecycle_tools::LifecycleEvent::Question{..}|crate::lifecycle_tools::LifecycleEvent::Answer{..}
+            |crate::lifecycle_tools::LifecycleEvent::QuestionDenied{..}|crate::lifecycle_tools::LifecycleEvent::QuestionInterrupted{..},..}) {
+            if let Some(record)=action.parts().0.and_then(|id|self.tasks.get_mut(id)){
+                record.summary_source_revision=seq;
+                let report=match action{
+                    Action::Retry{..}|Action::Claim{..}=>{record.summary_reports.clear();None},
+                    Action::Checkpoint{spec,..}=>Some(spec.narrative.as_str()),
+                    Action::Finish{output,..}=>Some(output.as_str()),
+                    Action::Lifecycle{event,..}=>match event{
+                        crate::lifecycle_tools::LifecycleEvent::Phase{report}=>Some(report.report.as_str()),
+                        crate::lifecycle_tools::LifecycleEvent::Completion{report}=>Some(report.report.as_str()),
+                        _=>None,
+                    },
+                    _=>None,
+                };
+                if let Some(report)=report{
+                    if record.summary_reports.len()==4{record.summary_reports.remove(0);}
+                    record.summary_reports.push(summary_excerpt(report,768));
+                }
+            }
+        }
         self.revision = seq;
         Ok(())
     }
 }
+fn summary_excerpt(text:&str, max:usize)->String{
+    let mut end=text.len().min(max);
+    while !text.is_char_boundary(end){end-=1;}
+    text[..end].chars().filter(|c|!c.is_control()||*c=='\n').collect()
+}
+
 
 fn millis() -> Result<u64> {
     Ok(SystemTime::now()
@@ -1710,6 +1772,44 @@ impl StudyStore {
             Err(error) => Err(error),
         }
     }
+    /// Snapshot only this task's committed progress; no other task transcript,
+    /// prompts, full source documents, credentials or tool payloads.
+    pub fn summary_input(&self,project:&StudyProject,expected:&ProjectSnapshot,task:&str)
+        ->Result<Option<crate::task_summary::SummaryInput>>{
+        use crate::task_summary::{SummaryInput,SummarySource,SummaryStats,SummaryTodo};
+        self.healthy()?;
+        ensure!(self.root==project.root().join("schedule"),"summary project changed");
+        project.try_with_reviewed_snapshot(expected,||{
+            let r=self.state.task(task)?;
+            if !crate::task_summary::eligible(r.task.status)||r.timeline.last_run.is_none(){return Ok(None)}
+            let mut todos=self.state.todos.values().filter(|t|t.task_id==task&&t.status!=TodoStatus::Invalidated).collect::<Vec<_>>();
+            let done=todos.iter().filter(|t|t.status==TodoStatus::Done).count();
+            let count=todos.len();todos.sort_by_key(|t|(t.status==TodoStatus::Done,t.updated_ms));
+            let todo_projection=todos.into_iter().take(12).map(|t|SummaryTodo{title:summary_excerpt(&t.title,128),status:t.status}).collect();
+            Ok(Some(SummaryInput{
+                source:SummarySource{project_id:expected.id.clone(),project_generation:expected.generation,
+                    task_id:task.into(),task_revision:r.task.revision,source_revision:r.summary_source_revision,
+                    attempt_id:r.timeline.last_run.clone()},
+                authored_title:summary_excerpt(&r.task.title,128),status:r.task.status,recent_reports:r.summary_reports.clone(),todos:todo_projection,
+                stats:SummaryStats{todos_total:count,todos_done:done,checkpoint_count:r.checkpoints,attempt_count:r.timeline.attempt_count,
+                    started_ms:r.timeline.started_ms,ended_ms:r.timeline.ended_ms},
+            }))
+        })
+    }
+    pub fn task_summary(&self,task:&str)->Result<Option<crate::task_summary::TaskSummary>>{
+        self.healthy()?;let r=self.state.task(task)?;
+        Ok(r.summary.as_ref().filter(|s|s.source.attempt_id==r.timeline.last_run&&r.task.status!=TaskStatus::Invalidated).cloned())
+    }
+    /// Commit via existing hash-chained SQLite writer. Caller revalidates
+    /// selected profile, consent and session authority at the transaction fence.
+    pub fn commit_task_summary(&mut self,project:&StudyProject,expected:&ProjectSnapshot,candidate:crate::task_summary::SummaryCandidate,
+        guard:&dyn Fn()->bool)->Result<()>{
+        let summary=candidate.into_summary();
+        ensure!(self.root==project.root().join("schedule")&&summary.source.project_id==expected.id
+            &&summary.source.project_generation==expected.generation,"summary project changed");
+        project.try_with_reviewed_snapshot(expected,||self.append_guarded(vec![Action::SummaryCommit{id:summary.source.task_id.clone(),summary}],guard))
+    }
+
     pub fn history(&self, after: u64, limit: usize) -> Result<Vec<StudyEvent>> {
         self.healthy()?;
         read_history(&self.connection, &self.head, after, limit)

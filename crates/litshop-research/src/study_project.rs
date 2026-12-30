@@ -247,6 +247,9 @@ pub struct StudySnapshot {
     /// checksum. Retired roles remain for historical identity.
     #[serde(default,skip_serializing_if="Vec::is_empty")]
     pub agent_bindings: Vec<StudyAgentBinding>,
+    /// Absent in legacy project envelopes; no summary provider is implicit.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub summary_settings:Option<crate::task_summary::TaskSummarySettings>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -381,6 +384,7 @@ fn validate_state(state: &StudySnapshot) -> Result<()> {
         state.generation > 0 && state.references.len() <= MAX_PROJECT_REFERENCES,
         "invalid project generation or reference count"
     );
+    if let Some(settings)=&state.summary_settings{settings.validate()?;}
     ensure!(state.agent_bindings.len()<=256&&state.agent_bindings.iter().filter(|b|!b.retired).count()<=64,"study agent limit exceeded");
     let mut agent_ids=BTreeSet::new();let mut active_names=BTreeSet::new();let mut defaults=BTreeSet::new();
     for binding in &state.agent_bindings{
@@ -832,6 +836,7 @@ impl StudyProject {
             generation: 1,
             references: Vec::new(),
             agent_bindings: Vec::new(),
+            summary_settings:None,
         };
         project.publish(&state, None)?;
         Ok(project)
@@ -1120,6 +1125,13 @@ impl StudyProject {
         state.generation = next;
         self.publish(&state, Some(previous))?;
         Ok(state)
+    }
+
+    /// Persist only the explicitly selected summary profile and interval.
+    /// A saved choice is not authorization to launch an unrestricted ACP agent.
+    pub fn save_summary_settings(&self,expected_generation:u64,settings:Option<crate::task_summary::TaskSummarySettings>)->Result<StudySnapshot>{
+        if let Some(settings)=&settings{settings.validate()?;}
+        self.mutate(expected_generation,|state,_|{state.summary_settings=settings;Ok(())})
     }
 
     pub fn update_metadata(
