@@ -263,6 +263,22 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn stable_pages_skip_previously_read_rows_when_another_chat_is_added()->Result<()> {
+        let d=tempfile::tempdir()?;let p=project(&d.path().join("project"));
+        let mut db=ChatCatalog::open(&d.path().join("catalog.db"))?;
+        let mut ids=Vec::new();
+        for _ in 0..4 {let id=ChatCatalog::new_id();db.insert(&id,&p,&ChatBody::default())?;ids.push(id);}
+        let (first,cursor)=db.list_project_page(&p,None,2)?;
+        assert_eq!(first.iter().map(|r|&r.id).collect::<Vec<_>>(),vec![&ids[3],&ids[2]]);
+        db.insert(&ChatCatalog::new_id(),&p,&ChatBody::default())?;
+        let (older,end)=db.list_project_page(&p,cursor,2)?;
+        assert_eq!(older.iter().map(|r|&r.id).collect::<Vec<_>>(),vec![&ids[1],&ids[0]]);
+        assert!(end.is_none());
+        let copied=ChatProject{root:d.path().join("copy"),..p};
+        assert!(db.list_project(&copied)?.is_empty());
+        Ok(())
+    }
+    #[test]
     fn drafts_keep_identity_but_live_windows_and_stale_moves_do_not_share_authority()->Result<()> {
         let d=tempfile::tempdir()?;let path=d.path().join("catalog.db");
         let a=project(&d.path().join("A"));let b=project(&d.path().join("B"));
