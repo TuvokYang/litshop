@@ -225,7 +225,8 @@ fn queue_proof(){
                 if text=="abnormal-fixture"{
                     emit(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"max_tokens"}}));continue;
                 }
-                emit(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"queue-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":format!("ACK:{text}")}}}}));
+                let response=match text{"xml-queued"=>r#"<tool_call name="get_item" id="read-1"><arguments>{&quot;id&quot;:&quot;entry&quot;}</arguments></tool_call>"#.into(),s if s.starts_with("<tool_result")=>"XML final".into(),other=>format!("ACK:{other}")};
+                emit(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"queue-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":response}}}}));
                 emit(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"queue-session","update":{"sessionUpdate":"usage_update","used":11,"size":100}}}));
                 emit(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}));
             },

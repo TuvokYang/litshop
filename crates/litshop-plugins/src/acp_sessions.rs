@@ -352,6 +352,7 @@ pub struct SessionStatus{
 pub struct SessionUpdate{pub local_id:String,pub turn:Option<u64>,pub event:AcpEvent}
 #[path="session_logical.rs"] mod session_logical;
 use session_logical::SessionLoop;
+pub use session_logical::XmlExecution;
 use crate::agent_loop::{LoopEvent,LoopEffect,LoopPermit,LoopPhase,ProviderEnd,ToolResult,TerminalReason};
 use crate::research_xml::XmlToolCall;
 struct State{
@@ -1134,6 +1135,7 @@ impl SessionManager{
         scope.validate()?;
         let entry=self.entries.get(id).context("unknown conversation")?;let mut s=entry.shared.lock().unwrap();
         ensure!(matches!(s.status.phase,SessionPhase::Ready|SessionPhase::Running),"session not attached");
+        if let Some(t)=&s.transcript_scope{ensure!(t.project_id==scope.project_id&&t.project_revision==scope.project_revision&&t.task_id==scope.task_id,"Queue and conversation project scopes differ");}
         let owner=s.queue_owner(scope)?;
         if let Some(q)=&s.queue{ensure!(q.current_owner(&owner),"queue authority changed");return Ok(());}
         s.queue=Some(QueueStore::open(root,owner)?);s.runtime_changed();Ok(())

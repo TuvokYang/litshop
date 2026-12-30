@@ -13,12 +13,13 @@ pub(super) struct SessionLoop {
     review:Option<(ReviewToken,XmlToolCall)>,
     disclosure:Option<(ReviewToken,String)>,
     receipt:Option<LoopTerminal>,
+    awaiting_worker:bool,
 }
 impl SessionLoop {
     pub(super) fn new(catalog:Option<(BTreeSet<String>,bool)>,native:Option<BTreeSet<String>>,live:Option<Arc<dyn Fn()->bool+Send+Sync>>)->Self{
         let protocol=if native.is_some(){LoopProtocol::Native}else{LoopProtocol::Xml};
         let catalog=native.map(|n|{let required=n.contains("complete");(n,required)}).or(catalog);
-        Self{protocol,catalog,live,machine:None,provider:None,review:None,disclosure:None,receipt:None}
+        Self{protocol,catalog,live,machine:None,provider:None,review:None,disclosure:None,receipt:None,awaiting_worker:false}
     }
     pub(super) fn enabled(&self)->bool{self.catalog.is_some()}
     pub(super) fn authorized(&self)->bool{self.live.as_ref().is_none_or(|g|g())}
@@ -33,7 +34,7 @@ impl SessionLoop {
             match e{
                 LoopEffect::DispatchProvider{turn,permit:p,..}=>{self.provider=Some((turn,p));self.disclosure=None;}
                 LoopEffect::ReviewXmlTool{ticket,call}=>{self.provider=None;self.review=Some((ticket,call));}
-                LoopEffect::ExecuteXmlTool{permit:p,..}=>{self.review=None;permit=Some(p);}
+                LoopEffect::ExecuteXmlTool{permit:p,..}=>{self.review=None;self.awaiting_worker=true;permit=Some(p);}
                 LoopEffect::ReviewXmlResult{ticket,wire,..}=>{self.disclosure=Some((ticket,wire));}
                 LoopEffect::Terminal(t)=>{self.receipt=Some(t);self.review=None;self.disclosure=None;self.provider=None;}
                 LoopEffect::PauseQueue|LoopEffect::StopWorker=>{self.provider=None;self.review=None;self.disclosure=None;}
@@ -81,7 +82,9 @@ impl SessionLoop {
     }
     pub(super) fn stop(&mut self){if self.enabled(){let _=self.apply(LoopEvent::Stop);}}
     pub(super) fn session_ended(&mut self){
+        let awaiting_xml=self.awaiting_worker;
         self.stop();
+        if awaiting_xml{return;}
         // Never label a detached XML worker as proven stopped/successful. Its
         // permit is invalid now; Uncertain prevents redispatch even on reopen.
         if self.machine.as_ref().is_some_and(|m|m.phase()==LoopPhase::Stopping){let _=self.apply(LoopEvent::StopAcknowledged{uncertain:true});}
@@ -92,26 +95,14 @@ impl SessionManager{
         let s=self.entries.get(id)?.shared.lock().ok()?;
         let(t,c)=s.logical.review.as_ref()?;(t.turn()==turn).then(||c.clone())
     }
-    pub fn xml_authorize_tool(&self,id:&str,call:&XmlToolCall)->Result<LoopPermit>{
+    pub fn xml_authorize_tool(&self,id:&str,call:&XmlToolCall)->Result<XmlExecution>{
         let entry=self.entries.get(id).context("Unknown conversation")?;
         let mut s=entry.shared.lock().unwrap();
         ensure!(s.runtime_idle()&&s.logical.authorized()&&s.logical.config_current(s.status.config_revision),"XML authority changed");
         let(ticket,expected)=s.logical.review.as_ref().context("No XML tool pending")?;
         ensure!(expected==call,"XML call changed");
         let t=ticket.clone();let result=s.logical.apply(LoopEvent::DecideXmlTool{ticket:t,approved:true});
-        s.publish_logical();let permit=result?.context("XML tool not admitted")?;permit.claim_tool(call)?;Ok(permit)
-    }
-    pub fn xml_tool_result(&self,id:&str,permit:&LoopPermit,result:ToolResult)->Result<Option<String>>{
-        let entry=self.entries.get(id).context("Unknown conversation")?;
-        let mut s=entry.shared.lock().unwrap();
-        if !s.logical.authorized()||!s.logical.config_current(s.status.config_revision){let _=s.logical.apply(LoopEvent::AuthorityRevoked);}
-        let result=s.logical.apply(LoopEvent::XmlResult{ticket:permit.token().clone(),result});
-        if s.logical.machine.as_ref().is_some_and(|m|m.phase()==LoopPhase::Stopping){
-            // This API receives a returned tool-worker result, not a cancel-button event.
-            let _=s.logical.apply(LoopEvent::StopAcknowledged{uncertain:true});
-        }
-        s.publish_logical();result?;
-        Ok(s.logical.disclosure.as_ref().map(|(_,wire)|wire.clone()))
+        s.publish_logical();let permit=result?.context("XML tool not admitted")?;permit.claim_tool(call)?;Ok(XmlExecution{permit,state:entry.shared.clone(),returned:false})
     }
     pub fn send_xml_continuation(&self,id:&str,turn:u64,wire:&str,visible:String,approved:bool)->Result<u64>{
         ensure!(approved&&!visible.trim().is_empty()&&visible.len()<=MAX_PROMPT&&wire.len()<=MAX_PROMPT,"Explicit bounded result disclosure required");
@@ -148,5 +139,35 @@ impl crate::acp::NativeLoopHost for NativeHost{
     fn sent(&self,p:&LoopPermit)->Result<()>{
         let arc=self.0.upgrade().context("Session removed")?;let mut s=arc.lock().unwrap();
         s.logical.apply(LoopEvent::NativeReplyAcknowledged{ticket:p.token().clone()})?;Ok(())
+    }
+}
+
+/// The exact effect follows the worker, not its view: record a completion or
+/// uncertainty even if the dialog closes or its response channel is dropped.
+pub struct XmlExecution{permit:LoopPermit,state:Arc<Mutex<State>>,returned:bool}
+impl XmlExecution{
+    pub fn guard(&self)->LoopPermit{self.permit.clone()}
+    pub fn finish(mut self,result:ToolResult)->Result<Option<String>>{
+        self.returned=true;
+        let mut s=self.state.lock().unwrap();s.logical.awaiting_worker=false;
+        if !s.logical.authorized()||!s.logical.config_current(s.status.config_revision){let _=s.logical.apply(LoopEvent::AuthorityRevoked);}
+        let result=s.logical.apply(LoopEvent::XmlResult{ticket:self.permit.token().clone(),result});
+        if s.logical.machine.as_ref().is_some_and(|m|m.phase()==LoopPhase::Stopping){
+            // This API receives a returned tool-worker result, not a cancel-button event.
+            let _=s.logical.apply(LoopEvent::StopAcknowledged{uncertain:true});
+        }
+        s.publish_logical();result?;
+        Ok(s.logical.disclosure.as_ref().map(|(_,wire)|wire.clone()))
+    }
+}
+impl Drop for XmlExecution{
+    fn drop(&mut self){
+        if self.returned{return;}
+        if let Ok(mut s)=self.state.lock(){
+            s.logical.awaiting_worker=false;
+            let _=s.logical.apply(LoopEvent::XmlResult{ticket:self.permit.token().clone(),result:ToolResult::Uncertain});
+            if s.logical.machine.as_ref().is_some_and(|m|m.phase()==LoopPhase::Stopping){let _=s.logical.apply(LoopEvent::StopAcknowledged{uncertain:true});}
+            s.publish_logical();
+        }
     }
 }
