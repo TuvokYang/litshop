@@ -1115,8 +1115,7 @@ impl AgentWindow {
                 let task_id=task.id.clone();
                 div().flex_1().min_w_0().min_h_0().flex().flex_col().p_3().gap_2()
                     .child(dashboard::render_task_todo(project.dashboard.as_ref().unwrap(),Some(&task_id),state.todo_collapsed,false,Some(project_review::ProjectBinding::from_snapshot(&project.root,&project.snapshot)),cx,|this,cx|{this.project_ui.todo_collapsed=!this.project_ui.todo_collapsed;cx.notify();}))
-                    .child(heading(approval_visible(&task.title)))
-                    .child(div().text_sm().child(approval_visible(&task.prompt)))
+                    .child(dashboard::render_task_prompt_header(task,project.dashboard.as_ref().unwrap(),self.scheduler_ui.statistics_for(&project.root).get(&task.id)))
                     .children(task.last_output.as_ref().map(|output|div().text_sm().child(approval_visible(output))))
                     .child(label_action(true,"study-tree-task-open","check","study.task.board").on_click(cx.listener(move|this,_,window,cx|{
                         this.open_scheduler_board(root.clone(),name.clone(),generation,window,cx);

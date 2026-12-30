@@ -8071,8 +8071,8 @@
     "full": "Append reviewed research checkpoint"
   },
   "agent.tool.todo-list": {
-    "compact": "TODO",
-    "full": "List shared research tasks"
+    "compact": "Progress",
+    "full": "List shared research progress"
   },
   "agent.tool.todo-task": {
     "compact": "Task",
@@ -8095,12 +8095,12 @@
     "full": "Mark research task invalid"
   },
   "research.todo.scope": {
-    "compact": "TODO",
-    "full": "Shared research TODO scope"
+    "compact": "Progress",
+    "full": "Shared research Progress scope"
   },
   "research.todo.action": {
-    "compact": "TODO",
-    "full": "Review shared TODO change"
+    "compact": "Progress",
+    "full": "Review shared Progress change"
   },
   "agent.tool.citation-metadata": {
     "compact": "Citation",
@@ -9150,12 +9150,12 @@
     "compact": "Yes",
     "full": "Confirm merging the current library into the selected target"
   },
-  "study.todo.history": {"compact": "History", "full": "Checklist history"},
+  "study.todo.history": {"compact": "History", "full": "Progress history"},
   "study.todo.history.created": {"compact": "Created", "full": "Created"},
   "study.todo.history.renamed": {"compact": "Renamed", "full": "Renamed"},
   "study.todo.history.completed": {"compact": "Done", "full": "Completed"},
   "study.todo.history.reopened": {"compact": "Reopened", "full": "Reopened"},
-  "study.todo.history.error": {"compact": "Error", "full": "History changed or could not be verified. Close and reopen if the checklist changed."},
+  "study.todo.history.error": {"compact": "Error", "full": "History changed or could not be verified. Close and reopen if the progress table changed."},
   "study.todo.add": {
     "compact": "Add",
     "full": "Add"
@@ -10508,7 +10508,7 @@
   "agent.connection.config": {"compact": "Config", "full": "Agent rejected the configuration. Review its options."},
   "agent.connection.attach": {"compact": "Connect", "full": "Could not open the session. Check the profile and reconnect."},
   "agent.permission.label": {"compact": "Access", "full": "Select tools and reviewed scope"},
-  "agent.permission.auto": {"compact": "Approval", "full": "Automatic approval"},
+  "agent.permission.auto": {"compact": "Auto approval", "full": "Automatic approval"},
   "agent.permission.inside": {"compact": "Inside", "full": "Inside"},
   "agent.permission.outside": {"compact": "Outside", "full": "Outside"},
   "agent.permission.read": {"compact": "Read", "full": "Read"},
@@ -10519,5 +10519,9 @@
   "agent.permission.execute-tip": {"compact": "Sandbox", "full": "Execution requires an available MXC sandbox and separate review. Network needs separate approval."},
   "agent.permission.locked": {"compact": "Locked", "full": "Connected policy is locked. Disconnect and review again to change it."},
   "agent.audio.filename": {"compact": "Audio", "full": "Recording.wav"},
-  "agent.audio.unsupported": {"compact": "Audio", "full": "The Agent has not declared audio input support. Choose an audio-capable Agent before sending."}
+  "agent.audio.unsupported": {"compact": "Audio", "full": "The Agent has not declared audio input support. Choose an audio-capable Agent before sending."},
+  "study.todo.empty": {"compact": "No entries", "full": "No progress entries"},
+  "study.progress.table": {"compact": "Progress", "full": "Progress"},
+  "study.task.work-time": {"compact": "Work", "full": "Working time"},
+  "study.task.wall-time": {"compact": "Elapsed", "full": "Elapsed time"}
 }
