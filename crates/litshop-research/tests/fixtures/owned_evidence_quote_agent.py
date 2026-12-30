@@ -9,7 +9,7 @@ def reply(req,result): emit(dict(id=req["id"],result=result))
 r=read();assert r["method"]=="initialize"
 caps=r["params"]["clientCapabilities"]
 assert caps["_meta"][CAP]=={"version":1} and not caps.get("fs") and not caps.get("terminal")
-reply(r,dict(protocolVersion=1,agentCapabilities={"_meta":{CAP:{"version":1}},sessionCapabilities={"systemPrompt":{}}))
+reply(r,dict(protocolVersion=1,agentCapabilities={"_meta":{CAP:{"version":1}}},sessionCapabilities={"systemPrompt":{}}))
 r=read(); assert r["method"]=="session/new" and r["params"]["mcpServers"]==[]
 defs=r["params"]["_meta"][CAP]["tools"]
 assert {x["name"] for x in defs}=={TOOL,VERIFY}
