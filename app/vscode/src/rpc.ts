@@ -8,7 +8,7 @@ import {
   type ApplicationResponse, type Capabilities, type Frame, type ItemCursor, type ItemPage, type ItemDetail, type ResearchPage,
   type EditableMetadata, type MutationReview, type MutationReceipt, type EventCursor, type CommittedEvents,
   type InspectMetadataRecovery, type RecoveryStatus, type RecoveryReview, type RecoveryOutcome,
-  type ResearchSummary, type ResearchProgressHeader, type ResearchProgressScope, type ResearchProgressPage, type ResearchProgressEventsPage, type CoordinatorProgressPage, type TaskHistoryPage, type CoordinatorHistoryCursor, type ResearchRoleReceipt, type CoordinatorRecordedText, type ResearchProgressSelection, type ResearchProgressCursor,
+  type ResearchSummary, type ResearchProgressHeader, type ResearchProgressScope, type ResearchProgressPage, type ResearchProgressEventsPage, type CoordinatorProgressPage, type CoordinatorHistoryPage, type TaskHistoryPage, type CoordinatorHistoryCursor, type ResearchRoleReceipt, type CoordinatorRecordedText, type ResearchProgressSelection, type ResearchProgressCursor,
 } from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 
 export const MAX_FRAME = 512 * 1024;
@@ -16,7 +16,7 @@ const MAX_ID = BigInt(Number.MAX_SAFE_INTEGER);
 const MAX_PENDING = 16;
 type Method = NonNullable<MessageInitShape<typeof ApplicationRequestSchema>['method']>;
 type Result = ApplicationResponse['result'];
-type ResponseValues = { itemPage:ItemPage; itemDetail:ItemDetail; researchPage:ResearchPage; mutationReview:MutationReview; mutationReceipt:MutationReceipt; completed:object; committedEvents:CommittedEvents; recoveryStatus:RecoveryStatus; recoveryReview:RecoveryReview; recoveryOutcome:RecoveryOutcome; researchProgressOpened:ResearchProgressHeader; researchProgressPage:ResearchProgressPage; researchProgressEventsPage:ResearchProgressEventsPage; coordinatorProgressPage:CoordinatorProgressPage; taskHistoryPage:TaskHistoryPage };
+type ResponseValues = { itemPage:ItemPage; itemDetail:ItemDetail; researchPage:ResearchPage; mutationReview:MutationReview; mutationReceipt:MutationReceipt; completed:object; committedEvents:CommittedEvents; recoveryStatus:RecoveryStatus; recoveryReview:RecoveryReview; recoveryOutcome:RecoveryOutcome; researchProgressOpened:ResearchProgressHeader; researchProgressPage:ResearchProgressPage; researchProgressEventsPage:ResearchProgressEventsPage; coordinatorProgressPage:CoordinatorProgressPage; coordinatorHistoryPage:CoordinatorHistoryPage; taskHistoryPage:TaskHistoryPage };
 export type MetadataInput=MessageInitShape<typeof EditableMetadataSchema>;
 export type ProgressSelectionInput=NonNullable<MessageInitShape<typeof ResearchProgressSelectionSchema>['kind']>;
 export type RecoveryTarget={operationId:string;reviewSha256:string;original?:MutationOperation};
@@ -283,7 +283,7 @@ export class ApplicationClient {
   private recoveryInspection?:{request:Uint8Array;status:RecoveryStatus;wire:Uint8Array};
   private pendingRecovery?:{review:RecoveryReview;wire:Uint8Array;recoveryId:string;stateSha256:string;operationId:string;reviewSha256:string};
   private eventCursor?:EventCursor;
-  private progressViews=new Map<string,{header:ResearchProgressHeader;headerWire:Uint8Array;scope:ResearchProgressScope;scopeWire:Uint8Array;busy:boolean;issued:Map<string,Uint8Array>;attempts:Map<string,bigint>;taskHistory?:{taskId:string;attemptId:string;claimRevision:bigint;next?:Uint8Array;epoch?:string}}>();
+  private progressViews=new Map<string,{header:ResearchProgressHeader;headerWire:Uint8Array;scope:ResearchProgressScope;scopeWire:Uint8Array;busy:boolean;issued:Map<string,Uint8Array>;main?:{conversationId:string;revision:bigint};historyNext?:Uint8Array;attempts:Map<string,bigint>;taskHistory?:{taskId:string;attemptId:string;claimRevision:bigint;next?:Uint8Array;epoch?:string}}>();
   private progressOpening=0;
   private constructor(private readonly child: ChildProcessWithoutNullStreams, private readonly host: HostProbe, private readonly timeout: number) {
     this.exited = new Promise(resolve => child.once('close', () => resolve()));
@@ -324,6 +324,7 @@ export class ApplicationClient {
       const c = r.value;
       demand(c.protocolVersion === 1 && c.libraryRead && !c.eventSubscription && !c.workspaceBridge && !c.agentRuntimeBridge && c.maxFrameBytes === MAX_FRAME && c.maxPage === 64, 'Unsupported application daemon capabilities');
       demand(scope.metadataWrites===true ? c.mutation && c.committedEventPoll && opaque(c.ownerSession) : !c.mutation && !c.committedEventPoll && !c.ownerSession && !c.metadataRecovery, 'Writer capability differs from exact owner-reviewed connection');
+      demand(!c.agentSettingsOwner&&!c.agentSettingsSession&&!c.agentRoleReview,'Owner settings unavailable on ordinary connection');
       demand(!c.researchCoordinatorHistory||!!scope.progressArchiveBase&&c.researchCoordinatorProgress,'Unexpected Coordinator archive capability');
       demand(!c.researchTaskHistory||!!scope.progressArchiveBase&&c.researchProgress,'Unexpected task archive capability');
       demand((!c.researchProgressEvents||c.researchProgress)&&(!c.researchCoordinatorProgress||c.researchProgress)&&(!c.researchProgressCoordinatorEvents||c.researchProgressEvents&&c.researchCoordinatorProgress),'Unsupported research progress event capability');
@@ -339,6 +340,7 @@ export class ApplicationClient {
   get canReadProgress(){return !this.closed&&!!this.caps?.researchProgress;}
   get canReadCoordinatorProgress(){return this.canReadProgress&&!!this.caps?.researchCoordinatorProgress;}
   get canReadTaskHistory(){return this.canReadProgress&&!!this.caps?.researchTaskHistory;}
+  get canReadCoordinatorHistory(){return this.canReadCoordinatorProgress&&!!this.caps?.researchCoordinatorHistory;}
   get canReadCoordinatorEvents(){return this.canReadProgressEvents&&this.canReadCoordinatorProgress&&!!this.caps?.researchProgressCoordinatorEvents;}
   get canReadProgressEvents(){return this.canReadProgress&&!!this.caps?.researchProgressEvents;}
   onClose(callback: () => void) { void this.exited.then(callback); }
@@ -578,7 +580,7 @@ export class ApplicationClient {
       demand(page.scope&&exactBytes(held.scopeWire,toBinary(ResearchProgressScopeSchema,page.scope))&&page.selection===selection&&page.offset===offset&&n<=extent
         &&offset<=page.total&&(offset<page.total||page.total===0)&&end<=page.total&&page.nextOffset===(end<page.total?end:undefined)&&(end>=page.total||n===extent)
         &&(selection===CoordinatorPageKind.CHECKLIST?page.delegations.length===0&&page.total<=256:page.checklist.length===0&&page.total<=4096),'Invalid Coordinator progress page');
-      if(!main){demand(page.total===0&&n===0,'Absent Coordinator has rows');return page;}
+      if(!main){demand(page.total===0&&n===0,'Absent Coordinator has rows');held.main=undefined;held.historyNext=undefined;return page;}
       demand(canonicalUuid(main.conversationId)&&main.revision>0n&&main.revision<=high&&main.updatedMs>0n&&profile(main.profileId)&&main.profileRevision>0n&&role(main.role,true)
         &&[CoordinatorRecordedPhase.RESERVED,CoordinatorRecordedPhase.ACTIVE,CoordinatorRecordedPhase.CLOSED,CoordinatorRecordedPhase.INTERRUPTED].includes(main.recordedPhase)
         &&text(main.title,16,main.revision)&&text(main.summary,128,main.revision)&&main.ownChecklistProgress&&main.ownChecklistProgress.done<=main.ownChecklistProgress.total&&main.ownChecklistProgress.total<=256,'Invalid recorded Coordinator main');
@@ -595,11 +597,33 @@ export class ApplicationClient {
           &&d.sourceRole?.projectGeneration===d.targetRole?.projectGeneration,'Invalid Coordinator delegation provenance');
         ids.add(d.childTaskId);previous=d.sequence;
       }
+      if(held.main?.conversationId!==main.conversationId||held.main.revision!==main.revision){held.main={conversationId:main.conversationId,revision:main.revision};held.historyNext=undefined;}
       return page;
     }catch(e){
       if(e instanceof RpcProblem&&e.code===-32031)throw new RpcProblem('Research progress changed or expired; refresh to open a new snapshot.',e.code);
       if(!(e instanceof RpcProblem&&e.code!==undefined))await this.dispose();throw e;
     }finally{held.busy=false;}
+  }
+  async readCoordinatorHistory(header:ResearchProgressHeader,conversationId:string,mainRevision:bigint,cursor?:CoordinatorHistoryCursor,limit=8):Promise<CoordinatorHistoryPage>{
+    const caps=this.requireProgress(),scope=header.scope,held=scope?this.progressViews.get(scope.viewId):undefined;
+    demand(this.canReadCoordinatorHistory&&held&&held.header===header&&scope&&!held.busy&&held.main?.conversationId===conversationId&&held.main.revision===mainRevision&&exactBytes(held.headerWire,toBinary(ResearchProgressHeaderSchema,header))&&exactBytes(held.scopeWire,toBinary(ResearchProgressScopeSchema,scope)),'Coordinator archive scope was not issued');
+    demand(Number.isInteger(limit)&&limit>=1&&limit<=8&&(!cursor||held.historyNext&&exactBytes(held.historyNext,toBinary(CoordinatorHistoryCursorSchema,cursor))),'Unissued Coordinator history cursor');
+    held.busy=true;held.historyNext=undefined;
+    try{
+      const page=this.expected(await this.request({case:'readCoordinatorHistory',value:{progressSession:caps.researchProgressSession,scope:held.scope,conversationId,expectedMainRevision:mainRevision,cursor,limit}}),'coordinatorHistoryPage');
+      demand(page.scope&&exactBytes(held.scopeWire,toBinary(ResearchProgressScopeSchema,page.scope))&&page.conversationId===conversationId&&page.mainRevision===mainRevision&&[ResearchArchiveAvailability.AVAILABLE,ResearchArchiveAvailability.MISSING,ResearchArchiveAvailability.UNAVAILABLE].includes(page.availability)&&page.totalTurns<=100000&&page.chunks.length<=limit,'Invalid Coordinator archive page');
+      if(page.availability!==ResearchArchiveAvailability.AVAILABLE){demand(!cursor&&!page.totalTurns&&!page.chunks.length&&!page.next,'Invalid unavailable archive page');return page;}
+      let expected={turnIndex:cursor?.turnIndex??0,origin:cursor?.origin??CoordinatorHistoryOrigin.HUMAN,byteOffset:cursor?.byteOffset??0};
+      const same=(a:{turnIndex:number;origin:CoordinatorHistoryOrigin;byteOffset:number},b:{turnIndex:number;origin:CoordinatorHistoryOrigin;byteOffset:number})=>a.turnIndex===b.turnIndex&&a.origin===b.origin&&a.byteOffset===b.byteOffset;
+      for(const c of page.chunks){
+        const bytes=Buffer.byteLength(c.text,'utf8'),terminal=c.endedMs!==undefined,assistant=c.origin===CoordinatorHistoryOrigin.ASSISTANT;
+        demand(same(expected,c)&&c.turnIndex<page.totalTurns&&canonicalUuid(c.sessionEpoch)&&c.turn>0n&&c.projectGeneration>0n&&c.projectGeneration<=held.scope.projectGeneration&&c.startedMs>0n&&(c.endedMs===undefined||c.endedMs>=c.startedMs)&&terminal===(c.outcome!==undefined)&&(!terminal||[ResearchTurnOutcome.COMPLETED,ResearchTurnOutcome.CANCELLED,ResearchTurnOutcome.FAILED,ResearchTurnOutcome.INTERRUPTED].includes(c.outcome!))&&(!assistant||terminal)&&(!c.sourceTruncated||assistant)&&(!c.telemetry||assistant&&c.byteOffset===0&&!!c.telemetry.statistics&&opaque(c.telemetry.receiptId))&&c.profileName.length>0&&Array.from(c.profileName).length<=128&&!/[\u0000-\u001f\u007f]/u.test(c.profileName)&&bytes<=8192&&!c.text.includes('\0')&&(bytes>0||c.messageComplete),'Invalid Coordinator archive chunk');
+        expected=!c.messageComplete?{...expected,byteOffset:expected.byteOffset+bytes}:!assistant&&terminal?{...expected,origin:CoordinatorHistoryOrigin.ASSISTANT,byteOffset:0}:{turnIndex:expected.turnIndex+1,origin:CoordinatorHistoryOrigin.HUMAN,byteOffset:0};
+      }
+      demand(page.next?same(page.next,expected)&&expected.turnIndex<page.totalTurns&&page.chunks.length===limit:expected.turnIndex===page.totalTurns,'Invalid Coordinator archive continuation');
+      if(page.next)held.historyNext=toBinary(CoordinatorHistoryCursorSchema,page.next);
+      return page;
+    }catch(e){if(e instanceof RpcProblem&&e.code===-32031)throw new RpcProblem('Research archive changed or expired; refresh to open a new snapshot.',e.code);if(!(e instanceof RpcProblem&&e.code!==undefined))await this.dispose();throw e;}finally{held.busy=false;}
   }
   /** HUMAN direction means the actual visible task instruction (it is not
    * evidence of direct owner authorship). Only canonical issued attempts. */

@@ -275,11 +275,11 @@ impl Drop for MainCoordinatorSession{
 }
 
 #[cfg(all(test,target_os="linux"))]
-mod tests{
+pub(crate) mod tests{
     use super::*;
     use litshop_plugins::agent_profiles::{ResearchAccess,ResearchTransport};
     use std::thread;
-    const PEER:&str=r#"
+    pub(crate) const PEER:&str=r#"
 import json,sys,os
 session='synthetic-main-coordinator'
 call_number=900

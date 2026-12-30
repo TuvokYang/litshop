@@ -1109,6 +1109,45 @@ mod tests {
             Ok(())
         }
         #[test]
+        fn owner_artifact_preview_actual_receipts_and_static_safe_render() -> Result<()> {
+            use crate::artifact_preview::{ArtifactAction,ArtifactPreviewRequest,ArtifactPreviewScope,OwnerArtifactPreview,StaticArtifactProjection,HtmlBlock};
+            use litshop_plugins::acp::WorkspaceArtifactReceipt;
+            use base64::{engine::general_purpose::STANDARD,Engine};
+            let f=Fixture::new()?;
+            let workspace=f.tool_review(&["read_workspace_file","write_workspace_file"])?.approve(true,|_|Ok(true))?;
+            let project=StudyToolReview::prepare_scope_only(&f.project,"reviewed artifact preview")?.approve(true)?;
+            let lease=Arc::new(ResearchSessionLease::with_workspace(None,Some(project),Some(workspace))?);
+            let svg=r##"<svg xmlns="http://www.w3.org/2000/svg" width="20" height="10"><rect width="20" height="10" fill="#ff0000"/></svg>"##;
+            let mut receipt=WorkspaceArtifactReceipt::from_committed_result("write_workspace_file",&lease.call_tool("write_workspace_file",&write_args("plot.svg","missing","utf8",svg))?).unwrap();
+            let scope=ArtifactPreviewScope{project_id:receipt.project_id.clone(),task_id:receipt.project_id.clone(),view_revision:7};
+            let mut wrong_scope=scope.clone();wrong_scope.task_id=uuid::Uuid::new_v4().to_string();assert!(OwnerArtifactPreview::new(lease.clone(),wrong_scope).is_err());
+            let mut host=OwnerArtifactPreview::new(lease.clone(),scope.clone())?;
+            let artifact=host.publish(receipt.clone())?;assert_eq!(host.publish(receipt.clone())?,artifact);assert_eq!(artifact.file.sha256,receipt.sha256);
+            let request=|artifact,action|ArtifactPreviewRequest{project_id:scope.project_id.clone(),task_id:scope.task_id.clone(),view_revision:scope.view_revision,artifact,action};
+            let doc=host.read(&request(artifact.clone(),ArtifactAction::Preview))?;assert_eq!(doc.source_text,svg);
+            match doc.rendered.unwrap(){StaticArtifactProjection::SvgRaster{width,height,rgba_base64}=>{assert_eq!((width,height),(20,10));assert_eq!(&STANDARD.decode(rgba_base64)?[..4],&[255,0,0,255]);},_=>panic!("expected verified SVG raster")}
+            let mut forged=artifact.clone();forged.document_handle=uuid::Uuid::new_v4().simple().to_string();assert!(host.read(&request(forged,ArtifactAction::Open)).is_err());
+            let mut forged=artifact.clone();forged.file.relative_path="../secret.svg".into();assert!(host.read(&request(forged,ArtifactAction::Open)).is_err());
+            let mut forged=artifact.clone();forged.file.sha256="0".repeat(64);assert!(host.read(&request(forged,ArtifactAction::Open)).is_err());
+            let mut stale=request(artifact.clone(),ArtifactAction::Open);stale.view_revision+=1;assert!(host.read(&stale).is_err());
+            let mut fake=receipt.clone();fake.receipt_id=Uuid::new_v4().to_string();assert!(host.publish(fake).is_err());
+            // The publication parser rejects file/remote URLs before emitting
+            // resource descriptors. The count describes only recognized local
+            // descriptors subsequently omitted from the inert preview, not
+            // raw img tags or already rejected untrusted URLs.
+            let html=r#"<h1>Actual result</h1><p><a href="https://private.invalid">label</a></p><script>SECRET_SCRIPT</script><img src="file:///private/SECRET_IMAGE"><img src="assets/local.svg" alt="Inert diagram">"#;
+            let html_receipt=WorkspaceArtifactReceipt::from_committed_result("write_workspace_file",&lease.call_tool("write_workspace_file",&write_args("report.html","missing","utf8",html))?).unwrap();
+            let html_artifact=host.publish(html_receipt)?;let html_doc=host.read(&request(html_artifact,ArtifactAction::Preview))?;assert_eq!(html_doc.source_text,html);
+            match html_doc.rendered.unwrap(){StaticArtifactProjection::HtmlDocument{blocks,omitted_resources}=>{assert_eq!(omitted_resources,1);assert!(blocks.iter().any(|b|matches!(b,HtmlBlock::Text{text,..} if text=="Actual result")));let projection=serde_json::to_string(&blocks)?;assert!(!projection.contains("private.invalid")&&!projection.contains("SECRET_SCRIPT")&&!projection.contains("SECRET_IMAGE")&&!projection.contains("assets/local.svg"));},_=>panic!("expected inert HTML document")}
+            let unsafe_svg=r#"<svg xmlns="http://www.w3.org/2000/svg" width="10" height="10"><image href="file:///private/secret"/></svg>"#;
+            let unsafe_receipt=WorkspaceArtifactReceipt::from_committed_result("write_workspace_file",&lease.call_tool("write_workspace_file",&write_args("unsafe.svg","missing","utf8",unsafe_svg))?).unwrap();
+            let unsafe_artifact=host.publish(unsafe_receipt)?;let fallback=host.read(&request(unsafe_artifact,ArtifactAction::Preview))?;assert!(fallback.rendered.is_none());assert_eq!(fallback.preview_unavailable,Some(true));assert_eq!(fallback.source_text,unsafe_svg);
+            receipt=WorkspaceArtifactReceipt::from_committed_result("write_workspace_file",&lease.call_tool("write_workspace_file",&write_args("plot.svg",&receipt.sha256,"utf8","new exact source"))?).unwrap();
+            assert!(host.read(&request(artifact,ArtifactAction::Open)).is_err());let current=host.publish(receipt)?;assert_eq!(host.read(&request(current.clone(),ArtifactAction::Open))?.source_text,"new exact source");
+            let mut other=OwnerArtifactPreview::new(lease.clone(),scope.clone())?;assert!(other.read(&request(current.clone(),ArtifactAction::Open)).is_err());other.revoke();lease.revoke()?;assert!(host.read(&request(current,ArtifactAction::Open)).is_err());
+            Ok(())
+        }
+        #[test]
         fn workspace_provider_composite_actual_write_read_delete_restore() -> Result<()> {
             let f = Fixture::new()?;
             let previews = Arc::new(Mutex::new(Vec::<WorkspaceMutationReview>::new()));

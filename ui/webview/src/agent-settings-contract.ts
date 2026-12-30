@@ -1,0 +1,110 @@
+// Standalone owner settings channel. Not a ResearchSnapshot extension and not
+// an authorization grant. Only a trusted local host can supply the capability;
+// the ordinary HTTP progress browser must not create or forward this channel.
+export const agentRoles=['coordinator','executor','verifier','writer','reviewer'] as const;
+export type AgentRole=typeof agentRoles[number];
+export const policyOperations=['read','edit','delete','execute','external','network'] as const;
+export type PolicyOperation=typeof policyOperations[number];
+export const policyModes=['manual','scoped_auto','reviewer'] as const;
+export type PolicyMode=typeof policyModes[number];
+export const settingsModules=['models','skills','workflows','mcp'] as const;
+export type SettingsModule=typeof settingsModules[number];
+export type ResourceModule=Exclude<SettingsModule,'models'>;
+export type ResourceLevel='global'|'workspace'|'task';
+export interface ScopeIdentity {projectId:string;generation:number;workspaceId?:string;taskId?:string;taskRevision?:number}
+export interface AgentProfileRow {
+  id:string;revision:number;name:string;enabled:boolean;roles:AgentRole[];
+  provider?:string;model?:string;thinking?:string;contextBudget?:number;
+  capabilities?:string[];transport?:'native'|'xml'|'both';toolCount?:number;
+  // These are owner-configured preferences, not discovered provider capability.
+  policies?:Partial<Record<Exclude<PolicyOperation,'read'|'network'>,PolicyMode>>;
+}
+// effective is configured availability at this scope; applied is an optional
+// observation of the immutable current prompt snapshot. An unchecked row can
+// still be applied until the host genuinely reassembles after compaction.
+export interface ResourceRow {id:string;revision:number;name:string;level:ResourceLevel;module:ResourceModule;selected:boolean;effective:boolean;applied?:boolean;editable:boolean}
+export interface WorkspacePolicyRow {operation:PolicyOperation;inside:boolean;outside:boolean;insideEditable:boolean;outsideEditable:boolean;effectiveInside?:boolean;effectiveOutside?:boolean;reviewerAvailable?:boolean;mode?:PolicyMode;allowedModes?:PolicyMode[]}
+export interface RoleBindingRow {id:string;revision:number;role:AgentRole;name:string;profileId:string;profileRevision?:number;preferred:boolean;available:boolean}
+export interface SettingsSnapshot {
+  version:1;viewId:string;revision:number;locale:'zh-CN'|'en-US';scope?:ScopeIdentity;
+  profiles?:AgentProfileRow[];roleBindings?:RoleBindingRow[];
+  resources?:ResourceRow[];workspacePolicy?:WorkspacePolicyRow[];
+  // Capability booleans only describe which *review requests* the Local host
+  // can handle. Their presence is not permission to execute an operation.
+  capabilities: {editRoles:boolean;editWorkspacePolicy:boolean;editResource:boolean;reviewPending:boolean;addProfile:boolean;editProfile:boolean;deleteProfile:boolean};
+  pending?:PermissionReview;
+}
+export interface PermissionReview {
+  id:string;revision:number;operation:PolicyOperation;title:string;description?:string;target?:string;scope:'inside'|'outside';options:{id:string;label:string}[];
+}
+export type SettingsCommand=
+ |{kind:'add_profile'}
+ |{kind:'edit_profile'|'delete_profile';profileId:string;profileRevision:number}
+ |{kind:'set_role';profileId:string;profileRevision:number;role:AgentRole;enabled:boolean}
+ |{kind:'set_workspace_policy';operation:PolicyOperation;scope:'inside'|'outside';enabled:boolean}
+ |{kind:'set_policy_mode';operation:PolicyOperation;mode:PolicyMode}
+ |{kind:'set_resource';resourceId:string;resourceRevision:number;level:ResourceLevel;enabled:boolean}
+ |{kind:'answer_permission';reviewId:string;reviewRevision:number;optionId:string};
+export interface SettingsIntent {version:1;type:'agent.settings.review';viewId:string;expectedRevision:number;scope?:ScopeIdentity;requestId:string;command:SettingsCommand}
+export interface AgentSettingsHost {send(intent:SettingsIntent):void}
+const record=(v:unknown):v is Record<string,unknown>=>typeof v==='object'&&v!==null&&!Array.isArray(v);
+const only=(v:unknown,keys:readonly string[]):v is Record<string,unknown>=>record(v)&&Object.keys(v).every(k=>keys.includes(k));
+const text=(v:unknown,max=4096):v is string=>typeof v==='string'&&v.length<=max&&!v.includes('\0');
+const id=(v:unknown):v is string=>typeof v==='string'&&/^[A-Za-z0-9_.:-]{1,128}$/.test(v);
+const pos=(v:unknown):v is number=>typeof v==='number'&&Number.isSafeInteger(v)&&v>0;
+const count=(v:unknown):v is number=>typeof v==='number'&&Number.isSafeInteger(v)&&v>=0;
+const bool=(v:unknown):v is boolean=>typeof v==='boolean';
+const opt=(v:unknown,p:(x:unknown)=>boolean)=>v===undefined||p(v);
+const one=<T extends string>(v:unknown,choices:readonly T[]):v is T=>typeof v==='string'&&(choices as readonly string[]).includes(v);
+const list=(v:unknown,max:number,p:(x:unknown)=>boolean):v is unknown[]=>Array.isArray(v)&&v.length<=max&&v.every(p);
+const unique=(v:unknown[],key:(v:unknown)=>unknown)=>new Set(v.map(key)).size===v.length;
+const rows=(v:unknown,max:number,p:(x:unknown)=>boolean,key:string)=>list(v,max,p)&&unique(v,x=>(x as Record<string,unknown>)[key]);
+const identity=(v:unknown)=>only(v,['projectId','generation','workspaceId','taskId','taskRevision'])&&id(v.projectId)&&pos(v.generation)&&opt(v.workspaceId,id)&&opt(v.taskId,id)&&opt(v.taskRevision,pos)&&((v.taskId===undefined)===(v.taskRevision===undefined));
+const policies=(v:unknown)=>only(v,['edit','delete','execute','external'])&&Object.values(v).every(m=>one(m,policyModes));
+const profile=(v:unknown)=>only(v,['id','revision','name','enabled','roles','provider','model','thinking','contextBudget','capabilities','transport','toolCount','policies'])&&id(v.id)&&pos(v.revision)&&text(v.name,256)&&bool(v.enabled)&&list(v.roles,5,x=>one(x,agentRoles))&&unique(v.roles,x=>x)&&opt(v.provider,x=>text(x,256))&&opt(v.model,x=>text(x,256))&&opt(v.thinking,x=>text(x,128))&&opt(v.contextBudget,pos)&&opt(v.capabilities,x=>list(x,16,y=>text(y,128))&&unique(x,y=>y))&&opt(v.transport,x=>one(x,['native','xml','both']))&&opt(v.toolCount,count)&&opt(v.policies,policies);
+const resource=(v:unknown)=>only(v,['id','revision','name','level','module','selected','effective','applied','editable'])&&id(v.id)&&pos(v.revision)&&text(v.name,256)&&one(v.level,['global','workspace','task'])&&one(v.module,['skills','workflows','mcp'])&&bool(v.selected)&&bool(v.effective)&&opt(v.applied,bool)&&bool(v.editable)&&(!v.effective||v.selected);
+const workspace=(v:unknown)=>only(v,['operation','inside','outside','insideEditable','outsideEditable','effectiveInside','effectiveOutside','reviewerAvailable','mode','allowedModes'])&&one(v.operation,policyOperations)&&['inside','outside','insideEditable','outsideEditable'].every(k=>bool(v[k]))&&['effectiveInside','effectiveOutside','reviewerAvailable'].every(k=>opt(v[k],bool))&&opt(v.mode,x=>one(x,policyModes))&&opt(v.allowedModes,x=>list(x,3,y=>one(y,policyModes))&&unique(x,y=>y))&&(!v.allowedModes||v.mode!==undefined);
+const roleBinding=(v:unknown)=>only(v,['id','revision','role','name','profileId','profileRevision','preferred','available'])&&id(v.id)&&pos(v.revision)&&one(v.role,agentRoles)&&text(v.name,256)&&id(v.profileId)&&opt(v.profileRevision,pos)&&bool(v.preferred)&&bool(v.available)&&(!v.available||v.profileRevision!==undefined);
+const capabilityKeys=['editRoles','editWorkspacePolicy','editResource','reviewPending','addProfile','editProfile','deleteProfile'] as const;
+const pending=(v:unknown)=>only(v,['id','revision','operation','title','description','target','scope','options'])&&id(v.id)&&pos(v.revision)&&one(v.operation,policyOperations)&&text(v.title,256)&&opt(v.description,x=>text(x,4096))&&opt(v.target,x=>text(x,1024))&&one(v.scope,['inside','outside'])&&rows(v.options,8,x=>only(x,['id','label'])&&id(x.id)&&text(x.label,128),'id')&&(v.options as unknown[]).length>0;
+export function decodeAgentSettings(value:unknown,ownerChannel:boolean):SettingsSnapshot|undefined {
+  if(!only(value,['version','viewId','revision','locale','scope','profiles','roleBindings','resources','workspacePolicy','capabilities','pending'])||value.version!==1||!id(value.viewId)||!pos(value.revision)||!one(value.locale,['zh-CN','en-US'])||!opt(value.scope,identity)||!opt(value.profiles,x=>rows(x,64,profile,'id'))||!opt(value.roleBindings,x=>rows(x,256,roleBinding,'id'))||!opt(value.resources,x=>rows(x,1536,resource,'id'))||!opt(value.workspacePolicy,x=>rows(x,6,workspace,'operation'))||!only(value.capabilities,capabilityKeys)||!capabilityKeys.every(k=>bool((value.capabilities as Record<string,unknown>)[k]))||!opt(value.pending,pending))return;
+  const s=value as unknown as SettingsSnapshot,c=s.capabilities;
+  // Even a forged payload with valid fields cannot turn the unprivileged lane
+  // into an owner settings channel. It cannot carry pending private reviews.
+  if(!ownerChannel&&(Object.values(c).some(Boolean)||s.pending||s.profiles||s.roleBindings||s.resources||s.workspacePolicy))return;
+  if(c.reviewPending!==!!s.pending)return;
+  if((s.workspacePolicy||s.roleBindings)&&!s.scope)return;
+  for(const r of s.resources??[]){if(r.level==='workspace'&&!s.scope?.workspaceId||r.level==='task'&&!s.scope?.taskId||r.editable&&!c.editResource)return}
+  for(const r of s.workspacePolicy??[]){if((r.insideEditable||r.outsideEditable||r.allowedModes?.length)&&!c.editWorkspacePolicy)return}
+  return s;
+}
+const sameIdentity=(a:ScopeIdentity|undefined,b:ScopeIdentity|undefined)=>
+  a===undefined?b===undefined:b!==undefined&&a.projectId===b.projectId&&a.generation===b.generation&&a.workspaceId===b.workspaceId&&a.taskId===b.taskId&&a.taskRevision===b.taskRevision;
+/** Exact-current-state intent matcher. Native host still independently
+ * validates view/session identity and current registry/role/workspace scope,
+ * prepares an exact effect, confirms with owner and commits if authorized.
+ * A blocked command can never fall back to a direct network or file API. */
+export function matchSettingsIntent(s:SettingsSnapshot,value:unknown,ownerChannel:boolean):SettingsCommand|undefined {
+  if(!ownerChannel||!only(value,['version','type','viewId','expectedRevision','scope','requestId','command'])||value.version!==1||value.type!=='agent.settings.review'||value.viewId!==s.viewId||value.expectedRevision!==s.revision||!id(value.requestId)||!opt(value.scope,identity)||!sameIdentity(s.scope,value.scope as ScopeIdentity|undefined)||!record(value.command))return;
+  const c=value.command,cap=s.capabilities;
+  if(c.kind==='add_profile'&&cap.addProfile&&only(c,['kind']))return c as SettingsCommand;
+  if(c.kind==='edit_profile'||c.kind==='delete_profile'||c.kind==='set_role'){
+    const p=s.profiles?.find(p=>p.id===c.profileId&&p.revision===c.profileRevision);
+    if(!p)return;
+    if(c.kind==='set_role'){
+      if(cap.editRoles&&only(c,['kind','profileId','profileRevision','role','enabled'])&&one(c.role,agentRoles)&&bool(c.enabled)&&p.roles.includes(c.role)!==c.enabled)return c as SettingsCommand;
+    }else if((c.kind==='edit_profile'?cap.editProfile:cap.deleteProfile)&&only(c,['kind','profileId','profileRevision']))return c as SettingsCommand;
+  }
+  if(c.kind==='set_workspace_policy'&&cap.editWorkspacePolicy&&s.scope?.workspaceId&&only(c,['kind','operation','scope','enabled'])&&one(c.operation,policyOperations)&&one(c.scope,['inside','outside'])&&bool(c.enabled)){
+    const row=s.workspacePolicy?.find(r=>r.operation===c.operation);if(row&&(c.scope==='inside'?row.insideEditable&&row.inside!==c.enabled:row.outsideEditable&&row.outside!==c.enabled))return c as SettingsCommand;
+  }
+  if(c.kind==='set_policy_mode'&&cap.editWorkspacePolicy&&s.scope?.workspaceId&&only(c,['kind','operation','mode'])&&one(c.operation,policyOperations)&&one(c.mode,policyModes)){
+    const mode=c.mode,row=s.workspacePolicy?.find(r=>r.operation===c.operation);if(row?.allowedModes?.includes(mode)&&row.mode!==mode&&(mode!=='reviewer'||row.reviewerAvailable===true))return c as SettingsCommand;
+  }
+  if(c.kind==='set_resource'&&cap.editResource&&only(c,['kind','resourceId','resourceRevision','level','enabled'])&&bool(c.enabled)){
+    const row=s.resources?.find(r=>r.id===c.resourceId&&r.revision===c.resourceRevision&&r.level===c.level);if(row?.editable&&row.selected!==c.enabled)return c as SettingsCommand;
+  }
+  if(c.kind==='answer_permission'&&cap.reviewPending&&only(c,['kind','reviewId','reviewRevision','optionId'])&&s.pending?.id===c.reviewId&&s.pending?.revision===c.reviewRevision&&s.pending?.options.some(o=>o.id===c.optionId))return c as SettingsCommand;
+  return undefined;
+}

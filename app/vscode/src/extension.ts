@@ -6,6 +6,7 @@ import { currentWorkspace, hostProbe } from './host';
 import { editMetadata, editMetadataField, receiptLabel, ReviewDocuments, uncertainReceipt, recoveryActionLabel, recoveryStateLabel } from './metadata_ui';
 import { RecoveryLedger, LEDGER_KEY, scopeFingerprint, proposalFingerprint, unresolved, type LedgerEntry } from './recovery_ledger';
 import {SharedResearchViewProvider} from './research_webview';
+import {NativeAgentSettingsPanel} from './agent_settings_panel';
 import {SharedLibraryInspectorProvider} from './library_inspector_webview';
 import {librarySnapshot,type FieldReview} from './library_inspector_model';
 import {matchLibraryIntent} from '../../../ui/webview/src/library-contracts';
@@ -143,6 +144,7 @@ class Workbench implements vscode.Disposable {
   private library:ReadTree;
   private research:ReadTree;
   private sharedResearch:SharedResearchViewProvider;
+  private nativeAgentSettings:NativeAgentSettingsPanel;
   private libraryInspector:SharedLibraryInspectorProvider;
   private disposables:vscode.Disposable[]=[];
   constructor(context:vscode.ExtensionContext){
@@ -154,14 +156,16 @@ class Workbench implements vscode.Disposable {
     const libView=vscode.window.createTreeView('litshop.library',{treeDataProvider:this.library});
     const studyView=vscode.window.createTreeView('litshop.research',{treeDataProvider:this.research});
     this.sharedResearch=new SharedResearchViewProvider(context.extensionUri,()=>this.client);
+    this.nativeAgentSettings=new NativeAgentSettingsPanel(context.extensionUri);
     const sharedView=vscode.window.registerWebviewViewProvider(SharedResearchViewProvider.viewId,this.sharedResearch,{webviewOptions:{retainContextWhenHidden:false}});
     this.libraryInspector=new SharedLibraryInspectorProvider(context.extensionUri,()=>this.client,()=>this.mayReviewMetadata(),(command,revision)=>this.inspectFieldReview(command,revision));
     const inspector=vscode.window.registerWebviewViewProvider(SharedLibraryInspectorProvider.viewId,this.libraryInspector,{webviewOptions:{retainContextWhenHidden:false}});
-    this.disposables.push(this.library,this.research,libView,studyView,this.reviewDocs,sharedView,this.sharedResearch,inspector,this.libraryInspector);
+    this.disposables.push(this.library,this.research,libView,studyView,this.reviewDocs,sharedView,this.sharedResearch,inspector,this.libraryInspector,this.nativeAgentSettings);
     const handle=(func:()=>unknown)=>()=>Promise.resolve().then(func).catch(e=>report(userError(e)));
     this.disposables.push(
       vscode.commands.registerCommand('litshop.connect',handle(()=>this.connect(false))),
       vscode.commands.registerCommand('litshop.connectWriter',handle(()=>this.connect(true))),
+      vscode.commands.registerCommand('litshop.openAgentSettings',handle(()=>this.nativeAgentSettings.open(this.client&&!this.client.isClosed?this.scope:undefined))),
       vscode.commands.registerCommand('litshop.createItem',handle(()=>this.mutate())),
       vscode.commands.registerCommand('litshop.editItem',(row:unknown)=>row===undefined?report('Choose a current literature item'):this.mutate(row).catch(e=>report(userError(e)))),
       vscode.commands.registerCommand('litshop.revokeWriter',handle(()=>this.revoke())),
@@ -243,10 +247,16 @@ class Workbench implements vscode.Disposable {
         researchBase=await this.pick('Select Litshop research root',false);
         if(!researchBase||controller.signal.aborted)return;
       }
-      const scope:Scope=await canonicalScope({executable,library,researchBase,...(writer?{metadataWrites:true as const}:{})});
+      let progressArchiveBase:string|undefined;
+      if(researchBase){
+        const archiveChoice=await vscode.window.showQuickPick(['Select reviewed history archive','Skip'],{title:'Recorded research history (optional)'});
+        if(archiveChoice===undefined||controller.signal.aborted)return;
+        if(archiveChoice==='Select reviewed history archive'){progressArchiveBase=await this.pick('Select Litshop recorded research archive',false);if(!progressArchiveBase||controller.signal.aborted)return;}
+      }
+      const scope:Scope=await canonicalScope({executable,library,researchBase,...(progressArchiveBase?{progressArchiveBase}:{}),...(writer?{metadataWrites:true as const}:{})});
       const action=writer?'Enable metadata writer':'Connect';
       const review=await vscode.window.showInformationMessage(writer?'Connect with metadata write access?':'Connect to Litshop?',{modal:true,detail:
-        `Executable: ${scope.executable}\nLibrary (${writer?'metadata writer':'read-only'}): ${scope.library}\nResearch (read-only): ${scope.researchBase??'Not selected'}\n\n${writer?'Each creation or edit requires an exact separate review and Commit. No delete, attachment, or workspace write permission is granted.':'Starts one private local read-only daemon.'} No login, network, or Agent execution is granted.`},action);
+        `Executable: ${scope.executable}\nLibrary (${writer?'metadata writer':'read-only'}): ${scope.library}\nResearch (read-only): ${scope.researchBase??'Not selected'}\nHistory archive (read-only): ${scope.progressArchiveBase??'Not selected'}\n\n${writer?'Each creation or edit requires an exact separate review and Commit. No delete, attachment, or workspace write permission is granted.':'Starts one private local read-only daemon.'} No login, network, or Agent execution is granted.`},action);
       if(review!==action||controller.signal.aborted||this.disposed)return;
       const commandIds=await vscode.commands.getCommands(true);
       const host=hostProbe(commandIds,typeof vscode.window.showTextDocument==='function');
@@ -260,7 +270,7 @@ class Workbench implements vscode.Disposable {
       if(client.canWrite){this.scheduleEvents(client);if(!this.ledger.valid)this.warnLedger();}
       client.onClose(()=>{
         if(this.client!==client||this.disposed)return;
-        this.client=undefined;this.scope=undefined;this.stopEvents(); this.refresh();
+        this.nativeAgentSettings.close();this.client=undefined;this.scope=undefined;this.stopEvents(); this.refresh();
         void vscode.commands.executeCommand('setContext','litshop.writer',false);
         void vscode.commands.executeCommand('setContext','litshop.connected',false);
         void vscode.window.showWarningMessage('Litshop disconnected. Connect again to resume.');
@@ -516,7 +526,7 @@ class Workbench implements vscode.Disposable {
     finally{this.operationBusy=false;await vscode.commands.executeCommand('setContext','litshop.writer',false);this.library.reset();void this.libraryInspector.refresh();}
   }
   async disconnect(){
-    this.connectAbort?.abort();
+    this.connectAbort?.abort();this.nativeAgentSettings.close();
     const c=this.client;this.client=undefined;this.scope=undefined;this.stopEvents();this.library.query='';this.refresh();
     await vscode.commands.executeCommand('setContext','litshop.writer',false);
     await this.pendingContext();

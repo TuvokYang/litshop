@@ -312,7 +312,10 @@ test('actual framed project/task/TODO/attempt reads map to shared evidence witho
       assert.equal(initial.canSend,false);assert.equal(initial.canAttach,false);assert.equal(initial.canStop,false);assert.equal(initial.messages.length,0);assert.equal(initial.progress.transcriptAvailable,false);assert.equal(initial.stats,undefined);
       await assert.rejects(async()=>model.selectTask(initial.projectId,initial.revision+1,initial.progress!.tasks![1].id),/stale/);
       await assert.rejects(async()=>model.selectTask(initial.projectId,initial.revision,randomUUID()),/not in the reviewed/);
-      const selected=await model.selectTask(initial.projectId,initial.revision,initial.progress.tasks![1].id);
+      const selectedRow=initial.progress.tasks![1],query={projectId:initial.projectId,generation:project.generation.toString(),revision:initial.revision,taskId:selectedRow.id,taskRevision:selectedRow.taskRevision};
+      const card=await model.inspectTaskCard(query);assert(card);assert.equal(card.taskId,selectedRow.id);assert.equal(card.todos.length,1);assert.equal(card.todos[0].effectiveWork?.measuredMs,33);assert.equal(model.snapshot,initial,'card read retains object identity and project selection');
+      assert.equal(await model.inspectTaskCard({...query,generation:'9999'}),undefined);assert.equal(await model.inspectTaskCard({...query,taskRevision:'9999'}),undefined);assert.equal(await model.inspectTaskCard({...query,taskId:randomUUID()}),undefined);assert.equal(model.snapshot,initial);
+      const selected=await model.selectTask(initial.projectId,initial.revision,initial.progress.tasks![1].id);assert.equal(await model.inspectTaskCard(query),undefined,'task selection is not a board inspection scope');
       assert(selected);assert(decodeHostMessage({version:1,type:'research.snapshot',snapshot:selected}));
       assert.equal(selected.status,'interrupted');assert.equal(selected.role,'verifier');assert.equal(selected.progress?.actualAgent?.name,'Actual profile');assert.equal(selected.progress?.attempts?.length,1);
       assert.equal(selected.todos.length,1);assert.equal(selected.todos[0].effectiveWork?.measuredMs,33);assert.equal(selected.todos[0].elapsedMs,undefined);

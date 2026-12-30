@@ -4,7 +4,7 @@ import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {cpSync,mkdirSync,rmSync} from 'node:fs';
 const here = path.dirname(fileURLToPath(import.meta.url));
-await build({ absWorkingDir: here, entryPoints: process.argv.includes('--test') ? ['test/rpc.test.ts','test/peer.ts','test/recovery_ledger.test.ts','test/webview_security.test.ts','test/library_inspector.test.ts'] : ['src/extension.ts'], outdir: 'dist', bundle: true, target: 'node20', platform: 'node', format: 'cjs', external: ['vscode'], nodePaths: [path.join(here,'node_modules')], sourcemap: false });
+await build({ absWorkingDir: here, entryPoints: process.argv.includes('--test') ? ['test/rpc.test.ts','test/peer.ts','test/recovery_ledger.test.ts','test/webview_security.test.ts','test/library_inspector.test.ts','test/agent_settings_native.test.ts','test/agent_settings_peer.ts'] : ['src/extension.ts'], outdir: 'dist', bundle: true, target: 'node20', platform: 'node', format: 'cjs', external: ['vscode'], nodePaths: [path.join(here,'node_modules')], sourcemap: false });
 
 
 // Build the canonical shared UI once with the same locked TypeScript compiler.
@@ -18,6 +18,6 @@ if(built.status!==0)process.exit(built.status??1);
 const destination=path.join(here,'dist','webview');
 rmSync(destination,{recursive:true,force:true});
 mkdirSync(destination,{recursive:true});
-for(const name of ['index.html','index.js','research-view.js','contracts.js','gallery.css','research.css','library.html','library-index.js','library-view.js','library-contracts.js','library.css','icons']){
+for(const name of ['index.html','index.js','research-view.js','contracts.js','coordinator-presentation.js','coordinator-history-presentation.js','artifact-tab-panel.js','artifact-document.js','task-card-details.js','task-card-hover.js','task-card-client.js','gallery.css','research.css','library.html','library-index.js','library-view.js','library-contracts.js','library.css','agent-settings-index.js','agent-settings-view.js','agent-settings-contract.js','agent-settings.css','icons']){
   cpSync(path.join(shared,'dist',name),path.join(destination,name),{recursive:true});
 }

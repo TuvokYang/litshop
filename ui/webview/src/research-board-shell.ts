@@ -1,21 +1,28 @@
 /** Read-only research board host for the recovered dev branch. Only actual,
  * host-decoded project progress enters the graph; no main agent or activity is
  * inferred from a task title, dependency or a mutable checklist snapshot. */
-import type {ProgressTaskRow,ResearchSnapshot} from './contracts.js';
+import {taskDisplayTitle,type ProgressTaskRow,type ResearchSnapshot} from './contracts.js';
+import type {CoordinatorMain,CoordinatorSnapshot} from './coordinator-presentation.js';
 import type {ResearchProject} from './browser-host.js';
 import {boardReservation,RESERVE_MS} from './two-phase-conveyor.js';
-export interface BoardNodeInput {id:string;title:string;task:ProgressTaskRow}
-export interface BoardEdgeInput {id:string;from:string;to:string;kind:'dependency'}
-export interface BoardGraphProjection {projectId:string;generation:string;revision:number;title:string;nodes:BoardNodeInput[];edges:BoardEdgeInput[];partial:boolean;canSelectTask:boolean}
+export type BoardNodeInput={id:string;title:string;task:ProgressTaskRow;coordinator?:never}|{id:string;title:string;coordinator:CoordinatorMain;task?:never};
+export interface BoardEdgeInput {id:string;from:string;to:string;kind:'dependency'|'delegation'}
+export interface BoardGraphProjection {projectId:string;generation:string;revision:number;title:string;nodes:BoardNodeInput[];edges:BoardEdgeInput[];partial:boolean;canSelectTask:boolean;coordinatorId?:string}
 const nodeKey=(id:string)=>'task:'+id;
-export function projectBoardProjection(project:ResearchProject,snapshot:ResearchSnapshot):BoardGraphProjection|undefined{
+export function projectBoardProjection(project:ResearchProject,snapshot:ResearchSnapshot,coordinator?:CoordinatorSnapshot):BoardGraphProjection|undefined{
  const progress=snapshot.progress;
  if(snapshot.projectId!==project.id||snapshot.taskId!==project.id||progress?.selection!=='project'||!Number.isSafeInteger(snapshot.revision)||snapshot.revision<=0||!progress.tasks)return;
  const rows=progress.tasks;if(rows.length>256||new Set(rows.map(row=>row.id)).size!==rows.length)return;
- const ids=new Set(rows.map(row=>row.id));const nodes=rows.map(task=>({id:nodeKey(task.id),title:task.title,task}));
+ const ids=new Set(rows.map(row=>row.id));const nodes:BoardNodeInput[]=rows.map(task=>({id:nodeKey(task.id),title:taskDisplayTitle(task.title,task.committedSummary),task}));
  const edges:BoardEdgeInput[]=[],seen=new Set<string>();let partial=progress.hasMoreTasks===true;
  for(const task of rows)for(const from of task.dependencies??[]){if(from===task.id||!ids.has(from)){partial=true;continue}const edgeId='dep:'+from+':'+task.id;if(seen.has(edgeId))continue;seen.add(edgeId);edges.push({id:edgeId,from:nodeKey(from),to:nodeKey(task.id),kind:'dependency'});}
- return {projectId:project.id,generation:project.generation,revision:snapshot.revision,title:project.name,nodes,edges,partial,canSelectTask:progress.canSelectTask===true};
+ const main=coordinator?.projectId===project.id&&coordinator.generation===project.generation&&coordinator.viewRevision===snapshot.revision?coordinator.main:undefined;
+ let coordinatorId:string|undefined;
+ if(main&&!ids.has(main.conversationId)){
+   coordinatorId='coordinator:'+main.conversationId;nodes.unshift({id:coordinatorId,title:main.title??main.name,coordinator:main});partial||=main.hasMoreDelegations;
+   for(const d of main.delegations){if(d.sourceConversationId!==main.conversationId||!ids.has(d.childTaskId)){partial=true;continue}const id='delegate:'+d.sequence+':'+d.childTaskId;if(seen.has(id))continue;seen.add(id);edges.push({id,from:coordinatorId,to:nodeKey(d.childTaskId),kind:'delegation'})}
+ }
+ return {projectId:project.id,generation:project.generation,revision:snapshot.revision,title:project.name,nodes,edges,partial,canSelectTask:progress.canSelectTask===true,...(coordinatorId?{coordinatorId}:{})};
 }
 /** Bound the track to 20% of actual main content after its header. No row is
  * invented when the source is absent or the viewport cannot fit one safely. */
@@ -29,8 +36,8 @@ export function researchBoardReservationFrame(from:number,to:number,progress:num
  const p=Number.isFinite(progress)?Math.max(0,Math.min(1,progress)):0,eased=p*p*(3-2*p);return from+(to-from)*eased;
 }
 export interface BoardGraphHost {update(view:BoardGraphProjection):void;dispose():void}
-export interface BoardTrackHost<Row extends {id:string}> {setBaseline(records:readonly Row[],options?:{animateEntrance?:boolean}):boolean|void|Promise<boolean|void>;append(record:Row,admittedEventKey:string):boolean|void|Promise<boolean|void>;dispose():void}
-export type BoardMountGraph=(root:HTMLElement,view:BoardGraphProjection,selectTask:(actualTaskId:string)=>void)=>BoardGraphHost;
+export interface BoardTrackHost<Row extends {id:string}> {setBaseline(records:readonly Row[],options?:{animateEntrance?:boolean}):boolean|Promise<boolean>;append(record:Row,admittedEventKey:string):boolean|Promise<boolean>;dispose():void}
+export type BoardMountGraph=(root:HTMLElement,view:BoardGraphProjection,selectTask:(actualTaskId:string,kind?:'task'|'coordinator')=>void)=>BoardGraphHost;
 export type BoardMountTrack<Row extends {id:string}>=(root:HTMLElement)=>BoardTrackHost<Row>;
 const node=<K extends keyof HTMLElementTagNameMap>(doc:Document,tag:K,className:string)=>{const result=doc.createElement(tag);result.className=className;return result};
 /** A browser-only lifecycle host. The graph renderer and event conveyor stay
@@ -40,11 +47,11 @@ const node=<K extends keyof HTMLElementTagNameMap>(doc:Document,tag:K,className:
  * hidden, not fabricate events from its current-state progress snapshot. */
 export class ResearchBoardShell<Row extends {id:string}> {
  readonly root:HTMLElement;readonly header:HTMLElement;readonly graph:HTMLElement;readonly track:HTMLElement;readonly trackContent:HTMLElement;
- private projection:BoardGraphProjection;private graphHost:BoardGraphHost;private trackHost?:BoardTrackHost<Row>;private closed=false;private sourceSeen=new Set<string>();private reserved=false;private hasRecords=false;private pending?:AbortController;private resize?:ResizeObserver;private chain:Promise<unknown>=Promise.resolve();
- constructor(parent:HTMLElement,projection:BoardGraphProjection,graphMount:BoardMountGraph,trackMount:BoardMountTrack<Row>|undefined,selectTask:(taskId:string)=>void){
+ private projection:BoardGraphProjection;private graphHost:BoardGraphHost;private trackHost?:BoardTrackHost<Row>;private closed=false;private sourceSeen=new Map<string,string>();private reserved=false;private hasRecords=false;private pending?:AbortController;private resize?:ResizeObserver;private chain:Promise<unknown>=Promise.resolve();
+ constructor(parent:HTMLElement,projection:BoardGraphProjection,graphMount:BoardMountGraph,trackMount:BoardMountTrack<Row>|undefined,selectTask:(taskId:string,kind?:'task'|'coordinator')=>void){
   const doc=parent.ownerDocument;this.projection=projection;this.root=node(doc,'section','browser-research-board');this.header=node(doc,'header','research-board-header');this.header.textContent=projection.title;
   this.graph=node(doc,'div','research-board-scroll');this.track=node(doc,'section','research-board-log');this.trackContent=node(doc,'div','research-board-log-lines');this.track.hidden=true;this.track.append(this.trackContent);this.root.append(this.header,this.graph,this.track);parent.append(this.root);
-  this.graphHost=graphMount(this.graph,projection,id=>{if(!this.closed&&this.projection.canSelectTask&&this.projection.nodes.some(n=>n.task.id===id))selectTask(id)});
+  this.graphHost=graphMount(this.graph,projection,(id,kind='task')=>{if(this.closed)return;if(kind==='coordinator'&&this.projection.nodes.some(n=>n.coordinator?.conversationId===id))selectTask(id,'coordinator');else if(kind==='task'&&this.projection.canSelectTask&&this.projection.nodes.some(n=>n.task?.id===id))selectTask(id,'task')});
   if(trackMount){this.trackHost=trackMount(this.trackContent);this.resize=new ResizeObserver(()=>{if(this.closed||!this.hasRecords||this.root.hasAttribute('data-board-reservation'))return;const stable=this.measure(true);this.writeHeight(stable.trackHeight,stable.bottomGap);this.reserved=stable.trackHeight>0});this.resize.observe(this.root);this.resize.observe(this.header)}
  }
  update(projection:BoardGraphProjection){if(this.closed||projection.projectId!==this.projection.projectId||projection.generation!==this.projection.generation||projection.revision<this.projection.revision)return false;this.projection=projection;this.header.textContent=projection.title;this.graphHost.update(projection);return true}
@@ -66,13 +73,36 @@ export class ResearchBoardShell<Row extends {id:string}> {
   await new Promise<void>(resolve=>{const id=view.requestAnimationFrame(()=>{signal.removeEventListener('abort',cancel);resolve()});const cancel=()=>{view.cancelAnimationFrame(id);resolve()};signal.addEventListener('abort',cancel,{once:true});if(signal.aborted)cancel()});
   return this.reserved&&!this.closed&&!signal.aborted;
  }
- private enqueue(work:(signal:AbortSignal)=>Promise<void>){const previous=this.chain;const controller=new AbortController();this.chain=previous.catch(()=>undefined).then(async()=>{if(this.closed)return;this.pending=controller;try{await work(controller.signal)}finally{if(this.pending===controller)this.pending=undefined}});return this.chain}
- baseline(records:readonly Row[],animateEntrance=false){
-  if(this.closed||!this.trackHost||records.length>4096||records.some(r=>typeof r.id!=='string'||!r.id||r.id.length>256)||new Set(records.map(r=>r.id)).size!==records.length)return Promise.resolve(false);
-  const actual=records.slice();return this.enqueue(async signal=>{if(!actual.length){this.sourceSeen.clear();this.hasRecords=false;this.reserved=false;this.writeHeight(0,0);await this.trackHost!.setBaseline([]);return}this.hasRecords=true;const visible=await this.reserve(signal);if(signal.aborted)return;this.sourceSeen=new Set(actual.map(r=>r.id));await this.trackHost!.setBaseline(actual,{animateEntrance:visible&&animateEntrance})});
+ private fingerprint(record:Row):string|undefined{
+  const typed=record as Row&{receiptFingerprint?:string};
+  const value=typed.receiptFingerprint??JSON.stringify(record);return typeof value==='string'&&value.length>0&&value.length<=16384?value:undefined;
  }
- /** admission is the exact real validated event key, never a timer or a
-  * caller-generated display ID. Dedup scope is this actual board instance. */
- append(record:Row,admittedEventKey:string){if(this.closed||!this.trackHost||record.id!==admittedEventKey||!record.id||record.id.length>256)return Promise.resolve(false);return this.enqueue(async signal=>{if(this.sourceSeen.has(admittedEventKey)||this.sourceSeen.size>=8192)return;this.hasRecords=true;await this.reserve(signal);if(signal.aborted)return;this.sourceSeen.add(admittedEventKey);await this.trackHost!.append(record,admittedEventKey)})}
+ private enqueue(work:(signal:AbortSignal)=>Promise<boolean>):Promise<boolean>{
+  const previous=this.chain,controller=new AbortController();const result=previous.catch(()=>undefined).then(async()=>{if(this.closed)return false;this.pending=controller;try{return await work(controller.signal)}finally{if(this.pending===controller)this.pending=undefined}});this.chain=result;return result;
+ }
+ baseline(records:readonly Row[],animateEntrance=false):Promise<boolean>{
+  if(this.closed||!this.trackHost||records.length>4096||records.some(r=>typeof r.id!=='string'||!r.id||r.id.length>256)||new Set(records.map(r=>r.id)).size!==records.length)return Promise.resolve(false);
+  const actual=records.slice(),fingerprints=new Map<string,string>();for(const r of actual){const f=this.fingerprint(r);if(!f)return Promise.resolve(false);fingerprints.set(r.id,f)}
+  return this.enqueue(async signal=>{
+    for(const [id,f] of fingerprints)if(this.sourceSeen.has(id)&&this.sourceSeen.get(id)!==f)return false;
+    if(!actual.length){const accepted=await this.trackHost!.setBaseline([]);if(accepted!==true||signal.aborted)return false;this.sourceSeen.clear();this.hasRecords=false;this.reserved=false;this.writeHeight(0,0);return true}
+    const prior=this.hasRecords;this.hasRecords=true;const visible=await this.reserve(signal);if(signal.aborted){this.hasRecords=prior;if(!prior){this.reserved=false;this.writeHeight(0,0)}return false}
+    const accepted=await this.trackHost!.setBaseline(actual,{animateEntrance:visible&&animateEntrance});if(accepted!==true||signal.aborted){this.hasRecords=prior;if(!prior){this.reserved=false;this.writeHeight(0,0)}return false}
+    this.sourceSeen=fingerprints;return true;
+  });
+ }
+ /** The exact immutable source receipt, not a timer/current card title,
+  * controls admission. A failed track never poisons retry or advances cursor. */
+ append(record:Row,admittedEventKey:string):Promise<boolean>{
+  if(this.closed||!this.trackHost||record.id!==admittedEventKey||!record.id||record.id.length>256)return Promise.resolve(false);
+  const fingerprint=this.fingerprint(record);if(!fingerprint)return Promise.resolve(false);
+  return this.enqueue(async signal=>{
+    const seen=this.sourceSeen.get(admittedEventKey);if(seen!==undefined)return seen===fingerprint;
+    if(this.sourceSeen.size>=8192)return false;
+    const prior=this.hasRecords;this.hasRecords=true;await this.reserve(signal);if(signal.aborted){this.hasRecords=prior;if(!prior){this.reserved=false;this.writeHeight(0,0)}return false}
+    const accepted=await this.trackHost!.append(record,admittedEventKey);if(accepted!==true||signal.aborted){this.hasRecords=prior;if(!prior){this.reserved=false;this.writeHeight(0,0)}return false;}
+    this.sourceSeen.set(admittedEventKey,fingerprint);return true;
+  })
+ }
  dispose(){if(this.closed)return;this.closed=true;this.pending?.abort();this.resize?.disconnect();this.graphHost.dispose();this.trackHost?.dispose();this.sourceSeen.clear();this.root.remove()}
 }

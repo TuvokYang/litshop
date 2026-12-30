@@ -29,6 +29,7 @@ fn validate(s:&LifecycleSnapshot)->Result<()>{
     ensure!(s.binding.valid()&&s.binding.task.is_none()&&uuid(&s.binding.attempt)&&s.events.len()<=128,"invalid ordinary lifecycle snapshot");
     let mut completion=None;let mut pending:Option<(&str,&lifecycle_wire::QuestionRequest,bool)>=None;let mut ids=BTreeSet::new();
     for e in &s.events{ensure!(completion.is_none(),"event after terminal report");match e{
+        LifecycleEvent::Descriptor{..}=>anyhow::bail!("Ordinary archive cannot carry task descriptor"),
         LifecycleEvent::Phase{report}=>{ensure!(pending.is_none(),"phase during unanswered question");lifecycle_wire::parse("phase_report",&serde_json::to_value(report)?)?;},
         LifecycleEvent::Question{review_id,request}=>{ensure!(pending.is_none()&&uuid(review_id)&&ids.insert(review_id),"invalid question identity");lifecycle_wire::parse("ask_question",&serde_json::to_value(request)?)?;pending=Some((review_id,request,false));},
         LifecycleEvent::QuestionInterrupted{review_id}=>{let (id,q,interrupted)=pending.context("unexpected interruption")?;ensure!(id==review_id&&!interrupted,"invalid question interruption");pending=Some((id,q,true));},

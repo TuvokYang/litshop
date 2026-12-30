@@ -1,6 +1,8 @@
 import * as vscode from 'vscode';
 import type { ApplicationClient } from './rpc';
 import type {ResearchSummary} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
+import {readCoordinatorSnapshot} from './coordinator_progress_model';
+import {readTaskHistorySnapshot,readCoordinatorHistorySnapshot} from './coordinator_history_model';
 import {ResearchProgressModel} from './research_progress_model';
 import { productionWebviewHtml } from './webview_security';
 import { SharedResearchBridge } from './shared_research_bridge';
@@ -25,7 +27,12 @@ export class SharedResearchViewProvider implements vscode.WebviewViewProvider,vs
     // command: URIs, or preview fixture scripts are available to this view.
     view.webview.options={enableScripts:true,enableCommandUris:false,localResourceRoots:[root]};
     const asset=(name:'index.js'|'gallery.css'|'research.css')=>view.webview.asWebviewUri(vscode.Uri.joinPath(root,name)).toString();
-    const bridge=new SharedResearchBridge(message=>{void view.webview.postMessage(message);},selection=>{void this.selectTask(selection);});
+    const bridge=new SharedResearchBridge(message=>{void view.webview.postMessage(message);},selection=>{void this.selectTask(selection);},query=>{if(this.active?.view!==view||this.disposed||!this.client()?.canReadProgress)return Promise.resolve(undefined);return this.model.inspectTaskCard(query)},reply=>{void view.webview.postMessage(reply)},async selection=>{
+      const client=this.client(),held=this.model.reviewedBoardProject(selection.projectId,selection.viewRevision);if(!client?.canReadCoordinatorProgress||!held||this.active?.view!==view)return;
+      const main=await readCoordinatorSnapshot(client,held.header,selection.viewRevision);if(main.main?.conversationId!==selection.conversationId||main.main.revision!==selection.mainRevision||this.client()!==client||this.model.snapshot!==held.snapshot||this.active?.view!==view)return;
+      const history=client.canReadCoordinatorHistory?await readCoordinatorHistorySnapshot(client,held.header,main):undefined;
+      if(this.client()!==client||this.model.snapshot!==held.snapshot||this.active?.view!==view)return;return {snapshot:main,...(history?{history}:{})};
+    },message=>{void view.webview.postMessage(message)});
     const subscriptions=[
       view.webview.onDidReceiveMessage(raw=>{if(this.active?.bridge===bridge)bridge.receive(raw);}),
       view.onDidDispose(()=>{if(this.active?.view===view){this.release();this.reset();}}),
@@ -40,7 +47,7 @@ export class SharedResearchViewProvider implements vscode.WebviewViewProvider,vs
         cspSource:view.webview.cspSource,scriptUri:asset('index.js'),styles:{'gallery.css':asset('gallery.css'),'research.css':asset('research.css')},
       });
       this.refresh();
-      if(this.model.snapshot&&!bridge.publish(this.model.snapshot))throw Error("Progress presentation invalid");
+      if(this.model.snapshot&&!bridge.publish(this.model.snapshot))throw Error("Progress presentation invalid");void this.offerMain();void this.publishTaskHistory();
     }catch{
       if(this.active?.view===view&&!this.disposed){
         view.description='Shared component bundle unavailable';
@@ -63,7 +70,7 @@ export class SharedResearchViewProvider implements vscode.WebviewViewProvider,vs
     try{
       const snapshot=await this.model.selectProject(client,project);
       if(snapshot&&this.client()===client&&!this.disposed){
-        if(this.active&&!this.active.bridge.publish(snapshot))throw Error("Progress presentation invalid");this.refresh();
+        if(this.active&&!this.active.bridge.publish(snapshot))throw Error("Progress presentation invalid");this.refresh();void this.offerMain();
       }
     }catch(e){this.progressFailed(e);}
   }
@@ -71,8 +78,19 @@ export class SharedResearchViewProvider implements vscode.WebviewViewProvider,vs
     const client=this.client();if(!client?.canReadProgress||this.disposed)return;
     try{
       const snapshot=await this.model.selectTask(selection.projectId,selection.expectedRevision,selection.taskId);
-      if(snapshot&&this.client()===client&&!this.disposed){if(this.active&&!this.active.bridge.publish(snapshot))throw Error("Progress presentation invalid");this.refresh();}
+      if(snapshot&&this.client()===client&&!this.disposed){if(this.active&&!this.active.bridge.publish(snapshot))throw Error("Progress presentation invalid");this.refresh();void this.publishTaskHistory();}
     }catch(e){this.progressFailed(e);}
+  }
+  private async publishTaskHistory(){
+    const active=this.active,client=this.client(),snapshot=this.model.snapshot,p=snapshot?.progress;
+    if(!active||!client?.canReadTaskHistory||!snapshot||p?.selection!=='task'||!p.projectGeneration||!p.lastAttemptId)return;
+    const held=this.model.reviewedTaskHistory(snapshot.projectId,p.projectGeneration,snapshot.revision,snapshot.taskId,p.lastAttemptId);if(!held)return;
+    try{const h=await readTaskHistorySnapshot(client,held.header,snapshot.taskId,p.lastAttemptId,held.claimRevision,snapshot.revision);if(this.active===active&&this.client()===client&&this.model.snapshot===snapshot)active.bridge.publishTaskHistory(h)}catch{/* no inferred transcript */}
+  }
+  private async offerMain(){
+    const active=this.active,client=this.client(),snapshot=this.model.snapshot;if(!active||!client?.canReadCoordinatorProgress||snapshot?.progress?.selection!=='project')return;
+    const held=this.model.reviewedBoardProject(snapshot.projectId,snapshot.revision);if(!held)return;
+    try{const main=await readCoordinatorSnapshot(client,held.header,snapshot.revision);if(this.active===active&&this.client()===client&&this.model.snapshot===snapshot&&main.main)active.bridge.offerMain(main)}catch{/* no inferred main or stale result */}
   }
   private progressFailed(error:unknown){
     if(this.disposed)return;

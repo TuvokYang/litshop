@@ -126,6 +126,19 @@ impl RootBinding {
         );
         Ok(())
     }
+    /// Fixed child selected by trusted Rust code only, never an RPC path.
+    /// Atomic registry replacement is permitted, not symlink/reparse/hardlink aliases.
+    pub(crate) fn verify_optional_plain_file(&self,name:&str)->Result<()> {
+        self.verify()?;
+        ensure!(!name.is_empty()&&!name.contains(['/', '\\'])&&name!="."&&name!="..","Invalid control filename");
+        let path=self.path.join(name);
+        match fs::symlink_metadata(&path){
+            Ok(_)=>{identity(&path,false)?;},
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+            Err(e)=>return Err(e.into()),
+        }
+        Ok(())
+    }
     pub(crate) fn verify_projection(&self) -> Result<()> {
         self.verify()?;
         identity(&self.path.join("units"), true)?;

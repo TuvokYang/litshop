@@ -40,7 +40,7 @@ import path from 'node:path';
 test('actual packaged shared production component is loaded; fixture and separate visual are absent',async()=>{
   const root=path.join(__dirname,'webview');
   const assets=await readdir(root);
-  assert.deepEqual(assets.sort(),['contracts.js','gallery.css','icons','index.html','index.js','library-contracts.js','library-index.js','library-view.js','library.css','library.html','research-view.js','research.css']);
+  assert.deepEqual(assets.sort(),['agent-settings-contract.js','agent-settings-index.js','agent-settings-view.js','agent-settings.css','artifact-document.js','artifact-tab-panel.js','contracts.js','coordinator-history-presentation.js','coordinator-presentation.js','gallery.css','icons','index.html','index.js','library-contracts.js','library-index.js','library-view.js','library.css','library.html','research-view.js','research.css','task-card-client.js','task-card-details.js','task-card-hover.js']);
   const real=await readFile(path.join(root,'index.html'),'utf8');
   assert(!real.includes('preview.js'));
   const rendered=productionWebviewHtml(real,base);
@@ -48,7 +48,11 @@ test('actual packaged shared production component is loaded; fixture and separat
   assert(!rendered.includes('preview.js'));
   const script=await readFile(path.join(root,'index.js'),'utf8');
   assert.match(script,/research\.ready/);assert.match(script,/ResearchView/);
-  assert(!script.includes('preview.js'));
+  assert(!script.includes('preview.js'));assert(!script.includes('agent.settings.review'));
+  const settings=await readFile(path.join(root,'agent-settings-index.js'),'utf8');
+  assert.match(settings,/agent\.settings\.ready/);assert.match(settings,/AgentSettingsView/);assert(!settings.includes('agent_settings_peer')&&!settings.includes('fetch('));
+  const excludes=await readFile(path.join(__dirname,'..','.vscodeignore'),'utf8');
+  assert(excludes.includes('dist/agent_settings_native.test.js')&&excludes.includes('dist/agent_settings_peer.js'));
   const library=await readFile(path.join(root,'library.html'),'utf8');
   const renderedLibrary=productionWebviewHtml(library,{variant:'library',cspSource:base.cspSource,scriptUri:'https://host/library-index.js',styles:{'gallery.css':'https://host/gallery.css','library.css':'https://host/library.css'},nonce:base.nonce});
   assert.match(renderedLibrary,/<main id="workspace"><\/main>/);assert(!renderedLibrary.includes('library-preview'));
@@ -79,4 +83,185 @@ test('read-only progress bridge permits only exact issued project task selection
   assert.equal(sent.at(-1)?.type,'research.clear');assert(!bridge.receive(intent));
   assert(bridge.publish(snapshot));assert(!bridge.receive(intent)); // duplicate request after republish
   assert(!bridge.publish({...snapshot,canSend:true}));assert.equal(sent.at(-1)?.type,'research.clear');
+});
+
+// The fixture constructs real generated protobuf shapes, not a fabricated
+// running Agent. Host mapping and the shared closed decoder must agree.
+import {create} from '@bufbuild/protobuf';
+import {ResearchProgressHeaderSchema,ResearchTaskProjectionSchema,ResearchObservedExecutionSchema,ResearchTaskTimesSchema,ResearchAgentReceiptSchema,ResearchRoleReceiptSchema,ResearchCommittedTaskSummarySchema,ResearchSummarySourceSchema,ResearchSummaryProfileSchema,ResearchRole,ResearchTaskStatus} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
+import {projectSnapshot} from '../src/research_progress_model';
+import {decodeHostMessage} from '../../../ui/webview/src/contracts';
+
+const metaProject='0d285f55-4806-4a2e-9d6e-2f9eb106a911';
+const metaTask='1d285f55-4806-4a2e-9d6e-2f9eb106a911';
+const metaAttempt='2d285f55-4806-4a2e-9d6e-2f9eb106a911';
+const metaBinding='3d285f55-4806-4a2e-9d6e-2f9eb106a911';
+const otherProject='4d285f55-4806-4a2e-9d6e-2f9eb106a911';
+const metaGeneration=9007199254740993n;
+const metaHeader=create(ResearchProgressHeaderSchema,{
+  scope:{viewId:'5d285f55-4806-4a2e-9d6e-2f9eb106a911',projectId:metaProject,projectGeneration:metaGeneration,scheduleRevision:40n,scheduleSha256:'a'.repeat(64)},
+  projectName:'Fixture study',scheduleInitialized:true,totalTasks:1,taskProgress:{done:0,total:1},todoProgress:{done:0,total:1}
+});
+const metaPending=create(ResearchTaskProjectionSchema,{
+  id:metaTask,revision:10n,title:'Authored task title',status:ResearchTaskStatus.PENDING,todoProgress:{done:0,total:1},
+  assignedAgent:{profileId:'fixture-profile',profileRevision:3n,binding:{id:metaBinding,revision:4n}},
+  assignedRole:{projectId:metaProject,projectGeneration:metaGeneration,bindingId:metaBinding,bindingRevision:4n,profileId:'fixture-profile',profileRevision:3n,role:ResearchRole.EXECUTOR,name:'Assigned role'}
+});
+const metaRunning=create(ResearchTaskProjectionSchema,{
+  ...metaPending,status:ResearchTaskStatus.RUNNING,activeRun:metaAttempt,times:create(ResearchTaskTimesSchema,{lastRun:metaAttempt}),
+  actualAttemptAgent:create(ResearchAgentReceiptSchema,{profileId:'fixture-profile',profileRevision:3n,profileName:'Actually started profile',executableSha256:'a'.repeat(64),promptSha256:'b'.repeat(64),
+    role:create(ResearchRoleReceiptSchema,{projectId:metaProject,projectGeneration:metaGeneration-1n,bindingId:metaBinding,bindingRevision:3n,role:ResearchRole.REVIEWER,name:'Historical actual role'})}),
+  committedSummary:create(ResearchCommittedTaskSummarySchema,{
+    source:create(ResearchSummarySourceSchema,{projectId:metaProject,projectGeneration:metaGeneration,taskId:metaTask,taskRevision:10n,sourceRevision:12n,attemptId:metaAttempt}),
+    profile:create(ResearchSummaryProfileSchema,{profileId:'independent-summary-profile',profileRevision:2n}),title:'研'.repeat(16),overview:'究'.repeat(128),committedAtMs:200n
+  })
+});
+const metaSnapshot=(row:typeof metaPending,selected=false)=>projectSnapshot(metaHeader,{rows:[row],total:1},{rows:[],total:0},selected?row:undefined);
+const metaMessage=(snapshot:ResearchSnapshot)=>({version:1,type:'research.snapshot',snapshot});
+test('exact role projection: pending assignment is not an actual attempt, five roles and uint64 preserved',()=>{
+  for(const [role,display] of [[ResearchRole.COORDINATOR,'coordinator'],[ResearchRole.EXECUTOR,'executor'],[ResearchRole.REVIEWER,'reviewer'],[ResearchRole.VERIFIER,'verifier'],[ResearchRole.WRITER,'writer']] as const){
+    const row=create(ResearchTaskProjectionSchema,{...metaPending,assignedRole:{...metaPending.assignedRole!,role}});
+    const snapshot=metaSnapshot(row);
+    const view=snapshot.progress!.tasks![0];
+    assert.equal(snapshot.progress!.projectGeneration,metaGeneration.toString());
+    assert.equal(view.assignedRole!.role,display);
+    assert.equal(view.assignedRole!.taskId,metaTask);
+    assert.equal(view.assignedRole!.taskRevision,'10');
+    assert.equal(view.assignedRole!.bindingRevision,'4');
+    assert.equal(view.actualAgent,undefined);
+    assert.equal(view.committedSummary,undefined);
+    assert.equal(snapshot.role,undefined);
+    assert.ok(decodeHostMessage(metaMessage(snapshot)));
+  }
+  for(const a of [
+    {...metaPending.assignedRole!,projectId:otherProject},
+    {...metaPending.assignedRole!,projectGeneration:metaGeneration-1n},
+    {...metaPending.assignedRole!,bindingRevision:3n},
+    {...metaPending.assignedRole!,profileRevision:2n},
+    {...metaPending.assignedRole!,role:ResearchRole.UNSPECIFIED}
+  ]){
+    assert.equal(metaSnapshot(create(ResearchTaskProjectionSchema,{...metaPending,assignedRole:a})).progress!.tasks![0].assignedRole,undefined);
+  }
+});
+test('exact committed summary projection: independent profile, unchanged authored title, legacy Unicode retained, stale omitted',()=>{
+  for(const selected of [false,true]){
+    const snapshot=metaSnapshot(metaRunning,selected);
+    const row=selected?snapshot.progress!:snapshot.progress!.tasks![0];
+    assert.equal(row.actualAgent!.role,'reviewer'); // real older-generation receipt
+    assert.equal(row.assignedRole!.role,'executor'); // distinct present assignment
+    assert.equal(row.committedSummary!.source.sourceRevision,'12');
+    assert.equal(row.committedSummary!.source.attemptId,metaAttempt);
+    assert.equal(row.committedSummary!.profile.profileId,'independent-summary-profile');
+    assert.equal(row.committedSummary!.legacyText,false);
+    assert.equal(row.committedSummary!.overview,'究'.repeat(128));
+    assert.equal(snapshot.summary,undefined); // not an unverified live message
+    assert.ok(decodeHostMessage(metaMessage(snapshot)));
+  }
+  const astral=create(ResearchTaskProjectionSchema,{...metaRunning,committedSummary:{...metaRunning.committedSummary!,title:'𐀀'.repeat(16),overview:'𐀀'.repeat(128)}});
+  const astralDisplay=metaSnapshot(astral).progress!.tasks![0].committedSummary!;
+  assert.equal(astralDisplay.legacyText,false); // Unicode codepoints, not UTF-16 code units
+  assert.equal(astralDisplay.overview,'𐀀'.repeat(128));
+  assert.ok(decodeHostMessage(metaMessage(metaSnapshot(astral))));
+  const legacy=create(ResearchTaskProjectionSchema,{...metaRunning,committedSummary:{...metaRunning.committedSummary!,title:'研'.repeat(17),overview:'究'.repeat(129)}});
+  const displayed=metaSnapshot(legacy).progress!.tasks![0].committedSummary!;
+  assert.equal(displayed.legacyText,true);
+  assert.equal(displayed.title,'研'.repeat(17));
+  assert.equal(displayed.overview,'究'.repeat(129)); // no lossy truncation
+  assert.ok(decodeHostMessage(metaMessage(metaSnapshot(legacy))));
+  const src=metaRunning.committedSummary!.source!;
+  for (const source of [
+    {...src,projectId:otherProject},{...src,projectGeneration:metaGeneration-1n},
+    {...src,taskId:otherProject},{...src,taskRevision:9n},
+    {...src,sourceRevision:9n},{...src,sourceRevision:41n},{...src,attemptId:otherProject}
+  ]){
+    const row=create(ResearchTaskProjectionSchema,{...metaRunning,committedSummary:{...metaRunning.committedSummary!,source}});
+    assert.equal(metaSnapshot(row).progress!.tasks![0].committedSummary,undefined);
+  }
+  for (const overview of ['坏'.repeat(700),'bad\x00text','bad\x01text','\uD800']){
+    const row=create(ResearchTaskProjectionSchema,{...metaRunning,committedSummary:{...metaRunning.committedSummary!,overview}});
+    assert.equal(metaSnapshot(row).progress!.tasks![0].committedSummary,undefined);
+  }
+  const foreign=create(ResearchTaskProjectionSchema,{...metaRunning,actualAttemptAgent:{...metaRunning.actualAttemptAgent!,role:{...metaRunning.actualAttemptAgent!.role!,projectId:otherProject}}});
+  assert.equal(metaSnapshot(foreign,true).role,undefined);
+  assert.equal(metaSnapshot(foreign).progress!.tasks![0].actualAgent!.role,undefined);
+});
+test('closed role/summary decoder rejects mixed scope, mismatched task or revision, injected fields and false legacy markers',()=>{
+  const good=metaSnapshot(metaRunning);
+  const cases:Array<(s:ResearchSnapshot)=>void>=[
+    s=>{s.progress!.projectGeneration='9007199254740992'},
+    s=>{s.progress!.tasks![0].assignedRole!.projectId=otherProject},
+    s=>{s.progress!.tasks![0].assignedRole!.taskId=otherProject},
+    s=>{s.progress!.tasks![0].assignedRole!.taskRevision='11'},
+    s=>{s.progress!.tasks![0].taskRevision='41'},
+    s=>{s.progress!.tasks![0].committedSummary!.source.attemptId=otherProject},
+    s=>{s.progress!.tasks![0].committedSummary!.source.sourceRevision='41'},
+    s=>{s.progress!.tasks![0].committedSummary!.source.sourceRevision='0012'},
+    s=>{s.progress!.tasks![0].committedSummary!.legacyText=true},
+    s=>{s.progress!.tasks![0].committedSummary!.overview='坏'.repeat(700)},
+    s=>{Object.assign(s.progress!.tasks![0].assignedRole!,{privateProgram:'/private/provider'})},
+    s=>{Object.assign(s.progress!.tasks![0].committedSummary!.profile,{credential:'NO'})},
+    s=>{s.progress!.assignedRole=s.progress!.tasks![0].assignedRole}
+  ];
+  for(const mutate of cases){const value=structuredClone(good);mutate(value);assert.equal(decodeHostMessage(metaMessage(value)),undefined);}
+  const detail=metaSnapshot(metaRunning,true);
+  assert.ok(decodeHostMessage(metaMessage(detail)));
+  const mismatch=structuredClone(detail);mismatch.taskId=otherProject;
+  assert.equal(decodeHostMessage(metaMessage(mismatch)),undefined);
+});
+
+import type {TaskCardDetail,TaskCardDetailReply} from '../../../ui/webview/src/task-card-details';
+test('VS Code actual bridge accepts exact task details separately from task selection and discards stale response',async()=>{
+ const P='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',T='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',todo='cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+ const sent:HostMessage[]=[],details:TaskCardDetailReply[]=[],selected:unknown[]=[];let resolve:((value:TaskCardDetail)=>void)|undefined,calls=0;
+ const bridge=new SharedResearchBridge(m=>sent.push(m),x=>selected.push(x),()=>{calls++;return new Promise(resolveFn=>{resolve=resolveFn})},m=>details.push(m));
+ const snapshot:ResearchSnapshot={projectId:P,taskId:P,revision:7,taskTitle:'Retained board',status:'pending',progress:{selection:'project',projectTitle:'Retained board',projectGeneration:'3',taskCounts:{done:0,total:1},todoCounts:{done:0,total:1},transcriptAvailable:false,canSelectTask:true,tasks:[{id:T,title:'Task',status:'pending',taskRevision:'5',todoCounts:{done:0,total:1}}]},todos:[],messages:[],canSend:false,canStop:false,canAttach:false,queueModes:[],queue:[],attachments:[]};
+ assert(bridge.publish(snapshot));assert(bridge.receive({version:1,type:'research.ready'}));const query={projectId:P,generation:'3',revision:7,taskId:T,taskRevision:'5'},request={version:1,type:'research.task-card-details.request',requestId:'actual-card-1',query};
+ assert(!bridge.receive({...request,query:{...query,generation:'4'}}));assert(!bridge.receive({...request,query:{...query,taskRevision:'6'}}));assert(!bridge.receive({...request,query:{...query,taskId:'dddddddd-dddd-4ddd-8ddd-dddddddddddd'}}));assert(bridge.receive(request));assert(!bridge.receive(request));await Promise.resolve();assert.equal(calls,1);
+ const result:TaskCardDetail={...query,total:1,hasMore:false,todos:[{id:todo,title:'Retained real metadata',status:'pending'}]};resolve!(result);await new Promise(r=>setTimeout(r,0));assert.equal(details.length,1);assert.equal(details[0].detail.taskId,T);assert.equal(sent.length,1,'no research.clear on card inspection');assert.equal(selected.length,0);
+ assert(bridge.receive({...request,requestId:'actual-card-2'}));await Promise.resolve();bridge.clear();resolve!(result);await new Promise(r=>setTimeout(r,0));assert.equal(details.length,1,'late result discarded after clear');assert.equal(selected.length,0);bridge.dispose();
+});
+
+test('observed execution totals stay separate from latest physical turn and reject fabricated coverage',()=>{
+  const execution={startedAttempts:2n,recordedAttempts:1n,archivedPhysicalStarts:3n,linkedPhysicalTurns:2n,
+    providerTurns:1n,observedCallTurns:1n,unreportedTurns:0n,tokens:{read:150n,write:150n,readCache:150n,inputTotal:300n},
+    observedModelCalls:2n,providerToolCalls:2n,nativeToolCalls:1n,linkedWallMs:4000n,averageWallTps:37.5,observedWallRpm:30,cacheHitPercent:50};
+  const row=create(ResearchTaskProjectionSchema,{...metaRunning,execution:create(ResearchObservedExecutionSchema,execution)});
+  for(const selected of [true,false]){
+    const view=metaSnapshot(row,selected);
+    const totals=(selected?view.progress!:view.progress!.tasks![0]).execution!;
+    assert.equal(totals.coverage,'observed_only');assert.equal(totals.linkedPhysicalTurns,2);
+    assert.equal(totals.write,150);assert.equal(totals.writeCache,undefined);assert.equal(totals.peakReportedTps,undefined);
+    assert.equal(totals.distinctObservedToolCalls,undefined);assert.equal(totals.averageWallTps,37.5);
+    assert.equal(view.stats,undefined);assert.equal(decodeHostMessage(metaMessage(view))?.type,'research.snapshot');
+    const dirty=structuredClone(view);const changed=(selected?dirty.progress!:dirty.progress!.tasks![0]).execution!;
+    Object.assign(changed,{credential:'forbidden'});assert.equal(decodeHostMessage(metaMessage(dirty)),undefined);
+  }
+  for(const invalid of [
+    {...execution,recordedAttempts:3n},{...execution,linkedPhysicalTurns:4n},
+    {...execution,unreportedTurns:1n},{...execution,distinctObservedToolCalls:3n+1n},
+  ])assert.equal(metaSnapshot(create(ResearchTaskProjectionSchema,{...metaRunning,execution:create(ResearchObservedExecutionSchema,invalid)})).progress!.tasks![0].execution,undefined);
+  const missing=metaSnapshot(create(ResearchTaskProjectionSchema,{...metaRunning,execution:undefined}));
+  assert.equal(missing.progress!.tasks![0].execution,undefined);
+});
+
+test('native main Coordinator offer and history are independently issued; stale or child identities cannot select main',async()=>{
+ const P='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',C='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',T='cccccccc-cccc-4ccc-8ccc-cccccccccccc';
+ const s:ResearchSnapshot={projectId:P,taskId:P,revision:7,taskTitle:'Project',status:'pending',progress:{selection:'project',projectTitle:'Project',projectGeneration:'3',taskCounts:{done:0,total:1},todoCounts:{done:0,total:1},transcriptAvailable:false,canSelectTask:true,tasks:[{id:T,title:'Child',status:'pending',todoCounts:{done:0,total:0}}]},todos:[],messages:[],canSend:false,canStop:false,canAttach:false,queueModes:[],queue:[],attachments:[]};
+ const main={projectId:P,generation:'3',viewRevision:7,main:{conversationId:C,revision:'7',phase:'closed' as const,name:'Actual Coordinator',title:'Actual main',todoCounts:{done:0,total:0},todos:[],delegations:[],hasMoreDelegations:false}};
+ const history={projectId:P,generation:'3',viewRevision:7,conversationId:C,mainRevision:'7',availability:'available' as const,totalTurns:1,turns:[{index:0,startedMs:1,endedMs:2,outcome:'completed' as const,profileName:'Actual Agent',userText:'Recorded request',assistantText:'Recorded reply'}],hasMore:false};
+ const published:unknown[]=[];let calls=0;
+ const bridge=new SharedResearchBridge(()=>{},()=>{},undefined,undefined,async()=>{calls++;return {snapshot:main,history}},m=>published.push(m));
+ assert(bridge.publish(s));assert(bridge.receive({version:1,type:'research.ready'}));assert(bridge.offerMain(main));
+ const select={version:1,type:'research.coordinator.select',projectId:P,viewRevision:7,conversationId:C,mainRevision:'7'};
+ for(const bad of [{...select,conversationId:T},{...select,mainRevision:'6'},{...select,viewRevision:6},{...select,path:'/private'}])assert(!bridge.receive(bad));
+ assert(bridge.receive(select));assert(!bridge.receive(select));await new Promise(r=>setTimeout(r,0));assert.equal(calls,1);assert.equal((published[1] as any).type,'research.coordinator.snapshot');assert.deepEqual((published[1] as any).history,history);assert(!bridge.receive(select));bridge.dispose();
+});
+
+test('native task history accepts only the exact current issued last attempt and never an unrelated main archive',()=>{
+ const P='aaaaaaaa-aaaa-4aaa-8aaa-aaaaaaaaaaaa',T='bbbbbbbb-bbbb-4bbb-8bbb-bbbbbbbbbbbb',A='cccccccc-cccc-4ccc-8ccc-cccccccccccc',B='dddddddd-dddd-4ddd-8ddd-dddddddddddd';
+ const s:ResearchSnapshot={projectId:P,taskId:T,revision:7,taskTitle:'Task',status:'completed',progress:{selection:'task',projectTitle:'Project',projectGeneration:'3',taskRevision:'6',lastAttemptId:A,taskCounts:{done:1,total:1},todoCounts:{done:0,total:0},transcriptAvailable:false,attempts:[{id:A,status:'completed',times:{}},{id:B,status:'failed',times:{}}]},todos:[],messages:[],canSend:false,canStop:false,canAttach:false,queueModes:[],queue:[],attachments:[]};
+ const archive={projectId:P,generation:'3',viewRevision:7,taskId:T,attemptId:A,claimRevision:'5',availability:'available' as const,totalTurns:1,turns:[{index:0,startedMs:1,endedMs:2,outcome:'completed' as const,profileName:'Actual Agent',userText:'Actual task instruction',assistantText:'Actual report'}],hasMore:false};
+ const out:unknown[]=[];const bridge=new SharedResearchBridge(()=>{},()=>{},undefined,undefined,undefined,m=>out.push(m));assert(bridge.publish(s));assert(bridge.receive({version:1,type:'research.ready'}));
+ for(const forged of [{...archive,attemptId:B},{...archive,taskId:P},{...archive,viewRevision:6},{...archive,generation:'4'}])assert(!bridge.publishTaskHistory(forged));
+ assert(bridge.publishTaskHistory(archive));assert.deepEqual(out,[{version:1,type:'research.task-history.snapshot',history:archive}]);bridge.clear();assert(!bridge.publishTaskHistory(archive));bridge.dispose();
 });

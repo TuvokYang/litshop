@@ -45,6 +45,22 @@ impl SpawnOptions {
         }
     }
 }
+fn valid_agent_settings_view(view:&AgentSettingsProfiles,session:&str,can_review:bool)->bool{
+    use std::collections::BTreeSet;
+    let uuid=|v:&str|uuid::Uuid::parse_str(v).is_ok_and(|u|u.get_version_num()==4&&u.to_string()==v);
+    let safe=|v:&str,cap:usize|!v.trim().is_empty()&&v.len()<=cap&&!v.chars().any(char::is_control);
+    let mut ids=BTreeSet::new();
+    view.settings_session==session&&uuid(&view.view_id)&&view.role_review_available==can_review&&view.profiles.len()<=64
+        &&view.profiles.iter().all(|p|safe(&p.id,64)&&p.id.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')
+            &&ids.insert(&p.id)&&p.revision>0&&safe(&p.name,256)&&p.roles.len()<=5
+            &&p.roles.iter().all(|r|matches!(AgentSettingsRole::try_from(*r),Ok(AgentSettingsRole::Coordinator|AgentSettingsRole::Executor|AgentSettingsRole::Verifier|AgentSettingsRole::Writer|AgentSettingsRole::Reviewer)))
+            &&p.roles.iter().collect::<BTreeSet<_>>().len()==p.roles.len()
+            &&p.declared_provider.as_ref().is_none_or(|v|safe(v,64))
+            &&p.context_budget.is_none_or(|n|n>0)
+            &&matches!(AgentSettingsTransport::try_from(p.transport),Ok(AgentSettingsTransport::Native|AgentSettingsTransport::Xml|AgentSettingsTransport::Both))
+            &&p.tool_count<=64
+            &&[p.edit,p.delete,p.execute,p.external].iter().all(|m|matches!(AgentSettingsApprovalMode::try_from(*m),Ok(AgentSettingsApprovalMode::Manual|AgentSettingsApprovalMode::ScopedAuto|AgentSettingsApprovalMode::Reviewer))))
+}
 pub struct Client {
     child: Option<Child>,
     writer: Option<mpsc::SyncSender<Frame>>,
@@ -54,6 +70,7 @@ pub struct Client {
     abort: AbortHandle,
     timeout: Duration,
     next_id: u64,
+    last_reverse_id:u64,
     host: Box<dyn HostBridge>,
     caps: Option<Capabilities>,
 }
@@ -70,7 +87,19 @@ impl Client {
         Self::connect_with_host_and_progress_archive(options,Box::new(NoHost),Some(archive_base))
     }
     pub fn connect_with_host_and_progress_archive(options: SpawnOptions, host: Box<dyn HostBridge>,archive_base:Option<PathBuf>) -> Result<Self> {
+        Self::connect_reviewed(options,host,archive_base,None)
+    }
+    /// Native local host call only, after explicit owner selection of the
+    /// configuration directory and optional exact role review capability.
+    /// Ordinary/default clients always pass None and cannot advertise owner
+    /// settings. No provider launch or program permissions are implied.
+    pub fn connect_with_agent_settings(options:SpawnOptions,host:Box<dyn HostBridge>,settings_root:PathBuf,allow_role_writes:bool)->Result<Self>{
+        Self::connect_reviewed(options,host,None,Some((settings_root,allow_role_writes)))
+    }
+    fn connect_reviewed(options:SpawnOptions,host:Box<dyn HostBridge>,archive_base:Option<PathBuf>,settings:Option<(PathBuf,bool)>)->Result<Self>{
         ensure!(archive_base.as_ref().is_none_or(|p|p.is_absolute()&&options.research_base.is_some()),"Explicit reviewed research and archive bases required");
+        let declared=host.capabilities();
+        ensure!(settings.as_ref().is_none_or(|(p,write)|p.is_absolute()&&declared.agent_settings_owner&&(!*write||declared.agent_role_review)),"Explicit reviewed native settings host required");
         ensure!(
             options.executable.is_absolute()
                 && options.library.is_absolute()
@@ -110,6 +139,10 @@ impl Client {
         }
         if let Some(base)=archive_base.as_ref(){
             command.arg("--research-progress-archive-base").arg(base);
+        }
+        if let Some((root,allow_role_writes))=&settings{
+            command.arg("--agent-settings-root").arg(root);
+            if *allow_role_writes{command.args(["--agent-role-writes","allow"]);}
         }
         if options.metadata_writes {
             command.args(["--metadata-writes", "allow"]);
@@ -172,14 +205,16 @@ impl Client {
             abort: AbortHandle(Arc::new(AtomicBool::new(false))),
             timeout: options.timeout,
             next_id: 1,
+            last_reverse_id:0,
             host,
             caps: None,
         };
-        let declared = client.host.capabilities();
-        // v1 only implements previewCapability; do not let an adapter
-        // accidentally claim other active host execution methods.
+        // Native owner settings explicitly selected by the local startup
+        // method only. Other active Host methods remain unavailable.
         let advertised = HostCapabilities {
             preview_capability: declared.preview_capability,
+            agent_settings_owner:settings.is_some()&&declared.agent_settings_owner,
+            agent_role_review:settings.as_ref().is_some_and(|(_,allow)|*allow)&&declared.agent_role_review,
             ..Default::default()
         };
         let caps = match client.request(Method::Initialize(Initialize {
@@ -201,6 +236,11 @@ impl Client {
                     caps.owner_session.is_empty()
                 })
                 && !caps.event_subscription
+                && caps.agent_settings_owner==settings.is_some()
+                && caps.agent_role_review==settings.as_ref().is_some_and(|(_,allow)|*allow)
+                && (if caps.agent_settings_owner {
+                    uuid::Uuid::parse_str(&caps.agent_settings_session).is_ok_and(|u|u.get_version_num()==4&&u.to_string()==caps.agent_settings_session)
+                }else{caps.agent_settings_session.is_empty()})
                 && (!caps.research_progress_events||caps.research_progress)
                 && (!caps.research_coordinator_progress||caps.research_progress)
                 && (!caps.research_progress_coordinator_events||(caps.research_progress_events&&caps.research_coordinator_progress))
@@ -537,6 +577,28 @@ impl Client {
             _ => self.unexpected(),
         }
     }
+    pub fn list_agent_settings_profiles(&mut self)->Result<AgentSettingsProfiles>{
+        let caps=self.capabilities();
+        ensure!(caps.agent_settings_owner,"Owner settings session not enabled");
+        let session=caps.agent_settings_session.clone();
+        let can_review=caps.agent_role_review;
+        match self.request(Method::ListAgentSettingsProfiles(ListAgentSettingsProfiles{settings_session:session.clone()}))?{
+            Reply::AgentSettingsProfiles(rows) if valid_agent_settings_view(&rows,&session,can_review)=>Ok(rows),
+            _=>self.unexpected(),
+        }
+    }
+    pub fn change_agent_settings_role(&mut self,request:ChangeAgentSettingsRole)->Result<AgentSettingsRoleResult>{
+        let caps=self.capabilities();
+        ensure!(caps.agent_role_review&&request.settings_session==caps.agent_settings_session,"Native owner role review unavailable");
+        let session=request.settings_session.clone();
+        let expected=request.clone();
+        match self.request(Method::ChangeAgentSettingsRole(request))?{
+            Reply::AgentSettingsRoleResult(result) if result.snapshot.as_ref().is_none_or(|s|
+                valid_agent_settings_view(s,&session,true)&&(!result.applied||s.profiles.iter().any(|p|
+                    p.id==expected.profile_id&&expected.expected_profile_revision.checked_add(1)==Some(p.revision)&&p.roles.contains(&expected.role)==expected.enabled)))=>Ok(result),
+            _=>self.unexpected(),
+        }
+    }
     fn unexpected<T>(&mut self) -> Result<T> {
         self.stop();
         bail!("Unexpected typed application response")
@@ -564,6 +626,7 @@ impl Client {
         );
         self.next_id += 1;
         let initializing = matches!(method, Method::Initialize(_));
+        let role_request=match &method{Method::ChangeAgentSettingsRole(request)=>Some(request.clone()),_=>None};
         let request = Frame {
             direction: Some(Direction::ApplicationRequest(ApplicationRequest {
                 request_id: id,
@@ -577,6 +640,7 @@ impl Client {
             .context("Application RPC writer unavailable")?;
         let start = Instant::now();
         let mut reverse_seen = false;
+        let mut role_approved=None;
         loop {
             ensure!(
                 !self.abort.0.load(Ordering::Acquire),
@@ -597,10 +661,11 @@ impl Client {
             match frame.direction {
                 Some(Direction::HostRequest(reverse)) => {
                     ensure!(
-                        !reverse_seen && reverse.request_id == 1,
+                        !reverse_seen && self.last_reverse_id.checked_add(1)==Some(reverse.request_id),
                         "Unexpected reverse Host RPC ID"
                     );
                     reverse_seen = true;
+                    self.last_reverse_id=reverse.request_id;
                     let result = match reverse.method {
                         Some(HostMethod::PreviewCapability(p))
                             if initializing && self.host.capabilities().preview_capability =>
@@ -616,6 +681,15 @@ impl Client {
                                 )),
                             }
                         }
+                        Some(HostMethod::ReviewAgentSettingsRole(review)) if self.caps.as_ref().is_some_and(|c|c.agent_role_review)
+                            &&role_request.as_ref()==review.requested.as_ref()&&role_request.is_some()
+                            &&review.requested.as_ref().is_some_and(|r|r.enabled!=review.old_enabled)
+                            &&uuid::Uuid::parse_str(&review.review_id).is_ok_and(|u|u.get_version_num()==4&&u.to_string()==review.review_id)
+                            &&!review.profile_name.trim().is_empty()&&review.profile_name.len()<=256&&!review.profile_name.chars().any(char::is_control)=>{
+                            let approved=self.host.review_agent_settings_role(&review);
+                            role_approved=Some(approved);
+                            HostReply::AgentSettingsRoleDecision(AgentSettingsRoleDecision{review_id:review.review_id,requested:review.requested,approved})
+                        }
                         _ => HostReply::Error(RpcError::new(
                             -32601,
                             "Host operation unsupported in protocol v1",
@@ -625,6 +699,7 @@ impl Client {
                         !self.abort.0.load(Ordering::Acquire),
                         "Application RPC session canceled"
                     );
+                    ensure!(start.elapsed()<self.timeout,"Application RPC deadline exceeded during native review");
                     self.writer
                         .as_ref()
                         .context("Application RPC writer closed")?
@@ -643,6 +718,10 @@ impl Client {
                     );
                     return match response.result {
                         Some(Reply::Error(e)) => Err(e.into()),
+                        Some(Reply::AgentSettingsRoleResult(result)) if role_request.is_some()=>{
+                            ensure!(role_approved.is_some()&&(!result.applied||role_approved==Some(true)),"Role result without exact native review");
+                            Ok(Reply::AgentSettingsRoleResult(result))
+                        },
                         Some(result) => Ok(result),
                         None => Err(anyhow::anyhow!("Missing application RPC result")),
                     };

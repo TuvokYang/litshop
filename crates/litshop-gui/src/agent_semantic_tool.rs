@@ -22,6 +22,7 @@ pub(super) fn report(name: &str, args: &Value) -> Option<Report> {
             lines: r.checklist.iter().map(|i| format!("{}  {}", if i.done {"✓"} else {"□"}, prose(&i.item)))
                 .chain(r.dependencies.iter().map(|d| format!("{}  {}: {}", if d.resolved {"✓"} else {"□"},i18n::compact("lifecycle.card.dependency"), approval_visible(&d.id)))).collect(),
         },
+        LifecycleCall::Descriptor(r) => Report { title:"lifecycle.phase", body:prose(&r.summary), lines:vec![prose(&r.title)] },
         LifecycleCall::Phase(r) => Report { title:"lifecycle.phase", body:prose(&r.report), lines:vec![prose(&r.phase)] },
         LifecycleCall::Ask(q) => Report { title:"lifecycle.question", body:prose(&q.question), lines:q.options.iter().map(|o|format!("•  {}",prose(&o.label))).collect() },
     })

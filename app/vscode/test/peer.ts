@@ -22,19 +22,19 @@ const cap=()=>reply('capabilities',{protocolVersion:1,libraryRead:true,researchR
 let pending:any;let recoveryPending:any;let recoveryStatus:any;let saved:any;let seq=0n;const epoch='4a2c5014-6277-4506-8c92-fbd5ac47b082';const sha='1'.repeat(64);
 const fixedItem={id:'00000000-0000-0000-0000-000000000001',title:'Synthetic item',revision:7n};
 const editable={title:fixedItem.title,creators:['Synthetic author'],tags:[],collections:[]};
-const progressSession='00000000-0000-0000-0000-000000000011';
-const projectId='00000000-0000-0000-0000-000000000012';
-const taskA='00000000-0000-0000-0000-000000000021',taskB='00000000-0000-0000-0000-000000000022';
-const attemptId='00000000-0000-0000-0000-000000000031';
+const progressSession='00000000-0000-4000-8000-000000000011';
+const projectId='00000000-0000-4000-8000-000000000012';
+const taskA='00000000-0000-4000-8000-000000000021',taskB='00000000-0000-4000-8000-000000000022';
+const attemptId='00000000-0000-4000-8000-000000000031';
 const projectSummary={id:projectId,name:'Actual synthetic research',generation:5n,references:0};
-const scope={viewId:'00000000-0000-0000-0000-000000000013',projectId,projectGeneration:5n,scheduleRevision:12n,scheduleSha256:'7'.repeat(64)};
+const scope={viewId:'00000000-0000-4000-8000-000000000013',projectId,projectGeneration:5n,scheduleRevision:12n,scheduleSha256:'7'.repeat(64)};
 const counts=(done:number,total:number)=>({done,total});
 const times={createdMs:1700000000000n,updatedMs:1700000001000n,attemptCount:1n,lastRun:attemptId,startedMs:1700000000001n,endedMs:1700000001000n};
 const measured={attemptId,coverage:ResearchWorkCoverage.PARTIAL,measuredMs:33n,observedIntervals:1n,clockEpochs:1n,agentTimeUnknown:true};
-const actualAgent={profileId:'00000000-0000-0000-0000-000000000033',profileRevision:1n,profileName:'Actual profile',role:{projectId,projectGeneration:5n,bindingId:'00000000-0000-0000-0000-000000000034',bindingRevision:1n,name:'Scientific verifier',role:ResearchRole.VERIFIER}};
-const turn={attemptId,sessionEpoch:'00000000-0000-0000-0000-000000000035',telemetryId:'00000000-0000-0000-0000-000000000036',turn:1n,projectGeneration:5n,startedMs:1700000000001n,endedMs:1700000001000n,outcome:ResearchTurnOutcome.COMPLETED,statistics:{tokens:{read:12n,write:5n},tokenBasis:ResearchTokenBasis.PROVIDER_TURN,observedModelCalls:1n,elapsedMs:999n}};
+const actualAgent={profileId:'00000000-0000-4000-8000-000000000033',profileRevision:1n,profileName:'Actual profile',role:{projectId,projectGeneration:5n,bindingId:'00000000-0000-4000-8000-000000000034',bindingRevision:1n,name:'Scientific verifier',role:ResearchRole.VERIFIER}};
+const turn={attemptId,sessionEpoch:'00000000-0000-4000-8000-000000000035',telemetryId:'00000000-0000-4000-8000-000000000036',turn:1n,projectGeneration:5n,startedMs:1700000000001n,endedMs:1700000001000n,outcome:ResearchTurnOutcome.COMPLETED,statistics:{tokens:{read:12n,write:5n},tokenBasis:ResearchTokenBasis.PROVIDER_TURN,observedModelCalls:1n,elapsedMs:999n}};
 const taskRows=[{id:taskA,revision:3n,title:'Coordinator task',status:ResearchTaskStatus.CLAIMED,todoProgress:counts(0,1),resultUsable:false},{id:taskB,revision:4n,title:'Interrupted task',parentId:taskA,status:ResearchTaskStatus.INTERRUPTED,todoProgress:counts(1,1),times,actualAttemptAgent:actualAgent,effectiveWork:measured,latestRecordedTurn:turn,resultUsable:false}];
-const todoRows=[{id:'00000000-0000-0000-0000-000000000041',taskId:taskA,title:'Waiting evidence',revision:1n,status:ResearchTodoStatus.PENDING},{id:'00000000-0000-0000-0000-000000000042',taskId:taskB,title:'Actual finished evidence',revision:1n,status:ResearchTodoStatus.DONE,startedMs:times.startedMs,endedMs:times.endedMs,effectiveWork:measured}];
+const todoRows=[{id:'00000000-0000-4000-8000-000000000041',taskId:taskA,title:'Waiting evidence',revision:1n,status:ResearchTodoStatus.PENDING},{id:'00000000-0000-4000-8000-000000000042',taskId:taskB,title:'Actual finished evidence',revision:1n,status:ResearchTodoStatus.DONE,startedMs:times.startedMs,endedMs:times.endedMs,effectiveWork:measured}];
 const attemptRows=[{taskId:taskB,attemptId,claimRevision:2n,status:ResearchTaskStatus.INTERRUPTED,claimedMs:times.createdMs,startedMs:times.startedMs,endedMs:times.endedMs,actualAgent,effectiveWork:measured,latestRecordedTurn:turn}];
 let progressOpen=false;let progressReads=0;
 const decoder=new FrameDecoder(frame=>{
@@ -66,12 +66,12 @@ const decoder=new FrameDecoder(frame=>{
   if(method.case==='readCoordinatorProgress'){
     const v=method.value;
     if(!progressOpen||!mode.startsWith('progress-coordinator')||v.progressSession!==progressSession||v.scope?.viewId!==scope.viewId||v.scope.scheduleSha256!==scope.scheduleSha256||v.limit<1||v.limit>32)process.exit(122);
-    const mainId='00000000-0000-0000-0000-000000000099';
+    const mainId='00000000-0000-4000-8000-000000000099';
     const coordinatorRole={...actualAgent.role,role:ResearchRole.COORDINATOR,name:'Main coordinator'};
     const main={conversationId:mainId,revision:12n,recordedPhase:CoordinatorRecordedPhase.ACTIVE,profileId:actualAgent.profileId,profileRevision:1n,role:coordinatorRole,updatedMs:times.updatedMs,
       title:{value:'研究',sequence:8n,committedMs:times.createdMs,sourceProjectGeneration:5n,sourceProfileId:actualAgent.profileId,sourceProfileRevision:1n,sourceRole:coordinatorRole},
       ownChecklistProgress:counts(1,1)};
-    const checklist=[{id:'00000000-0000-0000-0000-000000000098',title:'核对',revision:9n,status:ResearchTodoStatus.DONE,createdMs:times.createdMs,updatedMs:times.updatedMs,endedMs:times.updatedMs}];
+    const checklist=[{id:'00000000-0000-4000-8000-000000000098',title:'核对',revision:9n,status:ResearchTodoStatus.DONE,createdMs:times.createdMs,updatedMs:times.updatedMs,endedMs:times.updatedMs}];
     const delegations=[{childTaskId:mode==='progress-coordinator-bad'?mainId:taskB,sourceConversationId:mainId,sequence:10n,createdMs:times.updatedMs,sourceRole:coordinatorRole,targetRole:actualAgent.role}];
     const absent=mode==='progress-coordinator-absent';
     const values=absent?[]:v.selection===CoordinatorPageKind.CHECKLIST?checklist:delegations;
@@ -95,7 +95,7 @@ const decoder=new FrameDecoder(frame=>{
     }
     if(!progressOpen||!mode.startsWith('progress-events')||v.progressSession!==progressSession||v.scope?.viewId!==scope.viewId||v.scope.scheduleSha256!==scope.scheduleSha256||v.limit<1||v.limit>32||v.afterSequence>12n)process.exit(121);
     // Framed protocol-only synthetic peer; not real scheduler evidence.
-    const todo='00000000-0000-0000-0000-000000000041';
+    const todo='00000000-0000-4000-8000-000000000041';
     const events=[{sequence:11n,timeMs:1700000001000n,kind:ResearchProgressEventKind.TODO_STATUS,taskId:taskA,attemptId,todoId:todo,todoStatus:ResearchTodoStatus.RUNNING},
       {sequence:12n,timeMs:1700000002200n,kind:ResearchProgressEventKind.TODO_STATUS,taskId:taskA,attemptId,todoId:todo,todoStatus:ResearchTodoStatus.DONE}];
     const remaining=events.filter(e=>e.sequence>v.afterSequence),page=remaining.slice(0,v.limit);

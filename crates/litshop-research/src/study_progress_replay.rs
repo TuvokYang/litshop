@@ -70,7 +70,7 @@ impl StudyScheduleBinding {
                         claim_revision:seq,claimed_ms:time,started_ms:None,ended_ms:None,status:TaskStatus::Claimed,agent:None
                     }).is_none(),"Duplicate attempt provenance");
                 }
-                Action::Running{id,run,agent}=>{
+                Action::Running{id,run,agent,..}=>{
                     let attempt=attempts.get_mut(run).context("Attempt claim unavailable")?;
                     ensure!(&attempt.task_id==id&&attempt.status==TaskStatus::Claimed,"Attempt start differs from claim");
                     attempt.started_ms=Some(time);attempt.status=TaskStatus::Running;attempt.agent=agent.clone();

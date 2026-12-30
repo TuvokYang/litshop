@@ -16,12 +16,33 @@ export type TaskState='pending'|'claimed'|'running'|'completed'|'failed'|'cancel
 export interface ProgressCounts {done:number;total:number}
 export interface EffectiveWork {coverage:'unknown'|'partial';measuredMs?:number;observedIntervals:number;clockEpochs:number;agentTimeUnknown:boolean}
 export interface ProgressTimes {createdMs?:number;updatedMs?:number;claimedMs?:number;startedMs?:number;endedMs?:number;invalidatedMs?:number;attemptCount?:number}
+/** Cumulative recorded evidence, not full provider/Agent totals. */
+export interface ObservedExecution {
+  coverage:'observed_only'; startedAttempts:number; recordedAttempts:number;
+  archivedPhysicalStarts:number; linkedPhysicalTurns:number;
+  providerTurns:number; observedCallTurns:number; unreportedTurns:number;
+  read?:number;write?:number;readCache?:number;writeCache?:number;inputTotal?:number;
+  observedModelCalls?:number;providerToolCalls?:number;nativeToolCalls?:number;distinctObservedToolCalls?:number;toolRounds?:number;
+  linkedWallMs?:number;averageWallTps?:number;peakReportedTps?:number;observedWallRpm?:number;cacheHitPercent?:number;
+}
 export interface RecordedTurn {attemptId:string;turn:number;startedMs:number;endedMs:number;outcome:'completed'|'cancelled'|'failed'|'interrupted';tokenBasis:'provider_turn'|'observed_model_calls'|'legacy_response_unknown_scope'|'unreported';observedModelCalls:number;elapsedMs:number;stats?:Statistics;inputTotal?:number;providerTools?:ToolCounts;nativeTools?:ToolCounts;toolCountsTruncated?:boolean}
 export interface ToolCounts {started:number;completed:number;failed:number;denied:number;unresolved:number}
 export interface ActualAgent {name:string;role?:Role;roleName?:string}
-export interface ProgressTaskRow {id:string;title:string;status:TaskState;parentId?:string;todoCounts:ProgressCounts;times?:ProgressTimes;effectiveWork?:EffectiveWork;latestTurn?:RecordedTurn;actualAgent?:ActualAgent;dependencies?:string[];blockedBy?:string[];resultUsable?:boolean}
-export interface ProgressAttemptRow {id:string;status:TaskState;times:ProgressTimes;actualAgent?:ActualAgent;effectiveWork?:EffectiveWork;latestTurn?:RecordedTurn}
-export interface ReadProgress {selection:'project'|'task';projectTitle:string;taskCounts:ProgressCounts;todoCounts:ProgressCounts;transcriptAvailable:boolean;tasks?:ProgressTaskRow[];attempts?:ProgressAttemptRow[];canSelectTask?:boolean;hasMoreTodos?:boolean;hasMoreTasks?:boolean;hasMoreAttempts?:boolean;times?:ProgressTimes;effectiveWork?:EffectiveWork;latestTurn?:RecordedTurn;actualAgent?:ActualAgent}
+/** Display-only exact owner assignment, never a launch or profile grant.
+ * All provenance revisions remain canonical uint64 decimal strings. */
+export interface AssignedRole {projectId:string;projectGeneration:string;taskId:string;taskRevision:string;bindingId:string;bindingRevision:string;profileId:string;profileRevision:string;role:Role;name:string}
+export interface CommittedSummarySource {projectId:string;projectGeneration:string;taskId:string;taskRevision:string;sourceRevision:string;attemptId:string}
+export interface CommittedSummary {source:CommittedSummarySource;profile:{profileId:string;profileRevision:string};title:string;overview:string;committedAtMs:number;legacyText:boolean}
+/** A validated non-legacy agent title is the compact persistent display
+ * title. The original authored instruction/title remains unchanged. */
+export function taskDisplayTitle(authored:string,summary?:CommittedSummary):string{
+  const title=summary?.title;return summary?.legacyText===false&&typeof title==='string'&&title.trim()===title&&Array.from(title).length>0&&Array.from(title).length<=16&&!/[\u0000-\u001f\u007f]/u.test(title)?title:authored;
+}
+interface TaskMetadata {taskRevision?:string;lastAttemptId?:string;assignedRole?:AssignedRole;committedSummary?:CommittedSummary}
+
+export interface ProgressTaskRow extends TaskMetadata {id:string;title:string;status:TaskState;parentId?:string;todoCounts:ProgressCounts;times?:ProgressTimes;effectiveWork?:EffectiveWork;execution?:ObservedExecution;latestTurn?:RecordedTurn;actualAgent?:ActualAgent;dependencies?:string[];blockedBy?:string[];resultUsable?:boolean}
+export interface ProgressAttemptRow {id:string;status:TaskState;times:ProgressTimes;actualAgent?:ActualAgent;effectiveWork?:EffectiveWork;execution?:ObservedExecution;latestTurn?:RecordedTurn}
+export interface ReadProgress extends TaskMetadata {projectGeneration?:string;selection:'project'|'task';projectTitle:string;taskCounts:ProgressCounts;todoCounts:ProgressCounts;transcriptAvailable:boolean;tasks?:ProgressTaskRow[];attempts?:ProgressAttemptRow[];canSelectTask?:boolean;hasMoreTodos?:boolean;hasMoreTasks?:boolean;hasMoreAttempts?:boolean;times?:ProgressTimes;effectiveWork?:EffectiveWork;execution?:ObservedExecution;latestTurn?:RecordedTurn;actualAgent?:ActualAgent}
 export interface TodoRow { id:string; title:string; status:TodoState; startMs?:number; endMs?:number; invalidatedMs?:number; effectiveWork?:EffectiveWork; elapsedMs?:number; toolCalls?:number; rounds?:number; reason?:string }
 export interface ConversationItem { id:string; kind:'user'|'coordinator_input'|'assistant'|'api_result'|'report'|'tool'; text:string; role?:Role; file?:WorkspaceFileRef; artifacts?:ArtifactRef[] }
 export interface ContextUsage { used:number; size:number; systemPrompt?:number; conversation?:number; tools?:number; mcp?:number }
@@ -60,6 +81,21 @@ export type HostMessage={version:1;type:'research.snapshot';snapshot:ResearchSna
 const isRecord=(v:unknown):v is Record<string,unknown> => !!v&&typeof v==='object'&&!Array.isArray(v);
 const validText=(v:unknown,limit=65536):v is string=>typeof v==='string'&&v.length<=limit&&!v.includes('\0');
 const id=(v:unknown):v is string=>typeof v==='string'&&/^[A-Za-z0-9_.:-]{1,128}$/.test(v);
+// New durable metadata uses exact canonical project/task/attempt/binding UUIDs.
+// Existing generic presentation ids remain compatible elsewhere.
+export const metadataUuid=(v:unknown):v is string=>typeof v==='string'&&/^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/.test(v);
+export const metadataProfileId=(v:unknown):v is string=>typeof v==='string'&&/^[A-Za-z0-9_-]{1,64}$/.test(v);
+export const metadataRevision=(v:unknown):v is string=>typeof v==='string'&&/^[1-9][0-9]{0,19}$/.test(v)&&BigInt(v)<=18446744073709551615n;
+export function metadataText(v:unknown,maxBytes:number,multiline=false):v is string{
+  if(typeof v!=='string'||!v.trim()||v.length>maxBytes||/[\uD800-\uDFFF]/u.test(v))return false;
+  // Match the existing Rust journal's UTF-8 bounds/control-character rules.
+  if(/\p{Cc}/u.test(multiline?v.replace(/\n/g,''):v))return false;
+  return new TextEncoder().encode(v).length<=maxBytes;
+}
+/** Older legal summaries have wider byte limits than new 16/128-scalar
+ * generation. Mark them, preserving the exact historical text. */
+export const legacySummaryText=(title:string,overview:string)=>[...title].length>16||[...overview].length>128;
+
 const uint=(v:unknown):v is number=>typeof v==='number'&&Number.isSafeInteger(v)&&v>=0;
 const finite=(v:unknown):v is number=>typeof v==='number'&&Number.isFinite(v)&&v>=0;
 const opt=(v:unknown,test:(x:unknown)=>boolean)=>v===undefined||test(v);
@@ -122,10 +158,36 @@ const progressTimes=(x:unknown)=>isRecord(x)&&optionalNumber(x,['createdMs','upd
 const boolean=(x:unknown)=>typeof x==='boolean';
 const toolCounts=(x:unknown)=>isRecord(x)&&['started','completed','failed','denied','unresolved'].every(k=>uint(x[k]));
 const actualAgent=(x:unknown)=>isRecord(x)&&validText(x.name,256)&&opt(x.role,y=>enums(roles,y))&&opt(x.roleName,y=>validText(y,256));
+const metadataOnly=(x:unknown,keys:readonly string[])=>isRecord(x)&&Object.keys(x).every(k=>keys.includes(k));
+const assignedRole=(x:unknown)=>isRecord(x)&&metadataOnly(x,['projectId','projectGeneration','taskId','taskRevision','bindingId','bindingRevision','profileId','profileRevision','role','name'])
+  &&metadataUuid(x.projectId)&&metadataRevision(x.projectGeneration)&&metadataUuid(x.taskId)&&metadataRevision(x.taskRevision)
+  &&metadataUuid(x.bindingId)&&metadataRevision(x.bindingRevision)&&metadataProfileId(x.profileId)&&metadataRevision(x.profileRevision)
+  &&enums(roles,x.role)&&metadataText(x.name,128)&&x.name.trim()===x.name;
+const summarySource=(x:unknown)=>isRecord(x)&&metadataOnly(x,['projectId','projectGeneration','taskId','taskRevision','sourceRevision','attemptId'])
+  &&metadataUuid(x.projectId)&&metadataRevision(x.projectGeneration)&&metadataUuid(x.taskId)&&metadataRevision(x.taskRevision)&&metadataRevision(x.sourceRevision)&&metadataUuid(x.attemptId);
+const summaryProfile=(x:unknown)=>isRecord(x)&&metadataOnly(x,['profileId','profileRevision'])&&metadataProfileId(x.profileId)&&metadataRevision(x.profileRevision);
+const committedSummary=(x:unknown)=>isRecord(x)&&metadataOnly(x,['source','profile','title','overview','committedAtMs','legacyText'])
+  &&summarySource(x.source)&&summaryProfile(x.profile)&&metadataText(x.title,128)&&metadataText(x.overview,2048,true)
+  &&uint(x.committedAtMs)&&x.committedAtMs>0&&x.committedAtMs<=8.64e15&&typeof x.legacyText==='boolean'
+  &&x.legacyText===legacySummaryText(x.title,x.overview);
+const taskMetadata=(x:Record<string,unknown>)=>opt(x.taskRevision,metadataRevision)&&opt(x.lastAttemptId,metadataUuid)
+  &&opt(x.assignedRole,assignedRole)&&opt(x.committedSummary,committedSummary);
+
+const executionCounters=['read','write','readCache','writeCache','inputTotal','observedModelCalls','providerToolCalls','nativeToolCalls','distinctObservedToolCalls','toolRounds','linkedWallMs'] as const;
+const executionRates=['averageWallTps','peakReportedTps','observedWallRpm','cacheHitPercent'] as const;
+export const observedExecution=(x:unknown):x is ObservedExecution=>isRecord(x)&&metadataOnly(x,['coverage','startedAttempts','recordedAttempts','archivedPhysicalStarts','linkedPhysicalTurns','providerTurns','observedCallTurns','unreportedTurns',...executionCounters,...executionRates])
+  &&x.coverage==='observed_only'&&uint(x.startedAttempts)&&x.startedAttempts>0&&uint(x.recordedAttempts)&&x.recordedAttempts>0&&x.recordedAttempts<=x.startedAttempts
+  &&uint(x.archivedPhysicalStarts)&&x.archivedPhysicalStarts>=x.recordedAttempts&&uint(x.linkedPhysicalTurns)&&x.linkedPhysicalTurns<=x.archivedPhysicalStarts
+  &&uint(x.providerTurns)&&uint(x.observedCallTurns)&&uint(x.unreportedTurns)&&x.providerTurns+x.observedCallTurns+x.unreportedTurns===x.linkedPhysicalTurns
+  &&executionCounters.every(k=>opt(x[k],uint))&&executionRates.every(k=>opt(x[k],finite))
+  &&(x.cacheHitPercent===undefined||Number(x.cacheHitPercent)<=100)
+  &&(x.linkedPhysicalTurns>0||[...executionCounters,...executionRates].every(k=>x[k]===undefined))
+  &&(x.providerTurns+x.observedCallTurns===x.linkedPhysicalTurns||['read','write','readCache','writeCache','inputTotal','cacheHitPercent','averageWallTps'].every(k=>x[k]===undefined))
+  &&(x.distinctObservedToolCalls===undefined||(typeof x.providerToolCalls==='number'&&typeof x.nativeToolCalls==='number'&&x.distinctObservedToolCalls===x.providerToolCalls+x.nativeToolCalls));
 const recordedTurn=(x:unknown)=>isRecord(x)&&id(x.attemptId)&&uint(x.turn)&&uint(x.startedMs)&&uint(x.endedMs)&&enums(['completed','cancelled','failed','interrupted'],x.outcome)&&enums(['provider_turn','observed_model_calls','legacy_response_unknown_scope','unreported'],x.tokenBasis)&&uint(x.observedModelCalls)&&uint(x.elapsedMs)&&opt(x.stats,stats)&&opt(x.inputTotal,uint)&&opt(x.providerTools,toolCounts)&&opt(x.nativeTools,toolCounts)&&opt(x.toolCountsTruncated,boolean);
-const taskRow=(x:unknown)=>isRecord(x)&&id(x.id)&&validText(x.title,4096)&&enums(taskStates,x.status)&&opt(x.parentId,id)&&counts(x.todoCounts)&&opt(x.times,progressTimes)&&opt(x.effectiveWork,effective)&&opt(x.latestTurn,recordedTurn)&&opt(x.actualAgent,actualAgent)&&opt(x.dependencies,y=>array(y,256,id))&&opt(x.blockedBy,y=>array(y,256,id))&&opt(x.resultUsable,boolean);
-const attemptRow=(x:unknown)=>isRecord(x)&&id(x.id)&&enums(taskStates,x.status)&&progressTimes(x.times)&&opt(x.effectiveWork,effective)&&opt(x.latestTurn,recordedTurn)&&opt(x.actualAgent,actualAgent);
-const progress=(x:unknown)=>isRecord(x)&&enums(['project','task'],x.selection)&&validText(x.projectTitle,4096)&&counts(x.taskCounts)&&counts(x.todoCounts)&&typeof x.transcriptAvailable==='boolean'&&opt(x.tasks,y=>array(y,256,taskRow))&&opt(x.attempts,y=>array(y,256,attemptRow))&&['canSelectTask','hasMoreTodos','hasMoreTasks','hasMoreAttempts'].every(k=>opt(x[k],boolean))&&opt(x.times,progressTimes)&&opt(x.effectiveWork,effective)&&opt(x.latestTurn,recordedTurn)&&opt(x.actualAgent,actualAgent);
+const taskRow=(x:unknown)=>isRecord(x)&&id(x.id)&&validText(x.title,4096)&&enums(taskStates,x.status)&&opt(x.parentId,id)&&counts(x.todoCounts)&&opt(x.times,progressTimes)&&opt(x.effectiveWork,effective)&&opt(x.execution,observedExecution)&&opt(x.latestTurn,recordedTurn)&&opt(x.actualAgent,actualAgent)&&opt(x.dependencies,y=>array(y,256,id))&&opt(x.blockedBy,y=>array(y,256,id))&&opt(x.resultUsable,boolean)&&taskMetadata(x);
+const attemptRow=(x:unknown)=>isRecord(x)&&id(x.id)&&enums(taskStates,x.status)&&progressTimes(x.times)&&opt(x.effectiveWork,effective)&&opt(x.execution,observedExecution)&&opt(x.latestTurn,recordedTurn)&&opt(x.actualAgent,actualAgent);
+const progress=(x:unknown)=>isRecord(x)&&enums(['project','task'],x.selection)&&validText(x.projectTitle,4096)&&counts(x.taskCounts)&&counts(x.todoCounts)&&typeof x.transcriptAvailable==='boolean'&&opt(x.tasks,y=>array(y,256,taskRow))&&opt(x.attempts,y=>array(y,256,attemptRow))&&['canSelectTask','hasMoreTodos','hasMoreTasks','hasMoreAttempts'].every(k=>opt(x[k],boolean))&&opt(x.times,progressTimes)&&opt(x.effectiveWork,effective)&&opt(x.execution,observedExecution)&&opt(x.latestTurn,recordedTurn)&&opt(x.actualAgent,actualAgent)&&opt(x.projectGeneration,metadataRevision)&&taskMetadata(x);
 const todo=(x:unknown)=>isRecord(x)&&id(x.id)&&validText(x.title,4096)&&enums(['pending','running','done','invalidated','failed'],x.status)&&optionalNumber(x,['startMs','endMs','invalidatedMs','elapsedMs','toolCalls','rounds'])&&opt(x.effectiveWork,effective)&&opt(x.reason,y=>validText(y,4096));
 const item=(x:unknown)=>isRecord(x)&&id(x.id)&&enums(['user','coordinator_input','assistant','api_result','report','tool'],x.kind)&&validText(x.text)&&opt(x.role,y=>enums(roles,y))&&opt(x.file,isWorkspaceFileRef)&&opt(x.artifacts,y=>array(y,16,isArtifactRef));
 const stats=(x:unknown)=>isRecord(x)&&optionalNumber(x,['read','write','readCache','writeCache','rounds','toolCalls'])&&optionalNumber(x,['averageTps','currentTps','peakTps','cacheHitPercent','rpm','quotaRemainingPercent'],finite)
@@ -151,22 +213,47 @@ function isReadOnlyProgressShape(s:ResearchSnapshot):boolean{
   const statsShape=(v:unknown)=>only(v,['read','write','readCache','writeCache','rounds','toolCalls','averageTps','currentTps','peakTps','cacheHitPercent','rpm']);
   const turnShape=(v:RecordedTurn)=>only(v,['attemptId','turn','startedMs','endedMs','outcome','tokenBasis','observedModelCalls','elapsedMs','stats','inputTotal','providerTools','nativeTools','toolCountsTruncated'])
     &&opt(v.stats,statsShape)&&opt(v.providerTools,toolShape)&&opt(v.nativeTools,toolShape);
-  const metadataShape=(v:Pick<ReadProgress,'times'|'effectiveWork'|'latestTurn'|'actualAgent'>)=>
+  const metadataShape=(v:Pick<ReadProgress,'times'|'effectiveWork'|'latestTurn'|'actualAgent'|'execution'>)=>
     opt(v.times,timeShape)&&opt(v.effectiveWork,workShape)
-    &&(v.latestTurn===undefined||turnShape(v.latestTurn))&&opt(v.actualAgent,agentShape);
-  const taskShape=(v:ProgressTaskRow)=>only(v,['id','title','status','parentId','todoCounts','times','effectiveWork','latestTurn','actualAgent','dependencies','blockedBy','resultUsable'])
+    &&opt(v.execution,observedExecution)&&(v.latestTurn===undefined||turnShape(v.latestTurn))&&opt(v.actualAgent,agentShape);
+  const taskShape=(v:ProgressTaskRow)=>only(v,['id','title','status','parentId','todoCounts','times','effectiveWork','execution','latestTurn','actualAgent','dependencies','blockedBy','resultUsable','taskRevision','lastAttemptId','assignedRole','committedSummary'])
     &&countShape(v.todoCounts)&&metadataShape(v);
-  const attemptShape=(v:ProgressAttemptRow)=>only(v,['id','status','times','actualAgent','effectiveWork','latestTurn'])&&metadataShape(v);
+  const attemptShape=(v:ProgressAttemptRow)=>only(v,['id','status','times','actualAgent','effectiveWork','execution','latestTurn'])&&metadataShape(v);
   // TODO invalidation reason is an explicit field of the existing authorized
   // RPC projection. Do not confuse it with a raw lifecycle report or event.
   const todoShape=(v:TodoRow)=>only(v,['id','title','status','startMs','endMs','invalidatedMs','effectiveWork','elapsedMs','toolCalls','rounds','reason'])
     &&opt(v.effectiveWork,workShape);
   const p=s.progress;
   return !!p&&only(s,['projectId','taskId','revision','locale','taskTitle','role','status','progress','todos','messages','canSend','canStop','canAttach','canVoice','voiceActive','queueModes','queue','attachments'])
-    &&only(p,['selection','projectTitle','taskCounts','todoCounts','transcriptAvailable','tasks','attempts','canSelectTask','hasMoreTodos','hasMoreTasks','hasMoreAttempts','times','effectiveWork','latestTurn','actualAgent'])
+    &&only(p,['selection','projectTitle','taskCounts','todoCounts','transcriptAvailable','tasks','attempts','canSelectTask','hasMoreTodos','hasMoreTasks','hasMoreAttempts','times','effectiveWork','execution','latestTurn','actualAgent','projectGeneration','taskRevision','lastAttemptId','assignedRole','committedSummary'])
     &&countShape(p.taskCounts)&&countShape(p.todoCounts)&&metadataShape(p)
     &&(p.tasks===undefined||p.tasks.every(taskShape))&&(p.attempts===undefined||p.attempts.every(attemptShape))
     &&s.todos.every(todoShape);
+}
+/** A valid nested DTO must also belong to this exact displayed scope and
+ * task. Recheck at the browser boundary, not just inside the RPC adapter. */
+function exactProgressMetadata(s:ResearchSnapshot):boolean{
+  const p=s.progress;
+  if(!p)return true;
+  const head=BigInt(s.revision);
+  const check=(row:TaskMetadata,taskId:string,status:TaskState)=>{
+    if(row.taskRevision!==undefined&&BigInt(row.taskRevision)>head)return false;
+    if(!row.assignedRole&&!row.committedSummary)return true;
+    if(!metadataUuid(s.projectId)||!metadataUuid(taskId)||!p.projectGeneration||!row.taskRevision||head<=0n)return false;
+    const exact=(source:{projectId:string;projectGeneration:string;taskId:string;taskRevision:string})=>
+      source.projectId===s.projectId&&source.projectGeneration===p.projectGeneration&&source.taskId===taskId&&source.taskRevision===row.taskRevision;
+    if(row.assignedRole&&!exact(row.assignedRole))return false;
+    if(row.committedSummary){
+      const source=row.committedSummary.source;
+      if(!exact(source)||!row.lastAttemptId||source.attemptId!==row.lastAttemptId
+        ||BigInt(source.sourceRevision)<BigInt(row.taskRevision)||BigInt(source.sourceRevision)>head
+        ||!['running','completed','failed'].includes(status))return false;
+    }
+    return true;
+  };
+  if(p.selection==='project'&&(p.assignedRole!==undefined||p.committedSummary!==undefined||p.taskRevision!==undefined||p.lastAttemptId!==undefined))return false;
+  if(p.selection==='task'&&!check(p,s.taskId,s.status))return false;
+  return p.tasks===undefined||p.tasks.every(row=>check(row,row.id,row.status));
 }
 export function decodeHostMessage(value:unknown):HostMessage|undefined{
   if(!isRecord(value)||value.version!==1)return undefined;
@@ -183,6 +270,7 @@ export function decodeHostMessage(value:unknown):HostMessage|undefined{
     ||!opt(s.agents,choices)||!opt(s.models,choices)||!opt(s.thinking,choices)||!opt(s.policy,policy)||!opt(s.stats,stats)
     ||!opt(s.submissionResult,x=>isRecord(x)&&id(x.requestId)&&typeof x.accepted==='boolean')||!opt(s.pendingPermission,x=>isRecord(x)&&id(x.id)&&validText(x.title,4096)&&opt(x.description,y=>validText(y,8192))&&array(x.options,16,y=>isRecord(y)&&id(y.id)&&validText(y.label,128))))return undefined;
   const typed=s as unknown as ResearchSnapshot;
+  if(!exactProgressMetadata(typed))return undefined;
   // A read projection is not an Agent session. Reject inconsistent payloads
   // rather than showing actionable controls or a fabricated transcript.
   if(typed.progress&&!typed.progress.transcriptAvailable&&(!isReadOnlyProgressShape(typed)||typed.messages.length||typed.canSend||typed.canStop||typed.canAttach||typed.canVoice||typed.voiceActive||typed.queueModes.length||typed.queue.length||typed.attachments.length))return undefined;
@@ -193,7 +281,7 @@ export function decodeHostMessage(value:unknown):HostMessage|undefined{
   if(typed.messages.reduce((n,m)=>n+m.text.length,0)+typed.queue.reduce((n,m)=>n+m.text.length,0)>4*1024*1024)return undefined;
   return {version:1,type:'research.snapshot',snapshot:typed};
 }
-export function formatTokens(v:number):string{const [n,suffix]=v>=1_000_000?[v/1_000_000,'M']:v>=1000?[v/1000,'K']:[v,''];return n.toFixed(2)+suffix}
+export function formatTokens(v:number):string{const [n,suffix]=v>=1_000_000_000?[v/1_000_000_000,'B']:v>=1_000_000?[v/1_000_000,'M']:v>=1000?[v/1000,'k']:[v,''];return n.toFixed(2)+suffix}
 
 export function formatBalance(amount:number,currency:string):string|undefined{
   if(currency==='CNY')return '￥'+amount.toFixed(2);if(currency==='USD')return '$'+amount.toFixed(2);

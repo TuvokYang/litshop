@@ -51,6 +51,9 @@ message Capabilities {
   bool research_coordinator_progress = 76; // distinct verified main Coordinator; read-only
   bool research_task_history = 79; // reviewed immutable actual child attempt text
   bool research_progress_coordinator_events = 78; // RPC75 opt-in expanded structural events
+  bool agent_settings_owner = 80; // explicitly bound native stdio only
+  string agent_settings_session = 81;
+  bool agent_role_review = 82;
 }
 message HostCapabilities {
   bool preview_capability = 1;
@@ -59,6 +62,8 @@ message HostCapabilities {
   bool pick_file = 4;
   bool current_workspace = 5;
   bool watch_workspace = 6;
+  bool agent_settings_owner = 80;
+  bool agent_role_review = 81;
 }
 message ItemCursor { string title = 1; string id = 2; }
 message ListItems { ItemCursor after = 1; uint32 limit = 2; }
@@ -115,6 +120,8 @@ message ApplicationRequest {
     ReadCoordinatorProgress read_coordinator_progress = 76;
     ReadCoordinatorHistory read_coordinator_history = 77;
     ReadTaskHistory read_task_history = 79;
+    ListAgentSettingsProfiles list_agent_settings_profiles = 80;
+    ChangeAgentSettingsRole change_agent_settings_role = 81;
   }
 }
 message ApplicationResponse {
@@ -138,6 +145,8 @@ message ApplicationResponse {
     CoordinatorProgressPage coordinator_progress_page = 76;
     CoordinatorHistoryPage coordinator_history_page = 77;
     TaskHistoryPage task_history_page = 79;
+    AgentSettingsProfiles agent_settings_profiles = 80;
+    AgentSettingsRoleResult agent_settings_role_result = 81;
   }
 }
 
@@ -505,6 +514,29 @@ message ResearchCommittedTaskSummary {
   string overview = 4;
   uint64 committed_at_ms = 5;
 }
+// Sum of only exact linked durable physical turn receipts. Coverage counts
+// describe archived starts/attempts, not complete provider history; absence
+// is unknown. No per-TODO/model-only duration or logical-round inference.
+message ResearchObservedExecution {
+  uint64 started_attempts = 1;
+  uint64 recorded_attempts = 2;
+  uint64 archived_physical_starts = 3;
+  uint64 linked_physical_turns = 4;
+  uint64 provider_turns = 5;
+  uint64 observed_call_turns = 6;
+  uint64 unreported_turns = 7;
+  ResearchTokens tokens = 8;
+  optional uint64 observed_model_calls = 9;
+  optional uint64 provider_tool_calls = 10;
+  optional uint64 native_tool_calls = 11;
+  optional uint64 distinct_observed_tool_calls = 12;
+  optional uint64 tool_rounds = 13;
+  optional uint64 linked_wall_ms = 14;
+  optional double average_wall_tps = 15;
+  optional double peak_reported_tps = 16;
+  optional double observed_wall_rpm = 17;
+  optional double cache_hit_percent = 18;
+}
 message ResearchTaskProjection {
   string id = 1;
   uint64 revision = 2;
@@ -524,6 +556,7 @@ message ResearchTaskProjection {
   ResearchRecordedTurn latest_recorded_turn = 16;
   ResearchAssignedRole assigned_role = 17; // exact current binding, not actual attempt
   ResearchCommittedTaskSummary committed_summary = 18; // absent if stale/unrecorded
+  ResearchObservedExecution execution = 19; // observed history across all actual task attempts
 }
 message ResearchTodoProjection {
   string id = 1;
@@ -550,6 +583,7 @@ message ResearchAttemptProjection {
   ResearchAgentReceipt actual_agent = 8;
   ResearchMeasuredWork effective_work = 9;
   ResearchRecordedTurn latest_recorded_turn = 10;
+  ResearchObservedExecution execution = 11; // same attempt only
 }
 message ResearchTaskRows { repeated ResearchTaskProjection rows = 1; }
 message ResearchTodoRows { repeated ResearchTodoProjection rows = 1; }
@@ -610,6 +644,7 @@ message HostRequest {
     PickFile pick_file = 5;
     Empty workspace_current = 6;
     WatchWorkspace workspace_watch = 7;
+    ReviewAgentSettingsRole review_agent_settings_role = 80;
   }
 }
 message HostResponse {
@@ -621,6 +656,7 @@ message HostResponse {
     PickedFiles files = 5;
     WorkspaceBinding workspace = 6;
     WatchReceipt watch = 7;
+    AgentSettingsRoleDecision agent_settings_role_decision = 80;
   }
 }
 message ApplicationEvent {
@@ -842,4 +878,74 @@ message TaskHistoryPage {
   repeated CoordinatorHistoryChunk chunks = 7;
   CoordinatorHistoryCursor next = 8;
   optional string session_epoch = 9;
+}
+
+// Owner-only settings lane. The daemon receives a fixed root ONLY through
+// trusted startup arguments. No profile program, arguments, environment,
+// prompt, workspace paths, secrets, provider probe or execution is serialized.
+// Ordinary progress/browser RPC cannot enable this through HostCapabilities.
+enum AgentSettingsRole {
+  AGENT_SETTINGS_ROLE_UNSPECIFIED = 0;
+  AGENT_SETTINGS_ROLE_COORDINATOR = 1;
+  AGENT_SETTINGS_ROLE_EXECUTOR = 2;
+  AGENT_SETTINGS_ROLE_VERIFIER = 3;
+  AGENT_SETTINGS_ROLE_WRITER = 4;
+  AGENT_SETTINGS_ROLE_REVIEWER = 5;
+}
+enum AgentSettingsApprovalMode {
+  AGENT_SETTINGS_APPROVAL_MODE_UNSPECIFIED = 0;
+  AGENT_SETTINGS_APPROVAL_MODE_MANUAL = 1;
+  AGENT_SETTINGS_APPROVAL_MODE_SCOPED_AUTO = 2;
+  AGENT_SETTINGS_APPROVAL_MODE_REVIEWER = 3;
+}
+enum AgentSettingsTransport {
+  AGENT_SETTINGS_TRANSPORT_UNSPECIFIED = 0;
+  AGENT_SETTINGS_TRANSPORT_NATIVE = 1;
+  AGENT_SETTINGS_TRANSPORT_XML = 2;
+  AGENT_SETTINGS_TRANSPORT_BOTH = 3;
+}
+message AgentSettingsProfile {
+  string id = 1;
+  uint64 revision = 2;
+  string name = 3;
+  bool enabled = 4;
+  repeated AgentSettingsRole roles = 5;
+  optional string declared_provider = 6;
+  optional uint32 context_budget = 7;
+  AgentSettingsTransport transport = 8;
+  uint32 tool_count = 9;
+  AgentSettingsApprovalMode edit = 10;
+  AgentSettingsApprovalMode delete = 11;
+  AgentSettingsApprovalMode execute = 12;
+  AgentSettingsApprovalMode external = 13;
+}
+message ListAgentSettingsProfiles { string settings_session = 1; }
+message AgentSettingsProfiles {
+  string settings_session = 1;
+  string view_id = 2; // exact last registry view, retained only in the daemon
+  repeated AgentSettingsProfile profiles = 3;
+  bool role_review_available = 4;
+}
+message ChangeAgentSettingsRole {
+  string settings_session = 1;
+  string view_id = 2;
+  string profile_id = 3;
+  uint64 expected_profile_revision = 4;
+  AgentSettingsRole role = 5;
+  bool enabled = 6;
+}
+message ReviewAgentSettingsRole {
+  string review_id = 1;
+  ChangeAgentSettingsRole requested = 2;
+  string profile_name = 3;
+  bool old_enabled = 4;
+}
+message AgentSettingsRoleDecision {
+  string review_id = 1;
+  ChangeAgentSettingsRole requested = 2;
+  bool approved = 3;
+}
+message AgentSettingsRoleResult {
+  bool applied = 1;
+  AgentSettingsProfiles snapshot = 2; // actual refreshed registry on success or denial
 }
