@@ -31,7 +31,7 @@ impl AgentWindow {
                 .child(ds::icon("shield",palette.muted,14.))
                 .child(i18n::text("agent.permission.auto"))
                 .child(ds::icon(if open{"chevron-down"}else{"chevron-up"},palette.muted,14.)));
-        div().w_full().child(gpui_component::popover::Popover::new(SharedString::from(format!("agent-policy-{}",id)))
+        div().w_full().min_w_0().flex().items_center().gap_1().child(gpui_component::popover::Popover::new(SharedString::from(format!("agent-policy-{}",id)))
             .trigger(trigger).anchor(gpui::Corner::BottomLeft).appearance(true).overlay_closable(true)
             .open(open).on_open_change(move|next,_,cx|{let _=state_weak.update(cx,|this,cx|{
                 if this.active==open_id{this.workspace_policy_open=next.then(||open_id.clone());cx.notify();}
@@ -45,20 +45,23 @@ impl AgentWindow {
     fn workspace_policy_panel(id:String,policy:litshop_plugins::approval_policy::WorkspaceAccessPolicy,enabled:bool,width:f32,cx:&mut Context<Self>)->Div{
         let palette=session_controls::composer_palette(cx);
         div().w(px(width)).min_w_0().flex().flex_col().gap_2().px_2().py_1().text_xs()
-            .children([true,false].into_iter().map(|inside|{
-                let flags=if inside{policy.inside}else{policy.outside};
-                let label=if inside{"agent.permission.inside"}else{"agent.permission.outside"};
-                let scope_tip:SharedString=i18n::text(if inside{"agent.permission.inside-tip"}else{"agent.permission.outside-tip"}).into();
-                div().flex().items_center().gap_2().flex_shrink_0()
-                   .child(div().id(SharedString::from(format!("agent-policy-scope-{inside}"))).text_color(rgb(palette.muted))
-                       .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(scope_tip.clone()).build(window,cx))
-                       .child(i18n::text(label)))
-                   .children([Permission::Read,Permission::Write,Permission::Execute].into_iter().map(|permission|{
+            .child(div().flex().items_center().gap_2()
+                .child(div().w(px(96.)))
+                .children([true,false].into_iter().map(|inside|{
+                    let scope_tip:SharedString=i18n::text(if inside{"agent.permission.inside-tip"}else{"agent.permission.outside-tip"}).into();
+                    div().id(SharedString::from(format!("agent-policy-scope-{inside}"))).flex_1().min_w_0().text_color(rgb(palette.muted))
+                        .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(scope_tip.clone()).build(window,cx))
+                        .child(i18n::text(if inside{"agent.permission.inside"}else{"agent.permission.outside"}))
+                })))
+            .children([Permission::Read,Permission::Write,Permission::Execute].into_iter().map(|permission|{
+                div().flex().items_center().gap_2().child(div().w(px(96.)).child(i18n::text(permission.key())))
+                   .children([true,false].into_iter().map(|inside|{
+                       let flags=if inside{policy.inside}else{policy.outside};
                        let id=id.clone();
                        let tip=i18n::text(if !enabled{"agent.permission.locked"}else if !inside{"agent.permission.outside-tip"}
                            else if matches!(permission,Permission::Execute){"agent.permission.execute-tip"}else{"agent.permission.inside-tip"});
-                       Checkbox::new(SharedString::from(format!("agent-policy-{inside}-{}",permission.key()))).small()
-                           .label(i18n::compact(permission.key())).checked(permission.get(&flags)).disabled(!enabled)
+                       div().flex_1().min_w_0().child(Checkbox::new(SharedString::from(format!("agent-policy-{inside}-{}",permission.key()))).small()
+                           .checked(permission.get(&flags)).disabled(!enabled)
                            .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip).build(window,cx))
                            .on_click(cx.listener(move|this,checked:&bool,_,cx|{
                                let result=(||->Result<()>{
@@ -71,7 +74,7 @@ impl AgentWindow {
                                    this.clear_review();Ok(())
                                })();
                                this.report(result,cx);
-                           }))
+                           })))
                    }))
             }))
     }

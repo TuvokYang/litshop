@@ -274,24 +274,48 @@ fn render_progress_rows(items:Vec<(litshop_research::study_scheduler::StudyTodo,
                     }))
             }))
 }
+/// A selectable native block avoids Button's intrinsic nowrap and centering.
+#[derive(gpui::IntoElement)]
+struct TaskPromptTrigger{ id:SharedString,title:String,prompt:String,tip:String,selected:bool }
+impl gpui_component::Selectable for TaskPromptTrigger{
+    fn selected(mut self,selected:bool)->Self{self.selected=selected;self}
+    fn is_selected(&self)->bool{self.selected}
+}
+impl gpui::RenderOnce for TaskPromptTrigger{
+    fn render(self,_window:&mut Window,_cx:&mut App)->impl IntoElement{
+        let tip=self.tip;
+        div().w_full().min_w_0().flex().justify_center()
+            .child(div().id(self.id).w_full().max_w(px(780.)).min_w_0().flex().flex_col().gap_1().px_2().py_1().rounded_md()
+                .cursor_pointer().tab_index(0).when(self.selected,|s|s.bg(rgb(ds::SELECTED))).hover(|s|s.bg(rgb(ds::HOVER)))
+                .tooltip(move|window,cx|{
+                    let tip=tip.clone();
+                    gpui_component::tooltip::Tooltip::element(move|_,_|div().w(px(520.)).max_h(px(400.)).overflow_hidden().text_xs().whitespace_normal().child(tip.clone()))
+                        .build(window,cx)
+                })
+                .child(div().w_full().min_w_0().truncate().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(self.title))
+                .child(div().w_full().min_w_0().max_h(px(72.)).overflow_hidden().flex().flex_col().children(prompt_lines(&self.prompt))))
+    }
+}
+fn prompt_lines(text:&str)->Vec<Div>{
+    text.split('\n').map(|line|
+        div().w_full().min_w_0().flex_shrink_0().text_sm().line_height(px(18.)).whitespace_normal()
+            .child(if line.is_empty(){" ".into()}else{approval_visible(line.strip_suffix('\r').unwrap_or(line))})
+    ).collect()
+}
 /// The authored prompt is never rewritten or clipped in storage. The compact
-/// header clips only its viewport; click opens the complete scrollable text.
+/// header clips only its four-line viewport; click opens complete retained text.
 pub(in crate::agent_ui) fn render_task_prompt_header(task:&StudyTask,data:&StudyDashboard,metric:Option<&super::TaskRunStatistics>,work:Option<&EffectiveWorkSummary>)->gpui_component::popover::Popover{
-    let full=approval_visible(&task.prompt);
-    let tip=format!("{} · {} · r{}\n{}\n{}\n{}",i18n::text("study.task.title"),task.id,task.revision,full,timeline(data,task,work),metric.map(metric_details).unwrap_or_else(||i18n::text("agent.live.unreported").into()));
-    let expanded=full.clone();let title=approval_visible(&task.title);let label=title.clone();
-    let trigger=Button::new(SharedString::from(format!("study-task-text-{}",task.id))).ghost().w_full().h_auto().min_h(px(24.)).px_2().py_1()
-        .tooltip(tip).child(div().w_full().min_w_0().overflow_hidden().flex().flex_col().items_start().gap_1()
-            .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(label))
-            .child(div().w_full().max_h(px(72.)).overflow_hidden().text_sm().line_height(px(18.)).whitespace_normal().child(full)));
+    let tip=format!("{} · {} · r{}\n{}\n{}\n{}",i18n::text("study.task.title"),task.id,task.revision,approval_visible(&task.prompt),timeline(data,task,work),metric.map(metric_details).unwrap_or_else(||i18n::text("agent.live.unreported").into()));
+    let prompt=task.prompt.clone();let title=approval_visible(&task.title);
+    let trigger=TaskPromptTrigger{id:SharedString::from(format!("study-task-text-{}",task.id)),title:title.clone(),prompt:prompt.clone(),tip,selected:false};
     gpui_component::popover::Popover::new(SharedString::from(format!("study-task-text-popover-{}",task.id)))
         .trigger(trigger).anchor(gpui::Corner::TopLeft).appearance(true).overlay_closable(true)
         .content(move|_,window,_|{
             let width=(f32::from(window.viewport_size().width)-280.).clamp(180.,780.);
             let height=(f32::from(window.viewport_size().height)-420.).clamp(48.,420.);
             div().id("study-task-text-scroll").w(px(width)).max_h(px(height)).overflow_y_scroll().flex().flex_col().gap_2()
-                .child(div().font_weight(gpui::FontWeight::SEMIBOLD).text_sm().child(title.clone()))
-                .child(div().w_full().whitespace_normal().text_sm().child(expanded.clone()))
+                .child(div().w_full().min_w_0().font_weight(gpui::FontWeight::SEMIBOLD).text_sm().child(title.clone()))
+                .children(prompt_lines(&prompt))
         })
 }
 
