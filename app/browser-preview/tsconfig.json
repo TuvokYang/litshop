@@ -1,0 +1,9 @@
+{
+  "compilerOptions": {
+    "target":"ES2022", "module":"ESNext", "moduleResolution":"Bundler", "strict":true,
+    "noEmit":true,"skipLibCheck":true,"esModuleInterop":true,"baseUrl":".",
+    "typeRoots":["../vscode/node_modules/@types"],
+    "paths":{"@bufbuild/protobuf":["../vscode/node_modules/@bufbuild/protobuf/dist/esm/index.d.ts"],"@bufbuild/protobuf/*":["../vscode/node_modules/@bufbuild/protobuf/dist/esm/*/index.d.ts"]}
+  },
+  "include":["src/**/*.ts","test/**/*.ts"]
+}

@@ -1,0 +1,10 @@
+{
+  "name": "litshop-dev-browser-preview",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "build": "node build.mjs",
+    "dev": "npm run build && node dist/server.cjs",
+    "test": "npm run build && node --test dist/server.test.cjs"
+  }
+}
