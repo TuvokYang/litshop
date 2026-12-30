@@ -1,4 +1,4 @@
-import {decodeHostMessage,formatTokens,isWorkspaceFileRef,visibleArtifactActions,type ArtifactRef,type Command,type ResearchHost,type ResearchSnapshot,type ChoiceGroup,type TodoRow,type Statistics,type Role,type TaskState,type ProgressCounts,type ProgressTimes,type EffectiveWork,type RecordedTurn,type ActualAgent,type ProgressTaskRow,type ToolCounts} from './contracts.js';
+import {decodeHostMessage,formatTokens,formatBalance,toolbarStatistics,isWorkspaceFileRef,visibleArtifactActions,type ArtifactRef,type Command,type ResearchHost,type ResearchSnapshot,type ChoiceGroup,type TodoRow,type Statistics,type Role,type TaskState,type ProgressCounts,type ProgressTimes,type EffectiveWork,type RecordedTurn,type ActualAgent,type ProgressTaskRow,type ToolCounts} from './contracts.js';
 const el=<K extends keyof HTMLElementTagNameMap>(tag:K,cls='',text?:string):HTMLElementTagNameMap[K]=>{
   const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n;
 };
@@ -15,7 +15,7 @@ const formatDecimal=(v:number)=>v.toFixed(2);
 export class ResearchView {
   private snapshot?:ResearchSnapshot;
   private overlay?:'progress'|'task';
-  private panel?:'policy'|'usage'|'agent'|'model'|'thinking';
+  private panel?:'policy'|'usage'|'agent'|'model'|'thinking'|'queue'|'context'|'quota'|'balance';
   private drafts=new Map<string,string>();
   private request=0;
   private pendingSubmissions=new Map<string,{requestId:string;text:string}>();
@@ -121,37 +121,75 @@ export class ResearchView {
     const card=el('section','permission-card');card.setAttribute('role','group');card.setAttribute('aria-label',p.title);card.append(el('strong','',p.title));if(p.description)card.append(el('p','',p.description));const actions=el('div','inline');for(const o of p.options)actions.append(button(o.label,'flat',()=>this.intent({kind:'answer_permission',requestId:p.id,optionId:o.id})));card.append(actions);return card;
   }
   private artifactRow(s:ResearchSnapshot,artifact:ArtifactRef){
-    const row=el('div','artifact-receipt-row');const path=el('span','artifact-relative',artifact.file.relativePath);path.title=artifact.file.relativePath;
-    row.append(this.glyph(artifact.kind==='pdf'?'pdf':artifact.kind==='source'?'code-file':'document'),path);
-    for(const mode of visibleArtifactActions(s,artifact)){
-      const label=(mode==='open'?'打开':'预览')+' '+artifact.file.relativePath;
-      row.append(this.iconButton(mode==='open'?'code-file':'region',label,()=>{
-        // Detached UI from a previous revision/task must not dispatch intent.
-        if(this.snapshot!==s)return;
-        this.intent({kind:'open_artifact',artifact,mode});
-      }));
-    }return row;
+    const row=el('div','artifact-receipt-row');const actions=visibleArtifactActions(s,artifact);
+    const preferred=artifact.kind==='source'?'open':'preview';
+    const mode=actions.includes(preferred)?preferred:actions[0];
+    const label=artifact.file.relativePath;
+    if(mode){
+      const link=button(label,'artifact-link',()=>{if(this.snapshot===s)this.intent({kind:'open_artifact',artifact,mode})});
+      link.title=label;row.append(link);
+    }else{const path=el('span','artifact-relative',label);path.title=label;row.append(path)}
+    return row;
   }
   private artifacts(s:ResearchSnapshot){
     if(!s.artifacts?.length)return undefined;
     const list=el('div','artifact-receipts');list.setAttribute('aria-label','成果');for(const artifact of s.artifacts)list.append(this.artifactRow(s,artifact));return list;
   }
+  private miniUsage(kind:'quota'|'balance',value:string,iconName:string,label:string){
+    const wrap=el('div','dropdown up');const trigger=button('','meta-control quota-control menu-trigger',()=>this.toggle(kind));
+    trigger.title=label+' '+value;trigger.setAttribute('aria-label',trigger.title);trigger.setAttribute('aria-expanded',String(this.panel===kind));
+    trigger.append(el('span','wide-value',value));const narrow=el('span','narrow-value');narrow.append(this.glyph(iconName));trigger.append(narrow);wrap.append(trigger);
+    if(this.panel===kind){const pop=el('div','popup align-right mini-usage',label+' '+value);wrap.append(pop)}return wrap;
+  }
   private composer(s:ResearchSnapshot){
-    const shell=el('div','composer-shell');const authority=el('div','composer-authority');if(s.policy){const b=button('','meta-control menu-trigger',()=>this.toggle('policy'));b.title='项目权限';b.setAttribute('aria-expanded',String(this.panel==='policy'));b.append(this.glyph('shield'),el('span','wide-value',modeLabels[s.policy.mode]),this.glyph('chevron-down'));authority.append(b);if(this.panel==='policy'){const p=this.policyPanel(s);if(p)authority.append(p)}shell.append(authority)}
-    const comp=el('div','composer');const key=this.key(s);if(s.attachments.length){const attachments=el('div','attachments');for(const file of s.attachments){const chip=el('div','chip');const name=el('span','artifact-relative',file.relativePath);name.title=file.relativePath;chip.append(name,this.iconButton('close','移除附件',()=>this.intent({kind:'remove_attachment',file})));attachments.append(chip)}comp.append(attachments)}
-    const input=el('textarea');input.value=this.drafts.get(key)??'';input.rows=3;input.maxLength=65536;input.placeholder='输入研究内容';input.setAttribute('aria-label','研究输入');
+    const shell=el('div','composer-shell');const authority=el('div','composer-authority');
+    if(s.policy){
+      const drop=el('div','dropdown up');const b=button('','meta-control menu-trigger',()=>this.toggle('policy'));b.title='项目权限';b.setAttribute('aria-label',modeLabels[s.policy.mode]);b.setAttribute('aria-expanded',String(this.panel==='policy'));
+      const shield=el('span','policy-shield');shield.append(this.glyph('shield'));const chevron=el('span','policy-chevron');chevron.append(this.glyph('chevron-down'));b.append(shield,el('span','wide-value',modeLabels[s.policy.mode]),chevron);drop.append(b);if(this.panel==='policy'){const p=this.policyPanel(s);if(p)drop.append(p)}authority.append(drop);shell.append(authority);
+    }
+    const comp=el('div','composer');const key=this.key(s);
+    if(s.attachments.length){const attachments=el('div','attachments');for(const file of s.attachments){const chip=el('div','chip');const name=el('span','artifact-relative',file.relativePath);name.title=file.relativePath;chip.append(name,this.iconButton('close','移除附件',()=>this.intent({kind:'remove_attachment',file})));attachments.append(chip)}comp.append(attachments)}
+    if(s.contexts?.length){const chips=el('div','context-chips');for(const context of s.contexts){const chip=el('div','chip');chip.append(el('span','',context.label),this.iconButton('close','移除上下文',()=>this.intent({kind:'remove_context',id:context.id})));chips.append(chip)}comp.append(chips)}
+    const input=el('textarea');input.value=this.drafts.get(key)??'';input.rows=3;input.maxLength=65536;input.placeholder='输入消息';input.setAttribute('aria-label','研究输入');
     const resize=()=>{input.style.height='auto';input.style.height=Math.min(144,Math.max(72,input.scrollHeight))+'px'};
-    input.oninput=()=>{this.drafts.set(key,input.value);resize();send.disabled=s.canStop?false:(!s.canSend||!input.value.trim()||this.pendingSubmissions.has(key))};input.disabled=!s.canSend&&!s.canStop&&s.queueModes.length===0;
-    const actions=el('div','composer-input-actions');actions.append(el('span','spacer'));
+    const actions=el('div','composer-input-actions');
+    if(s.contextChoices?.length||s.canAttach)actions.append(el('div','composer-hint',s.contextChoices?.length?(s.canAttach?'输入 @ 添加上下文，添加文件或图片':'输入 @ 添加上下文'):'添加文件或图片'));
+    actions.append(el('span','spacer'));
     const submit=(when?:'next_turn'|'after_completion')=>{const text=input.value;if(!text.trim()||this.pendingSubmissions.has(key)||(!when&&!s.canSend)||(when&&!s.queueModes.includes(when)))return;
-      this.drafts.set(key,text);
-      this.intent({kind:'submit',text,...(when?{when}:{})},requestId=>this.pendingSubmissions.set(key,{requestId,text}));
-      send.disabled=!s.canStop;};
-    if(s.queueModes.length){const q=el('select','queue-select');q.setAttribute('aria-label','排队输入');q.append(new Option('排队',''));for(const mode of s.queueModes)q.append(new Option(mode==='next_turn'?'下一轮':'完成后',mode));q.onchange=()=>{if(q.value==='next_turn'||q.value==='after_completion')submit(q.value);q.value=''};actions.append(q)}
-    const send=this.iconButton(s.canStop?'stop':'send',s.canStop?'暂停':'发送',()=>s.canStop?this.intent({kind:'stop'}):submit(),s.canStop?false:(!s.canSend||!input.value.trim()||this.pendingSubmissions.has(key)));actions.append(send);input.onkeydown=e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Enter'&&s.canSend){e.preventDefault();submit()}};comp.append(input,actions);shell.append(comp);
-    const bar=el('div','composer-toolbar');if(s.canAttach)bar.append(this.iconButton('attachment','添加附件',()=>this.intent({kind:'pick_attachment'})));
-    if(s.agents)bar.append(this.choiceControl('agent',s.agents,'agent','Agent'));if(s.models)bar.append(this.choiceControl('model',s.models,'code-file','模型'));if(s.thinking)bar.append(this.choiceControl('thinking',s.thinking,'clock','思考'));
-    bar.append(el('span','spacer'));if(s.stats){const stat=s.stats;const bits:string[]=[];if(stat.rounds!==undefined)bits.push(String(stat.rounds));if(stat.averageTps!==undefined)bits.push(stat.averageTps.toFixed(2)+' TPS');if(bits.length)bar.append(el('span','toolbar-stats',bits.join(' · ')));bar.append(el('span','spacer'));const right=el('div','toolbar-right');if(stat.quotaRemainingPercent!==undefined)right.append(el('span','quota-text',Math.round(stat.quotaRemainingPercent)+'%'));if(stat.balance)right.append(el('span','quota-text',stat.balance.currency+' '+stat.balance.amount.toFixed(2)));if(stat.context||Object.keys(stat).length){const usage=button('','meta-control ring-button',()=>this.toggle('usage'));usage.title='上下文和统计';usage.setAttribute('aria-label','上下文和统计');usage.setAttribute('aria-expanded',String(this.panel==='usage'));usage.append(stat.context?this.ring(stat.context.used,stat.context.size):this.glyph('info'));const wrap=el('div','dropdown up');wrap.append(usage);if(this.panel==='usage')wrap.append(this.usagePanel(stat));right.append(wrap)}bar.append(right)}shell.append(bar);requestAnimationFrame(resize);return shell;
+      this.drafts.set(key,text);this.panel=undefined;
+      this.intent({kind:'submit',text,...(when?{when}:{})},requestId=>this.pendingSubmissions.set(key,{requestId,text}));send.disabled=!s.canStop;if(queueWrap)queueWrap.hidden=true;
+    };
+    let queueWrap:HTMLDivElement|undefined;
+    if(s.queueModes.length){
+      queueWrap=el('div','dropdown up');queueWrap.hidden=!input.value.trim()||this.pendingSubmissions.has(key);
+      const q=this.iconButton('list','排队',()=>this.toggle('queue'));q.setAttribute('aria-expanded',String(this.panel==='queue'));queueWrap.append(q);
+      if(this.panel==='queue'){const menu=el('div','popup align-right');menu.setAttribute('role','menu');for(const mode of s.queueModes){const item=button(mode==='next_turn'?'下一轮':'完成后','ghost',()=>submit(mode));item.setAttribute('role','menuitem');menu.append(item)}queueWrap.append(menu)}actions.append(queueWrap);
+    }
+    if(s.canVoice)actions.append(this.iconButton(s.voiceActive?'stop':'mic',s.voiceActive?'停止录音':'语音输入',()=>this.intent({kind:'voice_input'})));
+    const send=this.iconButton(s.canStop?'stop':'send',s.canStop?'暂停':'发送',()=>s.canStop?this.intent({kind:'stop'}):submit(),s.canStop?false:(!s.canSend||!input.value.trim()||this.pendingSubmissions.has(key)));actions.append(send);
+    input.disabled=!s.canSend&&!s.canStop&&s.queueModes.length===0;
+    input.oninput=()=>{this.drafts.set(key,input.value);resize();send.disabled=s.canStop?false:(!s.canSend||!input.value.trim()||this.pendingSubmissions.has(key));if(queueWrap)queueWrap.hidden=!input.value.trim()||this.pendingSubmissions.has(key);
+      if(s.contextChoices?.length&&input.value.endsWith('@')&&this.panel!=='context'){this.panel='context';this.render()}
+    };
+    input.onkeydown=e=>{if((e.ctrlKey||e.metaKey)&&e.key==='Enter'&&s.canSend){e.preventDefault();submit()}if(e.key==='Escape'&&this.panel){this.panel=undefined;this.render()}};
+    comp.append(input,actions);shell.append(comp);
+    const bar=el('div','composer-toolbar');
+    if(s.contextChoices?.length){
+      const drop=el('div','dropdown up');const at=this.iconButton('at-sign','添加上下文',()=>this.toggle('context'));at.setAttribute('aria-expanded',String(this.panel==='context'));drop.append(at);
+      if(this.panel==='context'){const menu=el('div','popup');menu.setAttribute('role','menu');for(const choice of s.contextChoices){const option=button(choice.label,'ghost',()=>{this.panel=undefined;this.intent({kind:'add_context',id:choice.id});this.render()});option.setAttribute('role','menuitem');menu.append(option)}drop.append(menu)}bar.append(drop)
+    }
+    if(s.canAttach)bar.append(this.iconButton('add','添加附件',()=>this.intent({kind:'pick_attachment'})));
+    if(s.agents)bar.append(this.choiceControl('agent',s.agents,'agent','Agent'));if(s.models)bar.append(this.choiceControl('model',s.models,'agent','模型'));if(s.thinking)bar.append(this.choiceControl('thinking',s.thinking,'settings','思考'));
+    bar.append(el('span','spacer'));
+    if(s.stats){const stat=s.stats;const summary=toolbarStatistics(stat,s.locale);if(summary){const info=el('span','toolbar-stats',summary);info.title=summary;bar.append(info)}
+      bar.append(el('span','spacer'));const right=el('div','toolbar-right');
+      if(stat.quotaRemainingPercent!==undefined)right.append(this.miniUsage('quota',Math.round(stat.quotaRemainingPercent)+'%','clock','剩余额度'));
+      if(stat.balance){const balance=formatBalance(stat.balance.amount,stat.balance.currency);if(balance!==undefined)right.append(this.miniUsage('balance',balance,'document','余额'))}
+      if(stat.context||stat.read!==undefined||stat.write!==undefined||stat.readCache!==undefined||stat.writeCache!==undefined||stat.rounds!==undefined||stat.toolCalls!==undefined||stat.averageTps!==undefined||stat.peakTps!==undefined||stat.rpm!==undefined||stat.cacheHitPercent!==undefined){
+        const usage=button('','meta-control ring-button',()=>this.toggle('usage'));usage.title='上下文和统计';usage.setAttribute('aria-label','上下文和统计');usage.setAttribute('aria-expanded',String(this.panel==='usage'));usage.append(stat.context?this.ring(stat.context.used,stat.context.size):this.glyph('info'));const wrap=el('div','dropdown up');wrap.append(usage);if(this.panel==='usage')wrap.append(this.usagePanel(stat));right.append(wrap)
+      }bar.append(right)
+    }
+    shell.append(bar);requestAnimationFrame(resize);return shell;
   }
   private render(){
     const s=this.snapshot;if(!s)return;

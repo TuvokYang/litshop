@@ -25,16 +25,16 @@ export interface ReadProgress {selection:'project'|'task';projectTitle:string;ta
 export interface TodoRow { id:string; title:string; status:TodoState; startMs?:number; endMs?:number; invalidatedMs?:number; effectiveWork?:EffectiveWork; elapsedMs?:number; toolCalls?:number; rounds?:number; reason?:string }
 export interface ConversationItem { id:string; kind:'user'|'coordinator_input'|'assistant'|'api_result'|'report'|'tool'; text:string; role?:Role; file?:WorkspaceFileRef; artifacts?:ArtifactRef[] }
 export interface ContextUsage { used:number; size:number; systemPrompt?:number; conversation?:number; tools?:number; mcp?:number }
-export interface Statistics { read?:number; write?:number; readCache?:number; writeCache?:number; rounds?:number; toolCalls?:number; averageTps?:number; peakTps?:number; cacheHitPercent?:number; rpm?:number; context?:ContextUsage; quotaRemainingPercent?:number; balance?:{amount:number; currency:string} }
+export interface Statistics { read?:number; write?:number; readCache?:number; writeCache?:number; rounds?:number; toolCalls?:number; averageTps?:number; currentTps?:number; peakTps?:number; cacheHitPercent?:number; rpm?:number; context?:ContextUsage; quotaRemainingPercent?:number; balance?:{amount:number; currency:string} }
 export interface Choice { id:string; label:string }
 export interface ChoiceGroup { currentId?:string; choices:Choice[] }
 export interface PermissionPolicy { mode:PermissionMode; allowedModes:PermissionMode[]; rows:{ operation:Operation; inside:boolean; outside:boolean; editable:boolean }[] }
 export interface PendingPermission { id:string; title:string; description?:string; options:{id:string; label:string}[] }
 export interface QueueEntry { id:string; text:string; when:QueueWhen }
 export interface ResearchSnapshot {
-  projectId:string; taskId:string; revision:number; taskTitle:string; taskPrompt?:string; summary?:{title:string;overview:string;committedAtMs:number};
+  projectId:string; taskId:string; revision:number; locale?:'zh-CN'|'en-US'; taskTitle:string; taskPrompt?:string; summary?:{title:string;overview:string;committedAtMs:number};
   role?:Role; status:TaskState; progress?:ReadProgress; todos:TodoRow[]; messages:ConversationItem[];
-  canSend:boolean; canStop:boolean; canAttach:boolean; queueModes:QueueWhen[]; queue:QueueEntry[]; attachments:WorkspaceFileRef[];
+  canSend:boolean; canStop:boolean; canAttach:boolean; canVoice?:boolean; voiceActive?:boolean; contextChoices?:Choice[]; contexts?:Choice[]; queueModes:QueueWhen[]; queue:QueueEntry[]; attachments:WorkspaceFileRef[];
   agents?:ChoiceGroup; models?:ChoiceGroup; thinking?:ChoiceGroup; policy?:PermissionPolicy; pendingPermission?:PendingPermission; stats?:Statistics;
   submissionResult?:{requestId:string; accepted:boolean};
   artifacts?:ArtifactRef[]; artifactCapabilities?:ArtifactCapabilities;
@@ -44,6 +44,9 @@ export type Command=
  | {kind:'select_task';taskId:string}
  | {kind:'stop'}
  | {kind:'pick_attachment'}
+ | {kind:'voice_input'}
+ | {kind:'add_context';id:string}
+ | {kind:'remove_context';id:string}
  | {kind:'remove_attachment'; file:WorkspaceFileRef}
  | {kind:'open_artifact'; artifact:ArtifactRef; mode:ArtifactAction}
  | {kind:'choose'; field:'agent'|'model'|'thinking'; id:string}
@@ -125,7 +128,7 @@ const attemptRow=(x:unknown)=>isRecord(x)&&id(x.id)&&enums(taskStates,x.status)&
 const progress=(x:unknown)=>isRecord(x)&&enums(['project','task'],x.selection)&&validText(x.projectTitle,4096)&&counts(x.taskCounts)&&counts(x.todoCounts)&&typeof x.transcriptAvailable==='boolean'&&opt(x.tasks,y=>array(y,256,taskRow))&&opt(x.attempts,y=>array(y,256,attemptRow))&&['canSelectTask','hasMoreTodos','hasMoreTasks','hasMoreAttempts'].every(k=>opt(x[k],boolean))&&opt(x.times,progressTimes)&&opt(x.effectiveWork,effective)&&opt(x.latestTurn,recordedTurn)&&opt(x.actualAgent,actualAgent);
 const todo=(x:unknown)=>isRecord(x)&&id(x.id)&&validText(x.title,4096)&&enums(['pending','running','done','invalidated','failed'],x.status)&&optionalNumber(x,['startMs','endMs','invalidatedMs','elapsedMs','toolCalls','rounds'])&&opt(x.effectiveWork,effective)&&opt(x.reason,y=>validText(y,4096));
 const item=(x:unknown)=>isRecord(x)&&id(x.id)&&enums(['user','coordinator_input','assistant','api_result','report','tool'],x.kind)&&validText(x.text)&&opt(x.role,y=>enums(roles,y))&&opt(x.file,isWorkspaceFileRef)&&opt(x.artifacts,y=>array(y,16,isArtifactRef));
-const stats=(x:unknown)=>isRecord(x)&&optionalNumber(x,['read','write','readCache','writeCache','rounds','toolCalls'])&&optionalNumber(x,['averageTps','peakTps','cacheHitPercent','rpm','quotaRemainingPercent'],finite)
+const stats=(x:unknown)=>isRecord(x)&&optionalNumber(x,['read','write','readCache','writeCache','rounds','toolCalls'])&&optionalNumber(x,['averageTps','currentTps','peakTps','cacheHitPercent','rpm','quotaRemainingPercent'],finite)
  &&opt(x.balance,y=>isRecord(y)&&finite(y.amount)&&typeof y.currency==='string'&&/^[A-Z]{3}$/.test(y.currency))
  &&opt(x.context,y=>isRecord(y)&&uint(y.used)&&uint(y.size)&&y.size>0&&optionalNumber(y,['systemPrompt','conversation','tools','mcp']));
 const policy=(x:unknown)=>isRecord(x)&&enums(modes,x.mode)&&array(x.allowedModes,3,y=>enums(modes,y))&&array(x.rows,6,y=>isRecord(y)&&enums(operations,y.operation)&&typeof y.inside==='boolean'&&typeof y.outside==='boolean'&&typeof y.editable==='boolean');
@@ -134,10 +137,11 @@ export function decodeHostMessage(value:unknown):HostMessage|undefined{
   if(value.type==='research.clear')return {version:1,type:'research.clear'};
   if(value.type!=='research.snapshot'||!isRecord(value.snapshot))return undefined;
   const s=value.snapshot;
-  if(!id(s.projectId)||!id(s.taskId)||!uint(s.revision)||!validText(s.taskTitle,4096)||!opt(s.taskPrompt,x=>validText(x))
+  if(!id(s.projectId)||!id(s.taskId)||!uint(s.revision)||!opt(s.locale,x=>enums(['zh-CN','en-US'],x))||!validText(s.taskTitle,4096)||!opt(s.taskPrompt,x=>validText(x))
     ||!opt(s.role,x=>enums(roles,x))||!enums(taskStates,s.status)||!opt(s.progress,progress)
     ||!opt(s.summary,x=>isRecord(x)&&validText(x.title,4096)&&validText(x.overview,8192)&&uint(x.committedAtMs))
     ||!array(s.todos,256,todo)||!array(s.messages,1024,item)||typeof s.canSend!=='boolean'||typeof s.canStop!=='boolean'||typeof s.canAttach!=='boolean'
+    ||!opt(s.canVoice,boolean)||!opt(s.voiceActive,boolean)||(!s.canVoice&&s.voiceActive===true)||!opt(s.contextChoices,x=>array(x,128,y=>isRecord(y)&&id(y.id)&&validText(y.label,256)))||!opt(s.contexts,x=>array(x,128,y=>isRecord(y)&&id(y.id)&&validText(y.label,256)))
     ||!array(s.queueModes,2,x=>enums(queueModes,x))||!array(s.queue,64,x=>isRecord(x)&&id(x.id)&&validText(x.text)&&enums(queueModes,x.when))||!array(s.attachments,16,isWorkspaceFileRef)
     ||!opt(s.artifacts,x=>array(x,256,isArtifactRef))||!opt(s.artifactCapabilities,artifactCapabilities)
     ||!opt(s.agents,choices)||!opt(s.models,choices)||!opt(s.thinking,choices)||!opt(s.policy,policy)||!opt(s.stats,stats)
@@ -145,7 +149,7 @@ export function decodeHostMessage(value:unknown):HostMessage|undefined{
   const typed=s as unknown as ResearchSnapshot;
   // A read projection is not an Agent session. Reject inconsistent payloads
   // rather than showing actionable controls or a fabricated transcript.
-  if(typed.progress&&!typed.progress.transcriptAvailable&&(typed.messages.length||typed.canSend||typed.canStop||typed.canAttach||typed.queueModes.length||typed.queue.length||typed.attachments.length||typed.agents||typed.models||typed.thinking||typed.policy||typed.pendingPermission))return undefined;
+  if(typed.progress&&!typed.progress.transcriptAvailable&&(typed.messages.length||typed.canSend||typed.canStop||typed.canAttach||typed.canVoice||typed.voiceActive||typed.contextChoices?.length||typed.contexts?.length||typed.queueModes.length||typed.queue.length||typed.attachments.length||typed.agents||typed.models||typed.thinking||typed.policy||typed.pendingPermission))return undefined;
   const publishedArtifacts=[...(typed.artifacts??[]),...typed.messages.flatMap(m=>m.artifacts??[])];
   if(publishedArtifacts.length>256||publishedArtifacts.some(a=>a.projectId!==typed.projectId))return undefined;
   const handles=new Map<string,ArtifactRef>();
@@ -154,3 +158,18 @@ export function decodeHostMessage(value:unknown):HostMessage|undefined{
   return {version:1,type:'research.snapshot',snapshot:typed};
 }
 export function formatTokens(v:number):string{const [n,suffix]=v>=1_000_000?[v/1_000_000,'M']:v>=1000?[v/1000,'K']:[v,''];return n.toFixed(2)+suffix}
+
+export function formatBalance(amount:number,currency:string):string|undefined{
+  if(currency==='CNY')return '￥'+amount.toFixed(2);if(currency==='USD')return '$'+amount.toFixed(2);
+  const supported=typeof Intl.supportedValuesOf==='function'?Intl.supportedValuesOf('currency'):['EUR','JPY','GBP','HKD','CAD','AUD','CHF','SGD','KRW','INR','NZD','RUB','BRL','MXN','TWD','THB','SEK','NOK','DKK','PLN','ZAR','AED','SAR'];
+  return supported.includes(currency)?currency+' '+amount.toFixed(2):undefined;
+}
+// Top-level stats is the active conversation's own cumulative counters;
+// latest recorded physical turn uses the separate RecordedTurn shape.
+export function toolbarStatistics(stats:Statistics,locale:'zh-CN'|'en-US'='zh-CN'):string{
+  const bits:string[]=[];const en=locale==='en-US';
+  if(stats.rounds!==undefined)bits.push((en?'Turns ':'轮次 ')+stats.rounds);
+  if(stats.toolCalls!==undefined)bits.push((en?'Tools ':'工具 ')+stats.toolCalls);
+  if(stats.currentTps!==undefined)bits.push((en?'Speed ':'速度 ')+stats.currentTps.toFixed(2)+' TPS');
+  return bits.join(' · ');
+}
