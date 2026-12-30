@@ -55,6 +55,17 @@ pub struct ToolObservation {
     pub rounds:Option<u64>,
     pub truncated:bool,
 }
+impl ToolObservation {
+    /// Exact count of distinct observed invocations for this physical turn,
+    /// after the separate provider/native per-ID reducers. With both
+    /// channels present ACP does not supply a trustworthy cross-channel
+    /// identity, so never add them and potentially count one call twice.
+    /// Zero means only that no call was observed in either channel.
+    pub fn exact_observed_calls(&self)->Option<u64>{
+        if self.truncated||self.provider.started>0&&self.native.started>0{return None;}
+        self.provider.started.checked_add(self.native.started)
+    }
+}
 #[derive(Clone,Debug,PartialEq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct TurnStatistics{

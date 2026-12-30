@@ -451,24 +451,29 @@ fn append_turn_statistics(display:&mut UsageDisplay,stats:&litshop_plugins::turn
 /// Compact footer summary; the total is an exact locally known count of
 /// admitted conversation rounds, not a sum of one turn's tool invocations.
 /// TPS is measured for the current/latest single turn, never a lifetime mean.
-fn turn_summary(total:Option<u64>,turn_tps:Option<f64>,running:bool)->Option<(String,String)>{
+fn turn_summary(total:Option<u64>,tools:Option<u64>,turn_tps:Option<f64>,running:bool)->Option<(String,String)>{
     let mut values=vec![];
     let mut tips=vec![];
     if let Some(total)=total.filter(|n|*n>0){
-        values.push(total.to_string());
+        values.push(format!("{} {total}",i18n::compact("agent.metrics.started-turns")));
         tips.push(format!("{}: {total}",i18n::text("agent.metrics.started-turns")));
     }
+    if let Some(tools)=tools.filter(|n|*n>0){
+        values.push(format!("{} {tools}",i18n::compact("agent.metrics.cumulative-tools")));
+        tips.push(format!("{}: {tools}",i18n::text("agent.metrics.cumulative-tools")));
+    }
     if let Some(tps)=turn_tps.filter(|n|n.is_finite()&&*n>=0.){
-        values.push(format!("{tps:.2} TPS"));
+        values.push(format!("{} {tps:.2} TPS",i18n::compact("agent.metrics.speed-label")));
         tips.push(format!("{}: {tps:.2} TPS",i18n::text(if running{"agent.metrics.current-turn-tps"}else{"agent.metrics.latest-turn-tps"})));
     }
     (!values.is_empty()).then(||(values.join(" · "),tips.join("\n")))
 }
 pub(super) fn composer_turn_summary(status:&SessionStatus,compact:bool,cx:&App)->Option<gpui::Stateful<Div>>{
     let tps=status.turn_statistics.as_ref().and_then(|s|s.average_tps);
-    let (label,tip)=turn_summary(status.started_turn_count,tps,status.active_turn.is_some())?;
+    let (label,tip)=turn_summary(status.started_turn_count,status.cumulative_tool_calls,tps,status.active_turn.is_some())?;
     let palette=composer_palette(cx);
-    Some(div().id("agent-composer-turn-summary").min_w_0().max_w(px(if compact{110.}else{156.}))
+    Some(div().id("agent-composer-turn-summary").min_w_0().max_w(px(if compact{205.}else{290.}))
+        .when(!compact,|el|el.flex_shrink_0())
         .h(px(COMPOSER_CONTROL_SIZE)).flex().items_center().justify_center().px_1()
         .text_xs().text_color(rgb(palette.muted))
         .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
@@ -734,13 +739,17 @@ mod tests{
     }
     #[test]
     fn compact_turn_summary_uses_actual_count_and_single_turn_speed(){
-        assert_eq!(turn_summary(Some(8),Some(53.1234),true).unwrap().0,"8 · 53.12 TPS");
-        assert_eq!(turn_summary(Some(8),None,false).unwrap().0,"8");
-        assert_eq!(turn_summary(None,Some(0.0),false).unwrap().0,"0.00 TPS");
-        assert!(turn_summary(Some(0),None,false).is_none());
-        assert!(turn_summary(None,Some(f64::NAN),true).is_none());
-        assert!(turn_summary(Some(2),Some(11.0),true).unwrap().1.contains(i18n::text("agent.metrics.current-turn-tps")));
-        assert!(turn_summary(None,Some(11.0),false).unwrap().1.contains(i18n::text("agent.metrics.latest-turn-tps")));
+        let rounds=i18n::compact("agent.metrics.started-turns");
+        let tools=i18n::compact("agent.metrics.cumulative-tools");
+        let speed=i18n::compact("agent.metrics.speed-label");
+        assert_eq!(turn_summary(Some(8),Some(12),Some(42.1234),true).unwrap().0,format!("{rounds} 8 · {tools} 12 · {speed} 42.12 TPS"));
+        assert_eq!(turn_summary(Some(8),None,None,false).unwrap().0,format!("{rounds} 8"));
+        assert_eq!(turn_summary(None,None,Some(0.0),false).unwrap().0,format!("{speed} 0.00 TPS"));
+        assert!(turn_summary(Some(0),Some(0),None,false).is_none());
+        assert!(turn_summary(None,None,Some(f64::NAN),true).is_none());
+        assert!(turn_summary(Some(2),Some(3),Some(11.0),true).unwrap().1.contains(i18n::text("agent.metrics.current-turn-tps")));
+        assert!(turn_summary(None,None,Some(11.0),false).unwrap().1.contains(i18n::text("agent.metrics.latest-turn-tps")));
+        assert!(!turn_summary(Some(8),None,Some(5.0),true).unwrap().0.contains(tools));
     }
     #[test]
     fn provider_categories_do_not_invent_values(){
