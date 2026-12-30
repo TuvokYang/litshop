@@ -1,5 +1,5 @@
 import { test } from 'node:test';
-import {CoordinatorPageKind,CoordinatorRecordedPhase,ResearchProgressEventKind} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
+import {CoordinatorPageKind,CoordinatorRecordedPhase,CoordinatorHistoryOrigin,ResearchProgressEventKind} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, readFile, rm, realpath } from 'node:fs/promises';
 import path from 'node:path';
@@ -35,7 +35,9 @@ async function fixture(mode:string, run:(scope:Awaited<ReturnType<typeof canonic
     await writeFile(binary,Buffer.concat([Buffer.from(`#!${process.execPath}\n`),await readFile(path.join(__dirname,'peer.js'))]),{mode:0o700});
     let researchBase:string|undefined;
     if(mode.startsWith('progress')){researchBase=path.join(root,'research');await mkdir(researchBase);}
-    await run(await canonicalScope({executable:binary,library,researchBase}));
+    let progressArchiveBase:string|undefined;
+    if(mode.startsWith('progress-task-history')){progressArchiveBase=path.join(root,'archive');await mkdir(progressArchiveBase);}
+    await run(await canonicalScope({executable:binary,library,researchBase,progressArchiveBase}));
   }finally{await rm(root,{recursive:true,force:true});}
 }
 test('persistent subprocess: reverse Host query, multiple queued read requests, dispose and scope identity', {skip:process.platform==='win32'}, async()=>{
@@ -430,6 +432,40 @@ test('RPC75 expanded Coordinator structural self-delegation rejected', {skip:pro
     const c=await ApplicationClient.connect(scope,noPdf);
     try{const view=await c.openResearchProgress((await c.studies()).projects[0]);await assert.rejects(c.readResearchProgressEvents(view,0n,3),/Malformed structural Coordinator event/);assert(c.isClosed);}
     finally{await c.dispose();}
+  });
+});
+test('RPC79 synthetic held actual-attempt selection and independent cursor', {skip:process.platform==='win32'},async()=>{
+  await fixture('progress-task-history',async scope=>{
+    const c=await ApplicationClient.connect(scope,noPdf);
+    try{
+      assert(c.canReadTaskHistory);const view=await c.openResearchProgress((await c.studies()).projects[0]);
+      const tasks=await c.readResearchProgress(view,{case:'tasks',value:{}});assert(tasks.rows.case==='tasks'&&tasks.next);
+      const secondPage=await c.readResearchProgress(view,{case:'tasks',value:{}},tasks.next);assert(secondPage.rows.case==='tasks');
+      const task=secondPage.rows.value.rows[0].id;
+      const attempts=await c.readResearchProgress(view,{case:'attempts',value:{taskId:task}});assert(attempts.rows.case==='attempts');
+      const a=attempts.rows.value.rows[0];
+      await assert.rejects(c.readTaskHistory(view,task,randomUUID(),a.claimRevision),/not issued/);
+      const first=await c.readTaskHistory(view,task,a.attemptId,a.claimRevision,undefined,1);
+      assert.equal(first.chunks[0].origin,CoordinatorHistoryOrigin.HUMAN);assert(first.next);
+      const next=await c.readTaskHistory(view,task,a.attemptId,a.claimRevision,first.next,1);
+      assert.equal(next.chunks[0].origin,CoordinatorHistoryOrigin.ASSISTANT);assert(next.chunks[0].telemetry);
+      await assert.rejects(c.readTaskHistory(view,task,a.attemptId,a.claimRevision,first.next,1),/Unissued/);
+      await c.releaseResearchProgress(view);
+    }finally{await c.dispose();}
+  });
+});
+test('RPC79 synthetic mismatched actor epoch rejected', {skip:process.platform==='win32'},async()=>{
+  await fixture('progress-task-history-bad',async scope=>{
+    const c=await ApplicationClient.connect(scope,noPdf);
+    try{
+      const view=await c.openResearchProgress((await c.studies()).projects[0]);
+      const tasks=await c.readResearchProgress(view,{case:'tasks',value:{}});assert(tasks.rows.case==='tasks'&&tasks.next);
+      const secondPage=await c.readResearchProgress(view,{case:'tasks',value:{}},tasks.next);assert(secondPage.rows.case==='tasks');
+      const task=secondPage.rows.value.rows[0].id;
+      const attempts=await c.readResearchProgress(view,{case:'attempts',value:{taskId:task}});assert(attempts.rows.case==='attempts');
+      const a=attempts.rows.value.rows[0];
+      await assert.rejects(c.readTaskHistory(view,task,a.attemptId,a.claimRevision),/Invalid child archive chunk/);assert(c.isClosed);
+    }finally{await c.dispose();}
   });
 });
 const progressDaemon=process.env.LITSHOP_TEST_PROGRESS_DAEMON,progressLibrary=process.env.LITSHOP_TEST_PROGRESS_LIBRARY,progressResearch=process.env.LITSHOP_TEST_PROGRESS_RESEARCH,progressProjectId=process.env.LITSHOP_TEST_PROGRESS_PROJECT_ID;

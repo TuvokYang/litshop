@@ -2,12 +2,13 @@
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {create,toBinary} from '@bufbuild/protobuf';
-import {ReviewMetadataMutationSchema, ResearchProgressEventKind, CoordinatorPageKind, CoordinatorRecordedPhase, ResearchTaskStatus, ResearchTodoStatus, ResearchRole, ResearchWorkCoverage, ResearchTurnOutcome, ResearchTokenBasis} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
+import {ReviewMetadataMutationSchema, ResearchProgressEventKind, CoordinatorPageKind, CoordinatorRecordedPhase, CoordinatorHistoryOrigin, ResearchArchiveAvailability, ResearchTaskStatus, ResearchTodoStatus, ResearchRole, ResearchWorkCoverage, ResearchTurnOutcome, ResearchTokenBasis} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 import { FrameDecoder, encode, PreviewAvailability, DocumentKind, MutationDisposition, RecoveryState, RecoveryAction } from '../src/rpc';
 const args=process.argv.slice(2);
 if(args.length<2||args[0]!=='--library'||!path.isAbsolute(args[1]))process.exit(91);
-let tail=args.slice(2),research=false;
+let tail=args.slice(2),research=false,archive=false;
 if(tail[0]==='--research-base'&&path.isAbsolute(tail[1]??'')){research=true;tail=tail.slice(2);}
+if(tail[0]==='--research-progress-archive-base'&&path.isAbsolute(tail[1]??'')){archive=true;tail=tail.slice(2);}
 const writer=tail.length===2&&tail[0]==='--metadata-writes'&&tail[1]==='allow';
 if(tail.length&&!writer)process.exit(91);
 const mode=path.basename(args[1]);
@@ -17,7 +18,7 @@ const reply=(case_: string,value:object,forcedId=id)=>{
 };
 const owner='e0f8d148-203a-4077-8f65-0e7b652e5315';
 let activeWriter=writer;
-const cap=()=>reply('capabilities',{protocolVersion:1,libraryRead:true,researchRead:research,...(research&&mode.startsWith('progress')&&mode!=='progress-legacy'?{researchProgress:true,researchProgressSession:progressSession,researchProgressMaxViews:2,researchProgressMaxPage:32,researchProgressIdleMs:300000,researchProgressEvents:mode.startsWith("progress-events")||mode.startsWith("progress-coordinator-events"),researchCoordinatorProgress:mode.startsWith("progress-coordinator"),researchProgressCoordinatorEvents:mode.startsWith("progress-coordinator-events")}:{}),maxFrameBytes:512*1024,maxPage:64,hostPdfPreview:PreviewAvailability.UNSUPPORTED,...((activeWriter&&mode!=='writer-denied')||mode==='unsolicited-writer'?{mutation:true,committedEventPoll:true,ownerSession:owner,metadataRecovery:mode.startsWith('recovery')&&mode!=='recovery-legacy'}:{})});
+const cap=()=>reply('capabilities',{protocolVersion:1,libraryRead:true,researchRead:research,...(research&&mode.startsWith('progress')&&mode!=='progress-legacy'?{researchProgress:true,researchProgressSession:progressSession,researchProgressMaxViews:2,researchProgressMaxPage:32,researchProgressIdleMs:300000,researchProgressEvents:mode.startsWith("progress-events")||mode.startsWith("progress-coordinator-events"),researchCoordinatorProgress:mode.startsWith("progress-coordinator"),researchProgressCoordinatorEvents:mode.startsWith("progress-coordinator-events"),researchTaskHistory:archive&&mode.startsWith("progress-task-history")}:{}),maxFrameBytes:512*1024,maxPage:64,hostPdfPreview:PreviewAvailability.UNSUPPORTED,...((activeWriter&&mode!=='writer-denied')||mode==='unsolicited-writer'?{mutation:true,committedEventPoll:true,ownerSession:owner,metadataRecovery:mode.startsWith('recovery')&&mode!=='recovery-legacy'}:{})});
 let pending:any;let recoveryPending:any;let recoveryStatus:any;let saved:any;let seq=0n;const epoch='4a2c5014-6277-4506-8c92-fbd5ac47b082';const sha='1'.repeat(64);
 const fixedItem={id:'00000000-0000-0000-0000-000000000001',title:'Synthetic item',revision:7n};
 const editable={title:fixedItem.title,creators:['Synthetic author'],tags:[],collections:[]};
@@ -102,6 +103,17 @@ const decoder=new FrameDecoder(frame=>{
     const discarded=mode==='progress-events-gap'?10n:0n;
     reply('researchProgressEventsPage',{scope,afterSequence:v.afterSequence,highWaterSequence:12n,discardedThrough:discarded,historyGap:v.afterSequence<discarded,events:page,
       nextAfterSequence:remaining.length>page.length?page.at(-1)?.sequence:undefined});return;
+  }
+  if(method.case==='readTaskHistory'){
+    const v=method.value;
+    if(!archive||!progressOpen||!mode.startsWith('progress-task-history')||v.progressSession!==progressSession||v.scope?.viewId!==scope.viewId||v.taskId!==taskB||v.attemptId!==attemptId||v.expectedClaimRevision!==2n)process.exit(125);
+    const epoch=turn.sessionEpoch;
+    const common={turnIndex:0,sessionEpoch:mode.endsWith('bad')?progressSession:epoch,turn:1n,projectGeneration:5n,profileName:'Actual profile',startedMs:times.startedMs,endedMs:times.endedMs,outcome:ResearchTurnOutcome.COMPLETED,messageComplete:true,byteOffset:0};
+    const chunks=[{...common,origin:CoordinatorHistoryOrigin.HUMAN,text:'Synthetic visible task instruction'},
+      {...common,origin:CoordinatorHistoryOrigin.ASSISTANT,text:'Synthetic terminal reply',telemetry:{receiptId:turn.telemetryId,statistics:turn.statistics}}];
+    const start=v.cursor?1:0,page=chunks.slice(start,start+v.limit);
+    reply('taskHistoryPage',{scope,taskId:taskB,attemptId,claimRevision:2n,availability:ResearchArchiveAvailability.AVAILABLE,totalTurns:1,sessionEpoch:epoch,
+      chunks:page,next:start+page.length<2?{turnIndex:0,origin:CoordinatorHistoryOrigin.ASSISTANT,byteOffset:0}:undefined});return;
   }
   if(method.case==='readResearchProgressPage'){
     const v=method.value;

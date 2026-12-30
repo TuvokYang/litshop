@@ -49,6 +49,7 @@ message Capabilities {
   bool research_progress_events = 75; // verified scheduler metadata only
   bool research_coordinator_history = 77; // explicit reviewed archive; immutable actual visible text
   bool research_coordinator_progress = 76; // distinct verified main Coordinator; read-only
+  bool research_task_history = 79; // reviewed immutable actual child attempt text
   bool research_progress_coordinator_events = 78; // RPC75 opt-in expanded structural events
 }
 message HostCapabilities {
@@ -113,6 +114,7 @@ message ApplicationRequest {
     ReadResearchProgressEvents read_research_progress_events = 75;
     ReadCoordinatorProgress read_coordinator_progress = 76;
     ReadCoordinatorHistory read_coordinator_history = 77;
+    ReadTaskHistory read_task_history = 79;
   }
 }
 message ApplicationResponse {
@@ -135,6 +137,7 @@ message ApplicationResponse {
     ResearchProgressEventsPage research_progress_events_page = 75;
     CoordinatorProgressPage coordinator_progress_page = 76;
     CoordinatorHistoryPage coordinator_history_page = 77;
+    TaskHistoryPage task_history_page = 79;
   }
 }
 
@@ -814,4 +817,29 @@ message CoordinatorHistoryPage {
   uint32 total_turns = 5;
   repeated CoordinatorHistoryChunk chunks = 6;
   CoordinatorHistoryCursor next = 7;
+}
+
+// Owner selected actual child attempt, not the main conversation. Only
+// exact terminal attempts with a unique verified actor lifetime are exposed.
+// The HUMAN wire direction is the visible task instruction, never proof of
+// direct user authorship or an inferred agent sender.
+message ReadTaskHistory {
+  string progress_session = 1;
+  ResearchProgressScope scope = 2;
+  string task_id = 3;
+  string attempt_id = 4;
+  uint64 expected_claim_revision = 5;
+  CoordinatorHistoryCursor cursor = 6;
+  uint32 limit = 7;
+}
+message TaskHistoryPage {
+  ResearchProgressScope scope = 1;
+  string task_id = 2;
+  string attempt_id = 3;
+  uint64 claim_revision = 4;
+  ResearchArchiveAvailability availability = 5;
+  uint32 total_turns = 6;
+  repeated CoordinatorHistoryChunk chunks = 7;
+  CoordinatorHistoryCursor next = 8;
+  optional string session_epoch = 9;
 }

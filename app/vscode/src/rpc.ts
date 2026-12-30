@@ -4,11 +4,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import { create, fromBinary, toBinary, type MessageInitShape } from '@bufbuild/protobuf';
 import {
-  ApplicationRequestSchema, FrameSchema, HostResponseSchema, EditableMetadataSchema, MutationReviewSchema, ReviewMetadataMutationSchema, InspectMetadataRecoverySchema, RecoveryStatusSchema, RecoveryReviewSchema, ResearchProgressScopeSchema, ResearchProgressHeaderSchema, ResearchProgressSelectionSchema, ResearchProgressCursorSchema, ResearchProgressEventKind, ResearchTaskStatus, ResearchTodoStatus, ResearchRole, CoordinatorPageKind, CoordinatorRecordedPhase, PreviewAvailability, DocumentKind, MutationDisposition, RecoveryState, RecoveryAction,
+  ApplicationRequestSchema, FrameSchema, HostResponseSchema, EditableMetadataSchema, MutationReviewSchema, ReviewMetadataMutationSchema, InspectMetadataRecoverySchema, RecoveryStatusSchema, RecoveryReviewSchema, ResearchProgressScopeSchema, ResearchProgressHeaderSchema, ResearchProgressSelectionSchema, ResearchProgressCursorSchema, ResearchProgressEventKind, ResearchTaskStatus, ResearchTodoStatus, ResearchRole, CoordinatorPageKind, CoordinatorRecordedPhase, CoordinatorHistoryCursorSchema, CoordinatorHistoryOrigin, ResearchArchiveAvailability, ResearchTurnOutcome, PreviewAvailability, DocumentKind, MutationDisposition, RecoveryState, RecoveryAction,
   type ApplicationResponse, type Capabilities, type Frame, type ItemCursor, type ItemPage, type ItemDetail, type ResearchPage,
   type EditableMetadata, type MutationReview, type MutationReceipt, type EventCursor, type CommittedEvents,
   type InspectMetadataRecovery, type RecoveryStatus, type RecoveryReview, type RecoveryOutcome,
-  type ResearchSummary, type ResearchProgressHeader, type ResearchProgressScope, type ResearchProgressPage, type ResearchProgressEventsPage, type CoordinatorProgressPage, type ResearchRoleReceipt, type CoordinatorRecordedText, type ResearchProgressSelection, type ResearchProgressCursor,
+  type ResearchSummary, type ResearchProgressHeader, type ResearchProgressScope, type ResearchProgressPage, type ResearchProgressEventsPage, type CoordinatorProgressPage, type TaskHistoryPage, type CoordinatorHistoryCursor, type ResearchRoleReceipt, type CoordinatorRecordedText, type ResearchProgressSelection, type ResearchProgressCursor,
 } from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 
 export const MAX_FRAME = 512 * 1024;
@@ -16,13 +16,13 @@ const MAX_ID = BigInt(Number.MAX_SAFE_INTEGER);
 const MAX_PENDING = 16;
 type Method = NonNullable<MessageInitShape<typeof ApplicationRequestSchema>['method']>;
 type Result = ApplicationResponse['result'];
-type ResponseValues = { itemPage:ItemPage; itemDetail:ItemDetail; researchPage:ResearchPage; mutationReview:MutationReview; mutationReceipt:MutationReceipt; completed:object; committedEvents:CommittedEvents; recoveryStatus:RecoveryStatus; recoveryReview:RecoveryReview; recoveryOutcome:RecoveryOutcome; researchProgressOpened:ResearchProgressHeader; researchProgressPage:ResearchProgressPage; researchProgressEventsPage:ResearchProgressEventsPage; coordinatorProgressPage:CoordinatorProgressPage };
+type ResponseValues = { itemPage:ItemPage; itemDetail:ItemDetail; researchPage:ResearchPage; mutationReview:MutationReview; mutationReceipt:MutationReceipt; completed:object; committedEvents:CommittedEvents; recoveryStatus:RecoveryStatus; recoveryReview:RecoveryReview; recoveryOutcome:RecoveryOutcome; researchProgressOpened:ResearchProgressHeader; researchProgressPage:ResearchProgressPage; researchProgressEventsPage:ResearchProgressEventsPage; coordinatorProgressPage:CoordinatorProgressPage; taskHistoryPage:TaskHistoryPage };
 export type MetadataInput=MessageInitShape<typeof EditableMetadataSchema>;
 export type ProgressSelectionInput=NonNullable<MessageInitShape<typeof ResearchProgressSelectionSchema>['kind']>;
 export type RecoveryTarget={operationId:string;reviewSha256:string;original?:MutationOperation};
 export type MutationOperation = {kind:"create";operationId:string;after:EditableMetadata}|{kind:"edit";operationId:string;detail:ItemDetail;after:EditableMetadata};
 export type HostProbe = { preview(kind: DocumentKind): PreviewAvailability };
-export type Scope = { executable: string; library: string; researchBase?: string; metadataWrites?: true };
+export type Scope = { executable: string; library: string; researchBase?: string; progressArchiveBase?:string; metadataWrites?: true };
 export { DocumentKind, PreviewAvailability, MutationDisposition, RecoveryState, RecoveryAction };
 export class RpcProblem extends Error {
   constructor(message: string, readonly code?: number) { super(message); }
@@ -119,7 +119,8 @@ export async function canonicalScope(scope: Scope): Promise<Scope> {
   const executable = await clean(scope.executable, 'file');
   demand(path.basename(executable).toLowerCase() === (process.platform === 'win32' ? 'litshopd.exe' : 'litshopd'), 'Choose the native Litshop daemon executable');
   demand(scope.metadataWrites===undefined||scope.metadataWrites===true, "Invalid metadata writer opt-in");
-  return { executable, library: await clean(scope.library,'directory'), researchBase: scope.researchBase ? await clean(scope.researchBase,'directory') : undefined, ...(scope.metadataWrites===true?{metadataWrites:true as const}:{}) };
+  demand(!scope.progressArchiveBase||!!scope.researchBase,'Choose a research root before its separately reviewed archive');
+  return { executable, library: await clean(scope.library,'directory'), researchBase: scope.researchBase ? await clean(scope.researchBase,'directory') : undefined, ...(scope.progressArchiveBase?{progressArchiveBase:await clean(scope.progressArchiveBase,'directory')}:{}), ...(scope.metadataWrites===true?{metadataWrites:true as const}:{}) };
 }
 const canonicalUuid=(s:string)=>/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(s);
 const digest=(s:string)=>/^[0-9a-f]{64}$/.test(s);
@@ -282,7 +283,7 @@ export class ApplicationClient {
   private recoveryInspection?:{request:Uint8Array;status:RecoveryStatus;wire:Uint8Array};
   private pendingRecovery?:{review:RecoveryReview;wire:Uint8Array;recoveryId:string;stateSha256:string;operationId:string;reviewSha256:string};
   private eventCursor?:EventCursor;
-  private progressViews=new Map<string,{header:ResearchProgressHeader;headerWire:Uint8Array;scope:ResearchProgressScope;scopeWire:Uint8Array;busy:boolean;issued:Map<string,Uint8Array>}>();
+  private progressViews=new Map<string,{header:ResearchProgressHeader;headerWire:Uint8Array;scope:ResearchProgressScope;scopeWire:Uint8Array;busy:boolean;issued:Map<string,Uint8Array>;attempts:Map<string,bigint>;taskHistory?:{taskId:string;attemptId:string;claimRevision:bigint;next?:Uint8Array;epoch?:string}}>();
   private progressOpening=0;
   private constructor(private readonly child: ChildProcessWithoutNullStreams, private readonly host: HostProbe, private readonly timeout: number) {
     this.exited = new Promise(resolve => child.once('close', () => resolve()));
@@ -313,6 +314,7 @@ export class ApplicationClient {
     }
     const argv = ['--library',scope.library];
     if (scope.researchBase) argv.push('--research-base',scope.researchBase);
+    if(scope.progressArchiveBase)argv.push('--research-progress-archive-base',scope.progressArchiveBase);
     if(scope.metadataWrites===true)argv.push('--metadata-writes','allow');
     const child = spawn(scope.executable,argv,{cwd:path.dirname(scope.executable),env,stdio:['pipe','pipe','pipe'],shell:false,windowsHide:true});
     const client = new ApplicationClient(child,host,timeout);
@@ -322,6 +324,8 @@ export class ApplicationClient {
       const c = r.value;
       demand(c.protocolVersion === 1 && c.libraryRead && !c.eventSubscription && !c.workspaceBridge && !c.agentRuntimeBridge && c.maxFrameBytes === MAX_FRAME && c.maxPage === 64, 'Unsupported application daemon capabilities');
       demand(scope.metadataWrites===true ? c.mutation && c.committedEventPoll && opaque(c.ownerSession) : !c.mutation && !c.committedEventPoll && !c.ownerSession && !c.metadataRecovery, 'Writer capability differs from exact owner-reviewed connection');
+      demand(!c.researchCoordinatorHistory||!!scope.progressArchiveBase&&c.researchCoordinatorProgress,'Unexpected Coordinator archive capability');
+      demand(!c.researchTaskHistory||!!scope.progressArchiveBase&&c.researchProgress,'Unexpected task archive capability');
       demand((!c.researchProgressEvents||c.researchProgress)&&(!c.researchCoordinatorProgress||c.researchProgress)&&(!c.researchProgressCoordinatorEvents||c.researchProgressEvents&&c.researchCoordinatorProgress),'Unsupported research progress event capability');
       demand(c.researchProgress?c.researchRead&&!!scope.researchBase&&canonicalUuid(c.researchProgressSession)&&c.researchProgressMaxViews>0&&c.researchProgressMaxViews<=2&&c.researchProgressMaxPage>0&&c.researchProgressMaxPage<=32&&c.researchProgressIdleMs>0&&c.researchProgressIdleMs<=300000:!c.researchProgressSession&&!c.researchProgressMaxViews&&!c.researchProgressMaxPage&&!c.researchProgressIdleMs,'Unsupported research progress capability');
       client.caps = c;client.writerSession=scope.metadataWrites===true?c.ownerSession:undefined;
@@ -334,6 +338,7 @@ export class ApplicationClient {
   get canRecover(){return this.canWrite&&!!this.caps?.metadataRecovery;}
   get canReadProgress(){return !this.closed&&!!this.caps?.researchProgress;}
   get canReadCoordinatorProgress(){return this.canReadProgress&&!!this.caps?.researchCoordinatorProgress;}
+  get canReadTaskHistory(){return this.canReadProgress&&!!this.caps?.researchTaskHistory;}
   get canReadCoordinatorEvents(){return this.canReadProgressEvents&&this.canReadCoordinatorProgress&&!!this.caps?.researchProgressCoordinatorEvents;}
   get canReadProgressEvents(){return this.canReadProgress&&!!this.caps?.researchProgressEvents;}
   onClose(callback: () => void) { void this.exited.then(callback); }
@@ -495,7 +500,7 @@ export class ApplicationClient {
       validateProgressHeader(header,project);
       const scope=fromBinary(ResearchProgressScopeSchema,toBinary(ResearchProgressScopeSchema,header.scope!));
       demand(!this.progressViews.has(scope.viewId),'Reused research progress view ID');
-      this.progressViews.set(scope.viewId,{header,headerWire:toBinary(ResearchProgressHeaderSchema,header),scope,scopeWire:toBinary(ResearchProgressScopeSchema,scope),busy:false,issued:new Map()});
+      this.progressViews.set(scope.viewId,{header,headerWire:toBinary(ResearchProgressHeaderSchema,header),scope,scopeWire:toBinary(ResearchProgressScopeSchema,scope),busy:false,issued:new Map(),attempts:new Map()});
       return header;
     }catch(e){if(!(e instanceof RpcProblem&&e.code!==undefined))await this.dispose();throw e;}
     finally{this.progressOpening--;}
@@ -519,6 +524,12 @@ export class ApplicationClient {
     try{
       const page=this.expected(await this.request({case:'readResearchProgressPage',value:{progressSession:caps.researchProgressSession,scope:held.scope,selection,cursor,limit}}),'researchProgressPage');
       validateProgressPage(page,held.header,held.scopeWire,selection,offset,limit);
+      if(page.rows.case==='attempts'){
+        for(const row of page.rows.value.rows){
+          held.attempts.set(row.taskId+':'+row.attemptId,row.claimRevision);
+          while(held.attempts.size>4096)held.attempts.delete(held.attempts.keys().next().value!);
+        }
+      }
       if(page.next){held.issued.set(key,toBinary(ResearchProgressCursorSchema,page.next));while(held.issued.size>128)held.issued.delete(held.issued.keys().next().value!);}
       return page;
     }catch(e){
@@ -589,6 +600,32 @@ export class ApplicationClient {
       if(e instanceof RpcProblem&&e.code===-32031)throw new RpcProblem('Research progress changed or expired; refresh to open a new snapshot.',e.code);
       if(!(e instanceof RpcProblem&&e.code!==undefined))await this.dispose();throw e;
     }finally{held.busy=false;}
+  }
+  /** HUMAN direction means the actual visible task instruction (it is not
+   * evidence of direct owner authorship). Only canonical issued attempts. */
+  async readTaskHistory(header:ResearchProgressHeader,taskId:string,attemptId:string,claimRevision:bigint,cursor?:CoordinatorHistoryCursor,limit=8):Promise<TaskHistoryPage>{
+    const caps=this.requireProgress(),scope=header.scope,held=scope?this.progressViews.get(scope.viewId):undefined;
+    demand(this.canReadTaskHistory&&held&&held.header===header&&scope&&!held.busy&&canonicalUuid(taskId)&&canonicalUuid(attemptId)&&held.attempts.get(taskId+':'+attemptId)===claimRevision&&exactBytes(held.headerWire,toBinary(ResearchProgressHeaderSchema,header))&&exactBytes(held.scopeWire,toBinary(ResearchProgressScopeSchema,scope)),'Task archive attempt was not issued');
+    const prior=held.taskHistory;
+    demand(Number.isInteger(limit)&&limit>=1&&limit<=8&&(!cursor||prior&&prior.taskId===taskId&&prior.attemptId===attemptId&&prior.claimRevision===claimRevision&&prior.next&&exactBytes(prior.next,toBinary(CoordinatorHistoryCursorSchema,cursor))),'Unissued task history cursor');
+    held.busy=true;held.taskHistory={taskId,attemptId,claimRevision,epoch:cursor?prior?.epoch:undefined};
+    try{
+      const page=this.expected(await this.request({case:'readTaskHistory',value:{progressSession:caps.researchProgressSession,scope:held.scope,taskId,attemptId,expectedClaimRevision:claimRevision,cursor,limit}}),'taskHistoryPage');
+      demand(page.scope&&exactBytes(held.scopeWire,toBinary(ResearchProgressScopeSchema,page.scope))&&page.taskId===taskId&&page.attemptId===attemptId&&page.claimRevision===claimRevision&&[ResearchArchiveAvailability.AVAILABLE,ResearchArchiveAvailability.MISSING,ResearchArchiveAvailability.UNAVAILABLE].includes(page.availability)&&page.totalTurns<=1024&&page.chunks.length<=limit,'Invalid task archive page');
+      if(page.availability!==ResearchArchiveAvailability.AVAILABLE){demand(!cursor&&!page.totalTurns&&!page.chunks.length&&!page.next&&!page.sessionEpoch,'Invalid unavailable task history');return page;}
+      demand(page.sessionEpoch&&canonicalUuid(page.sessionEpoch)&&page.totalTurns>0&&page.chunks.length>0&&(!cursor||prior?.epoch===page.sessionEpoch),'Invalid task archive epoch');
+      let expected={turnIndex:cursor?.turnIndex??0,origin:cursor?.origin??CoordinatorHistoryOrigin.HUMAN,byteOffset:cursor?.byteOffset??0};
+      const same=(a:{turnIndex:number;origin:CoordinatorHistoryOrigin;byteOffset:number},b:{turnIndex:number;origin:CoordinatorHistoryOrigin;byteOffset:number})=>a.turnIndex===b.turnIndex&&a.origin===b.origin&&a.byteOffset===b.byteOffset;
+      for(const c of page.chunks){
+        const bytes=Buffer.byteLength(c.text,'utf8'),assistant=c.origin===CoordinatorHistoryOrigin.ASSISTANT;
+        demand(same(expected,c)&&c.turnIndex<page.totalTurns&&c.sessionEpoch===page.sessionEpoch&&c.turn>0n&&c.projectGeneration>0n&&c.projectGeneration<=held.scope.projectGeneration&&c.startedMs>0n&&c.endedMs!==undefined&&c.endedMs>=c.startedMs&&c.outcome!==undefined&&[ResearchTurnOutcome.COMPLETED,ResearchTurnOutcome.CANCELLED,ResearchTurnOutcome.FAILED,ResearchTurnOutcome.INTERRUPTED].includes(c.outcome)&&(!c.sourceTruncated||assistant)&&(!c.telemetry||assistant&&c.byteOffset===0&&!!c.telemetry.statistics&&opaque(c.telemetry.receiptId))&&(!assistant||c.byteOffset>0||!!c.telemetry)&&c.profileName.length>0&&Array.from(c.profileName).length<=128&&!/[\u0000-\u001f\u007f]/u.test(c.profileName)&&bytes<=8192&&!c.text.includes('\0')&&(bytes>0||c.messageComplete),'Invalid child archive chunk');
+        expected=!c.messageComplete?{...expected,byteOffset:expected.byteOffset+bytes}:!assistant?{...expected,origin:CoordinatorHistoryOrigin.ASSISTANT,byteOffset:0}:{turnIndex:expected.turnIndex+1,origin:CoordinatorHistoryOrigin.HUMAN,byteOffset:0};
+      }
+      demand(page.next?same(page.next,expected)&&expected.turnIndex<page.totalTurns&&page.chunks.length===limit:expected.turnIndex===page.totalTurns,'Invalid child archive continuation');
+      held.taskHistory.epoch=page.sessionEpoch;
+      if(page.next)held.taskHistory.next=toBinary(CoordinatorHistoryCursorSchema,page.next);
+      return page;
+    }catch(e){if(e instanceof RpcProblem&&e.code===-32031)throw new RpcProblem('Research archive changed or expired; refresh to open a new snapshot.',e.code);if(!(e instanceof RpcProblem&&e.code!==undefined))await this.dispose();throw e;}finally{held.busy=false;}
   }
   async releaseResearchProgress(header:ResearchProgressHeader):Promise<void>{
     const caps=this.requireProgress(),scope=header.scope,held=scope?this.progressViews.get(scope.viewId):undefined;

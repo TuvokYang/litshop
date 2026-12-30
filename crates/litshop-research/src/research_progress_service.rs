@@ -16,6 +16,7 @@ use litshop_plugins::{
 };
 pub use litshop_plugins::turn_telemetry::{TurnStatistics,TurnOutcome,TokenBasis,ToolCounts};
 pub use crate::task_projection_metadata::{AssignedRole,CommittedTaskSummary};
+pub use crate::task_history::TaskHistoryPage;
 pub use crate::coordinator_history::{CoordinatorHistoryPage,HistoryCursor,HistoryOrigin,HistoryChunk,HistoryTelemetry,MAX_HISTORY_PAGE};
 use serde::{Serialize,Deserialize};
 use std::{collections::{BTreeMap,BTreeSet},fs};
@@ -198,6 +199,9 @@ pub struct ResearchProgressView{
     events_discarded_through:u64,
     coordinator:Option<crate::study_scheduler::CoordinatorProgress>,
     coordinator_history:Option<crate::coordinator_history::CoordinatorHistory>,
+    task_history_attempts:Vec<ProgressAttempt>,
+    task_history_archives:Option<(Option<TurnTelemetryStore>,Option<TurnTranscriptStore>)>,
+    task_history:Option<crate::task_history::TaskHistory>,
 }
 
 fn no_schedule(project:&StudyProject)->Result<bool>{
@@ -308,7 +312,7 @@ impl ResearchProgressView{
             project_name:project_state.name.clone(),schedule_initialized:false,schedule_title:None,
             total_tasks:0,total_todos:0,total_attempts:0,task_progress:(0,0).into(),todo_progress:(0,0).into(),
             effective_work_archive:ArchiveAvailability::Missing,telemetry_archive:ArchiveAvailability::Missing,transcript_text_available:false,
-        },tasks:vec![],todos:vec![],attempts:vec![],events:vec![],events_discarded_through:0,coordinator:None,coordinator_history:None};
+        },tasks:vec![],todos:vec![],attempts:vec![],events:vec![],events_discarded_through:0,coordinator:None,coordinator_history:None,task_history_attempts:vec![],task_history_archives:None,task_history:None};
         if !absent{
             let binding=unavailable(StudyScheduleBinding::open(&project.root().join("schedule")))?;
             let ProgressCapture{dashboard,stamp,attempts,delegations,events,events_discarded_through,summary_source_revisions,coordinator,coordinator_actors}=unavailable(binding.capture_progress())?;
@@ -319,6 +323,8 @@ impl ResearchProgressView{
             let (work_state,work)=work_metrics(project,&dashboard);
             ensure!(current(),"Progress request cancelled");
             let archives=archives();
+            view.task_history_attempts=attempts.clone();
+            view.task_history_archives=archives.as_ref().ok().cloned();
             if let Some(main)=view.coordinator.as_ref(){
                 // Retain only reviewed archive handles. Do not read private
                 // conversation text until the owner opens this exact history.
@@ -413,6 +419,20 @@ impl ResearchProgressView{
         let page=unavailable(self.coordinator_history.as_mut().context("Coordinator archive unavailable")?.page(main,cursor,limit))?;
         self.check_current(current)?;
         Ok(page)
+    }
+    pub fn task_history(&mut self,scope:&ProgressScope,task_id:&str,attempt_id:&str,claim_revision:u64,
+        cursor:Option<HistoryCursor>,limit:usize,current:&dyn Fn()->bool)->Result<TaskHistoryPage>{
+        ensure!(scope==&self.header.scope,"Task history scope changed");
+        self.check_current(current)?;
+        let attempt=self.task_history_attempts.iter().find(|a|a.task_id==task_id&&a.attempt_id==attempt_id&&a.claim_revision==claim_revision)
+            .context("Task/attempt selection is not in this canonical view")?;
+        if self.task_history.as_ref().is_none_or(|h|h.key()!=(task_id,attempt_id,claim_revision)){
+            ensure!(cursor.is_none(),"Task history continuation selection changed");
+            let archives=self.task_history_archives.clone().context("Task history archive unavailable");
+            self.task_history=Some(crate::task_history::TaskHistory::new(&scope.project_id,scope.project_generation,attempt.clone(),archives));
+        }
+        let page=unavailable(self.task_history.as_ref().context("Task history unavailable")?.page(cursor,limit))?;
+        self.check_current(current)?;Ok(page)
     }
     pub fn header(&self,current:&dyn Fn()->bool)->Result<ProgressHeader>{
         self.check_current(current)?;Ok(self.header.clone())

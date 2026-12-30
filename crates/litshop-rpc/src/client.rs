@@ -205,6 +205,7 @@ impl Client {
                 && (!caps.research_coordinator_progress||caps.research_progress)
                 && (!caps.research_progress_coordinator_events||(caps.research_progress_events&&caps.research_coordinator_progress))
                 && (!caps.research_coordinator_history||(caps.research_coordinator_progress&&archive_base.is_some()))
+                && (!caps.research_task_history||(caps.research_progress&&archive_base.is_some()))
                 && (if caps.research_progress {
                     caps.research_read&&options.research_base.is_some()
                         && uuid::Uuid::parse_str(&caps.research_progress_session).is_ok_and(|u|u.get_version_num()==4&&u.to_string()==caps.research_progress_session)
@@ -423,6 +424,46 @@ impl Client {
         }
         if position.turn_index>v.total_turns||v.next!=(position.turn_index<v.total_turns).then_some(position)
             ||v.next.is_some()&&v.chunks.len()!=limit as usize{return self.unexpected()}
+        Ok(v)
+    }
+    pub fn read_task_history(&mut self,scope:ResearchProgressScope,task_id:String,attempt_id:String,expected_claim_revision:u64,
+        cursor:Option<CoordinatorHistoryCursor>,limit:u32)->Result<TaskHistoryPage>{
+        ensure!(self.capabilities().research_task_history&&(1..=8).contains(&limit)&&expected_claim_revision>0,"Task history unavailable or invalid");
+        let session=self.progress_session()?;
+        let reply=self.request(Method::ReadTaskHistory(ReadTaskHistory{progress_session:session,scope:Some(scope.clone()),task_id:task_id.clone(),
+            attempt_id:attempt_id.clone(),expected_claim_revision,cursor:cursor.clone(),limit}))?;
+        let Reply::TaskHistoryPage(v)=reply else{return self.unexpected()};
+        let id=|s:&str|uuid::Uuid::parse_str(s).is_ok_and(|u|u.get_version_num()==4&&u.to_string()==s);
+        let human=CoordinatorHistoryOrigin::Human as i32;let assistant=CoordinatorHistoryOrigin::Assistant as i32;
+        let mut pos=cursor.unwrap_or(CoordinatorHistoryCursor{turn_index:0,origin:human,byte_offset:0});
+        let availability=ResearchArchiveAvailability::try_from(v.availability);
+        if v.scope.as_ref()!=Some(&scope)||v.task_id!=task_id||v.attempt_id!=attempt_id||v.claim_revision!=expected_claim_revision
+            ||!id(&task_id)||!id(&attempt_id)||v.total_turns>1024||v.chunks.len()>limit as usize
+            ||availability.is_err()||availability.as_ref().is_ok_and(|a|*a==ResearchArchiveAvailability::Unspecified){return self.unexpected()}
+        if !matches!(availability,Ok(ResearchArchiveAvailability::Available)){
+            if v.session_epoch.is_some()||v.total_turns!=0||!v.chunks.is_empty()||v.next.is_some(){return self.unexpected()}
+            return Ok(v)
+        }
+        let Some(epoch)=v.session_epoch.as_ref().filter(|s|id(s))else{return self.unexpected()};
+        if v.total_turns==0||v.chunks.is_empty(){return self.unexpected()}
+        let mut previous:Option<&CoordinatorHistoryChunk>=None;
+        for row in &v.chunks{
+            let is_human=row.origin==human;
+            if row.turn_index!=pos.turn_index||row.origin!=pos.origin||row.byte_offset!=pos.byte_offset||row.turn_index>=v.total_turns
+                ||&row.session_epoch!=epoch||row.turn==0||row.project_generation==0||row.project_generation>scope.project_generation
+                ||row.started_ms==0||row.ended_ms.is_none_or(|end|end<row.started_ms)||row.outcome.is_none_or(|n|ResearchTurnOutcome::try_from(n).is_err()||n==ResearchTurnOutcome::Unspecified as i32)
+                ||row.profile_name.trim().is_empty()||row.profile_name.len()>256||row.text.len()>8192||(!row.message_complete&&row.text.is_empty())
+                ||(!is_human&&row.origin!=assistant)||(is_human&&(row.source_truncated||row.telemetry.is_some()))
+                ||(!is_human&&row.byte_offset==0&&row.telemetry.is_none())||row.telemetry.as_ref().is_some_and(|t|row.byte_offset!=0||!id(&t.receipt_id)||t.statistics.is_none())
+                ||previous.is_some_and(|p|p.turn_index==row.turn_index&&(p.turn!=row.turn||p.project_generation!=row.project_generation||p.profile_name!=row.profile_name)){
+                return self.unexpected()
+            }
+            if !row.message_complete{let Some(end)=pos.byte_offset.checked_add(row.text.len() as u32)else{return self.unexpected()};pos.byte_offset=end;}
+            else if is_human{pos.origin=assistant;pos.byte_offset=0;}
+            else{pos.turn_index+=1;pos.origin=human;pos.byte_offset=0;}
+            previous=Some(row);
+        }
+        if pos.turn_index>v.total_turns||v.next!=(pos.turn_index<v.total_turns).then_some(pos)||v.next.is_some()&&v.chunks.len()!=limit as usize{return self.unexpected()}
         Ok(v)
     }
     pub fn release_research_progress(&mut self,scope:ResearchProgressScope)->Result<()>{

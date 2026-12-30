@@ -491,6 +491,26 @@ impl TurnTelemetryStore{
         })?;
         Ok(matches)
     }
+    /// Identify a single actual lifetime for an exact scheduler run and
+    /// reviewed executing profile, from bounded telemetry metadata only.
+    /// Duplicate or missing epoch, conflicting profile, or multiple lifetimes
+    /// are never silently resolved by selecting the newest row. Retain the
+    /// complete bounded turn->receipt identity set: an archive reader must
+    /// not certify a subset when an entire transcript pair is missing.
+    pub fn unique_session_turns(&self,local:&str,profile:&str,profile_revision:u64,executable_sha256:&str)->Result<Option<(String,BTreeMap<u64,String>)>>{
+        ensure!(valid_uuid(local)&&safe_identity(profile)&&profile_revision>0,"Invalid task telemetry identity");
+        let mut epoch:Option<String>=None;let mut turns=BTreeMap::new();
+        self.scan(|r|{
+            if r.local_session_id!=local{return Ok(())}
+            ensure!(r.profile_id==profile&&r.profile_revision==profile_revision&&r.executable_sha256==executable_sha256,
+                "Task telemetry profile differs from canonical attempt");
+            let actual=r.session_epoch.context("Task telemetry lacks exact lifetime")?;
+            ensure!(valid_uuid(&actual)&&epoch.as_ref().is_none_or(|v|v==&actual)&&turns.insert(r.turn,r.id).is_none()&&turns.len()<=1024,
+                "Task telemetry lifetime ambiguous or exceeds budget");
+            epoch=Some(actual);Ok(())
+        })?;
+        Ok(epoch.map(|e|(e,turns)))
+    }
     /// Strict lifetime lookup. Old receipts lacking the epoch cannot match
     /// an exact new lifetime, even if local ID and turn number were reused.
     pub fn latest_for_session_epochs(&self,epochs:&BTreeMap<String,String>)->Result<BTreeMap<String,TurnTelemetryRecord>>{

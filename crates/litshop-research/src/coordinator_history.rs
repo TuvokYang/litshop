@@ -11,7 +11,7 @@ use litshop_plugins::{
 use serde::{Serialize,Deserialize};
 use std::collections::BTreeMap;
 
-const MAX_CHUNK:usize=8192;
+pub(crate) const MAX_CHUNK:usize=8192;
 pub const MAX_HISTORY_PAGE:usize=8;
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]

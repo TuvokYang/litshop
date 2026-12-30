@@ -251,6 +251,7 @@ struct Entry{
     view:domain::ResearchProgressView,
     touched:Instant,
     history_next:Option<domain::HistoryCursor>,
+    task_history_next:Option<(String,String,u64,domain::HistoryCursor)>,
 }
 /// Local connection lifetime only. Expiry is checked before dispatch, and
 /// release discards the exact opaque view (even when its journal is stale).
@@ -309,7 +310,7 @@ impl ProgressViews{
         let scope=h.scope.clone();let h=header(h)?;
         // Retain only after exact view/projection is safe to represent.
         if self.entries.contains_key(&scope.view_id){return Err(stale());}
-        self.entries.insert(scope.view_id.clone(),Entry{scope,view,touched:Instant::now(),history_next:None});
+        self.entries.insert(scope.view_id.clone(),Entry{scope,view,touched:Instant::now(),history_next:None,task_history_next:None});
         Ok(h)
     }
     pub(crate) fn read_page(&mut self,library:&RootBinding,studies:Option<&RootBinding>,req:ReadResearchProgressPage)->WireResult<ResearchProgressPage>{
@@ -415,6 +416,28 @@ impl ProgressViews{
             next:page.next.clone().map(history_cursor).transpose()?};
         if reply.encoded_len()>domain::MAX_PROGRESS_PAGE_BYTES{return Err(RpcError::new(-32012,"Coordinator history page exceeds budget"))}
         entry.history_next=page.next;entry.touched=Instant::now();Ok(reply)
+    }
+    pub(crate) fn read_task_history(&mut self,library:&RootBinding,studies:Option<&RootBinding>,req:ReadTaskHistory)->WireResult<TaskHistoryPage>{
+        self.authorize(&req.progress_session)?;
+        let studies=studies.ok_or_else(unavailable)?;if self.archive.is_none(){return Err(unavailable())}
+        let scope=scope_from_wire(req.scope)?;
+        if !uuid(&req.task_id)||!uuid(&req.attempt_id)||req.expected_claim_revision==0||!(1..=domain::MAX_HISTORY_PAGE as u32).contains(&req.limit){return Err(invalid())}
+        let cursor=req.cursor.map(history_cursor_from_wire).transpose()?;
+        let current=||roots_current(library,studies,self.archive.as_ref());
+        let entry=self.entries.get_mut(&scope.view_id).ok_or_else(stale)?;
+        if entry.scope!=scope{return Err(stale())}
+        if let Some(cursor)=cursor.as_ref(){
+            if !entry.task_history_next.as_ref().is_some_and(|(task,attempt,rev,next)|task==&req.task_id&&attempt==&req.attempt_id&&*rev==req.expected_claim_revision&&next==cursor){return Err(invalid())}
+        }
+        // Consumed even on a late stale read. No cross-attempt cursor reuse.
+        entry.task_history_next=None;
+        let page=entry.view.task_history(&scope,&req.task_id,&req.attempt_id,req.expected_claim_revision,cursor,req.limit as usize,&current).map_err(|_|stale())?;
+        let reply=TaskHistoryPage{scope:Some(scope_to_wire(scope)),task_id:page.task_id,attempt_id:page.attempt_id,
+            claim_revision:page.claim_revision,availability:archive(page.availability),total_turns:count(page.total_turns)?,
+            chunks:page.chunks.into_iter().map(history_chunk).collect::<WireResult<_>>()?,next:page.next.clone().map(history_cursor).transpose()?,session_epoch:page.session_epoch};
+        if reply.encoded_len()>domain::MAX_PROGRESS_PAGE_BYTES{return Err(RpcError::new(-32012,"Task history page exceeds budget"))}
+        entry.task_history_next=page.next.map(|next|(req.task_id,req.attempt_id,req.expected_claim_revision,next));
+        entry.touched=Instant::now();Ok(reply)
     }
     pub(crate) fn release(&mut self,req:ReleaseResearchProgress)->WireResult<Empty>{
         self.authorize(&req.progress_session)?;

@@ -216,7 +216,16 @@ impl TurnTranscriptStore{
     /// journal order. No global enumeration or unrelated user conversations.
     /// New records/terminal publication after capture require a fresh view.
     pub fn freeze_coordinator_turns(&self,local:&str,project:&str,epochs:&[(String,u64)])->Result<Vec<FrozenTranscriptTurn>>{
-        ensure!(valid_id(local)&&valid_id(project)&&epochs.len()<=1024&&epochs.iter().all(|(epoch,g)|uuid(epoch)&&*g>0),"Invalid Coordinator transcript selection");
+        self.freeze_bound_turns(local,project,epochs,None)
+    }
+    /// Exact already-receipted task epoch, not discovery by user text or an
+    /// arbitrary archive path. This reads only that one epoch directory.
+    pub fn freeze_task_attempt_turns(&self,project:&str,generation:u64,task:&str,attempt:&str,epoch:&str)->Result<Vec<FrozenTranscriptTurn>>{
+        ensure!(uuid(task)&&uuid(attempt),"Invalid child task transcript scope");
+        self.freeze_bound_turns(attempt,project,&[(epoch.to_owned(),generation)],Some((task,attempt)))
+    }
+    fn freeze_bound_turns(&self,local:&str,project:&str,epochs:&[(String,u64)],task:Option<(&str,&str)>)->Result<Vec<FrozenTranscriptTurn>>{
+        ensure!(valid_id(local)&&valid_id(project)&&epochs.len()<=1024&&epochs.iter().all(|(epoch,g)|uuid(epoch)&&*g>0),"Invalid exact transcript selection");
         private_dir(&self.root,false,true)?;
         let mut rows=Vec::new();let mut bytes=0u64;let mut visited=0usize;
         let mut seen=std::collections::BTreeSet::new();
@@ -247,14 +256,17 @@ impl TurnTranscriptStore{
                 }
                 let r=self.read(epoch,turn)?;
                 ensure!(r.start.local_id==local&&r.start.scope.project_id.as_deref()==Some(project)
-                    &&r.start.scope.project_revision==Some(*generation)&&r.start.scope.task_id.is_none()
-                    &&r.start.scope.task_attempt_id.is_none(),"Coordinator transcript scope mismatch");
+                    &&r.start.scope.project_revision==Some(*generation)&&r.start.scope.task_id.as_deref()==task.map(|t|t.0)
+                    &&r.start.scope.task_attempt_id.as_deref()==task.map(|t|t.1),"Exact transcript scope mismatch");
                 rows.push(FrozenTranscriptTurn::from_record(&r)?);
             }
         }
         Ok(rows)
     }
     pub fn read_frozen_coordinator_turn(&self,frozen:&FrozenTranscriptTurn)->Result<TranscriptRecord>{
+        self.read_frozen_turn(frozen)
+    }
+    pub fn read_frozen_turn(&self,frozen:&FrozenTranscriptTurn)->Result<TranscriptRecord>{
         let record=self.read(&frozen.epoch,frozen.turn)?;
         ensure!(&FrozenTranscriptTurn::from_record(&record)?==frozen,"Coordinator transcript changed; refresh history");
         Ok(record)

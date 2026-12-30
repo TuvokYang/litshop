@@ -359,3 +359,108 @@ fn actual_coordinator_journal_rpc75_opt_in_structural_events_exact_and_legacy_sa
     let repeated=c.read_research_progress_events_selected(scope.clone(),0,32,true)?;assert_eq!(repeated.events,events);
     c.release_research_progress(scope)?;Ok(())
 }
+
+#[test]
+#[ignore="actual successful isolated child fixture, read-only"]
+fn actual_child_task_history_rpc79_exact_attempt_visible_turn_and_cursor()->Result<()>{
+    let root=PathBuf::from(std::env::var_os("LITSHOP_TASK_RUNTIME_FIXTURE_ROOT").context("Missing exact controlled child fixture")?);
+    assert!(root.is_absolute()&&root.file_name().and_then(|v|v.to_str()).is_some_and(|v|v.starts_with("litshop-task-runtime-fixture-")));
+    let receipt:serde_json::Value=serde_json::from_slice(&std::fs::read(root.join("fixture.json"))?)?;
+    assert_eq!(receipt["actualChildProcessesReaped"],true);assert_eq!(receipt["syntheticTestOnly"],true);
+    let mut opt=SpawnOptions::new(daemon(),root.join("library"),"actual-task-history");
+    opt.research_base=Some(root.join("studies"));
+    let mut c=Client::connect_with_progress_archive(opt,root.join("config/litshop"))?;
+    assert!(c.capabilities().research_task_history);
+    let h=c.open_research_progress(receipt["projectId"].as_str().unwrap().into(),receipt["projectGeneration"].as_u64().unwrap())?;
+    let scope=h.scope.unwrap();let children=receipt["children"].as_array().unwrap();assert_eq!(children.len(),5);
+    let mut epochs=std::collections::BTreeSet::new();
+    for child in children{
+        let task=child["id"].as_str().unwrap().to_owned();let run=child["run"].as_str().unwrap().to_owned();
+        let page=c.read_research_progress_page(scope.clone(),attempts(task.clone()),None,8)?;
+        let Some(Rows::Attempts(rows))=page.rows else{panic!("Missing actual attempt row")};
+        assert_eq!(rows.rows.len(),1);let a=&rows.rows[0];assert_eq!(a.attempt_id,run);
+        let first=c.read_task_history(scope.clone(),task.clone(),run.clone(),a.claim_revision,None,1)?;
+        assert_eq!(first.availability,ResearchArchiveAvailability::Available as i32,"child history not available: {task}");
+        assert_eq!(first.total_turns,1);let epoch=first.session_epoch.as_ref().unwrap();assert!(epochs.insert(epoch.clone()));
+        assert_eq!(first.chunks.len(),1);let input=&first.chunks[0];assert_eq!(input.origin,CoordinatorHistoryOrigin::Human as i32);
+        assert_eq!(input.text,"Validate method");assert!(!input.text.contains("Reviewed task lifecycle"));assert!(input.telemetry.is_none());
+        let cursor=first.next.clone().context("Actual assistant continuation missing")?;
+        let alien=children.iter().find(|v|v["id"]!=child["id"]).unwrap()["id"].as_str().unwrap().to_owned();
+        typed_error(c.read_task_history(scope.clone(),alien,run.clone(),a.claim_revision,Some(cursor.clone()),1),-32602);
+        let second=c.read_task_history(scope.clone(),task.clone(),run.clone(),a.claim_revision,Some(cursor.clone()),1)?;
+        assert_eq!(second.session_epoch.as_ref(),Some(epoch));assert!(second.next.is_none());
+        let output=&second.chunks[0];assert_eq!(output.origin,CoordinatorHistoryOrigin::Assistant as i32);
+        assert!(output.text.starts_with("SYNTHETIC-RESULT-"));assert_eq!(output.outcome,Some(ResearchTurnOutcome::Completed as i32));
+        assert_eq!(output.telemetry.as_ref().unwrap().receipt_id,child["telemetryId"].as_str().unwrap());
+        typed_error(c.read_task_history(scope.clone(),task.clone(),run.clone(),a.claim_revision,Some(cursor),1),-32602);
+        let wrong=Uuid::new_v4().to_string();
+        typed_error(c.read_task_history(scope.clone(),task,wrong,a.claim_revision,None,2),-32031);
+    }
+    assert_eq!(epochs.len(),5);c.release_research_progress(scope)?;Ok(())
+}
+
+#[test]
+#[ignore="actual successful isolated child fixture; only disposable private archive copies mutated"]
+fn actual_child_task_history_rpc79_missing_pair_never_complete()->Result<()>{
+    use litshop_plugins::{turn_telemetry::TurnTelemetryStore,turn_transcript::TurnTranscriptStore};
+    let root=PathBuf::from(std::env::var_os("LITSHOP_TASK_RUNTIME_FIXTURE_ROOT").context("Missing exact controlled child fixture")?);
+    assert!(root.is_absolute()&&root.file_name().and_then(|v|v.to_str()).is_some_and(|v|v.starts_with("litshop-task-runtime-fixture-")));
+    let receipt:serde_json::Value=serde_json::from_slice(&std::fs::read(root.join("fixture.json"))?)?;
+    assert_eq!(receipt["actualChildProcessesReaped"],true);assert_eq!(receipt["syntheticTestOnly"],true);
+    let child=&receipt["children"].as_array().context("Missing actual child rows")?[0];
+    let task=child["id"].as_str().unwrap().to_owned();let run=child["run"].as_str().unwrap().to_owned();
+    let id=child["telemetryId"].as_str().context("Missing actual telemetry ID")?;
+    let archive=root.join("config/litshop");
+    let telemetry_path=archive.join("turn-telemetry-v1").join(format!("{id}.json"));
+    let envelope:serde_json::Value=serde_json::from_slice(&std::fs::read(&telemetry_path)?)?;
+    let epoch=envelope["record"]["session_epoch"].as_str().context("Missing actual telemetry epoch")?;
+    let turn=envelope["record"]["turn"].as_u64().context("Missing actual telemetry turn")?;
+    let original=TurnTelemetryStore::open_existing(&archive)?.context("Missing actual telemetry archive")?.read_exact(id,epoch,turn)?;
+    assert_eq!(original.local_session_id,run);
+    let original_start=archive.join("turn-transcripts-v1").join(epoch).join(format!("{turn}.start.json"));
+    let original_end=archive.join("turn-transcripts-v1").join(epoch).join(format!("{turn}.end.json"));
+    let original_bytes=[std::fs::read(&telemetry_path)?,std::fs::read(&original_start)?,std::fs::read(&original_end)?];
+    // The original project and archives are read only. Copy only one exact
+    // previously verified attempt into a new private temporary archive.
+    let copy=tempfile::tempdir()?;let copy_base=copy.path();
+    let t=TurnTelemetryStore::open(copy_base)?;let _=TurnTranscriptStore::open(copy_base)?;
+    let dir=copy_base.join("turn-transcripts-v1").join(epoch);
+    let mut builder=std::fs::DirBuilder::new();
+    #[cfg(unix)]{use std::os::unix::fs::DirBuilderExt;builder.mode(0o700);}
+    builder.create(&dir)?;
+    let start=dir.join(format!("{turn}.start.json"));let end=dir.join(format!("{turn}.end.json"));
+    std::fs::copy(&telemetry_path,copy_base.join("turn-telemetry-v1").join(format!("{id}.json")))?;
+    std::fs::copy(&original_start,&start)?;std::fs::copy(&original_end,&end)?;
+    let read=||->Result<_>{
+        let mut opt=SpawnOptions::new(daemon(),root.join("library"),"actual-task-history-copy");
+        opt.research_base=Some(root.join("studies"));
+        let mut c=Client::connect_with_progress_archive(opt,copy_base.to_owned())?;
+        let h=c.open_research_progress(receipt["projectId"].as_str().unwrap().into(),receipt["projectGeneration"].as_u64().unwrap())?;
+        let scope=h.scope.unwrap();
+        let page=c.read_research_progress_page(scope.clone(),attempts(task.clone()),None,8)?;
+        let Some(Rows::Attempts(rows))=page.rows else{panic!("Missing actual attempt row")};
+        assert_eq!(rows.rows.len(),1);let a=&rows.rows[0];assert_eq!(a.attempt_id,run);
+        let result=c.read_task_history(scope.clone(),task.clone(),run.clone(),a.claim_revision,None,8)?;
+        c.release_research_progress(scope)?;Ok(result)
+    };
+    let intact=read()?;assert_eq!(intact.availability,ResearchArchiveAvailability::Available as i32);
+    assert_eq!(intact.total_turns,1);assert_eq!(intact.chunks.len(),2);assert!(intact.next.is_none());
+    let assert_unavailable=|page:TaskHistoryPage|{
+        assert_eq!(page.availability,ResearchArchiveAvailability::Unavailable as i32);
+        assert_eq!(page.total_turns,0);assert!(page.chunks.is_empty()&&page.next.is_none()&&page.session_epoch.is_none());
+    };
+    // Adversarial-only extra immutable record models loss of one whole pair
+    // in a multi-turn archive. This is NOT a provider call or user fixture.
+    // The surviving original turn alone must not be reported as Available.
+    let mut extra=original.clone();extra.id=Uuid::new_v4().to_string();extra.turn=turn.checked_add(1).context("test turn overflow")?;
+    t.append(&extra)?;
+    assert_unavailable(read()?);
+    std::fs::remove_file(copy_base.join("turn-telemetry-v1").join(format!("{}.json",extra.id)))?;
+    // Remove the actual copied terminal alone, then the actual entire pair,
+    // retaining real telemetry. Neither an orphan nor a cleanly missing pair
+    // may be misrepresented as a missing/no-history or successful archive.
+    std::fs::remove_file(&end)?;assert_unavailable(read()?);
+    std::fs::remove_file(&start)?;assert_unavailable(read()?);
+    assert_eq!([std::fs::read(&telemetry_path)?,std::fs::read(&original_start)?,std::fs::read(&original_end)?],original_bytes);
+    Ok(())
+}
