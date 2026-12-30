@@ -29,7 +29,7 @@ fn transport_key(a:ResearchTransport)->&'static str{match a{ResearchTransport::B
 fn template_key(t:ResearchTemplate)->&'static str{match t{
     ResearchTemplate::None=>"agent.settings.none",ResearchTemplate::DeepRead=>"agent.settings.deep-read",ResearchTemplate::Review=>"agent.settings.review-template",
     ResearchTemplate::Evidence=>"agent.settings.evidence",ResearchTemplate::Methods=>"agent.settings.methods",ResearchTemplate::Gaps=>"agent.settings.gaps",
-    ResearchTemplate::Verify=>"agent.settings.verify",ResearchTemplate::Synthesis=>"agent.settings.synthesis"}}
+    ResearchTemplate::Verify=>"agent.settings.verify",ResearchTemplate::Synthesis=>"agent.settings.synthesis",ResearchTemplate::Reproduce=>"agent.settings.reproduce"}}
 const PROFILE_ROLE_OPTIONS:[AgentRoleKind;3]=[AgentRoleKind::Coordinator,AgentRoleKind::Executor,AgentRoleKind::Reviewer];
 fn role_checkbox_key(role:AgentRoleKind)->&'static str{match role{
     AgentRoleKind::Coordinator=>"study.agent.coordinator",AgentRoleKind::Executor=>"study.agent.executor",AgentRoleKind::Reviewer=>"study.agent.reviewer",
@@ -388,14 +388,14 @@ impl AgentWindow{
         let weak=cx.weak_entity();let current=self.form.template;
         let selector=Button::new("agent-prompt-template").small().ghost().label(i18n::compact(template_key(current))).dropdown_menu(move|menu,_,_|{
             let mut menu=menu;
-            for t in [ResearchTemplate::None,ResearchTemplate::DeepRead,ResearchTemplate::Review,ResearchTemplate::Evidence,ResearchTemplate::Methods,ResearchTemplate::Gaps,ResearchTemplate::Verify,ResearchTemplate::Synthesis]{
+            for t in [ResearchTemplate::None,ResearchTemplate::DeepRead,ResearchTemplate::Review,ResearchTemplate::Evidence,ResearchTemplate::Methods,ResearchTemplate::Gaps,ResearchTemplate::Verify,ResearchTemplate::Synthesis,ResearchTemplate::Reproduce]{
                 let weak=weak.clone();menu=menu.item(PopupMenuItem::new(i18n::text(template_key(t))).on_click(move|_,_,cx|{let _=weak.update(cx,|this,cx|{this.form.template=t;cx.notify();});}));
             }menu
         });
         div().flex().flex_col().gap_3().min_w_0()
             .child(section("agent.settings.template","note",div().flex().flex_col()
                 .child(row("agent.settings.template",selector,compact))
-                .children(current.instruction().map(|t|div().px_3().py_2().child(muted(t))))))
+                .children(current.instruction().map(|t|div().px_3().py_2().child(muted(if current==ResearchTemplate::Reproduce{i18n::text("agent.settings.reproduce-preview")}else{t}))))))
             .child(section("agent.settings.custom-prompt","compose",div().flex().flex_col().min_w_0().p_3()
                 .child(Input::new(&self.form.custom_prompt))
                 .child(div().pt_2().child(muted(i18n::text("agent.settings.prompt-hint"))))))

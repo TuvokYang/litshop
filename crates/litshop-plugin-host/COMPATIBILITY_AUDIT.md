@@ -351,3 +351,36 @@ ancestry, deduplication and independent child retention, unhydrated roots,
 stale external changes, scope and READ denial. This is not emulation of the
 Zotero editor, arbitrary Gecko APIs, nor certification of third-party XPI
 runtime containment.
+
+### Exact single-item direct membership predicates
+
+The upstream [Item API](https://github.com/zotero/zotero/blob/main/chrome/content/zotero/xpcom/data/item.js)
+and [Collection API](https://github.com/zotero/zotero/blob/main/chrome/content/zotero/xpcom/data/collection.js)
+define `Item.inCollection(collectionID)` and `Collection.hasItem(itemOrID)`
+as direct membership checks, not ancestor or recursive searches. Litshop
+supports both synchronous methods for clean canonical loaded regular items
+and loaded current collection identities, with native string or legacy
+numeric IDs (not path/key aliases). Unlike complete collection enumeration,
+these predicates need only the particular item's complete hydrated direct
+membership snapshot. Cached IDs and descriptors must agree. A child note
+or attachment has no independent collection membership here; child,
+draft, ambiguous, historical or unhydrated identities refuse rather than
+guess or inherit from the parent. Snapshot results are not live authority.
+
+The independent `inCollectionAsync` and `hasItemAsync` extensions use an
+explicit native READ-gated boolean-only route, reusing the exact scoped
+single-item membership proof. The native code rechecks current manifest
+identity/revision and digest and organization identity; it never searches
+another item's data or queries the supplied target collection to establish
+its existence. A well-formed target that is not an exact direct member
+(including an unknown, deleted, hidden or foreign target) returns the same
+false. The worker requires canonical already-loaded collection and item
+identities and verifies the response against its unchanged snapshot; a stale
+or changed snapshot is refused. No unrelated memberships, private names,
+native paths, resource data or write permissions are emitted.
+
+Owned TypeScript and legacy XPI fixtures cover positive/negative direct
+membership, no ancestor inheritance, exact canonical ID modes, forged and
+private inputs, child/draft refusal, stale owner edits and organization
+changes, and independent READ denial. No untested Gecko or third-party
+runtime containment is implied.

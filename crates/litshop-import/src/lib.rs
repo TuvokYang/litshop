@@ -2092,6 +2092,11 @@ fn import_zotero_with_workers_impl(
     #[cfg(test)] panic_on_key: Option<&str>,
 ) -> Result<ImportReport> {
     check()?;
+    // Authority can be independently durable but absent from the SQLite
+    // view after a failed projection. Recover before reading source
+    // identities or creating new authority; never dedup a dirty view.
+    library.reconcile_import_retry()?;
+    check()?;
     notify_progress(&mut progress, ImportProgress::Snapshot)?;
     let source = Source::locate(source, options)?;
     let temp = tempfile::tempdir().context("create private migration staging")?;
@@ -3093,6 +3098,91 @@ Citation Key: Doe2024'),(6,'Opaque schema field');
             assert_eq!(progress_title(text), "[title omitted]");
         }
     }
+    #[test]
+    fn live_import_projection_failure_retry_and_unresolved_receipt_pause()->Result<()> {
+        let src=tempfile::tempdir()?;
+        let db=src.path().join("zotero.sqlite");
+        let conn=Connection::open(&db)?;
+        conn.execute_batch("CREATE TABLE items(itemID INTEGER PRIMARY KEY,libraryID INTEGER,itemTypeID INTEGER,key TEXT,dateAdded TEXT,dateModified TEXT);
+          CREATE TABLE itemTypes(itemTypeID INTEGER,typeName TEXT); INSERT INTO itemTypes VALUES(1,'journalArticle');
+          CREATE TABLE itemData(itemID INTEGER,fieldID INTEGER,valueID INTEGER);
+          CREATE TABLE itemDataValues(valueID INTEGER PRIMARY KEY,value TEXT);
+          CREATE TABLE fields(fieldID INTEGER,fieldName TEXT); INSERT INTO fields VALUES(1,'title');")?;
+        for i in 1..=6i64{
+            conn.execute("INSERT INTO items VALUES(?1,1,1,?2,'2024','2025')",rusqlite::params![i,format!("KEY{i:05}")])?;
+            conn.execute("INSERT INTO itemDataValues VALUES(?1,?2)",rusqlite::params![i,format!("Live retry item {i}")])?;
+            conn.execute("INSERT INTO itemData VALUES(?1,1,?1)",[i])?;
+        }
+        drop(conn);
+        let original=hash(&db)?;
+        for fault in ["sql","receipt"]{
+            let dest=tempfile::tempdir()?;
+            let mut lib=Library::open(dest.path())?;
+            let root=lib.root().to_owned();
+            if fault=="sql"{
+                // This trigger fires inside the real single-unit projection
+                // transaction AFTER the metadata-only authority's durable
+                // canonical rename, not at a pre-publication checkpoint.
+                Connection::open(root.join("library.sqlite"))?.execute_batch(
+                    "CREATE TRIGGER forced_import_projection_error BEFORE INSERT ON items BEGIN SELECT RAISE(ABORT,'injected projection failure'); END;")?;
+                let failed=import_zotero(&mut lib,src.path());
+                assert!(failed.is_err());
+                assert!(format!("{:#}",failed.unwrap_err()).contains("injected projection failure"));
+                assert_eq!(fs::read_dir(root.join("units"))?.count(),1);
+                let first=fs::read_dir(root.join("units"))?.next().context("missing durable unit after projection failure")??;
+                let id=first.file_name().into_string().map_err(|_|anyhow!("invalid fixture ID"))?;
+                lib.verify_unit(&id)?;
+                assert!(lib.list()?.is_empty(),"projection must not have committed");
+                assert!(!lib.index_status()?.complete);
+                Connection::open(root.join("library.sqlite"))?.execute_batch("DROP TRIGGER forced_import_projection_error;")?;
+                // Retry on the SAME still-open writer. The independently
+                // valid authority must be recovered before source dedup.
+                let retry=import_zotero(&mut lib,src.path())?;
+                assert_eq!(retry.skipped_units,1);
+                assert_eq!(retry.imported_units,5);
+                assert_eq!(lib.list()?.len(),6);
+                assert_eq!(lib.load(&id)?.title,"Live retry item 1");
+                assert_eq!(fs::read_dir(root.join("units"))?.count(),6);
+                for entry in lib.list()?{lib.verify_unit(&entry.id)?;}
+                lib.verify_index()?;
+                assert!(lib.index_status()?.complete);
+            }else{
+                // A synthetic malformed pending local receipt for a real
+                // durable unit must prevent a duplicate-producing retry.
+                // It must not prevent unrelated ordinary library creation.
+                let mut first=None;
+                let failed=import_zotero_with_workers(&mut lib,src.path(),&ImportOptions::default(),|event|{
+                    if matches!(event,ImportProgress::Units{done:1,..}){
+                        let entry=fs::read_dir(root.join("units"))?.next().context("missing durable unit")??;
+                        let id=entry.file_name().into_string().map_err(|_|anyhow!("invalid fixture ID"))?;
+                        let record_dir=root.join("recovery/import-verification").join(&id);
+                        fs::create_dir_all(&record_dir)?;
+                        fs::write(record_dir.join("pending.json"),b"{ malformed synthetic receipt")?;
+                        first=Some(id);
+                        return Err(anyhow!("owner canceled at first verified unit"));
+                    }
+                    Ok(())
+                },4);
+                assert!(failed.is_err());
+                let id=first.context("first durable authority not reached")?;
+                assert_eq!(fs::read_dir(root.join("units"))?.count(),1);
+                let record=root.join("recovery/import-verification").join(&id).join("pending.json");
+                let retry=import_zotero(&mut lib,src.path());
+                assert!(retry.is_err());
+                assert!(format!("{:#}",retry.unwrap_err()).contains("Zotero import paused"));
+                assert_eq!(fs::read_dir(root.join("units"))?.count(),1);
+                assert!(root.join("units").join(&id).exists());
+                assert_eq!(fs::read(&record)?,b"{ malformed synthetic receipt");
+                let healthy=lib.create("Other owner work")?;
+                lib.verify_unit(&healthy)?;
+                assert_eq!(fs::read_dir(root.join("units"))?.count(),2);
+                assert_eq!(fs::read(&record)?,b"{ malformed synthetic receipt");
+            }
+            assert_eq!(hash(&db)?,original);
+        }
+        Ok(())
+    }
+
     #[test]
     fn native_and_legacy_citation_keys_preserve_all_source_claims_without_invention() -> Result<()> {
         let src=tempfile::tempdir()?;

@@ -333,3 +333,9 @@ attachment or version-bound annotation ancestry in one native READ-scoped
 request. Unsupported or stale ancestry refuses instead of guessing. See
 COMPATIBILITY_AUDIT.md for limits; no Gecko/editor or unrestricted plugin
 execution support is implied.
+
+`Item.inCollection(collectionID)` and `Collection.hasItem(itemOrID)` test
+direct membership from a clean canonical hydrated item, even when the full
+collection is not enumerated. `inCollectionAsync` / `hasItemAsync` are
+the exact scoped native-read extensions; they return only a boolean and
+reject stale snapshots rather than guessing. See COMPATIBILITY_AUDIT.md.

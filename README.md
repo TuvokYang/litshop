@@ -1,6 +1,6 @@
 # litshop — Rust 文献研究工作台
 
-**开发版本：0.1.0-alpha.24。** litshop 采用 MITNC-1.0 许可证；历史验证数据在源码仓库之外。请见 [开发状态](docs/DEVELOPMENT_STATE.md) 和 [更名与兼容性](docs/RENAME.md)。Windows 实机验收尚未完成。研究项目、文献关联及共享任务计划见 [研究项目](docs/STUDY_PROJECTS.md)。
+**开发版本：0.1.0-alpha.25。** litshop 采用 MITNC-1.0 许可证；历史验证数据在源码仓库之外。请见 [开发状态](docs/DEVELOPMENT_STATE.md) 和 [更名与兼容性](docs/RENAME.md)。Windows 实机验收尚未完成。研究项目、文献关联及共享任务计划见 [研究项目](docs/STUDY_PROJECTS.md)。
 
 > **Windows 交付门槛：** 每个开发版、修补版或正式构建必须用准确待交付的 EXE 在真实 Windows 桌面通过启动、检索、新增、保存及关闭重开验收。仅编译通过不算交付。详见 [Windows 交付验收](docs/WINDOWS_DELIVERY_GATE.md)。开发版必须区分 Windows 交叉构建与实机运行验收。
 
@@ -117,7 +117,7 @@ Remove-Item Env:LIT_DAV_PASSWORD, Env:LIT_DAV_KEY
 & $lit cite $id --format bibtex
 & $lit cite $id --format ris
 ```
-MCP 使用环回监听和应用内授权服务；CLI 模式授权在本机终端确认。不要将端口暴露公网。内置 10 项双语科研 Prompts，授权客户端可通过 `prompts/list` 和 `prompts/get` 发现及调用模板（[目录及参数](crates/litshop-mcp/README.md#内置科研提示词--research-prompts)）。模板不自动读写文献库。
+MCP 使用环回监听和应用内授权服务；CLI 模式授权在本机终端确认。不要将端口暴露公网。内置 11 项双语科研 Prompts，授权客户端可通过 `prompts/list` 和 `prompts/get` 发现及调用模板（[目录及参数](crates/litshop-mcp/README.md#内置科研提示词--research-prompts)）。模板不自动读写文献库。
 ACP 需要用户明确选择并信任外部 Agent 可执行文件；禁止将未审核 Agent 当成 OS 沙箱。只有明确指定要处理的 UTF-8 片段才作为摘要输入：
 ```powershell
 & $lit ai-summary $id --agent "C:\path\agent.exe" --excerpt "D:\papers\excerpt.txt" --trust-agent

@@ -211,6 +211,22 @@ impl ImportUnitStage {
 }
 
 impl Library {
+    /// Reconcile exact durable native authorities before Zotero source
+    /// identity deduplication, including the same live writer returning
+    /// from a failed projection after an authority rename. Import-only:
+    /// unresolved identities do not block unrelated native reads/writes.
+    pub fn reconcile_import_retry(&mut self)->Result<()>{
+        if index::import_retry_needs_reconciliation(&self.db,&self.root)?
+            || import_recovery::guard_sync(&self.root).is_err(){
+            self.refresh_projection(false)?;
+            import_recovery::guard_sync(&self.root).context(
+                "Zotero import paused: review unresolved import verification in Recovery before retrying (other literature operations remain available)")?;
+            ensure!(!index::import_retry_needs_reconciliation(&self.db,&self.root)?,
+                "Zotero import projection needs recovery before duplicate-safe retry");
+        }
+        Ok(())
+    }
+
     /// Create a new private scratch unit on the destination volume. All
     /// existing immutable resource/revision writers and their durable writes
     /// are reused; only the disposable intermediate search projections are

@@ -344,6 +344,9 @@ MCP 客户端授权后使用原生协议 `prompts/list` 获取完整静态目录
 | research_citation_verification | 引文/论点核验 |
 | research_question | 研究问题与 PICO/PECO |
 | research_paper_summary | 单篇文献精读 |
+| research_reproduction_plan | 复现计划（不执行） |
+
+Reproduce is plan-only: the template never executes code, changes TODOs, or grants access. Missing prerequisites or no verified comparable run stay unconfirmed/unrun. Only actual separately authorized runs compared to predeclared tolerance can establish a mismatch or reproduction within declared scope. A completed TODO, process exit or hash alone is not proof.
 
 Parameters: required `topic` (≤4096 UTF-8 bytes); optional `scope` and `constraints`
 (≤2048 bytes each), `language` (`auto`, `zh`/`zh-CN`, `en`/`en-US`).

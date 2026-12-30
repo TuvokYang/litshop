@@ -7652,6 +7652,14 @@
     "compact": "Synthesis",
     "full": "Evidence synthesis"
   },
+  "agent.settings.reproduce": {
+    "compact": "Reproduce",
+    "full": "Reproduce"
+  },
+  "agent.settings.reproduce-preview": {
+    "compact": "Plan",
+    "full": "Plan: evidence, prerequisites, ordered checks and actual-run comparison."
+  },
   "agent.settings.tested": {
     "compact": "Tested",
     "full": "Connection test passed"
@@ -10152,6 +10160,7 @@
     "compact": "Error",
     "full": "Draft has an invalid edit; cannot save"
   },
+  "agent.tool.evidence-add": {"compact": "Evidence", "full": "Add reviewed evidence note"},
   "agent.tool.evidence-verify": {
     "compact": "Verify",
     "full": "Verify evidence note receipts"

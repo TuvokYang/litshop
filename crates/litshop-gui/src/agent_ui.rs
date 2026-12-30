@@ -216,7 +216,7 @@ struct Conversation{
     activity:ActivityStore,
     artifacts:artifact_dock::ArtifactDock,
     active_xml_card:Option<usize>,
-    xml_worker:Option<(ReviewToken,mpsc::Receiver<XmlResult>)>,
+    xml_worker:Option<(ReviewToken,mpsc::Receiver<XmlResult>,Arc<AtomicBool>)>,
     xml_seen:BTreeSet<String>,
 }
 /// Presentation only; imported history cannot invent an association and
@@ -277,6 +277,7 @@ impl Conversation{
             self.project_binding.as_ref().filter(|_|self.research_mode!=ResearchMode::None))
     }
     fn revoke_research(&mut self){
+        if let Some((_,_,gate))=&self.xml_worker{gate.store(false,Ordering::Release);}
         if let Some(lease)=self.research_lease.take(){let _=lease.revoke();}
         self.activity.finish_native();
         let xml_phase=if self.xml_pending.is_some(){Phase::Denied}else if self.xml_result.is_some(){Phase::Withheld}else{Phase::Uncertain};
@@ -921,7 +922,7 @@ impl AgentWindow{
             }else{
                 let call_lease=lease.clone();
                 // Direct native dispatcher: no service, HTTP endpoint or bearer.
-                let native=litshop_plugins::acp::AcpNativeTools::new_guarded(lease.tool_definitions().to_vec(),move |name,args,guard|call_lease.call_tool_guarded(name,args,guard))?;
+                let native=litshop_plugins::acp::AcpNativeTools::new_owned_guarded(lease.tool_definitions().to_vec(),move |name,args,guard|call_lease.call_tool_owned_guarded(name,args,guard))?;
                 litshop_plugins::acp::AcpSessionSetup::new(Some(native),Some(prompt))?
             };
             let live=lease.clone();let renewed=control.clone();
@@ -1206,7 +1207,7 @@ impl AgentWindow{
             if c.research_lease.as_ref().is_some_and(|lease|!lease.is_live()) {
                 let _=self.manager.pause_queue(&c.id);self.workspace_reviews.deny_session(&format!("Research {}",c.id));c.revoke_research();changed=true;
             }
-            if let Some((token,rx))=&c.xml_worker{
+            if let Some((token,rx,_gate))=&c.xml_worker{
                 match rx.try_recv(){
                     Ok(result)=>{if same_review(token,&result.token){
                         match result.result{
@@ -1346,16 +1347,21 @@ impl AgentWindow{
         anyhow::ensure!(c.xml_seen.len()<256&&c.xml_seen.insert(call.id.clone()),"duplicate or excessive XML tool call");
         let (tx,rx)=mpsc::sync_channel(1);
         let worker_token=token.clone();
+        let gate=Arc::new(AtomicBool::new(true));
+        let worker_gate=gate.clone();
+        let evidence_deadline=Instant::now()+Duration::from_secs(120);
         std::thread::Builder::new().name("lit-xml-tool".into()).spawn(move||{
             let result=(||{
-                let data=lease.call_tool(&call.name,&call.arguments)?;
+                let data=if call.name==litshop_plugins::evidence_note_write_wire::TOOL{
+                    lease.call_tool_owned_guarded(&call.name,&call.arguments,Arc::new(move||worker_gate.load(Ordering::Acquire)&&Instant::now()<evidence_deadline))?
+                }else{lease.call_tool(&call.name,&call.arguments)?};
                 let wire=litshop_plugins::research_xml::encode_tool_result(&call,&data)?;
                 Ok((wire,data))
             })();
             let _=tx.send(XmlResult{token:worker_token,result});
         })?;
         c.activity.change(c.active_xml_card,Phase::Running);
-        c.xml_worker=Some((token,rx));Ok(())
+        c.xml_worker=Some((token,rx,gate));Ok(())
     }
     fn send_xml_result(&mut self,token:&ReviewToken)->Result<()> {
         let c=self.conversations.get_mut(&self.active).context("conversation missing")?;

@@ -1450,6 +1450,21 @@ impl<'a> LibraryBridge<'a> {
         check_org()?;
         Ok(json!(rows))
     }
+    /// Boolean-only membership predicate over one exact scoped item.
+    /// Reuse the direct-membership proof, not a collection or library scan.
+    fn collection_has_item(&self,p:&Value)->Result<Value>{
+        ensure!(p.as_object().is_some_and(|v|v.len()==2&&v.contains_key("item")&&v.contains_key("collection")),"invalid direct membership query");
+        let collection=&p["collection"];
+        ensure!(collection.as_object().is_some_and(|v|v.len()==3&&["id","key","numericId"].iter().all(|k|v.contains_key(*k))),"invalid collection identity");
+        let id=collection["id"].as_str().filter(|v|!v.is_empty()&&v.len()<=4096).context("canonical collection ID required")?;
+        let key=collection["key"].as_str().filter(|k|k.len()==8&&k.bytes().all(|b|b"23456789ABCDEFGHJKLMNPQRSTUVWXYZ".contains(&b))).context("canonical collection key required")?;
+        let numeric=collection["numericId"].as_u64().filter(|n|*n>0&&*n<=9_007_199_254_740_991).context("canonical collection numeric ID required")?;
+        let rows=self.collections_containing_items(&json!({"items":[p["item"].clone()]}))?;
+        // A collection outside this item's current exact direct membership
+        // never triggers a target lookup. Unknown, private, deleted, foreign
+        // and otherwise unavailable nonmembers all produce the same false.
+        Ok(json!(rows.as_array().context("invalid membership projection")?.iter().any(|row|row["id"]==id&&row["key"]==key&&row["numericId"]==numeric)))
+    }
     /// Resolve a canonical collection key, never a name/path/numeric alias.
     /// Only the explicitly granted manifests (or bounded committed index for
     /// whole-library access) contribute authority to the current result.
@@ -2363,6 +2378,7 @@ impl Bridge for LibraryBridge<'_> {
             },
             "collections.key" => self.exact_collection_key(&p),
             "collections.containingItems" => self.collections_containing_items(&p),
+            "collections.hasItem" => self.collection_has_item(&p),
             "collections.children" => {
                 ensure!(p.as_object().is_some_and(|v|v.len()==1&&v.contains_key("parentID")),"invalid child collection query");
                 let id=p["parentID"].as_str().filter(|s|!s.is_empty()&&s.len()<=4096).context("invalid native collection identity")?;

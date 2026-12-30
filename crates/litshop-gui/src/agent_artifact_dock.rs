@@ -341,6 +341,7 @@ impl AgentWindow{
                             let counts=format!("{label}  +{}  −{}",view.additions,view.removals);
                             // A fixed header plus native virtual rows preserves
                             // both offsets and all text, even for long code.
+                            let row_width=artifact_row_width(width);
                             content=content.overflow_hidden().gap_1()
                                 .child(div().h(px(22.)).flex_shrink_0().flex().items_center().gap_1().text_xs().text_color(rgb(ds::MUTED))
                                     .child(div().w(px(34.)).child(if hex{tr("Old","旧址")}else{tr("Old","旧行")}))
@@ -349,7 +350,7 @@ impl AgentWindow{
                                         gpui_component::tooltip::Tooltip::new(if hex{tr("Exact 16-byte blocks; hexadecimal offsets","精确16字节块；十六进制偏移")}else{tr("Exact line insertions/removals; LF/CRLF/EOF distinguish line endings","精确增删行；LF、CRLF、EOF 区分行尾")}).build(window,cx)
                                     })))
                                 .child(gpui::list(tab.diff_list.clone(),move|index,_,_|{
-                                    view.rows.get(index).map(|row|diff_line(row,view.mode)).unwrap_or_else(div).into_any_element()
+                                    view.rows.get(index).map(|row|diff_line(row,view.mode,row_width)).unwrap_or_else(div).into_any_element()
                                 }).flex_1().min_h_0().w_full());
                         }
                         Some(Err(artifact_diff::Unavailable::Rows))=>{content=content.child(muted(tr("Diff exceeds line/block budget.","差异超出行数或分块上限。")));}
@@ -360,8 +361,9 @@ impl AgentWindow{
                 ViewMode::Source=>{
                     if let Some(lines)=tab.artifact.source.as_ref(){
                         let lines=lines.clone();
+                        let row_width=artifact_row_width(width);
                         content=content.overflow_hidden().child(gpui::list(tab.source_list.clone(),move|index,_,_|{
-                            lines.get(index).map(|s|code_line(&(index+1).to_string(),s,EDITOR_BG)).unwrap_or_else(div).into_any_element()
+                            lines.get(index).map(|s|code_line(&(index+1).to_string(),s,EDITOR_BG,row_width)).unwrap_or_else(div).into_any_element()
                         }).flex_1().min_h_0().w_full());
                     }else{content=content.child(muted(tr("Source exceeds line budget.","源码超出行数上限。")));}
                 }
@@ -428,26 +430,56 @@ fn render_static_html(doc:&StaticHtmlDocument)->Div{
     if doc.blocks.is_empty(){body=body.child(muted(tr("No static document content.","无静态文档内容。")));}
     body
 }
-fn diff_line(row:&artifact_diff::Row,mode:artifact_diff::Mode)->Div{
+// The dock includes a 4px resize rail and 16px content padding. Leave
+// another 4px safety inset for list clipping/rounding. Explicit definite
+// text measure widths are required: auto flex rows can measure code at
+// max-content and paint the terminator outside the visible viewport.
+fn artifact_row_width(dock_width:f32)->f32{(dock_width-24.).max(0.)}
+const DIFF_NUMBER_WIDTH:f32=34.;
+const DIFF_MARK_WIDTH:f32=10.;
+const DIFF_END_WIDTH:f32=38.;
+const DIFF_GAP:f32=4.;
+const SOURCE_NUMBER_WIDTH:f32=38.;
+const SOURCE_GAP:f32=8.;
+fn diff_body_width(row_width:f32)->f32{
+    (row_width-2.*DIFF_NUMBER_WIDTH-DIFF_MARK_WIDTH-DIFF_END_WIDTH-4.*DIFF_GAP).max(0.)
+}
+fn source_body_width(row_width:f32)->f32{(row_width-SOURCE_NUMBER_WIDTH-SOURCE_GAP).max(0.)}
+fn diff_line(row:&artifact_diff::Row,mode:artifact_diff::Mode,row_width:f32)->Div{
     use artifact_diff::{Ending,Kind,Mode};
     let (mark,bg,color)=match row.kind{Kind::Equal=>(" ",EDITOR_BG,ds::MUTED),Kind::Remove=>("-",0xFDECEC,0xB42318),Kind::Add=>("+",0xE9F6ED,0x177245)};
     let offset=|i:Option<usize>|i.map(|n|if mode==Mode::Hex{format!("{:04x}",n*16)}else{(n+1).to_string()}).unwrap_or_default();
-    let ending=row.ending.and_then(|e|match e{Ending::Lf if row.kind==Kind::Equal=>None,Ending::Lf=>Some("LF"),Ending::Crlf=>Some("CRLF"),Ending::None=>Some("EOF")});
-    div().flex().items_start().min_w_0().bg(rgb(bg)).gap_1().font_family("monospace").text_xs().line_height(px(18.))
-        .child(div().w(px(34.)).flex_shrink_0().text_color(rgb(ds::MUTED)).child(offset(row.old)))
-        .child(div().w(px(34.)).flex_shrink_0().text_color(rgb(ds::MUTED)).child(offset(row.new)))
-        .child(div().w(px(10.)).flex_shrink_0().text_color(rgb(color)).child(mark))
-        .child(div().flex_1().min_w_0().child(row.text.clone()))
-        .children(ending.map(|label|div().flex_shrink_0().text_color(rgb(ds::MUTED)).child(label)))
+    let ending=row.ending.and_then(|e|match e{Ending::Lf if row.kind==Kind::Equal=>None,Ending::Lf=>Some("LF"),Ending::Crlf=>Some("CRLF"),Ending::None=>Some("EOF")}).unwrap_or_default();
+    div().w(px(row_width)).flex().items_start().min_w_0().bg(rgb(bg)).gap(px(DIFF_GAP)).font_family("monospace").text_xs().line_height(px(18.))
+        .child(div().w(px(DIFF_NUMBER_WIDTH)).flex_shrink_0().text_color(rgb(ds::MUTED)).child(offset(row.old)))
+        .child(div().w(px(DIFF_NUMBER_WIDTH)).flex_shrink_0().text_color(rgb(ds::MUTED)).child(offset(row.new)))
+        .child(div().w(px(DIFF_MARK_WIDTH)).flex_shrink_0().text_color(rgb(color)).child(mark))
+        // One virtual list item per original logical line; native visual
+        // wrapping may grow that item but never renumbers or alters bytes.
+        .child(div().w(px(diff_body_width(row_width))).min_w_0().flex_shrink_0().flex().flex_col().whitespace_normal().child(row.text.clone()))
+        // Reserve the same fixed gutter on every row, even without a badge.
+        .child(div().w(px(DIFF_END_WIDTH)).flex_shrink_0().text_color(rgb(ds::MUTED)).child(ending))
 }
-fn code_line(prefix:&str,text:&str,bg:u32)->Div{
-    div().flex().min_w_0().bg(rgb(bg)).gap_2().font_family("monospace").text_xs().line_height(px(18.))
-        .child(div().w(px(38.)).flex_shrink_0().text_color(rgb(ds::MUTED)).child(prefix.to_owned()))
-        .child(div().flex_1().min_w_0().child(text.to_owned()))
+fn code_line(prefix:&str,text:&str,bg:u32,row_width:f32)->Div{
+    div().w(px(row_width)).flex().items_start().min_w_0().bg(rgb(bg)).gap(px(SOURCE_GAP)).font_family("monospace").text_xs().line_height(px(18.))
+        .child(div().w(px(SOURCE_NUMBER_WIDTH)).flex_shrink_0().text_color(rgb(ds::MUTED)).child(prefix.to_owned()))
+        .child(div().w(px(source_body_width(row_width))).min_w_0().flex_shrink_0().flex().flex_col().whitespace_normal().child(text.to_owned()))
 }
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn artifact_wrapped_rows_reserve_exact_gutters_in_narrow_and_wide_dock(){
+        for dock in [MIN_WIDTH,DEFAULT_WIDTH,MAX_WIDTH]{
+            let row=artifact_row_width(dock);
+            let body=diff_body_width(row);
+            assert!(body>0.);
+            assert_eq!(body+2.*DIFF_NUMBER_WIDTH+DIFF_MARK_WIDTH+DIFF_END_WIDTH+4.*DIFF_GAP,row);
+            assert_eq!(source_body_width(row)+SOURCE_NUMBER_WIDTH+SOURCE_GAP,row);
+            assert!(row<=dock-20.);
+        }
+    }
+
     #[test]
     fn dock_preserves_minimum_center_and_returns_when_wide(){
         assert_eq!(fit_dock_max(780.,true,228.),None);

@@ -69,12 +69,25 @@ impl Library {
         approved:Option<&BTreeSet<String>>,keys:Option<&BTreeSet<String>>,
         allow_attachment:bool,
     )->Result<String>{
+        self.add_reviewed_evidence_note_guarded(id,revision,manifest_fingerprint,text,receipts,uncertainty,approved,keys,allow_attachment,&||true)
+    }
+
+    /// Same immutable receipt publication, with a local owner/session fence.
+    /// Once the final native commit begins its outcome may be durable even if
+    /// the caller is cancelled; cancellation never rewinds published history.
+    pub fn add_reviewed_evidence_note_guarded(
+        &mut self,id:&str,revision:u64,manifest_fingerprint:&str,text:&str,
+        receipts:&[AgentSourceSnapshot],uncertainty:&str,
+        approved:Option<&BTreeSet<String>>,keys:Option<&BTreeSet<String>>,
+        allow_attachment:bool,guard:&dyn Fn()->bool,
+    )->Result<String>{
+        ensure!(guard(),"evidence note review revoked");
         ensure!(!text.trim().is_empty() && text.len()<=2*1024*1024,"evidence note text limit");
         ensure!(!receipts.is_empty() && receipts.len()<=MAX_RECEIPTS &&
             !uncertainty.trim().is_empty() && uncertainty.len()<=MAX_UNCERTAINTY_BYTES,
             "evidence note source or uncertainty limit");
         let reader=LibraryReader::open(self.root())?;
-        let mut allowed=reader.load_many_exact(&[(id.to_owned(),revision)],approved,keys)?;
+        let mut allowed=reader.evidence_scoped_load(&[(id.to_owned(),revision)],approved,keys)?;
         let target=allowed.pop().context("evidence note target unavailable")?;
         ensure!(fingerprint(&target)?==manifest_fingerprint,"evidence note target changed");
         let mut sources=Vec::new();
@@ -92,20 +105,15 @@ impl Library {
             ensure!(total<=MAX_QUOTE_BYTES,"aggregate source range exceeds budget");
             if matches!(s.locator,AgentSourceLocator::AttachmentUtf8{..}) {attachments+=1;ensure!(attachments<=2,"attachment source count exceeds budget");}
             if let Some(old)=expected.insert(s.unit_id.clone(),s.revision){ensure!(old==s.revision,"inconsistent source revisions");}
-            reader.revalidate_agent_source_exact(snapshot,approved,keys)?;
-            // The stored note resource, not merely its manifest text, must agree.
-            if matches!(s.locator,AgentSourceLocator::Note{..}){
-                let m=self.load_live_for_edit(&s.unit_id)?;
-                ensure!(fingerprint(&m)?==snapshot.manifest_fingerprint &&
-                    historical_text_digest(&self.unit_path(&s.unit_id)?,&m,s)?==snapshot.text_sha256,
-                    "source note resource differs");
-            }
+            ensure!(guard(),"evidence note review revoked");
+            ensure!(reader.capture_evidence_note_source_exact(s,approved,keys)?==*snapshot,"evidence source changed since review");
+            ensure!(guard(),"evidence note review revoked");
             sources.push(VerifiedSourceReceipt { selection:s.clone(),
                 manifest_fingerprint:snapshot.manifest_fingerprint.clone(),text_sha256:snapshot.text_sha256.clone() });
         }
         // Validate the complete current source/target set in one exact snapshot
         // before creating any target resource. No native writer can interleave.
-        let current=reader.load_many_exact(&expected.into_iter().collect::<Vec<_>>(),approved,keys)?;
+        let current=reader.evidence_scoped_load(&expected.into_iter().collect::<Vec<_>>(),approved,keys)?;
         for snapshot in receipts{
             let source=current.iter().find(|m|m.id==snapshot.selection.unit_id).context("source unavailable")?;
             ensure!(fingerprint(source)?==snapshot.manifest_fingerprint,"evidence source changed");
@@ -119,9 +127,49 @@ impl Library {
             evidence:Some(EvidenceNoteReceipt{format_version:if sources.iter().any(|src|src.selection.unit_id!=id){2}else{1},reviewed_note_sha256:hash(text.as_bytes()),
                 uncertainty:uncertainty.to_owned(),sources})};
         validate_receipt(&note)?;
-        let file=store_bytes(&self.unit_path(id)?,&rel,text.as_bytes())?;
+        ensure!(guard(),"evidence note review revoked");
+        let unit=self.unit_path(id)?;
+        let stored_rel=if unit_pack::is_packed(&unit){unit_pack::staging_rel(&rel)}else{rel.clone()};
+        let file=store_stream_checked(&unit,&rel,text.as_bytes(),&||{
+            ensure!(guard(),"evidence note review revoked");Ok(())
+        })?;
         note.relative_path=file.relative_path;
         m.notes.push(note);
+        // Resource fsync can take time. Reprove the target and all original
+        // source receipts after that staging boundary, while no other
+        // native writer can interleave and before authoritative publication.
+        let final_check=(||->Result<()>{
+            ensure!(guard(),"evidence note review revoked");
+            ensure!(reader.evidence_target_fingerprint_exact(id,revision,approved,keys)?==manifest_fingerprint,"evidence note target changed after staging");
+            for snapshot in receipts{
+                ensure!(guard(),"evidence note review revoked");
+                ensure!(reader.capture_evidence_note_source_exact(&snapshot.selection,approved,keys)?==*snapshot,"evidence source changed after staging");
+            }
+            ensure!(guard(),"evidence note review revoked");
+            Ok(())
+        })();
+        if let Err(error)=final_check{
+            // No authoritative commit has been attempted. Remove only this
+            // generated, unreferenced staged resource IF its bytes still
+            // match; do not delete an externally replaced/different file.
+            let _=(||->Result<()>{
+                let path=checked_file(&unit,&stored_rel)?;
+                let md=fs::symlink_metadata(&path)?;reject_reparse(&md)?;
+                let identity=index::stat_identity_metadata(&path,&md,false)?;
+                let mut opened=File::open(&path)?;let md=opened.metadata()?;reject_reparse(&md)?;
+                ensure!(md.len()==text.len() as u64&&index::stat_identity_metadata(&path,&md,false)?==identity,"staged evidence was replaced");
+                let mut bytes=Vec::with_capacity(text.len());
+                (&mut opened).take(text.len() as u64+1).read_to_end(&mut bytes)?;
+                ensure!(bytes==text.as_bytes()&&checked_file(&unit,&stored_rel)?==path
+                    &&index::stat_identity_metadata(&path,&fs::symlink_metadata(&path)?,false)?==identity
+                    &&index::stat_identity_metadata(&path,&opened.metadata()?,false)?==identity,"staged evidence was replaced");
+                drop(opened);
+                fs::remove_file(&path)?;
+                if let Some(parent)=path.parent(){sync_dir(parent)?;}
+                Ok(())
+            })();
+            return Err(error);
+        }
         self.commit(m)?;
         Ok(note_id)
     }
@@ -227,8 +275,27 @@ impl LibraryReader{
     /// Seal exact current target independently of source receipts.
     pub fn evidence_target_fingerprint_exact(&self,id:&str,revision:u64,
         approved:Option<&BTreeSet<String>>,keys:Option<&BTreeSet<String>>)->Result<String>{
-        fingerprint(&self.load_many_exact(&[(id.to_owned(),revision)],approved,keys)?
+        fingerprint(&self.evidence_scoped_load(&[(id.to_owned(),revision)],approved,keys)?
             .pop().context("target unavailable")?)
+    }
+
+    /// Establish actual receipt-ready current excerpts, including immutable
+    /// note/annotation record verification before owner review, rather than
+    /// treating manifest-projected text as a verified child resource.
+    pub fn capture_evidence_note_source_exact(&self,s:&AgentSourceSelection,
+        approved:Option<&BTreeSet<String>>,keys:Option<&BTreeSet<String>>)->Result<AgentSourceSnapshot>{
+        ensure!(s.length>0&&s.length<=MAX_QUOTE_BYTES,"evidence quote budget");
+        let expected=[(s.unit_id.clone(),s.revision)];
+        let manifest=self.evidence_scoped_load(&expected,approved,keys)?.pop().context("source unavailable")?;
+        let snapshot=self.capture_agent_source_exact(s,if keys.is_some(){approved}else{None},keys)?;
+        ensure!(snapshot.manifest_fingerprint==fingerprint(&manifest)?,"source changed");
+        if matches!(s.locator,AgentSourceLocator::Note{..}|AgentSourceLocator::Annotation{..}){
+            checked_dir(&self.root)?;checked_dir(&self.root.join("units"))?;
+            let unit=self.root.join("units").join(&s.unit_id);checked_dir(&unit)?;
+            ensure!(historical_text_digest(&unit,&manifest,s)?==snapshot.text_sha256,"source record differs");
+        }
+        ensure!(self.evidence_scoped_load(&expected,approved,keys)?.pop().as_ref()==Some(&manifest),"source changed");
+        Ok(snapshot)
     }
 
     fn evidence_current_source(&self,id:&str,approved:Option<&BTreeSet<String>>,keys:Option<&BTreeSet<String>>)->Result<UnitManifest>{
@@ -499,4 +566,51 @@ mod tests {
         assert_eq!(lib.load(&id)?.attachments,m.attachments);
         Ok(())
     }
+    #[test]
+    fn guarded_evidence_writer_selected_scope_and_corruption()->Result<()>{
+        use std::sync::atomic::{AtomicUsize,Ordering};
+        let tmp=tempfile::tempdir()?;let root=tmp.path().join("library");let mut lib=Library::open(&root)?;
+        let target=lib.create("Target")?;
+        let source=lib.create("Source")?;lib.add_note(&source,"Stored immutable quote")?;
+        let m=lib.load(&source)?;let note=m.notes[0].clone();
+        let reader=LibraryReader::open(&root)?;
+        let ids=BTreeSet::from([target.clone(),source.clone()]);
+        let narrow=BTreeSet::from([target.clone()]);
+        let s=AgentSourceSelection{unit_id:source.clone(),revision:m.revision,locator:AgentSourceLocator::Note{note_id:note.id},offset:0,length:6};
+        assert!(reader.capture_evidence_note_source_exact(&s,Some(&narrow),None).is_err());
+        let snapshot=reader.capture_evidence_note_source_exact(&s,Some(&ids),None)?;
+        let fp=reader.evidence_target_fingerprint_exact(&target,1,Some(&ids),None)?;
+        let before=lib.load(&target)?;
+        assert!(lib.add_reviewed_evidence_note_guarded(&target,1,&fp,"Analysis",&[snapshot.clone()],"Uncertain",Some(&narrow),None,false,&||true).is_err());
+        let checks=AtomicUsize::new(0);
+        assert!(lib.add_reviewed_evidence_note_guarded(&target,1,&fp,"Analysis",&[snapshot.clone()],"Uncertain",Some(&ids),None,false,&||checks.fetch_add(1,Ordering::SeqCst)<2).is_err());
+        assert_eq!(lib.load(&target)?,before);
+        let packed=lib.unit_path(&source)?.join(unit_pack::UNIT_META_FILE);
+        let raw=fs::read(&packed)?;let mut damaged=raw.clone();let i=damaged.len()/2;damaged[i]^=1;
+        fs::write(&packed,damaged)?;
+        assert!(reader.capture_evidence_note_source_exact(&s,Some(&ids),None).is_err());
+        assert!(lib.add_reviewed_evidence_note_guarded(&target,1,&fp,"Analysis",&[snapshot.clone()],"Uncertain",Some(&ids),None,false,&||true).is_err());
+        assert_eq!(lib.load(&target)?,before);
+        fs::write(&packed,&raw)?;
+        let staged=lib.unit_path(&target)?.join(".pack-staging").join("notes");
+        let late=std::sync::atomic::AtomicBool::new(false);
+        let late_guard=||{
+            if !late.load(Ordering::SeqCst)&&fs::read_dir(&staged).is_ok_and(|entries|
+                entries.filter_map(|e|e.ok()).any(|e|e.path().extension().is_some_and(|x|x=="md"))){
+                late.store(true,Ordering::SeqCst);
+                let mut changed=raw.clone();changed[i]^=1;fs::write(&packed,changed).unwrap();
+            }
+            true
+        };
+        assert!(lib.add_reviewed_evidence_note_guarded(&target,1,&fp,"Analysis",&[snapshot.clone()],"Uncertain",Some(&ids),None,false,&late_guard).is_err());
+        assert!(late.load(Ordering::SeqCst),"tamper happened only after staged note was visible");
+        assert_eq!(lib.load(&target)?,before);
+        assert!(!fs::read_dir(&staged).unwrap().filter_map(|e|e.ok()).any(|e|e.path().extension().is_some_and(|x|x=="md")));
+        fs::write(&packed,raw)?;
+        let added=lib.add_reviewed_evidence_note_guarded(&target,1,&fp,"Analysis",&[snapshot],"Uncertain",Some(&ids),None,false,&||true)?;
+        assert_eq!(lib.load(&target)?.notes[0].id,added);
+        assert_eq!(reader.verify_evidence_note_exact(&target,2,&added,Some(&ids),None,false,false)?.sources[0].status,"verified");
+        Ok(())
+    }
+
 }

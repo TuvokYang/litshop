@@ -7652,6 +7652,14 @@
     "compact": "综合",
     "full": "证据综合"
   },
+  "agent.settings.reproduce": {
+    "compact": "复现",
+    "full": "复现"
+  },
+  "agent.settings.reproduce-preview": {
+    "compact": "计划",
+    "full": "计划：证据、前置条件、依赖检查与实际运行对比。"
+  },
   "agent.settings.tested": {
     "compact": "已测",
     "full": "连接测试通过"
@@ -10152,6 +10160,7 @@
     "compact": "错误",
     "full": "草稿包含无效修改，不能保存"
   },
+  "agent.tool.evidence-add": {"compact": "证据", "full": "添加经审核的证据笔记"},
   "agent.tool.evidence-verify": {
     "compact": "核验",
     "full": "核验笔记证据凭证"

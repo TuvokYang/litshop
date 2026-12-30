@@ -131,6 +131,16 @@ mod tests{
         assert_eq!(v.rows[0].text,"aa");assert_eq!(v.rows[1].text,"61 61");
         let _=check("中\n".as_bytes(),b"literal\\n");
     }
+    #[test]fn bom_preserved_eol_only_edit_distinguishes_all_terminators(){
+        let a="\u{feff}<!doctype html><html><body><h1>Replication</h1>\r\n<p>Exact bytes</p></body></html>";
+        let b="\u{feff}<!doctype html><html><body><h1>Replication</h1>\n<p>Exact bytes</p></body></html>\n";
+        let v=check(a.as_bytes(),b.as_bytes());
+        assert_eq!((v.additions,v.removals),(2,2));
+        assert_eq!(v.rows.iter().map(|r|r.ending).collect::<Vec<_>>(),vec![Some(Ending::Crlf),Some(Ending::None),Some(Ending::Lf),Some(Ending::Lf)]);
+        assert_eq!(v.rows[0].text,v.rows[2].text);
+        assert_eq!(v.rows[1].text,v.rows[3].text);
+        assert!(v.rows[0].text.starts_with("\\u{FEFF}"));
+    }
     #[test]fn bounded_cost_and_large_common_prefix(){
         let a="a\n".repeat(2500);let b="b\n".repeat(2500);
         assert!(matches!(compare(a.as_bytes(),b.as_bytes()),Err(Unavailable::Cost)));
