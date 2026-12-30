@@ -200,6 +200,9 @@ struct Conversation{
     research_mode:ResearchMode,
     research_scope:ResearchScopeChoice,
     project_binding:Option<project_review::ProjectBinding>,
+    // Display-only launch classification: Some(None) means reviewed unbound.
+    // Never use this value to authorize tools or restore a remote session.
+    sidebar_reviewed_project:Option<Option<project_review::ProjectBinding>>,
     workspace_grant:bool,
     public_search:Option<litshop_capture::literature_search::SearchProvider>,
     public_context:Option<project_review::ProjectBinding>,
@@ -215,6 +218,17 @@ struct Conversation{
     active_xml_card:Option<usize>,
     xml_worker:Option<(ReviewToken,mpsc::Receiver<XmlResult>)>,
     xml_seen:BTreeSet<String>,
+}
+/// Presentation only; imported history cannot invent an association and
+/// a reviewed unbound launch must not inherit a later project selection.
+fn sidebar_project_binding<'a>(launched:bool,imported:bool,
+    reviewed:Option<&'a Option<project_review::ProjectBinding>>,
+    draft:Option<&'a project_review::ProjectBinding>)->Option<&'a project_review::ProjectBinding>{
+    if imported{return None;}
+    if launched{
+        if let Some(reviewed)=reviewed{return reviewed.as_ref();}
+    }
+    draft
 }
 fn queue_scope(c:&Conversation)->litshop_plugins::acp_queue::QueueScope{
     let binding=c.project_binding.as_ref().or(c.public_context.as_ref()).or(c.mcp_context.as_ref()).or(c.browser_context.as_ref());
@@ -255,7 +269,12 @@ impl Conversation{
         }));
         Self{id,profile_id:None,profile_revision:None,profile_name:None,test_only:false,composer,
             source:source_input,queue_config_attempted:false,_input_subscriptions:subscriptions,source_open:!source.is_empty(),messages:vec![],scroll:ChatScroll::default(),local_history:None,response:String::new(),
-            status:String::new(),busy:false,connected:false,turn:None,last_completed_normal_turn:None,xml_complete_candidate_turn:None,runtime_revision:0,live_notice_until:None,archive_failure_seen:false,archive_notice_until:None,research_mode:ResearchMode::None,research_scope:ResearchScopeChoice::Library,project_binding:None,workspace_grant:false,public_search:None,public_context:None,mcp_selections:vec![],mcp_context:None,browser_share:None,browser_context:None,research_lease:None,xml_pending:None,xml_result:None,activity:ActivityStore::default(),artifacts:artifact_dock::ArtifactDock::default(),active_xml_card:None,xml_worker:None,xml_seen:BTreeSet::new()}
+            status:String::new(),busy:false,connected:false,turn:None,last_completed_normal_turn:None,xml_complete_candidate_turn:None,runtime_revision:0,live_notice_until:None,archive_failure_seen:false,archive_notice_until:None,research_mode:ResearchMode::None,research_scope:ResearchScopeChoice::Library,project_binding:None,sidebar_reviewed_project:None,workspace_grant:false,public_search:None,public_context:None,mcp_selections:vec![],mcp_context:None,browser_share:None,browser_context:None,research_lease:None,xml_pending:None,xml_result:None,activity:ActivityStore::default(),artifacts:artifact_dock::ArtifactDock::default(),active_xml_card:None,xml_worker:None,xml_seen:BTreeSet::new()}
+    }
+    fn sidebar_project(&self)->Option<&project_review::ProjectBinding>{
+        sidebar_project_binding(self.connected||self.busy||!self.messages.is_empty(),
+            self.local_history.is_some(),self.sidebar_reviewed_project.as_ref(),
+            self.project_binding.as_ref().filter(|_|self.research_mode!=ResearchMode::None))
     }
     fn revoke_research(&mut self){
         if let Some(lease)=self.research_lease.take(){let _=lease.revoke();}
@@ -588,6 +607,7 @@ impl AgentWindow{
     fn select_conversation(&mut self,id:&str){
         if !self.conversations.contains_key(id)||self.closing_conversations.contains(id){return;}
         self.clear_review();self.active=id.to_owned();self.config_open=false;self.error=None;
+        self.reveal_active_conversation();
     }
     fn new_conversation(&mut self,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
         anyhow::ensure!(self.conversations.len()<MAX_CONVERSATIONS,i18n::text("agent.limit"));
@@ -955,10 +975,11 @@ impl AgentWindow{
             if let Err(error)=self.manager.bind_transcript_scope(&id,&archive_scope){
                 c.revoke_research();self.lifecycle_questions.cancel(&id);let _=self.manager.close(&id);return Err(error);
             }
+            c.sidebar_reviewed_project=Some(archive_project);
         }
         c.archive_failure_seen=false;c.archive_notice_until=None;
         c.profile_id=Some(profile_id);c.profile_revision=Some(revision);c.profile_name=Some(profile_name);c.test_only=self.test_review;self.test_review=false;c.busy=true;
-        c.status=i18n::text("agent.opening").into();Ok(())
+        c.status=i18n::text("agent.opening").into();self.reveal_active_conversation();Ok(())
     }
     pub(super) fn pick_agent_path(&mut self,request:crate::file_picker::Request,window:&mut Window,cx:&mut Context<Self>,
         finish:impl FnOnce(&mut Self,PathBuf,&mut Window,&mut Context<Self>)->Result<()>+'static)->Result<()> {
@@ -1770,6 +1791,59 @@ impl AgentWindow{
             })))
     }
 }
+impl AgentWindow{
+    /// Reveal the matching tree parent without selecting/reloading the
+    /// project or reissuing any authorization. Explicit collapse still
+    /// works; this is called only on selection or association change.
+    fn reveal_active_conversation(&mut self){
+        if !self.floating{
+            if let Some(binding)=self.conversations.get(&self.active).and_then(|c|c.sidebar_project()){
+                self.project_ui.reveal_sidebar_project(binding);
+            }
+        }
+    }
+    fn render_conversation_rows(&self,project:Option<(&std::path::Path,&str)>,cx:&mut Context<Self>)->Div{
+        let project_visible=self.project_ui.is_open()&&!self.project_navigation_blocked();
+        let navigation_enabled=self.conversation_navigation_enabled();
+        let mut ordered=self.conversations.values().filter(|c|{
+            if self.floating{return project.is_none();}
+            match project{
+                Some((root,id))=>c.sidebar_project().is_some_and(|b|b.root==root&&b.id==id),
+                None=>c.sidebar_project().is_none_or(|b|!self.project_ui.contains_sidebar_project(b)),
+            }
+        }).collect::<Vec<_>>();
+        ordered.sort_by_key(|c|c.id.parse::<u64>().unwrap_or(u64::MAX));
+        div().w_full().min_w_0().flex_shrink_0().flex().flex_col().gap_1()
+            .children(ordered.into_iter().rev().map(|c|{
+              let id=c.id.clone();
+              let closing=self.closing_conversations.contains(&id);
+              let phase=self.manager.status(&id).map(|s|s.phase);
+              let state=if closing{"agent.closing"}else{conversation_phase_key(c.local_history.is_some(),phase)};
+              let title=conversation_title(c);
+              let display_title=if let Some(binding)=c.sidebar_project().filter(|b|project.is_none()&&!self.floating&&!self.project_ui.contains_sidebar_project(b)){
+                  format!("{} · {}",approval_visible(&binding.name),title)
+              }else{title.clone()};
+              let mut row=i18n::data(conversation_title_preview(&display_title,if self.floating{70}else if project.is_some(){115}else{145}));
+              row.full=format!("{}\n{} {} · {}{}",display_title,i18n::text("agent.chat"),id,i18n::text(state),c.profile_name.as_ref().map(|p|format!(" · {}",approval_visible(p))).unwrap_or_default()).into();
+              let active=!project_visible&&self.active==id;
+              let tip=row.full.clone();
+              div().id(("agent-conversation",id.parse::<usize>().unwrap_or(0))).tab_index(0).min_w_0().flex_shrink_0()
+                .flex().items_center().gap_2().px_2().py_2().rounded_md().cursor_pointer()
+                .when(active,|el|el.bg(rgb(0xE6E7E9))).hover(|s|s.bg(rgb(0xEBECEE))).focus(|s|s.border_1().border_color(rgb(ds::ACCENT)))
+                .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
+                .child(ds::icon("chat",0x71717A,16.))
+                .child(div().flex_1().min_w_0().flex().flex_col().gap_1()
+                    .child(div().text_sm().truncate().child(row.label))
+                    .child(div().text_xs().text_color(rgb(0x71717A)).truncate().child(i18n::compact(state))))
+                .when(!navigation_enabled,|el|el.opacity(0.55))
+                .on_click(cx.listener(move|this,_,_,cx|{
+                    if this.conversation_navigation_enabled()&&!this.closing_conversations.contains(&id){
+                        this.select_conversation(&id);this.leave_project_view();cx.notify();
+                    }
+                }))
+            }))
+    }
+}
 impl Render for AgentWindow{
     fn render(&mut self,window:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
         if !self.floating && !self.config_open && !self.sidebar_collapsed && !self.project_navigation_blocked() {
@@ -1779,8 +1853,6 @@ impl Render for AgentWindow{
         self.ensure_task_composer(window,cx);
         let project_visible=self.project_ui.is_open()&&!self.project_navigation_blocked();
         let navigation_enabled=self.conversation_navigation_enabled();
-        let mut ordered=self.conversations.values().collect::<Vec<_>>();
-        ordered.sort_by_key(|c|c.id.parse::<u64>().unwrap_or(u64::MAX));
         let weak=cx.weak_entity();
         let side=div().w(px(if self.floating{142.}else{228.})).h_full().min_h_0().flex_shrink_0()
           .bg(rgb(0xF7F7F8)).border_r_1().border_color(rgb(0xEAEAEA)).flex().flex_col().px_2().py_2().gap_2()
@@ -1797,34 +1869,9 @@ impl Render for AgentWindow{
                     this.report(r,cx);
                 }
               })))
-          .children((!self.floating).then(||self.render_project_sidebar(cx)))
-          .children((!self.floating&&!self.conversations.is_empty()).then(||div().px_1().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(i18n::text("agent.chats"))))
-          .child(div().id("agent-conversations").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_1()
-            .children(ordered.into_iter().rev().map(|c|{
-              let id=c.id.clone();
-              let closing=self.closing_conversations.contains(&id);
-              let phase=self.manager.status(&id).map(|s|s.phase);
-              let state=if closing{"agent.closing"}else{conversation_phase_key(c.local_history.is_some(),phase)};
-              let title=conversation_title(c);
-              let mut row=i18n::data(conversation_title_preview(&title,if self.floating{70}else{145}));
-              row.full=format!("{}\n{} {} · {}{}",title,i18n::text("agent.chat"),id,i18n::text(state),c.profile_name.as_ref().map(|p|format!(" · {}",approval_visible(p))).unwrap_or_default()).into();
-              let active=!project_visible&&self.active==id;
-              let tip=row.full.clone();
-              div().id(("agent-conversation",id.parse::<usize>().unwrap_or(0))).tab_index(0).min_w_0()
-                .flex().items_center().gap_2().px_2().py_2().rounded_md().cursor_pointer()
-                .when(active,|el|el.bg(rgb(0xE6E7E9))).hover(|s|s.bg(rgb(0xEBECEE))).focus(|s|s.border_1().border_color(rgb(ds::ACCENT)))
-                .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
-                .child(ds::icon("chat",0x71717A,16.))
-                .child(div().flex_1().min_w_0().flex().flex_col().gap_1()
-                    .child(div().text_sm().truncate().child(row.label))
-                    .child(div().text_xs().text_color(rgb(0x71717A)).truncate().child(i18n::compact(state))))
-                .when(!navigation_enabled,|el|el.opacity(0.55))
-                .on_click(cx.listener(move|this,_,_,cx|{
-                    if this.conversation_navigation_enabled()&&!this.closing_conversations.contains(&id){
-                        this.select_conversation(&id);this.leave_project_view();cx.notify();
-                    }
-                }))
-          })))
+          .child(div().id("agent-research-tree").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_1()
+            .children((!self.floating).then(||self.render_project_sidebar(cx)))
+            .child(self.render_conversation_rows(None,cx)))
           .child(div().flex().items_center().gap_1()
             .child(Button::new("agent-history-menu").ghost().small().child(ds::icon("history",0x66666B,18.)).tooltip(i18n::text("agent.more"))
              .dropdown_menu(move|menu,_,_|{
@@ -1976,6 +2023,19 @@ fn open_window(floating:bool,source:String,library_root:PathBuf,config_open:bool
 #[cfg(test)]
 mod interaction_tests {
     use super::*;
+    #[test]
+    fn sidebar_association_is_reviewed_or_explicit_draft_not_current_selection(){
+        let old=project_review::ProjectBinding{root:PathBuf::from("old"),id:"a".into(),generation:1,name:"Original".into()};
+        let newer=project_review::ProjectBinding{root:old.root.clone(),id:old.id.clone(),generation:2,name:"Renamed".into()};
+        let reviewed=Some(old.clone());
+        let unbound=None;
+        assert_eq!(sidebar_project_binding(true,false,Some(&reviewed),Some(&newer)),Some(&old));
+        assert_eq!(sidebar_project_binding(true,false,Some(&unbound),Some(&newer)),None);
+        assert_eq!(sidebar_project_binding(false,false,None,Some(&newer)),Some(&newer));
+        assert_eq!(sidebar_project_binding(false,false,Some(&reviewed),None),None);
+        assert_eq!(sidebar_project_binding(true,true,Some(&reviewed),Some(&newer)),None);
+        assert_eq!(sidebar_project_binding(false,false,None,None),None);
+    }
     #[test]
     fn empty_or_disabled_agent_registry_keeps_explicit_configuration_choice(){
         let mut registry=AgentRegistry::default();

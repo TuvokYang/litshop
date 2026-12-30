@@ -1005,7 +1005,7 @@ enum Command {
     },
     /// Export exact selected native bibliographic records in a portable citation format (stdout).
     ExportBibliography {
-        #[arg(long,value_parser=["csl-json","ris","bibtex","endnote"])]
+        #[arg(long,value_parser=["csl-json","ris","bibtex","biblatex","bibtex-classic","endnote"])]
         format: String,
         /// Explicitly include private native notes. Default exports bibliographic metadata only.
         #[arg(long)]
@@ -1307,7 +1307,7 @@ enum Command {
     /// Export one document's citation as CSL JSON, BibTeX or RIS.
     Cite {
         id: String,
-        #[arg(long, default_value = "csl-json", value_parser = ["csl-json","bibtex","ris","plain"])]
+        #[arg(long, default_value = "csl-json", value_parser = ["csl-json","bibtex","biblatex","bibtex-classic","ris","plain"])]
         format: String,
     },
     /// Render real CSL citation clusters + bibliography from a versioned JSON request.
@@ -4161,6 +4161,8 @@ fn main() -> Result<()> {
                 "csl-json" => litshop_citations::BibliographyFormat::CslJson,
                 "ris" => litshop_citations::BibliographyFormat::Ris,
                 "bibtex" => litshop_citations::BibliographyFormat::BibTex,
+                "biblatex" => litshop_citations::BibliographyFormat::BibLatex,
+                "bibtex-classic" => litshop_citations::BibliographyFormat::BibTexClassic,
                 "endnote" => litshop_citations::BibliographyFormat::EndNoteTagged,
                 _ => unreachable!(),
             };
@@ -4681,6 +4683,8 @@ fn main() -> Result<()> {
                 let kind = match format.as_str() {
                     "csl-json" => litshop_citations::BibliographyFormat::CslJson,
                     "bibtex" => litshop_citations::BibliographyFormat::BibTex,
+                    "biblatex" => litshop_citations::BibliographyFormat::BibLatex,
+                    "bibtex-classic" => litshop_citations::BibliographyFormat::BibTexClassic,
                     "ris" => litshop_citations::BibliographyFormat::Ris,
                     _ => unreachable!(),
                 };

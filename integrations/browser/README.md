@@ -591,3 +591,36 @@ The provider-specific IEEE/CNKI review remains separate. No CAPTCHA handling,
 credential recovery, publisher download automation or new browser permissions
 are introduced. The source package and production popup handler tests use
 local fixtures; installed toolbar validation still needs a full browser.
+
+## 0.6.4 concurrent capture recovery
+
+The existing IEEE/CNKI handoff remains owner-operated: copy the literal query,
+open the fixed official homepage, perform ordinary search and any sign-in or
+verification in the visible browser, choose a result, review bibliographic
+fields/collection, then save (optionally with an already obtained local PDF).
+IEEE documents its separate Xplore API as requiring a registered API key
+([official quick start](https://developer.ieee.org/Quick_Start_Guide)).
+There is no automatic credential request, guessed publisher endpoint, CAPTCHA
+solver, unattended publisher download or new Agent capability.
+
+Capture, confirm, retry/discard and local-file review now use one exclusive
+nonblocking [Web Lock](https://developer.mozilla.org/en-US/docs/Web/API/Web_Locks_API)
+in the extension origin, where the shared local retry record is read again
+before any mutation. A second popup with stale recovery state refreshes its
+receipt and requires another deliberate action; it cannot erase or replace
+another popup's uncertain receipt. Lock contention does not queue a delayed
+capture. Unsupported locking and private capture contexts fail closed. The
+lock protects participating windows of the same installed extension, not
+separate browser profiles/installations or older versions. Only the operation
+UUID, connector scope, port and request digest are persisted; page contents and
+PDF bytes are not newly persisted by recovery. A missing final native receipt
+is described as unverified, not proof that no commit occurred.
+
+`node test_popup_command_path.js /path/to/litshop` uses the production popup
+code in independent VM contexts, shared Node 24 Web Locks, shared storage/tab
+API doubles and an actual authenticated native loopback connector. It exercises
+response loss after the native commit, concurrent save/discard, stale receipt
+refresh, exact status recovery and unsupported-lock/private-browser denial.
+The two source ZIPs remain deterministic, and permissions are unchanged.
+Installed Chrome/Edge/Firefox extension runtime and live publisher use remain
+unverified in this environment.

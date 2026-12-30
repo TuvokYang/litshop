@@ -324,3 +324,12 @@ arbitrary third-party XPI runtime certification is claimed.
 私有条目、未保存或有草稿的对象拒绝。最多 1000 项、512 KiB；
 不返回物理路径、不隐式授权读取文件内容或网络访问。
 该子集不意味着任意 Zotero XPI 或 Gecko 编辑器兼容。
+
+Scoped mixed-item selection can use `Item.topLevelItem`,
+`Item.isTopLevelItem()`, `Items.getTopLevel(items)`, and
+`Items.keepTopLevel(items)` on clean, hydrated exact revision snapshots.
+For live lookup, `Item.getTopLevelItemAsync()` proves the full note,
+attachment or version-bound annotation ancestry in one native READ-scoped
+request. Unsupported or stale ancestry refuses instead of guessing. See
+COMPATIBILITY_AUDIT.md for limits; no Gecko/editor or unrestricted plugin
+execution support is implied.

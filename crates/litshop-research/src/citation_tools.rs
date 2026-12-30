@@ -329,9 +329,11 @@ pub(crate) fn execute(
                     .join("\n");
                 (text, order)
             }
-            "bibtex" | "ris" | "csl_json" => {
+            "bibtex" | "biblatex" | "bibtex_classic" | "ris" | "csl_json" => {
                 let format = match format {
                     "bibtex" => BibliographyFormat::BibTex,
+                    "biblatex" => BibliographyFormat::BibLatex,
+                    "bibtex_classic" => BibliographyFormat::BibTexClassic,
                     "ris" => BibliographyFormat::Ris,
                     _ => BibliographyFormat::CslJson,
                 };
@@ -476,7 +478,7 @@ mod tests {
             assert!(!raw.contains(forbidden));
         }
         let items = json!([{"id":second,"expected_revision":second_revision},{"id":first,"expected_revision":revision}]);
-        for format in ["apa", "ieee", "bibtex", "ris", "csl_json"] {
+        for format in ["apa", "ieee", "bibtex", "biblatex", "bibtex_classic", "ris", "csl_json"] {
             let args = json!({"items":items,"format":format});
             let output = lease.call_tool("export_bibliography", &args)?;
             let repeated = lease.call_tool("export_bibliography", &args)?;
@@ -495,7 +497,7 @@ mod tests {
             assert_eq!(output["units"][1]["id"], first);
             assert_eq!(output["rendered_order"].as_array().unwrap().len(), 2);
             match format {
-                "bibtex" => assert!(text.contains("@article")),
+                "bibtex" | "biblatex" | "bibtex_classic" => assert!(text.contains("@article")),
                 "ris" => assert!(text.contains("TY  -") && text.contains("ER  -")),
                 "csl_json" => {
                     let data: Value = serde_json::from_str(text)?;

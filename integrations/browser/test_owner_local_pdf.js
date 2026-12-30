@@ -33,7 +33,7 @@ async function scenario(mode){
    if(endpoint.pathname==='/v1/capture'){const body=JSON.parse(o.body);captures.push(body);return new Response(JSON.stringify({api_version:1,capture_scope:scope,unit_id:body.operation_id}));}
    throw Error('Unexpected endpoint '+endpoint.pathname);
  };
- vm.runInNewContext(code,{browser,document:{getElementById:id=>items[id]},fetch:local,URL,TextEncoder,TextDecoder,AbortSignal,crypto:crypto.webcrypto,btoa});
+ vm.runInNewContext(code,{navigator:globalThis.navigator,browser,document:{getElementById:id=>items[id]},fetch:local,URL,TextEncoder,TextDecoder,AbortSignal,crypto:crypto.webcrypto,btoa});
  for(let i=0;i<100&&items.local_file.disabled;i++)await new Promise(r=>setTimeout(r,2));
  if(mode==='old-native')capable=false;
  await items.local_file.click();

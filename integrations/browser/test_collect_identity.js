@@ -33,7 +33,7 @@ async function collect(ld,title='Results',meta={}){
     let requests=0,writes=0;
     const browser={storage:{local:{async get(){return {};},async set(x){assert.ok(!Object.keys(x).includes('lit_pending_capture_v1'));writes++;},async remove(){}}},tabs:{async query(){return [{id:1,url}];},async get(){throw Error('PDF fallback must not run');}},scripting:{async executeScript(){return [{result:{capture_error:'ambiguous_articles'}}];}}};
     const localFetch=async(u,opt)=>{requests++;assert.equal(u,'http://127.0.0.1:17653/v1/status');assert.equal(opt.method,undefined);return new Response(JSON.stringify({api_version:1,ready:true,idempotent_capture:true,capture_scope:'a'.repeat(64),pdf_capture:true}));};
-    vm.runInNewContext(code,{browser,document:{getElementById:id=>items[id]},fetch:localFetch,URL,TextDecoder,TextEncoder,AbortSignal});
+    vm.runInNewContext(code,{navigator:globalThis.navigator,browser,document:{getElementById:id=>items[id]},fetch:localFetch,URL,TextDecoder,TextEncoder,AbortSignal});
     for(let i=0;i<20&&items.save.disabled;i++)await new Promise(r=>setTimeout(r,1));
     assert.equal(items.save.disabled,false);await items.save.click();assert.match(items.status.textContent,/Multiple articles found/);assert.equal(requests,1);assert.equal(writes,1);
   }

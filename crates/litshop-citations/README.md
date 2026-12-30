@@ -241,3 +241,9 @@ continues to use native unit identity. An explicit native citation-key edit
 can resolve the preserved source conflict; an explicit clear intentionally
 allows a new stable export key. Original source evidence is retained.
 No existing document or external bibliography is rewritten or guessed.
+
+### BibTeX (classic) and BibLaTeX (modern)
+
+Choose `--format bibtex-classic` for conventional BibTeX styles such as `plain.bst` (native tool: `bibtex_classic`), or `--format biblatex` for modern BibLaTeX (native tool: `biblatex`). The historical CLI/native `bibtex` option remains a byte-compatible alias for the modern exporter. Both share exact selected citation-key validation and reject ambiguous or colliding keys. Neither changes documents or runs TeX/Pandoc.
+
+Classic uses standard entry types and journal/booktitle/address/school/institution fields, without duplicate competing aliases; advanced entry types fall back to misc and unrepresentable structured metadata remain extension fields or in CSL JSON/.lit. A classic style may ignore those extensions (including exact day, date ranges, qualifiers, URLs or DOI); no exact year is invented for a qualified/interval date. Use modern BibLaTeX/CSL JSON for richer metadata.

@@ -105,7 +105,7 @@
     "message": "Connector library or operation changed while checking status"
   },
   "status13": {
-    "message": "Earlier save is not committed. Save the same page/selection again to retry it."
+    "message": "Earlier save is not verified as committed. Save the same page/selection again to retry the same operation."
   },
   "status14": {
     "message": "Earlier capture identity is deleted or conflicts with another native unit. No new unit was created. You may explicitly forget this retry record."
@@ -304,5 +304,11 @@
   "localFileNewUnit": {"message": "New record. Existing records unchanged."},
   "localFileReview": {"message": "Review fields, select a downloaded PDF, then save."},
   "localFileRequired": {"message": "Select a downloaded PDF."},
-  "localFileNotSent": {"message": "Capture not sent. Check or discard the retry record."}
+  "localFileNotSent": {"message": "Capture not sent. Check or discard the retry record."},
+  "captureLockUnavailable": {"message": "Capture recovery locking unavailable. Update your browser."},
+  "captureLockBusy": {"message": "Another connector window is saving. Retry after it finishes."},
+  "captureLockInvalid": {"message": "Invalid recovery record. No capture attempted."},
+  "captureLockChanged": {"message": "Capture recovery changed in another window. Review it before retrying."},
+  "captureLockDiscardInvalid": {"message": "Forget the invalid recovery record? This does not delete saved literature."},
+  "captureLockPrivate": {"message": "Capture is unavailable in private browsing."}
 }

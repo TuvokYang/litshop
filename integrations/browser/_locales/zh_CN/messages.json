@@ -105,7 +105,7 @@
     "message": "检查期间文献库或操作标识已变更"
   },
   "status13": {
-    "message": "上次尚未提交，请再次保存同一页面及选中文本。"
+    "message": "上次保存尚未确认提交。重新保存相同页面和选区可重试同一操作。"
   },
   "status14": {
     "message": "上次采集已删除或与现有文献冲突，未创建新文献。可明确丢弃重试记录。"
@@ -304,5 +304,11 @@
   "localFileNewUnit": {"message": "新建条目，不修改已有文献。"},
   "localFileReview": {"message": "核对信息，选择已下载的 PDF 后保存。"},
   "localFileRequired": {"message": "请选择已下载的 PDF。"},
-  "localFileNotSent": {"message": "未发送。请检查或放弃重试记录。"}
+  "localFileNotSent": {"message": "未发送。请检查或放弃重试记录。"},
+  "captureLockUnavailable": {"message": "浏览器不支持恢复锁，请更新。"},
+  "captureLockBusy": {"message": "另一窗口正在保存，请稍后重试。"},
+  "captureLockInvalid": {"message": "恢复记录无效，未保存。"},
+  "captureLockChanged": {"message": "另一窗口更新了恢复记录，请核对后重试。"},
+  "captureLockDiscardInvalid": {"message": "忘记无效恢复记录？已保存的文献不会被删除。"},
+  "captureLockPrivate": {"message": "隐私浏览中不可保存。"}
 }

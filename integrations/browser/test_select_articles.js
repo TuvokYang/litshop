@@ -29,7 +29,7 @@ async function popup(port){
  const local=async(u,opt)=>{assert.equal(new URL(u).hostname,'127.0.0.1');assert.ok(opt.headers.Authorization===`Bearer ${token}`);assert.equal(opt.redirect,'error');
  if(opt.method==='POST'){posts++;const body=JSON.parse(opt.body);assert.equal(body.title,'Beta');assert.equal(body.metadata.DOI,'10.1234/beta');assert.equal(body.url,B.url);assert.equal(body.metadata.author[0].literal,'Beta Author');assert.equal(body.html,null);assert.equal(body.selection,null);assert.deepEqual(body.resources,[]);assert.equal(body.pdf,undefined);assert.equal(body.operation_id,store.lit_pending_capture_v1.operation_id);}
  return fetch(u,{...opt,headers:{...opt.headers,Origin:origin}});};
- vm.runInNewContext(code,{browser,document:{getElementById:id=>elements[id],createElement:make},fetch:local,URL,TextEncoder,TextDecoder,AbortSignal,crypto:crypto.webcrypto});
+ vm.runInNewContext(code,{navigator:globalThis.navigator,browser,document:{getElementById:id=>elements[id],createElement:make},fetch:local,URL,TextEncoder,TextDecoder,AbortSignal,crypto:crypto.webcrypto});
  for(let i=0;i<50&&elements.save.disabled;i++)await delay(5);
  return elements;
 }

@@ -5,14 +5,15 @@ const msg=(key,fallback,...subs)=>api.i18n?.getMessage(key,subs.length?subs:unde
 const localized=s=>STATUS_KEYS[s]?msg(STATUS_KEYS[s],s):s;
 const status=s=>{byId('status').textContent=localized(s);};
 function localizePopup(){for(const el of document.querySelectorAll?.('[data-i18n]')||[])el.textContent=msg(el.dataset.i18n,el.textContent);for(const el of document.querySelectorAll?.('[data-i18n-placeholder]')||[])el.placeholder=msg(el.dataset.i18nPlaceholder,el.placeholder);if(document.documentElement&&api.i18n?.getUILanguage)document.documentElement.lang=api.i18n.getUILanguage();}
-const STATUS_KEYS={"Capture exceeds connector request limit":"captureWireLimit","Invalid connector port":"status01","A random connector token of 32+ URL-safe characters is required":"status02","Connector response too large":"status03","Connector response missing":"status04","Invalid connector response":"status05","This connector does not support safe capture recovery. Update the native program.":"status06","Earlier capture belongs to a different connector/library. Restore that connection or explicitly forget its retry record.":"status07","Invalid prior retry record removed; no library data changed.":"status08","Previous save may already be committed. Check it before saving a different page.":"status09","Invalid capture retry identity":"status10","No earlier save to check.":"status11","Connector library or operation changed while checking status":"status12","Earlier save is not committed. Save the same page/selection again to retry it.":"status13","Earlier capture identity is deleted or conflicts with another native unit. No new unit was created. You may explicitly forget this retry record.":"status14","Earlier save status could not be verified.":"status15","Checking local connector…":"status16","Connected. Check previous save before another capture.":"status17","Connected.":"status18","Saved token removed from this browser. Library and retry record unchanged.":"status19","Forget this local retry record? It does not delete any saved literature unit. A later save is a distinct capture.":"status20","Retry record forgotten; no library data changed.":"status21","Collecting the active page…":"status22","This page cannot be captured":"status23","Browser returned no page":"status24","Update the native connector for PDF capture":"status25","The page, selection or resources changed since the earlier save. No new unit was created. Check the prior save or explicitly forget its retry record.":"status26","Saving literature unit…":"status27","Save response identity could not be verified. Check previous save before resubmitting.":"status28","Cannot read connector recovery storage. No capture was attempted. Reopen the connector to retry.":"status29","The active page navigated before capture. Open the connector again on the intended page.":"status30","The active page navigated during capture. Open the connector again on the intended page.":"status31","authorization required":"status32"};
+const STATUS_KEYS={"Capture exceeds connector request limit":"captureWireLimit","Invalid connector port":"status01","A random connector token of 32+ URL-safe characters is required":"status02","Connector response too large":"status03","Connector response missing":"status04","Invalid connector response":"status05","This connector does not support safe capture recovery. Update the native program.":"status06","Earlier capture belongs to a different connector/library. Restore that connection or explicitly forget its retry record.":"status07","Invalid prior retry record removed; no library data changed.":"status08","Previous save may already be committed. Check it before saving a different page.":"status09","Invalid capture retry identity":"status10","No earlier save to check.":"status11","Connector library or operation changed while checking status":"status12","Earlier save is not verified as committed. Save the same page/selection again to retry the same operation.":"status13","Earlier capture identity is deleted or conflicts with another native unit. No new unit was created. You may explicitly forget this retry record.":"status14","Earlier save status could not be verified.":"status15","Checking local connector…":"status16","Connected. Check previous save before another capture.":"status17","Connected.":"status18","Saved token removed from this browser. Library and retry record unchanged.":"status19","Forget this local retry record? It does not delete any saved literature unit. A later save is a distinct capture.":"status20","Retry record forgotten; no library data changed.":"status21","Collecting the active page…":"status22","This page cannot be captured":"status23","Browser returned no page":"status24","Update the native connector for PDF capture":"status25","The page, selection or resources changed since the earlier save. No new unit was created. Check the prior save or explicitly forget its retry record.":"status26","Saving literature unit…":"status27","Save response identity could not be verified. Check previous save before resubmitting.":"status28","Cannot read connector recovery storage. No capture was attempted. Reopen the connector to retry.":"status29","The active page navigated before capture. Open the connector again on the intended page.":"status30","The active page navigated during capture. Open the connector again on the intended page.":"status31","authorization required":"status32"};
 const PENDING_KEY='lit_pending_capture_v1';
+const CAPTURE_LOCK='litshop.capture-recovery.v1';
 const SCOPE=/^[a-f0-9]{64}$/i;
 const OP=/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/;
-let pending=null,pendingBody=null,busy=false,articlePicker=null,providerPreview=null;
+let pending=null,pendingBody=null,invalidPending=false,busy=false,articlePicker=null,providerPreview=null;
 function config(){const port=Number(byId('port').value);const token=byId('token').value.trim();if(!Number.isInteger(port)||port<1||port>65535)throw Error('Invalid connector port');if(!/^[A-Za-z0-9_-]{32,256}$/.test(token))throw Error('A random connector token of 32+ URL-safe characters is required');return {port,token};}
-function pendingValid(p){return !!p&&OP.test(p.operation_id)&&SCOPE.test(p.scope)&&SCOPE.test(p.request_sha256)&&Number.isInteger(p.port)&&p.port>=1&&p.port<=65535;}
-function refreshPending(){byId('pending_controls').hidden=!pending;}
+function pendingValid(p){return !!p&&typeof p==='object'&&!Array.isArray(p)&&Object.keys(p).length===4&&typeof p.operation_id==='string'&&typeof p.scope==='string'&&typeof p.request_sha256==='string'&&OP.test(p.operation_id)&&SCOPE.test(p.scope)&&SCOPE.test(p.request_sha256)&&Number.isInteger(p.port)&&p.port>=1&&p.port<=65535;}
+function refreshPending(){byId('pending_controls').hidden=!pending&&!invalidPending;}
 function updateArticlePdf(){const box=byId('article_pdf'),select=byId('article_select');if(!box||!select)return;const value=select.value;const picked=articlePicker&&/^(0|[1-9]\d*)$/.test(value)?articlePicker.records[Number(value)]:null;box.disabled=busy||!picked?.associated_pdf;if(byId('article_pdf_option'))byId('article_pdf_option').hidden=!!articlePicker&&!!providerName(articlePicker.url);if(!picked?.associated_pdf)box.checked=false;}
 function setBusy(value){busy=value;for(const id of ['save','check','forget','recover','discard','browser_preview','browser_share','browser_clear','browser_cancel','browser_navigation_enable','browser_nav_check','browser_nav_confirm','browser_nav_deny','provider_confirm','provider_cancel','provider_open','provider_file','local_file'])if(byId(id))byId(id).disabled=value;if(byId('article_select'))byId('article_select').disabled=value;updateArticlePdf();}
 function clearArticlePicker(){const wasNavigation=articlePicker?.navigation;articlePicker=null;const box=byId('article_picker');if(box)box.hidden=true;const options=byId('page_options');if(options)options.hidden=false;if(wasNavigation&&byId('save'))byId('save').textContent=msg('providerPreviewButton','Review');updateArticlePdf();}
@@ -56,7 +57,11 @@ async function init(){
   // into this popup only, and require an explicit remember choice for disk.
   if(c.token&&c.remember_token!==true)await api.storage.local.remove('token');
   if(c[PENDING_KEY]!==undefined){
-    if(!pendingValid(c[PENDING_KEY])){await api.storage.local.remove(PENDING_KEY);status('Invalid prior retry record removed; no library data changed.');}
+    if(!pendingValid(c[PENDING_KEY])){
+      // Startup is not a capture transaction. Never clear an unreadable
+      // record (another popup may be resolving it) without the origin lock.
+      invalidPending=true;status(msg('captureLockInvalid','Invalid recovery record. No capture attempted.'));
+    }
     else {pending=c[PENDING_KEY];status('Previous save may already be committed. Check it before saving a different page.');}
   }
   refreshPending();
@@ -68,6 +73,49 @@ async function init(){
     }
   }
 }
+// Extension-origin exclusive lock protects the single durable recovery
+// record across popup windows. Not a site lock: no page/content script gets
+// authority. Nonblocking acquisition avoids a delayed click operating on a
+// changed page after another long upload. No process-local fallback.
+async function withCaptureLock(fn,allowInvalidDiscard=false){
+  const locks=globalThis.navigator?.locks;
+  if(api.extension?.inIncognitoContext===true)throw Error(msg('captureLockPrivate','Capture is unavailable in private browsing.'));
+  if(!locks||typeof locks.request!=='function')throw Error(msg('captureLockUnavailable','Capture recovery locking unavailable. Update your browser.'));
+  return locks.request(CAPTURE_LOCK,{mode:'exclusive',ifAvailable:true},async lock=>{
+    if(!lock)throw Error(msg('captureLockBusy','Another connector window is saving. Retry after it finishes.'));
+    const saved=(await api.storage.local.get([PENDING_KEY]))[PENDING_KEY];
+    if(saved!==undefined&&!pendingValid(saved)){
+      pending=null;pendingBody=null;
+      const previouslySeen=invalidPending;invalidPending=true;refreshPending();
+      if(allowInvalidDiscard&&previouslySeen&&globalThis.confirm(msg('captureLockDiscardInvalid','Forget the invalid recovery record? This does not delete saved literature.'))){
+        await api.storage.local.remove(PENDING_KEY);invalidPending=false;refreshPending();
+        status('Retry record forgotten; no library data changed.');return;
+      }
+      throw Error(msg('captureLockInvalid','Invalid recovery record. No capture attempted.'));
+    }
+    const durable=saved??null;
+    // Four immutable identity fields; compare explicitly (storage can reorder
+    // object keys). A stale discard must not forget another popup's receipt.
+    const same=!invalidPending&&((!durable&&!pending)||(durable&&pending&&['operation_id','scope','port','request_sha256'].every(k=>durable[k]===pending[k])));
+    if(!same){
+      pending=durable;pendingBody=null;invalidPending=false;refreshPending();clearArticlePicker();
+      if(providerPreview)clearProviderPreview();
+      throw Error(msg('captureLockChanged','Capture recovery changed in another window. Review it before retrying.'));
+    }
+    return fn();
+  });
+}
+async function runCaptureAction(fn,allowInvalidDiscard=false,withTab=false){
+  return runAction(()=>{
+    // Snapshot only the click-time active tab identity before async lock /
+    // storage operations; do not run a page collector under a denied lock.
+    const tabAtClick=withTab?api.tabs.query({active:true,currentWindow:true}).then(tabs=>tabs[0],()=>null):null;
+    return withCaptureLock(async()=>{
+      if(withTab&&(await tabAtClick)?.incognito===true)throw Error(msg('captureLockPrivate','Capture is unavailable in private browsing.'));
+      return fn(tabAtClick);
+    },allowInvalidDiscard);
+  });
+}
 async function rememberPending(record){if(!pendingValid(record))throw Error('Invalid capture retry identity');await api.storage.local.set({[PENDING_KEY]:record});pending=record;refreshPending();}
 async function clearPending(){await api.storage.local.remove(PENDING_KEY);pending=null;pendingBody=null;refreshPending();}
 async function bodyDigest(data){const bytes=new TextEncoder().encode(JSON.stringify(data));const hash=new Uint8Array(await crypto.subtle.digest('SHA-256',bytes));return [...hash].map(x=>x.toString(16).padStart(2,'0')).join('');}
@@ -76,7 +124,7 @@ async function recoverPending(c,info){
   const result=await localRequest(`capture-status/${pending.operation_id}`,c);
   if(result.api_version!==1||result.capture_scope!==info.capture_scope||result.operation_id!==pending.operation_id)throw Error('Connector library or operation changed while checking status');
   if(result.status==='committed'){const id=pending.operation_id;await clearPending();clearArticlePicker();status(msg('savedRecovered',`Saved ${id} (recovered earlier save)`,id));return 'committed';}
-  if(result.status==='unknown'){status('Earlier save is not committed. Save the same page/selection again to retry it.');return 'unknown';}
+  if(result.status==='unknown'){status('Earlier save is not verified as committed. Save the same page/selection again to retry the same operation.');return 'unknown';}
   if(result.status==='deleted'||result.status==='conflict')throw Error('Earlier capture identity is deleted or conflicts with another native unit. No new unit was created. You may explicitly forget this retry record.');
   throw Error('Earlier save status could not be verified.');
 }
@@ -331,9 +379,8 @@ function showLocalFilePreview(tab,data,info,c){
 function exactFileDestination(info,p,c){
   if(info.owner_local_pdf_review!==true||info.pdf_capture!==true||info.capture_scope!==p.scope||info.capture_collection!==p.collection||c.port!==p.port)throw Error(msg('localFileChanged','Article or destination changed. Preview again.'));
 }
-if(byId('local_file'))byId('local_file').addEventListener('click',()=>runAction(async()=>{
+if(byId('local_file'))byId('local_file').addEventListener('click',()=>runCaptureAction(async(tabAtClick)=>{
   if(articlePicker||providerPreview)throw Error(msg('localFileArticle','Open the intended ordinary article page.'));
-  const tabAtClick=api.tabs.query({active:true,currentWindow:true}).then(tabs=>tabs[0]);
   const c=config(),info=await authenticatedStatus(c);
   if(pending&&await recoverPending(c,info)==='committed')return;
   if(info.owner_local_pdf_review!==true||info.pdf_capture!==true)throw Error(msg('localFileUpdate','Update the desktop connector before selecting a file.'));
@@ -346,10 +393,10 @@ if(byId('local_file'))byId('local_file').addEventListener('click',()=>runAction(
   if(final?.id!==tab.id||final.url!==tab.url)throw Error(msg('localFileChanged','Article or destination changed. Preview again.'));
   if(!data||data.capture_error)throw Error(msg('localFileArticle','Open the intended ordinary article page.'));
   showLocalFilePreview(tab,data,info,c);
-}));
+},false,true));
 async function providerActive(preview){
   const [tab]=await api.tabs.query({active:true,currentWindow:true});
-  if(tab?.id!==preview.tab.id||tab.url!==preview.tab.url)throw Error(msg('providerChanged','Article changed. Preview it again.'));
+  if(tab?.incognito===true||tab?.id!==preview.tab.id||tab.url!==preview.tab.url)throw Error(msg('providerChanged','Article changed. Preview it again.'));
   const args=preview.localFile?[false,tab.url,false,null,true]:preview.picked?[false,tab.url,false,JSON.stringify(preview.picked)]:[false,tab.url,false];
   const result=(await api.scripting.executeScript({target:{tabId:tab.id},func:collectPage,args}))[0]?.result;
   if(!result||JSON.stringify(result)!==JSON.stringify(preview.raw))throw Error(msg('providerChanged','Article changed. Preview it again.'));
@@ -376,7 +423,7 @@ if(byId('provider_confirm')){
     await api.tabs.create({url:p.link,active:true});
     clearProviderPreview();
   }));
-  byId('provider_confirm').addEventListener('click',()=>runAction(async()=>{
+  byId('provider_confirm').addEventListener('click',()=>runCaptureAction(async()=>{
     const p=providerPreview;if(!p)return;
     const c=config(),info=await authenticatedStatus(c);
     if(p.localFile)exactFileDestination(info,p,c);
@@ -872,8 +919,8 @@ async function collectPage(offline,expectedUrl=null,wantPdf=false,selectedArticl
 byId('check').addEventListener('click',()=>runAction(async()=>{status('Checking local connector…');const c=config();await authenticatedStatus(c);status(pending?'Connected. Check previous save before another capture.':'Connected.');}));
 if(byId('article_select'))byId('article_select').addEventListener('change',()=>{if(byId('article_pdf'))byId('article_pdf').checked=false;updateArticlePdf();});
 byId('forget').addEventListener('click',()=>runAction(async()=>{await api.storage.local.remove(['token','remember_token']);byId('token').value='';byId('remember').checked=false;status('Saved token removed from this browser. Library and retry record unchanged.');}));
-byId('recover').addEventListener('click',()=>runAction(async()=>{const c=config();const info=await authenticatedStatus(c);await recoverPending(c,info);}));
-byId('discard').addEventListener('click',()=>runAction(async()=>{if(!pending)return;if(globalThis.confirm(localized('Forget this local retry record? It does not delete any saved literature unit. A later save is a distinct capture.'))){await clearPending();status('Retry record forgotten; no library data changed.');}}));
+byId('recover').addEventListener('click',()=>runCaptureAction(async()=>{const c=config();const info=await authenticatedStatus(c);await recoverPending(c,info);}));
+byId('discard').addEventListener('click',()=>runCaptureAction(async()=>{if(!pending)return;if(globalThis.confirm(localized('Forget this local retry record? It does not delete any saved literature unit. A later save is a distinct capture.'))){await clearPending();status('Retry record forgotten; no library data changed.');}},true));
 async function submitCapture(c,info,data,warnings,beforePost=null){
   // Combined decoded limits are checked by native code. An unusually escaped
   // HTML snapshot can still exceed the HTTP JSON bound; preserve PDF and
@@ -905,7 +952,7 @@ async function submitCapture(c,info,data,warnings,beforePost=null){
   if(result.api_version!==1||result.capture_scope!==info.capture_scope||result.unit_id!==operation_id)throw Error('Save response identity could not be verified. Check previous save before resubmitting.');
   await clearPending();clearArticlePicker();const omissions=warnings.filter(w=>w!=='pdf_unavailable'&&w!=='provider_metadata_only').length;status(msg('saved',`Saved ${result.unit_id}`,result.unit_id)+(data.pdf?'\n'+msg('pdfSaved','PDF saved'):warnings.includes('pdf_unavailable')?'\n'+msg('pdfUnavailable','PDF unavailable; metadata saved'):'')+(warnings.includes('provider_metadata_only')?'\n'+msg('providerMetadataOnly','Provider capture saved bibliographic metadata and any owner-selected PDF, without authenticated page markup.'):'')+(omissions?'\n'+msg('resourceOmissions',`${omissions} resources unavailable, omitted or redacted`,String(omissions)):''));
 }
-byId('save').addEventListener('click',()=>runAction(async()=>{
+byId('save').addEventListener('click',()=>runCaptureAction(async(tabAtClick)=>{
   const c=config();
   // Start the active-tab query at the Save click, not after the local HTTP
   // status/recovery round trips. A committed retry still resolves without
@@ -934,7 +981,6 @@ byId('save').addEventListener('click',()=>runAction(async()=>{
     return;
   }
   const offline=picked?false:byId('offline').checked,wantPdf=picked?byId('article_pdf')?.checked===true:byId('pdf').checked;
-  const tabAtClick=(!pending||!pendingBody)?api.tabs.query({active:true,currentWindow:true}).then(tabs=>tabs[0],()=>null):Promise.resolve(null);
   const info=await authenticatedStatus(c);
   if(pending&&await recoverPending(c,info)==='committed')return;
   let data,warnings;
@@ -973,7 +1019,7 @@ byId('save').addEventListener('click',()=>runAction(async()=>{
     warnings=data.warnings||[];delete data.warnings;
   }
   await submitCapture(c,info,data,warnings);
-}));
+},false,true));
 // If persistent storage is unreadable, the pending retry identity is unknown.
 // Fail closed rather than allowing a new duplicate capture. Reopen to retry.
 localizePopup();setBusy(true);init().then(()=>setBusy(false),()=>status('Cannot read connector recovery storage. No capture was attempted. Reopen the connector to retry.'));

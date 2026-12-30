@@ -1140,13 +1140,14 @@ impl Workbench {
             }
         };
         let conflict = meta.action == litshop_sync::SyncAction::Conflict;
-        if !conflict && !self.desktop.show_diagnostics {
+        let details = self.services.sync_dialog.preview_details_open;
+        if !conflict && !self.desktop.show_diagnostics && !details {
             return Some(div().flex().gap_2().text_sm().child(crate::i18n::text("sync-organization")).child(muted(sync_action_label(meta.action))));
         }
 
         let mut card = card()
             .child(heading(crate::i18n::text("ui.services-ui.library-organization-sync-preview")))
-            .child(muted(format!("{}: {}", sync_action_label(meta.action),display_untrusted(&meta.reason,300))));
+            .child(muted(format!("{}: {}", sync_action_label(meta.action),crate::sync_preview_text::reason(crate::sync_preview_text::Scope::Organization,meta.action,&meta.reason,details))));
         for (i, (label, value)) in [
             (crate::i18n::text("sync.dialog.base"), &meta.base),
             (crate::i18n::text("sync.dialog.local"), &meta.local),
@@ -1199,6 +1200,7 @@ impl Workbench {
     }
     pub(super) fn render_coordinated_sync(&self, cx: &mut Context<Self>) -> Div {
         let preview = self.services.sync_preview.as_ref();
+        let details = self.services.sync_dialog.preview_details_open;
         let reviewed_config = self
             .services
             .config(Some("catalog"), cx)
@@ -1227,7 +1229,8 @@ impl Workbench {
              .children(idle.then(||pref_button("coordinator-preview",crate::i18n::action("coordinator-preview")).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.coordinated_preview(cx){this.report(Err(e),"");}cx.notify();}))))
              .children(preview.filter(|p|p.pending_transaction_id.is_none()&&can_commit).map(|_|pref_button("coordinator-run",crate::i18n::action("coordinator-run")).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.coordinated_execute(false,cx){this.report(Err(e),"");}cx.notify();}))))
              .children(preview.filter(|p|p.pending_transaction_id.is_some()&&idle&&reviewed_config).map(|_|pref_button("coordinator-resume",crate::i18n::action("coordinator-resume")).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.coordinated_execute(true,cx){this.report(Err(e),"");}cx.notify();}))))
-             .children(preview.filter(|p|p.pending_transaction_id.is_some()&&idle&&reviewed_config).map(|_|pref_button("coordinator-abandon",crate::i18n::action("coordinator-abandon")).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.coordinated_abandon(false,cx){this.report(Err(e),"");}cx.notify();})))))
+             .children(preview.filter(|p|p.pending_transaction_id.is_some()&&idle&&reviewed_config).map(|_|pref_button("coordinator-abandon",crate::i18n::action("coordinator-abandon")).on_click(cx.listener(|this,_,_,cx|{if let Err(e)=this.coordinated_abandon(false,cx){this.report(Err(e),"");}cx.notify();}))))
+             .children(preview.map(|_|pref_button("coordinator-details",crate::i18n::action(if details{"sync.dialog.hide"}else{"sync.dialog.details"})).on_click(cx.listener(|this,_,_,cx|{this.services.sync_dialog.preview_details_open=!this.services.sync_dialog.preview_details_open;cx.notify();})))))
           .children((preview.is_some()&&!reviewed_config).then(||muted(crate::i18n::text("ui.services-ui.configuration-changed-preview-again"))))
           .children((unresolved>0||org_unresolved).then(||muted(crate::i18n::format_text("dynamic.sync.unresolved",&[("count",format!("{unresolved}")),("state",format!("{}",crate::i18n::text(if org_unresolved{"dynamic-label.review-pending"}else{"dynamic-label.review-cleared"})))]))))
           .children(self.services.pending_abandon.as_ref().map(|tx|card().child(heading(crate::i18n::text("ui.services-ui.review-releasing-the-durable-sync-transaction")))
@@ -1240,24 +1243,25 @@ impl Workbench {
              let conflicts=p.units.iter().filter(|u|u.action==litshop_sync::SyncAction::Conflict).count();
              let pushes=p.units.iter().filter(|u|u.action==litshop_sync::SyncAction::Push).count();
              let pulls=p.units.iter().filter(|u|matches!(u.action,litshop_sync::SyncAction::Pull|litshop_sync::SyncAction::RecoverMissingLocal)).count();
+             let row_height=if conflicts>0 {if details{220.}else{172.}} else if details||self.desktop.show_diagnostics{104.}else{28.};
              div().flex().flex_col().gap_1()
                .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(format!("{} {count}   {} {pushes}   {} {pulls}   {} {conflicts}",crate::i18n::text("sync-count-items"),crate::i18n::text("sync-count-upload"),crate::i18n::text("sync-count-download"),crate::i18n::text("sync-count-conflicts"))))
                .children(self.desktop.show_diagnostics.then(||muted(crate::i18n::format_text("dynamic.sync.preview",&[("preview",format!("{}",p.preview_id)),("catalog",format!("{:?}",p.remote_catalog_id))]))))
-               .children(p.warnings.iter().map(|w|muted(if w.starts_with("No published remote library catalog"){crate::i18n::text("sync-no-catalog").into()}else{display_untrusted(w,300)})))
+               .children(p.warnings.iter().map(|w|muted(crate::sync_preview_text::warning(w,details))))
                .child(uniform_list("coordinator-plan-list",count,cx.processor(move |this:&mut Workbench,range:std::ops::Range<usize>,_,cx|{
                    range.filter_map(|i|this.services.sync_preview.as_ref()?.units.get(i).cloned().map(|unit|{
                        let stage=unit.unit_id.clone();let approve=unit.unit_id.clone();
                        let approved=this.services.merged_approvals.contains_key(&unit.unit_id);
                        let title=this.rows.iter().find(|(id,_)|id==&unit.unit_id).map(|(_,title)|title.as_str()).unwrap_or(crate::i18n::text("sync.dialog.unit"));
-                       div().h(px(if conflicts>0{172.}else{28.})).flex().flex_col().gap_1().border_b_1().border_color(rgb(BORDER)).pb_1()
+                       div().h(px(row_height)).flex().flex_col().gap_1().border_b_1().border_color(rgb(BORDER)).pb_1()
                         .child(div().text_sm().truncate().child(format!("{}  ·  {}",sync_action_label(unit.action),title)))
-                        .children((this.desktop.show_diagnostics || unit.action==litshop_sync::SyncAction::Conflict).then(||muted(display_untrusted(&unit.reason,150))))
+                        .children((details || this.desktop.show_diagnostics || unit.action==litshop_sync::SyncAction::Conflict).then(||muted(crate::sync_preview_text::reason(crate::sync_preview_text::Scope::Unit,unit.action,&unit.reason,details))))
                         .children((unit.action==litshop_sync::SyncAction::Conflict).then(||muted(crate::i18n::format_text("dynamic.sync.conflict-identities",&[("local",format!("{}",unit.local.as_ref().map(|s|s.tree_sha256.as_str()).unwrap_or(crate::i18n::text("dynamic-label.none")))),("remote",format!("{}",unit.remote.as_ref().map(|s|s.plan_id.as_str()).unwrap_or(crate::i18n::text("dynamic-label.none"))))]))))
                         .children((unit.action==litshop_sync::SyncAction::Conflict&&this.job.is_none()&&reviewed_config).then(||div().flex().flex_wrap().gap_1()
                            .children((!approved).then(||pref_button(("coordinator-stage",i),crate::i18n::action("coordinator-stage")).on_click(cx.listener(move|this,_,_,cx|{if let Err(e)=this.coordinated_stage_conflict(stage.clone(),cx){this.report(Err(e),"");}cx.notify();}))))
                            .child(pref_button(("coordinator-approve-merge",i),if approved{crate::i18n::action("coordinator-approve-merge-revoke")}else{crate::i18n::action("coordinator-approve-merge")}).on_click(cx.listener(move|this,_,_,cx|{if let Err(e)=this.coordinated_approve_merge(approve.clone(),cx){this.report(Err(e),"");}cx.notify();})))))
                    })).collect::<Vec<_>>()
-               })).h(px((count.clamp(1,6) as f32)*if conflicts>0{172.}else{28.})))
+               })).h(px((count.clamp(1,6) as f32)*row_height)))
           }))
           .children(self.render_organization_sync_preview(cx))
     }

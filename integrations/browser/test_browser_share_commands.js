@@ -24,7 +24,7 @@ async function run(mode){
     if(endpoint==='browser-clear'){assert.deepEqual(body,{});return new Response(JSON.stringify({cleared:true}));}
     throw Error('unexpected endpoint');
   };
-  vm.runInNewContext(code,{browser,document:{getElementById:id=>items[id]},fetch,URL,TextDecoder,TextEncoder,AbortSignal,crypto:webcrypto});
+  vm.runInNewContext(code,{navigator:globalThis.navigator,browser,document:{getElementById:id=>items[id]},fetch,URL,TextDecoder,TextEncoder,AbortSignal,crypto:webcrypto});
   for(let i=0;i<20&&items.save.disabled;i++)await new Promise(r=>setTimeout(r,1));
   await items.browser_preview.click();assert.equal(requests.length,0);
   if(mode==='blocked'){assert.match(items.status.textContent,/private|verification/i);return;}
