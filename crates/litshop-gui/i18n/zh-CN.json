@@ -7807,7 +7807,7 @@
   },
   "agent.settings.system-prompt": {
     "compact": "系统",
-    "full": "系统提示"
+    "full": "新会话系统提示"
   },
   "agent.settings.load-capability": {
     "compact": "加载",
