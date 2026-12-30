@@ -522,6 +522,7 @@ impl StudyWorkspaceToolReview {
             lease,
             deadline: Instant::now() + LEASE_LIFETIME,
             callback: Box::new(callback),
+            read_reviewer:None,
             gate: Mutex::new(()),
         };
         ensure!(result.is_live(), "workspace review no longer current");
@@ -589,6 +590,7 @@ pub struct StudyWorkspaceToolLease {
     lease: WorkspaceLease,
     deadline: Instant,
     callback: Box<dyn Fn(WorkspaceMutationReview) -> Result<bool> + Send + Sync>,
+    read_reviewer:Option<Box<dyn Fn(Value,Instant)->Result<bool>+Send+Sync>>,
     // Do not queue another call behind a pending owner decision; cancellation
     // and revoke never take this gate. No lock used by revoke is held across
     // the external callback.
@@ -700,6 +702,12 @@ impl StudyWorkspaceToolLease {
         self.current()?;ensure!(current(),"artifact authority changed");
         Ok(snapshot)
     }
+    /// Configure the extra owner decision lane before this exact lease is
+    /// exposed to either transport. It cannot grant or expand workspace scope.
+    pub(crate) fn with_read_reviewer(mut self,reviewer:impl Fn(Value,Instant)->Result<bool>+Send+Sync+'static)->Result<Self>{
+        ensure!(self.read_reviewer.is_none()&&self.is_live(),"workspace read review not current");
+        self.read_reviewer=Some(Box::new(reviewer));Ok(self)
+    }
     pub fn call_tool(&self, name: &str, args: &Value) -> Result<Value> {
         self.call_tool_guarded(name, args, &|| true)
     }
@@ -736,6 +744,18 @@ impl StudyWorkspaceToolLease {
             "workspace tool authorization unavailable"
         );
         self.current()?;
+        if !id.descriptor().requires_write{
+            if let Some(reviewer)=&self.read_reviewer{
+                let deadline=Instant::now()+MUTATION_REVIEW_LIFETIME;
+                // Invocation is already strictly validated. Display the
+                // exact local target, request and scope, not any file bytes.
+                let request=json!({"session":self.label,"project_id":self.project_id(),"generation":self.generation(),"workspace_root":self.root,"tool":id.descriptor().name,"arguments":args});
+                if !reviewer(request,deadline).unwrap_or(false)||Instant::now()>=deadline||!grant_current()||!session_current(){
+                    return Err(litshop_plugins::acp::native_research_denied());
+                }
+                self.current()?;
+            }
+        }
         let result = self.dispatch(id, call, grant_current, session_current);
         // Neither OS errors nor callbacks may disclose host path/error details.
         // An unavailable result may follow a committed action; never encourage
@@ -1020,6 +1040,35 @@ mod tests {
             fn all(&self) -> Result<StudyWorkspaceToolReview> {
                 self.tool_review(&REGISTRY.iter().map(|d| d.name).collect::<Vec<_>>())
             }
+        }
+        #[test]
+        fn manual_workspace_read_has_owner_and_live_turn_fences()->Result<()>{
+            use std::sync::atomic::AtomicUsize;
+            let f=Fixture::new()?;
+            fs::write(f.project.workspace().join("scope.txt"),b"private fixture bytes")?;
+            let seen=Arc::new(AtomicUsize::new(0));let calls=seen.clone();
+            let accepted=Arc::new(AtomicBool::new(false));let answer=accepted.clone();
+            let active=Arc::new(AtomicBool::new(true));let live=active.clone();
+            let lease=f.tool_review(&["read_workspace_file"])?.approve(true,|_|Ok(false))?
+                .with_read_reviewer(move|payload,deadline|{
+                    assert_eq!(payload["tool"],"read_workspace_file");
+                    assert_eq!(payload["arguments"]["path"],"scope.txt");
+                    assert!(!payload.to_string().contains("private fixture bytes"));
+                    assert!(Instant::now()<deadline);
+                    calls.fetch_add(1,Ordering::SeqCst);Ok(answer.load(Ordering::SeqCst))
+                })?;
+            let request=json!({"path":"scope.txt","encoding":"utf8"});
+            assert!(lease.call_tool("read_workspace_file",&json!({"path":"../outside"})).is_err());
+            assert_eq!(seen.load(Ordering::SeqCst),0);
+            assert!(lease.call_tool_guarded("read_workspace_file",&request,&||live.load(Ordering::SeqCst)).is_err());
+            assert_eq!(seen.load(Ordering::SeqCst),1);
+            accepted.store(true,Ordering::SeqCst);
+            assert!(lease.call_tool_guarded("read_workspace_file",&request,&||live.load(Ordering::SeqCst))?.to_string().contains("private fixture bytes"));
+            assert_eq!(seen.load(Ordering::SeqCst),2);
+            active.store(false,Ordering::SeqCst);
+            assert!(lease.call_tool_guarded("read_workspace_file",&request,&||live.load(Ordering::SeqCst)).is_err());
+            assert_eq!(seen.load(Ordering::SeqCst),2);
+            Ok(())
         }
         fn sha_bytes(b: &[u8]) -> String {
             format!("{:x}", Sha256::digest(b))

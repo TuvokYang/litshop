@@ -675,6 +675,7 @@
     "compact": "Tools",
     "full": "No workspace tools are allowed by this mode and Agent profile."
   },
+  "workspace.review.read": {"compact": "Read", "full": "Read workspace"},
   "workspace.review.action": {
     "compact": "Mutation",
     "full": "Workspace mutation"

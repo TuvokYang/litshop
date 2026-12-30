@@ -675,6 +675,7 @@
     "compact": "工具",
     "full": "当前模式及 Agent 配置没有可用的工作区工具。"
   },
+  "workspace.review.read": {"compact": "读取", "full": "读取工作区"},
   "workspace.review.action": {
     "compact": "变更",
     "full": "工作区变更"
