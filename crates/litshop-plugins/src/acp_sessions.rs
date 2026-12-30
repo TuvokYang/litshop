@@ -866,7 +866,9 @@ impl SessionManager{
                                 let valid=s.status.phase==SessionPhase::Running&&s.status.active_turn==Some(turn)&&!s.cancel_requested&&
                                     s.queue.as_ref().is_some_and(|q|s.queue_owner(q.scope().clone()).is_ok_and(|o|q.valid_claim(entry_id,turn,&o)));
                                 if !valid{
-                                    s.queue_finish(turn,QueueEntryState::Stopped{turn},false);s.status.active_turn=None;
+                                    if s.logical.enabled(){s.logical.session_ended();s.publish_logical();}
+                                    else{s.queue_finish(turn,QueueEntryState::Stopped{turn},false);}
+                                    s.status.active_turn=None;
                                     if s.status.phase==SessionPhase::Closing{break;}
                                     s.status.phase=SessionPhase::Ready;
                                     s.status.runtime_error=Some("Queued dispatch was stopped before sending; review remaining entries".into());
