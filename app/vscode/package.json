@@ -1,0 +1,38 @@
+{
+  "name": "litshop-vscode",
+  "displayName": "Litshop",
+  "description": "Read-only Litshop library and research views over local application RPC.",
+  "version": "0.1.0-alpha.32",
+  "publisher": "litshop",
+  "private": true,
+  "engines": { "vscode": "^1.96.0" },
+  "extensionKind": ["ui"],
+  "capabilities": { "untrustedWorkspaces": { "supported": false }, "virtualWorkspaces": { "supported": false } },
+  "categories": ["Other"],
+  "main": "./dist/extension.js",
+  "activationEvents": ["onView:litshop.library", "onView:litshop.research", "onCommand:litshop.connect"],
+  "contributes": {
+    "viewsContainers": { "activitybar": [{ "id": "litshop", "title": "Litshop", "icon": "media/litshop.svg" }] },
+    "views": { "litshop": [{ "id": "litshop.library", "name": "Literature" }, { "id": "litshop.research", "name": "Research" }] },
+    "viewsWelcome": [{ "view": "litshop.library", "contents": "No library connected.\n[Connect](command:litshop.connect)", "when": "!litshop.connected" }],
+    "commands": [
+      { "command": "litshop.connect", "title": "Litshop: Connect", "icon": "$(plug)" },
+      { "command": "litshop.disconnect", "title": "Litshop: Disconnect", "icon": "$(debug-disconnect)" },
+      { "command": "litshop.refresh", "title": "Litshop: Refresh", "icon": "$(refresh)" },
+      { "command": "litshop.search", "title": "Litshop: Search Literature", "icon": "$(search)" },
+      { "command": "litshop.more", "title": "Litshop: More" }
+    ],
+    "menus": {
+      "view/title": [
+        { "command": "litshop.connect", "when": "view == litshop.library && !litshop.connected", "group": "navigation" },
+        { "command": "litshop.disconnect", "when": "view == litshop.library && litshop.connected", "group": "navigation@3" },
+        { "command": "litshop.search", "when": "view == litshop.library && litshop.connected", "group": "navigation@1" },
+        { "command": "litshop.refresh", "when": "(view == litshop.library || view == litshop.research) && litshop.connected", "group": "navigation@2" }
+      ],
+      "commandPalette": [{"command":"litshop.more", "when":"false"}]
+    }
+  },
+  "scripts": { "build": "node build.mjs", "typecheck": "tsc -p tsconfig.json", "test": "node build.mjs --test && node --test dist/rpc.test.js" },
+  "dependencies": { "@bufbuild/protobuf": "2.2.5" },
+  "devDependencies": { "@types/node": "22.10.0", "@types/vscode": "1.96.0", "esbuild": "0.24.2", "typescript": "5.7.3" }
+}
