@@ -1834,13 +1834,11 @@ impl AgentWindow{
               let active=!project_visible&&self.active==id;
               let tip=row.full.clone();
               div().id(("agent-conversation",id.parse::<usize>().unwrap_or(0))).tab_index(0).min_w_0().flex_shrink_0()
-                .flex().items_center().gap_2().px_2().py_2().rounded_md().cursor_pointer()
+                .flex().items_center().gap_2().px_2().py_1().rounded_md().cursor_pointer()
                 .when(active,|el|el.bg(rgb(0xE6E7E9))).hover(|s|s.bg(rgb(0xEBECEE))).focus(|s|s.border_1().border_color(rgb(ds::ACCENT)))
                 .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
                 .child(ds::icon("chat",0x71717A,16.))
-                .child(div().flex_1().min_w_0().flex().flex_col().gap_1()
-                    .child(div().text_sm().truncate().child(row.label))
-                    .child(div().text_xs().text_color(rgb(0x71717A)).truncate().child(i18n::compact(state))))
+                .child(div().flex_1().min_w_0().text_sm().truncate().child(row.label))
                 .when(!navigation_enabled,|el|el.opacity(0.55))
                 .on_click(cx.listener(move|this,_,_,cx|{
                     if this.conversation_navigation_enabled()&&!this.closing_conversations.contains(&id){
@@ -1864,17 +1862,9 @@ impl Render for AgentWindow{
           .bg(rgb(0xF7F7F8)).border_r_1().border_color(rgb(0xEAEAEA)).flex().flex_col().px_2().py_2().gap_2()
           .child(div().flex().items_center().gap_1()
               .child(div().flex_1().min_w_0().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).px_1().child(i18n::compact(if self.floating{"agent.chats"}else{"workspace.research"})))
+              .child(self.render_research_create_menu(navigation_enabled, cx))
               .children((!project_visible).then(||ds::chat_action("agent-sidebar-collapse","sidebar",i18n::action("agent.collapse-sidebar"),true)
                 .on_click(cx.listener(|this,_,_,cx|{this.sidebar_collapsed=true;cx.notify();})))))
-          .child(ds::chat_action("agent-chat-new","compose",i18n::action("agent.new-chat"),true)
-              .when(!navigation_enabled,|el|el.opacity(0.42))
-              .on_click(cx.listener(|this,_,window,cx|{
-                if this.conversation_navigation_enabled() {
-                    let r=this.new_conversation(window,cx);
-                    if r.is_ok(){this.leave_project_view();}
-                    this.report(r,cx);
-                }
-              })))
           .child(div().id("agent-research-tree").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_1()
             .children((!self.floating).then(||self.render_project_sidebar(cx)))
             .child(self.render_conversation_rows(None,cx)))

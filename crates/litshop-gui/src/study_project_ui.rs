@@ -855,9 +855,41 @@ impl AgentWindow {
     pub(super) fn research_graph_open(&self)->bool{
         self.project_ui.graph_project.is_some()
     }
+    /// A single creation entry belongs to the tree header, not to each kind
+    /// of child. A reload is useful after external changes, but needs no row.
+    pub(super) fn render_research_create_menu(&self, enabled: bool, cx: &mut Context<Self>) -> Div {
+        let owner = cx.weak_entity();
+        let floating = self.floating;
+        div().child(Button::new("research-create-menu").ghost().small()
+            .child(ds::icon("add", ds::MUTED, 17.))
+            .tooltip(i18n::compact("study.agent.add"))
+            .dropdown_menu(move |menu, _, _| {
+                let chat = owner.clone();
+                let menu = menu.item(PopupMenuItem::new(i18n::text("agent.new-chat")).disabled(!enabled).on_click(move |_, window, cx| {
+                    let _ = chat.update(cx, |this, cx| {
+                        if this.conversation_navigation_enabled() {
+                            let result = this.new_conversation(window, cx);
+                            if result.is_ok() { this.leave_project_view(); }
+                            this.report(result, cx);
+                        }
+                    });
+                }));
+                if floating { return menu; }
+                let project = owner.clone();
+                let reload = owner.clone();
+                menu.item(PopupMenuItem::new(i18n::text("study.create")).disabled(!enabled).on_click(move |_, window, cx| {
+                    let _ = project.update(cx, |this, cx| {
+                        if this.conversation_navigation_enabled() { this.project_form(false, window, cx); }
+                    });
+                })).item(PopupMenuItem::new(i18n::text("study.reload")).disabled(!enabled).on_click(move |_, _, cx| {
+                    let _ = reload.update(cx, |this, cx| {
+                        if this.conversation_navigation_enabled() { this.refresh_project_tree(); cx.notify(); }
+                    });
+                }))
+            }))
+    }
     pub(super) fn render_project_sidebar(&self, cx: &mut Context<Self>) -> Div {
         let state = &self.project_ui;
-        let enabled = self.conversation_navigation_enabled();
         let pages = state.rows.len().div_ceil(PROJECTS_PAGE).max(1);
         let page = state.project_page.min(pages - 1);
         div()
@@ -867,33 +899,6 @@ impl AgentWindow {
             .flex()
             .flex_col()
             .gap_1()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(div().flex_1().min_w_0())
-                    .child(
-                        compact(enabled, "study-new", "folder-add", "study.create").on_click(
-                            cx.listener(|this, _, window, cx| {
-                                if this.conversation_navigation_enabled() { this.project_form(false, window, cx); }
-                            }),
-                        ),
-                    )
-                    .child(
-                        compact(enabled, "study-reload", "refresh", "study.reload").on_click(
-                            cx.listener(|this, _, _, cx| {
-                                if !this.conversation_navigation_enabled()
-                                {
-                                    return;
-                                }
-                                let result = this.project_ui.refresh(this.library_root.clone());
-                                this.project_ui.report(result);
-                                cx.notify();
-                            }),
-                        ),
-                    ),
-            )
             .children((!state.rows.is_empty()).then(||
                 div()
                     .id("study-project-list")
