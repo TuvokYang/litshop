@@ -79,6 +79,9 @@ try{
   // Static fixture has no backend API; this deliberately checks that actual
   // browser default fetch sends an HTTP request and gets a non-success HTTP
   // classification, not Chromium's Illegal invocation before network.
+  await call('Page.navigate',{url:base+'/browser.html'});await wait("!!document.querySelector('.browser-nav-item')");
+  const rail=await evaluate("({header:document.querySelector('.browser-header').getBoundingClientRect().height,rail:document.querySelector('.browser-nav').getBoundingClientRect().width,button:document.querySelector('.browser-nav-item').getBoundingClientRect().width,height:document.querySelector('.browser-nav-item').getBoundingClientRect().height,glyph:document.querySelector('.browser-nav-item img').getBoundingClientRect().width,caption:document.querySelector('.browser-nav-item').textContent})");
+  assert.deepEqual(rail,{header:34,rail:64,button:56,height:52,glyph:20,caption:''});
   const transportCategory=await evaluate("(async()=>{const {BrowserReadHost,previewErrorCategory}=await import('./browser-host.js');try{await new BrowserReadHost().capabilities();return 'unexpected-success'}catch(e){return previewErrorCategory(e)}})()");
   assert.equal(transportCategory,'http-unavailable');assert.ok(network.includes(base+'/api/preview/capabilities'));
   assert.ok(!errors.length,errors.join('\n'));console.log(JSON.stringify({desktop:bounds,overlay,narrow,productionEmpty:true,evidence},null,2));
