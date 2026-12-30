@@ -52,17 +52,25 @@ fn report_blocks(body:&str)->Vec<Block>{
     flush(&mut out,&mut para);if let Some(lines)=code{out.push(Block::Code(lines.join("\n")));}out
 }
 impl Report {
-    pub fn render(self)->Div {
-        div().w_full().min_w_0().flex().flex_col().gap_1().pl(px(22.))
-            .children(report_blocks(&self.body).into_iter().map(|block|match block{
+    pub fn render(self)->Div { self.render_with_width(None) }
+    /// Transcript report body only. Consent/review rendering retains its
+    /// existing independent layout and exact argument presentation.
+    pub(super) fn render_transcript(self,width:f32)->Div { self.render_with_width(Some(width)) }
+    fn render_with_width(self,width:Option<f32>)->Div {
+        let fit=|block:Div|block.when_some(width,|d,w|d.w(px(w)).max_w(gpui::relative(1.)).min_w_0().whitespace_normal());
+        div().min_w_0().flex().flex_col().gap_1()
+            .when(width.is_none(),|d|d.w_full().pl(px(22.)))
+            .when_some(width,|d,w|d.flex_none().w(px(w)))
+            .children(report_blocks(&self.body).into_iter().map(|block|fit(match block{
                 Block::Heading(text)=>div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).text_color(rgb(ds::INK)).child(text),
                 Block::Paragraph(text)=>div().text_sm().text_color(rgb(ds::INK)).child(text),
                 Block::Bullet(text)=>div().text_sm().text_color(rgb(ds::INK)).child(format!("•  {text}")),
                 Block::Code(text)=>div().text_xs().font_family("monospace").text_color(rgb(ds::INK)).child(text),
-            }))
-            .children(self.lines.into_iter().map(|line|div().text_xs().text_color(rgb(ds::MUTED)).child(line)))
+            })))
+            .children(self.lines.into_iter().map(|line|fit(div().text_xs().text_color(rgb(ds::MUTED)).child(line))))
     }
 }
+
 fn field_name(key:&str)->String {
     let label=match key {
         "path"=>"lifecycle.card.path","query"=>"lifecycle.card.query","text"|"content"=>"lifecycle.card.text",
@@ -99,6 +107,13 @@ mod tests {
  use serde_json::json;
  #[test] fn rich_reports_keep_content_inert(){
     assert_eq!(report_blocks("## 发现\n\n- A\n```html\n<img src=x>\n```"),vec![Block::Heading("发现".into()),Block::Bullet("A".into()),Block::Code("<img src=x>".into())]);
+ }
+ #[test] fn long_unicode_and_unbroken_report_blocks_remain_complete() {
+    let words="科学研究 evidence ".repeat(96);
+    let unbroken="W".repeat(1800);
+    let raw=format!("## 阶段\n\n{words}\n\n{unbroken}\n\n- 结论");
+    let blocks=report_blocks(&raw);
+    assert_eq!(blocks,vec![Block::Heading("阶段".into()),Block::Paragraph(words),Block::Paragraph(unbroken),Block::Bullet("结论".into())]);
  }
  #[test] fn authorization_is_closed_not_a_read_prefix_or_group_wildcard() {
     for name in ["get_item","get_study_task","search_library","get_attachment_excerpt","read_workspace_file","complete","phase_report","ask_question"] { assert!(covered(name)); }
