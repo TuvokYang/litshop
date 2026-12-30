@@ -86,3 +86,21 @@ test('bounded ledger preserves every unresolved operation and prunes only termin
   await assert.rejects(ledger.dispatch(binding(),MAX_LEDGER+6),/full of unresolved/);
   assert.equal(ledger.all().length,MAX_LEDGER);
 });
+
+test('separate recovery state is durable without replacing original hash; NoJournal acknowledgement is not a commit',async()=>{
+  const s=store(),ledger=new RecoveryLedger(s.storage);
+  const record=await ledger.dispatch(binding(),1);
+  const state=await ledger.recoveryDispatch(record,sha('native current state'),2);
+  assert.equal(state.reviewSha256,record.reviewSha256);
+  assert.equal(state.requestSha256,record.requestSha256);
+  assert.equal(state.recoveryStateSha256,sha('native current state'));
+  assert(unresolved(state));
+  const restarted=new RecoveryLedger(s.storage);
+  assert.equal(restarted.find(record.operationId,record.scopeFingerprint)?.recoveryStateSha256,state.recoveryStateSha256);
+  await assert.rejects(restarted.recoveryDispatch({...record,requestSha256:sha('wrong')},sha('anything'),3),/binding changed/);
+  const acknowledged=await restarted.acknowledgeNoJournal(state,sha('no native journal state'),3);
+  assert.equal(acknowledged.disposition,'no-journal-inspected');
+  assert(!unresolved(acknowledged));
+  await assert.rejects(restarted.dispatch(binding({kind:'create',operationId:record.operationId,after:createOperation({title:'Private synthetic title'}).after})),/binding changed|already terminal/);
+  assert.equal(restarted.find(record.operationId,record.scopeFingerprint)?.reviewSha256,record.reviewSha256);
+});

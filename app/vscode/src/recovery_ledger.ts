@@ -7,10 +7,11 @@ import type { MutationOperation, Scope } from './rpc';
 export const LEDGER_KEY='litshop.metadataRecovery.v1';
 export const MAX_LEDGER=128;
 export type LedgerDisposition=
-  'dispatching'|'committed'|'already-committed'|'projection-pending'|'observed-equivalent'|'in-doubt';
+  'dispatching'|'committed'|'already-committed'|'projection-pending'|'observed-equivalent'|'in-doubt'|'no-journal-inspected';
 export interface LedgerEntry{
   operationId:string; scopeFingerprint:string; requestSha256:string;
   reviewSha256:string; disposition:LedgerDisposition; createdAtMs:number; updatedAtMs:number;
+  recoveryStateSha256?:string;
 }
 type Snapshot={version:1;entries:LedgerEntry[]};
 export interface LedgerStorage{
@@ -20,7 +21,7 @@ export interface LedgerStorage{
 const hex=(s:unknown):s is string=>typeof s==='string'&&/^[a-f0-9]{64}$/.test(s);
 const uuid=(s:unknown):s is string=>typeof s==='string'&&/^[a-f0-9]{8}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{4}-[a-f0-9]{12}$/.test(s);
 const timestamp=(v:unknown):v is number=>typeof v==='number'&&Number.isSafeInteger(v)&&v>=0;
-const dispositions:Set<LedgerDisposition>=new Set(['dispatching','committed','already-committed','projection-pending','observed-equivalent','in-doubt']);
+const dispositions:Set<LedgerDisposition>=new Set(['dispatching','committed','already-committed','projection-pending','observed-equivalent','in-doubt','no-journal-inspected']);
 const keys=['operationId','scopeFingerprint','requestSha256','reviewSha256','disposition','createdAtMs','updatedAtMs'].sort();
 function requireCondition(ok:unknown,description:string):asserts ok{if(!ok)throw new Error(description);}
 const hash=(domain:string,value:Uint8Array|string)=>createHash('sha256').update(domain).update('\0').update(value).digest('hex');
@@ -46,11 +47,14 @@ export function unresolved(entry:LedgerEntry):boolean{
 function validateEntry(value:unknown):LedgerEntry{
   requireCondition(value&&typeof value==='object'&&!Array.isArray(value),'Invalid recovery record');
   const v=value as Record<string,unknown>;
-  requireCondition(JSON.stringify(Object.keys(v).sort())===JSON.stringify(keys),'Unexpected recovery record fields');
+  const actual=Object.keys(v).sort();
+  const expected=v.recoveryStateSha256===undefined?keys:[...keys,'recoveryStateSha256'].sort();
+  requireCondition(JSON.stringify(actual)===JSON.stringify(expected),'Unexpected recovery record fields');
+  requireCondition(v.recoveryStateSha256===undefined||hex(v.recoveryStateSha256),'Invalid recovery state digest');
   requireCondition(uuid(v.operationId)&&hex(v.scopeFingerprint)&&hex(v.requestSha256)&&hex(v.reviewSha256),'Invalid recovery record digest');
   requireCondition(typeof v.disposition==='string'&&dispositions.has(v.disposition as LedgerDisposition),'Invalid recovery disposition');
   requireCondition(timestamp(v.createdAtMs)&&timestamp(v.updatedAtMs)&&v.createdAtMs<=v.updatedAtMs,'Invalid recovery timestamps');
-  return {operationId:v.operationId,scopeFingerprint:v.scopeFingerprint,requestSha256:v.requestSha256,reviewSha256:v.reviewSha256,disposition:v.disposition as LedgerDisposition,createdAtMs:v.createdAtMs,updatedAtMs:v.updatedAtMs};
+  return {operationId:v.operationId,scopeFingerprint:v.scopeFingerprint,requestSha256:v.requestSha256,reviewSha256:v.reviewSha256,disposition:v.disposition as LedgerDisposition,createdAtMs:v.createdAtMs,updatedAtMs:v.updatedAtMs,...(v.recoveryStateSha256===undefined?{}:{recoveryStateSha256:v.recoveryStateSha256})};
 }
 function load(value:unknown):Map<string,LedgerEntry>{
   if(value===undefined)return new Map();
@@ -120,7 +124,7 @@ export class RecoveryLedger{
         requireCondition(previous.scopeFingerprint===record.scopeFingerprint&&previous.requestSha256===record.requestSha256&&previous.reviewSha256===record.reviewSha256,'Operation recovery binding changed');
         requireCondition(unresolved(previous),'Operation is already terminal; inspect the existing receipt');
       }
-      const entry=validateEntry({...record,disposition:'dispatching',createdAtMs:previous?.createdAtMs??at,updatedAtMs:Math.max(previous?.updatedAtMs??0,at)});
+      const entry=validateEntry({...record,disposition:'dispatching',createdAtMs:previous?.createdAtMs??at,updatedAtMs:Math.max(previous?.updatedAtMs??0,at),...(previous?.recoveryStateSha256?{recoveryStateSha256:previous.recoveryStateSha256}:{})});
       const next=new Map(this.entries);
       if(!previous&&next.size===MAX_LEDGER){
         const candidate=[...next.values()].filter(e=>!unresolved(e)).sort((a,b)=>a.updatedAtMs-b.updatedAtMs||a.operationId.localeCompare(b.operationId))[0];
@@ -129,6 +133,28 @@ export class RecoveryLedger{
       }
       next.set(entry.operationId,entry);await this.persist(next);
       return {...entry};
+    });
+  }
+  /** Bind a separately reviewed native recovery state before the recovery
+   * request is dispatched. Original proposal/review digests are immutable. */
+  recoveryDispatch(original:LedgerEntry,stateSha256:string,at=Date.now()):Promise<LedgerEntry>{
+    return this.serial(async()=>{
+      this.ensureValid();requireCondition(hex(stateSha256)&&timestamp(at),'Invalid recovery state digest');
+      const previous=this.find(original.operationId,original.scopeFingerprint);
+      requireCondition(previous&&unresolved(previous)&&previous.requestSha256===original.requestSha256&&previous.reviewSha256===original.reviewSha256,'Original recovery binding changed');
+      const entry=validateEntry({...previous,recoveryStateSha256:stateSha256,updatedAtMs:Math.max(previous.updatedAtMs,at)});
+      const next=new Map(this.entries);next.set(entry.operationId,entry);await this.persist(next);return {...entry};
+    });
+  }
+  /** Owner explicitly acknowledges a verified inspection with no journal.
+   * This is not a successful commit; retain evidence and never replay the UUID. */
+  acknowledgeNoJournal(original:LedgerEntry,stateSha256:string,at=Date.now()):Promise<LedgerEntry>{
+    return this.serial(async()=>{
+      this.ensureValid();requireCondition(hex(stateSha256)&&timestamp(at),'Invalid inspected state digest');
+      const previous=this.find(original.operationId,original.scopeFingerprint);
+      requireCondition(previous&&unresolved(previous)&&previous.reviewSha256===original.reviewSha256&&previous.requestSha256===original.requestSha256,'Original recovery binding changed');
+      const entry=validateEntry({...previous,recoveryStateSha256:stateSha256,disposition:'no-journal-inspected',updatedAtMs:Math.max(previous.updatedAtMs,at)});
+      const next=new Map(this.entries);next.set(entry.operationId,entry);await this.persist(next);return {...entry};
     });
   }
   /** Only receipts for a tracked original operation update its minimal status.
@@ -141,7 +167,10 @@ export class RecoveryLedger{
       requireCondition(previous.reviewSha256===receipt.reviewSha256&&timestamp(at),'Receipt recovery binding differs');
       const disposition=toDisposition(receipt.disposition);
       // A delayed uncertain observation must not replace terminal evidence.
-      if(!unresolved(previous)&&(disposition==='in-doubt'||disposition==='projection-pending'))return previous;
+      if(!unresolved(previous)){
+        if(previous.disposition==='committed'||previous.disposition==='already-committed')return previous;
+        if(disposition==='in-doubt'||disposition==='projection-pending')return previous;
+      }
       const entry=validateEntry({...previous,disposition,updatedAtMs:Math.max(previous.updatedAtMs,at)});
       const next=new Map(this.entries);next.set(entry.operationId,entry);await this.persist(next);return {...entry};
     });
