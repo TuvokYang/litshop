@@ -3,7 +3,7 @@
 //! event loop. Every worker carries an opaque generation; stale results cannot
 //! populate a profile or approve a new action.
 use super::*;
-use gpui_component::Disableable;
+use gpui_component::{Disableable, Sizable};
 use litshop_plugins::agent_catalog::{
     AgentCandidateReview, AgentDetection, AgentKind, AgentProbe, AgentStatus,
     builtin_agent_catalog, default_managed_root, discover_agents, probe_reviewed,
@@ -451,6 +451,22 @@ fn panel(title_key:&'static str,icon:&'static str,body:Div)->Div{
             .child(div().font_weight(gpui::FontWeight::SEMIBOLD).text_sm().child(i18n::text(title_key))))
         .child(body)
 }
+/// Match gpui-component's Medium Input height (h_8), including its border.
+fn picker_field_icon(
+    id: impl Into<gpui::ElementId>,
+    icon: &'static str,
+    key: &'static str,
+    glyph_size: f32,
+) -> gpui::Stateful<Div> {
+    let tip=i18n::text(key).to_owned();
+    div().id(id).size_8().flex_shrink_0().tab_index(0)
+        .flex().items_center().justify_center().rounded_md().cursor_pointer()
+        .border_1().border_color(rgb(ds::LINE)).bg(rgb(ds::SURFACE))
+        .hover(|s|s.bg(rgb(ds::HOVER)))
+        .focus(|s|s.border_color(rgb(ds::ACCENT)).bg(rgb(ds::ACCENT_HOVER)))
+        .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
+        .child(ds::icon(icon,ds::MUTED,glyph_size))
+}
 impl AgentWindow{
     /// Only mounted inside the explicitly opened Add window. Discovery is
     /// metadata-only. A selected executable is verified before it is run.
@@ -485,10 +501,10 @@ impl AgentWindow{
         let mut body=div().id("add-agent-fields").min_h_0().min_w_0().flex_1().overflow_y_scroll().flex().flex_col().gap_3().p_4()
             .child(labelled("agent.picker.provider",choose.into_any_element()));
         if manual{
-            body=body.child(labelled("agent.profile-name",Input::new(&self.form.name).into_any_element()))
+            body=body.child(labelled("agent.profile-name",Input::new(&self.form.name).with_size(gpui_component::Size::Medium).into_any_element()))
                 .child(labelled("agent.program",div().flex().items_center().gap_2().min_w_0()
-                    .child(div().flex_1().min_w_0().child(Input::new(&self.form.program)))
-                    .child(ds::action("add-agent-browse","folder",i18n::action("agent.browse"),false).on_click(cx.listener(|this,_,window,cx|{
+                    .child(div().flex_1().min_w_0().child(Input::new(&self.form.program).with_size(gpui_component::Size::Medium)))
+                    .child(picker_field_icon("add-agent-browse","folder","agent.browse",24.).on_click(cx.listener(|this,_,window,cx|{
                         let original=this.form.program.read(cx).value().to_string();
                         let r=this.pick_agent_path(crate::file_picker::Request::file(),window,cx,move|this,path,window,cx|{
                             anyhow::ensure!(this.form.program.read(cx).value().as_str()==original,"The program path changed while browsing");
@@ -504,15 +520,22 @@ impl AgentWindow{
             let mut argv=div().flex().flex_col().gap_1();
             for (index,arg) in self.form.args.iter().enumerate(){
                 argv=argv.child(div().min_w_0().flex().items_center().gap_1()
-                    .child(div().flex_1().min_w_0().child(Input::new(arg)))
-                    .child(Button::new(("add-agent-unarg",index)).small().ghost().label("−").on_click(cx.listener(move|this,_,_,cx|{
+                    .child(div().flex_1().min_w_0().child(Input::new(arg).with_size(gpui_component::Size::Medium)))
+                    .child(picker_field_icon(("add-agent-unarg",index),"close","agent.remove",20.).on_click(cx.listener(move|this,_,_,cx|{
                         if index<this.form.args.len(){this.form.args.remove(index);this.form.observe(cx);}cx.notify();
                     }))));
             }
-            argv=argv.child(Button::new("add-agent-arg").small().ghost().label("+").tooltip(i18n::text("agent.settings.add-arg")).on_click(cx.listener(|this,_,window,cx|{
-                if this.form.args.len()<128{this.form.args.push(input(window,cx,1,""));this.form.observe(cx);}cx.notify();
-            })));
-            body=body.child(labelled("agent.settings.argv",argv.into_any_element()));
+            let add_arg=picker_field_icon("add-agent-arg","add","agent.settings.add-arg",22.)
+                .on_click(cx.listener(|this,_,window,cx|{
+                    if this.form.args.len()<128{this.form.args.push(input(window,cx,1,""));this.form.observe(cx);}cx.notify();
+                }));
+            // The add action belongs beside its label, not in a full-width
+            // ghost-button row. Existing argument fields stay aligned.
+            body=body.child(div().min_w_0().flex().flex_col().gap_1()
+                .child(div().flex().items_center().gap_2()
+                    .child(div().text_sm().text_color(rgb(ds::MUTED)).child(i18n::text("agent.settings.argv")))
+                    .child(add_arg))
+                .children((!self.form.args.is_empty()).then_some(argv)));
         }else if let Some(kind)=state.picker_kind{
             let hit=state.entries.iter().find(|d|d.entry.kind==kind);
             let status=if state.scan.is_some(){"agent.catalog.scanning"}else if state.scan_error{"agent.catalog.scan-failed"}else{hit.map_or("agent.settings.not-tested",|d|status_key(&d.status))};
