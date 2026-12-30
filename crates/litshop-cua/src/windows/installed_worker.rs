@@ -13,7 +13,7 @@ use windows::Win32::{
     Storage::FileSystem::{
         GetFileInformationByHandle, GetFinalPathNameByHandleW, BY_HANDLE_FILE_INFORMATION,
         FILE_ATTRIBUTE_DIRECTORY, FILE_ATTRIBUTE_REPARSE_POINT, FILE_FLAG_BACKUP_SEMANTICS,
-        FILE_FLAG_OPEN_REPARSE_POINT, FILE_NAME_NORMALIZED, FILE_SHARE_READ, VOLUME_NAME_GUID,
+        FILE_FLAG_OPEN_REPARSE_POINT, FILE_SHARE_READ, VOLUME_NAME_GUID,
     },
 };
 const MAX_WORKER_BYTES: u64 = 64 * 1024 * 1024;
@@ -66,13 +66,7 @@ fn open_pinned(path: &Path, directory: bool) -> Result<File> {
 }
 fn volume_path(file: &File) -> Result<String> {
     let mut buffer = vec![0u16; 32768];
-    let n = unsafe {
-        GetFinalPathNameByHandleW(
-            raw(file),
-            &mut buffer,
-            FILE_NAME_NORMALIZED | VOLUME_NAME_GUID,
-        )
-    } as usize;
+    let n = unsafe { GetFinalPathNameByHandleW(raw(file), &mut buffer, VOLUME_NAME_GUID) } as usize;
     ensure!(
         n > 0 && n < buffer.len(),
         "worker final volume path unavailable"
