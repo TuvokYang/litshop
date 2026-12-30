@@ -422,6 +422,21 @@ mod windows {
         let path = known_folder(&DOCUMENTS, "Documents").unwrap();
         assert!(path.is_absolute());
     }
+    // Native Windows acceptance: the real shell known-folder result must
+    // be first even if a caller carries a stale absolute launcher fallback.
+    // Never mutate process environment or the actual user profile.
+    #[cfg(test)]
+    #[test]
+    fn platform_prioritizes_actual_local_app_data_known_folder() -> Result<()> {
+        let actual = local_app_data()?;
+        let temporary = tempfile::tempdir()?;
+        let stale = temporary.path().canonicalize()?.join("Stale LocalAppData");
+        let candidates = windows_legacy_candidates(&actual, Some(&stale), None)?;
+        assert_eq!(candidates[0], actual.join("litshop/library"));
+        assert_eq!(candidates[1], actual.join("LitWorkbench/library"));
+        assert!(!stale.exists());
+        Ok(())
+    }
 }
 
 /// Resolve the platform default. Callers first honor explicit and environment paths.
