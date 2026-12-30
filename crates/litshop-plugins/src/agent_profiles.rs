@@ -827,7 +827,7 @@ mod tests {
             .chain(WORKSPACE_WRITE_TOOLS).chain(PUBLIC_NETWORK_TOOLS).chain(OUTBOUND_MCP_TOOLS).chain(BROWSER_TOOLS).chain(LIFECYCLE_TOOLS).map(|n|n.to_string()).collect();
         value["research_tools"]=serde_json::to_value(&explicit)?;
         fs::write(&path,serde_json::to_vec(&serde_json::json!({"format_version":FORMAT,"profiles":[value.clone()]}))?)?;
-        assert_eq!(AgentRegistry::load(&path)?.profiles[0].tool_ceiling(),explicit.iter().filter(|n|permission_class(n).is_some()).cloned().collect());
+        assert_eq!(AgentRegistry::load(&path)?.profiles[0].tool_ceiling(),explicit.iter().filter(|n|permission_class(n).is_some()).cloned().collect::<BTreeSet<_>>());
         for bad in [serde_json::json!(["future_tool"]),serde_json::json!(["get_item","get_item"]),serde_json::Value::Null]{
             value["research_tools"]=bad;
             fs::write(&path,serde_json::to_vec(&serde_json::json!({"format_version":FORMAT,"profiles":[value.clone()]}))?)?;

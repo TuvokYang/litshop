@@ -86,7 +86,6 @@ pub(super) fn rows(doc:&Value)->Vec<Row>{
             row(key,if ids.is_empty(){i18n::text("research.launch.exact-scope").into()}else{ids.join(" · ")});
         }
     }
-    if !doc["lifecycle_control"].is_null(){row("lifecycle.control",i18n::text("research.launch.control-tools").into());}
     // Preference is not authority. The only wired auto handler is the
     // reviewed reversible workspace write/delete lane; show this exactly.
     if doc["workspace_scope"].is_object(){

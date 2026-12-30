@@ -2320,9 +2320,8 @@ fn attempt_review_rows(r: &StudyAttemptReview) -> Vec<(bool, String)> {
         );
     }
     if let Ok(Some(prompt))=r.xml_system_prompt(){add("study.task.system-instructions",&prompt);}
-    if let Some(definitions)=r.lifecycle_definitions(){
-        add("study.task.lifecycle",&serde_json::to_string_pretty(definitions).unwrap_or_default());
-    }
+    // Host lifecycle is always installed; it is not a permission item. Its
+    // exact binding is still enforced by the runner and the tool factory.
     add("study.task.outbound", r.prompt());
     add(
         "study.task.launch-review",
