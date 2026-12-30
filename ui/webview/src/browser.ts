@@ -6,6 +6,18 @@ import {ResearchView} from './research-view.js';
 import type {CommandEnvelope,ResearchSnapshot} from './contracts.js';
 import {BrowserReadHost,previewErrorCategory,type BrowserCapabilities,type LibraryPage,type ProjectPage,type ResearchProject} from './browser-host.js';
 type Mode='library'|'research';
+// Exact native desktop_app_menu order and full i18n labels; no invented
+// command labels. Only the currently wired read-only navigation can execute.
+type MenuEntry={zh:string;en:string;action?:'library'|'research'|'inspector'};
+type Menu={zh:string;en:string;entries:MenuEntry[]};
+const menus:Menu[]=[
+ {zh:'文件',en:'File',entries:[{zh:'新建文献',en:'New literature item'},{zh:'导入文献包…',en:'Import literature package…'},{zh:'导出文献包…',en:'Export literature package…'},{zh:'从 Zotero 导入…',en:'Import from Zotero…'},{zh:'文献库配置',en:'Library configuration'}]},
+ {zh:'编辑',en:'Edit',entries:[{zh:'查找',en:'Find'},{zh:'高级搜索',en:'Advanced search'},{zh:'批量编辑',en:'Batch edit'},{zh:'重复文献',en:'Find duplicate literature'},{zh:'设置',en:'Settings'}]},
+ {zh:'视图',en:'View',entries:[{zh:'文献库',en:'Library',action:'library'},{zh:'研究成果',en:'Research results'},{zh:'显示 / 隐藏右侧栏',en:'Toggle inspector',action:'inspector'},{zh:'更多 / 默认列',en:'More / default columns'},{zh:'显示 / 隐藏阅读导航',en:'Toggle reader navigation'}]},
+ {zh:'工具',en:'Tools',entries:[{zh:'同步',en:'Synchronization'},{zh:'备份与恢复',en:'Backup and recovery'},{zh:'插件',en:'Plugins'},{zh:'MCP 授权',en:'MCP authorization'},{zh:'MCP 连接',en:'MCP Connections'},{zh:'引用',en:'Citations'},{zh:'文献获取',en:'Literature capture'},{zh:'研究工作台',en:'Research workspace',action:'research'},{zh:'打开浮动 Agent 对话',en:'Open floating Agent chat'},{zh:'Agent 配置',en:'Agent settings'},{zh:'高级操作',en:'Advanced operations'}]},
+ {zh:'帮助',en:'Help',entries:[{zh:'关于 litshop',en:'About litshop'}]},
+];
+
 const el=<K extends keyof HTMLElementTagNameMap>(tag:K,cls='',text?:string)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n};
 const button=(text:string,action:()=>void,cls='')=>{const b=el('button',cls,text);b.type='button';b.onclick=action;return b};
 class BrowserWorkbench{
@@ -13,6 +25,10 @@ class BrowserWorkbench{
  private mode?:Mode;
  private active?:AbortController;
  private shell=el('div','browser-shell');
+ private menuBar=el('div','browser-app-menu');
+ private openMenu?:number;
+ private locale:'zh-CN'|'en-US'=document.documentElement.lang.startsWith('en')?'en-US':'zh-CN';
+ private inspectorVisible=true;
  private nav=el('nav','browser-nav');
  private sidebar=el('aside','browser-sidebar');
  private tree=el('div','browser-tree');
@@ -29,15 +45,33 @@ class BrowserWorkbench{
  private researchSnapshot?:ResearchSnapshot;
  private revision=0;
  constructor(root:HTMLElement,private readonly backend:BrowserReadHost){
-  const header=el('header','browser-header');const mark=el('div','browser-mark');mark.append(this.glyph('app-mark'));header.append(mark);
+  const header=el('header','browser-header');const mark=el('div','browser-mark');mark.append(this.glyph('app-mark'));header.append(mark,this.menuBar);this.menuBar.setAttribute('role','menubar');
   this.status.setAttribute('role','status');this.status.hidden=true;
   const surface=el('div','browser-surface');surface.append(this.status,this.content);this.sidebar.append(this.tree);const body=el('div','browser-workbench-body');body.append(this.nav,this.sidebar,surface);
-  this.shell.append(header,body);root.replaceChildren(this.shell);this.renderNav();
+  this.shell.append(header,body);root.replaceChildren(this.shell);this.renderNav();this.renderMenu();
+  document.addEventListener('pointerdown',event=>{if(this.openMenu!==undefined&&!this.menuBar.contains(event.target as Node)){this.openMenu=undefined;this.renderMenu()}});
+  document.addEventListener('keydown',event=>{if(event.key==='Escape'&&this.openMenu!==undefined){event.preventDefault();const index=this.openMenu;this.openMenu=undefined;this.renderMenu();this.menuBar.querySelectorAll<HTMLButtonElement>('.menu-trigger')[index]?.focus()}});
  }
  private glyph(name:string){const image=el('img','browser-glyph');image.src=new URL('icons/'+name+'.svg',import.meta.url).href;image.alt='';image.setAttribute('aria-hidden','true');return image}
+ private renderMenu(){
+  this.menuBar.replaceChildren();const label=(entry:{zh:string;en:string})=>this.locale==='en-US'?entry.en:entry.zh;
+  menus.forEach((menu,index)=>{
+   const drop=el('div','dropdown');const trigger=button(label(menu),()=>{this.openMenu=this.openMenu===index?undefined:index;this.renderMenu()},'ghost menu-trigger');
+   trigger.setAttribute('aria-haspopup','menu');trigger.setAttribute('aria-expanded',String(this.openMenu===index));trigger.setAttribute('role','menuitem');drop.append(trigger);
+   if(this.openMenu===index){const popup=el('div','popup');popup.setAttribute('role','menu');
+    for(const entry of menu.entries){const action=entry.action;const item=button(label(entry),()=>{
+     this.openMenu=undefined;this.renderMenu();
+     if(action==='library'||action==='research')void this.switchMode(action);
+     else if(action==='inspector'){this.inspectorVisible=!this.inspectorVisible;this.shell.dataset.inspector=String(this.inspectorVisible)}
+    },'ghost');item.setAttribute('role','menuitem');item.disabled=!action||(action==='inspector'&&this.mode!=='library');popup.append(item)}
+    popup.onkeydown=e=>{if(e.key!=='ArrowDown'&&e.key!=='ArrowUp')return;e.preventDefault();const options=[...popup.querySelectorAll<HTMLButtonElement>('button:not(:disabled)')];const current=options.indexOf(document.activeElement as HTMLButtonElement);if(options.length)options[(current+(e.key==='ArrowDown'?1:options.length-1))%options.length]?.focus()};
+    drop.append(popup);
+   }this.menuBar.append(drop);
+  });
+ }
  private renderNav(){
   this.shell.dataset.mode=this.mode??'library';this.nav.replaceChildren();this.nav.setAttribute('aria-label','工作台');
-  for(const [mode,label] of [['library','文献'],['research','研究']] as const){
+  for(const [mode,label] of [['library',this.locale==='en-US'?'Library':'文献'],['research',this.locale==='en-US'?'Research':'研究']] as const){
    const b=button('',()=>void this.switchMode(mode),'browser-nav-item');b.append(this.glyph(mode));b.title=label;b.setAttribute('aria-label',label);b.classList.toggle('active',mode===this.mode);b.setAttribute('aria-current',mode===this.mode?'page':'false');this.nav.append(b);
   }
  }
@@ -50,7 +84,7 @@ class BrowserWorkbench{
  }
  async switchMode(mode:Mode){
   const previous=this.mode;
-  this.mode=mode;this.expanded=true;this.renderNav();this.tree.replaceChildren();this.content.replaceChildren();
+  this.mode=mode;this.openMenu=undefined;this.renderMenu();this.expanded=true;this.renderNav();this.tree.replaceChildren();this.content.replaceChildren();
   this.librarySnapshot=undefined;this.project=undefined;this.projectSnapshot=undefined;this.researchSnapshot=undefined;this.libraryPage=undefined;this.projectPage=undefined;
   this.libraryView=mode==='library'?new LibraryView(this.content,{send:intent=>this.onLibraryIntent(intent)}):undefined;
   this.researchView=mode==='research'?new ResearchView(this.content,{send:intent=>this.onResearchIntent(intent)}):undefined;
@@ -67,11 +101,12 @@ class BrowserWorkbench{
  }
  private publishLibrary(detail?:LibrarySnapshot['detail'],locale:LibrarySnapshot['locale']='zh-CN'){
   if(!this.libraryPage||!this.libraryView)return;
+  if(this.locale!==locale){this.locale=locale;document.documentElement.lang=locale;this.renderNav();this.renderMenu()}
   const snapshot:LibrarySnapshot={viewRevision:++this.revision,locale,mode:'list_detail',items:this.libraryPage.items,selectedItemId:detail?.summary.id,detail,canSelect:true,canSearch:false,hasMore:false,canReviewMetadata:false};
   if(!this.libraryView.applyHostMessage({version:1,type:'library.snapshot',snapshot}))throw new Error('Invalid library projection');this.librarySnapshot=snapshot;
   // The bridge exposes the first bounded page only; don't pretend there is a
   // working next-page operation. Indicate additional records without a button.
-  this.tree.replaceChildren();const all=button('我的文献',()=>void this.switchMode('library'),'browser-all-library');all.classList.add('selected');this.tree.append(all);
+  this.tree.replaceChildren();const all=button(this.locale==='en-US'?'My Library':'我的文献',()=>void this.switchMode('library'),'browser-all-library');all.classList.add('selected');this.tree.append(all);
   if(this.libraryPage.hasMore){const note=el('small','browser-truncated','…');note.title='仅显示已加载文献';this.tree.append(note)}
  }
  private async fetchLibraryItem(item:LibraryItemSummary,signal:AbortSignal,c:AbortController){
@@ -86,7 +121,7 @@ class BrowserWorkbench{
  }
  private renderResearchTree(){
   this.tree.replaceChildren();if(!this.projectPage)return;
-  this.tree.append(el('div','browser-research-heading','研究'));
+  this.tree.append(el('div','browser-research-heading',this.locale==='en-US'?'Research':'研究'));
   const projectRows=this.projectPage.projects;
   for(const p of projectRows){
    const active=p.id===this.project?.id;const expanded=active&&this.expanded;
