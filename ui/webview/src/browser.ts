@@ -4,7 +4,7 @@ import {LibraryView} from './library-view.js';
 import {matchLibraryIntent,type LibrarySnapshot,type LibraryIntent,type LibraryItemSummary} from './library-contracts.js';
 import {ResearchView} from './research-view.js';
 import type {CommandEnvelope,ResearchSnapshot} from './contracts.js';
-import {BrowserReadHost,previewErrorCategory,type BrowserCapabilities,type LibraryPage,type ProjectPage,type ResearchProject} from './browser-host.js';
+import {BrowserReadHost,previewErrorCategory,parsePreviewSelection,refreshedStylesheet,type AssetsVersion,type PreviewSelection,type BrowserCapabilities,type LibraryPage,type ProjectPage,type ResearchProject} from './browser-host.js';
 type Mode='library'|'research';
 // Exact native desktop_app_menu order and full i18n labels; no invented
 // command labels. Only the currently wired read-only navigation can execute.
@@ -44,6 +44,10 @@ class BrowserWorkbench{
  private projectSnapshot?:ResearchSnapshot;
  private researchSnapshot?:ResearchSnapshot;
  private revision=0;
+ private busy=false;
+ private assetVersion?:AssetsVersion;
+ private reloading=false;
+ private static readonly selectionKey='litshop-preview-selection-v1';
  constructor(root:HTMLElement,private readonly backend:BrowserReadHost){
   const header=el('header','browser-header');const mark=el('div','browser-mark');mark.append(this.glyph('app-mark'));header.append(mark,this.menuBar);this.menuBar.setAttribute('role','menubar');
   this.status.setAttribute('role','status');this.status.hidden=true;
@@ -78,11 +82,53 @@ class BrowserWorkbench{
  private current(controller:AbortController){return this.active===controller&&!controller.signal.aborted}
  private showError(){this.status.textContent='连接失败';this.status.hidden=false}
  private resetError(){this.status.hidden=true;this.status.textContent=''}
- private async work(operation:(signal:AbortSignal,controller:AbortController)=>Promise<void>){
-  this.active?.abort();const c=new AbortController();this.active=c;this.resetError();
-  try{await operation(c.signal,c)}catch(error){if(this.current(c)){console.warn('[litshop-preview]',previewErrorCategory(error));this.showError()}}
+ private savedSelection():PreviewSelection|undefined{
+  try{const raw=sessionStorage.getItem(BrowserWorkbench.selectionKey);return raw?parsePreviewSelection(JSON.parse(raw)):undefined}catch{return undefined}
  }
- async switchMode(mode:Mode){
+ private rememberSelection(){
+  try{
+   const actual=this.mode==='research'?{mode:'research' as const,projectId:this.project?.id,taskId:this.researchSnapshot?.taskId!==this.project?.id?this.researchSnapshot?.taskId:undefined}:{mode:'library' as const,itemId:this.librarySnapshot?.detail?.summary.id};
+   const value=parsePreviewSelection(actual);if(value)sessionStorage.setItem(BrowserWorkbench.selectionKey,JSON.stringify(value));else sessionStorage.removeItem(BrowserWorkbench.selectionKey);
+  }catch{/* storage unavailable: no persistent fallback */}
+ }
+ async start(){
+  const restore=this.savedSelection();await this.switchMode(restore?.mode??'library',restore);this.pollAssets();
+ }
+ private async reloadStyles(revision:string):Promise<boolean>{
+  const links=[...document.querySelectorAll<HTMLLinkElement>('link[rel=stylesheet]')];
+  const pending:{old:HTMLLinkElement;next:HTMLLinkElement;media:string;loaded:Promise<boolean>}[]=[];
+  for(const old of links){const url=refreshedStylesheet(old.href,document.baseURI,revision);if(!url)continue;
+   const next=old.cloneNode(false) as HTMLLinkElement;const media=old.media;next.media='not all';next.href=url;
+   const loaded=new Promise<boolean>(resolve=>{const timeout=setTimeout(()=>resolve(false),8000);next.onload=()=>{clearTimeout(timeout);resolve(true)};next.onerror=()=>{clearTimeout(timeout);resolve(false)}});
+   old.after(next);pending.push({old,next,media,loaded});
+  }
+  if(!pending.length)return false;
+  const results=await Promise.all(pending.map(p=>p.loaded));
+  if(results.some(ok=>!ok)){for(const {next} of pending)next.remove();return false}
+  // Apply the complete CSS snapshot in one turn. DOM, selection, scroll,
+  // draft text and all real daemon scopes stay intact.
+  for(const {old,next,media} of pending){next.media=media;old.remove()}
+  return true;
+ }
+ private pollAssets(){
+  if(this.reloading)return;
+  setTimeout(async()=>{
+   try{
+    if(!document.hidden&&!this.busy&&this.caps){
+     const version=await this.backend.assetsVersion();if(document.hidden||this.busy)return;const prior=this.assetVersion;
+     if(!prior)this.assetVersion=version;
+     else if(prior.jsRevision!==version.jsRevision){this.rememberSelection();this.reloading=true;window.location.reload();return}
+     else if(prior.cssRevision!==version.cssRevision){if(await this.reloadStyles(version.cssRevision))this.assetVersion=version}
+    }
+   }catch{/* Watch endpoint optional; existing real backend stays connected. */}
+   finally{if(!this.reloading)this.pollAssets()}
+  },1500);
+ }
+ private async work(operation:(signal:AbortSignal,controller:AbortController)=>Promise<void>){
+  this.active?.abort();const c=new AbortController();this.active=c;this.busy=true;this.resetError();
+  try{await operation(c.signal,c)}catch(error){if(this.current(c)){console.warn('[litshop-preview]',previewErrorCategory(error));this.showError()}}finally{if(this.current(c))this.busy=false}
+ }
+ async switchMode(mode:Mode,restore?:PreviewSelection){
   const previous=this.mode;
   this.mode=mode;this.openMenu=undefined;this.renderMenu();this.expanded=true;this.renderNav();this.tree.replaceChildren();this.content.replaceChildren();
   this.librarySnapshot=undefined;this.project=undefined;this.projectSnapshot=undefined;this.researchSnapshot=undefined;this.libraryPage=undefined;this.projectPage=undefined;
@@ -93,9 +139,17 @@ class BrowserWorkbench{
    const caps=await this.backend.capabilities(signal);if(!this.current(c))return;this.caps=caps;
    if(mode==='library'){
     const page=await this.backend.library(signal);if(!this.current(c))return;this.libraryPage=page;this.publishLibrary();
-    if(page.items[0])await this.fetchLibraryItem(page.items[0],signal,c);
+    const item=restore?.mode==='library'&&restore.itemId?page.items.find(x=>x.id===restore.itemId):page.items[0];
+    if(item)await this.fetchLibraryItem(item,signal,c);
    }else{
     const page=await this.backend.projects(signal);if(!this.current(c))return;this.projectPage=page;this.renderResearchTree();
+    const selected=restore?.mode==='research'&&restore.projectId&&caps.researchProgress?page.projects.find(p=>p.id===restore.projectId):undefined;
+    if(selected){const scoped=await this.backend.selectProject(selected,signal);if(!this.current(c))return;
+     this.project=selected;this.projectSnapshot=scoped;this.publishResearch(scoped);
+     if(restore?.mode==='research'&&restore.taskId&&scoped.progress?.canSelectTask&&scoped.progress.tasks?.some(t=>t.id===restore.taskId)){
+      const task=await this.backend.selectTask(selected,scoped,restore.taskId,signal);if(!this.current(c))return;this.publishResearch(task);
+     }
+    }else this.rememberSelection();
    }
   });
  }
@@ -103,7 +157,7 @@ class BrowserWorkbench{
   if(!this.libraryPage||!this.libraryView)return;
   if(this.locale!==locale){this.locale=locale;document.documentElement.lang=locale;this.renderNav();this.renderMenu()}
   const snapshot:LibrarySnapshot={viewRevision:++this.revision,locale,mode:'list_detail',items:this.libraryPage.items,selectedItemId:detail?.summary.id,detail,canSelect:true,canSearch:false,hasMore:false,canReviewMetadata:false};
-  if(!this.libraryView.applyHostMessage({version:1,type:'library.snapshot',snapshot}))throw new Error('Invalid library projection');this.librarySnapshot=snapshot;
+  if(!this.libraryView.applyHostMessage({version:1,type:'library.snapshot',snapshot}))throw new Error('Invalid library projection');this.librarySnapshot=snapshot;this.rememberSelection();
   // The bridge exposes the first bounded page only; don't pretend there is a
   // working next-page operation. Indicate additional records without a button.
   this.tree.replaceChildren();const all=button(this.locale==='en-US'?'My Library':'我的文献',()=>void this.switchMode('library'),'browser-all-library');all.classList.add('selected');this.tree.append(all);
@@ -155,7 +209,7 @@ class BrowserWorkbench{
   // Clear presentation only on explicit navigation; no old data is rebound.
   if(this.researchSnapshot?.projectId!==snapshot.projectId||this.researchSnapshot.taskId!==snapshot.taskId||this.researchSnapshot.revision>=snapshot.revision)this.researchView.applyHostMessage({version:1,type:'research.clear'});
   if(!this.researchView.applyHostMessage({version:1,type:'research.snapshot',snapshot}))throw new Error('Invalid research projection');
-  this.researchSnapshot=snapshot;this.renderResearchTree();
+  this.researchSnapshot=snapshot;this.renderResearchTree();this.rememberSelection();
  }
  private async selectProject(project:ResearchProject){
   if(this.mode!=='research'||!this.caps?.researchProgress||!this.projectPage?.projects.some(p=>p.id===project.id&&p.generation===project.generation))return;
@@ -182,4 +236,4 @@ class BrowserWorkbench{
  }
 }
 const root=document.getElementById('browser-root');
-if(root){const workbench=new BrowserWorkbench(root,new BrowserReadHost());void workbench.switchMode('library')}
+if(root){const workbench=new BrowserWorkbench(root,new BrowserReadHost());void workbench.start()}
