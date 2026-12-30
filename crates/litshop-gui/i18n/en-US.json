@@ -10668,5 +10668,10 @@
   "workspace.sync.state.retained": {"compact": "Retained", "full": "Fresh candidate retained, not bound"},
   "study.task.owner-input": {"compact": "Input", "full": "Retain input (undelivered)"},
   "study.task.owner-undelivered": {"compact": "Undelivered", "full": "Retained in this task inbox, not delivered to an agent"},
-  "study.task.retain-input": {"compact": "Retain", "full": "Retain this input without injecting a message into the running agent"}
+  "study.task.retain-input": {"compact": "Retain", "full": "Retain this input without injecting a message into the running agent"},
+  "study.task.review-details": {"compact": "Details", "full": "Exact task and consent details"},
+  "study.task.review-summary": {"compact": "Summary", "full": "Task authorization summary"},
+  "study.task.review-schedule-live": {"compact": "Schedule", "full": "Current project schedule, including future appended tasks. Changes require separate approval."},
+  "study.task.review-retained": {"compact": "Retained", "full": "Only the reviewed retained project data; exact contents in Details."},
+  "study.task.review-workspace-rights": {"compact": "Workspace", "full": "Workspace rights"}
 }
