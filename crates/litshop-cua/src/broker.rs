@@ -8,6 +8,7 @@ use std::{
 };
 
 const REVIEW_TTL:Duration=Duration::from_secs(120);
+const DISCLOSURE_REVALIDATE_TIMEOUT:Duration=Duration::from_secs(3);
 const SESSION_TTL:Duration=Duration::from_secs(30*60);
 const MAX_TEXT_BYTES:usize=4096;
 const MAX_SCROLL_DELTA:i32=1200;
@@ -259,18 +260,56 @@ impl CuaSession {
             state.digest.as_deref()==Some(&snapshot.digest),"CUA disclosure snapshot stale or belongs to another session");
         Ok(DisclosureReview{id:snapshot::opaque_id(),expires:(Instant::now()+REVIEW_TTL).min(self.expires),snapshot})
     }
+    /// A local captured review isn't a lasting permission to release bytes.
+    /// Revalidate the exact selected native lease and current capability at
+    /// disclosure time, not merely the broker's cached snapshot generation.
+    /// Retain the existing owner API with a short bounded native deadline.
     pub fn approve_disclosure(&self,review:DisclosureReview,approved:bool,cancellation:Cancellation)->Result<DisclosedSnapshot>{
+        self.approve_disclosure_with_timeout(review,approved,cancellation,DISCLOSURE_REVALIDATE_TIMEOUT)
+    }
+    /// Must run on the owner's background worker, like snapshot/action.
+    /// Revalidation may check native liveness/permission only; no recapture,
+    /// surface discovery, focus change, input, or OS permission prompt.
+    pub fn approve_disclosure_with_timeout(&self,review:DisclosureReview,approved:bool,cancellation:Cancellation,timeout:Duration)->Result<DisclosedSnapshot>{
         ensure!(approved,"CUA disclosure not approved");
+        let _operation=self.operation.try_lock().map_err(|_|anyhow!("CUA session busy"))?;
         self.check_live()?;
+        ensure!(!timeout.is_zero()&&timeout<=MAX_CALL_TIME,"Invalid CUA deadline");
         ensure!(!cancellation.is_cancelled()&&Instant::now()<review.expires,"CUA disclosure review expired or cancelled");
-        let state=self.state.lock().map_err(|_|anyhow!("CUA session state unavailable"))?;
         let snapshot=review.snapshot;
-        ensure!(snapshot.session_id==self.id&&snapshot.generation==state.generation&&
-            state.digest.as_deref()==Some(&snapshot.digest),"CUA disclosure snapshot stale or belongs to another session");
-        self.check_live()?;
-        ensure!(!cancellation.is_cancelled()&&Instant::now()<review.expires,"CUA disclosure review expired or cancelled");
-        Ok(DisclosedSnapshot{disclosure_review_id:review.id,session_id:snapshot.session_id,generation:snapshot.generation,
-            digest:snapshot.digest,screenshot:snapshot.screenshot,elements:snapshot.elements,data_is_untrusted:true})
+        // Reject wrong, stale or cancelled reviews before any backend call.
+        {
+            let state=self.state.lock().map_err(|_|anyhow!("CUA session state unavailable"))?;
+            ensure!(snapshot.session_id==self.id&&snapshot.generation==state.generation&&
+                state.digest.as_deref()==Some(&snapshot.digest),"CUA disclosure snapshot stale or belongs to another session");
+        }
+        let ctx=self.context(timeout.min(review.expires.saturating_duration_since(Instant::now())),cancellation)?;
+        ctx.check()?;
+        let native=self.native.identity().clone();let grant=self.preview.grant;
+        let result=self.inner.bounded(ctx.clone(),move|backend,ctx|{
+            ensure!(backend.capabilities().contains(grant),"CUA disclosure capability changed");
+            revalidate(backend,&native,ctx)?;
+            ensure!(backend.capabilities().contains(grant),"CUA disclosure capability changed");
+            ctx.check()
+        });
+        if let Err(error)=result{
+            // No serializable result can exist after a failed/late native
+            // revalidation. Release the precise lease asynchronously; the
+            // global busy guard is retained until the native worker returns.
+            self.revoke();return Err(error);
+        }
+        let disclosed:Result<DisclosedSnapshot>=(||{
+            self.check_live()?;ctx.check()?;
+            ensure!(Instant::now()<review.expires,"CUA disclosure review expired");
+            let state=self.state.lock().map_err(|_|anyhow!("CUA session state unavailable"))?;
+            ensure!(snapshot.session_id==self.id&&snapshot.generation==state.generation&&
+                state.digest.as_deref()==Some(&snapshot.digest),"CUA disclosure snapshot changed during revalidation");
+            self.check_live()?;ctx.check()?;
+            Ok(DisclosedSnapshot{disclosure_review_id:review.id,session_id:snapshot.session_id,generation:snapshot.generation,
+                digest:snapshot.digest,screenshot:snapshot.screenshot,elements:snapshot.elements,data_is_untrusted:true})
+        })();
+        if disclosed.is_err(){self.revoke();}
+        disclosed
     }
     /// Prepare one action against the latest exact captured accessibility
     /// snapshot. No effect and no approval merely by preparing this object.
