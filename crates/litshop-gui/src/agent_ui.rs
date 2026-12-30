@@ -1235,7 +1235,7 @@ impl AgentWindow{
         }
         match self.manager.dispatch_queued_after(&c.id,completed,&queue_scope(c)){
             Ok(Some(dispatch))=>{
-                if !dispatch.attachments.is_empty(){c.prompt_draft.bind_queue(c.id.clone(),dispatch.entry_id.clone(),c.messages.len() as u64);}c.messages.push((true,dispatch.display));c.turn=Some(dispatch.turn);c.busy=true;c.response.clear();c.scroll.request_tail();Ok(())
+                if !dispatch.attachments.is_empty(){c.prompt_draft.bind_queue(dispatch.entry_id.clone(),c.messages.len() as u64,dispatch.display.clone());}c.messages.push((true,dispatch.display));c.turn=Some(dispatch.turn);c.busy=true;c.response.clear();c.scroll.request_tail();Ok(())
             }
             Ok(None)=>{let _=self.manager.pause_queue(&c.id);Ok(())}
             Err(err)=>{let _=self.manager.pause_queue(&c.id);Err(err)}
@@ -1421,7 +1421,7 @@ impl AgentWindow{
                         if c.research_mode!=ResearchMode::None&&!c.research_lease.as_ref().is_some_and(|l|l.authorized())||renew_completed_xml_attempt(c).is_err(){
                             let _=self.manager.pause_queue(&c.id);
                         }else{match self.manager.dispatch_queued_after(&c.id,completed,&queue_scope(c)){
-                            Ok(Some(dispatch))=>{if !dispatch.attachments.is_empty(){c.prompt_draft.bind_queue(c.id.clone(),dispatch.entry_id.clone(),c.messages.len() as u64);}c.messages.push((true,dispatch.display));c.turn=Some(dispatch.turn);busy=true;changed=true;c.scroll.request_tail();},
+                            Ok(Some(dispatch))=>{if !dispatch.attachments.is_empty(){c.prompt_draft.bind_queue(dispatch.entry_id.clone(),c.messages.len() as u64,dispatch.display.clone());}c.messages.push((true,dispatch.display));c.turn=Some(dispatch.turn);busy=true;changed=true;c.scroll.request_tail();},
                             Ok(None)=>{},Err(_)=>{let _=self.manager.pause_queue(&c.id);self.error=Some(i18n::text("agent.queue.paused").into());},
                         }}
                     }

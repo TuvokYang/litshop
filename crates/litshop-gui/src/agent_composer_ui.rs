@@ -16,21 +16,44 @@ pub(super) struct PromptDraftUi {
     draft:Vec<DraftEntry>,
     history:Vec<SentAttachment>,
     receipts:Vec<mpsc::Receiver<Result<()>>>,
+    message_links:Vec<PendingMessageLink>,
 }
 impl PromptDraftUi{
     pub(super) fn has_files(&self)->bool{!self.draft.is_empty()}
-    pub(super) fn bind_queue(&mut self,id:String,queue:String,index:u64){
-        let (tx,rx)=mpsc::sync_channel(1);
-        let job=std::thread::Builder::new().name("litshop-prompt-queue-link".into()).spawn(move||{
-            let result=(||{let store=AttachmentStore::device()?;
-                // The queue may dispatch while its accepted durable entry is
-                // being associated on the receipt worker. Retry boundedly.
-                for _ in 0..20{if store.bind_queue_message(&id,&queue,index).is_ok(){return Ok(());}
-                    std::thread::sleep(Duration::from_millis(100));}
-                store.bind_queue_message(&id,&queue,index)
-            })();let _=tx.send(result);
+    pub(super) fn bind_queue(&mut self,queue:String,index:u64,display:String){
+        self.message_links.push(PendingMessageLink{link:ReceiptLink::Queue(queue),index,display});
+    }
+    fn bind_attempt(&mut self,attempt:String,index:u64,display:String){
+        self.message_links.push(PendingMessageLink{link:ReceiptLink::Attempt(attempt),index,display});
+    }
+    /// A message link is published only after the owning ChatCatalog confirms
+    /// the exact human message at its durable index. A crash before this point
+    /// leaves a retained attempt, never a receipt falsely attached to a later
+    /// message with the same ordinal.
+    pub(super) fn flush_message_links(&mut self,id:&str,messages:&[(bool,String)]){
+        let mut ready=Vec::new();
+        self.message_links.retain(|link|{
+            if link.persisted(messages){ready.push(link.clone());false}else{true}
         });
-        if job.is_ok(){self.receipts.push(rx);}else{self.loaded=false;}
+        for link in ready{
+            let id=id.to_owned();let(tx,rx)=mpsc::sync_channel(1);
+            let job=std::thread::Builder::new().name("litshop-prompt-message-link".into()).spawn(move||{
+                let result=(||{
+                    let store=AttachmentStore::device()?;
+                    match link.link{
+                        ReceiptLink::Attempt(attempt)=>store.bind_attempt_message(&id,&attempt,link.index),
+                        ReceiptLink::Queue(queue)=>{
+                            // Queue may dispatch before its accepted receipt
+                            // worker has finished storing the exact queue UUID.
+                            for _ in 0..20{if store.bind_queue_message(&id,&queue,link.index).is_ok(){return Ok(());}
+                                std::thread::sleep(Duration::from_millis(100));}
+                            store.bind_queue_message(&id,&queue,link.index)
+                        }
+                    }
+                })();let _=tx.send(result);
+            });
+            if job.is_ok(){self.receipts.push(rx);}else{self.loaded=false;}
+        }
     }
     pub(super) fn poll_receipts(&mut self)->Option<Result<()>>{
         let mut completed=None;
@@ -41,6 +64,15 @@ impl PromptDraftUi{
         });
         if completed.is_some(){self.loaded=false;self.failed=false;self.refresh_after=self.busy;}
         completed
+    }
+}
+#[derive(Clone)]
+enum ReceiptLink{Attempt(String),Queue(String)}
+#[derive(Clone)]
+struct PendingMessageLink{link:ReceiptLink,index:u64,display:String}
+impl PendingMessageLink{
+    fn persisted(&self,messages:&[(bool,String)])->bool{
+        usize::try_from(self.index).ok().and_then(|index|messages.get(index)).is_some_and(|(human,text)|*human&&text==&self.display)
     }
 }
 struct Snapshot{draft:Vec<DraftEntry>,history:Vec<SentAttachment>}
@@ -208,7 +240,7 @@ impl AgentWindow{
     // inspection remains possible without presenting them as successful chat.
     pub(super) fn render_retained_prompt_files(&self,c:&Conversation,cx:&mut Context<Self>)->Option<Div>{
         let queue=self.manager.queue_status(&c.id);
-        let files=c.prompt_draft.history.iter().filter(|e|e.message_index.is_none()&&!e.queue_id.as_ref().is_some_and(|id|queue.as_ref().is_some_and(|q|q.entries.iter().any(|e|&e.id==id)))).collect::<Vec<_>>();
+        let files=c.prompt_draft.history.iter().filter(|e|e.message_index.is_none_or(|i|c.messages.get(i as usize).is_none_or(|(human,_)|!*human))&&!e.queue_id.as_ref().is_some_and(|id|queue.as_ref().is_some_and(|q|q.entries.iter().any(|e|&e.id==id)))).collect::<Vec<_>>();
         if files.is_empty(){return None;}
         Some(div().flex().flex_wrap().gap_1().child(muted(i18n::text("agent.attachment.retained"))).children(files.into_iter().rev().take(16).map(|e|{
             let id=c.id.clone();let file=e.attachment.id.clone();let name=approval_visible(&e.attachment.display_name);
@@ -358,10 +390,22 @@ impl AgentWindow{
             let index=c.messages.len() as u64;
             let turn=self.manager.send_with_attachments(&id,intent.prompt.clone(),intent.display.clone(),prepared.attachments,true)?;
             c.messages.push((true,intent.display.clone()));c.turn=Some(turn);c.busy=true;c.response.clear();c.scroll.request_tail();
-            let key=id.clone();
-            let (tx,rx)=mpsc::sync_channel(1);let task=std::thread::Builder::new().name("litshop-prompt-message-receipt".into()).spawn(move||{let _=tx.send(AttachmentStore::device().and_then(|s|s.bind_attempt_message(&key,&attempt,index)));});
-            if task.is_ok(){c.prompt_draft.receipts.push(rx);}else{self.error=Some(i18n::text("study.worker-failed").into());}
+            c.prompt_draft.bind_attempt(attempt,index,intent.display.clone());
         }
         let c=self.conversations.get_mut(&intent.id).unwrap();c.composer.update(cx,|s,cx|s.set_value("",window,cx));c.source.update(cx,|s,cx|s.set_value("",window,cx));c.source_open=false;cx.notify();Ok(())
+    }
+}
+
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn attachment_receipt_waits_for_exact_durable_human_message(){
+        let link=PendingMessageLink{link:ReceiptLink::Attempt("attempt".into()),index:1,display:"owner prompt".into()};
+        assert!(!link.persisted(&[(true,"before".into())]));
+        assert!(!link.persisted(&[(true,"before".into()),(false,"owner prompt".into())]));
+        assert!(!link.persisted(&[(true,"before".into()),(true,"different".into())]));
+        assert!(link.persisted(&[(true,"before".into()),(true,"owner prompt".into())]));
     }
 }

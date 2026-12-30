@@ -72,6 +72,7 @@ impl AgentWindow{
                         self.project_ui.reveal_sidebar_project(&target);
                         self.chat_filing.invalidate_list();
                     }
+                    if let Some(c)=self.conversations.get_mut(&id){c.prompt_draft.flush_message_links(&id,&row.body.messages);}
                     self.chat_filing.snapshot.insert(id.clone(),flight.stamp);
                     self.chat_filing.saved.insert(id,row);
                 },
