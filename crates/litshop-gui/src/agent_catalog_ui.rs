@@ -3,6 +3,7 @@
 //! event loop. Every worker carries an opaque generation; stale results cannot
 //! populate a profile or approve a new action.
 use super::*;
+use gpui_component::Disableable;
 use litshop_plugins::agent_catalog::{
     AgentCandidateReview, AgentDetection, AgentKind, AgentProbe, AgentStatus,
     builtin_agent_catalog, default_managed_root, discover_agents, probe_reviewed,
