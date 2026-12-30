@@ -369,14 +369,19 @@ impl ResearchProgressView{
     /// must establish a fresh baseline, never animate omitted/replayed rows.
     /// Advance to high_water_sequence only after the final page.
     pub fn progress_events(&self,scope:&ProgressScope,after:u64,limit:usize,current:&dyn Fn()->bool)->Result<ProgressEventsPage>{
+        self.progress_events_with_coordinator(scope,after,limit,false,current)
+    }
+    pub fn progress_events_with_coordinator(&self,scope:&ProgressScope,after:u64,limit:usize,include_coordinator:bool,current:&dyn Fn()->bool)->Result<ProgressEventsPage>{
         ensure!(scope==&self.header.scope&&(1..=MAX_PROGRESS_PAGE).contains(&limit),"Invalid progress event scope or page limit");
         self.check_current(current)?;
         let high=scope.schedule_revision.unwrap_or(0);
         ensure!(after<=high,"Event watermark exceeds verified head");
         let start=self.events.partition_point(|row|row.sequence<=after);
-        let end=start.saturating_add(limit).min(self.events.len());
-        let rows=self.events[start..end].to_vec();
-        let next=if end<self.events.len(){rows.last().map(|row|row.sequence)}else{None};
+        // Old clients retain the old task-only stream; omitted main events
+        // still consume true journal sequence numbers. Filter before paging.
+        let mut visible=self.events[start..].iter().filter(|r|include_coordinator||r.coordinator_conversation_id.is_none());
+        let rows=visible.by_ref().take(limit).cloned().collect::<Vec<_>>();
+        let next=if visible.next().is_some(){rows.last().map(|row|row.sequence)}else{None};
         let page=ProgressEventsPage{scope:scope.clone(),after_sequence:after,high_water_sequence:high,
             discarded_through:self.events_discarded_through,history_gap:after<self.events_discarded_through,
             rows,next_after_sequence:next};

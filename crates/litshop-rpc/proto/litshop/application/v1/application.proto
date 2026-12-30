@@ -48,6 +48,7 @@ message Capabilities {
   uint32 research_progress_idle_ms = 74;
   bool research_progress_events = 75; // verified scheduler metadata only
   bool research_coordinator_progress = 76; // distinct verified main Coordinator; read-only
+  bool research_progress_coordinator_events = 78; // RPC75 opt-in expanded structural events
 }
 message HostCapabilities {
   bool preview_capability = 1;
@@ -633,6 +634,7 @@ message ReadResearchProgressEvents {
   ResearchProgressScope scope = 2;
   uint64 after_sequence = 3;
   uint32 limit = 4;
+  bool include_coordinator_events = 5; // legacy callers default false
 }
 enum ResearchProgressEventKind {
   RESEARCH_PROGRESS_EVENT_KIND_UNSPECIFIED = 0;
@@ -650,6 +652,15 @@ enum ResearchProgressEventKind {
   RESEARCH_PROGRESS_EVENT_KIND_TODO_STATUS = 12;
   RESEARCH_PROGRESS_EVENT_KIND_TODO_RENAMED = 13;
   RESEARCH_PROGRESS_EVENT_KIND_LIFECYCLE = 14;
+  RESEARCH_PROGRESS_EVENT_KIND_COORDINATOR_RESERVED = 15;
+  RESEARCH_PROGRESS_EVENT_KIND_COORDINATOR_ACTIVATED = 16;
+  RESEARCH_PROGRESS_EVENT_KIND_COORDINATOR_TITLE = 17;
+  RESEARCH_PROGRESS_EVENT_KIND_COORDINATOR_SUMMARY = 18;
+  RESEARCH_PROGRESS_EVENT_KIND_COORDINATOR_TODO_ADDED = 19;
+  RESEARCH_PROGRESS_EVENT_KIND_COORDINATOR_TODO_STATUS = 20;
+  RESEARCH_PROGRESS_EVENT_KIND_COORDINATOR_DELEGATED = 21;
+  RESEARCH_PROGRESS_EVENT_KIND_COORDINATOR_CLOSED = 22;
+  RESEARCH_PROGRESS_EVENT_KIND_COORDINATOR_RECOVERED = 23;
 }
 message ResearchProgressEvent {
   uint64 sequence = 1;
@@ -662,6 +673,9 @@ message ResearchProgressEvent {
   optional string todo_id = 8;
   optional ResearchTaskStatus task_status = 9;
   optional ResearchTodoStatus todo_status = 10;
+  optional string coordinator_conversation_id = 11; // main events only; task_id empty
+  optional string child_task_id = 12; // actual pending delegated child, not message
+  optional bool coordinator_owner = 13; // only main TODO status; true for owner choice
 }
 message ResearchProgressEventsPage {
   ResearchProgressScope scope = 1;
@@ -671,6 +685,7 @@ message ResearchProgressEventsPage {
   bool history_gap = 5;
   repeated ResearchProgressEvent events = 6;
   optional uint64 next_after_sequence = 7;
+  bool include_coordinator_events = 8; // exact selected stream
 }
 
 

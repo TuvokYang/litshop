@@ -203,6 +203,7 @@ impl Client {
                 && !caps.event_subscription
                 && (!caps.research_progress_events||caps.research_progress)
                 && (!caps.research_coordinator_progress||caps.research_progress)
+                && (!caps.research_progress_coordinator_events||(caps.research_progress_events&&caps.research_coordinator_progress))
                 && (if caps.research_progress {
                     caps.research_read&&options.research_base.is_some()
                         && uuid::Uuid::parse_str(&caps.research_progress_session).is_ok_and(|u|u.get_version_num()==4&&u.to_string()==caps.research_progress_session)
@@ -294,23 +295,41 @@ impl Client {
     /// Read a bounded actual event suffix, never the raw journal body.
     /// Callers advance the high-water mark only on a complete final page.
     pub fn read_research_progress_events(&mut self,scope:ResearchProgressScope,after_sequence:u64,limit:u32)->Result<ResearchProgressEventsPage>{
+        let include=self.capabilities().research_progress_coordinator_events;
+        self.read_research_progress_events_selected(scope,after_sequence,limit,include)
+    }
+    pub fn read_research_progress_events_selected(&mut self,scope:ResearchProgressScope,after_sequence:u64,limit:u32,include_coordinator_events:bool)->Result<ResearchProgressEventsPage>{
+        ensure!(!include_coordinator_events||self.capabilities().research_progress_coordinator_events,"Expanded Coordinator events unavailable");
         ensure!(self.capabilities().research_progress_events&&(1..=self.capabilities().research_progress_max_page).contains(&limit)
             &&after_sequence<=scope.schedule_revision.unwrap_or(0),"Research progress events unavailable or invalid request");
         let session=self.progress_session()?;
-        let reply=self.request(Method::ReadResearchProgressEvents(ReadResearchProgressEvents{progress_session:session,scope:Some(scope.clone()),after_sequence,limit}))?;
+        let reply=self.request(Method::ReadResearchProgressEvents(ReadResearchProgressEvents{progress_session:session,scope:Some(scope.clone()),after_sequence,limit,include_coordinator_events}))?;
         let Reply::ResearchProgressEventsPage(v)=reply else{return self.unexpected()};
         let high=scope.schedule_revision.unwrap_or(0);
         let valid_id=|id:&str|uuid::Uuid::parse_str(id).is_ok_and(|u|!u.is_nil()&&u.to_string()==id);
         let mut previous=after_sequence.max(v.discarded_through);
         let rows_valid=v.events.iter().all(|row|{
-            let valid=row.sequence>previous&&row.sequence<=high&&row.time_ms>0&&valid_id(&row.task_id)
+            use ResearchProgressEventKind as K;
+            let Ok(kind)=K::try_from(row.kind) else{return false};
+            let main=matches!(kind,K::CoordinatorReserved|K::CoordinatorActivated|K::CoordinatorTitle|K::CoordinatorSummary|K::CoordinatorTodoAdded|K::CoordinatorTodoStatus|K::CoordinatorDelegated|K::CoordinatorClosed|K::CoordinatorRecovered);
+            let main_valid=if main{
+                let todo=matches!(kind,K::CoordinatorTodoAdded|K::CoordinatorTodoStatus);
+                include_coordinator_events&&row.task_id.is_empty()&&row.attempt_id.is_none()&&row.parent_task_id.is_none()&&row.parent_attempt_id.is_none()&&row.task_status.is_none()
+                    &&row.coordinator_conversation_id.as_deref().is_some_and(valid_id)
+                    &&(row.child_task_id.is_some()==(kind==K::CoordinatorDelegated))
+                    &&row.child_task_id.as_deref().is_none_or(|id|valid_id(id)&&row.coordinator_conversation_id.as_deref()!=Some(id))
+                    &&row.todo_id.is_some()==todo&&row.todo_status.is_some()==todo
+                    &&row.coordinator_owner.is_some()==(kind==K::CoordinatorTodoStatus)
+                    &&(kind!=K::CoordinatorTodoAdded||row.todo_status==Some(ResearchTodoStatus::Pending as i32))
+            }else{valid_id(&row.task_id)&&row.coordinator_conversation_id.is_none()&&row.child_task_id.is_none()&&row.coordinator_owner.is_none()};
+            let valid=row.sequence>previous&&row.sequence<=high&&row.time_ms>0&&main_valid
                 &&[row.attempt_id.as_deref(),row.parent_task_id.as_deref(),row.parent_attempt_id.as_deref(),row.todo_id.as_deref()].into_iter().flatten().all(valid_id)
                 &&ResearchProgressEventKind::try_from(row.kind).is_ok_and(|k|k!=ResearchProgressEventKind::Unspecified)
                 &&row.task_status.is_none_or(|status|ResearchTaskStatus::try_from(status).is_ok_and(|s|s!=ResearchTaskStatus::Unspecified))
                 &&row.todo_status.is_none_or(|status|ResearchTodoStatus::try_from(status).is_ok_and(|s|s!=ResearchTodoStatus::Unspecified));
             previous=row.sequence;valid
         });
-        if v.scope.as_ref()!=Some(&scope)||v.after_sequence!=after_sequence||v.high_water_sequence!=high
+        if v.scope.as_ref()!=Some(&scope)||v.after_sequence!=after_sequence||v.high_water_sequence!=high||v.include_coordinator_events!=include_coordinator_events
             ||v.discarded_through>high||v.history_gap!=(after_sequence<v.discarded_through)||v.events.len()>limit as usize||!rows_valid
             ||v.next_after_sequence.is_some_and(|n|n!=previous||v.events.len()!=limit as usize||n>=high){
             return self.unexpected();

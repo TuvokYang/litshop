@@ -180,14 +180,26 @@ function validateRecoveryStatus(status:RecoveryStatus,target:RecoveryTarget){
   return status;
 }
 const exactBytes=(a:Uint8Array,b:Uint8Array)=>Buffer.from(a).equals(Buffer.from(b));
-function validateProgressEventsPage(page:ResearchProgressEventsPage,scopeWire:Uint8Array,after:bigint,high:bigint,limit:number){
-  demand(page.scope&&exactBytes(scopeWire,toBinary(ResearchProgressScopeSchema,page.scope))&&page.afterSequence===after&&page.highWaterSequence===high&&page.discardedThrough>=0n&&page.discardedThrough<=high&&page.historyGap===(after<page.discardedThrough)&&page.events.length<=limit,'Invalid research progress event scope/watermark');
+function validateProgressEventsPage(page:ResearchProgressEventsPage,scopeWire:Uint8Array,after:bigint,high:bigint,limit:number,includeCoordinator:boolean){
+  demand(page.scope&&page.includeCoordinatorEvents===includeCoordinator&&exactBytes(scopeWire,toBinary(ResearchProgressScopeSchema,page.scope))&&page.afterSequence===after&&page.highWaterSequence===high&&page.discardedThrough>=0n&&page.discardedThrough<=high&&page.historyGap===(after<page.discardedThrough)&&page.events.length<=limit,'Invalid research progress event scope/watermark');
   let prior=after>page.discardedThrough?after:page.discardedThrough;
   const K=ResearchProgressEventKind;
   for(const row of page.events){
     const kind=row.kind;
-    demand(row.sequence>prior&&row.sequence<=high&&row.timeMs>0n&&row.timeMs<=MAX_ID&&canonicalUuid(row.taskId),'Invalid research progress event identity');
+    demand(row.sequence>prior&&row.sequence<=high&&row.timeMs>0n&&row.timeMs<=MAX_ID,'Invalid research progress event identity');
     prior=row.sequence;
+    const main=[K.COORDINATOR_RESERVED,K.COORDINATOR_ACTIVATED,K.COORDINATOR_TITLE,K.COORDINATOR_SUMMARY,K.COORDINATOR_TODO_ADDED,K.COORDINATOR_TODO_STATUS,K.COORDINATOR_DELEGATED,K.COORDINATOR_CLOSED,K.COORDINATOR_RECOVERED].includes(kind);
+    if(main){
+      const todo=[K.COORDINATOR_TODO_ADDED,K.COORDINATOR_TODO_STATUS].includes(kind);
+      const delegate=kind===K.COORDINATOR_DELEGATED;
+      demand(includeCoordinator&&row.taskId===''&&row.coordinatorConversationId!==undefined&&canonicalUuid(row.coordinatorConversationId)
+        &&row.attemptId===undefined&&row.parentTaskId===undefined&&row.parentAttemptId===undefined&&row.taskStatus===undefined
+        &&(row.childTaskId!==undefined)===delegate&&(!delegate||canonicalUuid(row.childTaskId!)&&row.childTaskId!==row.coordinatorConversationId)
+        &&(row.todoId!==undefined)===todo&&(row.todoStatus!==undefined)===todo&&(!todo||canonicalUuid(row.todoId!)&&[ResearchTodoStatus.PENDING,ResearchTodoStatus.RUNNING,ResearchTodoStatus.DONE,ResearchTodoStatus.INVALIDATED].includes(row.todoStatus!))
+        &&(row.coordinatorOwner!==undefined)===(kind===K.COORDINATOR_TODO_STATUS)&&(kind!==K.COORDINATOR_TODO_ADDED||row.todoStatus===ResearchTodoStatus.PENDING),'Malformed structural Coordinator event');
+      continue;
+    }
+    demand(canonicalUuid(row.taskId)&&row.coordinatorConversationId===undefined&&row.childTaskId===undefined&&row.coordinatorOwner===undefined,'Invalid child event identity');
     for(const id of [row.attemptId,row.parentTaskId,row.parentAttemptId,row.todoId])demand(id===undefined||canonicalUuid(id),'Invalid event target');
     const delegated=kind===K.TASK_DELEGATED,todo=[K.TODO_ADDED,K.TODO_STATUS,K.TODO_RENAMED].includes(kind);
     const attempt=[K.TASK_CLAIMED,K.TASK_RUNNING,K.TASK_FINISHED,K.TASK_RECOVERED,K.LIFECYCLE].includes(kind);
@@ -310,7 +322,7 @@ export class ApplicationClient {
       const c = r.value;
       demand(c.protocolVersion === 1 && c.libraryRead && !c.eventSubscription && !c.workspaceBridge && !c.agentRuntimeBridge && c.maxFrameBytes === MAX_FRAME && c.maxPage === 64, 'Unsupported application daemon capabilities');
       demand(scope.metadataWrites===true ? c.mutation && c.committedEventPoll && opaque(c.ownerSession) : !c.mutation && !c.committedEventPoll && !c.ownerSession && !c.metadataRecovery, 'Writer capability differs from exact owner-reviewed connection');
-      demand((!c.researchProgressEvents||c.researchProgress)&&(!c.researchCoordinatorProgress||c.researchProgress),'Unsupported research progress event capability');
+      demand((!c.researchProgressEvents||c.researchProgress)&&(!c.researchCoordinatorProgress||c.researchProgress)&&(!c.researchProgressCoordinatorEvents||c.researchProgressEvents&&c.researchCoordinatorProgress),'Unsupported research progress event capability');
       demand(c.researchProgress?c.researchRead&&!!scope.researchBase&&canonicalUuid(c.researchProgressSession)&&c.researchProgressMaxViews>0&&c.researchProgressMaxViews<=2&&c.researchProgressMaxPage>0&&c.researchProgressMaxPage<=32&&c.researchProgressIdleMs>0&&c.researchProgressIdleMs<=300000:!c.researchProgressSession&&!c.researchProgressMaxViews&&!c.researchProgressMaxPage&&!c.researchProgressIdleMs,'Unsupported research progress capability');
       client.caps = c;client.writerSession=scope.metadataWrites===true?c.ownerSession:undefined;
       return client;
@@ -322,6 +334,7 @@ export class ApplicationClient {
   get canRecover(){return this.canWrite&&!!this.caps?.metadataRecovery;}
   get canReadProgress(){return !this.closed&&!!this.caps?.researchProgress;}
   get canReadCoordinatorProgress(){return this.canReadProgress&&!!this.caps?.researchCoordinatorProgress;}
+  get canReadCoordinatorEvents(){return this.canReadProgressEvents&&this.canReadCoordinatorProgress&&!!this.caps?.researchProgressCoordinatorEvents;}
   get canReadProgressEvents(){return this.canReadProgress&&!!this.caps?.researchProgressEvents;}
   onClose(callback: () => void) { void this.exited.then(callback); }
   async list(after?: ItemCursor, signal?: AbortSignal) {
@@ -517,15 +530,16 @@ export class ApplicationClient {
    * Caller advances the high-water mark only when nextAfterSequence is absent.
    * historyGap requires a new nonanimated baseline, never a replay.
    */
-  async readResearchProgressEvents(header:ResearchProgressHeader,afterSequence:bigint,limit?:number):Promise<ResearchProgressEventsPage>{
+  async readResearchProgressEvents(header:ResearchProgressHeader,afterSequence:bigint,limit?:number,includeCoordinator=this.canReadCoordinatorEvents):Promise<ResearchProgressEventsPage>{
     const caps=this.requireProgress(),scope=header.scope,held=scope?this.progressViews.get(scope.viewId):undefined;
     demand(this.canReadProgressEvents&&held&&held.header===header&&scope&&!held.busy&&exactBytes(held.headerWire,toBinary(ResearchProgressHeaderSchema,header))&&exactBytes(held.scopeWire,toBinary(ResearchProgressScopeSchema,scope)),'Research progress event view unavailable, changed or busy');
+    demand(!includeCoordinator||this.canReadCoordinatorEvents,'Coordinator event capability unavailable');
     const high=held.scope.scheduleRevision??0n,extent=limit??caps.researchProgressMaxPage;
     demand(typeof afterSequence==='bigint'&&afterSequence>=0n&&afterSequence<=high&&Number.isInteger(extent)&&extent>=1&&extent<=caps.researchProgressMaxPage,'Invalid research progress event watermark or limit');
     held.busy=true;
     try{
-      const page=this.expected(await this.request({case:'readResearchProgressEvents',value:{progressSession:caps.researchProgressSession,scope:held.scope,afterSequence,limit:extent}}),'researchProgressEventsPage');
-      validateProgressEventsPage(page,held.scopeWire,afterSequence,high,extent);
+      const page=this.expected(await this.request({case:'readResearchProgressEvents',value:{progressSession:caps.researchProgressSession,scope:held.scope,afterSequence,limit:extent,includeCoordinatorEvents:includeCoordinator}}),'researchProgressEventsPage');
+      validateProgressEventsPage(page,held.scopeWire,afterSequence,high,extent,includeCoordinator);
       return page;
     }catch(e){
       if(e instanceof RpcProblem&&e.code===-32031)throw new RpcProblem('Research progress changed or expired; refresh to open a new snapshot.',e.code);

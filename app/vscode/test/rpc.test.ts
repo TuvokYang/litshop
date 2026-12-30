@@ -1,5 +1,5 @@
 import { test } from 'node:test';
-import {CoordinatorPageKind,CoordinatorRecordedPhase} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
+import {CoordinatorPageKind,CoordinatorRecordedPhase,ResearchProgressEventKind} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, readFile, rm, realpath } from 'node:fs/promises';
 import path from 'node:path';
@@ -408,6 +408,28 @@ test('RPC76 synthetic self-delegation is rejected', {skip:process.platform==='wi
       await assert.rejects(c.readCoordinatorProgress(view,CoordinatorPageKind.DELEGATIONS),/Invalid Coordinator delegation provenance/);
       assert(c.isClosed);
     }finally{await c.dispose();}
+  });
+});
+test('RPC75 expanded Coordinator event opt-in and legacy stream', {skip:process.platform==='win32'},async()=>{
+  await fixture('progress-coordinator-events',async scope=>{
+    const c=await ApplicationClient.connect(scope,noPdf);
+    try{
+      assert(c.canReadCoordinatorEvents);const view=await c.openResearchProgress((await c.studies()).projects[0]);
+      const legacy=await c.readResearchProgressEvents(view,0n,3,false);assert(!legacy.includeCoordinatorEvents);assert.equal(legacy.events.length,0);
+      const first=await c.readResearchProgressEvents(view,0n,2);assert(first.includeCoordinatorEvents);assert.equal(first.nextAfterSequence,11n);
+      assert.equal(first.events[0].kind,ResearchProgressEventKind.COORDINATOR_RESERVED);assert.equal(first.events[0].taskId,'');
+      assert.equal(first.events[1].coordinatorOwner,true);
+      const next=await c.readResearchProgressEvents(view,first.nextAfterSequence!,2);
+      assert.equal(next.events[0].kind,ResearchProgressEventKind.COORDINATOR_DELEGATED);assert.notEqual(next.events[0].childTaskId,next.events[0].coordinatorConversationId);
+      await c.releaseResearchProgress(view);
+    }finally{await c.dispose();}
+  });
+});
+test('RPC75 expanded Coordinator structural self-delegation rejected', {skip:process.platform==='win32'},async()=>{
+  await fixture('progress-coordinator-events-bad',async scope=>{
+    const c=await ApplicationClient.connect(scope,noPdf);
+    try{const view=await c.openResearchProgress((await c.studies()).projects[0]);await assert.rejects(c.readResearchProgressEvents(view,0n,3),/Malformed structural Coordinator event/);assert(c.isClosed);}
+    finally{await c.dispose();}
   });
 });
 const progressDaemon=process.env.LITSHOP_TEST_PROGRESS_DAEMON,progressLibrary=process.env.LITSHOP_TEST_PROGRESS_LIBRARY,progressResearch=process.env.LITSHOP_TEST_PROGRESS_RESEARCH,progressProjectId=process.env.LITSHOP_TEST_PROGRESS_PROJECT_ID;

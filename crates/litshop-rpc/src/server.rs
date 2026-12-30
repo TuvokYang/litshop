@@ -151,6 +151,7 @@ impl ReadScope {
             research_progress: self.progress.is_some(),
             research_progress_events:self.progress.is_some(),
             research_coordinator_progress:self.progress.is_some(),
+            research_progress_coordinator_events:self.progress.is_some(),
             research_progress_session: self.progress.as_ref().map(|p|p.session().to_owned()).unwrap_or_default(),
             research_progress_max_views: self.progress.as_ref().map(|_|crate::progress::MAX_VIEWS).unwrap_or(0),
             research_progress_max_page: self.progress.as_ref().map(|_|crate::progress::MAX_PROGRESS_PAGE).unwrap_or(0),

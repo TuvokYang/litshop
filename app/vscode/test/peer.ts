@@ -17,7 +17,7 @@ const reply=(case_: string,value:object,forcedId=id)=>{
 };
 const owner='e0f8d148-203a-4077-8f65-0e7b652e5315';
 let activeWriter=writer;
-const cap=()=>reply('capabilities',{protocolVersion:1,libraryRead:true,researchRead:research,...(research&&mode.startsWith('progress')&&mode!=='progress-legacy'?{researchProgress:true,researchProgressSession:progressSession,researchProgressMaxViews:2,researchProgressMaxPage:32,researchProgressIdleMs:300000,researchProgressEvents:mode.startsWith("progress-events"),researchCoordinatorProgress:mode.startsWith("progress-coordinator")}:{}),maxFrameBytes:512*1024,maxPage:64,hostPdfPreview:PreviewAvailability.UNSUPPORTED,...((activeWriter&&mode!=='writer-denied')||mode==='unsolicited-writer'?{mutation:true,committedEventPoll:true,ownerSession:owner,metadataRecovery:mode.startsWith('recovery')&&mode!=='recovery-legacy'}:{})});
+const cap=()=>reply('capabilities',{protocolVersion:1,libraryRead:true,researchRead:research,...(research&&mode.startsWith('progress')&&mode!=='progress-legacy'?{researchProgress:true,researchProgressSession:progressSession,researchProgressMaxViews:2,researchProgressMaxPage:32,researchProgressIdleMs:300000,researchProgressEvents:mode.startsWith("progress-events")||mode.startsWith("progress-coordinator-events"),researchCoordinatorProgress:mode.startsWith("progress-coordinator"),researchProgressCoordinatorEvents:mode.startsWith("progress-coordinator-events")}:{}),maxFrameBytes:512*1024,maxPage:64,hostPdfPreview:PreviewAvailability.UNSUPPORTED,...((activeWriter&&mode!=='writer-denied')||mode==='unsolicited-writer'?{mutation:true,committedEventPoll:true,ownerSession:owner,metadataRecovery:mode.startsWith('recovery')&&mode!=='recovery-legacy'}:{})});
 let pending:any;let recoveryPending:any;let recoveryStatus:any;let saved:any;let seq=0n;const epoch='4a2c5014-6277-4506-8c92-fbd5ac47b082';const sha='1'.repeat(64);
 const fixedItem={id:'00000000-0000-0000-0000-000000000001',title:'Synthetic item',revision:7n};
 const editable={title:fixedItem.title,creators:['Synthetic author'],tags:[],collections:[]};
@@ -81,6 +81,17 @@ const decoder=new FrameDecoder(frame=>{
   }
   if(method.case==='readResearchProgressEvents'){
     const v=method.value;
+    if(mode.startsWith('progress-coordinator-events')){
+      if(!progressOpen||v.progressSession!==progressSession||v.scope?.viewId!==scope.viewId||v.scope.scheduleSha256!==scope.scheduleSha256)process.exit(124);
+      const main='00000000-0000-0000-0000-000000000099';
+      const rows=[{sequence:10n,timeMs:1700000001000n,kind:ResearchProgressEventKind.COORDINATOR_RESERVED,taskId:'',coordinatorConversationId:main},
+        {sequence:11n,timeMs:1700000002000n,kind:ResearchProgressEventKind.COORDINATOR_TODO_STATUS,taskId:'',coordinatorConversationId:main,todoId:'00000000-0000-0000-0000-000000000098',todoStatus:ResearchTodoStatus.DONE,coordinatorOwner:true},
+        {sequence:12n,timeMs:1700000003000n,kind:ResearchProgressEventKind.COORDINATOR_DELEGATED,taskId:'',coordinatorConversationId:main,childTaskId:mode.endsWith('bad')?main:taskB}];
+      const remaining=v.includeCoordinatorEvents?rows.filter(r=>r.sequence>v.afterSequence):[];
+      const page=remaining.slice(0,v.limit);
+      reply('researchProgressEventsPage',{scope,afterSequence:v.afterSequence,highWaterSequence:12n,discardedThrough:0n,historyGap:false,events:page,
+        nextAfterSequence:remaining.length>page.length?page.at(-1)?.sequence:undefined,includeCoordinatorEvents:v.includeCoordinatorEvents});return;
+    }
     if(!progressOpen||!mode.startsWith('progress-events')||v.progressSession!==progressSession||v.scope?.viewId!==scope.viewId||v.scope.scheduleSha256!==scope.scheduleSha256||v.limit<1||v.limit>32||v.afterSequence>12n)process.exit(121);
     // Framed protocol-only synthetic peer; not real scheduler evidence.
     const todo='00000000-0000-0000-0000-000000000041';

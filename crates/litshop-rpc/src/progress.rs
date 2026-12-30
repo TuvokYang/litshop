@@ -199,10 +199,14 @@ fn progress_event(row:litshop_research::study_scheduler::ProgressEvent)->Researc
         K::TaskClaimed=>W::TaskClaimed,K::TaskRunning=>W::TaskRunning,K::TaskFinished=>W::TaskFinished,
         K::TaskCancelRequested=>W::TaskCancelRequested,K::TaskInvalidated=>W::TaskInvalidated,K::TaskRetried=>W::TaskRetried,
         K::TaskRecovered=>W::TaskRecovered,K::TodoAdded=>W::TodoAdded,K::TodoStatus=>W::TodoStatus,K::TodoRenamed=>W::TodoRenamed,K::Lifecycle=>W::Lifecycle,
+        K::CoordinatorReserved=>W::CoordinatorReserved,K::CoordinatorActivated=>W::CoordinatorActivated,
+        K::CoordinatorTitle=>W::CoordinatorTitle,K::CoordinatorSummary=>W::CoordinatorSummary,
+        K::CoordinatorTodoAdded=>W::CoordinatorTodoAdded,K::CoordinatorTodoStatus=>W::CoordinatorTodoStatus,
+        K::CoordinatorDelegated=>W::CoordinatorDelegated,K::CoordinatorClosed=>W::CoordinatorClosed,K::CoordinatorRecovered=>W::CoordinatorRecovered,
     };
     ResearchProgressEvent{sequence:row.sequence,time_ms:row.time_ms,kind:kind as i32,
         task_id:row.task_id,attempt_id:row.attempt_id,parent_task_id:row.parent_task_id,parent_attempt_id:row.parent_attempt_id,
-        todo_id:row.todo_id,task_status:row.task_status.map(task_status),todo_status:row.todo_status.map(todo_status)}
+        todo_id:row.todo_id,task_status:row.task_status.map(task_status),todo_status:row.todo_status.map(todo_status),coordinator_conversation_id:row.coordinator_conversation_id,child_task_id:row.child_task_id,coordinator_owner:row.coordinator_owner}
 }
 fn coordinator_role(r:&litshop_research::study_scheduler::AttemptRoleReceipt)->ResearchRoleReceipt{
     ResearchRoleReceipt{project_id:r.project_id.clone(),project_generation:r.project_generation,binding_id:r.binding_id.clone(),
@@ -305,10 +309,10 @@ impl ProgressViews{
         let current=||roots_current(library,studies,self.archive.as_ref());
         let entry=self.entries.get_mut(&scope.view_id).ok_or_else(stale)?;
         if entry.scope!=scope{return Err(stale());}
-        let p=entry.view.progress_events(&scope,req.after_sequence,req.limit as usize,&current).map_err(|_|stale())?;
+        let p=entry.view.progress_events_with_coordinator(&scope,req.after_sequence,req.limit as usize,req.include_coordinator_events,&current).map_err(|_|stale())?;
         let reply=ResearchProgressEventsPage{scope:Some(scope_to_wire(p.scope)),after_sequence:p.after_sequence,
             high_water_sequence:p.high_water_sequence,discarded_through:p.discarded_through,history_gap:p.history_gap,
-            events:p.rows.into_iter().map(progress_event).collect(),next_after_sequence:p.next_after_sequence};
+            events:p.rows.into_iter().map(progress_event).collect(),next_after_sequence:p.next_after_sequence,include_coordinator_events:req.include_coordinator_events};
         if reply.encoded_len()>domain::MAX_PROGRESS_PAGE_BYTES{return Err(RpcError::new(-32012,"Research progress event page exceeds wire budget"));}
         entry.touched=Instant::now();Ok(reply)
     }

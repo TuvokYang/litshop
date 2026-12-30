@@ -315,3 +315,47 @@ fn actual_native_coordinator_fixture_rpc76_positive_with_five_role_dependencies(
     c.release_research_progress(scope)?;
     Ok(())
 }
+
+#[test]
+#[ignore="requires actual successfully completed LITSHOP_COORDINATOR_FIXTURE_ROOT, read-only"]
+fn actual_coordinator_journal_rpc75_opt_in_structural_events_exact_and_legacy_safe()->Result<()>{
+    let root=PathBuf::from(std::env::var_os("LITSHOP_COORDINATOR_FIXTURE_ROOT").context("Missing exact successful fixture root")?);
+    assert!(root.is_absolute()&&root.file_name().and_then(|v|v.to_str()).is_some_and(|v|v.starts_with("litshop-coordinator-fixture-")));
+    let receipt:serde_json::Value=serde_json::from_slice(&std::fs::read(root.join("fixture.json"))?)?;
+    assert_eq!(receipt["actualLocalAcp"],true);assert_eq!(receipt["syntheticTestOnly"],true);
+    let main=receipt["mainConversationId"].as_str().unwrap();
+    let project=receipt["projectId"].as_str().unwrap();
+    let generation=receipt["projectGeneration"].as_u64().unwrap();
+    let mut options=SpawnOptions::new(daemon(),root.join("library"),"actual-coordinator-events");
+    options.research_base=Some(root.join("studies"));
+    let mut c=Client::connect(options)?;
+    assert!(c.capabilities().research_progress_coordinator_events);
+    let h=c.open_research_progress(project.into(),generation)?;let scope=h.scope.unwrap();
+    let mut after=0;let mut events=Vec::new();
+    loop{
+        let page=c.read_research_progress_events_selected(scope.clone(),after,2,true)?;
+        assert!(page.include_coordinator_events&&!page.history_gap);
+        let raw=String::from_utf8_lossy(&page.encode_to_vec()).into_owned();
+        for forbidden in ["实证协调","实际规划与委派","确认方案","Validate method",root.to_str().unwrap(),"call_sha256","session_epoch"]{assert!(!raw.contains(forbidden));}
+        events.extend(page.events);
+        match page.next_after_sequence{Some(next)=>{assert!(next>after);after=next},None=>break}
+    }
+    use ResearchProgressEventKind as K;
+    let kinds=events.iter().map(|e|K::try_from(e.kind).unwrap()).collect::<Vec<_>>();
+    assert_eq!(kinds,[K::CoordinatorReserved,K::CoordinatorActivated,K::CoordinatorTitle,K::CoordinatorSummary,
+        K::CoordinatorTodoAdded,K::CoordinatorTodoStatus,K::CoordinatorDelegated,K::CoordinatorDelegated,K::CoordinatorDelegated,
+        K::CoordinatorDelegated,K::CoordinatorDelegated,K::CoordinatorClosed]);
+    assert!(events.windows(2).all(|w|w[0].sequence<w[1].sequence));
+    assert!(events.iter().all(|e|e.task_id.is_empty()&&e.coordinator_conversation_id.as_deref()==Some(main)&&e.attempt_id.is_none()&&e.parent_task_id.is_none()));
+    let delegated=events.iter().filter_map(|e|e.child_task_id.clone()).collect::<std::collections::BTreeSet<_>>();
+    let expected=receipt["children"].as_array().unwrap().iter().map(|e|e["id"].as_str().unwrap().to_owned()).collect::<std::collections::BTreeSet<_>>();
+    assert_eq!(delegated,expected);assert_eq!(delegated.len(),5);
+    assert_eq!(events[5].coordinator_owner,Some(false));assert_eq!(events[5].todo_status,Some(ResearchTodoStatus::Done as i32));
+    // Older client without opt-in receives no unknown kinds; actual global
+    // journal head unchanged, even though this fixture only has main events.
+    let legacy=c.read_research_progress_events_selected(scope.clone(),0,32,false)?;
+    assert!(!legacy.include_coordinator_events&&legacy.events.is_empty());
+    assert_eq!(legacy.high_water_sequence,scope.schedule_revision.unwrap());
+    let repeated=c.read_research_progress_events_selected(scope.clone(),0,32,true)?;assert_eq!(repeated.events,events);
+    c.release_research_progress(scope)?;Ok(())
+}
