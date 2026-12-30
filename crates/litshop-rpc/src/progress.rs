@@ -1,0 +1,271 @@
+//! Read-only research projection adapter. A connection-owned registry holds
+//! only bounded frozen views of owner-approved local project roots. No
+//! path-bearing wire fields, Agent calls, mutation, or recovery side effects.
+use crate::{roots::RootBinding,*};
+use litshop_research::{
+    research_progress_service as domain,
+    study_project::{validate_disjoint, StudyAgentRole, StudyProject},
+    effective_work::WorkCoverage,
+    study_scheduler::{TaskStatus,TodoStatus,TaskAgentChoice},
+};
+use std::{collections::BTreeMap,time::{Duration,Instant},path::Path};
+use uuid::Uuid;
+use prost::Message;
+
+type WireResult<T>=std::result::Result<T,RpcError>;
+pub(crate) const MAX_VIEWS:u32=2;
+pub(crate) const MAX_PROGRESS_PAGE:u32=domain::MAX_PROGRESS_PAGE as u32;
+pub(crate) const IDLE_MS:u32=300_000;
+fn invalid()->RpcError{RpcError::new(-32602,"Invalid research progress parameters")}
+fn stale()->RpcError{RpcError::new(-32031,"Research progress unavailable or changed; release the view and refresh")}
+fn unavailable()->RpcError{RpcError::new(-32003,"Research root was not authorized at startup")}
+fn full()->RpcError{RpcError::new(-32032,"Release an existing research progress view first")}
+fn uuid(id:&str)->bool{Uuid::parse_str(id).is_ok_and(|u|u.get_version_num()==4&&u.to_string()==id)}
+fn sha(id:&str)->bool{id.len()==64&&id.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))}
+fn count(v:usize)->WireResult<u32>{u32::try_from(v).map_err(|_|RpcError::new(-32012,"Research progress representation exceeds limits"))}
+fn scope_from_wire(p:Option<ResearchProgressScope>)->WireResult<domain::ProgressScope>{
+    let p=p.ok_or_else(invalid)?;
+    let valid_stamp=match (&p.schedule_revision,&p.schedule_sha256){
+        (None,None)=>true,
+        (Some(rev),Some(hash))=>*rev>0&&sha(hash),
+        _=>false,
+    };
+    if !uuid(&p.view_id)||!uuid(&p.project_id)||p.project_generation==0||!valid_stamp{return Err(invalid());}
+    Ok(domain::ProgressScope{view_id:p.view_id,project_id:p.project_id,project_generation:p.project_generation,
+        schedule_revision:p.schedule_revision,schedule_sha256:p.schedule_sha256})
+}
+fn scope_to_wire(p:domain::ProgressScope)->ResearchProgressScope{
+    ResearchProgressScope{view_id:p.view_id,project_id:p.project_id,project_generation:p.project_generation,
+        schedule_revision:p.schedule_revision,schedule_sha256:p.schedule_sha256}
+}
+fn selection_from_wire(p:Option<ResearchProgressSelection>)->WireResult<domain::ProgressPageKind>{
+    use research_progress_selection::Kind;
+    match p.and_then(|p|p.kind){
+        Some(Kind::Tasks(_))=>Ok(domain::ProgressPageKind::Tasks),
+        Some(Kind::Todos(t)) if t.task_id.as_deref().is_none_or(uuid)=>Ok(domain::ProgressPageKind::Todos{task_id:t.task_id}),
+        Some(Kind::Attempts(t)) if uuid(&t.task_id)=>Ok(domain::ProgressPageKind::Attempts{task_id:t.task_id}),
+        _=>Err(invalid()),
+    }
+}
+fn selection_to_wire(p:domain::ProgressPageKind)->ResearchProgressSelection{
+    use research_progress_selection::Kind;
+    ResearchProgressSelection{kind:Some(match p{
+        domain::ProgressPageKind::Tasks=>Kind::Tasks(Empty{}),
+        domain::ProgressPageKind::Todos{task_id}=>Kind::Todos(ResearchTodosSelection{task_id}),
+        domain::ProgressPageKind::Attempts{task_id}=>Kind::Attempts(ResearchAttemptsSelection{task_id}),
+    })}
+}
+fn cursor_from_wire(p:ResearchProgressCursor)->WireResult<domain::ProgressCursor>{
+    if !uuid(&p.view_id)||p.next_offset==0{return Err(invalid());}
+    Ok(domain::ProgressCursor{view_id:p.view_id,kind:selection_from_wire(p.selection)?,next_offset:p.next_offset as usize})
+}
+fn cursor_to_wire(p:domain::ProgressCursor)->WireResult<ResearchProgressCursor>{
+    Ok(ResearchProgressCursor{view_id:p.view_id,selection:Some(selection_to_wire(p.kind)),next_offset:count(p.next_offset)?})
+}
+fn counts(p:domain::ProgressCounts)->WireResult<ResearchProgressCounts>{
+    Ok(ResearchProgressCounts{done:count(p.done)?,total:count(p.total)?})
+}
+fn archive(p:domain::ArchiveAvailability)->i32{
+    (match p{
+        domain::ArchiveAvailability::Available=>ResearchArchiveAvailability::Available,
+        domain::ArchiveAvailability::Missing=>ResearchArchiveAvailability::Missing,
+        domain::ArchiveAvailability::Unavailable=>ResearchArchiveAvailability::Unavailable,
+    }) as i32
+}
+fn header(p:domain::ProgressHeader)->WireResult<ResearchProgressHeader>{
+    Ok(ResearchProgressHeader{scope:Some(scope_to_wire(p.scope)),project_name:p.project_name,
+        schedule_initialized:p.schedule_initialized,schedule_title:p.schedule_title,
+        total_tasks:count(p.total_tasks)?,total_todos:count(p.total_todos)?,total_attempts:count(p.total_attempts)?,
+        task_progress:Some(counts(p.task_progress)?),todo_progress:Some(counts(p.todo_progress)?),
+        effective_work_archive:archive(p.effective_work_archive),telemetry_archive:archive(p.telemetry_archive),
+        transcript_text_available:p.transcript_text_available})
+}
+fn task_status(p:TaskStatus)->i32{
+    (match p{
+        TaskStatus::Pending=>ResearchTaskStatus::Pending,TaskStatus::Claimed=>ResearchTaskStatus::Claimed,
+        TaskStatus::Running=>ResearchTaskStatus::Running,TaskStatus::Succeeded=>ResearchTaskStatus::Succeeded,
+        TaskStatus::Failed=>ResearchTaskStatus::Failed,TaskStatus::Cancelled=>ResearchTaskStatus::Cancelled,
+        TaskStatus::Interrupted=>ResearchTaskStatus::Interrupted,TaskStatus::Invalidated=>ResearchTaskStatus::Invalidated,
+    }) as i32
+}
+fn todo_status(p:TodoStatus)->i32{
+    (match p{
+        TodoStatus::Pending=>ResearchTodoStatus::Pending,TodoStatus::Running=>ResearchTodoStatus::Running,
+        TodoStatus::Done=>ResearchTodoStatus::Done,TodoStatus::Invalidated=>ResearchTodoStatus::Invalidated,
+    }) as i32
+}
+fn role(p:StudyAgentRole)->i32{
+    (match p{
+        StudyAgentRole::Coordinator=>ResearchRole::Coordinator,StudyAgentRole::Executor=>ResearchRole::Executor,
+        StudyAgentRole::Verifier=>ResearchRole::Verifier,StudyAgentRole::Writer=>ResearchRole::Writer,
+        StudyAgentRole::Reviewer=>ResearchRole::Reviewer,StudyAgentRole::Custom=>ResearchRole::Custom,
+    }) as i32
+}
+fn choice(p:TaskAgentChoice)->ResearchAgentChoice{
+    ResearchAgentChoice{profile_id:p.profile_id,profile_revision:p.profile_revision,
+        binding:p.binding.map(|(id,revision)|ResearchRoleBinding{id,revision})}
+}
+fn agent(p:domain::AgentReceipt)->ResearchAgentReceipt{
+    ResearchAgentReceipt{profile_id:p.profile_id,profile_revision:p.profile_revision,profile_name:p.profile_name,
+        executable_sha256:p.executable_sha256,prompt_sha256:p.prompt_sha256,
+        role:p.role.map(|r|ResearchRoleReceipt{project_id:r.project_id,project_generation:r.project_generation,
+            binding_id:r.binding_id,binding_revision:r.binding_revision,role:role(r.role),name:r.name})}
+}
+fn times(t:domain::TaskTimes)->ResearchTaskTimes{
+    ResearchTaskTimes{created_ms:t.created_ms,updated_ms:t.updated_ms,attempt_count:t.attempt_count,
+        last_run:t.last_run,claimed_ms:t.claimed_ms,started_ms:t.started_ms,ended_ms:t.ended_ms,invalidated_ms:t.invalidated_ms}
+}
+fn work(p:domain::MeasuredWork)->ResearchMeasuredWork{
+    ResearchMeasuredWork{attempt_id:p.attempt_id,coverage:(match p.coverage{
+        WorkCoverage::Unknown=>ResearchWorkCoverage::Unknown,WorkCoverage::Partial=>ResearchWorkCoverage::Partial,
+    }) as i32,measured_ms:p.measured_ms,observed_intervals:p.observed_intervals as u64,
+        clock_epochs:p.clock_epochs as u64,agent_time_unknown:p.agent_time_unknown}
+}
+fn tool_counts(p:domain::ToolCounts)->ResearchToolCounts{
+    ResearchToolCounts{started:p.started,completed:p.completed,failed:p.failed,denied:p.denied,unresolved:p.unresolved}
+}
+fn turn(p:domain::RecordedTurnStatistics)->ResearchRecordedTurn{
+    use domain::{TokenBasis,TurnOutcome};
+    let stats=p.statistics;
+    ResearchRecordedTurn{attempt_id:p.attempt_id,session_epoch:p.session_epoch,turn:p.turn,telemetry_id:p.telemetry_id,
+        project_generation:p.project_generation,started_ms:p.started_ms,ended_ms:p.ended_ms,
+        outcome:(match p.outcome{
+            TurnOutcome::Completed=>ResearchTurnOutcome::Completed,TurnOutcome::Cancelled=>ResearchTurnOutcome::Cancelled,
+            TurnOutcome::Failed=>ResearchTurnOutcome::Failed,TurnOutcome::Interrupted=>ResearchTurnOutcome::Interrupted,
+        }) as i32,
+        statistics:Some(ResearchTurnStatistics{
+            tokens:Some(ResearchTokens{read:stats.tokens.read,write:stats.tokens.write,read_cache:stats.tokens.read_cache,
+                write_cache:stats.tokens.write_cache,input_total:stats.tokens.input_total}),
+            token_basis:(match stats.token_basis{
+                TokenBasis::ProviderTurn=>ResearchTokenBasis::ProviderTurn,
+                TokenBasis::ObservedModelCalls=>ResearchTokenBasis::ObservedModelCalls,
+                TokenBasis::LegacyResponseUnknownScope=>ResearchTokenBasis::LegacyResponseUnknownScope,
+                TokenBasis::Unreported=>ResearchTokenBasis::Unreported,
+            }) as i32,
+            observed_model_calls:stats.observed_model_calls as u64,
+            tools:Some(ResearchToolObservation{provider:Some(tool_counts(stats.tools.provider)),native:Some(tool_counts(stats.tools.native)),
+                rounds:stats.tools.rounds,truncated:stats.tools.truncated}),
+            elapsed_ms:stats.elapsed_ms,average_tps:stats.average_tps,max_tps:stats.max_tps,rpm:stats.rpm,cache_hit_percent:stats.cache_hit_percent,
+        })}
+}
+fn task(p:domain::TaskProjection)->WireResult<ResearchTaskProjection>{
+    Ok(ResearchTaskProjection{id:p.id,revision:p.revision,title:p.title,parent_id:p.parent_id,
+        dependencies:p.dependencies,blocked_by:p.blocked_by,status:task_status(p.status),result_usable:p.result_usable,
+        active_run:p.active_run,times:Some(times(p.times)),todo_progress:Some(counts(p.todo_progress)?),
+        assigned_agent:p.assigned_agent.map(choice),actual_attempt_agent:p.actual_attempt_agent.map(agent),
+        delegation:p.delegation.map(|d|ResearchDelegationReceipt{event_revision:d.event_revision,parent_task_id:d.parent_task_id,parent_attempt_id:d.parent_attempt_id}),
+        effective_work:p.effective_work.map(work),latest_recorded_turn:p.latest_recorded_turn.map(turn)})
+}
+fn todo(p:domain::TodoProjection)->ResearchTodoProjection{
+    ResearchTodoProjection{id:p.id,task_id:p.task_id,title:p.title,revision:p.revision,status:todo_status(p.status),
+        created_ms:p.created_ms,updated_ms:p.updated_ms,started_ms:p.started_ms,ended_ms:p.ended_ms,
+        invalidated_ms:p.invalidated_ms,invalidated_reason:p.invalidated_reason,effective_work:p.effective_work.map(work)}
+}
+fn attempt(p:domain::AttemptProjection)->ResearchAttemptProjection{
+    ResearchAttemptProjection{task_id:p.task_id,attempt_id:p.attempt_id,claim_revision:p.claim_revision,status:task_status(p.status),
+        claimed_ms:p.claimed_ms,started_ms:p.started_ms,ended_ms:p.ended_ms,actual_agent:p.actual_agent.map(agent),
+        effective_work:p.effective_work.map(work),latest_recorded_turn:p.latest_recorded_turn.map(turn)}
+}
+fn page(p:domain::ProgressPage)->WireResult<ResearchProgressPage>{
+    use research_progress_page::Rows;
+    let rows=match p.rows{
+        domain::ProgressRows::Tasks(rows)=>Rows::Tasks(ResearchTaskRows{rows:rows.into_iter().map(task).collect::<WireResult<_>>()?}),
+        domain::ProgressRows::Todos(rows)=>Rows::Todos(ResearchTodoRows{rows:rows.into_iter().map(todo).collect()}),
+        domain::ProgressRows::Attempts(rows)=>Rows::Attempts(ResearchAttemptRows{rows:rows.into_iter().map(attempt).collect()}),
+    };
+    Ok(ResearchProgressPage{scope:Some(scope_to_wire(p.scope)),rows:Some(rows),total:count(p.total)?,
+        next:p.next.map(cursor_to_wire).transpose()?})
+}
+struct Entry{
+    scope:domain::ProgressScope,
+    view:domain::ResearchProgressView,
+    touched:Instant,
+}
+/// Local connection lifetime only. Expiry is checked before dispatch, and
+/// release discards the exact opaque view (even when its journal is stale).
+pub(crate) struct ProgressViews{
+    session:String,
+    archive:Option<RootBinding>,
+    entries:BTreeMap<String,Entry>,
+}
+fn roots_current(library:&RootBinding,studies:&RootBinding,archive:Option<&RootBinding>)->bool{
+    library.verify_projection().is_ok()&&studies.verify().is_ok()&&
+        validate_disjoint(studies.path(),library.path()).is_ok()&&archive.is_none_or(|a|a.verify().is_ok())
+}
+impl ProgressViews{
+    pub(crate) fn new()->Self{Self{session:Uuid::new_v4().to_string(),archive:None,entries:BTreeMap::new()}}
+    pub(crate) fn session(&self)->&str{&self.session}
+    pub(crate) fn bind_archive(&mut self,base:&Path,library:&RootBinding,studies:&RootBinding)->anyhow::Result<()>{
+        anyhow::ensure!(self.entries.is_empty()&&self.archive.is_none(),"Archive root can only be reviewed at startup");
+        // Missing base means no archive evidence, not an attempt to create it.
+        // An existing symlink/reparse/overlapping directory remains rejected.
+        anyhow::ensure!(base.is_absolute(),"Explicit absolute archive base required");
+        match std::fs::symlink_metadata(base){
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(()),
+            Err(e)=>return Err(e.into()),
+            Ok(_)=>{}
+        }
+        let archive=RootBinding::open(base)?;
+        validate_disjoint(archive.path(),library.path())?;
+        validate_disjoint(archive.path(),studies.path())?;
+        self.archive=Some(archive);
+        Ok(())
+    }
+    pub(crate) fn prune(&mut self){
+        self.entries.retain(|_,v|v.touched.elapsed()<Duration::from_millis(IDLE_MS.into()));
+    }
+    fn authorize(&mut self,session:&str)->WireResult<()>{
+        self.prune();
+        if session!=self.session{return Err(stale());}
+        Ok(())
+    }
+    pub(crate) fn open(&mut self,library:&RootBinding,studies:Option<&RootBinding>,req:OpenResearchProgress)->WireResult<ResearchProgressHeader>{
+        self.authorize(&req.progress_session)?;
+        let studies=studies.ok_or_else(unavailable)?;
+        if !uuid(&req.project_id)||req.expected_project_generation==0{return Err(invalid());}
+        if self.entries.len()>=MAX_VIEWS as usize{return Err(full());}
+        let current=||roots_current(library,studies,self.archive.as_ref());
+        if !current(){return Err(stale());}
+        // UUID is the only remote selection. Resolve immediately beneath
+        // the reviewed study base; forbid link/reparse aliases and rebound roots.
+        let path=studies.path().join(&req.project_id);
+        let selected=RootBinding::open(&path).map_err(|_|stale())?;
+        if selected.path()!=path{return Err(stale());}
+        let project=StudyProject::open(selected.path(),library.path()).map_err(|_|stale())?;
+        let view=domain::ResearchProgressView::open_reviewed_archive(&project,&req.project_id,req.expected_project_generation,
+            self.archive.as_ref().map(RootBinding::path),&||current()&&selected.verify().is_ok()).map_err(|_|stale())?;
+        let h=view.header(&||current()&&selected.verify().is_ok()).map_err(|_|stale())?;
+        let scope=h.scope.clone();let h=header(h)?;
+        // Retain only after exact view/projection is safe to represent.
+        if self.entries.contains_key(&scope.view_id){return Err(stale());}
+        self.entries.insert(scope.view_id.clone(),Entry{scope,view,touched:Instant::now()});
+        Ok(h)
+    }
+    pub(crate) fn read_page(&mut self,library:&RootBinding,studies:Option<&RootBinding>,req:ReadResearchProgressPage)->WireResult<ResearchProgressPage>{
+        self.authorize(&req.progress_session)?;
+        let studies=studies.ok_or_else(unavailable)?;
+        if !(1..=MAX_PROGRESS_PAGE).contains(&req.limit){return Err(invalid());}
+        let scope=scope_from_wire(req.scope)?;
+        let kind=selection_from_wire(req.selection)?;
+        let cursor=req.cursor.map(cursor_from_wire).transpose()?;
+        if cursor.as_ref().is_some_and(|c|c.view_id!=scope.view_id||c.kind!=kind){return Err(invalid());}
+        let current=||roots_current(library,studies,self.archive.as_ref());
+        let entry=self.entries.get_mut(&scope.view_id).ok_or_else(stale)?;
+        if scope!=entry.scope{return Err(stale());}
+        let p=entry.view.page(domain::ProgressPageRequest{scope,kind,cursor,limit:req.limit as usize},&current).map_err(|_|stale())?;
+        let reply=page(p)?;
+        if reply.encoded_len()>domain::MAX_PROGRESS_PAGE_BYTES{
+            return Err(RpcError::new(-32012,"Research progress page exceeds wire budget; request fewer rows"));
+        }
+        entry.touched=Instant::now();
+        Ok(reply)
+    }
+    pub(crate) fn release(&mut self,req:ReleaseResearchProgress)->WireResult<Empty>{
+        self.authorize(&req.progress_session)?;
+        let scope=scope_from_wire(req.scope)?;
+        if self.entries.get(&scope.view_id).is_none_or(|v|v.scope!=scope){return Err(stale());}
+        // No filesystem action, writer release, or hidden project mutation.
+        self.entries.remove(&scope.view_id);
+        Ok(Empty{})
+    }
+}

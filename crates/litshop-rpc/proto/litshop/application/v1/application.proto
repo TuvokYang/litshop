@@ -39,6 +39,13 @@ message Capabilities {
   string owner_session = 11;
   bool committed_event_poll = 12;
   bool metadata_recovery = 13;
+  // Additive read-only progress capability, independent of metadata writer.
+  // Session epoch is present only for an owner-authorized research root.
+  bool research_progress = 70;
+  string research_progress_session = 71;
+  uint32 research_progress_max_views = 72;
+  uint32 research_progress_max_page = 73;
+  uint32 research_progress_idle_ms = 74;
 }
 message HostCapabilities {
   bool preview_capability = 1;
@@ -96,6 +103,9 @@ message ApplicationRequest {
     InspectMetadataRecovery inspect_metadata_recovery = 13;
     ReviewMetadataRecovery review_metadata_recovery = 14;
     CommitMetadataRecovery commit_metadata_recovery = 15;
+    OpenResearchProgress open_research_progress = 70;
+    ReadResearchProgressPage read_research_progress_page = 71;
+    ReleaseResearchProgress release_research_progress = 72;
   }
 }
 message ApplicationResponse {
@@ -113,6 +123,8 @@ message ApplicationResponse {
     RecoveryStatus recovery_status = 11;
     RecoveryReview recovery_review = 12;
     RecoveryOutcome recovery_outcome = 13;
+    ResearchProgressHeader research_progress_opened = 70;
+    ResearchProgressPage research_progress_page = 71;
   }
 }
 
@@ -248,6 +260,260 @@ message CommitMetadataRecovery {
 message RecoveryOutcome {
   RecoveryStatus status = 1;
   MutationReceipt receipt = 2; // Committed only when this recovery publishes a new revision
+}
+
+// Owner-facing progress projection. No arbitrary root or workspace paths,
+// mutation, agent execution, transcript bodies, prompts, raw journal payload,
+// or provider authority. Exact server-owned view, project generation and
+// journal revision/hash. A new head requires a fresh Open; never rebind a
+// page cursor. Idle views expire, and release is explicit (completed reply).
+message OpenResearchProgress {
+  string progress_session = 1;
+  string project_id = 2;
+  uint64 expected_project_generation = 3;
+}
+message ResearchProgressScope {
+  string view_id = 1;
+  string project_id = 2;
+  uint64 project_generation = 3;
+  optional uint64 schedule_revision = 4;
+  optional string schedule_sha256 = 5; // both absent iff never initialized
+}
+message ResearchProgressCounts { uint32 done = 1; uint32 total = 2; }
+enum ResearchArchiveAvailability {
+  RESEARCH_ARCHIVE_AVAILABILITY_UNSPECIFIED = 0;
+  RESEARCH_ARCHIVE_AVAILABILITY_AVAILABLE = 1;
+  RESEARCH_ARCHIVE_AVAILABILITY_MISSING = 2;
+  RESEARCH_ARCHIVE_AVAILABILITY_UNAVAILABLE = 3;
+}
+message ResearchProgressHeader {
+  ResearchProgressScope scope = 1;
+  string project_name = 2;
+  bool schedule_initialized = 3;
+  optional string schedule_title = 4;
+  uint32 total_tasks = 5;
+  uint32 total_todos = 6;
+  uint32 total_attempts = 7;
+  ResearchProgressCounts task_progress = 8;
+  ResearchProgressCounts todo_progress = 9;
+  ResearchArchiveAvailability effective_work_archive = 10;
+  ResearchArchiveAvailability telemetry_archive = 11;
+  bool transcript_text_available = 12; // false in this slice; never synthesize transcript
+}
+message ResearchTodosSelection { optional string task_id = 1; } // absent: shared TODO
+message ResearchAttemptsSelection { string task_id = 1; }
+message ResearchProgressSelection {
+  oneof kind {
+    Empty tasks = 1;
+    ResearchTodosSelection todos = 2;
+    ResearchAttemptsSelection attempts = 3;
+  }
+}
+message ResearchProgressCursor {
+  string view_id = 1;
+  ResearchProgressSelection selection = 2;
+  uint32 next_offset = 3;
+}
+message ReadResearchProgressPage {
+  string progress_session = 1;
+  ResearchProgressScope scope = 2;
+  ResearchProgressSelection selection = 3;
+  ResearchProgressCursor cursor = 4;
+  uint32 limit = 5;
+}
+message ReleaseResearchProgress {
+  string progress_session = 1;
+  ResearchProgressScope scope = 2;
+}
+enum ResearchTaskStatus {
+  RESEARCH_TASK_STATUS_UNSPECIFIED = 0;
+  RESEARCH_TASK_STATUS_PENDING = 1;
+  RESEARCH_TASK_STATUS_CLAIMED = 2;
+  RESEARCH_TASK_STATUS_RUNNING = 3;
+  RESEARCH_TASK_STATUS_SUCCEEDED = 4;
+  RESEARCH_TASK_STATUS_FAILED = 5;
+  RESEARCH_TASK_STATUS_CANCELLED = 6;
+  RESEARCH_TASK_STATUS_INTERRUPTED = 7;
+  RESEARCH_TASK_STATUS_INVALIDATED = 8;
+}
+enum ResearchTodoStatus {
+  RESEARCH_TODO_STATUS_UNSPECIFIED = 0;
+  RESEARCH_TODO_STATUS_PENDING = 1;
+  RESEARCH_TODO_STATUS_RUNNING = 2;
+  RESEARCH_TODO_STATUS_DONE = 3;
+  RESEARCH_TODO_STATUS_INVALIDATED = 4;
+}
+enum ResearchRole {
+  RESEARCH_ROLE_UNSPECIFIED = 0;
+  RESEARCH_ROLE_COORDINATOR = 1;
+  RESEARCH_ROLE_EXECUTOR = 2;
+  RESEARCH_ROLE_VERIFIER = 3;
+  RESEARCH_ROLE_WRITER = 4;
+  RESEARCH_ROLE_REVIEWER = 5;
+  RESEARCH_ROLE_CUSTOM = 6;
+}
+message ResearchRoleBinding { string id = 1; uint64 revision = 2; }
+message ResearchAgentChoice {
+  string profile_id = 1;
+  uint64 profile_revision = 2;
+  ResearchRoleBinding binding = 3; // assignment, not actual launch or grant
+}
+message ResearchRoleReceipt {
+  string project_id = 1;
+  uint64 project_generation = 2;
+  string binding_id = 3;
+  uint64 binding_revision = 4;
+  ResearchRole role = 5;
+  string name = 6;
+}
+message ResearchAgentReceipt {
+  string profile_id = 1;
+  uint64 profile_revision = 2;
+  string profile_name = 3;
+  string executable_sha256 = 4;
+  string prompt_sha256 = 5;
+  ResearchRoleReceipt role = 6; // only when observed in actual attempt receipt
+}
+message ResearchDelegationReceipt {
+  uint64 event_revision = 1;
+  string parent_task_id = 2;
+  string parent_attempt_id = 3;
+}
+message ResearchTaskTimes {
+  uint64 created_ms = 1;
+  uint64 updated_ms = 2;
+  uint64 attempt_count = 3;
+  optional string last_run = 4;
+  optional uint64 claimed_ms = 5;
+  optional uint64 started_ms = 6;
+  optional uint64 ended_ms = 7;
+  optional uint64 invalidated_ms = 8;
+}
+enum ResearchWorkCoverage {
+  RESEARCH_WORK_COVERAGE_UNSPECIFIED = 0;
+  RESEARCH_WORK_COVERAGE_UNKNOWN = 1;
+  RESEARCH_WORK_COVERAGE_PARTIAL = 2;
+}
+message ResearchMeasuredWork {
+  string attempt_id = 1;
+  ResearchWorkCoverage coverage = 2;
+  optional uint64 measured_ms = 3; // measured union of local tools, not wall duration
+  uint64 observed_intervals = 4;
+  uint64 clock_epochs = 5;
+  bool agent_time_unknown = 6;
+}
+enum ResearchTurnOutcome {
+  RESEARCH_TURN_OUTCOME_UNSPECIFIED = 0;
+  RESEARCH_TURN_OUTCOME_COMPLETED = 1;
+  RESEARCH_TURN_OUTCOME_CANCELLED = 2;
+  RESEARCH_TURN_OUTCOME_FAILED = 3;
+  RESEARCH_TURN_OUTCOME_INTERRUPTED = 4;
+}
+enum ResearchTokenBasis {
+  RESEARCH_TOKEN_BASIS_UNSPECIFIED = 0;
+  RESEARCH_TOKEN_BASIS_PROVIDER_TURN = 1;
+  RESEARCH_TOKEN_BASIS_OBSERVED_MODEL_CALLS = 2;
+  RESEARCH_TOKEN_BASIS_LEGACY_RESPONSE_UNKNOWN_SCOPE = 3;
+  RESEARCH_TOKEN_BASIS_UNREPORTED = 4;
+}
+message ResearchTokens {
+  optional uint64 read = 1;
+  optional uint64 write = 2;
+  optional uint64 read_cache = 3;
+  optional uint64 write_cache = 4;
+  optional uint64 input_total = 5;
+}
+message ResearchToolCounts {
+  uint64 started = 1;
+  uint64 completed = 2;
+  uint64 failed = 3;
+  uint64 denied = 4;
+  uint64 unresolved = 5;
+}
+message ResearchToolObservation {
+  ResearchToolCounts provider = 1;
+  ResearchToolCounts native = 2;
+  optional uint64 rounds = 3;
+  bool truncated = 4;
+}
+message ResearchTurnStatistics {
+  ResearchTokens tokens = 1;
+  ResearchTokenBasis token_basis = 2;
+  uint64 observed_model_calls = 3;
+  ResearchToolObservation tools = 4;
+  uint64 elapsed_ms = 5; // physical turn wall duration, not effective work
+  optional double average_tps = 6;
+  optional double max_tps = 7;
+  optional double rpm = 8;
+  optional double cache_hit_percent = 9;
+}
+message ResearchRecordedTurn {
+  string attempt_id = 1;
+  string session_epoch = 2;
+  uint64 turn = 3;
+  string telemetry_id = 4;
+  uint64 project_generation = 5;
+  uint64 started_ms = 6;
+  uint64 ended_ms = 7;
+  ResearchTurnOutcome outcome = 8;
+  ResearchTurnStatistics statistics = 9; // latest linked physical turn, not total/live
+}
+message ResearchTaskProjection {
+  string id = 1;
+  uint64 revision = 2;
+  string title = 3;
+  optional string parent_id = 4;
+  repeated string dependencies = 5;
+  repeated string blocked_by = 6;
+  ResearchTaskStatus status = 7;
+  bool result_usable = 8;
+  optional string active_run = 9;
+  ResearchTaskTimes times = 10;
+  ResearchProgressCounts todo_progress = 11;
+  ResearchAgentChoice assigned_agent = 12;
+  ResearchAgentReceipt actual_attempt_agent = 13;
+  ResearchDelegationReceipt delegation = 14;
+  ResearchMeasuredWork effective_work = 15;
+  ResearchRecordedTurn latest_recorded_turn = 16;
+}
+message ResearchTodoProjection {
+  string id = 1;
+  string task_id = 2;
+  string title = 3;
+  uint64 revision = 4;
+  ResearchTodoStatus status = 5;
+  uint64 created_ms = 6;
+  uint64 updated_ms = 7;
+  optional uint64 started_ms = 8;
+  optional uint64 ended_ms = 9;
+  optional uint64 invalidated_ms = 10;
+  optional string invalidated_reason = 11;
+  ResearchMeasuredWork effective_work = 12;
+}
+message ResearchAttemptProjection {
+  string task_id = 1;
+  string attempt_id = 2;
+  uint64 claim_revision = 3;
+  ResearchTaskStatus status = 4;
+  uint64 claimed_ms = 5;
+  optional uint64 started_ms = 6;
+  optional uint64 ended_ms = 7;
+  ResearchAgentReceipt actual_agent = 8;
+  ResearchMeasuredWork effective_work = 9;
+  ResearchRecordedTurn latest_recorded_turn = 10;
+}
+message ResearchTaskRows { repeated ResearchTaskProjection rows = 1; }
+message ResearchTodoRows { repeated ResearchTodoProjection rows = 1; }
+message ResearchAttemptRows { repeated ResearchAttemptProjection rows = 1; }
+message ResearchProgressPage {
+  ResearchProgressScope scope = 1;
+  oneof rows {
+    ResearchTaskRows tasks = 2;
+    ResearchTodoRows todos = 3;
+    ResearchAttemptRows attempts = 4;
+  }
+  uint32 total = 5;
+  ResearchProgressCursor next = 6;
 }
 
 // Backend -> the currently attached host process. No unrestricted host command,

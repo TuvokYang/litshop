@@ -3,6 +3,7 @@ use std::{ffi::OsStr, io, path::PathBuf};
 fn run() -> anyhow::Result<()> {
     let mut library = None;
     let mut research = None;
+    let mut archive = None;
     let mut write_metadata = false;
     let mut args = std::env::args_os().skip(1);
     while let Some(flag) = args.next() {
@@ -20,6 +21,7 @@ fn run() -> anyhow::Result<()> {
         let field = match flag.as_os_str() {
             v if v == OsStr::new("--library") => &mut library,
             v if v == OsStr::new("--research-base") => &mut research,
+            v if v == OsStr::new("--research-progress-archive-base") => &mut archive,
             _ => anyhow::bail!("Unknown startup argument"),
         };
         anyhow::ensure!(field.is_none(), "Duplicate startup path");
@@ -31,6 +33,7 @@ fn run() -> anyhow::Result<()> {
     } else {
         ReadScope::open(&library, research.as_deref())?
     };
+    let scope=if let Some(base)=archive{scope.with_reviewed_progress_archive_base(&base)?}else{scope};
     serve(scope, io::stdin().lock(), io::stdout().lock())
 }
 fn main() {

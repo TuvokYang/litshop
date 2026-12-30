@@ -1,0 +1,172 @@
+use anyhow::{Context,Result};
+use litshop_rpc::{
+    application_request::Method,application_response::Result as Reply,frame::Direction,
+    research_progress_page::Rows,research_progress_selection::Kind,client::{Client,SpawnOptions},*,
+};
+use litshop_research::{study_project::StudyProject,study_scheduler::{StudyStore,TaskSpec,TaskStatus,TodoStatus}};
+use prost::Message;
+use std::{collections::BTreeMap,path::{Path,PathBuf},process::{Child,ChildStdin,ChildStdout,Command,Stdio}};
+use uuid::Uuid;
+
+fn daemon()->PathBuf{env!("CARGO_BIN_EXE_litshopd").into()}
+struct Fixture{
+    _tmp:tempfile::TempDir,lib:PathBuf,base:PathBuf,project:StudyProject,empty:StudyProject,archive:PathBuf,
+    store:StudyStore,task:String,child:String,run:String,todo:String,invalidated:String,
+}
+fn rev(store:&StudyStore,id:&str)->Result<u64>{
+    Ok(store.snapshot()?.tasks.into_iter().find(|t|t.id==id).context("fixture task")?.revision)
+}
+fn fixture()->Result<Fixture>{
+    let temp=tempfile::tempdir()?;
+    let lib=temp.path().join("private-library-path");
+    let base=temp.path().join("private-study-path");
+    let archive=temp.path().join("private-archive-path");
+    drop(litshop_core::Library::open(&lib)?);std::fs::create_dir(&archive)?;
+    let project=StudyProject::create(&base,&lib,"Research fixture","PRIVATE_DESCRIPTION")?;
+    let empty=StudyProject::create(&base,&lib,"Empty study","")?;
+    let control=project.root().join("schedule");std::fs::create_dir(&control)?;
+    let mut store=StudyStore::create(&control,"Research plan","PRIVATE_GOAL")?;
+    let task=store.add_task(TaskSpec{title:"Parent task".into(),prompt:"PRIVATE_PROMPT".into(),dependencies:vec![],parent_id:None})?;
+    let child=store.add_task(TaskSpec{title:"Child task".into(),prompt:"PRIVATE_CHILD_PROMPT".into(),
+        dependencies:vec![task.clone()],parent_id:Some(task.clone())})?;
+    let todo=store.add_todo(store.snapshot()?.revision,&task,rev(&store,&task)?,None,"Collect evidence",&||true)?;
+    let invalidated=store.add_todo(store.snapshot()?.revision,&task,rev(&store,&task)?,None,"Retained obsolete row",&||true)?;
+    let dash=store.dashboard()?;let item_rev=dash.todos.iter().find(|t|t.id==invalidated).unwrap().revision;
+    store.set_todo_status(dash.schedule.revision,&task,rev(&store,&task)?,None,&invalidated,item_rev,TodoStatus::Invalidated,
+        "Owner changed plan",&||true)?;
+    let first=store.claim_ready(1,&BTreeMap::from([(task.clone(),rev(&store,&task)?)]))?.pop().unwrap().run_id;
+    store.mark_running(&task,&first)?;store.finish(&task,&first,TaskStatus::Failed,"PRIVATE_PRIOR_OUTPUT")?;
+    store.retry(&task,rev(&store,&task)?,"Owner reviewed retry")?;
+    let run=store.claim_ready(1,&BTreeMap::from([(task.clone(),rev(&store,&task)?)]))?.pop().unwrap().run_id;
+    store.mark_running(&task,&run)?;
+    Ok(Fixture{_tmp:temp,lib,base,project,empty,archive,store,task,child,run,todo,invalidated})
+}
+fn opts(f:&Fixture,research:bool)->SpawnOptions{
+    let mut opt=SpawnOptions::new(daemon(),f.lib.clone(),"progress-fixture");
+    if research{opt.research_base=Some(f.base.clone());}
+    opt
+}
+fn tasks()->ResearchProgressSelection{ResearchProgressSelection{kind:Some(Kind::Tasks(Empty{}))}}
+fn todos(task_id:Option<String>)->ResearchProgressSelection{ResearchProgressSelection{kind:Some(Kind::Todos(ResearchTodosSelection{task_id}))}}
+fn attempts(task_id:String)->ResearchProgressSelection{ResearchProgressSelection{kind:Some(Kind::Attempts(ResearchAttemptsSelection{task_id}))}}
+fn typed_error<T:std::fmt::Debug>(result:Result<T>,code:i32){
+    assert_eq!(result.unwrap_err().downcast_ref::<RpcError>().map(|err|err.code),Some(code));
+}
+fn assert_no_paths<T:Message>(value:&T,f:&Fixture){
+    let bytes=value.encode_to_vec();let wire=String::from_utf8_lossy(&bytes);
+    for private in [f._tmp.path().to_str().unwrap(),"private-library-path","private-study-path","private-archive-path",
+        "PRIVATE_PROMPT","PRIVATE_CHILD_PROMPT","PRIVATE_PRIOR_OUTPUT","PRIVATE_GOAL","PRIVATE_DESCRIPTION"]{
+        assert!(!wire.contains(private),"RPC leaked private path/body");
+    }
+}
+#[test]
+fn actual_daemon_owned_live_scheduler_progress_and_exact_pagination()->Result<()>{
+    let mut f=fixture()?;let p=f.project.snapshot()?;let before=f.store.dashboard()?;
+    let mut c=Client::connect_with_progress_archive(opts(&f,true),f.archive.clone())?;
+    let cap=c.capabilities();
+    assert!(cap.research_progress&&cap.research_read&&!cap.agent_runtime_bridge&&!cap.mutation&&!cap.event_subscription);
+    assert_eq!(cap.research_progress_max_views,2);assert_eq!(cap.research_progress_max_page,32);
+    let opened=c.open_research_progress(p.id.clone(),p.generation)?;
+    assert_no_paths(&opened,&f);let scope=opened.scope.clone().unwrap();
+    assert_eq!(scope.schedule_revision,Some(before.schedule.revision));assert!(scope.schedule_sha256.as_ref().is_some_and(|s|s.len()==64));
+    assert_eq!(opened.total_tasks,2);assert_eq!(opened.total_todos,2);assert_eq!(opened.total_attempts,2);
+    assert_eq!(opened.todo_progress.unwrap().total,1);assert!(opened.schedule_initialized&&!opened.transcript_text_available);
+    assert_eq!(opened.telemetry_archive,ResearchArchiveAvailability::Missing as i32);
+    // Archive readers must not create empty directories or scan the device default.
+    assert_eq!(std::fs::read_dir(&f.archive)?.count(),0);
+    let page=c.read_research_progress_page(scope.clone(),tasks(),None,1)?;
+    assert_no_paths(&page,&f);assert_eq!(page.total,2);let next=page.next.clone().unwrap();
+    let Some(Rows::Tasks(mut first))=page.rows else{panic!("task page")};
+    let page=c.read_research_progress_page(scope.clone(),tasks(),Some(next),1)?;
+    let Some(Rows::Tasks(mut second))=page.rows else{panic!("task continuation")};
+    assert!(page.next.is_none());first.rows.append(&mut second.rows);
+    let parent=first.rows.iter().find(|t|t.id==f.task).unwrap();let child=first.rows.iter().find(|t|t.id==f.child).unwrap();
+    assert_eq!(parent.active_run.as_deref(),Some(f.run.as_str()));assert_eq!(parent.status,ResearchTaskStatus::Running as i32);
+    assert!(parent.times.as_ref().unwrap().started_ms.is_some()&&parent.times.as_ref().unwrap().ended_ms.is_none());
+    assert_eq!(child.parent_id.as_deref(),Some(f.task.as_str()));assert_eq!(child.blocked_by,vec![f.task.clone()]);
+    assert!(parent.latest_recorded_turn.is_none()&&parent.effective_work.is_none(),"no fake stats");
+    let page=c.read_research_progress_page(scope.clone(),todos(None),None,32)?;
+    assert_no_paths(&page,&f);let Some(Rows::Todos(t))=page.rows else{panic!("shared TODO")};
+    assert_eq!(t.rows.len(),2);let invalidated=t.rows.iter().find(|t|t.id==f.invalidated).unwrap();
+    assert_eq!(invalidated.status,ResearchTodoStatus::Invalidated as i32);assert_eq!(invalidated.invalidated_reason.as_deref(),Some("Owner changed plan"));
+    assert!(invalidated.invalidated_ms.is_some());
+    assert!(t.rows.iter().any(|row|row.id==f.todo));
+    let page=c.read_research_progress_page(scope.clone(),todos(Some(f.child.clone())),None,32)?;
+    assert_eq!(page.total,0);
+    let page=c.read_research_progress_page(scope.clone(),attempts(f.task.clone()),None,32)?;
+    let Some(Rows::Attempts(a))=page.rows else{panic!("attempts")};
+    assert_eq!(a.rows.len(),2);assert_eq!(a.rows[0].attempt_id,f.run);assert_eq!(a.rows[1].status,ResearchTaskStatus::Failed as i32);
+    assert!(a.rows[1].ended_ms.is_some()&&a.rows[1].latest_recorded_turn.is_none());
+    // Viewed live writer while it held the exclusive lease: no recovery or mutation.
+    assert_eq!(f.store.dashboard()?,before);
+    let empty=f.empty.snapshot()?;let h=c.open_research_progress(empty.id.clone(),empty.generation)?;
+    assert!(!h.schedule_initialized&&h.scope.as_ref().unwrap().schedule_revision.is_none());
+    assert!(!f.empty.root().join("schedule").exists());
+    typed_error(c.open_research_progress(empty.id.clone(),empty.generation),-32032);
+    c.release_research_progress(h.scope.unwrap())?;
+    f.store.finish(&f.task,&f.run,TaskStatus::Failed,"PRIVATE_TERMINAL_OUTPUT")?;
+    typed_error(c.read_research_progress_page(scope.clone(),tasks(),None,1),-32031);
+    c.release_research_progress(scope.clone())?; // stale exact held handle may be explicitly released
+    typed_error(c.release_research_progress(scope.clone()),-32031);
+    let fresh=c.open_research_progress(p.id.clone(),p.generation)?;
+    assert_ne!(fresh.scope.as_ref().unwrap().view_id,scope.view_id);
+    assert_ne!(fresh.scope.as_ref().unwrap().schedule_revision,scope.schedule_revision);
+    c.release_research_progress(fresh.scope.unwrap())?;
+    c.stop();
+    Ok(())
+}
+struct Wire{child:Child,input:Option<ChildStdin>,output:ChildStdout,id:u64,caps:Capabilities}
+impl Wire{
+    fn start(f:&Fixture,base:Option<&Path>)->Result<Self>{
+        let mut cmd=Command::new(daemon());cmd.arg("--library").arg(&f.lib);
+        if let Some(base)=base{cmd.arg("--research-base").arg(base);}
+        cmd.env_clear();
+        for key in ["SystemRoot","WINDIR","TEMP","TMP"]{if let Some(v)=std::env::var_os(key){cmd.env(key,v);}}
+        let mut child=cmd.stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;
+        let input=child.stdin.take().unwrap();let output=child.stdout.take().unwrap();
+        let mut w=Self{child,input:Some(input),output,id:0,caps:Capabilities::default()};
+        let Reply::Capabilities(caps)=w.call(Method::Initialize(Initialize{protocol_version:1,client_name:"raw-progress-fixture".into(),host:None}))? else{panic!("initialize")};
+        w.caps=caps;Ok(w)
+    }
+    fn call(&mut self,method:Method)->Result<Reply>{
+        self.id+=1;
+        write_frame(self.input.as_mut().unwrap(),&Frame{direction:Some(Direction::ApplicationRequest(ApplicationRequest{request_id:self.id,method:Some(method)}))})?;
+        let frame=read_frame(&mut self.output)?.context("daemon disconnected")?;
+        let Some(Direction::ApplicationResponse(reply))=frame.direction else{panic!("unexpected direction")};
+        assert_eq!(reply.request_id,self.id);Ok(reply.result.unwrap())
+    }
+    fn open(&mut self,id:String,generation:u64)->Result<Reply>{self.call(Method::OpenResearchProgress(OpenResearchProgress{
+        progress_session:self.caps.research_progress_session.clone(),project_id:id,expected_project_generation:generation}))}
+}
+impl Drop for Wire{fn drop(&mut self){self.input.take();let _=self.child.kill();let _=self.child.wait();}}
+fn error(reply:Reply,code:i32){let Reply::Error(e)=reply else{panic!("expected typed error")};assert_eq!(e.code,code);}
+#[test]
+fn raw_wire_cross_epoch_wrong_scope_cursor_and_unauthorized_root_fail_closed()->Result<()>{
+    let f=fixture()?;let p=f.project.snapshot()?;
+    let mut denied=Wire::start(&f,None)?;
+    assert!(!denied.caps.research_progress&&denied.caps.research_progress_session.is_empty()&&denied.caps.research_progress_max_page==0);
+    error(denied.open(p.id.clone(),p.generation)?,-32003);
+    let mut a=Wire::start(&f,Some(&f.base))?;let mut b=Wire::start(&f,Some(&f.base))?;
+    assert_ne!(a.caps.research_progress_session,b.caps.research_progress_session);
+    error(a.open("../private-library-path".into(),p.generation)?,-32602);
+    error(a.open(Uuid::new_v4().to_string(),p.generation)?,-32031);
+    error(a.open(p.id.clone(),p.generation+1)?,-32031);
+    let Reply::ResearchProgressOpened(h)=a.open(p.id.clone(),p.generation)? else{panic!("open")};
+    let scope=h.scope.unwrap();
+    let query=|session:String,scope:ResearchProgressScope|ReadResearchProgressPage{
+        progress_session:session,scope:Some(scope),selection:Some(tasks()),cursor:None,limit:1};
+    let a_session=a.caps.research_progress_session.clone();let b_session=b.caps.research_progress_session.clone();
+    error(b.call(Method::ReadResearchProgressPage(query(a_session.clone(),scope.clone())))?,-32031);
+    error(b.call(Method::ReadResearchProgressPage(query(b_session.clone(),scope.clone())))?,-32031);
+    let mut changed=scope.clone();changed.schedule_revision=Some(scope.schedule_revision.unwrap()+1);
+    error(a.call(Method::ReadResearchProgressPage(query(a_session.clone(),changed)))?,-32031);
+    let mut invalid=query(a_session.clone(),scope.clone());invalid.limit=33;
+    error(a.call(Method::ReadResearchProgressPage(invalid))?,-32602);
+    let Reply::ResearchProgressPage(page)=a.call(Method::ReadResearchProgressPage(query(a_session.clone(),scope.clone())))? else{panic!("read page")};
+    let mut wrong=query(a_session.clone(),scope.clone());wrong.cursor=page.next;wrong.selection=Some(todos(None));
+    error(a.call(Method::ReadResearchProgressPage(wrong))?,-32602);
+    error(b.call(Method::ReleaseResearchProgress(ReleaseResearchProgress{progress_session:b_session,scope:Some(scope.clone())}))?,-32031);
+    assert!(matches!(a.call(Method::ReleaseResearchProgress(ReleaseResearchProgress{progress_session:a_session.clone(),scope:Some(scope.clone())}))?,Reply::Completed(_)));
+    error(a.call(Method::ReadResearchProgressPage(query(a_session,scope)))?,-32031);
+    Ok(())
+}

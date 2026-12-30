@@ -160,7 +160,12 @@ impl TurnTranscriptStore{
     /// instruction to create directories or initialize a provider.
     pub fn device_existing()->Result<Option<Self>>{
         let p=crate::agent_profiles::default_registry_path()?;
-        let base=p.parent().context("device configuration unavailable")?;
+        Self::open_existing(p.parent().context("device configuration unavailable")?)
+    }
+    /// Host-resolved, reviewed local configuration base. No creation and no
+    /// remote path argument; the application binds this root independently.
+    pub fn open_existing(base:&Path)->Result<Option<Self>>{
+        ensure!(base.is_absolute(),"absolute reviewed transcript base required");
         match fs::symlink_metadata(base){Ok(_)=>private_dir(base,false,false)?,Err(e)if e.kind()==std::io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e.into())}
         let root=base.join("turn-transcripts-v1");
         match fs::symlink_metadata(&root){Ok(_)=>{private_dir(&root,false,true)?;Ok(Some(Self{root}))},Err(e)if e.kind()==std::io::ErrorKind::NotFound=>Ok(None),Err(e)=>Err(e.into())}

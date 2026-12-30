@@ -62,6 +62,15 @@ impl Client {
         Self::connect_with_host(options, Box::new(NoHost))
     }
     pub fn connect_with_host(options: SpawnOptions, host: Box<dyn HostBridge>) -> Result<Self> {
+        Self::connect_with_host_and_progress_archive(options,host,None)
+    }
+    /// The archive base is a host-startup path only, never a protobuf
+    /// parameter. Existing connect APIs deliberately opt out by default.
+    pub fn connect_with_progress_archive(options:SpawnOptions,archive_base:PathBuf)->Result<Self>{
+        Self::connect_with_host_and_progress_archive(options,Box::new(NoHost),Some(archive_base))
+    }
+    pub fn connect_with_host_and_progress_archive(options: SpawnOptions, host: Box<dyn HostBridge>,archive_base:Option<PathBuf>) -> Result<Self> {
+        ensure!(archive_base.as_ref().is_none_or(|p|p.is_absolute()&&options.research_base.is_some()),"Explicit reviewed research and archive bases required");
         ensure!(
             options.executable.is_absolute()
                 && options.library.is_absolute()
@@ -98,6 +107,9 @@ impl Client {
         command.arg("--library").arg(&options.library);
         if let Some(base) = &options.research_base {
             command.arg("--research-base").arg(base);
+        }
+        if let Some(base)=archive_base.as_ref(){
+            command.arg("--research-progress-archive-base").arg(base);
         }
         if options.metadata_writes {
             command.args(["--metadata-writes", "allow"]);
@@ -189,6 +201,16 @@ impl Client {
                     caps.owner_session.is_empty()
                 })
                 && !caps.event_subscription
+                && (if caps.research_progress {
+                    caps.research_read&&options.research_base.is_some()
+                        && uuid::Uuid::parse_str(&caps.research_progress_session).is_ok_and(|u|u.get_version_num()==4&&u.to_string()==caps.research_progress_session)
+                        && (1..=crate::progress::MAX_VIEWS).contains(&caps.research_progress_max_views)
+                        && (1..=crate::progress::MAX_PROGRESS_PAGE).contains(&caps.research_progress_max_page)
+                        && (1..=crate::progress::IDLE_MS).contains(&caps.research_progress_idle_ms)
+                }else{
+                    caps.research_progress_session.is_empty()&&caps.research_progress_max_views==0
+                        &&caps.research_progress_max_page==0&&caps.research_progress_idle_ms==0
+                })
                 && caps.max_frame_bytes == MAX_FRAME_BYTES as u32
                 && caps.max_page == MAX_PAGE,
             "Unsupported application daemon capabilities"
@@ -224,6 +246,53 @@ impl Client {
         match self.request(Method::ListResearch(p))? {
             Reply::ResearchPage(v) => Ok(v),
             _ => self.unexpected(),
+        }
+    }
+    fn progress_session(&self)->Result<String>{
+        let c=self.capabilities();
+        ensure!(c.research_progress,"Research progress unavailable on this application daemon");
+        Ok(c.research_progress_session.clone())
+    }
+    pub fn open_research_progress(&mut self,project_id:String,expected_project_generation:u64)->Result<ResearchProgressHeader>{
+        let session=self.progress_session()?;
+        match self.request(Method::OpenResearchProgress(OpenResearchProgress{progress_session:session,
+            project_id:project_id.clone(),expected_project_generation}))?{
+            Reply::ResearchProgressOpened(v) if v.scope.as_ref().is_some_and(|s|
+                s.project_id==project_id&&s.project_generation==expected_project_generation&&
+                uuid::Uuid::parse_str(&s.view_id).is_ok_and(|u|u.get_version_num()==4&&u.to_string()==s.view_id))=>Ok(v),
+            _=>self.unexpected(),
+        }
+    }
+    pub fn read_research_progress_page(&mut self,scope:ResearchProgressScope,selection:ResearchProgressSelection,
+        cursor:Option<ResearchProgressCursor>,limit:u32)->Result<ResearchProgressPage>{
+        let session=self.progress_session()?;
+        ensure!((1..=self.capabilities().research_progress_max_page).contains(&limit),"Invalid research progress page limit");
+        let offset=cursor.as_ref().map(|c|c.next_offset).unwrap_or(0);
+        ensure!(cursor.as_ref().is_none_or(|c|c.view_id==scope.view_id&&c.selection.as_ref()==Some(&selection)),"Progress cursor belongs to another view or selection");
+        let reply=self.request(Method::ReadResearchProgressPage(ReadResearchProgressPage{progress_session:session,
+            scope:Some(scope.clone()),selection:Some(selection.clone()),cursor,limit}))?;
+        let Reply::ResearchProgressPage(v)=reply else{return self.unexpected()};
+        use research_progress_page::Rows;use research_progress_selection::Kind;
+        let n=match (selection.kind.as_ref(),v.rows.as_ref()){
+            (Some(Kind::Tasks(_)),Some(Rows::Tasks(r)))=>r.rows.len(),
+            (Some(Kind::Todos(_)),Some(Rows::Todos(r)))=>r.rows.len(),
+            (Some(Kind::Attempts(_)),Some(Rows::Attempts(r)))=>r.rows.len(),
+            _=>return self.unexpected(),
+        };
+        let end=offset.checked_add(n as u32);
+        if v.scope.as_ref()!=Some(&scope)||n>limit as usize||end.is_none_or(|e|e>v.total)
+            ||match &v.next{
+                Some(c)=>n==0||c.view_id!=scope.view_id||c.selection.as_ref()!=Some(&selection)||Some(c.next_offset)!=end||c.next_offset>=v.total,
+                None=>end!=Some(v.total),
+            }{
+            return self.unexpected()
+        }
+        Ok(v)
+    }
+    pub fn release_research_progress(&mut self,scope:ResearchProgressScope)->Result<()>{
+        let session=self.progress_session()?;
+        match self.request(Method::ReleaseResearchProgress(ReleaseResearchProgress{progress_session:session,scope:Some(scope)}))?{
+            Reply::Completed(_)=>Ok(()),_=>self.unexpected(),
         }
     }
     pub fn review_metadata(&mut self, p: ReviewMetadataMutation) -> Result<MutationReview> {

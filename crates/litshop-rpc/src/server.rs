@@ -2,7 +2,7 @@ use crate::{
     application_request::Method, application_response::Result as Reply, frame::Direction,
     host_request::Method as HostMethod, host_response::Result as HostReply, roots::RootBinding, *,
 };
-use anyhow::{ensure, Result};
+use anyhow::{ensure, Context, Result};
 use litshop_core::{LibraryReader, ListCursor};
 use litshop_research::study_project::{list_project_paths, validate_disjoint, StudyProject};
 use prost::Message;
@@ -91,6 +91,7 @@ pub struct ReadScope {
     reader: LibraryReader,
     studies: Option<RootBinding>,
     writer: Option<crate::mutation::Engine>,
+    progress: Option<crate::progress::ProgressViews>,
 }
 impl ReadScope {
     pub fn open(library: &Path, research_base: Option<&Path>) -> Result<Self> {
@@ -112,12 +113,21 @@ impl ReadScope {
         let writer = writer
             .then(|| crate::mutation::Engine::open(&library))
             .transpose()?;
+        let progress=studies.as_ref().map(|_|crate::progress::ProgressViews::new());
         Ok(Self {
             library,
             reader,
             studies,
             writer,
+            progress,
         })
+    }
+    /// Optional explicitly reviewed configuration/archive base supplied by
+    /// the local application startup. Never accepted through RPC.
+    pub fn with_reviewed_progress_archive_base(mut self,base:&Path)->Result<Self>{
+        let studies=self.studies.as_ref().context("Reviewed research base required for progress archive")?;
+        self.progress.as_mut().context("Research progress unavailable")?.bind_archive(base,&self.library,studies)?;
+        Ok(self)
     }
     fn capabilities(&self, preview: PreviewAvailability) -> Capabilities {
         Capabilities {
@@ -138,6 +148,11 @@ impl ReadScope {
                 .unwrap_or_default(),
             committed_event_poll: self.writer.is_some(),
             metadata_recovery: self.writer.is_some(),
+            research_progress: self.progress.is_some(),
+            research_progress_session: self.progress.as_ref().map(|p|p.session().to_owned()).unwrap_or_default(),
+            research_progress_max_views: self.progress.as_ref().map(|_|crate::progress::MAX_VIEWS).unwrap_or(0),
+            research_progress_max_page: self.progress.as_ref().map(|_|crate::progress::MAX_PROGRESS_PAGE).unwrap_or(0),
+            research_progress_idle_ms: self.progress.as_ref().map(|_|crate::progress::IDLE_MS).unwrap_or(0),
         }
     }
     fn guarded<F: FnOnce() -> WireResult<Reply>>(&self, action: F) -> WireResult<Reply> {
@@ -147,6 +162,7 @@ impl ReadScope {
         Ok(result)
     }
     fn dispatch(&mut self, method: Method, preview: PreviewAvailability) -> WireResult<Reply> {
+        if let Some(progress)=self.progress.as_mut(){progress.prune();}
         match method {
             Method::Initialize(_) => Err(RpcError::new(-32002, "Session already initialized")),
             Method::Capabilities(_) => Ok(Reply::Capabilities(self.capabilities(preview))),
@@ -274,6 +290,12 @@ impl ReadScope {
                     Ok(Reply::ResearchPage(ResearchPage { projects, next }))
                 })
             }
+            Method::OpenResearchProgress(req)=>self.progress.as_mut().ok_or_else(||RpcError::new(-32003,"Research root was not authorized at startup"))?
+                .open(&self.library,self.studies.as_ref(),req).map(Reply::ResearchProgressOpened),
+            Method::ReadResearchProgressPage(req)=>self.progress.as_mut().ok_or_else(||RpcError::new(-32003,"Research root was not authorized at startup"))?
+                .read_page(&self.library,self.studies.as_ref(),req).map(Reply::ResearchProgressPage),
+            Method::ReleaseResearchProgress(req)=>self.progress.as_mut().ok_or_else(||RpcError::new(-32003,"Research root was not authorized at startup"))?
+                .release(req).map(Reply::Completed),
             Method::ReviewMetadata(req) => {
                 let writer = self.writer.as_mut().ok_or_else(|| {
                     RpcError::new(-32020, "Reviewed metadata writer unavailable or revoked")
