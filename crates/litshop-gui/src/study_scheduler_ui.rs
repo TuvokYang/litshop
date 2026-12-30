@@ -308,6 +308,14 @@ impl SchedulerUi {
     pub(super) fn navigation_blocked(&self)->bool{
         self.form.is_some()||self.mutation.is_some()||self.pending.is_some()||self.review.is_some()||self.grant_form.is_some()
     }
+    pub(super) fn can_edit_roles(&self) -> bool { !self.navigation_blocked() && self.active_count()==0 }
+    pub(super) fn reload_project_roles(&mut self, root:&std::path::Path, project:&ProjectSnapshot) {
+        if self.owns_project(root) && self.project_id.as_deref()==Some(project.id.as_str()) && self.can_edit_roles() {
+            self.project_generation=project.generation;
+            self.role_bindings=project.agent_bindings.clone();
+            self.profile_auth=false;self.lifecycle_control=false;
+        }
+    }
     pub(super) fn owns_project(&self,root:&std::path::Path)->bool{self.root.as_deref()==Some(root)}
     pub(super) fn active_lifecycle_binding(&self,binding:&litshop_research::lifecycle_tools::LifecycleBinding)->bool{
         self.runner.as_ref().is_some_and(|r|r.active_lifecycle_binding(binding))
@@ -1206,6 +1214,10 @@ impl AgentWindow {
         let settings=Button::new("task-board-menu").ghost().small().child(ds::icon("more",ds::MUTED,17.)).tooltip(i18n::text("agent.more"))
             .dropdown_menu(move|menu,_,_|{
                 let w=settings_weak.clone();
+                let edit_roles=settings_weak.clone();
+                let menu=menu.item(PopupMenuItem::new(i18n::text("study.agent.title")).disabled(!idle).on_click(move|_,window,cx|{
+                    let _=edit_roles.update(cx,|this,cx|{let r=this.open_study_agents(window,cx);this.report(r,cx);});
+                }));
                 let mut m=menu.item(PopupMenuItem::new(i18n::text("study.task.history")).on_click(move|_,_,cx|{let _=w.update(cx,|this,cx|{let r=this.scheduler_ui.load_history(0);this.scheduler_ui.report(r);cx.notify();});}));
                 for n in [1usize,2,4]{
                     let w=settings_weak.clone();

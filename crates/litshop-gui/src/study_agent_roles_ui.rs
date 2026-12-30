@@ -105,6 +105,11 @@ impl StudyAgentsDialog {
             return;
         }
         self.pending = false;
+        if error.is_none() {
+            let _=self.owner.update_entity(cx, |this,cx|{
+                this.scheduler_ui.reload_project_roles(&root,&snapshot);cx.notify();
+            });
+        }
         self.snapshot = snapshot;
         self.error = error;
         if self.error.is_none() {
@@ -237,6 +242,34 @@ impl StudyAgentsDialog {
             }
         };
         self.submit(operation, cx);
+    }
+    // The three operational roles are always discoverable. Selecting a saved
+    // profile declares only the missing role; no process, access or run.
+    fn unassigned_role(&self, role: StudyAgentRole, cx: &mut Context<Self>) -> Div {
+        let profiles = eligible_profiles(&self.registry, Some(role));
+        let enabled = !self.pending && self.draft.is_none() && self.retire.is_none() && !profiles.is_empty();
+        let weak = cx.weak_entity();
+        let generation = self.snapshot.generation;
+        let picker = Button::new(SharedString::from(format!("unassigned-{}", role_key(role)))).ghost().small()
+            .disabled(!enabled).label(i18n::compact("study.agent.choose-profile"))
+            .dropdown_menu(move |menu,_,_| {
+                let mut menu=menu;
+                for profile in profiles.clone() {
+                    let weak=weak.clone();
+                    menu=menu.item(PopupMenuItem::new(profile_label(&profile)).on_click(move|_,_,cx|{
+                        let _=weak.update(cx,|this,cx|{
+                            if this.pending || this.snapshot.generation!=generation ||
+                                this.snapshot.agent_bindings.iter().any(|b|!b.retired && b.role.profile_role()==role.profile_role()) ||
+                                !retained_profile(&this.registry,Some(role),&profile) { return; }
+                            this.submit(AgentRoleOp::Declare { role, name:i18n::text(role_key(role)).to_string(), profile:profile.clone() }, cx);
+                        });
+                    }));
+                }
+                menu
+            });
+        div().w_full().h(px(30.)).px_1().flex().items_center().gap_2()
+            .child(div().flex_1().text_sm().child(i18n::text(role_key(role))))
+            .child(picker)
     }
     fn render_draft(&self, d: &Draft, cx: &mut Context<Self>) -> Div {
         let weak = cx.weak_entity();
@@ -479,12 +512,9 @@ impl Render for StudyAgentsDialog {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .children(
-                        self.snapshot
-                            .agent_bindings
-                            .is_empty()
-                            .then(|| muted(i18n::text("study.agent.empty"))),
-                    )
+                    .children(StudyAgentRole::SELECTABLE.into_iter().filter(|role|
+                        !self.snapshot.agent_bindings.iter().any(|b|!b.retired && role.profile_role()==b.role.profile_role()))
+                        .map(|role| self.unassigned_role(role,cx)))
                     .children(
                         self.snapshot
                             .agent_bindings
@@ -622,7 +652,7 @@ impl AgentWindow {
         cx: &mut Context<Self>,
     ) -> Result<()> {
         anyhow::ensure!(
-            !self.project_navigation_blocked() && !self.scheduler_ui.is_open(),
+            !self.project_navigation_blocked() && self.scheduler_ui.can_edit_roles(),
             i18n::text("study.busy")
         );
         let (root, snapshot) = self
