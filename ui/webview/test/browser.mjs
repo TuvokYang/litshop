@@ -65,7 +65,7 @@ try{
   checkCells(await readCells());
   const read=await evaluate("({content:document.querySelector('.recorded-progress').textContent,composer:!!document.querySelector('.composer-shell'),messages:document.querySelectorAll('.message').length})");
   assert.equal(await evaluate("document.querySelectorAll('.artifact-receipt-row button').length"),0);
-  assert.ok(read.content.includes('中断')&&read.content.includes('失效')&&read.content.includes('1/4')&&read.content.includes('（部分）')&&!read.composer&&!read.messages,JSON.stringify(read));
+  assert.ok(read.content.includes('进度表')&&read.content.includes('历时')&&read.content.includes('工作时间')&&read.content.includes('中断')&&read.content.includes('失效')&&read.content.includes('1/4')&&read.content.includes('（部分）')&&!read.composer&&!read.messages,JSON.stringify(read));
   await evaluate("document.querySelector('.projection-task-tree button').click()");assert.equal(await evaluate("window.testIntents[0].command.taskId"),'x');await capture('readonly-progress.png');
 
   await call('Page.navigate',{url:base+'/library-preview.html'});await wait("document.querySelectorAll('.lit-row').length===3");

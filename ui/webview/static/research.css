@@ -28,6 +28,7 @@ body{display:flex;flex-direction:column}
 .progress-label{display:flex;align-items:center;gap:6px;overflow-wrap:anywhere}
 .progress-table .active-time{text-align:right;color:var(--muted)}
 .progress-table .todo-invalidated .progress-text{text-decoration:line-through;color:var(--muted)}
+.research-view .progress-table .todo-invalidated .todo-dot{background:var(--muted)}
 .progress-table .todo-running .todo-dot{background:#39805b}
 .progress-table .todo-failed .todo-dot{background:var(--danger)}
 .progress-table .todo-pending .todo-dot{background:var(--warn)}
