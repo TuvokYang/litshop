@@ -12,9 +12,9 @@ let state:ResearchSnapshot={projectId:'fixture-project',taskId:'fixture-task-003
  {id:'t4',title:'汇总差异和可复现证据',status:'pending'},{id:'t5',title:'使用过期数据版本',status:'invalidated',startMs:start,endMs:start+60000,elapsedMs:60000,reason:'已替换为核验过的版本'}],
  messages:[{id:'m1',kind:'coordinator_input',text:'检查实验条件与方法描述是否一致，并核对复现所需输入数据。'},{id:'m2',kind:'assistant',role:'verifier',text:'已提取实验设计中的三个关键参数并检查了 DOI 与来源。接下来核验输入数据和处理步骤。'},{id:'m3',kind:'api_result',text:'检测结果\n样本数与方法章节一致；发现一项依赖版本待验证。'},{id:'m4',kind:'report',role:'verifier',text:'阶段性报告：已保存实验条件对照表，下一步运行复现。',artifacts:[exampleArtifact]}],
  artifactCapabilities:{source:['open','preview']},canSend:true,canStop:false,canAttach:true,canVoice:true,contextChoices:[{id:'fixture-context-a',label:'可靠研究方法综述'}],contexts:[],queueModes:['next_turn','after_completion'],queue:[],attachments:[],
- agents:{currentId:'verifier',choices:[{id:'verifier',label:'验证'},{id:'executor',label:'执行'},{id:'writer',label:'写作'}]},
- models:{currentId:'model-a',choices:[{id:'model-a',label:'示例模型 A'},{id:'model-b',label:'示例模型 B'}]},
- thinking:{currentId:'medium',choices:[{id:'low',label:'低'},{id:'medium',label:'中'},{id:'high',label:'高'}]},
+ agents:{currentId:'codex',choices:[{id:'codex',label:'Codex ACP'},{id:'agy',label:'Google Antigravity'},{id:'gemini',label:'Gemini CLI'},{id:'opencode',label:'OpenCode'}]},
+ models:{currentId:'model-a',choices:[{id:'model-a',label:'Research-A'},{id:'model-b',label:'Multimodal-B'},{id:'model-c',label:'Text-C'}]},
+ thinking:{currentId:'high',choices:[{id:'low',label:'低'},{id:'medium',label:'中'},{id:'high',label:'高'},{id:'highest',label:'最高'}]},
  policy:{mode:'scoped_auto',allowedModes:['manual','scoped_auto','reviewer'],rows:[{operation:'read',inside:true,outside:false,editable:true},{operation:'edit',inside:true,outside:false,editable:true},{operation:'execute',inside:true,outside:false,editable:true},{operation:'delete',inside:false,outside:false,editable:false}]},
  stats:{read:34120,write:1880,readCache:14000,writeCache:2400,rounds:8,toolCalls:12,averageTps:42.12,currentTps:42.12,peakTps:58.45,cacheHitPercent:41,rpm:5,quotaRemainingPercent:92,balance:{amount:12.34,currency:'CNY'},context:{used:53000,size:200000,systemPrompt:10000,conversation:24000,tools:15000,mcp:4000}}
 };

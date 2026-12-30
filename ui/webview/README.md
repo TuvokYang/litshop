@@ -111,3 +111,21 @@ create a native operation ID and run the existing review/commit pipeline. The
 host alone can approve, commit, cancel or recover; never accept a model-supplied
 draft or silently treat an editing request as permission. Unsupported actions
 remain hidden. Labels are Chinese/English, and empty information is suppressed.
+
+## Shared composer baseline
+The gallery CSS is byte-for-byte the approved gallery revision 5e482cc
+(SHA-256 `c9f9a25b5acbd413f3515e0675df30f9f520bcc4a9a75738e809692155714357`).
+The component has exactly the approved placement: project permission above,
+three-to-six-line textarea, context hint and queue/mic/send inside, @ and attach
+then Agent/model/thinking in the single lower strip, center statistics and right
+quota/balance/context ring. Shared host-only sizing and the user-requested
+neutral focus are the overriding geometry exceptions. Where the actual host has
+no voice/context/Agent capability, do not simulate a button. Context and voice
+selection dispatch typed host intents only; no audio capture or context file
+authorization is implicit. Queue appears only with a nonempty draft and an
+advertised queue mode. The artifact path is one native-open/preview link, or
+non-actionable text; viewer controls stay in the actual viewer header.
+
+Top-level conversation statistics are actual cumulative rounds and tool calls
+and optional actual current-turn TPS. Never substitute average TPS for current
+speed. The separate latest recorded turn keeps its own stats scope.
