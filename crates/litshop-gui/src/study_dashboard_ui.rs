@@ -337,7 +337,7 @@ fn speed_color(tps:Option<f64>)->u32{
     // Color is merely a visualization of actual measured wall-turn TPS.
     match tps{Some(v) if v>=60.=>0x8655CF,Some(v) if v>=20.=>0x1596B9,_=>0x497FE7}
 }
-pub(super) fn render_graph_body(data:Option<&StudyDashboard>,statistics:&BTreeMap<String,super::TaskRunStatistics>,root:&std::path::Path,project_id:&str,selected:Option<&str>,enabled:bool,cx:&mut Context<AgentWindow>)->Div{
+pub(super) fn render_graph_body(data:Option<&StudyDashboard>,statistics:&BTreeMap<String,super::TaskRunStatistics>,root:&std::path::Path,project_id:&str,bindings:&[litshop_research::study_project::StudyAgentBinding],selected:Option<&str>,enabled:bool,cx:&mut Context<AgentWindow>)->Div{
     let mut shell=div().flex_1().min_w_0().min_h_0().h_full().flex().flex_col()
         .children(data.map(|d|{let(done,total)=d.progress();div().flex().justify_end().items_center().gap_1().p_2().child(ring(done,total)).child(muted(format!("{done}/{total}")))}));
     let Some(data)=data else{return shell.child(div().p_3().text_sm().text_color(rgb(ds::MUTED)).child(i18n::text("study.task.init-hint")));};
@@ -424,7 +424,9 @@ pub(super) fn render_graph_body(data:Option<&StudyDashboard>,statistics:&BTreeMa
                             this.project_ui.report(result);cx.notify();cx.stop_propagation();
                         }
                     }))
-                    .child(div().h(px(TITLE_H)).line_height(px(TITLE_H)).flex_shrink_0().text_sm().truncate().font_weight(gpui::FontWeight::SEMIBOLD).child(approval_visible(&task.title)))
+                    .child(div().h(px(TITLE_H)).line_height(px(TITLE_H)).flex_shrink_0().flex().items_center().gap_1()
+                        .children(super::super::study_agent_roles_ui::task_role_icon(task,Some(data),bindings).map(|glyph|ds::icon(glyph,ds::MUTED,18.)))
+                        .child(div().flex_1().min_w_0().text_sm().truncate().font_weight(gpui::FontWeight::SEMIBOLD).child(approval_visible(&task.title))))
                     .child(div().h(px(STATUS_H)).flex_shrink_0().flex().items_center().gap_1().child(ring(done,total)).child(muted(format!("{done}/{total}"))).child(div().text_xs().text_color(rgb(color)).child(i18n::compact(task_status_key(task)))))
                     .child(card_timing(data,task))
                     .children(current.map(|todo|div().h(px(TODO_H)).line_height(px(TODO_H)).flex_shrink_0().text_xs().truncate().text_color(rgb(ds::MUTED)).child(todo)))

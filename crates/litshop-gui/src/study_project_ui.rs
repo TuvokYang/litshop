@@ -845,7 +845,9 @@ impl AgentWindow {
         let stats=data.as_ref().map(|d|graph_statistics(d,&row.statistics,&live)).unwrap_or_default();
         let selected=(self.project_ui.open&&self.project_ui.current.as_ref().is_some_and(|p|p.root==row.root&&p.snapshot.id==row.id))
             .then(||self.scheduler_ui.tree_selection(root).or(self.project_ui.selected_tree_task.as_deref())).flatten();
-        Some(dashboard::render_graph_body(data.as_ref(),&stats,root,&row.id,selected,self.conversation_navigation_enabled(),cx))
+        let bindings=self.project_ui.current.as_ref().filter(|p|p.root==row.root&&p.snapshot.id==row.id)
+            .map(|p|p.snapshot.agent_bindings.as_slice()).unwrap_or_default();
+        Some(dashboard::render_graph_body(data.as_ref(),&stats,root,&row.id,bindings,selected,self.conversation_navigation_enabled(),cx))
     }
     /// Both the existing left tree and the graph use the same navigation.
     /// Re-check the exact target; this never grants Agent access, dispatches
@@ -1029,6 +1031,10 @@ impl AgentWindow {
                                                 .when(chosen,|d|d.bg(rgb(0xE6E7E9)))
                                                 .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
                                                 .child(ds::state_icon("check",dashboard::task_color(t),13.))
+                                                .children(super::study_agent_roles_ui::task_role_icon(t,data.as_ref(),
+                                                    state.current.as_ref().filter(|p|p.root==row.root&&p.snapshot.id==row.id)
+                                                        .map(|p|p.snapshot.agent_bindings.as_slice()).unwrap_or_default())
+                                                    .map(|glyph|ds::icon(glyph,ds::MUTED,18.)))
                                                 .child(div().flex_1().min_w_0().truncate().text_sm().child(approval_visible(&t.title)))
                                                 .child(muted(format!("{done}/{total}")))
                                                 .on_click(cx.listener(move|this,_,_,cx|{

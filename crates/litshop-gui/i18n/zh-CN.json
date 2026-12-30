@@ -10508,7 +10508,7 @@
   "agent.connection.config": {"compact": "配置", "full": "Agent 拒绝配置。检查可用选项。"},
   "agent.connection.attach": {"compact": "连接", "full": "无法打开会话。检查配置并重连。"},
   "agent.permission.label": {"compact": "授权", "full": "选择工具和授权范围"},
-  "agent.permission.auto": {"compact": "自动授权", "full": "自动授权"},
+  "agent.permission.auto": {"compact": "授权", "full": "自动授权"},
   "agent.permission.inside": {"compact": "内部", "full": "项目内"},
   "agent.permission.outside": {"compact": "外部", "full": "项目外"},
   "agent.permission.read": {"compact": "读取", "full": "读取"},
