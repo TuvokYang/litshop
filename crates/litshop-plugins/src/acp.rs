@@ -1477,6 +1477,12 @@ impl AcpClient {
         self.native_calls.clear();
         Ok(())
     }
+    /// Advertised support for reviewed instructions in a *new* session.
+    /// The AGY extension does not imply support on load/resume, and this
+    /// capability does not mean the prompt was accepted or tools granted.
+    pub fn supports_new_session_instructions(&self)->bool{
+        self.initialized&&!self.terminated&&crate::agy_session::supports_new_session_instructions(&self.capabilities)
+    }
     /// Missing system capability does not trigger an autonomous message.
     /// Native host may present this text with the first user-reviewed turn.
     pub fn fallback_system_prompt(&self)->Option<&str>{

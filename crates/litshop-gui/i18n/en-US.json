@@ -7807,7 +7807,7 @@
   },
   "agent.settings.system-prompt": {
     "compact": "System",
-    "full": "System prompt"
+    "full": "New-session system prompt"
   },
   "agent.settings.load-capability": {
     "compact": "Load",

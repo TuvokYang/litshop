@@ -68,7 +68,7 @@ fn profile_allows_catalog(launch:&AgentLaunchReview, definitions:&[Value]) -> Re
         // guarded workspace provider. Literature writes require additional
         // per-action project/turn fencing, not merely a profile ceiling.
         match name {
-            "search_library"|"get_item"|"get_verified_excerpt"|"get_attachment_info"|"get_attachment_excerpt"|"verify_evidence_note"|"read_evidence_receipt_quote"|"read_pdf_region"|
+            "search_library"|"get_item"|"get_verified_excerpt"|"get_attachment_info"|"get_attachment_excerpt"|litshop_plugins::evidence_wire::TOOL|"verify_evidence_note"|"read_evidence_receipt_quote"|"read_pdf_region"|
             "get_study_project"|"list_study_references"|"get_study_reference"|
             "get_citation_metadata"|"export_bibliography"|"list_item_children"|
             "list_study_tasks"|"get_study_task"|"list_study_task_history"|"list_study_task_checkpoints"|"inspect_study_task_dependencies"|
@@ -1214,6 +1214,45 @@ mod tests {
         profile.research_access=litshop_plugins::agent_profiles::ResearchAccess::Read;
         profile.research_transport=litshop_plugins::agent_profiles::ResearchTransport::Native;
         profile
+    }
+    /// Catalog consistency, not new authority: every existing scoped
+    /// literature read offered by the scheduled picker passes the closed
+    /// scheduler allowlist only when its own immutable profile ceiling
+    /// includes it. No child process is launched by this regression.
+    #[cfg(unix)]
+    #[test]
+    fn scheduled_scoped_literature_reads_exact_catalog_and_ceiling()->Result<()>{
+        use crate::tool_runtime::{tool_registry,ToolScope};
+        use litshop_plugins::agent_profiles::{ResearchAccess,ResearchTransport};
+        let temp=tempfile::tempdir()?;
+        let mut profile=executable_fixture(temp.path(),b"#!/bin/sh\nexit 93\n");
+        let reads=tool_registry().iter().filter(|d|d.scope!=ToolScope::WholeLibrary&&!d.requires_write())
+            .map(|d|d.definition()).collect::<Vec<_>>();
+        let find=reads.iter().find(|d|d["name"]==litshop_plugins::evidence_wire::TOOL).cloned()
+            .context("Scoped attachment finder missing from provider registry")?;
+        let mut names=reads.iter().map(|d|d["name"].as_str().unwrap().to_owned()).collect::<BTreeSet<_>>();
+        // The presence of extra explicit profile ceilings is not enough to
+        // admit a scheduled mutation or external disclosure.
+        names.insert("update_item".into());names.insert("search_public_literature".into());
+        profile.research_tools=Some(names.clone());profile.allow_library_scope=false;
+        let write=tool_registry().iter().find(|d|d.name=="update_item").unwrap().definition();
+        let external=crate::public_search::definition();
+        for transport in [ResearchTransport::Native,ResearchTransport::Xml]{
+            profile.research_transport=transport;profile.research_access=ResearchAccess::Read;
+            let launch=profile.review()?;
+            profile_allows_catalog(&launch,&reads)?;
+            profile_allows_catalog(&launch,std::slice::from_ref(&find))?;
+            // Missing exact ceiling still denies the same reviewed schema.
+            let mut without=profile.clone();without.research_tools.as_mut().unwrap().remove(litshop_plugins::evidence_wire::TOOL);
+            assert!(profile_allows_catalog(&without.review()?,std::slice::from_ref(&find)).is_err());
+            profile.research_access=ResearchAccess::ReadWrite;
+            let launch=profile.review()?;
+            assert!(profile_allows_catalog(&launch,std::slice::from_ref(&write)).is_err());
+            assert!(profile_allows_catalog(&launch,std::slice::from_ref(&external)).is_err());
+            profile.research_access=ResearchAccess::Off;
+            assert!(profile_allows_catalog(&profile.review()?,std::slice::from_ref(&find)).is_err());
+        }
+        Ok(())
     }
     #[cfg(unix)]
     fn project_runner(project:&crate::study_project::StudyProject)->StudyRunner{

@@ -174,6 +174,8 @@ pub struct NegotiatedCapabilities {
     pub protocol_version:u32,
     pub native_research:bool,
     pub prompt_capabilities:PromptCapabilities,
+    /// Advertised new-session instruction carrier (standard or actual AGY
+    /// append extension). Not a load/resume grant or acceptance receipt.
     pub system_prompt:bool,
     pub load:bool,
     pub resume:bool,
@@ -252,7 +254,7 @@ impl NegotiatedCapabilities {
         let enabled=|path:&str|caps.pointer(path).is_some_and(|x|x.is_object()||x==true);
         let mut out=Self{protocol_version:1,prompt_capabilities:PromptCapabilities::from_agent(caps),
             native_research:caps.get("_meta").and_then(|m|m.get(crate::acp::RESEARCH_EXTENSION))==Some(&serde_json::json!({"version":1})),
-            system_prompt:caps.pointer("/sessionCapabilities/systemPrompt").is_some_and(Value::is_object),
+            system_prompt:crate::agy_session::supports_new_session_instructions(caps),
             load:enabled("/loadSession"),resume:enabled("/sessionCapabilities/resume"),
             option_defaults:enabled("/sessionCapabilities/options"),auth_method_count,
             options:parse_config_options(&state["configOptions"]),
@@ -1400,6 +1402,16 @@ impl Drop for SessionManager{fn drop(&mut self){for id in self.entries.keys(){le
 #[cfg(test)]
 mod negotiated_tests {
     use super::*;
+    #[test]
+    fn agy_append_is_new_session_instruction_support_not_native_tool_support(){
+        for (value,supported) in [(serde_json::json!(true),true),(serde_json::json!(false),false),(serde_json::json!("true"),false),(Value::Null,false)]{
+            let caps=serde_json::json!({"_meta":{"antigravity":{"systemPrompt":{"append":value},"tier":true,"turnUsage":true}}});
+            let projected=NegotiatedCapabilities::from_attach(&caps,&Value::Null,0);
+            assert_eq!(projected.system_prompt,supported);
+            assert!(!projected.native_research&&!projected.load&&!projected.resume);
+            assert!(!crate::agent_telemetry::quota_advertised(&caps));
+        }
+    }
     #[test]
     fn legacy_choices_are_exact_and_modern_options_supersede_them(){
         let mut state=serde_json::json!({
