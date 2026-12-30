@@ -2121,7 +2121,7 @@ pub(super) fn open_agent_config(library_root:PathBuf,cx:&mut App)->Result<()>{op
 pub(super) fn open_agent_add_owned(library_root:PathBuf,parent:&mut Window,cx:&mut Context<AgentWindow>)->Result<()>{
     // Real modal frame, with a parent input shield/focus restoration. The
     // child has its own form/entity; the underlying chat is never rendered as settings.
-    let spec=crate::owned_dialog::DialogSpec::new(i18n::text("agent.add-agent"),560.,440.).min_size(400.,320.);
+    let spec=crate::owned_dialog::DialogSpec::new(i18n::text("agent.add-agent"),560.,335.).min_size(400.,300.);
     crate::owned_dialog::open(parent,cx,spec,move|owner,window,cx|{
         let mut v=AgentWindow::new(false,String::new(),library_root,true,window,cx);
         let receipt=std::rc::Rc::new(std::cell::Cell::new(None::<String>));
