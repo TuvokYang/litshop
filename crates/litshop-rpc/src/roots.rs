@@ -142,4 +142,54 @@ impl RootBinding {
         }
         Ok(())
     }
+    /// Additional writer-control checks. Existing storage controls cannot be
+    /// symlink/reparse aliases. Core retains the lifetime writer lock.
+    pub(crate) fn verify_write(&self) -> Result<()> {
+        self.verify_projection()?;
+        identity(&self.path.join("staging"), true)?;
+        for (name, dir) in [
+            (".writer.lock", false),
+            ("metadata-ingest", true),
+            ("metadata-edit-batches", true),
+        ] {
+            let path = self.path.join(name);
+            match fs::symlink_metadata(&path) {
+                Ok(_) => {
+                    identity(&path, dir)?;
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+                Err(e) => return Err(e.into()),
+            }
+        }
+        Ok(())
+    }
+}
+
+/// Retained identity of authority and writer control paths. If an external
+/// process replaces the lock file or top-level unit/staging directory, the
+/// old daemon does not continue mutating a disconnected location.
+pub(crate) struct WriterProof {
+    lock: Identity,
+    units: Identity,
+    staging: Identity,
+}
+impl WriterProof {
+    pub(crate) fn capture(root: &RootBinding) -> Result<Self> {
+        root.verify_write()?;
+        Ok(Self {
+            lock: identity(&root.path.join(".writer.lock"), false)?,
+            units: identity(&root.path.join("units"), true)?,
+            staging: identity(&root.path.join("staging"), true)?,
+        })
+    }
+    pub(crate) fn verify(&self, root: &RootBinding) -> Result<()> {
+        root.verify_write()?;
+        ensure!(
+            self.lock == identity(&root.path.join(".writer.lock"), false)?
+                && self.units == identity(&root.path.join("units"), true)?
+                && self.staging == identity(&root.path.join("staging"), true)?,
+            "Metadata writer authority changed"
+        );
+        Ok(())
+    }
 }

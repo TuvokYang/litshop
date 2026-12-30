@@ -1,9 +1,11 @@
 # Local application Protobuf IPC
 
-This crate implements a real, continuously running, **read-only** `litshopd`
-child and a typed synchronous client intended for a frontend background worker.
-It is a foundation, not full GPUI/VS Code cutover. Frontend application
-behavior and Core storage schema are unchanged in this revision.
+This crate implements a real, continuously running `litshopd` child and
+typed synchronous client intended for a frontend background worker. The
+default is read-only; a separately reviewed startup may acquire the sole
+native Core writer for single-item metadata mutations. It is not the full
+GPUI cutover; the existing GUI remains a separate legacy client which cannot
+acquire a second writer while the daemon owns the library.
 
 ## One protocol
 
@@ -29,14 +31,17 @@ schema; v1 has no listener or bearer token.
 ## Direction and ownership
 
 - GPUI / VS Code -> Application RPC -> litshopd: literature list/search/get,
-  project list; later single-authority mutation and events.
+  project list; explicit reviewed metadata create/edit and committed-event polling.
 - litshopd -> Host RPC -> active GPUI / VS Code: actual PDF preview capability
   query now; later reviewed openDocument, showDiff, pickFile, workspaceCurrent
   and workspaceWatch. Use the editor's registered PDF viewer, native file tree,
   diff and editing UI. No arbitrary host command, native renderer or file editor
   is implemented here. Unsupported operations are denied.
-- Backend owns storage and derived indexes; frontends will not invoke Core
-  directly **after** the full cutover, which is still pending.
+- Backend owns the writable connection and derived indexes in writer mode;
+  the Core lifetime lock prevents a parallel legacy writer. GPUI must replace
+  its direct library operations with the typed RPC client on a background
+  worker before the production cutover. No duplicate writer or CLI invocation
+  implements this workflow.
 - Future areas: `app/vscode` extension, `ui/webview` reusable UI, `ui/gpui`
   native RPC client. Existing native GUI remains in its Alpha30 location.
   Dline runtime is independent; no Zotero Bridge.
@@ -60,7 +65,8 @@ This is not protection from a hostile concurrent filesystem replacement or a
 hostile owner-selected daemon executable.
 
 Current application methods: initialize, capabilities, library list/search/get,
-research list. Backend reverse Host request is issued during initialize only
+research list, reviewed metadata create/edit, cancel-review, revoke-writer and
+bounded committed event polling. Backend reverse Host request is issued during initialize only
 when the active host explicitly declares preview capability. It reports actual
 supported/unsupported; it does not open or render a PDF. The client is
 synchronous and must run off UI thread. Deadline/cancellation revokes the
@@ -72,5 +78,72 @@ operation, root scope, wrong ID/direction, frame bounds and cancellation.
 Optional Node 24 generated-binding interoperability fixture:
 `LITSHOP_TEST_RPC_NODE=/absolute/node LITSHOP_TEST_RPC_TS_SCRIPT=/absolute/proto/verify.mjs cargo test --locked -p litshop-rpc`
 (after pinned npm dependencies installed). No Windows runtime, full UI cutover,
-write authority, real VS Code editor registration or Dline task execution is
-claimed.
+native Windows writer operation, real VS Code editor registration or Dline task
+execution is claimed.
+
+## Metadata writer: review, commit and recovery
+
+A frontend must explicitly approve opening the selected **existing** library
+in writable mode. Pass the extra fixed argv pair `--metadata-writes allow`
+(or `SpawnOptions.metadata_writes = true`) only for that approved mode.
+The child holds Core's existing lifetime writer lock from startup until a
+successful `revokeWriter` or process termination. Another daemon, CLI or
+legacy GPUI writer cannot concurrently acquire it. A separate read-only
+connection can read the committed projection. This is not authentication of
+an arbitrary remote client: the command is launched by the owner and the
+private inherited pipes are the only exposed transport. No external server,
+network RPC, default write mode, external process or shell is used.
+
+1. Read item detail. Writer scope returns its whitelisted `EditableMetadata`
+   and SHA-256 of the complete, serialized logical current manifest. The SHA
+   binds notes, attachments and reserved extra metadata without disclosing
+   their raw contents or permitting their mutation. Existing items use exact
+   revision + SHA to prevent stale concurrent edits. A new item has no prior
+   manifest. All fields must be within the bounded wire representation.
+2. Allocate a fresh canonical operation UUID; retain it locally. Request
+   `reviewMetadata` with the exact operation and the negotiated connection
+   owner session. The server echoes exact before/after metadata, operation ID,
+   item ID/revision/digest when editing, and an opaque one-use review ID +
+   review SHA. It does not mutate Core during review. The owner-facing UI
+   must show the actual reviewed fields and require explicit approval; this
+   is a trusted application-client boundary, not an Agent tool or external
+   authorization endpoint. No default acceptance.
+3. On approval call `commitMetadata` with that exact owner session, review ID
+   and SHA, with no replacement data. A cancellation removes the ephemeral
+   review; revoking destroys all reviews and releases the writer. A new
+   connection never accepts a prior connection's review or owner token. The
+   client rechecks retained storage/root/lock/units/staging identities, and
+   Core rechecks the exact revision and durable native edit plan before
+   publication. The original metadata's non-editable extra fields, source
+   files, notes, annotations and retained history remain untouched.
+4. A committed result carries the operation UUID and exact verified
+   historical item revision. Creation reuses Core's durable metadata-ingest
+   operation mapping, with a SHA-bound origin. Editing reuses Core's
+   single-entry metadata edit journal and its native before/after witness.
+   Retrying the same operation ID with changed input is refused. If a reply
+   is lost, explicitly re-review the exact operation UUID/fields after
+   reconnect: the native journal verifies and reports an existing disposition
+   instead of creating a duplicate or publishing another revision. An
+   observed-equivalent revision, authority committed with projection pending,
+   or in-doubt result is not a successful fresh commit; inspect/recover it
+   before further changes. No automatic replay. A crash after the commit
+   boundary may have committed; a timeout/process stop cannot promise
+   rollback of durable authority. The native journal remains independently
+   recoverable by existing Core recovery routines. A separate RPC recovery
+   workflow for unresolved projection recovery is not implemented yet.
+5. `pollCommittedEvents` is a bounded, cursor-based read of the **current
+   daemon's** committed mutations, not a push subscription or a cross-process
+   event log. Initial/missing cursor, epoch mismatch on reconnect, future
+   cursor or expired 128-event replay window returns `reset_required` plus
+   a new high-water cursor: reload library state and resume polling. A prior
+   committed operation re-inspected does not emit a duplicate event.
+   Canonical units, not events, remain authoritative.
+
+Linux actual isolated subprocess integration verifies default read-only
+refusal, exact create/edit, existing note/extra preservation, two-writer denial, stale revision/digest, wrong
+owner, review cancellation and revocation, no duplicate after reconnect,
+committed event cursor, explicit reset, canceled precommit and replaced
+storage root refusal. The protocol does not claim protection against a
+hostile same-user process racing filesystem operations, or recoverable
+transactional multi-unit mutation; Core's independent durable unit
+publication remains the authority.

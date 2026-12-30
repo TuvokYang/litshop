@@ -90,9 +90,18 @@ pub struct ReadScope {
     library: RootBinding,
     reader: LibraryReader,
     studies: Option<RootBinding>,
+    writer: Option<crate::mutation::Engine>,
 }
 impl ReadScope {
     pub fn open(library: &Path, research_base: Option<&Path>) -> Result<Self> {
+        Self::open_mode(library, research_base, false)
+    }
+    /// Explicit startup opt-in. No mutation capability on ordinary read-only
+    /// launches. Opening a writer fails if another Core writer owns the root.
+    pub fn open_metadata_writer(library: &Path, research_base: Option<&Path>) -> Result<Self> {
+        Self::open_mode(library, research_base, true)
+    }
+    fn open_mode(library: &Path, research_base: Option<&Path>, writer: bool) -> Result<Self> {
         let library = RootBinding::open(library)?;
         library.verify_projection()?;
         let reader = LibraryReader::open(library.path())?;
@@ -100,10 +109,14 @@ impl ReadScope {
         if let Some(s) = &studies {
             validate_disjoint(s.path(), library.path())?;
         }
+        let writer = writer
+            .then(|| crate::mutation::Engine::open(&library))
+            .transpose()?;
         Ok(Self {
             library,
             reader,
             studies,
+            writer,
         })
     }
     fn capabilities(&self, preview: PreviewAvailability) -> Capabilities {
@@ -111,13 +124,19 @@ impl ReadScope {
             protocol_version: PROTOCOL_VERSION,
             library_read: true,
             research_read: self.studies.is_some(),
-            mutation: false,
+            mutation: self.writer.is_some(),
             event_subscription: false,
             workspace_bridge: false,
             agent_runtime_bridge: false,
             max_frame_bytes: MAX_FRAME_BYTES as u32,
             max_page: MAX_PAGE,
             host_pdf_preview: preview as i32,
+            owner_session: self
+                .writer
+                .as_ref()
+                .map(|w| w.owner().to_owned())
+                .unwrap_or_default(),
+            committed_event_poll: self.writer.is_some(),
         }
     }
     fn guarded<F: FnOnce() -> WireResult<Reply>>(&self, action: F) -> WireResult<Reply> {
@@ -126,7 +145,7 @@ impl ReadScope {
         self.library.verify_projection().map_err(|_| storage())?;
         Ok(result)
     }
-    fn dispatch(&self, method: Method, preview: PreviewAvailability) -> WireResult<Reply> {
+    fn dispatch(&mut self, method: Method, preview: PreviewAvailability) -> WireResult<Reply> {
         match method {
             Method::Initialize(_) => Err(RpcError::new(-32002, "Session already initialized")),
             Method::Capabilities(_) => Ok(Reply::Capabilities(self.capabilities(preview))),
@@ -172,6 +191,14 @@ impl ReadScope {
                             "Item not available in reviewed library",
                         ));
                     }
+                    let (editable, manifest_sha256) = if self.writer.is_some() {
+                        (
+                            Some(crate::mutation::editable(&m)),
+                            crate::mutation::manifest_digest(&m)?,
+                        )
+                    } else {
+                        (None, String::new())
+                    };
                     let summary = bounded_summary(litshop_core::ItemSummary {
                         id: m.id,
                         title: m.title,
@@ -201,6 +228,8 @@ impl ReadScope {
                         attachments: count(m.attachments.len())?,
                         notes: count(m.notes.len())?,
                         annotations: count(m.annotations.len())?,
+                        editable,
+                        manifest_sha256,
                     }))
                 })
             }
@@ -244,6 +273,48 @@ impl ReadScope {
                     Ok(Reply::ResearchPage(ResearchPage { projects, next }))
                 })
             }
+            Method::ReviewMetadata(req) => {
+                let writer = self.writer.as_mut().ok_or_else(|| {
+                    RpcError::new(-32020, "Reviewed metadata writer unavailable or revoked")
+                })?;
+                writer.review(&self.library, req).map(Reply::MutationReview)
+            }
+            Method::CommitMetadata(req) => {
+                let writer = self.writer.as_mut().ok_or_else(|| {
+                    RpcError::new(-32020, "Reviewed metadata writer unavailable or revoked")
+                })?;
+                writer
+                    .commit(&self.library, req)
+                    .map(Reply::MutationReceipt)
+            }
+            Method::CancelReview(req) => {
+                let writer = self.writer.as_mut().ok_or_else(|| {
+                    RpcError::new(-32020, "Reviewed metadata writer unavailable or revoked")
+                })?;
+                writer.cancel(req).map(Reply::Completed)
+            }
+            Method::RevokeWriter(req) => {
+                self.writer
+                    .as_ref()
+                    .ok_or_else(|| {
+                        RpcError::new(-32020, "Reviewed metadata writer unavailable or revoked")
+                    })?
+                    .authorize(&req.owner_session)?;
+                // Destroy the exact owner lease, all reviews, and release the
+                // Core lifetime writer lock before acknowledgement.
+                self.writer.take();
+                Ok(Reply::Completed(Empty {}))
+            }
+            Method::PollCommittedEvents(req) => {
+                self.library.verify().map_err(|_| storage())?;
+                self.writer
+                    .as_ref()
+                    .ok_or_else(|| {
+                        RpcError::new(-32020, "Reviewed metadata writer unavailable or revoked")
+                    })?
+                    .poll(req)
+                    .map(Reply::CommittedEvents)
+            }
         }
     }
 }
@@ -271,7 +342,7 @@ fn reply(id: u64, result: WireResult<Reply>) -> Frame {
 /// Private inherited full-duplex stream. The only implemented reverse Host
 /// method is an actual read-only preview capability query. Other methods in
 /// the schema are not enabled; no shell/editor action occurs in this slice.
-pub fn serve(scope: ReadScope, mut input: impl Read, mut output: impl Write) -> Result<()> {
+pub fn serve(mut scope: ReadScope, mut input: impl Read, mut output: impl Write) -> Result<()> {
     let mut initialized = false;
     let mut last = 0;
     let mut preview = PreviewAvailability::Unspecified;

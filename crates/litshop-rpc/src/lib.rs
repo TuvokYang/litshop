@@ -1,8 +1,10 @@
 //! Bounded application Protobuf RPC, separate from ACP JSON-RPC and Dline.
-//! v1 implements a read-only local application daemon and the reverse active
-//! Host PDF preview capability probe. No writer, listener, or Agent execution.
+//! v1 local application daemon and reverse Host PDF capability query.
+//! Explicit startup metadata writer; default read-only. No listener, Agent
+//! execution or unrestricted Host actions.
 pub mod client;
 mod framing;
+mod mutation;
 mod roots;
 mod server;
 pub use framing::{read_frame, write_frame};
