@@ -395,6 +395,10 @@ impl StudyTodoLease {
                 let mut entries = Vec::new();
                 let mut bytes = 0usize;
                 for event in view.events {
+                    // Retained private owner messages have NOT been delivered
+                    // to any Agent. Advance the cursor, but never disclose
+                    // their private records through task tools.
+                    if event.kind=="owner_task_input"{scanned=event.seq;continue;}
                     if task_id
                         .as_ref()
                         .is_some_and(|id| event.task_id.as_ref() != Some(id))
@@ -754,6 +758,30 @@ mod tests {
     }
     fn list(lease: &StudyTodoLease) -> Result<Value> {
         lease.call_tool("list_study_tasks", &json!({"offset":0,"limit":32}))
+    }
+    #[test]
+    fn undelivered_owner_input_is_not_an_agent_history_result()->Result<()> {
+        let (_temp,project,mut store)=setup()?;
+        let id=store.add_task(spec("child",vec![]))?;
+        let rev=store.snapshot()?.tasks[0].revision;
+        let run=store.claim_ready(1,&BTreeMap::from([(id.clone(),rev)]))?.remove(0);
+        store.mark_running(&id,&run.run_id)?;
+        let expected=store.snapshot()?.tasks[0].revision;
+        let private="private undelivered owner note";
+        store.retain_owner_task_input(&project,&project.snapshot()?,&id,expected,&run.run_id,private,&||true)?;
+        let lease=StudyTodoReview::prepare(&project,"read",&names(false))?.approve(true,|_|panic!("read must not ask write approval"))?;
+        let schedule=store.snapshot()?.revision;
+        let mut cursor=0;
+        loop{
+            let page=lease.call_tool("list_study_task_history",&json!({"after":cursor,"limit":1,"expected_schedule_revision":schedule,"task_id":id}))?;
+            assert!(!page.to_string().contains(private));assert!(!page.to_string().contains("owner_task_input"));
+            match page["next_after"].as_u64(){
+                Some(next)=>{assert!(next>cursor);cursor=next;}
+                None=>break,
+            }
+        }
+        assert_eq!(store.recent_owner_task_inputs(&id,16)?.entries[0].text,private);
+        Ok(())
     }
     #[test]
     fn read_actual_committed_history_while_writer_owned_no_implicit_recovery() -> Result<()> {

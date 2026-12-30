@@ -35,6 +35,9 @@ pub const MAX_STUDY_EVENTS: u64 = 100_000;
 pub const MAX_STUDY_HISTORY_PAGE: usize = 1000;
 const MAX_TEXT: usize = 16 * 1024;
 const MAX_TITLE: usize = 512;
+const MAX_OWNER_TASK_INPUTS:usize=2048;
+const MAX_OWNER_INPUTS_PER_TASK:usize=128;
+
 const MAX_EVENT: usize = 200 * 1024;
 const MAX_JOURNAL: u64 = 512 * 1024 * 1024;
 // A successfully encoded record can expand a string's control characters up to
@@ -152,6 +155,31 @@ impl TaskTimeline {
         Some(self.ended_ms.unwrap_or(now_ms).saturating_sub(start))
     }
 }
+/// Owner-retained input scoped to an exact scheduler attempt. This is not
+/// an ACP transcript turn, tool authorization, or delivery receipt. Current
+/// scheduled ACP has no negotiated unsolicited mid-turn injection, so only
+/// Undelivered exists until a scheduler-specific reviewed delivery protocol.
+#[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(rename_all="snake_case")]
+pub enum OwnerTaskInputDelivery { Undelivered }
+#[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct OwnerTaskInput {
+    pub id:String,
+    pub project_id:String,
+    pub project_generation:u64,
+    pub task_id:String,
+    pub task_revision:u64,
+    pub attempt_id:String,
+    pub text:String,
+    pub sequence:u64,
+    pub created_ms:u64,
+    pub delivery:OwnerTaskInputDelivery,
+}
+#[derive(Debug,Clone,Default,PartialEq,Eq)]
+pub struct OwnerTaskInputPage { pub total:usize, pub entries:Vec<OwnerTaskInput> }
+
+
 /// A TODO is a checklist item within one DAG task, not a schedulable node.
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
@@ -407,6 +435,8 @@ enum Action {
         expected: u64,
         spec: TaskSpec,
     },
+    OwnerPrompt { id:String, expected:u64, prompt:String },
+    OwnerTaskInput { id:String, expected:u64, project_id:String, project_generation:u64, run:String, message_id:String, text:String },
     Delegate { id:String, spec:TaskSpec, parent_run:String, agent:TaskAgentChoice },
     Assign { id: String, expected: u64, agent: TaskAgentChoice },
     Claim {
@@ -478,6 +508,8 @@ impl Action {
             Self::Create { .. } => (None, "create"),
             Self::Add { id, .. } => (Some(id), "add"),
             Self::Edit { id, .. } => (Some(id), "edit"),
+            Self::OwnerPrompt{id,..}=>(Some(id),"owner_prompt"),
+            Self::OwnerTaskInput{id,..}=>(Some(id),"owner_task_input"),
             Self::Delegate {id,..} => (Some(id),"delegate"),
             Self::Assign { id, .. } => (Some(id), "assign"),
             Self::Claim { id, .. } => (Some(id), "claim"),
@@ -523,6 +555,7 @@ struct Projection {
     tasks: BTreeMap<String, TaskRecord>,
     runs: BTreeSet<String>,
     todos:BTreeMap<String,StudyTodo>,
+    owner_task_inputs:BTreeMap<String,OwnerTaskInput>,
 }
 
 fn bounded(text: &str, limit: usize, empty: bool, field: &str) -> Result<()> {
@@ -740,6 +773,10 @@ impl Projection {
     }
     fn observe_time(&mut self, action:&Action,time:u64) {
         match action{
+            Action::OwnerTaskInput{message_id,..}=>{
+                if let Some(input)=self.owner_task_inputs.get_mut(message_id){input.created_ms=time;}
+                return; // no fake work time/task activity or model delivery
+            },
             Action::TodoAdd{id,..}=>{if let Some(t)=self.todos.get_mut(id){t.created_ms=time;t.updated_ms=time;}},
             Action::TodoStatus{id,status,..}=>{if let Some(t)=self.todos.get_mut(id){
                 t.updated_ms=time;
@@ -872,6 +909,30 @@ impl Projection {
                     r.task.dependencies = spec.dependencies.clone();
                     r.task.parent_id = spec.parent_id.clone();
                 });
+            }
+            Action::OwnerPrompt{id,expected,prompt}=>{
+                let task=&self.current(id,*expected)?.task;
+                ensure!(task.status==TaskStatus::Pending&&task.active_run.is_none(),"Only an exact pending task can accept a saved owner prompt");
+                bounded(prompt,MAX_TEXT,false,"owner task prompt")?;
+                ensure!(task.prompt!=*prompt,"Owner task prompt has not changed");
+                // Only prompt and revision change. Parent, dependencies, role,
+                // task route, existing claims and sibling attempts stay intact.
+                self.update(id,seq,|r|r.task.prompt=prompt.clone());
+            }
+            Action::OwnerTaskInput{id,expected,project_id,project_generation,run,message_id,text}=>{
+                let task=&self.current(id,*expected)?.task;
+                ensure!(task.status==TaskStatus::Running&&task.active_run.as_deref()==Some(run.as_str()),"Owner input belongs to a stale or nonrunning task attempt");
+                bounded(text,MAX_TEXT,false,"retained owner task input")?;
+                ensure!(valid_id(project_id)&&*project_generation>0&&valid_id(message_id)&&valid_id(run)
+                    &&!self.owner_task_inputs.contains_key(message_id)&&self.owner_task_inputs.len()<MAX_OWNER_TASK_INPUTS
+                    &&self.owner_task_inputs.values().filter(|m|m.task_id==*id).count()<MAX_OWNER_INPUTS_PER_TASK,
+                    "Invalid or excessive retained owner input");
+                self.owner_task_inputs.insert(message_id.clone(),OwnerTaskInput{id:message_id.clone(),
+                    project_id:project_id.clone(),project_generation:*project_generation,task_id:id.clone(),
+                    task_revision:*expected,attempt_id:run.clone(),text:text.clone(),sequence:seq,created_ms:0,
+                    delivery:OwnerTaskInputDelivery::Undelivered});
+                // Deliberately no task revision/output, role, scope or queue
+                // transition. This is owner evidence retained but not sent.
             }
             Action::Assign { id, expected, agent } => {
                 agent.validate()?;
@@ -1083,7 +1144,7 @@ impl Projection {
         }
         // Summary commits are derived output, not a new summary signal
         // and not a dependency/result or task-revision mutation.
-        if !matches!(action,Action::SummaryCommit{..}|Action::Lifecycle{event:
+        if !matches!(action,Action::OwnerTaskInput{..}|Action::SummaryCommit{..}|Action::Lifecycle{event:
             crate::lifecycle_tools::LifecycleEvent::Question{..}|crate::lifecycle_tools::LifecycleEvent::Answer{..}
             |crate::lifecycle_tools::LifecycleEvent::QuestionDenied{..}|crate::lifecycle_tools::LifecycleEvent::QuestionInterrupted{..},..}) {
             if let Some(record)=action.parts().0.and_then(|id|self.tasks.get_mut(id)){
@@ -1619,6 +1680,37 @@ impl StudyStore {
     }
     pub fn assign_agent(&mut self, id: &str, expected_revision: u64, agent: TaskAgentChoice) -> Result<()> {
         self.append(vec![Action::Assign { id: id.into(), expected: expected_revision, agent }])
+    }
+    /// Save only an exact Pending task's instruction. Unlike graph editing,
+    /// a sibling/coordinator running is not a reason to deny this local
+    /// revision-fenced owner action; claiming remains entirely separate.
+    pub fn save_owner_prompt(&mut self, project:&StudyProject, expected_project:&ProjectSnapshot,
+        id:&str, expected_revision:u64, prompt:&str, guard:&dyn Fn()->bool)->Result<()> {
+        ensure!(self.root==project.root().join("schedule"),"Owner prompt belongs to another project schedule");
+        project.try_with_reviewed_snapshot(expected_project,||{
+            self.append_guarded(vec![Action::OwnerPrompt{id:id.into(),expected:expected_revision,prompt:prompt.into()}],guard)
+        })
+    }
+    /// Persist unpublished owner input for a specific live run. No native
+    /// tool or ACP transport can read/drain this inbox or claim delivery.
+    pub fn retain_owner_task_input(&mut self,project:&StudyProject,expected_project:&ProjectSnapshot,
+        id:&str,expected_revision:u64,run:&str,text:&str,guard:&dyn Fn()->bool)->Result<String>{
+        ensure!(self.root==project.root().join("schedule"),"Owner input belongs to another project schedule");
+        let message_id=new_id();
+        project.try_with_reviewed_snapshot(expected_project,||self.append_guarded(vec![Action::OwnerTaskInput{
+            id:id.into(),expected:expected_revision,project_id:expected_project.id.clone(),project_generation:expected_project.generation,
+            run:run.into(),message_id:message_id.clone(),text:text.into(),
+        }],guard))?;
+        Ok(message_id)
+    }
+    /// Owner presentation only, bounded latest rows in chronological order.
+    /// Attempt and delivery provenance survives retry/reopen without replay.
+    pub fn recent_owner_task_inputs(&self,id:&str,limit:usize)->Result<OwnerTaskInputPage>{
+        self.healthy()?;self.state.task(id)?;
+        ensure!((1..=32).contains(&limit),"Invalid owner inbox page limit");
+        let mut rows=self.state.owner_task_inputs.values().filter(|m|m.task_id==id).collect::<Vec<_>>();
+        rows.sort_by_key(|m|m.sequence);
+        Ok(OwnerTaskInputPage{total:rows.len(),entries:rows.into_iter().rev().take(limit).rev().cloned().collect()})
     }
     pub fn edit_task(&mut self, id: &str, expected_revision: u64, spec: TaskSpec) -> Result<()> {
         self.append(vec![Action::Edit {
@@ -2651,6 +2743,72 @@ mod tests {
         conn.execute_batch("DROP TRIGGER scheduler_no_update; UPDATE scheduler_events SET body=replace(body,'Original title','Forged title') WHERE body LIKE '%Original title%'; CREATE TRIGGER scheduler_no_update BEFORE UPDATE ON scheduler_events BEGIN SELECT RAISE(ABORT,'immutable scheduler journal'); END;").unwrap();
         assert!(TodoHistoryReader::open(dir.path(),final_item).unwrap().page(0,32).is_err());
     }
+    #[test]
+    fn pending_owner_prompt_and_active_undelivered_input_are_exact_independent_and_durable()->Result<()>{
+        let temp=tempfile::tempdir()?;
+        let library=temp.path().join("library");fs::create_dir(&library)?;
+        let project=StudyProject::create(&temp.path().join("projects"),&library,"Study","Owner inputs")?;
+        let project_snapshot=project.snapshot()?;
+        let control=project.root().join("schedule");fs::create_dir(&control)?;
+        let mut store=StudyStore::create(&control,"Study","")?;
+        let coordinator=store.add_task(spec("Coordinator",&[]))?;
+        let blocked=store.add_task(TaskSpec{title:"Blocked child".into(),prompt:"Initial blocked".into(),dependencies:vec![coordinator.clone()],parent_id:Some(coordinator.clone())})?;
+        let parallel=store.add_task(TaskSpec{title:"Parallel child".into(),prompt:"Initial parallel".into(),dependencies:vec![],parent_id:Some(coordinator.clone())})?;
+        let choice=TaskAgentChoice{profile_id:"executor".into(),profile_revision:1,binding:None};
+        store.assign_agent(&parallel,task(&store,&parallel).revision,choice.clone())?;
+        let original=task(&store,&parallel);let original_blocked=task(&store,&blocked);
+        let coord=store.claim_ready(1,&BTreeMap::from([(coordinator.clone(),task(&store,&coordinator).revision)]))?.remove(0);
+        store.mark_running(&coordinator,&coord.run_id)?;
+        let coord_before=task(&store,&coordinator);
+        store.save_owner_prompt(&project,&project_snapshot,&parallel,original.revision,"Owner direct input",&||true)?;
+        store.save_owner_prompt(&project,&project_snapshot,&blocked,original_blocked.revision,"Owner saved blocked child",&||true)?;
+        let parallel_saved=task(&store,&parallel);let blocked_saved=task(&store,&blocked);
+        assert_eq!(parallel_saved.prompt,"Owner direct input");assert_eq!(parallel_saved.assigned_agent,Some(choice));
+        assert_eq!(parallel_saved.parent_id,original.parent_id);assert_eq!(parallel_saved.dependencies,original.dependencies);
+        assert_eq!(parallel_saved.title,original.title);assert!(parallel_saved.revision>original.revision);
+        assert_eq!(task(&store,&coordinator),coord_before);
+        assert_eq!(blocked_saved.blocked_by,vec![coordinator.clone()]);
+        assert!(store.claim_ready(2,&BTreeMap::from([(blocked.clone(),blocked_saved.revision)]))?.is_empty());
+        assert!(store.claim_ready(2,&BTreeMap::from([(parallel.clone(),original.revision)]))?.is_empty());
+        assert!(store.claim_ready(1,&BTreeMap::from([(parallel.clone(),parallel_saved.revision)]))?.is_empty());
+        assert!(store.save_owner_prompt(&project,&project_snapshot,&parallel,original.revision,"Stale input",&||true).is_err());
+        assert!(store.save_owner_prompt(&project,&project_snapshot,&parallel,parallel_saved.revision,"Denied",&||false).is_err());
+        let mut stale_project=project_snapshot.clone();stale_project.generation+=1;
+        assert!(store.save_owner_prompt(&project,&stale_project,&parallel,parallel_saved.revision,"Wrong project generation",&||true).is_err());
+        let wrong_project=StudyProject::create(&temp.path().join("projects"),&library,"Other project","")?;
+        assert!(store.save_owner_prompt(&wrong_project,&wrong_project.snapshot()?,&parallel,parallel_saved.revision,"Wrong project",&||true).is_err());
+        let run=store.claim_ready(2,&BTreeMap::from([(parallel.clone(),parallel_saved.revision)]))?.remove(0);
+        assert_eq!(run.task.prompt,"Owner direct input");
+        store.mark_running_with_agent(&parallel,&run.run_id,Some(AttemptAgentReceipt{
+            profile_id:"executor".into(),profile_revision:1,profile_name:"Synthetic executor".into(),
+            executable_sha256:"01".repeat(32),prompt_sha256:"ab".repeat(32),role:None,
+        }))?;
+        let before=task(&store,&parallel);
+        assert!(store.save_owner_prompt(&project,&project_snapshot,&parallel,before.revision,"Not pending",&||true).is_err());
+        assert!(store.retain_owner_task_input(&project,&project_snapshot,&parallel,before.revision,&coord.run_id,"Wrong run",&||true).is_err());
+        assert!(store.retain_owner_task_input(&project,&project_snapshot,&parallel,before.revision,&run.run_id,"Denied",&||false).is_err());
+        assert!(store.retain_owner_task_input(&project,&stale_project,&parallel,before.revision,&run.run_id,"Wrong generation",&||true).is_err());
+        assert!(store.retain_owner_task_input(&wrong_project,&wrong_project.snapshot()?,&parallel,before.revision,&run.run_id,"Wrong project",&||true).is_err());
+        let message=store.retain_owner_task_input(&project,&project_snapshot,&parallel,before.revision,&run.run_id,"Private undelivered input",&||true)?;
+        assert_eq!(task(&store,&parallel),before); // not a delivered turn or plan mutation
+        let page=store.recent_owner_task_inputs(&parallel,16)?;
+        assert_eq!(page.total,1);let retained=page.entries[0].clone();
+        assert_eq!(retained.id,message);assert_eq!(retained.project_id,project_snapshot.id);
+        assert_eq!(retained.project_generation,project_snapshot.generation);assert_eq!(retained.attempt_id,run.run_id);
+        assert_eq!(retained.task_revision,before.revision);assert_eq!(retained.delivery,OwnerTaskInputDelivery::Undelivered);
+        assert!(retained.created_ms>0);assert!(store.recent_owner_task_inputs(&coordinator,16)?.entries.is_empty());
+        let events=store.history(0,100)?;
+        assert!(events.iter().any(|e|e.kind=="owner_prompt"&&e.payload["prompt"]=="Owner direct input"));
+        assert!(events.iter().any(|e|e.kind=="owner_task_input"&&e.payload["message_id"]==message));
+        store.finish(&parallel,&run.run_id,TaskStatus::Succeeded,"actual response only")?;
+        assert!(store.retain_owner_task_input(&project,&project_snapshot,&parallel,task(&store,&parallel).revision,&run.run_id,"Too late",&||true).is_err());
+        drop(store);
+        let reopened=StudyStore::open(&control)?;
+        assert_eq!(reopened.recent_owner_task_inputs(&parallel,16)?.entries,vec![retained]);
+        assert_eq!(task(&reopened,&parallel).last_output.as_deref(),Some("actual response only"));
+        Ok(())
+    }
+
     fn succeed(study: &mut StudyStore, claim: &StudyClaim, output: &str) {
         study.mark_running(&claim.task.id, &claim.run_id).unwrap();
         study
