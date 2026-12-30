@@ -37,3 +37,22 @@ test('read-only project and task projections preserve real status and measuremen
  assert.equal(decodeHostMessage({...project,snapshot:{...project.snapshot,progress:{...project.snapshot.progress,todoCounts:{done:301,total:300}}}}),undefined);
  assert.equal(decodeHostMessage({...read,snapshot:{...read.snapshot,progress:{...read.snapshot.progress,effectiveWork:{...work,coverage:'unknown'}}}}),undefined);
 });
+test('artifact controls require exact committed receipt and host capability; stale or forged intent never matches',async()=>{
+ const {isArtifactRef,visibleArtifactActions,matchArtifactIntent}=await import('../dist/contracts.js');
+ const artifact={projectId:'p',receiptId:'5d0bd3e9-657b-4ae9-aa17-1e5a161042d3',file:{workspaceId:'opaque-workspace',generation:2,relativePath:'src/results.svg',sha256:'a'.repeat(64)},kind:'svg',documentHandle:'opaque-handle-0001',actions:['open','preview']};
+ const snapshot={...base.snapshot,artifacts:[artifact],artifactCapabilities:{svg:['open']}};
+ const envelope={version:1,type:'research.intent',projectId:'p',taskId:'t',expectedRevision:1,requestId:'webview-1',command:{kind:'open_artifact',artifact,mode:'open'}};
+ assert.ok(isArtifactRef(artifact));
+ assert.deepEqual(visibleArtifactActions(snapshot,artifact),['open']);
+ assert.deepEqual(matchArtifactIntent(snapshot,envelope),{artifact,mode:'open'});
+ assert.deepEqual(visibleArtifactActions({...snapshot,artifactCapabilities:undefined},artifact),[]);
+ assert.equal(matchArtifactIntent({...snapshot,artifactCapabilities:undefined},envelope),undefined);
+ for(const patch of [{projectId:'wrong'},{taskId:'wrong'},{expectedRevision:0},{command:{...envelope.command,mode:'preview'}},{command:{...envelope.command,kind:'open_file'}}])assert.equal(matchArtifactIntent(snapshot,{...envelope,...patch}),undefined);
+ for(const forged of [{...artifact,projectId:'wrong'},{...artifact,receiptId:'1d0bd3e9-657b-4ae9-aa17-1e5a161042d3'},{...artifact,documentHandle:'opaque-handle-9999'},{...artifact,file:{...artifact.file,relativePath:'different.svg'}},{...artifact,file:{...artifact.file,generation:3}},{...artifact,file:{...artifact.file,workspaceId:'other'}},{...artifact,file:{...artifact.file,sha256:'b'.repeat(64)}}])assert.equal(matchArtifactIntent(snapshot,{...envelope,command:{...envelope.command,artifact:forged}}),undefined);
+ for(const invalid of [{...artifact,receiptId:'model-supplied'},{...artifact,documentHandle:undefined},{...artifact,documentHandle:'file:///tmp/a'},{...artifact,documentHandle:'https://example.com/a'},{...artifact,file:{...artifact.file,relativePath:'C:/private'}},{...artifact,file:{...artifact.file,absolutePath:'/tmp/a'}},{...artifact,file:{...artifact.file,sha256:undefined}},{...artifact,actions:['open','open']}])assert.equal(isArtifactRef(invalid),false);
+ assert.ok(decodeHostMessage({...base,snapshot}));
+ assert.equal(decodeHostMessage({...base,snapshot:{...snapshot,artifacts:[artifact,{...artifact,file:{...artifact.file,sha256:'b'.repeat(64)}}]}}),undefined);
+ assert.equal(decodeHostMessage({...base,snapshot:{...snapshot,artifacts:[{...artifact,projectId:'other'}]}}),undefined);
+ const metadata={...artifact,documentHandle:undefined,actions:[]};assert.ok(isArtifactRef(metadata));assert.deepEqual(visibleArtifactActions(snapshot,metadata),[]);
+ const html={...artifact,kind:'html'};assert.deepEqual(visibleArtifactActions(snapshot,html),[]);
+});
