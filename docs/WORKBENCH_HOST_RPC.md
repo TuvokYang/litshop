@@ -56,3 +56,18 @@ Illustrative application method groups (not yet implemented as a complete applic
 5. When Dline standalone becomes available, use its own native tool contribution and TaskProcess Host API adapter; retire temporary Litshop ACP scheduling/model config after single-authority cutover. Do not create a permanent parallel runtime.
 
 References: [VS Code Tree View](https://code.visualstudio.com/api/extension-guides/tree-view), [Virtual Documents and File System Provider](https://code.visualstudio.com/api/extension-guides/virtual-documents), [Custom Editor](https://code.visualstudio.com/api/extension-guides/custom-editors), [Remote Extensions](https://code.visualstudio.com/api/advanced-topics/remote-extensions).
+
+## Repository placement (user decision)
+
+```text
+app/
+  vscode/      VS Code extension entry, activation, native HostBridge and current WorkspaceBridge
+ui/
+  webview/     reusable presentation components and specialized views (no direct domain writes)
+  gpui/        Rust native frontend and GPUI HostBridge, actual application RPC client
+crates/
+  litshop-rpc/  versioned typed application/host RPC protocol and transport contracts
+  ...          core/domain/service crates without GPUI or VS Code dependencies
+```
+
+The current `crates/litshop-gui` moves to `ui/gpui` as part of the reviewed frontend isolation cutover, not in the middle of the ACP UI stabilization build. Update workspace membership, build/runtime provisioning, asset paths and platform scripts together in the migration; validate exact builds and retain package naming where needed. `app/vscode` consumes `ui/webview` where custom UI is necessary while delegating editors/PDF preview/native views/workspace to actual VS Code Host RPC capabilities. No frontend is permitted to become a second core writer. The service executable and schema remain independent of either frontend layout.
