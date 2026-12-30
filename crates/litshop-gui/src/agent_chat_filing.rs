@@ -12,9 +12,9 @@ fn bound(p:&ChatProject,current:&project_review::ProjectBinding)->bool{
     p.id==current.id&&p.root==current.root
 }
 #[derive(Clone,PartialEq,Eq,Default)]
-struct Stamp { draft:String, count:usize, last_len:usize }
+struct Stamp { draft:String, count:usize, last_len:usize, workspace_policy:Option<litshop_plugins::approval_policy::WorkspaceAccessPolicy> }
 impl Stamp {
-    fn from_body(body:&ChatBody)->Self{ Self{draft:body.draft.clone(),count:body.messages.len(),last_len:body.messages.last().map_or(0,|m|m.1.len())} }
+    fn from_body(body:&ChatBody)->Self{ Self{draft:body.draft.clone(),count:body.messages.len(),last_len:body.messages.last().map_or(0,|m|m.1.len()),workspace_policy:body.workspace_policy} }
 }
 struct Flight{rx:mpsc::Receiver<Result<(ChatRecord,Option<Arc<ChatPresence>>)>>,stamp:Stamp,destination:Option<project_review::ProjectBinding>}
 #[derive(Default)]
@@ -44,11 +44,11 @@ impl Filing {
     fn invalidate_list(&mut self){self.listed=None;}
 }
 fn stamp(c:&Conversation,cx:&App)->Stamp{
-    Stamp{draft:c.composer.read(cx).value().to_string(),count:c.messages.len(),last_len:c.messages.last().map_or(0,|m|m.1.len())}
+    Stamp{draft:c.composer.read(cx).value().to_string(),count:c.messages.len(),last_len:c.messages.last().map_or(0,|m|m.1.len()),workspace_policy:Some(c.workspace_policy)}
 }
 fn body(c:&Conversation,marker:&Stamp)->ChatBody{
     let title=c.messages.first().map(|_|conversation_title(c)).or_else(||marker.draft.split_whitespace().next().map(|t|t.chars().take(32).collect())).unwrap_or_else(||i18n::compact("agent.chat").to_string());
-    ChatBody{title,draft:marker.draft.clone(),messages:c.messages.clone()}
+    ChatBody{title,draft:marker.draft.clone(),messages:c.messages.clone(),workspace_policy:Some(c.workspace_policy)}
 }
 impl AgentWindow{
     pub(super) fn update_filing(&mut self,cx:&mut Context<Self>){
@@ -194,7 +194,7 @@ impl AgentWindow{
         let mut c=Conversation::new(id.to_owned(),"",window,cx);
         let p=row.project.as_ref().context(i18n::text("study.stale"))?;
         c.owner_project=Some(project_review::ProjectBinding{generation:p.generation,..owner});
-        c.messages=row.body.messages.clone();c.catalog_readonly=row.readonly||!c.messages.is_empty();
+        c.messages=row.body.messages.clone();c.workspace_policy=row.body.workspace_policy.unwrap_or_else(litshop_plugins::approval_policy::WorkspaceAccessPolicy::legacy);c.catalog_readonly=row.readonly||!c.messages.is_empty();
         c.composer.update(cx,|s,cx|s.set_value(row.body.draft.clone(),window,cx));
         let marker=Stamp::from_body(&row.body);
         if !c.catalog_readonly {
