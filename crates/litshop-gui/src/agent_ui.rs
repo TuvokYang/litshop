@@ -211,9 +211,8 @@ struct Conversation{
     research_mode:ResearchMode,
     research_scope:ResearchScopeChoice,
     project_binding:Option<project_review::ProjectBinding>,
-    // Display-only launch classification: Some(None) means reviewed unbound.
-    // Never use this value to authorize tools or restore a remote session.
-    sidebar_reviewed_project:Option<Option<project_review::ProjectBinding>>,
+    // Explicit filing destination. Independent from the optional project tool grant.
+    owner_project:Option<project_review::ProjectBinding>,
     workspace_grant:bool,
     public_search:Option<litshop_capture::literature_search::SearchProvider>,
     public_context:Option<project_review::ProjectBinding>,
@@ -230,19 +229,11 @@ struct Conversation{
     xml_worker:Option<(ReviewToken,mpsc::Receiver<XmlResult>,Arc<AtomicBool>)>,
     xml_seen:BTreeSet<String>,
 }
-/// Presentation only; imported history cannot invent an association and
-/// a reviewed unbound launch must not inherit a later project selection.
-fn sidebar_project_binding<'a>(launched:bool,imported:bool,
-    reviewed:Option<&'a Option<project_review::ProjectBinding>>,
-    draft:Option<&'a project_review::ProjectBinding>)->Option<&'a project_review::ProjectBinding>{
-    if imported{return None;}
-    if launched{
-        if let Some(reviewed)=reviewed{return reviewed.as_ref();}
-    }
-    draft
+fn same_project(a:Option<&project_review::ProjectBinding>,b:Option<&project_review::ProjectBinding>)->bool{
+    matches!((a,b),(Some(a),Some(b)) if a.id==b.id&&a.root==b.root)
 }
 fn queue_scope(c:&Conversation)->litshop_plugins::acp_queue::QueueScope{
-    let binding=c.project_binding.as_ref().or(c.public_context.as_ref()).or(c.mcp_context.as_ref()).or(c.browser_context.as_ref());
+    let binding=c.owner_project.as_ref();
     litshop_plugins::acp_queue::QueueScope{project_id:binding.map(|b|b.id.clone()),project_revision:binding.map(|b|b.generation),task_id:None,task_revision:None}
 }
 /// Only owner-reviewed queued messages may trigger ordinary XML attempt
@@ -280,12 +271,11 @@ impl Conversation{
         }));
         Self{id,profile_id:None,profile_revision:None,profile_name:None,test_only:false,composer,
             source:source_input,queue_config_attempted:false,_input_subscriptions:subscriptions,source_open:!source.is_empty(),messages:vec![],scroll:ChatScroll::default(),local_history:None,response:String::new(),
-            status:String::new(),busy:false,connected:false,turn:None,last_completed_normal_turn:None,xml_complete_candidate_turn:None,runtime_revision:0,live_notice_until:None,archive_failure_seen:false,archive_notice_until:None,research_mode:ResearchMode::None,research_scope:ResearchScopeChoice::Library,project_binding:None,sidebar_reviewed_project:None,workspace_grant:false,public_search:None,public_context:None,mcp_selections:vec![],mcp_context:None,browser_share:None,browser_context:None,research_lease:None,xml_pending:None,xml_result:None,activity:ActivityStore::default(),artifacts:artifact_dock::ArtifactDock::default(),active_xml_card:None,xml_worker:None,xml_seen:BTreeSet::new()}
+            status:String::new(),busy:false,connected:false,turn:None,last_completed_normal_turn:None,xml_complete_candidate_turn:None,runtime_revision:0,live_notice_until:None,archive_failure_seen:false,archive_notice_until:None,research_mode:ResearchMode::None,research_scope:ResearchScopeChoice::Library,project_binding:None,owner_project:None,workspace_grant:false,public_search:None,public_context:None,mcp_selections:vec![],mcp_context:None,browser_share:None,browser_context:None,research_lease:None,xml_pending:None,xml_result:None,activity:ActivityStore::default(),artifacts:artifact_dock::ArtifactDock::default(),active_xml_card:None,xml_worker:None,xml_seen:BTreeSet::new()}
     }
+    pub(super) fn stable_id(&self)->&str{&self.id}
     fn sidebar_project(&self)->Option<&project_review::ProjectBinding>{
-        sidebar_project_binding(self.connected||self.busy||!self.messages.is_empty(),
-            self.local_history.is_some(),self.sidebar_reviewed_project.as_ref(),
-            self.project_binding.as_ref().filter(|_|self.research_mode!=ResearchMode::None))
+        self.owner_project.as_ref()
     }
     fn revoke_research(&mut self){
         if let Some((_,_,gate))=&self.xml_worker{gate.store(false,Ordering::Release);}
@@ -514,7 +504,6 @@ pub(super) struct AgentWindow{
     registry_error:Option<String>,
     conversations:BTreeMap<String,Conversation>,
     active:String,
-    next_id:u64,
     config_open:bool,
     form:ProfileForm,
     settings_page:SettingsPage,
@@ -570,7 +559,8 @@ impl AgentWindow{
         let profile_search_subscription=cx.subscribe(&profile_search,|_,_,event,cx|{
             if matches!(event,gpui_component::input::InputEvent::Change){cx.notify();}
         });
-        let conversation=Conversation::new("1".into(),&source,window,cx);
+        let initial_id=litshop_plugins::acp_sessions::new_conversation_id();
+        let conversation=Conversation::new(initial_id.clone(),&source,window,cx);
         let loaded=litshop_plugins::agent_profiles::default_registry_path().and_then(|p|AgentRegistry::load(&p));
         let (registry,registry_error)=match loaded{
             Ok(r)=>(r,None),Err(e)=>(AgentRegistry::default(),Some(format!("{e:#}"))),
@@ -581,9 +571,9 @@ impl AgentWindow{
             #[cfg(target_os="linux")] managed_preview:None,
             #[cfg(target_os="linux")] managed_restore_preview:None,
             #[cfg(target_os="linux")] verification:None,
-            #[cfg(target_os="linux")] managed_root_form:None,catalog:catalog_ui::CatalogUi::default(),project_ui:study_project_ui::ProjectUi::default(),scheduler_ui:study_scheduler_ui::SchedulerUi::default(),registry,registry_error,
-            conversations:BTreeMap::from([("1".into(),conversation)]),active:"1".into(),
-            next_id:2,config_open:explicit_settings,form,settings_page:SettingsPage::Connection,profile_search,_profile_search_subscription:profile_search_subscription,profile_probes:BTreeMap::new(),settings_notice:None,floating,embedded:false,caption_minimizable:!floating,sidebar_collapsed:floating,error:None,review:None,launch_review_job:None,auth_tx,auth_rx,auth_pending:VecDeque::new(),closing:Arc::new(AtomicBool::new(false)),reviewed_history:None,test_review:false,test_return:None,closing_conversations:BTreeSet::new()};
+            #[cfg(target_os="linux")] managed_root_form:None,catalog:catalog_ui::CatalogUi::default(),project_ui:study_project_ui::ProjectUi::entry(!explicit_settings),scheduler_ui:study_scheduler_ui::SchedulerUi::default(),registry,registry_error,
+            conversations:BTreeMap::from([(initial_id.clone(),conversation)]),active:initial_id,
+            config_open:explicit_settings,form,settings_page:SettingsPage::Connection,profile_search,_profile_search_subscription:profile_search_subscription,profile_probes:BTreeMap::new(),settings_notice:None,floating,embedded:false,caption_minimizable:!floating,sidebar_collapsed:floating,error:None,review:None,launch_review_job:None,auth_tx,auth_rx,auth_pending:VecDeque::new(),closing:Arc::new(AtomicBool::new(false)),reviewed_history:None,test_review:false,test_return:None,closing_conversations:BTreeSet::new()};
         this.catalog.opened();
         if !explicit_settings {
             cx.observe_global::<ProfileRegistryChanged>(|this,cx|{
@@ -625,15 +615,35 @@ impl AgentWindow{
     }
     fn select_conversation(&mut self,id:&str){
         if !self.conversations.contains_key(id)||self.closing_conversations.contains(id){return;}
+        if let Some(owner)=self.conversations.get(id).and_then(|c|c.owner_project.clone()){
+            if !same_project(Some(&owner),self.project_ui.current_binding().as_ref()){
+                if let Err(error)=self.project_ui.select_chat_parent(&self.library_root,&owner){self.error=Some(format!("{error:#}"));return;}
+            }
+        }
         self.clear_review();self.active=id.to_owned();self.error=None;
         self.reveal_active_conversation();
     }
     fn new_conversation(&mut self,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        let owner=self.project_ui.current_binding().context(i18n::text("study.choose"))?;
+        self.new_conversation_in(Some(owner),window,cx)
+    }
+    fn new_conversation_in(&mut self,owner:Option<project_review::ProjectBinding>,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        // Consume the nonpersistent window placeholder, including source material
+        // explicitly sent to a floating window, only after choosing a destination.
+        if let Some(initial)=self.conversations.get_mut(&self.active).filter(|c|c.owner_project.is_none()&&c.local_history.is_none()&&c.profile_id.is_none()&&!c.busy&&c.messages.is_empty()){
+            if owner.is_some(){
+                initial.owner_project=owner;let id=self.active.clone();self.select_conversation(&id);return Ok(());
+            }
+        }
         anyhow::ensure!(self.conversations.len()<MAX_CONVERSATIONS,i18n::text("agent.limit"));
-        let id=self.next_id.to_string();
-        self.next_id=self.next_id.checked_add(1).context("conversation counter exhausted")?;
-        self.conversations.insert(id.clone(),Conversation::new(id.clone(),"",window,cx));
-        self.select_conversation(&id);Ok(())
+        let id=litshop_plugins::acp_sessions::new_conversation_id();
+        let mut conversation=Conversation::new(id.clone(),"",window,cx);
+        conversation.owner_project=owner;
+        self.conversations.insert(id.clone(),conversation);self.select_conversation(&id);Ok(())
+    }
+    fn require_active_project(&self)->Result<()>{
+        let c=self.conversations.get(&self.active).context("conversation missing")?;
+        anyhow::ensure!(same_project(c.owner_project.as_ref(),self.project_ui.current_binding().as_ref()),i18n::text("study.choose"));Ok(())
     }
     fn settings_dirty(&self,cx:&Context<Self>)->bool{
         let Some((id,_))=&self.form.edit else{return !self.form.empty(cx);};
@@ -733,6 +743,7 @@ impl AgentWindow{
         Ok(())
     }
     fn launch_review_binding(&self,p:&AgentProfile)->Result<LaunchReviewBinding>{
+        if self.test_review{anyhow::ensure!(self.config_open,"test must belong to settings");}else{self.require_active_project()?;}
         let c=self.conversations.get(&self.active).context("conversation lost")?;
         anyhow::ensure!(!c.busy&&!c.connected&&c.messages.is_empty()&&c.local_history.is_none(),i18n::text("agent.close-first"));
         if c.research_mode!=ResearchMode::None {
@@ -830,7 +841,7 @@ impl AgentWindow{
         let lifecycle_launch=if !self.test_review&&self.reviewed_history.is_none(){
             let control_mode=if mode!=ResearchMode::None{mode}else if p.research_transport==ResearchTransport::Native{ResearchMode::NativeRead}else{ResearchMode::XmlRead};
             let mut defs=grant.as_ref().map(|g|g.definitions()).unwrap_or_default();defs.extend(lifecycle_review_ui::definitions());
-            let binding=litshop_research::lifecycle_tools::LifecycleBinding::ordinary(self.active.clone(),binding.project.as_ref().map(|p|p.id.clone()));
+            let binding=litshop_research::lifecycle_tools::LifecycleBinding::ordinary(self.active.clone(),c.owner_project.as_ref().map(|p|p.id.clone()));
             let prompt=compose_research_prompt(control_mode,&defs,profile_prompt.as_deref())?;
             data["lifecycle_control"]=serde_json::json!({"binding":binding,"transport":i18n::text(control_mode.key()),"tools":lifecycle_review_ui::definitions(),"prompt":prompt,"external_authority":false});
             Some(lifecycle_review_ui::LifecycleLaunch{binding,mode:control_mode,prompt})
@@ -878,6 +889,7 @@ impl AgentWindow{
         anyhow::ensure!(self.review.as_ref().is_some_and(|(_,_,_,current)|same_review(current,token)),i18n::text("agent.review-expired"));
         let (id,review,_,_)=self.review.take().context("launch review absent")?;
         anyhow::ensure!(id==self.active,"conversation changed");
+        if !self.test_review{self.require_active_project()?;}
         let latest=AgentRegistry::load(&litshop_plugins::agent_profiles::default_registry_path()?)?;
         anyhow::ensure!(latest.profiles.iter().any(|p|p==review.profile()&&p.enabled),i18n::text("agent.settings.stale"));
         let is_fresh=!self.test_review&&self.reviewed_history.is_none();
@@ -887,7 +899,7 @@ impl AgentWindow{
         let current_project=self.project_ui.current_binding();
         // Immutable reviewed grant, not the active project navigation or a
         // draft field which could be stale when lifecycle fallback activates.
-        let archive_project=self.grant_review.as_ref().and_then(|grant|grant.binding.as_ref().or(grant.public_context.as_ref()).or(grant.mcp_context.as_ref()).or(grant.browser_context.as_ref())).cloned();
+        let archive_project=self.conversations.get(&id).and_then(|c|c.owner_project.clone());
         let c=self.conversations.get_mut(&id).context("conversation missing")?;
         anyhow::ensure!(!c.busy&&!c.connected&&c.local_history.is_none(),"conversation already connected or local history only");
         if self.manager.status(&id).is_some(){self.manager.forget_closed(&id)?;}
@@ -906,7 +918,7 @@ impl AgentWindow{
         };
         let lifecycle=self.lifecycle_launch.take();
         let control_mode=lifecycle.as_ref().map(|l|l.mode);
-        let control=if let Some(l)=&lifecycle{anyhow::ensure!(l.binding.conversation==id&&l.binding.project.as_deref()==c.project_binding.as_ref().filter(|_|c.research_mode!=ResearchMode::None).map(|p|p.id.as_str()),"lifecycle review changed");Some(self.lifecycle_questions.lease(l.binding.clone())?)}else{None};
+        let control=if let Some(l)=&lifecycle{anyhow::ensure!(l.binding.conversation==id&&l.binding.project.as_deref()==c.owner_project.as_ref().map(|p|p.id.as_str()),"lifecycle review changed");Some(self.lifecycle_questions.lease(l.binding.clone())?)}else{None};
         let lease_setup=if let Some(grant)=self.grant_review.take(){
             let mode=grant.mode;
             let prompt=grant.prompt.clone();
@@ -985,14 +997,14 @@ impl AgentWindow{
             #[cfg(not(target_os="linux"))]
             self.manager.open_new_with_setup(id.clone(),review,choices,setup,true,auth)?;
         }
-        if is_fresh {
+        if !self.test_review {
             // Archive classification is an exact owner-approved label, not a
             // tool grant. Do not attach an unrelated selected project.
             let archive_scope=litshop_plugins::turn_transcript::TranscriptScope{project_id:archive_project.as_ref().map(|p|p.id.clone()),project_revision:archive_project.as_ref().map(|p|p.generation),task_id:None,task_attempt_id:None};
             if let Err(error)=self.manager.bind_transcript_scope(&id,&archive_scope){
                 c.revoke_research();self.lifecycle_questions.cancel(&id);let _=self.manager.close(&id);return Err(error);
             }
-            c.sidebar_reviewed_project=Some(archive_project);
+
         }
         c.archive_failure_seen=false;c.archive_notice_until=None;
         c.profile_id=Some(profile_id);c.profile_revision=Some(revision);c.profile_name=Some(profile_name);c.test_only=self.test_review;self.test_review=false;c.busy=true;
@@ -1027,7 +1039,9 @@ impl AgentWindow{
         })
     }
     fn finish_load_history(&mut self,history:SavedConversation,resume:bool,managed_root:Option<PathBuf>,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
-        self.new_conversation(window,cx)?;
+        let owner=self.project_ui.current_binding().context(i18n::text("study.choose"))?;
+        anyhow::ensure!(history.can_resume_in_project(&owner.id),i18n::text("agent.history.project-readonly"));
+        self.new_conversation_in(Some(owner),window,cx)?;self.leave_project_view();
         let profile=history.binding.profile_id.clone();
         self.reviewed_history=Some((history,resume));self.test_review=false;
         if let Err(e)=self.review_profile_inner(&profile,managed_root){self.reviewed_history=None;return Err(e);}
@@ -1036,7 +1050,10 @@ impl AgentWindow{
     fn view_history(&mut self,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
         self.pick_agent_path(crate::file_picker::Request::file().filter("ACP",&["json"]),window,cx,|this,path,window,cx|{
             let history=SavedConversation::read(&path)?;
-            this.new_conversation(window,cx)?;
+            // Import for local viewing does not authorize remote resume or
+            // silently file an unbound legacy record under the selected project.
+            let owner=this.project_ui.current_binding().filter(|p|history.can_resume_in_project(&p.id));
+            this.new_conversation_in(owner,window,cx)?;this.leave_project_view();
             this.review=None;this.grant_review=None;this.reviewed_history=None;this.test_review=false;
             let c=this.conversations.get_mut(&this.active).context("conversation missing")?;
             c.messages=bounded_history_display(&history);
@@ -1060,7 +1077,7 @@ impl AgentWindow{
         anyhow::ensure!(self.config_open,"connection tests require the settings window");
         anyhow::ensure!(self.test_return.is_none()&&self.launch_review_job.is_none(),i18n::text("agent.review-busy"));
         let previous=self.active.clone();
-        self.new_conversation(window,cx)?;
+        self.new_conversation_in(None,window,cx)?;
         let test_id=self.active.clone();
         self.reviewed_history=None;self.test_review=true;self.test_return=Some(previous);
         if let Err(e)=self.review_profile_inner(id,None){
@@ -1120,6 +1137,7 @@ impl AgentWindow{
         self.manager.close(&id)
     }
     fn send(&mut self,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        self.require_active_project()?;
         let c=self.conversations.get_mut(&self.active).context("conversation missing")?;
         anyhow::ensure!(!c.busy&&c.connected&&c.xml_worker.is_none()&&c.xml_pending.is_none()&&c.xml_result.is_none(),"conversation not ready");
         anyhow::ensure!(c.research_mode==ResearchMode::None||c.research_lease.as_ref().is_some_and(|lease|lease.authorized()),i18n::text("research.revoked"));
@@ -1136,6 +1154,7 @@ impl AgentWindow{
         Ok(())
     }
     fn resume_composer_queue(&mut self)->Result<()>{
+        self.require_active_project()?;
         let c=self.conversations.get_mut(&self.active).context("conversation missing")?;
         anyhow::ensure!(c.connected&&c.local_history.is_none()&&c.xml_pending.is_none()&&c.xml_worker.is_none()&&c.xml_result.is_none(),"conversation not ready");
         anyhow::ensure!(c.research_mode==ResearchMode::None||c.research_lease.as_ref().is_some_and(|lease|lease.authorized()),i18n::text("research.revoked"));
@@ -1161,6 +1180,7 @@ impl AgentWindow{
         }
     }
     fn enqueue_composer(&mut self,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        self.require_active_project()?;
         let c=self.conversations.get_mut(&self.active).context("conversation missing")?;
         anyhow::ensure!(c.busy&&c.connected&&c.local_history.is_none()&&c.xml_worker.is_none()&&c.xml_pending.is_none()&&c.xml_result.is_none(),"conversation not running");
         let turn=c.turn.context("no active turn")?;
@@ -1325,7 +1345,7 @@ impl AgentWindow{
                 }
                 if !c.response.is_empty(){c.messages.push((false,std::mem::take(&mut c.response)));}
                 c.activity.finish_native();c.turn=None;c.last_completed_normal_turn=completed_normally;changed=true;
-                if let Some(completed)=completed_normally.filter(|_|c.xml_pending.is_none()&&c.xml_result.is_none()&&c.xml_worker.is_none()
+                if let Some(completed)=completed_normally.filter(|_|same_project(c.owner_project.as_ref(),self.project_ui.current_binding().as_ref())&&c.xml_pending.is_none()&&c.xml_result.is_none()&&c.xml_worker.is_none()
                     &&c.transcript_bytes()<=MAX_TRANSCRIPT_BYTES-512*1024
                     &&(c.research_mode==ResearchMode::None||c.research_lease.as_ref().is_some_and(|lease|lease.authorized()))){
                     if self.manager.queue_status(&c.id).is_some_and(|q|!q.paused&&q.entries.iter().any(|e|matches!(e.state,litshop_plugins::acp_queue::QueueEntryState::Pending))){
@@ -1475,14 +1495,15 @@ impl AgentWindow{
         let weak=cx.weak_entity();
         let picker=agent_picker_choices(&self.registry);
         let profile_title=c.profile_name.clone().unwrap_or_else(||i18n::text("agent.choose").to_owned());
-        let can_queue=c.busy&&c.connected&&c.turn.is_some()&&c.local_history.is_none();
-        let editable=(!c.busy||can_queue)&&c.local_history.is_none();
+        let owner_current=same_project(c.owner_project.as_ref(),self.project_ui.current_binding().as_ref());
+        let can_queue=owner_current&&c.busy&&c.connected&&c.turn.is_some()&&c.local_history.is_none();
+        let editable=owner_current&&(!c.busy||can_queue)&&c.local_history.is_none();
         let runtime_status=self.manager.status(&c.id);
         let runtime_pending=runtime_status.as_ref().is_some_and(|s|s.config_pending||s.quota_pending);
         let can_send=!c.busy&&editable&&c.connected&&!runtime_pending&&(c.research_mode==ResearchMode::None||c.research_lease.as_ref().is_some_and(|l|l.is_live()))&&!c.composer.read(cx).value().trim().is_empty();
         let queue_snapshot=self.manager.queue_status(&c.id);
         let queue_entries=queue_snapshot.as_ref().map(|q|q.entries.iter().filter(|entry|matches!(entry.state,litshop_plugins::acp_queue::QueueEntryState::Pending|litshop_plugins::acp_queue::QueueEntryState::Retained|litshop_plugins::acp_queue::QueueEntryState::Uncertain{..})).collect::<Vec<_>>()).unwrap_or_default();
-        let queue_resume_idle=!c.busy&&c.connected&&c.turn.is_none()&&!runtime_pending&&c.last_completed_normal_turn.is_some()
+        let queue_resume_idle=owner_current&&!c.busy&&c.connected&&c.turn.is_none()&&!runtime_pending&&c.last_completed_normal_turn.is_some()
             &&runtime_status.as_ref().is_some_and(|s|s.phase==SessionPhase::Ready&&s.completed_turn==c.last_completed_normal_turn);
         let queue_can_resume=(can_queue||queue_resume_idle)&&queue_snapshot.as_ref().is_some_and(|q|q.paused&&q.entries.iter().any(|e|matches!(e.state,litshop_plugins::acp_queue::QueueEntryState::Pending)));
         let queue_typed=can_queue&&!c.composer.read(cx).value().trim().is_empty();
@@ -1849,7 +1870,7 @@ impl AgentWindow{
               row.full=format!("{}\n{} {} · {}{}",display_title,i18n::text("agent.chat"),id,i18n::text(state),c.profile_name.as_ref().map(|p|format!(" · {}",approval_visible(p))).unwrap_or_default()).into();
               let active=!project_visible&&self.active==id;
               let tip=row.full.clone();
-              div().id(("agent-conversation",id.parse::<usize>().unwrap_or(0))).tab_index(0).min_w_0().flex_shrink_0()
+              div().id(SharedString::from(format!("agent-conversation-{id}"))).tab_index(0).min_w_0().flex_shrink_0()
                 .flex().items_center().gap_2().px_2().py_2().rounded_md().cursor_pointer()
                 .when(active,|el|el.bg(rgb(0xE6E7E9))).hover(|s|s.bg(rgb(0xEBECEE))).focus(|s|s.border_1().border_color(rgb(ds::ACCENT)))
                 .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
@@ -2059,17 +2080,14 @@ fn open_window_handle(floating:bool,source:String,library_root:PathBuf,config_op
 mod interaction_tests {
     use super::*;
     #[test]
-    fn sidebar_association_is_reviewed_or_explicit_draft_not_current_selection(){
-        let old=project_review::ProjectBinding{root:PathBuf::from("old"),id:"a".into(),generation:1,name:"Original".into()};
-        let newer=project_review::ProjectBinding{root:old.root.clone(),id:old.id.clone(),generation:2,name:"Renamed".into()};
-        let reviewed=Some(old.clone());
-        let unbound=None;
-        assert_eq!(sidebar_project_binding(true,false,Some(&reviewed),Some(&newer)),Some(&old));
-        assert_eq!(sidebar_project_binding(true,false,Some(&unbound),Some(&newer)),None);
-        assert_eq!(sidebar_project_binding(false,false,None,Some(&newer)),Some(&newer));
-        assert_eq!(sidebar_project_binding(false,false,Some(&reviewed),None),None);
-        assert_eq!(sidebar_project_binding(true,true,Some(&reviewed),Some(&newer)),None);
-        assert_eq!(sidebar_project_binding(false,false,None,None),None);
+    fn filing_checks_project_identity_not_grant_or_revision(){
+        let original=project_review::ProjectBinding{root:PathBuf::from("old"),id:"a".into(),generation:1,name:"Original".into()};
+        let renamed=project_review::ProjectBinding{generation:2,name:"Renamed".into(),..original.clone()};
+        let wrong_id=project_review::ProjectBinding{id:"other".into(),..original.clone()};
+        let wrong_root=project_review::ProjectBinding{root:PathBuf::from("other"),..original.clone()};
+        assert!(same_project(Some(&original),Some(&renamed)));
+        assert!(!same_project(None,None));assert!(!same_project(Some(&original),None));
+        assert!(!same_project(Some(&original),Some(&wrong_id)));assert!(!same_project(Some(&original),Some(&wrong_root)));
     }
     #[test]
     fn empty_or_disabled_agent_registry_keeps_explicit_configuration_choice(){

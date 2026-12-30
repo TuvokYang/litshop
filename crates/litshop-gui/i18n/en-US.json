@@ -9961,6 +9961,10 @@
     "compact": "Turn",
     "full": "Turn"
   },
+  "agent.history.project-readonly": {
+    "compact": "Read-only",
+    "full": "This history does not belong to this research project. Open it read-only."
+  },
   "agent.archive.project": {
     "compact": "Project",
     "full": "Project"

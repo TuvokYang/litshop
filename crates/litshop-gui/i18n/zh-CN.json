@@ -9961,6 +9961,10 @@
     "compact": "轮次",
     "full": "轮次"
   },
+  "agent.history.project-readonly": {
+    "compact": "只读",
+    "full": "这份历史不属于当前研究项目，可只读打开。"
+  },
   "agent.archive.project": {
     "compact": "项目",
     "full": "项目"
