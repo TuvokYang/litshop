@@ -711,7 +711,10 @@
     "compact": "删除",
     "full": "删除工作区文件"
   },
-  "agent.tool.workspace-verify": {"compact": "核验", "full": "核验工作区产物的提交凭证和摘要"},
+  "agent.tool.workspace-verify": {
+    "compact": "核验",
+    "full": "核验工作区产物的提交凭证和摘要"
+  },
   "agent.tool.workspace-history": {
     "compact": "记录",
     "full": "工作区变更记录"
@@ -6757,67 +6760,67 @@
     "full": "超时（秒，1–3600）"
   },
   "agent.delete.busy": {
-    "compact": "先断开使用此配置的会话",
+    "compact": "占用",
     "full": "先断开使用此配置的会话"
   },
   "agent.delete.role": {
-    "compact": "先替换研究中的角色成员",
+    "compact": "引用",
     "full": "先替换研究中的角色成员"
   },
   "agent.delete.keep-history": {
-    "compact": "研究和历史对话将保留。",
+    "compact": "保留",
     "full": "研究和历史对话将保留。"
   },
   "agent.picker.empty": {
-    "compact": "暂无配置",
+    "compact": "暂无",
     "full": "暂无配置"
   },
   "agent.picker.custom": {
-    "compact": "自定义",
+    "compact": "自定",
     "full": "自定义"
   },
   "agent.picker.provider": {
-    "compact": "提供方",
+    "compact": "来源",
     "full": "提供方"
   },
   "agent.budget.heading": {
-    "compact": "上下文",
+    "compact": "上下",
     "full": "上下文"
   },
   "agent.budget.label": {
-    "compact": "宿主预算",
+    "compact": "预算",
     "full": "宿主预算"
   },
   "agent.budget.hint": {
-    "compact": "如 128k、1M",
+    "compact": "示例",
     "full": "如 128k、1M"
   },
   "agent.budget.invalid": {
-    "compact": "填写正整数，可加 k 或 M；留空表示不限制。",
+    "compact": "无效",
     "full": "填写正整数，可加 k 或 M；留空表示不限制。"
   },
   "agent.budget.note": {
-    "compact": "留空不限制。发送前按 UTF-8 字节估算新增文本，加上已上报的占用量；不更改模型窗口。",
+    "compact": "说明",
     "full": "留空不限制。发送前按 UTF-8 字节估算新增文本，加上已上报的占用量；不更改模型窗口。"
   },
   "agent.agy.heading": {
-    "compact": "Antigravity ACP",
+    "compact": "代理",
     "full": "Antigravity ACP"
   },
   "agent.agy.agent": {
-    "compact": "Agent 标识",
+    "compact": "标识",
     "full": "Agent 标识"
   },
   "agent.agy.isolate": {
-    "compact": "独立进程",
+    "compact": "隔离",
     "full": "独立进程"
   },
   "agent.agy.sandbox": {
-    "compact": "终端沙箱",
+    "compact": "沙箱",
     "full": "终端沙箱"
   },
   "agent.agy.telemetry": {
-    "compact": "关闭遥测",
+    "compact": "遥测",
     "full": "关闭遥测"
   },
   "agent.timeout-invalid": {
@@ -9140,12 +9143,30 @@
     "compact": "同意",
     "full": "确认将当前库合并到所选目标库"
   },
-  "study.todo.history": {"compact": "历史", "full": "待办历史"},
-  "study.todo.history.created": {"compact": "创建", "full": "创建"},
-  "study.todo.history.renamed": {"compact": "改名", "full": "改名"},
-  "study.todo.history.completed": {"compact": "完成", "full": "完成"},
-  "study.todo.history.reopened": {"compact": "重开", "full": "重开"},
-  "study.todo.history.error": {"compact": "错误", "full": "历史已变更或无法验证。待办已修改时，请关闭后重新打开。"},
+  "study.todo.history": {
+    "compact": "历史",
+    "full": "待办历史"
+  },
+  "study.todo.history.created": {
+    "compact": "创建",
+    "full": "创建"
+  },
+  "study.todo.history.renamed": {
+    "compact": "改名",
+    "full": "改名"
+  },
+  "study.todo.history.completed": {
+    "compact": "完成",
+    "full": "完成"
+  },
+  "study.todo.history.reopened": {
+    "compact": "重开",
+    "full": "重开"
+  },
+  "study.todo.history.error": {
+    "compact": "错误",
+    "full": "历史已变更或无法验证。待办已修改时，请关闭后重新打开。"
+  },
   "study.todo.add": {
     "compact": "添加",
     "full": "添加"
@@ -9170,9 +9191,18 @@
     "compact": "重开",
     "full": "重开"
   },
-  "study.graph.observed-interval": {"compact": "观测", "full": "统计观测时间区间"},
-  "study.graph.tools-order": {"compact": "原供", "full": "原生 / 提供方实际观测工具调用"},
-  "study.graph.tools-truncated": {"compact": "部分", "full": "工具观测已截断，计数为下限"},
+  "study.graph.observed-interval": {
+    "compact": "观测",
+    "full": "统计观测时间区间"
+  },
+  "study.graph.tools-order": {
+    "compact": "原供",
+    "full": "原生 / 提供方实际观测工具调用"
+  },
+  "study.graph.tools-truncated": {
+    "compact": "部分",
+    "full": "工具观测已截断，计数为下限"
+  },
   "study.task.tool-calls": {
     "compact": "工具",
     "full": "工具"
@@ -9729,11 +9759,26 @@
     "full": "自定角色",
     "compact": "自定"
   },
-  "study.chat.move": { "full": "关联会话", "compact": "关联" },
-  "study.chat.move-detail": { "full": "将「{chat}」关联到「{project}」？不会授予工具权限，也不会改写原始记录。", "compact": "关联" },
-  "study.agent.purpose": { "full": "能力与适用范围", "compact": "用途" },
-  "study.agent.preferred": { "full": "此角色的首选配置", "compact": "首选" },
-  "study.task.delegate": { "full": "委派研究子任务", "compact": "委派" },
+  "study.chat.move": {
+    "full": "关联会话",
+    "compact": "关联"
+  },
+  "study.chat.move-detail": {
+    "full": "将「{chat}」关联到「{project}」？不会授予工具权限，也不会改写原始记录。",
+    "compact": "关联"
+  },
+  "study.agent.purpose": {
+    "full": "能力与适用范围",
+    "compact": "用途"
+  },
+  "study.agent.preferred": {
+    "full": "此角色的首选配置",
+    "compact": "首选"
+  },
+  "study.task.delegate": {
+    "full": "委派研究子任务",
+    "compact": "委派"
+  },
   "study.agent.role": {
     "full": "角色",
     "compact": "角色"
@@ -9982,55 +10027,190 @@
     "compact": "未决",
     "full": "发送结果未决；不会自动重发"
   },
-  "lifecycle.question": {"compact": "提问", "full": "研究 Agent 提问"},
-  "lifecycle.question.other": {"compact": "回答", "full": "输入自己的回答"},
-  "lifecycle.answer": {"compact": "回答", "full": "回答当前问题"},
-  "lifecycle.phase": {"compact": "阶段", "full": "阶段报告"},
-  "lifecycle.card.blocked": {"compact": "阻塞", "full": "阻塞"},
-  "lifecycle.card.failed": {"compact": "失败", "full": "失败"},
-  "lifecycle.card.dependency": {"compact": "依赖", "full": "依赖"},
-  "lifecycle.card.path": {"compact": "路径", "full": "路径"},
-  "lifecycle.card.query": {"compact": "检索", "full": "检索"},
-  "lifecycle.card.text": {"compact": "内容", "full": "内容"},
-  "lifecycle.card.title": {"compact": "标题", "full": "标题"},
-  "research.launch.effect.read": {"compact": "读取", "full": "读取"},
-  "research.launch.effect.write": {"compact": "写入", "full": "写入"},
-  "research.launch.effect.delete": {"compact": "删除", "full": "删除"},
-  "research.launch.effect.external": {"compact": "外部", "full": "外部"},
-  "research.launch.review": {"compact": "连接授权", "full": "连接授权"},
-  "research.launch.model": {"compact": "模型", "full": "模型"},
-  "research.launch.model-default": {"compact": "协商", "full": "按启动参数或 Agent 默认值，连接后协商"},
-  "research.launch.roles": {"compact": "可用角色", "full": "此配置可承担的角色"},
-  "research.launch.access": {"compact": "资料权限", "full": "资料权限"},
-  "research.launch.no-data": {"compact": "无", "full": "没有文献、工作区或外部资料权限"},
-  "research.launch.exact-scope": {"compact": "范围", "full": "本次选择的精确范围，见详情"},
-  "research.launch.control-tools": {"compact": "流程", "full": "完成、提问、阶段报告"},
-  "research.delivery.label": {"compact": "会话权限", "full": "会话权限"},
-  "research.delivery.policy": {"compact": "会话权限", "full": "本次会话内，已选范围的文献条目、引用、研究任务和报告可直接返回当前 Agent。提问由你回答；写入、外部操作与其他内容披露仍需确认。"},
-  "lifecycle.complete": {"compact": "完成", "full": "完成"},
-  "lifecycle.control": {"compact": "流程", "full": "研究流程工具"},
+  "lifecycle.question": {
+    "compact": "提问",
+    "full": "研究 Agent 提问"
+  },
+  "lifecycle.question.other": {
+    "compact": "回答",
+    "full": "输入自己的回答"
+  },
+  "lifecycle.answer": {
+    "compact": "回答",
+    "full": "回答当前问题"
+  },
+  "lifecycle.phase": {
+    "compact": "阶段",
+    "full": "阶段报告"
+  },
+  "lifecycle.card.blocked": {
+    "compact": "阻塞",
+    "full": "阻塞"
+  },
+  "lifecycle.card.failed": {
+    "compact": "失败",
+    "full": "失败"
+  },
+  "lifecycle.card.dependency": {
+    "compact": "依赖",
+    "full": "依赖"
+  },
+  "lifecycle.card.path": {
+    "compact": "路径",
+    "full": "路径"
+  },
+  "lifecycle.card.query": {
+    "compact": "检索",
+    "full": "检索"
+  },
+  "lifecycle.card.text": {
+    "compact": "内容",
+    "full": "内容"
+  },
+  "lifecycle.card.title": {
+    "compact": "标题",
+    "full": "标题"
+  },
+  "research.launch.effect.read": {
+    "compact": "读取",
+    "full": "读取"
+  },
+  "research.launch.effect.write": {
+    "compact": "写入",
+    "full": "写入"
+  },
+  "research.launch.effect.delete": {
+    "compact": "删除",
+    "full": "删除"
+  },
+  "research.launch.effect.external": {
+    "compact": "外部",
+    "full": "外部"
+  },
+  "research.launch.review": {
+    "compact": "审阅",
+    "full": "连接授权"
+  },
+  "research.launch.model": {
+    "compact": "模型",
+    "full": "模型"
+  },
+  "research.launch.model-default": {
+    "compact": "协商",
+    "full": "按启动参数或 Agent 默认值，连接后协商"
+  },
+  "research.launch.roles": {
+    "compact": "角色",
+    "full": "此配置可承担的角色"
+  },
+  "research.launch.access": {
+    "compact": "权限",
+    "full": "资料权限"
+  },
+  "research.launch.no-data": {
+    "compact": "无权",
+    "full": "没有文献、工作区或外部资料权限"
+  },
+  "research.launch.exact-scope": {
+    "compact": "范围",
+    "full": "本次选择的精确范围，见详情"
+  },
+  "research.launch.control-tools": {
+    "compact": "流程",
+    "full": "完成、提问、阶段报告"
+  },
+  "research.delivery.label": {
+    "compact": "会话",
+    "full": "会话权限"
+  },
+  "research.delivery.policy": {
+    "compact": "权限",
+    "full": "本次会话内，已选范围的文献条目、引用、研究任务和报告可直接返回当前 Agent。提问由你回答；写入、外部操作与其他内容披露仍需确认。"
+  },
+  "lifecycle.complete": {
+    "compact": "完成",
+    "full": "完成"
+  },
+  "lifecycle.control": {
+    "compact": "流程",
+    "full": "研究流程工具"
+  },
   "agent.metrics.reported-response": {
     "compact": "报告",
     "full": "返回的用量报告（统计范围未明确）"
   },
-  "lifecycle.recovery.title": {"compact": "留存", "full": "中断的留存提问"},
-  "lifecycle.recovery.local": {"compact": "本地", "full": "仅记录到本地，不发送给旧 Agent，也不授予权限。"},
-  "lifecycle.recovery.record": {"compact": "记录", "full": "记录本地回答"},
-  "lifecycle.recovery.saved": {"compact": "已记", "full": "本地回答已记录，未发送"},
-  "lifecycle.recovery.failed": {"compact": "失败", "full": "留存记录读取或保存失败"},
-  "lifecycle.history": {"compact": "历史", "full": "研究流程历史"},
-  "lifecycle.outcome.completed": {"compact": "申报", "full": "Agent 申报完成，尚未验证"},
-  "lifecycle.outcome.failed": {"compact": "失败", "full": "Agent 申报失败"},
-  "lifecycle.outcome.blocked": {"compact": "阻塞", "full": "Agent 申报阻塞"},
-  "agent.archive.tool-count-order": {"compact":"工具","full":"开始 / 完成 / 失败 / 拒绝 / 未决"},
-  "agent.archive.attempt": {"compact": "尝试", "full": "运行尝试"},
-  "agent.archive.turn-details": {"compact": "详情", "full": "轮次凭据与统计"},
-  "agent.archive.token-basis": {"compact": "口径", "full": "令牌统计口径"},
-  "agent.archive.basis.provider": {"compact": "总计", "full": "供应商报告的本轮总量"},
-  "agent.archive.basis.observed": {"compact": "观测", "full": "仅已观测的模型调用"},
-  "agent.archive.older": {"compact": "更多", "full": "加载更早轮次"},
-  "agent.archive.preview": {"compact": "预览", "full": "仅预览；打开轮次凭据可查看完整归档文本"},
-  "agent.archive.changed": {"compact": "变更", "full": "归档有变化，请刷新以纳入所有轮次"},
+  "lifecycle.recovery.title": {
+    "compact": "留存",
+    "full": "中断的留存提问"
+  },
+  "lifecycle.recovery.local": {
+    "compact": "本地",
+    "full": "仅记录到本地，不发送给旧 Agent，也不授予权限。"
+  },
+  "lifecycle.recovery.record": {
+    "compact": "记录",
+    "full": "记录本地回答"
+  },
+  "lifecycle.recovery.saved": {
+    "compact": "已记",
+    "full": "本地回答已记录，未发送"
+  },
+  "lifecycle.recovery.failed": {
+    "compact": "失败",
+    "full": "留存记录读取或保存失败"
+  },
+  "lifecycle.history": {
+    "compact": "历史",
+    "full": "研究流程历史"
+  },
+  "lifecycle.outcome.completed": {
+    "compact": "申报",
+    "full": "Agent 申报完成，尚未验证"
+  },
+  "lifecycle.outcome.failed": {
+    "compact": "失败",
+    "full": "Agent 申报失败"
+  },
+  "lifecycle.outcome.blocked": {
+    "compact": "阻塞",
+    "full": "Agent 申报阻塞"
+  },
+  "agent.archive.tool-count-order": {
+    "compact": "工具",
+    "full": "开始 / 完成 / 失败 / 拒绝 / 未决"
+  },
+  "agent.archive.attempt": {
+    "compact": "尝试",
+    "full": "运行尝试"
+  },
+  "agent.archive.turn-details": {
+    "compact": "详情",
+    "full": "轮次凭据与统计"
+  },
+  "agent.archive.token-basis": {
+    "compact": "口径",
+    "full": "令牌统计口径"
+  },
+  "agent.archive.basis.provider": {
+    "compact": "总计",
+    "full": "供应商报告的本轮总量"
+  },
+  "agent.archive.basis.observed": {
+    "compact": "观测",
+    "full": "仅已观测的模型调用"
+  },
+  "agent.archive.older": {
+    "compact": "更多",
+    "full": "加载更早轮次"
+  },
+  "agent.archive.preview": {
+    "compact": "预览",
+    "full": "仅预览；打开轮次凭据可查看完整归档文本"
+  },
+  "agent.archive.changed": {
+    "compact": "变更",
+    "full": "归档有变化，请刷新以纳入所有轮次"
+  },
   "agent.archive.title": {
     "compact": "记录",
     "full": "研究对话记录"
@@ -10203,9 +10383,18 @@
     "compact": "标题",
     "full": "请输入有效笔记标题"
   },
-  "research.browser.links": {"compact": "链接", "full": "读取已共享页面的可见链接"},
-  "research.browser.navigate": {"compact": "导航", "full": "申请选中标签页导航，仍需浏览器内确认"},
-  "research.browser.identifiers": {"compact": "标识", "full": "提取选定网页的 DOI、arXiv、PMID 候选标识（未验证）"},
+  "research.browser.links": {
+    "compact": "链接",
+    "full": "读取已共享页面的可见链接"
+  },
+  "research.browser.navigate": {
+    "compact": "导航",
+    "full": "申请选中标签页导航，仍需浏览器内确认"
+  },
+  "research.browser.identifiers": {
+    "compact": "标识",
+    "full": "提取选定网页的 DOI、arXiv、PMID 候选标识（未验证）"
+  },
   "note.editor.paragraph": {
     "compact": "段落",
     "full": "段落"
@@ -10278,202 +10467,784 @@
     "compact": "错误",
     "full": "草稿包含无效修改，不能保存"
   },
-  "agent.tool.evidence-add": {"compact": "证据", "full": "添加经审核的证据笔记"},
-  "agent.tool.evidence-quote": {"compact": "引文", "full": "读取已核验历史证据引文"},
+  "agent.tool.evidence-add": {
+    "compact": "证据",
+    "full": "添加经审核的证据笔记"
+  },
+  "agent.tool.evidence-quote": {
+    "compact": "引文",
+    "full": "读取已核验历史证据引文"
+  },
   "agent.tool.evidence-verify": {
     "compact": "核验",
     "full": "核验笔记证据凭证"
   },
-  "agent.tool.pdf-region": {"compact": "区域", "full": "读取原始PDF指定区域的文字"},
-  "agent.tool.attachment-find": {"compact": "定位", "full": "定位附件中的精确证据文本"},
-  "duplicate.finder": {"compact": "查重", "full": "重复文献"},
-  "duplicate.scanning": {"compact": "扫描", "full": "扫描重复文献"},
-  "duplicate.merging": {"compact": "合并", "full": "正在合并已确认文献"},
-  "duplicate.changed": {"compact": "刷新", "full": "文献库或条目已变化，请刷新"},
-  "duplicate.worker-lost": {"compact": "失败", "full": "任务未返回结果，请检查文献库"},
-  "duplicate.wait": {"compact": "等待", "full": "等待当前操作完成"},
-  "duplicate.select": {"compact": "选择", "full": "选择保留条目及来源，来源按选择顺序合并"},
-  "duplicate.keep": {"compact": "保留", "full": "保留此条目"},
-  "duplicate.source": {"compact": "来源", "full": "选择合并来源"},
-  "duplicate.selected": {"compact": "已选", "full": "移除已选来源"},
-  "duplicate.preview": {"compact": "预览", "full": "预览合并内容"},
-  "duplicate.merge": {"compact": "合并", "full": "确认合并并移入回收站"},
-  "duplicate.doi": {"compact": "标识", "full": "相同 DOI"},
-  "duplicate.title": {"compact": "标题", "full": "相同规范化标题，需核实"},
-  "duplicate.empty": {"compact": "为空", "full": "未发现重复文献"},
-  "duplicate.trash-notice": {"compact": "回收", "full": "来源移入回收站，原始数据与历史保留"},
-  "duplicate.review-large": {"compact": "过大", "full": "审阅内容超限，请减少来源"},
-  "duplicate.finished": {"compact": "完成", "full": "合并任务结束"},
-  "duplicate.inspect": {"compact": "检查", "full": "合并可能部分完成，请刷新检查"},
-  "duplicate.result": {"compact": "结果", "full": "复制 {copied} · 回收 {trashed} · 错误 {errors}"},
-  "duplicate.conflicts": {"compact": "冲突", "full": "冲突字段"},
-  "recovery.receive-job": {"compact": "恢复", "full": "独立恢复认证文献"},
-  "recovery.receive-boundary": {"compact": "恢复", "full": "取消将在当前文献安全完成后停止"},
-  "recovery.receive-organization": {"compact": "组织", "full": "恢复认证组织定义"},
-  "dynamic.recovery.receive-unit": {"compact": "进度", "full": "已处理 {completed}/{total} · 当前 {id}（取消在单元边界生效）"},
-  "dynamic.recovery.reconcile-units": {"compact": "校验", "full": "已处理 {completed}/{total} · 完成必要索引校验"},
-  "dynamic.recovery.finished-units": {"compact": "结果", "full": "已处理 {completed}/{total}"},
-  "dynamic.recovery.receive-paused": {"compact": "暂停", "full": "已暂停 · 未开始 {remaining} 项"},
-  "recovery.not-started": {"compact": "待办", "full": "未开始恢复"},
-  "recovery.unprocessed-report": {"compact": "报告", "full": "\n未开始条目详见完整本机报告。"},
-  "recovery.receive-text-paused": {"compact": "暂停", "full": "正文恢复已暂停，已提交文献保留，可继续。"},
-  "recovery.receive-resume": {"compact": "继续", "full": "继续恢复已审阅的认证文献"},
-  "dynamic.recovery.pdf-queue-unavailable": {"compact": "队列", "full": "无法读取 PDF 恢复队列：{error}"},
-  "recovery-history.open": {"compact": "历史", "full": "独立恢复与本地索引历史"},
-  "recovery-history.back": {"compact": "返回", "full": "返回恢复操作"},
-  "recovery-history.refresh": {"compact": "刷新", "full": "重新读取本机历史报告"},
-  "recovery-history.title": {"compact": "历史", "full": "恢复历史"},
-  "recovery-history.historical-only": {"compact": "历史", "full": "历史结果仅供查看；恢复需重新发现。"},
-  "recovery-history.loading": {"compact": "读取", "full": "读取本机报告…"},
-  "recovery-history.read-failed": {"compact": "失败", "full": "无法读取本机报告目录；原记录保留。"},
-  "recovery-history.empty": {"compact": "暂无", "full": "尚无恢复报告"},
-  "recovery-history.truncated": {"compact": "部分", "full": "仅显示有限的最近记录；其余报告保留。"},
-  "recovery-history.complete": {"compact": "完成", "full": "历史运行完整"},
-  "recovery-history.paused": {"compact": "暂停", "full": "历史运行暂停"},
-  "recovery-history.incomplete": {"compact": "未完", "full": "历史运行不完整"},
-  "recovery-history.damaged": {"compact": "损坏", "full": "历史报告格式或校验异常"},
-  "recovery-history.unavailable": {"compact": "未知", "full": "报告无法读取或超限"},
-  "recovery-history.current": {"compact": "本库", "full": "目标位置相同"},
-  "recovery-history.other-location": {"compact": "异库", "full": "目标位置不同"},
-  "recovery-history.legacy": {"compact": "旧版", "full": "旧报告无目标绑定"},
-  "recovery-history.unknown": {"compact": "未知", "full": "目标未知"},
-  "recovery-history.same-origin": {"compact": "同源", "full": "同源 · 远端身份未知"},
-  "recovery-history.same-marker": {"compact": "标记", "full": "同源、公开标记相同"},
-  "recovery-history.other-remote": {"compact": "异源", "full": "源或公开标记不同"},
-  "recovery-history.remote-unknown": {"compact": "未知", "full": "远端位置未核对"},
-  "recovery-history.local": {"compact": "本地", "full": "本地索引"},
-  "recovery-history.legacy-remote": {"compact": "旧版", "full": "旧报告无远端绑定"},
-  "recovery-history.receive": {"compact": "恢复", "full": "独立文献恢复"},
-  "import-recovery.title": {"compact": "恢复", "full": "导入恢复"},
-  "import-recovery.open": {"compact": "检查", "full": "检查未完成导入"},
-  "import-recovery.wait": {"compact": "等待", "full": "等待当前文献库操作结束"},
-  "import-recovery.changed": {"compact": "变化", "full": "状态已变，请刷新后重新核验"},
-  "import-recovery.scanning": {"compact": "检查", "full": "正在检查导入记录"},
-  "import-recovery.verifying": {"compact": "校验", "full": "正在完整校验当前文献"},
-  "import-recovery.applying": {"compact": "采用", "full": "正在重新校验并采用"},
-  "import-recovery.scan-failed": {"compact": "失败", "full": "无法检查本地导入记录"},
-  "import-recovery.verify-failed": {"compact": "失败", "full": "完整校验失败；未采用当前版本"},
-  "import-recovery.apply-failed": {"compact": "核查", "full": "操作未完整结束，请刷新核查"},
-  "import-recovery.worker-lost": {"compact": "中断", "full": "后台操作中断，请刷新核查"},
-  "import-recovery.applied": {"compact": "完成", "full": "已采用所核验的当前版本"},
-  "import-recovery.unsafe": {"compact": "异常", "full": "恢复路径或记录不安全"},
-  "import-recovery.malformed": {"compact": "异常", "full": "导入记录损坏"},
-  "import-recovery.pending": {"compact": "待验", "full": "文献待校验"},
-  "import-recovery.quarantined": {"compact": "隔离", "full": "未校验文献已隔离"},
-  "import-recovery.unpublished": {"compact": "未发", "full": "未发布的导入"},
-  "import-recovery.resolved": {"compact": "归档", "full": "恢复证据已保留"},
-  "import-recovery.empty": {"compact": "无项", "full": "没有需要处理的导入记录"},
-  "import-recovery.id": {"compact": "编号", "full": "文献编号"},
-  "import-recovery.record": {"compact": "记录", "full": "恢复记录（相对文献库）"},
-  "import-recovery.current": {"compact": "当前", "full": "当前目录（尚未核验）"},
-  "import-recovery.evidence": {"compact": "证据", "full": "保留证据（相对文献库）"},
-  "import-recovery.await-review": {"compact": "待验", "full": "完整校验后方可采用"},
-  "import-recovery.unsafe-current": {"compact": "异常", "full": "当前路径不安全；保留原处"},
-  "import-recovery.restore-copy": {"compact": "恢复", "full": "先修复副本，再使用恢复中的导入目录"},
-  "import-recovery.not-published": {"compact": "未发", "full": "该事务未发布文献"},
-  "import-recovery.evidence-retained": {"compact": "保留", "full": "原始恢复证据仍保留"},
-  "import-recovery.verified-current": {"compact": "已验", "full": "已完整校验的当前版本"},
-  "import-recovery.revision": {"compact": "版本", "full": "当前版本"},
-  "import-recovery.inventory": {"compact": "清单", "full": "完整清单 SHA-256"},
-  "import-recovery.logical": {"compact": "逻辑", "full": "逻辑清单 SHA-256"},
-  "import-recovery.physical": {"compact": "物理", "full": "物理清单 SHA-256"},
-  "import-recovery.receipt": {"compact": "记录", "full": "原恢复记录 SHA-256"},
-  "import-recovery.receipt-pending": {"compact": "待验", "full": "待校验记录"},
-  "import-recovery.receipt-quarantine": {"compact": "隔离", "full": "隔离记录"},
-  "import-recovery.accept-notice": {"compact": "采用", "full": "采用当前合法版本；不等同原导入结果。旧证据保留。"},
-  "import-recovery.confirm": {"compact": "确认", "full": "核对完整清单及原记录后确认采用"},
-  "import-recovery.confirmed": {"compact": "已核", "full": "已核对完整清单及原记录"},
-  "import-recovery.refresh": {"compact": "刷新", "full": "重新检查导入记录"},
-  "import-recovery.review": {"compact": "校验", "full": "完整校验当前文献及记录"},
-  "import-recovery.accept": {"compact": "采用", "full": "采用已核验的当前版本并保留原记录"},
-  "import-recovery.close": {"compact": "关闭", "full": "关闭导入恢复"},
-  "import-recovery.unsafe-journal": {"compact": "异常", "full": "恢复记录目录不安全：recovery/import-verification"},
-  "import-recovery.truncated": {"compact": "上限", "full": "已达检查上限，未显示所有记录"},
-  "import-recovery.unrecognized": {"compact": "未知", "full": "保留 {count} 项未知记录"},
-  "recovery-history.index": {"compact": "索引", "full": "本地全文索引"},
-  "recovery-history.counts": {"compact": "数量", "full": "恢复 {restored} · 相同 {same} · 未始 {unstarted} · 问题 {failures} · 索引待办 {pending}"},
-  "recovery-history.index-counts": {"compact": "数量", "full": "PDF 页 {pages} · 待办 {pending}"},
-  "recovery-history.checksum": {"compact": "校验", "full": "报告内容校验通过（非签名）"},
-  "recovery-history.candidate": {"compact": "候选", "full": "记录候选：{candidate}"},
-  "recovery-history.unstarted": {"compact": "未始", "full": "未开始文献"},
-  "recovery-history.detail-bound": {"compact": "部分", "full": "仅显示前100个ID，完整记录保留。"},
-  "dynamic.sync.adaptive-chunk": {"compact": "分片", "full": "数据分片调整至 ≤ {mib} MiB · HTTP 413 {count} 次"},
-  "dynamic.sync.adaptive-chunk-retained": {"compact": "分片", "full": "沿用已保留的分片上限 {mib} MiB"},
-  "sync.dialog.title": {"compact": "同步", "full": "文献同步"},
-  "sync.dialog.close": {"compact": "关闭", "full": "关闭同步窗口"},
-  "sync.dialog.previewing": {"compact": "预览", "full": "核验本地与远端目录"},
-  "sync.dialog.review-ready": {"compact": "预览", "full": "预览已生成，远端未修改"},
-  "sync.dialog.syncing": {"compact": "同步", "full": "正在准备同步事务"},
-  "sync.dialog.reviewing": {"compact": "审阅", "full": "核验冲突及合并证明"},
-  "sync.dialog.releasing": {"compact": "解除", "full": "解除事务，保留证据"},
-  "sync.dialog.waiting": {"compact": "等待", "full": "等待当前任务"},
-  "sync.dialog.stage-pulls": {"compact": "下载", "full": "准备下载候选"},
-  "sync.dialog.upload-units": {"compact": "上传", "full": "上传并核验文献"},
-  "sync.dialog.publish-catalog": {"compact": "目录", "full": "校验并发布目录"},
-  "sync.dialog.apply-pulls": {"compact": "安装", "full": "安装已验证文献"},
-  "sync.dialog.commit-baseline": {"compact": "基线", "full": "提交设备同步基线"},
-  "sync.dialog.counts": {"compact": "数量", "full": "文献 {done}/{total}"},
-  "sync.dialog.stopping": {"compact": "取消", "full": "正在等待安全边界；保留已完成数据。"},
-  "sync.dialog.result": {"compact": "结果", "full": "上传 {pushed} · 下载 {pulled}"},
-  "sync.dialog.done": {"compact": "完成", "full": "同步完成"},
-  "sync.dialog.baseline-updated": {"compact": "基线", "full": "同步基线已更新"},
-  "sync.dialog.baseline-not-updated": {"compact": "基线", "full": "同步基线未更新"},
-  "sync.dialog.status-unavailable": {"compact": "状态", "full": "同步结果已提交；状态读取失败，重新预览检查。"},
-  "sync.dialog.details": {"compact": "详情", "full": "查看确切同步报告或诊断"},
-  "sync.dialog.hide": {"compact": "收起", "full": "收起详情"},
-  "sync.dialog.preview-failed": {"compact": "失败", "full": "预览未完成；可重新预览。"},
-  "sync.dialog.incomplete": {"compact": "未完", "full": "同步未完成；重新预览可查看待续事务。"},
-  "sync.dialog.paused": {"compact": "暂停", "full": "同步已暂停；重新预览后继续。"},
-  "sync.dialog.interrupted": {"compact": "中断", "full": "任务中断；重开文献库后检查同步。"},
-  "sync.dialog.review-failed": {"compact": "失败", "full": "审阅未完成"},
-  "sync.dialog.request-denied": {"compact": "失败", "full": "本次请求未执行"},
-  "sync.dialog.conflict-staged": {"compact": "候选", "full": "远端冲突候选已保留；仅本地合并。"},
-  "sync.dialog.merge-approved": {"compact": "批准", "full": "已核验合并证明；尚未上传。"},
-  "sync.dialog.released": {"compact": "解除", "full": "活动事务已解除，证据保留；请重新预览。"},
-  "sync.dialog.merge-local": {"compact": "合并", "full": "本地修订 {revision}；远端历史归档 {archive}。重新预览后上传。"},
-  "sync.dialog.unit": {"compact": "文献", "full": "已认证文献"},
-  "sync.dialog.base": {"compact": "基准", "full": "基准"},
-  "sync.dialog.local": {"compact": "本地", "full": "本地"},
-  "sync.dialog.remote": {"compact": "远端", "full": "远端"},
-  "sync.dialog.organization-summary": {"compact": "组织", "full": "{label} · {collections} 分类 · {searches} 搜索 · SHA256 {sha}"},
-  "sync.dialog.preview-stopping": {"compact": "取消", "full": "正在取消只读预览。"},
-  "sync.dialog.preview-cancelled": {"compact": "取消", "full": "预览已取消，远端未修改。"},
-  "sync.dialog.local-refresh-warning": {"compact": "警告", "full": "同步已提交，本地界面刷新待复查。"},
-  "sync.dialog.organization-reviewed": {"compact": "审阅", "full": "组织候选已重新计算，解决分歧后须明确批准。"},
-  "sync.dialog.organization-approved": {"compact": "批准", "full": "组织候选已审阅，尚未同步。"},
-  "sync.dialog.organization-plan": {"compact": "计划", "full": "计划 {plan} · 未决 {unresolved}/{total} · {start}–{end}"},
-  "sync.dialog.no-definition": {"compact": "缺失", "full": "无定义或值"},
-  "sync.dialog.copy-complete": {"compact": "复制", "full": "复制完整值查看"},
-  "sync.dialog.organization-candidate": {"compact": "候选", "full": "候选有效 · {collections} 分类 · {searches} 搜索"},
-  "sync.dialog.conflict-identities": {"compact": "版本", "full": "{id} · 本地 {local} · 远端 {remote} · 基准 {base} · 计划 {plan}"},
-  "sync.dialog.conflict-count": {"compact": "分歧", "full": "冲突 {count} · 已选 {selected}；仅本地合并，完整远端分支保留。"},
-  "sync.dialog.conflict-copy": {"compact": "版本", "full": "本地 {local}\n远端 {remote}\n基准 {base}\n计划 {plan}"},
-  "sync.dialog.concurrent-edit": {"compact": "编辑", "full": "双方编辑"},
-  "sync.dialog.delete-edit": {"compact": "删除", "full": "删除与编辑冲突"},
-  "sync.dialog.concurrent-add": {"compact": "新增", "full": "双方新增"},
-  "sync.dialog.block-order": {"compact": "顺序", "full": "块顺序冲突"},
-  "sync.dialog.dependency": {"compact": "依赖", "full": "依赖冲突"},
-  "sync.reason.unit-disappeared": {"compact": "缺失", "full": "已知远端文献消失；缺失不代表删除。"},
-  "sync.reason.unit-local-missing": {"compact": "恢复", "full": "本地文献缺失；按确切远端状态恢复，不推断删除。"},
-  "sync.reason.unit-unchanged": {"compact": "未变", "full": "与设备同步基线一致。"},
-  "sync.reason.unit-agree": {"compact": "一致", "full": "本地与远端完整指纹一致。"},
-  "sync.reason.unit-tombstone": {"compact": "冲突", "full": "文献树相同，但删除标记互相矛盾。"},
-  "sync.reason.unit-local-changed": {"compact": "本地", "full": "仅本地已提交内容发生更改。"},
-  "sync.reason.unit-remote-changed": {"compact": "远端", "full": "仅远端已提交内容发生更改。"},
-  "sync.reason.unit-diverged": {"compact": "分歧", "full": "本地与远端均有更改；需审阅并合并分歧。"},
-  "sync.reason.unit-unbased-agree": {"compact": "一致", "full": "虽无此前同步基线，两端完整指纹一致。"},
-  "sync.reason.unit-unbased-diverged": {"compact": "分歧", "full": "两端内容不同，且无共同同步基线。"},
-  "sync.reason.unit-new-local": {"compact": "本地", "full": "本地新增已提交文献。"},
-  "sync.reason.unit-new-remote": {"compact": "远端", "full": "远端新增已提交文献。"},
-  "sync.reason.unit-none": {"compact": "暂无", "full": "无文献单元。"},
-  "sync.reason.org-unknown-local": {"compact": "未知", "full": "本地组织快照未知，不代表空组织。"},
-  "sync.reason.org-unchanged": {"compact": "未变", "full": "组织与已验证基线一致。"},
-  "sync.reason.org-agree": {"compact": "一致", "full": "两端组织内容一致。"},
-  "sync.reason.org-initialize": {"compact": "初始", "full": "在旧版或空远端初始化组织元数据。"},
-  "sync.reason.org-remote-changed": {"compact": "远端", "full": "仅远端组织发生更改。"},
-  "sync.reason.org-local-changed": {"compact": "本地", "full": "仅本地组织发生更改。"},
-  "sync.reason.org-disappeared": {"compact": "缺失", "full": "已知远端组织消失；须显式恢复本地组织。"},
-  "sync.reason.org-diverged": {"compact": "分歧", "full": "组织存在独立编辑或无共同基线；须审阅并明确选择版本。"},
-  "sync.reason.warning-pending": {"compact": "待续", "full": "设备事务尚未完成；须继续或明确释放，才能重新批准。"},
-  "sync.reason.unknown": {"compact": "未知", "full": "诊断类型未知；通过详情查看原文。"}
+  "agent.tool.pdf-region": {
+    "compact": "区域",
+    "full": "读取原始PDF指定区域的文字"
+  },
+  "agent.tool.attachment-find": {
+    "compact": "定位",
+    "full": "定位附件中的精确证据文本"
+  },
+  "duplicate.finder": {
+    "compact": "查重",
+    "full": "重复文献"
+  },
+  "duplicate.scanning": {
+    "compact": "扫描",
+    "full": "扫描重复文献"
+  },
+  "duplicate.merging": {
+    "compact": "合并",
+    "full": "正在合并已确认文献"
+  },
+  "duplicate.changed": {
+    "compact": "刷新",
+    "full": "文献库或条目已变化，请刷新"
+  },
+  "duplicate.worker-lost": {
+    "compact": "失败",
+    "full": "任务未返回结果，请检查文献库"
+  },
+  "duplicate.wait": {
+    "compact": "等待",
+    "full": "等待当前操作完成"
+  },
+  "duplicate.select": {
+    "compact": "选择",
+    "full": "选择保留条目及来源，来源按选择顺序合并"
+  },
+  "duplicate.keep": {
+    "compact": "保留",
+    "full": "保留此条目"
+  },
+  "duplicate.source": {
+    "compact": "来源",
+    "full": "选择合并来源"
+  },
+  "duplicate.selected": {
+    "compact": "已选",
+    "full": "移除已选来源"
+  },
+  "duplicate.preview": {
+    "compact": "预览",
+    "full": "预览合并内容"
+  },
+  "duplicate.merge": {
+    "compact": "合并",
+    "full": "确认合并并移入回收站"
+  },
+  "duplicate.doi": {
+    "compact": "标识",
+    "full": "相同 DOI"
+  },
+  "duplicate.title": {
+    "compact": "标题",
+    "full": "相同规范化标题，需核实"
+  },
+  "duplicate.empty": {
+    "compact": "为空",
+    "full": "未发现重复文献"
+  },
+  "duplicate.trash-notice": {
+    "compact": "回收",
+    "full": "来源移入回收站，原始数据与历史保留"
+  },
+  "duplicate.review-large": {
+    "compact": "过大",
+    "full": "审阅内容超限，请减少来源"
+  },
+  "duplicate.finished": {
+    "compact": "完成",
+    "full": "合并任务结束"
+  },
+  "duplicate.inspect": {
+    "compact": "检查",
+    "full": "合并可能部分完成，请刷新检查"
+  },
+  "duplicate.result": {
+    "compact": "结果",
+    "full": "复制 {copied} · 回收 {trashed} · 错误 {errors}"
+  },
+  "duplicate.conflicts": {
+    "compact": "冲突",
+    "full": "冲突字段"
+  },
+  "recovery.receive-job": {
+    "compact": "恢复",
+    "full": "独立恢复认证文献"
+  },
+  "recovery.receive-boundary": {
+    "compact": "恢复",
+    "full": "取消将在当前文献安全完成后停止"
+  },
+  "recovery.receive-organization": {
+    "compact": "组织",
+    "full": "恢复认证组织定义"
+  },
+  "dynamic.recovery.receive-unit": {
+    "compact": "进度",
+    "full": "已处理 {completed}/{total} · 当前 {id}（取消在单元边界生效）"
+  },
+  "dynamic.recovery.reconcile-units": {
+    "compact": "校验",
+    "full": "已处理 {completed}/{total} · 完成必要索引校验"
+  },
+  "dynamic.recovery.finished-units": {
+    "compact": "结果",
+    "full": "已处理 {completed}/{total}"
+  },
+  "dynamic.recovery.receive-paused": {
+    "compact": "暂停",
+    "full": "已暂停 · 未开始 {remaining} 项"
+  },
+  "recovery.not-started": {
+    "compact": "待办",
+    "full": "未开始恢复"
+  },
+  "recovery.unprocessed-report": {
+    "compact": "报告",
+    "full": "\n未开始条目详见完整本机报告。"
+  },
+  "recovery.receive-text-paused": {
+    "compact": "暂停",
+    "full": "正文恢复已暂停，已提交文献保留，可继续。"
+  },
+  "recovery.receive-resume": {
+    "compact": "继续",
+    "full": "继续恢复已审阅的认证文献"
+  },
+  "dynamic.recovery.pdf-queue-unavailable": {
+    "compact": "队列",
+    "full": "无法读取 PDF 恢复队列：{error}"
+  },
+  "recovery-history.open": {
+    "compact": "历史",
+    "full": "独立恢复与本地索引历史"
+  },
+  "recovery-history.back": {
+    "compact": "返回",
+    "full": "返回恢复操作"
+  },
+  "recovery-history.refresh": {
+    "compact": "刷新",
+    "full": "重新读取本机历史报告"
+  },
+  "recovery-history.title": {
+    "compact": "历史",
+    "full": "恢复历史"
+  },
+  "recovery-history.historical-only": {
+    "compact": "历史",
+    "full": "历史结果仅供查看；恢复需重新发现。"
+  },
+  "recovery-history.loading": {
+    "compact": "读取",
+    "full": "读取本机报告…"
+  },
+  "recovery-history.read-failed": {
+    "compact": "失败",
+    "full": "无法读取本机报告目录；原记录保留。"
+  },
+  "recovery-history.empty": {
+    "compact": "暂无",
+    "full": "尚无恢复报告"
+  },
+  "recovery-history.truncated": {
+    "compact": "部分",
+    "full": "仅显示有限的最近记录；其余报告保留。"
+  },
+  "recovery-history.complete": {
+    "compact": "完成",
+    "full": "历史运行完整"
+  },
+  "recovery-history.paused": {
+    "compact": "暂停",
+    "full": "历史运行暂停"
+  },
+  "recovery-history.incomplete": {
+    "compact": "未完",
+    "full": "历史运行不完整"
+  },
+  "recovery-history.damaged": {
+    "compact": "损坏",
+    "full": "历史报告格式或校验异常"
+  },
+  "recovery-history.unavailable": {
+    "compact": "未知",
+    "full": "报告无法读取或超限"
+  },
+  "recovery-history.current": {
+    "compact": "本库",
+    "full": "目标位置相同"
+  },
+  "recovery-history.other-location": {
+    "compact": "异库",
+    "full": "目标位置不同"
+  },
+  "recovery-history.legacy": {
+    "compact": "旧版",
+    "full": "旧报告无目标绑定"
+  },
+  "recovery-history.unknown": {
+    "compact": "未知",
+    "full": "目标未知"
+  },
+  "recovery-history.same-origin": {
+    "compact": "同源",
+    "full": "同源 · 远端身份未知"
+  },
+  "recovery-history.same-marker": {
+    "compact": "标记",
+    "full": "同源、公开标记相同"
+  },
+  "recovery-history.other-remote": {
+    "compact": "异源",
+    "full": "源或公开标记不同"
+  },
+  "recovery-history.remote-unknown": {
+    "compact": "未知",
+    "full": "远端位置未核对"
+  },
+  "recovery-history.local": {
+    "compact": "本地",
+    "full": "本地索引"
+  },
+  "recovery-history.legacy-remote": {
+    "compact": "旧版",
+    "full": "旧报告无远端绑定"
+  },
+  "recovery-history.receive": {
+    "compact": "恢复",
+    "full": "独立文献恢复"
+  },
+  "import-recovery.title": {
+    "compact": "恢复",
+    "full": "导入恢复"
+  },
+  "import-recovery.open": {
+    "compact": "检查",
+    "full": "检查未完成导入"
+  },
+  "import-recovery.wait": {
+    "compact": "等待",
+    "full": "等待当前文献库操作结束"
+  },
+  "import-recovery.changed": {
+    "compact": "变化",
+    "full": "状态已变，请刷新后重新核验"
+  },
+  "import-recovery.scanning": {
+    "compact": "检查",
+    "full": "正在检查导入记录"
+  },
+  "import-recovery.verifying": {
+    "compact": "校验",
+    "full": "正在完整校验当前文献"
+  },
+  "import-recovery.applying": {
+    "compact": "采用",
+    "full": "正在重新校验并采用"
+  },
+  "import-recovery.scan-failed": {
+    "compact": "失败",
+    "full": "无法检查本地导入记录"
+  },
+  "import-recovery.verify-failed": {
+    "compact": "失败",
+    "full": "完整校验失败；未采用当前版本"
+  },
+  "import-recovery.apply-failed": {
+    "compact": "核查",
+    "full": "操作未完整结束，请刷新核查"
+  },
+  "import-recovery.worker-lost": {
+    "compact": "中断",
+    "full": "后台操作中断，请刷新核查"
+  },
+  "import-recovery.applied": {
+    "compact": "完成",
+    "full": "已采用所核验的当前版本"
+  },
+  "import-recovery.unsafe": {
+    "compact": "异常",
+    "full": "恢复路径或记录不安全"
+  },
+  "import-recovery.malformed": {
+    "compact": "异常",
+    "full": "导入记录损坏"
+  },
+  "import-recovery.pending": {
+    "compact": "待验",
+    "full": "文献待校验"
+  },
+  "import-recovery.quarantined": {
+    "compact": "隔离",
+    "full": "未校验文献已隔离"
+  },
+  "import-recovery.unpublished": {
+    "compact": "未发",
+    "full": "未发布的导入"
+  },
+  "import-recovery.resolved": {
+    "compact": "归档",
+    "full": "恢复证据已保留"
+  },
+  "import-recovery.empty": {
+    "compact": "无项",
+    "full": "没有需要处理的导入记录"
+  },
+  "import-recovery.id": {
+    "compact": "编号",
+    "full": "文献编号"
+  },
+  "import-recovery.record": {
+    "compact": "记录",
+    "full": "恢复记录（相对文献库）"
+  },
+  "import-recovery.current": {
+    "compact": "当前",
+    "full": "当前目录（尚未核验）"
+  },
+  "import-recovery.evidence": {
+    "compact": "证据",
+    "full": "保留证据（相对文献库）"
+  },
+  "import-recovery.await-review": {
+    "compact": "待验",
+    "full": "完整校验后方可采用"
+  },
+  "import-recovery.unsafe-current": {
+    "compact": "异常",
+    "full": "当前路径不安全；保留原处"
+  },
+  "import-recovery.restore-copy": {
+    "compact": "恢复",
+    "full": "先修复副本，再使用恢复中的导入目录"
+  },
+  "import-recovery.not-published": {
+    "compact": "未发",
+    "full": "该事务未发布文献"
+  },
+  "import-recovery.evidence-retained": {
+    "compact": "保留",
+    "full": "原始恢复证据仍保留"
+  },
+  "import-recovery.verified-current": {
+    "compact": "已验",
+    "full": "已完整校验的当前版本"
+  },
+  "import-recovery.revision": {
+    "compact": "版本",
+    "full": "当前版本"
+  },
+  "import-recovery.inventory": {
+    "compact": "清单",
+    "full": "完整清单 SHA-256"
+  },
+  "import-recovery.logical": {
+    "compact": "逻辑",
+    "full": "逻辑清单 SHA-256"
+  },
+  "import-recovery.physical": {
+    "compact": "物理",
+    "full": "物理清单 SHA-256"
+  },
+  "import-recovery.receipt": {
+    "compact": "记录",
+    "full": "原恢复记录 SHA-256"
+  },
+  "import-recovery.receipt-pending": {
+    "compact": "待验",
+    "full": "待校验记录"
+  },
+  "import-recovery.receipt-quarantine": {
+    "compact": "隔离",
+    "full": "隔离记录"
+  },
+  "import-recovery.accept-notice": {
+    "compact": "采用",
+    "full": "采用当前合法版本；不等同原导入结果。旧证据保留。"
+  },
+  "import-recovery.confirm": {
+    "compact": "确认",
+    "full": "核对完整清单及原记录后确认采用"
+  },
+  "import-recovery.confirmed": {
+    "compact": "已核",
+    "full": "已核对完整清单及原记录"
+  },
+  "import-recovery.refresh": {
+    "compact": "刷新",
+    "full": "重新检查导入记录"
+  },
+  "import-recovery.review": {
+    "compact": "校验",
+    "full": "完整校验当前文献及记录"
+  },
+  "import-recovery.accept": {
+    "compact": "采用",
+    "full": "采用已核验的当前版本并保留原记录"
+  },
+  "import-recovery.close": {
+    "compact": "关闭",
+    "full": "关闭导入恢复"
+  },
+  "import-recovery.unsafe-journal": {
+    "compact": "异常",
+    "full": "恢复记录目录不安全：recovery/import-verification"
+  },
+  "import-recovery.truncated": {
+    "compact": "上限",
+    "full": "已达检查上限，未显示所有记录"
+  },
+  "import-recovery.unrecognized": {
+    "compact": "未知",
+    "full": "保留 {count} 项未知记录"
+  },
+  "recovery-history.index": {
+    "compact": "索引",
+    "full": "本地全文索引"
+  },
+  "recovery-history.counts": {
+    "compact": "数量",
+    "full": "恢复 {restored} · 相同 {same} · 未始 {unstarted} · 问题 {failures} · 索引待办 {pending}"
+  },
+  "recovery-history.index-counts": {
+    "compact": "数量",
+    "full": "PDF 页 {pages} · 待办 {pending}"
+  },
+  "recovery-history.checksum": {
+    "compact": "校验",
+    "full": "报告内容校验通过（非签名）"
+  },
+  "recovery-history.candidate": {
+    "compact": "候选",
+    "full": "记录候选：{candidate}"
+  },
+  "recovery-history.unstarted": {
+    "compact": "未始",
+    "full": "未开始文献"
+  },
+  "recovery-history.detail-bound": {
+    "compact": "部分",
+    "full": "仅显示前100个ID，完整记录保留。"
+  },
+  "dynamic.sync.adaptive-chunk": {
+    "compact": "分片",
+    "full": "数据分片调整至 ≤ {mib} MiB · HTTP 413 {count} 次"
+  },
+  "dynamic.sync.adaptive-chunk-retained": {
+    "compact": "分片",
+    "full": "沿用已保留的分片上限 {mib} MiB"
+  },
+  "sync.dialog.title": {
+    "compact": "同步",
+    "full": "文献同步"
+  },
+  "sync.dialog.close": {
+    "compact": "关闭",
+    "full": "关闭同步窗口"
+  },
+  "sync.dialog.previewing": {
+    "compact": "预览",
+    "full": "核验本地与远端目录"
+  },
+  "sync.dialog.review-ready": {
+    "compact": "预览",
+    "full": "预览已生成，远端未修改"
+  },
+  "sync.dialog.syncing": {
+    "compact": "同步",
+    "full": "正在准备同步事务"
+  },
+  "sync.dialog.reviewing": {
+    "compact": "审阅",
+    "full": "核验冲突及合并证明"
+  },
+  "sync.dialog.releasing": {
+    "compact": "解除",
+    "full": "解除事务，保留证据"
+  },
+  "sync.dialog.waiting": {
+    "compact": "等待",
+    "full": "等待当前任务"
+  },
+  "sync.dialog.stage-pulls": {
+    "compact": "下载",
+    "full": "准备下载候选"
+  },
+  "sync.dialog.upload-units": {
+    "compact": "上传",
+    "full": "上传并核验文献"
+  },
+  "sync.dialog.publish-catalog": {
+    "compact": "目录",
+    "full": "校验并发布目录"
+  },
+  "sync.dialog.apply-pulls": {
+    "compact": "安装",
+    "full": "安装已验证文献"
+  },
+  "sync.dialog.commit-baseline": {
+    "compact": "基线",
+    "full": "提交设备同步基线"
+  },
+  "sync.dialog.counts": {
+    "compact": "数量",
+    "full": "文献 {done}/{total}"
+  },
+  "sync.dialog.stopping": {
+    "compact": "取消",
+    "full": "正在等待安全边界；保留已完成数据。"
+  },
+  "sync.dialog.result": {
+    "compact": "结果",
+    "full": "上传 {pushed} · 下载 {pulled}"
+  },
+  "sync.dialog.done": {
+    "compact": "完成",
+    "full": "同步完成"
+  },
+  "sync.dialog.baseline-updated": {
+    "compact": "基线",
+    "full": "同步基线已更新"
+  },
+  "sync.dialog.baseline-not-updated": {
+    "compact": "基线",
+    "full": "同步基线未更新"
+  },
+  "sync.dialog.status-unavailable": {
+    "compact": "状态",
+    "full": "同步结果已提交；状态读取失败，重新预览检查。"
+  },
+  "sync.dialog.details": {
+    "compact": "详情",
+    "full": "查看确切同步报告或诊断"
+  },
+  "sync.dialog.hide": {
+    "compact": "收起",
+    "full": "收起详情"
+  },
+  "sync.dialog.preview-failed": {
+    "compact": "失败",
+    "full": "预览未完成；可重新预览。"
+  },
+  "sync.dialog.incomplete": {
+    "compact": "未完",
+    "full": "同步未完成；重新预览可查看待续事务。"
+  },
+  "sync.dialog.paused": {
+    "compact": "暂停",
+    "full": "同步已暂停；重新预览后继续。"
+  },
+  "sync.dialog.interrupted": {
+    "compact": "中断",
+    "full": "任务中断；重开文献库后检查同步。"
+  },
+  "sync.dialog.review-failed": {
+    "compact": "失败",
+    "full": "审阅未完成"
+  },
+  "sync.dialog.request-denied": {
+    "compact": "失败",
+    "full": "本次请求未执行"
+  },
+  "sync.dialog.conflict-staged": {
+    "compact": "候选",
+    "full": "远端冲突候选已保留；仅本地合并。"
+  },
+  "sync.dialog.merge-approved": {
+    "compact": "批准",
+    "full": "已核验合并证明；尚未上传。"
+  },
+  "sync.dialog.released": {
+    "compact": "解除",
+    "full": "活动事务已解除，证据保留；请重新预览。"
+  },
+  "sync.dialog.merge-local": {
+    "compact": "合并",
+    "full": "本地修订 {revision}；远端历史归档 {archive}。重新预览后上传。"
+  },
+  "sync.dialog.unit": {
+    "compact": "文献",
+    "full": "已认证文献"
+  },
+  "sync.dialog.base": {
+    "compact": "基准",
+    "full": "基准"
+  },
+  "sync.dialog.local": {
+    "compact": "本地",
+    "full": "本地"
+  },
+  "sync.dialog.remote": {
+    "compact": "远端",
+    "full": "远端"
+  },
+  "sync.dialog.organization-summary": {
+    "compact": "组织",
+    "full": "{label} · {collections} 分类 · {searches} 搜索 · SHA256 {sha}"
+  },
+  "sync.dialog.preview-stopping": {
+    "compact": "取消",
+    "full": "正在取消只读预览。"
+  },
+  "sync.dialog.preview-cancelled": {
+    "compact": "取消",
+    "full": "预览已取消，远端未修改。"
+  },
+  "sync.dialog.local-refresh-warning": {
+    "compact": "警告",
+    "full": "同步已提交，本地界面刷新待复查。"
+  },
+  "sync.dialog.organization-reviewed": {
+    "compact": "审阅",
+    "full": "组织候选已重新计算，解决分歧后须明确批准。"
+  },
+  "sync.dialog.organization-approved": {
+    "compact": "批准",
+    "full": "组织候选已审阅，尚未同步。"
+  },
+  "sync.dialog.organization-plan": {
+    "compact": "计划",
+    "full": "计划 {plan} · 未决 {unresolved}/{total} · {start}–{end}"
+  },
+  "sync.dialog.no-definition": {
+    "compact": "缺失",
+    "full": "无定义或值"
+  },
+  "sync.dialog.copy-complete": {
+    "compact": "复制",
+    "full": "复制完整值查看"
+  },
+  "sync.dialog.organization-candidate": {
+    "compact": "候选",
+    "full": "候选有效 · {collections} 分类 · {searches} 搜索"
+  },
+  "sync.dialog.conflict-identities": {
+    "compact": "版本",
+    "full": "{id} · 本地 {local} · 远端 {remote} · 基准 {base} · 计划 {plan}"
+  },
+  "sync.dialog.conflict-count": {
+    "compact": "分歧",
+    "full": "冲突 {count} · 已选 {selected}；仅本地合并，完整远端分支保留。"
+  },
+  "sync.dialog.conflict-copy": {
+    "compact": "版本",
+    "full": "本地 {local}\n远端 {remote}\n基准 {base}\n计划 {plan}"
+  },
+  "sync.dialog.concurrent-edit": {
+    "compact": "编辑",
+    "full": "双方编辑"
+  },
+  "sync.dialog.delete-edit": {
+    "compact": "删除",
+    "full": "删除与编辑冲突"
+  },
+  "sync.dialog.concurrent-add": {
+    "compact": "新增",
+    "full": "双方新增"
+  },
+  "sync.dialog.block-order": {
+    "compact": "顺序",
+    "full": "块顺序冲突"
+  },
+  "sync.dialog.dependency": {
+    "compact": "依赖",
+    "full": "依赖冲突"
+  },
+  "sync.reason.unit-disappeared": {
+    "compact": "缺失",
+    "full": "已知远端文献消失；缺失不代表删除。"
+  },
+  "sync.reason.unit-local-missing": {
+    "compact": "恢复",
+    "full": "本地文献缺失；按确切远端状态恢复，不推断删除。"
+  },
+  "sync.reason.unit-unchanged": {
+    "compact": "未变",
+    "full": "与设备同步基线一致。"
+  },
+  "sync.reason.unit-agree": {
+    "compact": "一致",
+    "full": "本地与远端完整指纹一致。"
+  },
+  "sync.reason.unit-tombstone": {
+    "compact": "冲突",
+    "full": "文献树相同，但删除标记互相矛盾。"
+  },
+  "sync.reason.unit-local-changed": {
+    "compact": "本地",
+    "full": "仅本地已提交内容发生更改。"
+  },
+  "sync.reason.unit-remote-changed": {
+    "compact": "远端",
+    "full": "仅远端已提交内容发生更改。"
+  },
+  "sync.reason.unit-diverged": {
+    "compact": "分歧",
+    "full": "本地与远端均有更改；需审阅并合并分歧。"
+  },
+  "sync.reason.unit-unbased-agree": {
+    "compact": "一致",
+    "full": "虽无此前同步基线，两端完整指纹一致。"
+  },
+  "sync.reason.unit-unbased-diverged": {
+    "compact": "分歧",
+    "full": "两端内容不同，且无共同同步基线。"
+  },
+  "sync.reason.unit-new-local": {
+    "compact": "本地",
+    "full": "本地新增已提交文献。"
+  },
+  "sync.reason.unit-new-remote": {
+    "compact": "远端",
+    "full": "远端新增已提交文献。"
+  },
+  "sync.reason.unit-none": {
+    "compact": "暂无",
+    "full": "无文献单元。"
+  },
+  "sync.reason.org-unknown-local": {
+    "compact": "未知",
+    "full": "本地组织快照未知，不代表空组织。"
+  },
+  "sync.reason.org-unchanged": {
+    "compact": "未变",
+    "full": "组织与已验证基线一致。"
+  },
+  "sync.reason.org-agree": {
+    "compact": "一致",
+    "full": "两端组织内容一致。"
+  },
+  "sync.reason.org-initialize": {
+    "compact": "初始",
+    "full": "在旧版或空远端初始化组织元数据。"
+  },
+  "sync.reason.org-remote-changed": {
+    "compact": "远端",
+    "full": "仅远端组织发生更改。"
+  },
+  "sync.reason.org-local-changed": {
+    "compact": "本地",
+    "full": "仅本地组织发生更改。"
+  },
+  "sync.reason.org-disappeared": {
+    "compact": "缺失",
+    "full": "已知远端组织消失；须显式恢复本地组织。"
+  },
+  "sync.reason.org-diverged": {
+    "compact": "分歧",
+    "full": "组织存在独立编辑或无共同基线；须审阅并明确选择版本。"
+  },
+  "sync.reason.warning-pending": {
+    "compact": "待续",
+    "full": "设备事务尚未完成；须继续或明确释放，才能重新批准。"
+  },
+  "sync.reason.unknown": {
+    "compact": "未知",
+    "full": "诊断类型未知；通过详情查看原文。"
+  }
 }
