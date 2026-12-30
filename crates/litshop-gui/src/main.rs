@@ -4,6 +4,7 @@
 //! the UI is not a second data store.
 mod annotation_merge_ui;
 mod agent_ui;
+mod prompt_attachment_preview;
 mod backup_ui;
 mod conflict_ui;
 mod external_monitor;
