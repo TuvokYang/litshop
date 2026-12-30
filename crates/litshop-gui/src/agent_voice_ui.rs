@@ -275,6 +275,7 @@ mod linux {
             c.arg("--server")
                 .arg(server)
                 .args([
+                    "--record", // parec is often a pacat symlink; use explicit capture mode.
                     "--device=@DEFAULT_SOURCE@",
                     "--raw",
                     "--format=s16le",
