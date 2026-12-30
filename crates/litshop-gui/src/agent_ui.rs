@@ -225,6 +225,7 @@ struct Conversation{
     browser_context:Option<project_review::ProjectBinding>,
     research_lease:Option<Arc<litshop_research::ResearchSessionLease>>,
     workspace_auto:Option<workspace_review_ui::WorkspaceAuto>,
+    workspace_policy:litshop_plugins::approval_policy::WorkspaceAccessPolicy,
     xml_pending:Option<XmlPending>,
     xml_result:Option<XmlResultReview>,
     activity:ActivityStore,
@@ -275,7 +276,7 @@ impl Conversation{
         }));
         Self{id,profile_id:None,profile_revision:None,profile_name:None,test_only:false,composer,
             source:source_input,queue_config_attempted:false,_input_subscriptions:subscriptions,source_open:!source.is_empty(),prompt_draft:Default::default(),voice:Default::default(),messages:vec![],scroll:ChatScroll::default(),local_history:None,catalog_readonly:false,response:String::new(),
-            status:String::new(),busy:false,connected:false,turn:None,last_completed_normal_turn:None,xml_complete_candidate_turn:None,runtime_revision:0,live_notice_until:None,archive_failure_seen:false,archive_notice_until:None,research_mode:ResearchMode::None,research_scope:ResearchScopeChoice::Library,project_binding:None,owner_project:None,workspace_grant:false,public_search:None,public_context:None,mcp_selections:vec![],mcp_context:None,browser_share:None,browser_context:None,research_lease:None,workspace_auto:None,xml_pending:None,xml_result:None,activity:ActivityStore::default(),artifacts:artifact_dock::ArtifactDock::default(),active_xml_card:None,xml_worker:None,xml_seen:BTreeSet::new()}
+            status:String::new(),busy:false,connected:false,turn:None,last_completed_normal_turn:None,xml_complete_candidate_turn:None,runtime_revision:0,live_notice_until:None,archive_failure_seen:false,archive_notice_until:None,research_mode:ResearchMode::None,research_scope:ResearchScopeChoice::Library,project_binding:None,owner_project:None,workspace_grant:false,public_search:None,public_context:None,mcp_selections:vec![],mcp_context:None,browser_share:None,browser_context:None,research_lease:None,workspace_auto:None,workspace_policy:litshop_plugins::approval_policy::WorkspaceAccessPolicy::new_session(),xml_pending:None,xml_result:None,activity:ActivityStore::default(),artifacts:artifact_dock::ArtifactDock::default(),active_xml_card:None,xml_worker:None,xml_seen:BTreeSet::new()}
     }
     pub(super) fn stable_id(&self)->&str{&self.id}
     fn sidebar_project(&self)->Option<&project_review::ProjectBinding>{
@@ -430,6 +431,7 @@ struct LaunchReviewBinding {
     scope:ResearchScopeChoice,
     project:Option<project_review::ProjectBinding>,
     workspace:bool,
+    workspace_policy:litshop_plugins::approval_policy::WorkspaceAccessPolicy,
     public_search:Option<litshop_capture::literature_search::SearchProvider>,
     public_context:Option<project_review::ProjectBinding>,
     mcp_selections:Vec<litshop_research::outbound_mcp::McpSelection>,
@@ -509,7 +511,9 @@ pub(super) struct AgentWindow{
     research_control:Option<litshop_research::ResearchHost>,
     research_context:ResearchContext,
     grant_review:Option<project_review::SessionReview>,
+    reviewed_workspace_policy:Option<litshop_plugins::approval_policy::WorkspaceAccessPolicy>,
     workspace_reviews:workspace_review_ui::WorkspaceReviewQueue,
+    workspace_policy_open:Option<String>,
     lifecycle_questions:lifecycle_review_ui::LifecycleQuestions,
     lifecycle_launch:Option<lifecycle_review_ui::LifecycleLaunch>,
     reference_commit_tx:mpsc::Sender<litshop_research::study_reference_tools::StudyReferenceCommitNotice>,
@@ -599,7 +603,7 @@ impl AgentWindow{
         };
         let (auth_tx,auth_rx)=mpsc::channel();
         let (reference_commit_tx,reference_commit_rx)=mpsc::channel();
-        let mut this=Self{manager:SessionManager::new(),outbound_mcp_manager:crate::mcp_manager_ui::shared_manager(cx),research_control:None,research_context:ResearchContext::default(),grant_review:None,workspace_reviews:workspace_review_ui::WorkspaceReviewQueue::default(),lifecycle_questions:Default::default(),lifecycle_launch:None,reference_commit_tx,reference_commit_rx,reference_refresh_pending:None,library_root,
+        let mut this=Self{manager:SessionManager::new(),outbound_mcp_manager:crate::mcp_manager_ui::shared_manager(cx),research_control:None,research_context:ResearchContext::default(),grant_review:None,reviewed_workspace_policy:None,workspace_reviews:workspace_review_ui::WorkspaceReviewQueue::default(),workspace_policy_open:None,lifecycle_questions:Default::default(),lifecycle_launch:None,reference_commit_tx,reference_commit_rx,reference_refresh_pending:None,library_root,
             #[cfg(target_os="linux")] managed_preview:None,
             #[cfg(target_os="linux")] managed_restore_preview:None,
             #[cfg(target_os="linux")] verification:None,
@@ -642,7 +646,7 @@ impl AgentWindow{
         // Keep a cancelled worker reserved until it exits. No new review can
         // start another potentially expensive hash traversal in this window.
         if let Some(job)=self.launch_review_job.as_mut(){job.invalidate();}
-        self.review=None;self.grant_review=None;self.lifecycle_launch=None;self.reviewed_history=None;self.test_review=false;
+        self.review=None;self.grant_review=None;self.reviewed_workspace_policy=None;self.lifecycle_launch=None;self.reviewed_history=None;self.test_review=false;
         #[cfg(target_os="linux")] {self.managed_preview=None;self.managed_restore_preview=None;self.verification=None;self.managed_root_form=None;}
     }
     fn select_conversation(&mut self,id:&str){
@@ -809,13 +813,13 @@ impl AgentWindow{
             }
         }
         Ok(LaunchReviewBinding{local_id:c.id.clone(),profile:p.clone(),
-            mode:c.research_mode,scope:c.research_scope,project:c.project_binding.clone().filter(|_|c.research_mode!=ResearchMode::None),workspace:c.workspace_grant&&c.research_mode!=ResearchMode::None,public_search:c.public_search.filter(|_|c.research_mode!=ResearchMode::None),public_context:if c.public_search.is_some()&&c.research_mode!=ResearchMode::None{self.project_ui.current_binding()}else{None},mcp_selections:if c.research_mode==ResearchMode::None{vec![]}else{c.mcp_selections.clone()},mcp_context:if !c.mcp_selections.is_empty()&&c.research_mode!=ResearchMode::None{self.project_ui.current_binding()}else{None},browser_share:c.browser_share.clone().filter(|_|c.research_mode!=ResearchMode::None),browser_context:if c.browser_share.is_some()&&c.research_mode!=ResearchMode::None{self.project_ui.current_binding()}else{None},context:self.research_context.clone(),
+            mode:c.research_mode,scope:c.research_scope,project:c.project_binding.clone().filter(|_|c.research_mode!=ResearchMode::None),workspace:c.workspace_grant&&c.research_mode!=ResearchMode::None,workspace_policy:if self.test_review||self.reviewed_history.is_some(){litshop_plugins::approval_policy::WorkspaceAccessPolicy::legacy()}else{c.workspace_policy},public_search:c.public_search.filter(|_|c.research_mode!=ResearchMode::None),public_context:if c.public_search.is_some()&&c.research_mode!=ResearchMode::None{self.project_ui.current_binding()}else{None},mcp_selections:if c.research_mode==ResearchMode::None{vec![]}else{c.mcp_selections.clone()},mcp_context:if !c.mcp_selections.is_empty()&&c.research_mode!=ResearchMode::None{self.project_ui.current_binding()}else{None},browser_share:c.browser_share.clone().filter(|_|c.research_mode!=ResearchMode::None),browser_context:if c.browser_share.is_some()&&c.research_mode!=ResearchMode::None{self.project_ui.current_binding()}else{None},context:self.research_context.clone(),
             test:self.test_review,history:self.reviewed_history.as_ref().map(|(h,resume)|
                 (h.local_id.clone(),h.remote_id.clone(),h.binding.clone(),*resume))})
     }
     fn review_profile_inner(&mut self,id:&str,managed_root:Option<PathBuf>)->Result<()>{
         anyhow::ensure!(self.launch_review_job.is_none(),i18n::text("agent.review-busy"));
-        self.review=None;self.grant_review=None;self.lifecycle_launch=None;
+        self.review=None;self.grant_review=None;self.reviewed_workspace_policy=None;self.lifecycle_launch=None;
         #[cfg(target_os="linux")] {self.managed_preview=None;self.managed_restore_preview=None;}
 
         self.reload()?;
@@ -918,7 +922,7 @@ impl AgentWindow{
             data["research_scope"]=grant.owner_scope(mode)?;
             if let Some(project)=grant.owner_project()? {data["project_scope"]=project;}
             if let Some(workspace)=grant.owner_workspace()? {data["workspace_scope"]=workspace;}
-            if !p.approval_policies.is_default(){if let Some(scope)=grant.workspace_scope_details(){data["workspace_auto_scope"]=scope;}}
+            if let Some(scope)=grant.workspace_scope_details(){data["workspace_auto_scope"]=scope;}
             if let Some(public)=grant.owner_public(){data["public_search_scope"]=public;}
             if let Some(mcp)=grant.owner_mcp(){data["outbound_mcp_scope"]=mcp;}
             if let Some(browser)=grant.owner_browser()?{data["browser_scope"]=browser;}
@@ -937,6 +941,7 @@ impl AgentWindow{
                 anyhow::bail!(i18n::text(history_restore_key(block)));
             }}
         }
+        data["workspace_policy"]=serde_json::to_value(binding.workspace_policy)?;
         let text=serde_json::to_string_pretty(&data)?;
         let mut visible=String::new();
         for ch in text.chars(){
@@ -947,12 +952,15 @@ impl AgentWindow{
         anyhow::ensure!(visible.len()<=160*1024,"launch review exceeds display limit");
         anyhow::ensure!(serde_json::from_str::<serde_json::Value>(&visible)?==data,"launch review differs from exact values");
         #[cfg(target_os="linux")] {self.managed_preview=managed;self.managed_restore_preview=managed_restore;}
+        self.reviewed_workspace_policy=Some(binding.workspace_policy);
         self.lifecycle_launch=lifecycle_launch;self.grant_review=grant.zip(reviewed_prompt).map(|(mut g,p)|{g.prompt=p;g});self.review=Some((self.active.clone(),reviewed,visible,Arc::new(())));Ok(())
     }
     fn connect_reviewed(&mut self,token:&ReviewToken)->Result<()>{
         anyhow::ensure!(self.review.as_ref().is_some_and(|(_,_,_,current)|same_review(current,token)),i18n::text("agent.review-expired"));
         if !self.test_review{self.require_active_project()?;}
         let (id,review,_,_)=self.review.take().context("launch review absent")?;
+        let workspace_policy=self.reviewed_workspace_policy.take().context(i18n::text("agent.review-expired"))?;
+        anyhow::ensure!(self.test_review||self.reviewed_history.is_some()||self.conversations.get(&id).is_some_and(|c|c.workspace_policy==workspace_policy),i18n::text("agent.review-expired"));
         anyhow::ensure!(id==self.active,"conversation changed");
         let latest=AgentRegistry::load(&litshop_plugins::agent_profiles::default_registry_path()?)?;
         anyhow::ensure!(latest.profiles.iter().any(|p|p==review.profile()&&p.enabled),i18n::text("agent.settings.stale"));
@@ -1001,9 +1009,11 @@ impl AgentWindow{
             if grant.has_mcp(){anyhow::ensure!(grant.mcp_context==current_project,i18n::text("research.project.stale"));c.mcp_context=current_project.clone();}
             if grant.has_browser(){anyhow::ensure!(grant.browser_context==current_project,i18n::text("research.project.stale"));c.browser_context=current_project.clone();}
             let label=format!("Research {}",id);
-            let workspace_auto=grant.workspace_scope_details().as_ref().zip(control.as_ref()).and_then(|(scope,control)|workspace_review_ui::WorkspaceAuto::new(review.profile(),&id,scope,control.clone()));
+            let workspace_auto=grant.workspace_scope_details().as_ref().zip(control.as_ref()).and_then(|(scope,control)|workspace_review_ui::WorkspaceAuto::new_with_session_policy(review.profile(),&id,scope,control.clone(),Some(workspace_policy)));
             c.workspace_auto=workspace_auto.clone();
             let workspace=grant.has_workspace().then(||self.workspace_reviews.reviewer_for_session_policy(&label,workspace_auto));
+            let read_review=(grant.has_workspace()&&!workspace_policy.inside.read)
+                .then(||self.workspace_reviews.external_reviewer_for_session(&label,"workspace.review.read"));
             let public=grant.public_provider().map(|_|self.workspace_reviews.public_reviewer_for_session(&label));
             let mcp=grant.has_mcp().then(||self.workspace_reviews.mcp_reviewer_for_session(&label));
             let browser=grant.has_browser().then(||{let callback=self.workspace_reviews.external_reviewer_for_session(&label,"research.browser.action"); browser_review::reviewer(callback)});
@@ -1013,6 +1023,10 @@ impl AgentWindow{
             let lease=match grant.approve_with_reference_reviewers(self.research_control.as_ref(),workspace,public,mcp,browser,todo,references,commit_observer){
                 Ok(lease)=>lease,Err(error)=>{self.workspace_reviews.deny_session(&label);return Err(error);}
             };
+            let lease=if let Some(read_review)=read_review{
+                let review_label=label.clone();
+                lease.with_workspace_read_reviewer(move|payload,deadline|read_review(&review_label,payload,deadline))?
+            }else{lease};
             let lease=Arc::new(if let (Some(control),Some(lifecycle))=(control.clone(),lifecycle.take()){
                 lease.with_filed_lifecycle(lifecycle.filing_review.approve(true)?,control)?
             }else{lease});
@@ -1122,6 +1136,7 @@ impl AgentWindow{
         let owner=self.project_ui.current_binding().context(i18n::text("study.choose"))?;
         anyhow::ensure!(history.can_resume_in_project(&owner.id),i18n::text("agent.history.project-readonly"));
         self.new_conversation_in(Some(owner),window,cx)?;self.leave_project_view();
+        if let Some(c)=self.conversations.get_mut(&self.active){c.workspace_policy=litshop_plugins::approval_policy::WorkspaceAccessPolicy::legacy();}
         let profile=history.binding.profile_id.clone();
         self.reviewed_history=Some((history,resume));self.test_review=false;
         if let Err(e)=self.review_profile_inner(&profile,managed_root){self.reviewed_history=None;return Err(e);}
@@ -1136,6 +1151,7 @@ impl AgentWindow{
             this.new_conversation_in(owner,window,cx)?;this.leave_project_view();
             this.review=None;this.grant_review=None;this.reviewed_history=None;this.test_review=false;
             let c=this.conversations.get_mut(&this.active).context("conversation missing")?;
+            c.workspace_policy=litshop_plugins::approval_policy::WorkspaceAccessPolicy::legacy();
             c.messages=bounded_history_display(&history);
             c.profile_name=Some(i18n::text("agent.history-local").into());
             c.local_history=Some(history);
@@ -1313,6 +1329,7 @@ impl AgentWindow{
         }
         changed|=self.project_ui.poll();
         changed|=self.scheduler_ui.poll();
+        changed|=self.poll_effective_work();
         for label in self.scheduler_ui.drain_finished_workspace_sessions(){self.workspace_reviews.deny_session(&label);changed=true;}
         changed|=self.workspace_reviews.poll();
         {let scheduler=&self.scheduler_ui;self.lifecycle_questions.prune_tasks(|b|scheduler.active_lifecycle_binding(b));}
@@ -1616,15 +1633,17 @@ impl AgentWindow{
     fn render_chat(&self,window:&Window,cx:&mut Context<Self>)->Div{
         use gpui::Focusable as _;
         let viewport=window.viewport_size();
+        let palette=session_controls::composer_palette(cx);
         let c=&self.conversations[&self.active];
         let composer_focused=c.composer.read(cx).focus_handle(cx).is_focused(window)||c.source.read(cx).focus_handle(cx).is_focused(window);
         let compact_composer=session_controls::composer_is_compact(f32::from(viewport.width)-self.research_dock_width(f32::from(viewport.width)).unwrap_or(0.),self.embedded,self.floating,self.sidebar_collapsed);
         let weak=cx.weak_entity();
         let picker=agent_picker_choices(&self.registry);
-        let profile_title=c.profile_name.clone().unwrap_or_else(||i18n::text("agent.choose").to_owned());
+        let picker_chat=c.id.clone();
+        let profile_title=c.profile_name.clone().unwrap_or_else(||"Agent".to_owned());
         let owner_current=self.writable_chat(c)&&same_project(c.owner_project.as_ref(),self.project_ui.current_binding().as_ref());
         let can_queue=owner_current&&c.busy&&c.connected&&c.turn.is_some()&&c.local_history.is_none();
-        let editable=owner_current&&(!c.busy||can_queue)&&c.local_history.is_none()&&!c.prompt_draft.busy;
+        let editable=owner_current&&(!c.busy||can_queue)&&c.local_history.is_none()&&!c.prompt_draft.busy&&c.voice.state()==agent_voice_ui::VoiceState::Idle;
         let has_input=!c.composer.read(cx).value().trim().is_empty()||c.prompt_draft.has_files();
         let runtime_status=self.manager.status(&c.id);
         let connect_failure=runtime_status.as_ref().and_then(|s|s.connection_failure);
@@ -1692,11 +1711,8 @@ impl AgentWindow{
                   .child(div().flex_shrink_0().size(px(30.)).rounded_full().border_1().border_color(rgb(0xE4E4E7)).flex().items_center().justify_center().child(ds::icon("chat",0x52525B,15.)))
                   .child(div().flex_1().min_w_0().pt_1().child(card.w_full().child(text)))}
         };
-        div().flex().flex_col().flex_1().min_w_0().min_h_0().bg(rgb(0xFFFFFF))
-          .child(div().h(px(52.)).flex_shrink_0().flex().items_center().gap_2().px_3().border_b_1().border_color(rgb(0xEEEEEF))
-             .children(self.sidebar_collapsed.then(||ds::chat_action("agent-sidebar-expand","sidebar",i18n::action("agent.expand-sidebar"),true)
-                .on_click(cx.listener(|this,_,_,cx|{this.sidebar_collapsed=false;cx.notify();}))))
-             .children((!c.connected&&!c.busy&&c.messages.is_empty()&&c.local_history.is_none()).then(||Button::new("agent-profile-picker").small().ghost().label(profile_title.clone()).dropdown_menu(move|menu,_,_|{
+        let model_controls=div().id("agent-composer-model-bar").flex_1().min_w_0().overflow_x_scroll().flex().items_center().gap_1().h(px(34.))
+             .children((!c.connected&&!c.busy&&c.messages.is_empty()&&c.local_history.is_none()).then(||Button::new("agent-profile-picker").small().ghost().h(px(34.)).when(compact_composer,|b|b.w(px(34.)).child(ds::icon("agent",palette.ink,17.))).when(!compact_composer,|b|b.label(profile_title.clone())).tooltip(i18n::text("agent.choose")).dropdown_menu(move|menu,_,_|{
                 let mut menu=menu;
                 for choice in picker.iter().cloned(){
                     let AgentPickerChoice::Profile{id,name,no_fixed_cwd}=choice else {
@@ -1711,21 +1727,39 @@ impl AgentWindow{
                     };
                     #[cfg(target_os="linux")]
                     if no_fixed_cwd {
-                        let managed_id=id.clone();let managed_weak=weak.clone();
+                        let managed_id=id.clone();let managed_weak=weak.clone();let chat=picker_chat.clone();
                         menu=menu.item(PopupMenuItem::new(format!("{} · {}",name,i18n::compact("agent.managed"))).on_click(move|_,window,cx|{
-                            let _=managed_weak.update(cx,|this,cx|{let r=this.review_managed_profile(&managed_id,window,cx);this.report(r,cx);});
+                            let _=managed_weak.update(cx,|this,cx|{if this.active==chat{let r=this.review_managed_profile(&managed_id,window,cx);this.report(r,cx);}});
                         }));
                     }
-                    let weak=weak.clone();
+                    let weak=weak.clone();let chat=picker_chat.clone();
                     menu=menu.item(PopupMenuItem::new(name).on_click(move|_,_,cx|{
-                        let _=weak.update(cx,|this,cx|{let r=this.review_profile(&id);this.report(r,cx);});
+                        let _=weak.update(cx,|this,cx|{if this.active==chat{let r=this.review_profile(&id);this.report(r,cx);}});
                     }));
                 }
                 menu
              })))
-             .children((c.connected||c.busy||!c.messages.is_empty()||c.local_history.is_some()).then(||div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).min_w_0().truncate().child(profile_title.clone())))
-             .children(draft.then(||Button::new("agent-research-mode").small().ghost()
-                 .label(i18n::compact(c.research_mode.key())).dropdown_menu(move|menu,_,_|{
+             .children((c.connected||c.busy||!c.messages.is_empty()||c.local_history.is_some()).then(||session_controls::composer_profile(&profile_title,compact_composer,cx)))
+             .children(runtime_status.as_ref().filter(|s|s.negotiated.is_some()&&c.connected).map(|s|self.render_live_session_controls(s,compact_composer,cx)))
+             .child(div().flex_1().min_w_0())
+             .children((!empty).then_some(connect_failure).flatten().map(|failure|{
+                 let key=connection_failure_key(failure);
+                 div().id("agent-connection-failure").text_xs().text_color(rgb(ds::DANGER)).truncate()
+                     .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(i18n::text(key)).build(window,cx))
+                     .child(i18n::compact(key))
+             }))
+             .children((c.connected||c.busy).then(||session_controls::composer_action_themed("agent-disconnect","disconnect",i18n::action("agent.disconnect"),true,true,cx).on_click(cx.listener(|this,_,_,cx|{
+                 let r=this.disconnect();this.report(r,cx);
+             }))))
+             .child(self.render_conversation_settings(runtime_status.as_ref().filter(|_|c.connected),cx));
+        let telemetry_controls=div().flex_shrink_0().flex().items_center().gap_1().h(px(34.))
+             .children(runtime_status.as_ref().filter(|s|s.negotiated.is_some()&&c.connected).and_then(|s|self.render_live_quota_badge(s,compact_composer,cx)))
+             .children(runtime_status.as_ref().filter(|s|s.negotiated.is_some()&&c.connected&&session_controls::has_reported_usage(s)).map(|s|self.render_live_session_usage(s,compact_composer,cx)));
+
+        let grant_controls=div().id("agent-composer-grant-bar").flex_1().min_w_0().flex().items_center().overflow_x_scroll().gap_1().h(px(26.))
+             .children(draft.then(||Button::new("agent-research-mode").small().ghost().size(px(26.)).px_0()
+                 .child(ds::icon("folder",palette.ink,16.))
+                 .tooltip(i18n::text("agent.permission.label")).dropdown_menu(move|menu,_,_|{
                     let mut menu=menu;
                     for mode in [ResearchMode::None,ResearchMode::NativeRead,ResearchMode::NativeWrite,ResearchMode::XmlRead,ResearchMode::XmlWrite]{
                         let weak=research_weak.clone();let id=research_id.clone();
@@ -1745,8 +1779,7 @@ impl AgentWindow{
                 .on_click(cx.listener(|this,_,_,cx|{let r=this.toggle_workspace_grant();this.report(r,cx);}))))
              .children((draft&&c.research_mode!=ResearchMode::None).then(||{
                  let weak=cx.weak_entity();let id=c.id.clone();
-                 Button::new("agent-public-search").small().ghost().icon(gpui_component::Icon::empty().path("lit/icons/search.svg"))
-                    .label(c.public_search.map(|p|match p{litshop_capture::literature_search::SearchProvider::Crossref=>"Crossref",litshop_capture::literature_search::SearchProvider::CrossrefIeee=>"IEEE",litshop_capture::literature_search::SearchProvider::EuropePmc=>"PMC",litshop_capture::literature_search::SearchProvider::Arxiv=>"arXiv"}).unwrap_or(i18n::compact("research.public.scope")))
+                 Button::new("agent-public-search").small().ghost().when(compact_composer,|b|b.child(ds::icon("search",ds::INK,17.))).when(!compact_composer,|b|b.label(c.public_search.map(|p|match p{litshop_capture::literature_search::SearchProvider::Crossref=>"Crossref",litshop_capture::literature_search::SearchProvider::CrossrefIeee=>"IEEE",litshop_capture::literature_search::SearchProvider::EuropePmc=>"PMC",litshop_capture::literature_search::SearchProvider::Arxiv=>"arXiv"}).unwrap_or(i18n::compact("research.public.scope")))).tooltip(i18n::text("research.public.scope"))
                     .dropdown_menu(move|menu,_,_|{
                         use litshop_capture::literature_search::SearchProvider::*;
                         let mut menu=menu;
@@ -1788,13 +1821,13 @@ impl AgentWindow{
                     }
                     menu
                 })))
-             .children((!empty).then_some(connect_failure).flatten().map(|failure|{
-                 let key=connection_failure_key(failure);
-                 div().id("agent-connection-failure").text_xs().text_color(rgb(ds::DANGER)).truncate()
-                     .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(i18n::text(key)).build(window,cx))
-                     .child(i18n::compact(key))
-             }))
-             .child(div().flex_1())
+;
+        div().flex().flex_col().flex_1().min_w_0().min_h_0().bg(rgb(0xFFFFFF))
+          .child(div().h(px(52.)).flex_shrink_0().flex().items_center().gap_2().px_3().border_b_1().border_color(rgb(0xEEEEEF))
+             .children(self.sidebar_collapsed.then(||ds::chat_action("agent-sidebar-expand","sidebar",i18n::action("agent.expand-sidebar"),true)
+                .on_click(cx.listener(|this,_,_,cx|{this.sidebar_collapsed=false;cx.notify();}))))
+             .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(gpui::FontWeight::SEMIBOLD)
+                 .child(c.owner_project.as_ref().map(|p|approval_visible(&p.name)).unwrap_or_else(||conversation_title(c))))
              .children(self.verification_button(c,cx))
              .children(((c.local_history.is_some()||self.manager.status(&c.id).is_some_and(|s|s.remote_id.is_some()))&&!c.busy).then(||ds::chat_action("agent-history-save","export",i18n::action("agent.history-save"),true).on_click(cx.listener(|this,_,window,cx|{
                  let r=this.save_history(window,cx);this.report(r,cx);
@@ -1808,11 +1841,9 @@ impl AgentWindow{
                         }))
                     })
              }))
-             .children((c.connected||c.busy).then(||ds::chat_action("agent-disconnect","disconnect",i18n::action("agent.disconnect"),true).on_click(cx.listener(|this,_,_,cx|{
-                 let r=this.disconnect();this.report(r,cx);
-             }))))
+             .children((c.local_history.is_some()||c.catalog_readonly).then(||self.render_conversation_settings(None,cx)))
              .children((live_conversation_count(&self.conversations,&self.closing_conversations)>1).then(||ds::chat_action("agent-chat-close","close",i18n::action("agent.close-chat"),true).on_click(cx.listener(|this,_,_,cx|{let r=this.close_conversation();this.report(r,cx);})) ))
-             .child(self.render_conversation_settings(runtime_status.as_ref().filter(|_|c.connected),cx)))
+             )
           .child(div().id(scroll_id).flex_1().min_h_0().overflow_y_scroll().track_scroll(&c.scroll.handle)
              .on_scroll_wheel(cx.listener(|_,_:&gpui::ScrollWheelEvent,_,cx|cx.notify()))
              .flex().flex_col().items_center().when(empty,|el|el.justify_center())
@@ -1859,7 +1890,7 @@ impl AgentWindow{
                                    .children(path.map(|path|div().min_w_0().text_xs().text_color(rgb(MUTED)).truncate().child(path)))
                                    .children(artifact))
                                .child(div().id(("research-card-phase",i)).flex_shrink_0().tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(i18n::text(phase_key)).build(window,cx))
-                                   .child(ds::icon(phase_icon,phase_color,14.)))
+                                   .child(ds::state_icon(phase_icon,phase_color,14.)))
                                .children((report.is_none()&&(card.receipt.is_some()||card.arguments.is_some()||card.result.is_some()||card.limited)).then(||ds::chat_action(("research-card-toggle",i),if card.expanded{"chevron-left"}else{"chevron-down"},i18n::action("research.card.details"),true).on_click(cx.listener(move|this,_,_,cx|{
                                    if let Some(c)=this.conversations.get_mut(&id){if let Some(card)=c.activity.cards.get_mut(i){card.expanded=!card.expanded;}}cx.notify();
                                })))));
@@ -1922,13 +1953,17 @@ impl AgentWindow{
                                 if this.active==conversation{let result=this.manager.remove_queued(&conversation,&entry_id);this.report(result,cx);}
                             })))
                     }))))
-               .children((c.local_history.is_none()&&!c.catalog_readonly).then(||div().id("agent-composer-surface").rounded(px(20.)).border_1().border_color(rgb(if composer_focused{ds::ACCENT}else{0xD9D9DE})).bg(rgb(0xF7F7F8)).p_2().flex().flex_col().gap_1()
-                 .when(editable,|el|{let id=c.id.clone();el.drag_over::<gpui::ExternalPaths>(|s,_,_,_|s.border_color(rgb(ds::ACCENT)).bg(rgb(ds::ACCENT_HOVER)))
+               .children((c.local_history.is_none()&&!c.catalog_readonly).then(||div().id("agent-composer-frame")
+                 .w_full().min_w_0().rounded(px(20.)).border_1().border_color(rgb(palette.border)).bg(rgb(palette.frame)).p_1().flex().flex_col().gap_1()
+                 .child(self.render_workspace_policy(c,draft,cx).children(draft.then_some(grant_controls)))
+                 .child(div().id("agent-composer-surface").w_full().min_w_0().rounded(px(16.)).border_1()
+                     .border_color(rgb(if composer_focused{palette.focus}else{palette.border})).bg(rgb(palette.input)).p_2().flex().flex_col().gap_1()
+                 .when(editable,|el|{let id=c.id.clone();el.drag_over::<gpui::ExternalPaths>(move|s,_,_,_|s.border_color(rgb(palette.focus)).bg(rgb(palette.drop)))
                      .on_drop(cx.listener(move|this,paths:&gpui::ExternalPaths,window,cx|{let r=this.add_prompt_paths(&id,paths.paths().to_vec(),window,cx);this.report(r,cx);}))})
                  .children(self.render_prompt_drafts(c,editable,cx))
                  .children(self.render_context_suggestions(c,editable,cx))
-                 .children(show_source.then(||div().rounded_md().bg(rgb(0xF5F5F6)).p_2().flex().flex_col().gap_1()
-                    .child(div().flex().items_center().gap_2().child(ds::icon("attachment",0x71717A,15.))
+                 .children(show_source.then(||div().rounded_md().bg(rgb(palette.frame)).p_2().flex().flex_col().gap_1()
+                    .child(div().flex().items_center().gap_2().child(ds::icon("attachment",palette.muted,15.))
                       .child(muted(i18n::text("agent.source"))).child(div().flex_1())
                       .children(editable.then(||ds::chat_action("agent-source-clear","close",i18n::action("agent.clear"),true).on_click(cx.listener(|this,_,window,cx|{
                          let c=this.conversations.get_mut(&this.active).expect("active conversation");
@@ -1937,22 +1972,13 @@ impl AgentWindow{
                     .child(Input::new(&c.source).disabled(!editable).appearance(false))))
                   .child(div().w_full().capture_action(cx.listener(|this,_:&gpui_component::input::Paste,window,cx|this.capture_prompt_paste(window,cx)))
                      .child(Input::new(&c.composer).disabled(!editable).appearance(false).w_full()))
-                 .child(div().px_2().text_xs().text_color(rgb(ds::MUTED)).truncate().child(i18n::text("agent.composer.hint")))
-                 .child(div().h(px(34.)).flex_shrink_0().flex().items_center().gap_1()
-                     .child(self.render_context_picker(c,editable,cx))
-                    .child(session_controls::composer_action("agent-add-attachment","add",i18n::action("agent.attachment.add"),editable&&c.prompt_draft.loaded,true)
-                        .when(editable,|el|el.on_click(cx.listener(|this,_,window,cx|{let r=this.pick_prompt_paths(window,cx);this.report(r,cx);}))))
-                    .children(c.profile_name.as_ref().filter(|_|c.connected||c.busy).map(|name|session_controls::composer_profile(name,compact_composer)))
-                    .children(runtime_status.as_ref().filter(|s|s.negotiated.is_some()&&c.connected).map(|s|self.render_live_session_controls(s,compact_composer,cx)))
-                    .child(div().flex_1().min_w_0())
-                    .children(runtime_status.as_ref().filter(|s|s.negotiated.is_some()&&c.connected)
-                        .and_then(|s|self.render_live_quota_badge(s,compact_composer,cx)))
-                    .children(runtime_status.as_ref().filter(|s|s.negotiated.is_some()&&c.connected).map(|s|self.render_live_session_usage(s,compact_composer,cx)))
+                 .child(div().id("agent-composer-send-bar").h(px(34.)).flex_shrink_0().min_w_0().flex().items_center().gap_1()
+                    .child(div().flex_1().min_w_0().px_2().text_xs().text_color(rgb(palette.muted)).truncate().child(i18n::text("agent.composer.hint")))
                     .children(queue_typed.then(||{
                         let weak=cx.weak_entity();
                         let session=c.id.clone();
                         Button::new("agent-queue").small().ghost().w(px(34.)).h(px(34.)).tooltip(i18n::text("agent.queue.label"))
-                            .child(ds::icon("list",ds::INK,19.))
+                            .child(ds::icon("list",palette.ink,19.))
                             .dropdown_menu(move|menu,_,_|menu.item(PopupMenuItem::new(i18n::text("agent.queue.after")).on_click({
                                 let weak=weak.clone();let session=session.clone();
                                 move|_,window,cx|{let _=weak.update(cx,|this,cx|{
@@ -1961,13 +1987,18 @@ impl AgentWindow{
                             })))
                     }))
                     .child(self.render_voice_action(c,editable,cx))
-                    .children((c.busy&&c.turn.is_some()).then(||session_controls::composer_action("agent-cancel","stop",i18n::action("agent.cancel"),true,true).on_click(cx.listener(|this,_,_,cx|{
+                    .children((c.busy&&c.turn.is_some()).then(||session_controls::composer_action_themed("agent-cancel","stop",i18n::action("agent.cancel"),true,true,cx).on_click(cx.listener(|this,_,_,cx|{
                         let r=this.cancel();this.report(r,cx);
                     }))))
-                    .children((!c.busy||c.turn.is_none()).then(||session_controls::composer_action("agent-send","send",i18n::action("agent.send"),can_send,true)
+                    .children((!c.busy||c.turn.is_none()).then(||session_controls::composer_action_themed("agent-send","send",i18n::action("agent.send"),can_send,true,cx)
                         .when(can_send,|el|el.on_click(cx.listener(|this,_,window,cx|{
                             let r=this.send(window,cx);this.report(r,cx);
-                        }))))))))))
+                        })))))))
+                 .child(div().id("agent-composer-toolbar").h(px(34.)).flex_shrink_0().min_w_0().flex().items_center().gap_1()
+                    .child(self.render_context_picker(c,editable,cx))
+                    .child(session_controls::composer_action_themed("agent-add-attachment","add",i18n::action("agent.attachment.add"),editable&&c.prompt_draft.loaded,true,cx)
+                        .when(editable,|el|el.on_click(cx.listener(|this,_,window,cx|{let r=this.pick_prompt_paths(window,cx);this.report(r,cx);}))))
+                    .child(model_controls).child(telemetry_controls))))))
 
     }
 
@@ -2044,7 +2075,7 @@ impl AgentWindow{
                 .when(active,|el|el.bg(rgb(0xE6E7E9))).hover(|s|s.bg(rgb(0xEBECEE))).focus(|s|s.border_1().border_color(rgb(ds::ACCENT)))
                 .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
                 .on_drag(drag, |row, _, _, cx| cx.new(|_| row.clone()))
-                .child(ds::icon("chat", match state { "agent.running" => ds::ACCENT, "agent.failed" => ds::DANGER, _ => ds::MUTED }, 15.))
+                .child(ds::state_icon("chat", match state { "agent.running" => ds::ACCENT, "agent.failed" => ds::DANGER, _ => ds::MUTED }, 15.))
                 .child(div().flex_1().min_w_0().text_sm().truncate().child(row.label))
                 .when(!navigation_enabled,|el|el.opacity(0.55))
                 .on_click(cx.listener(move|this,_,_,cx|{
@@ -2142,8 +2173,10 @@ mod composer_ui;
 mod message_width;
 #[path="agent_voice_ui.rs"]
 mod agent_voice_ui;
-#[path="agent_voice_settings.rs"]
-mod voice_settings;
+#[path="agent_workspace_policy_ui.rs"]
+mod workspace_policy_ui;
+#[path="agent_composer_palette.rs"]
+mod agent_composer_palette;
 #[path="agent_settings_view.rs"]
 mod settings_view;
 #[path="agent_catalog_ui.rs"]
@@ -2341,7 +2374,7 @@ mod interaction_tests {
         let dir=tempfile::tempdir().unwrap();
         let p=AgentProfile::new("test".to_owned(),dir.path().join("agent.exe")).unwrap();
         let baseline=LaunchReviewBinding{local_id:"1".into(),profile:p.clone(),
-            mode:ResearchMode::NativeRead,scope:ResearchScopeChoice::Selected,project:None,workspace:false,public_search:None,public_context:None,mcp_selections:vec![],mcp_context:None,browser_share:None,browser_context:None,
+            mode:ResearchMode::NativeRead,scope:ResearchScopeChoice::Selected,project:None,workspace:false,workspace_policy:litshop_plugins::approval_policy::WorkspaceAccessPolicy::legacy(),public_search:None,public_context:None,mcp_selections:vec![],mcp_context:None,browser_share:None,browser_context:None,
             context:ResearchContext{selected_ids:std::collections::BTreeSet::from(["a".into()]),collection_keys:Default::default()},
             test:false,history:None};
         let mut changed=baseline.clone();changed.local_id="2".into();assert_ne!(baseline,changed);

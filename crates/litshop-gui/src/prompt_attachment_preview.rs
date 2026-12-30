@@ -3,7 +3,8 @@
 //! source paths from a provider, model response, or the rendering callback.
 use anyhow::{Context as _, Result, ensure};
 use gpui::{Context, Div, Render, Window, div, img, px, rgb, prelude::*};
-use litshop_research::prompt_attachments::{AttachmentKind, AttachmentStore, DraftAttachment, VerifiedAttachment};
+use litshop_research::prompt_attachments::{AttachmentKind, AttachmentStore, DraftAttachment, VerifiedAttachment, AudioInfo, inspect_pcm_audio};
+#[path="prompt_audio_preview.rs"] mod audio_preview;
 use std::{io::{Cursor, Write}, sync::mpsc, time::Duration};
 use crate::{design_system as ds, i18n, owned_dialog::{self, DialogSpec}, reader::PageImage};
 
@@ -90,7 +91,7 @@ pub(crate) struct AttachmentPreview {
     content:Thumbnail,
 }
 #[derive(Clone)]
-enum Thumbnail { Raster(PageImage), Text(String) }
+enum Thumbnail { Raster(PageImage), Text(String), Audio(AudioInfo) }
 
 /// Background only. A removed or corrupted item cannot acquire a new preview.
 pub(crate) fn load_preview(conversation_id:&str,id:&str)->Result<AttachmentPreview>{
@@ -99,6 +100,7 @@ pub(crate) fn load_preview(conversation_id:&str,id:&str)->Result<AttachmentPrevi
         AttachmentKind::Image=>Thumbnail::Raster(decode_image(&a,THUMB_W)?),
         AttachmentKind::Pdf=>Thumbnail::Raster(render_pdf(&a,1,THUMB_W)?.0),
         AttachmentKind::Text=>Thumbnail::Text(text_snippet(text_body(&a)?)),
+        AttachmentKind::Audio=>Thumbnail::Audio(inspect_pcm_audio(&a.bytes)?),
     };
     Ok(AttachmentPreview{meta:a.meta,content})
 }
@@ -111,12 +113,14 @@ impl AttachmentPreview {
         match &self.content{
             Thumbnail::Raster(frame)=>{let(w,h)=fit(frame,106.,70.);body.child(img(frame.image.clone()).w(px(w)).h(px(h)))}
             Thumbnail::Text(text)=>body.child(div().size_full().p_1().text_xs().text_color(rgb(ds::INK)).whitespace_normal().child(text.clone())),
+            Thumbnail::Audio(info)=>body.child(audio_preview::thumbnail(info)),
         }
     }
     /// Use the existing owner-bound GPUI modal infrastructure and native PDF
     /// rendering; history and drafts share the same verified preview pipeline.
     pub(crate) fn open<T:'static>(&self,window:&mut Window,cx:&mut Context<T>)->Result<()>{
         let meta=self.meta.clone();
+        if let Thumbnail::Audio(info)=&self.content{return audio_preview::open(meta,info.clone(),window,cx);}
         owned_dialog::open(window,cx,DialogSpec::new(tr("Attachment preview","附件预览"),840.,680.).min_size(420.,320.),
             move|_,_,cx|PreviewDialog::new(meta,cx)).map(|_|())
     }
@@ -131,6 +135,7 @@ fn load_full(meta:&DraftAttachment,page:u32)->Result<FullPage>{
     let (body,total)=match a.meta.kind{
         AttachmentKind::Image=>{ensure!(page==1,"Image page out of range");(FullBody::Raster(decode_image(&a,FULL_W)?),1)}
         AttachmentKind::Pdf=>{let(img,pages)=render_pdf(&a,page,FULL_W)?;(FullBody::Raster(img),pages)}
+        AttachmentKind::Audio=>anyhow::bail!("Audio requires the local audio preview"),
         AttachmentKind::Text=>{
             let text=text_body(&a)?;let ranges=page_ranges(text);
             let (s,e)=ranges.get(page.checked_sub(1).context("Text page is out of range")? as usize).context("Text page is out of range")?;
@@ -200,7 +205,7 @@ impl Render for PreviewDialog {
         }
         div().size_full().flex().flex_col().bg(rgb(ds::SURFACE)).gap_2().p_3()
             .child(div().flex().items_center().gap_2()
-                .child(ds::icon(match self.meta.kind{AttachmentKind::Pdf=>"pdf",AttachmentKind::Image=>"document",AttachmentKind::Text=>"note"},ds::MUTED,16.))
+                .child(ds::icon(match self.meta.kind{AttachmentKind::Pdf=>"pdf",AttachmentKind::Image=>"document",AttachmentKind::Text=>"note",AttachmentKind::Audio=>"mic"},ds::MUTED,16.))
                 .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(visible(&self.meta.display_name)))
                 .child(div().text_xs().text_color(rgb(ds::MUTED)).child(display_size(self.meta.size))))
             .child(content)

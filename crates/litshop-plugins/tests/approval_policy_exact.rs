@@ -29,3 +29,19 @@ fn policy_does_not_expand_legacy_ceiling_or_session_disclosure(){
     policies.external=ApprovalMode::ScopedAuto;
     assert_eq!(d(policies,"search_public_literature",&b,true,true,true,true,ActionProof::None,false),ApprovalDecision::AskOwner);
 }
+
+#[test]
+fn project_auto_defaults_are_explicit_and_legacy_missing_fields_fail_closed(){
+    let new=WorkspaceAccessPolicy::new_session();
+    assert!(new.inside.read&&new.inside.write&&new.inside.execute);
+    assert!(!new.outside.read&&!new.outside.write&&!new.outside.execute);
+    assert_eq!(serde_json::from_str::<WorkspaceAccessPolicy>("{}").unwrap(),WorkspaceAccessPolicy::legacy());
+    assert!(new.permits_inside_tool("read_workspace_file")&&new.permits_inside_tool("write_workspace_file"));
+    for name in ["get_attachment_excerpt","delete_workspace_file","search_public_literature","read_reviewed_mcp_resource","read_selected_browser_page","run_program"]{
+        assert!(!new.permits_inside_tool(name),"{name}");
+    }
+    assert!(!new.may_auto_execute_inside(true,false,false,false));
+    assert!(!new.may_auto_execute_inside(false,true,false,false));
+    assert!(!new.may_auto_execute_inside(true,true,true,false));
+    assert!(new.may_auto_execute_inside(true,true,false,false));
+}

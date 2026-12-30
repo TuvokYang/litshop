@@ -1,49 +1,22 @@
-# Local dictation
+# Capture and send audio
 
-Litshop's Agent composer supports an optional offline microphone adapter. No
-audio or transcript is uploaded by this adapter. A click starts capture, Stop
-transcribes, and Cancel discards the result. Recognized text appears in the
-composer for review; it is never sent automatically. There is a two-minute
-capture limit and a five-minute local transcription deadline.
+Litshop captures audio from a local microphone and inserts the completed
+recording as an audio draft. Stop completes capture; Cancel discards it. Audio
+is not uploaded or transcribed automatically. Review the draft and explicitly
+send to a provider whose ACP connection actually advertises audio support.
 
-## Configure the local components
+The capture limit is 60 seconds (16 kHz, mono, signed 16-bit PCM WAV), within the
+ACP attachment budget. Windows uses system WinMM. Linux uses the installed
+system PulseAudio client with the user's local PulseAudio/PipeWire socket only.
+If no device/backend is available, the application reports that condition and
+a local WAV attachment is the alternative. macOS microphone capture is currently
+unavailable; choose a WAV file instead.
 
-Install platform-native FFmpeg with its audio input backend, and the official
-[whisper.cpp CLI](https://github.com/ggml-org/whisper.cpp). Obtain a multilingual
-GGML Whisper model locally (for example, base or small). No package, executable,
-or model is downloaded or run automatically. Only configure executables you
-trust. The adapter deliberately does not search PATH for them.
+No FFmpeg, Whisper model, cloud API key or separate local transcription
+configuration is required. Model-specific audio interpretation and optional ASR
+are provider responsibilities, not a claim that every audio-capable provider
+offers a transcription API. No commercial model is called by the capture module.
 
-Click the microphone in Litshop to open its local setup dialog if not configured.
-Choose each existing executable and the model with Browse, or type its absolute
-path. Save validates the paths without starting a recorder. Click microphone
-again to record. The configuration is stored separately from the literature
-library on this device.
-
-Environment variables below are optional seed values for installations without
-a saved local voice configuration:
-
-| Environment variable | Value |
-| --- | --- |
-| LITSHOP_VOICE_FFMPEG | Native FFmpeg executable |
-| LITSHOP_VOICE_WHISPER | Native whisper-cli executable |
-| LITSHOP_VOICE_MODEL | Local Whisper GGML model file |
-| LITSHOP_VOICE_MIC | Windows: exact DirectShow microphone name; macOS: AVFoundation audio index; Linux: ignored (default PulseAudio/PipeWire source) |
-
-Allow microphone access in OS privacy settings. To list devices from your
-trusted FFmpeg executable beforehand:
-
-* Windows: `ffmpeg -list_devices true -f dshow -i dummy`
-* macOS: `ffmpeg -f avfoundation -list_devices true -i ""`
-* Linux: `pactl list sources short`
-
-The above discovery commands are documentation, not background app actions.
-Use the executable at the configured path and quote paths containing spaces.
-Windows and macOS native microphone capture must still be validated on actual
-devices; the Linux process pipeline has been validated using generated audio
-and a synthetic local transcription fixture, not commercial speech services.
-In an installation without a configured local model or executable, voice input
-reports the missing component rather than pretending to transcribe.
-
-References: [FFmpeg audio devices](https://ffmpeg.org/ffmpeg-devices.html),
-[whisper.cpp CLI flags](https://github.com/ggml-org/whisper.cpp/blob/master/examples/cli/README.md).
+Windows microphone permission and physical sound-device tests still require
+the respective native OS environments. The Linux bounded pipe test uses
+synthetic PCM rather than a physical microphone.

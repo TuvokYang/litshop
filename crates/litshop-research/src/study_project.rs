@@ -174,15 +174,15 @@ impl StudyReference {
 /// identifier. It does not grant tools, authorize execution, or store secrets.
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
-pub enum StudyAgentRole { Coordinator, Executor, Verifier, Reviewer, Custom }
+pub enum StudyAgentRole { Coordinator, Executor, Verifier, Writer, Reviewer, Custom }
 impl StudyAgentRole {
-    pub const ALL:[Self;5]=[Self::Coordinator,Self::Executor,Self::Verifier,Self::Reviewer,Self::Custom];
-    pub const SELECTABLE:[Self;3]=[Self::Coordinator,Self::Executor,Self::Reviewer];
+    pub const ALL:[Self;6]=[Self::Coordinator,Self::Executor,Self::Verifier,Self::Writer,Self::Reviewer,Self::Custom];
+    pub const SELECTABLE:[Self;5]=[Self::Coordinator,Self::Executor,Self::Verifier,Self::Writer,Self::Reviewer];
     pub fn profile_role(self)->Option<litshop_plugins::agent_profiles::AgentRoleKind>{
         use litshop_plugins::agent_profiles::AgentRoleKind as Kind;
         Some(match self{
             Self::Coordinator=>Kind::Coordinator,Self::Executor=>Kind::Executor,
-            Self::Verifier|Self::Reviewer=>Kind::Reviewer,
+            Self::Verifier=>Kind::Verifier,Self::Writer=>Kind::Writer,Self::Reviewer=>Kind::Reviewer,
             Self::Custom=>return None,
         })
     }
@@ -216,11 +216,11 @@ pub struct RoleCandidate {
     pub role:StudyAgentRole, pub name:String, pub purpose:String, pub preferred:bool,
 }
 pub fn delegation_candidates(snapshot:&StudySnapshot,registry:&litshop_plugins::agent_profiles::AgentRegistry)->Vec<RoleCandidate> {
-    let mut members=snapshot.agent_bindings.iter().filter(|b|!b.retired && matches!(b.role,StudyAgentRole::Executor|StudyAgentRole::Reviewer|StudyAgentRole::Verifier))
+    let mut members=snapshot.agent_bindings.iter().filter(|b|!b.retired && matches!(b.role,StudyAgentRole::Executor|StudyAgentRole::Reviewer|StudyAgentRole::Verifier|StudyAgentRole::Writer))
         .filter_map(|b|registry.profiles.iter().find(|p|p.id==b.profile_id && b.role.allows_profile(p))
             .map(|p|RoleCandidate{binding_id:b.id.clone(),binding_revision:b.revision,profile_id:p.id.clone(),profile_revision:p.revision,
                 role:b.role,name:b.name.clone(),purpose:b.purpose.clone(),preferred:b.preferred})).collect::<Vec<_>>();
-    members.sort_by_key(|m|(m.role!=StudyAgentRole::Executor,!m.preferred,m.name.to_lowercase(),m.binding_id.clone()));
+    members.sort_by_key(|m|(StudyAgentRole::SELECTABLE.iter().position(|r|*r==m.role).unwrap_or(usize::MAX),!m.preferred,m.name.to_lowercase(),m.binding_id.clone()));
     members
 }
 impl StudyAgentBinding {
@@ -247,6 +247,9 @@ pub struct StudySnapshot {
     /// checksum. Retired roles remain for historical identity.
     #[serde(default,skip_serializing_if="Vec::is_empty")]
     pub agent_bindings: Vec<StudyAgentBinding>,
+    /// Absent in legacy project envelopes; no summary provider is implicit.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub summary_settings:Option<crate::task_summary::TaskSummarySettings>,
 }
 
 #[derive(Serialize, Deserialize)]
@@ -381,6 +384,7 @@ fn validate_state(state: &StudySnapshot) -> Result<()> {
         state.generation > 0 && state.references.len() <= MAX_PROJECT_REFERENCES,
         "invalid project generation or reference count"
     );
+    if let Some(settings)=&state.summary_settings{settings.validate()?;}
     ensure!(state.agent_bindings.len()<=256&&state.agent_bindings.iter().filter(|b|!b.retired).count()<=64,"study agent limit exceeded");
     let mut agent_ids=BTreeSet::new();let mut active_names=BTreeSet::new();let mut defaults=BTreeSet::new();
     for binding in &state.agent_bindings{
@@ -832,6 +836,7 @@ impl StudyProject {
             generation: 1,
             references: Vec::new(),
             agent_bindings: Vec::new(),
+            summary_settings:None,
         };
         project.publish(&state, None)?;
         Ok(project)
@@ -1120,6 +1125,13 @@ impl StudyProject {
         state.generation = next;
         self.publish(&state, Some(previous))?;
         Ok(state)
+    }
+
+    /// Persist only the explicitly selected summary profile and interval.
+    /// A saved choice is not authorization to launch an unrestricted ACP agent.
+    pub fn save_summary_settings(&self,expected_generation:u64,settings:Option<crate::task_summary::TaskSummarySettings>)->Result<StudySnapshot>{
+        if let Some(settings)=&settings{settings.validate()?;}
+        self.mutate(expected_generation,|state,_|{state.summary_settings=settings;Ok(())})
     }
 
     pub fn update_metadata(
@@ -1562,7 +1574,7 @@ mod tests {
         Ok(())
     }
     #[test]
-    fn study_role_eligibility_maps_legacy_verifier_without_rewriting_history()->Result<()>{
+    fn study_role_eligibility_is_exact_without_rewriting_history()->Result<()>{
         use litshop_plugins::agent_profiles::{AgentProfile,AgentRoles};
         let(_td,library,base)=setup()?;
         let project=StudyProject::create(&base,&library,"Study","Roles")?;
@@ -1570,14 +1582,44 @@ mod tests {
         let snapshot=project.declare_agent(1,StudyAgentRole::Verifier,"Legacy verifier",&profile.id,&profile.name)?;
         let legacy=snapshot.agent_bindings[0].clone();
         assert!(legacy.role.allows_profile(&profile));
-        assert_eq!(StudyAgentRole::SELECTABLE,[StudyAgentRole::Coordinator,StudyAgentRole::Executor,StudyAgentRole::Reviewer]);
-        profile.roles=AgentRoles{coordinator:false,executor:false,reviewer:true};
-        assert!(StudyAgentRole::Verifier.allows_profile(&profile)&&StudyAgentRole::Reviewer.allows_profile(&profile));
+        assert_eq!(StudyAgentRole::SELECTABLE,[StudyAgentRole::Coordinator,StudyAgentRole::Executor,StudyAgentRole::Verifier,StudyAgentRole::Writer,StudyAgentRole::Reviewer]);
+        profile.roles=AgentRoles{coordinator:false,executor:false,verifier:false,writer:false,reviewer:true};
+        assert!(!StudyAgentRole::Verifier.allows_profile(&profile)&&StudyAgentRole::Reviewer.allows_profile(&profile));
+        assert!(!StudyAgentRole::Writer.allows_profile(&profile));
+        profile.roles.verifier=true;profile.roles.reviewer=false;
+        assert!(StudyAgentRole::Verifier.allows_profile(&profile)&&!StudyAgentRole::Reviewer.allows_profile(&profile));
+        profile.roles.writer=true;profile.roles.verifier=false;
+        assert!(StudyAgentRole::Writer.allows_profile(&profile)&&!StudyAgentRole::Verifier.allows_profile(&profile));
         assert!(!StudyAgentRole::Coordinator.allows_profile(&profile)&&!StudyAgentRole::Executor.allows_profile(&profile));
         assert!(!StudyAgentRole::Custom.allows_profile(&profile));
         profile.enabled=false;
         assert!(!legacy.role.allows_profile(&profile));
         assert_eq!(project.snapshot()?,snapshot,"eligibility must never rewrite role history");
+        Ok(())
+    }
+    #[test]
+    fn independent_verifier_writer_reviewer_pools_keep_uuid_revision_and_exact_eligibility()->Result<()>{
+        use litshop_plugins::agent_profiles::{AgentProfile,AgentRegistry,AgentRoleKind};
+        let(_td,library,base)=setup()?;let project=StudyProject::create(&base,&library,"Five roles","Evidence")?;
+        let mut profile=AgentProfile::new("Local".into(),library.join("provider"))?;
+        let mut current=project.snapshot()?;
+        for role in [StudyAgentRole::Verifier,StudyAgentRole::Writer,StudyAgentRole::Reviewer]{
+            current=project.save_role_member(current.generation,None,role,&format!("{role:?}"),&profile.id,&profile.name,"",true)?;
+        }
+        assert_eq!(current.agent_bindings.iter().filter(|r|r.preferred).count(),3);
+        let uuid_set=current.agent_bindings.iter().map(|b|b.id.clone()).collect::<BTreeSet<_>>();assert_eq!(uuid_set.len(),3);
+        let mut registry=AgentRegistry::default();registry.insert(profile.clone())?;
+        let candidates=delegation_candidates(&current,&registry);assert_eq!(candidates.len(),3);
+        for c in candidates{
+            let b=current.agent_bindings.iter().find(|b|b.id==c.binding_id).unwrap();
+            assert_eq!(c.binding_revision,b.revision);assert_eq!(c.profile_id,profile.id);assert_eq!(c.profile_revision,profile.revision);assert_eq!(c.role,b.role);
+        }
+        profile.roles.verifier=false;profile.roles.reviewer=false;profile.revision+=1;
+        registry.update(profile.clone(),profile.revision-1)?;
+        let candidates=delegation_candidates(&current,&registry);
+        assert_eq!(candidates.len(),1);assert_eq!(candidates[0].role,StudyAgentRole::Writer);
+        assert!(profile.allows_role(AgentRoleKind::Writer)&&!profile.allows_role(AgentRoleKind::Reviewer)&&profile.tool_ceiling().is_empty());
+        assert_eq!(project.snapshot()?,current,"eligibility does not rewrite role history");
         Ok(())
     }
     #[test]
