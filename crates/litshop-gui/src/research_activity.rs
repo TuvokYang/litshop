@@ -37,6 +37,12 @@ impl ActivityStore {
             self.cards.push(Card{anchor,origin:Origin::Native,id,name,phase,arguments:None,result:None,receipt:None,limited:false,expanded:false});
         }
     }
+    pub fn native_lifecycle(&mut self,id:&str,name:&str,args:&Value){
+        if litshop_plugins::lifecycle_wire::parse(name,args).is_err(){return;}
+        if let Some(index)=self.cards.iter().position(|c|c.origin==Origin::Native&&c.phase==Phase::Returned&&c.id==id&&c.name==name&&c.arguments.is_none()){
+            let args=self.retain(args);let c=&mut self.cards[index];c.limited=args.is_none();c.arguments=args;
+        }
+    }
     pub fn native_receipt(&mut self,id:&str,receipt:NativeResearchReceipt){
         if let Some(c)=self.cards.iter_mut().find(|c|c.origin==Origin::Native&&c.id==id&&c.phase==Phase::Returned){
             if c.receipt.is_none(){c.receipt=Some(receipt);}
@@ -119,6 +125,18 @@ mod tests {
         s.native_receipt("unknown",receipt.clone());assert!(s.cards[0].receipt.is_none());
         s.native_receipt("id",receipt.clone());assert_eq!(s.cards[0].receipt,Some(receipt));
         assert!(s.cards[0].arguments.is_none()&&s.cards[0].result.is_none());
+    }
+    #[test] fn lifecycle_body_bound_to_exact_returned_native_call_only(){
+        let mut s=ActivityStore::default();
+        let a=json!({"outcome":"completed","report":"Finished","checklist":[],"dependencies":[]});
+        s.native(0,"x".into(),"complete".into(),NativeResearchPhase::Running);
+        s.native_lifecycle("x","complete",&a);assert!(s.cards[0].arguments.is_none());
+        s.native(0,"x".into(),"complete".into(),NativeResearchPhase::Returned);
+        s.native_lifecycle("y","complete",&a);s.native_lifecycle("x","phase_report",&a);
+        assert!(s.cards[0].arguments.is_none());
+        s.native_lifecycle("x","complete",&a);assert_eq!(s.cards[0].arguments.as_ref(),Some(&a));
+        s.native_lifecycle("x","complete",&json!({"outcome":"completed","report":"Overwritten","checklist":[],"dependencies":[]}));
+        assert_eq!(s.cards[0].arguments.as_ref(),Some(&a));
     }
     #[test] fn native_cap_is_fixed(){let mut s=ActivityStore::default();for i in 0..300{s.native(0,i.to_string(),"get_item".into(),NativeResearchPhase::Running);}assert_eq!(s.cards.len(),256);}
 }

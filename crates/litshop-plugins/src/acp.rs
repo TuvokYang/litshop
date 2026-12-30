@@ -500,6 +500,9 @@ pub enum AcpEvent {
     // Only emitted by the local verified dispatch path, never from agent updates.
     NativeResearchTool { call_id:String, name:String, phase:NativeResearchPhase },
     // Counts only; emitted after an authorized result is queued, not parsed from peer updates.
+    /// Only typed, successfully dispatched owner-visible lifecycle reports; never
+    /// a source of loop termination, general tool arguments, or machine authority.
+    NativeLifecycleReport {call_id:String, name:String, arguments:Value},
     NativeResearchReceipt {call_id:String, receipt:NativeResearchReceipt},
     ToolStatus {
         id: String,
@@ -904,8 +907,7 @@ impl AcpClient {
         );
         if matches!(request["method"].as_str(),Some(RESEARCH_LIST|RESEARCH_CALL)){
             let mut accepted:Option<(String,String)>=None;
-            let mut receipt=None;
-            let mut logical_reply=None;
+            let mut receipt=None;let mut lifecycle_args=None;let mut logical_reply=None;
             let response=(||->Result<Value>{
                 let active=active_session.context("Native tool outside active prompt")?;
                 let turn=active_turn.context("Native turn token required")?;
@@ -978,6 +980,7 @@ impl AcpClient {
                     ensure!(grant_current() && self.session_setup.authorized() && result_bytes<=2*1024*1024,"Native result unavailable or outcome uncertain");
                 }
                 receipt=NativeResearchReceipt::from_value(name,&value,result_bytes);
+                if crate::lifecycle_wire::is_tool(name){lifecycle_args=Some(args.clone());}
                 Ok(json!({"value":value}))
             })();
             let success=response.is_ok();
@@ -993,8 +996,8 @@ impl AcpClient {
             if sent.is_ok()&&(success||definite_denial){if let (Some(host),Some(p))=(&self.session_setup.native_loop,&logical_reply){host.sent(p)?;}}
             if let Some((call_id,name))=accepted {
                 let returned=success&&sent.is_ok();
-                on_event(AcpEvent::NativeResearchTool {call_id:call_id.clone(),name,phase:if returned{NativeResearchPhase::Returned}else if definite_denial{NativeResearchPhase::Denied}else{NativeResearchPhase::DeniedOrUncertain}});
-                if returned{if let Some(receipt)=receipt{on_event(AcpEvent::NativeResearchReceipt {call_id,receipt});}}
+                on_event(AcpEvent::NativeResearchTool {call_id:call_id.clone(),name:name.clone(),phase:if returned{NativeResearchPhase::Returned}else if definite_denial{NativeResearchPhase::Denied}else{NativeResearchPhase::DeniedOrUncertain}});
+                if returned{if let Some(arguments)=lifecycle_args{on_event(AcpEvent::NativeLifecycleReport{call_id:call_id.clone(),name,arguments});}if let Some(receipt)=receipt{on_event(AcpEvent::NativeResearchReceipt {call_id,receipt});}}
             }
             return sent;
         }

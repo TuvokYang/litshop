@@ -44,7 +44,7 @@ while let Ok(p)=self.rx.try_recv(){if current(&p)&&self.gates.get(&p.review.bind
         if let Some(answer)=&answer{answer.validate(&review.request)?;}let p=self.pending.remove(index).unwrap();p.reply.try_send(answer).map_err(|_|anyhow::anyhow!("question interrupted"))?;Ok(())}
 }
 impl Drop for LifecycleQuestions{fn drop(&mut self){for g in self.gates.values(){g.store(false,Ordering::Release);}}}
-fn literal(text:&str)->String{super::agent_review_view::exact_json(&serde_json::Value::String(text.into()))}
+fn literal(text:&str)->String{super::semantic_tool::prose(text)}
 struct QuestionDialog{recovery:Option<RetainedQuestion>,owner:DialogOwner<AgentWindow>,review:QuestionReview,live:Arc<AtomicBool>,answer:Entity<InputState>,notice:Option<String>,selected:Option<String>}
 impl QuestionDialog{
     fn new(owner:DialogOwner<AgentWindow>,review:QuestionReview,live:Arc<AtomicBool>,recovery:Option<RetainedQuestion>,window:&mut Window,cx:&mut Context<Self>)->Self{
