@@ -34,3 +34,8 @@ test('toolbar labels use actual cumulative counters and current TPS; no guessed 
  assert.equal(toolbarStatistics({averageTps:42.12}),'');
  assert.equal(formatBalance(12.34,'CNY'),'￥12.34');assert.equal(formatBalance(12.3,'USD'),'$12.30');assert.equal(formatBalance(12,'CRD'),undefined);
 });
+test('default browser fetch retains its native global receiver',async()=>{
+ const original=globalThis.fetch;let actualCall=false;
+ globalThis.fetch=function(url,options){assert.equal(this,globalThis);assert.equal(url,'/api/preview/capabilities');assert.equal(options.headers['X-Litshop-Preview'],'1');actualCall=true;return Promise.resolve(Response.json({version:1,readOnly:true,library:true,researchProgress:false}))};
+ try{assert.equal((await new BrowserReadHost().capabilities()).researchProgress,false);assert.equal(actualCall,true)}finally{globalThis.fetch=original}
+});

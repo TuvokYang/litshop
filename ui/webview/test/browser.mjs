@@ -10,7 +10,7 @@ const temporary=await mkdtemp(path.join(tmpdir(),'litshop-webview-chrome-'));
 const evidence=process.env.EVIDENCE_DIR??temporary;await mkdir(evidence,{recursive:true});
 const port=Number(process.env.TEST_PORT??4176),debug=Number(process.env.CDP_PORT??9241),base='http://127.0.0.1:'+port;
 const server=spawn(process.execPath,['serve.mjs'],{env:{...process.env,PORT:String(port),HOST:'127.0.0.1'},stdio:['ignore','pipe','pipe']});
-let browser,ws,cmd=0,errors=[];
+let browser,ws,cmd=0,errors=[],network=[];
 try{
   for(let i=0;i<50;i++){try{if((await fetch(base+'/preview.html')).ok)break}catch{}await delay(100)}
   assert.ok((await fetch(base+'/preview.html')).ok,'fixture server reachable');
@@ -19,12 +19,12 @@ try{
   for(let i=0;i<100;i++){try{const list=await(await fetch('http://127.0.0.1:'+debug+'/json/list')).json();endpoint=list.find(t=>t.type==='page')?.webSocketDebuggerUrl;if(endpoint)break}catch{}await delay(100)}
   assert.ok(endpoint,'Chromium CDP available');ws=new WebSocket(endpoint);await new Promise((resolve,reject)=>{ws.addEventListener('open',resolve,{once:true});ws.addEventListener('error',reject,{once:true})});
   const pending=new Map();
-  ws.addEventListener('message',event=>{const m=JSON.parse(event.data);if(m.id){const call=pending.get(m.id);pending.delete(m.id);if(m.error)call?.reject(Error(m.error.message));else call?.resolve(m.result)}else if(m.method==='Runtime.exceptionThrown')errors.push(JSON.stringify(m.params.exceptionDetails))});
+  ws.addEventListener('message',event=>{const m=JSON.parse(event.data);if(m.id){const call=pending.get(m.id);pending.delete(m.id);if(m.error)call?.reject(Error(m.error.message));else call?.resolve(m.result)}else if(m.method==='Runtime.exceptionThrown')errors.push(JSON.stringify(m.params.exceptionDetails));else if(m.method==='Network.requestWillBeSent')network.push(m.params.request.url)});
   const call=(method,params={})=>new Promise((resolve,reject)=>{const id=++cmd;pending.set(id,{resolve,reject});ws.send(JSON.stringify({id,method,params}))});
   const evaluate=async(expression)=>{const r=await call('Runtime.evaluate',{expression,returnByValue:true,awaitPromise:true});if(r.exceptionDetails)throw Error(JSON.stringify(r.exceptionDetails));return r.result.value};
   const capture=async(name)=>{const png=await call('Page.captureScreenshot',{format:'png',captureBeyondViewport:false});await writeFile(path.join(evidence,name),Buffer.from(png.data,'base64'))};
   const wait=async(expr)=>{for(let i=0;i<80;i++){if(await evaluate(expr))return;await delay(50)}throw Error('Wait failed '+expr)};
-  await call('Page.enable');await call('Runtime.enable');
+  await call('Page.enable');await call('Runtime.enable');await call('Network.enable');
   await call('Emulation.setDeviceMetricsOverride',{width:1140,height:780,deviceScaleFactor:1,mobile:false});
   await call('Page.navigate',{url:base+'/preview.html'});await wait("!!document.querySelector('.composer textarea')");
   const bounds=await evaluate(`(()=>{const c=document.querySelector('.conversation'),u=c.querySelector('[data-kind="coordinator_input"]'),a=c.querySelector('[data-kind="api_result"]'),i=document.querySelector('textarea');return {column:c.clientWidth,user:u.offsetWidth,api:a.offsetWidth,input:i.offsetHeight,fixture:document.body.textContent.includes('合成测试数据')}})()`);
@@ -76,5 +76,13 @@ try{
   assert.equal(await evaluate("document.querySelectorAll('.library-count').length"),1);await capture('literature.png');
   await call('Page.navigate',{url:base+'/library.html'});await wait("document.readyState==='complete' && document.title==='Litshop'");
   assert.equal(await evaluate("document.querySelector('#workspace').childElementCount"),0);
+  // Static fixture has no backend API; this deliberately checks that actual
+  // browser default fetch sends an HTTP request and gets a non-success HTTP
+  // classification, not Chromium's Illegal invocation before network.
+  await call('Page.navigate',{url:base+'/browser.html'});await wait("!!document.querySelector('.browser-nav-item')");
+  const rail=await evaluate("({header:document.querySelector('.browser-header').getBoundingClientRect().height,rail:document.querySelector('.browser-nav').getBoundingClientRect().width,button:document.querySelector('.browser-nav-item').getBoundingClientRect().width,height:document.querySelector('.browser-nav-item').getBoundingClientRect().height,glyph:document.querySelector('.browser-nav-item img').getBoundingClientRect().width,caption:document.querySelector('.browser-nav-item').textContent})");
+  assert.deepEqual(rail,{header:34,rail:64,button:56,height:52,glyph:20,caption:''});
+  const transportCategory=await evaluate("(async()=>{const {BrowserReadHost,previewErrorCategory}=await import('./browser-host.js');try{await new BrowserReadHost().capabilities();return 'unexpected-success'}catch(e){return previewErrorCategory(e)}})()");
+  assert.equal(transportCategory,'http-unavailable');assert.ok(network.includes(base+'/api/preview/capabilities'));
   assert.ok(!errors.length,errors.join('\n'));console.log(JSON.stringify({desktop:bounds,overlay,narrow,productionEmpty:true,evidence},null,2));
 }finally{try{ws?.close()}catch{};browser?.kill();server.kill();await delay(500);if(evidence!==temporary)await rm(temporary,{recursive:true,force:true})}
