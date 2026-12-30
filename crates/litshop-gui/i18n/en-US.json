@@ -6800,6 +6800,30 @@
     "compact": "Details",
     "full": "Blank: no host cap. Before sending, Litshop estimates new text from UTF-8 bytes and adds last reported usage when available. This does not resize the model."
   },
+  "agent.voice.setup": {
+    "compact": "Voice",
+    "full": "Local voice input"
+  },
+  "agent.voice.model": {
+    "compact": "Model",
+    "full": "Model"
+  },
+  "agent.voice.device": {
+    "compact": "Device",
+    "full": "Microphone"
+  },
+  "agent.voice.local-config": {
+    "compact": "Local",
+    "full": "Select trusted local FFmpeg, whisper-cli and a Whisper model. No automatic downloads."
+  },
+  "agent.voice.dshow": {
+    "compact": "Device",
+    "full": "Enter the DirectShow microphone name."
+  },
+  "agent.voice.avf": {
+    "compact": "Device",
+    "full": "Enter the AVFoundation audio input index."
+  },
   "agent.agy.heading": {
     "compact": "Antigravity",
     "full": "Antigravity ACP"

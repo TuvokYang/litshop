@@ -6800,6 +6800,30 @@
     "compact": "说明",
     "full": "留空不限制。发送前按 UTF-8 字节估算新增文本，加上已上报的占用量；不更改模型窗口。"
   },
+  "agent.voice.setup": {
+    "compact": "语音",
+    "full": "本地语音输入"
+  },
+  "agent.voice.model": {
+    "compact": "模型",
+    "full": "模型"
+  },
+  "agent.voice.device": {
+    "compact": "设备",
+    "full": "麦克风"
+  },
+  "agent.voice.local-config": {
+    "compact": "本地",
+    "full": "选择可信的本地 FFmpeg、whisper-cli 和 Whisper 模型，不自动下载。"
+  },
+  "agent.voice.dshow": {
+    "compact": "设备",
+    "full": "输入 DirectShow 麦克风名称。"
+  },
+  "agent.voice.avf": {
+    "compact": "设备",
+    "full": "输入 AVFoundation 音频输入编号。"
+  },
   "agent.agy.heading": {
     "compact": "代理",
     "full": "Antigravity ACP"
