@@ -347,6 +347,10 @@ pub struct SessionStatus{
     /// tool continuations). Turn IDs are identities, not a count; a truncated
     /// restored history cannot establish an exact lifetime count.
     pub started_turn_count:Option<u64>,
+    /// Accumulated distinct observed tool invocations in this exact actor,
+    /// including the current physical turn and individually claimed XML
+    /// calls. None if historical or cross-channel identity is unprovable.
+    pub cumulative_tool_calls:Option<u64>,
     pub remote_id:Option<String>,
     pub error:Option<String>,
     pub connection_failure:Option<AcpConnectFailure>,pub updates_truncated:bool,pub negotiated:Option<Arc<NegotiatedCapabilities>>,
@@ -381,6 +385,10 @@ struct State{
     logical:SessionLoop,
     status:SessionStatus,cancel:Option<CancelHandle>,cancel_requested:bool,next_turn:u64,
     queue:Option<QueueStore>,turn_observer:Option<TurnAccumulator>,
+    // Only finalized physical turns and individually admitted XML tools.
+    // The active observation is projected from scratch, not incremented on
+    // status updates/receipts. Never persisted as an unverified history count.
+    completed_tool_calls:Option<u64>,
     transcript_scope:Option<TranscriptScope>,transcript_scope_frozen:bool,
     // Only in-memory, not included in SessionStatus, saved history or updates.
     fallback_prompt:Option<String>,
@@ -493,7 +501,10 @@ impl State{
         if turn.is_some()&&turn==self.status.active_turn&&matches!(&event,AcpEvent::Telemetry{..}|AcpEvent::ToolStatus{..}|AcpEvent::NativeResearchTool{..}|AcpEvent::NativeResearchReceipt{..}){
             if let Some(observer)=self.turn_observer.as_mut(){
                 observer.observe(&event);
-                self.status.turn_statistics=Some(Arc::new(observer.statistics()));
+                let stats=observer.statistics();
+                self.status.cumulative_tool_calls=self.completed_tool_calls.and_then(|total|
+                    stats.tools.exact_observed_calls().and_then(|n|total.checked_add(n)));
+                self.status.turn_statistics=Some(Arc::new(stats));
                 self.runtime_changed();
             }
         }
@@ -510,16 +521,34 @@ impl State{
         self.status.turn_statistics=None;
         match TurnAccumulator::start_with_epoch(&self.status,turn,&self.status.session_epoch){
             Ok(observer)=>{self.status.turn_statistics=Some(Arc::new(observer.statistics()));self.turn_observer=Some(observer);}
-            Err(_)=>self.status.telemetry_persist_failed=true,
+            Err(_)=>{
+                self.status.telemetry_persist_failed=true;
+                // The prompt path may still run despite unavailable
+                // instrumentation. Its cumulative count is no longer proven.
+                self.completed_tool_calls=None;
+                self.status.cumulative_tool_calls=None;
+            }
         }
         self.runtime_changed();
     }
     fn finish_observer(&mut self,outcome:TurnOutcome)->Option<Arc<TurnTelemetryRecord>>{
         let observer=self.turn_observer.take()?;
         let record=Arc::new(observer.finish(&self.status,outcome));
+        self.completed_tool_calls=self.completed_tool_calls.and_then(|total|
+            record.statistics.tools.exact_observed_calls().and_then(|n|total.checked_add(n)));
+        self.status.cumulative_tool_calls=self.completed_tool_calls;
         self.status.turn_statistics=Some(Arc::new(record.statistics.clone()));
         self.runtime_changed();
         Some(record)
+    }
+    /// Called once after the exact owner-reviewed XML execution permit was
+    /// claimed. XML runs between physical turns and is not reported as a
+    /// native/provider call by TurnAccumulator. A result or acknowledgement
+    /// must not count it again.
+    fn xml_tool_admitted(&mut self){
+        self.completed_tool_calls=self.completed_tool_calls.and_then(|n|n.checked_add(1));
+        self.status.cumulative_tool_calls=self.completed_tool_calls;
+        self.runtime_changed();
     }
     fn receipt_published(&mut self,record:Arc<TurnTelemetryRecord>,persisted:bool){
         self.status.last_turn_telemetry=Some(record);
@@ -704,11 +733,16 @@ impl SessionManager{
         ensure!((project_launch.is_none()&&!review.profile().is_agy())||review.cwd().is_none()||guard.has_managed_lease(),
             "Project and AGY sessions require private temporary or reviewed managed workspace; fixed profile working directory was not disclosed");
         let history=saved.as_ref().map(|h|h.turns.clone()).unwrap_or_default();
-        let started_turn_count=(!saved.as_ref().is_some_and(|h|h.truncated)).then_some(history.len() as u64);
+        // Legacy saved histories contain terminal text, but no complete
+        // admitted/attempt receipt chain or exact tool counts (failed starts
+        // may be absent even when transcript text was not truncated).
+        // Never guess conversation-lifetime totals on load/resume.
+        let started_turn_count=saved.is_none().then_some(0u64);
+        let cumulative_tool_calls=saved.is_none().then_some(0u64);
         let next_turn=history.last().map_or(1,|t|t.turn.saturating_add(1));
         ensure!(next_turn<u64::MAX,"conversation turn limit");
-        let shared=Arc::new(Mutex::new(State{logical:SessionLoop::new(setup.xml_catalog.clone(),setup.native_loop_names(),setup.task_attempt.clone(),setup.xml_guard()),status:SessionStatus{local_id:local_id.clone(),session_epoch:uuid::Uuid::new_v4().to_string(),binding,phase:SessionPhase::Opening,active_turn:None,completed_turn:history.last().map(|t|t.turn),started_turn_count,remote_id:None,error:None,connection_failure:None,updates_truncated:false,negotiated:None,config_revision:0,runtime_revision:0,config_pending:false,quota_pending:false,
-            supports_account_quota:false,host_context_budget:review.profile().context_budget,usage:Arc::new(SessionUsageSnapshot::default()),turn_statistics:None,last_turn_telemetry:None,telemetry_persist_failed:false,transcript_persist_failed:false,runtime_error:None},cancel:None,cancel_requested:false,next_turn,queue:None,turn_observer:None,transcript_scope:project_launch,transcript_scope_frozen:false,fallback_prompt:None,last_turn:history.last().cloned(),history:history.into(),history_truncated:saved.as_ref().is_some_and(|h|h.truncated),updates:VecDeque::new(),update_bytes:0,#[cfg(target_os="linux")] verification_job:None}));
+        let shared=Arc::new(Mutex::new(State{logical:SessionLoop::new(setup.xml_catalog.clone(),setup.native_loop_names(),setup.task_attempt.clone(),setup.xml_guard()),status:SessionStatus{local_id:local_id.clone(),session_epoch:uuid::Uuid::new_v4().to_string(),binding,phase:SessionPhase::Opening,active_turn:None,completed_turn:history.last().map(|t|t.turn),started_turn_count,cumulative_tool_calls,remote_id:None,error:None,connection_failure:None,updates_truncated:false,negotiated:None,config_revision:0,runtime_revision:0,config_pending:false,quota_pending:false,
+            supports_account_quota:false,host_context_budget:review.profile().context_budget,usage:Arc::new(SessionUsageSnapshot::default()),turn_statistics:None,last_turn_telemetry:None,telemetry_persist_failed:false,transcript_persist_failed:false,runtime_error:None},cancel:None,cancel_requested:false,next_turn,queue:None,turn_observer:None,completed_tool_calls:cumulative_tool_calls,transcript_scope:project_launch,transcript_scope_frozen:false,fallback_prompt:None,last_turn:history.last().cloned(),history:history.into(),history_truncated:saved.as_ref().is_some_and(|h|h.truncated),updates:VecDeque::new(),update_bytes:0,#[cfg(target_os="linux")] verification_job:None}));
         if setup.native_loop_names().is_some(){setup.native_loop=Some(Arc::new(session_logical::NativeHost(Arc::downgrade(&shared))));}
         let (tx,rx)=mpsc::sync_channel(1);
         let worker_state=shared.clone();
@@ -1303,6 +1337,7 @@ impl SessionManager{
         s.logical.begin(&status,&scope,turn,&bound,queue_claim.as_deref(),continuation)?;
         s.transcript_scope_frozen=true;s.status.transcript_persist_failed=false;s.next_turn+=1;s.cancel_requested=false;s.status.phase=SessionPhase::Running;s.status.active_turn=Some(turn);
         s.status.turn_statistics=None;
+        s.status.cumulative_tool_calls=s.completed_tool_calls;
         {let usage=Arc::make_mut(&mut s.status.usage);usage.model_call=None;usage.turn=None;}
         s.status.runtime_error=None;s.runtime_changed();
         if entry.tx.try_send(Command::Turn{turn,text,visible,wire,attachments,queue_claim}).is_err(){s.logical.session_ended();s.publish_logical();s.status.phase=SessionPhase::Failed;s.status.active_turn=None;anyhow::bail!("conversation worker unavailable");}

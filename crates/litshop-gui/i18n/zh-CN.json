@@ -9951,6 +9951,14 @@
     "compact": "轮次",
     "full": "累计已启动 ACP 对话轮次（含工具续轮）"
   },
+  "agent.metrics.cumulative-tools": {
+    "compact": "工具",
+    "full": "累计已观察工具调用（去重；历史不完整或两通道重叠无法确认时不显示）"
+  },
+  "agent.metrics.speed-label": {
+    "compact": "速度",
+    "full": "速度"
+  },
   "agent.metrics.current-turn-tps": {
     "compact": "本轮",
     "full": "本轮平均 TPS（输出词元/本轮经过时间）"

@@ -9951,6 +9951,14 @@
     "compact": "Turns",
     "full": "Total started ACP conversation rounds (including tool continuations)"
   },
+  "agent.metrics.cumulative-tools": {
+    "compact": "Tools",
+    "full": "Total observed tool calls (deduplicated; hidden when history or channel identity is unknown)"
+  },
+  "agent.metrics.speed-label": {
+    "compact": "Speed",
+    "full": "Speed"
+  },
   "agent.metrics.current-turn-tps": {
     "compact": "TPS",
     "full": "Current round average TPS (output tokens / elapsed round time)"

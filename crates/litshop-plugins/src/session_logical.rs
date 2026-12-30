@@ -116,7 +116,9 @@ impl SessionManager{
         let(ticket,expected)=s.logical.review.as_ref().context("No XML tool pending")?;
         ensure!(expected==call,"XML call changed");
         let t=ticket.clone();let result=s.logical.apply(LoopEvent::DecideXmlTool{ticket:t,approved:true});
-        s.publish_logical();let permit=result?.context("XML tool not admitted")?;permit.claim_tool(call)?;Ok(XmlExecution{permit,state:entry.shared.clone(),returned:false})
+        s.publish_logical();let permit=result?.context("XML tool not admitted")?;permit.claim_tool(call)?;
+        s.xml_tool_admitted();
+        Ok(XmlExecution{permit,state:entry.shared.clone(),returned:false})
     }
     pub fn send_xml_continuation(&self,id:&str,turn:u64,wire:&str,visible:String,approved:bool)->Result<u64>{
         ensure!(approved&&!visible.trim().is_empty()&&visible.len()<=MAX_PROMPT&&wire.len()<=MAX_PROMPT,"Explicit bounded result disclosure required");
