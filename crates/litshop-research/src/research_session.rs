@@ -12,6 +12,8 @@ use std::{collections::BTreeSet,sync::Arc};
 pub struct ResearchSessionLease {
     literature: Option<NativeResearchLease>,
     project: Option<StudyToolLease>,
+    // Filing identity is not a grant to read project data or narrow a separately reviewed library grant.
+    filing: Option<StudyToolLease>,
     workspace: Option<StudyWorkspaceToolLease>,
     public_search: Option<PublicSearchLease>,
     outbound_mcp: Option<OutboundMcpLease>,
@@ -149,6 +151,7 @@ impl ResearchSessionLease {
         let result = Self {
             literature,
             project,
+            filing:None,
             workspace,
             public_search,
             outbound_mcp,browser,todo,references,lifecycle:None,
@@ -161,22 +164,47 @@ impl ResearchSessionLease {
 
     /// Add a separately approved attempt-local lifecycle grant; no expansion
     /// of the existing tool authority or project scope is possible.
-    pub fn with_lifecycle(mut self, lease: crate::lifecycle_tools::LifecycleLease)->Result<Self>{
-        ensure!(self.lifecycle.is_none()&&lease.is_live()&&lease.binding().project.as_deref()==self.project_binding().map(|(id,_)|id),"lifecycle binding differs from reviewed project");
+    pub fn with_lifecycle(self, lease: crate::lifecycle_tools::LifecycleLease)->Result<Self>{
+        ensure!(lease.binding().project.as_deref()==self.project_binding().map(|(id,_)|id),"lifecycle binding differs from reviewed project");
+        self.attach_lifecycle(lease)
+    }
+    /// Ordinary conversations are filed in an exact research project, even
+    /// when their independent data consent is Library or Off. The filing
+    /// witness has no registered tools and is never used for data dispatch.
+    pub fn with_filed_lifecycle(mut self, filing: StudyToolLease, lease: crate::lifecycle_tools::LifecycleLease)->Result<Self>{
+        ensure!(self.filing.is_none()&&lease.binding().task.is_none()&&lease.binding().project.as_deref()==Some(filing.project_id())
+            &&filing.tool_names().is_empty()&&filing.tool_definitions().is_empty()&&filing.is_live(),"invalid ordinary filing scope");
+        if let Some(p)=&self.project{
+            ensure!(p.bound_project_root()==filing.bound_project_root()&&p.bound_library()==filing.bound_library()
+                &&p.bound_snapshot()==filing.bound_snapshot(),"project data and filing bind different reviewed scopes");
+        }
+        if let Some(l)=&self.literature{
+            ensure!(l.authority.host.root.as_path()==filing.bound_library(),"filing and literature grant bind different libraries");
+        }
+        self.filing=Some(filing);
+        self.attach_lifecycle(lease)
+    }
+    pub fn filed_lifecycle_only(filing:StudyToolLease,lease:crate::lifecycle_tools::LifecycleLease)->Result<Self>{
+        Self{literature:None,project:None,filing:None,workspace:None,public_search:None,outbound_mcp:None,browser:None,todo:None,references:None,names:vec![],definitions:vec![],lifecycle:None}
+            .with_filed_lifecycle(filing,lease)
+    }
+    fn attach_lifecycle(mut self, lease: crate::lifecycle_tools::LifecycleLease)->Result<Self>{
+        ensure!(self.lifecycle.is_none()&&lease.is_live(),"invalid lifecycle lease");
         self.definitions.extend_from_slice(lease.tool_definitions());self.names.extend_from_slice(lease.tool_names());
         ensure!(self.names.len()<=64&&self.names.iter().collect::<BTreeSet<_>>().len()==self.names.len()&&serde_json::to_vec(&self.definitions)?.len()<=128*1024,"lifecycle catalog exceeds budget");
-        self.lifecycle=Some(lease);Ok(self)
+        self.lifecycle=Some(lease);
+        ensure!(self.authorized(),"research consent no longer current");Ok(self)
     }
     pub fn lifecycle_only(lease:crate::lifecycle_tools::LifecycleLease)->Result<Self>{
         ensure!(lease.binding().project.is_none()&&lease.is_live(),"project-bound lifecycle requires reviewed project scope");
-        Ok(Self{literature:None,project:None,workspace:None,public_search:None,outbound_mcp:None,browser:None,todo:None,references:None,names:lease.tool_names().to_vec(),definitions:lease.tool_definitions().to_vec(),lifecycle:Some(lease)})
+        Ok(Self{literature:None,project:None,filing:None,workspace:None,public_search:None,outbound_mcp:None,browser:None,todo:None,references:None,names:lease.tool_names().to_vec(),definitions:lease.tool_definitions().to_vec(),lifecycle:Some(lease)})
     }
     pub fn project_lifecycle_only(project:StudyToolLease,lease:crate::lifecycle_tools::LifecycleLease)->Result<Self>{
         ensure!(lease.binding().project.as_deref()==Some(project.project_id())&&lease.is_live()&&project.is_live(),"lifecycle binding differs from reviewed project");
         let mut names=project.tool_names().to_vec();names.extend_from_slice(lease.tool_names());
         let mut definitions=project.tool_definitions().to_vec();definitions.extend_from_slice(lease.tool_definitions());
         ensure!(names.len()<=64&&names.iter().collect::<BTreeSet<_>>().len()==names.len()&&serde_json::to_vec(&definitions)?.len()<=128*1024,"lifecycle catalog exceeds budget");
-        Ok(Self{literature:None,project:Some(project),workspace:None,public_search:None,outbound_mcp:None,browser:None,todo:None,references:None,names,definitions,lifecycle:Some(lease)})
+        Ok(Self{literature:None,project:Some(project),filing:None,workspace:None,public_search:None,outbound_mcp:None,browser:None,todo:None,references:None,names,definitions,lifecycle:Some(lease)})
     }
     pub fn lifecycle(&self)->Option<&crate::lifecycle_tools::LifecycleLease>{self.lifecycle.as_ref()}
     pub fn lifecycle_terminal(&self)->bool{self.lifecycle.as_ref().is_some_and(crate::lifecycle_tools::LifecycleLease::is_terminal)}
@@ -240,6 +268,7 @@ impl ResearchSessionLease {
     pub fn is_live(&self) -> bool {
         self.literature.as_ref().is_none_or(|l| l.is_live())
             && self.project.as_ref().is_none_or(|p| p.is_locally_live())
+            && self.filing.as_ref().is_none_or(|p| p.is_locally_live())
             && self.workspace.as_ref().is_none_or(|w| w.is_locally_live())
             && self.public_search.as_ref().is_none_or(PublicSearchLease::is_live)
             && self.outbound_mcp.as_ref().is_none_or(OutboundMcpLease::is_live)
@@ -253,6 +282,7 @@ impl ResearchSessionLease {
     pub fn authorized(&self) -> bool {
         self.is_live()
             && self.project.as_ref().is_none_or(|p| p.is_live())
+            && self.filing.as_ref().is_none_or(|p| p.is_live())
             && self.workspace.as_ref().is_none_or(|w| w.is_live())
             && self.outbound_mcp.as_ref().is_none_or(OutboundMcpLease::authorized)
             && self.todo.as_ref().is_none_or(StudyTodoLease::authorized)
@@ -285,7 +315,8 @@ impl ResearchSessionLease {
             .as_ref()
             .map(StudyToolLease::revoke)
             .unwrap_or(Ok(()));
-        workspace.and(lit).and(proj)
+        let filing=self.filing.as_ref().map(StudyToolLease::revoke).unwrap_or(Ok(()));
+        workspace.and(lit).and(proj).and(filing)
     }
 
     pub fn call_tool(&self, name: &str, args: &Value) -> Result<Value> {
@@ -375,5 +406,70 @@ impl ResearchSessionLease {
         );
         if !litshop_plugins::lifecycle_wire::is_tool(name){if let Some(lifecycle)=&self.lifecycle{lifecycle.note_activity();}}
         Ok(result)
+    }
+}
+
+#[cfg(test)]
+mod filed_lifecycle_tests {
+    use super::*;
+    use crate::{ResearchHost,study_project::StudyProject,study_tools::StudyToolReview,lifecycle_tools::{LifecycleBinding,LifecycleLease}};
+    use litshop_core::Library;
+    fn scope(project:&StudyProject)->Result<StudyToolLease>{
+        StudyToolReview::prepare_scope_only(project,"ordinary filing")?.approve(true)
+    }
+    fn lifecycle(project:&StudyProject,task:bool)->Result<LifecycleLease>{
+        let mut binding=LifecycleBinding::ordinary("chat".into(),Some(project.snapshot()?.id));
+        if task{binding.task=Some("task".into());}
+        LifecycleLease::new(binding,&BTreeSet::from(["complete".into()]),|_,_|Ok(None))
+    }
+    fn fixture()->Result<(tempfile::TempDir,Library,StudyProject)>{
+        let tmp=tempfile::tempdir()?;
+        let root=tmp.path().join("library");
+        let mut library=Library::open(&root)?;
+        library.create("Outside project but separately permitted")?;
+        let p=StudyProject::create(&tmp.path().join("projects"),&root,"Research","")?;
+        Ok((tmp,library,p))
+    }
+    #[test]
+    fn filed_library_does_not_gain_project_tools_or_lose_library_access()->Result<()>{
+        let (_tmp,library,p)=fixture()?;
+        let host=ResearchHost::new(library.root().to_owned(), |_|bail!("unexpected write"))?;
+        let grant=host.issue(host.prepare(false,"Reviewed library")?,true)?;
+        let lease=ResearchSessionLease::new(Some(grant),None)?.with_filed_lifecycle(scope(&p)?,lifecycle(&p,false)?)?;
+        assert!(!lease.has_project());
+        assert!(lease.tool_names().contains(&"search_library".to_owned()));
+        assert!(!lease.tool_names().contains(&"get_study_project".to_owned()));
+        assert!(lease.call_tool("search_library",&serde_json::json!({"query":"Outside project"})).is_ok());
+        assert!(lease.call_tool("get_study_project",&serde_json::json!({})).is_err());
+        assert!(lease.authorized());
+        lease.revoke()?;
+        assert!(!lease.authorized());Ok(())
+    }
+    #[test]
+    fn filed_lifecycle_off_has_only_lifecycle_and_stale_fails_closed()->Result<()>{
+        let (_tmp,_library,p)=fixture()?;
+        let lease=ResearchSessionLease::filed_lifecycle_only(scope(&p)?,lifecycle(&p,false)?)?;
+        assert_eq!(lease.tool_names(),&["complete"]);
+        assert!(!lease.has_project()&&lease.authorized());
+        let stale=scope(&p)?;
+        p.update_metadata(p.snapshot()?.generation,"Renamed","")?;
+        assert!(!lease.authorized());
+        assert!(ResearchSessionLease::filed_lifecycle_only(stale,lifecycle(&p,false)?).is_err());
+        Ok(())
+    }
+    #[test]
+    fn explicit_project_data_grant_exact_match_only()->Result<()>{
+        let (tmp,library,p)=fixture()?;
+        let other=StudyProject::create(&tmp.path().join("projects"),library.root(),"Other","")?;
+        let choices=BTreeSet::from(["get_study_project".to_string()]);
+        let data=||StudyToolReview::prepare(&p,"Project read",&choices)?.approve(true);
+        let lease=ResearchSessionLease::new(None,Some(data()?))?.with_filed_lifecycle(scope(&p)?,lifecycle(&p,false)?)?;
+        assert!(lease.has_project());
+        assert!(lease.tool_names().contains(&"get_study_project".to_owned()));
+        assert!(ResearchSessionLease::new(None,Some(data()?))?.with_filed_lifecycle(scope(&other)?,lifecycle(&other,false)?).is_err());
+        assert!(ResearchSessionLease::filed_lifecycle_only(scope(&p)?,lifecycle(&other,false)?).is_err());
+        assert!(ResearchSessionLease::filed_lifecycle_only(scope(&p)?,lifecycle(&p,true)?).is_err());
+        assert!(ResearchSessionLease::filed_lifecycle_only(data()?,lifecycle(&p,false)?).is_err());
+        Ok(())
     }
 }
