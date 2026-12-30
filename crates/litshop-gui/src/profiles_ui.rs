@@ -2,6 +2,7 @@
 //! Core writer, device identity, sync credentials, plugins and tool grants.
 //! Copy-migration and merge are reviewed snapshot operations, not SQLite moves.
 use super::*;
+use crate::design_system as ds;
 use litshop_core::{
     LibraryLocationConfig as Config, LibraryLocationProfile as Profile,
     MAX_LIBRARY_LOCATIONS as MAX_PROFILES, library_location_config_path as profile_path,

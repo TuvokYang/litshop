@@ -259,7 +259,7 @@ fn render_progress_rows(items:Vec<litshop_research::study_scheduler::StudyTodo>,
 }
 /// The authored prompt is never rewritten or clipped in storage. The compact
 /// header clips only its viewport; click opens the complete scrollable text.
-pub(in crate::agent_ui) fn render_task_prompt_header(task:&StudyTask,data:&StudyDashboard,metric:Option<&super::TaskRunStatistics>)->impl IntoElement{
+pub(in crate::agent_ui) fn render_task_prompt_header(task:&StudyTask,data:&StudyDashboard,metric:Option<&super::TaskRunStatistics>)->gpui_component::popover::Popover{
     let full=approval_visible(&task.prompt);
     let tip=format!("{} · {} · r{}\n{}\n{}\n{}",i18n::text("study.task.title"),task.id,task.revision,full,timeline(data,task),metric.map(metric_details).unwrap_or_else(||i18n::text("agent.live.unreported").into()));
     let expanded=full.clone();let title=approval_visible(&task.title);let label=title.clone();
