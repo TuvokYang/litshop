@@ -232,6 +232,30 @@ fn executable_name(stem:&str)->String{
     #[cfg(windows)] {format!("{stem}.exe")}
     #[cfg(not(windows))] {stem.to_owned()}
 }
+// The standalone codex-acp release archives retain the platform-specific
+// binary name when unpacked (official v2.18.0 package.json bundle/package
+// scripts). Only the current OS/architecture's exact leaf is admitted;
+// neither an archive, a different platform's binary, nor plain Codex is ACP.
+fn codex_standalone_leaf(os:&str,arch:&str)->Option<&'static str>{
+    match (os,arch){
+        ("windows","x86_64")=>Some("codex-acp-x64-windows.exe"),
+        ("windows","aarch64")=>Some("codex-acp-arm64-windows.exe"),
+        ("linux","x86_64")=>Some("codex-acp-x64-linux"),
+        ("linux","aarch64")=>Some("codex-acp-arm64-linux"),
+        ("macos","x86_64")=>Some("codex-acp-x64-darwin"),
+        ("macos","aarch64")=>Some("codex-acp-arm64-darwin"),
+        _=>None,
+    }
+}
+fn discovery_executable_names(kind:AgentKind)->Vec<String>{
+    let mut names=vec![executable_name(kind.executable())];
+    if kind==AgentKind::Codex{
+        if let Some(leaf)=codex_standalone_leaf(env::consts::OS,env::consts::ARCH){
+            names.push(leaf.to_owned());
+        }
+    }
+    names
+}
 fn clean_path(p:&Path)->bool{
     // Skip remote UNC/network locations during background discovery.
     #[cfg(windows)] {
@@ -348,6 +372,21 @@ fn add_home_dirs(out:&mut Vec<PathBuf>,seen:&mut HashSet<PathBuf>,home:&Path){
         add_dir(out,seen,home.join(leaf));
     }
 }
+// npm's documented global prefix layout is <prefix>/node_modules and
+// executables in <prefix> on Windows; <prefix>/lib/node_modules and
+// executables in <prefix>/bin on Unix. Probe the explicit local prefix
+// and bin once, without executing npm, expanding shell text, or reading
+// ~/.npmrc (which may contain credentials). npm prefers lowercase config
+// references in an npm-launched environment; Windows treats names as equal.
+fn configured_npm_prefix(lower:Option<std::ffi::OsString>,upper:Option<std::ffi::OsString>)->Option<PathBuf>{
+    [lower,upper].into_iter().flatten().map(PathBuf::from).find(|path|clean_path(path))
+}
+fn add_npm_prefix_dirs(out:&mut Vec<PathBuf>,seen:&mut HashSet<PathBuf>,prefix:&Path){
+    if clean_path(prefix){
+        add_dir(out,seen,prefix.to_path_buf());
+        add_dir(out,seen,prefix.join("bin"));
+    }
+}
 fn search_dirs(managed_root:&Path)->Vec<PathBuf>{
     let mut out=Vec::new();let mut seen=HashSet::new();
     if clean_path(managed_root){
@@ -359,15 +398,21 @@ fn search_dirs(managed_root:&Path)->Vec<PathBuf>{
         add_dir(&mut out,&mut seen,managed_root.join("node").join("bin"));
         add_dir(&mut out,&mut seen,managed_root.join("node"));
     }
+    if let Some(prefix)=configured_npm_prefix(env::var_os("npm_config_prefix"),env::var_os("NPM_CONFIG_PREFIX")){
+        add_npm_prefix_dirs(&mut out,&mut seen,&prefix);
+    }
     #[cfg(windows)]{
         if let Some(local)=env::var_os("LOCALAPPDATA").map(PathBuf::from){
             for leaf in ["agy/bin","Programs/nodejs","Programs/OpenCode","Programs/opencode","Microsoft/WinGet/Links"]{add_dir(&mut out,&mut seen,local.join(leaf));}
         }
         if let Some(roaming)=env::var_os("APPDATA").map(PathBuf::from){add_dir(&mut out,&mut seen,roaming.join("npm"));}
         for key in ["ProgramFiles","ProgramFiles(x86)"]{if let Some(p)=env::var_os(key).map(PathBuf::from){add_dir(&mut out,&mut seen,p.join("nodejs"));}}
-        if let Some(home)=env::var_os("USERPROFILE").map(PathBuf::from){
-            add_home_dirs(&mut out,&mut seen,&home);
-        }
+        // An editor/GUI launcher may omit USERPROFILE. The standard Windows
+        // home-directory lookup falls back to the actual user profile when
+        // available. Never probe a relative/malformed/remote home or cwd.
+        let home=env::var_os("USERPROFILE").map(PathBuf::from).filter(|p|clean_path(p))
+            .or_else(||env::home_dir().filter(|p|clean_path(p)));
+        if let Some(home)=home{add_home_dirs(&mut out,&mut seen,&home); }
     }
     #[cfg(not(windows))]{
         if let Some(home)=env::var_os("HOME").map(PathBuf::from){
@@ -488,12 +533,15 @@ fn discover_at(_managed_root:&Path,dirs:&[PathBuf])->Vec<AgentDetection>{
             Ok(None)=>{}
         }
         let mut seen_unsupported=false;
+        let executable_names=discovery_executable_names(kind);
         for dir in dirs.iter().take(MAX_PATH_DIRS){
-            let direct=dir.join(executable_name(kind.executable()));
-            if let Some(program)=native_executable(&direct){
-                return discovered(entry,AgentCandidate::make(kind,program,vec![],"native local executable".into()))
+            for name in &executable_names{
+                let direct=dir.join(name);
+                if let Some(program)=native_executable(&direct){
+                    return discovered(entry,AgentCandidate::make(kind,program,vec![],"native local executable".into()))
+                }
+                seen_unsupported|=fs::symlink_metadata(&direct).is_ok();
             }
-            seen_unsupported|=fs::symlink_metadata(&direct).is_ok();
             #[cfg(windows)]{seen_unsupported|=fs::symlink_metadata(dir.join(format!("{}.cmd",kind.executable()))).is_ok();}
             if let Some(node)=&node{
                 for modules in npm_package_roots(dir){
@@ -637,6 +685,67 @@ mod tests{
         assert_eq!(AgentKind::Antigravity.acp_args(),["acp"]);
         assert_eq!(AgentKind::Gemini.acp_args(),["--acp"]);
         assert_eq!(AgentKind::OpenCode.acp_args(),["acp"]);
+    }
+    #[test]
+    fn codex_archive_leaf_is_exact_and_platform_specific(){
+        for (os,arch,expected) in [
+            ("windows","x86_64",Some("codex-acp-x64-windows.exe")),
+            ("windows","aarch64",Some("codex-acp-arm64-windows.exe")),
+            ("linux","x86_64",Some("codex-acp-x64-linux")),
+            ("linux","aarch64",Some("codex-acp-arm64-linux")),
+            ("macos","x86_64",Some("codex-acp-x64-darwin")),
+            ("macos","aarch64",Some("codex-acp-arm64-darwin")),
+            ("windows","x86",None),("linux","riscv64",None),("freebsd","x86_64",None),
+        ]{assert_eq!(codex_standalone_leaf(os,arch),expected);}
+        assert_eq!(discovery_executable_names(AgentKind::Antigravity),[executable_name("agy")]);
+        assert_eq!(discovery_executable_names(AgentKind::Gemini),[executable_name("gemini")]);
+        assert_eq!(discovery_executable_names(AgentKind::OpenCode),[executable_name("opencode")]);
+        if let Some(expected)=codex_standalone_leaf(env::consts::OS,env::consts::ARCH){
+            assert_eq!(discovery_executable_names(AgentKind::Codex),[executable_name("codex-acp"),expected.to_owned()]);
+        }
+    }
+    #[test]
+    fn configured_npm_prefix_is_single_absolute_path_without_shell_expansion()->Result<()>{
+        let td=tempfile::tempdir()?;
+        let lower=td.path().join("npm user prefix with spaces");
+        let upper=td.path().join("old prefix");
+        assert_eq!(configured_npm_prefix(Some(lower.clone().into_os_string()),Some(upper.clone().into_os_string())),Some(lower.clone()));
+        assert_eq!(configured_npm_prefix(Some("relative/bin".into()),Some(upper.clone().into_os_string())),Some(upper));
+        assert!(configured_npm_prefix(Some(".".into()),Some("$HOME/bin".into())).is_none());
+        assert!(configured_npm_prefix(Some("".into()),Some("quoted path".into())).is_none());
+        let bad=lower.join("..").join("elsewhere");
+        let mut dirs=Vec::new();let mut seen=HashSet::new();
+        add_npm_prefix_dirs(&mut dirs,&mut seen,&bad);
+        add_npm_prefix_dirs(&mut dirs,&mut seen,Path::new("relative"));
+        assert!(dirs.is_empty());
+        add_npm_prefix_dirs(&mut dirs,&mut seen,&lower);
+        add_npm_prefix_dirs(&mut dirs,&mut seen,&lower);
+        assert_eq!(dirs,[lower.clone(),lower.join("bin")]);
+        // The existing scanner derives both official global module layouts,
+        // independent of actual OS, from these two exact directory probes.
+        assert!(dirs.iter().flat_map(|d|npm_package_roots(d)).any(|p|p==lower.join("node_modules")));
+        assert!(dirs.iter().flat_map(|d|npm_package_roots(d)).any(|p|p==lower.join("lib/node_modules")));
+        Ok(())
+    }
+    #[test]
+    fn wrong_platform_or_arch_archive_is_not_auto_selected()->Result<()>{
+        let td=tempfile::tempdir()?;
+        let expected=codex_standalone_leaf(env::consts::OS,env::consts::ARCH);
+        for (os,arch) in [("windows","x86_64"),("windows","aarch64"),("linux","x86_64"),("linux","aarch64"),("macos","x86_64"),("macos","aarch64")]{
+            let leaf=codex_standalone_leaf(os,arch).unwrap();
+            if Some(leaf)==expected{continue;}
+            let file=td.path().join(leaf);
+            #[cfg(windows)] fs::write(&file,b"MZ\0\0 structural fixture")?;
+            #[cfg(target_os="linux")] fs::write(&file,b"\x7fELF structural fixture")?;
+            #[cfg(target_os="macos")] fs::write(&file,b"\xfe\xed\xfa\xcf structural fixture")?;
+            #[cfg(not(any(windows,target_os="linux",target_os="macos")))] fs::write(&file,b"structural fixture")?;
+            #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;fs::set_permissions(&file,fs::Permissions::from_mode(0o755))?;}
+        }
+        let result=discover_at(&td.path().join("managed"),&[td.path().to_owned()]);
+        let codex=result.iter().find(|d|d.entry.kind==AgentKind::Codex).unwrap();
+        assert_eq!(codex.status,AgentStatus::Missing);
+        assert!(codex.candidate.is_none());
+        Ok(())
     }
     #[test]
     fn explicit_version_only(){

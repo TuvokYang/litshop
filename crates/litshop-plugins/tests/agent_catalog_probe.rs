@@ -92,3 +92,123 @@ fn managed_dependency_and_receipt_tampering_refuses_launch()->Result<()>{
     assert!(AcpClient::spawn_reviewed(&reviewed,true).is_err());
     Ok(())
 }
+
+/// An actual reviewed stdio fixture through the *public* discovery entrypoint.
+/// Separate process keeps PATH, npm configuration and home from interfering
+/// with other tests. Optional Linux Node path exercises the real JS runtime;
+/// default uses the owned native ACP test agent as a deterministic Node stub.
+#[test]
+fn explicit_npm_prefix_and_codex_archive_leaf_actual_reviewed_handshake()->Result<()> {
+    use std::{env,process::Command};
+    const CHILD:&str="LITSHOP_TEST_CUSTOM_PREFIX_CHILD";
+    #[cfg(unix)]
+    const NODE:&str="LITSHOP_TEST_NATIVE_NODE";
+    if let Some(root)=env::var_os(CHILD).map(PathBuf::from){
+        let prefix=root.join("custom npm prefix with spaces");
+        let bins=if cfg!(windows){prefix.clone()}else{prefix.join("bin")};
+        fs::create_dir_all(&bins)?;
+        let modules=if cfg!(windows){prefix.join("node_modules")}else{prefix.join("lib/node_modules")};
+        let package=modules.join("@google/gemini-cli");
+        fs::create_dir_all(&package)?;
+        let script=package.join("entry with spaces.js");
+        let marker=package.join("probe-ran");
+        fs::write(package.join("package.json"),br#"{"name":"@google/gemini-cli","bin":{"gemini":"entry with spaces.js"}}"#)?;
+        fs::write(&script,br#"const fs = require('node:fs');
+const path = require('node:path');
+const readline = require('node:readline');
+if (!process.argv[1].endsWith('entry with spaces.js')) process.exit(9);
+fs.writeFileSync(path.join(__dirname,'probe-ran'),'owned synthetic fixture');
+if (process.argv[2] === '--version') { console.log('owned-node-fixture 0.99.2'); process.exit(0); }
+if (process.argv[2] !== '--acp') process.exit(8);
+readline.createInterface({input:process.stdin}).on('line',line=>{
+  const q=JSON.parse(line);
+  if(q.method!=='initialize'||q.params.protocolVersion!==1) process.exit(7);
+  console.log(JSON.stringify({jsonrpc:'2.0',id:q.id,result:{protocolVersion:1,agentCapabilities:{},authMethods:[{id:'node-fixture-login',name:'Owned fixture'}]}}));
+});"#)?;
+        let fixture=PathBuf::from(env!("CARGO_BIN_EXE_lit-acp-fixture"));
+        let node=bins.join(executable("node"));
+        #[cfg(unix)]
+        let real_node=if let Some(path)=env::var_os(NODE).map(PathBuf::from){
+            anyhow::ensure!(path.is_absolute()&&path.is_file(),"explicit test Node path unavailable");
+            std::os::unix::fs::symlink(path,&node)?;
+            true
+        }else{fs::copy(&fixture,&node)?;false};
+        #[cfg(not(unix))]
+        let real_node={fs::copy(&fixture,&node)?;false};
+        let archive_leaf=match (env::consts::OS,env::consts::ARCH){
+            ("windows","x86_64")=>Some("codex-acp-x64-windows.exe"),
+            ("windows","aarch64")=>Some("codex-acp-arm64-windows.exe"),
+            ("linux","x86_64")=>Some("codex-acp-x64-linux"),
+            ("linux","aarch64")=>Some("codex-acp-arm64-linux"),
+            ("macos","x86_64")=>Some("codex-acp-x64-darwin"),
+            ("macos","aarch64")=>Some("codex-acp-arm64-darwin"),
+            _=>None,
+        };
+        // Dangerous shell/npm-style shim is never invoked, even ahead of the
+        // current authorized native filename. No shell is required on Windows.
+        let shim=bins.join(executable("codex-acp"));
+        fs::write(&shim,b"#!/bin/sh\ntouch BAD\n")?;
+        #[cfg(unix)]{
+            use std::os::unix::fs::PermissionsExt;
+            fs::set_permissions(&shim,fs::Permissions::from_mode(0o755))?;
+        }
+        #[cfg(windows)]{
+            fs::write(bins.join("codex-acp.cmd"),b"@echo BAD>BAD\r\n")?;
+            fs::write(bins.join("codex-acp.ps1"),b"throw 'must not launch shim'")?;
+        }
+        if let Some(alias)=archive_leaf{fs::copy(&fixture,bins.join(alias))?;}
+        let rows=discover_agents(&root.join("managed"));
+        assert!(!marker.exists(),"metadata discovery must not run installed JS");
+        assert!(!bins.join("BAD").exists());
+        let gemini=rows.iter().find(|r|r.entry.kind==AgentKind::Gemini).unwrap();
+        assert_eq!(gemini.status,AgentStatus::Found);
+        let candidate=gemini.candidate.as_ref().unwrap();
+        assert_eq!(candidate.program,node.canonicalize()?);
+        assert_eq!(candidate.args,[script.canonicalize()?.to_str().unwrap(),"--acp"]);
+        let reviewed=candidate.review()?;
+        assert_eq!(reviewed.auxiliary_hashes()[0].0,script.canonicalize()?);
+        assert!(probe_reviewed(&reviewed,false).is_err());
+        assert!(!marker.exists());
+        let ready=probe_reviewed(&reviewed,true)?;
+        assert_eq!(ready.status,AgentStatus::Ready);
+        assert_eq!(ready.protocol_version,Some(1));
+        assert_eq!(ready.version.as_deref(),Some(if real_node{"0.99.2"}else{"0.99.1"}));
+        assert_eq!(marker.exists(),real_node);
+        assert!(ready.auth_methods.iter().any(|m|m.id==if real_node{"node-fixture-login"}else{"fixture-login"}));
+        if let Some(alias)=archive_leaf{
+            let codex=rows.iter().find(|r|r.entry.kind==AgentKind::Codex).unwrap();
+            assert_eq!(codex.status,AgentStatus::Found);
+            let candidate=codex.candidate.as_ref().unwrap();
+            assert_eq!(candidate.program,bins.join(alias).canonicalize()?);
+            assert!(candidate.args.is_empty());
+            let ready=probe_reviewed(&candidate.review()?,true)?;
+            assert_eq!(ready.status,AgentStatus::Ready);
+            assert_eq!(ready.protocol_version,Some(1));
+            assert_eq!(ready.version.as_deref(),Some("0.99.1"));
+        }
+        assert!(!bins.join("BAD").exists());
+        // Changed JS entrypoint must still invalidate the exact review.
+        fs::write(script,b"// replaced after review")?;
+        assert!(probe_reviewed(&reviewed,true).is_err());
+        println!("actual reviewed ACP handshake; native Node={real_node}");
+        return Ok(());
+    }
+    let td=tempfile::tempdir()?;
+    let root=td.path().to_owned();
+    let prefix=root.join("custom npm prefix with spaces");
+    let home=root.join("isolated home");
+    let output=Command::new(env::current_exe()?)
+        .args(["--exact","explicit_npm_prefix_and_codex_archive_leaf_actual_reviewed_handshake","--nocapture"])
+        .env(CHILD,&root)
+        .env_remove("npm_config_prefix").env("NPM_CONFIG_PREFIX",&prefix)
+        .env("PATH", "")
+        .env("HOME", &home).env("USERPROFILE",&home)
+        .env("XDG_CONFIG_HOME",root.join("config"))
+        .env("APPDATA",home.join("appdata")).env("LOCALAPPDATA",home.join("localappdata"))
+        .env("ProgramFiles",home.join("program-files")).env("ProgramFiles(x86)",home.join("program-files-x86"))
+        .output()?;
+    anyhow::ensure!(output.status.success()&&String::from_utf8_lossy(&output.stdout).contains("1 passed"),
+        "isolated explicit prefix/standalone probe failed: {} {}",String::from_utf8_lossy(&output.stdout),String::from_utf8_lossy(&output.stderr));
+    print!("{}",String::from_utf8_lossy(&output.stdout));
+    Ok(())
+}
