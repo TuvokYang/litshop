@@ -89,3 +89,22 @@ export function matchLibraryIntent(s:LibrarySnapshot,raw:unknown):LibraryCommand
  }
  return undefined;
 }
+
+// Exact known aliases and full display labels from native
+// crates/litshop-gui/src/i18n.rs::item_type_label + zh-CN/en-US resources.
+// Never normalize, edit or guess an unknown stored type.
+const itemTypeLabels=new Map<string,readonly [string,string]>([
+ ['article-journal',['期刊论文','Journal article']],['journalArticle',['期刊论文','Journal article']],
+ ['article',['文章','Article']],['article-magazine',['文章','Article']],['magazineArticle',['文章','Article']],
+ ['paper-conference',['会议论文','Conference paper']],['conferencePaper',['会议论文','Conference paper']],
+ ['book',['书籍','Book']],['chapter',['书籍章节','Book chapter']],['bookSection',['书籍章节','Book chapter']],
+ ['thesis',['学位论文','Thesis']],['report',['报告','Report']],['researchResult',['研究成果','Research results']],
+ ['webpage',['网页','Web page']],['webPage',['网页','Web page']],['dataset',['数据集','Dataset']],
+ ['patent',['专利','Patent']],['manuscript',['手稿','Manuscript']],
+ ['video',['视频','Video']],['motion_picture',['视频','Video']],['film',['视频','Video']],
+ ['audio',['音频','Audio']],['song',['音频','Audio']],['document',['文档','Document']],
+ ['', ['文献','Literature']],
+]);
+export function displayItemType(raw:string,locale:Locale):string{
+ const labels=itemTypeLabels.get(raw);return labels?labels[locale==='zh-CN'?0:1]:raw;
+}

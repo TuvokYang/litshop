@@ -1,4 +1,4 @@
-import {decodeLibraryHostMessage,metadataRows,writableFields,type LibrarySnapshot,type LibraryHost,type LibraryCommand,type MetadataField,type Locale,type LibraryItemDetail} from './library-contracts.js';
+import {decodeLibraryHostMessage,metadataRows,writableFields,displayItemType,type LibrarySnapshot,type LibraryHost,type LibraryCommand,type MetadataField,type Locale,type LibraryItemDetail} from './library-contracts.js';
 const el=<K extends keyof HTMLElementTagNameMap>(tag:K,cls='',text?:string)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n};
 const btn=(label:string,cls:string,action?:()=>void)=>{const b=el('button',cls,label);b.type='button';if(action)b.onclick=action;return b};
 const labels:Record<Locale,Record<MetadataField,string>&{info:string;add:string;edit:string;attachments:string;notes:string;annotations:string;search:string;more:string}>={
@@ -63,7 +63,7 @@ export class LibraryView {
   inspector.append(head);
   const dl=el('dl');
   for(const {field,value} of metadataRows(d)){
-   dl.append(el('dt','',l[field]));const dd=el('dd','library-field');const text=el('span','library-value',Array.isArray(value)?value.join('\n'):value);dd.append(text);
+   dl.append(el('dt','',l[field]));const dd=el('dd','library-field');const text=el('span','library-value',Array.isArray(value)?value.join('\n'):field==='itemType'?displayItemType(value,s.locale):value);dd.append(text);
    if(capabilities.some(c=>c.field===field&&c.action==='edit'))dd.append(this.icon('compose',l.edit+' '+l[field],()=>this.review(s,field,'edit')));dl.append(dd);
   }
   inspector.append(dl);const counts=this.counts(s,d);if(counts)inspector.append(counts);return inspector;

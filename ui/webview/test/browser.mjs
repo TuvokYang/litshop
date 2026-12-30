@@ -41,6 +41,9 @@ try{
   await evaluate("document.querySelector('[aria-label=研究进度]').click()");
   await wait("!!document.querySelector('.progress-overlay .progress-table')");
   const overlay=await evaluate("({y:document.querySelector('.composer-shell').getBoundingClientRect().y,rows:document.querySelectorAll('.progress-table tbody tr').length})");
+  const readCells=()=>evaluate("(()=>{const row=document.querySelector('.progress-table tbody tr'),cells=[...row.querySelectorAll('td.active-time')];return cells.map(c=>({display:getComputedStyle(c).display,margin:getComputedStyle(c).marginLeft,minWidth:getComputedStyle(c).minWidth,top:c.getBoundingClientRect().top,rowTop:row.getBoundingClientRect().top,left:c.getBoundingClientRect().left}))})()");
+  const checkCells=cells=>{assert.ok(cells.length>1);assert.ok(cells.every((c,i)=>c.display==='table-cell'&&c.margin==='0px'&&c.minWidth==='0px'&&Math.abs(c.top-c.rowTop)<1&&(!i||c.left>cells[i-1].left)),JSON.stringify(cells))};
+  checkCells(await readCells());
   assert.ok(Math.abs(overlay.y-rect)<1&&overlay.rows===5,JSON.stringify(overlay));await capture('progress.png');
   await evaluate("document.querySelector('[aria-label=研究进度]').click()");
   await evaluate("(()=>{const i=document.querySelector('textarea');i.value='受控验收输入';i.dispatchEvent(new Event('input',{bubbles:true}));document.querySelector('[aria-label=发送]').click()})()");
@@ -59,14 +62,15 @@ try{
   // Actual production class, explicit synthetic host injection in this test only.
   const readonlySnapshot={projectId:'test-project',taskId:'test-project',revision:1,taskTitle:'研究',status:'pending',todos:[{id:'todo-a',title:'核对方法',status:'invalidated',invalidatedMs:2000,effectiveWork:{coverage:'partial',measuredMs:1000,observedIntervals:1,clockEpochs:1,agentTimeUnknown:true}}],messages:[],canSend:false,canStop:false,canAttach:false,queueModes:[],queue:[],attachments:[],progress:{selection:'project',projectTitle:'研究',taskCounts:{done:1,total:2},todoCounts:{done:1,total:4},transcriptAvailable:false,canSelectTask:true,tasks:[{id:'x',title:'子任务',status:'interrupted',todoCounts:{done:1,total:2}}]}};
   assert.equal(await evaluate(`(async()=>{const {ResearchView}=await import('./research-view.js');const root=document.getElementById('workspace');window.testIntents=[];const v=new ResearchView(root,{send:i=>window.testIntents.push(i)});return v.applyHostMessage({version:1,type:'research.snapshot',snapshot:${JSON.stringify(readonlySnapshot)}})})()`),true);
+  checkCells(await readCells());
   const read=await evaluate("({content:document.querySelector('.recorded-progress').textContent,composer:!!document.querySelector('.composer-shell'),messages:document.querySelectorAll('.message').length})");
   assert.equal(await evaluate("document.querySelectorAll('.artifact-receipt-row button').length"),0);
   assert.ok(read.content.includes('中断')&&read.content.includes('失效')&&read.content.includes('1/4')&&read.content.includes('（部分）')&&!read.composer&&!read.messages,JSON.stringify(read));
   await evaluate("document.querySelector('.projection-task-tree button').click()");assert.equal(await evaluate("window.testIntents[0].command.taskId"),'x');await capture('readonly-progress.png');
 
   await call('Page.navigate',{url:base+'/library-preview.html'});await wait("document.querySelectorAll('.lit-row').length===3");
-  const lit=await evaluate("({fields:[...document.querySelectorAll('.shared-library-inspector dt')].map(e=>e.textContent),counts:document.querySelectorAll('.library-count').length,fixture:document.body.textContent.includes('合成测试数据')})");
-  assert.ok(lit.fixture&&lit.counts===3&&lit.fields.includes('DOI')&&!lit.fields.includes('URL')&&!lit.fields.includes('出版物'),JSON.stringify(lit));
+  const lit=await evaluate("({fields:[...document.querySelectorAll('.shared-library-inspector dt')].map(e=>e.textContent),counts:document.querySelectorAll('.library-count').length,values:document.querySelector('.shared-library-inspector dl').textContent,fixture:document.body.textContent.includes('合成测试数据')})");
+  assert.ok(lit.fixture&&lit.counts===3&&lit.values.includes('期刊论文')&&!lit.values.includes('journalArticle')&&lit.fields.includes('DOI')&&!lit.fields.includes('URL')&&!lit.fields.includes('出版物'),JSON.stringify(lit));
   await evaluate("document.querySelector('.library-add-menu>button').click()");await wait("!!document.querySelector('.library-add-menu [role=menuitem]')");
   assert.ok(await evaluate("[...document.querySelectorAll('.library-add-menu [role=menuitem]')].some(e=>e.textContent==='URL')"));
   await evaluate("[...document.querySelectorAll('.library-add-menu [role=menuitem]')].find(e=>e.textContent==='URL').click()");

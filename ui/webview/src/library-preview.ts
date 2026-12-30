@@ -5,7 +5,7 @@ const a={id:'948db223-8b03-4aab-9933-dd6efb81aa97',title:'复现实验中的数�
 const b={id:'7304eb65-955b-43c8-a852-2c95ff1a654a',title:'开放科研数据的元数据管理',revision:'1'};
 const c={id:'07f20221-7b6e-478a-9c71-e195d53410c6',title:'实验方法的结构化记录',revision:'2'};
 const data:LibraryItemDetail[]=[
- {summary:a,creators:['张三','李四'],date:'2026',doi:'10.0000/fixture',attachments:2,notes:1,annotations:3,manifestSha256:'a'.repeat(64),editable:{title:a.title,creators:['张三','李四'],date:'2026',doi:'10.0000/fixture',tags:['研究方法'],collections:[]}},
+ {summary:a,creators:['张三','李四'],date:'2026',itemType:'journalArticle',doi:'10.0000/fixture',attachments:2,notes:1,annotations:3,manifestSha256:'a'.repeat(64),editable:{title:a.title,creators:['张三','李四'],date:'2026',itemType:'journalArticle',doi:'10.0000/fixture',tags:['研究方法'],collections:[]}},
  {summary:b,creators:['W. Chen'],publication:'示例期刊',attachments:1,notes:0,annotations:0},
  {summary:c,creators:[],attachments:0,notes:1,annotations:0}
 ];
