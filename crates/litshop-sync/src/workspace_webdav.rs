@@ -34,6 +34,28 @@ pub const MAX_WORKSPACE_SNAPSHOT_FILE_BYTES: usize = 64 * 1024 * 1024;
 pub const MAX_WORKSPACE_SNAPSHOT_BYTES: u64 = 16 * 1024 * 1024 * 1024;
 pub const DEFAULT_WORKSPACE_CHUNK_SIZE: usize = DEFAULT_CHUNK_SIZE;
 
+/// Cooperative operation checkpoints. A cancellation during an HTTP request
+/// takes effect at the next checkpoint. Once CommitHead is allowed, the
+/// result must be reconciled rather than assuming cancellation rolled it back.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum WorkspaceTransferPhase {
+    CheckHead,
+    VerifyParent,
+    PrepareRemote,
+    UploadChunks,
+    PublishManifest,
+    VerifyCandidate,
+    CommitHead,
+    ConfirmPublished,
+    DownloadManifest,
+    DownloadFiles,
+    VerifyStage,
+}
+type TransferCheck<'a> = &'a dyn Fn(WorkspaceTransferPhase) -> Result<()>;
+fn allow_all(_: WorkspaceTransferPhase) -> Result<()> {
+    Ok(())
+}
+
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct WorkspaceSnapshotRef {
@@ -499,6 +521,7 @@ trait Remote {
         previous_tag: &str,
         previous: &[u8],
         data: &[u8],
+        check: TransferCheck<'_>,
     ) -> Result<()>;
 }
 impl Remote for DavClient {
@@ -542,7 +565,14 @@ impl Remote for DavClient {
         ensure!(confirmed == data, "workspace immutable object collision");
         Ok(())
     }
-    fn commit(&self, path: &[String], tag: &str, previous: &[u8], data: &[u8]) -> Result<()> {
+    fn commit(
+        &self,
+        path: &[String],
+        tag: &str,
+        previous: &[u8],
+        data: &[u8],
+        check: TransferCheck<'_>,
+    ) -> Result<()> {
         let names = strings(path);
         let lock = self.lock_pointer(&names)?;
         let result = (|| -> Result<()> {
@@ -555,6 +585,7 @@ impl Remote for DavClient {
                 current == previous && current_tag == tag,
                 "workspace synchronization conflict: HEAD changed; both candidates retained"
             );
+            check(WorkspaceTransferPhase::CommitHead)?;
             let response = self
                 .request(Method::PUT, &names)?
                 .header(IF_MATCH, HeaderValue::from_str(tag)?)
@@ -629,12 +660,16 @@ fn verify_files(
     remote: &impl Remote,
     m: &WorkspaceSnapshotManifest,
     mut output: impl FnMut(&str) -> Result<Box<dyn Write>>,
+    phase: WorkspaceTransferPhase,
+    check: TransferCheck<'_>,
 ) -> Result<()> {
     m.validate()?;
     for file in &m.files {
+        check(phase)?;
         let mut dst = output(&file.relative_path)?;
         let mut digest = Sha256::new();
         for chunk in &file.chunks {
+            check(phase)?;
             let bytes = get_chunk(remote, m.workspace_id, chunk)?;
             digest.update(&bytes);
             dst.write_all(&bytes)?;
@@ -650,9 +685,13 @@ fn verify_files(
 fn verify_manifest(
     remote: &impl Remote,
     pin: &WorkspaceSnapshotRef,
+    phase: WorkspaceTransferPhase,
+    check: TransferCheck<'_>,
 ) -> Result<WorkspaceSnapshotManifest> {
+    check(phase)?;
     let m = load_manifest(remote, pin)?;
-    verify_files(remote, &m, |_| Ok(Box::new(std::io::sink())))?;
+    verify_files(remote, &m, |_| Ok(Box::new(std::io::sink())), phase, check)?;
+    check(phase)?;
     Ok(m)
 }
 fn same_inventory(a: &WorkspaceSnapshotManifest, b: &WorkspaceSnapshotManifest) -> bool {
@@ -677,6 +716,7 @@ fn publish(
     prepared: &PreparedWorkspaceSnapshot,
     expected: Option<&WorkspaceSnapshotRef>,
     approved: bool,
+    check: TransferCheck<'_>,
 ) -> Result<WorkspacePublication> {
     ensure!(
         approved,
@@ -693,10 +733,12 @@ fn publish(
         );
     }
     // Don't alter remote state before validating the exact expected HEAD.
+    check(WorkspaceTransferPhase::CheckHead)?;
     let initial = load_head(remote, workspace)?;
     if let Some(pin) = initial.as_ref().and_then(|(h, _, _)| h.snapshot.as_ref()) {
         if pin.revision_id == rev {
-            let manifest = verify_manifest(remote, pin)?;
+            let manifest =
+                verify_manifest(remote, pin, WorkspaceTransferPhase::ConfirmPublished, check)?;
             ensure!(
                 manifest.parent.as_ref() == expected
                     && same_inventory(&manifest, &prepared.manifest),
@@ -714,8 +756,12 @@ fn publish(
         initial.as_ref().and_then(|(h, _, _)| h.snapshot.as_ref()) == expected,
         "workspace synchronization conflict: expected predecessor differs"
     );
-    let previous = expected.map(|p| verify_manifest(remote, p)).transpose()?;
+    let previous = expected
+        .map(|p| verify_manifest(remote, p, WorkspaceTransferPhase::VerifyParent, check))
+        .transpose()?;
+    check(WorkspaceTransferPhase::PrepareRemote)?;
     remote.prepare_write(workspace, rev)?;
+    check(WorkspaceTransferPhase::PrepareRemote)?;
     let (head, head_bytes, tag) = match initial {
         Some(head) => head,
         None => {
@@ -739,6 +785,7 @@ fn publish(
     let mut reused_chunks = 0usize;
     let mut new_chunks = 0usize;
     for (i, file) in candidate.files.iter_mut().enumerate() {
+        check(WorkspaceTransferPhase::UploadChunks)?;
         let data = prepared.read_file(i, file)?;
         let old = old_files.get(file.relative_path.as_str());
         for (n, (chunk, bytes)) in file
@@ -747,6 +794,7 @@ fn publish(
             .zip(data.chunks(candidate.chunk_size))
             .enumerate()
         {
+            check(WorkspaceTransferPhase::UploadChunks)?;
             ensure!(
                 sha(bytes) == chunk.sha256 && bytes.len() as u64 == chunk.bytes,
                 "reviewed workspace spool chunk changed"
@@ -769,13 +817,19 @@ fn publish(
             }
         }
     }
+    check(WorkspaceTransferPhase::PublishManifest)?;
     let bytes = candidate.encode()?;
     let reference = candidate.reference(&bytes);
     remote.create(&at_manifest(&reference), &bytes)?;
     // Read back every candidate file/chunk, including reused chunks, before
     // touching HEAD. Interruption leaves previous HEAD and every byte intact.
     ensure!(
-        verify_manifest(remote, &reference)? == candidate,
+        verify_manifest(
+            remote,
+            &reference,
+            WorkspaceTransferPhase::VerifyCandidate,
+            check
+        )? == candidate,
         "workspace manifest changed"
     );
     remote.commit(
@@ -787,6 +841,7 @@ fn publish(
             workspace_id: workspace,
             snapshot: Some(reference.clone()),
         })?,
+        check,
     )?;
     Ok(WorkspacePublication {
         snapshot: reference,
@@ -918,16 +973,20 @@ fn restore(
     remote: &impl Remote,
     pin: &WorkspaceSnapshotRef,
     approved: bool,
+    check: TransferCheck<'_>,
 ) -> Result<StagedWorkspaceRestore> {
     ensure!(
         approved,
         "explicit workspace snapshot download approval required"
     );
+    check(WorkspaceTransferPhase::DownloadManifest)?;
     let m = load_manifest(remote, pin)?;
+    check(WorkspaceTransferPhase::DownloadFiles)?;
     let directory = tempfile::Builder::new()
         .prefix("litshop-workspace-restore-")
         .tempdir()?;
     for dir in &m.directories {
+        check(WorkspaceTransferPhase::DownloadFiles)?;
         // Do not accept already-existing names (including OS aliases).
         fs::create_dir(directory.path().join(dir))?;
     }
@@ -940,15 +999,23 @@ fn restore(
             self.0.sync_all()
         }
     }
-    verify_files(remote, &m, |path| {
-        Ok(Box::new(SyncFile(
-            OpenOptions::new()
-                .create_new(true)
-                .write(true)
-                .open(directory.path().join(path))?,
-        )))
-    })?;
+    verify_files(
+        remote,
+        &m,
+        |path| {
+            Ok(Box::new(SyncFile(
+                OpenOptions::new()
+                    .create_new(true)
+                    .write(true)
+                    .open(directory.path().join(path))?,
+            )))
+        },
+        WorkspaceTransferPhase::DownloadFiles,
+        check,
+    )?;
+    check(WorkspaceTransferPhase::VerifyStage)?;
     verify_staged_tree(directory.path(), &m)?;
+    check(WorkspaceTransferPhase::VerifyStage)?;
     Ok(StagedWorkspaceRestore {
         manifest: m,
         snapshot: pin.clone(),
@@ -956,6 +1023,18 @@ fn restore(
     })
 }
 impl DavClient {
+    /// Dedicated workspace endpoint, immutable owner-reviewed route, no
+    /// ambient proxy fallback and no network request during construction.
+    pub fn for_workspace(
+        base_url: &str,
+        username: Option<&str>,
+        password: Option<&str>,
+        route: &litshop_network::ResolvedRoute,
+    ) -> Result<Self> {
+        let (base, _) = Self::validated_endpoint(base_url, username, password)?;
+        let client = route.blocking_client_builder()?.build()?;
+        Ok(Self::from_validated(base, client, username, password))
+    }
     /// Explicit owner discovery of this workspace only. An absent HEAD is not
     /// a failure and must be distinguished from a corrupt/unreachable origin.
     pub fn workspace_snapshot_head(
@@ -988,7 +1067,7 @@ impl DavClient {
             self.plaintext.is_none(),
             "use a dedicated workspace WebDAV client"
         );
-        publish(self, prepared, expected, approved)
+        publish(self, prepared, expected, approved, &allow_all)
     }
     pub fn stage_workspace_restore(
         &self,
@@ -999,6 +1078,31 @@ impl DavClient {
             self.plaintext.is_none(),
             "use a dedicated workspace WebDAV client"
         );
-        restore(self, pin, approved)
+        restore(self, pin, approved, &allow_all)
+    }
+    pub fn publish_workspace_snapshot_guarded(
+        &self,
+        prepared: &PreparedWorkspaceSnapshot,
+        expected: Option<&WorkspaceSnapshotRef>,
+        approved: bool,
+        check: &dyn Fn(WorkspaceTransferPhase) -> Result<()>,
+    ) -> Result<WorkspacePublication> {
+        ensure!(
+            self.plaintext.is_none(),
+            "use a dedicated workspace WebDAV client"
+        );
+        publish(self, prepared, expected, approved, check)
+    }
+    pub fn stage_workspace_restore_guarded(
+        &self,
+        pin: &WorkspaceSnapshotRef,
+        approved: bool,
+        check: &dyn Fn(WorkspaceTransferPhase) -> Result<()>,
+    ) -> Result<StagedWorkspaceRestore> {
+        ensure!(
+            self.plaintext.is_none(),
+            "use a dedicated workspace WebDAV client"
+        );
+        restore(self, pin, approved, check)
     }
 }

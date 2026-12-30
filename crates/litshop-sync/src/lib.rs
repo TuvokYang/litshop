@@ -561,7 +561,7 @@ pub struct DavClient {
     plaintext: Option<PlaintextKey>,
 }
 impl DavClient {
-    pub fn new(base_url: &str, username: Option<&str>, password: Option<&str>) -> Result<Self> {
+    fn validated_endpoint(base_url:&str,username:Option<&str>,password:Option<&str>)->Result<(Url,bool)> {
         let base = Url::parse(base_url).context("invalid WebDAV URL")?;
         ensure!(
             base.query().is_none() && base.fragment().is_none(),
@@ -584,6 +584,10 @@ impl DavClient {
             username.is_some() == password.is_some(),
             "supply both username and password, or neither"
         );
+        Ok((base,local))
+    }
+    pub fn new(base_url: &str, username: Option<&str>, password: Option<&str>) -> Result<Self> {
+        let (base,local)=Self::validated_endpoint(base_url,username,password)?;
         let mut builder = Client::builder()
             .redirect(reqwest::redirect::Policy::none())
             .connect_timeout(Duration::from_secs(20))
@@ -592,7 +596,10 @@ impl DavClient {
             builder = builder.no_proxy();
         }
         let client = builder.build()?;
-        Ok(Self {
+        Ok(Self::from_validated(base,client,username,password))
+    }
+    fn from_validated(base:Url,client:Client,username:Option<&str>,password:Option<&str>)->Self {
+        Self {
             base,
             client,
             auth: username
@@ -601,7 +608,7 @@ impl DavClient {
             safe_write_verified: std::sync::Mutex::new(false),
             directory_chunk_adaptation:std::sync::Mutex::new(DirectoryChunkAdaptation::default()),
             plaintext: None,
-        })
+        }
     }
     /// Advisory per-client observations. A new client (including a new URL,
     /// mode, account, or reviewed configuration) starts with no hint; only a

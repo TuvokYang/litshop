@@ -8,6 +8,7 @@ edition = "2021"
 anyhow = "1"
 chacha20poly1305 = { version = "0.10", features = ["std"] }
 hex = "0.4"
+litshop-network = { path = "../litshop-network" }
 reqwest = { version = "0.12", default-features = false, features = ["blocking", "rustls-tls"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"

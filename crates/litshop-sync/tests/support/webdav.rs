@@ -524,7 +524,7 @@ fn handle_connection(mut socket: TcpStream, data: &Arc<Mutex<State>>) -> std::io
                 s.files.insert(path.into(), (body, tag));
                 *s.puts.entry(path.into()).or_default() += 1;
                 if path.contains("/revisions/")
-                    && path.ends_with("/manifest.enc")
+                    && (path.ends_with("/manifest.enc") || (path.starts_with("/litshop-workspaces-v1/") && path.ends_with("/manifest.json")))
                     && s.hold_manifest_ack
                 {
                     s.hold_manifest_ack = false;
