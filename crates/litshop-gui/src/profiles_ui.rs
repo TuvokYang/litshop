@@ -2,6 +2,7 @@
 //! Core writer, device identity, sync credentials, plugins and tool grants.
 //! Copy-migration and merge are reviewed snapshot operations, not SQLite moves.
 use super::*;
+use crate::design_system as ds;
 use litshop_core::{
     LibraryLocationConfig as Config, LibraryLocationProfile as Profile,
     MAX_LIBRARY_LOCATIONS as MAX_PROFILES, library_location_config_path as profile_path,
@@ -325,7 +326,7 @@ impl gpui::Render for StartupLibraryRecovery {
             .child(muted(crate::i18n::text("library.recovery.hint")))
             .child(div().flex().items_center().gap_2()
                 .child(div().flex_1().min_w_0().child(Input::new(&self.input).disabled(self.busy || picking)))
-                .children((!self.busy && !picking).then(|| button("library-recovery-browse", crate::i18n::action("library.transfer.browse"))
+                .children((!self.busy && !picking).then(|| ds::action("library-recovery-browse","folder",crate::i18n::action("library.transfer.browse"),false)
                     .on_click(cx.listener(|this, _, window, cx| {
                         let request = crate::file_picker::Request::folder().title(crate::i18n::text("library.recovery.title"));
                         if let Err(error) = crate::file_picker::request(request, window, cx, |this, result, window, cx| {
@@ -742,9 +743,11 @@ impl Workbench {
             if !busy {
                 row = row
                     .child(
-                        button(
+                        ds::action(
                             "library-transfer-browse",
+                            "folder",
                             crate::i18n::action("library.transfer.browse"),
+                            false,
                         )
                         .on_click(cx.listener(|this, _, window, cx| {
                             if let Err(e) = this.choose_library_transfer_path(window, cx) {

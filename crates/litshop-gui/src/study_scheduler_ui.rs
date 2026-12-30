@@ -373,7 +373,7 @@ impl SchedulerUi {
         }else{false}
     }
     fn apply_checklist(&mut self,root:&std::path::Path,expected_project:&ProjectSnapshot,schedule:u64,task:&StudyTask,edit:StudyTodoEdit)->Result<()>{
-        anyhow::ensure!(self.root.as_deref()==Some(root)&&self.project_generation==expected_project.generation,"Checklist review project changed");
+        anyhow::ensure!(self.root.as_deref()==Some(root)&&self.project_generation==expected_project.generation,"Progress review project changed");
         let project=self.assert_project()?;
         self.current_runner()?.apply_owner_todo(&project,expected_project,schedule,task,edit)?;
         self.refresh()
@@ -810,19 +810,19 @@ impl AgentWindow {
         self.task_attempt_dialog(tools,window,cx)
     }
     pub(super) fn open_checklist_dialog(&mut self,task_id:&str,operation:ChecklistOperation,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
-        anyhow::ensure!(!self.project_navigation_blocked()&&self.scheduler_ui.form.is_none()&&self.scheduler_ui.mutation.is_none(),"Checklist review unavailable");
+        anyhow::ensure!(!self.project_navigation_blocked()&&self.scheduler_ui.form.is_none()&&self.scheduler_ui.mutation.is_none(),"Progress review unavailable");
         let project=self.scheduler_ui.assert_project()?;
         let expected=project.snapshot()?;
         let root=project.root().to_owned();
         let dashboard=self.scheduler_ui.runner.as_ref().context("Schedule unavailable")?.dashboard()?;
         let task=dashboard.schedule.tasks.iter().find(|t|t.id==task_id).cloned().context("Task changed")?;
-        anyhow::ensure!(!matches!(task.status,TaskStatus::Invalidated|TaskStatus::Succeeded),"Completed task checklist is frozen; explicitly retry before editing");
+        anyhow::ensure!(!matches!(task.status,TaskStatus::Invalidated|TaskStatus::Succeeded),"Completed task progress is frozen; explicitly retry before editing");
         if let ChecklistOperation::Rename(item)|ChecklistOperation::Status(item,_)=&operation{
-            anyhow::ensure!(dashboard.todos.contains(item)&&item.task_id==task.id&&item.status!=TodoStatus::Invalidated,"Checklist item changed");
+            anyhow::ensure!(dashboard.todos.contains(item)&&item.task_id==task.id&&item.status!=TodoStatus::Invalidated,"Progress item changed");
         }
         let schedule=dashboard.schedule.revision;
         let initial=match &operation{ChecklistOperation::Rename(item)=>item.title.clone(),_=>String::new()};
-        owned_dialog::open(window,cx,DialogSpec::new("TODO",480.,340.).min_size(400.,300.),move|owner,w,cx|ChecklistDialog{
+        owned_dialog::open(window,cx,DialogSpec::new(i18n::text("study.progress.table"),480.,340.).min_size(400.,300.),move|owner,w,cx|ChecklistDialog{
             owner,root,project:expected,schedule,task,operation,
             text:cx.new(|cx|InputState::new(w,cx).placeholder(i18n::text("study.task.title")).default_value(initial)),
             reason:cx.new(|cx|InputState::new(w,cx).placeholder(i18n::text("study.task.reason"))),error:None,
@@ -1010,6 +1010,10 @@ impl AgentWindow {
                 test: false,
                 history: None,
                 workspace,
+                // Scheduled attempts use their own explicit grant form and
+                // reviewer. No ordinary conversation's automatic policy is
+                // inherited, even when both belong to the same project.
+                workspace_policy:litshop_plugins::approval_policy::WorkspaceAccessPolicy::legacy(),
                 public_search:None,
                 public_context:None,
                 mcp_selections:vec![],mcp_context:None,browser_share:None,browser_context:None,
@@ -1263,6 +1267,10 @@ impl AgentWindow {
                 .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(state.selected_task().map(|t|approval_visible(&t.title)).unwrap_or_default()))
                 .children(selected.is_some().then_some(menu)).child(settings))
+            .children(task_dashboard.as_ref().zip(state.selected_task()).map(|(d,t)|{
+                let stats=state.root.as_ref().map(|root|state.statistics_for(root)).unwrap_or_default();
+                super::study_project_ui::dashboard::render_task_prompt_header(t,d,stats.get(&t.id))
+            }))
             .children(task_dashboard.as_ref().map(|d|super::study_project_ui::dashboard::render_task_todo(
                 d,state.selected.as_deref(),state.todo_collapsed,state.selected_task().is_some_and(|t|!matches!(t.status,TaskStatus::Succeeded|TaskStatus::Invalidated)),state.root.as_ref().zip(state.project_id.as_ref()).map(|(root,id)|project_review::ProjectBinding{root:root.clone(),id:id.clone(),generation:state.project_generation,name:state.project_name.clone()}),cx,|this,cx| {this.scheduler_ui.todo_collapsed=!this.scheduler_ui.todo_collapsed;cx.notify();}
             )))

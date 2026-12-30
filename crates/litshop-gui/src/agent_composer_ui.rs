@@ -372,9 +372,9 @@ impl AgentWindow{
            })))
     }
     pub(super) fn render_context_picker(&self,c:&Conversation,enabled:bool,cx:&mut Context<Self>)->Div{
-        let id=c.id.clone();let weak=cx.weak_entity();
+        let id=c.id.clone();let weak=cx.weak_entity();let palette=session_controls::composer_palette(cx);
         let choices=self.project_ui.current_for_grant().map(|(_,s)|s.references.iter().filter_map(|r|r.current().map(|v|(r.id.clone(),v.literature.clone()))).take(40).collect::<Vec<_>>()).unwrap_or_default();
-        div().children((!enabled).then(||session_controls::composer_action("agent-context-disabled","at-sign",i18n::action("agent.add-source"),false,true))).children(enabled.then(||Button::new("agent-context-picker").ghost().small().w(px(34.)).h(px(34.)).child(ds::icon("at-sign",ds::INK,19.)).tooltip(i18n::text("agent.add-source"))
+        div().children((!enabled).then(||session_controls::composer_action_themed("agent-context-disabled","at-sign",i18n::action("agent.add-source"),false,true,cx))).children(enabled.then(||Button::new("agent-context-picker").ghost().small().w(px(34.)).h(px(34.)).child(ds::icon("at-sign",palette.ink,19.)).tooltip(i18n::text("agent.add-source"))
             .dropdown_menu(move|menu,_,_|{
                 let mut menu=menu.item(PopupMenuItem::new(i18n::text("agent.source")).on_click({let id=id.clone();let weak=weak.clone();move|_,_,cx|{let _=weak.update(cx,|this,cx|if this.active==id{if let Some(c)=this.conversations.get_mut(&id){c.source_open=!c.source_open;cx.notify();}});}}));
                 for (reference,meta) in &choices{
@@ -392,8 +392,8 @@ impl AgentWindow{
         let state=c.voice.state();
         let active=state!=VoiceState::Idle;
         let supported=!c.connected||self.manager.attachment_capabilities(&c.id).is_some_and(|caps|caps.audio);
-        session_controls::composer_action("agent-voice",if active{"stop"}else{"mic"},i18n::action(if active{"agent.voice.stop"}else if !supported{"agent.audio.unsupported"}else{"agent.voice.start"}),(editable&&supported||active)&&state!=VoiceState::Finalizing,true)
-            .when(active,|el|el.bg(rgb(ds::ACCENT_HOVER)))
+        session_controls::composer_action_themed("agent-voice",if active{"stop"}else{"mic"},i18n::action(if active{"agent.voice.stop"}else if !supported{"agent.audio.unsupported"}else{"agent.voice.start"}),(editable&&supported||active)&&state!=VoiceState::Finalizing,true,cx)
+            .when(active,|el|el.bg(rgb(session_controls::composer_palette(cx).drop)))
             .on_click(cx.listener(|this,_,window,cx|{let r=this.toggle_voice(window,cx);this.report(r,cx);}))
     }
     fn import_recorded_audio(&mut self,id:&str,audio:agent_voice_ui::RecordedAudio,window:&mut Window,cx:&mut Context<Self>)->Result<()>{

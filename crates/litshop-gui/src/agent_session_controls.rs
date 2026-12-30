@@ -2,7 +2,8 @@
 //! are the only selectable values; labels and telemetry remain display data.
 use super::*;
 use gpui::WeakEntity;
-use gpui_component::{menu::PopupMenu,Disableable};
+use gpui_component::{menu::PopupMenu,Disableable,ActiveTheme};
+use super::agent_composer_palette::ComposerPalette;
 use litshop_plugins::acp_sessions::{AgentOptionView,SessionStatus};
 
 fn option_icon(category:Option<&str>)->&'static str{
@@ -58,25 +59,26 @@ fn choice_items(mut menu:PopupMenu,option:&AgentOptionView,id:&str,epoch:&str,re
 }
 // Toolbar controls have a transparent resting state; the composer shell is the only border.
 
-const COMPOSER_CONTROL_HOVER:u32=0xE2E6EA;
-const COMPOSER_CONTROL_ACTIVE:u32=0xD7DCE2;
 const COMPOSER_CONTROL_SIZE:f32=34.;
+pub(super) fn composer_palette(cx:&App)->ComposerPalette{ComposerPalette::for_dark(cx.theme().mode.is_dark())}
 fn flat_variant(cx:&App)->gpui_component::button::ButtonCustomVariant{
+    let palette=composer_palette(cx);
     gpui_component::button::ButtonCustomVariant::new(cx)
         .color(gpui::rgba(0x00000000).into()).border(gpui::rgba(0x00000000).into())
-        .foreground(rgb(ds::INK).into()).hover(rgb(COMPOSER_CONTROL_HOVER).into())
-        .active(rgb(COMPOSER_CONTROL_ACTIVE).into()).shadow(false)
+        .foreground(rgb(palette.ink).into()).hover(rgb(palette.hover).into())
+        .active(rgb(palette.active).into()).shadow(false)
 }
 fn flat_dropdown(id:impl Into<gpui::ElementId>,icon:&'static str,label:&str,tip:impl Into<SharedString>,enabled:bool,compact:bool,cx:&App)->Button{
+    let palette=composer_palette(cx);
     let button=Button::new(id).small().custom(flat_variant(cx)).rounded(px(6.))
         .h(px(COMPOSER_CONTROL_SIZE)).min_w(px(COMPOSER_CONTROL_SIZE)).px_2()
         .tooltip(tip).disabled(!enabled);
     // Explicit child foreground avoids the component's generic red hover
     // text. Narrow and wide controls have exactly one presentation.
     if compact{
-        button.w(px(COMPOSER_CONTROL_SIZE)).px_0().child(ds::icon(icon,if enabled{ds::INK}else{ds::MUTED},17.))
+        button.w(px(COMPOSER_CONTROL_SIZE)).px_0().child(ds::icon(icon,if enabled{palette.ink}else{palette.muted},17.))
     }else{
-        button.child(div().text_xs().text_color(rgb(if enabled{ds::INK}else{ds::MUTED})).child(label.to_owned()))
+        button.child(div().text_xs().text_color(rgb(if enabled{palette.ink}else{palette.muted})).child(label.to_owned()))
     }
 }
 fn append_config_submenus(mut menu:PopupMenu,options:&[AgentOptionView],session:&str,epoch:&str,revision:u64,weak:&WeakEntity<AgentWindow>,window:&mut Window,cx:&mut Context<PopupMenu>)->PopupMenu{
@@ -103,14 +105,14 @@ fn direct_control(option:&AgentOptionView,index:usize,status:&SessionStatus,enab
         append_config_submenus(menu,&additional,&id,&epoch,revision,&weak,window,cx)
     })
 }
-fn readonly_current(id:&'static str,icon:&'static str,label:&'static str,value:&str,compact:bool)->gpui::Stateful<Div>{
+fn readonly_current(id:&'static str,icon:&'static str,label:&'static str,value:&str,compact:bool,palette:ComposerPalette)->gpui::Stateful<Div>{
     let tip:SharedString=format!("{} · {}",i18n::text(label),approval_visible(value)).into();
     div().id(id).min_w_0().flex().items_center().gap_1()
         .h(px(COMPOSER_CONTROL_SIZE)).min_w(px(COMPOSER_CONTROL_SIZE)).px_2().justify_center().rounded(px(6.))
 
-        .text_xs().text_color(rgb(ds::MUTED))
+        .text_xs().text_color(rgb(palette.muted))
         .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
-        .children(compact.then(||ds::icon(icon,ds::MUTED,15.)))
+        .children(compact.then(||ds::icon(icon,palette.muted,15.)))
         .children((!compact).then(||preview(value,16)))
 }
 /// Narrow uses only icons; wide uses only compact localized text. The
@@ -120,17 +122,23 @@ pub(super) fn composer_is_compact(viewport:f32,embedded:bool,floating:bool,sideb
     (viewport-if embedded{64.}else{0.}-sidebar-48.).min(super::CHAT_COLUMN_WIDTH)<600.
 }
 pub(super) fn composer_action(id:impl Into<gpui::ElementId>,icon:&'static str,label:i18n::ActionText,enabled:bool,compact:bool)->gpui::Stateful<Div>{
+    action_with_palette(id,icon,label,enabled,compact,ComposerPalette::for_dark(false))
+}
+pub(super) fn composer_action_themed(id:impl Into<gpui::ElementId>,icon:&'static str,label:i18n::ActionText,enabled:bool,compact:bool,cx:&App)->gpui::Stateful<Div>{
+    action_with_palette(id,icon,label,enabled,compact,composer_palette(cx))
+}
+fn action_with_palette(id:impl Into<gpui::ElementId>,icon:&'static str,label:i18n::ActionText,enabled:bool,compact:bool,palette:ComposerPalette)->gpui::Stateful<Div>{
     let tip=label.full;
     let control=div().id(id).h(px(COMPOSER_CONTROL_SIZE)).min_w(px(COMPOSER_CONTROL_SIZE)).flex_shrink_0().px_2().flex().items_center().justify_center().rounded(px(6.))
 
-        .text_xs().text_color(rgb(if enabled{ds::INK}else{ds::MUTED}))
+        .text_xs().text_color(rgb(if enabled{palette.ink}else{palette.muted}))
         .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
-        .children(compact.then(||ds::icon(icon,if enabled{ds::INK}else{ds::MUTED},17.)))
+        .children(compact.then(||ds::icon(icon,if enabled{palette.ink}else{palette.muted},17.)))
         .children((!compact).then_some(label.label));
-    if enabled{control.cursor_pointer().tab_index(0).hover(|s|s.bg(rgb(COMPOSER_CONTROL_HOVER))).active(|s|s.bg(rgb(COMPOSER_CONTROL_ACTIVE))).focus(|s|s.bg(rgb(COMPOSER_CONTROL_HOVER)))}else{control}
+    if enabled{control.cursor_pointer().tab_index(0).hover(move|s|s.bg(rgb(palette.hover))).active(move|s|s.bg(rgb(palette.active))).focus(move|s|s.bg(rgb(palette.hover)))}else{control}
 }
-pub(super) fn composer_profile(name:&str,compact:bool)->gpui::Stateful<Div>{
-    readonly_current("live-acp-profile","plug","agent.config",name,compact)
+pub(super) fn composer_profile(name:&str,compact:bool,cx:&App)->gpui::Stateful<Div>{
+    readonly_current("live-acp-profile","plug","agent.config",name,compact,composer_palette(cx))
 }
 fn context_ratio(used:Option<u64>,size:Option<u64>)->Option<f32>{
     match (used,size){(Some(used),Some(size)) if size>0=>Some((used as f64/size as f64).clamp(0.,1.) as f32),_=>None}
@@ -206,21 +214,21 @@ impl UsageDisplay{
     }
     fn render(&self,_compact:bool,session:String,cx:&mut Context<AgentWindow>)->impl IntoElement{
         let ratio=context_ratio(self.context_used,self.context_size);
-        let detail=self.clone();
+        let detail=self.clone();let palette=composer_palette(cx);
         let trigger=Button::new("live-acp-usage").small().custom(flat_variant(cx)).rounded(px(COMPOSER_CONTROL_SIZE/2.))
-            .size(px(COMPOSER_CONTROL_SIZE)).px_0().tooltip(i18n::text("agent.live.context")).child(context_ring(ratio,22.));
+            .size(px(COMPOSER_CONTROL_SIZE)).px_0().tooltip(i18n::text("agent.live.context")).child(context_ring(ratio,22.,palette));
         // Read-only, same-window anchored popup. Component supplies Escape,
         // click-outside and focus restoration; no Back or close button.
         gpui_component::popover::Popover::new(SharedString::from(format!("live-acp-context-{session}")))
             .anchor(gpui::Corner::BottomRight).trigger(trigger).appearance(true).overlay_closable(true)
-            .content(move|_,_,_|context_detail(&detail))
+            .content(move|_,_,_|context_detail(&detail,palette))
     }
 
 }
 /// A neutral full circle when capacity is unknown. A reported zero is an
 /// empty track; a reported usage above capacity is visually full but its
 /// exact numeric overrun remains visible in the details.
-fn context_ring(ratio:Option<f32>,size:f32)->impl IntoElement{
+fn context_ring(ratio:Option<f32>,size:f32,palette:ComposerPalette)->impl IntoElement{
     gpui::canvas(|_,_,_|(),move|bounds,_,window,_|{
         let center=(f32::from(bounds.origin.x)+f32::from(bounds.size.width)/2.,f32::from(bounds.origin.y)+f32::from(bounds.size.height)/2.);
         let radius=(size/2.-2.).max(1.);
@@ -235,26 +243,26 @@ fn context_ring(ratio:Option<f32>,size:f32)->impl IntoElement{
             }
             if let Ok(path)=path.build(){window.paint_path(path,rgb(color));}
         };
-        draw(window,1.,if ratio.is_none(){0xA3A3A3}else{0xD5D9E0});
-        if let Some(r)=ratio{draw(window,r,if r>=0.9{0xB45309}else{ds::ACCENT});}
+        draw(window,1.,if ratio.is_none(){palette.unknown}else{palette.track});
+        if let Some(r)=ratio{draw(window,r,if r>=0.9{palette.warning}else{palette.focus});}
     }).size(px(size)).flex_shrink_0()
 }
-fn context_detail(d:&UsageDisplay)->Div{
+fn context_detail(d:&UsageDisplay,palette:ComposerPalette)->Div{
     let ratio=context_ratio(d.context_used,d.context_size);
     div().w(px(350.)).max_h(px(380.)).flex().flex_col().gap_2()
-        .child(div().flex().items_center().gap_3().child(context_ring(ratio,44.))
+        .child(div().flex().items_center().gap_3().child(context_ring(ratio,44.,palette))
             .child(div().flex().flex_col().gap_1()
                 .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(i18n::text("agent.live.context")))
                 .child(div().text_lg().child(format!("{} / {}",display_number(d.context_used),display_number(d.context_size))))))
         .child(div().id("live-acp-context-detail").max_h(px(310.)).overflow_y_scroll().flex().flex_col().gap_1()
             .children(d.breakdown.iter().enumerate().map(|(index,(key,value))| {
                 let exact=value.map(|v|v.to_string()).unwrap_or_else(||i18n::text("agent.live.unreported").into());
-                div().id(("agent-context-category",index)).flex().items_center().gap_2().px_2().py_2().border_b_1().border_color(rgb(ds::LINE))
+                div().id(("agent-context-category",index)).flex().items_center().gap_2().px_2().py_2().border_b_1().border_color(rgb(palette.border))
                     .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(exact.clone()).build(window,cx))
                     .child(div().flex_1().text_sm().child(i18n::text(key)))
-                    .child(div().text_sm().text_color(rgb(if value.is_some(){ds::INK}else{ds::MUTED})).child(display_number(*value)))
+                    .child(div().text_sm().text_color(rgb(if value.is_some(){palette.ink}else{palette.muted})).child(display_number(*value)))
             }))
-            .children(d.details.iter().skip(1).cloned().map(|row|div().text_xs().px_2().py_1().border_b_1().border_color(rgb(ds::LINE)).child(row))))
+            .children(d.details.iter().skip(1).cloned().map(|row|div().text_xs().px_2().py_1().border_b_1().border_color(rgb(palette.border)).child(row))))
 }
 fn token_line(title:&str,counts:Option<&litshop_plugins::agent_telemetry::TokenUsage>)->String{
     let Some(counts)=counts else{return format!("{title}: {}",i18n::text("agent.live.unreported"));};
@@ -422,7 +430,7 @@ impl AgentWindow{
             (!other.is_empty()).then_some((s,other))
         });
         let Some((status,other))=fallback else{
-            return ds::chat_action("agent-config-open","settings",i18n::action("agent.config"),true).on_click(cx.listener(|this,_,window,cx|{
+            return composer_action_themed("agent-config-open","settings",i18n::action("agent.config"),true,true,cx).on_click(cx.listener(|this,_,window,cx|{
                 let result=this.open_settings(window,cx);this.report(result,cx);
             })).into_any_element();
         };
@@ -454,7 +462,7 @@ impl AgentWindow{
         let has_model=primary.iter().any(|(_,o)|o.category.as_deref()==Some("model"));
         let weak=cx.weak_entity();
         div().flex().min_w_0().items_center().gap_1()
-            .children((!has_model).then(||negotiated.current_model.as_ref().map(|v|readonly_current("live-acp-readonly-model","agent","agent.settings.model",v,compact))).flatten())
+            .children((!has_model).then(||negotiated.current_model.as_ref().map(|v|readonly_current("live-acp-readonly-model","agent","agent.settings.model",v,compact,composer_palette(cx)))).flatten())
             .children(primary.into_iter().enumerate().map(|(pos,(i,o))|direct_control(o,i,status,enabled,compact,weak.clone(),if pos==0{other.clone()}else{vec![]},cx)))
 
     }

@@ -22,16 +22,35 @@ impl AgentWindow {
     pub(super) fn render_workspace_policy(&self,c:&Conversation,editable:bool,cx:&mut Context<Self>)->Div{
         let id=c.id.clone();
         let policy=c.workspace_policy;
+        let palette=session_controls::composer_palette(cx);
         let enabled=editable&&c.owner_project.is_some()&&!c.prompt_draft.busy;
-        div().w_full().min_w_0().flex().items_center().flex_wrap().gap_3().px_2().py_1().rounded_md()
-            .bg(rgb(0xF7F7F8)).text_xs()
-            .child(div().text_color(rgb(ds::MUTED)).child(i18n::text("agent.permission.auto")))
+        let open=self.workspace_policy_open.as_ref()==Some(&id);
+        let weak=cx.weak_entity();let state_weak=weak.clone();let open_id=id.clone();
+        let trigger=Button::new("agent-composer-authorization").ghost().small().h(px(26.))
+            .child(div().flex().items_center().gap_1().text_xs().text_color(rgb(palette.muted))
+                .child(ds::icon("shield",palette.muted,14.))
+                .child(i18n::text("agent.permission.auto"))
+                .child(ds::icon(if open{"chevron-down"}else{"chevron-up"},palette.muted,14.)));
+        div().w_full().child(gpui_component::popover::Popover::new(SharedString::from(format!("agent-policy-{}",id)))
+            .trigger(trigger).anchor(gpui::Corner::BottomLeft).appearance(true).overlay_closable(true)
+            .open(open).on_open_change(move|next,_,cx|{let _=state_weak.update(cx,|this,cx|{
+                if this.active==open_id{this.workspace_policy_open=next.then(||open_id.clone());cx.notify();}
+            });})
+            .content(move|_,window,pcx|{
+                let width=(f32::from(window.viewport_size().width)-280.).clamp(240.,760.);
+                weak.update(pcx,|_,owner_cx|Self::workspace_policy_panel(id.clone(),policy,enabled,width,owner_cx))
+                    .unwrap_or_else(|_|div())
+            }))
+    }
+    fn workspace_policy_panel(id:String,policy:litshop_plugins::approval_policy::WorkspaceAccessPolicy,enabled:bool,width:f32,cx:&mut Context<Self>)->Div{
+        let palette=session_controls::composer_palette(cx);
+        div().w(px(width)).min_w_0().flex().flex_col().gap_2().px_2().py_1().text_xs()
             .children([true,false].into_iter().map(|inside|{
                 let flags=if inside{policy.inside}else{policy.outside};
                 let label=if inside{"agent.permission.inside"}else{"agent.permission.outside"};
                 let scope_tip:SharedString=i18n::text(if inside{"agent.permission.inside-tip"}else{"agent.permission.outside-tip"}).into();
                 div().flex().items_center().gap_2().flex_shrink_0()
-                   .child(div().id(SharedString::from(format!("agent-policy-scope-{inside}"))).text_color(rgb(ds::MUTED))
+                   .child(div().id(SharedString::from(format!("agent-policy-scope-{inside}"))).text_color(rgb(palette.muted))
                        .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(scope_tip.clone()).build(window,cx))
                        .child(i18n::text(label)))
                    .children([Permission::Read,Permission::Write,Permission::Execute].into_iter().map(|permission|{

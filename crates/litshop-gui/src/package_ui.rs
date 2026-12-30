@@ -827,7 +827,7 @@ impl PackageDialog {
                                     "package-path-browse",
                                     "folder",
                                     i18n::action("package-path-browse"),
-                                    true,
+                                    false,
                                 )
                                 .when(picker, |d| d.opacity(0.45))
                                 .on_click(cx.listener(
