@@ -76,6 +76,21 @@ fn review_fields(value:&serde_json::Value)->Vec<(String,Option<&'static str>,ser
         rows
     }else{vec![(String::new(),None,value.clone())]}
 }
+// Flatten exact proposal members into labelled fields, while preserving scalar
+// types, empty arrays/objects and reversible escapes for ambiguous strings.
+fn proposal_lines(value:&serde_json::Value,path:&str,out:&mut Vec<String>){
+    match value {
+        serde_json::Value::Object(m) if !m.is_empty()=>for(k,v)in m{
+            let key=if k.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'_')&&!k.is_empty(){k.clone()}else{exact_json(&serde_json::Value::String(k.clone()))};
+            proposal_lines(v,&if path.is_empty(){key}else{format!("{path} › {key}")},out);
+        },
+        serde_json::Value::Array(a) if !a.is_empty()=>for(i,v)in a.iter().enumerate(){proposal_lines(v,&format!("{path}[{}]",i+1),out);},
+        scalar=>{
+            let text=exact_json(scalar);
+            out.extend(lines(&if path.is_empty(){text}else{format!("{path}: {text}")},REVIEW_COLUMNS));
+        }
+    }
+}
 #[derive(Clone,Copy)]
 enum RowKind{Heading,Before,After,Data}
 struct ReviewRow {kind:RowKind,text:String}
@@ -85,11 +100,12 @@ impl ReviewDocument {
         let action=value["action"].as_str().context("native write review missing action")?.to_owned();
         let mut rows=Vec::new();let mut bytes=0usize;
         for (key,label,value) in review_fields(value){
-            let heading=label.map(crate::i18n::text).map(|l|format!("{} · {}",l,key))
+            let heading=label.map(crate::i18n::text).map(str::to_owned)
                 .unwrap_or_else(||exact_json(&serde_json::Value::String(key.clone())));
             let kind=match key.as_str(){"old"=>RowKind::Before,"new"=>RowKind::After,_=>RowKind::Heading};
+            let mut details=vec![];proposal_lines(&value,"",&mut details);
             for (kind,text) in lines(&heading,REVIEW_COLUMNS).into_iter().map(|line|(kind,line))
-                .chain(lines(&exact_json(&value),REVIEW_COLUMNS).into_iter().map(|line|(RowKind::Data,line))){
+                .chain(details.into_iter().map(|line|(RowKind::Data,line))){
                 bytes=bytes.saturating_add(text.len());anyhow::ensure!(bytes<=MAX_DOCUMENT_BYTES&&rows.len()<MAX_DOCUMENT_ROWS,"native review exceeds complete display budget");
                 rows.push(ReviewRow{kind,text});
             }

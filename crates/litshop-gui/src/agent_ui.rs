@@ -507,6 +507,7 @@ pub(super) struct AgentWindow{
     config_open:bool,
     form:ProfileForm,
     settings_page:SettingsPage,
+    tools_group_open:Option<tool_presentation::ToolGroup>,
     profile_search:Entity<InputState>,
     _profile_search_subscription:gpui::Subscription,
     profile_probes:BTreeMap<String,ProfileProbe>,
@@ -572,7 +573,7 @@ impl AgentWindow{
             #[cfg(target_os="linux")] verification:None,
             #[cfg(target_os="linux")] managed_root_form:None,catalog:catalog_ui::CatalogUi::default(),project_ui:study_project_ui::ProjectUi::default(),scheduler_ui:study_scheduler_ui::SchedulerUi::default(),registry,registry_error,
             conversations:BTreeMap::from([("1".into(),conversation)]),active:"1".into(),
-            next_id:2,config_open:explicit_settings,form,settings_page:SettingsPage::Connection,profile_search,_profile_search_subscription:profile_search_subscription,profile_probes:BTreeMap::new(),settings_notice:None,floating,embedded:false,caption_minimizable:!floating,sidebar_collapsed:floating,error:None,review:None,launch_review_job:None,auth_tx,auth_rx,auth_pending:VecDeque::new(),closing:Arc::new(AtomicBool::new(false)),reviewed_history:None,test_review:false,test_return:None,closing_conversations:BTreeSet::new()};
+            next_id:2,config_open:explicit_settings,form,settings_page:SettingsPage::Connection,tools_group_open:None,profile_search,_profile_search_subscription:profile_search_subscription,profile_probes:BTreeMap::new(),settings_notice:None,floating,embedded:false,caption_minimizable:!floating,sidebar_collapsed:floating,error:None,review:None,launch_review_job:None,auth_tx,auth_rx,auth_pending:VecDeque::new(),closing:Arc::new(AtomicBool::new(false)),reviewed_history:None,test_review:false,test_return:None,closing_conversations:BTreeSet::new()};
         this.catalog.opened();
         // Settings entry chooses a stable default/first record; no process starts.
         if let Some(p)=this.registry.profiles.iter().find(|p|Some(&p.id)==this.registry.default_id.as_ref()).or_else(||this.registry.profiles.first()).cloned(){
@@ -819,6 +820,9 @@ impl AgentWindow{
             data["lifecycle_control"]=serde_json::json!({"binding":binding,"transport":i18n::text(control_mode.key()),"tools":lifecycle_review_ui::definitions(),"prompt":prompt,"external_authority":false});
             Some(lifecycle_review_ui::LifecycleLaunch{binding,mode:control_mode,prompt})
         }else{None};
+        if lifecycle_launch.as_ref().is_some_and(|l|l.mode.xml()) {
+            data["xml_session_delivery"]=serde_json::json!(i18n::text("research.delivery.policy"));
+        }
         let reviewed_prompt=if let Some(l)=&lifecycle_launch{grant.as_ref().map(|_|l.prompt.clone())}else{grant.as_ref().map(|g|compose_research_prompt(mode,&g.definitions(),profile_prompt.as_deref())).transpose()?};
         if grant.is_none(){ if let Some(prompt)=&profile_prompt {data["profile_prompt"]=serde_json::json!(prompt);} }
         if !self.test_review&&self.reviewed_history.is_none()&&!p.config_choices.is_empty(){data["config_choices"]=serde_json::to_value(&p.config_choices)?;}
@@ -1256,6 +1260,7 @@ impl AgentWindow{
                     match update.event{
                         AcpEvent::AgentText{text}=>{if c.transcript_bytes().saturating_add(text.len())<=MAX_TRANSCRIPT_BYTES{c.response.push_str(&text);changed=true;}},
                         AcpEvent::NativeResearchTool{call_id,name,phase}=>{c.activity.native(c.messages.len(),call_id,name,phase);changed=true;},
+                        AcpEvent::NativeLifecycleReport{call_id,name,arguments}=>{c.activity.native_lifecycle(&call_id,&name,&arguments);changed=true;},
                         AcpEvent::NativeResearchReceipt{call_id,receipt}=>{c.activity.native_receipt(&call_id,receipt);changed=true;},
                         _=>{}
                     }
@@ -1336,6 +1341,27 @@ impl AgentWindow{
             if self.active==id{if let Some(previous)=self.test_return.take().filter(|p|self.conversations.contains_key(p)&&!self.closing_conversations.contains(p)){self.active=previous;}else if let Some(next)=self.conversations.keys().filter(|k|!self.closing_conversations.contains(*k)).min_by_key(|k|k.parse::<u64>().unwrap_or(u64::MAX)).cloned(){self.active=next;}}
             changed=true;
         }
+        // Execute/return only the closed subset covered by this active session's
+        // launch disclosure. A subsequent user-facing scope/confirmation remains
+        // mandatory for other tools. Never drive background or restored chats.
+        let automatic=self.conversations.get(&self.active).filter(|c|!c.busy&&c.connected&&c.local_history.is_none()&&c.research_mode.xml()&&c.research_lease.as_ref().is_some_and(|l|l.authorized())).and_then(|c|{
+            let card=c.active_xml_card.and_then(|i|c.activity.cards.get(i))?;
+            if card.origin!=Origin::Xml||!semantic_tool::covered(&card.name){return None;}
+            if let Some(p)=&c.xml_pending {return (card.phase==Phase::Pending&&card.id==p.call.id&&card.name==p.call.name).then(||(true,p.token.clone()));}
+            let r=c.xml_result.as_ref()?;
+            (card.phase==Phase::ReviewResult&&!card.limited).then(||(false,r.token.clone()))
+        });
+        if let Some((execute,token))=automatic {
+            let result=if execute{self.execute_xml(&token)}else{self.send_xml_result(&token)};
+            if result.is_err(){
+                if let Some(c)=self.conversations.get_mut(&self.active){
+                    if execute {c.xml_pending=None;c.xml_complete_candidate_turn=None;}else{c.xml_result=None;}
+                    c.activity.change(c.active_xml_card.take(),if execute{Phase::Denied}else{Phase::Withheld});
+                }
+                self.error=Some(i18n::text("research.call-failed").into());
+            }
+            changed=true;
+        }
         changed
     }
     fn execute_xml(&mut self,token:&ReviewToken)->Result<()> {
@@ -1352,9 +1378,7 @@ impl AgentWindow{
         let evidence_deadline=Instant::now()+Duration::from_secs(120);
         std::thread::Builder::new().name("lit-xml-tool".into()).spawn(move||{
             let result=(||{
-                let data=if call.name==litshop_plugins::evidence_note_write_wire::TOOL{
-                    lease.call_tool_owned_guarded(&call.name,&call.arguments,Arc::new(move||worker_gate.load(Ordering::Acquire)&&Instant::now()<evidence_deadline))?
-                }else{lease.call_tool(&call.name,&call.arguments)?};
+                let data=lease.call_tool_owned_guarded(&call.name,&call.arguments,Arc::new(move||worker_gate.load(Ordering::Acquire)&&Instant::now()<evidence_deadline))?;
                 let wire=litshop_plugins::research_xml::encode_tool_result(&call,&data)?;
                 Ok((wire,data))
             })();
@@ -1377,12 +1401,12 @@ impl AgentWindow{
     }
     fn render_xml(&self,cx:&mut Context<Self>)->Div{
         let c=&self.conversations[&self.active];
-        let mut panel=div().flex().flex_col().flex_1().min_w_0().min_h_0().gap_3().p_3();
+        let mut panel=div().id("research-xml-review").w_full().max_h(px(if self.floating{160.}else{240.})).overflow_y_scroll().flex().flex_col().min_w_0().gap_1().p_2();
         if let Some(p)=&c.xml_pending{
             let run=p.token.clone();let deny=p.token.clone();
-            panel=panel.child(heading(i18n::text("research.call-review")))
-                .child(muted(i18n::text("research.call-warning")))
-                .child(agent_review_view::render(&serde_json::json!({"tool":p.call.name,"id":p.call.id,"arguments":p.call.arguments}).to_string(),self.floating))
+            let title=tool_presentation::presentation(&p.call.name).map(|t|i18n::compact(t.label)).unwrap_or(i18n::compact("research.call-review"));
+            panel=panel.child(heading(title))
+                .child(semantic_tool::report(&p.call.name,&p.call.arguments).map(|r|r.render()).unwrap_or_else(||semantic_tool::values(&p.call.arguments)))
                 .child(div().flex().justify_end().gap_2()
                     .child(ds::action("research-deny","close",i18n::action("agent.deny"),true).on_click(cx.listener(move|this,_,_,cx|{
                         if let Some(c)=this.conversations.get_mut(&this.active){if c.xml_pending.as_ref().is_some_and(|p|same_review(&p.token,&deny)){c.xml_pending=None;c.xml_complete_candidate_turn=None;c.activity.change(c.active_xml_card.take(),Phase::Denied);}}cx.notify();
@@ -1394,7 +1418,7 @@ impl AgentWindow{
             let send=result.token.clone();let deny=result.token.clone();let toggle=result.token.clone();
             panel=panel.child(heading(i18n::text("research.result-review")))
                 .child(muted(i18n::text("research.result-warning")))
-                .child(agent_review_view::render(&if result.show_wire{serde_json::json!({"wire":result.wire})}else{serde_json::json!({"result":result.data})}.to_string(),self.floating))
+                .child(if result.show_wire{agent_review_view::value_view(&agent_review_view::exact_json(&serde_json::Value::String(result.wire.clone())),if self.floating{30}else{64})}else{semantic_tool::values(&result.data)})
                 .child(ds::action("research-wire-toggle","chevron-down",i18n::action("research.card.wire"),true).on_click(cx.listener(move|this,_,_,cx|{
                     if let Some(r)=this.conversations.get_mut(&this.active).and_then(|c|c.xml_result.as_mut()).filter(|r|same_review(&r.token,&toggle)){r.show_wire=!r.show_wire;}cx.notify();
                 })))
@@ -1412,7 +1436,7 @@ impl AgentWindow{
                     if this.active==id{let r=this.disconnect();this.report(r,cx);}
                 })));
         }
-        panel
+        div().w_full().child(panel)
     }
     fn render_auth(&self,cx:&mut Context<Self>)->Div{
         let request=&self.auth_pending[0];let token=request.token.clone();let deny_token=token.clone();
@@ -1633,7 +1657,8 @@ impl AgentWindow{
                    for (i,card) in c.activity.cards.iter().enumerate().filter(|(_,card)|card.anchor==index){
                        let id=c.id.clone();
                        let presentation=tool_presentation::presentation(&card.name);
-                       let title=presentation.map(|t|i18n::text(t.label).to_owned()).unwrap_or_else(||approval_visible(&card.name));
+                       let report=card.arguments.as_ref().and_then(|args|semantic_tool::report(&card.name,args));
+                       let title=report.as_ref().map(|r|i18n::compact(r.title).to_owned()).or_else(||presentation.map(|t|i18n::text(t.label).to_owned())).unwrap_or_else(||approval_visible(&card.name));
                        let (phase_icon,phase_color)=match card.phase{
                            Phase::Returned if card.receipt.as_ref().is_some_and(|r|r.tool_reported_error)=>("warning",0xB45309),
                            Phase::Returned|Phase::Committed=>("check",0x177245),
@@ -1662,10 +1687,12 @@ impl AgentWindow{
                                    .children(artifact))
                                .child(div().id(("research-card-phase",i)).flex_shrink_0().tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(i18n::text(phase_key)).build(window,cx))
                                    .child(ds::icon(phase_icon,phase_color,14.)))
-                               .child(ds::chat_action(("research-card-toggle",i),if card.expanded{"chevron-left"}else{"chevron-down"},i18n::action("research.card.details"),true).on_click(cx.listener(move|this,_,_,cx|{
+                               .children((report.is_none()&&(card.receipt.is_some()||card.arguments.is_some()||card.result.is_some()||card.limited)).then(||ds::chat_action(("research-card-toggle",i),if card.expanded{"chevron-left"}else{"chevron-down"},i18n::action("research.card.details"),true).on_click(cx.listener(move|this,_,_,cx|{
                                    if let Some(c)=this.conversations.get_mut(&id){if let Some(card)=c.activity.cards.get_mut(i){card.expanded=!card.expanded;}}cx.notify();
-                               }))));
-                       if let Some(receipt)=card.receipt.as_ref().filter(|_|card.expanded){
+                               })))));
+                       let lifecycle=report.is_some();
+                       if let Some(body)=report{row=row.child(body.render());}
+                       if let Some(receipt)=card.receipt.as_ref().filter(|_|card.expanded&&!lifecycle){
                            let size=if receipt.result_bytes<1024{format!("{} B",receipt.result_bytes)}else{format!("{:.1} KiB",receipt.result_bytes as f64/1024.)};
                            let mut summary=div().flex().flex_wrap().items_center().gap_3().pl(px(22.)).text_xs().text_color(rgb(MUTED))
                                 .child(format!("{} {}",i18n::compact("research.card.response-size"),size));
@@ -1679,13 +1706,10 @@ impl AgentWindow{
                            if receipt.committed==Some(true){summary=summary.child(i18n::compact("research.card.committed"));}
                            row=row.child(summary);
                        }
-                       if card.expanded{
-                           row=row.child(div().pl(px(22.)).flex().flex_col().gap_1()
-                               .child(muted(format!("{}: {}",i18n::compact("research.card.tool"),approval_visible(&card.name))))
-                               .child(muted(format!("{}: {}",i18n::compact("research.card.call-id"),card.id))));
-                           if card.origin==Origin::Native{row=row.child(muted(i18n::text("research.card.native-local-only")));}
+                       if card.expanded&&!lifecycle{
+
                            for (key,value) in [("research.card.arguments",&card.arguments),("research.card.result",&card.result)]{
-                               if let Some(value)=value{row=row.child(muted(i18n::compact(key))).child(agent_review_view::value_view(&agent_review_view::exact_json(value),if self.floating{30}else{70}));}
+                               if let Some(value)=value{row=row.child(muted(i18n::compact(key))).child(semantic_tool::values(value));}
                            }
                            if card.limited{row=row.child(muted(i18n::text("research.card.limited")));}
                        }
@@ -1697,6 +1721,7 @@ impl AgentWindow{
                .children((!c.response.is_empty()&&!c.research_mode.xml()).then(||message_row(false,c.response.clone())))))
           .child(div().w_full().flex_none().flex().flex_col().items_center().px_3().pb_3()
              .child(div().w_full().max_w(px(800.)).flex().flex_col().gap_1()
+               .children((c.xml_pending.is_some()||c.xml_result.is_some()).then(||self.render_xml(cx)))
                .children((!at_tail&&!empty).then(||div().w_full().flex().justify_end()
                    .child(ds::chat_action("agent-jump-latest","chevron-down",i18n::action("agent.latest"),true)
                      .on_click(cx.listener(|this,_,_,cx|{
@@ -1894,7 +1919,7 @@ impl Render for AgentWindow{
         let body=if project_visible{self.render_study_projects(cx)}else if !self.auth_pending.is_empty(){self.render_auth(cx)}else if let Some((_,_,text,token))=&self.review{self.render_review(text,token,cx)}
                  else if self.active_launch_review(){self.render_pending_launch_review(cx)}
                  else if self.config_open&&self.catalog.has_dialog(){self.render_catalog_dialog(cx)}
-                 else if self.config_open{self.render_config(f32::from(window.viewport_size().width)<760.,cx)}else if self.conversations.get(&self.active).is_some_and(|c|c.xml_pending.is_some()||c.xml_result.is_some()||c.xml_worker.is_some()){self.render_xml(cx)}else{
+                 else if self.config_open{self.render_config(f32::from(window.viewport_size().width)<760.,cx)}else{
                      #[cfg(target_os="linux")] {if self.managed_root_form.is_some(){self.render_managed_root(cx)}else if self.verification.is_some(){self.render_verification(cx)}else{self.render_chat(window,cx)}}
                      #[cfg(not(target_os="linux"))] {self.render_chat(window,cx)}
                  };
@@ -1931,6 +1956,8 @@ mod verification_view;
 mod settings_view;
 #[path="agent_catalog_ui.rs"]
 mod catalog_ui;
+#[path="agent_semantic_tool.rs"]
+mod semantic_tool;
 #[path="agent_review_view.rs"]
 mod agent_review_view;
 #[path="study_project_ui.rs"]
