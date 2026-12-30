@@ -1404,7 +1404,8 @@ impl AgentWindow{
         anyhow::ensure!(c.transcript_bytes().saturating_add(text.len())<=MAX_TRANSCRIPT_BYTES-512*1024,i18n::text("agent.history-limit"));
         let turn=self.manager.send_xml_continuation(&c.id,self.manager.status(&c.id).and_then(|s|s.completed_turn).context("XML turn no longer current")?,&text,i18n::text("research.sent-result").into(),true)?;
         c.xml_result=None;c.activity.change(c.active_xml_card.take(),Phase::Returned);
-        c.messages.push((true,i18n::text("research.sent-result").into()));
+        // The returned tool card already records delivery. Do not invent an
+        // extra human chat bubble for the transport continuation.
         c.turn=Some(turn);c.busy=true;c.response.clear();Ok(())
     }
     fn render_xml(&self,cx:&mut Context<Self>)->Div{

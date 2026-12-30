@@ -112,7 +112,39 @@ let last=snap.events.iter().rev().find_map(|e|match e{LifecycleEvent::Phase{repo
 #[derive(Clone)]pub(super) struct LifecycleLaunch{pub binding:LifecycleBinding,pub mode:ResearchMode,pub prompt:String}
 pub(super) fn definitions()->Vec<serde_json::Value>{let mut names=lifecycle_wire::TOOLS.to_vec();names.sort_unstable();names.into_iter().filter_map(lifecycle_wire::definition).collect()}
 
-fn receipt_rows(snapshot:LifecycleSnapshot)->Vec<String>{let exact=super::agent_review_view::exact_json(&serde_json::to_value(snapshot).unwrap_or(serde_json::Value::Null));let mut rows=Vec::new();for line in exact.split('\n'){let mut row=String::new();let mut width=0;for c in line.chars(){let next=if c.is_ascii(){1}else{2};if width+next>74&&!row.is_empty(){rows.push(std::mem::take(&mut row));width=0;}row.push(c);width+=next;}rows.push(row);}rows}
+fn receipt_rows(snapshot:LifecycleSnapshot)->Vec<String>{
+    // History presents the same human-readable content as a live report.
+    // These rows are never fed back into the agent or used for authorization.
+    let mut sections=vec![format!("{} · {}",i18n::compact("agent.chat"),literal(&snapshot.binding.conversation))];
+    if let Some(project)=&snapshot.binding.project{sections.push(format!("{} · {}",i18n::compact("agent.tool.study-project"),literal(project)));}
+    if let Some(task)=&snapshot.binding.task{sections.push(format!("{} · {}",i18n::compact("agent.tool.todo-task"),literal(task)));}
+    sections.push(literal(&snapshot.binding.attempt));
+    let mut questions=std::collections::BTreeMap::new();
+    for event in snapshot.events{
+        use LifecycleEvent::*;
+        let call=match event{
+            Completion{report}=>Some(("complete",serde_json::to_value(report))),
+            Phase{report}=>Some(("phase_report",serde_json::to_value(report))),
+            Question{review_id,request}=>{
+                questions.insert(review_id,request.options.clone());
+                Some(("ask_question",serde_json::to_value(request)))
+            }
+            Answer{review_id,answer}=>{
+                let body=match answer{
+                    OwnerAnswer::Text{text}=>text,
+                    OwnerAnswer::Option{id}=>questions.get(&review_id).and_then(|opts|opts.iter().find(|o|o.id==id)).map(|o|o.label.clone()).unwrap_or(id),
+                };
+                sections.push(format!("{} · {}",i18n::compact("lifecycle.answer"),literal(&body)));None
+            }
+            QuestionDenied{..}=>{sections.push(i18n::text("research.card.denied").into());None}
+            QuestionInterrupted{..}=>{sections.push(i18n::text("agent.cancelled").into());None}
+        };
+        if let Some(report)=call.and_then(|(n,v)|v.ok().and_then(|v|super::semantic_tool::report(n,&v))){
+            sections.push(i18n::compact(report.title).into());sections.push(report.body);sections.extend(report.lines);
+        }
+    }
+    sections.into_iter().flat_map(|s|crate::native_research_review::lines(&s,74)).collect()
+}
 struct HistoryDialog{rows:Vec<RetainedAttempt>,selected:Option<Vec<String>>,loading:Option<mpsc::Receiver<Result<Vec<String>>>>,notice:Option<&'static str>}
 impl HistoryDialog{
     fn read_receipt(&mut self,binding:LifecycleBinding,cx:&mut Context<Self>){if self.loading.is_some(){return;}let(tx,rx)=mpsc::sync_channel(1);if std::thread::Builder::new().name("lifecycle-receipt-read".into()).spawn(move||{let _=tx.send(LifecycleArchive::device_default().and_then(|a|a.inspect(&binding)).map(receipt_rows));}).is_err(){self.notice=Some("lifecycle.recovery.failed");cx.notify();return;}self.loading=Some(rx);self.notice=None;let executor=cx.background_executor().clone();cx.spawn(async move|weak,cx|loop{executor.timer(Duration::from_millis(80)).await;let result=weak.update(cx,|this,cx|{let Some(rx)=&this.loading else{return false;};match rx.try_recv(){Ok(Ok(s))=>{this.selected=Some(s);this.loading=None;cx.notify();false},Ok(Err(_))|Err(mpsc::TryRecvError::Disconnected)=>{this.notice=Some("lifecycle.recovery.failed");this.loading=None;cx.notify();false},Err(mpsc::TryRecvError::Empty)=>true}});if !matches!(result,Ok(true)){break;}}).detach();}
