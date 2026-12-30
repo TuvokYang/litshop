@@ -10675,7 +10675,7 @@
   "workspace.sync.state.retaining": {"compact": "保留", "full": "正在最终验证候选目录"},
   "workspace.sync.state.retained": {"compact": "已存", "full": "已保留候选目录，尚未绑定"},
   "study.task.owner-input": {"compact": "输入", "full": "暂存输入（未送达）"},
-  "study.task.owner-undelivered": {"compact": "未送达", "full": "已暂存在此任务收件箱，尚未发送给代理"},
+  "study.task.owner-undelivered": {"compact": "未发", "full": "已暂存在此任务收件箱，尚未发送给代理"},
   "study.task.retain-input": {"compact": "暂存", "full": "暂存本条输入；不向正在运行的代理注入消息"},
   "study.task.review-details": {"compact": "详情", "full": "精确任务与授权详情"},
   "study.task.review-summary": {"compact": "摘要", "full": "任务授权摘要"},
