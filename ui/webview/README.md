@@ -79,3 +79,35 @@ popups, or unreviewed external resources). A filename/HTML mime or installed
 extension does not establish that capability. Do not mount a script, HTML string,
 file URL or artifact iframe in this shared WebView. The isolated fixture tests
 intent dispatch only, and never opens a real file or runs artifact code.
+
+## Shared literature list and detail
+`library.html` / `library-index.js` is the production entry; it waits for a real
+host `library.snapshot`, never imports the fixture, and sends `library.ready`.
+`LibraryView` can also be mounted directly for detail-only mode beside an
+existing native tree. `library-preview.html` uses the same component with
+clearly labeled synthetic data and demonstrates intent routing only. No actual
+library is opened or modified.
+
+`LibraryItemSummary` and `LibraryItemDetail` follow existing typed RPC. Convert
+protobuf uint64 revision to its exact positive decimal string (never Number).
+Unwrap OptionalString values only when present. Read RPC supplies title, creators,
+DOI, publication, date, type, attachment/note/annotation counts. Metadata such
+as tags, collections, URL and abstract is only displayed when the actual
+writer-mode editable projection supplied those values. Counts >0 are passive
+icons, not fake child entries; per-child identities/content are not in this RPC.
+No author column is fabricated from list summaries. No links or absolute paths
+are opened by this component.
+
+The host uses a monotonic viewRevision (safe integer), selected exact item ID,
+and may omit the list in detail-only mode. Selection or paging is an intent,
+not optimistic selection or automatic remote search. The Add dropdown opens
+only for missing whitelisted fields of a writer-authorized detail with exact
+manifest SHA-256; existing fields can request Edit. The intent is a request for
+the existing native metadata review flow, not a mutation. `matchLibraryIntent`
+checks exact current view/item/revision/digest and presence/absence of the field.
+Host must independently re-fetch and compare the exact editable projection,
+use the existing metadata dialog for that field, preserve all other values,
+create a native operation ID and run the existing review/commit pipeline. The
+host alone can approve, commit, cancel or recover; never accept a model-supplied
+draft or silently treat an editing request as permission. Unsupported actions
+remain hidden. Labels are Chinese/English, and empty information is suppressed.

@@ -1,0 +1,39 @@
+/* Shared literature surface: existing gallery's compact list/inspector, with
+   no copied app shell/sidebar or synthetic column/attachment contents. */
+html,body{width:100%;height:100%;margin:0;overflow:hidden;background:var(--surface)}
+body{display:flex;flex-direction:column}
+#workspace{width:100%;min-width:0;min-height:0;flex:1;display:flex;flex-direction:column;padding:0;max-width:none}
+.fixture-mark{height:27px;flex:none;padding:4px 12px;font-size:12px;color:var(--muted);border-bottom:1px solid var(--line);background:var(--app)}
+.shared-library-view{width:100%;height:100%;min-width:0;min-height:0;display:grid;overflow:hidden;background:var(--surface);color:var(--ink)}
+.shared-library-view.list-detail{grid-template-columns:minmax(0,1fr) minmax(238px,36%)}
+.shared-library-view.list-detail:has(>.shared-library-list:only-child){grid-template-columns:1fr}
+.shared-library-view.detail-only{grid-template-columns:1fr}
+.shared-library-list{display:flex;flex-direction:column;min-height:0;min-width:0}
+.shared-library-list .lib-tools{flex:none}
+.shared-library-list .lib-tools .searchbox{width:min(100%,260px)}
+.shared-library-list .lib-tools input{min-width:0}
+.shared-library-list .lib-col{display:flex;flex:none}
+.shared-library-rows{min-height:0;overflow:auto;flex:1}
+.shared-library-list .lit-row{display:flex;gap:6px;padding:0 8px;width:100%;text-align:left;min-width:0;border-radius:0}
+.shared-library-list .lit-row:not(button){cursor:default}
+.shared-library-list .row-title{flex:1;min-width:0}
+.shared-library-list .library-title{white-space:nowrap;overflow:hidden;text-overflow:ellipsis}
+.shared-library-list .library-more{align-self:center;flex:none;margin:4px}
+.library-glyph{width:16px;height:16px;display:inline-block;vertical-align:middle;flex:none}
+:root[data-theme=dark] .shared-library-view .library-glyph,.shared-library-list .lit-row.selected .library-glyph{filter:invert(1)}
+.shared-library-view .shared-library-inspector{grid-column:auto;min-height:0;min-width:0;overflow:auto;background:var(--sidebar);padding:10px 12px;gap:8px;border-top:0;border-left:1px solid var(--line)}
+.shared-library-view.detail-only .shared-library-inspector{border-left:0}
+.library-inspector-head{display:flex;align-items:center;gap:6px;padding-bottom:6px;border-bottom:1px solid var(--line);font-size:13px;position:relative}
+.library-inspector-head .iconbtn{min-height:26px;height:26px;width:26px;padding:0}
+.library-add-menu .popup{right:0;left:auto;z-index:5;min-width:112px}
+.library-add-menu .popup button{display:flex;justify-content:flex-start;width:100%}
+.shared-library-inspector dl{display:grid;grid-template-columns:minmax(40px,max-content) minmax(0,1fr);gap:6px 8px;margin:0;font-size:12px}
+.shared-library-inspector dt{padding-top:2px}
+.library-field{display:flex;align-items:flex-start;gap:3px;min-width:0}
+.library-value{flex:1;min-width:0;overflow-wrap:anywhere;white-space:pre-wrap;line-height:1.5}
+.library-field .iconbtn{flex:none;width:22px;height:22px;min-height:22px;padding:0}
+.library-field .iconbtn .library-glyph{width:14px;height:14px}
+.library-counts{display:flex;gap:12px;flex-wrap:wrap;margin-top:4px}
+.library-count{display:inline-flex;align-items:center;gap:4px;color:var(--muted);font-size:12px;cursor:default}
+.library-count .library-glyph{width:14px;height:14px}
+@media(max-width:560px){.shared-library-view.list-detail{grid-template-columns:1fr;grid-template-rows:minmax(0,38%) minmax(0,1fr)}.shared-library-view.list-detail:has(>.shared-library-list:only-child){grid-template-rows:1fr}.shared-library-view.list-detail .shared-library-inspector{border-left:0;border-top:1px solid var(--line)}}

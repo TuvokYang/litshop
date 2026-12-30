@@ -63,5 +63,17 @@ try{
   assert.ok(read.content.includes('中断')&&read.content.includes('失效')&&read.content.includes('1/4')&&read.content.includes('（部分）')&&!read.composer&&!read.messages,JSON.stringify(read));
   await evaluate("document.querySelector('.projection-task-tree button').click()");assert.equal(await evaluate("window.testIntents[0].command.taskId"),'x');await capture('readonly-progress.png');
 
+  await call('Page.navigate',{url:base+'/library-preview.html'});await wait("document.querySelectorAll('.lit-row').length===3");
+  const lit=await evaluate("({fields:[...document.querySelectorAll('.shared-library-inspector dt')].map(e=>e.textContent),counts:document.querySelectorAll('.library-count').length,fixture:document.body.textContent.includes('合成测试数据')})");
+  assert.ok(lit.fixture&&lit.counts===3&&lit.fields.includes('DOI')&&!lit.fields.includes('URL')&&!lit.fields.includes('出版物'),JSON.stringify(lit));
+  await evaluate("document.querySelector('.library-add-menu>button').click()");await wait("!!document.querySelector('.library-add-menu [role=menuitem]')");
+  assert.ok(await evaluate("[...document.querySelectorAll('.library-add-menu [role=menuitem]')].some(e=>e.textContent==='URL')"));
+  await evaluate("[...document.querySelectorAll('.library-add-menu [role=menuitem]')].find(e=>e.textContent==='URL').click()");
+  await wait("document.querySelector('.fixture-mark').textContent.includes('仅收到审阅意图：url')");
+  assert.equal(await evaluate("[...document.querySelectorAll('.shared-library-inspector dt')].some(e=>e.textContent==='URL')"),false);
+  await evaluate("document.querySelectorAll('.lit-row')[1].click()");await wait("!document.querySelector('.library-add-menu')");
+  assert.equal(await evaluate("document.querySelectorAll('.library-count').length"),1);await capture('literature.png');
+  await call('Page.navigate',{url:base+'/library.html'});await wait("document.readyState==='complete' && document.title==='Litshop'");
+  assert.equal(await evaluate("document.querySelector('#workspace').childElementCount"),0);
   assert.ok(!errors.length,errors.join('\n'));console.log(JSON.stringify({desktop:bounds,overlay,narrow,productionEmpty:true,evidence},null,2));
 }finally{try{ws?.close()}catch{};browser?.kill();server.kill();await delay(500);if(evidence!==temporary)await rm(temporary,{recursive:true,force:true})}
