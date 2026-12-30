@@ -1,0 +1,195 @@
+//! Local organization only. A catalog row is not a remote session, permission,
+//! provider history proof or executable. Disk I/O never runs inside GPUI's render callback.
+use super::*;
+use litshop_research::agent_chat_catalog::{ChatBody, ChatCatalog, ChatPresence, ChatProject, ChatRecord};
+use litshop_research::study_project::StudyProject;
+use std::time::{Duration,Instant};
+
+fn project(p:&project_review::ProjectBinding)->ChatProject{
+    ChatProject{id:p.id.clone(),root:p.root.clone(),generation:p.generation}
+}
+fn bound(p:&ChatProject,current:&project_review::ProjectBinding)->bool{
+    p.id==current.id&&p.root==current.root
+}
+#[derive(Clone,PartialEq,Eq,Default)]
+struct Stamp { draft:String, count:usize, last_len:usize }
+impl Stamp {
+    fn from_body(body:&ChatBody)->Self{ Self{draft:body.draft.clone(),count:body.messages.len(),last_len:body.messages.last().map_or(0,|m|m.1.len())} }
+}
+struct Flight{rx:mpsc::Receiver<Result<(ChatRecord,Option<Arc<ChatPresence>>)>>,stamp:Stamp,destination:Option<project_review::ProjectBinding>}
+#[derive(Default)]
+pub(super) struct Filing {
+    saved:BTreeMap<String,ChatRecord>,
+    leases:BTreeMap<String,Arc<ChatPresence>>,
+    inflight:BTreeMap<String,Flight>,
+    snapshot:BTreeMap<String,Stamp>,
+    dirty:BTreeMap<String,Instant>,
+    failed:BTreeSet<String>,
+    listing:Option<(ChatProject,mpsc::Receiver<Result<Vec<ChatRecord>>>)>,
+    listed:Option<ChatProject>,
+    rows:Vec<ChatRecord>,
+    page:usize,
+}
+impl Filing {
+    pub(super) fn polling(&self)->bool{self.listing.is_some()||!self.inflight.is_empty()||!self.dirty.is_empty()}
+    fn frozen(&self,id:&str)->bool{self.failed.contains(id)||self.inflight.get(id).is_some_and(|f|f.destination.is_some())}
+    fn start(&mut self,id:&str,stamp:Stamp,dest:Option<project_review::ProjectBinding>,f:impl FnOnce()->Result<(ChatRecord,Option<Arc<ChatPresence>>)>+Send+'static)->Result<()>{
+        anyhow::ensure!(!self.inflight.contains_key(id),i18n::text("study.busy"));
+        let(tx,rx)=mpsc::sync_channel(1);
+        std::thread::Builder::new().name("research-chat-save".into()).spawn(move||{let _=tx.send(f());})?;
+        self.inflight.insert(id.to_owned(),Flight{rx,stamp,destination:dest});Ok(())
+    }
+    fn invalidate_list(&mut self){self.listed=None;}
+}
+fn stamp(c:&Conversation,cx:&App)->Stamp{
+    Stamp{draft:c.composer.read(cx).value().to_string(),count:c.messages.len(),last_len:c.messages.last().map_or(0,|m|m.1.len())}
+}
+fn body(c:&Conversation,marker:&Stamp)->ChatBody{
+    let title=c.messages.first().map(|_|conversation_title(c)).or_else(||marker.draft.split_whitespace().next().map(|t|t.chars().take(32).collect())).unwrap_or_else(||i18n::compact("agent.chat").to_string());
+    ChatBody{title,draft:marker.draft.clone(),messages:c.messages.clone()}
+}
+impl AgentWindow{
+    pub(super) fn update_filing(&mut self,window:&mut Window,cx:&mut Context<Self>){
+        if self.config_open{return;}
+        let mut done=Vec::new();
+        for (id,flight) in &self.chat_filing.inflight {
+            match flight.rx.try_recv(){Ok(result)=>done.push((id.clone(),result)),Err(mpsc::TryRecvError::Disconnected)=>done.push((id.clone(),Err(anyhow::anyhow!(i18n::text("study.worker-failed"))))),Err(mpsc::TryRecvError::Empty)=>{}}
+        }
+        for (id,result) in done{
+            let flight=self.chat_filing.inflight.remove(&id).unwrap();
+            match result{
+                Ok((row,lease))=>{
+                    if let Some(lease)=lease{self.chat_filing.leases.insert(id.clone(),lease);}if row.readonly{self.chat_filing.leases.remove(&id);}
+                    if let Some(target)=flight.destination{
+                        if let Some(c)=self.conversations.get_mut(&id){
+                            c.revoke_research();c.owner_project=Some(target.clone());c.catalog_readonly=row.readonly;
+                            c.project_binding=None;c.workspace_grant=false;c.research_mode=ResearchMode::None;c.research_scope=ResearchScopeChoice::Library;
+                            c.public_search=None;c.public_context=None;c.mcp_selections.clear();c.mcp_context=None;c.browser_share=None;c.browser_context=None;
+                            c.last_completed_normal_turn=None;
+                        }
+                        self.project_ui.reveal_sidebar_project(&target);
+                        self.chat_filing.invalidate_list();
+                    }
+                    self.chat_filing.snapshot.insert(id.clone(),flight.stamp);
+                    self.chat_filing.saved.insert(id,row);
+                },
+                Err(error)=>{ self.chat_filing.failed.insert(id);self.error=Some(format!("{error:#}")); }
+            }
+        }
+        let current=self.project_ui.current_binding();
+        if let Some((which,rx))=&self.chat_filing.listing{
+            let result=match rx.try_recv(){Ok(result)=>Some(result),Err(mpsc::TryRecvError::Disconnected)=>Some(Err(anyhow::anyhow!(i18n::text("study.worker-failed")))),Err(mpsc::TryRecvError::Empty)=>None};
+            if let Some(result)=result{
+                let matches=current.as_ref().is_some_and(|p|bound(which,p));
+                let which=which.clone();self.chat_filing.listing=None;
+                if matches{
+                    self.chat_filing.listed=Some(which);self.chat_filing.page=0;
+                    match result{Ok(rows)=>self.chat_filing.rows=rows,Err(e)=>{self.chat_filing.rows.clear();self.error=Some(format!("{e:#}"));}}
+                }
+            }
+        }
+        if let Some(current)=current{
+            let key=project(&current);
+            if self.chat_filing.listing.is_none()&&self.chat_filing.listed.as_ref()!=Some(&key){
+                let (tx,rx)=mpsc::sync_channel(1);let target=key.clone();
+                match std::thread::Builder::new().name("research-chat-list".into()).spawn(move||{let result=ChatCatalog::device().and_then(|db|db.list_project(&target));let _=tx.send(result);}) {
+                    Ok(_)=>self.chat_filing.listing=Some((key,rx)),Err(e)=>{self.chat_filing.listed=Some(key);self.error=Some(e.to_string());}
+                }
+            }
+        }
+        self.chat_filing.leases.retain(|id,_|self.conversations.contains_key(id));
+        self.chat_filing.saved.retain(|id,_|self.conversations.contains_key(id));
+        self.chat_filing.snapshot.retain(|id,_|self.conversations.contains_key(id));
+        self.chat_filing.dirty.retain(|id,_|self.conversations.contains_key(id));
+        let now=Instant::now();
+        for(id,c)in &self.conversations{
+            let Some(owner)=c.owner_project.as_ref()else{continue;};
+            if c.test_only||c.catalog_readonly||c.local_history.is_some()||self.chat_filing.failed.contains(id)||self.chat_filing.inflight.contains_key(id){continue;}
+            let marker=stamp(c,cx);
+            if self.chat_filing.snapshot.get(id)==Some(&marker){self.chat_filing.dirty.remove(id);continue;}
+            let saved=self.chat_filing.saved.get(id);
+            // Message history is flushed at each committed turn; only a typing
+            // burst is debounced. A queued snapshot never overwrites a newer edit.
+            if saved.is_some_and(|row|row.body.messages.len()==marker.count)
+                && now.duration_since(*self.chat_filing.dirty.entry(id.clone()).or_insert(now))<Duration::from_millis(300){continue;}
+            self.chat_filing.dirty.remove(id);
+            let existing=self.chat_filing.leases.get(id).cloned();let rev=saved.map(|r|r.revision);let p=project(owner);let payload=body(c,&marker);let key=id.clone();
+            if let Err(e)=self.chat_filing.start(id,marker,None,move||{
+                let mut db=ChatCatalog::device()?;
+                let lease=match existing{Some(lease)=>lease,None=>Arc::new(db.hold(&key)?)};
+                let row=if let Some(rev)=rev{db.save_held(&lease,rev,&payload)?}else{db.insert(&key,&p,&payload)?};
+                Ok((row,Some(lease)))
+            }){self.chat_filing.failed.insert(id.clone());self.error=Some(format!("{e:#}"));}
+        }
+        let _=window;
+    }
+    pub(super) fn move_chat_to_project(&mut self,id:&str,target:project_review::ProjectBinding)->Result<()>{
+        use litshop_plugins::acp_queue::QueueEntryState as Q;
+        anyhow::ensure!(self.conversation_navigation_enabled()&&!self.closing_conversations.contains(id)&&self.project_ui.contains_sidebar_project(&target),i18n::text("study.stale"));
+        let c=self.conversations.get(id).context(i18n::text("study.not-found"))?;
+        let queued=self.manager.queue_status(id).is_some_and(|q|q.entries.iter().any(|e|matches!(e.state,Q::Pending|Q::Retained|Q::Dispatching{..}|Q::Uncertain{..})));
+        anyhow::ensure!(!c.busy&&!c.connected&&!queued&&c.xml_worker.is_none()&&c.turn.is_none()&&!self.chat_filing.frozen(id)&&!self.chat_filing.dirty.contains_key(id)&&!self.chat_filing.inflight.contains_key(id),i18n::text("agent.chat.move-idle"));
+        let current=self.chat_filing.saved.get(id).cloned();
+        anyhow::ensure!(current.is_some()||c.local_history.is_some(),i18n::text("study.busy"));
+        let marker=current.as_ref().map(|r|Stamp::from_body(&r.body)).unwrap_or_default();
+        let payload=current.as_ref().map(|r|r.body.clone()).unwrap_or_else(||body(c,&marker));
+        let readonly=c.catalog_readonly||c.local_history.is_some()||c.profile_id.is_some()||!c.messages.is_empty();
+        let existing=self.chat_filing.leases.get(id).cloned();let to=project(&target);let library=self.library_root.clone();let key=id.to_owned();
+        self.chat_filing.start(id,marker,Some(target),move||{
+            let store=StudyProject::open(&to.root,&library)?;
+            let snapshot=store.snapshot()?;
+            anyhow::ensure!(snapshot.id==to.id&&snapshot.generation==to.generation,i18n::text("study.stale"));
+            let mut db=ChatCatalog::device()?;
+            let lease=match existing{Some(lease)=>lease,None=>Arc::new(db.hold(&key)?)};
+            let prior=if let Some(record)=current{record}else{
+                // Only a local read-only import may reach this path. A failed
+                // second step leaves an intact unowned record, never a live grant.
+                match db.get(&key)? {Some(r) if r.readonly&&r.project.is_none()&&r.body==payload=>r,Some(_)=>anyhow::bail!(i18n::text("study.stale")),None=>db.import_legacy(&key,&payload)?}
+            };
+            let row=db.associate_held(&lease,prior.revision,prior.project.as_ref(),&to,readonly,&payload)?;
+            Ok((row,Some(lease)))
+        })
+    }
+    pub(super) fn open_catalog_chat(&mut self,id:&str,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        let owner=self.project_ui.current_binding().context(i18n::text("study.choose"))?;
+        if self.conversations.contains_key(id){self.select_conversation(id);self.leave_project_view();return Ok(());}
+        anyhow::ensure!(self.conversations.len()<MAX_CONVERSATIONS,i18n::text("agent.limit"));
+        let row=self.chat_filing.rows.iter().find(|r|r.id==id&&r.project.as_ref().is_some_and(|p|bound(p,&owner))).cloned().context(i18n::text("study.stale"))?;
+        let mut c=Conversation::new(id.to_owned(),"",window,cx);
+        let p=row.project.as_ref().context(i18n::text("study.stale"))?;
+        c.owner_project=Some(project_review::ProjectBinding{generation:p.generation,..owner});
+        c.messages=row.body.messages.clone();c.catalog_readonly=row.readonly||!c.messages.is_empty();
+        c.composer.update(cx,|s,cx|s.set_value(row.body.draft.clone(),window,cx));
+        let marker=Stamp::from_body(&row.body);
+        if !c.catalog_readonly {
+            let key=id.to_owned();let rev=row.revision;
+            self.chat_filing.start(id,marker.clone(),None,move||{
+                let db=ChatCatalog::device()?;let lease=Arc::new(db.hold(&key)?);
+                let latest=db.get(&key)?.filter(|r|r.revision==rev).context(i18n::text("study.stale"))?;
+                Ok((latest,Some(lease)))
+            })?;
+        }
+        self.chat_filing.snapshot.insert(id.to_owned(),marker);
+        self.chat_filing.saved.insert(id.to_owned(),row);self.conversations.insert(id.to_owned(),c);
+        self.select_conversation(id);self.leave_project_view();Ok(())
+    }
+    pub(super) fn render_stored_chat_rows(&self,root:&Path,id:&str,cx:&mut Context<Self>)->Div{
+        let matches=|r:&&ChatRecord|r.project.as_ref().is_some_and(|p|p.root==root&&p.id==id)&&!self.conversations.contains_key(&r.id);
+        let count=self.chat_filing.rows.iter().filter(matches).count();
+        let page=self.chat_filing.page.min(count.saturating_sub(1)/16);
+        let mut rows=div().w_full().min_w_0().flex().flex_col();
+        for record in self.chat_filing.rows.iter().filter(matches).skip(page*16).take(16){
+            let key=record.id.clone();let label=approval_visible(&record.body.title);
+            rows=rows.child(div().id(SharedString::from(format!("archived-chat-{key}"))).tab_index(0).h(px(26.)).flex().items_center().gap_1().px_1().min_w_0().rounded_sm().cursor_pointer()
+                .hover(|s|s.bg(rgb(ds::HOVER))).child(ds::icon("chat",ds::MUTED,14.)).child(div().min_w_0().truncate().text_sm().child(label))
+                .on_click(cx.listener(move|this,_,window,cx|{let r=this.open_catalog_chat(&key,window,cx);this.report(r,cx);})));
+        }
+        if count>16{rows=rows.child(div().flex().items_center()
+            .children((page>0).then(||ds::chat_action("chat-archive-prev","chevron-left",i18n::action("agent.history-view"),true).on_click(cx.listener(move|this,_,_,cx|{this.chat_filing.page=page-1;cx.notify();}))))
+            .children(((page+1)*16<count).then(||ds::chat_action("chat-archive-next","chevron-right",i18n::action("agent.history-view"),true).on_click(cx.listener(move|this,_,_,cx|{this.chat_filing.page=page+1;cx.notify();})))));}
+        rows
+    }
+    pub(super) fn writable_chat(&self,c:&Conversation)->bool{
+        !c.catalog_readonly&&c.local_history.is_none()&&self.chat_filing.leases.contains_key(&c.id)&&!self.chat_filing.frozen(&c.id)
+    }
+}

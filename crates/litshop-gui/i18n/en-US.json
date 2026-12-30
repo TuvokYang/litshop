@@ -9961,6 +9961,14 @@
     "compact": "Turn",
     "full": "Turn"
   },
+  "agent.history.project-cwd": {
+    "compact": "Folder",
+    "full": "Research agents use a temporary or verified managed folder. Remove the fixed working folder from this profile."
+  },
+  "agent.chat.move-idle": {
+    "compact": "Wait",
+    "full": "Disconnect the agent and finish or remove pending input before moving this conversation."
+  },
   "agent.history.project-readonly": {
     "compact": "Read-only",
     "full": "This history does not belong to this research project. Open it read-only."
