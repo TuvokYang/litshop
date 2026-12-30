@@ -23,7 +23,7 @@ pub struct XmlToolCall {
 /// review workflows; the XML adapter does not grant additional privileges.
 pub const XML_LITERATURE_TOOLS: &[&str] = &[
     "search_library", "get_item", "get_verified_excerpt",
-    "get_attachment_info", "get_attachment_excerpt", "find_attachment_text", "verify_evidence_note", "read_pdf_region",
+    "get_attachment_info", "get_attachment_excerpt", "find_attachment_text", "verify_evidence_note", "read_pdf_region", "read_evidence_receipt_quote",
     "add_note", "add_evidence_note", "update_item", "update_tags", "add_item",
     "get_citation_metadata","export_bibliography",
     "list_item_children","update_note_text","update_annotation_comment","delete_item",
@@ -32,7 +32,7 @@ pub const XML_LITERATURE_TOOLS: &[&str] = &[
 /// exact names, and each call uses the same typed authority as ACP native.
 pub const XML_RESEARCH_TOOLS: &[&str] = &[
     "search_library", "get_item", "get_verified_excerpt",
-    "get_attachment_info", "get_attachment_excerpt", "find_attachment_text", "verify_evidence_note", "read_pdf_region",
+    "get_attachment_info", "get_attachment_excerpt", "find_attachment_text", "verify_evidence_note", "read_pdf_region", "read_evidence_receipt_quote",
     "add_note", "add_evidence_note", "update_item", "update_tags", "add_item",
     "get_study_project", "list_study_references", "get_study_reference",
     "list_workspace", "read_workspace_file", "create_workspace_directory",
@@ -192,6 +192,7 @@ pub fn parse_tool_call(response: &str, allowed: &[&str]) -> Result<Option<XmlToo
         "get_attachment_excerpt"=>&["id","expected_revision","attachment_id","version","sha256","segment","offset","length"],
         "find_attachment_text"=>crate::evidence_wire::KEYS,
         "verify_evidence_note"=>crate::evidence_receipt_wire::KEYS,
+        "read_evidence_receipt_quote"=>crate::evidence_quote_wire::KEYS,
         "read_pdf_region"=>crate::pdf_region_wire::KEYS,
         "add_note"=>&["id","expected_revision","text"],
         "add_evidence_note"=>crate::evidence_note_write_wire::KEYS,
@@ -223,6 +224,7 @@ pub fn parse_tool_call(response: &str, allowed: &[&str]) -> Result<Option<XmlToo
     if name==crate::pdf_region_wire::TOOL{crate::pdf_region_wire::parse(&arguments)?;}
     if name==crate::evidence_wire::TOOL{crate::evidence_wire::parse(&arguments)?;}
     if name==crate::evidence_note_write_wire::TOOL{crate::evidence_note_write_wire::parse(&arguments)?;ensure!(allowed.contains(&"get_verified_excerpt"),"XML evidence source read not approved");}
+    if name==crate::evidence_quote_wire::TOOL{crate::evidence_quote_wire::parse(&arguments)?;ensure!(allowed.contains(&crate::evidence_quote_wire::VERIFY_DEPENDENCY),"XML evidence verification not approved");}
     if name==crate::evidence_receipt_wire::TOOL{let args=crate::evidence_receipt_wire::parse(&arguments)?;ensure!(!args.include_attachments||allowed.contains(&"get_attachment_excerpt"),"XML evidence attachment check not approved");}
     if matches!(name, "get_attachment_info" | "get_attachment_excerpt") {
         validate_attachment_arguments(name, obj)?;

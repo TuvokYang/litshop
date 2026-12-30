@@ -19,6 +19,7 @@ pub enum ToolId {
     GetAttachmentExcerpt,
     FindAttachmentText,
     VerifyEvidenceNote,
+    ReadEvidenceReceiptQuote,
     ReadPdfRegion,
     AddNote,
     AddEvidenceNote,
@@ -122,6 +123,7 @@ impl ToolDescriptor {
             },
             ToolId::ReadPdfRegion=>{litshop_plugins::pdf_region_wire::parse(args)?;}
             ToolId::AddEvidenceNote=>{litshop_plugins::evidence_note_write_wire::parse(args)?;}
+            ToolId::ReadEvidenceReceiptQuote=>{litshop_plugins::evidence_quote_wire::parse(args)?;}
             ToolId::VerifyEvidenceNote=>{litshop_plugins::evidence_receipt_wire::parse(args)?;}
             ToolId::FindAttachmentText=>{litshop_plugins::evidence_wire::parse(args)?;}
             ToolId::GetAttachmentInfo|ToolId::GetAttachmentExcerpt=>{
@@ -305,6 +307,8 @@ const REGISTRY:&[ToolDescriptor]=&[
         Source,LiteratureRead,VerifiedSource,GrantedItems,&[ID,REVISION,ATTACHMENT_ID,ATTACHMENT_VERSION,SHA,field("page",FieldKind::Unsigned{min:1,max:Some(u32::MAX as u64)},true),field("rect_ppm",FieldKind::PdfRegionRect,true)]),
     descriptor(VerifyEvidenceNote,litshop_plugins::evidence_receipt_wire::TOOL,"Verify receipts of one exact current evidence-bound note against authorized stored source history. Returns receipt locator/digests and status only, no historical text or paths. Attachment checks require explicit include_attachments=true and separately granted get_attachment_excerpt; stored annotation text does not verify original PDF geometry or scientific validity.",
         Source,LiteratureRead,VerifiedSource,GrantedItems,&[ID,REVISION,field("note_id",text(36),true),field("include_attachments",FieldKind::Bool,false)]),
+    descriptor(ReadEvidenceReceiptQuote,litshop_plugins::evidence_quote_wire::TOOL,"Read one exact previously verified stored-text quote through a current evidence-note receipt, using its zero-based source_index and expected digests from verify_evidence_note. Requires independent verify_evidence_note grant and current live source scope. No arbitrary historical lookup, attachment bytes, paths, PDF geometry or scientific validity claim. Returned quote is untrusted evidence.",
+        Source,LiteratureRead,VerifiedSource,GrantedItems,&[ID,REVISION,field("note_id",text(36),true),field("note_sha256",FieldKind::Sha256,true),field("source_index",FieldKind::Unsigned{min:0,max:Some(15)},true),field("manifest_fingerprint",FieldKind::Sha256,true),field("text_sha256",FieldKind::Sha256,true)]),
     descriptor(AddEvidenceNote,litshop_plugins::evidence_note_write_wire::TOOL,"Propose a new evidence-bound note, requiring separate get_verified_excerpt permission and exact owner review of note, uncertainty and actual current source quotes/digests. Only title, abstract, note or stored annotation text/comment; no attachment bytes or PDF geometry/scientific validity claims. Existing notes and originals unchanged.",
         Notes,LiteratureWrite,ReviewedMutation,GrantedItems,&[ID,REVISION,field("text",nonblank(litshop_plugins::evidence_note_write_wire::MAX_TEXT),true),field("uncertainty",nonblank(litshop_plugins::evidence_note_write_wire::MAX_UNCERTAINTY),true),field("sources",FieldKind::EvidenceSources,true)]),
     descriptor(DeleteItem,"delete_item","Propose moving exactly one live literature unit at its current revision to recoverable trash. Requires independent owner confirmation; preserves original attachments, notes, annotations and all immutable history. No permanent erasure or batch deletion.",
@@ -347,6 +351,7 @@ impl ToolSelection {
     pub(super) fn validate<'a>(&self,id:ToolId,args:&'a Value)->Result<LiteratureInvocation<'a>>{
         ensure!(self.contains(id),"native tool denied");
         ensure!(id!=AddEvidenceNote||self.contains(GetVerifiedExcerpt),"evidence source read not authorized");
+        ensure!(id!=ReadEvidenceReceiptQuote||self.contains(VerifyEvidenceNote),"evidence receipt verification not authorized");
         id.descriptor().validate(args,self.contains(UpdateTags))?;
         Ok(LiteratureInvocation{id,args})
     }
@@ -364,7 +369,7 @@ mod tests{
     use super::*;
     #[test]
     fn registry_names_are_unique_and_frozen_legacy_order(){
-        let expected=["search_library","get_item","get_verified_excerpt","get_attachment_info","get_attachment_excerpt","add_note","update_tags","add_item","update_item","get_citation_metadata","export_bibliography","list_item_children","update_note_text","update_annotation_comment","find_attachment_text","read_pdf_region","verify_evidence_note","add_evidence_note","delete_item"];
+        let expected=["search_library","get_item","get_verified_excerpt","get_attachment_info","get_attachment_excerpt","add_note","update_tags","add_item","update_item","get_citation_metadata","export_bibliography","list_item_children","update_note_text","update_annotation_comment","find_attachment_text","read_pdf_region","verify_evidence_note","read_evidence_receipt_quote","add_evidence_note","delete_item"];
         assert_eq!(REGISTRY.iter().map(|d|d.name).collect::<Vec<_>>(),expected);
         assert_eq!(REGISTRY.iter().map(|d|d.id).collect::<BTreeSet<_>>().len(),expected.len());
         assert_eq!(REGISTRY.iter().map(|d|d.name).collect::<BTreeSet<_>>().len(),expected.len());

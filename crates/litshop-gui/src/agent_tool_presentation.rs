@@ -33,6 +33,7 @@ pub(super) const TOOLS:&[ToolPresentation]=&[
     tool!("get_attachment_excerpt",Source,"agent.tool.attachment-text","document"),
     tool!("read_pdf_region",Source,"agent.tool.pdf-region","search"),
     tool!("add_evidence_note",Literature,"agent.tool.evidence-add","note"),
+    tool!("read_evidence_receipt_quote",Source,"agent.tool.evidence-quote","quote"),
     tool!("verify_evidence_note",Source,"agent.tool.evidence-verify","check"),
     tool!("find_attachment_text",Source,"agent.tool.attachment-find","search"),
     tool!("complete",Research,"lifecycle.complete","check"),

@@ -912,6 +912,7 @@ impl AcpClient {
                 if name==crate::evidence_wire::TOOL{crate::evidence_wire::parse(args).map_err(|_|native_research_denied())?;}
                 if name==crate::pdf_region_wire::TOOL{crate::pdf_region_wire::parse(args).map_err(|_|native_research_denied())?;}
                 if name==crate::evidence_note_write_wire::TOOL{crate::evidence_note_write_wire::parse(args).map_err(|_|native_research_denied())?;if !native.names.contains("get_verified_excerpt"){return Err(native_research_denied());}}
+                if name==crate::evidence_quote_wire::TOOL{crate::evidence_quote_wire::parse(args).map_err(|_|native_research_denied())?;if !native.names.contains(crate::evidence_quote_wire::VERIFY_DEPENDENCY){return Err(native_research_denied());}}
                 if name==crate::evidence_receipt_wire::TOOL{crate::evidence_receipt_wire::parse(args).map_err(|_|native_research_denied())?;}
                 if crate::workspace_wire::is_workspace_tool(name) {
                     crate::workspace_wire::validate(name,args).map_err(|_|native_research_denied())?;

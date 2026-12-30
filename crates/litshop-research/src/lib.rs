@@ -26,6 +26,7 @@ use scope::{GrantedScope,EffectiveScope};
 mod attachment_source;
 mod evidence_search;
 mod evidence_receipt;
+mod evidence_quote;
 mod evidence_note_write;
 mod citation_tools;
 mod child_tools;
@@ -164,6 +165,7 @@ enum ReadWitness {
     AttachmentExcerpt(String,AgentAttachmentSnapshot),
     DeletedUnit(UnitManifest),
     EvidenceReceipt(evidence_receipt::EvidenceReceiptWitness),
+    EvidenceQuote(evidence_quote::EvidenceQuoteWitness),
     PdfRegion(attachment_source::PdfRegionSnapshot),
 }
 pub struct NativeResearchLease{authority:Arc<Authority>,defs:Vec<Value>,names:Vec<String>}
@@ -220,6 +222,7 @@ impl NativeResearchLease{
                     ReadWitness::AttachmentExcerpt(id,s)=>{scope.ensure_id(&id)?;revalidate_attachment_excerpt_guarded(&reader,&s,approved,keys,&current)?;}
                     ReadWitness::DeletedUnit(m)=>verify_deleted_receipt(&reader,&scope,&m)?,
                     ReadWitness::PdfRegion(w)=>{scope.ensure_id(w.unit_id())?;attachment_source::revalidate_pdf_region(&reader,&w,approved,keys,&current)?;}
+                    ReadWitness::EvidenceQuote(w)=>w.revalidate(&reader,scope.ids,scope.live_keys.as_ref(),&||current()&&turn_guard())?,
                     ReadWitness::EvidenceReceipt(w)=>w.revalidate(&reader,scope.ids,scope.live_keys.as_ref(),a.selection.contains(ToolId::GetAttachmentExcerpt))?,
                 }
             }
@@ -306,6 +309,14 @@ impl NativeResearchLease{
                 let (approved,keys)=scope.exact_params();
                 let witness=attachment_source::capture_pdf_region(&r,&args,approved,keys,&current)?;
                 Ok((serde_json::to_value(&witness)?,vec![],Some(ReadWitness::PdfRegion(witness))))
+            }
+            ToolId::ReadEvidenceReceiptQuote=>{
+                ensure!(a.selection.contains(ToolId::VerifyEvidenceNote),"independent evidence verification grant required");
+                let args=litshop_plugins::evidence_quote_wire::parse(args)?;
+                scope.ensure_id(&args.id)?;
+                let witness=evidence_quote::EvidenceQuoteWitness::capture(&r,args,scope.ids,scope.live_keys.as_ref(),&||current()&&turn_guard())?;
+                let result=witness.projection()?;
+                Ok((result,vec![],Some(ReadWitness::EvidenceQuote(witness))))
             }
             ToolId::VerifyEvidenceNote=>{
                 let args=litshop_plugins::evidence_receipt_wire::parse(args)?;

@@ -230,6 +230,10 @@ fn historical_text_digest(unit:&Path,m:&UnitManifest,s:&AgentSourceSelection)->R
         std::str::from_utf8(&excerpt)?;
         return Ok(hash(&excerpt));
     }
+    Ok(hash(historical_stored_excerpt(unit,m,s)?.as_bytes()))
+}
+fn historical_stored_excerpt(unit:&Path,m:&UnitManifest,s:&AgentSourceSelection)->Result<String>{
+    ensure!(s.length>0&&s.length<=MAX_QUOTE_BYTES,"historical quote budget");
     let body=match &s.locator{
         AgentSourceLocator::Title=>m.title.as_str(),
         AgentSourceLocator::Abstract=>m.metadata.abstract_text.as_deref().context("source unavailable")?,
@@ -254,7 +258,26 @@ fn historical_text_digest(unit:&Path,m:&UnitManifest,s:&AgentSourceSelection)->R
         _=>bail!("unsupported historical source"),
     };
     let start=usize::try_from(s.offset)?;let end=start.checked_add(s.length as usize).context("range overflow")?;
-    Ok(hash(body.get(start..end).context("invalid historical UTF8 boundary")?.as_bytes()))
+    Ok(body.get(start..end).context("invalid historical UTF8 boundary")?.to_owned())
+}
+fn receipt_history_valid(id:&str,revision:u64,receipt:&EvidenceNoteReceipt)->Result<()>{
+    let rev=receipt.sources.first().context("receipt empty")?.selection.revision;
+    if receipt.format_version==1{
+        ensure!(rev<revision&&receipt.sources.iter().all(|src|src.selection.unit_id==id&&src.selection.revision==rev),"invalid historical evidence selection");
+    }else{
+        ensure!(receipt.format_version==2&&receipt.sources.iter().any(|src|src.selection.unit_id!=id) &&
+            receipt.sources.iter().all(|src|src.selection.unit_id!=id||src.selection.revision<revision),"invalid historical evidence selection");
+    }
+    let total=receipt.sources.iter().try_fold(0u32,|n,r|n.checked_add(r.selection.length).context("range budget overflow"))?;
+    ensure!(total<=MAX_QUOTE_BYTES,"receipt aggregate range exceeds verification budget");
+    Ok(())
+}
+fn recorded_annotation_location(m:&UnitManifest,s:&AgentSourceSelection)->Result<Option<RecordedAnnotationLocation>>{
+    let AgentSourceLocator::Annotation{annotation_id,..}=&s.locator else{return Ok(None)};
+    let a=m.annotations.iter().find(|a|a.id==*annotation_id).context("annotation locator unavailable")?;
+    let attachment=m.attachments.iter().find(|original|original.id==a.attachment_id&&original.version==a.attachment_version).context("annotation attachment identity unavailable")?;
+    Ok(Some(RecordedAnnotationLocation{attachment_id:attachment.id.clone(),attachment_version:attachment.version,
+        attachment_sha256:attachment.sha256.clone(),page:a.page,timestamp_ms:a.timestamp_ms}))
 }
 impl LibraryReader{
     /// Receipt verification discovers source IDs from the target receipt, so
@@ -307,6 +330,67 @@ impl LibraryReader{
         let revision:u64=db.query_row("SELECT revision FROM items WHERE id=?1",[id],|r|r.get(0))?;
         self.evidence_scoped_load(&[(id.to_owned(),revision)],approved,keys)?.pop().context("source unavailable")
     }
+    /// Read precisely one stored-text quote addressed by a *current* evidence
+    /// note receipt, never by a caller supplied historical unit/revision.
+    /// Returns the verified excerpt, the currently live source revision and
+    /// fingerprint (late release witness), and recorded annotation location
+    /// if applicable. The owner must grant this separate content capability.
+    /// No attachment contents, unrelated history, uncertainty or paths.
+    pub fn read_evidence_receipt_quote_exact(
+        &self,id:&str,revision:u64,note_id:&str,note_sha:&str,source_index:usize,
+        expected_source_manifest:&str,expected_text_sha:&str,
+        approved:Option<&BTreeSet<String>>,keys:Option<&BTreeSet<String>>,
+        guard:&dyn Fn()->bool,
+    )->Result<(AgentSourceSnapshot,u64,String,Option<RecordedAnnotationLocation>)>{
+        ensure!(guard(),"evidence quote authority unavailable");
+        validate_id(note_id)?;
+        ensure!(digest_valid(note_sha)&&digest_valid(expected_source_manifest)&&digest_valid(expected_text_sha)&&source_index<MAX_RECEIPTS,"invalid evidence quote identity");
+        let current=self.evidence_scoped_load(&[(id.to_owned(),revision)],approved,keys)?.pop().context("evidence note unavailable")?;
+        let unit=self.root().join("units").join(id);checked_dir(self.root())?;checked_dir(&self.root().join("units"))?;checked_dir(&unit)?;
+        let note=current.notes.iter().find(|n|n.id==note_id).context("evidence note unavailable")?;
+        validate_receipt(note)?;
+        let receipt=note.evidence.as_ref().context("no current reviewed evidence receipt")?;
+        ensure!(note.sha256==note_sha&&receipt.reviewed_note_sha256==note_sha,"evidence note identity differs");
+        receipt_history_valid(id,revision,receipt)?;
+        let current_bytes=read_unit_bytes(&unit,&note.relative_path,2*1024*1024)?;
+        ensure!(current_bytes==note.text.as_bytes()&&hash(&current_bytes)==note.sha256,"current reviewed note digest differs");
+        let src=receipt.sources.get(source_index).context("evidence quote unavailable")?;
+        let selection=&src.selection;
+        // Scope is checked before a foreign historical manifest is opened.
+        // The same note receipt can point to a now-missing/deleted source;
+        // missing, denied and unverified never return a quote.
+        ensure!(guard(),"evidence quote authority unavailable");
+        let source_current=if selection.unit_id==id{current.clone()}else{self.evidence_current_source(&selection.unit_id,approved,keys)?};
+        ensure!(source_current.revision>=selection.revision,"evidence source unavailable");
+        ensure!(src.manifest_fingerprint==expected_source_manifest&&src.text_sha256==expected_text_sha,"evidence quote identity differs");
+        ensure!(!matches!(selection.locator,AgentSourceLocator::AttachmentUtf8{..}),"attachment quote not supported by this permission");
+        let mut witnesses=BTreeMap::from([(id.to_owned(),current.clone())]);
+        witnesses.insert(selection.unit_id.clone(),source_current.clone());
+        let expected=witnesses.iter().map(|(k,m)|(k.clone(),m.revision)).collect::<Vec<_>>();
+        let source_unit=self.root().join("units").join(&selection.unit_id);checked_dir(&source_unit)?;
+        let historical=||->Result<(UnitManifest,String)>{
+            ensure!(guard(),"evidence quote authority unavailable");
+            let m:UnitManifest=read_unit_json(&source_unit,&revision_path(selection.revision))?;
+            ensure!(m.id==selection.unit_id&&m.revision==selection.revision&&!m.deleted,"historical identity differs");
+            validate_manifest(&m)?;
+            ensure!(fingerprint(&m)?==src.manifest_fingerprint,"historical manifest differs");
+            let text=historical_stored_excerpt(&source_unit,&m,selection)?;
+            ensure!(hash(text.as_bytes())==src.text_sha256,"historical quote digest differs");
+            Ok((m,text))
+        };
+        let (historical_manifest,text)=historical()?;
+        // Re-prove the exact physical quote and both current manifests
+        // before disclosure; no extra unrelated receipt source is opened.
+        ensure!(historical()?==(historical_manifest.clone(),text.clone()),"historical quote changed");
+        let late=self.evidence_scoped_load(&expected,approved,keys)?;
+        ensure!(late.len()==witnesses.len()&&late.iter().all(|m|witnesses.get(&m.id)==Some(m)),"evidence note or current source changed");
+        ensure!(read_unit_bytes(&unit,&note.relative_path,2*1024*1024)?==current_bytes,"current note changed");
+        ensure!(guard(),"evidence quote authority unavailable");
+        let current_fingerprint=fingerprint(&source_current)?;
+        let location=recorded_annotation_location(&historical_manifest,selection)?;
+        Ok((AgentSourceSnapshot{selection:selection.clone(),manifest_fingerprint:src.manifest_fingerprint.clone(),text_sha256:src.text_sha256.clone(),text},source_current.revision,current_fingerprint,location))
+    }
+
     /// Verify only receipts of one exact currently authorized note, not
     /// arbitrary historical selections. No historical text or path leaves
     /// Core. The caller must separately recheck live authorization at release.
@@ -326,16 +410,7 @@ impl LibraryReader{
         let mut sources=Vec::new();let mut attachment_checks=0usize;
         // v1 receipts retain the original single-unit semantics. v2 external
         // references are claims about separate units; no source bytes are embedded.
-        let rev=receipt.sources.first().context("receipt empty")?.selection.revision;
-        if receipt.format_version==1{
-            ensure!(rev<revision&&receipt.sources.iter().all(|src|src.selection.unit_id==id&&src.selection.revision==rev),"invalid historical evidence selection");
-        }else{
-            ensure!(receipt.sources.iter().any(|src|src.selection.unit_id!=id) &&
-                receipt.sources.iter().all(|src|src.selection.unit_id!=id||src.selection.revision<revision),
-                "invalid historical evidence selection");
-        }
-        let total=receipt.sources.iter().try_fold(0u32,|n,r|n.checked_add(r.selection.length).context("range budget overflow"))?;
-        ensure!(total<=64*1024,"receipt aggregate range exceeds verification budget");
+        receipt_history_valid(id,revision,receipt)?;
         let mut current_sources=BTreeMap::<String,UnitManifest>::new();
         for src in &receipt.sources{
             let selection=&src.selection;
@@ -370,13 +445,7 @@ impl LibraryReader{
                 ensure!(historical_text_digest(&source_unit,&m,selection)?==src.text_sha256,"historical source digest differs");
                 let late:UnitManifest=read_unit_json(&source_unit,&revision_path(selection.revision))?;
                 ensure!(fingerprint(&late)?==src.manifest_fingerprint,"historical manifest changed");
-                let location=if let AgentSourceLocator::Annotation{annotation_id,..}=&selection.locator{
-                    let a=m.annotations.iter().find(|a|a.id==*annotation_id).context("annotation locator unavailable")?;
-                    let attachment=m.attachments.iter().find(|original|original.id==a.attachment_id&&original.version==a.attachment_version).context("annotation attachment identity unavailable")?;
-                    Some(RecordedAnnotationLocation{attachment_id:attachment.id.clone(),attachment_version:attachment.version,
-                        attachment_sha256:attachment.sha256.clone(),page:a.page,timestamp_ms:a.timestamp_ms})
-                }else{None};
-                Ok(location)
+                recorded_annotation_location(&m,selection)
             })();
             let status=if verified.is_ok(){"verified"}else{"unverified"};
             sources.push(EvidenceSourceCheck{receipt:Some(src.clone()),status:status.into(),recorded_annotation_location:verified.ok().flatten()});
@@ -610,6 +679,61 @@ mod tests {
         let added=lib.add_reviewed_evidence_note_guarded(&target,1,&fp,"Analysis",&[snapshot],"Uncertain",Some(&ids),None,false,&||true)?;
         assert_eq!(lib.load(&target)?.notes[0].id,added);
         assert_eq!(reader.verify_evidence_note_exact(&target,2,&added,Some(&ids),None,false,false)?.sources[0].status,"verified");
+        Ok(())
+    }
+
+    #[test]
+    fn one_retained_quote_current_scope_tamper_and_late_drift()->Result<()>{
+        use std::sync::atomic::{AtomicUsize,Ordering};
+        let tmp=tempfile::tempdir()?;let root=tmp.path().join("library");let mut lib=Library::open(&root)?;
+        let collection=lib.create_collection(0,"Approved",None)?;
+        let key=collection_membership_key(&collection)?;
+        let target=lib.create_with_metadata("Target",Metadata{collections:vec![key.clone()],..Default::default()})?;
+        let source=lib.create_with_metadata("Source",Metadata{collections:vec![key.clone()],..Default::default()})?;
+        let quoted="Original 甲乙 evidence";
+        lib.add_note(&source,&format!("PREFIX {quoted} SUFFIX"))?;
+        let source_before=lib.load(&source)?;
+        let source_note=source_before.notes[0].id.clone();
+        let selection=AgentSourceSelection{unit_id:source.clone(),revision:source_before.revision,locator:AgentSourceLocator::Note{note_id:source_note.clone()},offset:7,length:quoted.len() as u32};
+        let reader=LibraryReader::open(&root)?;
+        let snap=reader.capture_evidence_note_source_exact(&selection,None,None)?;
+        let fp=reader.evidence_target_fingerprint_exact(&target,1,None,None)?;
+        let note_id=lib.add_reviewed_evidence_note(&target,1,&fp,"Analysis",&[snap.clone()],"Uncertain",None,None,false)?;
+        let target_before=lib.load(&target)?;
+        let note_sha=target_before.notes[0].sha256.clone();
+        lib.update_note(&source,&source_note,"Current replacement")?;
+        let ids=BTreeSet::from([target.clone(),source.clone()]);let narrow=BTreeSet::from([target.clone()]);let keys=BTreeSet::from([key]);
+        let read=|approved,live_keys,guard:&dyn Fn()->bool|reader.read_evidence_receipt_quote_exact(&target,2,&note_id,&note_sha,0,&snap.manifest_fingerprint,&snap.text_sha256,approved,live_keys,guard);
+        let actual=read(Some(&ids),None,&||true)?;
+        assert_eq!(actual.0,snap);assert_eq!(actual.1,source_before.revision+1);
+        assert_eq!(actual,read(Some(&ids),Some(&keys),&||true)?);
+        assert!(read(Some(&narrow),None,&||true).is_err());
+        assert!(read(Some(&narrow),Some(&keys),&||true).is_err());
+        assert!(read(Some(&ids),None,&||false).is_err());
+        assert!(reader.read_evidence_receipt_quote_exact(&target,2,&note_id,&note_sha,1,&snap.manifest_fingerprint,&snap.text_sha256,None,None,&||true).is_err());
+        let packed=lib.unit_path(&source)?.join(unit_pack::UNIT_META_FILE);
+        let raw=fs::read(&packed)?;let mut damaged=raw.clone();let i=damaged.len()/2;damaged[i]^=1;
+        fs::write(&packed,damaged)?;assert!(read(Some(&ids),None,&||true).is_err());fs::write(&packed,raw)?;
+        assert_eq!(read(Some(&ids),None,&||true)?.0,snap);
+        // Inject a source edit only after the selected live source witness
+        // was captured, at the guard immediately before historical read.
+        let lib=std::sync::Mutex::new(lib);let checks=AtomicUsize::new(0);
+        let drift=||{
+            if checks.fetch_add(1,Ordering::SeqCst)==2{lib.lock().unwrap().add_note(&source,"Late independent owner revision").unwrap();}
+            true
+        };
+        assert!(read(Some(&ids),None,&drift).is_err(),"late current source revision must deny");
+        assert!(checks.load(Ordering::SeqCst)>=3);
+        let mut lib=lib.into_inner().unwrap();
+        assert_eq!(lib.load(&target)?,target_before);
+        let source_now=lib.load(&source)?;assert_eq!(source_now.revision,source_before.revision+2);
+        let source_rev=source_now.revision;
+        lib.set_collection_membership(&source,source_rev,&collection,false)?;
+        assert!(read(Some(&ids),Some(&keys),&||true).is_err());
+        assert!(read(Some(&ids),None,&||true).is_ok(),"selected-only independent current grant");
+        lib.delete(&source)?;
+        assert!(read(Some(&ids),None,&||true).is_err());
+        assert_eq!(target_before,lib.load(&target)?);
         Ok(())
     }
 
