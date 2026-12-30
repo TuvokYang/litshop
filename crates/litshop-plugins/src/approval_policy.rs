@@ -23,6 +23,30 @@ impl ApprovalPolicies{
     }}
     pub fn is_default(&self)->bool{*self==Self::default()}
 }
+/// Only an owner-visible preference. The serde/default value is LEGACY,
+/// never a new automatic grant. A new draft explicitly calls new_session().
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(default,deny_unknown_fields)]
+pub struct WorkspaceAccessFlags {pub read:bool,pub write:bool,pub execute:bool}
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(default,deny_unknown_fields)]
+pub struct WorkspaceAccessPolicy {pub inside:WorkspaceAccessFlags,pub outside:WorkspaceAccessFlags}
+impl WorkspaceAccessPolicy{
+    pub const fn legacy()->Self{Self{inside:WorkspaceAccessFlags{read:false,write:false,execute:false},outside:WorkspaceAccessFlags{read:false,write:false,execute:false}}}
+    pub const fn new_session()->Self{Self{inside:WorkspaceAccessFlags{read:true,write:true,execute:true},outside:WorkspaceAccessFlags{read:false,write:false,execute:false}}}
+    pub fn permits_inside_tool(self,name:&str)->bool{
+        // This is a presentation/route selector only. No authority, no
+        // filesystem path/prefix matching, no wildcard and no delete.
+        match name{
+            "list_workspace"|"read_workspace_file"|"list_workspace_transactions"|"verify_workspace_artifact"=>self.inside.read,
+            "write_workspace_file"=>self.inside.write,
+            _=>false,
+        }
+    }
+    pub fn may_auto_execute_inside(self,exact_live_scope:bool,mxc_isolation_verified:bool,network_required:bool,network_separately_authorized:bool)->bool{
+        self.inside.execute&&exact_live_scope&&mxc_isolation_verified&&(!network_required||network_separately_authorized)
+    }
+}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct ApprovalBinding{
     pub profile_id:String,pub profile_revision:u64,pub session_id:String,

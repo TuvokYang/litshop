@@ -616,7 +616,7 @@ impl Workbench {
         for (i,(label,entries)) in [
             (crate::i18n::text("text.file"),vec![(crate::i18n::text("text.new-literature-item"),0u8),(crate::i18n::text("text.import-literature-package"),1),(crate::i18n::text("text.export-literature-package"),2),(crate::i18n::text("text.import-from-zotero"),3),(crate::i18n::text("text.library-configuration"),4)]),
             (crate::i18n::text("text.edit"),vec![(crate::i18n::text("text.find"),5),(crate::i18n::text("text.advanced-search"),6),(crate::i18n::text("text.batch-edit"),7),(crate::i18n::text("duplicate.finder"),25),(crate::i18n::text("text.settings"),8)]),
-            (crate::i18n::text("text.view"),vec![(crate::i18n::text("text.library"),9),(crate::i18n::text("text.toggle-inspector"),10),(crate::i18n::text("text.more-default-columns"),11),(crate::i18n::text("text.toggle-reader-navigation"),12)]),
+            (crate::i18n::text("text.view"),vec![(crate::i18n::text("text.library"),9),(crate::i18n::text("result.title"),26),(crate::i18n::text("text.toggle-inspector"),10),(crate::i18n::text("text.more-default-columns"),11),(crate::i18n::text("text.toggle-reader-navigation"),12)]),
             (crate::i18n::text("text.tools"),vec![(crate::i18n::text("text.synchronization"),13),(crate::i18n::text("text.backup-and-recovery"),14),(crate::i18n::text("text.plugins"),15),(crate::i18n::text("text.mcp-authorization"),16),(crate::i18n::text("outmcp.connections"),24),(crate::i18n::text("text.citations"),17),(crate::i18n::text("text.literature-capture"),18),(crate::i18n::text("workspace.research"),22),(crate::i18n::text("agent.floating"),23),(crate::i18n::text("agent.config"),19),(crate::i18n::text("text.advanced-operations"),20)]),
             (crate::i18n::text("text.help"),vec![(crate::i18n::text("text.about-litshop"),21)]),
         ].into_iter().enumerate() {
@@ -652,6 +652,7 @@ impl Workbench {
                                 20=>this.open_operation(OperationKind::Advanced,window,cx),
                                 24=>crate::mcp_manager_ui::open_for(window,cx),
                                 25=>this.open_duplicate_finder(window,cx),
+                                26=>this.open_research_results(window,cx),
                                 _=>{MessageDialog::new().set_title("litshop").set_description("litshop").show();Ok(())},
                             };
                             if let Err(e)=result{this.report(Err(e),"");}
@@ -1580,19 +1581,19 @@ impl Workbench {
         div().w(px(36.)).flex_shrink_0().h_full().bg(rgb(ds::SIDEBAR)).border_l_1().border_color(rgb(ds::LINE)).flex().flex_col().items_center().gap_1().py_1()
             .child(ds::action("inspector-visibility","layout",crate::i18n::action("inspector-visibility"),false).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.right_open=!r.right_open;r.fit_pending=r.auto_fit;}else{this.desktop.inspector_visible=!this.desktop.inspector_visible;}cx.notify();})))
             .children([
-                (Inspector::Info,"info",crate::i18n::text("text-information"),0x327BD0),
-                (Inspector::Abstract,"document",crate::i18n::text("text.abstract"),0x6AA3D7),
-                (Inspector::Attachments,"attachment",crate::i18n::text("text.attachments"),0x58A775),
-                (Inspector::Notes,"note",crate::i18n::text("text-notes"),0xE5A23B),
-                (Inspector::Annotations,"highlight",crate::i18n::text("text-annotations"),0xC79B43),
-                (Inspector::Tags,"bookmark",crate::i18n::text("text.tags"),0xDC825A),
-                (Inspector::Related,"link",crate::i18n::text("text-related"),0xC89277),
-            ].into_iter().enumerate().map(|(i,(tab,icon,label,color))|{
+                (Inspector::Info,"info",crate::i18n::text("text-information")),
+                (Inspector::Abstract,"document",crate::i18n::text("text.abstract")),
+                (Inspector::Attachments,"attachment",crate::i18n::text("text.attachments")),
+                (Inspector::Notes,"note",crate::i18n::text("text-notes")),
+                (Inspector::Annotations,"highlight",crate::i18n::text("text-annotations")),
+                (Inspector::Tags,"bookmark",crate::i18n::text("text.tags")),
+                (Inspector::Related,"link",crate::i18n::text("text-related")),
+            ].into_iter().enumerate().map(|(i,(tab,icon,label))|{
                 div().id(("desktop-inspector-rail",i)).tab_index(0).size(px(30.)).flex().items_center().justify_center().cursor_pointer().rounded_sm()
                     .bg(rgb(if self.desktop.inspector==tab && self.reader.as_ref().map_or(self.desktop.inspector_visible,|r|r.right_open){ds::SELECTED}else{ds::SIDEBAR}))
                     .hover(|s|s.bg(rgb(ds::HOVER)))
                     .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(label).build(window,cx))
-                    .child(ds::icon(icon,color,18.))
+                    .child(ds::icon(icon,ds::MUTED,18.))
                     .on_click(cx.listener(move|this,_,_,cx|{this.desktop.inspector=tab;if let Some(r)=this.reader.as_mut(){r.right_open=true;}else{this.desktop.inspector_visible=true;}cx.notify();}))
             }))
     }

@@ -405,6 +405,22 @@ impl WorkspaceLease {
             bail!("secure workspace operations unavailable")
         }
     }
+    /// Owner-only copy for a reviewed workspace snapshot. The confined
+    /// read backend verifies the entire file under its normal lease gate.
+    /// Not exposed to ACP/native tools; their read limit remains unchanged.
+    pub(crate) fn snapshot_read_file(&self, path: &RelativePath) -> Result<WorkspaceRead> {
+        self.allow(self.rights.read)?;
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            self.inner.read(self, path, 0, MAX_FILE_BYTES as usize)
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        {
+            let _ = path;
+            bail!("secure workspace operations unavailable")
+        }
+    }
+
     /// Owner-only exact committed artifact read. The same confined handle
     /// backend verifies the durable transaction and, for a replacement, its
     /// retained original bytes. No history or host path is exposed to Agent.

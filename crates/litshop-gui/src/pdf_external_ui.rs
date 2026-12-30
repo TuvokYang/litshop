@@ -387,7 +387,7 @@ impl Render for SaveAnnotatedDialog {
                             "save-annotated-browse",
                             "folder",
                             crate::i18n::action("pdf.external.browse"),
-                            true,
+                            false,
                         )
                         .when(self.browsing, |d| d.opacity(0.4))
                         .on_click(cx.listener(|this, _, window, cx| this.browse(window, cx))),

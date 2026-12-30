@@ -92,7 +92,7 @@ impl Render for AnnotationNoteDialog{
                     let label=source_label(&self.review.source,a);
                     div().id(("annotation-note-preview-row",i)).flex().flex_col().gap_1().px_2().py_2().border_b_1().border_color(rgb(ds::LINE))
                         .child(div().flex().items_center().gap_1().text_xs().text_color(rgb(ds::MUTED))
-                            .child(ds::icon(reader::AnnotationStyle::from_kind(&a.kind).icon(),reader::annotation_color(a).unwrap_or(ds::MUTED),15.))
+                            .child(ds::state_icon(reader::AnnotationStyle::from_kind(&a.kind).icon(),reader::annotation_color(a).unwrap_or(ds::MUTED),15.))
                             .child(div().flex_1().min_w_0().truncate().child(display_untrusted(&label,160))))
                         .children((!a.text.trim().is_empty()).then(||div().text_sm().child(preview_text(&a.text))))
                         .children((!a.comment.trim().is_empty()).then(||div().text_sm().text_color(rgb(ds::MUTED)).child(preview_text(&a.comment))))

@@ -17,6 +17,7 @@ mod mcp_write_ui;
 mod mcp_manager_ui;
 mod native_research_review;
 mod research_activity;
+mod research_results_ui;
 mod media_ui;
 mod native_sync_ui;
 mod ocr_ui;
@@ -103,16 +104,16 @@ fn button(id: impl Into<ElementId>, text: i18n::ActionText) -> Stateful<Div> {
     div()
         .id(id)
         .tab_index(0)
-        .focus(|s| s.border_color(rgb(ACCENT)).bg(rgb(0xDFECF4)))
+        .focus(|s| s.border_color(rgb(0x777777)).bg(rgb(0xE6E6E6)))
         .px_2()
         .py_1()
         .rounded_md()
-        .bg(rgb(if text.selected{0xDFECF4}else{0xffffff}))
+        .bg(rgb(if text.selected{0xE5E5E5}else{0xFFFFFF}))
         .border_1()
         .border_color(rgb(BORDER))
         .cursor_pointer()
-        .hover(|s| s.bg(rgb(0xE3EDF4)))
-        .text_color(rgb(ACCENT))
+        .hover(|s| s.bg(rgb(0xEFEFEF)))
+        .text_color(rgb(INK))
         .text_sm()
         .tooltip(move |window,cx| gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
         .child(text.label)

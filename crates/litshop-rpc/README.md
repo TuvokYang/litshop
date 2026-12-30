@@ -130,7 +130,8 @@ network RPC, default write mode, external process or shell is used.
    boundary may have committed; a timeout/process stop cannot promise
    rollback of durable authority. The native journal remains independently
    recoverable by existing Core recovery routines. A separate RPC recovery
-   workflow for unresolved projection recovery is not implemented yet.
+   workflow for journal recovery is described below. Broad/unresolved index
+   repair is not an implicit mutation and remains outside this slice.
 5. `pollCommittedEvents` is a bounded, cursor-based read of the **current
    daemon's** committed mutations, not a push subscription or a cross-process
    event log. Initial/missing cursor, epoch mismatch on reconnect, future
@@ -147,3 +148,82 @@ storage root refusal. The protocol does not claim protection against a
 hostile same-user process racing filesystem operations, or recoverable
 transactional multi-unit mutation; Core's independent durable unit
 publication remains the authority.
+
+## Recover an existing metadata journal
+
+The negotiated `metadata_recovery` capability is independent and absent/false
+on older or read-only daemons. The owner can retain only the operation UUID
+and canonical review SHA in a local recovery ledger. `inspectMetadataRecovery`
+accepts either a current owner session + UUID + exact SHA, or the original
+typed proposal and SHA re-entered explicitly. No metadata or path persistence
+is required in the frontend for operations recoverable from the native
+journal. All reconstruction is verified against the original proposal SHA:
+a native edit plan retains the exact approved change; a published create
+has verified historical revision 1. A create with an incomplete journal and currently absent authority has only
+the native plan mapping/initial digest, not the original plaintext: inspect
+returns Pending with `requires_original_proposal` and no recovery action
+until the owner supplies the exact proposal matching the original SHA.
+Core v1 has no durable per-unit historical rename marker. Such Pending
+means **currently absent / original publication history unknown**, not proof
+of never having been published. If a previously published unit or its
+completion marker might have been lost to external damage, inspect and
+restore original authority from a verified backup before resuming this plan.
+Without a journal, no prior operation is established and there is **no**
+automatic replay or inferred success.
+
+Every inspect response contains the current observed state, optional exact
+recovery action, the original approved proposal SHA and a state SHA binding
+the canonical Core-verified status witness (not a byte digest of every raw
+journal marker), current revision/digest/tombstone and safe
+bounded before/after/current metadata (current projection may be absent
+while its exact head SHA remains). Inspect and Review create no durable
+records or authority. To recover, the owner must approve the reported action
+and state again: `reviewMetadataRecovery` binds the exact inspect state,
+then `commitMetadataRecovery` consumes its ephemeral connection-bound
+recovery ID and state SHA. The backend re-inspects before acting; any changed
+journal/current head or invalid owner token fails closed. CancelReview also
+cancels a recovery review, and writer revocation destroys all of them.
+Ordinary review of a durable unresolved operation refuses to proceed and
+directs the caller to the explicit recovery workflow.
+
+Supported exact actions:
+
+- **Pending create, current authority absent / prior publication unknown:**
+  resume the existing, matching native plan for the same deterministic UUID
+  only with the original proposal and fresh explicit review acknowledging this
+  uncertainty. A narrow native wrapper observes whether this recovery truly
+  renamed its staged unit. It cannot overwrite an existing identity. The
+  resulting commit event records only this recovery publication, not a claim
+  of first-ever or lossless publication. If the journal proves authority
+  already published, use reconciliation instead, not resume-create.
+- **Published but completion/projection marker missing (create):** verify
+  the exact retained native initial revision, repair its derived projection
+  through Core and complete its journal marker. This path cannot stage or
+  rename a unit and never reconstructs missing authority. If authority is
+  lost, use independent native backup/restore rather than inferring an
+  unpublished plan.
+- **Pending edit:** resume the existing native plan under its exact
+  before/after digest and current revision check. Only the verified new
+  Core commit is eligible for a fresh committed event.
+- **ObservedEquivalent edit:** explicitly acknowledge the existing exact
+  historical target where the native commit receipt is absent. This is not
+  proof that the operation authored the revision; no new revision, no
+  new committed event. The guarded Core callback refuses any pending write
+  in this nonpublishing action.
+- **Committed edit receipt, terminal marker absent:** finalize the exact
+  native journal without replay. If the native receipt marks projection
+  pending, this action exists only when Core's real index status is already
+  complete; otherwise inspect only. No broad index rebuild is implicitly
+  authorized by this action.
+- **Conflict, aborted, no journal, or unavailable required original:**
+  no action. Never silently roll back durable authority.
+
+The current daemon emits one commit event only for a verified new authority
+publication by the reviewed recovery itself. Reconciliation and equivalent
+acknowledgement return actual dispositions and current state; they do not
+manufacture a duplicate event. The owner-facing client can refresh its
+projection after recovery. A crash/timeout during an approved recovery may
+have crossed publication; re-inspect the same operation and do not replay
+it automatically. This release does not infer missing history from a plan,
+nor promise protection from a malicious same-user process replacing
+filesystem objects concurrently.

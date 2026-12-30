@@ -675,6 +675,7 @@
     "compact": "Tools",
     "full": "No workspace tools are allowed by this mode and Agent profile."
   },
+  "workspace.review.read": {"compact": "Read", "full": "Read workspace"},
   "workspace.review.action": {
     "compact": "Mutation",
     "full": "Workspace mutation"
@@ -6800,30 +6801,6 @@
     "compact": "Details",
     "full": "Blank: no host cap. Before sending, Litshop estimates new text from UTF-8 bytes and adds last reported usage when available. This does not resize the model."
   },
-  "agent.voice.setup": {
-    "compact": "Voice",
-    "full": "Local voice input"
-  },
-  "agent.voice.model": {
-    "compact": "Model",
-    "full": "Model"
-  },
-  "agent.voice.device": {
-    "compact": "Device",
-    "full": "Microphone"
-  },
-  "agent.voice.local-config": {
-    "compact": "Local",
-    "full": "Select trusted local FFmpeg, whisper-cli and a Whisper model. No automatic downloads."
-  },
-  "agent.voice.dshow": {
-    "compact": "Device",
-    "full": "Enter the DirectShow microphone name."
-  },
-  "agent.voice.avf": {
-    "compact": "Device",
-    "full": "Enter the AVFoundation audio input index."
-  },
   "agent.agy.heading": {
     "compact": "Antigravity",
     "full": "Antigravity ACP"
@@ -8094,8 +8071,8 @@
     "full": "Append reviewed research checkpoint"
   },
   "agent.tool.todo-list": {
-    "compact": "TODO",
-    "full": "List shared research tasks"
+    "compact": "Progress",
+    "full": "List shared research progress"
   },
   "agent.tool.todo-task": {
     "compact": "Task",
@@ -8118,12 +8095,12 @@
     "full": "Mark research task invalid"
   },
   "research.todo.scope": {
-    "compact": "TODO",
-    "full": "Shared research TODO scope"
+    "compact": "Progress",
+    "full": "Shared research Progress scope"
   },
   "research.todo.action": {
-    "compact": "TODO",
-    "full": "Review shared TODO change"
+    "compact": "Progress",
+    "full": "Review shared Progress change"
   },
   "agent.tool.citation-metadata": {
     "compact": "Citation",
@@ -9173,12 +9150,12 @@
     "compact": "Yes",
     "full": "Confirm merging the current library into the selected target"
   },
-  "study.todo.history": {"compact": "History", "full": "Checklist history"},
+  "study.todo.history": {"compact": "History", "full": "Progress history"},
   "study.todo.history.created": {"compact": "Created", "full": "Created"},
   "study.todo.history.renamed": {"compact": "Renamed", "full": "Renamed"},
   "study.todo.history.completed": {"compact": "Done", "full": "Completed"},
   "study.todo.history.reopened": {"compact": "Reopened", "full": "Reopened"},
-  "study.todo.history.error": {"compact": "Error", "full": "History changed or could not be verified. Close and reopen if the checklist changed."},
+  "study.todo.history.error": {"compact": "Error", "full": "History changed or could not be verified. Close and reopen if the progress table changed."},
   "study.todo.add": {
     "compact": "Add",
     "full": "Add"
@@ -9742,6 +9719,8 @@
     "full": "Study Agents",
     "compact": "Agents"
   },
+  "study.agent.writer": {"compact": "Writer", "full": "Writer"},
+  "agent.settings.roles": {"compact": "Roles", "full": "Roles"},
   "study.agent.coordinator": {
     "full": "Coordinator",
     "compact": "Coordinator"
@@ -9750,10 +9729,7 @@
     "full": "Executor",
     "compact": "Executor"
   },
-  "study.agent.verifier": {
-    "full": "Verifier",
-    "compact": "Verifier"
-  },
+  "study.agent.verifier": {"compact": "Verify", "full": "Verifier"},
   "study.agent.reviewer": {
     "full": "Reviewer",
     "compact": "Reviewer"
@@ -9970,6 +9946,18 @@
   "agent.metrics.rounds": {
     "compact": "Rounds",
     "full": "Tool rounds"
+  },
+  "agent.metrics.started-turns": {
+    "compact": "Turns",
+    "full": "Total started ACP conversation rounds (including tool continuations)"
+  },
+  "agent.metrics.current-turn-tps": {
+    "compact": "TPS",
+    "full": "Current round average TPS (output tokens / elapsed round time)"
+  },
+  "agent.metrics.latest-turn-tps": {
+    "compact": "TPS",
+    "full": "Latest round average TPS (output tokens / elapsed round time)"
   },
   "agent.metrics.model-calls": {
     "compact": "Calls",
@@ -10509,13 +10497,13 @@
   "sync.reason.org-diverged": {"compact": "Conflict", "full": "Independent or unbased organization edits; explicitly review the exact version."},
   "sync.reason.warning-pending": {"compact": "Pending", "full": "An unfinished device transaction must be resumed or explicitly released before new approval."},
   "sync.reason.unknown": {"compact": "Unknown", "full": "Unrecognized diagnostic; open Details to review the original."},
-  "agent.attachment.add": {"compact": "Attach", "full": "Attach an image, PDF or TXT"},
+  "agent.attachment.add": {"compact": "Attach", "full": "Attach an image, PDF, TXT or WAV"},
   "agent.attachment.unsupported": {"compact": "Unsupported", "full": "The Agent has not declared support for this attachment type. The file is retained."},
   "agent.attachment.limit": {"compact": "Oversize", "full": "ACP attachment limit exceeded (2 MiB per file, about 3 MiB total). Local originals are retained; choose smaller files."},
   "agent.attachment.retained": {"compact": "Retained", "full": "Retained attachments (not linked to a sent message)"},
   "agent.composer.hint": {"compact": "Input", "full": "Type @ for context, or drop files and images"},
-  "agent.voice.start": {"compact": "Voice", "full": "Start voice input"},
-  "agent.voice.stop": {"compact": "Stop", "full": "Stop recording and transcribe"},
+  "agent.voice.start": {"compact": "Voice", "full": "Start recording"},
+  "agent.voice.stop": {"compact": "Stop", "full": "Stop recording"},
   "agent.attachment.files": {"compact": "Files", "full": "Attachments"},
   "agent.paste.filename": {"compact": "Text", "full": "Pasted text.txt"},
   "agent.paste.limit": {"compact": "Oversize", "full": "The clipboard text exceeds 2 MiB. It has not been saved or truncated; the clipboard remains unchanged."},
@@ -10530,5 +10518,152 @@
   "agent.connection.load": {"compact": "Load", "full": "History loading unsupported. Open local history or a new conversation."},
   "agent.connection.resume": {"compact": "Resume", "full": "Session resume unsupported. Open local history or a new conversation."},
   "agent.connection.config": {"compact": "Config", "full": "Agent rejected the configuration. Review its options."},
-  "agent.connection.attach": {"compact": "Connect", "full": "Could not open the session. Check the profile and reconnect."}
+  "agent.connection.attach": {"compact": "Connect", "full": "Could not open the session. Check the profile and reconnect."},
+  "agent.permission.label": {"compact": "Access", "full": "Select tools and reviewed scope"},
+  "agent.permission.unchecked": {"compact": "Unchecked", "full": "Unchecked"},
+  "agent.permission.checked": {"compact": "Checked", "full": "Checked"},
+  "agent.permission.auto": {"compact": "Approval", "full": "Automatic approval"},
+  "agent.permission.inside": {"compact": "Inside", "full": "Inside project"},
+  "agent.permission.outside": {"compact": "Outside", "full": "Outside project"},
+  "agent.permission.read": {"compact": "Read", "full": "Read"},
+  "agent.permission.write": {"compact": "Write", "full": "Write"},
+  "agent.permission.execute": {"compact": "Run", "full": "Execute"},
+  "agent.permission.inside-tip": {"compact": "Scope", "full": "Within an independently reviewed project workspace only; checking grants no new access."},
+  "agent.permission.outside-tip": {"compact": "Outside", "full": "No external path scope is bound. Outside access still requires separate approval."},
+  "agent.permission.execute-tip": {"compact": "Sandbox", "full": "Execution requires an available MXC sandbox and separate review. Network needs separate approval."},
+  "agent.permission.locked": {"compact": "Locked", "full": "Connected policy is locked. Disconnect and review again to change it."},
+  "agent.audio.filename": {"compact": "Audio", "full": "Recording.wav"},
+  "agent.audio.unsupported": {"compact": "Audio", "full": "The Agent has not declared audio input support. Choose an audio-capable Agent before sending."},
+  "study.todo.empty": {"compact": "Empty", "full": "No progress entries"},
+  "study.progress.table": {"compact": "Progress", "full": "Progress"},
+  "study.task.work-time": {"compact": "Work", "full": "Effective work time"},
+  "study.work.tools-measured": {"compact":"Tools","full":"Tools measured"},
+  "study.work.model": {"compact":"Model","full":"Model"},
+  "study.task.wall-time": {"compact": "Elapsed", "full": "Elapsed time"},
+  "result.title": {"compact": "Results", "full": "Research results"},
+  "result.archive": {"compact": "Archive", "full": "Archive research"},
+  "result.completed": {"compact": "Completed", "full": "Completed studies"},
+  "result.refresh": {"compact": "Refresh", "full": "Refresh"},
+  "result.no-projects": {"compact": "None", "full": "No completed studies to archive"},
+  "result.select": {"compact": "Select", "full": "Select"},
+  "result.ineligible": {"compact": "Other", "full": "Incomplete or unavailable studies"},
+  "result.workspace": {"compact": "Workspace", "full": "Workspace"},
+  "result.workspace-id": {"compact": "ID", "full": "Workspace ID"},
+  "result.project": {"compact": "Study", "full": "Study ID"},
+  "result.tasks": {"compact": "Tasks", "full": "Tasks"},
+  "result.parent": {"compact": "Up", "full": "Parent directory"},
+  "result.first": {"compact": "First", "full": "First page"},
+  "result.next": {"compact": "Next", "full": "Next page"},
+  "result.previous": {"compact": "Prev", "full": "Previous page"},
+  "result.open": {"compact": "Open", "full": "Open"},
+  "result.selected": {"compact": "Files", "full": "Selected files"},
+  "result.unsafe": {"compact": "Skipped", "full": "Unsafe or unverifiable files"},
+  "result.remove": {"compact": "Remove", "full": "Remove"},
+  "result.review": {"compact": "Review", "full": "Review archive"},
+  "result.preparing": {"compact": "Verify", "full": "Verifying selected files"},
+  "result.publishing": {"compact": "Archive", "full": "Publishing archive"},
+  "result.published": {"compact": "Archived", "full": "Research result archived"},
+  "result.cancelled": {"compact": "Cancel", "full": "Archive not published"},
+  "result.inspection": {"compact": "Inspect", "full": "Publication needs inspection; do not retry automatically"},
+  "result.loading": {"compact": "Loading", "full": "Loading"},
+  "result.verifying": {"compact": "Verify", "full": "Verifying archive"},
+  "result.verified": {"compact": "Verified", "full": "Archive verified"},
+  "result.plan": {"compact": "Plan", "full": "Restore plan"},
+  "result.plan-only": {"compact": "Plan", "full": "Plan only; new workspace required. No restore or execution performed."},
+  "result.remote-unverified": {"compact": "Remote", "full": "Remote snapshot reference (unverified)"},
+  "result.preview": {"compact": "Preview", "full": "Preview file"},
+  "result.binary": {"compact": "Binary", "full": "Binary file; hash verified only"},
+  "result.candidate": {"compact": "Candidate", "full": "Candidate unit ID"},
+  "result.hash": {"compact": "Hash", "full": "Review SHA-256"},
+  "result.references": {"compact": "Refs", "full": "References"},
+  "result.history": {"compact": "History", "full": "Historical versions"},
+  "result.ref.attached": {"compact": "Linked", "full": "Linked"},
+  "result.ref.missing": {"compact": "Missing", "full": "Missing"},
+  "result.ref.detached": {"compact": "Detached", "full": "Detached"},
+  "result.cancel": {"compact": "Cancel", "full": "Cancel review"},
+  "result.confirm": {"compact": "Confirm", "full": "Confirm archive"},
+  "result.empty": {"compact": "None", "full": "No archived results"},
+  "result.files": {"compact": "Files", "full": "Files"},
+  "result.library": {"compact": "Library", "full": "Open in library"},
+  "result.close": {"compact": "Close", "full": "Close"},
+  "result.role.report": {"compact": "Report", "full": "Final report"},
+  "result.role.source": {"compact": "Source", "full": "Source code"},
+  "result.role.script": {"compact": "Script", "full": "Reproduction script"},
+  "result.role.dependencies": {"compact": "Deps", "full": "Dependency manifest"},
+  "result.role.input": {"compact": "Input", "full": "Input data"},
+  "result.role.output": {"compact": "Output", "full": "Output"},
+  "result.role.evidence": {"compact": "Evidence", "full": "Evidence file"},
+  "workspace.sync.title": {"compact": "Sync", "full": "Workspace sync and restore"},
+  "workspace.sync.sync": {"compact": "Sync", "full": "Publish reviewed workspace snapshot"},
+  "workspace.sync.restore": {"compact": "Restore", "full": "Restore to a fresh workspace candidate"},
+  "workspace.sync.endpoint": {"compact": "URL", "full": "WebDAV endpoint"},
+  "workspace.sync.user": {"compact": "Account", "full": "WebDAV username (optional)"},
+  "workspace.sync.password": {"compact": "Password", "full": "WebDAV password (session only)"},
+  "workspace.sync.connection-note": {"compact": "Separate", "full": "Workspace connection does not reuse literature-library credentials."},
+  "workspace.sync.review": {"compact": "Review", "full": "Review connection (no network)"},
+  "workspace.sync.proxy": {"compact": "Proxy", "full": "Workspace-specific proxy route"},
+  "workspace.sync.auth": {"compact": "Auth", "full": "Authentication"},
+  "workspace.sync.auth-private": {"compact": "Session", "full": "Private session credentials"},
+  "workspace.sync.auth-none": {"compact": "None", "full": "No credentials"},
+  "workspace.sync.head-review": {"compact": "Check", "full": "Approve the displayed endpoint/route to read only this workspace's remote manifest."},
+  "workspace.sync.check": {"compact": "Check", "full": "Read workspace HEAD and manifest"},
+  "workspace.sync.head": {"compact": "Remote", "full": "Remote snapshot revision"},
+  "workspace.sync.head-none": {"compact": "None", "full": "No published snapshot at check"},
+  "workspace.sync.manifest-hash": {"compact": "Hash", "full": "Remote manifest SHA-256"},
+  "workspace.sync.workspace-id": {"compact": "Workspace", "full": "Workspace UUID"},
+  "workspace.sync.source-generation": {"compact": "Source", "full": "Source project generation"},
+  "workspace.sync.scan": {"compact": "Scan", "full": "List eligible local workspace files"},
+  "workspace.sync.selected": {"compact": "Selected", "full": "Selected entries"},
+  "workspace.sync.excluded": {"compact": "Excluded", "full": "Unsafe or internal entries excluded"},
+  "workspace.sync.select-all": {"compact": "All", "full": "Select all listed eligible entries"},
+  "workspace.sync.select-none": {"compact": "Clear", "full": "Clear selection"},
+  "workspace.sync.scan-limited": {"compact": "Partial", "full": "Scan limit reached; only listed entries can be selected."},
+  "workspace.sync.chunk": {"compact": "Chunk", "full": "Chunk size (MiB, 8–256)"},
+  "workspace.sync.preview": {"compact": "Preview", "full": "Capture selected bytes and review snapshot"},
+  "workspace.sync.revision": {"compact": "Revision", "full": "Snapshot revision UUID"},
+  "workspace.sync.files": {"compact": "Files", "full": "Files"},
+  "workspace.sync.directories": {"compact": "Folders", "full": "Folders"},
+  "workspace.sync.upload-review": {"compact": "Publish", "full": "Publish only these reviewed bytes; conflicting remote HEAD is never overwritten."},
+  "workspace.sync.download-review": {"compact": "Restore", "full": "Download this exact manifest into a fresh verified directory."},
+  "workspace.sync.download": {"compact": "Download", "full": "Download and verify pinned snapshot"},
+  "workspace.sync.no-restore": {"compact": "None", "full": "No remote snapshot to restore. No local directory will be created or replaced."},
+  "workspace.sync.binding-review": {"compact": "Review", "full": "Verified. Retain a fresh candidate; the active workspace is neither bound nor overwritten."},
+  "workspace.sync.retain": {"compact": "Keep", "full": "Retain verified fresh candidate"},
+  "workspace.sync.retained-note": {"compact": "Unbound", "full": "Fresh verified directory retained; not yet bound to the research workspace."},
+  "workspace.sync.fresh-folder": {"compact": "Folder", "full": "Fresh candidate directory"},
+  "workspace.sync.retry": {"compact": "Retry", "full": "Retry the identical reviewed snapshot and connection"},
+  "workspace.sync.reconcile": {"compact": "Reconcile", "full": "Reconcile possibly committed HEAD and retry exactly"},
+  "workspace.sync.reset": {"compact": "Reset", "full": "Discard this session's review without modifying remote data"},
+  "workspace.sync.cancel": {"compact": "Cancel", "full": "Request cancellation at a safe boundary"},
+  "workspace.sync.close": {"compact": "Close", "full": "Close workspace sync window"},
+  "workspace.sync.error.connection": {"compact": "Connection", "full": "Invalid connection fields or reviewed proxy route."},
+  "workspace.sync.error.head": {"compact": "Remote", "full": "Remote manifest read failed; absence is not established."},
+  "workspace.sync.error.scan": {"compact": "Failed", "full": "Workspace is busy, changed or cannot be read safely."},
+  "workspace.sync.error.capture": {"compact": "Failed", "full": "Selected workspace entries could not be captured safely; review again."},
+  "workspace.sync.error.chunk": {"compact": "Chunk", "full": "Select entries and enter a chunk size of 8–256 MiB."},
+  "workspace.sync.error.operation": {"compact": "Unconfirmed", "full": "Operation not confirmed. Check state and retry/reconcile explicitly."},
+  "workspace.sync.error.retain": {"compact": "Failed", "full": "Final verification or retention failed; active workspace unchanged."},
+  "workspace.sync.error.worker": {"compact": "Interrupted", "full": "Worker interrupted. Recheck remote state."},
+  "workspace.sync.phase.head": {"compact": "Check", "full": "Check remote HEAD"},
+  "workspace.sync.phase.parent": {"compact": "Verify", "full": "Verify predecessor snapshot"},
+  "workspace.sync.phase.prepare": {"compact": "Prepare", "full": "Prepare remote snapshot"},
+  "workspace.sync.phase.upload": {"compact": "Upload", "full": "Upload immutable chunks"},
+  "workspace.sync.phase.manifest": {"compact": "Manifest", "full": "Process complete manifest"},
+  "workspace.sync.phase.verify": {"compact": "Verify", "full": "Verify candidate readback"},
+  "workspace.sync.phase.commit": {"compact": "Commit", "full": "Conditional HEAD commit"},
+  "workspace.sync.phase.reconcile": {"compact": "Reconcile", "full": "Confirm published snapshot"},
+  "workspace.sync.phase.download": {"compact": "Download", "full": "Retrieve pinned snapshot files"},
+  "workspace.sync.phase.stage": {"compact": "Verify", "full": "Verify fresh staged directory"},
+  "workspace.sync.state.review": {"compact": "Review", "full": "Awaiting explicit approval"},
+  "workspace.sync.state.running": {"compact": "Running", "full": "Operation running"},
+  "workspace.sync.state.cancel-requested": {"compact": "Cancelling", "full": "Waiting for safe cancellation boundary"},
+  "workspace.sync.state.cancelled": {"compact": "Cancelled", "full": "Cancelled before HEAD commit"},
+  "workspace.sync.state.retry": {"compact": "Retry", "full": "Operation failed; explicit retry available"},
+  "workspace.sync.state.reconcile": {"compact": "Reconcile", "full": "HEAD commit unconfirmed"},
+  "workspace.sync.state.expired": {"compact": "Expired", "full": "Source project changed; review again"},
+  "workspace.sync.state.abandoned": {"compact": "Interrupted", "full": "Operation abandoned; recheck remote"},
+  "workspace.sync.state.published": {"compact": "Published", "full": "Verified snapshot published"},
+  "workspace.sync.state.staged": {"compact": "Staged", "full": "Verified candidate awaiting review"},
+  "workspace.sync.state.retaining": {"compact": "Retaining", "full": "Final verification and retention"},
+  "workspace.sync.state.retained": {"compact": "Retained", "full": "Fresh candidate retained, not bound"}
 }

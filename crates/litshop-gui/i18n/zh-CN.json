@@ -675,6 +675,7 @@
     "compact": "工具",
     "full": "当前模式及 Agent 配置没有可用的工作区工具。"
   },
+  "workspace.review.read": {"compact": "读取", "full": "读取工作区"},
   "workspace.review.action": {
     "compact": "变更",
     "full": "工作区变更"
@@ -6800,30 +6801,6 @@
     "compact": "说明",
     "full": "留空不限制。发送前按 UTF-8 字节估算新增文本，加上已上报的占用量；不更改模型窗口。"
   },
-  "agent.voice.setup": {
-    "compact": "语音",
-    "full": "本地语音输入"
-  },
-  "agent.voice.model": {
-    "compact": "模型",
-    "full": "模型"
-  },
-  "agent.voice.device": {
-    "compact": "设备",
-    "full": "麦克风"
-  },
-  "agent.voice.local-config": {
-    "compact": "本地",
-    "full": "选择可信的本地 FFmpeg、whisper-cli 和 Whisper 模型，不自动下载。"
-  },
-  "agent.voice.dshow": {
-    "compact": "设备",
-    "full": "输入 DirectShow 麦克风名称。"
-  },
-  "agent.voice.avf": {
-    "compact": "设备",
-    "full": "输入 AVFoundation 音频输入编号。"
-  },
   "agent.agy.heading": {
     "compact": "代理",
     "full": "Antigravity ACP"
@@ -8094,8 +8071,8 @@
     "full": "追加经确认的研究进度"
   },
   "agent.tool.todo-list": {
-    "compact": "待办",
-    "full": "分页读取研究待办"
+    "compact": "进度",
+    "full": "分页读取研究进度表"
   },
   "agent.tool.todo-task": {
     "compact": "任务",
@@ -8107,23 +8084,23 @@
   },
   "agent.tool.todo-add": {
     "compact": "新增",
-    "full": "提出新增待办"
+    "full": "提出新增进度表"
   },
   "agent.tool.todo-update": {
     "compact": "编辑",
-    "full": "提出更新待办"
+    "full": "提出更新进度表"
   },
   "agent.tool.todo-invalidate": {
     "compact": "失效",
     "full": "提出标记任务失效"
   },
   "research.todo.scope": {
-    "compact": "待办",
-    "full": "共享研究待办授权范围"
+    "compact": "进度",
+    "full": "共享研究进度表授权范围"
   },
   "research.todo.action": {
-    "compact": "待办",
-    "full": "确认共享待办变更"
+    "compact": "进度",
+    "full": "确认共享进度表变更"
   },
   "agent.tool.citation-metadata": {
     "compact": "引文",
@@ -9173,12 +9150,12 @@
     "compact": "同意",
     "full": "确认将当前库合并到所选目标库"
   },
-  "study.todo.history": {"compact": "历史", "full": "待办历史"},
+  "study.todo.history": {"compact": "历史", "full": "进度表历史"},
   "study.todo.history.created": {"compact": "创建", "full": "创建"},
   "study.todo.history.renamed": {"compact": "改名", "full": "改名"},
   "study.todo.history.completed": {"compact": "完成", "full": "完成"},
   "study.todo.history.reopened": {"compact": "重开", "full": "重开"},
-  "study.todo.history.error": {"compact": "错误", "full": "历史已变更或无法验证。待办已修改时，请关闭后重新打开。"},
+  "study.todo.history.error": {"compact": "错误", "full": "历史已变更或无法验证。进度表已修改时，请关闭后重新打开。"},
   "study.todo.add": {
     "compact": "添加",
     "full": "添加"
@@ -9219,12 +9196,12 @@
     "full": "任务流程工具（完成、提问、进展）"
   },
   "study.task.started-at": {
-    "compact": "开始",
-    "full": "开始"
+    "compact": "起始",
+    "full": "起始时间"
   },
   "study.task.ended-at": {
     "compact": "结束",
-    "full": "结束"
+    "full": "结束时间"
   },
   "study.task.duration": {
     "compact": "耗时",
@@ -9439,7 +9416,7 @@
     "full": "授权并启动一次任务"
   },
   "study.task.pending": {
-    "compact": "待办",
+    "compact": "等待",
     "full": "待执行"
   },
   "study.task.claimed": {
@@ -9742,6 +9719,8 @@
     "full": "研究代理",
     "compact": "代理"
   },
+  "study.agent.writer": {"compact": "写作", "full": "写作者"},
+  "agent.settings.roles": {"compact": "角色", "full": "角色"},
   "study.agent.coordinator": {
     "full": "协调代理",
     "compact": "协调"
@@ -9750,10 +9729,7 @@
     "full": "执行代理",
     "compact": "执行"
   },
-  "study.agent.verifier": {
-    "full": "核验代理",
-    "compact": "核验"
-  },
+  "study.agent.verifier": {"compact": "验证", "full": "验证器"},
   "study.agent.reviewer": {
     "full": "审查代理",
     "compact": "审查"
@@ -9970,6 +9946,18 @@
   "agent.metrics.rounds": {
     "compact": "轮次",
     "full": "工具轮次"
+  },
+  "agent.metrics.started-turns": {
+    "compact": "轮次",
+    "full": "累计已启动 ACP 对话轮次（含工具续轮）"
+  },
+  "agent.metrics.current-turn-tps": {
+    "compact": "本轮",
+    "full": "本轮平均 TPS（输出词元/本轮经过时间）"
+  },
+  "agent.metrics.latest-turn-tps": {
+    "compact": "近轮",
+    "full": "最近一轮平均 TPS（输出词元/该轮经过时间）"
   },
   "agent.metrics.model-calls": {
     "compact": "调用",
@@ -10509,13 +10497,13 @@
   "sync.reason.org-diverged": {"compact": "分歧", "full": "组织存在独立编辑或无共同基线；须审阅并明确选择版本。"},
   "sync.reason.warning-pending": {"compact": "待续", "full": "设备事务尚未完成；须继续或明确释放，才能重新批准。"},
   "sync.reason.unknown": {"compact": "未知", "full": "诊断类型未知；通过详情查看原文。"},
-  "agent.attachment.add": {"compact": "附件", "full": "添加图片、PDF 或 TXT"},
+  "agent.attachment.add": {"compact": "附件", "full": "添加图片、PDF、TXT 或 WAV"},
   "agent.attachment.unsupported": {"compact": "不符", "full": "当前 Agent 未声明支持该附件类型。文件仍保留。"},
   "agent.attachment.limit": {"compact": "超限", "full": "发送附件超过 ACP 传输限制（单项 2 MiB，总量约 3 MiB）。本地文件仍保留，请选用更小文件。"},
   "agent.attachment.retained": {"compact": "留存", "full": "留存附件（未绑定到已发送消息）"},
   "agent.composer.hint": {"compact": "输入", "full": "输入 @ 添加上下文，拖入文件或图片"},
-  "agent.voice.start": {"compact": "语音", "full": "开始语音输入"},
-  "agent.voice.stop": {"compact": "停止", "full": "结束录音并转写"},
+  "agent.voice.start": {"compact": "语音", "full": "开始录音"},
+  "agent.voice.stop": {"compact": "停止", "full": "结束录音"},
   "agent.attachment.files": {"compact": "附件", "full": "附件"},
   "agent.paste.filename": {"compact": "文本", "full": "粘贴文本.txt"},
   "agent.paste.limit": {"compact": "超限", "full": "粘贴文本超过 2 MiB，未保存、未截断，原剪贴板内容仍保留。"},
@@ -10530,5 +10518,152 @@
   "agent.connection.load": {"compact": "加载", "full": "Agent 不支持加载历史。打开本地历史或新建会话。"},
   "agent.connection.resume": {"compact": "续接", "full": "Agent 不支持恢复会话。打开本地历史或新建会话。"},
   "agent.connection.config": {"compact": "配置", "full": "Agent 拒绝配置。检查可用选项。"},
-  "agent.connection.attach": {"compact": "连接", "full": "无法打开会话。检查配置并重连。"}
+  "agent.connection.attach": {"compact": "连接", "full": "无法打开会话。检查配置并重连。"},
+  "agent.permission.label": {"compact": "授权", "full": "选择工具和授权范围"},
+  "agent.permission.unchecked": {"compact": "未选", "full": "未勾选"},
+  "agent.permission.checked": {"compact": "已选", "full": "已勾选"},
+  "agent.permission.auto": {"compact": "授权", "full": "自动授权"},
+  "agent.permission.inside": {"compact": "内部", "full": "项目内"},
+  "agent.permission.outside": {"compact": "外部", "full": "项目外"},
+  "agent.permission.read": {"compact": "读取", "full": "读取"},
+  "agent.permission.write": {"compact": "写入", "full": "写入"},
+  "agent.permission.execute": {"compact": "执行", "full": "执行"},
+  "agent.permission.inside-tip": {"compact": "范围", "full": "仅限经独立审阅的项目工作区；勾选不授予新权限。"},
+  "agent.permission.outside-tip": {"compact": "外部", "full": "未绑定外部授权范围。项目外访问仍需单独授权。"},
+  "agent.permission.execute-tip": {"compact": "沙箱", "full": "执行须可用 MXC 沙箱和独立审阅；联网另行授权。"},
+  "agent.permission.locked": {"compact": "锁定", "full": "连接后策略锁定；断开并重新审阅后可修改。"},
+  "agent.audio.filename": {"compact": "录音", "full": "录音.wav"},
+  "agent.audio.unsupported": {"compact": "音频", "full": "当前 Agent 未声明支持音频输入。选择支持音频的 Agent 后再发送。"},
+  "study.todo.empty": {"compact": "暂无", "full": "暂无进度条目"},
+  "study.progress.table": {"compact": "进度", "full": "进度表"},
+  "study.task.work-time": {"compact": "有效", "full": "有效工作时间"},
+  "study.work.tools-measured": {"compact":"已测","full":"工具已测"},
+  "study.work.model": {"compact":"模型","full":"模型"},
+  "study.task.wall-time": {"compact": "经过", "full": "经过时间"},
+  "result.title": {"compact": "成果", "full": "研究成果"},
+  "result.archive": {"compact": "归档", "full": "归档研究成果"},
+  "result.completed": {"compact": "完成", "full": "已完成研究"},
+  "result.refresh": {"compact": "刷新", "full": "刷新"},
+  "result.no-projects": {"compact": "暂无", "full": "暂无可归档的已完成研究"},
+  "result.select": {"compact": "选择", "full": "选择"},
+  "result.ineligible": {"compact": "其他", "full": "未完成或不可访问的研究"},
+  "result.workspace": {"compact": "工区", "full": "工作区"},
+  "result.workspace-id": {"compact": "标识", "full": "工作区标识"},
+  "result.project": {"compact": "研究", "full": "研究标识"},
+  "result.tasks": {"compact": "任务", "full": "任务"},
+  "result.parent": {"compact": "上级", "full": "上级目录"},
+  "result.first": {"compact": "首页", "full": "第一页"},
+  "result.next": {"compact": "下页", "full": "下一页"},
+  "result.previous": {"compact": "上页", "full": "上一页"},
+  "result.open": {"compact": "打开", "full": "打开"},
+  "result.selected": {"compact": "文件", "full": "已选文件"},
+  "result.unsafe": {"compact": "跳过", "full": "不安全或无法核验的文件"},
+  "result.remove": {"compact": "移除", "full": "移除"},
+  "result.review": {"compact": "审核", "full": "核验并审核成果"},
+  "result.preparing": {"compact": "核验", "full": "正在核验成果文件"},
+  "result.publishing": {"compact": "归档", "full": "正在提交成果归档"},
+  "result.published": {"compact": "归档", "full": "成果已归档"},
+  "result.cancelled": {"compact": "取消", "full": "归档未提交"},
+  "result.inspection": {"compact": "核查", "full": "提交状态需要核查；请勿重复归档"},
+  "result.loading": {"compact": "加载", "full": "正在加载"},
+  "result.verifying": {"compact": "核验", "full": "正在核验归档"},
+  "result.verified": {"compact": "核验", "full": "归档已核验"},
+  "result.plan": {"compact": "计划", "full": "恢复计划"},
+  "result.plan-only": {"compact": "计划", "full": "仅恢复计划；需要新工作区，未恢复或执行。"},
+  "result.remote-unverified": {"compact": "远端", "full": "远端快照引用（未验证）"},
+  "result.preview": {"compact": "预览", "full": "预览文件"},
+  "result.binary": {"compact": "文件", "full": "二进制文件；仅核验哈希"},
+  "result.candidate": {"compact": "候选", "full": "待归档单元 ID"},
+  "result.hash": {"compact": "哈希", "full": "审核 SHA-256"},
+  "result.references": {"compact": "文献", "full": "关联文献"},
+  "result.history": {"compact": "历史", "full": "历史版本"},
+  "result.ref.attached": {"compact": "关联", "full": "关联"},
+  "result.ref.missing": {"compact": "缺失", "full": "缺失"},
+  "result.ref.detached": {"compact": "解除", "full": "解除关联"},
+  "result.cancel": {"compact": "取消", "full": "取消审核"},
+  "result.confirm": {"compact": "确认", "full": "确认成果归档"},
+  "result.empty": {"compact": "暂无", "full": "暂无已归档成果"},
+  "result.files": {"compact": "文件", "full": "文件"},
+  "result.library": {"compact": "文献", "full": "在文献库打开"},
+  "result.close": {"compact": "关闭", "full": "关闭"},
+  "result.role.report": {"compact": "报告", "full": "最终报告"},
+  "result.role.source": {"compact": "源码", "full": "源代码"},
+  "result.role.script": {"compact": "脚本", "full": "复现脚本"},
+  "result.role.dependencies": {"compact": "依赖", "full": "依赖清单"},
+  "result.role.input": {"compact": "输入", "full": "输入数据"},
+  "result.role.output": {"compact": "输出", "full": "输出成果"},
+  "result.role.evidence": {"compact": "证据", "full": "证据文件"},
+  "workspace.sync.title": {"compact": "同步", "full": "工作区同步与恢复"},
+  "workspace.sync.sync": {"compact": "同步", "full": "发布已审阅工作区快照"},
+  "workspace.sync.restore": {"compact": "恢复", "full": "恢复到全新工作区候选目录"},
+  "workspace.sync.endpoint": {"compact": "地址", "full": "WebDAV 地址"},
+  "workspace.sync.user": {"compact": "账号", "full": "WebDAV 账号（可选）"},
+  "workspace.sync.password": {"compact": "密码", "full": "WebDAV 密码（仅本次连接）"},
+  "workspace.sync.connection-note": {"compact": "连接", "full": "工作区使用独立连接，不读取文献库凭据。"},
+  "workspace.sync.review": {"compact": "审阅", "full": "审阅连接配置，不联网"},
+  "workspace.sync.proxy": {"compact": "代理", "full": "工作区专属代理"},
+  "workspace.sync.auth": {"compact": "验证", "full": "身份验证"},
+  "workspace.sync.auth-private": {"compact": "本次", "full": "本次输入的私密账号"},
+  "workspace.sync.auth-none": {"compact": "匿名", "full": "无账号凭据"},
+  "workspace.sync.head-review": {"compact": "检查", "full": "确认上方地址和代理后读取该工作区的远端清单。"},
+  "workspace.sync.check": {"compact": "检查", "full": "读取工作区远端 HEAD 和清单"},
+  "workspace.sync.head": {"compact": "远端", "full": "远端快照版本"},
+  "workspace.sync.head-none": {"compact": "暂无", "full": "检查时无已发布快照"},
+  "workspace.sync.manifest-hash": {"compact": "校验", "full": "远端清单 SHA-256"},
+  "workspace.sync.workspace-id": {"compact": "工区", "full": "工作区 UUID"},
+  "workspace.sync.source-generation": {"compact": "版本", "full": "研究项目源版本"},
+  "workspace.sync.scan": {"compact": "扫描", "full": "明确读取本地工作区目录并列出可同步项"},
+  "workspace.sync.selected": {"compact": "已选", "full": "已选本地条目"},
+  "workspace.sync.excluded": {"compact": "排除", "full": "排除的不安全或内部条目"},
+  "workspace.sync.select-all": {"compact": "全选", "full": "选择已列出的全部可同步条目"},
+  "workspace.sync.select-none": {"compact": "清空", "full": "清空选择"},
+  "workspace.sync.scan-limited": {"compact": "部分", "full": "达到扫描上限，仅包含已列出的条目。"},
+  "workspace.sync.chunk": {"compact": "分片", "full": "分片大小 (MiB，8–256)"},
+  "workspace.sync.preview": {"compact": "预览", "full": "捕获选中内容并审阅快照"},
+  "workspace.sync.revision": {"compact": "版本", "full": "快照版本 UUID"},
+  "workspace.sync.files": {"compact": "文件", "full": "文件"},
+  "workspace.sync.directories": {"compact": "目录", "full": "目录"},
+  "workspace.sync.upload-review": {"compact": "发布", "full": "仅上传该清单的精确内容；远端 HEAD 改变则拒绝覆盖。"},
+  "workspace.sync.download-review": {"compact": "恢复", "full": "仅下载该清单到新的验证目录。"},
+  "workspace.sync.download": {"compact": "下载", "full": "下载并验证固定快照"},
+  "workspace.sync.no-restore": {"compact": "暂无", "full": "远端没有可恢复的快照；不会创建或覆盖本地目录。"},
+  "workspace.sync.binding-review": {"compact": "审阅", "full": "校验通过。保留独立候选目录，不会自动关联或覆盖当前工作区。"},
+  "workspace.sync.retain": {"compact": "保留", "full": "保留校验通过的全新候选目录"},
+  "workspace.sync.retained-note": {"compact": "未绑", "full": "已保留新的校验目录，尚未绑定研究工作区。"},
+  "workspace.sync.fresh-folder": {"compact": "目录", "full": "全新候选目录"},
+  "workspace.sync.retry": {"compact": "重试", "full": "显式重试同一快照和连接"},
+  "workspace.sync.reconcile": {"compact": "复核", "full": "复核可能已提交的 HEAD 并安全重试"},
+  "workspace.sync.reset": {"compact": "重设", "full": "清除本次配置和审阅（不修改远端）"},
+  "workspace.sync.cancel": {"compact": "取消", "full": "请求在安全边界取消"},
+  "workspace.sync.close": {"compact": "关闭", "full": "关闭工作区同步窗口"},
+  "workspace.sync.error.connection": {"compact": "连接", "full": "连接配置无效，检查地址、账号和代理。"},
+  "workspace.sync.error.head": {"compact": "远端", "full": "远端清单读取失败；不能视为数据不存在。"},
+  "workspace.sync.error.scan": {"compact": "失败", "full": "工作区忙、已更改或不可安全读取。"},
+  "workspace.sync.error.capture": {"compact": "失败", "full": "无法安全捕获已选条目；请重新审阅。"},
+  "workspace.sync.error.chunk": {"compact": "分片", "full": "分片须为 8–256 MiB，并至少选择一项。"},
+  "workspace.sync.error.operation": {"compact": "待定", "full": "操作未确认；检查状态，按需重试或复核。"},
+  "workspace.sync.error.retain": {"compact": "失败", "full": "候选目录最终校验或保留失败，当前工作区未修改。"},
+  "workspace.sync.error.worker": {"compact": "中断", "full": "工作进程中断；重新检查远端状态。"},
+  "workspace.sync.phase.head": {"compact": "检查", "full": "检查远端 HEAD"},
+  "workspace.sync.phase.parent": {"compact": "校验", "full": "验证前代快照"},
+  "workspace.sync.phase.prepare": {"compact": "准备", "full": "准备远端快照路径"},
+  "workspace.sync.phase.upload": {"compact": "上传", "full": "上传不可变分片"},
+  "workspace.sync.phase.manifest": {"compact": "清单", "full": "处理完整快照清单"},
+  "workspace.sync.phase.verify": {"compact": "校验", "full": "回读验证候选快照"},
+  "workspace.sync.phase.commit": {"compact": "提交", "full": "条件提交 HEAD"},
+  "workspace.sync.phase.reconcile": {"compact": "复核", "full": "确认已发布快照"},
+  "workspace.sync.phase.download": {"compact": "下载", "full": "拉取固定快照文件"},
+  "workspace.sync.phase.stage": {"compact": "校验", "full": "验证全新候选目录"},
+  "workspace.sync.state.review": {"compact": "待审", "full": "等待明确确认"},
+  "workspace.sync.state.running": {"compact": "运行", "full": "正在执行操作"},
+  "workspace.sync.state.cancel-requested": {"compact": "取消", "full": "等待安全取消边界"},
+  "workspace.sync.state.cancelled": {"compact": "取消", "full": "安全取消，尚未提交 HEAD"},
+  "workspace.sync.state.retry": {"compact": "重试", "full": "操作失败，可显式重试"},
+  "workspace.sync.state.reconcile": {"compact": "复核", "full": "HEAD 提交结果未确认"},
+  "workspace.sync.state.expired": {"compact": "失效", "full": "项目源版本已变化，请重新审阅"},
+  "workspace.sync.state.abandoned": {"compact": "中断", "full": "操作已中断；重新检查远端"},
+  "workspace.sync.state.published": {"compact": "同步", "full": "远端快照已验证并发布"},
+  "workspace.sync.state.staged": {"compact": "待存", "full": "已恢复候选目录，等待独立审阅"},
+  "workspace.sync.state.retaining": {"compact": "保留", "full": "正在最终验证候选目录"},
+  "workspace.sync.state.retained": {"compact": "已存", "full": "已保留候选目录，尚未绑定"}
 }

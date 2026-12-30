@@ -21,7 +21,7 @@ const SCHEMA:i64 = 1;
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
-pub enum AttachmentKind { Image, Pdf, Text }
+pub enum AttachmentKind { Image, Pdf, Text, Audio }
 
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -74,13 +74,51 @@ fn identify(n:&str,b:&[u8])->Result<(AttachmentKind,&'static str)>{
     else if (b.starts_with(b"GIF87a")||b.starts_with(b"GIF89a")) && ext=="gif" {(Image,"image/gif")}
     else if b.get(..4)==Some(b"RIFF") && b.get(8..12)==Some(b"WEBP") && ext=="webp" {(Image,"image/webp")}
     else if b.starts_with(b"%PDF-") && ext=="pdf" {(Pdf,"application/pdf")}
+    else if ext=="wav" {
+        // Use the exact shared transport validator: never change the MIME,
+        // truncate, normalize or transcode selected/pasted/captured bytes.
+        litshop_plugins::prompt_content::validate_pcm_wave(b)?;
+        (Audio,"audio/wav")
+    }
     else if ext=="txt" {
         ensure!(b.len() as u64<=MAX_TEXT_BYTES,"Text attachment exceeds limit");
         let text=std::str::from_utf8(b).context("Only UTF-8 text is supported")?;
         ensure!(!text.chars().any(|c|c.is_control()&&!matches!(c,'\r'|'\n'|'\t')), "Text contains unsupported control characters");
         (Text,"text/plain")
-    }else {anyhow::bail!("Unsupported attachment type; select PNG, JPEG, GIF, WebP, PDF or UTF-8 TXT")};
+    }else {anyhow::bail!("Unsupported attachment type; select PNG, JPEG, GIF, WebP, PDF, PCM16 WAV or UTF-8 TXT")};
     Ok(kind)
+}
+/// Truthful local audio metadata extracted solely from a verified canonical
+/// PCM16 WAV. Preview waveform buckets summarize actual PCM peak amplitudes;
+/// there is no transcription, placeholder or network operation.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct AudioInfo {
+    pub channels:u16,
+    pub sample_rate:u32,
+    pub frame_count:u32,
+    pub duration_ms:u64,
+    pub peaks:[u16;32],
+}
+pub fn inspect_pcm_audio(bytes:&[u8])->Result<AudioInfo>{
+    litshop_plugins::prompt_content::validate_pcm_wave(bytes)?;
+    // The shared validator proves the fixed header/chunk layout, nonzero
+    // complete frame count, rates, bit depth, alignment and enclosing lengths.
+    let channels=u16::from_le_bytes(bytes[22..24].try_into()?);
+    let sample_rate=u32::from_le_bytes(bytes[24..28].try_into()?);
+    let stride=usize::from(channels)*2;
+    let frames=(bytes.len()-44)/stride;
+    ensure!(frames>0,"Audio has no PCM frames");
+    let frame_count=u32::try_from(frames)?;
+    let mut peaks=[0u16;32];
+    for (i,frame) in bytes[44..].chunks_exact(stride).enumerate(){
+        let bucket=(i*peaks.len()/frames).min(peaks.len()-1);
+        for sample in frame.chunks_exact(2){
+            let value=i16::from_le_bytes([sample[0],sample[1]]).unsigned_abs();
+            peaks[bucket]=peaks[bucket].max(value);
+        }
+    }
+    let duration_ms=u64::from(frame_count)*1000/u64::from(sample_rate);
+    Ok(AudioInfo{channels,sample_rate,frame_count,duration_ms,peaks})
 }
 fn digest(bytes:&[u8])->String{format!("{:x}",Sha256::digest(bytes))}
 fn decode_meta(raw:&[u8],conversation:&str,attachment:&str)->Result<DraftAttachment>{
@@ -93,6 +131,8 @@ fn decode_meta(raw:&[u8],conversation:&str,attachment:&str)->Result<DraftAttachm
         AttachmentKind::Image=>matches!(m.media_type.as_str(),"image/png"|"image/jpeg"|"image/gif"|"image/webp"),
         AttachmentKind::Pdf=>m.media_type=="application/pdf",
         AttachmentKind::Text=>m.media_type=="text/plain" && m.size<=MAX_TEXT_BYTES,
+        AttachmentKind::Audio=>m.media_type=="audio/wav" && extension(&m.display_name)=="wav"
+            && m.size<=litshop_plugins::prompt_content::MAX_ATTACHMENT_BYTES as u64,
     },"Invalid attachment media type");
     Ok(m)
 }
@@ -418,6 +458,46 @@ mod tests {
         s.bind_queue_message(&c,&queue,7)?;
         assert_eq!(s.list_turn(&c,&attempt)?[0].message_index,Some(7));
         assert!(s.bind_queue_message(&c,&queue,8).is_err());
+        Ok(())
+    }
+    fn pcm_fixture(channels:u16,rate:u32,frames:u32)->Vec<u8>{
+        let n=frames*2*u32::from(channels);
+        let mut b=b"RIFF".to_vec();b.extend_from_slice(&(36+n).to_le_bytes());b.extend_from_slice(b"WAVEfmt ");
+        b.extend_from_slice(&16u32.to_le_bytes());b.extend_from_slice(&1u16.to_le_bytes());b.extend_from_slice(&channels.to_le_bytes());
+        b.extend_from_slice(&rate.to_le_bytes());b.extend_from_slice(&(rate*2*u32::from(channels)).to_le_bytes());
+        b.extend_from_slice(&(channels*2).to_le_bytes());b.extend_from_slice(&16u16.to_le_bytes());b.extend_from_slice(b"data");b.extend_from_slice(&n.to_le_bytes());
+        for i in 0..frames {for _ in 0..channels {b.extend_from_slice(&(if i<frames/2{0i16}else{i16::MIN}).to_le_bytes());}}
+        b
+    }
+    #[test]
+    fn audio_verified_metadata_actual_waveform_and_history_reopen()->Result<()>{
+        let (_tmp,s,c)=fixture()?;
+        let bytes=pcm_fixture(2,16_000,16_000);
+        let info=inspect_pcm_audio(&bytes)?;
+        assert_eq!((info.channels,info.sample_rate,info.frame_count,info.duration_ms),(2,16_000,16_000,1000));
+        assert_eq!(&info.peaks[..16],&[0;16]);assert_eq!(&info.peaks[16..],&[32768;16]);
+        let a=s.import_bytes(&c,"voice.wav",&bytes)?;
+        assert_eq!((a.kind,a.media_type.as_str()),(AttachmentKind::Audio,"audio/wav"));
+        assert_eq!(s.read_verified(&c,&a.id)?.bytes,bytes);
+        let turn=Uuid::new_v4().to_string();
+        s.mark_sent(&c,&[a.clone()],&turn)?;
+        s.bind_attempt_message(&c,&turn,1)?;
+        let reopened=AttachmentStore::open(&s.root)?;
+        assert_eq!(reopened.list_turn(&c,&turn)?[0].attachment,a);
+        assert_eq!(inspect_pcm_audio(&reopened.read_verified(&c,&a.id)?.bytes)?,info);
+        assert!(reopened.remove_draft(&c,&a.id).is_err());
+        Ok(())
+    }
+    #[test]
+    fn malformed_or_misnamed_audio_is_never_imported()->Result<()>{
+        let (_tmp,s,c)=fixture()?;
+        let data=pcm_fixture(1,16_000,2000);
+        for bad_name in ["voice.mp3","voice.pdf","voice.txt","voice.png"]{assert!(s.import_bytes(&c,bad_name,&data).is_err());}
+        let mut bad=data.clone();bad[20]=3;assert!(s.import_bytes(&c,"voice.wav",&bad).is_err());
+        let mut trailing=data.clone();trailing.push(0);assert!(s.import_bytes(&c,"voice.wav",&trailing).is_err());
+        let mut truncated=data.clone();truncated.pop();assert!(s.import_bytes(&c,"voice.wav",&truncated).is_err());
+        assert!(s.import_bytes(&c,"huge.wav",&vec![0;litshop_plugins::prompt_content::MAX_ATTACHMENT_BYTES+1]).is_err());
+        assert!(s.list_draft(&c)?.is_empty());
         Ok(())
     }
     #[cfg(unix)]

@@ -1,0 +1,672 @@
+//! Owner-facing, read-only research progress application service. The server
+//! resolves an already-authorized StudyProject; arbitrary request paths, raw
+//! journal payloads, provider sessions, transcript bodies and writer handles
+//! are never exported. Retain one opaque view per authorized client snapshot,
+//! and invalidate it when the project/verified schedule head changes.
+use crate::{
+    effective_work::{EffectiveWorkStore,EffectiveWorkSummary,WorkCoverage,WorkQuery},
+    study_project::{StudyProject,StudyAgentRole},
+    study_scheduler::{StudyScheduleBinding,ProgressCapture,ProgressAttempt,RecordedDelegation,
+        StudyDashboard,TaskStatus,TodoStatus,TaskAgentChoice,AttemptAgentReceipt,TaskTimeline},
+};
+use anyhow::{ensure,Result,Context};
+use litshop_plugins::{
+    turn_telemetry::{TurnStatistics,TurnTelemetryStore,TurnTelemetryRecord,TurnOutcome},
+    turn_transcript::TurnTranscriptStore,
+};
+use serde::{Serialize,Deserialize};
+use std::{collections::{BTreeMap,BTreeSet},fs};
+use uuid::Uuid;
+
+pub const MAX_PROGRESS_PAGE:usize=32;
+pub const MAX_PROGRESS_PAGE_BYTES:usize=256*1024;
+fn uuid(id:&str)->bool{Uuid::parse_str(id).is_ok_and(|u|!u.is_nil()&&u.to_string()==id)}
+fn unavailable<T>(value:Result<T>)->Result<T>{value.map_err(|_|anyhow::anyhow!("Research progress unavailable or changed; reopen the project"))}
+
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProgressScope {
+    /// Server-owned opaque snapshot identity, not an authorization token.
+    pub view_id:String,
+    pub project_id:String,
+    pub project_generation:u64,
+    /// None only when the scheduler has never been initialized.
+    pub schedule_revision:Option<u64>,
+    pub schedule_sha256:Option<String>,
+}
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize)]
+pub struct ProgressCounts{pub done:usize,pub total:usize}
+impl From<(usize,usize)> for ProgressCounts{fn from(v:(usize,usize))->Self{Self{done:v.0,total:v.1}}}
+
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize)]
+#[serde(rename_all="snake_case")]
+pub enum ArchiveAvailability{Available,Missing,Unavailable}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize)]
+pub struct ProgressHeader{
+    pub scope:ProgressScope,
+    pub project_name:String,
+    pub schedule_initialized:bool,
+    pub schedule_title:Option<String>,
+    /// Totals include retained invalidated tasks/items; progress excludes
+    /// them per canonical scheduler rules. A 0/0 checklist isn't complete.
+    pub total_tasks:usize,pub total_todos:usize,pub total_attempts:usize,
+    pub task_progress:ProgressCounts,pub todo_progress:ProgressCounts,
+    pub effective_work_archive:ArchiveAvailability,
+    pub telemetry_archive:ArchiveAvailability,
+    /// Bodies and original wire prompts/results require a separate,
+    /// independently scoped owner-facing archive API; not implemented here.
+    pub transcript_text_available:bool,
+}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize)]
+pub struct RoleReceipt{
+    pub project_id:String,pub project_generation:u64,
+    pub binding_id:String,pub binding_revision:u64,
+    pub role:StudyAgentRole,pub name:String,
+}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize)]
+pub struct AgentReceipt{
+    pub profile_id:String,pub profile_revision:u64,pub profile_name:String,
+    pub executable_sha256:String,pub prompt_sha256:String,
+    /// Exact role receipt from the started attempt, never guessed from
+    /// profile role flags, current role pool or task assignment.
+    pub role:Option<RoleReceipt>,
+}
+fn agent_receipt(receipt:&AttemptAgentReceipt,project:&str)->AgentReceipt{
+    AgentReceipt{profile_id:receipt.profile_id.clone(),profile_revision:receipt.profile_revision,
+        profile_name:receipt.profile_name.clone(),executable_sha256:receipt.executable_sha256.clone(),
+        prompt_sha256:receipt.prompt_sha256.clone(),
+        role:receipt.role.as_ref().filter(|r|r.project_id==project).map(|r|RoleReceipt{
+            project_id:r.project_id.clone(),project_generation:r.project_generation,binding_id:r.binding_id.clone(),
+            binding_revision:r.binding_revision,role:r.role,name:r.name.clone(),
+        })}
+}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize)]
+pub struct DelegationReceipt{
+    pub event_revision:u64,pub parent_task_id:String,pub parent_attempt_id:String,
+}
+impl From<&RecordedDelegation> for DelegationReceipt{fn from(r:&RecordedDelegation)->Self{
+    Self{event_revision:r.event_revision,parent_task_id:r.parent_task_id.clone(),parent_attempt_id:r.parent_attempt_id.clone()}
+}}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize)]
+pub struct TaskTimes{
+    pub created_ms:u64,pub updated_ms:u64,pub attempt_count:u64,
+    pub last_run:Option<String>,pub claimed_ms:Option<u64>,
+    pub started_ms:Option<u64>,pub ended_ms:Option<u64>,pub invalidated_ms:Option<u64>,
+}
+impl From<&TaskTimeline> for TaskTimes{fn from(t:&TaskTimeline)->Self{
+    Self{created_ms:t.created_ms,updated_ms:t.updated_ms,attempt_count:t.attempt_count,
+        last_run:t.last_run.clone(),claimed_ms:t.claimed_ms,started_ms:t.started_ms,
+        ended_ms:t.ended_ms,invalidated_ms:t.invalidated_ms}
+}}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize)]
+pub struct MeasuredWork{
+    pub attempt_id:String,pub coverage:WorkCoverage,
+    /// Measured union of local tool intervals only if a single clock epoch;
+    /// None for multiple clocks. Never infer from wall time or tokens.
+    pub measured_ms:Option<u64>,pub observed_intervals:usize,pub clock_epochs:usize,
+    pub agent_time_unknown:bool,
+}
+fn work_receipt(run:&str,value:&EffectiveWorkSummary)->MeasuredWork{
+    MeasuredWork{attempt_id:run.into(),coverage:value.coverage,measured_ms:value.measured_ms,
+        observed_intervals:value.observed_intervals,clock_epochs:value.per_clock_ms.len(),
+        agent_time_unknown:value.agent_time_unknown}
+}
+#[derive(Clone,Debug,PartialEq,Serialize)]
+pub struct RecordedTurnStatistics{
+    pub attempt_id:String,pub session_epoch:String,pub turn:u64,pub telemetry_id:String,
+    pub project_generation:u64,pub started_ms:u64,pub ended_ms:u64,pub outcome:TurnOutcome,
+    /// Latest linked physical turn, not a logical-attempt total or a live
+    /// model rate. The canonical stats type distinguishes unknown/observed.
+    pub statistics:TurnStatistics,
+}
+#[derive(Clone,Debug,PartialEq,Serialize)]
+pub struct TaskProjection{
+    pub id:String,pub revision:u64,pub title:String,pub parent_id:Option<String>,
+    pub dependencies:Vec<String>,pub blocked_by:Vec<String>,pub status:TaskStatus,pub result_usable:bool,
+    pub active_run:Option<String>,pub times:TaskTimes,pub todo_progress:ProgressCounts,
+    pub assigned_agent:Option<TaskAgentChoice>,pub actual_attempt_agent:Option<AgentReceipt>,
+    pub delegation:Option<DelegationReceipt>,
+    pub effective_work:Option<MeasuredWork>,
+    pub latest_recorded_turn:Option<RecordedTurnStatistics>,
+}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize)]
+pub struct TodoProjection{
+    pub id:String,pub task_id:String,pub title:String,pub revision:u64,pub status:TodoStatus,
+    pub created_ms:u64,pub updated_ms:u64,pub started_ms:Option<u64>,
+    pub ended_ms:Option<u64>,pub invalidated_ms:Option<u64>,pub invalidated_reason:Option<String>,
+    /// Only actual explicitly item-bound receipts for the projected attempt.
+    pub effective_work:Option<MeasuredWork>,
+}
+#[derive(Clone,Debug,PartialEq,Serialize)]
+pub struct AttemptProjection{
+    pub task_id:String,pub attempt_id:String,pub claim_revision:u64,pub status:TaskStatus,
+    pub claimed_ms:u64,pub started_ms:Option<u64>,pub ended_ms:Option<u64>,
+    pub actual_agent:Option<AgentReceipt>,
+    /// For the timeline's latest run only in this slice. Older attempts have
+    /// no inferred measurements; absence is intentionally null.
+    pub effective_work:Option<MeasuredWork>,
+    pub latest_recorded_turn:Option<RecordedTurnStatistics>,
+}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(tag="kind",rename_all="snake_case",deny_unknown_fields)]
+pub enum ProgressPageKind{Tasks,Todos{task_id:Option<String>},Attempts{task_id:String}}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProgressCursor{
+    pub view_id:String,pub kind:ProgressPageKind,pub next_offset:usize,
+}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProgressPageRequest{
+    pub scope:ProgressScope,pub kind:ProgressPageKind,pub cursor:Option<ProgressCursor>,pub limit:usize,
+}
+#[derive(Clone,Debug,PartialEq,Serialize)]
+#[serde(tag="kind",content="rows",rename_all="snake_case")]
+pub enum ProgressRows{Tasks(Vec<TaskProjection>),Todos(Vec<TodoProjection>),Attempts(Vec<AttemptProjection>)}
+#[derive(Clone,Debug,PartialEq,Serialize)]
+pub struct ProgressPage{
+    pub scope:ProgressScope,pub rows:ProgressRows,pub total:usize,pub next:Option<ProgressCursor>,
+}
+
+// Intentionally not serializable, not Debug, and not a filesystem grant.
+// A server must hold it under the already authenticated owner's context,
+// rather than reconstructing it from arbitrary RPC-supplied IDs or paths.
+pub struct ResearchProgressView{
+    project:StudyProject,
+    schedule:Option<(StudyScheduleBinding,(u64,String))>,
+    header:ProgressHeader,
+    tasks:Vec<TaskProjection>,
+    todos:Vec<TodoProjection>,
+    attempts:Vec<AttemptProjection>,
+}
+
+fn no_schedule(project:&StudyProject)->Result<bool>{
+    match fs::symlink_metadata(project.root().join("schedule")){
+        Err(e) if e.kind()==std::io::ErrorKind::NotFound=>Ok(true),
+        Ok(_)=>Ok(false),
+        Err(e)=>Err(e.into()),
+    }
+}
+fn actual_turn(project:&str,generation:u64,task:&str,run:&str,agent:&AttemptAgentReceipt,r:&TurnTelemetryRecord,
+    transcripts:&TurnTranscriptStore)->Option<RecordedTurnStatistics>{
+    if r.local_session_id!=run||r.profile_id!=agent.profile_id||r.profile_revision!=agent.profile_revision
+        ||r.executable_sha256!=agent.executable_sha256{return None;}
+    let epoch=r.session_epoch.as_deref()?;
+    let t=transcripts.read(epoch,r.turn).ok()?;
+    let scope=&t.start.scope;
+    let transcript_generation=scope.project_revision.filter(|g|*g>0&&*g<=generation)?;
+    if let Some(role)=&agent.role{
+        if role.project_id!=project||role.project_generation!=transcript_generation{return None;}
+    }
+    let terminal=t.terminal.as_ref()?;
+    if t.start.local_id!=run||t.start.session_epoch!=epoch||t.start.turn!=r.turn
+        ||scope.project_id.as_deref()!=Some(project)||scope.task_id.as_deref()!=Some(task)
+        ||scope.task_attempt_id.as_deref()!=Some(run)||terminal.telemetry_id.as_deref()!=Some(r.id.as_str())
+        ||terminal.outcome!=r.outcome{return None;}
+    Some(RecordedTurnStatistics{attempt_id:run.into(),session_epoch:epoch.into(),turn:r.turn,
+        telemetry_id:r.id.clone(),project_generation:transcript_generation,
+        started_ms:r.started_at_unix_ms,ended_ms:r.ended_at_unix_ms,outcome:r.outcome,statistics:r.statistics.clone()})
+}
+fn metrics(project:&str,generation:u64,dash:&StudyDashboard,
+    archives:Result<(Option<TurnTelemetryStore>,Option<TurnTranscriptStore>)>)
+    ->(ArchiveAvailability,BTreeMap<String,RecordedTurnStatistics>){
+    let (telemetry,transcripts)=match archives{
+        Ok((Some(t),Some(a)))=>(t,a),
+        Ok(_)=>return (ArchiveAvailability::Missing,BTreeMap::new()),
+        Err(_)=>return (ArchiveAvailability::Unavailable,BTreeMap::new()),
+    };
+    let runs=dash.timelines.values().filter_map(|t|t.last_run.clone()).collect::<BTreeSet<_>>();
+    let Ok(records)=telemetry.latest_for_sessions(&runs)else{return (ArchiveAvailability::Unavailable,BTreeMap::new());};
+    let result=dash.timelines.iter().filter_map(|(task,t)|{
+        let run=t.last_run.as_deref()?;let agent=t.last_agent.as_ref()?;
+        let record=records.get(run)?;
+        actual_turn(project,generation,task,run,agent,record,&transcripts).map(|stats|(task.clone(),stats))
+    }).collect();
+    (ArchiveAvailability::Available,result)
+}
+fn work_metrics(project:&StudyProject,dash:&StudyDashboard)->(ArchiveAvailability,BTreeMap<WorkQuery,EffectiveWorkSummary>){
+    let mut queries=BTreeSet::new();
+    for t in &dash.schedule.tasks{
+        let Some(run)=dash.timelines.get(&t.id).and_then(|r|r.last_run.as_ref())else{continue;};
+        if matches!(t.status,TaskStatus::Pending|TaskStatus::Claimed)||t.status.is_active()&&t.active_run.as_ref()!=Some(run){continue;}
+        queries.insert(WorkQuery{task_id:t.id.clone(),attempt_id:run.clone(),item_id:None});
+    }
+    for item in &dash.todos{
+        if let Some(run)=dash.timelines.get(&item.task_id).and_then(|r|r.last_run.as_ref()){
+            let task=WorkQuery{task_id:item.task_id.clone(),attempt_id:run.clone(),item_id:None};
+            if queries.contains(&task){queries.insert(WorkQuery{item_id:Some(item.id.clone()),..task});}
+        }
+    }
+    match EffectiveWorkStore::open(project).and_then(|store|store.summaries(&queries)){
+        Ok(values)=>(ArchiveAvailability::Available,values),
+        Err(_)=>(ArchiveAvailability::Unavailable,BTreeMap::new()),
+    }
+}
+fn lookup_work(dash:&StudyDashboard,work:&BTreeMap<WorkQuery,EffectiveWorkSummary>,task:&str,item:Option<&str>)->Option<MeasuredWork>{
+    let run=dash.timelines.get(task)?.last_run.as_ref()?;
+    let value=work.get(&WorkQuery{task_id:task.into(),attempt_id:run.clone(),item_id:item.map(str::to_owned)})?;
+    (value.coverage!=WorkCoverage::Unknown).then(||work_receipt(run,value))
+}
+fn attempt_row(project:&str,dash:&StudyDashboard,a:&ProgressAttempt,work:&BTreeMap<WorkQuery,EffectiveWorkSummary>,
+    statistics:&BTreeMap<String,RecordedTurnStatistics>)->AttemptProjection{
+    let latest=dash.timelines.get(&a.task_id).and_then(|t|t.last_run.as_deref())==Some(a.attempt_id.as_str());
+    AttemptProjection{task_id:a.task_id.clone(),attempt_id:a.attempt_id.clone(),claim_revision:a.claim_revision,
+        status:a.status,claimed_ms:a.claimed_ms,started_ms:a.started_ms,ended_ms:a.ended_ms,
+        actual_agent:a.agent.as_ref().map(|agent|agent_receipt(agent,project)),
+        effective_work:latest.then(||lookup_work(dash,work,&a.task_id,None)).flatten(),
+        latest_recorded_turn:statistics.get(&a.task_id).filter(|t|latest&&t.attempt_id==a.attempt_id).cloned()}
+}
+
+impl ResearchProgressView{
+    /// Host-only: project already resolved under authenticated owner scope;
+    /// no remote request can select an arbitrary directory. Discovery never
+    /// creates a scheduler, telemetry archive, provider or workspace.
+    pub fn open(project:&StudyProject,expected_project_id:&str,expected_generation:u64,current:&dyn Fn()->bool)->Result<Self>{
+        Self::capture(project,expected_project_id,expected_generation,current,||Ok((
+            TurnTelemetryStore::device_existing()?,TurnTranscriptStore::device_existing()?
+        )))
+    }
+    fn capture(project:&StudyProject,expected_project_id:&str,expected_generation:u64,current:&dyn Fn()->bool,
+        archives:impl FnOnce()->Result<(Option<TurnTelemetryStore>,Option<TurnTranscriptStore>)>)->Result<Self>{
+        ensure!(uuid(expected_project_id)&&expected_generation>0&&current(),"Invalid or cancelled progress scope");
+        let project_state=unavailable(project.snapshot())?;
+        ensure!(project_state.id==expected_project_id&&project_state.generation==expected_generation,"Research project changed; refresh progress");
+        let absent=unavailable(no_schedule(project))?;
+        let mut view=Self{project:project.clone(),schedule:None,header:ProgressHeader{
+            scope:ProgressScope{view_id:Uuid::new_v4().to_string(),project_id:project_state.id.clone(),
+                project_generation:project_state.generation,schedule_revision:None,schedule_sha256:None},
+            project_name:project_state.name.clone(),schedule_initialized:false,schedule_title:None,
+            total_tasks:0,total_todos:0,total_attempts:0,task_progress:(0,0).into(),todo_progress:(0,0).into(),
+            effective_work_archive:ArchiveAvailability::Missing,telemetry_archive:ArchiveAvailability::Missing,transcript_text_available:false,
+        },tasks:vec![],todos:vec![],attempts:vec![]};
+        if !absent{
+            let binding=unavailable(StudyScheduleBinding::open(&project.root().join("schedule")))?;
+            let ProgressCapture{dashboard,stamp,attempts,delegations}=unavailable(binding.capture_progress())?;
+            ensure!(current(),"Progress request cancelled");
+            let (work_state,work)=work_metrics(project,&dashboard);
+            ensure!(current(),"Progress request cancelled");
+            let (telemetry_state,statistics)=metrics(&project_state.id,project_state.generation,&dashboard,archives());
+            view.header.scope.schedule_revision=Some(stamp.0);view.header.scope.schedule_sha256=Some(stamp.1.clone());
+            view.header.schedule_initialized=true;view.header.schedule_title=Some(dashboard.schedule.title.clone());
+            view.header.task_progress=dashboard.task_progress().into();view.header.todo_progress=dashboard.todo_progress(None).into();
+            view.header.total_tasks=dashboard.schedule.tasks.len();view.header.total_todos=dashboard.todos.len();view.header.total_attempts=attempts.len();
+            view.header.effective_work_archive=work_state;view.header.telemetry_archive=telemetry_state;
+            // Compute all checklist counts in one pass rather than N tasks ×
+            // M TODOs; canonical policy excludes invalidated tasks/items.
+            let active=dashboard.schedule.tasks.iter().filter(|t|t.status!=TaskStatus::Invalidated).map(|t|t.id.as_str()).collect::<BTreeSet<_>>();
+            let mut progress=BTreeMap::<&str,(usize,usize)>::new();
+            for item in &dashboard.todos{
+                if item.status!=TodoStatus::Invalidated&&active.contains(item.task_id.as_str()){
+                    let count=progress.entry(&item.task_id).or_default();count.1+=1;count.0+=usize::from(item.status==TodoStatus::Done);
+                }
+            }
+            for t in &dashboard.schedule.tasks{
+                let timeline=dashboard.timelines.get(&t.id).context("Canonical attempt timeline unavailable")?;
+                view.tasks.push(TaskProjection{id:t.id.clone(),revision:t.revision,title:t.title.clone(),parent_id:t.parent_id.clone(),
+                    dependencies:t.dependencies.clone(),blocked_by:t.blocked_by.clone(),status:t.status,result_usable:t.result_usable,
+                    active_run:t.active_run.clone(),times:timeline.into(),todo_progress:progress.get(t.id.as_str()).copied().unwrap_or_default().into(),
+                    assigned_agent:t.assigned_agent.clone(),actual_attempt_agent:timeline.last_agent.as_ref().map(|a|agent_receipt(a,&project_state.id)),
+                    delegation:delegations.get(&t.id).map(Into::into),effective_work:lookup_work(&dashboard,&work,&t.id,None),
+                    latest_recorded_turn:statistics.get(&t.id).cloned()});
+            }
+            view.todos=dashboard.todos.iter().map(|t|TodoProjection{id:t.id.clone(),task_id:t.task_id.clone(),title:t.title.clone(),
+                revision:t.revision,status:t.status,created_ms:t.created_ms,updated_ms:t.updated_ms,started_ms:t.started_ms,ended_ms:t.ended_ms,
+                invalidated_ms:t.invalidated_ms,invalidated_reason:t.invalidated_reason.clone(),effective_work:lookup_work(&dashboard,&work,&t.task_id,Some(&t.id))}).collect();
+            view.attempts=attempts.iter().map(|a|attempt_row(&project_state.id,&dashboard,a,&work,&statistics)).collect();
+            view.schedule=Some((binding,stamp));
+        }
+        view.check_current(current)?;
+        Ok(view)
+    }
+    fn check_current(&self,current:&dyn Fn()->bool)->Result<()>{
+        ensure!(current(),"Progress request cancelled");
+        let p=unavailable(self.project.snapshot())?;
+        ensure!(p.id==self.header.scope.project_id&&p.generation==self.header.scope.project_generation,
+            "Research project changed; refresh progress");
+        let same=match &self.schedule{
+            Some((binding,stamp))=>unavailable(binding.progress_head_matches(stamp))?,
+            None=>unavailable(no_schedule(&self.project))?,
+        };
+        let p_after=unavailable(self.project.snapshot())?;
+        ensure!(same&&p_after.id==p.id&&p_after.generation==p.generation&&current(),"Progress snapshot changed; refresh progress");
+        Ok(())
+    }
+    pub fn header(&self,current:&dyn Fn()->bool)->Result<ProgressHeader>{
+        self.check_current(current)?;Ok(self.header.clone())
+    }
+    /// Each page belongs to exactly this server-side view, same canonical
+    /// project generation and journal head. No filesystem/user paths accepted.
+    pub fn page(&self,request:ProgressPageRequest,current:&dyn Fn()->bool)->Result<ProgressPage>{
+        ensure!(request.scope==self.header.scope&&(1..=MAX_PROGRESS_PAGE).contains(&request.limit),"Invalid progress page scope or limit");
+        let offset=if let Some(cursor)=request.cursor.as_ref(){
+            ensure!(cursor.view_id==request.scope.view_id&&cursor.kind==request.kind&&cursor.next_offset>0,"Invalid progress page cursor");
+            cursor.next_offset
+        }else{0};
+        let check_task=|task:&str|->Result<()>{
+            ensure!(uuid(task)&&self.tasks.iter().any(|t|t.id==task),"Unknown task in progress scope");Ok(())
+        };
+        self.check_current(current)?;
+        let (rows,total,n)=match &request.kind{
+            ProgressPageKind::Tasks=>{
+                let (v,total)=bounded_rows(self.tasks.iter(),offset,request.limit)?;
+                let n=v.len();(ProgressRows::Tasks(v),total,n)
+            }
+            ProgressPageKind::Todos{task_id}=>{
+                if let Some(task)=task_id{check_task(task)?;}
+                let (v,total)=bounded_rows(self.todos.iter().filter(|t|task_id.as_ref().is_none_or(|id|id==&t.task_id)),offset,request.limit)?;
+                let n=v.len();(ProgressRows::Todos(v),total,n)
+            }
+            ProgressPageKind::Attempts{task_id}=>{
+                check_task(task_id)?;
+                let (v,total)=bounded_rows(self.attempts.iter().filter(|t|&t.task_id==task_id),offset,request.limit)?;
+                let n=v.len();(ProgressRows::Attempts(v),total,n)
+            }
+        };
+        let end=offset.checked_add(n).context("Invalid progress page offset")?;
+        let page=ProgressPage{scope:request.scope.clone(),rows,total,next:(end<total).then(||ProgressCursor{
+            view_id:request.scope.view_id,kind:request.kind,next_offset:end,
+        })};
+        ensure!(serde_json::to_vec(&page)?.len()<=MAX_PROGRESS_PAGE_BYTES,"Progress page response exceeds budget");
+        self.check_current(current)?;
+        Ok(page)
+    }
+}
+fn bounded_rows<'a,T:Clone+Serialize+'a>(rows:impl Iterator<Item=&'a T>+Clone,offset:usize,limit:usize)->Result<(Vec<T>,usize)>{
+    let total=rows.clone().count();
+    ensure!(offset<=total,"Invalid progress offset");
+    let mut out=vec![];let mut bytes=4096usize; // reserves typed page envelope
+    for row in rows.skip(offset).take(limit){
+        let len=serde_json::to_vec(row)?.len();
+        let next=bytes.checked_add(len+1).context("Progress row budget overflow")?;
+        if next>MAX_PROGRESS_PAGE_BYTES{ensure!(!out.is_empty(),"Progress row exceeds response budget");break;}
+        out.push(row.clone());bytes=next;
+    }
+    Ok((out,total))
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    use crate::{study_scheduler::{StudyStore,TaskSpec,AttemptRoleReceipt},
+        effective_work::{WorkRecorder,WorkScope,WorkItemWitness,WorkKind}};
+    use litshop_plugins::{
+        turn_telemetry::{TokenBasis,ToolObservation,TurnConfigSnapshot},
+        agent_telemetry::CanonicalTokens,
+        turn_transcript::{TranscriptScope,TranscriptStart,TranscriptTerminal},
+    };
+    use serde_json::json;
+    use sha2::{Digest,Sha256};
+    use std::{path::Path,time::Duration};
+    fn setup()->Result<(tempfile::TempDir,StudyProject)>{
+        let temp=tempfile::tempdir()?;
+        let lib=temp.path().join("absolute-private-library");fs::create_dir(&lib)?;
+        let p=StudyProject::create(&temp.path().join("absolute-private-projects"),&lib,"Progress fixture","Owner private description")?;
+        Ok((temp,p))
+    }
+    fn store(p:&StudyProject)->Result<StudyStore>{
+        fs::create_dir(p.root().join("schedule"))?;
+        StudyStore::create(&p.root().join("schedule"),"Plan","Private goal")
+    }
+    fn open(p:&StudyProject)->Result<ResearchProgressView>{
+        let identity=p.snapshot()?;
+        ResearchProgressView::capture(p,&identity.id,identity.generation,&||true,||Ok((None,None)))
+    }
+    fn task_spec(title:&str,dep:Vec<String>,parent_id:Option<String>)->TaskSpec{
+        TaskSpec{title:title.into(),prompt:"NEVER_PROJECT_PROMPT".into(),dependencies:dep,parent_id}
+    }
+    fn task_revision(s:&StudyStore,id:&str)->Result<u64>{
+        Ok(s.snapshot()?.tasks.into_iter().find(|t|t.id==id).context("task missing")?.revision)
+    }
+    fn todo(s:&mut StudyStore,task:&str,title:&str)->Result<String>{
+        let revision=task_revision(s,task)?;
+        s.add_todo(s.snapshot()?.revision,task,revision,None,title,&||true)
+    }
+    fn mark(s:&mut StudyStore,task:&str,id:&str,run:Option<String>,status:TodoStatus,reason:&str)->Result<()>{
+        let d=s.dashboard()?;let t=d.todos.iter().find(|t|t.id==id).context("todo missing")?;
+        s.set_todo_status(d.schedule.revision,task,task_revision(s,task)?,run,id,t.revision,status,reason,&||true)
+    }
+    fn request(v:&ResearchProgressView,kind:ProgressPageKind,limit:usize,cursor:Option<ProgressCursor>)->ProgressPageRequest{
+        ProgressPageRequest{scope:v.header.scope.clone(),kind,cursor,limit}
+    }
+    fn rows(v:&ResearchProgressView,kind:ProgressPageKind)->Result<ProgressRows>{
+        Ok(v.page(request(v,kind,32,None),&||true)?.rows)
+    }
+    fn running(s:&mut StudyStore,task:&str,agent:Option<AttemptAgentReceipt>)->Result<String>{
+        let run=s.claim_ready(1,&BTreeMap::from([(task.into(),task_revision(s,task)?)]))?.pop().context("claim missing")?.run_id;
+        s.mark_running_with_agent(task,&run,agent)?;
+        Ok(run)
+    }
+    #[test]
+    fn missing_scheduler_read_never_initializes_and_exact_owner_scope_expires()->Result<()>{
+        let(_tmp,p)=setup()?;
+        let view=open(&p)?;
+        let head=view.header(&||true)?;
+        assert!(!head.schedule_initialized&&head.scope.schedule_revision.is_none()&&head.scope.schedule_sha256.is_none());
+        assert_eq!(head.task_progress,ProgressCounts{done:0,total:0});
+        assert!(!p.root().join("schedule").exists());
+        assert!(!p.root().join("effective-work-v1").exists());
+        assert!(matches!(rows(&view,ProgressPageKind::Tasks)?,ProgressRows::Tasks(t)if t.is_empty()));
+        assert!(ResearchProgressView::open(&p,&Uuid::new_v4().to_string(),head.scope.project_generation,&||true).is_err());
+        assert!(view.header(&||false).is_err());
+        let _s=store(&p)?;
+        assert!(view.header(&||true).is_err());
+        let fresh=open(&p)?;
+        assert!(fresh.header(&||true)?.schedule_initialized);
+        assert!(fresh.page(request(&view,ProgressPageKind::Tasks,1,None),&||true).is_err());
+        Ok(())
+    }
+    #[test]
+    fn actual_live_scheduler_tree_progress_history_and_work_are_read_only()->Result<()>{
+        let(tmp,p)=setup()?;let project=p.snapshot()?;let mut s=store(&p)?;
+        let parent=s.add_task(task_spec("Coordinator parent",vec![],None))?;
+        let child=s.add_task(task_spec("Dependent child",vec![parent.clone()],Some(parent.clone())))?;
+        let other=s.add_task(task_spec("Independent",vec![],None))?;
+        let work=todo(&mut s,&parent,"Evidence read")?;
+        let excluded=todo(&mut s,&parent,"Obsolete")?;
+        mark(&mut s,&parent,&excluded,None,TodoStatus::Invalidated,"replaced by reviewed plan")?;
+        let child_item=todo(&mut s,&child,"Wait dependency")?;
+        let first=running(&mut s,&parent,None)?;
+        s.finish(&parent,&first,TaskStatus::Failed,"NEVER_PROJECT_OUTPUT")?;
+        s.retry(&parent,task_revision(&s,&parent)?,"owner reviewed retry")?;
+        let actual=AttemptAgentReceipt{profile_id:"fixture-profile".into(),profile_revision:3,profile_name:"Fixture Agent".into(),
+            executable_sha256:"a".repeat(64),prompt_sha256:"b".repeat(64),
+            role:Some(AttemptRoleReceipt{project_id:project.id.clone(),project_generation:project.generation,
+                binding_id:Uuid::new_v4().to_string(),binding_revision:2,role:StudyAgentRole::Coordinator,name:"Lead".into()})};
+        let current=running(&mut s,&parent,Some(actual.clone()))?;
+        mark(&mut s,&parent,&work,Some(current.clone()),TodoStatus::Running,"reviewed")?;
+        let d=s.dashboard()?;
+        let item=d.todos.iter().find(|t|t.id==work).unwrap();
+        let recorder=WorkRecorder::for_session(&p,WorkScope{project_id:project.id.clone(),project_generation:project.generation,
+            task_id:parent.clone(),attempt_id:current.clone(),item:Some(WorkItemWitness{item_id:work.clone(),item_revision:item.revision})})?;
+        recorder.measure(WorkKind::ProjectRead,||std::thread::sleep(Duration::from_millis(7)));
+        let view=open(&p)?;let header=view.header(&||true)?;
+        assert_eq!(header.scope.schedule_revision,Some(d.schedule.revision));
+        assert_eq!(header.total_tasks,3);assert_eq!(header.total_todos,3);assert_eq!(header.total_attempts,2);
+        assert_eq!(header.task_progress,ProgressCounts{done:0,total:3});
+        assert_eq!(header.todo_progress,ProgressCounts{done:0,total:2});
+        assert_eq!(header.telemetry_archive,ArchiveAvailability::Missing);
+        // Page while exclusive writer remains open. Viewing cannot recover the
+        // active run, acquire writer lease, change the journal or claim child.
+        let ProgressRows::Tasks(all)=rows(&view,ProgressPageKind::Tasks)?else{panic!()};
+        assert_eq!(s.dashboard()?,d);
+        let a=all.iter().find(|t|t.id==parent).unwrap();
+        let b=all.iter().find(|t|t.id==child).unwrap();
+        assert_eq!(a.status,TaskStatus::Running);assert_eq!(a.active_run.as_ref(),Some(&current));assert!(a.times.started_ms.is_some()&&a.times.ended_ms.is_none());
+        assert_eq!(a.times.attempt_count,2);assert_eq!(a.actual_attempt_agent.as_ref().unwrap().role.as_ref().unwrap().role,StudyAgentRole::Coordinator);
+        assert!(a.assigned_agent.is_none());assert!(b.delegation.is_none(),"ordinary parent relation isn't coordinator delegation");
+        assert_eq!(b.parent_id.as_ref(),Some(&parent));assert_eq!(b.dependencies,vec![parent.clone()]);
+        assert_eq!(b.blocked_by,vec![parent.clone()]);assert_eq!(b.todo_progress,ProgressCounts{done:0,total:1});
+        let measured=a.effective_work.as_ref().unwrap();assert_eq!(measured.coverage,WorkCoverage::Partial);
+        assert!(measured.agent_time_unknown&&measured.measured_ms.unwrap()>=7);
+        assert!(a.latest_recorded_turn.is_none());
+        let ProgressRows::Todos(shared)=rows(&view,ProgressPageKind::Todos{task_id:None})?else{panic!()};
+        assert_eq!(shared.len(),3);
+        let obsolete=shared.iter().find(|t|t.id==excluded).unwrap();
+        assert_eq!(obsolete.invalidated_reason.as_deref(),Some("replaced by reviewed plan"));
+        assert!(obsolete.invalidated_ms.is_some()&&obsolete.effective_work.is_none());
+        let active=shared.iter().find(|t|t.id==work).unwrap();
+        assert!(active.effective_work.as_ref().is_some_and(|m|m.attempt_id==current));
+        let ProgressRows::Todos(filtered)=rows(&view,ProgressPageKind::Todos{task_id:Some(child.clone())})?else{panic!()};
+        assert_eq!(filtered.len(),1);assert_eq!(filtered[0].id,child_item);
+        assert!(filtered[0].effective_work.is_none());
+        let ProgressRows::Attempts(attempts)=rows(&view,ProgressPageKind::Attempts{task_id:parent.clone()})?else{panic!()};
+        assert_eq!(attempts.len(),2);
+        assert_eq!(attempts[0].attempt_id,current);assert_eq!(attempts[0].status,TaskStatus::Running);
+        assert_eq!(attempts[1].attempt_id,first);assert_eq!(attempts[1].status,TaskStatus::Failed);
+        assert!(attempts[1].ended_ms.is_some()&&attempts[1].actual_agent.is_none()&&attempts[1].effective_work.is_none());
+        let wire=serde_json::to_string(&(header,all,shared,attempts))?;
+        assert!(!wire.contains(tmp.path().to_str().unwrap())&&!wire.contains("absolute-private-library")&&!wire.contains("NEVER_PROJECT_PROMPT")&&!wire.contains("NEVER_PROJECT_OUTPUT"));
+        // Stale view/cursor must not rebind to a changed journal.
+        let page=view.page(request(&view,ProgressPageKind::Tasks,1,None),&||true)?;
+        let cursor=page.next.unwrap();
+        let bad=request(&view,ProgressPageKind::Todos{task_id:None},1,Some(cursor.clone()));
+        assert!(view.page(bad,&||true).is_err());
+        let other_page=view.page(request(&view,ProgressPageKind::Tasks,1,Some(cursor.clone())),&||true)?;
+        assert!(matches!(other_page.rows,ProgressRows::Tasks(t)if t.len()==1));
+        s.invalidate(&other,task_revision(&s,&other)?,"Owner superseded")?;
+        assert!(view.page(request(&view,ProgressPageKind::Tasks,1,Some(cursor)),&||true).is_err());
+        let fresh=open(&p)?;assert_eq!(fresh.header(&||true)?.task_progress.total,2);
+        p.update_metadata(project.generation,"Changed","Owner edited")?;
+        assert!(fresh.header(&||true).is_err());
+        Ok(())
+    }
+    #[test]
+    fn actual_delegation_provenance_survives_parent_change_and_no_fake_child_launch()->Result<()>{
+        use crate::study_scheduler::{TodoEdit,LiveCheckpointWriter};
+        let(_tmp,p)=setup()?;
+        let initial=p.snapshot()?;
+        let lead=Uuid::new_v4().to_string();let review=Uuid::new_v4().to_string();
+        let project=p.declare_agent(initial.generation,StudyAgentRole::Coordinator,"Lead",&lead,"Lead profile")?;
+        let project=p.declare_agent(project.generation,StudyAgentRole::Reviewer,"Reviewer",&review,"Reviewer profile")?;
+        let lead_binding=project.agent_bindings.iter().find(|a|a.profile_id==lead).context("lead binding missing")?;
+        let review_binding=project.agent_bindings.iter().find(|a|a.profile_id==review).context("review binding missing")?;
+        let mut s=store(&p)?;
+        let parent=s.add_task(task_spec("Parent",vec![],None))?;
+        let other=s.add_task(task_spec("Another branch",vec![],None))?;
+        let agent=AttemptAgentReceipt{profile_id:lead,profile_revision:1,profile_name:"Lead profile".into(),
+            executable_sha256:"a".repeat(64),prompt_sha256:"b".repeat(64),role:Some(AttemptRoleReceipt{
+                project_id:project.id.clone(),project_generation:project.generation,binding_id:lead_binding.id.clone(),
+                binding_revision:lead_binding.revision,role:StudyAgentRole::Coordinator,name:lead_binding.name.clone(),
+            })};
+        let run=running(&mut s,&parent,Some(agent))?;
+        let mut writer=LiveCheckpointWriter::register(&s)?;
+        let bound=StudyScheduleBinding::open(s.root())?;
+        let before=bound.read(None)?;
+        let choice=TaskAgentChoice{profile_id:review.clone(),profile_revision:1,
+            binding:Some((review_binding.id.clone(),review_binding.revision))};
+        let reviewed=before.prepare_edit(before.stamp().0,TodoEdit::Delegate{
+            spec:task_spec("Delegated review",vec![parent.clone()],Some(parent.clone())),agent:choice.clone(),parent_run:run.clone(),
+        })?;
+        let worker_project=p.clone();let worker_snapshot=project.clone();
+        let (tx,rx)=std::sync::mpsc::channel();
+        let worker=std::thread::spawn(move||{let _=tx.send(reviewed.apply_reviewed(&worker_project,&worker_snapshot,&||true));});
+        let deadline=std::time::Instant::now()+Duration::from_secs(5);
+        let committed=loop{
+            writer.poll(&mut s)?;
+            if let Ok(result)=rx.try_recv(){break result?;}
+            ensure!(std::time::Instant::now()<deadline,"Delegation fixture did not commit");
+            std::thread::sleep(Duration::from_millis(2));
+        };
+        worker.join().expect("reviewed delegation worker");
+        let child=committed.task.id;
+        let view=open(&p)?;
+        let ProgressRows::Tasks(tasks)=rows(&view,ProgressPageKind::Tasks)?else{panic!()};
+        let a=tasks.iter().find(|t|t.id==child).unwrap();
+        let receipt=a.delegation.as_ref().context("Delegation evidence missing")?;
+        assert_eq!(receipt.parent_task_id,parent);assert_eq!(receipt.parent_attempt_id,run);
+        assert_eq!(receipt.event_revision,committed.event_seq);
+        assert_eq!(a.assigned_agent.as_ref(),Some(&choice));
+        assert!(a.actual_attempt_agent.is_none()&&a.times.started_ms.is_none()&&a.status==TaskStatus::Pending);
+        assert_eq!(view.header(&||true)?.total_attempts,1);
+        s.finish(&parent,&run,TaskStatus::Succeeded,"Plan recorded")?;
+        // Organizational reparenting must not rewrite original provenance.
+        s.edit_task(&child,task_revision(&s,&child)?,task_spec("Delegated review",vec![parent.clone()],Some(other.clone())))?;
+        let updated=open(&p)?;
+        let ProgressRows::Tasks(tasks)=rows(&updated,ProgressPageKind::Tasks)?else{panic!()};
+        let a=tasks.iter().find(|t|t.id==child).unwrap();
+        assert_eq!(a.parent_id.as_deref(),Some(other.as_str()));
+        assert_eq!(a.delegation.as_ref().unwrap().parent_task_id,parent);
+        assert_eq!(a.delegation.as_ref().unwrap().parent_attempt_id,run);
+        Ok(())
+    }
+    /// Fixture uses the production archive readers and canonical envelope
+    /// format; test data are synthetic, not a real provider measurement.
+    fn archive_file<T:Serialize>(path:&Path,record:&T)->Result<()>{
+        use std::io::Write;
+        let body=serde_json::to_vec(record)?;
+        let envelope=json!({"format":1,"sha256":format!("{:x}",Sha256::digest(&body)),"record":record});
+        // Transcript checks canonical re-serialization, so envelope ordering
+        // does not change the start receipt digest.
+        let mut o=fs::OpenOptions::new();o.write(true).create_new(true);
+        #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;o.mode(0o600);}
+        o.open(path)?.write_all(&serde_json::to_vec(&envelope)?)?;Ok(())
+    }
+    #[test]
+    fn persisted_turn_metrics_require_exact_attempt_profile_and_transcript_link()->Result<()>{
+        let(tmp,p)=setup()?;let identity=p.snapshot()?;let mut s=store(&p)?;
+        let task=s.add_task(task_spec("Metric",vec![],None))?;
+        let agent=AttemptAgentReceipt{profile_id:"fixture".into(),profile_revision:1,profile_name:"Fixture".into(),
+            executable_sha256:"a".repeat(64),prompt_sha256:"b".repeat(64),role:None};
+        let run=running(&mut s,&task,Some(agent.clone()))?;
+        let base=tmp.path().join("archive");fs::create_dir(&base)?;
+        let telemetry=TurnTelemetryStore::open(&base)?;let transcripts=TurnTranscriptStore::open(&base)?;
+        let epoch=Uuid::new_v4().to_string();
+        let id=Uuid::new_v4().to_string();
+        let stats=TurnStatistics{tokens:CanonicalTokens{write:Some(9),..Default::default()},token_basis:TokenBasis::ObservedModelCalls,
+            observed_model_calls:1,tools:ToolObservation::default(),elapsed_ms:400,average_tps:Some(22.5),
+            max_tps:None,rpm:None,cache_hit_percent:None};
+        let record=TurnTelemetryRecord{id:id.clone(),local_session_id:run.clone(),session_epoch:Some(epoch.clone()),
+            profile_id:agent.profile_id.clone(),profile_revision:agent.profile_revision,executable_sha256:agent.executable_sha256.clone(),
+            turn:1,started_at_unix_ms:100,ended_at_unix_ms:500,outcome:TurnOutcome::Completed,config_before:TurnConfigSnapshot::default(),
+            config_after:TurnConfigSnapshot::default(),context_before:None,context_after:None,cumulative_before:None,cumulative_after:None,
+            cost_before:None,cost_after:None,quota_before:None,quota_after:None,quota_after_observed:false,reported_turn:None,
+            model_calls:vec![],model_calls_truncated:false,statistics:stats};
+        telemetry.append(&record)?;
+        let capture=||ResearchProgressView::capture(&p,&identity.id,identity.generation,&||true,
+            ||Ok((Some(telemetry.clone()),Some(transcripts.clone()))));
+        let no_transcript=capture()?;
+        assert!(matches!(rows(&no_transcript,ProgressPageKind::Tasks)?,ProgressRows::Tasks(t)if t[0].latest_recorded_turn.is_none()));
+        let start=TranscriptStart{local_id:run.clone(),session_epoch:epoch.clone(),turn:1,
+            scope:TranscriptScope{project_id:Some(identity.id.clone()),project_revision:Some(identity.generation),task_id:Some(task.clone()),task_attempt_id:Some(run.clone())},
+            started_at_unix_ms:100,user_text:"RAW_PROVIDER_PROMPT_NEVER_EMIT".into()};
+        let dir=base.join("turn-transcripts-v1").join(&epoch);
+        let mut b=fs::DirBuilder::new();#[cfg(unix)]{use std::os::unix::fs::DirBuilderExt;b.mode(0o700);}b.create(&dir)?;
+        archive_file(&dir.join("1.start.json"),&start)?;
+        let terminal=TranscriptTerminal{start_sha256:format!("{:x}",Sha256::digest(serde_json::to_vec(&start)?)),outcome:TurnOutcome::Completed,
+            ended_at_unix_ms:500,assistant_text:"RAW_PROVIDER_RESPONSE_NEVER_EMIT".into(),truncated:false,telemetry_id:Some(id.clone())};
+        archive_file(&dir.join("1.end.json"),&terminal)?;
+        let view=capture()?;
+        let ProgressRows::Tasks(tasks)=rows(&view,ProgressPageKind::Tasks)?else{panic!()};
+        let actual=tasks[0].latest_recorded_turn.as_ref().context("linked turn missing")?;
+        assert_eq!(actual.statistics.tokens.write,Some(9));assert_eq!(actual.telemetry_id,id);assert_eq!(actual.attempt_id,run);
+        assert!(actual.statistics.max_tps.is_none());
+        let wire=serde_json::to_string(&tasks)?;
+        assert!(!wire.contains("RAW_PROVIDER")&&!wire.contains(base.to_str().unwrap()));
+        let mut wrong_agent=agent.clone();wrong_agent.profile_revision+=1;
+        assert!(actual_turn(&identity.id,identity.generation,&task,&run,&wrong_agent,&record,&transcripts).is_none());
+        assert!(actual_turn(&identity.id,identity.generation,&Uuid::new_v4().to_string(),&run,&agent,&record,&transcripts).is_none());
+        let mut stale=record.clone();stale.id=Uuid::new_v4().to_string();stale.session_epoch=Some(Uuid::new_v4().to_string());stale.turn=2;
+        telemetry.append(&stale)?;
+        let new_view=capture()?;
+        assert!(matches!(rows(&new_view,ProgressPageKind::Tasks)?,ProgressRows::Tasks(t)if t[0].latest_recorded_turn.is_none()));
+        Ok(())
+    }
+    #[test]
+    fn byte_bounded_pages_never_silently_truncate_rows()->Result<()>{
+        let(_tmp,p)=setup()?;let mut s=store(&p)?;
+        let task=s.add_task(task_spec("Many checklist entries",vec![],None))?;
+        for i in 0..5{
+            let item=todo(&mut s,&task,&format!("Item {i}"))?;
+            mark(&mut s,&task,&item,None,TodoStatus::Invalidated,&"\u{1}".repeat(16*1024))?;
+        }
+        let view=open(&p)?;let mut cursor=None;let mut all=BTreeSet::new();let mut pages=0;
+        loop{
+            let page=view.page(request(&view,ProgressPageKind::Todos{task_id:None},32,cursor.take()),&||true)?;
+            assert_eq!(page.total,5);assert!(serde_json::to_vec(&page)?.len()<=MAX_PROGRESS_PAGE_BYTES);
+            let ProgressRows::Todos(items)=page.rows else{panic!()};
+            for item in items{assert_eq!(item.invalidated_reason.as_ref().unwrap().len(),16*1024);assert!(all.insert(item.id));}
+            pages+=1;cursor=page.next;if cursor.is_none(){break;}
+        }
+        assert!(pages>1);assert_eq!(all.len(),5);Ok(())
+    }
+}

@@ -996,7 +996,7 @@ impl Workbench {
                             .children(checked.then(||ds::icon("check",0xFFFFFF,13.)))
                             .tooltip(|w,cx|gpui_component::tooltip::Tooltip::new(crate::i18n::text("reader.annotation-note.select")).build(w,cx))
                             .on_click(cx.listener(move|this,_,_,cx|this.toggle_annotation_note(serial,select_id.clone(),sha.clone(),cx))))
-                        .child(ds::icon(style.icon(),color.unwrap_or(ds::MUTED),17.))
+                        .child(ds::state_icon(style.icon(),color.unwrap_or(ds::MUTED),17.))
                         .child(div().flex_1().text_sm().child(p.map(|p|format!("{} {p}",crate::i18n::text("text-page"))).unwrap_or_else(||crate::i18n::text("text-annotations").into())))
                         .children(color.map(|color| annotation_swatch(("ann-card-color",i),color,"reader.annotation.filter.color",r.sidebar_ann_filter.color==Some(color)).on_click(cx.listener(move|this,_,_,cx|{
                             if let Some(r)=this.reader.as_mut().filter(|r|r.open_serial==serial){r.sidebar_ann_filter.color=if r.sidebar_ann_filter.color==Some(color){None}else{Some(color)};r.sidebar_ann_limit=100;}cx.notify();

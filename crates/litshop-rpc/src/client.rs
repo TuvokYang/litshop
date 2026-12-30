@@ -250,6 +250,7 @@ impl Client {
                 if let Some(c) = self.caps.as_mut() {
                     c.mutation = false;
                     c.committed_event_poll = false;
+                    c.metadata_recovery = false;
                     c.owner_session.clear();
                 }
                 Ok(())
@@ -260,6 +261,33 @@ impl Client {
     pub fn poll_committed_events(&mut self, p: PollCommittedEvents) -> Result<CommittedEvents> {
         match self.request(Method::PollCommittedEvents(p))? {
             Reply::CommittedEvents(v) => Ok(v),
+            _ => self.unexpected(),
+        }
+    }
+    pub fn inspect_metadata_recovery(
+        &mut self,
+        p: InspectMetadataRecovery,
+    ) -> Result<RecoveryStatus> {
+        match self.request(Method::InspectMetadataRecovery(p))? {
+            Reply::RecoveryStatus(v) => Ok(v),
+            _ => self.unexpected(),
+        }
+    }
+    pub fn review_metadata_recovery(
+        &mut self,
+        p: ReviewMetadataRecovery,
+    ) -> Result<RecoveryReview> {
+        match self.request(Method::ReviewMetadataRecovery(p))? {
+            Reply::RecoveryReview(v) => Ok(v),
+            _ => self.unexpected(),
+        }
+    }
+    pub fn commit_metadata_recovery(
+        &mut self,
+        p: CommitMetadataRecovery,
+    ) -> Result<RecoveryOutcome> {
+        match self.request(Method::CommitMetadataRecovery(p))? {
+            Reply::RecoveryOutcome(v) => Ok(v),
             _ => self.unexpected(),
         }
     }

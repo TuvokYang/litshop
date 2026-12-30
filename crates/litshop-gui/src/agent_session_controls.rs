@@ -2,7 +2,8 @@
 //! are the only selectable values; labels and telemetry remain display data.
 use super::*;
 use gpui::WeakEntity;
-use gpui_component::{menu::PopupMenu,Disableable};
+use gpui_component::{menu::PopupMenu,Disableable,ActiveTheme};
+use super::agent_composer_palette::ComposerPalette;
 use litshop_plugins::acp_sessions::{AgentOptionView,SessionStatus};
 
 fn option_icon(category:Option<&str>)->&'static str{
@@ -40,15 +41,15 @@ fn value_name(value:&ConfigValue,name:&str)->String{
         ConfigValue::Select(id)=>if id==name{approval_visible(name)}else{format!("{} · {}",approval_visible(name),approval_visible(id))},
     }
 }
-fn choice_items(mut menu:PopupMenu,option:&AgentOptionView,id:&str,revision:u64,weak:&WeakEntity<AgentWindow>)->PopupMenu{
+fn choice_items(mut menu:PopupMenu,option:&AgentOptionView,id:&str,epoch:&str,revision:u64,weak:&WeakEntity<AgentWindow>)->PopupMenu{
     for (value,name) in &option.values{
-        let value=value.clone();let oid=option.id.clone();let session=id.to_owned();let weak=weak.clone();
+        let value=value.clone();let oid=option.id.clone();let session=id.to_owned();let epoch=epoch.to_owned();let weak=weak.clone();
         menu=menu.item(PopupMenuItem::new(value_name(&value,name)).checked(value==option.current)
             .on_click(move|_,_,cx|{
                 let _=weak.update(cx,|this,cx|{
                     // A menu from another tab or older provider projection
                     // cannot mutate the currently selected session.
-                    if this.active!=session{return;}
+                    if this.active!=session||this.manager.status(&session).is_none_or(|s|s.session_epoch!=epoch||s.config_revision!=revision){return;}
                     let result=this.manager.set_config_option(&session,revision,&oid,value.clone());
                     this.report_live_action(&session,result.map(|_|()),cx);
                 });
@@ -58,32 +59,33 @@ fn choice_items(mut menu:PopupMenu,option:&AgentOptionView,id:&str,revision:u64,
 }
 // Toolbar controls have a transparent resting state; the composer shell is the only border.
 
-const COMPOSER_CONTROL_HOVER:u32=0xE2E6EA;
-const COMPOSER_CONTROL_ACTIVE:u32=0xD7DCE2;
 const COMPOSER_CONTROL_SIZE:f32=34.;
+pub(super) fn composer_palette(cx:&App)->ComposerPalette{ComposerPalette::for_dark(cx.theme().mode.is_dark())}
 fn flat_variant(cx:&App)->gpui_component::button::ButtonCustomVariant{
+    let palette=composer_palette(cx);
     gpui_component::button::ButtonCustomVariant::new(cx)
         .color(gpui::rgba(0x00000000).into()).border(gpui::rgba(0x00000000).into())
-        .foreground(rgb(ds::INK).into()).hover(rgb(COMPOSER_CONTROL_HOVER).into())
-        .active(rgb(COMPOSER_CONTROL_ACTIVE).into()).shadow(false)
+        .foreground(rgb(palette.ink).into()).hover(rgb(palette.hover).into())
+        .active(rgb(palette.active).into()).shadow(false)
 }
 fn flat_dropdown(id:impl Into<gpui::ElementId>,icon:&'static str,label:&str,tip:impl Into<SharedString>,enabled:bool,compact:bool,cx:&App)->Button{
+    let palette=composer_palette(cx);
     let button=Button::new(id).small().custom(flat_variant(cx)).rounded(px(6.))
         .h(px(COMPOSER_CONTROL_SIZE)).min_w(px(COMPOSER_CONTROL_SIZE)).px_2()
         .tooltip(tip).disabled(!enabled);
     // Explicit child foreground avoids the component's generic red hover
     // text. Narrow and wide controls have exactly one presentation.
     if compact{
-        button.w(px(COMPOSER_CONTROL_SIZE)).px_0().child(ds::icon(icon,if enabled{ds::INK}else{ds::MUTED},17.))
+        button.w(px(COMPOSER_CONTROL_SIZE)).px_0().child(ds::icon(icon,if enabled{palette.ink}else{palette.muted},17.))
     }else{
-        button.child(div().text_xs().text_color(rgb(if enabled{ds::INK}else{ds::MUTED})).child(label.to_owned()))
+        button.child(div().text_xs().text_color(rgb(if enabled{palette.ink}else{palette.muted})).child(label.to_owned()))
     }
 }
-fn append_config_submenus(mut menu:PopupMenu,options:&[AgentOptionView],session:&str,revision:u64,weak:&WeakEntity<AgentWindow>,window:&mut Window,cx:&mut Context<PopupMenu>)->PopupMenu{
+fn append_config_submenus(mut menu:PopupMenu,options:&[AgentOptionView],session:&str,epoch:&str,revision:u64,weak:&WeakEntity<AgentWindow>,window:&mut Window,cx:&mut Context<PopupMenu>)->PopupMenu{
     for option in options.iter().cloned(){
         let title=format!("{} · {}",preview(&option.label,28),preview_visible(&exact_current(&option),20));
-        let id=session.to_owned();let weak=weak.clone();
-        menu=menu.submenu(title,window,cx,move|menu,_,_|choice_items(menu,&option,&id,revision,&weak));
+        let id=session.to_owned();let epoch=epoch.to_owned();let weak=weak.clone();
+        menu=menu.submenu(title,window,cx,move|menu,_,_|choice_items(menu,&option,&id,&epoch,revision,&weak));
     }
     menu
 }
@@ -94,23 +96,23 @@ fn direct_control(option:&AgentOptionView,index:usize,status:&SessionStatus,enab
     let current=exact_current(option);
     let exact=match &option.current{ConfigValue::Boolean(v)=>v.to_string(),ConfigValue::Select(v)=>approval_visible(v)};
     let tip=format!("{} · {}\n{} = {}{}",approval_visible(&option.label),current,approval_visible(&option.id),exact,option.description.as_ref().map(|v|format!("\n{}",approval_visible(v))).unwrap_or_default());
-    let id=status.local_id.clone();let revision=status.config_revision;
+    let id=status.local_id.clone();let epoch=status.session_epoch.clone();let revision=status.config_revision;
     let icon=option_icon(option.category.as_deref());let option=option.clone();
     let text=preview_visible(&current,16);
-    let button=flat_dropdown(SharedString::from(format!("live-acp-option-{}-{index}",status.local_id)),icon,&text,tip,enabled,compact,cx);
+    let button=flat_dropdown(SharedString::from(format!("live-acp-option-{}-{}-{}-{index}",status.local_id,status.session_epoch,status.config_revision)),icon,&text,tip,enabled,compact,cx);
     button.dropdown_menu_with_anchor(gpui::Corner::BottomLeft,move|menu,window,cx|{
-        let menu=choice_items(menu,&option,&id,revision,&weak);
-        append_config_submenus(menu,&additional,&id,revision,&weak,window,cx)
+        let menu=choice_items(menu,&option,&id,&epoch,revision,&weak);
+        append_config_submenus(menu,&additional,&id,&epoch,revision,&weak,window,cx)
     })
 }
-fn readonly_current(id:&'static str,icon:&'static str,label:&'static str,value:&str,compact:bool)->gpui::Stateful<Div>{
+fn readonly_current(id:&'static str,icon:&'static str,label:&'static str,value:&str,compact:bool,palette:ComposerPalette)->gpui::Stateful<Div>{
     let tip:SharedString=format!("{} · {}",i18n::text(label),approval_visible(value)).into();
     div().id(id).min_w_0().flex().items_center().gap_1()
         .h(px(COMPOSER_CONTROL_SIZE)).min_w(px(COMPOSER_CONTROL_SIZE)).px_2().justify_center().rounded(px(6.))
 
-        .text_xs().text_color(rgb(ds::MUTED))
+        .text_xs().text_color(rgb(palette.muted))
         .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
-        .children(compact.then(||ds::icon(icon,ds::MUTED,15.)))
+        .children(compact.then(||ds::icon(icon,palette.muted,15.)))
         .children((!compact).then(||preview(value,16)))
 }
 /// Narrow uses only icons; wide uses only compact localized text. The
@@ -120,29 +122,32 @@ pub(super) fn composer_is_compact(viewport:f32,embedded:bool,floating:bool,sideb
     (viewport-if embedded{64.}else{0.}-sidebar-48.).min(super::CHAT_COLUMN_WIDTH)<600.
 }
 pub(super) fn composer_action(id:impl Into<gpui::ElementId>,icon:&'static str,label:i18n::ActionText,enabled:bool,compact:bool)->gpui::Stateful<Div>{
+    action_with_palette(id,icon,label,enabled,compact,ComposerPalette::for_dark(false))
+}
+pub(super) fn composer_action_themed(id:impl Into<gpui::ElementId>,icon:&'static str,label:i18n::ActionText,enabled:bool,compact:bool,cx:&App)->gpui::Stateful<Div>{
+    action_with_palette(id,icon,label,enabled,compact,composer_palette(cx))
+}
+fn action_with_palette(id:impl Into<gpui::ElementId>,icon:&'static str,label:i18n::ActionText,enabled:bool,compact:bool,palette:ComposerPalette)->gpui::Stateful<Div>{
     let tip=label.full;
     let control=div().id(id).h(px(COMPOSER_CONTROL_SIZE)).min_w(px(COMPOSER_CONTROL_SIZE)).flex_shrink_0().px_2().flex().items_center().justify_center().rounded(px(6.))
 
-        .text_xs().text_color(rgb(if enabled{ds::INK}else{ds::MUTED}))
+        .text_xs().text_color(rgb(if enabled{palette.ink}else{palette.muted}))
         .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
-        .children(compact.then(||ds::icon(icon,if enabled{ds::INK}else{ds::MUTED},17.)))
+        .children(compact.then(||ds::icon(icon,if enabled{palette.ink}else{palette.muted},17.)))
         .children((!compact).then_some(label.label));
-    if enabled{control.cursor_pointer().tab_index(0).hover(|s|s.bg(rgb(COMPOSER_CONTROL_HOVER))).active(|s|s.bg(rgb(COMPOSER_CONTROL_ACTIVE))).focus(|s|s.bg(rgb(COMPOSER_CONTROL_HOVER)))}else{control}
+    if enabled{control.cursor_pointer().tab_index(0).hover(move|s|s.bg(rgb(palette.hover))).active(move|s|s.bg(rgb(palette.active))).focus(move|s|s.bg(rgb(palette.hover)))}else{control}
 }
-pub(super) fn composer_profile(name:&str,compact:bool)->gpui::Stateful<Div>{
-    readonly_current("live-acp-profile","plug","agent.config",name,compact)
+pub(super) fn composer_profile(name:&str,compact:bool,cx:&App)->gpui::Stateful<Div>{
+    readonly_current("live-acp-profile","plug","agent.config",name,compact,composer_palette(cx))
 }
 fn context_ratio(used:Option<u64>,size:Option<u64>)->Option<f32>{
     match (used,size){(Some(used),Some(size)) if size>0=>Some((used as f64/size as f64).clamp(0.,1.) as f32),_=>None}
 }
-fn display_number(value:Option<u64>)->String{
-    value.map(compact_number).unwrap_or_else(||i18n::text("agent.live.unreported").into())
-}
 fn compact_number(value:u64)->String{
     litshop_plugins::agent_telemetry::format_token_count(value)
 }
-/// A compact quota badge uses only one actual meter in provider order.
-/// It never subtracts percentages, divides used by limit, or invents units.
+/// A quota badge is one actual meter value. Its units and optional window
+/// are supplied by the provider, never inferred from token consumption.
 #[derive(Clone,Debug,PartialEq)]
 enum ReportedQuotaMetric{
     UsedPercent(f64),
@@ -150,7 +155,7 @@ enum ReportedQuotaMetric{
     Used{amount:f64,unit:String},
 }
 #[derive(Clone,Debug,PartialEq)]
-struct QuotaBadge{pool:String,meter:String,metric:ReportedQuotaMetric}
+struct QuotaBadge{pool:String,meter:String,window:Option<String>,metric:ReportedQuotaMetric}
 impl QuotaBadge{
     fn value(&self,compact:bool)->String{
         let unit_label=|unit:&str|if compact{preview(unit,8)}else{approval_visible(unit)};
@@ -160,58 +165,118 @@ impl QuotaBadge{
             ReportedQuotaMetric::Used{amount,unit}=>format!("{amount:.2} {}",unit_label(unit)),
         }
     }
-    fn label(&self)->String{format!("{} · {} · {}",approval_visible(&self.pool),approval_visible(&self.meter),self.value(false))}
+    fn label(&self)->String{
+        let mut value=format!("{} · {}",approval_visible(&self.pool),approval_visible(&self.meter));
+        if let Some(window)=self.window.as_deref(){value.push_str(" · ");value.push_str(&approval_visible(window));}
+        format!("{value} · {}",self.value(false))
+    }
 }
-fn primary_quota_badge(quota:Option<&litshop_plugins::agent_telemetry::AccountQuota>)->Option<QuotaBadge>{
+fn meter_badge(pool:&litshop_plugins::agent_telemetry::QuotaPool,meter:&litshop_plugins::agent_telemetry::QuotaMeter,metric:ReportedQuotaMetric)->QuotaBadge{
+    QuotaBadge{pool:pool.label.clone().unwrap_or_else(||pool.pool_id.clone()),meter:meter.label.clone().unwrap_or_else(||meter.meter_id.clone()),
+        window:meter.window.clone(),metric}
+}
+fn reported_percentages(quota:Option<&litshop_plugins::agent_telemetry::AccountQuota>)->Vec<QuotaBadge>{
+    let Some(quota)=quota else{return vec![]};
+    quota.pools.iter().flat_map(|pool|pool.meters.iter().filter_map(move|meter|
+        meter.used_percent.filter(|v|v.is_finite()&&*v>=0.).map(|p|meter_badge(pool,meter,ReportedQuotaMetric::UsedPercent(p))))).collect()
+}
+/// Explicitly named units, not inferred from a meter ID, distinguish money
+/// or credits from remaining requests/tokens. Other actual remaining units
+/// may still be displayed as such, not represented as a currency.
+fn balance_unit(unit:&str)->bool{
+    matches!(unit,"credits"|"credit"|"USD"|"EUR"|"CNY"|"GBP"|"JPY"|"CAD"|"AUD"|"NZD"|"CHF"|"HKD"|"SGD"|"INR"|"KRW")
+}
+fn reported_balance(quota:Option<&litshop_plugins::agent_telemetry::AccountQuota>)->Option<QuotaBadge>{
+    let mut other=None;
     for pool in &quota?.pools{
         for meter in &pool.meters{
-            let meaningful_unit=meter.unit.as_ref().filter(|s|!s.is_empty());
-            let metric=if let Some(p)=meter.used_percent.filter(|v|v.is_finite()&&*v>=0.){
-                Some(ReportedQuotaMetric::UsedPercent(p))
-            }else if let Some((amount,unit))=meter.remaining.filter(|v|v.is_finite()).zip(meaningful_unit){
-                Some(ReportedQuotaMetric::Remaining{amount,unit:unit.clone()})
-            }else if let Some((amount,unit))=meter.used.filter(|v|v.is_finite()&&*v>=0.).zip(meaningful_unit){
-                Some(ReportedQuotaMetric::Used{amount,unit:unit.clone()})
-            }else{None};
-            if let Some(metric)=metric{return Some(QuotaBadge{pool:pool.label.clone().unwrap_or_else(||pool.pool_id.clone()),meter:meter.label.clone().unwrap_or_else(||meter.meter_id.clone()),metric});}
+            if let Some((amount,unit))=meter.remaining.filter(|v|v.is_finite()).zip(meter.unit.as_ref().filter(|u|!u.is_empty())){
+                let badge=meter_badge(pool,meter,ReportedQuotaMetric::Remaining{amount,unit:unit.clone()});
+                if balance_unit(unit){return Some(badge)}
+                if other.is_none(){other=Some(badge);}
+            }
+        }
+    }
+    other
+}
+fn primary_quota_badge(quota:Option<&litshop_plugins::agent_telemetry::AccountQuota>)->Option<QuotaBadge>{
+    // Percent quota and remaining balance are selected independently of
+    // provider meter order. A balance-first response must not mask a later
+    // rate window, nor manufacture a percentage from used/limit.
+    if let Some(badge)=reported_percentages(quota).into_iter().next(){return Some(badge)}
+    if let Some(badge)=reported_balance(quota){return Some(badge)}
+    for pool in &quota?.pools{
+        for meter in &pool.meters{
+            if let Some((amount,unit))=meter.used.filter(|v|v.is_finite()&&*v>=0.).zip(meter.unit.as_ref().filter(|u|!u.is_empty())){
+                return Some(meter_badge(pool,meter,ReportedQuotaMetric::Used{amount,unit:unit.clone()}))
+            }
         }
     }
     None
 }
+fn short_quota_window(window:&str)->String{
+    // Only losslessly abbreviate a reported, simple ISO duration. Compound
+    // periods remain provider text (full exact value in the quota details).
+    for (prefix,suffix,label) in [("PT","H","h"),("PT","M","m"),("PT","S","s"),("P","D","d"),("P","W","w")]{
+        if let Some(number)=window.strip_prefix(prefix).and_then(|v|v.strip_suffix(suffix)).filter(|v|!v.is_empty()&&v.bytes().all(|b|b.is_ascii_digit())){
+            return preview(&format!("{number}{label}"),8);
+        }
+    }
+    preview(window,8)
+}
+fn quota_badges(quota:Option<&litshop_plugins::agent_telemetry::AccountQuota>)->Vec<QuotaBadge>{
+    // At most two visible rate windows, plus one balance, keep the
+    // composer compact. All reported windows remain in quota_lines().
+    let mut badges=reported_percentages(quota).into_iter().take(2).collect::<Vec<_>>();
+    if let Some(balance)=reported_balance(quota){badges.push(balance);}
+    if badges.is_empty(){badges.extend(primary_quota_badge(quota));}
+    badges
+}
+fn quota_badge_text(badges:&[QuotaBadge])->Option<String>{
+    if badges.is_empty(){return None}
+    let multiple=badges.iter().filter(|b|matches!(b.metric,ReportedQuotaMetric::UsedPercent(_))).count()>1;
+    Some(badges.iter().map(|b|{
+        if matches!(b.metric,ReportedQuotaMetric::UsedPercent(_)){
+            if let Some(window)=b.window.as_deref(){return format!("{} {}",short_quota_window(window),b.value(true));}
+            if multiple{return format!("{} {}",preview(&b.meter,8),b.value(true));}
+        }
+        b.value(true)
+    }).collect::<Vec<_>>().join(" · "))
+}
 #[derive(Clone,Default)]
 struct UsageDisplay{
     context_used:Option<u64>,context_size:Option<u64>,
-    turn_total:Option<u64>,model_total:Option<u64>,legacy_reported:bool,
+    legacy_reported:bool,
     cost:Option<String>,details:Vec<String>,
-    breakdown:Vec<(&'static str,Option<u64>)>,
+    breakdown:Vec<(&'static str,u64)>,
 }
 impl UsageDisplay{
+    fn context_summary(&self)->Option<String>{
+        let (used,size)=self.context_used.zip(self.context_size)?;
+        Some(format!("{} / {}",compact_number(used),compact_number(size)))
+    }
+    fn has_details(&self)->bool{!self.breakdown.is_empty()||!self.details.is_empty()}
     fn tooltip(&self)->String{
-        let missing=i18n::text("agent.live.unreported");
-        [
-            format!("{}: {} / {}",i18n::text("agent.live.context"),display_number(self.context_used),display_number(self.context_size)),
-            format!("{}: {}",i18n::text(if self.legacy_reported{"agent.metrics.reported-response"}else{"agent.live.turn"}),display_number(self.turn_total)),
-            format!("{}: {}",i18n::text("agent.live.model-call"),display_number(self.model_total)),
-            format!("{}: {}",i18n::text("agent.live.cost"),self.cost.as_deref().unwrap_or(missing)),
-        ].join("\n")
+        self.context_summary().map_or_else(||i18n::text("agent.live.context").to_owned(),|summary|
+            format!("{}: {summary}",i18n::text("agent.live.context")))
     }
     fn render(&self,_compact:bool,session:String,cx:&mut Context<AgentWindow>)->impl IntoElement{
         let ratio=context_ratio(self.context_used,self.context_size);
-        let detail=self.clone();
+        let detail=self.clone();let palette=composer_palette(cx);
         let trigger=Button::new("live-acp-usage").small().custom(flat_variant(cx)).rounded(px(COMPOSER_CONTROL_SIZE/2.))
-            .size(px(COMPOSER_CONTROL_SIZE)).px_0().tooltip(i18n::text("agent.live.context")).child(context_ring(ratio,22.));
+            .size(px(COMPOSER_CONTROL_SIZE)).px_0().tooltip(self.tooltip()).child(context_ring(ratio,22.,palette));
         // Read-only, same-window anchored popup. Component supplies Escape,
         // click-outside and focus restoration; no Back or close button.
         gpui_component::popover::Popover::new(SharedString::from(format!("live-acp-context-{session}")))
             .anchor(gpui::Corner::BottomRight).trigger(trigger).appearance(true).overlay_closable(true)
-            .content(move|_,_,_|context_detail(&detail))
+            .content(move|_,_,_|context_detail(&detail,palette))
     }
 
 }
 /// A neutral full circle when capacity is unknown. A reported zero is an
 /// empty track; a reported usage above capacity is visually full but its
 /// exact numeric overrun remains visible in the details.
-fn context_ring(ratio:Option<f32>,size:f32)->impl IntoElement{
+fn context_ring(ratio:Option<f32>,size:f32,palette:ComposerPalette)->impl IntoElement{
     gpui::canvas(|_,_,_|(),move|bounds,_,window,_|{
         let center=(f32::from(bounds.origin.x)+f32::from(bounds.size.width)/2.,f32::from(bounds.origin.y)+f32::from(bounds.size.height)/2.);
         let radius=(size/2.-2.).max(1.);
@@ -226,97 +291,126 @@ fn context_ring(ratio:Option<f32>,size:f32)->impl IntoElement{
             }
             if let Ok(path)=path.build(){window.paint_path(path,rgb(color));}
         };
-        draw(window,1.,if ratio.is_none(){0xA3A3A3}else{0xD5D9E0});
-        if let Some(r)=ratio{draw(window,r,if r>=0.9{0xB45309}else{ds::ACCENT});}
+        draw(window,1.,if ratio.is_none(){palette.unknown}else{palette.track});
+        if let Some(r)=ratio{draw(window,r,if r>=0.9{palette.warning}else{palette.focus});}
     }).size(px(size)).flex_shrink_0()
 }
-fn context_detail(d:&UsageDisplay)->Div{
+fn context_detail(d:&UsageDisplay,palette:ComposerPalette)->Div{
     let ratio=context_ratio(d.context_used,d.context_size);
+    // If the provider only supplied aggregate context, render exactly this
+    // heading and ring. No placeholder rows or empty scrolling container.
     div().w(px(350.)).max_h(px(380.)).flex().flex_col().gap_2()
-        .child(div().flex().items_center().gap_3().child(context_ring(ratio,44.))
-            .child(div().flex().flex_col().gap_1()
-                .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(i18n::text("agent.live.context")))
-                .child(div().text_lg().child(format!("{} / {}",display_number(d.context_used),display_number(d.context_size))))))
-        .child(div().id("live-acp-context-detail").max_h(px(310.)).overflow_y_scroll().flex().flex_col().gap_1()
-            .children(d.breakdown.iter().enumerate().map(|(index,(key,value))| {
-                let exact=value.map(|v|v.to_string()).unwrap_or_else(||i18n::text("agent.live.unreported").into());
-                div().id(("agent-context-category",index)).flex().items_center().gap_2().px_2().py_2().border_b_1().border_color(rgb(ds::LINE))
-                    .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(exact.clone()).build(window,cx))
-                    .child(div().flex_1().text_sm().child(i18n::text(key)))
-                    .child(div().text_sm().text_color(rgb(if value.is_some(){ds::INK}else{ds::MUTED})).child(display_number(*value)))
-            }))
-            .children(d.details.iter().skip(1).cloned().map(|row|div().text_xs().px_2().py_1().border_b_1().border_color(rgb(ds::LINE)).child(row))))
+        .children(d.context_summary().map(|summary|
+            div().flex().items_center().gap_3().child(context_ring(ratio,44.,palette))
+                .child(div().flex().flex_col().gap_1()
+                    .child(div().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(i18n::text("agent.live.context")))
+                    .child(div().text_lg().child(summary)))))
+        .children(d.has_details().then(||
+            div().id("live-acp-context-detail").max_h(px(310.)).overflow_y_scroll().flex().flex_col().gap_1()
+                .children(d.breakdown.iter().enumerate().map(|(index,(key,value))| {
+                    let exact=value.to_string();
+                    div().id(("agent-context-category",index)).flex().items_center().gap_2().px_2().py_2().border_b_1().border_color(rgb(palette.border))
+                        .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(exact.clone()).build(window,cx))
+                        .child(div().flex_1().text_sm().child(i18n::text(key)))
+                        .child(div().text_sm().text_color(rgb(palette.ink)).child(compact_number(*value)))
+                }))
+                .children(d.details.iter().cloned().map(|row|div().text_xs().px_2().py_1().border_b_1().border_color(rgb(palette.border)).child(row)))))
 }
-fn token_line(title:&str,counts:Option<&litshop_plugins::agent_telemetry::TokenUsage>)->String{
-    let Some(counts)=counts else{return format!("{title}: {}",i18n::text("agent.live.unreported"));};
+fn token_line(title:&str,counts:&litshop_plugins::agent_telemetry::TokenUsage)->String{
     let rows=[
         ("agent.live.total",Some(counts.total_tokens)),("agent.live.input",counts.input_tokens),
         ("agent.live.output",counts.output_tokens),("agent.live.cache-read",counts.cached_read_tokens),
         ("agent.live.cache-write",counts.cached_write_tokens),("agent.live.thought",counts.thought_tokens),
     ];
-    format!("{title}\n{}",rows.into_iter().map(|(key,value)|format!("{}: {}",i18n::compact(key),display_number(value))).collect::<Vec<_>>().join(" · "))
+    format!("{title}\n{}",rows.into_iter().filter_map(|(key,value)|value.map(|v|format!("{}: {}",i18n::compact(key),compact_number(v)))).collect::<Vec<_>>().join(" · "))
 }
 fn quota_lines(quota:Option<&litshop_plugins::agent_telemetry::AccountQuota>)->Vec<String>{
-    let Some(quota)=quota else{return vec![format!("{}: {}",i18n::text("agent.live.quota"),i18n::text("agent.live.unreported"))];};
-    let missing=i18n::text("agent.live.unreported");
-    if quota.pools.is_empty(){return vec![format!("{}: {}",i18n::text("agent.live.quota"),i18n::text("agent.live.unavailable"))];}
-    let mut rows=vec![format!("{}: {} {}",i18n::text("agent.live.quota"),quota.pools.len(),i18n::text("agent.live.pools"))];
+    use litshop_plugins::agent_telemetry::{QuotaPoolState,QuotaMeterStatus};
+    let Some(quota)=quota else{return vec![]};
+    let mut rows=vec![];
     for pool in &quota.pools{
-        rows.push(format!("{} · {}",approval_visible(pool.label.as_deref().unwrap_or(&pool.pool_id)),
-            pool.state.map(|s|i18n::compact(match s{
-                litshop_plugins::agent_telemetry::QuotaPoolState::Available=>"agent.live.available",
-                litshop_plugins::agent_telemetry::QuotaPoolState::Exhausted=>"agent.live.exhausted",
-                litshop_plugins::agent_telemetry::QuotaPoolState::Unavailable=>"agent.live.unavailable",
-            })).unwrap_or(missing)));
+        let mut meters=vec![];
         for m in &pool.meters{
-            let number=|v:Option<f64>|v.map(|x|format!("{x:.2}")).unwrap_or_else(||missing.into());
-            let percent=m.used_percent.map(|x|format!("{x:.0}%")).unwrap_or_else(||missing.into());
-            let status=m.status.map(|s|i18n::compact(match s{
-                litshop_plugins::agent_telemetry::QuotaMeterStatus::Ok=>"agent.live.available",
-                litshop_plugins::agent_telemetry::QuotaMeterStatus::Warning=>"agent.live.warning",
-                litshop_plugins::agent_telemetry::QuotaMeterStatus::Exceeded=>"agent.live.exhausted",
-                litshop_plugins::agent_telemetry::QuotaMeterStatus::Unknown=>"agent.live.unreported",
-            })).unwrap_or(missing);
-            rows.push(format!("{} · {}\n{}: {} · {}: {} · {}: {} · {}: {} {}\n{}: {} · {}: {}",
-                approval_visible(m.label.as_deref().unwrap_or(&m.meter_id)),status,
-                i18n::compact("agent.live.used"),percent,i18n::compact("agent.live.used"),number(m.used),
-                i18n::compact("agent.live.limit"),number(m.limit),i18n::compact("agent.live.remaining"),number(m.remaining),
-                m.unit.as_deref().map(approval_visible).unwrap_or_default(),i18n::compact("agent.live.period"),m.window.as_deref().map(approval_visible).unwrap_or_else(||missing.into()),
-                i18n::compact("agent.live.reset"),m.resets_at.as_deref().map(approval_visible).unwrap_or_else(||missing.into())));
+            let mut values=vec![];
+            if let Some(percent)=m.used_percent.filter(|v|v.is_finite()&&*v>=0.){
+                values.push(format!("{}: {percent:.0}%",i18n::compact("agent.live.used")));
+            }
+            for (key,value) in [("agent.live.used",m.used),("agent.live.limit",m.limit),("agent.live.remaining",m.remaining)]{
+                if let Some(value)=value.filter(|v|v.is_finite()){
+                    let unit=m.unit.as_deref().filter(|u|!u.is_empty()).map(|u|format!(" {}",approval_visible(u))).unwrap_or_default();
+                    values.push(format!("{}: {value:.2}{unit}",i18n::compact(key)));
+                }
+            }
+            for (key,value) in [("agent.live.period",m.window.as_deref()),("agent.live.reset",m.resets_at.as_deref())]{
+                if let Some(value)=value.filter(|v|!v.is_empty()){
+                    values.push(format!("{}: {}",i18n::compact(key),approval_visible(value)));
+                }
+            }
+            let status=match m.status{
+                Some(QuotaMeterStatus::Ok)=>Some("agent.live.available"),
+                Some(QuotaMeterStatus::Warning)=>Some("agent.live.warning"),
+                Some(QuotaMeterStatus::Exceeded)=>Some("agent.live.exhausted"),
+                _=>None,
+            };
+            if values.is_empty()&&status.is_none(){continue}
+            let mut label=approval_visible(m.label.as_deref().unwrap_or(&m.meter_id));
+            if let Some(key)=status{label.push_str(" · ");label.push_str(i18n::compact(key));}
+            if !values.is_empty(){label.push('\n');label.push_str(&values.join(" · "));}
+            meters.push(label);
         }
+        let state=pool.state.map(|state|i18n::compact(match state{
+            QuotaPoolState::Available=>"agent.live.available",
+            QuotaPoolState::Exhausted=>"agent.live.exhausted",
+            QuotaPoolState::Unavailable=>"agent.live.unavailable",
+        }));
+        if meters.is_empty()&&state.is_none(){continue}
+        let mut label=approval_visible(pool.label.as_deref().unwrap_or(&pool.pool_id));
+        if let Some(state)=state{label.push_str(" · ");label.push_str(state);}
+        rows.push(label);
+        rows.extend(meters);
     }
     rows
 }
-fn context_breakdown_rows(context:Option<&litshop_plugins::agent_telemetry::ContextUsage>)->Vec<(&'static str,Option<u64>)>{
-    let breakdown=context.and_then(|c|c.breakdown.as_ref());
-    vec![
-        ("agent.context.tools",breakdown.and_then(|b|b.tools)),
-        ("agent.context.conversation",breakdown.and_then(|b|b.conversation)),
-        ("agent.context.system",breakdown.and_then(|b|b.system_prompt)),
-        ("agent.context.mcp",breakdown.and_then(|b|b.mcp)),
-        ("agent.context.unknown",context.map(|c|breakdown.map_or(c.used,|b|b.unclassified))),
-    ]
+fn context_breakdown_rows(context:Option<&litshop_plugins::agent_telemetry::ContextUsage>)->Vec<(&'static str,u64)>{
+    let Some(context)=context else{return vec![]};
+    let Some(breakdown)=context.breakdown.as_ref() else{return vec![]};
+    let mut rows=vec![
+        ("agent.context.tools",breakdown.tools),
+        ("agent.context.conversation",breakdown.conversation),
+        ("agent.context.system",breakdown.system_prompt),
+        ("agent.context.mcp",breakdown.mcp),
+    ].into_iter().filter_map(|(key,value)|value.map(|n|(key,n))).collect::<Vec<_>>();
+    // The negotiated breakdown carries a verified disjoint remainder, not
+    // an estimate or substitute for absent categories. Avoid repeating the
+    // aggregate usage if every known category is zero or there are no rows.
+    if !rows.is_empty()&&breakdown.unclassified>0&&breakdown.unclassified<context.used{
+        rows.push(("agent.context.unknown",breakdown.unclassified));
+    }
+    rows
 }
 fn usage_display(usage:&litshop_plugins::acp_sessions::SessionUsageSnapshot)->UsageDisplay{
     use litshop_plugins::agent_telemetry::CumulativeUsage;
     let context=usage.context.as_ref();
     let turn=usage.turn.as_ref();
     let model=usage.model_call.as_ref();
-    let cost=context.and_then(|c|c.cost.as_ref()).map(|c|format!("{} {}",c.amount,approval_visible(&c.unit)));
+    let cost=context.and_then(|c|c.cost.as_ref()).map(|c|format!("{:.2} {}",c.amount,approval_visible(&c.unit)));
     let mut display=UsageDisplay{
         context_used:context.map(|c|c.used),context_size:context.map(|c|c.size),
-        turn_total:turn.map(|t|t.counts.total_tokens),model_total:model.map(|m|m.counts.total_tokens),
         legacy_reported:turn.is_some_and(|t|t.source==litshop_plugins::agent_telemetry::TurnUsageSource::LegacyAcp),
         cost,details:vec![],
         breakdown:context_breakdown_rows(context),
     };
-    display.details.push(format!("{}: {} / {}",i18n::text("agent.live.context"),display_number(display.context_used),display_number(display.context_size)));
-    display.details.push(token_line(i18n::text(if display.legacy_reported{"agent.metrics.reported-response"}else{"agent.live.turn"}),turn.map(|t|&t.counts)));
-    let model_title=model.and_then(|m|m.model.as_ref()).map(|name|format!("{} · {}",i18n::text("agent.live.model-call"),approval_visible(name))).unwrap_or_else(||i18n::text("agent.live.model-call").into());
-    display.details.push(token_line(&model_title,model.map(|m|&m.counts)));
-    let cumulative=context.and_then(|c|match &c.cumulative{CumulativeUsage::Reported(counts)=>Some(counts),_=>None});
-    display.details.push(token_line(i18n::text("agent.live.cumulative"),cumulative));
-    display.details.push(format!("{}: {}",i18n::text("agent.live.cost"),display.cost.as_deref().unwrap_or_else(||i18n::text("agent.live.unreported"))));
+    if let Some(turn)=turn{
+        display.details.push(token_line(i18n::text(if display.legacy_reported{"agent.metrics.reported-response"}else{"agent.live.turn"}),&turn.counts));
+    }
+    if let Some(model)=model{
+        let title=model.model.as_ref().filter(|name|!name.is_empty()).map(|name|format!("{} · {}",i18n::text("agent.live.model-call"),approval_visible(name))).unwrap_or_else(||i18n::text("agent.live.model-call").into());
+        display.details.push(token_line(&title,&model.counts));
+    }
+    if let Some(CumulativeUsage::Reported(counts))=context.map(|c|&c.cumulative){
+        display.details.push(token_line(i18n::text("agent.live.cumulative"),counts));
+    }
+    if let Some(cost)=&display.cost{display.details.push(format!("{}: {cost}",i18n::text("agent.live.cost")));}
     display
 }
 fn append_turn_statistics(display:&mut UsageDisplay,stats:&litshop_plugins::turn_telemetry::TurnStatistics){
@@ -326,18 +420,60 @@ fn append_turn_statistics(display:&mut UsageDisplay,stats:&litshop_plugins::turn
         ("agent.metrics.read-cache",tokens.read_cache),("agent.metrics.write-cache",tokens.write_cache),
         ("agent.metrics.input-total",tokens.input_total),
     ];
-    display.details.extend(token_rows.iter().map(|(key,value)|format!("{}: {}",i18n::text(key),display_number(*value))));
-    let decimal=|v:Option<f64>|v.map(|v|format!("{v:.2}")).unwrap_or_else(||i18n::text("agent.live.unreported").into());
-    display.details.push(format!("{}: {}",i18n::text("agent.metrics.avg-tps"),decimal(stats.average_tps)));
-    display.details.push(format!("{}: {}",i18n::text("agent.metrics.max-tps"),decimal(stats.max_tps)));
-    display.details.push(format!("{}: {}",i18n::text("agent.metrics.rpm"),decimal(stats.rpm)));
-    display.details.push(format!("{}: {}",i18n::text("agent.metrics.cache-hit"),stats.cache_hit_percent.map(|v|format!("{v:.2}%")).unwrap_or_else(||i18n::text("agent.live.unreported").into())));
-    display.details.push(format!("{}: {}",i18n::text("agent.metrics.rounds"),display_number(stats.tools.rounds)));
-    display.details.push(format!("{}: {}",i18n::text("agent.metrics.model-calls"),stats.observed_model_calls));
+    display.details.extend(token_rows.into_iter().filter_map(|(key,value)|value.map(|v|format!("{}: {}",i18n::text(key),compact_number(v)))));
+    for (key,value) in [("agent.metrics.avg-tps",stats.average_tps),("agent.metrics.max-tps",stats.max_tps),("agent.metrics.rpm",stats.rpm)]{
+        if let Some(value)=value.filter(|v|v.is_finite()){display.details.push(format!("{}: {value:.2}",i18n::text(key)));}
+    }
+    if let Some(hit)=stats.cache_hit_percent.filter(|v|v.is_finite()){
+        display.details.push(format!("{}: {hit:.2}%",i18n::text("agent.metrics.cache-hit")));
+    }
+    if let Some(rounds)=stats.tools.rounds{
+        display.details.push(format!("{}: {}",i18n::text("agent.metrics.rounds"),rounds));
+    }
+    // Locally observed counts have a zero default even when the provider has
+    // not supplied any observation. Do not advertise those as provider usage.
+    if stats.observed_model_calls>0{
+        display.details.push(format!("{}: {}",i18n::text("agent.metrics.model-calls"),stats.observed_model_calls));
+    }
     for (key,counts) in [("agent.metrics.provider-tools",&stats.tools.provider),("agent.metrics.native-tools",&stats.tools.native)]{
-        display.details.push(format!("{}: {} / {} / {} / {} / {}",i18n::text(key),counts.started,counts.completed,counts.failed,counts.denied,counts.unresolved));
+        if [counts.started,counts.completed,counts.failed,counts.denied,counts.unresolved].iter().any(|v|*v>0){
+            display.details.push(format!("{}: {} / {} / {} / {} / {}",i18n::text(key),counts.started,counts.completed,counts.failed,counts.denied,counts.unresolved));
+        }
     }
 }
+/// Compact footer summary; the total is an exact locally known count of
+/// admitted conversation rounds, not a sum of one turn's tool invocations.
+/// TPS is measured for the current/latest single turn, never a lifetime mean.
+fn turn_summary(total:Option<u64>,turn_tps:Option<f64>,running:bool)->Option<(String,String)>{
+    let mut values=vec![];
+    let mut tips=vec![];
+    if let Some(total)=total.filter(|n|*n>0){
+        values.push(total.to_string());
+        tips.push(format!("{}: {total}",i18n::text("agent.metrics.started-turns")));
+    }
+    if let Some(tps)=turn_tps.filter(|n|n.is_finite()&&*n>=0.){
+        values.push(format!("{tps:.2} TPS"));
+        tips.push(format!("{}: {tps:.2} TPS",i18n::text(if running{"agent.metrics.current-turn-tps"}else{"agent.metrics.latest-turn-tps"})));
+    }
+    (!values.is_empty()).then(||(values.join(" · "),tips.join("\n")))
+}
+pub(super) fn composer_turn_summary(status:&SessionStatus,compact:bool,cx:&App)->Option<gpui::Stateful<Div>>{
+    let tps=status.turn_statistics.as_ref().and_then(|s|s.average_tps);
+    let (label,tip)=turn_summary(status.started_turn_count,tps,status.active_turn.is_some())?;
+    let palette=composer_palette(cx);
+    Some(div().id("agent-composer-turn-summary").min_w_0().max_w(px(if compact{110.}else{156.}))
+        .h(px(COMPOSER_CONTROL_SIZE)).flex().items_center().justify_center().px_1()
+        .text_xs().text_color(rgb(palette.muted))
+        .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
+        .child(div().min_w_0().truncate().child(label)))
+}
+fn has_current_usage(usage:&litshop_plugins::acp_sessions::SessionUsageSnapshot)->bool{
+    // Context and model-call counters are cleared by the actor on a
+    // model/config selection change. Historical last-turn counts alone
+    // are not a current-model context meter.
+    usage.context.is_some()||usage.model_call.is_some()
+}
+pub(super) fn has_reported_usage(status:&SessionStatus)->bool{has_current_usage(&status.usage)}
 impl AgentWindow{
     pub(super) fn report_live_action(&mut self,id:&str,result:Result<()>,cx:&mut Context<Self>){
         if let Some(c)=self.conversations.get_mut(id){
@@ -352,46 +488,42 @@ impl AgentWindow{
         }
         if let Some(stats)=status.turn_statistics.as_deref(){append_turn_statistics(&mut display,stats);}
         div().flex().items_center().gap_1().flex_shrink_0()
-            .child(display.render(compact,status.local_id.clone(),cx))
+            .child(display.render(compact,format!("{}-{}-{}",status.local_id,status.session_epoch,status.config_revision),cx))
     }
     pub(super) fn render_live_quota_badge(&self,status:&SessionStatus,compact:bool,cx:&mut Context<Self>)->Option<Div>{
         let quota=(!status.quota_pending).then(||status.usage.account_quota.as_ref()).flatten();
-        let primary=primary_quota_badge(quota);
-        let label=if status.quota_pending{Some(i18n::compact("agent.live.updating").to_owned())}else{primary.as_ref().map(|b|b.value(true))};
-        if label.is_none()&&!status.supports_account_quota{return None;}
-        let detail_label=primary.as_ref().map(QuotaBadge::label).or_else(||label.clone()).unwrap_or_else(||i18n::text("agent.live.quota").into());
-        let tip=format!("{} · {}",i18n::text("agent.live.quota"),detail_label);
+        let badges=quota_badges(quota);
+        let visible_badge=quota_badge_text(&badges);
+        if visible_badge.is_none()&&!status.supports_account_quota{return None;}
+        let tip=if status.quota_pending{i18n::text("agent.live.updating").to_owned()}
+            else if badges.is_empty(){i18n::text("agent.live.refresh-quota").into()}
+            else{badges.iter().map(QuotaBadge::label).collect::<Vec<_>>().join("\n")};
         let supported=status.supports_account_quota;
         let enabled=supported&&status.phase==SessionPhase::Ready&&status.active_turn.is_none()&&!status.config_pending&&!status.quota_pending;
-        let session=status.local_id.clone();
+        let session=status.local_id.clone();let epoch=status.session_epoch.clone();let revision=status.config_revision;
         let weak=cx.weak_entity();
         let details=if status.quota_pending{vec![i18n::text("agent.live.updating").into()]}else{quota_lines(quota)};
-        // No resting "Quota" label or updating word: an actual percentage
-        // is the only text badge; supported-but-unreported or amount-only
-        // quotas use the icon, with exact details on click.
-        let percent=primary.as_ref().and_then(|b|match &b.metric{
-            ReportedQuotaMetric::UsedPercent(p)=>Some(format!("{p:.0}%")),
-            _=>None,
-        });
-        let trigger=flat_dropdown("live-acp-quota","clock",percent.as_deref().unwrap_or(""),tip,true,percent.is_none(),cx);
+        // Wide displays actual percentages/balance. Narrow shows one icon;
+        // no invented account quota or balance derived from session spend.
+        let trigger=flat_dropdown("live-acp-quota","clock",visible_badge.as_deref().unwrap_or(""),tip,true,compact||visible_badge.is_none(),cx);
         Some(div().flex().items_center().flex_shrink_0()
-            .child(gpui_component::popover::Popover::new(SharedString::from(format!("live-acp-quota-{session}")))
+            .child(gpui_component::popover::Popover::new(SharedString::from(format!("live-acp-quota-{session}-{epoch}-{revision}")))
                 .anchor(gpui::Corner::BottomRight).trigger(trigger).appearance(true).overlay_closable(true)
                 .content(move|_,_,_|{
-                    let weak=weak.clone();let id=session.clone();
+                    let weak=weak.clone();let id=session.clone();let epoch=epoch.clone();
                     div().w(px(340.)).max_h(px(350.)).flex().flex_col().gap_2()
                         .child(div().flex().items_center().justify_between()
                             .child(heading(i18n::text("agent.live.quota")))
                             .children(supported.then(||composer_action("live-acp-quota-refresh","refresh",i18n::action("agent.live.refresh-quota"),enabled,false)
                                 .when(enabled,|el|el.on_click(move|_,_,cx|{
                                     let _=weak.update(cx,|agent,cx|{
-                                        if agent.active!=id{return;}
+                                        if agent.active!=id||agent.manager.status(&id).is_none_or(|s|s.session_epoch!=epoch||s.config_revision!=revision){return;}
                                         let result=agent.manager.refresh_account_quota(&id);
                                         agent.report_live_action(&id,result,cx);
                                     });
                                 })))))
-                        .child(div().id("live-acp-usage-detail").max_h(px(285.)).overflow_y_scroll().flex().flex_col()
-                            .children(details.iter().cloned().map(|row|div().text_sm().px_2().py_2().border_b_1().border_color(rgb(ds::LINE)).child(row))))
+                        .children((!details.is_empty()).then(||div().id("live-acp-usage-detail").max_h(px(285.)).overflow_y_scroll().flex().flex_col()
+                            .children(details.iter().cloned().map(|row|div().text_sm().px_2().py_2().border_b_1().border_color(rgb(ds::LINE)).child(row)))))
                 })))
     }
     /// Retain every allowed live context/speed/model-config choice even for
@@ -405,11 +537,11 @@ impl AgentWindow{
             (!other.is_empty()).then_some((s,other))
         });
         let Some((status,other))=fallback else{
-            return ds::chat_action("agent-config-open","settings",i18n::action("agent.config"),true).on_click(cx.listener(|this,_,window,cx|{
+            return composer_action_themed("agent-config-open","settings",i18n::action("agent.config"),true,true,cx).on_click(cx.listener(|this,_,window,cx|{
                 let result=this.open_settings(window,cx);this.report(result,cx);
             })).into_any_element();
         };
-        let weak=cx.weak_entity();let session=status.local_id.clone();let revision=status.config_revision;
+        let weak=cx.weak_entity();let session=status.local_id.clone();let epoch=status.session_epoch.clone();let revision=status.config_revision;
         let enabled=status.phase==SessionPhase::Ready&&status.active_turn.is_none()&&!status.config_pending&&!status.quota_pending;
         flat_dropdown("agent-config-open","settings","",i18n::text("agent.config"),true,true,cx)
             .dropdown_menu(move|menu,window,cx|{
@@ -417,7 +549,7 @@ impl AgentWindow{
                 let menu=menu.item(PopupMenuItem::new(i18n::text("agent.config")).on_click(move|_,window,cx|{
                     let _=w.update(cx,|agent,cx|{let result=agent.open_settings(window,cx);agent.report(result,cx);});
                 }));
-                if enabled{append_config_submenus(menu,&other,&session,revision,&weak,window,cx)}else{menu}
+                if enabled{append_config_submenus(menu,&other,&session,&epoch,revision,&weak,window,cx)}else{menu}
             }).into_any_element()
     }
     pub(super) fn render_live_session_controls(&self,status:&SessionStatus,compact:bool,cx:&mut Context<Self>)->Div{
@@ -437,7 +569,7 @@ impl AgentWindow{
         let has_model=primary.iter().any(|(_,o)|o.category.as_deref()==Some("model"));
         let weak=cx.weak_entity();
         div().flex().min_w_0().items_center().gap_1()
-            .children((!has_model).then(||negotiated.current_model.as_ref().map(|v|readonly_current("live-acp-readonly-model","agent","agent.settings.model",v,compact))).flatten())
+            .children((!has_model).then(||negotiated.current_model.as_ref().map(|v|readonly_current("live-acp-readonly-model","agent","agent.settings.model",v,compact,composer_palette(cx)))).flatten())
             .children(primary.into_iter().enumerate().map(|(pos,(i,o))|direct_control(o,i,status,enabled,compact,weak.clone(),if pos==0{other.clone()}else{vec![]},cx)))
 
     }
@@ -445,6 +577,19 @@ impl AgentWindow{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn selected_session_uses_only_its_current_reported_usage(){
+        use litshop_plugins::agent_telemetry::{ContextUsage,CumulativeUsage,AccountQuota};
+        use litshop_plugins::acp_sessions::SessionUsageSnapshot;
+        let a=SessionUsageSnapshot{context:Some(ContextUsage{used:53_000,size:200_000,breakdown:None,cost:None,cumulative:CumulativeUsage::Unchanged}),model_call:None,turn:None,account_quota:None};
+        let b=SessionUsageSnapshot::default();
+        assert!(has_current_usage(&a));let shown=usage_display(&a);assert_eq!(shown.context_used,Some(53_000));assert_eq!(shown.context_size,Some(200_000));
+        assert_eq!(shown.context_summary().as_deref(),Some("53.00k / 200.00k"));assert!(!shown.has_details());
+        assert!(!shown.tooltip().contains(i18n::text("agent.live.unreported")));
+        assert!(!has_current_usage(&b));assert!(primary_quota_badge(a.account_quota.as_ref()).is_none());
+        let after_change=SessionUsageSnapshot{account_quota:Some(AccountQuota{pools:vec![]}),..Default::default()};
+        assert!(!has_current_usage(&after_change));assert!(primary_quota_badge(after_change.account_quota.as_ref()).is_none());
+    }
     #[test]
     fn context_meter_only_for_actual_nonzero_capacity(){
         assert_eq!(context_ratio(Some(50),Some(100)),Some(0.5));
@@ -455,7 +600,8 @@ mod tests{
         assert_eq!(context_ratio(None,Some(100)),None);
         assert_eq!(compact_number(1000),"1.00k");
         let empty=UsageDisplay::default();
-        assert!(empty.tooltip().contains(i18n::text("agent.live.unreported")));
+        assert_eq!(empty.tooltip(),i18n::text("agent.live.context"));
+        assert!(!empty.has_details());assert!(empty.context_summary().is_none());
         assert!(!empty.tooltip().contains(i18n::text("agent.live.quota")));
         use litshop_plugins::agent_telemetry::{ContextUsage,CumulativeUsage,ModelCallUsage,TokenUsage,TurnUsage,TurnUsageSource,ReportedCost,AccountQuota};
         let counts=|total|TokenUsage{total_tokens:total,input_tokens:None,output_tokens:None,cached_read_tokens:None,cached_write_tokens:None,thought_tokens:None};
@@ -466,17 +612,64 @@ mod tests{
             account_quota:Some(AccountQuota{pools:vec![]}),
         };
         let rendered=usage_display(&usage);
-        assert_eq!((rendered.context_used,rendered.context_size,rendered.model_total,rendered.turn_total),(Some(12),Some(80),Some(21),Some(42)));
+        assert_eq!((rendered.context_used,rendered.context_size),(Some(12),Some(80)));
+        assert!(rendered.details.iter().any(|row|row.contains("0.02k")));assert!(rendered.details.iter().any(|row|row.contains("0.04k")));
+        assert!(rendered.details.iter().all(|row|!row.contains(i18n::text("agent.live.unreported"))));
         assert_eq!(rendered.cost.as_deref(),Some("0.25 USD"));
         assert!(rendered.legacy_reported);
         assert!(rendered.details.iter().any(|s|s.starts_with(i18n::text("agent.metrics.reported-response"))));
-        assert_eq!(rendered.breakdown.iter().map(|(_,v)|*v).collect::<Vec<_>>(),vec![None,None,None,None,Some(12)]);
+        assert!(rendered.breakdown.is_empty());
         let mut breakdown=usage.clone();
         breakdown.context.as_mut().unwrap().breakdown=Some(litshop_plugins::agent_telemetry::ContextBreakdown{tools:Some(0),conversation:Some(5),system_prompt:Some(2),mcp:None,unclassified:5});
-        assert_eq!(usage_display(&breakdown).breakdown.iter().map(|(_,v)|*v).collect::<Vec<_>>(),vec![Some(0),Some(5),Some(2),None,Some(5)]);
+        assert_eq!(usage_display(&breakdown).breakdown,vec![("agent.context.tools",0),("agent.context.conversation",5),("agent.context.system",2),("agent.context.unknown",5)]);
         assert!(!rendered.details.iter().any(|s|s.starts_with(i18n::text("agent.live.quota"))));
         assert!(rendered.details.iter().any(|s|s.contains("0.20k")));
         assert_eq!(compact_number(600),"0.60k");
+    }
+    #[test]
+    fn sparse_context_keeps_explicit_zero_and_never_repeats_aggregate(){
+        use litshop_plugins::agent_telemetry::{ContextBreakdown,ContextUsage,CumulativeUsage,ModelCallUsage,TokenUsage};
+        use litshop_plugins::acp_sessions::SessionUsageSnapshot;
+        let mut context=ContextUsage{used:53_000,size:200_000,breakdown:Some(ContextBreakdown{
+            tools:None,conversation:None,system_prompt:None,mcp:None,unclassified:53_000,
+        }),cost:None,cumulative:CumulativeUsage::Clear};
+        assert!(context_breakdown_rows(Some(&context)).is_empty());
+        context.breakdown.as_mut().unwrap().tools=Some(0);
+        assert_eq!(context_breakdown_rows(Some(&context)),vec![("agent.context.tools",0)]);
+        context.breakdown.as_mut().unwrap().mcp=Some(200);
+        context.breakdown.as_mut().unwrap().unclassified=52_800;
+        assert_eq!(context_breakdown_rows(Some(&context)),vec![("agent.context.tools",0),("agent.context.mcp",200),("agent.context.unknown",52_800)]);
+        let model_only=SessionUsageSnapshot{model_call:Some(ModelCallUsage{model:None,counts:TokenUsage{
+            total_tokens:0,input_tokens:Some(0),output_tokens:None,cached_read_tokens:None,cached_write_tokens:None,thought_tokens:None,
+        }}),..Default::default()};
+        let shown=usage_display(&model_only);
+        assert!(shown.context_summary().is_none());assert_eq!(shown.details.len(),1);assert!(shown.has_details());
+        assert!(shown.details[0].contains(&format!("{}: 0",i18n::compact("agent.live.input"))));
+        assert!(!shown.details[0].contains(i18n::compact("agent.live.output")));
+        assert!(!shown.details[0].contains(i18n::text("agent.live.unreported")));
+    }
+    #[test]
+    fn absent_statistics_and_quota_have_no_render_rows(){
+        use litshop_plugins::agent_telemetry::{CanonicalTokens,AccountQuota,QuotaPool,QuotaMeter,QuotaMeterStatus};
+        use litshop_plugins::turn_telemetry::{TurnStatistics,TokenBasis,ToolObservation};
+        let mut stats=TurnStatistics{tokens:CanonicalTokens::default(),token_basis:TokenBasis::Unreported,
+            observed_model_calls:0,tools:ToolObservation::default(),elapsed_ms:12,
+            average_tps:None,max_tps:None,rpm:None,cache_hit_percent:None};
+        let mut shown=UsageDisplay::default();
+        append_turn_statistics(&mut shown,&stats);assert!(!shown.has_details());
+        stats.tokens.read_cache=Some(0);stats.average_tps=Some(0.);stats.tools.rounds=Some(0);
+        append_turn_statistics(&mut shown,&stats);assert_eq!(shown.details.len(),3);
+        assert!(shown.details.iter().all(|row|!row.contains(i18n::text("agent.live.unreported"))));
+        assert!(quota_lines(None).is_empty());
+        let mut quota=AccountQuota{pools:vec![QuotaPool{pool_id:"partial".into(),label:None,state:None,meters:vec![
+            QuotaMeter{meter_id:"meter".into(),label:None,used_percent:None,used:None,limit:None,remaining:None,
+                unit:None,window:None,resets_at:None,status:Some(QuotaMeterStatus::Unknown)}
+        ]}]};
+        assert!(quota_lines(Some(&quota)).is_empty());
+        quota.pools[0].meters[0].used_percent=Some(0.);
+        let rows=quota_lines(Some(&quota));
+        assert_eq!(rows.len(),2);assert!(rows[1].contains("0%"));
+        assert!(!rows[1].contains(i18n::text("agent.live.unreported")));
     }
     #[test]
     fn quota_badge_uses_actual_first_metric_without_inference(){
@@ -498,6 +691,41 @@ mod tests{
         assert!(remaining.value(true).contains("-1.25 credits"));
         let q=quota(vec![meter("only-used",None,None,Some(3.),Some(10.),Some("requests"))]);
         assert_eq!(primary_quota_badge(Some(&q)).unwrap().metric,ReportedQuotaMetric::Used{amount:3.,unit:"requests".into()});
+    }
+    #[test]
+    fn quota_window_and_balance_are_independent_of_report_order(){
+        use litshop_plugins::agent_telemetry::parse_account_quota;
+        let snapshot=parse_account_quota(&serde_json::json!({"pools":[
+            {"poolId":"balance","meters":[{"meterId":"remaining","unit":"credits","remaining":12.25}]},
+            {"poolId":"subscription","meters":[
+                {"meterId":"primary","usedPercent":42.4,"window":"PT5H"},
+                {"meterId":"secondary","usedPercent":65.6,"window":"P7D"},
+                {"meterId":"third","usedPercent":20.0,"window":"P1D"},
+                {"meterId":"requests","remaining":200,"unit":"requests"}
+            ]}
+        ]})).unwrap();
+        let badges=quota_badges(Some(&snapshot));assert_eq!(badges.len(),3);
+        assert_eq!(quota_badge_text(&badges).as_deref(),Some("5h 42% · 7d 66% · 12.25 credits"));
+        assert_eq!(primary_quota_badge(Some(&snapshot)).unwrap().metric,ReportedQuotaMetric::UsedPercent(42.4));
+        assert!(quota_lines(Some(&snapshot)).iter().any(|row|row.contains("P1D")));
+        let reverse=parse_account_quota(&serde_json::json!({"pools":[
+            {"poolId":"quota","meters":[{"meterId":"r","unit":"requests","remaining":60,"usedPercent":5}]},
+            {"poolId":"balance","meters":[{"meterId":"b","unit":"USD","remaining":0.0}]}
+        ]})).unwrap();
+        assert_eq!(quota_badge_text(&quota_badges(Some(&reverse))).as_deref(),Some("5% · 0.00 USD"));
+        let only_amount=parse_account_quota(&serde_json::json!({"pools":[{"poolId":"balance","meters":[{"meterId":"b","unit":"USD","remaining":1.2}]}]})).unwrap();
+        assert_eq!(quota_badge_text(&quota_badges(Some(&only_amount))).as_deref(),Some("1.20 USD"));
+        assert_eq!(quota_badge_text(&quota_badges(None)),None);
+    }
+    #[test]
+    fn compact_turn_summary_uses_actual_count_and_single_turn_speed(){
+        assert_eq!(turn_summary(Some(8),Some(53.1234),true).unwrap().0,"8 · 53.12 TPS");
+        assert_eq!(turn_summary(Some(8),None,false).unwrap().0,"8");
+        assert_eq!(turn_summary(None,Some(0.0),false).unwrap().0,"0.00 TPS");
+        assert!(turn_summary(Some(0),None,false).is_none());
+        assert!(turn_summary(None,Some(f64::NAN),true).is_none());
+        assert!(turn_summary(Some(2),Some(11.0),true).unwrap().1.contains(i18n::text("agent.metrics.current-turn-tps")));
+        assert!(turn_summary(None,Some(11.0),false).unwrap().1.contains(i18n::text("agent.metrics.latest-turn-tps")));
     }
     #[test]
     fn provider_categories_do_not_invent_values(){
