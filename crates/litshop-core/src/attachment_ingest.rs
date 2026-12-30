@@ -36,7 +36,7 @@ fn raw_manifest(unit:&Path,id:&str,rev:u64)->Result<(UnitManifest,String)>{
     validate_manifest(&m)?;ensure!(m.id==id&&m.revision==rev,"attachment manifest identity differs");Ok((m,dh(&raw)))
 }
 fn next_manifest(mut prior:UnitManifest,op:&str,name:&str,size:u64,sha:&str)->Result<(UnitManifest,Attachment)>{
-    valid_name(name)?;ensure!(!prior.deleted&&size>0&&size<=MAX_STAGED_ATTACHMENT_BYTES&&valid_digest(sha),"invalid attachment proposal");
+    valid_name(name)?;ensure!(!is_sealed_research_result(&prior),"Archived research result is immutable");ensure!(!prior.deleted&&size>0&&size<=MAX_STAGED_ATTACHMENT_BYTES&&valid_digest(sha),"invalid attachment proposal");
     let id=aid(op,&prior.id)?;ensure!(!prior.attachments.iter().any(|a|a.id==id),"attachment operation conflicts with history");
     let a=Attachment{id:id.clone(),file_name:name.into(),relative_path:format!("attachments/{id}-v1{}",safe_extension(Path::new(name))),sha256:sha.into(),size,version:1,media_type:original_attachment_media_type(name)?,resources:vec![]};
     prior.attachments.push(a.clone());prior.parent_revision=Some(prior.revision);prior.revision=prior.revision.checked_add(1).context("revision overflow")?;validate_manifest(&prior)?;Ok((prior,a))

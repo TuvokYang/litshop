@@ -92,6 +92,27 @@ pub use unit_pack::{
     UNIT_META_FILE,
 };
 
+/// Reserved metadata carried by a complete portable research-result unit.
+pub const RESEARCH_RESULT_MANIFEST_KEY:&str="litshop.research-result/v1";
+pub const RESEARCH_RESULT_DIGEST_KEY:&str="litshop.research-result/sha256";
+pub const RESEARCH_RESULT_ITEM_TYPE:&str="researchResult";
+pub const MAX_RESEARCH_RESULT_MANIFEST_BYTES:usize=4*1024*1024;
+fn has_research_result_marker(metadata:&Metadata)->bool{
+    metadata.extra.contains_key(RESEARCH_RESULT_MANIFEST_KEY)||metadata.extra.contains_key(RESEARCH_RESULT_DIGEST_KEY)
+}
+pub fn is_sealed_research_result(m:&UnitManifest)->bool{has_research_result_marker(&m.metadata)}
+fn validate_research_result_seal(m:&UnitManifest)->Result<()>{
+    if !is_sealed_research_result(m){return Ok(());}
+    let manifest=m.metadata.extra.get(RESEARCH_RESULT_MANIFEST_KEY).context("Research result manifest is missing")?;
+    let digest=m.metadata.extra.get(RESEARCH_RESULT_DIGEST_KEY).context("Research result digest is missing")?;
+    ensure!(manifest.len()<=MAX_RESEARCH_RESULT_MANIFEST_BYTES&&hex::encode(Sha256::digest(manifest.as_bytes()))==*digest,
+        "Research result seal digest differs");
+    let data:serde_json::Value=serde_json::from_str(manifest)?;
+    ensure!(data["schema"].as_u64()==Some(1)&&data["unit_id"].as_str()==Some(m.id.as_str())&&data["unit_revision"].as_u64()==Some(m.revision)&&
+        !m.deleted&&m.metadata.item_type.as_deref()==Some(RESEARCH_RESULT_ITEM_TYPE)&&m.merge_branches.is_empty(),
+        "Research result seal does not match immutable unit revision");
+    Ok(())
+}
 pub const FORMAT_VERSION: u32 = 1;
 pub const UNIT_FORMAT_MAGIC: &str = "LIT-LITERATURE-UNIT";
 const MAX_PACKAGE_BYTES: u64 = 128 * 1024 * 1024 * 1024;
@@ -427,7 +448,7 @@ impl Library {
         ensure_absent()?;
         ensure!(!title.trim().is_empty(), "title cannot be empty");
         ensure!(
-            !metadata.extra.keys().any(|k| k.starts_with("lit.merge/")),
+            !metadata.extra.keys().any(|k| k.starts_with("lit.merge/"))&&!has_research_result_marker(&metadata),
             "reserved metadata keys"
         );
         let stage = Stage::new(&self.root)?;
@@ -534,6 +555,7 @@ impl Library {
     fn load_live_for_edit(&self, id: &str) -> Result<UnitManifest> {
         let m = self.load(id)?;
         ensure!(!m.deleted, "unit is deleted; restore a historical revision before editing");
+        ensure!(!is_sealed_research_result(&m),"Archived research result is immutable; create a new result version");
         Ok(m)
     }
 
@@ -1370,6 +1392,8 @@ impl Library {
         let root = self.unit_path(&m.id)?;
         let prior = self.load(&m.id)?;
         ensure!(prior.revision == m.revision, "stale unit revision");
+        ensure!(!is_sealed_research_result(&prior),"Archived research result is immutable; create a new result version");
+        ensure!(!is_sealed_research_result(&m)||self.private_import_stage,"Research result seal requires private atomic import stage");
         m.parent_revision = Some(m.revision);
         m.revision = m
             .revision
@@ -1457,6 +1481,7 @@ fn fast_forward_unit(
     inventory: &BTreeMap<String, StoredFile>,
     receipt: Option<&sparse::VerifiedReceipt>,
 ) -> Result<()> {
+    ensure!(!is_sealed_research_result(current),"Archived research result cannot fast-forward to a different revision");
     for (rel, expected) in inventory {
         if existing.contains_key(rel) || rel.starts_with("revisions/") {
             continue;
@@ -1640,6 +1665,7 @@ fn revisions(unit: &Path) -> Result<Vec<u64>> {
     Ok(out)
 }
 fn validate_manifest(m: &UnitManifest) -> Result<()> {
+    validate_research_result_seal(m)?;
     ensure!(
         m.format_version == FORMAT_VERSION,
         "unsupported manifest format"
@@ -1824,12 +1850,15 @@ fn directory_inventory_record(
     let mut latest = None;
     let mut verified_branches = BTreeMap::<String, MergeBranch>::new();
     let mut packed_paths = BTreeSet::from(["unit.json".to_owned()]);
+    let mut result_sealed=false;
     let header = hash_unit_file(unit, "unit.json")?;
     inventory.insert("unit.json".to_owned(), header);
     for rev in revisions(unit)? {
         let rel = revision_path(rev);
         let m: UnitManifest = read_unit_json(unit, &rel)?;
         validate_manifest(&m)?;
+        ensure!(!result_sealed,"Archived research result contains a forbidden descendant revision");
+        result_sealed=is_sealed_research_result(&m);
         ensure!(
             m.id == h.id && m.revision == rev,
             "revision identity mismatch"

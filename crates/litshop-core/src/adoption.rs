@@ -91,6 +91,7 @@ fn preview_paths(local: &Path, remote: &Path, id: &str) -> Result<AdoptMergedPre
     let (l, lh, ld, _) = head_info(local)?;
     let (r, rh, rd, _) = head_info(remote)?;
     ensure!(l.id == id && r.id == id, "unit ID mismatch");
+    ensure!(!is_sealed_research_result(&l)&&!is_sealed_research_result(&r),"Archived research result cannot adopt another branch");
     ensure!(ld != rd, "unit already has identical canonical history");
     let proofs = r
         .merge_branches

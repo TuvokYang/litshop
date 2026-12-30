@@ -422,7 +422,7 @@ impl Library {
     }
     pub fn preview_merge(&self, target: &str, sources: &[String]) -> Result<MergePreview> {
         let target = self.load(target)?;
-        ensure!(!target.deleted, "merge target is deleted");
+        ensure!(!target.deleted&&!is_sealed_research_result(&target), "Merge target is deleted or an immutable research result");
         ensure!(!sources.is_empty()&&sources.len()<=MAX_DUPLICATE_MERGE_SOURCES,"merge source count outside review budget");
         let mut preview = MergePreview {
             review_version:DUPLICATE_MERGE_REVIEW_VERSION,
@@ -442,7 +442,7 @@ impl Library {
         for source in sources {
             ensure!(source != &target.id && ids.insert(source),"duplicate or target unit in merge");
             let m = self.load(source)?;
-            ensure!(!m.deleted, "merge source is deleted");
+            ensure!(!m.deleted&&!is_sealed_research_result(&m), "Merge source is deleted or an immutable research result");
             let digest=merge_manifest_digest(&m)?;
             preview.sources.push(summary(&m));
             preview.source_manifest_sha256.insert(m.id.clone(),digest.clone());
