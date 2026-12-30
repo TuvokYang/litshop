@@ -56,6 +56,14 @@ fn safe(s: &str) -> String {
         })
         .collect()
 }
+/// Preserve diagnostic/report line boundaries while retaining the same
+/// untrusted-control sanitization as single-line labels.
+fn safe_multiline(s: &str) -> String {
+    s.split('\n')
+        .map(|line| safe(line.strip_suffix('\r').unwrap_or(line)))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
 fn small(id: impl Into<ElementId>, key: &str, enabled: bool) -> Button {
     Button::new(id)
         .small()
@@ -620,11 +628,7 @@ impl Dialog {
                                     }
                                     format!(
                                         "{}{}",
-                                        text[..end]
-                                            .split('\n')
-                                            .map(safe)
-                                            .collect::<Vec<_>>()
-                                            .join("\n"),
+                                        safe_multiline(&text[..end]),
                                         if end < text.len() { "\n…" } else { "" }
                                     )
                                 }
@@ -1315,11 +1319,12 @@ impl Render for Dialog {
                     .overflow_y_scroll()
                     .child(main),
             )
-            .children(
-                self.error
-                    .as_ref()
-                    .map(|e| div().text_sm().text_color(rgb(0xB42318)).child(safe(e))),
-            )
+            .children(self.error.as_ref().map(|e| {
+                div()
+                    .text_sm()
+                    .text_color(rgb(0xB42318))
+                    .child(safe_multiline(e))
+            }))
             .child(div().flex().justify_end().child(
                 small("result-close", "result.close", can_close).on_click(cx.listener(
                     move |this, _, window, _| {
@@ -1354,5 +1359,16 @@ impl Workbench {
             move |owner, window, cx| Dialog::new(owner, library, window, cx),
         )?;
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod presentation_tests {
+    use super::*;
+    #[test]
+    fn diagnostics_keep_line_boundaries_without_control_spoofing() {
+        assert_eq!(safe_multiline("候选\nabc\r\ndef"), "候选\nabc\ndef");
+        assert_eq!(safe_multiline("abc\u{202e}\n\u{0}def"), "abc�\n�def");
+        assert_eq!(safe("abc\ndef"), "abc�def");
     }
 }

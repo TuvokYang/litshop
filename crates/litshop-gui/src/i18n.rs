@@ -164,6 +164,7 @@ pub fn item_type_label(kind:&str)->Option<&'static str>{
       "paper-conference"|"conferencePaper"=>"item-type.conference-paper",
       "book"=>"item-type.book","chapter"|"bookSection"=>"item-type.chapter",
       "thesis"=>"item-type.thesis","report"=>"item-type.report",
+      litshop_core::RESEARCH_RESULT_ITEM_TYPE=>"result.title",
       "webpage"|"webPage"=>"item-type.webpage","dataset"=>"item-type.dataset",
       "patent"=>"item-type.patent","manuscript"=>"item-type.manuscript",
       "video"|"motion_picture"|"film"=>"item-type.video",
@@ -242,6 +243,14 @@ mod tests{
         assert_eq!(lookup("coordinator-run","compact",Locale::ZhCn),Some("同步"));
         assert_eq!(lookup("coordinator-run","compact",Locale::EnUs),Some("Sync"));
         assert_eq!(lookup("meta-confirm-review","compact",Locale::ZhCn),Some("提交"));
+    }
+
+    #[test]
+    fn research_result_uses_the_existing_localized_title(){
+        assert_eq!(item_type_label(litshop_core::RESEARCH_RESULT_ITEM_TYPE),Some(text("result.title")));
+        assert_eq!(lookup("result.title","full",Locale::ZhCn),Some("研究成果"));
+        assert_eq!(lookup("result.title","full",Locale::EnUs),Some("Research results"));
+        assert_eq!(item_type_label("unknown-type"),None);
     }
 
     #[test]
