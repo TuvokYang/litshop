@@ -28,7 +28,7 @@ pub struct MainWorkflowSelection{
 impl MainWorkflowSelection{
     pub fn none()->Self{Self{metadata:false,checklist:false,delegate:false}}
     fn enabled(self)->bool{self.metadata||self.checklist||self.delegate}
-    fn definitions(self)->Vec<Value>{
+    pub(crate) fn definitions(self)->Vec<Value>{
         fn d(name:&str,description:&str,properties:Value,required:&[&str])->Value{
             json!({"name":name,"description":description,"inputSchema":{"type":"object","properties":properties,"required":required,"additionalProperties":false}})
         }
@@ -96,6 +96,12 @@ impl MainSessionReview{
     pub fn project_generation(&self)->u64{self.snapshot.generation}
     pub fn prompt(&self)->&str{&self.prompt}
     pub fn tools(&self)->Vec<Value>{self.selection.definitions()}
+    /// Non-authoritative ownership metadata derived from the exact reviewed
+    /// selection; no change to Main workflow authorization or dispatch.
+    pub fn tool_registrations(&self)->Result<Vec<crate::tool_registry::RegisteredTool>>{
+        let defs=self.tools();let names=defs.iter().map(|d|d["name"].as_str().context("Coordinator tool identity").map(str::to_owned)).collect::<Result<Vec<_>>>()?;
+        crate::tool_registry::ToolCatalog::for_surface(crate::tool_registry::ToolSurface::MainCoordinator)?.inspect_registration(crate::tool_registry::ToolOwner::MainCoordinator,&names,&defs)
+    }
     /// No file read or network permission follows from this local preview.
     pub fn prepare(store:&StudyStore,project:&StudyProject,snapshot:&ProjectSnapshot,registry_path:&Path,binding_id:&str,selection:MainWorkflowSelection)->Result<Self>{
         let registry=AgentRegistry::load(registry_path)?;
@@ -112,8 +118,9 @@ impl MainSessionReview{
         if let Some(custom)=profile.prompt(){prompt.push_str("\n\n");prompt.push_str(&custom);}
         let hash=format!("{:x}",Sha256::digest(prompt.as_bytes()));
         let review=store.prepare_main_coordinator(project,snapshot,&binding,profile.review()?,hash)?;
-        Ok(Self{project:project.clone(),snapshot:snapshot.clone(),binding,registry:registry_path.to_owned(),profile,review,selection,prompt,
-            expires:Instant::now()+Duration::from_secs(120)})
+        let result=Self{project:project.clone(),snapshot:snapshot.clone(),binding,registry:registry_path.to_owned(),profile,review,selection,prompt,
+            expires:Instant::now()+Duration::from_secs(120)};
+        result.tool_registrations()?;Ok(result)
     }
 }
 /// One host-held mailbox for one reserved main conversation. The application
