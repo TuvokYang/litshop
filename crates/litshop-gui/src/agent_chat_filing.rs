@@ -128,7 +128,7 @@ impl AgentWindow{
     pub(super) fn dirty_chat_pending(&self,id:&str)->bool{
         self.chat_filing.inflight.contains_key(id)||self.chat_filing.dirty.contains_key(id)||self.chat_filing.failed.contains(id)
     }
-    pub(super) fn may_close_filed_window(&mut self,window:&mut Window,cx:&mut Context<Self>)->bool{
+    pub(crate) fn may_close_filed_window(&mut self,window:&mut Window,cx:&mut Context<Self>)->bool{
         if self.config_open{return true;}
         self.chat_filing.force_flush=true;self.update_filing(cx);
         if !self.chat_filing.failed.is_empty(){
