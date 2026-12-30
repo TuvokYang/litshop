@@ -481,10 +481,10 @@ pub enum AcpEvent {
     },
     // Only emitted by the local verified dispatch path, never from agent updates.
     NativeResearchTool { call_id:String, name:String, phase:NativeResearchPhase },
-    // Counts only; emitted after an authorized result is queued, not parsed from peer updates.
     /// Only typed, successfully dispatched owner-visible lifecycle reports; never
     /// a source of loop termination, general tool arguments, or machine authority.
     NativeLifecycleReport {call_id:String, name:String, arguments:Value},
+    // Counts only; emitted after an authorized result is queued, not parsed from peer updates.
     NativeResearchReceipt {call_id:String, receipt:NativeResearchReceipt},
     ToolStatus {
         id: String,
