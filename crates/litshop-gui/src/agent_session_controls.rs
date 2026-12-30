@@ -156,13 +156,20 @@ enum ReportedQuotaMetric{
 }
 #[derive(Clone,Debug,PartialEq)]
 struct QuotaBadge{pool:String,meter:String,window:Option<String>,metric:ReportedQuotaMetric}
+fn reported_amount(amount:f64,unit:&str,compact:bool)->String{
+    let symbol=if unit.eq_ignore_ascii_case("CNY"){Some("￥")}else if unit.eq_ignore_ascii_case("USD"){Some("$")}else{None};
+    if let Some(symbol)=symbol{
+        let sign=if amount.is_sign_negative()&&amount!=0.0{"-"}else{""};
+        return format!("{sign}{symbol}{:.2}",amount.abs());
+    }
+    let label=if compact{preview(unit,8)}else{approval_visible(unit)};
+    format!("{amount:.2} {label}")
+}
 impl QuotaBadge{
     fn value(&self,compact:bool)->String{
-        let unit_label=|unit:&str|if compact{preview(unit,8)}else{approval_visible(unit)};
         match &self.metric{
             ReportedQuotaMetric::UsedPercent(p)=>format!("{p:.0}%"),
-            ReportedQuotaMetric::Remaining{amount,unit}=>format!("{amount:.2} {}",unit_label(unit)),
-            ReportedQuotaMetric::Used{amount,unit}=>format!("{amount:.2} {}",unit_label(unit)),
+            ReportedQuotaMetric::Remaining{amount,unit}|ReportedQuotaMetric::Used{amount,unit}=>reported_amount(*amount,unit,compact),
         }
     }
     fn label(&self)->String{
@@ -393,7 +400,7 @@ fn usage_display(usage:&litshop_plugins::acp_sessions::SessionUsageSnapshot)->Us
     let context=usage.context.as_ref();
     let turn=usage.turn.as_ref();
     let model=usage.model_call.as_ref();
-    let cost=context.and_then(|c|c.cost.as_ref()).map(|c|format!("{:.2} {}",c.amount,approval_visible(&c.unit)));
+    let cost=context.and_then(|c|c.cost.as_ref()).map(|c|reported_amount(c.amount,&c.unit,false));
     let mut display=UsageDisplay{
         context_used:context.map(|c|c.used),context_size:context.map(|c|c.size),
         legacy_reported:turn.is_some_and(|t|t.source==litshop_plugins::agent_telemetry::TurnUsageSource::LegacyAcp),
@@ -615,7 +622,7 @@ mod tests{
         assert_eq!((rendered.context_used,rendered.context_size),(Some(12),Some(80)));
         assert!(rendered.details.iter().any(|row|row.contains("0.02k")));assert!(rendered.details.iter().any(|row|row.contains("0.04k")));
         assert!(rendered.details.iter().all(|row|!row.contains(i18n::text("agent.live.unreported"))));
-        assert_eq!(rendered.cost.as_deref(),Some("0.25 USD"));
+        assert_eq!(rendered.cost.as_deref(),Some("$0.25"));
         assert!(rendered.legacy_reported);
         assert!(rendered.details.iter().any(|s|s.starts_with(i18n::text("agent.metrics.reported-response"))));
         assert!(rendered.breakdown.is_empty());
@@ -712,10 +719,18 @@ mod tests{
             {"poolId":"quota","meters":[{"meterId":"r","unit":"requests","remaining":60,"usedPercent":5}]},
             {"poolId":"balance","meters":[{"meterId":"b","unit":"USD","remaining":0.0}]}
         ]})).unwrap();
-        assert_eq!(quota_badge_text(&quota_badges(Some(&reverse))).as_deref(),Some("5% · 0.00 USD"));
+        assert_eq!(quota_badge_text(&quota_badges(Some(&reverse))).as_deref(),Some("5% · $0.00"));
         let only_amount=parse_account_quota(&serde_json::json!({"pools":[{"poolId":"balance","meters":[{"meterId":"b","unit":"USD","remaining":1.2}]}]})).unwrap();
-        assert_eq!(quota_badge_text(&quota_badges(Some(&only_amount))).as_deref(),Some("1.20 USD"));
+        assert_eq!(quota_badge_text(&quota_badges(Some(&only_amount))).as_deref(),Some("$1.20"));
         assert_eq!(quota_badge_text(&quota_badges(None)),None);
+    }
+    #[test]
+    fn currency_amounts_use_known_symbols_without_reinterpreting_credits(){
+        assert_eq!(reported_amount(12.34,"CNY",true),"￥12.34");
+        assert_eq!(reported_amount(12.3,"USD",false),"$12.30");
+        assert_eq!(reported_amount(-1.5,"CNY",false),"-￥1.50");
+        assert_eq!(reported_amount(0.0,"USD",true),"$0.00");
+        assert_eq!(reported_amount(12.3,"credits",true),"12.30 credits");
     }
     #[test]
     fn compact_turn_summary_uses_actual_count_and_single_turn_speed(){
