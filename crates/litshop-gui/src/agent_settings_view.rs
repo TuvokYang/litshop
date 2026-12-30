@@ -92,9 +92,9 @@ impl AgentWindow{
                         .on_click(cx.listener(move|this,_,window,cx|{let r=this.prepare_profile(Some(id.clone()),window,cx);this.report(r,cx);}))
                 }))
             );
-        if self.registry.profiles.is_empty() && self.form.empty(cx){
+        if self.form.edit.is_none() && self.form.empty(cx){
             return div().size_full().min_w_0().min_h_0().flex().bg(rgb(ds::SURFACE)).child(profile_list)
-                .child(div().flex_1().flex().items_center().justify_center().child(muted(i18n::text("agent.picker.empty"))));
+                .when(self.registry.profiles.is_empty(),|d|d.child(div().flex_1().flex().items_center().justify_center().child(muted(i18n::text("agent.picker.empty")))));
         }
         let test_ready=!dirty&&edited.is_some()&&self.form.enabled&&self.test_return.is_none()&&self.launch_review_job.is_none();
         let has_saved=edited.is_some();
