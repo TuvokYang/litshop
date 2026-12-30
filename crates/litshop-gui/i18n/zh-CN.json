@@ -9952,11 +9952,11 @@
     "full": "累计已启动 ACP 对话轮次（含工具续轮）"
   },
   "agent.metrics.current-turn-tps": {
-    "compact": "TPS",
+    "compact": "本轮",
     "full": "本轮平均 TPS（输出词元/本轮经过时间）"
   },
   "agent.metrics.latest-turn-tps": {
-    "compact": "TPS",
+    "compact": "近轮",
     "full": "最近一轮平均 TPS（输出词元/该轮经过时间）"
   },
   "agent.metrics.model-calls": {
