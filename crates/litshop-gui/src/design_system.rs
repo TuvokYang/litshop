@@ -130,6 +130,23 @@ pub fn state_icon(name: &'static str, color: u32, size: f32) -> gpui::Svg {
     svg().path(SharedString::from(format!("lit/icons/{name}.svg")))
         .size(px(size)).flex_shrink_0().text_color(rgb(color))
 }
+/// Platform-native checkbox visual. The embedded check glyph avoids
+/// relying on external component assets which may be absent in our AssetSource.
+/// Native GPUI click handling also dispatches Space/Enter when tab-focused.
+pub fn neutral_checkbox(id:impl Into<ElementId>,checked:bool,enabled:bool,tip:SharedString,cx:&gpui::App)->Stateful<Div>{
+    use gpui_component::ActiveTheme;
+    let dark=cx.theme().mode.is_dark();
+    let (base,selected,border,ink,disabled,hover,focus)=if dark{
+        (0x25272A,0x44484E,0x777C84,0xF1F2F3,0xA4A8AF,0x53575D,0xBBC2CB)
+    }else{
+        (0xFFFFFF,0xE7E8EA,0x9CA1A8,0x303238,0x777C84,0xF0F1F2,0x60656D)
+    };
+    let control=div().id(id).size(px(20.)).flex_shrink_0().flex().items_center().justify_center()
+        .rounded(px(4.)).border_1().border_color(rgb(border)).bg(rgb(if checked{selected}else{base}))
+        .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
+        .children(checked.then(||state_icon("check",if enabled{ink}else{disabled},16.)));
+    if enabled{control.tab_index(0).cursor_pointer().hover(|s|s.bg(rgb(hover))).focus(|s|s.border_color(rgb(focus)))}else{control}
+}
 /// A compact native action uses exactly one visible affordance: text for a
 /// named action, or an icon for a toolbar action. Both retain the full tooltip
 /// and keyboard focus. Never put both inside an action button.

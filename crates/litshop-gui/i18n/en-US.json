@@ -10508,6 +10508,8 @@
   "agent.connection.config": {"compact": "Config", "full": "Agent rejected the configuration. Review its options."},
   "agent.connection.attach": {"compact": "Connect", "full": "Could not open the session. Check the profile and reconnect."},
   "agent.permission.label": {"compact": "Access", "full": "Select tools and reviewed scope"},
+  "agent.permission.unchecked": {"compact": "Unchecked", "full": "Unchecked"},
+  "agent.permission.checked": {"compact": "Checked", "full": "Checked"},
   "agent.permission.auto": {"compact": "Approval", "full": "Automatic approval"},
   "agent.permission.inside": {"compact": "Inside", "full": "Inside project"},
   "agent.permission.outside": {"compact": "Outside", "full": "Outside project"},
