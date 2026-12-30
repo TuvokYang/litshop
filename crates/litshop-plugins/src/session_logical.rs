@@ -120,7 +120,7 @@ impl SessionManager{
     pub fn send_xml_continuation(&self,id:&str,turn:u64,wire:&str,visible:String,approved:bool)->Result<u64>{
         ensure!(approved&&!visible.trim().is_empty()&&visible.len()<=MAX_PROMPT&&wire.len()<=MAX_PROMPT,"Explicit bounded result disclosure required");
         let entry=self.entries.get(id).context("Unknown conversation")?;let mut s=entry.shared.lock().unwrap();
-        let r=Self::send_locked(entry,&mut s,wire.into(),visible,None,Some(turn));
+        let r=Self::send_locked(entry,&mut s,wire.into(),visible,vec![],None,Some(turn));
         s.publish_logical();r
     }
     pub fn xml_withhold(&self,id:&str,turn:u64)->Result<()>{

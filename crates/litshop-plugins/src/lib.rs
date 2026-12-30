@@ -5,6 +5,7 @@ pub mod acp;
 pub mod acp_sessions;
 pub mod acp_queue;
 pub mod agent_loop;
+pub mod prompt_content;
 pub mod agent_telemetry;
 pub mod turn_telemetry;
 pub mod turn_transcript;

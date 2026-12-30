@@ -40,7 +40,7 @@ fn main() {
         queue_proof();return;
     }
     if std::env::args().any(|v|v=="--queue-lifecycle"){queue_lifecycle();return;}
-    if std::env::args().any(|v|v=="--queue-proof"){queue_proof();return;}
+    if std::env::args().any(|v|v=="--queue-proof"||v=="--prompt-attachments"){queue_proof();return;}
     if std::env::args().any(|v|v=="--legacy-config"){legacy();return;}
     if std::env::args().any(|v|v=="--restricted-config"){restricted();return;}
     let (mut model, mut thought, mut context) = (
@@ -211,12 +211,13 @@ fn restricted(){
 
 
 fn queue_proof(){
+    let typed=std::env::args().any(|v|v=="--prompt-attachments");
     let mut lines=io::stdin().lock().lines();
     let model=|current:&str|json!([{"id":"model","name":"Model","category":"model","type":"select","currentValue":current,"options":[{"value":"a","name":"A"},{"value":"b","name":"B"}]}]);
     while let Some(Ok(line))=lines.next(){
         let req:Value=serde_json::from_str(&line).unwrap();let id=req["id"].clone();let p=&req["params"];
         match req["method"].as_str(){
-            Some("initialize")=>emit(json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1,"agentCapabilities":{}}})),
+            Some("initialize")=>emit(json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1,"agentCapabilities":if typed{json!({"promptCapabilities":{"image":true,"embeddedContext":true}})}else{json!({})}}})),
             Some("session/new")=>{
                 // Emulate a vendor client writing process preferences. The
                 // file belongs to its isolated HOME, never project discovery.
@@ -234,6 +235,17 @@ fn queue_proof(){
             Some("session/prompt")=>{
                 assert_eq!(p["sessionId"],"queue-session");
                 let text=p["prompt"][0]["text"].as_str().unwrap();
+                if text=="typed-proof"{
+                    let blocks=p["prompt"].as_array().unwrap();
+                    assert_eq!(blocks.len(),6);
+                    let data=blocks[1]["text"].as_str().unwrap().split_once(": ").unwrap().1;
+                    assert_eq!(serde_json::from_str::<Value>(data).unwrap(),json!({"name":"Paste.txt","text":"Exact 中文 text\nsecond line"}));
+                    assert_eq!(blocks[3],json!({"type":"image","mimeType":"image/png","data":"iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mP8/x8AAwMCAO+a5n0AAAAASUVORK5CYII="}));
+                    assert_eq!(blocks[5]["type"],"resource");assert_eq!(blocks[5]["resource"]["mimeType"],"application/pdf");
+                    assert_eq!(blocks[5]["resource"]["blob"],"JVBERi0xLjcK");
+                    let uri=blocks[5]["resource"]["uri"].as_str().unwrap();assert!(uri.starts_with("litshop-attachment://sha256/")&&!uri.contains("file:"));
+                    assert_eq!(p.get("_meta"),None);
+                }
                 if text=="cancel-fixture"{
                     let line=lines.next().unwrap().unwrap();let cancel:Value=serde_json::from_str(&line).unwrap();
                     assert_eq!(cancel["method"],"session/cancel");assert_eq!(cancel["params"]["sessionId"],"queue-session");
