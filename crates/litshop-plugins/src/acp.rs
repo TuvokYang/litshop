@@ -645,6 +645,8 @@ pub struct AcpClient {
     writer: mpsc::SyncSender<Vec<u8>>,
     reader: mpsc::Receiver<ReadEvent>,
     workspace: tempfile::TempDir,
+    // Provider state/temp files must never be discovered as project files.
+    _private_home: tempfile::TempDir,
     workspace_path: String,
     timeout: Duration,
     cancel: Arc<AtomicBool>,
@@ -718,6 +720,9 @@ impl AcpClient {
             "Windows batch files are not supported; use an executable"
         );
         let workspace = tempfile::Builder::new().prefix("lit-acp-").tempdir()?;
+        let private_home=tempfile::Builder::new().prefix("lit-agent-state-").tempdir()?;
+        let home=private_home.path();
+        for name in ["config","cache","data","tmp"]{std::fs::create_dir(home.join(name))?;}
         let working_directory = reviewed
             .and_then(|review| review.cwd())
             .unwrap_or(workspace.path());
@@ -746,13 +751,16 @@ impl AcpClient {
                     cmd.env(name, value);
                 }
             }
-            cmd.env("HOME", workspace.path())
-                .env("USERPROFILE", workspace.path())
-                .env("TMP", workspace.path())
-                .env("TEMP", workspace.path())
-                .env("TMPDIR", workspace.path())
-                .env("XDG_CONFIG_HOME", workspace.path())
-                .env("XDG_CACHE_HOME", workspace.path());
+            cmd.env("HOME",home)
+                .env("USERPROFILE",home)
+                .env("TMP",home.join("tmp"))
+                .env("TEMP",home.join("tmp"))
+                .env("TMPDIR",home.join("tmp"))
+                .env("XDG_CONFIG_HOME",home.join("config"))
+                .env("XDG_CACHE_HOME",home.join("cache"))
+                .env("XDG_DATA_HOME",home.join("data"));
+            #[cfg(windows)]
+            cmd.env("APPDATA",home.join("config")).env("LOCALAPPDATA",home.join("data"));
         }
         if let Some(review) = reviewed {
             if review.profile().persistent_auth_home {
@@ -790,6 +798,11 @@ impl AcpClient {
             // honor the Agent default route, never inherit an ambient proxy.
             litshop_network::resolve_device_route(&litshop_network::ProxyTarget::AgentDefault)?
                 .apply_to_command(&mut cmd)?;
+        }
+        // A managed AGY restore can have retained files. Do not expose them
+        // as active project hooks or delete them: fail before spawning.
+        if reviewed.is_some_and(|r|r.profile().is_agy()){
+            ensure!(std::fs::read_dir(working_directory)?.next().is_none(),"AGY requires an empty process workspace; retained files were not changed");
         }
         let mut child = cmd
             .spawn()
@@ -834,6 +847,7 @@ impl AcpClient {
             writer: write_tx,
             reader: events_rx,
             workspace,
+            _private_home:private_home,
             workspace_path,
             timeout: config.timeout,
             cancel: Arc::new(AtomicBool::new(false)),

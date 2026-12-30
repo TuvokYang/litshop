@@ -657,9 +657,7 @@ impl SessionManager{
         ensure!(approved,"explicit native trust and session approval required");
         binding.validate()?;ensure!(valid_id(&local_id)&&self.entries.len()<MAX_SESSIONS&&!self.entries.contains_key(&local_id),"conversation ID or capacity invalid");
         let project_launch=setup.project_launch.clone();
-        let is_agy=review.profile().managed_pin.as_ref().is_some_and(|p|p.kind==crate::agent_catalog::AgentKind::Antigravity)
-            ||review.profile().program.file_stem().and_then(|s|s.to_str()).is_some_and(|s|s.eq_ignore_ascii_case("agy"));
-        ensure!((project_launch.is_none()&&!is_agy)||review.cwd().is_none()||guard.has_managed_lease(),
+        ensure!((project_launch.is_none()&&!review.profile().is_agy())||review.cwd().is_none()||guard.has_managed_lease(),
             "Project and AGY sessions require private temporary or reviewed managed workspace; fixed profile working directory was not disclosed");
         let history=saved.as_ref().map(|h|h.turns.clone()).unwrap_or_default();
         let next_turn=history.last().map_or(1,|t|t.turn.saturating_add(1));

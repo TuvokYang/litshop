@@ -212,6 +212,13 @@ fn queue_proof(){
         match req["method"].as_str(){
             Some("initialize")=>emit(json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1,"agentCapabilities":{}}})),
             Some("session/new")=>{
+                // Emulate a vendor client writing process preferences. The
+                // file belongs to its isolated HOME, never project discovery.
+                let cwd=std::env::current_dir().unwrap();
+                let home=std::path::PathBuf::from(std::env::var_os("HOME").unwrap());
+                assert_ne!(home,cwd);assert!(!home.starts_with(&cwd)&&!cwd.starts_with(&home));
+                std::fs::write(home.join("vendor-test-preferences"),b"scoped").unwrap();
+                assert!(std::fs::read_dir(&cwd).unwrap().next().is_none());
                 // Exercise actual process cwd and the exact ACP attach parameter.
                 assert_eq!(std::path::Path::new(p["cwd"].as_str().unwrap()).canonicalize().unwrap(),std::env::current_dir().unwrap().canonicalize().unwrap());
                 emit(json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":"queue-session","configOptions":model("a")}}));
