@@ -26,6 +26,7 @@ use scope::{GrantedScope,EffectiveScope};
 mod attachment_source;
 mod evidence_search;
 mod evidence_receipt;
+mod evidence_note_write;
 mod citation_tools;
 mod child_tools;
 use attachment_source::{AgentAttachmentIdentity,AgentAttachmentSelection,AgentAttachmentInfo,AgentAttachmentSnapshot,
@@ -166,6 +167,8 @@ enum ReadWitness {
     PdfRegion(attachment_source::PdfRegionSnapshot),
 }
 pub struct NativeResearchLease{authority:Arc<Authority>,defs:Vec<Value>,names:Vec<String>}
+struct DispatchLifetime(Arc<AtomicBool>);
+impl Drop for DispatchLifetime{fn drop(&mut self){self.0.store(false,Ordering::Release);}}
 impl NativeResearchLease{
     pub fn tool_definitions(&self)->&[Value]{&self.defs}
     pub fn tool_names(&self)->&[String]{&self.names}
@@ -177,11 +180,21 @@ impl NativeResearchLease{
         if *l{*l=false;self.authority.host.audit(&self.authority.id,"consent","revoked")?;}Ok(())
     }
     pub fn call_tool(&self,name:&str,args:&Value)->Result<Value>{
+        self.call_tool_owned_guarded(name,args,Arc::new(||true))
+    }
+    pub(crate) fn call_tool_owned_guarded(&self,name:&str,args:&Value,turn_guard:litshop_plugins::acp::OwnedTurnGuard)->Result<Value>{
+        self.call_tool_owned_guarded_in_project(name,args,turn_guard,None)
+    }
+    pub(crate) fn call_tool_owned_guarded_in_project(&self,name:&str,args:&Value,turn_guard:litshop_plugins::acp::OwnedTurnGuard,project_guard:Option<litshop_plugins::acp::OwnedTurnGuard>)->Result<Value>{
         let a=&self.authority;
+        let alive=Arc::new(AtomicBool::new(true));
+        let _lifetime=DispatchLifetime(alive.clone());
+        let turn_guard:litshop_plugins::acp::OwnedTurnGuard=Arc::new(move||alive.load(Ordering::Acquire)&&turn_guard());
+        if !turn_guard()||!project_guard.as_ref().is_none_or(|guard|guard()){return Err(litshop_plugins::acp::native_research_denied());}
         let id=a.selection.resolve(name)?;
         ensure!(args.is_object(),"native tool denied");
         {let l=a.live.lock().map_err(|_|anyhow!("authorization unavailable"))?;a.check(*l)?;a.host.audit(&a.id,name,"request")?;}
-        let result=a.selection.validate(id,args).map_err(|_|litshop_plugins::acp::native_research_denied()).and_then(|call|self.run(call));
+        let result=a.selection.validate(id,args).map_err(|_|litshop_plugins::acp::native_research_denied()).and_then(|call|self.run(call,turn_guard.clone(),project_guard.clone()));
         if result.as_ref().err().is_some_and(|e|e.is::<litshop_plugins::acp::NativeResearchDenied>()){
             let _=a.host.audit(&a.id,name,"denied_before_execution");
             return Err(litshop_plugins::acp::native_research_denied());
@@ -215,9 +228,10 @@ impl NativeResearchLease{
         })();
         if late.is_err(){a.host.audit(&a.id,name,"stale_denied")?;bail!("native source or current scope changed before release");}
         a.check(*l)?;
+        ensure!(turn_guard()&&project_guard.as_ref().is_none_or(|guard|guard()),"native turn or project changed before result release");
         Ok(v)
     }
-    fn run(&self,call:LiteratureInvocation<'_>)->Result<(Value,Vec<UnitManifest>,Option<ReadWitness>)>{
+    fn run(&self,call:LiteratureInvocation<'_>,turn_guard:litshop_plugins::acp::OwnedTurnGuard,project_guard:Option<litshop_plugins::acp::OwnedTurnGuard>)->Result<(Value,Vec<UnitManifest>,Option<ReadWitness>)>{
         let (tool,args)=call.into_parts();
         let a=&self.authority;
         let current=||!a.cancelled.load(Ordering::Acquire)&&Instant::now()<a.deadline&&!a.host.faulted.load(Ordering::Acquire);
@@ -336,13 +350,15 @@ impl NativeResearchLease{
                     Ok((serde_json::to_value(&snapshot)?,vec![],Some(ReadWitness::AttachmentInfo(id,snapshot))))
                 }
             }
-            ToolId::AddNote|ToolId::UpdateTags|ToolId::UpdateItem|ToolId::AddItem|ToolId::UpdateNoteText|ToolId::UpdateAnnotationComment|ToolId::DeleteItem=>{
+            ToolId::AddNote|ToolId::AddEvidenceNote|ToolId::UpdateTags|ToolId::UpdateItem|ToolId::AddItem|ToolId::UpdateNoteText|ToolId::UpdateAnnotationComment|ToolId::DeleteItem=>{
                 ensure!(a.write&&a.selection.contains(tool),"write not approved");
                 ensure!(!matches!(tool,ToolId::UpdateItem|ToolId::AddItem)||args.get("tags").is_none()||a.selection.contains(ToolId::UpdateTags),"tag replacement tool not approved");
-                let request=plan(a.clone(),&r,&scope,tool,args)?;
+                let request=plan(a.clone(),&r,&scope,tool,args,turn_guard,project_guard)?;
                 let deleted_witness=match &request.edit{Edit::Delete{tombstone}=>Some((**tombstone).clone()),_=>None};
+                let evidence_witness=match &request.edit{Edit::EvidenceNote(plan)=>Some(plan.clone()),_=>None};
                 let intended_id=request.id.clone();
                 let intended_revision=request.expected.map(|(r,_)|r.checked_add(1).context("revision overflow")).transpose()?.unwrap_or(1);
+                if !request.is_current()||!request.project_guard.as_ref().is_none_or(|guard|guard()){return Err(litshop_plugins::acp::native_research_denied());}
                 let result=(a.host.handler)(request)?;
                 ensure!(result["committed"]==true,"native writer did not report commit");
                 let id=string(&result,"id",128)?;
@@ -363,6 +379,12 @@ impl NativeResearchLease{
                 }
                 let m=exact(&r,&after,&id)?;
                 ensure!(m.revision==intended_revision,"native write changed after commit");
+                if let Some(plan)=evidence_witness{
+                    let note_id=string(&result,"note_id",36)?;
+                    let receipt=plan.receipt(&m,&note_id)?;
+                    ensure!(receipt==result,"native evidence note receipt differs");
+                    return Ok((receipt,vec![m],None));
+                }
                 Ok((json!({"id":m.id,"revision":m.revision,"committed":true}),vec![m],None))
             }
         }
@@ -407,15 +429,17 @@ fn project(m:&UnitManifest)->Value{
 fn string(a:&Value,k:&str,limit:usize)->Result<String>{let s=a[k].as_str().context("invalid text argument")?;ensure!(s.len()<=limit&&!s.contains('\0'),"invalid text length");Ok(s.to_owned())}
 fn positive(a:&Value,key:&str)->Result<u64>{let v=a[key].as_u64().context("invalid positive integer argument")?;ensure!(v>0,"integer must be positive");Ok(v)}
 fn tags(a:&Value)->Result<Vec<String>>{let list=a["tags"].as_array().context("invalid tags")?;ensure!(list.len()<=128,"tag count");list.iter().map(|v|{let s=v.as_str().context("invalid tag")?;ensure!(!s.trim().is_empty()&&s.len()<=256&&!s.chars().any(char::is_control),"invalid tag");Ok(s.to_owned())}).collect()}
-enum Edit{Note(String),NoteText{note_id:String,sha:String,text:String},AnnotationComment{annotation_id:String,annotation_sha:String,attachment_id:String,version:u64,sha:String,comment:String},Fields(Option<String>,Metadata),Create(String,Metadata),Delete{tombstone:Box<UnitManifest>}}
-pub struct ResearchWriteRequest{authority:Arc<Authority>,tool:ToolId,id:Option<String>,expected:Option<(u64,[u8;32])>,edit:Edit,review:Value,deadline:Instant}
+enum Edit{Note(String),EvidenceNote(evidence_note_write::EvidenceNoteWrite),NoteText{note_id:String,sha:String,text:String},AnnotationComment{annotation_id:String,annotation_sha:String,attachment_id:String,version:u64,sha:String,comment:String},Fields(Option<String>,Metadata),Create(String,Metadata),Delete{tombstone:Box<UnitManifest>}}
+pub struct ResearchWriteRequest{authority:Arc<Authority>,tool:ToolId,id:Option<String>,expected:Option<(u64,[u8;32])>,edit:Edit,review:Value,deadline:Instant,turn_guard:litshop_plugins::acp::OwnedTurnGuard,project_guard:Option<litshop_plugins::acp::OwnedTurnGuard>}
 impl ResearchWriteRequest{
     pub fn review(&self)->&Value{&self.review}
     /// Cheap local availability for the pending owner dialog. Never
     /// substitutes for apply's exact current library/scope/digest checks.
+    /// The project witness can require disk I/O; never poll it on GPUI.
+    /// All authoritative dispatch/apply boundaries check it separately.
     pub fn is_current(&self)->bool{
         let a=&self.authority;
-        Instant::now()<self.deadline&&Instant::now()<a.deadline
+        (self.turn_guard)()&&Instant::now()<self.deadline&&Instant::now()<a.deadline
             &&!a.cancelled.load(Ordering::Acquire)&&!a.host.faulted.load(Ordering::Acquire)&&a.write&&a.selection.contains(self.tool)
             &&a.live.try_lock().is_ok_and(|live|*live)
     }
@@ -424,7 +448,7 @@ impl ResearchWriteRequest{
     /// writer invocation and at the existing exact child commit fence.
     /// A caller may never use it to extend the original lease/deadline.
     pub fn apply_guarded(self,library:&mut Library,review_current:&dyn Fn()->bool)->Result<Value>{
-        if !review_current(){return Err(litshop_plugins::acp::native_research_denied());}
+        if !review_current()||!(self.turn_guard)()||!self.project_guard.as_ref().is_none_or(|guard|guard()){return Err(litshop_plugins::acp::native_research_denied());}
         let a=&self.authority;let l=a.live.lock().map_err(|_|anyhow!("authorization unavailable"))?;
         a.check(*l)?;ensure!(a.write&&a.selection.contains(self.tool)&&Instant::now()<self.deadline&&library.root()==a.host.root,"stale native write review");
         let reader=LibraryReader::open(&a.host.root)?;
@@ -454,9 +478,20 @@ impl ResearchWriteRequest{
         }else{ensure!(a.scope.is_library(),"creation requires whole-library approval");}
         ensure!(a.scope.effective(&reader)?.live_keys==final_scope.live_keys,"live collection scope changed before write");
         a.check(*l)?;
-        if Instant::now()>=self.deadline||!review_current(){return Err(litshop_plugins::acp::native_research_denied());}
+        if Instant::now()>=self.deadline||!review_current()||!(self.turn_guard)()||!self.project_guard.as_ref().is_none_or(|guard|guard()){return Err(litshop_plugins::acp::native_research_denied());}
         let id=match self.edit{
             Edit::Note(text)=>{let id=self.id.context("review ID missing")?;library.add_note(&id,&text)?;id}
+            Edit::EvidenceNote(plan)=>{
+                let id=self.id.context("review ID missing")?;
+                let (rev,_)=self.expected.context("review missing")?;
+                let guard=||review_current()&&(self.turn_guard)()&&self.project_guard.as_ref().is_none_or(|guard|guard())&&!a.cancelled.load(Ordering::Acquire)&&Instant::now()<self.deadline&&a.check(*l).is_ok();
+                let note_id=plan.apply(library,&final_scope,&id,rev,&guard)?;
+                let m=library.load(&id)?;
+                ensure!(m.revision==rev.checked_add(1).context("revision overflow")?,"evidence note revision differs");
+                let receipt=plan.receipt(&m,&note_id)?;
+                a.host.audit(&a.id,self.tool.name(),"committed")?;
+                return Ok(receipt);
+            }
             Edit::NoteText{note_id,sha,text}=>{let id=self.id.context("review ID missing")?;let(rev,digest)=self.expected.context("review missing")?;library.update_reviewed_agent_note_text(&id,rev,digest,&note_id,&sha,&text,&||review_current()&&!a.cancelled.load(Ordering::Acquire)&&Instant::now()<self.deadline&&a.check(*l).is_ok())?;id}
             Edit::AnnotationComment{annotation_id,annotation_sha,attachment_id,version,sha,comment}=>{let id=self.id.context("review ID missing")?;let(rev,digest)=self.expected.context("review missing")?;library.update_reviewed_agent_annotation_comment(&id,rev,digest,&annotation_id,&annotation_sha,&attachment_id,version,&sha,&comment,&||review_current()&&!a.cancelled.load(Ordering::Acquire)&&Instant::now()<self.deadline&&a.check(*l).is_ok())?;id}
             Edit::Fields(title,meta)=>{let id=self.id.context("review ID missing")?;library.set_item_fields(&id,self.expected.unwrap().0,title.as_deref(),meta)?;id}
@@ -481,7 +516,7 @@ fn patch(a:&Value,m:&mut Metadata)->Result<()>{
     }
     if a.get("tags").is_some(){m.tags=tags(a)?;}Ok(())
 }
-fn plan(a:Arc<Authority>,r:&LibraryReader,scope:&EffectiveScope<'_>,tool:ToolId,args:&Value)->Result<ResearchWriteRequest>{
+fn plan(a:Arc<Authority>,r:&LibraryReader,scope:&EffectiveScope<'_>,tool:ToolId,args:&Value,turn_guard:litshop_plugins::acp::OwnedTurnGuard,project_guard:Option<litshop_plugins::acp::OwnedTurnGuard>)->Result<ResearchWriteRequest>{
     let name=tool.name();
     let (id,expected,edit,review)=if tool==ToolId::AddItem{
         ensure!(a.scope.is_library(),"creation requires whole-library approval");
@@ -520,6 +555,14 @@ fn plan(a:Arc<Authority>,r:&LibraryReader,scope:&EffectiveScope<'_>,tool:ToolId,
                 child_old=Some(json!({"title":m.title,"annotation_id":ann.id,"annotation_sha256":ann.sha256,"attachment_id":attachment.id,"version":attachment.version,"sha256":attachment.sha256,"page":ann.page,"timestamp_ms":ann.timestamp_ms,"kind":ann.kind,"comment":ann.comment,"quote":ann.text,"anchor":ann.anchor,"color":ann.color,"quote_and_anchor_unchanged":true}));
                 Edit::AnnotationComment{annotation_id,annotation_sha,attachment_id,version,sha,comment}
             }
+            ToolId::AddEvidenceNote=>{
+                ensure!(a.selection.contains(ToolId::GetVerifiedExcerpt),"independent evidence read grant required");
+                let exact=litshop_plugins::evidence_note_write_wire::parse(args)?;
+                // Validate the entire next source set before offering owner consent.
+                let plan=evidence_note_write::EvidenceNoteWrite::prepare(r,scope,exact)?;
+                child_old=Some(json!({"title":m.title,"revision":rev,"notes_count":m.notes.len()}));
+                Edit::EvidenceNote(plan)
+            }
             ToolId::AddNote=>{let text=string(args,"text",65536)?;ensure!(!text.trim().is_empty(),"note required");Edit::Note(text)}
             ToolId::UpdateTags=>{let mut meta=m.metadata.clone();meta.tags=tags(args)?;Edit::Fields(None,meta)}
             ToolId::UpdateItem=>{ensure!(args.as_object().unwrap().len()>2,"no metadata fields provided");let mut meta=m.metadata.clone();patch(args,&mut meta)?;let title=if args.get("title").is_some(){let t=string(args,"title",8192)?;ensure!(!t.trim().is_empty(),"title required");Some(t)}else{None};Edit::Fields(title,meta)}
@@ -531,11 +574,13 @@ fn plan(a:Arc<Authority>,r:&LibraryReader,scope:&EffectiveScope<'_>,tool:ToolId,
         let review=if tool==ToolId::DeleteItem{
             json!({"action":name,"id":id,"expected_revision":rev,"old":old,
                 "new":{"deleted":true,"recoverable_revision":rev,"permanent_erasure":false}})
+        }else if let Edit::EvidenceNote(plan)=&edit{
+            json!({"action":name,"id":id,"expected_revision":rev,"old":old,"new":plan.review()})
         }else{json!({"action":name,"id":id,"expected_revision":rev,"old":old,"new":args})};
         (Some(id),Some((rev,digest(&m)?)),edit,review)
     };
     ensure!(serde_json::to_vec(&review)?.len()<=CAP,"review too large");
-    Ok(ResearchWriteRequest{authority:a,tool,id,expected,edit,review,deadline:Instant::now()+Duration::from_secs(120)})
+    Ok(ResearchWriteRequest{authority:a,tool,id,expected,edit,review,deadline:Instant::now()+Duration::from_secs(120),turn_guard,project_guard})
 }
 /// Read-only public catalog for the native settings view. These schemas
 /// describe possible capabilities; they carry no library scope or authority.

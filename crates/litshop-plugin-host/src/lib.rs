@@ -991,6 +991,7 @@ fn permission(method: &str) -> Option<&'static str> {
         | "collections.items"
         | "collections.itemsExact"
         | "collections.containingItems"
+        | "collections.hasItem"
         | "collections.key"
         | "collections.children"
         | "notes.document"
@@ -1477,6 +1478,7 @@ mod tests {
     mod exact_parent { include!("tests/exact_parent.rs"); }
     mod exact_key { include!("tests/exact_key.rs"); }
     mod exact_uri { include!("tests/exact_uri.rs"); }
+    mod membership_predicate { include!("tests/membership_predicate.rs"); }
     mod containing_items { include!("tests/containing_items.rs"); }
     mod exact_annotations { include!("tests/exact_annotations.rs"); }
     mod quick_copy { include!("tests/quick_copy.rs"); }

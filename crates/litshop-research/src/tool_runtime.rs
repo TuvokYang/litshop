@@ -21,6 +21,7 @@ pub enum ToolId {
     VerifyEvidenceNote,
     ReadPdfRegion,
     AddNote,
+    AddEvidenceNote,
     UpdateTags,
     AddItem,
     UpdateItem,
@@ -120,6 +121,7 @@ impl ToolDescriptor {
                 validate_range(args)?;
             },
             ToolId::ReadPdfRegion=>{litshop_plugins::pdf_region_wire::parse(args)?;}
+            ToolId::AddEvidenceNote=>{litshop_plugins::evidence_note_write_wire::parse(args)?;}
             ToolId::VerifyEvidenceNote=>{litshop_plugins::evidence_receipt_wire::parse(args)?;}
             ToolId::FindAttachmentText=>{litshop_plugins::evidence_wire::parse(args)?;}
             ToolId::GetAttachmentInfo|ToolId::GetAttachmentExcerpt=>{
@@ -170,6 +172,7 @@ enum FieldKind {
     Tags,
     CitationItems,
     PdfRegionRect,
+    EvidenceSources,
 }
 impl FieldKind{
     fn schema(self)->Value{
@@ -187,6 +190,7 @@ impl FieldKind{
             Self::Enum(values)=>json!({"type":"string","enum":values}),
             Self::Sha256=>json!({"type":"string","pattern":"^[0-9a-f]{64}$"}),
             Self::Tags=>json!({"type":"array","maxItems":128,"items":{"type":"string","maxLength":256}}),
+            Self::EvidenceSources=>litshop_plugins::evidence_note_write_wire::source_schema(),
             Self::PdfRegionRect=>json!({"type":"array","minItems":4,"maxItems":4,"items":{"type":"integer","minimum":0,"maximum":litshop_plugins::pdf_region_wire::PPM}}),
             Self::CitationItems=>json!({"type":"array","minItems":1,"maxItems":16,"items":{"type":"object","additionalProperties":false,"required":["id","expected_revision"],"properties":{"id":{"type":"string","maxLength":36},"expected_revision":{"type":"integer","minimum":1}}}}),
 
@@ -211,6 +215,7 @@ impl FieldKind{
                 let s=v.as_str().context("invalid SHA-256")?;
                 ensure!(s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)),"invalid SHA-256");
             }
+            Self::EvidenceSources=>{litshop_plugins::evidence_note_write_wire::parse_sources(v)?;}
             Self::PdfRegionRect=>{litshop_plugins::pdf_region_wire::rectangle(v)?;}
             Self::CitationItems=>{
                 let items=v.as_array().context("citation items required")?;
@@ -300,6 +305,8 @@ const REGISTRY:&[ToolDescriptor]=&[
         Source,LiteratureRead,VerifiedSource,GrantedItems,&[ID,REVISION,ATTACHMENT_ID,ATTACHMENT_VERSION,SHA,field("page",FieldKind::Unsigned{min:1,max:Some(u32::MAX as u64)},true),field("rect_ppm",FieldKind::PdfRegionRect,true)]),
     descriptor(VerifyEvidenceNote,litshop_plugins::evidence_receipt_wire::TOOL,"Verify receipts of one exact current evidence-bound note against authorized stored source history. Returns receipt locator/digests and status only, no historical text or paths. Attachment checks require explicit include_attachments=true and separately granted get_attachment_excerpt; stored annotation text does not verify original PDF geometry or scientific validity.",
         Source,LiteratureRead,VerifiedSource,GrantedItems,&[ID,REVISION,field("note_id",text(36),true),field("include_attachments",FieldKind::Bool,false)]),
+    descriptor(AddEvidenceNote,litshop_plugins::evidence_note_write_wire::TOOL,"Propose a new evidence-bound note, requiring separate get_verified_excerpt permission and exact owner review of note, uncertainty and actual current source quotes/digests. Only title, abstract, note or stored annotation text/comment; no attachment bytes or PDF geometry/scientific validity claims. Existing notes and originals unchanged.",
+        Notes,LiteratureWrite,ReviewedMutation,GrantedItems,&[ID,REVISION,field("text",nonblank(litshop_plugins::evidence_note_write_wire::MAX_TEXT),true),field("uncertainty",nonblank(litshop_plugins::evidence_note_write_wire::MAX_UNCERTAINTY),true),field("sources",FieldKind::EvidenceSources,true)]),
     descriptor(DeleteItem,"delete_item","Propose moving exactly one live literature unit at its current revision to recoverable trash. Requires independent owner confirmation; preserves original attachments, notes, annotations and all immutable history. No permanent erasure or batch deletion.",
         Metadata,LiteratureWrite,ReviewedMutation,GrantedItems,&[ID,REVISION]),
 ];
@@ -339,6 +346,7 @@ impl ToolSelection {
     }
     pub(super) fn validate<'a>(&self,id:ToolId,args:&'a Value)->Result<LiteratureInvocation<'a>>{
         ensure!(self.contains(id),"native tool denied");
+        ensure!(id!=AddEvidenceNote||self.contains(GetVerifiedExcerpt),"evidence source read not authorized");
         id.descriptor().validate(args,self.contains(UpdateTags))?;
         Ok(LiteratureInvocation{id,args})
     }
@@ -356,7 +364,7 @@ mod tests{
     use super::*;
     #[test]
     fn registry_names_are_unique_and_frozen_legacy_order(){
-        let expected=["search_library","get_item","get_verified_excerpt","get_attachment_info","get_attachment_excerpt","add_note","update_tags","add_item","update_item","get_citation_metadata","export_bibliography","list_item_children","update_note_text","update_annotation_comment","find_attachment_text","read_pdf_region","verify_evidence_note","delete_item"];
+        let expected=["search_library","get_item","get_verified_excerpt","get_attachment_info","get_attachment_excerpt","add_note","update_tags","add_item","update_item","get_citation_metadata","export_bibliography","list_item_children","update_note_text","update_annotation_comment","find_attachment_text","read_pdf_region","verify_evidence_note","add_evidence_note","delete_item"];
         assert_eq!(REGISTRY.iter().map(|d|d.name).collect::<Vec<_>>(),expected);
         assert_eq!(REGISTRY.iter().map(|d|d.id).collect::<BTreeSet<_>>().len(),expected.len());
         assert_eq!(REGISTRY.iter().map(|d|d.name).collect::<BTreeSet<_>>().len(),expected.len());

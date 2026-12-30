@@ -429,6 +429,17 @@ pub(crate) fn open_refresh(
     }
     refresh_internal(db, root, false, true, !metadata_only)
 }
+/// One cheap generation/root marker check before import dedup. A prior
+/// failed live writer may have durable units absent from the SQLite view.
+pub(crate) fn import_retry_needs_reconciliation(db:&Connection,root:&Path)->Result<bool>{
+    let state=generation(db)?;
+    if state.dirty{return Ok(true);}
+    let matching=read_marker(root).is_ok_and(|marker|marker.format==1
+        &&marker.generation==state.generation
+        &&stat_identity(&root.join("units"),true).is_ok_and(|identity|identity==marker.units_identity));
+    Ok(!matching)
+}
+
 pub(crate) fn begin_mutation(db: &mut Connection, root: &Path) -> Result<()> {
     // Also reconcile missing/stale marker or externally added/removed unit directories
     // before publishing a fresh generation from a long-lived library instance.

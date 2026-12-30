@@ -7,7 +7,7 @@ use crate::{
 };
 use anyhow::{bail, ensure, Result};
 use serde_json::Value;
-use std::collections::BTreeSet;
+use std::{collections::BTreeSet,sync::Arc};
 
 pub struct ResearchSessionLease {
     literature: Option<NativeResearchLease>,
@@ -289,7 +289,7 @@ impl ResearchSessionLease {
     }
 
     pub fn call_tool(&self, name: &str, args: &Value) -> Result<Value> {
-        self.call_tool_guarded(name, args, &|| true)
+        self.call_tool_owned_guarded(name,args,Arc::new(||true))
     }
 
     /// Transport guard must be a non-blocking cancellation/turn check;
@@ -300,6 +300,17 @@ impl ResearchSessionLease {
         args: &Value,
         grant_current: &dyn Fn() -> bool,
     ) -> Result<Value> {
+        // Scope-only borrowed callers cannot transfer a guard into an owned
+        // evidence write review. Use the explicit owned-turn entry point.
+        if name==litshop_plugins::evidence_note_write_wire::TOOL{return Err(litshop_plugins::acp::native_research_denied());}
+        self.call_tool_inner(name,args,grant_current,None)
+    }
+
+    pub fn call_tool_owned_guarded(&self,name:&str,args:&Value,guard:litshop_plugins::acp::OwnedTurnGuard)->Result<Value>{
+        self.call_tool_inner(name,args,guard.as_ref(),Some(guard.clone()))
+    }
+
+    fn call_tool_inner(&self,name:&str,args:&Value,grant_current:&dyn Fn()->bool,owned_guard:Option<litshop_plugins::acp::OwnedTurnGuard>)->Result<Value>{
         let _dispatch=self.lifecycle.as_ref().map(|l|l.try_dispatch()).transpose()?;
         if !grant_current() || self.lifecycle.as_ref().is_some_and(|l|!l.may_dispatch()) || !self.names.iter().any(|n|n==name) || !self.authorized(){
             return Err(litshop_plugins::acp::native_research_denied());
@@ -311,7 +322,12 @@ impl ResearchSessionLease {
             .as_ref()
             .filter(|l| l.tool_names().iter().any(|n| n == name))
         {
-            lit.call_tool(name, args)?
+            if let Some(guard)=owned_guard{
+                let project_guard=if name==litshop_plugins::evidence_note_write_wire::TOOL{
+                    self.project.as_ref().map(StudyToolLease::evidence_commit_guard)
+                }else{None};
+                lit.call_tool_owned_guarded_in_project(name,args,guard,project_guard)?
+            }else{lit.call_tool(name,args)?}
         } else if let Some(project) = self
             .project
             .as_ref()

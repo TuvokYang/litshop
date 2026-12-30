@@ -24,7 +24,7 @@ pub struct XmlToolCall {
 pub const XML_LITERATURE_TOOLS: &[&str] = &[
     "search_library", "get_item", "get_verified_excerpt",
     "get_attachment_info", "get_attachment_excerpt", "find_attachment_text", "verify_evidence_note", "read_pdf_region",
-    "add_note", "update_item", "update_tags", "add_item",
+    "add_note", "add_evidence_note", "update_item", "update_tags", "add_item",
     "get_citation_metadata","export_bibliography",
     "list_item_children","update_note_text","update_annotation_comment","delete_item",
 ];
@@ -33,7 +33,7 @@ pub const XML_LITERATURE_TOOLS: &[&str] = &[
 pub const XML_RESEARCH_TOOLS: &[&str] = &[
     "search_library", "get_item", "get_verified_excerpt",
     "get_attachment_info", "get_attachment_excerpt", "find_attachment_text", "verify_evidence_note", "read_pdf_region",
-    "add_note", "update_item", "update_tags", "add_item",
+    "add_note", "add_evidence_note", "update_item", "update_tags", "add_item",
     "get_study_project", "list_study_references", "get_study_reference",
     "list_workspace", "read_workspace_file", "create_workspace_directory",
     "write_workspace_file", "delete_workspace_file", "list_workspace_transactions", "verify_workspace_artifact",
@@ -194,6 +194,7 @@ pub fn parse_tool_call(response: &str, allowed: &[&str]) -> Result<Option<XmlToo
         "verify_evidence_note"=>crate::evidence_receipt_wire::KEYS,
         "read_pdf_region"=>crate::pdf_region_wire::KEYS,
         "add_note"=>&["id","expected_revision","text"],
+        "add_evidence_note"=>crate::evidence_note_write_wire::KEYS,
         "update_item"=>&["id","expected_revision","title","doi","date","publication","item_type","abstract_text","tags"],
         "update_tags"=>&["id","expected_revision","tags"],
         "add_item"=>&["title","doi","date","publication","item_type","abstract_text","tags"],
@@ -221,6 +222,7 @@ pub fn parse_tool_call(response: &str, allowed: &[&str]) -> Result<Option<XmlToo
     ensure!(!matches!(name,"add_item"|"update_item")||!obj.contains_key("tags")||allowed.contains(&"update_tags"),"XML tag tool is not approved");
     if name==crate::pdf_region_wire::TOOL{crate::pdf_region_wire::parse(&arguments)?;}
     if name==crate::evidence_wire::TOOL{crate::evidence_wire::parse(&arguments)?;}
+    if name==crate::evidence_note_write_wire::TOOL{crate::evidence_note_write_wire::parse(&arguments)?;ensure!(allowed.contains(&"get_verified_excerpt"),"XML evidence source read not approved");}
     if name==crate::evidence_receipt_wire::TOOL{let args=crate::evidence_receipt_wire::parse(&arguments)?;ensure!(!args.include_attachments||allowed.contains(&"get_attachment_excerpt"),"XML evidence attachment check not approved");}
     if matches!(name, "get_attachment_info" | "get_attachment_excerpt") {
         validate_attachment_arguments(name, obj)?;

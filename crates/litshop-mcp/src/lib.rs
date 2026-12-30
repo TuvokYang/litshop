@@ -3577,9 +3577,10 @@ mod tests {
         assert_eq!(modern_catalog["result"]["cacheScope"],"private");
         assert!(modern_catalog["result"].get("nextCursor").is_none());
         let prompts=modern_catalog["result"]["prompts"].as_array().unwrap();
-        assert!(prompts.len()>=10);
+        assert!(prompts.len()>=11);
         assert!(prompts.iter().any(|p|p["name"]=="research_question"));
-        let prompt_name="research_question";
+        assert!(prompts.iter().any(|p|p["name"]=="research_reproduction_plan"&&p["title"]=="Reproduce / 复现"));
+        let prompt_name="research_reproduction_plan";
         let prompt_args=json!({"topic":"OWNED-PROMPT-SENTINEL","language":"zh-CN"});
         let (status,prompt_reply)=modern_prompt("prompts/get",Some(prompt_name),json!({"name":prompt_name,"arguments":prompt_args}));
         assert_eq!(status,200);
@@ -3588,6 +3589,7 @@ mod tests {
         assert_eq!(prompt_reply["result"]["messages"][0]["content"]["type"],"text");
         let rendered=prompt_reply["result"]["messages"][0]["content"]["text"].as_str().unwrap();
         assert!(rendered.contains("OWNED-PROMPT-SENTINEL"));
+        assert!(rendered.contains("仅拟定复现计划") && rendered.contains("MXC 沙箱不可用") && rendered.contains("草案不是创建或更新调度任务"));
         assert!(!rendered.contains("hidden-private-source") && !rendered.contains("Unapproved private research"));
         assert_eq!(modern_prompt("prompts/get",Some("wrong"),json!({"name":prompt_name,"arguments":prompt_args})).1["error"]["code"],-32020);
         for (method,name,payload) in [
@@ -3643,6 +3645,20 @@ mod tests {
         assert_eq!(status,200);
         let legacy_reply:Value=serde_json::from_str(&legacy_reply).unwrap();
         assert_eq!(legacy_reply["result"]["messages"],prompt_reply["result"]["messages"]);
+        // The new explicit choice does not change an existing prompt or its
+        // legacy/modern wire result.
+        let old_name="research_question";
+        let old_args=json!({"topic":"OWNED-OLD-PROMPT-SENTINEL","language":"en"});
+        let (old_status,old_modern)=modern_prompt("prompts/get",Some(old_name),json!({"name":old_name,"arguments":old_args}));
+        assert_eq!(old_status,200);
+        let old_wire=json!({"jsonrpc":"2.0","id":404,"method":"prompts/get","params":{"name":old_name,"arguments":old_args}}).to_string();
+        let (status,_,old_legacy)=http(addr,"POST","/mcp",&bound,&old_wire);
+        assert_eq!(status,200);
+        let old_legacy:Value=serde_json::from_str(&old_legacy).unwrap();
+        assert_eq!(old_legacy["result"]["messages"],old_modern["result"]["messages"]);
+        let old_text=old_legacy["result"]["messages"][0]["content"]["text"].as_str().unwrap();
+        assert!(old_text.contains("OWNED-OLD-PROMPT-SENTINEL") && old_text.contains("PICO/PECO"));
+        assert!(!old_text.contains("Prepare a reproduction plan only"));
         let invalid_get=json!({"jsonrpc":"2.0","id":403,"method":"prompts/get","params":{"name":"unknown","arguments":prompt_args}}).to_string();
         let (status,_,invalid_reply)=http(addr,"POST","/mcp",&bound,&invalid_get);
         assert_eq!(status,200);

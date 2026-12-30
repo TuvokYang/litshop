@@ -380,9 +380,9 @@ verified")?;
         // Prepare a real read, then change only the stable collection
         // definition before the exact late-release verification step.
         let (_,manifests,_)=lease.run(lease.authority.selection.validate(
-            crate::tool_runtime::ToolId::GetItem,&json!({"id":id}))?)?;
+            crate::tool_runtime::ToolId::GetItem,&json!({"id":id}))?,Arc::new(||true),None)?;
         let (_,_,source)=lease.run(lease.authority.selection.validate(
-            crate::tool_runtime::ToolId::GetVerifiedExcerpt,&json!({"id":id,"expected_revision":1,"kind":"title","offset":0,"length":1}))?)?;
+            crate::tool_runtime::ToolId::GetVerifiedExcerpt,&json!({"id":id,"expected_revision":1,"kind":"title","offset":0,"length":1}))?,Arc::new(||true),None)?;
         assert_eq!(manifests[0].revision,1);
         lib.delete_collection(1,&collection)?;
         assert_eq!(lib.load(&id)?.revision,1);

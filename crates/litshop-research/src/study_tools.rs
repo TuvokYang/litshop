@@ -360,9 +360,15 @@ impl StudyToolLease {
         );
         Ok(())
     }
-    /// This performs a bounded disk-backed validation, not suitable for render.
-    /// Exact non-waiting project check for outbound connector send fences.
-    /// The connector lock is independent; never acquire it from this check.
+    /// Owned evidence-write proposal must retain the exact project witness
+    /// while queued on the independent native library owner. Project locks
+    /// are never awaited at that commit boundary.
+    pub(crate) fn evidence_commit_guard(&self)->litshop_plugins::acp::OwnedTurnGuard{
+        let project=self.project.clone();let snapshot=self.snapshot.clone();let deadline=self.deadline;
+        std::sync::Arc::new(move||Instant::now()<deadline&&project.try_snapshot().is_ok_and(|current|current==snapshot))
+    }
+    /// Bounded disk-backed validation, not suitable for render. Exact
+    /// non-waiting check for outbound connector send fences.
     pub(crate) fn try_is_live(&self)->bool{
         let Ok(live)=self.live.try_lock() else{return false;};
         self.check_live(*live).is_ok()&&self.project.try_snapshot().is_ok_and(|current|current==self.snapshot)&&self.check_live(*live).is_ok()

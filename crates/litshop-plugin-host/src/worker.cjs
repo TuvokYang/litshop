@@ -289,6 +289,8 @@ class Item {
   removeTag(tag){this.setTags(this.getTags().filter(x=>x.tag!==tag));}
   hasTag(tag){return this.getTags().some(x=>x.tag===tag);}
   getCollections(){return legacy?(this._data.collectionObjects||[]).map(v=>v.numericId):[...(this._data.collections||[])];}
+  inCollection(id,...unsupported){if(unsupported.length)throw Error('Unsupported collection membership flags');return directMembership(this,exactMembershipCollection(id)).member;}
+  async inCollectionAsync(id,...unsupported){if(unsupported.length)throw Error('Unsupported collection membership flags');return readDirectMembership(this,exactMembershipCollection(id));}
   setCollections(values){this._assertRegularEditable();if(!Array.isArray(values))throw Error('Collections must be array');this._data.collections=[...values];this._data.collectionObjects=values.map(v=>lookupCollection(v)?._data).filter(Boolean);this._dirty.add('collections');}
   addToCollection(id){const all=this.getCollections();if(!all.includes(id))all.push(id);this.setCollections(all);}
   removeFromCollection(id){this.setCollections(this.getCollections().filter(x=>x!==id));}
@@ -804,6 +806,8 @@ class CollectionView{
       collectionItemsSnapshot=null;
     return asIDs?rows.map(item=>item.id):rows;
   }
+  hasItem(itemOrID,...unsupported){if(unsupported.length)throw Error('Unsupported collection membership flags');return directMembership(exactMembershipObject(itemOrID),this).member;}
+  async hasItemAsync(itemOrID,...unsupported){if(unsupported.length)throw Error('Unsupported collection membership flags');return readDirectMembership(exactMembershipObject(itemOrID),this);}
   async addItem(id,options){saveQueue(options);const i=await Items.getAsync(id);i.addToCollection(this.id);await i.saveTx(options);}
   async removeItem(id,options){saveQueue(options);const i=await Items.getAsync(id);i.removeFromCollection(this.id);await i.saveTx(options);}
   async addItems(ids,options){saveQueue(options);if(!Array.isArray(ids)||ids.length>1000)throw Error('Collection write batch exceeds budget');for(const id of ids)await this.addItem(id,options);}
@@ -1007,6 +1011,40 @@ function exactMembershipItem(id){
     objects.get(item.nativeID)!==item||aliases.get(item.nativeID)!==item||aliases.get(item.key)!==item||aliases.get(String(item.numericId))!==item||
     !Number.isSafeInteger(item.version)||item.version<1)throw Error('Collection item unavailable or changed');
   return item;
+}
+// Single-item direct membership needs only the requested item's complete
+// clean snapshot, not a complete collection-wide cached enumeration.
+function exactMembershipCollection(id){
+  if(!(typeof id==='string'||Number.isSafeInteger(id)))throw Error('Collection membership unavailable');
+  const col=lookupCollection(id);
+  if(!col||col.id!==id)throw Error('Collection membership unavailable');
+  return col;
+}
+function exactMembershipObject(input){
+  return input instanceof Item?input:exactMembershipItem(input);
+}
+function directMembership(item,col){
+  if(!(item instanceof Item)||exactMembershipItem(item.id)!==item||!canonicalUriItem(item)||
+     !(col instanceof CollectionView)||!canonicalCollection(col)||col._data.historical===true)
+    throw Error('Collection membership unavailable or changed');
+  const row=col._data,seed='collection:'+row.membership;
+  if(row.libraryID!==1||typeof row.id!=='string'||!row.id||row.id.length>4096||
+    typeof row.membership!=='string'||!row.membership||row.key!==deterministicKey(seed)||row.numericId!==numericAlias(seed)||
+    !Array.isArray(item._data.collections)||!Array.isArray(item._data.collectionObjects))throw Error('Invalid collection membership snapshot');
+  // The cached direct identities and their native collection descriptors
+  // must agree. Never treat a key/path or the parent's collection as a member.
+  const ids=item._data.collections.filter(id=>id===row.id),
+        descriptors=item._data.collectionObjects.filter(c=>c?.id===row.id);
+  if(ids.length!==descriptors.length||ids.length>1||
+    descriptors.some(c=>c.membership!==row.membership||c.key!==row.key||c.numericId!==row.numericId||c.historical===true))
+    throw Error('Collection membership snapshot changed; reload item');
+  return {item:{id:item.nativeID,revision:item.version},collection:{id:row.id,key:row.key,numericId:row.numericId},member:ids.length===1};
+}
+async function readDirectMembership(item,col){
+  const exact=directMembership(item,col),result=await bridge('collections.hasItem',{item:exact.item,collection:exact.collection});
+  if(typeof result!=='boolean'||JSON.stringify(directMembership(item,col))!==JSON.stringify(exact)||result!==exact.member)
+    throw Error('Collection membership changed; reload item');
+  return result;
 }
 async function getCollectionsContainingItems(itemIDs,asIDs=false,...unsupported){
   if(!Array.isArray(itemIDs)||itemIDs.length>128||typeof asIDs!=='boolean'||unsupported.length)throw Error('Invalid collection membership query');

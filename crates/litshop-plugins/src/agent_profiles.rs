@@ -22,6 +22,7 @@ pub const LEGACY_WRITE_TOOLS: &[&str] = &["add_note","update_tags","update_item"
 pub const CHILD_READ_TOOLS: &[&str] = &["list_item_children"];
 pub const CHILD_WRITE_TOOLS: &[&str] = &["update_note_text","update_annotation_comment"];
 pub const RECOVERABLE_DELETE_TOOLS: &[&str] = &["delete_item"];
+pub const EVIDENCE_WRITE_TOOLS:&[&str]=&[crate::evidence_note_write_wire::TOOL];
 pub const EVIDENCE_READ_TOOLS:&[&str]=&[crate::evidence_wire::TOOL,crate::evidence_receipt_wire::TOOL,crate::pdf_region_wire::TOOL];
 pub const CITATION_READ_TOOLS: &[&str] = &["get_citation_metadata","export_bibliography"];
 pub const REFERENCE_READ_TOOLS:&[&str]=crate::reference_wire::READ_TOOLS;
@@ -47,7 +48,7 @@ pub const BROWSER_NAVIGATION_TOOLS:&[&str]=&["request_selected_browser_navigatio
 pub const BROWSER_TOOLS: &[&str] = &["list_selected_browser_page","read_selected_browser_page","find_selected_browser_identifiers","list_selected_browser_links","request_selected_browser_navigation"];
 pub const LIFECYCLE_TOOLS:&[&str]=crate::lifecycle_wire::TOOLS;
 pub fn known_research_tool(name:&str)->bool{
-    LEGACY_READ_TOOLS.contains(&name)||LEGACY_WRITE_TOOLS.contains(&name)||CHILD_READ_TOOLS.contains(&name)||CHILD_WRITE_TOOLS.contains(&name)||RECOVERABLE_DELETE_TOOLS.contains(&name)||CITATION_READ_TOOLS.contains(&name)||EVIDENCE_READ_TOOLS.contains(&name)||REFERENCE_READ_TOOLS.contains(&name)||REFERENCE_WRITE_TOOLS.contains(&name)||TODO_READ_TOOLS.contains(&name)||TODO_WRITE_TOOLS.contains(&name)||PROJECT_READ_TOOLS.contains(&name)
+    LEGACY_READ_TOOLS.contains(&name)||LEGACY_WRITE_TOOLS.contains(&name)||CHILD_READ_TOOLS.contains(&name)||CHILD_WRITE_TOOLS.contains(&name)||RECOVERABLE_DELETE_TOOLS.contains(&name)||CITATION_READ_TOOLS.contains(&name)||EVIDENCE_READ_TOOLS.contains(&name)||EVIDENCE_WRITE_TOOLS.contains(&name)||REFERENCE_READ_TOOLS.contains(&name)||REFERENCE_WRITE_TOOLS.contains(&name)||TODO_READ_TOOLS.contains(&name)||TODO_WRITE_TOOLS.contains(&name)||PROJECT_READ_TOOLS.contains(&name)
         ||WORKSPACE_READ_TOOLS.contains(&name)||WORKSPACE_WRITE_TOOLS.contains(&name)||PUBLIC_NETWORK_TOOLS.contains(&name)||OUTBOUND_MCP_TOOLS.contains(&name)||BROWSER_TOOLS.contains(&name)||LIFECYCLE_TOOLS.contains(&name)
 }
 fn deserialize_tool_ceiling<'de,D:serde::Deserializer<'de>>(d:D)->std::result::Result<Option<BTreeSet<String>>,D::Error>{
@@ -103,7 +104,7 @@ pub enum ResearchAccess { Off, Read, #[default] ReadWrite }
 pub enum ResearchTransport { #[default] Both, Native, Xml }
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all="snake_case")]
-pub enum ResearchTemplate { #[default] None, DeepRead, Review, Evidence, Methods, Gaps, Verify, Synthesis }
+pub enum ResearchTemplate { #[default] None, DeepRead, Review, Evidence, Methods, Gaps, Verify, Synthesis, Reproduce }
 impl ResearchTemplate {
     pub fn instruction(self) -> Option<&'static str> {
         Some(match self {
@@ -115,6 +116,7 @@ impl ResearchTemplate {
             Self::Gaps => "Identify unresolved questions and gaps supported by the reviewed evidence; explain uncertainty and propose testable research questions.",
             Self::Verify => "Verify citation identity and claim against the available source; state exact locators and flag unchecked or unsupported claims.",
             Self::Synthesis => "Synthesize compatible evidence, report conflict, heterogeneity and quality limitations; do not fabricate pooled effects.",
+            Self::Reproduce => "Prepare a reproduction plan only, in the user's language. Record the exact claim, verified source item UUID and revision, attachment version and actual page/figure/table/section locator; mark missing provenance unconfirmed. Pin code/data identity, version and digest if available, environment/runtime/dependencies, configuration, random seed(s), prerequisites and missing inputs. State the expected metric, measurement definition, units, comparison conditions and a justified tolerance fixed before the run; do not compare incompatible metrics or silently tune tolerance. Propose a TODO DAG (parallel source/code/data/environment checks, dependent owner-reviewed run after prerequisites, then compare actual output to the target and document deviations). This is a draft, not permission to create/update scheduler tasks, write files, fetch code, use the network or run programs. Record status per claim: unconfirmed if claim/conditions are unverified; unrun if no actual authorized comparable run exists (including missing input or unavailable MXC sandbox); mismatch if an actual comparable result falls outside the declared tolerance; reproduced only within the declared scope when an actual authorized comparable run meets that tolerance. Record real execution evidence (run identity, versions, commands/configuration, outputs, exit status, observed metric/units, discrepancy) if independently available. Hash verification, planned steps, model estimates, a successful process exit or completed TODO alone cannot prove reproduction. No simulated or fabricated results, no sandbox bypass. Report blockers and uncertainty.\n\n仅拟定复现计划，使用用户语言。记录确切论点、已核验来源条目 UUID 与修订、附件版本及真实页码/图/表/章节定位；来源缺失记为未证实。固定代码和数据身份、版本及可用摘要、环境/运行时/依赖、配置、随机种子、前置条件及缺失输入。给出预期指标、测量定义、单位、比较条件和运行前设定的有依据容差；不可比指标不比较，不事后调整容差。提出 TODO 依赖图草案（并行核查来源/代码/数据/环境，前置满足后另经用户审核执行，再比较实际输出与目标并记录偏差）。草案不是创建或更新调度任务、写文件、获取代码、联网或执行程序的授权。逐条记录状态：未证实（论点或条件未核验）；未运行（尚无实际获授权且可比的运行，包括缺失输入、MXC 沙箱不可用）；不一致（实际可比结果超出事先容差）；仅在实际获授权且可比的运行达到该容差时记为声明范围内已复现。若独立取得真实运行证据，记录运行标识、版本、命令/配置、输出、退出状态、实测指标/单位及差异。哈希核验、计划步骤、模型估计、进程成功退出或 TODO 完成均不能单独证明复现。不得模拟或捏造运行结果，不绕过沙箱；报告阻碍和不确定性。",
         })
     }
 }
@@ -660,6 +662,32 @@ mod tests {
         Ok(())
     }
     #[test]
+    fn reproduction_template_explicit_readonly_plan_without_grants()->Result<()>{
+        let td=tempfile::tempdir()?;let path=td.path().join("agents.json");
+        let mut p=AgentProfile::new("Reproduction".into(),td.path().join("agent.exe"))?;
+        assert_eq!(p.research_template,ResearchTemplate::None);
+        assert!(p.prompt().is_none());
+        let mut legacy=serde_json::to_value(&p)?;
+        legacy.as_object_mut().unwrap().remove("research_template");
+        let legacy:AgentProfile=serde_json::from_value(legacy)?;
+        assert!(legacy.prompt().is_none());
+        p.research_template=ResearchTemplate::Reproduce;
+        let mut registry=AgentRegistry::load(&path)?;registry.insert(p.clone())?;registry.save(&path)?;
+        let saved:serde_json::Value=serde_json::from_slice(&fs::read(&path)?)?;
+        assert_eq!(saved["profiles"][0]["research_template"],"reproduce");
+        let loaded=AgentRegistry::load(&path)?;
+        assert_eq!(loaded.profiles[0],p);
+        assert_eq!(p.research_access,ResearchAccess::Off);
+        assert!(p.tool_ceiling().is_empty() && !p.allows_research(false,false,false));
+        let instruction=p.prompt().unwrap();
+        for phrase in ["reproduction plan only","actual authorized comparable run","mismatch","unconfirmed","unrun","reproduced only within","MXC sandbox","completed TODO alone","tolerance fixed before the run","parallel source/code/data/environment checks","not permission to create/update scheduler tasks","仅拟定复现计划","未证实","未运行","不一致","已复现","MXC 沙箱不可用","运行前设定","并行核查","草案不是创建或更新调度任务"] {
+            assert!(instruction.contains(phrase),"{phrase}");
+        }
+        assert!(!instruction.contains("MCP")&&!instruction.contains("get_verified_excerpt"));
+        assert!(p.fresh_copy("New".into())?.prompt().is_none());
+        Ok(())
+    }
+    #[test]
     fn profile_role_eligibility_defaults_and_round_trips_without_permission_expansion()->Result<()>{
         let td=tempfile::tempdir()?;let path=td.path().join("agents.json");
         let p=AgentProfile::new("Role".into(),td.path().join("agent.exe"))?;
@@ -720,7 +748,7 @@ mod tests {
         assert!(REFERENCE_READ_TOOLS.iter().chain(REFERENCE_WRITE_TOOLS).all(|n|known_research_tool(n)&&!names.contains(*n)));
         assert!(TODO_READ_TOOLS.iter().chain(TODO_WRITE_TOOLS).all(|n|known_research_tool(n)&&!names.contains(*n)));
         assert!(RECOVERABLE_DELETE_TOOLS.iter().all(|n|known_research_tool(n)&&!names.contains(*n)));
-        assert!(CITATION_READ_TOOLS.iter().chain(EVIDENCE_READ_TOOLS).all(|n|known_research_tool(n)&&!names.contains(*n)));
+        assert!(CITATION_READ_TOOLS.iter().chain(EVIDENCE_READ_TOOLS).chain(EVIDENCE_WRITE_TOOLS).all(|n|known_research_tool(n)&&!names.contains(*n)));
         assert!(PROJECT_READ_TOOLS.iter().all(|n| known_research_tool(n) && !names.contains(*n)));
         assert!(WORKSPACE_READ_TOOLS.iter().chain(WORKSPACE_WRITE_TOOLS).all(|n|known_research_tool(n)&&!names.contains(*n)));
         assert!(PUBLIC_NETWORK_TOOLS.iter().all(|n| known_research_tool(n) && !names.contains(*n)));
@@ -728,7 +756,7 @@ mod tests {
         value["research_tools"]=serde_json::json!(["list_selected_browser_page","read_selected_browser_page"]);
         fs::write(&path,serde_json::to_vec(&serde_json::json!({"format_version":FORMAT,"profiles":[value.clone()]}))?)?;
         let old_browser=AgentRegistry::load(&path)?.profiles[0].tool_ceiling();assert_eq!(old_browser.len(),2);assert!(!old_browser.contains("find_selected_browser_identifiers")&&!old_browser.contains("request_selected_browser_navigation"));
-        let explicit: BTreeSet<String> = PROJECT_READ_TOOLS.iter().chain(REFERENCE_READ_TOOLS).chain(REFERENCE_WRITE_TOOLS).chain(TODO_READ_TOOLS).chain(TODO_WRITE_TOOLS).chain(CITATION_READ_TOOLS).chain(EVIDENCE_READ_TOOLS).chain(CHILD_READ_TOOLS).chain(CHILD_WRITE_TOOLS).chain(RECOVERABLE_DELETE_TOOLS).chain(WORKSPACE_READ_TOOLS)
+        let explicit: BTreeSet<String> = PROJECT_READ_TOOLS.iter().chain(REFERENCE_READ_TOOLS).chain(REFERENCE_WRITE_TOOLS).chain(TODO_READ_TOOLS).chain(TODO_WRITE_TOOLS).chain(CITATION_READ_TOOLS).chain(EVIDENCE_READ_TOOLS).chain(EVIDENCE_WRITE_TOOLS).chain(CHILD_READ_TOOLS).chain(CHILD_WRITE_TOOLS).chain(RECOVERABLE_DELETE_TOOLS).chain(WORKSPACE_READ_TOOLS)
             .chain(WORKSPACE_WRITE_TOOLS).chain(PUBLIC_NETWORK_TOOLS).chain(OUTBOUND_MCP_TOOLS).chain(BROWSER_TOOLS).chain(LIFECYCLE_TOOLS).map(|n|n.to_string()).collect();
         value["research_tools"]=serde_json::to_value(&explicit)?;
         fs::write(&path,serde_json::to_vec(&serde_json::json!({"format_version":FORMAT,"profiles":[value.clone()]}))?)?;

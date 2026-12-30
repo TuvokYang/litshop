@@ -61,7 +61,8 @@ fn research_capability(caps: &Value) -> bool {
 }
 // The guard is borrowed only for this synchronous call. It is not a token,
 // cannot be serialized, and must be rechecked after an owner mutation review.
-type NativeDispatch = dyn Fn(&str, &Value, &dyn Fn() -> bool) -> Result<Value> + Send + Sync;
+pub type OwnedTurnGuard = Arc<dyn Fn() -> bool + Send + Sync>;
+type NativeDispatch = dyn Fn(&str, &Value, OwnedTurnGuard) -> Result<Value> + Send + Sync;
 
 /// Local callback, never serialized into ACP history or delivered to the agent.
 pub struct AcpNativeTools {
@@ -85,6 +86,16 @@ impl AcpNativeTools {
     pub fn new_guarded(
         definitions: Vec<Value>,
         dispatch: impl Fn(&str, &Value, &dyn Fn() -> bool) -> Result<Value> + Send + Sync + 'static,
+    ) -> Result<Self> {
+        ensure!(!definitions.iter().any(|d|d["name"]==crate::evidence_note_write_wire::TOOL),"Evidence note write requires owned turn guard");
+        Self::new_owned_guarded(definitions,move|name,args,guard|dispatch(name,args,guard.as_ref()))
+    }
+
+    /// Allows the exact turn deadline/cancel guard to follow an owned local
+    /// write proposal into the native owner-modal queue.
+    pub fn new_owned_guarded(
+        definitions: Vec<Value>,
+        dispatch: impl Fn(&str, &Value, OwnedTurnGuard) -> Result<Value> + Send + Sync + 'static,
     ) -> Result<Self> {
         ensure!(
             !definitions.is_empty() && definitions.len() <= 64
@@ -450,7 +461,7 @@ impl NativeResearchReceipt{
         let more_text=if text_bytes.is_some(){value["eof"].as_bool().map(|eof|!eof)}else{None};
         let tool_reported_error=matches!(name,"call_reviewed_mcp_tool"|"read_reviewed_mcp_resource")&&value["tool_reported_error"].as_bool()==Some(true);
         let committed=match name{
-            "create_workspace_directory"|"write_workspace_file"|"delete_workspace_file"|"restore_workspace_file"|"add_item"|"add_note"|"update_tags"|"update_item"|"update_note_text"|"update_annotation_comment"|"delete_item"=>value["committed"].as_bool(),
+            "create_workspace_directory"|"write_workspace_file"|"delete_workspace_file"|"restore_workspace_file"|"add_item"|"add_note"|"add_evidence_note"|"update_tags"|"update_item"|"update_note_text"|"update_annotation_comment"|"delete_item"=>value["committed"].as_bool(),
             _=>None,
         };
         Some(Self{result_bytes,returned_entries,count_kind,text_bytes,more_text,tool_reported_error,committed,artifact:WorkspaceArtifactReceipt::from_committed_result(name,value)})
@@ -900,6 +911,7 @@ impl AcpClient {
                 if !args.is_object() || serde_json::to_vec(args)?.len()>512*1024{return Err(native_research_denied());}
                 if name==crate::evidence_wire::TOOL{crate::evidence_wire::parse(args).map_err(|_|native_research_denied())?;}
                 if name==crate::pdf_region_wire::TOOL{crate::pdf_region_wire::parse(args).map_err(|_|native_research_denied())?;}
+                if name==crate::evidence_note_write_wire::TOOL{crate::evidence_note_write_wire::parse(args).map_err(|_|native_research_denied())?;if !native.names.contains("get_verified_excerpt"){return Err(native_research_denied());}}
                 if name==crate::evidence_receipt_wire::TOOL{crate::evidence_receipt_wire::parse(args).map_err(|_|native_research_denied())?;}
                 if crate::workspace_wire::is_workspace_tool(name) {
                     crate::workspace_wire::validate(name,args).map_err(|_|native_research_denied())?;
@@ -916,9 +928,10 @@ impl AcpClient {
                 // do disk-backed authorization in the borrowed turn guard.
                 // The synchronous worker cannot advance the validated turn
                 // during dispatch. Cancellation/close sets this same atomic.
-                let grant_current=|| !cancelled && Instant::now()<turn_deadline && !self.cancel.load(Ordering::Acquire);
+                let cancel=self.cancel.clone();
+                let grant_current:OwnedTurnGuard=Arc::new(move|| !cancelled && Instant::now()<turn_deadline && !cancel.load(Ordering::Acquire));
                 if !grant_current() || !self.session_setup.authorized(){return Err(native_research_denied());}
-                let value=(native.dispatch)(name,args,&grant_current)?;
+                let value=(native.dispatch)(name,args,grant_current.clone())?;
                 let result_bytes=serde_json::to_vec(&value)?.len();
                 if crate::lifecycle_wire::terminal_receipt(name,args,&value){
                     self.lifecycle_terminal=true;

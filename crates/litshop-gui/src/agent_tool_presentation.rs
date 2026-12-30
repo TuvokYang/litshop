@@ -32,6 +32,7 @@ pub(super) const TOOLS:&[ToolPresentation]=&[
     tool!("get_attachment_info",Source,"agent.tool.attachment","attachment"),
     tool!("get_attachment_excerpt",Source,"agent.tool.attachment-text","document"),
     tool!("read_pdf_region",Source,"agent.tool.pdf-region","search"),
+    tool!("add_evidence_note",Literature,"agent.tool.evidence-add","note"),
     tool!("verify_evidence_note",Source,"agent.tool.evidence-verify","check"),
     tool!("find_attachment_text",Source,"agent.tool.attachment-find","search"),
     tool!("complete",Research,"lifecycle.complete","check"),
@@ -76,7 +77,7 @@ mod tests{
     use litshop_plugins::agent_profiles::*;
     use std::collections::BTreeSet;
     #[test]fn exact_supported_tool_registry_has_one_group_per_name(){
-        let backend: BTreeSet<&str>=LEGACY_READ_TOOLS.iter().chain(LEGACY_WRITE_TOOLS).chain(CHILD_READ_TOOLS).chain(CHILD_WRITE_TOOLS).chain(RECOVERABLE_DELETE_TOOLS).chain(CITATION_READ_TOOLS).chain(EVIDENCE_READ_TOOLS).chain(TODO_READ_TOOLS).chain(TODO_WRITE_TOOLS).chain(REFERENCE_READ_TOOLS).chain(REFERENCE_WRITE_TOOLS).chain(PROJECT_READ_TOOLS).chain(WORKSPACE_READ_TOOLS).chain(WORKSPACE_WRITE_TOOLS).chain(PUBLIC_NETWORK_TOOLS).chain(BROWSER_TOOLS).chain(OUTBOUND_MCP_TOOLS).chain(LIFECYCLE_TOOLS).copied().collect();
+        let backend: BTreeSet<&str>=LEGACY_READ_TOOLS.iter().chain(LEGACY_WRITE_TOOLS).chain(CHILD_READ_TOOLS).chain(CHILD_WRITE_TOOLS).chain(RECOVERABLE_DELETE_TOOLS).chain(CITATION_READ_TOOLS).chain(EVIDENCE_READ_TOOLS).chain(EVIDENCE_WRITE_TOOLS).chain(TODO_READ_TOOLS).chain(TODO_WRITE_TOOLS).chain(REFERENCE_READ_TOOLS).chain(REFERENCE_WRITE_TOOLS).chain(PROJECT_READ_TOOLS).chain(WORKSPACE_READ_TOOLS).chain(WORKSPACE_WRITE_TOOLS).chain(PUBLIC_NETWORK_TOOLS).chain(BROWSER_TOOLS).chain(OUTBOUND_MCP_TOOLS).chain(LIFECYCLE_TOOLS).copied().collect();
         let ui=TOOLS.iter().map(|t|t.name).collect::<BTreeSet<_>>();
         assert_eq!(ui,backend);assert_eq!(TOOLS.len(),ui.len());
         for group in ToolGroup::ALL{assert!(TOOLS.iter().any(|t|t.group==group));}
