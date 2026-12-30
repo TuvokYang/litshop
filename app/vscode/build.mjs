@@ -4,7 +4,7 @@ import path from 'node:path';
 import {spawnSync} from 'node:child_process';
 import {cpSync,mkdirSync,rmSync} from 'node:fs';
 const here = path.dirname(fileURLToPath(import.meta.url));
-await build({ absWorkingDir: here, entryPoints: process.argv.includes('--test') ? ['test/rpc.test.ts','test/peer.ts','test/recovery_ledger.test.ts','test/webview_security.test.ts','test/library_inspector.test.ts','test/agent_settings_native.test.ts','test/agent_settings_peer.ts'] : ['src/extension.ts'], outdir: 'dist', bundle: true, target: 'node20', platform: 'node', format: 'cjs', external: ['vscode'], nodePaths: [path.join(here,'node_modules')], sourcemap: false });
+await build({ absWorkingDir: here, entryPoints: process.argv.includes('--test') ? ['test/rpc.test.ts','test/peer.ts','test/recovery_ledger.test.ts','test/webview_security.test.ts','test/library_inspector.test.ts','test/agent_settings_native.test.ts','test/agent_settings_peer.ts','test/inbound_mcp_native.test.ts','test/inbound_mcp_peer.ts'] : ['src/extension.ts'], outdir: 'dist', bundle: true, target: 'node20', platform: 'node', format: 'cjs', external: ['vscode'], nodePaths: [path.join(here,'node_modules')], sourcemap: false });
 
 
 // Build the canonical shared UI once with the same locked TypeScript compiler.
