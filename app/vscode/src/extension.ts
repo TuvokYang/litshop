@@ -4,6 +4,7 @@ import {
 } from './rpc';
 import { currentWorkspace, hostProbe } from './host';
 import { editMetadata, receiptLabel, ReviewDocuments, uncertainReceipt } from './metadata_ui';
+import { RecoveryLedger, LEDGER_KEY, scopeFingerprint, proposalFingerprint, unresolved } from './recovery_ledger';
 import type { ItemCursor, ItemSummary, ResearchSummary, MutationReceipt, MutationReview } from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 
 type Row =
@@ -120,6 +121,8 @@ class Workbench implements vscode.Disposable {
   private client?:ApplicationClient;
   private scope?:Scope;
   private reviewDocs=new ReviewDocuments();
+  private ledger:RecoveryLedger;
+  private ledgerWarningShown=false;
   private operationBusy=false;
   private eventTimer?:ReturnType<typeof setTimeout>;
   private receipts=new Map<string,MutationReceipt>();
@@ -131,6 +134,8 @@ class Workbench implements vscode.Disposable {
   private research:ReadTree;
   private disposables:vscode.Disposable[]=[];
   constructor(context:vscode.ExtensionContext){
+    // VS Code extension-scoped local state; this key is never registered for settings sync.
+    this.ledger=new RecoveryLedger({read:()=>context.globalState.get(LEDGER_KEY),write:state=>Promise.resolve(context.globalState.update(LEDGER_KEY,state))});
     const report=(message:string)=>void vscode.window.showErrorMessage(message);
     this.library=new ReadTree('library',()=>this.client,report);
     this.research=new ReadTree('research',()=>this.client,report);
@@ -202,7 +207,7 @@ class Workbench implements vscode.Disposable {
       });
       if(controller.signal.aborted||this.disposed){await client.dispose();return;}
       this.client=client;this.scope=scope;this.library.query='';this.refresh();
-      if(client.canWrite)this.scheduleEvents(client);
+      if(client.canWrite){this.scheduleEvents(client);if(!this.ledger.valid)this.warnLedger();}
       client.onClose(()=>{
         if(this.client!==client||this.disposed)return;
         this.client=undefined;this.scope=undefined;this.stopEvents(); this.refresh();
@@ -231,7 +236,10 @@ class Workbench implements vscode.Disposable {
         if(!this.operationBusy){
           const page=await client.pollCommitted();
           if(this.client!==client||!client.canWrite)return;
-          for(const event of page.events)if(event.receipt)this.record(event.receipt);
+          for(const event of page.events)if(event.receipt){
+            this.record(event.receipt);
+            if(this.scope&&this.ledger.valid){try{await this.ledger.observe(scopeFingerprint(this.scope),event.receipt);}catch{this.warnLedger();}}
+          }
           if(page.resetRequired||page.events.length)this.library.reset();
         }
       }catch{
@@ -245,6 +253,11 @@ class Workbench implements vscode.Disposable {
     };
     this.eventTimer=setTimeout(()=>{void tick();},1000);
   }
+  private warnLedger(){
+    if(this.ledgerWarningShown)return;
+    this.ledgerWarningShown=true;
+    void vscode.window.showWarningMessage('Litshop recovery record unavailable. Metadata commits require a durable recovery record; keep the operation ID for inspection.');
+  }
   private async pendingContext(){
     await vscode.commands.executeCommand('setContext','litshop.pendingMutation',!!this.uncertain&&!!this.scope&&JSON.stringify(this.uncertain.scope)===JSON.stringify(this.scope));
   }
@@ -255,7 +268,8 @@ class Workbench implements vscode.Disposable {
   }
   private async mutate(row?:unknown){
     const {client,scope}=this.activeWriter();
-    if(this.uncertain)throw new RpcProblem('Resolve the uncertain operation before creating another');
+    if(!this.ledger.valid)throw new RpcProblem('Recovery index is invalid; metadata commits are disabled');
+    if(this.ledger.forScope(scopeFingerprint(scope)).some(unresolved)||this.uncertain&&scopeFingerprint(this.uncertain.scope)===scopeFingerprint(scope))throw new RpcProblem('Resolve an existing uncertain operation before creating another in this library');
     this.operationBusy=true;
     try{
       let detail:Awaited<ReturnType<ApplicationClient['get']>>|undefined;
@@ -279,7 +293,7 @@ class Workbench implements vscode.Disposable {
     try{
       review=await client.review(operation);
       if(this.client!==client||!client.canWrite)return;
-      if(review.existing){this.applyReceipt(review.existing,scope,operation);return;}
+      if(review.existing){await this.applyReceipt(review.existing,scope,operation);return;}
       await this.reviewDocs.open(review);
       if(this.client!==client||!client.canWrite)return;
       // Nonmodal first: the virtual document remains inspectable while owner decides.
@@ -289,10 +303,14 @@ class Workbench implements vscode.Disposable {
         `Operation: ${review.operationId}\n${review.itemId?'Item: '+review.itemId+' · r'+review.expectedRevision:'New literature item'}\nReview SHA-256: ${review.reviewSha256}\nOnly the typed fields shown in the read-only review are changed.`},'Commit');
       if(confirm!=='Commit'||this.client!==client||!client.canWrite)return;
       // Only here, following two explicit owner actions, can commit be dispatched.
-      commitStarted=true;
+      // The local index is intentionally minimal and must be durably stored before transport.
+      try{await this.ledger.dispatch({operationId:operation.operationId,scopeFingerprint:scopeFingerprint(scope),requestSha256:proposalFingerprint(operation),reviewSha256:review.reviewSha256});}
+      catch{throw new RpcProblem("Recovery record could not be saved; no Commit was sent.");}
       this.uncertain={scope,operation};
+      if(this.client!==client||!client.canWrite)return;
+      commitStarted=true;
       const receipt=await client.commit(review);
-      this.applyReceipt(receipt,scope,operation);
+      await this.applyReceipt(receipt,scope,operation);
     }catch(e){
       // A rejected review is not a write. A transport failure after commit is unknown.
       if(commitStarted){this.uncertain={scope,operation};this.library.reset();}
@@ -303,8 +321,9 @@ class Workbench implements vscode.Disposable {
       }
     }
   }
-  private applyReceipt(receipt:MutationReceipt,scope:Scope,operation:MutationOperation){
+  private async applyReceipt(receipt:MutationReceipt,scope:Scope,operation:MutationOperation){
     this.record(receipt);
+    if(this.ledger.valid){try{await this.ledger.observe(scopeFingerprint(scope),receipt);}catch{this.warnLedger();}}
     this.uncertain=uncertainReceipt(receipt)?{scope,operation}:undefined;
     this.library.reset();
     if(this.uncertain)void vscode.window.showWarningMessage(receiptLabel(receipt));

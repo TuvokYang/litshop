@@ -51,7 +51,7 @@
       ]
     }
   },
-  "scripts": { "build": "node build.mjs", "typecheck": "tsc -p tsconfig.json", "test": "node build.mjs --test && node --test dist/rpc.test.js" },
+  "scripts": { "build": "node build.mjs", "typecheck": "tsc -p tsconfig.json", "test": "node build.mjs --test && node --test dist/rpc.test.js dist/recovery_ledger.test.js" },
   "dependencies": { "@bufbuild/protobuf": "2.2.5" },
   "devDependencies": { "@types/node": "22.10.0", "@types/vscode": "1.96.0", "esbuild": "0.24.2", "typescript": "5.7.3" }
 }
