@@ -136,7 +136,14 @@ impl ActiveGrant {
             let result=if name==litshop_plugins::todo_wire::DELEGATE {
                 let r=role.as_ref().filter(|r|r.binding.role==StudyAgentRole::Coordinator).context("Only a reviewed coordinator can delegate")?;
                 dispatch.delegate_scheduled(args,&task,&run,&r.candidates,&r.registry_path,&guard)?
-            }else{dispatch.call_tool_guarded(name,args,&guard)?};
+            }else{match dispatch.call_tool_guarded(name,args,&guard){
+                Ok(value)=>value,
+                // Local read-only scope denials cannot create an uncertain
+                // mutation. Keep the logical attempt usable for other
+                // independently authorized reads; never do this for writes.
+                Err(_) if litshop_plugins::research_xml::session_read(name)&&guard()&&dispatch.authorized()=>return Err(litshop_plugins::acp::native_research_denied()),
+                Err(e)=>return Err(e),
+            }};
             ensure!(guard()&&dispatch.authorized(),"Scheduled native tool authority changed");
             Ok(result)
         })?;
