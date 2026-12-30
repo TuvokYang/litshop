@@ -6,7 +6,7 @@ use crate::owned_dialog::{self, DialogOwner, DialogSpec};
 use gpui_component::Disableable;
 use litshop_research::{
     study_project::{ReferenceStatus, StudyAgentBinding, StudyProject, StudySnapshot as ProjectSnapshot},
-    study_scheduler::{StudyEvent, StudySnapshot, StudyStore, StudyTask, TaskAgentChoice, TaskSpec, TaskStatus, StudyTodo, StudyTodoEdit, TodoStatus},
+    study_scheduler::{OwnerTaskInput, StudyEvent, StudySnapshot, StudyStore, StudyTask, TaskAgentChoice, TaskSpec, TaskStatus, StudyTodo, StudyTodoEdit, TodoStatus},
 };
 #[path = "study_runner.rs"]
 mod study_runner;
@@ -268,7 +268,12 @@ fn grant_options(form: &TaskGrantForm) -> Result<(ResearchMode, ResearchScopeCho
     ))
 }
 
-struct TaskComposer{revision:u64,input:Entity<InputState>,_subscription:gpui::Subscription}
+#[derive(Clone,Debug,PartialEq,Eq)]
+struct TaskInputBinding{
+    root:PathBuf,project_id:String,project_generation:u64,
+    task_id:String,task_revision:u64,run:Option<String>,
+}
+struct TaskComposer{revision:u64,run:Option<String>,input:Entity<InputState>,_subscription:gpui::Subscription}
 #[path = "study_task_archive.rs"]
 mod task_archive;
 use task_archive::{ArchiveScope,TaskArchive,TailSignature};
@@ -311,6 +316,8 @@ pub(super) struct SchedulerUi {
     todo_collapsed: bool,
     todo_clock:u64,
     composers:BTreeMap<String,TaskComposer>,
+    owner_inputs:Vec<OwnerTaskInput>,
+    owner_input_count:usize,
     archive:Option<TaskArchive>,
     error: Option<String>,
 }
@@ -369,7 +376,10 @@ impl SchedulerUi {
     pub(super) fn select_tree_task(&mut self,root:&std::path::Path,id:&str)->bool{
         if self.root.as_deref()!=Some(root)||self.form.is_some()||self.mutation.is_some()||self.pending.is_some()||self.review.is_some()||self.grant_form.is_some(){return false;}
         if self.snapshot.as_ref().is_some_and(|s|s.tasks.iter().any(|t|t.id==id)){
-            if self.selected.as_deref()!=Some(id){self.archive=None;self.profile_auth=false;}self.selected=Some(id.to_owned());self.history=None;true
+            if self.selected.as_deref()!=Some(id){self.archive=None;self.profile_auth=false;}
+            self.selected=Some(id.to_owned());self.history=None;
+            if let Err(error)=self.refresh_owner_inputs(){self.error=Some(format!("{error:#}"));}
+            true
         }else{false}
     }
     fn apply_checklist(&mut self,root:&std::path::Path,expected_project:&ProjectSnapshot,schedule:u64,task:&StudyTask,edit:StudyTodoEdit)->Result<()>{
@@ -394,6 +404,29 @@ impl SchedulerUi {
             && self.form.is_none()
             && self.mutation.is_none()
     }
+    fn input_binding(&self)->Option<TaskInputBinding>{
+        let task=self.selected_task()?;
+        Some(TaskInputBinding{root:self.root.clone()?,project_id:self.project_id.clone()?,
+            project_generation:self.project_generation,task_id:task.id.clone(),task_revision:task.revision,
+            run:task.active_run.clone()})
+    }
+    fn input_action_available(&self)->bool{
+        self.runner.is_some()&&self.pending.is_none()&&self.review.is_none()&&self.grant_form.is_none()&&
+            self.grant_review.is_none()&&self.form.is_none()&&self.mutation.is_none()
+    }
+    pub(super) fn pending_prompt_editable(&self)->bool{
+        self.input_action_available()&&self.selected_task().is_some_and(|t|t.status==TaskStatus::Pending&&t.active_run.is_none())
+    }
+    fn owner_input_editable(&self)->bool{
+        self.input_action_available()&&self.selected_task().is_some_and(|t|t.status==TaskStatus::Running&&t.active_run.is_some())
+    }
+    fn refresh_owner_inputs(&mut self)->Result<()>{
+        self.owner_inputs.clear();self.owner_input_count=0;
+        let page=match(self.runner.as_ref(),self.selected.as_ref()){
+            (Some(runner),Some(id)) if self.snapshot.as_ref().is_some_and(|s|s.tasks.iter().any(|t|&t.id==id))=>runner.recent_owner_task_inputs(id,16)?,
+            _=>Default::default(),
+        };self.owner_input_count=page.total;self.owner_inputs=page.entries;Ok(())
+    }
     fn assert_project(&self) -> Result<StudyProject> {
         let p = StudyProject::open(
             self.root.as_ref().context("Project unavailable")?,
@@ -401,7 +434,7 @@ impl SchedulerUi {
         )?;
         p.revalidate()?;
         anyhow::ensure!(
-            p.snapshot()?.generation == self.project_generation,
+            {let snapshot=p.snapshot()?;snapshot.generation==self.project_generation&&self.project_id.as_ref().is_none_or(|id|id==&snapshot.id)},
             "Project revision changed; close and reopen the task board"
         );
         Ok(p)
@@ -435,7 +468,8 @@ impl SchedulerUi {
                 .as_ref()
                 .map_or(0, |s| s.tasks.len().saturating_sub(1) / PAGE),
         );
-        Ok(())
+        self.refresh_owner_inputs()
+
     }
     fn report(&mut self, result: Result<()>) {
         self.error = result.err().map(|e| format!("{e:#}"));
@@ -788,26 +822,60 @@ impl AgentWindow {
     }
     pub(super) fn ensure_task_composer(&mut self,window:&mut Window,cx:&mut Context<Self>){
         let Some(task)=self.scheduler_ui.selected_task().cloned()else{return;};
-        if task.status!=TaskStatus::Pending{self.scheduler_ui.composers.remove(&task.id);return;}
-        if self.scheduler_ui.composers.get(&task.id).is_none_or(|c|c.revision!=task.revision){
-            let input=cx.new(|cx|InputState::new(window,cx).auto_grow(COMPOSER_MIN_ROWS,COMPOSER_MAX_ROWS).placeholder(i18n::text("agent.message")).default_value(task.prompt.clone()));
+        let run=match task.status{
+            TaskStatus::Pending=>None,
+            TaskStatus::Running if task.active_run.is_some()=>task.active_run.clone(),
+            _=>{self.scheduler_ui.composers.remove(&task.id);return;},
+        };
+        if self.scheduler_ui.composers.get(&task.id).is_none_or(|c|c.revision!=task.revision||c.run!=run){
+            let initial=if run.is_none(){task.prompt.clone()}else{String::new()};
+            let input=cx.new(|cx|InputState::new(window,cx).auto_grow(COMPOSER_MIN_ROWS,COMPOSER_MAX_ROWS)
+                .placeholder(i18n::text(if run.is_none(){"agent.message"}else{"study.task.owner-input"})).default_value(initial));
             let subscription=cx.observe(&input,|_,_,cx|cx.notify());
-            self.scheduler_ui.composers.insert(task.id,TaskComposer{revision:task.revision,input,_subscription:subscription});
+            self.scheduler_ui.composers.insert(task.id,TaskComposer{revision:task.revision,run,input,_subscription:subscription});
         }
     }
-    fn submit_task_composer(&mut self,tools:bool,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+    /// Exact pending owner save: no claim, launch, tool grant or mutation of
+    /// another task's plan/attempt even while a sibling is running.
+    fn save_task_composer(&mut self,binding:&TaskInputBinding,cx:&mut Context<Self>)->Result<()>{
         let state=&mut self.scheduler_ui;
+        anyhow::ensure!(state.pending_prompt_editable()&&state.input_binding().as_ref()==Some(binding)&&binding.run.is_none(),"Task input review changed");
         let task=state.selected_task().cloned().context("Select a task")?;
-        let draft=state.composers.get(&task.id).filter(|d|d.revision==task.revision).context("Task draft changed")?;
+        let draft=state.composers.get(&task.id).filter(|d|d.revision==task.revision&&d.run.is_none()).context("Task draft changed")?;
         let prompt=draft.input.read(cx).value().to_string();
         anyhow::ensure!(!prompt.trim().is_empty(),"Task prompt is empty");
-        if prompt!=task.prompt{
-            anyhow::ensure!(state.idle_edit(),"Cannot edit the plan while another attempt is active");
-            state.assert_project()?;
-            state.current_runner()?.store_mut()?.edit_task(&task.id,task.revision,TaskSpec{title:task.title,prompt,dependencies:task.dependencies,parent_id:task.parent_id})?;
-            state.refresh()?;
-        }
+        if prompt==task.prompt{return Ok(());}
+        let project=state.assert_project()?;let expected=project.snapshot()?;
+        anyhow::ensure!(expected.id==binding.project_id&&expected.generation==binding.project_generation,"Project review changed");
+        state.current_runner()?.save_owner_task_prompt(&project,&expected,&task.id,task.revision,&prompt)?;
+        state.refresh()?;
+        let updated=state.selected_task().filter(|t|t.id==task.id&&t.status==TaskStatus::Pending&&t.prompt==prompt).context("Saved task prompt changed; review again")?.revision;
+        if let Some(composer)=state.composers.get_mut(&task.id){composer.revision=updated;}
+        cx.notify();Ok(())
+    }
+    fn submit_task_composer(&mut self,binding:&TaskInputBinding,tools:bool,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        anyhow::ensure!(self.scheduler_ui.input_binding().as_ref()==Some(binding)&&self.scheduler_ui.selected_ready()&&
+            self.scheduler_ui.active_count()<self.scheduler_ui.runner.as_ref().map_or(0,StudyRunner::max_active),"Task is not ready or concurrency limit is reached");
+        // Save only the exact pending instruction, then prepare the existing
+        // independent launch/role/grant review. No direct provider call here.
+        self.save_task_composer(binding,cx)?;
         self.task_attempt_dialog(tools,window,cx)
+    }
+    /// Actual local retained inbox, not an ACP send. Unsolicited mid-turn
+    /// delivery is unnegotiated; never cast this as an ordinary chat queue
+    /// or a lifecycle question answer. Existing ask_question remains exact.
+    fn retain_task_composer(&mut self,binding:&TaskInputBinding,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        let state=&mut self.scheduler_ui;
+        anyhow::ensure!(state.owner_input_editable()&&state.input_binding().as_ref()==Some(binding),"Task attempt input review changed");
+        let run=binding.run.as_deref().context("Missing task attempt")?;
+        let draft=state.composers.get(&binding.task_id).filter(|d|d.revision==binding.task_revision&&d.run==binding.run).context("Task attempt draft changed")?;
+        let text=draft.input.read(cx).value().to_string();let input=draft.input.clone();
+        anyhow::ensure!(!text.trim().is_empty(),"Owner task input is empty");
+        let project=state.assert_project()?;let expected=project.snapshot()?;
+        anyhow::ensure!(expected.id==binding.project_id&&expected.generation==binding.project_generation,"Project review changed");
+        state.current_runner()?.retain_owner_task_input(&project,&expected,&binding.task_id,binding.task_revision,run,&text)?;
+        input.update(cx,|value,cx|value.set_value("",window,cx));
+        state.refresh()?;cx.notify();Ok(())
     }
     pub(super) fn open_checklist_dialog(&mut self,task_id:&str,operation:ChecklistOperation,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
         anyhow::ensure!(!self.project_navigation_blocked()&&self.scheduler_ui.form.is_none()&&self.scheduler_ui.mutation.is_none(),"Progress review unavailable");
@@ -1379,26 +1447,53 @@ impl AgentWindow {
                 .children(state.archive.as_ref().filter(|a|a.scope.task==t.id&&state.project_id.as_ref()==Some(&a.scope.project)&&state.root.as_ref()==Some(&a.scope.root)).map(|a|{
                     gpui::list(a.list.clone(),cx.processor(|this,index,_,cx|this.render_task_archive_item(index,cx).into_any_element())).size_full().min_h_0()
                 })))
-            .children(state.composers.get(&t.id).filter(|c|c.revision==t.revision).map(|c|{
+            .children(state.owner_inputs.iter().rev().find(|input|
+                input.task_id==t.id&&state.project_id.as_deref()==Some(input.project_id.as_str())).map(|input|{
+                // Local owner evidence, never a task transcript message.
+                // Do not render a cached row under a different task/project.
+                let count=state.owner_input_count;
+                let tip:SharedString=approval_visible(&input.text).into();
+                div().w_full().flex_none().flex().justify_center().child(div().max_w(px(CHAT_COLUMN_WIDTH)).w_full().text_xs()
+                    .text_color(rgb(ds::MUTED)).child(div().flex().items_center().gap_2()
+                    .child(format!("{} {}",i18n::compact("study.task.owner-undelivered"),count))
+                    .child(div().id("owner-task-input-last").flex_1().min_w_0().truncate().child(approval_visible(&input.text))
+                        .tooltip(move|w,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(w,cx)))))
+            }))
+            .children(state.composers.get(&t.id).filter(|c|c.revision==t.revision&&c.run.is_none()&&t.status==TaskStatus::Pending)
+                .zip(state.input_binding()).map(|(c,binding)|{
                 let draft=c.input.read(cx).value().to_string();
-                let ready=can_run&&!draft.trim().is_empty()&&(idle||draft==t.prompt);
+                let editable=state.pending_prompt_editable();
+                let ready=can_run&&!draft.trim().is_empty()&&editable;
+                let changed=editable&&!draft.trim().is_empty()&&draft!=t.prompt;
+                let save_binding=binding.clone();let grant_binding=binding.clone();let run_binding=binding;
                 div().w_full().flex_none().flex().flex_col().items_center().pb_3()
                     .child(div().w_full().max_w(px(CHAT_COLUMN_WIDTH)).rounded_lg().border_1().border_color(rgb(ds::LINE)).bg(rgb(0xF5F5F6)).p_3().flex().flex_col()
-                        .child(Input::new(&c.input).appearance(false).disabled(!idle).w_full())
+                        .child(Input::new(&c.input).appearance(false).disabled(!editable).w_full())
                         .child(div().h(px(34.)).flex_shrink_0().flex().items_center().gap_1()
                             .child(session_controls::composer_action("task-grant-run","shield",i18n::action("study.task.grant-tools"),ready,true).on_click(cx.listener(move|this,_,window,cx|{
-                                if ready{let r=this.submit_task_composer(true,window,cx);this.scheduler_ui.report(r);cx.notify();}
+                                if ready{let r=this.submit_task_composer(&grant_binding,true,window,cx);this.scheduler_ui.report(r);cx.notify();}
                             })))
                             .child(div().flex_1())
+                            .children(changed.then(||button("task-save-prompt",i18n::action("study.save")).on_click(cx.listener(move|this,_,_,cx|{
+                                let r=this.save_task_composer(&save_binding,cx);this.scheduler_ui.report(r);cx.notify();
+                            }))))
                             .child(session_controls::composer_action("task-run","send",i18n::action("study.task.run"),ready,true).on_click(cx.listener(move|this,_,window,cx|{
-                                if ready{let r=this.submit_task_composer(false,window,cx);this.scheduler_ui.report(r);cx.notify();}
+                                if ready{let r=this.submit_task_composer(&run_binding,false,window,cx);this.scheduler_ui.report(r);cx.notify();}
                             })))))
             }))
             .children(token.as_ref().map(|run|{
                 let run=run.clone();
+                let active=state.composers.get(&t.id).filter(|c|c.revision==t.revision&&c.run.as_ref()==Some(&run)).zip(state.input_binding());
+                let editable=state.owner_input_editable();
+                let save=active.as_ref().is_some_and(|(c,_)|editable&&!c.input.read(cx).value().trim().is_empty());
+                let binding=active.as_ref().map(|(_,b)|b.clone());
                 div().w_full().flex_none().flex().flex_col().items_center().pb_3()
                     .child(div().w_full().max_w(px(CHAT_COLUMN_WIDTH)).rounded_lg().border_1().border_color(rgb(ds::LINE)).bg(rgb(0xF5F5F6)).p_3().flex().flex_col()
-                        .child(div().h(px(34.)).flex().items_center().justify_end()
+                        .children(active.map(|(c,_)|Input::new(&c.input).appearance(false).disabled(!editable).w_full()))
+                        .child(div().h(px(34.)).flex().items_center().gap_1().justify_end()
+                            .children(binding.filter(|_|save).map(|binding|button("task-retain-input",i18n::action("study.task.retain-input")).on_click(cx.listener(move|this,_,window,cx|{
+                                let r=this.retain_task_composer(&binding,window,cx);this.scheduler_ui.report(r);cx.notify();
+                            }))))
                             .child(session_controls::composer_action("task-stop","stop",i18n::action("study.task.stop"),true,true).on_click(cx.listener(move|this,_,_,cx|{
                                 let r=this.task_cancel_active(&task_id,&run);this.scheduler_ui.report(r);cx.notify();
                             })))))

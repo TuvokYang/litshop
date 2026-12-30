@@ -805,6 +805,28 @@ impl StudyRunner {
         ensure!(!s.faulted && s.checkpoint_writer.is_some(), "Scheduler unavailable");
         s.store.assign_agent(id, revision, choice)
     }
+    /// Prompt-only owner save for an exact pending task. Unlike graph edits,
+    /// this operation is independent of unrelated live coordinator/sibling
+    /// attempts and never reserves or claims a scheduler slot.
+    pub fn save_owner_task_prompt(&mut self,project:&StudyProject,expected_project:&litshop_research::study_project::StudySnapshot,
+        id:&str,revision:u64,prompt:&str)->Result<()>{
+        let s=self.state_mut();
+        ensure!(!s.faulted&&s.checkpoint_writer.is_some(),"Scheduler unavailable");
+        s.store.save_owner_prompt(project,expected_project,id,revision,prompt,&||true)
+    }
+    /// Retain exact owner input locally; do not invoke SessionManager::send,
+    /// ordinary chat queue, XML continuation or permission escalation.
+    pub fn retain_owner_task_input(&mut self,project:&StudyProject,expected_project:&litshop_research::study_project::StudySnapshot,
+        id:&str,revision:u64,run:&str,text:&str)->Result<String>{
+        let s=self.state_mut();
+        ensure!(!s.faulted&&s.checkpoint_writer.is_some(),"Scheduler unavailable");
+        ensure!(s.active.get(run).is_some_and(|a|a.task_id==id&&!matches!(a.phase,Phase::Closing{..})&&a.current(&s.store,run)),
+            "Owner input attempt changed or stopped");
+        s.store.retain_owner_task_input(project,expected_project,id,revision,run,text,&||true)
+    }
+    pub fn recent_owner_task_inputs(&self,id:&str,limit:usize)->Result<litshop_research::study_scheduler::OwnerTaskInputPage>{
+        self.state().store.recent_owner_task_inputs(id,limit)
+    }
     pub fn store_mut(&mut self) -> Result<&mut StudyStore> {
         ensure!(self.active_count() == 0 && !self.state().faulted && self.state().checkpoint_writer.is_some(),
             "Task plan editing is disabled while attempts are active or scheduler faulted");

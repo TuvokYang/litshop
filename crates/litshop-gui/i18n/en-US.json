@@ -10665,5 +10665,8 @@
   "workspace.sync.state.published": {"compact": "Published", "full": "Verified snapshot published"},
   "workspace.sync.state.staged": {"compact": "Staged", "full": "Verified candidate awaiting review"},
   "workspace.sync.state.retaining": {"compact": "Retaining", "full": "Final verification and retention"},
-  "workspace.sync.state.retained": {"compact": "Retained", "full": "Fresh candidate retained, not bound"}
+  "workspace.sync.state.retained": {"compact": "Retained", "full": "Fresh candidate retained, not bound"},
+  "study.task.owner-input": {"compact": "Input", "full": "Retain input (undelivered)"},
+  "study.task.owner-undelivered": {"compact": "Undelivered", "full": "Retained in this task inbox, not delivered to an agent"},
+  "study.task.retain-input": {"compact": "Retain", "full": "Retain this input without injecting a message into the running agent"}
 }
