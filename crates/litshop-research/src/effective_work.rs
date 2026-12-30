@@ -144,6 +144,12 @@ fn check_file(path:&Path)->Result<fs::Metadata>{
 /// Local append-only receipts under the independently reviewed project control
 /// directory, not the Agent workspace. A missing directory is Unknown.
 /// This is not an execution grant or a synchronization format.
+/// Bounded batch key for exact task-attempt and optional item projections.
+/// No query permits a stale attempt to substitute its predecessor.
+#[derive(Clone,Debug,PartialEq,Eq,PartialOrd,Ord)]
+pub struct WorkQuery{pub task_id:String,pub attempt_id:String,pub item_id:Option<String>}
+impl WorkQuery{fn valid(&self)->bool{uuid(&self.task_id)&&uuid(&self.attempt_id)&&self.item_id.as_deref().is_none_or(uuid)}}
+
 #[derive(Clone)]
 pub struct EffectiveWorkStore{project:StudyProject,root:PathBuf}
 impl EffectiveWorkStore{
@@ -216,6 +222,22 @@ impl EffectiveWorkStore{
         }
         self.project.revalidate()?;
         Ok(out)
+    }
+    /// One verified directory scan for an entire dashboard, never a scan
+    /// per row. Missing queries return Unknown in the presentation. Group
+    /// only matching exact attempts, retaining item/total intervals separately.
+    pub fn summaries(&self,queries:&BTreeSet<WorkQuery>)->Result<BTreeMap<WorkQuery,EffectiveWorkSummary>>{
+        ensure!(queries.len()<=crate::study_scheduler::MAX_STUDY_TASKS+crate::study_scheduler::MAX_STUDY_TODOS&&queries.iter().all(WorkQuery::valid),
+            "Invalid effective-work dashboard query budget");
+        if queries.is_empty(){return Ok(BTreeMap::new());}
+        let mut groups=BTreeMap::<WorkQuery,Vec<WorkRecord>>::new();
+        for record in self.records(None,None,None)?{
+            let task=WorkQuery{task_id:record.scope.task_id.clone(),attempt_id:record.scope.attempt_id.clone(),item_id:None};
+            let item=record.scope.item.as_ref().map(|item|WorkQuery{item_id:Some(item.item_id.clone()),..task.clone()});
+            if queries.contains(&task){groups.entry(task).or_default().push(record.clone());}
+            if let Some(item)=item.filter(|v|queries.contains(v)){groups.entry(item).or_default().push(record);}
+        }
+        groups.into_iter().map(|(query,records)|Ok((query,summarize(&records)?))).collect()
     }
     /// Union across simultaneous tasks in this same project clock epoch.
     pub fn project_summary(&self)->Result<EffectiveWorkSummary>{summarize(&self.records(None,None,None)?)}
@@ -346,6 +368,14 @@ mod work_tests{
         lease.call_tool("get_study_project",&json!({}))?;
         assert_eq!(store.item_summary(&s.task_id,&item,None)?.observed_intervals,1);
         assert_eq!(EffectiveWorkStore::open(&p)?.task_summary(&s.task_id,None)?.observed_intervals,3);
+        let all=WorkQuery{task_id:s.task_id.clone(),attempt_id:s.attempt_id.clone(),item_id:None};
+        let row=WorkQuery{item_id:Some(item.clone()),..all.clone()};
+        let stale=WorkQuery{attempt_id:Uuid::new_v4().to_string(),..all.clone()};
+        let batch=store.summaries(&BTreeSet::from([all.clone(),row.clone(),stale.clone()]))?;
+        assert_eq!(batch.get(&all).unwrap().observed_intervals,3);
+        assert_eq!(batch.get(&row).unwrap().observed_intervals,1);
+        assert!(!batch.contains_key(&stale));
+
         // Incomplete span dropped by panic is never assigned an invented end.
         let r=WorkRecorder::for_session(&p,s.clone())?;
         let before=store.task_summary(&s.task_id,None)?.observed_intervals;
