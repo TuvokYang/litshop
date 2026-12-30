@@ -79,7 +79,9 @@ fn scheduler_role_label(profile: &AgentProfile, binding: &StudyAgentBinding) -> 
     let equivalents: &[&str] = match binding.role {
         StudyAgentRole::Coordinator => &["Coordinator", "协调", "协调代理"],
         StudyAgentRole::Executor => &["Executor", "执行", "执行代理"],
-        StudyAgentRole::Verifier | StudyAgentRole::Reviewer => &["Reviewer", "Verifier", "审查", "审查代理", "核验", "核验代理"],
+        StudyAgentRole::Verifier => &["Verifier", "验证", "验证器", "核验", "核验代理"],
+        StudyAgentRole::Writer => &["Writer", "写作", "写作者", "撰写"],
+        StudyAgentRole::Reviewer => &["Reviewer", "审查", "审查代理", "审查器"],
         StudyAgentRole::Custom => &["Custom", "自定", "自定角色"],
     };
     let is_role = |name: &str| name.eq_ignore_ascii_case(role) || equivalents.iter().any(|v| name.eq_ignore_ascii_case(v));
@@ -110,7 +112,7 @@ fn scheduler_profile_choices(registry: &AgentRegistry, bindings: &[StudyAgentBin
             .map(|p| choice(p, None)).collect();
     }
     let mut pool:Vec<_>=bindings.iter().filter(|r|!r.retired).collect();
-    pool.sort_by_key(|b|(match b.role.profile_role(){Some(AgentRoleKind::Coordinator)=>0,Some(AgentRoleKind::Executor)=>1,_=>2}, !b.preferred, b.name.to_lowercase()));
+    pool.sort_by_key(|b|(match b.role.profile_role(){Some(AgentRoleKind::Coordinator)=>0,Some(AgentRoleKind::Executor)=>1,Some(AgentRoleKind::Verifier)=>2,Some(AgentRoleKind::Writer)=>3,Some(AgentRoleKind::Reviewer)=>4,None=>5}, !b.preferred, b.name.to_lowercase()));
     pool.into_iter().filter_map(|r| registry.profiles.iter().find(|p| eligible_task_profile(p, Some(r)))
         .map(|p|{
             let mut c=choice(p, Some(r)); if r.preferred { c.label=format!("★ {}",c.label); } c
@@ -2352,7 +2354,7 @@ mod tests {
     fn scheduler_picker_requires_matching_enabled_role_or_legacy_executor(){
         let dir=tempfile::tempdir().unwrap();
         let mut coordinator=AgentProfile::new("Coordinator".into(),dir.path().join("coord")).unwrap();
-        coordinator.roles.executor=false;coordinator.roles.reviewer=false;
+        coordinator.roles.executor=false;coordinator.roles.verifier=false;coordinator.roles.writer=false;coordinator.roles.reviewer=false;
         let executor=AgentProfile::new("Executor".into(),dir.path().join("exec")).unwrap();
         let mut registry=AgentRegistry::default();registry.profiles.extend([coordinator.clone(),executor.clone()]);
         let legacy=scheduler_profile_choices(&registry,&[]);

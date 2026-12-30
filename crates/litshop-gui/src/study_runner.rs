@@ -196,8 +196,9 @@ fn role_instruction(binding:&StudyAgentBinding)->String{
     let instruction=match binding.role{
         StudyAgentRole::Coordinator=>"Coordinate the assigned research plan, dependencies, and evidence; never launch other agents or bypass explicit authorization.",
         StudyAgentRole::Executor=>"Carry out the assigned research task with reproducible methods and report evidence and limitations.",
-        StudyAgentRole::Verifier=>"Independently verify citations, claims, methods and results; flag discrepancies, uncertainty and unchecked evidence.",
-        StudyAgentRole::Reviewer=>"Critically review assumptions, evidence quality, methods and limitations; distinguish verified evidence from interpretation.",
+        StudyAgentRole::Verifier=>"Independently reproduce experiments when authorized and verify citations, claims, methods and results. Record evidence, discrepancies and unchecked assumptions. Verification does not authorize other Agents or operations.",
+        StudyAgentRole::Writer=>"Draft research reports, papers and deliverables from verified evidence and actual study results. Cite sources, distinguish findings from interpretation and disclose limitations. Use only separately authorized write tools; role does not grant mutations.",
+        StudyAgentRole::Reviewer=>"Critically review assumptions, evidence quality, methods and limitations; distinguish verified evidence from interpretation. This task role does not itself authorize any action.",
         StudyAgentRole::Custom=>"Perform the owner-defined research role and the assigned task.",
     };
     format!("\n\nOwner-assigned study role: {} ({:?}). {instruction}",binding.name,binding.role)
@@ -1286,7 +1287,7 @@ mod tests {
         // This fixture must never spawn: every attempted mismatched
         // launch is rejected before any durable claim.
         let mut profile=executable_fixture(tmp.path(),b"#!/bin/sh\nexit 93\n");
-        profile.roles=AgentRoles{coordinator:false,executor:false,reviewer:true};
+        profile.roles=AgentRoles{coordinator:false,executor:false,verifier:true,writer:false,reviewer:false};
         let registry_path=tmp.path().join("profiles.json");
         let mut registry=AgentRegistry::default();registry.insert(profile).unwrap();registry.save(&registry_path).unwrap();
         let profile=AgentRegistry::load(&registry_path).unwrap().profiles[0].clone();
@@ -1303,7 +1304,7 @@ mod tests {
         let review=runner.review(&id,profile.review().unwrap()).unwrap().with_agent_role(project.clone(),p.agent_bindings[1].clone(),registry_path.clone()).unwrap();
         assert!(review.research().is_none(),"role eligibility cannot grant native tools");
         let mut registry=AgentRegistry::load(&registry_path).unwrap();
-        let mut changed=profile.clone();changed.revision+=1;changed.roles.reviewer=false;
+        let mut changed=profile.clone();changed.revision+=1;changed.roles.verifier=false;
         registry.update(changed,profile.revision).unwrap();registry.save(&registry_path).unwrap();
         assert!(runner.approve(review,true).is_err(),"unchecked eligibility changed after review");
         assert_eq!(task(&runner,&id).status,TaskStatus::Pending);

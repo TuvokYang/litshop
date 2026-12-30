@@ -66,7 +66,7 @@ pub(super) fn rows(doc:&Value)->Vec<Row>{
     let model=doc["config_choices"].as_array().into_iter().flatten().filter(|c|matches!(c["id"].as_str(),Some("model"|"model_id"|"modelId"))).filter_map(|c|c["value"].as_str()).map(approval_visible).collect::<Vec<_>>();
     if doc["operation"]!="test"{row("research.launch.model",if model.is_empty(){i18n::text("research.launch.model-default").into()}else{model.join(" · ")});}
     if doc["profile_roles"].is_object(){row("research.launch.roles",[
-        ("coordinator","study.agent.coordinator"),("executor","study.agent.executor"),("reviewer","study.agent.reviewer"),
+        ("coordinator","study.agent.coordinator"),("executor","study.agent.executor"),("verifier","study.agent.verifier"),("writer","study.agent.writer"),("reviewer","study.agent.reviewer"),
     ].into_iter().filter(|(key,_)|doc["profile_roles"][key]==true).map(|(_,key)|label(key)).collect::<Vec<_>>().join(" · "));}
     if let Some(s)=doc["network_route"].as_str(){row("agent.proxy.title",display(s));}
     if let Some(a)=doc["environment_refs"].as_array().filter(|a|!a.is_empty()){row("agent.env-refs",join_args(a));}

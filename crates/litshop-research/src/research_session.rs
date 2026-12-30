@@ -248,6 +248,14 @@ impl ResearchSessionLease {
         self.workspace.as_ref().ok_or_else(||anyhow::anyhow!("workspace artifact unavailable"))?
             .read_artifact(receipt,&||self.authorized())
     }
+    /// Bind a one-call owner reviewer to an already reviewed exact workspace
+    /// scope when the session's automatic-read box is unchecked. Native
+    /// and XML share the same guarded admission before file data is read.
+    pub fn with_workspace_read_reviewer(mut self,reviewer:impl Fn(Value,std::time::Instant)->Result<bool>+Send+Sync+'static)->Result<Self>{
+        let workspace=self.workspace.take().context("No reviewed workspace scope")?;
+        self.workspace=Some(workspace.with_read_reviewer(reviewer)?);
+        Ok(self)
+    }
     pub fn workspace_scope_details(&self) -> Option<Value> {
         self.workspace
             .as_ref()

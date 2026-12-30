@@ -675,6 +675,7 @@
     "compact": "Tools",
     "full": "No workspace tools are allowed by this mode and Agent profile."
   },
+  "workspace.review.read": {"compact": "Read", "full": "Read workspace"},
   "workspace.review.action": {
     "compact": "Mutation",
     "full": "Workspace mutation"
@@ -9742,6 +9743,8 @@
     "full": "Study Agents",
     "compact": "Agents"
   },
+  "study.agent.writer": {"compact": "Writer", "full": "Writer"},
+  "agent.settings.roles": {"compact": "Roles", "full": "Roles"},
   "study.agent.coordinator": {
     "full": "Coordinator",
     "compact": "Coordinator"
@@ -9750,10 +9753,7 @@
     "full": "Executor",
     "compact": "Executor"
   },
-  "study.agent.verifier": {
-    "full": "Verifier",
-    "compact": "Verifier"
-  },
+  "study.agent.verifier": {"compact": "Verify", "full": "Verifier"},
   "study.agent.reviewer": {
     "full": "Reviewer",
     "compact": "Reviewer"
