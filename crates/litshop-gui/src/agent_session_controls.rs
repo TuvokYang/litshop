@@ -146,8 +146,8 @@ fn context_ratio(used:Option<u64>,size:Option<u64>)->Option<f32>{
 fn compact_number(value:u64)->String{
     litshop_plugins::agent_telemetry::format_token_count(value)
 }
-/// A compact quota badge uses only one actual meter in provider order.
-/// It never subtracts percentages, divides used by limit, or invents units.
+/// A quota badge is one actual meter value. Its units and optional window
+/// are supplied by the provider, never inferred from token consumption.
 #[derive(Clone,Debug,PartialEq)]
 enum ReportedQuotaMetric{
     UsedPercent(f64),
@@ -155,7 +155,7 @@ enum ReportedQuotaMetric{
     Used{amount:f64,unit:String},
 }
 #[derive(Clone,Debug,PartialEq)]
-struct QuotaBadge{pool:String,meter:String,metric:ReportedQuotaMetric}
+struct QuotaBadge{pool:String,meter:String,window:Option<String>,metric:ReportedQuotaMetric}
 impl QuotaBadge{
     fn value(&self,compact:bool)->String{
         let unit_label=|unit:&str|if compact{preview(unit,8)}else{approval_visible(unit)};
@@ -165,32 +165,83 @@ impl QuotaBadge{
             ReportedQuotaMetric::Used{amount,unit}=>format!("{amount:.2} {}",unit_label(unit)),
         }
     }
-    fn label(&self)->String{format!("{} · {} · {}",approval_visible(&self.pool),approval_visible(&self.meter),self.value(false))}
+    fn label(&self)->String{
+        let mut value=format!("{} · {}",approval_visible(&self.pool),approval_visible(&self.meter));
+        if let Some(window)=self.window.as_deref(){value.push_str(" · ");value.push_str(&approval_visible(window));}
+        format!("{value} · {}",self.value(false))
+    }
 }
-fn primary_quota_badge(quota:Option<&litshop_plugins::agent_telemetry::AccountQuota>)->Option<QuotaBadge>{
+fn meter_badge(pool:&litshop_plugins::agent_telemetry::QuotaPool,meter:&litshop_plugins::agent_telemetry::QuotaMeter,metric:ReportedQuotaMetric)->QuotaBadge{
+    QuotaBadge{pool:pool.label.clone().unwrap_or_else(||pool.pool_id.clone()),meter:meter.label.clone().unwrap_or_else(||meter.meter_id.clone()),
+        window:meter.window.clone(),metric}
+}
+fn reported_percentages(quota:Option<&litshop_plugins::agent_telemetry::AccountQuota>)->Vec<QuotaBadge>{
+    let Some(quota)=quota else{return vec![]};
+    quota.pools.iter().flat_map(|pool|pool.meters.iter().filter_map(move|meter|
+        meter.used_percent.filter(|v|v.is_finite()&&*v>=0.).map(|p|meter_badge(pool,meter,ReportedQuotaMetric::UsedPercent(p))))).collect()
+}
+/// Explicitly named units, not inferred from a meter ID, distinguish money
+/// or credits from remaining requests/tokens. Other actual remaining units
+/// may still be displayed as such, not represented as a currency.
+fn balance_unit(unit:&str)->bool{
+    matches!(unit,"credits"|"credit"|"USD"|"EUR"|"CNY"|"GBP"|"JPY"|"CAD"|"AUD"|"NZD"|"CHF"|"HKD"|"SGD"|"INR"|"KRW")
+}
+fn reported_balance(quota:Option<&litshop_plugins::agent_telemetry::AccountQuota>)->Option<QuotaBadge>{
+    let mut other=None;
     for pool in &quota?.pools{
         for meter in &pool.meters{
-            let meaningful_unit=meter.unit.as_ref().filter(|s|!s.is_empty());
-            let metric=if let Some(p)=meter.used_percent.filter(|v|v.is_finite()&&*v>=0.){
-                Some(ReportedQuotaMetric::UsedPercent(p))
-            }else if let Some((amount,unit))=meter.remaining.filter(|v|v.is_finite()).zip(meaningful_unit){
-                Some(ReportedQuotaMetric::Remaining{amount,unit:unit.clone()})
-            }else if let Some((amount,unit))=meter.used.filter(|v|v.is_finite()&&*v>=0.).zip(meaningful_unit){
-                Some(ReportedQuotaMetric::Used{amount,unit:unit.clone()})
-            }else{None};
-            if let Some(metric)=metric{return Some(QuotaBadge{pool:pool.label.clone().unwrap_or_else(||pool.pool_id.clone()),meter:meter.label.clone().unwrap_or_else(||meter.meter_id.clone()),metric});}
+            if let Some((amount,unit))=meter.remaining.filter(|v|v.is_finite()).zip(meter.unit.as_ref().filter(|u|!u.is_empty())){
+                let badge=meter_badge(pool,meter,ReportedQuotaMetric::Remaining{amount,unit:unit.clone()});
+                if balance_unit(unit){return Some(badge)}
+                if other.is_none(){other=Some(badge);}
+            }
+        }
+    }
+    other
+}
+fn primary_quota_badge(quota:Option<&litshop_plugins::agent_telemetry::AccountQuota>)->Option<QuotaBadge>{
+    // Percent quota and remaining balance are selected independently of
+    // provider meter order. A balance-first response must not mask a later
+    // rate window, nor manufacture a percentage from used/limit.
+    if let Some(badge)=reported_percentages(quota).into_iter().next(){return Some(badge)}
+    if let Some(badge)=reported_balance(quota){return Some(badge)}
+    for pool in &quota?.pools{
+        for meter in &pool.meters{
+            if let Some((amount,unit))=meter.used.filter(|v|v.is_finite()&&*v>=0.).zip(meter.unit.as_ref().filter(|u|!u.is_empty())){
+                return Some(meter_badge(pool,meter,ReportedQuotaMetric::Used{amount,unit:unit.clone()}))
+            }
         }
     }
     None
 }
-fn reported_balance(quota:Option<&litshop_plugins::agent_telemetry::AccountQuota>)->Option<QuotaBadge>{
-    for pool in &quota?.pools {
-        for meter in &pool.meters {
-            if let Some((amount,unit))=meter.remaining.filter(|v|v.is_finite()).zip(meter.unit.as_ref().filter(|u|!u.is_empty())){
-                return Some(QuotaBadge{pool:pool.label.clone().unwrap_or_else(||pool.pool_id.clone()),meter:meter.label.clone().unwrap_or_else(||meter.meter_id.clone()),metric:ReportedQuotaMetric::Remaining{amount,unit:unit.clone()}});
-            }
+fn short_quota_window(window:&str)->String{
+    // Only losslessly abbreviate a reported, simple ISO duration. Compound
+    // periods remain provider text (full exact value in the quota details).
+    for (prefix,suffix,label) in [("PT","H","h"),("PT","M","m"),("PT","S","s"),("P","D","d"),("P","W","w")]{
+        if let Some(number)=window.strip_prefix(prefix).and_then(|v|v.strip_suffix(suffix)).filter(|v|!v.is_empty()&&v.bytes().all(|b|b.is_ascii_digit())){
+            return preview(&format!("{number}{label}"),8);
         }
-    } None
+    }
+    preview(window,8)
+}
+fn quota_badges(quota:Option<&litshop_plugins::agent_telemetry::AccountQuota>)->Vec<QuotaBadge>{
+    // At most two visible rate windows, plus one balance, keep the
+    // composer compact. All reported windows remain in quota_lines().
+    let mut badges=reported_percentages(quota).into_iter().take(2).collect::<Vec<_>>();
+    if let Some(balance)=reported_balance(quota){badges.push(balance);}
+    if badges.is_empty(){badges.extend(primary_quota_badge(quota));}
+    badges
+}
+fn quota_badge_text(badges:&[QuotaBadge])->Option<String>{
+    if badges.is_empty(){return None}
+    let multiple=badges.iter().filter(|b|matches!(b.metric,ReportedQuotaMetric::UsedPercent(_))).count()>1;
+    Some(badges.iter().map(|b|{
+        if matches!(b.metric,ReportedQuotaMetric::UsedPercent(_)){
+            if let Some(window)=b.window.as_deref(){return format!("{} {}",short_quota_window(window),b.value(true));}
+            if multiple{return format!("{} {}",preview(&b.meter,8),b.value(true));}
+        }
+        b.value(true)
+    }).collect::<Vec<_>>().join(" · "))
 }
 #[derive(Clone,Default)]
 struct UsageDisplay{
@@ -415,22 +466,17 @@ impl AgentWindow{
     }
     pub(super) fn render_live_quota_badge(&self,status:&SessionStatus,compact:bool,cx:&mut Context<Self>)->Option<Div>{
         let quota=(!status.quota_pending).then(||status.usage.account_quota.as_ref()).flatten();
-        let primary=primary_quota_badge(quota);
-        let balance=reported_balance(quota);
-        let label=if status.quota_pending{Some(i18n::compact("agent.live.updating").to_owned())}else{primary.as_ref().map(|b|b.value(true))};
-        if label.is_none()&&!status.supports_account_quota{return None;}
-        let detail_label=primary.as_ref().map(QuotaBadge::label).or_else(||label.clone()).unwrap_or_else(||i18n::text("agent.live.quota").into());
-        let tip=format!("{} · {}",i18n::text("agent.live.quota"),detail_label);
+        let badges=quota_badges(quota);
+        let visible_badge=quota_badge_text(&badges);
+        if visible_badge.is_none()&&!status.supports_account_quota{return None;}
+        let tip=if status.quota_pending{i18n::text("agent.live.updating").to_owned()}
+            else if badges.is_empty(){i18n::text("agent.live.refresh-quota").into()}
+            else{badges.iter().map(QuotaBadge::label).collect::<Vec<_>>().join("\n")};
         let supported=status.supports_account_quota;
         let enabled=supported&&status.phase==SessionPhase::Ready&&status.active_turn.is_none()&&!status.config_pending&&!status.quota_pending;
         let session=status.local_id.clone();let epoch=status.session_epoch.clone();let revision=status.config_revision;
         let weak=cx.weak_entity();
         let details=if status.quota_pending{vec![i18n::text("agent.live.updating").into()]}else{quota_lines(quota)};
-        let visible_badge=primary.as_ref().map(|p|{
-            let mut value=p.value(true);
-            if let Some(balance)=balance.as_ref().filter(|b|*b!=p){value.push_str(" · ");value.push_str(&balance.value(true));}
-            value
-        });
         // Wide displays actual percentages/balance. Narrow shows one icon;
         // no invented account quota or balance derived from session spend.
         let trigger=flat_dropdown("live-acp-quota","clock",visible_badge.as_deref().unwrap_or(""),tip,true,compact||visible_badge.is_none(),cx);
@@ -619,6 +665,31 @@ mod tests{
         assert!(remaining.value(true).contains("-1.25 credits"));
         let q=quota(vec![meter("only-used",None,None,Some(3.),Some(10.),Some("requests"))]);
         assert_eq!(primary_quota_badge(Some(&q)).unwrap().metric,ReportedQuotaMetric::Used{amount:3.,unit:"requests".into()});
+    }
+    #[test]
+    fn quota_window_and_balance_are_independent_of_report_order(){
+        use litshop_plugins::agent_telemetry::parse_account_quota;
+        let snapshot=parse_account_quota(&serde_json::json!({"pools":[
+            {"poolId":"balance","meters":[{"meterId":"remaining","unit":"credits","remaining":12.25}]},
+            {"poolId":"subscription","meters":[
+                {"meterId":"primary","usedPercent":42.4,"window":"PT5H"},
+                {"meterId":"secondary","usedPercent":65.6,"window":"P7D"},
+                {"meterId":"third","usedPercent":20.0,"window":"P1D"},
+                {"meterId":"requests","remaining":200,"unit":"requests"}
+            ]}
+        ]})).unwrap();
+        let badges=quota_badges(Some(&snapshot));assert_eq!(badges.len(),3);
+        assert_eq!(quota_badge_text(&badges).as_deref(),Some("5h 42% · 7d 66% · 12.25 credits"));
+        assert_eq!(primary_quota_badge(Some(&snapshot)).unwrap().metric,ReportedQuotaMetric::UsedPercent(42.4));
+        assert!(quota_lines(Some(&snapshot)).iter().any(|row|row.contains("P1D")));
+        let reverse=parse_account_quota(&serde_json::json!({"pools":[
+            {"poolId":"quota","meters":[{"meterId":"r","unit":"requests","remaining":60,"usedPercent":5}]},
+            {"poolId":"balance","meters":[{"meterId":"b","unit":"USD","remaining":0.0}]}
+        ]})).unwrap();
+        assert_eq!(quota_badge_text(&quota_badges(Some(&reverse))).as_deref(),Some("5% · 0.00 USD"));
+        let only_amount=parse_account_quota(&serde_json::json!({"pools":[{"poolId":"balance","meters":[{"meterId":"b","unit":"USD","remaining":1.2}]}]})).unwrap();
+        assert_eq!(quota_badge_text(&quota_badges(Some(&only_amount))).as_deref(),Some("1.20 USD"));
+        assert_eq!(quota_badge_text(&quota_badges(None)),None);
     }
     #[test]
     fn provider_categories_do_not_invent_values(){
