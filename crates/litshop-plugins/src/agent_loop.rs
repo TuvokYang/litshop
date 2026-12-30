@@ -90,23 +90,24 @@ pub struct LoopTerminal {
 /// Claiming the permit still does NOT authorize a provider/tool effect: host
 /// combines guard_current with its unchanged external lease/launch review.
 struct PermitInner {
-    token:ReviewToken,valid:AtomicBool,claimed:AtomicBool,admitted:AtomicBool,deadline:Instant,payload:Option<String>,
+    token:ReviewToken,valid:AtomicBool,claimed:AtomicBool,admitted:AtomicBool,deadline:Instant,payload:Option<(String,usize)>,
 }
 #[derive(Clone)]
 pub struct LoopPermit(Arc<PermitInner>);
 impl LoopPermit {
     pub fn token(&self)->&ReviewToken{&self.0.token}
-    pub fn guard_current(&self)->bool{self.0.valid.load(Ordering::Acquire)&&Instant::now()<self.0.deadline}
+    fn eligible(&self)->bool{self.0.valid.load(Ordering::Acquire)&&Instant::now()<self.0.deadline}
+    pub fn guard_current(&self)->bool{self.claimed()&&self.eligible()}
     pub fn claim(&self)->Result<()>{
         ensure!(self.0.payload.is_none(),"Exact payload required for effect permit");
         self.claim_inner()
     }
     pub fn claim_payload(&self,bytes:&[u8])->Result<()>{
-        ensure!(self.0.payload.as_ref().is_some_and(|expected|&payload_sha256(bytes)==expected),"Reviewed effect payload changed");
+        ensure!(self.0.payload.as_ref().is_some_and(|(expected,len)|*len==bytes.len()&&&payload_sha256(bytes)==expected),"Reviewed effect payload changed");
         self.claim_inner()
     }
     fn claim_inner(&self)->Result<()>{
-        ensure!(self.guard_current()&&!self.0.claimed.swap(true,Ordering::AcqRel)&&self.guard_current(),"Effect permit stale or consumed");
+        ensure!(self.eligible()&&!self.0.claimed.swap(true,Ordering::AcqRel)&&self.eligible(),"Effect permit stale or consumed");
         self.0.admitted.store(true,Ordering::Release);
         Ok(())
     }
@@ -123,7 +124,7 @@ pub fn payload_sha256(bytes:&[u8])->String{format!("{:x}",Sha256::digest(bytes))
 fn tool_payload(call:&XmlToolCall)->Result<Vec<u8>>{
     Ok(serde_json::to_vec(&serde_json::json!({"name":call.name,"id":call.id,"arguments":call.arguments}))?)
 }
-fn tool_digest(call:&XmlToolCall)->Result<String>{Ok(payload_sha256(&tool_payload(call)?))}
+fn tool_digest(call:&XmlToolCall)->Result<(String,usize)>{let bytes=tool_payload(call)?;Ok((payload_sha256(&bytes),bytes.len()))}
 /// Typed actual provider outcome; no generic provider stop-reason string may
 /// manufacture the local terminal receipt exception.
 pub enum ProviderEnd { EndTurn{text:String,truncated:bool}, Cancelled, Refusal, Failed, Interrupted }
@@ -141,7 +142,8 @@ pub enum LoopEvent {
     Stop,
     AuthorityRevoked,
     /// Actual owner/runtime acknowledgement after owned worker/tool stopped.
-    /// Do not send this just because a UI button was clicked.
+    /// Do not send this just because a UI button was clicked. Drain exact
+    /// already-committed local reference receipts BEFORE this acknowledgement.
     StopAcknowledged{uncertain:bool},
     Tick,
 }
@@ -224,7 +226,7 @@ impl LoopMachine {
         // A bounded attempt has < 1024 effects; no wrapping or reused token.
         self.sequence+=1;ReviewToken{key:self.key.clone(),sequence:self.sequence,turn}
     }
-    fn permit(&mut self,turn:u64,deadline:Instant,payload:Option<String>)->LoopPermit{
+    fn permit(&mut self,turn:u64,deadline:Instant,payload:Option<(String,usize)>)->LoopPermit{
         LoopPermit(Arc::new(PermitInner{token:self.ticket(turn),valid:AtomicBool::new(true),claimed:AtomicBool::new(false),admitted:AtomicBool::new(false),deadline:deadline.min(self.deadline),payload}))
     }
     fn add_bytes(&mut self,n:usize)->bool{
@@ -253,9 +255,9 @@ impl LoopMachine {
             ||self.calls>=self.policy.max_tool_calls||self.seen.contains(&call.id)||!self.add_bytes(bytes){return false;}
         self.calls+=1;self.seen.insert(call.id.clone());true
     }
-    fn begin_provider(&mut self,turn:u64,digest:String,continuation:Option<String>)->Vec<LoopEffect>{
+    fn begin_provider(&mut self,turn:u64,digest:String,input_bytes:usize,continuation:Option<String>)->Vec<LoopEffect>{
         self.state.invalidate();
-        let permit=self.permit(turn,self.deadline,Some(digest.clone()));
+        let permit=self.permit(turn,self.deadline,Some((digest.clone(),input_bytes)));
         self.rounds+=1;self.last_turn=Some(turn);self.provider_end_turn_verified=false;
         self.state=State::Provider(Provider{turn,permit:permit.clone(),native:None});
         vec![LoopEffect::DispatchProvider{permit,turn,continuation,input_sha256:digest}]
@@ -307,7 +309,7 @@ impl LoopMachine {
                 if let StartOrigin::QueueReviewed{entry_id}=&origin{ensure!(uuid(entry_id)&&self.binding.task_attempt.is_none(),"Queue origin must be independently reviewed ordinary request");}
                 self.initial_turn=Some(turn);self.origin=Some(origin);
                 if !self.add_bytes(input_bytes){return Ok(self.finish(TerminalReason::BudgetExceeded));}
-                Ok(self.begin_provider(turn,input_sha256,None))
+                Ok(self.begin_provider(turn,input_sha256,input_bytes,None))
             }
             LoopEvent::NativeTool{turn,call}=>{
                 ensure!(self.binding.protocol==LoopProtocol::Native,"Native dispatch not selected");
@@ -354,7 +356,7 @@ impl LoopMachine {
                 if self.rounds>=self.policy.max_provider_rounds||!self.add_bytes(wire.len()){
                     return Ok(self.finish(TerminalReason::BudgetExceeded));
                 }
-                Ok(self.begin_provider(next_turn,payload_sha256(wire.as_bytes()),Some(wire)))
+                Ok(self.begin_provider(next_turn,payload_sha256(wire.as_bytes()),wire.len(),Some(wire)))
             }
             LoopEvent::Stop|LoopEvent::AuthorityRevoked=>{
                 let reason=if matches!(event,LoopEvent::Stop){TerminalReason::Cancelled}else{TerminalReason::Interrupted};
@@ -382,7 +384,7 @@ impl LoopMachine {
             ToolResult::Denied=>NativeReply::Denied,
             ToolResult::Uncertain=>return Ok(self.stop(TerminalReason::Interrupted)),
         };
-        let digest=match &reply{NativeReply::Value(value)=>Some(payload_sha256(&serde_json::to_vec(value)?)),NativeReply::Denied=>None};
+        let digest=match &reply{NativeReply::Value(value)=>{let bytes=serde_json::to_vec(value)?;Some((payload_sha256(&bytes),bytes.len()))},NativeReply::Denied=>None};
         let permit=self.permit(turn,self.deadline,digest);
         let State::Provider(p)=&mut self.state else{unreachable!()};
         p.native=Some(NativePending{call,permit:permit.clone(),reply:true});
@@ -477,7 +479,7 @@ mod tests {
     fn start(m:&mut LoopMachine,n:Instant,origin:StartOrigin)->LoopPermit{
         let mut effects=event(m,n,LoopEvent::Start{turn:1,origin,input_sha256:payload_sha256(b"owner request"),input_bytes:13});
         let LoopEffect::DispatchProvider{permit,turn,continuation,..}=effects.remove(0)else{panic!("no provider dispatch")};
-        assert_eq!(turn,1);assert!(continuation.is_none());
+        assert_eq!(turn,1);assert!(continuation.is_none());assert!(!permit.guard_current());
         assert!(permit.claim_payload(b"not owner text").is_err());
         permit.claim_payload(b"owner request").unwrap();assert!(permit.claim_payload(b"owner request").is_err());permit
     }
