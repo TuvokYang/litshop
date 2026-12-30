@@ -15,6 +15,8 @@ use zip::{write::SimpleFileOptions, CompressionMethod, ZipArchive, ZipWriter};
 
 mod adoption;
 mod agent_source;
+mod agent_pdf_original;
+pub use agent_pdf_original::{AgentPdfOriginalProof,AgentPdfOriginalStage,MAX_AGENT_PDF_ORIGINAL};
 pub use agent_source::{AgentSourceLocator, AgentSourceSelection, AgentSourceSnapshot};
 mod evidence_note;
 pub use evidence_note::{EvidenceNoteReceipt, VerifiedSourceReceipt, EvidenceSourceCheck, EvidenceVerificationReport, RecordedAnnotationLocation};
@@ -22,7 +24,7 @@ mod attachment_resources;
 mod attachment_ingest;
 mod import_unit;
 mod import_recovery;
-pub use import_recovery::ImportRecoveryReview;
+pub use import_recovery::{ImportRecoveryReview,ImportRecoveryReceiptKind,ImportRecoveryItem,ImportRecoveryState,ImportRecoverySummary};
 mod writer_lock;
 use writer_lock::WriterLock;
 pub use import_unit::{ImportUnitStage, PreparedImportUnit};
@@ -1286,6 +1288,20 @@ impl Library {
         );
         Ok(())
     }
+    /// Bounded owner-local diagnostic listing without exposing marker contents.
+    pub fn import_recovery_summary(&self)->Result<ImportRecoverySummary>{
+        import_recovery::summary(&self.root)
+    }
+    /// Apply only the exact GUI-reviewed current authority and raw receipt.
+    /// The core independently rehashes the actual current unit before accepting.
+    pub fn accept_import_recovery_review(&mut self,review:&ImportRecoveryReview)->Result<ImportRecoveryReview>{
+        ensure!(!self.private_import_stage,"owner recovery requires destination writer");
+        let accepted=import_recovery::accept_exact_review(&self.root,review)?;
+        index::invalidate_units(&self.db,&[accepted.unit_id.clone()])?;
+        self.refresh_projection(false)?;
+        Ok(accepted)
+    }
+
     /// Review the complete actual current authority without trusting an
     /// ambiguous/malformed pending import receipt.
     pub fn review_pending_import(&self,id:&str)->Result<ImportRecoveryReview>{

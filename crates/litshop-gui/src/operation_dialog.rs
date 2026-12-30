@@ -15,6 +15,7 @@ pub(super) enum OperationKind {
     Organization,
     Profiles,
     Services,
+    SyncReview,
     Advanced,
 }
 impl OperationKind {
@@ -26,6 +27,7 @@ impl OperationKind {
             Self::Organization => "text.new-manage-collections",
             Self::Profiles => "text.library-configuration",
             Self::Services => "text.settings",
+            Self::SyncReview => "sync.dialog.title",
             Self::Advanced => "text.advanced-operations",
         })
     }
@@ -37,6 +39,7 @@ impl OperationKind {
             Self::Batch | Self::Organization => (760., 660.),
             Self::Advanced => (610., 420.),
             Self::Services => (900., 720.),
+            Self::SyncReview => (640., 460.),
         }
     }
 }
@@ -94,6 +97,13 @@ impl OperationDialog {
             {
                 return false;
             }
+            if kind == OperationKind::SyncReview
+                && close_owner.update_entity(cx, |this, _| this.sync_modal_busy()).unwrap_or(false)
+            {
+                // The visible explicit cancellation action stops only at the
+                // protocol's safe boundary. Never hide an active sync on X.
+                return false;
+            }
             crate::file_picker::cancel(window);
             true
         });
@@ -111,7 +121,17 @@ impl OperationDialog {
             return;
         }
         self.closing = true;
-        window.defer(cx, move |window, _| {
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        let owner = self.owner.clone();
+        window.defer(cx, move |window, cx| {
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            if owner.update_entity(cx, |this, _| {
+                this.desktop.close_operation_for_review
+                    && this.desktop.pending_operation == Some(OperationKind::SyncReview)
+                    && this.services.sync_review_open
+            }).unwrap_or(false) {
+                owner.return_active_child_focus(window, cx);
+            }
             crate::file_picker::cancel(window);
             window.remove_window();
         });
@@ -194,6 +214,7 @@ impl Workbench {
             self.desktop.operation = None;
             self.desktop.parent_search_inputs = None;
             self.set_operation_flag(kind, false);
+            if kind==OperationKind::SyncReview{self.discard_sync_modal_review();}
             return Err(error);
         }
         cx.notify();
@@ -232,6 +253,7 @@ impl Workbench {
             OperationKind::Organization => self.organization.management = value,
             OperationKind::Profiles => self.profiles.show = value,
             OperationKind::Services => self.services.open = value,
+            OperationKind::SyncReview => self.services.sync_review_open = value,
             OperationKind::Advanced => self.desktop.menu_open = value,
         }
     }
@@ -251,6 +273,7 @@ impl Workbench {
             OperationKind::Organization => self.organization.management,
             OperationKind::Profiles => self.profiles.show,
             OperationKind::Services => self.services.open,
+            OperationKind::SyncReview => self.services.sync_review_open,
             OperationKind::Advanced => self.desktop.menu_open,
         }
     }
@@ -299,6 +322,7 @@ impl Workbench {
         {
             self.profiles.cancel_transfer_review();
         }
+        if kind==OperationKind::SyncReview { self.discard_sync_modal_review(); }
         self.desktop.close_operation_for_review = false;
         self.set_operation_flag(kind, false);
         self.desktop.operation = None;
@@ -394,6 +418,7 @@ impl Workbench {
         }
     }
     pub(super) fn yield_operation_for_native_review(&mut self, cx: &mut Context<Self>) {
+        if self.desktop.operation==Some(OperationKind::SyncReview)&&self.sync_modal_busy(){return;}
         if self.desktop.operation.is_some() && !self.desktop.close_operation_for_review {
             self.desktop.close_operation_for_review = true;
             cx.notify();
@@ -405,6 +430,16 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) {
         if self.desktop.operation.is_some() {
+            return;
+        }
+        // Linux floating transients select the currently keyboard-focused
+        // parent. The native child-close and FocusIn events may be separate.
+        // Keep the exact owner-bound Sync review pending until its own window
+        // is active; never consume authorization or target another window.
+        #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+        if self.desktop.pending_operation == Some(OperationKind::SyncReview)
+            && !cx.active_window().is_some_and(|h| h.window_id() == window.window_handle().window_id())
+        {
             return;
         }
         let Some(kind) = self.desktop.pending_operation.take() else {
@@ -420,11 +455,18 @@ impl Workbench {
             if kind == OperationKind::Batch && this.batch_preview.is_none() {
                 return;
             }
+            if kind==OperationKind::SyncReview && !this.services.sync_review_open{return;}
+            #[cfg(any(target_os = "linux", target_os = "freebsd"))]
+            if kind == OperationKind::SyncReview
+                && !cx.active_window().is_some_and(|h| h.window_id() == window.window_handle().window_id())
+            {
+                this.desktop.pending_operation = Some(kind);
+                return;
+            }
             if kind == OperationKind::Services
                 && this.plugin_menu_review.is_none()
                 && this.plugin_run_review.is_none()
                 && this.conflict.is_none()
-                && !this.services.sync_review_open
             {
                 return;
             }
@@ -454,11 +496,9 @@ impl Workbench {
         if self.desktop.operation.is_some() {
             return None;
         }
-        let kind = if self.plugin_menu_review.is_some()
-            || self.plugin_run_review.is_some()
-            || self.conflict.is_some()
-            || self.services.sync_review_open
-        {
+        let kind = if self.conflict.is_some()||self.services.sync_review_open{
+            OperationKind::SyncReview
+        } else if self.plugin_menu_review.is_some()||self.plugin_run_review.is_some(){
             OperationKind::Services
         } else if self.batch_preview.is_some() {
             OperationKind::Batch
@@ -536,6 +576,7 @@ impl Workbench {
                 self.render_plugin_run_review(cx)
             }
             OperationKind::Services => self.render_services(cx),
+            OperationKind::SyncReview => self.render_sync_dialog(cx).into_any_element(),
             OperationKind::Advanced => self.render_advanced_operations(cx).into_any_element(),
         };
         div()
@@ -562,7 +603,7 @@ impl Workbench {
                     && !self.services.sync_review_open)
                     .then(|| self.render_operation_diagnostics(cx)),
             )
-            .children((self.job.is_some() || !self.status.is_empty()).then(|| self.render_operation_status(cx)))
+            .children((kind!=OperationKind::SyncReview&&(self.job.is_some() || !self.status.is_empty())).then(|| self.render_operation_status(cx)))
             .into_any_element()
     }
     /// Render the sole Core writer's actual progress in the operation that

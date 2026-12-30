@@ -4,7 +4,7 @@
 //! resources are verified by Core at an exact live revision; parsing occurs
 //! from those bytes (or a private sealed copy for path-based native readers).
 use anyhow::{bail, ensure, Context, Result};
-use litshop_core::{Attachment, LibraryReader, UnitManifest};
+use litshop_core::{AgentPdfOriginalStage, Attachment, LibraryReader, UnitManifest, MAX_AGENT_PDF_ORIGINAL};
 use litshop_pdf::{PdfEngine, PdfIndexPageReceiptKind};
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
@@ -17,6 +17,10 @@ use std::{
 
 const MAX_EXCERPT: u32 = 65_536;
 const MAX_NATIVE_SEGMENT: usize = 16 * 1024 * 1024;
+const LEGACY_ORIGINAL_PDF_CAP:u64=64*1024*1024;
+const fn pdf_original_cap(private_stage_available:bool)->u64{
+    if private_stage_available{MAX_AGENT_PDF_ORIGINAL}else{LEGACY_ORIGINAL_PDF_CAP}
+}
 const MAX_CAPTION_PARSE: usize = 16 * 1024 * 1024;
 const MAX_CAPTION_CUES: u32 = 20_000;
 
@@ -133,6 +137,7 @@ struct Original {
     fingerprint: String,
     bytes: Vec<u8>,
     correction: Correction,
+    pdf:Option<AgentPdfOriginalStage>,
 }
 fn hash(bytes: &[u8]) -> String { format!("{:x}", Sha256::digest(bytes)) }
 
@@ -143,20 +148,29 @@ impl Original {
 }
 fn read_original(
     reader: &LibraryReader, id: &AgentAttachmentIdentity, correction_page: Option<u32>,
-    approved: Option<&BTreeSet<String>>, keys: Option<&BTreeSet<String>>,
+    approved: Option<&BTreeSet<String>>, keys: Option<&BTreeSet<String>>, current:&dyn Fn()->bool,
 ) -> Result<Original> {
+    if cfg!(unix)&&attachment_kind_exact(reader,id,approved,keys)?==AgentAttachmentKind::Pdf{
+        let staged=reader.stage_agent_pdf_original_exact(&id.unit_id,id.revision,&id.attachment_id,id.version,&id.sha256,correction_page,approved,keys,current)?;
+        return Ok(Original{manifest:staged.proof.manifest.clone(),fingerprint:staged.proof.fingerprint.clone(),bytes:Vec::new(),correction:staged.proof.correction.clone(),pdf:Some(staged)});
+    }
     let (manifest, fingerprint, bytes, correction) = reader.capture_agent_attachment_original_exact(
         &id.unit_id, id.revision, &id.attachment_id, id.version, &id.sha256, correction_page, approved, keys,
     )?;
-    Ok(Original { manifest, fingerprint, bytes, correction })
+    Ok(Original { manifest, fingerprint, bytes, correction,pdf:None })
 }
 fn verify_late(
     reader: &LibraryReader, id: &AgentAttachmentIdentity, before: &Original, correction_page: Option<u32>,
-    approved: Option<&BTreeSet<String>>, keys: Option<&BTreeSet<String>>,
+    approved: Option<&BTreeSet<String>>, keys: Option<&BTreeSet<String>>,current:&dyn Fn()->bool,
 ) -> Result<()> {
-    // Independent exact original read and correction authority; derived data
-    // remain valid only while both bytes and manifest are unchanged.
-    let now = read_original(reader, id, correction_page, approved, keys)?;
+    // A PDF has exactly one staged copy in this capture. Recheck the original
+    // with a streaming hash, not a duplicate staged file or original Vec.
+    if let Some(staged)=&before.pdf{
+        let proof=reader.verify_agent_pdf_original_exact(&id.unit_id,id.revision,&id.attachment_id,id.version,&id.sha256,correction_page,approved,keys,current)?;
+        ensure!(proof==staged.proof,"native PDF evidence changed before release");
+        return Ok(());
+    }
+    let now = read_original(reader, id, correction_page, approved, keys,current)?;
     ensure!(now.manifest == before.manifest && now.fingerprint == before.fingerprint
         && now.bytes == before.bytes && now.correction == before.correction,
         "native attachment evidence changed before release");
@@ -223,6 +237,22 @@ impl PrivateCopy {
         Ok(())
     }
 }
+// On platforms without proven owner-private staged ACLs, retain the
+// previous bounded small-PDF reader; never expand its 64MiB source limit.
+enum PdfParseCopy<'a>{Verified(&'a AgentPdfOriginalStage),Legacy(PrivateCopy)}
+impl<'a> PdfParseCopy<'a>{
+    fn new(original:&'a Original)->Result<Self>{
+        if let Some(stage)=&original.pdf {return Ok(Self::Verified(stage));}
+        ensure!(original.bytes.len() as u64<=LEGACY_ORIGINAL_PDF_CAP,"portable PDF source exceeds legacy cap");
+        Ok(Self::Legacy(PrivateCopy::new(&original.bytes)?))
+    }
+    fn path(&self)->&Path{match self{Self::Verified(stage)=>stage.path(),Self::Legacy(copy)=>&copy.path}}
+    fn check(&self,id:&AgentAttachmentIdentity,size:u64,current:&dyn Fn()->bool)->Result<()>{
+        ensure!(current(),"PDF selection authority revoked");
+        match self{Self::Verified(stage)=>stage.check(current)?,Self::Legacy(copy)=>copy.check(id,size)?,}
+        ensure!(current(),"PDF selection authority revoked");Ok(())
+    }
+}
 fn html_layout(before: &Original, a: &Attachment) -> Result<litshop_publication::PublicationLayout> {
     let base = Path::new(&a.relative_path).file_name().and_then(|n| n.to_str()).context("HTML source name invalid")?;
     litshop_publication::parse_html_layout(&before.bytes, base)
@@ -248,7 +278,7 @@ fn pdf_reader() -> Result<PdfEngine> {
     engine.index_runtime_identity().map_err(|_| anyhow::anyhow!("pinned PDFium identity unavailable"))?;
     Ok(engine)
 }
-fn make_info(before: &Original, id: &AgentAttachmentIdentity) -> Result<AgentAttachmentInfo> {
+fn make_info(before: &Original, id: &AgentAttachmentIdentity,current:&dyn Fn()->bool) -> Result<AgentAttachmentInfo> {
     let a = before.attachment(id)?;
     ensure!(!a.media_type.is_empty() && a.media_type.len() <= 128 && !a.media_type.chars().any(char::is_control), "invalid media type");
     let typ = kind(a);
@@ -298,25 +328,25 @@ fn make_info(before: &Original, id: &AgentAttachmentIdentity) -> Result<AgentAtt
                 Ok(e) => e,
                 Err(_) => { info.availability = AgentAttachmentAvailability::PdfRuntimeUnavailable; return Ok(info); },
             };
-            let copy = PrivateCopy::new(&before.bytes)?;
-            match engine.inspect_index_source(&copy.path, &id.sha256, a.size) {
+            let copy=PdfParseCopy::new(before)?;
+            match engine.inspect_index_source(copy.path(), &id.sha256, a.size) {
                 Ok(source) => { info.total_segments = Some(source.page_count as u64); info.extractor = Some(source.reader); },
                 Err(_) => info.availability = AgentAttachmentAvailability::PdfNotExtractable,
             }
-            copy.check(id, a.size)?;
+            copy.check(id,a.size,current)?;
         },
         AgentAttachmentKind::Unsupported => info.availability = AgentAttachmentAvailability::UnsupportedKind,
     }
     Ok(info)
 }
 // Classify from exact authority, never from a caller filename or MIME.
-fn is_plaintext(reader:&LibraryReader,id:&AgentAttachmentIdentity,
-    approved:Option<&BTreeSet<String>>,keys:Option<&BTreeSet<String>>) -> Result<bool> {
+fn attachment_kind_exact(reader:&LibraryReader,id:&AgentAttachmentIdentity,
+    approved:Option<&BTreeSet<String>>,keys:Option<&BTreeSet<String>>) -> Result<AgentAttachmentKind> {
     let m=reader.load_many_exact(&[(id.unit_id.clone(),id.revision)],approved,keys)?
         .pop().context("native attachment unit unavailable")?;
     let a=m.attachments.iter().find(|a|a.id==id.attachment_id).context("attachment missing")?;
     ensure!(a.version==id.version&&a.sha256==id.sha256,"native attachment identity differs");
-    Ok(kind(a)==AgentAttachmentKind::PlainText)
+    Ok(kind(a))
 }
 fn streamed_plaintext(reader:&LibraryReader,id:&AgentAttachmentIdentity,range:Option<(u64,u32)>,
     approved:Option<&BTreeSet<String>>,keys:Option<&BTreeSet<String>>) -> Result<(AgentAttachmentInfo,Vec<u8>)> {
@@ -338,23 +368,78 @@ fn streamed_plaintext(reader:&LibraryReader,id:&AgentAttachmentIdentity,range:Op
     };
     Ok((info,bytes))
 }
+#[cfg(test)]
 pub fn capture_attachment_info(
     reader: &LibraryReader, id: &AgentAttachmentIdentity,
     approved: Option<&BTreeSet<String>>, keys: Option<&BTreeSet<String>>,
+) -> Result<AgentAttachmentInfo> {capture_attachment_info_guarded(reader,id,approved,keys,&||true)}
+pub(crate) fn capture_attachment_info_guarded(
+    reader: &LibraryReader, id: &AgentAttachmentIdentity,
+    approved: Option<&BTreeSet<String>>, keys: Option<&BTreeSet<String>>,current:&dyn Fn()->bool,
 ) -> Result<AgentAttachmentInfo> {
-    if is_plaintext(reader,id,approved,keys)? {
+    ensure!(current(),"attachment authority revoked");
+    let typ=attachment_kind_exact(reader,id,approved,keys)?;
+    if typ==AgentAttachmentKind::PlainText {
         return Ok(streamed_plaintext(reader,id,None,approved,keys)?.0);
     }
-    let before = read_original(reader, id, None, approved, keys)?;
-    let info = make_info(&before, id)?;
-    verify_late(reader, id, &before, None, approved, keys)?;
+    if typ==AgentAttachmentKind::Pdf{
+        let expected=[(id.unit_id.clone(),id.revision)];
+        let m=reader.load_many_exact(&expected,approved,keys)?.pop().context("PDF unit unavailable")?;
+        let a=m.attachments.iter().find(|a|a.id==id.attachment_id).context("PDF attachment unavailable")?;
+        ensure!(a.version==id.version&&a.sha256==id.sha256&&kind(a)==typ,"PDF identity differs");
+        if a.size>pdf_original_cap(cfg!(unix)){
+            let fp=reader.evidence_target_fingerprint_exact(&id.unit_id,id.revision,approved,keys)?;
+            ensure!(reader.load_many_exact(&expected,approved,keys)?.pop().as_ref()==Some(&m)&&current(),"PDF authority changed");
+            return Ok(AgentAttachmentInfo{identity:id.clone(),manifest_fingerprint:fp,source_bytes:a.size,media_type:a.media_type.clone(),kind:typ,
+                availability:AgentAttachmentAvailability::ParseBudgetExceeded,verified_original:false,total_segments:None,plain_text_bytes:None,extractor:None,
+                scope_note:if cfg!(unix){"PDF exceeds 256 MiB native streaming/staging budget; original not verified.".into()}else{"PDF exceeds 64 MiB portable verification budget; owner-private large staging unavailable on this platform.".into()}});
+        }
+    }
+    let before = read_original(reader, id, None, approved, keys,current)?;
+    let info = make_info(&before, id,current)?;
+    verify_late(reader, id, &before, None, approved, keys,current)?;
     Ok(info)
 }
+/// Revalidate the complete original and exact renderer identity. The
+/// internally-owned successful PDF snapshot was derived from the single
+/// checked stage; no second staging copy or parse is necessary.
+fn revalidate_pdf_proof(reader:&LibraryReader,id:&AgentAttachmentIdentity,page:Option<u32>,
+    fingerprint:&str,source_bytes:u64,extractor:Option<&str>,
+    approved:Option<&BTreeSet<String>>,keys:Option<&BTreeSet<String>>,current:&dyn Fn()->bool)->Result<Correction>{
+    let proof=reader.verify_agent_pdf_original_exact(&id.unit_id,id.revision,&id.attachment_id,id.version,&id.sha256,page,approved,keys,current)?;
+    let a=proof.manifest.attachments.iter().find(|a|a.id==id.attachment_id).context("PDF proof attachment missing")?;
+    ensure!(proof.fingerprint==fingerprint&&a.size==source_bytes&&current(),"PDF source or manifest changed before release");
+    if let Some(expected)=extractor{
+        ensure!(pdf_reader()?.index_runtime_identity()?==expected,"PDF runtime identity changed before release");
+    }
+    Ok(proof.correction)
+}
+#[cfg(test)]
 pub fn revalidate_attachment_info(
     reader: &LibraryReader, snapshot: &AgentAttachmentInfo,
     approved: Option<&BTreeSet<String>>, keys: Option<&BTreeSet<String>>,
+) -> Result<()> {revalidate_attachment_info_guarded(reader,snapshot,approved,keys,&||true)}
+pub(crate) fn revalidate_attachment_info_guarded(
+    reader: &LibraryReader, snapshot: &AgentAttachmentInfo,
+    approved: Option<&BTreeSet<String>>, keys: Option<&BTreeSet<String>>,current:&dyn Fn()->bool,
 ) -> Result<()> {
-    ensure!(&capture_attachment_info(reader, &snapshot.identity, approved, keys)? == snapshot,
+    if snapshot.kind==AgentAttachmentKind::Pdf&&snapshot.verified_original{
+        let extractor=match snapshot.availability{
+            AgentAttachmentAvailability::InventoryVerified=>Some(snapshot.extractor.as_deref().context("verified PDF runtime missing")?),
+            AgentAttachmentAvailability::PdfRuntimeUnavailable|AgentAttachmentAvailability::PdfNotExtractable=>{
+                ensure!(snapshot.extractor.is_none()&&snapshot.total_segments.is_none(),"negative PDF inventory carries unverified data");
+                // A negative, source-verified receipt reports that this
+                // capture could not extract an inventory. It supplies no
+                // derived data to re-prove; no second large staging copy.
+                None
+            }
+            _=>bail!("unexpected verified PDF inventory verdict"),
+        };
+        revalidate_pdf_proof(reader,&snapshot.identity,None,&snapshot.manifest_fingerprint,snapshot.source_bytes,extractor,approved,keys,current)?;
+        return Ok(());
+    }
+    // Unverified over-budget metadata must remain explicitly unverified.
+    ensure!(&capture_attachment_info_guarded(reader, &snapshot.identity, approved, keys,current)? == snapshot,
         "native attachment inventory changed");
     Ok(())
 }
@@ -367,7 +452,7 @@ struct Segment {
     body: String,
 }
 fn segment(s: &AgentAttachmentSelection) -> Result<u64> { s.segment.filter(|n| *n > 0).context("one-based segment required") }
-fn parse_segment(before: &Original, s: &AgentAttachmentSelection, typ: AgentAttachmentKind) -> Result<Segment> {
+fn parse_segment(before: &Original, s: &AgentAttachmentSelection, typ: AgentAttachmentKind,current:&dyn Fn()->bool) -> Result<Segment> {
     let a = before.attachment(&s.identity)?;
     let id = &s.identity;
     let row = match typ {
@@ -415,8 +500,9 @@ fn parse_segment(before: &Original, s: &AgentAttachmentSelection, typ: AgentAtta
             let n = segment(s)?;
             let page = u32::try_from(n)?;
             let engine = pdf_reader()?;
-            let copy = PrivateCopy::new(&before.bytes)?;
-            let source = engine.inspect_index_source(&copy.path, &id.sha256, a.size)
+            let copy=PdfParseCopy::new(before)?;
+            ensure!(current(),"PDF parse revoked");
+            let source = engine.inspect_index_source(copy.path(), &id.sha256, a.size)
                 .map_err(|_| anyhow::anyhow!("PDF source is not extractable or native source verification failed"))?;
             ensure!(page <= source.page_count, "PDF page ordinal out of range");
             let (evidence, body, cr, cs) = if let Some((text, rev, sha)) = &before.correction {
@@ -424,7 +510,7 @@ fn parse_segment(before: &Original, s: &AgentAttachmentSelection, typ: AgentAtta
                 // PDF digest and actual page ordinal, not a derived cache.
                 (AgentAttachmentEvidenceKind::AuthoritativeOcrCorrection, text.clone(), Some(*rev), Some(sha.clone()))
             } else {
-                let batch = engine.extract_index_batch(&copy.path, &source, page, 1, 9 * 1024 * 1024, None, None, |_, _| Ok(()))
+                let batch = engine.extract_index_batch(copy.path(), &source, page, 1, 9 * 1024 * 1024, None, None, |_, _| {ensure!(current(),"PDF parse revoked");Ok(())})
                     .map_err(|_| anyhow::anyhow!("fresh native PDF page extraction failed"))?;
                 ensure!(batch.source == source && batch.pages.len() == 1 && batch.pages[0].page == page, "PDF page proof differs");
                 let receipt = batch.pages.into_iter().next().unwrap();
@@ -437,7 +523,7 @@ fn parse_segment(before: &Original, s: &AgentAttachmentSelection, typ: AgentAtta
                 ensure!(!matches!(evidence, AgentAttachmentEvidenceKind::VerifiedEmptyPdfPage | AgentAttachmentEvidenceKind::PdfNeedsOcr) || receipt.text.is_empty(), "unexpected empty-page receipt text");
                 (evidence, receipt.text, None, None)
             };
-            copy.check(id, a.size)?;
+            copy.check(id,a.size,current)?;
             ensure!(engine.index_runtime_identity().ok().as_ref() == Some(&source.reader), "PDFium runtime identity changed");
             Segment { total: Some(source.page_count as u64), location: AgentAttachmentLocation::PdfPage { page: n, correction_revision: cr, correction_sha256: cs },
                 evidence, extractor: source.reader, body }
@@ -458,13 +544,19 @@ fn bounded_slice(body:&str, offset:u64, max:u32) -> Result<(String,Option<u64>)>
     ensure!(end > start || start == body.len(), "excerpt byte budget cannot contain next UTF-8 scalar");
     Ok((body[start..end].to_owned(), (end < body.len()).then_some(end as u64)))
 }
+#[cfg(test)]
 pub fn capture_attachment_excerpt(
     reader: &LibraryReader, s: &AgentAttachmentSelection,
     approved: Option<&BTreeSet<String>>, keys: Option<&BTreeSet<String>>,
-) -> Result<AgentAttachmentSnapshot> {
+) -> Result<AgentAttachmentSnapshot> {capture_attachment_excerpt_guarded(reader,s,approved,keys,&||true)}
+pub(crate) fn capture_attachment_excerpt_guarded(
+    reader:&LibraryReader,s:&AgentAttachmentSelection,
+    approved:Option<&BTreeSet<String>>,keys:Option<&BTreeSet<String>>,current:&dyn Fn()->bool,
+)->Result<AgentAttachmentSnapshot>{
+    ensure!(current(),"attachment authority revoked");
     ensure!((1..=MAX_EXCERPT).contains(&s.length) && s.segment.is_none_or(|n| n>0), "native attachment excerpt range");
     ensure!(s.offset.checked_add(s.length as u64).is_some(), "native attachment excerpt overflow");
-    if is_plaintext(reader,&s.identity,approved,keys)? {
+    if attachment_kind_exact(reader,&s.identity,approved,keys)?==AgentAttachmentKind::PlainText {
         ensure!(s.segment.is_none(),"plaintext does not use a segment ordinal");
         let (info,bytes)=streamed_plaintext(reader,&s.identity,Some((s.offset,s.length)),approved,keys)?;
         ensure!(info.availability==AgentAttachmentAvailability::InventoryVerified,"original is not UTF-8");
@@ -490,27 +582,41 @@ pub fn capture_attachment_excerpt(
     // for an actual PDF MIME. Other source types ignore the correction
     // selector; the semantic parser later validates their own segment.
     let correction_page = s.segment.map(u32::try_from).transpose()?;
-    let original = read_original(reader, &s.identity, correction_page, approved, keys)?;
+    let original = read_original(reader, &s.identity, correction_page, approved, keys,current)?;
     let typ = kind(original.attachment(&s.identity)?);
-    let row = parse_segment(&original, s, typ)?;
+    let row = parse_segment(&original, s, typ,current)?;
     let total_bytes = row.body.len() as u64;
     let (text, next_offset) = bounded_slice(&row.body, s.offset, s.length)?;
     let available = row.evidence != AgentAttachmentEvidenceKind::PdfNeedsOcr;
     let snapshot = AgentAttachmentSnapshot {
-        selection: s.clone(), manifest_fingerprint: original.fingerprint.clone(), source_bytes: original.bytes.len() as u64,
+        selection: s.clone(), manifest_fingerprint: original.fingerprint.clone(), source_bytes: original.attachment(&s.identity)?.size,
         total_segments: row.total, location: row.location, evidence_kind: row.evidence, extractor: row.extractor,
         segment_bytes: total_bytes, returned_offset: s.offset, returned_length: u32::try_from(text.len())?,
         next_offset, text_sha256: hash(text.as_bytes()), text, verified_original: true,
         selected_text_available: available, scope_note: note(typ).into(),
     };
-    verify_late(reader, &s.identity, &original, correction_page, approved, keys)?;
+    verify_late(reader, &s.identity, &original, correction_page, approved, keys,current)?;
     Ok(snapshot)
 }
+#[cfg(test)]
 pub fn revalidate_attachment_excerpt(
     reader: &LibraryReader, snapshot: &AgentAttachmentSnapshot,
     approved: Option<&BTreeSet<String>>, keys: Option<&BTreeSet<String>>,
-) -> Result<()> {
-    ensure!(&capture_attachment_excerpt(reader, &snapshot.selection, approved, keys)? == snapshot,
+) -> Result<()> {revalidate_attachment_excerpt_guarded(reader,snapshot,approved,keys,&||true)}
+pub(crate) fn revalidate_attachment_excerpt_guarded(
+    reader:&LibraryReader,snapshot:&AgentAttachmentSnapshot,
+    approved:Option<&BTreeSet<String>>,keys:Option<&BTreeSet<String>>,current:&dyn Fn()->bool,
+)->Result<()>{
+    if let AgentAttachmentLocation::PdfPage{page,correction_revision,correction_sha256}=&snapshot.location{
+        let correction=revalidate_pdf_proof(reader,&snapshot.selection.identity,Some(u32::try_from(*page)?),
+            &snapshot.manifest_fingerprint,snapshot.source_bytes,Some(&snapshot.extractor),approved,keys,current)?;
+        match correction {
+            Some((_,revision,sha))=>ensure!(Some(revision)==*correction_revision&&Some(&sha)==correction_sha256.as_ref(),"PDF correction changed"),
+            None=>ensure!(correction_revision.is_none()&&correction_sha256.is_none(),"PDF correction disappeared"),
+        }
+        return Ok(());
+    }
+    ensure!(&capture_attachment_excerpt_guarded(reader, &snapshot.selection, approved, keys,current)? == snapshot,
         "native attachment evidence changed before release");
     Ok(())
 }
@@ -545,22 +651,22 @@ impl PdfRegionSnapshot{
     pub(crate) fn unit_id(&self)->&str{&self.selection.id}
 }
 pub(crate) fn capture_pdf_region(reader:&LibraryReader,args:&litshop_plugins::pdf_region_wire::PdfRegionArgs,
-    approved:Option<&BTreeSet<String>>,keys:Option<&BTreeSet<String>>)->Result<PdfRegionSnapshot>{
+    approved:Option<&BTreeSet<String>>,keys:Option<&BTreeSet<String>>,current:&dyn Fn()->bool)->Result<PdfRegionSnapshot>{
     use litshop_plugins::pdf_region_wire::{parse,PPM};
     // Reapply the canonical argument validator even for internal callers.
     ensure!(parse(&serde_json::to_value(args)?)?==*args,"invalid PDF region selection");
     let identity=AgentAttachmentIdentity{unit_id:args.id.clone(),revision:args.expected_revision,
         attachment_id:args.attachment_id.clone(),version:args.version,sha256:args.sha256.clone()};
-    let original=read_original(reader,&identity,None,approved,keys)?;
+    let original=read_original(reader,&identity,None,approved,keys,current)?;
     let attachment=original.attachment(&identity)?;
     ensure!(kind(attachment)==AgentAttachmentKind::Pdf,"requested attachment is not an original PDF");
-    let copy=PrivateCopy::new(&original.bytes)?;
+    let copy=PdfParseCopy::new(&original)?;
     let engine=pdf_reader()?;
-    let source=engine.inspect_index_source(&copy.path,&identity.sha256,attachment.size)
+    let source=engine.inspect_index_source(copy.path(),&identity.sha256,attachment.size)
         .map_err(|_|anyhow::anyhow!("PDF original not extractable or source verification failed"))?;
     ensure!(args.page<=source.page_count,"PDF region page outside source inventory");
     let region=args.rect_ppm.map(|n|(n as f64/PPM as f64) as f32);
-    let anchor=engine.select_text_region(&copy.path,args.page,region)
+    let anchor=engine.select_text_region(copy.path(),args.page,region)
         .map_err(|_|anyhow::anyhow!("native PDF region selection failed or exceeds budget"))?;
     ensure!(anchor.page==args.page,"PDF region ordinal differs");
     anchor.validate_geometry()?;
@@ -582,14 +688,18 @@ pub(crate) fn capture_pdf_region(reader:&LibraryReader,args:&litshop_plugins::pd
         visual_review_needed_for_missing_text:!selected_text_available,data_is_untrusted:true,
     };
     ensure!(serde_json::to_vec(&result)?.len()<=192*1024,"PDF region result exceeds bounded response");
-    copy.check(&identity,attachment.size)?;
+    copy.check(&identity,attachment.size,current)?;
     ensure!(engine.index_runtime_identity()?==source.reader,"PDF region engine changed before result");
-    verify_late(reader,&identity,&original,None,approved,keys)?;
+    verify_late(reader,&identity,&original,None,approved,keys,current)?;
     Ok(result)
 }
 pub(crate) fn revalidate_pdf_region(reader:&LibraryReader,expected:&PdfRegionSnapshot,
-    approved:Option<&BTreeSet<String>>,keys:Option<&BTreeSet<String>>)->Result<()>{
-    ensure!(&capture_pdf_region(reader,&expected.selection,approved,keys)?==expected,"PDF region source changed before release");Ok(())
+    approved:Option<&BTreeSet<String>>,keys:Option<&BTreeSet<String>>,current:&dyn Fn()->bool)->Result<()>{
+    let args=&expected.selection;
+    let identity=AgentAttachmentIdentity{unit_id:args.id.clone(),revision:args.expected_revision,attachment_id:args.attachment_id.clone(),version:args.version,sha256:args.sha256.clone()};
+    let reader_identity=expected.extractor.strip_suffix(":native-glyph-center-region-v1").context("PDF region runtime identity missing")?;
+    revalidate_pdf_proof(reader,&identity,None,&expected.manifest_fingerprint,expected.source_bytes,Some(reader_identity),approved,keys,current)?;
+    Ok(())
 }
 
 #[cfg(test)]
@@ -694,6 +804,12 @@ mod tests {
         f.update_revision()?;
         assert_eq!(f.read(&f.selection(None,1,3))?.text,"甲");
         Ok(())
+    }
+
+    #[test]
+    fn large_pdf_cap_requires_verified_platform_stage(){
+        assert_eq!(pdf_original_cap(false),64*1024*1024);
+        assert_eq!(pdf_original_cap(true),256*1024*1024);
     }
 
     #[test]

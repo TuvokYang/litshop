@@ -41,6 +41,8 @@ mod browser_connector_ui;
 mod literature_search_ui;
 mod stable_organization;
 mod recovery_history_ui;
+mod import_recovery_ui;
+mod sync_dialog_ui;
 mod sync_recovery_ui;
 mod maintenance_ui;
 mod trash_ui;
@@ -727,6 +729,7 @@ impl Workbench {
             Ok(done) => {
                 let index_job = job.last_progress.contains("后台补全索引");
                 let package_control = job.control.clone();
+                self.finish_sync_modal_job(&package_control, &done.result);
                 let mut package_completion = self.package_panel.owns_job(&package_control)
                     .then(||package_ui::Completion::from_result(&done.result));
                 self.job = None;
@@ -940,6 +943,7 @@ impl Workbench {
                             self.services.organization_review = None;
                             self.services.organization_approval = None;
                             self.services.organization_review_offset = 0;
+                            self.request_sync_dialog(cx);
                         }
                         if outcome.clear_sync_preview {
                             self.services.last_local_merge = None;
@@ -988,9 +992,10 @@ impl Workbench {
                         if let Some(review) = outcome.conflict.take() {
                             self.services.sync_review_open = true;
                             self.conflict = Some(review);
-                            self.queue_operation_review(operation_dialog::OperationKind::Services);
+                            self.request_sync_dialog(cx);
                         }
                         if outcome.clear_conflict {
+                            self.request_sync_dialog(cx);
                             self.services.last_local_merge = Some(outcome.message.clone());
                             self.services.sync_review_open = true;
                             self.conflict = None;
@@ -1117,6 +1122,7 @@ impl Workbench {
             }
             Err(mpsc::TryRecvError::Disconnected) => {
                 let package_control=job.control.clone();
+                self.sync_modal_worker_disconnected(&package_control);
                 self.package_panel.finish(&package_control,package_ui::Completion::interrupted(),cx);
                 self.job = None;
                 self.profiles.finish_transfer_job();

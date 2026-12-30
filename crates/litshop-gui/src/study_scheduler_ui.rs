@@ -289,12 +289,13 @@ impl SchedulerUi {
         let Some(root)=self.root.clone()else{return self.archive.take().is_some();};
         let Some(project)=self.project_id.clone()else{return self.archive.take().is_some();};
         let Some(task)=self.selected_task().cloned()else{return self.archive.take().is_some();};
-        let run=self.runner.as_ref().and_then(|r|r.dashboard().ok()).and_then(|d|d.timelines.get(&task.id).and_then(|t|t.last_run.clone()));
+        let timeline=self.runner.as_ref().and_then(|r|r.dashboard().ok()).and_then(|d|d.timelines.get(&task.id).cloned());
+        let run=timeline.as_ref().and_then(|t|t.last_run.clone());let started=timeline.as_ref().is_some_and(|t|t.started_ms.is_some());
         let scope=ArchiveScope{root,project,task:task.id.clone()};
         let replaced=self.archive.as_ref().is_none_or(|a|a.scope!=scope);
         if replaced{self.archive=Some(TaskArchive::new(scope));}
         let tail=self.runner.as_ref().and_then(|r|r.live_task_text(&task.id)).or(task.last_output);
-        let signature=TailSignature{run,status:task.status,revision:task.revision};
+        let signature=TailSignature{run,status:task.status,revision:task.revision,started};
         self.archive.as_mut().unwrap().poll(signature,tail)||replaced
     }
     pub(super) fn navigation_blocked(&self)->bool{
@@ -304,7 +305,7 @@ impl SchedulerUi {
     pub(super) fn active_lifecycle_binding(&self,binding:&litshop_research::lifecycle_tools::LifecycleBinding)->bool{
         self.runner.as_ref().is_some_and(|r|r.active_lifecycle_binding(binding))
     }
-    pub(super) fn statistics_for(&self,root:&std::path::Path)->BTreeMap<String,litshop_plugins::turn_telemetry::TurnStatistics>{
+    pub(super) fn statistics_for(&self,root:&std::path::Path)->BTreeMap<String,super::study_project_ui::TaskRunStatistics>{
         if self.root.as_deref()!=Some(root){return BTreeMap::new();}
         self.runner.as_ref().map(StudyRunner::task_statistics).unwrap_or_default()
     }
@@ -1266,7 +1267,7 @@ impl AgentWindow {
                 .children(archive.error.then(||div().flex().items_center().gap_1()
                     .child(muted(i18n::text("agent.archive.error")))
                     .child(ds::chat_action("task-archive-tail-retry","refresh",i18n::action("agent.refresh"),true).on_click(cx.listener(move|this,_,_,cx|{if let Some(a)=this.scheduler_ui.archive.as_mut().filter(|a|a.scope==retry_scope){a.retry();}cx.notify();})))))
-                .children((!pending_archived&&t.status!=TaskStatus::Pending).then(||task_prompt(t.prompt.clone())))
+                .children((!pending_archived&&run.is_some()&&archive.started()).then(||task_prompt(t.prompt.clone())))
                 .children((!current_archive_complete).then(||live.clone()).flatten().map(assistant_text))
                 .children((live.is_none()&&!current_archive_complete).then(||t.last_output.clone()).flatten().map(assistant_text))
                 .children((!t.blocked_by.is_empty()).then(||muted(i18n::text("study.task.blocked"))))

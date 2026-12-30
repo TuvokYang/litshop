@@ -38,8 +38,12 @@ outside their scope.
   blocks, EPUB chapters and supplied subtitle cues use one-based locations.
   Raw UTF-8 plaintext omits segment; derived source byte offsets refer to
   the local segment, not original PDF/HTML container bytes. Exact identity
-  and original bytes are verified independently before release. Original parsing currently caps a single verified attachment at 64 MiB;
-  larger media/PDF retrieval still needs a streaming path. Unsupported,
+  and original bytes are verified independently before release. On Unix, original PDF parsing now streams up to 256 MiB into one verified
+  owner-private temporary copy; other platforms retain the 64 MiB PDF
+  limit until owner-only staging is proven. Plaintext supports up to 512 MiB
+  into bounded windows. Other
+  semantic source parsers remain capped at 64 MiB; arbitrary media processing
+  remains unavailable. Unsupported,
   malformed, unavailable native parser, and out-of-budget sources fail
   closed; a PDF page requiring OCR is not represented as a made-up quote.
   A supplied VTT/SRT cue is caption evidence, not automatically transcribed

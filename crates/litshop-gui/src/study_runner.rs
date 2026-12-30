@@ -392,13 +392,25 @@ fn finish_terminal(store:&mut StudyStore, active:&Active,run:&str,mut terminal:T
     store.finish(&active.task_id,run,terminal.status,&terminal.output)
 }
 
-type TaskStatistics=litshop_plugins::turn_telemetry::TurnStatistics;
+use super::super::study_project_ui::TaskRunStatistics;
+fn observed_statistics(run:&str,status:&litshop_plugins::acp_sessions::SessionStatus)->Option<TaskRunStatistics>{
+    if status.local_id!=run||status.session_epoch.is_empty(){return None}
+    let (turn,statistics)=if let Some(turn)=status.active_turn{
+        (turn,status.turn_statistics.as_deref()?.clone())
+    }else{
+        let turn=status.completed_turn?;
+        let receipt=status.last_turn_telemetry.as_deref()?;
+        if receipt.local_session_id!=run||receipt.session_epoch.as_deref()!=Some(status.session_epoch.as_str())||receipt.turn!=turn{return None}
+        (turn,receipt.statistics.clone())
+    };
+    (turn>0).then(||TaskRunStatistics{run:run.into(),epoch:status.session_epoch.clone(),turn,terminal:status.active_turn.is_none(),live_elapsed_ms:None,statistics})
+}
 struct RunnerState {
     checkpoint_writer: Option<LiveCheckpointWriter>,
     store: StudyStore,
     sessions: SessionManager,
     active: BTreeMap<String, Active>, // exact run token -> owned local child
-    statistics:BTreeMap<String,TaskStatistics>, // exact run token, observed only
+    statistics:BTreeMap<String,TaskRunStatistics>, // exact run and turn, observed only
     owner: Arc<()>,
     max_active: usize,
     faulted: bool,
@@ -422,8 +434,8 @@ impl RunnerState {
         Ok(())
     }
     fn poll_one(&mut self, run: &str) -> Result<bool> {
-        if let Some(stats)=self.sessions.status(run).filter(|status|status.local_id==run).and_then(|status|status.turn_statistics){
-            self.statistics.insert(run.to_owned(),stats.as_ref().clone());
+        if let Some(stats)=self.sessions.status(run).and_then(|status|observed_statistics(run,&status)){
+            self.statistics.insert(run.to_owned(),stats);
         }
         let mut observation=false;
         if let Some((task,life))=self.active.get(run).and_then(|a|a.grant.as_ref().and_then(|g|g.lease.lifecycle()).map(|l|(a.task_id.clone(),l.clone()))){
@@ -629,14 +641,18 @@ impl StudyRunner {
     pub fn live_task_text(&self,id:&str)->Option<String>{
         self.state().active.values().find(|a|a.task_id==id).map(|a|a.live_text.clone()).filter(|s|!s.is_empty())
     }
-    pub fn task_statistics(&self)->BTreeMap<String,TaskStatistics>{
+    pub fn task_statistics(&self)->BTreeMap<String,TaskRunStatistics>{
         let s=self.state();
         let Ok(dashboard)=s.store.dashboard()else{return BTreeMap::new()};
         dashboard.timelines.iter().filter_map(|(id,timeline)|{
             let run=timeline.last_run.as_ref()?;
-            let statistics=s.sessions.status(run).filter(|status|status.local_id==*run)
-                .and_then(|status|status.turn_statistics.as_ref().map(|stats|stats.as_ref().clone()))
-                .or_else(||s.statistics.get(run).cloned())?;
+            let statistics=match s.sessions.status(run){
+                Some(status)=>{let mut measured=observed_statistics(run,&status)?;
+                    if !measured.terminal{measured.live_elapsed_ms=s.sessions.active_turn_elapsed_ms(run,&measured.epoch,measured.turn);}
+                    Some(measured)
+                },
+                None=>s.statistics.get(run).filter(|value|value.run==*run).cloned(),
+            }?;
             Some((id.clone(),statistics))
         }).collect()
     }

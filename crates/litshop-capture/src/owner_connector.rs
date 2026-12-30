@@ -93,7 +93,7 @@ fn handle_stream(stream:&mut TcpStream,token:&str,port:u16,scope:&str,library_sc
  if !admission.running(){return send_json(stream,503,json!({"error":"connector stopped"}),cors)}
  if method=="OPTIONS"&&cors.is_some(){return send_json(stream,204,json!({}),cors)}
  if !fields.get("authorization").and_then(|s|s.strip_prefix("Bearer ")).is_some_and(|v|token_matches(token,v)){return send_json(stream,401,json!({"error":"authorization required"}),cors)}
- if path=="/v1/status"&&method=="GET"{return send_json(stream,200,json!({"api_version":API_VERSION,"ready":true,"idempotent_capture":true,"capture_scope":scope,"pdf_capture":true,"max_pdf_bytes":MAX_PDF,"browser_snapshot":true,"browser_navigation_handoff":true,"provider_capture_review":true,"capture_collection":collection.map(|target|target.display_label())}),cors)}
+ if path=="/v1/status"&&method=="GET"{return send_json(stream,200,json!({"api_version":API_VERSION,"ready":true,"idempotent_capture":true,"capture_scope":scope,"pdf_capture":true,"max_pdf_bytes":MAX_PDF,"browser_snapshot":true,"browser_navigation_handoff":true,"provider_capture_review":true,"owner_local_pdf_review":true,"capture_collection":collection.map(|target|target.display_label())}),cors)}
  if let Some(id)=status_id{if method!="GET"{return send_json(stream,405,json!({"error":"method not allowed"}),cors)}return match capture_operation_status(root,id){Ok(status)=>send_json(stream,200,json!({"api_version":API_VERSION,"operation_id":id,"capture_scope":scope,"status":status}),cors),Err(_)=>send_json(stream,503,json!({"error":"capture status cannot be determined safely"}),cors)}}
  if browser_path{
   let Some(extension)=cors else{return send_json(stream,403,json!({"error":"extension origin required"}),None)};
@@ -244,6 +244,82 @@ mod tests{
   assert_eq!(public_capture_url("https://ieeexplore.ieee.org/private/secret.pdf?opaque=h").as_deref(),Some("https://ieeexplore.ieee.org/"));
   assert_eq!(public_capture_url("https://cnki.net/article?filename=one&FILENAME=two").as_deref(),Some("https://cnki.net/article"));
   service.stop();finished(&service)?;Ok(())
+ }
+ #[test]fn owner_reviewed_ordinary_file_http_exact_collection_and_independent_restore()->Result<()>{
+  use provider_handoff::CaptureCollectionTarget;
+  let temp=tempfile::tempdir()?;let mut owner=Library::open(temp.path().join("library"))?;
+  let selected=owner.create_collection(0,"Research",None)?;
+  let other=owner.create_collection(1,"Other",None)?;
+  // Existing record has the same DOI. A reviewed new capture must not
+  // implicitly merge, append to, delete or reclassify the existing original.
+  let existing=owner.create_with_metadata("Prior record",Metadata{doi:Some("10.1234/local-file".into()),collections:vec![litshop_core::collection_membership_key(&other)?],..Default::default()})?;
+  let existing_before=owner.load(&existing)?;
+  let org_rev=owner.organization()?.revision;
+  let target=CaptureCollectionTarget::review(&owner,org_rev,&selected)?;
+  let other_target=CaptureCollectionTarget::review(&owner,org_rev,&other)?;
+  let service=OwnerConnector::start_with_collection(owner.root(),0,TOKEN,Some(target))?;
+  let scope=service.scope().to_owned();let port=service.port();
+  let info=ready_get(port,TOKEN,"/v1/status")?.1;
+  assert_eq!(info["owner_local_pdf_review"],true);assert_eq!(info["capture_collection"],"Research");
+  let mut bytes=b"%PDF-1.4\n".to_vec();let mut offsets=vec![];
+  for(i,obj)in["<< /Type /Catalog /Pages 2 0 R >>","<< /Type /Pages /Kids [3 0 R] /Count 1 >>","<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>"].iter().enumerate(){
+   offsets.push(bytes.len());bytes.extend_from_slice(format!("{} 0 obj\n{obj}\nendobj\n",i+1).as_bytes());
+  }
+  let xref=bytes.len();bytes.extend_from_slice(b"xref\n0 4\n0000000000 65535 f \n");
+  for offset in offsets{bytes.extend_from_slice(format!("{offset:010} 00000 n \n").as_bytes());}
+  bytes.extend_from_slice(format!("trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n").as_bytes());
+  let source=temp.path().join("downloaded.pdf");fs::write(&source,&bytes)?;
+  let pdf=CapturedPdf{mime:"application/pdf".into(),sha256:hex::encode(Sha256::digest(fs::read(&source)?)),data_base64:base64::engine::general_purpose::STANDARD.encode(fs::read(&source)?)};
+  let mut req=request(&scope,ID);req.title="Owned local paper".into();req.url=Some("http://127.0.0.1:18901/article?access_token=DO_NOT_PERSIST".into());req.html=None;req.selection=None;req.pdf=Some(pdf.clone());
+  req.metadata=json!({"title":"Owned local paper","DOI":"10.1234/LOCAL-FILE","URL":"http://127.0.0.1:18901/article","author":[{"literal":"Owner Example"}],"pdf_capture_source":"owner_selected_file","collections":["Other"]});
+  let mut wrong=req.clone();wrong.expected_capture_scope=Some(other_target.capture_scope());
+  assert_eq!(post(port,TOKEN,wrong).join().unwrap().0,409);assert!(service.try_capture().is_none());
+  for invalid in [req.clone(),req.clone(),req.clone(),req.clone(),req.clone(),req.clone()].into_iter().enumerate().map(|(i,mut x)|{
+    match i{
+      0=>x.pdf.as_mut().unwrap().sha256="f".repeat(64),
+      1=>x.html=Some("<p>not approved snapshot</p>".into()),
+      2=>x.metadata["URL"]=json!("http://127.0.0.1:18901/different-article"),
+      3=>x.pdf=None,
+      4=>x.metadata["title"]=json!("Different displayed record"),
+      _=>x.metadata["pdf_capture_source"]=json!("unreviewed"),
+    };x
+  }){
+   let _=ready_get(port,TOKEN,"/v1/status")?;
+   let denied=post(port,TOKEN,invalid);assert!(next(&service)?.execute(&mut owner).is_err());assert_eq!(denied.join().unwrap().0,422);
+   assert!(owner.list()?.iter().all(|r|r.id==existing));assert!(!operation_path_exists(owner.root(),ID)?);
+  }
+  let _=ready_get(port,TOKEN,"/v1/status")?;
+  let saved=post(port,TOKEN,req.clone());assert_eq!(next(&service)?.execute(&mut owner)?,ID);assert_eq!(saved.join().unwrap().0,201);
+  let manifest=owner.load(ID)?;
+  assert_eq!(manifest.metadata.doi.as_deref(),Some("10.1234/local-file"));
+  assert_eq!(manifest.metadata.url.as_deref(),Some("http://127.0.0.1:18901/article"));
+  assert_eq!(manifest.metadata.extra["lit_pdf_capture_source_v1"],"owner_selected_file_assertion");
+  assert!(!serde_json::to_string(&manifest)?.contains("DO_NOT_PERSIST"));
+  assert_eq!(manifest.metadata.collections,vec![litshop_core::collection_membership_key(&selected)?]);
+  assert_eq!(owner.collection_members(&selected)?.len(),1);
+  assert_eq!(owner.collection_members(&other)?[0].id,existing);
+  assert_eq!(owner.load(&existing)?,existing_before);
+  assert!(manifest.notes.is_empty());assert_eq!(manifest.attachments.len(),1);
+  let attachment=&manifest.attachments[0];assert_eq!(attachment.sha256,pdf.sha256);
+  assert_eq!(fs::read(owner.unit_path(ID)?.join(&attachment.relative_path))?,bytes);
+  owner.verify_unit(ID)?;
+  let _=ready_get(port,TOKEN,"/v1/status")?;
+  let retry=post(port,TOKEN,req.clone());assert_eq!(next(&service)?.execute(&mut owner)?,ID);assert_eq!(retry.join().unwrap().0,201);assert_eq!(owner.load(ID)?,manifest);
+  let new="8d2eb0c8-82fc-4509-b0ab-51631c7fb803";req.operation_id=Some(new.into());
+  let _=ready_get(port,TOKEN,"/v1/status")?;
+  let stale=post(port,TOKEN,req);let event=next(&service)?;
+  owner.rename_collection(org_rev,&selected,"Renamed")?;
+  assert!(event.execute(&mut owner).is_err());assert_eq!(stale.join().unwrap().0,422);assert!(!operation_path_exists(owner.root(),new)?);
+  service.stop();finished(&service)?;
+  let bundle=temp.path().join("captured.lit");owner.export_lit(ID,&bundle)?;
+  let mut independent=Library::open(temp.path().join("independent"))?;
+  assert_eq!(independent.import_lit(&bundle)?,ID);independent.rebuild_index()?;independent.verify_index()?;independent.verify_unit(ID)?;
+  let recovered=independent.load(ID)?;
+  assert_eq!(recovered.metadata,manifest.metadata);assert_eq!(recovered.attachments,manifest.attachments);
+  assert_eq!(fs::read(independent.unit_path(ID)?.join(&attachment.relative_path))?,bytes);
+  assert_eq!(independent.search("Owned local paper")?[0].id,ID);
+  assert_eq!(fs::read(&source)?,bytes);
+  Ok(())
  }
  #[test]fn owner_reviewed_provider_pdf_http_classification_and_duplicate_no_clobber()->Result<()>{
   use provider_handoff::CaptureCollectionTarget;

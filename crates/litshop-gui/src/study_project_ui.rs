@@ -7,6 +7,8 @@ use gpui_component::Disableable;
 use std::path::Path;
 use litshop_research::study_scheduler::{StudyDashboard, read_study_dashboard};
 use litshop_plugins::turn_telemetry::{TurnStatistics,TurnTelemetryRecord,TurnTelemetryStore};
+use litshop_plugins::turn_transcript::{TranscriptRecord,TurnTranscriptStore};
+use litshop_research::study_scheduler::TaskStatus;
 #[path="study_dashboard_ui.rs"]
 pub(super) mod dashboard;
 #[path="study_todo_history_ui.rs"]
@@ -24,13 +26,25 @@ const HISTORY_PAGE: usize = 20;
 const PROJECTS_PAGE: usize = 80;
 const SELECTED_LIMIT: usize = 128;
 
+/// Statistics cannot survive a task retry unless the durable attempt UUID
+/// still agrees with the current dashboard. Both cache and live projection
+/// carry their own run rather than trusting a task-ID-only map merge.
+#[derive(Clone)]
+pub(super) struct TaskRunStatistics{
+    pub(super) run:String,
+    pub(super) epoch:String,
+    pub(super) turn:u64,
+    pub(super) terminal:bool,
+    pub(super) live_elapsed_ms:Option<u64>,
+    pub(super) statistics:TurnStatistics,
+}
 #[derive(Clone)]
 struct ProjectRow {
     root: PathBuf,
     name: String,
     id: String,
     dashboard: Option<StudyDashboard>,
-    statistics:BTreeMap<String,TurnStatistics>,
+    statistics:BTreeMap<String,TaskRunStatistics>,
 }
 #[derive(Clone)]
 struct OpenProject {
@@ -38,7 +52,7 @@ struct OpenProject {
     workspace: PathBuf,
     snapshot: StudySnapshot,
     dashboard: Option<StudyDashboard>,
-    statistics:BTreeMap<String,TurnStatistics>,
+    statistics:BTreeMap<String,TaskRunStatistics>,
 }
 
 enum ProjectReply {
@@ -317,11 +331,33 @@ impl ProjectUi {
     }
 }
 
-fn matching_statistics(data:&StudyDashboard,records:&BTreeMap<String,TurnTelemetryRecord>)->BTreeMap<String,TurnStatistics>{
+fn transcript_matches(project:&str,task:&str,run:&str,r:&TurnTelemetryRecord,t:&TranscriptRecord)->bool{
+    r.local_session_id==run&&r.session_epoch.as_deref()==Some(t.start.session_epoch.as_str())&&r.turn==t.start.turn
+        &&t.start.local_id==run&&t.start.scope.project_id.as_deref()==Some(project)&&t.start.scope.task_id.as_deref()==Some(task)
+        &&t.start.scope.task_attempt_id.as_deref()==Some(run)
+        &&t.terminal.as_ref().is_some_and(|end|end.telemetry_id.as_deref()==Some(r.id.as_str())&&end.outcome==r.outcome)
+}
+fn matching_statistics(project:&str,data:&StudyDashboard,records:&BTreeMap<String,TurnTelemetryRecord>)->BTreeMap<String,TaskRunStatistics>{
+    // Called only in project background workers: exact persisted transcript
+    // linkage, not just a matching task name or most recent profile receipt.
+    let Ok(Some(store))=TurnTranscriptStore::device_existing()else{return BTreeMap::new();};
     data.timelines.iter().filter_map(|(id,t)|{
         let run=t.last_run.as_ref()?;let agent=t.last_agent.as_ref()?;let r=records.get(run)?;
-        (r.local_session_id==*run&&r.profile_id==agent.profile_id&&r.profile_revision==agent.profile_revision&&r.executable_sha256==agent.executable_sha256)
-            .then(||(id.clone(),r.statistics.clone()))
+        if r.local_session_id!=*run||r.profile_id!=agent.profile_id||r.profile_revision!=agent.profile_revision||r.executable_sha256!=agent.executable_sha256{return None}
+        let transcript=store.read(r.session_epoch.as_deref()?,r.turn).ok()?;
+        transcript_matches(project,id,run,r,&transcript).then(||(id.clone(),TaskRunStatistics{run:run.clone(),epoch:transcript.start.session_epoch.clone(),turn:r.turn,terminal:true,live_elapsed_ms:None,statistics:r.statistics.clone()}))
+    }).collect()
+}
+fn graph_statistics(data:&StudyDashboard,cached:&BTreeMap<String,TaskRunStatistics>,live:&BTreeMap<String,TaskRunStatistics>)->BTreeMap<String,TaskRunStatistics>{
+    data.schedule.tasks.iter().filter_map(|task|{
+        if matches!(task.status,TaskStatus::Pending|TaskStatus::Claimed){return None}
+        let run=data.timelines.get(&task.id)?.last_run.as_ref()?;
+        if task.status.is_active()&&task.active_run.as_ref()!=Some(run){return None}
+        let exact=|value:&TaskRunStatistics|&value.run==run&&value.turn>0&&!value.epoch.is_empty()&&(task.status.is_active()||value.terminal);
+        let value=live.get(&task.id).filter(|v|exact(v))
+            .or_else(||(!task.status.is_active()).then(||cached.get(&task.id).filter(|v|exact(v))).flatten())?;
+        let mut value=value.clone();if !task.status.is_active(){value.live_elapsed_ms=None;}
+        Some((task.id.clone(),value))
     }).collect()
 }
 fn read_statistics(data:impl Iterator<Item=String>)->BTreeMap<String,TurnTelemetryRecord>{
@@ -342,7 +378,7 @@ fn opened(store: &StudyProject) -> Result<OpenProject> {
     let mut result=opened_without_stats(store)?;
     if let Some(data)=result.dashboard.as_ref(){
         let records=read_statistics(data.timelines.values().filter_map(|t|t.last_run.clone()));
-        result.statistics=matching_statistics(data,&records);
+        result.statistics=matching_statistics(&result.snapshot.id,data,&records);
     }
     Ok(result)
 }
@@ -371,7 +407,7 @@ fn catalog(library: &Path, active: Option<&Path>) -> Result<ProjectReply> {
     }
     let records=read_statistics(rows.iter().filter_map(|r|r.dashboard.as_ref()).flat_map(|d|d.timelines.values().filter_map(|t|t.last_run.clone())));
     for row in &mut rows{
-        if let Some(data)=&row.dashboard{row.statistics=matching_statistics(data,&records);}
+        if let Some(data)=&row.dashboard{row.statistics=matching_statistics(&row.id,data,&records);}
     }
     if let Some(active)=selected.as_mut(){
         if let Some(row)=rows.iter().find(|r|r.root==active.root){active.statistics=row.statistics.clone();}
@@ -392,7 +428,7 @@ fn mutation_reply(store: &StudyProject, result: Result<StudySnapshot>) -> Result
     match result {
         Ok(snapshot) => {
             let dashboard=read_study_dashboard(&store.root().join("schedule")).ok();
-            let statistics=dashboard.as_ref().map(|d|matching_statistics(d,&read_statistics(d.timelines.values().filter_map(|t|t.last_run.clone())))).unwrap_or_default();
+            let statistics=dashboard.as_ref().map(|d|matching_statistics(&snapshot.id,d,&read_statistics(d.timelines.values().filter_map(|t|t.last_run.clone())))).unwrap_or_default();
             Ok(ProjectReply::Written { project:OpenProject{root:store.root().to_path_buf(),workspace:store.workspace().to_path_buf(),snapshot,dashboard,statistics}, notice:None })
         },
         Err(error) => {
@@ -740,8 +776,8 @@ impl AgentWindow {
         let root=self.project_ui.graph_project.as_ref()?;
         let row=self.project_ui.rows.iter().find(|r| &r.root==root)?;
         let data=self.project_dashboard(row);
-        let mut stats=row.statistics.clone();
-        stats.extend(self.scheduler_ui.statistics_for(&row.root));
+        let live=self.scheduler_ui.statistics_for(&row.root);
+        let stats=data.as_ref().map(|d|graph_statistics(d,&row.statistics,&live)).unwrap_or_default();
         Some(dashboard::render_graph_body(data.as_ref(),&stats,cx))
     }
     pub(super) fn research_graph_title(&self)->Option<String>{
@@ -1716,6 +1752,67 @@ impl AgentWindow {
 mod tests {
     use super::*;
 
+    fn sample_metrics(value:u64)->TurnStatistics{
+        use litshop_plugins::turn_telemetry::{TokenBasis,ToolObservation};
+        TurnStatistics{tokens:litshop_plugins::agent_telemetry::CanonicalTokens{write:Some(value),..Default::default()},
+            token_basis:TokenBasis::ObservedModelCalls,observed_model_calls:1,tools:ToolObservation::default(),elapsed_ms:1000,
+            average_tps:Some(value as f64),max_tps:None,rpm:None,cache_hit_percent:None}
+    }
+    #[test]
+    fn graph_metrics_never_reuse_previous_run_during_retry_or_active_unreported(){
+        use litshop_research::study_scheduler::{StudySnapshot,StudyTask,TaskTimeline};
+        let mut data=StudyDashboard{schedule:StudySnapshot{title:"study".into(),goal:String::new(),revision:1,tasks:vec![
+            StudyTask{id:"task".into(),title:"task".into(),prompt:String::new(),dependencies:vec![],parent_id:None,status:TaskStatus::Succeeded,
+                revision:1,last_output:None,active_run:None,blocked_by:vec![]}
+        ]},timelines:BTreeMap::from([("task".into(),TaskTimeline{last_run:Some("old".into()),..Default::default()})]),todos:vec![]};
+        let old=TaskRunStatistics{run:"old".into(),epoch:"old-epoch".into(),turn:1,terminal:true,live_elapsed_ms:None,statistics:sample_metrics(10)};
+        let cached=BTreeMap::from([("task".into(),old.clone())]);let empty=BTreeMap::new();
+        assert_eq!(graph_statistics(&data,&cached,&empty)["task"].statistics.tokens.write,Some(10));
+        data.schedule.tasks[0].status=TaskStatus::Pending;
+        assert!(graph_statistics(&data,&cached,&cached).is_empty());
+        data.schedule.tasks[0].status=TaskStatus::Claimed;data.schedule.tasks[0].active_run=Some("new".into());
+        data.timelines.get_mut("task").unwrap().last_run=Some("new".into());
+        assert!(graph_statistics(&data,&cached,&cached).is_empty());
+        data.schedule.tasks[0].status=TaskStatus::Running;
+        assert!(graph_statistics(&data,&cached,&empty).is_empty());assert!(graph_statistics(&data,&cached,&cached).is_empty());
+        let fresh=TaskRunStatistics{run:"new".into(),epoch:"new-epoch".into(),turn:1,terminal:true,live_elapsed_ms:None,statistics:sample_metrics(40)};
+        let live=BTreeMap::from([("task".into(),fresh.clone())]);
+        assert_eq!(graph_statistics(&data,&cached,&live)["task"].statistics.tokens.write,Some(40));
+        let mut refreshing=fresh.clone();refreshing.terminal=false;refreshing.live_elapsed_ms=Some(6000);
+        let observed=BTreeMap::from([("task".into(),refreshing)]);
+        let shown=graph_statistics(&data,&cached,&observed);
+        assert_eq!(shown["task"].live_elapsed_ms,Some(6000));assert_eq!(shown["task"].statistics.elapsed_ms,1000);
+        assert_eq!(shown["task"].statistics.average_tps,Some(40.));
+
+        // Even a matching persisted terminal receipt cannot stand in for a
+        // running turn that has no actual live observation.
+        assert!(graph_statistics(&data,&live,&empty).is_empty());
+        data.schedule.tasks[0].status=TaskStatus::Succeeded;data.schedule.tasks[0].active_run=None;
+        assert!(graph_statistics(&data,&cached,&observed).is_empty());
+        assert!(graph_statistics(&data,&cached,&empty).is_empty());
+        assert_eq!(graph_statistics(&data,&live,&empty)["task"].statistics.tokens.write,Some(40));
+    }
+    #[test]
+    fn graph_persisted_metrics_require_exact_transcript_epoch_turn_run_and_receipt(){
+        use litshop_plugins::turn_telemetry::{TurnConfigSnapshot,TurnOutcome};
+        use litshop_plugins::turn_transcript::{TranscriptScope,TranscriptStart,TranscriptTerminal};
+        let r=TurnTelemetryRecord{id:"receipt".into(),local_session_id:"run".into(),session_epoch:Some("epoch".into()),profile_id:"profile".into(),
+            profile_revision:1,executable_sha256:"hash".into(),turn:2,started_at_unix_ms:1,ended_at_unix_ms:2,outcome:TurnOutcome::Completed,
+            config_before:TurnConfigSnapshot::default(),config_after:TurnConfigSnapshot::default(),context_before:None,context_after:None,cumulative_before:None,
+            cumulative_after:None,cost_before:None,cost_after:None,quota_before:None,quota_after:None,quota_after_observed:false,reported_turn:None,
+            model_calls:vec![],model_calls_truncated:false,statistics:sample_metrics(12)};
+        let t=TranscriptRecord{start:TranscriptStart{local_id:"run".into(),session_epoch:"epoch".into(),turn:2,
+            scope:TranscriptScope{project_id:Some("project".into()),project_revision:Some(1),task_id:Some("task".into()),task_attempt_id:Some("run".into())},
+            started_at_unix_ms:1,user_text:"prompt".into()},
+            terminal:Some(TranscriptTerminal{start_sha256:"hash".into(),outcome:TurnOutcome::Completed,ended_at_unix_ms:2,assistant_text:"response".into(),truncated:false,telemetry_id:Some("receipt".into())})};
+        assert!(transcript_matches("project","task","run",&r,&t));
+        assert!(!transcript_matches("other","task","run",&r,&t));assert!(!transcript_matches("project","other","run",&r,&t));assert!(!transcript_matches("project","task","other",&r,&t));
+        let mut wrong=t.clone();wrong.start.session_epoch="previous".into();assert!(!transcript_matches("project","task","run",&r,&wrong));
+        let mut wrong=t.clone();wrong.start.turn=1;assert!(!transcript_matches("project","task","run",&r,&wrong));
+        let mut wrong=t.clone();wrong.terminal.as_mut().unwrap().telemetry_id=Some("other".into());assert!(!transcript_matches("project","task","run",&r,&wrong));
+        let mut wrong=t.clone();wrong.terminal.as_mut().unwrap().outcome=TurnOutcome::Failed;assert!(!transcript_matches("project","task","run",&r,&wrong));
+        let mut wrong=t.clone();wrong.terminal=None;assert!(!transcript_matches("project","task","run",&r,&wrong));
+    }
     #[test]
     fn owner_selected_reference_lifecycle_and_stale_generation() {
         let td = tempfile::tempdir().unwrap();

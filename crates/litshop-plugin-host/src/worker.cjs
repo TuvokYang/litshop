@@ -950,8 +950,48 @@ async function queryCollectionKey(libraryID,key){
   }
   return cacheCollection(dto);
 }
+function exactMembershipItem(id){
+  if(!(typeof id==='string'||Number.isSafeInteger(id)))throw Error('Collection item unavailable or changed');
+  let item;try{item=cached(id);}catch(_){throw Error('Collection item unavailable or changed');}
+  if(!(item instanceof Item)||!item.isRegularItem()||item._data.kind!=='item'||item.id!==id||item._new||item._dirty.size||item._saving||
+    objects.get(item.nativeID)!==item||aliases.get(item.nativeID)!==item||aliases.get(item.key)!==item||aliases.get(String(item.numericId))!==item||
+    !Number.isSafeInteger(item.version)||item.version<1)throw Error('Collection item unavailable or changed');
+  return item;
+}
+async function getCollectionsContainingItems(itemIDs,asIDs=false,...unsupported){
+  if(!Array.isArray(itemIDs)||itemIDs.length>128||typeof asIDs!=='boolean'||unsupported.length)throw Error('Invalid collection membership query');
+  const members=[...new Set(itemIDs.map(exactMembershipItem))];
+  if(!members.length)return [];
+  const refs=members.map(item=>({item,id:item.id,nativeID:item.nativeID,revision:item.version,key:item.key,numericId:item.numericId}));
+  const rows=await bridge('collections.containingItems',{items:refs.map(r=>({id:r.nativeID,revision:r.revision}))});
+  for(const r of refs){
+    const current=exactMembershipItem(r.id);
+    if(current!==r.item||current.nativeID!==r.nativeID||current.version!==r.revision||current.key!==r.key||current.numericId!==r.numericId)throw Error('Collection item unavailable or changed');
+  }
+  if(!Array.isArray(rows)||rows.length>1000||Buffer.byteLength(JSON.stringify(rows))>128*1024)throw Error('Invalid native collection membership response');
+  // Validate the whole result before hydrating any cache object. Current
+  // native membership identity must agree with every known requested row.
+  const seen=new Map();
+  for(const dto of rows){
+    if(!dto||dto.libraryID!==1||dto.historical===true||typeof dto.id!=='string'||!dto.id||typeof dto.membership!=='string'||!dto.membership||
+      typeof dto.path!=='string'||typeof dto.name!=='string'||dto.key!==deterministicKey('collection:'+dto.membership)||
+      dto.numericId!==numericAlias('collection:'+dto.membership)||!members.every(item=>item._data.collections?.includes(dto.id)))throw Error('Invalid native collection membership response');
+    const existing=canonicalCollections.get(dto.id);
+    if(existing&&(!canonicalCollection(existing)||existing.key!==dto.key||existing.collectionID!==dto.numericId||existing._data.membership!==dto.membership))throw Error('Ambiguous collection membership response');
+    for(const raw of [dto.id,dto.path,dto.membership,dto.numericId,dto.key]){
+      const alias=String(raw),prior=seen.get(alias);
+      if(prior!==undefined&&prior!==dto.id)throw Error('Ambiguous collection membership response');
+      seen.set(alias,dto.id);
+      if(collections.has(alias)&&collections.get(alias)!==existing)throw Error('Ambiguous collection membership response');
+    }
+  }
+  if(new Set(rows.map(dto=>dto.id)).size!==rows.length)throw Error('Ambiguous collection membership response');
+  const result=rows.map(cacheCollection);
+  return asIDs?result.map(c=>c.id):result;
+}
 let collectionsHydrated=null;
 const Collections=Object.freeze({
+  getCollectionsContainingItems,
   async getAll(libraryID=1){checkLibrary(libraryID);const rows=(await bridge('collections.list')).map(cacheCollection);collectionsHydrated=rows;return rows;},
   getByLibrary(libraryID=1){checkLibrary(libraryID);if(!collectionsHydrated)throw Error('Collections not loaded; await Collections.getAll()');return [...collectionsHydrated];},
   async getByLibraryAsync(libraryID=1){return Collections.getAll(libraryID);},

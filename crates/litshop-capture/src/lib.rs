@@ -992,6 +992,25 @@ fn capture_with_collection(library: &mut Library, request: CaptureRequest, colle
         ensure!(request.pdf.is_none() || request.metadata.get("provider_pdf_source").and_then(Value::as_str)==Some("owner_selected_file"),
             "provider PDF must be explicitly selected from an ordinary downloaded file; update connector");
     }
+    // This is an owner-selection assertion from the reviewed connector UI,
+    // not evidence that native code fetched or authenticated a publisher.
+    let owner_local_pdf = request.metadata.get("pdf_capture_source").is_some();
+    if owner_local_pdf {
+        ensure!(!manual_provider
+            && request.metadata.get("pdf_capture_source").and_then(Value::as_str)==Some("owner_selected_file")
+            && !request.title.trim().is_empty()
+            && request.metadata.get("title").and_then(Value::as_str)==Some(request.title.as_str())
+            && request.url.as_deref().is_some_and(|url| Url::parse(url).is_ok_and(|u|matches!(u.scheme(),"http"|"https") && !u.path().to_ascii_lowercase().ends_with(".pdf")))
+            && request.pdf.is_some() && request.html.is_none() && request.selection.is_none() && request.resources.is_empty(),
+            "owner-selected PDF requires an ordinary article metadata-only capture and exact PDF bytes");
+        let reviewed=request.url.as_deref().and_then(public_capture_url).context("owner-selected PDF requires reviewed article URL")?;
+        for field in ["URL","url"] {
+            if let Some(value)=request.metadata.get(field) {
+                ensure!(value.as_str().and_then(public_capture_url).as_deref()==Some(reviewed.as_str()),
+                    "owner-selected PDF article URL differs from reviewed bibliographic URL");
+            }
+        }
+    }
     let pdf_bytes=request.pdf.as_ref().map(decode_captured_pdf).transpose()?;
     let pdf_size=pdf_bytes.as_ref().map_or(0,Vec::len);
     ensure!(pdf_size + request.html.as_ref().map_or(0,String::len) <= MAX_TOTAL, "capture input exceeds 64 MiB");
@@ -1006,8 +1025,8 @@ fn capture_with_collection(library: &mut Library, request: CaptureRequest, colle
         for (k, v) in explicit {
             // These access locators belong only to the browser fetch; even a
             // direct authenticated capture request must not persist them as CSL.
-            if matches!(k.to_ascii_lowercase().as_str(), "citation_pdf_url" | "citation_fulltext_pdf_url") {continue;}
-            if manual_provider&&!matches!(k.as_str(),
+            if matches!(k.to_ascii_lowercase().as_str(), "citation_pdf_url" | "citation_fulltext_pdf_url" | "pdf_capture_source" | "lit_pdf_capture_source_v1") {continue;}
+            if (manual_provider||owner_local_pdf)&&!matches!(k.as_str(),
                 "title"|"URL"|"type"|"author"|"DOI"|"ISBN"|"ISSN"|"PMID"|"arXiv"|"volume"|"issue"|"container-title"|"publisher"|"abstract"|"keyword"|"language"|"page"|"date"|"issued"){continue;}
             if !v.is_null()
                 && v.as_str().is_none_or(|s| !s.trim().is_empty())
@@ -1036,7 +1055,7 @@ fn capture_with_collection(library: &mut Library, request: CaptureRequest, colle
     if metadata.get("type").is_none() {
         metadata["type"] = json!("webpage");
     }
-    let raw_url = if manual_provider{request.url.as_deref()}else{
+    let raw_url = if manual_provider||owner_local_pdf{request.url.as_deref()}else{
         metadata.get("URL").and_then(Value::as_str).or(request.url.as_deref())
     };
     let public = if manual_provider {
@@ -1055,6 +1074,9 @@ fn capture_with_collection(library: &mut Library, request: CaptureRequest, colle
         }
     }
     let mut record = csl_record(&metadata)?;
+    if owner_local_pdf {
+        record.metadata.extra.insert("lit_pdf_capture_source_v1".into(),"owner_selected_file_assertion".into());
+    }
     if manual_provider {
         // Provider name and source identity derive from the sanitized URL,
         // not arbitrary metadata supplied by the requesting page.
@@ -2062,7 +2084,7 @@ fn serve_request(
             200,
             json!({"api_version":API_VERSION,"ready":true,
                 "idempotent_capture":scope.is_some(),"capture_scope":scope,"pdf_capture":true,"max_pdf_bytes":MAX_PDF,
-                "provider_capture_review":true,"capture_collection":null}),
+                "provider_capture_review":true,"owner_local_pdf_review":true,"capture_collection":null}),
             cors,
         ))?;
         return Ok(());

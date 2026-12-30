@@ -1210,6 +1210,13 @@ impl SessionManager{
         let e=self.entries.remove(id).unwrap();let _=e.worker.join();Ok(())
     }
     pub fn status(&self,id:&str)->Option<SessionStatus>{self.entries.get(id).map(|e|e.shared.lock().unwrap().status.clone())}
+    /// Exact active-turn wall clock for owner UI. Independent of usage
+    /// events, preserves the observed statistics and final receipt verbatim.
+    pub fn active_turn_elapsed_ms(&self,id:&str,epoch:&str,turn:u64)->Option<u64>{
+        let entry=self.entries.get(id)?;let s=entry.shared.lock().unwrap();
+        if s.status.local_id!=id||s.status.session_epoch!=epoch||s.status.active_turn!=Some(turn){return None}
+        s.turn_observer.as_ref()?.elapsed_for(epoch,turn)
+    }
     pub fn drain_updates(&self,id:&str)->Result<Vec<SessionUpdate>>{
         let e=self.entries.get(id).context("unknown conversation")?;let mut s=e.shared.lock().unwrap();s.update_bytes=0;Ok(s.updates.drain(..).collect())
     }

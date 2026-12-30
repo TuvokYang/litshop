@@ -96,7 +96,8 @@
         "Alpha19 bounded non-executable Zotero saved search receipts preserve ordered conditions, exact source identities and deletion state in organization control; direct saved-search recovery and five existing merge tests passed, along with legacy annotation regression. Zero-unit organization-control and full backup restoration verified; ordinary units alone cannot reconstruct library-level searches.",
         "Alpha20 verified inert Zotero feed state receipts and subscription definition settings with credential-shaped URL/error fields withheld; actual zero-unit org control/backup and standalone owning .lit plus full index recovery, exact source unchanged, no runnable feed/endpoint or scheduled fetch claim. Eight direct migration/organization tests passed before the subsequent import pipeline integration.",
         "Alpha21 modern Zotero annotation position exact typed source receipt, rejects ambiguous duplicate/malformed/invalid UTF-8 geometry without guessing and preserves source. Actual default importer23/23 and explicit pinned PDFium fixture1/1, normalized valid geometry and independent .lit/index restoration exact.",
-        "Alpha21 final Core19/19 + importer23/23 default actual tests verify durable pending import receipt, exact independent content verification, real process interruption/recovery, no-clobber quarantine and explicit current digest review; source bytes and complete standalone indexing preserved. Optional actual earlier modern position PDFium fixture passed; native Windows not verified."
+        "Alpha21 final Core19/19 + importer23/23 default actual tests verify durable pending import receipt, exact independent content verification, real process interruption/recovery, no-clobber quarantine and explicit current digest review; source bytes and complete standalone indexing preserved. Optional actual earlier modern position PDFium fixture passed; native Windows not verified.",
+        "Alpha22 exact Core21/21 import-recovery regressions incl bounded diagnostics and raw receipt SHA/kind plus full verified inventory; stale owner review refuses, prior process interruption and quarantine preserved."
       ]
     },
     {
@@ -136,7 +137,8 @@
         "v88 selected record associated PDF explicit opt-in, exact native capture + independent .lit restore; real installed browser still pending.",
         "v89 selected article PDF interaction precise disabled/unchecked, production handler real native exact restore; installed Chromium blocked by environment, no bypass.",
         "Alpha17 actual native GUI exported both unpacked Chromium/Firefox0.6.1 packages exact10 files each, repeated export no overwrite and source library unchanged. Installed-browser runtime still pending.",
-        "Alpha20 connector 0.6.2 adds CNKI result identity from exact permitted dbcode/filename, same-origin visible article link candidates and explicit owner navigation; actual production-popup host double and real native loopback capture verified one synthetic DOI-less CNKI unit. No hidden provider requests; installed browser, actual publisher websites and automatic authenticated search remain unverified."
+        "Alpha20 connector 0.6.2 adds CNKI result identity from exact permitted dbcode/filename, same-origin visible article link candidates and explicit owner navigation; actual production-popup host double and real native loopback capture verified one synthetic DOI-less CNKI unit. No hidden provider requests; installed browser, actual publisher websites and automatic authenticated search remain unverified.",
+        "Alpha22 Browser connector0.6.3 ordinary owner-selected local PDF workflow, 8/8 real native HTTP loopback and 21 new+67 prior popup/API-double controls; exact collection/DOI/bytes/retry receipt and standalone .lit recovery. Actual installed Chromium/live publishers unverified."
       ]
     },
     {
@@ -203,7 +205,8 @@
         "V104 native Core adaptive sparse collection pages, owned4096/128, exact five sorts/two directions/two pages, 20 paired samples each case quiet P50 median1.980x, P95 median1.779x vs V103 forced route, all20 improved exact output; not global speed.",
         "Alpha19 complete staged authority verification follows durable rename before publishing a clean projection; exact 7/7 native import tests including opaque destination corruption and explicit repaired-byte reopen. A generic index-dirty marker is not a permanent full-payload quarantine.",
         "Alpha20 exact local worker full SHA stage witness Core11/11 and Importer21/21 regressions passed, including supported Linux witness and ordinary fallback, exact root/mount/file tree, drift/cancel/guard rejection, full destination verification before clean projection. Windows uses ordinary complete verification fallback; timing requires independent exact candidate comparison.",
-        "Alpha21 exact native HTTP and final native Linux GUI/CLI no-catalog two-unit recovery rebuilt complete index and searchable titles/notes; all original manifest and attachment hashes exact. Remote recovery did not mutate objects or request writes/deletes."
+        "Alpha21 exact native HTTP and final native Linux GUI/CLI no-catalog two-unit recovery rebuilt complete index and searchable titles/notes; all original manifest and attachment hashes exact. Remote recovery did not mutate objects or request writes/deletes.",
+        "Alpha22 real native loopback capture standalone recovery/index exact; large PDF exact original region/page/literal search on valid >65MiB Linux pinned PDFium, 256MiB verified Unix staging cap, nonUnix prior64MiB limit."
       ]
     },
     {
@@ -253,7 +256,8 @@
         "v90 native GPUI annotation text/comment search and current-page exact navigation; pinned PDFium 10 actual native tests pass, original immutable.",
         "V105 actual pinned PDFium10 and verified source extraction2; real native GUI filtered annotated-page next/prev skip duplicate and unrelated page, current-page only, open card; exact immutable PDF/manifest/annotation resources, CLI verify. Anchor geometry unit-only.",
         "Alpha17 actual original PDF page2 receipt jump and separate selected annotation note with verified unchanged bytes.",
-        "Alpha21 actual pinned Linux PDFium original read_pdf_region tests independently match glyph-center selection, native text, rects and digest across columns; no OCR/reading order guarantee. Scoped ACP/XML tamper and revocation passed."
+        "Alpha21 actual pinned Linux PDFium original read_pdf_region tests independently match glyph-center selection, native text, rects and digest across columns; no OCR/reading order guarantee. Scoped ACP/XML tamper and revocation passed.",
+        "Alpha22 actual native ACP and XML large PDF protocol plus five prior focused source regressions passed. Full-original SHA verifies even unused stream/tamper; exact page/region/find and copy cleanup. Not Windows large PDF runtime or PDFium memory/FFI deadline claim."
       ]
     },
     {
@@ -434,7 +438,8 @@
         "Alpha19 actual native HTTP independent recovery 12/12 incl pausing at committed unit boundary, exact remaining IDs, re-open and retry with no repeated payload GET, encrypted/plaintext 64 MiB+123 chunk recovery, control pack corruption, stale/failed heads and zero remote mutations.",
         "Alpha19 actual Linux recovery GUI pause/resume, persisted one committed/two unprocessed then two restored and one unchanged, no repeated payload GET, no remote write/delete, final CLI reopen exact units/history/tombstone, organization and search.",
         "Alpha20 exact native local history tests3/3 and actual Linux GUI recovery/restart/history browsing passed; new checksum, two genuine legacy reports, malformed receipt, exact unstarted IDs and relative candidate, no inherited catalog authority or remote GET/PUT/DELETE/object mutation during history.",
-        "Alpha21 six actual HTTP/protocol tests, final Linux GUI real 64→8 MiB learned cap with exactly three genuine data 413 and two 12MiB attachments. Retained journal prefix and old immutable generation verified; exact complete Catalog commit and no-catalog recovery, no recovery remote writes/deletes."
+        "Alpha21 six actual HTTP/protocol tests, final Linux GUI real 64→8 MiB learned cap with exactly three genuine data 413 and two 12MiB attachments. Retained journal prefix and old immutable generation verified; exact complete Catalog commit and no-catalog recovery, no recovery remote writes/deletes.",
+        "Alpha22 actual English and Chinese native Linux sync dialogs: real preview Close zero remote changes, safe pause durable plan/no Catalog, reviewed resume completed two units; actual English data413×3 learned8MiB. Real two-device conflicts explicitly chose remote and locally committed revision5 with history and retained candidate, remote Catalog unchanged. Final exact layout and Chinese merge verified."
       ]
     },
     {
@@ -506,7 +511,9 @@
         "V104 durable local manifest-bound review locator, ordinary/control exact revalidation, 128 bounded candidates, no remote changes; candidate may be reused without new copy.",
         "Alpha17 stale derived projection repaired only after authenticated complete remote inventory and unchanged local native physical verification; corrupt index repaired without source or remote mutation.",
         "Alpha19 paused recovery retains verified and unprocessed reports separately, reconciles necessary local index, disables new catalog publication for incomplete reports, and preserves already verified units. Native recovery fixtures passed all twelve independent cases.",
-        "Alpha21 final Core19/19 actual fault injection incl four process-kill boundaries, quarantine crash, same-ID corrupt reappearance, exact verified restore and owner-reviewed new valid authority; ambiguous/malformed preserved, unaffected local units usable, unresolved sync fenced. Native Windows ACL isolation unverified."
+        "Alpha21 final Core19/19 actual fault injection incl four process-kill boundaries, quarantine crash, same-ID corrupt reappearance, exact verified restore and owner-reviewed new valid authority; ambiguous/malformed preserved, unaffected local units usable, unresolved sync fenced. Native Windows ACL isolation unverified.",
+        "Alpha22 exact Core21/21 with explicit full reviewed current authority plus raw receipt digest, bounded owner diagnostics and preserved unknown bytes; actual GUI owner workflow separately validated.",
+        "Alpha22 actual bilingual owned recovery UI confirms exact complete inventory/raw receipt digest, separate acknowledgement and adoption; stale replacement rejected without archive, fresh verified adopt preserved all raw receipt bytes and unit/source hashes, index2 and independent CLI verification. Native Windows not tested."
       ]
     },
     {
@@ -552,7 +559,8 @@
         "v91 exact scoped parent item async TS/XPI compatible query, annotation parent version checks and owned Node 43/0 including private/forged/stale denied.",
         "v92 scoped native canonical Zotero key lookup and exact revision, owned TS/XPI actual45/0 and forged/private/stale denial.",
         "Alpha17 actual owned TS/XPI fixture8/8 includes canonical collection identity and live membership/cache revocation; strict third-party sandbox still unavailable.",
-        "Alpha21 fourteen actual owned TS/XPI/compat tests for scope-bound canonical Zotero.URI parent/child identity, synchronous cache checks, foreign/remove/tombstone refusal. Host strict third-party sandbox refused and no unsafe fallback; full Gecko compatibility not claimed."
+        "Alpha21 fourteen actual owned TS/XPI/compat tests for scope-bound canonical Zotero.URI parent/child identity, synchronous cache checks, foreign/remove/tombstone refusal. Host strict third-party sandbox refused and no unsafe fallback; full Gecko compatibility not claimed.",
+        "Alpha22 18/18 actual owned TS/XPI native compatibility using prior exact Core with unchanged relevant interfaces; exact READ-scoped all-item direct collection intersection, stale/org/foreign/child/tombstone refusal. Strict third-party containment denied no fallback."
       ]
     },
     {
@@ -619,7 +627,8 @@
         "Alpha16 actual Native/XML Queue and workflow tools completion/question/phase with abrupt crash recovery/no stale replay, task DAG, exact private usage/history. Alpha17 47 opt-in catalog entries, real local HTTP7/7 and native/XML8/8 selected-browser handoff/identifier. Installed browser, real external provider and MXC containment pending.",
         "Alpha19 adds independently enabled inspect_study_task_dependencies (49 native tool entries). Exact direct tests 10/10 including verified SQLite dependency closure, stale fences, 4096-node bounded traversal, scoped Native ACP stdio and strict XML. No scheduler mutation or scientific validity claim.",
         "Alpha20 50th independent default-off verify_evidence_note source receipt tool passed actual strict native ACP/XML scope and authorization (including selected-only exact target/foreign ID fence, explicit whole, collection removal, attachment grant/byte corruption/restore, deletion, edit and revoke), Core4/4, Plugin21/21 including cursor/wire/legacy ceiling and registry/child5. No geometry or scientific-validity claim.",
-        "Alpha21 51 native scoped tools incl actual pinned PDF region Native ACP/XML, and exact append-only TODO history GUI pagination, timestamps, reasons, task isolation, owner rename/invalidation and reopen. Controlled fixture includes 3 prior real TODO events; synthetic cycles are not actual model runs."
+        "Alpha21 51 native scoped tools incl actual pinned PDF region Native ACP/XML, and exact append-only TODO history GUI pagination, timestamps, reasons, task isolation, owner rename/invalidation and reopen. Controlled fixture includes 3 prior real TODO events; synthetic cycles are not actual model runs.",
+        "Alpha22 51 native tools retained, four existing PDF tools extended on supported Unix. Actual research graph retry/pending-cancel no stale metrics; silent local ACP elapsed1.48→6.08s, no invented usage, exact terminal receipt, current TODO card fits and history preserved. Candidate Research121/0/3 optional, direct elapsed5/5; external model and unavailable peak/round values not claimed."
       ]
     },
     {
@@ -698,7 +707,8 @@
         "Alpha16 actual shared task and artifact dock, width adaptation and durable archive. Alpha17 real annotation note and browser package export modal. Native Windows remains unverified.",
         "Alpha19 actual Linux archived task timeline opened exact immutable per-turn receipt, real UTC timestamps and telemetry; switching tasks and restart kept independent state, missing receipt remained explicitly unavailable and restored receipt matched exact saved values.",
         "Alpha20 actual Linux task history on 41 scoped archived turns (40 controlled synthetic and one real ACP receipt) verified virtualized older pagination, exact preserved visible-turn anchor, oldest/latest, backdated explicit refresh, task isolation, restart and full 12k+ detail beyond 8KiB preview. Original82 archive/telemetry hashes unchanged. Continuous live multi-prompt GUI not exercised.",
-        "Alpha21 final normal Linux build and actual native GUI WebDAV adaptation/report and owned TODO history windows accepted. Isolated full GUI regression167/0/2 optional ignored. Physical Windows acceptance remains open."
+        "Alpha21 final normal Linux build and actual native GUI WebDAV adaptation/report and owned TODO history windows accepted. Isolated full GUI regression167/0/2 optional ignored. Physical Windows acceptance remains open.",
+        "Alpha22 final locked Linux GUI/CLI, native task graph and silent clock, bilingual recovery and sync owner-window/close/retry/merge actual GUI/CLI evidence; final exact conflict row spacing verified, isolated full GUI172/0/2 optional ignored. Native Windows desktop remains open."
       ]
     },
     {
@@ -793,7 +803,9 @@
         "Alpha20 final isolated Linux GUI166/0/2 optional ignored; same-source controlled warmed import wall-time reduction with exact original files, manifest and pack history, notes and index/search parity. Logs and corpora retained outside source; no 10x end-to-end or native Windows performance claim.",
         "Alpha20 final Windows GNU x64 locked cross-build (reduced optimization for resource-bounded verification) and independent pinned PDFium/MPV and PE manifest/subsystem checks passed. Physical Windows desktop startup and performance remain separate gates.",
         "Alpha21 final Linux locked build and isolated serial GUI167/0/2 optional ignored; exact Core19, importer23 default, native PDF region and previously actual PDFium annotation, scoped owned TS/XPI tests14, six actual HTTP protocols, final GUI/CLI remote recovery and TODO history. No new benchmark, native Windows or stable global10x claim.",
-        "Alpha21 final Windows GNU x64 locked cross-build with reduced optimization passed, independent pinned PDFium/MPV DLLs and PE GUI2/CLI3 Common Controls manifest verified. Physical Windows execution and optimized performance remain unverified."
+        "Alpha21 final Windows GNU x64 locked cross-build with reduced optimization passed, independent pinned PDFium/MPV DLLs and PE GUI2/CLI3 Common Controls manifest verified. Physical Windows execution and optimized performance remain unverified.",
+        "Alpha22 actual final Linux locked CLI/GUI build and final isolated GUI172/0/2 optional ignored; candidate Research121/0/3 optional and new elapsed telemetry5/5, Core21, Capture8, owned plugin18, PDF six actual. No new benchmark or stable tenfold claim; physical Windows remains unverified.",
+        "Alpha22 final Windows GNU x64 locked cross-build reduced optimization, independently verified PDFium/MPV runtime bytes and GUI2/CLI3 Common Controls v6 manifest. Native Windows execution and optimized performance remain unverified."
       ]
     }
   ]

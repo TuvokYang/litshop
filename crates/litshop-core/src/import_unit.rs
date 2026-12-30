@@ -1191,6 +1191,58 @@ mod tests {
         Ok(())
     }
 
+    #[test]
+    fn owner_exact_import_review_binds_receipt_and_current_inventory() -> Result<()>{
+        let td=tempfile::tempdir()?;
+        let (root,id,other,_)=crash_fixture(td.path(),"import_authority_renamed")?;
+        let txn=root.join("recovery/import-verification").join(&id);
+        fs::write(txn.join("pending.json"),b"first malformed marker with private detail")?;
+        let mut lib=Library::open(&root)?;
+        let summary=lib.import_recovery_summary()?;
+        let row=summary.items.iter().find(|row|row.unit_id==id).context("missing recovery row")?;
+        assert_eq!(row.state,ImportRecoveryState::Malformed);
+        assert!(row.current_present&&row.current_safe&&row.can_review_current);
+        assert!(!serde_json::to_string(&summary)?.contains("private detail"));
+        let review=lib.review_pending_import(&id)?;
+        assert_eq!(review.receipt_kind,ImportRecoveryReceiptKind::Pending);
+        fs::write(txn.join("pending.json"),b"replacement malformed marker")?;
+        assert!(lib.accept_import_recovery_review(&review).is_err());
+        assert_eq!(fs::read(txn.join("pending.json"))?,b"replacement malformed marker");
+        assert_eq!(lib.load(&other)?.title,"other healthy authority");
+        let fresh=lib.review_pending_import(&id)?;
+        assert_eq!(fresh.inventory_sha256,review.inventory_sha256);
+        assert_ne!(fresh.receipt_sha256,review.receipt_sha256);
+        assert_eq!(lib.accept_import_recovery_review(&fresh)?,fresh);
+        assert_eq!(fs::read(txn.join("owner-verified.json"))?,b"replacement malformed marker");
+        assert!(lib.import_recovery_summary()?.items.is_empty());
+        assert_eq!(lib.list_unit_ids()?.len(),2);
+        Ok(())
+    }
+
+    #[test]
+    fn import_recovery_diagnostics_are_bounded_and_never_expose_raw_receipts() -> Result<()>{
+        let td=tempfile::tempdir()?;
+        let lib=Library::open(td.path().join("lib"))?;
+        let journal=lib.root().join("recovery/import-verification");
+        fs::create_dir_all(&journal)?;
+        for _ in 0..300{
+            let txn=journal.join(Uuid::new_v4().to_string());
+            fs::create_dir(&txn)?;
+            fs::write(txn.join("pending.json"),b"untrusted path /private/source and credential-like data")?;
+        }
+        fs::write(journal.join("unrecognized-name"),b"untrusted content")?;
+        let summary=lib.import_recovery_summary()?;
+        assert_eq!(summary.items.len(),256);
+        assert_eq!(summary.scanned,301);
+        assert_eq!(summary.unrecognized,1);
+        assert!(summary.truncated);
+        assert!(!summary.unsafe_journal);
+        assert!(summary.items.iter().all(|row|row.state==ImportRecoveryState::Malformed&&!row.current_present&&!row.can_review_current));
+        let raw=serde_json::to_string(&summary)?;
+        assert!(!raw.contains("/private/source")&&!raw.contains("credential")&&!raw.contains("unrecognized-name"));
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn pending_import_symlink_receipt_is_never_followed_or_archived() -> Result<()>{
@@ -1213,6 +1265,10 @@ mod tests {
         assert_eq!(fs::read(&victim)?,b"external unrelated evidence");
         assert!(fs::symlink_metadata(&pending)?.file_type().is_symlink());
         assert!(!txn.join("owner-verified.json").exists());
+        let summary=lib.import_recovery_summary()?;
+        let entry=summary.items.iter().find(|entry|entry.unit_id==id).context("missing unsafe receipt")?;
+        assert_eq!(entry.state,ImportRecoveryState::Unsafe);
+        assert!(!entry.can_review_current);
         Ok(())
     }
 

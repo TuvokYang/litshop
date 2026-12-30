@@ -296,5 +296,13 @@
   "browserNavDenied": {"message": "Navigation request denied."},
   "providerOpenArticleButton": {"message": "Open"},
   "providerArticleOpened": {"message": "Article opened. Review it in the browser, then save from its page."},
-  "providerLinkHint": {"message": "Select a visible article link, then Open. Nothing is saved yet."}
+  "providerLinkHint": {"message": "Select a visible article link, then Open. Nothing is saved yet."},
+  "localFileButton": {"message": "File"},
+  "localFileUpdate": {"message": "Update the connector before selecting a file."},
+  "localFileArticle": {"message": "Open the intended ordinary article page."},
+  "localFileChanged": {"message": "Article or destination changed. Preview again."},
+  "localFileNewUnit": {"message": "New record. Existing records unchanged."},
+  "localFileReview": {"message": "Review fields, select a downloaded PDF, then save."},
+  "localFileRequired": {"message": "Select a downloaded PDF."},
+  "localFileNotSent": {"message": "Capture not sent. Check or discard the retry record."}
 }
