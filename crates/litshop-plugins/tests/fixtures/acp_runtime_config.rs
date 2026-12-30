@@ -251,10 +251,13 @@ fn queue_lifecycle(){
                 prompts+=1;assert!(prompts<=2);
                 assert_eq!(p["sessionId"],"queue-lifecycle");
                 let text=p["prompt"][0]["text"].as_str().unwrap();
-                assert_eq!(text,if prompts==1{"first lifecycle"}else{"queued lifecycle"});
+                let blocked=text=="blocked lifecycle";let absent=text=="no report";
+                assert!(blocked||absent||text==if prompts==1{"first lifecycle"}else{"queued lifecycle"});
                 let turn=p["_meta"]["litshop.researchTools"]["turnId"].as_str().unwrap();
                 thread::sleep(Duration::from_millis(250));
-                emit(json!({"jsonrpc":"2.0","id":"owned-complete","method":"_litshop/research/call","params":{"sessionId":"queue-lifecycle","turnId":turn,"callId":format!("complete-{prompts}"),"name":"complete","arguments":{"outcome":"completed","report":"fixture report","checklist":[{"item":"review","done":true}],"dependencies":[]}}}));
+                if absent{emit(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}));continue;}
+                let outcome=if blocked{"blocked"}else{"completed"};
+                emit(json!({"jsonrpc":"2.0","id":"owned-complete","method":"_litshop/research/call","params":{"sessionId":"queue-lifecycle","turnId":turn,"callId":format!("complete-{prompts}"),"name":"complete","arguments":{"outcome":outcome,"report":"fixture report","checklist":[{"item":"review","done":true}],"dependencies":[]}}}));
                 let r:Value=serde_json::from_str(&lines.next().unwrap().unwrap()).unwrap();
                 assert_eq!(r["result"]["value"],json!({"report_recorded":true,"terminal":true,"success_verified":false}));
                 emit(json!({"jsonrpc":"2.0","id":"post-complete","method":"_litshop/research/list","params":{"sessionId":"queue-lifecycle","turnId":turn}}));

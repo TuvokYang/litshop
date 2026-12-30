@@ -202,3 +202,19 @@ fn close(m:&mut SessionManager,id:&str){
  assert_ne!(scratches[0],scratches[1]);close(&mut m,"a");assert!(!scratches[0].exists()&&scratches[1].exists());
  close(&mut m,"b");assert!(!scratches[1].exists());
 }
+
+#[test]fn native_normal_stop_without_successful_required_report_cannot_advance_queue(){
+ use litshop_plugins::acp::{AcpNativeTools,AcpSessionSetup};
+ for (id,request) in [("absent","no report"),("blocked","blocked lifecycle")]{
+     let root=tempfile::tempdir().unwrap();let mut m=SessionManager::new();let scope=QueueScope::default();
+     let mut profile=profile();profile.args=vec!["--queue-lifecycle".into()];
+     let native=AcpNativeTools::new_guarded(vec![litshop_plugins::lifecycle_wire::definition("complete").unwrap()],
+       |_,_,current|{assert!(current());Ok(serde_json::json!({"report_recorded":true,"terminal":true,"success_verified":false}))}).unwrap();
+     m.open_new_with_setup(id.into(),profile.review().unwrap(),vec![],AcpSessionSetup::new(Some(native),None).unwrap(),true,|_|None).unwrap();
+     wait(&m,id,|s|s.phase==SessionPhase::Ready);m.configure_queue(id,&root.path().join("queues"),scope.clone()).unwrap();
+     let t=m.send(id,request.into(),true).unwrap();m.enqueue_after(id,t,"never sent".into(),"next".into(),true).unwrap();complete(&m,id,t);
+     assert_eq!(m.last_turn(id).unwrap().result.stop_reason,"end_turn");
+     assert!(!m.can_dispatch_after(id,t));assert!(m.queue_status(id).unwrap().paused);
+     assert!(m.dispatch_queued_after(id,t,&scope).unwrap().is_none());close(&mut m,id);
+ }
+}
