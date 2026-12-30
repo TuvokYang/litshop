@@ -250,10 +250,12 @@ impl LoopMachine {
         vec![LoopEffect::PauseQueue,LoopEffect::StopWorker]
     }
     fn checked_review_deadline(&self,now:Instant)->Instant{(now+self.policy.review_timeout).min(self.deadline)}
-    fn budget_call(&mut self,call:&XmlToolCall,bytes:usize)->bool{
-        if !ident(&call.id,64)||!self.binding.allowed_tools.contains(&call.name)||!call.arguments.is_object()
-            ||self.calls>=self.policy.max_tool_calls||self.seen.contains(&call.id)||!self.add_bytes(bytes){return false;}
-        self.calls+=1;self.seen.insert(call.id.clone());true
+    fn budget_call(&mut self,call:&XmlToolCall,bytes:usize)->std::result::Result<(),TerminalReason>{
+        if !ident(&call.id,64)||!self.binding.allowed_tools.contains(&call.name)||!call.arguments.is_object()||self.seen.contains(&call.id){
+            return Err(TerminalReason::Denied);
+        }
+        if self.calls>=self.policy.max_tool_calls||!self.add_bytes(bytes){return Err(TerminalReason::BudgetExceeded);}
+        self.calls+=1;self.seen.insert(call.id.clone());Ok(())
     }
     fn begin_provider(&mut self,turn:u64,digest:String,input_bytes:usize,continuation:Option<String>)->Vec<LoopEffect>{
         self.state.invalidate();
@@ -316,9 +318,8 @@ impl LoopMachine {
                 let State::Provider(p)=&self.state else{return Err(anyhow!("No active provider turn"));};
                 ensure!(p.turn==turn&&p.permit.claimed()&&p.native.is_none()&&self.report.is_none()&&!self.local_reference_committed,"Native call outside current turn");
                 let bytes=serde_json::to_vec(&call.arguments)?.len();
-                if bytes>512*1024||!self.budget_call(&call,bytes){
-                    return Ok(self.stop(TerminalReason::BudgetExceeded));
-                }
+                if bytes>512*1024{return Ok(self.stop(TerminalReason::BudgetExceeded));}
+                if let Err(reason)=self.budget_call(&call,bytes){return Ok(self.stop(reason));}
                 let permit=self.permit(turn,self.deadline,Some(tool_digest(&call)?));
                 let State::Provider(p)=&mut self.state else{unreachable!()};
                 p.native=Some(NativePending{call:call.clone(),permit:permit.clone(),reply:false});
@@ -392,7 +393,13 @@ impl LoopMachine {
     }
     fn provider_finished(&mut self,turn:u64,result:ProviderEnd,now:Instant)->Result<Vec<LoopEffect>>{
         let State::Provider(p)=&self.state else{return Err(anyhow!("No current provider turn"));};
-        ensure!(p.turn==turn&&p.permit.claimed()&&p.native.is_none(),"Provider terminal does not match completed effects");
+        ensure!(p.turn==turn&&p.permit.claimed(),"Provider terminal does not match current turn");
+        if p.native.is_some(){
+            // An actual provider failure/early end while a native effect is
+            // unresolved must not strand the logical attempt or count normal
+            // completion. Stop and await the owned effect/worker receipt.
+            return Ok(self.stop(TerminalReason::Interrupted));
+        }
         p.permit.invalidate();
         match result {
             ProviderEnd::EndTurn{text,truncated}=>{
@@ -402,7 +409,7 @@ impl LoopMachine {
                     let allowed=self.binding.allowed_tools.iter().map(String::as_str).collect::<Vec<_>>();
                     match research_xml::parse_tool_call(&text,&allowed){
                         Ok(Some(call))=>{
-                            if !self.budget_call(&call,0){return Ok(self.finish(TerminalReason::BudgetExceeded));}
+                            if let Err(reason)=self.budget_call(&call,0){return Ok(self.finish(reason));}
                             let ticket=self.ticket(turn);let deadline=self.checked_review_deadline(now);
                             self.state=State::ToolReview(PendingReview{ticket:ticket.clone(),call:call.clone(),deadline});
                             return Ok(vec![LoopEffect::ReviewXmlTool{ticket,call}]);
@@ -604,6 +611,29 @@ mod tests {
         let t=m.terminal().unwrap();assert_eq!(t.reason,TerminalReason::LocalReferenceCommitted);assert!(!t.queue_may_advance&&!t.provider_end_turn_verified);
     }
     #[test]
+    fn native_call_budget_and_early_provider_end_require_stop_ack(){
+        let policy=LoopPolicy{max_tool_calls:1,..LoopPolicy::default()};
+        let (mut m,n)=machine(LoopProtocol::Native,&["get_item"],policy);
+        start(&mut m,n,StartOrigin::OwnerReviewed);
+        let permit=native_call(&mut m,n,call("get_item","one",json!({"id":"fixture"})),ToolResult::Returned(json!({"ok":true})));
+        event(&mut m,n,LoopEvent::NativeReplyAcknowledged{ticket:permit.token().clone()});
+        let effects=event(&mut m,n,LoopEvent::NativeTool{turn:1,call:call("get_item","two",json!({"id":"fixture"}))});
+        assert!(effects.iter().any(|e|matches!(e,LoopEffect::StopWorker)));
+        assert!(m.terminal().is_none());event(&mut m,n,LoopEvent::StopAcknowledged{uncertain:false});
+        assert_eq!(m.terminal().unwrap().reason,TerminalReason::BudgetExceeded);
+
+        let (mut m,n)=machine(LoopProtocol::Native,&["get_item"],LoopPolicy::default());
+        start(&mut m,n,StartOrigin::OwnerReviewed);
+        let mut effects=event(&mut m,n,LoopEvent::NativeTool{turn:1,call:call("get_item","one",json!({"id":"fixture"}))});
+        let LoopEffect::PermitNativeTool{permit,call}=effects.remove(0)else{panic!()};
+        permit.claim_tool(&call).unwrap();
+        let effects=provider(&mut m,n,1,"premature end".into());
+        assert!(effects.iter().any(|e|matches!(e,LoopEffect::StopWorker)));
+        assert!(!permit.guard_current()&&m.terminal().is_none());
+        event(&mut m,n,LoopEvent::StopAcknowledged{uncertain:true});
+        assert_eq!(m.terminal().unwrap().reason,TerminalReason::Interrupted);
+    }
+    #[test]
     fn duplicate_tool_and_embedded_markup_fail_closed(){
         let (mut m,n)=machine(LoopProtocol::Xml,&["get_item"],LoopPolicy::default());
         start(&mut m,n,StartOrigin::OwnerReviewed);
@@ -614,6 +644,6 @@ mod tests {
         let mut effects=event(&mut m,n,LoopEvent::DecideXmlDisclosure{ticket,approved:true,next_turn:2});
         let LoopEffect::DispatchProvider{permit,..}=effects.remove(0)else{panic!()};permit.claim_payload(wire.as_bytes()).unwrap();
         provider(&mut m,n,2,xml_call("call1","get_item",&json!({"id":"fixture"})));
-        assert_eq!(m.terminal().unwrap().reason,TerminalReason::BudgetExceeded);
+        assert_eq!(m.terminal().unwrap().reason,TerminalReason::Denied);
     }
 }
