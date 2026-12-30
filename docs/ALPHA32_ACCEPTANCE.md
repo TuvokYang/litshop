@@ -14,6 +14,7 @@ Validated production source: `0a08074837b8b0560df67276235e4516b868f63c`. This is
 | Gate | Result |
 |---|---|
 | Linux native GUI unit/regression suite | 226 passed, 0 failed, 3 ignored; two-character compact-label invariant repaired and re-run |
+| Native RPC crate, actual daemon subprocess and journal/progress/stdio tests | 10 passed, 0 failed, 1 optional fixture generator ignored; final Linux daemon SHA-256 `a9cc07ec105e1f738fdcff00f5ea75b5bf687f58aa50c38213a5ddbf196d9440` |
 | Shared Webview production component tests | 15 passed |
 | Actual localhost browser bridge and hot reload tests | 4 passed; real persisted projections, CSS/JS atomic update, invalid compilation leaves previous assets, issued task selection survives |
 | VS Code Node suite | 45 passed, 5 optional fixture tests skipped in this combined invocation; previously exercised real IPC metadata, recovery and progress independently |
