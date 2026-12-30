@@ -43,6 +43,7 @@ mod stable_organization;
 mod recovery_history_ui;
 mod import_recovery_ui;
 mod sync_dialog_ui;
+mod sync_preview_text;
 mod sync_recovery_ui;
 mod maintenance_ui;
 mod trash_ui;

@@ -32,6 +32,7 @@ pub(crate) struct SyncDialogState {
     failure: Option<Failure>,
     error_detail: Option<String>,
     details_open: bool,
+    pub(super) preview_details_open: bool,
 }
 impl SyncDialogState {
     fn owns(&self, control: &jobs::Control) -> bool {
@@ -106,6 +107,7 @@ impl Workbench {
     /// The Core's durable transaction and retained candidate files are untouched.
     pub(super) fn discard_sync_preview_authority(&mut self) {
         self.services.sync_preview = None;
+        self.services.sync_dialog.preview_details_open = false;
         self.services.sync_binding = None;
         self.services.pending_abandon = None;
         self.services.merged_approvals.clear();
@@ -193,6 +195,39 @@ impl Workbench {
         state.progress = None;
         state.failure = Some(Failure::Worker);
         self.discard_sync_preview_authority();
+    }
+    fn sync_diagnostic_detail(&self, detail: &str, cx: &mut Context<Self>) -> Div {
+        use crate::services_ui::pref_button;
+        let open = self.services.sync_dialog.details_open;
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div().flex().child(
+                    pref_button(
+                        "sync-diagnostic-details",
+                        i18n::action(if open {
+                            "sync.dialog.hide"
+                        } else {
+                            "sync.dialog.details"
+                        }),
+                    )
+                    .on_click(cx.listener(|this, _, _, cx| {
+                        this.services.sync_dialog.details_open =
+                            !this.services.sync_dialog.details_open;
+                        cx.notify();
+                    })),
+                ),
+            )
+            .children(open.then(|| {
+                div()
+                    .id("sync-diagnostic-raw")
+                    .max_h(px(120.))
+                    .overflow_y_scroll()
+                    .text_sm()
+                    .child(crate::display_untrusted(detail, 2048))
+            }))
     }
     pub(super) fn render_sync_dialog(&self, cx: &mut Context<Self>) -> Div {
         use crate::services_ui::pref_button;
@@ -325,8 +360,11 @@ impl Workbench {
                         .children(
                             state
                                 .error_detail
-                                .as_ref()
-                                .map(|detail| muted(crate::display_untrusted(detail, 500))),
+                                .as_deref()
+                                .or_else(|| {
+                                    (!self.status.is_empty()).then_some(self.status.as_str())
+                                })
+                                .map(|detail| self.sync_diagnostic_detail(detail, cx)),
                         ),
                 );
             }
@@ -462,7 +500,7 @@ impl Workbench {
                 content = content.child(
                     card()
                         .child(heading(i18n::text("sync.dialog.request-denied")))
-                        .child(muted(crate::display_untrusted(&self.status, 500))),
+                        .child(self.sync_diagnostic_detail(&self.status, cx)),
                 );
             } else if self.services.sync_preview.is_none()
                 && self.services.last_local_merge.is_none()

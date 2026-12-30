@@ -152,6 +152,22 @@ class Item {
     if(existing&&(existing._dirty.size||existing._saving))throw Error('Parent has pending local changes');
     return materialize(dto);
   }
+  isTopLevelItem(){return cachedTopLevel(this)===this;}
+  get topLevelItem(){return cachedTopLevel(this);}
+  async getTopLevelItemAsync(){
+    const request=topLevelRequest(this);
+    const before=objects.get(request.expectedRoot);
+    if(before&&(!canonicalUriItem(before)||!before.isRegularItem()||before.version!==request.expectedRevision))throw Error('Root cache has changed or pending edits');
+    const dto=await bridge('items.topLevel',request);
+    if(JSON.stringify(topLevelRequest(this))!==JSON.stringify(request))throw Error('Item changed during top-level lookup');
+    const root=objects.get(request.expectedRoot),seed='item:'+request.expectedRoot;
+    if(dto?.nativeID!==request.expectedRoot||dto.id!==request.expectedRoot||dto.kind!=='item'||dto.libraryID!==1||
+      dto.revision!==request.expectedRevision||dto.key!==deterministicKey(seed)||dto.numericId!==numericAlias(seed)||
+      Buffer.byteLength(JSON.stringify(dto))>512*1024||before!==root||
+      root&&(!canonicalUriItem(root)||root.version!==request.expectedRevision||!root.isRegularItem())||
+      [dto.nativeID,dto.key,String(dto.numericId)].some(k=>aliases.has(k)&&aliases.get(k)!==root))throw Error('Invalid or changed root snapshot');
+    return materialize(dto);
+  }
   get firstCreator(){return Items.getFirstCreatorFromData(this.itemTypeID,this.getCreatorsJSON());}
   setType(type){this.setField("itemType",typeName(type));}
   get parentID(){return legacy?this._data.parentNumericId:this._data.parentNativeID;}
@@ -815,7 +831,41 @@ async function queryItemKey(libraryID,key,expectedRevision){
   if(alias===null||(alias&&alias!==existing)||(before&&before!==existing)||(existing&&(existing._dirty.size||existing._saving||existing.version>dto.revision||existing.key!==key)))throw Error('Item key changed or has pending local changes');
   return materialize(dto);
 }
+// Cached synchronous ancestry never guesses unhydrated or stale identities.
+// The separate asynchronous method proves the complete chain in one native read.
+function topLevelRequest(item){
+  const uri=canonicalUriItem(item), parsed=parseItemURI(uri);
+  if(!parsed||item._data.annotationStale===true)throw Error('Top-level lookup requires a clean saved canonical item');
+  const {id,unit,kind}=parsed,version=item.version;
+  const parent=kind==='item'?null:item._data.parentNativeID;
+  const attachmentVersion=['attachment','annotation'].includes(kind)?item._data.attachmentVersion:null;
+  if(kind==='item'&&(!item.isRegularItem()||item._data.parentNativeID)||
+    ['note','attachment'].includes(kind)&&parent!==unit||
+    kind==='annotation'&&(!localUuid.test(parent)||parent===id||parent===unit)||
+    attachmentVersion!==null&&(!Number.isSafeInteger(attachmentVersion)||attachmentVersion<1))throw Error('Invalid native ancestry');
+  return {id,expectedRevision:version,expectedRoot:unit,expectedParent:parent,attachmentVersion};
+}
+function cachedTopLevel(item){
+  const req=topLevelRequest(item),root=objects.get(req.expectedRoot);
+  if(!root||!canonicalUriItem(root)||!root.isRegularItem()||root.version!==req.expectedRevision)throw Error('Root not hydrated at exact revision; await getTopLevelItemAsync');
+  if(root===item)return root;
+  const rows=item.isNote()?root._data.notes:root._data.attachments;
+  const childId=item.isAnnotation()?req.expectedParent:req.id;
+  if(!Array.isArray(rows)||rows.filter(row=>row.nativeID===childId).length!==1)throw Error('Current child not found in cached root');
+  if(item.isAnnotation()){
+    const att=objects.get(childId);
+    if(!att||!canonicalUriItem(att)||!att.isAttachment()||att.version!==req.expectedRevision||
+      att._data.parentNativeID!==req.expectedRoot||att._data.attachmentVersion!==req.attachmentVersion||rows.find(row=>row.nativeID===childId).attachmentVersion!==req.attachmentVersion)throw Error('Annotation attachment not hydrated at exact version');
+  }else if(item.isAttachment()&&rows.find(row=>row.nativeID===childId).attachmentVersion!==req.attachmentVersion)throw Error('Attachment snapshot changed');
+  return root;
+}
+function topLevelInputs(items){
+  if(!Array.isArray(items)||items.length>128)throw Error('Top-level lookup requires up to 128 items');
+  return items.map(item=>({item,root:cachedTopLevel(item)}));
+}
 const Items=Object.freeze({
+  getTopLevel(items){return [...new Set(topLevelInputs(items).map(row=>row.root))];},
+  keepTopLevel(items){const rows=topLevelInputs(items),selected=new Set(rows.map(row=>row.item));return rows.filter(row=>row.item===row.root||!selected.has(row.root)).map(row=>row.item);},
   get(id){return Array.isArray(id)?id.map(cached):cached(id);},
   async getAsync(id){if(Array.isArray(id)){if(id.length>1000)throw Error('Item fetch budget exceeded');const out=[];for(const x of id)out.push(await Items.getAsync(x));return out;}return materialize(await bridge('items.get',{id}));},
   async getByLibraryAndKeyAsync(libraryID,key){return queryItemKey(libraryID,key,null);},

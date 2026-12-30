@@ -108,6 +108,20 @@ pub(super) enum AgentRoleOp{
     Retire{id:String},
 }
 impl ProjectUi {
+    /// Identity matching for presentation only. Generation changes do not
+    /// move an old conversation to another project or renew its grants.
+    pub(super) fn contains_sidebar_project(&self,binding:&project_review::ProjectBinding)->bool{
+        self.sidebar_project_index(binding).is_some()
+    }
+    fn sidebar_project_index(&self,binding:&project_review::ProjectBinding)->Option<usize>{
+        self.rows.iter().position(|r|r.root==binding.root&&r.id==binding.id)
+    }
+    pub(super) fn reveal_sidebar_project(&mut self,binding:&project_review::ProjectBinding){
+        if let Some(index)=self.sidebar_project_index(binding){
+            self.expanded_projects.insert(binding.root.clone());
+            self.project_page=index/PROJECTS_PAGE;
+        }
+    }
     pub(super) fn is_open(&self) -> bool {
         self.open
     }
@@ -838,9 +852,8 @@ impl AgentWindow {
             .children((!state.rows.is_empty()).then(||
                 div()
                     .id("study-project-list")
-                    .max_h(px(320.))
+                    .flex_shrink_0()
                     .min_h_0()
-                    .overflow_y_scroll()
                     .flex()
                     .flex_col()
                     .gap_1()
@@ -858,13 +871,14 @@ impl AgentWindow {
                                 let root_graph=root.clone();
                                 let active=state.open && state.current.as_ref().is_some_and(|p|p.root==row.root);
                                 let expanded=state.expanded_projects.contains(&root);
+                                let folded_conversation=!expanded&&!state.open&&self.conversations.get(&self.active).and_then(|c|c.sidebar_project()).is_some_and(|b|b.root==row.root&&b.id==row.id);
                                 let graph=state.graph_project.as_ref()==Some(&root);
                                 let data=self.project_dashboard(row);
                                 let title=approval_visible(&row.name);
                                 let tip:SharedString=format!("{}\n{}",title,row.id).into();
-                                div().flex().flex_col().gap_1()
+                                div().flex_shrink_0().flex().flex_col().gap_1()
                                     .child(div().flex().items_center().gap_1().rounded_md()
-                                        .when(active,|d|d.bg(rgb(0xE6E7E9)))
+                                        .when(active||folded_conversation,|d|d.bg(rgb(0xE6E7E9)))
                                         .child(compact(true,("study-tree-toggle",index),if expanded{"chevron-down"}else{"chevron-right"},"study.projects")
                                             .on_click(cx.listener(move|this,_,_,cx|{
                                                 if !this.project_ui.expanded_projects.remove(&root_toggle){this.project_ui.expanded_projects.insert(root_toggle.clone());}
@@ -912,7 +926,7 @@ impl AgentWindow {
                                                     if r.is_ok(){this.project_ui.open=true;this.project_ui.selected_tree_task=Some(task_id.clone());this.project_ui.open_task_requested=true;}
                                                     this.project_ui.report(r);cx.notify();
                                                 }))
-                                        }))
+                                        })).child(self.render_conversation_rows(Some((&root,&row.id)),cx))
                                     }))
                             }),
                     ),
@@ -1757,6 +1771,27 @@ mod tests {
         TurnStatistics{tokens:litshop_plugins::agent_telemetry::CanonicalTokens{write:Some(value),..Default::default()},
             token_basis:TokenBasis::ObservedModelCalls,observed_model_calls:1,tools:ToolObservation::default(),elapsed_ms:1000,
             average_tps:Some(value as f64),max_tps:None,rpm:None,cache_hit_percent:None}
+    }
+    #[test]
+    fn sidebar_parent_requires_exact_uuid_and_root_not_mutable_name_or_generation(){
+        let mut state=ProjectUi::default();
+        let mk=|i:usize|ProjectRow{root:PathBuf::from(format!("project-{i}")),name:format!("Study {i}"),id:format!("uuid-{i}"),dashboard:None,statistics:BTreeMap::new()};
+        state.rows=(0..=PROJECTS_PAGE).map(mk).collect();
+        let r=state.rows.last().unwrap();
+        let original=project_review::ProjectBinding{root:r.root.clone(),id:r.id.clone(),generation:1,name:"Old title".into()};
+        let wrong_root=project_review::ProjectBinding{root:"wrong".into(),..original.clone()};
+        let wrong_id=project_review::ProjectBinding{id:"wrong".into(),..original.clone()};
+        assert!(!state.contains_sidebar_project(&wrong_root));
+        assert!(!state.contains_sidebar_project(&wrong_id));
+        assert!(state.contains_sidebar_project(&original));
+        state.reveal_sidebar_project(&original);
+        assert_eq!(state.project_page,1);
+        assert!(state.expanded_projects.contains(&original.root));
+        assert!(state.current.is_none());
+        state.rows.pop();
+        assert!(!state.contains_sidebar_project(&original));
+        state.reveal_sidebar_project(&original);
+        assert!(state.current.is_none());
     }
     #[test]
     fn graph_metrics_never_reuse_previous_run_during_retry_or_active_unreported(){

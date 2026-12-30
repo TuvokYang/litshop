@@ -44,7 +44,7 @@ async function popup(port){
  if(opt.method==='POST'){posts++;const body=JSON.parse(opt.body);assert.equal(body.title,'乙文献');assert.equal(body.url,canonicalB);assert.equal(body.metadata.URL,canonicalB);assert.equal(body.metadata.DOI,undefined);assert.equal(body.pdf,undefined);assert.equal(body.html,null);assert.equal(body.selection,null);assert(!JSON.stringify(body).includes('PRIVATE_'));}
  return fetch(u,{...opt,headers:{...opt.headers,Origin:origin}});
  };
- vm.runInNewContext(code,{browser,document:{getElementById:id=>els[id],createElement:make},fetch:local,URL,TextEncoder,TextDecoder,AbortSignal,crypto:crypto.webcrypto,btoa});
+ vm.runInNewContext(code,{navigator:globalThis.navigator,browser,document:{getElementById:id=>els[id],createElement:make},fetch:local,URL,TextEncoder,TextDecoder,AbortSignal,crypto:crypto.webcrypto,btoa});
  for(let i=0;i<50&&els.save.disabled;i++)await delay(5);
  assert.equal(els.save.disabled,false);return els;
 }

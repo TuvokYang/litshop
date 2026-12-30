@@ -946,6 +946,56 @@ impl<'a> LibraryBridge<'a> {
         self.identities.insert(parent);
         Ok(dto)
     }
+    /// Resolve the exact top-level literature for a known item or child.
+    /// Annotation ancestry is attachment-version bound, not inferred from IDs.
+    fn exact_top_level(&mut self,p:&Value)->Result<Value>{
+        let args=p.as_object().context("top-level arguments must be an object")?;
+        ensure!(args.len()==5&&["id","expectedRevision","expectedRoot","expectedParent","attachmentVersion"].iter().all(|k|args.contains_key(*k)),"invalid top-level arguments");
+        let input=p["id"].as_str().filter(|v|!v.is_empty()&&v.len()<=128).context("canonical item ID required")?;
+        let expected=p["expectedRevision"].as_u64().filter(|r|*r>0&&*r<=9_007_199_254_740_991).context("exact item revision required")?;
+        let root=p["expectedRoot"].as_str().context("canonical root required")?;
+        let r=self.identities.by_native.get(input).cloned().context("known item required")?;
+        let unit=r.unit().to_owned();
+        self.check_read(&unit)?;
+        ensure!(root==unit,"item root identity changed");
+        let m=self.reader.load(&unit)?;
+        ensure!(!m.deleted&&m.id==unit&&m.revision==expected,"item root revision changed");
+        let raw=m.metadata.item_type.as_deref().unwrap_or("document");
+        ensure!(!matches!(schema::type_name(raw).unwrap_or(raw),"attachment"|"annotation"|"note"),"bibliographic root required");
+        // Do not choose an object from a colliding ID or synthetic alias.
+        let occurrences=usize::from(m.id==input)+m.notes.iter().filter(|n|n.id==input).count()
+            +m.attachments.iter().filter(|a|a.id==input).count()+m.annotations.iter().filter(|a|a.id==input).count();
+        ensure!(occurrences==1&&!m.notes.iter().any(|n|n.id==unit)&&!m.attachments.iter().any(|a|a.id==unit)&&!m.annotations.iter().any(|a|a.id==unit),"ambiguous or missing item");
+        match &r{
+            ObjectRef::Unit(_)=>ensure!(p["expectedParent"].is_null()&&p["attachmentVersion"].is_null(),"unexpected root parent"),
+            ObjectRef::Note(_,id)=>{
+                ensure!(m.notes.iter().any(|n|n.id==*id)&&p["expectedParent"]==unit&&p["attachmentVersion"].is_null(),"note parent changed");
+            }
+            ObjectRef::Attachment(_,id)=>{
+                let a=m.attachments.iter().find(|a|a.id==*id).context("attachment missing")?;
+                ensure!(p["expectedParent"]==unit&&p["attachmentVersion"].as_u64()==Some(a.version)&&a.version>0,"attachment version changed");
+            }
+            ObjectRef::Annotation(_,id)=>{
+                let a=m.annotations.iter().find(|a|a.id==*id).context("annotation missing")?;
+                ensure!(p["expectedParent"]==a.attachment_id&&p["attachmentVersion"].as_u64()==Some(a.attachment_version)&&a.attachment_version>0,"annotation parent version changed");
+                ensure!(m.attachments.iter().filter(|att|att.id==a.attachment_id).count()==1&&m.attachments.iter().any(|att|att.id==a.attachment_id&&att.version==a.attachment_version)&&!m.notes.iter().any(|n|n.id==a.attachment_id)&&!m.annotations.iter().any(|n|n.id==a.attachment_id),"annotation attachment version unavailable");
+            }
+        }
+        let root_ref=ObjectRef::Unit(unit.clone());
+        let dto=self.manifest_value(&m);
+        ensure!(serde_json::to_vec(&dto)?.len()<=512*1024,"root response exceeds compatibility budget");
+        self.check_read(&unit)?;
+        let current=self.reader.load(&unit)?;
+        ensure!(Sha256::digest(serde_json::to_vec(&m)?)==Sha256::digest(serde_json::to_vec(&current)?),"item root changed during read");
+        self.insert_children(&m);
+        for identity in [&r,&root_ref]{
+            let seed=identity.seed();
+            ensure!(self.identities.by_native.get(identity.native()).is_some_and(|found|found.seed()==seed)
+                &&self.identities.unique(self.identities.by_key.get(&key_alias(&seed)))?.is_some_and(|found|found.seed()==seed)
+                &&self.identities.unique(self.identities.by_numeric.get(&numeric_alias(&seed)))?.is_some_and(|found|found.seed()==seed),"ambiguous compatibility ancestry");
+        }
+        Ok(dto)
+    }
     /// Exact current direct child identifiers in native manifest order.
     /// No body, path, resource grant, or recursive traversal is exposed.
     fn direct_children(&mut self,p:&Value)->Result<Value>{
@@ -2198,6 +2248,7 @@ impl Bridge for LibraryBridge<'_> {
             }
             "items.children"=>self.direct_children(&p),
             "items.parent"=>self.exact_parent(&p),
+            "items.topLevel"=>self.exact_top_level(&p),
             "items.key"=>self.exact_key(&p),
             "items.uri"=>self.exact_uri(&p),
             "attachments.best"=>self.best_attachments(&p),

@@ -979,6 +979,7 @@ fn permission(method: &str) -> Option<&'static str> {
         | "items.versions"
         | "items.children"
         | "items.parent"
+        | "items.topLevel"
         | "items.key"
         | "items.uri"
         | "tags.list"
@@ -1472,6 +1473,7 @@ mod tests {
     mod best_attachments { include!("tests/best_attachments.rs"); }
     mod child_collections { include!("tests/child_collections.rs"); }
     mod direct_children { include!("tests/direct_children.rs"); }
+    mod exact_top_level { include!("tests/exact_top_level.rs"); }
     mod exact_parent { include!("tests/exact_parent.rs"); }
     mod exact_key { include!("tests/exact_key.rs"); }
     mod exact_uri { include!("tests/exact_uri.rs"); }

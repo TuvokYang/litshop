@@ -35,7 +35,7 @@ async function scenario(mode){
    if(endpoint.pathname==='/v1/capture'){const body=JSON.parse(o.body);captures.push(body);if(mode==='duplicate')return new Response(JSON.stringify({error:'matching literature identity already exists; no new unit created'}),{status:422});return new Response(JSON.stringify({api_version:1,capture_scope:scope,unit_id:body.operation_id}));}
    throw Error('unexpected endpoint');
  };
- vm.runInNewContext(code,{browser,document:{getElementById:id=>items[id]},fetch:local,URL,TextEncoder,TextDecoder,AbortSignal,crypto:crypto.webcrypto,btoa});
+ vm.runInNewContext(code,{navigator:globalThis.navigator,browser,document:{getElementById:id=>items[id]},fetch:local,URL,TextEncoder,TextDecoder,AbortSignal,crypto:crypto.webcrypto,btoa});
  for(let i=0;i<50&&items.save.disabled;i++)await new Promise(r=>setTimeout(r,2));
  assert.equal(items.page_options.hidden,true);
  await items.save.click();assert.equal(captures.length,0);assert.equal(storage.lit_pending_capture_v1,undefined);

@@ -22,7 +22,7 @@ async function run(mode){
   else if(endpoint==='browser-nav-claim'){assert.deepEqual(body,{identity,action_id:action});v={claimed:mode==='changed-claim'?{...pending,target_url:'https://example.org/papers/three'}:pending,navigation_verified:false};if(mode==='after-claim-reload')visible={...page,document:124};}
   else if(endpoint==='browser-nav-deny'){assert.deepEqual(body,{identity,action_id:action});v={claimed:pending,navigation_verified:false};}
   else throw Error('unexpected endpoint '+endpoint);return new Response(JSON.stringify(v));};
- vm.runInNewContext(code,{browser,document:{getElementById:id=>items[id]},fetch,URL,TextDecoder,TextEncoder,AbortSignal,crypto:webcrypto});
+ vm.runInNewContext(code,{navigator:globalThis.navigator,browser,document:{getElementById:id=>items[id]},fetch,URL,TextDecoder,TextEncoder,AbortSignal,crypto:webcrypto});
  for(let i=0;i<20&&items.save.disabled;i++)await new Promise(r=>setTimeout(r,1));
  await items.browser_preview.click();assert.equal(requests.length,0);assert.match(items.browser_links.textContent,/papers\/two/);assert.equal(updates.length,0);
  await items.browser_share.click();assert.deepEqual(requests.map(r=>r[0]),['status','browser-prepare-navigation','browser-share-navigation']);assert.equal(updates.length,0);

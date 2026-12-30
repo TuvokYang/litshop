@@ -340,6 +340,7 @@ impl AgentWindow {
         // A newly selected or removed project starts with workspace off.
         c.workspace_grant=false;
         self.clear_review();
+        self.reveal_active_conversation();
         Ok(())
     }
     pub(super) fn toggle_workspace_grant(&mut self)->Result<()>{

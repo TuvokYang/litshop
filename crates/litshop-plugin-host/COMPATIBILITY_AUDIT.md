@@ -321,3 +321,33 @@ direct vs ancestor, empty and duplicate inputs, canonical object and ID
 results, permission denial, private/child/deleted items, dirty drafts and
 concurrent membership/organization changes. The test fixtures are local
 authored trusted code, not certification of arbitrary third-party plugins.
+
+### Exact top-level literature navigation
+
+The upstream [Zotero Items API](https://github.com/zotero/zotero/blob/main/chrome/content/zotero/xpcom/data/items.js)
+defines synchronous `Items.getTopLevel(items)` (unique top-level items, in
+first-occurrence order) and `Items.keepTopLevel(items)` (remove descendants
+only when their top-level item is explicitly among the inputs). Litshop
+implements these plus `Item.isTopLevelItem()` and `Item.topLevelItem` for
+clean, saved, canonically hydrated local literature, notes, attachments and
+annotations. For an annotation the immediate parent remains the attachment;
+its top-level item is the bibliographic literature. Cached ancestry checks
+matching native revisions, exact root membership and annotation attachment
+version, and refuses an unhydrated or stale chain rather than guessing. These
+are invocation snapshots, not live Zotero DB transactions. Standalone
+nonbibliographic native roots and draft/trashed objects are not supported.
+The two array methods take up to 128 item objects, not arbitrary IDs.
+
+The explicit `Item.getTopLevelItemAsync()` Litshop extension resolves the
+complete ancestry in one native READ-scoped request. The native handler
+checks known canonical identity, exact requested revision, root, immediate
+parent and attachment version where relevant, rejects missing, ambiguous,
+deleted or ungranted items and verifies the full manifest digest again
+before releasing the bounded existing bibliographic root DTO. There is no
+unrestricted scan, raw note/annotation body, resource path, network access
+or write permission. A changed cache or local draft cannot silently be
+replaced. Authored TS/XPI fixtures exercise note/attachment/annotation
+ancestry, deduplication and independent child retention, unhydrated roots,
+stale external changes, scope and READ denial. This is not emulation of the
+Zotero editor, arbitrary Gecko APIs, nor certification of third-party XPI
+runtime containment.

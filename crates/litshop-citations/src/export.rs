@@ -12,7 +12,12 @@ use std::collections::{BTreeMap,BTreeSet};
 pub enum BibliographyFormat {
     CslJson,
     Ris,
+    /// Historical alias for the modern BibLaTeX-oriented output.
     BibTex,
+    #[serde(rename = "biblatex")]
+    BibLatex,
+    #[serde(rename = "bibtex_classic")]
+    BibTexClassic,
     EndNoteTagged,
     Csv,
 }
@@ -87,7 +92,7 @@ pub fn export_projected_bibliography(values:&[Value],format:BibliographyFormat,m
     for (index,v) in values.iter().enumerate() {
         let label=record_label(v,index);
         let mut checked_key=None;
-        if format == BibliographyFormat::BibTex {
+        if matches!(format, BibliographyFormat::BibTex | BibliographyFormat::BibLatex | BibliographyFormat::BibTexClassic) {
             let issued = &v["issued"];
             ensure!(!(issued.get("circa").is_some_and(|v|v==true||v==1||v=="true")
                 && issued["date-parts"].as_array().is_some_and(|a|a.len()>1)),
@@ -111,7 +116,7 @@ pub fn export_projected_bibliography(values:&[Value],format:BibliographyFormat,m
         }
         match format {
             BibliographyFormat::Ris => ris(v, &mut out),
-            BibliographyFormat::BibTex => bib(v, checked_key.as_deref().ok_or_else(||anyhow!("bibliography key was not validated"))?, &mut out),
+            BibliographyFormat::BibTex | BibliographyFormat::BibLatex | BibliographyFormat::BibTexClassic => bib(v, checked_key.as_deref().ok_or_else(||anyhow!("bibliography key was not validated"))?, &mut out, format == BibliographyFormat::BibTexClassic),
             BibliographyFormat::EndNoteTagged => endnote(v, &mut out),
             BibliographyFormat::Csv => csv_record(v,&mut out),
             BibliographyFormat::CslJson => unreachable!(),
@@ -490,7 +495,14 @@ fn bib_key(v:&Value,label:&str)->Result<String> {
         .ok_or_else(||anyhow!("{label} lacks a safe stable identity; set an explicit citation key before export"))?;
     Ok(format!("lit-{id}"))
 }
-fn bib(v: &Value, key:&str,out: &mut String) {
+// An exact typed endpoint has already been validated by portable_date.
+fn classic_calendar_date(s: &str) -> Option<Option<&'static str>> {
+    let p = s.split('-').collect::<Vec<_>>();
+    if p.len() == 1 { return Some(None); }
+    let month = p.get(1)?.parse::<usize>().ok()?;
+    Some(Some(*["jan","feb","mar","apr","may","jun","jul","aug","sep","oct","nov","dec"].get(month.checked_sub(1)?)?))
+}
+fn bib(v: &Value, key:&str,out: &mut String, classic: bool) {
     let ty = match get(v, "type").unwrap_or("") {
         "article-journal" | "article-magazine" | "article-newspaper" => "article",
         "book" => "book",
@@ -509,6 +521,9 @@ fn bib(v: &Value, key:&str,out: &mut String) {
         "legislation" => "legislation",
         _ => "misc",
     };
+    // Classic .bst files recognize only standard BibTeX entry types.
+    // Keep metadata extensions, but never emit two competing aliases.
+    let ty = if classic && !matches!(ty, "article" | "book" | "incollection" | "inproceedings" | "phdthesis" | "techreport" | "unpublished") {"misc"} else {ty};
     out.push_str(&format!("@{ty}{{{key},\n"));
     let mut field = |key: &str, s: &str| {
         if !s.is_empty() {
@@ -521,12 +536,14 @@ fn bib(v: &Value, key:&str,out: &mut String) {
             "container-title",
             if matches!(ty, "incollection" | "inproceedings") {
                 "booktitle"
+            } else if classic {
+                if ty == "article" {"journal"} else {"howpublished"}
             } else {
                 "journaltitle"
             },
         ),
-        ("publisher", if matches!(ty,"phdthesis"|"techreport"){"institution"}else{"publisher"}),
-        ("publisher-place", "location"),
+        ("publisher", if classic && ty == "phdthesis" {"school"} else if matches!(ty,"phdthesis"|"techreport"){"institution"}else{"publisher"}),
+        ("publisher-place", if classic {"address"} else {"location"}),
         ("volume", "volume"),
         ("issue", "number"),
         ("page", "pages"),
@@ -571,6 +588,11 @@ fn bib(v: &Value, key:&str,out: &mut String) {
                 out.push_str(&format!("  year = {{{y}}},\n"));
             }
         }
+        if classic && exact {
+            if let Some(Some(month)) = classic_calendar_date(&s) {
+                out.push_str(&format!("  month = {month},\n"));
+            }
+        }
     }
     // BibLaTeX URL retrieval date. Preserve the original precision and do not
     // generate a publication year from an access date.
@@ -599,6 +621,51 @@ fn bib(v: &Value, key:&str,out: &mut String) {
 mod tests {
     use super::*;
     use litshop_core::{Library, Metadata};
+    #[test]
+    fn explicit_classic_and_modern_bibliography_dialects() -> Result<()> {
+        let mut article = serde_json::json!({
+            "id":"native-id","citation-key":"Existing:Key","type":"article-journal",
+            "title":"Exact article","container-title":"Fixture Journal","publisher-place":"London",
+            "issued":{"date-parts":[[2024,3,7]]},"author":[{"family":"Doe","given":"Jane"}]
+        });
+        let entry = |kind:&str, key:&str| serde_json::json!({
+            "id":key,"citation-key":key,"type":kind,"title":kind,"container-title":"Proceedings",
+            "publisher":"Institution","publisher-place":"Paris","issued":{"date-parts":[[2022]]}
+        });
+        let records = vec![article.clone(),entry("paper-conference","Paper"),
+            entry("thesis","Thesis"),entry("report","Report"),entry("software","Software")];
+        let output = |records:&[Value], f| export_projected_bibliography(records,f,64*1024);
+        let legacy = output(&records,BibliographyFormat::BibTex)?;
+        let modern = output(&records,BibliographyFormat::BibLatex)?;
+        assert_eq!(legacy,modern);
+        let classic = output(&records,BibliographyFormat::BibTexClassic)?;
+        for required in ["@article{Existing:Key,", "journal = {Fixture Journal}", "address = {London}",
+            "year = {2024}", "month = mar,", "date = {2024-03-07}", "@inproceedings{Paper,",
+            "booktitle = {Proceedings}", "@phdthesis{Thesis,", "school = {Institution}",
+            "@techreport{Report,", "institution = {Institution}", "@misc{Software,"] {
+            assert!(classic.contains(required), "{required}: {classic}");
+        }
+        assert!(!classic.contains("journaltitle =") && !classic.contains("location ="));
+        assert!(modern.contains("journaltitle = {Fixture Journal}") && modern.contains("@software{Software,"));
+        for bib in [&classic,&modern] {
+            let parsed = hayagriva::io::from_biblatex_str(bib)
+                .map_err(|e| anyhow!("native bibliography parser rejected: {e:?}"))?;
+            for key in ["Existing:Key","Paper","Thesis","Report","Software"] {
+                assert!(parsed.get(key).is_some(), "{key}");
+            }
+        }
+        for format in [BibliographyFormat::BibTexClassic,BibliographyFormat::BibLatex] {
+            assert!(output(&[article.clone(),article.clone()],format).is_err());
+            article["citation-key"]=serde_json::json!("Invalid key");
+            assert!(output(&[article.clone()],format).is_err());
+            article["citation-key"]=serde_json::json!("Existing:Key");
+            article["issued"]=serde_json::json!({"date-parts":[[2024],[2025]]});
+            assert!(!output(&[article.clone()],format)?.contains("year ="));
+        }
+        assert_eq!(serde_json::to_string(&BibliographyFormat::BibTex)?,"\"bib_tex\"");
+        Ok(())
+    }
+
     #[test]
     fn corporate_creator_interchange() -> Result<()> {
         let dir = tempfile::tempdir()?;
@@ -739,7 +806,7 @@ mod portable_fields_tests {
             assert!(e.contains(field), "missing {field}: {e}");
         }
         let mut b = String::new();
-        bib(&v, &bib_key(&v,"portable fixture").unwrap(), &mut b);
+        bib(&v, &bib_key(&v,"portable fixture").unwrap(), &mut b, false);
         assert!(
             !b.contains("  year ="),
             "range must not become exact legacy year: {b}"
