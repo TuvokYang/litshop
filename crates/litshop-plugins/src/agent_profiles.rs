@@ -651,6 +651,22 @@ impl AgentRegistry {
         if let Some(id)=id{ensure!(self.profiles.iter().any(|p|p.id==id&&p.enabled),"Default agent unavailable or disabled");}
         self.default_id=id.map(str::to_owned);Ok(())
     }
+    /// Pin exact saved profiles under the registry publication lock while a
+    /// short trusted host effect commits. No owner dialog or provider request
+    /// may occur inside this callback. Fail closed on an absent/busy lock.
+    pub fn with_reviewed_profiles<T>(path:&Path,expected:&[AgentProfile],effect:impl FnOnce()->Result<T>)->Result<T>{
+        ensure!(path.is_absolute()&&!expected.is_empty(),"Missing exact reviewed registry");
+        let parent=path.parent().context("Missing registry parent")?;
+        let mut name=path.file_name().context("Missing registry filename")?.to_os_string();name.push(".lock");
+        let lock_path=parent.join(name);let meta=fs::symlink_metadata(&lock_path)?;
+        ensure!(meta.file_type().is_file()&&!meta.file_type().is_symlink(),"Invalid registry publication lock");
+        let mut options=OpenOptions::new();options.read(true).write(true);
+        #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;options.custom_flags(libc::O_NOFOLLOW);}
+        let lock=options.open(&lock_path)?;FileExt::try_lock_shared(&lock).context("Agent registry busy")?;
+        let current=Self::load(path)?;
+        ensure!(expected.iter().all(|p|current.profiles.iter().any(|v|v==p)),"Reviewed Agent profile changed");
+        effect()
+    }
     pub fn save(&mut self,path:&Path)->Result<()>{
         self.validate()?;
         let parent=path.parent().filter(|p|!p.as_os_str().is_empty()).context("Missing agent registry parent directory")?;

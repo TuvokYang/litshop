@@ -29,6 +29,8 @@ use uuid::Uuid;
 pub use progress_events::{ProgressEvent,ProgressEventKind};
 #[path="project_coordinator.rs"] mod coordinator;
 pub use coordinator::*;
+#[path="coordinator_runtime.rs"] mod coordinator_runtime;
+pub use coordinator_runtime::*;
 pub(crate) use progress_replay::{ProgressCapture, ProgressAttempt, RecordedDelegation};
 
 const DB: &str = "study-scheduler.sqlite3";

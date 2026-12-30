@@ -111,6 +111,20 @@ fn agent(p:domain::AgentReceipt)->ResearchAgentReceipt{
         role:p.role.map(|r|ResearchRoleReceipt{project_id:r.project_id,project_generation:r.project_generation,
             binding_id:r.binding_id,binding_revision:r.binding_revision,role:role(r.role),name:r.name})}
 }
+fn assigned_role(p:domain::AssignedRole)->ResearchAssignedRole{
+    ResearchAssignedRole{project_id:p.project_id,project_generation:p.project_generation,
+        binding_id:p.binding_id,binding_revision:p.binding_revision,profile_id:p.profile_id,
+        profile_revision:p.profile_revision,role:role(p.role),name:p.name}
+}
+fn committed_summary(p:domain::CommittedTaskSummary)->ResearchCommittedTaskSummary{
+    let source=p.source;
+    ResearchCommittedTaskSummary{
+        source:Some(ResearchSummarySource{project_id:source.project_id,project_generation:source.project_generation,
+            task_id:source.task_id,task_revision:source.task_revision,source_revision:source.source_revision,
+            attempt_id:source.attempt_id}),
+        profile:Some(ResearchSummaryProfile{profile_id:p.profile.profile_id,profile_revision:p.profile.profile_revision}),
+        title:p.title,overview:p.overview,committed_at_ms:p.committed_at_ms}
+}
 fn times(t:domain::TaskTimes)->ResearchTaskTimes{
     ResearchTaskTimes{created_ms:t.created_ms,updated_ms:t.updated_ms,attempt_count:t.attempt_count,
         last_run:t.last_run,claimed_ms:t.claimed_ms,started_ms:t.started_ms,ended_ms:t.ended_ms,invalidated_ms:t.invalidated_ms}
@@ -153,6 +167,7 @@ fn task(p:domain::TaskProjection)->WireResult<ResearchTaskProjection>{
         dependencies:p.dependencies,blocked_by:p.blocked_by,status:task_status(p.status),result_usable:p.result_usable,
         active_run:p.active_run,times:Some(times(p.times)),todo_progress:Some(counts(p.todo_progress)?),
         assigned_agent:p.assigned_agent.map(choice),actual_attempt_agent:p.actual_attempt_agent.map(agent),
+        assigned_role:p.assigned_role.map(assigned_role),committed_summary:p.committed_summary.map(committed_summary),
         delegation:p.delegation.map(|d|ResearchDelegationReceipt{event_revision:d.event_revision,parent_task_id:d.parent_task_id,parent_attempt_id:d.parent_attempt_id}),
         effective_work:p.effective_work.map(work),latest_recorded_turn:p.latest_recorded_turn.map(turn)})
 }
@@ -188,6 +203,15 @@ fn progress_event(row:litshop_research::study_scheduler::ProgressEvent)->Researc
     ResearchProgressEvent{sequence:row.sequence,time_ms:row.time_ms,kind:kind as i32,
         task_id:row.task_id,attempt_id:row.attempt_id,parent_task_id:row.parent_task_id,parent_attempt_id:row.parent_attempt_id,
         todo_id:row.todo_id,task_status:row.task_status.map(task_status),todo_status:row.todo_status.map(todo_status)}
+}
+fn coordinator_role(r:&litshop_research::study_scheduler::AttemptRoleReceipt)->ResearchRoleReceipt{
+    ResearchRoleReceipt{project_id:r.project_id.clone(),project_generation:r.project_generation,binding_id:r.binding_id.clone(),
+        binding_revision:r.binding_revision,role:role(r.role),name:r.name.clone()}
+}
+fn coordinator_text(t:&litshop_research::study_scheduler::CoordinatorText)->CoordinatorRecordedText{
+    CoordinatorRecordedText{value:t.value.clone(),sequence:t.sequence,committed_ms:t.committed_ms,
+        source_project_generation:t.source.actor.project_generation,source_profile_id:t.source.actor.agent.profile_id.clone(),
+        source_profile_revision:t.source.actor.agent.profile_revision,source_role:t.source.actor.agent.role.as_ref().map(coordinator_role)}
 }
 struct Entry{
     scope:domain::ProgressScope,
@@ -286,6 +310,54 @@ impl ProgressViews{
             high_water_sequence:p.high_water_sequence,discarded_through:p.discarded_through,history_gap:p.history_gap,
             events:p.rows.into_iter().map(progress_event).collect(),next_after_sequence:p.next_after_sequence};
         if reply.encoded_len()>domain::MAX_PROGRESS_PAGE_BYTES{return Err(RpcError::new(-32012,"Research progress event page exceeds wire budget"));}
+        entry.touched=Instant::now();Ok(reply)
+    }
+    pub(crate) fn read_coordinator(&mut self,library:&RootBinding,studies:Option<&RootBinding>,req:ReadCoordinatorProgress)->WireResult<CoordinatorProgressPage>{
+        self.authorize(&req.progress_session)?;
+        let studies=studies.ok_or_else(unavailable)?;
+        let scope=scope_from_wire(req.scope)?;
+        let selection=CoordinatorPageKind::try_from(req.selection).map_err(|_|invalid())?;
+        if selection==CoordinatorPageKind::Unspecified||!(1..=MAX_PROGRESS_PAGE).contains(&req.limit){return Err(invalid())}
+        let current=||roots_current(library,studies,self.archive.as_ref());
+        let entry=self.entries.get_mut(&scope.view_id).ok_or_else(stale)?;
+        if entry.scope!=scope{return Err(stale())}
+        let main=entry.view.coordinator(&scope,&current).map_err(|_|stale())?;
+        let mut reply=CoordinatorProgressPage{scope:Some(scope_to_wire(scope)),selection:req.selection,offset:req.offset,..Default::default()};
+        if let Some(m)=main{
+            use litshop_research::study_scheduler::CoordinatorPhase as P;
+            let own=m.checklist.values().filter(|i|i.status!=TodoStatus::Invalidated);
+            let total=own.clone().count();let done=own.filter(|i|i.status==TodoStatus::Done).count();
+            reply.main=Some(CoordinatorRecordedMain{conversation_id:m.conversation_id.clone(),revision:m.revision,
+                recorded_phase:(match m.phase{P::Reserved=>CoordinatorRecordedPhase::Reserved,P::RecordedActive=>CoordinatorRecordedPhase::Active,P::Closed=>CoordinatorRecordedPhase::Closed,P::Interrupted=>CoordinatorRecordedPhase::Interrupted}) as i32,
+                profile_id:m.agent.profile_id.clone(),profile_revision:m.agent.profile_revision,role:m.agent.role.as_ref().map(coordinator_role),
+                updated_ms:m.updated_ms,title:m.title.as_ref().map(coordinator_text),summary:m.summary.as_ref().map(coordinator_text),
+                own_checklist_progress:Some(ResearchProgressCounts{done:count(done)?,total:count(total)?})});
+            let offset=req.offset as usize;let limit=req.limit as usize;
+            match selection{
+                CoordinatorPageKind::Checklist=>{
+                    reply.total=count(m.checklist.len())?;
+                    let mut items=m.checklist.values().collect::<Vec<_>>();items.sort_by(|a,b|(a.created_ms,a.id.as_str()).cmp(&(b.created_ms,b.id.as_str())));
+                    reply.checklist=items.into_iter().skip(offset).take(limit).map(|v|CoordinatorChecklistRow{
+                        id:v.id.clone(),title:v.title.clone(),revision:v.revision,status:todo_status(v.status),created_ms:v.created_ms,updated_ms:v.updated_ms,
+                        started_ms:v.started_ms,ended_ms:v.ended_ms,invalidated_ms:v.invalidated_ms}).collect();
+                },
+                CoordinatorPageKind::Delegations=>{
+                    reply.total=count(m.delegations.len())?;
+                    let mut items=m.delegations.values().collect::<Vec<_>>();items.sort_by_key(|v|v.sequence);
+                    reply.delegations=items.into_iter().skip(offset).take(limit).map(|v|CoordinatorDelegationRow{
+                        child_task_id:v.task_id.clone(),source_conversation_id:v.origin.actor.conversation_id.clone(),sequence:v.sequence,created_ms:v.created_ms,
+                        source_role:v.origin.actor.agent.role.as_ref().map(coordinator_role),target_role:Some(coordinator_role(&v.target_role))}).collect();
+                },
+                CoordinatorPageKind::Unspecified=>return Err(invalid()),
+            }
+        }
+        if req.offset>reply.total||(req.offset==reply.total&&reply.total!=0){return Err(invalid())}
+        let consumed=reply.checklist.len()+reply.delegations.len();
+        let end=req.offset+count(consumed)?;
+        if end<reply.total{reply.next_offset=Some(end)}
+        // Recheck root/head after bounded projection, before exposing data.
+        entry.view.coordinator(&entry.scope,&current).map_err(|_|stale())?;
+        if reply.encoded_len()>domain::MAX_PROGRESS_PAGE_BYTES{return Err(RpcError::new(-32012,"Coordinator progress page exceeds wire budget"))}
         entry.touched=Instant::now();Ok(reply)
     }
     pub(crate) fn release(&mut self,req:ReleaseResearchProgress)->WireResult<Empty>{

@@ -4,11 +4,11 @@ import { createHash, randomUUID } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import { create, fromBinary, toBinary, type MessageInitShape } from '@bufbuild/protobuf';
 import {
-  ApplicationRequestSchema, FrameSchema, HostResponseSchema, EditableMetadataSchema, MutationReviewSchema, ReviewMetadataMutationSchema, InspectMetadataRecoverySchema, RecoveryStatusSchema, RecoveryReviewSchema, ResearchProgressScopeSchema, ResearchProgressHeaderSchema, ResearchProgressSelectionSchema, ResearchProgressCursorSchema, ResearchProgressEventKind, ResearchTaskStatus, ResearchTodoStatus, PreviewAvailability, DocumentKind, MutationDisposition, RecoveryState, RecoveryAction,
+  ApplicationRequestSchema, FrameSchema, HostResponseSchema, EditableMetadataSchema, MutationReviewSchema, ReviewMetadataMutationSchema, InspectMetadataRecoverySchema, RecoveryStatusSchema, RecoveryReviewSchema, ResearchProgressScopeSchema, ResearchProgressHeaderSchema, ResearchProgressSelectionSchema, ResearchProgressCursorSchema, ResearchProgressEventKind, ResearchTaskStatus, ResearchTodoStatus, ResearchRole, CoordinatorPageKind, CoordinatorRecordedPhase, PreviewAvailability, DocumentKind, MutationDisposition, RecoveryState, RecoveryAction,
   type ApplicationResponse, type Capabilities, type Frame, type ItemCursor, type ItemPage, type ItemDetail, type ResearchPage,
   type EditableMetadata, type MutationReview, type MutationReceipt, type EventCursor, type CommittedEvents,
   type InspectMetadataRecovery, type RecoveryStatus, type RecoveryReview, type RecoveryOutcome,
-  type ResearchSummary, type ResearchProgressHeader, type ResearchProgressScope, type ResearchProgressPage, type ResearchProgressEventsPage, type ResearchProgressSelection, type ResearchProgressCursor,
+  type ResearchSummary, type ResearchProgressHeader, type ResearchProgressScope, type ResearchProgressPage, type ResearchProgressEventsPage, type CoordinatorProgressPage, type ResearchRoleReceipt, type CoordinatorRecordedText, type ResearchProgressSelection, type ResearchProgressCursor,
 } from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 
 export const MAX_FRAME = 512 * 1024;
@@ -16,7 +16,7 @@ const MAX_ID = BigInt(Number.MAX_SAFE_INTEGER);
 const MAX_PENDING = 16;
 type Method = NonNullable<MessageInitShape<typeof ApplicationRequestSchema>['method']>;
 type Result = ApplicationResponse['result'];
-type ResponseValues = { itemPage:ItemPage; itemDetail:ItemDetail; researchPage:ResearchPage; mutationReview:MutationReview; mutationReceipt:MutationReceipt; completed:object; committedEvents:CommittedEvents; recoveryStatus:RecoveryStatus; recoveryReview:RecoveryReview; recoveryOutcome:RecoveryOutcome; researchProgressOpened:ResearchProgressHeader; researchProgressPage:ResearchProgressPage; researchProgressEventsPage:ResearchProgressEventsPage };
+type ResponseValues = { itemPage:ItemPage; itemDetail:ItemDetail; researchPage:ResearchPage; mutationReview:MutationReview; mutationReceipt:MutationReceipt; completed:object; committedEvents:CommittedEvents; recoveryStatus:RecoveryStatus; recoveryReview:RecoveryReview; recoveryOutcome:RecoveryOutcome; researchProgressOpened:ResearchProgressHeader; researchProgressPage:ResearchProgressPage; researchProgressEventsPage:ResearchProgressEventsPage; coordinatorProgressPage:CoordinatorProgressPage };
 export type MetadataInput=MessageInitShape<typeof EditableMetadataSchema>;
 export type ProgressSelectionInput=NonNullable<MessageInitShape<typeof ResearchProgressSelectionSchema>['kind']>;
 export type RecoveryTarget={operationId:string;reviewSha256:string;original?:MutationOperation};
@@ -310,7 +310,7 @@ export class ApplicationClient {
       const c = r.value;
       demand(c.protocolVersion === 1 && c.libraryRead && !c.eventSubscription && !c.workspaceBridge && !c.agentRuntimeBridge && c.maxFrameBytes === MAX_FRAME && c.maxPage === 64, 'Unsupported application daemon capabilities');
       demand(scope.metadataWrites===true ? c.mutation && c.committedEventPoll && opaque(c.ownerSession) : !c.mutation && !c.committedEventPoll && !c.ownerSession && !c.metadataRecovery, 'Writer capability differs from exact owner-reviewed connection');
-      demand(!c.researchProgressEvents||c.researchProgress,'Unsupported research progress event capability');
+      demand((!c.researchProgressEvents||c.researchProgress)&&(!c.researchCoordinatorProgress||c.researchProgress),'Unsupported research progress event capability');
       demand(c.researchProgress?c.researchRead&&!!scope.researchBase&&canonicalUuid(c.researchProgressSession)&&c.researchProgressMaxViews>0&&c.researchProgressMaxViews<=2&&c.researchProgressMaxPage>0&&c.researchProgressMaxPage<=32&&c.researchProgressIdleMs>0&&c.researchProgressIdleMs<=300000:!c.researchProgressSession&&!c.researchProgressMaxViews&&!c.researchProgressMaxPage&&!c.researchProgressIdleMs,'Unsupported research progress capability');
       client.caps = c;client.writerSession=scope.metadataWrites===true?c.ownerSession:undefined;
       return client;
@@ -321,6 +321,7 @@ export class ApplicationClient {
   get canWrite(){return !this.closed&&!!this.writerSession&&!!this.caps?.mutation;}
   get canRecover(){return this.canWrite&&!!this.caps?.metadataRecovery;}
   get canReadProgress(){return !this.closed&&!!this.caps?.researchProgress;}
+  get canReadCoordinatorProgress(){return this.canReadProgress&&!!this.caps?.researchCoordinatorProgress;}
   get canReadProgressEvents(){return this.canReadProgress&&!!this.caps?.researchProgressEvents;}
   onClose(callback: () => void) { void this.exited.then(callback); }
   async list(after?: ItemCursor, signal?: AbortSignal) {
@@ -525,6 +526,50 @@ export class ApplicationClient {
     try{
       const page=this.expected(await this.request({case:'readResearchProgressEvents',value:{progressSession:caps.researchProgressSession,scope:held.scope,afterSequence,limit:extent}}),'researchProgressEventsPage');
       validateProgressEventsPage(page,held.scopeWire,afterSequence,high,extent);
+      return page;
+    }catch(e){
+      if(e instanceof RpcProblem&&e.code===-32031)throw new RpcProblem('Research progress changed or expired; refresh to open a new snapshot.',e.code);
+      if(!(e instanceof RpcProblem&&e.code!==undefined))await this.dispose();throw e;
+    }finally{held.busy=false;}
+  }
+  /** Main progress from the same verified held view. recordedPhase is a
+   * durable observation, never a claim that a process is running now. */
+  async readCoordinatorProgress(header:ResearchProgressHeader,selection:CoordinatorPageKind,offset=0,limit?:number):Promise<CoordinatorProgressPage>{
+    const caps=this.requireProgress(),scope=header.scope,held=scope?this.progressViews.get(scope.viewId):undefined;
+    const extent=limit??caps.researchProgressMaxPage;
+    demand(this.canReadCoordinatorProgress&&held&&held.header===header&&scope&&!held.busy&&exactBytes(held.headerWire,toBinary(ResearchProgressHeaderSchema,header))&&exactBytes(held.scopeWire,toBinary(ResearchProgressScopeSchema,scope)),'Coordinator progress view unavailable, changed or busy');
+    demand([CoordinatorPageKind.CHECKLIST,CoordinatorPageKind.DELEGATIONS].includes(selection)&&Number.isInteger(offset)&&offset>=0&&offset<=4096&&Number.isInteger(extent)&&extent>=1&&extent<=caps.researchProgressMaxPage,'Invalid Coordinator progress selection');
+    held.busy=true;
+    try{
+      const page=this.expected(await this.request({case:'readCoordinatorProgress',value:{progressSession:caps.researchProgressSession,scope:held.scope,selection,offset,limit:extent}}),'coordinatorProgressPage');
+      const high=held.scope.scheduleRevision??0n,main=page.main,n=page.checklist.length+page.delegations.length,end=offset+n;
+      const profile=(v:string)=>/^[a-zA-Z0-9_-]{1,64}$/.test(v);
+      const role=(r:ResearchRoleReceipt|undefined,coordinator:boolean)=>!!r&&r.projectId===held.scope.projectId&&r.projectGeneration>0n&&r.projectGeneration<=held.scope.projectGeneration
+        &&canonicalUuid(r.bindingId)&&r.bindingRevision>0n&&r.name.trim().length>0&&Array.from(r.name).length<=128
+        &&(coordinator?r.role===ResearchRole.COORDINATOR:[ResearchRole.EXECUTOR,ResearchRole.VERIFIER,ResearchRole.REVIEWER,ResearchRole.WRITER].includes(r.role));
+      const bounded=(v:string,max:number)=>v.length>0&&v.trim()===v&&Array.from(v).length<=max&&!/[\u0000-\u001f\u007f-\u009f]/u.test(v);
+      const text=(r:CoordinatorRecordedText|undefined,max:number,revision:bigint)=>r===undefined||bounded(r.value,max)&&r.sequence>0n&&r.sequence<=revision&&r.committedMs>0n
+        &&profile(r.sourceProfileId)&&r.sourceProfileRevision>0n&&role(r.sourceRole,true)&&r.sourceRole?.projectGeneration===r.sourceProjectGeneration;
+      demand(page.scope&&exactBytes(held.scopeWire,toBinary(ResearchProgressScopeSchema,page.scope))&&page.selection===selection&&page.offset===offset&&n<=extent
+        &&offset<=page.total&&(offset<page.total||page.total===0)&&end<=page.total&&page.nextOffset===(end<page.total?end:undefined)&&(end>=page.total||n===extent)
+        &&(selection===CoordinatorPageKind.CHECKLIST?page.delegations.length===0&&page.total<=256:page.checklist.length===0&&page.total<=4096),'Invalid Coordinator progress page');
+      if(!main){demand(page.total===0&&n===0,'Absent Coordinator has rows');return page;}
+      demand(canonicalUuid(main.conversationId)&&main.revision>0n&&main.revision<=high&&main.updatedMs>0n&&profile(main.profileId)&&main.profileRevision>0n&&role(main.role,true)
+        &&[CoordinatorRecordedPhase.RESERVED,CoordinatorRecordedPhase.ACTIVE,CoordinatorRecordedPhase.CLOSED,CoordinatorRecordedPhase.INTERRUPTED].includes(main.recordedPhase)
+        &&text(main.title,16,main.revision)&&text(main.summary,128,main.revision)&&main.ownChecklistProgress&&main.ownChecklistProgress.done<=main.ownChecklistProgress.total&&main.ownChecklistProgress.total<=256,'Invalid recorded Coordinator main');
+      const ids=new Set<string>();
+      for(const i of page.checklist){
+        demand(canonicalUuid(i.id)&&!ids.has(i.id)&&bounded(i.title,128)&&i.revision>0n&&i.revision<=main.revision&&i.createdMs>0n&&i.updatedMs>=i.createdMs
+          &&[ResearchTodoStatus.PENDING,ResearchTodoStatus.RUNNING,ResearchTodoStatus.DONE,ResearchTodoStatus.INVALIDATED].includes(i.status),'Invalid Coordinator checklist item');
+        ids.add(i.id);
+      }
+      let previous=0n;
+      for(const d of page.delegations){
+        demand(canonicalUuid(d.childTaskId)&&d.childTaskId!==main.conversationId&&!ids.has(d.childTaskId)&&d.sourceConversationId===main.conversationId
+          &&d.sequence>previous&&d.sequence<=main.revision&&d.createdMs>0n&&role(d.sourceRole,true)&&role(d.targetRole,false)
+          &&d.sourceRole?.projectGeneration===d.targetRole?.projectGeneration,'Invalid Coordinator delegation provenance');
+        ids.add(d.childTaskId);previous=d.sequence;
+      }
       return page;
     }catch(e){
       if(e instanceof RpcProblem&&e.code===-32031)throw new RpcProblem('Research progress changed or expired; refresh to open a new snapshot.',e.code);

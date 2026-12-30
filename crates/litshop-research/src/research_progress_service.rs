@@ -195,6 +195,7 @@ pub struct ResearchProgressView{
     attempts:Vec<AttemptProjection>,
     events:Vec<crate::study_scheduler::ProgressEvent>,
     events_discarded_through:u64,
+    coordinator:Option<crate::study_scheduler::CoordinatorProgress>,
 }
 
 fn no_schedule(project:&StudyProject)->Result<bool>{
@@ -305,11 +306,13 @@ impl ResearchProgressView{
             project_name:project_state.name.clone(),schedule_initialized:false,schedule_title:None,
             total_tasks:0,total_todos:0,total_attempts:0,task_progress:(0,0).into(),todo_progress:(0,0).into(),
             effective_work_archive:ArchiveAvailability::Missing,telemetry_archive:ArchiveAvailability::Missing,transcript_text_available:false,
-        },tasks:vec![],todos:vec![],attempts:vec![],events:vec![],events_discarded_through:0};
+        },tasks:vec![],todos:vec![],attempts:vec![],events:vec![],events_discarded_through:0,coordinator:None};
         if !absent{
             let binding=unavailable(StudyScheduleBinding::open(&project.root().join("schedule")))?;
-            let ProgressCapture{dashboard,stamp,attempts,delegations,events,events_discarded_through,summary_source_revisions}=unavailable(binding.capture_progress())?;
+            let ProgressCapture{dashboard,stamp,attempts,delegations,events,events_discarded_through,summary_source_revisions,coordinator}=unavailable(binding.capture_progress())?;
             view.events=events;view.events_discarded_through=events_discarded_through;
+            ensure!(coordinator.as_ref().is_none_or(|m|m.project_id==project_state.id),"Coordinator journal scope mismatch");
+            view.coordinator=coordinator;
             ensure!(current(),"Progress request cancelled");
             let (work_state,work)=work_metrics(project,&dashboard);
             ensure!(current(),"Progress request cancelled");
@@ -379,6 +382,14 @@ impl ResearchProgressView{
             rows,next_after_sequence:next};
         ensure!(serde_json::to_vec(&page)?.len()<=MAX_PROGRESS_PAGE_BYTES,"Progress event page exceeds budget");
         self.check_current(current)?;Ok(page)
+    }
+    /// Same immutable canonical journal capture as the task/TODO pages.
+    /// Main absence is explicit; durable Active observation is not a live
+    /// process status. Only trusted local adapter projects this snapshot.
+    pub fn coordinator(&self,scope:&ProgressScope,current:&dyn Fn()->bool)->Result<Option<&crate::study_scheduler::CoordinatorProgress>>{
+        ensure!(scope==&self.header.scope,"Coordinator progress view mismatch");
+        self.check_current(current)?;
+        Ok(self.coordinator.as_ref())
     }
     pub fn header(&self,current:&dyn Fn()->bool)->Result<ProgressHeader>{
         self.check_current(current)?;Ok(self.header.clone())

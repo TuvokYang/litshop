@@ -202,6 +202,7 @@ impl Client {
                 })
                 && !caps.event_subscription
                 && (!caps.research_progress_events||caps.research_progress)
+                && (!caps.research_coordinator_progress||caps.research_progress)
                 && (if caps.research_progress {
                     caps.research_read&&options.research_base.is_some()
                         && uuid::Uuid::parse_str(&caps.research_progress_session).is_ok_and(|u|u.get_version_num()==4&&u.to_string()==caps.research_progress_session)
@@ -313,6 +314,47 @@ impl Client {
             ||v.discarded_through>high||v.history_gap!=(after_sequence<v.discarded_through)||v.events.len()>limit as usize||!rows_valid
             ||v.next_after_sequence.is_some_and(|n|n!=previous||v.events.len()!=limit as usize||n>=high){
             return self.unexpected();
+        }
+        Ok(v)
+    }
+    pub fn read_coordinator_progress(&mut self,scope:ResearchProgressScope,selection:CoordinatorPageKind,offset:u32,limit:u32)->Result<CoordinatorProgressPage>{
+        ensure!(self.capabilities().research_coordinator_progress&&selection!=CoordinatorPageKind::Unspecified
+            &&(1..=self.capabilities().research_progress_max_page).contains(&limit),"Coordinator read unavailable or invalid");
+        let session=self.progress_session()?;
+        let reply=self.request(Method::ReadCoordinatorProgress(ReadCoordinatorProgress{progress_session:session,scope:Some(scope.clone()),
+            selection:selection as i32,offset,limit}))?;
+        let Reply::CoordinatorProgressPage(v)=reply else{return self.unexpected()};
+        let high=scope.schedule_revision.unwrap_or(0);
+        let id=|s:&str|uuid::Uuid::parse_str(s).is_ok_and(|u|!u.is_nil()&&u.to_string()==s);
+        let role=|r:&ResearchRoleReceipt,coordinator:bool|r.project_id==scope.project_id&&r.project_generation>0&&r.project_generation<=scope.project_generation
+            &&id(&r.binding_id)&&r.binding_revision>0&&!r.name.trim().is_empty()&&r.name.len()<=128
+            &&if coordinator{r.role==ResearchRole::Coordinator as i32}else{[ResearchRole::Executor,ResearchRole::Verifier,ResearchRole::Reviewer,ResearchRole::Writer].iter().any(|k|*k as i32==r.role)};
+        let profile=|s:&str|!s.is_empty()&&s.len()<=64&&s.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'-'||c==b'_');
+        let text=|t:&CoordinatorRecordedText,max:usize,revision:u64|!t.value.is_empty()&&t.value.trim()==t.value&&t.value.chars().count()<=max
+            &&!t.value.chars().any(char::is_control)&&t.sequence>0&&t.sequence<=revision&&t.committed_ms>0
+            &&profile(&t.source_profile_id)&&t.source_profile_revision>0
+            &&t.source_role.as_ref().is_some_and(|r|role(r,true)&&r.project_generation==t.source_project_generation);
+        let row_count=v.checklist.len()+v.delegations.len();
+        let main_valid=match &v.main{
+            None=>v.total==0&&row_count==0,
+            Some(m)=>id(&m.conversation_id)&&m.revision>0&&m.revision<=high&&m.updated_ms>0
+                &&profile(&m.profile_id)&&m.profile_revision>0&&m.role.as_ref().is_some_and(|r|role(r,true))
+                &&CoordinatorRecordedPhase::try_from(m.recorded_phase).is_ok_and(|p|p!=CoordinatorRecordedPhase::Unspecified)
+                &&m.title.as_ref().is_none_or(|t|text(t,16,m.revision))&&m.summary.as_ref().is_none_or(|t|text(t,128,m.revision))
+                &&m.own_checklist_progress.as_ref().is_some_and(|c|c.done<=c.total&&c.total<=256)
+                &&v.checklist.iter().all(|i|id(&i.id)&&!i.title.trim().is_empty()&&i.title.chars().count()<=128&&i.revision>0&&i.revision<=m.revision
+                    &&i.created_ms>0&&i.updated_ms>=i.created_ms&&ResearchTodoStatus::try_from(i.status).is_ok_and(|s|s!=ResearchTodoStatus::Unspecified))
+                &&v.delegations.iter().all(|d|id(&d.child_task_id)&&d.child_task_id!=m.conversation_id&&d.source_conversation_id==m.conversation_id
+                    &&d.sequence>0&&d.sequence<=m.revision&&d.created_ms>0&&d.source_role.as_ref().is_some_and(|r|role(r,true))
+                    &&d.target_role.as_ref().is_some_and(|r|role(r,false)&&d.source_role.as_ref().is_some_and(|s|s.project_generation==r.project_generation))),
+        };
+        let end=offset.checked_add(row_count as u32);
+        if v.scope.as_ref()!=Some(&scope)||v.selection!=selection as i32||v.offset!=offset||offset>v.total
+            ||(offset==v.total&&v.total!=0)||row_count>limit as usize||!main_valid
+            ||(selection==CoordinatorPageKind::Checklist&&(!v.delegations.is_empty()||v.total>256))
+            ||(selection==CoordinatorPageKind::Delegations&&(!v.checklist.is_empty()||v.total>4096))
+            ||end.is_none_or(|n|n>v.total||v.next_offset!=(n<v.total).then_some(n)||(n<v.total&&row_count!=limit as usize)){
+            return self.unexpected()
         }
         Ok(v)
     }

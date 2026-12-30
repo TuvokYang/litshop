@@ -2,7 +2,7 @@
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {create,toBinary} from '@bufbuild/protobuf';
-import {ReviewMetadataMutationSchema, ResearchProgressEventKind, ResearchTaskStatus, ResearchTodoStatus, ResearchRole, ResearchWorkCoverage, ResearchTurnOutcome, ResearchTokenBasis} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
+import {ReviewMetadataMutationSchema, ResearchProgressEventKind, CoordinatorPageKind, CoordinatorRecordedPhase, ResearchTaskStatus, ResearchTodoStatus, ResearchRole, ResearchWorkCoverage, ResearchTurnOutcome, ResearchTokenBasis} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 import { FrameDecoder, encode, PreviewAvailability, DocumentKind, MutationDisposition, RecoveryState, RecoveryAction } from '../src/rpc';
 const args=process.argv.slice(2);
 if(args.length<2||args[0]!=='--library'||!path.isAbsolute(args[1]))process.exit(91);
@@ -17,7 +17,7 @@ const reply=(case_: string,value:object,forcedId=id)=>{
 };
 const owner='e0f8d148-203a-4077-8f65-0e7b652e5315';
 let activeWriter=writer;
-const cap=()=>reply('capabilities',{protocolVersion:1,libraryRead:true,researchRead:research,...(research&&mode.startsWith('progress')&&mode!=='progress-legacy'?{researchProgress:true,researchProgressSession:progressSession,researchProgressMaxViews:2,researchProgressMaxPage:32,researchProgressIdleMs:300000,researchProgressEvents:mode.startsWith("progress-events")}:{}),maxFrameBytes:512*1024,maxPage:64,hostPdfPreview:PreviewAvailability.UNSUPPORTED,...((activeWriter&&mode!=='writer-denied')||mode==='unsolicited-writer'?{mutation:true,committedEventPoll:true,ownerSession:owner,metadataRecovery:mode.startsWith('recovery')&&mode!=='recovery-legacy'}:{})});
+const cap=()=>reply('capabilities',{protocolVersion:1,libraryRead:true,researchRead:research,...(research&&mode.startsWith('progress')&&mode!=='progress-legacy'?{researchProgress:true,researchProgressSession:progressSession,researchProgressMaxViews:2,researchProgressMaxPage:32,researchProgressIdleMs:300000,researchProgressEvents:mode.startsWith("progress-events"),researchCoordinatorProgress:mode.startsWith("progress-coordinator")}:{}),maxFrameBytes:512*1024,maxPage:64,hostPdfPreview:PreviewAvailability.UNSUPPORTED,...((activeWriter&&mode!=='writer-denied')||mode==='unsolicited-writer'?{mutation:true,committedEventPoll:true,ownerSession:owner,metadataRecovery:mode.startsWith('recovery')&&mode!=='recovery-legacy'}:{})});
 let pending:any;let recoveryPending:any;let recoveryStatus:any;let saved:any;let seq=0n;const epoch='4a2c5014-6277-4506-8c92-fbd5ac47b082';const sha='1'.repeat(64);
 const fixedItem={id:'00000000-0000-0000-0000-000000000001',title:'Synthetic item',revision:7n};
 const editable={title:fixedItem.title,creators:['Synthetic author'],tags:[],collections:[]};
@@ -61,6 +61,23 @@ const decoder=new FrameDecoder(frame=>{
   if(method.case==='openResearchProgress'){
     if(!research||!mode.startsWith('progress')||mode==='progress-legacy'||method.value.progressSession!==progressSession||method.value.projectId!==projectId||method.value.expectedProjectGeneration!==5n||progressOpen)process.exit(114);
     progressOpen=true;reply('researchProgressOpened',{scope,projectName:projectSummary.name,scheduleInitialized:true,totalTasks:2,totalTodos:2,totalAttempts:1,taskProgress:counts(0,2),todoProgress:counts(1,2)});return;
+  }
+  if(method.case==='readCoordinatorProgress'){
+    const v=method.value;
+    if(!progressOpen||!mode.startsWith('progress-coordinator')||v.progressSession!==progressSession||v.scope?.viewId!==scope.viewId||v.scope.scheduleSha256!==scope.scheduleSha256||v.limit<1||v.limit>32)process.exit(122);
+    const mainId='00000000-0000-0000-0000-000000000099';
+    const coordinatorRole={...actualAgent.role,role:ResearchRole.COORDINATOR,name:'Main coordinator'};
+    const main={conversationId:mainId,revision:12n,recordedPhase:CoordinatorRecordedPhase.ACTIVE,profileId:actualAgent.profileId,profileRevision:1n,role:coordinatorRole,updatedMs:times.updatedMs,
+      title:{value:'研究',sequence:8n,committedMs:times.createdMs,sourceProjectGeneration:5n,sourceProfileId:actualAgent.profileId,sourceProfileRevision:1n,sourceRole:coordinatorRole},
+      ownChecklistProgress:counts(1,1)};
+    const checklist=[{id:'00000000-0000-0000-0000-000000000098',title:'核对',revision:9n,status:ResearchTodoStatus.DONE,createdMs:times.createdMs,updatedMs:times.updatedMs,endedMs:times.updatedMs}];
+    const delegations=[{childTaskId:mode==='progress-coordinator-bad'?mainId:taskB,sourceConversationId:mainId,sequence:10n,createdMs:times.updatedMs,sourceRole:coordinatorRole,targetRole:actualAgent.role}];
+    const absent=mode==='progress-coordinator-absent';
+    const values=absent?[]:v.selection===CoordinatorPageKind.CHECKLIST?checklist:delegations;
+    const page=values.slice(v.offset,v.offset+v.limit);
+    reply('coordinatorProgressPage',{scope,main:absent?undefined:main,selection:v.selection,offset:v.offset,total:values.length,
+      checklist:v.selection===CoordinatorPageKind.CHECKLIST?page:[],delegations:v.selection===CoordinatorPageKind.DELEGATIONS?page:[]});
+    return;
   }
   if(method.case==='readResearchProgressEvents'){
     const v=method.value;

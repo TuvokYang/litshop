@@ -21,6 +21,7 @@ prost-build = "=0.13.5"
 protoc-bin-vendored = "=3.2.0"
 [dev-dependencies]
 tempfile = "3"
+litshop-plugins = { path = "../litshop-plugins" }
 
 [[bin]]
 name = "litshopd"

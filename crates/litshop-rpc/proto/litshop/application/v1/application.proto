@@ -47,6 +47,7 @@ message Capabilities {
   uint32 research_progress_max_page = 73;
   uint32 research_progress_idle_ms = 74;
   bool research_progress_events = 75; // verified scheduler metadata only
+  bool research_coordinator_progress = 76; // distinct verified main Coordinator; read-only
 }
 message HostCapabilities {
   bool preview_capability = 1;
@@ -108,6 +109,7 @@ message ApplicationRequest {
     ReadResearchProgressPage read_research_progress_page = 71;
     ReleaseResearchProgress release_research_progress = 72;
     ReadResearchProgressEvents read_research_progress_events = 75;
+    ReadCoordinatorProgress read_coordinator_progress = 76;
   }
 }
 message ApplicationResponse {
@@ -128,6 +130,7 @@ message ApplicationResponse {
     ResearchProgressHeader research_progress_opened = 70;
     ResearchProgressPage research_progress_page = 71;
     ResearchProgressEventsPage research_progress_events_page = 75;
+    CoordinatorProgressPage coordinator_progress_page = 76;
   }
 }
 
@@ -461,6 +464,40 @@ message ResearchRecordedTurn {
   ResearchTurnOutcome outcome = 8;
   ResearchTurnStatistics statistics = 9; // latest linked physical turn, not total/live
 }
+// Current exact owner assignment metadata; never an actual launch, proof
+// of profile availability, or tool grant. A stale/retired binding is absent.
+message ResearchAssignedRole {
+  string project_id = 1;
+  uint64 project_generation = 2;
+  string binding_id = 3;
+  uint64 binding_revision = 4;
+  string profile_id = 5;
+  uint64 profile_revision = 6;
+  ResearchRole role = 7;
+  string name = 8;
+}
+message ResearchSummarySource {
+  string project_id = 1;
+  uint64 project_generation = 2;
+  string task_id = 3;
+  uint64 task_revision = 4;
+  uint64 source_revision = 5;
+  optional string attempt_id = 6;
+}
+message ResearchSummaryProfile {
+  string profile_id = 1;
+  uint64 profile_revision = 2;
+}
+// Actual current committed summary from the existing summary journal.
+// The summary profile may differ from the executing Agent. Neither the
+// title nor the overview is an instruction or a permanent task title.
+message ResearchCommittedTaskSummary {
+  ResearchSummarySource source = 1;
+  ResearchSummaryProfile profile = 2;
+  string title = 3;
+  string overview = 4;
+  uint64 committed_at_ms = 5;
+}
 message ResearchTaskProjection {
   string id = 1;
   uint64 revision = 2;
@@ -478,6 +515,8 @@ message ResearchTaskProjection {
   ResearchDelegationReceipt delegation = 14;
   ResearchMeasuredWork effective_work = 15;
   ResearchRecordedTurn latest_recorded_turn = 16;
+  ResearchAssignedRole assigned_role = 17; // exact current binding, not actual attempt
+  ResearchCommittedTaskSummary committed_summary = 18; // absent if stale/unrecorded
 }
 message ResearchTodoProjection {
   string id = 1;
@@ -632,4 +671,78 @@ message ResearchProgressEventsPage {
   bool history_gap = 5;
   repeated ResearchProgressEvent events = 6;
   optional uint64 next_after_sequence = 7;
+}
+
+
+// The main Coordinator is not a child task. An omitted main is unknown/not
+// created; never infer it from the first task. All fields are frozen to the
+// same opaque verified progress view, not a cross-process live actor claim.
+enum CoordinatorRecordedPhase {
+  COORDINATOR_RECORDED_PHASE_UNSPECIFIED = 0;
+  COORDINATOR_RECORDED_PHASE_RESERVED = 1;
+  COORDINATOR_RECORDED_PHASE_ACTIVE = 2;
+  COORDINATOR_RECORDED_PHASE_CLOSED = 3;
+  COORDINATOR_RECORDED_PHASE_INTERRUPTED = 4;
+}
+enum CoordinatorPageKind {
+  COORDINATOR_PAGE_KIND_UNSPECIFIED = 0;
+  COORDINATOR_PAGE_KIND_CHECKLIST = 1;
+  COORDINATOR_PAGE_KIND_DELEGATIONS = 2;
+}
+message ReadCoordinatorProgress {
+  string progress_session = 1;
+  ResearchProgressScope scope = 2;
+  CoordinatorPageKind selection = 3;
+  uint32 offset = 4;
+  uint32 limit = 5;
+}
+message CoordinatorRecordedText {
+  string value = 1;
+  uint64 sequence = 2;
+  uint64 committed_ms = 3;
+  uint64 source_project_generation = 4;
+  string source_profile_id = 5;
+  uint64 source_profile_revision = 6;
+  ResearchRoleReceipt source_role = 7;
+}
+message CoordinatorRecordedMain {
+  string conversation_id = 1;
+  uint64 revision = 2;
+  CoordinatorRecordedPhase recorded_phase = 3;
+  string profile_id = 4;
+  uint64 profile_revision = 5;
+  ResearchRoleReceipt role = 6;
+  uint64 updated_ms = 7;
+  CoordinatorRecordedText title = 8;
+  CoordinatorRecordedText summary = 9;
+  ResearchProgressCounts own_checklist_progress = 10;
+}
+message CoordinatorChecklistRow {
+  string id = 1;
+  string title = 2;
+  uint64 revision = 3;
+  ResearchTodoStatus status = 4;
+  uint64 created_ms = 5;
+  uint64 updated_ms = 6;
+  optional uint64 started_ms = 7;
+  optional uint64 ended_ms = 8;
+  optional uint64 invalidated_ms = 9;
+}
+message CoordinatorDelegationRow {
+  string child_task_id = 1;
+  string source_conversation_id = 2;
+  uint64 sequence = 3;
+  uint64 created_ms = 4;
+  ResearchRoleReceipt source_role = 5;
+  ResearchRoleReceipt target_role = 6;
+}
+message CoordinatorProgressPage {
+  ResearchProgressScope scope = 1;
+  CoordinatorRecordedMain main = 2;
+  CoordinatorPageKind selection = 3;
+  uint32 offset = 4;
+  uint32 total = 5;
+  repeated CoordinatorChecklistRow checklist = 6;
+  repeated CoordinatorDelegationRow delegations = 7;
+  optional uint32 next_offset = 8;
 }

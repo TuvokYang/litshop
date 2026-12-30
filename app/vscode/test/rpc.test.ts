@@ -1,4 +1,5 @@
 import { test } from 'node:test';
+import {CoordinatorPageKind,CoordinatorRecordedPhase} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 import assert from 'node:assert/strict';
 import { mkdtemp, mkdir, writeFile, readFile, rm, realpath } from 'node:fs/promises';
 import path from 'node:path';
@@ -376,6 +377,36 @@ test('RPC75 synthetic malformed structural event fails closed',{skip:process.pla
     try{
       const view=await c.openResearchProgress((await c.studies()).projects[0]);
       await assert.rejects(c.readResearchProgressEvents(view,10n,2),/Malformed structural/);assert(c.isClosed);
+    }finally{await c.dispose();}
+  });
+});
+test('RPC76 synthetic exact held Coordinator view, separate checklist and delegation', {skip:process.platform==='win32'},async()=>{
+  for(const mode of ['progress-coordinator','progress-coordinator-absent']){
+    await fixture(mode,async scope=>{
+      const c=await ApplicationClient.connect(scope,noPdf);
+      try{
+        assert(c.canReadCoordinatorProgress);const view=await c.openResearchProgress((await c.studies()).projects[0]);
+        await assert.rejects(c.readCoordinatorProgress({...view},CoordinatorPageKind.CHECKLIST),/changed or busy/);
+        const page=await c.readCoordinatorProgress(view,CoordinatorPageKind.CHECKLIST,0,1);
+        const relations=await c.readCoordinatorProgress(view,CoordinatorPageKind.DELEGATIONS,0,1);
+        if(mode.endsWith('absent')){assert(!page.main&&!relations.main);assert.equal(page.total,0);}
+        else{
+          assert.equal(page.main?.recordedPhase,CoordinatorRecordedPhase.ACTIVE);
+          assert.equal(page.main?.title?.value,'研究');assert.equal(page.main?.ownChecklistProgress?.done,1);assert.equal(page.checklist.length,1);
+          assert.equal(relations.delegations[0].sourceConversationId,page.main?.conversationId);
+          assert.notEqual(relations.delegations[0].childTaskId,page.main?.conversationId);
+        }
+        await c.releaseResearchProgress(view);
+      }finally{await c.dispose();}
+    });
+  }
+});
+test('RPC76 synthetic self-delegation is rejected', {skip:process.platform==='win32'},async()=>{
+  await fixture('progress-coordinator-bad',async scope=>{
+    const c=await ApplicationClient.connect(scope,noPdf);try{
+      const view=await c.openResearchProgress((await c.studies()).projects[0]);
+      await assert.rejects(c.readCoordinatorProgress(view,CoordinatorPageKind.DELEGATIONS),/Invalid Coordinator delegation provenance/);
+      assert(c.isClosed);
     }finally{await c.dispose();}
   });
 });

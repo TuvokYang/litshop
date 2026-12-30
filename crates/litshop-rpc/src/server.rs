@@ -150,6 +150,7 @@ impl ReadScope {
             metadata_recovery: self.writer.is_some(),
             research_progress: self.progress.is_some(),
             research_progress_events:self.progress.is_some(),
+            research_coordinator_progress:self.progress.is_some(),
             research_progress_session: self.progress.as_ref().map(|p|p.session().to_owned()).unwrap_or_default(),
             research_progress_max_views: self.progress.as_ref().map(|_|crate::progress::MAX_VIEWS).unwrap_or(0),
             research_progress_max_page: self.progress.as_ref().map(|_|crate::progress::MAX_PROGRESS_PAGE).unwrap_or(0),
@@ -293,6 +294,8 @@ impl ReadScope {
             }
             Method::OpenResearchProgress(req)=>self.progress.as_mut().ok_or_else(||RpcError::new(-32003,"Research root was not authorized at startup"))?
                 .open(&self.library,self.studies.as_ref(),req).map(Reply::ResearchProgressOpened),
+            Method::ReadCoordinatorProgress(req)=>self.progress.as_mut().ok_or_else(||RpcError::new(-32003,"Research root was not authorized at startup"))?
+                .read_coordinator(&self.library,self.studies.as_ref(),req).map(Reply::CoordinatorProgressPage),
             Method::ReadResearchProgressEvents(req)=>self.progress.as_mut().ok_or_else(||RpcError::new(-32003,"Research root was not authorized at startup"))?
                 .read_events(&self.library,self.studies.as_ref(),req).map(Reply::ResearchProgressEventsPage),
             Method::ReadResearchProgressPage(req)=>self.progress.as_mut().ok_or_else(||RpcError::new(-32003,"Research root was not authorized at startup"))?

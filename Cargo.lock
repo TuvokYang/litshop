@@ -4150,6 +4150,7 @@ dependencies = [
  "anyhow",
  "hex",
  "litshop-core",
+ "litshop-plugins",
  "litshop-research",
  "prost",
  "prost-build",

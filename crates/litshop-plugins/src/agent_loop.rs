@@ -70,6 +70,7 @@ pub struct ReviewToken { key:LoopKey,sequence:u64,turn:u64 }
 impl ReviewToken {
     pub fn key(&self)->&LoopKey{&self.key}
     pub fn turn(&self)->u64{self.turn}
+    pub fn sequence(&self)->u64{self.sequence}
 }
 #[derive(Debug,Clone,PartialEq,Eq)]
 pub enum StartOrigin { OwnerReviewed, QueueReviewed{entry_id:String} }

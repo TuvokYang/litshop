@@ -29,6 +29,7 @@ pub(crate) struct ProgressCapture {
     pub events_discarded_through:u64,
     /// Actual current source revision for each task with a stored summary.
     pub summary_source_revisions:BTreeMap<String,u64>,
+    pub coordinator:Option<CoordinatorProgress>,
 }
 impl StudyScheduleBinding {
     pub(super) fn read_only_connection(&self)->Result<Connection>{
@@ -86,7 +87,7 @@ impl StudyScheduleBinding {
         let (events,events_discarded_through)=events.finish();
         let summary_source_revisions=projection.tasks.iter().filter_map(|(id,record)|
             record.summary.as_ref().map(|_|(id.clone(),record.summary_source_revision))).collect();
-        Ok(ProgressCapture{dashboard:projection.dashboard(),stamp:(head.seq,head.digest),attempts,delegations,events,events_discarded_through,summary_source_revisions})
+        Ok(ProgressCapture{dashboard:projection.dashboard(),stamp:(head.seq,head.digest),attempts,delegations,events,events_discarded_through,summary_source_revisions,coordinator:projection.coordinator.main.clone()})
     }
     /// Lightweight publication fence against a newer committed journal head.
     /// The actual frozen rows were verified by capture_progress. A changed

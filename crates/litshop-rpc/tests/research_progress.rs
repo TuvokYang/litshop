@@ -237,3 +237,81 @@ fn actual_daemon_incremental_progress_events_exact_order_and_no_payload()->Resul
     c.release_research_progress(current)?;
     Ok(())
 }
+
+#[test]
+fn actual_daemon_coordinator_read_does_not_invent_main_from_legacy_tasks()->Result<()>{
+    use litshop_rpc::CoordinatorPageKind;
+    let mut f=fixture()?;let snapshot=f.project.snapshot()?;
+    let mut c=Client::connect_with_progress_archive(opts(&f,true),f.archive.clone())?;
+    assert!(c.capabilities().research_coordinator_progress);
+    let opened=c.open_research_progress(snapshot.id,snapshot.generation)?;
+    assert_eq!(opened.total_tasks,2);
+    let scope=opened.scope.unwrap();
+    for kind in [CoordinatorPageKind::Checklist,CoordinatorPageKind::Delegations]{
+        let page=c.read_coordinator_progress(scope.clone(),kind,0,1)?;
+        assert_no_paths(&page,&f);assert!(page.main.is_none());assert_eq!(page.total,0);
+        assert!(page.checklist.is_empty()&&page.delegations.is_empty()&&page.next_offset.is_none());
+    }
+    let dash=f.store.dashboard()?;
+    f.store.set_todo_status(dash.schedule.revision,&f.task,rev(&f.store,&f.task)?,Some(f.run.clone()),&f.todo,
+        dash.todos.iter().find(|i|i.id==f.todo).unwrap().revision,TodoStatus::Running,"Actual owner choice",&||true)?;
+    typed_error(c.read_coordinator_progress(scope,CoordinatorPageKind::Checklist,0,1),-32031);
+    Ok(())
+}
+
+/// Positive cross-process read of the real isolated fixture written by the
+/// native Coordinator test only after its peer completes and worker reaps.
+#[test]
+#[ignore="requires explicit successfully completed LITSHOP_COORDINATOR_FIXTURE_ROOT"]
+fn actual_native_coordinator_fixture_rpc76_positive_with_five_role_dependencies()->Result<()>{
+    let root=PathBuf::from(std::env::var_os("LITSHOP_COORDINATOR_FIXTURE_ROOT").context("Missing explicit successful fixture root")?);
+    assert!(root.is_absolute()&&root.file_name().and_then(|v|v.to_str()).is_some_and(|v|v.starts_with("litshop-coordinator-fixture-")));
+    let marker:serde_json::Value=serde_json::from_slice(&std::fs::read(root.join(".litshop-preview.json"))?)?;
+    assert_eq!(marker,serde_json::json!({"version":1,"purpose":"litshop-dev-preview"}));
+    let receipt:serde_json::Value=serde_json::from_slice(&std::fs::read(root.join("fixture.json"))?)?;
+    assert_eq!(receipt["syntheticTestOnly"],true);assert_eq!(receipt["actualLocalAcp"],true);assert_eq!(receipt["childrenDispatched"],false);
+    let project_id=receipt["projectId"].as_str().context("Fixture project identity")?.to_owned();
+    let generation=receipt["projectGeneration"].as_u64().context("Fixture project generation")?;
+    let main_id=receipt["mainConversationId"].as_str().context("Fixture main identity")?;
+    let mut opt=SpawnOptions::new(daemon(),root.join("library"),"actual-coordinator-fixture");
+    opt.research_base=Some(root.join("studies"));let mut c=Client::connect(opt)?;
+    assert!(c.capabilities().research_coordinator_progress);
+    let h=c.open_research_progress(project_id.clone(),generation)?;assert_eq!(h.total_tasks,5);
+    let scope=h.scope.context("Fixture held view")?;
+    let own=c.read_coordinator_progress(scope.clone(),CoordinatorPageKind::Checklist,0,1)?;
+    let main=own.main.as_ref().context("Actual main unavailable")?;
+    assert_eq!(main.conversation_id,main_id);assert_eq!(main.recorded_phase,CoordinatorRecordedPhase::Closed as i32);
+    assert_eq!(main.title.as_ref().unwrap().value,"实证协调");assert_eq!(main.summary.as_ref().unwrap().value,"实际规划与委派");
+    assert_eq!(own.total,1);assert_eq!(own.checklist.len(),1);assert_eq!(own.checklist[0].status,ResearchTodoStatus::Done as i32);
+    assert_eq!(main.own_checklist_progress.as_ref().unwrap().done,1);
+    let mut cursor=0;let mut edges=BTreeMap::new();loop{
+        let page=c.read_coordinator_progress(scope.clone(),CoordinatorPageKind::Delegations,cursor,2)?;
+        assert_eq!(page.main.as_ref().unwrap().conversation_id,main_id);assert_eq!(page.total,5);
+        for e in page.delegations{
+            assert_eq!(e.source_conversation_id,main_id);assert_ne!(e.child_task_id,main_id);
+            assert_eq!(e.source_role.as_ref().unwrap().role,ResearchRole::Coordinator as i32);
+            assert!(edges.insert(e.child_task_id.clone(),e.target_role.unwrap()).is_none());
+        }
+        match page.next_offset{Some(next)=>cursor=next,None=>break}
+    }
+    let page=c.read_research_progress_page(scope.clone(),tasks(),None,8)?;
+    let Some(Rows::Tasks(rows))=page.rows else{panic!("Missing fixture task rows")};
+    assert_eq!(rows.rows.len(),5);assert_eq!(edges.len(),5);
+    for t in &rows.rows{
+        assert_eq!(t.status,ResearchTaskStatus::Pending as i32);assert!(t.actual_attempt_agent.is_none()&&t.active_run.is_none());
+        let role=t.assigned_role.as_ref().context("Bound role missing")?;
+        let exact=&edges[&t.id];assert_eq!(role.role,exact.role);assert_eq!(role.binding_id,exact.binding_id);
+        assert_eq!(role.binding_revision,exact.binding_revision);
+    }
+    let task=|title:&str|rows.rows.iter().find(|t|t.title==title).unwrap();
+    let ex=task("Extract evidence");let serial=task("Analyze evidence");let verify=task("Verify analysis");let review=task("Review analysis");let writer=task("Synthesize report");
+    assert_eq!(ex.assigned_role.as_ref().unwrap().role,ResearchRole::Executor as i32);
+    assert_eq!(serial.dependencies,vec![ex.id.clone()]);
+    assert_eq!(verify.dependencies,vec![serial.id.clone()]);assert_eq!(review.dependencies,vec![serial.id.clone()]);
+    assert_eq!(writer.dependencies,vec![verify.id.clone(),review.id.clone()]);
+    assert_eq!(verify.assigned_role.as_ref().unwrap().role,ResearchRole::Verifier as i32);
+    assert_eq!(review.assigned_role.as_ref().unwrap().role,ResearchRole::Reviewer as i32);
+    assert_eq!(writer.assigned_role.as_ref().unwrap().role,ResearchRole::Writer as i32);
+    c.release_research_progress(scope)?;
+    Ok(())
+}

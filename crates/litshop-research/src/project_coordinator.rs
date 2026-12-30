@@ -21,9 +21,16 @@ pub struct CoordinatorActor {
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
+pub struct CoordinatorNativeReceipt {
+    pub logical_id:String,pub permit_sequence:u64,pub call_sha256:String,
+}
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct CoordinatorControl {
     /// Exact host-admitted control/tool receipt, not supplied by model args.
     pub actor:CoordinatorActor,pub turn:u64,pub request_id:String,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub native:Option<CoordinatorNativeReceipt>,
 }
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -57,6 +64,7 @@ pub struct CoordinatorProgress {
 pub(super) struct CoordinatorProjection {
     pub(super) main:Option<CoordinatorProgress>,
     epochs:BTreeSet<String>, requests:BTreeSet<(String,String)>,
+    native_requests:BTreeSet<(String,String,u64,u64,String)>,
 }
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(tag="operation",rename_all="snake_case",deny_unknown_fields)]
@@ -82,6 +90,12 @@ impl CoordinatorProjection {
         let m=self.exact(expected)?;
         ensure!(m.phase==CoordinatorPhase::RecordedActive&&m.actor.as_ref()==Some(&source.actor)
             &&source.turn>0&&valid_id(&source.request_id),"Stale Coordinator actor or control");
+        if let Some(n)=&source.native{
+            ensure!(valid_id(&n.logical_id)&&n.permit_sequence>0&&n.call_sha256.len()==64&&n.call_sha256.bytes().all(|c|c.is_ascii_digit()||(b'a'..=b'f').contains(&c)),
+                "Invalid accepted native Coordinator receipt");
+            ensure!(self.native_requests.insert((source.actor.session_epoch.clone(),n.logical_id.clone(),source.turn,n.permit_sequence,n.call_sha256.clone())),
+                "Accepted native Coordinator receipt already used");
+        }
         ensure!(self.requests.insert((source.actor.session_epoch.clone(),source.request_id.clone())),
             "Coordinator control receipt already used");
         Ok(())
@@ -326,7 +340,7 @@ mod tests{
         let actor=CoordinatorActor{project_id:project,project_generation:1,conversation_id:chat,session_epoch:new_id(),agent:a};
         let m=s.coordinator_progress()?.unwrap();
         s.append(vec![Action::Coordinator{operation:CoordinatorEvent::Activate{expected:m.revision,actor:actor.clone()}}])?;
-        let source=||CoordinatorControl{actor:actor.clone(),turn:1,request_id:new_id()};
+        let source=||CoordinatorControl{actor:actor.clone(),turn:1,request_id:new_id(),native:None};
         let item=new_id();let m=s.coordinator_progress()?.unwrap();
         s.append(vec![Action::Coordinator{operation:CoordinatorEvent::TodoAdd{expected:m.revision,source:source(),id:item.clone(),title:"检测".into()}}])?;
         let first_revision=s.coordinator_progress()?.unwrap().checklist[&item].revision;
@@ -352,7 +366,7 @@ mod tests{
         s.append(vec![Action::Coordinator{operation:CoordinatorEvent::Reserve{project:project.clone(),conversation:chat.clone(),expected:None,agent:a.clone(),auxiliary_fingerprint:None}}])?;
         let actor=CoordinatorActor{project_id:project,project_generation:1,conversation_id:chat,session_epoch:new_id(),agent:a};
         let m=s.coordinator_progress()?.unwrap();s.append(vec![Action::Coordinator{operation:CoordinatorEvent::Activate{expected:m.revision,actor:actor.clone()}}])?;
-        let source=||CoordinatorControl{actor:actor.clone(),turn:1,request_id:new_id()};
+        let source=||CoordinatorControl{actor:actor.clone(),turn:1,request_id:new_id(),native:None};
         let m=s.coordinator_progress()?.unwrap();
         assert!(s.append(vec![Action::Coordinator{operation:CoordinatorEvent::Title{expected:m.revision,source:source(),value:"研".repeat(17)}}]).is_err());
         let control=source();
