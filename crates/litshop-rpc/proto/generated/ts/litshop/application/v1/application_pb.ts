@@ -10,7 +10,7 @@ import type { Message } from "@bufbuild/protobuf";
  * Describes the file litshop/application/v1/application.proto.
  */
 export const file_litshop_application_v1_application: GenFile = /*@__PURE__*/
-  fileDesc("CihsaXRzaG9wL2FwcGxpY2F0aW9uL3YxL2FwcGxpY2F0aW9uLnByb3RvEhZsaXRzaG9wLmFwcGxpY2F0aW9uLnYxIu8CCgVGcmFtZRJJChNhcHBsaWNhdGlvbl9yZXF1ZXN0GAEgASgLMioubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5BcHBsaWNhdGlvblJlcXVlc3RIABJLChRhcHBsaWNhdGlvbl9yZXNwb25zZRgCIAEoCzIrLmxpdHNob3AuYXBwbGljYXRpb24udjEuQXBwbGljYXRpb25SZXNwb25zZUgAEjsKDGhvc3RfcmVxdWVzdBgDIAEoCzIjLmxpdHNob3AuYXBwbGljYXRpb24udjEuSG9zdFJlcXVlc3RIABI9Cg1ob3N0X3Jlc3BvbnNlGAQgASgLMiQubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5Ib3N0UmVzcG9uc2VIABJFChFhcHBsaWNhdGlvbl9ldmVudBgFIAEoCzIoLmxpdHNob3AuYXBwbGljYXRpb24udjEuQXBwbGljYXRpb25FdmVudEgAQgsKCWRpcmVjdGlvbiIpCghScGNFcnJvchIMCgRjb2RlGAEgASgFEg8KB21lc3NhZ2UYAiABKAkiBwoFRW1wdHkicwoKSW5pdGlhbGl6ZRIYChBwcm90b2NvbF92ZXJzaW9uGAEgASgNEhMKC2NsaWVudF9uYW1lGAIgASgJEjYKBGhvc3QYAyABKAsyKC5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLkhvc3RDYXBhYmlsaXRpZXMi4gIKDENhcGFiaWxpdGllcxIYChBwcm90b2NvbF92ZXJzaW9uGAEgASgNEhQKDGxpYnJhcnlfcmVhZBgCIAEoCBIVCg1yZXNlYXJjaF9yZWFkGAMgASgIEhAKCG11dGF0aW9uGAQgASgIEhoKEmV2ZW50X3N1YnNjcmlwdGlvbhgFIAEoCBIYChB3b3Jrc3BhY2VfYnJpZGdlGAYgASgIEhwKFGFnZW50X3J1bnRpbWVfYnJpZGdlGAcgASgIEhcKD21heF9mcmFtZV9ieXRlcxgIIAEoDRIQCghtYXhfcGFnZRgJIAEoDRJFChBob3N0X3BkZl9wcmV2aWV3GAogASgOMisubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5QcmV2aWV3QXZhaWxhYmlsaXR5EhUKDW93bmVyX3Nlc3Npb24YCyABKAkSHAoUY29tbWl0dGVkX2V2ZW50X3BvbGwYDCABKAginwEKEEhvc3RDYXBhYmlsaXRpZXMSGgoScHJldmlld19jYXBhYmlsaXR5GAEgASgIEhUKDW9wZW5fZG9jdW1lbnQYAiABKAgSEQoJc2hvd19kaWZmGAMgASgIEhEKCXBpY2tfZmlsZRgEIAEoCBIZChFjdXJyZW50X3dvcmtzcGFjZRgFIAEoCBIXCg93YXRjaF93b3Jrc3BhY2UYBiABKAgiJwoKSXRlbUN1cnNvchINCgV0aXRsZRgBIAEoCRIKCgJpZBgCIAEoCSJNCglMaXN0SXRlbXMSMQoFYWZ0ZXIYASABKAsyIi5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLkl0ZW1DdXJzb3ISDQoFbGltaXQYAiABKA0iXgoLU2VhcmNoSXRlbXMSDQoFcXVlcnkYASABKAkSMQoFYWZ0ZXIYAiABKAsyIi5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLkl0ZW1DdXJzb3ISDQoFbGltaXQYAyABKA0iFQoHR2V0SXRlbRIKCgJpZBgBIAEoCSI6CgtJdGVtU3VtbWFyeRIKCgJpZBgBIAEoCRINCgV0aXRsZRgCIAEoCRIQCghyZXZpc2lvbhgDIAEoBCJwCghJdGVtUGFnZRIyCgVpdGVtcxgBIAMoCzIjLmxpdHNob3AuYXBwbGljYXRpb24udjEuSXRlbVN1bW1hcnkSMAoEbmV4dBgCIAEoCzIiLmxpdHNob3AuYXBwbGljYXRpb24udjEuSXRlbUN1cnNvciIfCg5PcHRpb25hbFN0cmluZxINCgV2YWx1ZRgBIAEoCSLFAwoKSXRlbURldGFpbBI0CgdzdW1tYXJ5GAEgASgLMiMubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5JdGVtU3VtbWFyeRIQCghjcmVhdG9ycxgCIAMoCRIzCgNkb2kYAyABKAsyJi5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLk9wdGlvbmFsU3RyaW5nEjQKBGRhdGUYBCABKAsyJi5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLk9wdGlvbmFsU3RyaW5nEjsKC3B1YmxpY2F0aW9uGAUgASgLMiYubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5PcHRpb25hbFN0cmluZxI5CglpdGVtX3R5cGUYBiABKAsyJi5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLk9wdGlvbmFsU3RyaW5nEhMKC2F0dGFjaG1lbnRzGAcgASgNEg0KBW5vdGVzGAggASgNEhMKC2Fubm90YXRpb25zGAkgASgNEjoKCGVkaXRhYmxlGAogASgLMigubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5FZGl0YWJsZU1ldGFkYXRhEhcKD21hbmlmZXN0X3NoYTI1NhgLIAEoCSJUCgxMaXN0UmVzZWFyY2gSNQoFYWZ0ZXIYASABKAsyJi5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLk9wdGlvbmFsU3RyaW5nEg0KBWxpbWl0GAIgASgNIlMKD1Jlc2VhcmNoU3VtbWFyeRIKCgJpZBgBIAEoCRIMCgRuYW1lGAIgASgJEhIKCmdlbmVyYXRpb24YAyABKAQSEgoKcmVmZXJlbmNlcxgEIAEoDSJ/CgxSZXNlYXJjaFBhZ2USOQoIcHJvamVjdHMYASADKAsyJy5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLlJlc2VhcmNoU3VtbWFyeRI0CgRuZXh0GAIgASgLMiYubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5PcHRpb25hbFN0cmluZyKDBgoSQXBwbGljYXRpb25SZXF1ZXN0EhIKCnJlcXVlc3RfaWQYASABKAQSOAoKaW5pdGlhbGl6ZRgCIAEoCzIiLmxpdHNob3AuYXBwbGljYXRpb24udjEuSW5pdGlhbGl6ZUgAEjUKDGNhcGFiaWxpdGllcxgDIAEoCzIdLmxpdHNob3AuYXBwbGljYXRpb24udjEuRW1wdHlIABI5CgxsaXN0X2xpYnJhcnkYBCABKAsyIS5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLkxpc3RJdGVtc0gAEj0KDnNlYXJjaF9saWJyYXJ5GAUgASgLMiMubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5TZWFyY2hJdGVtc0gAEjMKCGdldF9pdGVtGAYgASgLMh8ubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5HZXRJdGVtSAASPQoNbGlzdF9yZXNlYXJjaBgHIAEoCzIkLmxpdHNob3AuYXBwbGljYXRpb24udjEuTGlzdFJlc2VhcmNoSAASSQoPcmV2aWV3X21ldGFkYXRhGAggASgLMi4ubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5SZXZpZXdNZXRhZGF0YU11dGF0aW9uSAASSQoPY29tbWl0X21ldGFkYXRhGAkgASgLMi4ubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5Db21taXRNZXRhZGF0YU11dGF0aW9uSAASRQoNY2FuY2VsX3JldmlldxgKIAEoCzIsLmxpdHNob3AuYXBwbGljYXRpb24udjEuQ2FuY2VsTXV0YXRpb25SZXZpZXdIABJFCg1yZXZva2Vfd3JpdGVyGAsgASgLMiwubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5SZXZva2VNZXRhZGF0YVdyaXRlckgAEkwKFXBvbGxfY29tbWl0dGVkX2V2ZW50cxgMIAEoCzIrLmxpdHNob3AuYXBwbGljYXRpb24udjEuUG9sbENvbW1pdHRlZEV2ZW50c0gAQggKBm1ldGhvZCLWBAoTQXBwbGljYXRpb25SZXNwb25zZRISCgpyZXF1ZXN0X2lkGAEgASgEEjEKBWVycm9yGAIgASgLMiAubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5ScGNFcnJvckgAEjwKDGNhcGFiaWxpdGllcxgDIAEoCzIkLmxpdHNob3AuYXBwbGljYXRpb24udjEuQ2FwYWJpbGl0aWVzSAASNQoJaXRlbV9wYWdlGAQgASgLMiAubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5JdGVtUGFnZUgAEjkKC2l0ZW1fZGV0YWlsGAUgASgLMiIubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5JdGVtRGV0YWlsSAASPQoNcmVzZWFyY2hfcGFnZRgGIAEoCzIkLmxpdHNob3AuYXBwbGljYXRpb24udjEuUmVzZWFyY2hQYWdlSAASQQoPbXV0YXRpb25fcmV2aWV3GAcgASgLMiYubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5NdXRhdGlvblJldmlld0gAEkMKEG11dGF0aW9uX3JlY2VpcHQYCCABKAsyJy5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLk11dGF0aW9uUmVjZWlwdEgAEjIKCWNvbXBsZXRlZBgJIAEoCzIdLmxpdHNob3AuYXBwbGljYXRpb24udjEuRW1wdHlIABJDChBjb21taXR0ZWRfZXZlbnRzGAogASgLMicubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5Db21taXR0ZWRFdmVudHNIAEIICgZyZXN1bHQirQMKEEVkaXRhYmxlTWV0YWRhdGESDQoFdGl0bGUYASABKAkSEAoIY3JlYXRvcnMYAiADKAkSDAoEdGFncxgDIAMoCRITCgtjb2xsZWN0aW9ucxgEIAMoCRIzCgNkb2kYBSABKAsyJi5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLk9wdGlvbmFsU3RyaW5nEjQKBGRhdGUYBiABKAsyJi5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLk9wdGlvbmFsU3RyaW5nEjsKC3B1YmxpY2F0aW9uGAcgASgLMiYubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5PcHRpb25hbFN0cmluZxI5CglpdGVtX3R5cGUYCCABKAsyJi5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLk9wdGlvbmFsU3RyaW5nEjMKA3VybBgJIAEoCzImLmxpdHNob3AuYXBwbGljYXRpb24udjEuT3B0aW9uYWxTdHJpbmcSPQoNYWJzdHJhY3RfdGV4dBgKIAEoCzImLmxpdHNob3AuYXBwbGljYXRpb24udjEuT3B0aW9uYWxTdHJpbmciSQoOQ3JlYXRlTWV0YWRhdGESNwoFYWZ0ZXIYASABKAsyKC5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLkVkaXRhYmxlTWV0YWRhdGEilQEKDEVkaXRNZXRhZGF0YRIPCgdpdGVtX2lkGAEgASgJEhkKEWV4cGVjdGVkX3JldmlzaW9uGAIgASgEEiAKGGV4cGVjdGVkX21hbmlmZXN0X3NoYTI1NhgDIAEoCRI3CgVhZnRlchgEIAEoCzIoLmxpdHNob3AuYXBwbGljYXRpb24udjEuRWRpdGFibGVNZXRhZGF0YSLCAQoWUmV2aWV3TWV0YWRhdGFNdXRhdGlvbhIVCg1vd25lcl9zZXNzaW9uGAEgASgJEhQKDG9wZXJhdGlvbl9pZBgCIAEoCRI4CgZjcmVhdGUYAyABKAsyJi5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLkNyZWF0ZU1ldGFkYXRhSAASNAoEZWRpdBgEIAEoCzIkLmxpdHNob3AuYXBwbGljYXRpb24udjEuRWRpdE1ldGFkYXRhSABCCwoJb3BlcmF0aW9uIswCCg5NdXRhdGlvblJldmlldxIUCgxvcGVyYXRpb25faWQYASABKAkSEQoJcmV2aWV3X2lkGAIgASgJEhUKDXJldmlld19zaGEyNTYYAyABKAkSOAoGYmVmb3JlGAQgASgLMigubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5FZGl0YWJsZU1ldGFkYXRhEjcKBWFmdGVyGAUgASgLMigubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5FZGl0YWJsZU1ldGFkYXRhEg8KB2l0ZW1faWQYBiABKAkSGQoRZXhwZWN0ZWRfcmV2aXNpb24YByABKAQSIAoYZXhwZWN0ZWRfbWFuaWZlc3Rfc2hhMjU2GAggASgJEjkKCGV4aXN0aW5nGAkgASgLMicubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5NdXRhdGlvblJlY2VpcHQiWQoWQ29tbWl0TWV0YWRhdGFNdXRhdGlvbhIVCg1vd25lcl9zZXNzaW9uGAEgASgJEhEKCXJldmlld19pZBgCIAEoCRIVCg1yZXZpZXdfc2hhMjU2GAMgASgJIkAKFENhbmNlbE11dGF0aW9uUmV2aWV3EhUKDW93bmVyX3Nlc3Npb24YASABKAkSEQoJcmV2aWV3X2lkGAIgASgJIi0KFFJldm9rZU1ldGFkYXRhV3JpdGVyEhUKDW93bmVyX3Nlc3Npb24YASABKAkiswEKD011dGF0aW9uUmVjZWlwdBIUCgxvcGVyYXRpb25faWQYASABKAkSQAoLZGlzcG9zaXRpb24YAiABKA4yKy5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLk11dGF0aW9uRGlzcG9zaXRpb24SMQoEaXRlbRgDIAEoCzIjLmxpdHNob3AuYXBwbGljYXRpb24udjEuSXRlbVN1bW1hcnkSFQoNcmV2aWV3X3NoYTI1NhgEIAEoCSIuCgtFdmVudEN1cnNvchINCgVlcG9jaBgBIAEoCRIQCghzZXF1ZW5jZRgCIAEoBCJvChNQb2xsQ29tbWl0dGVkRXZlbnRzEhUKDW93bmVyX3Nlc3Npb24YASABKAkSMgoFYWZ0ZXIYAiABKAsyIy5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLkV2ZW50Q3Vyc29yEg0KBWxpbWl0GAMgASgNIlwKDkNvbW1pdHRlZEV2ZW50EhAKCHNlcXVlbmNlGAEgASgEEjgKB3JlY2VpcHQYAiABKAsyJy5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLk11dGF0aW9uUmVjZWlwdCKWAQoPQ29tbWl0dGVkRXZlbnRzEjMKBmN1cnNvchgBIAEoCzIjLmxpdHNob3AuYXBwbGljYXRpb24udjEuRXZlbnRDdXJzb3ISFgoOcmVzZXRfcmVxdWlyZWQYAiABKAgSNgoGZXZlbnRzGAMgAygLMiYubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5Db21taXR0ZWRFdmVudCJHChFQcmV2aWV3Q2FwYWJpbGl0eRIyCgRraW5kGAEgASgOMiQubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5Eb2N1bWVudEtpbmQiUgoNUHJldmlld1Jlc3VsdBJBCgxhdmFpbGFiaWxpdHkYASABKA4yKy5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLlByZXZpZXdBdmFpbGFiaWxpdHkiVQoLRG9jdW1lbnRSZWYSEgoKb3BhcXVlX3VyaRgBIAEoCRIyCgRraW5kGAIgASgOMiQubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5Eb2N1bWVudEtpbmQidQoMT3BlbkRvY3VtZW50EjUKCGRvY3VtZW50GAEgASgLMiMubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5Eb2N1bWVudFJlZhIuCgRtb2RlGAIgASgOMiAubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5PcGVuTW9kZSJzCghTaG93RGlmZhIzCgZiZWZvcmUYASABKAsyIy5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLkRvY3VtZW50UmVmEjIKBWFmdGVyGAIgASgLMiMubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5Eb2N1bWVudFJlZiJRCghQaWNrRmlsZRIzCgVraW5kcxgBIAMoDjIkLmxpdHNob3AuYXBwbGljYXRpb24udjEuRG9jdW1lbnRLaW5kEhAKCG11bHRpcGxlGAIgASgIIkEKC1BpY2tlZEZpbGVzEjIKBWZpbGVzGAEgAygLMiMubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5Eb2N1bWVudFJlZiJYChBXb3Jrc3BhY2VCaW5kaW5nEhIKCnByb2plY3RfaWQYASABKAkSEgoKZ2VuZXJhdGlvbhgCIAEoBBIcChRvcGFxdWVfY2FwYWJpbGl0eV9pZBgDIAEoCSJLCg5XYXRjaFdvcmtzcGFjZRI5CgdiaW5kaW5nGAEgASgLMigubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5Xb3Jrc3BhY2VCaW5kaW5nIicKDFdhdGNoUmVjZWlwdBIXCg9zdWJzY3JpcHRpb25faWQYASABKAkioAMKC0hvc3RSZXF1ZXN0EhIKCnJlcXVlc3RfaWQYASABKAQSRwoScHJldmlld19jYXBhYmlsaXR5GAIgASgLMikubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5QcmV2aWV3Q2FwYWJpbGl0eUgAEj0KDW9wZW5fZG9jdW1lbnQYAyABKAsyJC5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLk9wZW5Eb2N1bWVudEgAEjUKCXNob3dfZGlmZhgEIAEoCzIgLmxpdHNob3AuYXBwbGljYXRpb24udjEuU2hvd0RpZmZIABI1CglwaWNrX2ZpbGUYBSABKAsyIC5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLlBpY2tGaWxlSAASOgoRd29ya3NwYWNlX2N1cnJlbnQYBiABKAsyHS5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLkVtcHR5SAASQQoPd29ya3NwYWNlX3dhdGNoGAcgASgLMiYubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5XYXRjaFdvcmtzcGFjZUgAQggKBm1ldGhvZCL5AgoMSG9zdFJlc3BvbnNlEhIKCnJlcXVlc3RfaWQYASABKAQSMQoFZXJyb3IYAiABKAsyIC5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLlJwY0Vycm9ySAASOAoHcHJldmlldxgDIAEoCzIlLmxpdHNob3AuYXBwbGljYXRpb24udjEuUHJldmlld1Jlc3VsdEgAEjIKCWNvbXBsZXRlZBgEIAEoCzIdLmxpdHNob3AuYXBwbGljYXRpb24udjEuRW1wdHlIABI0CgVmaWxlcxgFIAEoCzIjLmxpdHNob3AuYXBwbGljYXRpb24udjEuUGlja2VkRmlsZXNIABI9Cgl3b3Jrc3BhY2UYBiABKAsyKC5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLldvcmtzcGFjZUJpbmRpbmdIABI1CgV3YXRjaBgHIAEoCzIkLmxpdHNob3AuYXBwbGljYXRpb24udjEuV2F0Y2hSZWNlaXB0SABCCAoGcmVzdWx0Iq8BChBBcHBsaWNhdGlvbkV2ZW50EhAKCHNlcXVlbmNlGAEgASgEEjsKDGl0ZW1fY2hhbmdlZBgCIAEoCzIjLmxpdHNob3AuYXBwbGljYXRpb24udjEuSXRlbVN1bW1hcnlIABJCCg9wcm9qZWN0X2NoYW5nZWQYAyABKAsyJy5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLlJlc2VhcmNoU3VtbWFyeUgAQggKBmNoYW5nZSqTAgoTTXV0YXRpb25EaXNwb3NpdGlvbhIkCiBNVVRBVElPTl9ESVNQT1NJVElPTl9VTlNQRUNJRklFRBAAEiIKHk1VVEFUSU9OX0RJU1BPU0lUSU9OX0NPTU1JVFRFRBABEioKJk1VVEFUSU9OX0RJU1BPU0lUSU9OX0FMUkVBRFlfQ09NTUlUVEVEEAISNQoxTVVUQVRJT05fRElTUE9TSVRJT05fQVVUSE9SSVRZX1BST0pFQ1RJT05fUEVORElORxADEiwKKE1VVEFUSU9OX0RJU1BPU0lUSU9OX09CU0VSVkVEX0VRVUlWQUxFTlQQBBIhCh1NVVRBVElPTl9ESVNQT1NJVElPTl9JTl9ET1VCVBAFKo0BCgxEb2N1bWVudEtpbmQSHQoZRE9DVU1FTlRfS0lORF9VTlNQRUNJRklFRBAAEhUKEURPQ1VNRU5UX0tJTkRfUERGEAESFgoSRE9DVU1FTlRfS0lORF9URVhUEAISFwoTRE9DVU1FTlRfS0lORF9JTUFHRRADEhYKEkRPQ1VNRU5UX0tJTkRfSFRNTBAEKoUBChNQcmV2aWV3QXZhaWxhYmlsaXR5EiQKIFBSRVZJRVdfQVZBSUxBQklMSVRZX1VOU1BFQ0lGSUVEEAASIgoeUFJFVklFV19BVkFJTEFCSUxJVFlfU1VQUE9SVEVEEAESJAogUFJFVklFV19BVkFJTEFCSUxJVFlfVU5TVVBQT1JURUQQAippCghPcGVuTW9kZRIZChVPUEVOX01PREVfVU5TUEVDSUZJRUQQABIVChFPUEVOX01PREVfUFJFVklFVxABEhcKE09QRU5fTU9ERV9SRUFEX09OTFkQAhISCg5PUEVOX01PREVfRURJVBADYgZwcm90bzM");
+  fileDesc("CihsaXRzaG9wL2FwcGxpY2F0aW9uL3YxL2FwcGxpY2F0aW9uLnByb3RvEhZsaXRzaG9wLmFwcGxpY2F0aW9uLnYxIu8CCgVGcmFtZRJJChNhcHBsaWNhdGlvbl9yZXF1ZXN0GAEgASgLMioubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5BcHBsaWNhdGlvblJlcXVlc3RIABJLChRhcHBsaWNhdGlvbl9yZXNwb25zZRgCIAEoCzIrLmxpdHNob3AuYXBwbGljYXRpb24udjEuQXBwbGljYXRpb25SZXNwb25zZUgAEjsKDGhvc3RfcmVxdWVzdBgDIAEoCzIjLmxpdHNob3AuYXBwbGljYXRpb24udjEuSG9zdFJlcXVlc3RIABI9Cg1ob3N0X3Jlc3BvbnNlGAQgASgLMiQubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5Ib3N0UmVzcG9uc2VIABJFChFhcHBsaWNhdGlvbl9ldmVudBgFIAEoCzIoLmxpdHNob3AuYXBwbGljYXRpb24udjEuQXBwbGljYXRpb25FdmVudEgAQgsKCWRpcmVjdGlvbiIpCghScGNFcnJvchIMCgRjb2RlGAEgASgFEg8KB21lc3NhZ2UYAiABKAkiBwoFRW1wdHkicwoKSW5pdGlhbGl6ZRIYChBwcm90b2NvbF92ZXJzaW9uGAEgASgNEhMKC2NsaWVudF9uYW1lGAIgASgJEjYKBGhvc3QYAyABKAsyKC5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLkhvc3RDYXBhYmlsaXRpZXMi/QIKDENhcGFiaWxpdGllcxIYChBwcm90b2NvbF92ZXJzaW9uGAEgASgNEhQKDGxpYnJhcnlfcmVhZBgCIAEoCBIVCg1yZXNlYXJjaF9yZWFkGAMgASgIEhAKCG11dGF0aW9uGAQgASgIEhoKEmV2ZW50X3N1YnNjcmlwdGlvbhgFIAEoCBIYChB3b3Jrc3BhY2VfYnJpZGdlGAYgASgIEhwKFGFnZW50X3J1bnRpbWVfYnJpZGdlGAcgASgIEhcKD21heF9mcmFtZV9ieXRlcxgIIAEoDRIQCghtYXhfcGFnZRgJIAEoDRJFChBob3N0X3BkZl9wcmV2aWV3GAogASgOMisubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5QcmV2aWV3QXZhaWxhYmlsaXR5EhUKDW93bmVyX3Nlc3Npb24YCyABKAkSHAoUY29tbWl0dGVkX2V2ZW50X3BvbGwYDCABKAgSGQoRbWV0YWRhdGFfcmVjb3ZlcnkYDSABKAginwEKEEhvc3RDYXBhYmlsaXRpZXMSGgoScHJldmlld19jYXBhYmlsaXR5GAEgASgIEhUKDW9wZW5fZG9jdW1lbnQYAiABKAgSEQoJc2hvd19kaWZmGAMgASgIEhEKCXBpY2tfZmlsZRgEIAEoCBIZChFjdXJyZW50X3dvcmtzcGFjZRgFIAEoCBIXCg93YXRjaF93b3Jrc3BhY2UYBiABKAgiJwoKSXRlbUN1cnNvchINCgV0aXRsZRgBIAEoCRIKCgJpZBgCIAEoCSJNCglMaXN0SXRlbXMSMQoFYWZ0ZXIYASABKAsyIi5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLkl0ZW1DdXJzb3ISDQoFbGltaXQYAiABKA0iXgoLU2VhcmNoSXRlbXMSDQoFcXVlcnkYASABKAkSMQoFYWZ0ZXIYAiABKAsyIi5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLkl0ZW1DdXJzb3ISDQoFbGltaXQYAyABKA0iFQoHR2V0SXRlbRIKCgJpZBgBIAEoCSI6CgtJdGVtU3VtbWFyeRIKCgJpZBgBIAEoCRINCgV0aXRsZRgCIAEoCRIQCghyZXZpc2lvbhgDIAEoBCJwCghJdGVtUGFnZRIyCgVpdGVtcxgBIAMoCzIjLmxpdHNob3AuYXBwbGljYXRpb24udjEuSXRlbVN1bW1hcnkSMAoEbmV4dBgCIAEoCzIiLmxpdHNob3AuYXBwbGljYXRpb24udjEuSXRlbUN1cnNvciIfCg5PcHRpb25hbFN0cmluZxINCgV2YWx1ZRgBIAEoCSLFAwoKSXRlbURldGFpbBI0CgdzdW1tYXJ5GAEgASgLMiMubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5JdGVtU3VtbWFyeRIQCghjcmVhdG9ycxgCIAMoCRIzCgNkb2kYAyABKAsyJi5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLk9wdGlvbmFsU3RyaW5nEjQKBGRhdGUYBCABKAsyJi5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLk9wdGlvbmFsU3RyaW5nEjsKC3B1YmxpY2F0aW9uGAUgASgLMiYubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5PcHRpb25hbFN0cmluZxI5CglpdGVtX3R5cGUYBiABKAsyJi5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLk9wdGlvbmFsU3RyaW5nEhMKC2F0dGFjaG1lbnRzGAcgASgNEg0KBW5vdGVzGAggASgNEhMKC2Fubm90YXRpb25zGAkgASgNEjoKCGVkaXRhYmxlGAogASgLMigubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5FZGl0YWJsZU1ldGFkYXRhEhcKD21hbmlmZXN0X3NoYTI1NhgLIAEoCSJUCgxMaXN0UmVzZWFyY2gSNQoFYWZ0ZXIYASABKAsyJi5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLk9wdGlvbmFsU3RyaW5nEg0KBWxpbWl0GAIgASgNIlMKD1Jlc2VhcmNoU3VtbWFyeRIKCgJpZBgBIAEoCRIMCgRuYW1lGAIgASgJEhIKCmdlbmVyYXRpb24YAyABKAQSEgoKcmVmZXJlbmNlcxgEIAEoDSJ/CgxSZXNlYXJjaFBhZ2USOQoIcHJvamVjdHMYASADKAsyJy5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLlJlc2VhcmNoU3VtbWFyeRI0CgRuZXh0GAIgASgLMiYubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5PcHRpb25hbFN0cmluZyKBCAoSQXBwbGljYXRpb25SZXF1ZXN0EhIKCnJlcXVlc3RfaWQYASABKAQSOAoKaW5pdGlhbGl6ZRgCIAEoCzIiLmxpdHNob3AuYXBwbGljYXRpb24udjEuSW5pdGlhbGl6ZUgAEjUKDGNhcGFiaWxpdGllcxgDIAEoCzIdLmxpdHNob3AuYXBwbGljYXRpb24udjEuRW1wdHlIABI5CgxsaXN0X2xpYnJhcnkYBCABKAsyIS5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLkxpc3RJdGVtc0gAEj0KDnNlYXJjaF9saWJyYXJ5GAUgASgLMiMubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5TZWFyY2hJdGVtc0gAEjMKCGdldF9pdGVtGAYgASgLMh8ubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5HZXRJdGVtSAASPQoNbGlzdF9yZXNlYXJjaBgHIAEoCzIkLmxpdHNob3AuYXBwbGljYXRpb24udjEuTGlzdFJlc2VhcmNoSAASSQoPcmV2aWV3X21ldGFkYXRhGAggASgLMi4ubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5SZXZpZXdNZXRhZGF0YU11dGF0aW9uSAASSQoPY29tbWl0X21ldGFkYXRhGAkgASgLMi4ubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5Db21taXRNZXRhZGF0YU11dGF0aW9uSAASRQoNY2FuY2VsX3JldmlldxgKIAEoCzIsLmxpdHNob3AuYXBwbGljYXRpb24udjEuQ2FuY2VsTXV0YXRpb25SZXZpZXdIABJFCg1yZXZva2Vfd3JpdGVyGAsgASgLMiwubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5SZXZva2VNZXRhZGF0YVdyaXRlckgAEkwKFXBvbGxfY29tbWl0dGVkX2V2ZW50cxgMIAEoCzIrLmxpdHNob3AuYXBwbGljYXRpb24udjEuUG9sbENvbW1pdHRlZEV2ZW50c0gAElQKGWluc3BlY3RfbWV0YWRhdGFfcmVjb3ZlcnkYDSABKAsyLy5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLkluc3BlY3RNZXRhZGF0YVJlY292ZXJ5SAASUgoYcmV2aWV3X21ldGFkYXRhX3JlY292ZXJ5GA4gASgLMi4ubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5SZXZpZXdNZXRhZGF0YVJlY292ZXJ5SAASUgoYY29tbWl0X21ldGFkYXRhX3JlY292ZXJ5GA8gASgLMi4ubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5Db21taXRNZXRhZGF0YVJlY292ZXJ5SABCCAoGbWV0aG9kIqEGChNBcHBsaWNhdGlvblJlc3BvbnNlEhIKCnJlcXVlc3RfaWQYASABKAQSMQoFZXJyb3IYAiABKAsyIC5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLlJwY0Vycm9ySAASPAoMY2FwYWJpbGl0aWVzGAMgASgLMiQubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5DYXBhYmlsaXRpZXNIABI1CglpdGVtX3BhZ2UYBCABKAsyIC5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLkl0ZW1QYWdlSAASOQoLaXRlbV9kZXRhaWwYBSABKAsyIi5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLkl0ZW1EZXRhaWxIABI9Cg1yZXNlYXJjaF9wYWdlGAYgASgLMiQubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5SZXNlYXJjaFBhZ2VIABJBCg9tdXRhdGlvbl9yZXZpZXcYByABKAsyJi5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLk11dGF0aW9uUmV2aWV3SAASQwoQbXV0YXRpb25fcmVjZWlwdBgIIAEoCzInLmxpdHNob3AuYXBwbGljYXRpb24udjEuTXV0YXRpb25SZWNlaXB0SAASMgoJY29tcGxldGVkGAkgASgLMh0ubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5FbXB0eUgAEkMKEGNvbW1pdHRlZF9ldmVudHMYCiABKAsyJy5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLkNvbW1pdHRlZEV2ZW50c0gAEkEKD3JlY292ZXJ5X3N0YXR1cxgLIAEoCzImLmxpdHNob3AuYXBwbGljYXRpb24udjEuUmVjb3ZlcnlTdGF0dXNIABJBCg9yZWNvdmVyeV9yZXZpZXcYDCABKAsyJi5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLlJlY292ZXJ5UmV2aWV3SAASQwoQcmVjb3Zlcnlfb3V0Y29tZRgNIAEoCzInLmxpdHNob3AuYXBwbGljYXRpb24udjEuUmVjb3ZlcnlPdXRjb21lSABCCAoGcmVzdWx0Iq0DChBFZGl0YWJsZU1ldGFkYXRhEg0KBXRpdGxlGAEgASgJEhAKCGNyZWF0b3JzGAIgAygJEgwKBHRhZ3MYAyADKAkSEwoLY29sbGVjdGlvbnMYBCADKAkSMwoDZG9pGAUgASgLMiYubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5PcHRpb25hbFN0cmluZxI0CgRkYXRlGAYgASgLMiYubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5PcHRpb25hbFN0cmluZxI7CgtwdWJsaWNhdGlvbhgHIAEoCzImLmxpdHNob3AuYXBwbGljYXRpb24udjEuT3B0aW9uYWxTdHJpbmcSOQoJaXRlbV90eXBlGAggASgLMiYubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5PcHRpb25hbFN0cmluZxIzCgN1cmwYCSABKAsyJi5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLk9wdGlvbmFsU3RyaW5nEj0KDWFic3RyYWN0X3RleHQYCiABKAsyJi5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLk9wdGlvbmFsU3RyaW5nIkkKDkNyZWF0ZU1ldGFkYXRhEjcKBWFmdGVyGAEgASgLMigubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5FZGl0YWJsZU1ldGFkYXRhIpUBCgxFZGl0TWV0YWRhdGESDwoHaXRlbV9pZBgBIAEoCRIZChFleHBlY3RlZF9yZXZpc2lvbhgCIAEoBBIgChhleHBlY3RlZF9tYW5pZmVzdF9zaGEyNTYYAyABKAkSNwoFYWZ0ZXIYBCABKAsyKC5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLkVkaXRhYmxlTWV0YWRhdGEiwgEKFlJldmlld01ldGFkYXRhTXV0YXRpb24SFQoNb3duZXJfc2Vzc2lvbhgBIAEoCRIUCgxvcGVyYXRpb25faWQYAiABKAkSOAoGY3JlYXRlGAMgASgLMiYubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5DcmVhdGVNZXRhZGF0YUgAEjQKBGVkaXQYBCABKAsyJC5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLkVkaXRNZXRhZGF0YUgAQgsKCW9wZXJhdGlvbiLMAgoOTXV0YXRpb25SZXZpZXcSFAoMb3BlcmF0aW9uX2lkGAEgASgJEhEKCXJldmlld19pZBgCIAEoCRIVCg1yZXZpZXdfc2hhMjU2GAMgASgJEjgKBmJlZm9yZRgEIAEoCzIoLmxpdHNob3AuYXBwbGljYXRpb24udjEuRWRpdGFibGVNZXRhZGF0YRI3CgVhZnRlchgFIAEoCzIoLmxpdHNob3AuYXBwbGljYXRpb24udjEuRWRpdGFibGVNZXRhZGF0YRIPCgdpdGVtX2lkGAYgASgJEhkKEWV4cGVjdGVkX3JldmlzaW9uGAcgASgEEiAKGGV4cGVjdGVkX21hbmlmZXN0X3NoYTI1NhgIIAEoCRI5CghleGlzdGluZxgJIAEoCzInLmxpdHNob3AuYXBwbGljYXRpb24udjEuTXV0YXRpb25SZWNlaXB0IlkKFkNvbW1pdE1ldGFkYXRhTXV0YXRpb24SFQoNb3duZXJfc2Vzc2lvbhgBIAEoCRIRCglyZXZpZXdfaWQYAiABKAkSFQoNcmV2aWV3X3NoYTI1NhgDIAEoCSJAChRDYW5jZWxNdXRhdGlvblJldmlldxIVCg1vd25lcl9zZXNzaW9uGAEgASgJEhEKCXJldmlld19pZBgCIAEoCSItChRSZXZva2VNZXRhZGF0YVdyaXRlchIVCg1vd25lcl9zZXNzaW9uGAEgASgJIrMBCg9NdXRhdGlvblJlY2VpcHQSFAoMb3BlcmF0aW9uX2lkGAEgASgJEkAKC2Rpc3Bvc2l0aW9uGAIgASgOMisubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5NdXRhdGlvbkRpc3Bvc2l0aW9uEjEKBGl0ZW0YAyABKAsyIy5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLkl0ZW1TdW1tYXJ5EhUKDXJldmlld19zaGEyNTYYBCABKAkiLgoLRXZlbnRDdXJzb3ISDQoFZXBvY2gYASABKAkSEAoIc2VxdWVuY2UYAiABKAQibwoTUG9sbENvbW1pdHRlZEV2ZW50cxIVCg1vd25lcl9zZXNzaW9uGAEgASgJEjIKBWFmdGVyGAIgASgLMiMubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5FdmVudEN1cnNvchINCgVsaW1pdBgDIAEoDSJcCg5Db21taXR0ZWRFdmVudBIQCghzZXF1ZW5jZRgBIAEoBBI4CgdyZWNlaXB0GAIgASgLMicubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5NdXRhdGlvblJlY2VpcHQilgEKD0NvbW1pdHRlZEV2ZW50cxIzCgZjdXJzb3IYASABKAsyIy5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLkV2ZW50Q3Vyc29yEhYKDnJlc2V0X3JlcXVpcmVkGAIgASgIEjYKBmV2ZW50cxgDIAMoCzImLmxpdHNob3AuYXBwbGljYXRpb24udjEuQ29tbWl0dGVkRXZlbnQiqAEKF0luc3BlY3RNZXRhZGF0YVJlY292ZXJ5EkAKCG9yaWdpbmFsGAEgASgLMi4ubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5SZXZpZXdNZXRhZGF0YU11dGF0aW9uEh4KFmV4cGVjdGVkX3Jldmlld19zaGEyNTYYAiABKAkSFQoNb3duZXJfc2Vzc2lvbhgDIAEoCRIUCgxvcGVyYXRpb25faWQYBCABKAkilwUKDlJlY292ZXJ5U3RhdHVzEhQKDG9wZXJhdGlvbl9pZBgBIAEoCRIVCg1yZXZpZXdfc2hhMjU2GAIgASgJEjQKBXN0YXRlGAMgASgOMiUubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5SZWNvdmVyeVN0YXRlEjYKBmFjdGlvbhgEIAEoDjImLmxpdHNob3AuYXBwbGljYXRpb24udjEuUmVjb3ZlcnlBY3Rpb24SFAoMc3RhdGVfc2hhMjU2GAUgASgJEjgKBmJlZm9yZRgGIAEoCzIoLmxpdHNob3AuYXBwbGljYXRpb24udjEuRWRpdGFibGVNZXRhZGF0YRI3CgVhZnRlchgHIAEoCzIoLmxpdHNob3AuYXBwbGljYXRpb24udjEuRWRpdGFibGVNZXRhZGF0YRI5CgxjdXJyZW50X2l0ZW0YCCABKAsyIy5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLkl0ZW1TdW1tYXJ5Eh8KF2N1cnJlbnRfbWFuaWZlc3Rfc2hhMjU2GAkgASgJEhcKD2N1cnJlbnRfZGVsZXRlZBgKIAEoCBI5CghleGlzdGluZxgLIAEoCzInLmxpdHNob3AuYXBwbGljYXRpb24udjEuTXV0YXRpb25SZWNlaXB0EhoKEm5hdGl2ZV9wbGFuX3NoYTI1NhgMIAEoCRIdChVuYXRpdmVfam91cm5hbF9zaGEyNTYYDSABKAkSFwoPcGxhbm5lZF9pdGVtX2lkGA4gASgJEiIKGnJlcXVpcmVzX29yaWdpbmFsX3Byb3Bvc2FsGA8gASgIEjkKB2N1cnJlbnQYECABKAsyKC5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLkVkaXRhYmxlTWV0YWRhdGEieQoWUmV2aWV3TWV0YWRhdGFSZWNvdmVyeRJACgdpbnNwZWN0GAEgASgLMi8ubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5JbnNwZWN0TWV0YWRhdGFSZWNvdmVyeRIdChVleHBlY3RlZF9zdGF0ZV9zaGEyNTYYAiABKAkiXQoOUmVjb3ZlcnlSZXZpZXcSNgoGc3RhdHVzGAEgASgLMiYubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5SZWNvdmVyeVN0YXR1cxITCgtyZWNvdmVyeV9pZBgCIAEoCSJaChZDb21taXRNZXRhZGF0YVJlY292ZXJ5EhUKDW93bmVyX3Nlc3Npb24YASABKAkSEwoLcmVjb3ZlcnlfaWQYAiABKAkSFAoMc3RhdGVfc2hhMjU2GAMgASgJIoMBCg9SZWNvdmVyeU91dGNvbWUSNgoGc3RhdHVzGAEgASgLMiYubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5SZWNvdmVyeVN0YXR1cxI4CgdyZWNlaXB0GAIgASgLMicubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5NdXRhdGlvblJlY2VpcHQiRwoRUHJldmlld0NhcGFiaWxpdHkSMgoEa2luZBgBIAEoDjIkLmxpdHNob3AuYXBwbGljYXRpb24udjEuRG9jdW1lbnRLaW5kIlIKDVByZXZpZXdSZXN1bHQSQQoMYXZhaWxhYmlsaXR5GAEgASgOMisubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5QcmV2aWV3QXZhaWxhYmlsaXR5IlUKC0RvY3VtZW50UmVmEhIKCm9wYXF1ZV91cmkYASABKAkSMgoEa2luZBgCIAEoDjIkLmxpdHNob3AuYXBwbGljYXRpb24udjEuRG9jdW1lbnRLaW5kInUKDE9wZW5Eb2N1bWVudBI1Cghkb2N1bWVudBgBIAEoCzIjLmxpdHNob3AuYXBwbGljYXRpb24udjEuRG9jdW1lbnRSZWYSLgoEbW9kZRgCIAEoDjIgLmxpdHNob3AuYXBwbGljYXRpb24udjEuT3Blbk1vZGUicwoIU2hvd0RpZmYSMwoGYmVmb3JlGAEgASgLMiMubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5Eb2N1bWVudFJlZhIyCgVhZnRlchgCIAEoCzIjLmxpdHNob3AuYXBwbGljYXRpb24udjEuRG9jdW1lbnRSZWYiUQoIUGlja0ZpbGUSMwoFa2luZHMYASADKA4yJC5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLkRvY3VtZW50S2luZBIQCghtdWx0aXBsZRgCIAEoCCJBCgtQaWNrZWRGaWxlcxIyCgVmaWxlcxgBIAMoCzIjLmxpdHNob3AuYXBwbGljYXRpb24udjEuRG9jdW1lbnRSZWYiWAoQV29ya3NwYWNlQmluZGluZxISCgpwcm9qZWN0X2lkGAEgASgJEhIKCmdlbmVyYXRpb24YAiABKAQSHAoUb3BhcXVlX2NhcGFiaWxpdHlfaWQYAyABKAkiSwoOV2F0Y2hXb3Jrc3BhY2USOQoHYmluZGluZxgBIAEoCzIoLmxpdHNob3AuYXBwbGljYXRpb24udjEuV29ya3NwYWNlQmluZGluZyInCgxXYXRjaFJlY2VpcHQSFwoPc3Vic2NyaXB0aW9uX2lkGAEgASgJIqADCgtIb3N0UmVxdWVzdBISCgpyZXF1ZXN0X2lkGAEgASgEEkcKEnByZXZpZXdfY2FwYWJpbGl0eRgCIAEoCzIpLmxpdHNob3AuYXBwbGljYXRpb24udjEuUHJldmlld0NhcGFiaWxpdHlIABI9Cg1vcGVuX2RvY3VtZW50GAMgASgLMiQubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5PcGVuRG9jdW1lbnRIABI1CglzaG93X2RpZmYYBCABKAsyIC5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLlNob3dEaWZmSAASNQoJcGlja19maWxlGAUgASgLMiAubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5QaWNrRmlsZUgAEjoKEXdvcmtzcGFjZV9jdXJyZW50GAYgASgLMh0ubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5FbXB0eUgAEkEKD3dvcmtzcGFjZV93YXRjaBgHIAEoCzImLmxpdHNob3AuYXBwbGljYXRpb24udjEuV2F0Y2hXb3Jrc3BhY2VIAEIICgZtZXRob2Qi+QIKDEhvc3RSZXNwb25zZRISCgpyZXF1ZXN0X2lkGAEgASgEEjEKBWVycm9yGAIgASgLMiAubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5ScGNFcnJvckgAEjgKB3ByZXZpZXcYAyABKAsyJS5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLlByZXZpZXdSZXN1bHRIABIyCgljb21wbGV0ZWQYBCABKAsyHS5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLkVtcHR5SAASNAoFZmlsZXMYBSABKAsyIy5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLlBpY2tlZEZpbGVzSAASPQoJd29ya3NwYWNlGAYgASgLMigubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5Xb3Jrc3BhY2VCaW5kaW5nSAASNQoFd2F0Y2gYByABKAsyJC5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLldhdGNoUmVjZWlwdEgAQggKBnJlc3VsdCKvAQoQQXBwbGljYXRpb25FdmVudBIQCghzZXF1ZW5jZRgBIAEoBBI7CgxpdGVtX2NoYW5nZWQYAiABKAsyIy5saXRzaG9wLmFwcGxpY2F0aW9uLnYxLkl0ZW1TdW1tYXJ5SAASQgoPcHJvamVjdF9jaGFuZ2VkGAMgASgLMicubGl0c2hvcC5hcHBsaWNhdGlvbi52MS5SZXNlYXJjaFN1bW1hcnlIAEIICgZjaGFuZ2UqkwIKE011dGF0aW9uRGlzcG9zaXRpb24SJAogTVVUQVRJT05fRElTUE9TSVRJT05fVU5TUEVDSUZJRUQQABIiCh5NVVRBVElPTl9ESVNQT1NJVElPTl9DT01NSVRURUQQARIqCiZNVVRBVElPTl9ESVNQT1NJVElPTl9BTFJFQURZX0NPTU1JVFRFRBACEjUKMU1VVEFUSU9OX0RJU1BPU0lUSU9OX0FVVEhPUklUWV9QUk9KRUNUSU9OX1BFTkRJTkcQAxIsCihNVVRBVElPTl9ESVNQT1NJVElPTl9PQlNFUlZFRF9FUVVJVkFMRU5UEAQSIQodTVVUQVRJT05fRElTUE9TSVRJT05fSU5fRE9VQlQQBSqaAgoNUmVjb3ZlcnlTdGF0ZRIeChpSRUNPVkVSWV9TVEFURV9VTlNQRUNJRklFRBAAEh0KGVJFQ09WRVJZX1NUQVRFX05PX0pPVVJOQUwQARIaChZSRUNPVkVSWV9TVEFURV9QRU5ESU5HEAISJgoiUkVDT1ZFUllfU1RBVEVfT0JTRVJWRURfRVFVSVZBTEVOVBADEi8KK1JFQ09WRVJZX1NUQVRFX0FVVEhPUklUWV9QUk9KRUNUSU9OX1BFTkRJTkcQBBIcChhSRUNPVkVSWV9TVEFURV9DT01NSVRURUQQBRIaChZSRUNPVkVSWV9TVEFURV9BQk9SVEVEEAYSGwoXUkVDT1ZFUllfU1RBVEVfQ09ORkxJQ1QQByr8AQoOUmVjb3ZlcnlBY3Rpb24SGAoUUkVDT1ZFUllfQUNUSU9OX05PTkUQABIhCh1SRUNPVkVSWV9BQ1RJT05fUkVTVU1FX0NSRUFURRABEjAKLFJFQ09WRVJZX0FDVElPTl9SRUNPTkNJTEVfQ1JFQVRFRF9QUk9KRUNUSU9OEAISHwobUkVDT1ZFUllfQUNUSU9OX1JFU1VNRV9FRElUEAMSLworUkVDT1ZFUllfQUNUSU9OX0FDS05PV0xFREdFX0VRVUlWQUxFTlRfRURJVBAEEikKJVJFQ09WRVJZX0FDVElPTl9GSU5BTElaRV9FRElUX1JFQ0VJUFQQBSqNAQoMRG9jdW1lbnRLaW5kEh0KGURPQ1VNRU5UX0tJTkRfVU5TUEVDSUZJRUQQABIVChFET0NVTUVOVF9LSU5EX1BERhABEhYKEkRPQ1VNRU5UX0tJTkRfVEVYVBACEhcKE0RPQ1VNRU5UX0tJTkRfSU1BR0UQAxIWChJET0NVTUVOVF9LSU5EX0hUTUwQBCqFAQoTUHJldmlld0F2YWlsYWJpbGl0eRIkCiBQUkVWSUVXX0FWQUlMQUJJTElUWV9VTlNQRUNJRklFRBAAEiIKHlBSRVZJRVdfQVZBSUxBQklMSVRZX1NVUFBPUlRFRBABEiQKIFBSRVZJRVdfQVZBSUxBQklMSVRZX1VOU1VQUE9SVEVEEAIqaQoIT3Blbk1vZGUSGQoVT1BFTl9NT0RFX1VOU1BFQ0lGSUVEEAASFQoRT1BFTl9NT0RFX1BSRVZJRVcQARIXChNPUEVOX01PREVfUkVBRF9PTkxZEAISEgoOT1BFTl9NT0RFX0VESVQQA2IGcHJvdG8z");
 
 /**
  * Formal application/host contract, separate from the ACP JSON-RPC transport.
@@ -195,6 +195,11 @@ export type Capabilities = Message<"litshop.application.v1.Capabilities"> & {
    * @generated from field: bool committed_event_poll = 12;
    */
   committedEventPoll: boolean;
+
+  /**
+   * @generated from field: bool metadata_recovery = 13;
+   */
+  metadataRecovery: boolean;
 };
 
 /**
@@ -624,6 +629,24 @@ export type ApplicationRequest = Message<"litshop.application.v1.ApplicationRequ
      */
     value: PollCommittedEvents;
     case: "pollCommittedEvents";
+  } | {
+    /**
+     * @generated from field: litshop.application.v1.InspectMetadataRecovery inspect_metadata_recovery = 13;
+     */
+    value: InspectMetadataRecovery;
+    case: "inspectMetadataRecovery";
+  } | {
+    /**
+     * @generated from field: litshop.application.v1.ReviewMetadataRecovery review_metadata_recovery = 14;
+     */
+    value: ReviewMetadataRecovery;
+    case: "reviewMetadataRecovery";
+  } | {
+    /**
+     * @generated from field: litshop.application.v1.CommitMetadataRecovery commit_metadata_recovery = 15;
+     */
+    value: CommitMetadataRecovery;
+    case: "commitMetadataRecovery";
   } | { case: undefined; value?: undefined };
 };
 
@@ -700,6 +723,24 @@ export type ApplicationResponse = Message<"litshop.application.v1.ApplicationRes
      */
     value: CommittedEvents;
     case: "committedEvents";
+  } | {
+    /**
+     * @generated from field: litshop.application.v1.RecoveryStatus recovery_status = 11;
+     */
+    value: RecoveryStatus;
+    case: "recoveryStatus";
+  } | {
+    /**
+     * @generated from field: litshop.application.v1.RecoveryReview recovery_review = 12;
+     */
+    value: RecoveryReview;
+    case: "recoveryReview";
+  } | {
+    /**
+     * @generated from field: litshop.application.v1.RecoveryOutcome recovery_outcome = 13;
+     */
+    value: RecoveryOutcome;
+    case: "recoveryOutcome";
   } | { case: undefined; value?: undefined };
 };
 
@@ -1130,6 +1171,243 @@ export const CommittedEventsSchema: GenMessage<CommittedEvents> = /*@__PURE__*/
   messageDesc(file_litshop_application_v1_application, 31);
 
 /**
+ * Recovery never replays an unknown request. The caller must retain the exact
+ * original typed proposal and its review SHA, inspect current native authority,
+ * and explicitly review a fresh state digest. Same writer lease, separate
+ * single-use review token, no automatic recovery or rollback.
+ *
+ * @generated from message litshop.application.v1.InspectMetadataRecovery
+ */
+export type InspectMetadataRecovery = Message<"litshop.application.v1.InspectMetadataRecovery"> & {
+  /**
+   * optional exact re-entered proposal
+   *
+   * @generated from field: litshop.application.v1.ReviewMetadataMutation original = 1;
+   */
+  original?: ReviewMetadataMutation;
+
+  /**
+   * @generated from field: string expected_review_sha256 = 2;
+   */
+  expectedReviewSha256: string;
+
+  /**
+   * Ledger-only alternative, when the native journal can reconstruct the
+   * exact approved proposal; no frontend persistence of metadata is needed.
+   *
+   * @generated from field: string owner_session = 3;
+   */
+  ownerSession: string;
+
+  /**
+   * @generated from field: string operation_id = 4;
+   */
+  operationId: string;
+};
+
+/**
+ * Describes the message litshop.application.v1.InspectMetadataRecovery.
+ * Use `create(InspectMetadataRecoverySchema)` to create a new message.
+ */
+export const InspectMetadataRecoverySchema: GenMessage<InspectMetadataRecovery> = /*@__PURE__*/
+  messageDesc(file_litshop_application_v1_application, 32);
+
+/**
+ * @generated from message litshop.application.v1.RecoveryStatus
+ */
+export type RecoveryStatus = Message<"litshop.application.v1.RecoveryStatus"> & {
+  /**
+   * @generated from field: string operation_id = 1;
+   */
+  operationId: string;
+
+  /**
+   * @generated from field: string review_sha256 = 2;
+   */
+  reviewSha256: string;
+
+  /**
+   * @generated from field: litshop.application.v1.RecoveryState state = 3;
+   */
+  state: RecoveryState;
+
+  /**
+   * @generated from field: litshop.application.v1.RecoveryAction action = 4;
+   */
+  action: RecoveryAction;
+
+  /**
+   * exact bounded verified state, including current head
+   *
+   * @generated from field: string state_sha256 = 5;
+   */
+  stateSha256: string;
+
+  /**
+   * @generated from field: litshop.application.v1.EditableMetadata before = 6;
+   */
+  before?: EditableMetadata;
+
+  /**
+   * @generated from field: litshop.application.v1.EditableMetadata after = 7;
+   */
+  after?: EditableMetadata;
+
+  /**
+   * @generated from field: litshop.application.v1.ItemSummary current_item = 8;
+   */
+  currentItem?: ItemSummary;
+
+  /**
+   * @generated from field: string current_manifest_sha256 = 9;
+   */
+  currentManifestSha256: string;
+
+  /**
+   * @generated from field: bool current_deleted = 10;
+   */
+  currentDeleted: boolean;
+
+  /**
+   * @generated from field: litshop.application.v1.MutationReceipt existing = 11;
+   */
+  existing?: MutationReceipt;
+
+  /**
+   * exact Core edit plan digest when available
+   *
+   * @generated from field: string native_plan_sha256 = 12;
+   */
+  nativePlanSha256: string;
+
+  /**
+   * canonical exposed native status witness
+   *
+   * @generated from field: string native_journal_sha256 = 13;
+   */
+  nativeJournalSha256: string;
+
+  /**
+   * @generated from field: string planned_item_id = 14;
+   */
+  plannedItemId: string;
+
+  /**
+   * @generated from field: bool requires_original_proposal = 15;
+   */
+  requiresOriginalProposal: boolean;
+
+  /**
+   * verified current projection, absent if not safely bounded
+   *
+   * @generated from field: litshop.application.v1.EditableMetadata current = 16;
+   */
+  current?: EditableMetadata;
+};
+
+/**
+ * Describes the message litshop.application.v1.RecoveryStatus.
+ * Use `create(RecoveryStatusSchema)` to create a new message.
+ */
+export const RecoveryStatusSchema: GenMessage<RecoveryStatus> = /*@__PURE__*/
+  messageDesc(file_litshop_application_v1_application, 33);
+
+/**
+ * @generated from message litshop.application.v1.ReviewMetadataRecovery
+ */
+export type ReviewMetadataRecovery = Message<"litshop.application.v1.ReviewMetadataRecovery"> & {
+  /**
+   * @generated from field: litshop.application.v1.InspectMetadataRecovery inspect = 1;
+   */
+  inspect?: InspectMetadataRecovery;
+
+  /**
+   * @generated from field: string expected_state_sha256 = 2;
+   */
+  expectedStateSha256: string;
+};
+
+/**
+ * Describes the message litshop.application.v1.ReviewMetadataRecovery.
+ * Use `create(ReviewMetadataRecoverySchema)` to create a new message.
+ */
+export const ReviewMetadataRecoverySchema: GenMessage<ReviewMetadataRecovery> = /*@__PURE__*/
+  messageDesc(file_litshop_application_v1_application, 34);
+
+/**
+ * @generated from message litshop.application.v1.RecoveryReview
+ */
+export type RecoveryReview = Message<"litshop.application.v1.RecoveryReview"> & {
+  /**
+   * @generated from field: litshop.application.v1.RecoveryStatus status = 1;
+   */
+  status?: RecoveryStatus;
+
+  /**
+   * @generated from field: string recovery_id = 2;
+   */
+  recoveryId: string;
+};
+
+/**
+ * Describes the message litshop.application.v1.RecoveryReview.
+ * Use `create(RecoveryReviewSchema)` to create a new message.
+ */
+export const RecoveryReviewSchema: GenMessage<RecoveryReview> = /*@__PURE__*/
+  messageDesc(file_litshop_application_v1_application, 35);
+
+/**
+ * @generated from message litshop.application.v1.CommitMetadataRecovery
+ */
+export type CommitMetadataRecovery = Message<"litshop.application.v1.CommitMetadataRecovery"> & {
+  /**
+   * @generated from field: string owner_session = 1;
+   */
+  ownerSession: string;
+
+  /**
+   * @generated from field: string recovery_id = 2;
+   */
+  recoveryId: string;
+
+  /**
+   * @generated from field: string state_sha256 = 3;
+   */
+  stateSha256: string;
+};
+
+/**
+ * Describes the message litshop.application.v1.CommitMetadataRecovery.
+ * Use `create(CommitMetadataRecoverySchema)` to create a new message.
+ */
+export const CommitMetadataRecoverySchema: GenMessage<CommitMetadataRecovery> = /*@__PURE__*/
+  messageDesc(file_litshop_application_v1_application, 36);
+
+/**
+ * @generated from message litshop.application.v1.RecoveryOutcome
+ */
+export type RecoveryOutcome = Message<"litshop.application.v1.RecoveryOutcome"> & {
+  /**
+   * @generated from field: litshop.application.v1.RecoveryStatus status = 1;
+   */
+  status?: RecoveryStatus;
+
+  /**
+   * Committed only when this recovery publishes a new revision
+   *
+   * @generated from field: litshop.application.v1.MutationReceipt receipt = 2;
+   */
+  receipt?: MutationReceipt;
+};
+
+/**
+ * Describes the message litshop.application.v1.RecoveryOutcome.
+ * Use `create(RecoveryOutcomeSchema)` to create a new message.
+ */
+export const RecoveryOutcomeSchema: GenMessage<RecoveryOutcome> = /*@__PURE__*/
+  messageDesc(file_litshop_application_v1_application, 37);
+
+/**
  * @generated from message litshop.application.v1.PreviewCapability
  */
 export type PreviewCapability = Message<"litshop.application.v1.PreviewCapability"> & {
@@ -1144,7 +1422,7 @@ export type PreviewCapability = Message<"litshop.application.v1.PreviewCapabilit
  * Use `create(PreviewCapabilitySchema)` to create a new message.
  */
 export const PreviewCapabilitySchema: GenMessage<PreviewCapability> = /*@__PURE__*/
-  messageDesc(file_litshop_application_v1_application, 32);
+  messageDesc(file_litshop_application_v1_application, 38);
 
 /**
  * @generated from message litshop.application.v1.PreviewResult
@@ -1161,7 +1439,7 @@ export type PreviewResult = Message<"litshop.application.v1.PreviewResult"> & {
  * Use `create(PreviewResultSchema)` to create a new message.
  */
 export const PreviewResultSchema: GenMessage<PreviewResult> = /*@__PURE__*/
-  messageDesc(file_litshop_application_v1_application, 33);
+  messageDesc(file_litshop_application_v1_application, 39);
 
 /**
  * opaque_uri is an owner-issued and session-scoped reference; it is not an
@@ -1186,7 +1464,7 @@ export type DocumentRef = Message<"litshop.application.v1.DocumentRef"> & {
  * Use `create(DocumentRefSchema)` to create a new message.
  */
 export const DocumentRefSchema: GenMessage<DocumentRef> = /*@__PURE__*/
-  messageDesc(file_litshop_application_v1_application, 34);
+  messageDesc(file_litshop_application_v1_application, 40);
 
 /**
  * @generated from message litshop.application.v1.OpenDocument
@@ -1208,7 +1486,7 @@ export type OpenDocument = Message<"litshop.application.v1.OpenDocument"> & {
  * Use `create(OpenDocumentSchema)` to create a new message.
  */
 export const OpenDocumentSchema: GenMessage<OpenDocument> = /*@__PURE__*/
-  messageDesc(file_litshop_application_v1_application, 35);
+  messageDesc(file_litshop_application_v1_application, 41);
 
 /**
  * @generated from message litshop.application.v1.ShowDiff
@@ -1230,7 +1508,7 @@ export type ShowDiff = Message<"litshop.application.v1.ShowDiff"> & {
  * Use `create(ShowDiffSchema)` to create a new message.
  */
 export const ShowDiffSchema: GenMessage<ShowDiff> = /*@__PURE__*/
-  messageDesc(file_litshop_application_v1_application, 36);
+  messageDesc(file_litshop_application_v1_application, 42);
 
 /**
  * @generated from message litshop.application.v1.PickFile
@@ -1252,7 +1530,7 @@ export type PickFile = Message<"litshop.application.v1.PickFile"> & {
  * Use `create(PickFileSchema)` to create a new message.
  */
 export const PickFileSchema: GenMessage<PickFile> = /*@__PURE__*/
-  messageDesc(file_litshop_application_v1_application, 37);
+  messageDesc(file_litshop_application_v1_application, 43);
 
 /**
  * @generated from message litshop.application.v1.PickedFiles
@@ -1269,7 +1547,7 @@ export type PickedFiles = Message<"litshop.application.v1.PickedFiles"> & {
  * Use `create(PickedFilesSchema)` to create a new message.
  */
 export const PickedFilesSchema: GenMessage<PickedFiles> = /*@__PURE__*/
-  messageDesc(file_litshop_application_v1_application, 38);
+  messageDesc(file_litshop_application_v1_application, 44);
 
 /**
  * @generated from message litshop.application.v1.WorkspaceBinding
@@ -1296,7 +1574,7 @@ export type WorkspaceBinding = Message<"litshop.application.v1.WorkspaceBinding"
  * Use `create(WorkspaceBindingSchema)` to create a new message.
  */
 export const WorkspaceBindingSchema: GenMessage<WorkspaceBinding> = /*@__PURE__*/
-  messageDesc(file_litshop_application_v1_application, 39);
+  messageDesc(file_litshop_application_v1_application, 45);
 
 /**
  * @generated from message litshop.application.v1.WatchWorkspace
@@ -1313,7 +1591,7 @@ export type WatchWorkspace = Message<"litshop.application.v1.WatchWorkspace"> & 
  * Use `create(WatchWorkspaceSchema)` to create a new message.
  */
 export const WatchWorkspaceSchema: GenMessage<WatchWorkspace> = /*@__PURE__*/
-  messageDesc(file_litshop_application_v1_application, 40);
+  messageDesc(file_litshop_application_v1_application, 46);
 
 /**
  * @generated from message litshop.application.v1.WatchReceipt
@@ -1330,7 +1608,7 @@ export type WatchReceipt = Message<"litshop.application.v1.WatchReceipt"> & {
  * Use `create(WatchReceiptSchema)` to create a new message.
  */
 export const WatchReceiptSchema: GenMessage<WatchReceipt> = /*@__PURE__*/
-  messageDesc(file_litshop_application_v1_application, 41);
+  messageDesc(file_litshop_application_v1_application, 47);
 
 /**
  * @generated from message litshop.application.v1.HostRequest
@@ -1388,7 +1666,7 @@ export type HostRequest = Message<"litshop.application.v1.HostRequest"> & {
  * Use `create(HostRequestSchema)` to create a new message.
  */
 export const HostRequestSchema: GenMessage<HostRequest> = /*@__PURE__*/
-  messageDesc(file_litshop_application_v1_application, 42);
+  messageDesc(file_litshop_application_v1_application, 48);
 
 /**
  * @generated from message litshop.application.v1.HostResponse
@@ -1446,7 +1724,7 @@ export type HostResponse = Message<"litshop.application.v1.HostResponse"> & {
  * Use `create(HostResponseSchema)` to create a new message.
  */
 export const HostResponseSchema: GenMessage<HostResponse> = /*@__PURE__*/
-  messageDesc(file_litshop_application_v1_application, 43);
+  messageDesc(file_litshop_application_v1_application, 49);
 
 /**
  * @generated from message litshop.application.v1.ApplicationEvent
@@ -1480,7 +1758,7 @@ export type ApplicationEvent = Message<"litshop.application.v1.ApplicationEvent"
  * Use `create(ApplicationEventSchema)` to create a new message.
  */
 export const ApplicationEventSchema: GenMessage<ApplicationEvent> = /*@__PURE__*/
-  messageDesc(file_litshop_application_v1_application, 44);
+  messageDesc(file_litshop_application_v1_application, 50);
 
 /**
  * @generated from enum litshop.application.v1.MutationDisposition
@@ -1524,6 +1802,98 @@ export const MutationDispositionSchema: GenEnum<MutationDisposition> = /*@__PURE
   enumDesc(file_litshop_application_v1_application, 0);
 
 /**
+ * @generated from enum litshop.application.v1.RecoveryState
+ */
+export enum RecoveryState {
+  /**
+   * @generated from enum value: RECOVERY_STATE_UNSPECIFIED = 0;
+   */
+  UNSPECIFIED = 0,
+
+  /**
+   * @generated from enum value: RECOVERY_STATE_NO_JOURNAL = 1;
+   */
+  NO_JOURNAL = 1,
+
+  /**
+   * @generated from enum value: RECOVERY_STATE_PENDING = 2;
+   */
+  PENDING = 2,
+
+  /**
+   * @generated from enum value: RECOVERY_STATE_OBSERVED_EQUIVALENT = 3;
+   */
+  OBSERVED_EQUIVALENT = 3,
+
+  /**
+   * @generated from enum value: RECOVERY_STATE_AUTHORITY_PROJECTION_PENDING = 4;
+   */
+  AUTHORITY_PROJECTION_PENDING = 4,
+
+  /**
+   * @generated from enum value: RECOVERY_STATE_COMMITTED = 5;
+   */
+  COMMITTED = 5,
+
+  /**
+   * @generated from enum value: RECOVERY_STATE_ABORTED = 6;
+   */
+  ABORTED = 6,
+
+  /**
+   * @generated from enum value: RECOVERY_STATE_CONFLICT = 7;
+   */
+  CONFLICT = 7,
+}
+
+/**
+ * Describes the enum litshop.application.v1.RecoveryState.
+ */
+export const RecoveryStateSchema: GenEnum<RecoveryState> = /*@__PURE__*/
+  enumDesc(file_litshop_application_v1_application, 1);
+
+/**
+ * @generated from enum litshop.application.v1.RecoveryAction
+ */
+export enum RecoveryAction {
+  /**
+   * @generated from enum value: RECOVERY_ACTION_NONE = 0;
+   */
+  NONE = 0,
+
+  /**
+   * @generated from enum value: RECOVERY_ACTION_RESUME_CREATE = 1;
+   */
+  RESUME_CREATE = 1,
+
+  /**
+   * @generated from enum value: RECOVERY_ACTION_RECONCILE_CREATED_PROJECTION = 2;
+   */
+  RECONCILE_CREATED_PROJECTION = 2,
+
+  /**
+   * @generated from enum value: RECOVERY_ACTION_RESUME_EDIT = 3;
+   */
+  RESUME_EDIT = 3,
+
+  /**
+   * @generated from enum value: RECOVERY_ACTION_ACKNOWLEDGE_EQUIVALENT_EDIT = 4;
+   */
+  ACKNOWLEDGE_EQUIVALENT_EDIT = 4,
+
+  /**
+   * @generated from enum value: RECOVERY_ACTION_FINALIZE_EDIT_RECEIPT = 5;
+   */
+  FINALIZE_EDIT_RECEIPT = 5,
+}
+
+/**
+ * Describes the enum litshop.application.v1.RecoveryAction.
+ */
+export const RecoveryActionSchema: GenEnum<RecoveryAction> = /*@__PURE__*/
+  enumDesc(file_litshop_application_v1_application, 2);
+
+/**
  * Backend -> the currently attached host process. No unrestricted host command,
  * path, clipboard contents, authentication material, model or Agent API.
  *
@@ -1560,7 +1930,7 @@ export enum DocumentKind {
  * Describes the enum litshop.application.v1.DocumentKind.
  */
 export const DocumentKindSchema: GenEnum<DocumentKind> = /*@__PURE__*/
-  enumDesc(file_litshop_application_v1_application, 1);
+  enumDesc(file_litshop_application_v1_application, 3);
 
 /**
  * @generated from enum litshop.application.v1.PreviewAvailability
@@ -1586,7 +1956,7 @@ export enum PreviewAvailability {
  * Describes the enum litshop.application.v1.PreviewAvailability.
  */
 export const PreviewAvailabilitySchema: GenEnum<PreviewAvailability> = /*@__PURE__*/
-  enumDesc(file_litshop_application_v1_application, 2);
+  enumDesc(file_litshop_application_v1_application, 4);
 
 /**
  * @generated from enum litshop.application.v1.OpenMode
@@ -1617,5 +1987,5 @@ export enum OpenMode {
  * Describes the enum litshop.application.v1.OpenMode.
  */
 export const OpenModeSchema: GenEnum<OpenMode> = /*@__PURE__*/
-  enumDesc(file_litshop_application_v1_application, 3);
+  enumDesc(file_litshop_application_v1_application, 5);
 

@@ -29,6 +29,9 @@ pub struct SpawnOptions {
     pub research_base: Option<PathBuf>,
     pub client_name: String,
     pub timeout: Duration,
+    /// Deliberate, reviewed application-only metadata writer authorization.
+    /// Never turn this on just because a Core writer is available.
+    pub metadata_writes: bool,
 }
 impl SpawnOptions {
     pub fn new(executable: PathBuf, library: PathBuf, client_name: impl Into<String>) -> Self {
@@ -38,6 +41,7 @@ impl SpawnOptions {
             research_base: None,
             client_name: client_name.into(),
             timeout: Duration::from_secs(20),
+            metadata_writes: false,
         }
     }
 }
@@ -94,6 +98,9 @@ impl Client {
         command.arg("--library").arg(&options.library);
         if let Some(base) = &options.research_base {
             command.arg("--research-base").arg(base);
+        }
+        if options.metadata_writes {
+            command.args(["--metadata-writes", "allow"]);
         }
         command
             .current_dir(
@@ -174,7 +181,13 @@ impl Client {
         ensure!(
             caps.protocol_version == PROTOCOL_VERSION
                 && caps.library_read
-                && !caps.mutation
+                && caps.mutation == options.metadata_writes
+                && caps.committed_event_poll == options.metadata_writes
+                && (if options.metadata_writes {
+                    uuid::Uuid::parse_str(&caps.owner_session).is_ok()
+                } else {
+                    caps.owner_session.is_empty()
+                })
                 && !caps.event_subscription
                 && caps.max_frame_bytes == MAX_FRAME_BYTES as u32
                 && caps.max_page == MAX_PAGE,
@@ -210,6 +223,43 @@ impl Client {
     pub fn research_list(&mut self, p: ListResearch) -> Result<ResearchPage> {
         match self.request(Method::ListResearch(p))? {
             Reply::ResearchPage(v) => Ok(v),
+            _ => self.unexpected(),
+        }
+    }
+    pub fn review_metadata(&mut self, p: ReviewMetadataMutation) -> Result<MutationReview> {
+        match self.request(Method::ReviewMetadata(p))? {
+            Reply::MutationReview(v) => Ok(v),
+            _ => self.unexpected(),
+        }
+    }
+    pub fn commit_metadata(&mut self, p: CommitMetadataMutation) -> Result<MutationReceipt> {
+        match self.request(Method::CommitMetadata(p))? {
+            Reply::MutationReceipt(v) => Ok(v),
+            _ => self.unexpected(),
+        }
+    }
+    pub fn cancel_review(&mut self, p: CancelMutationReview) -> Result<()> {
+        match self.request(Method::CancelReview(p))? {
+            Reply::Completed(_) => Ok(()),
+            _ => self.unexpected(),
+        }
+    }
+    pub fn revoke_writer(&mut self, p: RevokeMetadataWriter) -> Result<()> {
+        match self.request(Method::RevokeWriter(p))? {
+            Reply::Completed(_) => {
+                if let Some(c) = self.caps.as_mut() {
+                    c.mutation = false;
+                    c.committed_event_poll = false;
+                    c.owner_session.clear();
+                }
+                Ok(())
+            }
+            _ => self.unexpected(),
+        }
+    }
+    pub fn poll_committed_events(&mut self, p: PollCommittedEvents) -> Result<CommittedEvents> {
+        match self.request(Method::PollCommittedEvents(p))? {
+            Reply::CommittedEvents(v) => Ok(v),
             _ => self.unexpected(),
         }
     }
