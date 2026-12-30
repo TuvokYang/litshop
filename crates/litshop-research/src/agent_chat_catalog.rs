@@ -209,13 +209,23 @@ impl ChatCatalog {
         ids.iter().map(|id|self.get(id)?.context("Missing chat")).collect()
     }
     pub fn list_project(&self,p:&ChatProject)->Result<Vec<ChatRecord>> {
+        Ok(self.list_project_page(p,None,MAX_ROWS)?.0)
+    }
+    pub fn list_project_page(&self,p:&ChatProject,before:Option<i64>,limit:usize)->Result<(Vec<ChatRecord>,Option<i64>)> {
         valid_project(p)?;
-        let mut q=self.db.prepare("SELECT id FROM chat WHERE owner=?1 ORDER BY changed DESC,id LIMIT ?2")?;
-        let ids=q.query_map(params![p.id,MAX_ROWS],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        ensure!((1..=MAX_ROWS).contains(&limit)&&before.is_none_or(|v|v>0),"Invalid page cursor");
+        let mut q=self.db.prepare("SELECT id,changed FROM chat WHERE owner=?1 AND (?2 IS NULL OR changed<?2) ORDER BY changed DESC,id LIMIT ?3")?;
+        let mut ids=q.query_map(params![p.id,before,limit+1],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?)))?
+            .collect::<rusqlite::Result<Vec<_>>>()?;
+        let more=ids.len()>limit;
+        ids.truncate(limit);
+        let next=if more{ids.last().map(|(_,stamp)|*stamp)}else{None};
         let mut result=Vec::new();
-        for id in ids { let record=self.get(&id)?.context("Missing chat")?;
+        for (id,_) in ids {
+            let record=self.get(&id)?.context("Missing chat")?;
             if record.project.as_ref().is_some_and(|x|x.root==p.root && x.id==p.id){result.push(record);}
-        } Ok(result)
+        }
+        Ok((result,next))
     }
 }
 
