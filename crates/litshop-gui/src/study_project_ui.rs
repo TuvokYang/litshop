@@ -146,8 +146,8 @@ pub(super) struct ProjectUi {
     todo_collapsed: bool,
 }
 pub(super) enum AgentRoleOp{
-    Declare{role:StudyAgentRole,name:String,profile:AgentProfile},
-    Edit{id:String,role:StudyAgentRole,name:String,profile:AgentProfile},
+    Declare{role:StudyAgentRole,name:String,profile:AgentProfile,purpose:String,preferred:bool},
+    Edit{id:String,role:StudyAgentRole,name:String,profile:AgentProfile,purpose:String,preferred:bool},
     Retire{id:String},
 }
 impl ProjectUi {
@@ -186,14 +186,15 @@ impl ProjectUi {
         anyhow::ensure!(self.form.is_none()&&self.current.as_ref().is_some_and(|p|p.root==root&&p.snapshot.generation==expected),i18n::text("study.stale"));
         self.launch(false,move||{
             let store=StudyProject::open(&root,&library)?;
-            let valid_profile=|role:StudyAgentRole,profile:&AgentProfile|->Result<()>{
+            let valid_profile=|role:StudyAgentRole,profile:&AgentProfile|->Result<litshop_plugins::agent_profiles::ProfileUseLease>{
+                let lease=litshop_plugins::agent_profiles::ProfileUseLease::shared(&profile.id)?;
                 let registry=AgentRegistry::load(&litshop_plugins::agent_profiles::default_registry_path()?)?;
                 anyhow::ensure!(registry.profiles.iter().any(|p|p==profile&&role.allows_profile(p)),"{}",
-                    i18n::text("study.agent.profile-stale"));Ok(())
+                    i18n::text("study.agent.profile-stale"));Ok(lease)
             };
             let result=match operation{
-                AgentRoleOp::Declare{role,name,profile}=>valid_profile(role,&profile).and_then(|_|store.declare_agent(expected,role,&name,&profile.id,&profile.name)),
-                AgentRoleOp::Edit{id,role,name,profile}=>valid_profile(role,&profile).and_then(|_|store.edit_agent(expected,&id,role,&name,&profile.id,&profile.name)),
+                AgentRoleOp::Declare{role,name,profile,purpose,preferred}=>valid_profile(role,&profile).and_then(|_lease|store.save_role_member(expected,None,role,&name,&profile.id,&profile.name,&purpose,preferred)),
+                AgentRoleOp::Edit{id,role,name,profile,purpose,preferred}=>valid_profile(role,&profile).and_then(|_lease|store.save_role_member(expected,Some(&id),role,&name,&profile.id,&profile.name,&purpose,preferred)),
                 AgentRoleOp::Retire{id}=>store.retire_agent(expected,&id),
             };
             mutation_reply(&store,result)
@@ -1029,7 +1030,7 @@ impl AgentWindow {
                                                     let r=this.select_tree_target(target.clone());
                                                     this.project_ui.report(r);cx.notify();
                                                 }))
-                                        })).child(self.render_conversation_rows(Some((&root,&row.id)),cx))
+                                        })).child(self.render_conversation_rows(Some((&root,&row.id)),cx)).child(self.render_stored_chat_rows(&root,&row.id,cx))
                                     }))
                             }),
                     ),

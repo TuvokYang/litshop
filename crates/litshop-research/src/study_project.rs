@@ -202,12 +202,33 @@ pub struct StudyAgentBinding {
     /// used as an identity lookup or automatic substitute.
     pub profile_name_hint:String,
     pub retired:bool,
+    #[serde(default,skip_serializing_if="String::is_empty")]
+    pub purpose:String,
+    #[serde(default,skip_serializing_if="is_false")]
+    pub preferred:bool,
+}
+fn is_false(b:&bool)->bool{!*b}
+/// Display/proposal metadata only. Never send program paths, environment,
+/// credentials or other runtime permissions when presenting candidate agents.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+pub struct RoleCandidate {
+    pub binding_id:String, pub binding_revision:u64, pub profile_id:String, pub profile_revision:u64,
+    pub role:StudyAgentRole, pub name:String, pub purpose:String, pub preferred:bool,
+}
+pub fn delegation_candidates(snapshot:&StudySnapshot,registry:&litshop_plugins::agent_profiles::AgentRegistry)->Vec<RoleCandidate> {
+    let mut members=snapshot.agent_bindings.iter().filter(|b|!b.retired && matches!(b.role,StudyAgentRole::Executor|StudyAgentRole::Reviewer|StudyAgentRole::Verifier))
+        .filter_map(|b|registry.profiles.iter().find(|p|p.id==b.profile_id && b.role.allows_profile(p))
+            .map(|p|RoleCandidate{binding_id:b.id.clone(),binding_revision:b.revision,profile_id:p.id.clone(),profile_revision:p.revision,
+                role:b.role,name:b.name.clone(),purpose:b.purpose.clone(),preferred:b.preferred})).collect::<Vec<_>>();
+    members.sort_by_key(|m|(m.role!=StudyAgentRole::Executor,!m.preferred,m.name.to_lowercase(),m.binding_id.clone()));
+    members
 }
 impl StudyAgentBinding {
     fn validate(&self)->Result<()> {
         check_uuid(&self.id)?;
         ensure!(self.revision>0,"invalid study agent revision");
         text(&self.name,128,false,false)?;
+        text(&self.purpose,1024,true,true)?;
         text(&self.profile_name_hint,256,false,false)?;
         ensure!(self.name.trim()==self.name&&!self.profile_id.is_empty()&&self.profile_id.len()<=64
             &&self.profile_id.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'-'||c==b'_'),"invalid study agent profile reference");
@@ -361,9 +382,12 @@ fn validate_state(state: &StudySnapshot) -> Result<()> {
         "invalid project generation or reference count"
     );
     ensure!(state.agent_bindings.len()<=256&&state.agent_bindings.iter().filter(|b|!b.retired).count()<=64,"study agent limit exceeded");
-    let mut agent_ids=BTreeSet::new();let mut active_names=BTreeSet::new();
+    let mut agent_ids=BTreeSet::new();let mut active_names=BTreeSet::new();let mut defaults=BTreeSet::new();
     for binding in &state.agent_bindings{
         binding.validate()?;
+        if binding.preferred && !binding.retired {
+            ensure!(binding.role.profile_role().is_some() && defaults.insert(binding.role.profile_role().map(|r| r as u8)), "Duplicate role preference");
+        }
         ensure!(agent_ids.insert(&binding.id),"duplicate study agent ID");
         ensure!(binding.retired||active_names.insert(binding.name.to_lowercase()),"duplicate active study agent name");
     }
@@ -1116,7 +1140,7 @@ impl StudyProject {
     /// The caller separately verifies the device-local catalog ID; a binding
     /// is not an executable or authority receipt.
     pub fn declare_agent(&self,expected_generation:u64,role:StudyAgentRole,name:&str,profile_id:&str,profile_name_hint:&str)->Result<StudySnapshot>{
-        let binding=StudyAgentBinding{id:Uuid::new_v4().to_string(),revision:1,role,name:name.trim().to_owned(),profile_id:profile_id.to_owned(),profile_name_hint:profile_name_hint.to_owned(),retired:false};
+        let binding=StudyAgentBinding{id:Uuid::new_v4().to_string(),revision:1,role,name:name.trim().to_owned(),profile_id:profile_id.to_owned(),profile_name_hint:profile_name_hint.to_owned(),retired:false,purpose:String::new(),preferred:false};
         binding.validate()?;
         self.mutate(expected_generation,move|state,_|{state.agent_bindings.push(binding);Ok(())})
     }
@@ -1126,6 +1150,34 @@ impl StudyProject {
             binding.role=role;binding.name=name.trim().to_owned();binding.profile_id=profile_id.to_owned();binding.profile_name_hint=profile_name_hint.to_owned();
             binding.revision=binding.revision.checked_add(1).context("study agent revision overflow")?;
             binding.validate()
+        })
+    }
+    /// Local declarative pool membership. A role's default only orders choices
+    /// and never authorizes a launch. Edits are one generation-fenced write.
+    pub fn save_role_member(&self, expected:u64, id:Option<&str>, role:StudyAgentRole, name:&str,
+        profile_id:&str, profile_name:&str, purpose:&str, preferred:bool)->Result<StudySnapshot> {
+        ensure!(role.profile_role().is_some(),"Unsupported pool role");
+        self.mutate(expected,|state,_|{
+            let id=match id {
+                Some(id)=>{ensure!(state.agent_bindings.iter().any(|b| b.id==id&&!b.retired), "Missing role member"); id.to_string()},
+                None=>Uuid::new_v4().to_string(),
+            };
+            ensure!(!state.agent_bindings.iter().any(|b|!b.retired && b.id!=id && b.role.profile_role()==role.profile_role() && b.profile_id==profile_id),
+                "Profile already belongs to this role pool");
+            if preferred {
+                for b in &mut state.agent_bindings {
+                    if b.id!=id && !b.retired && b.preferred && b.role.profile_role()==role.profile_role() {
+                        b.preferred=false; b.revision=b.revision.checked_add(1).context("Role revision overflow")?;
+                    }
+                }
+            }
+            let existing=state.agent_bindings.iter_mut().find(|b|b.id==id);
+            let revision=existing.as_ref().map_or(Ok(1),|b|b.revision.checked_add(1).context("Role revision overflow"))?;
+            let next=StudyAgentBinding{id,revision,role,name:name.trim().to_owned(),profile_id:profile_id.into(),
+                profile_name_hint:profile_name.into(),retired:false,purpose:purpose.trim().into(),preferred};
+            next.validate()?;
+            if let Some(b)=existing { *b=next; } else { state.agent_bindings.push(next); }
+            Ok(())
         })
     }
     pub fn retire_agent(&self,expected_generation:u64,binding_id:&str)->Result<StudySnapshot>{
@@ -1526,6 +1578,31 @@ mod tests {
         profile.enabled=false;
         assert!(!legacy.role.allows_profile(&profile));
         assert_eq!(project.snapshot()?,snapshot,"eligibility must never rewrite role history");
+        Ok(())
+    }
+    #[test]
+    fn role_pool_retains_multiple_members_one_default_and_exact_candidates()->Result<()> {
+        use litshop_plugins::agent_profiles::{AgentProfile,AgentRegistry};
+        let(_td,lib,base)=setup()?;
+        let project=StudyProject::create(&base,&lib,"Study","")?;
+        let a=AgentProfile::new("Statistics".into(),lib.join("a"))?;
+        let b=AgentProfile::new("Replication".into(),lib.join("b"))?;
+        let mut registry=AgentRegistry::default();registry.profiles.extend([a.clone(),b.clone()]);
+        let add=|s:u64,role,name:&str,p:&AgentProfile,details:&str,pref|project.save_role_member(s,None,role,name,&p.id,&p.name,details,pref);
+        let first=add(1,StudyAgentRole::Reviewer,"Statistics reviewer",&a,"Inspect sampling assumptions",true)?;
+        let second=add(first.generation,StudyAgentRole::Reviewer,"Reproduce",&b,"Try a second method",true)?;
+        let third=add(second.generation,StudyAgentRole::Executor,"Data analysis",&a,"Measure throughput",true)?;
+        assert!(add(second.generation,StudyAgentRole::Reviewer,"Again",&b,"",false).is_err());
+        assert!(add(third.generation,StudyAgentRole::Reviewer,"Duplicate",&b,"",false).is_err());
+        let current=StudyProject::open(project.root(),&lib)?.snapshot()?;
+        let pool=delegation_candidates(&current,&registry);
+        assert_eq!(pool.len(),3);
+        assert_eq!(pool[0].role,StudyAgentRole::Executor);
+        assert!(pool[0].preferred && pool[1].preferred && !pool[2].preferred);
+        assert_eq!(pool[1].purpose,"Try a second method");
+        assert!(current.agent_bindings[0].revision>first.agent_bindings[0].revision);
+        registry.profiles[1].roles.reviewer=false;
+        assert_eq!(delegation_candidates(&current,&registry).len(),2);
         Ok(())
     }
     #[test]

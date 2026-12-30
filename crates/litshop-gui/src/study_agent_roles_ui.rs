@@ -38,6 +38,8 @@ struct Draft {
     id: Option<String>,
     name: Entity<InputState>,
     role: Option<StudyAgentRole>,
+    purpose:Entity<InputState>,
+    preferred:bool,
     profile: Option<AgentProfile>,
 }
 struct StudyAgentsDialog {
@@ -157,6 +159,9 @@ impl StudyAgentsDialog {
         });
         let name = old.map(|b| b.name.clone()).unwrap_or_default();
         let role = old.map(|b| b.role);
+        let preferred=old.is_some_and(|b|b.preferred);
+        let purpose=cx.new(|cx|InputState::new(window,cx).multi_line(true).rows(2).placeholder(i18n::text("study.agent.purpose"))
+            .default_value(old.map(|b|b.purpose.clone()).unwrap_or_default()));
         let profile = old
             .and_then(|b| {
                 self.registry
@@ -178,6 +183,7 @@ impl StudyAgentsDialog {
         self.draft = Some(Draft {
             id,
             name,
+            purpose,preferred,
             role,
             profile,
         });
@@ -232,12 +238,14 @@ impl StudyAgentsDialog {
                 id,
                 role,
                 name,
+                purpose:d.purpose.read(cx).value().to_string(),preferred:d.preferred,
                 profile,
             }
         } else {
             AgentRoleOp::Declare {
                 role,
                 name,
+                purpose:d.purpose.read(cx).value().to_string(),preferred:d.preferred,
                 profile,
             }
         };
@@ -245,31 +253,14 @@ impl StudyAgentsDialog {
     }
     // The three operational roles are always discoverable. Selecting a saved
     // profile declares only the missing role; no process, access or run.
-    fn unassigned_role(&self, role: StudyAgentRole, cx: &mut Context<Self>) -> Div {
-        let profiles = eligible_profiles(&self.registry, Some(role));
-        let enabled = !self.pending && self.draft.is_none() && self.retire.is_none() && !profiles.is_empty();
-        let weak = cx.weak_entity();
-        let generation = self.snapshot.generation;
-        let picker = Button::new(SharedString::from(format!("unassigned-{}", role_key(role)))).ghost().small()
-            .disabled(!enabled).label(i18n::compact("study.agent.choose-profile"))
-            .dropdown_menu(move |menu,_,_| {
-                let mut menu=menu;
-                for profile in profiles.clone() {
-                    let weak=weak.clone();
-                    menu=menu.item(PopupMenuItem::new(profile_label(&profile)).on_click(move|_,_,cx|{
-                        let _=weak.update(cx,|this,cx|{
-                            if this.pending || this.snapshot.generation!=generation ||
-                                this.snapshot.agent_bindings.iter().any(|b|!b.retired && b.role.profile_role()==role.profile_role()) ||
-                                !retained_profile(&this.registry,Some(role),&profile) { return; }
-                            this.submit(AgentRoleOp::Declare { role, name:i18n::text(role_key(role)).to_string(), profile:profile.clone() }, cx);
-                        });
-                    }));
-                }
-                menu
-            });
+    fn pool_header(&self, role:StudyAgentRole, cx:&mut Context<Self>) -> Div {
+        let can_add= !self.pending && self.draft.is_none() && self.retire.is_none();
         div().w_full().h(px(30.)).px_1().flex().items_center().gap_2()
-            .child(div().flex_1().text_sm().child(i18n::text(role_key(role))))
-            .child(picker)
+            .child(div().flex_1().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(i18n::text(role_key(role))))
+            .child(ds::chat_action(SharedString::from(format!("pool-add-{}",role_key(role))),"add",i18n::action("study.agent.add"),can_add)
+                .on_click(cx.listener(move|this,_,window,cx|{
+                    if can_add {this.edit(None,window,cx); if let Some(d)=this.draft.as_mut(){d.role=Some(role);}cx.notify();}
+                })))
     }
     fn render_draft(&self, d: &Draft, cx: &mut Context<Self>) -> Div {
         let weak = cx.weak_entity();
@@ -343,6 +334,12 @@ impl StudyAgentsDialog {
             .border_color(rgb(ds::LINE))
             .bg(rgb(ds::SURFACE))
             .child(Input::new(&d.name))
+            .child(Input::new(&d.purpose))
+            .child(Button::new("study-role-preferred").small().ghost()
+                .label(format!("{}{}", if d.preferred{"✓ "}else{""}, i18n::compact("study.agent.preferred")))
+                .on_click(cx.listener(move|this,_,_,cx|{
+                    if !this.pending { if let Some(d)=this.draft.as_mut().filter(|d|d.name.entity_id()==draft_id){d.preferred=!d.preferred;} cx.notify(); }
+                })))
             .child(
                 div()
                     .flex()
@@ -512,14 +509,11 @@ impl Render for StudyAgentsDialog {
                     .flex()
                     .flex_col()
                     .gap_1()
-                    .children(StudyAgentRole::SELECTABLE.into_iter().filter(|role|
-                        !self.snapshot.agent_bindings.iter().any(|b|!b.retired && role.profile_role()==b.role.profile_role()))
-                        .map(|role| self.unassigned_role(role,cx)))
-                    .children(
-                        self.snapshot
-                            .agent_bindings
-                            .iter()
-                            .enumerate()
+                    .children(StudyAgentRole::SELECTABLE.into_iter().map(|role| {
+                        let header=self.pool_header(role,cx);
+                        div().flex().flex_col().gap_1().child(header).children(
+                        self.snapshot.agent_bindings.iter().enumerate()
+                            .filter(|(_,b)|!b.retired && b.role.profile_role()==role.profile_role())
                             .map(|(i, b)| {
                                 let profile =
                                     self.registry.profiles.iter().find(|p| p.id == b.profile_id);
@@ -563,7 +557,7 @@ impl Render for StudyAgentsDialog {
                                                     .truncate()
                                                     .text_sm()
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
-                                                    .child(approval_visible(&b.name)),
+                                                    .child(if b.preferred {format!("★ {}",approval_visible(&b.name))} else {approval_visible(&b.name)}),
                                             )
                                             .child(
                                                 div()
@@ -577,6 +571,7 @@ impl Render for StudyAgentsDialog {
                                                     )),
                                             ),
                                     )
+                                    .children((!b.purpose.is_empty()).then(||div().flex_1().min_w_0().truncate().text_xs().child(approval_visible(&b.purpose))))
                                     .child(
                                         div()
                                             .text_xs()
@@ -617,8 +612,8 @@ impl Render for StudyAgentsDialog {
                                             }),
                                         )
                                     }))
-                            }),
-                    ),
+                            }))
+                    })) ,
             )
             .children(self.error.as_ref().map(|s| {
                 div()

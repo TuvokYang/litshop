@@ -86,8 +86,12 @@ fn scheduler_profile_choices(registry: &AgentRegistry, bindings: &[StudyAgentBin
         return registry.profiles.iter().filter(|p| eligible_task_profile(p, None))
             .map(|p| choice(p, None)).collect();
     }
-    bindings.iter().filter_map(|r| registry.profiles.iter().find(|p| eligible_task_profile(p, Some(r)))
-        .map(|p| choice(p, Some(r)))).collect()
+    let mut pool:Vec<_>=bindings.iter().filter(|r|!r.retired).collect();
+    pool.sort_by_key(|b|(match b.role.profile_role(){Some(AgentRoleKind::Coordinator)=>0,Some(AgentRoleKind::Executor)=>1,_=>2}, !b.preferred, b.name.to_lowercase()));
+    pool.into_iter().filter_map(|r| registry.profiles.iter().find(|p| eligible_task_profile(p, Some(r)))
+        .map(|p|{
+            let mut c=choice(p, Some(r)); if r.preferred { c.label=format!("★ {}",c.label); } c
+        })).collect()
 }
 
 struct TaskForm {
@@ -2316,7 +2320,7 @@ mod tests {
         let mut registry=AgentRegistry::default();registry.profiles.extend([coordinator.clone(),executor.clone()]);
         let legacy=scheduler_profile_choices(&registry,&[]);
         assert_eq!(legacy.len(),1);assert_eq!(legacy[0].assignment.profile_id,executor.id);
-        let role=|kind,profile:&AgentProfile|StudyAgentBinding{id:AgentProfile::new_id(),revision:1,role:kind,name:"Role".into(),profile_id:profile.id.clone(),profile_name_hint:profile.name.clone(),retired:false};
+        let role=|kind,profile:&AgentProfile|StudyAgentBinding{id:AgentProfile::new_id(),revision:1,role:kind,name:"Role".into(),profile_id:profile.id.clone(),profile_name_hint:profile.name.clone(),retired:false,purpose:String::new(),preferred:false};
         use litshop_research::study_project::StudyAgentRole;
         let good=role(StudyAgentRole::Coordinator,&coordinator);
         let bad=role(StudyAgentRole::Executor,&coordinator);
