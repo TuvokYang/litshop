@@ -31,18 +31,7 @@ const HISTORY_PAGE: usize = 20;
 const PROJECTS_PAGE: usize = 80;
 const SELECTED_LIMIT: usize = 128;
 
-/// Statistics cannot survive a task retry unless the durable attempt UUID
-/// still agrees with the current dashboard. Both cache and live projection
-/// carry their own run rather than trusting a task-ID-only map merge.
-#[derive(Clone)]
-pub(super) struct TaskRunStatistics{
-    pub(super) run:String,
-    pub(super) epoch:String,
-    pub(super) turn:u64,
-    pub(super) terminal:bool,
-    pub(super) live_elapsed_ms:Option<u64>,
-    pub(super) statistics:TurnStatistics,
-}
+pub(super) use litshop_research::study_runner::TaskRunStatistics;
 #[derive(Clone)]
 struct ProjectRow {
     generation: u64,

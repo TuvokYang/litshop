@@ -116,6 +116,7 @@ fn receipt_rows(snapshot:LifecycleSnapshot)->Vec<String>{
         use LifecycleEvent::*;
         let call=match event{
             Completion{report}=>Some(("complete",serde_json::to_value(report))),
+            Descriptor{value}=>Some((litshop_plugins::lifecycle_wire::TASK_DESCRIPTOR,serde_json::to_value(value))),
             Phase{report}=>Some(("phase_report",serde_json::to_value(report))),
             Question{review_id,request}=>{
                 questions.insert(review_id,request.options.clone());

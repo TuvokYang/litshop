@@ -31,6 +31,7 @@ pub use progress_events::{ProgressEvent,ProgressEventKind};
 pub use coordinator::*;
 #[path="coordinator_runtime.rs"] mod coordinator_runtime;
 pub use coordinator_runtime::*;
+#[cfg(test)] pub(crate) use coordinator_runtime::tests::PEER as COORDINATOR_TEST_PEER;
 pub(crate) use progress_replay::{ProgressCapture, ProgressAttempt, RecordedDelegation};
 
 const DB: &str = "study-scheduler.sqlite3";
@@ -459,6 +460,8 @@ enum Action {
         run: String,
         #[serde(default,skip_serializing_if="Option::is_none")]
         agent:Option<AttemptAgentReceipt>,
+        #[serde(default,skip_serializing_if="is_false")]
+        descriptor_reviewed:bool,
     },
     Finish {
         id: String,
@@ -549,6 +552,9 @@ struct TaskRecord {
     last_checkpoint: Option<u64>,
     timeline: TaskTimeline,
     lifecycle_next:u32,
+    descriptor_reviewed:bool,
+    attempt_descriptor:Option<litshop_plugins::lifecycle_wire::TaskDescriptor>,
+    permanent_descriptor_title:Option<String>,
     summary_source_revision:u64,
     summary_reports:Vec<String>,
     summary:Option<crate::task_summary::TaskSummary>,
@@ -569,6 +575,7 @@ struct Projection {
     coordinator: coordinator::CoordinatorProjection,
 }
 
+fn is_false(v:&bool)->bool{!*v}
 fn bounded(text: &str, limit: usize, empty: bool, field: &str) -> Result<()> {
     ensure!(
         text.len() <= limit && !text.contains('\0') && (empty || !text.trim().is_empty()),
@@ -808,6 +815,12 @@ impl Projection {
             if let Some(summary)=record.summary.as_mut(){summary.committed_at_ms=time;}
             return;
         }
+        if matches!(action,Action::Finish{status:TaskStatus::Succeeded,..})&&record.descriptor_reviewed {
+            let revision=record.task.revision;
+            if let Some(summary)=record.summary.as_mut().filter(|s|s.committed_at_ms==0&&s.source.task_revision==revision){
+                summary.committed_at_ms=time;
+            }
+        }
         let t=&mut record.timeline;
         t.updated_ms=time;
         match action {
@@ -903,7 +916,7 @@ impl Projection {
                         checkpoints: 0,
                         last_checkpoint: None,
                         timeline: TaskTimeline::default(),
-                        lifecycle_next:0,
+                        lifecycle_next:0,descriptor_reviewed:false,attempt_descriptor:None,permanent_descriptor_title:None,
                         summary_source_revision:0,
                         summary_reports:Vec::new(),
                         summary:None,
@@ -985,10 +998,11 @@ impl Projection {
                     r.task.status = TaskStatus::Claimed;
                     r.task.active_run = Some(run.clone());
                     r.consumed = dependencies.clone();
-                    r.lifecycle_next=0;
+                    r.lifecycle_next=0;r.descriptor_reviewed=false;r.attempt_descriptor=None;
                 });
             }
-            Action::Running { id, run, agent } => {
+            Action::Running { id, run, agent, descriptor_reviewed } => {
+                ensure!(!*descriptor_reviewed||agent.as_ref().and_then(|a|a.role.as_ref()).is_some(),"Same-actor descriptor needs exact saved role");
                 if let Some(agent)=agent{agent.validate()?;}
                 ensure!(self.coordinator.main.is_none()||agent.as_ref().and_then(|a|a.role.as_ref()).is_none_or(|r|r.role!=crate::study_project::StudyAgentRole::Coordinator),
                     "Research uses a distinct main Coordinator; a child cannot claim that role");
@@ -1003,7 +1017,7 @@ impl Projection {
                     ensure!(self.attempt(id,run)?.consumed==self.fences(id,true)?,
                         "Research dependency result changed before dispatch");
                 }
-                self.update(id, seq, |r| r.task.status = TaskStatus::Running);
+                self.update(id, seq, |r| {r.task.status = TaskStatus::Running;r.descriptor_reviewed=*descriptor_reviewed;});
             }
             Action::Finish {
                 id,
@@ -1026,10 +1040,25 @@ impl Projection {
                         "Research dependencies changed during attempt"
                     );
                 }
+                let descriptor=if *status==TaskStatus::Succeeded&&record.descriptor_reviewed{
+                    record.attempt_descriptor.as_ref().zip(record.timeline.last_agent.as_ref()).and_then(|(d,a)|{
+                        let role=a.role.as_ref()?;
+                        (record.permanent_descriptor_title.as_ref().is_none_or(|title|title==&d.title)).then(||crate::task_summary::TaskSummary{
+                            source:crate::task_summary::SummarySource{project_id:role.project_id.clone(),project_generation:role.project_generation,
+                                task_id:id.clone(),task_revision:seq,source_revision:seq,attempt_id:Some(run.clone())},
+                            profile:crate::task_summary::TaskSummaryProfile{profile_id:a.profile_id.clone(),profile_revision:a.profile_revision},
+                            title:d.title.clone(),overview:d.summary.clone(),committed_at_ms:0
+                        })
+                    })
+                }else{None};
+                if let Some(s)=&descriptor{s.validate()?;}
                 self.update(id, seq, |r| {
                     r.task.status = *status;
                     r.task.last_output = Some(output.clone());
                     r.task.active_run = None;
+                    if let Some(summary)=descriptor{
+                        r.permanent_descriptor_title.get_or_insert_with(||summary.title.clone());r.summary=Some(summary);
+                    }
                 });
             }
             Action::Cancel {
@@ -1087,6 +1116,12 @@ impl Projection {
                 let record=self.attempt(id,run)?;
                 ensure!(record.task.status==TaskStatus::Running&&record.lifecycle_next==*index&&*index<128,"Lifecycle event is stale or out of order");
                 ensure!(serde_json::to_vec(event)?.len()<=32*1024,"Lifecycle event exceeds journal budget");
+                if let crate::lifecycle_tools::LifecycleEvent::Descriptor{value}=event{
+                    value.validate()?;
+                    ensure!(record.descriptor_reviewed&&record.attempt_descriptor.is_none(),"Descriptor tool not reviewed or duplicate");
+                    ensure!(record.permanent_descriptor_title.as_ref().is_none_or(|t|t==&value.title),"Permanent task title differs");
+                    self.tasks.get_mut(id).expect("checked task").attempt_descriptor=Some(value.clone());
+                }
                 self.tasks.get_mut(id).expect("checked task").lifecycle_next+=1;
             }
             Action::TodoAdd{id,task,expected_task,run,title}=>{
@@ -1141,7 +1176,7 @@ impl Projection {
             Action::SummaryCommit{id,summary}=>{
                 summary.validate()?;
                 let record=self.task(id)?;
-                ensure!(crate::task_summary::eligible(record.task.status)&&summary.committed_at_ms==0
+                ensure!(!record.descriptor_reviewed&&record.permanent_descriptor_title.is_none()&&crate::task_summary::eligible(record.task.status)&&summary.committed_at_ms==0
                     &&summary.source.task_id==*id&&summary.source.task_revision==record.task.revision
                     &&summary.source.source_revision==record.summary_source_revision
                     &&summary.source.attempt_id==record.timeline.last_run,
@@ -1641,7 +1676,12 @@ impl StudyStore {
         self.healthy()?;
         ensure!(snapshot.binding.task.as_deref()==Some(id)&&snapshot.binding.attempt==run&&snapshot.binding.conversation==run,
             "Lifecycle report belongs to another attempt");
-        let next=self.state.attempt(id,run)?.lifecycle_next as usize;
+        let active=self.state.attempt(id,run)?;
+        if snapshot.events.iter().any(|e|matches!(e,crate::lifecycle_tools::LifecycleEvent::Descriptor{..})){
+            ensure!(active.descriptor_reviewed&&active.timeline.last_agent.as_ref().and_then(|a|a.role.as_ref()).is_some_and(|r|snapshot.binding.project.as_deref()==Some(r.project_id.as_str())),
+                "Descriptor source project or role changed");
+        }
+        let next=active.lifecycle_next as usize;
         ensure!(next<=snapshot.events.len()&&snapshot.events.len()<=128,"Lifecycle history changed");
         let actions=snapshot.events.iter().enumerate().skip(next).map(|(index,event)|Action::Lifecycle{id:id.into(),run:run.into(),index:index as u32,event:event.clone()}).collect::<Vec<_>>();
         self.append(actions)
@@ -1850,8 +1890,14 @@ impl StudyStore {
         self.mark_running_with_agent(id,run_id,None)
     }
     pub fn mark_running_with_agent(&mut self,id:&str,run_id:&str,agent:Option<AttemptAgentReceipt>)->Result<()>{
+        self.mark_running_with_agent_descriptor(id,run_id,agent,false)
+    }
+    pub(crate) fn mark_running_with_agent_descriptor(&mut self,id:&str,run_id:&str,agent:Option<AttemptAgentReceipt>,descriptor_reviewed:bool)->Result<()>{
         if let Some(agent)=&agent{agent.validate()?;}
-        self.append(vec![Action::Running{id:id.into(),run:run_id.into(),agent}])
+        self.append(vec![Action::Running{id:id.into(),run:run_id.into(),agent,descriptor_reviewed}])
+    }
+    pub(crate) fn permanent_task_descriptor_title(&self,id:&str)->Result<Option<String>>{
+        self.healthy()?;Ok(self.state.task(id)?.permanent_descriptor_title.clone())
     }
     /// Completion requires the exact live attempt token. Cancellation of
     /// running external work must be confirmed by the executor/owner first.
@@ -1899,7 +1945,7 @@ impl StudyStore {
         ensure!(self.root==project.root().join("schedule"),"summary project changed");
         project.try_with_reviewed_snapshot(expected,||{
             let r=self.state.task(task)?;
-            if !crate::task_summary::eligible(r.task.status)||r.timeline.last_run.is_none(){return Ok(None)}
+            if r.descriptor_reviewed||r.permanent_descriptor_title.is_some()||!crate::task_summary::eligible(r.task.status)||r.timeline.last_run.is_none(){return Ok(None)}
             let mut todos=self.state.todos.values().filter(|t|t.task_id==task&&t.status!=TodoStatus::Invalidated).collect::<Vec<_>>();
             let done=todos.iter().filter(|t|t.status==TodoStatus::Done).count();
             let count=todos.len();todos.sort_by_key(|t|(t.status==TodoStatus::Done,t.updated_ms));
@@ -2857,7 +2903,7 @@ mod tests {
         let(dir,mut study)=setup();
         let id=study.add_task(spec("A",&[])).unwrap();
         let claim=study.claim_ready(1,&approve(&study)).unwrap().pop().unwrap();
-        let legacy=serde_json::to_value(Action::Running{id:id.clone(),run:claim.run_id.clone(),agent:None}).unwrap();
+        let legacy=serde_json::to_value(Action::Running{id:id.clone(),run:claim.run_id.clone(),agent:None,descriptor_reviewed:false}).unwrap();
         assert!(legacy.get("agent").is_none());
         let receipt=AttemptAgentReceipt{profile_id:"profile-1".into(),profile_revision:3,profile_name:"Codex:2".into(),executable_sha256:"01".repeat(32),prompt_sha256:"ab".repeat(32),role:Some(AttemptRoleReceipt{
             project_id:uuid::Uuid::new_v4().to_string(),project_generation:7,binding_id:uuid::Uuid::new_v4().to_string(),binding_revision:2,role:crate::study_project::StudyAgentRole::Verifier,name:"Verify".into()})};
@@ -3099,7 +3145,7 @@ mod tests {
             // Historical scheduler could successfully dispatch B even with
             // A's post-success TODO pending, or amended criteria later Done.
             Action::Claim{id:b.clone(),expected:b_rev,run:old_b_run.clone(),dependencies:vec![DependencyFence{id:a.clone(),revision:a_rev}]},
-            Action::Running{id:b.clone(),run:old_b_run.clone(),agent:None},
+            Action::Running{id:b.clone(),run:old_b_run.clone(),agent:None,descriptor_reviewed:false},
             Action::Finish{id:b.clone(),run:old_b_run.clone(),status:TaskStatus::Succeeded,output:"historical B".into()},
             Action::TodoStatus{id:item.clone(),task:a.clone(),expected_task:a_rev,run:None,expected:item_rev,status:TodoStatus::Done,reason:"Legacy finished amended checklist".into()},
         ]);
