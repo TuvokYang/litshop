@@ -1130,7 +1130,7 @@ impl AgentWindow {
     pub(super) fn render_scheduler_board(&self, cx: &mut Context<Self>) -> Div {
         let state = &self.scheduler_ui;
         let header = div()
-            .h(px(42.)).flex_shrink_0().px_3().flex().items_center().gap_2().border_b_1().border_color(rgb(ds::LINE))
+            .h(px(42.)).flex_shrink_0().px_1().flex().items_center().gap_2().border_b_1().border_color(rgb(ds::LINE))
             .child(div().min_w_0().truncate().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(state.selected_task().map(|t|approval_visible(&t.title)).unwrap_or_else(||approval_visible(&state.project_name))))
             .child(div().flex_1())
             .children((state.active_count() > 0).then(|| {
@@ -1184,7 +1184,9 @@ impl AgentWindow {
             .min_h_0()
             .min_w_0()
             .flex()
-            .flex_col()
+            .flex_col().items_center().px_3()
+            .child(div().relative().w_full().max_w(px(CHAT_COLUMN_WIDTH)).flex_1().min_w_0().min_h_0().flex().flex_col()
+            .child(self.study_column.observe(cx))
             .child(header)
             .child(body)
             .children(state.error.as_ref().map(|error| {
@@ -1196,7 +1198,7 @@ impl AgentWindow {
                     .text_sm()
                     .text_color(rgb(ds::DANGER))
                     .child(full_text(error))
-            }))
+            })))
     }
     fn render_task_list(&self, snap: &StudySnapshot, cx: &mut Context<Self>) -> Div {
         let state = &self.scheduler_ui;
@@ -1262,7 +1264,7 @@ impl AgentWindow {
             });
         let task_dashboard=state.runner.as_ref().and_then(|r|r.dashboard().ok());
         div().flex_1().min_h_0().min_w_0().flex().flex_col()
-            .child(div().px_3().py_1().flex().items_center().gap_2()
+            .child(div().py_1().flex().items_center().gap_2()
                 .child(ds::chat_action("task-new","add",i18n::action("study.task.add"),idle).on_click(cx.listener(|this,_,window,cx|this.task_form(false,window,cx))))
                 .children(selected.and_then(|t|super::study_agent_roles_ui::task_role_icon(t,task_dashboard.as_ref(),&state.role_bindings))
                     .map(|glyph|ds::icon(glyph,ds::MUTED,18.)))
@@ -1276,17 +1278,17 @@ impl AgentWindow {
                     let lookup=super::study_project_ui::work_cache::WorkLookup::task(d,t)?;
                     self.project_ui.current_effective_work(&self.library_root,&binding,&lookup)
                 });
-                super::study_project_ui::dashboard::render_task_prompt_header(t,d,stats.get(&t.id),work)
+                super::study_project_ui::dashboard::render_task_prompt_header(t,d,stats.get(&t.id),work,self.study_column.clone())
             }))
             .children(task_dashboard.as_ref().map(|d|super::study_project_ui::dashboard::render_task_todo(
-                d,state.selected.as_deref(),state.todo_collapsed,state.selected_task().is_some_and(|t|!matches!(t.status,TaskStatus::Succeeded|TaskStatus::Invalidated)),state.root.as_ref().zip(state.project_id.as_ref()).map(|(root,id)|project_review::ProjectBinding{root:root.clone(),id:id.clone(),generation:state.project_generation,name:state.project_name.clone()}),cx,|this,cx| {this.scheduler_ui.todo_collapsed=!this.scheduler_ui.todo_collapsed;cx.notify();}
+                self.study_column.clone(),d,state.selected.as_deref(),state.todo_collapsed,state.selected_task().is_some_and(|t|!matches!(t.status,TaskStatus::Succeeded|TaskStatus::Invalidated)),state.root.as_ref().zip(state.project_id.as_ref()).map(|(root,id)|project_review::ProjectBinding{root:root.clone(),id:id.clone(),generation:state.project_generation,name:state.project_name.clone()}),cx,|this,cx| {this.scheduler_ui.todo_collapsed=!this.scheduler_ui.todo_collapsed;cx.notify();}
             )))
             .children(task_dashboard.as_ref().and_then(|dashboard|{
                 let selected=state.selected_task()?;
                 let summary=dashboard.task_summaries.get(&selected.id)?;
                 let valid=summary.source.task_id==selected.id&&state.project_id.as_deref()==Some(summary.source.project_id.as_str())&&summary.source.project_generation==state.project_generation;
                 if !valid||summary.overview.trim().is_empty(){return None;}
-                Some(div().id("study-current-summary").px_3().py_1().max_h(px(96.)).overflow_y_scroll().min_w_0().text_sm().text_color(rgb(ds::MUTED))
+                Some(div().id("study-current-summary").py_1().max_h(px(96.)).overflow_y_scroll().min_w_0().text_sm().text_color(rgb(ds::MUTED))
                     .child(approval_visible(&summary.overview)))
             }))
             .child(state.selected_task().map(|t|self.render_task_detail(t,snap,cx))
@@ -1345,7 +1347,7 @@ impl AgentWindow {
                 .children((live.is_none()&&!current_archive_complete).then(||t.last_output.clone()).flatten().map(assistant_text))
                 .children((!t.blocked_by.is_empty()).then(||muted(i18n::text("study.task.blocked"))))
         };
-        div().w_full().flex().justify_center().px_3().child(div().max_w(px(CHAT_COLUMN_WIDTH)).w_full().min_w_0().pb_3().child(row))
+        div().w_full().flex().justify_center().child(div().max_w(px(CHAT_COLUMN_WIDTH)).w_full().min_w_0().pb_3().child(row))
     }
     fn render_task_detail(&self,t:&StudyTask,snap:&StudySnapshot,cx:&mut Context<Self>)->Div{
         let state=&self.scheduler_ui;let idle=state.idle_edit();
@@ -1369,7 +1371,7 @@ impl AgentWindow {
                 m
             });
         div().flex_1().min_h_0().min_w_0().flex().flex_col()
-            .child(div().flex().items_center().gap_2().px_3().py_1()
+            .child(div().flex().items_center().gap_2().py_1()
                 .child(div().text_xs().text_color(rgb(if t.status==TaskStatus::Succeeded&&!t.result_usable{ds::MUTED}else{status_color(t.status)})).child(i18n::compact(if t.status==TaskStatus::Succeeded&&!t.result_usable{"study.task.stale"}else{status_key(t.status)})))
                 .children((!deps.is_empty()).then(||div().flex_1().min_w_0().text_xs().truncate().text_color(rgb(ds::MUTED)).child(format!("{} · {}",i18n::text("study.task.dependencies"),deps.join(", ")))))
                 .child(div().flex_1()).child(action_menu))
@@ -1380,7 +1382,7 @@ impl AgentWindow {
             .children(state.composers.get(&t.id).filter(|c|c.revision==t.revision).map(|c|{
                 let draft=c.input.read(cx).value().to_string();
                 let ready=can_run&&!draft.trim().is_empty()&&(idle||draft==t.prompt);
-                div().w_full().flex_none().flex().flex_col().items_center().px_3().pb_3()
+                div().w_full().flex_none().flex().flex_col().items_center().pb_3()
                     .child(div().w_full().max_w(px(CHAT_COLUMN_WIDTH)).rounded_lg().border_1().border_color(rgb(ds::LINE)).bg(rgb(0xF5F5F6)).p_3().flex().flex_col()
                         .child(Input::new(&c.input).appearance(false).disabled(!idle).w_full())
                         .child(div().h(px(34.)).flex_shrink_0().flex().items_center().gap_1()
@@ -1394,7 +1396,7 @@ impl AgentWindow {
             }))
             .children(token.as_ref().map(|run|{
                 let run=run.clone();
-                div().w_full().flex_none().flex().flex_col().items_center().px_3().pb_3()
+                div().w_full().flex_none().flex().flex_col().items_center().pb_3()
                     .child(div().w_full().max_w(px(CHAT_COLUMN_WIDTH)).rounded_lg().border_1().border_color(rgb(ds::LINE)).bg(rgb(0xF5F5F6)).p_3().flex().flex_col()
                         .child(div().h(px(34.)).flex().items_center().justify_end()
                             .child(session_controls::composer_action("task-stop","stop",i18n::action("study.task.stop"),true,true).on_click(cx.listener(move|this,_,_,cx|{

@@ -156,7 +156,7 @@ fn ring(done:usize,total:usize)->impl IntoElement{
         if total>0{draw(window,done as f32/total as f32,0x278757)}
     }).size(px(26.)).flex_shrink_0()
 }
-pub(in crate::agent_ui) fn render_task_todo(data:&StudyDashboard,task:Option<&str>,_collapsed:bool,editable:bool,history:Option<project_review::ProjectBinding>,cx:&mut Context<AgentWindow>,_toggle:impl Fn(&mut AgentWindow,&mut Context<AgentWindow>)+'static)->Div{
+pub(in crate::agent_ui) fn render_task_todo(measured:research_column::ColumnMeasure,data:&StudyDashboard,task:Option<&str>,_collapsed:bool,editable:bool,history:Option<project_review::ProjectBinding>,cx:&mut Context<AgentWindow>,_toggle:impl Fn(&mut AgentWindow,&mut Context<AgentWindow>)+'static)->Div{
     let lookups=data.schedule.tasks.iter().filter_map(|t|WorkLookup::task(data,t).map(|lookup|(t.id.as_str(),lookup))).collect::<BTreeMap<_,_>>();
     let items=data.todos.iter().filter(|item|task.is_none_or(|id|item.task_id==id)).map(|item|
         (item.clone(),WorkLookup::item_for_task(lookups.get(item.task_id.as_str()),item))).collect::<Vec<_>>();
@@ -174,9 +174,9 @@ pub(in crate::agent_ui) fn render_task_todo(data:&StudyDashboard,task:Option<&st
     // outside or trigger) never changes the transcript/composer geometry.
     div().w_full().flex().items_center().gap_1().border_b_1().border_color(rgb(ds::LINE))
         .child(gpui_component::popover::Popover::new(popup_id).trigger(trigger)
-            .anchor(gpui::Corner::TopLeft).appearance(true).overlay_closable(true)
+            .anchor(gpui::Corner::TopLeft).appearance(false).overlay_closable(true)
             .content(move|_,window,pcx|{
-                let width=(f32::from(window.viewport_size().width)-280.).clamp(180.,740.);
+                let width=measured.width();
                 let height=(f32::from(window.viewport_size().height)-420.).clamp(48.,220.);
                 weak.update(pcx,|this,owner_cx|render_progress_rows(items.clone(),editable,popup_history.clone(),width,height,this,owner_cx))
                     .unwrap_or_else(|_|div().id("study-progress-unavailable"))
@@ -189,7 +189,7 @@ pub(in crate::agent_ui) fn render_task_todo(data:&StudyDashboard,task:Option<&st
 }
 fn render_progress_rows(items:Vec<(litshop_research::study_scheduler::StudyTodo,Option<WorkLookup>)>,editable:bool,history:Option<project_review::ProjectBinding>,width:f32,height:f32,this:&AgentWindow,cx:&mut Context<AgentWindow>)->gpui::Stateful<Div>{
     let weak=cx.weak_entity();
-    div().id("study-current-todos").w(px(width)).max_h(px(height)).overflow_y_scroll().flex().flex_col().gap_1()
+    div().id("study-current-todos").w(px(width)).max_h(px(height)).rounded_lg().border_1().border_color(rgb(ds::LINE)).bg(rgb(ds::SURFACE)).shadow_md().p_2().overflow_y_scroll().flex().flex_col().gap_1()
         .children(items.is_empty().then(||muted(i18n::text("study.todo.empty"))))
         .children(items.into_iter().map(|(item,lookup)|{
                 let invalid=item.status==TodoStatus::Invalidated;
@@ -276,7 +276,7 @@ fn render_progress_rows(items:Vec<(litshop_research::study_scheduler::StudyTodo,
 }
 /// A selectable native block avoids Button's intrinsic nowrap and centering.
 #[derive(gpui::IntoElement)]
-struct TaskPromptTrigger{ id:SharedString,title:String,prompt:String,tip:String,selected:bool }
+struct TaskPromptTrigger{ id:SharedString,prompt:String,tip:String,selected:bool }
 impl gpui_component::Selectable for TaskPromptTrigger{
     fn selected(mut self,selected:bool)->Self{self.selected=selected;self}
     fn is_selected(&self)->bool{self.selected}
@@ -292,7 +292,6 @@ impl gpui::RenderOnce for TaskPromptTrigger{
                     gpui_component::tooltip::Tooltip::element(move|_,_|div().w(px(520.)).max_h(px(400.)).overflow_hidden().text_xs().whitespace_normal().child(tip.clone()))
                         .build(window,cx)
                 })
-                .child(div().w_full().min_w_0().truncate().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(self.title))
                 .child(div().w_full().min_w_0().max_h(px(72.)).overflow_hidden().flex().flex_col().children(prompt_lines(&self.prompt))))
     }
 }
@@ -304,16 +303,16 @@ fn prompt_lines(text:&str)->Vec<Div>{
 }
 /// The authored prompt is never rewritten or clipped in storage. The compact
 /// header clips only its four-line viewport; click opens complete retained text.
-pub(in crate::agent_ui) fn render_task_prompt_header(task:&StudyTask,data:&StudyDashboard,metric:Option<&super::TaskRunStatistics>,work:Option<&EffectiveWorkSummary>)->gpui_component::popover::Popover{
+pub(in crate::agent_ui) fn render_task_prompt_header(task:&StudyTask,data:&StudyDashboard,metric:Option<&super::TaskRunStatistics>,work:Option<&EffectiveWorkSummary>,measured:research_column::ColumnMeasure)->gpui_component::popover::Popover{
     let tip=format!("{} · {} · r{}\n{}\n{}\n{}",i18n::text("study.task.title"),task.id,task.revision,approval_visible(&task.prompt),timeline(data,task,work),metric.map(metric_details).unwrap_or_else(||i18n::text("agent.live.unreported").into()));
     let prompt=task.prompt.clone();let title=approval_visible(&task.title);
-    let trigger=TaskPromptTrigger{id:SharedString::from(format!("study-task-text-{}",task.id)),title:title.clone(),prompt:prompt.clone(),tip,selected:false};
+    let trigger=TaskPromptTrigger{id:SharedString::from(format!("study-task-text-{}",task.id)),prompt:prompt.clone(),tip,selected:false};
     gpui_component::popover::Popover::new(SharedString::from(format!("study-task-text-popover-{}",task.id)))
-        .trigger(trigger).anchor(gpui::Corner::TopLeft).appearance(true).overlay_closable(true)
+        .trigger(trigger).anchor(gpui::Corner::TopLeft).appearance(false).overlay_closable(true)
         .content(move|_,window,_|{
-            let width=(f32::from(window.viewport_size().width)-280.).clamp(180.,780.);
+            let width=measured.width();
             let height=(f32::from(window.viewport_size().height)-420.).clamp(48.,420.);
-            div().id("study-task-text-scroll").w(px(width)).max_h(px(height)).overflow_y_scroll().flex().flex_col().gap_2()
+            div().id("study-task-text-scroll").w(px(width)).max_h(px(height)).rounded_lg().border_1().border_color(rgb(ds::LINE)).bg(rgb(ds::SURFACE)).shadow_md().p_2().overflow_y_scroll().flex().flex_col().gap_2()
                 .child(div().w_full().min_w_0().font_weight(gpui::FontWeight::SEMIBOLD).text_sm().child(title.clone()))
                 .children(prompt_lines(&prompt))
         })

@@ -18,6 +18,7 @@ use gpui::ScrollHandle;
 const MAX_CONVERSATIONS:usize=8;
 // Same reading measure and bounded row-based sizing for research chats and tasks.
 const CHAT_COLUMN_WIDTH:f32=780.;
+#[path="research_column.rs"] mod research_column;
 const COMPOSER_MIN_ROWS:usize=3;
 const COMPOSER_MAX_ROWS:usize=6;
 struct ProfileRegistryChanged;
@@ -514,6 +515,8 @@ pub(super) struct AgentWindow{
     reviewed_workspace_policy:Option<litshop_plugins::approval_policy::WorkspaceAccessPolicy>,
     workspace_reviews:workspace_review_ui::WorkspaceReviewQueue,
     workspace_policy_open:Option<String>,
+    composer_policy_column:research_column::ColumnMeasure,
+    study_column:research_column::ColumnMeasure,
     lifecycle_questions:lifecycle_review_ui::LifecycleQuestions,
     lifecycle_launch:Option<lifecycle_review_ui::LifecycleLaunch>,
     reference_commit_tx:mpsc::Sender<litshop_research::study_reference_tools::StudyReferenceCommitNotice>,
@@ -603,7 +606,7 @@ impl AgentWindow{
         };
         let (auth_tx,auth_rx)=mpsc::channel();
         let (reference_commit_tx,reference_commit_rx)=mpsc::channel();
-        let mut this=Self{manager:SessionManager::new(),outbound_mcp_manager:crate::mcp_manager_ui::shared_manager(cx),research_control:None,research_context:ResearchContext::default(),grant_review:None,reviewed_workspace_policy:None,workspace_reviews:workspace_review_ui::WorkspaceReviewQueue::default(),workspace_policy_open:None,lifecycle_questions:Default::default(),lifecycle_launch:None,reference_commit_tx,reference_commit_rx,reference_refresh_pending:None,library_root,
+        let mut this=Self{manager:SessionManager::new(),outbound_mcp_manager:crate::mcp_manager_ui::shared_manager(cx),research_control:None,research_context:ResearchContext::default(),grant_review:None,reviewed_workspace_policy:None,workspace_reviews:workspace_review_ui::WorkspaceReviewQueue::default(),workspace_policy_open:None,composer_policy_column:Default::default(),study_column:Default::default(),lifecycle_questions:Default::default(),lifecycle_launch:None,reference_commit_tx,reference_commit_rx,reference_refresh_pending:None,library_root,
             #[cfg(target_os="linux")] managed_preview:None,
             #[cfg(target_os="linux")] managed_restore_preview:None,
             #[cfg(target_os="linux")] verification:None,
@@ -1823,7 +1826,8 @@ impl AgentWindow{
                 })))
 ;
         div().flex().flex_col().flex_1().min_w_0().min_h_0().bg(rgb(0xFFFFFF))
-          .child(div().h(px(52.)).flex_shrink_0().flex().items_center().gap_2().px_3().border_b_1().border_color(rgb(0xEEEEEF))
+          .child(div().w_full().flex_shrink_0().px_3().flex().justify_center()
+             .child(div().w_full().max_w(px(CHAT_COLUMN_WIDTH)).h(px(52.)).flex_shrink_0().flex().items_center().gap_2().border_b_1().border_color(rgb(0xEEEEEF))
              .children(self.sidebar_collapsed.then(||ds::chat_action("agent-sidebar-expand","sidebar",i18n::action("agent.expand-sidebar"),true)
                 .on_click(cx.listener(|this,_,_,cx|{this.sidebar_collapsed=false;cx.notify();}))))
              .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(gpui::FontWeight::SEMIBOLD)
@@ -1843,11 +1847,11 @@ impl AgentWindow{
              }))
              .children((c.local_history.is_some()||c.catalog_readonly).then(||self.render_conversation_settings(None,cx)))
              .children((live_conversation_count(&self.conversations,&self.closing_conversations)>1).then(||ds::chat_action("agent-chat-close","close",i18n::action("agent.close-chat"),true).on_click(cx.listener(|this,_,_,cx|{let r=this.close_conversation();this.report(r,cx);})) ))
-             )
+             ))
           .child(div().id(scroll_id).flex_1().min_h_0().overflow_y_scroll().track_scroll(&c.scroll.handle)
              .on_scroll_wheel(cx.listener(|_,_:&gpui::ScrollWheelEvent,_,cx|cx.notify()))
-             .flex().flex_col().items_center().when(empty,|el|el.justify_center())
-             .child(div().w_full().max_w(px(CHAT_COLUMN_WIDTH)).min_w_0().flex_none().flex().flex_col().gap_6().px_3().py_6()
+             .flex().flex_col().items_center().px_3().when(empty,|el|el.justify_center())
+             .child(div().w_full().max_w(px(CHAT_COLUMN_WIDTH)).min_w_0().flex_none().flex().flex_col().gap_6().py_6()
                .children(empty.then(||div().flex_none().w_full().min_h(px(180.)).flex().flex_col().items_center().justify_center().gap_3()
                  .child(div().size(px(44.)).rounded_full().border_1().border_color(rgb(0xE4E4E7)).flex().items_center().justify_center().child(ds::icon("chat",0x52525B,24.)))
                  .child(div().text_lg().font_weight(gpui::FontWeight::SEMIBOLD).child(i18n::text(if connect_failure.is_some(){"agent.failed"}else{"agent.empty-title"})))
@@ -1954,7 +1958,7 @@ impl AgentWindow{
                             })))
                     }))))
                .children((c.local_history.is_none()&&!c.catalog_readonly).then(||div().id("agent-composer-frame")
-                 .w_full().min_w_0().rounded(px(20.)).border_1().border_color(rgb(palette.border)).bg(rgb(palette.frame)).p_1().flex().flex_col().gap_1()
+                 .w_full().min_w_0().rounded(px(20.)).border_1().border_color(rgb(palette.border)).bg(rgb(palette.frame)).p(px(research_column::FRAME_PADDING)).flex().flex_col().gap_1()
                  .child(self.render_workspace_policy(c,draft,cx).children(draft.then_some(grant_controls)))
                  .child(div().id("agent-composer-surface").w_full().min_w_0().rounded(px(16.)).border_1()
                      .border_color(rgb(if composer_focused{palette.focus}else{palette.border})).bg(rgb(palette.input)).p_2().flex().flex_col().gap_1()
