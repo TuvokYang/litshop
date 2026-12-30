@@ -415,7 +415,12 @@ impl Engine {
         self.proof.verify(root).map_err(|_| unavailable())?;
         // Reject concurrent review tokens for the same operation ID. The
         // owner must cancel/dispose before refreshing an uncommitted plan.
-        if self.reviews.len() >= MAX_REVIEWS || self.reviews.values().any(|p| p.operation_id == id)
+        if self.reviews.len() + self.recovery_reviews.len() >= MAX_REVIEWS
+            || self.reviews.values().any(|p| p.operation_id == id)
+            || self
+                .recovery_reviews
+                .values()
+                .any(|p| p.operation_id() == id)
         {
             return Err(RpcError::new(
                 -32023,

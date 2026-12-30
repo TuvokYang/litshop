@@ -535,7 +535,6 @@ impl Engine {
         let action = RecoveryAction::try_from(checked.status.action).map_err(|_| stale())?;
         let plan = checked.plan.ok_or_else(stale)?;
         let id = &checked.status.operation_id;
-        let d = &checked.status.review_sha256;
         let uncertain = || {
             RpcError::new(
                 -32025,

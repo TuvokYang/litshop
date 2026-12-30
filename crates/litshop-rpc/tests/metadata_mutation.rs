@@ -390,6 +390,27 @@ fn recovery_pending_exact_state_and_ledger_only_reconstruction() -> Result<()> {
         inspect: Some(inspect.clone()),
         expected_state_sha256: s.state_sha256,
     })?;
+    // Normal and recovery reviews share the same 16-token budget. With
+    // one recovery token held, 15 independent normal plans fit; the next
+    // request must not admit a seventeenth pending operation.
+    let mut normal = Vec::new();
+    for i in 0..15 {
+        normal.push(c.review_metadata(request(
+            &c,
+            &op(),
+            create(&format!("No-write budget fixture {i}")),
+        ))?);
+    }
+    err_code(
+        c.review_metadata(request(&c, &op(), create("Budget overflow"))),
+        -32023,
+    );
+    for held in normal {
+        c.cancel_review(CancelMutationReview {
+            owner_session: c.capabilities().owner_session.clone(),
+            review_id: held.review_id,
+        })?;
+    }
     let cursor = poll(&mut c, None)?.cursor;
     let result = c.commit_metadata_recovery(recover_request(&c, &rr))?;
     assert_eq!(
