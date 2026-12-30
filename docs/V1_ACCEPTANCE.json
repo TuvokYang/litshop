@@ -100,7 +100,8 @@
         "Alpha22 exact Core21/21 import-recovery regressions incl bounded diagnostics and raw receipt SHA/kind plus full verified inventory; stale owner review refuses, prior process interruption and quarantine preserved.",
         "Alpha23 exact importer25/0/1 optional PDFium ignored: typed native/Extra key claims retained, invalid/contradictory/dangling explicit unresolved, bounded receipts, source SQLite unchanged. Actual final CLI six-unit import→selective bibliography→three standalone .lit reindex exact roundtrip.",
         "Alpha24 final locked importer 25 passed and exact standalone source/unit/payload/index parity on restored baseline; a regressing experiment was reverted. No new persistence format change.",
-        "Alpha25 same-writer import retry after durable canonical rename and SQLite trigger failure skipped the prior committed source and added five; malformed receipt retained. Exact final Core import/recovery21 plus metadata3 and importer26 (one optional ignored). Final mixed96/metadata1000 source, payload, manifests, packs and indexes exactly matched."
+        "Alpha25 same-writer import retry after durable canonical rename and SQLite trigger failure skipped the prior committed source and added five; malformed receipt retained. Exact final Core import/recovery21 plus metadata3 and importer26 (one optional ignored). Final mixed96/metadata1000 source, payload, manifests, packs and indexes exactly matched.",
+        "Alpha26 canonical Windows LocalAppData legacy detection first, explicit preferred library unchanged and new Documents/litshop default. Ten focused Linux tests and Windows GNU test metadata typecheck incl native known-folder test; native runtime pending."
       ]
     },
     {
@@ -341,7 +342,8 @@
         "V105 exact read-only annotation sidebar filter-navigation UX and anchor coordinate helper; full manifest unchanged.",
         "Alpha17 real selected PDF annotations generated one structured note, exact historical hash/revision/geometry receipt, standalone .lit recovery and index verified.",
         "Alpha21 modern Zotero annotation exact raw typed position receipts plus strict invalid geometry/duplicate/invalid UTF-8 rejection; 23 default importer tests and actual earlier pinned PDFium normalized geometry/standalone recovery passed.",
-        "Alpha25 independently approved native evidence note from 1–8 exact stored-text locators, source/target receipt checks and revision preservation; actual Linux owner review and final read-only receipt verification passed."
+        "Alpha25 independently approved native evidence note from 1–8 exact stored-text locators, source/target receipt checks and revision preservation; actual Linux owner review and final read-only receipt verification passed.",
+        "Alpha26 historical quote from verified receipt with original revision/current live scoped source and separate grant; Core6/Plugins18/Research5/actual ACP XML2 passed. Actual final Linux GUI recovered exact 681-byte historical quote, three denials and unchanged physical source/target units."
       ]
     },
     {
@@ -643,7 +645,8 @@
         "Alpha22 51 native tools retained, four existing PDF tools extended on supported Unix. Actual research graph retry/pending-cancel no stale metrics; silent local ACP elapsed1.48→6.08s, no invented usage, exact terminal receipt, current TODO card fits and history preserved. Candidate Research121/0/3 optional, direct elapsed5/5; external model and unavailable peak/round values not claimed.",
         "Alpha23 native catalog52 with opt-in digest-only workspace artifact verifier. Plugin18/18, workspace6/6, actual ACP/XML4/4 exact receipt/current/predecessor full SHA, retained128KiB and scope/tamper/revoke. Actual Linux right dock two owner-reviewed writes + exact byte-preserving diff, not code execution. Windows workspace native fixture metadata typecheck only, MXC execution held.",
         "Alpha24 actual native study tree/archive reopened exact reviewed and standalone scopes without new ACP launch or grant, retained immutable transcript and study metadata hashes.",
-        "Alpha25 native ACP/XML evidence note (53rd independently enabled tool), actual local peer and owner review passed; optional bilingual Reproduce prompt (MCP11/ACP8), explicit selection/save/reopen without process or grant changes."
+        "Alpha25 native ACP/XML evidence note (53rd independently enabled tool), actual local peer and owner review passed; optional bilingual Reproduce prompt (MCP11/ACP8), explicit selection/save/reopen without process or grant changes.",
+        "Alpha26 54 native tools. Explicit legacy-safe result_usable scheduler fence: 27 direct native tests, actual CLI historical A/B preserved, C denied until explicit retries, no automatic launch. ACP prefix and actual reviewed native/Node fixtures 11 tests passed."
       ]
     },
     {
@@ -726,7 +729,8 @@
         "Alpha22 final locked Linux GUI/CLI, native task graph and silent clock, bilingual recovery and sync owner-window/close/retry/merge actual GUI/CLI evidence; final exact conflict row spacing verified, isolated full GUI172/0/2 optional ignored. Native Windows desktop remains open.",
         "Alpha23 final exact Linux locked GUI/CLI and isolated GUI175/0/2 optional ignored. Actual native source/diff right-tab receipt proof, no JS code execution; Windows portable archive closure and 40 offline tests plus exact integrated new package26/26, redistribution hold and no automatic archive upload. Physical Windows remains open.",
         "Alpha24 final native Linux research tree, bilingual sync dialog and 178 GUI tests passed with two optional ignored; physical Windows UI acceptance remains pending.",
-        "Alpha25 actual Linux narrow EOL dock, archived source/receipt reopening, bilingual agent prompt and conflict previews; final isolated native GUI182 passed, two optional ignored."
+        "Alpha25 actual Linux narrow EOL dock, archived source/receipt reopening, bilingual agent prompt and conflict previews; final isolated native GUI182 passed, two optional ignored.",
+        "Alpha26 final actual Linux graph card activation switches exact A/B independent TODO and retains graph; gray Stale historical result, pending blocked C, readonly history; 5 and 12 event fixtures unchanged. Final isolated GUI184 passed, two optional ignored."
       ]
     },
     {
@@ -827,7 +831,8 @@
         "Alpha23 final Linux GUI175/0/2 optional and exact targeted importer25, citation26, workspace actual native4+unit6+plugin18, algorithm3, Windows workspace metadata typecheck, offline package40 plus integrated26. Exact CLI document reference resolution and GUI code receipt/diff passed. No new benchmark or global10x claim.",
         "Alpha23 final Windows GNU x64 locked cross-build reduced optimization and complete independently pinned 40-member runtime closure with per-member SHA-256 plus PE GUI2/CLI3 Common Controls v6 passed. Redistribution review held; native PDF/media load and physical Windows execution remain unverified.",
         "Alpha24 failed performance experiment reverted after paired tests; final same-source timing sanity was inconclusive. Windows GNU x64 locked cross-build, pinned 40-member closure, PE GUI2/CLI3 Common Controls v6 verified; no native Windows run or 10x claim.",
-        "Alpha25 final locked Linux CLI/GUI and reduced-optimization Windows GNU x64 cross-build passed, pinned runtime40/PE GUI2/CLI3/Common Controls v6 verified; native Windows and redistribution review pending. Slower experimental metadata batch rejected; final source/data/search parity passed, no established overall speedup or 10x claim."
+        "Alpha25 final locked Linux CLI/GUI and reduced-optimization Windows GNU x64 cross-build passed, pinned runtime40/PE GUI2/CLI3/Common Controls v6 verified; native Windows and redistribution review pending. Slower experimental metadata batch rejected; final source/data/search parity passed, no established overall speedup or 10x claim.",
+        "Alpha26 final ordinary locked Linux GUI/CLI passed; precision profile and rejected cache experiment exact correctness and ten controlled imports, 35 paired query sets passed. No general speed improvement claim. Physical Windows acceptance remains open."
       ]
     }
   ]
