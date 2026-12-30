@@ -384,7 +384,7 @@ mod tests{
         let mut profile=AgentProfile::new("Fixture".into(),dir.path().join("agent"))?;
         profile.research_access=ResearchAccess::Read;
         let mut binding=LaunchReviewBinding{local_id:"public".into(),profile,mode:ResearchMode::NativeRead,
-            scope:ResearchScopeChoice::PublicOnly,project:None,workspace:false,public_search:Some(SearchProvider::Crossref),public_context:None,mcp_selections:vec![],mcp_context:None,browser_share:None,browser_context:None,
+            scope:ResearchScopeChoice::PublicOnly,project:None,workspace:false,workspace_policy:litshop_plugins::approval_policy::WorkspaceAccessPolicy::legacy(),public_search:Some(SearchProvider::Crossref),public_context:None,mcp_selections:vec![],mcp_context:None,browser_share:None,browser_context:None,
             context:ResearchContext::default(),test:false,history:None};
         let prepare=|binding:LaunchReviewBinding|GrantPreparation{binding,project_snapshot:None,library_root:dir.path().into(),host:None,mcp_manager:None}.prepare();
         assert!(prepare(binding.clone()).is_err());
@@ -451,7 +451,7 @@ mod tests{
         // No library-host access for metadata-only; no whole-library permission.
         assert!(!profile.allow_library_scope);
         let binding=LaunchReviewBinding{local_id:"1".into(),profile:profile.clone(),mode:ResearchMode::XmlRead,scope:ResearchScopeChoice::ProjectOnly,
-            project:Some(ProjectBinding::from_snapshot(project.root(),&current)),workspace:false,public_search:None,public_context:None,mcp_selections:vec![],mcp_context:None,browser_share:None,browser_context:None,context:ResearchContext::default(),test:false,history:None};
+            project:Some(ProjectBinding::from_snapshot(project.root(),&current)),workspace:false,workspace_policy:litshop_plugins::approval_policy::WorkspaceAccessPolicy::legacy(),public_search:None,public_context:None,mcp_selections:vec![],mcp_context:None,browser_share:None,browser_context:None,context:ResearchContext::default(),test:false,history:None};
         let meta=GrantPreparation{binding:binding.clone(),project_snapshot:Some(current.clone()),library_root:library_path.clone(),host:None,mcp_manager:None}.prepare()?;
         let owner=meta.owner_project()?.unwrap();
         assert_eq!(owner["generation"],current.generation);

@@ -513,6 +513,7 @@ pub(super) struct AgentWindow{
     grant_review:Option<project_review::SessionReview>,
     reviewed_workspace_policy:Option<litshop_plugins::approval_policy::WorkspaceAccessPolicy>,
     workspace_reviews:workspace_review_ui::WorkspaceReviewQueue,
+    workspace_policy_open:Option<String>,
     lifecycle_questions:lifecycle_review_ui::LifecycleQuestions,
     lifecycle_launch:Option<lifecycle_review_ui::LifecycleLaunch>,
     reference_commit_tx:mpsc::Sender<litshop_research::study_reference_tools::StudyReferenceCommitNotice>,
@@ -602,7 +603,7 @@ impl AgentWindow{
         };
         let (auth_tx,auth_rx)=mpsc::channel();
         let (reference_commit_tx,reference_commit_rx)=mpsc::channel();
-        let mut this=Self{manager:SessionManager::new(),outbound_mcp_manager:crate::mcp_manager_ui::shared_manager(cx),research_control:None,research_context:ResearchContext::default(),grant_review:None,reviewed_workspace_policy:None,workspace_reviews:workspace_review_ui::WorkspaceReviewQueue::default(),lifecycle_questions:Default::default(),lifecycle_launch:None,reference_commit_tx,reference_commit_rx,reference_refresh_pending:None,library_root,
+        let mut this=Self{manager:SessionManager::new(),outbound_mcp_manager:crate::mcp_manager_ui::shared_manager(cx),research_control:None,research_context:ResearchContext::default(),grant_review:None,reviewed_workspace_policy:None,workspace_reviews:workspace_review_ui::WorkspaceReviewQueue::default(),workspace_policy_open:None,lifecycle_questions:Default::default(),lifecycle_launch:None,reference_commit_tx,reference_commit_rx,reference_refresh_pending:None,library_root,
             #[cfg(target_os="linux")] managed_preview:None,
             #[cfg(target_os="linux")] managed_restore_preview:None,
             #[cfg(target_os="linux")] verification:None,
@@ -1631,6 +1632,7 @@ impl AgentWindow{
     fn render_chat(&self,window:&Window,cx:&mut Context<Self>)->Div{
         use gpui::Focusable as _;
         let viewport=window.viewport_size();
+        let palette=session_controls::composer_palette(cx);
         let c=&self.conversations[&self.active];
         let composer_focused=c.composer.read(cx).focus_handle(cx).is_focused(window)||c.source.read(cx).focus_handle(cx).is_focused(window);
         let compact_composer=session_controls::composer_is_compact(f32::from(viewport.width)-self.research_dock_width(f32::from(viewport.width)).unwrap_or(0.),self.embedded,self.floating,self.sidebar_collapsed);
@@ -1708,8 +1710,8 @@ impl AgentWindow{
                   .child(div().flex_shrink_0().size(px(30.)).rounded_full().border_1().border_color(rgb(0xE4E4E7)).flex().items_center().justify_center().child(ds::icon("chat",0x52525B,15.)))
                   .child(div().flex_1().min_w_0().pt_1().child(card.w_full().child(text)))}
         };
-        let model_controls=div().w_full().min_w_0().flex().items_center().gap_1().h(px(36.)).px_1().rounded_md().bg(rgb(0xEFF0F2))
-             .children((!c.connected&&!c.busy&&c.messages.is_empty()&&c.local_history.is_none()).then(||Button::new("agent-profile-picker").small().ghost().h(px(34.)).when(compact_composer,|b|b.w(px(34.)).child(ds::icon("agent",ds::INK,17.))).when(!compact_composer,|b|b.label(profile_title.clone())).tooltip(i18n::text("agent.choose")).dropdown_menu(move|menu,_,_|{
+        let model_controls=div().id("agent-composer-model-bar").flex_1().min_w_0().overflow_x_scroll().flex().items_center().gap_1().h(px(34.))
+             .children((!c.connected&&!c.busy&&c.messages.is_empty()&&c.local_history.is_none()).then(||Button::new("agent-profile-picker").small().ghost().h(px(34.)).when(compact_composer,|b|b.w(px(34.)).child(ds::icon("agent",palette.ink,17.))).when(!compact_composer,|b|b.label(profile_title.clone())).tooltip(i18n::text("agent.choose")).dropdown_menu(move|menu,_,_|{
                 let mut menu=menu;
                 for choice in picker.iter().cloned(){
                     let AgentPickerChoice::Profile{id,name,no_fixed_cwd}=choice else {
@@ -1736,24 +1738,25 @@ impl AgentWindow{
                 }
                 menu
              })))
-             .children((c.connected||c.busy||!c.messages.is_empty()||c.local_history.is_some()).then(||session_controls::composer_profile(&profile_title,compact_composer)))
+             .children((c.connected||c.busy||!c.messages.is_empty()||c.local_history.is_some()).then(||session_controls::composer_profile(&profile_title,compact_composer,cx)))
              .children(runtime_status.as_ref().filter(|s|s.negotiated.is_some()&&c.connected).map(|s|self.render_live_session_controls(s,compact_composer,cx)))
              .child(div().flex_1().min_w_0())
-             .children(runtime_status.as_ref().filter(|s|s.negotiated.is_some()&&c.connected).and_then(|s|self.render_live_quota_badge(s,compact_composer,cx)))
-             .children(runtime_status.as_ref().filter(|s|s.negotiated.is_some()&&c.connected&&session_controls::has_reported_usage(s)).map(|s|self.render_live_session_usage(s,compact_composer,cx)))
              .children((!empty).then_some(connect_failure).flatten().map(|failure|{
                  let key=connection_failure_key(failure);
                  div().id("agent-connection-failure").text_xs().text_color(rgb(ds::DANGER)).truncate()
                      .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(i18n::text(key)).build(window,cx))
                      .child(i18n::compact(key))
              }))
-             .children((c.connected||c.busy).then(||ds::chat_action("agent-disconnect","disconnect",i18n::action("agent.disconnect"),true).on_click(cx.listener(|this,_,_,cx|{
+             .children((c.connected||c.busy).then(||session_controls::composer_action_themed("agent-disconnect","disconnect",i18n::action("agent.disconnect"),true,true,cx).on_click(cx.listener(|this,_,_,cx|{
                  let r=this.disconnect();this.report(r,cx);
              }))))
-             .child(self.render_conversation_settings(runtime_status.as_ref().filter(|_|c.connected),cx));
+             .child(self.render_conversation_settings(runtime_status.as_ref().filter(|_|c.connected),cx))
+             .children(runtime_status.as_ref().filter(|s|s.negotiated.is_some()&&c.connected).and_then(|s|self.render_live_quota_badge(s,compact_composer,cx)))
+             .children(runtime_status.as_ref().filter(|s|s.negotiated.is_some()&&c.connected&&session_controls::has_reported_usage(s)).map(|s|self.render_live_session_usage(s,compact_composer,cx)));
+
         let grant_controls=div().min_w_0().flex().flex_wrap().items_center().gap_1()
              .children(draft.then(||Button::new("agent-research-mode").small().ghost().h(px(34.))
-                 .when(compact_composer,|b|b.w(px(34.)).child(ds::icon("shield",ds::INK,17.)))
+                 .when(compact_composer,|b|b.w(px(34.)).child(ds::icon("shield",palette.ink,17.)))
                  .when(!compact_composer,|b|b.label(i18n::compact(if c.research_mode==ResearchMode::None{"agent.permission.label"}else{c.research_mode.key()})))
                  .tooltip(i18n::text("agent.permission.label")).dropdown_menu(move|menu,_,_|{
                     let mut menu=menu;
@@ -1949,13 +1952,17 @@ impl AgentWindow{
                                 if this.active==conversation{let result=this.manager.remove_queued(&conversation,&entry_id);this.report(result,cx);}
                             })))
                     }))))
-               .children((c.local_history.is_none()&&!c.catalog_readonly).then(||div().id("agent-composer-surface").rounded(px(20.)).border_1().border_color(rgb(if composer_focused{ds::ACCENT}else{0xD9D9DE})).bg(rgb(0xF7F7F8)).p_2().flex().flex_col().gap_1()
-                 .when(editable,|el|{let id=c.id.clone();el.drag_over::<gpui::ExternalPaths>(|s,_,_,_|s.border_color(rgb(ds::ACCENT)).bg(rgb(ds::ACCENT_HOVER)))
+               .children((c.local_history.is_none()&&!c.catalog_readonly).then(||div().id("agent-composer-frame")
+                 .w_full().min_w_0().rounded(px(20.)).border_1().border_color(rgb(palette.border)).bg(rgb(palette.frame)).p_1().flex().flex_col().gap_1()
+                 .child(self.render_workspace_policy(c,draft,cx).children(draft.then_some(grant_controls)))
+                 .child(div().id("agent-composer-surface").w_full().min_w_0().rounded(px(16.)).border_1()
+                     .border_color(rgb(if composer_focused{palette.focus}else{palette.border})).bg(rgb(palette.input)).p_2().flex().flex_col().gap_1()
+                 .when(editable,|el|{let id=c.id.clone();el.drag_over::<gpui::ExternalPaths>(move|s,_,_,_|s.border_color(rgb(palette.focus)).bg(rgb(palette.drop)))
                      .on_drop(cx.listener(move|this,paths:&gpui::ExternalPaths,window,cx|{let r=this.add_prompt_paths(&id,paths.paths().to_vec(),window,cx);this.report(r,cx);}))})
                  .children(self.render_prompt_drafts(c,editable,cx))
                  .children(self.render_context_suggestions(c,editable,cx))
-                 .children(show_source.then(||div().rounded_md().bg(rgb(0xF5F5F6)).p_2().flex().flex_col().gap_1()
-                    .child(div().flex().items_center().gap_2().child(ds::icon("attachment",0x71717A,15.))
+                 .children(show_source.then(||div().rounded_md().bg(rgb(palette.frame)).p_2().flex().flex_col().gap_1()
+                    .child(div().flex().items_center().gap_2().child(ds::icon("attachment",palette.muted,15.))
                       .child(muted(i18n::text("agent.source"))).child(div().flex_1())
                       .children(editable.then(||ds::chat_action("agent-source-clear","close",i18n::action("agent.clear"),true).on_click(cx.listener(|this,_,window,cx|{
                          let c=this.conversations.get_mut(&this.active).expect("active conversation");
@@ -1964,17 +1971,13 @@ impl AgentWindow{
                     .child(Input::new(&c.source).disabled(!editable).appearance(false))))
                   .child(div().w_full().capture_action(cx.listener(|this,_:&gpui_component::input::Paste,window,cx|this.capture_prompt_paste(window,cx)))
                      .child(Input::new(&c.composer).disabled(!editable).appearance(false).w_full()))
-                 .child(div().px_2().text_xs().text_color(rgb(ds::MUTED)).truncate().child(i18n::text("agent.composer.hint")))
-                 .child(div().h(px(34.)).flex_shrink_0().flex().items_center().gap_1()
-                     .child(self.render_context_picker(c,editable,cx))
-                    .child(session_controls::composer_action("agent-add-attachment","add",i18n::action("agent.attachment.add"),editable&&c.prompt_draft.loaded,true)
-                        .when(editable,|el|el.on_click(cx.listener(|this,_,window,cx|{let r=this.pick_prompt_paths(window,cx);this.report(r,cx);}))))
-                    .child(div().flex_1().min_w_0())
+                 .child(div().id("agent-composer-send-bar").h(px(34.)).flex_shrink_0().min_w_0().flex().items_center().gap_1()
+                    .child(div().flex_1().min_w_0().px_2().text_xs().text_color(rgb(palette.muted)).truncate().child(i18n::text("agent.composer.hint")))
                     .children(queue_typed.then(||{
                         let weak=cx.weak_entity();
                         let session=c.id.clone();
                         Button::new("agent-queue").small().ghost().w(px(34.)).h(px(34.)).tooltip(i18n::text("agent.queue.label"))
-                            .child(ds::icon("list",ds::INK,19.))
+                            .child(ds::icon("list",palette.ink,19.))
                             .dropdown_menu(move|menu,_,_|menu.item(PopupMenuItem::new(i18n::text("agent.queue.after")).on_click({
                                 let weak=weak.clone();let session=session.clone();
                                 move|_,window,cx|{let _=weak.update(cx,|this,cx|{
@@ -1983,15 +1986,18 @@ impl AgentWindow{
                             })))
                     }))
                     .child(self.render_voice_action(c,editable,cx))
-                    .children((c.busy&&c.turn.is_some()).then(||session_controls::composer_action("agent-cancel","stop",i18n::action("agent.cancel"),true,true).on_click(cx.listener(|this,_,_,cx|{
+                    .children((c.busy&&c.turn.is_some()).then(||session_controls::composer_action_themed("agent-cancel","stop",i18n::action("agent.cancel"),true,true,cx).on_click(cx.listener(|this,_,_,cx|{
                         let r=this.cancel();this.report(r,cx);
                     }))))
-                    .children((!c.busy||c.turn.is_none()).then(||session_controls::composer_action("agent-send","send",i18n::action("agent.send"),can_send,true)
+                    .children((!c.busy||c.turn.is_none()).then(||session_controls::composer_action_themed("agent-send","send",i18n::action("agent.send"),can_send,true,cx)
                         .when(can_send,|el|el.on_click(cx.listener(|this,_,window,cx|{
                             let r=this.send(window,cx);this.report(r,cx);
-                        }))))))
-                 .child(model_controls)))
-               .children((c.local_history.is_none()&&!c.catalog_readonly).then(||self.render_workspace_policy(c,draft,cx).children(draft.then_some(grant_controls))))))
+                        })))))))
+                 .child(div().id("agent-composer-toolbar").h(px(34.)).flex_shrink_0().min_w_0().flex().items_center().gap_1()
+                    .child(self.render_context_picker(c,editable,cx))
+                    .child(session_controls::composer_action_themed("agent-add-attachment","add",i18n::action("agent.attachment.add"),editable&&c.prompt_draft.loaded,true,cx)
+                        .when(editable,|el|el.on_click(cx.listener(|this,_,window,cx|{let r=this.pick_prompt_paths(window,cx);this.report(r,cx);}))))
+                    .child(model_controls))))))
 
     }
 
@@ -2168,6 +2174,8 @@ mod message_width;
 mod agent_voice_ui;
 #[path="agent_workspace_policy_ui.rs"]
 mod workspace_policy_ui;
+#[path="agent_composer_palette.rs"]
+mod agent_composer_palette;
 #[path="agent_settings_view.rs"]
 mod settings_view;
 #[path="agent_catalog_ui.rs"]
