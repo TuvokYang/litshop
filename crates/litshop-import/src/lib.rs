@@ -315,7 +315,9 @@ impl LegacyData {
                 ))
             })? {
                 let (id, n) = row?;
-                notes.insert(id, n);
+                if notes.insert(id, n).is_some() {
+                    bail!("Duplicate Zotero note item identity; source unchanged")
+                }
             }
         }
         let mut attachments = HashMap::new();
@@ -359,7 +361,9 @@ impl LegacyData {
                 ))
             })? {
                 let (id, a) = row?;
-                attachments.insert(id, a);
+                if attachments.insert(id, a).is_some() {
+                    bail!("Duplicate Zotero attachment item identity; source unchanged")
+                }
             }
         }
         let mut annotations = HashMap::new();
@@ -2252,6 +2256,99 @@ Citation Key: Doe2024'),(6,'Opaque schema field');
         assert!(format!("{:#}",result.expect_err("ambiguous record identity")).contains("Duplicate Zotero annotation item identity"));
         assert!(lib.list()?.is_empty());
         assert_eq!(hash(&db)?,before);
+        Ok(())
+    }
+
+    #[test]
+    fn duplicate_note_or_attachment_identity_fails_before_publication() -> Result<()> {
+        // The genuine Zotero schema normally prevents these duplicates with
+        // a primary key. A readable hand-edited/legacy database need not.
+        // Choosing either row would silently lose a note, file or parent.
+        for (duplicate, error) in [
+            (
+                "INSERT INTO itemNotes VALUES(3,7,'<p>different note</p>','Different')",
+                "Duplicate Zotero note item identity",
+            ),
+            (
+                "INSERT INTO itemAttachments VALUES(2,7,'storage:different.pdf','application/pdf',0)",
+                "Duplicate Zotero attachment item identity",
+            ),
+        ] {
+            let source = tempfile::tempdir()?;
+            let db = source.path().join("zotero.sqlite");
+            let conn = Connection::open(&db)?;
+            let _: String = conn.query_row("PRAGMA journal_mode=WAL", [], |r| r.get(0))?;
+            conn.execute_batch("PRAGMA wal_autocheckpoint=0")?;
+            fixture(&conn)?;
+            conn.execute(duplicate, [])?;
+            let db_hash = hash(&db)?;
+            let wal = sidecar(&db, "-wal");
+            let wal_hash = hash(&wal)?;
+            let target = tempfile::tempdir()?;
+            let mut lib = Library::open(target.path())?;
+            let organization = lib.organization_snapshot()?;
+            let result = import_zotero(&mut lib, &db);
+            assert!(
+                format!("{:#}", result.expect_err("ambiguous child identity")).contains(error)
+            );
+            assert!(lib.list()?.is_empty());
+            assert_eq!(fs::read_dir(target.path().join("units"))?.count(), 0);
+            assert_eq!(lib.organization_snapshot()?, organization);
+            assert_eq!(hash(&db)?, db_hash);
+            assert_eq!(hash(&wal)?, wal_hash);
+        }
+        Ok(())
+    }
+
+    #[test]
+    fn managed_video_bytes_survive_the_same_unit_and_independent_lit_recovery() -> Result<()> {
+        let source = tempfile::tempdir()?;
+        let db = rich_progress_source(source.path())?;
+        let conn = Connection::open(&db)?;
+        conn.execute_batch("INSERT INTO items VALUES(11,1,2,'VIDEO001','2024','2025');
+            INSERT INTO itemAttachments VALUES(11,1,'storage:clip.mp4','video/mp4',0);")?;
+        drop(conn);
+        let clip = source.path().join("storage/VIDEO001/clip.mp4");
+        fs::create_dir_all(clip.parent().unwrap())?;
+        // An opaque, synthetic MP4-header file, not a decodable video.
+        // This checks independent storage fidelity, not media playback.
+        let bytes = b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom";
+        fs::write(&clip, bytes)?;
+        let db_hash = hash(&db)?;
+        let clip_hash = hash(&clip)?;
+        let target = tempfile::tempdir()?;
+        let mut lib = Library::open(target.path())?;
+        let report = import_zotero(&mut lib, &db)?;
+        assert_eq!(report.imported_units, 2);
+        assert_eq!(report.attachments, 3);
+        let article = lib.list()?.into_iter().find(|i| i.title == "Study A").unwrap();
+        let unit = lib.load(&article.id)?;
+        let video = unit.attachments.iter().find(|a| a.file_name == "clip.mp4")
+            .context("managed video is missing from parent literature unit")?;
+        assert_eq!(video.media_type, "video/mp4");
+        assert_eq!(video.sha256, clip_hash);
+        assert_eq!(fs::read(lib.unit_path(&article.id)?.join(&video.relative_path))?.as_slice(), bytes.as_slice());
+        assert_eq!(unit.attachments.len(), 3);
+        assert_eq!(hash(&db)?, db_hash);
+        assert_eq!(hash(&clip)?, clip_hash);
+        lib.verify_unit(&article.id)?;
+        let archive = target.path().join("study.lit");
+        lib.export_lit(&article.id, &archive)?;
+        let destination = tempfile::tempdir()?;
+        let mut recovered = Library::open(destination.path())?;
+        let id = recovered.import_lit(&archive)?;
+        recovered.verify_unit(&id)?;
+        let replica = recovered.load(&id)?;
+        let recovered_video = replica.attachments.iter().find(|a| a.id == video.id)
+            .context("video missing from independently restored unit")?;
+        assert_eq!(recovered_video.sha256, clip_hash);
+        assert_eq!(recovered_video.media_type, "video/mp4");
+        assert_eq!(fs::read(recovered.unit_path(&id)?.join(&recovered_video.relative_path))?.as_slice(), bytes.as_slice());
+        let repeat = import_zotero(&mut lib, source.path())?;
+        assert_eq!(repeat.imported_units, 0);
+        assert_eq!(repeat.skipped_units, 2);
+        assert_eq!(hash(&db)?, db_hash);
+        assert_eq!(hash(&clip)?, clip_hash);
         Ok(())
     }
 
