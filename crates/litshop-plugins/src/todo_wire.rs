@@ -10,7 +10,9 @@ pub const READ_TOOLS: &[&str] = &[
     "list_study_task_checkpoints",
     "inspect_study_task_dependencies",
 ];
+pub const DELEGATE:&str="delegate_study_task";
 pub const WRITE_TOOLS: &[&str] = &[
+    DELEGATE,
     "add_study_task",
     "update_study_task",
     "invalidate_study_task",
@@ -58,6 +60,7 @@ pub enum TodoInvocation {
         expected_schedule: u64,
         task_id: Option<String>,
     },
+    Delegate {expected_schedule:u64,spec:TodoSpec,binding_id:String,binding_revision:u64,profile_id:String,profile_revision:u64},
     Add {
         expected_schedule: u64,
         spec: TodoSpec,
@@ -153,6 +156,7 @@ pub fn allowed_keys(name: &str) -> Option<&'static [&'static str]> {
             "blockers",
             "sources",
         ],
+        DELEGATE => &["expected_schedule_revision","title","prompt","dependencies","binding_id","binding_revision","profile_id","profile_revision"],
         "add_study_task" => &[
             "expected_schedule_revision",
             "title",
@@ -222,6 +226,14 @@ pub fn parse(name: &str, v: &Value) -> Result<TodoInvocation> {
             expected_schedule: expected_schedule()?,
             task_id: v.get("task_id").map(id).transpose()?,
         },
+        DELEGATE => {
+            let profile_id=text(&v["profile_id"],64,false)?;
+            ensure!(profile_id.bytes().all(|c|c.is_ascii_alphanumeric()||matches!(c,b'-'|b'_')),"Invalid saved profile ID");
+            let spec=spec(v)?; ensure!(!spec.prompt.trim().is_empty(),"Subtask requires a prompt");
+            TodoInvocation::Delegate{expected_schedule:expected_schedule()?,spec,binding_id:id(&v["binding_id"])?,
+                binding_revision:uint(&v["binding_revision"],1,u64::MAX)?,profile_id,
+                profile_revision:uint(&v["profile_revision"],1,u64::MAX)?}
+        }
         "add_study_task" | "update_study_task" => {
             ensure!(
                 obj.contains_key("parent_id"),

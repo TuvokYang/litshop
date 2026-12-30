@@ -584,7 +584,7 @@ impl AgentWindow{
             #[cfg(target_os="linux")] verification:None,
             #[cfg(target_os="linux")] managed_root_form:None,catalog:catalog_ui::CatalogUi::default(),chat_filing:Default::default(),project_ui:study_project_ui::ProjectUi::entry(!explicit_settings),scheduler_ui:study_scheduler_ui::SchedulerUi::default(),registry,registry_error,pending_delete:None,
             conversations:BTreeMap::from([(initial_id.clone(),conversation)]),active:initial_id,
-            config_open:explicit_settings,add_profile_dialog:false,form,settings_page:SettingsPage::Connection,tools_group_open:None,profile_search,_profile_search_subscription:profile_search_subscription,profile_probes:BTreeMap::new(),settings_notice:None,floating,embedded:false,caption_minimizable:!floating,sidebar_collapsed:floating,error:None,review:None,launch_review_job:None,auth_tx,auth_rx,auth_pending:VecDeque::new(),closing:Arc::new(AtomicBool::new(false)),reviewed_history:None,test_review:false,test_return:None,closing_conversations:BTreeSet::new()};
+            config_open:explicit_settings,add_profile_dialog:false,form,settings_page:SettingsPage::Connection,tools_group_open:None,profile_search,_profile_search_subscription:profile_search_subscription,profile_probes:BTreeMap::new(),settings_notice:None,floating,embedded:false,caption_minimizable:!floating,sidebar_collapsed:false,error:None,review:None,launch_review_job:None,auth_tx,auth_rx,auth_pending:VecDeque::new(),closing:Arc::new(AtomicBool::new(false)),reviewed_history:None,test_review:false,test_return:None,closing_conversations:BTreeSet::new()};
         this.catalog.opened();
         {
             cx.observe_global::<ProfileRegistryChanged>(|this,cx|{
@@ -1933,16 +1933,19 @@ impl AgentWindow{
         let project_visible=self.project_ui.is_open()&&!self.project_navigation_blocked();
         let navigation_enabled=self.conversation_navigation_enabled();
         let mut ordered=self.conversations.values().filter(|c|{
-            if self.floating{return project.is_none();}
             match project{
                 Some((root,id))=>c.sidebar_project().is_some_and(|b|b.root==root&&b.id==id),
-                None=>c.sidebar_project().is_none_or(|b|!self.project_ui.contains_sidebar_project(b)),
+                // Only expose the actual read-only legacy record opened by the
+                // owner so it can be recovered by dragging. No loose draft list.
+                None=>c.id==self.active && c.local_history.is_some() &&
+                    c.sidebar_project().is_none_or(|b|!self.project_ui.contains_sidebar_project(b)),
             }
         }).collect::<Vec<_>>();
         ordered.sort_by_key(|c|c.id.parse::<u64>().unwrap_or(u64::MAX));
         div().w_full().min_w_0().flex_shrink_0().flex().flex_col().gap_1()
             .children(ordered.into_iter().rev().map(|c|{
               let id=c.id.clone();
+              let drag = study_project_ui::ChatDrag::new(c);
               let closing=self.closing_conversations.contains(&id);
               let phase=self.manager.status(&id).map(|s|s.phase);
               let state=if closing{"agent.closing"}else{conversation_phase_key(c.local_history.is_some(),phase)};
@@ -1955,13 +1958,12 @@ impl AgentWindow{
               let active=!project_visible&&self.active==id;
               let tip=row.full.clone();
               div().id(SharedString::from(format!("agent-conversation-{id}"))).tab_index(0).min_w_0().flex_shrink_0()
-                .flex().items_center().gap_2().px_2().py_2().rounded_md().cursor_pointer()
+                .h(px(27.)).flex().items_center().gap_1().px_1().rounded_md().cursor_pointer()
                 .when(active,|el|el.bg(rgb(0xE6E7E9))).hover(|s|s.bg(rgb(0xEBECEE))).focus(|s|s.border_1().border_color(rgb(ds::ACCENT)))
                 .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
-                .child(ds::icon("chat",0x71717A,16.))
-                .child(div().flex_1().min_w_0().flex().flex_col().gap_1()
-                    .child(div().text_sm().truncate().child(row.label))
-                    .child(div().text_xs().text_color(rgb(0x71717A)).truncate().child(i18n::compact(state))))
+                .on_drag(drag, |row, _, _, cx| cx.new(|_| row.clone()))
+                .child(ds::icon("chat", match state { "agent.running" => ds::ACCENT, "agent.failed" => ds::DANGER, _ => ds::MUTED }, 15.))
+                .child(div().flex_1().min_w_0().text_sm().truncate().child(row.label))
                 .when(!navigation_enabled,|el|el.opacity(0.55))
                 .on_click(cx.listener(move|this,_,_,cx|{
                     if this.conversation_navigation_enabled()&&!this.closing_conversations.contains(&id){
@@ -1973,7 +1975,7 @@ impl AgentWindow{
 }
 impl Render for AgentWindow{
     fn render(&mut self,window:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
-        if !self.floating && !self.config_open && !self.sidebar_collapsed && !self.project_navigation_blocked() {
+        if !self.config_open && !self.sidebar_collapsed && !self.project_navigation_blocked() {
             self.ensure_project_catalog();
         }
         self.update_filing(cx);
@@ -1985,20 +1987,12 @@ impl Render for AgentWindow{
         let side=div().w(px(if self.floating{142.}else{228.})).h_full().min_h_0().flex_shrink_0()
           .bg(rgb(0xF7F7F8)).border_r_1().border_color(rgb(0xEAEAEA)).flex().flex_col().px_2().py_2().gap_2()
           .child(div().flex().items_center().gap_1()
-              .child(div().flex_1().min_w_0().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).px_1().child(i18n::compact(if self.floating{"agent.chats"}else{"workspace.research"})))
+              .child(div().flex_1().min_w_0().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).px_1().child(i18n::compact("workspace.research")))
+              .child(self.render_research_create_menu(navigation_enabled, cx))
               .children((!project_visible).then(||ds::chat_action("agent-sidebar-collapse","sidebar",i18n::action("agent.collapse-sidebar"),true)
                 .on_click(cx.listener(|this,_,_,cx|{this.sidebar_collapsed=true;cx.notify();})))))
-          .child(ds::chat_action("agent-chat-new","compose",i18n::action("agent.new-chat"),true)
-              .when(!navigation_enabled,|el|el.opacity(0.42))
-              .on_click(cx.listener(|this,_,window,cx|{
-                if this.conversation_navigation_enabled() {
-                    let r=this.new_conversation(window,cx);
-                    if r.is_ok(){this.leave_project_view();}
-                    this.report(r,cx);
-                }
-              })))
           .child(div().id("agent-research-tree").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_1()
-            .children((!self.floating).then(||self.render_project_sidebar(cx)))
+            .child(self.render_project_sidebar(cx))
             .child(self.render_conversation_rows(None,cx)))
           .child(div().flex().items_center().gap_1()
             .child(Button::new("agent-history-menu").ghost().small().child(ds::icon("history",0x66666B,18.)).tooltip(i18n::text("agent.more"))

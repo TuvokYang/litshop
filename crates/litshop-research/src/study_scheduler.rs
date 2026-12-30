@@ -76,6 +76,31 @@ pub struct TaskSpec {
     pub dependencies: Vec<String>,
     pub parent_id: Option<String>,
 }
+/// Owner's persistent choice for a task, never an executable grant. Both
+/// catalog and role revisions must still match at review and at dispatch.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct TaskAgentChoice {
+    pub profile_id: String,
+    pub profile_revision: u64,
+    pub binding: Option<(String, u64)>,
+}
+impl TaskAgentChoice {
+    fn validate(&self) -> Result<()> {
+        ensure!(!self.profile_id.is_empty() && self.profile_id.len() <= 64
+            && self.profile_id.bytes().all(|c| c.is_ascii_alphanumeric() || matches!(c, b'-' | b'_'))
+            && self.profile_revision > 0, "Invalid task profile");
+        if let Some((id, revision)) = &self.binding {
+            ensure!(valid_id(id) && *revision > 0, "Invalid task role binding");
+        }
+        Ok(())
+    }
+    pub fn matches(&self, agent: &AttemptAgentReceipt) -> bool {
+        self.profile_id == agent.profile_id && self.profile_revision == agent.profile_revision &&
+            self.binding.as_ref().map(|(id, rev)| (id, rev)) ==
+            agent.role.as_ref().map(|r| (&r.binding_id, &r.binding_revision))
+    }
+}
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StudyTask {
     pub id: String,
@@ -95,6 +120,8 @@ pub struct StudyTask {
     /// This is scheduler dependency authority, not scientific validity.
     #[serde(default)]
     pub result_usable: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub assigned_agent: Option<TaskAgentChoice>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StudySnapshot {
@@ -374,6 +401,8 @@ enum Action {
         expected: u64,
         spec: TaskSpec,
     },
+    Delegate { id:String, spec:TaskSpec, parent_run:String, agent:TaskAgentChoice },
+    Assign { id: String, expected: u64, agent: TaskAgentChoice },
     Claim {
         id: String,
         expected: u64,
@@ -439,6 +468,8 @@ impl Action {
             Self::Create { .. } => (None, "create"),
             Self::Add { id, .. } => (Some(id), "add"),
             Self::Edit { id, .. } => (Some(id), "edit"),
+            Self::Delegate {id,..} => (Some(id),"delegate"),
+            Self::Assign { id, .. } => (Some(id), "assign"),
             Self::Claim { id, .. } => (Some(id), "claim"),
             Self::Running { id, .. } => (Some(id), "running"),
             Self::Finish { id, .. } => (Some(id), "finish"),
@@ -710,7 +741,7 @@ impl Projection {
         let t=&mut record.timeline;
         t.updated_ms=time;
         match action {
-            Action::Add{..}=>t.created_ms=time,
+            Action::Add{..}|Action::Delegate{..}=>t.created_ms=time,
             Action::Claim{run,..}=>{
                 t.attempt_count+=1;t.claimed_ms=Some(time);t.started_ms=None;t.ended_ms=None;t.last_run=Some(run.clone());t.last_agent=None;
             }
@@ -761,7 +792,17 @@ impl Projection {
                 self.title = title.clone();
                 self.goal = goal.clone();
             }
-            Action::Add { id, spec } => {
+            Action::Add { id, spec } | Action::Delegate { id, spec, .. } => {
+                let assigned=if let Action::Delegate { agent, parent_run, .. }=action {
+                    agent.validate()?;
+                    let parent=spec.parent_id.as_deref().context("Missing parent task")?;
+                    let record=self.attempt(parent,parent_run)?;
+                    ensure!(record.task.status==TaskStatus::Running &&
+                        record.timeline.last_agent.as_ref().and_then(|a|a.role.as_ref()).is_some_and(|r|r.role==crate::study_project::StudyAgentRole::Coordinator),
+                        "Delegation requires the exact running coordinator");
+                    ensure!(agent.binding.is_some(),"Child requires a saved project role");
+                    Some(agent.clone())
+                }else{None};
                 ensure!(
                     valid_id(id)
                         && !self.tasks.contains_key(id)
@@ -783,7 +824,7 @@ impl Projection {
                             last_output: None,
                             active_run: None,
                             blocked_by: vec![],
-                            result_usable:false,
+                            result_usable:false, assigned_agent:assigned,
                         },
                         consumed: vec![],
                         created: seq,
@@ -807,6 +848,13 @@ impl Projection {
                     r.task.dependencies = spec.dependencies.clone();
                     r.task.parent_id = spec.parent_id.clone();
                 });
+            }
+            Action::Assign { id, expected, agent } => {
+                agent.validate()?;
+                let task = &self.current(id, *expected)?.task;
+                ensure!(task.status == TaskStatus::Pending, "Only a pending task can be assigned");
+                ensure!(task.assigned_agent.as_ref() != Some(agent), "Agent already assigned");
+                self.update(id, seq, |r| r.task.assigned_agent = Some(agent.clone()));
             }
             Action::Claim {
                 id,
@@ -843,6 +891,9 @@ impl Projection {
             }
             Action::Running { id, run, agent } => {
                 if let Some(agent)=agent{agent.validate()?;}
+                if let Some(choice) = &self.attempt(id, run)?.task.assigned_agent {
+                    ensure!(agent.as_ref().is_some_and(|a| choice.matches(a)), "Launch does not match the assigned task profile");
+                }
                 ensure!(
                     self.attempt(id, run)?.task.status == TaskStatus::Claimed,
                     "Attempt was already started"
@@ -1497,6 +1548,9 @@ impl StudyStore {
         }])?;
         Ok(id)
     }
+    pub fn assign_agent(&mut self, id: &str, expected_revision: u64, agent: TaskAgentChoice) -> Result<()> {
+        self.append(vec![Action::Assign { id: id.into(), expected: expected_revision, agent }])
+    }
     pub fn edit_task(&mut self, id: &str, expected_revision: u64, spec: TaskSpec) -> Result<()> {
         self.append(vec![Action::Edit {
             id: id.into(),
@@ -1835,6 +1889,7 @@ pub(crate) struct StudyScheduleView {
 }
 #[derive(Clone, Debug)]
 pub(crate) enum TodoEdit {
+    Delegate {spec:TaskSpec,agent:TaskAgentChoice,parent_run:String},
     Add(TaskSpec),
     Update {
         id: String,
@@ -2020,6 +2075,7 @@ impl StudyScheduleView {
             "Scheduler revision changed; refresh TODO"
         );
         let action = match edit {
+            TodoEdit::Delegate{spec,agent,parent_run}=>Action::Delegate{id:new_id(),spec,agent,parent_run},
             TodoEdit::Add(spec) => Action::Add { id: new_id(), spec },
             TodoEdit::Update { id, expected, spec } => Action::Edit { id, expected, spec },
             TodoEdit::Invalidate {
@@ -2091,12 +2147,13 @@ impl StudyScheduleView {
             (depends||old.blocked_by!=task.blocked_by||old.status!=task.status||old.result_usable!=task.result_usable).then(||serde_json::json!({"id":task.id,"title":task.title,
                   "depends_on_changed_task":depends,"before_blocked_by":old.blocked_by,"after_blocked_by":task.blocked_by,"before_status":old.status,"after_status":task.status,"before_result_usable":old.result_usable,"after_result_usable":task.result_usable}))
         }).collect::<Vec<_>>();
-        let live_endpoint = if kind == "checkpoint" {
+        let live_endpoint = if matches!(kind,"checkpoint"|"delegate") {
             let route = live_writers().lock().map_err(|_| anyhow!("Scheduler writer registry unavailable"))?
                 .get(&self.binding.root).cloned();
             ensure!(route.as_ref().is_none_or(|e|e.binding == self.binding),"Live scheduler identity changed");
             route
         } else { None };
+        ensure!(kind!="delegate"||live_endpoint.is_some(),"Delegation requires a live study owner");
         let owner = serde_json::json!({"operation":kind,"expected_schedule_revision":self.head.seq,
             "before":before,"after":after,"affected_tasks":affected,"event":serde_json::to_value(&action)?,
             "append_only":true,"does_not_execute_or_retry":true,"writer":if live_endpoint.is_some(){"live_board"}else{"idle"}});
@@ -2120,14 +2177,14 @@ impl StudyScheduleEdit {
     pub(crate) fn owner_scope(&self) -> &Value {
         &self.owner
     }
-    pub(crate) fn is_checkpoint(&self) -> bool {
-        matches!(self.action, Action::Checkpoint { .. })
+    pub(crate) fn supports_live_writer(&self) -> bool {
+        matches!(self.action, Action::Checkpoint { .. }|Action::Delegate {..})
     }
     pub(crate) fn apply_reviewed(mut self, project: &StudyProject, snapshot: &ProjectSnapshot, guard: &dyn Fn() -> bool) -> Result<StudyScheduleCommit> {
         // The route is pinned before the owner reviews the edit; closing
         // that board never silently converts the approval to an idle edit.
         if let Some(endpoint) = self.live_endpoint.take() {
-            ensure!(self.is_checkpoint() && endpoint.binding == self.binding, "Live scheduler identity changed");
+            ensure!(self.supports_live_writer() && endpoint.binding == self.binding, "Live scheduler identity changed");
             return endpoint.submit(self, project.clone(), snapshot.clone(), guard);
         }
         project.with_reviewed_snapshot(snapshot, || self.apply_idle(guard))
@@ -2253,7 +2310,7 @@ impl LiveCheckpointWriter {
             request.replies.try_send(LiveReply::Fence(tx)).is_ok() &&
                 rx.recv_timeout(Duration::from_millis(500)).unwrap_or(false)
         };
-        let result = if request.edit.is_checkpoint() {
+        let result = if request.edit.supports_live_writer() {
             request.project.try_with_reviewed_snapshot(&request.snapshot, || request.edit.apply(store, &guard))
         } else { Err(anyhow!("Live writer accepts only reviewed checkpoints")) };
         let changed = result.is_ok();
@@ -2309,6 +2366,48 @@ mod tests {
             .into_iter()
             .map(|t| (t.id, t.revision))
             .collect()
+    }
+    #[test]
+    fn independent_task_roles_persist_and_match_the_actual_dispatch_receipt() -> Result<()> {
+        use crate::study_project::StudyAgentRole;
+        let (dir, mut store) = setup();
+        let lead = store.add_task(spec("Design", &[]))?;
+        let work = store.add_task(spec("Measure", &[&lead]))?;
+        let check = store.add_task(spec("Review", &[&work]))?;
+        let project_id = new_id();
+        let mut assignments = Vec::new();
+        for (task_id, name, role) in [
+            (&lead, "planner", StudyAgentRole::Coordinator), (&work, "worker", StudyAgentRole::Executor),
+            (&check, "checker", StudyAgentRole::Reviewer),
+        ] {
+            let binding_id = new_id();
+            let a = TaskAgentChoice { profile_id:name.into(), profile_revision:2, binding:Some((binding_id.clone(), 3)) };
+            let rev = task(&store, task_id).revision;
+            store.assign_agent(task_id, rev, a.clone())?;
+            assert!(store.assign_agent(task_id, rev, a.clone()).is_err(), "stale menu");
+            let receipt = AttemptAgentReceipt { profile_id:name.into(), profile_revision:2, profile_name:name.into(),
+                executable_sha256:"a".repeat(64), prompt_sha256:"b".repeat(64), role:Some(AttemptRoleReceipt {
+                    project_id:project_id.clone(), project_generation:1, binding_id, binding_revision:3, role, name:name.into()
+                })};
+            assignments.push((task_id.clone(), a, receipt));
+        }
+        drop(store);
+        let mut store = StudyStore::open(dir.path())?;
+        for (id, a, _) in &assignments {
+            assert_eq!(task(&store,id).assigned_agent.as_ref(),Some(a));
+            assert_eq!(task(&store,id).status,TaskStatus::Pending);
+        }
+        assert!(store.claim_ready(1,&BTreeMap::from([(check.clone(),task(&store,&check).revision)]))?.is_empty());
+        for (id, _, receipt) in assignments {
+            let claim = store.claim_ready(1,&BTreeMap::from([(id.clone(),task(&store,&id).revision)]))?.remove(0);
+            let mut wrong=receipt.clone();wrong.profile_revision+=1;
+            assert!(store.mark_running_with_agent(&id,&claim.run_id,Some(wrong)).is_err());
+            assert!(store.mark_running(&id,&claim.run_id).is_err());
+            store.mark_running_with_agent(&id,&claim.run_id,Some(receipt.clone()))?;
+            store.finish(&id,&claim.run_id,TaskStatus::Succeeded,"observed")?;
+            assert_eq!(store.dashboard()?.timelines[&id].last_agent.as_ref(), Some(&receipt));
+        }
+        Ok(())
     }
     #[test]
     fn dashboard_times_progress_and_readonly_live_owner_are_durable() {

@@ -40,11 +40,35 @@ pub(super) struct TaskRunStatistics{
 }
 #[derive(Clone)]
 struct ProjectRow {
+    generation: u64,
     root: PathBuf,
     name: String,
     id: String,
     dashboard: Option<StudyDashboard>,
     statistics:BTreeMap<String,TaskRunStatistics>,
+}
+/// Payload is bound to a durable chat UUID, not just a short window-local id.
+#[derive(Clone)]
+pub(super) struct ChatDrag {
+    local_id: String,
+    uuid: String,
+    source: Option<project_review::ProjectBinding>,
+    title: String,
+}
+impl ChatDrag {
+    pub(super) fn new(c: &Conversation) -> Self {
+        Self { local_id: c.id.clone(), uuid: c.stable_id().to_owned(), source: c.sidebar_project().cloned(),
+            title: conversation_title(c) }
+    }
+    fn still_matches(&self, c: &Conversation) -> bool {
+        c.id == self.local_id && c.stable_id() == self.uuid && c.sidebar_project() == self.source.as_ref()
+    }
+}
+impl Render for ChatDrag {
+    fn render(&mut self, _: &mut Window, _: &mut Context<Self>) -> impl IntoElement {
+        div().h(px(27.)).max_w(px(220.)).px_2().flex().items_center().rounded_md()
+            .bg(rgb(ds::SURFACE)).border_1().border_color(rgb(ds::LINE)).text_sm().truncate().child(self.title.clone())
+    }
 }
 #[derive(Clone)]
 struct OpenProject {
@@ -122,8 +146,8 @@ pub(super) struct ProjectUi {
     todo_collapsed: bool,
 }
 pub(super) enum AgentRoleOp{
-    Declare{role:StudyAgentRole,name:String,profile:AgentProfile},
-    Edit{id:String,role:StudyAgentRole,name:String,profile:AgentProfile},
+    Declare{role:StudyAgentRole,name:String,profile:AgentProfile,purpose:String,preferred:bool},
+    Edit{id:String,role:StudyAgentRole,name:String,profile:AgentProfile,purpose:String,preferred:bool},
     Retire{id:String},
 }
 impl ProjectUi {
@@ -167,14 +191,15 @@ impl ProjectUi {
         anyhow::ensure!(self.form.is_none()&&self.current.as_ref().is_some_and(|p|p.root==root&&p.snapshot.generation==expected),i18n::text("study.stale"));
         self.launch(false,move||{
             let store=StudyProject::open(&root,&library)?;
-            let valid_profile=|role:StudyAgentRole,profile:&AgentProfile|->Result<()>{
+            let valid_profile=|role:StudyAgentRole,profile:&AgentProfile|->Result<litshop_plugins::agent_profiles::ProfileUseLease>{
+                let lease=litshop_plugins::agent_profiles::ProfileUseLease::shared(&profile.id)?;
                 let registry=AgentRegistry::load(&litshop_plugins::agent_profiles::default_registry_path()?)?;
                 anyhow::ensure!(registry.profiles.iter().any(|p|p==profile&&role.allows_profile(p)),"{}",
-                    i18n::text("study.agent.profile-stale"));Ok(())
+                    i18n::text("study.agent.profile-stale"));Ok(lease)
             };
             let result=match operation{
-                AgentRoleOp::Declare{role,name,profile}=>valid_profile(role,&profile).and_then(|_|store.declare_agent(expected,role,&name,&profile.id,&profile.name)),
-                AgentRoleOp::Edit{id,role,name,profile}=>valid_profile(role,&profile).and_then(|_|store.edit_agent(expected,&id,role,&name,&profile.id,&profile.name)),
+                AgentRoleOp::Declare{role,name,profile,purpose,preferred}=>valid_profile(role,&profile).and_then(|_lease|store.save_role_member(expected,None,role,&name,&profile.id,&profile.name,&purpose,preferred)),
+                AgentRoleOp::Edit{id,role,name,profile,purpose,preferred}=>valid_profile(role,&profile).and_then(|_lease|store.save_role_member(expected,Some(&id),role,&name,&profile.id,&profile.name,&purpose,preferred)),
                 AgentRoleOp::Retire{id}=>store.retire_agent(expected,&id),
             };
             mutation_reply(&store,result)
@@ -188,6 +213,7 @@ impl ProjectUi {
             root: project.root.clone(),
             name: project.snapshot.name.clone(),
             id: project.snapshot.id.to_string(),
+            generation:project.snapshot.generation,
             dashboard: project.dashboard.clone(),
             statistics:project.statistics.clone(),
         };
@@ -433,6 +459,7 @@ fn catalog(library: &Path, active: Option<&Path>) -> Result<ProjectReply> {
                     root: project.root.clone(),
                     name: project.snapshot.name.clone(),
                     id: project.snapshot.id.to_string(),
+            generation:project.snapshot.generation,
                     dashboard: project.dashboard.clone(),
                     statistics:BTreeMap::new(),
                 });
@@ -860,9 +887,67 @@ impl AgentWindow {
     pub(super) fn research_graph_open(&self)->bool{
         self.project_ui.graph_project.is_some()
     }
+    /// A single creation entry belongs to the tree header, not to each kind
+    /// of child. A reload is useful after external changes, but needs no row.
+    pub(super) fn render_research_create_menu(&self, enabled: bool, cx: &mut Context<Self>) -> Div {
+        let owner = cx.weak_entity();
+        let selected = self.project_ui.current_binding();
+        if selected.is_none() {
+            return div().child(compact(enabled,"study-new","folder-add","study.create").on_click(cx.listener(|this,_,window,cx| {
+                if this.conversation_navigation_enabled() { this.project_form(false,window,cx); }
+            })));
+        }
+        div().child(Button::new("research-create-menu").ghost().small()
+            .child(ds::icon("add", ds::MUTED, 17.))
+            .tooltip(i18n::compact("study.agent.add"))
+            .dropdown_menu(move |menu, _, _| {
+                let chat = owner.clone();
+                let selected = selected.clone();
+                let menu = menu.item(PopupMenuItem::new(i18n::text("agent.new-chat")).disabled(!enabled).on_click(move |_, window, cx| {
+                    let _ = chat.update(cx, |this, cx| {
+                        if this.conversation_navigation_enabled() && this.project_ui.current_binding()==selected {
+                            let result = this.new_conversation(window, cx);
+                            if result.is_ok() { this.leave_project_view(); }
+                            this.report(result, cx);
+                        }
+                    });
+                }));
+                let project = owner.clone();
+                let reload = owner.clone();
+                menu.item(PopupMenuItem::new(i18n::text("study.create")).disabled(!enabled).on_click(move |_, window, cx| {
+                    let _ = project.update(cx, |this, cx| {
+                        if this.conversation_navigation_enabled() { this.project_form(false, window, cx); }
+                    });
+                })).item(PopupMenuItem::new(i18n::text("study.reload")).disabled(!enabled).on_click(move |_, _, cx| {
+                    let _ = reload.update(cx, |this, cx| {
+                        if this.conversation_navigation_enabled() { this.refresh_project_tree(); cx.notify(); }
+                    });
+                }))
+            }))
+    }
+    fn validate_drop(&self, drag:&ChatDrag, target:&project_review::ProjectBinding) -> Result<()> {
+        anyhow::ensure!(self.conversation_navigation_enabled() && self.conversations.get(&drag.local_id).is_some_and(|c|drag.still_matches(c)),
+            i18n::text("study.stale"));
+        anyhow::ensure!(self.project_ui.rows.iter().any(|p|p.id==target.id && p.root==target.root && p.generation==target.generation), i18n::text("study.stale"));
+        Ok(())
+    }
+    fn review_conversation_drop(&mut self, drag:ChatDrag, target:project_review::ProjectBinding, window:&mut Window, cx:&mut Context<Self>) {
+        if drag.source.as_ref().is_some_and(|p|p.id==target.id && p.root==target.root) { return; }
+        if let Err(e)=self.validate_drop(&drag,&target){self.report(Err(e),cx);return;}
+        let detail=i18n::format_text("study.chat.move-detail",&[("chat",approval_visible(&drag.title)),("project",approval_visible(&target.name))]);
+        let reply=window.prompt(gpui::PromptLevel::Info,i18n::text("study.chat.move"),Some(&detail),
+            &[gpui::PromptButton::ok(i18n::compact("study.chat.move")),gpui::PromptButton::cancel(i18n::compact("study.cancel"))],cx);
+        cx.spawn(async move|weak,cx|{
+            if reply.await.ok()!=Some(0){return;}
+            let _=weak.update(cx,|this,cx|{
+                let result=this.validate_drop(&drag,&target).and_then(|_|this.move_chat_to_project(&drag.local_id,target.clone()));
+                if result.is_ok(){this.project_ui.reveal_sidebar_project(&target);}
+                this.report(result,cx);
+            });
+        }).detach();
+    }
     pub(super) fn render_project_sidebar(&self, cx: &mut Context<Self>) -> Div {
         let state = &self.project_ui;
-        let enabled = self.conversation_navigation_enabled();
         let pages = state.rows.len().div_ceil(PROJECTS_PAGE).max(1);
         let page = state.project_page.min(pages - 1);
         div()
@@ -872,33 +957,6 @@ impl AgentWindow {
             .flex()
             .flex_col()
             .gap_1()
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .gap_1()
-                    .child(div().flex_1().min_w_0())
-                    .child(
-                        compact(enabled, "study-new", "folder-add", "study.create").on_click(
-                            cx.listener(|this, _, window, cx| {
-                                if this.conversation_navigation_enabled() { this.project_form(false, window, cx); }
-                            }),
-                        ),
-                    )
-                    .child(
-                        compact(enabled, "study-reload", "refresh", "study.reload").on_click(
-                            cx.listener(|this, _, _, cx| {
-                                if !this.conversation_navigation_enabled()
-                                {
-                                    return;
-                                }
-                                let result = this.project_ui.refresh(this.library_root.clone());
-                                this.project_ui.report(result);
-                                cx.notify();
-                            }),
-                        ),
-                    ),
-            )
             .children((!state.rows.is_empty()).then(||
                 div()
                     .id("study-project-list")
@@ -919,6 +977,7 @@ impl AgentWindow {
                                 let root_select=root.clone();
                                 let root_toggle=root.clone();
                                 let root_graph=root.clone();
+                                let drop_target=project_review::ProjectBinding{root:root.clone(),id:row.id.clone(),generation:row.generation,name:row.name.clone()};
                                 let active=state.open && state.current.as_ref().is_some_and(|p|p.root==row.root);
                                 let expanded=state.expanded_projects.contains(&root);
                                 let folded_conversation=!expanded&&!state.open&&self.conversations.get(&self.active).and_then(|c|c.sidebar_project()).is_some_and(|b|b.root==row.root&&b.id==row.id);
@@ -934,7 +993,11 @@ impl AgentWindow {
                                                 if !this.project_ui.expanded_projects.remove(&root_toggle){this.project_ui.expanded_projects.insert(root_toggle.clone());}
                                                 cx.notify();
                                             })))
-                                        .child(div().id(("study-project-row",index)).flex_1().min_w_0().tab_index(0)
+                                        .child(div().id(("study-project-row",index)).h(px(27.)).flex_1().min_w_0().tab_index(0)
+                                            .drag_over::<ChatDrag>(|s,_,_,_|s.bg(rgb(ds::SELECTED)))
+                                            .on_drop(cx.listener(move|this,drag:&ChatDrag,window,cx|{
+                                                this.review_conversation_drop(drag.clone(),drop_target.clone(),window,cx);
+                                            }))
                                             .flex().items_center().gap_1().cursor_pointer().px_1().py_1()
                                             .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
                                             .child(ds::icon("folder",if active{ds::ACCENT}else{ds::MUTED},16.))
@@ -962,7 +1025,7 @@ impl AgentWindow {
                                             let (done,total)=data.as_ref().map(|d|d.todo_progress(Some(&task_id))).unwrap_or_default();
                                             let tip:SharedString=format!("{} · {}",approval_visible(&t.title),i18n::compact(dashboard::task_status_key(t))).into();
                                             div().id(SharedString::from(format!("study-tree-task-{}",task_id)))
-                                                .min_w_0().flex().items_center().gap_1().pl_2().py_1().rounded_md().cursor_pointer().tab_index(0)
+                                                .h(px(27.)).min_w_0().flex().items_center().gap_1().pl_1().rounded_md().cursor_pointer().tab_index(0)
                                                 .when(chosen,|d|d.bg(rgb(0xE6E7E9)))
                                                 .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
                                                 .child(ds::icon("check",dashboard::task_color(t),13.))
@@ -972,7 +1035,7 @@ impl AgentWindow {
                                                     let r=this.select_tree_target(target.clone());
                                                     this.project_ui.report(r);cx.notify();
                                                 }))
-                                        })).child(self.render_conversation_rows(Some((&root,&row.id)),cx))
+                                        })).child(self.render_conversation_rows(Some((&root,&row.id)),cx)).child(self.render_stored_chat_rows(&root,&row.id,cx))
                                     }))
                             }),
                     ),
@@ -1042,7 +1105,7 @@ impl AgentWindow {
         self.scheduler_ui.select_tree_task(&root,&target.task_id);
     }
     pub(super) fn render_study_projects(&self, cx: &mut Context<Self>) -> Div {
-        if self.project_ui.current.as_ref().is_some_and(|p|self.scheduler_ui.owns_project(&p.root)){return self.render_scheduler_board(cx);}
+        if self.project_ui.form.is_none() && self.project_ui.current.as_ref().is_some_and(|p|self.scheduler_ui.owns_project(&p.root)){return self.render_scheduler_board(cx);}
         let state = &self.project_ui;
         let detail = if let Some(form) = &state.form {
             self.render_project_form(form, cx)
@@ -1833,7 +1896,7 @@ mod tests {
         assert!(!target.matches_project(other,"project-a"));
         let mut data=StudyDashboard{schedule:StudySnapshot{title:"study".into(),goal:String::new(),revision:1,tasks:vec![
             StudyTask{id:"task-a".into(),title:"Evidence".into(),prompt:String::new(),dependencies:vec![],parent_id:None,status:TaskStatus::Pending,
-                revision:1,last_output:None,active_run:None,blocked_by:vec![],result_usable:false}
+                revision:1,last_output:None,active_run:None,blocked_by:vec![],result_usable:false,assigned_agent:None}
         ]},timelines:Default::default(),todos:vec![]};
         assert!(target.exists_in(Some(&data)));
         assert!(!target.exists_in(None));
@@ -1844,7 +1907,7 @@ mod tests {
     #[test]
     fn sidebar_parent_requires_exact_uuid_and_root_not_mutable_name_or_generation(){
         let mut state=ProjectUi::default();
-        let mk=|i:usize|ProjectRow{root:PathBuf::from(format!("project-{i}")),name:format!("Study {i}"),id:format!("uuid-{i}"),dashboard:None,statistics:BTreeMap::new()};
+        let mk=|i:usize|ProjectRow{generation:1,root:PathBuf::from(format!("project-{i}")),name:format!("Study {i}"),id:format!("uuid-{i}"),dashboard:None,statistics:BTreeMap::new()};
         state.rows=(0..=PROJECTS_PAGE).map(mk).collect();
         let r=state.rows.last().unwrap();
         let original=project_review::ProjectBinding{root:r.root.clone(),id:r.id.clone(),generation:1,name:"Old title".into()};
@@ -1867,7 +1930,7 @@ mod tests {
         use litshop_research::study_scheduler::{StudySnapshot,StudyTask,TaskTimeline};
         let mut data=StudyDashboard{schedule:StudySnapshot{title:"study".into(),goal:String::new(),revision:1,tasks:vec![
             StudyTask{id:"task".into(),title:"task".into(),prompt:String::new(),dependencies:vec![],parent_id:None,status:TaskStatus::Succeeded,
-                revision:1,last_output:None,active_run:None,blocked_by:vec![],result_usable:true}
+                revision:1,last_output:None,active_run:None,blocked_by:vec![],result_usable:true,assigned_agent:None}
         ]},timelines:BTreeMap::from([("task".into(),TaskTimeline{last_run:Some("old".into()),..Default::default()})]),todos:vec![]};
         let old=TaskRunStatistics{run:"old".into(),epoch:"old-epoch".into(),turn:1,terminal:true,live_elapsed_ms:None,statistics:sample_metrics(10)};
         let cached=BTreeMap::from([("task".into(),old.clone())]);let empty=BTreeMap::new();
