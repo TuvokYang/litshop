@@ -806,7 +806,7 @@ impl AgentWindow{
         anyhow::ensure!(grant.as_ref().is_some_and(|g|g.mode==mode&&g.binding==binding.project&&g.has_workspace()==binding.workspace&&g.public_provider()==binding.public_search&&g.public_context==binding.public_context&&g.mcp_selections==binding.mcp_selections&&g.mcp_context==binding.mcp_context&&g.browser_share==binding.browser_share&&g.browser_context==binding.browser_context)==(mode!=ResearchMode::None),i18n::text("agent.review-expired"));
         let mut data=serde_json::json!({"managed_workspace":managed_path,"operation":if self.test_review{"test"}else if self.reviewed_history.as_ref().is_some_and(|(_,resume)|*resume){"resume"}else if self.reviewed_history.is_some(){"load"}else{"new"},
             "saved_remote_id":self.reviewed_history.as_ref().map(|(h,_)|&h.remote_id),"managed_history_proof":self.reviewed_history.as_ref().and_then(|(h,_)|h.binding.managed.as_ref()),"name":p.name,"revision":p.revision,
-            "program":reviewed.program(),"sha256":reviewed.sha256(),"args":p.args,
+            "program":reviewed.program(),"sha256":reviewed.sha256(),"args":p.args,"profile_roles":p.roles,
             "cwd":reviewed.cwd(),"cwd_fingerprint":reviewed.cwd_fingerprint(),"environment_refs":p.environment_refs,
             "timeout_seconds":p.timeout_seconds,"persistent_auth_home":p.persistent_auth_home,
             "network_route":reviewed.network_summary(),"auxiliary_hashes":reviewed.auxiliary_hashes(),"managed_pin":p.managed_pin});
@@ -1439,9 +1439,9 @@ impl AgentWindow{
         }
         div().w_full().child(panel)
     }
-    fn render_auth(&self,cx:&mut Context<Self>)->Div{
-        let request=&self.auth_pending[0];let token=request.token.clone();let deny_token=token.clone();
-        div().flex().flex_1().min_w_0().min_h_0().child(div().id("agent-auth-review").flex().flex_col().flex_1().min_w_0().min_h_0().overflow_y_scroll().p_3().gap_2()
+    fn render_auth(&self,max_height:f32,cx:&mut Context<Self>)->Div{
+        let Some(request)=self.auth_pending.iter().find(|r|r.local_id==self.active)else{return div()};let token=request.token.clone();let deny_token=token.clone();
+        div().flex().flex_col().flex_shrink_0().w_full().min_w_0().border_b_1().border_color(rgb(ds::LINE)).child(div().id("agent-auth-review").flex().flex_col().min_w_0().max_h(px(max_height)).overflow_y_scroll().px_3().py_2().gap_1()
             .child(heading(i18n::text("agent.auth")))
             .child(muted(format!("{} {}",i18n::text("agent.chat"),request.local_id)))
             .children(request.methods.iter().enumerate().map(|(i,m)|{
@@ -1457,19 +1457,28 @@ impl AgentWindow{
                 finish_auth(&mut this.auth_pending,&deny_token,None);cx.notify();
             }))))
     }
-    fn render_review(&self,text:&str,token:&ReviewToken,cx:&mut Context<Self>)->Div{
-        let approve_token=token.clone();let deny_token=token.clone();
-        div().flex().flex_col().flex_1().min_w_0().min_h_0().gap_3().p_3()
-            .child(heading(i18n::text("agent.review")))
-            .child(muted(i18n::text("agent.trust-warning")))
-            .children(self.grant_review.is_some().then(||muted(i18n::text("research.launch-warning"))))
-            .children(serde_json::from_str::<serde_json::Value>(text).ok().and_then(|d|d.get("managed_workspace").filter(|p|p.is_string()).map(|_|muted(i18n::text(if d.get("managed_history_proof").is_some_and(|p|p.is_object()){"agent.managed-restore-warning"}else{"agent.managed-warning"})))))
-            .child(agent_review_view::render(text,self.floating))
-            .child(div().flex().gap_2().justify_end()
-               .child(button("agent-review-deny",i18n::action("agent.deny")).on_click(cx.listener(move|this,_,_,cx|{if this.review.as_ref().is_some_and(|(_,_,_,current)|same_review(current,&deny_token)){this.deny_launch_review();cx.notify();}})))
-               .child(button("agent-review-approve",i18n::action("agent.connect")).on_click(cx.listener(move|this,_,_,cx|{
-                   let r=this.connect_reviewed(&approve_token);this.report(r,cx);
-               }))))
+    fn render_review(&self,text:&str,token:&ReviewToken,max_height:f32,cx:&mut Context<Self>)->Div{
+        let approve=token.clone();let deny=token.clone();let detail=token.clone();
+        let managed=serde_json::from_str::<serde_json::Value>(text).ok().filter(|d|d["managed_workspace"].is_string())
+            .map(|d|if d["managed_history_proof"].is_object(){"agent.managed-restore-warning"}else{"agent.managed-warning"});
+        div().w_full().flex().flex_col().flex_shrink_0().min_w_0().gap_1().border_b_1().border_color(rgb(ds::LINE)).px_3().py_2()
+           .child(div().flex().items_center().gap_2().min_w_0()
+                .child(ds::icon("shield",ds::MUTED,16.))
+                .child(div().flex_1().min_w_0().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(i18n::compact("research.launch.review")))
+                .child(button("agent-review-details",i18n::action("research.card.details")).on_click(cx.listener(move|this,_,window,cx|{
+                    let result=(||{let (_,_,document,current)=this.review.as_ref().context(i18n::text("agent.review-expired"))?;
+                        anyhow::ensure!(same_review(current,&detail),i18n::text("agent.review-expired"));
+                        let text=document.clone();
+                        crate::owned_dialog::open(window,cx,crate::owned_dialog::DialogSpec::new(i18n::text("research.card.details"),680.,480.).min_size(400.,280.),
+                            move|_,_,_|launch_card::Details{text}).map(|_|())
+                    })();this.report(result,cx);
+                })))
+                .child(button("agent-review-deny",i18n::action("agent.deny")).on_click(cx.listener(move|this,_,_,cx|{if this.review.as_ref().is_some_and(|(_,_,_,current)|same_review(current,&deny)){this.deny_launch_review();cx.notify();}})))
+                .child(button("agent-review-approve",i18n::action("agent.connect")).on_click(cx.listener(move|this,_,_,cx|{let r=this.connect_reviewed(&approve);this.report(r,cx);}))))
+           .child(div().id("agent-consent-summary").min_w_0().min_h_0().max_h(px(max_height)).overflow_y_scroll().flex().flex_col().gap_1()
+                .child(launch_card::summary(text))
+                .children(managed.map(|k|muted(i18n::text(k))))
+                .child(muted(i18n::text("agent.trust-warning"))))
     }
     #[cfg(not(target_os="linux"))]
     fn verification_button(&self,_c:&Conversation,_cx:&mut Context<Self>)->Option<gpui::AnyElement>{None}
@@ -1816,10 +1825,9 @@ impl AgentWindow{
     fn render_pending_launch_review(&self,cx:&mut Context<Self>)->Div{
         let Some(job)=self.launch_review_job.as_ref().filter(|job|job.valid)else{return div()};
         let token=job.token.clone();
-        div().size_full().min_w_0().min_h_0().flex().flex_col().items_center().justify_center().gap_3().p_4()
-            .child(ds::icon("shield",ds::ACCENT,28.))
-            .child(div().text_lg().font_weight(gpui::FontWeight::SEMIBOLD).child(i18n::text("agent.review-preparing")))
-            .child(muted(i18n::text("agent.review-preparing-hint")))
+        div().w_full().min_w_0().flex_shrink_0().flex().items_center().gap_2().px_3().py_1().border_b_1().border_color(rgb(ds::LINE))
+            .child(ds::icon("shield",ds::MUTED,16.))
+            .child(div().flex_1().min_w_0().text_sm().child(i18n::text("agent.review-preparing")))
             .child(ds::action("agent-launch-review-cancel","close",i18n::action("agent.cancel"),true).on_click(cx.listener(move|this,_,_,cx|{
                 if this.launch_review_job.as_ref().is_some_and(|job|job.valid&&same_review(&job.token,&token)){
                     this.deny_launch_review();cx.notify();
@@ -1921,13 +1929,21 @@ impl Render for AgentWindow{
                 })).item(PopupMenuItem::new(i18n::text("lifecycle.history")).on_click(move|_,window,cx|{let _=lifecycle.update(cx,|this,cx|{let r=this.open_lifecycle_history(window,cx);this.report(r,cx);});}))
              }))
             .child(div().flex_1()));
-        let body=if project_visible{self.render_study_projects(cx)}else if !self.auth_pending.is_empty(){self.render_auth(cx)}else if let Some((_,_,text,token))=&self.review{self.render_review(text,token,cx)}
-                 else if self.active_launch_review(){self.render_pending_launch_review(cx)}
-                 else if self.config_open&&self.catalog.has_dialog(){self.render_catalog_dialog(cx)}
+        let body=if project_visible{self.render_study_projects(cx)}else if self.config_open&&self.catalog.has_dialog(){self.render_catalog_dialog(cx)}
                  else if self.config_open{self.render_config(f32::from(window.viewport_size().width)<760.,cx)}else{
                      #[cfg(target_os="linux")] {if self.managed_root_form.is_some(){self.render_managed_root(cx)}else if self.verification.is_some(){self.render_verification(cx)}else{self.render_chat(window,cx)}}
                      #[cfg(not(target_os="linux"))] {self.render_chat(window,cx)}
                  };
+        // Explicit connection review accompanies the existing chat/settings.
+        // Neither hashing nor review replaces the workspace or changes selection.
+        let review=if !project_visible&&self.auth_pending.iter().any(|r|r.local_id==self.active){
+            Some(self.render_auth((f32::from(window.viewport_size().height)*0.32).clamp(64.,240.),cx))
+        }else if !project_visible{
+            self.review.as_ref().map(|(_,_,text,token)|self.render_review(text,token,(f32::from(window.viewport_size().height)*0.26).clamp(48.,200.),cx))
+                .or_else(||self.active_launch_review().then(||self.render_pending_launch_review(cx)))
+        }else{None};
+        let body=div().size_full().min_w_0().min_h_0().flex().flex_col().children(review)
+            .child(div().flex_1().min_w_0().min_h_0().flex().child(body));
         let shell=div().size_full().min_h_0().bg(rgb(0xFFFFFF)).flex().flex_col()
          .children((!self.embedded).then(||crate::window_chrome::standalone_header(window,
             format!("litshop · {}",i18n::text("agent.name")),self.caption_minimizable,true)))
@@ -1961,6 +1977,8 @@ mod verification_view;
 mod settings_view;
 #[path="agent_catalog_ui.rs"]
 mod catalog_ui;
+#[path="agent_launch_card.rs"]
+mod launch_card;
 #[path="agent_semantic_tool.rs"]
 mod semantic_tool;
 #[path="agent_review_view.rs"]

@@ -22,6 +22,7 @@ const FIELDS: &[(&str,&str)] = &[
     ("outbound_mcp_scope","research.mcp.scope"),
     ("browser_scope","research.browser.scope"),
     ("name","agent.profile-name"),
+    ("profile_roles","research.launch.roles"),
     ("revision","agent.review-revision"),
     ("program","agent.program"),
     ("auxiliary_hashes","agent.catalog.review-auxiliary"),
