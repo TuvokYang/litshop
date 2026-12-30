@@ -4,6 +4,8 @@ fn run() -> anyhow::Result<()> {
     let mut library = None;
     let mut research = None;
     let mut archive = None;
+    let mut agent_settings_root=None;
+    let mut agent_role_writes=false;
     let mut write_metadata = false;
     let mut args = std::env::args_os().skip(1);
     while let Some(flag) = args.next() {
@@ -18,10 +20,15 @@ fn run() -> anyhow::Result<()> {
             write_metadata = true;
             continue;
         }
+        if flag == OsStr::new("--agent-role-writes") {
+            anyhow::ensure!(!agent_role_writes&&value==OsStr::new("allow"),"Explicit agent role review option required");
+            agent_role_writes=true;continue;
+        }
         let field = match flag.as_os_str() {
             v if v == OsStr::new("--library") => &mut library,
             v if v == OsStr::new("--research-base") => &mut research,
             v if v == OsStr::new("--research-progress-archive-base") => &mut archive,
+            v if v == OsStr::new("--agent-settings-root") => &mut agent_settings_root,
             _ => anyhow::bail!("Unknown startup argument"),
         };
         anyhow::ensure!(field.is_none(), "Duplicate startup path");
@@ -34,6 +41,8 @@ fn run() -> anyhow::Result<()> {
         ReadScope::open(&library, research.as_deref())?
     };
     let scope=if let Some(base)=archive{scope.with_reviewed_progress_archive_base(&base)?}else{scope};
+    anyhow::ensure!(!agent_role_writes||agent_settings_root.is_some(),"Reviewed settings root required");
+    let scope=if let Some(root)=agent_settings_root{scope.with_reviewed_agent_settings_root(&root,agent_role_writes)?}else{scope};
     serve(scope, io::stdin().lock(), io::stdout().lock())
 }
 fn main() {

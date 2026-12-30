@@ -105,6 +105,7 @@ impl PreparedRoleChange {
     }
     pub fn role(&self)->AgentRoleKind{self.role}
     pub fn enabled(&self)->bool{self.enabled}
+    pub fn matches_registry(&self,registry:&AgentRegistry)->bool{self.before.profiles==registry.profiles&&self.before.default_id==registry.default_id}
     pub fn profile_id(&self)->&str{&self.profile_id}
     pub fn profile_revision(&self)->u64{self.profile_revision}
     pub fn profile_name(&self)->&str{

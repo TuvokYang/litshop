@@ -9,3 +9,5 @@ dist/peer.js
 dist/recovery_ledger.test.js
 dist/webview_security.test.js
 dist/library_inspector.test.js
+dist/agent_settings_native.test.js
+dist/agent_settings_peer.js

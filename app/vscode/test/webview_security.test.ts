@@ -40,7 +40,7 @@ import path from 'node:path';
 test('actual packaged shared production component is loaded; fixture and separate visual are absent',async()=>{
   const root=path.join(__dirname,'webview');
   const assets=await readdir(root);
-  assert.deepEqual(assets.sort(),['contracts.js','gallery.css','icons','index.html','index.js','library-contracts.js','library-index.js','library-view.js','library.css','library.html','research-view.js','research.css']);
+  assert.deepEqual(assets.sort(),['agent-settings-contract.js','agent-settings-index.js','agent-settings-view.js','agent-settings.css','contracts.js','gallery.css','icons','index.html','index.js','library-contracts.js','library-index.js','library-view.js','library.css','library.html','research-view.js','research.css']);
   const real=await readFile(path.join(root,'index.html'),'utf8');
   assert(!real.includes('preview.js'));
   const rendered=productionWebviewHtml(real,base);
@@ -48,7 +48,11 @@ test('actual packaged shared production component is loaded; fixture and separat
   assert(!rendered.includes('preview.js'));
   const script=await readFile(path.join(root,'index.js'),'utf8');
   assert.match(script,/research\.ready/);assert.match(script,/ResearchView/);
-  assert(!script.includes('preview.js'));
+  assert(!script.includes('preview.js'));assert(!script.includes('agent.settings.review'));
+  const settings=await readFile(path.join(root,'agent-settings-index.js'),'utf8');
+  assert.match(settings,/agent\.settings\.ready/);assert.match(settings,/AgentSettingsView/);assert(!settings.includes('agent_settings_peer')&&!settings.includes('fetch('));
+  const excludes=await readFile(path.join(__dirname,'..','.vscodeignore'),'utf8');
+  assert(excludes.includes('dist/agent_settings_native.test.js')&&excludes.includes('dist/agent_settings_peer.js'));
   const library=await readFile(path.join(root,'library.html'),'utf8');
   const renderedLibrary=productionWebviewHtml(library,{variant:'library',cspSource:base.cspSource,scriptUri:'https://host/library-index.js',styles:{'gallery.css':'https://host/gallery.css','library.css':'https://host/library.css'},nonce:base.nonce});
   assert.match(renderedLibrary,/<main id="workspace"><\/main>/);assert(!renderedLibrary.includes('library-preview'));
