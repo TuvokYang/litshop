@@ -119,6 +119,13 @@ impl AcpNativeTools {
     }
 }
 
+/// Hook into a SessionManager-owned logical attempt, only after all existing
+/// transport/host validations. Consumer never runs a tool itself.
+pub(crate) trait NativeLoopHost:Send+Sync{
+    fn authorize(&self,call:&crate::research_xml::XmlToolCall)->Result<crate::agent_loop::LoopPermit>;
+    fn returned(&self,permit:&crate::agent_loop::LoopPermit,result:crate::agent_loop::ToolResult)->Result<crate::agent_loop::LoopPermit>;
+    fn sent(&self,permit:&crate::agent_loop::LoopPermit)->Result<()>;
+}
 /// Fresh, native-reviewed setup specific to a single ACP session.
 #[derive(Default)]
 pub struct AcpSessionSetup {
@@ -127,6 +134,8 @@ pub struct AcpSessionSetup {
     guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     session_guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     lifecycle_renewal:Option<Arc<dyn Fn()->Result<()>+Send+Sync>>,
+    pub(crate) native_loop:Option<Arc<dyn NativeLoopHost>>,
+    pub(crate) xml_catalog:Option<(std::collections::BTreeSet<String>,bool)>,
 }
 impl AcpSessionSetup {
     pub fn new(
@@ -140,9 +149,18 @@ impl AcpSessionSetup {
                 "Invalid bounded research prompt"
             );
         }
-        Ok(Self { native, system_prompt, guard: None, session_guard: None, lifecycle_renewal:None })
+        Ok(Self { native, system_prompt, guard: None, session_guard: None, lifecycle_renewal:None,xml_catalog:None,native_loop:None })
     }
 
+    /// The host explicitly selects XML at launch. A system prompt or provider
+    /// output that merely contains XML never enables this mode.
+    pub fn with_xml_loop(mut self,names:&[String],requires_complete:bool)->Result<Self>{
+        let catalog:std::collections::BTreeSet<String>=names.iter().filter(|n|crate::research_xml::is_xml_research_tool(n)).cloned().collect();
+        ensure!(self.native.is_none()&&!catalog.is_empty()&&catalog.len()<=64&&(!requires_complete||catalog.contains("complete")),"Invalid reviewed XML loop setup");
+        self.xml_catalog=Some((catalog,requires_complete));Ok(self)
+    }
+    pub(crate) fn native_loop_names(&self)->Option<std::collections::BTreeSet<String>>{self.native.as_ref().map(|n|n.names.iter().cloned().collect())}
+    pub(crate) fn xml_guard(&self)->Option<Arc<dyn Fn()->bool+Send+Sync>>{self.session_guard.clone()}
     /// Compose guards instead of replacing an existing host revocation check.
     pub fn with_authority_guard(
         mut self,
@@ -887,6 +905,7 @@ impl AcpClient {
         if matches!(request["method"].as_str(),Some(RESEARCH_LIST|RESEARCH_CALL)){
             let mut accepted:Option<(String,String)>=None;
             let mut receipt=None;
+            let mut logical_reply=None;
             let response=(||->Result<Value>{
                 let active=active_session.context("Native tool outside active prompt")?;
                 let turn=active_turn.context("Native turn token required")?;
@@ -932,7 +951,20 @@ impl AcpClient {
                 let cancel=self.cancel.clone();
                 let grant_current:OwnedTurnGuard=Arc::new(move|| !cancelled && Instant::now()<turn_deadline && !cancel.load(Ordering::Acquire));
                 if !grant_current() || !self.session_setup.authorized(){return Err(native_research_denied());}
-                let value=(native.dispatch)(name,args,grant_current.clone())?;
+                let permit=self.session_setup.native_loop.as_ref().map(|host|host.authorize(&crate::research_xml::XmlToolCall{
+                    name:name.into(),id:call_id.into(),arguments:args.clone()
+                })).transpose()?;
+                let tool_guard=if let Some(p)=permit.clone(){let g=grant_current.clone();Arc::new(move||p.guard_current()&&g()) as OwnedTurnGuard}else{grant_current.clone()};
+                let result=(native.dispatch)(name,args,tool_guard);
+                // A genuinely published local edit must still close the old
+                // generation, even if the logical attempt was just cancelled.
+                if let Ok(value)=&result{if let Some(r)=crate::reference_wire::terminal_receipt(name,args,value){self.reference_terminal=Some(r);}}
+                if let (Some(host),Some(p))=(&self.session_setup.native_loop,&permit){
+                    use crate::agent_loop::ToolResult;
+                    let msg=match &result{Ok(v)=>ToolResult::Returned(v.clone()),Err(e) if e.is::<NativeResearchDenied>()=>ToolResult::Denied,Err(_)=>ToolResult::Uncertain};
+                    logical_reply=Some(host.returned(p,msg)?);
+                }
+                let value=result?;
                 let result_bytes=serde_json::to_vec(&value)?.len();
                 if crate::lifecycle_wire::terminal_receipt(name,args,&value){
                     self.lifecycle_terminal=true;
@@ -958,6 +990,7 @@ impl AcpClient {
                 Err(_) if self.reference_terminal.is_some()=>Ok(()),
                 Err(_)=>self.send(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"Native tool denied, unavailable or outcome uncertain; inspect current state before retrying"}}))
             };
+            if sent.is_ok()&&(success||definite_denial){if let (Some(host),Some(p))=(&self.session_setup.native_loop,&logical_reply){host.sent(p)?;}}
             if let Some((call_id,name))=accepted {
                 let returned=success&&sent.is_ok();
                 on_event(AcpEvent::NativeResearchTool {call_id:call_id.clone(),name,phase:if returned{NativeResearchPhase::Returned}else if definite_denial{NativeResearchPhase::Denied}else{NativeResearchPhase::DeniedOrUncertain}});
