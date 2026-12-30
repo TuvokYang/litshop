@@ -4,6 +4,7 @@ import {lstat,readFile,realpath,readdir} from 'node:fs/promises';
 import path from 'node:path';
 import {ApplicationClient,canonicalScope} from '../../vscode/src/rpc';
 import {hostProbe} from '../../vscode/src/host';
+import {localPreviewOrigin} from './launch_options';
 import {LibraryInspectorModel} from '../../vscode/src/library_inspector_model';
 import {ResearchProgressModel} from '../../vscode/src/research_progress_model';
 import {decodeHostMessage} from '../../../ui/webview/src/contracts';
@@ -65,10 +66,15 @@ async function body(req:IncomingMessage){
 }
 function exactRows<T extends {id:string}>(rows:T[]){if(rows.length>64||rows.some(r=>!isUuid(r.id))||new Set(rows.map(r=>r.id)).size!==rows.length)throw unavailable();return new Map(rows.map(r=>[r.id,r]));}
 
-export async function openPreview(options:{root:string;daemon:string;assets:string;port:number;locale?:'en-US'|'zh-CN'}){
+export async function openPreview(options:{root:string;daemon:string;assets:string;port:number;locale?:'en-US'|'zh-CN';visibleOrigin?:string;diagnostics?:boolean}){
+  const visibleOrigin=localPreviewOrigin(options.visibleOrigin),visibleHost=visibleOrigin?.slice('http://'.length);
   const scope=await previewScope(options.root,options.daemon),files=await staticAssets(options.assets);
   const client=await ApplicationClient.connect(scope,hostProbe([],false),undefined,15000);
-  let port=0,closed=false,pending=0;
+  let port=0,closed=false,pending=0,diagnosticCount=0;
+  function denied(reason:'transport'|'host'|'fetch-site'|'origin'|'api-header'|'post-origin'):never{
+    if(options.diagnostics&&diagnosticCount++<20)process.stderr.write('Preview rejected: '+reason+'\n');
+    throw new Problem(403,'forbidden');
+  }
   let library=new Map<string,ItemSummary>(),projects=new Map<string,ResearchSummary>();
   const literature=new LibraryInspectorModel(),progress=new ResearchProgressModel();
   const locale=options.locale??'zh-CN';
@@ -113,13 +119,17 @@ export async function openPreview(options:{root:string;daemon:string;assets:stri
     headers(res);const reject=(e:unknown)=>{if(res.headersSent){res.destroy();return;}const p=e instanceof Problem?e:unavailable();json(res,p.status,{error:p.code});};
     try{
       const host=req.headers.host,url=req.url??'';
-      if(req.socket.remoteAddress!=='127.0.0.1'||!host||!['127.0.0.1:'+port,'localhost:'+port].includes(host)||req.headers['sec-fetch-site']==='cross-site'||req.headers['sec-fetch-site']==='same-site')throw new Problem(403,'forbidden');
-      const origin=req.headers.origin;if(origin!==undefined&&origin!=='http://'+host)throw new Problem(403,'forbidden');
+      if(req.socket.remoteAddress!=='127.0.0.1')denied('transport');
+      if(!host||!['127.0.0.1:'+port,'localhost:'+port,visibleHost].includes(host))denied('host');
+      if(req.headers['sec-fetch-site']==='cross-site'||req.headers['sec-fetch-site']==='same-site')denied('fetch-site');
+      const origin=req.headers.origin,allowedOrigin=origin!==undefined&&(origin==='http://'+host||origin===visibleOrigin);
+      if(origin!==undefined&&!allowedOrigin)denied('origin');
       if(!url.startsWith('/api/preview/')){
         const file=files.get(url);if(req.method!=='GET'||!file)throw new Problem(404,'not_found');
         res.writeHead(200,{'Content-Type':file.type,'Content-Length':file.body.length});res.end(file.body);return;
       }
-      if(req.headers['x-litshop-preview']!=='1'||(req.method==='POST'&&origin!=='http://'+host))throw new Problem(403,'forbidden');
+      if(req.headers['x-litshop-preview']!=='1')denied('api-header');
+      if(req.method==='POST'&&!allowedOrigin)denied('post-origin');
       if(closed||pending>=MAX_WAITING)throw unavailable();pending++;
       const run=tail.then(async()=>{if(closed||req.destroyed&&!req.complete)throw unavailable();json(res,200,await api(req,url));});tail=run.catch(()=>undefined);
       void run.catch(reject).finally(()=>{pending--;});

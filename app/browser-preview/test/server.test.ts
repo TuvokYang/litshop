@@ -13,6 +13,8 @@ test('managed strict port arguments honor loopback only and fail conflicts',()=>
   assert.deepEqual(launchOptions([],{PORT:'4174'}),{port:4174});assert.deepEqual(launchOptions(['--port','3000'],{PORT:'3000'}),{port:3000});
   for(const args of [['--host','0.0.0.0'],['--host','localhost'],['--port','0'],['--port','65536'],['--port','3000','--port','3000'],['--strictPort','--strictPort'],['--host'],['--unknown']])assert.throws(()=>launchOptions(args,{}));
   assert.throws(()=>launchOptions(['--port','3000'],{PORT:'4173'}));
+  assert.deepEqual(launchOptions([],{PORT:'3000',LITSHOP_PREVIEW_ORIGIN:'http://127.0.0.1:4173'}),{port:3000,visibleOrigin:'http://127.0.0.1:4173'});
+  for(const LITSHOP_PREVIEW_ORIGIN of ['https://127.0.0.1:4173','http://example.com:4173','http://127.0.0.1:4173/','http://127.0.0.2:4173','http://127.0.0.1:0','http://localhost:65536','http://localhost:4173@other.test'])assert.throws(()=>launchOptions([],{LITSHOP_PREVIEW_ORIGIN}));
 });
 test('explicit marked fixture is mandatory; invalid markers never start a daemon',async()=>{
   const fixture=await mkdtemp(path.join(os.tmpdir(),'litshop-preview-invalid-'));
@@ -24,7 +26,7 @@ function request(port:number,route:string,method='GET',headers:Record<string,str
   return new Promise<{status:number;headers:http.IncomingHttpHeaders;body:string}>((resolve,reject)=>{const req=http.request({hostname:'127.0.0.1',port,path:route,method,headers});req.on('response',res=>{const chunks:Buffer[]=[];res.on('data',v=>chunks.push(v));res.on('end',()=>resolve({status:res.statusCode!,headers:res.headers,body:Buffer.concat(chunks).toString('utf8')}));});req.on('error',reject);req.end(data);});
 }
 test('actual localhost bridge reads persisted daemon item and task projections; no write or foreign access',{skip:!(daemon&&root)},async()=>{
-  const server=await openPreview({root:root!,daemon:daemon!,assets,port:0,locale:'en-US'});
+  const server=await openPreview({root:root!,daemon:daemon!,assets,port:0,locale:'en-US',visibleOrigin:'http://127.0.0.1:4173'});
   // Optional native fixture receipt is an assertion source only, never served.
   const receipt=await readFile(path.join(root!,'fixture_receipt.json'),'utf8').then(JSON.parse,()=>undefined);
   const {port}=server,origin='http://127.0.0.1:'+port,header={'X-Litshop-Preview':'1'};
@@ -37,6 +39,13 @@ test('actual localhost bridge reads persisted daemon item and task projections; 
     assert.equal((await request(port,'/api/preview/library')).status,403);
     assert.equal((await request(port,'/api/preview/library','GET',{...header,Host:'external.example'})).status,403);
     assert.equal((await request(port,'/api/preview/library','GET',{...header,Origin:'https://external.example'})).status,403);
+    assert.equal((await request(port,'/','GET',{Host:'127.0.0.1:4173'})).status,200);
+    assert.equal((await request(port,'/api/preview/library','GET',{...header,Host:'127.0.0.1:4173',Origin:'http://127.0.0.1:4173'})).status,200);
+    assert.equal((await request(port,'/api/preview/clear','POST',{...header,Origin:'http://127.0.0.1:4173','Content-Type':'application/json'},'{"view":"library"}')).status,200);
+    assert.equal((await request(port,'/api/preview/clear','POST',{...header,Origin:'http://127.0.0.1:4174','Content-Type':'application/json'},'{"view":"library"}')).status,403);
+    assert.equal((await request(port,'/','GET',{Host:'127.0.0.1:4174'})).status,403);
+    assert.equal((await request(port,'/','GET',{Host:'external.example','X-Forwarded-Host':'127.0.0.1:4173'})).status,403);
+    assert.equal((await request(port,'/api/preview/library','GET',{...header,Host:'127.0.0.1:4173','Sec-Fetch-Site':'cross-site'})).status,403);
     assert.equal((await request(port,'/api/preview/library','GET',{...header,'Sec-Fetch-Site':'cross-site'})).status,403);
     assert.equal((await request(port,'/api/preview/library/select','POST',{...header,'Content-Type':'application/json'},'{}')).status,403);
     const caps=await ok(get('capabilities'));assert.deepEqual(caps,{version:1,readOnly:true,library:true,researchProgress:true});

@@ -3,9 +3,9 @@ import {openPreview} from './server';
 import {launchOptions} from './launch_options';
 async function main(){
   const daemon=process.env.LITSHOP_PREVIEW_DAEMON,root=process.env.LITSHOP_PREVIEW_ROOT;
-  const {port}=launchOptions(process.argv.slice(2),process.env);
+  const {port,visibleOrigin}=launchOptions(process.argv.slice(2),process.env);
   if(!daemon||!root)throw Error('Explicit local preview configuration required');
-  const preview=await openPreview({daemon,root,assets:path.resolve(__dirname,'../../../ui/webview/dist'),port,locale:process.env.LITSHOP_PREVIEW_LOCALE==='en-US'?'en-US':'zh-CN'});
+  const preview=await openPreview({daemon,root,assets:path.resolve(__dirname,'../../../ui/webview/dist'),port,visibleOrigin,diagnostics:process.env.LITSHOP_PREVIEW_DIAGNOSTICS==='1',locale:process.env.LITSHOP_PREVIEW_LOCALE==='en-US'?'en-US':'zh-CN'});
   process.stdout.write(`Litshop read-only development preview: http://127.0.0.1:${preview.port}\n`);
   const stop=()=>{void preview.close().then(()=>process.exit(0),()=>process.exit(1));};process.once('SIGINT',stop);process.once('SIGTERM',stop);
 }
