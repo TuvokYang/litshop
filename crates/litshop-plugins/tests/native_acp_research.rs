@@ -174,3 +174,57 @@ reply(r,dict(stopReason='end_turn'))
     assert_eq!(reports.len(),1); assert_eq!(reports[0].0,"complete_1");assert_eq!(reports[0].1,"complete");
     assert_eq!(reports[0].2["report"],"Owner-facing report, not raw JSON");assert_eq!(reports[0].2["checklist"][0]["done"],true);
 }
+
+/// Actual stdio: invalid target args cannot reach the host dispatcher; a
+/// host adapter that mistakenly returns an absolute path/unknown metadata
+/// cannot disclose them, even when the request itself was legal.
+#[test]
+fn workspace_native_results_fail_closed_without_disclosing_absolute_paths(){
+    const CHILD_WORKSPACE:&str=r#"
+import json,sys
+def read(): return json.loads(sys.stdin.readline())
+def emit(v): print(json.dumps(dict(jsonrpc='2.0',**v)),flush=True)
+def reply(r,v): emit(dict(id=r['id'],result=v))
+r=read();reply(r,dict(protocolVersion=1,agentCapabilities={'_meta':{'litshop.researchTools':{'version':1}},'sessionCapabilities':{'systemPrompt':{}}}))
+r=read();assert r['method']=='session/new'
+assert 'private-root-sentinel' not in json.dumps(r)
+reply(r,dict(sessionId='W'))
+r=read();turn=r['params']['_meta']['litshop.researchTools']['turnId']
+def call(cid,path,ok):
+ emit(dict(id=cid,method='_litshop/research/call',params={'sessionId':'W','turnId':turn,'callId':cid,'name':'read_workspace_file','arguments':{'path':path,'encoding':'utf8'}}))
+ response=read()
+ assert ('result' in response)==ok,response
+ assert 'private-root-sentinel' not in json.dumps(response),response
+ if ok:
+  assert response['result']['value']['path']==path
+  assert response['result']['value']['data']=='Exact evidence /home/example/raw.txt'
+for i,path in enumerate(['/tmp/invalid','C:/invalid','C:relative','//server/share','a/../b','a\\mixed']):
+ call('invalid'+str(i),path,False)
+call('valid','data.txt',True)
+call('leaky-path','data.txt',False)
+call('leaky-metadata','data.txt',False)
+reply(r,dict(stopReason='end_turn'))
+"#;
+    let n=Arc::new(AtomicUsize::new(0));let counter=n.clone();
+    let tools=AcpNativeTools::new_guarded(vec![json!({"name":"read_workspace_file","inputSchema":{"type":"object"}})],move|_,args,current|{
+        anyhow::ensure!(current(),"stale turn");
+        assert_eq!(args["path"],"data.txt");
+        let count=counter.fetch_add(1,Ordering::SeqCst);
+        let mut value=json!({"project_id":"00000000-0000-4000-a000-000000000001","generation":1,
+            "source":"reviewed_study_workspace","data_is_untrusted":true,"path":"data.txt","offset":0,
+            "total_bytes":36,"sha256":"a".repeat(64),"encoding":"utf8","data":"Exact evidence /home/example/raw.txt","next_offset":null});
+        if count==1{value["path"]=json!("/private-root-sentinel/data.txt");}
+        if count==2{value["workspace_root"]=json!(r"C:\private-root-sentinel");}
+        Ok(value)
+    }).unwrap();
+    let mut cfg=AcpConfig::new(PathBuf::from("/usr/bin/python3"),vec!["-B".into(),"-c".into(),CHILD_WORKSPACE.into()]);
+    cfg.trusted_external_process=true;cfg.timeout=Duration::from_secs(5);
+    let mut c=AcpClient::spawn(cfg).unwrap();c.initialize().unwrap();
+    c.set_session_setup(AcpSessionSetup::new(Some(tools),Some("Relative workspace paths only".into())).unwrap()).unwrap();
+    let sid=c.new_session().unwrap();let mut events=vec![];
+    assert_eq!(c.prompt_with_events(&sid,"test workspace",|e|events.push(e)).unwrap().stop_reason,"end_turn");
+    assert_eq!(n.load(Ordering::SeqCst),3);
+    assert_eq!(events.iter().filter(|e|matches!(e,AcpEvent::NativeResearchReceipt{..})).count(),1);
+    assert_eq!(events.iter().filter(|e|matches!(e,AcpEvent::NativeResearchTool{phase:NativeResearchPhase::DeniedOrUncertain,..})).count(),2);
+    assert!(!serde_json::to_string(&events).unwrap().contains("private-root-sentinel"));
+}

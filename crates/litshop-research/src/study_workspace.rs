@@ -26,45 +26,7 @@ pub struct RelativePath(String);
 impl RelativePath {
     pub fn new(value: impl Into<String>) -> Result<Self> {
         let value = value.into();
-        ensure!(
-            !value.is_empty() && value.len() <= 1024,
-            "invalid workspace path length"
-        );
-        ensure!(
-            !value.contains(['\\', ':', '\0']) && !value.chars().any(char::is_control),
-            "invalid workspace path characters"
-        );
-        let parts: Vec<_> = value.split('/').collect();
-        ensure!(parts.len() <= 32, "workspace path depth exceeded");
-        for part in parts {
-            ensure!(
-                !part.is_empty()
-                    && part.len() <= 255
-                    && part != "."
-                    && part != ".."
-                    && !part.ends_with([' ', '.'])
-                    && !part.eq_ignore_ascii_case(CONTROL),
-                "invalid or reserved workspace path component"
-            );
-            // Portable document names: avoid Win32 reserved devices and characters.
-            ensure!(
-                !part.contains(['<', '>', '"', '|', '?', '*']),
-                "invalid workspace filename"
-            );
-            let stem = part.split('.').next().unwrap_or("").to_ascii_uppercase();
-            ensure!(
-                !matches!(
-                    stem.as_str(),
-                    "CON" | "PRN" | "AUX" | "NUL" | "CONIN$" | "CONOUT$"
-                ) && !["COM", "LPT"]
-                    .iter()
-                    .any(|p| stem.strip_prefix(p).is_some_and(|s| matches!(
-                        s,
-                        "1" | "2" | "3" | "4" | "5" | "6" | "7" | "8" | "9" | "¹" | "²" | "³"
-                    ))),
-                "reserved workspace filename"
-            );
-        }
+        litshop_plugins::validate_workspace_relative_path(&value)?;
         Ok(Self(value))
     }
     pub fn as_str(&self) -> &str {

@@ -475,8 +475,7 @@ impl WorkspaceArtifactReceipt {
         let generation=value["generation"].as_u64().filter(|g|*g>0)?;
         let receipt_id=canonical_uuid(&r["id"])?;
         let path=r["target"].as_str()?;
-        if path.is_empty()||path.len()>1024||path.contains(['\\',':','\0'])||path.chars().any(char::is_control)
-            ||path.split('/').any(|p|p.is_empty()||p=="."||p==".."||p.eq_ignore_ascii_case(".litshop-workspace")){return None;}
+        crate::validate_workspace_relative_path(path).ok()?;
         let sha256=digest(&r["after_sha256"])?;
         let before_sha256=if r["before_sha256"].is_null(){None}else{Some(digest(&r["before_sha256"])?)};
         if (kind==WorkspaceArtifactKind::Replace)!=before_sha256.is_some(){return None;}
@@ -1022,7 +1021,12 @@ impl AcpClient {
                     name:name.into(),id:call_id.into(),arguments:args.clone()
                 })).transpose()?;
                 let tool_guard=if let Some(p)=permit.clone(){let g=grant_current.clone();Arc::new(move||p.guard_current()&&g()) as OwnedTurnGuard}else{grant_current.clone()};
-                let result=(native.dispatch)(name,args,tool_guard);
+                let result=(native.dispatch)(name,args,tool_guard).and_then(|value|{
+                    if crate::workspace_wire::is_workspace_tool(name){
+                        crate::workspace_wire::validate_result(name,args,&value)?;
+                    }
+                    Ok(value)
+                });
                 // A genuinely published local edit must still close the old
                 // generation, even if the logical attempt was just cancelled.
                 if let Ok(value)=&result{if let Some(r)=crate::reference_wire::terminal_receipt(name,args,value){self.reference_terminal=Some(r);}}
