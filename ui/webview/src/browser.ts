@@ -4,7 +4,7 @@ import {LibraryView} from './library-view.js';
 import {matchLibraryIntent,type LibrarySnapshot,type LibraryIntent,type LibraryItemSummary} from './library-contracts.js';
 import {ResearchView} from './research-view.js';
 import type {CommandEnvelope,ResearchSnapshot} from './contracts.js';
-import {BrowserReadHost,type BrowserCapabilities,type LibraryPage,type ProjectPage,type ResearchProject} from './browser-host.js';
+import {BrowserReadHost,previewErrorCategory,type BrowserCapabilities,type LibraryPage,type ProjectPage,type ResearchProject} from './browser-host.js';
 type Mode='library'|'research';
 const el=<K extends keyof HTMLElementTagNameMap>(tag:K,cls='',text?:string)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n};
 const button=(text:string,action:()=>void,cls='')=>{const b=el('button',cls,text);b.type='button';b.onclick=action;return b};
@@ -38,7 +38,7 @@ class BrowserWorkbench{
  private resetError(){this.status.hidden=true;this.status.textContent=''}
  private async work(operation:(signal:AbortSignal,controller:AbortController)=>Promise<void>){
   this.active?.abort();const c=new AbortController();this.active=c;this.resetError();
-  try{await operation(c.signal,c)}catch{if(this.current(c))this.showError()}
+  try{await operation(c.signal,c)}catch(error){if(this.current(c)){console.warn('[litshop-preview]',previewErrorCategory(error));this.showError()}}
  }
  async switchMode(mode:Mode){
   const previous=this.mode;

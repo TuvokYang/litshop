@@ -11,18 +11,23 @@ const record=(x:unknown):x is Record<string,unknown>=>!!x&&typeof x==='object'&&
 const text=(x:unknown):x is string=>typeof x==='string'&&x.length<=8192&&!x.includes('\0');
 const uuid=(x:unknown):x is string=>typeof x==='string'&&/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(x)&&x!=='00000000-0000-0000-0000-000000000000';
 const positiveInt=(x:unknown):x is number=>typeof x==='number'&&Number.isSafeInteger(x)&&x>0;
-function demand(ok:unknown):asserts ok {if(!ok)throw new Error('Invalid backend projection')}
+type PreviewErrorCode='transport'|'http-stale'|'http-unavailable'|'projection'|'too-large'|'invalid-json';
+class PreviewError extends Error {constructor(readonly code:PreviewErrorCode){super(code)}}
+export function previewErrorCategory(error:unknown):PreviewErrorCode|'unexpected'{return error instanceof PreviewError?error.code:'unexpected'}
+function demand(ok:unknown):asserts ok {if(!ok)throw new PreviewError('projection')}
 export class BrowserReadHost {
- constructor(private readonly transport:typeof fetch=fetch){}
+ // Window.fetch requires the Window receiver in Chromium. Never capture it
+ // as an unbound instance method (Illegal invocation before any HTTP request).
+ constructor(private readonly transport:typeof fetch=(input,init)=>globalThis.fetch(input,init)){}
  private async request(route:Route,body?:Record<string,string|number>,signal?:AbortSignal):Promise<unknown>{
   const timeout=AbortSignal.timeout(20_000);const combined=signal?AbortSignal.any([signal,timeout]):timeout;
-  const response=await this.transport('/api/preview/'+route,{method:body?'POST':'GET',headers:body?{'Content-Type':'application/json',Accept:'application/json','X-Litshop-Preview':'1'}:{Accept:'application/json','X-Litshop-Preview':'1'},...(body?{body:JSON.stringify(body)}:{}),signal:combined,credentials:'omit',cache:'no-store',redirect:'error'});
-  if(!response.ok)throw new Error(response.status===409?'Stale preview selection':'Backend unavailable');
+  let response:Response;try{response=await this.transport('/api/preview/'+route,{method:body?'POST':'GET',headers:body?{'Content-Type':'application/json',Accept:'application/json','X-Litshop-Preview':'1'}:{Accept:'application/json','X-Litshop-Preview':'1'},...(body?{body:JSON.stringify(body)}:{}),signal:combined,credentials:'omit',cache:'no-store',redirect:'error'})}catch{throw new PreviewError('transport')}
+  if(!response.ok)throw new PreviewError(response.status===409?'http-stale':'http-unavailable');
   demand(response.headers.get('Content-Type')?.toLowerCase().startsWith('application/json'));
   // Streaming bound even where a Content-Length is absent or untrusted.
   demand(response.body);const reader=response.body.getReader();const chunks:Uint8Array[]=[];let count=0;
-  try{for(;;){const {done,value}=await reader.read();if(done)break;if(!value)continue;count+=value.byteLength;if(count>1024*1024){await reader.cancel();throw new Error('Backend projection too large')}chunks.push(value)}}finally{reader.releaseLock()}
-  const bytes=new Uint8Array(count);let offset=0;for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.length}return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes));
+  try{for(;;){const {done,value}=await reader.read();if(done)break;if(!value)continue;count+=value.byteLength;if(count>1024*1024){await reader.cancel();throw new PreviewError('too-large')}chunks.push(value)}}finally{reader.releaseLock()}
+  const bytes=new Uint8Array(count);let offset=0;for(const chunk of chunks){bytes.set(chunk,offset);offset+=chunk.length}try{return JSON.parse(new TextDecoder('utf-8',{fatal:true}).decode(bytes))}catch{throw new PreviewError('invalid-json')}
  }
  async capabilities(signal?:AbortSignal):Promise<BrowserCapabilities>{
   const value=await this.request('capabilities',undefined,signal);demand(record(value)&&value.version===1&&value.readOnly===true&&value.library===true&&typeof value.researchProgress==='boolean');return {version:1,readOnly:true,library:true,researchProgress:value.researchProgress};
