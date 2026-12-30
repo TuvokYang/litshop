@@ -616,7 +616,7 @@ impl Workbench {
         for (i,(label,entries)) in [
             (crate::i18n::text("text.file"),vec![(crate::i18n::text("text.new-literature-item"),0u8),(crate::i18n::text("text.import-literature-package"),1),(crate::i18n::text("text.export-literature-package"),2),(crate::i18n::text("text.import-from-zotero"),3),(crate::i18n::text("text.library-configuration"),4)]),
             (crate::i18n::text("text.edit"),vec![(crate::i18n::text("text.find"),5),(crate::i18n::text("text.advanced-search"),6),(crate::i18n::text("text.batch-edit"),7),(crate::i18n::text("duplicate.finder"),25),(crate::i18n::text("text.settings"),8)]),
-            (crate::i18n::text("text.view"),vec![(crate::i18n::text("text.library"),9),(crate::i18n::text("text.toggle-inspector"),10),(crate::i18n::text("text.more-default-columns"),11),(crate::i18n::text("text.toggle-reader-navigation"),12)]),
+            (crate::i18n::text("text.view"),vec![(crate::i18n::text("text.library"),9),(crate::i18n::text("result.title"),26),(crate::i18n::text("text.toggle-inspector"),10),(crate::i18n::text("text.more-default-columns"),11),(crate::i18n::text("text.toggle-reader-navigation"),12)]),
             (crate::i18n::text("text.tools"),vec![(crate::i18n::text("text.synchronization"),13),(crate::i18n::text("text.backup-and-recovery"),14),(crate::i18n::text("text.plugins"),15),(crate::i18n::text("text.mcp-authorization"),16),(crate::i18n::text("outmcp.connections"),24),(crate::i18n::text("text.citations"),17),(crate::i18n::text("text.literature-capture"),18),(crate::i18n::text("workspace.research"),22),(crate::i18n::text("agent.floating"),23),(crate::i18n::text("agent.config"),19),(crate::i18n::text("text.advanced-operations"),20)]),
             (crate::i18n::text("text.help"),vec![(crate::i18n::text("text.about-litshop"),21)]),
         ].into_iter().enumerate() {
@@ -652,6 +652,7 @@ impl Workbench {
                                 20=>this.open_operation(OperationKind::Advanced,window,cx),
                                 24=>crate::mcp_manager_ui::open_for(window,cx),
                                 25=>this.open_duplicate_finder(window,cx),
+                                26=>this.open_research_results(window,cx),
                                 _=>{MessageDialog::new().set_title("litshop").set_description("litshop").show();Ok(())},
                             };
                             if let Err(e)=result{this.report(Err(e),"");}

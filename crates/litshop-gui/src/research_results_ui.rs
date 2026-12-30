@@ -1,0 +1,1358 @@
+//! Owner-owned research result dialog. The Workbench retains sole library
+//! writer authority; all archive staging, commits and verification are jobs.
+use super::*;
+use crate::owned_dialog::{self, DialogOwner, DialogSpec};
+use gpui_component::{
+    Disableable, Sizable,
+    button::Button,
+    menu::{DropdownMenu, PopupMenuItem},
+};
+use litshop_research::{
+    research_result::{ArchiveContents, MAX_RESULT_FILE_BYTES, ResultFileRole},
+    research_result_controller::{
+        ArchiveLifetime, ArchiveProject, ArchiveReview, ArchiveSelection,
+    },
+    research_result_service::{
+        self as service, ArchiveCommitOutcome, ArchiveConfirmation, ResultPage, ResultRestorePlan,
+        ResultSelection,
+    },
+    study_project::{ReferenceStatus, default_project_base, list_project_paths},
+    study_workspace::{EntryKind, WorkspaceList},
+};
+
+const RESULT_PAGE: usize = 48;
+const REFERENCE_PAGE: usize = 24;
+fn label(key: &str) -> &'static str {
+    i18n::text(key)
+}
+fn role_key(role: ResultFileRole) -> &'static str {
+    match role {
+        ResultFileRole::FinalReport => "result.role.report",
+        ResultFileRole::Source => "result.role.source",
+        ResultFileRole::Script => "result.role.script",
+        ResultFileRole::DependencyManifest => "result.role.dependencies",
+        ResultFileRole::Input => "result.role.input",
+        ResultFileRole::Output => "result.role.output",
+        ResultFileRole::Evidence => "result.role.evidence",
+    }
+}
+const ROLES: [ResultFileRole; 7] = [
+    ResultFileRole::FinalReport,
+    ResultFileRole::Source,
+    ResultFileRole::Script,
+    ResultFileRole::DependencyManifest,
+    ResultFileRole::Input,
+    ResultFileRole::Output,
+    ResultFileRole::Evidence,
+];
+fn safe(s: &str) -> String {
+    s.chars()
+        .map(|c| {
+            if c.is_control() || matches!(c,'\u{202a}'..='\u{202e}'|'\u{2066}'..='\u{2069}') {
+                '�'
+            } else {
+                c
+            }
+        })
+        .collect()
+}
+fn small(id: impl Into<ElementId>, key: &str, enabled: bool) -> Button {
+    Button::new(id)
+        .small()
+        .label(i18n::compact(key))
+        .disabled(!enabled)
+}
+fn field(name: &str, value: impl Into<SharedString>) -> Div {
+    let value: SharedString = value.into();
+    div()
+        .flex()
+        .flex_col()
+        .gap_1()
+        .child(div().text_xs().text_color(rgb(MUTED)).child(label(name)))
+        .child(div().text_sm().child(value))
+}
+#[derive(Clone)]
+struct ProjectChoice {
+    root: PathBuf,
+    id: String,
+    generation: u64,
+    schedule_revision: u64,
+    title: String,
+    tasks: usize,
+    todos: usize,
+}
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Screen {
+    Projects,
+    Files,
+    Review,
+    Results,
+    Detail,
+}
+enum Reply {
+    Projects(Vec<ProjectChoice>, usize),
+    Opened(ArchiveProject, WorkspaceList),
+    Folder(Option<String>, WorkspaceList),
+    Review(ArchiveReview),
+    Preview(ArchiveReview, String, Result<Vec<u8>>),
+    Committed(ArchiveCommitOutcome),
+    Results(usize, ResultPage),
+    Detail(ResultSelection),
+    Plan(ResultRestorePlan),
+}
+struct Pending {
+    writer: bool,
+    rx: mpsc::Receiver<std::result::Result<Reply, String>>,
+}
+struct Dialog {
+    owner: DialogOwner<Workbench>,
+    library: PathBuf,
+    lifetime: ArchiveLifetime,
+    publishing: Arc<AtomicBool>,
+    pending: Option<Pending>,
+    screen: Screen,
+    error: Option<String>,
+    projects: Vec<ProjectChoice>,
+    unavailable: usize,
+    project: Option<ArchiveProject>,
+    dir: Option<String>,
+    files: Option<WorkspaceList>,
+    selection: ArchiveSelection,
+    review: Option<ArchiveReview>,
+    preview: Option<(String, String)>,
+    reference_page: usize,
+    results: Option<ResultPage>,
+    result_offset: usize,
+    detail: Option<ResultSelection>,
+    plan: Option<ResultRestorePlan>,
+}
+impl Dialog {
+    fn new(
+        owner: DialogOwner<Workbench>,
+        library: PathBuf,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Self {
+        let publishing = Arc::new(AtomicBool::new(false));
+        let active = publishing.clone();
+        // Never dismiss a possible publication after the durable rename.
+        window.on_window_should_close(cx, move |_, _| !active.load(Ordering::Acquire));
+        let timer = cx.background_executor().clone();
+        cx.spawn(async move |weak, cx| {
+            loop {
+                timer.timer(Duration::from_millis(90)).await;
+                if weak.update(cx, |this, cx| this.poll(cx)).is_err() {
+                    break;
+                }
+            }
+        })
+        .detach();
+        let mut this = Self {
+            owner,
+            library,
+            lifetime: Default::default(),
+            publishing,
+            pending: None,
+            screen: Screen::Projects,
+            error: None,
+            projects: vec![],
+            unavailable: 0,
+            project: None,
+            dir: None,
+            files: None,
+            selection: Default::default(),
+            review: None,
+            preview: None,
+            reference_page: 0,
+            results: None,
+            result_offset: 0,
+            detail: None,
+            plan: None,
+        };
+        this.discover(cx);
+        this
+    }
+    fn busy(&self) -> bool {
+        self.pending.is_some()
+    }
+    fn fail(&mut self, e: impl std::fmt::Display, cx: &mut Context<Self>) {
+        self.error = Some(format!("{e}"));
+        cx.notify()
+    }
+    fn background(
+        &mut self,
+        name: &str,
+        work: impl FnOnce() -> Result<Reply> + Send + 'static,
+        cx: &mut Context<Self>,
+    ) {
+        if self.busy() {
+            return;
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        match std::thread::Builder::new()
+            .name(name.into())
+            .spawn(move || {
+                let _ = tx.send(work().map_err(|e| format!("{e:#}")));
+            }) {
+            Ok(_) => {
+                self.pending = Some(Pending { writer: false, rx });
+                self.error = None;
+                cx.notify();
+            }
+            Err(e) => self.fail(e, cx),
+        }
+    }
+    fn writer(
+        &mut self,
+        key: &str,
+        work: impl FnOnce(&mut Library, jobs::Control) -> Result<(Reply, jobs::Outcome)>
+        + Send
+        + 'static,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if self.busy() {
+            return false;
+        }
+        let (tx, rx) = mpsc::sync_channel(1);
+        let library = self.library.clone();
+        let job = label(key);
+        let launched = self.owner.update_entity(cx, move |parent, cx| {
+            anyhow::ensure!(
+                parent.library.as_ref().is_some_and(|l| l.root() == library),
+                "Archive library changed or writer unavailable"
+            );
+            parent.start_job(
+                job,
+                true,
+                move |lib, control| match work(lib, control) {
+                    Ok((reply, outcome)) => {
+                        let _ = tx.send(Ok(reply));
+                        Ok(outcome)
+                    }
+                    Err(e) => {
+                        let _ = tx.send(Err(format!("{e:#}")));
+                        Err(e)
+                    }
+                },
+                cx,
+            )
+        });
+        match launched {
+            Ok(Ok(())) => {
+                self.pending = Some(Pending { writer: true, rx });
+                self.error = None;
+                cx.notify();
+                true
+            }
+            Ok(Err(e)) | Err(e) => {
+                self.fail(e, cx);
+                false
+            }
+        }
+    }
+    fn discard_review(&mut self) {
+        self.preview = None;
+        if let Some(old) = self.review.take() {
+            // Staging cleanup can perform disk I/O.
+            let _ = std::thread::Builder::new()
+                .name("discard-result-stage".into())
+                .spawn(move || drop(old));
+        }
+    }
+    fn discover(&mut self, cx: &mut Context<Self>) {
+        if self.busy() {
+            return;
+        }
+        self.discard_review();
+        self.screen = Screen::Projects;
+        self.project = None;
+        self.files = None;
+        self.selection = Default::default();
+        self.projects.clear();
+        self.unavailable = 0;
+        self.detail = None;
+        self.plan = None;
+        let root = self.library.clone();
+        let guard = self.lifetime.guard();
+        self.background(
+            "result-discovery",
+            move || {
+                let base = default_project_base()?;
+                let mut rows = Vec::new();
+                let mut unavailable = 0;
+                for path in list_project_paths(&base, &root)? {
+                    anyhow::ensure!(guard.current(), "Archive dialog closed");
+                    match ArchiveProject::inspect(&root, &path, &guard) {
+                        Ok(p) => rows.push(ProjectChoice {
+                            root: p.project_root,
+                            id: p.snapshot.id,
+                            generation: p.snapshot.generation,
+                            schedule_revision: p.dashboard.schedule.revision,
+                            title: p.snapshot.name,
+                            tasks: p.dashboard.task_progress().1,
+                            todos: p.dashboard.todo_progress(None).1,
+                        }),
+                        Err(_) => unavailable += 1,
+                    }
+                }
+                rows.sort_by(|a, b| a.title.cmp(&b.title).then(a.id.cmp(&b.id)));
+                Ok(Reply::Projects(rows, unavailable))
+            },
+            cx,
+        );
+    }
+    fn open_project(&mut self, row: ProjectChoice, cx: &mut Context<Self>) {
+        if self.busy()
+            || self.screen != Screen::Projects
+            || !self.projects.iter().any(|p| {
+                p.id == row.id
+                    && p.generation == row.generation
+                    && p.schedule_revision == row.schedule_revision
+                    && p.root == row.root
+            })
+        {
+            return;
+        }
+        let root = self.library.clone();
+        let guard = self.lifetime.guard();
+        self.background(
+            "result-project",
+            move || {
+                let p = ArchiveProject::inspect(&root, &row.root, &guard)?;
+                anyhow::ensure!(
+                    p.snapshot.id == row.id
+                        && p.snapshot.generation == row.generation
+                        && p.dashboard.schedule.revision == row.schedule_revision,
+                    "Research changed; refresh"
+                );
+                let files = p.list(None, None, true, &guard)?;
+                Ok(Reply::Opened(p, files))
+            },
+            cx,
+        );
+    }
+    fn folder(&mut self, dir: Option<String>, after: Option<String>, cx: &mut Context<Self>) {
+        if self.screen != Screen::Files || self.busy() {
+            return;
+        }
+        let Some(p) = self.project.clone() else {
+            return;
+        };
+        let guard = self.lifetime.guard();
+        self.background(
+            "result-folder",
+            move || {
+                let files = p.list(dir.as_deref(), after.as_deref(), true, &guard)?;
+                Ok(Reply::Folder(dir, files))
+            },
+            cx,
+        );
+    }
+    fn choose(&mut self, path: String, role: ResultFileRole, cx: &mut Context<Self>) {
+        if self.screen != Screen::Files || self.busy() {
+            return;
+        }
+        let Some(page) = &self.files else { return };
+        match self.selection.select(page, &path, role) {
+            Ok(()) => {
+                self.error = None;
+                cx.notify()
+            }
+            Err(e) => self.fail(e, cx),
+        }
+    }
+    fn prepare(&mut self, cx: &mut Context<Self>) {
+        if self.busy() || self.screen != Screen::Files {
+            return;
+        }
+        let Some(project) = self.project.clone() else {
+            return;
+        };
+        let request = match self.selection.request(&project.snapshot.name) {
+            Ok(r) => r,
+            Err(e) => {
+                self.fail(e, cx);
+                return;
+            }
+        };
+        let guard = self.lifetime.guard();
+        self.writer(
+            "result.preparing",
+            move |lib, control| {
+                let stage =
+                    project.prepare(lib, request, true, &guard, &|| !control.cancelled())?;
+                Ok((
+                    Reply::Review(stage),
+                    jobs::Outcome::message(label("result.review")),
+                ))
+            },
+            cx,
+        );
+    }
+    fn preview_file(&mut self, path: String, cx: &mut Context<Self>) {
+        if self.screen != Screen::Review || self.busy() {
+            return;
+        }
+        let Some(stage) = self.review.take() else {
+            return;
+        };
+        self.preview = None;
+        self.background(
+            "result-preview",
+            move || {
+                let bytes = stage.preview_file(&path, true, &|| true);
+                Ok(Reply::Preview(stage, path, bytes))
+            },
+            cx,
+        );
+        if !self.busy() {
+            self.screen = Screen::Files;
+        }
+    }
+    fn confirm(&mut self, expected: ArchiveConfirmation, cx: &mut Context<Self>) {
+        if self.busy() || self.screen != Screen::Review {
+            return;
+        }
+        let Some(stage) = self.review.take() else {
+            return;
+        };
+        if stage.view().preview.unit_id != expected.candidate_unit_id
+            || stage.view().review_sha256 != expected.review_sha256
+        {
+            self.fail("Archive review changed", cx);
+            return;
+        }
+        self.publishing.store(true, Ordering::Release);
+        if !self.writer(
+            "result.publishing",
+            move |lib, control| {
+                let receipt = stage.confirm(lib, expected, &|| !control.cancelled())?;
+                let outcome = match &receipt {
+                    ArchiveCommitOutcome::Published { selection } => jobs::Outcome::select(
+                        label("result.published"),
+                        selection.selected_unit_id.clone(),
+                    ),
+                    ArchiveCommitOutcome::Denied { .. } => {
+                        jobs::Outcome::message(label("result.cancelled"))
+                    }
+                    ArchiveCommitOutcome::NeedsInspection {
+                        candidate_unit_id, ..
+                    } => jobs::Outcome::message(format!(
+                        "{}: {}",
+                        label("result.inspection"),
+                        candidate_unit_id
+                    )),
+                };
+                Ok((Reply::Committed(receipt), outcome))
+            },
+            cx,
+        ) {
+            self.publishing.store(false, Ordering::Release);
+            self.screen = Screen::Files;
+        }
+    }
+    fn list_results(&mut self, offset: usize, cx: &mut Context<Self>) {
+        if self.busy() {
+            return;
+        }
+        self.discard_review();
+        self.screen = Screen::Results;
+        self.detail = None;
+        self.plan = None;
+        self.results = None;
+        let guard = self.lifetime.guard();
+        self.writer(
+            "result.loading",
+            move |lib, control| {
+                let page = service::list_results(lib, None, offset, RESULT_PAGE, &|| {
+                    guard.current() && !control.cancelled()
+                })?;
+                Ok((
+                    Reply::Results(offset, page),
+                    jobs::Outcome::message(label("result.title")),
+                ))
+            },
+            cx,
+        );
+    }
+    fn select_result(&mut self, id: String, revision: u64, cx: &mut Context<Self>) {
+        if self.busy()
+            || self.screen != Screen::Results
+            || !self.results.as_ref().is_some_and(|p| {
+                p.items
+                    .iter()
+                    .any(|r| r.unit_id == id && r.revision == revision)
+            })
+        {
+            return;
+        }
+        let guard = self.lifetime.guard();
+        self.writer(
+            "result.verifying",
+            move |lib, control| {
+                let selection = service::select_result(lib, &id, true, &|| {
+                    guard.current() && !control.cancelled()
+                })?;
+                anyhow::ensure!(
+                    selection.summary.revision == revision,
+                    "Archive changed; refresh"
+                );
+                let outcome = jobs::Outcome::select(label("result.verified"), id.clone());
+                Ok((Reply::Detail(selection), outcome))
+            },
+            cx,
+        );
+    }
+    fn restore_plan(&mut self, cx: &mut Context<Self>) {
+        if self.busy() || self.screen != Screen::Detail {
+            return;
+        }
+        let Some(d) = self.detail.as_ref() else {
+            return;
+        };
+        let id = d.selected_unit_id.clone();
+        let rev = d.summary.revision;
+        let digest = d.summary.review_sha256.clone();
+        let guard = self.lifetime.guard();
+        self.writer(
+            "result.verifying",
+            move |lib, control| {
+                let plan = service::plan_restore(lib, &id, true, &|| {
+                    guard.current() && !control.cancelled()
+                })?;
+                anyhow::ensure!(
+                    plan.result_revision == rev && plan.review_sha256 == digest,
+                    "Archive changed; refresh"
+                );
+                Ok((
+                    Reply::Plan(plan),
+                    jobs::Outcome::message(label("result.plan")),
+                ))
+            },
+            cx,
+        );
+    }
+    fn open_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        if self.busy() || self.screen != Screen::Detail {
+            return;
+        }
+        let Some(detail) = &self.detail else { return };
+        let id = detail.selected_unit_id.clone();
+        let rev = detail.summary.revision;
+        let result = self
+            .owner
+            .update(cx, move |parent, window, cx| -> Result<()> {
+                anyhow::ensure!(
+                    parent.selected.as_deref() == Some(&id)
+                        && parent
+                            .item
+                            .as_ref()
+                            .is_some_and(|i| i.id == id && i.revision == rev),
+                    "Archive selection changed; refresh"
+                );
+                parent.show_workspace(WorkbenchMode::Library, window, cx);
+                cx.notify();
+                Ok(())
+            });
+        match result {
+            Ok(Ok(())) => window.remove_window(),
+            Ok(Err(e)) | Err(e) => self.fail(e, cx),
+        }
+    }
+    fn poll(&mut self, cx: &mut Context<Self>) {
+        let Some(pending) = &self.pending else { return };
+        // The private result channel may arrive before the sole writer has
+        // been returned and Workbench refreshed the authoritative projection.
+        if pending.writer
+            && self
+                .owner
+                .weak_entity()
+                .upgrade()
+                .is_some_and(|o| o.read(cx).job.is_some())
+        {
+            return;
+        }
+        let received = match pending.rx.try_recv() {
+            Ok(r) => r,
+            Err(mpsc::TryRecvError::Empty) => return,
+            Err(mpsc::TryRecvError::Disconnected) => Err("Archive worker closed".into()),
+        };
+        self.pending = None;
+        self.publishing.store(false, Ordering::Release);
+        if !self.owner.is_current(cx) {
+            return;
+        }
+        self.error = None;
+        match received {
+            Ok(Reply::Projects(rows, n)) => {
+                self.projects = rows;
+                self.unavailable = n;
+                self.screen = Screen::Projects;
+            }
+            Ok(Reply::Opened(p, page)) => {
+                self.project = Some(p);
+                self.files = Some(page);
+                self.selection = Default::default();
+                self.dir = None;
+                self.screen = Screen::Files;
+            }
+            Ok(Reply::Folder(dir, page)) => {
+                self.dir = dir;
+                self.files = Some(page);
+            }
+            Ok(Reply::Review(stage)) => {
+                self.reference_page = 0;
+                self.preview = None;
+                self.review = Some(stage);
+                self.screen = Screen::Review;
+            }
+            Ok(Reply::Preview(stage, path, bytes)) => {
+                self.review = Some(stage);
+                match bytes {
+                    Ok(bytes) => {
+                        self.preview = Some((
+                            path,
+                            match std::str::from_utf8(&bytes) {
+                                Ok(text) => {
+                                    let mut end = text.len().min(8192);
+                                    while !text.is_char_boundary(end) {
+                                        end -= 1;
+                                    }
+                                    format!(
+                                        "{}{}",
+                                        text[..end]
+                                            .split('\n')
+                                            .map(safe)
+                                            .collect::<Vec<_>>()
+                                            .join("\n"),
+                                        if end < text.len() { "\n…" } else { "" }
+                                    )
+                                }
+                                Err(_) => format!("{} · {} B", label("result.binary"), bytes.len()),
+                            },
+                        ));
+                    }
+                    Err(e) => self.error = Some(format!("{e:#}")),
+                }
+            }
+            Ok(Reply::Committed(ArchiveCommitOutcome::Published { selection })) => {
+                self.detail = Some(selection);
+                self.reference_page = 0;
+                self.plan = None;
+                self.screen = Screen::Detail;
+            }
+            Ok(Reply::Committed(ArchiveCommitOutcome::Denied { .. })) => {
+                self.screen = Screen::Files;
+                self.error = Some(label("result.cancelled").into());
+            }
+            Ok(Reply::Committed(ArchiveCommitOutcome::NeedsInspection {
+                candidate_unit_id,
+                expected_review_sha256,
+            })) => {
+                self.screen = Screen::Projects;
+                self.projects.clear();
+                self.project = None;
+                self.files = None;
+                self.error = Some(format!(
+                    "{}\n{}\n{}",
+                    label("result.inspection"),
+                    candidate_unit_id,
+                    expected_review_sha256
+                ));
+            }
+            Ok(Reply::Results(offset, page)) => {
+                self.results = Some(page);
+                self.result_offset = offset;
+                self.screen = Screen::Results;
+            }
+            Ok(Reply::Detail(d)) => {
+                self.detail = Some(d);
+                self.plan = None;
+                self.reference_page = 0;
+                self.screen = Screen::Detail;
+            }
+            Ok(Reply::Plan(p)) => self.plan = Some(p),
+            Err(err) => {
+                self.error = Some(err);
+                if self.screen == Screen::Review && self.review.is_none() {
+                    self.screen = Screen::Files;
+                }
+            }
+        }
+        cx.notify();
+    }
+    fn projects_view(&self, cx: &mut Context<Self>) -> Div {
+        let busy = self.busy();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(label("result.completed"))
+                    .child(
+                        small("result-refresh-projects", "result.refresh", !busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.discover(cx))),
+                    ),
+            )
+            .children(
+                self.projects
+                    .is_empty()
+                    .then(|| muted(label("result.no-projects"))),
+            )
+            .children(self.projects.iter().enumerate().map(|(n, row)| {
+                let item = row.clone();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .py_2()
+                    .child(design_system::icon("research", INK, 18.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(safe(&row.title))
+                            .child(muted(format!(
+                                "{} {} · TODO {} · {}",
+                                label("result.tasks"),
+                                row.tasks,
+                                row.todos,
+                                row.id
+                            ))),
+                    )
+                    .child(
+                        small(("result-project", n), "result.select", !busy).on_click(
+                            cx.listener(move |this, _, _, cx| this.open_project(item.clone(), cx)),
+                        ),
+                    )
+            }))
+            .children((self.unavailable > 0).then(|| {
+                muted(format!(
+                    "{} {}",
+                    label("result.ineligible"),
+                    self.unavailable
+                ))
+            }))
+    }
+    fn files_view(&self, cx: &mut Context<Self>) -> Div {
+        let Some(project) = &self.project else {
+            return div();
+        };
+        let Some(page) = &self.files else {
+            return div();
+        };
+        let busy = self.busy();
+        let parent = self
+            .dir
+            .as_ref()
+            .and_then(|s| s.rsplit_once('/').map(|(p, _)| p.to_owned()));
+        let next = page.entries.last().map(|e| e.path.clone());
+        let next_dir = self.dir.clone();
+        let can_review = self
+            .selection
+            .files()
+            .iter()
+            .any(|f| f.role == ResultFileRole::FinalReport);
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(heading(safe(&project.snapshot.name)))
+            .child(field(
+                "result.workspace",
+                crate::path_display::visible_path(&project.workspace_path),
+            ))
+            .child(muted(format!(
+                "{} · {}",
+                project.snapshot.id,
+                self.dir.as_deref().unwrap_or("/")
+            )))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        small(
+                            "result-parent-folder",
+                            "result.parent",
+                            !busy && self.dir.is_some(),
+                        )
+                        .on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.folder(parent.clone(), None, cx)
+                            }),
+                        ),
+                    )
+                    .child(
+                        small("result-first-page", "result.first", !busy).on_click(cx.listener(
+                            |this, _, _, cx| {
+                                let dir = this.dir.clone();
+                                this.folder(dir, None, cx)
+                            },
+                        )),
+                    )
+                    .child(
+                        small(
+                            "result-more-files",
+                            "result.next",
+                            !busy && page.truncated && next.is_some(),
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| {
+                            this.folder(next_dir.clone(), next.clone(), cx)
+                        })),
+                    ),
+            )
+            .children(page.entries.iter().enumerate().map(|(n, entry)| {
+                let path = entry.path.clone();
+                let selected = self
+                    .selection
+                    .files()
+                    .iter()
+                    .find(|f| f.path == entry.path)
+                    .map(|f| f.role);
+                let row = div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .py_1()
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .child(design_system::icon(
+                        if entry.kind == EntryKind::Directory {
+                            "folder"
+                        } else {
+                            "document"
+                        },
+                        INK,
+                        16.,
+                    ))
+                    .child(div().min_w_0().flex_1().text_sm().child(safe(&entry.path)));
+                if entry.kind == EntryKind::Directory {
+                    row.child(small(("result-dir", n), "result.open", !busy).on_click(
+                        cx.listener(move |this, _, _, cx| {
+                            this.folder(Some(path.clone()), None, cx)
+                        }),
+                    ))
+                } else {
+                    let size = entry.size.unwrap_or(0);
+                    let weak = cx.weak_entity();
+                    row.child(muted(format!("{} B", size))).child(
+                        Button::new(("result-role", n))
+                            .small()
+                            .label(
+                                selected
+                                    .map(role_key)
+                                    .map(label)
+                                    .unwrap_or(label("result.select")),
+                            )
+                            .disabled(busy || size == 0 || size > MAX_RESULT_FILE_BYTES as u64)
+                            .dropdown_menu(move |menu, _, _| {
+                                let mut menu = menu;
+                                for role in ROLES {
+                                    let weak = weak.clone();
+                                    let path = path.clone();
+                                    menu = menu.item(
+                                        PopupMenuItem::new(label(role_key(role))).on_click(
+                                            move |_, _, cx| {
+                                                let _ = weak.update(cx, |this, cx| {
+                                                    this.choose(path.clone(), role, cx)
+                                                });
+                                            },
+                                        ),
+                                    );
+                                }
+                                menu
+                            }),
+                    )
+                }
+            }))
+            .children((page.skipped_unsafe > 0).then(|| {
+                muted(format!(
+                    "{} {}",
+                    label("result.unsafe"),
+                    page.skipped_unsafe
+                ))
+            }))
+            .child(heading(format!(
+                "{} · {}",
+                label("result.selected"),
+                self.selection.files().len()
+            )))
+            .children(self.selection.files().iter().enumerate().map(|(n, f)| {
+                let path = f.path.clone();
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().min_w_0().text_sm().child(format!(
+                        "{} · {}",
+                        label(role_key(f.role)),
+                        safe(&f.path)
+                    )))
+                    .child(
+                        small(("result-remove", n), "result.remove", !busy).on_click(cx.listener(
+                            move |this, _, _, cx| {
+                                if !this.busy() {
+                                    this.selection.remove(&path);
+                                    cx.notify()
+                                }
+                            },
+                        )),
+                    )
+            }))
+            .child(
+                div().flex().justify_end().child(
+                    small("result-prepare", "result.review", !busy && can_review)
+                        .on_click(cx.listener(|this, _, _, cx| this.prepare(cx))),
+                ),
+            )
+    }
+    fn contents(&self, c: &ArchiveContents, preview: bool, cx: &mut Context<Self>) -> Div {
+        // Display every retained reference version, not just the latest
+        // DOI. Bound the native layout irrespective of historical depth.
+        let count = c.references.iter().map(|r| r.history.len()).sum::<usize>();
+        let page = self
+            .reference_page
+            .min(count.div_ceil(REFERENCE_PAGE).saturating_sub(1));
+        let start = page * REFERENCE_PAGE;
+        let busy = self.busy();
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(field(
+                "result.project",
+                format!("{} · v{}", c.project_id, c.project_generation),
+            ))
+            .child(field("result.workspace-id", c.workspace_id.clone()))
+            .child(muted(format!(
+                "{} {} · TODO {} · v{}",
+                label("result.tasks"),
+                c.tasks.len(),
+                c.todos.len(),
+                c.schedule_revision
+            )))
+            .child(heading(format!(
+                "{} · {} · {} {}",
+                label("result.references"),
+                c.references.len(),
+                label("result.history"),
+                count
+            )))
+            .children(
+                c.references
+                    .iter()
+                    .flat_map(|r| r.history.iter().map(move |v| (r, v)))
+                    .skip(start)
+                    .take(REFERENCE_PAGE)
+                    .map(|(r, v)| {
+                        let lit = &v.literature;
+                        let status = match v.status {
+                            ReferenceStatus::Attached => "result.ref.attached",
+                            ReferenceStatus::Missing => "result.ref.missing",
+                            ReferenceStatus::Detached => "result.ref.detached",
+                        };
+                        div()
+                            .border_b_1()
+                            .border_color(rgb(BORDER))
+                            .py_1()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(div().text_sm().child(safe(&lit.title)))
+                            .child(muted(format!(
+                                "{} · {} · v{} · {} · v{}",
+                                label(status),
+                                lit.unit_id,
+                                lit.revision,
+                                r.id,
+                                v.generation
+                            )))
+                            .children(lit.doi.as_ref().map(|d| muted(format!("DOI: {}", safe(d)))))
+                            .children(lit.url.as_ref().map(|u| muted(safe(u))))
+                    }),
+            )
+            .children((count > REFERENCE_PAGE).then(|| {
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        small("result-prev-ref", "result.previous", !busy && page > 0).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                this.reference_page = this.reference_page.saturating_sub(1);
+                                cx.notify()
+                            }),
+                        ),
+                    )
+                    .child(muted(format!(
+                        "{}/{}",
+                        page + 1,
+                        count.div_ceil(REFERENCE_PAGE)
+                    )))
+                    .child(
+                        small(
+                            "result-next-ref",
+                            "result.next",
+                            !busy && start + REFERENCE_PAGE < count,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.reference_page += 1;
+                            cx.notify()
+                        })),
+                    )
+            }))
+            .child(heading(format!(
+                "{} · {}",
+                label("result.selected"),
+                c.files.len()
+            )))
+            .children(c.files.iter().enumerate().map(|(n, f)| {
+                let path = f.path.clone();
+                div()
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .py_1()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap_2()
+                            .child(div().flex_1().min_w_0().text_sm().child(format!(
+                                "{} · {}",
+                                label(role_key(f.role)),
+                                safe(&f.path)
+                            )))
+                            .children(preview.then(|| {
+                                small(("result-preview-file", n), "result.preview", !busy).on_click(
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.preview_file(path.clone(), cx)
+                                    }),
+                                )
+                            })),
+                    )
+                    .child(muted(format!("{} B · SHA-256 {}", f.size, f.sha256)))
+            }))
+    }
+    fn review_view(&self, cx: &mut Context<Self>) -> Div {
+        let Some(stage) = &self.review else {
+            return div().child(muted(label("result.loading")));
+        };
+        let view = stage.view();
+        let confirmation = ArchiveConfirmation {
+            candidate_unit_id: view.preview.unit_id.clone(),
+            review_sha256: view.review_sha256.clone(),
+            approved: true,
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(heading(safe(&view.preview.contents.title)))
+            .child(field("result.candidate", view.preview.unit_id.clone()))
+            .child(field("result.hash", view.review_sha256.clone()))
+            .children(self.project.as_ref().map(|p| {
+                field(
+                    "result.workspace",
+                    crate::path_display::visible_path(&p.workspace_path),
+                )
+            }))
+            .child(self.contents(&view.preview.contents, true, cx))
+            .children(self.preview.as_ref().map(|(path, text)| {
+                div()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .p_2()
+                    .text_sm()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(
+                        div()
+                            .font_weight(gpui::FontWeight::SEMIBOLD)
+                            .child(safe(path)),
+                    )
+                    .child(text.clone())
+            }))
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        small("result-review-cancel", "result.cancel", !self.busy()).on_click(
+                            cx.listener(|this, _, _, cx| {
+                                if !this.busy() {
+                                    this.discard_review();
+                                    this.screen = Screen::Files;
+                                    cx.notify();
+                                }
+                            }),
+                        ),
+                    )
+                    .child(
+                        small("result-confirm", "result.confirm", !self.busy()).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                this.confirm(confirmation.clone(), cx)
+                            }),
+                        ),
+                    ),
+            )
+    }
+    fn results_view(&self, cx: &mut Context<Self>) -> Div {
+        let Some(results) = &self.results else {
+            return div().child(
+                small("result-reload", "result.refresh", !self.busy())
+                    .on_click(cx.listener(|this, _, _, cx| this.list_results(0, cx))),
+            );
+        };
+        let busy = self.busy();
+        let next = results.next_offset;
+        let prev = self.result_offset.saturating_sub(RESULT_PAGE);
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .child(format!("{} · {}", label("result.title"), results.total))
+                    .child(
+                        small("result-refresh", "result.refresh", !busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.list_results(0, cx))),
+                    ),
+            )
+            .children(
+                results
+                    .items
+                    .is_empty()
+                    .then(|| muted(label("result.empty"))),
+            )
+            .children(results.items.iter().enumerate().map(|(n, r)| {
+                let id = r.unit_id.clone();
+                let revision = r.revision;
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .py_2()
+                    .border_b_1()
+                    .border_color(rgb(BORDER))
+                    .child(design_system::icon("research", INK, 18.))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap_1()
+                            .child(safe(&r.title))
+                            .child(muted(format!(
+                                "{} · {} B · {} {}",
+                                safe(&r.report_path),
+                                r.total_bytes,
+                                label("result.files"),
+                                r.file_count
+                            ))),
+                    )
+                    .child(
+                        small(("result-record", n), "result.open", !busy).on_click(cx.listener(
+                            move |this, _, _, cx| this.select_result(id.clone(), revision, cx),
+                        )),
+                    )
+            }))
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(
+                        small(
+                            "result-prev-page",
+                            "result.previous",
+                            !busy && self.result_offset > 0,
+                        )
+                        .on_click(cx.listener(move |this, _, _, cx| this.list_results(prev, cx))),
+                    )
+                    .child(
+                        small("result-next-page", "result.next", !busy && next.is_some()).on_click(
+                            cx.listener(move |this, _, _, cx| {
+                                if let Some(next) = next {
+                                    this.list_results(next, cx)
+                                }
+                            }),
+                        ),
+                    ),
+            )
+    }
+    fn detail_view(&self, cx: &mut Context<Self>) -> Div {
+        let Some(detail) = &self.detail else {
+            return div();
+        };
+        div()
+            .flex()
+            .flex_col()
+            .gap_2()
+            .child(heading(safe(&detail.summary.title)))
+            .child(muted(format!(
+                "{} · {}",
+                label("result.verified"),
+                detail.selected_unit_id
+            )))
+            .child(field("result.hash", detail.summary.review_sha256.clone()))
+            .child(self.contents(&detail.manifest.contents, false, cx))
+            .children(self.plan.as_ref().map(|p| {
+                let mut body = div()
+                    .border_1()
+                    .border_color(rgb(BORDER))
+                    .p_2()
+                    .flex()
+                    .flex_col()
+                    .gap_1()
+                    .child(heading(label("result.plan")))
+                    .child(muted(label("result.plan-only")))
+                    .child(muted(format!(
+                        "{} · {} {}",
+                        p.original_workspace_id,
+                        label("result.files"),
+                        p.exact_archived_files.len()
+                    )));
+                if let Some(remote) = &p.preferred_remote_snapshot {
+                    body = body.child(field(
+                        "result.remote-unverified",
+                        format!(
+                            "{} · SHA-256 {}",
+                            remote.revision_id, remote.manifest_sha256
+                        ),
+                    ));
+                }
+                body
+            }))
+            .child(
+                div()
+                    .flex()
+                    .justify_end()
+                    .gap_2()
+                    .child(
+                        small("result-plan", "result.plan", !self.busy())
+                            .on_click(cx.listener(|this, _, _, cx| this.restore_plan(cx))),
+                    )
+                    .child(
+                        small("result-open-library", "result.library", !self.busy()).on_click(
+                            cx.listener(|this, _, window, cx| this.open_library(window, cx)),
+                        ),
+                    ),
+            )
+    }
+}
+impl Drop for Dialog {
+    fn drop(&mut self) {
+        self.lifetime.cancel();
+        self.discard_review();
+    }
+}
+impl Render for Dialog {
+    fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        let busy = self.busy();
+        let can_close = !self.publishing.load(Ordering::Acquire);
+        let main = match self.screen {
+            Screen::Projects => self.projects_view(cx),
+            Screen::Files => self.files_view(cx),
+            Screen::Review => self.review_view(cx),
+            Screen::Results => self.results_view(cx),
+            Screen::Detail => self.detail_view(cx),
+        };
+        div()
+            .size_full()
+            .bg(rgb(BG))
+            .text_color(rgb(INK))
+            .flex()
+            .flex_col()
+            .p_3()
+            .gap_2()
+            .child(
+                div()
+                    .flex()
+                    .items_center()
+                    .gap_2()
+                    .child(div().flex_1().child(heading(label("result.title"))))
+                    .child(
+                        small("result-tab-archive", "result.archive", !busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.discover(cx))),
+                    )
+                    .child(
+                        small("result-tab-library", "result.title", !busy)
+                            .on_click(cx.listener(|this, _, _, cx| this.list_results(0, cx))),
+                    ),
+            )
+            .children(busy.then(|| {
+                muted(label(if can_close {
+                    "result.loading"
+                } else {
+                    "result.publishing"
+                }))
+            }))
+            .child(
+                div()
+                    .id("research-results-scroll")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .child(main),
+            )
+            .children(
+                self.error
+                    .as_ref()
+                    .map(|e| div().text_sm().text_color(rgb(0xB42318)).child(safe(e))),
+            )
+            .child(div().flex().justify_end().child(
+                small("result-close", "result.close", can_close).on_click(cx.listener(
+                    move |this, _, window, _| {
+                        if !this.publishing.load(Ordering::Acquire) {
+                            this.lifetime.cancel();
+                            this.discard_review();
+                            window.remove_window();
+                        }
+                    },
+                )),
+            ))
+    }
+}
+impl Workbench {
+    pub(super) fn open_research_results(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> Result<()> {
+        self.profiles.require_current()?;
+        anyhow::ensure!(self.job.is_none(), "Library writer is busy");
+        let library = self
+            .library
+            .as_ref()
+            .context("Library writer unavailable")?
+            .root()
+            .to_owned();
+        owned_dialog::open(
+            window,
+            cx,
+            DialogSpec::new(label("result.title"), 760., 690.).min_size(560., 460.),
+            move |owner, window, cx| Dialog::new(owner, library, window, cx),
+        )?;
+        Ok(())
+    }
+}

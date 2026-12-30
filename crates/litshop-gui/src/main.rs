@@ -17,6 +17,7 @@ mod mcp_write_ui;
 mod mcp_manager_ui;
 mod native_research_review;
 mod research_activity;
+mod research_results_ui;
 mod media_ui;
 mod native_sync_ui;
 mod ocr_ui;

@@ -88,6 +88,7 @@ impl ImportUnitStage {
     /// Unsupported systems keep the ordinary entire writer-side verification.
     pub fn prepare_checked(mut self, metadata:Metadata, check:&dyn Fn()->Result<()>) -> Result<PreparedImportUnit> {
         check()?;
+        ensure!(!has_research_result_marker(&metadata),"Research archive marker requires explicit reviewed publication");
         let root=self.checked_root(&self.destination)?;
         self.library.set_metadata(&self.id,metadata)?;
         check()?;
@@ -311,10 +312,29 @@ impl Library {
     /// owner cancellation propagates without conflating corruption or I/O.
     pub fn publish_import_unit_checked(
         &mut self,
-        mut stage: ImportUnitStage,
+        stage: ImportUnitStage,
         metadata: Metadata,
         check: &dyn Fn() -> Result<()>,
     ) -> Result<String> {
+        check()?;
+        ensure!(!has_research_result_marker(&metadata),"Research archive marker requires explicit reviewed publication");
+        self.finalize_initial_stage(stage,metadata,check)
+    }
+
+    /// Only the owner research archive service may publish a sealed result,
+    /// after presenting the exact reviewed content SHA. This is not a
+    /// replacement for the research domain's task/evidence validation.
+    pub fn publish_reviewed_research_result_checked(&mut self,stage:ImportUnitStage,metadata:Metadata,expected_review_sha256:&str,approved:bool,check:&dyn Fn()->Result<()>)->Result<String>{
+        ensure!(approved&&expected_review_sha256.len()==64&&expected_review_sha256.as_bytes().iter().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(b)),"Explicit research archive approval required");
+        check()?;
+        let raw=metadata.extra.get(RESEARCH_RESULT_MANIFEST_KEY).context("Missing reviewed result manifest")?;
+        ensure!(raw.len()<=MAX_RESEARCH_RESULT_MANIFEST_BYTES,"Result manifest exceeds budget");
+        let data:serde_json::Value=serde_json::from_str(raw)?;
+        ensure!(data["reviewed_sha256"].as_str()==Some(expected_review_sha256)&&data["owner_confirmed_ms"].as_u64().is_some_and(|n|n>0),
+            "Research archive confirmation differs from the reviewed digest");
+        self.finalize_initial_stage(stage,metadata,check)
+    }
+    fn finalize_initial_stage(&mut self,mut stage:ImportUnitStage,metadata:Metadata,check:&dyn Fn()->Result<()>)->Result<String>{
         check()?;
         ensure!(!self.private_import_stage,"nested import publication not allowed");
         stage.checked_root(&self.root)?;
