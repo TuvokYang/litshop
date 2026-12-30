@@ -109,7 +109,18 @@ impl AssetSource for DesignAssets {
     }
 }
 
+/// Neutral foreground for ordinary glyphs. Accent remains a focus/selection
+/// background and interactive border token, not a category/type icon color.
+/// Keep requested muted, white-on-selected and existing neutral contrast.
+pub(super) const fn glyph_color(requested:u32)->u32 {
+    if requested==ACCENT { INK } else { requested }
+}
 pub fn icon(name: &'static str, color: u32, size: f32) -> gpui::Svg {
+    state_icon(name,glyph_color(color),size)
+}
+/// Explicitly preserve the measured state or the user's annotation color.
+/// Use only for a status/annotation indicator, never for category decoration.
+pub fn state_icon(name: &'static str, color: u32, size: f32) -> gpui::Svg {
     svg().path(SharedString::from(format!("lit/icons/{name}.svg")))
         .size(px(size)).flex_shrink_0().text_color(rgb(color))
 }
@@ -213,6 +224,18 @@ pub fn divider() -> Div { div().h(px(1.)).bg(rgb(LINE)).w_full().flex_shrink_0()
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn normal_glyphs_are_monochrome_and_contrast_remains() {
+        assert_eq!(glyph_color(ACCENT),INK);
+        assert_eq!(glyph_color(MUTED),MUTED);
+        assert_eq!(glyph_color(SURFACE),SURFACE);
+        assert_eq!(glyph_color(0x278757),0x278757);
+        assert_eq!(glyph_color(DANGER),DANGER);
+        assert_eq!(glyph_color(WARN),WARN);
+        let agent=include_str!("design/icons/agent.svg");
+        assert!(agent.contains("<rect")&&agent.contains("currentColor"));
+        assert!(!agent.contains("M12 3.5 14.7 9"));
+    }
     #[test]
     fn icon_bundle_is_unique_embedded_vector_only() {
         let mut seen = std::collections::BTreeSet::new();

@@ -1580,19 +1580,19 @@ impl Workbench {
         div().w(px(36.)).flex_shrink_0().h_full().bg(rgb(ds::SIDEBAR)).border_l_1().border_color(rgb(ds::LINE)).flex().flex_col().items_center().gap_1().py_1()
             .child(ds::action("inspector-visibility","layout",crate::i18n::action("inspector-visibility"),false).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.right_open=!r.right_open;r.fit_pending=r.auto_fit;}else{this.desktop.inspector_visible=!this.desktop.inspector_visible;}cx.notify();})))
             .children([
-                (Inspector::Info,"info",crate::i18n::text("text-information"),0x327BD0),
-                (Inspector::Abstract,"document",crate::i18n::text("text.abstract"),0x6AA3D7),
-                (Inspector::Attachments,"attachment",crate::i18n::text("text.attachments"),0x58A775),
-                (Inspector::Notes,"note",crate::i18n::text("text-notes"),0xE5A23B),
-                (Inspector::Annotations,"highlight",crate::i18n::text("text-annotations"),0xC79B43),
-                (Inspector::Tags,"bookmark",crate::i18n::text("text.tags"),0xDC825A),
-                (Inspector::Related,"link",crate::i18n::text("text-related"),0xC89277),
-            ].into_iter().enumerate().map(|(i,(tab,icon,label,color))|{
+                (Inspector::Info,"info",crate::i18n::text("text-information")),
+                (Inspector::Abstract,"document",crate::i18n::text("text.abstract")),
+                (Inspector::Attachments,"attachment",crate::i18n::text("text.attachments")),
+                (Inspector::Notes,"note",crate::i18n::text("text-notes")),
+                (Inspector::Annotations,"highlight",crate::i18n::text("text-annotations")),
+                (Inspector::Tags,"bookmark",crate::i18n::text("text.tags")),
+                (Inspector::Related,"link",crate::i18n::text("text-related")),
+            ].into_iter().enumerate().map(|(i,(tab,icon,label))|{
                 div().id(("desktop-inspector-rail",i)).tab_index(0).size(px(30.)).flex().items_center().justify_center().cursor_pointer().rounded_sm()
                     .bg(rgb(if self.desktop.inspector==tab && self.reader.as_ref().map_or(self.desktop.inspector_visible,|r|r.right_open){ds::SELECTED}else{ds::SIDEBAR}))
                     .hover(|s|s.bg(rgb(ds::HOVER)))
                     .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(label).build(window,cx))
-                    .child(ds::icon(icon,color,18.))
+                    .child(ds::icon(icon,ds::MUTED,18.))
                     .on_click(cx.listener(move|this,_,_,cx|{this.desktop.inspector=tab;if let Some(r)=this.reader.as_mut(){r.right_open=true;}else{this.desktop.inspector_visible=true;}cx.notify();}))
             }))
     }
