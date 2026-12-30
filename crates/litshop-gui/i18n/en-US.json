@@ -711,10 +711,7 @@
     "compact": "Delete",
     "full": "Delete file"
   },
-  "agent.tool.workspace-verify": {
-    "compact": "Verify",
-    "full": "Verify exact workspace artifact receipt and digests"
-  },
+  "agent.tool.workspace-verify": {"compact": "Verify", "full": "Verify exact workspace artifact receipt and digests"},
   "agent.tool.workspace-history": {
     "compact": "History",
     "full": "List transactions"
@@ -9143,30 +9140,12 @@
     "compact": "Yes",
     "full": "Confirm merging the current library into the selected target"
   },
-  "study.todo.history": {
-    "compact": "History",
-    "full": "Checklist history"
-  },
-  "study.todo.history.created": {
-    "compact": "Created",
-    "full": "Created"
-  },
-  "study.todo.history.renamed": {
-    "compact": "Renamed",
-    "full": "Renamed"
-  },
-  "study.todo.history.completed": {
-    "compact": "Done",
-    "full": "Completed"
-  },
-  "study.todo.history.reopened": {
-    "compact": "Reopened",
-    "full": "Reopened"
-  },
-  "study.todo.history.error": {
-    "compact": "Error",
-    "full": "History changed or could not be verified. Close and reopen if the checklist changed."
-  },
+  "study.todo.history": {"compact": "History", "full": "Checklist history"},
+  "study.todo.history.created": {"compact": "Created", "full": "Created"},
+  "study.todo.history.renamed": {"compact": "Renamed", "full": "Renamed"},
+  "study.todo.history.completed": {"compact": "Done", "full": "Completed"},
+  "study.todo.history.reopened": {"compact": "Reopened", "full": "Reopened"},
+  "study.todo.history.error": {"compact": "Error", "full": "History changed or could not be verified. Close and reopen if the checklist changed."},
   "study.todo.add": {
     "compact": "Add",
     "full": "Add"
@@ -9191,18 +9170,9 @@
     "compact": "Reopen",
     "full": "Reopen"
   },
-  "study.graph.observed-interval": {
-    "compact": "Observed",
-    "full": "Observed statistics interval"
-  },
-  "study.graph.tools-order": {
-    "compact": "N/P",
-    "full": "Native / provider observed tool calls"
-  },
-  "study.graph.tools-truncated": {
-    "compact": "Partial",
-    "full": "Tool observations truncated; counts are lower bounds"
-  },
+  "study.graph.observed-interval": {"compact": "Observed", "full": "Observed statistics interval"},
+  "study.graph.tools-order": {"compact": "N/P", "full": "Native / provider observed tool calls"},
+  "study.graph.tools-truncated": {"compact": "Partial", "full": "Tool observations truncated; counts are lower bounds"},
   "study.task.tool-calls": {
     "compact": "Tools",
     "full": "Tools"
@@ -9759,26 +9729,11 @@
     "full": "Custom",
     "compact": "Custom"
   },
-  "study.chat.move": {
-    "full": "Associate conversation",
-    "compact": "Associate"
-  },
-  "study.chat.move-detail": {
-    "full": "Associate “{chat}” with “{project}”? No tool access is granted and the original record stays unchanged.",
-    "compact": "Associate"
-  },
-  "study.agent.purpose": {
-    "full": "Capability and scope",
-    "compact": "Scope"
-  },
-  "study.agent.preferred": {
-    "full": "Preferred for this role",
-    "compact": "Preferred"
-  },
-  "study.task.delegate": {
-    "full": "Delegate child task",
-    "compact": "Delegate"
-  },
+  "study.chat.move": { "full": "Associate conversation", "compact": "Associate" },
+  "study.chat.move-detail": { "full": "Associate “{chat}” with “{project}”? No tool access is granted and the original record stays unchanged.", "compact": "Associate" },
+  "study.agent.purpose": { "full": "Capability and scope", "compact": "Scope" },
+  "study.agent.preferred": { "full": "Preferred for this role", "compact": "Preferred" },
+  "study.task.delegate": { "full": "Delegate child task", "compact": "Delegate" },
   "study.agent.role": {
     "full": "Role",
     "compact": "Role"
@@ -10027,190 +9982,55 @@
     "compact": "Uncertain",
     "full": "Delivery uncertain; never automatically resend"
   },
-  "lifecycle.question": {
-    "compact": "Question",
-    "full": "Research Agent question"
-  },
-  "lifecycle.question.other": {
-    "compact": "Answer",
-    "full": "Enter your own answer"
-  },
-  "lifecycle.answer": {
-    "compact": "Answer",
-    "full": "Answer this question"
-  },
-  "lifecycle.phase": {
-    "compact": "Phase",
-    "full": "Phase report"
-  },
-  "lifecycle.card.blocked": {
-    "compact": "Blocked",
-    "full": "Blocked"
-  },
-  "lifecycle.card.failed": {
-    "compact": "Failed",
-    "full": "Failed"
-  },
-  "lifecycle.card.dependency": {
-    "compact": "Dependency",
-    "full": "Dependency"
-  },
-  "lifecycle.card.path": {
-    "compact": "Path",
-    "full": "Path"
-  },
-  "lifecycle.card.query": {
-    "compact": "Query",
-    "full": "Query"
-  },
-  "lifecycle.card.text": {
-    "compact": "Content",
-    "full": "Content"
-  },
-  "lifecycle.card.title": {
-    "compact": "Title",
-    "full": "Title"
-  },
-  "research.launch.effect.read": {
-    "compact": "Read",
-    "full": "Read"
-  },
-  "research.launch.effect.write": {
-    "compact": "Write",
-    "full": "Write"
-  },
-  "research.launch.effect.delete": {
-    "compact": "Delete",
-    "full": "Delete"
-  },
-  "research.launch.effect.external": {
-    "compact": "External",
-    "full": "External"
-  },
-  "research.launch.review": {
-    "compact": "Connect",
-    "full": "Connection review"
-  },
-  "research.launch.model": {
-    "compact": "Model",
-    "full": "Model"
-  },
-  "research.launch.model-default": {
-    "compact": "Negotiated",
-    "full": "Launch arguments or Agent default; negotiated after connection"
-  },
-  "research.launch.roles": {
-    "compact": "Roles",
-    "full": "Eligible profile roles"
-  },
-  "research.launch.access": {
-    "compact": "Access",
-    "full": "Data access"
-  },
-  "research.launch.no-data": {
-    "compact": "None",
-    "full": "No literature, workspace or external data access"
-  },
-  "research.launch.exact-scope": {
-    "compact": "Scope",
-    "full": "Exact selection under Details"
-  },
-  "research.launch.control-tools": {
-    "compact": "Lifecycle",
-    "full": "Completion, questions and phase reports"
-  },
-  "research.delivery.label": {
-    "compact": "Consent",
-    "full": "Session consent"
-  },
-  "research.delivery.policy": {
-    "compact": "Consent",
-    "full": "For this session, selected item, citation and study metadata, task lists and lifecycle reports can be returned directly to this Agent. Questions require your answer. Writes, external operations and other disclosures still require review."
-  },
-  "lifecycle.complete": {
-    "compact": "Complete",
-    "full": "Complete"
-  },
-  "lifecycle.control": {
-    "compact": "Workflow",
-    "full": "Research lifecycle tools"
-  },
+  "lifecycle.question": {"compact": "Question", "full": "Research Agent question"},
+  "lifecycle.question.other": {"compact": "Answer", "full": "Enter your own answer"},
+  "lifecycle.answer": {"compact": "Answer", "full": "Answer this question"},
+  "lifecycle.phase": {"compact": "Phase", "full": "Phase report"},
+  "lifecycle.card.blocked": {"compact": "Blocked", "full": "Blocked"},
+  "lifecycle.card.failed": {"compact": "Failed", "full": "Failed"},
+  "lifecycle.card.dependency": {"compact": "Dependency", "full": "Dependency"},
+  "lifecycle.card.path": {"compact": "Path", "full": "Path"},
+  "lifecycle.card.query": {"compact": "Query", "full": "Query"},
+  "lifecycle.card.text": {"compact": "Content", "full": "Content"},
+  "lifecycle.card.title": {"compact": "Title", "full": "Title"},
+  "research.launch.effect.read": {"compact": "Read", "full": "Read"},
+  "research.launch.effect.write": {"compact": "Write", "full": "Write"},
+  "research.launch.effect.delete": {"compact": "Delete", "full": "Delete"},
+  "research.launch.effect.external": {"compact": "External", "full": "External"},
+  "research.launch.review": {"compact": "Connect", "full": "Connection review"},
+  "research.launch.model": {"compact": "Model", "full": "Model"},
+  "research.launch.model-default": {"compact": "Negotiated", "full": "Launch arguments or Agent default; negotiated after connection"},
+  "research.launch.roles": {"compact": "Roles", "full": "Eligible profile roles"},
+  "research.launch.access": {"compact": "Access", "full": "Data access"},
+  "research.launch.no-data": {"compact": "None", "full": "No literature, workspace or external data access"},
+  "research.launch.exact-scope": {"compact": "Scope", "full": "Exact selection under Details"},
+  "research.launch.control-tools": {"compact": "Lifecycle", "full": "Completion, questions and phase reports"},
+  "research.delivery.label": {"compact": "Consent", "full": "Session consent"},
+  "research.delivery.policy": {"compact": "Consent", "full": "For this session, selected item, citation and study metadata, task lists and lifecycle reports can be returned directly to this Agent. Questions require your answer. Writes, external operations and other disclosures still require review."},
+  "lifecycle.complete": {"compact": "Complete", "full": "Complete"},
+  "lifecycle.control": {"compact": "Workflow", "full": "Research lifecycle tools"},
   "agent.metrics.reported-response": {
     "compact": "Reported",
     "full": "Reported response usage · scope unspecified"
   },
-  "lifecycle.recovery.title": {
-    "compact": "Retained",
-    "full": "Interrupted question"
-  },
-  "lifecycle.recovery.local": {
-    "compact": "Local",
-    "full": "Record locally only. Nothing is sent to the old Agent or grants authority."
-  },
-  "lifecycle.recovery.record": {
-    "compact": "Record",
-    "full": "Record the local answer"
-  },
-  "lifecycle.recovery.saved": {
-    "compact": "Recorded",
-    "full": "Answer recorded locally, not sent"
-  },
-  "lifecycle.recovery.failed": {
-    "compact": "Failed",
-    "full": "Unable to read or save the retained receipt"
-  },
-  "lifecycle.history": {
-    "compact": "History",
-    "full": "Research lifecycle history"
-  },
-  "lifecycle.outcome.completed": {
-    "compact": "Reported",
-    "full": "Agent reported completion, not verified"
-  },
-  "lifecycle.outcome.failed": {
-    "compact": "Failed",
-    "full": "Agent reported failure"
-  },
-  "lifecycle.outcome.blocked": {
-    "compact": "Blocked",
-    "full": "Agent reported a blocker"
-  },
-  "agent.archive.tool-count-order": {
-    "compact": "Tools",
-    "full": "Started / Completed / Failed / Denied / Unresolved"
-  },
-  "agent.archive.attempt": {
-    "compact": "Attempt",
-    "full": "Attempt"
-  },
-  "agent.archive.turn-details": {
-    "compact": "Details",
-    "full": "Turn receipt and statistics"
-  },
-  "agent.archive.token-basis": {
-    "compact": "Basis",
-    "full": "Token accounting"
-  },
-  "agent.archive.basis.provider": {
-    "compact": "Total",
-    "full": "Provider-reported turn total"
-  },
-  "agent.archive.basis.observed": {
-    "compact": "Observed",
-    "full": "Observed model calls only"
-  },
-  "agent.archive.older": {
-    "compact": "More",
-    "full": "Load earlier turns"
-  },
-  "agent.archive.preview": {
-    "compact": "Preview",
-    "full": "Preview only; open the turn receipt to read the full archived text"
-  },
-  "agent.archive.changed": {
-    "compact": "Changed",
-    "full": "Archive changed; refresh to include all turns"
-  },
+  "lifecycle.recovery.title": {"compact": "Retained", "full": "Interrupted question"},
+  "lifecycle.recovery.local": {"compact": "Local", "full": "Record locally only. Nothing is sent to the old Agent or grants authority."},
+  "lifecycle.recovery.record": {"compact": "Record", "full": "Record the local answer"},
+  "lifecycle.recovery.saved": {"compact": "Recorded", "full": "Answer recorded locally, not sent"},
+  "lifecycle.recovery.failed": {"compact": "Failed", "full": "Unable to read or save the retained receipt"},
+  "lifecycle.history": {"compact": "History", "full": "Research lifecycle history"},
+  "lifecycle.outcome.completed": {"compact": "Reported", "full": "Agent reported completion, not verified"},
+  "lifecycle.outcome.failed": {"compact": "Failed", "full": "Agent reported failure"},
+  "lifecycle.outcome.blocked": {"compact": "Blocked", "full": "Agent reported a blocker"},
+  "agent.archive.tool-count-order": {"compact":"Tools","full":"Started / Completed / Failed / Denied / Unresolved"},
+  "agent.archive.attempt": {"compact": "Attempt", "full": "Attempt"},
+  "agent.archive.turn-details": {"compact": "Details", "full": "Turn receipt and statistics"},
+  "agent.archive.token-basis": {"compact": "Basis", "full": "Token accounting"},
+  "agent.archive.basis.provider": {"compact": "Total", "full": "Provider-reported turn total"},
+  "agent.archive.basis.observed": {"compact": "Observed", "full": "Observed model calls only"},
+  "agent.archive.older": {"compact": "More", "full": "Load earlier turns"},
+  "agent.archive.preview": {"compact": "Preview", "full": "Preview only; open the turn receipt to read the full archived text"},
+  "agent.archive.changed": {"compact": "Changed", "full": "Archive changed; refresh to include all turns"},
   "agent.archive.title": {
     "compact": "History",
     "full": "Conversation archive"
@@ -10383,18 +10203,9 @@
     "compact": "Title",
     "full": "Enter a valid note title"
   },
-  "research.browser.links": {
-    "compact": "Links",
-    "full": "Read visible links of shared page"
-  },
-  "research.browser.navigate": {
-    "compact": "Navigate",
-    "full": "Request selected-tab navigation; confirm in browser"
-  },
-  "research.browser.identifiers": {
-    "compact": "IDs",
-    "full": "Find literal DOI, arXiv and PMID candidates in the selected page (unverified)"
-  },
+  "research.browser.links": {"compact": "Links", "full": "Read visible links of shared page"},
+  "research.browser.navigate": {"compact": "Navigate", "full": "Request selected-tab navigation; confirm in browser"},
+  "research.browser.identifiers": {"compact": "IDs", "full": "Find literal DOI, arXiv and PMID candidates in the selected page (unverified)"},
   "note.editor.paragraph": {
     "compact": "Text",
     "full": "Paragraph"
@@ -10467,784 +10278,202 @@
     "compact": "Error",
     "full": "Draft has an invalid edit; cannot save"
   },
-  "agent.tool.evidence-add": {
-    "compact": "Evidence",
-    "full": "Add reviewed evidence note"
-  },
-  "agent.tool.evidence-quote": {
-    "compact": "Quote",
-    "full": "Read retained evidence quote"
-  },
+  "agent.tool.evidence-add": {"compact": "Evidence", "full": "Add reviewed evidence note"},
+  "agent.tool.evidence-quote": {"compact": "Quote", "full": "Read retained evidence quote"},
   "agent.tool.evidence-verify": {
     "compact": "Verify",
     "full": "Verify evidence note receipts"
   },
-  "agent.tool.pdf-region": {
-    "compact": "Region",
-    "full": "Read original PDF text in a selected region"
-  },
-  "agent.tool.attachment-find": {
-    "compact": "Find",
-    "full": "Find exact evidence text in an attachment"
-  },
-  "duplicate.finder": {
-    "compact": "Duplicates",
-    "full": "Find duplicate literature"
-  },
-  "duplicate.scanning": {
-    "compact": "Scan",
-    "full": "Scanning duplicate literature"
-  },
-  "duplicate.merging": {
-    "compact": "Merge",
-    "full": "Merging reviewed literature"
-  },
-  "duplicate.changed": {
-    "compact": "Refresh",
-    "full": "Library or reviewed items changed; refresh"
-  },
-  "duplicate.worker-lost": {
-    "compact": "Failed",
-    "full": "Worker did not return a result; inspect the library"
-  },
-  "duplicate.wait": {
-    "compact": "Wait",
-    "full": "Wait for the current operation"
-  },
-  "duplicate.select": {
-    "compact": "Select",
-    "full": "Choose the surviving item and sources in merge order"
-  },
-  "duplicate.keep": {
-    "compact": "Keep",
-    "full": "Keep this item"
-  },
-  "duplicate.source": {
-    "compact": "Source",
-    "full": "Select merge source"
-  },
-  "duplicate.selected": {
-    "compact": "Chosen",
-    "full": "Remove selected source"
-  },
-  "duplicate.preview": {
-    "compact": "Review",
-    "full": "Review proposed merge"
-  },
-  "duplicate.merge": {
-    "compact": "Merge",
-    "full": "Confirm merge and recoverable trash"
-  },
-  "duplicate.doi": {
-    "compact": "DOI",
-    "full": "Matching DOI"
-  },
-  "duplicate.title": {
-    "compact": "Title",
-    "full": "Matching normalized title; verify identity"
-  },
-  "duplicate.empty": {
-    "compact": "Empty",
-    "full": "No duplicate candidates found"
-  },
-  "duplicate.trash-notice": {
-    "compact": "Trash",
-    "full": "Sources move to recoverable trash; original data and history retained"
-  },
-  "duplicate.review-large": {
-    "compact": "Large",
-    "full": "Review too large; choose fewer sources"
-  },
-  "duplicate.finished": {
-    "compact": "Done",
-    "full": "Merge operation finished"
-  },
-  "duplicate.inspect": {
-    "compact": "Inspect",
-    "full": "Merge may be partial; refresh and inspect"
-  },
-  "duplicate.result": {
-    "compact": "Result",
-    "full": "Copied {copied} · Trash {trashed} · Errors {errors}"
-  },
-  "duplicate.conflicts": {
-    "compact": "Conflicts",
-    "full": "Conflicting fields"
-  },
-  "recovery.receive-job": {
-    "compact": "Recover",
-    "full": "Recover independently authenticated units"
-  },
-  "recovery.receive-boundary": {
-    "compact": "Recover",
-    "full": "Cancel stops after the current verified unit"
-  },
-  "recovery.receive-organization": {
-    "compact": "Library",
-    "full": "Recover authenticated organization"
-  },
-  "dynamic.recovery.receive-unit": {
-    "compact": "Progress",
-    "full": "Processed {completed}/{total} · Current {id} (cancel at unit boundary)"
-  },
-  "dynamic.recovery.reconcile-units": {
-    "compact": "Verify",
-    "full": "Processed {completed}/{total} · Finishing required index verification"
-  },
-  "dynamic.recovery.finished-units": {
-    "compact": "Result",
-    "full": "Processed {completed}/{total}"
-  },
-  "dynamic.recovery.receive-paused": {
-    "compact": "Paused",
-    "full": "Paused · {remaining} units not started"
-  },
-  "recovery.not-started": {
-    "compact": "Pending",
-    "full": "Recovery not started"
-  },
-  "recovery.unprocessed-report": {
-    "compact": "Report",
-    "full": "\nRemaining unstarted items are in the complete local report."
-  },
-  "recovery.receive-text-paused": {
-    "compact": "Paused",
-    "full": "Text recovery paused; committed units retained, may continue."
-  },
-  "recovery.receive-resume": {
-    "compact": "Resume",
-    "full": "Resume reviewed authenticated recovery"
-  },
-  "dynamic.recovery.pdf-queue-unavailable": {
-    "compact": "Queue",
-    "full": "Cannot read PDF recovery queue: {error}"
-  },
-  "recovery-history.open": {
-    "compact": "History",
-    "full": "Recovery and local index history"
-  },
-  "recovery-history.back": {
-    "compact": "Back",
-    "full": "Return to recovery"
-  },
-  "recovery-history.refresh": {
-    "compact": "Refresh",
-    "full": "Refresh local recovery receipts"
-  },
-  "recovery-history.title": {
-    "compact": "History",
-    "full": "Recovery history"
-  },
-  "recovery-history.historical-only": {
-    "compact": "History",
-    "full": "Past results only. Rediscover before recovery."
-  },
-  "recovery-history.loading": {
-    "compact": "Reading",
-    "full": "Reading local reports…"
-  },
-  "recovery-history.read-failed": {
-    "compact": "Failed",
-    "full": "Local report directory unavailable; records retained."
-  },
-  "recovery-history.empty": {
-    "compact": "Empty",
-    "full": "No recovery reports"
-  },
-  "recovery-history.truncated": {
-    "compact": "Partial",
-    "full": "Latest bounded records only; remaining reports retained."
-  },
-  "recovery-history.complete": {
-    "compact": "Complete",
-    "full": "Past run complete"
-  },
-  "recovery-history.paused": {
-    "compact": "Paused",
-    "full": "Past run paused"
-  },
-  "recovery-history.incomplete": {
-    "compact": "Incomplete",
-    "full": "Past run incomplete"
-  },
-  "recovery-history.damaged": {
-    "compact": "Damaged",
-    "full": "Report malformed or checksum mismatch"
-  },
-  "recovery-history.unavailable": {
-    "compact": "Unavailable",
-    "full": "Report unreadable or exceeds limit"
-  },
-  "recovery-history.current": {
-    "compact": "Current",
-    "full": "Same target location"
-  },
-  "recovery-history.other-location": {
-    "compact": "Other",
-    "full": "Different target location"
-  },
-  "recovery-history.legacy": {
-    "compact": "Legacy",
-    "full": "Legacy target unbound"
-  },
-  "recovery-history.unknown": {
-    "compact": "Unknown",
-    "full": "Unknown target"
-  },
-  "recovery-history.same-origin": {
-    "compact": "Origin",
-    "full": "Same origin · remote identity unknown"
-  },
-  "recovery-history.same-marker": {
-    "compact": "Marker",
-    "full": "Same origin and public marker"
-  },
-  "recovery-history.other-remote": {
-    "compact": "Other",
-    "full": "Different origin or marker"
-  },
-  "recovery-history.remote-unknown": {
-    "compact": "Unknown",
-    "full": "Remote locator not compared"
-  },
-  "recovery-history.local": {
-    "compact": "Local",
-    "full": "Local index"
-  },
-  "recovery-history.legacy-remote": {
-    "compact": "Legacy",
-    "full": "Legacy remote unbound"
-  },
-  "recovery-history.receive": {
-    "compact": "Recovery",
-    "full": "Independent recovery"
-  },
-  "import-recovery.title": {
-    "compact": "Recovery",
-    "full": "Import recovery"
-  },
-  "import-recovery.open": {
-    "compact": "Review",
-    "full": "Review interrupted imports"
-  },
-  "import-recovery.wait": {
-    "compact": "Wait",
-    "full": "Wait for the current library operation"
-  },
-  "import-recovery.changed": {
-    "compact": "Changed",
-    "full": "State changed. Refresh and review again."
-  },
-  "import-recovery.scanning": {
-    "compact": "Checking",
-    "full": "Checking import records"
-  },
-  "import-recovery.verifying": {
-    "compact": "Verifying",
-    "full": "Verifying the complete current unit"
-  },
-  "import-recovery.applying": {
-    "compact": "Applying",
-    "full": "Reverifying and adopting the reviewed unit"
-  },
-  "import-recovery.scan-failed": {
-    "compact": "Failed",
-    "full": "Could not inspect local import records"
-  },
-  "import-recovery.verify-failed": {
-    "compact": "Failed",
-    "full": "Full verification failed. No current version adopted."
-  },
-  "import-recovery.apply-failed": {
-    "compact": "Check",
-    "full": "Operation did not fully complete. Refresh to check."
-  },
-  "import-recovery.worker-lost": {
-    "compact": "Stopped",
-    "full": "Background operation stopped. Refresh to check."
-  },
-  "import-recovery.applied": {
-    "compact": "Done",
-    "full": "Reviewed current version adopted"
-  },
-  "import-recovery.unsafe": {
-    "compact": "Unsafe",
-    "full": "Unsafe recovery path or record"
-  },
-  "import-recovery.malformed": {
-    "compact": "Malformed",
-    "full": "Malformed import record"
-  },
-  "import-recovery.pending": {
-    "compact": "Pending",
-    "full": "Awaiting verification"
-  },
-  "import-recovery.quarantined": {
-    "compact": "Isolated",
-    "full": "Unverified unit isolated"
-  },
-  "import-recovery.unpublished": {
-    "compact": "Unpublished",
-    "full": "Unpublished import"
-  },
-  "import-recovery.resolved": {
-    "compact": "Archived",
-    "full": "Recovery evidence retained"
-  },
-  "import-recovery.empty": {
-    "compact": "Empty",
-    "full": "No import recovery records"
-  },
-  "import-recovery.id": {
-    "compact": "ID",
-    "full": "Unit ID"
-  },
-  "import-recovery.record": {
-    "compact": "Record",
-    "full": "Recovery record (library-relative)"
-  },
-  "import-recovery.current": {
-    "compact": "Current",
-    "full": "Current directory (not yet verified)"
-  },
-  "import-recovery.evidence": {
-    "compact": "Evidence",
-    "full": "Retained evidence (library-relative)"
-  },
-  "import-recovery.await-review": {
-    "compact": "Review",
-    "full": "Full verification is required before adoption."
-  },
-  "import-recovery.unsafe-current": {
-    "compact": "Unsafe",
-    "full": "Current path is unsafe. It is retained in place."
-  },
-  "import-recovery.restore-copy": {
-    "compact": "Restore",
-    "full": "Repair a copy, then use Import Directory in Recovery."
-  },
-  "import-recovery.not-published": {
-    "compact": "Unpublished",
-    "full": "This transaction did not publish a unit."
-  },
-  "import-recovery.evidence-retained": {
-    "compact": "Retained",
-    "full": "Original recovery evidence is preserved."
-  },
-  "import-recovery.verified-current": {
-    "compact": "Verified",
-    "full": "Fully verified current version"
-  },
-  "import-recovery.revision": {
-    "compact": "Revision",
-    "full": "Current revision"
-  },
-  "import-recovery.inventory": {
-    "compact": "Inventory",
-    "full": "Complete inventory SHA-256"
-  },
-  "import-recovery.logical": {
-    "compact": "Logical",
-    "full": "Logical inventory SHA-256"
-  },
-  "import-recovery.physical": {
-    "compact": "Physical",
-    "full": "Physical inventory SHA-256"
-  },
-  "import-recovery.receipt": {
-    "compact": "Receipt",
-    "full": "Original recovery record SHA-256"
-  },
-  "import-recovery.receipt-pending": {
-    "compact": "Pending",
-    "full": "Pending recovery record"
-  },
-  "import-recovery.receipt-quarantine": {
-    "compact": "Isolated",
-    "full": "Quarantine recovery record"
-  },
-  "import-recovery.accept-notice": {
-    "compact": "Adopt",
-    "full": "Adopt this valid current version, not the original import. Old evidence is retained."
-  },
-  "import-recovery.confirm": {
-    "compact": "Confirm",
-    "full": "Confirm the complete inventory and receipt review"
-  },
-  "import-recovery.confirmed": {
-    "compact": "Checked",
-    "full": "Complete inventory and original receipt reviewed"
-  },
-  "import-recovery.refresh": {
-    "compact": "Refresh",
-    "full": "Refresh import recovery records"
-  },
-  "import-recovery.review": {
-    "compact": "Verify",
-    "full": "Verify the complete current unit and record"
-  },
-  "import-recovery.accept": {
-    "compact": "Adopt",
-    "full": "Adopt the exact reviewed current version and retain its record"
-  },
-  "import-recovery.close": {
-    "compact": "Close",
-    "full": "Close import recovery"
-  },
-  "import-recovery.unsafe-journal": {
-    "compact": "Unsafe",
-    "full": "Unsafe recovery journal: recovery/import-verification"
-  },
-  "import-recovery.truncated": {
-    "compact": "Limit",
-    "full": "Inspection limit reached; not all records are shown."
-  },
-  "import-recovery.unrecognized": {
-    "compact": "Unknown",
-    "full": "{count} unrecognized entries retained"
-  },
-  "recovery-history.index": {
-    "compact": "Index",
-    "full": "Local full-text index"
-  },
-  "recovery-history.counts": {
-    "compact": "Counts",
-    "full": "Restored {restored} · Same {same} · Unstarted {unstarted} · Issues {failures} · Index pending {pending}"
-  },
-  "recovery-history.index-counts": {
-    "compact": "Counts",
-    "full": "PDF pages {pages} · Pending {pending}"
-  },
-  "recovery-history.checksum": {
-    "compact": "Checksum",
-    "full": "Local receipt checksum matches (not a signature)"
-  },
-  "recovery-history.candidate": {
-    "compact": "Candidate",
-    "full": "Recorded candidate: {candidate}"
-  },
-  "recovery-history.unstarted": {
-    "compact": "Unstarted",
-    "full": "Unstarted literature"
-  },
-  "recovery-history.detail-bound": {
-    "compact": "Partial",
-    "full": "First 100 IDs shown; full receipt retained."
-  },
-  "dynamic.sync.adaptive-chunk": {
-    "compact": "Chunks",
-    "full": "Data chunk ceiling ≤ {mib} MiB · HTTP 413 × {count}"
-  },
-  "dynamic.sync.adaptive-chunk-retained": {
-    "compact": "Chunks",
-    "full": "Retained data chunk ceiling {mib} MiB"
-  },
-  "sync.dialog.title": {
-    "compact": "Sync",
-    "full": "Library synchronization"
-  },
-  "sync.dialog.close": {
-    "compact": "Close",
-    "full": "Close synchronization"
-  },
-  "sync.dialog.previewing": {
-    "compact": "Preview",
-    "full": "Reviewing local and remote catalogues"
-  },
-  "sync.dialog.review-ready": {
-    "compact": "Preview",
-    "full": "Preview ready; remote unchanged"
-  },
-  "sync.dialog.syncing": {
-    "compact": "Sync",
-    "full": "Preparing synchronization"
-  },
-  "sync.dialog.reviewing": {
-    "compact": "Review",
-    "full": "Verifying conflict and merge proof"
-  },
-  "sync.dialog.releasing": {
-    "compact": "Release",
-    "full": "Releasing transaction; preserving evidence"
-  },
-  "sync.dialog.waiting": {
-    "compact": "Wait",
-    "full": "Waiting for current operation"
-  },
-  "sync.dialog.stage-pulls": {
-    "compact": "Download",
-    "full": "Preparing download candidates"
-  },
-  "sync.dialog.upload-units": {
-    "compact": "Upload",
-    "full": "Uploading and verifying literature"
-  },
-  "sync.dialog.publish-catalog": {
-    "compact": "Catalog",
-    "full": "Verifying and publishing catalog"
-  },
-  "sync.dialog.apply-pulls": {
-    "compact": "Install",
-    "full": "Installing verified literature"
-  },
-  "sync.dialog.commit-baseline": {
-    "compact": "Baseline",
-    "full": "Committing device baseline"
-  },
-  "sync.dialog.counts": {
-    "compact": "Units",
-    "full": "Units {done}/{total}"
-  },
-  "sync.dialog.stopping": {
-    "compact": "Cancel",
-    "full": "Stopping at a safe boundary; completed data retained."
-  },
-  "sync.dialog.result": {
-    "compact": "Result",
-    "full": "Uploaded {pushed} · Downloaded {pulled}"
-  },
-  "sync.dialog.done": {
-    "compact": "Done",
-    "full": "Synchronization complete"
-  },
-  "sync.dialog.baseline-updated": {
-    "compact": "Baseline",
-    "full": "Sync baseline updated"
-  },
-  "sync.dialog.baseline-not-updated": {
-    "compact": "Baseline",
-    "full": "Sync baseline not updated"
-  },
-  "sync.dialog.status-unavailable": {
-    "compact": "Status",
-    "full": "Sync committed; status unavailable. Preview again to check."
-  },
-  "sync.dialog.details": {
-    "compact": "Details",
-    "full": "View exact sync report or diagnostics"
-  },
-  "sync.dialog.hide": {
-    "compact": "Hide",
-    "full": "Hide details"
-  },
-  "sync.dialog.preview-failed": {
-    "compact": "Failed",
-    "full": "Preview incomplete; preview again."
-  },
-  "sync.dialog.incomplete": {
-    "compact": "Incomplete",
-    "full": "Sync incomplete; preview again to find a resumable transaction."
-  },
-  "sync.dialog.paused": {
-    "compact": "Paused",
-    "full": "Sync paused; preview again to resume."
-  },
-  "sync.dialog.interrupted": {
-    "compact": "Interrupted",
-    "full": "Operation interrupted; reopen the library to check sync."
-  },
-  "sync.dialog.review-failed": {
-    "compact": "Failed",
-    "full": "Review incomplete"
-  },
-  "sync.dialog.request-denied": {
-    "compact": "Failed",
-    "full": "Request not executed"
-  },
-  "sync.dialog.conflict-staged": {
-    "compact": "Candidate",
-    "full": "Remote conflict candidate retained; merge locally only."
-  },
-  "sync.dialog.merge-approved": {
-    "compact": "Approved",
-    "full": "Merge proof verified; no upload yet."
-  },
-  "sync.dialog.released": {
-    "compact": "Released",
-    "full": "Transaction released; evidence retained. Preview again."
-  },
-  "sync.dialog.merge-local": {
-    "compact": "Merged",
-    "full": "Local revision {revision}; retained remote archive {archive}. Preview before uploading."
-  },
-  "sync.dialog.unit": {
-    "compact": "Item",
-    "full": "Authenticated literature"
-  },
-  "sync.dialog.base": {
-    "compact": "Base",
-    "full": "Base"
-  },
-  "sync.dialog.local": {
-    "compact": "Local",
-    "full": "Local"
-  },
-  "sync.dialog.remote": {
-    "compact": "Remote",
-    "full": "Remote"
-  },
-  "sync.dialog.organization-summary": {
-    "compact": "Groups",
-    "full": "{label} · {collections} collections · {searches} searches · SHA256 {sha}"
-  },
-  "sync.dialog.preview-stopping": {
-    "compact": "Cancel",
-    "full": "Cancelling read-only preview."
-  },
-  "sync.dialog.preview-cancelled": {
-    "compact": "Cancel",
-    "full": "Preview cancelled; remote unchanged."
-  },
-  "sync.dialog.local-refresh-warning": {
-    "compact": "Warning",
-    "full": "Sync committed; local view needs refresh."
-  },
-  "sync.dialog.organization-reviewed": {
-    "compact": "Review",
-    "full": "Organization candidate recalculated; explicitly approve after resolving differences."
-  },
-  "sync.dialog.organization-approved": {
-    "compact": "Approved",
-    "full": "Organization candidate approved; not synchronized yet."
-  },
-  "sync.dialog.organization-plan": {
-    "compact": "Plan",
-    "full": "Plan {plan} · Unresolved {unresolved}/{total} · {start}–{end}"
-  },
-  "sync.dialog.no-definition": {
-    "compact": "Missing",
-    "full": "No definition or value"
-  },
-  "sync.dialog.copy-complete": {
-    "compact": "Copy",
-    "full": "Copy to view the complete value"
-  },
-  "sync.dialog.organization-candidate": {
-    "compact": "Candidate",
-    "full": "Valid candidate · {collections} collections · {searches} searches"
-  },
-  "sync.dialog.conflict-identities": {
-    "compact": "Versions",
-    "full": "{id} · Local {local} · Remote {remote} · Base {base} · Plan {plan}"
-  },
-  "sync.dialog.conflict-count": {
-    "compact": "Conflicts",
-    "full": "Conflicts {count} · Selected {selected}; local merge only, complete remote branch retained."
-  },
-  "sync.dialog.conflict-copy": {
-    "compact": "Versions",
-    "full": "Local {local}\nRemote {remote}\nBase {base}\nPlan {plan}"
-  },
-  "sync.dialog.concurrent-edit": {
-    "compact": "Edit",
-    "full": "Concurrent edit"
-  },
-  "sync.dialog.delete-edit": {
-    "compact": "Delete",
-    "full": "Deletion versus edit"
-  },
-  "sync.dialog.concurrent-add": {
-    "compact": "Add",
-    "full": "Concurrent addition"
-  },
-  "sync.dialog.block-order": {
-    "compact": "Order",
-    "full": "Block order conflict"
-  },
-  "sync.dialog.dependency": {
-    "compact": "Dependency",
-    "full": "Dependency conflict"
-  },
-  "sync.reason.unit-disappeared": {
-    "compact": "Missing",
-    "full": "Known remote unit disappeared; absence does not mean deletion."
-  },
-  "sync.reason.unit-local-missing": {
-    "compact": "Recover",
-    "full": "Recover the missing local unit from the exact remote state; do not infer deletion."
-  },
-  "sync.reason.unit-unchanged": {
-    "compact": "Unchanged",
-    "full": "Unchanged since the device baseline."
-  },
-  "sync.reason.unit-agree": {
-    "compact": "Match",
-    "full": "Local and remote complete fingerprints agree."
-  },
-  "sync.reason.unit-tombstone": {
-    "compact": "Conflict",
-    "full": "Identical native trees report contradictory deletion states."
-  },
-  "sync.reason.unit-local-changed": {
-    "compact": "Local",
-    "full": "Only committed local content changed."
-  },
-  "sync.reason.unit-remote-changed": {
-    "compact": "Remote",
-    "full": "Only committed remote content changed."
-  },
-  "sync.reason.unit-diverged": {
-    "compact": "Conflict",
-    "full": "Both sides changed; review and merge the differences."
-  },
-  "sync.reason.unit-unbased-agree": {
-    "compact": "Match",
-    "full": "Complete fingerprints agree even without a prior baseline."
-  },
-  "sync.reason.unit-unbased-diverged": {
-    "compact": "Conflict",
-    "full": "Local and remote content differ without a common synchronized baseline."
-  },
-  "sync.reason.unit-new-local": {
-    "compact": "Local",
-    "full": "New committed local unit."
-  },
-  "sync.reason.unit-new-remote": {
-    "compact": "Remote",
-    "full": "New committed remote unit."
-  },
-  "sync.reason.unit-none": {
-    "compact": "None",
-    "full": "No unit."
-  },
-  "sync.reason.org-unknown-local": {
-    "compact": "Unknown",
-    "full": "Local organization snapshot is unknown; it is not an empty organization."
-  },
-  "sync.reason.org-unchanged": {
-    "compact": "Unchanged",
-    "full": "Organization unchanged from the authenticated baseline."
-  },
-  "sync.reason.org-agree": {
-    "compact": "Match",
-    "full": "Organization contents match."
-  },
-  "sync.reason.org-initialize": {
-    "compact": "Initialize",
-    "full": "Initialize organization metadata on a legacy or empty remote."
-  },
-  "sync.reason.org-remote-changed": {
-    "compact": "Remote",
-    "full": "Only remote organization changed."
-  },
-  "sync.reason.org-local-changed": {
-    "compact": "Local",
-    "full": "Only local organization changed."
-  },
-  "sync.reason.org-disappeared": {
-    "compact": "Missing",
-    "full": "Known remote organization disappeared; explicit local recovery is required."
-  },
-  "sync.reason.org-diverged": {
-    "compact": "Conflict",
-    "full": "Independent or unbased organization edits; explicitly review the exact version."
-  },
-  "sync.reason.warning-pending": {
-    "compact": "Pending",
-    "full": "An unfinished device transaction must be resumed or explicitly released before new approval."
-  },
-  "sync.reason.unknown": {
-    "compact": "Unknown",
-    "full": "Unrecognized diagnostic; open Details to review the original."
-  }
+  "agent.tool.pdf-region": {"compact": "Region", "full": "Read original PDF text in a selected region"},
+  "agent.tool.attachment-find": {"compact": "Find", "full": "Find exact evidence text in an attachment"},
+  "duplicate.finder": {"compact": "Duplicates", "full": "Find duplicate literature"},
+  "duplicate.scanning": {"compact": "Scan", "full": "Scanning duplicate literature"},
+  "duplicate.merging": {"compact": "Merge", "full": "Merging reviewed literature"},
+  "duplicate.changed": {"compact": "Refresh", "full": "Library or reviewed items changed; refresh"},
+  "duplicate.worker-lost": {"compact": "Failed", "full": "Worker did not return a result; inspect the library"},
+  "duplicate.wait": {"compact": "Wait", "full": "Wait for the current operation"},
+  "duplicate.select": {"compact": "Select", "full": "Choose the surviving item and sources in merge order"},
+  "duplicate.keep": {"compact": "Keep", "full": "Keep this item"},
+  "duplicate.source": {"compact": "Source", "full": "Select merge source"},
+  "duplicate.selected": {"compact": "Chosen", "full": "Remove selected source"},
+  "duplicate.preview": {"compact": "Review", "full": "Review proposed merge"},
+  "duplicate.merge": {"compact": "Merge", "full": "Confirm merge and recoverable trash"},
+  "duplicate.doi": {"compact": "DOI", "full": "Matching DOI"},
+  "duplicate.title": {"compact": "Title", "full": "Matching normalized title; verify identity"},
+  "duplicate.empty": {"compact": "Empty", "full": "No duplicate candidates found"},
+  "duplicate.trash-notice": {"compact": "Trash", "full": "Sources move to recoverable trash; original data and history retained"},
+  "duplicate.review-large": {"compact": "Large", "full": "Review too large; choose fewer sources"},
+  "duplicate.finished": {"compact": "Done", "full": "Merge operation finished"},
+  "duplicate.inspect": {"compact": "Inspect", "full": "Merge may be partial; refresh and inspect"},
+  "duplicate.result": {"compact": "Result", "full": "Copied {copied} · Trash {trashed} · Errors {errors}"},
+  "duplicate.conflicts": {"compact": "Conflicts", "full": "Conflicting fields"},
+  "recovery.receive-job": {"compact": "Recover", "full": "Recover independently authenticated units"},
+  "recovery.receive-boundary": {"compact": "Recover", "full": "Cancel stops after the current verified unit"},
+  "recovery.receive-organization": {"compact": "Library", "full": "Recover authenticated organization"},
+  "dynamic.recovery.receive-unit": {"compact": "Progress", "full": "Processed {completed}/{total} · Current {id} (cancel at unit boundary)"},
+  "dynamic.recovery.reconcile-units": {"compact": "Verify", "full": "Processed {completed}/{total} · Finishing required index verification"},
+  "dynamic.recovery.finished-units": {"compact": "Result", "full": "Processed {completed}/{total}"},
+  "dynamic.recovery.receive-paused": {"compact": "Paused", "full": "Paused · {remaining} units not started"},
+  "recovery.not-started": {"compact": "Pending", "full": "Recovery not started"},
+  "recovery.unprocessed-report": {"compact": "Report", "full": "\nRemaining unstarted items are in the complete local report."},
+  "recovery.receive-text-paused": {"compact": "Paused", "full": "Text recovery paused; committed units retained, may continue."},
+  "recovery.receive-resume": {"compact": "Resume", "full": "Resume reviewed authenticated recovery"},
+  "dynamic.recovery.pdf-queue-unavailable": {"compact": "Queue", "full": "Cannot read PDF recovery queue: {error}"},
+  "recovery-history.open": {"compact": "History", "full": "Recovery and local index history"},
+  "recovery-history.back": {"compact": "Back", "full": "Return to recovery"},
+  "recovery-history.refresh": {"compact": "Refresh", "full": "Refresh local recovery receipts"},
+  "recovery-history.title": {"compact": "History", "full": "Recovery history"},
+  "recovery-history.historical-only": {"compact": "History", "full": "Past results only. Rediscover before recovery."},
+  "recovery-history.loading": {"compact": "Reading", "full": "Reading local reports…"},
+  "recovery-history.read-failed": {"compact": "Failed", "full": "Local report directory unavailable; records retained."},
+  "recovery-history.empty": {"compact": "Empty", "full": "No recovery reports"},
+  "recovery-history.truncated": {"compact": "Partial", "full": "Latest bounded records only; remaining reports retained."},
+  "recovery-history.complete": {"compact": "Complete", "full": "Past run complete"},
+  "recovery-history.paused": {"compact": "Paused", "full": "Past run paused"},
+  "recovery-history.incomplete": {"compact": "Incomplete", "full": "Past run incomplete"},
+  "recovery-history.damaged": {"compact": "Damaged", "full": "Report malformed or checksum mismatch"},
+  "recovery-history.unavailable": {"compact": "Unavailable", "full": "Report unreadable or exceeds limit"},
+  "recovery-history.current": {"compact": "Current", "full": "Same target location"},
+  "recovery-history.other-location": {"compact": "Other", "full": "Different target location"},
+  "recovery-history.legacy": {"compact": "Legacy", "full": "Legacy target unbound"},
+  "recovery-history.unknown": {"compact": "Unknown", "full": "Unknown target"},
+  "recovery-history.same-origin": {"compact": "Origin", "full": "Same origin · remote identity unknown"},
+  "recovery-history.same-marker": {"compact": "Marker", "full": "Same origin and public marker"},
+  "recovery-history.other-remote": {"compact": "Other", "full": "Different origin or marker"},
+  "recovery-history.remote-unknown": {"compact": "Unknown", "full": "Remote locator not compared"},
+  "recovery-history.local": {"compact": "Local", "full": "Local index"},
+  "recovery-history.legacy-remote": {"compact": "Legacy", "full": "Legacy remote unbound"},
+  "recovery-history.receive": {"compact": "Recovery", "full": "Independent recovery"},
+  "import-recovery.title": {"compact": "Recovery", "full": "Import recovery"},
+  "import-recovery.open": {"compact": "Review", "full": "Review interrupted imports"},
+  "import-recovery.wait": {"compact": "Wait", "full": "Wait for the current library operation"},
+  "import-recovery.changed": {"compact": "Changed", "full": "State changed. Refresh and review again."},
+  "import-recovery.scanning": {"compact": "Checking", "full": "Checking import records"},
+  "import-recovery.verifying": {"compact": "Verifying", "full": "Verifying the complete current unit"},
+  "import-recovery.applying": {"compact": "Applying", "full": "Reverifying and adopting the reviewed unit"},
+  "import-recovery.scan-failed": {"compact": "Failed", "full": "Could not inspect local import records"},
+  "import-recovery.verify-failed": {"compact": "Failed", "full": "Full verification failed. No current version adopted."},
+  "import-recovery.apply-failed": {"compact": "Check", "full": "Operation did not fully complete. Refresh to check."},
+  "import-recovery.worker-lost": {"compact": "Stopped", "full": "Background operation stopped. Refresh to check."},
+  "import-recovery.applied": {"compact": "Done", "full": "Reviewed current version adopted"},
+  "import-recovery.unsafe": {"compact": "Unsafe", "full": "Unsafe recovery path or record"},
+  "import-recovery.malformed": {"compact": "Malformed", "full": "Malformed import record"},
+  "import-recovery.pending": {"compact": "Pending", "full": "Awaiting verification"},
+  "import-recovery.quarantined": {"compact": "Isolated", "full": "Unverified unit isolated"},
+  "import-recovery.unpublished": {"compact": "Unpublished", "full": "Unpublished import"},
+  "import-recovery.resolved": {"compact": "Archived", "full": "Recovery evidence retained"},
+  "import-recovery.empty": {"compact": "Empty", "full": "No import recovery records"},
+  "import-recovery.id": {"compact": "ID", "full": "Unit ID"},
+  "import-recovery.record": {"compact": "Record", "full": "Recovery record (library-relative)"},
+  "import-recovery.current": {"compact": "Current", "full": "Current directory (not yet verified)"},
+  "import-recovery.evidence": {"compact": "Evidence", "full": "Retained evidence (library-relative)"},
+  "import-recovery.await-review": {"compact": "Review", "full": "Full verification is required before adoption."},
+  "import-recovery.unsafe-current": {"compact": "Unsafe", "full": "Current path is unsafe. It is retained in place."},
+  "import-recovery.restore-copy": {"compact": "Restore", "full": "Repair a copy, then use Import Directory in Recovery."},
+  "import-recovery.not-published": {"compact": "Unpublished", "full": "This transaction did not publish a unit."},
+  "import-recovery.evidence-retained": {"compact": "Retained", "full": "Original recovery evidence is preserved."},
+  "import-recovery.verified-current": {"compact": "Verified", "full": "Fully verified current version"},
+  "import-recovery.revision": {"compact": "Revision", "full": "Current revision"},
+  "import-recovery.inventory": {"compact": "Inventory", "full": "Complete inventory SHA-256"},
+  "import-recovery.logical": {"compact": "Logical", "full": "Logical inventory SHA-256"},
+  "import-recovery.physical": {"compact": "Physical", "full": "Physical inventory SHA-256"},
+  "import-recovery.receipt": {"compact": "Receipt", "full": "Original recovery record SHA-256"},
+  "import-recovery.receipt-pending": {"compact": "Pending", "full": "Pending recovery record"},
+  "import-recovery.receipt-quarantine": {"compact": "Isolated", "full": "Quarantine recovery record"},
+  "import-recovery.accept-notice": {"compact": "Adopt", "full": "Adopt this valid current version, not the original import. Old evidence is retained."},
+  "import-recovery.confirm": {"compact": "Confirm", "full": "Confirm the complete inventory and receipt review"},
+  "import-recovery.confirmed": {"compact": "Checked", "full": "Complete inventory and original receipt reviewed"},
+  "import-recovery.refresh": {"compact": "Refresh", "full": "Refresh import recovery records"},
+  "import-recovery.review": {"compact": "Verify", "full": "Verify the complete current unit and record"},
+  "import-recovery.accept": {"compact": "Adopt", "full": "Adopt the exact reviewed current version and retain its record"},
+  "import-recovery.close": {"compact": "Close", "full": "Close import recovery"},
+  "import-recovery.unsafe-journal": {"compact": "Unsafe", "full": "Unsafe recovery journal: recovery/import-verification"},
+  "import-recovery.truncated": {"compact": "Limit", "full": "Inspection limit reached; not all records are shown."},
+  "import-recovery.unrecognized": {"compact": "Unknown", "full": "{count} unrecognized entries retained"},
+  "recovery-history.index": {"compact": "Index", "full": "Local full-text index"},
+  "recovery-history.counts": {"compact": "Counts", "full": "Restored {restored} · Same {same} · Unstarted {unstarted} · Issues {failures} · Index pending {pending}"},
+  "recovery-history.index-counts": {"compact": "Counts", "full": "PDF pages {pages} · Pending {pending}"},
+  "recovery-history.checksum": {"compact": "Checksum", "full": "Local receipt checksum matches (not a signature)"},
+  "recovery-history.candidate": {"compact": "Candidate", "full": "Recorded candidate: {candidate}"},
+  "recovery-history.unstarted": {"compact": "Unstarted", "full": "Unstarted literature"},
+  "recovery-history.detail-bound": {"compact": "Partial", "full": "First 100 IDs shown; full receipt retained."},
+  "dynamic.sync.adaptive-chunk": {"compact": "Chunks", "full": "Data chunk ceiling ≤ {mib} MiB · HTTP 413 × {count}"},
+  "dynamic.sync.adaptive-chunk-retained": {"compact": "Chunks", "full": "Retained data chunk ceiling {mib} MiB"},
+  "sync.dialog.title": {"compact": "Sync", "full": "Library synchronization"},
+  "sync.dialog.close": {"compact": "Close", "full": "Close synchronization"},
+  "sync.dialog.previewing": {"compact": "Preview", "full": "Reviewing local and remote catalogues"},
+  "sync.dialog.review-ready": {"compact": "Preview", "full": "Preview ready; remote unchanged"},
+  "sync.dialog.syncing": {"compact": "Sync", "full": "Preparing synchronization"},
+  "sync.dialog.reviewing": {"compact": "Review", "full": "Verifying conflict and merge proof"},
+  "sync.dialog.releasing": {"compact": "Release", "full": "Releasing transaction; preserving evidence"},
+  "sync.dialog.waiting": {"compact": "Wait", "full": "Waiting for current operation"},
+  "sync.dialog.stage-pulls": {"compact": "Download", "full": "Preparing download candidates"},
+  "sync.dialog.upload-units": {"compact": "Upload", "full": "Uploading and verifying literature"},
+  "sync.dialog.publish-catalog": {"compact": "Catalog", "full": "Verifying and publishing catalog"},
+  "sync.dialog.apply-pulls": {"compact": "Install", "full": "Installing verified literature"},
+  "sync.dialog.commit-baseline": {"compact": "Baseline", "full": "Committing device baseline"},
+  "sync.dialog.counts": {"compact": "Units", "full": "Units {done}/{total}"},
+  "sync.dialog.stopping": {"compact": "Cancel", "full": "Stopping at a safe boundary; completed data retained."},
+  "sync.dialog.result": {"compact": "Result", "full": "Uploaded {pushed} · Downloaded {pulled}"},
+  "sync.dialog.done": {"compact": "Done", "full": "Synchronization complete"},
+  "sync.dialog.baseline-updated": {"compact": "Baseline", "full": "Sync baseline updated"},
+  "sync.dialog.baseline-not-updated": {"compact": "Baseline", "full": "Sync baseline not updated"},
+  "sync.dialog.status-unavailable": {"compact": "Status", "full": "Sync committed; status unavailable. Preview again to check."},
+  "sync.dialog.details": {"compact": "Details", "full": "View exact sync report or diagnostics"},
+  "sync.dialog.hide": {"compact": "Hide", "full": "Hide details"},
+  "sync.dialog.preview-failed": {"compact": "Failed", "full": "Preview incomplete; preview again."},
+  "sync.dialog.incomplete": {"compact": "Incomplete", "full": "Sync incomplete; preview again to find a resumable transaction."},
+  "sync.dialog.paused": {"compact": "Paused", "full": "Sync paused; preview again to resume."},
+  "sync.dialog.interrupted": {"compact": "Interrupted", "full": "Operation interrupted; reopen the library to check sync."},
+  "sync.dialog.review-failed": {"compact": "Failed", "full": "Review incomplete"},
+  "sync.dialog.request-denied": {"compact": "Failed", "full": "Request not executed"},
+  "sync.dialog.conflict-staged": {"compact": "Candidate", "full": "Remote conflict candidate retained; merge locally only."},
+  "sync.dialog.merge-approved": {"compact": "Approved", "full": "Merge proof verified; no upload yet."},
+  "sync.dialog.released": {"compact": "Released", "full": "Transaction released; evidence retained. Preview again."},
+  "sync.dialog.merge-local": {"compact": "Merged", "full": "Local revision {revision}; retained remote archive {archive}. Preview before uploading."},
+  "sync.dialog.unit": {"compact": "Item", "full": "Authenticated literature"},
+  "sync.dialog.base": {"compact": "Base", "full": "Base"},
+  "sync.dialog.local": {"compact": "Local", "full": "Local"},
+  "sync.dialog.remote": {"compact": "Remote", "full": "Remote"},
+  "sync.dialog.organization-summary": {"compact": "Groups", "full": "{label} · {collections} collections · {searches} searches · SHA256 {sha}"},
+  "sync.dialog.preview-stopping": {"compact": "Cancel", "full": "Cancelling read-only preview."},
+  "sync.dialog.preview-cancelled": {"compact": "Cancel", "full": "Preview cancelled; remote unchanged."},
+  "sync.dialog.local-refresh-warning": {"compact": "Warning", "full": "Sync committed; local view needs refresh."},
+  "sync.dialog.organization-reviewed": {"compact": "Review", "full": "Organization candidate recalculated; explicitly approve after resolving differences."},
+  "sync.dialog.organization-approved": {"compact": "Approved", "full": "Organization candidate approved; not synchronized yet."},
+  "sync.dialog.organization-plan": {"compact": "Plan", "full": "Plan {plan} · Unresolved {unresolved}/{total} · {start}–{end}"},
+  "sync.dialog.no-definition": {"compact": "Missing", "full": "No definition or value"},
+  "sync.dialog.copy-complete": {"compact": "Copy", "full": "Copy to view the complete value"},
+  "sync.dialog.organization-candidate": {"compact": "Candidate", "full": "Valid candidate · {collections} collections · {searches} searches"},
+  "sync.dialog.conflict-identities": {"compact": "Versions", "full": "{id} · Local {local} · Remote {remote} · Base {base} · Plan {plan}"},
+  "sync.dialog.conflict-count": {"compact": "Conflicts", "full": "Conflicts {count} · Selected {selected}; local merge only, complete remote branch retained."},
+  "sync.dialog.conflict-copy": {"compact": "Versions", "full": "Local {local}\nRemote {remote}\nBase {base}\nPlan {plan}"},
+  "sync.dialog.concurrent-edit": {"compact": "Edit", "full": "Concurrent edit"},
+  "sync.dialog.delete-edit": {"compact": "Delete", "full": "Deletion versus edit"},
+  "sync.dialog.concurrent-add": {"compact": "Add", "full": "Concurrent addition"},
+  "sync.dialog.block-order": {"compact": "Order", "full": "Block order conflict"},
+  "sync.dialog.dependency": {"compact": "Dependency", "full": "Dependency conflict"},
+  "sync.reason.unit-disappeared": {"compact": "Missing", "full": "Known remote unit disappeared; absence does not mean deletion."},
+  "sync.reason.unit-local-missing": {"compact": "Recover", "full": "Recover the missing local unit from the exact remote state; do not infer deletion."},
+  "sync.reason.unit-unchanged": {"compact": "Unchanged", "full": "Unchanged since the device baseline."},
+  "sync.reason.unit-agree": {"compact": "Match", "full": "Local and remote complete fingerprints agree."},
+  "sync.reason.unit-tombstone": {"compact": "Conflict", "full": "Identical native trees report contradictory deletion states."},
+  "sync.reason.unit-local-changed": {"compact": "Local", "full": "Only committed local content changed."},
+  "sync.reason.unit-remote-changed": {"compact": "Remote", "full": "Only committed remote content changed."},
+  "sync.reason.unit-diverged": {"compact": "Conflict", "full": "Both sides changed; review and merge the differences."},
+  "sync.reason.unit-unbased-agree": {"compact": "Match", "full": "Complete fingerprints agree even without a prior baseline."},
+  "sync.reason.unit-unbased-diverged": {"compact": "Conflict", "full": "Local and remote content differ without a common synchronized baseline."},
+  "sync.reason.unit-new-local": {"compact": "Local", "full": "New committed local unit."},
+  "sync.reason.unit-new-remote": {"compact": "Remote", "full": "New committed remote unit."},
+  "sync.reason.unit-none": {"compact": "None", "full": "No unit."},
+  "sync.reason.org-unknown-local": {"compact": "Unknown", "full": "Local organization snapshot is unknown; it is not an empty organization."},
+  "sync.reason.org-unchanged": {"compact": "Unchanged", "full": "Organization unchanged from the authenticated baseline."},
+  "sync.reason.org-agree": {"compact": "Match", "full": "Organization contents match."},
+  "sync.reason.org-initialize": {"compact": "Initialize", "full": "Initialize organization metadata on a legacy or empty remote."},
+  "sync.reason.org-remote-changed": {"compact": "Remote", "full": "Only remote organization changed."},
+  "sync.reason.org-local-changed": {"compact": "Local", "full": "Only local organization changed."},
+  "sync.reason.org-disappeared": {"compact": "Missing", "full": "Known remote organization disappeared; explicit local recovery is required."},
+  "sync.reason.org-diverged": {"compact": "Conflict", "full": "Independent or unbased organization edits; explicitly review the exact version."},
+  "sync.reason.warning-pending": {"compact": "Pending", "full": "An unfinished device transaction must be resumed or explicitly released before new approval."},
+  "sync.reason.unknown": {"compact": "Unknown", "full": "Unrecognized diagnostic; open Details to review the original."}
 }
