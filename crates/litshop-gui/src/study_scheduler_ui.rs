@@ -1808,7 +1808,8 @@ impl AgentWindow {
 /// generation-bound owner model. Closing never approves an attempt.
 struct TaskAttemptDialog {
     owner: DialogOwner<AgentWindow>,
-    rows: Vec<(bool, String)>,
+    rows: AttemptReviewRows,
+    show_details: bool,
     token: Option<Arc<()>>,
 }
 impl TaskAttemptDialog {
@@ -1822,7 +1823,8 @@ impl TaskAttemptDialog {
         });
         Self {
             owner,
-            rows: vec![],
+            rows: AttemptReviewRows::default(),
+            show_details: false,
             token: None,
         }
     }
@@ -2150,17 +2152,16 @@ impl TaskAttemptDialog {
                     .p_2()
                     .child(
                         gpui::uniform_list(
-                            "task-attempt-review-rows",
-                            self.rows.len(),
+                            if self.show_details { "task-attempt-review-details" } else { "task-attempt-review-rows" },
+                            self.rows.view(self.show_details).len(),
                             cx.processor(|this: &mut Self, range: std::ops::Range<usize>, _, _| {
                                 range
                                     .map(|i| {
-                                        let (heading, text) = &this.rows[i];
+                                        let (heading, text) = &this.rows.view(this.show_details)[i];
                                         div()
                                             .w_full()
                                             .h(px(20.))
                                             .text_sm()
-                                            .font_family("monospace")
                                             .when(*heading, |d| {
                                                 d.text_color(rgb(ds::ACCENT))
                                                     .font_weight(gpui::FontWeight::SEMIBOLD)
@@ -2184,6 +2185,18 @@ impl TaskAttemptDialog {
                             .on_click(cx.listener(|_, _, window, _| window.remove_window())),
                     )
                     .child(div().flex_1())
+                    .child(
+                        act(
+                            "task-review-detail-toggle",
+                            if self.show_details { "chevron-up" } else { "chevron-down" },
+                            if self.show_details { "study.task.review-summary" } else { "study.task.review-details" },
+                            true,
+                        )
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            this.show_details = !this.show_details;
+                            cx.notify();
+                        })),
+                    )
                     .child(
                         act(
                             "task-review-approve",
@@ -2225,10 +2238,12 @@ impl Render for TaskAttemptDialog {
             self.token = Some(token);
             if let Some(rows) = rows {
                 self.rows = rows;
+                self.show_details = false;
             }
         } else {
             self.token = None;
-            self.rows.clear();
+            self.rows = AttemptReviewRows::default();
+            self.show_details = false;
         }
         let title = if self.token.is_some() {
             "study.task.launch-review"
@@ -2333,132 +2348,255 @@ fn tool_label(name: &str) -> &'static str {
         _ => "study.task.grant-tools",
     }
 }
-/// Visible exact content with conservative width fitting 760px minimum,
-/// Unicode double-width handling and reversible escapings. No truncation.
-fn attempt_review_rows(r: &StudyAttemptReview) -> Vec<(bool, String)> {
-    let mut rows = Vec::new();
-    let mut add = |key: &str, value: &str| {
-        rows.push((true, i18n::text(key).to_string()));
-        for (index, raw) in value.split('\n').enumerate() {
-            let line = if index == 0 && matches!(key, "study.task.program" | "study.task.grant-summary" | "study.task.auxiliary") {
-                super::agent_review_view::path_review_text(raw)
-            } else {
-                approval_visible(raw)
-            };
-            let mut out = String::new();
-            let mut width = 0;
-            for c in line.chars() {
-                let w = if c.is_ascii() { 1 } else { 2 };
-                if width + w > 64 && !out.is_empty() {
-                    rows.push((false, std::mem::take(&mut out)));
-                    width = 0;
-                }
-                out.push(c);
-                width += w;
-            }
-            rows.push((false, out));
+// A launch review always retains the original immutable StudyAttemptReview.
+// These owner-only rows are a presentation projection. Expanding details
+// does not create a new approval, and neither view is used by the dispatcher.
+#[derive(Default)]
+struct AttemptReviewRows {
+    summary: Vec<(bool, String)>,
+    details: Vec<(bool, String)>,
+}
+impl AttemptReviewRows {
+    fn view(&self, detailed: bool) -> &[(bool, String)] {
+        if detailed { &self.details } else { &self.summary }
+    }
+}
+type ReviewRows = Vec<(bool, String)>;
+
+fn review_wrap(rows: &mut ReviewRows, heading: bool, line: &str) {
+    let mut out = String::new();
+    let mut width = 0;
+    for c in line.chars() {
+        let w = if c.is_ascii() { 1 } else { 2 };
+        if width + w > 80 && !out.is_empty() {
+            rows.push((heading, std::mem::take(&mut out)));
+            width = 0;
         }
-        rows.push((false, String::new()));
-    };
+        out.push(c);
+        width += w;
+    }
+    rows.push((heading, out));
+}
+fn review_lines(rows: &mut ReviewRows, label: &str, value: &str, path: bool) {
+    review_wrap(rows, true, label);
+    // Wrap real text, never escaped JSON indentation. User-supplied invisible
+    // characters remain explicit escapes, as in all other approval views.
+    for raw in value.split('\n') {
+        let line = if path {
+            super::agent_review_view::path_review_text(raw)
+        } else {
+            approval_visible(raw)
+        };
+        review_wrap(rows, false, &line);
+    }
+}
+fn review_field(rows: &mut ReviewRows, key: &str, value: &str) {
+    review_lines(rows, i18n::text(key), value, false);
+}
+fn review_path(rows: &mut ReviewRows, key: &str, path: &str) {
+    review_lines(rows, i18n::text(key), path, true);
+}
+
+// Optional diagnostics use field/value rows instead of a single raw
+// serialized payload. Unknown fields and exact scalar values remain visible.
+fn review_value(rows: &mut ReviewRows, label: &str, v: &serde_json::Value) {
+    use serde_json::Value;
+    match v {
+        Value::Object(fields) if !fields.is_empty() => {
+            for (key, value) in fields {
+                review_value(rows, &format!("{label} / {}", approval_visible(key)), value);
+            }
+        }
+        Value::Array(values) if !values.is_empty() => {
+            for (i, value) in values.iter().enumerate() {
+                review_value(rows, &format!("{label} [{}]", i + 1), value);
+            }
+        }
+        Value::String(s) => review_lines(rows, label, s, false),
+        _ => review_lines(rows, label, &v.to_string(), false),
+    }
+}
+
+fn attempt_scope_summary(rows: &mut ReviewRows, scope: &serde_json::Value) {
+    let labels = scope["tools"].as_array().into_iter().flatten()
+        .filter_map(|v| v.as_str())
+        .map(|name| {
+            let key = tool_label(name);
+            if key == "study.task.grant-tools" { name.to_owned() } else { i18n::compact(key).into() }
+        }).collect::<Vec<String>>();
+    if !labels.is_empty() {
+        review_field(rows, "study.task.grant-tools", &labels.join(" · "));
+    }
+    let library = &scope["library_scope"];
+    if library.is_object() {
+        let kind = match library["kind"].as_str() {
+            Some("selected_items") => i18n::text("research.scope.selected"),
+            Some("whole_library") => i18n::text("research.scope.library"),
+            Some("reviewed_collections") => i18n::text("research.scope.collection"),
+            Some(other) => other,
+            None => i18n::text("research.launch.exact-scope"),
+        };
+        let text = library["approved_ids"].as_array().map_or_else(
+            || kind.to_owned(),
+            |ids| format!("{kind} · {} {}", ids.len(), i18n::compact("study.task.grant-refs")),
+        );
+        review_field(rows, "study.task.grant-literature", &text);
+    }
+    let todo = &scope["todo_scope"];
+    if todo.is_object() {
+        let mode = if todo["scope"] == "current_project_schedule_including_future_appended_tasks" {
+            i18n::text("study.task.review-schedule-live")
+        } else { i18n::text("research.launch.exact-scope") };
+        review_field(rows, "research.todo.scope", mode);
+    }
+    let workspace = &scope["workspace_scope"];
+    if workspace.is_object() {
+        let rights = [
+            ("list", "agent.tool.workspace-list"),
+            ("read", "research.launch.effect.read"),
+            ("write", "research.launch.effect.write"),
+            ("delete", "research.launch.effect.delete"),
+        ].into_iter().filter(|(right,_)| workspace["rights"][right] == serde_json::Value::Bool(true))
+            .map(|(_, key)| i18n::compact(key)).collect::<Vec<_>>();
+        if !rights.is_empty() {
+            review_field(rows, "study.task.review-workspace-rights", &rights.join(" · "));
+        }
+        if let Some(root) = workspace["workspace_root"].as_str() {
+            review_path(rows, "study.task.grant-workspace", root);
+        }
+    }
+}
+fn attempt_review_rows(r: &StudyAttemptReview) -> AttemptReviewRows {
+    let mut result = AttemptReviewRows::default();
+    let rows = &mut result.summary;
     let task = r.task();
     let launch = r.launch();
     let profile = launch.profile();
-    add(
-        "study.task.title",
-        &format!("{}\n{} · r{}", task.title, task.id, task.revision),
-    );
-    add(
-        "study.task.profile",
-        &format!("{} · {} · r{}", profile.name, profile.id, profile.revision),
-    );
-    if let Some(role)=r.agent_role(){
-        add("study.agent.role",&format!("{} · {}
-{} · r{}
-{}",role.name,i18n::text(super::study_agent_roles_ui::role_key(role.role)),role.id,role.revision,role.profile_id));
+    review_field(rows, "study.task.title", &task.title);
+    review_field(rows, "study.task.profile", &format!("{} · r{}", profile.name, profile.revision));
+    if let Some(role) = r.agent_role() {
+        review_field(rows, "study.agent.role", &scheduler_role_label(profile, role));
     }
-    add(
-        "study.task.scope",
-        i18n::text(if r.research().is_some() {
-            "study.task.granted-scope-value"
-        } else {
-            "study.task.scope-value"
-        }),
-    );
     if let Some(scope) = r.research() {
-        add(
-            "study.task.grant-summary",
-            &format!(
-                "{}\n{} · r{}",
-                scope.project_root.display(),
-                scope.project_id,
-                scope.project_generation
-            ),
-        );
-        add(
-            "study.task.scope",
-            &serde_json::to_string_pretty(&scope.owner_scope).unwrap_or_default(),
-        );
-        if let Some(v) = scope.owner_project.as_ref() {
-            add(
-                "study.task.project-disclosure",
-                &serde_json::to_string_pretty(v).unwrap_or_default(),
-            );
+        review_lines(rows, i18n::compact("study.task.grant-summary"), &scope.project_root.to_string_lossy(), true);
+        attempt_scope_summary(rows, &scope.owner_scope);
+        if scope.owner_project.is_some() {
+            review_lines(rows, i18n::compact("study.task.project-disclosure"), i18n::text("study.task.review-retained"), false);
         }
     }
-    add("study.task.program", &launch.program().to_string_lossy());
-    add("study.task.hash", launch.sha256());
-    add(
-        "study.task.args",
-        &profile.launch_args().and_then(|args| Ok(serde_json::to_string_pretty(&args)?)).unwrap_or_default(),
-    );
-    for (path, sha) in launch.auxiliary_hashes() {
-        add(
-            "study.task.auxiliary",
-            &format!("{}\n{}", path.display(), sha),
-        );
+    review_field(rows, "study.task.scope", i18n::text(if r.research().is_some() {
+        "study.task.granted-scope-value"
+    } else {
+        "study.task.scope-value"
+    }));
+    review_path(rows, "study.task.program", &launch.program().to_string_lossy());
+    review_field(rows, "study.task.route", &launch.network_summary());
+    review_field(rows, "study.task.auth", i18n::text(if r.allows_profile_auth() {
+        "study.task.auth-allowed"
+    } else {
+        "study.task.auth-denied"
+    }));
+
+    let rows = &mut result.details;
+    review_field(rows, "study.task.title", &format!("{}\n{} · r{}", task.title, task.id, task.revision));
+    review_field(rows, "study.task.profile", &format!("{} · {} · r{}", profile.name, profile.id, profile.revision));
+    if let Some(role) = r.agent_role() {
+        review_field(rows, "study.agent.role", &format!("{} · {}\n{} · r{}\n{}",role.name,i18n::text(super::study_agent_roles_ui::role_key(role.role)),role.id,role.revision,role.profile_id));
     }
-    add(
-        "study.task.options",
-        &serde_json::to_string_pretty(&profile.config_choices).unwrap_or_default(),
-    );
-    add("study.task.timeout", &profile.timeout_seconds.to_string());
-    add("study.task.route", &launch.network_summary());
-    add(
-        "study.task.auth",
-        &format!(
-            "{}\n{}: {}\n{}: {}",
-            i18n::text(if r.allows_profile_auth() {
-                "study.task.auth-allowed"
-            } else {
-                "study.task.auth-denied"
-            }),
-            i18n::text("study.task.env"),
-            serde_json::to_string(&profile.environment_refs).unwrap_or_default(),
-            i18n::text("study.task.auth-home"),
-            profile.persistent_auth_home
-        ),
-    );
     if let Some(scope) = r.research() {
-        if !study_runner::scheduled_xml(profile){add("study.task.system-instructions", &scope.system_prompt);}
-        add(
-            "study.task.tool-definitions",
-            &serde_json::to_string_pretty(&scope.definitions).unwrap_or_default(),
-        );
+        review_path(rows, "study.task.grant-summary", &scope.project_root.to_string_lossy());
+        review_lines(rows, i18n::compact("study.task.grant-summary"), &format!("{} · r{}", scope.project_id, scope.project_generation), false);
+        review_value(rows, i18n::text("study.task.scope"), &scope.owner_scope);
+        if let Some(v) = scope.owner_project.as_ref() {
+            review_value(rows, i18n::text("study.task.project-disclosure"), v);
+        }
     }
-    if let Ok(Some(prompt))=r.xml_system_prompt(){add("study.task.system-instructions",&prompt);}
-    // Host lifecycle is always installed; it is not a permission item. Its
-    // exact binding is still enforced by the runner and the tool factory.
-    add("study.task.outbound", r.prompt());
-    add(
-        "study.task.launch-review",
-        i18n::text("study.task.review-hint"),
-    );
-    rows
+    review_path(rows, "study.task.program", &launch.program().to_string_lossy());
+    review_field(rows, "study.task.hash", launch.sha256());
+    if let Ok(args) = profile.launch_args() {
+        for (i, arg) in args.iter().enumerate() {
+            review_lines(rows, &format!("{} [{}]", i18n::compact("study.task.args"), i + 1), arg, false);
+        }
+    }
+    for (path, sha) in launch.auxiliary_hashes() {
+        review_path(rows, "study.task.auxiliary", &path.to_string_lossy());
+        review_field(rows, "study.task.hash", sha);
+    }
+    if !profile.config_choices.is_empty() {
+        if let Ok(value) = serde_json::to_value(&profile.config_choices) {
+            review_value(rows, i18n::text("study.task.options"), &value);
+        }
+    }
+    review_field(rows, "study.task.timeout", &profile.timeout_seconds.to_string());
+    review_field(rows, "study.task.route", &launch.network_summary());
+    review_field(rows, "study.task.auth", i18n::text(if r.allows_profile_auth() {
+        "study.task.auth-allowed"
+    } else { "study.task.auth-denied" }));
+    for name in &profile.environment_refs {
+        review_field(rows, "study.task.env", name);
+    }
+    review_field(rows, "study.task.auth-home", i18n::compact(if profile.persistent_auth_home {
+        "agent.settings.on"
+    } else { "agent.settings.off" }));
+    if let Some(scope) = r.research() {
+        if !study_runner::scheduled_xml(profile) {
+            review_field(rows, "study.task.system-instructions", &scope.system_prompt);
+        }
+        if let Ok(definitions) = serde_json::to_value(&scope.definitions) {
+            review_value(rows, i18n::text("study.task.tool-definitions"), &definitions);
+        }
+    }
+    if let Ok(Some(prompt)) = r.xml_system_prompt() {
+        review_field(rows, "study.task.system-instructions", &prompt);
+    }
+    // Lifecycle and actual outbound prompt remain exact, independently of the
+    // concise presentation. No scheduler or grant changes in this module.
+    if let Some(definitions) = r.lifecycle_definitions() {
+        if let Ok(value) = serde_json::to_value(definitions) {
+            review_value(rows, i18n::text("lifecycle.control"), &value);
+        }
+    }
+    review_field(rows, "study.task.outbound", r.prompt());
+    review_field(rows, "study.task.launch-review", i18n::text("study.task.review-hint"));
+    result
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[test]
+    fn semantic_attempt_summary_keeps_actual_scope_without_raw_schema() {
+        let scope = serde_json::json!({
+            "tools": ["list_study_tasks", "list_study_task_history", "read_workspace_file", "unrecognized_fixture"],
+            "library_scope": {"kind":"selected_items", "approved_ids":["id-a", "id-b"]},
+            "todo_scope": {"scope":"current_project_schedule_including_future_appended_tasks","schema":{"private_diagnostic_fixture":true}},
+            "workspace_scope": {"workspace_root":"/tmp/研究 文件", "rights":{"list":false,"read":true,"write":false,"delete":false}}
+        });
+        let mut rows = vec![];
+        attempt_scope_summary(&mut rows, &scope);
+        let primary = rows.into_iter().map(|(_,text)| text).collect::<Vec<_>>().join("\n");
+        for expected in [
+            i18n::compact("agent.tool.todo-list"), i18n::compact("agent.tool.todo-history"),
+            i18n::compact("research.launch.effect.read"), i18n::text("study.task.review-schedule-live"),
+            "2", "/tmp/研究 文件", "unrecognized_fixture"
+        ] { assert!(primary.replace('\n', "").contains(expected), "{expected}"); }
+        for unexpected in ["private_diagnostic_fixture","id-a","id-b","\\u{0020}",i18n::compact("research.launch.effect.delete")] {
+            assert!(!primary.contains(unexpected), "{unexpected}");
+        }
+        assert_eq!(scope["library_scope"]["approved_ids"].as_array().unwrap().len(),2);
+    }
+    #[test]
+    fn diagnostic_rows_wrap_long_bilingual_fields_without_json_indentation() {
+        let value = format!("{} with exact interior spaces", "研究验证".repeat(100));
+        let source = serde_json::json!({"unexpected_long_诊断字段": {"argv":[value.clone(), "opaque argument"]}});
+        let mut rows = vec![];
+        review_value(&mut rows,"Scope",&source);
+        assert!(rows.iter().filter(|(heading,_)|*heading).any(|(_,row)|row.contains("unexpected_long_诊断字段")));
+        let scalars = rows.iter().filter(|(heading,_)|!*heading).map(|(_,row)|row.as_str()).collect::<Vec<_>>().join("");
+        assert_eq!(scalars, format!("{value}opaque argument"));
+        assert!(!scalars.contains("\\u{0020}"));
+        assert!(rows.iter().all(|(_,row)|row.chars().map(|c|if c.is_ascii(){1}else{2}).sum::<usize>()<=80));
+    }
     #[test]
     fn scheduler_role_label_deduplicates_default_alias_across_locales_and_profile_rename(){
         use litshop_research::study_project::StudyAgentRole;
