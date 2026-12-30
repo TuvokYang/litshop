@@ -170,6 +170,7 @@ async fn connect(addr: Address, b: &Budget<'_>) -> Result<Connection> {
     validate_local_address(&addr)?;
     b.wait(async {
         Builder::address(addr)?
+            .auth_mechanism(zbus::AuthMechanism::External)
             .max_queued(16)
             .method_timeout(Duration::from_secs(2))
             .build()
