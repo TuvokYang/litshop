@@ -11,6 +11,7 @@ pub mod turn_telemetry;
 pub mod turn_transcript;
 mod research_controls;
 pub mod agent_profiles;
+pub mod agent_settings_projection;
 pub mod approval_policy;
 pub mod agent_runtime_options;
 mod agent_home;
