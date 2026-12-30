@@ -47,7 +47,8 @@
         {"command": "litshop.createItem", "when": "litshop.writer"},
         {"command": "litshop.editItem", "when": "false"},
         {"command": "litshop.revokeWriter", "when": "litshop.writer"},
-        {"command": "litshop.reconcileMutation", "when": "litshop.writer"}
+        {"command": "litshop.reconcileMutation", "when": "litshop.writer"},
+        {"command": "litshop.openResearchProgress", "when": "false"}
       ]
     }
   },

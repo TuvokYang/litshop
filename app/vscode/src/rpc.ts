@@ -4,7 +4,7 @@ import { createHash, randomUUID } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import { create, fromBinary, toBinary, type MessageInitShape } from '@bufbuild/protobuf';
 import {
-  ApplicationRequestSchema, FrameSchema, HostResponseSchema, EditableMetadataSchema, MutationReviewSchema, ReviewMetadataMutationSchema, InspectMetadataRecoverySchema, RecoveryStatusSchema, RecoveryReviewSchema, ResearchProgressScopeSchema, ResearchProgressSelectionSchema, ResearchProgressCursorSchema, ResearchTaskStatus, ResearchTodoStatus, PreviewAvailability, DocumentKind, MutationDisposition, RecoveryState, RecoveryAction,
+  ApplicationRequestSchema, FrameSchema, HostResponseSchema, EditableMetadataSchema, MutationReviewSchema, ReviewMetadataMutationSchema, InspectMetadataRecoverySchema, RecoveryStatusSchema, RecoveryReviewSchema, ResearchProgressScopeSchema, ResearchProgressHeaderSchema, ResearchProgressSelectionSchema, ResearchProgressCursorSchema, ResearchTaskStatus, ResearchTodoStatus, PreviewAvailability, DocumentKind, MutationDisposition, RecoveryState, RecoveryAction,
   type ApplicationResponse, type Capabilities, type Frame, type ItemCursor, type ItemPage, type ItemDetail, type ResearchPage,
   type EditableMetadata, type MutationReview, type MutationReceipt, type EventCursor, type CommittedEvents,
   type InspectMetadataRecovery, type RecoveryStatus, type RecoveryReview, type RecoveryOutcome,
@@ -237,7 +237,7 @@ export class ApplicationClient {
   private recoveryInspection?:{request:Uint8Array;status:RecoveryStatus;wire:Uint8Array};
   private pendingRecovery?:{review:RecoveryReview;wire:Uint8Array;recoveryId:string;stateSha256:string;operationId:string;reviewSha256:string};
   private eventCursor?:EventCursor;
-  private progressViews=new Map<string,{header:ResearchProgressHeader;scope:ResearchProgressScope;scopeWire:Uint8Array;busy:boolean;issued:Map<string,Uint8Array>}>();
+  private progressViews=new Map<string,{header:ResearchProgressHeader;headerWire:Uint8Array;scope:ResearchProgressScope;scopeWire:Uint8Array;busy:boolean;issued:Map<string,Uint8Array>}>();
   private progressOpening=0;
   private constructor(private readonly child: ChildProcessWithoutNullStreams, private readonly host: HostProbe, private readonly timeout: number) {
     this.exited = new Promise(resolve => child.once('close', () => resolve()));
@@ -446,7 +446,7 @@ export class ApplicationClient {
       validateProgressHeader(header,project);
       const scope=fromBinary(ResearchProgressScopeSchema,toBinary(ResearchProgressScopeSchema,header.scope!));
       demand(!this.progressViews.has(scope.viewId),'Reused research progress view ID');
-      this.progressViews.set(scope.viewId,{header,scope,scopeWire:toBinary(ResearchProgressScopeSchema,scope),busy:false,issued:new Map()});
+      this.progressViews.set(scope.viewId,{header,headerWire:toBinary(ResearchProgressHeaderSchema,header),scope,scopeWire:toBinary(ResearchProgressScopeSchema,scope),busy:false,issued:new Map()});
       return header;
     }catch(e){if(!(e instanceof RpcProblem&&e.code!==undefined))await this.dispose();throw e;}
     finally{this.progressOpening--;}
@@ -455,7 +455,7 @@ export class ApplicationClient {
    * for this very selection. A stale head requires explicit Refresh/Open. */
   async readResearchProgress(header:ResearchProgressHeader,kind:ProgressSelectionInput,cursor?:ResearchProgressCursor):Promise<ResearchProgressPage>{
     const caps=this.requireProgress(),scope=header.scope,held=scope?this.progressViews.get(scope.viewId):undefined;
-    demand(held&&held.header===header&&scope&&exactBytes(held.scopeWire,toBinary(ResearchProgressScopeSchema,scope))&&!held.busy,'Research progress view is closed, changed or busy');
+    demand(held&&held.header===header&&scope&&exactBytes(held.headerWire,toBinary(ResearchProgressHeaderSchema,header))&&exactBytes(held.scopeWire,toBinary(ResearchProgressScopeSchema,scope))&&!held.busy,'Research progress view is closed, changed or busy');
     const selection=create(ResearchProgressSelectionSchema,{kind});
     demand(['tasks','todos','attempts'].includes(selection.kind.case??''),'Choose a research projection');
     if(selection.kind.case==='todos'&&selection.kind.value.taskId!==undefined)demand(canonicalUuid(selection.kind.value.taskId),'Invalid selected task');

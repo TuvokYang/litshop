@@ -24,9 +24,9 @@ test('reject injected CSP, nonce, fixture, scripts and external resource referen
   assert.match(page,/a=&quot;x&quot;&amp;b=&lt;x&gt;/);assert(!page.includes('a="x"'));
 });
 
-import { SharedResearchBridge, type ResearchClear } from '../src/shared_research_bridge';
+import { SharedResearchBridge } from '../src/shared_research_bridge';
 test('unavailable read-only task bridge responds only to exact ready; all intents are denied',()=>{
-  const sent:ResearchClear[]=[];const bridge=new SharedResearchBridge(m=>sent.push(m));
+  const sent:unknown[]=[];const bridge=new SharedResearchBridge(m=>sent.push(m));
   bridge.clear();assert.equal(sent.length,0);
   for(const malformed of [null,{type:'research.ready'},{version:2,type:'research.ready'},{version:1,type:'research.ready',command:'send'},{version:1,type:'research.intent',command:'send'}])assert(!bridge.receive(malformed));
   assert(bridge.receive({version:1,type:'research.ready'}));assert.deepEqual(sent,[{version:1,type:'research.clear'}]);

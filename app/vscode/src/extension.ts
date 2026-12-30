@@ -97,6 +97,9 @@ class ReadTree implements vscode.TreeDataProvider<Row>, vscode.Disposable {
   currentItem(candidate:unknown):ItemSummary|undefined{
     return this.rows.find((row):row is Extract<Row,{kind:'item'}>=>row===candidate&&row.kind==='item'&&row.generation===this.generation)?.item;
   }
+  currentStudy(candidate:unknown):ResearchSummary|undefined{
+    return this.rows.find((row):row is Extract<Row,{kind:'study'}>=>row===candidate&&row.kind==='study'&&row.generation===this.generation)?.study;
+  }
   async more(generation:number){
     if(generation!==this.generation||this.cursor===undefined)return;
     await this.page(); if(generation===this.generation)this.change.fire(undefined);
@@ -110,6 +113,7 @@ class ReadTree implements vscode.TreeDataProvider<Row>, vscode.Disposable {
     if(row.kind==='study'){
       const item=new vscode.TreeItem(safeLabel(row.study.name)||'Untitled');
       item.id=`research:${row.study.id}`;item.iconPath=new vscode.ThemeIcon('folder-library');item.description=`${row.study.references} refs`;
+      if(this.client()?.canReadProgress)item.command={command:'litshop.openResearchProgress',title:'Open research progress',arguments:[row]};
       return item;
     }
     if(row.kind==='more'){
@@ -155,6 +159,7 @@ class Workbench implements vscode.Disposable {
       vscode.commands.registerCommand('litshop.editItem',(row:unknown)=>row===undefined?report('Choose a current literature item'):this.mutate(row).catch(e=>report(userError(e)))),
       vscode.commands.registerCommand('litshop.revokeWriter',handle(()=>this.revoke())),
       vscode.commands.registerCommand('litshop.reconcileMutation',handle(()=>this.reconcile())),
+      vscode.commands.registerCommand('litshop.openResearchProgress',(row:unknown)=>this.openResearchProgress(row).catch(e=>report(userError(e)))),
       vscode.commands.registerCommand('litshop.disconnect',handle(()=>this.disconnect())),
       vscode.commands.registerCommand('litshop.refresh',handle(()=>this.refresh())),
       vscode.commands.registerCommand('litshop.search',handle(()=>this.search())),
@@ -166,7 +171,13 @@ class Workbench implements vscode.Disposable {
     );
     context.subscriptions.push(this);
   }
-  private refresh(){this.library.reset();this.research.reset();this.sharedResearch.refresh();}
+  private refresh(){this.library.reset();this.research.reset();this.sharedResearch.reset();}
+  private async openResearchProgress(row:unknown){
+    const project=this.research.currentStudy(row);
+    if(!project||!this.client?.canReadProgress)throw new RpcProblem("Choose a current research project with progress read capability");
+    void vscode.commands.executeCommand(SharedResearchViewProvider.viewId+".focus");
+    await this.sharedResearch.selectProject(project);
+  }
   private async search(){
     if(!this.client||this.client.isClosed)return;
     const q=await vscode.window.showInputBox({title:'Search Literature',prompt:'Title or metadata',value:this.library.query,validateInput:v=>Buffer.byteLength(v,'utf8')>2048?'Search is too long':undefined});
