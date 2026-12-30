@@ -34,6 +34,8 @@ pub struct State {
     pub fail_dir_head_put: bool,
     pub drop_dir_head_before_commit: bool,
     pub drop_dir_head_after_commit: bool,
+    pub drop_workspace_head_before_commit: bool,
+    pub drop_workspace_head_after_commit: bool,
     pub hold_gate_put_before_commit: bool,
     pub gate_put_waiting: bool,
     pub release_gate_put: bool,
@@ -410,7 +412,9 @@ fn handle_connection(mut socket: TcpStream, data: &Arc<Mutex<State>>) -> std::io
                 // bytes or pointer touched, parent may kill blocked client.
                 return Ok(());
             }
-            if path.ends_with("/DIRHEAD.enc") && s.drop_dir_head_before_commit {
+            if (path.ends_with("/DIRHEAD.enc") && s.drop_dir_head_before_commit) ||
+                (path.starts_with("/litshop-workspaces-v1/") && path.ends_with("/HEAD.json") &&
+                 s.files.contains_key(path) && s.drop_workspace_head_before_commit) {
                 // Actual TCP response lost; do not mutate remote file.
                 return Ok(());
             }
@@ -470,7 +474,8 @@ fn handle_connection(mut socket: TcpStream, data: &Arc<Mutex<State>>) -> std::io
                 && s.files.contains_key(path)
             {
                 "412 Precondition Failed"
-            } else if (path.ends_with("HEAD.enc") || path.contains("/storage/ancestry-reclaim/v1/"))
+            } else if (path.ends_with("HEAD.enc") || path.contains("/storage/ancestry-reclaim/v1/") ||
+                (path.starts_with("/litshop-workspaces-v1/") && path.ends_with("/HEAD.json")))
                 && s.files.contains_key(path)
             {
                 let valid_tag = s.files.get(path).map(|(_, tag)| tag) == headers.get("if-match");
@@ -504,8 +509,10 @@ fn handle_connection(mut socket: TcpStream, data: &Arc<Mutex<State>>) -> std::io
                         s.fail_after_unit_commit_get = false;
                         s.pending_failed_gets.insert(path.to_owned(), 1);
                     }
-                    if path.ends_with("/DIRHEAD.enc") && s.drop_dir_head_after_commit {
+                    if (path.ends_with("/DIRHEAD.enc") && s.drop_dir_head_after_commit) ||
+                       (path.starts_with("/litshop-workspaces-v1/") && path.ends_with("/HEAD.json") && s.drop_workspace_head_after_commit) {
                         s.drop_dir_head_after_commit = false;
+                        s.drop_workspace_head_after_commit = false;
                         // Commit really happened, then sever the socket.
                         return Ok(());
                     }
@@ -517,7 +524,7 @@ fn handle_connection(mut socket: TcpStream, data: &Arc<Mutex<State>>) -> std::io
                 s.files.insert(path.into(), (body, tag));
                 *s.puts.entry(path.into()).or_default() += 1;
                 if path.contains("/revisions/")
-                    && path.ends_with("/manifest.enc")
+                    && (path.ends_with("/manifest.enc") || (path.starts_with("/litshop-workspaces-v1/") && path.ends_with("/manifest.json")))
                     && s.hold_manifest_ack
                 {
                     s.hold_manifest_ack = false;

@@ -13,6 +13,8 @@ use litshop_research::study_scheduler::TaskStatus;
 pub(super) mod dashboard;
 #[path="study_todo_history_ui.rs"]
 mod todo_history_ui;
+#[path="study_workspace_sync_ui.rs"]
+mod workspace_sync_ui;
 #[path="study_work_cache.rs"]
 pub(super) mod work_cache;
 use work_cache::{WorkCache,WorkLookup,WorkOwner,WorkRequest};
@@ -1443,6 +1445,10 @@ impl AgentWindow {
                                             .build(window, cx)
                                     }),
                             )
+                            .child(compact(enabled,"study-workspace-sync","sync","workspace.sync.title")
+                                .when(enabled,|el|el.on_click(cx.listener(|this,_,window,cx|{
+                                    let result=this.open_workspace_sync(window,cx);this.report(result,cx);
+                                }))))
                             .child(
                                 compact(true, "study-copy-workspace", "copy", "study.copy")
                                     .on_click(cx.listener({
