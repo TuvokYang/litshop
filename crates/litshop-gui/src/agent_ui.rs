@@ -515,6 +515,7 @@ pub(super) struct AgentWindow{
     active:String,
     config_open:bool,
     add_profile_dialog:bool,
+    add_receipt:Option<std::rc::Rc<std::cell::Cell<Option<String>>>>,
     form:ProfileForm,
     settings_page:SettingsPage,
     tools_group_open:Option<tool_presentation::ToolGroup>,
@@ -584,7 +585,7 @@ impl AgentWindow{
             #[cfg(target_os="linux")] verification:None,
             #[cfg(target_os="linux")] managed_root_form:None,catalog:catalog_ui::CatalogUi::default(),chat_filing:Default::default(),project_ui:study_project_ui::ProjectUi::entry(!explicit_settings),scheduler_ui:study_scheduler_ui::SchedulerUi::default(),registry,registry_error,pending_delete:None,
             conversations:BTreeMap::from([(initial_id.clone(),conversation)]),active:initial_id,
-            config_open:explicit_settings,add_profile_dialog:false,form,settings_page:SettingsPage::Connection,tools_group_open:None,profile_search,_profile_search_subscription:profile_search_subscription,profile_probes:BTreeMap::new(),settings_notice:None,floating,embedded:false,caption_minimizable:!floating,sidebar_collapsed:false,error:None,review:None,launch_review_job:None,auth_tx,auth_rx,auth_pending:VecDeque::new(),closing:Arc::new(AtomicBool::new(false)),reviewed_history:None,test_review:false,test_return:None,closing_conversations:BTreeSet::new()};
+            config_open:explicit_settings,add_profile_dialog:false,add_receipt:None,form,settings_page:SettingsPage::Connection,tools_group_open:None,profile_search,_profile_search_subscription:profile_search_subscription,profile_probes:BTreeMap::new(),settings_notice:None,floating,embedded:false,caption_minimizable:!floating,sidebar_collapsed:false,error:None,review:None,launch_review_job:None,auth_tx,auth_rx,auth_pending:VecDeque::new(),closing:Arc::new(AtomicBool::new(false)),reviewed_history:None,test_review:false,test_return:None,closing_conversations:BTreeSet::new()};
         this.catalog.opened();
         {
             cx.observe_global::<ProfileRegistryChanged>(|this,cx|{
@@ -747,6 +748,8 @@ impl AgentWindow{
             }
         }else{next.insert(p.clone())?;}
         next.save(&path)?;
+        // Receipt only after the registry was saved; cancel/failure leaves the parent unchanged.
+        if let Some(receipt)=&self.add_receipt{receipt.set(Some(p.id.clone()));}
         self.form.edit=Some((p.id.clone(),p.revision));self.form.draft_id=None;
         self.registry=next;self.registry_error=None;cx.set_global(ProfileRegistryChanged);self.settings_notice=Some(i18n::text("agent.settings.saved").to_owned());Ok(())
     }
@@ -2119,8 +2122,20 @@ pub(super) fn open_agent_add_owned(library_root:PathBuf,parent:&mut Window,cx:&m
     // Real modal frame, with a parent input shield/focus restoration. The
     // child has its own form/entity; the underlying chat is never rendered as settings.
     let spec=crate::owned_dialog::DialogSpec::new(i18n::text("agent.add-agent"),560.,440.).min_size(400.,320.);
-    crate::owned_dialog::open(parent,cx,spec,move|_,window,cx|{
+    crate::owned_dialog::open(parent,cx,spec,move|owner,window,cx|{
         let mut v=AgentWindow::new(false,String::new(),library_root,true,window,cx);
+        let receipt=std::rc::Rc::new(std::cell::Cell::new(None::<String>));
+        v.add_receipt=Some(receipt.clone());
+        if let Err(e)=owner.on_closed(cx,move|parent,window,cx|{
+            let Some(id)=receipt.take() else{return};
+            if !parent.config_open || parent.add_profile_dialog || parent.settings_dirty(cx){return;}
+            let r=(||{
+                parent.reload()?;
+                anyhow::ensure!(parent.registry.profiles.iter().any(|p|p.id==id),i18n::text("agent.settings.missing"));
+                parent.reset_profile_form(Some(&id),window,cx);parent.settings_notice=None;Ok(())
+            })();parent.report(r,cx);
+        }){v.error=Some(format!("{e:#}"));}
+
         v.embedded=true;v.add_profile_dialog=true;v.reset_profile_form(None,window,cx);
         let weak=cx.weak_entity();
         window.on_window_should_close(cx,move|_,cx|weak.update(cx,|v,cx|v.confirm_discard_settings(cx)).unwrap_or(true));
