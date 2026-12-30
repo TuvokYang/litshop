@@ -117,7 +117,7 @@ pub fn inspect_pcm_audio(bytes:&[u8])->Result<AudioInfo>{
             peaks[bucket]=peaks[bucket].max(value);
         }
     }
-    let duration_ms=(u64::from(frame_count)*1000+u64::from(sample_rate)/2)/u64::from(sample_rate);
+    let duration_ms=u64::from(frame_count)*1000/u64::from(sample_rate);
     Ok(AudioInfo{channels,sample_rate,frame_count,duration_ms,peaks})
 }
 fn digest(bytes:&[u8])->String{format!("{:x}",Sha256::digest(bytes))}
