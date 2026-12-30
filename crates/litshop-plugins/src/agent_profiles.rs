@@ -230,7 +230,17 @@ impl AgentProfile {
     }
     pub fn launch_args(&self)->Result<Vec<String>>{
         ensure!(self.agy.is_default()||self.agy_launch(),"AGY-specific settings require an Antigravity ACP profile");
-        let mut args=self.args.clone();self.agy.append(&mut args)?;Ok(args)
+        let mut args=self.args.clone();self.agy.append(&mut args)?;
+        if self.agy_host_customizations_disabled() {
+            crate::agent_runtime_options::append_host_customizations_policy(&mut args)?;
+        }
+        Ok(args)
+    }
+    /// Preparing a reviewed profile that opted into host research tools does
+    /// not opt into the provider's ambient user extensions. This switch does
+    /// not mean the provider has no native/built-in tools.
+    pub(crate) fn agy_host_customizations_disabled(&self)->bool{
+        self.agy_launch()&&self.research_access!=ResearchAccess::Off
     }
     pub fn allows_role(&self,kind:AgentRoleKind)->bool{self.enabled&&self.roles.allows(kind)}
     /// Copy only executable/model configuration into a new UUID. Never

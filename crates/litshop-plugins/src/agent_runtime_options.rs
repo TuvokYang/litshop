@@ -63,6 +63,17 @@ impl ContextBudget {
     }
 }
 
+pub(crate) const CUSTOMIZATIONS:&str="--include-default-customizations";
+pub(crate) fn append_host_customizations_policy(args:&mut Vec<String>)->Result<()> {
+    ensure!(!args.iter().any(|a|a=="--"),"Cannot place the host isolation policy after an argument terminator");
+    let mut values=args.iter().filter(|arg|arg.split('=').next()==Some(CUSTOMIZATIONS));
+    let setting=format!("{CUSTOMIZATIONS}=false");
+    match values.next(){
+        Some(v)=>ensure!(v==&setting && values.next().is_none(),"Conflicting host research customizations policy"),
+        None=>args.push(setting),
+    }
+    Ok(())
+}
 /// Options for the Google Antigravity ACP subcommand; never emit a new
 /// workspace, assurance bypass, MCP bridge, credential, or terminal login.
 /// https://antigravity.google/docs/ide/extensions/acp/#flags
@@ -123,7 +134,8 @@ impl AgyOptions {
         }
         Ok(())
     }
-    pub fn check_help(&self, help: &str) -> Result<()> {
+    pub fn check_help(&self, help: &str) -> Result<()> { self.check_help_with_isolation(help,false) }
+    pub(crate) fn check_help_with_isolation(&self, help:&str,host_isolation:bool)->Result<()> {
         // Only switch declarations, never descriptions or similarly named flags.
         let flags = help
             .lines()
@@ -135,7 +147,7 @@ impl AgyOptions {
                     .map(|part| part.trim_end_matches(',').split('=').next().unwrap_or(""))
             })
             .collect::<std::collections::BTreeSet<_>>();
-        for key in self.flags() {
+        for key in self.flags().into_iter().chain(host_isolation.then_some(CUSTOMIZATIONS)) {
             ensure!(
                 flags.contains(key),
                 "Installed AGY does not advertise {key}"

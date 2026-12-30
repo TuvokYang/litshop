@@ -25,6 +25,12 @@ fn saved_profile_launches_exact_agy_args_and_caps_next_turn_before_transmission(
         sandbox: true,
         ..AgyOptions::default()
     };
+    // A plain ACP profile must preserve its unmodified provider defaults.
+    assert!(!p.launch_args()?.iter().any(|s|s.starts_with("--include-default-customizations")));
+    p.research_access=litshop_plugins::agent_profiles::ResearchAccess::Read;
+    let mut contradictory=p.clone();
+    contradictory.args.push("--include-default-customizations=true".into());
+    assert!(contradictory.review().is_err());
     p.context_budget = ContextBudget::parse("25")?;
     let reg = tmp.path().join("profiles.json");
     let mut registry = AgentRegistry::load(&reg)?;
