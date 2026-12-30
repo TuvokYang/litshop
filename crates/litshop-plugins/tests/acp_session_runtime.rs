@@ -68,6 +68,8 @@ fn actual_session_config_idle_updates_exact_cas_and_provider_dependency_state() 
         ready(s) && current(s, "thought") == select("high")
     });
     assert!(a.config_revision >= 2);
+    assert_eq!(a.started_turn_count,Some(0));
+    assert_eq!(b.started_turn_count,Some(0));
     assert_eq!(current(&a, "model"), select("small"));
     assert_eq!(
         a.negotiated.as_ref().unwrap().current_model,
@@ -117,6 +119,7 @@ fn actual_session_config_idle_updates_exact_cas_and_provider_dependency_state() 
     assert!(manager
         .send("a", "must not overlap config".into(), true)
         .is_err());
+    assert_eq!(manager.status("a").unwrap().started_turn_count,Some(0));
     assert!(manager
         .set_config_option("a", a.config_revision, "speed", ConfigValue::Boolean(true))
         .is_err());
@@ -182,6 +185,8 @@ fn actual_session_config_idle_updates_exact_cas_and_provider_dependency_state() 
         .send("a", "owned fixture prompt".into(), true)
         .unwrap();
     assert_eq!(manager.status("a").unwrap().phase, SessionPhase::Running);
+    assert_eq!(manager.status("a").unwrap().started_turn_count,Some(1));
+    assert_eq!(manager.status("b").unwrap().started_turn_count,Some(0));
     assert!(manager
         .set_config_option(
             "a",
@@ -194,6 +199,7 @@ fn actual_session_config_idle_updates_exact_cas_and_provider_dependency_state() 
         ready(s) && s.completed_turn == Some(turn)
     });
     assert_eq!(current(&done, "thought"), select("medium"));
+    assert_eq!(done.started_turn_count,Some(1));
     assert!(done.config_revision > rejected.config_revision);
     assert!(done.runtime_error.is_none());
     assert_eq!(done.usage.context.as_ref().unwrap().used, 17);

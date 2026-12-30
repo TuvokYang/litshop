@@ -441,6 +441,32 @@ fn append_turn_statistics(display:&mut UsageDisplay,stats:&litshop_plugins::turn
         }
     }
 }
+/// Compact footer summary; the total is an exact locally known count of
+/// admitted conversation rounds, not a sum of one turn's tool invocations.
+/// TPS is measured for the current/latest single turn, never a lifetime mean.
+fn turn_summary(total:Option<u64>,turn_tps:Option<f64>,running:bool)->Option<(String,String)>{
+    let mut values=vec![];
+    let mut tips=vec![];
+    if let Some(total)=total.filter(|n|*n>0){
+        values.push(total.to_string());
+        tips.push(format!("{}: {total}",i18n::text("agent.metrics.started-turns")));
+    }
+    if let Some(tps)=turn_tps.filter(|n|n.is_finite()&&*n>=0.){
+        values.push(format!("{tps:.2} TPS"));
+        tips.push(format!("{}: {tps:.2} TPS",i18n::text(if running{"agent.metrics.current-turn-tps"}else{"agent.metrics.latest-turn-tps"})));
+    }
+    (!values.is_empty()).then(||(values.join(" · "),tips.join("\n")))
+}
+pub(super) fn composer_turn_summary(status:&SessionStatus,compact:bool,cx:&App)->Option<gpui::Stateful<Div>>{
+    let tps=status.turn_statistics.as_ref().and_then(|s|s.average_tps);
+    let (label,tip)=turn_summary(status.started_turn_count,tps,status.active_turn.is_some())?;
+    let palette=composer_palette(cx);
+    Some(div().id("agent-composer-turn-summary").min_w_0().max_w(px(if compact{110.}else{156.}))
+        .h(px(COMPOSER_CONTROL_SIZE)).flex().items_center().justify_center().px_1()
+        .text_xs().text_color(rgb(palette.muted))
+        .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
+        .child(div().min_w_0().truncate().child(label)))
+}
 fn has_current_usage(usage:&litshop_plugins::acp_sessions::SessionUsageSnapshot)->bool{
     // Context and model-call counters are cleared by the actor on a
     // model/config selection change. Historical last-turn counts alone
@@ -690,6 +716,16 @@ mod tests{
         let only_amount=parse_account_quota(&serde_json::json!({"pools":[{"poolId":"balance","meters":[{"meterId":"b","unit":"USD","remaining":1.2}]}]})).unwrap();
         assert_eq!(quota_badge_text(&quota_badges(Some(&only_amount))).as_deref(),Some("1.20 USD"));
         assert_eq!(quota_badge_text(&quota_badges(None)),None);
+    }
+    #[test]
+    fn compact_turn_summary_uses_actual_count_and_single_turn_speed(){
+        assert_eq!(turn_summary(Some(8),Some(53.1234),true).unwrap().0,"8 · 53.12 TPS");
+        assert_eq!(turn_summary(Some(8),None,false).unwrap().0,"8");
+        assert_eq!(turn_summary(None,Some(0.0),false).unwrap().0,"0.00 TPS");
+        assert!(turn_summary(Some(0),None,false).is_none());
+        assert!(turn_summary(None,Some(f64::NAN),true).is_none());
+        assert!(turn_summary(Some(2),Some(11.0),true).unwrap().1.contains(i18n::text("agent.metrics.current-turn-tps")));
+        assert!(turn_summary(None,Some(11.0),false).unwrap().1.contains(i18n::text("agent.metrics.latest-turn-tps")));
     }
     #[test]
     fn provider_categories_do_not_invent_values(){

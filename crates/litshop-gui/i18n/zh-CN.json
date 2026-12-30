@@ -9947,6 +9947,18 @@
     "compact": "轮次",
     "full": "工具轮次"
   },
+  "agent.metrics.started-turns": {
+    "compact": "轮次",
+    "full": "累计已启动 ACP 对话轮次（含工具续轮）"
+  },
+  "agent.metrics.current-turn-tps": {
+    "compact": "TPS",
+    "full": "本轮平均 TPS（输出词元/本轮经过时间）"
+  },
+  "agent.metrics.latest-turn-tps": {
+    "compact": "TPS",
+    "full": "最近一轮平均 TPS（输出词元/该轮经过时间）"
+  },
   "agent.metrics.model-calls": {
     "compact": "调用",
     "full": "观察到的模型调用次数"

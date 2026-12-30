@@ -2002,7 +2002,10 @@ impl AgentWindow{
                     .child(self.render_context_picker(c,editable,cx))
                     .child(session_controls::composer_action_themed("agent-add-attachment","add",i18n::action("agent.attachment.add"),editable&&c.prompt_draft.loaded,true,cx)
                         .when(editable,|el|el.on_click(cx.listener(|this,_,window,cx|{let r=this.pick_prompt_paths(window,cx);this.report(r,cx);}))))
-                    .child(model_controls).child(telemetry_controls))))))
+                    .child(model_controls)
+                    .children(runtime_status.as_ref().filter(|s|s.negotiated.is_some()).and_then(|s|
+                        session_controls::composer_turn_summary(s,compact_composer,cx)))
+                    .child(telemetry_controls))))))
 
     }
 
