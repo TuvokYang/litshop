@@ -24,6 +24,8 @@ use std::{
     sync::{Mutex, OnceLock, mpsc},
 };
 use uuid::Uuid;
+#[path="study_progress_replay.rs"] mod progress_replay;
+pub(crate) use progress_replay::{ProgressCapture, ProgressAttempt, RecordedDelegation};
 
 const DB: &str = "study-scheduler.sqlite3";
 const LOCK: &str = ".study-scheduler.lock";
@@ -1916,6 +1918,11 @@ impl StudyStore {
 }
 
 fn load_projection(connection: &Connection) -> Result<(Projection, Head)> {
+    load_projection_observing(connection, |_,_,_|Ok(()))
+}
+/// Same verified chain replay for an optional read-only application
+/// projection. The observer sees only successfully applied journal events.
+fn load_projection_observing(connection: &Connection, mut observe:impl FnMut(&Action,u64,u64)->Result<()>) -> Result<(Projection, Head)> {
     let version: i64 = connection.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     ensure!(version == SCHEMA, "Unsupported scheduler schema");
     let check: String = connection.query_row("PRAGMA quick_check(1)", [], |r| r.get(0))?;
@@ -1974,6 +1981,7 @@ fn load_projection(connection: &Connection) -> Result<(Projection, Head)> {
             .apply(seq, &action,false)
             .with_context(|| format!("Invalid research journal transition at event {seq}"))?;
         state.observe_time(&action,time);
+        observe(&action,seq,time)?;
         verified.seq = seq;
         verified.digest = digest;
         verified.bytes += body.len() as u64;
@@ -2161,20 +2169,7 @@ impl StudyScheduleBinding {
         checkpoints: Option<(&str, u64, usize)>,
         todo: Option<(&StudyTodo,u64,usize)>,
     ) -> Result<StudyScheduleView> {
-        self.current()?;
-        let mut connection = Connection::open_with_flags(
-            self.root.join(DB),
-            OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
-        )?;
-        connection.busy_timeout(std::time::Duration::from_millis(500))?;
-        connection.execute_batch(
-            "PRAGMA trusted_schema=OFF; PRAGMA query_only=ON; PRAGMA temp_store=MEMORY;",
-        )?;
-        let mode: String = connection.query_row("PRAGMA journal_mode", [], |r| r.get(0))?;
-        ensure!(
-            mode.eq_ignore_ascii_case("delete"),
-            "Unsupported scheduler journal mode"
-        );
+        let mut connection = self.read_only_connection()?;
         let tx = connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
         let (state, head) = load_projection(&tx)?;
         let events = if let Some((item,after,limit))=todo{
