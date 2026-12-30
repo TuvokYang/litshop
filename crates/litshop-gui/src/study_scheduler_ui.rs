@@ -1331,15 +1331,7 @@ impl AgentWindow {
                 m.item(PopupMenuItem::new(format!("{}{}",i18n::text("study.task.auth"),if auth{" ✓"}else{""})).disabled(!idle).on_click(move|_,_,cx|{let _=w.update(cx,|this,cx|{if this.scheduler_ui.idle_edit(){this.scheduler_ui.profile_auth=!this.scheduler_ui.profile_auth;cx.notify();}});}))
             });
         let task_dashboard=state.runner.as_ref().and_then(|r|r.dashboard().ok());
-        div().flex_1().min_h_0().min_w_0().flex().flex_col()
-            .child(div().py_1().flex().items_center().gap_2()
-                .child(ds::chat_action("task-new","add",i18n::action("study.task.add"),idle).on_click(cx.listener(|this,_,window,cx|this.task_form(false,window,cx))))
-                .children(selected.and_then(|t|super::study_agent_roles_ui::task_role_icon(t,task_dashboard.as_ref(),&state.role_bindings))
-                    .map(|glyph|ds::icon(glyph,ds::MUTED,18.)))
-                .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(gpui::FontWeight::SEMIBOLD)
-                    .child(state.selected_task().map(|t|approval_visible(&t.title)).unwrap_or_default()))
-                .children(selected.is_some().then_some(menu)).child(settings))
-            .children(task_dashboard.as_ref().zip(state.selected_task()).map(|(d,t)|{
+        let prompt_overlay=task_dashboard.as_ref().zip(state.selected_task()).map(|(d,t)|{
                 let stats=state.root.as_ref().map(|root|state.statistics_for(root)).unwrap_or_default();
                 let work=state.root.as_ref().zip(state.project_id.as_ref()).and_then(|(root,id)|{
                     let binding=project_review::ProjectBinding{root:root.clone(),id:id.clone(),generation:state.project_generation,name:state.project_name.clone()};
@@ -1347,7 +1339,16 @@ impl AgentWindow {
                     self.project_ui.current_effective_work(&self.library_root,&binding,&lookup)
                 });
                 super::study_project_ui::dashboard::render_task_prompt_header(t,d,stats.get(&t.id),work,self.study_column.clone())
-            }))
+            });
+        div().flex_1().min_h_0().min_w_0().flex().flex_col()
+            .child(div().py_1().flex().items_center().gap_2()
+                .child(ds::chat_action("task-new","add",i18n::action("study.task.add"),idle).on_click(cx.listener(|this,_,window,cx|this.task_form(false,window,cx))))
+                .children(selected.and_then(|t|super::study_agent_roles_ui::task_role_icon(t,task_dashboard.as_ref(),&state.role_bindings))
+                    .map(|glyph|ds::icon(glyph,ds::MUTED,18.)))
+                .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(state.selected_task().map(|t|approval_visible(&t.title)).unwrap_or_default()))
+                .children(prompt_overlay)
+                .children(selected.is_some().then_some(menu)).child(settings))
             .children(task_dashboard.as_ref().map(|d|super::study_project_ui::dashboard::render_task_todo(
                 self.study_column.clone(),d,state.selected.as_deref(),state.todo_collapsed,state.selected_task().is_some_and(|t|!matches!(t.status,TaskStatus::Succeeded|TaskStatus::Invalidated)),state.root.as_ref().zip(state.project_id.as_ref()).map(|(root,id)|project_review::ProjectBinding{root:root.clone(),id:id.clone(),generation:state.project_generation,name:state.project_name.clone()}),cx,|this,cx| {this.scheduler_ui.todo_collapsed=!this.scheduler_ui.todo_collapsed;cx.notify();}
             )))
@@ -1363,14 +1364,14 @@ impl AgentWindow {
                 .unwrap_or_else(||div().flex_1().min_w_0().flex().items_center().justify_center().child(muted(i18n::text("study.task.choose")))))
 
     }
-    fn render_task_archive_item(&self,index:usize,cx:&mut Context<Self>)->Div{
+    fn render_task_archive_item(&self,index:usize,window:&Window,cx:&mut Context<Self>)->Div{
         let state=&self.scheduler_ui;
         let Some(t)=state.selected_task()else{return div();};
         let Some(archive)=state.archive.as_ref().filter(|a|a.scope.task==t.id&&state.project_id.as_ref()==Some(&a.scope.project)&&state.root.as_ref()==Some(&a.scope.root))else{return div();};
-        let task_prompt=|text:String|div().w_full().flex().justify_end().child(div().max_w(px(700.)).bg(rgb(0xF0F1F3)).rounded_lg().px_3().py_2().text_sm().child(approval_visible(&text)));
-        let assistant_text=|text:String|div().w_full().min_w_0().flex().items_start().gap_2()
-            .child(ds::icon("agent",ds::MUTED,16.))
-            .child(div().flex_1().min_w_0().text_sm().child(approval_visible(&text)));
+        // Historical scheduler records do not prove owner vs coordinator
+        // authorship. This is a task instruction, not a fabricated user send.
+        let task_prompt=|text:String|message_row::text(window,message_row::Origin::TaskInstruction,&text);
+        let assistant_text=|text:String|message_row::text(window,message_row::Origin::ApiResponse,&text);
         let row=if index==0{
             let retry_scope=archive.scope.clone();let older_scope=archive.scope.clone();let refresh_scope=archive.scope.clone();
             div().flex().items_center().justify_center().gap_2()
@@ -1445,7 +1446,7 @@ impl AgentWindow {
                 .child(div().flex_1()).child(action_menu))
             .child(div().flex_1().min_h_0().min_w_0()
                 .children(state.archive.as_ref().filter(|a|a.scope.task==t.id&&state.project_id.as_ref()==Some(&a.scope.project)&&state.root.as_ref()==Some(&a.scope.root)).map(|a|{
-                    gpui::list(a.list.clone(),cx.processor(|this,index,_,cx|this.render_task_archive_item(index,cx).into_any_element())).size_full().min_h_0()
+                    gpui::list(a.list.clone(),cx.processor(|this,index,window,cx|this.render_task_archive_item(index,window,cx).into_any_element())).size_full().min_h_0()
                 })))
             .children(state.owner_inputs.iter().rev().find(|input|
                 input.task_id==t.id&&state.project_id.as_deref()==Some(input.project_id.as_str())).map(|input|{

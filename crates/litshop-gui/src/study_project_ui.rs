@@ -1153,7 +1153,7 @@ impl AgentWindow {
         self.open_scheduler_board(root.clone(),name,generation,window,cx);
         self.scheduler_ui.select_tree_task(&root,&target.task_id);
     }
-    pub(super) fn render_study_projects(&self, cx: &mut Context<Self>) -> Div {
+    pub(super) fn render_study_projects(&self, window:&Window, cx: &mut Context<Self>) -> Div {
         if self.project_ui.form.is_none() && self.project_ui.current.as_ref().is_some_and(|p|self.scheduler_ui.owns_project(&p.root)){return self.render_scheduler_board(cx);}
         let state = &self.project_ui;
         let detail = if let Some(form) = &state.form {
@@ -1168,8 +1168,14 @@ impl AgentWindow {
                     .child(div().relative().w_full().max_w(px(CHAT_COLUMN_WIDTH)).flex_1().min_w_0().min_h_0().flex().flex_col().gap_2()
                     .child(self.study_column.observe(cx))
                     .child(dashboard::render_task_todo(self.study_column.clone(),project.dashboard.as_ref().unwrap(),Some(&task_id),state.todo_collapsed,false,Some(project_review::ProjectBinding::from_snapshot(&project.root,&project.snapshot)),cx,|this,cx|{this.project_ui.todo_collapsed=!this.project_ui.todo_collapsed;cx.notify();}))
-                    .child(dashboard::render_task_prompt_header(task,project.dashboard.as_ref().unwrap(),self.scheduler_ui.statistics_for(&project.root).get(&task.id),work,self.study_column.clone()))
-                    .children(task.last_output.as_ref().map(|output|div().text_sm().child(approval_visible(output))))
+                    .child(div().w_full().min_w_0().flex().items_center().gap_2()
+                        .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(approval_visible(&task.title)))
+                        .child(dashboard::render_task_prompt_header(task,project.dashboard.as_ref().unwrap(),self.scheduler_ui.statistics_for(&project.root).get(&task.id),work,self.study_column.clone())))
+                    // This read-only view has no composer/transcript paging:
+                    // show the retained instruction once, with neutral origin.
+                    .child(div().id("study-read-only-task-transcript").w_full().flex_1().min_h_0().min_w_0().overflow_y_scroll().flex().flex_col().gap_4()
+                        .child(message_row::text(window,message_row::Origin::TaskInstruction,&task.prompt))
+                        .children(task.last_output.as_ref().map(|output|message_row::text(window,message_row::Origin::ApiResponse,output))))
                     .child(label_action(true,"study-tree-task-open","check","study.task.board").on_click(cx.listener(move|this,_,window,cx|{
                         this.open_scheduler_board(root.clone(),name.clone(),generation,window,cx);
                         this.scheduler_ui.select_tree_task(&root,&task_id);cx.notify();

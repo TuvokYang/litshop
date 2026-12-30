@@ -276,23 +276,25 @@ fn render_progress_rows(items:Vec<(litshop_research::study_scheduler::StudyTodo,
 }
 /// A selectable native block avoids Button's intrinsic nowrap and centering.
 #[derive(gpui::IntoElement)]
-struct TaskPromptTrigger{ id:SharedString,prompt:String,tip:String,selected:bool }
+struct TaskPromptTrigger{ id:SharedString,tip:String,tip_width:f32,selected:bool }
 impl gpui_component::Selectable for TaskPromptTrigger{
     fn selected(mut self,selected:bool)->Self{self.selected=selected;self}
     fn is_selected(&self)->bool{self.selected}
 }
 impl gpui::RenderOnce for TaskPromptTrigger{
     fn render(self,_window:&mut Window,_cx:&mut App)->impl IntoElement{
-        let tip=self.tip;
-        div().w_full().min_w_0().flex().justify_center()
-            .child(div().id(self.id).w_full().max_w(px(780.)).min_w_0().flex().flex_col().gap_1().px_2().py_1().rounded_md()
-                .cursor_pointer().tab_index(0).when(self.selected,|s|s.bg(rgb(ds::SELECTED))).hover(|s|s.bg(rgb(ds::HOVER)))
-                .tooltip(move|window,cx|{
-                    let tip=tip.clone();
-                    gpui_component::tooltip::Tooltip::element(move|_,_|div().w(px(520.)).max_h(px(400.)).overflow_hidden().text_xs().whitespace_normal().child(tip.clone()))
-                        .build(window,cx)
-                })
-                .child(div().w_full().min_w_0().max_h(px(72.)).overflow_hidden().flex().flex_col().children(prompt_lines(&self.prompt))))
+        let tip=self.tip;let tip_width=self.tip_width;
+        // A single icon beside the existing task title opens the complete
+        // instruction. The body is rendered once in the transcript/composer,
+        // not repeated in a permanent four-line header.
+        div().id(self.id).size(px(28.)).flex_shrink_0().flex().items_center().justify_center().rounded_md()
+            .cursor_pointer().tab_index(0).when(self.selected,|s|s.bg(rgb(ds::SELECTED))).hover(|s|s.bg(rgb(ds::HOVER)))
+            .tooltip(move|window,cx|{
+                let tip=tip.clone();
+                gpui_component::tooltip::Tooltip::element(move|_,_|div().w(px(tip_width)).max_h(px(400.)).overflow_hidden().text_xs().whitespace_normal().child(tip.clone()))
+                    .build(window,cx)
+            })
+            .child(ds::icon("document",ds::MUTED,16.))
     }
 }
 fn prompt_lines(text:&str)->Vec<Div>{
@@ -301,14 +303,15 @@ fn prompt_lines(text:&str)->Vec<Div>{
             .child(if line.is_empty(){" ".into()}else{approval_visible(line.strip_suffix('\r').unwrap_or(line))})
     ).collect()
 }
-/// The authored prompt is never rewritten or clipped in storage. The compact
-/// header clips only its four-line viewport; click opens complete retained text.
+/// The authored prompt is never rewritten or clipped in storage. The
+/// title-row icon retains hover and click-to-open full text without
+/// duplicating the same instruction above the conversation.
 pub(in crate::agent_ui) fn render_task_prompt_header(task:&StudyTask,data:&StudyDashboard,metric:Option<&super::TaskRunStatistics>,work:Option<&EffectiveWorkSummary>,measured:research_column::ColumnMeasure)->gpui_component::popover::Popover{
     let tip=format!("{} · {} · r{}\n{}\n{}\n{}",i18n::text("study.task.title"),task.id,task.revision,approval_visible(&task.prompt),timeline(data,task,work),metric.map(metric_details).unwrap_or_else(||i18n::text("agent.live.unreported").into()));
     let prompt=task.prompt.clone();let title=approval_visible(&task.title);
-    let trigger=TaskPromptTrigger{id:SharedString::from(format!("study-task-text-{}",task.id)),prompt:prompt.clone(),tip,selected:false};
+    let trigger=TaskPromptTrigger{id:SharedString::from(format!("study-task-text-{}",task.id)),tip,tip_width:measured.width().clamp(1.,520.),selected:false};
     gpui_component::popover::Popover::new(SharedString::from(format!("study-task-text-popover-{}",task.id)))
-        .trigger(trigger).anchor(gpui::Corner::TopLeft).appearance(false).overlay_closable(true)
+        .trigger(trigger).anchor(gpui::Corner::TopRight).appearance(false).overlay_closable(true)
         .content(move|_,window,_|{
             let width=measured.width();
             let height=(f32::from(window.viewport_size().height)-420.).clamp(48.,420.);

@@ -1691,29 +1691,6 @@ impl AgentWindow{
             source_open:show_source,viewport,
         });
         let scroll_id:SharedString=format!("agent-transcript-{}",c.id).into();
-        let message_row=|human:bool,text:String|{
-            let row=div().flex().flex_none().items_start().w_full().min_w_0();
-            let card=div().min_w_0().text_base().text_color(rgb(0x27272A));
-            if human {
-                // Measure with the same font and pixel size used to draw
-                // the bubble. Character counts undermeasure wide glyphs
-                // (QUEUE-HOLD split its final D); explicit width prevents
-                // GPUI intrinsic-width collapse. The 85% row cap tracks
-                // the actual, responsive 780px transcript column.
-                let style=window.text_style();
-                let font_size=window.rem_size();
-                let padding=f32::from(font_size);
-                let width=message_width::bubble_width(&text,padding,CHAT_COLUMN_WIDTH*0.85,|line|{
-                    if line.is_empty(){return 0.;}
-                    let shape=window.text_system().shape_line(SharedString::from(line.to_owned()),font_size,&[style.to_run(line.len())],None);
-                    f32::from(shape.width)
-                });
-                row.justify_end().child(card.font(style.font()).text_size(font_size).flex_none().w(px(width)).max_w(gpui::relative(0.85))
-                    .pl(px(padding)).pr(px(padding)).py_3().rounded(px(18.)).bg(rgb(0xF0F1F2)).child(text))
-            } else {row.items_start().gap_3()
-                  .child(div().flex_shrink_0().size(px(30.)).rounded_full().border_1().border_color(rgb(0xE4E4E7)).flex().items_center().justify_center().child(ds::icon("chat",0x52525B,15.)))
-                  .child(div().flex_1().min_w_0().pt_1().child(card.w_full().child(text)))}
-        };
         let model_controls=div().id("agent-composer-model-bar").flex_1().min_w_0().overflow_x_scroll().flex().items_center().gap_1().h(px(34.))
              .children((!c.connected&&!c.busy&&c.messages.is_empty()&&c.local_history.is_none()).then(||Button::new("agent-profile-picker").small().ghost().h(px(34.)).when(compact_composer,|b|b.w(px(34.)).child(ds::icon("agent",palette.ink,17.))).when(!compact_composer,|b|b.label(profile_title.clone())).tooltip(i18n::text("agent.choose")).dropdown_menu(move|menu,_,_|{
                 let mut menu=menu;
@@ -1899,7 +1876,7 @@ impl AgentWindow{
                                    if let Some(c)=this.conversations.get_mut(&id){if let Some(card)=c.activity.cards.get_mut(i){card.expanded=!card.expanded;}}cx.notify();
                                })))));
                        let lifecycle=report.is_some();
-                       if let Some(body)=report{row=row.child(body.render());}
+                       if let Some(body)=report{row=row.child(message_row::api_content(body.render()));}
                        if let Some(receipt)=card.receipt.as_ref().filter(|_|card.expanded&&!lifecycle){
                            let size=if receipt.result_bytes<1024{format!("{} B",receipt.result_bytes)}else{format!("{:.1} KiB",receipt.result_bytes as f64/1024.)};
                            let mut summary=div().flex().flex_wrap().items_center().gap_3().pl(px(22.)).text_xs().text_color(rgb(MUTED))
@@ -1923,10 +1900,10 @@ impl AgentWindow{
                        }
                        rows.push(row);
                    }
-                   if let Some((human,text))=c.messages.get(index){if !c.activity.hides(index){rows.push(message_row(*human,text.clone()));if *human{if let Some(attachments)=self.render_prompt_history(c,index,cx){rows.push(attachments);}}}}
+                   if let Some((human,text))=c.messages.get(index){if !c.activity.hides(index){rows.push(message_row::text(window,if *human{message_row::Origin::ConversationUser}else{message_row::Origin::ApiResponse},text));if *human{if let Some(attachments)=self.render_prompt_history(c,index,cx){rows.push(attachments);}}}}
                    rows
                }))
-               .children((!c.response.is_empty()&&!c.research_mode.xml()).then(||message_row(false,c.response.clone())))
+               .children((!c.response.is_empty()&&!c.research_mode.xml()).then(||message_row::text(window,message_row::Origin::ApiResponse,&c.response)))
                .children(self.render_retained_prompt_files(c,cx))))
           .child(div().w_full().flex_none().flex().flex_col().items_center().px_3().pb_3()
              .child(div().w_full().max_w(px(CHAT_COLUMN_WIDTH)).flex().flex_col().gap_1()
@@ -2128,7 +2105,7 @@ impl Render for AgentWindow{
                 })).item(PopupMenuItem::new(i18n::text("lifecycle.history")).on_click(move|_,window,cx|{let _=lifecycle.update(cx,|this,cx|{let r=this.open_lifecycle_history(window,cx);this.report(r,cx);});}))
              }))
             .child(div().flex_1()));
-        let body=if project_visible{self.render_study_projects(cx)}else if self.config_open&&self.catalog.has_dialog(){self.render_catalog_dialog(cx)}
+        let body=if project_visible{self.render_study_projects(window,cx)}else if self.config_open&&self.catalog.has_dialog(){self.render_catalog_dialog(cx)}
                  else if self.add_profile_dialog{self.render_add_agent_picker(cx)}
                  else if self.config_open{self.render_config(f32::from(window.viewport_size().width)<760.,cx)}else{
                      #[cfg(target_os="linux")] {if self.managed_root_form.is_some(){self.render_managed_root(cx)}else if self.verification.is_some(){self.render_verification(cx)}else{self.render_chat(window,cx)}}
@@ -2178,6 +2155,8 @@ mod chat_filing;
 mod composer_ui;
 #[path="agent_message_width.rs"]
 mod message_width;
+#[path="agent_message_row.rs"]
+mod message_row;
 #[path="agent_voice_ui.rs"]
 mod agent_voice_ui;
 #[path="agent_workspace_policy_ui.rs"]
