@@ -24,7 +24,7 @@ struct ProfileRegistryChanged;
 impl gpui::Global for ProfileRegistryChanged {}
 
 #[derive(Default)]
-struct SettingsWindows(BTreeMap<(u64,bool),gpui::AnyWindowHandle>);
+struct SettingsWindows(BTreeMap<u64,gpui::AnyWindowHandle>);
 impl gpui::Global for SettingsWindows {}
 
 const MAX_TRANSCRIPT_BYTES:usize=2*1024*1024;
@@ -2015,50 +2015,56 @@ pub(super) fn open_floating_agent_window_with_control(source:String,library_root
     open_window(true,source,library_root,false,Some(owner),display,control,context,cx)
 }
 pub(super) fn open_agent_config(library_root:PathBuf,cx:&mut App)->Result<()>{open_window(false,String::new(),library_root,true,None,None,None,ResearchContext::default(),cx)}
+pub(super) fn open_agent_add_owned(library_root:PathBuf,parent:&mut Window,cx:&mut Context<AgentWindow>)->Result<()>{
+    // Real modal frame, with a parent input shield/focus restoration. The
+    // child has its own form/entity; the underlying chat is never rendered as settings.
+    let spec=crate::owned_dialog::DialogSpec::new(i18n::text("agent.add-agent"),560.,440.).min_size(400.,320.);
+    crate::owned_dialog::open(parent,cx,spec,move|_,window,cx|{
+        let mut v=AgentWindow::new(false,String::new(),library_root,true,window,cx);
+        v.embedded=true;v.add_profile_dialog=true;v.reset_profile_form(None,window,cx);
+        let weak=cx.weak_entity();
+        window.on_window_should_close(cx,move|_,cx|weak.update(cx,|v,cx|v.confirm_discard_settings(cx)).unwrap_or(true));
+        v
+    }).map(|_|())
+}
 pub(super) fn open_agent_config_owned(library_root:PathBuf,parent:&Window,cx:&mut App)->Result<()>{
-    open_agent_settings_surface(library_root,parent,false,cx)
-}
-pub(super) fn open_agent_add_owned(library_root:PathBuf,parent:&Window,cx:&mut App)->Result<()>{
-    open_agent_settings_surface(library_root,parent,true,cx)
-}
-fn open_agent_settings_surface(library_root:PathBuf,parent:&Window,adding:bool,cx:&mut App)->Result<()>{
     // Linux's native transient owner is selected from the focused window.
     // Keep this Agent settings child modeless: it must not obstruct an
     // unrelated external research authorization arriving in the Workbench.
     #[cfg(any(target_os="linux",target_os="freebsd"))]
     anyhow::ensure!(cx.active_window().is_some_and(|h|h.window_id()==parent.window_handle().window_id()),"Agent settings requires its focused owner window");
-    let parent_id=(parent.window_handle().window_id().as_u64(),adding);
+    let parent_id=parent.window_handle().window_id().as_u64();
     let existing=cx.try_global::<SettingsWindows>().and_then(|g|g.0.get(&parent_id)).copied();
     if let Some(handle)=existing {
         if handle.update(cx,|_,window,_|window.activate_window()).is_ok(){return Ok(());}
     }
     let owner=owned_window::Owner::capture(parent)?;
     let display=parent.display(cx).map(|d|d.id());
-    let handle=open_window_handle(false,String::new(),library_root,true,adding,Some(owner),display,None,ResearchContext::default(),cx)?;
+    let handle=open_window_handle(false,String::new(),library_root,true,Some(owner),display,None,ResearchContext::default(),cx)?;
     let live=cx.windows();
     let map=&mut cx.default_global::<SettingsWindows>().0;
     map.retain(|_,v|live.contains(v));map.insert(parent_id,handle);Ok(())
 }
 
 fn open_window(floating:bool,source:String,library_root:PathBuf,config_open:bool,owner:Option<owned_window::Owner>,display:Option<gpui::DisplayId>,control:Option<litshop_research::ResearchHost>,context:ResearchContext,cx:&mut App)->Result<()>{
-    open_window_handle(floating,source,library_root,config_open,false,owner,display,control,context,cx).map(|_|())
+    open_window_handle(floating,source,library_root,config_open,owner,display,control,context,cx).map(|_|())
 }
-fn open_window_handle(floating:bool,source:String,library_root:PathBuf,config_open:bool,adding:bool,owner:Option<owned_window::Owner>,display:Option<gpui::DisplayId>,control:Option<litshop_research::ResearchHost>,context:ResearchContext,cx:&mut App)->Result<gpui::AnyWindowHandle>{
-    let bounds=Bounds::centered(display,if adding{size(px(560.),px(440.))}else if config_open{size(px(780.),px(560.))}else if floating{size(px(580.),px(680.))}else{size(px(1024.),px(760.))},cx);
+fn open_window_handle(floating:bool,source:String,library_root:PathBuf,config_open:bool,owner:Option<owned_window::Owner>,display:Option<gpui::DisplayId>,control:Option<litshop_research::ResearchHost>,context:ResearchContext,cx:&mut App)->Result<gpui::AnyWindowHandle>{
+    let bounds=Bounds::centered(display,if config_open{size(px(780.),px(560.))}else if floating{size(px(580.),px(680.))}else{size(px(1024.),px(760.))},cx);
     let caption_minimizable=!floating&&owner.is_none();
     let show_owned_after_binding=cfg!(windows)&&owner.is_some();
     let handle=cx.open_window(WindowOptions{
         window_bounds:Some(WindowBounds::Windowed(bounds)),
-        window_min_size:Some(if adding{size(px(400.),px(320.))}else{size(px(480.),px(520.))}),
+        window_min_size:Some(size(px(480.),px(520.))),
         kind:if floating||owner.is_some(){gpui::WindowKind::Floating}else{gpui::WindowKind::Normal},
         display_id:display,
         focus:!floating&&!show_owned_after_binding,
         show:!show_owned_after_binding,
         is_minimizable:caption_minimizable,
-        titlebar:Some(crate::window_chrome::titlebar(format!("litshop · {}",i18n::text(if adding{"agent.add-agent"}else if config_open{"agent.config"}else{"agent.name"})))),
+        titlebar:Some(crate::window_chrome::titlebar(format!("litshop · {}",i18n::text(if config_open{"agent.config"}else{"agent.name"})))),
         app_id:Some("org.litshop.desktop.agent".into()),..Default::default()
     },move|window,cx|{
-        let view=cx.new(|cx|{let mut v=AgentWindow::new(floating,source,library_root,config_open,window,cx);v.add_profile_dialog=adding;if adding{v.reset_profile_form(None,window,cx);}v.caption_minimizable=caption_minimizable;v.research_control=control;v.research_context=context;v});
+        let view=cx.new(|cx|{let mut v=AgentWindow::new(floating,source,library_root,config_open,window,cx);v.caption_minimizable=caption_minimizable;v.research_control=control;v.research_context=context;v});
         let closing_view=view.downgrade();
         window.on_window_should_close(cx,move|_,cx|{
             closing_view.update(cx,|view,cx|{
