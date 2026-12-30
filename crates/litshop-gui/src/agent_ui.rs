@@ -1271,7 +1271,6 @@ impl AgentWindow{
         changed|=self.workspace_reviews.poll();
         {let scheduler=&self.scheduler_ui;self.lifecycle_questions.prune_tasks(|b|scheduler.active_lifecycle_binding(b));}
         changed|=self.lifecycle_questions.poll();
-        changed|=self.observe_lifecycle_completion();
         changed|=self.invalidate_project_bindings();
         changed|=self.poll_launch_review();
         changed|=self.poll_artifact_docks();
@@ -2051,7 +2050,6 @@ impl Render for AgentWindow{
          .children(self.render_workspace_review(cx))
          .children(self.render_lifecycle_question(cx))
          .children(self.render_lifecycle_recovery(cx))
-         .children(self.render_lifecycle_progress())
          .child(div().flex_1().min_h_0().flex().children((!self.sidebar_collapsed&&!self.config_open&&!self.project_navigation_blocked()).then_some(side))
             .child(div().flex_1().min_w_0().min_h_0().flex().child(body))
             .children((!self.floating&&!self.config_open&&!self.project_navigation_blocked()).then(||self.render_artifact_dock(f32::from(window.viewport_size().width),cx)).flatten()))
