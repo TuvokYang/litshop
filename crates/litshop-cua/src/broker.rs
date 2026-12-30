@@ -94,7 +94,7 @@ impl CuaBroker {
     /// not suitable for exposing an OS-wide list to an agent.
     pub fn discover(&self,cancellation:Cancellation,timeout:Duration)->Result<OwnerDiscovery>{
         let ctx=CallContext::new(timeout,cancellation)?;
-        let (caps,candidates)=self.inner.bounded(ctx,|backend,ctx|{
+        let (caps,candidates)=self.inner.bounded(ctx.clone(),|backend,ctx|{
             let caps=backend.capabilities();
             if !caps.any(){return Ok((caps,vec![]));}
             let candidates=backend.owner_surfaces(ctx).map_err(|_|anyhow!("CUA surface selection unavailable"))?;
@@ -109,6 +109,7 @@ impl CuaBroker {
             ctx.check()?;
             Ok((caps,selected))
         })?;
+        ctx.check()?;
         Ok(OwnerDiscovery{broker:self.inner.id.clone(),expires:Instant::now()+REVIEW_TTL,capabilities:caps,candidates})
     }
     /// Consume exact discovery: the owner selects one surface and independent
@@ -127,10 +128,12 @@ impl CuaBroker {
         ensure!(review.broker==self.inner.id&&Instant::now()<review.expires,"CUA session review expired");
         let native=review.native.clone();let grant=review.preview.grant;
         let until=review.expires;
-        self.inner.bounded(CallContext::new(timeout,cancellation)?,move|backend,ctx|{
+        let ctx=CallContext::new(timeout,cancellation)?;
+        self.inner.bounded(ctx.clone(),move|backend,ctx|{
             ensure!(Instant::now()<until&&backend.capabilities().contains(grant),"CUA session review changed");
             revalidate(backend,&native,ctx)
         })?;
+        ctx.check()?;
         ensure!(Instant::now()<review.expires,"CUA session review expired");
         Ok(CuaSession{inner:self.inner.clone(),id:snapshot::opaque_id(),native:review.native,preview:review.preview,
             expires:Instant::now()+SESSION_TTL,revoked:Cancellation::new(),operation:Mutex::new(()),state:Mutex::new(State::default())})
@@ -202,7 +205,7 @@ impl CuaSession {
             "CUA snapshot not granted");
         let generation=self.invalidate_snapshot()?;
         let native=self.native.clone();
-        let result=self.inner.bounded(ctx,move|backend,ctx|{
+        let result=self.inner.bounded(ctx.clone(),move|backend,ctx|{
             ensure!(backend.capabilities().contains(grant),"CUA capability changed");
             revalidate(backend,&native,ctx)?;
             let raw=backend.snapshot(&native,request,ctx).map_err(|_|anyhow!("CUA snapshot unavailable"))?;
@@ -216,6 +219,7 @@ impl CuaSession {
         let digest=snapshot::digest(&self.id,generation,&screenshot,&elements)?;
         let mut state=self.state.lock().map_err(|_|anyhow!("CUA session state unavailable"))?;
         self.check_live()?;
+        if let Err(error)=ctx.check(){self.revoke();return Err(error);}
         ensure!(state.generation==generation,"CUA snapshot generation changed");
         state.elements=records;state.digest=Some(digest.clone());
         Ok(Snapshot{session_id:self.id.clone(),generation,digest,screenshot,elements,data_is_untrusted:true})
@@ -272,7 +276,7 @@ impl CuaSession {
         // snapshot, even if its outcome is Denied. Require new observation.
         self.invalidate_snapshot()?;
         let native=self.native.clone();let grant=self.preview.grant;
-        let result=self.inner.bounded(ctx,move|backend,ctx|{
+        let result=self.inner.bounded(ctx.clone(),move|backend,ctx|{
             if ctx.check().is_err()||Instant::now()>=review.expires||!backend.capabilities().contains(grant)||revalidate(backend,&native,ctx).is_err(){
                 return Ok(ActionOutcome::Denied);
             }
@@ -290,7 +294,7 @@ impl CuaSession {
             Ok(outcome)
         });
         let outcome=match result{
-            Ok(value) if self.is_live()=>value,
+            Ok(value) if self.is_live()&&ctx.check().is_ok()=>value,
             _=>ActionOutcome::Uncertain,
         };
         if outcome==ActionOutcome::Uncertain {self.revoke();}

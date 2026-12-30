@@ -28,6 +28,8 @@ are false. No ACP or MCP tool is registered by the common crate.
   token, and invalidates all old action/snapshot authority. Separate picker
   and action reviews expire after two minutes.
 
+Host GUI/ACP adapters must call these synchronous bounded-wait entrypoints from a background worker, not the rendering thread. The common crate itself does not register any native provider in the tool runtime.
+
 The crate's fixture tests exercise the real broker, including timeout and
 revocation while a backend is blocked; they are **not physical OS tests**.
 A malicious or uninterruptible native adapter is outside the Rust broker's
