@@ -47,9 +47,25 @@ pub const BROWSER_READ_TOOLS:&[&str]=&["list_selected_browser_page","read_select
 pub const BROWSER_NAVIGATION_TOOLS:&[&str]=&["request_selected_browser_navigation"];
 pub const BROWSER_TOOLS: &[&str] = &["list_selected_browser_page","read_selected_browser_page","find_selected_browser_identifiers","list_selected_browser_links","request_selected_browser_navigation"];
 pub const LIFECYCLE_TOOLS:&[&str]=crate::lifecycle_wire::TOOLS;
-pub fn known_research_tool(name:&str)->bool{
-    LEGACY_READ_TOOLS.contains(&name)||LEGACY_WRITE_TOOLS.contains(&name)||CHILD_READ_TOOLS.contains(&name)||CHILD_WRITE_TOOLS.contains(&name)||RECOVERABLE_DELETE_TOOLS.contains(&name)||CITATION_READ_TOOLS.contains(&name)||EVIDENCE_READ_TOOLS.contains(&name)||EVIDENCE_WRITE_TOOLS.contains(&name)||REFERENCE_READ_TOOLS.contains(&name)||REFERENCE_WRITE_TOOLS.contains(&name)||TODO_READ_TOOLS.contains(&name)||TODO_WRITE_TOOLS.contains(&name)||PROJECT_READ_TOOLS.contains(&name)
-        ||WORKSPACE_READ_TOOLS.contains(&name)||WORKSPACE_WRITE_TOOLS.contains(&name)||PUBLIC_NETWORK_TOOLS.contains(&name)||OUTBOUND_MCP_TOOLS.contains(&name)||BROWSER_TOOLS.contains(&name)||LIFECYCLE_TOOLS.contains(&name)
+/// User-facing ceiling classes. Lifecycle and API results are host control,
+/// never grants. Only explicitly registered names participate; no prefixes,
+/// inferred kinds, or permission inheritance by future tools.
+#[derive(Clone,Copy,Debug,PartialEq,Eq)]
+pub enum PermissionClass { ScopedRead, Edit, Delete, Execute, External }
+impl PermissionClass{pub const ALL:[Self;5]=[Self::ScopedRead,Self::Edit,Self::Delete,Self::Execute,Self::External];}
+pub fn permission_class(name:&str)->Option<PermissionClass>{
+    use PermissionClass::*;
+    if LEGACY_READ_TOOLS.contains(&name)||CHILD_READ_TOOLS.contains(&name)||CITATION_READ_TOOLS.contains(&name)||EVIDENCE_READ_TOOLS.contains(&name)||REFERENCE_READ_TOOLS.contains(&name)||TODO_READ_TOOLS.contains(&name)||PROJECT_READ_TOOLS.contains(&name)||WORKSPACE_READ_TOOLS.contains(&name){Some(ScopedRead)}
+    else if RECOVERABLE_DELETE_TOOLS.contains(&name)||matches!(name,"delete_workspace_file"|"invalidate_study_task"){Some(Delete)}
+    else if LEGACY_WRITE_TOOLS.contains(&name)||CHILD_WRITE_TOOLS.contains(&name)||EVIDENCE_WRITE_TOOLS.contains(&name)||REFERENCE_WRITE_TOOLS.contains(&name)||TODO_WRITE_TOOLS.contains(&name)||WORKSPACE_WRITE_TOOLS.contains(&name){Some(Edit)}
+    else if PUBLIC_NETWORK_TOOLS.contains(&name)||OUTBOUND_MCP_TOOLS.contains(&name)||BROWSER_TOOLS.contains(&name){Some(External)}
+    else{None}
+}
+/// Preserve old serialized lifecycle names as valid compatibility data but
+/// never expose them through user-grantable ceilings.
+pub fn known_research_tool(name:&str)->bool{permission_class(name).is_some()||LIFECYCLE_TOOLS.contains(&name)}
+pub fn readonly_ceiling_tool(name:&str)->bool{
+    permission_class(name)==Some(PermissionClass::ScopedRead)||PUBLIC_NETWORK_TOOLS.contains(&name)||BROWSER_READ_TOOLS.contains(&name)||name=="read_reviewed_mcp_resource"
 }
 fn deserialize_tool_ceiling<'de,D:serde::Deserializer<'de>>(d:D)->std::result::Result<Option<BTreeSet<String>>,D::Error>{
     let input=Vec::<String>::deserialize(d)?;
@@ -166,6 +182,8 @@ pub struct AgentProfile {
     pub roles:AgentRoles,
     #[serde(default)]
     pub research_access:ResearchAccess,
+    #[serde(default,skip_serializing_if="crate::approval_policy::ApprovalPolicies::is_default")]
+    pub approval_policies:crate::approval_policy::ApprovalPolicies,
     #[serde(default)]
     pub research_transport:ResearchTransport,
     #[serde(default="default_true")]
@@ -221,7 +239,7 @@ impl AgentProfile {
     /// It does not write the registry or grant access.
     pub fn new_id()->String{uuid::Uuid::new_v4().to_string()}
     pub fn new(name: String, program: PathBuf) -> Result<Self> {
-        let p=Self{id:Self::new_id(),revision:1,name,program,args:vec![],managed_pin:None,cwd:None,environment_refs:vec![],timeout_seconds:180,context_budget:Default::default(),agy:Default::default(),persistent_auth_home:false,enabled:true,roles:AgentRoles::default(),research_access:ResearchAccess::Off,research_transport:ResearchTransport::default(),allow_library_scope:false,research_tools:Some(BTreeSet::new()),research_template:ResearchTemplate::None,custom_prompt:String::new(),config_choices:vec![]};
+        let p=Self{id:Self::new_id(),revision:1,name,program,args:vec![],managed_pin:None,cwd:None,environment_refs:vec![],timeout_seconds:180,context_budget:Default::default(),agy:Default::default(),persistent_auth_home:false,enabled:true,roles:AgentRoles::default(),research_access:ResearchAccess::Off,approval_policies:Default::default(),research_transport:ResearchTransport::default(),allow_library_scope:false,research_tools:Some(BTreeSet::new()),research_template:ResearchTemplate::None,custom_prompt:String::new(),config_choices:vec![]};
         p.validate()?; Ok(p)
     }
     pub fn agy_launch(&self)->bool{
@@ -290,7 +308,7 @@ impl AgentProfile {
             &&(!whole_library||self.allow_library_scope)
     }
     /// Profile ceilings are independent of each session's explicit consent.
-    pub fn tool_ceiling(&self)->BTreeSet<String>{self.research_tools.clone().unwrap_or_default()}
+    pub fn tool_ceiling(&self)->BTreeSet<String>{self.research_tools.as_ref().into_iter().flatten().filter(|name|permission_class(name).is_some()).cloned().collect()}
     /// Nonsecret user-owned instructions only. Never loads a document or grants access.
     pub fn prompt(&self)->Option<String>{
         let mut out=String::new();
@@ -809,7 +827,7 @@ mod tests {
             .chain(WORKSPACE_WRITE_TOOLS).chain(PUBLIC_NETWORK_TOOLS).chain(OUTBOUND_MCP_TOOLS).chain(BROWSER_TOOLS).chain(LIFECYCLE_TOOLS).map(|n|n.to_string()).collect();
         value["research_tools"]=serde_json::to_value(&explicit)?;
         fs::write(&path,serde_json::to_vec(&serde_json::json!({"format_version":FORMAT,"profiles":[value.clone()]}))?)?;
-        assert_eq!(AgentRegistry::load(&path)?.profiles[0].tool_ceiling(),explicit);
+        assert_eq!(AgentRegistry::load(&path)?.profiles[0].tool_ceiling(),explicit.iter().filter(|n|permission_class(n).is_some()).cloned().collect::<BTreeSet<_>>());
         for bad in [serde_json::json!(["future_tool"]),serde_json::json!(["get_item","get_item"]),serde_json::Value::Null]{
             value["research_tools"]=bad;
             fs::write(&path,serde_json::to_vec(&serde_json::json!({"format_version":FORMAT,"profiles":[value.clone()]}))?)?;
@@ -831,4 +849,25 @@ mod tests {
         fs::write(&path,vec![b'x';MAX_FILE as usize+1])?;assert!(AgentRegistry::load(&path).is_err());
         Ok(())
     }
+}
+
+#[cfg(test)] mod permission_class_tests{
+ use super::*;
+ #[test] fn frozen_categories_and_legacy_controls_are_not_grants(){
+    for name in LIFECYCLE_TOOLS{assert!(known_research_tool(name));assert_eq!(permission_class(name),None);}
+    assert_eq!(permission_class("get_attachment_excerpt"),Some(PermissionClass::ScopedRead));
+    assert_eq!(permission_class("read_workspace_file"),Some(PermissionClass::ScopedRead));
+    assert_eq!(permission_class("delete_workspace_file"),Some(PermissionClass::Delete));
+    assert_eq!(permission_class("invalidate_study_task"),Some(PermissionClass::Delete));
+    assert_eq!(permission_class("read_reviewed_mcp_resource"),Some(PermissionClass::External));
+    assert_eq!(permission_class("future_read"),None);
+    let mut profile=AgentProfile::new("Fixture".into(),std::env::temp_dir().join("provider")).unwrap();
+    profile.research_tools=Some(["complete","phase_report","ask_question","get_item"].into_iter().map(str::to_owned).collect());
+    assert_eq!(profile.tool_ceiling(),BTreeSet::from(["get_item".into()]));
+    let mut legacy=serde_json::to_value(&profile).unwrap();
+    legacy.as_object_mut().unwrap().remove("approval_policies");
+    let round:AgentProfile=serde_json::from_value(legacy).unwrap();
+    assert!(round.approval_policies.is_default());
+    assert_eq!(round.tool_ceiling(),profile.tool_ceiling());
+ }
 }

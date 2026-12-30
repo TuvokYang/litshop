@@ -16,6 +16,50 @@ pub(super) type McpReviewer=Arc<dyn Fn(litshop_research::outbound_mcp::OutboundM
 pub(super) type PublicReviewer=Arc<dyn Fn(litshop_research::public_search::PublicSearchCallReview)->Result<bool>+Send+Sync>;
 pub(super) type WorkspaceReviewer=Arc<dyn Fn(WorkspaceMutationReview)->Result<bool>+Send+Sync>;
 
+/// Constructed only after explicit launch confirmation, from the exact
+/// owner-reviewed workspace scope. The attempt binding deliberately does
+/// not auto-renew: after a new attempt, ordinary owner review is required.
+#[derive(Clone)]
+pub(super) struct WorkspaceAuto{
+    policies:litshop_plugins::approval_policy::ApprovalPolicies,
+    binding:litshop_plugins::approval_policy::ApprovalBinding,
+    lifecycle:litshop_research::lifecycle_tools::LifecycleLease,
+    project:String,generation:u64,root:PathBuf,names:BTreeSet<String>,
+}
+impl WorkspaceAuto{
+    pub(super) fn new(profile:&AgentProfile,session:&str,scope:&Value,lifecycle:litshop_research::lifecycle_tools::LifecycleLease)->Option<Self>{
+        use litshop_plugins::approval_policy::*;
+        let binding=lifecycle.current_binding().ok()?;
+        let project=scope["project_id"].as_str()?.to_owned();
+        if binding.project.as_deref()!=Some(&project)||binding.conversation!=session||binding.task.is_some(){return None;}
+        let names=scope["tools"].as_array()?.iter().map(|v|v.as_str().map(str::to_owned)).collect::<Option<BTreeSet<_>>>()?;
+        let ceiling=profile.tool_ceiling();if !names.iter().all(|n|ceiling.contains(n)){return None;}
+        let policies=profile.approval_policies;
+        if policies.edit!=ApprovalMode::ScopedAuto&&policies.delete!=ApprovalMode::ScopedAuto{return None;}
+        Some(Self{policies,binding:ApprovalBinding{profile_id:profile.id.clone(),profile_revision:profile.revision,session_id:session.into(),project_id:Some(project.clone()),attempt_id:binding.attempt,scope_fingerprint:encode_hex(&Sha256::digest(serde_json::to_vec(scope).ok()?))},
+            lifecycle,project,generation:scope["generation"].as_u64()?,root:PathBuf::from(scope["workspace_root"].as_str()?),names})
+    }
+    fn current(&self)->bool{
+        self.lifecycle.is_live()&&self.lifecycle.current_binding().is_ok_and(|b|b.attempt==self.binding.attempt_id&&b.conversation==self.binding.session_id&&b.project==self.binding.project_id)
+    }
+    pub(super) fn covers_tool(&self,name:&str)->bool{
+        use litshop_plugins::approval_policy::*;
+        let class=match name{"write_workspace_file"=>litshop_plugins::agent_profiles::PermissionClass::Edit,"delete_workspace_file"=>litshop_plugins::agent_profiles::PermissionClass::Delete,_=>return false};
+        self.current()&&self.names.contains(name)&&self.policies.mode(class)==ApprovalMode::ScopedAuto
+    }
+    fn allows(&self,review:&WorkspaceMutationReview)->bool{
+        use litshop_plugins::approval_policy::*;
+        use litshop_research::study_workspace::MutationKind;
+        let receipt=review.receipt();let name=review.tool_name();
+        let recoverable=match name{
+            "write_workspace_file"=>matches!(receipt.kind,MutationKind::Create|MutationKind::Replace)&&receipt.after_sha256.is_some()&&(receipt.kind!=MutationKind::Replace||receipt.before_sha256.is_some()),
+            "delete_workspace_file"=>receipt.kind==MutationKind::Delete&&receipt.before_sha256.is_some(),_=>false,
+        };
+        self.covers_tool(name)&&self.project==review.project_id()&&self.generation==review.generation()&&self.root==review.workspace_root()
+          &&review.session_label()==format!("Research {}",self.binding.session_id)&&recoverable&&!receipt.source_was_pending
+          &&route(self.policies,name,&self.binding,&self.binding,self.current(),true,self.names.contains(name),true,ActionProof::RecoverableLocal,false)==ApprovalDecision::AllowScoped
+    }
+}
 fn encode_hex(bytes:&[u8])->String{
     const HEX:&[u8;16]=b"0123456789abcdef";
     let mut result=String::with_capacity(bytes.len()*2);
@@ -94,7 +138,8 @@ impl WorkspaceReviewQueue{
     /// Every new local session gets an independent cancellation gate, even
     /// when a draft reuses its display ID. Revocation wins before or after
     /// queueing; the callback never waits for the GPUI thread to reap it.
-    pub(super) fn reviewer_for_session(&mut self,label:&str)->WorkspaceReviewer{
+    pub(super) fn reviewer_for_session(&mut self,label:&str)->WorkspaceReviewer{self.reviewer_for_session_policy(label,None)}
+    pub(super) fn reviewer_for_session_policy(&mut self,label:&str,auto:Option<WorkspaceAuto>)->WorkspaceReviewer{
         self.deny_session(label);
         let gate=Arc::new(AtomicBool::new(true));
         self.gates.insert(label.to_owned(),gate.clone());
@@ -102,6 +147,10 @@ impl WorkspaceReviewQueue{
         let label=label.to_owned();
         Arc::new(move |review:WorkspaceMutationReview|{
             if !gate.load(Ordering::Acquire)||review.session_label()!=label{return Ok(false);}
+            // The backend performs its own exact target/revision and live
+            // scope validation before and after this callback. No result
+            // or mutation is authorized merely by profile preferences.
+            if auto.as_ref().is_some_and(|a|a.allows(&review)){return Ok(gate.load(Ordering::Acquire));}
             let exact=Arc::new(mutation_document(&review)?);
             let deadline=Instant::now()+REVIEW_TTL;
             let (reply,rx)=mpsc::sync_channel(1);
@@ -452,6 +501,47 @@ mod tests{
         let history=lease.call_tool("list_workspace_transactions",&json!({}))?;
         assert!(history.to_string().contains(&digest));
         assert!(!history.to_string().contains("denied.txt"));
+        Ok(())
+    }
+    #[cfg(any(unix,windows))]
+    #[test]
+    fn workspace_auto_is_exact_and_reversible_and_revocation_wins()->Result<()>{
+        use litshop_research::{study_project::StudyProject,study_workspace_tools::StudyWorkspaceToolReview,lifecycle_tools::{LifecycleBinding,LifecycleLease}};
+        use litshop_plugins::approval_policy::ApprovalMode;
+        let temp=tempfile::tempdir_in(std::env::current_dir()?)?;
+        let root=temp.path().canonicalize()?;
+        let library=root.join("library");std::fs::create_dir(&library)?;
+        let project=StudyProject::create(&root.join("projects"),&library,"Auto","")?;
+        let names=BTreeSet::from(["write_workspace_file".to_owned(),"delete_workspace_file".to_owned()]);
+        let grant=StudyWorkspaceToolReview::prepare(&project,"Research A",&names)?;
+        let snapshot=grant.snapshot();
+        let scope=json!({"project_id":snapshot.id,"generation":snapshot.generation,"workspace_root":grant.workspace_root(),"tools":grant.tool_names()});
+        let binding=LifecycleBinding::ordinary("A".into(),Some(snapshot.id.clone()));
+        let controls=litshop_plugins::lifecycle_wire::TOOLS.iter().map(|n|n.to_string()).collect();
+        let lifecycle=LifecycleLease::new(binding,&controls,|_,_|Ok(None))?;
+        let mut profile=AgentProfile::new("Owner".into(),root.join("provider"))?;
+        assert!(WorkspaceAuto::new(&profile,"A",&scope,lifecycle.clone()).is_none());
+        profile.research_tools=Some(names.clone());
+        profile.approval_policies.edit=ApprovalMode::ScopedAuto;
+        let auto=WorkspaceAuto::new(&profile,"A",&scope,lifecycle.clone()).context("auto missing")?;
+        assert!(auto.covers_tool("write_workspace_file"));assert!(!auto.covers_tool("delete_workspace_file"));
+        assert!(!auto.covers_tool("call_reviewed_mcp_tool"));
+        let mut queue=WorkspaceReviewQueue::default();
+        let callback=queue.reviewer_for_session_policy("Research A",Some(auto.clone()));
+        let lease=grant.approve(true,move|r|callback(r))?;
+        let handle=std::thread::spawn(move||{
+            lease.call_tool("write_workspace_file",&json!({"path":"auto.txt","expected_sha256":"missing","data":"exact scoped auto","encoding":"utf8"}))
+        });
+        let deadline=Instant::now()+Duration::from_secs(3);
+        while !handle.is_finished()&&Instant::now()<deadline{std::thread::sleep(Duration::from_millis(10));}
+        // Never hang a test if auto was not wired correctly.
+        let finished=handle.is_finished();if !finished{queue.deny_session("Research A");}
+        let result=handle.join().expect("workspace actor");
+        assert!(finished,"Scoped auto opened an unnecessary owner review");
+        assert_eq!(result?["committed"],true);
+        assert_eq!(std::fs::read(project.workspace().join("auto.txt"))?,b"exact scoped auto");
+        lifecycle.revoke();assert!(!auto.covers_tool("write_workspace_file"));
+        queue.deny_session("Research A");queue.poll();
         Ok(())
     }
     #[test]

@@ -224,6 +224,7 @@ struct Conversation{
     browser_share:Option<litshop_capture::browser_session::BrowserSelection>,
     browser_context:Option<project_review::ProjectBinding>,
     research_lease:Option<Arc<litshop_research::ResearchSessionLease>>,
+    workspace_auto:Option<workspace_review_ui::WorkspaceAuto>,
     xml_pending:Option<XmlPending>,
     xml_result:Option<XmlResultReview>,
     activity:ActivityStore,
@@ -274,13 +275,14 @@ impl Conversation{
         }));
         Self{id,profile_id:None,profile_revision:None,profile_name:None,test_only:false,composer,
             source:source_input,queue_config_attempted:false,_input_subscriptions:subscriptions,source_open:!source.is_empty(),prompt_draft:Default::default(),voice:Default::default(),messages:vec![],scroll:ChatScroll::default(),local_history:None,catalog_readonly:false,response:String::new(),
-            status:String::new(),busy:false,connected:false,turn:None,last_completed_normal_turn:None,xml_complete_candidate_turn:None,runtime_revision:0,live_notice_until:None,archive_failure_seen:false,archive_notice_until:None,research_mode:ResearchMode::None,research_scope:ResearchScopeChoice::Library,project_binding:None,owner_project:None,workspace_grant:false,public_search:None,public_context:None,mcp_selections:vec![],mcp_context:None,browser_share:None,browser_context:None,research_lease:None,xml_pending:None,xml_result:None,activity:ActivityStore::default(),artifacts:artifact_dock::ArtifactDock::default(),active_xml_card:None,xml_worker:None,xml_seen:BTreeSet::new()}
+            status:String::new(),busy:false,connected:false,turn:None,last_completed_normal_turn:None,xml_complete_candidate_turn:None,runtime_revision:0,live_notice_until:None,archive_failure_seen:false,archive_notice_until:None,research_mode:ResearchMode::None,research_scope:ResearchScopeChoice::Library,project_binding:None,owner_project:None,workspace_grant:false,public_search:None,public_context:None,mcp_selections:vec![],mcp_context:None,browser_share:None,browser_context:None,research_lease:None,workspace_auto:None,xml_pending:None,xml_result:None,activity:ActivityStore::default(),artifacts:artifact_dock::ArtifactDock::default(),active_xml_card:None,xml_worker:None,xml_seen:BTreeSet::new()}
     }
     pub(super) fn stable_id(&self)->&str{&self.id}
     fn sidebar_project(&self)->Option<&project_review::ProjectBinding>{
         self.owner_project.as_ref()
     }
     fn revoke_research(&mut self){
+        self.workspace_auto=None;
         if let Some((_,_,gate))=&self.xml_worker{gate.store(false,Ordering::Release);}
         if let Some(lease)=self.research_lease.take(){let _=lease.revoke();}
         self.activity.finish_native();
@@ -344,7 +346,7 @@ struct ProfileForm{
     cwd:Entity<InputState>,env_refs:Vec<Entity<InputState>>,timeout:Entity<InputState>,context_budget:Entity<InputState>,agy_agent:Entity<InputState>,agy:litshop_plugins::agent_runtime_options::AgyOptions,custom_prompt:Entity<InputState>,
     edit:Option<(String,u64)>,draft_id:Option<String>,managed_pin:Option<litshop_plugins::agent_catalog::ManagedAgentPin>,
     enabled:bool,roles:AgentRoles,access:ResearchAccess,transport:ResearchTransport,whole_library:bool,persistent_auth_home:bool,
-    template:ResearchTemplate,choices:Vec<ProfileChoice>,tools:BTreeSet<String>,
+    template:ResearchTemplate,choices:Vec<ProfileChoice>,tools:BTreeSet<String>,approval_policies:litshop_plugins::approval_policy::ApprovalPolicies,
     subscriptions:Vec<gpui::Subscription>,
 }
 impl ProfileForm{
@@ -353,7 +355,7 @@ impl ProfileForm{
             program_path:None,cwd_path:None,cwd:input_hint(window,cx,1,"",i18n::text("agent.settings.temp-workspace")),env_refs:vec![],timeout:input(window,cx,1,"180"),context_budget:input_hint(window,cx,1,"",i18n::text("agent.budget.hint")),agy_agent:input_hint(window,cx,1,"",i18n::text("agent.settings.agent-default")),agy:Default::default(),
             custom_prompt:input_hint(window,cx,5,"",i18n::text("agent.settings.prompt-hint")),edit:None,draft_id:None,managed_pin:None,enabled:true,roles:AgentRoles::default(),
             access:ResearchAccess::Off,transport:ResearchTransport::Both,whole_library:false,persistent_auth_home:false,
-            template:ResearchTemplate::None,choices:vec![],tools:BTreeSet::new(),subscriptions:vec![]};
+            template:ResearchTemplate::None,choices:vec![],tools:BTreeSet::new(),approval_policies:Default::default(),subscriptions:vec![]};
         this.observe(cx);this
     }
     fn observe(&mut self,cx:&mut Context<AgentWindow>){
@@ -372,7 +374,7 @@ impl ProfileForm{
         self.args=p.args.iter().map(|s|input(window,cx,1,s)).collect();
         self.env_refs=p.environment_refs.iter().map(|s|input(window,cx,1,s)).collect();
         self.agy=p.agy.clone();self.enabled=p.enabled;self.roles=p.roles.clone();self.access=p.research_access;self.transport=p.research_transport;
-        self.whole_library=p.allow_library_scope;self.persistent_auth_home=p.persistent_auth_home;self.tools=p.tool_ceiling();self.template=p.research_template;self.choices=p.config_choices.clone();self.observe(cx);
+        self.whole_library=p.allow_library_scope;self.persistent_auth_home=p.persistent_auth_home;self.tools=p.tool_ceiling();self.approval_policies=p.approval_policies;self.template=p.research_template;self.choices=p.config_choices.clone();self.observe(cx);
     }
     fn profile(&self,cx:&Context<AgentWindow>)->Result<AgentProfile>{
         let name=self.name.read(cx).value().trim().to_owned();
@@ -391,14 +393,14 @@ impl ProfileForm{
         p.context_budget=litshop_plugins::agent_runtime_options::ContextBudget::parse(self.context_budget.read(cx).value().as_ref()).context(i18n::text("agent.budget.invalid"))?;
         p.agy=self.agy.clone();p.agy.agent=self.agy_agent.read(cx).value().trim().to_owned();
         p.enabled=self.enabled;p.roles=self.roles.clone();p.research_access=self.access;p.research_transport=self.transport;
-        p.allow_library_scope=self.whole_library;p.managed_pin=self.managed_pin.clone();p.persistent_auth_home=self.persistent_auth_home;p.research_tools=Some(self.tools.clone());p.research_template=self.template;p.custom_prompt=self.custom_prompt.read(cx).value().to_string();
+        p.allow_library_scope=self.whole_library;p.managed_pin=self.managed_pin.clone();p.persistent_auth_home=self.persistent_auth_home;p.research_tools=Some(self.tools.clone());p.approval_policies=self.approval_policies;p.research_template=self.template;p.custom_prompt=self.custom_prompt.read(cx).value().to_string();
         p.config_choices=self.choices.clone();p.validate()?;Ok(p)
     }
     fn empty(&self,cx:&Context<AgentWindow>)->bool{
         self.name.read(cx).value().is_empty()&&self.program.read(cx).value().is_empty()
             &&self.args.is_empty()&&self.env_refs.is_empty()&&self.cwd.read(cx).value().is_empty()
             &&self.custom_prompt.read(cx).value().is_empty()&&self.choices.is_empty()&&self.tools.is_empty()
-            &&self.context_budget.read(cx).value().trim().is_empty()&&self.agy_agent.read(cx).value().trim().is_empty()&&self.agy.is_default()
+            &&self.context_budget.read(cx).value().trim().is_empty()&&self.agy_agent.read(cx).value().trim().is_empty()&&self.agy.is_default()&&self.approval_policies.is_default()
             &&self.timeout.read(cx).value().to_string()=="180"&&self.enabled&&self.roles==AgentRoles::default()&&!self.whole_library
             &&self.managed_pin.is_none()&&!self.persistent_auth_home&&self.access==ResearchAccess::Off&&self.transport==ResearchTransport::Both&&self.template==ResearchTemplate::None
     }
@@ -520,7 +522,7 @@ pub(super) struct AgentWindow{
     add_receipt:Option<std::rc::Rc<std::cell::Cell<Option<String>>>>,
     form:ProfileForm,
     settings_page:SettingsPage,
-    tools_group_open:Option<tool_presentation::ToolGroup>,
+    tools_group_open:Option<litshop_plugins::agent_profiles::PermissionClass>,
     profile_search:Entity<InputState>,
     _profile_search_subscription:gpui::Subscription,
     profile_probes:BTreeMap<String,ProfileProbe>,
@@ -868,7 +870,7 @@ impl AgentWindow{
         anyhow::ensure!(grant.as_ref().is_some_and(|g|g.mode==mode&&g.binding==binding.project&&g.has_workspace()==binding.workspace&&g.public_provider()==binding.public_search&&g.public_context==binding.public_context&&g.mcp_selections==binding.mcp_selections&&g.mcp_context==binding.mcp_context&&g.browser_share==binding.browser_share&&g.browser_context==binding.browser_context)==(mode!=ResearchMode::None),i18n::text("agent.review-expired"));
         let mut data=serde_json::json!({"managed_workspace":managed_path,"operation":if self.test_review{"test"}else if self.reviewed_history.as_ref().is_some_and(|(_,resume)|*resume){"resume"}else if self.reviewed_history.is_some(){"load"}else{"new"},
             "saved_remote_id":self.reviewed_history.as_ref().map(|(h,_)|&h.remote_id),"managed_history_proof":self.reviewed_history.as_ref().and_then(|(h,_)|h.binding.managed.as_ref()),"name":p.name,"revision":p.revision,
-            "program":reviewed.program(),"sha256":reviewed.sha256(),"args":p.launch_args()?,"profile_roles":p.roles,
+            "program":reviewed.program(),"sha256":reviewed.sha256(),"args":p.launch_args()?,"profile_roles":p.roles,"approval_policies":p.approval_policies,
             "cwd":reviewed.cwd(),"cwd_fingerprint":reviewed.cwd_fingerprint(),"environment_refs":p.environment_refs,
             "timeout_seconds":p.timeout_seconds,"persistent_auth_home":p.persistent_auth_home,
             "network_route":reviewed.network_summary(),"auxiliary_hashes":reviewed.auxiliary_hashes(),"managed_pin":p.managed_pin});
@@ -900,6 +902,7 @@ impl AgentWindow{
             data["research_scope"]=grant.owner_scope(mode)?;
             if let Some(project)=grant.owner_project()? {data["project_scope"]=project;}
             if let Some(workspace)=grant.owner_workspace()? {data["workspace_scope"]=workspace;}
+            if !p.approval_policies.is_default(){if let Some(scope)=grant.workspace_scope_details(){data["workspace_auto_scope"]=scope;}}
             if let Some(public)=grant.owner_public(){data["public_search_scope"]=public;}
             if let Some(mcp)=grant.owner_mcp(){data["outbound_mcp_scope"]=mcp;}
             if let Some(browser)=grant.owner_browser()?{data["browser_scope"]=browser;}
@@ -982,7 +985,9 @@ impl AgentWindow{
             if grant.has_mcp(){anyhow::ensure!(grant.mcp_context==current_project,i18n::text("research.project.stale"));c.mcp_context=current_project.clone();}
             if grant.has_browser(){anyhow::ensure!(grant.browser_context==current_project,i18n::text("research.project.stale"));c.browser_context=current_project.clone();}
             let label=format!("Research {}",id);
-            let workspace=grant.has_workspace().then(||self.workspace_reviews.reviewer_for_session(&label));
+            let workspace_auto=grant.workspace_scope_details().as_ref().zip(control.as_ref()).and_then(|(scope,control)|workspace_review_ui::WorkspaceAuto::new(review.profile(),&id,scope,control.clone()));
+            c.workspace_auto=workspace_auto.clone();
+            let workspace=grant.has_workspace().then(||self.workspace_reviews.reviewer_for_session_policy(&label,workspace_auto));
             let public=grant.public_provider().map(|_|self.workspace_reviews.public_reviewer_for_session(&label));
             let mcp=grant.has_mcp().then(||self.workspace_reviews.mcp_reviewer_for_session(&label));
             let browser=grant.has_browser().then(||{let callback=self.workspace_reviews.external_reviewer_for_session(&label,"research.browser.action"); browser_review::reviewer(callback)});
@@ -1448,7 +1453,7 @@ impl AgentWindow{
         // mandatory for other tools. Never drive background or restored chats.
         let automatic=self.conversations.get(&self.active).filter(|c|!c.busy&&c.connected&&c.local_history.is_none()&&c.research_mode.xml()&&c.research_lease.as_ref().is_some_and(|l|l.authorized())).and_then(|c|{
             let card=c.active_xml_card.and_then(|i|c.activity.cards.get(i))?;
-            if card.origin!=Origin::Xml||!semantic_tool::covered(&card.name){return None;}
+            if card.origin!=Origin::Xml||!(semantic_tool::covered(&card.name)||c.workspace_auto.as_ref().is_some_and(|a|a.covers_tool(&card.name))){return None;}
             if let Some(p)=&c.xml_pending {return (card.phase==Phase::Pending&&card.id==p.call.id&&card.name==p.call.name).then(||(true,p.token.clone()));}
             let r=c.xml_result.as_ref()?;
             (card.phase==Phase::ReviewResult&&!card.limited).then(||(false,r.token.clone()))

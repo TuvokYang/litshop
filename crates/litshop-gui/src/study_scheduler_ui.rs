@@ -276,7 +276,6 @@ struct PendingReview {
     profile: AgentProfile,
     role: Option<StudyAgentBinding>,
     profile_auth: bool,
-    lifecycle:bool,
     rx: mpsc::Receiver<Result<(AgentLaunchReview, Option<project_review::SessionReview>)>>,
 }
 
@@ -302,7 +301,6 @@ pub(super) struct SchedulerUi {
     finished_workspace_sessions: Vec<String>,
     role_bindings: Vec<StudyAgentBinding>,
     profile_auth: bool,
-    lifecycle_control:bool,
     goal: Option<Entity<InputState>>,
     page: usize,
     history: Option<Vec<StudyEvent>>,
@@ -348,7 +346,7 @@ impl SchedulerUi {
         if self.owns_project(root) && self.project_id.as_deref()==Some(project.id.as_str()) && self.can_edit_roles() {
             self.project_generation=project.generation;
             self.role_bindings=project.agent_bindings.clone();
-            self.profile_auth=false;self.lifecycle_control=false;
+            self.profile_auth=false;
         }
     }
     pub(super) fn owns_project(&self,root:&std::path::Path)->bool{self.root.as_deref()==Some(root)}
@@ -369,7 +367,7 @@ impl SchedulerUi {
     pub(super) fn select_tree_task(&mut self,root:&std::path::Path,id:&str)->bool{
         if self.root.as_deref()!=Some(root)||self.form.is_some()||self.mutation.is_some()||self.pending.is_some()||self.review.is_some()||self.grant_form.is_some(){return false;}
         if self.snapshot.as_ref().is_some_and(|s|s.tasks.iter().any(|t|t.id==id)){
-            if self.selected.as_deref()!=Some(id){self.archive=None;self.profile_auth=false;self.lifecycle_control=false;}self.selected=Some(id.to_owned());self.history=None;true
+            if self.selected.as_deref()!=Some(id){self.archive=None;self.profile_auth=false;}self.selected=Some(id.to_owned());self.history=None;true
         }else{false}
     }
     fn apply_checklist(&mut self,root:&std::path::Path,expected_project:&ProjectSnapshot,schedule:u64,task:&StudyTask,edit:StudyTodoEdit)->Result<()>{
@@ -500,7 +498,7 @@ impl SchedulerUi {
                     }else{
                         review=review.with_saved_executor(project.clone(),registry_path)?;
                     }
-                    if p.lifecycle{
+                    {
                         let checklist=self.runner.as_ref().context("Study unavailable")?.dashboard()?.todos.into_iter()
                             .filter(|t|t.task_id==p.task_id&&t.status!=TodoStatus::Invalidated).collect::<Vec<_>>();
                         review=review.with_lifecycle(project,checklist)?;
@@ -648,7 +646,7 @@ impl SchedulerUi {
             self.selected = Some(id);
         } else {
             self.selected = Some(s.add_task(spec)?);
-            self.profile_auth=false; self.lifecycle_control=false;
+            self.profile_auth=false;
         }
         self.form = None;
         self.refresh()
@@ -1041,14 +1039,12 @@ impl AgentWindow {
                 })();
                 let _ = tx.send(result);
             })?;
-        let lifecycle=state.lifecycle_control||study_runner::scheduled_xml(&profile);
         state.pending = Some(PendingReview {
             task_id: id,
             revision,
             profile,
             role,
             profile_auth: state.profile_auth,
-            lifecycle,
             rx,
         });
         Ok(())
@@ -1081,7 +1077,7 @@ impl AgentWindow {
                 .any(|p| p == review.launch().profile()),
             "Agent profile changed; review again"
         );
-        let lifecycle=review.lifecycle_definitions().is_some();
+        anyhow::ensure!(review.lifecycle_definitions().is_some(),"Scheduled attempt lacks host lifecycle");
         if let Some(grant) = grant {
             let workspace = grant.owner_workspace()?.is_some();
             let todo = grant.has_todo();
@@ -1093,10 +1089,8 @@ impl AgentWindow {
                 let reviewer = self.workspace_reviews.reviewer_for_session(&label);
                 let todo_reviewer = todo.then(|| self.workspace_reviews.external_reviewer_for_session(&label,"research.todo.action"));
                 let lease = grant.approve_with_todo_reviewer(self.research_control.as_ref(),Some(reviewer),None,None,None,todo_reviewer)?;
-                if lifecycle{
-                    let questions=&mut self.lifecycle_questions;
-                    self.scheduler_ui.current_runner()?.approve_with_lifecycle(review,Some(lease),true,|binding|questions.lease(binding))
-                }else{self.scheduler_ui.current_runner()?.approve_with_research(review,lease,true)}
+                let questions=&mut self.lifecycle_questions;
+                self.scheduler_ui.current_runner()?.approve_with_lifecycle(review,Some(lease),true,|binding|questions.lease(binding))
             })();
             match result {
                 Ok(run) => {
@@ -1113,11 +1107,9 @@ impl AgentWindow {
                     return Err(e);
                 }
             }
-        } else if lifecycle {
+        }else{
             let questions=&mut self.lifecycle_questions;
             self.scheduler_ui.current_runner()?.approve_with_lifecycle(review,None,true,|binding|questions.lease(binding))?;
-        }else{
-            self.scheduler_ui.current_runner()?.approve(review,true)?;
         }
         self.scheduler_ui.refresh()
     }
@@ -1235,7 +1227,6 @@ impl AgentWindow {
                                 if state.selected_task().and_then(|t|t.assigned_agent.as_ref()) == Some(&choice.assignment) { return Ok(()); }
                                 state.current_runner()?.assign_agent(id, *rev, choice.assignment.clone())?;
                                 state.profile_auth = false;
-                                state.lifecycle_control = false;
                                 state.refresh()
                             })();
                             this.scheduler_ui.report(result);
@@ -1246,7 +1237,7 @@ impl AgentWindow {
                 menu
             });
         let settings_weak=cx.weak_entity();
-        let lifecycle=state.lifecycle_control;let auth=state.profile_auth;
+        let auth=state.profile_auth;
         let settings=Button::new("task-board-menu").ghost().small().child(ds::icon("more",ds::MUTED,17.)).tooltip(i18n::text("agent.more"))
             .dropdown_menu(move|menu,_,_|{
                 let w=settings_weak.clone();
@@ -1260,7 +1251,6 @@ impl AgentWindow {
                     m=m.item(PopupMenuItem::new(format!("{}: {}{}",i18n::text("study.task.cap"),n,if cap==n{" ✓"}else{""})).disabled(!idle).on_click(move|_,_,cx|{let _=w.update(cx,|this,cx|{if this.scheduler_ui.idle_edit(){let r=this.scheduler_ui.current_runner().and_then(|r|r.set_max_active(n));this.scheduler_ui.report(r);cx.notify();}});}));
                 }
                 let w=settings_weak.clone();
-                m=m.item(PopupMenuItem::new(format!("{}{}",i18n::text("study.task.lifecycle"),if lifecycle{" ✓"}else{""})).disabled(!idle).on_click(move|_,_,cx|{let _=w.update(cx,|this,cx|{if this.scheduler_ui.idle_edit(){this.scheduler_ui.lifecycle_control=!this.scheduler_ui.lifecycle_control;cx.notify();}});}));
                 let w=settings_weak.clone();
                 m.item(PopupMenuItem::new(format!("{}{}",i18n::text("study.task.auth"),if auth{" ✓"}else{""})).disabled(!idle).on_click(move|_,_,cx|{let _=w.update(cx,|this,cx|{if this.scheduler_ui.idle_edit(){this.scheduler_ui.profile_auth=!this.scheduler_ui.profile_auth;cx.notify();}});}))
             });
@@ -2330,9 +2320,8 @@ fn attempt_review_rows(r: &StudyAttemptReview) -> Vec<(bool, String)> {
         );
     }
     if let Ok(Some(prompt))=r.xml_system_prompt(){add("study.task.system-instructions",&prompt);}
-    if let Some(definitions)=r.lifecycle_definitions(){
-        add("study.task.lifecycle",&serde_json::to_string_pretty(definitions).unwrap_or_default());
-    }
+    // Host lifecycle is always installed; it is not a permission item. Its
+    // exact binding is still enforced by the runner and the tool factory.
     add("study.task.outbound", r.prompt());
     add(
         "study.task.launch-review",

@@ -52,7 +52,12 @@ pub fn is_xml_research_tool(name: &str) -> bool { XML_RESEARCH_TOOLS.contains(&n
 /// Launch-reviewed local disclosure policy shared by interactive cards and
 /// background task actors. This is not a grant; each caller supplies a lease.
 pub fn session_read(name:&str)->bool{
-    matches!(name,"search_library"|"get_item"|"get_citation_metadata"|"list_item_children"|"get_study_project"|"get_study_reference"|"list_study_references"|"get_study_task"|"list_study_tasks")
+    // The launch review shows the exact enabled tools AND their scope
+    // (literature metadata/source content, project, or separate workspace).
+    // Each dispatcher still validates the selected scope, revision/witness,
+    // lease, and current logical turn. No external/browser/MCP result is
+    // included even when its operation is named "read".
+    is_xml_research_tool(name)&&crate::agent_profiles::permission_class(name)==Some(crate::agent_profiles::PermissionClass::ScopedRead)
 }
 pub fn session_control(name:&str)->bool{matches!(name,"phase_report"|"complete"|"ask_question")}
 
