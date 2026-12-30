@@ -101,8 +101,8 @@ mod tests {
     assert_eq!(report_blocks("## 发现\n\n- A\n```html\n<img src=x>\n```"),vec![Block::Heading("发现".into()),Block::Bullet("A".into()),Block::Code("<img src=x>".into())]);
  }
  #[test] fn authorization_is_closed_not_a_read_prefix_or_group_wildcard() {
-    for name in ["get_item","get_study_task","search_library","complete","phase_report","ask_question"] { assert!(covered(name)); }
-    for name in ["","get_secret","get_attachment_excerpt","update_item","read_workspace_file","write_workspace_file","search_public_literature","read_selected_browser_page","call_reviewed_mcp_tool","read_reviewed_mcp_resource"] {assert!(!covered(name));}
+    for name in ["get_item","get_study_task","search_library","get_attachment_excerpt","read_workspace_file","complete","phase_report","ask_question"] { assert!(covered(name)); }
+    for name in ["","get_secret","update_item","write_workspace_file","search_public_literature","read_selected_browser_page","call_reviewed_mcp_tool","read_reviewed_mcp_resource"] {assert!(!covered(name));}
  }
  #[test] fn completion_is_body_first_not_json_and_invalid_claim_is_not_a_completion() {
     let mut args=json!({"outcome":"completed","report":"回顾\n完成","checklist":[{"item":"检查","done":true}],"dependencies":[]});

@@ -41,12 +41,15 @@ fn tool_labels(tools:&Value)->String{
         if let Some(name)=v.as_str().or_else(||v.get("name").and_then(Value::as_str)){
             if let Some(t)=tool_presentation::presentation(name){
                 if !groups.contains(&t.group){groups.push(t.group);}
-                let key=if RECOVERABLE_DELETE_TOOLS.contains(&name)||name=="delete_workspace_file"{"research.launch.effect.delete"}
-                else if PUBLIC_NETWORK_TOOLS.contains(&name)||OUTBOUND_MCP_TOOLS.contains(&name)||BROWSER_NAVIGATION_TOOLS.contains(&name){"research.launch.effect.external"}
-                else if LEGACY_WRITE_TOOLS.contains(&name)||CHILD_WRITE_TOOLS.contains(&name)||EVIDENCE_WRITE_TOOLS.contains(&name)||REFERENCE_WRITE_TOOLS.contains(&name)||TODO_WRITE_TOOLS.contains(&name)||WORKSPACE_WRITE_TOOLS.contains(&name){"research.launch.effect.write"}
-                else if LEGACY_READ_TOOLS.contains(&name)||CHILD_READ_TOOLS.contains(&name)||EVIDENCE_READ_TOOLS.contains(&name)||CITATION_READ_TOOLS.contains(&name)||PROJECT_READ_TOOLS.contains(&name)||TODO_READ_TOOLS.contains(&name)||REFERENCE_READ_TOOLS.contains(&name)||WORKSPACE_READ_TOOLS.contains(&name)||BROWSER_READ_TOOLS.contains(&name){"research.launch.effect.read"}
-                else if LIFECYCLE_TOOLS.contains(&name){"lifecycle.control"}
-                else{other.push(approval_visible(name));continue;};
+                let key=match permission_class(name){
+                    Some(PermissionClass::ScopedRead)=>"research.launch.effect.read",
+                    Some(PermissionClass::Edit)=>"research.launch.effect.write",
+                    Some(PermissionClass::Delete)=>"research.launch.effect.delete",
+                    Some(PermissionClass::Execute)=>"agent.permissions.execute",
+                    Some(PermissionClass::External)=>"research.launch.effect.external",
+                    None if LIFECYCLE_TOOLS.contains(&name)=>"lifecycle.control",
+                    None=>{other.push(approval_visible(name));continue;},
+                };
                 if !effects.contains(&key){effects.push(key);}
             }else{other.push(approval_visible(name));}
         }
@@ -84,6 +87,18 @@ pub(super) fn rows(doc:&Value)->Vec<Row>{
         }
     }
     if !doc["lifecycle_control"].is_null(){row("lifecycle.control",i18n::text("research.launch.control-tools").into());}
+    // Preference is not authority. The only wired auto handler is the
+    // reviewed reversible workspace write/delete lane; show this exactly.
+    if doc["workspace_scope"].is_object(){
+        let policies=doc["approval_policies"].as_object();
+        let names=doc["workspace_auto_scope"]["tools"].as_array();
+        let selected=|name:&str|names.is_some_and(|a|a.iter().any(|v|v.as_str()==Some(name)));
+        for (key,tool,label_key) in [("edit","write_workspace_file","agent.permissions.edit"),("delete","delete_workspace_file","agent.permissions.delete")]{
+            if policies.and_then(|p|p.get(key)).and_then(Value::as_str)==Some("scoped_auto")&&selected(tool){
+                row(label_key,i18n::text("agent.approval.workspace-auto").into());
+            }
+        }
+    }
     if let Some(policy)=doc["xml_session_delivery"].as_str(){row("research.delivery.label",policy.into());}
     rows
 }

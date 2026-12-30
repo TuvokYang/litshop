@@ -7892,6 +7892,15 @@
     "compact": "Confirm",
     "full": "Individual confirmation"
   },
+  "agent.approval.workspace-auto": {"compact": "Auto", "full": "Auto for reversible workspace changes in this attempt; otherwise manual"},
+  "agent.approval.manual": {"compact": "Manual", "full": "Manual review"},
+  "agent.approval.auto": {"compact": "Auto", "full": "Scoped auto (manual if unsupported)"},
+  "agent.approval.reviewer": {"compact": "Reviewer", "full": "Reviewer (manual if unavailable)"},
+  "agent.permissions.read": {"compact": "Read", "full": "Read"},
+  "agent.permissions.edit": {"compact": "Edit", "full": "Edit"},
+  "agent.permissions.delete": {"compact": "Delete", "full": "Delete"},
+  "agent.permissions.execute": {"compact": "Run", "full": "Run"},
+  "agent.permissions.external": {"compact": "External", "full": "External"},
   "agent.settings.policy": {
     "compact": "Policy",
     "full": "Access policy"
@@ -10030,7 +10039,7 @@
   "research.launch.exact-scope": {"compact": "Scope", "full": "Exact selection under Details"},
   "research.launch.control-tools": {"compact": "Lifecycle", "full": "Completion, questions and phase reports"},
   "research.delivery.label": {"compact": "Consent", "full": "Session consent"},
-  "research.delivery.policy": {"compact": "Consent", "full": "For this session, selected item, citation and study metadata, task lists and lifecycle reports can be returned directly to this Agent. Questions require your answer. Writes, external operations and other disclosures still require review."},
+  "research.delivery.policy": {"compact": "Consent", "full": "Local reads return directly within the reviewed session scope and data categories. Writes, deletion, execution and external connections remain independently reviewed."},
   "lifecycle.complete": {"compact": "Complete", "full": "Complete"},
   "lifecycle.control": {"compact": "Workflow", "full": "Research lifecycle tools"},
   "agent.metrics.reported-response": {

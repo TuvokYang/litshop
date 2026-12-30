@@ -7892,6 +7892,15 @@
     "compact": "确认",
     "full": "逐次确认"
   },
+  "agent.approval.workspace-auto": {"compact": "自动", "full": "本次研究尝试的可恢复工作区操作自动；其余手动"},
+  "agent.approval.manual": {"compact": "手动", "full": "手动确认"},
+  "agent.approval.auto": {"compact": "自动", "full": "范围内自动（无安全能力时手动）"},
+  "agent.approval.reviewer": {"compact": "审查", "full": "审查器（不可用时手动）"},
+  "agent.permissions.read": {"compact": "读取", "full": "读取"},
+  "agent.permissions.edit": {"compact": "编辑", "full": "编辑"},
+  "agent.permissions.delete": {"compact": "删除", "full": "删除"},
+  "agent.permissions.execute": {"compact": "执行", "full": "执行"},
+  "agent.permissions.external": {"compact": "外部", "full": "外部"},
   "agent.settings.policy": {
     "compact": "权限",
     "full": "访问策略"
@@ -10030,7 +10039,7 @@
   "research.launch.exact-scope": {"compact": "范围", "full": "本次选择的精确范围，见详情"},
   "research.launch.control-tools": {"compact": "流程", "full": "完成、提问、阶段报告"},
   "research.delivery.label": {"compact": "会话", "full": "会话权限"},
-  "research.delivery.policy": {"compact": "权限", "full": "本次会话内，已选范围的文献条目、引用、研究任务和报告可直接返回当前 Agent。提问由你回答；写入、外部操作与其他内容披露仍需确认。"},
+  "research.delivery.policy": {"compact": "权限", "full": "本会话仅在已审阅范围与资料类别内直接读取；写入、删除、运行、外部连接独立确认。"},
   "lifecycle.complete": {"compact": "完成", "full": "完成"},
   "lifecycle.control": {"compact": "流程", "full": "研究流程工具"},
   "agent.metrics.reported-response": {

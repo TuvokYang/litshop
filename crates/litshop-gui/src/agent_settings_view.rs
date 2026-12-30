@@ -314,59 +314,67 @@ impl AgentWindow{
                 let weak=transport_weak.clone();menu=menu.item(PopupMenuItem::new(i18n::text(transport_key(t))).on_click(move|_,_,cx|{let _=weak.update(cx,|this,cx|{this.form.transport=t;cx.notify();});}));
             }menu
         });
-        let mut catalogue=div().flex().flex_col().gap_2();
-        let mut read=litshop_research::research_tool_catalog(false,true).into_iter().filter_map(|v|v["name"].as_str().map(str::to_owned)).collect::<BTreeSet<_>>();
-        read.extend(litshop_plugins::agent_profiles::PROJECT_READ_TOOLS.iter().map(|n|n.to_string()));
-        read.extend(litshop_plugins::agent_profiles::TODO_READ_TOOLS.iter().map(|n|n.to_string()));
-        read.extend(litshop_plugins::agent_profiles::REFERENCE_READ_TOOLS.iter().map(|n|n.to_string()));
-        read.extend(litshop_plugins::agent_profiles::WORKSPACE_READ_TOOLS.iter().map(|n|n.to_string()));
-        read.extend(litshop_plugins::agent_profiles::BROWSER_READ_TOOLS.iter().map(|n|n.to_string()));
-        read.insert(litshop_research::public_search::TOOL_NAME.to_owned());
-        read.insert(litshop_research::outbound_mcp::READ_RESOURCE.to_owned());
-        // This is a presentation-only grouping. The backend permission
-        // ceiling and transport/access/scope tests remain the boundary.
-        for group in tool_presentation::ToolGroup::ALL{
-            let tools=tool_presentation::TOOLS.iter().filter(|t|t.group==group).collect::<Vec<_>>();
-            let selected_count=tools.iter().filter(|t|self.form.tools.contains(t.name)).count();
-            // Opening a group changes display only; never turn on a capability
-            // via a category wildcard or grant it to an existing session.
-            let expanded=self.tools_group_open==Some(group);
-            catalogue=catalogue.child(div().id(group.key()).h(px(32.)).tab_index(0).flex().items_center().gap_2()
-                .border_b_1().border_color(rgb(ds::LINE)).px_2().cursor_pointer().hover(|s|s.bg(rgb(ds::HOVER)))
-                .child(ds::icon(if expanded{"chevron-down"}else{"chevron-right"},ds::MUTED,14.))
-                .child(div().flex_1().text_sm().child(i18n::compact(group.key())))
-                .child(muted(format!("{selected_count} / {}",tools.len())))
-                .on_click(cx.listener(move|this,_,_,cx|{this.tools_group_open=if this.tools_group_open==Some(group){None}else{Some(group)};cx.notify();})));
-            if !expanded{continue;}
-            let mut body=div().flex().flex_col();
-            for item in &tools{
-                let name=item.name;let label=item.label;
-                let readonly=read.contains(name);
-                let allowed=litshop_plugins::agent_profiles::known_research_tool(name)
-                    &&self.form.access!=ResearchAccess::Off&&(readonly||self.form.access==ResearchAccess::ReadWrite)
-                    &&(name!="add_item"||self.form.whole_library)
-                    &&(self.form.transport!=ResearchTransport::Xml||litshop_plugins::research_xml::XML_RESEARCH_TOOLS.contains(&name));
-                let selected=self.form.tools.contains(name);
-                // Always permit removing existing ceilings; never enable
-                // an unavailable tool merely by clicking a group heading.
-                let toggle=onoff(gpui::SharedString::from(format!("agent-tool-ceiling-{name}")),selected).when(!allowed&&!selected,|d|d.opacity(0.45));
-                let control=if allowed||selected{
-                    toggle.on_click(cx.listener(move|this,_,_,cx|{
-                        if !this.form.tools.remove(name)&&allowed{this.form.tools.insert(name.into());}
-                        cx.notify();
-                    }))
-                }else{toggle};
-                let external=matches!(group,tool_presentation::ToolGroup::Network|tool_presentation::ToolGroup::External);
-                let status=if !allowed{"agent.settings.tool-blocked"}else if external||!readonly{"agent.settings.confirm"}else{"agent.settings.read"};
-                body=body.child(div().flex().items_center().gap_2().min_w_0().px_3().py_2().border_b_1().border_color(rgb(0xEEEEF0))
-                    .child(ds::icon(item.icon,if selected{ds::ACCENT}else{ds::MUTED},18.))
-                    .child(div().id(gpui::SharedString::from(format!("agent-tool-label-{name}"))).flex_1().min_w_0().truncate().text_sm().child(i18n::text(label))
-                        .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(format!("{} · {}",i18n::text(label),name)).build(window,cx)))
-                    .child(status_chip(status)).child(control));
+        use litshop_plugins::agent_profiles::{PermissionClass,permission_class,readonly_ceiling_tool};
+        let mut catalogue=div().flex().flex_col().gap_1();
+        // Exact tool ceilings survive migration unchanged. A click is an
+        // explicit edit of one finite known category, never a wildcard grant
+        // or a change to the scope of an already running session.
+        for class in PermissionClass::ALL{
+            let key=match class{PermissionClass::ScopedRead=>"agent.permissions.read",PermissionClass::Edit=>"agent.permissions.edit",PermissionClass::Delete=>"agent.permissions.delete",PermissionClass::Execute=>"agent.permissions.execute",PermissionClass::External=>"agent.permissions.external"};
+            let all=tool_presentation::TOOLS.iter().filter(|t|permission_class(t.name)==Some(class)).collect::<Vec<_>>();
+            let available=all.iter().filter(|t|self.form.access!=ResearchAccess::Off
+                &&(readonly_ceiling_tool(t.name)||self.form.access==ResearchAccess::ReadWrite)
+                &&(t.name!="add_item"||self.form.whole_library)
+                &&(self.form.transport!=ResearchTransport::Xml||litshop_plugins::research_xml::is_xml_research_tool(t.name)))
+                .map(|t|t.name).collect::<Vec<_>>();
+            let existing=all.iter().filter(|t|self.form.tools.contains(t.name)).map(|t|t.name).collect::<Vec<_>>();
+            let selected=!available.is_empty()&&available.iter().all(|n|self.form.tools.contains(*n));
+            let selected_count=existing.len();
+            let any=!existing.is_empty();
+            let enabled=!available.is_empty()||any;
+            let icon=match class{PermissionClass::ScopedRead=>"document",PermissionClass::Edit=>"compose",PermissionClass::Delete=>"trash",PermissionClass::Execute=>"play",PermissionClass::External=>"plug"};
+            let details=self.tools_group_open==Some(class);
+            let count=format!("{selected_count} / {}",all.len());
+            let toggle=onoff(gpui::SharedString::from(format!("agent-permission-{key}")),selected).when(!enabled,|d|d.opacity(0.45));
+            let control=if enabled{
+                let all_names=all.iter().map(|t|t.name).collect::<Vec<_>>();
+                toggle.on_click(cx.listener(move|this,_,_,cx|{
+                    if selected||available.is_empty(){for n in &all_names{this.form.tools.remove(*n);}}
+                    else{for n in &available{this.form.tools.insert((*n).to_owned());}}
+                    cx.notify();
+                }))
+            }else{toggle};
+            use litshop_plugins::approval_policy::ApprovalMode;
+            let mode_key=|mode:ApprovalMode|match mode{ApprovalMode::Manual=>"agent.approval.manual",ApprovalMode::ScopedAuto=>"agent.approval.auto",ApprovalMode::Reviewer=>"agent.approval.reviewer"};
+            let policy_mode=self.form.approval_policies.mode(class);
+            let policy=cx.weak_entity();
+            let mode_picker=Button::new(gpui::SharedString::from(format!("agent-approval-{key}"))).small().ghost()
+                .label(i18n::compact(mode_key(policy_mode))).dropdown_menu(move|mut menu,_,_|{
+                    for mode in [ApprovalMode::Manual,ApprovalMode::ScopedAuto,ApprovalMode::Reviewer]{
+                        let weak=policy.clone();menu=menu.item(PopupMenuItem::new(i18n::text(mode_key(mode))).on_click(move|_,_,cx|{
+                            let _=weak.update(cx,|this,cx|{this.form.approval_policies.set(class,mode);cx.notify();});
+                        }));
+                    }menu
+                });
+            catalogue=catalogue.child(div().w_full().flex().items_center().gap_2().px_3().py_2().border_b_1().border_color(rgb(ds::LINE))
+                .child(ds::icon(icon,ds::MUTED,16.))
+                .child(div().id(gpui::SharedString::from(format!("agent-permission-detail-{key}"))).min_w_0().flex_1().flex().items_center().gap_1().cursor_pointer()
+                    .child(div().text_sm().child(i18n::compact(key)))
+                    .child(ds::icon(if details{"chevron-down"}else{"chevron-right"},ds::MUTED,12.))
+                    .on_click(cx.listener(move|this,_,_,cx|{this.tools_group_open=if this.tools_group_open==Some(class){None}else{Some(class)};cx.notify();})))
+                .children((class!=PermissionClass::ScopedRead).then_some(mode_picker))
+                .children((class!=PermissionClass::Execute).then(||div().flex().items_center().gap_1().child(muted(count)).child(control))));
+            if details{
+                // Read-only exact ceiling details, including partial legacy
+                // selections. No individual tool checkbox or lifecycle switch.
+                for t in all{
+                    let present=self.form.tools.contains(t.name);
+                    catalogue=catalogue.child(div().px_4().py_1().flex().items_center().gap_2()
+                        .child(ds::icon(if present{"check"}else{"close"},ds::MUTED,12.))
+                        .child(div().text_xs().child(i18n::text(t.label))));
+                }
             }
-            catalogue=catalogue.child(body);
         }
-        catalogue=catalogue.child(div().px_3().py_2().child(muted(i18n::text("agent.settings.tool-note"))));
         // Read-only build state, intentionally not a selectable Agent tool.
         // Merely finding bwrap/PSEC on the host is not runtime acceptance.
         use litshop_research::execution_availability::{ExecutionAvailability,ExecutionBlock};
@@ -386,9 +394,9 @@ impl AgentWindow{
                 .child(row("agent.settings.transport",transport,compact))
                 .child(row("agent.settings.whole-library",onoff("agent-settings-whole-library",self.form.whole_library).on_click(cx.listener(|this,_,_,cx|{this.form.whole_library=!this.form.whole_library;cx.notify();})),compact))
                 .child(row("agent.settings.write-approval",status_chip("agent.settings.confirm"),compact))
-                .child(row("agent.settings.mxc-execution",execution_status,compact))
+                .child(row("agent.permissions.execute",execution_status,compact))
                 .child(row("agent.settings.mxc-network",network_status,compact))
-                .child(div().px_3().py_2().child(muted(i18n::text("agent.settings.permission-note"))))))
+                ))
             .child(section("agent.settings.catalogue","book",catalogue))
     }
     fn render_prompt_policy(&self,compact:bool,cx:&mut Context<Self>)->Div{
