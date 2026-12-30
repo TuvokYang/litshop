@@ -260,6 +260,11 @@ impl CallContext {
 pub trait CuaBackend: Send+Sync {
     fn capabilities(&self)->Capabilities;
     fn owner_surfaces(&self,ctx:&CallContext)->Result<Vec<SurfaceCandidate>>;
+    /// Revalidate current liveness, native incarnation, exact picker lease and
+    /// *current* OS permissions for this selected surface. No recapture,
+    /// input, permission prompt, focus manipulation or new selection. Called
+    /// also immediately before publishing separately owner-reviewed bytes;
+    /// if the platform cannot establish current scope, return Err.
     fn validate_surface(&self,identity:&SurfaceIdentity,ctx:&CallContext)->Result<SurfaceIdentity>;
     fn snapshot(&self,identity:&SurfaceIdentity,request:SnapshotRequest,ctx:&CallContext)->Result<BackendSnapshot>;
     fn perform(&self,identity:&SurfaceIdentity,action:&BackendAction,ctx:&CallContext)->Result<ActionOutcome>;

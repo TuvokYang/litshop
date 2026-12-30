@@ -24,7 +24,9 @@ fn tiny_png()->Vec<u8>{
 #[derive(Default)]
 struct Fixture {
     unavailable:AtomicBool,stale_surface:AtomicBool,stale_element:AtomicBool,bad_image:AtomicBool,bad_tree:AtomicBool,
-    effects:AtomicUsize,snapshots:AtomicUsize,
+    effects:AtomicUsize,snapshots:AtomicUsize,validations:AtomicUsize,
+    slow_validation:AtomicBool,validation_entered:AtomicBool,validation_release:Mutex<bool>,validation_wake:Condvar,
+    lose_capability_during_validation:AtomicBool,
     slow:AtomicBool,entered:AtomicBool,release:Mutex<bool>,wake:Condvar,
     picker_seq:AtomicUsize,leases:Mutex<BTreeSet<String>>,released:AtomicUsize,
     slow_cleanup:AtomicBool,cleanup_entered:AtomicBool,cleanup_release:Mutex<bool>,cleanup_wake:Condvar,
@@ -39,6 +41,14 @@ impl CuaBackend for Fixture{
     }
     fn validate_surface(&self,identity:&SurfaceIdentity,ctx:&CallContext)->Result<SurfaceIdentity>{
         ctx.check()?;ensure!(self.leases.lock().unwrap().contains(identity.as_str()),"unexpected surface");
+        self.validations.fetch_add(1,Ordering::AcqRel);
+        if self.slow_validation.load(Ordering::Acquire){
+            self.validation_entered.store(true,Ordering::Release);
+            let release=self.validation_release.lock().unwrap();
+            let _guard=self.validation_wake.wait_while(release,|r|!*r).unwrap();
+        }
+        ctx.check()?;
+        if self.lose_capability_during_validation.load(Ordering::Acquire){self.unavailable.store(true,Ordering::Release);}
         if self.stale_surface.load(Ordering::Acquire){SurfaceIdentity::new("new process incarnation".into())}else{Ok(identity.clone())}
     }
     fn snapshot(&self,identity:&SurfaceIdentity,request:SnapshotRequest,ctx:&CallContext)->Result<BackendSnapshot>{
@@ -252,4 +262,67 @@ fn picker_lease_raii_is_once_only_and_blocked_cleanup_never_blocks_owner(){
     let deadline=Instant::now()+TIME;
     while f.released.load(Ordering::Acquire)!=3{assert!(Instant::now()<deadline);std::thread::sleep(Duration::from_millis(2));}
     assert!(f.leases.lock().unwrap().is_empty());
+}
+
+#[test]
+fn disclosure_revalidates_selected_surface_and_current_permission_without_recapture(){
+    for mode in 0..3{
+        let f=Arc::new(Fixture::default());let broker=CuaBroker::new(f.clone());
+        let s=session(&broker,Grant{screenshot:true,element_tree:true,..Default::default()});
+        let snapshot=s.snapshot(SnapshotRequest{screenshot:true,element_tree:true},Cancellation::new(),TIME).unwrap();
+        let review=s.prepare_disclosure(snapshot).unwrap();
+        let validations=f.validations.load(Ordering::Acquire);
+        match mode{
+            0=>f.stale_surface.store(true,Ordering::Release), // same picker, new native incarnation
+            1=>f.unavailable.store(true,Ordering::Release), // OS permission removed since capture
+            _=>f.lose_capability_during_validation.store(true,Ordering::Release), // changes during revalidation
+        }
+        assert!(s.approve_disclosure(review,true,Cancellation::new()).is_err());
+        assert!(!s.is_live());
+        assert_eq!(f.snapshots.load(Ordering::Acquire),1); // no new pixels/text
+        assert_eq!(f.effects.load(Ordering::Acquire),0);
+        assert_eq!(f.validations.load(Ordering::Acquire),validations+(mode!=1) as usize);
+        let deadline=Instant::now()+TIME;
+        while f.released.load(Ordering::Acquire)==0&&Instant::now()<deadline{std::thread::sleep(Duration::from_millis(2));}
+        assert_eq!(f.released.load(Ordering::Acquire),1);
+    }
+    let f=Arc::new(Fixture::default());let broker=CuaBroker::new(f.clone());let s=session(&broker,caps());
+    let snapshot=snap(&s);let digest=snapshot.digest().to_owned();let review=s.prepare_disclosure(snapshot).unwrap();
+    let validations=f.validations.load(Ordering::Acquire);
+    let result=s.approve_disclosure(review,true,Cancellation::new()).unwrap();
+    assert_eq!(result.digest,digest);
+    assert_eq!(f.validations.load(Ordering::Acquire),validations+1);
+    assert_eq!(f.snapshots.load(Ordering::Acquire),1);
+    assert_eq!(f.effects.load(Ordering::Acquire),0);
+}
+
+#[test]
+fn disclosure_timeout_or_live_cancellation_revokes_and_never_releases_data(){
+    for cancel_inflight in [false,true]{
+        let f=Arc::new(Fixture::default());let broker=CuaBroker::new(f.clone());let s=Arc::new(session(&broker,caps()));
+        let review=s.prepare_disclosure(snap(&s)).unwrap();
+        f.slow_validation.store(true,Ordering::Release);
+        let cancellation=Cancellation::new();let child_cancel=cancellation.clone();let owner=s.clone();
+        let timeout=if cancel_inflight{TIME}else{Duration::from_millis(200)};
+        let (finish,finished)=std::sync::mpsc::sync_channel(1);
+        let operation=std::thread::spawn(move||{let _=finish.send(owner.approve_disclosure_with_timeout(review,true,child_cancel,timeout));});
+        let deadline=Instant::now()+TIME;
+        while !f.validation_entered.load(Ordering::Acquire)&&Instant::now()<deadline{std::thread::sleep(Duration::from_millis(2));}
+        let entered=f.validation_entered.load(Ordering::Acquire);
+        if cancel_inflight{cancellation.cancel();}
+        let result=finished.recv_timeout(TIME+TIME);
+        // Global backend busy gate must remain held until the actual native
+        // call returns, even though no disclosure was delivered to owner.
+        let busy=broker.discover(Cancellation::new(),TIME).is_err();
+        // Always release synthetic worker, even when timeout regresses.
+        {let mut release=f.validation_release.lock().unwrap();*release=true;f.validation_wake.notify_all();}
+        operation.join().unwrap();
+        assert!(entered&&busy&&result.is_ok_and(|r|r.is_err())&&!s.is_live());
+        assert_eq!(f.snapshots.load(Ordering::Acquire),1);
+        assert_eq!(f.effects.load(Ordering::Acquire),0);
+        let deadline=Instant::now()+TIME;
+        while f.released.load(Ordering::Acquire)==0&&Instant::now()<deadline{std::thread::sleep(Duration::from_millis(2));}
+        assert_eq!(f.released.load(Ordering::Acquire),1);
+        assert!(s.snapshot(SnapshotRequest{element_tree:true,screenshot:false},Cancellation::new(),TIME).is_err());
+    }
 }
