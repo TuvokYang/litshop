@@ -394,7 +394,11 @@ impl TurnTelemetryStore{
     /// an absent archive or changes the local configuration directory.
     pub fn device_existing()->Result<Option<Self>>{
         let path=crate::agent_profiles::default_registry_path()?;
-        let base=path.parent().context("Device configuration directory unavailable")?;
+        Self::open_existing(path.parent().context("Device configuration directory unavailable")?)
+    }
+    /// Host-resolved, already reviewed local configuration base. No creation.
+    pub fn open_existing(base:&Path)->Result<Option<Self>>{
+        ensure!(base.is_absolute(),"Absolute reviewed telemetry base required");
         match fs::symlink_metadata(base){
             Ok(_)=>plain_directory(base,false)?,
             Err(e) if e.kind()==std::io::ErrorKind::NotFound=>return Ok(None),

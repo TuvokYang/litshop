@@ -5,6 +5,7 @@
 pub mod client;
 mod framing;
 mod mutation;
+mod progress;
 mod roots;
 mod server;
 pub use framing::{read_frame, write_frame};

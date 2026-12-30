@@ -11,9 +11,10 @@ use crate::{
 };
 use anyhow::{ensure,Result,Context};
 use litshop_plugins::{
-    turn_telemetry::{TurnStatistics,TurnTelemetryStore,TurnTelemetryRecord,TurnOutcome},
+    turn_telemetry::{TurnTelemetryStore,TurnTelemetryRecord},
     turn_transcript::TurnTranscriptStore,
 };
+pub use litshop_plugins::turn_telemetry::{TurnStatistics,TurnOutcome,TokenBasis,ToolCounts};
 use serde::{Serialize,Deserialize};
 use std::{collections::{BTreeMap,BTreeSet},fs};
 use uuid::Uuid;
@@ -266,6 +267,16 @@ impl ResearchProgressView{
             TurnTelemetryStore::device_existing()?,TurnTranscriptStore::device_existing()?
         )))
     }
+    /// Explicit owner-reviewed *local* archive base supplied by a trusted
+    /// application startup path, never a serialized request argument. Absent
+    /// base leaves telemetry unavailable; no home/config probing or writes.
+    pub fn open_reviewed_archive(project:&StudyProject,expected_project_id:&str,expected_generation:u64,
+        archive_base:Option<&std::path::Path>,current:&dyn Fn()->bool)->Result<Self>{
+        Self::capture(project,expected_project_id,expected_generation,current,||{
+            let base=archive_base.context("Reviewed progress archive unavailable")?;
+            Ok((TurnTelemetryStore::open_existing(base)?,TurnTranscriptStore::open_existing(base)?))
+        })
+    }
     fn capture(project:&StudyProject,expected_project_id:&str,expected_generation:u64,current:&dyn Fn()->bool,
         archives:impl FnOnce()->Result<(Option<TurnTelemetryStore>,Option<TurnTranscriptStore>)>)->Result<Self>{
         ensure!(uuid(expected_project_id)&&expected_generation>0&&current(),"Invalid or cancelled progress scope");
@@ -390,7 +401,7 @@ mod tests{
     use crate::{study_scheduler::{StudyStore,TaskSpec,AttemptRoleReceipt},
         effective_work::{WorkRecorder,WorkScope,WorkItemWitness,WorkKind}};
     use litshop_plugins::{
-        turn_telemetry::{TokenBasis,ToolObservation,TurnConfigSnapshot},
+        turn_telemetry::{ToolObservation,TurnConfigSnapshot},
         agent_telemetry::CanonicalTokens,
         turn_transcript::{TranscriptScope,TranscriptStart,TranscriptTerminal},
     };
