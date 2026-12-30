@@ -8,6 +8,14 @@ mod release;
 mod snapshot;
 mod types;
 
+// Only the cross-platform scoped adapters whose boundary can be compiled here
+// are mounted. The Windows selected-UIA diagnostic uses src/windows through
+// its isolated native acceptance crate, not a production registration.
+#[cfg(target_os = "linux")]
+pub mod linux;
+#[cfg(any(target_os = "macos", test))]
+pub mod macos;
+
 pub use broker::{CuaBroker, CuaSession, OwnerDiscovery, SessionReview, ActionReview, DisclosureReview};
 pub use types::*;
 
