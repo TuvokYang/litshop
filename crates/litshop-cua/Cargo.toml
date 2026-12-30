@@ -1,0 +1,19 @@
+[package]
+license-file.workspace = true
+name = "litshop-cua"
+version = "0.1.0"
+edition = "2021"
+description = "Owner-scoped computer-use capability broker for litshop"
+
+[dependencies]
+anyhow = "1"
+serde = { version = "1", features = ["derive"] }
+serde_json = "1"
+sha2 = "0.10"
+uuid = { version = "1", features = ["v4"] }
+png = "0.17"
+
+[target.'cfg(target_os = "linux")'.dependencies]
+zbus = "5.19.0"
+async-io = "2"
+futures-lite = "2"
