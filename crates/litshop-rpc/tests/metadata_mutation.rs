@@ -569,3 +569,58 @@ fn recovery_published_create_reconstructs_original_and_only_finalizes() -> Resul
     );
     Ok(())
 }
+
+/// The cross-language client suite may explicitly provision its own synthetic
+/// library. Never accepts an existing directory (including an existing Litshop
+/// library), and does not run by default or use the user's preferred root.
+#[test]
+#[ignore = "explicit synthetic recovery fixture for the cross-language client"]
+fn provision_cross_language_pending_recovery_fixture() -> Result<()> {
+    let dir = PathBuf::from(
+        std::env::var_os("LITSHOP_RPC_RECOVERY_FIXTURE").ok_or_else(|| {
+            anyhow::anyhow!("Set LITSHOP_RPC_RECOVERY_FIXTURE to a new absolute directory")
+        })?,
+    );
+    anyhow::ensure!(dir.is_absolute(), "Fixture directory must be absolute");
+    // Atomically refuse existing paths, including symlinks and real libraries.
+    std::fs::create_dir(&dir)?;
+    std::fs::write(
+        dir.join("SYNTHETIC-TEST-ONLY"),
+        b"litshop metadata recovery fixture\n",
+    )?;
+    let root = dir.join("library");
+    let mut writer = litshop_core::Library::open(&root)?;
+    let id = writer.create("Pending recovery fixture")?;
+    writer.add_note(&id, "Synthetic note must remain unchanged")?;
+    let original = writer.load(&id)?;
+    drop(writer);
+    let mut client = Client::connect(opts(&root, true))?;
+    let review = held_edit_review(&mut client, &id, "Recovered synthetic metadata")?;
+    client.stop();
+    prepare_edit_journal(&root, &review)?;
+    let mut client = Client::connect(opts(&root, true))?;
+    let inspected = client.inspect_metadata_recovery(inspect_request(&client, &review))?;
+    assert_eq!(inspected.state, RecoveryState::Pending as i32);
+    assert_eq!(inspected.action, RecoveryAction::ResumeEdit as i32);
+    assert_eq!(inspected.before, review.before);
+    assert_eq!(inspected.after, review.after);
+    client.stop();
+    let manifest = serde_json::json!({
+        "syntheticTestOnly": true,
+        "itemId": id,
+        "operationId": review.operation_id,
+        "reviewSha256": review.review_sha256,
+        "stateSha256": inspected.state_sha256,
+        "expectedState": RecoveryState::Pending as i32,
+        "expectedAction": RecoveryAction::ResumeEdit as i32,
+        "beforeTitle": "Pending recovery fixture",
+        "afterTitle": "Recovered synthetic metadata",
+        "beforeRevision": original.revision.to_string(),
+        "afterRevision": (original.revision + 1).to_string(),
+    });
+    std::fs::write(
+        dir.join("fixture.json"),
+        serde_json::to_vec_pretty(&manifest)?,
+    )?;
+    Ok(())
+}
