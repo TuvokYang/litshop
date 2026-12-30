@@ -4,7 +4,9 @@ Actual reusable DOM/TypeScript components, not a second Agent runtime or a new d
 
 ## Build and preview
 
-From this directory:
+**For actual backend-connected inspection:** use [the local browser preview](../../app/browser-preview/README.md), which runs real `litshopd` and reloads these shared source assets. The isolated component sample below is only for component tests and is not the application preview.
+
+For isolated component tests, from this directory:
 
     npm ci
     npm test
@@ -32,7 +34,7 @@ Host may instantiate ResearchView(root,host,iconBase) or load index.js (uses a n
 - WorkspaceFileRef contains opaque workspaceId, generation, relativePath, optional exact SHA-256. The adapter rejects drive/UNC/file URI, traversal and incompatible normalized paths. The actual host must validate the authorized workspace, generation, path, identity and current operation rights, resolve locally, and never send the resulting absolute filesystem path back across this boundary. No string file paths are inferred from untrusted prose.
 - Only declared actual choices and actions display. User/coordinator input aligns right (70% max), API result aligns right (90% max), shared column ≤780px, task summary optional, progress overlay scrolls within conversation and does not displace the composer; draft input stays 3–6 rows, independently scrollable; child-task identity is the actual host task ID. No sample quota or simulated action appears in the production entry.
 
-## Read-only progress projection (Alpha33)
+## Read-only progress projection (Alpha32)
 `ResearchSnapshot.progress` is additive, carries actual project/task counts,
 bounded task/TODO/attempt projections and recorded-turn evidence. For project
 selection use the project ID as the snapshot taskId and set selection=project;
