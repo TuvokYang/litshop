@@ -6,13 +6,46 @@ use litshop_network::{resolve_device_route, ProxyTarget};
 use litshop_research::{
     study_project::StudyProject,
     study_workspace::{EntryKind, RelativePath, WorkspaceLease, WorkspaceRights, MAX_LIST_ENTRIES},
-    workspace_sync_service::{WorkspaceRemoteSession, WorkspaceUploadOperation},
+    workspace_sync_service::{
+        WorkspaceOperationState, WorkspaceOperationStatus, WorkspaceRemoteSession,
+        WorkspaceUploadOperation,
+    },
 };
 use litshop_sync::workspace_webdav::{
-    validate_workspace_snapshot_path, WorkspaceSnapshotRef, MAX_WORKSPACE_SNAPSHOT_FILE_BYTES,
+    validate_workspace_snapshot_path, WorkspacePublication, WorkspaceSnapshotRef,
+    MAX_WORKSPACE_SNAPSHOT_FILE_BYTES,
 };
 use std::{collections::BTreeSet, path::PathBuf, sync::Arc};
 use uuid::Uuid;
+
+/// Advance the displayed, last-confirmed remote HEAD only from the actual
+/// successful publication receipt and its matching terminal operation status.
+/// A cancellation, conflict, interrupted commit, stale/foreign receipt or a
+/// staged restore never manufactures a new remote HEAD in the UI.
+pub(super) fn accept_publication_head(
+    head: &mut Option<WorkspaceSnapshotRef>,
+    receipt: Option<&WorkspacePublication>,
+    status: Option<&WorkspaceOperationStatus>,
+    workspace_id: Uuid,
+    revision_id: Uuid,
+) -> bool {
+    let (Some(receipt), Some(status)) = (receipt, status) else {
+        return false;
+    };
+    let pin = &receipt.snapshot;
+    if status.state != WorkspaceOperationState::Published
+        || status.snapshot.as_ref() != Some(pin)
+        || status.workspace_id != workspace_id
+        || status.revision_id != revision_id
+        || pin.workspace_id != workspace_id
+        || pin.revision_id != revision_id
+        || pin.validate().is_err()
+    {
+        return false;
+    }
+    *head = Some(pin.clone());
+    true
+}
 
 pub(super) const SCAN_LIMIT: usize = 4096;
 #[derive(Clone)]
@@ -212,5 +245,115 @@ mod tests {
         assert!(dirs.is_empty());
         p.update_metadata(s.generation, "Changed", "").unwrap();
         assert!(scan(&binding).is_err());
+    }
+}
+
+#[cfg(test)]
+mod publication_head_tests {
+    use super::*;
+    use litshop_research::workspace_sync_service::WorkspaceOperationFailure;
+    fn pin(workspace_id: Uuid, revision_id: Uuid, char_hex: char) -> WorkspaceSnapshotRef {
+        WorkspaceSnapshotRef {
+            workspace_id,
+            revision_id,
+            manifest_sha256: char_hex.to_string().repeat(64),
+        }
+    }
+    fn status(
+        pin: &WorkspaceSnapshotRef,
+        state: WorkspaceOperationState,
+    ) -> WorkspaceOperationStatus {
+        WorkspaceOperationStatus {
+            operation_id: Uuid::new_v4(),
+            workspace_id: pin.workspace_id,
+            revision_id: pin.revision_id,
+            attempt: 2,
+            state,
+            phase: None,
+            failure: None,
+            snapshot: Some(pin.clone()),
+        }
+    }
+    #[test]
+    fn only_matching_verified_publish_receipt_updates_last_confirmed_head() {
+        let workspace = Uuid::new_v4();
+        let rev = Uuid::new_v4();
+        let old = pin(workspace, Uuid::new_v4(), 'a');
+        let candidate = pin(workspace, rev, 'b');
+        let receipt = WorkspacePublication {
+            snapshot: candidate.clone(),
+            new_chunks: 0,
+            reused_chunks: 0,
+            already_published: false,
+        };
+        let mut head = Some(old.clone());
+        let mut failed = status(&candidate, WorkspaceOperationState::RetryableFailure);
+        failed.snapshot = None;
+        failed.failure = Some(WorkspaceOperationFailure::RemoteOrIntegrityFailure);
+        // Stale HEAD conflict or a failed request never updates from candidate.
+        assert!(!accept_publication_head(
+            &mut head,
+            None,
+            Some(&failed),
+            workspace,
+            rev
+        ));
+        assert_eq!(head, Some(old.clone()));
+        for state in [
+            WorkspaceOperationState::Cancelled,
+            WorkspaceOperationState::ReconciliationRequired,
+            WorkspaceOperationState::AwaitingBindingReview,
+            WorkspaceOperationState::RetainedFreshWorkspace,
+        ] {
+            assert!(!accept_publication_head(
+                &mut head,
+                Some(&receipt),
+                Some(&status(&candidate, state)),
+                workspace,
+                rev
+            ));
+            assert_eq!(head, Some(old.clone()));
+        }
+        let mut different = status(&candidate, WorkspaceOperationState::Published);
+        different.snapshot = Some(old.clone());
+        assert!(!accept_publication_head(
+            &mut head,
+            Some(&receipt),
+            Some(&different),
+            workspace,
+            rev
+        ));
+        assert!(!accept_publication_head(
+            &mut head,
+            Some(&receipt),
+            Some(&status(&candidate, WorkspaceOperationState::Published)),
+            workspace,
+            Uuid::new_v4()
+        ));
+        assert_eq!(head, Some(old));
+        let confirmed = status(&candidate, WorkspaceOperationState::Published);
+        assert!(accept_publication_head(
+            &mut head,
+            Some(&receipt),
+            Some(&confirmed),
+            workspace,
+            rev
+        ));
+        assert_eq!(head, Some(candidate.clone()));
+        // Reconciliation after a lost ACK can also carry a real verified
+        // already-published receipt, including the first remote snapshot.
+        let mut empty = None;
+        let reconciled = WorkspacePublication {
+            already_published: true,
+            ..receipt
+        };
+        assert!(accept_publication_head(
+            &mut empty,
+            Some(&reconciled),
+            Some(&confirmed),
+            workspace,
+            rev
+        ));
+        assert_eq!(empty, Some(candidate));
     }
 }
