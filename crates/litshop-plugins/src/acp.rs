@@ -134,6 +134,7 @@ pub struct AcpSessionSetup {
     guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     session_guard: Option<Arc<dyn Fn() -> bool + Send + Sync>>,
     lifecycle_renewal:Option<Arc<dyn Fn()->Result<()>+Send+Sync>>,
+    pub(crate) project_launch:Option<crate::turn_transcript::TranscriptScope>,
     pub(crate) native_loop:Option<Arc<dyn NativeLoopHost>>,
     pub(crate) xml_catalog:Option<(std::collections::BTreeSet<String>,bool)>,
 }
@@ -149,9 +150,16 @@ impl AcpSessionSetup {
                 "Invalid bounded research prompt"
             );
         }
-        Ok(Self { native, system_prompt, guard: None, session_guard: None, lifecycle_renewal:None,xml_catalog:None,native_loop:None })
+        Ok(Self { native, system_prompt, guard: None, session_guard: None, lifecycle_renewal:None,xml_catalog:None,native_loop:None,project_launch:None })
     }
 
+    /// Bind an app-launched research conversation before any process spawn.
+    /// This labels ownership; it grants no library or workspace access.
+    pub fn for_project(mut self,project_id:&str,project_revision:u64)->Result<Self>{
+        let scope=crate::turn_transcript::TranscriptScope{project_id:Some(project_id.to_owned()),project_revision:Some(project_revision),task_id:None,task_attempt_id:None};
+        scope.validate()?;ensure!(self.project_launch.as_ref().is_none_or(|p|*p==scope),"Project launch already bound");
+        self.project_launch=Some(scope);Ok(self)
+    }
     /// The host explicitly selects XML at launch. A system prompt or provider
     /// output that merely contains XML never enables this mode.
     pub fn with_xml_loop(mut self,names:&[String],requires_complete:bool)->Result<Self>{

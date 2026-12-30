@@ -504,6 +504,10 @@ struct LaunchGuard {
     proof:Mutex<Option<(ManagedHistoryProof,String)>>,
 }
 impl LaunchGuard {
+    fn has_managed_lease(&self)->bool{
+        #[cfg(target_os="linux")] {self.managed.is_some()}
+        #[cfg(not(target_os="linux"))] {false}
+    }
     fn verify(&self,review:&AgentLaunchReview)->Result<()> {
         #[cfg(target_os="linux")]
         if let Some((lease,original))=&self.managed{
@@ -652,11 +656,16 @@ impl SessionManager{
     fn open(&mut self,local_id:String,binding:SessionBinding,review:AgentLaunchReview,attach:AcpAttach,saved:Option<SavedConversation>,mut setup:AcpSessionSetup,approved:bool,auth:impl FnOnce(&[AcpAuthMethod])->Option<String>+Send+'static,guard:LaunchGuard)->Result<()>{
         ensure!(approved,"explicit native trust and session approval required");
         binding.validate()?;ensure!(valid_id(&local_id)&&self.entries.len()<MAX_SESSIONS&&!self.entries.contains_key(&local_id),"conversation ID or capacity invalid");
+        let project_launch=setup.project_launch.clone();
+        let is_agy=review.profile().managed_pin.as_ref().is_some_and(|p|p.kind==crate::agent_catalog::AgentKind::Antigravity)
+            ||review.profile().program.file_stem().and_then(|s|s.to_str()).is_some_and(|s|s.eq_ignore_ascii_case("agy"));
+        ensure!((project_launch.is_none()&&!is_agy)||review.cwd().is_none()||guard.has_managed_lease(),
+            "Project and AGY sessions require private temporary or reviewed managed workspace; fixed profile working directory was not disclosed");
         let history=saved.as_ref().map(|h|h.turns.clone()).unwrap_or_default();
         let next_turn=history.last().map_or(1,|t|t.turn.saturating_add(1));
         ensure!(next_turn<u64::MAX,"conversation turn limit");
         let shared=Arc::new(Mutex::new(State{logical:SessionLoop::new(setup.xml_catalog.clone(),setup.native_loop_names(),setup.xml_guard()),status:SessionStatus{local_id:local_id.clone(),session_epoch:uuid::Uuid::new_v4().to_string(),binding,phase:SessionPhase::Opening,active_turn:None,completed_turn:history.last().map(|t|t.turn),remote_id:None,error:None,updates_truncated:false,negotiated:None,config_revision:0,runtime_revision:0,config_pending:false,quota_pending:false,
-            supports_account_quota:false,usage:Arc::new(SessionUsageSnapshot::default()),turn_statistics:None,last_turn_telemetry:None,telemetry_persist_failed:false,transcript_persist_failed:false,runtime_error:None},cancel:None,cancel_requested:false,next_turn,queue:None,turn_observer:None,transcript_scope:None,transcript_scope_frozen:false,fallback_prompt:None,last_turn:history.last().cloned(),history:history.into(),history_truncated:saved.as_ref().is_some_and(|h|h.truncated),updates:VecDeque::new(),update_bytes:0,#[cfg(target_os="linux")] verification_job:None}));
+            supports_account_quota:false,usage:Arc::new(SessionUsageSnapshot::default()),turn_statistics:None,last_turn_telemetry:None,telemetry_persist_failed:false,transcript_persist_failed:false,runtime_error:None},cancel:None,cancel_requested:false,next_turn,queue:None,turn_observer:None,transcript_scope:project_launch,transcript_scope_frozen:false,fallback_prompt:None,last_turn:history.last().cloned(),history:history.into(),history_truncated:saved.as_ref().is_some_and(|h|h.truncated),updates:VecDeque::new(),update_bytes:0,#[cfg(target_os="linux")] verification_job:None}));
         if setup.native_loop_names().is_some(){setup.native_loop=Some(Arc::new(session_logical::NativeHost(Arc::downgrade(&shared))));}
         let (tx,rx)=mpsc::sync_channel(1);
         let worker_state=shared.clone();
@@ -1212,7 +1221,7 @@ impl SessionManager{
         ensure!(scope.task_attempt_id.as_deref().is_none_or(|v|v==id),"task run does not match session");
         let entry=self.entries.get(id).context("unknown conversation")?;let mut s=entry.shared.lock().unwrap();
         if s.transcript_scope.as_ref()==Some(scope){return Ok(())}
-        ensure!(!s.transcript_scope_frozen&&s.transcript_scope.is_none()&&matches!(s.status.phase,SessionPhase::Opening|SessionPhase::Ready),"transcript scope already bound");
+        ensure!(!s.transcript_scope_frozen&&s.transcript_scope.as_ref().is_none_or(|p|p.project_id==scope.project_id&&p.project_revision==scope.project_revision&&p.task_id.is_none())&&matches!(s.status.phase,SessionPhase::Opening|SessionPhase::Ready),"transcript scope already bound");
         s.transcript_scope=Some(scope.clone());Ok(())
     }
     fn send_locked(entry:&Entry,s:&mut State,text:String,visible:String,queue_claim:Option<String>,continuation:Option<u64>)->Result<u64>{

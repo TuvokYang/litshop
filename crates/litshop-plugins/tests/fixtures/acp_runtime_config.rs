@@ -211,7 +211,11 @@ fn queue_proof(){
         let req:Value=serde_json::from_str(&line).unwrap();let id=req["id"].clone();let p=&req["params"];
         match req["method"].as_str(){
             Some("initialize")=>emit(json!({"jsonrpc":"2.0","id":id,"result":{"protocolVersion":1,"agentCapabilities":{}}})),
-            Some("session/new")=>emit(json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":"queue-session","configOptions":model("a")}})),
+            Some("session/new")=>{
+                // Exercise actual process cwd and the exact ACP attach parameter.
+                assert_eq!(std::path::Path::new(p["cwd"].as_str().unwrap()).canonicalize().unwrap(),std::env::current_dir().unwrap().canonicalize().unwrap());
+                emit(json!({"jsonrpc":"2.0","id":id,"result":{"sessionId":"queue-session","configOptions":model("a")}}));
+            },
             Some("session/prompt")=>{
                 assert_eq!(p["sessionId"],"queue-session");
                 let text=p["prompt"][0]["text"].as_str().unwrap();
@@ -225,7 +229,7 @@ fn queue_proof(){
                 if text=="abnormal-fixture"{
                     emit(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"max_tokens"}}));continue;
                 }
-                let response=match text{"xml-queued"=>r#"<tool_call name="get_item" id="read-1"><arguments>{&quot;id&quot;:&quot;entry&quot;}</arguments></tool_call>"#.into(),s if s.starts_with("<tool_result")=>"XML final".into(),other=>format!("ACK:{other}")};
+                let response=match text{"scratch-identity"=>std::env::current_dir().unwrap().to_str().unwrap().into(),"xml-queued"=>r#"<tool_call name="get_item" id="read-1"><arguments>{&quot;id&quot;:&quot;entry&quot;}</arguments></tool_call>"#.into(),s if s.starts_with("<tool_result")=>"XML final".into(),other=>format!("ACK:{other}")};
                 emit(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"queue-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":response}}}}));
                 emit(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"queue-session","update":{"sessionUpdate":"usage_update","used":11,"size":100}}}));
                 emit(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}));

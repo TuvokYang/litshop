@@ -183,3 +183,22 @@ fn close(m:&mut SessionManager,id:&str){
  assert!(m.configure_queue(id,&root.path().join("other"),QueueScope{project_revision:Some(2),..scope}).is_err());
  close(&mut m,id);
 }
+
+#[test]fn project_launch_uses_distinct_private_provider_directories_no_library_cwd(){
+ use litshop_plugins::acp::AcpSessionSetup;
+ let root=tempfile::tempdir().unwrap();let library=root.path().join("library");std::fs::create_dir(&library).unwrap();
+ let mut m=SessionManager::new();let mut p=profile();
+ p.cwd=Some(library.clone());
+ assert!(m.open_new_with_setup("a".into(),p.review().unwrap(),vec![],AcpSessionSetup::default().for_project("p1",1).unwrap(),true,|_|None).is_err());
+ assert!(m.status("a").is_none());
+ p.cwd=None;let mut scratches=vec![];
+ for (id,project) in [("a","p1"),("b","p2")]{
+  m.open_new_with_setup(id.into(),p.review().unwrap(),vec![],AcpSessionSetup::default().for_project(project,1).unwrap(),true,|_|None).unwrap();
+  wait(&m,id,|s|s.phase==SessionPhase::Ready);let t=m.send(id,"scratch-identity".into(),true).unwrap();complete(&m,id,t);
+  let path=PathBuf::from(m.last_turn(id).unwrap().result.text);assert!(path.is_absolute()&&path.is_dir()&&!path.starts_with(&library));
+  assert!(m.configure_queue(id,&root.path().join("queues"),QueueScope{project_id:Some("different".into()),project_revision:Some(1),..Default::default()}).is_err());
+  scratches.push(path);
+ }
+ assert_ne!(scratches[0],scratches[1]);close(&mut m,"a");assert!(!scratches[0].exists()&&scratches[1].exists());
+ close(&mut m,"b");assert!(!scratches[1].exists());
+}
