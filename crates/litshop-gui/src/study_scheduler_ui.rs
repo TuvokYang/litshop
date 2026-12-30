@@ -1254,13 +1254,24 @@ impl AgentWindow {
                 let w=settings_weak.clone();
                 m.item(PopupMenuItem::new(format!("{}{}",i18n::text("study.task.auth"),if auth{" ✓"}else{""})).disabled(!idle).on_click(move|_,_,cx|{let _=w.update(cx,|this,cx|{if this.scheduler_ui.idle_edit(){this.scheduler_ui.profile_auth=!this.scheduler_ui.profile_auth;cx.notify();}});}))
             });
+        let task_dashboard=state.runner.as_ref().and_then(|r|r.dashboard().ok());
         div().flex_1().min_h_0().min_w_0().flex().flex_col()
             .child(div().px_3().py_1().flex().items_center().gap_2()
                 .child(ds::chat_action("task-new","add",i18n::action("study.task.add"),idle).on_click(cx.listener(|this,_,window,cx|this.task_form(false,window,cx))))
-                .child(div().flex_1()).children(selected.is_some().then_some(menu)).child(settings))
-            .children(state.runner.as_ref().and_then(|r|r.dashboard().ok()).map(|d|super::study_project_ui::dashboard::render_task_todo(
-                &d,state.selected.as_deref(),state.todo_collapsed,state.selected_task().is_some_and(|t|!matches!(t.status,TaskStatus::Succeeded|TaskStatus::Invalidated)),state.root.as_ref().zip(state.project_id.as_ref()).map(|(root,id)|project_review::ProjectBinding{root:root.clone(),id:id.clone(),generation:state.project_generation,name:state.project_name.clone()}),cx,|this,cx| {this.scheduler_ui.todo_collapsed=!this.scheduler_ui.todo_collapsed;cx.notify();}
+                .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(gpui::FontWeight::SEMIBOLD)
+                    .child(state.selected_task().map(|t|approval_visible(&t.title)).unwrap_or_default()))
+                .children(selected.is_some().then_some(menu)).child(settings))
+            .children(task_dashboard.as_ref().map(|d|super::study_project_ui::dashboard::render_task_todo(
+                d,state.selected.as_deref(),state.todo_collapsed,state.selected_task().is_some_and(|t|!matches!(t.status,TaskStatus::Succeeded|TaskStatus::Invalidated)),state.root.as_ref().zip(state.project_id.as_ref()).map(|(root,id)|project_review::ProjectBinding{root:root.clone(),id:id.clone(),generation:state.project_generation,name:state.project_name.clone()}),cx,|this,cx| {this.scheduler_ui.todo_collapsed=!this.scheduler_ui.todo_collapsed;cx.notify();}
             )))
+            .children(task_dashboard.as_ref().and_then(|dashboard|{
+                let selected=state.selected_task()?;
+                let summary=dashboard.task_summaries.get(&selected.id)?;
+                let valid=summary.source.task_id==selected.id&&state.project_id.as_deref()==Some(summary.source.project_id.as_str())&&summary.source.project_generation==state.project_generation;
+                if !valid||summary.overview.trim().is_empty(){return None;}
+                Some(div().id("study-current-summary").px_3().py_1().max_h(px(96.)).overflow_y_scroll().min_w_0().text_sm().text_color(rgb(ds::MUTED))
+                    .child(approval_visible(&summary.overview)))
+            }))
             .child(state.selected_task().map(|t|self.render_task_detail(t,snap,cx))
                 .unwrap_or_else(||div().flex_1().min_w_0().flex().items_center().justify_center().child(muted(i18n::text("study.task.choose")))))
 

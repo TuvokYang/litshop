@@ -40,15 +40,15 @@ fn value_name(value:&ConfigValue,name:&str)->String{
         ConfigValue::Select(id)=>if id==name{approval_visible(name)}else{format!("{} · {}",approval_visible(name),approval_visible(id))},
     }
 }
-fn choice_items(mut menu:PopupMenu,option:&AgentOptionView,id:&str,revision:u64,weak:&WeakEntity<AgentWindow>)->PopupMenu{
+fn choice_items(mut menu:PopupMenu,option:&AgentOptionView,id:&str,epoch:&str,revision:u64,weak:&WeakEntity<AgentWindow>)->PopupMenu{
     for (value,name) in &option.values{
-        let value=value.clone();let oid=option.id.clone();let session=id.to_owned();let weak=weak.clone();
+        let value=value.clone();let oid=option.id.clone();let session=id.to_owned();let epoch=epoch.to_owned();let weak=weak.clone();
         menu=menu.item(PopupMenuItem::new(value_name(&value,name)).checked(value==option.current)
             .on_click(move|_,_,cx|{
                 let _=weak.update(cx,|this,cx|{
                     // A menu from another tab or older provider projection
                     // cannot mutate the currently selected session.
-                    if this.active!=session{return;}
+                    if this.active!=session||this.manager.status(&session).is_none_or(|s|s.session_epoch!=epoch||s.config_revision!=revision){return;}
                     let result=this.manager.set_config_option(&session,revision,&oid,value.clone());
                     this.report_live_action(&session,result.map(|_|()),cx);
                 });
@@ -79,11 +79,11 @@ fn flat_dropdown(id:impl Into<gpui::ElementId>,icon:&'static str,label:&str,tip:
         button.child(div().text_xs().text_color(rgb(if enabled{ds::INK}else{ds::MUTED})).child(label.to_owned()))
     }
 }
-fn append_config_submenus(mut menu:PopupMenu,options:&[AgentOptionView],session:&str,revision:u64,weak:&WeakEntity<AgentWindow>,window:&mut Window,cx:&mut Context<PopupMenu>)->PopupMenu{
+fn append_config_submenus(mut menu:PopupMenu,options:&[AgentOptionView],session:&str,epoch:&str,revision:u64,weak:&WeakEntity<AgentWindow>,window:&mut Window,cx:&mut Context<PopupMenu>)->PopupMenu{
     for option in options.iter().cloned(){
         let title=format!("{} · {}",preview(&option.label,28),preview_visible(&exact_current(&option),20));
-        let id=session.to_owned();let weak=weak.clone();
-        menu=menu.submenu(title,window,cx,move|menu,_,_|choice_items(menu,&option,&id,revision,&weak));
+        let id=session.to_owned();let epoch=epoch.to_owned();let weak=weak.clone();
+        menu=menu.submenu(title,window,cx,move|menu,_,_|choice_items(menu,&option,&id,&epoch,revision,&weak));
     }
     menu
 }
@@ -94,13 +94,13 @@ fn direct_control(option:&AgentOptionView,index:usize,status:&SessionStatus,enab
     let current=exact_current(option);
     let exact=match &option.current{ConfigValue::Boolean(v)=>v.to_string(),ConfigValue::Select(v)=>approval_visible(v)};
     let tip=format!("{} · {}\n{} = {}{}",approval_visible(&option.label),current,approval_visible(&option.id),exact,option.description.as_ref().map(|v|format!("\n{}",approval_visible(v))).unwrap_or_default());
-    let id=status.local_id.clone();let revision=status.config_revision;
+    let id=status.local_id.clone();let epoch=status.session_epoch.clone();let revision=status.config_revision;
     let icon=option_icon(option.category.as_deref());let option=option.clone();
     let text=preview_visible(&current,16);
-    let button=flat_dropdown(SharedString::from(format!("live-acp-option-{}-{index}",status.local_id)),icon,&text,tip,enabled,compact,cx);
+    let button=flat_dropdown(SharedString::from(format!("live-acp-option-{}-{}-{}-{index}",status.local_id,status.session_epoch,status.config_revision)),icon,&text,tip,enabled,compact,cx);
     button.dropdown_menu_with_anchor(gpui::Corner::BottomLeft,move|menu,window,cx|{
-        let menu=choice_items(menu,&option,&id,revision,&weak);
-        append_config_submenus(menu,&additional,&id,revision,&weak,window,cx)
+        let menu=choice_items(menu,&option,&id,&epoch,revision,&weak);
+        append_config_submenus(menu,&additional,&id,&epoch,revision,&weak,window,cx)
     })
 }
 fn readonly_current(id:&'static str,icon:&'static str,label:&'static str,value:&str,compact:bool)->gpui::Stateful<Div>{
@@ -177,6 +177,15 @@ fn primary_quota_badge(quota:Option<&litshop_plugins::agent_telemetry::AccountQu
         }
     }
     None
+}
+fn reported_balance(quota:Option<&litshop_plugins::agent_telemetry::AccountQuota>)->Option<QuotaBadge>{
+    for pool in &quota?.pools {
+        for meter in &pool.meters {
+            if let Some((amount,unit))=meter.remaining.filter(|v|v.is_finite()).zip(meter.unit.as_ref().filter(|u|!u.is_empty())){
+                return Some(QuotaBadge{pool:pool.label.clone().unwrap_or_else(||pool.pool_id.clone()),meter:meter.label.clone().unwrap_or_else(||meter.meter_id.clone()),metric:ReportedQuotaMetric::Remaining{amount,unit:unit.clone()}});
+            }
+        }
+    } None
 }
 #[derive(Clone,Default)]
 struct UsageDisplay{
@@ -302,7 +311,7 @@ fn usage_display(usage:&litshop_plugins::acp_sessions::SessionUsageSnapshot)->Us
     let context=usage.context.as_ref();
     let turn=usage.turn.as_ref();
     let model=usage.model_call.as_ref();
-    let cost=context.and_then(|c|c.cost.as_ref()).map(|c|format!("{} {}",c.amount,approval_visible(&c.unit)));
+    let cost=context.and_then(|c|c.cost.as_ref()).map(|c|format!("{:.2} {}",c.amount,approval_visible(&c.unit)));
     let mut display=UsageDisplay{
         context_used:context.map(|c|c.used),context_size:context.map(|c|c.size),
         turn_total:turn.map(|t|t.counts.total_tokens),model_total:model.map(|m|m.counts.total_tokens),
@@ -338,6 +347,13 @@ fn append_turn_statistics(display:&mut UsageDisplay,stats:&litshop_plugins::turn
         display.details.push(format!("{}: {} / {} / {} / {} / {}",i18n::text(key),counts.started,counts.completed,counts.failed,counts.denied,counts.unresolved));
     }
 }
+fn has_current_usage(usage:&litshop_plugins::acp_sessions::SessionUsageSnapshot)->bool{
+    // Context and model-call counters are cleared by the actor on a
+    // model/config selection change. Historical last-turn counts alone
+    // are not a current-model context meter.
+    usage.context.is_some()||usage.model_call.is_some()
+}
+pub(super) fn has_reported_usage(status:&SessionStatus)->bool{has_current_usage(&status.usage)}
 impl AgentWindow{
     pub(super) fn report_live_action(&mut self,id:&str,result:Result<()>,cx:&mut Context<Self>){
         if let Some(c)=self.conversations.get_mut(id){
@@ -352,40 +368,41 @@ impl AgentWindow{
         }
         if let Some(stats)=status.turn_statistics.as_deref(){append_turn_statistics(&mut display,stats);}
         div().flex().items_center().gap_1().flex_shrink_0()
-            .child(display.render(compact,status.local_id.clone(),cx))
+            .child(display.render(compact,format!("{}-{}-{}",status.local_id,status.session_epoch,status.config_revision),cx))
     }
     pub(super) fn render_live_quota_badge(&self,status:&SessionStatus,compact:bool,cx:&mut Context<Self>)->Option<Div>{
         let quota=(!status.quota_pending).then(||status.usage.account_quota.as_ref()).flatten();
         let primary=primary_quota_badge(quota);
+        let balance=reported_balance(quota);
         let label=if status.quota_pending{Some(i18n::compact("agent.live.updating").to_owned())}else{primary.as_ref().map(|b|b.value(true))};
         if label.is_none()&&!status.supports_account_quota{return None;}
         let detail_label=primary.as_ref().map(QuotaBadge::label).or_else(||label.clone()).unwrap_or_else(||i18n::text("agent.live.quota").into());
         let tip=format!("{} · {}",i18n::text("agent.live.quota"),detail_label);
         let supported=status.supports_account_quota;
         let enabled=supported&&status.phase==SessionPhase::Ready&&status.active_turn.is_none()&&!status.config_pending&&!status.quota_pending;
-        let session=status.local_id.clone();
+        let session=status.local_id.clone();let epoch=status.session_epoch.clone();let revision=status.config_revision;
         let weak=cx.weak_entity();
         let details=if status.quota_pending{vec![i18n::text("agent.live.updating").into()]}else{quota_lines(quota)};
-        // No resting "Quota" label or updating word: an actual percentage
-        // is the only text badge; supported-but-unreported or amount-only
-        // quotas use the icon, with exact details on click.
-        let percent=primary.as_ref().and_then(|b|match &b.metric{
-            ReportedQuotaMetric::UsedPercent(p)=>Some(format!("{p:.0}%")),
-            _=>None,
+        let visible_badge=primary.as_ref().map(|p|{
+            let mut value=p.value(true);
+            if let Some(balance)=balance.as_ref().filter(|b|*b!=p){value.push_str(" · ");value.push_str(&balance.value(true));}
+            value
         });
-        let trigger=flat_dropdown("live-acp-quota","clock",percent.as_deref().unwrap_or(""),tip,true,percent.is_none(),cx);
+        // Wide displays actual percentages/balance. Narrow shows one icon;
+        // no invented account quota or balance derived from session spend.
+        let trigger=flat_dropdown("live-acp-quota","clock",visible_badge.as_deref().unwrap_or(""),tip,true,compact||visible_badge.is_none(),cx);
         Some(div().flex().items_center().flex_shrink_0()
-            .child(gpui_component::popover::Popover::new(SharedString::from(format!("live-acp-quota-{session}")))
+            .child(gpui_component::popover::Popover::new(SharedString::from(format!("live-acp-quota-{session}-{epoch}-{revision}")))
                 .anchor(gpui::Corner::BottomRight).trigger(trigger).appearance(true).overlay_closable(true)
                 .content(move|_,_,_|{
-                    let weak=weak.clone();let id=session.clone();
+                    let weak=weak.clone();let id=session.clone();let epoch=epoch.clone();
                     div().w(px(340.)).max_h(px(350.)).flex().flex_col().gap_2()
                         .child(div().flex().items_center().justify_between()
                             .child(heading(i18n::text("agent.live.quota")))
                             .children(supported.then(||composer_action("live-acp-quota-refresh","refresh",i18n::action("agent.live.refresh-quota"),enabled,false)
                                 .when(enabled,|el|el.on_click(move|_,_,cx|{
                                     let _=weak.update(cx,|agent,cx|{
-                                        if agent.active!=id{return;}
+                                        if agent.active!=id||agent.manager.status(&id).is_none_or(|s|s.session_epoch!=epoch||s.config_revision!=revision){return;}
                                         let result=agent.manager.refresh_account_quota(&id);
                                         agent.report_live_action(&id,result,cx);
                                     });
@@ -409,7 +426,7 @@ impl AgentWindow{
                 let result=this.open_settings(window,cx);this.report(result,cx);
             })).into_any_element();
         };
-        let weak=cx.weak_entity();let session=status.local_id.clone();let revision=status.config_revision;
+        let weak=cx.weak_entity();let session=status.local_id.clone();let epoch=status.session_epoch.clone();let revision=status.config_revision;
         let enabled=status.phase==SessionPhase::Ready&&status.active_turn.is_none()&&!status.config_pending&&!status.quota_pending;
         flat_dropdown("agent-config-open","settings","",i18n::text("agent.config"),true,true,cx)
             .dropdown_menu(move|menu,window,cx|{
@@ -417,7 +434,7 @@ impl AgentWindow{
                 let menu=menu.item(PopupMenuItem::new(i18n::text("agent.config")).on_click(move|_,window,cx|{
                     let _=w.update(cx,|agent,cx|{let result=agent.open_settings(window,cx);agent.report(result,cx);});
                 }));
-                if enabled{append_config_submenus(menu,&other,&session,revision,&weak,window,cx)}else{menu}
+                if enabled{append_config_submenus(menu,&other,&session,&epoch,revision,&weak,window,cx)}else{menu}
             }).into_any_element()
     }
     pub(super) fn render_live_session_controls(&self,status:&SessionStatus,compact:bool,cx:&mut Context<Self>)->Div{
@@ -445,6 +462,17 @@ impl AgentWindow{
 #[cfg(test)]
 mod tests{
     use super::*;
+    #[test]
+    fn selected_session_uses_only_its_current_reported_usage(){
+        use litshop_plugins::agent_telemetry::{ContextUsage,CumulativeUsage,AccountQuota};
+        use litshop_plugins::acp_sessions::SessionUsageSnapshot;
+        let a=SessionUsageSnapshot{context:Some(ContextUsage{used:53_000,size:200_000,breakdown:None,cost:None,cumulative:CumulativeUsage::Unchanged}),model_call:None,turn:None,account_quota:None};
+        let b=SessionUsageSnapshot::default();
+        assert!(has_current_usage(&a));assert_eq!(usage_display(&a).context_used,Some(53_000));assert_eq!(usage_display(&a).context_size,Some(200_000));
+        assert!(!has_current_usage(&b));assert!(primary_quota_badge(a.account_quota.as_ref()).is_none());
+        let after_change=SessionUsageSnapshot{account_quota:Some(AccountQuota{pools:vec![]}),..Default::default()};
+        assert!(!has_current_usage(&after_change));assert!(primary_quota_badge(after_change.account_quota.as_ref()).is_none());
+    }
     #[test]
     fn context_meter_only_for_actual_nonzero_capacity(){
         assert_eq!(context_ratio(Some(50),Some(100)),Some(0.5));

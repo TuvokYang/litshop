@@ -108,7 +108,7 @@ fn worker<T:Send+'static>(
     }).detach();Ok(())
 }
 fn kind_icon(kind:AttachmentKind)->&'static str{match kind{
-    AttachmentKind::Image=>"vector-file",AttachmentKind::Pdf=>"pdf",AttachmentKind::Text=>"document",
+    AttachmentKind::Image=>"vector-file",AttachmentKind::Pdf=>"pdf",AttachmentKind::Text=>"document",AttachmentKind::Audio=>"mic",
 }}
 #[derive(Clone)]
 struct SendIntent{
@@ -127,6 +127,7 @@ fn prepare(intent:&SendIntent)->Result<Prepared>{
             AttachmentKind::Text=>{anyhow::ensure!(intent.capabilities.text,i18n::text("agent.attachment.unsupported"));PromptAttachment::Text{name:meta.display_name.clone(),text:String::from_utf8(item.bytes)?}},
             AttachmentKind::Image=>{anyhow::ensure!(intent.capabilities.image,i18n::text("agent.attachment.unsupported"));PromptAttachment::Image{name:meta.display_name.clone(),mime:meta.media_type.clone(),data_base64:STANDARD.encode(item.bytes)}},
             AttachmentKind::Pdf=>{anyhow::ensure!(intent.capabilities.embedded_resource,i18n::text("agent.attachment.unsupported"));PromptAttachment::Pdf{name:meta.display_name.clone(),data_base64:STANDARD.encode(item.bytes)}},
+            AttachmentKind::Audio=>{anyhow::ensure!(intent.capabilities.audio,i18n::text("agent.audio.unsupported"));PromptAttachment::Audio{name:meta.display_name.clone(),mime:meta.media_type.clone(),data_base64:STANDARD.encode(item.bytes)}},
         };
         attachment.validate()?;attachments.push(attachment);
     }
@@ -177,7 +178,7 @@ impl AgentWindow{
     pub(super) fn pick_prompt_paths(&mut self,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
         let id=self.active.clone();let owner=self.editable_prompt_target(&id)?;
         let req=crate::file_picker::Request::files().title(i18n::text("agent.attachment.add"))
-            .filter("PDF / TXT / Image",&["pdf","txt","png","jpg","jpeg","gif","webp"]);
+            .filter("PDF / TXT / Image / WAV",&["pdf","txt","png","jpg","jpeg","gif","webp","wav"]);
         crate::file_picker::request(req,window,cx,move|this,result,window,cx|{
             let r=result.and_then(|paths|{if let Some(paths)=paths{anyhow::ensure!(this.editable_prompt_target(&id)?==owner,i18n::text("study.stale"));this.add_prompt_paths(&id,paths,window,cx)}else{Ok(())}});
             this.report(r,cx);
@@ -295,7 +296,7 @@ impl AgentWindow{
             let id=c.id.clone();let file=entry.meta.id.clone();let rm_id=id.clone();let rm_file=file.clone();
             let name=approval_visible(&entry.meta.display_name);let tip:SharedString=name.clone().into();
             let supported=entry.meta.size<=2*1024*1024&&self.manager.attachment_capabilities(&c.id).is_none_or(|caps|match entry.meta.kind{
-                AttachmentKind::Image=>caps.image,AttachmentKind::Pdf=>caps.embedded_resource,AttachmentKind::Text=>caps.text,
+                AttachmentKind::Image=>caps.image,AttachmentKind::Pdf=>caps.embedded_resource,AttachmentKind::Text=>caps.text,AttachmentKind::Audio=>caps.audio,
             });
             div().flex_shrink_0().max_w(px(250.)).rounded_md().border_1().border_color(rgb(if supported{ds::LINE}else{0xB42318})).bg(rgb(0xFFFFFF)).p_1().flex().items_center().gap_1()
                 .child(div().id(SharedString::from(format!("prompt-preview-{file}"))).flex().min_w_0().items_center().gap_2().cursor_pointer().tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
@@ -390,16 +391,33 @@ impl AgentWindow{
         use agent_voice_ui::VoiceState;
         let state=c.voice.state();
         let active=state!=VoiceState::Idle;
-        session_controls::composer_action("agent-voice","mic",i18n::action(if active{"agent.voice.stop"}else{"agent.voice.start"}),editable||active,true)
+        let supported=!c.connected||self.manager.attachment_capabilities(&c.id).is_some_and(|caps|caps.audio);
+        session_controls::composer_action("agent-voice",if active{"stop"}else{"mic"},i18n::action(if active{"agent.voice.stop"}else if !supported{"agent.audio.unsupported"}else{"agent.voice.start"}),(editable&&supported||active)&&state!=VoiceState::Finalizing,true)
             .when(active,|el|el.bg(rgb(ds::ACCENT_HOVER)))
             .on_click(cx.listener(|this,_,window,cx|{let r=this.toggle_voice(window,cx);this.report(r,cx);}))
+    }
+    fn import_recorded_audio(&mut self,id:&str,audio:agent_voice_ui::RecordedAudio,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        self.editable_prompt_target(id)?;
+        anyhow::ensure!(audio.mime=="audio/wav"&&audio.duration_ms<=60_000,i18n::text("agent.audio.unsupported"));
+        self.conversations.get_mut(id).unwrap().prompt_draft.busy=true;
+        let key=id.to_owned();let callback=key.clone();
+        let r=worker(window,cx,move||{
+            let store=AttachmentStore::device()?;
+            litshop_plugins::prompt_content::validate_pcm_wave(&audio.bytes)?;
+            store.import_bytes(&key,i18n::text("agent.audio.filename"),&audio.bytes)?;
+            snapshot(&key)
+        },move|this,result,_,cx|this.finish_prompt_snapshot(&callback,result,cx));
+        if r.is_err(){self.conversations.get_mut(id).unwrap().prompt_draft.busy=false;}r
     }
     fn toggle_voice(&mut self,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
         use agent_voice_ui::VoiceState;
         let id=self.active.clone();let c=self.conversations.get_mut(&id).context(i18n::text("study.stale"))?;
-        if c.voice.state()!=VoiceState::Idle{c.voice.stop();cx.notify();return Ok(());}
+        if c.voice.state()!=VoiceState::Idle{
+            if c.voice.state()!=VoiceState::Finalizing{c.voice.stop();}
+            cx.notify();return Ok(());
+        }
+        anyhow::ensure!(!c.connected||self.manager.attachment_capabilities(&id).is_some_and(|caps|caps.audio),i18n::text("agent.audio.unsupported"));
         let owner=self.editable_prompt_target(&id)?;
-        if !agent_voice_ui::VoiceCapture::configured(){return voice_settings::open_voice_settings(window,cx);}
         self.conversations.get_mut(&id).unwrap().voice.start().map_err(anyhow::Error::msg)?;
         let executor=cx.background_executor().clone();
         cx.spawn_in(window,async move|weak,cx|loop{
@@ -409,16 +427,14 @@ impl AgentWindow{
                 let Some(c)=this.conversations.get_mut(&id)else{return false;};
                 if !current{c.voice.cancel();cx.notify();return false;}
                 let result=c.voice.poll();
+                let active=c.voice.state()!=VoiceState::Idle;
                 if let Some(result)=result{
-                    match result{
-                        Ok(text)=>{let old=c.composer.read(cx).value().to_string();let next=if old.is_empty(){text}else{format!("{old} {text}")};
-                            if next.len()<=32*1024{c.composer.update(cx,|s,cx|s.set_value(next,window,cx));}
-                            else{this.error=Some(i18n::text("agent.input-limit").into());}
-                        },Err(error)=>this.error=Some(error),
-                    }
-                    cx.notify();return false;
+                    // The owner's retained audio is an attachment, not
+                    // transcription, a prompt, or an automatic send.
+                    let result=result.map_err(anyhow::Error::msg).and_then(|audio|this.import_recorded_audio(&id,audio,window,cx));
+                    this.report(result,cx);return false;
                 }
-                cx.notify();c.voice.state()!=VoiceState::Idle
+                cx.notify();active
             }));
             if !matches!(keep,Ok(Ok(true))){break;}
         }).detach();Ok(())

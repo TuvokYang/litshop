@@ -1894,7 +1894,7 @@ mod tests {
         assert!(target.matches_project(Path::new("a"),"project-a"));
         assert!(!target.matches_project(Path::new("a"),"project-b"));
         assert!(!target.matches_project(other,"project-a"));
-        let mut data=StudyDashboard{schedule:StudySnapshot{title:"study".into(),goal:String::new(),revision:1,tasks:vec![
+        let mut data=StudyDashboard{task_summaries:Default::default(),schedule:StudySnapshot{title:"study".into(),goal:String::new(),revision:1,tasks:vec![
             StudyTask{id:"task-a".into(),title:"Evidence".into(),prompt:String::new(),dependencies:vec![],parent_id:None,status:TaskStatus::Pending,
                 revision:1,last_output:None,active_run:None,blocked_by:vec![],result_usable:false,assigned_agent:None}
         ]},timelines:Default::default(),todos:vec![]};
@@ -1928,7 +1928,7 @@ mod tests {
     #[test]
     fn graph_metrics_never_reuse_previous_run_during_retry_or_active_unreported(){
         use litshop_research::study_scheduler::{StudySnapshot,StudyTask,TaskTimeline};
-        let mut data=StudyDashboard{schedule:StudySnapshot{title:"study".into(),goal:String::new(),revision:1,tasks:vec![
+        let mut data=StudyDashboard{task_summaries:Default::default(),schedule:StudySnapshot{title:"study".into(),goal:String::new(),revision:1,tasks:vec![
             StudyTask{id:"task".into(),title:"task".into(),prompt:String::new(),dependencies:vec![],parent_id:None,status:TaskStatus::Succeeded,
                 revision:1,last_output:None,active_run:None,blocked_by:vec![],result_usable:true,assigned_agent:None}
         ]},timelines:BTreeMap::from([("task".into(),TaskTimeline{last_run:Some("old".into()),..Default::default()})]),todos:vec![]};
