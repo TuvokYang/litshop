@@ -845,11 +845,10 @@ impl PackageDialog {
                             .min_w_0()
                             .child(div().flex_1().min_w_0().child(Input::new(&self.path)))
                             .child(
-                                ds::action(
+                                ds::dialog_field_icon(
                                     "package-path-browse",
                                     "folder-open",
                                     i18n::action("package-path-browse"),
-                                    false,
                                 )
                                 .when(picker, |d| d.opacity(0.45))
                                 .on_click(cx.listener(
@@ -863,11 +862,10 @@ impl PackageDialog {
                                 )),
                             )
                             .children(matches!(self.mode, PackageMode::Zotero).then(|| {
-                                ds::action(
+                                ds::dialog_field_icon(
                                     "package-path-database",
                                     "document",
                                     i18n::action("package.dialog.database"),
-                                    false,
                                 )
                                 .when(picker, |d| d.opacity(0.45))
                                 .on_click(cx.listener(
@@ -1285,11 +1283,11 @@ impl Render for PackageDialog {
                     .justify_end()
                     .gap_2()
                     .children(selected.then(|| {
-                        button("package-path-cancel", i18n::action("package-path-cancel"))
+                        ds::dialog_button("package-path-cancel", i18n::action("package-path-cancel"))
                             .on_click(cx.listener(|this, _, window, cx| this.close(window, cx)))
                     }))
                     .children((selected && self.mode.is_import()).then(|| {
-                        button("package-start-background", background_action())
+                        ds::dialog_button("package-start-background", background_action())
                             .when(!can_start, |d| d.opacity(0.45))
                             .on_click(cx.listener(|this, _, window, cx| {
                                 if crate::file_picker::active(window) { return; }
@@ -1299,7 +1297,7 @@ impl Render for PackageDialog {
                             }))
                     }))
                     .children(selected.then(|| {
-                        button(
+                        ds::dialog_button(
                             "package-path-commit",
                             i18n::selected(i18n::action(self.mode.action()), true),
                         )
@@ -1313,11 +1311,11 @@ impl Render for PackageDialog {
                         }))
                     }))
                     .children((running && self.mode.is_import()).then(|| {
-                        button("package-background", background_action())
+                        ds::dialog_button("package-background", background_action())
                             .on_click(cx.listener(|this, _, window, cx| this.close(window, cx)))
                     }))
                     .children((running && self.mode.cancellable()).then(|| {
-                        button("package-cancel-job", i18n::action("cancel-job"))
+                        ds::dialog_button("package-cancel-job", i18n::action("cancel-job"))
                             .when(!cancellable, |d| d.opacity(0.45))
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if let Some(control) = &this.control {
@@ -1327,7 +1325,7 @@ impl Render for PackageDialog {
                             }))
                     }))
                     .children(self.terminal.is_some().then(|| {
-                        button(
+                        ds::dialog_button(
                             "package-dialog-acknowledge",
                             i18n::action("package.dialog.close"),
                         )

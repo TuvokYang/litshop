@@ -41,7 +41,7 @@ fn main() {
         queue_proof();return;
     }
     if std::env::args().any(|v|v=="--queue-lifecycle"){queue_lifecycle();return;}
-    if std::env::args().any(|v|v=="--queue-proof"||v=="--prompt-attachments"||v=="--prompt-audio"||v=="--prompt-audio-wrong-cap"||v=="--prompt-audio-pre-cancel"){queue_proof();return;}
+    if std::env::args().any(|v|v=="--queue-proof"||v=="--cancel-dispatch-proof"||v=="--prompt-attachments"||v=="--prompt-audio"||v=="--prompt-audio-wrong-cap"||v=="--prompt-audio-pre-cancel"){queue_proof();return;}
     if std::env::args().any(|v|v=="--legacy-config"){legacy();return;}
     if std::env::args().any(|v|v=="--restricted-config"){restricted();return;}
     let (mut model, mut thought, mut context) = (
@@ -212,6 +212,8 @@ fn restricted(){
 
 
 fn queue_proof(){
+    let cancellation_proof=std::env::args().any(|v|v=="--cancel-dispatch-proof");
+    let mut actual_prompt_count=0usize;
     let typed=std::env::args().any(|v|v=="--prompt-attachments");
     let pre_cancel_audio=std::env::args().any(|v|v=="--prompt-audio-pre-cancel");
     let audio=pre_cancel_audio||std::env::args().any(|v|v=="--prompt-audio");
@@ -239,6 +241,27 @@ fn queue_proof(){
             Some("session/prompt")=>{
                 assert_eq!(p["sessionId"],"queue-session");
                 let text=p["prompt"][0]["text"].as_str().unwrap();
+                if cancellation_proof{
+                    // A predispatch marker crossing the wire is a hard
+                    // failure. Subsequent exact counts independently prove
+                    // that no local-cancelled request reached this peer.
+                    assert!(!text.starts_with("never-dispatch"),"Local cancelled prompt reached real peer");
+                    actual_prompt_count+=1;
+                    // A trailing delimiter allows the existing credential
+                    // stream guard to release the complete safe marker while
+                    // the active fixture waits for the actual ACP cancel.
+                    let body=format!("COUNT:{actual_prompt_count}:{text}{}",if text=="active-cancel-proof"{" "}else{""});
+                    emit(json!({"jsonrpc":"2.0","method":"session/update","params":{"sessionId":"queue-session","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":body}}}}));
+                    if text=="active-cancel-proof"{
+                        let line=lines.next().unwrap().unwrap();let cancel:Value=serde_json::from_str(&line).unwrap();
+                        assert_eq!(cancel["method"],"session/cancel");assert_eq!(cancel["params"]["sessionId"],"queue-session");
+                        emit(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"cancelled"}}));
+                    }else{
+                        thread::sleep(Duration::from_millis(100));
+                        emit(json!({"jsonrpc":"2.0","id":id,"result":{"stopReason":"end_turn"}}));
+                    }
+                    continue;
+                }
                 if text=="typed-proof"{
                     let blocks=p["prompt"].as_array().unwrap();
                     assert_eq!(blocks.len(),6);

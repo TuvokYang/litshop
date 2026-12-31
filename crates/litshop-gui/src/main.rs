@@ -34,6 +34,8 @@ mod plugin_menu_ui;
 mod profiles_ui;
 mod html_attachment;
 mod publication_ui;
+mod reader_assistant_selection;
+mod reader_assistant_ui;
 mod reader;
 mod reader_tabs;
 mod reader_research_link;
@@ -331,6 +333,7 @@ struct Workbench {
     index_autocomplete: bool,
     plaintext_index: plaintext_index_ui::PlaintextIndexUi,
     reader: Option<reader::Reader>,
+    reader_assistant: reader_assistant_ui::ReaderAssistantUi,
     tabs: reader_tabs::Tabs,
     publication: Option<publication_ui::Publication>,
     search_source: Option<workbench_ui::SearchSourceView>,
@@ -553,6 +556,7 @@ impl Workbench {
             plaintext_index: Default::default(),
             index_autocomplete: true,
             reader: None,
+            reader_assistant: Default::default(),
             tabs: reader_tabs::Tabs::default(),
             publication: None,
             search_source: None,
@@ -1537,8 +1541,7 @@ impl Workbench {
                                 .and_then(|entries| Ok(serde_json::to_string_pretty(&entries)?));
                             match result {
                                 Ok(output) => {
-                                    this.services.output = output;
-                                    this.services.output_open = true;
+                                    this.services.mcp_audit_output = Some(output);
                                 }
                                 Err(e) => this.report(Err(e), ""),
                             }
@@ -2521,6 +2524,7 @@ impl Workbench {
 
 impl Render for Workbench {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
+        agent_ui::register_settings_workbench(window,&self.root,cx);
         if let Some(path) = self.profiles.superseded_target() {
             let message = crate::i18n::format_text(
                 "library.transfer.superseded", &[("path", crate::path_display::visible_path(path))]);
@@ -2644,7 +2648,8 @@ impl Render for Workbench {
                         let external_id=id.clone();
                         let name = a.file_name.clone();
                         let html = html_attachment::is_html(&a.media_type, &name);
-                        let clickable = !html && Self::safe_external_type(&name) && a.media_type != "application/pdf";
+                        let markdown = publication_ui::is_markdown(&a.media_type,&name);
+                        let clickable = !html && !markdown && Self::safe_external_type(&name) && a.media_type != "application/pdf";
                         let mut row = div().flex().items_center().flex_wrap().gap_2().p_2()
                             .border_b_1().border_color(rgb(BORDER))
                             .child(div().flex_1().min_w_0().flex().flex_col()
@@ -2659,7 +2664,7 @@ impl Render for Workbench {
                             })));
                         }
                         let epub = !html && (a.media_type=="application/epub+zip" || a.file_name.to_lowercase().ends_with(".epub"));
-                        if epub || html{
+                        if epub || html || markdown{
                             let id=id.clone();let name=a.file_name.clone();
                             row=row.child(button(SharedString::from(format!("read-pub-{id}")),crate::i18n::action("read-pub")).on_click(cx.listener(move|this,_,_,cx|{
                                 if let Err(e)=this.open_publication(id.clone(),name.clone(),epub,cx){this.report(Err(e),"");}cx.notify();
@@ -2777,6 +2782,8 @@ impl Render for Workbench {
                 .child(muted(
                     crate::i18n::text("ui.main.restore-to-edit"),
                 ))
+        } else if self.reader_assistant.history_visible && self.reader_assistant_current_source().is_some() {
+            self.render_reader_assistant_history(cx)
         } else if self.desktop.inspector != desktop_ui::Inspector::Notes {
             self.render_desktop_inspector(cx)
         } else {
@@ -2787,7 +2794,7 @@ impl Render for Workbench {
                 (matched, notes.into_iter().map(|note| (item, note)).collect::<Vec<_>>())
             }).unwrap_or_default();
             let more = note_rows.len() < matched;
-            let total = active.map_or(0, |item| item.notes.len());
+            let total = active.map_or(0, |item| item.notes.iter().filter(|n|n.reader_assistant.is_none()).count());
             div()
                 .w(px(design_system::INSPECTOR_WIDTH))
                 .flex_shrink_0()

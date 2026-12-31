@@ -39,9 +39,56 @@ pub fn builtins() -> Vec<Resource> {
      ("workflows","publish-extension",include_str!("../resources/workflows/publish-extension.md"))]
     .into_iter().map(|(m,id,body)| Resource::parse(format!("builtin/{m}/{id}"),m,None,body).expect("invalid packaged extension")).collect()
 }
+/// Owner-side read-only summary of actual packaged global resources. A
+/// missing policy file has the runtime's enabled default. An unreadable,
+/// corrupt or replaced policy is an error, not "all enabled". No body,
+/// local plugin path, workspace content or task authority is returned.
+pub struct GlobalResourceSummary {
+    pub id:String,pub name:String,pub module:&'static str,pub selected:bool,
+}
+pub fn global_builtin_selections(registry:&Path)->Result<Vec<GlobalResourceSummary>>{
+    let dir=registry.parent().context("missing device settings")?;
+    let path=dir.join("study-extensions.sqlite3");
+    crate::agent_chat_catalog::regular(&path)?;
+    let exists=path.try_exists()?;
+    let policy=if exists{Some(Policy::open_for_load(registry)?)}else{None};
+    let project=||->Result<Vec<GlobalResourceSummary>>{
+        builtins().into_iter().map(|r|{
+            let selected=policy.as_ref().map(|p|p.selected(&r,Scope::Global)).transpose()?.unwrap_or(true);
+            Ok(GlobalResourceSummary{id:r.id,name:r.title,module:r.module,selected})
+        }).collect()
+    };
+    let result=if let Some(p)=&policy{let tx=p.db.unchecked_transaction()?;let rows=project()?;tx.commit()?;rows}else{project()?};
+    crate::agent_chat_catalog::regular(&path)?;
+    ensure!(path.try_exists()?==exists,"global extension settings changed");Ok(result)
+}
+#[cfg(test)]
+#[test]
+fn owned_global_builtin_summary_reads_saved_switch_without_creating_policy()->Result<()>{
+    let d=tempfile::tempdir()?;let registry=d.path().join("agent-profiles.json");let path=d.path().join("study-extensions.sqlite3");
+    let before=global_builtin_selections(&registry)?;
+    assert_eq!(before.len(),builtins().len());assert!(before.iter().all(|r|r.selected));assert!(!path.exists());
+    let policy=Policy::open(&registry)?;
+    let catalog=Catalog{entries:builtins(),..Default::default()};
+    let first=&catalog.entries[0];
+    policy.set(&catalog,&first.id,Scope::Global,false,&first.digest)?;
+    drop(policy);let saved=fs::read(&path)?;
+    let projected=global_builtin_selections(&registry)?;
+    assert!(!projected.iter().find(|r|r.id==first.id).unwrap().selected);
+    assert_eq!(projected.iter().filter(|r|r.selected).count(),projected.len()-1);
+    assert_eq!(fs::read(&path)?,saved);
+    fs::write(&path,"corrupt policy")?;
+    assert!(global_builtin_selections(&registry).is_err());
+    assert_eq!(fs::read(&path)?,b"corrupt policy");
+    Ok(())
+}
 fn slug(s:&str)->bool{(1..=64).contains(&s.len())&&s.starts_with(|c:char|c.is_ascii_lowercase())&&s.bytes().all(|c|c.is_ascii_lowercase()||c.is_ascii_digit()||c==b'-')}
 #[derive(Default,Serialize)]
 pub struct Catalog { workspace:Option<Uuid>, pub entries: Vec<Resource>, pub skipped: usize }
+/// Device-global settings show the actual packaged capabilities without
+/// requiring a selected research project or granting access to local files.
+/// Only owner-side Policy::apply can change the global switches.
+pub fn global_catalog()->Catalog{Catalog{workspace:None,entries:builtins(),skipped:0}}
 pub fn discover(ws:&WorkspaceLease)->Result<Catalog> {
     let mut out=Catalog{workspace:Some(ws.project_id()),entries:builtins(),skipped:0};
     // Look up the exact two directories, without walking unrelated project files.
@@ -312,6 +359,24 @@ mod tests {
  use crate::study_workspace::{WorkspaceRootReview,WorkspaceRights};
  use std::os::unix::fs::{symlink,DirBuilderExt};
  fn private(path:&Path){fs::DirBuilder::new().mode(0o700).create(path).unwrap();}
+ #[test]
+ fn owner_global_catalog_toggles_same_runtime_policy_without_workspace()->Result<()>{
+    let temp=tempfile::tempdir_in(std::env::current_dir()?)?;
+    let registry=temp.path().join("agent-profiles.json");
+    let catalog=global_catalog();
+    assert!(catalog.entries.iter().all(|r|r.source.is_none()));
+    let item=catalog.entries.iter().find(|r|r.module=="skills").unwrap();
+    let mut policy=Policy::open(&registry)?;
+    assert!(policy.selected(item,Scope::Global)?);
+    let edit=(Scope::Global,item.id.clone(),item.digest.clone(),true,false);
+    policy.apply(&catalog,&[edit.clone()])?;
+    assert!(!policy.selected(item,Scope::Global)?);
+    assert!(policy.apply(&catalog,&[edit]).is_err());
+    assert!(!policy.freeze(Uuid::new_v4(),None)?.revisions.contains_key(&item.id));
+    drop(policy);
+    assert!(!Policy::open(&registry)?.selected(item,Scope::Global)?);
+    Ok(())
+ }
  #[test]
  fn catalog_and_new_session_snapshot_apply_only_reviewed_content()->Result<()>{
     let temp=tempfile::tempdir_in(std::env::current_dir()?)?;

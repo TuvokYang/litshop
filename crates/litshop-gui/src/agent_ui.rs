@@ -25,8 +25,29 @@ struct ProfileRegistryChanged;
 impl gpui::Global for ProfileRegistryChanged {}
 
 #[derive(Default)]
-struct SettingsWindows(BTreeMap<u64,gpui::AnyWindowHandle>);
+struct SettingsWindows(BTreeMap<(u64,PathBuf),gpui::AnyWindowHandle>);
 impl gpui::Global for SettingsWindows {}
+/// Exact live Workbench owners only; never create another library service to
+/// render Agent settings. The root window id is preferred; an independent
+/// research window can use a unique live owner of the same library.
+#[derive(Default)]
+struct SettingsWorkbenchOwners(BTreeMap<u64,(PathBuf,gpui::WeakEntity<Workbench>)>);
+impl gpui::Global for SettingsWorkbenchOwners {}
+pub(super) fn register_settings_workbench(window:&Window,library:&Path,cx:&mut Context<Workbench>){
+    let id=window.window_handle().window_id().as_u64();
+    let model=cx.weak_entity();
+    let owners=&mut cx.default_global::<SettingsWorkbenchOwners>().0;
+    owners.retain(|_,(_,owner)|owner.upgrade().is_some());
+    owners.insert(id,(library.to_owned(),model));
+}
+fn settings_workbench(parent:Option<u64>,library:&Path,cx:&App)->Option<(u64,gpui::WeakEntity<Workbench>)>{
+    let owners=&cx.try_global::<SettingsWorkbenchOwners>()?.0;
+    let matches=|(root,owner):&(PathBuf,gpui::WeakEntity<Workbench>)|root==library&&owner.upgrade().is_some();
+    if let Some(id)=parent{if let Some((_,owner))=owners.get(&id).filter(|entry|matches(entry)){return Some((id,owner.clone()));}}
+    let mut candidates=owners.iter().filter(|(_,entry)|matches(entry));
+    let (id,(_,owner))=candidates.next()?;let first=(*id,owner.clone());
+    candidates.next().is_none().then_some(first)
+}
 
 const MAX_TRANSCRIPT_BYTES:usize=2*1024*1024;
 
@@ -412,6 +433,14 @@ impl SettingsPage{
         Self::Prompt=>"agent.settings.prompt",Self::Advanced=>"agent.settings.advanced",Self::Network=>"agent.proxy.title",Self::Logs=>"agent.settings.logs"}}
     fn icon(self)->&'static str{match self{Self::Connection=>"plug",Self::Capabilities=>"layout",Self::Tools=>"shield",Self::Prompt=>"note",Self::Advanced=>"settings",Self::Network=>"plug",Self::Logs=>"history"}}
 }
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+enum SettingsCategory{#[default] Models,Mcp,Skills,Workflows,Rules}
+impl SettingsCategory{
+    const ALL:[Self;5]=[Self::Models,Self::Mcp,Self::Skills,Self::Workflows,Self::Rules];
+    fn key(self)->&'static str{match self{
+        Self::Models=>"agent.settings.models",Self::Mcp=>"agent.settings.mcp",Self::Skills=>"agent.settings.skills",Self::Workflows=>"agent.settings.workflows",Self::Rules=>"agent.settings.rules"}}
+    fn module(self)->Option<&'static str>{match self{Self::Skills=>Some("skills"),Self::Workflows=>Some("workflows"),_=>None}}
+}
 #[path="agent_profile_delete.rs"]
 mod agent_profile_delete;
 use agent_profile_delete::remove_profile_checked;
@@ -623,8 +652,14 @@ pub(super) struct AgentWindow{
     config_open:bool,
     add_profile_dialog:bool,
     add_receipt:Option<std::rc::Rc<std::cell::Cell<Option<String>>>>,
+    add_committed:bool,
+    add_close_pending:bool,
     form:ProfileForm,
     settings_page:SettingsPage,
+    settings_category:SettingsCategory,
+    profile_expanded:bool,
+    settings_owner:Option<gpui::WeakEntity<Workbench>>,
+    global_extensions:settings_extensions::GlobalExtensions,
     tools_group_open:Option<litshop_plugins::agent_profiles::PermissionClass>,
     profile_search:Entity<InputState>,
     _profile_search_subscription:gpui::Subscription,
@@ -696,7 +731,7 @@ impl AgentWindow{
             #[cfg(target_os="linux")] verification:None,
             #[cfg(target_os="linux")] managed_root_form:None,catalog:catalog_ui::CatalogUi::default(),chat_filing:Default::default(),project_ui:study_project_ui::ProjectUi::entry(!explicit_settings),scheduler_ui:study_scheduler_ui::SchedulerUi::with_result_guard(scheduler_guard),registry,registry_error,pending_delete:None,
             conversations:BTreeMap::from([(initial_id.clone(),conversation)]),active:initial_id,
-            config_open:explicit_settings,add_profile_dialog:false,add_receipt:None,form,settings_page:SettingsPage::Connection,tools_group_open:None,profile_search,_profile_search_subscription:profile_search_subscription,profile_probes:BTreeMap::new(),settings_notice:None,floating,embedded:false,caption_minimizable:!floating,sidebar_collapsed:false,error:None,review:None,launch_review_job:None,auth_tx,auth_rx,auth_pending:VecDeque::new(),closing:Arc::new(AtomicBool::new(false)),reviewed_history:None,test_review:false,test_return:None,closing_conversations:BTreeSet::new()};
+            config_open:explicit_settings,add_profile_dialog:false,add_receipt:None,add_committed:false,add_close_pending:false,form,settings_page:SettingsPage::Connection,settings_category:SettingsCategory::Models,profile_expanded:false,settings_owner:None,global_extensions:Default::default(),tools_group_open:None,profile_search,_profile_search_subscription:profile_search_subscription,profile_probes:BTreeMap::new(),settings_notice:None,floating,embedded:false,caption_minimizable:!floating,sidebar_collapsed:false,error:None,review:None,launch_review_job:None,auth_tx,auth_rx,auth_pending:VecDeque::new(),closing:Arc::new(AtomicBool::new(false)),reviewed_history:None,test_review:false,test_return:None,closing_conversations:BTreeSet::new()};
         this.catalog.opened();
         {
             cx.observe_global::<ProfileRegistryChanged>(|this,cx|{
@@ -801,14 +836,54 @@ impl AgentWindow{
         anyhow::ensure!(self.writable_chat(c)&&c.chat_scope_current(self.project_ui.current_binding().as_ref()),i18n::text("study.choose"));Ok(())
     }
     fn settings_dirty(&self,cx:&Context<Self>)->bool{
+        // A closed accordion is not an editable draft. An external registry
+        // refresh must not create a phantom unsaved change on a hidden form.
+        if !self.profile_expanded&&!self.add_profile_dialog{return false;}
         let Some((id,_))=&self.form.edit else{return !self.form.empty(cx);};
         let Some(saved)=self.registry.profiles.iter().find(|p|&p.id==id) else{return true;};
         self.form.profile(cx).map_or(true,|p|&p!=saved)
     }
     fn confirm_discard_settings(&self,cx:&Context<Self>)->bool{
-        !self.settings_dirty(cx)||MessageDialog::new().set_title(i18n::text("agent.settings.discard-title"))
+        if self.global_extensions.saving(){return false;}
+        (!self.settings_dirty(cx)&&!self.global_extensions.dirty())||MessageDialog::new().set_title(i18n::text("agent.settings.discard-title"))
             .set_description(i18n::text("agent.settings.discard-warning"))
             .set_level(MessageLevel::Warning).set_buttons(MessageButtons::YesNo).show()==MessageDialogResult::Yes
+    }
+    fn toggle_settings_profile(&mut self,id:String,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        anyhow::ensure!(self.config_open,"profile editing requires settings");
+        anyhow::ensure!(self.test_return.is_none()&&self.launch_review_job.is_none(),i18n::text("agent.review-busy"));
+        if !self.confirm_discard_settings(cx){return Ok(())}
+        let collapse=self.profile_expanded&&self.form.edit.as_ref().is_some_and(|(current,_)|current==&id);
+        self.reload()?;self.clear_review();
+        anyhow::ensure!(self.registry.profiles.iter().any(|p|p.id==id),i18n::text("agent.settings.missing"));
+        self.reset_profile_form(Some(&id),window,cx);
+        self.profile_expanded=!collapse;
+        self.settings_page=if self.settings_category==SettingsCategory::Rules{SettingsPage::Prompt}else{SettingsPage::Connection};
+        self.settings_notice=None;Ok(())
+    }
+    fn select_settings_category(&mut self,page:SettingsCategory,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        if page==self.settings_category{return Ok(())}
+        anyhow::ensure!(self.test_return.is_none()&&self.launch_review_job.is_none(),i18n::text("agent.review-busy"));
+        anyhow::ensure!(!self.global_extensions.busy(),i18n::text("agent.catalog.busy"));
+        if !self.confirm_discard_settings(cx){return Ok(())}
+        let old=self.form.edit.as_ref().map(|(id,_)|id.clone());
+        self.reload()?;self.clear_review();self.reset_profile_form(old.as_deref(),window,cx);
+        self.profile_expanded=false;self.settings_notice=None;
+        self.settings_category=page;self.global_extensions.clear();
+        if page.module().is_some(){self.load_global_extensions(cx);}
+        if page==SettingsCategory::Mcp{
+            // Only the same exact Workbench owns this inbound MCP state. The
+            // existing port input must be rebound to the actual settings window.
+            let owner=self.settings_owner.clone();
+            if let Some(owner)=owner{
+                let library=self.library_root.clone();owner.update(cx,|wb,wcx|{
+                    anyhow::ensure!(wb.root==library,"MCP owner library changed");
+                    crate::operation_dialog::rebind_input(&mut wb.mcp_port_input,window,wcx,"",false);
+                    wcx.notify();Ok(())
+                })??;
+            }
+        }
+        Ok(())
     }
     fn open_settings(&mut self,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
         if self.config_open{return Ok(());}
@@ -872,7 +947,7 @@ impl AgentWindow{
                 let result=result.map(|registry|{
                     this.registry=registry;this.profile_probes.remove(&id);
                     let next=this.registry.profiles.first().map(|p|p.id.clone());
-                    this.reset_profile_form(next.as_deref(),window,cx);
+                    this.reset_profile_form(next.as_deref(),window,cx);this.profile_expanded=false;
                     cx.set_global(ProfileRegistryChanged);
                 });
                 this.report(result,cx);
@@ -881,6 +956,7 @@ impl AgentWindow{
         cx.notify();Ok(())
     }
     fn save_profile(&mut self,cx:&mut Context<Self>)->Result<()>{
+        anyhow::ensure!(!self.add_committed,"The new profile was already saved; close its dialog");
         let path=litshop_plugins::agent_profiles::default_registry_path()?;
         let mut next=AgentRegistry::load(&path)?;
         let mut p=self.form.profile(cx)?;
@@ -893,7 +969,7 @@ impl AgentWindow{
         }else{next.insert(p.clone())?;}
         next.save(&path)?;
         // Receipt only after the registry was saved; cancel/failure leaves the parent unchanged.
-        if let Some(receipt)=&self.add_receipt{receipt.set(Some(p.id.clone()));}
+        if let Some(receipt)=&self.add_receipt{receipt.set(Some(p.id.clone()));self.add_committed=true;}
         self.form.edit=Some((p.id.clone(),p.revision));self.form.draft_id=None;
         self.registry=next;self.registry_error=None;cx.set_global(ProfileRegistryChanged);self.settings_notice=Some(i18n::text("agent.settings.saved").to_owned());Ok(())
     }
@@ -1709,7 +1785,7 @@ impl AgentWindow{
                         }
                         if end<t.result.text.len(){c.response.push_str("\n[…]");}
                         match t.result.stop_reason.as_str(){
-                            ""|"end_turn"=>{},
+                            ""|"end_turn"|"cancelled_before_dispatch"=>{},
                             "cancelled"=>c.response.push_str(&format!("\n{}",i18n::text("agent.cancelled"))),
                             "reference_committed"=>c.response.push_str(&format!("\n{}",i18n::text("research.references.committed"))),
                             other=>c.response.push_str(&format!("\n[{}]",other)),
@@ -2303,6 +2379,41 @@ impl AgentWindow{
 
 }
 impl AgentWindow{
+    /// Explicit Cancel or successful Save uses the same owner restoration as
+    /// the native caption. Never destroy the child while its Win32 owner is
+    /// disabled. Defer outside the rendered click/owner entity lease.
+    fn request_add_owned_close(&mut self,window:&mut Window,cx:&mut Context<Self>){
+        if !self.add_profile_dialog||self.add_close_pending{return;}
+        if crate::owned_dialog::active(window,cx){crate::owned_dialog::focus_active(window,cx);return;}
+        if !self.catalog.prepare_close(){cx.notify();return;}
+        self.add_close_pending=true;
+        let weak=cx.weak_entity();
+        window.defer(cx,move|window,app|{
+            let _=weak.update(app,|this,cx|{
+                if !this.add_profile_dialog||!this.add_close_pending{return;}
+                this.add_close_pending=false;
+                if crate::owned_dialog::active(window,cx){crate::owned_dialog::focus_active(window,cx);cx.notify();return;}
+                if !this.catalog.prepare_close(){cx.notify();return;}
+                if !crate::owned_dialog::prepare_child_close(window,cx){
+                    this.report(Err(anyhow!(i18n::text("agent.settings.close-owner-unavailable"))),cx);return;
+                }
+                this.shutdown();window.remove_window();
+            });
+        });
+    }
+    /// WM_CLOSE goes through the same exact owned-child identity check.
+    /// Reject a pending catalog operation until it has settled; requesting
+    /// the close cancels only this dialog's install, not any research session.
+    fn may_close_add_owned(&mut self,window:&mut Window,cx:&mut Context<Self>)->bool{
+        if !self.add_profile_dialog||self.add_close_pending{return false;}
+        if crate::owned_dialog::active(window,cx){crate::owned_dialog::focus_active(window,cx);return false;}
+        if !self.catalog.prepare_close(){cx.notify();return false;}
+        if !self.add_committed&&!self.confirm_discard_settings(cx){return false;}
+        if !crate::owned_dialog::prepare_child_close(window,cx){
+            self.report(Err(anyhow!(i18n::text("agent.settings.close-owner-unavailable"))),cx);return false;
+        }
+        self.shutdown();true
+    }
     fn shutdown(&mut self){
         if self.closing.swap(true,Ordering::AcqRel){return;}
         if let Some(job)=self.launch_review_job.as_mut(){job.invalidate();}
@@ -2483,6 +2594,8 @@ mod workspace_policy_ui;
 mod agent_composer_palette;
 #[path="agent_settings_view.rs"]
 mod settings_view;
+#[path="agent_settings_extensions_ui.rs"]
+mod settings_extensions;
 #[path="agent_catalog_ui.rs"]
 mod catalog_ui;
 #[path="agent_launch_card.rs"]
@@ -2515,6 +2628,11 @@ mod artifact_dock;
 mod lifecycle_review_ui;
 #[path="execution_secret_ui.rs"]
 mod execution_secret_ui;
+/// Share the existing credential/result guard with the owner-only reading
+/// assistant without exporting the secret manager or its UI module.
+pub(super) fn shared_reader_result_guard(cx:&mut App)->litshop_plugins::execution_result_guard::ResultGuard{
+    execution_secret_ui::shared_result_guard(cx)
+}
 #[path="agent_transcript_history_ui.rs"]
 mod transcript_history_ui;
 #[path="agent_workspace_review_ui.rs"]
@@ -2552,13 +2670,15 @@ pub(super) fn open_agent_add_owned(library_root:PathBuf,parent:&mut Window,cx:&m
             let r=(||{
                 parent.reload()?;
                 anyhow::ensure!(parent.registry.profiles.iter().any(|p|p.id==id),i18n::text("agent.settings.missing"));
-                parent.reset_profile_form(Some(&id),window,cx);parent.settings_notice=None;Ok(())
+                parent.reset_profile_form(Some(&id),window,cx);parent.profile_expanded=true;parent.settings_category=SettingsCategory::Models;parent.settings_notice=None;Ok(())
             })();parent.report(r,cx);
         }){v.error=Some(format!("{e:#}"));}
 
         v.embedded=true;v.add_profile_dialog=true;v.reset_profile_form(None,window,cx);
         let weak=cx.weak_entity();
-        window.on_window_should_close(cx,move|_,cx|weak.update(cx,|v,cx|v.confirm_discard_settings(cx)).unwrap_or(true));
+        window.on_window_should_close(cx,move|window,cx|
+            weak.update(cx,|v,cx|v.may_close_add_owned(window,cx))
+                .unwrap_or_else(|_|crate::owned_dialog::prepare_child_close(window,cx)));
         v
     }).map(|_|())
 }
@@ -2569,22 +2689,26 @@ pub(super) fn open_agent_config_owned(library_root:PathBuf,parent:&Window,cx:&mu
     #[cfg(any(target_os="linux",target_os="freebsd"))]
     anyhow::ensure!(cx.active_window().is_some_and(|h|h.window_id()==parent.window_handle().window_id()),"Agent settings requires its focused owner window");
     let parent_id=parent.window_handle().window_id().as_u64();
-    let existing=cx.try_global::<SettingsWindows>().and_then(|g|g.0.get(&parent_id)).copied();
+    let settings_binding=settings_workbench(Some(parent_id),&library_root,cx);
+    let settings_id=(settings_binding.as_ref().map_or(parent_id,|(id,_)|*id),library_root.clone());
+    let existing=cx.try_global::<SettingsWindows>().and_then(|g|g.0.get(&settings_id)).copied();
     if let Some(handle)=existing {
         if handle.update(cx,|_,window,_|window.activate_window()).is_ok(){return Ok(());}
     }
     let owner=owned_window::Owner::capture(parent)?;
     let display=parent.display(cx).map(|d|d.id());
-    let handle=open_window_handle(false,String::new(),library_root,true,Some(owner),display,None,ResearchContext::default(),cx)?;
+    let settings_owner=settings_binding.map(|(_,owner)|owner);
+    let handle=open_window_handle(false,String::new(),library_root,true,Some(owner),display,None,ResearchContext::default(),settings_owner,cx)?;
     let live=cx.windows();
     let map=&mut cx.default_global::<SettingsWindows>().0;
-    map.retain(|_,v|live.contains(v));map.insert(parent_id,handle);Ok(())
+    map.retain(|_,v|live.contains(v));map.insert(settings_id,handle);Ok(())
 }
 
 fn open_window(floating:bool,source:String,library_root:PathBuf,config_open:bool,owner:Option<owned_window::Owner>,display:Option<gpui::DisplayId>,control:Option<litshop_research::ResearchHost>,context:ResearchContext,cx:&mut App)->Result<()>{
-    open_window_handle(floating,source,library_root,config_open,owner,display,control,context,cx).map(|_|())
+    let settings_owner=if config_open{settings_workbench(None,&library_root,cx).map(|(_,owner)|owner)}else{None};
+    open_window_handle(floating,source,library_root,config_open,owner,display,control,context,settings_owner,cx).map(|_|())
 }
-fn open_window_handle(floating:bool,source:String,library_root:PathBuf,config_open:bool,owner:Option<owned_window::Owner>,display:Option<gpui::DisplayId>,control:Option<litshop_research::ResearchHost>,context:ResearchContext,cx:&mut App)->Result<gpui::AnyWindowHandle>{
+fn open_window_handle(floating:bool,source:String,library_root:PathBuf,config_open:bool,owner:Option<owned_window::Owner>,display:Option<gpui::DisplayId>,control:Option<litshop_research::ResearchHost>,context:ResearchContext,settings_owner:Option<gpui::WeakEntity<Workbench>>,cx:&mut App)->Result<gpui::AnyWindowHandle>{
     let bounds=Bounds::centered(display,if config_open{size(px(780.),px(560.))}else if floating{size(px(580.),px(680.))}else{size(px(1024.),px(760.))},cx);
     let caption_minimizable=!floating&&owner.is_none();
     let show_owned_after_binding=cfg!(windows)&&owner.is_some();
@@ -2599,10 +2723,16 @@ fn open_window_handle(floating:bool,source:String,library_root:PathBuf,config_op
         titlebar:Some(crate::window_chrome::titlebar(format!("litshop · {}",i18n::text(if config_open{"agent.config"}else{"agent.name"})))),
         app_id:Some("org.litshop.desktop.agent".into()),..Default::default()
     },move|window,cx|{
-        let view=cx.new(|cx|{let mut v=AgentWindow::new(floating,source,library_root,config_open,window,cx);v.caption_minimizable=caption_minimizable;v.research_control=control;v.research_context=context;v});
+        let view=cx.new(|cx|{let mut v=AgentWindow::new(floating,source,library_root,config_open,window,cx);v.caption_minimizable=caption_minimizable;v.research_control=control;v.research_context=context;v.settings_owner=settings_owner;
+            if let Some(owner)=v.settings_owner.as_ref().and_then(|o|o.upgrade()){cx.observe(&owner,|_,_,cx|cx.notify()).detach();}
+            v});
         let closing_view=view.downgrade();
         window.on_window_should_close(cx,move|window,cx|{
             closing_view.update(cx,|view,cx|{
+                // Keep the exact parent live while an Add/MCP/credential
+                // child is open. The child owns its own approved work.
+                if crate::owned_dialog::active(window,cx){crate::owned_dialog::focus_active(window,cx);return false;}
+                if view.pending_delete.as_ref().is_some_and(|(_,_,busy)|*busy){return false;}
                 if !view.may_close_filed_window(window,cx){return false;}
                 if view.config_open&&!view.confirm_discard_settings(cx){return false;}
                 view.shutdown();true

@@ -1,4 +1,5 @@
 {
+  "agent.cancelled-before-dispatch": {"compact": "发送前取消", "full": "发送前取消"},
   "agent.subagent.profile": {"compact": "本地 Agent 配置", "full": "本地 Agent 配置"},
   "agent.subagent.program": {"compact": "执行程序", "full": "执行程序"},
   "agent.subagent.hash": {"compact": "程序摘要", "full": "程序摘要"},
@@ -6930,6 +6931,10 @@
     "compact": "自定",
     "full": "自定义"
   },
+  "agent.picker.program-folder": {
+    "compact": "目录",
+    "full": "选择 Agent 安装目录"
+  },
   "agent.picker.provider": {
     "compact": "来源",
     "full": "提供方"
@@ -7898,6 +7903,10 @@
     "compact": "已测",
     "full": "连接测试通过"
   },
+  "agent.settings.saved-choice": {
+    "compact": "已配置",
+    "full": "已保存配置，尚未重新探测"
+  },
   "agent.settings.not-tested": {
     "compact": "未测",
     "full": "待测试"
@@ -8446,6 +8455,10 @@
   "agent.catalog.review-hint": {
     "compact": "审阅",
     "full": "仅批准以下确切程序与参数进行 ACP 初始化检测；程序将独立运行，不授予文献访问权限。"
+  },
+  "agent.catalog.selected-path-invalid": {
+    "compact": "不符",
+    "full": "无法识别或校验所选路径的 Agent，请检查程序或安装目录。"
   },
   "agent.catalog.review-failed": {
     "compact": "失败",
@@ -10948,5 +10961,135 @@
   "ptc.unavailable": {"compact": "缺失", "full": "工具源码不可用，可取消启用。"},
   "ptc.enable": {"compact": "启用", "full": "启用此已审阅版本"},
   "ptc.disable": {"compact": "停用", "full": "停用此工具"},
-  "ptc.apply": {"compact": "应用", "full": "应用选择"}
+  "ptc.apply": {"compact": "应用", "full": "应用选择"},
+  "agent.settings.models": {"compact": "模型配置", "full": "模型配置"},
+  "agent.settings.mcp": {"compact": "MCP", "full": "MCP"},
+  "agent.settings.skills": {"compact": "Skills", "full": "Skills"},
+  "agent.settings.workflows": {"compact": "Workflows", "full": "Workflows"},
+  "agent.settings.rules": {"compact": "Rules", "full": "Rules"},
+  "agent.settings.thinking": {"compact": "思考等级", "full": "思考等级"},
+  "agent.settings.no-matches": {"compact": "没有匹配的配置", "full": "没有匹配的配置"},
+  "agent.settings.profile-rules": {"compact": "按 Agent 配置编辑规则和自定义提示词。", "full": "按 Agent 配置编辑规则和自定义提示词。"},
+  "agent.settings.mcp-owner-unavailable": {"compact": "文献库 MCP 的原生管理窗口不可用。请从当前文献库打开 Agent 配置。", "full": "文献库 MCP 的原生管理窗口不可用。请从当前文献库打开 Agent 配置。"},
+  "agent.settings.close-owner-unavailable": {"compact": "无法恢复所属设置窗口，请重试关闭。配置不会重复保存。", "full": "无法恢复所属设置窗口，请重试关闭。配置不会重复保存。"},
+  "reader.assistant.open": {
+    "full": "阅读助手",
+    "compact": "助手"
+  },
+  "reader.assistant.block": {
+    "full": "对本段使用阅读助手",
+    "compact": "助手"
+  },
+  "reader.assistant.markdown-source": {
+    "full": "Markdown 原文（逐行选取）",
+    "compact": "Markdown"
+  },
+  "reader.assistant.history": {
+    "full": "阅读助手记录",
+    "compact": "记录"
+  },
+  "reader.assistant.refresh": {
+    "full": "刷新阅读记录",
+    "compact": "刷新"
+  },
+  "reader.assistant.close": {
+    "full": "关闭",
+    "compact": "关闭"
+  },
+  "reader.assistant.back": {
+    "full": "返回记录列表",
+    "compact": "返回"
+  },
+  "reader.assistant.delete": {
+    "full": "删除阅读记录",
+    "compact": "删除"
+  },
+  "reader.assistant.cancel": {
+    "full": "取消",
+    "compact": "取消"
+  },
+  "reader.assistant.locate": {
+    "full": "定位阅读记录",
+    "compact": "定位"
+  },
+  "reader.assistant.loading": {
+    "full": "处理中…",
+    "compact": "处理"
+  },
+  "reader.assistant.unavailable": {
+    "full": "阅读助手当前不可用",
+    "compact": "不可用"
+  },
+  "reader.assistant.empty": {
+    "full": "暂无记录",
+    "compact": "无记录"
+  },
+  "reader.assistant.question": {
+    "full": "阅读问题",
+    "compact": "问题"
+  },
+  "reader.assistant.answer": {
+    "full": "回答",
+    "compact": "回答"
+  },
+  "reader.assistant.translate": {
+    "full": "翻译",
+    "compact": "翻译"
+  },
+  "reader.assistant.chat": {
+    "full": "对话",
+    "compact": "对话"
+  },
+  "reader.assistant.launch-review": {
+    "full": "确认本地程序及服务连接；此进程受信任，并非系统沙箱。不会授予文献、工作区或工具权限。",
+    "compact": "连接"
+  },
+  "reader.assistant.auth-review": {
+    "full": "使用已配置的独立认证目录",
+    "compact": "认证"
+  },
+  "reader.assistant.prompt-review": {
+    "full": "确认将以下准确选文及提示发送给所选服务",
+    "compact": "确认"
+  },
+  "reader.assistant.allow": {
+    "full": "确认",
+    "compact": "确认"
+  },
+  "reader.assistant.cached": {
+    "full": "本地缓存",
+    "compact": "缓存"
+  },
+  "reader.assistant.incomplete": {
+    "full": "回复未完成，不会保存为翻译缓存",
+    "compact": "未完成"
+  },
+  "reader.assistant.save": {
+    "full": "保存阅读记录",
+    "compact": "保存"
+  },
+  "reader.assistant.saved": {
+    "full": "已保存",
+    "compact": "已保存"
+  },
+  "reader.assistant.stop": {
+    "full": "停止",
+    "compact": "停止"
+  },
+  "reader.assistant.markdown-layout": {
+    "full": "Markdown 阅读",
+    "compact": "Markdown"
+  },
+  "reader.assistant.selection-unavailable": {
+    "full": "选区为空、过长或不可定位。",
+    "compact": "选区不可用"
+  },
+  "reader.assistant.saving": {
+    "full": "保存中…",
+    "compact": "保存中"
+  },
+  "reader.assistant.retry": {
+    "full": "重试保存阅读记录",
+    "compact": "重试"
+  }
 }

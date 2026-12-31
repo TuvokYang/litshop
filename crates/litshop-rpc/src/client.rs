@@ -50,13 +50,25 @@ fn valid_agent_settings_view(view:&AgentSettingsProfiles,session:&str,can_review
     let uuid=|v:&str|uuid::Uuid::parse_str(v).is_ok_and(|u|u.get_version_num()==4&&u.to_string()==v);
     let safe=|v:&str,cap:usize|!v.trim().is_empty()&&v.len()<=cap&&!v.chars().any(char::is_control);
     let mut ids=BTreeSet::new();
+    let mut resources=BTreeSet::new();
     view.settings_session==session&&uuid(&view.view_id)&&view.role_review_available==can_review&&view.profiles.len()<=64
+        &&view.global_resources.len()<=16&&(view.global_resources_available||view.global_resources.is_empty())
+        &&view.global_resources.iter().all(|r|safe(&r.name,256)&&matches!(r.module.as_str(),"skills"|"workflows")
+            &&r.id.starts_with(&format!("builtin/{}/",r.module))&&safe(&r.id,128)
+            &&r.id.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||matches!(b,b'-'|b'/'))&&resources.insert(&r.id))
         &&view.profiles.iter().all(|p|safe(&p.id,64)&&p.id.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')
             &&ids.insert(&p.id)&&p.revision>0&&safe(&p.name,256)&&p.roles.len()<=5
             &&p.roles.iter().all(|r|matches!(AgentSettingsRole::try_from(*r),Ok(AgentSettingsRole::Coordinator|AgentSettingsRole::Executor|AgentSettingsRole::Verifier|AgentSettingsRole::Writer|AgentSettingsRole::Reviewer)))
             &&p.roles.iter().collect::<BTreeSet<_>>().len()==p.roles.len()
             &&p.declared_provider.as_ref().is_none_or(|v|safe(v,64))
             &&p.context_budget.is_none_or(|n|n>0)
+            &&p.model.as_ref().is_none_or(|v|p.model_configured==Some(true)&&litshop_plugins::agent_settings_projection::public_model_label(v))
+            &&p.thinking.as_ref().is_none_or(|v|p.thinking_configured==Some(true)&&litshop_plugins::agent_settings_projection::public_thinking_label(v))
+            &&p.connection.as_ref().is_none_or(|c|matches!(c.kind.as_str(),"managed"|"custom")
+                &&matches!(c.working_directory.as_str(),"temporary"|"configured")&&(1..=3600).contains(&c.timeout_seconds)&&c.environment_ref_count<=32)
+            &&p.prompt.as_ref().is_none_or(|v|matches!(v.template.as_str(),"none"|"deep_read"|"review"|"evidence"|"methods"|"gaps"|"verify"|"synthesis"|"reproduce"))
+            &&p.network.as_ref().is_none_or(|n|matches!(n.mode.as_str(),"direct"|"system"|"explicit")
+                &&matches!(n.source.as_str(),"profile"|"agent_default"|"application_default"|"default"))
             &&matches!(AgentSettingsTransport::try_from(p.transport),Ok(AgentSettingsTransport::Native|AgentSettingsTransport::Xml|AgentSettingsTransport::Both))
             &&p.tool_count<=64
             &&[p.edit,p.delete,p.execute,p.external].iter().all(|m|matches!(AgentSettingsApprovalMode::try_from(*m),Ok(AgentSettingsApprovalMode::Manual|AgentSettingsApprovalMode::ScopedAuto|AgentSettingsApprovalMode::Reviewer))))

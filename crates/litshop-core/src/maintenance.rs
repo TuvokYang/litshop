@@ -847,7 +847,9 @@ fn merge_content(
     src: &Path,
     source: &UnitManifest,
 ) -> Result<()> {
+    reader_assistant::check_merge_sources(source)?;
     let mut attachments = BTreeMap::<String, String>::new();
+    let mut deltas=BTreeMap::<String,String>::new();
     for a in &source.attachments {
         let id = Uuid::new_v4().to_string();
         attachments.insert(a.id.clone(), id.clone());
@@ -887,6 +889,7 @@ fn merge_content(
         target.attachments.push(copy);
     }
     for n in &source.notes {
+        if n.reader_assistant.is_some(){continue;} // copied after attachment/delta ID mapping
         let id = Uuid::new_v4().to_string();
         if n.document.is_some() {
             target
@@ -913,6 +916,7 @@ fn merge_content(
             document: None,
             resources: vec![],
             evidence: n.evidence.clone(),
+            reader_assistant:None,
         });
     }
     for a in &source.annotations {
@@ -946,6 +950,7 @@ fn merge_content(
     }
     for d in &source.deltas {
         let id = Uuid::new_v4().to_string();
+        deltas.insert(d.id.clone(),id.clone());
         let attachment_id = attachments
             .get(&d.attachment_id)
             .ok_or_else(|| anyhow!("missing delta attachment mapping"))?
@@ -965,6 +970,12 @@ fn merge_content(
         new.attachment_id = attachment_id;
         new.relative_path = f.relative_path;
         target.deltas.push(new);
+    }
+    for note in &source.notes{
+        if note.reader_assistant.is_some(){
+            let copied=reader_assistant::remap_for_duplicate_merge(src,unit,note,target,&attachments,&deltas)?;
+            target.notes.push(copied);
+        }
     }
     for correction in &source.ocr_corrections {
         let new_attachment_id = attachments

@@ -4117,6 +4117,7 @@ dependencies = [
  "anyhow",
  "ego-tree",
  "encoding_rs",
+ "markdown",
  "png 0.18.1",
  "roxmltree 0.21.3",
  "scraper",
