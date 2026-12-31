@@ -14,6 +14,8 @@ use uuid::Uuid;
 // Containing both bounded tails, even with maximally JSON-escaped values, must fit
 // inside one frame. Refuse excess observations instead of advancing past unsent data.
 const MAX_ENTITIES: usize = 32;
+// Four fixed metadata channels reserve space in the unchanged 36 KiB wire budget.
+const HOST_METADATA_ENTITIES:usize=24;
 const MAX_EVENTS: usize = 20;
 const MAX_JOBS: usize = 16;
 const MAX_BYTES: usize = 36 * 1024;
@@ -26,13 +28,57 @@ impl EnvScope {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum SourceKind { Clock, Shell, Usage, FileChange, BackgroundExec, PeerTask, MissingLiterature }
+pub enum SourceKind { Clock, Shell, Usage, FileChange, BackgroundExec, PeerTask, MissingLiterature, Resources, PythonEnvironment, NativeToolchains, CleanupAdvice }
+impl SourceKind{
+    fn metadata_source(self)->Option<(&'static str,usize)>{
+        match self{
+            Self::Resources=>Some(("resources",2048)),
+            Self::PythonEnvironment=>Some(("python_environment",3072)),
+            Self::NativeToolchains=>Some(("toolchains",3072)),
+            Self::CleanupAdvice=>Some(("cleanup_advice",1024)),
+            _=>None
+        }
+    }
+}
+/// Host-mediated bounded typed metadata. Never constructed from an Agent
+/// input or a raw process environment. Fields are private to enforce the
+/// additional transport redaction and capacity limits even for host producers.
+#[derive(Clone,Debug)]
+pub struct HostMetadata{kind:SourceKind,projection:Value}
+impl HostMetadata{
+    pub(crate) fn checked(kind:SourceKind,mut projection:Value)->Result<Self>{
+        let (source,limit)=kind.metadata_source().ok_or_else(||anyhow::anyhow!("not a host metadata source"))?;
+        let object=projection.as_object_mut().ok_or_else(||anyhow::anyhow!("metadata must be an object"))?;
+        object.insert("source".into(),json!(source));
+        fn check(v:&Value,depth:u8,kind:SourceKind)->bool{
+            if depth>12{return false}
+            match v{
+                Value::String(s)=>{
+                    if kind==SourceKind::PythonEnvironment && matches!(s.as_str(),"/usr/bin"|"/usr/bin/python3"){return true}
+                    let lower=s.to_ascii_lowercase();
+                    s.len()<=512&&!s.chars().any(char::is_control)&&!s.starts_with(['/','~'])&&!s.contains('\\')
+                        &&!["file://","/home/","/users/","/workspace/","/tmp/","/root/","/mnt/","bearer ","api_key=","access_token="].iter().any(|p|lower.contains(p))
+                        &&!s.as_bytes().windows(3).any(|w|w[0].is_ascii_alphabetic()&&w[1]==b':'&&w[2]==b'/')
+                },
+                Value::Array(rows)=>rows.len()<=32&&rows.iter().all(|row|check(row,depth+1,kind)),
+                Value::Object(rows)=>rows.len()<=32&&rows.iter().all(|(k,v)|k.len()<=64&&check(&Value::String(k.clone()),depth+1,kind)&&check(v,depth+1,kind)),
+                _=>true
+            }
+        }
+        ensure!(check(&projection,0,kind)&&serde_json::to_vec(&projection)?.len()<=limit,"host metadata projection exceeded privacy or byte budget");
+        Ok(Self{kind,projection})
+    }
+    pub(crate) fn unavailable(kind:SourceKind,state:&str)->Self{
+        Self::checked(kind,json!({"status":state})).expect("fixed bounded host metadata")
+    }
+}
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DisplayMode { Continuous, Delta }
 
 #[derive(Clone, Debug)]
 pub enum Observation {
     Clock { unix_seconds: i64 },
+    HostMetadata { group:Uuid,metadata:HostMetadata },
     MissingLiterature { group:Uuid, summary:crate::missing_literature_context::MissingLiteratureContext },
     Shell { name: String },
     Usage { context_used: Option<u64>, context_limit: Option<u64>, read: Option<u64>,
@@ -79,6 +125,7 @@ impl EnvManager {
     pub fn register(&mut self, kind: SourceKind, mode: DisplayMode) -> Result<()> {
         if self.modes.get(&kind) == Some(&mode) {return Ok(())}
         ensure!(self.pending.is_none(), "await or cancel pending delivery before changing registration");
+        if kind.metadata_source().is_some(){ensure!(self.latest.len()<HOST_METADATA_ENTITIES,"host metadata source capacity");}
         self.modes.insert(kind,mode); Ok(())
     }
     pub fn unregister(&mut self, kind: SourceKind) -> Result<()> {
@@ -102,6 +149,10 @@ impl EnvManager {
         ensure!(scope.valid() && &self.scope == scope, "environment scope mismatch");
         let (kind,id,data) = match observation {
             Observation::Clock{unix_seconds} => (SourceKind::Clock, String::new(), json!({"source":"clock","unix_seconds":unix_seconds})),
+            Observation::HostMetadata{group,metadata}=>{
+                ensure!(group==scope.group,"foreign host observation");
+                (metadata.kind,String::new(),metadata.projection)
+            },
             Observation::MissingLiterature{group,summary}=>{
                 ensure!(group==scope.group,"foreign literature observation");
                 (SourceKind::MissingLiterature,String::new(),summary.projection()?)
@@ -180,7 +231,7 @@ impl EnvManager {
         ensure!(self.modes.contains_key(&kind),"source not registered");
         let key=(kind,id);
         if let Some((_,old))=self.latest.get(&key) {if *old==data {return Ok(())}}
-        else {ensure!(self.latest.len()<MAX_ENTITIES,"environment entity capacity reached");}
+        else {let cap=if self.modes.keys().any(|k|k.metadata_source().is_some()){HOST_METADATA_ENTITIES}else{MAX_ENTITIES};ensure!(self.latest.len()<cap,"environment entity capacity reached");}
         let seq=self.bump()?;
         self.latest.insert(key,(seq,data));
         Ok(())
@@ -388,5 +439,71 @@ mod tests {
         m.observe(&s,obs(2))?; let f=m.prepare()?;m.commit(&f)?;
         m.observe(&s,obs(2))?;m.observe(&s,obs(1))?;let f=m.prepare()?;assert!(f.text().is_empty());m.commit(&f)?;
         m.observe(&s,obs(3))?; let f=m.prepare()?;assert_eq!(val(&f)["entries"][0]["revision"],3);Ok(())
+    }
+}
+
+#[cfg(test)]
+mod host_metadata_tests{
+    use super::*;
+    #[test]
+    fn continuous_delta_ack_compaction_and_projection_privacy()->Result<()>{
+        let scope=EnvScope::new(Uuid::new_v4(),Uuid::new_v4(),Uuid::new_v4());
+        let mut m=EnvManager::new(scope.clone());
+        m.register(SourceKind::Resources,DisplayMode::Continuous)?;
+        m.register(SourceKind::NativeToolchains,DisplayMode::Delta)?;
+        m.register(SourceKind::PythonEnvironment,DisplayMode::Delta)?;
+        m.register(SourceKind::CleanupAdvice,DisplayMode::Delta)?;
+        for forbidden in [json!({"path":"C:/Users/private/bin"}),json!({"path":"/home/private"}),json!({"path":"/etc/secret"}),json!({"token":"bearer SECRET"}),json!({"raw":"a".repeat(513)})]{
+            assert!(HostMetadata::checked(SourceKind::NativeToolchains,forbidden).is_err());
+        }
+        let observation=|kind,value|->Result<Observation>{Ok(Observation::HostMetadata{group:scope.group,metadata:HostMetadata::checked(kind,value)?})};
+        m.observe(&scope,observation(SourceKind::Resources,json!({"cpu_percent":null,"disk":{"available_bytes":512,"low_space":true}}))?)?;
+        m.observe(&scope,observation(SourceKind::NativeToolchains,json!({"node":{"version":"22.10.0","locator":"managed node"}}))?)?;
+        m.observe(&scope,observation(SourceKind::PythonEnvironment,json!({"venv":{"version":"3.12","locator":".venv"}}))?)?;
+        m.observe(&scope,observation(SourceKind::CleanupAdvice,json!({"status":"low_space","candidates":[{"path":"tmp/source.tmp","size":512}]}))?)?;
+        let a=m.prepare()?;
+        assert!(a.is_full());assert!(a.text().contains("22.10.0")&&a.text().contains("tmp/source.tmp"));
+        m.observe(&scope,observation(SourceKind::NativeToolchains,json!({"node":{"version":"24.0.0","locator":"managed node"}}))?)?;
+        assert_eq!(m.prepare()?.text(),a.text());m.commit(&a)?;
+        let b=m.prepare()?;assert!(!b.is_full());
+        assert!(b.text().contains("24.0.0")&&b.text().contains("resources")&&!b.text().contains("cleanup_advice")&&!b.text().contains("python_environment"));m.commit(&b)?;
+        let c=m.prepare()?;assert!(c.text().contains("resources")&&!c.text().contains("toolchains"));m.commit(&c)?;
+        m.after_compaction(&scope,Uuid::new_v4())?;
+        let full=m.prepare()?;assert!(full.is_full()&&full.text().contains("cleanup_advice")&&full.text().contains("python_environment"));
+        Ok(())
+    }
+    #[test]
+    fn metadata_sources_reserve_wire_budget_amid_hot_peers_and_events()->Result<()>{
+        let scope=EnvScope::new(Uuid::new_v4(),Uuid::new_v4(),Uuid::new_v4());
+        let mut m=EnvManager::new(scope.clone());
+        for kind in [SourceKind::Resources,SourceKind::PythonEnvironment,SourceKind::NativeToolchains,SourceKind::CleanupAdvice]{
+            m.register(kind,DisplayMode::Delta)?;
+            let (_,limit)=kind.metadata_source().unwrap();
+            let mut rows=Vec::new();
+            loop{
+                rows.push("\"".repeat(250));
+                if HostMetadata::checked(kind,json!({"rows":rows})).is_err(){rows.pop();break}
+            }
+            let metadata=HostMetadata::checked(kind,json!({"rows":rows}))?;
+            assert!(serde_json::to_vec(&metadata.projection)?.len()<=limit);
+            m.observe(&scope,Observation::HostMetadata{group:scope.group,metadata})?;
+        }
+        m.register(SourceKind::Clock,DisplayMode::Continuous)?;
+        m.observe(&scope,Observation::Clock{unix_seconds:1})?;
+        m.register(SourceKind::Usage,DisplayMode::Delta)?;
+        m.observe(&scope,Observation::Usage{context_used:None,context_limit:None,read:None,write:None,cache_read:None,cache_write:None})?;
+        m.register(SourceKind::MissingLiterature,DisplayMode::Delta)?;
+        let issue=json!({"source":"missing_literature","snapshot":{"issues":[{"title":"x".repeat(3900)}]}});
+        assert!(serde_json::to_vec(&issue)?.len()<=4096);
+        let seq=m.bump()?;
+        m.latest.insert((SourceKind::MissingLiterature,String::new()),(seq,issue));
+        m.register(SourceKind::PeerTask,DisplayMode::Delta)?;
+        m.register(SourceKind::BackgroundExec,DisplayMode::Delta)?;
+        for _ in m.latest.len()..HOST_METADATA_ENTITIES{
+            m.observe(&scope,Observation::PeerTaskNamed{group:scope.group,task:Uuid::new_v4(),title:"𠀀".repeat(128),status:"running".into()})?;
+        }
+        let job=Uuid::new_v4();
+        for n in 0..MAX_EVENTS{m.observe(&scope,Observation::BackgroundExec{job,offset:n as u64,message:"\"".repeat(192)})?;}
+        let f=m.prepare()?;assert!(f.text().len()<=MAX_BYTES);Ok(())
     }
 }

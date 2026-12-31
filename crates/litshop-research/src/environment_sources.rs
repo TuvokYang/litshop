@@ -6,6 +6,8 @@ use anyhow::{ensure,Context,Result};
 use litshop_plugins::{acp_sessions::{EnvironmentDelivery,SessionManager,SessionUsageSnapshot,TurnEnvironment},agent_telemetry::{CanonicalTokens,CumulativeUsage},turn_transcript::TranscriptScope};
 use std::{path::{Path,PathBuf},sync::{Arc,Mutex,OnceLock,Weak},time::{SystemTime,UNIX_EPOCH,Instant,Duration},sync::atomic::{AtomicUsize,Ordering}};
 use uuid::Uuid;
+#[path="environment_platform_sources.rs"] mod platform_sources;
+use platform_sources::PlatformRefresh;
 
 // Reconciliation owns an optional device-cache SQLite writer and can scan a
 // bounded publication index when it changes. Keep that work off the ACP/UI
@@ -70,6 +72,7 @@ struct Sources {
     peer_revision: Option<u64>,
     file_sequence:u64,
     limited:bool,
+    cleanup_paths:std::collections::BTreeSet<String>,
 }
 pub struct HostEnvironment {
     root:PathBuf, project_revision:u64, group:Uuid, task:Uuid, scheduled:bool,
@@ -77,6 +80,7 @@ pub struct HostEnvironment {
     files:bool, peers:bool, literature:bool, lease:Option<Weak<ResearchSessionLease>>,
     inner:Arc<Mutex<Sources>>,
     reference_refresh:ReferenceRefresh,
+    platform:Option<PlatformRefresh>,
 }
 static RECEIPT_READERS:OnceLock<Mutex<Vec<Weak<HostEnvironment>>>>=OnceLock::new();
 
@@ -96,9 +100,13 @@ impl HostEnvironment {
         let files=allow_workspace_read&&has("list_workspace_transactions");
         let peers=has("list_study_tasks");
         let literature=has("list_study_references")||has("get_study_reference");
+        let workspace_metadata=allow_workspace_read&&has("read_workspace_file")
+            &&lease.is_some_and(|l|l.environment_workspace_root().is_ok_and(|p|p.is_some()));
+        let platform=project_matches.then(||PlatformRefresh::new(workspace_metadata));
         let mut manager=EnvManager::new(EnvScope::new(group,task,epoch));
         manager.register(SourceKind::Clock,DisplayMode::Continuous)?;
         manager.register(SourceKind::Usage,DisplayMode::Delta)?;
+        if let Some(p)=&platform{for (k,m) in p.kinds(){manager.register(k,m)?;}}
         if literature{manager.register(SourceKind::MissingLiterature,DisplayMode::Delta)?;}
         if files{manager.register(SourceKind::FileChange,DisplayMode::Delta)?;}
         if peers{manager.register(SourceKind::PeerTask,DisplayMode::Delta)?;}
@@ -107,12 +115,14 @@ impl HostEnvironment {
         manager.observe(&env_scope,Observation::Clock{unix_seconds:i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?})?;
         manager.observe(&env_scope,Observation::Usage{context_used:None,context_limit:None,read:None,write:None,cache_read:None,cache_write:None})?;
         if literature {manager.observe(&env_scope,Observation::MissingLiterature{group,summary:lease.context("missing research lease")?.missing_literature_context(None)?})?;}
+        if let Some(p)=&platform{for metadata in p.metadata(){manager.observe(&env_scope,Observation::HostMetadata{group,metadata})?;}}
         let env=Arc::new(Self{root:root.to_owned(),project_revision:generation,group,task,scheduled:scope.task_id.is_some(),files,peers,literature,
-            lease:lease.map(Arc::downgrade),reference_refresh:ReferenceRefresh::new(),inner:Arc::new(Mutex::new(Sources{manager,peer_revision:None,file_sequence:0,limited:false}))});
+            lease:lease.map(Arc::downgrade),reference_refresh:ReferenceRefresh::new(),platform,inner:Arc::new(Mutex::new(Sources{manager,peer_revision:None,file_sequence:0,limited:false,cleanup_paths:Default::default()}))});
         if project_matches{if let Some(l)=lease{l.bind_environment_writer(task)?;}}
         sessions.bind_turn_environment(local,&status.session_epoch,scope,env.clone())?;
         if literature{if let Some(l)=lease{env.reference_refresh.schedule(l);}}
-        if files{
+        if let (Some(p),Some(l))=(&env.platform,lease){p.schedule(l,vec![]);}
+        if files||workspace_metadata{
             let mut readers=RECEIPT_READERS.get_or_init(Default::default).lock().map_err(|_|anyhow::anyhow!("environment readers unavailable"))?;
             readers.retain(|r|r.strong_count()>0);readers.push(Arc::downgrade(&env));
         }
@@ -151,8 +161,14 @@ pub(crate) fn committed_file(root:&Path,generation:u64,author:Uuid,r:&MutationRe
     let Ok(mut readers)=readers.lock()else{return};
     readers.retain(|weak|{
         let Some(e)=weak.upgrade()else{return false};
-        if e.files&&e.group==r.project_id&&e.root==root&&e.project_revision==generation&&e.task!=author{
+        if e.group==r.project_id&&e.root==root&&e.project_revision==generation{
             if let Ok(mut s)=e.inner.lock(){
+                if e.platform.as_ref().is_some_and(|p|p.workspace) && (e.files||e.task==author)
+                    &&r.target.starts_with("tmp/")&&[".tmp",".temp",".part"].iter().any(|x|r.target.ends_with(x)){
+                    if matches!(r.kind,MutationKind::Delete){s.cleanup_paths.remove(&r.target);}
+                    else if s.cleanup_paths.len()<8{s.cleanup_paths.insert(r.target.clone());}
+                }
+                if !e.files||e.task==author{return true}
                 let operation=match r.kind{MutationKind::Create|MutationKind::CreateDirectory=>"created",MutationKind::Replace=>"modified",MutationKind::Restore=>"restore",MutationKind::Delete=>"deleted"};
                 let scope=s.manager.scope().clone();
                 s.file_sequence=s.file_sequence.saturating_add(1);let revision=s.file_sequence;
@@ -165,15 +181,22 @@ pub(crate) fn committed_file(root:&Path,generation:u64,author:Uuid,r:&MutationRe
 impl TurnEnvironment for HostEnvironment{
     fn prepare(&self,usage:&SessionUsageSnapshot)->Result<EnvironmentDelivery>{
         // The ACP transport separately checks its exact live authority immediately before send.
-        if self.files||self.peers||self.literature{ensure!(self.lease.as_ref().and_then(Weak::upgrade).is_some_and(|l|l.is_live()),"environment grant expired");}
+        if self.files||self.peers||self.literature||self.platform.is_some(){ensure!(self.lease.as_ref().and_then(Weak::upgrade).is_some_and(|l|l.is_live()),"environment grant expired");}
         let literature=if self.literature{
             let lease=self.lease.as_ref().and_then(Weak::upgrade).context("research environment unavailable")?;
             self.reference_refresh.schedule(&lease);
             let receipt=self.reference_refresh.latest();
             Some(lease.missing_literature_context(receipt.as_deref())?)
         }else{None};
+        let platform=if let Some(p)=&self.platform{
+            let lease=self.lease.as_ref().and_then(Weak::upgrade).context("research environment unavailable")?;
+            let paths=self.inner.lock().map_err(|_|anyhow::anyhow!("environment unavailable"))?.cleanup_paths.iter().cloned().collect();
+            p.schedule(&lease,paths);
+            p.metadata()
+        }else{vec![]};
         let mut s=self.inner.lock().map_err(|_|anyhow::anyhow!("environment unavailable"))?;
         let scope=s.manager.scope().clone();
+        for metadata in platform{s.manager.observe(&scope,Observation::HostMetadata{group:self.group,metadata})?;}
         if let Some(summary)=literature{s.manager.observe(&scope,Observation::MissingLiterature{group:self.group,summary})?;}
         let now=i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
         s.manager.observe(&scope,Observation::Clock{unix_seconds:now})?;
@@ -184,6 +207,48 @@ impl TurnEnvironment for HostEnvironment{
         let data=if s.limited{let mut v:serde_json::Value=serde_json::from_str(frame.text())?;v["observations_limited"]=true.into();v.to_string()}else{frame.text().into()};
         let inner=self.inner.clone();
         Ok(EnvironmentDelivery{data,acknowledge:Box::new(move||{if let Ok(mut s)=inner.lock(){let _=s.manager.commit(&frame);}})})
+    }
+}
+
+/// Coordinator uses an independent owner-reviewed scheduler actor rather
+/// than ResearchSessionLease. Coarse host resources/toolchain metadata can
+/// bind to that existing launch authority, without exposing workspace,
+/// literature, peer tasks or any tool registration.
+struct CoordinatorEnvironment{
+    manager:Arc<Mutex<EnvManager>>,
+    platform:PlatformRefresh,
+    guard:litshop_plugins::acp::OwnedTurnGuard,
+}
+pub(crate) fn bind_coordinator_environment(sessions:&SessionManager,id:&str,scope:&TranscriptScope,
+    guard:litshop_plugins::acp::OwnedTurnGuard)->Result<()>{
+    ensure!(guard()&&scope.task_id.is_none(),"coordinator environment authority unavailable");
+    let actor=sessions.status(id).context("coordinator environment actor missing")?;
+    let group=Uuid::parse_str(scope.project_id.as_deref().context("missing research group")?)?;
+    let epoch=Uuid::parse_str(&actor.session_epoch)?;
+    let mut manager=EnvManager::new(EnvScope::new(group,Uuid::parse_str(id)?,epoch));
+    manager.register(SourceKind::Clock,DisplayMode::Continuous)?;
+    manager.register(SourceKind::Usage,DisplayMode::Delta)?;
+    let platform=PlatformRefresh::new(false);
+    for(k,m) in platform.kinds(){manager.register(k,m)?;}
+    let env=Arc::new(CoordinatorEnvironment{manager:Arc::new(Mutex::new(manager)),platform,guard});
+    sessions.bind_turn_environment(id,&actor.session_epoch,scope,env.clone())?;
+    env.platform.schedule_host(env.guard.clone());
+    Ok(())
+}
+impl TurnEnvironment for CoordinatorEnvironment{
+    fn prepare(&self,usage:&SessionUsageSnapshot)->Result<EnvironmentDelivery>{
+        ensure!((self.guard)(),"coordinator environment authority expired");
+        self.platform.schedule_host(self.guard.clone());
+        let mut m=self.manager.lock().map_err(|_|anyhow::anyhow!("environment unavailable"))?;
+        let scope=m.scope().clone();
+        for metadata in self.platform.metadata(){m.observe(&scope,Observation::HostMetadata{group:scope.group,metadata})?;}
+        let now=i64::try_from(SystemTime::now().duration_since(UNIX_EPOCH)?.as_secs())?;
+        m.observe(&scope,Observation::Clock{unix_seconds:now})?;
+        let c=usage.context.as_ref();
+        let tok=c.and_then(|c|match &c.cumulative{CumulativeUsage::Reported(raw)=>Some(CanonicalTokens::inclusive(raw)),_=>None}).unwrap_or_default();
+        m.observe(&scope,Observation::Usage{context_used:c.map(|c|c.used),context_limit:c.map(|c|c.size),read:tok.read,write:tok.write,cache_read:tok.read_cache,cache_write:tok.write_cache})?;
+        let frame=m.prepare()?;let data=frame.text().into();let inner=self.manager.clone();
+        Ok(EnvironmentDelivery{data,acknowledge:Box::new(move||{if let Ok(mut m)=inner.lock(){let _=m.commit(&frame);}})})
     }
 }
 
@@ -220,8 +285,8 @@ mod missing_literature_tests {
         manager.register(SourceKind::Clock,DisplayMode::Continuous)?;
         manager.register(SourceKind::Usage,DisplayMode::Delta)?;
         manager.register(SourceKind::MissingLiterature,DisplayMode::Delta)?;
-        let env=HostEnvironment{root:p.root().into(),project_revision:s.generation,group,task,scheduled:false,files:false,peers:false,literature:true,lease:Some(Arc::downgrade(&lease)),reference_refresh:ReferenceRefresh::disabled(),
-            inner:Arc::new(Mutex::new(Sources{manager,peer_revision:None,file_sequence:0,limited:false}))};
+        let env=HostEnvironment{root:p.root().into(),project_revision:s.generation,group,task,scheduled:false,files:false,peers:false,literature:true,lease:Some(Arc::downgrade(&lease)),reference_refresh:ReferenceRefresh::disabled(),platform:None,
+            inner:Arc::new(Mutex::new(Sources{manager,peer_revision:None,file_sequence:0,limited:false,cleanup_paths:Default::default()}))};
         let usage=SessionUsageSnapshot::default();
         let a=env.prepare(&usage)?;let v=data(&a);let row=missing(&v).unwrap();
         assert_eq!(row["snapshot"]["issue_count"],2);
@@ -250,5 +315,59 @@ mod missing_literature_tests {
         let v=data(&full);assert_eq!(v["mode"],"full");assert_eq!(missing(&v).unwrap()["snapshot"]["issue_count"],1);(full.acknowledge)();
         let delta=env.prepare(&usage)?;assert!(missing(&data(&delta)).is_none());(delta.acknowledge)();
         lease.revoke()?;assert!(env.prepare(&usage).is_err());Ok(())
+    }
+}
+
+#[cfg(all(test,target_os="linux"))]
+mod platform_host_tests{
+    use super::*;
+    use crate::{study_project::StudyProject,study_tools::StudyToolReview,study_workspace_tools::StudyWorkspaceToolReview};
+    use std::{fs,collections::BTreeSet};
+    #[test]
+    fn real_host_refresh_uses_reviewed_workspace_and_delivers_bounded_environment()->Result<()>{
+        let t=tempfile::tempdir_in(std::env::current_dir()?)?;
+        let root=t.path().canonicalize()?;
+        let library=root.join("library");litshop_core::Library::open(&library)?;
+        let project=StudyProject::create(&root.join("studies"),&library,"Environment fixture","")?;
+        let venv=project.workspace().join(".venv");fs::create_dir(&venv)?;
+        fs::write(venv.join("pyvenv.cfg"),b"home = /home/private/FORBIDDEN\nversion = 3.12.7\n")?;
+        let w=StudyWorkspaceToolReview::prepare(&project,"fixture",&BTreeSet::from(["read_workspace_file".into(),"list_workspace".into()]))?.approve(true,|_|Ok(false))?;
+        let p=StudyToolReview::prepare_scope_only(&project,"fixture")?.approve(true)?;
+        let lease=Arc::new(ResearchSessionLease::with_workspace(None,Some(p),Some(w))?);
+        assert_eq!(lease.environment_workspace_root()?,Some(project.workspace()));
+        let snapshot=project.snapshot()?;
+        let group=Uuid::parse_str(&snapshot.id)?;let task=Uuid::new_v4();
+        let mut manager=EnvManager::new(EnvScope::new(group,task,Uuid::new_v4()));
+        manager.register(SourceKind::Clock,DisplayMode::Continuous)?;
+        manager.register(SourceKind::Usage,DisplayMode::Delta)?;
+        let platform=PlatformRefresh::new(true);
+        for (k,m) in platform.kinds(){manager.register(k,m)?;}
+        let env=HostEnvironment{root:project.root().into(),project_revision:snapshot.generation,
+            group,task,scheduled:false,files:false,peers:false,literature:false,
+            lease:Some(Arc::downgrade(&lease)),reference_refresh:ReferenceRefresh::disabled(),platform:Some(platform),
+            inner:Arc::new(Mutex::new(Sources{manager,peer_revision:None,file_sequence:0,limited:false,cleanup_paths:Default::default()}))};
+        let deadline=Instant::now()+Duration::from_secs(15);
+        let mut measured=false;let mut python=false;
+        while Instant::now()<deadline{
+            let delivery=env.prepare(&SessionUsageSnapshot::default())?;
+            assert!(delivery.data.len()<=36*1024);
+            assert!(!delivery.data.contains("FORBIDDEN")&&!delivery.data.contains(root.to_string_lossy().as_ref()));
+            let v:serde_json::Value=serde_json::from_str(&delivery.data)?;
+            for row in v["entries"].as_array().unwrap(){
+                if row["source"]=="resources"{
+                    if let Some(total)=row["disk"]["total_bytes"].as_u64(){assert!(total>0);measured=true;}
+                }
+                if row["source"]=="python_environment"&&row.to_string().contains("3.12.7"){
+                    assert!(row.to_string().contains(".venv"));python=true;
+                }
+            }
+            (delivery.acknowledge)();
+            if measured&&python{break}
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        assert!(measured,"workspace volume sampling did not arrive");
+        assert!(python,"actual reviewed venv metadata did not arrive");
+        assert!(venv.join("pyvenv.cfg").exists());lease.revoke()?;
+        assert!(env.prepare(&SessionUsageSnapshot::default()).is_err());Ok(())
     }
 }

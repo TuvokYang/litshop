@@ -24,6 +24,8 @@ pub struct AgentProfileRow {
     pub transport:ResearchTransport,
     pub tool_count:usize,
     pub policies:ApprovalPolicies,
+    pub require_os_isolation:bool,
+    pub os_isolation_available:bool,
 }
 
 /// Keeps provider/model observations distinct from declared configuration.
@@ -44,6 +46,8 @@ pub fn profile_rows(registry:&AgentRegistry)->anyhow::Result<Vec<AgentProfileRow
         transport:profile.research_transport,
         tool_count:profile.tool_ceiling().len(),
         policies:profile.approval_policies,
+        require_os_isolation:profile.require_os_isolation,
+        os_isolation_available:crate::agent_profiles::AgentProfile::os_isolation_available(),
     }).collect())
 }
 

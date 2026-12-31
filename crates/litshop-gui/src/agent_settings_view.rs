@@ -435,6 +435,10 @@ impl AgentWindow{
                 .child(row("agent.settings.workspace",status_chip(if self.form.cwd.read(_cx).value().is_empty(){"agent.settings.temp"}else{"agent.settings.fixed"}),compact))))
             .child(section("agent.settings.security","shield",div().flex().flex_col()
                 .child(row("agent.settings.launch-consent",status_chip("agent.settings.confirm"),compact))
+                .child(row("agent.settings.require-os-isolation",onoff("agent-settings-require-isolation",self.form.require_os_isolation).on_click(_cx.listener(|this,_,_,cx|{
+                    this.form.require_os_isolation=!this.form.require_os_isolation;cx.notify();
+                })),compact))
+                .child(div().px_3().py_2().child(muted(i18n::text(if self.form.require_os_isolation{"agent.settings.strict-unavailable"}else{"agent.settings.trusted-unconfined"}))))
                 .child(row("agent.catalog.auth-home",onoff("agent-settings-auth-home",self.form.persistent_auth_home).on_click(_cx.listener(|this,_,_,cx|{
                     this.form.persistent_auth_home=!this.form.persistent_auth_home;cx.notify();
                 })),compact))

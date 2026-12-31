@@ -184,9 +184,11 @@ impl MainCoordinatorSession{
             })?)?)
         }else{None};
         let p=project.clone();let snap=snapshot.clone();let role=binding.clone();let saved=profile.clone();let reg=registry.clone();let alive=live.clone();
-        let setup=AcpSessionSetup::new(native,Some(prompt))?.for_project(&snapshot.id,snapshot.generation)?
-            .with_session_authority_guard(move||alive.load(Ordering::Acquire)&&p.is_agent_binding_current(&snap.id,snap.generation,&role)
+        let authority:litshop_plugins::acp::OwnedTurnGuard=Arc::new(move||alive.load(Ordering::Acquire)&&p.is_agent_binding_current(&snap.id,snap.generation,&role)
                 &&AgentRegistry::load(&reg).is_ok_and(|r|r.profiles.iter().any(|v|v==&saved)));
+        let setup_authority=authority.clone();
+        let setup=AcpSessionSetup::new(native,Some(prompt))?.for_project(&snapshot.id,snapshot.generation)?
+            .with_session_authority_guard(move||setup_authority());
         let (id,launch)=AgentRegistry::with_reviewed_profiles(&registry,std::slice::from_ref(&profile),||{
             store.reserve_main_coordinator(&project,review,true,&||live.load(Ordering::Acquire))
         })?;
@@ -197,6 +199,14 @@ impl MainCoordinatorSession{
             // No provider exists on a synchronous prelaunch refusal.
             if sessions.status(&this.id).is_none(){store.close_main_coordinator(&this.project,&this.snapshot,sessions,&||true)?;}
             return Err(e)
+        }
+        // No additional workspace or library grant. Do not strand a real
+        // reserved actor if an optional environment projection cannot bind.
+        if selection.metadata{
+            let scope=litshop_plugins::turn_transcript::TranscriptScope{project_id:Some(this.snapshot.id.clone()),project_revision:Some(this.snapshot.generation),task_id:None,task_attempt_id:None};
+            if crate::environment_sources::bind_coordinator_environment(sessions,&this.id,&scope,authority).is_err(){
+                eprintln!("Coordinator host environment unavailable");
+            }
         }
         Ok(this)
     }
@@ -354,7 +364,14 @@ for line in sys.stdin:
         assert 'sole main Coordinator' in p['systemPrompt']['content'][0]['text']
         r={'sessionId':session}
     elif m=='session/prompt':
-        t=p['_meta'][ext]['turnId'];prompt=p['prompt'][0]['text']
+        t=p['_meta'][ext]['turnId'];prompt=p['prompt'][-1]['text']
+        # The separately reviewed coordinator receives coarse observations as
+        # an extra untrusted block; approved task text remains its own block.
+        env=[json.loads(b['text'].split('\n',1)[1]) for b in p['prompt'][:-1] if b.get('type')=='text' and b['text'].startswith('Litshop host environment (')]
+        assert env, 'coordinator environment not bound'
+        entries=[e for frame in env for e in frame['entries']]
+        assert any(e['source']=='resources' for e in entries)
+        assert all(e['source']!='cleanup_advice' and (e['source']!='resources' or e.get('disk') is None) for e in entries)
         if prompt=='Direct question':
             reply='Direct answer without child'
         elif prompt=='Organize research':

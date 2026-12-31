@@ -122,6 +122,19 @@ fn validate_chunk_size(chunk: usize) -> Result<()> {
 /// output are excluded. Explicit review is still required: no name filter
 /// can find credentials embedded in arbitrary source or data.
 pub fn validate_workspace_snapshot_path(path: &str) -> Result<()> {
+    ensure!(!is_root_temporary_path(path),"ephemeral workspace root is excluded");
+    validate_workspace_snapshot_path_for_read(path)
+}
+/// The designated temporary directory is the FIRST workspace-relative
+/// component only. A user's nested project source directory foo/tmp stays.
+pub fn is_root_temporary_path(path: &str) -> bool {
+    if path.len()>1024{return false;}
+    path.split('/').next().is_some_and(|v|folded(v).trim_end_matches([' ','.'])=="tmp")
+}
+/// Compatibility verifier for already published manifests/archives. Older V1
+/// data may contain workspace/tmp; verify its original digest but never
+/// materialize these entries. All new writes use the strict validator above.
+pub fn validate_workspace_snapshot_path_for_read(path: &str) -> Result<()> {
     directory::valid_relative(path)?;
     ensure!(
         path.len() <= 1024 && path.split('/').count() <= 32,
@@ -238,7 +251,7 @@ fn validate_paths(dirs: &[String], files: &[String]) -> Result<()> {
     let mut folded_names = BTreeSet::new();
     let mut seen_dirs = BTreeSet::new();
     let check = |p: &str, last: &str, names: &mut BTreeSet<String>| -> Result<()> {
-        validate_workspace_snapshot_path(p)?;
+        validate_workspace_snapshot_path_for_read(p)?;
         ensure!(
             last < p && names.insert(folded(p)),
             "duplicate, case-fold collision or unsorted workspace path"
@@ -723,6 +736,9 @@ fn publish(
         "explicit approval of exact workspace snapshot/network publication required"
     );
     prepared.manifest.validate()?;
+    ensure!(!prepared.manifest.directories.iter().any(|p|is_root_temporary_path(p))
+        &&!prepared.manifest.files.iter().any(|f|is_root_temporary_path(&f.relative_path)),
+        "ephemeral workspace root cannot be published");
     let workspace = prepared.manifest.workspace_id;
     let rev = prepared.manifest.revision_id;
     if let Some(expected) = expected {
@@ -879,12 +895,14 @@ impl StagedWorkspaceRestore {
 // The stage directory itself is never exposed before retention approval.
 // Directory aliases already fail create_dir/create_new during reception.
 fn verify_staged_tree(root: &Path, m: &WorkspaceSnapshotManifest) -> Result<()> {
-    let dirs: BTreeSet<_> = m.directories.iter().map(String::as_str).collect();
+    let dirs: BTreeSet<_> = m.directories.iter().filter(|p|!is_root_temporary_path(p)).map(String::as_str).collect();
     let files: BTreeMap<_, _> = m
         .files
         .iter()
+        .filter(|f|!is_root_temporary_path(&f.relative_path))
         .map(|f| (f.relative_path.as_str(), f))
         .collect();
+    let mut fresh_tmp=false;
     let mut seen_dirs = BTreeSet::new();
     let mut seen_files = BTreeSet::new();
     let mut pending = vec![(String::new(), root.to_path_buf())];
@@ -907,6 +925,14 @@ fn verify_staged_tree(root: &Path, m: &WorkspaceSnapshotManifest) -> Result<()> 
             };
             let meta = fs::symlink_metadata(item.path())?;
             ensure!(!is_link(&meta), "staged workspace link/reparse point");
+            if is_root_temporary_path(&rel) {
+                ensure!(!fresh_tmp&&rel=="tmp"&&meta.is_dir()
+                    &&fs::read_dir(item.path())?.next().is_none(),"invalid fresh workspace temporary directory");
+                #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;
+                    ensure!(meta.permissions().mode()&0o777==0o700,"workspace temporary directory not private");}
+                fresh_tmp=true;
+                continue;
+            }
             if meta.is_dir() {
                 ensure!(
                     dirs.contains(rel.as_str()) && seen_dirs.insert(rel.clone()),
@@ -941,7 +967,7 @@ fn verify_staged_tree(root: &Path, m: &WorkspaceSnapshotManifest) -> Result<()> 
         }
     }
     ensure!(
-        seen_dirs.len() == dirs.len() && seen_files.len() == files.len(),
+        fresh_tmp && seen_dirs.len() == dirs.len() && seen_files.len() == files.len(),
         "staged workspace inventory incomplete"
     );
     Ok(())
@@ -987,6 +1013,8 @@ fn restore(
         .tempdir()?;
     for dir in &m.directories {
         check(WorkspaceTransferPhase::DownloadFiles)?;
+        // Legacy tmp entries are digest-verified but never materialized.
+        if is_root_temporary_path(dir){continue;}
         // Do not accept already-existing names (including OS aliases).
         fs::create_dir(directory.path().join(dir))?;
     }
@@ -1003,6 +1031,7 @@ fn restore(
         remote,
         &m,
         |path| {
+            if is_root_temporary_path(path){return Ok(Box::new(std::io::sink()));}
             Ok(Box::new(SyncFile(
                 OpenOptions::new()
                     .create_new(true)
@@ -1014,6 +1043,9 @@ fn restore(
         check,
     )?;
     check(WorkspaceTransferPhase::VerifyStage)?;
+    let mut fresh=fs::DirBuilder::new();
+    #[cfg(unix)]{use std::os::unix::fs::DirBuilderExt;fresh.mode(0o700);}
+    fresh.create(directory.path().join("tmp"))?;
     verify_staged_tree(directory.path(), &m)?;
     check(WorkspaceTransferPhase::VerifyStage)?;
     Ok(StagedWorkspaceRestore {
