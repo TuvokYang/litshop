@@ -24,7 +24,7 @@ pub(super) fn role_key(role: StudyAgentRole) -> &'static str {
 /// grants a role or changes whether a selected profile can dispatch work.
 pub(super) fn profile_role_icon_name(role:litshop_plugins::agent_profiles::AgentRoleKind)->&'static str {
     use litshop_plugins::agent_profiles::AgentRoleKind::*;
-    match role {Coordinator=>"agent-coordinator",Executor=>"agent-executor",Verifier=>"agent-verifier",Writer=>"agent-writer",Reviewer=>"agent-reviewer"}
+    match role {Coordinator=>"agent-coordinator",Executor=>"agent-executor",Verifier=>"agent-verifier",Writer=>"agent-writer",Reviewer=>"agent-reviewer",Translator=>"agent-translator",Assistant=>"agent-assistant"}
 }
 pub(super) fn role_icon_name(role:StudyAgentRole)->&'static str{
     role.profile_role().map(profile_role_icon_name).unwrap_or("agent")
@@ -760,9 +760,9 @@ mod eligibility_tests{
         disabled.enabled=false;
         let reviewer=AgentProfile::new("All roles".into(),dir.path().join("reviewer")).unwrap();
         let mut verifier=AgentProfile::new("Only verifier".into(),dir.path().join("verifier")).unwrap();
-        for role in AgentRoles::ALL{verifier.roles.set(role,role==AgentRoleKind::Verifier);}
+        for role in AgentRoles::RESEARCH{verifier.roles.set(role,role==AgentRoleKind::Verifier);}
         let mut writer=AgentProfile::new("Only writer".into(),dir.path().join("writer")).unwrap();
-        for role in AgentRoles::ALL{writer.roles.set(role,role==AgentRoleKind::Writer);}
+        for role in AgentRoles::RESEARCH{writer.roles.set(role,role==AgentRoleKind::Writer);}
         let mut registry=AgentRegistry::default();registry.profiles.extend([coordinator.clone(),executor.clone(),disabled.clone(),reviewer.clone(),verifier.clone(),writer.clone()]);
         assert!(eligible_profiles(&registry,None).is_empty());
         assert_eq!(eligible_profiles(&registry,Some(StudyAgentRole::Coordinator)),vec![coordinator.clone(),reviewer.clone()]);

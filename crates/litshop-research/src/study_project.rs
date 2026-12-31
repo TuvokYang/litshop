@@ -1766,7 +1766,7 @@ mod tests {
         let legacy=snapshot.agent_bindings[0].clone();
         assert!(legacy.role.allows_profile(&profile));
         assert_eq!(StudyAgentRole::SELECTABLE,[StudyAgentRole::Coordinator,StudyAgentRole::Executor,StudyAgentRole::Verifier,StudyAgentRole::Writer,StudyAgentRole::Reviewer]);
-        profile.roles=AgentRoles{coordinator:false,executor:false,verifier:false,writer:false,reviewer:true};
+        profile.roles=AgentRoles{coordinator:false,executor:false,verifier:false,writer:false,reviewer:true,translator:false,assistant:false};
         assert!(!StudyAgentRole::Verifier.allows_profile(&profile)&&StudyAgentRole::Reviewer.allows_profile(&profile));
         assert!(!StudyAgentRole::Writer.allows_profile(&profile));
         profile.roles.verifier=true;profile.roles.reviewer=false;

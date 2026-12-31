@@ -67,7 +67,7 @@ fn native_owner_read_role_review_deny_approve_and_stale_view()->Result<()>{
     let rows=read.list_agent_settings_profiles()?;
     assert_eq!(rows.profiles.len(),1);let row=&rows.profiles[0];
     assert_eq!(row.id,profile.id);assert_eq!(row.revision,1);assert_eq!(row.context_budget,Some(128000));
-    assert_eq!(row.roles.len(),5);assert!(row.declared_provider.is_none());
+    assert_eq!(row.roles.len(),7);assert!(row.declared_provider.is_none());
     assert_eq!(row.model.as_deref(),Some("gpt-5.2-codex"));assert_eq!(row.thinking.as_deref(),Some("high"));
     assert_eq!(row.connection.as_ref().unwrap().environment_ref_count,1);
     assert_eq!(row.prompt.as_ref().unwrap().template,"verify");

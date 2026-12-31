@@ -662,6 +662,7 @@ pub(super) struct AgentWindow{
     global_extensions:settings_extensions::GlobalExtensions,
     tools_group_open:Option<litshop_plugins::agent_profiles::PermissionClass>,
     profile_search:Entity<InputState>,
+    profile_list_viewport:settings_view::ProfileListViewport,
     _profile_search_subscription:gpui::Subscription,
     profile_probes:BTreeMap<String,ProfileProbe>,
     settings_notice:Option<String>,
@@ -710,8 +711,8 @@ impl AgentWindow{
     fn new(floating:bool,source:String,library_root:PathBuf,explicit_settings:bool,window:&mut Window,cx:&mut Context<Self>)->Self{
         let form=ProfileForm::new(window,cx);
         let profile_search=input_hint(window,cx,1,"",i18n::text("agent.settings.search"));
-        let profile_search_subscription=cx.subscribe(&profile_search,|_,_,event,cx|{
-            if matches!(event,gpui_component::input::InputEvent::Change){cx.notify();}
+        let profile_search_subscription=cx.subscribe(&profile_search,|this,_,event,cx|{
+            if matches!(event,gpui_component::input::InputEvent::Change){this.profile_list_viewport.reset();cx.notify();}
         });
         let initial_id=litshop_plugins::acp_sessions::new_conversation_id();
         let conversation=Conversation::new(initial_id.clone(),&source,window,cx);
@@ -731,7 +732,7 @@ impl AgentWindow{
             #[cfg(target_os="linux")] verification:None,
             #[cfg(target_os="linux")] managed_root_form:None,catalog:catalog_ui::CatalogUi::default(),chat_filing:Default::default(),project_ui:study_project_ui::ProjectUi::entry(!explicit_settings),scheduler_ui:study_scheduler_ui::SchedulerUi::with_result_guard(scheduler_guard),registry,registry_error,pending_delete:None,
             conversations:BTreeMap::from([(initial_id.clone(),conversation)]),active:initial_id,
-            config_open:explicit_settings,add_profile_dialog:false,add_receipt:None,add_committed:false,add_close_pending:false,form,settings_page:SettingsPage::Connection,settings_category:SettingsCategory::Models,profile_expanded:false,settings_owner:None,global_extensions:Default::default(),tools_group_open:None,profile_search,_profile_search_subscription:profile_search_subscription,profile_probes:BTreeMap::new(),settings_notice:None,floating,embedded:false,caption_minimizable:!floating,sidebar_collapsed:false,error:None,review:None,launch_review_job:None,auth_tx,auth_rx,auth_pending:VecDeque::new(),closing:Arc::new(AtomicBool::new(false)),reviewed_history:None,test_review:false,test_return:None,closing_conversations:BTreeSet::new()};
+            config_open:explicit_settings,add_profile_dialog:false,add_receipt:None,add_committed:false,add_close_pending:false,form,settings_page:SettingsPage::Connection,settings_category:SettingsCategory::Models,profile_expanded:false,settings_owner:None,global_extensions:Default::default(),tools_group_open:None,profile_search,profile_list_viewport:Default::default(),_profile_search_subscription:profile_search_subscription,profile_probes:BTreeMap::new(),settings_notice:None,floating,embedded:false,caption_minimizable:!floating,sidebar_collapsed:false,error:None,review:None,launch_review_job:None,auth_tx,auth_rx,auth_pending:VecDeque::new(),closing:Arc::new(AtomicBool::new(false)),reviewed_history:None,test_review:false,test_return:None,closing_conversations:BTreeSet::new()};
         this.catalog.opened();
         {
             cx.observe_global::<ProfileRegistryChanged>(|this,cx|{
@@ -869,7 +870,7 @@ impl AgentWindow{
         let old=self.form.edit.as_ref().map(|(id,_)|id.clone());
         self.reload()?;self.clear_review();self.reset_profile_form(old.as_deref(),window,cx);
         self.profile_expanded=false;self.settings_notice=None;
-        self.settings_category=page;self.global_extensions.clear();
+        self.settings_category=page;self.profile_list_viewport.reset();self.global_extensions.clear();
         if page.module().is_some(){self.load_global_extensions(cx);}
         if page==SettingsCategory::Mcp{
             // Only the same exact Workbench owns this inbound MCP state. The
@@ -2535,7 +2536,7 @@ impl Render for AgentWindow{
             .child(div().flex_1()));
         let body=if project_visible{self.render_study_projects(window,cx)}else if self.config_open&&self.catalog.has_dialog(){self.render_catalog_dialog(cx)}
                  else if self.add_profile_dialog{self.render_add_agent_picker(cx)}
-                 else if self.config_open{self.render_config(f32::from(window.viewport_size().width)<760.,cx)}else{
+                 else if self.config_open{self.render_config(f32::from(window.viewport_size().width)<760.,window,cx)}else{
                      #[cfg(target_os="linux")] {if self.managed_root_form.is_some(){self.render_managed_root(cx)}else if self.verification.is_some(){self.render_verification(cx)}else{self.render_chat(window,cx)}}
                      #[cfg(not(target_os="linux"))] {self.render_chat(window,cx)}
                  };

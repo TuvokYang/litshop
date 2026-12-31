@@ -10060,6 +10060,8 @@
     "full": "研究代理",
     "compact": "代理"
   },
+  "agent.role.translator": {"compact":"翻译","full":"翻译（一次性）"},
+  "agent.role.assistant": {"compact":"助手","full":"助手（持续）"},
   "study.agent.writer": {"compact": "写作", "full": "写作者"},
   "agent.settings.roles": {"compact": "角色", "full": "角色"},
   "study.agent.coordinator": {

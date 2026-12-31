@@ -10060,6 +10060,8 @@
     "full": "Study Agents",
     "compact": "Agents"
   },
+  "agent.role.translator": {"compact":"Translator","full":"Translator (one-shot)"},
+  "agent.role.assistant": {"compact":"Assistant","full":"Assistant (persistent)"},
   "study.agent.writer": {"compact": "Writer", "full": "Writer"},
   "agent.settings.roles": {"compact": "Roles", "full": "Roles"},
   "study.agent.coordinator": {

@@ -33,9 +33,18 @@ fn template_key(t:ResearchTemplate)->&'static str{match t{
     ResearchTemplate::Verify=>"agent.settings.verify",ResearchTemplate::Synthesis=>"agent.settings.synthesis",ResearchTemplate::Reproduce=>"agent.settings.reproduce"}}
 fn config_label(value:&ConfigValue)->String{match value{
     ConfigValue::Select(s)=>approval_visible(s),ConfigValue::Boolean(b)=>i18n::compact(if *b{"agent.settings.on"}else{"agent.settings.off"}).into()}}
-fn role_label(role:AgentRoleKind)->&'static str{
-    i18n::compact(match role{AgentRoleKind::Coordinator=>"study.agent.coordinator",AgentRoleKind::Executor=>"study.agent.executor",AgentRoleKind::Verifier=>"study.agent.verifier",AgentRoleKind::Writer=>"study.agent.writer",AgentRoleKind::Reviewer=>"study.agent.reviewer"})
+fn profile_role_key(role:AgentRoleKind)->&'static str{
+    match role{
+        AgentRoleKind::Coordinator=>"study.agent.coordinator",
+        AgentRoleKind::Executor=>"study.agent.executor",
+        AgentRoleKind::Verifier=>"study.agent.verifier",
+        AgentRoleKind::Writer=>"study.agent.writer",
+        AgentRoleKind::Reviewer=>"study.agent.reviewer",
+        AgentRoleKind::Translator=>"agent.role.translator",
+        AgentRoleKind::Assistant=>"agent.role.assistant",
+    }
 }
+fn role_label(role:AgentRoleKind)->&'static str{i18n::compact(profile_role_key(role))}
 fn profile_option_display(profile:&AgentProfile,caps:Option<&NegotiatedCapabilities>,category:&str)->String{
     let Some(caps)=caps else{
         use litshop_plugins::agent_settings_projection::{saved_model_choice,saved_thinking_choice};
@@ -51,6 +60,94 @@ fn profile_option_display(profile:&AgentProfile,caps:Option<&NegotiatedCapabilit
     if category=="model"{if let Some(model)=&caps.current_model{return approval_visible(model)}}
     i18n::compact("agent.settings.unsupported").to_owned()
 }
+// The unexpanded catalogue is a whole-row viewport, not a pixel-scrolled
+// stack that can leave half a profile at either edge. Expanded details scroll
+// inside their own complete card; the header and neighbouring rows stay whole.
+const PROFILE_ROW_HEIGHT:f32=70.;
+const PROFILE_LIST_GAP:f32=8.;
+const PROFILE_LIST_PADDING:f32=32.;
+const PROFILE_ADD_HEIGHT:f32=36.;
+const PROFILE_SEARCH_HEIGHT:f32=36.;
+#[derive(Clone,Copy)]
+struct ProfileRange{start:usize,end:usize,expanded:Option<f32>,max_start:usize}
+#[derive(Default)]
+pub(super) struct ProfileListViewport{
+    measured:Option<(f32,f32)>, // window height, actual viewport height
+    start:usize,
+    wheel:f32,
+}
+impl ProfileListViewport{
+    pub(super) fn reset(&mut self){self.start=0;self.wheel=0.;}
+    fn available(&self,window_height:f32)->f32{
+        // Until the first layout, reserve enough for chrome/search.
+        // Shrink immediately on resize; expand only once actual bounds exist.
+        self.measured.map_or((window_height-120.).max(0.),|(h,available)|{
+            (available+(window_height-h).min(0.)).max(0.)
+        })
+    }
+    fn measure(&mut self,window_height:f32,available:f32)->bool{
+        let next=(window_height.floor(),available.floor());
+        if self.measured==Some(next){return false;}
+        self.measured=Some(next);true
+    }
+    fn range(&self,available:f32,profiles:usize,add:bool,active:Option<usize>)->ProfileRange{
+        let height=(available-PROFILE_LIST_PADDING).max(0.);
+        let total=profiles+if add{1}else{0};
+        let row_height=|idx:usize|if add&&idx==profiles{PROFILE_ADD_HEIGHT}else{PROFILE_ROW_HEIGHT};
+        let mut max_start=total;
+        let mut used=0.;
+        // Last row may be the shorter + control. Build the last page from
+        // the end so both the final profile and the + remain independently
+        // reachable without a clipped row or an artificial footer.
+        for idx in (0..total).rev(){
+            let cost=row_height(idx)+if max_start<total{PROFILE_LIST_GAP}else{0.};
+            if used+cost>height{break}
+            used+=cost;max_start=idx;
+        }
+        if max_start==total{return ProfileRange{start:0,end:0,expanded:None,max_start:0};}
+        if let Some(active)=active.filter(|n|*n<profiles){
+            if height<PROFILE_ROW_HEIGHT{return ProfileRange{start:0,end:0,expanded:None,max_start};}
+            // Keep the active card complete, and show at most one adjacent
+            // row when at least ~200px of its detail can remain visible.
+            let adjacent=if active+1<total&&add&&active+1==profiles{Some(active+1)}
+                else if active>0{Some(active-1)}else if active+1<total{Some(active+1)}else{None};
+            let adjacent=adjacent.filter(|i|height>=PROFILE_ROW_HEIGHT+row_height(*i)+PROFILE_LIST_GAP+200.);
+            let start=adjacent.map_or(active,|i|active.min(i));
+            let end=adjacent.map_or(active+1,|i|active.max(i)+1);
+            let detail=height-adjacent.map_or(0.,|i|row_height(i)+PROFILE_LIST_GAP);
+            return ProfileRange{start,end,expanded:Some(detail),max_start};
+        }
+        // Extremely constrained panels can still accept the shorter +; do
+        // not strand this action behind an invisible clipped model row.
+        if add&&height<PROFILE_ROW_HEIGHT{
+            return ProfileRange{start:profiles,end:total,expanded:None,max_start};
+        }
+        let start=self.start.min(max_start);
+        let mut end=start;let mut used=0.;
+        for idx in start..total{
+            let cost=row_height(idx)+if idx>start{PROFILE_LIST_GAP}else{0.};
+            if used+cost>height{break}
+            used+=cost;end=idx+1;
+        }
+        ProfileRange{start,end,expanded:None,max_start}
+    }
+    fn scroll(&mut self,delta:f32,max:usize,start:usize)->bool{
+        if !delta.is_finite()||delta==0.{return false;}
+        if self.wheel.signum()!=delta.signum(){self.wheel=0.;}
+        self.wheel+=delta;
+        let n=(self.wheel/24.).trunc() as isize;
+        if n==0{return false;}
+        self.wheel-=n as f32*24.;
+        let next=start.saturating_add_signed(n).min(max);
+        self.start=next;
+        if next==0||next==max{self.wheel=0.;}
+        next!=start
+    }
+}
+struct ProfileListDrag;
+struct ProfileListDragView;
+impl Render for ProfileListDragView{fn render(&mut self,_:&mut Window,_:&mut Context<Self>)->impl IntoElement{div()}}
+
 impl AgentWindow{
     fn current_probe(&self)->Option<&ProfileProbe>{
         let (id,revision)=self.form.edit.as_ref()?;
@@ -64,7 +161,7 @@ impl AgentWindow{
             _=>"agent.settings.not-tested",
         }
     }
-    pub(super) fn render_config(&self,compact:bool,cx:&mut Context<Self>)->Div{
+    pub(super) fn render_config(&self,compact:bool,window:&Window,cx:&mut Context<Self>)->Div{
         if let Some((id,rev,busy))=self.pending_delete.as_ref(){
             let id=id.clone();let rev=*rev;let busy=*busy;
             let name=self.registry.profiles.iter().find(|p|p.id==id&&p.revision==rev).map(|p|approval_visible(&p.name)).unwrap_or_default();
@@ -83,17 +180,17 @@ impl AgentWindow{
         let is_compact=compact||self.floating;
         let category=self.settings_category;
         let navigation=div().w(px(if is_compact{128.}else{146.})).flex_shrink_0().min_h_0().flex().flex_col()
-            .bg(rgb(ds::SIDEBAR)).border_r_1().border_color(rgb(ds::LINE)).py_2().px_1().gap_1()
+            .bg(rgb(ds::SIDEBAR)).border_r_1().border_color(rgb(ds::LINE)).py_4().px_2().gap_1()
             .children(SettingsCategory::ALL.into_iter().enumerate().map(|(i,page)|{
                 let active=category==page;
-                div().id(("agent-settings-category",i)).tab_index(0).w_full().h(px(36.)).px_3()
+                div().id(("agent-settings-category",i)).tab_index(0).w_full().h(px(PROFILE_SEARCH_HEIGHT)).px_3()
                     .flex().items_center().gap_2().rounded_sm().cursor_pointer()
                     .when(active,|d|d.bg(rgb(ds::SELECTED))).hover(|d|d.bg(rgb(ds::HOVER)))
                     .child(div().min_w_0().text_sm().child(i18n::compact(page.key())))
                     .on_click(cx.listener(move|this,_,window,cx|{let result=this.select_settings_category(page,window,cx);this.report(result,cx);}))
             }));
         let body=match category{
-            SettingsCategory::Models|SettingsCategory::Rules=>self.render_profile_list(category==SettingsCategory::Rules,is_compact,cx),
+            SettingsCategory::Models|SettingsCategory::Rules=>self.render_profile_list(category==SettingsCategory::Rules,is_compact,window,cx),
             SettingsCategory::Mcp=>self.render_mcp_category(cx),
             SettingsCategory::Skills|SettingsCategory::Workflows=>self.render_global_extensions(cx),
         };
@@ -101,56 +198,115 @@ impl AgentWindow{
             .child(div().flex_1().min_w_0().min_h_0().flex().flex_col().child(body))
     }
 
-    fn render_profile_list(&self,rules_only:bool,compact:bool,cx:&mut Context<Self>)->Div{
+    fn render_profile_list(&self,rules_only:bool,compact:bool,window:&Window,cx:&mut Context<Self>)->Div{
         let search=self.profile_search.read(cx).value().trim().to_lowercase();
         let edited=self.form.edit.as_ref().map(|(id,_)|id.clone());
         let draft=self.profile_expanded&&edited.is_none()&&!self.form.empty(cx);
-        let mut rows=div().id("agent-settings-profiles").flex_1().min_h_0().min_w_0().overflow_y_scroll().px_3().py_2().flex().flex_col().gap_2();
-        if let Some(error)=&self.registry_error{rows=rows.child(div().text_sm().text_color(rgb(ds::DANGER)).child(error.clone()));}
-        let mut visible=0usize;
-        for (i,profile) in self.registry.profiles.iter().enumerate(){
+        let profiles=self.registry.profiles.iter().enumerate().filter(|(_,profile)|{
             let active=self.profile_expanded&&edited.as_ref()==Some(&profile.id);
-            if !active&&!search.is_empty()&&!profile.name.to_lowercase().contains(&search){continue;}
-            visible+=1;
+            active||search.is_empty()||profile.name.to_lowercase().contains(&search)
+        }).collect::<Vec<_>>();
+        let profile_count=profiles.len()+if draft{1}else{0};
+        let add=!rules_only;let total=profile_count+if add{1}else{0};
+        let active_index=if draft{Some(profiles.len())}else if self.profile_expanded{
+            profiles.iter().position(|(_,p)|edited.as_ref()==Some(&p.id))
+        }else{None};
+        let window_h=f32::from(window.viewport_size().height);
+        let available=self.profile_list_viewport.available(window_h);
+        let ProfileRange{start,end,expanded:expanded_height,max_start:max}=self.profile_list_viewport.range(available,profile_count,add,active_index);
+        let mut rows=div().id("agent-settings-profiles").size_full().min_h_0().min_w_0().px_4().py_4().flex().flex_col().gap_2().overflow_hidden();
+        for (position,(i,profile)) in profiles.iter().copied().enumerate().skip(start).take(end-start){
+            let active=active_index==Some(position);
             let id=profile.id.clone();
             let role_labels=AgentRoles::ALL.into_iter().filter(|role|profile.roles.allows(*role)).map(role_label).collect::<Vec<_>>().join(" / ");
             let caps=self.profile_probes.get(&profile.id).filter(|p|p.revision==profile.revision).and_then(|p|p.capabilities.as_deref());
             let model=profile_option_display(profile,caps,"model");
             let thinking=profile_option_display(profile,caps,"thought_level");
-            let mut card=div().flex_shrink_0().min_w_0().flex().flex_col().border_1().border_color(rgb(ds::LINE)).rounded_md().bg(rgb(ds::SURFACE));
-            card=card.child(div().id(("agent-profile-select",i)).tab_index(0).w_full().min_h(px(68.)).px_3().py_2().flex().items_center().gap_2().cursor_pointer()
+            let tip=format!("{}\n{}\n{}: {}\n{}: {}",approval_visible(&profile.name),role_labels,i18n::compact("agent.settings.model"),model,i18n::compact("agent.settings.thinking"),thinking);
+            let mut card=div().flex_shrink_0().min_w_0().min_h_0().flex().flex_col().overflow_hidden().rounded_md().bg(rgb(ds::SURFACE))
+                .h(px(if active{expanded_height.unwrap_or(PROFILE_ROW_HEIGHT)}else{PROFILE_ROW_HEIGHT}));
+            card=card.child(div().id(("agent-profile-select",i)).tab_index(0).w_full().h(px(PROFILE_ROW_HEIGHT)).flex_shrink_0().px_3().py_1().flex().items_center().gap_2().cursor_pointer()
                 .hover(|s|s.bg(rgb(ds::HOVER)))
+                .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
                 .child(ds::icon(if active{"chevron-down"}else{"chevron-right"},ds::MUTED,14.))
-                .child(div().flex_1().min_w_0().flex().flex_col().gap_1()
-                    .child(div().flex().items_center().gap_2().child(div().text_sm().min_w_0().truncate().child(approval_visible(&profile.name)))
+                .child(div().flex_1().min_w_0().h(px(54.)).flex().flex_col().justify_center()
+                    .child(div().h(px(18.)).flex_shrink_0().flex().items_center().gap_2().child(div().text_sm().min_w_0().truncate().child(approval_visible(&profile.name)))
                         .children((!profile.enabled).then(||muted(i18n::compact("agent.settings.off")))))
-                    .child(div().text_xs().text_color(rgb(ds::MUTED)).child(if role_labels.is_empty(){i18n::compact("agent.settings.none").to_owned()}else{role_labels}))
-                    .child(div().flex().flex_wrap().gap_2().text_xs().text_color(rgb(ds::MUTED))
-                        .child(format!("{}: {}",i18n::compact("agent.settings.model"),model))
-                        .child(format!("{}: {}",i18n::compact("agent.settings.thinking"),thinking))))
-                .children(caps.map(|c|div().flex().flex_col().items_end().gap_1().text_xs().text_color(rgb(ds::MUTED))
-                    .child(format!("ACP v{}",c.protocol_version))
-                    .child(div().flex().items_center().gap_2().children([
+                    .child(div().h(px(18.)).min_w_0().flex_shrink_0().flex().items_center().truncate().text_xs().text_color(rgb(ds::MUTED)).child(if role_labels.is_empty(){i18n::compact("agent.settings.none").to_owned()}else{role_labels}))
+                    .child(div().h(px(18.)).flex_shrink_0().flex().items_center().min_w_0().gap_2().text_xs().text_color(rgb(ds::MUTED))
+                        .child(div().min_w_0().flex_1().truncate().child(format!("{}: {}",i18n::compact("agent.settings.model"),model)))
+                        .child(div().min_w_0().flex_shrink_0().truncate().max_w(px(120.)).child(format!("{}: {}",i18n::compact("agent.settings.thinking"),thinking)))))
+                .children(caps.map(|c|div().h(px(54.)).flex_shrink_0().flex().flex_col().items_end().justify_start().text_xs().text_color(rgb(ds::MUTED))
+                    .child(div().h(px(18.)).flex_shrink_0().flex().items_center().font_family("monospace").child(format!("ACP v{}",c.protocol_version)))
+                    .child(div().h(px(18.)).flex_shrink_0().flex().items_center().gap_2().children([
                         ("region",c.prompt_capabilities.image),("document",c.prompt_capabilities.embedded_resource),("mic",c.prompt_capabilities.audio),("plug",c.native_research)
                     ].into_iter().filter(|(_,on)|*on).map(|(name,_)|ds::icon(name,ds::MUTED,14.))))))
                 .on_click(cx.listener(move|this,_,window,cx|{let result=this.toggle_settings_profile(id.clone(),window,cx);this.report(result,cx);})));
-            if active{card=card.child(self.render_profile_detail(rules_only,compact,cx));}
+            if active{card=card.child(div().id("agent-profile-expanded-scroll").flex_1().min_h_0().min_w_0().overflow_y_scroll()
+                    .child(self.render_profile_detail(rules_only,compact,cx)));}
             rows=rows.child(card);
         }
-        if draft{rows=rows.child(div().flex_shrink_0().min_w_0().flex().flex_col().border_1().border_color(rgb(ds::LINE)).rounded_md()
-            .child(div().px_3().py_2().text_sm().child(i18n::text("agent.settings.new-profile")))
-            .child(self.render_profile_detail(rules_only,compact,cx)));}
-        if visible==0&&!draft{rows=rows.child(div().px_2().py_3().child(muted(i18n::text(if self.registry.profiles.is_empty(){"agent.picker.empty"}else{"agent.settings.no-matches"}))));}
+        if draft&&start<=profiles.len()&&end>profiles.len(){rows=rows.child(div().flex_shrink_0().min_w_0().min_h_0().flex().flex_col().rounded_md().overflow_hidden()
+            .h(px(expanded_height.unwrap_or(PROFILE_ROW_HEIGHT)))
+            .child(div().h(px(PROFILE_ROW_HEIGHT)).flex_shrink_0().px_3().flex().items_center().text_sm().child(i18n::text("agent.settings.new-profile")))
+            .child(div().id("agent-new-profile-scroll").flex_1().min_h_0().overflow_y_scroll().child(self.render_profile_detail(rules_only,compact,cx))));}
+        if add&&start<=profile_count&&end>profile_count{
+            rows=rows.child(ds::action("agent-profile-new","add",i18n::action("agent.new"),false)
+                .w_full().h(px(PROFILE_ADD_HEIGHT)).flex_shrink_0()
+                .on_click(cx.listener(|this,_,window,cx|{let r=open_agent_add_owned(this.library_root.clone(),window,cx);this.report(r,cx);})));
+        }
+        if total==0{rows=rows.child(div().px_2().py_3().child(muted(i18n::text(if self.registry.profiles.is_empty(){"agent.picker.empty"}else{"agent.settings.no-matches"}))));}
+        let count=end-start;
+        if active_index.is_none()&&max>0&&count>0{
+            rows=rows.on_scroll_wheel(cx.listener(move|this,event:&gpui::ScrollWheelEvent,_,cx|{
+                let delta=-f32::from(event.delta.pixel_delta(px(24.)).y);
+                let current=this.profile_list_viewport.start.min(max);
+                if this.profile_list_viewport.scroll(delta,max,current){cx.notify();}
+                cx.stop_propagation();
+            }));
+        }
+        // A genuine scrollbar rail only when whole folded rows are hidden.
+        // Clicking or dragging the rail selects a whole-row offset.
+        let rail=if active_index.is_none()&&max>0&&count>0{
+            let track=(available-PROFILE_LIST_PADDING).max(0.);
+            let thumb=(track*count as f32/total as f32).max(20.).min(track);
+            let travel=(track-thumb).max(0.);
+            let before=travel*start as f32/max as f32;
+            Some(div().absolute().right_0().top_0().w(px(12.)).h_full().pt_4().pb_4().pr_1().flex_shrink_0()
+                .child(div().id("agent-profile-scrollbar").h(px(track)).w(px(6.)).flex().flex_col().bg(rgb(0xF4F4F4)).rounded_sm()
+                    .child(div().id("agent-profile-scroll-prev").h(px(before)).flex_shrink_0().cursor_pointer()
+                        .on_click(cx.listener(move|this,_,_,cx|{this.profile_list_viewport.start=start.saturating_sub(count);this.profile_list_viewport.wheel=0.;cx.notify();})))
+                    .child(div().h(px(thumb)).flex_shrink_0().rounded_sm().bg(rgb(0xBCBCBC)))
+                    .child(div().id("agent-profile-scroll-next").flex_1().cursor_pointer()
+                        .on_click(cx.listener(move|this,_,_,cx|{this.profile_list_viewport.start=(start+count).min(max);this.profile_list_viewport.wheel=0.;cx.notify();})))
+                    .on_drag(ProfileListDrag,|_,_,_,cx|cx.new(|_|ProfileListDragView))
+                    .on_drag_move(cx.listener(move|this,event:&gpui::DragMoveEvent<ProfileListDrag>,_,cx|{
+                        let y=f32::from(event.event.position.y-event.bounds.top());
+                        if travel>0.{
+                            let next=(((y-thumb/2.)/travel).clamp(0.,1.)*max as f32).round() as usize;
+                            if this.profile_list_viewport.start!=next{this.profile_list_viewport.start=next;this.profile_list_viewport.wheel=0.;cx.notify();}
+                        }
+                    }))))
+        }else{None};
+        let weak=cx.weak_entity();
+        let viewport=div().relative().flex_1().min_h_0().min_w_0().flex().overflow_hidden()
+            .child(div().flex_1().h_full().min_h_0().min_w_0().child(rows))
+            .children(rail)
+            .on_children_prepainted(move|bounds,_,app|{
+                let Some(bounds)=bounds.first()else{return;};
+                let actual=f32::from(bounds.size.height);let weak=weak.clone();
+                app.defer(move|app|{let _=weak.update(app,|this,cx|{
+                    if this.profile_list_viewport.measure(window_h,actual){cx.notify();}
+                });});
+            });
         div().size_full().flex().flex_col().min_w_0().min_h_0()
-            .child(div().flex().items_center().gap_2().px_3().py_2().flex_shrink_0()
-                .child(div().min_w_0().flex_1().child(Input::new(&self.profile_search)))
-                .children((!rules_only).then(||Button::new("agent-secret-manager").small().ghost().label(i18n::compact("secret.manager")).on_click(cx.listener(|this,_,w,cx|{let r=this.open_secret_manager(w,cx);this.report(r,cx);}))))
-            )
+            .child(div().pt_4().px_4().flex_shrink_0()
+                .child(div().h(px(PROFILE_SEARCH_HEIGHT)).min_w_0().flex().items_center().gap_2()
+                    .child(ds::icon("search",ds::MUTED,16.))
+                    .child(div().min_w_0().flex_1().child(Input::new(&self.profile_search).with_size(gpui_component::Size::Medium)))))
             .children(rules_only.then(||div().px_3().text_xs().text_color(rgb(ds::MUTED)).child(i18n::text("agent.settings.profile-rules"))))
-            .child(rows)
-            .children((!rules_only).then(||div().flex_shrink_0().flex().justify_center().px_3().pb_2()
-                .child(ds::action("agent-profile-new","add",i18n::action("agent.new"),false).w_full()
-                    .on_click(cx.listener(|this,_,window,cx|{let r=open_agent_add_owned(this.library_root.clone(),window,cx);this.report(r,cx);})))) )
+            .children(self.registry_error.as_ref().map(|error|div().px_3().text_xs().text_color(rgb(ds::DANGER)).child(error.clone())))
+            .child(viewport)
     }
     fn render_profile_detail(&self,rules_only:bool,is_compact:bool,cx:&mut Context<Self>)->Div{
         let edited=self.form.edit.as_ref().map(|(id,_)|id.clone());
@@ -234,13 +390,17 @@ impl AgentWindow{
                     this.form.enabled=!this.form.enabled;cx.notify();
                 })),compact))
                 .child(row("agent.settings.roles",div().flex().flex_wrap().items_center().gap_2().children(AgentRoles::ALL.into_iter().enumerate().map(|(index,role)|{
-                    let label=match role{AgentRoleKind::Coordinator=>"study.agent.coordinator",AgentRoleKind::Executor=>"study.agent.executor",AgentRoleKind::Verifier=>"study.agent.verifier",AgentRoleKind::Writer=>"study.agent.writer",AgentRoleKind::Reviewer=>"study.agent.reviewer"};
                     let checked=self.form.roles.allows(role);
-                    div().id(("profile-role",index)).tab_index(0).flex().items_center().gap_1().px_1().h(px(28.)).rounded_sm().cursor_pointer().hover(|style|style.bg(rgb(ds::HOVER)))
-                        .child(div().size(px(15.)).border_1().rounded_sm().border_color(rgb(if checked{ds::ACCENT}else{ds::LINE})).bg(rgb(if checked{ds::ACCENT}else{ds::SURFACE}))
+                    // Each role is a single 28px item. Only the outer row may
+                    // wrap; the check, pictogram and text share its centerline.
+                    // Fixed text line metrics keep CJK and Latin labels level.
+                    div().id(("profile-role",index)).tab_index(0).flex_shrink_0().flex().items_center().gap_1().px_1().h(px(28.)).rounded_sm().cursor_pointer().hover(|style|style.bg(rgb(ds::HOVER)))
+                        .child(div().size(px(15.)).flex_shrink_0().border_1().rounded_sm().border_color(rgb(if checked{ds::ACCENT}else{ds::LINE})).bg(rgb(if checked{ds::ACCENT}else{ds::SURFACE}))
                             .flex().items_center().justify_center().children(checked.then(||ds::icon("check",0xFFFFFF,12.))))
-                        .child(ds::icon(super::study_agent_roles_ui::profile_role_icon_name(role),ds::MUTED,22.))
-                        .child(div().text_xs().child(i18n::compact(label)))
+                        .child(div().size(px(22.)).flex_shrink_0().flex().items_center().justify_center()
+                            .child(ds::icon(super::study_agent_roles_ui::profile_role_icon_name(role),ds::MUTED,22.)))
+                        .child(div().h(px(22.)).flex_shrink_0().flex().items_center().whitespace_nowrap().line_height(px(18.)).text_xs().child(role_label(role)))
+                        .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(i18n::text(profile_role_key(role))).build(window,cx))
                         .on_click(cx.listener(move|this,_,_,cx|{let next=!this.form.roles.allows(role);this.form.roles.set(role,next);cx.notify();}))
                 })),compact))
                 .child(row("agent.settings.protocol",div().flex().child(status_chip("agent.settings.stdio")),compact))))
@@ -509,5 +669,59 @@ impl AgentWindow{
             if let Some(caps)=&probe.capabilities{body=body.child(row("agent.settings.protocol",muted(format!("ACP v{}",caps.protocol_version)),compact));}
         }else{body=body.child(div().p_3().child(muted(i18n::text("agent.settings.no-log"))));}
         div().flex().flex_col().gap_3().min_w_0().child(section("agent.settings.test-log","history",body))
+    }
+}
+
+#[cfg(test)]
+mod profile_viewport_tests{
+    use super::*;
+    fn used(range:ProfileRange,profiles:usize,add:bool)->f32{
+        let count=range.end-range.start;
+        PROFILE_LIST_PADDING+(range.start..range.end).map(|i|if add&&i==profiles{PROFILE_ADD_HEIGHT}else{PROFILE_ROW_HEIGHT}).sum::<f32>()
+            +count.saturating_sub(1) as f32*PROFILE_LIST_GAP
+    }
+    #[test]fn collapsed_catalogue_never_allocates_partial_rows_and_add_is_last(){
+        let mut viewport=ProfileListViewport::default();
+        for height in [80.,130.,170.,239.,315.,480.,1000.] {
+            for profiles in [0,1,5,64]{
+                let r=viewport.range(height,profiles,true,None);
+                assert!(r.expanded.is_none()&&r.end<=profiles+1);
+                assert_eq!(r.start,if height-PROFILE_LIST_PADDING<PROFILE_ROW_HEIGHT{profiles}else{0});
+                assert!(used(r,profiles,true)<=height);
+                viewport.start=profiles+1;
+                let last=viewport.range(height,profiles,true,None);
+                assert_eq!(last.end,profiles+1,"+ is reachable at list end");
+                assert!(used(last,profiles,true)<=height);
+                viewport.reset();
+            }
+        }
+        let r=viewport.range(300.,0,true,None);
+        assert_eq!((r.start,r.end),(0,1),"+ available with no profiles");
+        let r=viewport.range(300.,0,false,None);
+        assert_eq!(r.end,0,"Rules has no add");
+    }
+    #[test]fn expansion_preserves_complete_headers_and_uses_remaining_height(){
+        let viewport=ProfileListViewport::default();
+        for active in [0,1,5,63]{
+            for height in [130.,200.,365.,460.]{
+                let r=viewport.range(height,64,true,Some(active));
+                assert!(r.start<=active&&active<r.end);
+                let occupied=used(r,64,true)-PROFILE_ROW_HEIGHT+r.expanded.unwrap();
+                assert_eq!(occupied,height);
+            }
+        }
+    }
+    #[test]fn measurement_shrinks_immediately_and_whole_row_wheel_clamps(){
+        let mut viewport=ProfileListViewport::default();
+        assert!(viewport.measure(560.,440.));
+        assert_eq!(viewport.available(520.),400.);
+        assert_eq!(viewport.available(600.),440.);
+        assert!(!viewport.measure(560.,440.));
+        assert!(!viewport.scroll(12.,10,0));
+        assert!(viewport.scroll(12.,10,0));
+        assert_eq!(viewport.start,1);
+        assert!(viewport.scroll(400.,10,1));
+        assert_eq!(viewport.start,10);
+        assert!(!viewport.scroll(24.,10,10));
     }
 }

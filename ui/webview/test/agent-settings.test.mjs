@@ -1,6 +1,6 @@
 import test from 'node:test';
 import assert from 'node:assert/strict';
-import {settingsModules,decodeAgentSettings,matchSettingsIntent} from '../dist/agent-settings-contract.js';
+import {settingsModules,agentRoles,researchAgentRoles,decodeAgentSettings,matchSettingsIntent} from '../dist/agent-settings-contract.js';
 const caps={editRoles:true,editWorkspacePolicy:true,editResource:true,reviewPending:false,addProfile:true,editProfile:true,deleteProfile:true};
 const snapshot=()=>({version:1,viewId:'owned-view',revision:5,locale:'zh-CN',scope:{projectId:'p',generation:4,workspaceId:'w',taskId:'t',taskRevision:7},capabilities:{...caps},profiles:[{id:'profile',revision:2,name:'Configured profile',enabled:true,roles:['coordinator','executor','verifier','writer','reviewer'],contextBudget:128000,transport:'native',toolCount:4,policies:{edit:'reviewer'}}],resources:[{id:'s-g',revision:1,name:'Evidence',module:'skills',level:'global',selected:true,effective:true,editable:true},{id:'s-w',revision:3,name:'Evidence',module:'skills',level:'workspace',selected:true,effective:false,editable:true},{id:'s-t',revision:7,name:'Evidence',module:'skills',level:'task',selected:false,effective:false,editable:true}],workspacePolicy:[{operation:'read',inside:true,outside:false,insideEditable:true,outsideEditable:false,effectiveInside:false},{operation:'edit',inside:true,outside:false,insideEditable:true,outsideEditable:false,mode:'scoped_auto',allowedModes:['manual','scoped_auto','reviewer'],reviewerAvailable:false},{operation:'execute',inside:true,outside:false,insideEditable:false,outsideEditable:false,effectiveInside:false},{operation:'delete',inside:false,outside:false,insideEditable:false,outsideEditable:false}]});
 const intent=(s,command)=>({version:1,type:'agent.settings.review',viewId:s.viewId,expectedRevision:s.revision,scope:s.scope,requestId:'r-1',command});
@@ -49,4 +49,23 @@ test('owner projection carries bounded display metadata, rules and real module o
   p=>{p.connection.cwd='/Users/private'},p=>{p.prompt.raw='secret'},p=>{p.network.url='secret'},p=>{p.model='/Users/private'},p=>{p.thinking='x\nsecret'},p=>{p.connection.timeoutSeconds=-1},p=>{p.prompt.template='unexpected'},
  ]){const copy=structuredClone(s);mutate(copy.profiles[0]);assert.equal(decodeAgentSettings(copy,true),undefined);}
  const r=s.resources.at(-1);assert.equal(matchSettingsIntent(s,intent(s,{kind:'set_resource',resourceId:r.id,resourceRevision:r.revision,level:r.level,enabled:false}),true),undefined);
+});
+
+test('reader roles are real profile eligibility and never research routing roles',()=>{
+  assert.deepEqual(researchAgentRoles,['coordinator','executor','verifier','writer','reviewer']);
+  assert.deepEqual(agentRoles,[...researchAgentRoles,'translator','assistant']);
+  const s=snapshot();s.profiles[0].roles=[...agentRoles];
+  assert.equal(decodeAgentSettings(s,true),s);
+  for(const role of ['translator','assistant']){
+    const command={kind:'set_role',profileId:'profile',profileRevision:2,role,enabled:false};
+    assert.equal(matchSettingsIntent(s,intent(s,command),true),command);
+    assert.equal(matchSettingsIntent(s,intent(s,{...command,profileRevision:1}),true),undefined);
+    assert.equal(matchSettingsIntent(s,intent(s,{...command,enabled:true}),true),undefined);
+    assert.equal(matchSettingsIntent(s,intent(s,command),false),undefined);
+    // A reader profile flag can never smuggle a sixth research task role.
+    const forged=structuredClone(s);forged.roleBindings=[{id:'binding',revision:1,role,name:'Reader',profileId:'profile',profileRevision:2,preferred:true,available:true}];
+    assert.equal(decodeAgentSettings(forged,true),undefined);
+  }
+  const old=snapshot();assert.equal(decodeAgentSettings(old,true),old);
+  assert.equal(matchSettingsIntent(old,intent(old,{kind:'set_role',profileId:'profile',profileRevision:2,role:'translator',enabled:true}),true)?.role,'translator');
 });

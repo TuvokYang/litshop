@@ -1531,7 +1531,7 @@ mod tests {
         // This fixture must never spawn: every attempted mismatched
         // launch is rejected before any durable claim.
         let mut profile=executable_fixture(tmp.path(),b"#!/bin/sh\nexit 93\n");
-        profile.roles=AgentRoles{coordinator:false,executor:false,verifier:true,writer:false,reviewer:false};
+        profile.roles=AgentRoles{coordinator:false,executor:false,verifier:true,writer:false,reviewer:false,translator:false,assistant:false};
         let registry_path=tmp.path().join("profiles.json");
         let mut registry=AgentRegistry::default();registry.insert(profile).unwrap();registry.save(&registry_path).unwrap();
         let profile=AgentRegistry::load(&registry_path).unwrap().profiles[0].clone();
@@ -2201,7 +2201,7 @@ for line in sys.stdin:
     }
     fn exact_roles(role:StudyAgentRole)->AgentRoles{AgentRoles{
         coordinator:role==StudyAgentRole::Coordinator,executor:role==StudyAgentRole::Executor,
-        verifier:role==StudyAgentRole::Verifier,reviewer:role==StudyAgentRole::Reviewer,writer:role==StudyAgentRole::Writer,
+        verifier:role==StudyAgentRole::Verifier,reviewer:role==StudyAgentRole::Reviewer,writer:role==StudyAgentRole::Writer,translator:false,assistant:false,
     }}
     struct Question{
         review:QuestionReview,answer:mpsc::SyncSender<Option<OwnerAnswer>>,

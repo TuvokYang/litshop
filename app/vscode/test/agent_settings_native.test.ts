@@ -34,6 +34,24 @@ test('native owner panel bridge issues exact reviewed role request, rejects stal
   bridge.dispose();assert.equal(await bridge.receive(intent(snapshot(),cmd,'request-3')),false);
  }finally{await client?.dispose();await rm(f.dir,{recursive:true,force:true})}
 });
+test('native reader role edits keep independent exact profile revision and research roles', {skip:process.platform==='win32'},async()=>{
+ const f=await synthetic('normal');let client:NativeAgentSettingsClient|undefined;
+ try{
+  const seen:string[]=[];
+  client=await NativeAgentSettingsClient.connect(await canonicalAgentSettingsLaunch(f,f.configRoot,true),{confirm:async r=>{assert.equal(r.previous,true);assert.equal(r.enabled,false);seen.push(r.role);return true}});
+  const rows=await client.list(),initial=settingsProjection(rows,rows.settingsSession,true,1,'zh-CN').profiles![0];
+  assert.deepEqual(initial.roles,['coordinator','executor','verifier','writer','reviewer','translator','assistant']);
+  const changed=await client.changeRole(rows,'synthetic',1,'translator',false);
+  assert.equal(changed.applied,true);assert.equal(changed.snapshot!.profiles[0].revision,2n);
+  const second=await client.list(),after=settingsProjection(second,second.settingsSession,true,2,'zh-CN').profiles![0];
+  assert.equal(after.roles.includes('translator'),false);assert.equal(after.roles.includes('assistant'),true);
+  await assert.rejects(client.changeRole(second,'synthetic',1,'assistant',false));
+  const result=await client.changeRole(second,'synthetic',2,'assistant',false);
+  assert.equal(result.applied,true);
+  const final=await client.list(),profile=settingsProjection(final,final.settingsSession,true,3,'zh-CN').profiles![0];
+  assert.deepEqual(profile.roles,['coordinator','executor','verifier','writer','reviewer']);assert.deepEqual(seen,['translator','assistant']);
+ }finally{await client?.dispose();await rm(f.dir,{recursive:true,force:true})}
+});
 test('ordinary connection rejects owner capability and forged native reverse role never asks or approves', {skip:process.platform==='win32'},async()=>{
  const f=await synthetic('forged');let client:NativeAgentSettingsClient|undefined;
  try{
