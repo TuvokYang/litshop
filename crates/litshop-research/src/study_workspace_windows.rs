@@ -1265,12 +1265,41 @@ impl Lease {
         ensure!(reopened.id==expected&&ids(&dir)?==ids(&reopened)?,"workspace/tmp identity changed");
         Ok(Some(expected))
     }
+    fn dependency_observation(&self,path:&RelativePath,entry:Option<&File>)
+        ->Result<litshop_sync::workspace_webdav::WorkspaceDependencyLink>{
+        use litshop_sync::workspace_webdav::{WorkspaceDependencyLink as Link,DependencyLinkIssue as Issue};
+        let raw_path=path.as_str().to_owned();
+        let Some(entry)=entry else{return Ok(Link::unresolved(raw_path,Issue::UnsafeEntry));};
+        let tag:FILE_ATTRIBUTE_TAG_INFO=query(entry,FileAttributeTagInfo)?;
+        let standard:FILE_STANDARD_INFO=query(entry,FileStandardInfo)?;
+        if tag.FileAttributes&FILE_ATTRIBUTE_REPARSE_POINT!=0||tag.ReparseTag!=0{
+            // No Windows reparse target resolution until secure platform
+            // metadata support. Preserve an explicit repair record.
+            return Ok(Link::unresolved(raw_path,Issue::OutsideOrUnavailable))
+        }
+        if !standard.Directory&&standard.NumberOfLinks>1{return Ok(Link::unresolved(raw_path,Issue::HardLinked))}
+        ensure!(checked_file(entry).is_err()&&private_directory(entry).is_err(),"dependency entry is now ordinary");
+        Ok(Link::unresolved(raw_path,Issue::UnsafeEntry))
+    }
+    pub(super) fn inspect_dependency_link(&self,lease:&WorkspaceLease,path:&RelativePath)
+        ->Result<litshop_sync::workspace_webdav::WorkspaceDependencyLink>{
+        let _g=self.gate()?;
+        self.verify(lease)?;
+        let (parent,name)=self.parent(path)?;
+        let entry=entry_at(&parent,&name).ok();
+        ensure!(entry.is_some()||names(&parent,MAX_SCAN)?.iter().any(|v|v==&name),"dependency entry disappeared");
+        let result=self.dependency_observation(path,entry.as_ref())?;
+        self.verify_parent(path,&parent)?;
+        self.verify(lease)?;
+        Ok(result)
+    }
     pub(super) fn list(
         &self,
         lease: &WorkspaceLease,
         dir: Option<&RelativePath>,
         after: Option<&RelativePath>,
         limit: usize,
+        portable:bool,
     ) -> Result<WorkspaceList> {
         let _g = self.gate()?;
         self.verify(lease)?;
@@ -1282,6 +1311,8 @@ impl Lease {
         let mut skipped = 0;
         let mut skipped_sensitive=0;
         let mut sensitive_before_page_end=0;
+        let mut dependency_links=Vec::new();
+        let mut links_before_page_end=0;
         for name in names(&directory, MAX_SCAN)? {
             if name.eq_ignore_ascii_case(CONTROL) {
                 continue;
@@ -1300,9 +1331,14 @@ impl Lease {
                 skipped += 1;
                 continue;
             }
-            let Ok(entry) = entry_at(&directory, &name) else {
-                skipped += 1;
-                continue;
+            let dependency=portable&&litshop_sync::workspace_webdav::is_workspace_dependency_path(&path);
+            let entry=match entry_at(&directory,&name){
+                Ok(entry)=>entry,
+                Err(_) if dependency=>{
+                    dependency_links.push(self.dependency_observation(&RelativePath::new(&path)?,None)?);
+                    continue;
+                }
+                Err(_)=>{skipped+=1;continue}
             };
             let checked = (|| -> Result<(EntryKind, Option<u64>)> {
                 check_name(&entry, &name)?;
@@ -1320,11 +1356,13 @@ impl Lease {
                 }
             })();
             let Ok((kind, size)) = checked else {
-                skipped += 1;
+                if dependency{
+                    dependency_links.push(self.dependency_observation(&RelativePath::new(&path)?,Some(&entry))?);
+                }else{skipped+=1;}
                 continue;
             };
             entries.push(WorkspaceEntry { path, kind, size });
-            if entries.len()<=limit{sensitive_before_page_end=skipped_sensitive;}
+            if entries.len()<=limit{sensitive_before_page_end=skipped_sensitive;links_before_page_end=dependency_links.len();}
             if entries.len() > limit {
                 break;
             }
@@ -1346,6 +1384,7 @@ impl Lease {
             truncated,
             skipped_unsafe: skipped,
             skipped_sensitive:if truncated{sensitive_before_page_end}else{skipped_sensitive},
+            dependency_links:{if truncated{dependency_links.truncate(links_before_page_end);}dependency_links},
         })
     }
     pub(super) fn read(

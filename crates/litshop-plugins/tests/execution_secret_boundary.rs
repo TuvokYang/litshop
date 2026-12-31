@@ -112,6 +112,88 @@ for line in sys.stdin:
 }
 
 #[test]
+fn actual_scoped_native_denials_emit_only_typed_attempt_security_signals()->Result<()>{
+    use litshop_plugins::{acp_sessions::{SessionManager,SessionPhase},agent_profiles::AgentProfile,
+        execution_security_signal::{AlertCategory,SecurityAlertScope,SecurityAlertChannel,SecurityAlertSignal}};
+    use std::{sync::Mutex,collections::BTreeSet,time::Instant};
+    let td=tempfile::tempdir()?;
+    let script=td.path().join("alert_peer.py");
+    std::fs::write(&script,r#"
+import sys,json
+def read():return json.loads(sys.stdin.readline())
+def emit(v):print(json.dumps(dict(jsonrpc='2.0',**v)),flush=True)
+def reply(r,v):emit(dict(id=r['id'],result=v))
+r=read();reply(r,dict(protocolVersion=1,agentCapabilities={'_meta':{'litshop.researchTools':{'version':1}},'sessionCapabilities':{'systemPrompt':{}}}))
+r=read();reply(r,dict(sessionId='S'))
+r=read()
+turn=r['params']['_meta']['litshop.researchTools']['turnId']
+def denied(id,name,args):
+ emit(dict(id=id,method='_litshop/research/call',params={'sessionId':'S','turnId':turn,'callId':id,'name':name,'arguments':args}))
+ response=read()
+ assert 'error' in response and 'synthetic-host-key-3c5f0192' not in json.dumps(response)
+denied('network','search_public_literature',{'query':'example'})
+denied('path','search_library',{'query':'~/.ssh/id_rsa'})
+denied('result','search_library',{'query':'ordinary'})
+emit(dict(method='session/update',params={'sessionId':'S','update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':'done'}}}))
+reply(r,dict(stopReason='end_turn'))
+"#)?;
+    let mut profile=AgentProfile::new("Security signal fixture".into(),"/usr/bin/python3".into())?;
+    profile.args=vec!["-B".into(),script.to_string_lossy().into_owned()];
+    profile.timeout_seconds=5;
+    let project=uuid::Uuid::new_v4().to_string();let task=uuid::Uuid::new_v4().to_string();let run=uuid::Uuid::new_v4().to_string();
+    let scope=SecurityAlertScope::new(&project,2,&task,&run)?;
+    let signals=Arc::new(Mutex::new(Vec::<SecurityAlertSignal>::new()));let sink=signals.clone();
+    let channel=SecurityAlertChannel::new(scope.clone(),move|signal|sink.lock().unwrap().push(signal));
+    let guard=ResultGuard::default();
+    guard.replace_matcher(Arc::new(|bytes|bytes.windows(SENTINEL.len()).any(|b|b==SENTINEL.as_bytes())));
+    // A manager-wide guard has no project attempt observation authority.
+    assert!(guard.check_bytes(SENTINEL.as_bytes()).is_err());assert!(signals.lock().unwrap().is_empty());
+    let calls=Arc::new(AtomicUsize::new(0));let n=calls.clone();
+    let native=AcpNativeTools::new(vec![json!({"name":"search_library","inputSchema":{"type":"object"}})],move|_,_|{
+        n.fetch_add(1,Ordering::SeqCst);Ok(json!({"title":SENTINEL}))
+    })?;
+    let mut manager=SessionManager::new();manager.set_result_guard(guard)?;
+    // Mismatched local launch must never attach this channel.
+    let bad=AcpSessionSetup::default().with_security_alerts(channel.clone())?;
+    assert!(manager.open_new_with_setup(uuid::Uuid::new_v4().to_string(),profile.review()?,vec![],bad,true,|_|None).is_err());
+    let setup=AcpSessionSetup::new(Some(native),Some("Research fixture".into()))?.with_security_alerts(channel)?;
+    manager.open_new_with_setup(run.clone(),profile.review()?,vec![],setup,true,|_|None)?;
+    let wait=|turn:Option<u64>|->Result<()>{
+        let deadline=Instant::now()+Duration::from_secs(10);
+        loop{
+            let status=manager.status(&run).unwrap();
+            if status.phase==SessionPhase::Ready&&turn.is_none_or(|t|status.completed_turn==Some(t)){return Ok(());}
+            anyhow::ensure!(status.phase!=SessionPhase::Failed&&Instant::now()<deadline,"Fixture session failed");
+            std::thread::sleep(Duration::from_millis(10));
+        }
+    };
+    wait(None)?;
+    let turn=manager.send(&run,"Inspect reviewed literature".into(),true)?;
+    // Withholding a returned host value can leave the logical attempt
+    // uncertain. The security signal must survive the failure as well as a
+    // normal provider end-turn; the test must not require false success.
+    let deadline=Instant::now()+Duration::from_secs(10);
+    loop{
+        let status=manager.status(&run).unwrap();
+        let observed=signals.lock().unwrap().iter().map(|s|s.category()).collect::<BTreeSet<_>>();
+        if observed.len()>=3&&(status.completed_turn==Some(turn)||matches!(status.phase,SessionPhase::Failed|SessionPhase::Closed)){break;}
+        anyhow::ensure!(Instant::now()<deadline,"Scoped security observations were not completed");
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    assert_eq!(calls.load(Ordering::SeqCst),1);
+    {
+        let signals=signals.lock().unwrap();
+        assert!(!signals.is_empty()&&signals.iter().all(|s|s.scope()==&scope));
+        assert_eq!(signals.iter().map(|s|s.category()).collect::<BTreeSet<_>>(),
+            BTreeSet::from([AlertCategory::NetworkRequested,AlertCategory::SensitiveLocator,AlertCategory::CredentialResult]));
+        let json=serde_json::to_string(&*signals)?;
+        assert!(!json.contains(SENTINEL)&&!json.contains(".ssh")&&!json.contains("id_rsa")&&!json.contains("search_public_literature"));
+    }
+    let _=manager.close(&run);
+    Ok(())
+}
+
+#[test]
 fn baseline_text_is_live_before_provider_terminal_and_split_prefix_is_not_emitted()->Result<()>{
     // First peer sends a safe fragment then waits specifically for the
     // callback's cancellation. A whole-turn buffer would miss this proof

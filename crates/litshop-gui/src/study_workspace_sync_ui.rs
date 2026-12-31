@@ -550,7 +550,7 @@ impl WorkspaceSyncDialog {
                     let row_view=div().id(("ws-select-row",current*PAGE+i)).h(px(28.)).px_2().flex().items_center().gap_2()
                         .child(div().size(px(15.)).rounded_sm().border_1().border_color(rgb(if picked{ds::ACCENT}else{ds::LINE}))
                             .flex().items_center().justify_center().children(picked.then(||ds::icon("check",ds::ACCENT,12.))))
-                        .child(ds::icon(if row.kind==litshop_research::study_workspace::EntryKind::Directory{"folder"}else{"file"},ds::MUTED,14.))
+                        .child(ds::icon(if row.dependency_link.is_some(){"link"}else if row.kind==litshop_research::study_workspace::EntryKind::Directory{"folder"}else{"file"},ds::MUTED,14.))
                         .child(div().flex_1().min_w_0().truncate().text_sm().child(approval_visible(&path)))
                         .children(row.bytes.map(|n|div().text_xs().text_color(rgb(ds::MUTED)).child(bytes(n))))
                         .tooltip(move|w,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(w,cx));
@@ -561,17 +561,18 @@ impl WorkspaceSyncDialog {
             .child(self.pager(total,cx))
     }
     fn inventory(&self, m: &WorkspaceSnapshotManifest, cx: &mut Context<Self>) -> Div {
-        let total = m.files.len() + m.directories.len();
+        let total = m.files.len() + m.directories.len()+m.dependency_links.len();
         let current = self.page.min(total.div_ceil(PAGE).max(1) - 1);
         let size = m.files.iter().map(|f| f.bytes).sum::<u64>();
-        let dirs = m.directories.iter().map(|p| (p.as_str(), None, None));
+        let dirs = m.directories.iter().map(|p| (p.as_str(), None, None,false,None));
         let files = m.files.iter().map(|f| {
             (
                 f.relative_path.as_str(),
                 Some(f.bytes),
-                Some(f.sha256.as_str()),
+                Some(f.sha256.as_str()),false,None,
             )
         });
+        let links=m.dependency_links.iter().map(|link|(link.relative_path.as_str(),None,None,true,link.target_path.as_deref()));
         div()
             .flex()
             .flex_col()
@@ -579,12 +580,12 @@ impl WorkspaceSyncDialog {
             .child(kv("workspace.sync.revision", m.revision_id.to_string()))
             .child(kv("workspace.sync.chunk", bytes(m.chunk_size as u64)))
             .child(div().text_xs().text_color(rgb(ds::MUTED)).child(format!(
-                "{} {} · {} {} · {}",
+                "{} {} · {} {} · {} {} · {}",
                 t("workspace.sync.files"),
                 m.files.len(),
                 t("workspace.sync.directories"),
                 m.directories.len(),
-                bytes(size)
+                t("workspace.sync.links"),m.dependency_links.len(),bytes(size)
             )))
             .child(
                 div()
@@ -595,15 +596,16 @@ impl WorkspaceSyncDialog {
                     .border_color(rgb(ds::LINE))
                     .rounded_md()
                     .children(
-                        dirs.chain(files)
+                        dirs.chain(files).chain(links)
                             .skip(current * PAGE)
                             .take(PAGE)
                             .enumerate()
-                            .map(|(i, (path, size, hash))| {
+                            .map(|(i, (path, size, hash,is_link,target))| {
                                 let hint: SharedString = format!(
-                                    "{}{}",
+                                    "{}{}{}",
                                     approval_visible(path),
-                                    hash.map(|h| format!("\nSHA-256 {h}")).unwrap_or_default()
+                                    hash.map(|h| format!("\nSHA-256 {h}")).unwrap_or_default(),
+                                    if is_link{target.map(|v|format!("\n{}",approval_visible(v))).unwrap_or_else(||format!("\n{}",t("workspace.sync.unresolved-links")))}else{String::new()}
                                 )
                                 .into();
                                 div()
@@ -614,7 +616,7 @@ impl WorkspaceSyncDialog {
                                     .items_center()
                                     .gap_2()
                                     .child(ds::icon(
-                                        if size.is_none() { "folder" } else { "file" },
+                                        if is_link{"link"}else if size.is_none() { "folder" } else { "file" },
                                         ds::MUTED,
                                         14.,
                                     ))
@@ -626,6 +628,7 @@ impl WorkspaceSyncDialog {
                                             .text_sm()
                                             .child(approval_visible(path)),
                                     )
+                                    .children((is_link&&target.is_none()).then(||div().text_xs().text_color(rgb(ds::WARN)).child(t("workspace.sync.unresolved-links"))))
                                     .children(size.map(|n| {
                                         div().text_xs().text_color(rgb(ds::MUTED)).child(bytes(n))
                                     }))
@@ -738,6 +741,8 @@ impl WorkspaceSyncDialog {
         }
         if let Some(review) = &self.staged {
             return body
+                .children((!review.unresolved_links.is_empty()).then(||div().text_xs().text_color(rgb(ds::WARN)).child(
+                    format!("{}: {}",t("workspace.sync.unresolved-links"),review.unresolved_links.len()))))
                 .child(self.inventory(&review.inventory, cx))
                 .child(
                     div()
