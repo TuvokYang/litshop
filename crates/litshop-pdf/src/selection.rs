@@ -238,6 +238,65 @@ fn assemble(
     }
     Ok(Some(anchor))
 }
+/// One verified page of immutable text geometry per reader worker. A cache hit
+/// never uses size/mtime alone: fresh bytes must hash to the original digest.
+/// No PDFium/document handles are retained.
+#[derive(Default)]
+pub struct VerifiedSelectionPage {
+    cached: Option<(String, u32, PageInfo, Vec<TextGlyph>)>,
+}
+
+pub enum SelectionGeometry {
+    Region(Rect),
+    Between([f32; 2], [f32; 2]),
+}
+
+impl SelectionGeometry {
+    fn validate(&self) -> Result<()> {
+        match self {
+            Self::Region(rect) => validate_rect(*rect),
+            Self::Between(start, end) => {
+                ensure!(
+                    start.iter().chain(end).all(|v| v.is_finite() && (0.0..=1.0).contains(v)),
+                    "invalid selection endpoint"
+                );
+                Ok(())
+            }
+        }
+    }
+}
+
+impl VerifiedSelectionPage {
+    pub fn select(
+        &mut self,
+        engine: &PdfEngine,
+        path: &Path,
+        sha: &str,
+        bytes: u64,
+        page: u32,
+        geometry: SelectionGeometry,
+    ) -> Result<PdfAnchor> {
+        geometry.validate()?;
+        ensure!((1..=MAX_PAGES).contains(&page), "invalid PDF page");
+        let before = crate::index_read::check_source(path, sha, bytes, None)?;
+        if !self.cached.as_ref().is_some_and(|(key, ordinal, _, _)| key == sha && *ordinal == page) {
+            let (info, glyphs) = engine.selection_page(&before.path, page)?;
+            ensure!(
+                crate::index_read::check_source(path, sha, bytes, None)? == before,
+                "PDF source identity changed during selection"
+            );
+            self.cached = Some((sha.to_owned(), page, info, glyphs));
+        }
+        // All calculations from this point read immutable verified geometry;
+        // no file or native page access can race the prior content check.
+        let (_, _, info, glyphs) = self.cached.as_ref().context("verified PDF page missing")?;
+        match geometry {
+            SelectionGeometry::Region(rect) => select_region(info, glyphs, rect),
+            SelectionGeometry::Between(start, end) => select_between(info, glyphs, start, end),
+        }
+    }
+}
+
 impl PdfEngine {
     /// Rectangular selection of glyph centers, with constituent geometry.
     /// If the page has no selectable glyphs, retain the user's exact region
@@ -245,22 +304,7 @@ impl PdfEngine {
     pub fn select_text_region(&self, path: &Path, page: u32, rect: Rect) -> Result<PdfAnchor> {
         validate_rect(rect)?;
         let (info, glyphs) = self.selection_page(path, page)?;
-        let selected = glyphs
-            .iter()
-            .map(|g| {
-                g.rect.is_some_and(|r| {
-                    let [x, y] = center(r);
-                    x >= rect[0] && x <= rect[2] && y >= rect[1] && y <= rect[3]
-                })
-            })
-            .collect::<Vec<_>>();
-        Ok(assemble(
-            page,
-            &glyphs,
-            &selected,
-            [info.width_points, info.height_points],
-        )?
-        .unwrap_or(PdfAnchor::from_rects(page, vec![rect], None)?))
+        select_region(&info, &glyphs, rect)
     }
     /// Logical reading-order range between nearest native glyph endpoints.
     /// PDF logical order is provided by PDFium and can differ on complex
@@ -272,23 +316,41 @@ impl PdfEngine {
         start: [f32; 2],
         end: [f32; 2],
     ) -> Result<PdfAnchor> {
-        ensure!(
-            start
-                .into_iter()
-                .chain(end)
-                .all(|v| v.is_finite() && (0.0..=1.0).contains(&v)),
-            "invalid selection endpoint"
-        );
+        SelectionGeometry::Between(start, end).validate()?;
         let (info, glyphs) = self.selection_page(path, page)?;
-        let scale = [info.width_points, info.height_points];
-        let a = nearest(&glyphs, start, scale).context("page has no selectable text")?;
-        let b = nearest(&glyphs, end, scale).context("page has no selectable text")?;
-        let selected = (0..glyphs.len())
-            .map(|i| (a.min(b)..=a.max(b)).contains(&i))
-            .collect::<Vec<_>>();
-        assemble(page, &glyphs, &selected, scale)?.context("no selectable text regions")
+        select_between(&info, &glyphs, start, end)
     }
 }
+
+fn select_region(info: &PageInfo, glyphs: &[TextGlyph], rect: Rect) -> Result<PdfAnchor> {
+    let selected = glyphs
+        .iter()
+        .map(|g| {
+            g.rect.is_some_and(|r| {
+                let [x, y] = center(r);
+                x >= rect[0] && x <= rect[2] && y >= rect[1] && y <= rect[3]
+            })
+        })
+        .collect::<Vec<_>>();
+    Ok(assemble(
+        info.page,
+        glyphs,
+        &selected,
+        [info.width_points, info.height_points],
+    )?
+    .unwrap_or(PdfAnchor::from_rects(info.page, vec![rect], None)?))
+}
+
+fn select_between(info: &PageInfo, glyphs: &[TextGlyph], start: [f32; 2], end: [f32; 2]) -> Result<PdfAnchor> {
+    let scale = [info.width_points, info.height_points];
+    let a = nearest(glyphs, start, scale).context("page has no selectable text")?;
+    let b = nearest(glyphs, end, scale).context("page has no selectable text")?;
+    let selected = (0..glyphs.len())
+        .map(|i| (a.min(b)..=a.max(b)).contains(&i))
+        .collect::<Vec<_>>();
+    assemble(info.page, glyphs, &selected, scale)?.context("no selectable text regions")
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

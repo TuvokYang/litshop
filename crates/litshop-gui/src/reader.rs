@@ -379,6 +379,7 @@ impl Worker {
         std::thread::Builder::new().name("lit-pdf-reader".into()).spawn(move || {
             // Bind lazily so an unavailable PDFium runtime does not prevent all other UI workflows.
             let mut engine = None;
+            let mut selection_page = litshop_pdf::VerifiedSelectionPage::default();
             while let Ok((job, answer)) = rx.recv() {
                 if answer.is_canceled() { continue; }
                 let result = (|| {
@@ -445,9 +446,9 @@ impl Worker {
                             Ok(Reply::Viewport(ViewportReply{source:identity,geometry,batch,focus,thumbnails}))
                         }
                         Job::Select{source,page,rect,start,end,region}=>{
-                            let identity=engine.inspect_viewport_source(&source.path,&source.sha256,source.bytes,None)?;
-                            let anchor=if region{engine.select_text_region(&source.path,page,rect)?}else{engine.select_text_between(&source.path,page,start,end)?};
-                            ensure!(identity==engine.inspect_viewport_source(&source.path,&source.sha256,source.bytes,None)? && anchor.page==page,"PDF selection source changed");
+                            let geometry = if region { litshop_pdf::SelectionGeometry::Region(rect) }
+                                else { litshop_pdf::SelectionGeometry::Between(start, end) };
+                            let anchor = selection_page.select(engine, &source.path, &source.sha256, source.bytes, page, geometry)?;
                             Ok(Reply::Region(anchor))
                         },
                         Job::Export{source,library_root,readonly_view,output,annotations}=>{

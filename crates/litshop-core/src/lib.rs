@@ -1424,8 +1424,15 @@ impl Library {
         self.begin_mutation()?;
         publish_revision(&root, &m)?;
         #[cfg(test)] metadata_edit_batch::crash_point("authority_published");
-        self.project(&m)
-            .context("revision stored safely, SQLite projection needs rebuilding")
+        let result = if !self.private_import_stage
+            && !m.deleted && !prior.deleted
+            && prior.annotations != m.annotations && prior.attachments == m.attachments
+        {
+            index::project_annotation(&self.db, &m, &self.root).map(|warnings| self.warnings = warnings)
+        } else {
+            self.project(&m)
+        };
+        result.context("revision stored safely, SQLite projection needs rebuilding")
     }
 
     fn install_stage(

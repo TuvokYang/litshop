@@ -33,7 +33,7 @@ pub mod ocr;
 pub use litshop_publication as publication;
 mod selection;
 pub use annotation_metadata::AnnotationAppearance;
-pub use selection::{AnchorRebaseCandidate, AnchorRebaseClass, AnchorRebaseReview};
+pub use selection::{AnchorRebaseCandidate, AnchorRebaseClass, AnchorRebaseReview, SelectionGeometry, VerifiedSelectionPage};
 
 pub const PDFIUM_BUILD: &str = "8179";
 const MAX_PAGES: u32 = 100_000;

@@ -316,6 +316,36 @@ fn actual_sparse_visual_delta_reconstructs_external_display() {
 
 #[test]
 #[ignore = "requires pinned actual PDFium runtime"]
+fn verified_selections_match_source_and_reject_same_length_replacement() {
+    use litshop_pdf::{SelectionGeometry, VerifiedSelectionPage};
+    use sha2::{Digest, Sha256};
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("source.pdf");
+    let original = tiny_pdf("Alpha evidence", 90);
+    let digest = format!("{:x}", Sha256::digest(&original));
+    let size = original.len() as u64;
+    fs::write(&path, &original).unwrap();
+    let engine = PdfEngine::bind(None).unwrap();
+    let mut cache = VerifiedSelectionPage::default();
+    let region = [0.0, 0.0, 1.0, 1.0];
+    let a = [0.0, 0.0];
+    let b = [1.0, 1.0];
+    assert_eq!(cache.select(&engine, &path, &digest, size, 1, SelectionGeometry::Region(region)).unwrap(),
+               engine.select_text_region(&path, 1, region).unwrap());
+    assert_eq!(cache.select(&engine, &path, &digest, size, 1, SelectionGeometry::Between(a, b)).unwrap(),
+               engine.select_text_between(&path, 1, a, b).unwrap());
+    assert!(cache.select(&engine, &path, &digest, size, 2, SelectionGeometry::Region(region)).is_err());
+    assert_eq!(fs::read(&path).unwrap(), original);
+    let replacement = tiny_pdf("Omega evidence", 90);
+    assert_eq!(replacement.len(), original.len());
+    fs::write(&path, &replacement).unwrap();
+    assert!(cache.select(&engine, &path, &digest, size, 1, SelectionGeometry::Region(region)).is_err());
+    assert!(cache.select(&engine, &path, &format!("{:x}", Sha256::digest(&replacement)), size, 1,
+                         SelectionGeometry::Region(region)).unwrap().quote.unwrap().contains("Omega"));
+}
+
+#[test]
+#[ignore = "requires pinned actual PDFium runtime"]
 fn actual_multi_rect_selection_export_reconcile_and_visible_gaps() {
     let t = tempfile::tempdir().unwrap();
     let original = t.path().join("lines.pdf");
