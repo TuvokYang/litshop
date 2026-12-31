@@ -26,7 +26,7 @@ fn run() -> anyhow::Result<()> {
     let mut research_history = None;
     let mut agent_settings_root=None;
     let mut independent_chat_root=None;let mut independent_workspace_base=None;
-    let mut native_independent_agent_root=None;
+    let mut native_independent_agent_root=None;let mut native_research_root=None;let mut native_research_config_root=None;let mut native_research_project_id=None;let mut native_research_project_generation=None;
     let mut agent_role_writes=false;
     let mut write_metadata = false;
     let mut mcp_store=None;
@@ -53,6 +53,15 @@ fn run() -> anyhow::Result<()> {
             mcp_port=Some(value.to_str().ok_or_else(||anyhow::anyhow!("Invalid native MCP port"))?.parse::<u16>()?);
             continue;
         }
+        if flag==OsStr::new("--native-research-project-id"){
+            anyhow::ensure!(native_research_project_id.is_none(),"Duplicate selected research identity");
+            native_research_project_id=Some(value.into_string().map_err(|_|anyhow::anyhow!("Invalid selected research identity"))?);continue;
+        }
+        if flag==OsStr::new("--native-research-project-generation"){
+            anyhow::ensure!(native_research_project_generation.is_none(),"Duplicate selected research generation");
+            let v=value.to_str().ok_or_else(||anyhow::anyhow!("Invalid selected research generation"))?;
+            let generation=v.parse::<u64>()?;anyhow::ensure!(generation>0&&generation.to_string()==v,"Invalid selected research generation");native_research_project_generation=Some(generation);continue;
+        }
         let field = match flag.as_os_str() {
             v if v == OsStr::new("--library") => &mut library,
             v if v == OsStr::new("--research-base") => &mut research,
@@ -61,6 +70,8 @@ fn run() -> anyhow::Result<()> {
             v if v == OsStr::new("--research-history-root") => &mut research_history,
             v if v == OsStr::new("--agent-settings-root") => &mut agent_settings_root,
             v if v == OsStr::new("--native-independent-agent-root") => &mut native_independent_agent_root,
+            v if v == OsStr::new("--native-research-root") => &mut native_research_root,
+            v if v == OsStr::new("--native-research-config-root") => &mut native_research_config_root,
             v if v == OsStr::new("--independent-chat-root") => &mut independent_chat_root,
             v if v == OsStr::new("--independent-chat-workspace-base") => &mut independent_workspace_base,
             v if v == OsStr::new("--inbound-mcp-owner-store") => &mut mcp_store,
@@ -76,6 +87,8 @@ fn run() -> anyhow::Result<()> {
     anyhow::ensure!(native_independent_agent_root.is_none()||(!write_metadata&&research.is_none()&&archive.is_none()
         &&research_archive.is_none()&&research_history.is_none()&&agent_settings_root.is_none()&&!agent_role_writes
         &&mcp_store.is_none()&&independent_chat_root.is_none()),"Native independent Agent requires a separate private owner daemon");
+    anyhow::ensure!([native_research_config_root.is_some(),native_research_project_id.is_some(),native_research_project_generation.is_some()].into_iter().all(|v|v==native_research_root.is_some()),"Native research requires explicit project/config roots and exact selected project identity");
+    anyhow::ensure!(native_research_root.is_none()||(!write_metadata&&research.is_none()&&archive.is_none()&&research_archive.is_none()&&research_history.is_none()&&agent_settings_root.is_none()&&!agent_role_writes&&mcp_store.is_none()&&independent_chat_root.is_none()&&native_independent_agent_root.is_none()&&independent_workspace_base.is_none()),"Native Research requires separate private owner daemon");
     let scope = if write_metadata {
         ReadScope::open_metadata_writer(&library, research.as_deref())?
     } else {
@@ -91,6 +104,7 @@ fn run() -> anyhow::Result<()> {
     anyhow::ensure!(independent_workspace_base.is_none()||independent_chat_root.is_some()||native_independent_agent_root.is_some(),"Standalone catalog root required");
     let scope=if let Some(root)=independent_chat_root{scope.with_reviewed_independent_chat_root(&root,independent_workspace_base.as_deref())?}else{scope};
     let scope=if let Some(root)=native_independent_agent_root{scope.with_reviewed_native_independent_agent_root(&root,independent_workspace_base.as_deref())?}else{scope};
+    let scope=if let (Some(project),Some(config),Some(id),Some(generation))=(native_research_root,native_research_config_root,native_research_project_id,native_research_project_generation){scope.with_reviewed_native_research_root(&project,&config,&id,generation)?}else{scope};
     serve(scope, io::stdin().lock(), io::stdout().lock())
 }
 fn main() {

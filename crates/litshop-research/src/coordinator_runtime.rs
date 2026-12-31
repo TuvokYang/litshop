@@ -174,6 +174,7 @@ pub struct MainCoordinatorSession{
     actor:Option<CoordinatorActor>,closing:bool,finished:bool,
     connection_failure:Option<litshop_plugins::acp::AcpConnectFailure>,
     candidate_pool:Option<RoleCandidatePool>,
+    reclaim_enabled:bool,
 }
 impl MainCoordinatorSession{
     /// Trusted host only; the owner separately reviewed the exact launch.
@@ -212,7 +213,7 @@ impl MainCoordinatorSession{
         let (id,launch)=AgentRegistry::with_reviewed_profiles(&registry,std::slice::from_ref(&profile),||{
             store.reserve_main_coordinator(&project,review,true,&||live.load(Ordering::Acquire))
         })?;
-        let mut this=Self{project,snapshot,binding,registry,profile,id:id.clone(),receiver,live,actor:None,closing:false,finished:false,connection_failure:None,candidate_pool:None};
+        let mut this=Self{project,snapshot,binding,registry,profile,id:id.clone(),receiver,live,actor:None,closing:false,finished:false,connection_failure:None,candidate_pool:None,reclaim_enabled:selection.delegate};
         let choices=this.profile.config_choices.iter().map(|c|c.acp()).collect();
         if let Err(e)=sessions.open_new_with_setup(id,launch,choices,setup,true,|_|None){
             this.live.store(false,Ordering::Release);this.closing=true;
@@ -238,7 +239,7 @@ impl MainCoordinatorSession{
     /// Current native actor proof for terminal-task reclaim. A durable
     /// RecordedActive row alone is not proof the process is alive.
     pub(crate) fn live_reclaim_actor(&self,sessions:&SessionManager)->Result<CoordinatorActor>{
-        ensure!(!self.closing&&!self.finished&&self.current(),"Coordinator no longer live");
+        ensure!(self.reclaim_enabled&&!self.closing&&!self.finished&&self.current(),"Coordinator reclaim workflow not reviewed or no longer live");
         let actor=self.actor.as_ref().context("Coordinator actor not admitted")?;
         let status=sessions.project_main_status(&self.id,&self.snapshot.id,self.snapshot.generation)
             .context("Exact live Coordinator ACP unavailable")?;

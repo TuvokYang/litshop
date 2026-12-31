@@ -1261,6 +1261,14 @@ impl StudyProject {
         Ok(result)
     }
 
+    /// Native owner startup is selected by canonical project path AND the
+    /// exact visible project incarnation. Opening a StudyStore may recover
+    /// abandoned attempts; hold the same generation fence across that commit.
+    /// The caller already owns the explicit local native startup review.
+    pub fn open_reviewed_native_schedule(&self,expected:&StudySnapshot)->Result<crate::study_scheduler::StudyStore>{
+        self.try_with_reviewed_snapshot(expected,||crate::study_scheduler::StudyStore::open(&self.root.join("schedule")))
+    }
+
     fn mutate(
         &self,
         expected_generation: u64,

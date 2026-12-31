@@ -8,6 +8,7 @@ import { RecoveryLedger, LEDGER_KEY, scopeFingerprint, proposalFingerprint, unre
 import {SharedResearchViewProvider} from './research_webview';
 import {NativeAgentSettingsPanel} from './agent_settings_panel';
 import {NativeIndependentPanel} from './native_independent_panel';
+import {NativeResearchPanel} from './native_research_panel';
 import {NativeInboundMcpCommand} from './inbound_mcp_command';
 import {SharedLibraryInspectorProvider} from './library_inspector_webview';
 import {librarySnapshot,type FieldReview} from './library_inspector_model';
@@ -119,7 +120,7 @@ class ReadTree implements vscode.TreeDataProvider<Row>, vscode.Disposable {
     }
     if(row.kind==='study'){
       const item=new vscode.TreeItem(safeLabel(row.study.name)||'Untitled');
-      item.id=`research:${row.study.id}`;item.iconPath=new vscode.ThemeIcon('folder-library');item.description=`${row.study.references} refs`;
+      item.id=`research:${row.study.id}`;item.contextValue='litshop.study';item.iconPath=new vscode.ThemeIcon('folder-library');item.description=`${row.study.references} refs`;
       if(this.client()?.canReadProgress)item.command={command:'litshop.openResearchProgress',title:'Open research progress',arguments:[row]};
       return item;
     }
@@ -148,6 +149,7 @@ class Workbench implements vscode.Disposable {
   private sharedResearch:SharedResearchViewProvider;
   private nativeAgentSettings:NativeAgentSettingsPanel;
   private nativeIndependent:NativeIndependentPanel;
+  private nativeResearch:NativeResearchPanel;
   private nativeInboundMcp=new NativeInboundMcpCommand();
   private libraryInspector:SharedLibraryInspectorProvider;
   private disposables:vscode.Disposable[]=[];
@@ -162,10 +164,11 @@ class Workbench implements vscode.Disposable {
     this.sharedResearch=new SharedResearchViewProvider(context.extensionUri,()=>this.client);
     this.nativeAgentSettings=new NativeAgentSettingsPanel(context.extensionUri);
     this.nativeIndependent=new NativeIndependentPanel(context.extensionUri);
+    this.nativeResearch=new NativeResearchPanel(context.extensionUri);
     const sharedView=vscode.window.registerWebviewViewProvider(SharedResearchViewProvider.viewId,this.sharedResearch,{webviewOptions:{retainContextWhenHidden:false}});
     this.libraryInspector=new SharedLibraryInspectorProvider(context.extensionUri,()=>this.client,()=>this.mayReviewMetadata(),(command,revision)=>this.inspectFieldReview(command,revision));
     const inspector=vscode.window.registerWebviewViewProvider(SharedLibraryInspectorProvider.viewId,this.libraryInspector,{webviewOptions:{retainContextWhenHidden:false}});
-    this.disposables.push(this.library,this.research,libView,studyView,this.reviewDocs,sharedView,this.sharedResearch,inspector,this.libraryInspector,this.nativeAgentSettings,this.nativeInboundMcp,this.nativeIndependent);
+    this.disposables.push(this.library,this.research,libView,studyView,this.reviewDocs,sharedView,this.sharedResearch,inspector,this.libraryInspector,this.nativeAgentSettings,this.nativeInboundMcp,this.nativeIndependent,this.nativeResearch);
     const handle=(func:()=>unknown)=>()=>Promise.resolve().then(func).catch(e=>report(userError(e)));
     this.disposables.push(
       vscode.commands.registerCommand('litshop.connect',handle(()=>this.connect(false))),
@@ -179,6 +182,7 @@ class Workbench implements vscode.Disposable {
       vscode.commands.registerCommand('litshop.revokeWriter',handle(()=>this.revoke())),
       vscode.commands.registerCommand('litshop.reconcileMutation',handle(()=>this.reconcile())),
       vscode.commands.registerCommand('litshop.openResearchProgress',(row:unknown)=>this.openResearchProgress(row).catch(e=>report(userError(e)))),
+      vscode.commands.registerCommand('litshop.openNativeResearch',(row:unknown)=>this.nativeResearch.open(this.scope,this.research.currentStudy(row),this.client).catch(e=>report(userError(e)))),
       vscode.commands.registerCommand('litshop.openLibraryInspector',(row:unknown)=>this.openLibraryInspector(row).catch(e=>report(userError(e)))),
       vscode.commands.registerCommand('litshop.disconnect',handle(()=>this.disconnect())),
       vscode.commands.registerCommand('litshop.refresh',handle(()=>this.refresh())),
@@ -278,7 +282,7 @@ class Workbench implements vscode.Disposable {
       if(client.canWrite){this.scheduleEvents(client);if(!this.ledger.valid)this.warnLedger();}
       client.onClose(()=>{
         if(this.client!==client||this.disposed)return;
-        this.nativeAgentSettings.close();void this.nativeIndependent.close();void this.nativeInboundMcp.close();this.client=undefined;this.scope=undefined;this.stopEvents(); this.refresh();
+        this.nativeAgentSettings.close();void this.nativeIndependent.close();void this.nativeResearch.close();void this.nativeInboundMcp.close();this.client=undefined;this.scope=undefined;this.stopEvents(); this.refresh();
         void vscode.commands.executeCommand('setContext','litshop.writer',false);
         void vscode.commands.executeCommand('setContext','litshop.connected',false);
         void vscode.window.showWarningMessage('Litshop disconnected. Connect again to resume.');
@@ -534,12 +538,12 @@ class Workbench implements vscode.Disposable {
     finally{this.operationBusy=false;await vscode.commands.executeCommand('setContext','litshop.writer',false);this.library.reset();void this.libraryInspector.refresh();}
   }
   async disconnect(){
-    this.connectAbort?.abort();this.nativeAgentSettings.close();const independentClosed=this.nativeIndependent.close();const inboundClosed=this.nativeInboundMcp.close();
+    this.connectAbort?.abort();this.nativeAgentSettings.close();const independentClosed=this.nativeIndependent.close();const researchClosed=this.nativeResearch.close();const inboundClosed=this.nativeInboundMcp.close();
     const c=this.client;this.client=undefined;this.scope=undefined;this.stopEvents();this.library.query='';this.refresh();
     await vscode.commands.executeCommand('setContext','litshop.writer',false);
     await this.pendingContext();
     await vscode.commands.executeCommand('setContext','litshop.connected',false);
-    await Promise.all([c?.dispose(),inboundClosed,independentClosed]);
+    await Promise.all([c?.dispose(),inboundClosed,independentClosed,researchClosed]);
   }
   dispose(){
     if(this.disposed)return;this.disposed=true;

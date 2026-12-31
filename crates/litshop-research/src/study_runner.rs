@@ -1086,6 +1086,13 @@ impl StudyRunner {
     pub fn native_owner_notices(&mut self)->Vec<crate::native_research_owner::NativeResearchNotice>{
         self.state_mut().native_owner.as_mut().map_or_else(Vec::new,|o|o.notices())
     }
+    pub fn native_coordinator_progress(&self)->Result<Option<crate::study_scheduler::CoordinatorProgress>>{self.state().store.coordinator_progress()}
+    pub fn native_reclaim_history(&self,project:&StudyProject,snapshot:&crate::study_project::StudySnapshot,task_id:&str)->Result<Vec<crate::study_scheduler::ReclaimRecord>>{
+        let s=self.state();s.store.task_reclaim_history(project,snapshot,task_id,&s.sessions.result_guard(),&||true)
+    }
+    pub fn native_reclaim_available(&self)->bool{self.state().native_owner.as_ref().is_some_and(|o|o.reclaim_available())}
+    pub fn native_manual_live(&self)->bool{self.state().native_owner.as_ref().is_some_and(|o|o.manual_live())}
+    pub fn native_coordinator_live(&self)->bool{self.state().native_owner.as_ref().is_some_and(|o|o.coordinator_live())}
     pub fn native_owner_live(&self)->bool{self.state().native_owner.as_ref().is_some_and(|o|o.live())}
     pub fn root(&self) -> &Path { self.state().store.root() }
     pub fn permanent_task_descriptor_title(&self,id:&str)->Result<Option<String>>{self.state().store.permanent_task_descriptor_title(id)}
@@ -1522,6 +1529,14 @@ impl StudyRunner {
         let result=owner.and(child);
         if result.is_err(){self.state_mut().faulted=true;let _=self.state_mut().poll_faulted_reap();}
         result
+    }
+    /// Dedicated native daemon exits only after its owned actors/reaper have
+    /// stopped; GPUI continues to use asynchronous Drop on its UI thread.
+    pub fn shutdown_blocking(mut self)->Result<()>{
+        let mut state=self.state.take().context("StudyRunner closed")?;state.checkpoint_writer.take();state.summaries.cancel_all();
+        let result=state.request_shutdown(Terminal::cancelled());
+        let owner=state.native_owner.as_mut().map_or(Ok(()),|o|o.shutdown(&mut state.store));
+        state.reap();result.and(owner)
     }
     /// Nonblocking event-loop poll. May perform a bounded SQLite journal
     /// append; UI calls this on its background scheduler worker.

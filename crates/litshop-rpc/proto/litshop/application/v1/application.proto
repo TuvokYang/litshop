@@ -75,6 +75,8 @@ message Capabilities {
   bool native_independent_agent_owner = 140;
   string native_independent_agent_session = 141;
   bool native_independent_agent_auth = 142;
+  bool native_research_owner = 150; // explicit private native stdio only
+  string native_research_session = 151;
   // Exact bounded metadata enrichment for native virtual literature rows.
   uint32 desktop_cell_max_batch = 130; // 0 means unavailable
 }
@@ -93,6 +95,7 @@ message HostCapabilities {
   bool independent_agent_owner = 123;
   bool native_independent_agent_review = 140;
   bool native_independent_agent_auth = 141;
+  bool native_research_review = 150;
 }
 message ItemCursor { string title = 1; string id = 2; }
 message ListItems { ItemCursor after = 1; uint32 limit = 2; }
@@ -181,6 +184,10 @@ message ApplicationRequest {
     NativeIndependentProfilesRequest native_independent_profiles = 140;
     NativeIndependentStatusRequest native_independent_status = 141;
     NativeIndependentControlRequest native_independent_control = 142;
+    NativeResearchProfilesRequest native_research_profiles = 150;
+    NativeResearchStatusRequest native_research_status = 151;
+    NativeResearchControlRequest native_research_control = 152;
+    NativeResearchHistoryRequest native_research_history = 153;
     ReadDesktopCells read_desktop_cells = 130;
   }
 }
@@ -221,6 +228,10 @@ message ApplicationResponse {
     NativeIndependentProfiles native_independent_profiles = 140;
     NativeIndependentStatus native_independent_status = 141;
     NativeIndependentControlResult native_independent_control_result = 142;
+    NativeResearchProfiles native_research_profiles = 150;
+    NativeResearchStatus native_research_status = 151;
+    NativeResearchControlResult native_research_control_result = 152;
+    NativeResearchHistory native_research_history = 153;
     DesktopCells desktop_cells = 130;
   }
 }
@@ -725,6 +736,7 @@ message HostRequest {
     ReviewInboundMcpControl review_inbound_mcp_control = 90;
     ReviewNativeIndependentAgentAction review_native_independent_action = 140;
     ReviewNativeIndependentAgentAuth review_native_independent_auth = 141;
+    ReviewNativeResearchAction review_native_research_action = 150;
   }
 }
 message HostResponse {
@@ -740,6 +752,7 @@ message HostResponse {
     InboundMcpControlDecision inbound_mcp_control_decision = 90;
     NativeIndependentAgentDecision native_independent_action_decision = 140;
     NativeIndependentAgentAuthDecision native_independent_auth_decision = 141;
+    NativeResearchActionDecision native_research_action_decision = 150;
   }
 }
 message ApplicationEvent {
@@ -1725,4 +1738,151 @@ message NativeIndependentAgentAuthDecision {
   string review_id = 1;
   string review_sha256 = 2;
   optional string selected_id = 3; // absent = deny; no credentials/token input
+}
+
+
+// Real native Research owner lane: private inherited stdio, explicitly bound
+// one project/sole scheduler. Ordinary browser/progress RPC cannot activate it.
+enum NativeResearchTarget {
+  NATIVE_RESEARCH_TARGET_UNSPECIFIED = 0;
+  NATIVE_RESEARCH_TARGET_MAIN = 1;
+  NATIVE_RESEARCH_TARGET_MANUAL = 2;
+}
+enum NativeResearchOperation {
+  NATIVE_RESEARCH_OPERATION_UNSPECIFIED = 0;
+  NATIVE_RESEARCH_OPERATION_START = 1;
+  NATIVE_RESEARCH_OPERATION_SEND = 2;
+  NATIVE_RESEARCH_OPERATION_STOP = 3;
+  NATIVE_RESEARCH_OPERATION_CLOSE = 4;
+  NATIVE_RESEARCH_OPERATION_RECLAIM = 5;
+}
+message NativeResearchScope {
+  string owner_session = 1;
+  string project_id = 2;
+  uint64 project_generation = 3;
+  NativeResearchTarget target = 4;
+  optional string task_id = 5;
+  optional uint64 task_revision = 6;
+}
+message NativeResearchProfilesRequest { NativeResearchScope scope = 1; }
+message NativeResearchProfileChoice {
+  string selection_id = 1;
+  uint64 profile_revision = 2;
+  string name = 3;
+  ResearchRole role = 4;
+}
+message NativeResearchProfiles {
+  NativeResearchScope scope = 1;
+  string list_id = 2;
+  repeated NativeResearchProfileChoice profiles = 3;
+}
+message NativeResearchStatusRequest { NativeResearchScope scope = 1; }
+enum NativeResearchReclaimState {
+  NATIVE_RESEARCH_RECLAIM_STATE_UNSPECIFIED = 0;
+  NATIVE_RESEARCH_RECLAIM_STATE_REQUESTED = 1;
+  NATIVE_RESEARCH_RECLAIM_STATE_APPROVED = 2;
+  NATIVE_RESEARCH_RECLAIM_STATE_REJECTED = 3;
+  NATIVE_RESEARCH_RECLAIM_STATE_CONSUMED = 4;
+}
+// Fixed host-classified ACP connection failure, never provider text or secrets.
+enum NativeResearchConnectionFailure {
+  NATIVE_RESEARCH_CONNECTION_FAILURE_UNSPECIFIED = 0;
+  NATIVE_RESEARCH_CONNECTION_FAILURE_LAUNCH = 1;
+  NATIVE_RESEARCH_CONNECTION_FAILURE_HANDSHAKE = 2;
+  NATIVE_RESEARCH_CONNECTION_FAILURE_NATIVE_TOOLS_UNAVAILABLE = 3;
+  NATIVE_RESEARCH_CONNECTION_FAILURE_AUTHENTICATION_REQUIRED = 4;
+  NATIVE_RESEARCH_CONNECTION_FAILURE_AUTHENTICATION_UNAVAILABLE = 5;
+  NATIVE_RESEARCH_CONNECTION_FAILURE_AUTHENTICATION_DECLINED = 6;
+  NATIVE_RESEARCH_CONNECTION_FAILURE_AUTHENTICATION_FAILED = 7;
+  NATIVE_RESEARCH_CONNECTION_FAILURE_LOAD_UNSUPPORTED = 8;
+  NATIVE_RESEARCH_CONNECTION_FAILURE_RESUME_UNSUPPORTED = 9;
+  NATIVE_RESEARCH_CONNECTION_FAILURE_CONFIG_REJECTED = 10;
+  NATIVE_RESEARCH_CONNECTION_FAILURE_ATTACH = 11;
+}
+message NativeResearchStatus {
+  NativeResearchScope scope = 1;
+  string view_id = 2;
+  uint64 revision = 3;
+  optional string conversation_id = 4;
+  IndependentAgentPhase phase = 5;
+  optional string session_epoch = 6;
+  optional uint64 active_turn = 7;
+  optional uint64 completed_turn = 8;
+  optional string preview_text = 9;
+  bool preview_truncated = 10;
+  bool can_start = 11;
+  bool can_send = 12;
+  bool can_stop = 13;
+  bool can_close = 14;
+  bool can_reclaim = 15;
+  bool archive_failed = 16;
+  bool worker_reaped = 17;
+  optional uint64 history_revision = 18;
+  uint32 history_message_count = 19;
+  optional string reclaim_id = 20;
+  NativeResearchReclaimState reclaim_state = 21;
+  NativeResearchConnectionFailure connection_failure = 22;
+}
+message NativeResearchWorkflow {
+  bool metadata = 1;
+  bool checklist = 2;
+  bool delegate = 3;
+  bool result_proposal = 4;
+}
+message NativeResearchControlRequest {
+  NativeResearchScope scope = 1;
+  string view_id = 2;
+  uint64 expected_revision = 3;
+  optional string session_epoch = 4;
+  optional uint64 active_turn = 5;
+  NativeResearchOperation operation = 6;
+  optional string text = 7;
+  NativeIndependentProfileRef profile = 8;
+  NativeResearchWorkflow workflow = 9;
+}
+message NativeResearchControlResult {
+  bool applied = 1;
+  optional uint64 admitted_turn = 2;
+  bool history_persisted = 3;
+  optional string session_epoch = 4;
+  optional string reclaim_id = 5;
+  bool history_pending = 6; // Main Send admitted; durable transcript not yet verified
+}
+message ReviewNativeResearchAction {
+  string review_id = 1;
+  string request_sha256 = 2;
+  string review_sha256 = 3;
+  NativeResearchScope scope = 4;
+  string view_id = 5;
+  uint64 expected_revision = 6;
+  optional string session_epoch = 7;
+  optional uint64 active_turn = 8;
+  NativeResearchOperation operation = 9;
+  NativeIndependentLaunchDetails launch = 10;
+  optional string projected_text = 11;
+  NativeResearchWorkflow workflow = 12;
+  optional string system_prompt = 13;
+  optional string source_attempt_id = 14;
+  optional string prior_manual_id = 15;
+  optional uint64 prior_manual_revision = 16;
+}
+message NativeResearchActionDecision {
+  string review_id = 1;
+  string request_sha256 = 2;
+  string review_sha256 = 3;
+  bool approved = 4;
+}
+
+// Manual history is separate from immutable task-attempt and main Coordinator
+// history; the same scoped owner may page exact retained messages without launch.
+message NativeResearchHistoryRequest {
+  NativeResearchScope scope = 1;
+  string conversation_id = 2;
+  uint64 expected_revision = 3;
+  IndependentChatCursor cursor = 4;
+  uint32 limit = 5;
+}
+message NativeResearchHistory {
+  NativeResearchScope scope = 1;
+  IndependentChatHistory history = 2;
 }

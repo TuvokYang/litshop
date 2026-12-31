@@ -18,6 +18,7 @@ mod independent_chat_owner;
 mod independent_agent_runtime;
 pub mod independent_agent_owner_runtime;
 mod native_independent_agent;
+mod native_research_owner;
 #[doc(hidden)] pub use independent_agent_runtime::serve_independent_agent_fixture;
 mod roots;
 mod server;
@@ -61,6 +62,8 @@ pub trait HostBridge: Send + 'static {
     /// Deliberate provider-advertised agent auth choice. Return a displayed
     /// ephemeral choice ID, never credentials. Default deny.
     fn review_native_independent_auth(&mut self,_review:&ReviewNativeIndependentAgentAuth)->Option<String>{None}
+    /// Explicit exact native Research owner gesture; default deny.
+    fn review_native_research_action(&mut self,_review:&ReviewNativeResearchAction)->bool{false}
 }
 pub struct NoHost;
 impl HostBridge for NoHost {
