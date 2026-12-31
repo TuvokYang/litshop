@@ -9,7 +9,7 @@ const DB:&str="research-chats.sqlite3";
 const MAX_LIST:u32=32;
 const MAX_CHUNKS:u32=32;
 const MAX_CHUNK:usize=32*1024;
-const MAX_TEXT:usize=224*1024;
+const MAX_TEXT:usize=128*1024;
 fn invalid()->RpcError{RpcError::new(-32602,"Invalid standalone conversation parameters")}
 fn denied()->RpcError{RpcError::new(-32120,"Standalone conversation owner scope unavailable")}
 fn changed()->RpcError{RpcError::new(-32121,"Conversation changed; reload the list")}
@@ -59,7 +59,7 @@ impl Owner{
         });
         let title=r.body.title.chars().filter(|c|!c.is_control()).collect();
         Ok(IndependentChatSummary{chat_id:r.id.clone(),revision:r.revision,title,message_count:r.body.messages.len().try_into().map_err(|_|denied())?,
-            workspace_state:if ready{IndependentWorkspaceState::Ready}else{IndependentWorkspaceState::Unavailable} as i32})
+            workspace_state:(if ready{IndependentWorkspaceState::Ready}else{IndependentWorkspaceState::Unavailable}) as i32})
     }
     pub(crate) fn list(&self,req:ListIndependentChats)->Wire<IndependentChatPage>{
         self.authorize(&req.owner_session)?;

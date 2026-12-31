@@ -13,7 +13,7 @@ import {readCoordinatorSnapshot} from '../../vscode/src/coordinator_progress_mod
 import {decodeHostMessage} from '../../../ui/webview/src/contracts';
 import {decodeTaskCardDetailQuery} from '../../../ui/webview/src/task-card-details';
 import {boardSequence,decodeBoardEventBatch,type BoardEventBatch,type BoardEvent} from '../../../ui/webview/src/research-board-events';
-import type {ItemSummary,ResearchSummary} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
+import {IndependentWorkspaceState,type IndependentChatSummary,type ItemSummary,type ResearchSummary} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 
 const marker={version:1,purpose:'litshop-dev-preview'};
 const MAX_BODY=2048,MAX_WAITING=8,MAX_JSON=1024*1024;
@@ -25,7 +25,8 @@ class Problem extends Error{constructor(readonly status:number,readonly code:str
 const bad=()=>new Problem(400,'invalid_request');
 const stale=()=>new Problem(409,'stale_selection');
 const unavailable=()=>new Problem(503,'unavailable');
-export async function previewScope(root:string,daemon:string,history=false){
+export type IndependentPreviewMode='read'|'create';
+export async function previewScope(root:string,daemon:string,history=false,independent?:IndependentPreviewMode){
   await plainPath(root,'directory');
   // Marker is explicit, opt-in development use only. No discovery or user's default library.
   const markerPath=await plainPath(path.join(root,'.litshop-preview.json'),'file');
@@ -37,8 +38,10 @@ export async function previewScope(root:string,daemon:string,history=false){
   try{await lstat(path.join(root,'studies'));researchBase=await plainPath(path.join(root,'studies'),'directory');}catch(e){if((e as NodeJS.ErrnoException).code!=='ENOENT')throw e;}
   await plainPath(daemon,'file');
   const progressArchiveBase=history?await plainPath(path.join(root,'config','litshop'),'directory'):undefined;
-  const scope=await canonicalScope({executable:daemon,library,researchBase,...(progressArchiveBase?{progressArchiveBase}:{})});
-  if(scope.executable!==daemon||scope.library!==library||scope.researchBase!==researchBase||scope.progressArchiveBase!==progressArchiveBase||scope.metadataWrites)throw Error('Preview read-only scope mismatch');
+  const independentChatRoot=independent?await plainPath(path.join(root,'config','litshop'),'directory'):undefined;
+  const independentChatWorkspaceBase=independent==='create'?await plainPath(path.join(root,'chats'),'directory'):undefined;
+  const scope=await canonicalScope({executable:daemon,library,researchBase,...(progressArchiveBase?{progressArchiveBase}:{}),...(independentChatRoot?{independentChatRoot}:{}),...(independentChatWorkspaceBase?{independentChatWorkspaceBase}:{})});
+  if(scope.executable!==daemon||scope.library!==library||scope.researchBase!==researchBase||scope.progressArchiveBase!==progressArchiveBase||scope.independentChatRoot!==independentChatRoot||scope.independentChatWorkspaceBase!==independentChatWorkspaceBase||scope.metadataWrites)throw Error('Preview reviewed scope mismatch');
   return scope;
 }
 const headers=(res:ServerResponse)=>{
@@ -58,9 +61,9 @@ async function body(req:IncomingMessage){
 }
 function exactRows<T extends {id:string}>(rows:T[]){if(rows.length>64||rows.some(r=>!isUuid(r.id))||new Set(rows.map(r=>r.id)).size!==rows.length)throw unavailable();return new Map(rows.map(r=>[r.id,r]));}
 
-export async function openPreview(options:{root:string;daemon:string;assets:string;port:number;locale?:'en-US'|'zh-CN';visibleOrigin?:string;diagnostics?:boolean;watchSource?:WatchSource;history?:boolean}){
+export async function openPreview(options:{root:string;daemon:string;assets:string;port:number;locale?:'en-US'|'zh-CN';visibleOrigin?:string;diagnostics?:boolean;watchSource?:WatchSource;history?:boolean;independent?:IndependentPreviewMode}){
   const visibleOrigin=localPreviewOrigin(options.visibleOrigin),visibleHost=visibleOrigin?.slice('http://'.length);
-  const scope=await previewScope(options.root,options.daemon,options.history===true),files=await LiveAssets.open(options.assets,options.watchSource);
+  const scope=await previewScope(options.root,options.daemon,options.history===true,options.independent),files=await LiveAssets.open(options.assets,options.watchSource);
   let client:ApplicationClient;
   try{client=await ApplicationClient.connect(scope,hostProbe([],false),undefined,15000);}catch(e){await files.close();throw e;}
   let port=0,closed=false,pending=0,diagnosticCount=0;
@@ -68,7 +71,17 @@ export async function openPreview(options:{root:string;daemon:string;assets:stri
     if(options.diagnostics&&diagnosticCount++<20)process.stderr.write('Preview rejected: '+reason+'\n');
     throw new Problem(403,'forbidden');
   }
-  let library=new Map<string,ItemSummary>(),projects=new Map<string,ResearchSummary>();
+  let library=new Map<string,ItemSummary>(),projects=new Map<string,ResearchSummary>(),chats=new Map<string,IndependentChatSummary>();
+  let chatCursor:bigint|undefined;
+  const safeChat=(r:IndependentChatSummary)=>({id:r.chatId,title:r.title,revision:r.revision.toString(),messageCount:r.messageCount,workspaceReady:r.workspaceState===IndependentWorkspaceState.READY});
+  async function chatPage(before?:bigint){
+    if(!client.canReadIndependentChats)throw unavailable();
+    if(before===undefined){chats.clear();chatCursor=undefined;}else if(chatCursor!==before||chats.size>=256)throw stale();
+    const page=await client.independentChats(before),rows=page.chats;
+    for(const row of rows){if(!isUuid(row.chatId)||chats.has(row.chatId))throw stale();chats.set(row.chatId,row);}
+    chatCursor=chats.size<256?page.nextBefore:undefined;
+    return {chats:rows.map(safeChat),...(chatCursor?{nextBefore:chatCursor.toString()}:{}),hasMore:!!page.nextBefore};
+  }
   const literature=new LibraryInspectorModel(),progress=new ResearchProgressModel();
   let journalCheckpoint:{projectId:string;generation:string;watermark:string;includesCoordinator:boolean}|undefined;
   const locale=options.locale??'zh-CN';
@@ -77,7 +90,7 @@ export async function openPreview(options:{root:string;daemon:string;assets:stri
   async function api(req:IncomingMessage,url:string){
     if(client.isClosed)throw unavailable();
     const method=req.method;
-    if(method==='GET'&&url==='/api/preview/capabilities')return {version:1,readOnly:true,library:true,researchProgress:client.canReadProgress,...(client.canReadProgress?{researchTaskDetails:true}:{}),...(client.canReadProgressEvents?{researchProgressEvents:true}:{}),...(client.canReadCoordinatorProgress?{researchCoordinatorProgress:true}:{}),...(client.canReadCoordinatorHistory?{researchCoordinatorHistory:true}:{}),...(client.canReadTaskHistory?{researchTaskHistory:true}:{}),...(client.canReadCoordinatorEvents?{researchProgressCoordinatorEvents:true}:{})};
+    if(method==='GET'&&url==='/api/preview/capabilities')return {version:1,readOnly:true,library:true,researchProgress:client.canReadProgress,...(client.canReadIndependentChats?{independentChatRead:true}:{}),...(client.canCreateIndependentChat?{independentChatCreate:true}:{}),...(client.canReadProgress?{researchTaskDetails:true}:{}),...(client.canReadProgressEvents?{researchProgressEvents:true}:{}),...(client.canReadCoordinatorProgress?{researchCoordinatorProgress:true}:{}),...(client.canReadCoordinatorHistory?{researchCoordinatorHistory:true}:{}),...(client.canReadTaskHistory?{researchTaskHistory:true}:{}),...(client.canReadCoordinatorEvents?{researchProgressCoordinatorEvents:true}:{})};
     if(method==='GET'&&url==='/api/preview/library'){
       library.clear();const page=await client.list();library=exactRows(page.items);
       return {items:page.items.map(i=>({id:i.id,title:i.title,revision:i.revision.toString()})),hasMore:!!page.next};
@@ -87,9 +100,31 @@ export async function openPreview(options:{root:string;daemon:string;assets:stri
       const page=await client.studies();projects=exactRows(page.projects);
       return {projects:page.projects.map(p=>({id:p.id,name:p.name,generation:p.generation.toString()})),hasMore:!!page.next};
     }
+    if(method==='GET'&&url==='/api/preview/chats')return chatPage();
     if(method!=='POST')throw new Problem(404,'not_found');
-    if(!['/api/preview/library/select','/api/preview/research/select','/api/preview/research/task','/api/preview/research/task-details','/api/preview/research/events','/api/preview/research/coordinator','/api/preview/research/coordinator-history','/api/preview/research/task-history','/api/preview/clear'].includes(url))throw new Problem(404,'not_found');
+    if(!['/api/preview/library/select','/api/preview/research/select','/api/preview/research/task','/api/preview/research/task-details','/api/preview/research/events','/api/preview/research/coordinator','/api/preview/research/coordinator-history','/api/preview/research/task-history','/api/preview/chats/page','/api/preview/chats/read','/api/preview/chats/create','/api/preview/clear'].includes(url))throw new Problem(404,'not_found');
     const data=await body(req);
+    if(url==='/api/preview/chats/page'){
+      if(!exact(data,['before'])||!decimal(data.before))throw bad();
+      return chatPage(BigInt(data.before));
+    }
+    if(url==='/api/preview/chats/read'){
+      if(!client.canReadIndependentChats)throw unavailable();
+      if(!exact(data,['chatId','revision','messageIndex','byteOffset'])||!isUuid(data.chatId)||!decimal(data.revision)||typeof data.messageIndex!=='number'||!Number.isInteger(data.messageIndex)||data.messageIndex<0||data.messageIndex>8192||typeof data.byteOffset!=='number'||!Number.isInteger(data.byteOffset)||data.byteOffset<0||data.byteOffset>2*1024*1024)throw bad();
+      const row=chats.get(data.chatId);if(!row||row.revision.toString()!==data.revision)throw stale();
+      try{
+        const page=await client.readIndependentChat(row,{messageIndex:data.messageIndex,byteOffset:data.byteOffset});
+        return {summary:safeChat(page.summary!),chunks:page.chunks.map(c=>({messageIndex:c.messageIndex,byteOffset:c.byteOffset,human:c.human,text:c.text,messageComplete:c.messageComplete})),...(page.next?{next:{messageIndex:page.next.messageIndex,byteOffset:page.next.byteOffset}}:{})};
+      }catch{throw stale()}
+    }
+    if(url==='/api/preview/chats/create'){
+      if(!client.canCreateIndependentChat)throw unavailable();
+      if(!exact(data,['chatId'])||!isUuid(data.chatId)||data.chatId[14]!=='4'||!/[89ab]/.test(data.chatId[19]))throw bad();
+      // Only an explicitly chosen private preview owner workspace base;
+      // no data paths, runtime attach, prompt or execution commands.
+      if(chats.size>=256&&!chats.has(data.chatId))throw unavailable();
+      try{const row=await client.createIndependentChat(data.chatId);chats.set(row.chatId,row);return safeChat(row);}catch{throw stale()}
+    }
     if(url==='/api/preview/library/select'){
       if(!exact(data,['itemId','revision'])||!isUuid(data.itemId)||!decimal(data.revision))throw bad();
       const row=library.get(data.itemId);if(!row||row.revision.toString()!==data.revision)throw stale();
@@ -146,7 +181,7 @@ export async function openPreview(options:{root:string;daemon:string;assets:stri
       }catch(e){journalCheckpoint=undefined;if(e instanceof Problem)throw e;throw stale()}
     }
     if(!exact(data,['view'])||(data.view!=='library'&&data.view!=='research'))throw bad();
-    if(data.view==='library')literature.clear();else{journalCheckpoint=undefined;await progress.clear()}return {ok:true};
+    if(data.view==='library')literature.clear();else{journalCheckpoint=undefined;chats.clear();chatCursor=undefined;await progress.clear()}return {ok:true};
   }
   const server=http.createServer({maxHeaderSize:8192,requestTimeout:25000},(req,res)=>{
     headers(res);const reject=(e:unknown)=>{if(res.headersSent){res.destroy();return;}const p=e instanceof Problem?e:unavailable();json(res,p.status,{error:p.code});};
