@@ -215,6 +215,20 @@ UI 及 Agent 通过结构化操作卡片查看 actor role、名称、时间、�
 6. 1万/10万文件，真实 .venv/node_modules，多 GB 科研输出、同文件中间改写、多 Agent 并行；测启动/封存/提交和撤销 P50/P95、磁盘额外字节、峰值内存，避免编造速度。
 7. 研究成果及关联文献不变，网络、副作用、私密路径和工作区外操作边界。用户未授权网络则保持禁用；所有临时文件使用已授权 workspace/tmp。
 
+## 8.1. 依赖层与工作区 Revert/Forward 的统一事务（21:51 CST 用户确认）
+
+**不得实现两套操作。** worktree 的依赖共享、版本存储与撤销/重做属于同一个 Workspace Transaction Engine；DependencyLayerProvider 只是内部物化/存储后端，不拥有独立的操作记录、版本游标或回滚按钮。也不将 Git 自身提交历史作为工作区撤销的第二套系统。
+
+同一个操作提交包含源码、lockfile、node_modules / .venv 等正式依赖目录以及生成成果的逻辑变化。若有依赖安装、删除、patch 或升级，其原始依赖层 ID、不可变基线、私有写层、变更的文件版本及相应 lockfile 都在**同一 operation_id、generation 和持久化提交意图**内；undo/redo 只重新物化已保存的状态，绝不重执行 npm/pnpm/pip install 或原命令。临时 tmp 仍按统一工作区策略处理。
+
+- 依赖环境 ID 依据锁文件内容、平台/架构、Node ABI 或 Python 环境、包管理器版本、构建/安装配置及特殊 patch/原生依赖环境。仅相同 lockfile 不代表产物完全可交换；不能把不同平台或 postinstall 结果强行共享。
+- Linux 使用同一个封存只读 lower + 各 worktree/执行事务独立 upper/workdir，正式生成提交后封存新依赖版本。APFS clone / ReFS block cloning 等同样提供独立 inode/文件写时复制，普通 NTFS 等则根据真实能力复制，pnpm store 仅作受管理的包内容共享优化。禁止跨任务共享可写 node_modules 整目录或把普通硬链接当写时复制。
+- 一个 generation 只对应一份可核验完整逻辑文件树；依赖层指针和文件版本映射只是内部实现，统一由 operation journal 发布。若任何依赖层/文件版本缺失、失效、修改冲突、无法保真或提交被打断，整个操作进入恢复/冲突状态，不先成功切换源码再声称依赖已恢复。
+- 与 Node 类似，Python wheels、Cargo package 缓存可候选共享内容；已安装 .venv、node_modules、正式 build 成果仍是工作区状态。特别核对 .venv/shebang/可执行路径、绝对安装前缀和原生库 ABI；恢复旧版本若不能在当前工作区可验证地物化，应显式失败，而非自动重新安装或修改源历史。
+- 版本 GC 依据全部保留历史 generation、可撤销/可重做边、快照/导出引用及活跃任务租约，不能为了节省空间回收仍被历史引用的依赖层。跨平台导出/迁移按逻辑文件树和引用清单，必要时物化完整正式依赖，不能只指向本地 package cache。
+
+验收：在两个 worktree/Agent 上基于同一依赖层，A 升级包/修改 lockfile/删除旧依赖文件并生成输出，B 的依赖指纹、原文件、输出保持不变；Undo A 恢复源、lockfile、完整依赖字节、产物，Forward A 恢复后态，安装进程计数不增加。并行改变同一个依赖层引用/lockfile 时按统一冲突规则拒绝覆盖；在依赖与普通文件联合提交各阶段注入故障，恢复后无混合旧新状态。以上只为长期研究 feature 设计，尚未实现，不加入 dev。
+
 ## 9. 实施顺序（等待批准）
 
 A. C++ 公共事务/版本/日志/恢复核心 + portable real-tree backend。直接工具精确前后像，私有工作区真实进程的 exec 事务、revert/redo/diff、完整操作日志。
