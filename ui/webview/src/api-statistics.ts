@@ -169,3 +169,31 @@ export function createApiStatisticsPanel(opts:ApiStatisticsOptions){
     else if(active&&!active.isConnected)close.focus({preventScroll:true})
   }});
 }
+
+/** Native dialogs occupy the viewport top layer; anchor this one to the live
+ * conversation rather than to the viewport or the trigger button. */
+export function anchorApiStatistics(dialog:HTMLDialogElement,pane:Element|null):()=>void{
+  const win=dialog.ownerDocument?.defaultView;
+  if(!pane||!win||!pane.getBoundingClientRect)return ()=>{};
+  let observer:ResizeObserver|undefined;
+  const release=()=>{observer?.disconnect();win.removeEventListener('resize',place);win.removeEventListener('scroll',place,true)};
+  const place=()=>{
+    if(!dialog.isConnected||!dialog.open){release();return}
+    const r=pane.getBoundingClientRect(),box=dialog.getBoundingClientRect();
+    const width=dialog.ownerDocument.documentElement.clientWidth,height=dialog.ownerDocument.documentElement.clientHeight;
+    const center=(lo:number,hi:number,size:number,extent:number)=>{
+      const visibleCenter=(Math.max(0,lo)+Math.min(extent,hi))/2;
+      return Math.max(12+size/2,Math.min(extent-12-size/2,visibleCenter));
+    };
+    dialog.style.left=center(r.left,r.right,box.width,width)+'px';
+    dialog.style.top=center(r.top,r.bottom,box.height,height)+'px';
+  };
+  place();
+  if(win.ResizeObserver){
+    observer=new win.ResizeObserver(place);
+    for(let el:Element|null=pane;el;el=el.parentElement)observer.observe(el);
+    observer.observe(dialog);
+  }
+  win.addEventListener('resize',place);win.addEventListener('scroll',place,true);
+  return release;
+}

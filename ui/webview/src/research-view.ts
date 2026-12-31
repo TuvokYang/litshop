@@ -1,5 +1,5 @@
 import {renderRichContent} from './rich-content.js';
-import {createApiStatisticsPanel} from './api-statistics.js';
+import {anchorApiStatistics,createApiStatisticsPanel} from './api-statistics.js';
 import {decodeHostMessage,taskDisplayTitle,formatTokens,formatBalance,progressLabels,isWorkspaceFileRef,visibleArtifactActions,type ArtifactRef,type Command,type CommandEnvelope,type ResearchHost,type ResearchSnapshot,type ChoiceGroup,type TodoRow,type Statistics,type Role,type TaskState,type ProgressCounts,type ProgressTimes,type EffectiveWork,type RecordedTurn,type ActualAgent,type ProgressTaskRow,type ToolCounts,type ObservedExecution} from './contracts.js';
 import {decodeCoordinatorHistory,decodeTaskHistory,type CoordinatorHistorySnapshot,type TaskHistorySnapshot,type HistoryMetrics,type CoordinatorHistoryTurn,type TaskCompletionSnapshot} from './coordinator-history-presentation.js';
 import {decodeCoordinatorSnapshot,type CoordinatorSnapshot} from './coordinator-presentation.js';
@@ -181,6 +181,7 @@ export class ResearchView {
   private documentPanel?:ArtifactTabPanel;
   private overlay?:'progress';
   private headerExpanded=true;
+  private releaseStatsAnchor?:()=>void;
   private statsDialog?:ReturnType<typeof createApiStatisticsPanel>;
   private activeTab:'work'|'activity'='work';
   private panel?:'policy'|'usage'|'agent'|'model'|'thinking'|'queue'|'context'|'quota'|'balance';
@@ -414,6 +415,7 @@ export class ResearchView {
   }
   private closeStatistics(restoreFocus:boolean){
     const d=this.statsDialog;if(!d)return;
+    this.releaseStatsAnchor?.();this.releaseStatsAnchor=undefined;
     this.statsDialog=undefined;if(d.open)d.close();d.remove();
     const trigger=this.root.querySelector<HTMLButtonElement>('.task-header-stat-button');
     trigger?.setAttribute('aria-expanded','false');if(restoreFocus)trigger?.focus({preventScroll:true});
@@ -422,9 +424,10 @@ export class ResearchView {
    * Removing and reinserting a dialog would silently release native modality. */
   private replaceView(content:HTMLElement){
     const d=this.statsDialog;
-    if(!d?.open||d.parentElement!==this.root){this.statsDialog=undefined;this.root.replaceChildren(content);return}
+    if(!d?.open||d.parentElement!==this.root){this.releaseStatsAnchor?.();this.releaseStatsAnchor=undefined;this.statsDialog=undefined;this.root.replaceChildren(content);return}
     for(const n of Array.from(this.root.children))if(n!==d)n.remove();
     this.root.insertBefore(content,d);
+    this.releaseStatsAnchor?.();this.releaseStatsAnchor=anchorApiStatistics(d,content.querySelector('.conversation-pane'));
     const h=this.coordinator?this.coordinatorHistory:this.taskHistory;
     d.updateHistory(h?.availability==='available'?h.turns:[],h?.hasMore)
   }
@@ -445,7 +448,7 @@ export class ResearchView {
     const history=main?this.coordinatorHistory:this.taskHistory,observed=taskHeaderMetrics(s,history),compact=compactHeaderUsage(s,history);
     const stat=button('','task-header-stat-button',()=>{if(this.statsDialog?.open)return;
       const dialog=createApiStatisticsPanel({turns:history?.availability==='available'?history.turns:[],hasMore:history?.hasMore,onClose:()=>this.closeStatistics(true)});
-      this.statsDialog=dialog;this.root.append(dialog);dialog.showModal();stat.setAttribute('aria-expanded','true')});
+      this.statsDialog=dialog;this.root.append(dialog);dialog.showModal();this.releaseStatsAnchor=anchorApiStatistics(dialog,this.root.querySelector('.conversation-pane'));stat.setAttribute('aria-expanded','true')});
     stat.title=compact.join('  ')+(observed.coverage?' · '+observed.coverage:'')+(compact[4]!=='TPM:—'?' · TPM = 已报告轮次输入及输出 Token / 关联实际历时（分钟）':'')+' · 金额未报告；账户余额不计入任务消费';stat.setAttribute('aria-label','查看 API 速率历史');stat.setAttribute('aria-expanded',String(!!this.statsDialog?.open));stat.setAttribute('aria-haspopup','dialog');stat.append(this.glyph('chart'),el('span','task-header-usage',compact.join('  ')));
     toolbar.append(stat);head.append(toolbar,feedback);
     const title=el('div','task-title');const role=s.progress?.actualAgent?.role??s.role??s.progress?.assignedRole?.role;if(role){const g=this.glyph('agent-'+role);g.title=roleNames[role]+(!s.progress?.actualAgent?.role&&!s.role&&s.progress?.assignedRole?'（已分派）':'');title.append(g)}
