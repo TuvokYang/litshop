@@ -2292,9 +2292,18 @@ impl Workbench {
                     Ok(())
                 })();
                 saved.context(crate::i18n::text("package.dialog.report-failed"))?;
-                Ok(jobs::Outcome::message(crate::i18n::format_text("package.dialog.zotero-finished",&[
-                    ("imported",report.imported_units.to_string()),("skipped",report.skipped_units.to_string()),("path",crate::path_display::visible_path(&dest))
-                ])))
+                let count = report.index_warnings.len();
+                let mut args = vec![
+                    ("imported",report.imported_units.to_string()),("skipped",report.skipped_units.to_string()),
+                    ("path",crate::path_display::visible_path(&dest)),
+                ];
+                let key = if count == 0 { "package.dialog.zotero-finished" } else {
+                    args.push(("warnings", count.to_string()));
+                    "package.dialog.zotero-index-deferred"
+                };
+                let mut outcome = jobs::Outcome::message(crate::i18n::format_text(key,&args));
+                outcome.import_index_warning_count = count;
+                Ok(outcome)
             },
             cx,
         )

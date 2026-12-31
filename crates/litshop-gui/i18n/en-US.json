@@ -8866,6 +8866,14 @@
     "compact": "Failed",
     "full": "Worker stopped unexpectedly. Committed data is retained; reopen the library."
   },
+  "package.dialog.index-deferred": {
+    "compact": "Pending",
+    "full": "Imported; indexing incomplete"
+  },
+  "package.dialog.zotero-index-deferred": {
+    "compact": "Pending",
+    "full": "Imported {imported}, skipped {skipped}. Indexing incomplete: {warnings} warnings. Report: {path}"
+  },
   "package.dialog.zotero-finished": {
     "compact": "Complete",
     "full": "Imported {imported}, skipped {skipped}. Report: {path}"

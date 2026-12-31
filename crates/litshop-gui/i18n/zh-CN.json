@@ -8866,6 +8866,14 @@
     "compact": "失败",
     "full": "后台任务意外退出；已提交的数据保留，请重新打开文献库"
   },
+  "package.dialog.index-deferred": {
+    "compact": "待补全",
+    "full": "导入完成，索引待补全"
+  },
+  "package.dialog.zotero-index-deferred": {
+    "compact": "待补全",
+    "full": "导入完成，索引待补全：{warnings} 条警告。新增 {imported}，跳过 {skipped}。报告：{path}"
+  },
   "package.dialog.zotero-finished": {
     "compact": "完成",
     "full": "新增 {imported}，跳过 {skipped}。报告：{path}"
