@@ -13,6 +13,7 @@ type Wire<T>=std::result::Result<T,RpcError>;
 fn unavailable()->RpcError{RpcError::new(-32150,"Native Research Owner unavailable")}
 fn stale()->RpcError{RpcError::new(-32151,"Research scope, task, profile or session changed; reload")}
 fn denied()->RpcError{RpcError::new(-32152,"Exact native research owner review denied or unavailable")}
+fn resident_scope_error(error:RpcError)->RpcError{match error.code{-32150=>RpcError::new(-32164,"Native resident verification unavailable"),-32602=>error,_=>RpcError::new(-32165,"Native resident project or scheduler changed; reload")}}
 fn graph_scope_error(error:RpcError)->RpcError{match error.code{-32150=>RpcError::new(-32160,"Native GraphControl unavailable"),-32602=>error,_=>RpcError::new(-32161,"Native graph project or scheduler changed; reload")}}
 fn invalid()->RpcError{RpcError::new(-32602,"Invalid native research request")}
 fn id()->String{Uuid::new_v4().to_string()}
@@ -31,14 +32,14 @@ fn connection_failure(failure:Option<AcpConnectFailure>)->i32{
 fn terminal(p:TaskStatus)->bool{matches!(p,TaskStatus::Succeeded|TaskStatus::Failed|TaskStatus::Cancelled|TaskStatus::Interrupted|TaskStatus::Invalidated)}
 fn target(scope:&NativeResearchScope)->Wire<NativeResearchTarget>{let target=NativeResearchTarget::try_from(scope.target).map_err(|_|invalid())?;if !uuid(&scope.project_id)||scope.project_generation==0||match target{NativeResearchTarget::Main=>scope.task_id.is_some()||scope.task_revision.is_some(),NativeResearchTarget::Manual=>!scope.task_id.as_ref().is_some_and(|s|uuid(s))||!scope.task_revision.is_some_and(|r|r>0),_=>true}{return Err(invalid())}Ok(target)}
 fn matches_source(scope:&NativeResearchScope,header:&ManualChatHeader)->bool{header.source.project_id==scope.project_id&&header.source.project_generation==scope.project_generation&&Some(header.source.task_id.as_str())==scope.task_id.as_deref()&&Some(header.source.task_revision)==scope.task_revision}
-fn profile_config(l:&AgentLaunchReview,root:&Path)->Wire<NativeIndependentLaunchDetails>{
+pub(crate) fn profile_config(l:&AgentLaunchReview,root:&Path)->Wire<NativeIndependentLaunchDetails>{
     let p=l.profile();let guard=ResultGuard::default();
     // No raw environment values or secrets. Core uses a disposable provider
     // directory; project control path is displayed for the owner only.
     let details=NativeIndependentLaunchDetails{profile_name:p.name.clone(),profile_revision:p.revision,program:l.program().to_str().ok_or_else(invalid)?.into(),executable_sha256:l.sha256().into(),argv:p.launch_args().map_err(|_|unavailable())?,workspace:root.to_str().ok_or_else(invalid)?.into(),working_directory:None,environment_refs:p.environment_refs.clone(),network_summary:l.network_summary(),auxiliary_inputs:l.auxiliary_hashes().iter().map(|(path,hash)|Ok(NativeIndependentLaunchInput{path:path.to_str().ok_or_else(invalid)?.into(),sha256:hash.clone()})).collect::<Wire<Vec<_>>>()?,config_choices:p.config_choices.iter().map(|c|NativeIndependentLaunchChoice{id:c.id.clone(),value:Some(match &c.value{ConfigValue::Select(v)=>native_independent_launch_choice::Value::Select(v.clone()),ConfigValue::Boolean(v)=>native_independent_launch_choice::Value::Boolean(*v)})}).collect(),custom_prompt:(!p.custom_prompt.trim().is_empty()).then(||p.custom_prompt.clone()),persistent_auth_home:p.persistent_auth_home,os_contained:false,timeout_seconds:p.timeout_seconds};
     if !valid_launch(&details,&guard)||l.cwd().is_some(){return Err(denied())}Ok(details)
 }
-fn valid_launch(l:&NativeIndependentLaunchDetails,guard:&ResultGuard)->bool{
+pub(crate) fn valid_launch(l:&NativeIndependentLaunchDetails,guard:&ResultGuard)->bool{
     bounded(&l.profile_name,256)&&l.profile_revision>0&&bounded(&l.program,4096)&&sha(&l.executable_sha256)&&bounded(&l.workspace,4096)&&l.working_directory.is_none()&&!l.os_contained&&(1..=3600).contains(&l.timeout_seconds)
         &&l.argv.len()<=128&&l.argv.iter().all(|s|s.len()<=4096&&!s.chars().any(char::is_control)&&guard.check_bytes(s.as_bytes()).is_ok())
         &&l.environment_refs.len()<=32&&l.environment_refs.iter().all(|s|bounded(s,128)&&s.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'_'))
@@ -70,6 +71,7 @@ pub(crate) struct NativeResearchOwner{
     root:RootBinding,config:RootBinding,project:StudyProject,reviewed_project:StudySnapshot,session:String,runner:Option<StudyRunner>,profiles:Option<Profiles>,view:Option<View>,guard:ResultGuard,
     preview_epoch:Option<String>,preview_turn:Option<u64>,preview:String,truncated:bool,
     graph:crate::native_graph_control::GraphLane,
+    resident:crate::native_resident_verification::ResidentLane,
 }
 impl NativeResearchOwner{
     pub(crate) fn open(root:&Path,config:&Path,library:&Path,expected_project:&str,expected_generation:u64)->Result<Self>{
@@ -79,7 +81,7 @@ impl NativeResearchOwner{
         litshop_research::study_project::validate_disjoint(root.path(),config.path())?;litshop_research::study_project::validate_disjoint(config.path(),library)?;
         config.verify_optional_plain_file("agent-profiles.json")?;let project=StudyProject::open(root.path(),library)?;
         let reviewed_project=project.snapshot()?;ensure!(reviewed_project.id==expected_project&&reviewed_project.generation==expected_generation,"Selected research identity differs from reviewed root");
-        Ok(Self{root,config,project,reviewed_project,session:id(),runner:None,profiles:None,view:None,guard:ResultGuard::default(),preview_epoch:None,preview_turn:None,preview:String::new(),truncated:false,graph:Default::default()})
+        Ok(Self{root,config,project,reviewed_project,session:id(),runner:None,profiles:None,view:None,guard:ResultGuard::default(),preview_epoch:None,preview_turn:None,preview:String::new(),truncated:false,graph:Default::default(),resident:Default::default()})
     }
     pub(crate) fn activate(&mut self,host:Option<&HostCapabilities>)->Result<()>{
         if host.is_some_and(|h|h.native_research_review){self.root.verify()?;self.config.verify()?;self.project.revalidate()?;
@@ -87,6 +89,7 @@ impl NativeResearchOwner{
             // ordinary read clients never open/recover a scheduler.
             self.runner=Some(StudyRunner::new_with_result_guard(self.project.open_reviewed_native_schedule(&self.reviewed_project)?,8,self.guard.clone())?);
             self.graph.enable(host.is_some_and(|h|h.native_graph_review));
+            self.resident.enable(host.is_some_and(|h|h.native_resident_review));
         }Ok(())
     }
     pub(crate) fn active(&self)->bool{self.runner.is_some()}
@@ -195,6 +198,22 @@ impl NativeResearchOwner{
         let snapshot=self.authorize(scope).map_err(graph_scope_error)?;self.poll().map_err(graph_scope_error)?;let runner=self.runner.as_mut().ok_or_else(unavailable)?;
         self.graph.finish(&self.project,&snapshot,runner,prepared,decision)
     }
-    pub(crate) fn shutdown(&mut self)->Result<()>{self.graph.enable(false);self.view=None;self.profiles=None;if let Some(runner)=self.runner.take(){runner.shutdown_blocking()?;}Ok(())}
+    pub(crate) fn resident_enabled(&self)->bool{self.active()&&self.resident.enabled()}
+    pub(crate) fn resident_view(&mut self,request:NativeResidentViewRequest)->Wire<NativeResidentView>{
+        if !self.resident_enabled(){return Err(RpcError::new(-32164,"Native resident verification unavailable"))}let scope=request.scope.as_ref().ok_or_else(invalid)?;if target(scope)?!=NativeResearchTarget::Main{return Err(invalid())}
+        self.authorize(scope).map_err(resident_scope_error)?;self.poll().map_err(resident_scope_error)?;let runner=self.runner.as_ref().ok_or_else(unavailable)?;
+        self.resident.view(&self.project,runner,request,&self.guard)
+    }
+    pub(crate) fn resident_prepare(&mut self,request:NativeResidentControlRequest)->Wire<crate::native_resident_verification::PreparedResident>{
+        if !self.resident_enabled(){return Err(RpcError::new(-32164,"Native resident verification unavailable"))}let scope=request.scope.as_ref().ok_or_else(invalid)?;if target(scope)?!=NativeResearchTarget::Main{return Err(invalid())}
+        self.authorize(scope).map_err(resident_scope_error)?;self.poll().map_err(resident_scope_error)?;let runner=self.runner.as_mut().ok_or_else(unavailable)?;
+        self.resident.prepare(&self.project,runner,request,&self.guard)
+    }
+    pub(crate) fn resident_finish(&mut self,prepared:crate::native_resident_verification::PreparedResident,decision:NativeResidentActionDecision)->Wire<NativeResidentControlResult>{
+        if !self.resident_enabled(){return Err(RpcError::new(-32164,"Native resident verification unavailable"))}let scope=prepared.challenge.request.as_ref().and_then(|r|r.scope.as_ref()).ok_or_else(invalid)?;
+        self.authorize(scope).map_err(resident_scope_error)?;self.poll().map_err(resident_scope_error)?;let runner=self.runner.as_mut().ok_or_else(unavailable)?;
+        self.resident.finish(&self.project,runner,prepared,decision,&self.guard)
+    }
+    pub(crate) fn shutdown(&mut self)->Result<()>{self.graph.enable(false);self.resident.enable(false);self.view=None;self.profiles=None;if let Some(runner)=self.runner.take(){runner.shutdown_blocking()?;}Ok(())}
 }
 impl Drop for NativeResearchOwner{fn drop(&mut self){let _=self.shutdown();}}

@@ -1,3 +1,4 @@
+import {createEvidenceDialog,type EvidenceLoader} from './research-evidence-dialog.js';
 import {graphRevisionLabel} from './research-graph-records.js';
 import {renderRichContent} from './rich-content.js';
 import {anchorApiStatistics,createApiStatisticsPanel} from './api-statistics.js';
@@ -193,13 +194,15 @@ export class ResearchView {
   private drafts=new Map<string,string>();
   private request=0;
   private pendingSubmissions=new Map<string,{requestId:string;text:string}>();
-  private cardDetails?:TaskCardHover;
-  constructor(private readonly root:HTMLElement,private readonly host:ResearchHost,private readonly iconBase=new URL('icons/',import.meta.url),loadDetails?:TaskCardDetailLoader,private readonly selectMain?:(projectId:string,viewRevision:number,conversationId:string,mainRevision:string)=>void,private readonly navigateHandoff?:(query:HandoffNavigation)=>void,private readonly loadHandoffDetail?:(query:HandoffDetailQuery)=>Promise<unknown>){if(loadDetails)this.cardDetails=new TaskCardHover(root.ownerDocument,loadDetails,()=>this.snapshot?.locale??'zh-CN')}
+  private cardDetails?:TaskCardHover;private evidenceDialog?:ReturnType<typeof createEvidenceDialog>;
+  constructor(private readonly root:HTMLElement,private readonly host:ResearchHost,private readonly iconBase=new URL('icons/',import.meta.url),loadDetails?:TaskCardDetailLoader,private readonly selectMain?:(projectId:string,viewRevision:number,conversationId:string,mainRevision:string)=>void,private readonly navigateHandoff?:(query:HandoffNavigation)=>void,private readonly loadHandoffDetail?:(query:HandoffDetailQuery)=>Promise<unknown>,private readonly evidenceLoader?:EvidenceLoader){if(loadDetails)this.cardDetails=new TaskCardHover(root.ownerDocument,loadDetails,()=>this.snapshot?.locale??'zh-CN')}
   applyHostMessage(raw:unknown):boolean {
     const m=decodeHostMessage(raw);if(!m)return false;
-    if(m.type==='research.clear'){this.cardDetails?.invalidate();this.documentPanel?.clear();this.coordinator=undefined;this.coordinatorHistory=undefined;this.taskHistory=undefined;this.resetHandoffs();this.offeredCoordinator=undefined;this.snapshot=undefined;this.overlay=undefined;this.panel=undefined;this.closeStatistics(false);this.root.replaceChildren();return true}
+    if(m.type==='research.clear'){this.evidenceDialog?.dispose();this.evidenceDialog=undefined;this.cardDetails?.invalidate();this.documentPanel?.clear();this.coordinator=undefined;this.coordinatorHistory=undefined;this.taskHistory=undefined;this.resetHandoffs();this.offeredCoordinator=undefined;this.snapshot=undefined;this.overlay=undefined;this.panel=undefined;this.closeStatistics(false);this.root.replaceChildren();return true}
     const old=this.snapshot,s=m.snapshot;
     if(old&&old.projectId===s.projectId&&old.taskId===s.taskId&&s.revision<=old.revision)return false;
+    if(old&&old.projectId===s.projectId&&old.progress?.projectGeneration===s.progress?.projectGeneration&&old.progress?.selection==='project'&&s.progress?.selection==='project'){this.evidenceDialog?.invalidate();}
+    else{this.evidenceDialog?.dispose();this.evidenceDialog=undefined;}
     this.coordinator=undefined;this.coordinatorHistory=undefined;this.taskHistory=undefined;this.resetHandoffs();this.offeredCoordinator=undefined;
     if(!old||old.projectId!==s.projectId||old.taskId!==s.taskId){this.overlay=undefined;this.panel=undefined;this.headerExpanded=true;this.closeStatistics(false);this.activeTab='work'}
     const key=this.key(s),pending=this.pendingSubmissions.get(key);
@@ -247,7 +250,7 @@ export class ResearchView {
     const next=decodeCoordinatorSnapshot(value);if(!next?.main)return false;const history=historyValue===undefined?undefined:decodeCoordinatorHistory(historyValue);
     if(historyValue!==undefined&&(!history||history.projectId!==next.projectId||history.generation!==next.generation||history.viewRevision!==next.viewRevision||history.conversationId!==next.main.conversationId||history.mainRevision!==next.main.revision))return false;
     if(!this.coordinator||this.coordinator.main?.conversationId!==next.main.conversationId){this.overlay=undefined;this.panel=undefined;this.headerExpanded=true;this.closeStatistics(false);this.activeTab='work'}
-    this.cardDetails?.invalidate();this.snapshot=undefined;this.documentPanel?.clear();this.coordinator=next;this.coordinatorHistory=history;this.taskHistory=undefined;this.resetHandoffs();this.render();return true;
+    this.evidenceDialog?.dispose();this.evidenceDialog=undefined;this.cardDetails?.invalidate();this.snapshot=undefined;this.documentPanel?.clear();this.coordinator=next;this.coordinatorHistory=history;this.taskHistory=undefined;this.resetHandoffs();this.render();return true;
   }
   // Native artifact owners can publish a bounded, verified document through
   // this separately scoped seam. The ordinary read-only HTTP adapter never
@@ -328,7 +331,9 @@ export class ResearchView {
       const offer=this.offeredCoordinator,main=offer?.main;if(main&&offer&&this.selectMain){
         const row=el('div','projection-record'),entry=button('','task-text-trigger',()=>this.selectMain?.(offer.projectId,offer.viewRevision,main.conversationId,main.revision));entry.append(this.glyph('agent-coordinator'),el('span','',main.title??main.name));row.append(entry,this.countLabel(main.todoCounts));if(main.summary)row.append(el('div','summary-overview',main.summary));section.append(row);
       }
-      const overall=el('div','projection-section-title');overall.append(el('span','','研究进度'),this.countLabel(p.taskCounts));section.append(overall);
+      const overall=el('div','projection-section-title');overall.append(el('span','','研究进度'),this.countLabel(p.taskCounts));
+      if(p.canReadEvidence&&p.projectGeneration&&this.evidenceLoader){const b=this.iconButton('lit-unit','关联文献',()=>{if(this.snapshot!==s||!this.evidenceLoader||!p.projectGeneration)return;this.evidenceDialog?.dispose();const result=createEvidenceDialog(this.root.ownerDocument,{projectId:s.projectId,generation:p.projectGeneration,viewRevision:s.revision},this.evidenceLoader,s.locale??'zh-CN');this.evidenceDialog=result;this.root.ownerDocument.body.append(result.dialog);result.dialog.showModal();result.start();});overall.append(b)}
+      section.append(overall);
       const tasks=p.tasks??[];const byId=new Map(tasks.map(t=>[t.id,t]));const ancestors=(task:ProgressTaskRow)=>{const seen=new Set([task.id]);let depth=0,id=task.parentId;while(id&&byId.has(id)&&!seen.has(id)&&depth<16){seen.add(id);depth++;id=byId.get(id)?.parentId}return depth};
       const tree=el('div','projection-task-tree');tree.setAttribute('role','list');const emitted=new Set<string>();
       const emit=(task:ProgressTaskRow)=>{if(emitted.has(task.id))return;emitted.add(task.id);const row=el('div','projection-record');row.setAttribute('role','listitem');row.style.paddingInlineStart=Math.min(ancestors(task)*16,64)+'px';

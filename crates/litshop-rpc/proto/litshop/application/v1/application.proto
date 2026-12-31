@@ -51,6 +51,7 @@ message Capabilities {
   bool research_coordinator_progress = 76; // distinct verified main Coordinator; read-only
   bool research_task_history = 79; // reviewed immutable actual child attempt text
   bool research_handoff_history = 84; // owner-scoped same-journal handoff cards and lazy detail
+  bool research_evidence = 86; // held project evidence records; read-only
   bool research_board_signals = 85; // project-scoped retained routed signal journal, read-only
   bool research_progress_coordinator_events = 78; // RPC75 opt-in expanded structural events
   bool agent_settings_owner = 80; // explicitly bound native stdio only
@@ -79,6 +80,7 @@ message Capabilities {
   bool native_research_owner = 150; // explicit private native stdio only
   string native_research_session = 151;
   bool native_graph_control = 160; // exact native Research owner + separate review capability
+  bool native_resident_verification = 162; // exact private Research owner + separate host review
   // Exact bounded metadata enrichment for native virtual literature rows.
   uint32 desktop_cell_max_batch = 130; // 0 means unavailable
 }
@@ -99,6 +101,7 @@ message HostCapabilities {
   bool native_independent_agent_auth = 141;
   bool native_research_review = 150;
   bool native_graph_review = 160;
+  bool native_resident_review = 162;
 }
 message ItemCursor { string title = 1; string id = 2; }
 message ListItems { ItemCursor after = 1; uint32 limit = 2; }
@@ -121,6 +124,7 @@ message ItemDetail {
   // logical manifest digest. Extra/reserved metadata and paths are excluded.
   EditableMetadata editable = 10;
   string manifest_sha256 = 11;
+  LiteratureVerificationSummary verification = 12; // exact current persisted library record only
 }
 // Exact revision-bound desktop cells. These are read-only display metadata,
 // not editable manifests, attachment paths, full text or writer grants.
@@ -171,6 +175,7 @@ message ApplicationRequest {
     ReadTaskHistory read_task_history = 79;
     ReadHandoffHistory read_handoff_history = 84;
     ReadBoardSignals read_board_signals = 85;
+    ReadResearchEvidence read_research_evidence = 86;
     ListAgentSettingsProfiles list_agent_settings_profiles = 80;
     ChangeAgentSettingsRole change_agent_settings_role = 81;
     InboundMcpStatusRequest inbound_mcp_status = 90;
@@ -194,6 +199,8 @@ message ApplicationRequest {
     NativeResearchHistoryRequest native_research_history = 153;
     NativeGraphViewRequest native_graph_view = 160;
     NativeGraphControlRequest native_graph_control = 161;
+    NativeResidentViewRequest native_resident_view = 162;
+    NativeResidentControlRequest native_resident_control = 163;
     ReadDesktopCells read_desktop_cells = 130;
   }
 }
@@ -220,6 +227,7 @@ message ApplicationResponse {
     TaskHistoryPage task_history_page = 79;
     HandoffHistoryPage handoff_history_page = 84;
     BoardSignalsPage board_signals_page = 85;
+    ResearchEvidencePage research_evidence_page = 86;
     AgentSettingsProfiles agent_settings_profiles = 80;
     AgentSettingsRoleResult agent_settings_role_result = 81;
     InboundMcpStatus inbound_mcp_status = 90;
@@ -241,6 +249,8 @@ message ApplicationResponse {
     NativeResearchHistory native_research_history = 153;
     NativeGraphView native_graph_view = 160;
     NativeGraphControlResult native_graph_control_result = 161;
+    NativeResidentView native_resident_view = 162;
+    NativeResidentControlResult native_resident_control_result = 163;
     DesktopCells desktop_cells = 130;
   }
 }
@@ -772,6 +782,7 @@ message HostRequest {
     ReviewNativeIndependentAgentAuth review_native_independent_auth = 141;
     ReviewNativeResearchAction review_native_research_action = 150;
     ReviewNativeGraphAction review_native_graph_action = 160;
+    ReviewNativeResidentAction review_native_resident_action = 162;
   }
 }
 message HostResponse {
@@ -789,6 +800,7 @@ message HostResponse {
     NativeIndependentAgentAuthDecision native_independent_auth_decision = 141;
     NativeResearchActionDecision native_research_action_decision = 150;
     NativeGraphActionDecision native_graph_action_decision = 160;
+    NativeResidentActionDecision native_resident_action_decision = 162;
   }
 }
 message ApplicationEvent {
@@ -2191,4 +2203,345 @@ message NativeGraphControlResult {
     NativeGraphProposalOutcome proposal = 2;
     NativeGraphPinReceipts pins = 3;
   }
+}
+
+// Resident literature verification: same sole native Research writer. A
+// separate reviewed launch, attached reference set, registry route and
+// selected claim are distinct authorities. No HTTP/browser writer.
+enum NativeResidentPhase {
+  NATIVE_RESIDENT_PHASE_UNSPECIFIED = 0;
+  NATIVE_RESIDENT_PHASE_OPENING = 1;
+  NATIVE_RESIDENT_PHASE_IDLE = 2;
+  NATIVE_RESIDENT_PHASE_NEEDS_SOURCE_REVIEW = 3;
+  NATIVE_RESIDENT_PHASE_WORKING = 4;
+  NATIVE_RESIDENT_PHASE_BLOCKED = 5;
+  NATIVE_RESIDENT_PHASE_STOPPED = 6;
+  NATIVE_RESIDENT_PHASE_STOPPING = 7; // worker not yet reaped
+  NATIVE_RESIDENT_PHASE_STARTUP_FAILED = 8; // no successful actor admission
+}
+enum NativeResidentDoiProvider {
+  NATIVE_RESIDENT_DOI_PROVIDER_UNSPECIFIED = 0;
+  NATIVE_RESIDENT_DOI_PROVIDER_CROSSREF = 1;
+  NATIVE_RESIDENT_DOI_PROVIDER_DATACITE = 2;
+}
+message NativeResidentActor {
+  string project_id = 1;
+  uint64 project_generation = 2;
+  string task_id = 3;
+  string attempt_id = 4;
+  string session_epoch = 5;
+  string coordinator_epoch = 6;
+}
+message NativeResidentTaskChoice {
+  string task_id = 1;
+  uint64 task_revision = 2;
+  string title = 3;
+  string profile_name = 4;
+  bool can_launch = 5;
+  bool can_renew = 6;
+}
+message NativeResidentReference {
+  string reference_id = 1;
+  string title = 2;
+  string unit_id = 3;
+  uint64 unit_revision = 4;
+  optional string manifest_sha256 = 5; // only exact reviewed source set
+}
+message NativeResidentSelection {
+  string task_id = 1;
+  uint64 expected_task_revision = 2;
+  repeated string reference_ids = 3;
+  string coordinator_epoch = 4; // exact live Coordinator witness, never archived
+}
+message NativeResidentLive {
+  string task_id = 1;
+  uint64 task_revision = 2;
+  string title = 3;
+  optional string attempt_id = 4;
+  NativeResidentActor actor = 5; // actual live actor only; absent while opening/reaped
+  NativeResidentPhase phase = 6;
+  repeated NativeResidentReference references = 7;
+  optional string association_revision = 8;
+  NativeResidentDoiProvider doi_provider = 9;
+  bool local_only = 10;
+}
+enum NativeResidentClaimState {
+  NATIVE_RESIDENT_CLAIM_STATE_UNSPECIFIED = 0;
+  NATIVE_RESIDENT_CLAIM_STATE_PENDING = 1;
+  NATIVE_RESIDENT_CLAIM_STATE_RUNNING = 2;
+  NATIVE_RESIDENT_CLAIM_STATE_ASSESSED = 3;
+  NATIVE_RESIDENT_CLAIM_STATE_UNASSESSED = 4;
+}
+enum NativeResidentClaimGrade {
+  NATIVE_RESIDENT_CLAIM_GRADE_UNSPECIFIED = 0;
+  NATIVE_RESIDENT_CLAIM_GRADE_SUPPORTED = 1;
+  NATIVE_RESIDENT_CLAIM_GRADE_PARTIAL = 2;
+  NATIVE_RESIDENT_CLAIM_GRADE_CONTRADICTED = 3;
+  NATIVE_RESIDENT_CLAIM_GRADE_INSUFFICIENT = 4;
+  NATIVE_RESIDENT_CLAIM_GRADE_UNASSESSED = 5;
+}
+message NativeResidentClaimSummary {
+  string claim_id = 1;
+  uint64 created_sequence = 2;
+  uint64 updated_sequence = 3;
+  NativeResidentActor approval_actor = 4; // historical proof, not live authority
+  string reference_id = 5;
+  string claim_sha256 = 6;
+  string quote_sha256 = 7;
+  NativeResidentClaimState state = 8;
+  NativeResidentClaimGrade grade = 9;
+}
+message NativeResidentViewRequest {
+  NativeResearchScope scope = 1; // MAIN owner scope only
+  uint64 claim_after_sequence = 2;
+  uint32 claim_limit = 3; // 0 status only; <=32
+  uint32 reference_offset = 4;
+  uint32 reference_limit = 5; // 0 => default64, else 1..256
+}
+message NativeResidentView {
+  NativeResearchScope scope = 1;
+  string view_id = 2; // single-use exact owner witness
+  repeated NativeResidentTaskChoice task_choices = 3;
+  repeated NativeResidentReference eligible_references = 4;
+  NativeResidentLive live = 5;
+  repeated NativeResidentClaimSummary claims = 6;
+  optional uint64 next_claim_after = 7;
+  bool scheduler_available = 8;
+  optional string coordinator_epoch = 9;
+  uint32 eligible_reference_total = 10;
+  optional uint32 next_reference_offset = 11;
+}
+message NativeResidentLaunch {
+  NativeResidentSelection selection = 1;
+  bool allow_profile_auth = 2; // separate explicit permission; no credentials passed
+}
+message NativeResidentRenew { NativeResidentSelection selection = 1; }
+message NativeResidentActorScope {
+  NativeResidentActor actor = 1;
+  string association_revision = 2;
+}
+message NativeResidentDoiSource {
+  NativeResidentActorScope scope = 1;
+  NativeResidentDoiProvider provider = 2;
+}
+message NativeResidentClaimPlaintext {
+  uint64 byte_offset = 1;
+  uint32 byte_length = 2;
+}
+message NativeResidentClaimPdf {
+  uint32 page = 1;
+  repeated uint32 rect_ppm = 2; // exactly [left,top,right,bottom], 0..1e6
+}
+message NativeResidentClaimSource {
+  string unit_id = 1;
+  uint64 unit_revision = 2;
+  string attachment_id = 3;
+  uint64 attachment_version = 4;
+  string attachment_sha256 = 5;
+  oneof locator {
+    NativeResidentClaimPlaintext plaintext = 6;
+    NativeResidentClaimPdf pdf_region = 7;
+  }
+}
+message NativeResidentQueueClaim {
+  NativeResidentActorScope scope = 1;
+  string reference_id = 2;
+  NativeResidentClaimSource source = 3;
+  string selected_quote = 4; // bounded exact native selection, not persisted in RPC history
+  string claim = 5;
+  optional string supersedes = 6;
+}
+message NativeResidentCancelClaim {
+  NativeResidentActorScope scope = 1;
+  string claim_id = 2;
+  uint64 expected_updated_sequence = 3;
+}
+message NativeResidentStop {
+  string task_id = 1;
+  uint64 expected_task_revision = 2;
+  optional string attempt_id = 3; // actual opening/active attempt
+  NativeResidentActor actor = 4; // absent only before observed actor
+}
+message NativeResidentControlRequest {
+  NativeResearchScope scope = 1;
+  string view_id = 2;
+  oneof action {
+    NativeResidentLaunch launch = 3;
+    NativeResidentRenew renew = 4;
+    NativeResidentDoiSource doi_source = 5;
+    NativeResidentActorScope local_only = 6;
+    NativeResidentQueueClaim queue_claim = 7;
+    NativeResidentCancelClaim cancel_claim = 8;
+    NativeResidentStop stop = 9;
+  }
+}
+message NativeResidentAssociationReview {
+  NativeResidentTaskChoice task = 1;
+  string association_revision = 2;
+  repeated NativeResidentReference references = 3;
+  string coordinator_epoch = 4;
+  NativeIndependentLaunchDetails launch = 5; // launch only; renewal is not execution
+  optional string reviewed_prompt = 6; // exact bounded launch prompt only
+}
+message NativeResidentDoiReview {
+  NativeResidentActorScope scope = 1;
+  NativeResidentDoiProvider provider = 2;
+  string route_summary = 3; // owner-only safe configured route summary
+  repeated string canonical_dois = 4;
+  string disclosure = 5;
+}
+message NativeResidentClaimReview {
+  NativeResidentActorScope scope = 1;
+  string claim_id = 2;
+  NativeResidentReference reference = 3;
+  string claim_sha256 = 4;
+  string quote_sha256 = 5;
+}
+message ReviewNativeResidentAction {
+  string review_id = 1;
+  string request_sha256 = 2;
+  string review_sha256 = 3; // this message with review_sha256 cleared
+  NativeResidentControlRequest request = 4;
+  oneof preview {
+    NativeResidentAssociationReview association = 5;
+    NativeResidentDoiReview doi = 6;
+    NativeResidentActorScope local_only = 7;
+    NativeResidentClaimReview claim = 8;
+    NativeResidentClaimSummary cancel_claim = 9;
+    NativeResidentLive stop = 10;
+  }
+}
+message NativeResidentActionDecision {
+  string review_id = 1;
+  string request_sha256 = 2;
+  string review_sha256 = 3;
+  bool approved = 4;
+}
+message NativeResidentLaunchReceipt { string task_id = 1; string attempt_id = 2; }
+message NativeResidentRenewReceipt { string task_id = 1; uint64 task_revision = 2; }
+message NativeResidentDoiReceipt { NativeResidentActorScope scope = 1; NativeResidentDoiProvider provider = 2; }
+message NativeResidentClaimReceipt { string claim_id = 1; string claim_sha256 = 2; string quote_sha256 = 3; }
+message NativeResidentControlResult {
+  // Receipts acknowledge the exact reviewed action. Launch and stop are not
+  // readiness/reaping attestations; see the next fresh live view.
+  oneof outcome {
+    NativeResidentLaunchReceipt launched = 1;
+    NativeResidentRenewReceipt renewed = 2;
+    NativeResidentDoiReceipt doi_attached = 3;
+    NativeResidentActorScope local_only = 4;
+    NativeResidentClaimReceipt claim_queued = 5;
+    NativeResidentClaimReceipt claim_cancelled = 6;
+    NativeResidentStop stop_accepted = 7;
+  }
+}
+
+// Evidence metadata is distinct from scientific validity and host authority.
+// No raw attachment bytes, quotes, transcript/provider bodies, profile IDs,
+// source credentials or paths in this projection.
+enum BibliographicEvidenceState {
+  BIBLIOGRAPHIC_EVIDENCE_STATE_UNSPECIFIED = 0;
+  BIBLIOGRAPHIC_EVIDENCE_STATE_PENDING_RECORD = 1;
+  BIBLIOGRAPHIC_EVIDENCE_STATE_CLAIMED_UNCONFIRMED = 2;
+  BIBLIOGRAPHIC_EVIDENCE_STATE_METADATA_MATCH = 3;
+  BIBLIOGRAPHIC_EVIDENCE_STATE_CONFLICT = 4;
+  BIBLIOGRAPHIC_EVIDENCE_STATE_INSUFFICIENT_EVIDENCE = 5;
+}
+enum OriginalEvidenceState {
+  ORIGINAL_EVIDENCE_STATE_UNSPECIFIED = 0;
+  ORIGINAL_EVIDENCE_STATE_NOT_ESTABLISHED = 1;
+  ORIGINAL_EVIDENCE_STATE_LIMITED_HTML_INTEGRITY = 2;
+  ORIGINAL_EVIDENCE_STATE_INTEGRITY_CONFLICT = 3;
+}
+message LiteratureVerificationSummary {
+  uint64 unit_revision = 1;
+  BibliographicEvidenceState bibliography = 2;
+  OriginalEvidenceState original = 3;
+  uint32 official_receipts = 4;
+  uint32 html_originals = 5;
+  optional uint64 updated_ms = 6; // only when the local record exposes it
+}
+enum ResearchEvidenceSelection {
+  RESEARCH_EVIDENCE_SELECTION_UNSPECIFIED = 0;
+  RESEARCH_EVIDENCE_SELECTION_REFERENCES = 1;
+  RESEARCH_EVIDENCE_SELECTION_CLAIMS = 2;
+}
+message ReadResearchEvidence {
+  string progress_session = 1;
+  ResearchProgressScope scope = 2;
+  ResearchEvidenceSelection selection = 3;
+  uint32 offset = 4;
+  uint32 limit = 5; // 1..16
+}
+enum ReferenceEvidenceAssociation {
+  REFERENCE_EVIDENCE_ASSOCIATION_UNSPECIFIED = 0;
+  REFERENCE_EVIDENCE_ASSOCIATION_ATTACHED_EXACT = 1;
+  REFERENCE_EVIDENCE_ASSOCIATION_MISSING = 2;
+  REFERENCE_EVIDENCE_ASSOCIATION_DETACHED = 3;
+  REFERENCE_EVIDENCE_ASSOCIATION_EXACT_UNAVAILABLE = 4;
+}
+message ReferenceEvidenceRow {
+  string reference_id = 1; // do not render UUID
+  uint64 reference_generation = 2;
+  string unit_id = 3; // retained exact association, never an authority
+  uint64 unit_revision = 4;
+  string title = 5;
+  optional string doi = 6;
+  ReferenceEvidenceAssociation association = 7;
+  LiteratureVerificationSummary verification = 8; // project-specific persisted evidence for current exact association only
+  uint32 claim_count = 9;
+}
+enum ClaimEvidenceState {
+  CLAIM_EVIDENCE_STATE_UNSPECIFIED = 0;
+  CLAIM_EVIDENCE_STATE_ASSESSED = 1;
+  CLAIM_EVIDENCE_STATE_UNASSESSED = 2; // read-only cannot know active actor
+}
+enum ClaimEvidenceGrade {
+  CLAIM_EVIDENCE_GRADE_UNSPECIFIED = 0;
+  CLAIM_EVIDENCE_GRADE_SUPPORTED = 1;
+  CLAIM_EVIDENCE_GRADE_PARTIAL = 2;
+  CLAIM_EVIDENCE_GRADE_CONTRADICTED = 3;
+  CLAIM_EVIDENCE_GRADE_INSUFFICIENT = 4;
+  CLAIM_EVIDENCE_GRADE_UNASSESSED = 5;
+}
+enum ClaimEvidenceAvailability {
+  CLAIM_EVIDENCE_AVAILABILITY_UNSPECIFIED = 0;
+  CLAIM_EVIDENCE_AVAILABILITY_CURRENT_EXACT_MANIFEST = 1;
+  CLAIM_EVIDENCE_AVAILABILITY_HISTORICAL_LOCATOR_METADATA_ONLY = 2;
+  CLAIM_EVIDENCE_AVAILABILITY_UNRESOLVED = 3;
+}
+enum ClaimEvidenceUnavailable {
+  CLAIM_EVIDENCE_UNAVAILABLE_UNSPECIFIED = 0;
+  CLAIM_EVIDENCE_UNAVAILABLE_SOURCE_UNAVAILABLE = 1;
+  CLAIM_EVIDENCE_UNAVAILABLE_OWNER_CANCELLED = 2;
+  CLAIM_EVIDENCE_UNAVAILABLE_DISPATCH_UNCERTAIN = 3;
+  CLAIM_EVIDENCE_UNAVAILABLE_INVALID_REPLY = 4;
+}
+message ClaimEvidencePlaintextLocator { uint64 attachment_version = 1; uint64 offset = 2; uint32 length = 3; }
+message ClaimEvidencePdfLocator { uint64 attachment_version = 1; uint32 page = 2; }
+message ClaimEvidenceRow {
+  uint64 sequence = 1;
+  uint64 revision = 2;
+  uint64 project_generation = 3;
+  string reference_id = 4;
+  string unit_id = 5;
+  uint64 unit_revision = 6;
+  optional string source_title = 7;
+  optional string source_doi = 8;
+  oneof locator { ClaimEvidencePlaintextLocator plaintext = 9; ClaimEvidencePdfLocator pdf = 10; }
+  ClaimEvidenceAvailability source_availability = 11;
+  optional string claim_preview = 12; // sanitized <=128 characters
+  ClaimEvidenceState state = 13;
+  optional ClaimEvidenceGrade grade = 14; // actual assessed receipt only
+  optional string reason_preview = 15;
+  optional ClaimEvidenceUnavailable unavailable = 16;
+  optional uint64 observed_turn = 17; // actual receipt, no session/profile identifiers
+}
+message ResearchEvidenceReferenceRows { repeated ReferenceEvidenceRow rows = 1; }
+message ResearchEvidenceClaimRows { repeated ClaimEvidenceRow rows = 1; }
+message ResearchEvidencePage {
+  ResearchProgressScope scope = 1;
+  uint32 offset = 2;
+  uint32 total = 3;
+  oneof rows { ResearchEvidenceReferenceRows references = 4; ResearchEvidenceClaimRows claims = 5; }
+  optional uint32 next_offset = 6;
 }

@@ -76,6 +76,17 @@ impl CoordinatorLiteratureVerifier {
         ensure!(port.current(store,coordinator_sessions,verifier_sessions),"Verifier scope changed during review");Ok(port)
     }
     pub fn actor(&self)->&ResearchValidationActor{&self.actor}
+    /// Pin the exact live Coordinator independently of the scheduler writer.
+    /// Called before enqueue on the owning scheduler; callback checks only
+    /// the pinned session and current project role metadata, not StudyStore.
+    pub(crate) fn wire_coordinator_guard(&self,sessions:&SessionManager)->Result<litshop_plugins::acp::OwnedTurnGuard>{
+        let actor=&self.actor;
+        let live=sessions.live_project_main_actor_guard(&self.coordinator_conversation,&actor.project_id,actor.project_generation,&actor.coordinator_epoch)?;
+        let project=self.project.clone();let snapshot=self.snapshot.clone();
+        let receipts=[self.task_agent.clone(),self.coordinator_agent.clone()];
+        let check:litshop_plugins::acp::OwnedTurnGuard=std::sync::Arc::new(move||live()&&project.try_snapshot().is_ok_and(|p|p==snapshot)&&project.role_routing().is_ok_and(|routes|receipts.iter().all(|receipt|receipt.role.as_ref().is_some_and(|r|r.project_id==snapshot.id&&r.project_generation==snapshot.generation&&routes.find(&snapshot,&r.binding_id).is_some_and(|b|b.role==r.role&&b.revision==r.binding_revision&&b.profile_id==receipt.profile_id)))));
+        ensure!(check(),"Coordinator or reviewed task role changed");Ok(check)
+    }
     pub fn revoke_association(&self){self.association.revoke();}
     pub fn approved_keys(&self)->&[ValidationKey]{&self.keys}
     pub(crate) fn current(&self,store:&StudyStore,coordinator_sessions:&SessionManager,verifier_sessions:&SessionManager)->bool{

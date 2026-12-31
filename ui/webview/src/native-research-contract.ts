@@ -4,7 +4,7 @@
  * authoritative one-use actor view. Plain browser never mounts this lane. */
 import {type NativePhase} from './native-independent-contract.js';
 import type {Role} from './contracts.js';
-export type NativeResearchOperation='start'|'send'|'stop'|'close'|'reclaim'|'refresh'|'more'|'graph';
+export type NativeResearchOperation='start'|'send'|'stop'|'close'|'reclaim'|'refresh'|'more'|'graph'|'resident';
 export type NativeResearchActorKind='coordinator'|'manual';
 export type NativeResearchConnectionFailure='launch'|'handshake'|'native_tools_unavailable'|'authentication_required'|'authentication_unavailable'|'authentication_declined'|'authentication_failed'|'load_unsupported'|'resume_unsupported'|'config_rejected'|'attach';
 export type NativeResearchReclaim='requested'|'approved'|'rejected'|'consumed';
@@ -17,7 +17,7 @@ export interface NativeResearchMessage{human:boolean;text:string;complete:boolea
 export interface NativeResearchTodo{title:string;status:'pending'|'running'|'done'|'invalidated';startMs?:number;endMs?:number;invalidatedMs?:number}
 export interface NativeResearchStatus{
  kind:NativeResearchActorKind;title:string;role:Role;summary?:string;
- todos?:NativeResearchTodo[];canControlGraph?:boolean;state:NativeResearchState;messages:NativeResearchMessage[];hasMore:boolean;historyIssue?:'missing'|'unavailable'|'limited';
+ todos?:NativeResearchTodo[];canControlGraph?:boolean;canControlResident?:boolean;state:NativeResearchState;messages:NativeResearchMessage[];hasMore:boolean;historyIssue?:'missing'|'unavailable'|'limited';
 }
 export interface NativeResearchView extends NativeResearchStatus{
  version:1;type:'nativeResearch.snapshot';revision:number;locale:'zh-CN'|'en-US';busy:boolean;clearDraft?:string;
@@ -40,10 +40,10 @@ export function decodeNativeResearchIntent(raw:unknown):NativeResearchIntent|und
  if(raw.type==='nativeResearch.ready'&&keys(raw,['version','type']))return {version:1,type:'nativeResearch.ready'};
  if(raw.type!=='nativeResearch.intent'||!keys(raw,['version','type','revision','operation'],['text'])||!uint(raw.revision))return;
  if(raw.operation==='send'&&validNativeResearchInput(raw.text))return {version:1,type:'nativeResearch.intent',revision:raw.revision,operation:'send',text:raw.text};
- if(incl(raw.operation,['start','stop','close','reclaim','refresh','more','graph'] as const)&&!Object.hasOwn(raw,'text'))return {version:1,type:'nativeResearch.intent',revision:raw.revision,operation:raw.operation};
+ if(incl(raw.operation,['start','stop','close','reclaim','refresh','more','graph','resident'] as const)&&!Object.hasOwn(raw,'text'))return {version:1,type:'nativeResearch.intent',revision:raw.revision,operation:raw.operation};
 }
 export function decodeNativeResearchView(raw:unknown):NativeResearchView|undefined{
- if(!obj(raw)||!keys(raw,['version','type','revision','locale','kind','title','role','state','messages','hasMore','busy'],['summary','clearDraft','historyIssue','todos','canControlGraph'])||raw.version!==1||raw.type!=='nativeResearch.snapshot'||!uint(raw.revision)||!incl(raw.locale,['zh-CN','en-US'] as const)||!incl(raw.kind,['coordinator','manual'] as const)||!incl(raw.role,roles)||((raw.kind==='coordinator')!==(raw.role==='coordinator'))||!text(raw.title,512)||!raw.title.trim()||raw.summary!==undefined&&!text(raw.summary,1024,true)||raw.historyIssue!==undefined&&!incl(raw.historyIssue,['missing','unavailable','limited'] as const)||raw.canControlGraph!==undefined&&(typeof raw.canControlGraph!=='boolean'||raw.kind!=='coordinator')||typeof raw.hasMore!=='boolean'||typeof raw.busy!=='boolean'||raw.clearDraft!==undefined&&!validNativeResearchInput(raw.clearDraft))return;
+ if(!obj(raw)||!keys(raw,['version','type','revision','locale','kind','title','role','state','messages','hasMore','busy'],['summary','clearDraft','historyIssue','todos','canControlGraph','canControlResident'])||raw.version!==1||raw.type!=='nativeResearch.snapshot'||!uint(raw.revision)||!incl(raw.locale,['zh-CN','en-US'] as const)||!incl(raw.kind,['coordinator','manual'] as const)||!incl(raw.role,roles)||((raw.kind==='coordinator')!==(raw.role==='coordinator'))||!text(raw.title,512)||!raw.title.trim()||raw.summary!==undefined&&!text(raw.summary,1024,true)||raw.historyIssue!==undefined&&!incl(raw.historyIssue,['missing','unavailable','limited'] as const)||raw.canControlGraph!==undefined&&(typeof raw.canControlGraph!=='boolean'||raw.kind!=='coordinator')||raw.canControlResident!==undefined&&(typeof raw.canControlResident!=='boolean'||raw.kind!=='coordinator')||typeof raw.hasMore!=='boolean'||typeof raw.busy!=='boolean'||raw.clearDraft!==undefined&&!validNativeResearchInput(raw.clearDraft))return;
  let todos:NativeResearchTodo[]|undefined;
  if(raw.todos!==undefined){if(raw.kind!=='coordinator'||!Array.isArray(raw.todos)||raw.todos.length>256)return;todos=[];for(const row of raw.todos){if(!obj(row)||!keys(row,['title','status'],['startMs','endMs','invalidatedMs'])||!text(row.title,512)||!row.title.trim()||!incl(row.status,['pending','running','done','invalidated'] as const)||['startMs','endMs','invalidatedMs'].some(k=>row[k]!==undefined&&!uint(row[k])))return;todos.push({title:row.title,status:row.status,...(row.startMs!==undefined?{startMs:row.startMs as number}:{}),...(row.endMs!==undefined?{endMs:row.endMs as number}:{}),...(row.invalidatedMs!==undefined?{invalidatedMs:row.invalidatedMs as number}:{})})}}
  const s=raw.state;if(!obj(s)||!keys(s,['phase','canStart','canSend','canStop','canClose','canReclaim','archiveFailed','workerReaped'],['activeText','previewTruncated','reclaim','connectionFailure'])||!incl(s.phase,phases)||!['canStart','canSend','canStop','canClose','canReclaim','archiveFailed','workerReaped'].every(k=>typeof s[k]==='boolean')||s.activeText!==undefined&&!text(s.activeText,64*1024,true)||s.previewTruncated!==undefined&&typeof s.previewTruncated!=='boolean'||s.reclaim!==undefined&&!incl(s.reclaim,reclaimStates)||s.connectionFailure!==undefined&&(!incl(s.connectionFailure,connectionFailures)||s.phase!=='failed'))return;
@@ -53,5 +53,5 @@ export function decodeNativeResearchView(raw:unknown):NativeResearchView|undefin
   if(!obj(m)||!keys(m,['human','text','complete'])||typeof m.human!=='boolean'||!text(m.text,2*1024*1024,true)||typeof m.complete!=='boolean'||!m.complete&&(i!==raw.messages.length-1||!raw.hasMore)||(total+=bytes(m.text))>2*1024*1024)return;
   messages.push({human:m.human,text:m.text,complete:m.complete});
  }
- return {version:1,type:'nativeResearch.snapshot',revision:raw.revision,locale:raw.locale,kind:raw.kind,title:raw.title,role:raw.role,...(raw.canControlGraph===true?{canControlGraph:true}:{}),state:s as unknown as NativeResearchState,messages,hasMore:raw.hasMore,busy:raw.busy,...(raw.summary!==undefined?{summary:raw.summary}:{}),...(raw.historyIssue!==undefined?{historyIssue:raw.historyIssue}:{}),...(todos!==undefined?{todos}:{}),...(raw.clearDraft!==undefined?{clearDraft:raw.clearDraft}:{})};
+ return {version:1,type:'nativeResearch.snapshot',revision:raw.revision,locale:raw.locale,kind:raw.kind,title:raw.title,role:raw.role,...(raw.canControlResident===true?{canControlResident:true}:{}),...(raw.canControlGraph===true?{canControlGraph:true}:{}),state:s as unknown as NativeResearchState,messages,hasMore:raw.hasMore,busy:raw.busy,...(raw.summary!==undefined?{summary:raw.summary}:{}),...(raw.historyIssue!==undefined?{historyIssue:raw.historyIssue}:{}),...(todos!==undefined?{todos}:{}),...(raw.clearDraft!==undefined?{clearDraft:raw.clearDraft}:{})};
 }

@@ -532,6 +532,8 @@ impl Workbench {
                 });
                 if self.reader.as_ref().is_some_and(|r|r.markup_armed) {
                     if let Err(error)=self.persist_reader_annotation("",cx){self.report(Err(error),"");}
+                }else if self.reader.as_ref().is_some_and(|r|r.claim_region_mode){
+                    if let Err(error)=self.extract_numeric_region_text(cx){self.report(Err(error),"");}
                 }
             }
         } else if let Err(e) = self.extract_selection_text(rect, start, end, false, cx) {
@@ -553,8 +555,26 @@ impl Workbench {
         region: bool,
         cx: &mut Context<Self>,
     ) -> Result<()> {
+        // Only unsaved original regions create claim receipts. Ordinary text
+        // and annotated-delta extraction retain their existing geometry.
+        let claim_root=if region&&self.reader.as_ref().is_some_and(|r|r.select_region&&r.saved_markup.is_none()&&r.source.delta_id.is_none()){
+            self.lib().ok().map(|lib|lib.root().to_path_buf())
+        }else{None};
         let r = self.reader.as_mut().context(crate::i18n::text("reader-label.reader.no-pdf"))?;
         anyhow::ensure!(!r.loading && !r.region_loading, "请等待页面或文字提取完成");
+        r.claim_region=None;
+        let rect=if claim_root.is_some(){
+            let rect=crate::reader_assistant_selection::quantized_pdf_claim_region(rect)
+                .context("Original region is too small or invalid")?;
+            r.selection=Some(rect);
+            r.selection_rects=vec![rect];
+            // No previously extracted quote is a receipt for this geometry.
+            r.selected_text.clear();
+            rect
+        }else{rect};
+        let claim_region=claim_root.as_ref().and_then(|root|crate::reader_assistant_selection::prepare_pdf_claim_region(r,root).ok());
+        let dedicated_claim=r.claim_region_mode&&region;
+        anyhow::ensure!(!dedicated_claim||claim_region.is_some(),"{}",crate::i18n::text("study.resident.claim-region-failed"));
         let serial = r.serial;
         let token = r.selection_token;
         let selected_page = r.page;
@@ -593,13 +613,17 @@ impl Workbench {
                                         r.selection = Some(anchor.rect);
                                         r.selection_rects = anchor.effective_rects().to_vec();
                                     }
+                                    let observed_page=anchor.page;
                                     r.selected_text = anchor.quote.unwrap_or_default();
+                                    r.claim_region=claim_region.and_then(|claim|claim.finish(r,observed_page));
+                                    if dedicated_claim&&r.claim_region.is_none(){this.notifications.warn_from(crate::notify::Source::Research,crate::i18n::text("study.resident.claim-region-failed"),std::time::Instant::now());}
                                     if automatic && !r.selected_text.trim().is_empty() {
                                         if let Err(error)=this.persist_reader_annotation("",cx){this.report(Err(error),"");}
                                     }
                                 }
                                 Ok(_) => r.error = Some("选区返回了错误的响应类型".into()),
                                 Err(e) => {
+                                    if dedicated_claim{this.notifications.warn_from(crate::notify::Source::Research,crate::i18n::text("study.resident.claim-region-failed"),std::time::Instant::now());}
                                     if !region {
                                         r.selection = None;
                                         r.selection_rects.clear();
@@ -613,7 +637,7 @@ impl Workbench {
                 })
                 .detach();
             }
-            Err(e) => r.error = Some(format!("{e:#}")),
+            Err(e) => {if dedicated_claim{self.notifications.warn_from(crate::notify::Source::Research,crate::i18n::text("study.resident.claim-region-failed"),std::time::Instant::now());}else{r.error=Some(format!("{e:#}"));}},
         }
         cx.notify();
         Ok(())
@@ -626,6 +650,7 @@ impl Workbench {
     }
     fn persist_reader_annotation(&mut self, comment: &str, cx: &mut Context<Self>) -> Result<()> {
         let r = self.reader.as_ref().context(crate::i18n::text("reader-label.reader.no-pdf"))?;
+        anyhow::ensure!(!r.claim_region_mode,"{}",crate::i18n::text("study.resident.claim-region"));
         if r.region_loading || (r.loading && r.selection.is_none()) {
             return Err(anyhow!("请等待页面或文本选区完成"));
         }
@@ -832,6 +857,7 @@ impl Workbench {
         use crate::design_system as ds;
         let page=ix as u32+1;
         let Some(r)=self.reader.as_mut()else{return div().into_any_element();};
+        let available=crate::reader_assistant_selection::pdf_claim_identity(r).is_some_and(|(id,revision)|self.embedded_agent.as_ref().is_some_and(|a|a.read(cx).resident_claim_selection_available(id,Some(revision))));
         let (w,h)=r.page_size(page);
         let bounds=r.page_bounds_map.entry(page).or_insert_with(||std::rc::Rc::new(std::cell::Cell::new(None))).clone();
         let image=r.image_for(page).cloned();
@@ -866,21 +892,29 @@ impl Workbench {
                     let x=(rect[0]*w).min((w-188.).max(0.));let y=(rect[3]*h+8.).min((h-64.).max(0.));
                     let palette_source=(r.open_serial,r.selection_token,page);
                     paper=paper.child(div().id(("selection-palette",page as usize)).block_mouse_except_scroll().absolute().left(px(x)).top(px(y)).w(px(188.)).bg(rgb(0xffffff)).border_1().border_color(rgb(0xBBBBBB)).rounded_md().shadow_md().p_1().flex().flex_col().gap_1()
-                        .child(div().flex().gap_1().items_center().justify_center().children(reader::ANNOTATION_COLORS.into_iter().enumerate().map(|(i,(color,label))|annotation_swatch(("palette",i),color,label,r.annotation_color==color).on_click(cx.listener(move|this,_,_,cx|{
+                        .children((!r.claim_region_mode).then(||div().flex().gap_1().items_center().justify_center().children(reader::ANNOTATION_COLORS.into_iter().enumerate().map(|(i,(color,label))|annotation_swatch(("palette",i),color,label,r.annotation_color==color).on_click(cx.listener(move|this,_,_,cx|{
                             let Some(r)=this.reader.as_mut().filter(|r|(r.open_serial,r.selection_token,r.page)==palette_source)else{return;};
                             let old=r.annotation_color;
                             r.annotation_color=color;
                             let res=this.persist_reader_annotation("",cx);
                             if res.is_err(){if let Some(r)=this.reader.as_mut(){r.annotation_color=old;}}
                             this.report(res,crate::i18n::text("status.independent-pdf-annotation-saved"));cx.notify();
-                        })))))
-                        .child(div().flex().gap_1().items_center().justify_center()
+                        }))))))
+                        .children((!r.claim_region_mode).then(||div().flex().gap_1().items_center().justify_center()
                             .children(reader::AnnotationStyle::TEXT.into_iter().filter(|_|r.saved_markup.is_none()).enumerate().map(|(i,style)|ds::action(("palette-style",i),style.icon(),crate::i18n::action(style.label()),false).bg(rgb(if r.annotation_kind==style.kind(){ds::SELECTED}else{ds::APP_BG})).on_click(cx.listener(move|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.annotation_kind=style.kind().into();}cx.notify();}))))
                             .children((!r.selected_text.is_empty()).then(||ds::action("palette-excerpt","quote",crate::i18n::action("palette-excerpt"),false).on_click(cx.listener(|this,_,window,cx|{let res=this.note_from_selection(window,cx);this.report(res,crate::i18n::text("status.excerpt-and-source-added-to-note-draft"));cx.notify();}))))
                             .children(crate::reader_assistant_selection::pdf_selection(r).map(|selection|ds::action("reader-assistant-selection","chat",crate::i18n::action("reader.assistant.open"),false).on_click(cx.listener(move|this,_,window,cx|{
                                 let current=this.reader.as_ref().filter(|r|(r.open_serial,r.selection_token,r.page)==palette_source).and_then(crate::reader_assistant_selection::pdf_selection);
                                 if current.as_ref()==Some(&selection){if let Err(e)=this.open_reader_assistant(selection.clone(),window,cx){this.report(Err(e),"");}}
                                 cx.notify();
+                            }))))))
+                        .children((r.claim_region_mode||available).then(||ds::action("reader-resident-claim-send","agent-verifier",crate::i18n::action(if available{"study.resident.claim-send"}else{"study.resident.claim-no-verifier"}),available)
+                            .when(!available,|d|d.opacity(0.4)).when(available,|d|d.on_click(cx.listener(move|this,_,window,cx|{
+                                let result:anyhow::Result<()>=(||{let r=this.reader.as_ref().filter(|r|(r.open_serial,r.selection_token,r.page)==palette_source).context(crate::i18n::text("study.resident.claim-region-failed"))?;
+                                    let seed=crate::reader_assistant_selection::pdf_claim_seed(r,&this.root)?;
+                                    let agent=this.embedded_agent.clone().context(crate::i18n::text("study.resident.claim-no-verifier"))?;let origin=cx.weak_entity();
+                                    agent.update(cx,|a,acx|a.open_resident_claim_from_selection(seed.source,seed.quote,origin,window,acx))?;Ok(())})();
+                                if result.is_err(){if let Some(r)=this.reader.as_mut(){r.claim_region=None;}this.report(Err(anyhow!("{}",crate::i18n::text("study.resident.claim-region-failed"))),"");}cx.notify();
                             }))))));
                 }
             }
@@ -1104,7 +1138,8 @@ impl Workbench {
                     .bg(rgb(if r.markup_armed&&!r.select_region&&r.annotation_kind==style.kind(){ds::SELECTED}else{ds::APP_BG})).on_click(cx.listener(move|this,_,_,cx|{
                         if let Some(r)=this.reader.as_mut(){r.toggle_markup(style);}cx.notify();
                     }))))
-                .child(ds::action("selection-mode","region",crate::i18n::action("reader.annotation.region"),false).bg(rgb(if r.select_region{ds::SELECTED}else{ds::APP_BG})).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.toggle_markup(reader::AnnotationStyle::Region);}cx.notify();})))
+                .child(ds::action("selection-mode","region",crate::i18n::action("reader.annotation.region"),false).bg(rgb(if r.select_region&&r.markup_armed{ds::SELECTED}else{ds::APP_BG})).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.toggle_markup(reader::AnnotationStyle::Region);}cx.notify();})))
+                .children((r.claim_region_mode||(r.source.delta_id.is_none()&&self.embedded_agent.as_ref().is_some_and(|a|a.read(cx).resident_claim_selection_available(&r.source.unit_id,None)))).then(||ds::action("reader-resident-claim-region","agent-verifier",crate::i18n::action("study.resident.claim-region"),false).bg(rgb(if r.claim_region_mode{ds::SELECTED}else{ds::APP_BG})).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.toggle_claim_region();}cx.notify();}))))
                 .child(ds::action("reader-comment","note",crate::i18n::action("reader-comment"),false).bg(rgb(if r.composer_open{ds::SELECTED}else{ds::APP_BG})).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.composer_open=!r.composer_open;}cx.notify();})))
                 .child(div().flex_1())
                 .child(ds::action("reader-assistant-history","list",crate::i18n::action("reader.assistant.history"),false).on_click(cx.listener(|this,_,_,cx|this.toggle_reader_assistant_history(cx))))
@@ -1269,10 +1304,10 @@ impl Workbench {
                 .children(r.selection.filter(|_|r.select_region).map(|rect|muted(format!("{}: {} %",crate::i18n::compact("selection-mode"),reader::format_percent_rect(rect)))))
                 .children((r.selection.is_some()||r.region_loading).then(||div().id("selected-quote").max_h(px(90.)).overflow_y_scroll()
                     .child(if r.region_loading{crate::i18n::text("reader.selection-loading").to_owned()}else if r.selected_text.is_empty(){if r.select_region{crate::i18n::text("reader.selection-area").to_owned()}else{crate::i18n::text("reader.selection-empty").to_owned()}}else{r.selected_text.clone()})))
-                .child(Input::new(&self.reader_comment_input))
-                .child(div().flex().items_center().gap_1()
-                    .children(reader::ANNOTATION_COLORS.into_iter().enumerate().map(|(i,(color,label))|annotation_swatch(("draft-color",i),color,label,r.annotation_color==color).on_click(cx.listener(move|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.annotation_color=color;}cx.notify();})))))
-                .child(div().flex().flex_wrap().gap_1()
+                .children((!r.claim_region_mode).then(||Input::new(&self.reader_comment_input)))
+                .children((!r.claim_region_mode).then(||div().flex().items_center().gap_1()
+                    .children(reader::ANNOTATION_COLORS.into_iter().enumerate().map(|(i,(color,label))|annotation_swatch(("draft-color",i),color,label,r.annotation_color==color).on_click(cx.listener(move|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.annotation_color=color;}cx.notify();}))))))
+                .children((!r.claim_region_mode).then(||div().flex().flex_wrap().gap_1()
                     .child(crate::design_system::action("reader-annotation",if r.selection.is_none(){"note"}else{reader::AnnotationStyle::from_kind(&r.annotation_kind).icon()},crate::i18n::action("reader-annotation"),true).on_click(cx.listener(|this,_,window,cx|{
                         let res=this.reader_annotation(cx,window);this.report(res,crate::i18n::text("status.independent-pdf-annotation-saved"));cx.notify();
                     })))
@@ -1285,7 +1320,7 @@ impl Workbench {
                     .child(crate::design_system::action("reader-clear","close",crate::i18n::action("reader-clear"),true).on_click(cx.listener(|this,_,window,cx|{
                         if let Some(r)=this.reader.as_mut(){r.clear_selection();}
                         this.reader_comment_input.update(cx,|s,cx|s.set_value("",window,cx));cx.notify();
-                    }))))
+                    })))))
                 ))
             .children((r.search_open||r.search_loading).then_some(results))
             .into_any_element()

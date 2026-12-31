@@ -13,8 +13,9 @@ fn claim_approval_actor(s:&RunnerState,d:&NativeResidentDriver)->Result<Research
 
 pub(super) enum ClaimLane{
     Reading{request:ClaimRequest,port:CoordinatorLiteratureVerifier,job:claims::ClaimSourceJob},
-    Waiting{request:ClaimRequest,port:CoordinatorLiteratureVerifier,turn:u64,count:u64,prompt_sha256:String},
+    Waiting{request:ClaimRequest,port:CoordinatorLiteratureVerifier,turn:u64,count:u64,prompt_sha256:String,fence_denied:Arc<AtomicBool>},
 }
+impl ClaimLane{pub(super) fn id(&self)->&str{match self{Self::Reading{request,..}|Self::Waiting{request,..}=>&request.id}}}
 impl StudyRunner{
     pub fn prepare_native_claim_review(&self,reference_id:&str,source:ClaimSource,selected_quote:&str,claim:String,supersedes:Option<String>)->Result<ClaimReview>{
         let s=self.state();let d=s.native_resident.as_ref().context("No resident verifier driver")?;
@@ -31,6 +32,11 @@ impl StudyRunner{
         let disclosure=s.sessions.result_guard();let claim=request.claim.clone();
         disclosure.check_bytes(claim.as_bytes())?;
         s.store.queue_claim(request,&||route()&&d.pump.association.scope_current()&&disclosure.check_bytes(claim.as_bytes()).is_ok())
+    }
+    pub fn cancel_native_pending_claim_exact(&mut self,claim_id:&str,expected_actor:&ResearchValidationActor,approved:bool)->Result<()>{
+        let s=self.state_mut();let d=s.native_resident.as_ref().context("No resident verifier driver")?;
+        ensure!(approved&&!d.blocked&&(d.route)()&&claim_approval_actor(s,d)?==*expected_actor&&s.store.claim_pending_for_actor(claim_id,expected_actor),"Pending claim approval actor changed");
+        s.store.unavailable_claim(claim_id,ClaimUnavailable::OwnerCancelled)
     }
     pub fn cancel_native_pending_claim(&mut self,claim_id:&str,approved:bool)->Result<()>{
         let s=self.state_mut();let d=s.native_resident.as_ref().context("No resident verifier driver")?;
@@ -81,18 +87,37 @@ impl StudyRunner{
                 let prompt_sha256=claims::sha(prompt.as_bytes());
                 let visible=format!("引文论断校验\n{}",serde_json::to_string(&row)?);
                 let actor=port.actor();let scope=litshop_plugins::turn_transcript::TranscriptScope{project_id:Some(actor.project_id.clone()),project_revision:Some(actor.project_generation),task_id:Some(actor.task_id.clone()),task_attempt_id:Some(actor.attempt_id.clone())};
-                s.store.admit_claim(&request.id,actor.clone(),prompt_sha256.clone(),&||live_route()&&claims::current(&d.pump.project,&request)&&guard.check_bytes(prompt.as_bytes()).is_ok())?;
-                let turn=match s.sessions.send_exact_task_visible(run,&actor.session_epoch,&scope,prompt,visible){
+                let coordinator_live=port.wire_coordinator_guard(coordinator)?;
+                let project=d.pump.project.clone();let association=d.pump.association.clone();let route=d.route.clone();let doi=d.doi_source.clone();
+                let wire_request=request.clone();let wire_prompt=prompt.clone();let wire_visible=visible.clone();let result_guard=guard.clone();
+                let fence_denied=Arc::new(AtomicBool::new(false));let rejected=fence_denied.clone();
+                // Exact owned project, claim, source, actor and independently
+                // reviewed route. Never hold/reenter StudyRunner's sole writer
+                // or the ACP session state during a physical source proof.
+                let cheap:litshop_plugins::acp::OwnedTurnGuard=Arc::new(move||{
+                    let ok=association.not_revoked()&&route()&&doi.as_ref().is_none_or(|source|source.current())&&coordinator_live()&&wire_request.approved_scope(&association)&&claims::current(&project,&wire_request)&&result_guard.check_bytes(wire_prompt.as_bytes()).is_ok()&&result_guard.check_bytes(wire_visible.as_bytes()).is_ok();
+                    if !ok{rejected.store(true,Ordering::Release);}ok
+                });
+                let full_scope=d.pump.association.clone();let full_project=d.pump.project.clone();let full_request=request.clone();let full_authority=cheap.clone();let rejected=fence_denied.clone();
+                let full:litshop_plugins::acp::OwnedTurnGuard=Arc::new(move||{
+                    let ok=claims::wire_original_check(&full_project,&full_request,&full_scope,&full_authority);
+                    if !ok{rejected.store(true,Ordering::Release);}ok
+                });
+                s.store.admit_claim(&request.id,actor.clone(),prompt_sha256.clone(),&||cheap())?;
+                let release=litshop_plugins::acp_sessions::ReviewedTaskEvidenceGuard::new(cheap,full);
+                let turn=match s.sessions.send_exact_task_visible_guarded(run,&actor.session_epoch,&scope,prompt,visible,release){
                     Ok(t)=>t,Err(e)=>{s.store.unavailable_claim(&request.id,ClaimUnavailable::DispatchUncertain)?;return Err(e)}
                 };
                 let a=s.active.get_mut(run).unwrap();a.live_text.clear();a.phase=Phase::Waiting{turn};
-                d.claim_lane=Some(ClaimLane::Waiting{request,port,turn,count,prompt_sha256});return Ok(Some(ResidentValidationEvent::Dispatched{turn}));
+                d.claim_lane=Some(ClaimLane::Waiting{request,port,turn,count,prompt_sha256,fence_denied});return Ok(Some(ResidentValidationEvent::Dispatched{turn}));
             },
-            ClaimLane::Waiting{request,port,turn,count,prompt_sha256}=>{
-                let s=self.state_mut();let a=s.active.get(run).context("Resident unavailable")?;
+            ClaimLane::Waiting{request,port,turn,count,prompt_sha256,fence_denied}=>{
+                let s=self.state_mut();
+                if fence_denied.load(Ordering::Acquire){s.store.unavailable_claim(&request.id,ClaimUnavailable::DispatchUncertain)?;anyhow::bail!("Reviewed claim disclosure was denied before ACP writer admission");}
+                let a=s.active.get(run).context("Resident unavailable")?;
                 ensure!(matches!(a.phase,Phase::Waiting{turn:t} if t==turn)&&a.current(&s.store,run)&&port.current(&s.store,coordinator,&s.sessions)&&claims::current(&d.pump.project,&request),"Claim owner or original revision changed");
                 let status=s.sessions.status(run).context("Resident unavailable")?;
-                if status.phase==SessionPhase::Running{d.claim_lane=Some(ClaimLane::Waiting{request,port,turn,count,prompt_sha256});return Ok(Some(ResidentValidationEvent::Idle));}
+                if status.phase==SessionPhase::Running{d.claim_lane=Some(ClaimLane::Waiting{request,port,turn,count,prompt_sha256,fence_denied});return Ok(Some(ResidentValidationEvent::Idle));}
                 ensure!(status.phase==SessionPhase::Ready&&status.active_turn.is_none()&&status.session_epoch==port.actor().session_epoch&&status.completed_turn==Some(turn)&&status.started_turn_count==count.checked_add(1)&&!status.transcript_persist_failed,"Claim exact provider completion unavailable");
                 let reply=s.sessions.last_turn(run).filter(|v|v.turn==turn&&v.result.stop_reason=="end_turn"&&claims::sha(v.user_text.as_bytes())==prompt_sha256);
                 let guard=s.sessions.result_guard();

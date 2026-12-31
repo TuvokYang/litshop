@@ -211,6 +211,11 @@ pub struct ResearchHandoffRow{
 pub struct ResearchHandoffPage{
     pub scope:ProgressScope,pub participant:String,pub rows:Vec<ResearchHandoffRow>,pub next_after_sequence:Option<u64>,
 }
+pub use crate::research_evidence_view::{ReferenceEvidenceRow,ClaimEvidenceRow};
+pub enum ResearchEvidenceRows{References(Vec<ReferenceEvidenceRow>),Claims(Vec<ClaimEvidenceRow>)}
+pub struct ResearchEvidencePage{
+    pub scope:ProgressScope,pub rows:ResearchEvidenceRows,pub total:usize,pub next_offset:Option<usize>,
+}
 pub struct ResearchBoardSignalsPage {
     pub scope:ProgressScope,pub after_sequence:u64,pub high_water_sequence:u64,
     pub rows:Vec<ResearchHandoffRow>,pub next_after_sequence:Option<u64>,
@@ -235,6 +240,9 @@ pub struct ResearchProgressView{
     task_history_archives:Option<(Option<TurnTelemetryStore>,Option<TurnTranscriptStore>)>,
     task_history:Option<crate::task_history::TaskHistory>,
     handoffs:Vec<crate::study_scheduler::HandoffProgressSummary>,
+    evidence_snapshot:crate::study_project::StudySnapshot,
+    claims:Vec<crate::claim_assessment::ClaimAssessmentRecord>,
+    claim_counts:BTreeMap<String,u32>,
 }
 
 fn no_schedule(project:&StudyProject)->Result<bool>{
@@ -351,13 +359,16 @@ impl ResearchProgressView{
             project_name:project_state.name.clone(),schedule_initialized:false,schedule_title:None,
             total_tasks:0,total_todos:0,total_attempts:0,task_progress:(0,0).into(),todo_progress:(0,0).into(),
             effective_work_archive:ArchiveAvailability::Missing,telemetry_archive:ArchiveAvailability::Missing,transcript_text_available:false,graph_control:None,
-        },tasks:vec![],todos:vec![],attempts:vec![],events:vec![],events_discarded_through:0,coordinator:None,coordinator_history:None,task_history_attempts:vec![],task_history_archives:None,task_history:None,handoffs:vec![]};
+        },tasks:vec![],todos:vec![],attempts:vec![],events:vec![],events_discarded_through:0,coordinator:None,coordinator_history:None,task_history_attempts:vec![],task_history_archives:None,task_history:None,handoffs:vec![],evidence_snapshot:project_state.clone(),claims:vec![],claim_counts:BTreeMap::new()};
         if !absent{
             let binding=unavailable(StudyScheduleBinding::open(&project.root().join("schedule")))?;
-            let ProgressCapture{dashboard,stamp,attempts,delegations,events,events_discarded_through,summary_source_revisions,coordinator,coordinator_actors,handoffs,graph_pins,graph_scope,pending_graph_proposals}=unavailable(binding.capture_progress())?;
+            let ProgressCapture{dashboard,stamp,attempts,delegations,events,events_discarded_through,summary_source_revisions,coordinator,coordinator_actors,handoffs,graph_pins,graph_scope,pending_graph_proposals,claims}=unavailable(binding.capture_progress())?;
             view.events=events;view.events_discarded_through=events_discarded_through;
             ensure!(handoffs.iter().all(|r|r.project_id==project_state.id&&r.project_generation<=project_state.generation),"Handoff journal scope mismatch");
             view.handoffs=handoffs;
+            ensure!(claims.len()<=1024&&claims.iter().all(|r|r.request.project_id==project_state.id&&r.request.project_generation<=project_state.generation&&r.created_seq>0&&r.updated_seq>=r.created_seq&&r.updated_seq<=stamp.0),"Foreign claim journal");
+            for r in &claims{*view.claim_counts.entry(r.request.reference_id.clone()).or_default()+=1;}
+            view.claims=claims;
             if let Some(record)=graph_scope.as_ref(){ensure!(record.project_id==project_state.id&&record.generation<=project_state.generation,"Graph scope journal mismatch");}
             ensure!(pending_graph_proposals.keys().all(|(id,g)|id==&project_state.id&&*g<=project_state.generation),"Graph proposal journal mismatch");
             let mut pending_graph_proposals=pending_graph_proposals.get(&(project_state.id.clone(),project_state.generation)).cloned().unwrap_or_default();
@@ -526,6 +537,19 @@ impl ResearchProgressView{
     /// Exact current-project graph signal enqueue events only. The immutable
     /// retained handoff summaries are already captured with the journal head;
     /// never reopen a scheduler, scan participants or retrieve a payload.
+    /// Evidence status is explicitly requested for this already-reviewed
+    /// project only. No per-card scans and no raw transcript/quote body.
+    pub fn research_evidence(&self,scope:&ProgressScope,claims:bool,offset:usize,limit:usize,guard:&litshop_plugins::execution_result_guard::ResultGuard,current:&dyn Fn()->bool)->Result<ResearchEvidencePage>{
+        ensure!(scope==&self.header.scope&&(1..=16).contains(&limit),"Invalid evidence scope or limit");self.check_current(current)?;
+        let total=if claims{self.claims.len()}else{self.evidence_snapshot.references.len()};
+        ensure!(offset<=total,"Evidence page offset exceeds view");let end=offset.saturating_add(limit).min(total);
+        let rows=if claims{
+            ResearchEvidenceRows::Claims(self.claims[offset..end].iter().map(|r|{ensure!(current(),"Evidence read revoked");crate::research_evidence_view::claim_row(&self.project,&self.evidence_snapshot,r,guard)}).collect::<Result<_>>()?)
+        }else{
+            ResearchEvidenceRows::References(self.evidence_snapshot.references[offset..end].iter().map(|r|{ensure!(current(),"Evidence read revoked");crate::research_evidence_view::reference_row(&self.project,&self.evidence_snapshot,r,*self.claim_counts.get(&r.id).unwrap_or(&0),guard)}).collect::<Result<_>>()?)
+        };
+        self.check_current(current)?;Ok(ResearchEvidencePage{scope:scope.clone(),rows,total,next_offset:(end<total).then_some(end)})
+    }
     pub fn board_signals(&self,scope:&ProgressScope,after:u64,limit:usize,result_guard:&litshop_plugins::execution_result_guard::ResultGuard,current:&dyn Fn()->bool)->Result<ResearchBoardSignalsPage>{
         ensure!(scope==&self.header.scope&&(1..=32).contains(&limit),"Invalid board signal scope or limit");
         let high=scope.schedule_revision.context("Board signal journal unavailable")?;

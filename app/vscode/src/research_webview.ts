@@ -1,6 +1,6 @@
 import * as vscode from 'vscode';
 import type { ApplicationClient } from './rpc';
-import type {ResearchSummary} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
+import {ResearchEvidenceSelection,type ResearchSummary} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 import {readCoordinatorSnapshot} from './coordinator_progress_model';
 import {readTaskHistorySnapshot,readCoordinatorHistorySnapshot} from './coordinator_history_model';
 import {ResearchProgressModel} from './research_progress_model';
@@ -37,7 +37,10 @@ export class SharedResearchViewProvider implements vscode.WebviewViewProvider,vs
       const history=client.canReadCoordinatorHistory?await readCoordinatorHistorySnapshot(client,held.header,main):undefined;
       if(this.client()!==client||this.model.snapshot!==held.snapshot||this.active?.view!==view)return;const handoffs=await this.readHandoffs(client,{projectId:main.projectId,generation:main.generation,viewRevision:main.viewRevision,participant:{kind:'coordinator',id:main.main.conversationId}},main);
       if(this.client()!==client||this.model.snapshot!==held.snapshot||this.active?.view!==view)return;return {snapshot:main,...(history?{history}:{}),...(handoffs?{handoffs}:{})};
-    },message=>{void view.webview.postMessage(message)},(q,row)=>this.inspectHandoff(q,row,view),q=>this.navigateHandoff(q,view));
+    },message=>{void view.webview.postMessage(message)},(q,row)=>this.inspectHandoff(q,row,view),q=>this.navigateHandoff(q,view),async q=>{
+      const client=this.client(),held=this.model.reviewedBoardProject(q.projectId,q.viewRevision);if(!client?.canReadResearchEvidence||!held||held.header.scope?.projectGeneration.toString()!==q.generation||this.active?.view!==view)return;
+      const page=await client.readResearchEvidence(held.header,q.selection==='references'?ResearchEvidenceSelection.REFERENCES:ResearchEvidenceSelection.CLAIMS,q.offset);if(this.client()!==client||this.model.snapshot!==held.snapshot||this.active?.view!==view)return;return page;
+    },message=>{void view.webview.postMessage(message)});
     const subscriptions=[
       view.webview.onDidReceiveMessage(raw=>{if(this.active?.bridge===bridge)bridge.receive(raw);}),
       view.onDidDispose(()=>{if(this.active?.view===view){this.release();this.reset();}}),

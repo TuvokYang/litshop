@@ -41,3 +41,6 @@ body{display:flex;flex-direction:column}
 .library-count{display:inline-flex;align-items:center;gap:4px;color:var(--muted);font-size:12px;cursor:default}
 .library-count .library-glyph{width:14px;height:14px}
 @media(max-width:560px){.shared-library-view.list-detail{grid-template-columns:1fr;grid-template-rows:minmax(0,38%) minmax(0,1fr)}.shared-library-view.list-detail:has(>.shared-library-list:only-child){grid-template-rows:1fr}.shared-library-view.list-detail .shared-library-inspector{border-left:0;border-top:1px solid var(--line)}}
+.library-verification{margin:8px 0;padding:5px 0;font-size:12px;line-height:1.5}
+.library-verification summary{cursor:pointer;line-height:26px;font-weight:400}
+.library-verification-line{padding-left:12px;margin:3px 0;overflow-wrap:anywhere}

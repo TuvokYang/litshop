@@ -142,7 +142,7 @@ function attempt(scope:ResearchProgressScope,row:ResearchAttemptProjection):Prog
   return {id:row.attemptId,status:taskStatus(row.status),times:{claimedMs:millis(row.claimedMs),startedMs:millis(row.startedMs),endedMs:millis(row.endedMs)},actualAgent:actualAgent(scope,row.actualAgent),effectiveWork:work(row.effectiveWork),execution:execution(row.execution),latestTurn:recorded(row.latestRecordedTurn)};
 }
 interface PageSet<T>{rows:T[];total:number;}
-export function projectSnapshot(header:ResearchProgressHeader,tasks:PageSet<ResearchTaskProjection>,todos:PageSet<ResearchTodoProjection>,task?:ResearchTaskProjection,attempts?:PageSet<ResearchAttemptProjection>):ResearchSnapshot{
+export function projectSnapshot(header:ResearchProgressHeader,tasks:PageSet<ResearchTaskProjection>,todos:PageSet<ResearchTodoProjection>,task?:ResearchTaskProjection,attempts?:PageSet<ResearchAttemptProjection>,evidenceAvailable=false):ResearchSnapshot{
   const scope=header.scope;
   if(!scope)throw Error('Progress scope unavailable');
   const revision=required(scope.scheduleRevision??scope.projectGeneration,'revision');
@@ -150,12 +150,12 @@ export function projectSnapshot(header:ResearchProgressHeader,tasks:PageSet<Rese
   // the shared renderer suppresses single-task status in project mode.
   const progress={selection:task?'task' as const:'project' as const,projectTitle:header.projectName,projectGeneration:revisionText(scope.projectGeneration),graphControl:controlSummary(scope,header),taskCounts:count(header.taskProgress),todoCounts:count(task?task.todoProgress:header.todoProgress),transcriptAvailable:false,
     hasMoreTodos:todos.rows.length<todos.total,
-    ...(task?{graphPin:pinSummary(scope,task),times:times(task.times),actualAgent:actualAgent(scope,task.actualAttemptAgent),effectiveWork:work(task.effectiveWork),execution:execution(task.execution),latestTurn:recorded(task.latestRecordedTurn),attempts:attempts?.rows.map(row=>attempt(scope,row)),hasMoreAttempts:attempts?attempts.rows.length<attempts.total:undefined,...taskMetadata(scope,task)}:{tasks:tasks.rows.map(row=>projectTask(scope,row)),canSelectTask:tasks.rows.length>0,hasMoreTasks:tasks.rows.length<tasks.total}),
+    ...(task?{graphPin:pinSummary(scope,task),times:times(task.times),actualAgent:actualAgent(scope,task.actualAttemptAgent),effectiveWork:work(task.effectiveWork),execution:execution(task.execution),latestTurn:recorded(task.latestRecordedTurn),attempts:attempts?.rows.map(row=>attempt(scope,row)),hasMoreAttempts:attempts?attempts.rows.length<attempts.total:undefined,...taskMetadata(scope,task)}:{tasks:tasks.rows.map(row=>projectTask(scope,row)),canSelectTask:tasks.rows.length>0,...(evidenceAvailable?{canReadEvidence:true}:{}),hasMoreTasks:tasks.rows.length<tasks.total}),
   };
   return {projectId:scope.projectId,taskId:task?.id??scope.projectId,revision,taskTitle:task?.title??header.projectName,status:task?taskStatus(task.status):'pending',role:task?actualAgent(scope,task.actualAttemptAgent)?.role:undefined,
     progress,todos:todos.rows.map(todo),messages:[],canSend:false,canStop:false,canAttach:false,queueModes:[],queue:[],attachments:[]};
 }
-type Reader=Pick<ApplicationClient,'canReadProgress'|'isClosed'|'openResearchProgress'|'readResearchProgress'|'releaseResearchProgress'>;
+type Reader=Pick<ApplicationClient,'canReadProgress'|'isClosed'|'openResearchProgress'|'readResearchProgress'|'releaseResearchProgress'>&Partial<Pick<ApplicationClient,'canReadResearchEvidence'>>;
 type Kind='tasks'|'todos'|'attempts';
 type Rows={tasks:ResearchTaskProjection;todos:ResearchTodoProjection;attempts:ResearchAttemptProjection};
 async function boundedPages<K extends Kind>(client:Reader,header:ResearchProgressHeader,selection:ProgressSelectionInput,kind:K,stillCurrent:()=>boolean):Promise<PageSet<Rows[K]>>{
@@ -232,7 +232,7 @@ export class ResearchProgressModel{
         active.tasks=header.totalTasks?await boundedPages(client,header,{case:'tasks',value:{}},'tasks',valid):{rows:[],total:0};
         const todos=header.totalTodos?await boundedPages(client,header,{case:'todos',value:{}},'todos',valid):{rows:[],total:0};
         if(!valid())throw Error('Research selection superseded');
-        active.snapshot=projectSnapshot(header,active.tasks,todos);active.boardSnapshot=active.snapshot;
+        active.snapshot=projectSnapshot(header,active.tasks,todos,undefined,undefined,client.canReadResearchEvidence===true);active.boardSnapshot=active.snapshot;
         return active.snapshot;
       }catch(e){await this.release();if(!valid())return undefined;throw e;}
     });

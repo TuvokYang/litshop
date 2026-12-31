@@ -7,7 +7,8 @@ use sha2::{Digest,Sha256};
 use litshop_core::{AgentSourceLocator,AgentSourceSelection,LibraryReader,literature_validation::{ValidationKey,ResearchValidationActor,research_validation_key}};
 use litshop_plugins::{execution_result_guard::ResultGuard,pdf_region_wire::PdfRegionArgs};
 use crate::{study_project::StudyProject,resident_associations::ResidentAssociationLease};
-use std::sync::{Arc,atomic::{AtomicBool,Ordering},mpsc};
+use std::{sync::{Arc,atomic::{AtomicBool,AtomicUsize,Ordering},mpsc},time::{Duration,Instant}};
+use litshop_plugins::acp::OwnedTurnGuard;
 
 const MAX_CLAIM:usize=4096;
 const MAX_QUOTE:usize=16384;
@@ -159,6 +160,66 @@ pub(crate) fn capture(project:&StudyProject,request:&ClaimRequest,guard:&ResultG
 }
 pub(crate) fn current(project:&StudyProject,request:&ClaimRequest)->bool{source_current(project,request)}
 
+// No new PDF render/stage, no unbounded original Vec. The existing Core
+// original-proof implementations establish the *same* reviewed version/SHA.
+// This final proof is once per admitted claim, performed outside scheduler
+// and ACP state locks, immediately before the ACP writer queue check.
+fn verify_original_for_wire(project:&StudyProject,request:&ClaimRequest,live:&dyn Fn()->bool)->Result<()> {
+    ensure!(live(),"Claim disclosure revoked");request.validate()?;
+    let reader=LibraryReader::open(project.bound_library())?;
+    match &request.source{
+        ClaimSource::Plaintext{selection:s}=>{
+            let AgentSourceLocator::AttachmentUtf8{attachment_id,version,sha256}=&s.locator else{anyhow::bail!("Original attachment required")};
+            let (_,_,valid,bytes)=reader.capture_agent_plaintext_stream_exact(&s.unit_id,s.revision,attachment_id,*version,sha256,Some((s.offset,s.length)),None,None)?;
+            ensure!(valid==Some(true)&&bytes.len()==s.length as usize&&sha(&bytes)==request.quote_sha256,"Original excerpt differs before dispatch");
+        },
+        ClaimSource::PdfRegion{selection:s}=>{
+            if cfg!(unix){reader.verify_agent_pdf_original_exact(&s.id,s.expected_revision,&s.attachment_id,s.version,&s.sha256,None,None,None,live)?;}
+            else{reader.capture_agent_attachment_original_exact(&s.id,s.expected_revision,&s.attachment_id,s.version,&s.sha256,None,None,None)?;}
+        },
+    }
+    ensure!(live(),"Claim disclosure revoked during source verification");Ok(())
+}
+// The existing 512 MiB plaintext scan has a bounded file size but no
+// per-chunk cancellation callback. Never tie up the actual ACP sender
+// awaiting a stalled disk indefinitely. A timed-out detached local reader
+// retains its process-global slot until it returns; no retry is automatic.
+const MAX_WIRE_PROOFS:usize=2;
+const WIRE_PROOF_DEADLINE:Duration=Duration::from_secs(15);
+static WIRE_PROOFS:AtomicUsize=AtomicUsize::new(0);
+struct WireProofSlot;
+impl WireProofSlot{fn acquire()->Option<Self>{WIRE_PROOFS.fetch_update(Ordering::AcqRel,Ordering::Acquire,|n|(n<MAX_WIRE_PROOFS).then_some(n+1)).ok().map(|_|Self)}}
+impl Drop for WireProofSlot{fn drop(&mut self){WIRE_PROOFS.fetch_sub(1,Ordering::AcqRel);}}
+/// A separate final worker fence: bounded actual original proof, then
+/// recheck the exact live association, selected source, actor, route and
+/// disclosure policy. A userspace check cannot eliminate an external OS
+/// mutation between the last proof/admission and pipe delivery.
+pub(crate) fn wire_original_check(project:&StudyProject,request:&ClaimRequest,association:&ResidentAssociationLease,authority:&OwnedTurnGuard)->bool{
+    if !authority(){return false}
+    let Some(slot)=WireProofSlot::acquire()else{return false};
+    let deadline=Instant::now()+WIRE_PROOF_DEADLINE;
+    let cancel=Arc::new(AtomicBool::new(false));let worker_cancel=cancel.clone();
+    let project=project.clone();let request=request.clone();let worker_scope=association.clone();
+    let (tx,rx)=mpsc::sync_channel(1);
+    let spawn=std::thread::Builder::new().name("claim-wire-original-proof".into()).spawn(move||{
+        let _slot=slot;
+        let live=||!worker_cancel.load(Ordering::Acquire)&&Instant::now()<deadline&&worker_scope.not_revoked();
+        let accepted=verify_original_for_wire(&project,&request,&live).is_ok();
+        let _=tx.send(accepted);
+    });
+    let Ok(join)=spawn else{return false};
+    // Join only after a terminal receipt. Otherwise drop the handle (the
+    // detached read has no sender authority and retains the bounded slot).
+    loop{
+        if !association.not_revoked()||Instant::now()>=deadline{cancel.store(true,Ordering::Release);return false}
+        match rx.recv_timeout(Duration::from_millis(50)){
+            Ok(ok)=>{let clean=join.join().is_ok();return ok&&clean&&Instant::now()<deadline&&authority()},
+            Err(mpsc::RecvTimeoutError::Timeout)=>{},
+            Err(mpsc::RecvTimeoutError::Disconnected)=>return false,
+        }
+    }
+}
+
 /// A historical assessment is never invalidated or rewritten merely because
 /// the current library changed. This owner-facing metadata status is not a
 /// fresh original-content verification and does not authorize disclosure.
@@ -215,6 +276,21 @@ mod tests{
         let review=ClaimReview::prepare(&lease,actor.clone(),&reference,source.clone(),quote,"测量值为42".into(),None,&guard)?;
         let r=review.request();assert_eq!(capture(&project,r,&guard,&||true)?,quote);assert_eq!(inspect_claim_evidence(&project,r)?,ClaimEvidenceAvailability::CurrentExactManifest);
         assert!(capture(&project,r,&guard,&||false).is_err());
+        let authority:OwnedTurnGuard=Arc::new(||true);
+        assert!(wire_original_check(&project,r,&lease,&authority));
+        // Test the actual stored fixture, not its import source. Metadata and
+        // selected quote unchanged, but a same-size out-of-band edit outside
+        // the selection must still fail the final full-original fence.
+        let original=lib.verified_attachment_path(&id,&a.id)?;
+        let bytes=std::fs::read(&original)?;let mut corrupt=bytes.clone();corrupt[0]^=1;
+        // Only this disposable fixture is modified, restore the original mode.
+        let permissions=std::fs::metadata(&original)?.permissions();
+        #[cfg(unix)]{use std::os::unix::fs::PermissionsExt;let mut writable=permissions.clone();writable.set_mode(writable.mode()|0o200);std::fs::set_permissions(&original,writable)?;}
+        #[cfg(windows)]{let mut writable=permissions.clone();writable.set_readonly(false);std::fs::set_permissions(&original,writable)?;}
+        std::fs::write(&original,&corrupt)?;assert!(current(&project,r));
+        assert!(!wire_original_check(&project,r,&lease,&authority));
+        std::fs::write(&original,&bytes)?;std::fs::set_permissions(&original,permissions)?;assert!(wire_original_check(&project,r,&lease,&authority));
+        let deny:OwnedTurnGuard=Arc::new(||false);assert!(!wire_original_check(&project,r,&lease,&deny));
         let wrong=ClaimReview::prepare(&lease,actor,&reference,source,"伪造了原文","测量值为42".into(),None,&guard)?;
         assert!(capture(&project,wrong.request(),&guard,&||true).is_err());
         let response=serde_json::json!({"claim_id":r.id,"grade":"partial","reason":"仅限已选原文"}).to_string();
@@ -225,7 +301,7 @@ mod tests{
         // Revision change is a hard fence even though old original bytes
         // may remain recoverable in the immutable literature unit history.
         std::fs::write(td.path().join("another.txt"),"New attachment")?;lib.add_attachment(&id,&td.path().join("another.txt"))?;
-        assert!(capture(&project,r,&guard,&||true).is_err());assert_eq!(inspect_claim_evidence(&project,r)?,ClaimEvidenceAvailability::HistoricalLocatorMetadataOnly);
+        assert!(capture(&project,r,&guard,&||true).is_err());let stale_authority:OwnedTurnGuard=Arc::new({let p=project.clone();let q=r.clone();move||current(&p,&q)});assert!(!wire_original_check(&project,r,&lease,&stale_authority));assert_eq!(inspect_claim_evidence(&project,r)?,ClaimEvidenceAvailability::HistoricalLocatorMetadataOnly);
         Ok(())
     }
 }

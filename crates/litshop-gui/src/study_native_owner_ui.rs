@@ -2,6 +2,7 @@
 //! Selecting a coordinator or historical task never launches it automatically.
 use super::*;
 #[path="native_graph_control_ui.rs"] mod graph_control_ui;
+#[path="native_resident_verification_ui.rs"] mod resident_verification_ui;
 #[path="native_group_read_scope_ui.rs"] mod group_read_ui;
 use group_read_ui::{GroupReadDraft,attached_literature,reviewed_read_text,READ_PAGE};
 use litshop_research::{
@@ -26,6 +27,7 @@ pub(super) struct NativeOwnerUi{
     pending_main:bool,
     pending_manual:Option<(String,u64)>,
     group_status:Option<DelegatedRunScopeStatus>,
+    resident_view:Option<litshop_research::study_runner::NativeResidentOwnerView>,
     group_reviewed_summary:Option<(String,Vec<String>)>,
     progress:Option<CoordinatorProgress>,
     history:Vec<HistoryChunk>,
@@ -412,7 +414,14 @@ impl SchedulerUi{
         let before=self.native_owner.main_stamp();
         let manual_before=self.native_owner.manual.as_ref().map(|v|(v.epoch.clone(),v.header.chat.revision,v.active_turn,v.phase,v.archive_failed,v.worker_reaped,v.connection_failure));
         let mut changed=false;
+        // Read only the actual live native resident view; durable delegation
+        // alone never means a verifier is running.
+        let resident_project=if self.native_owner.resident_view.is_some()||self.native_owner.progress.as_ref().is_some_and(|p|p.resident_verifier.is_some()){self.assert_project().ok()}else{None};
         if let Some(r)=self.runner.as_mut(){
+            if let Some(project)=resident_project.as_ref(){
+                let view=r.native_resident_owner_view(project).ok().flatten();
+                changed|=self.native_owner.resident_view!=view;self.native_owner.resident_view=view;
+            }
             // A fresh one-use view is issued by the native runtime. Keep the
             // control intent stamp; do not reuse an old token or infer actions.
             self.native_owner.main=r.native_coordinator_status().ok().flatten();
@@ -450,7 +459,7 @@ impl SchedulerUi{
                     self.error=Some(i18n::text("study.native.unavailable").into());changed=true;
                 }
             }}
-        }else{self.native_owner.main=None;self.native_owner.manual=None;self.native_owner.pending_main=false;self.native_owner.pending_manual=None;self.native_owner.group_status=None;self.native_owner.group_reviewed_summary=None;self.native_owner.main_live=None;self.native_owner.main_live_human=None;}
+        }else{self.native_owner.main=None;self.native_owner.manual=None;self.native_owner.pending_main=false;self.native_owner.pending_manual=None;self.native_owner.group_status=None;self.native_owner.resident_view=None;self.native_owner.group_reviewed_summary=None;self.native_owner.main_live=None;self.native_owner.main_live_human=None;}
         let now=self.native_owner.main_stamp();
         if let Some(v)=self.native_owner.main.as_ref(){self.native_owner.progress=Some(v.progress.clone());}
         let manual_now=self.native_owner.manual.as_ref().map(|v|(v.epoch.clone(),v.header.chat.revision,v.active_turn,v.phase,v.archive_failed,v.worker_reaped,v.connection_failure));
@@ -740,7 +749,7 @@ impl AgentWindow{
         let live=ui.main_live.as_ref().filter(|(epoch,turn,text)|follow&&!text.is_empty()&&ui.main.as_ref().is_some_and(|v|&v.epoch==epoch&&v.active_turn==Some(*turn))&&!ui.history.iter().any(|h|&h.session_epoch==epoch&&h.turn==*turn&&h.origin==HistoryOrigin::Assistant));
         div().flex_1().min_h_0().min_w_0().w_full().flex().flex_col().items_center()
             .child(div().w_full().max_w(px(CHAT_COLUMN_WIDTH)).flex().items_center().gap_2().py_2()
-                .child(ds::icon("agent-coordinator",ds::MUTED,24.)).child(div().flex_1().min_w_0().text_sm().truncate().child(title)).children(self.group_delegation_action(cx)).children(self.graph_control_action(cx)))
+                .child(ds::icon("agent-coordinator",ds::MUTED,24.)).child(div().flex_1().min_w_0().text_sm().truncate().child(title)).children(self.group_delegation_action(cx)).children(self.graph_control_action(cx)).children(self.resident_verification_action(cx)))
             .children(self.render_coordinator_checklist(cx))
             .children(ui.progress.as_ref().and_then(|p|p.summary.as_ref()).map(|v|div().w_full().max_w(px(CHAT_COLUMN_WIDTH)).text_sm().text_color(rgb(ds::MUTED)).child(approval_visible(&v.value))))
             .child(div().id("native-coordinator-transcript").w_full().max_w(px(CHAT_COLUMN_WIDTH)).min_w_0().flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_3()

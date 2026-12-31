@@ -55,8 +55,12 @@ try{
  // The same production pane can mount a separately selected Coordinator,
  // with actual summary and checklist data and a non-displacing disclosure.
  await call('Page.navigate',{url:base+'/native-research-test.html'});await wait('window.testIntents?.some(x=>x.type==="nativeResearch.ready")');
- const coordinator={...ready,canControlGraph:true,kind:'coordinator',role:'coordinator',title:'研究协调',summary:'整理文献与安排验证。',state:{...ready.state,canReclaim:false},todos:[{title:'整理证据',status:'done'},{title:'安排复现',status:'running'}]};
+ const coordinator={...ready,canControlGraph:true,canControlResident:true,kind:'coordinator',role:'coordinator',title:'研究协调',summary:'整理文献与安排验证。',state:{...ready.state,canReclaim:false},todos:[{title:'整理证据',status:'done'},{title:'安排复现',status:'running'}]};
  await send(coordinator);await wait('document.querySelector(".task-progress-trigger")!==null');
+ await evaluate('[...document.querySelectorAll("button")].find(b=>b.getAttribute("aria-label")==="研究图").click()');
+ await evaluate('[...document.querySelectorAll("button")].find(b=>b.getAttribute("aria-label")==="常驻验证器").click()');
+ assert.deepEqual(await evaluate('window.testIntents.at(-1)'),{version:1,type:'nativeResearch.intent',revision:coordinator.revision,operation:'resident'});
+ assert.equal(await evaluate("document.querySelectorAll('button[aria-label=\"常驻验证器\"]').length"),1);
  await evaluate('[...document.querySelectorAll("button")].find(b=>b.getAttribute("aria-label")==="研究图").click()');
  const graphIntent=await evaluate('window.testIntents.at(-1)');assert.deepEqual(graphIntent,{version:1,type:'nativeResearch.intent',revision:coordinator.revision,operation:'graph'});
  assert.ok(await evaluate('!document.body.innerText.includes("selectionId")&&!document.body.innerText.includes("reviewId")'));

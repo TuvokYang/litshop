@@ -1,3 +1,5 @@
+import {decodeEvidenceQuery,decodeEvidencePage,type EvidenceQuery,type EvidencePage} from '../../../ui/webview/src/research-evidence-presentation';
+import type {EvidenceResponse} from '../../../ui/webview/src/evidence-client';
 import {decodeHostMessage,type HostMessage,type ResearchSnapshot} from '../../../ui/webview/src/contracts';
 import {decodeCoordinatorSnapshot,type CoordinatorSnapshot} from '../../../ui/webview/src/coordinator-presentation';
 import {decodeCoordinatorHistory,decodeTaskHistory,type CoordinatorHistorySnapshot,type TaskHistorySnapshot} from '../../../ui/webview/src/coordinator-history-presentation';
@@ -18,12 +20,12 @@ const ready=(v:unknown):boolean=>record(v)&&keys(v,['version','type'])&&v.versio
 export class SharedResearchBridge{
   private ready=false;private taskArchive?:TaskHistorySnapshot;private mainOffer?:CoordinatorSnapshot;private mainActive?:MainProjection;private mainBusy=false;private handoffs?:HandoffHistory;private handoffBusy=false;private handoffRequests=new Set<string>();
   private snapshot?:ResearchSnapshot;
-  private acceptedRequests=new Set<string>();private acceptedDetails=new Set<string>();private detailBusy=false;
-  constructor(private readonly send:(message:HostMessage)=>void,private readonly selectTask:(selection:TaskSelection)=>void=()=>{},private readonly inspectTaskCard?:(query:TaskCardDetailQuery)=>Promise<TaskCardDetail|undefined>,private readonly sendDetails?:(reply:TaskCardDetailReply)=>void,private readonly inspectMain?:(selection:MainSelection)=>Promise<MainProjection|undefined>,private readonly sendMain?:(message:MainHostMessage)=>void,private readonly inspectHandoff?:(q:HandoffDetailQuery,row:HandoffHistory['rows'][number])=>Promise<HandoffDetail|undefined>,private readonly navigateHandoff?:(q:HandoffNavigation)=>Promise<HandoffNavigationResult|undefined>){}
+  private acceptedRequests=new Set<string>();private acceptedDetails=new Set<string>();private detailBusy=false;private evidenceBusy=false;private evidenceRequests=new Set<string>();
+  constructor(private readonly send:(message:HostMessage)=>void,private readonly selectTask:(selection:TaskSelection)=>void=()=>{},private readonly inspectTaskCard?:(query:TaskCardDetailQuery)=>Promise<TaskCardDetail|undefined>,private readonly sendDetails?:(reply:TaskCardDetailReply)=>void,private readonly inspectMain?:(selection:MainSelection)=>Promise<MainProjection|undefined>,private readonly sendMain?:(message:MainHostMessage)=>void,private readonly inspectHandoff?:(q:HandoffDetailQuery,row:HandoffHistory['rows'][number])=>Promise<HandoffDetail|undefined>,private readonly navigateHandoff?:(q:HandoffNavigation)=>Promise<HandoffNavigationResult|undefined>,private readonly inspectEvidence?:(q:EvidenceQuery)=>Promise<EvidencePage|undefined>,private readonly sendEvidence?:(r:EvidenceResponse)=>void){}
   publish(snapshot:ResearchSnapshot):boolean{
     const decoded=decodeHostMessage({version:1,type:'research.snapshot',snapshot:structuredClone(snapshot)});
     if(!decoded||decoded.type!=='research.snapshot'||decoded.snapshot.progress?.transcriptAvailable!==false){this.clear();return false;}
-    this.snapshot=decoded.snapshot;this.taskArchive=undefined;this.mainOffer=undefined;this.mainActive=undefined;this.handoffs=undefined;
+    this.snapshot=decoded.snapshot;this.evidenceRequests.clear();this.taskArchive=undefined;this.mainOffer=undefined;this.mainActive=undefined;this.handoffs=undefined;
     if(this.ready){
       // Exact schedule revision may be unchanged after a fresh explicit view.
       // Clear the old presentation before showing the newly reviewed scope.
@@ -52,6 +54,12 @@ export class SharedResearchBridge{
       return true;
     }
     const current=this.snapshot;
+    if(record(raw)&&raw.type==='research.evidence.request'){
+      const q=decodeEvidenceQuery(raw.query),id=raw.requestId,p=current?.progress;
+      if(!this.ready||!current||this.mainActive||!p?.canReadEvidence||p.selection!=='project'||!q||q.projectId!==current.projectId||q.generation!==p.projectGeneration||q.viewRevision!==current.revision||!this.inspectEvidence||!this.sendEvidence||this.evidenceBusy||this.mainBusy||this.detailBusy||this.handoffBusy||!keys(raw,['version','type','requestId','query'])||raw.version!==1||typeof id!=='string'||!/^[A-Za-z0-9_.:-]{1,128}$/.test(id)||this.evidenceRequests.has(id)||this.evidenceRequests.size>=256)return false;
+      this.evidenceRequests.add(id);this.evidenceBusy=true;
+      void this.inspectEvidence(q).then(page=>{if(this.ready&&this.snapshot===current&&!this.mainActive)this.sendEvidence!({version:1,type:'research.evidence.response',requestId:id,page:decodeEvidencePage(page,q)})}).catch(()=>{if(this.ready&&this.snapshot===current)this.sendEvidence!({version:1,type:'research.evidence.response',requestId:id})}).finally(()=>{this.evidenceBusy=false});return true;
+    }
     if(record(raw)&&(raw.type==='research.handoff-detail.request'||raw.type==='research.handoff.navigate')){
       const h=this.handoffs;if(!this.ready||!h||this.handoffBusy||this.mainBusy||this.detailBusy||!this.sendMain||!keys(raw,['version','type','requestId','query'])||raw.version!==1||typeof raw.requestId!=='string'||!/^[A-Za-z0-9_.:-]{1,128}$/.test(raw.requestId)||this.handoffRequests.has(raw.requestId)||this.handoffRequests.size>=256)return false;
       const id=raw.requestId;this.handoffRequests.add(id);

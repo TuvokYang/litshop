@@ -211,9 +211,9 @@ impl Projection {
                 if let Some(old)=&main.resident_verifier{
                     ensure!(*previous==Some(old.sequence)&&old.task_id==*task&&matches!(t.task.status,TaskStatus::Interrupted|TaskStatus::Cancelled|TaskStatus::Failed|TaskStatus::Pending)
                         &&association_revision.as_ref().is_some_and(|v|v.len()==64&&v.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)))
-                        &&(old.coordinator!=*actor||old.association_revision!=*association_revision),"Stale resident scope renewal or different task");
+                        &&(old.coordinator!=*actor||old.association_revision!=*association_revision||matches!(t.task.status,TaskStatus::Interrupted|TaskStatus::Cancelled|TaskStatus::Failed)),"Stale resident scope renewal or different task");
                 }else{
-                    ensure!(previous.is_none()&&association_revision.is_none()&&t.task.status==TaskStatus::Pending&&original.origin.actor==*actor&&original.target_role==*target_role,"First resident assignment must be this Coordinator's original exact delegation");
+                    ensure!(previous.is_none()&&association_revision.as_ref().is_none_or(|r|r.len()==64&&r.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b)))&&t.task.status==TaskStatus::Pending&&original.origin.actor==*actor&&original.target_role==*target_role,"First resident assignment must be this Coordinator's original exact delegation");
                 }
                 self.coordinator.main.as_mut().unwrap().resident_verifier=Some(ResidentVerifierBinding{task_id:task.clone(),coordinator:actor.clone(),target_role:target_role.clone(),association_revision:association_revision.clone(),sequence:seq,committed_ms:0});
             },
@@ -374,11 +374,16 @@ impl StudyStore {
     }
     /// First persistent assignment recorded only after explicit task launch
     /// approval. Does not authorize a provider or create a task.
-    pub(crate) fn record_resident_verifier(&mut self,project:&StudyProject,snapshot:&ProjectSnapshot,task:&StudyTask,role:&AttemptRoleReceipt,guard:&dyn Fn()->bool)->Result<()> {
+    pub(crate) fn record_resident_verifier(&mut self,project:&StudyProject,snapshot:&ProjectSnapshot,task:&StudyTask,role:&AttemptRoleReceipt,association:Option<&crate::resident_associations::ResidentAssociationLease>,guard:&dyn Fn()->bool)->Result<()> {
+        ensure!(guard()&&association.is_none_or(|a|a.belongs_to(project,snapshot)&&a.current()),"Exact reviewed resident association changed");
+        // write_main holds the exact project snapshot lock; check sources
+        // and revocation without recursively acquiring that same lock.
+        let scoped=||guard()&&association.is_none_or(|a|a.sources_current());
+        let revision=association.map(|a|a.revision().association_revision.clone());
         let main=self.coordinator_progress()?.context("Coordinator unavailable")?;let actor=main.actor.as_ref().context("Coordinator inactive")?;
-        if let Some(old)=&main.resident_verifier{ensure!(old.task_id==task.id&&old.coordinator==*actor&&old.target_role==*role,"Resident verifier requires explicit same-task renewal");return Ok(())}
+        if let Some(old)=&main.resident_verifier{ensure!(old.task_id==task.id&&old.coordinator==*actor&&old.target_role==*role&&revision.as_ref().is_none_or(|r|old.association_revision.as_ref()==Some(r)),"Resident verifier requires explicit same-task renewal");return Ok(())}
         check_scope(project,snapshot,actor)?;
-        self.write_main(project,snapshot,CoordinatorEvent::ResidentVerifier{expected:main.revision,previous:None,actor:actor.clone(),task:task.id.clone(),task_revision:task.revision,target_role:role.clone(),association_revision:None},guard)
+        self.write_main(project,snapshot,CoordinatorEvent::ResidentVerifier{expected:main.revision,previous:None,actor:actor.clone(),task:task.id.clone(),task_revision:task.revision,target_role:role.clone(),association_revision:revision},&scoped)
     }
     /// Explicit owner-reviewed scope renewal after the old attempt is
     /// terminal. Existing task ID and historical delegation are preserved;
@@ -403,7 +408,7 @@ impl StudyStore {
         association.enqueue_pending()?;
         let mut actions=vec![Action::Coordinator{operation:CoordinatorEvent::ResidentVerifier{expected:main.revision,previous:Some(prior.sequence),actor:actor.clone(),task:task.id.clone(),task_revision:task.revision,target_role:role,association_revision:Some(association.revision().association_revision.clone())}}];
         if task.status!=TaskStatus::Pending{actions.push(Action::Retry{id:task.id.clone(),expected:task.revision,reason:"Owner-reviewed resident association renewal".into()});}
-        project.try_with_reviewed_snapshot(snapshot,||self.append_guarded(actions,guard))?;Ok(task.id)
+        project.try_with_reviewed_snapshot(snapshot,||self.append_guarded(actions,&||guard()&&association.sources_current()))?;Ok(task.id)
     }
 
 }

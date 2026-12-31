@@ -1,3 +1,4 @@
+import {verificationLabels} from './research-evidence-presentation.js';
 import {decodeLibraryHostMessage,metadataRows,writableFields,displayItemType,type LibrarySnapshot,type LibraryHost,type LibraryCommand,type MetadataField,type Locale,type LibraryItemDetail} from './library-contracts.js';
 const el=<K extends keyof HTMLElementTagNameMap>(tag:K,cls='',text?:string)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n};
 const btn=(label:string,cls:string,action?:()=>void)=>{const b=el('button',cls,label);b.type='button';if(action)b.onclick=action;return b};
@@ -66,7 +67,12 @@ export class LibraryView {
    dl.append(el('dt','',l[field]));const dd=el('dd','library-field');const text=el('span','library-value',Array.isArray(value)?value.join('\n'):field==='itemType'?displayItemType(value,s.locale):value);dd.append(text);
    if(capabilities.some(c=>c.field===field&&c.action==='edit'))dd.append(this.icon('compose',l.edit+' '+l[field],()=>this.review(s,field,'edit')));dl.append(dd);
   }
-  inspector.append(dl);const counts=this.counts(s,d);if(counts)inspector.append(counts);return inspector;
+  inspector.append(dl);
+  if(d.verification){const v=d.verification,labels=verificationLabels(v,s.locale),en=s.locale==='en-US';const details=el('details','library-verification');const head=el('summary','',labels.bibliography);head.title=labels.original;details.append(head);
+   details.append(el('div','library-verification-line',labels.original),el('div','library-verification-line muted',(en?'Official receipts ':'官方依据 ')+v.officialReceipts+' / '+(en?'HTML originals ':'HTML 原件 ')+v.htmlOriginals));
+   if(v.updatedMs!==undefined)details.append(el('div','library-verification-line muted',(en?'Recorded ':'记录时间 ')+new Date(v.updatedMs).toLocaleString()));
+   inspector.append(details);}
+  const counts=this.counts(s,d);if(counts)inspector.append(counts);return inspector;
  }
  private render(){
   const s=this.state;if(!s)return;

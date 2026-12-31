@@ -48,6 +48,7 @@ pub(crate) struct ProgressCapture {
     pub coordinator:Option<CoordinatorProgress>,
     pub coordinator_actors:Vec<CoordinatorActor>,
     pub handoffs:Vec<HandoffProgressSummary>,
+    pub claims:Vec<crate::claim_assessment::ClaimAssessmentRecord>,
     pub graph_pins:BTreeMap<String,SavedTaskGraphPin>,
     pub graph_scope:Option<GraphControlScopeRecord>,
     pub pending_graph_proposals:BTreeMap<(String,u64),Vec<crate::research_progress_service::GraphProposalSummary>>,
@@ -133,7 +134,8 @@ impl StudyScheduleBinding {
                 edit_count:r.request.edits.len(),pin_count:r.pin_requests.len(),
             });
         }
-        Ok(ProgressCapture{graph_pins,graph_scope,pending_graph_proposals,dashboard:projection.dashboard(),stamp:(head.seq,head.digest),attempts,delegations,events,events_discarded_through,summary_source_revisions,coordinator:projection.coordinator.main.clone(),coordinator_actors,handoffs:projection.handoff_progress_summaries()?})
+        let mut claims=projection.claims.values().cloned().collect::<Vec<_>>();claims.sort_unstable_by_key(|r|r.created_seq);
+        Ok(ProgressCapture{claims,graph_pins,graph_scope,pending_graph_proposals,dashboard:projection.dashboard(),stamp:(head.seq,head.digest),attempts,delegations,events,events_discarded_through,summary_source_revisions,coordinator:projection.coordinator.main.clone(),coordinator_actors,handoffs:projection.handoff_progress_summaries()?})
     }
     /// Read exactly one selected completion event by its verified sequence.
     /// The general progress replay retained only a canonical fingerprint, not

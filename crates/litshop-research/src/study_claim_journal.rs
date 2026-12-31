@@ -58,6 +58,7 @@ impl StudyStore{
         self.healthy()?;Ok(self.state.claims.values().filter(|r|matches!(r.state,ClaimAssessmentState::Pending)&&r.request.approval_actor==*actor).min_by_key(|r|r.created_seq).map(|r|r.request.clone()))
     }
     pub(crate) fn claim_pending(&self,id:&str)->bool{self.healthy().is_ok()&&self.state.claims.get(id).is_some_and(|r|matches!(r.state,ClaimAssessmentState::Pending))}
+    pub(crate) fn claim_pending_for_actor(&self,id:&str,actor:&ResearchValidationActor)->bool{self.healthy().is_ok()&&self.state.claims.get(id).is_some_and(|r|matches!(r.state,ClaimAssessmentState::Pending)&&r.request.approval_actor==*actor)}
     pub(crate) fn admit_claim(&mut self,id:&str,actor:ResearchValidationActor,prompt_sha256:String,guard:&dyn Fn()->bool)->Result<()>{
         self.append_guarded(vec![Action::ClaimAssessment{operation:ClaimEvent::Admit{id:id.into(),actor,prompt_sha256}}],guard)
     }
@@ -66,6 +67,15 @@ impl StudyStore{
     }
     pub(crate) fn unavailable_claim(&mut self,id:&str,reason:ClaimUnavailable)->Result<()>{
         self.append(vec![Action::ClaimAssessment{operation:ClaimEvent::Unavailable{id:id.into(),reason}}])
+    }
+    /// Retiring a live lane must not leave a pending/admitted row eligible
+    /// for a silent replay. If journal persistence itself fails, historical
+    /// projection still treats the no-longer-live actor as Unassessed.
+    pub(crate) fn retire_claim_if_open(&mut self,id:&str,owner_cancelled:bool)->Result<()>{
+        self.healthy()?;
+        let row=self.state.claims.get(id).context("Missing resident claim lane")?;
+        let reason=match row.state{ClaimAssessmentState::Pending=>if owner_cancelled{ClaimUnavailable::OwnerCancelled}else{ClaimUnavailable::SourceUnavailable},ClaimAssessmentState::Admitted{..}=>ClaimUnavailable::DispatchUncertain,_=>return Ok(())};
+        self.unavailable_claim(id,reason)
     }
     pub(crate) fn claim_history(&self,project:&str,after:u64,limit:usize,guard:&litshop_plugins::execution_result_guard::ResultGuard)->Result<Vec<ClaimAssessmentRecord>>{
         self.healthy()?;ensure!((1..=128).contains(&limit),"Bounded claim history required");

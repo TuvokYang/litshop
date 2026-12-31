@@ -27,8 +27,18 @@ impl SessionLoop {
     pub(super) fn permits_research_scope(&self,scope:&TranscriptScope)->bool{
         self.independent_workspace_id.is_none()||(scope.project_id.is_none()&&scope.task_id.is_none())
     }
+    // Resident evidence actors are launch-bound and tool-free. A later
+    // transcript association alone cannot qualify an ordinary conversation.
+    pub(super) fn reviewed_tool_free_task(&self,scope:&TranscriptScope)->bool{
+        self.catalog.is_none()&&self.independent_workspace_id.is_none()&&self.task_attempt.as_ref().is_some_and(|task|
+            scope.project_id.as_deref()==Some(task.project_id.as_str())&&scope.project_revision==Some(task.project_revision)
+            &&scope.task_id.as_deref()==Some(task.task_id.as_str())&&scope.task_attempt_id.as_deref()==Some(task.run_id.as_str()))
+    }
     pub(super) fn enabled(&self)->bool{self.catalog.is_some()}
     pub(super) fn authorized(&self)->bool{self.live.as_ref().is_none_or(|g|g())}
+    // Snapshot the existing host authority only; an observer must call it
+    // outside State locks, not infer a new role/grant from liveness.
+    pub(super) fn authority_guard(&self)->Option<crate::acp::OwnedTurnGuard>{self.live.clone()}
     pub(super) fn config_current(&self,revision:u64)->bool{self.machine.as_ref().is_some_and(|m|m.binding().config_revision==revision)}
     pub(super) fn permits_new_attempt(&self)->bool{self.machine.as_ref().is_none_or(|m|m.phase()==LoopPhase::Terminal)}
     pub(super) fn can_advance(&self,turn:u64)->bool{!self.enabled()||self.boundary==Some(turn)}
@@ -157,7 +167,7 @@ impl SessionManager{
         let entry=self.entries.get(id).context("Unknown conversation")?;let mut s=entry.shared.lock().unwrap();
         // Never evaluate a disk-backed host guard while holding this lock.
         // The existing logical admission binds exact wire bytes and turn.
-        let r=Self::send_locked_reviewed(entry,&mut s,wire.into(),visible,vec![],None,Some(turn),false,false,Some(release));
+        let r=Self::send_locked_reviewed(entry,&mut s,wire.into(),visible,vec![],None,Some(turn),false,false,Some(TurnRelease::XmlRead(release)));
         s.publish_logical();r
     }
     pub fn xml_withhold(&self,id:&str,turn:u64)->Result<()>{

@@ -26,6 +26,7 @@ pub mod literature_verifier_port;
 pub mod resident_associations;
 pub mod reviewed_doi_source;
 pub mod literature_verification_view;
+pub mod research_evidence_view;
 pub mod claim_assessment;
 pub mod study_runner;
 mod study_signal_runtime;

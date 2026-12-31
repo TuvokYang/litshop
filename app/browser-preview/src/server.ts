@@ -12,10 +12,11 @@ import {readTaskHistorySnapshot,readCoordinatorHistorySnapshot} from '../../vsco
 import {readHandoffSnapshot,readHandoffDetailSnapshot,projectSignalRoute} from '../../vscode/src/handoff_history_model';
 import {decodeHandoffQuery,matchHandoffDetail,type HandoffHistory} from '../../../ui/webview/src/handoff-presentation';
 import {readCoordinatorSnapshot} from '../../vscode/src/coordinator_progress_model';
+import {decodeEvidenceQuery} from '../../../ui/webview/src/research-evidence-presentation';
 import {decodeHostMessage} from '../../../ui/webview/src/contracts';
 import {decodeTaskCardDetailQuery} from '../../../ui/webview/src/task-card-details';
 import {boardSequence,decodeBoardEventBatch,type BoardEventBatch,type BoardEvent,type BoardSignal} from '../../../ui/webview/src/research-board-events';
-import {IndependentWorkspaceState,type IndependentChatSummary,type ItemSummary,type ResearchSummary} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
+import {ResearchEvidenceSelection,IndependentWorkspaceState,type IndependentChatSummary,type ItemSummary,type ResearchSummary} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 
 const marker={version:1,purpose:'litshop-dev-preview'};
 const MAX_BODY=2048,MAX_WAITING=8,MAX_JSON=1024*1024;
@@ -93,7 +94,7 @@ export async function openPreview(options:{root:string;daemon:string;assets:stri
   async function api(req:IncomingMessage,url:string){
     if(client.isClosed)throw unavailable();
     const method=req.method;
-    if(method==='GET'&&url==='/api/preview/capabilities')return {version:1,readOnly:true,library:true,researchProgress:client.canReadProgress,...(client.canReadIndependentChats?{independentChatRead:true}:{}),...(client.canCreateIndependentChat?{independentChatCreate:true}:{}),...(client.canReadProgress?{researchTaskDetails:true}:{}),...(client.canReadProgressEvents?{researchProgressEvents:true}:{}),...(client.canReadCoordinatorProgress?{researchCoordinatorProgress:true}:{}),...(client.canReadCoordinatorHistory?{researchCoordinatorHistory:true}:{}),...(client.canReadTaskHistory?{researchTaskHistory:true}:{}),...(client.canReadHandoffHistory?{researchHandoffHistory:true}:{}),...(client.canReadBoardSignals&&client.canReadProgressEvents?{researchBoardSignals:true}:{}),...(client.canReadCoordinatorEvents?{researchProgressCoordinatorEvents:true}:{})};
+    if(method==='GET'&&url==='/api/preview/capabilities')return {version:1,readOnly:true,library:true,researchProgress:client.canReadProgress,...(client.canReadIndependentChats?{independentChatRead:true}:{}),...(client.canCreateIndependentChat?{independentChatCreate:true}:{}),...(client.canReadProgress?{researchTaskDetails:true}:{}),...(client.canReadProgressEvents?{researchProgressEvents:true}:{}),...(client.canReadCoordinatorProgress?{researchCoordinatorProgress:true}:{}),...(client.canReadCoordinatorHistory?{researchCoordinatorHistory:true}:{}),...(client.canReadTaskHistory?{researchTaskHistory:true}:{}),...(client.canReadHandoffHistory?{researchHandoffHistory:true}:{}),...(client.canReadBoardSignals&&client.canReadProgressEvents?{researchBoardSignals:true}:{}),...(client.canReadResearchEvidence?{researchEvidence:true}:{}),...(client.canReadCoordinatorEvents?{researchProgressCoordinatorEvents:true}:{})};
     if(method==='GET'&&url==='/api/preview/library'){
       library.clear();const page=await client.list();library=exactRows(page.items);
       return {items:page.items.map(i=>({id:i.id,title:i.title,revision:i.revision.toString()})),hasMore:!!page.next};
@@ -105,7 +106,7 @@ export async function openPreview(options:{root:string;daemon:string;assets:stri
     }
     if(method==='GET'&&url==='/api/preview/chats')return chatPage();
     if(method!=='POST')throw new Problem(404,'not_found');
-    if(!['/api/preview/library/select','/api/preview/research/select','/api/preview/research/task','/api/preview/research/task-details','/api/preview/research/events','/api/preview/research/coordinator','/api/preview/research/coordinator-history','/api/preview/research/task-history','/api/preview/research/handoffs','/api/preview/research/handoff-detail','/api/preview/chats/page','/api/preview/chats/read','/api/preview/chats/create','/api/preview/clear'].includes(url))throw new Problem(404,'not_found');
+    if(!['/api/preview/library/select','/api/preview/research/select','/api/preview/research/task','/api/preview/research/task-details','/api/preview/research/evidence','/api/preview/research/events','/api/preview/research/coordinator','/api/preview/research/coordinator-history','/api/preview/research/task-history','/api/preview/research/handoffs','/api/preview/research/handoff-detail','/api/preview/chats/page','/api/preview/chats/read','/api/preview/chats/create','/api/preview/clear'].includes(url))throw new Problem(404,'not_found');
     const data=await body(req);
     if(url==='/api/preview/chats/page'){
       if(!exact(data,['before'])||!decimal(data.before))throw bad();
@@ -149,6 +150,11 @@ export async function openPreview(options:{root:string;daemon:string;assets:stri
       if(!exact(data,['projectId','generation','revision'])||!isUuid(data.projectId)||!decimal(data.generation)||typeof data.revision!=='number'||!Number.isSafeInteger(data.revision)||data.revision<1)throw bad();
       const held=progress.reviewedBoardProject(data.projectId,data.revision);if(!held||held.header.scope?.projectGeneration.toString()!==data.generation)throw stale();
       try{return await readCoordinatorSnapshot(client,held.header,data.revision)}catch{throw stale()}
+    }
+    if(url==='/api/preview/research/evidence'){
+      const q=decodeEvidenceQuery(data);if(!q)throw bad();if(!client.canReadResearchEvidence)throw unavailable();
+      const held=progress.reviewedBoardProject(q.projectId,q.viewRevision);if(!held||held.header.scope?.projectGeneration.toString()!==q.generation)throw stale();
+      try{const page=await client.readResearchEvidence(held.header,q.selection==='references'?ResearchEvidenceSelection.REFERENCES:ResearchEvidenceSelection.CLAIMS,q.offset);if(progress.snapshot!==held.snapshot)throw stale();return page}catch{throw stale()}
     }
     if(url==='/api/preview/research/task-details'){
       const q=decodeTaskCardDetailQuery(data);if(!q)throw bad();if(!client.canReadProgress)throw unavailable();

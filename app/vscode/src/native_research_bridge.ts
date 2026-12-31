@@ -9,7 +9,7 @@ export interface NativeResearchPort<T extends NativeResearchChoice>{
  readonly isClosed:boolean;
  status(more?:boolean):Promise<NativeResearchStatus>;
  choices():Promise<ReadonlyArray<T>>;
- control(operation:Exclude<NativeResearchOperation,'refresh'|'more'|'graph'>,text?:string,choice?:T):Promise<NativeResearchReceipt>;
+ control(operation:Exclude<NativeResearchOperation,'refresh'|'more'|'graph'|'resident'>,text?:string,choice?:T):Promise<NativeResearchReceipt>;
 }
 export type NativeResearchWarning='unavailable'|'uncertain'|'archive-failed'|'stale';
 /** The selected actor is fixed by the trusted panel/daemon for its lifetime.
@@ -20,7 +20,7 @@ export class NativeResearchBridge<T extends NativeResearchChoice>{
  constructor(private readonly client:NativeResearchPort<T>,private readonly locale:NativeResearchView['locale'],
  private readonly select:(profiles:ReadonlyArray<T>)=>Promise<T|undefined>,
  private readonly reason:()=>Promise<string|undefined>,private readonly post:(view:NativeResearchView)=>void,
- private readonly warn:(kind:NativeResearchWarning)=>void,private readonly graph?:()=>Promise<void>){}
+ private readonly warn:(kind:NativeResearchWarning)=>void,private readonly graph?:()=>Promise<void>,private readonly resident?:()=>Promise<void>){}
  private stopTimer(){if(this.timer)clearTimeout(this.timer);this.timer=undefined}
  private schedule(){this.stopTimer();if(!this.disposed&&!this.active&&this.current&&(!this.current.state.workerReaped||this.current.state.reclaim==='requested'||this.current.state.reclaim==='approved'))this.timer=setTimeout(()=>void this.refresh(),250)}
  private publish(busy:boolean,clearDraft?:string){
@@ -45,6 +45,7 @@ export class NativeResearchBridge<T extends NativeResearchChoice>{
   const expected=this.current,op=i.operation,eligible=()=>op==='start'?this.current?.state.canStart:op==='send'?this.current?.state.canSend:op==='stop'?this.current?.state.canStop:op==='close'?this.current?.state.canClose:op==='reclaim'?this.current?.state.canReclaim:false;
   this.active=true;this.stopTimer();this.publish(true);let started=false,clearDraft:string|undefined;
   try{
+   if(op==='resident'){if(expected.kind==='coordinator'&&expected.canControlResident&&this.resident){await this.resident();await this.read()}return}
    if(op==='graph'){if(expected.kind==='coordinator'&&expected.canControlGraph&&this.graph){await this.graph();await this.read()}return}
    if(op==='refresh'||op==='more'){if(op==='refresh'||expected.hasMore)await this.read(op==='more');return}
    if(!eligible())return;

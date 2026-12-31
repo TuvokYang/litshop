@@ -663,12 +663,41 @@ impl<T> VerificationJob<T>{
 impl<T> Drop for VerificationJob<T>{fn drop(&mut self){self.state.cancel();}}
 #[cfg(target_os="linux")]
 type VerificationCommand=Box<dyn FnOnce(&LaunchGuard,&Arc<Mutex<State>>)+Send>;
-enum Command{Turn{environment:Option<EnvironmentDelivery>,turn:u64,text:String,visible:String,wire:Option<String>,attachments:Vec<PromptAttachment>,queue_claim:Option<String>,release:Option<crate::acp::OwnedTurnGuard>},Close,
+/// Host-only proof for an already reviewed, exact tool-free research
+/// evidence turn. The cheap scope check is allowed before queue admission
+/// and before journaling. If the turn reaches writer admission, the full original-source proof runs
+/// exactly once after frame encoding (not physical OS-pipe write).
+/// Neither callback creates scope; the caller must have reviewed the evidence.
+pub struct ReviewedTaskEvidenceGuard{
+    before_journal:crate::acp::OwnedTurnGuard,
+    before_writer:crate::acp::OwnedTurnGuard,
+}
+impl ReviewedTaskEvidenceGuard{
+    pub fn new(before_journal:crate::acp::OwnedTurnGuard,before_writer:crate::acp::OwnedTurnGuard)->Self{
+        Self{before_journal,before_writer}
+    }
+}
+enum TurnRelease{
+    XmlRead(crate::acp::OwnedTurnGuard),
+    ExactTaskEvidence(ReviewedTaskEvidenceGuard),
+}
+impl TurnRelease{
+    fn before_journal(&self)->&crate::acp::OwnedTurnGuard{match self{
+        Self::XmlRead(g)=>g,Self::ExactTaskEvidence(g)=>&g.before_journal,
+    }}
+    fn before_writer(&self)->&crate::acp::OwnedTurnGuard{match self{
+        Self::XmlRead(g)=>g,Self::ExactTaskEvidence(g)=>&g.before_writer,
+    }}
+}
+enum Command{Turn{environment:Option<EnvironmentDelivery>,turn:u64,text:String,visible:String,wire:Option<String>,attachments:Vec<PromptAttachment>,queue_claim:Option<String>,release:Option<TurnRelease>},Close,
     SetConfig{expected_revision:u64,choice:AcpConfigChoice,legacy:Option<LegacySelector>},
     RefreshQuota,
     #[cfg(target_os="linux")] Verification(VerificationCommand),
 }
 struct Entry{shared:Arc<Mutex<State>>,tx:mpsc::SyncSender<Command>,worker:thread::JoinHandle<()>,
+    // Nonowning host worker lifetime; even a panic cannot leave a captured
+    // Ready state usable after the worker thread has exited.
+    worker_liveness:std::sync::Weak<()>,
     #[cfg(target_os="linux")] guard:std::sync::Weak<LaunchGuard>,
 }
 /// Host-private staged continuation. No public send/config/queue methods: the
@@ -851,7 +880,12 @@ impl SessionManager{
         let worker_state=shared.clone();
         let guard=Arc::new(guard);
         #[cfg(target_os="linux")] let weak_guard=Arc::downgrade(&guard);
+        let liveness=Arc::new(());
+        let worker_liveness=Arc::downgrade(&liveness);
         let worker=thread::Builder::new().name("lit-acp-conversation".into()).spawn(move||{
+            // This is the only strong token; captured observers must not
+            // prolong it. Dropped on normal return and unwinding.
+            let _liveness=liveness;
             let work=(||->Result<()>{
                 guard.verify(&review)?;
                 ensure!(setup.session_authorized(),"Reviewed research session authority unavailable");
@@ -1081,9 +1115,9 @@ impl SessionManager{
                                 result_guard.check_bytes(wire_text.as_bytes())?;
                                 if let Some(data)=environment_data{result_guard.check_bytes(data.as_bytes())?;}
                                 result_guard.check_json(&serde_json::to_value(&attachments)?)?;
-                                // This optional exact XML read-result fence is
+                                // The optional exact disclosure fence is
                                 // host-owned. It runs outside worker state locks.
-                                ensure!(release.as_ref().is_none_or(|guard|guard()),"Reviewed read result became stale before ACP prompt journaling");
+                                ensure!(release.as_ref().is_none_or(|guard|(guard.before_journal())()),"Reviewed disclosure became stale before ACP prompt journaling");
                                 // Publish the owner-facing request before any wire dispatch.
                                 let (local,epoch,scope)={let s=worker_state.lock().unwrap();
                                     ensure!(matches!(s.status.phase,SessionPhase::Running|SessionPhase::Closing)&&s.status.active_turn==Some(turn),"Admitted turn identity changed before journaling");
@@ -1123,7 +1157,7 @@ impl SessionManager{
                                     ensure!(s.status.phase==SessionPhase::Running&&s.status.active_turn==Some(turn),"Admitted turn identity changed before provider claim");
                                     s.logical.claim_provider(turn,&bound)?;
                                 }
-                                client.prompt_with_environment(&id,wire_text,&attachments,environment_data,release.as_deref(),|event|{
+                                client.prompt_with_environment(&id,wire_text,&attachments,environment_data,release.as_ref().map(|r|r.before_writer().as_ref()),|event|{
                                 if let AcpEvent::AgentText{text:chunk}=&event{
                                     if chunk.len()<=8*1024*1024-partial.len()&&!partial_truncated{partial.push_str(chunk);}else{partial_truncated=true;}
                                 }
@@ -1219,7 +1253,7 @@ impl SessionManager{
             }
             else if s.status.phase!=SessionPhase::Failed{s.status.phase=SessionPhase::Closed;}
         })?;
-        self.entries.insert(local_id,Entry{shared,tx,worker,#[cfg(target_os="linux")] guard:weak_guard});Ok(())
+        self.entries.insert(local_id,Entry{shared,tx,worker,worker_liveness,#[cfg(target_os="linux")] guard:weak_guard});Ok(())
     }
     // Owner-only local verification. No RPC, no extra lease, no process
     // spawn. Holding the conversation state prevents another turn/close
@@ -1530,16 +1564,44 @@ impl SessionManager{
     /// credentials, but a selected exact source cannot silently change.
     /// This is not a permission grant or a model wire method.
     pub fn send_exact_task_visible(&self,id:&str,epoch:&str,scope:&TranscriptScope,text:String,visible:String)->Result<u64>{
+        self.send_exact_task_visible_inner(id,epoch,scope,text,visible,None)
+    }
+    /// Only the launch-bound, tool-free exact research task can use the
+    /// staged evidence guard. This cannot enable a fresh turn in any other
+    /// conversation, nor expand permissions/attachment/queue/compact scope.
+    pub fn send_exact_task_visible_guarded(&self,id:&str,epoch:&str,scope:&TranscriptScope,text:String,visible:String,release:ReviewedTaskEvidenceGuard)->Result<u64>{
+        self.send_exact_task_visible_inner(id,epoch,scope,text,visible,Some(release))
+    }
+    fn send_exact_task_visible_inner(&self,id:&str,epoch:&str,scope:&TranscriptScope,text:String,visible:String,release:Option<ReviewedTaskEvidenceGuard>)->Result<u64>{
         ensure!(!text.trim().is_empty()&&text.len()<=MAX_PROMPT&&!visible.trim().is_empty()&&visible.len()<=MAX_PROMPT,"Invalid reviewed evidence prompt");
-        let entry=self.entries.get(id).context("unknown conversation")?;let mut s=entry.shared.lock().unwrap();
-        ensure!(scope.project_id.is_some()&&scope.project_revision.is_some()&&scope.task_id.is_some()&&scope.task_attempt_id.as_deref()==Some(id)&&s.transcript_scope.as_ref()==Some(scope)&&s.status.session_epoch==epoch&&s.runtime_idle()&&s.queue.is_none()&&!s.compacted_pending,"Reviewed evidence actor changed");
-        Self::send_locked_reviewed(entry,&mut s,text,visible,vec![],None,None,true,true,None)
+        let entry=self.entries.get(id).context("unknown conversation")?;
+        let guarded=release.is_some();
+        let exact=|s:&State|scope.project_id.is_some()&&scope.project_revision.is_some()&&scope.task_id.is_some()
+            &&scope.task_attempt_id.as_deref()==Some(id)&&s.transcript_scope.as_ref()==Some(scope)
+            &&s.status.session_epoch==epoch&&s.runtime_idle()&&s.queue.is_none()&&!s.compacted_pending
+            &&(!guarded||s.logical.reviewed_tool_free_task(scope));
+        if let Some(g)=&release{
+            // Identity first, then release the State lock before checking
+            // any reviewed path/manifest data. Recheck identity under lock
+            // before one exact admission; the worker checks again later.
+            {let s=entry.shared.lock().map_err(|_|anyhow::anyhow!("Evidence actor unavailable"))?;
+                ensure!(exact(&s),"Reviewed evidence actor changed");}
+            ensure!((g.before_journal)(),"Reviewed evidence disclosure unavailable");
+        }
+        let mut s=entry.shared.lock().map_err(|_|anyhow::anyhow!("Evidence actor unavailable"))?;
+        ensure!(exact(&s),"Reviewed evidence actor changed");
+        Self::send_locked_reviewed(entry,&mut s,text,visible,vec![],None,None,true,true,release.map(TurnRelease::ExactTaskEvidence))
     }
     fn send_locked(entry:&Entry,s:&mut State,text:String,visible:String,attachments:Vec<PromptAttachment>,queue_claim:Option<String>,continuation:Option<u64>,fresh:bool)->Result<u64>{
         Self::send_locked_reviewed(entry,s,text,visible,attachments,queue_claim,continuation,fresh,false,None)
     }
-    fn send_locked_reviewed(entry:&Entry,s:&mut State,text:String,visible:String,attachments:Vec<PromptAttachment>,queue_claim:Option<String>,continuation:Option<u64>,fresh:bool,exact:bool,release:Option<crate::acp::OwnedTurnGuard>)->Result<u64>{
-        ensure!(release.is_none()||continuation.is_some()&&!fresh&&attachments.is_empty()&&queue_claim.is_none(),"Read result release guard requires an exact continuation");
+    fn send_locked_reviewed(entry:&Entry,s:&mut State,text:String,visible:String,attachments:Vec<PromptAttachment>,queue_claim:Option<String>,continuation:Option<u64>,fresh:bool,exact:bool,release:Option<TurnRelease>)->Result<u64>{
+        match &release{
+            Some(TurnRelease::XmlRead(_))=>ensure!(continuation.is_some()&&!fresh&&!exact&&attachments.is_empty()&&queue_claim.is_none(),"Read result release guard requires an exact continuation"),
+            Some(TurnRelease::ExactTaskEvidence(_))=>ensure!(continuation.is_none()&&fresh&&exact&&attachments.is_empty()&&queue_claim.is_none()&&s.queue.is_none()
+                &&s.transcript_scope.as_ref().is_some_and(|scope|s.logical.reviewed_tool_free_task(scope))&&!s.compacted_pending,"Evidence release guard requires exact reviewed tool-free research task"),
+            None=>{},
+        }
         ensure!(s.runtime_idle(),"conversation is not idle and ready");
         let project=s.transcript_scope.as_ref().and_then(|p|p.project_id.as_deref()).and_then(|id|uuid::Uuid::parse_str(id).ok());
         let (text,visible)=if fresh{
@@ -1796,6 +1858,37 @@ impl SessionManager{
         if scope.project_id.as_deref()!=Some(project)||scope.project_revision!=Some(generation)
             ||scope.task_id.is_some()||scope.task_attempt_id.is_some(){return None}
         Some(s.status.clone())
+    }
+    /// Capture the current exact, attached non-task project actor for a
+    /// host-owned disclosure check. This is a liveness observation, not a
+    /// Coordinator role proof: the caller must already have verified that
+    /// exact actor against the reviewed project Coordinator binding.
+    /// A busy/poisoned state or closed/replaced/returned worker fails closed.
+    /// No process lease is retained by the observation.
+    pub fn live_project_main_actor_guard(&self,id:&str,project:&str,generation:u64,epoch:&str)->Result<crate::acp::OwnedTurnGuard>{
+        let entry=self.entries.get(id).context("Project actor unavailable")?;
+        let (scope,binding,remote,authority)={
+            let s=entry.shared.try_lock().map_err(|_|anyhow::anyhow!("Project actor unavailable"))?;
+            let scope=s.transcript_scope.as_ref().context("Project actor unavailable")?;
+            ensure!(scope.project_id.as_deref()==Some(project)&&scope.project_revision==Some(generation)
+                &&scope.task_id.is_none()&&scope.task_attempt_id.is_none()&&s.status.local_id==id
+                &&s.status.session_epoch==epoch&&matches!(s.status.phase,SessionPhase::Ready|SessionPhase::Running)
+                &&!entry.worker.is_finished(),"Project actor changed");
+            (scope.clone(),s.status.binding.clone(),s.status.remote_id.clone().filter(|v|!v.is_empty()).context("Project actor not attached")?,s.logical.authority_guard())
+        };
+        let state=Arc::downgrade(&entry.shared);let liveness=entry.worker_liveness.clone();let epoch=epoch.to_owned();
+        let guard:crate::acp::OwnedTurnGuard=Arc::new(move||{
+            let same=||liveness.strong_count()>0&&state.upgrade().is_some_and(|state|state.try_lock().is_ok_and(|s|
+                s.transcript_scope.as_ref()==Some(&scope)&&s.status.session_epoch==epoch
+                &&s.status.binding==binding&&s.status.remote_id.as_deref()==Some(remote.as_str())
+                &&matches!(s.status.phase,SessionPhase::Ready|SessionPhase::Running)
+                &&!(s.status.phase==SessionPhase::Running&&s.cancel_requested)));
+            // Never hold a State mutex while existing authority verifies
+            // the exact saved project/role/profile. Check live actor again
+            // afterwards; the returned guard does not own the worker.
+            same()&&authority.as_ref().is_none_or(|g|g())&&same()
+        });
+        ensure!(guard(),"Project actor unavailable");Ok(guard)
     }
     /// Host-only exact scheduled actor observation. Ordinary sessions and
     /// another task/attempt cannot be mistaken for this verifier.

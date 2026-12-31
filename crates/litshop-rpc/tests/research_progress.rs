@@ -601,3 +601,46 @@ fn actual_daemon_handoff_dual_history_lazy_detail_and_scoped_receipt()->Result<(
         progress_session:String::new(),scope:None,participant_id:f.child.clone(),after_sequence:0,limit:1,event_id:None}))?,-32003);
     Ok(())
 }
+
+#[test]
+fn actual_library_verification_and_held_research_evidence_pages()->Result<()>{
+    use litshop_core::{Library,Metadata,literature_validation::ValidationState};
+    use litshop_research::study_project::LiteratureSnapshot;
+    use std::time::{Duration,Instant};
+    let temp=tempfile::tempdir()?;let library=temp.path().join("library");let studies=temp.path().join("studies");let mut lib=Library::open(&library)?;
+    let path=temp.path().join("actual-original.html");std::fs::write(&path,br#"<html><head><meta name="citation_title" content="Fixture Paper"><meta name="citation_author" content="A Author"><meta name="citation_doi" content="10.1234/fixture"><meta name="citation_publication_date" content="2024"></head><body>PRIVATE_ORIGINAL_QUOTATION</body></html>"#)?;
+    let mut stage=lib.begin_import_unit("Fixture Paper")?;stage.add_attachment(&path)?;
+    let meta=Metadata{doi:Some("10.1234/fixture".into()),creators:vec!["A Author".into()],date:Some("2024".into()),publication:Some("Fixture Journal".into()),..Default::default()};
+    let first=lib.publish_import_unit(stage,meta.clone())?;let original=lib.load(&first)?;
+    let deadline=Instant::now()+Duration::from_secs(15);loop{
+        if lib.validation_status(&first)?.is_some_and(|s|s.state==ValidationState::Unverifiable&&s.report.is_some()){break}
+        anyhow::ensure!(Instant::now()<deadline,"Actual local validation worker did not finish");std::thread::sleep(Duration::from_millis(20));
+    }
+    let project=StudyProject::create(&studies,&library,"Actual evidence read fixture","")?;
+    let mut p=project.snapshot()?;p=project.link(p.generation,LiteratureSnapshot::from_manifest(&original)?)?;
+    for i in 1..17{let id=lib.create(&format!("Reference {i}"))?;p=project.link(p.generation,LiteratureSnapshot::from_manifest(&lib.load(&id)?)?)?;}
+    let mut options=SpawnOptions::new(daemon(),library.clone(),"evidence fixture");options.research_base=Some(studies);
+    let mut client=Client::connect(options)?;assert!(client.capabilities().research_evidence);
+    let item=client.get(GetItem{id:first.clone()})?;let v=item.verification.context("Persisted HTML verification unavailable")?;
+    assert_eq!(v.unit_revision,original.revision);assert_eq!(v.bibliography,BibliographicEvidenceState::InsufficientEvidence as i32);assert_eq!(v.original,OriginalEvidenceState::LimitedHtmlIntegrity as i32);assert_eq!(v.official_receipts,0);assert_eq!(v.html_originals,1);assert!(v.updated_ms.is_some());
+    let scope=client.open_research_progress(p.id.clone(),p.generation)?.scope.unwrap();
+    let page=client.read_research_evidence(scope.clone(),ResearchEvidenceSelection::References,0,16)?;
+    assert_eq!(page.total,17);assert_eq!(page.next_offset,Some(16));let second=client.read_research_evidence(scope.clone(),ResearchEvidenceSelection::References,16,16)?;assert_eq!(second.total,17);assert!(second.next_offset.is_none());
+    let a=match page.rows{Some(research_evidence_page::Rows::References(v))=>v.rows,_=>panic!("reference page")};let b=match second.rows{Some(research_evidence_page::Rows::References(v))=>v.rows,_=>panic!("second reference page")};
+    let ids=a.iter().chain(&b).map(|r|&r.reference_id).collect::<std::collections::BTreeSet<_>>();assert_eq!(ids.len(),17);
+    assert!(a.iter().chain(&b).all(|r|r.association==ReferenceEvidenceAssociation::AttachedExact as i32&&r.claim_count==0));
+    let claims=client.read_research_evidence(scope.clone(),ResearchEvidenceSelection::Claims,0,16)?;assert_eq!(claims.total,0);
+    let mut foreign=scope.clone();foreign.project_generation+=1;assert!(client.read_research_evidence(foreign,ResearchEvidenceSelection::Claims,0,16).is_err());
+    assert!(client.read_research_evidence(scope.clone(),ResearchEvidenceSelection::References,18,16).is_err());
+    // Actual association generation changes invalidate the old view.
+    let id=lib.create("New associated evidence")?;let _p=project.link(p.generation,LiteratureSnapshot::from_manifest(&lib.load(&id)?)?)?;
+    assert!(client.read_research_evidence(scope,ResearchEvidenceSelection::References,0,16).is_err());
+    // A newer unverified library revision cannot inherit the old HTML status.
+    lib.request_validation_pause(true)?.recv_timeout(Duration::from_secs(10))??;
+    lib.set_metadata(&first,Metadata{doi:Some("10.1234/changed".into()),..meta})?;
+    let next=client.get(GetItem{id:first})?;
+    assert!(next.summary.as_ref().unwrap().revision>original.revision);
+    assert!(next.verification.as_ref().is_none_or(|v|v.unit_revision==next.summary.as_ref().unwrap().revision&&v.original==OriginalEvidenceState::NotEstablished as i32));
+    assert!(!String::from_utf8_lossy(&next.encode_to_vec()).contains("PRIVATE_ORIGINAL_QUOTATION"));
+    Ok(())
+}

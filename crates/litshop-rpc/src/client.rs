@@ -356,6 +356,7 @@ impl Client {
             native_independent_agent_auth:native.is_some()&&declared.native_independent_agent_auth,
             native_research_review:native_research.is_some()&&declared.native_research_review,
             native_graph_review:native_research.is_some()&&declared.native_research_review&&declared.native_graph_review,
+            native_resident_review:native_research.is_some()&&declared.native_research_review&&declared.native_resident_review,
             ..Default::default()
         };
         let caps = match client.request(Method::Initialize(Initialize {
@@ -367,6 +368,7 @@ impl Client {
             _ => bail!("Expected application capabilities"),
         };
         ensure!(caps.native_graph_control==(native_research.is_some()&&declared.native_research_review&&declared.native_graph_review),"Unexpected native GraphControl scope");
+        ensure!(caps.native_resident_verification==(native_research.is_some()&&declared.native_research_review&&declared.native_resident_review),"Unexpected native resident verification scope");
         ensure!(caps.native_research_owner==native_research.is_some()&&(if caps.native_research_owner{crate::native_independent_agent::uuid(&caps.native_research_session)}else{caps.native_research_session.is_empty()}),"Unexpected native Research owner scope");
         ensure!(!caps.independent_agent_runtime&&caps.independent_agent_session.is_empty()
             &&caps.independent_chat_read==native.is_some()
@@ -403,6 +405,7 @@ impl Client {
                 && (!caps.research_task_history||(caps.research_progress&&archive_base.is_some()))
                 && (!caps.research_handoff_history||caps.research_progress)
                 && (!caps.research_board_signals||caps.research_progress&&caps.research_handoff_history)
+                && (!caps.research_evidence||caps.research_progress)
                 && (if caps.research_progress {
                     caps.research_read&&options.research_base.is_some()
                         && uuid::Uuid::parse_str(&caps.research_progress_session).is_ok_and(|u|u.get_version_num()==4&&u.to_string()==caps.research_progress_session)
@@ -450,7 +453,7 @@ impl Client {
     }
     pub fn get(&mut self, p: GetItem) -> Result<ItemDetail> {
         match self.request(Method::GetItem(p))? {
-            Reply::ItemDetail(v) => Ok(v),
+            Reply::ItemDetail(v) if v.verification.as_ref().is_none_or(|r|v.summary.as_ref().is_some_and(|s|crate::evidence_wire::valid_verification(r,s.revision,true))) => Ok(v),
             _ => self.unexpected(),
         }
     }
@@ -715,6 +718,12 @@ impl Client {
         if v.next_after_sequence.is_some_and(|next|next!=prior||event_id.is_some()) {return self.unexpected()}
         Ok(v)
     }
+    pub fn read_research_evidence(&mut self,scope:ResearchProgressScope,selection:ResearchEvidenceSelection,offset:u32,limit:u32)->Result<ResearchEvidencePage>{
+        ensure!(self.capabilities().research_evidence&&selection!=ResearchEvidenceSelection::Unspecified&&(1..=16).contains(&limit),"Research evidence unavailable or invalid");
+        let session=self.progress_session()?;let reply=self.request(Method::ReadResearchEvidence(ReadResearchEvidence{progress_session:session,scope:Some(scope.clone()),selection:selection as i32,offset,limit}))?;
+        let Reply::ResearchEvidencePage(v)=reply else{return self.unexpected()};
+        if !crate::evidence_wire::valid_page(&v,&scope,selection,offset,limit){return self.unexpected()}Ok(v)
+    }
     pub fn read_board_signals(&mut self,scope:ResearchProgressScope,after_sequence:u64,limit:u32)->Result<BoardSignalsPage>{
         let high=scope.schedule_revision.context("Board signal journal unavailable")?;
         ensure!(self.capabilities().research_board_signals&&(1..=32).contains(&limit)&&after_sequence<=high,"Board signal read unavailable or invalid");
@@ -912,6 +921,14 @@ impl Client {
     pub fn native_research_history(&mut self,req:NativeResearchHistoryRequest)->Result<NativeResearchHistory>{
         let scope=req.scope.clone().context("Native research scope required")?;self.require_research_scope(&scope)?;let id=req.conversation_id.clone();let revision=req.expected_revision;match self.request(Method::NativeResearchHistory(req))?{Reply::NativeResearchHistory(v)=>{ensure!(v.scope.as_ref()==Some(&scope)&&v.history.as_ref().and_then(|h|h.summary.as_ref()).is_some_and(|h|h.chat_id==id&&h.revision==revision),"Invalid native research history scope");Ok(v)},_=>self.unexpected()}
     }
+    pub fn native_resident_view(&mut self,req:NativeResidentViewRequest)->Result<NativeResidentView>{
+        ensure!(self.capabilities().native_resident_verification,"Native resident verification unavailable");self.require_research_scope(req.scope.as_ref().context("Native resident scope required")?)?;
+        match self.request(Method::NativeResidentView(req.clone()))?{Reply::NativeResidentView(v)=>{ensure!(crate::native_resident_verification::valid_view(&req,&v),"Invalid native resident view");Ok(v)},_=>self.unexpected()}
+    }
+    pub fn native_resident_control(&mut self,req:NativeResidentControlRequest)->Result<NativeResidentControlResult>{
+        ensure!(self.capabilities().native_resident_verification,"Native resident verification unavailable");self.require_research_scope(req.scope.as_ref().context("Native resident scope required")?)?;
+        match self.request(Method::NativeResidentControl(req))?{Reply::NativeResidentControlResult(v)=>Ok(v),_=>self.unexpected()}
+    }
     pub fn native_graph_view(&mut self,req:NativeGraphViewRequest)->Result<NativeGraphView>{
         ensure!(self.capabilities().native_graph_control,"Native GraphControl unavailable");self.require_research_scope(req.scope.as_ref().context("Native graph scope required")?)?;
         match self.request(Method::NativeGraphView(req.clone()))?{Reply::NativeGraphView(v)=>{ensure!(crate::native_graph_control::valid_view(&req,&v),"Invalid native graph view");Ok(v)},_=>self.unexpected()}
@@ -1016,6 +1033,7 @@ impl Client {
         let native_request=match &method{Method::NativeIndependentControl(request)=>Some(request.clone()),_=>None};
         let native_research_request=match &method{Method::NativeResearchControl(request)=>Some(request.clone()),_=>None};
         let graph_request=match &method{Method::NativeGraphControl(request)=>Some(request.clone()),_=>None};
+        let resident_request=match &method{Method::NativeResidentControl(request)=>Some(request.clone()),_=>None};
         let native_status_request=match &method{Method::NativeIndependentStatus(request)=>Some(request.clone()),_=>None};
         let request = Frame {
             direction: Some(Direction::ApplicationRequest(ApplicationRequest {
@@ -1034,6 +1052,7 @@ impl Client {
         let mut native_approved=None;
         let mut research_approved=None;
         let mut graph_approved=None;let mut graph_review=None;
+        let mut resident_approved=None;let mut resident_review=None;
         loop {
             ensure!(
                 !self.abort.0.load(Ordering::Acquire),
@@ -1082,6 +1101,10 @@ impl Client {
                             let approved=self.host.review_agent_settings_role(&review);
                             role_approved=Some(approved);
                             HostReply::AgentSettingsRoleDecision(AgentSettingsRoleDecision{review_id:review.review_id,requested:review.requested,approved})
+                        }
+                        Some(HostMethod::ReviewNativeResidentAction(review)) if resident_approved.is_none()&&self.caps.as_ref().is_some_and(|c|c.native_resident_verification)&&resident_request.as_ref().is_some_and(|req|crate::native_resident_verification::valid_review(req,&review))=>{
+                            let approved=self.host.review_native_resident_action(&review);resident_approved=Some(approved);resident_review=Some(review.clone());
+                            HostReply::NativeResidentActionDecision(NativeResidentActionDecision{review_id:review.review_id,request_sha256:review.request_sha256,review_sha256:review.review_sha256,approved})
                         }
                         Some(HostMethod::ReviewNativeGraphAction(review)) if graph_approved.is_none()&&self.caps.as_ref().is_some_and(|c|c.native_graph_control)&&graph_request.as_ref().is_some_and(|req|crate::native_graph_control::valid_review(req,&review))=>{
                             let approved=self.host.review_native_graph_action(&review);graph_approved=Some(approved);graph_review=Some(review.clone());
@@ -1141,6 +1164,9 @@ impl Client {
                             ensure!(role_approved.is_some()&&(!result.applied||role_approved==Some(true)),"Role result without exact native review");
                             Ok(Reply::AgentSettingsRoleResult(result))
                         },
+                        Some(Reply::NativeResidentControlResult(result)) if resident_request.is_some()=>{
+                            ensure!(resident_approved==Some(true)&&resident_review.as_ref().is_some_and(|r|crate::native_resident_verification::valid_result_review(resident_request.as_ref().unwrap(),&result,r)),"Invalid or unreviewed native resident outcome");Ok(Reply::NativeResidentControlResult(result))
+                        },
                         Some(Reply::NativeGraphControlResult(result)) if graph_request.is_some()=>{
                             ensure!(graph_approved==Some(true)&&graph_review.as_ref().is_some_and(|r|crate::native_graph_control::valid_result_review(graph_request.as_ref().unwrap(),&result,r)),"Invalid or unreviewed native graph outcome");Ok(Reply::NativeGraphControlResult(result))
                         },
@@ -1168,6 +1194,7 @@ impl Client {
                             Ok(Reply::NativeIndependentControlResult(result))
                         }
                         Some(Reply::NativeGraphControlResult(_))=>bail!("Unexpected native graph mutation outcome"),
+                        Some(Reply::NativeResidentControlResult(_))=>bail!("Unexpected native resident mutation outcome"),
                         Some(result) => Ok(result),
                         None => Err(anyhow::anyhow!("Missing application RPC result")),
                     };

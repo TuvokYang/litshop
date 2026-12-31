@@ -347,7 +347,7 @@ class BrowserWorkbench{
     // Capability absence is real. Do not derive a fake event timeline from
     // current-state project tasks/checklists or create an inferred Coordinator.
     const track=this.caps?.researchProgressEvents===true?createBoardTrackMount(()=>this.researchBoard?.graph,()=>this.locale):undefined;
-    this.researchBoard=new ResearchBoardShell(this.content,board,mount,track,(id,kind)=>{const p=this.project;if(p){if(kind==='coordinator')void this.selectCoordinator(p);else void this.selectTask(p,id)}});
+    this.researchBoard=new ResearchBoardShell(this.content,board,mount,track,(id,kind)=>{const p=this.project;if(p){if(kind==='coordinator')void this.selectCoordinator(p);else void this.selectTask(p,id)}},this.caps?.researchEvidence===true?async(q,signal)=>{const p=this.project,s=this.projectSnapshot;if(!p||!s||!this.researchBoard||this.mode!=='research'||signal.aborted||p.id!==q.projectId||p.generation!==q.generation||s.revision!==q.viewRevision)return;return this.backend.researchEvidence(p,s,q,signal)}:undefined);
     this.boardScope={projectId:board.projectId,generation:board.generation,cursor:'0',baseline:false,entrance:animateArchive};
    }
    this.researchSnapshot=snapshot;this.renderResearchTree();this.rememberSelection();this.scheduleBoardPoll(80);return;

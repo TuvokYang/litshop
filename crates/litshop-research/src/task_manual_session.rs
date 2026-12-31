@@ -116,6 +116,14 @@ impl TaskManualLaunchReview{
     pub fn launch(&self)->&AgentLaunchReview{&self.launch}
     pub const fn os_contained(&self)->bool{false}
 }
+/// Cancellation and the visible turn must describe the same observed
+/// physical ACP turn. A worker can clear its active turn before the manual
+/// archive persists the result and the runtime finally returns Ready.
+fn projected_manual_turn(pending:Option<u64>,active:Option<u64>,phase:SessionPhase,closing:bool,cancelling:bool,worker_reaped:bool)->(Option<u64>,bool){
+    let turn=pending.filter(|t|active==Some(*t)&&!worker_reaped);
+    let cancel=!closing&&!cancelling&&phase==SessionPhase::Running&&turn.is_some();
+    (turn,cancel)
+}
 #[derive(Clone,Debug,Eq,PartialEq)]
 struct Fence{manual_id:String,revision:u64,epoch:String,phase:SessionPhase,turn:Option<u64>,can_send:bool,can_cancel:bool,can_close:bool}
 pub struct ManualSessionView{
@@ -312,10 +320,11 @@ impl TaskManualRuntime{
             let active=a.authority.current();
             let valid=status.session_epoch==a.epoch;ensure!(valid,"Manual epoch changed");
             let safe=self.sessions.result_guard().check_bytes(a.preview.as_bytes()).is_ok();
-            (a.header.clone(),a.epoch.clone(),status.phase,a.pending.filter(|t|status.active_turn==Some(*t)),
+            let (turn,cancel)=projected_manual_turn(a.pending,status.active_turn,status.phase,self.closing,a.cancelling,self.sessions.worker_reaped(&a.header.chat.id,&a.epoch));
+            (a.header.clone(),a.epoch.clone(),status.phase,turn,
                 if safe{a.preview.clone()}else{String::new()},a.truncated||!safe,a.failed,false,
                 active&&!self.closing&&!a.failed&&status.phase==SessionPhase::Ready&&a.pending.is_none()&&a.header.chat.message_count+2<=MAX_CHAT_RECORD_MESSAGES,
-                !self.closing&&status.phase==SessionPhase::Running&&a.pending.is_some()&&!a.cancelling,
+                cancel,
                 !self.closing&&!matches!(status.phase,SessionPhase::Closing|SessionPhase::Closed|SessionPhase::Failed),status.connection_failure)
         }else{
             let e=self.ended.as_ref().context("No manual ACP session")?;
@@ -507,6 +516,19 @@ impl Drop for TaskManualRuntime{fn drop(&mut self){let _=self.shutdown();}}
 
 #[cfg(all(test,unix))]
 mod tests{
+    #[test]
+    fn manual_cancel_projection_requires_exact_live_physical_turn(){
+        use super::{projected_manual_turn,SessionPhase};
+        use SessionPhase::{Running,Ready};
+        assert_eq!(projected_manual_turn(Some(7),None,Running,false,false,false),(None,false),"Provider turn cleared while archive pending");
+        assert_eq!(projected_manual_turn(Some(7),Some(8),Running,false,false,false),(None,false),"Mismatched physical turn");
+        assert_eq!(projected_manual_turn(Some(7),Some(7),Running,false,false,false),(Some(7),true));
+        assert_eq!(projected_manual_turn(Some(7),Some(7),Running,true,false,false),(Some(7),false));
+        assert_eq!(projected_manual_turn(Some(7),Some(7),Running,false,true,false),(Some(7),false));
+        assert_eq!(projected_manual_turn(Some(7),Some(7),Running,false,false,true),(None,false),"Already reaped worker");
+        assert_eq!(projected_manual_turn(Some(7),Some(7),Ready,false,false,false),(Some(7),false));
+        assert_eq!(projected_manual_turn(None,Some(7),Running,false,false,false),(None,false));
+    }
     use super::*;
     use crate::study_scheduler::{StudyStore,TaskSpec};
     use litshop_plugins::agent_profiles::AgentProfile;
