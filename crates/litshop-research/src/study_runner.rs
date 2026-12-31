@@ -774,7 +774,7 @@ impl RunnerState {
                 let guard:litshop_plugins::acp::OwnedTurnGuard=Arc::new(move||permit.guard_current()&&gate.load(Ordering::Acquire)&&role.as_ref().is_none_or(ReviewedStudyRole::profile_current)&&executor.as_ref().is_none_or(ReviewedExecutor::profile_current));
                 match surface.xml_call(&call.name,&call.arguments,||guard()&&lease.authorized(),||lease.call_tool_owned_guarded(&call.name,&call.arguments,guard.clone())){
                     Ok(v)=>effect.finish(ToolResult::Returned(v)),
-                    Err(e)=>{let result=if e.is::<litshop_plugins::acp::NativeResearchDenied>(){ToolResult::Denied}else{ToolResult::Uncertain};let _=effect.finish(result);Err(e)}
+                    Err(e)=>{let result=if litshop_plugins::acp::is_definite_precommit_denial(&e){ToolResult::Denied}else{ToolResult::Uncertain};let _=effect.finish(result);Err(e)}
                 }
             });
             let job=match job{Ok(j)=>j,Err(_)=>{self.close(run,Terminal::failed("Could not start XML tool worker"))?;return Ok(true);}};
@@ -1048,6 +1048,7 @@ impl StudyRunner {
         ensure!(claims.is_empty() && claim.task.id == task.id &&
             claim.dependency_outputs == review.dependency_outputs, "Scheduler claim changed");
         let run = claim.run_id;
+        let snapshot_guard=s.sessions.result_guard();
         let made=(||->Result<Option<ActiveGrant>>{
             let lease=match (&review.lifecycle,factory){
                 (Some(control),Some(make))=>{
@@ -1063,7 +1064,11 @@ impl StudyRunner {
                 (None,None)=>grant,
                 _=>return Err(anyhow!("Lifecycle factory mismatch")),
             };
-            lease.map(|l|ActiveGrant::new(l,&task.id,review.role.as_ref().map(|r|r.extensions.clone()).or_else(||review.executor.as_ref().map(|e|e.extensions.clone())))).transpose()
+            lease.map(|l|{
+                l.bind_snapshot_guard(snapshot_guard)?;
+                l.bind_environment_writer(uuid::Uuid::parse_str(&task.id)?)?;
+                ActiveGrant::new(l,&task.id,review.role.as_ref().map(|r|r.extensions.clone()).or_else(||review.executor.as_ref().map(|e|e.extensions.clone())))
+            }).transpose()
         })();
         let grant=match made{
             Ok(grant)=>grant,
@@ -1086,6 +1091,11 @@ impl StudyRunner {
             if review.lifecycle.is_some(){
                 let control=review.lifecycle.as_ref().unwrap();
                 setup=setup.for_task(litshop_plugins::agent_loop::TaskAttemptBinding{project_id:control.project_id.clone(),project_revision:control.generation,task_id:task.id.clone(),task_revision:task.revision,run_id:run.clone()})?;
+            }else if let Some(control)=review.research.as_ref(){
+                // Older explicitly reviewed scheduler launches without
+                // completion lifecycle still carry their real project
+                // identity, not a forged independent chat catalogue.
+                setup=setup.for_project(&control.project_id,control.project_generation)?;
             }
             if let Some(ledger)=&security_alerts{
                 // Stock production ACP does not prove dedicated Reviewer OS
