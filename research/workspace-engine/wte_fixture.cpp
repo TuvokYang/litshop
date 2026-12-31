@@ -933,6 +933,7 @@ class Engine {
     std::map<U64, Operation> originals_;
     std::vector<Event> events_;
     HostIndex host_requests_; // derived from the SAME verified frames
+    std::map<U64,std::map<Path,U64>> host_dependency_revisions_; // derived at original/host reversal terminals; no second log
     U64 generation_ = 0, next_view_ = 0, next_operation_ = 0, next_stage_ = 0;
     bool recovery_required_ = false;
     std::unique_ptr<JournalPort> journal_;
@@ -1016,6 +1017,37 @@ class Engine {
         validate_host(h);
         if(!host_requests_.empty()){const auto& prior=host_requests_.begin()->second.request;
             require(prior.workspace==h.workspace&&prior.subject_kind==h.subject_kind&&prior.subject==h.subject,"foreign host workspace/subject");}
+    }
+    const HostIndexEntry& host_original_entry(const HostRequest& host)const{
+        require(host.reversal.has_value(),"host reversal missing original");const auto& reversal=*host.reversal;
+        auto found=host_requests_.find(reversal.original_request);require(found!=host_requests_.end()&&found->second.operation==reversal.original_operation&&
+            found->second.state=="committed"&&!found->second.request.reversal&&!found->second.request.checkpoint&&
+            found->second.request.workspace==host.workspace&&found->second.request.subject==host.subject&&found->second.request.subject_kind==host.subject_kind,"host reversal exact original missing");return found->second;
+    }
+    std::optional<HostDependency> host_reversed_dependency(const HostRequest& host)const{
+        auto dep=host_original_entry(host).request.dependency;
+        if(dep&&host.reversal->direction=="undo"){std::swap(dep->compatibility_before,dep->compatibility_after);std::swap(dep->root_before,dep->root_after);}
+        return dep;
+    }
+    std::vector<Delta> host_reversal_changes(const HostRequest& host,bool physical)const{
+        const auto& original=host_original_entry(host);const auto& op=originals_.at(original.operation);const bool undo=host.reversal->direction=="undo";
+        require(host.base==generation_&&op.intent==Intent::Typed&&!op.native&&host.dependency==host_reversed_dependency(host),"host reversal scope or dependency root changed");
+        require(undo?!op.undone:op.undone,"host reversal lineage state changed");
+        if(undo){for(const auto& d:op.changes)require(known_head(d.path).revision==op.committed_generation,"host undo superseded path revision");}
+        else require(op.undo_generation==generation_,"host redo stale generation");
+        if(host.dependency){
+            const auto& revisions=host_dependency_revisions_.at(original.operation);
+            require(revisions.size()==host.dependency->selected.size(),"host dependency revision coverage missing");
+            for(const auto& path:host.dependency->selected){auto known=revisions.find(path);require(known!=revisions.end()&&known_head(path).revision==known->second&&
+                (!physical||stamp_still(path,known_head(path))),"host dependency later actor or physical drift");}
+        }
+        auto changes=op.changes;if(undo)for(auto& d:changes)std::swap(d.before,d.after);
+        require(!physical||validate(changes),"host reversal before image changed");return changes;
+    }
+    void remember_host_dependency_terminal(const Publication& p){
+        if(!p.host||!p.host->dependency)return;
+        std::map<Path,U64> revisions;for(const auto& path:p.host->dependency->selected)revisions.emplace(path,known_head(path).revision);
+        host_dependency_revisions_.insert_or_assign(p.reversal_of.value_or(p.operation),std::move(revisions));
     }
     void append_host_ref(Wire& w,VersionRef ref){
         put_ref(w,ref,versions_);if(ref)w.str(sha256_fd(versions_.open_verified(*ref)));
@@ -1236,7 +1268,7 @@ class Engine {
             }
             ensure_fault(Fault::AfterCommit);
             for(const auto& [path,head]:post) heads_[path]=head;
-            ++generation_; advance_original(p);
+            ++generation_; advance_original(p);remember_host_dependency_terminal(p);
             if(p.host)project_host(host_requests_,*p.host,p.operation,generation_,"committed");
             memory_event(p.operation,generation_,p.actor,p.action,"committed",p.reversal_of,at,original_base_of(p),p.native);
             if(journal_)committed_stage_receipts_.insert(committed_stage_receipts_.end(),terminal_staging.begin(),terminal_staging.end());
@@ -1390,7 +1422,8 @@ class Engine {
                 else {
                     require((p.action=="undo" || p.action=="redo") && p.reversal_of && originals_.contains(*p.reversal_of),
                             "unknown reversal");
-                    require(std::none_of(host_requests_.begin(),host_requests_.end(),[&](const auto& entry){return entry.second.operation==*p.reversal_of;}),"unbound reversal of host operation");
+                    const bool host_origin=std::any_of(host_requests_.begin(),host_requests_.end(),[&](const auto& entry){return entry.second.operation==*p.reversal_of;});
+                    require(host_origin==host.has_value(),"unbound reversal of host operation or foreign host original");
                     auto& o=originals_.at(*p.reversal_of);
                     require(p.intent==o.intent && (p.action=="undo"?!o.undone:o.undone),
                             "invalid original state");
@@ -1407,8 +1440,10 @@ class Engine {
                         require(expected[i].path==actual[i].path && expected[i].before==actual[i].before
                             && expected[i].after==actual[i].after,"reversal delta mismatch");
                 }
-                if(host){host_scope(*host);require(p.intent==Intent::Typed&&!p.rebase&&!p.native&&!p.reversal_of&&p.action=="operation"&&p.actor==host->actor&&
+                if(host){host_scope(*host);require(p.intent==Intent::Typed&&!p.rebase&&!p.native&&p.reversal_of.value_or(0)==host_original(*host)&&p.action==host_action(*host)&&p.actor==host->actor&&
                     !host->checkpoint&&host->review_digest==host_review_digest(*host,deltas(p),p.adopted),"host prepared review mismatch");
+                    if(host->reversal){auto expected=host_reversal_changes(*host,false);require(p.adopted.empty()&&expected.size()==p.receipts.size(),"host reversal replay shape");
+                        for(std::size_t i=0;i<expected.size();++i){const auto& d=p.receipts[i].delta;require(d.path==expected[i].path&&d.before==expected[i].before&&d.after==expected[i].after,"host reversal replay delta mismatch");}}
                     project_host(host_requests_,*host,p.operation,p.base,"prepared");}
                 next_operation_=p.operation;
                 memory_event(p.operation,p.base,p.actor,p.action,"prepared",p.reversal_of,at,original_base_of(p),p.native);
@@ -1428,7 +1463,7 @@ class Engine {
                     if(st) require(same_renamed_inode(found->move_stamp,*st),"terminal inode mismatch");
                     heads_[path]={after,st,generation};
                 }
-                generation_=generation;advance_original(p);
+                generation_=generation;advance_original(p);remember_host_dependency_terminal(p);
                 if(host)project_host(host_requests_,*host,id,generation_,"committed");
                 if(record==Record::CommittedWithStaging){
                     auto n=w.get();std::set<Path> stages;
@@ -1457,7 +1492,7 @@ class Engine {
                     native=get_native(w);verify_native_evidence(*native,{});require(native_scope_current(*native),"native checkpoint scope mismatch");
                 }
                 if(prepared_&&id==prepared_->operation)require(host==prepared_->host,"pending host recovery event mismatch");
-                if(host){host_scope(*host);require(!native&&!reversal&&actor==host->actor&&action==(host->checkpoint?"checkpoint":"operation"),"host event mismatch");
+                if(host){host_scope(*host);require(!native&&reversal.value_or(0)==host_original(*host)&&actor==host->actor&&action==host_action(*host),"host event mismatch");
                     if(host->checkpoint)require(state=="conversation_only"&&host->review_digest==host_review_digest(*host,{},{}),"host checkpoint digest mismatch");
                     project_host(host_requests_,*host,id,generation_,state);}
                 memory_event(id,generation,actor,action,state,reversal,at,std::nullopt,std::move(native));
@@ -1806,7 +1841,7 @@ public:
         return id;
     }
     HostRequest fixture_review_host_request(HostRequest host,const Pending& p){
-        require(journal_&&journal_->unchanged()&&!recovery_required_&&p.intent==Intent::Typed&&!p.native&&p.base==generation_&&host.base==p.base,"host review unavailable");
+        require(journal_&&journal_->unchanged()&&!recovery_required_&&!host.reversal&&p.intent==Intent::Typed&&!p.native&&p.base==generation_&&host.base==p.base,"host review unavailable");
         host.checkpoint=p.changes.empty();validate_host(host,false);require(validate(p.changes,p.adopted),"host review before images changed");
         if(host.dependency){auto roots=host_dependency_roots(*host.dependency,p.changes,p.adopted);host.dependency->root_before=roots.first;host.dependency->root_after=roots.second;}
         host.review_digest=host_review_digest(host,p.changes,p.adopted);host_scope(host);return host;
@@ -1820,10 +1855,13 @@ public:
     std::vector<Delta> fixture_host_committed_changes(const HostIndexEntry& inspected,const std::function<bool()>& guard)const{
         const auto& h=inspected.request;auto actual=fixture_inspect_host(h.workspace,h.subject_kind,h.subject,h.request_id,guard);
         require(actual&&*actual==inspected&&actual->state=="committed"&&guard(),"host operation is not verified committed");
-        return originals_.at(actual->operation).changes;
+        if(!h.reversal)return originals_.at(actual->operation).changes;
+        const auto& original=host_original_entry(h);auto changes=originals_.at(original.operation).changes;
+        if(h.reversal->direction=="undo")for(auto& d:changes)std::swap(d.before,d.after);
+        return changes;
     }
     HostIndexEntry fixture_submit_host(const HostRequest& host,const std::function<Pending()>& produce,const std::function<bool()>& guard){
-        require(journal_&&journal_->unchanged()&&guard(),"host submit unavailable");host_scope(host);
+        require(journal_&&journal_->unchanged()&&!host.reversal&&guard(),"host submit unavailable");host_scope(host);
         auto found=host_requests_.find(host.request_id);
         if(found!=host_requests_.end()){require(found->second.request==host&&guard(),"host request id already bound to different review");return found->second;}
         require(!recovery_required_&&!prepared_&&journal_->unchanged()&&host.base==generation_&&guard(),"host submit needs current authority");
@@ -1835,6 +1873,24 @@ public:
             require(p.adopted.empty()&&!host.dependency,"checkpoint cannot change dependency or files");
             event(id,host.actor,"checkpoint","conversation_only",std::nullopt,std::nullopt,host);
         }else static_cast<void>(apply(id,p.changes,host.actor,"operation",Intent::Typed,std::nullopt,std::nullopt,std::nullopt,std::move(p.adopted),host,guard));
+        return host_requests_.at(host.request_id);
+    }
+    HostRequest fixture_review_host_reversal(HostRequest host){
+        require(journal_&&journal_->unchanged()&&!recovery_required_&&!prepared_&&host.reversal&&!host.checkpoint&&host.base==generation_,"host reversal review unavailable");
+        validate_host(host,false);auto expected=host_reversed_dependency(host);
+        require(!host.dependency||host.dependency==expected,"host reversal dependency review differs");host.dependency=std::move(expected);
+        auto changes=host_reversal_changes(host,true);
+        host.review_digest=host_review_digest(host,changes,{});host_scope(host);return host;
+    }
+    HostIndexEntry fixture_submit_host_reversal(const HostRequest& host,const std::function<bool()>& guard){
+        require(journal_&&journal_->unchanged()&&host.reversal&&guard(),"host reversal submit unavailable");host_scope(host);
+        auto found=host_requests_.find(host.request_id);
+        if(found!=host_requests_.end()){require(found->second.request==host&&guard(),"host reversal request already bound to different review");return found->second;}
+        require(!recovery_required_&&!prepared_&&host.base==generation_&&guard(),"host reversal needs current authority");
+        auto changes=host_reversal_changes(host,true);
+        require(host.review_digest==host_review_digest(host,changes,{})&&guard(),"host reversal exact review changed");
+        auto id=++next_operation_;
+        static_cast<void>(apply(id,changes,host.actor,host.reversal->direction,Intent::Typed,host.reversal->original_operation,std::nullopt,std::nullopt,{},host,guard));
         return host_requests_.at(host.request_id);
     }
     bool undo(U64 original, std::string_view actor) {
@@ -3071,6 +3127,124 @@ HostRequest fixture_host_request(char key,U64 base){
     h.workspace=std::string(32,'1');h.subject_kind="study";h.subject=std::string(32,'2');h.actor=std::string(32,'3');h.task=std::string(32,'4');
     h.session=std::string(32,'5');h.lease=std::string(32,'6');h.project_revision=7;h.policy_revision=8;h.writer_epoch=9;h.base=base;return h;
 }
+HostRequest fixture_host_reverse_request(char key,U64 base,const HostIndexEntry& original,std::string direction){
+    auto h=fixture_host_request(key,base);h.actor=std::string(32,'7');h.task=std::string(32,'8');h.session=std::string(32,'9');
+    h.reversal=HostReversal{original.request.request_id,std::move(direction),original.operation};return h;
+}
+void sqlite_host_reversal_joint_case(){
+    Fixture fixture;auto root=fixture.get();auto live=root.child("live");static_cast<void>(root.child("views"));static_cast<void>(root.child("versions"));static_cast<void>(root.child("journal-storage"));
+    for(const auto& p:{"source",".venv/dep",".venv/fixed","lock.yml","other"})write_new(live,p,"before");
+    write_new(live,"ordinary","output");
+    Copier copy(true);auto guard=[](){return true;};HostIndexEntry original,undo,redo;U64 versions=0;
+    auto reject=[&](auto&& fn){bool failed=false;try{fn();}catch(const std::exception&){failed=true;}require(failed,"unverified host reversal accepted");};
+    {
+        Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,{"source",".venv/dep",".venv/fixed","lock.yml","other"},root.reopen_child("journal-storage"),false,JournalKind::Sqlite);
+        auto v=e.begin(Intent::Typed);v.replace("source","after source");v.replace(".venv/dep","after dep");v.replace("lock.yml","after lock");auto p=e.seal(v);
+        auto host=fixture_host_request('a',0);host.dependency=HostDependency{{".venv/dep",".venv/fixed","lock.yml"},sha256_bytes("before compatibility"),sha256_bytes("after compatibility"),{}, {}};
+        auto prepared=e.fixture_review_host_request(host,p);original=e.fixture_submit_host(prepared,[&]{return std::move(p);},guard);
+        auto unrelated=e.begin(Intent::Typed);unrelated.replace("other","later unrelated actor");require(e.commit(e.seal(unrelated),"other actor")==2,"unrelated operation failed");versions=e.version_count();
+        reject([&]{static_cast<void>(e.undo(original.operation,"legacy"));});
+        auto h=fixture_host_reverse_request('b',e.generation(),original,"undo");h.reversal->original_request=std::string(32,'f');reject([&]{static_cast<void>(e.fixture_review_host_reversal(h));});
+        h=fixture_host_reverse_request('b',e.generation(),original,"undo");auto reviewed=e.fixture_review_host_reversal(h);
+        require(reviewed.dependency->root_before==original.request.dependency->root_after&&reviewed.dependency->root_after==original.request.dependency->root_before,"undo selected dependency roots not reversed");
+        undo=e.fixture_submit_host_reversal(reviewed,guard);require(undo.state=="committed"&&undo.operation==3&&undo.generation==3&&e.fixture_host_committed_changes(undo,guard).size()==3&&e.version_count()==versions,"host undo joint commit failed");
+        require(read_text(live,"source")=="before"&&read_text(live,".venv/dep")=="before"&&read_text(live,"lock.yml")=="before"&&read_text(live,"other")=="later unrelated actor"&&read_text(live,"ordinary")=="output","undo clobbered or mixed dependencies");
+        require(e.fixture_submit_host_reversal(reviewed,guard)==undo&&e.generation()==3,"host reversal repeated");
+        auto changed=reviewed;changed.reversal->direction="redo";reject([&]{static_cast<void>(e.fixture_submit_host_reversal(changed,guard));});
+        changed=reviewed;changed.actor=std::string(32,'1');reject([&]{static_cast<void>(e.fixture_submit_host_reversal(changed,guard));});
+    }
+    {
+        Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,{},root.reopen_child("journal-storage"),true,JournalKind::Sqlite);
+        auto current=e.fixture_inspect_host(undo.request.workspace,undo.request.subject_kind,undo.request.subject,undo.request.request_id,guard);
+        require(current&&*current==undo&&current->request.actor!=original.request.actor&&current->request.reversal->original_operation==original.operation,"undo origin lost on replay");
+        auto h=fixture_host_reverse_request('c',e.generation(),original,"redo");auto reviewed=e.fixture_review_host_reversal(h);require(reviewed.dependency==original.request.dependency,"redo did not bind original dependency transition");
+        redo=e.fixture_submit_host_reversal(reviewed,guard);require(redo.state=="committed"&&redo.operation==4&&redo.generation==4&&e.version_count()==versions&&
+            read_text(live,"source")=="after source"&&read_text(live,".venv/dep")=="after dep"&&read_text(live,"lock.yml")=="after lock"&&read_text(live,"other")=="later unrelated actor"&&read_text(live,"ordinary")=="output","host redo joint restore failed");
+        require(e.fixture_submit_host_reversal(reviewed,guard)==redo&&e.generation()==4,"host redo repeated");
+        Db check(root.reopen_child("journal-storage"),true);require(check.scalar("SELECT count(*) FROM host_requests")==3&&check.scalar("SELECT count(*) FROM frames")==9,"host reversal separate/duplicate event");
+    }
+    {
+        Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,{},root.reopen_child("journal-storage"),true,JournalKind::Sqlite);
+        require(e.fixture_inspect_host(original.request.workspace,original.request.subject_kind,original.request.subject,original.request.request_id,guard)==original&&
+            e.fixture_submit_host_reversal(redo.request,guard)==redo&&e.fixture_host_committed_changes(redo,guard).size()==3,"mixed schema original/reversal exact history mismatch");
+    }
+    std::cout<<"PASS host Undo/Redo new identities, same selected dependency roots reversed/forward, disjoint later actor + ordinary output preserved across reopen\n";
+}
+void sqlite_host_reversal_conflict_case(bool dependency_aba,bool redo_stale){
+    Fixture fixture;auto root=fixture.get();auto live=root.child("live");static_cast<void>(root.child("views"));static_cast<void>(root.child("versions"));static_cast<void>(root.child("journal-storage"));
+    for(const auto& p:{"source",".venv/dep",".venv/fixed","other"})write_new(live,p,"before");
+    write_new(live,"ordinary","keep");
+    Copier copy(true);auto guard=[](){return true;};HostIndexEntry original;const auto changed_path=dependency_aba?".venv/fixed":redo_stale?"other":"source";
+    {
+        Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,{"source",".venv/dep",".venv/fixed","other"},root.reopen_child("journal-storage"),false,JournalKind::Sqlite);
+        auto v=e.begin(Intent::Typed);v.replace("source","after source");v.replace(".venv/dep","after dep");auto p=e.seal(v);auto h=fixture_host_request('a',0);
+        h.dependency=HostDependency{{".venv/dep",".venv/fixed"},sha256_bytes("old compatibility"),sha256_bytes("new compatibility"),{}, {}};
+        auto reviewed=e.fixture_review_host_request(h,p);original=e.fixture_submit_host(reviewed,[&]{return std::move(p);},guard);
+        if(redo_stale){auto undo=e.fixture_review_host_reversal(fixture_host_reverse_request('b',e.generation(),original,"undo"));require(e.fixture_submit_host_reversal(undo,guard).state=="committed","host undo setup");}
+        // Later actor changes a path, then (except redo-stale) reverses to
+        // identical bytes/version. Selected dependency root may be equal;
+        // path revision must still fence original old host undo.
+        auto other=e.begin(Intent::Typed);other.replace(changed_path,"later actor");auto id=e.commit(e.seal(other),"other actor").value();
+        if(!redo_stale)require(e.undo(id,"other actor")&&read_text(live,changed_path)==(dependency_aba?"before":"after source"),"ABA setup failed");
+    }
+    // Reopened Engine must reconstruct dependency revision witness from the
+    // same terminal history, not rely on prior process memory.
+    Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,{},root.reopen_child("journal-storage"),true,JournalKind::Sqlite);
+    auto generation=e.generation();bool denied=false;try{static_cast<void>(e.fixture_review_host_reversal(fixture_host_reverse_request('d',generation,original,redo_stale?"redo":"undo")));}catch(const std::exception&){denied=true;}
+    require(denied&&e.generation()==generation&&read_text(live,"ordinary")=="keep","stale host reversal accepted");
+    if(!redo_stale)require(read_text(live,"source")=="after source"&&read_text(live,".venv/dep")=="after dep","rejected undo changed content");
+    else require(read_text(live,"source")=="before"&&read_text(live,".venv/dep")=="before"&&read_text(live,"other")=="later actor","stale redo overwrote later state");
+    std::cout<<"PASS reopened host reversal rejected "<<(dependency_aba?"unchanged selected dependency ABA":redo_stale?"redo after later unrelated generation":"affected path ABA")<<"\n";
+}
+void sqlite_host_reversal_existing_case(){
+    Fixture fixture;auto root=fixture.get();auto live=root.child("live");static_cast<void>(root.child("views"));static_cast<void>(root.child("versions"));static_cast<void>(root.child("journal-storage"));
+    write_new(live,"tracked","baseline");write_new(live,"result","ordinary existing bytes");write_new(live,"other-result","unrelated generated");Copier copy(true);auto guard=[](){return true;};
+    Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,{"tracked"},root.reopen_child("journal-storage"),false,JournalKind::Sqlite);
+    auto p=e.prepare_existing(e.review_existing("result"),ExistingAction::Delete);auto h=e.fixture_review_host_request(fixture_host_request('a',0),p);auto original=e.fixture_submit_host(h,[&]{return std::move(p);},guard);
+    auto versions=e.version_count();require(!live.open("result")&&versions==2,"host existing delete baseline");
+    auto undo=e.fixture_review_host_reversal(fixture_host_reverse_request('b',e.generation(),original,"undo"));auto actual=e.fixture_submit_host_reversal(undo,guard);
+    require(actual.state=="committed"&&read_text(live,"result")=="ordinary existing bytes"&&read_text(live,"other-result")=="unrelated generated"&&e.version_count()==versions,"explicit later-existing undo differs");
+    auto redo=e.fixture_review_host_reversal(fixture_host_reverse_request('c',e.generation(),original,"redo"));actual=e.fixture_submit_host_reversal(redo,guard);
+    require(actual.state=="committed"&&!live.open("result")&&read_text(live,"other-result")=="unrelated generated"&&e.version_count()==versions,"explicit later-existing redo affected ordinary output");
+    std::cout<<"PASS host reversal only restores/deletes actual explicitly reviewed existing output, no unrelated generated output/history\n";
+}
+void sqlite_host_reversal_fault_case(){
+    Fixture fixture;auto root=fixture.get();auto live=root.child("live");static_cast<void>(root.child("views"));static_cast<void>(root.child("versions"));static_cast<void>(root.child("journal-storage"));
+    write_new(live,"data","before");write_new(live,".venv/dep","before dep");write_new(live,"ordinary","untouched");Copier copy(true);auto guard=[](){return true;};HostIndexEntry original,undo,redo;
+    {
+        Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,{"data",".venv/dep"},root.reopen_child("journal-storage"),false,JournalKind::Sqlite);
+        auto v=e.begin(Intent::Typed);v.replace("data","after");v.replace(".venv/dep","after dep");auto p=e.seal(v);auto h=fixture_host_request('a',0);
+        h.dependency=HostDependency{{".venv/dep"},sha256_bytes("old compat"),sha256_bytes("new compat"),{}, {}};auto review=e.fixture_review_host_request(h,p);original=e.fixture_submit_host(review,[&]{return std::move(p);},guard);
+    }
+    auto fault=[&](Fault point,char id,std::string direction){
+        pid_t pid=::fork();require(pid>=0,"host reversal fault fork");if(pid==0){try{
+            Copier c(true);Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),c,{},root.reopen_child("journal-storage"),true,JournalKind::Sqlite);
+            auto request=e.fixture_review_host_reversal(fixture_host_reverse_request(id,e.generation(),original,direction));e.fixture_fault(point);static_cast<void>(e.fixture_submit_host_reversal(request,guard));::_exit(78);
+        }catch(...){::_exit(79);}}
+        int status=0;require(::waitpid(pid,&status,0)==pid&&WIFEXITED(status)&&WEXITSTATUS(status)==77,"host reversal fault not reached");
+    };
+    fault(Fault::BeforeSqliteCommit,'d',"undo");
+    {
+        Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,{},root.reopen_child("journal-storage"),true,JournalKind::Sqlite);
+        auto q=fixture_host_request('d',1);require(!e.fixture_inspect_host(q.workspace,q.subject_kind,q.subject,q.request_id,guard)&&!e.needs_recovery()&&e.generation()==1&&read_text(live,"data")=="after","aborted host reversal escaped SQL transaction");
+    }
+    fault(Fault::AfterPrepare,'b',"undo");
+    {
+        Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,{},root.reopen_child("journal-storage"),true,JournalKind::Sqlite);
+        auto q=fixture_host_request('b',1);auto pending=e.fixture_inspect_host(q.workspace,q.subject_kind,q.subject,q.request_id,guard);
+        require(pending&&pending->state=="prepared"&&pending->request.reversal&&pending->request.reversal->original_operation==original.operation&&e.needs_recovery()&&e.fixture_submit_host_reversal(pending->request,guard)==*pending,"host undo pending identity lost");
+        require(e.recover_pending()&&read_text(live,"data")=="before"&&read_text(live,".venv/dep")=="before dep","host undo recovery failed");
+        undo=e.fixture_inspect_host(q.workspace,q.subject_kind,q.subject,q.request_id,guard).value();require(undo.state=="committed"&&undo.operation==2&&undo.generation==2,"host recovery lost undo identity");
+    }
+    fault(Fault::AfterCommit,'c',"redo");
+    {
+        Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,{},root.reopen_child("journal-storage"),true,JournalKind::Sqlite);
+        auto q=fixture_host_request('c',2);redo=e.fixture_inspect_host(q.workspace,q.subject_kind,q.subject,q.request_id,guard).value();Db check(root.reopen_child("journal-storage"),true);
+        require(redo.state=="committed"&&redo.operation==3&&redo.generation==3&&e.fixture_submit_host_reversal(redo.request,guard)==redo&&!e.needs_recovery()&&e.generation()==3&&
+            check.scalar("SELECT count(*) FROM frames")==7&&check.scalar("SELECT count(*) FROM host_requests")==3&&read_text(live,"data")=="after"&&read_text(live,".venv/dep")=="after dep"&&read_text(live,"ordinary")=="untouched","lost reversal reply duplicated or mixed state");
+    }
+    std::cout<<"PASS preCOMMIT host reversal rollback, durable undo-PREPARED recovery and redo-terminal lost reply; same request/roots/history, no re-execution\n";
+}
 void sqlite_host_mixed_case(){
     Fixture fixture;auto root=fixture.get();auto live=root.child("live");static_cast<void>(root.child("views"));static_cast<void>(root.child("versions"));static_cast<void>(root.child("journal-storage"));
     write_new(live,"source.txt","before source");write_new(live,".venv/dep","before dep");write_new(live,".venv/unused","untouched lower");write_new(live,"lock.yml","before lock");write_new(live,"result.txt","old ordinary");write_new(live,"ordinary-keep","keep ordinary");
@@ -3649,6 +3823,13 @@ int main(int argc, char** argv) {
 #endif
         }
         if(argc==2 && std::string_view(argv[1])=="--fs-capability-only") {run_fs_capability();return 0;}
+        if(argc==2 && std::string_view(argv[1])=="--host-reversal-sqlite") {
+#ifdef WTE_WITH_SQLITE
+            std::cout<<"SQLite runtime "<<sqlite3_libversion()<<'\n';sqlite_host_reversal_joint_case();sqlite_host_reversal_conflict_case(false,false);sqlite_host_reversal_conflict_case(true,false);sqlite_host_reversal_conflict_case(false,true);sqlite_host_reversal_existing_case();sqlite_host_reversal_fault_case();return 0;
+#else
+            std::cerr<<"SQLite journal not compiled\n";return 2;
+#endif
+        }
         if(argc==2 && std::string_view(argv[1])=="--host-requests-sqlite") {
 #ifdef WTE_WITH_SQLITE
             std::cout<<"SQLite runtime "<<sqlite3_libversion()<<'\n';sqlite_host_mixed_case();sqlite_host_dependency_drift_case();sqlite_host_fault_case(Fault::BeforeSqliteCommit);sqlite_host_fault_case(Fault::AfterPrepare);sqlite_host_fault_case(Fault::AfterCommit);return 0;
@@ -3687,7 +3868,7 @@ int main(int argc, char** argv) {
             run(std::string_view(argv[1])=="--small-force-copy",true);return 0;
         }
         if (argc > 2 || (argc == 2 && std::string_view(argv[1]) != "--force-copy")) {
-            std::cerr << "usage: wte_fixture [--force-copy|--small|--small-force-copy|--recovery-only|--recovery-sqlite|--index-pages-sqlite|--index-pins-sqlite|--host-requests-sqlite|--fs-capability-only|--parallel-merge-binary|--parallel-merge-sqlite|--native-effects-binary|--native-effects-sqlite|--native-deps-binary|--native-deps-sqlite|--storage-pressure-binary|--storage-pressure-sqlite|--existing-outputs-binary|--existing-outputs-sqlite]\n"; return 2;
+            std::cerr << "usage: wte_fixture [--force-copy|--small|--small-force-copy|--recovery-only|--recovery-sqlite|--index-pages-sqlite|--index-pins-sqlite|--host-requests-sqlite|--host-reversal-sqlite|--fs-capability-only|--parallel-merge-binary|--parallel-merge-sqlite|--native-effects-binary|--native-effects-sqlite|--native-deps-binary|--native-deps-sqlite|--storage-pressure-binary|--storage-pressure-sqlite|--existing-outputs-binary|--existing-outputs-sqlite]\n"; return 2;
         }
         run(argc == 2);
         return 0;

@@ -125,8 +125,8 @@ FrameMeta frame_meta(const Wire& source) {
     w.end();
     if(m.host){
         const auto& h=*m.host;
-        require(m.operation>0&&!m.reversal,"initial host envelope does not support reversal");
-        if(record!=Record::Committed&&record!=Record::CommittedWithStaging)require(m.actor==h.actor&&m.action==(h.checkpoint?"checkpoint":"operation"),"host actor/action mismatch");
+        require(m.operation>0,"invalid host operation");
+        if(record!=Record::Committed&&record!=Record::CommittedWithStaging)require(m.actor==h.actor&&m.action==host_action(h)&&m.reversal==host_original(h),"host actor/action/reversal mismatch");
     }
     return m;
 }
@@ -184,6 +184,7 @@ void update_host_index(Db& db,const FrameMeta& frame){
     create_host_index_schema(db);const auto& host=*frame.host;
     Statement scope(db.get(),"SELECT descriptor FROM host_requests LIMIT 1");
     if(scope.row()){auto known=parse_host_descriptor(scope.string(0,true));require(known.workspace==host.workspace&&known.subject_kind==host.subject_kind&&known.subject==host.subject,"foreign host SQL scope");require(!scope.row(),"unexpected host index scope rows");}
+    if(host.reversal){auto original=read_host_index_row(db,host.reversal->original_request);require(original&&original->operation==host.reversal->original_operation&&original->state=="committed"&&!original->request.reversal&&!original->request.checkpoint,"SQL host reversal original identity mismatch");}
     auto old=read_host_index_row(db,host.request_id);auto next=host_index_next(old,host,frame.operation,frame.generation,frame.state).value();
     if(old){
         Statement q(db.get(),"UPDATE host_requests SET generation=?,state=? WHERE request_id=? AND operation=? AND generation=? AND state=? AND descriptor=?");

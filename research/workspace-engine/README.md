@@ -346,4 +346,6 @@ Linux OverlayFS/FICLONE、macOS APFS clone/VM、Windows NTFS/ReFS/ProjFS 与卷�
 
 独立宿主适配与候选 protobuf IPC 合同见 [Host operation adapter](HOST_OPERATION_ADAPTER.md)；`wte_host_adapter_test.cpp` 是无文件 I/O 的纯 transport 合同测试，非实际 Engine 接通或生产 API。原 operation journal 保持唯一权威。
 
-实际同一 SQLite operation journal 的 host request 唯一身份/lookup/恢复入口 `./wte_fixture --host-requests-sqlite`；原有 PREPARED/terminal 原子 frame 扩展、选定依赖前后 closure digest、请求幂等与丢响应查找均限研究夹具。无实际生产 sidecar/IPC 或 host-bound reversal，详见 [Host operation adapter](HOST_OPERATION_ADAPTER.md#5-后续实际宿主请求身份同一-enginesqlite-frame-验证)。
+实际同一 SQLite operation journal 的 host request 唯一身份/lookup/恢复入口 `./wte_fixture --host-requests-sqlite`；原有 PREPARED/terminal 原子 frame 扩展、选定依赖前后 closure digest、请求幂等与丢响应查找均限研究夹具。当时无实际生产 sidecar/IPC 或 host-bound reversal（下一阶段已在同一研究 journal 完成 reversal proof），详见 [Host operation adapter](HOST_OPERATION_ADAPTER.md#5-后续实际宿主请求身份同一-enginesqlite-frame-验证)。
+
+宿主审查绑定的 Undo/Redo、schema2 原操作 lineage、selected dependency revision ABA 与 crash replay 新入口 `./wte_fixture --host-reversal-sqlite`，仍独立研究，非生产集成；见 [Host operation adapter §6](HOST_OPERATION_ADAPTER.md#6-host-bound-undoredo实际原日志后续阶段)。

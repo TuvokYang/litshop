@@ -69,3 +69,26 @@
 | durable terminal 后 `_exit(77)`（未回给上层） | 重开 exact `committed` 原 receipt；同 request 返回原记录，frame 仅 3、host row 仅 1、内容正确；不再执行提交操作 |
 
 这一阶段是**实际单一 journal 内的宿主身份/幂等关联与恢复证明**，不是已上线的新 Rust backend 或跨平台工作树；没有第二份权威数据。本研究继续独立功能分支。
+
+## 6. Host-bound Undo/Redo（实际原日志后续阶段）
+
+本节更新 §5 的“宿主反向操作尚未实现”限制：新增研究夹具的 **host-bound reversal 实际持久化与 replay**（仍未接入生产 IPC/Agent）。保留 schema1 原 typed host 操作与 descriptor/review digest 的字节语义；只有新 reversal 使用 `HostEnvelope=11, schema=2`，尾扩展包含 `original_request_id`、原权威 operation ID、明确 `undo`/`redo`。原 request 仍保持 immutable original commit receipt，不修改为新的成功；新的 reversal 有自己的 host request UUID、canonical digest、review id/digest、actor/task/session/current base、原 lineage、dependency transition，和原 `Prepared/Committed` inner reversal id 同一包裹 frame、同一 authoritative SQLite frame/unique lookup/head CAS。新 reader 同时读无 host 老 frame、schema1 和 schema2；旧版不认识 schema2 应明确失败关闭。
+
+- **同一个 writer/authority / 不允许 unbound bypass**。`fixture_review_host_reversal` 根据原 host 唯一 request ID + 数值 operation ID 查实际已 committed original（同 workspace/Study-or-Chat subject，不是 checkpoint、另一 reversal 或未决原操作），从原 `Operation` 的 immutable ChangeSet 形成精确逆向/正向 delta，不让 caller 自行造目标路径或前/后像。新的 review digest 绑定这些实际 version references 和 prior stamps/revisions、原方向/ID、新 actor/任务/会话。`fixture_submit_host_reversal` 校验当前 guard、exact base/owner、已审核 digest；`Engine::apply` 与原 publication/staging/terminal/recovery 实现完全共用。旧公开 `undo/redo` 对 host-origin operation 禁止，legacy 不带 host wrapper 的 reversal 在 replay 同样拒；只接受原本已有、实际可验证的非 host legacy 操作走原入口，不混入宿主元数据。原 API 仍只是 fixture；生产保持现有稳定 backend。
+- **冲突策略和 dependency ABA**。Undo 仅当全部原 touched-path revisions 与该原 operation 最近一次 commit/redo terminal revision 一致才允许；因此无关后续 actor 操作可保留，而不是恢复整代。对于原 joint source/dependency/lockfile operation，还需当前完整已选依赖 closure 与原 post 状态一致（redo 与前态一致）。每次原 terminal 与每次宿主 reversal terminal，从同一已经确认的 `heads_` 记录 selected paths 的**确切后置 revision witness**（含未变化但在批准范围内的依赖）；在 restart 由原 authoritative replay 重建，不新增持久 revision/manifest authority。即使另一 actor 修改又恢复相同 bytes/version/root，revision 已变化仍拒绝。Physical no-follow FD/stamp/version 验证不被 root digest 替代。Undo 可通过完整 witness 跨不相干后续操作；Redo 仍沿原规则，必须在上次 Undo terminal generation，后来任何新正式 operation 使旧 redo 拒绝。绝不自动 rebase 未知读集、强行覆盖当前状态或透明执行旧脚本。
+- **根与数据同事务**。原选定依赖 compatibility/closure 前后根在 Undo 互换、Redo 恢复正向，同一个 approved digest 与新 PREPARED/terminal 包裹存储。回放验证当前实际 immutable selected refs 和末次 path revisions；发布前/中/terminal 前保留真实 before/after/stage 与 unchanged-dependency/guard fence。若选择范围中任一既有源发生外部变化、证据不全、租约失效或未决恢复，拒绝新发表或保留 pending recovery，而非先切源再切依赖。前像版本和普通文件只来自原有 journal/VersionStore；不另建 snapshot、依赖日志、执行命令或安装流程。依赖 scope 仍是小夹具有限 selected closure，完整 native namespace 与真实 ABI/immutable dependency provider 未实现。
+- **有限普通产物语义**。只有原受保护 operation 的 before/after；此前普通产物在后续明确 `PreparedExisting` delete/edit 所捕获的实际前像可以 Undo，Redo 只作用于该次明确目标，普通新结果及无关已有文件不进入恢复。Host reversal 不能携 `PreparedExisting` 重新纳入任何新 path；无变化不凭空创建文件版本。无原操作证据/旧 metadata 不尝试恢复整个工作区。
+- **请求幂等与历史**。精确同一新 reversal request ID/descriptor 即使在 reopen、原操作后续状态变化或其 reply 丢失也只返原 pending/committed receipt，不再次物化。改 actor、direction、origin 或其他 canonical review/identity 拒绝，scope/guard/lease freshness 必须有效。已提交反向 changes 的查询仍取原 verified delta（Undo 交换两边，Redo 正向），原 request、actor/task/session、原/新 operation ID、dependency roots、generation 独立保留；不能把当前 `undone` 状态改写历史原 receipt。预览阶段发现后续冲突可直接拒绝且不建立伪造已发表 history；正式提交期间发生冲突/未决按原 durable intent/event/recovery 机制。测试中 host guard/opaque IDs 仍是研究 owner 描述，不是生产跨进程认证；恢复须实际 owner 明确继续，不在断线时重执行 generator。
+
+严格 GCC C++20 + 已有锁定 SQLite 3.46.0 **6/6 PASS** 新 `--host-reversal-sqlite` 场景，先前 host identity **7/7**、SQLite recovery **15/15**、derived page cache **4/4**、pin/GC **3/3** 回归通过：
+
+| 场景 | 实测 |
+|---|---|
+| 新宿主 Undo/Redo、旧 schema1 原 joint source/lockfile/dependency commit 与 schema2 混合，并经过真实 restart | Undo 原 op1 新 op3（保留 intervening non-overlap actor op2），Redo 新 op4；根精确交换/正向、原 actor 和新 actor 不混淆，后续 unrelated actor 和 ordinary output 在两阶段保持；同一 request duplicate 不增加代/frames，方向/actor 改写拒绝，原 scope/ID 查询完好 |
+| 原变更路径随后被另一 actor 修改又恢复相同原 after bytes/version | reopen 后旧 Undo 拒绝，无其他 path 改动 |
+| 原完整选定 closure 中**未被该 operation 改动的依赖文件**后来发生修改又恢复原 bytes/version | reopen 由相同 journal 重新得到 selected revision witness；旧 Undo 拒绝，不能只比较相同 closure hash |
+| 原 Undo 后另一个无关 actor 提交新代 | 严格旧 Redo 拒绝，已恢复原件/其他 actor 数据保持 |
+| 先前普通结果存在，本次明确 `PreparedExisting` delete 的历史 | Undo 恢复该次实际 prior bytes，Redo 删除同一已保护对象，不创建/删除其它普通成果，不新增版本内容 |
+| 实际 fork 故障：Undo PREPARED SQLite COMMIT 前；Undo durable PREPARED 后；Redo durable terminal 后、回执未释放 | 第一案 authority/host row 原子 rollback、原 after 保持；第二案重开 exact pending undo，duplicate 仅返回；明确恢复原 intent 到 undo terminal；第三案 exact redo commit 查询；最后同原 SQLite `frames=7, host_requests=3, generation=3`，正确联合依赖前/后态，无新 producer/replay；普通成果保留 |
+
+局限：真实研究 Engine/SQLite 证明了当前 ordinary 单链接文件的同日志身份、精确前后像和反向 lineage；不是整目录原生 snapshot、任意系统副作用逆转、真实 IPC/host token/GUI/权限集成、按程序每次 write syscall 恢复或跨平台持久 worktree。`OperationPort` 合同到真实生产 gate 的认证/授权和跨进程 idempotency lifecycle、实际依赖环境兼容性 provider、真实持久 pin/owner expiry、Win/mac/Linux native isolation 仍须验收。没有运行 MXC、挂载、安装或访问真实用户文件；不合入 dev。
