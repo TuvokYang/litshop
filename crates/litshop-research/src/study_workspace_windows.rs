@@ -615,6 +615,79 @@ fn absolute_dir(path: &Path, private: bool) -> Result<Directory> {
     }
     Ok(root)
 }
+/// Host-only secure configuration directory. Uses the same held no-reparse
+/// local NTFS directory and owner/private DACL checks as workspace storage;
+/// no Agent path or filesystem permission is created.
+pub(crate) struct SecretHostDirectory(Directory);
+impl SecretHostDirectory{
+    pub(crate) fn open(path:&Path)->Result<Self>{Ok(Self(absolute_dir(path,true)?))}
+    pub(crate) fn create_child(&self,name:&str)->Result<Self>{
+        self.0.check_private()?;
+        let directory=match dir_child(&self.0,name,true,true,true){
+            Ok(dir)=>dir,
+            Err(e)if e.kind()==io::ErrorKind::AlreadyExists=>dir_child(&self.0,name,false,true,true)?,
+            Err(e)=>return Err(e.into()),
+        };
+        Ok(Self(directory))
+    }
+    pub(crate) fn verify(&self,path:&Path)->Result<()>{
+        self.0.check_private()?;
+        let current=absolute_dir(path,true)?;
+        ensure!(ids(&current)?==ids(&self.0)?,"Secure directory changed");
+        Ok(())
+    }
+    pub(crate) fn verify_file(&self,name:&str)->Result<()>{
+        self.0.check_private()?;
+        let file=match relative_open(&self.0.file,name,FILE_GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,FILE_OPEN,FILE_NON_DIRECTORY_FILE){
+            Ok(f)=>f,
+            Err(e)if e.kind()==io::ErrorKind::NotFound=>return Ok(()),
+            Err(e)=>return Err(e.into()),
+        };
+        plain(&file,false)?;check_name(&file,name)?;private_acl(&file)?;
+        Ok(())
+    }
+}
+/// Exact owner-selected file, held without write/delete sharing. The
+/// current directory ancestors and file are retained across approval; all
+/// path components, DACL, ordinary-file identity, length and timestamp are
+/// reverified before and after each bounded host read. No raw path or bytes
+/// are exposed to an Agent tool by this helper.
+pub(crate) struct SecretHostFile{
+    path:PathBuf,
+    directory:Directory,
+    name:String,
+    file:File,
+    stamp:(Identity,u64,i64,i64),
+}
+impl SecretHostFile{
+    pub(crate) fn prepare(path:&Path)->Result<Self>{
+        let directory=absolute_dir(path.parent().context("Secret file parent unavailable")?,true)?;
+        let name=path.file_name().and_then(|v|v.to_str()).context("Secret filename unavailable")?.to_owned();
+        let file=relative_open(&directory.file,&name,FILE_GENERIC_READ,FILE_SHARE_READ,FILE_OPEN,FILE_NON_DIRECTORY_FILE)?;
+        check_name(&file,&name)?;private_acl(&file)?;
+        let stamp=attrs(&file)?;
+        ensure!((4..=16*1024).contains(&stamp.1),"Secret file exceeds supported size");
+        Ok(Self{path:path.to_owned(),directory,name,file,stamp})
+    }
+    fn verify(&self)->Result<()>{
+        self.directory.check_private()?;
+        let current=absolute_dir(self.path.parent().context("Secret file parent unavailable")?,true)?;
+        ensure!(ids(&current)?==ids(&self.directory)?,"Secret file parent changed");
+        let file=relative_open(&current.file,&self.name,FILE_GENERIC_READ,FILE_SHARE_READ,FILE_OPEN,FILE_NON_DIRECTORY_FILE)?;
+        check_name(&file,&self.name)?;private_acl(&file)?;private_acl(&self.file)?;
+        ensure!(attrs(&file)?==self.stamp&&attrs(&self.file)?==self.stamp,"Reviewed secret file changed");
+        Ok(())
+    }
+    pub(crate) fn read_checked(&mut self)->Result<zeroize::Zeroizing<Vec<u8>>>{
+        self.verify()?;
+        self.file.seek(SeekFrom::Start(0))?;
+        let mut bytes=zeroize::Zeroizing::new(Vec::with_capacity(self.stamp.1 as usize));
+        (&mut self.file).take(16*1024+1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() as u64==self.stamp.1,"Reviewed secret file changed");
+        self.verify()?;
+        Ok(bytes)
+    }
+}
 fn ids(dir: &Directory) -> Result<Vec<Identity>> {
     dir.ancestors
         .iter()
@@ -1192,12 +1265,41 @@ impl Lease {
         ensure!(reopened.id==expected&&ids(&dir)?==ids(&reopened)?,"workspace/tmp identity changed");
         Ok(Some(expected))
     }
+    fn dependency_observation(&self,path:&RelativePath,entry:Option<&File>)
+        ->Result<litshop_sync::workspace_webdav::WorkspaceDependencyLink>{
+        use litshop_sync::workspace_webdav::{WorkspaceDependencyLink as Link,DependencyLinkIssue as Issue};
+        let raw_path=path.as_str().to_owned();
+        let Some(entry)=entry else{return Ok(Link::unresolved(raw_path,Issue::UnsafeEntry));};
+        let tag:FILE_ATTRIBUTE_TAG_INFO=query(entry,FileAttributeTagInfo)?;
+        let standard:FILE_STANDARD_INFO=query(entry,FileStandardInfo)?;
+        if tag.FileAttributes&FILE_ATTRIBUTE_REPARSE_POINT!=0||tag.ReparseTag!=0{
+            // No Windows reparse target resolution until secure platform
+            // metadata support. Preserve an explicit repair record.
+            return Ok(Link::unresolved(raw_path,Issue::OutsideOrUnavailable))
+        }
+        if !standard.Directory&&standard.NumberOfLinks>1{return Ok(Link::unresolved(raw_path,Issue::HardLinked))}
+        ensure!(checked_file(entry).is_err()&&private_directory(entry).is_err(),"dependency entry is now ordinary");
+        Ok(Link::unresolved(raw_path,Issue::UnsafeEntry))
+    }
+    pub(super) fn inspect_dependency_link(&self,lease:&WorkspaceLease,path:&RelativePath)
+        ->Result<litshop_sync::workspace_webdav::WorkspaceDependencyLink>{
+        let _g=self.gate()?;
+        self.verify(lease)?;
+        let (parent,name)=self.parent(path)?;
+        let entry=entry_at(&parent,&name).ok();
+        ensure!(entry.is_some()||names(&parent,MAX_SCAN)?.iter().any(|v|v==&name),"dependency entry disappeared");
+        let result=self.dependency_observation(path,entry.as_ref())?;
+        self.verify_parent(path,&parent)?;
+        self.verify(lease)?;
+        Ok(result)
+    }
     pub(super) fn list(
         &self,
         lease: &WorkspaceLease,
         dir: Option<&RelativePath>,
         after: Option<&RelativePath>,
         limit: usize,
+        portable:bool,
     ) -> Result<WorkspaceList> {
         let _g = self.gate()?;
         self.verify(lease)?;
@@ -1207,6 +1309,10 @@ impl Lease {
         )?;
         let mut entries = Vec::new();
         let mut skipped = 0;
+        let mut skipped_sensitive=0;
+        let mut sensitive_before_page_end=0;
+        let mut dependency_links=Vec::new();
+        let mut links_before_page_end=0;
         for name in names(&directory, MAX_SCAN)? {
             if name.eq_ignore_ascii_case(CONTROL) {
                 continue;
@@ -1214,16 +1320,25 @@ impl Lease {
             let path = dir
                 .map(|p| format!("{}/{name}", p.as_str()))
                 .unwrap_or_else(|| name.clone());
+            if after.is_some_and(|p| path.as_str() <= p.as_str()) {
+                continue;
+            }
+            use litshop_plugins::sensitive_locator::{classify,SensitiveLocatorKind};
+            if classify(&path).is_some_and(|v|v.kind()!=SensitiveLocatorKind::InvalidLocator){
+                skipped_sensitive+=1;continue;
+            }
             if RelativePath::new(&path).is_err() {
                 skipped += 1;
                 continue;
             }
-            if after.is_some_and(|p| path.as_str() <= p.as_str()) {
-                continue;
-            }
-            let Ok(entry) = entry_at(&directory, &name) else {
-                skipped += 1;
-                continue;
+            let dependency=portable&&litshop_sync::workspace_webdav::is_workspace_dependency_path(&path);
+            let entry=match entry_at(&directory,&name){
+                Ok(entry)=>entry,
+                Err(_) if dependency=>{
+                    dependency_links.push(self.dependency_observation(&RelativePath::new(&path)?,None)?);
+                    continue;
+                }
+                Err(_)=>{skipped+=1;continue}
             };
             let checked = (|| -> Result<(EntryKind, Option<u64>)> {
                 check_name(&entry, &name)?;
@@ -1241,10 +1356,13 @@ impl Lease {
                 }
             })();
             let Ok((kind, size)) = checked else {
-                skipped += 1;
+                if dependency{
+                    dependency_links.push(self.dependency_observation(&RelativePath::new(&path)?,Some(&entry))?);
+                }else{skipped+=1;}
                 continue;
             };
             entries.push(WorkspaceEntry { path, kind, size });
+            if entries.len()<=limit{sensitive_before_page_end=skipped_sensitive;links_before_page_end=dependency_links.len();}
             if entries.len() > limit {
                 break;
             }
@@ -1265,6 +1383,8 @@ impl Lease {
             entries,
             truncated,
             skipped_unsafe: skipped,
+            skipped_sensitive:if truncated{sensitive_before_page_end}else{skipped_sensitive},
+            dependency_links:{if truncated{dependency_links.truncate(links_before_page_end);}dependency_links},
         })
     }
     pub(super) fn read(

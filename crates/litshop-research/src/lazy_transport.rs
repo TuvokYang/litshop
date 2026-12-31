@@ -43,6 +43,7 @@ fn public_description(name:&str)->String{
         "restore_workspace_file"=>"Restore a workspace file from an earlier operation.",
         "list_workspace_transactions"=>"List recorded changes to workspace files.",
         "verify_workspace_artifact"=>"Check the identity of a generated workspace artifact.",
+        "request_execution_secret"=>"Ask the owner for a private execution-secret entry; receives an alias and availability only.",
         "search_missing_reference"=>"Find bibliography candidates for a retained missing reference.",
         "stage_reference_pdf"=>"Stage the exact public PDF from a search hit.",
         "commit_reference_acquisition"=>"Publish the staged PDF and reconnect the missing reference.",

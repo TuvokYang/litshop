@@ -17,6 +17,7 @@ const SCHED:&str="schedule/study-scheduler.sqlite3";
 const HISTORY:&str="history.sqlite3";
 const HISTORY_PENDING:&str=".history-restore-pending.json";
 const RESTORE_WARNINGS:&str="archive-restore-warnings.json";
+const DEPENDENCY_LINK_REPORT:&str="archive-dependency-links.json";
 const MANIFEST:&str="research-manifest.json";
 
 #[derive(Clone,Debug,Serialize,Deserialize)]
@@ -40,6 +41,8 @@ struct Manifest{
     excluded:Vec<String>,missing_literature:Vec<String>,limitations:Vec<String>,
     results:Vec<LiteratureSnapshot>, result_references:Vec<LiteratureSnapshot>,
     #[serde(default)] collections:Vec<litshop_core::CollectionDefinition>,
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    dependency_links:Vec<litshop_sync::workspace_webdav::WorkspaceDependencyLink>,
 }
 fn uuid(s:&str)->Result<()>{
     ensure!(Uuid::parse_str(s)?.to_string()==s && !Uuid::parse_str(s)?.is_nil(),"invalid research identity");Ok(())
@@ -97,7 +100,7 @@ fn open_archive(path:&Path)->Result<File>{
     Ok(file)
 }
 
-struct Builder<'a>{zip:ZipWriter<File>,manifest:Manifest,bytes:u64,guard:&'a dyn Fn()->bool,progress:&'a mut dyn FnMut(ArchiveProgress)}
+struct Builder<'a>{zip:ZipWriter<File>,manifest:Manifest,dependency_captures:BTreeMap<String,litshop_sync::workspace_webdav::WorkspaceDependencyLink>,bytes:u64,guard:&'a dyn Fn()->bool,progress:&'a mut dyn FnMut(ArchiveProgress)}
 impl Builder<'_>{
     fn add(&mut self,name:&str,input:&mut dyn Read,limit:u64)->Result<()>{
         current(self.guard)?;valid_payload(name)?;
@@ -113,12 +116,26 @@ impl Builder<'_>{
         let mut after=None;
         loop{
             current(self.guard)?;
-            let page=lease.list_after(dir,after.as_ref(),MAX_LIST_ENTRIES)?;
+            let page=lease.portable_list_after(dir,after.as_ref(),MAX_LIST_ENTRIES)?;
             ensure!(page.skipped_unsafe==0,"workspace contains unsafe or unreadable entries");
+            if capture&&page.skipped_sensitive>0{
+                let notice="敏感位置已排除，须通过授权凭据别名访问。";
+                if !self.manifest.limitations.iter().any(|v|v==notice){self.manifest.limitations.push(notice.into());}
+            }
+            for link in page.dependency_links{
+                if !allow_workspace(&link.relative_path){continue}
+                if capture{
+                    ensure!(self.dependency_captures.len()+self.manifest.items.len()+self.manifest.directories.len()<MAX_ENTRIES,
+                        "too many workspace entries including dependency links");
+                    ensure!(self.dependency_captures.insert(link.relative_path.clone(),link).is_none(),"duplicate dependency link");
+                }else{
+                    ensure!(self.dependency_captures.remove(&link.relative_path).as_ref()==Some(&link),"dependency link changed");
+                }
+            }
             let more=page.truncated;
             ensure!(!more||!page.entries.is_empty(),"workspace listing did not advance");
             for e in page.entries {
-                if capture{ensure!(self.manifest.items.len()+self.manifest.directories.len()+self.manifest.excluded.len()<MAX_ENTRIES,"too many workspace archive entries");}
+                if capture{ensure!(self.manifest.items.len()+self.manifest.directories.len()+self.manifest.excluded.len()+self.dependency_captures.len()<MAX_ENTRIES,"too many workspace archive entries");}
                 after=Some(RelativePath::new(&e.path)?);
                 if !allow_workspace(&e.path){if capture{self.manifest.excluded.push(e.path);}continue}
                 let name=format!("workspace/{}",e.path);
@@ -156,13 +173,20 @@ impl Builder<'_>{
 }
 fn review_from(m:&Manifest,sha:String)->ArchiveReview{
     let mut limitations=m.limitations.clone();
+    let unresolved=m.dependency_links.iter().filter(|l|l.target_path.is_none()).count();
+    if !m.dependency_links.is_empty(){
+        limitations.push(format!("依赖链接 {} 个，{} 个需在恢复后处理。外部目标不随包复制。",m.dependency_links.len(),unresolved));
+    }
+    if m.excluded.iter().any(|p|litshop_plugins::sensitive_locator::is_sensitive_locator(p)){
+        limitations.push("旧包中的敏感位置标记已隐藏。".into());
+    }
     if m.items.keys().chain(m.directories.iter()).any(|name|legacy_tmp_payload(name)){
         limitations.push("旧包中的临时工作目录将被校验但不恢复。".into());
     }
     if !m.missing_literature.is_empty(){limitations.push(format!("{} 篇关联文献缺少原件，仍保留文献索引以供定位。",m.missing_literature.len()));}
     ArchiveReview{project_id:m.project_id.clone(),name:m.name.clone(),sha256:sha,files:m.items.len() as u64,bytes:m.items.values().map(|r|r.bytes).sum(),
         linked_literature:m.items.keys().filter_map(|n|n.strip_prefix("literature/")?.strip_suffix(".lit").map(str::to_owned)).collect(),
-        excluded:m.excluded.clone(),limitations}
+        excluded:m.excluded.iter().filter(|p|!litshop_plugins::sensitive_locator::is_sensitive_locator(p)).cloned().collect(),limitations}
 }
 pub fn export_research(library:&Library,project:&StudyProject,destination:&Path,guard:&dyn Fn()->bool)->Result<ArchiveReview>{
     export_research_with_progress(library,project,destination,guard,&mut |_|{})
@@ -191,8 +215,8 @@ fn export_research_inner(library:&Library,project:&StudyProject,destination:&Pat
     let scheduler=if project.root().join("schedule").exists(){Some(StudyStore::archive_quiescent(&project.root().join("schedule"))?)}else{None};
     project.with_reviewed_snapshot(&snapshot,||{
         current(guard)?;
-        let mut b=Builder{zip:ZipWriter::new(File::create_new(&tmp)?),bytes:0,guard,progress,
-            manifest:Manifest{version:1,project_id:snapshot.id.clone(),name:snapshot.name.clone(),generation:snapshot.generation,items:BTreeMap::new(),directories:BTreeSet::new(),excluded:vec![],missing_literature:vec![],limitations:vec!["本机角色与模型配置不迁移；同一文献 UUID 的不同内容拒绝覆盖。".to_owned()],results:vec![],result_references:vec![],collections:vec![]}};
+        let mut b=Builder{zip:ZipWriter::new(File::create_new(&tmp)?),dependency_captures:BTreeMap::new(),bytes:0,guard,progress,
+            manifest:Manifest{version:1,project_id:snapshot.id.clone(),name:snapshot.name.clone(),generation:snapshot.generation,items:BTreeMap::new(),directories:BTreeSet::new(),excluded:vec![],missing_literature:vec![],limitations:vec!["本机角色与模型配置不迁移；同一文献 UUID 的不同内容拒绝覆盖。".to_owned()],results:vec![],result_references:vec![],collections:vec![],dependency_links:vec![]}};
         b.add(STATE,&mut crate::study_project::archive_metadata(&snapshot)?.as_slice(),MAX_MANIFEST)?;
         if let Some(store)=&scheduler{store.archive_sqlite(|file|b.add(SCHED,file,MAX_TOTAL))?;}
         let history=stage.path().join(HISTORY);
@@ -227,12 +251,17 @@ fn export_research_inner(library:&Library,project:&StudyProject,destination:&Pat
             packaged_ids.insert(id);
         }
         b.manifest.collections=crate::archive_collections::capture(library,&packaged_ids)?;
+        let (dirs,files)=portable_inventory(&b.manifest);
+        b.manifest.dependency_links=litshop_sync::workspace_webdav::finalize_dependency_links(
+            b.dependency_captures.values().cloned().collect(),&dirs,&files)?;
+        ensure!(b.manifest.items.len()+b.manifest.directories.len()+b.manifest.dependency_links.len()<=MAX_ENTRIES,
+            "too many archive entries including dependency links");
         // Re-read selected sources and layout before publishing the already
         // complete snapshot. Changes cause failure, not partial archives.
         let manifest=serde_json::to_vec(&b.manifest)?;
         ensure!(manifest.len() as u64<=MAX_MANIFEST,"archive metadata too large");
         b.walk(&lease,None,false)?;
-        ensure!(!b.manifest.items.keys().any(|p|p.starts_with("workspace/"))&&b.manifest.directories.is_empty(),"workspace files removed during archive");
+        ensure!(!b.manifest.items.keys().any(|p|p.starts_with("workspace/"))&&b.manifest.directories.is_empty()&&b.dependency_captures.is_empty(),"workspace files or links removed during archive");
         let m:Manifest=serde_json::from_slice(&manifest)?;
         b.zip.start_file(MANIFEST,SimpleFileOptions::default().compression_method(CompressionMethod::Deflated))?;
         b.zip.write_all(&manifest)?;b.zip.finish()?.sync_all()?;current(guard)?;
@@ -255,6 +284,10 @@ fn sync_dir(p:&Path)->Result<()>{
     #[cfg(not(unix))] let _=p;
     Ok(())
 }
+fn portable_inventory(m:&Manifest)->(Vec<String>,Vec<String>){
+    let extract=|name:&String|name.strip_prefix("workspace/").filter(|p|!litshop_sync::workspace_webdav::is_root_temporary_path(p)).map(str::to_owned);
+    (m.directories.iter().filter_map(extract).collect(),m.items.keys().filter_map(extract).collect())
+}
 fn inspect(source:&Path,stage:Option<&Path>,guard:&dyn Fn()->bool,progress:&mut dyn FnMut(ArchiveProgress))->Result<(Manifest,ArchiveReview)>{
     crate::agent_chat_catalog::regular(source)?;
     current(guard)?;
@@ -270,12 +303,14 @@ fn inspect(source:&Path,stage:Option<&Path>,guard:&dyn Fn()->bool,progress:&mut 
         ensure!(bytes.len() as u64<=MAX_MANIFEST,"archive metadata oversized");serde_json::from_slice(&bytes)?
     };
     uuid(&m.project_id)?;
-    ensure!(m.version==1&&m.generation>0&&m.name.len()<=4096&&m.items.len()+m.directories.len()<=MAX_ENTRIES,"unsupported research archive");
+    ensure!(m.version==1&&m.generation>0&&m.name.len()<=4096&&m.items.len()+m.directories.len()+m.dependency_links.len()<=MAX_ENTRIES,"unsupported research archive");
+    let (dirs,files)=portable_inventory(&m);
+    litshop_sync::workspace_webdav::validate_dependency_links(&m.dependency_links,&dirs,&files)?;
     ensure!(m.results.len()+m.result_references.len()<=crate::study_project::MAX_REFERENCE_VERSIONS,"result inventory too large");
     for snap in m.results.iter().chain(&m.result_references){snap.validate()?;}
     crate::archive_collections::validate(&m.collections)?;
     ensure!(m.items.contains_key(STATE)&&m.items.contains_key(HISTORY),"incomplete research archive");
-    ensure!(m.excluded.len()<=MAX_ENTRIES&&m.excluded.iter().all(|p|RelativePath::new(p).is_ok()&&!allow_workspace(p))&&m.missing_literature.iter().all(|s|uuid(s).is_ok())&&m.limitations.len()<=20&&m.limitations.iter().all(|s|s.len()<=2048),"invalid archive metadata");
+    ensure!(m.excluded.len()<=MAX_ENTRIES&&m.excluded.iter().all(|p|litshop_plugins::validate_workspace_path_shape(p).is_ok()&&!allow_workspace(p))&&m.missing_literature.iter().all(|s|uuid(s).is_ok())&&m.limitations.len()<=20&&m.limitations.iter().all(|s|s.len()<=2048),"invalid archive metadata");
     let total=m.items.values().try_fold(0u64,|a,b|a.checked_add(b.bytes)).context("archive size overflow")?;
     ensure!(total<=MAX_TOTAL&&m.items.len()+1==z.len(),"archive inventory mismatch");
     for name in m.items.keys().chain(m.directories.iter()){
@@ -336,6 +371,17 @@ fn restore_research_inner(library:&mut Library,source:&Path,studies_base:&Path,e
     if extracted.join(SCHED).exists(){private_dir(&root.join("schedule"))?;fs::rename(extracted.join(SCHED),root.join(SCHED))?;File::create_new(root.join("schedule/.study-scheduler.lock"))?.sync_all()?;}
     if extracted.join("workspace").exists(){fs::rename(extracted.join("workspace"),root.join("workspace"))?;#[cfg(unix)]{use std::os::unix::fs::PermissionsExt;fs::set_permissions(root.join("workspace"),fs::Permissions::from_mode(0o700))?;}}else{private_dir(&root.join("workspace"))?;}
     private_dir(&root.join("workspace/tmp"))?;
+    let (dirs,files)=portable_inventory(&m);
+    let unresolved_links=litshop_sync::workspace_webdav::restore_dependency_links(
+        &root.join("workspace"),&m.dependency_links,&dirs,&files)?;
+    if !m.dependency_links.is_empty(){
+        // Portable metadata/restore outcome independent of scientific data.
+        // Only relative paths; unresolved external targets never recorded.
+        let mut report=File::create_new(root.join(DEPENDENCY_LINK_REPORT))?;
+        serde_json::to_writer(&mut report,&serde_json::json!({
+            "links":m.dependency_links,"unresolved":unresolved_links
+        }))?;report.sync_all()?;
+    }
     let project=StudyProject::archive_bind(&root,library.root())?;
     let s=project.snapshot()?;
     ensure!(s.id==m.project_id&&s.name==m.name&&s.generation==m.generation,"archive project metadata mismatch");
@@ -359,7 +405,8 @@ fn restore_research_inner(library:&mut Library,source:&Path,studies_base:&Path,e
     crate::archive_history::validate_history(&s.id,&history)?;
     match history_base{Some(base)=>crate::archive_history::preflight_history_from_device(&s.id,&target,s.generation,&history,base,guard)?,None=>crate::archive_history::preflight_history(&s.id,&target,s.generation,&history,guard)?}
     let collection_plan=crate::archive_collections::prepare(library,&m.collections)?;
-    let warnings=collection_plan.warnings().to_vec();
+    let mut warnings=collection_plan.warnings().to_vec();
+    if !unresolved_links.is_empty(){warnings.push(format!("{} 个依赖链接未恢复；详见研究的依赖链接恢复记录。",unresolved_links.len()));}
     current(guard)?;
     let mapping=crate::literature_restore::restore_literature_checked_for_project_closure(library,&packages,&expected,&result_ids,&s.id,&referenced_ids(&s),guard)?;
     ensure!(mapping.iter().all(|(a,b)|a==b),"literature identity differs from original study");
@@ -497,7 +544,7 @@ mod tests{
         let final_bytes=b"keep nested tmp";
         let mut manifest=Manifest{version:1,project_id:Uuid::new_v4().to_string(),name:"Legacy".into(),
             generation:1,items:BTreeMap::new(),directories:BTreeSet::from(["workspace/tmp".into(),"workspace/results".into(),"workspace/results/tmp".into()]),
-            excluded:vec![],missing_literature:vec![],limitations:vec![],results:vec![],result_references:vec![],collections:vec![]};
+            excluded:vec![],missing_literature:vec![],limitations:vec![],results:vec![],result_references:vec![],collections:vec![],dependency_links:vec![]};
         let mut zip=ZipWriter::new(File::create_new(&source)?);
         for (name,data) in [(STATE,b"state".as_slice()),(HISTORY,b"history".as_slice()),
             ("workspace/tmp/cache.bin",bytes.as_slice()),("workspace/results/tmp/final.txt",final_bytes.as_slice())]{
@@ -526,6 +573,22 @@ mod tests{
         private_dir(&workspace.join("results"))?;
         private_dir(&workspace.join("results/tmp"))?;
         fs::write(workspace.join("results/tmp/final.txt"),b"keep this result")?;
+        fs::create_dir_all(workspace.join(".venv/lib/empty"))?;
+        fs::write(workspace.join(".venv/pyvenv.cfg"),b"version=3.13")?;
+        fs::create_dir_all(workspace.join("project/node_modules/.bin"))?;
+        fs::write(workspace.join("project/node_modules/.bin/tool.cmd"),b"script fixture")?;
+        fs::write(workspace.join("uv.lock"),b"lock fixture")?;
+        #[cfg(target_os="linux")]{
+            use std::os::unix::fs::symlink;
+            fs::write(workspace.join("project/node_modules/real-tool"),b"local dependency")?;
+            symlink("../real-tool",workspace.join("project/node_modules/.bin/local-tool"))?;
+            let outside=temp.path().join("external-python");
+            fs::write(&outside,b"external bytes must never be copied")?;
+            fs::create_dir_all(workspace.join(".venv/bin"))?;
+            symlink(&outside,workspace.join(".venv/bin/python"))?;
+            // A same-user hard link still must not bypass the reviewed read.
+            fs::hard_link(&outside,workspace.join(".venv/bin/hard"))?;
+        }
         let source_studies=temp.path().join("studies");let project=StudyProject::create_with_workspace(&source_studies,&source,"Test archive","Stable metadata",Some(&workspace))?;
         let parent=lib.create_collection(lib.organization()?.revision,"Source",None)?;
         let subgroup=lib.create_collection(lib.organization()?.revision,"Papers",Some(&parent))?;
@@ -540,7 +603,7 @@ mod tests{
         drop(store);
         let target=temp.path().join("export.research");
         let expected=export_research(&lib,&project,&target,&||true)?;
-        assert_eq!(expected.project_id,p.id);assert!(expected.excluded.contains(&".env".into()));assert!(expected.excluded.contains(&"tmp".into()));assert_eq!(expected.linked_literature,[id.clone()]);
+        assert_eq!(expected.project_id,p.id);assert!(!expected.excluded.contains(&".env".into()));assert!(expected.limitations.iter().any(|v|v.contains("敏感位置已排除")));assert!(expected.excluded.contains(&"tmp".into()));assert_eq!(expected.linked_literature,[id.clone()]);
         assert!(export_research(&lib,&project,&target,&||true).is_err());
         let read=review_research(&target)?;assert_eq!(read.sha256,expected.sha256);
         let target_lib=temp.path().join("target-lib");let mut other=Library::open(&target_lib)?;
@@ -553,12 +616,29 @@ mod tests{
         assert!(!restored.workspace().join(".env").exists());assert!(restored.workspace().join("empty").is_dir());
         assert!(restored.workspace().join("tmp").is_dir());assert!(!restored.workspace().join("tmp/ephemeral.txt").exists());
         assert_eq!(fs::read(restored.workspace().join("results/tmp/final.txt"))?,b"keep this result");
+        assert_eq!(fs::read(restored.workspace().join(".venv/pyvenv.cfg"))?,b"version=3.13");
+        assert!(restored.workspace().join(".venv/lib/empty").is_dir());
+        assert_eq!(fs::read(restored.workspace().join("project/node_modules/.bin/tool.cmd"))?,b"script fixture");
+        assert_eq!(fs::read(restored.workspace().join("uv.lock"))?,b"lock fixture");
+        #[cfg(target_os="linux")]{
+            assert_eq!(fs::read_link(restored.workspace().join("project/node_modules/.bin/local-tool"))?,PathBuf::from("../real-tool"));
+            assert_eq!(fs::read(restored.workspace().join("project/node_modules/real-tool"))?,b"local dependency");
+            assert!(fs::symlink_metadata(restored.workspace().join(".venv/bin/python")).is_err());
+            assert!(!restored.workspace().join(".venv/bin/hard").exists());
+            let report:serde_json::Value=serde_json::from_slice(&fs::read(restored.root().join(DEPENDENCY_LINK_REPORT))?)?;
+            assert_eq!(report["unresolved"].as_array().unwrap().len(),2);
+            assert!(!report.to_string().contains("external-python"));
+            assert_eq!(fs::read(temp.path().join("external-python"))?,b"external bytes must never be copied");
+        }
         assert_eq!(fs::read(workspace.join("tmp/ephemeral.txt"))?,b"temporary");
         assert!(restored.root().join(HISTORY).is_file());assert!(restored.root().join(SCHED).is_file());assert!(!history_retry_pending_at(restored.root()));assert!(retry_history(&restored,&||true).is_err());
         let saved=StudyStore::open(&restored.root().join("schedule"))?.snapshot()?;
         assert_eq!(saved,schedule);assert!(saved.tasks.iter().any(|t|t.id==task));
         assert_eq!(other.load(&id)?.title,"Original linked paper");assert_eq!(other.load(&id)?,lib.load(&id)?);
         assert_eq!(other.collection_path(&subgroup)?,"Source/Papers");
+        #[cfg(target_os="linux")]
+        assert!(restore_warnings(&restored)?.iter().any(|v|v.contains("依赖链接未恢复")));
+        #[cfg(not(target_os="linux"))]
         assert!(restore_warnings(&restored)?.is_empty());
         assert!(restore_research(&mut other,&target,&destination,&read.sha256,&||true).is_err());
         assert_eq!(fs::read(workspace.join("code.py"))?,b"print(42)");

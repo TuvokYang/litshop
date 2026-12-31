@@ -81,6 +81,14 @@ pub struct WorkspaceList {
     pub entries: Vec<WorkspaceEntry>,
     pub truncated: bool,
     pub skipped_unsafe: usize,
+    /// Host-only count. No sensitive path names enter tool output or archive
+    /// inventories. Distinguish deliberate exclusions from damaged entries.
+    #[serde(skip)]
+    pub skipped_sensitive: usize,
+    /// Owner-only portable dependency observations, never serialized in a
+    /// normal Agent listing and never followed for filesystem reads.
+    #[serde(skip)]
+    pub dependency_links:Vec<litshop_sync::workspace_webdav::WorkspaceDependencyLink>,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WorkspaceRead {
@@ -439,6 +447,16 @@ impl WorkspaceLease {
         after: Option<&RelativePath>,
         limit: usize,
     ) -> Result<WorkspaceList> {
+        self.list_after_impl(dir,after,limit,false)
+    }
+
+    /// Owner archive/snapshot enumeration. Only formal dependency entries
+    /// can yield a link/repair descriptor; normal tool listing stays unchanged.
+    pub fn portable_list_after(&self,dir:Option<&RelativePath>,after:Option<&RelativePath>,limit:usize)->Result<WorkspaceList>{
+        self.list_after_impl(dir,after,limit,true)
+    }
+
+    fn list_after_impl(&self,dir:Option<&RelativePath>,after:Option<&RelativePath>,limit:usize,portable:bool)->Result<WorkspaceList>{
         self.allow(self.rights.list)?;
         if let Some(after) = after {
             ensure!(
@@ -452,13 +470,23 @@ impl WorkspaceLease {
         );
         #[cfg(any(target_os = "linux", windows))]
         {
-            self.inner.list(self, dir, after, limit)
+            self.inner.list(self, dir, after, limit,portable)
         }
         #[cfg(not(any(target_os = "linux", windows)))]
         {
             let _ = dir;
             bail!("secure workspace operations unavailable")
         }
+    }
+    /// Recheck exactly the owner-selected unresolved/internal link metadata.
+    /// No Agent tool exposes this method.
+    pub fn inspect_dependency_link(&self,path:&RelativePath)->Result<litshop_sync::workspace_webdav::WorkspaceDependencyLink>{
+        self.allow(self.rights.list)?;
+        ensure!(litshop_sync::workspace_webdav::is_workspace_dependency_path(path.as_str()),"not a formal dependency entry");
+        #[cfg(any(target_os="linux",windows))]
+        {self.inner.inspect_dependency_link(self,path)}
+        #[cfg(not(any(target_os="linux",windows)))]
+        bail!("secure dependency metadata unavailable")
     }
     pub fn read(
         &self,
@@ -751,6 +779,8 @@ use linux as platform;
 #[cfg(windows)]
 #[path = "study_workspace_windows.rs"]
 mod windows;
+#[cfg(windows)]
+pub(crate) use windows::{SecretHostDirectory,SecretHostFile};
 #[cfg(windows)]
 use windows as platform;
 #[cfg(windows)]
@@ -1462,12 +1492,62 @@ mod linux {
             ensure!(id(&private_dir(&reopened)?)==expected,"workspace/tmp identity changed");
             Ok(Some(expected))
         }
+        fn dependency_observation(&self,parent:&File,name:&str,path:&RelativePath,entry:Option<&File>)
+            ->Result<litshop_sync::workspace_webdav::WorkspaceDependencyLink>{
+            use litshop_sync::workspace_webdav::{WorkspaceDependencyLink as Link,DependencyLinkIssue as Issue,internal_dependency_target};
+            let raw_path=path.as_str().to_owned();
+            let Some(entry)=entry else{return Ok(Link::unresolved(raw_path,Issue::UnsafeEntry));};
+            let before=entry.metadata()?;
+            if before.file_type().is_symlink(){
+                // Read only the link TEXT via its pinned O_PATH fd. No
+                // target path is opened until it has been lexically confined.
+                let mut buffer=[0u8;1025];
+                let n=unsafe{libc::readlinkat(entry.as_raw_fd(),b"\0".as_ptr().cast(),
+                    buffer.as_mut_ptr().cast(),buffer.len())};
+                let after=entry.metadata()?;
+                let reopened=entry_at(parent,name)?;
+                ensure!(unchanged(&before,&after)&&unchanged(&after,&reopened.metadata()?),
+                    "dependency link changed during observation");
+                if n>0&&(n as usize)<buffer.len(){
+                    if let Ok(raw)=std::str::from_utf8(&buffer[..n as usize]){
+                        if let Some(target)=internal_dependency_target(path.as_str(),raw){
+                            let candidate=RelativePath::new(&target)?;
+                            let proved=(||->Result<()>{
+                                let (dir,leaf)=self.parent(&candidate)?;
+                                let file=entry_at(&dir,&leaf)?;
+                                ensure!(ordinary_file(&file).is_ok()||ordinary_dir(&file).is_ok(),"dependency target not ordinary");
+                                self.verify_parent(&candidate,&dir)?;
+                                Ok(())
+                            })().is_ok();
+                            if proved{return Ok(Link::internal(raw_path,target))}
+                        }
+                    }
+                }
+                return Ok(Link::unresolved(raw_path,Issue::OutsideOrUnavailable))
+            }
+            if before.is_file()&&before.nlink()>1{return Ok(Link::unresolved(raw_path,Issue::HardLinked))}
+            ensure!(ordinary_file(entry).is_err()&&ordinary_dir(entry).is_err(),"dependency entry is now an ordinary file or directory");
+            Ok(Link::unresolved(raw_path,Issue::UnsafeEntry))
+        }
+        pub(super) fn inspect_dependency_link(&self,lease:&WorkspaceLease,path:&RelativePath)
+            ->Result<litshop_sync::workspace_webdav::WorkspaceDependencyLink>{
+            let _gate=self.gate.lock().map_err(|_|anyhow!("workspace gate unavailable"))?;
+            self.verify(lease)?;
+            let (parent,name)=self.parent(path)?;
+            let entry=entry_at(&parent,&name).ok();
+            ensure!(entry.is_some()||names(&parent,MAX_SCAN)?.iter().any(|v|v==&name),"dependency entry disappeared");
+            let result=self.dependency_observation(&parent,&name,path,entry.as_ref())?;
+            self.verify_parent(path,&parent)?;
+            self.verify(lease)?;
+            Ok(result)
+        }
         pub(super) fn list(
             &self,
             lease: &WorkspaceLease,
             dir: Option<&RelativePath>,
             after: Option<&RelativePath>,
             limit: usize,
+            portable:bool,
         ) -> Result<WorkspaceList> {
             let _gate = self
                 .gate
@@ -1480,6 +1560,10 @@ mod linux {
             )?;
             let mut entries = Vec::new();
             let mut skipped = 0;
+            let mut skipped_sensitive=0;
+            let mut sensitive_before_page_end=0;
+            let mut dependency_links=Vec::new();
+            let mut links_before_page_end=0;
             for name in names(&f, MAX_SCAN)? {
                 if name.eq_ignore_ascii_case(CONTROL) {
                     continue;
@@ -1487,16 +1571,27 @@ mod linux {
                 let path = dir
                     .map(|p| format!("{}/{name}", p.as_str()))
                     .unwrap_or_else(|| name.clone());
+                if after.is_some_and(|cursor| path.as_str() <= cursor.as_str()) {
+                    continue;
+                }
+                // Do not open or stat a classified credential entry, even
+                // where a directory is otherwise within the reviewed root.
+                use litshop_plugins::sensitive_locator::{classify,SensitiveLocatorKind};
+                if classify(&path).is_some_and(|v|v.kind()!=SensitiveLocatorKind::InvalidLocator){
+                    skipped_sensitive+=1;continue;
+                }
                 if RelativePath::new(&path).is_err() {
                     skipped += 1;
                     continue;
                 }
-                if after.is_some_and(|cursor| path.as_str() <= cursor.as_str()) {
-                    continue;
-                }
-                let Ok(entry) = entry_at(&f, &name) else {
-                    skipped += 1;
-                    continue;
+                let dependency=portable&&litshop_sync::workspace_webdav::is_workspace_dependency_path(&path);
+                let entry=match entry_at(&f,&name){
+                    Ok(entry)=>entry,
+                    Err(_) if dependency=>{
+                        dependency_links.push(self.dependency_observation(&f,&name,&RelativePath::new(&path)?,None)?);
+                        continue;
+                    }
+                    Err(_)=>{skipped+=1;continue}
                 };
                 let m = entry.metadata()?;
                 let (kind, size) = if m.is_file() && ordinary_file(&entry).is_ok() {
@@ -1504,10 +1599,13 @@ mod linux {
                 } else if m.is_dir() && ordinary_dir(&entry).is_ok() {
                     (EntryKind::Directory, None)
                 } else {
-                    skipped += 1;
+                    if dependency{
+                        dependency_links.push(self.dependency_observation(&f,&name,&RelativePath::new(&path)?,Some(&entry))?);
+                    }else{skipped+=1;}
                     continue;
                 };
                 entries.push(WorkspaceEntry { path, kind, size });
+                if entries.len()<=limit{sensitive_before_page_end=skipped_sensitive;links_before_page_end=dependency_links.len();}
                 if entries.len() > limit {
                     break;
                 }
@@ -1528,6 +1626,8 @@ mod linux {
                 entries,
                 truncated,
                 skipped_unsafe: skipped,
+                skipped_sensitive:if truncated{sensitive_before_page_end}else{skipped_sensitive},
+                dependency_links:{if truncated{dependency_links.truncate(links_before_page_end);}dependency_links},
             })
         }
         pub(super) fn read(
@@ -2254,6 +2354,59 @@ mod tests {
             fs::write(f.root.join("tmp"),b"existing data").unwrap();
             assert!(lease.prepare_temporary_directory(true,&||true).is_err());
             assert_eq!(fs::read(f.root.join("tmp")).unwrap(),b"existing data");
+        }
+
+        #[test]
+        fn credential_locations_do_not_enter_listings_or_workspace_access(){
+            let f=Fixture::new();
+            fs::DirBuilder::new().mode(0o700).create(f.root.join(".ssh")).unwrap();
+            f.write(".ssh/id_ed25519",b"private fixture");
+            f.write(".env.example",b"KEY=not-safe-by-name");
+            f.write("credentials.rs",b"pub struct Credentials;");
+            f.write("z.txt",b"safe");
+            let lease=f.lease(WorkspaceRights::READ_ONLY);
+            for name in [".ssh",".ssh/id_ed25519",".env.example","nested/.AWS/config"]{
+                assert!(RelativePath::new(name).is_err());
+            }
+            let first=lease.list(None,1).unwrap();
+            assert_eq!(first.entries[0].path,"credentials.rs");
+            assert_eq!(first.skipped_sensitive,2);
+            assert!(first.truncated);
+            assert_eq!(first.skipped_unsafe,0);
+            let next=lease.list_after(None,Some(&p("credentials.rs")),1).unwrap();
+            assert_eq!(next.entries[0].path,"z.txt");
+            assert_eq!(next.skipped_sensitive,0);
+            assert!(!next.truncated);
+            assert_eq!(lease.read(&p("credentials.rs"),0,128).unwrap().bytes,b"pub struct Credentials;");
+        }
+
+        #[test]
+        fn portable_dependency_links_are_observations_not_agent_follow_grants(){
+            use litshop_sync::workspace_webdav::DependencyLinkIssue;
+            let f=Fixture::new();
+            fs::create_dir_all(f.root.join("node_modules/.bin")).unwrap();
+            f.write("node_modules/real.js",b"actual dependency");
+            let outside=f.library.join("external");
+            fs::write(&outside,b"outside bytes").unwrap();
+            symlink("../real.js",f.root.join("node_modules/.bin/internal")).unwrap();
+            symlink(&outside,f.root.join("node_modules/.bin/external")).unwrap();
+            fs::hard_link(&outside,f.root.join("node_modules/.bin/hard")).unwrap();
+            let lease=f.lease(WorkspaceRights::READ_ONLY);
+            let dir=p("node_modules/.bin");
+            let normal=lease.list(Some(&dir),32).unwrap();
+            assert!(normal.entries.is_empty()&&normal.dependency_links.is_empty());
+            assert!(lease.read(&p("node_modules/.bin/internal"),0,64).is_err());
+            let portable=lease.portable_list_after(Some(&dir),None,32).unwrap();
+            assert_eq!(portable.dependency_links.len(),3);
+            assert_eq!(portable.skipped_unsafe,0);
+            let internal=lease.inspect_dependency_link(&p("node_modules/.bin/internal")).unwrap();
+            assert_eq!(internal.target_path.as_deref(),Some("node_modules/real.js"));
+            let external=lease.inspect_dependency_link(&p("node_modules/.bin/external")).unwrap();
+            assert_eq!(external.issue,Some(DependencyLinkIssue::OutsideOrUnavailable));
+            assert!(external.target_path.is_none());
+            assert_eq!(lease.inspect_dependency_link(&p("node_modules/.bin/hard")).unwrap().issue,Some(DependencyLinkIssue::HardLinked));
+            assert!(!serde_json::to_string(&portable).unwrap().contains("external"));
+            assert_eq!(fs::read(outside).unwrap(),b"outside bytes");
         }
 
         #[test]

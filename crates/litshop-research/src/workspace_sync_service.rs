@@ -6,9 +6,9 @@
 use crate::{
     study_project::StudyProject,
     study_workspace::{RelativePath, WorkspaceRights},
-    workspace_sync::prepare_workspace_snapshot,
+    workspace_sync::prepare_workspace_snapshot_with_links,
 };
-use anyhow::{anyhow, ensure, Result};
+use anyhow::{anyhow, ensure, Context, Result};
 use litshop_network::ResolvedRoute;
 use litshop_sync::{
     workspace_webdav::{
@@ -422,6 +422,14 @@ impl WorkspaceUploadOperation {
         expected_parent: Option<WorkspaceSnapshotRef>,
         approved_capture: bool,
     ) -> Result<Self> {
+        Self::prepare_with_dependency_links(remote,project,reviewed_workspace_id,reviewed_generation,files,
+            directories,Vec::new(),chunk_size,expected_parent,approved_capture)
+    }
+    pub fn prepare_with_dependency_links(
+        remote:Arc<WorkspaceRemoteSession>,project:StudyProject,reviewed_workspace_id:Uuid,reviewed_generation:u64,
+        files:Vec<RelativePath>,directories:Vec<RelativePath>,links:Vec<litshop_sync::workspace_webdav::WorkspaceDependencyLink>,
+        chunk_size:usize,expected_parent:Option<WorkspaceSnapshotRef>,approved_capture:bool,
+    )->Result<Self>{
         ensure!(
             approved_capture,
             "Explicit workspace local capture approval required"
@@ -446,7 +454,7 @@ impl WorkspaceUploadOperation {
         let lease = project
             .review_workspace()?
             .approve(true, WorkspaceRights::READ_ONLY)?;
-        let prepared = prepare_workspace_snapshot(&lease, files, directories, chunk_size)?;
+        let prepared = prepare_workspace_snapshot_with_links(&lease,files,directories,links,chunk_size)?;
         drop(lease);
         check()?;
         ensure!(
@@ -545,6 +553,7 @@ pub struct FreshWorkspaceBindingReview {
     pub operation_id: Uuid,
     pub snapshot: WorkspaceSnapshotRef,
     pub inventory: WorkspaceSnapshotManifest,
+    pub unresolved_links:Vec<String>,
 }
 /// This is a fresh verified candidate, not a project binding or a claim of
 /// scientific reproduction. No credentials/path are serializable or Debug.
@@ -612,6 +621,7 @@ impl WorkspaceRestoreOperation {
             operation_id: status.operation_id,
             snapshot: self.pin.clone(),
             inventory: self.manifest.clone(),
+            unresolved_links:self.stage.as_ref().context("Workspace stage unavailable")?.unresolved_links().to_vec(),
         })
     }
     /// Separately approved release of the new verified directory. Actual
