@@ -691,6 +691,16 @@ impl StudyWorkspaceToolLease {
         self.current().is_ok()
     }
 
+    /// Scoped owner observation only. Avoid queuing behind a mutation or
+    /// review, and recheck the live grant before and after the volume query.
+    pub(crate) fn disk_sample(&self)->Option<crate::workspace_resources::DiskSample>{
+        let _gate=self.gate.try_lock().ok()?;
+        if !(self.selection.rights.read||self.selection.rights.list){return None}
+        self.current().ok()?;
+        let sample=self.lease.disk_sample()?;
+        self.current().ok()?;
+        Some(sample)
+    }
     /// Owner-local artifact read, independent of transport message contents.
     /// The exact live reviewed READ grant is still mandatory.
     pub(crate) fn read_artifact(&self, receipt:litshop_plugins::acp::WorkspaceArtifactReceipt,

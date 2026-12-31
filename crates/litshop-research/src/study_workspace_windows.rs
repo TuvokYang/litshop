@@ -1092,6 +1092,19 @@ impl Lease {
         );
         Ok(())
     }
+    pub(super) fn disk_sample(&self,lease:&WorkspaceLease)->Result<crate::workspace_resources::DiskSample>{
+        use std::os::windows::ffi::OsStrExt;
+        let _gate=self.gate.try_lock().map_err(|_|anyhow!("workspace busy"))?;
+        self.verify(lease)?;
+        // The original directory and ancestors are held without delete
+        // sharing. Query this exact reviewed local directory; then reverify
+        // all identities before publishing free bytes. No drive enumeration.
+        let path:Vec<u16>=self.binding.path.as_os_str().encode_wide().chain(Some(0)).collect();
+        let(mut available,mut total)=(0u64,0u64);
+        ensure!(unsafe{GetDiskFreeSpaceExW(path.as_ptr(),&mut available,&mut total,null_mut())}!=0,"workspace disk unavailable");
+        self.verify(lease)?;
+        crate::workspace_resources::DiskSample::checked(available,total).context("invalid workspace disk count")
+    }
     fn gate(&self) -> Result<std::sync::MutexGuard<'_, ()>> {
         self.gate
             .lock()

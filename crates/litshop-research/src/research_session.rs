@@ -394,6 +394,13 @@ impl ResearchSessionLease {
         self.workspace=Some(workspace.with_read_reviewer(reviewer)?);
         Ok(self)
     }
+    /// Host observation through the session's already granted root. No
+    /// caller-supplied path or process/environment authority is introduced.
+    pub fn workspace_disk_sample(&self)->Option<crate::workspace_resources::DiskSample>{
+        if !self.is_live(){return None}
+        let value=self.workspace.as_ref()?.disk_sample()?;
+        self.is_live().then_some(value)
+    }
     pub fn workspace_scope_details(&self) -> Option<Value> {
         self.workspace
             .as_ref()

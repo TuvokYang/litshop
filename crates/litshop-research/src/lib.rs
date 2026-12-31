@@ -10,6 +10,7 @@ pub mod study_extensions;
 pub mod study_ptc_compiler;
 pub mod task_summary;
 pub mod environment_awareness;
+pub mod workspace_resources;
 pub mod reviewer_policy;
 pub mod study_scheduler;
 pub mod study_runner;
