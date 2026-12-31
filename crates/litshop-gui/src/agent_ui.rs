@@ -74,7 +74,7 @@ impl ResearchMode {
         let lifecycle=if definitions.iter().any(|d|d["name"]=="complete"){" For the reviewed attempt, ask_question requests a literal owner answer and pauses; never treat the answer as a tool permission. Use phase_report only for genuine changed progress, not consecutively or to ask a question. Call complete once when the attempt concludes, with completed/failed/blocked outcome and honest report, checklist and dependency status. Completion is a proposal, not verified success. After complete do not request further tools; return the actual end_turn."}else{""};
         let base=format!("{base}{lifecycle}");
         let result=if self.xml(){
-            let allowed=definitions.iter().filter(|v|v.get("name").and_then(|v|v.as_str()).is_some_and(|n|litshop_plugins::research_xml::XML_RESEARCH_TOOLS.contains(&n))).collect::<Vec<_>>();
+            let allowed=definitions.iter().filter(|v|v.get("name").and_then(|v|v.as_str()).is_some_and(litshop_plugins::research_xml::is_xml_research_tool)).collect::<Vec<_>>();
             format!("{base}\n{}\nExact available tool schemas: {}",litshop_plugins::research_xml::XML_TOOL_PROMPT,serde_json::to_string(&allowed)?)
         }else{format!("{base} Use only the native ACP research tools negotiated for this conversation. Exact available tool schemas: {}",serde_json::to_string(definitions)?)};
         anyhow::ensure!(result.len()<=32*1024,"research prompt exceeds setup budget");Ok(result)
@@ -450,7 +450,7 @@ struct LaunchReviewJob {
     binding:LaunchReviewBinding,
     managed_root:Option<PathBuf>,
     valid:bool,
-    rx:mpsc::Receiver<Result<(AgentLaunchReview,Option<project_review::SessionReview>)>>,
+    rx:mpsc::Receiver<Result<(AgentLaunchReview,Option<project_review::SessionReview>,Option<litshop_research::study_extensions::FrozenExtensions>)>>,
 }
 impl LaunchReviewJob {
     fn invalidated(&self)->bool{!self.valid}
@@ -848,14 +848,27 @@ impl AgentWindow{
             }else{None};
             Some(project_review::GrantPreparation{binding:binding.clone(),project_snapshot,library_root:self.library_root.clone(),host:self.research_control.clone(),mcp_manager:Some(self.outbound_mcp_manager.clone())})
         }else{None};
+        let extension_owner=if !binding.test&&binding.history.is_none(){
+            self.conversations.get(&binding.local_id).and_then(|c|c.owner_project.clone())
+        }else{None};
+        let extension_library=self.library_root.clone();
+        let extension_task=binding.local_id.clone();
         let (tx,rx)=mpsc::sync_channel(1);
         std::thread::Builder::new().name("agent-launch-review".into()).spawn(move||{
             // The exact project/collection disk checks are part of the
             // background preparation and never run in a render/poll callback.
             let result=(||{
                 let reviewed=profile.review()?;
+                let extensions=if let Some(owner)=extension_owner{
+                    let project=litshop_research::study_project::StudyProject::open(&owner.root,&extension_library)?;
+                    let snapshot=project.snapshot()?;
+                    anyhow::ensure!(snapshot.id==owner.id&&snapshot.generation==owner.generation,i18n::text("study.stale"));
+                    let registry=litshop_plugins::agent_profiles::default_registry_path()?;
+                    Some(litshop_research::study_extensions::Policy::for_launch(
+                        &registry,&project,uuid::Uuid::parse_str(&owner.id)?,Some(uuid::Uuid::parse_str(&extension_task)?))?)
+                }else{None};
                 let grant=preparation.map(project_review::GrantPreparation::prepare).transpose()?;
-                Ok((reviewed,grant))
+                Ok((reviewed,grant,extensions))
             })();
             let _=tx.send(result);
         })?;
@@ -873,7 +886,7 @@ impl AgentWindow{
         if job.invalidated(){return true;}
         let active=job.binding.local_id==self.active;
         let test=job.binding.test;
-        let result=result.and_then(|(reviewed,grant)|self.finish_profile_review(job.binding,reviewed,grant,job.managed_root));
+        let result=result.and_then(|(reviewed,grant,extensions)|self.finish_profile_review(job.binding,reviewed,grant,extensions,job.managed_root));
         if let Err(error)=result{
             // Cleanup only the test conversation owned by this exact job.
             if active&&test==self.test_review{self.deny_launch_review();}else{self.clear_review();}
@@ -881,7 +894,7 @@ impl AgentWindow{
         }
         true
     }
-    fn finish_profile_review(&mut self,binding:LaunchReviewBinding,reviewed:AgentLaunchReview,grant:Option<project_review::SessionReview>,managed_root:Option<PathBuf>)->Result<()>{
+    fn finish_profile_review(&mut self,binding:LaunchReviewBinding,reviewed:AgentLaunchReview,grant:Option<project_review::SessionReview>,extensions:Option<litshop_research::study_extensions::FrozenExtensions>,managed_root:Option<PathBuf>)->Result<()>{
         // Re-read saved profiles after the worker completed. The user may
         // have edited/deleted the profile from another window in the meantime.
         self.reload()?;
@@ -909,7 +922,11 @@ impl AgentWindow{
             "cwd":reviewed.cwd(),"cwd_fingerprint":reviewed.cwd_fingerprint(),"environment_refs":p.environment_refs,
             "timeout_seconds":p.timeout_seconds,"persistent_auth_home":p.persistent_auth_home,
             "network_route":reviewed.network_summary(),"auxiliary_hashes":reviewed.auxiliary_hashes(),"managed_pin":p.managed_pin});
-        let profile_prompt=(!self.test_review&&self.reviewed_history.is_none()).then(||p.prompt()).flatten();
+        let mut profile_prompt=(!self.test_review&&self.reviewed_history.is_none()).then(||p.prompt()).flatten();
+        if let Some(ext)=extensions {
+            data["extensions"]=serde_json::json!({"sha256":ext.sha256,"revisions":ext.revisions});
+            if !ext.text.is_empty(){profile_prompt.get_or_insert_with(String::new).push_str(&ext.text);}
+        }
         // Separate control lane: reviewed even when literature access is Off.
         let lifecycle_launch=if !self.test_review&&self.reviewed_history.is_none(){
             let control_mode=if mode!=ResearchMode::None{mode}else if p.research_transport==ResearchTransport::Native{ResearchMode::NativeRead}else{ResearchMode::XmlRead};
@@ -923,7 +940,7 @@ impl AgentWindow{
             data["filing_scope"]=serde_json::json!({"project_id":filing.id,"generation":filing.generation,"name":filing.name,"root":filing.root,"data_authority":false});
             let prompt=compose_research_prompt(control_mode,&defs,profile_prompt.as_deref())?;
             data["lifecycle_control"]=serde_json::json!({"binding":binding,"transport":i18n::text(control_mode.key()),"tools":lifecycle_review_ui::definitions(),"prompt":prompt,"external_authority":false});
-            Some(lifecycle_review_ui::LifecycleLaunch{binding,mode:control_mode,prompt,filing,filing_review})
+            Some(lifecycle_review_ui::LifecycleLaunch{binding,mode:control_mode,prompt,custom_prompt:profile_prompt.clone(),filing,filing_review})
         }else{None};
         if lifecycle_launch.as_ref().is_some_and(|l|l.mode.xml()) {
             data["xml_session_delivery"]=serde_json::json!(i18n::text("research.delivery.policy"));
@@ -980,7 +997,10 @@ impl AgentWindow{
         let latest=AgentRegistry::load(&litshop_plugins::agent_profiles::default_registry_path()?)?;
         anyhow::ensure!(latest.profiles.iter().any(|p|p==review.profile()&&p.enabled),i18n::text("agent.settings.stale"));
         let is_fresh=!self.test_review&&self.reviewed_history.is_none();
-        let profile_prompt=is_fresh.then(||review.profile().prompt()).flatten();
+        // Use the reviewed, frozen extension material. No scope toggles or
+        // file edits can reassemble an already reviewed launch implicitly.
+        let profile_prompt=if let Some(l)=self.lifecycle_launch.as_ref(){l.custom_prompt.clone()}
+            else{is_fresh.then(||review.profile().prompt()).flatten()};
         let choices=if is_fresh{review.profile().config_choices.iter().map(ProfileChoice::acp).collect()}else{vec![]};
         let profile_id=review.profile().id.clone();let revision=review.profile().revision;let profile_name=review.profile().name.clone();
         let current_project=self.project_ui.current_binding();
@@ -1746,6 +1766,8 @@ impl AgentWindow{
              .children((c.connected||c.busy).then(||session_controls::composer_action_themed("agent-disconnect","disconnect",i18n::action("agent.disconnect"),true,true,cx).on_click(cx.listener(|this,_,_,cx|{
                  let r=this.disconnect();this.report(r,cx);
              }))))
+             .children(self.can_open_context_compaction().then(||session_controls::composer_action_themed("agent-context-compact","document",i18n::action("agent.compact.title"),true,true,cx)
+                 .on_click(cx.listener(|this,_,window,cx|{let result=this.open_context_compaction(window,cx);this.report(result,cx);}))))
              .child(self.render_conversation_settings(runtime_status.as_ref().filter(|_|c.connected),cx));
         let telemetry_controls=div().flex_shrink_0().flex().items_center().gap_1().h(px(34.))
              .children(runtime_status.as_ref().filter(|s|s.negotiated.is_some()&&c.connected).and_then(|s|self.render_live_quota_badge(s,compact_composer,cx)))
@@ -2200,6 +2222,8 @@ mod project_review;
 mod tool_presentation;
 #[path="agent_session_controls.rs"]
 mod session_controls;
+#[path="agent_context_compaction_ui.rs"]
+mod context_compaction_ui;
 #[path="agent_mcp_grant_ui.rs"]
 mod mcp_grant_ui;
 #[path="agent_browser_review.rs"]
@@ -2493,3 +2517,6 @@ mod interaction_tests {
         assert!(same_review(&prior,&displayed));assert!(!same_review(&displayed,&replacement));
     }
 }
+
+#[path="study_ptc_tools_ui.rs"]
+mod ptc_tools_ui;

@@ -3,6 +3,8 @@
 mod agy_session;
 pub mod acp;
 pub mod acp_sessions;
+pub mod context_compaction;
+pub mod context_compaction_cli;
 pub mod acp_queue;
 pub mod agent_loop;
 pub mod prompt_content;
@@ -201,3 +203,4 @@ pub mod research_xml;
 
 // Owner-reviewed research artifact receipts (no code execution).
 pub mod research_verification;
+pub mod ptc_wire;

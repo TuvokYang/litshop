@@ -48,7 +48,7 @@ pub const XML_RESEARCH_TOOLS: &[&str] = &[
     "list_study_task_checkpoints","append_study_task_checkpoint","inspect_study_task_dependencies",
     "complete","ask_question","phase_report",
 ];
-pub fn is_xml_research_tool(name: &str) -> bool { XML_RESEARCH_TOOLS.contains(&name) }
+pub fn is_xml_research_tool(name: &str) -> bool { XML_RESEARCH_TOOLS.contains(&name) || crate::ptc_wire::is_name(name) }
 /// Launch-reviewed local disclosure policy shared by interactive cards and
 /// background task actors. This is not a grant; each caller supplies a lease.
 pub fn session_read(name:&str)->bool{
@@ -188,6 +188,10 @@ pub fn parse_tool_call(response: &str, allowed: &[&str]) -> Result<Option<XmlToo
     let arguments=crate::strict_json::decode(decoded.as_bytes(),crate::strict_json::JsonPolicy::Xml)
         .map_err(|_|anyhow::anyhow!("invalid, duplicate or excessive JSON argument data"))?;
     ensure!(arguments.is_object(), "tool arguments must be a JSON object");
+    if crate::ptc_wire::is_name(name) {
+        crate::ptc_wire::validate_args(&arguments)?;
+        return Ok(Some(XmlToolCall{name:name.into(),id:id.into(),arguments}));
+    }
     let obj=arguments.as_object().unwrap();
     // These top-level names mirror the actual native tool schemas. Further
     // validation, scope, native writes and revision checks remain in the native dispatcher.

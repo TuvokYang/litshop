@@ -3,6 +3,7 @@ use anyhow::{anyhow, bail, ensure, Context, Result};
 pub mod tool_runtime;
 pub mod tool_registry;
 pub mod study_project;
+pub mod study_extensions;
 pub mod task_summary;
 pub mod reviewer_policy;
 pub mod study_scheduler;
@@ -1003,3 +1004,5 @@ mod tests{
 pub mod agent_chat_catalog;
 
 pub mod prompt_attachments;
+pub mod study_ptc;
+pub mod study_ptc_pins;

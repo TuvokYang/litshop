@@ -1,4 +1,89 @@
 {
+  "study.extensions": {"compact": "扩展", "full": "扩展"},
+  "study.extensions.apply": {"compact": "应用", "full": "应用"},
+  "study.extensions.builtin": {"compact": "内置", "full": "内置"},
+  "study.extensions.global": {"compact": "全局", "full": "全局"},
+  "study.extensions.workspace": {"compact": "工作区", "full": "工作区"},
+  "study.extensions.task": {"compact": "任务", "full": "任务"},
+  "study.extensions.retry": {"compact": "扩展已更改或不可用，请重新打开。", "full": "扩展已更改或不可用，请重新打开。"},
+  "reader-view-back": {"compact":"上一视图","full":"上一视图"},
+  "reader-view-forward": {"compact":"下一视图","full":"下一视图"},
+  "agent.compact.title": {
+    "compact": "压缩",
+    "full": "压缩研究上下文"
+  },
+  "agent.compact.unavailable": {
+    "compact": "不可",
+    "full": "当前会话无法压缩。需要至少两轮完整归档对话，且会话空闲。"
+  },
+  "agent.compact.changed": {
+    "compact": "变更",
+    "full": "源会话或配置已变更，请重新打开压缩窗口。"
+  },
+  "agent.compact.coverage": {
+    "compact": "范围",
+    "full": "摘要 {covered} 轮，保留原文 {retained} 轮"
+  },
+  "agent.compact.reviewing": {
+    "compact": "检查",
+    "full": "正在检查摘要模型配置…"
+  },
+  "agent.compact.running": {
+    "compact": "压缩",
+    "full": "正在生成摘要…"
+  },
+  "agent.compact.candidate": {
+    "compact": "摘要",
+    "full": "摘要调用 {passes} 次。请审核以下文本，应用仅保存摘要回执。"
+  },
+  "agent.compact.saved": {
+    "compact": "已存",
+    "full": "已生成压缩摘要，尚未切换。"
+  },
+  "agent.compact.handoff": {
+    "compact": "切换",
+    "full": "原对话和上下文保持不变。当前界面尚不能切换到新的会话；未实际减少上下文占用。"
+  },
+  "agent.compact.failed": {
+    "compact": "失败",
+    "full": "压缩未完成，原对话不变。"
+  },
+  "agent.compact.apply": {
+    "compact": "应用",
+    "full": "应用并保存审核后的摘要"
+  },
+  "agent.compact.retry": {
+    "compact": "重试",
+    "full": "重新检查摘要配置"
+  },
+  "agent.compact.executable": {
+    "compact": "程序",
+    "full": "程序"
+  },
+  "agent.compact.args": {
+    "compact": "参数",
+    "full": "启动参数"
+  },
+  "agent.compact.environment": {
+    "compact": "环境",
+    "full": "环境变量引用"
+  },
+  "agent.compact.network": {
+    "compact": "网络",
+    "full": "网络路由"
+  },
+  "agent.compact.budget": {
+    "compact": "预算",
+    "full": "摘要请求预算"
+  },
+  "agent.compact.options": {
+    "compact": "选项",
+    "full": "模型配置选项"
+  },
+  "agent.compact.warning": {
+    "compact": "确认",
+    "full": "仅发送较早轮次的可见对话与结果状态，不发送原始附件或工具载荷。不授予研究工具或工作区。请确认受信任模型及其网络访问。"
+  },
   "notify.history": { "compact": "通知", "full": "通知" },
   "notify.clear-all": { "compact": "全部", "full": "清空全部通知" },
   "notify.remove": { "compact": "清除", "full": "清除此条通知" },
@@ -10726,5 +10811,12 @@
   "study.task.review-summary": {"compact": "摘要", "full": "任务授权摘要"},
   "study.task.review-schedule-live": {"compact": "进度", "full": "当前项目进度表，含后续追加的任务。变更需单独授权。"},
   "study.task.review-retained": {"compact": "保留", "full": "仅审查过的项目保留数据；完整内容见详情。"},
-  "study.task.review-workspace-rights": {"compact": "权限", "full": "工作区权限"}
+  "study.task.review-workspace-rights": {"compact": "权限", "full": "工作区权限"},
+  "ptc.title": {"compact": "工具插件", "full": "研究工具插件"},
+  "ptc.future": {"compact": "后续", "full": "仅影响新会话，当前任务保持已加载的工具。"},
+  "ptc.changed": {"compact": "待审", "full": "源码已变更，需重新审阅"},
+  "ptc.unavailable": {"compact": "缺失", "full": "工具源码不可用，可取消启用。"},
+  "ptc.enable": {"compact": "启用", "full": "启用此已审阅版本"},
+  "ptc.disable": {"compact": "停用", "full": "停用此工具"},
+  "ptc.apply": {"compact": "应用", "full": "应用选择"}
 }

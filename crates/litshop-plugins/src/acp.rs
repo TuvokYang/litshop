@@ -95,7 +95,7 @@ impl AcpNativeTools {
         // Old literature-only callers retain their exact behavior. Workspace
         // calls must explicitly pass the current turn guard into the typed
         // dispatcher (in particular after a blocking owner approval).
-        ensure!(!definitions.iter().any(|d|d["name"].as_str().is_some_and(|n|crate::workspace_wire::is_workspace_tool(n)||crate::public_search_wire::is_public_search_tool(n)||crate::external_tool_wire::is_external_tool(n)||crate::todo_wire::is_todo_tool(n)||crate::reference_wire::is_reference_tool(n)||crate::lifecycle_wire::is_tool(n))),
+        ensure!(!definitions.iter().any(|d|d["name"].as_str().is_some_and(|n|crate::ptc_wire::is_name(n)||crate::workspace_wire::is_workspace_tool(n)||crate::public_search_wire::is_public_search_tool(n)||crate::external_tool_wire::is_external_tool(n)||crate::todo_wire::is_todo_tool(n)||crate::reference_wire::is_reference_tool(n)||crate::lifecycle_wire::is_tool(n))),
             "Workspace, external and TODO tools require the guarded native dispatcher");
         Self::new_guarded(definitions,move |name,args,_guard|dispatch(name,args))
     }
@@ -1019,6 +1019,7 @@ impl AcpClient {
                 accepted=Some((call_id.to_owned(),name.to_owned()));
                 on_event(AcpEvent::NativeResearchTool {call_id:call_id.to_owned(),name:name.to_owned(),phase:NativeResearchPhase::Running});
                 if !args.is_object() || serde_json::to_vec(args)?.len()>512*1024{return Err(native_research_denied());}
+                if crate::ptc_wire::is_name(name){crate::ptc_wire::validate_args(args).map_err(|_|native_research_denied())?;}
                 if name==crate::evidence_wire::TOOL{crate::evidence_wire::parse(args).map_err(|_|native_research_denied())?;}
                 if name==crate::pdf_region_wire::TOOL{crate::pdf_region_wire::parse(args).map_err(|_|native_research_denied())?;}
                 if name==crate::evidence_note_write_wire::TOOL{crate::evidence_note_write_wire::parse(args).map_err(|_|native_research_denied())?;if !native.names.contains("get_verified_excerpt"){return Err(native_research_denied());}}

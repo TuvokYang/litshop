@@ -14,7 +14,7 @@ use std::{collections::{BTreeMap,BTreeSet},sync::OnceLock};
 #[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord,Hash)]
 pub enum ToolSurface { CombinedResearch, MainCoordinator }
 #[derive(Clone,Copy,Debug,PartialEq,Eq,PartialOrd,Ord,Hash)]
-pub enum ToolOwner { Literature, Project, Workspace, Scheduler, References, PublicSearch, OutboundMcp, Browser, Lifecycle, MainCoordinator }
+pub enum ToolOwner { WorkspacePtc, Literature, Project, Workspace, Scheduler, References, PublicSearch, OutboundMcp, Browser, Lifecycle, MainCoordinator }
 #[derive(Clone,Debug)]
 pub struct PublicToolDescriptor {
     surface:ToolSurface,

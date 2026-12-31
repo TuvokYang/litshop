@@ -1,0 +1,41 @@
+# Research skills and workflows
+
+Litshop ships three authoring skills (skill, workflow, declarative PTC tool)
+and two workflows (publish and verify). They are enabled at installation.
+A study extension is reference material, not a tool grant, a script runner,
+or permission to perform a step.
+
+Use **Research → study details → Extensions**. Select a scope, inspect a
+document, then select enabled/disabled and Apply. Cancel discards drafts.
+Local Markdown is off until its exact contents are reviewed at workspace
+scope. Disabling a built-in globally excludes it from all studies; workspace
+and task switches can narrow an inherited selection, never broaden it.
+Changes apply to the next reviewed launch, not a running provider session.
+
+Research workspace conventions (not the literature library):
+
+    .agents/skills/paper-check/SKILL.md
+    .agents/workflows/check-evidence.md
+    .agents/tools/ptc_project_brief.json
+
+Skills and workflows are UTF-8 Markdown, one document per entry with an H1
+title. Use lowercase slugs with digits and hyphens. Documents are discovered
+only through the confined workspace lease; symlinks and unsafe types are not
+loaded. No install hook or executable is run by discovery. Per document:
+12 KiB; aggregate discovery: 64 KiB; frozen prompt additions: 22 KiB. An
+over-budget selection fails explicitly rather than silently truncating.
+
+The owner CLI reads from the same storage as the native inspector:
+
+    litshop study extensions <project> --inspect workspace/skills/paper-check
+    litshop study extension-set <project> workspace/skills/paper-check --scope workspace --enabled true --digest <inspected-sha256>
+    litshop study extension-set <project> builtin/skills/author-ptc --scope global --enabled false --digest <inspected-sha256>
+    litshop study extensions <project> --task <task-id>
+
+Selection and reviewed copies live in a device SQLite database. Editing or
+removing a source document does not change a running session. A new session omits a missing or changed workspace resource. Review
+the changed file before replacing its pinned version. A new coordinator
+session and named-role child attempt seal the selected text into the launch
+review and prompt fingerprint. This does not claim to modify an already-open
+ACP provider session or to grant native tools. PTC definitions are loaded by
+the separate PTC registry, not parsed or executed from Markdown.

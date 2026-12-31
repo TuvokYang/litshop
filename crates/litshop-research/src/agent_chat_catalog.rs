@@ -61,7 +61,7 @@ fn encode(record: &ChatRecord) -> Result<Vec<u8>> {
     valid_body(&record.body)?;
     Ok(serde_json::to_vec(&record)?)
 }
-fn regular(path:&Path) -> Result<()> {
+pub(crate) fn regular(path:&Path) -> Result<()> {
     match fs::symlink_metadata(path) {
         Ok(m) => {
             ensure!(m.is_file() && !m.file_type().is_symlink(), "Refusing a linked or non-file chat catalog");
