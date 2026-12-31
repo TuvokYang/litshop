@@ -31,16 +31,19 @@ test('actual coordinator history statistics distinguish observed subsets and nev
 });
 test('production shared header renderer has separate compact operation row and truthful readonly actions',()=>{
  const previous=globalThis.document;
- class N{constructor(tag){this.tagName=tag;this.children=[];this.attributes={};this.dataset={};this.style={};this.ownerDocument=globalThis.document}append(...x){this.children.push(...x)}prepend(...x){this.children.unshift(...x)}replaceChildren(...x){this.children=x}addEventListener(){}getAttribute(k){return this.attributes[k]??null}setAttribute(k,v){this.attributes[k]=v}}
+ class N{constructor(tag){this.tagName=tag;this.children=[];this.attributes={};this.dataset={};this.style={};this.ownerDocument=globalThis.document}append(...x){this.children.push(...x)}prepend(...x){this.children.unshift(...x)}replaceChildren(...x){this.children=x}showModal(){assert.equal(this.tagName,"dialog");this.open=true}close(){this.open=false}remove(){}focus(){this.focused=true}addEventListener(){}getAttribute(k){return this.attributes[k]??null}setAttribute(k,v){this.attributes[k]=v}}
  globalThis.document={createElement:tag=>new N(tag),createElementNS:(_ns,tag)=>new N(tag),defaultView:{navigator:{clipboard:{writeText:async()=>{}}}}};
- try{const ctx=Object.create(ResearchView.prototype);ctx.headerExpanded=true;ctx.headerStatsExpanded=false;ctx.iconBase=new URL('https://fixture.invalid/icons/');ctx.coordinatorHistory={availability:'available',totalTurns:1,hasMore:false,turns:[{startedMs:1,endedMs:10,metrics:{write:40,observedModelCalls:1}}]};ctx.render=()=>{};
+ try{const ctx=Object.create(ResearchView.prototype);ctx.headerExpanded=true;ctx.root=new N('main');ctx.iconBase=new URL('https://fixture.invalid/icons/');ctx.coordinatorHistory={availability:'available',totalTurns:1,hasMore:false,turns:[{startedMs:1,endedMs:10,metrics:{write:40,observedModelCalls:1}}]};ctx.render=()=>{};
  const {head}=ctx.taskHeader(coordinator,main.main.todoCounts,main.main.summary,main);
  const toolbar=head.children[0],title=head.children.find(x=>x.className==='task-title'),summary=head.children.find(x=>x.className==='summary-overview'),disclosure=head.children.find(x=>x.className==='task-progress-disclosure');
  assert.equal(toolbar.className,'task-header-tools');assert.deepEqual(toolbar.children.slice(0,4).map(x=>x.children[0].src.split('/').at(-1)),['chevron-down.svg','copy.svg','refresh.svg','trash.svg']);
  assert.equal(toolbar.children[1].disabled,false);assert.equal(toolbar.children[2].disabled,true);assert.equal(toolbar.children[3].disabled,true);
  const stats=toolbar.children.at(-1);assert.notEqual(stats.disabled,true);assert.equal(stats.children[0].src.split('/').at(-1),'chart.svg');
  assert.equal(title.children[0].src.split('/').at(-1),'agent-coordinator.svg');assert.equal(title.children[1].textContent,'实证协调');assert.equal(summary.textContent,'实际规划与委派');assert.equal(disclosure.children[0].attributes['aria-expanded'],'false');
- stats.onclick();const open=ctx.taskHeader(coordinator,main.main.todoCounts,main.main.summary,main).head;assert(open.children.some(x=>x.className==='api-statistics'));assert.equal(ctx.overlay,undefined);
+ ctx.root.querySelector=()=>stats;
+ assert.equal(stats.attributes['aria-haspopup'],'dialog');stats.onclick();const dialog=ctx.root.children[0];assert.equal(dialog.className,'api-statistics');assert.equal(dialog.tagName,'dialog');assert.equal(dialog.open,true);assert.equal(dialog.attributes['aria-modal'],'true');assert.equal(stats.attributes['aria-expanded'],'true');assert(!head.children.includes(dialog));
+ stats.onclick();assert.equal(ctx.root.children.length,1);
+ ctx.closeStatistics(true);assert.equal(dialog.open,false);assert.equal(stats.attributes['aria-expanded'],'false');assert.equal(stats.focused,true);
  ctx.headerExpanded=false;const collapsed=ctx.taskHeader(coordinator,main.main.todoCounts,main.main.summary,main).head;assert(!collapsed.children.some(x=>x.className==='summary-overview'));assert(collapsed.children.some(x=>x.className==='task-title'));assert(collapsed.children.some(x=>x.className==='task-progress-disclosure'));
  const empty=ctx.taskHeader({...child,progress:{selection:'project'}}).head.children[0];assert.equal(empty.children[1].disabled,true);assert.notEqual(empty.children.at(-1).disabled,true);assert.equal(empty.children.at(-1).children[1].textContent,'输入:—  输出:—  缓存:—  RPM:—  TPM:—  金额:—');
  }finally{if(previous===undefined)delete globalThis.document;else globalThis.document=previous}
