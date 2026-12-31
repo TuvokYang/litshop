@@ -13,6 +13,7 @@
 #include <map>
 #include <optional>
 #include <set>
+#include <sstream>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -158,6 +159,15 @@ public:
             O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC), "open fresh directory")));
         require(sub.device_ == device_, "cross-device directory");
         return sub;
+    }
+    Root reopen_child(const Path& name) const {
+        auto p = parent(name);
+        return Root(Fd(checked(::openat(p.dir.get(), p.name.c_str(),
+            O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC), "reopen fixture directory")));
+    }
+    std::pair<dev_t, ino_t> identity() const {
+        auto s = stat_fd(fd_);
+        return {s.st_dev, s.st_ino};
     }
     std::optional<Fd> open(const Path& name, bool write = false) const {
         auto p = parent(name);
@@ -350,7 +360,7 @@ public:
 };
 using VersionId = U64;
 using VersionRef = std::optional<VersionId>;
-struct Version { Metadata metadata; };
+struct Version { Metadata metadata; Stamp sealed; };
 class Versions {
     Root root_;
     Copier& copy_;
@@ -369,22 +379,28 @@ public:
         checked(::fchmod(out.get(), 0400), "seal version");
         checked(::fsync(out.get()), "fsync version");
         root_.flush_parent(name(id));
-        entries_.emplace(id, Version{m});
+        entries_.emplace(id, Version{m, stamp(out)});
         return id;
     }
+    Fd open_verified(VersionId id) const {
+        const auto& v = entries_.at(id);
+        auto f = root_.open(name(id));
+        require(f.has_value() && stamp(*f) == v.sealed, "sealed lower version drift");
+        return std::move(*f);
+    }
+    Metadata describe(VersionId id) const { return entries_.at(id).metadata; }
     bool equal(VersionRef id, const std::optional<Fd>& file) const {
         if (!id) return !file;
         if (!file) return false;
         const auto& m = entries_.at(*id).metadata;
         if (!(metadata(*file) == m)) return false;
-        auto archived = root_.open(name(*id));
-        return archived && bytes_equal(*archived, *file);
+        auto archived = open_verified(*id);
+        return bytes_equal(archived, *file);
     }
     void materialize(VersionId id, const Root& target, const Path& path) {
-        auto source = root_.open(name(id));
-        require(source.has_value(), "version missing");
+        auto source = open_verified(id);
         auto out = target.create(path);
-        copy_.duplicate(*source, out);
+        copy_.duplicate(source, out);
         apply_metadata(out, entries_.at(id).metadata);
         checked(::fsync(out.get()), "fsync materialized version");
         target.flush_parent(path);
@@ -403,11 +419,134 @@ struct Head {
 };
 struct Delta { Path path; VersionRef before, after; };
 enum class Intent { Typed, ExecNet };
-struct View {
-    Root tree;
+// The view exposes typed logical operations, NOT ordinary filesystem paths.
+// Internal upper names never depend on model or workspace paths.
+struct ViewStats { U64 opens{}, baseline_checks{}, copyups{}, copyup_bytes{}, lower_reads{}; };
+struct Slot {
+    enum class Kind { Absent, Lower, Upper } kind = Kind::Absent;
+    VersionId version{};
+    Path blob;
+    static Slot lower(VersionId id) { return {Kind::Lower, id, {}}; }
+    static Slot upper(Path name) { return {Kind::Upper, 0, std::move(name)}; }
+};
+class View {
+    Root upper_;
+    Path directory_;
+    Versions* versions_;
+    ViewStats* stats_;
+    U64 next_blob_ = 0;
+    std::map<Path, Slot> overlay_; // tombstones + refs + new/modified bytes
+    friend class Engine;
+    Slot resolve(const Path& p) const {
+        require(versions_ != nullptr, "view is closed");
+        static_cast<void>(components(p));
+        if (auto it = overlay_.find(p); it != overlay_.end()) return it->second;
+        if (auto it = expected.find(p); it != expected.end() && it->second.version)
+            return Slot::lower(*it->second.version);
+        return {};
+    }
+    Fd upper_file(const Slot& slot) const {
+        require(slot.kind == Slot::Kind::Upper, "not upper");
+        auto file = upper_.open(slot.blob);
+        require(file.has_value(), "upper blob missing");
+        return std::move(*file);
+    }
+    Fd open_slot(const Slot& slot) const {
+        if (slot.kind == Slot::Kind::Lower) return versions_->open_verified(slot.version);
+        return upper_file(slot);
+    }
+    Path blob_name() { return "upper-" + std::to_string(++next_blob_); }
+    Slot copy_up(const Path& path) {
+        auto s = resolve(path);
+        require(s.kind != Slot::Kind::Absent, "replace target missing");
+        if (s.kind == Slot::Kind::Upper) {
+            static_cast<void>(upper_file(s));
+            return s;
+        }
+        auto blob = blob_name();
+        versions_->materialize(s.version, upper_, blob);
+        ++stats_->copyups;
+        stats_->copyup_bytes += versions_->describe(s.version).size;
+        auto result = Slot::upper(blob);
+        overlay_[path] = result;
+        return result;
+    }
+public:
     U64 base;
     Intent intent;
     std::map<Path, Head> expected;
+    View(Root upper, Path name, Versions& versions, ViewStats& stats, U64 generation,
+         Intent mode, std::map<Path, Head> baseline)
+        : upper_(std::move(upper)), directory_(std::move(name)), versions_(&versions),
+          stats_(&stats), base(generation), intent(mode), expected(std::move(baseline)) {}
+    bool exists(const Path& path) const {
+        auto s = resolve(path);
+        if (s.kind == Slot::Kind::Absent) return false;
+        static_cast<void>(open_slot(s));
+        return true;
+    }
+    std::string read(const Path& path) const {
+        auto s = resolve(path);
+        require(s.kind != Slot::Kind::Absent, "logical read missing");
+        if (s.kind == Slot::Kind::Lower) ++stats_->lower_reads;
+        auto f = open_slot(s);
+        auto before = stamp(f);
+        std::string data(static_cast<std::size_t>(metadata(f).size), '\0');
+        require(read_at(f, data.data(), data.size(), 0) == data.size() && stamp(f) == before,
+                "short or changing logical read");
+        return data;
+    }
+    Metadata describe(const Path& path) const {
+        auto s = resolve(path);
+        require(s.kind != Slot::Kind::Absent, "logical metadata missing");
+        auto fd = open_slot(s);
+        return s.kind == Slot::Kind::Lower ? versions_->describe(s.version) : metadata(fd);
+    }
+    void replace(const Path& path, std::string_view data) {
+        require(data.size() <= FILE_LIMIT, "replacement exceeds fixture limit");
+        auto s = copy_up(path);
+        overwrite(upper_, s.blob, data);
+    }
+    void create(const Path& path, std::string_view data) {
+        require(resolve(path).kind == Slot::Kind::Absent && data.size() <= FILE_LIMIT,
+                "logical create collision or size limit");
+        auto blob = blob_name();
+        write_new(upper_, blob, data);
+        overlay_[path] = Slot::upper(blob);
+    }
+    void erase(const Path& path) {
+        require(exists(path), "logical delete missing");
+        overlay_[path] = {};
+    }
+    void rename(const Path& from, const Path& to) {
+        require(from != to && exists(from), "logical rename source missing or self");
+        static_cast<void>(exists(to)); // reject invalid target; absence is legal
+        auto s = resolve(from);
+        overlay_[to] = s; // immutable ref or existing upper; no data copy
+        overlay_[from] = {};
+    }
+    std::size_t overlay_rows() const { return overlay_.size(); }
+    std::size_t baseline_rows() const { return expected.size(); }
+    void fixture_bad_link(const Path& path, const Path& target, bool hard) {
+        auto s = copy_up(path);
+        auto t = copy_up(target);
+        upper_.erase(s.blob);
+        if (hard) upper_.fixture_hardlink(s.blob, t.blob);
+        else upper_.fixture_symlink(s.blob, t.blob);
+    }
+};
+// The persisted manifest supports verified close/reopen during this Engine
+// lifetime only. The original transaction journal is not yet durable;
+// accepting an old checkpoint into a new Engine would be unsafe.
+struct SavedView {
+    Path directory;
+    std::pair<dev_t, ino_t> root_identity;
+    U64 base, next_blob;
+    Intent intent;
+    std::map<Path, Head> expected;
+    std::map<Path, Slot> overlay;
+    std::map<Path, Stamp> upper_stamps;
+    std::string manifest;
 };
 struct Pending {
     U64 base;
@@ -433,6 +572,7 @@ class Engine {
     Root views_;
     Versions versions_;
     Copier& copy_;
+    ViewStats view_stats_;
     std::map<Path, Head> heads_;
     std::map<U64, Operation> originals_;
     std::vector<Event> events_;
@@ -441,6 +581,13 @@ class Engine {
     std::optional<Stamp> current(const Path& path) const {
         auto f = live_.open(path);
         return f ? std::optional<Stamp>(stamp(*f)) : std::nullopt;
+    }
+    bool stamp_still(const Path& path, const Head& known) const {
+        try {
+            if (known.live != current(path)) return false;
+            if (known.version) static_cast<void>(versions_.open_verified(*known.version));
+            return true;
+        } catch (const std::exception&) { return false; }
     }
     bool still(const Path& path, VersionRef expected) const {
         try {
@@ -533,46 +680,136 @@ public:
     U64 version_count() const { return versions_.count(); }
     U64 history_bytes() const { return versions_.bytes(); }
     const std::vector<Event>& events() const { return events_; }
+    const ViewStats& view_stats() const { return view_stats_; }
     View begin(Intent intent) {
         require(!recovery_required_, "recovery required");
-        for (const auto& [path, head] : heads_)
-            require(still(path, head.version), "protected base changed externally");
-        auto tree = views_.child("view-" + std::to_string(++next_view_));
-        for (const auto& [path, head] : heads_)
-            if (head.version) versions_.materialize(*head.version, tree, path);
-        return {std::move(tree), generation_, intent, heads_};
+        for (const auto& [path, head] : heads_) {
+            ++view_stats_.baseline_checks;
+            require(stamp_still(path, head), "protected base changed externally");
+        }
+        Path name = "view-" + std::to_string(++next_view_);
+        auto tree = views_.child(name);
+        ++view_stats_.opens;
+        return View(std::move(tree), name, versions_, view_stats_, generation_, intent, heads_);
+    }
+    SavedView save(View&& view) {
+        require(view.versions_ == &versions_ && view.base == generation_ && !recovery_required_,
+                "checkpoint base no longer current");
+        SavedView saved{view.directory_, view.upper_.identity(), view.base, view.next_blob_,
+                        view.intent, view.expected, view.overlay_, {}, {}};
+        // Canonical bytes written to the private view. No model-supplied
+        // filenames or parser. The in-process trusted receipt holds the
+        // exact descriptor and stamps; writing it does not commit deltas.
+        std::ostringstream manifest;
+        manifest << "wte-view-v1 " << saved.base << ' ' << saved.next_blob << ' '
+                 << static_cast<int>(saved.intent) << '\n';
+        auto emit_stamp = [&](const Stamp& value) {
+            manifest << ' ' << value.dev << ' ' << value.ino << ' ' << value.mode << ' ' << value.size
+                     << ' ' << value.modified.tv_sec << ' ' << value.modified.tv_nsec
+                     << ' ' << value.changed.tv_sec << ' ' << value.changed.tv_nsec;
+        };
+        for (const auto& [path, head] : saved.expected) {
+            require(stamp_still(path, head), "checkpoint observed external mutation");
+            manifest << "base " << path << ' ' << head.version.value_or(0);
+            if (head.live) emit_stamp(*head.live);
+            manifest << '\n';
+        }
+        for (const auto& [path, slot] : saved.overlay) {
+            manifest << "overlay " << path << ' ' << static_cast<int>(slot.kind) << ' ' << slot.version;
+            if (slot.kind == Slot::Kind::Upper) {
+                auto fd = view.upper_file(slot);
+                auto value = stamp(fd);
+                saved.upper_stamps.emplace(slot.blob, value);
+                manifest << ' ' << slot.blob;
+                emit_stamp(value);
+            } else if (slot.kind == Slot::Kind::Lower) {
+                static_cast<void>(versions_.open_verified(slot.version));
+            }
+            manifest << '\n';
+        }
+        saved.manifest = manifest.str();
+        write_new(view.upper_, "checkpoint", saved.manifest);
+        // Move the root FD out of the caller; the caller cannot continue
+        // changing a saved view. A reopen creates a new checked FD.
+        Root closed = std::move(view.upper_);
+        static_cast<void>(closed);
+        view.versions_ = nullptr;
+        return saved;
+    }
+    View reopen(SavedView&& saved) {
+        require(!recovery_required_ && saved.base == generation_, "stale saved view generation");
+        auto tree = views_.reopen_child(saved.directory);
+        require(tree.identity() == saved.root_identity
+            && read_text(tree, "checkpoint") == saved.manifest, "saved view identity/manifest changed");
+        for (const auto& [path, head] : saved.expected)
+            require(stamp_still(path, head), "saved view lower changed");
+        for (const auto& [blob, value] : saved.upper_stamps) {
+            auto fd = tree.open(blob);
+            require(fd && stamp(*fd) == value, "saved upper changed");
+        }
+        for (const auto& [path, slot] : saved.overlay) {
+            static_cast<void>(path);
+            if (slot.kind == Slot::Kind::Lower)
+                static_cast<void>(versions_.open_verified(slot.version));
+        }
+        tree.erase("checkpoint"); // consume the checkpoint only after validation
+        View result(std::move(tree), saved.directory, versions_, view_stats_, saved.base,
+                    saved.intent, std::move(saved.expected));
+        result.overlay_ = std::move(saved.overlay);
+        result.next_blob_ = saved.next_blob;
+        return result;
+    }
+    void fixture_corrupt_saved_upper(const SavedView& saved) {
+        auto tree = views_.reopen_child(saved.directory);
+        require(tree.identity() == saved.root_identity && !saved.upper_stamps.empty(),
+                "test needs an own known saved upper");
+        overwrite(tree, saved.upper_stamps.begin()->first, "simulated upper drift");
     }
     Pending seal(View& view, const std::vector<Path>& explicit_creates = {}) {
+        require(view.versions_ == &versions_, "inactive or unrelated view");
         require(explicit_creates.empty() || view.intent == Intent::Typed, "exec output cannot become typed create");
         Pending result{view.base, view.intent, {}};
-        // Known existing protected state only. A simulated exec's ordinary
-        // new products never enter the version store or undo/redo. Validate
-        // every candidate before retaining new versions and pin the open fds.
-        struct Candidate { Path path; VersionRef before; std::optional<Fd> after; };
+        if (view.base != generation_ || recovery_required_) return result; // do not retain stale post images
+        // Inspect only dirty logical names. Retain known protected files
+        // and explicitly typed creates; new ordinary outputs remain upper
+        // data but are never captured by the reversible history.
+        struct Candidate { Path path; VersionRef before, lower_after; std::optional<Fd> upper_after; };
         std::vector<Candidate> candidates;
-        for (const auto& [path, head] : view.expected) {
-            if (!head.version) continue;
-            auto now = view.tree.open(path);
-            if (versions_.equal(head.version, now)) continue;
-            candidates.push_back({path, head.version, std::move(now)});
-        }
-        std::set<Path> seen;
+        std::set<Path> explicit_names;
         for (const auto& path : explicit_creates) {
             auto old = view.expected.find(path);
-            require(seen.insert(path).second && (old == view.expected.end() || !old->second.version),
-                    "explicit create must be absent at base");
-            auto now = view.tree.open(path);
-            require(now.has_value(), "explicit create missing");
-            candidates.push_back({path, std::nullopt, std::move(now)});
+            require(explicit_names.insert(path).second
+                && (old == view.expected.end() || !old->second.version)
+                && view.exists(path), "explicit create must be absent at base and present in upper");
+        }
+        for (const auto& [path, slot] : view.overlay_) {
+            auto it = view.expected.find(path);
+            VersionRef before = it == view.expected.end() ? std::nullopt : it->second.version;
+            if (!before && !explicit_names.contains(path)) continue;
+            if (slot.kind == Slot::Kind::Absent) {
+                if (before) candidates.push_back({path,before,std::nullopt,std::nullopt});
+            } else if (slot.kind == Slot::Kind::Lower) {
+                auto after = versions_.open_verified(slot.version);
+                bool same = before == slot.version;
+                if (!same && before && versions_.describe(*before) == versions_.describe(slot.version)) {
+                    auto prior = versions_.open_verified(*before);
+                    same = bytes_equal(prior, after);
+                }
+                if (!same) candidates.push_back({path,before,slot.version,std::nullopt});
+            } else {
+                std::optional<Fd> now(view.upper_file(slot));
+                if (!versions_.equal(before, now))
+                    candidates.push_back({path,before,std::nullopt,std::move(now)});
+            }
         }
         for (const auto& c : candidates)
-            result.changes.push_back({c.path,c.before,c.after ? VersionRef(versions_.capture(*c.after)) : std::nullopt});
+            result.changes.push_back({c.path,c.before,c.upper_after ? VersionRef(versions_.capture(*c.upper_after)) : c.lower_after});
         return result;
     }
     std::optional<U64> commit(Pending&& p, std::string_view actor) {
         U64 id = ++next_operation_;
+        if (p.base != generation_ || recovery_required_) { event(id, actor, "operation", "conflict"); return std::nullopt; }
         if (p.changes.empty()) { event(id, actor, "checkpoint", "conversation_only"); return std::nullopt; }
-        if (p.base != generation_) { event(id, actor, "operation", "conflict"); return std::nullopt; }
         if (!apply(id, p.changes, actor, "operation")) return std::nullopt;
         originals_.emplace(id, Operation{id, p.intent, generation_, std::move(p.changes)});
         return id;
@@ -601,11 +838,13 @@ public:
     }
     void ordinary_output(const View& view, const Path& name) {
         require(!heads_.contains(name) && !live_.open(name), "ordinary output cannot overwrite protected/live file");
-        auto source = view.tree.open(name);
-        require(source.has_value(), "ordinary output missing");
+        require(view.versions_ == &versions_, "inactive view");
+        auto slot = view.resolve(name);
+        require(slot.kind == Slot::Kind::Upper, "ordinary upper output missing");
+        auto source = view.upper_file(slot);
         auto target = live_.create(name);
-        copy_.duplicate(*source, target);
-        apply_metadata(target, metadata(*source));
+        copy_.duplicate(source, target);
+        apply_metadata(target, metadata(source));
         checked(::fsync(target.get()), "fsync ordinary output");
         live_.flush_parent(name);
         // No version, operation, protected generation, or undo side effect.
@@ -623,7 +862,7 @@ void run(bool force_copy) {
     auto views = root.child("views");
     auto versions = root.child("versions");
     Copier copier(force_copy);
-    const std::vector<Path> paths{
+    std::vector<Path> paths{
         "input.txt", "source.txt", "target.txt", "notes.txt", "execstate.txt", ".venv/dep.bin"
     };
     write_new(live, "input.txt", "old input");
@@ -641,31 +880,51 @@ void run(bool force_copy) {
         apply_metadata(*f, m);
         checked(::fsync(f->get()), "fsync dependency metadata");
     }
+    // 64 untouched dependencies; these are created and sealed ONCE.
+    // Opening views must not repeatedly materialize or scan payload bytes.
+    const std::string small_dep(256 * 1024, 'd');
+    for (unsigned i = 0; i < 64; ++i) {
+        Path p = "node_modules/pkg-" + std::to_string(i) + ".bin";
+        write_new(live, p, small_dep);
+        paths.push_back(p);
+    }
     auto original_dependency = metadata(*live.open(".venv/dep.bin"));
     Engine engine(std::move(live), std::move(views), std::move(versions), copier, paths);
     require(engine.version_count() == paths.size(), "baseline must contain only protected files");
 
-    // Twin independent private writable views of the same base.
+    // Opening twin logical views copies no data, even on ext4 fallback.
+    const auto before_views = copier.stats.logical_bytes;
     auto a = engine.begin(Intent::Typed);
     auto stale = engine.begin(Intent::Typed);
-    auto old_live = stamp(*engine.live().open(".venv/dep.bin"));
-    auto a_stamp = stamp(*a.tree.open(".venv/dep.bin"));
-    auto stale_stamp = stamp(*stale.tree.open(".venv/dep.bin"));
-    require(old_live.ino != a_stamp.ino && old_live.ino != stale_stamp.ino
-        && a_stamp.ino != stale_stamp.ino, "views must have different inodes");
+    require(copier.stats.logical_bytes == before_views && a.overlay_rows() == 0
+        && stale.overlay_rows() == 0, "begin eagerly copied lower files");
+    require(a.read(".venv/dep.bin") == binary && stale.read(".venv/dep.bin") == binary,
+        "logical lower read differs");
     auto edited_binary = binary;
     edited_binary[4096] ^= 0x7f;
-    overwrite(a.tree, ".venv/dep.bin", edited_binary);
-    a.tree.rename_file("source.txt", "target.txt"); // typed overwrite, both before-images
-    a.tree.erase("input.txt");
-    write_new(a.tree, "explicit.txt", "explicitly created by a typed operation");
-    require(read_text(stale.tree, ".venv/dep.bin") == binary
+    a.replace(".venv/dep.bin", edited_binary);
+    auto after_copyup = copier.stats.logical_bytes;
+    a.rename("source.txt", "target.txt"); // typed rename aliases lower version
+    a.erase("input.txt"); // tombstone
+    a.create("explicit.txt", "explicitly created by a typed operation");
+    require(copier.stats.logical_bytes == after_copyup && after_copyup-before_views == binary.size(),
+        "rename/delete/create unexpectedly materialized lower");
+    require(stale.read(".venv/dep.bin") == binary && stale.read("target.txt") == "original target"
         && read_text(engine.live(), ".venv/dep.bin") == binary,
-        "private view must not mutate sibling or live base");
+        "upper must not mutate sibling or live base");
+    auto pending_close = engine.begin(Intent::Typed);
+    pending_close.replace("notes.txt", "old paused edit");
+    const auto paused_checkpoint = engine.save(std::move(pending_close));
+    const auto checkpoint = engine.save(std::move(a));
+    const auto checkpoint_bytes = checkpoint.manifest.size();
+    auto reopened = engine.reopen(SavedView(checkpoint));
+    require(reopened.read(".venv/dep.bin") == edited_binary && reopened.read("target.txt") == "original source"
+        && !reopened.exists("input.txt") && reopened.exists("explicit.txt"),
+        "verified reopened view lost overlay");
     const auto pre_a_count = engine.version_count();
-    auto sealed = engine.seal(a, {"explicit.txt"});
+    auto sealed = engine.seal(reopened, {"explicit.txt"});
     require(sealed.changes.size() == 5, "typed operation must include delete, source+overwritten target, dependency and explicit create");
-    require(engine.version_count() == pre_a_count + 3, "only three new post images");
+    require(engine.version_count() == pre_a_count + 2, "lower rename must reuse version; two new post images");
     auto op_a = engine.commit(std::move(sealed), "executor-A");
     require(op_a.has_value(), "typed commit failed");
     require(!engine.live().open("input.txt") && !engine.live().open("source.txt")
@@ -673,15 +932,36 @@ void run(bool force_copy) {
         && read_text(engine.live(), ".venv/dep.bin") == edited_binary
         && read_text(engine.live(), "explicit.txt") == "explicitly created by a typed operation",
         "typed commit post images");
+    bool stale_checkpoint = false;
+    try { static_cast<void>(engine.reopen(SavedView(checkpoint))); }
+    catch (const std::exception&) { stale_checkpoint = true; }
+    require(stale_checkpoint, "committed checkpoint replay accepted");
+    stale_checkpoint = false;
+    try { static_cast<void>(engine.reopen(SavedView(paused_checkpoint))); }
+    catch (const std::exception&) { stale_checkpoint = true; }
+    require(stale_checkpoint && read_text(engine.live(), "notes.txt") == "notes baseline",
+            "unconsumed stale checkpoint resurrected previous generation");
+    auto damaged = engine.begin(Intent::Typed);
+    damaged.replace("notes.txt", "pending local edit");
+    auto damage_checkpoint = engine.save(std::move(damaged));
+    engine.fixture_corrupt_saved_upper(damage_checkpoint);
+    bool drift_rejected = false;
+    try { static_cast<void>(engine.reopen(std::move(damage_checkpoint))); }
+    catch (const std::exception&) { drift_rejected = true; }
+    require(drift_rejected && read_text(engine.live(), "notes.txt") == "notes baseline",
+            "changed saved upper accepted");
+
     auto changed_dependency = metadata(*engine.live().open(".venv/dep.bin"));
 
     // A view captured before another actor's commit cannot overwrite the
     // new generation, even if the privately modified path is disjoint.
-    overwrite(stale.tree, "notes.txt", "stale attempted change");
-    require(!engine.commit(engine.seal(stale), "executor-stale"), "stale base must conflict");
+    stale.replace("notes.txt", "stale attempted change");
+    auto before_stale_versions = engine.version_count();
+    require(!engine.commit(engine.seal(stale), "executor-stale")
+        && engine.version_count() == before_stale_versions, "stale base must conflict without retained post-image");
     require(read_text(engine.live(), "notes.txt") == "notes baseline", "conflict changed live file");
     auto b = engine.begin(Intent::Typed);
-    overwrite(b.tree, "notes.txt", "independent committed notes");
+    b.replace("notes.txt", "independent committed notes");
     require(engine.commit(engine.seal(b), "executor-B").has_value(), "independent typed change");
 
     const auto before_undo = engine.version_count();
@@ -711,8 +991,8 @@ void run(bool force_copy) {
     unsigned executions = 0;
     auto simulated_exec = [&](View& view) {
         ++executions;
-        overwrite(view.tree, "execstate.txt", "updated existing state");
-        write_new(view.tree, "generated.bin", binary);
+        view.replace("execstate.txt", "updated existing state");
+        view.create("generated.bin", binary);
     };
     auto execution = engine.begin(Intent::ExecNet);
     simulated_exec(execution);
@@ -734,7 +1014,7 @@ void run(bool force_copy) {
         && read_text(engine.live(), "generated.bin") == binary, "redo reran producer or altered output");
 
     auto no_change = engine.begin(Intent::ExecNet);
-    write_new(no_change.tree, "only-output.txt", "ordinary output");
+    no_change.create("only-output.txt", "ordinary output");
     auto prior_versions = engine.version_count();
     auto prior_bytes = engine.history_bytes();
     auto prior_gen = engine.generation();
@@ -752,14 +1032,14 @@ void run(bool force_copy) {
     // Unknown-read-set exec cannot be undone across newer generation
     // without a separate reviewed dependency protocol.
     auto later = engine.begin(Intent::Typed);
-    overwrite(later.tree, "notes.txt", "branch generation");
+    later.replace("notes.txt", "branch generation");
     require(engine.commit(engine.seal(later), "executor-D").has_value(), "later typed action");
     require(!engine.undo(*exec_id, "owner"), "strict exec undo must conflict on unknown cross-generation dependency");
 
     // An undo followed by a new branch cannot blindly redo old history.
     require(engine.undo(*op_a, "owner"), "second typed undo");
     auto branch = engine.begin(Intent::Typed);
-    overwrite(branch.tree, "notes.txt", "another branch");
+    branch.replace("notes.txt", "another branch");
     require(engine.commit(engine.seal(branch), "executor-E").has_value(), "branch commit");
     require(!engine.redo(*op_a, "owner")
         && read_text(engine.live(), "target.txt") == "original target", "stale redo resurrected old branch");
@@ -767,16 +1047,14 @@ void run(bool force_copy) {
     // Safe regular-file policy rejects actual symlink/hardlink entries in a
     // private view; never follow or copy the pointed-to file.
     auto bad_link = engine.begin(Intent::ExecNet);
-    bad_link.tree.erase("source.txt");
-    bad_link.tree.fixture_symlink("source.txt", "target.txt");
+    bad_link.fixture_bad_link("source.txt", "target.txt", false);
     auto link_baseline=engine.version_count();
     bool rejected = false;
     try { static_cast<void>(engine.seal(bad_link)); } catch (const std::exception&) { rejected = true; }
     require(rejected && read_text(engine.live(), "source.txt") == "original source"
         && engine.version_count()==link_baseline, "symlink not rejected before retaining versions");
     auto bad_hardlink = engine.begin(Intent::ExecNet);
-    bad_hardlink.tree.erase("source.txt");
-    bad_hardlink.tree.fixture_hardlink("source.txt", "target.txt");
+    bad_hardlink.fixture_bad_link("source.txt", "target.txt", true);
     rejected = false;
     try { static_cast<void>(engine.seal(bad_hardlink)); } catch (const std::exception&) { rejected = true; }
     require(rejected && read_text(engine.live(), "source.txt") == "original source", "hardlink not rejected");
@@ -787,19 +1065,37 @@ void run(bool force_copy) {
     // External mutation between preview and apply: compare every before
     // image before the first write, and leave all competing bytes alone.
     auto conflict = engine.begin(Intent::Typed);
-    overwrite(conflict.tree, "source.txt", "AI wanted source");
-    overwrite(conflict.tree, "notes.txt", "AI wanted notes");
+    conflict.replace("source.txt", "AI wanted source");
+    conflict.replace("notes.txt", "AI wanted notes");
     auto conflict_pending = engine.seal(conflict);
+    auto lower_drift = engine.begin(Intent::Typed);
+    const auto lower_drift_saved = engine.save(std::move(lower_drift));
     overwrite(engine.live(), "notes.txt", "competing editor");
+    bool lower_drift_rejected = false;
+    try { static_cast<void>(engine.reopen(SavedView(lower_drift_saved))); }
+    catch (const std::exception&) { lower_drift_rejected = true; }
+    require(lower_drift_rejected, "saved view accepted changed live lower despite equal generation");
     require(!engine.commit(std::move(conflict_pending), "executor-F")
         && read_text(engine.live(), "notes.txt") == "competing editor"
         && read_text(engine.live(), "source.txt") == "original source",
         "multi-path conflict partly published or overwrote editor");
 
+    require(read_text(engine.live(), "node_modules/pkg-0.bin") == small_dep
+        && read_text(engine.live(), "node_modules/pkg-63.bin") == small_dep,
+        "untouched dependency tree changed");
+    // A view checkpoint occupies only bounded manifest metadata
+    // (lower and upper identity receipts) not another dependency tree.
+    std::cout << "view_opens=" << engine.view_stats().opens
+              << " baseline_metadata_checks=" << engine.view_stats().baseline_checks
+              << " copyups=" << engine.view_stats().copyups
+              << " copyup_logical_bytes=" << engine.view_stats().copyup_bytes
+              << " lower_reads=" << engine.view_stats().lower_reads
+              << " untouched_dependency_bytes=" << 64ULL * small_dep.size()
+              << " checkpoint_manifest_bytes=" << checkpoint_bytes << '\n';
     const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - started).count();
     std::cout << "PASS: typed before/after, delete, overwrite rename, dependency view, exact mode/mtime, "
-        "isolation, conflict, undo/redo, excluded ordinary product, conversation-only, link rejection\n"
+        "lazy isolation, checkpoint reopen/drift/replay, conflict, undo/redo, excluded ordinary product, conversation-only, link rejection\n"
         << "filesystem_type=0x" << std::hex << fixture.filesystem_type() << std::dec
         << " forced_copy=" << force_copy << " clone_attempts=" << copier.stats.attempted
         << " reflink_success=" << copier.stats.reflinked << " stream_copies=" << copier.stats.fallback
