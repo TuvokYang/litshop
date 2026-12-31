@@ -341,3 +341,7 @@ Version GC 不遍历正式 worktree、.venv、node_modules、普通结果、其�
 同一真实 SQLite 研究 journal 的可选 Merkle 元数据页验证入口 `./wte_fixture --index-pages-sqlite`（显式已有 SQLite 链接启用）。目前全量独立计算 expected root，仅实际验证 SQLite 页增量插入、完整 journal head CAS、可丢弃缓存异常与原文件事务恢复隔离，详见 [Generation index 研究](GENERATION_INDEX.md)。不是生产索引，也不是冷启动性能优化。
 
 同一 SQLite 派生页 durable pins 与保守 cache-only GC 验证 `./wte_fixture --index-pins-sqlite`；真实测试仅使用新建小夹具、owner 保留的独立 witness 与受控进程 wait/退出，GC 不涉及原版本数据、工作区或普通成果。生产跨 host 持久 pin 证明尚未准入。
+
+Linux OverlayFS/FICLONE、macOS APFS clone/VM、Windows NTFS/ReFS/ProjFS 与卷快照的官方证据和当前准入差异见 [原生增量工作视图平台矩阵](NATIVE_VIEW_PLATFORM_MATRIX.md)。仅只读调研，没有实机挂载或安装。
+
+独立宿主适配与候选 protobuf IPC 合同见 [Host operation adapter](HOST_OPERATION_ADAPTER.md)；`wte_host_adapter_test.cpp` 是无文件 I/O 的纯 transport 合同测试，非实际 Engine 接通或生产 API。原 operation journal 保持唯一权威。

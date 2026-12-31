@@ -1,0 +1,127 @@
+syntax = "proto3";
+package litshop.workspace.research.v1;
+
+// Research-only private Host -> sidecar protocol candidate. Not registered in
+// application.proto, not a model-facing endpoint or permission mechanism.
+// All opaque IDs are exactly 16 bytes, digests exactly 32 bytes; semantic
+// validation, strict known enum checks, scope/path checking, and exact owner
+// review belong to the host and actual privileged port. No raw OS path or
+// shell/command fields. Host-stage slots are existing per-scope private objects.
+message Binding {
+  enum Subject { SUBJECT_UNSPECIFIED = 0; STUDY = 1; INDEPENDENT_CHAT = 2; }
+  Subject subject = 1;
+  bytes workspace_id = 2;
+  bytes subject_id = 3;
+  bytes actor_id = 4;
+  bytes session_id = 5;
+  bytes lease_id = 6;
+  optional bytes task_id = 7;
+  uint64 project_revision = 8;
+  uint64 policy_revision = 9;
+  uint64 writer_epoch = 10;
+}
+message StageBlob { bytes private_slot_id = 1; bytes sha256 = 2; uint64 bytes_count = 3; }
+message TypedFile {
+  enum Action { ACTION_UNSPECIFIED = 0; CREATE = 1; REPLACE = 2; DELETE = 3; }
+  Action action = 1;
+  string relative_path = 2;
+  // Absent means expected missing, never an arbitrary existing file.
+  optional bytes expected_before_sha256 = 3;
+  StageBlob after = 4;  // presence required for CREATE/REPLACE; absent DELETE
+}
+message DependencyRoot { bytes manifest_id = 1; bytes compatibility_digest = 2; bytes closure_digest = 3; }
+message PrivateViewPin {
+  enum Mode { MODE_UNSPECIFIED = 0; TYPED_LOGICAL = 1; NATIVE_READ_ONLY = 2; NATIVE_PRIVATE_MUTABLE = 3; }
+  bytes view_id = 1;
+  bytes base_root_id = 2;
+  uint64 base_generation = 3;
+  DependencyRoot dependency = 4;
+  Mode mode = 5;  // initial contract admits only TYPED_LOGICAL
+}
+message PublishView { PrivateViewPin view = 1; bytes sealed_effect_digest = 2; }
+message Reverse {
+  enum Direction { DIRECTION_UNSPECIFIED = 0; UNDO = 1; REDO = 2; }
+  Direction direction = 1;
+  bytes original_request_id = 2;
+  uint64 original_operation = 3;
+}
+message PrepareRequest {
+  Binding current_binding = 1;
+  bytes request_id = 2; // host-issued idempotency identity stored in same authoritative journal
+  uint64 base_generation = 3; // WTE generation, not project revision
+  oneof intent { TypedFile typed_file = 4; PublishView publish_view = 5; Reverse reverse = 6; }
+}
+message VersionRef { bytes version_id = 1; bytes sha256 = 2; bytes metadata_digest = 3; uint64 bytes_count = 4; }
+message Change {
+  enum FileClass { CLASS_UNSPECIFIED = 0; PROTECTED = 1; DEPENDENCY = 2; LOCKFILE = 3; }
+  string relative_path = 1;
+  VersionRef before = 2; // absence is actual missing side, checked by authority
+  VersionRef after = 3;
+  uint64 before_revision = 4;
+  FileClass file_class = 5;
+}
+message DependencyTransition { DependencyRoot before = 1; DependencyRoot after = 2; }
+message PreparedReview {
+  PrepareRequest request = 1;
+  bytes review_id = 2;
+  bytes exact_review_digest = 3;
+  repeated Change changes = 4;
+  DependencyTransition dependency = 5;
+  bool verified_no_file_effect = 6;
+}
+message ApplyRequest {
+  // ONLY the exact opaque preview key, request identity and owner decision
+  // proof; do not accept new file deltas from apply, or a raw model bool.
+  Binding current_binding = 1;
+  bytes request_id = 2;
+  bytes review_id = 3;
+  bytes exact_review_digest = 4;
+  bytes host_approval_proof = 5;
+  // Host/sidecar monotonic session deadline challenge must be negotiated;
+  // local Instant/clock values are not portable across devices or restarts.
+}
+message Receipt {
+  enum Outcome { OUTCOME_UNSPECIFIED = 0; COMMITTED = 1; NO_FILE_EFFECT = 2; DENIED = 3; CONFLICT = 4; RECOVERY_REQUIRED = 5; TRANSPORT_UNKNOWN = 6; PREPARED_PENDING = 7; }
+  Binding immutable_origin = 1;
+  bytes request_id = 2;
+  Outcome outcome = 3;
+  uint64 base_generation = 4;
+  optional uint64 current_generation = 5;
+  optional uint64 journal_operation = 6;
+  optional uint64 reverses_operation = 7;
+  repeated Change committed_changes = 8;
+  DependencyTransition committed_dependency = 9;
+}
+message InspectRequest { Binding reader_binding = 1; bytes request_id = 2; }
+message InspectResponse { Receipt receipt = 1; } // absence is unknown; not safe to retry a possibly applied request
+message DiscardRequest { Binding current_binding = 1; bytes request_id = 2; bytes review_id = 3; bytes exact_review_digest = 4; }
+message DiscardResponse {} // only unpublished private draft cleanup, no rollback or live deletion
+// Future history projection from the same durable operation/event sequence.
+// Bounded stable page, reader's current scope separately verified. IDs and
+// physical provenance are host-only; owner UI shows actor/task labels, relative
+// paths, timings and truthful status (no model profile/credentials).
+message HistoryRequest {
+  Binding reader_binding = 1;
+  optional uint64 after_event_sequence = 2;
+  optional uint64 through_event_sequence = 3;
+  uint32 limit = 4;
+}
+message HistoryEvent {
+  enum EventKind { EVENT_UNSPECIFIED = 0; PREPARED = 1; COMMITTED = 2; CONVERSATION_ONLY = 3; CONFLICT = 4; DENIED = 5; RECOVERY_REQUIRED = 6; STORAGE_BLOCKED = 7; CANCELLED = 8; }
+  uint64 event_sequence = 1;
+  Receipt operation = 2;
+  EventKind event_kind = 3; // unknown authority event requires explicit versioned mapping
+  uint64 event_time_unix_ms = 4;
+}
+message HistoryPage {
+  repeated HistoryEvent events = 1;
+  uint64 through_event_sequence = 2;
+  optional uint64 next_after_event_sequence = 3;
+}
+service WorkspaceOperationCandidate {
+  rpc Prepare(PrepareRequest) returns (PreparedReview);
+  rpc Apply(ApplyRequest) returns (Receipt);
+  rpc Inspect(InspectRequest) returns (InspectResponse);
+  rpc Discard(DiscardRequest) returns (DiscardResponse);
+  rpc History(HistoryRequest) returns (HistoryPage);
+}
