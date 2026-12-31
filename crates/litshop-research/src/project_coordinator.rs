@@ -90,7 +90,7 @@ impl CoordinatorProjection {
         let m=self.main.as_ref().context("No explicit main Coordinator")?;
         ensure!(m.revision==expected,"Main Coordinator revision changed");Ok(m)
     }
-    fn control(&mut self,expected:u64,source:&CoordinatorControl)->Result<()> {
+    pub(super) fn control(&mut self,expected:u64,source:&CoordinatorControl)->Result<()> {
         let m=self.exact(expected)?;
         ensure!(m.phase==CoordinatorPhase::RecordedActive&&m.actor.as_ref()==Some(&source.actor)
             &&source.turn>0&&valid_id(&source.request_id),"Stale Coordinator actor or control");
@@ -180,11 +180,13 @@ impl Projection {
                 agent.validate()?;
                 ensure!(target_role.project_id==source.actor.project_id&&target_role.project_generation==source.actor.project_generation
                     &&agent.binding.as_ref()==Some(&(target_role.binding_id.clone(),target_role.binding_revision))
-                    &&matches!(target_role.role,StudyAgentRole::Executor|StudyAgentRole::Verifier|StudyAgentRole::Reviewer|StudyAgentRole::Writer)
+                    &&target_role.role.is_delegatable()
                     &&nonblank(&target_role.name,128),"Invalid child role provenance");
                 // Same canonical pending-task insertion and dependency checks.
-                self.apply(seq,&Action::Add{id:id.clone(),spec:spec.clone()},current)?;
-                self.tasks.get_mut(id).expect("inserted child").task.assigned_agent=Some(agent.clone());
+                let mut authored=spec.clone();let config=authored.prompt_config.take();
+                if let Some(config)=&config{config.validate_origin(&source.actor.project_id,source.actor.project_generation,&m.conversation_id,&target_role.binding_id,target_role.binding_revision,Some(target_role.role))?;}
+                self.apply(seq,&Action::Add{id:id.clone(),spec:authored},current)?;
+                let task=&mut self.tasks.get_mut(id).expect("inserted child").task;task.assigned_agent=Some(agent.clone());task.prompt_config=config;
                 self.coordinator.main.as_mut().unwrap().delegations.insert(id.clone(),CoordinatorDelegation{task_id:id.clone(),sequence:seq,origin:source.clone(),target_role:target_role.clone(),created_ms:0});
             },
         }
@@ -316,7 +318,7 @@ impl StudyStore {
     pub fn delegate_main_task(&mut self,project:&StudyProject,snapshot:&ProjectSnapshot,expected:u64,source:CoordinatorControl,
         spec:TaskSpec,binding:&StudyAgentBinding,profile:&AgentProfile,guard:&dyn Fn()->bool)->Result<String>{
         check_scope(project,snapshot,&source.actor)?;
-        ensure!(matches!(binding.role,StudyAgentRole::Executor|StudyAgentRole::Verifier|StudyAgentRole::Reviewer|StudyAgentRole::Writer)
+        ensure!(binding.role.is_delegatable()
             &&!binding.retired&&project.role_routing()?.find(snapshot,&binding.id)==Some(binding)&&binding.profile_id==profile.id&&profile.enabled&&binding.role.allows_profile(profile),"Invalid child role/profile");
         profile.validate()?;
         let id=new_id();let agent=TaskAgentChoice{profile_id:profile.id.clone(),profile_revision:profile.revision,binding:Some((binding.id.clone(),binding.revision))};
@@ -409,7 +411,7 @@ mod tests{
         let m=s.coordinator_progress()?.unwrap();s.append(vec![Action::Coordinator{operation:CoordinatorEvent::TodoStatus{expected:m.revision,source:None,id:todo.clone(),item_revision:m.checklist[&todo].revision,status:crate::study_scheduler::TodoStatus::Invalidated,reason:"取消".into()}}])?;
         let child=new_id();let m=s.coordinator_progress()?.unwrap();
         let target_binding=new_id();
-        let op=CoordinatorEvent::Delegate{target_role:AttemptRoleReceipt{project_id:actor.project_id.clone(),project_generation:1,binding_id:target_binding.clone(),binding_revision:1,role:StudyAgentRole::Executor,name:"Executor".into()},expected:m.revision,source:source(),id:child.clone(),spec:TaskSpec{title:"Validate".into(),prompt:"Check".into(),dependencies:vec![],parent_id:None},agent:TaskAgentChoice{profile_id:"executor".into(),profile_revision:1,binding:Some((target_binding,1))}};
+        let op=CoordinatorEvent::Delegate{target_role:AttemptRoleReceipt{project_id:actor.project_id.clone(),project_generation:1,binding_id:target_binding.clone(),binding_revision:1,role:StudyAgentRole::Executor,name:"Executor".into()},expected:m.revision,source:source(),id:child.clone(),spec:TaskSpec{prompt_config:None, title:"Validate".into(),prompt:"Check".into(),dependencies:vec![],parent_id:None},agent:TaskAgentChoice{profile_id:"executor".into(),profile_revision:1,binding:Some((target_binding,1))}};
         assert!(s.append_guarded(vec![Action::Coordinator{operation:op.clone()}],&||false).is_err());
         s.append(vec![Action::Coordinator{operation:op}])?;
         assert_eq!(s.snapshot()?.tasks.len(),1);assert!(s.dashboard()?.todos.is_empty());drop(s);

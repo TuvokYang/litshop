@@ -1,5 +1,5 @@
 // Presentation/intent contract, not an RPC or a grant. Host is authoritative.
-export type Role='coordinator'|'executor'|'verifier'|'writer'|'reviewer';
+export type Role='coordinator'|'executor'|'verifier'|'writer'|'reviewer'|'researcher';
 export type TodoState='pending'|'running'|'done'|'invalidated'|'failed';
 export type QueueWhen='next_turn'|'after_completion';
 export type PermissionMode='manual'|'scoped_auto'|'reviewer';
@@ -100,7 +100,7 @@ const uint=(v:unknown):v is number=>typeof v==='number'&&Number.isSafeInteger(v)
 const finite=(v:unknown):v is number=>typeof v==='number'&&Number.isFinite(v)&&v>=0;
 const opt=(v:unknown,test:(x:unknown)=>boolean)=>v===undefined||test(v);
 const enums=<T extends string>(choices:readonly T[],v:unknown):v is T=>typeof v==='string'&&(choices as readonly string[]).includes(v);
-const roles=['coordinator','executor','verifier','writer','reviewer'] as const;
+const roles=['coordinator','executor','verifier','writer','reviewer','researcher'] as const;
 const modes=['manual','scoped_auto','reviewer'] as const;
 const operations=['read','edit','delete','execute','external','network'] as const;
 const queueModes=['next_turn','after_completion'] as const;

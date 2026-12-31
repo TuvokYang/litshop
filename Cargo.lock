@@ -3798,7 +3798,7 @@ checksum = "47d9d19d1d6efa0109d2f65ff4c85cddd50bd572e5a00127ab10987290bcefae"
 
 [[package]]
 name = "litshop"
-version = "0.1.0-alpha.52"
+version = "0.1.0-alpha.53"
 dependencies = [
  "anyhow",
  "clap",
@@ -3918,7 +3918,7 @@ dependencies = [
 
 [[package]]
 name = "litshop-gui"
-version = "0.1.0-alpha.52"
+version = "0.1.0-alpha.53"
 dependencies = [
  "anyhow",
  "base64 0.22.1",
@@ -3941,6 +3941,7 @@ dependencies = [
  "litshop-plugins",
  "litshop-publication",
  "litshop-research",
+ "litshop-rpc",
  "litshop-sync",
  "litshop-sync-native",
  "raw-window-handle",

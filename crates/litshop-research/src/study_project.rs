@@ -196,20 +196,46 @@ impl StudyReference {
 /// identifier. It does not grant tools, authorize execution, or store secrets.
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
-pub enum StudyAgentRole { Coordinator, Executor, Verifier, Writer, Reviewer, Custom }
+pub enum StudyAgentRole { Coordinator, Executor, Verifier, Writer, Reviewer, Custom, Researcher }
 impl StudyAgentRole {
-    pub const ALL:[Self;6]=[Self::Coordinator,Self::Executor,Self::Verifier,Self::Writer,Self::Reviewer,Self::Custom];
-    pub const SELECTABLE:[Self;5]=[Self::Coordinator,Self::Executor,Self::Verifier,Self::Writer,Self::Reviewer];
+    pub const ALL:[Self;7]=[Self::Coordinator,Self::Executor,Self::Verifier,Self::Writer,Self::Reviewer,Self::Custom,Self::Researcher];
+    pub const SELECTABLE:[Self;6]=[Self::Coordinator,Self::Executor,Self::Verifier,Self::Writer,Self::Reviewer,Self::Researcher];
     pub fn profile_role(self)->Option<litshop_plugins::agent_profiles::AgentRoleKind>{
         use litshop_plugins::agent_profiles::AgentRoleKind as Kind;
         Some(match self{
             Self::Coordinator=>Kind::Coordinator,Self::Executor=>Kind::Executor,
-            Self::Verifier=>Kind::Verifier,Self::Writer=>Kind::Writer,Self::Reviewer=>Kind::Reviewer,
+            Self::Verifier=>Kind::Verifier,Self::Writer=>Kind::Writer,Self::Reviewer=>Kind::Reviewer,Self::Researcher=>Kind::Researcher,
             Self::Custom=>return None,
         })
     }
     pub fn allows_profile(self,profile:&litshop_plugins::agent_profiles::AgentProfile)->bool{
         self.profile_role().is_some_and(|kind|profile.allows_role(kind))
+    }
+    /// Child routing only; every actual launch still requires its own reviewed
+    /// profile and exact task binding. Coordinator remains the sole top-level
+    /// actor; legacy Custom roles are not schedulable candidates.
+    pub fn is_delegatable(self)->bool{
+        self.profile_role().is_some()&&self!=Self::Coordinator
+    }
+    /// Additional restrictive role ceiling, not an authorization. The
+    /// Researcher can plan from independently approved literature and files,
+    /// but cannot directly perform a program/tool-plugin run or pass that
+    /// responsibility to an opaque command or executable subagent.
+    pub fn allows_scheduled_tool(self,name:&str)->bool{
+        use litshop_plugins::agent_profiles::{self as profile,PermissionClass as P};
+        if self!=Self::Researcher{return true;}
+        if name==litshop_plugins::todo_wire::DELEGATE||name==litshop_plugins::execution_secret_wire::TOOL||litshop_plugins::ptc_wire::is_name(name){return false;}
+        if litshop_plugins::lifecycle_wire::is_tool(name){return true;}
+        match profile::permission_class(name){
+            Some(P::ScopedRead|P::Edit|P::Delete)=>true,
+            Some(P::External)=>profile::ACQUISITION_TOOLS.contains(&name)
+                ||profile::PUBLIC_NETWORK_TOOLS.contains(&name)
+                ||profile::BROWSER_TOOLS.contains(&name)
+                ||name=="read_reviewed_mcp_resource",
+            // Unknown, future program-run, PTC, generic executable MCP
+            // calls and independent subagent launches fail closed.
+            Some(P::Execute)|None=>false,
+        }
     }
 }
 #[derive(Debug,Clone,PartialEq,Eq,Serialize,Deserialize)]
@@ -260,6 +286,7 @@ impl RoleCandidatePool {
                 StudyAgentRole::Verifier=>"Independently verify evidence and results",
                 StudyAgentRole::Reviewer=>"Review assumptions, evidence and limitations",
                 StudyAgentRole::Writer=>"Prepare evidence-based writing and reports",
+                StudyAgentRole::Researcher=>"Organize literature, formulate hypotheses and design experiments for execution by appropriate agents",
                 _=>"Research assistance",
             },"preferred":c.preferred
         })).collect()
@@ -269,7 +296,7 @@ pub fn delegation_candidates(snapshot:&StudySnapshot,registry:&litshop_plugins::
     candidates_from_bindings(snapshot.agent_bindings.iter(),registry)
 }
 fn candidates_from_bindings<'a>(bindings:impl Iterator<Item=&'a StudyAgentBinding>,registry:&litshop_plugins::agent_profiles::AgentRegistry)->Vec<RoleCandidate>{
-    let mut members=bindings.filter(|b|!b.retired && matches!(b.role,StudyAgentRole::Executor|StudyAgentRole::Reviewer|StudyAgentRole::Verifier|StudyAgentRole::Writer))
+    let mut members=bindings.filter(|b|!b.retired && b.role.is_delegatable())
         .filter_map(|b|registry.profiles.iter().find(|p|p.id==b.profile_id && b.role.allows_profile(p))
             .map(|p|RoleCandidate{binding_id:b.id.clone(),binding_revision:b.revision,profile_id:p.id.clone(),profile_revision:p.revision,
                 role:b.role,name:b.name.clone(),purpose:b.purpose.clone(),preferred:b.preferred})).collect::<Vec<_>>();
@@ -1721,7 +1748,7 @@ mod tests {
         let two=AgentProfile::new("Second".into(),lib.join("peer"))?;
         registry.insert(one.clone())?;registry.insert(two.clone())?;registry.save(&path)?;
         let root=project.root().join("schedule");fs::create_dir(&root)?;let mut store=StudyStore::create(&root,"Roles","Test")?;
-        let spec=|n:&str|TaskSpec{title:n.into(),prompt:"Study".into(),parent_id:None,dependencies:vec![]};
+        let spec=|n:&str|TaskSpec{prompt_config:None, title:n.into(),prompt:"Study".into(),parent_id:None,dependencies:vec![]};
         let legacy=store.add_task_for_role(&project,&snapshot,&registry,StudyAgentRole::Executor,spec("Legacy"))?;
         let changes=StudyAgentRole::SELECTABLE.map(|r|(r,Some(one.clone())));
         let r=project.save_role_routing(&snapshot,0,&changes,&path)?;
@@ -1765,8 +1792,8 @@ mod tests {
         let snapshot=project.declare_agent(1,StudyAgentRole::Verifier,"Legacy verifier",&profile.id,&profile.name)?;
         let legacy=snapshot.agent_bindings[0].clone();
         assert!(legacy.role.allows_profile(&profile));
-        assert_eq!(StudyAgentRole::SELECTABLE,[StudyAgentRole::Coordinator,StudyAgentRole::Executor,StudyAgentRole::Verifier,StudyAgentRole::Writer,StudyAgentRole::Reviewer]);
-        profile.roles=AgentRoles{coordinator:false,executor:false,verifier:false,writer:false,reviewer:true,translator:false,assistant:false};
+        assert_eq!(StudyAgentRole::SELECTABLE,[StudyAgentRole::Coordinator,StudyAgentRole::Executor,StudyAgentRole::Verifier,StudyAgentRole::Writer,StudyAgentRole::Reviewer,StudyAgentRole::Researcher]);
+        profile.roles=AgentRoles{coordinator:false,executor:false,verifier:false,writer:false,reviewer:true,translator:false,assistant:false,researcher:false};
         assert!(!StudyAgentRole::Verifier.allows_profile(&profile)&&StudyAgentRole::Reviewer.allows_profile(&profile));
         assert!(!StudyAgentRole::Writer.allows_profile(&profile));
         profile.roles.verifier=true;profile.roles.reviewer=false;
@@ -1779,6 +1806,22 @@ mod tests {
         assert!(!legacy.role.allows_profile(&profile));
         assert_eq!(project.snapshot()?,snapshot,"eligibility must never rewrite role history");
         Ok(())
+    }
+    #[test]
+    fn researcher_tool_ceiling_preserves_literature_and_plan_authority_but_not_execution(){
+        use StudyAgentRole::*;
+        assert!(Researcher.is_delegatable()&&!Coordinator.is_delegatable()&&!Custom.is_delegatable());
+        for name in ["search_library","get_study_reference","write_workspace_file","add_note","search_public_literature",
+            "read_reviewed_mcp_resource","complete","phase_report","task_descriptor"]{
+            assert!(Researcher.allows_scheduled_tool(name),"{name}");
+        }
+        for name in ["run_program","background_exec","exec_workspace","ptc_fixture","call_reviewed_mcp_tool",
+            "run_subagent","delegate_study_task","request_execution_secret"]{
+            assert!(!Researcher.allows_scheduled_tool(name),"{name}");
+        }
+        // Other roles' actual tool decisions still depend on the separate
+        // reviewed profile, lease and program-execution support.
+        assert!(Executor.allows_scheduled_tool("run_program"));
     }
     #[test]
     fn independent_verifier_writer_reviewer_pools_keep_uuid_revision_and_exact_eligibility()->Result<()>{

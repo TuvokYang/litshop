@@ -38,6 +38,7 @@ fn actor_current(db:&Connection,a:&ResearchValidationActor,lease:&str,t:i64)->bo
 fn release_batch(db:&mut Connection,a:&ResearchValidationActor,lease:&str,failed:bool)->Result<()> {
     let t=now();let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     if actor_current(&tx,a,lease,t){
+        let paused:bool=tx.query_row("SELECT paused FROM validation_control WHERE singleton=1",[],|r|r.get(0))?;let failed=failed&&!paused;
         if failed{let exhausted=encode_report(&terminal_unverified("reviewed_verifier_retry_limit"))?;tx.execute("UPDATE research_validation_jobs SET state='unverifiable',report=?4,lease=NULL,updated_ms=?3 WHERE project=?1 AND lease=?2 AND attempts>=?5",params![a.project_id,lease,t,exhausted,MAX_ATTEMPTS])?;}
         tx.execute("UPDATE research_validation_jobs SET state='pending',attempts=CASE WHEN ?4 THEN attempts ELSE MAX(0,attempts-1) END,due_ms=?3+CASE WHEN ?4 THEN 2000 ELSE 0 END,updated_ms=?3,lease=NULL WHERE project=?1 AND lease=?2",params![a.project_id,lease,t,failed])?;
         tx.execute("UPDATE research_validation_actors SET lease=NULL,until_ms=NULL WHERE project=?1 AND lease=?2",params![a.project_id,lease])?;
@@ -49,43 +50,73 @@ fn release_batch(db:&mut Connection,a:&ResearchValidationActor,lease:&str,failed
 /// Scope sets contain only exact already linked references, no path or model
 /// request. A failed turn is retried with same task; a stale task cannot
 /// receive or publish evidence. Returns number durably completed, not claims.
-pub fn drain_research_validation(root:&Path,actor:&ResearchValidationActor,approved_keys:&[ValidationKey],verifier:&mut dyn ReviewedResearchBatchVerifier,current:&dyn Fn()->bool)->Result<usize>{
+pub fn claim_research_validation(root:&Path,actor:&ResearchValidationActor,approved_keys:&[ValidationKey],current:&dyn Fn()->bool)->Result<Option<ResearchValidationClaim>>{
     actor.validate()?;ensure!(approved_keys.len()<=MAX_ITEMS&&current(),"Unapproved research validation scope");
     let mut unique=BTreeSet::new();for k in approved_keys{ensure!(unique.insert(&k.unit_id)&&k.revision>0&&digest(&k.manifest_sha256),"Invalid or duplicate validation reference");validate_id(&k.unit_id)?;}
     let root=LibraryReader::open(root)?.root().to_owned();let mut db=open_db(&root,true)?;let t=now();let token=Uuid::new_v4().to_string();let mut claimed=vec![];
     {let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
     let prev=tx.query_row("SELECT task,lease,until_ms FROM research_validation_actors WHERE project=?1",[&actor.project_id],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<i64>>(2)?))).optional()?;
-    if let Some((task,lease,until))=prev{ensure!(task==actor.task_id,"Project already has a different persistent verifier task");if until.is_some_and(|v|v>t){tx.commit()?;return Ok(0)}
+    if let Some((task,lease,until))=prev{ensure!(task==actor.task_id,"Project already has a different persistent verifier task");if until.is_some_and(|v|v>t){tx.commit()?;return Ok(None)}
         if let Some(old)=lease{let exhausted=encode_report(&terminal_unverified("reviewed_verifier_retry_limit"))?;tx.execute("UPDATE research_validation_jobs SET state='unverifiable',report=?4,lease=NULL,updated_ms=?3 WHERE project=?1 AND lease=?2 AND attempts>=?5",params![actor.project_id,old,t,exhausted,MAX_ATTEMPTS])?;tx.execute("UPDATE research_validation_jobs SET state='pending',lease=NULL,due_ms=?3,updated_ms=?3 WHERE project=?1 AND lease=?2",params![actor.project_id,old,t])?;}
     }
     let paused:bool=tx.query_row("SELECT paused FROM validation_control WHERE singleton=1",[],|r|r.get(0))?;
-    if paused{tx.commit()?;return Ok(0)}
+    if paused{tx.commit()?;return Ok(None)}
     for k in approved_keys{if !current_key(&root,k){continue;}tx.execute("INSERT OR IGNORE INTO research_validation_jobs(project,unit,revision,sha,state,due_ms,updated_ms) VALUES(?1,?2,?3,?4,'pending',?5,?5)",params![actor.project_id,k.unit_id,k.revision,k.manifest_sha256,t])?;
         if claimed.len()<MAX_BATCH{let n=tx.execute("UPDATE research_validation_jobs SET state='running',attempts=attempts+1,lease=?5,updated_ms=?6,report_actor=?7 WHERE project=?1 AND unit=?2 AND revision=?3 AND sha=?4 AND state='pending' AND due_ms<=?6 AND attempts<?8",params![actor.project_id,k.unit_id,k.revision,k.manifest_sha256,token,t,serde_json::to_string(actor)?,MAX_ATTEMPTS])?;if n==1{claimed.push(k.clone());}}
     }
-    if claimed.is_empty(){tx.commit()?;return Ok(0)}
+    if claimed.is_empty(){tx.commit()?;return Ok(None)}
     ensure!(current(),"Research verifier revoked before claim");
     tx.execute("INSERT INTO research_validation_actors(project,task,generation,attempt,epoch,coordinator_epoch,lease,until_ms) VALUES(?1,?2,?3,?4,?5,?6,?7,?8) ON CONFLICT(project) DO UPDATE SET generation=excluded.generation,attempt=excluded.attempt,epoch=excluded.epoch,coordinator_epoch=excluded.coordinator_epoch,lease=excluded.lease,until_ms=excluded.until_ms",params![actor.project_id,actor.task_id,actor.project_generation,actor.attempt_id,actor.session_epoch,actor.coordinator_epoch,token,t.saturating_add(LEASE_MS)])?;
     tx.commit()?;}
-    let results=(||->Result<Vec<(ValidationKey,ValidationReport)>>{
-        let live=||current()&&actor_current(&db,actor,&token,now())&&db.query_row("SELECT paused FROM validation_control WHERE singleton=1",[],|r|r.get::<_,bool>(0)).is_ok_and(|v|!v);
-        let mut queries=vec![];for k in &claimed{ensure!(live(),"Research verifier revoked");let(m,key)=current_manifest(&root,&k.unit_id)?;ensure!(!m.deleted&&key==*k,"Validation revision changed");queries.push(CitationQuery{key,fields:local_fields(&m)});}
-        let evidence=verifier.verify_batch(actor,&queries,&live)?;ensure!(live()&&evidence.len()<=claimed.len(),"Invalid research verifier batch");
-        let mut seen=BTreeSet::new();for e in &evidence{ensure!(claimed.contains(&e.key)&&seen.insert(e.key.unit_id.clone()),"Unsolicited or duplicate receipt");}
-        let mut out=vec![];for k in &claimed{let(m,key)=current_manifest(&root,&k.unit_id)?;ensure!(key==*k&&live(),"Validation revision changed");let receipt=ExactReceipt(evidence.iter().find(|e|e.key==key).cloned());out.push((key.clone(),local_report(&root,&m,&key,Some(&receipt),&live)?));}Ok(out)
-    })();
-    let reports=match results{Ok(v)=>v,Err(e)=>{release_batch(&mut db,actor,&token,current())?;return Err(e)}};
-    let t=now();let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;ensure!(current()&&actor_current(&tx,actor,&token,t),"Research verifier revoked before commit");
-    let paused:bool=tx.query_row("SELECT paused FROM validation_control WHERE singleton=1",[],|r|r.get(0))?;ensure!(!paused,"Research validation paused");
-    for (key,report) in &reports{ensure!(current_key(&root,key),"Validation revision changed before commit");ensure!(tx.execute("UPDATE research_validation_jobs SET state=?6,report=?7,lease=NULL,updated_ms=?8 WHERE project=?1 AND unit=?2 AND revision=?3 AND sha=?4 AND lease=?5 AND state='running'",params![actor.project_id,key.unit_id,key.revision,key.manifest_sha256,token,report.state.wire(),encode_report(report)?,t])?==1,"Stale research validation claim");}
-    ensure!(current(),"Research verifier revoked before commit");tx.execute("UPDATE research_validation_actors SET lease=NULL,until_ms=NULL WHERE project=?1 AND lease=?2",params![actor.project_id,token])?;tx.commit()?;Ok(reports.len())
+    let mut claim=ResearchValidationClaim{root,actor:actor.clone(),token,keys:claimed,queries:vec![],released:false};
+    let result=(||->Result<Vec<CitationQuery>>{let mut queries=vec![];for k in &claim.keys{ensure!(claim.live_db(&db,current),"Research verifier revoked");let(m,key)=current_manifest(&claim.root,&k.unit_id)?;ensure!(!m.deleted&&key==*k,"Validation revision changed");queries.push(CitationQuery{key,fields:local_fields(&m)});}Ok(queries)})();
+    match result{Ok(queries)=>{claim.queries=queries;Ok(Some(claim))},Err(e)=>{claim.release(current())?;Err(e)}}
+}
+/// Opaque durable claim; the scheduler can keep it across nonblocking
+/// provider events without holding a SQLite transaction or opening a second
+/// agent. Drop cooperatively releases a claim; process crash uses lease expiry.
+pub struct ResearchValidationClaim{root:PathBuf,actor:ResearchValidationActor,token:String,keys:Vec<ValidationKey>,queries:Vec<CitationQuery>,released:bool}
+impl ResearchValidationClaim{
+    pub fn actor(&self)->&ResearchValidationActor{&self.actor}
+    pub fn queries(&self)->&[CitationQuery]{&self.queries}
+    /// Validate host connector receipts before any provider disclosure. An
+    /// absent receipt is allowed; source-authentication is the caller's
+    /// independently reviewed responsibility, not a model-supplied flag.
+    pub fn validate_evidence(&self,evidence:&[OfficialCitationEvidence])->Result<()>{
+        ensure!(evidence.len()<=self.keys.len(),"Too many receipts");let mut seen=BTreeSet::new();
+        for v in evidence{ensure!(self.keys.contains(&v.key)&&seen.insert(&v.key.unit_id)&&bounded(&v.provider).is_some()&&v.url.len()<=MAX_METADATA_FIELD&&official_url(&v.url)&&digest(&v.receipt_sha256)&&v.retrieved_unix_ms>0&&v.retrieved_unix_ms<=now().saturating_add(60_000)&&checked_fields(&v.fields),"Invalid reviewed source receipt");}Ok(())
+    }
+    fn live_db(&self,db:&Connection,current:&dyn Fn()->bool)->bool{!self.released&&current()&&actor_current(db,&self.actor,&self.token,now())&&db.query_row("SELECT paused FROM validation_control WHERE singleton=1",[],|r|r.get::<_,bool>(0)).is_ok_and(|v|!v)}
+    pub fn current(&self,guard:&dyn Fn()->bool)->bool{open_db(&self.root,false).is_ok_and(|db|self.live_db(&db,guard))}
+    fn release(&mut self,failed:bool)->Result<()>{if !self.released{let mut db=open_db(&self.root,true)?;release_batch(&mut db,&self.actor,&self.token,failed)?;self.released=true;}Ok(())}
+    pub fn fail(mut self)->Result<()>{self.release(true)}
+    pub fn finish(mut self,evidence:Vec<OfficialCitationEvidence>,current:&dyn Fn()->bool)->Result<usize>{
+        let result=(||->Result<usize>{
+            self.validate_evidence(&evidence)?;let mut db=open_db(&self.root,true)?;
+            let reports={let live=||self.live_db(&db,current);ensure!(live()&&evidence.len()<=self.keys.len(),"Invalid research verifier batch");
+                let mut seen=BTreeSet::new();for e in &evidence{ensure!(self.keys.contains(&e.key)&&seen.insert(e.key.unit_id.clone()),"Unsolicited or duplicate receipt");}
+                let mut out=vec![];for k in &self.keys{let(m,key)=current_manifest(&self.root,&k.unit_id)?;ensure!(key==*k&&live(),"Validation revision changed");let receipt=ExactReceipt(evidence.iter().find(|e|e.key==key).cloned());out.push((key.clone(),local_report(&self.root,&m,&key,Some(&receipt),&live)?));}out};
+            let t=now();let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;ensure!(self.live_db(&tx,current),"Research verifier revoked before commit");
+            for (key,report) in &reports{ensure!(current_key(&self.root,key),"Validation revision changed before commit");ensure!(tx.execute("UPDATE research_validation_jobs SET state=?6,report=?7,lease=NULL,updated_ms=?8 WHERE project=?1 AND unit=?2 AND revision=?3 AND sha=?4 AND lease=?5 AND state='running'",params![self.actor.project_id,key.unit_id,key.revision,key.manifest_sha256,self.token,report.state.wire(),encode_report(report)?,t])?==1,"Stale research validation claim");}
+            ensure!(self.live_db(&tx,current),"Research verifier revoked before commit");tx.execute("UPDATE research_validation_actors SET lease=NULL,until_ms=NULL WHERE project=?1 AND lease=?2",params![self.actor.project_id,self.token])?;tx.commit()?;Ok(reports.len())
+        })();
+        if result.is_ok(){self.released=true;}else{self.release(current())?;}result
+    }
+}
+impl Drop for ResearchValidationClaim{fn drop(&mut self){let _=self.release(false);}}
+/// Synchronous convenience wrapper for reviewed host adapters; the event
+/// driven runner uses claim and finish without waiting for the provider.
+pub fn drain_research_validation(root:&Path,actor:&ResearchValidationActor,approved_keys:&[ValidationKey],verifier:&mut dyn ReviewedResearchBatchVerifier,current:&dyn Fn()->bool)->Result<usize>{
+    let Some(claim)=claim_research_validation(root,actor,approved_keys,current)? else{return Ok(0)};
+    let evidence=verifier.verify_batch(actor,claim.queries(),&||claim.current(current));
+    match evidence{Ok(evidence)=>claim.finish(evidence,current),Err(error)=>{if current(){claim.fail()?;}Err(error)}}
 }
 /// Scope-specific result projection, exact current revision only. Owner host
 /// must restrict the supplied project and attached reference. No automatic
 /// global official-status elevation or transfer to other projects.
 pub fn research_validation_status(root:&Path,project:&str,key:&ValidationKey)->Result<Option<ResearchValidationItem>>{
     validate_id(project)?;let root=LibraryReader::open(root)?.root().to_owned();ensure!(current_key(&root,key),"Validation revision changed");
-    if !root.join(DB).exists(){return Ok(None)}let db=open_db(&root,false)?;let version:i64=db.pragma_query_value(None,"user_version",|r|r.get(0))?;if version<2{return Ok(None)}
+    match fs::symlink_metadata(root.join(DB)){Err(e)if e.kind()==io::ErrorKind::NotFound=>return Ok(None),Err(e)=>return Err(e.into()),Ok(_)=>{}}let db=open_db(&root,false)?;let version:i64=db.pragma_query_value(None,"user_version",|r|r.get(0))?;if version<2{return Ok(None)}
     let row=db.query_row("SELECT state,report,report_actor FROM research_validation_jobs WHERE project=?1 AND unit=?2 AND revision=?3 AND sha=?4",params![project,key.unit_id,key.revision,key.manifest_sha256],|r|Ok((r.get::<_,String>(0)?,r.get::<_,Option<String>>(1)?,r.get::<_,Option<String>>(2)?))).optional()?;
     let Some((state,report,actor))=row else{return Ok(None)};let state=ValidationState::parse(&state)?;let report=report.map(|s|->Result<ValidationReport>{ensure!(s.len()<=MAX_REPORT_BYTES,"Research validation report too large");let r:ValidationReport=serde_json::from_str(&s)?;ensure!(r.state==state,"Report state changed");Ok(r)}).transpose()?;
     let actor=actor.map(|s|->Result<ResearchValidationActor>{ensure!(s.len()<=1024,"Actor receipt too large");let a:ResearchValidationActor=serde_json::from_str(&s)?;a.validate()?;ensure!(a.project_id==project,"Wrong report actor");Ok(a)}).transpose()?;

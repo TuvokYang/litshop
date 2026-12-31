@@ -17,7 +17,12 @@ fn chunk(out:&mut impl Write,text:&str)->Result<()>{
 struct Pending{id:Value,text:String,finish:Instant}
 /// Internal child entry point. No user-supplied arguments are interpreted.
 #[doc(hidden)]
-pub fn run_synthetic_acp_peer()->Result<()>{
+pub fn run_synthetic_acp_peer()->Result<()>{run_peer(false)}
+/// Separate acceptance peer; requires an actual ACP authenticate exchange
+/// with an advertised agent-handled synthetic method. No real auth service.
+#[doc(hidden)]
+pub fn run_synthetic_acp_auth_peer()->Result<()>{run_peer(true)}
+fn run_peer(require_auth:bool)->Result<()>{
     let (tx,rx)=mpsc::sync_channel::<Result<Value>>(8);
     thread::Builder::new().name("synthetic-acp-reader".into()).spawn(move||{
         let stdin=io::stdin();let mut input=BufReader::new(stdin.lock());
@@ -35,7 +40,7 @@ pub fn run_synthetic_acp_peer()->Result<()>{
         }
     })?;
     let stdout=io::stdout();let mut out=stdout.lock();
-    let mut initialized=false;let mut attached=false;let mut pending:Option<Pending>=None;
+    let mut initialized=false;let mut attached=false;let mut authenticated=!require_auth;let mut pending:Option<Pending>=None;
     loop{
         if pending.as_ref().is_some_and(|p|Instant::now()>=p.finish){
             let p=pending.take().unwrap();chunk(&mut out,&p.text)?;
@@ -50,10 +55,19 @@ pub fn run_synthetic_acp_peer()->Result<()>{
             "initialize" if !initialized&&id.is_some()=>{
                 ensure!(v["params"]["protocolVersion"]==1,"synthetic ACP protocol version");
                 initialized=true;
-                result(&mut out,id.unwrap(),json!({"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"systemPrompt":{}}},"authMethods":[],"agentInfo":{"name":"litshop-synthetic-peer","version":"1"}}))?;
+                let methods=if require_auth{json!([{"id":"fixture-native-auth-method","name":"Synthetic owner authentication","type":"agent"},{"id":"never-run-terminal-method","name":"Unsupported synthetic terminal","type":"terminal"}])}else{json!([])};
+                result(&mut out,id.unwrap(),json!({"protocolVersion":1,"agentCapabilities":{"sessionCapabilities":{"systemPrompt":{}}},"authMethods":methods,"agentInfo":{"name":"litshop-synthetic-peer","version":"1"}}))?;
+            },
+            "authenticate" if require_auth&&initialized&&!attached&&!authenticated&&id.is_some()=>{
+                ensure!(v["params"]["methodId"]=="fixture-native-auth-method","Unexpected synthetic auth method");
+                authenticated=true;result(&mut out,id.unwrap(),json!({}))?;
             },
             "session/new" if initialized&&!attached&&id.is_some()=>{
                 ensure!(v["params"].get("mcpServers").and_then(Value::as_array).is_none_or(|a|a.is_empty()),"synthetic peer refuses MCP");
+                if !authenticated{
+                    emit(&mut out,json!({"jsonrpc":"2.0","id":id.unwrap(),"error":{"code":-32000,"message":"Synthetic agent authentication required"}}))?;
+                    continue;
+                }
                 attached=true;result(&mut out,id.unwrap(),json!({"sessionId":ID}))?;
             },
             "session/prompt" if attached&&pending.is_none()&&id.is_some()=>{

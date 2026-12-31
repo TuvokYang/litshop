@@ -50,6 +50,7 @@ message Capabilities {
   bool research_coordinator_history = 77; // explicit reviewed archive; immutable actual visible text
   bool research_coordinator_progress = 76; // distinct verified main Coordinator; read-only
   bool research_task_history = 79; // reviewed immutable actual child attempt text
+  bool research_handoff_history = 84; // owner-scoped same-journal handoff cards and lazy detail
   bool research_progress_coordinator_events = 78; // RPC75 opt-in expanded structural events
   bool agent_settings_owner = 80; // explicitly bound native stdio only
   string agent_settings_session = 81;
@@ -70,6 +71,12 @@ message Capabilities {
   // and browser preview never receive this permission.
   bool independent_agent_runtime = 123;
   string independent_agent_session = 124;
+  // Real private native owner lane; never a browser/HTTP capability.
+  bool native_independent_agent_owner = 140;
+  string native_independent_agent_session = 141;
+  bool native_independent_agent_auth = 142;
+  // Exact bounded metadata enrichment for native virtual literature rows.
+  uint32 desktop_cell_max_batch = 130; // 0 means unavailable
 }
 message HostCapabilities {
   bool preview_capability = 1;
@@ -84,6 +91,8 @@ message HostCapabilities {
   bool synthetic_agent_owner = 100;
   bool independent_chat_owner = 120;
   bool independent_agent_owner = 123;
+  bool native_independent_agent_review = 140;
+  bool native_independent_agent_auth = 141;
 }
 message ItemCursor { string title = 1; string id = 2; }
 message ListItems { ItemCursor after = 1; uint32 limit = 2; }
@@ -107,6 +116,20 @@ message ItemDetail {
   EditableMetadata editable = 10;
   string manifest_sha256 = 11;
 }
+// Exact revision-bound desktop cells. These are read-only display metadata,
+// not editable manifests, attachment paths, full text or writer grants.
+message DesktopCellIdentity { string id = 1; uint64 revision = 2; }
+message ReadDesktopCells { repeated DesktopCellIdentity items = 1; }
+message DesktopCellRow {
+  DesktopCellIdentity identity = 1;
+  string creator = 2;
+  string year = 3;
+  string publication = 4;
+  string item_type = 5;
+  uint32 attachments = 6;
+  uint32 notes = 7;
+}
+message DesktopCells { repeated DesktopCellRow rows = 1; }
 message ListResearch { OptionalString after = 1; uint32 limit = 2; }
 message ResearchSummary {
   string id = 1;
@@ -140,6 +163,7 @@ message ApplicationRequest {
     ReadCoordinatorProgress read_coordinator_progress = 76;
     ReadCoordinatorHistory read_coordinator_history = 77;
     ReadTaskHistory read_task_history = 79;
+    ReadHandoffHistory read_handoff_history = 84;
     ListAgentSettingsProfiles list_agent_settings_profiles = 80;
     ChangeAgentSettingsRole change_agent_settings_role = 81;
     InboundMcpStatusRequest inbound_mcp_status = 90;
@@ -154,6 +178,10 @@ message ApplicationRequest {
     CreateIndependentChat create_independent_chat = 122;
     IndependentAgentStatusRequest independent_agent_status = 123;
     IndependentAgentControlRequest independent_agent_control = 124;
+    NativeIndependentProfilesRequest native_independent_profiles = 140;
+    NativeIndependentStatusRequest native_independent_status = 141;
+    NativeIndependentControlRequest native_independent_control = 142;
+    ReadDesktopCells read_desktop_cells = 130;
   }
 }
 message ApplicationResponse {
@@ -177,6 +205,7 @@ message ApplicationResponse {
     CoordinatorProgressPage coordinator_progress_page = 76;
     CoordinatorHistoryPage coordinator_history_page = 77;
     TaskHistoryPage task_history_page = 79;
+    HandoffHistoryPage handoff_history_page = 84;
     AgentSettingsProfiles agent_settings_profiles = 80;
     AgentSettingsRoleResult agent_settings_role_result = 81;
     InboundMcpStatus inbound_mcp_status = 90;
@@ -189,6 +218,10 @@ message ApplicationResponse {
     IndependentChatSummary independent_chat_created = 122;
     IndependentAgentStatus independent_agent_status = 123;
     IndependentAgentControlResult independent_agent_control_result = 124;
+    NativeIndependentProfiles native_independent_profiles = 140;
+    NativeIndependentStatus native_independent_status = 141;
+    NativeIndependentControlResult native_independent_control_result = 142;
+    DesktopCells desktop_cells = 130;
   }
 }
 
@@ -414,7 +447,8 @@ enum ResearchRole {
   RESEARCH_ROLE_VERIFIER = 3;
   RESEARCH_ROLE_WRITER = 4;
   RESEARCH_ROLE_REVIEWER = 5;
-  RESEARCH_ROLE_CUSTOM = 6;
+  RESEARCH_ROLE_CUSTOM = 6; // retained legacy wire identity
+  RESEARCH_ROLE_RESEARCHER = 7;
 }
 message ResearchRoleBinding { string id = 1; uint64 revision = 2; }
 message ResearchAgentChoice {
@@ -689,6 +723,8 @@ message HostRequest {
     WatchWorkspace workspace_watch = 7;
     ReviewAgentSettingsRole review_agent_settings_role = 80;
     ReviewInboundMcpControl review_inbound_mcp_control = 90;
+    ReviewNativeIndependentAgentAction review_native_independent_action = 140;
+    ReviewNativeIndependentAgentAuth review_native_independent_auth = 141;
   }
 }
 message HostResponse {
@@ -702,6 +738,8 @@ message HostResponse {
     WatchReceipt watch = 7;
     AgentSettingsRoleDecision agent_settings_role_decision = 80;
     InboundMcpControlDecision inbound_mcp_control_decision = 90;
+    NativeIndependentAgentDecision native_independent_action_decision = 140;
+    NativeIndependentAgentAuthDecision native_independent_auth_decision = 141;
   }
 }
 message ApplicationEvent {
@@ -925,6 +963,125 @@ message TaskHistoryPage {
   optional string session_epoch = 9;
   TaskCompletionReceipt completion = 10; // initial page only; exact recorded lifecycle, not inferred output
 }
+// One original journal event has outgoing and incoming projections. The
+// optional event_id selects a single exact immutable original payload.
+message ReadHandoffHistory {
+  string progress_session = 1;
+  ResearchProgressScope scope = 2;
+  string participant_id = 3;
+  uint64 after_sequence = 4;
+  uint32 limit = 5;
+  optional string event_id = 6;
+}
+message HandoffHistoryPage {
+  ResearchProgressScope scope = 1;
+  string participant_id = 2;
+  repeated ResearchHandoffRow rows = 3;
+  optional uint64 next_after_sequence = 4;
+}
+enum ResearchHandoffDirection {
+  RESEARCH_HANDOFF_DIRECTION_UNSPECIFIED = 0;
+  RESEARCH_HANDOFF_DIRECTION_INCOMING = 1;
+  RESEARCH_HANDOFF_DIRECTION_OUTGOING = 2;
+}
+enum ResearchHandoffEndpointKind {
+  RESEARCH_HANDOFF_ENDPOINT_KIND_UNSPECIFIED = 0;
+  RESEARCH_HANDOFF_ENDPOINT_KIND_TASK = 1;
+  RESEARCH_HANDOFF_ENDPOINT_KIND_COORDINATOR = 2;
+}
+message ResearchHandoffEndpoint {
+  ResearchHandoffEndpointKind kind = 1;
+  string participant_id = 2;
+  uint64 revision = 3;
+  optional string attempt_id = 4;
+  optional string session_epoch = 5;
+}
+enum ResearchHandoffKind {
+  RESEARCH_HANDOFF_KIND_UNSPECIFIED = 0;
+  RESEARCH_HANDOFF_KIND_EVIDENCE = 1;
+  RESEARCH_HANDOFF_KIND_EXPERIMENT_PLAN = 2;
+  RESEARCH_HANDOFF_KIND_RESULT = 3;
+  RESEARCH_HANDOFF_KIND_VERIFICATION = 4;
+  RESEARCH_HANDOFF_KIND_REVIEW_REQUEST = 5;
+  RESEARCH_HANDOFF_KIND_REVIEW_FEEDBACK = 6;
+  RESEARCH_HANDOFF_KIND_PHASE_REPORT = 7;
+}
+enum ResearchHandoffState {
+  RESEARCH_HANDOFF_STATE_UNSPECIFIED = 0;
+  RESEARCH_HANDOFF_STATE_QUEUED = 1;
+  RESEARCH_HANDOFF_STATE_OFFERED = 2;
+  RESEARCH_HANDOFF_STATE_RETRY_PENDING = 3;
+  RESEARCH_HANDOFF_STATE_EXHAUSTED = 4;
+  RESEARCH_HANDOFF_STATE_HOST_ACKNOWLEDGED = 5;
+  RESEARCH_HANDOFF_STATE_UNCERTAIN = 6;
+  RESEARCH_HANDOFF_STATE_API_CLAIMED = 7;
+  RESEARCH_HANDOFF_STATE_API_ADMITTED = 8;
+  RESEARCH_HANDOFF_STATE_API_UNCERTAIN = 9;
+}
+message ResearchHandoffRow {
+  string event_id = 1;
+  uint64 project_generation = 2;
+  uint64 sequence = 3;
+  uint64 revision = 4;
+  ResearchHandoffEndpoint source = 5;
+  ResearchHandoffEndpoint target = 6;
+  ResearchHandoffDirection direction = 7;
+  ResearchHandoffKind kind = 8;
+  string summary = 9;
+  ResearchHandoffState state = 10;
+  uint64 created_ms = 11;
+  uint64 updated_ms = 12;
+  uint32 attempts = 13;
+  uint32 reference_count = 14;
+  uint32 artifact_count = 15;
+  uint32 todo_count = 16;
+  optional string receive_attempt_id = 17;
+  optional string receive_session_epoch = 18;
+  optional uint64 admitted_turn = 19; // actual admission, not provider delivery/completion
+  ResearchHandoffDetail detail = 20;
+}
+enum ResearchHandoffReferenceStatus {
+  RESEARCH_HANDOFF_REFERENCE_STATUS_UNSPECIFIED = 0;
+  RESEARCH_HANDOFF_REFERENCE_STATUS_ATTACHED = 1;
+  RESEARCH_HANDOFF_REFERENCE_STATUS_MISSING = 2;
+  RESEARCH_HANDOFF_REFERENCE_STATUS_DETACHED = 3;
+}
+message ResearchHandoffReference {
+  string reference_id = 1;
+  uint64 reference_generation = 2;
+  string unit_id = 3;
+  uint64 unit_revision = 4;
+  ResearchHandoffReferenceStatus status = 5;
+  optional string doi = 6;
+  oneof locator { uint32 pdf_page = 7; string section_title = 8; }
+}
+message ResearchHandoffArtifact { string relative_path = 1; string sha256 = 2; }
+enum ResearchHandoffVerificationCategory {
+  RESEARCH_HANDOFF_VERIFICATION_CATEGORY_UNSPECIFIED = 0;
+  RESEARCH_HANDOFF_VERIFICATION_CATEGORY_LITERATURE_AUTHENTICITY = 1;
+  RESEARCH_HANDOFF_VERIFICATION_CATEGORY_CITATION_SUPPORT = 2;
+  RESEARCH_HANDOFF_VERIFICATION_CATEGORY_EXPERIMENT_REPRODUCTION = 3;
+  RESEARCH_HANDOFF_VERIFICATION_CATEGORY_CODE_REPRODUCTION = 4;
+}
+enum ResearchHandoffVerificationOutcome {
+  RESEARCH_HANDOFF_VERIFICATION_OUTCOME_UNSPECIFIED = 0;
+  RESEARCH_HANDOFF_VERIFICATION_OUTCOME_SUPPORTED = 1;
+  RESEARCH_HANDOFF_VERIFICATION_OUTCOME_NOT_SUPPORTED = 2;
+  RESEARCH_HANDOFF_VERIFICATION_OUTCOME_INCONCLUSIVE = 3;
+}
+message ResearchHandoffVerification {
+  ResearchHandoffVerificationCategory category = 1;
+  ResearchHandoffVerificationOutcome outcome = 2;
+  string summary = 3;
+  repeated string reference_ids = 4;
+  repeated string artifact_paths = 5;
+}
+message ResearchHandoffDetail {
+  repeated ResearchHandoffReference references = 1;
+  repeated ResearchHandoffArtifact artifacts = 2;
+  repeated string remaining_todo_ids = 3;
+  ResearchHandoffVerification verification = 4;
+}
 // Exact owner-selected child scheduler lifecycle receipt. Its reported
 // outcome is the Agent's claim, NOT a separate verification of task success.
 // Journal time is commit time, never tool start/end time.
@@ -976,6 +1133,7 @@ enum AgentSettingsRole {
   AGENT_SETTINGS_ROLE_REVIEWER = 5;
   AGENT_SETTINGS_ROLE_TRANSLATOR = 6;
   AGENT_SETTINGS_ROLE_ASSISTANT = 7;
+  AGENT_SETTINGS_ROLE_RESEARCHER = 8;
 }
 enum AgentSettingsApprovalMode {
   AGENT_SETTINGS_APPROVAL_MODE_UNSPECIFIED = 0;
@@ -1458,4 +1616,113 @@ message IndependentAgentControlResult {
   // False reports an actual uncertain/failed append after transport admission.
   // Never retry an already admitted prompt on the basis of this flag.
   bool history_persisted = 3;
+}
+
+// Real independent Agent native owner lane. The application request has no
+// owner approval field; every effect needs a separate reverse Host decision
+// on the exact immutable review. These messages are only for the explicitly
+// selected private inherited-stdio native HostBridge, never a browser proxy.
+message NativeIndependentProfilesRequest { string owner_session = 1; }
+message NativeIndependentProfileChoice {
+  string selection_id = 1; // ephemeral alias in list, never saved profile ID
+  uint64 profile_revision = 2;
+  string name = 3;
+}
+message NativeIndependentProfiles {
+  string owner_session = 1;
+  string list_id = 2;
+  repeated NativeIndependentProfileChoice profiles = 3;
+}
+message NativeIndependentStatusRequest {
+  string owner_session = 1;
+  string chat_id = 2;
+  // Auth review may be issued only when this matches a locally started epoch.
+  optional string expected_epoch = 3;
+}
+message NativeIndependentStatus {
+  IndependentAgentStatus state = 1;
+  bool preview_truncated = 2;
+}
+message NativeIndependentProfileRef {
+  string list_id = 1;
+  string selection_id = 2;
+  uint64 expected_profile_revision = 3;
+}
+message NativeIndependentControlRequest {
+  string owner_session = 1;
+  string view_id = 2;
+  string chat_id = 3;
+  uint64 expected_catalog_revision = 4;
+  optional string session_epoch = 5;
+  optional uint64 active_turn = 6;
+  IndependentAgentOperation operation = 7;
+  optional string text = 8; // raw owner input, never echoed in review or logs
+  NativeIndependentProfileRef profile = 9; // Start only
+}
+message NativeIndependentControlResult {
+  bool applied = 1;
+  optional uint64 admitted_turn = 2;
+  bool history_persisted = 3;
+  optional string session_epoch = 4; // new epoch for Start only
+}
+message NativeIndependentLaunchInput {
+  string path = 1; // native owner only
+  string sha256 = 2;
+}
+message NativeIndependentLaunchChoice {
+  string id = 1;
+  oneof value { string select = 2; bool boolean = 3; }
+}
+message NativeIndependentLaunchDetails {
+  string profile_name = 1;
+  uint64 profile_revision = 2;
+  string program = 3;
+  string executable_sha256 = 4;
+  repeated string argv = 5; // exact reviewed, nonsecret arguments
+  string workspace = 6;
+  optional string working_directory = 7; // absent = disposable peer directory
+  repeated string environment_refs = 8; // names only; never values
+  string network_summary = 9;
+  repeated NativeIndependentLaunchInput auxiliary_inputs = 10;
+  repeated NativeIndependentLaunchChoice config_choices = 11;
+  optional string custom_prompt = 12;
+  bool persistent_auth_home = 13;
+  bool os_contained = 14; // false for current trusted-process ACP
+  uint64 timeout_seconds = 15;
+}
+message ReviewNativeIndependentAgentAction {
+  string review_id = 1;
+  string owner_session = 2;
+  string request_sha256 = 3; // exact NativeIndependentControlRequest encoding
+  string review_sha256 = 4; // this message with review_sha256 cleared
+  string chat_id = 5;
+  uint64 expected_catalog_revision = 6;
+  optional string session_epoch = 7;
+  optional uint64 active_turn = 8;
+  IndependentAgentOperation operation = 9;
+  NativeIndependentLaunchDetails launch = 10; // native Start only
+  optional string projected_text = 11; // guarded exact Send text (not raw input)
+}
+message NativeIndependentAgentDecision {
+  string review_id = 1;
+  string request_sha256 = 2;
+  string review_sha256 = 3;
+  bool approved = 4;
+}
+message NativeIndependentAuthChoice {
+  string selection_id = 1; // ephemeral alias; provider method ID stays local
+  string name = 2; // untrusted advertised display text, never an instruction
+}
+message ReviewNativeIndependentAgentAuth {
+  string review_id = 1;
+  string owner_session = 2;
+  string chat_id = 3;
+  string session_epoch = 4;
+  repeated NativeIndependentAuthChoice choices = 5;
+  string review_sha256 = 6; // this message with review_sha256 cleared
+}
+message NativeIndependentAgentAuthDecision {
+  string review_id = 1;
+  string review_sha256 = 2;
+  optional string selected_id = 3; // absent = deny; no credentials/token input
 }

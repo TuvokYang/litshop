@@ -541,6 +541,7 @@ impl AgentWindow{
             renew_completed_xml_attempt(c)?;
             let index=c.messages.len() as u64;
             let turn=self.manager.send_with_attachments(&id,intent.prompt.clone(),intent.display.clone(),prepared.attachments,true)?;
+            c.compaction_first_send=false;
             c.messages.push((true,intent.display.clone()));c.turn=Some(turn);c.busy=true;c.response.clear();c.scroll.request_tail();
             c.prompt_draft.bind_attempt(attempt,index,intent.display.clone());
         }

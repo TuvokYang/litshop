@@ -90,6 +90,13 @@ impl CellData {
             kind: m.item_type.clone().unwrap_or_default(),
         }
     }
+    fn from_application(m:litshop_rpc::DesktopCellRow)->Result<(String,u64,Self)>{
+        let identity=m.identity.context("Application desktop cell has no exact identity")?;
+        Ok((identity.id,identity.revision,Self{
+            creator:m.creator,year:m.year,publication:m.publication,attachment_count:m.attachments as usize,
+            note_count:m.notes as usize,kind:m.item_type,
+        }))
+    }
     fn from(m: &UnitManifest) -> Self {
         Self {
             creator: m.metadata.creators.first().cloned().unwrap_or_default(),
@@ -238,6 +245,8 @@ pub struct DesktopState {
     tree_entries: BTreeMap<TreeKey, TreeEntry>,
     tree_request: u64,
     pending: bool,
+    read_bridge:Option<Arc<litshop_rpc::native_read::NativeDesktopReadBridge>>,
+    read_failure_notified:bool,
     sort: SortColumn,
     desc: bool,
 }
@@ -272,6 +281,7 @@ impl Default for DesktopState {
             tree_entries: BTreeMap::new(),
             tree_request: 0,
             pending: false,
+            read_bridge:None,read_failure_notified:false,
             sort: SortColumn::Title,
             desc: false,
         }
@@ -564,23 +574,35 @@ impl Workbench {
             return;
         }
         let root = self.root.clone();
+        if self.desktop.read_bridge.as_ref().is_none_or(|port|port.root()!=root.as_path()){
+            self.desktop.read_failure_notified=false;
+            self.desktop.read_bridge=match litshop_rpc::native_read::NativeDesktopReadBridge::installed(root.clone()){
+                Ok(bridge)=>Some(Arc::new(bridge)),
+                Err(e)=>{
+                    // No process or direct fallback on a launch error. Missing
+                    // sibling/older protocol are handled explicitly by the
+                    // background port; failure cannot silently widen scope.
+                    for (id,rev) in expected{self.desktop.cells.insert(id,(rev,None));}
+                    if !self.desktop.read_failure_notified{self.report(Err(e),"");self.desktop.read_failure_notified=true;}
+                    cx.notify();return;
+                }
+            };
+        }
+        let bridge=self.desktop.read_bridge.as_ref().expect("read bridge installed").clone();
         let epoch = self.desktop.epoch;
         let input = expected.clone();
+        let reviewed_root=root;
         self.desktop.pending = true;
+        // Process startup, framed RPC, exact manifest projection and any
+        // explicit legacy read path all run outside the GPUI render lane.
         let task = cx.background_executor().spawn(async move {
-            let reader = litshop_core::LibraryReader::open(root)?;
-            let batch = reader.load_many_exact(&input, None, None)?;
-            Ok::<_, anyhow::Error>(
-                batch
-                    .into_iter()
-                    .map(|m| (m.id.clone(), m.revision, CellData::from(&m)))
-                    .collect::<Vec<_>>(),
-            )
+            let batch=bridge.read_cells(input)?;
+            batch.rows.into_iter().map(CellData::from_application).collect::<Result<Vec<_>>>()
         });
         cx.spawn(async move |weak, cx| {
             let result = task.await;
             let _ = weak.update(cx, |this, cx| {
-                if this.desktop.epoch != epoch {
+                if this.desktop.epoch != epoch || this.root!=reviewed_root {
                     return;
                 }
                 this.desktop.pending = false;
@@ -590,9 +612,15 @@ impl Workbench {
                             this.desktop.cells.insert(id, (rev, Some(data)));
                         }
                     }
-                    Err(_) => {
+                    Err(e) => {
                         for (id, rev) in expected {
                             this.desktop.cells.insert(id, (rev, None));
+                        }
+                        // A concurrent stale revision already renders as
+                        // unavailable. Report a transport/startup failure once
+                        // rather than cluttering every virtual row.
+                        if e.downcast_ref::<litshop_rpc::RpcError>().is_none()&&!this.desktop.read_failure_notified{
+                            this.desktop.read_failure_notified=true;this.report(Err(e),"");
                         }
                     }
                 }

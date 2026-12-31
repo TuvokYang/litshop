@@ -52,8 +52,8 @@ test('owner projection carries bounded display metadata, rules and real module o
 });
 
 test('reader roles are real profile eligibility and never research routing roles',()=>{
-  assert.deepEqual(researchAgentRoles,['coordinator','executor','verifier','writer','reviewer']);
-  assert.deepEqual(agentRoles,[...researchAgentRoles,'translator','assistant']);
+  assert.deepEqual(researchAgentRoles,['coordinator','executor','verifier','writer','reviewer','researcher']);
+  assert.deepEqual(agentRoles,['coordinator','executor','verifier','writer','reviewer','translator','assistant','researcher']);
   const s=snapshot();s.profiles[0].roles=[...agentRoles];
   assert.equal(decodeAgentSettings(s,true),s);
   for(const role of ['translator','assistant']){
@@ -66,6 +66,11 @@ test('reader roles are real profile eligibility and never research routing roles
     const forged=structuredClone(s);forged.roleBindings=[{id:'binding',revision:1,role,name:'Reader',profileId:'profile',profileRevision:2,preferred:true,available:true}];
     assert.equal(decodeAgentSettings(forged,true),undefined);
   }
+  const role='researcher',researchCommand={kind:'set_role',profileId:'profile',profileRevision:2,role,enabled:false};
+  assert.equal(matchSettingsIntent(s,intent(s,researchCommand),true),researchCommand);
+  const bound=structuredClone(s);bound.roleBindings=[{id:'binding',revision:1,role,name:'Researcher',profileId:'profile',profileRevision:2,preferred:true,available:true}];
+  assert.equal(decodeAgentSettings(bound,true),bound);
+  for(const invalidRole of ['custom','unknown','assistant']){const invalid=structuredClone(bound);invalid.roleBindings[0].role=invalidRole;assert.equal(decodeAgentSettings(invalid,true),undefined);}
   const old=snapshot();assert.equal(decodeAgentSettings(old,true),old);
   assert.equal(matchSettingsIntent(old,intent(old,{kind:'set_role',profileId:'profile',profileRevision:2,role:'translator',enabled:true}),true)?.role,'translator');
 });

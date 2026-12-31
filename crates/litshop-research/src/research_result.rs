@@ -362,7 +362,7 @@ mod archive_tests{
     use super::*;
     use crate::{study_project::LiteratureSnapshot,study_scheduler::TaskSpec};
     use std::collections::BTreeMap;
-    fn spec(title:&str)->TaskSpec{TaskSpec{title:title.into(),prompt:"Do not archive prompts or private paths".into(),dependencies:vec![],parent_id:None}}
+    fn spec(title:&str)->TaskSpec{TaskSpec{prompt_config:None, title:title.into(),prompt:"Do not archive prompts or private paths".into(),dependencies:vec![],parent_id:None}}
     fn setup()->Result<(tempfile::TempDir,Library,StudyProject,StudyStore,String)>{
         let root=std::env::var_os("LITSHOP_TEST_ARCHIVE_EXT_ROOT").context("Set LITSHOP_TEST_ARCHIVE_EXT_ROOT to a test-only ext/XFS/Btrfs directory")?;
         let dir=tempfile::tempdir_in(root)?;let lib=Library::open(dir.path().join("library"))?;

@@ -23,3 +23,20 @@ test('actual independent main becomes a distinct graph node; only durable delega
  const noProof=projectBoardProjection(project,snapshot,decodeCoordinatorSnapshot({...scope,main:{...main,delegations:[]}}));assert.equal(noProof.nodes.length,2);assert.equal(noProof.edges.length,0);
  assert.equal(projectBoardProjection(project,{...snapshot,revision:20},actual).coordinatorId,undefined);
 });
+
+test('two distinct researcher delegations survive exact main role checks and board edges',()=>{
+ const childB='10000000-0000-4000-8000-000000000005';
+ const project={id:projectId,generation:'3',name:'研究'};
+ const scope={projectId,generation:'3',viewRevision:20};
+ const main={conversationId,revision:'20',phase:'active',name:'协调者',todoCounts:{done:0,total:0},todos:[],
+   delegations:[{childTaskId,sourceConversationId:conversationId,sequence:'8',createdMs:20,targetRole:'researcher'},
+                {childTaskId:childB,sourceConversationId:conversationId,sequence:'9',createdMs:21,targetRole:'researcher'}],hasMoreDelegations:false};
+ const actual=decodeCoordinatorSnapshot({...scope,main});assert(actual);
+ const tasks=[childTaskId,childB].map(id=>({id,title:'检索证据',status:'running',todoCounts:{done:0,total:1},actualAgent:{name:'研究器',role:'researcher'}}));
+ const snapshot={projectId,taskId:projectId,revision:20,progress:{selection:'project',tasks,canSelectTask:true}};
+ const board=projectBoardProjection(project,snapshot,actual);
+ assert.equal(board.nodes.length,3);assert.equal(board.edges.filter(e=>e.kind==='delegation').length,2);
+ assert.deepEqual(new Set(board.edges.map(e=>e.to)),new Set(['task:'+childTaskId,'task:'+childB]));
+ for(const bad of ['custom','translator','assistant','unknown','coordinator'])assert.equal(decodeCoordinatorSnapshot({...scope,main:{...main,delegations:[{...main.delegations[0],targetRole:bad}]}}),undefined);
+ assert.equal(decodeCoordinatorSnapshot({...scope,main:{...main,delegations:[main.delegations[0],{...main.delegations[1],childTaskId}]}}),undefined);
+});

@@ -17,12 +17,12 @@ type BoardCommittedSummary={source?:{projectId:string;projectGeneration:string|n
 type BoardPresentationTask=ProgressTaskRow&{assignedRole?:BoardAssignedRole;committedSummary?:BoardCommittedSummary};
 export interface BoardCardMetric {label:string;value:string;description:string;basis:'task'|'turn'|'observed'}
 export interface BoardCardPresentation {role?:Role;roleSource?:'actual'|'assigned';agentName?:string;status:string;todoCount:string;todoFraction:number;summary?:string;summaryTitle?:string;metrics:BoardCardMetric[];latestTurn?:number;tooltip:string[]}
-const validRole=(value:unknown):value is Role=>value==='coordinator'||value==='executor'||value==='reviewer'||value==='verifier'||value==='writer';
+const validRole=(value:unknown):value is Role=>value==='coordinator'||value==='executor'||value==='reviewer'||value==='verifier'||value==='writer'||value==='researcher';
 const realNumber=(v:unknown):v is number=>typeof v==='number'&&Number.isFinite(v)&&v>=0;
 const compactToken=(n:number)=>formatTokens(n).replace(/K$/,'k');
 const integerNumber=(n:number)=>String(Math.trunc(n));
 const duration=(ms:number)=>ms>=3600000?(ms/3600000).toFixed(2)+'h':ms>=120000?(ms/60000).toFixed(2)+'m':(ms/1000).toFixed(2)+'s';
-const roleNames:Record<Role,[string,string]>={coordinator:['协调者','Coordinator'],executor:['执行器','Executor'],reviewer:['审查器','Reviewer'],verifier:['验证器','Verifier'],writer:['写作','Writer']};
+const roleNames:Record<Role,[string,string]>={coordinator:['协调者','Coordinator'],executor:['执行器','Executor'],reviewer:['审查器','Reviewer'],verifier:['验证器','Verifier'],writer:['写作','Writer'],researcher:['研究器','Researcher']};
 /** Pure typed presentation: latest-turn metrics are explicitly identified as
  * such, never silently relabelled as task totals. Missing numbers produce no
  * visible cell; explicit zero remains a real reported zero. */

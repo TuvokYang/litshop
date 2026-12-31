@@ -82,6 +82,7 @@ fn scheduler_role_label(profile: &AgentProfile, binding: &StudyAgentBinding) -> 
         StudyAgentRole::Verifier => &["Verifier", "验证", "验证器", "核验", "核验代理"],
         StudyAgentRole::Writer => &["Writer", "写作", "写作者", "撰写"],
         StudyAgentRole::Reviewer => &["Reviewer", "审查", "审查代理", "审查器"],
+        StudyAgentRole::Researcher => &["Researcher", "研究", "研究器", "研究代理"],
         StudyAgentRole::Custom => &["Custom", "自定", "自定角色"],
     };
     let is_role = |name: &str| name.eq_ignore_ascii_case(role) || equivalents.iter().any(|v| name.eq_ignore_ascii_case(v));
@@ -112,7 +113,7 @@ fn scheduler_profile_choices(registry: &AgentRegistry, bindings: &[StudyAgentBin
             .map(|p| choice(p, None)).collect();
     }
     let mut pool:Vec<_>=bindings.iter().filter(|r|!r.retired).collect();
-    pool.sort_by_key(|b|(match b.role.profile_role(){Some(AgentRoleKind::Coordinator)=>0,Some(AgentRoleKind::Executor)=>1,Some(AgentRoleKind::Verifier)=>2,Some(AgentRoleKind::Writer)=>3,Some(AgentRoleKind::Reviewer)=>4,Some(AgentRoleKind::Translator|AgentRoleKind::Assistant)|None=>5}, !b.preferred, b.name.to_lowercase()));
+    pool.sort_by_key(|b|(match b.role.profile_role(){Some(AgentRoleKind::Coordinator)=>0,Some(AgentRoleKind::Executor)=>1,Some(AgentRoleKind::Verifier)=>2,Some(AgentRoleKind::Writer)=>3,Some(AgentRoleKind::Reviewer)=>4,Some(AgentRoleKind::Researcher)=>5,Some(AgentRoleKind::Translator|AgentRoleKind::Assistant)|None=>6}, !b.preferred, b.name.to_lowercase()));
     pool.into_iter().filter_map(|r| registry.profiles.iter().find(|p| eligible_task_profile(p, Some(r)))
         .map(|p|{
             let mut c=choice(p, Some(r)); if r.preferred { c.label=format!("★ {}",c.label); } c
@@ -209,6 +210,7 @@ fn selectable_tools(profile: &AgentProfile) -> Vec<SelectableTool> {
 }
 fn role_tools(profile:&AgentProfile,role:Option<&StudyAgentBinding>)->Vec<SelectableTool>{
     let mut rows=selectable_tools(profile);
+    if let Some(binding)=role { rows.retain(|row|binding.role.allows_scheduled_tool(row.name)); }
     if role.is_some_and(|r|!r.retired&&r.role==litshop_research::study_project::StudyAgentRole::Coordinator) &&
         !study_runner::scheduled_xml(profile)&&profile.tool_ceiling().contains(litshop_plugins::todo_wire::DELEGATE) && profile.allows_research(true,false,false) {
         rows.push(SelectableTool{name:litshop_plugins::todo_wire::DELEGATE,domain:GrantDomain::Project,write:true});
@@ -550,6 +552,7 @@ impl SchedulerUi {
                         "Task changed during review"
                     );
                     let registry_path=litshop_plugins::agent_profiles::default_registry_path()?;
+                    let permits_execution_secrets=p.role.as_ref().is_none_or(|binding|binding.role.allows_scheduled_tool(litshop_plugins::execution_secret_wire::TOOL));
                     if let Some(role)=p.role{
                         review=review.with_agent_role(project.clone(),role,registry_path)?;
                     }else{
@@ -559,7 +562,7 @@ impl SchedulerUi {
                         let checklist=self.runner.as_ref().context("Study unavailable")?.dashboard()?.todos.into_iter()
                             .filter(|t|t.task_id==p.task_id&&t.status!=TodoStatus::Invalidated).collect::<Vec<_>>();
                         review=review.with_lifecycle(project,checklist)?;
-                        if self.secret_requests_available{review=review.with_execution_secret_request()?;}
+                        if self.secret_requests_available&&permits_execution_secrets{review=review.with_execution_secret_request()?;}
                     }
                     if let Some(grant) = grant {
                         let binding = grant
@@ -586,6 +589,7 @@ impl SchedulerUi {
                         )?;
                         self.grant_review = Some(grant);
                     }
+                    review=self.runner.as_ref().context("Study unavailable")?.review_pending_handoffs(review)?;
                     self.review = Some(review);
                     self.review_token = Some(Arc::new(()));
                     Ok(())
@@ -699,7 +703,7 @@ impl SchedulerUi {
         let project=self.assert_project()?;
         let f = self.form.as_ref().context("Task form unavailable")?;
         let spec = TaskSpec {
-            title: f.title.read(cx).value().to_string(),
+            prompt_config:None, title: f.title.read(cx).value().to_string(),
             prompt: f.prompt.read(cx).value().to_string(),
             dependencies: f.dependencies.iter().cloned().collect(),
             parent_id: f.parent.clone(),
@@ -2668,7 +2672,7 @@ mod tests {
         let s=p.declare_agent(original.generation,litshop_research::study_project::StudyAgentRole::Executor,"Analysis","profile-one","Local ACP").unwrap();
         board.project_generation=s.generation;board.role_bindings=s.agent_bindings.clone();
         board.initialize("Goal").unwrap();
-        let id=board.current_runner().unwrap().store_mut().unwrap().add_task(TaskSpec{title:"A".into(),prompt:"Evidence".into(),dependencies:vec![],parent_id:None}).unwrap();
+        let id=board.current_runner().unwrap().store_mut().unwrap().add_task(TaskSpec{prompt_config:None, title:"A".into(),prompt:"Evidence".into(),dependencies:vec![],parent_id:None}).unwrap();
         board.refresh().unwrap();
         assert!(board.select_tree_task(p.root(),&id));
         assert!(board.selected_role(&p).is_err());
@@ -2706,7 +2710,7 @@ mod tests {
             .store_mut()
             .unwrap()
             .add_task(TaskSpec {
-                title: "Source".into(),
+                prompt_config:None, title: "Source".into(),
                 prompt: "Find evidence".into(),
                 dependencies: vec![],
                 parent_id: None,
@@ -2718,7 +2722,7 @@ mod tests {
             .store_mut()
             .unwrap()
             .add_task(TaskSpec {
-                title: "Review".into(),
+                prompt_config:None, title: "Review".into(),
                 prompt: "Summarize evidence".into(),
                 dependencies: vec![parent.clone()],
                 parent_id: Some(parent.clone()),

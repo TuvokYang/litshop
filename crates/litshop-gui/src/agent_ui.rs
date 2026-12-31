@@ -272,6 +272,7 @@ struct Conversation{
     browser_context:Option<project_review::ProjectBinding>,
     lazy:Option<Arc<litshop_research::lazy_transport::LazyTransport>>,
     accepted_compaction:Option<litshop_plugins::context_compaction::AcceptedCompaction>,
+    compaction_first_send:bool,
     research_lease:Option<Arc<litshop_research::ResearchSessionLease>>,
     environment:Option<Arc<litshop_research::environment_sources::HostEnvironment>>,
     workspace_auto:Option<workspace_review_ui::WorkspaceAuto>,
@@ -319,7 +320,7 @@ fn queue_scope(c:&Conversation)->litshop_plugins::acp_queue::QueueScope{
 /// Only owner-reviewed queued messages may trigger ordinary XML attempt
 /// renewal after the exact completed terminal. Task attempts are never renewed.
 fn renew_completed_xml_attempt(c:&Conversation)->Result<()>{
-    if c.research_mode.xml(){
+    if c.research_mode.xml()||c.compaction_first_send{
         if let Some(l)=c.research_lease.as_ref().and_then(|l|l.lifecycle()).filter(|l|l.is_terminal()){
             l.renew_ordinary_attempt()?;
         }
@@ -360,7 +361,7 @@ impl Conversation{
         }));
         Self{id,profile_id:None,profile_revision:None,profile_name:None,suggested_coordinator:None,test_only:false,composer,
             source:source_input,queue_config_attempted:false,_input_subscriptions:subscriptions,source_open:!source.is_empty(),prompt_draft:Default::default(),voice:Default::default(),messages:vec![],scroll:ChatScroll::default(),local_history:None,catalog_readonly:false,independent:false,independent_workspace:None,independent_lease:None,subagents:None,retired_subagents:vec![],child_cards:vec![],response:String::new(),
-            status:String::new(),busy:false,connected:false,turn:None,last_completed_normal_turn:None,xml_complete_candidate_turn:None,runtime_revision:0,live_notice_until:None,archive_failure_seen:false,archive_notice_until:None,research_mode:ResearchMode::None,research_scope:ResearchScopeChoice::Library,project_binding:None,owner_project:None,workspace_grant:false,public_search:None,public_context:None,mcp_selections:vec![],mcp_context:None,browser_share:None,browser_context:None,environment:None,lazy:None,accepted_compaction:None,research_lease:None,workspace_auto:None,workspace_policy:litshop_plugins::approval_policy::WorkspaceAccessPolicy::new_session(),xml_pending:None,xml_result:None,activity:ActivityStore::default(),artifacts:artifact_dock::ArtifactDock::default(),active_xml_card:None,xml_worker:None,xml_seen:BTreeSet::new()}
+            status:String::new(),busy:false,connected:false,turn:None,last_completed_normal_turn:None,xml_complete_candidate_turn:None,runtime_revision:0,live_notice_until:None,archive_failure_seen:false,archive_notice_until:None,research_mode:ResearchMode::None,research_scope:ResearchScopeChoice::Library,project_binding:None,owner_project:None,workspace_grant:false,public_search:None,public_context:None,mcp_selections:vec![],mcp_context:None,browser_share:None,browser_context:None,environment:None,lazy:None,accepted_compaction:None,compaction_first_send:false,research_lease:None,workspace_auto:None,workspace_policy:litshop_plugins::approval_policy::WorkspaceAccessPolicy::new_session(),xml_pending:None,xml_result:None,activity:ActivityStore::default(),artifacts:artifact_dock::ArtifactDock::default(),active_xml_card:None,xml_worker:None,xml_seen:BTreeSet::new()}
     }
     pub(super) fn stable_id(&self)->&str{&self.id}
     pub(super) fn subagent_worker_active(&self)->bool{
@@ -378,6 +379,7 @@ impl Conversation{
     }
     fn revoke_research(&mut self){
         self.environment=None;
+        self.compaction_first_send=false;self.accepted_compaction=None;
         self.workspace_auto=None;
         if let Some(children)=self.subagents.take(){children.revoke();self.retired_subagents.push(children);}
         if let Some(lease)=self.independent_lease.take(){let _=lease.revoke();}
@@ -1582,8 +1584,9 @@ impl AgentWindow{
         let (prompt,display)=composer_message_with_question(c,cx,enrollment.as_ref().map(|e|e.projected()))?;
         // XML completion occurs after the provider end_turn and exact owner
         // review; explicit next Send binds a fresh local attempt.
-        if c.research_mode.xml(){if let Some(l)=c.research_lease.as_ref().and_then(|l|l.lifecycle()).filter(|l|l.is_terminal()){l.renew_ordinary_attempt()?;}}
+        renew_completed_xml_attempt(c)?;
         let turn=self.manager.send_visible(&c.id,prompt,display.clone(),true)?;
+        c.compaction_first_send=false;
         if let Some(enrollment)=enrollment{enrollment.commit();}
         c.messages.push((true,display));
         c.turn=Some(turn);c.busy=true;c.response.clear();c.scroll.request_tail();

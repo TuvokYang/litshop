@@ -65,7 +65,7 @@ fn actual_daemon_projects_assigned_roles_and_current_summary_without_fabricating
     let project = StudyProject::create(&studies, &library, "Research fixture", "PRIVATE_GOAL")?;
     let mut snapshot = project.snapshot()?;
     let mut choices = Vec::new();
-    // All five actual persisted project role declarations. The coordinator
+    // All six actual persisted roles, including two independent researchers. The coordinator
     // role does not create a synthetic main task or an actual launch.
     for (domain, wire, name) in [
         (StudyAgentRole::Coordinator, ResearchRole::Coordinator, "Coordinator"),
@@ -73,6 +73,8 @@ fn actual_daemon_projects_assigned_roles_and_current_summary_without_fabricating
         (StudyAgentRole::Reviewer, ResearchRole::Reviewer, "Reviewer"),
         (StudyAgentRole::Verifier, ResearchRole::Verifier, "Verifier"),
         (StudyAgentRole::Writer, ResearchRole::Writer, "Writer"),
+        (StudyAgentRole::Researcher, ResearchRole::Researcher, "Researcher A"),
+        (StudyAgentRole::Researcher, ResearchRole::Researcher, "Researcher B"),
     ] {
         let profile = AgentProfile::new(name.into(), root.join(format!("fixture-{name}")))?;
         snapshot = project.declare_agent(snapshot.generation, domain, name, &profile.id, &profile.name)?;
@@ -86,7 +88,7 @@ fn actual_daemon_projects_assigned_roles_and_current_summary_without_fabricating
         let binding = snapshot.agent_bindings.iter().find(|b| b.role == role && b.profile_id == profile.id)
             .context("Actual role binding missing")?.clone();
         let id = store.add_task(TaskSpec {
-            title: format!("Authored {}", profile.name), prompt: "PRIVATE_TASK_PROMPT".into(),
+            prompt_config:None, title: format!("Authored {}", profile.name), prompt: "PRIVATE_TASK_PROMPT".into(),
             dependencies: vec![], parent_id: None,
         })?;
         store.assign_agent(&id, revision(&store, &id)?, TaskAgentChoice {
@@ -100,7 +102,7 @@ fn actual_daemon_projects_assigned_roles_and_current_summary_without_fabricating
     let mut c = Client::connect_with_progress_archive(opts, archive)?;
     let before = store.dashboard()?;
     let (scope, rows) = tasks(&mut c, &snapshot)?;
-    assert_eq!(rows.len(), 4);
+    assert_eq!(rows.len(), 6);
     for (id, _, wire, profile, binding) in &task_choices {
         let row = rows.iter().find(|row| &row.id == id).context("Scoped task missing")?;
         let assigned = row.assigned_role.as_ref().context("Exact assigned role missing")?;
@@ -114,6 +116,34 @@ fn actual_daemon_projects_assigned_roles_and_current_summary_without_fabricating
     }
     assert_eq!(store.dashboard()?, before, "Daemon progress read may not mutate");
     c.release_research_progress(scope)?;
+
+    // Two exact researcher bindings remain independent, concurrently active
+    // in the real scheduler journal. This fixture records reviewed attempt
+    // identities; it does not fabricate a provider reply or invoke a model.
+    let researchers=task_choices.iter().filter(|(_,role,_,_,_)|*role==StudyAgentRole::Researcher).collect::<Vec<_>>();
+    assert_eq!(researchers.len(),2);
+    let approved=researchers.iter().map(|(id,_,_,_,_)|Ok((id.clone(),revision(&store,id)?))).collect::<Result<BTreeMap<_,_>>>()?;
+    let claims=store.claim_ready(2,&approved)?;
+    assert_eq!(claims.len(),2);assert_ne!(claims[0].run_id,claims[1].run_id);
+    for claim in &claims {
+        let (_,_,_,profile,binding)=researchers.iter().find(|(id,_,_,_,_)|id==&claim.task.id).context("Researcher binding missing")?;
+        store.mark_running_with_agent(&claim.task.id,&claim.run_id,Some(AttemptAgentReceipt{
+            profile_id:profile.id.clone(),profile_revision:profile.revision,profile_name:profile.name.clone(),
+            executable_sha256:"a".repeat(64),prompt_sha256:"b".repeat(64),
+            role:Some(AttemptRoleReceipt{project_id:snapshot.id.clone(),project_generation:snapshot.generation,
+                binding_id:binding.id.clone(),binding_revision:binding.revision,role:StudyAgentRole::Researcher,name:binding.name.clone()}),
+        }))?;
+    }
+    let (scope,rows)=tasks(&mut c,&snapshot)?;
+    for claim in &claims{
+        let row=rows.iter().find(|r|r.id==claim.task.id).context("Researcher projection missing")?;
+        assert_eq!(row.status,litshop_rpc::ResearchTaskStatus::Running as i32);
+        assert_eq!(row.actual_attempt_agent.as_ref().and_then(|a|a.role.as_ref()).unwrap().role,ResearchRole::Researcher as i32);
+        assert_eq!(row.assigned_role.as_ref().unwrap().role,ResearchRole::Researcher as i32);
+        assert_eq!(row.active_run.as_deref(),Some(claim.run_id.as_str()));
+    }
+    c.release_research_progress(scope)?;
+    for claim in &claims{store.finish(&claim.task.id,&claim.run_id,TaskStatus::Succeeded,"Synthetic evidence result")?;}
 
     let (task, role, wire_role, agent, binding) = &task_choices[0];
     let run = store.claim_ready(1, &BTreeMap::from([(task.clone(), revision(&store, task)?)]))?.remove(0).run_id;

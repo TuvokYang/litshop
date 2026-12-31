@@ -6,7 +6,7 @@
 use super::*;
 use crate::study_project::{StudyProject,StudySnapshot,StudyAgentRole,ReferenceStatus,LiteratureSnapshot};
 use crate::study_scheduler::{StudyStore,TaskStatus,CoordinatorPhase,AttemptAgentReceipt};
-use litshop_core::literature_validation::{ResearchValidationActor,ValidationKey,ResearchValidationItem,ReviewedResearchBatchVerifier,CitationQuery,OfficialCitationEvidence,drain_research_validation,research_validation_key,research_validation_status};
+use litshop_core::literature_validation::{ResearchValidationActor,ValidationKey,ResearchValidationItem,ReviewedResearchBatchVerifier,CitationQuery,OfficialCitationEvidence,ResearchValidationClaim,claim_research_validation,drain_research_validation,research_validation_key,research_validation_status};
 use litshop_plugins::acp_sessions::{SessionManager,SessionPhase,SessionStatus};
 
 const MAX_KEYS:usize=256;
@@ -79,7 +79,7 @@ impl CoordinatorLiteratureVerifier {
     }
     pub fn actor(&self)->&ResearchValidationActor{&self.actor}
     pub fn approved_keys(&self)->&[ValidationKey]{&self.keys}
-    fn current(&self,store:&StudyStore,coordinator_sessions:&SessionManager,verifier_sessions:&SessionManager)->bool{
+    pub(crate) fn current(&self,store:&StudyStore,coordinator_sessions:&SessionManager,verifier_sessions:&SessionManager)->bool{
         let a=&self.actor;
         (||->Result<bool>{self.project.revalidate()?;if self.project.snapshot()?!=self.snapshot||store.root()!=self.project.root().join("schedule"){return Ok(false)}
             let routes=self.project.role_routing()?;
@@ -94,6 +94,12 @@ impl CoordinatorLiteratureVerifier {
             Ok(coordinator_sessions.project_main_status(&self.coordinator_conversation,&a.project_id,a.project_generation).is_some_and(|s|matches_agent(&s,&self.coordinator_agent,&a.coordinator_epoch))
                 &&verifier_sessions.project_task_status(&a.project_id,a.project_generation,&a.task_id,&a.attempt_id).is_some_and(|s|matches_agent(&s,&self.task_agent,&a.session_epoch)))
         })().unwrap_or(false)
+    }
+    /// Nonblocking scheduler claim. Ownership is retained by the active
+    /// task until the exact provider completion event or cancellation.
+    pub(crate) fn claim(&self,store:&StudyStore,coordinator_sessions:&SessionManager,verifier_sessions:&SessionManager,route_current:&dyn Fn()->bool)->Result<Option<ResearchValidationClaim>>{
+        ensure!(verifier_sessions.project_task_status(&self.actor.project_id,self.actor.project_generation,&self.actor.task_id,&self.actor.attempt_id).is_some_and(|s|s.phase==SessionPhase::Ready&&s.session_epoch==self.actor.session_epoch),"Verifier session not idle");
+        claim_research_validation(self.project.bound_library(),&self.actor,&self.keys,&||route_current()&&self.current(store,coordinator_sessions,verifier_sessions))
     }
     /// Exactly one call into the trusted resident source-verifier adapter, at
     /// most four pending items. `route_current` rechecks separately approved

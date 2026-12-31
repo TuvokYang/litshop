@@ -8,6 +8,9 @@ fn run() -> anyhow::Result<()> {
     if all.len()==1&&all[0]==OsStr::new("--synthetic-acp-peer-v1"){
         return litshop_rpc::run_synthetic_acp_peer();
     }
+    if all.len()==1&&all[0]==OsStr::new("--synthetic-acp-auth-peer-v1"){
+        return litshop_rpc::run_synthetic_acp_auth_peer();
+    }
     if all.len()==4&&all[0]==OsStr::new("--synthetic-agent-owner")&&all[1]==OsStr::new("allow")&&all[2]==OsStr::new("--synthetic-agent-rpc-root"){
         return litshop_rpc::serve_synthetic_agent_fixture(&PathBuf::from(&all[3]),io::stdin().lock(),io::stdout().lock());
     }
@@ -23,6 +26,7 @@ fn run() -> anyhow::Result<()> {
     let mut research_history = None;
     let mut agent_settings_root=None;
     let mut independent_chat_root=None;let mut independent_workspace_base=None;
+    let mut native_independent_agent_root=None;
     let mut agent_role_writes=false;
     let mut write_metadata = false;
     let mut mcp_store=None;
@@ -56,6 +60,7 @@ fn run() -> anyhow::Result<()> {
             v if v == OsStr::new("--research-archive-base") => &mut research_archive,
             v if v == OsStr::new("--research-history-root") => &mut research_history,
             v if v == OsStr::new("--agent-settings-root") => &mut agent_settings_root,
+            v if v == OsStr::new("--native-independent-agent-root") => &mut native_independent_agent_root,
             v if v == OsStr::new("--independent-chat-root") => &mut independent_chat_root,
             v if v == OsStr::new("--independent-chat-workspace-base") => &mut independent_workspace_base,
             v if v == OsStr::new("--inbound-mcp-owner-store") => &mut mcp_store,
@@ -68,6 +73,9 @@ fn run() -> anyhow::Result<()> {
     anyhow::ensure!(mcp_store.is_some()==mcp_port.is_some(),"Native MCP owner requires both startup parameters");
     anyhow::ensure!(mcp_store.is_none()||(!write_metadata&&research.is_none()&&archive.is_none()&&agent_settings_root.is_none()&&!agent_role_writes),
         "Native MCP owner requires a separate restricted daemon");
+    anyhow::ensure!(native_independent_agent_root.is_none()||(!write_metadata&&research.is_none()&&archive.is_none()
+        &&research_archive.is_none()&&research_history.is_none()&&agent_settings_root.is_none()&&!agent_role_writes
+        &&mcp_store.is_none()&&independent_chat_root.is_none()),"Native independent Agent requires a separate private owner daemon");
     let scope = if write_metadata {
         ReadScope::open_metadata_writer(&library, research.as_deref())?
     } else {
@@ -80,8 +88,9 @@ fn run() -> anyhow::Result<()> {
     anyhow::ensure!(research_archive.is_some()==research_history.is_some(),"Research archive owner requires an explicit history root");
     let scope=if let (Some(base),Some(history))=(research_archive,research_history){scope.with_reviewed_research_archive_base(&base,&history)?}else{scope};
     let scope=if let (Some(store),Some(port))=(mcp_store,mcp_port){scope.with_reviewed_inbound_mcp(&store,port)?}else{scope};
-    anyhow::ensure!(independent_workspace_base.is_none()||independent_chat_root.is_some(),"Standalone catalog root required");
+    anyhow::ensure!(independent_workspace_base.is_none()||independent_chat_root.is_some()||native_independent_agent_root.is_some(),"Standalone catalog root required");
     let scope=if let Some(root)=independent_chat_root{scope.with_reviewed_independent_chat_root(&root,independent_workspace_base.as_deref())?}else{scope};
+    let scope=if let Some(root)=native_independent_agent_root{scope.with_reviewed_native_independent_agent_root(&root,independent_workspace_base.as_deref())?}else{scope};
     serve(scope, io::stdin().lock(), io::stdout().lock())
 }
 fn main() {

@@ -60,7 +60,7 @@ pub enum TodoInvocation {
         expected_schedule: u64,
         task_id: Option<String>,
     },
-    Delegate {expected_schedule:u64,spec:TodoSpec,candidate_id:String},
+    Delegate {expected_schedule:u64,spec:TodoSpec,candidate_id:String,rules:Vec<String>,role_prompt_override:Option<String>},
     Add {
         expected_schedule: u64,
         spec: TodoSpec,
@@ -156,7 +156,7 @@ pub fn allowed_keys(name: &str) -> Option<&'static [&'static str]> {
             "blockers",
             "sources",
         ],
-        DELEGATE => &["expected_schedule_revision","title","prompt","dependencies","candidate_id"],
+        DELEGATE => &["expected_schedule_revision","title","prompt","dependencies","candidate_id","rules","role_prompt_override"],
         "add_study_task" => &[
             "expected_schedule_revision",
             "title",
@@ -229,7 +229,9 @@ pub fn parse(name: &str, v: &Value) -> Result<TodoInvocation> {
         DELEGATE => {
             let spec=spec(v)?; ensure!(!spec.prompt.trim().is_empty(),"Subtask requires a prompt");
             let candidate_id=id(&v["candidate_id"])?;
-            TodoInvocation::Delegate{expected_schedule:expected_schedule()?,spec,candidate_id}
+            let rules=v.get("rules").map(|r|->Result<Vec<String>>{let list=r.as_array().context("Coordinator rules must be an array")?;ensure!(list.len()<=8,"Too many Coordinator rules");list.iter().map(|s|text(s,1024,false)).collect()}).transpose()?.unwrap_or_default();
+            let role_prompt_override=v.get("role_prompt_override").map(|s|text(s,4096,false)).transpose()?;
+            TodoInvocation::Delegate{expected_schedule:expected_schedule()?,spec,candidate_id,rules,role_prompt_override}
         }
         "add_study_task" | "update_study_task" => {
             ensure!(

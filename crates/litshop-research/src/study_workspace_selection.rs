@@ -18,7 +18,7 @@ pub(super) fn initial_bindings(roles: &[(StudyAgentRole, AgentProfile)]) -> Resu
         let role_label = match role {
             StudyAgentRole::Coordinator => "协调", StudyAgentRole::Executor => "执行",
             StudyAgentRole::Verifier => "验证", StudyAgentRole::Writer => "写作",
-            StudyAgentRole::Reviewer => "审查", StudyAgentRole::Custom => bail!("unsupported initial role"),
+            StudyAgentRole::Reviewer => "审查", StudyAgentRole::Researcher => "研究器", StudyAgentRole::Custom => bail!("unsupported initial role"),
         };
         let mut name = format!("{role_label} · {}", p.name.trim());
         if name.len() > 128 { let mut n = 128; while !name.is_char_boundary(n) { n -= 1; } name.truncate(n); }
@@ -165,7 +165,7 @@ mod tests {
         assert_eq!(project.workspace(), workspace);
         let snapshot = project.snapshot()?;
         assert_eq!(snapshot.generation, 1);
-        assert_eq!(snapshot.agent_bindings.len(), 5);
+        assert_eq!(snapshot.agent_bindings.len(), StudyAgentRole::SELECTABLE.len());
         assert!(snapshot.agent_bindings.iter().all(|b| b.preferred && b.revision == 1 && b.profile_id == p.id));
         let raw = fs::read_to_string(project.root().join(STATE_FILE))?;
         assert!(!raw.contains("existing-owner-work") && !raw.contains("private-agent-program"));

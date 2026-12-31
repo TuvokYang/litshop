@@ -92,3 +92,34 @@ The research host port additionally checks the actual resident session's
 started-turn count, completion cursor, epoch and Ready state before/after the
 callback. Exactly one completed provider turn is needed per nonempty batch;
 a connector receipt without a verifier turn does not satisfy this port.
+
+### Resident scheduler mode
+
+An explicitly owner-reviewed `StudyAttemptReview::with_resident_literature_verifier`
+uses the existing `StudyRunner` and one real delegated Verifier ACP session.
+It requires a dedicated no-dependency, tool-free task and rejects an ordinary
+scheduled lifecycle grant. On opening it waits without a prompt. The host's
+library/task event handler calls `claim_resident_validation`, resolves any
+reviewed independent sources off the scheduler's polling loop, calls
+`dispatch_resident_validation` once with that exact ticket, and then polls
+`poll_resident_validation` for the real same-session completion. The normal
+runner does not interpret this batch as final task completion. After the
+fenced commit, the actor is idle and can receive another batch with the same
+session epoch. A second resident actor is refused; cancellation/revocation
+closes and reaps the task using normal scheduler ownership. No network route
+is automatically opened. The real controlled ACP fixture checks 5 texts as
+4+1, two actual turns, exact same session epoch, and explicit cancellation.
+Automatic GPUI/RPC event scheduling and actual provider/source connector
+wiring are separate application integration items.
+The owner-local `ResidentValidationPump` is the nonblocking event adapter:
+`on_linked_revision` only accepts an exact unit revision already in the
+reviewed attached set and coalesces duplicate wakeups. `tick` returns a
+`NeedSources` event for a bounded source-worker lookup, then accepts one
+matching `sources_ready` reply and observes the subsequent actual provider
+completion. A five-second reconciliation tick repairs missing signals. An
+unknown or changed association cannot expand scope. Current project metadata
+shares a single authority generation, so changes to associations still
+invalidate the old reviewed actor; the user must re-review the same task's
+scope/new epoch rather than silently transferring authority or creating a new
+per-literature task. A future independent reference revision can refine this
+boundary without weakening workspace or role revocation.

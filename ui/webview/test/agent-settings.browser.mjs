@@ -24,7 +24,7 @@ await new Promise(r=>server.listen(0,'127.0.0.1',r));
 const base='http://127.0.0.1:'+server.address().port;
 let browser,ws,next=0;const errors=[],requests=[];let chromeExited=false;
 const caps={editRoles:true,editWorkspacePolicy:false,editResource:false,reviewPending:false,addProfile:true,editProfile:true,deleteProfile:true};
-const profiles=Array.from({length:24},(_,i)=>({id:'p-'+i,revision:1,name:i?'测试配置 '+i:'ACP 科研配置',enabled:true,roles:['coordinator','executor','verifier','reviewer','writer','translator','assistant'],provider:'codex',model:'gpt-5',thinking:'high',capabilities:['ACP','Native'],transport:'both',contextBudget:128000,toolCount:6,connection:{kind:'managed',timeoutSeconds:90,workingDirectory:'temporary',environmentRefCount:2,persistentAuth:true,requireOsIsolation:true,osIsolationAvailable:false},prompt:{template:'evidence',customConfigured:true},network:{mode:'direct',source:'profile'},policies:{edit:'reviewer'}}));
+const profiles=Array.from({length:24},(_,i)=>({id:'p-'+i,revision:1,name:i?'测试配置 '+i:'ACP 科研配置',enabled:true,roles:['coordinator','executor','verifier','reviewer','writer','translator','assistant','researcher'],provider:'codex',model:'gpt-5',thinking:'high',capabilities:['ACP','Native'],transport:'both',contextBudget:128000,toolCount:6,connection:{kind:'managed',timeoutSeconds:90,workingDirectory:'temporary',environmentRefCount:2,persistentAuth:true,requireOsIsolation:true,osIsolationAvailable:false},prompt:{template:'evidence',customConfigured:true},network:{mode:'direct',source:'profile'},policies:{edit:'reviewer'}}));
 // Isolated typed fixture: model sources are intentionally mixed to prove
 // source labels and ACP override; no actual provider/model invocation.
 profiles[0].modelOverview={model:'gpt-5',contextWindow:200000,contextSource:'acp',maxInputTokens:180000,maxInputSource:'catalog_reference',maxOutputTokens:32000,maxOutputSource:'catalog_reference',source:'acp_with_catalog_reference',capabilities:{image_input:true,image_output:false,audio_input:true,pdf_input:true,tool_calling:true,reasoning:true,prompt_cache:true,web_search:false,asr:true},capabilitySource:'catalog_reference',acpPromptCapabilities:{text:true,image:false,audio:true,embeddedContext:false},priceInfo:[]};
@@ -107,15 +107,15 @@ try{
  assert.ok(await evaluate('document.querySelector(".agent-profile-row[open] [role=tabpanel]").textContent.includes("直连")'));
  await evaluate('document.querySelector(".agent-profile-row[open] [data-tab=connection]").click()');
  const roles=await evaluate('[...document.querySelectorAll(".agent-profile-row[open] .agent-settings-role-grid label")].map(l=>{const c=l.querySelector("input").getBoundingClientRect(),text=[...l.childNodes].find(n=>n.nodeType===3),r=document.createRange();r.selectNode(text);const b=r.getBoundingClientRect();return {name:l.textContent,check:{x:c.x,y:c.y,w:c.width,h:c.height},text:{x:b.x,y:b.y,w:b.width,h:b.height}}})');
- assert.ok(roles.length===7&&roles.every(c=>Math.abs(c.check.y+c.check.h/2-c.text.y-c.text.h/2)<=2&&Math.abs(c.check.x+c.check.w+6-c.text.x)<1),JSON.stringify(roles));
+ assert.ok(roles.length===8&&roles.every(c=>Math.abs(c.check.y+c.check.h/2-c.text.y-c.text.h/2)<=2&&Math.abs(c.check.x+c.check.w+6-c.text.x)<1),JSON.stringify(roles));
  await writeFile(path.join(evidence,'role-alignment.json'),JSON.stringify(roles,null,2));await capture('expanded.png');
- await evaluate('document.querySelector(".agent-profile-row[open] [aria-label=写作]").click()');
+ await evaluate('document.querySelector(".agent-profile-row[open] [aria-label=研究器]").click()');
  await wait('window.testIntents.some(m=>m.type==="agent.settings.review")');
  const intent=await evaluate('window.testIntents.find(m=>m.type==="agent.settings.review")');
- assert.equal(intent.viewId,'owner-view-1');assert.deepEqual(intent.command,{kind:'set_role',profileId:'p-0',profileRevision:1,role:'writer',enabled:false});
- assert.equal(await evaluate('document.querySelector(".agent-profile-row[open] [aria-label=写作]").checked'),true); // pending not optimistic
- const fresh=structuredClone(snapshot);fresh.viewId='owner-view-2';fresh.revision=2;fresh.profiles[0].revision=2;fresh.profiles[0].roles=fresh.profiles[0].roles.filter(r=>r!=='writer');
- await push(fresh);await wait('document.querySelector(".agent-profile-row[open] [aria-label=写作]")?.checked===false');
+ assert.equal(intent.viewId,'owner-view-1');assert.deepEqual(intent.command,{kind:'set_role',profileId:'p-0',profileRevision:1,role:'researcher',enabled:false});
+ assert.equal(await evaluate('document.querySelector(".agent-profile-row[open] [aria-label=研究器]").checked'),true); // pending not optimistic
+ const fresh=structuredClone(snapshot);fresh.viewId='owner-view-2';fresh.revision=2;fresh.profiles[0].revision=2;fresh.profiles[0].roles=fresh.profiles[0].roles.filter(r=>r!=='researcher');
+ await push(fresh);await wait('document.querySelector(".agent-profile-row[open] [aria-label=研究器]")?.checked===false');
  assert.equal(await evaluate('document.querySelector("input[type=search]").value'),'ACP 科研');
  await evaluate('[...document.querySelectorAll(".agent-settings-nav button")].find(b=>b.textContent==="MCP").click()');
  assert.equal(await evaluate('document.querySelector(".agent-settings-list").textContent'),'不可用');
@@ -142,7 +142,20 @@ try{
  await evaluate('window.postMessage('+JSON.stringify({version:1,type:'agent.settings.snapshot',snapshot})+',"*")');
  assert.equal(await evaluate('document.querySelectorAll(".agent-profile-row").length'),0);
  assert.equal(await evaluate('!!document.querySelector(".agent-settings-add")'),false);
+ // The production native conversation entry point renders the same approved
+ // researcher glyph from a typed isolated host snapshot. No actual provider
+ // or permission is fabricated by the component.
+ await call('Page.addScriptToEvaluateOnNewDocument',{source:'window.researchIntents=[];window.acquireVsCodeApi=()=>({postMessage:m=>window.researchIntents.push(m)});'});
+ await call('Emulation.setDeviceMetricsOverride',{width:1140,height:780,deviceScaleFactor:1,mobile:false});
+ await call('Page.navigate',{url:base+'/index.html'});await wait('window.researchIntents?.some(m=>m.type==="research.ready")');
+ const projectId='10000000-0000-4000-8000-000000000001',taskId='10000000-0000-4000-8000-000000000002';
+ const researcher={projectId,taskId,revision:1,locale:'zh-CN',taskTitle:'研究器文献核验',role:'researcher',status:'running',todos:[],messages:[],canSend:false,canStop:false,canAttach:false,queueModes:[],queue:[],attachments:[],
+   progress:{selection:'task',projectTitle:'科研验证',taskCounts:{done:0,total:2},todoCounts:{done:0,total:0},transcriptAvailable:false,actualAgent:{name:'Researcher A',role:'researcher'}}};
+ await evaluate('window.postMessage('+JSON.stringify({version:1,type:'research.snapshot',snapshot:researcher})+',"*")');
+ await wait('(()=>{const glyph=[...document.querySelectorAll(".task-title img")].find(i=>i.src.endsWith("/agent-researcher.svg"));return !!glyph&&glyph.complete&&glyph.naturalWidth>0&&glyph.title==="研究器"})()');
+ await capture('researcher-task.png');
+
  assert.equal(errors.length,0,JSON.stringify(errors));
  assert.ok(requests.every(url=>url.startsWith(base)||url==='about:blank'),JSON.stringify(requests));
- console.log('Agent settings Chromium acceptance passed: whole profile rows/full-width add/model provenance/unknown hidden/layout/search/scroll/roles/typed owner intent/resources/narrow/empty unauthenticated');
+ console.log('Agent settings Chromium acceptance passed: eight profile roles/researcher glyph/full-width add/model provenance/unknown hidden/layout/search/scroll/roles/typed owner intent/resources/narrow/empty unauthenticated');
 }finally{ws?.close();if(browser&&!chromeExited){browser.kill();await Promise.race([new Promise(r=>browser.once('exit',r)),pause(1000)])}server.close();await rm(temporary,{recursive:true,force:true})}

@@ -53,7 +53,7 @@ struct CreateDialog {
     workspace: Entity<InputState>,
     picked: Option<(String, PathBuf)>,
     profiles: Vec<AgentProfile>,
-    choices: [Option<AgentProfile>; 5],
+    choices: [Option<AgentProfile>; StudyAgentRole::SELECTABLE.len()],
     error: Option<String>,
     saving: std::rc::Rc<Cell<bool>>,
 }

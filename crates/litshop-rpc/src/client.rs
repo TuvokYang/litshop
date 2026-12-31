@@ -119,8 +119,8 @@ fn valid_agent_settings_view(view:&AgentSettingsProfiles,session:&str,can_review
             &&r.id.starts_with(&format!("builtin/{}/",r.module))&&safe(&r.id,128)
             &&r.id.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||matches!(b,b'-'|b'/'))&&resources.insert(&r.id))
         &&view.profiles.iter().all(|p|safe(&p.id,64)&&p.id.bytes().all(|b|b.is_ascii_alphanumeric()||b==b'-'||b==b'_')
-            &&ids.insert(&p.id)&&p.revision>0&&safe(&p.name,256)&&p.roles.len()<=7
-            &&p.roles.iter().all(|r|matches!(AgentSettingsRole::try_from(*r),Ok(AgentSettingsRole::Coordinator|AgentSettingsRole::Executor|AgentSettingsRole::Verifier|AgentSettingsRole::Writer|AgentSettingsRole::Reviewer|AgentSettingsRole::Translator|AgentSettingsRole::Assistant)))
+            &&ids.insert(&p.id)&&p.revision>0&&safe(&p.name,256)&&p.roles.len()<=8
+            &&p.roles.iter().all(|r|matches!(AgentSettingsRole::try_from(*r),Ok(AgentSettingsRole::Coordinator|AgentSettingsRole::Executor|AgentSettingsRole::Verifier|AgentSettingsRole::Writer|AgentSettingsRole::Reviewer|AgentSettingsRole::Translator|AgentSettingsRole::Assistant|AgentSettingsRole::Researcher)))
             &&p.roles.iter().collect::<BTreeSet<_>>().len()==p.roles.len()
             &&p.declared_provider.as_ref().is_none_or(|v|safe(v,64))
             &&p.context_budget.is_none_or(|n|n>0)
@@ -162,24 +162,37 @@ impl Client {
         Self::connect_with_host_and_progress_archive(options,Box::new(NoHost),Some(archive_base))
     }
     pub fn connect_with_host_and_progress_archive(options: SpawnOptions, host: Box<dyn HostBridge>,archive_base:Option<PathBuf>) -> Result<Self> {
-        Self::connect_reviewed(options,host,archive_base,None,None)
+        Self::connect_reviewed(options,host,archive_base,None,None,None)
     }
     /// Native local host call only, after explicit owner selection of the
     /// configuration directory and optional exact role review capability.
     /// Ordinary/default clients always pass None and cannot advertise owner
     /// settings. No provider launch or program permissions are implied.
     pub fn connect_with_agent_settings(options:SpawnOptions,host:Box<dyn HostBridge>,settings_root:PathBuf,allow_role_writes:bool)->Result<Self>{
-        Self::connect_reviewed(options,host,None,Some((settings_root,allow_role_writes)),None)
+        Self::connect_reviewed(options,host,None,Some((settings_root,allow_role_writes)),None,None)
     }
     /// Explicit local owner directory for .research import/export, independent
     /// from the read-only task history archive.
     pub fn connect_with_research_archive(options:SpawnOptions,base:PathBuf,history_root:PathBuf)->Result<Self>{
-        Self::connect_reviewed(options,Box::new(NoHost),None,None,Some((base,history_root)))
+        Self::connect_reviewed(options,Box::new(NoHost),None,None,Some((base,history_root)),None)
     }
-    fn connect_reviewed(options:SpawnOptions,host:Box<dyn HostBridge>,archive_base:Option<PathBuf>,settings:Option<(PathBuf,bool)>,research_archive:Option<(PathBuf,PathBuf)>)->Result<Self>{
+    /// Explicit reviewed native owner application only; never use this from
+    /// a browser preview adapter. The daemon does not inherit credentials or
+    /// arbitrary environment references from the caller. Native provider auth
+    /// is a separately reviewed advertised method, not a credential input.
+    pub fn connect_with_native_independent_agent(options:SpawnOptions,host:Box<dyn HostBridge>,
+        config_root:PathBuf,workspace_base:Option<PathBuf>)->Result<Self>{
+        Self::connect_reviewed(options,host,None,None,None,Some((config_root,workspace_base)))
+    }
+    fn connect_reviewed(options:SpawnOptions,host:Box<dyn HostBridge>,archive_base:Option<PathBuf>,settings:Option<(PathBuf,bool)>,research_archive:Option<(PathBuf,PathBuf)>,
+        native:Option<(PathBuf,Option<PathBuf>)>)->Result<Self>{
         ensure!(research_archive.as_ref().is_none_or(|(p,h)|p.is_absolute()&&h.is_absolute()&&options.research_base.is_some()&&!options.metadata_writes&&settings.is_none()),"Explicit local research archive owner roots required");
         ensure!(archive_base.as_ref().is_none_or(|p|p.is_absolute()&&options.research_base.is_some()),"Explicit reviewed research and archive bases required");
         let declared=host.capabilities();
+        ensure!(native.as_ref().is_none_or(|(root,base)|root.is_absolute()&&root.file_name().is_some_and(|s|s=="litshop")
+            &&base.as_ref().is_none_or(|b|b.is_absolute())&&declared.independent_chat_owner&&declared.native_independent_agent_review
+            &&!options.metadata_writes&&options.research_base.is_none()&&settings.is_none()&&research_archive.is_none()&&archive_base.is_none()),
+            "Explicit reviewed native independent Agent host and separate roots required");
         ensure!(settings.as_ref().is_none_or(|(p,write)|p.is_absolute()&&declared.agent_settings_owner&&(!*write||declared.agent_role_review)),"Explicit reviewed native settings host required");
         ensure!(
             options.executable.is_absolute()
@@ -226,6 +239,12 @@ impl Client {
             command.arg("--agent-settings-root").arg(root);
             if *allow_role_writes{command.args(["--agent-role-writes","allow"]);}
         }
+        if let Some((root,base))=&native{
+            let reviewed=crate::roots::RootBinding::open(root)?;
+            ensure!(reviewed.path()==root,"Canonical native Agent configuration directory required");
+            command.arg("--native-independent-agent-root").arg(root);
+            if let Some(base)=base{command.arg("--independent-chat-workspace-base").arg(base);}
+        }
         if options.metadata_writes {
             command.args(["--metadata-writes", "allow"]);
         }
@@ -242,6 +261,16 @@ impl Client {
         for key in ["SystemRoot", "WINDIR", "TEMP", "TMP", "LANG", "LC_ALL"] {
             if let Some(v) = std::env::var_os(key) {
                 command.env(key, v);
+            }
+        }
+        if let Some((root,_))=&native{
+            let parent=root.parent().context("Missing native Agent configuration parent")?;
+            #[cfg(windows)] command.env("LOCALAPPDATA",parent);
+            #[cfg(not(windows))] command.env("XDG_CONFIG_HOME",parent);
+            // Standard executable lookup is needed by some reviewed ACP peers;
+            // never forward arbitrary profile refs, tokens, HOME or proxy env.
+            for key in ["PATH","COMSPEC","TMPDIR"]{
+                if let Some(value)=std::env::var_os(key){command.env(key,value);}
             }
         }
         let mut child = command
@@ -297,6 +326,9 @@ impl Client {
             preview_capability: declared.preview_capability,
             agent_settings_owner:settings.is_some()&&declared.agent_settings_owner,
             agent_role_review:settings.as_ref().is_some_and(|(_,allow)|*allow)&&declared.agent_role_review,
+            independent_chat_owner:native.is_some()&&declared.independent_chat_owner,
+            native_independent_agent_review:native.is_some()&&declared.native_independent_agent_review,
+            native_independent_agent_auth:native.is_some()&&declared.native_independent_agent_auth,
             ..Default::default()
         };
         let caps = match client.request(Method::Initialize(Initialize {
@@ -307,7 +339,14 @@ impl Client {
             Reply::Capabilities(c) => c,
             _ => bail!("Expected application capabilities"),
         };
-        ensure!(!caps.independent_chat_read&&!caps.independent_chat_create&&caps.independent_chat_session.is_empty()&&!caps.independent_agent_runtime&&caps.independent_agent_session.is_empty(),"Unexpected standalone owner scope");
+        ensure!(!caps.independent_agent_runtime&&caps.independent_agent_session.is_empty()
+            &&caps.independent_chat_read==native.is_some()
+            &&caps.independent_chat_create==native.as_ref().is_some_and(|(_,base)|base.is_some())
+            &&(if caps.independent_chat_read{crate::native_independent_agent::uuid(&caps.independent_chat_session)}else{caps.independent_chat_session.is_empty()})
+            &&caps.native_independent_agent_owner==native.is_some()
+            &&caps.native_independent_agent_auth==(native.is_some()&&declared.native_independent_agent_auth)
+            &&(if caps.native_independent_agent_owner{crate::native_independent_agent::uuid(&caps.native_independent_agent_session)}else{caps.native_independent_agent_session.is_empty()}),
+            "Unexpected standalone owner scope");
         ensure!(
             caps.protocol_version == PROTOCOL_VERSION
                 && caps.library_read
@@ -333,6 +372,7 @@ impl Client {
                 && (!caps.research_progress_coordinator_events||(caps.research_progress_events&&caps.research_coordinator_progress))
                 && (!caps.research_coordinator_history||(caps.research_coordinator_progress&&archive_base.is_some()))
                 && (!caps.research_task_history||(caps.research_progress&&archive_base.is_some()))
+                && (!caps.research_handoff_history||caps.research_progress)
                 && (if caps.research_progress {
                     caps.research_read&&options.research_base.is_some()
                         && uuid::Uuid::parse_str(&caps.research_progress_session).is_ok_and(|u|u.get_version_num()==4&&u.to_string()==caps.research_progress_session)
@@ -344,7 +384,8 @@ impl Client {
                         &&caps.research_progress_max_page==0&&caps.research_progress_idle_ms==0
                 })
                 && caps.max_frame_bytes == MAX_FRAME_BYTES as u32
-                && caps.max_page == MAX_PAGE,
+                && caps.max_page == MAX_PAGE
+                && caps.desktop_cell_max_batch<=MAX_DESKTOP_CELL_BATCH,
             "Unsupported application daemon capabilities"
         );
         client.caps = Some(caps);
@@ -366,6 +407,15 @@ impl Client {
         match self.request(Method::SearchLibrary(p))? {
             Reply::ItemPage(v) => Ok(v),
             _ => self.unexpected(),
+        }
+    }
+    pub fn read_desktop_cells(&mut self,expected:&[(String,u64)])->Result<Vec<DesktopCellRow>>{
+        let limit=self.capabilities().desktop_cell_max_batch;
+        ensure!(limit>0&&limit<=MAX_DESKTOP_CELL_BATCH&&expected.len()<=limit as usize,"Desktop cell read unavailable or oversized");
+        let items=expected.iter().map(|(id,revision)|DesktopCellIdentity{id:id.clone(),revision:*revision}).collect();
+        match self.request(Method::ReadDesktopCells(ReadDesktopCells{items}))?{
+            Reply::DesktopCells(page) if crate::native_read::valid_cell_batch(expected,&page.rows)=>Ok(page.rows),
+            _=>self.unexpected(),
         }
     }
     pub fn get(&mut self, p: GetItem) -> Result<ItemDetail> {
@@ -418,10 +468,15 @@ impl Client {
             scope:Some(scope.clone()),selection:Some(selection.clone()),cursor,limit}))?;
         let Reply::ResearchProgressPage(v)=reply else{return self.unexpected()};
         use research_progress_page::Rows;use research_progress_selection::Kind;
+        // Explicit known role numbers only. Custom is legacy wire6, never
+        // a new selectable/delegatable role; an unknown number must not
+        // be silently presented as a generic Researcher.
+        let known_role=|value:i32|ResearchRole::try_from(value).is_ok_and(|r|r!=ResearchRole::Unspecified);
+        let agent_role=|a:&ResearchAgentReceipt|a.role.as_ref().is_none_or(|r|known_role(r.role));
         let n=match (selection.kind.as_ref(),v.rows.as_ref()){
-            (Some(Kind::Tasks(_)),Some(Rows::Tasks(r)))=>r.rows.len(),
+            (Some(Kind::Tasks(_)),Some(Rows::Tasks(r))) if r.rows.iter().all(|t|t.assigned_role.as_ref().is_none_or(|a|known_role(a.role))&&t.actual_attempt_agent.as_ref().is_none_or(agent_role))=>r.rows.len(),
             (Some(Kind::Todos(_)),Some(Rows::Todos(r)))=>r.rows.len(),
-            (Some(Kind::Attempts(_)),Some(Rows::Attempts(r)))=>r.rows.len(),
+            (Some(Kind::Attempts(_)),Some(Rows::Attempts(r))) if r.rows.iter().all(|t|t.actual_agent.as_ref().is_none_or(agent_role))=>r.rows.len(),
             _=>return self.unexpected(),
         };
         let end=offset.checked_add(n as u32);
@@ -489,7 +544,7 @@ impl Client {
         let id=|s:&str|uuid::Uuid::parse_str(s).is_ok_and(|u|!u.is_nil()&&u.to_string()==s);
         let role=|r:&ResearchRoleReceipt,coordinator:bool|r.project_id==scope.project_id&&r.project_generation>0&&r.project_generation<=scope.project_generation
             &&id(&r.binding_id)&&r.binding_revision>0&&!r.name.trim().is_empty()&&r.name.len()<=128
-            &&if coordinator{r.role==ResearchRole::Coordinator as i32}else{[ResearchRole::Executor,ResearchRole::Verifier,ResearchRole::Reviewer,ResearchRole::Writer].iter().any(|k|*k as i32==r.role)};
+            &&if coordinator{r.role==ResearchRole::Coordinator as i32}else{[ResearchRole::Executor,ResearchRole::Verifier,ResearchRole::Reviewer,ResearchRole::Writer,ResearchRole::Researcher].iter().any(|k|*k as i32==r.role)};
         let profile=|s:&str|!s.is_empty()&&s.len()<=64&&s.bytes().all(|c|c.is_ascii_alphanumeric()||c==b'-'||c==b'_');
         let text=|t:&CoordinatorRecordedText,max:usize,revision:u64|!t.value.is_empty()&&t.value.trim()==t.value&&t.value.chars().count()<=max
             &&!t.value.chars().any(char::is_control)&&t.sequence>0&&t.sequence<=revision&&t.committed_ms>0
@@ -564,6 +619,58 @@ impl Client {
         }
         if position.turn_index>v.total_turns||v.next!=(position.turn_index<v.total_turns).then_some(position)
             ||v.next.is_some()&&v.chunks.len()!=limit as usize{return self.unexpected()}
+        Ok(v)
+    }
+    /// Read the same canonical bounded handoff event from either side.
+    /// Detail selection is explicit and exact, never a path or model grant.
+    pub fn read_handoff_history(&mut self,scope:ResearchProgressScope,participant_id:String,after_sequence:u64,limit:u32,event_id:Option<String>)->Result<HandoffHistoryPage>{
+        let id=|s:&str|uuid::Uuid::parse_str(s).is_ok_and(|u|u.get_version_num()==4&&u.to_string()==s);
+        ensure!(self.capabilities().research_handoff_history&&id(&participant_id)&&(1..=32).contains(&limit)
+            &&event_id.as_ref().is_none_or(|v|id(v)&&after_sequence==0&&limit==1),"Handoff history unavailable or invalid");
+        let session=self.progress_session()?;
+        let reply=self.request(Method::ReadHandoffHistory(ReadHandoffHistory{progress_session:session,scope:Some(scope.clone()),participant_id:participant_id.clone(),after_sequence,limit,event_id:event_id.clone()}))?;
+        let Reply::HandoffHistoryPage(v)=reply else{return self.unexpected()};
+        if v.scope.as_ref()!=Some(&scope)||v.participant_id!=participant_id||v.rows.len()>limit as usize
+            ||event_id.is_some()&&v.rows.len()!=1||v.next_after_sequence.is_some()&&v.rows.len()!=limit as usize{return self.unexpected()}
+        let endpoint=|e:&ResearchHandoffEndpoint|{
+            id(&e.participant_id)&&e.revision>0&&match ResearchHandoffEndpointKind::try_from(e.kind){
+                Ok(ResearchHandoffEndpointKind::Task)=>e.session_epoch.is_none()&&e.attempt_id.as_ref().is_none_or(|s|id(s)),
+                Ok(ResearchHandoffEndpointKind::Coordinator)=>e.attempt_id.is_none()&&e.session_epoch.as_ref().is_some_and(|s|id(s)),
+                _=>false}
+        };
+        let mut prior=after_sequence;let mut seen=std::collections::BTreeSet::new();
+        let guard=litshop_plugins::execution_result_guard::ResultGuard::default();
+        for row in &v.rows{
+            let (Some(source),Some(target))=(&row.source,&row.target)else{return self.unexpected()};
+            let state=ResearchHandoffState::try_from(row.state);
+            let claimed=matches!(state,Ok(ResearchHandoffState::ApiClaimed|ResearchHandoffState::ApiAdmitted|ResearchHandoffState::ApiUncertain));
+            let admitted=matches!(state,Ok(ResearchHandoffState::ApiAdmitted));
+            let direction=if source.participant_id==participant_id{ResearchHandoffDirection::Outgoing}else if target.participant_id==participant_id{ResearchHandoffDirection::Incoming}else{return self.unexpected()};
+            if !id(&row.event_id)||!seen.insert(&row.event_id)||event_id.as_ref().is_some_and(|id|id!=&row.event_id)
+                ||row.project_generation==0||row.project_generation>scope.project_generation||row.sequence<=prior||row.revision<row.sequence||scope.schedule_revision.is_none_or(|head|row.revision>head)
+                ||!endpoint(source)||!endpoint(target)||source.participant_id==target.participant_id||row.direction!=direction as i32
+                ||ResearchHandoffKind::try_from(row.kind).is_err()||row.kind==ResearchHandoffKind::Unspecified as i32
+                ||state.is_err()||row.state==ResearchHandoffState::Unspecified as i32||row.summary.trim().is_empty()||row.summary.chars().count()>128||row.summary.chars().any(char::is_control)
+                ||guard.check_bytes(row.summary.as_bytes()).is_err()||row.created_ms==0||row.updated_ms<row.created_ms||row.attempts>3
+                ||row.reference_count>16||row.artifact_count>16||row.todo_count>32||claimed!=row.receive_attempt_id.is_some()||claimed!=row.receive_session_epoch.is_some()
+                ||row.receive_attempt_id.as_ref().is_some_and(|v|!id(v))||row.receive_session_epoch.as_ref().is_some_and(|v|!id(v))
+                ||admitted!=row.admitted_turn.is_some()||row.admitted_turn==Some(0)||event_id.is_some()!=row.detail.is_some(){return self.unexpected()}
+            if let Some(detail)=&row.detail{
+                if detail.references.len()!=row.reference_count as usize||detail.artifacts.len()!=row.artifact_count as usize||detail.remaining_todo_ids.len()!=row.todo_count as usize
+                    ||detail.references.iter().any(|r|!id(&r.reference_id)||!id(&r.unit_id)||r.reference_generation==0||r.unit_revision==0
+                        ||ResearchHandoffReferenceStatus::try_from(r.status).is_err()||r.status==0||r.doi.as_ref().is_some_and(|d|d.len()>512||guard.check_bytes(d.as_bytes()).is_err())
+                        ||match r.locator.as_ref(){Some(research_handoff_reference::Locator::PdfPage(p))=>*p==0||*p>1_000_000,Some(research_handoff_reference::Locator::SectionTitle(t))=>t.trim().is_empty()||t.chars().count()>128||guard.check_bytes(t.as_bytes()).is_err(),None=>false})
+                    ||detail.artifacts.iter().any(|a|!(a.sha256.len()==64&&a.sha256.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f')))||litshop_plugins::validate_workspace_relative_path(&a.relative_path).is_err())
+                    ||detail.remaining_todo_ids.iter().any(|id_|!id(id_))
+                    ||(row.kind==ResearchHandoffKind::Verification as i32)!=detail.verification.is_some()
+                    ||detail.verification.as_ref().is_some_and(|f|ResearchHandoffVerificationCategory::try_from(f.category).is_err()||f.category==0
+                        ||ResearchHandoffVerificationOutcome::try_from(f.outcome).is_err()||f.outcome==0||f.summary.trim().is_empty()||f.summary.chars().count()>128||guard.check_bytes(f.summary.as_bytes()).is_err()
+                        ||f.reference_ids.len()>16||f.artifact_paths.len()>16||f.reference_ids.iter().any(|r|!detail.references.iter().any(|v|v.reference_id==*r))
+                        ||f.artifact_paths.iter().any(|p|!detail.artifacts.iter().any(|v|v.relative_path==*p))){return self.unexpected()}
+            }
+            prior=row.sequence;
+        }
+        if v.next_after_sequence.is_some_and(|next|next!=prior||event_id.is_some()) {return self.unexpected()}
         Ok(v)
     }
     pub fn read_task_history(&mut self,scope:ResearchProgressScope,task_id:String,attempt_id:String,expected_claim_revision:u64,
@@ -726,6 +833,71 @@ impl Client {
             _=>self.unexpected(),
         }
     }
+    pub fn native_independent_profiles(&mut self)->Result<NativeIndependentProfiles>{
+        ensure!(self.capabilities().native_independent_agent_owner,"Native independent Agent owner unavailable");
+        let session=self.capabilities().native_independent_agent_session.clone();
+        match self.request(Method::NativeIndependentProfiles(NativeIndependentProfilesRequest{owner_session:session.clone()}))?{
+            Reply::NativeIndependentProfiles(v)=>{
+                let mut seen=std::collections::BTreeSet::new();
+                ensure!(v.owner_session==session&&crate::native_independent_agent::uuid(&v.list_id)&&v.profiles.len()<=64
+                    &&v.profiles.iter().all(|p|crate::native_independent_agent::uuid(&p.selection_id)&&seen.insert(&p.selection_id)
+                        &&p.profile_revision>0&&!p.name.trim().is_empty()&&p.name.len()<=256&&!p.name.chars().any(char::is_control)),
+                    "Invalid native profile selector");
+                Ok(v)
+            },_=>self.unexpected()
+        }
+    }
+    pub fn native_independent_status(&mut self,chat_id:&str,expected_epoch:Option<String>)->Result<NativeIndependentStatus>{
+        ensure!(self.capabilities().native_independent_agent_owner,"Native independent Agent owner unavailable");
+        let session=self.capabilities().native_independent_agent_session.clone();
+        let req=NativeIndependentStatusRequest{owner_session:session.clone(),chat_id:chat_id.into(),expected_epoch};
+        match self.request(Method::NativeIndependentStatus(req))?{
+            Reply::NativeIndependentStatus(v)=>{
+                let state=v.state.as_ref().context("Missing native independent state")?;
+                ensure!(state.owner_session==session&&state.chat_id==chat_id&&crate::native_independent_agent::uuid(&state.view_id)
+                    &&state.catalog_revision>0&&state.session_epoch.as_ref().is_none_or(|e|crate::native_independent_agent::uuid(e))
+                    &&state.active_turn.is_none_or(|n|n>0)
+                    &&matches!(IndependentAgentPhase::try_from(state.phase),Ok(IndependentAgentPhase::Disconnected|IndependentAgentPhase::Opening|IndependentAgentPhase::Ready|IndependentAgentPhase::Running|IndependentAgentPhase::Closing|IndependentAgentPhase::Closed|IndependentAgentPhase::Failed))
+                    &&IndependentAgentOutcome::try_from(state.last_outcome).is_ok()
+                    &&state.active_agent_text.as_ref().is_none_or(|s|s.len()<=64*1024&&litshop_plugins::execution_result_guard::ResultGuard::default().check_bytes(s.as_bytes()).is_ok()),
+                    "Invalid native independent state");
+                Ok(v)
+            },_=>self.unexpected()
+        }
+    }
+    /// This call invokes the exact reverse native HostBridge callback. There is
+    /// no approve Boolean in the application request; capability alone is not
+    /// sufficient. The caller must bind an actual owner action in its HostBridge.
+    pub fn native_independent_control(&mut self,req:NativeIndependentControlRequest)->Result<NativeIndependentControlResult>{
+        ensure!(self.capabilities().native_independent_agent_owner&&req.owner_session==self.capabilities().native_independent_agent_session,
+            "Native independent owner session mismatch");
+        match self.request(Method::NativeIndependentControl(req))?{
+            Reply::NativeIndependentControlResult(v)=>Ok(v),_=>self.unexpected()
+        }
+    }
+    pub fn native_list_independent_chats(&mut self,limit:u32,before:Option<u64>)->Result<IndependentChatPage>{
+        ensure!(self.capabilities().native_independent_agent_owner&&self.capabilities().independent_chat_read,"Native catalog unavailable");
+        let owner_session=self.capabilities().independent_chat_session.clone();
+        match self.request(Method::ListIndependentChats(ListIndependentChats{owner_session,limit,before}))?{
+            Reply::IndependentChatPage(v)=>Ok(v),_=>self.unexpected()
+        }
+    }
+    /// Explicit owner creation in the reviewed startup workspace base only.
+    pub fn native_create_independent_chat(&mut self,chat_id:String)->Result<IndependentChatSummary>{
+        ensure!(self.capabilities().native_independent_agent_owner&&self.capabilities().independent_chat_create,"Native catalog creation unavailable");
+        let owner_session=self.capabilities().independent_chat_session.clone();
+        match self.request(Method::CreateIndependentChat(CreateIndependentChat{owner_session,chat_id}))?{
+            Reply::IndependentChatCreated(v)=>Ok(v),_=>self.unexpected()
+        }
+    }
+    pub fn native_read_independent_chat(&mut self,chat_id:String,revision:u64,cursor:Option<IndependentChatCursor>,limit:u32)->Result<IndependentChatHistory>{
+        ensure!(self.capabilities().native_independent_agent_owner&&self.capabilities().independent_chat_read,"Native catalog unavailable");
+        let owner_session=self.capabilities().independent_chat_session.clone();
+        match self.request(Method::ReadIndependentChat(ReadIndependentChat{owner_session,chat_id,expected_revision:revision,cursor,limit}))?{
+            Reply::IndependentChatHistory(v)=>Ok(v),_=>self.unexpected()
+        }
+    }
+
     fn unexpected<T>(&mut self) -> Result<T> {
         self.stop();
         bail!("Unexpected typed application response")
@@ -754,6 +926,8 @@ impl Client {
         self.next_id += 1;
         let initializing = matches!(method, Method::Initialize(_));
         let role_request=match &method{Method::ChangeAgentSettingsRole(request)=>Some(request.clone()),_=>None};
+        let native_request=match &method{Method::NativeIndependentControl(request)=>Some(request.clone()),_=>None};
+        let native_status_request=match &method{Method::NativeIndependentStatus(request)=>Some(request.clone()),_=>None};
         let request = Frame {
             direction: Some(Direction::ApplicationRequest(ApplicationRequest {
                 request_id: id,
@@ -768,6 +942,7 @@ impl Client {
         let start = Instant::now();
         let mut reverse_seen = false;
         let mut role_approved=None;
+        let mut native_approved=None;
         loop {
             ensure!(
                 !self.abort.0.load(Ordering::Acquire),
@@ -817,6 +992,22 @@ impl Client {
                             role_approved=Some(approved);
                             HostReply::AgentSettingsRoleDecision(AgentSettingsRoleDecision{review_id:review.review_id,requested:review.requested,approved})
                         }
+                        Some(HostMethod::ReviewNativeIndependentAction(review))
+                            if self.caps.as_ref().is_some_and(|c|c.native_independent_agent_owner)
+                            &&native_request.as_ref().is_some_and(|req|crate::native_independent_agent::valid_action_review(req,&review))=>{
+                            let approved=self.host.review_native_independent_action(&review);
+                            native_approved=Some(approved);
+                            HostReply::NativeIndependentActionDecision(NativeIndependentAgentDecision{
+                                review_id:review.review_id,request_sha256:review.request_sha256,review_sha256:review.review_sha256,approved})
+                        }
+                        Some(HostMethod::ReviewNativeIndependentAuth(review))
+                            if self.caps.as_ref().is_some_and(|c|c.native_independent_agent_auth)
+                            &&native_status_request.as_ref().is_some_and(|req|crate::native_independent_agent::valid_auth_review(req,&review))=>{
+                            let selected_id=self.host.review_native_independent_auth(&review)
+                                .filter(|id|review.choices.iter().any(|c|&c.selection_id==id));
+                            HostReply::NativeIndependentAuthDecision(NativeIndependentAgentAuthDecision{
+                                review_id:review.review_id,review_sha256:review.review_sha256,selected_id})
+                        }
                         _ => HostReply::Error(RpcError::new(
                             -32601,
                             "Host operation unsupported in protocol v1",
@@ -849,6 +1040,19 @@ impl Client {
                             ensure!(role_approved.is_some()&&(!result.applied||role_approved==Some(true)),"Role result without exact native review");
                             Ok(Reply::AgentSettingsRoleResult(result))
                         },
+                        Some(Reply::NativeIndependentControlResult(result)) if native_request.is_some()=>{
+                            let req=native_request.as_ref().unwrap();
+                            ensure!(native_approved==Some(true)&&result.applied,
+                                "Native Agent result without exact approved reverse review");
+                            match IndependentAgentOperation::try_from(req.operation)?{
+                                IndependentAgentOperation::Start=>ensure!(result.admitted_turn.is_none()&&result.session_epoch.as_ref().is_some_and(|e|crate::native_independent_agent::uuid(e))&&result.history_persisted,
+                                    "Invalid native Agent launch receipt"),
+                                IndependentAgentOperation::Send=>ensure!(result.admitted_turn.is_some_and(|n|n>0)&&result.session_epoch.is_none(),"Invalid native Agent send receipt"),
+                                IndependentAgentOperation::Stop|IndependentAgentOperation::Close=>ensure!(result.admitted_turn.is_none()&&result.session_epoch.is_none(),"Invalid native Agent control receipt"),
+                                _=>bail!("Unknown native Agent operation"),
+                            }
+                            Ok(Reply::NativeIndependentControlResult(result))
+                        }
                         Some(result) => Ok(result),
                         None => Err(anyhow::anyhow!("Missing application RPC result")),
                     };
@@ -861,8 +1065,18 @@ impl Client {
         self.abort.cancel();
         self.writer.take();
         if let Some(mut child) = self.child.take() {
-            let _ = child.kill();
-            let _ = child.wait();
+            // Native owner daemon owns real ACP children. Give inherited
+            // stdio EOF its bounded shutdown/reap path before kill fallback.
+            let native=self.caps.as_ref().is_some_and(|c|c.native_independent_agent_owner);
+            let mut exited=false;
+            if native{
+                let deadline=Instant::now()+Duration::from_secs(9);
+                while Instant::now()<deadline{
+                    if child.try_wait().ok().flatten().is_some(){exited=true;break;}
+                    thread::sleep(Duration::from_millis(20));
+                }
+            }
+            if !exited{let _=child.kill();let _=child.wait();}
         }
         let (_, replacement) = mpsc::sync_channel(1);
         drop(std::mem::replace(&mut self.reader, replacement));
