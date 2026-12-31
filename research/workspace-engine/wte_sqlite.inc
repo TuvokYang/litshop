@@ -102,11 +102,15 @@ FrameMeta frame_meta(const Wire& source) {
             }
         }
         if(record==Record::PreparedNative)static_cast<void>(get_native(w));
-    } else if(record==Record::Committed) {
+    } else if(record==Record::Committed||record==Record::CommittedWithStaging) {
         m.operation=w.get();m.generation=w.get();m.at=w.get();m.state="committed";
         auto count=w.get();require(count>0&&count<=4096,"terminal index bound");
         for(U64 i=0;i<count;++i) {
             static_cast<void>(w.path());static_cast<void>(w.get());static_cast<void>(get_optional_stamp(w));
+        }
+        if(record==Record::CommittedWithStaging){
+            auto n=w.get();require(n>0&&n<=4096,"terminal staging metadata bound");
+            for(U64 i=0;i<n;++i){static_cast<void>(w.path());static_cast<void>(get_stamp(w));}
         }
     } else if(record==Record::SimpleEvent||record==Record::NativeCheckpoint) {
         m.operation=w.get();m.generation=w.get();m.actor=w.str();m.action=w.str();m.state=w.str();
@@ -128,6 +132,7 @@ struct SqlState {
             require(seq>0&&!pending&&m.operation>last&&m.generation==generation,"sqlite prepared CAS mismatch");
             n.pending=n.last=m.operation;break;
         case Record::Committed:
+        case Record::CommittedWithStaging:
             require(seq>0&&pending==m.operation&&pending&&m.generation==generation+1,"sqlite terminal CAS mismatch");
             n.generation=m.generation;n.pending=0;break;
         case Record::SimpleEvent:
@@ -155,6 +160,8 @@ class SqliteJournal final : public JournalPort {
     Fd lock_;
     std::unique_ptr<Db> db_;
     SqlState state_;
+    U64 data_version_{};
+    std::pair<dev_t,ino_t> db_identity_{};
     bool poisoned_{},abort_next_{};
     static Fd acquire_file(const Root& root,std::string_view name,bool reopen) {
         if(!reopen)return root.create(std::string(name));
@@ -180,7 +187,7 @@ public:
         checked(::flock(lock_.get(),LOCK_EX|LOCK_NB),"exclusive sqlite writer/FS lease");
         checked(::fsync(lock_.get()),"sqlite lease sync");root_.flush_parent("writer.lock");
         auto pinned=acquire_file(root_,"journal.sqlite3",reopen);
-        auto identity=stamp(pinned);
+        auto identity=stamp(pinned);db_identity_={identity.dev,identity.ino};
         // Refuse preexisting redirected SQLite sidecars before library open.
         static_cast<void>(root_.open("journal.sqlite3-wal"));
         static_cast<void>(root_.open("journal.sqlite3-shm"));
@@ -195,7 +202,7 @@ public:
         require(db_->scalar("PRAGMA synchronous")==2&&db_->scalar("PRAGMA foreign_keys")==1,"FULL synchronous unavailable");
         if(!reopen){create_schema();root_.flush_parent("journal.sqlite3");}
         require(sqlite3_db_config(db_->get(),SQLITE_DBCONFIG_DEFENSIVE,1,nullptr)==SQLITE_OK,"sqlite defensive mode");
-        state_=read_sql_state(*db_);
+        state_=read_sql_state(*db_);data_version_=db_->scalar("PRAGMA data_version");
     }
     const Root& storage() const override{return root_;}
     std::vector<Wire> load() override {
@@ -223,7 +230,7 @@ public:
                 versions.erase(hit);
             }
             require(versions.empty(),"sqlite version index missing");
-            db_->exec("COMMIT");state_=derived;return frames;
+            db_->exec("COMMIT");state_=derived;data_version_=db_->scalar("PRAGMA data_version");return frames;
         }catch(...){try{db_->exec("ROLLBACK");}catch(...){}throw;}
     }
     void append(Wire&& w) override {
@@ -256,6 +263,15 @@ public:
             root_.flush_parent("journal.sqlite3");
             state_=next;poisoned_=false;
         }catch(...){try{db_->exec("ROLLBACK");}catch(...){}throw;}
+    }
+    bool unchanged() override {
+        try{
+            auto f=root_.open("journal.sqlite3");
+            auto before=db_->scalar("PRAGMA data_version");
+            return !poisoned_&&f&&std::pair<dev_t,ino_t>{stamp(*f).dev,stamp(*f).ino}==db_identity_
+                &&before==data_version_&&read_sql_state(*db_)==state_
+                &&db_->scalar("PRAGMA data_version")==before;
+        }catch(const std::exception&){return false;}
     }
     U64 size() const override{return state_.bytes;}
     U64 file_bytes() const override{

@@ -4,6 +4,7 @@
 #include <array>
 #include <cerrno>
 #include <chrono>
+#include <charconv>
 #include <cstdint>
 #include <cstring>
 #include <filesystem>
@@ -36,6 +37,7 @@
 #include <sys/wait.h>
 #include <sys/stat.h>
 #include <sys/vfs.h>
+#include <sys/statvfs.h>
 #include <unistd.h>
 #ifdef WTE_WITH_SQLITE
 #include <sqlite3.h>
@@ -201,9 +203,33 @@ public:
         return resolved;
     }
     std::string fixture_sqlite_path() const{return fixture_directory_path()+"/journal.sqlite3";}
+    U64 available_bytes() const {
+        struct statvfs s{};checked(::fstatvfs(fd_.get(),&s),"private storage free-space probe");
+        U64 unit=static_cast<U64>(s.f_frsize),available=static_cast<U64>(s.f_bavail);
+        require(unit>0,"invalid filesystem free-space unit");
+        if(available>std::numeric_limits<U64>::max()/unit)return std::numeric_limits<U64>::max();
+        return available*unit;
+    }
     std::pair<dev_t, ino_t> identity() const {
         auto s = stat_fd(fd_);
         return {s.st_dev, s.st_ino};
+    }
+    std::map<Path,U64> fixture_flat_storage_sizes() const {
+        // Metadata-only quota accounting in the private version store.
+        // Unknown entries are counted (or fail closed), never deleted.
+        Fd scanfd(checked(::openat(fd_.get(),".",O_RDONLY|O_DIRECTORY|O_NOFOLLOW|O_CLOEXEC),"open quota root"));
+        int n=checked(::fcntl(scanfd.get(),F_DUPFD_CLOEXEC,0),"duplicate quota root");
+        DIR* raw=::fdopendir(n);if(!raw){::close(n);sysfail("fdopendir quota root");}
+        struct Close{DIR* value;~Close(){::closedir(value);}} close{raw};
+        std::map<Path,U64> files;
+        while(true){
+            errno=0;auto* item=::readdir(raw);if(!item){if(errno)sysfail("readdir quota root");break;}
+            Path leaf=item->d_name;if(leaf=="."||leaf=="..")continue;
+            require(components(leaf).size()==1&&files.size()<4096,"version store quota entry bound");
+            auto f=open(leaf);require(f.has_value(),"quota file disappeared");
+            files.emplace(leaf,metadata(*f).size);
+        }
+        return files;
     }
     std::vector<Path> fixture_regular_files() const {
         // Bounded nested private fixture scanner. Never follows a directory
@@ -482,18 +508,71 @@ public:
 using VersionId = U64;
 using VersionRef = std::optional<VersionId>;
 struct Version { Metadata metadata; Stamp sealed; };
+struct StoragePolicy {
+    U64 max_version_bytes=std::numeric_limits<U64>::max();
+    U64 max_staged_post_bytes=std::numeric_limits<U64>::max();
+    U64 free_floor{};
+    bool reuse_identical{}; // optional conservative exact metadata/bytes reuse
+};
+class StorageDenied:public std::runtime_error {
+public: explicit StorageDenied(const char* reason):std::runtime_error(reason){}
+};
+struct StorageStats {U64 retained_versions{},retained_bytes{},draft_versions{},draft_bytes{},pinned_drafts{},unknown_files{},unknown_bytes{};};
+struct GcReport {U64 draft_files{},draft_bytes{},stage_files{},stage_bytes{},pinned{},changed{};};
+struct DraftLedger {std::map<VersionId,U64> pins;};
+class DraftHold {
+    std::shared_ptr<DraftLedger> state_;
+    std::set<VersionId> ids_;
+public:
+    explicit DraftHold(std::shared_ptr<DraftLedger> state):state_(std::move(state)){}
+    DraftHold(const DraftHold&)=delete;DraftHold& operator=(const DraftHold&)=delete;
+    void add(VersionId id){if(ids_.insert(id).second)++state_->pins[id];}
+    ~DraftHold(){
+        for(auto id:ids_){auto hit=state_->pins.find(id);if(hit!=state_->pins.end()&&--hit->second==0)state_->pins.erase(hit);}
+    }
+};
 class Versions {
     Root root_;
     Copier& copy_;
     std::map<VersionId, Version> entries_;
     VersionId next_id_ = 1;
+    std::set<VersionId> permanently_retained_;
+    std::shared_ptr<DraftLedger> draft_ledger_=std::make_shared<DraftLedger>();
+    StoragePolicy policy_;
+    void check_free(const Root& root,U64 bytes)const {
+        U64 available=root.available_bytes();
+        if(available<policy_.free_floor||bytes>available-policy_.free_floor)
+            throw StorageDenied("private filesystem available space below required headroom");
+    }
+
     static Path name(VersionId id) { return "v-" + std::to_string(id); }
+    U64 disk_logical_bytes()const{
+        U64 used=0;
+        for(const auto& [path,size]:root_.fixture_flat_storage_sizes()) {
+            static_cast<void>(path);require(size<=std::numeric_limits<U64>::max()-used,"storage size overflow");used+=size;
+        }
+        return used;
+    }
 public:
-    Versions(Root root, Copier& copy) : root_(std::move(root)), copy_(copy) {}
+    Versions(Root root, Copier& copy,StoragePolicy policy={}) : root_(std::move(root)), copy_(copy),policy_(policy) {}
     VersionId capture(const Fd& source) {
+        auto m=metadata(source);auto source_stamp=stamp(source);
+        if(policy_.reuse_identical) {
+            // Exact metadata shortlist, then full bytes and pinned source
+            // stamps. Never merge only by size, mtime, path or inode.
+            for(const auto& [id,v]:entries_)if(v.metadata==m) {
+                auto previous=open_verified(id);
+                if(bytes_equal(source,previous)&&stamp(source)==source_stamp)return id;
+            }
+        }
+        auto used=bytes();
+        if(policy_.max_version_bytes!=std::numeric_limits<U64>::max())used=std::max(used,disk_logical_bytes());
+        if(used>policy_.max_version_bytes||m.size>policy_.max_version_bytes-used)
+            throw StorageDenied("protected version logical byte quota exhausted");
+        check_free(root_,m.size);
+        require(stamp(source)==source_stamp,"capture source changed");
         VersionId id = next_id_++;
-        while (root_.open(name(id))) id = next_id_++; // safe orphan skip on restart
-        auto m = metadata(source);
+        while (root_.open(name(id))) id = next_id_++; // never delete unknown orphan by name
         auto out = copy_.duplicate(source, root_, name(id));
         require(metadata(source)==m,"source metadata changed while sealing");
         // Read-only by this API; the ordinary owner is not a containment
@@ -518,6 +597,7 @@ public:
         require(inserted || (it->second.metadata == value.metadata && it->second.sealed == value.sealed),
                 "persisted version identity mismatch");
         static_cast<void>(open_verified(id));
+        permanently_retained_.insert(id); // every durable frame reference survives GC
         next_id_ = std::max(next_id_, id + 1);
     }
     bool equal(VersionRef id, const std::optional<Fd>& file) const {
@@ -530,11 +610,61 @@ public:
     }
     void materialize(VersionId id, const Root& target, const Path& path) {
         auto source = open_verified(id);
+        check_free(target,entries_.at(id).metadata.size);
         auto out = copy_.duplicate(source,target,path);
         apply_metadata(out, entries_.at(id).metadata);
         checked(::fsync(out.get()), "fsync materialized version");
         target.flush_parent(path);
         require(equal(id, target.open(path)), "materialized file differs");
+    }
+    void retain(VersionRef id){if(id){require(entries_.contains(*id),"unknown retained version");permanently_retained_.insert(*id);}}
+    std::shared_ptr<DraftHold> hold()const{return std::make_shared<DraftHold>(draft_ledger_);}
+    void set_policy(StoragePolicy p){policy_=p;}
+    U64 available()const{return root_.available_bytes();}
+    void check_stage(const Root& staging,U64 bytes)const{
+        if(bytes>policy_.max_staged_post_bytes)throw StorageDenied("publication staging logical byte quota exhausted");
+        check_free(staging,bytes);
+    }
+    StorageStats stats()const {
+        StorageStats s;
+        for(const auto& [id,v]:entries_) {
+            if(permanently_retained_.contains(id)){++s.retained_versions;s.retained_bytes+=v.metadata.size;}
+            else {
+                ++s.draft_versions;s.draft_bytes+=v.metadata.size;
+                if(draft_ledger_->pins.contains(id))++s.pinned_drafts;
+            }
+        }
+        std::set<Path> known;
+        for(const auto& [id,v]:entries_){static_cast<void>(v);known.insert(name(id));}
+        for(const auto& [path,size]:root_.fixture_flat_storage_sizes())if(!known.contains(path)){
+            ++s.unknown_files;s.unknown_bytes+=size;
+        }
+        return s;
+    }
+    GcReport collect_unreferenced_drafts(const std::function<bool()>& guard) {
+        GcReport report;
+        for(auto it=entries_.begin();it!=entries_.end();) {
+            auto id=it->first;const auto v=it->second;
+            if(permanently_retained_.contains(id)){++it;continue;}
+            if(draft_ledger_->pins.contains(id)){++report.pinned;++it;continue;}
+            require(guard(),"journal changed before draft GC");
+            try {
+                auto f=root_.open(name(id));
+                // Unknown files and changed stamps are never removed,
+                // even if the private internal generated name looks valid.
+                if(!f||stamp(*f)!=v.sealed){++report.changed;++it;continue;}
+                require(guard(),"journal changed before draft GC");
+                root_.erase(name(id));++report.draft_files;report.draft_bytes+=v.metadata.size;
+                it=entries_.erase(it);
+            }catch(const std::exception&){++report.changed;++it;}
+        }
+        return report;
+    }
+    void fixture_change_draft_stamp(VersionId id) {
+        require(entries_.contains(id)&&!permanently_retained_.contains(id)&&!draft_ledger_->pins.contains(id),
+            "cannot tamper referenced fixture version");
+        auto f=root_.open(name(id));require(f.has_value(),"draft missing");
+        checked(::fchmod(f->get(),0600),"fixture draft metadata drift");checked(::fsync(f->get()),"fixture draft drift fsync");
     }
     U64 count() const { return entries_.size(); }
     U64 bytes() const {
@@ -721,6 +851,7 @@ struct Pending {
     Intent intent;
     std::vector<Delta> changes;
     std::optional<NativeEvidence> native=std::nullopt;
+    std::shared_ptr<DraftHold> drafts={};
 };
 struct Operation {
     U64 id;
@@ -772,6 +903,7 @@ class Engine {
     bool recovery_required_ = false;
     std::unique_ptr<JournalPort> journal_;
     std::optional<Publication> prepared_;
+    std::vector<TerminalStageReceipt> committed_stage_receipts_; // exact durable terminal delete receipts only
     Fault fault_ = Fault::None;
     const Root& stage_root() const { return journal_ ? journal_->storage() : live_; }
     static U64 now_ms() {
@@ -871,6 +1003,10 @@ class Engine {
         return candidate;
     }
     void put_prepared(const Publication& p) {
+        // Conservatively retain every referenced version BEFORE possibly
+        // uncertain fsync. Pending/durable/revert history is never GC'd.
+        for(const auto& r:p.receipts){versions_.retain(r.delta.before);versions_.retain(r.delta.after);}
+        if(p.rebase)for(const auto& [path,head]:p.rebase->dependencies){static_cast<void>(path);versions_.retain(head.version);}
         auto at=now_ms();
         if(journal_) {
             Wire w; w.put(static_cast<U64>(p.rebase?Record::PreparedRebase:p.native?Record::PreparedNative:Record::Prepared)); w.put(p.operation); w.put(p.base);
@@ -932,13 +1068,14 @@ class Engine {
         } catch(const std::exception&) {}
         return Position::Conflict;
     }
-    void clean_committed_staging(const Publication& p) const {
-        // Terminal record already durable. Only exact delete receipt data
-        // is disposable; unexpected artifacts are kept for investigation.
-        for(const auto& r:p.receipts) if(!r.delta.after) {
+    void clean_committed_staging(const std::vector<TerminalStageReceipt>& receipts) const {
+        // Exact terminal stage stamp was captured after successful delete
+        // move, before durable COMMIT. Do not infer it from pre-rename ctime.
+        for(const auto& terminal:receipts) {
+            const auto& r=terminal.original;
             try {
                 auto f=stage_root().open(r.staging);
-                if(f && same_renamed_inode(r.move_stamp,stamp(*f)) && versions_.equal(r.delta.before,f))
+                if(f && stamp(*f)==terminal.terminal_stamp && versions_.equal(r.delta.before,f))
                     stage_root().erase(r.staging);
             } catch(const std::exception&) { /* never convert committed to failed */ }
         }
@@ -980,17 +1117,27 @@ class Engine {
             // recording a terminal receipt. Do not invoke operation producer.
             require(!p.rebase||rebase_checks(*p.rebase,publishing),"rebase dependency drift before terminal");
             require(!p.native||native_heads_current(publishing),"native protected state drift before terminal");
-            std::map<Path,Head> post;
+            std::map<Path,Head> post;std::vector<TerminalStageReceipt> terminal_staging;
             for(const auto& r:p.receipts) {
                 require(position(r)==Position::After,"path drift before terminal record");
                 post.emplace(r.delta.path,Head{r.delta.after,current(r.delta.path),generation_+1});
+                if(!r.delta.after){
+                    auto f=stage_root().open(r.staging);
+                    require(f&&same_renamed_inode(r.move_stamp,stamp(*f))&&versions_.equal(r.delta.before,f),
+                        "delete staging changed before terminal stamp");
+                    terminal_staging.push_back({r,stamp(*f)});
+                }
             }
             auto at=now_ms();
             if(journal_) {
-                Wire w; w.put(static_cast<U64>(Record::Committed)); w.put(p.operation); w.put(generation_+1);
+                Wire w; w.put(static_cast<U64>(terminal_staging.empty()?Record::Committed:Record::CommittedWithStaging)); w.put(p.operation); w.put(generation_+1);
                 w.put(at); w.put(post.size());
                 for(const auto& [path,head]:post) {
                     w.str(path); w.put(head.version.value_or(0)); put_optional_stamp(w,head.live);
+                }
+                if(!terminal_staging.empty()){
+                    w.put(terminal_staging.size());
+                    for(const auto& r:terminal_staging){w.str(r.original.staging);put_stamp(w,r.terminal_stamp);}
                 }
                 journal_->append(std::move(w)); // no acknowledged commit before fsync
             }
@@ -998,7 +1145,8 @@ class Engine {
             for(const auto& [path,head]:post) heads_[path]=head;
             ++generation_; advance_original(p);
             memory_event(p.operation,generation_,p.actor,p.action,"committed",p.reversal_of,at,original_base_of(p),p.native);
-            clean_committed_staging(p);
+            if(journal_)committed_stage_receipts_.insert(committed_stage_receipts_.end(),terminal_staging.begin(),terminal_staging.end());
+            clean_committed_staging(terminal_staging);
             prepared_.reset(); recovery_required_=false;
             return true;
         } catch(...) {
@@ -1016,6 +1164,14 @@ class Engine {
             require(intent==Intent::ExecNet&&action=="operation"&&!rebase&&!reversal_of,"native evidence attached to wrong action");
             verify_native_evidence(*native,changes);require(native_scope_current(*native),"native selected scope does not bind current heads");
         }
+        U64 staged_bytes=0;
+        for(const auto& d:changes)if(d.after) {
+            auto bytes=versions_.describe(*d.after).size;
+            if(bytes>std::numeric_limits<U64>::max()-staged_bytes){event(id,actor,action,"storage_blocked",reversal_of);return false;}
+            staged_bytes+=bytes;
+        }
+        try{versions_.check_stage(stage_root(),staged_bytes);}
+        catch(const StorageDenied&){event(id,actor,action,"storage_blocked",reversal_of);return false;}
         Publication p{id,generation_,intent,std::string(actor),std::string(action),reversal_of,{},std::move(rebase),std::move(native)};
         auto discard=[&] {
             for(const auto& r:p.receipts) if(r.delta.after) {
@@ -1095,6 +1251,11 @@ class Engine {
                             && stage.starts_with("stage-") && stage.find('/')==Path::npos
                             && before==known.version && before_stamp==known.live && before!=after,
                             "prepared identity mismatch");
+                    U64 number{};auto suffix=std::string_view(stage).substr(6);
+                    auto parsed=std::from_chars(suffix.data(),suffix.data()+suffix.size(),number);
+                    require(parsed.ec==std::errc{}&&parsed.ptr==suffix.data()+suffix.size()&&number>0
+                        &&std::to_string(number)==suffix,"invalid durable staging ID");
+                    next_stage_=std::max(next_stage_,number);
                     p.receipts.push_back({{path,before,after},before_stamp,stage,move_stamp});
                 }
                 if(record==Record::PreparedRebase) {
@@ -1138,7 +1299,7 @@ class Engine {
                 next_operation_=p.operation;
                 memory_event(p.operation,p.base,p.actor,p.action,"prepared",p.reversal_of,at,original_base_of(p),p.native);
                 prepared_=std::move(p);
-            } else if(record==Record::Committed) {
+            } else if(record==Record::Committed||record==Record::CommittedWithStaging) {
                 auto id=w.get(),generation=w.get(),at=w.get(),count=w.get();
                 require(prepared_ && id==prepared_->operation && generation==generation_+1
                     && count==prepared_->receipts.size(),"terminal record mismatch");
@@ -1154,6 +1315,18 @@ class Engine {
                     heads_[path]={after,st,generation};
                 }
                 generation_=generation;advance_original(p);
+                if(record==Record::CommittedWithStaging){
+                    auto n=w.get();std::set<Path> stages;
+                    auto deletes=std::count_if(p.receipts.begin(),p.receipts.end(),[](const PathReceipt& r){return !r.delta.after;});
+                    require(n>0&&n==static_cast<U64>(deletes),"terminal stage receipt count");
+                    for(U64 i=0;i<n;++i){
+                        auto path=w.path();auto st=get_stamp(w);
+                        auto r=std::find_if(p.receipts.begin(),p.receipts.end(),[&](const PathReceipt& x){return !x.delta.after&&x.staging==path;});
+                        require(r!=p.receipts.end()&&stages.insert(path).second&&same_renamed_inode(r->move_stamp,st),
+                                "terminal cleanup receipt mismatch");
+                        committed_stage_receipts_.push_back({*r,st});
+                    }
+                } // legacy terminal has no exact after-stage stamp, retain orphan conservatively
                 memory_event(p.operation,generation_,p.actor,p.action,"committed",p.reversal_of,at,original_base_of(p),p.native);
                 prepared_.reset();
             } else if(record==Record::SimpleEvent||record==Record::NativeCheckpoint) {
@@ -1178,9 +1351,9 @@ class Engine {
 public:
     Engine(Root live, Root views, Root versions, Copier& copier, const std::vector<Path>& initial,
             std::optional<Root> durable_root=std::nullopt, bool reopen_journal=false,
-            JournalKind journal_kind=JournalKind::Binary)
+            JournalKind journal_kind=JournalKind::Binary,StoragePolicy storage_policy={})
         : live_(std::move(live)), views_(std::move(views)),
-          versions_(std::move(versions), copier), copy_(copier) {
+          versions_(std::move(versions), copier,storage_policy), copy_(copier) {
         if(durable_root) journal_=make_journal(std::move(*durable_root),reopen_journal,journal_kind);
         if(reopen_journal) {
             require(journal_ && initial.empty(),"restart must use durable recorded initial state");
@@ -1189,7 +1362,8 @@ public:
         for (const auto& path : initial) {
             auto f = live_.open(path);
             require(f.has_value(), "initial protected file missing");
-            heads_[path] = Head{versions_.capture(*f), stamp(*f)};
+            auto id=versions_.capture(*f);versions_.retain(id);
+            heads_[path] = Head{id, stamp(*f)};
         }
         write_init();
     }
@@ -1209,6 +1383,33 @@ public:
     U64 generation() const { return generation_; }
     std::optional<U64> operation_origin(U64 id)const{return originals_.at(id).merged_from_base;}
     const std::optional<NativeEvidence>& operation_effects(U64 id)const{return originals_.at(id).native;}
+    StorageStats storage_stats()const{return versions_.stats();}
+    U64 storage_available()const{return versions_.available();}
+    void fixture_storage_policy(StoragePolicy policy){require(!needs_recovery(),"cannot change storage while recovering");versions_.set_policy(policy);}
+    void fixture_change_draft_stamp(VersionId id){versions_.fixture_change_draft_stamp(id);}
+    GcReport collect_unreferenced() {
+        require(!prepared_&&!recovery_required_,"GC prohibited during unresolved publication");
+        auto guard=[&]{return !journal_||journal_->unchanged();};
+        require(guard(),"GC denied: journal freshness lost");
+        auto report=versions_.collect_unreferenced_drafts(guard);
+        if(journal_)for(const auto& terminal:committed_stage_receipts_) {
+            const auto& r=terminal.original;
+            // Only a known terminal receipt in journal-private staging;
+            // never enumerate/delete live workspace, views or output files.
+            require(guard(),"journal changed before stage GC");
+            try{
+                auto f=stage_root().open(r.staging);
+                if(!f)continue;
+                if(stamp(*f)!=terminal.terminal_stamp||!versions_.equal(r.delta.before,f)){
+                    ++report.changed;continue;
+                }
+                auto bytes=metadata(*f).size;
+                require(guard(),"journal changed before stage GC");
+                stage_root().erase(r.staging);++report.stage_files;report.stage_bytes+=bytes;
+            }catch(const std::exception&){++report.changed;}
+        }
+        return report;
+    }
     U64 version_count() const { return versions_.count(); }
     U64 history_bytes() const { return versions_.bytes(); }
     const std::vector<Event>& events() const { return events_; }
@@ -1347,8 +1548,12 @@ private:
                     candidates.push_back({path,before,std::nullopt,std::move(now)});
             }
         }
-        for (const auto& c : candidates)
-            result.changes.push_back({c.path,c.before,c.upper_after ? VersionRef(versions_.capture(*c.upper_after)) : c.lower_after});
+        result.drafts=versions_.hold();
+        for (const auto& c : candidates) {
+            auto after=c.upper_after?VersionRef(versions_.capture(*c.upper_after)):c.lower_after;
+            if(after)result.drafts->add(*after);
+            result.changes.push_back({c.path,c.before,after});
+        }
         return result;
     }
 public:
@@ -1384,6 +1589,7 @@ public:
         return ReviewedRebase(this,std::string(actor),std::move(pending),std::move(witness));
     }
     std::optional<U64> commit_rebase(ReviewedRebase&& review) {
+        auto pins=std::move(review.pending_.drafts);
         U64 id=++next_operation_;
         auto owner=std::exchange(review.owner_,nullptr);
         if(owner!=this||review.pending_.base!=generation_||recovery_required_||!rebase_checks(review.witness_)) {
@@ -1394,6 +1600,7 @@ public:
         return id;
     }
     std::optional<U64> commit(Pending&& p, std::string_view actor) {
+        auto pins=std::move(p.drafts);
         U64 id = ++next_operation_;
         if (p.base != generation_ || recovery_required_) { event(id, actor, "operation", "conflict"); return std::nullopt; }
         if(p.native&&(!native_heads_current()||!native_scope_current(*p.native))){event(id,actor,"operation","conflict");return std::nullopt;}
@@ -1697,6 +1904,193 @@ void run_fs_capability() {
         "Linux handle proof, hardlink, collision, symlink, independent bytes\n"
         <<"Linux actual materialization clone_success="<<copier.stats.reflinked
         <<" stream_copies="<<copier.stats.fallback<<" force_stream_copies="<<forced.stats.fallback<<'\n';
+}
+void storage_pressure_case(JournalKind kind) {
+    Fixture fixture;auto root=fixture.get();auto live=root.child("live");
+    static_cast<void>(root.child("views"));auto versions=root.child("versions");
+    static_cast<void>(root.child("journal-storage"));
+    const Path py=".venv/lib/p.bin",node="node_modules/p/index.bin";
+    write_new(live,py,"shared payload");write_new(live,node,"shared payload");
+    for(const auto& path:{py,node}){
+        auto f=live.open(path,true);auto m=metadata(*f);m.modified={1'700'010'000,9'000};
+        apply_metadata(*f,m);checked(::fsync(f->get()),"sync identical input metadata");
+    }
+    write_new(live,"input.txt","base-input");
+    write_new(live,"ordinary.bin","ordinary live output");
+    write_new(live,"v-999","ordinary version-like filename");
+    auto ordinary=stamp(*live.open("ordinary.bin")),named=stamp(*live.open("v-999"));
+    Copier copy(true);StoragePolicy policy;policy.reuse_identical=true;
+    Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,
+        {py,node,"input.txt"},root.reopen_child("journal-storage"),false,kind,policy);
+    auto initial=e.storage_stats();
+    require(initial.retained_versions==2&&e.version_count()==2
+        &&initial.retained_bytes==std::string_view("shared payload").size()+std::string_view("base-input").size()
+        &&copy.stats.logical_bytes==initial.retained_bytes
+        &&stamp(*live.open(py)).ino!=stamp(*live.open(node)).ino,
+        "exact immutable data reuse did not avoid duplicate capture");
+    auto view=e.begin(Intent::Typed);view.replace(py,"edited dependency");
+    require(e.commit(e.seal(view),"actor")==1&&e.storage_stats().retained_versions==3
+        &&read_text(live,node)=="shared payload","retained dependency edit alias");
+    require(e.undo(1,"owner")&&e.redo(1,"owner"),"baseline undo redo");
+    auto saved=e.storage_stats();auto base_gen=e.generation();
+    VersionId released_id{};
+    // A reviewed Pending owns its captured after-image until consumed or
+    // dropped. GC must skip it while the pin is live.
+    {
+        auto draft=e.begin(Intent::Typed);draft.replace("input.txt","abandoned after-image");
+        auto pending=e.seal(draft);released_id=pending.changes.at(0).after.value();
+        auto status=e.storage_stats();auto g=e.collect_unreferenced();
+        require(status.draft_versions==1&&status.pinned_drafts==1&&g.pinned==1&&!g.draft_files,
+            "active pending version was reclaimed");
+    }
+    auto collected=e.collect_unreferenced();
+    require(collected.draft_files==1&&collected.draft_bytes==std::string_view("abandoned after-image").size()
+        &&!versions.open("v-"+std::to_string(released_id))&&e.storage_stats().retained_versions==saved.retained_versions
+        &&e.generation()==base_gen,"abandoned known draft not collected");
+    // Same exact after-image of two active views is shared as an immutable
+    // content version, not as a mutable live inode. Dropping one receipt
+    // must not release the other; committing one promotes the common ref.
+    std::optional<Pending> p1,p2;
+    {
+        auto a=e.begin(Intent::Typed),b=e.begin(Intent::Typed);
+        a.replace("input.txt","common draft");b.replace(node,"common draft");
+        a.set_metadata("input.txt",0600,{1'700'111'222,33'000});
+        b.set_metadata(node,0600,{1'700'111'222,33'000});
+        p1=e.seal(a);auto count=e.version_count();p2=e.seal(b);
+        require(p1->changes.front().after==p2->changes.front().after&&e.version_count()==count,
+            "identical pinned after-images copied twice");
+    }
+    p1.reset();auto g=e.collect_unreferenced();
+    require(!g.draft_files&&g.pinned==1,"second live pin not respected");
+    auto committed=e.commit(std::move(*p2),"second-actor");p2.reset();
+    require(committed&&!e.collect_unreferenced().draft_files&&e.storage_stats().draft_versions==0
+        &&read_text(live,node)=="common draft"&&read_text(live,py)=="edited dependency","retained shared ref collected");
+    // A strict logical retained/draft version quota refuses before capture.
+    auto oversized=e.begin(Intent::Typed);oversized.replace("input.txt",std::string(512,'x'));
+    auto before=e.storage_stats();auto before_count=e.version_count();auto gen=e.generation();
+    auto quota=policy;quota.max_version_bytes=before.retained_bytes+1;e.fixture_storage_policy(quota);
+    bool denied=false;try{static_cast<void>(e.seal(oversized));}catch(const StorageDenied&){denied=true;}
+    require(denied&&e.version_count()==before_count&&e.generation()==gen&&read_text(live,"input.txt")=="base-input",
+        "version quota admitted extra protected copy");
+    // A real fstatvfs availability probe, reserve floor intentionally
+    // larger than any real reported free space. No disk-filling/ENOSPC claim.
+    auto actual=e.storage_available();quota=policy;quota.free_floor=std::numeric_limits<U64>::max();
+    e.fixture_storage_policy(quota);
+    denied=false;try{static_cast<void>(e.seal(oversized));}catch(const StorageDenied&){denied=true;}
+    require(actual>0&&denied&&e.version_count()==before_count&&e.generation()==gen,"free-space headroom guard did not refuse");
+    e.fixture_storage_policy(policy);
+    auto stage=e.begin(Intent::Typed);stage.replace("input.txt","stage quota after");
+    auto sealed=e.seal(stage);
+    quota=policy;quota.max_staged_post_bytes=1;e.fixture_storage_policy(quota);
+    require(!e.commit(std::move(sealed),"stage-quota")&&e.events().back().state=="storage_blocked"
+        &&e.generation()==gen&&read_text(live,"input.txt")=="base-input","stage quota published data");
+    require(e.collect_unreferenced().draft_files==1,"unreferenced stage-blocked draft not reclaimable");
+    e.fixture_storage_policy(policy);
+    // Name-shaped unknown files must count against quota, not get silently
+    // swept; a known but changed draft is also kept for investigation.
+    write_new(versions,"v-9999","unknown orphan");
+    VersionId changed{};
+    {auto v=e.begin(Intent::Typed);v.replace("input.txt","changed draft candidate");auto p=e.seal(v);changed=p.changes.front().after.value();}
+    e.fixture_change_draft_stamp(changed);
+    auto unknown=e.storage_stats();auto protected_count=unknown.retained_versions;g=e.collect_unreferenced();
+    require(g.changed==1&&!g.draft_files&&unknown.unknown_files==1&&versions.open("v-9999")
+        &&versions.open("v-"+std::to_string(changed))&&e.storage_stats().retained_versions==protected_count,
+        "GC removed unproven or historical file");
+    quota=policy;quota.max_version_bytes=e.history_bytes()+unknown.unknown_bytes-1;e.fixture_storage_policy(quota);
+    denied=false;try{static_cast<void>(e.seal(oversized));}catch(const StorageDenied&){denied=true;}
+    require(denied&&versions.open("v-9999"),"unknown storage bypassed quota or was deleted");
+    require(stamp(*live.open("ordinary.bin"))==ordinary&&stamp(*live.open("v-999"))==named,
+        "GC traversed ordinary live outputs");
+    std::cout<<"PASS storage guards/dedup/pins/draft GC backend="<<(kind==JournalKind::Sqlite?"sqlite":"binary")
+        <<" initial_version_bytes="<<initial.retained_bytes<<" initial_unique="<<initial.retained_versions
+        <<" reclaimed_abandoned_bytes="<<collected.draft_bytes<<" protected_history_versions="<<protected_count
+        <<" unknown_bytes="<<unknown.unknown_bytes<<'\n';
+}
+void stage_gc_crash_case(JournalKind kind,Fault fault,bool tamper) {
+    Fixture fixture;auto root=fixture.get();auto live=root.child("live");
+    static_cast<void>(root.child("views"));static_cast<void>(root.child("versions"));
+    auto storage=root.child("journal-storage");
+    write_new(live,"protected.txt","restore exact original");write_new(live,"ordinary.txt","leave ordinary bytes");
+    auto output_stamp=stamp(*live.open("ordinary.txt"));
+    auto child=::fork();if(child<0)sysfail("fork terminal GC");
+    if(child==0) {
+        try {
+            Copier copy(true);Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),
+                copy,{"protected.txt"},root.reopen_child("journal-storage"),false,kind);
+            auto view=e.begin(Intent::Typed);view.erase("protected.txt");e.fixture_fault(fault);
+            static_cast<void>(e.commit(e.seal(view),"delete-protected"));::_exit(78);
+        }catch(const std::exception& e){std::cerr<<e.what()<<'\n';::_exit(79);}
+    }
+    int status{};while(::waitpid(child,&status,0)<0){if(errno!=EINTR)sysfail("wait stage GC");}
+    require(WIFEXITED(status)&&WEXITSTATUS(status)==77,"GC crash boundary missed");
+    write_new(storage,"stage-999","unrecognized staging-like file");
+    auto versions=root.reopen_child("versions");write_new(versions,"v-9999","unregistered restart orphan");
+    Copier copy(true);Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),
+        copy,{},root.reopen_child("journal-storage"),true,kind);
+    if(fault==Fault::AfterFirstPublish){
+        require(e.needs_recovery()&&storage.open("stage-1"),"pending delete receipt missing");
+        bool denied=false;try{static_cast<void>(e.collect_unreferenced());}catch(const std::exception&){denied=true;}
+        require(denied&&storage.open("stage-1")&&stamp(*live.open("ordinary.txt"))==output_stamp,
+            "GC touched unresolved staged delete");
+        require(e.recover_pending(),"pending operation recovery");
+        std::cout<<"PASS pending GC refused; exact staged delete recoverable\n";return;
+    }
+    require(fault==Fault::AfterCommit&&!e.needs_recovery()&&e.generation()==1&&storage.open("stage-1"),
+        "terminal delete receipt did not survive crash");
+    if(tamper){
+        auto f=storage.open("stage-1");auto original=metadata(*f);auto original_stamp=stamp(*f);
+        // Identical data and restored mtime/mode are not an exact terminal
+        // receipt: a later write changed ctime. Never erase by bytes alone.
+        ::usleep(2000);
+        overwrite(storage,"stage-1","restore exact original");
+        auto changed=storage.open("stage-1",true);apply_metadata(*changed,original);
+        checked(::fsync(changed->get()),"sync changed receipt fixture");
+        require(metadata(*changed)==original&&stamp(*changed)!=original_stamp,"test stage did not change stamp");
+    }
+    auto report=e.collect_unreferenced();
+    require(report.stage_files==(tamper?0:1)&&report.changed==(tamper?1:0)
+        &&storage.open("stage-1").has_value()==tamper&&storage.open("stage-999")
+        &&e.storage_stats().retained_versions==1&&e.storage_stats().unknown_files==1&&versions.open("v-9999"),
+        "GC discarded unknown stage, changed stage, unknown version or history");
+    require(e.undo(1,"owner")&&read_text(live,"protected.txt")=="restore exact original"
+        &&e.redo(1,"owner")&&!live.open("protected.txt")&&stamp(*live.open("ordinary.txt"))==output_stamp,
+        "staging GC broke durable undo redo or ordinary result");
+    std::cout<<"PASS terminal staging GC "<<(tamper?"changed receipt held":"exact receipt reclaimed")
+        <<" stage_bytes="<<report.stage_bytes<<" preserved protected history and ordinary output\n";
+}
+void gc_journal_drift_case(JournalKind kind) {
+    Fixture fixture;auto root=fixture.get();auto live=root.child("live");
+    static_cast<void>(root.child("views"));auto versions=root.child("versions");auto storage=root.child("journal-storage");
+    write_new(live,"a.txt","before");Copier copy(true);
+    Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,
+        {"a.txt"},root.reopen_child("journal-storage"),false,kind);
+    VersionId orphan{};
+    {auto v=e.begin(Intent::Typed);v.replace("a.txt","unreferenced after");auto p=e.seal(v);orphan=p.changes.front().after.value();}
+    if(kind==JournalKind::Binary){
+        auto f=storage.open("journal",true);require(f.has_value(),"fixture journal missing");
+        require(::lseek(f->get(),0,SEEK_END)>=0,"append journal drift");write_all(*f,"x",1);
+        checked(::fsync(f->get()),"sync external journal drift");
+    }else {
+#ifdef WTE_WITH_SQLITE
+        Db external(storage);
+        // Change application metadata without changing generation, to prove
+        // that data_version catches even external SQL state-preserving edits.
+        external.exec("UPDATE frames SET crc=crc+1 WHERE seq=1");
+#else
+        throw std::runtime_error("SQLite unavailable");
+#endif
+    }
+    bool refused=false;try{static_cast<void>(e.collect_unreferenced());}catch(const std::exception&){refused=true;}
+    require(refused&&versions.open("v-"+std::to_string(orphan))&&read_text(live,"a.txt")=="before",
+        "GC proceeded against changed journal");
+    std::cout<<"PASS GC refused after journal drift; unreferenced-looking version held\n";
+}
+void run_storage_pressure(JournalKind kind){
+    storage_pressure_case(kind);
+    stage_gc_crash_case(kind,Fault::AfterCommit,false);
+    stage_gc_crash_case(kind,Fault::AfterCommit,true);
+    stage_gc_crash_case(kind,Fault::AfterFirstPublish,false);
+    gc_journal_drift_case(kind);
 }
 void native_effect_case(JournalKind kind) {
     Fixture fixture;auto root=fixture.get();auto live=root.child("live");
@@ -2618,6 +3012,14 @@ int main(int argc, char** argv) {
     try {
         // No path, process, script or network arguments are accepted. Only a
         // deterministic test mode for the copy fallback can be selected.
+        if(argc==2 && std::string_view(argv[1])=="--storage-pressure-binary"){run_storage_pressure(JournalKind::Binary);return 0;}
+        if(argc==2 && std::string_view(argv[1])=="--storage-pressure-sqlite"){
+#ifdef WTE_WITH_SQLITE
+            run_storage_pressure(JournalKind::Sqlite);return 0;
+#else
+            std::cerr<<"SQLite not compiled\n";return 2;
+#endif
+        }
         if(argc==2 && std::string_view(argv[1])=="--native-deps-binary"){run_native_dependencies(JournalKind::Binary);return 0;}
         if(argc==2 && std::string_view(argv[1])=="--native-deps-sqlite"){
 #ifdef WTE_WITH_SQLITE
@@ -2660,7 +3062,7 @@ int main(int argc, char** argv) {
             run(std::string_view(argv[1])=="--small-force-copy",true);return 0;
         }
         if (argc > 2 || (argc == 2 && std::string_view(argv[1]) != "--force-copy")) {
-            std::cerr << "usage: wte_fixture [--force-copy|--small|--small-force-copy|--recovery-only|--recovery-sqlite|--fs-capability-only|--parallel-merge-binary|--parallel-merge-sqlite|--native-effects-binary|--native-effects-sqlite|--native-deps-binary|--native-deps-sqlite]\n"; return 2;
+            std::cerr << "usage: wte_fixture [--force-copy|--small|--small-force-copy|--recovery-only|--recovery-sqlite|--fs-capability-only|--parallel-merge-binary|--parallel-merge-sqlite|--native-effects-binary|--native-effects-sqlite|--native-deps-binary|--native-deps-sqlite|--storage-pressure-binary|--storage-pressure-sqlite]\n"; return 2;
         }
         run(argc == 2);
         return 0;

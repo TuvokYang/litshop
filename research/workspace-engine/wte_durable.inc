@@ -141,6 +141,7 @@ struct PathReceipt {
     Path staging;
     Stamp move_stamp;
 };
+struct TerminalStageReceipt { PathReceipt original; Stamp terminal_stamp; };
 struct Publication {
     U64 operation, base;
     Intent intent;
@@ -150,7 +151,7 @@ struct Publication {
     std::optional<RebaseWitness> rebase;
     std::optional<NativeEvidence> native;
 };
-enum class Record : U64 { Init=1, Prepared=2, Committed=3, SimpleEvent=5, PreparedRebase=6, PreparedNative=7, NativeCheckpoint=8 };
+enum class Record : U64 { Init=1, Prepared=2, Committed=3, SimpleEvent=5, PreparedRebase=6, PreparedNative=7, NativeCheckpoint=8, CommittedWithStaging=9 };
 enum class Fault { None, AfterPrepare, AfterFirstPublish, AfterSecondPublish, AfterAllPublish, AfterCommit, BeforeSqliteCommit };
 enum class JournalKind { Binary, Sqlite };
 class JournalPort {
@@ -161,6 +162,7 @@ public:
     virtual void append(Wire&&)=0;
     virtual U64 size() const=0; // logical frame bytes, same metric for both stores
     virtual U64 file_bytes() const=0; // apparent file data bytes, not disk allocation
+    virtual bool unchanged()=0; // conservative GC fence, under existing owner writer lease
     virtual void fixture_abort_next_append() { throw std::runtime_error("no SQL transaction in binary journal"); }
 };
 class BinaryJournal final : public JournalPort {
@@ -169,6 +171,7 @@ class BinaryJournal final : public JournalPort {
     off_t valid_size_{};
     U64 sequence_{};
     bool poisoned_{};
+    Stamp tail_stamp_{};
 public:
     BinaryJournal(Root dir,bool reopen):root_(std::move(dir)),
         file_(reopen ? ([&] {
@@ -179,6 +182,7 @@ public:
             checked(::fsync(file_.get()),"new journal sync");
             root_.flush_parent("journal");
         }
+        tail_stamp_=stamp(file_);
     }
     const Root& storage() const override { return root_; }
     std::vector<Wire> load() override {
@@ -202,7 +206,7 @@ public:
             frames.push_back({std::move(payload)});
         }
         require(stamp(file_)==before,"journal drift during read");
-        valid_size_=offset;
+        valid_size_=offset;tail_stamp_=before;
         return frames;
     }
     void append(Wire&& w) override {
@@ -218,7 +222,11 @@ public:
         checked(::fsync(file_.get()),"durable frame sync");
         poisoned_=false;
         valid_size_+=24+static_cast<off_t>(w.bytes.size());
-        ++sequence_;
+        ++sequence_;tail_stamp_=stamp(file_);
+    }
+    bool unchanged() override {
+        try{auto f=root_.open("journal");return !poisoned_&&f&&stamp(file_)==tail_stamp_&&stamp(*f)==tail_stamp_;}
+        catch(const std::exception&){return false;}
     }
     U64 size() const override { return static_cast<U64>(valid_size_); }
     U64 file_bytes() const override { return size(); }

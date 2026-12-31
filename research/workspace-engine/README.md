@@ -266,6 +266,42 @@ GCC C++20 strict，--native-deps-binary 和显式链接已有 SQLite 3.46.0 的 
 - macOS：APFS 同卷 fclonefileat 对不存在的单文件目标共享块是候选，仍需验证普通 mode/ACL/xattr/resource fork/路径身份；非 APFS 走安全 stream。不得假装有整树 lazy native view、无需原生 SDK 的通过验收或静默复制外部 symlink。[Apple clonefile](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/clonefile.2)。
 - 三平台常见真实 .venv/bin/python、node_modules/.bin 或 pnpm store 带链接/特殊 metadata，本次只验证 regular-file 子集。未来要识别受批准、作用域内的相对安全 links，并隔离可写 inode、保留必要普通 metadata；越界链接、未知 mount 和不清楚的完整性一律不准入。没有可核验原生 execution isolation/process quiescence 时仍不向 Agent 注册可逆 exec。未使用 git worktree、未安装依赖或挂载、未更改正式目录或真实 MXC 安全配置，不合 dev。
 
+## 保护版本容量、精确复用与显式安全回收
+
+该阶段只管理研究引擎自己持有的私有 versions/staging 存储；WTE 仍以 **工具操作的已有保护结果及必要前/后像** 为回滚范围，而不是整工作区备份。普通新增生成结果不进入可逆历史或 GC，正式 .venv/node_modules 是工作区内容，绝不因“依赖很大”或容量紧张删除它们；所有已引用的保护版本和 Undo/Redo/Reversal 历史完整保留。
+
+### 限额、存储共享
+
+- StoragePolicy 为可选 host 侧限额，默认保持已有 fixture 行为：max_version_bytes 对独立 sealed version store 的逻辑字节（含尚未引用草稿）设上限，启用限额时 metadata-only 枚举私有根，未知普通文件也计入，使用已知逻辑与实际表观文件总长度较大者，异常节点/计数失败闭锁；max_staged_post_bytes 对一次 publication 的全部待物化 post-image 逻辑字节设上限。实际 fstatvfs 的当前调用用户 f_bavail × f_frsize 与 free_floor 保留空间一起检查，先于版本创建/物化、并在任何 publication rename 前拒绝空间不足。发生 stage quota 拒绝记录 storage_blocked，不改正式文件或 generation。逻辑上限不是物理存储分配量，普通文件的 clone 未验收时按完整数据字节保守预估；不声称检查后空间被永久预留。底层 I/O/ENOSPC/权限变化仍需原事务处理，失败不自动删历史。
+- 可选 reuse_identical 在受控版本存储中核验完整普通 metadata（mode、mtime、size）和逐块实际内容相等，核验源 stamp 未改变，才复用同一 immutable version ID。引用共用不可变字节，正式文件仍各自独立 inode/单链接；不把不同路径、仅长度或时间戳相同、或可写普通硬链接当作共享版本。Undo/Redo 继续物化原引用，不新增版本。当前是小 fixture 线性 metadata shortlist、完整字节复验；真实大规模需索引、额度持久化和哈希碰撞后的确认，尚未有生产吞吐结论。
+
+### 保留集合与可回收集合
+
+1. 初始化及每个 Prepared frame（含未决操作、rebase witness、native evidence、before/after）持有的全部版本 ID 必须永久保留，且在尝试写该 durable intent 之前就标记。Journal reopen 从已核验 frame 重建 retained set；不能仅根据当前 Heads 判断历史已无用。即使 journal append/fsync 结果不明也不释放保护引用。
+2. 尚未提交的 Pending / ReviewedRebase 持有共享 RAII draft pin。多个 pending 复用同一 after-image 时，另一个 pin 仍在就不允许回收。收据销毁、确切冲突或容量拒绝后才放掉相应临时 pin；若其后像已成为其它成功操作的 durable 引用，绝不回收。
+3. GC 不是自动释放空间的副作用；明确 host 调用 collect_unreferenced()，在无 unresolved publication 状态下只检查版本根中**本进程确实创建且登记、未永久引用、无活跃 pin、完整 sealed stamp 仍相同**的草稿。失去来源、路径/identity/content 修改、重启后未登记的孤文件均保留，计入未知内容/容量报告，不因名字像 v-9999 就清除。回收使用私有根的已审查路径操作+父目录 fsync；持有历史的版本绝不做 LRU/age/按空间强制删除。
+4. 同卷 delete 发表留下的传统 stage/trash receipt 只有在已 durable terminal 后才可能回收。新增 CommittedWithStaging frame（kind 9，同 SQLite CAS/原操作）持有**已完成 move 的实际 terminal stage stamp，含 ctime**，与 before-image metadata 和内容独立核对。重开后只凭这份确切终态 receipt 回收私有 staging 对象；即使字节/mode/mtime 看起来等价但后来改写、ctime 变化，也不删除。旧格式 terminal 若没有确切 post-stage stamp 则保守留存，不猜测；重新打开时按已记录 stage ID 前进，避免历史 receipt 名称重用。未完成/冲突事务整个 GC 拒绝，保留恢复所需 staged data 和版本。
+5. 在 GC 开始及删除前重新验证原 journal freshness：binary 比对已固定 journal FD/path exact stamp；SQLite 比对固定 DB identity、singleton CAS state 和同一连接的 PRAGMA data_version（检测另外连接的修改）。不接受新连接/外部篡改后的过期资料。仍仅合作进程、私有 fixture 和独占 host writer lease 的研究保证，不是对任意同用户恶意并发 unlink 的 OS 原子 CAS。日志异常、未决 recovery 时禁止 GC；无证据对象只报告保留，而不是猜删除。
+
+Version GC 不遍历正式 worktree、.venv、node_modules、普通结果、其他 actor 目录或私有 view 中未晋升的 ordinary outputs；staging GC 仅访问已有 durable terminal 记录中的精确私有 staging 名称。最终 standalone fixture 清理其新建且验证身份的 0700 根，不是产品删除行为。未来生产需要持久额度策略、合法历史保留/导出机制、可审查激活 pin 索引、真实存储 I/O fault/ENOSPC 测试，不可借容量压力放宽回滚语义。
+
+### 实测小夹具
+
+--storage-pressure-binary / --storage-pressure-sqlite，使用 GCC C++20 strict -O1，后者链接既有 SQLite 3.46.0；没有填满磁盘、没有安装或 mount，也没有操作用户文件。每种端口 5/5 集成案例通过：
+
+| 验收项 | 实际结果 |
+|---|---|
+| 相同 metadata+bytes 的两个 .venv/node_modules 保护文件以及一个独立 input | 初始三个路径只保存两个版本，24 logical bytes；独立 live inode；修改一方与 Undo/Redo 不影响另一方 |
+| 活跃 Pendings / abandoned drafts / reuse | 活跃 pin 阻止 GC；两份 receipt 共用精确同版本、释放一个不删除，另一 commit后永久保留；放弃草稿回收 21 bytes，stage quota 拒绝的后像也可回收；所有历史保留 |
+| version cap/staging cap/实际 available-space floor 拒绝 | 新版本/发表被明确拒绝，原 generation 和正式文件不变；人为设置保留空间超过实际可用来验证真实 fstatvfs 判定，不是实测 ENOSPC/盘满 |
+| 私有版本根中的未知普通文件与 stamp 已改变的草稿 | 未知 14 B 计入 quota，未知路径、changed draft 保留；历史 protected versions=4；普通 output 和正式目录内 v-999 之类名字严格不动 |
+| AfterCommit process fault，重启后 terminal stage GC | 精确且未引用的 private delete receipt 回收 22 B，原保护 before-version、历史、ordinary 结果完整，Undo/Redo 继续可用 |
+| AfterCommit 后重写成相同 bytes+mtime+mode 但 ctime 不同的 receipt | 拒绝删除该 stage；未知 staging-like 文件和未知重启 version orphan 保留 |
+| AfterFirstPublish 尚未 terminal | GC 拒绝；待恢复 delete receipt 完整并可完成恢复 |
+| 另一个编辑者改 binary 日志尾部，或 SQLite 直接改 frame CRC（state不变） | GC 拒绝，原本看似无引用草稿仍保留 |
+
+每种端口的第一项综合测试涵盖前四行，后四行各自集成场景。最新 CommittedWithStaging 增量 stamp 记录使普通故障回归单案逻辑日志增至 6,332 B（原 5,995/5,998 B 为早期实际测量），仍为 3 generations/6 events/5 versions。现有 SQLite 15/15、binary 13/13、原生 dependency 6/6、native effects 和 parallel rebase 回归通过。文件量为观察的逻辑容量，不是磁盘实际分配/吞吐；实际物理 ENOSPC、断电以及跨进程恶意竞态与生产环境保留策略仍未验收，Windows/macOS capability 保持 disabled，不合 dev。
+
 ## 明确尚未验收
 
 - **非生产事务引擎**：一条进程内、受控、单发布者 fixture，外部编辑只在确定的测试时点注入。路径验证和 FD 比对不是原子 compare-and-swap，不能保证外部 VS Code、旧句柄或不合作 writer 在核验与 rename 之间不会竞争；多个路径发布不是瞬时原子。出错后保留 recovery_required；本次只验收进程终止且已 fsync 的 journal/stage 恢复。尚未实测真实断电/存储控制器持久性、fsync/ENOSPC 的任意时点和文件系统重启；已验证可选 SQLite 研究事务适配器，尚未接入生产、版本回收或大规模阈值管理。相同 inode 的不合作写者如果复原完全相同内容与 mtime，不能靠 rename 后 ctime 模糊窗口证明确切来源；需要生产独立不可写 stage 与 OS 级独占/授权边界。
