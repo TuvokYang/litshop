@@ -1,6 +1,14 @@
 {
   "notify.history": { "compact": "通知", "full": "通知" },
   "notify.empty": { "compact": "暂无", "full": "暂无通知" },
+  "notify.coverage.pending": {"compact": "索引", "full": "待提取 {n}"},
+  "notify.coverage.partial": {"compact": "索引", "full": "部分正文 {n}"},
+  "notify.coverage.unsupported": {"compact": "索引", "full": "不支持提取 {n}"},
+  "notify.coverage.integrity": {"compact": "索引", "full": "原件校验失败 {n}"},
+  "notify.coverage.metadata": {"compact": "索引", "full": "仅元数据 {n}"},
+  "notify.coverage.detail": {"compact": "索引", "full": "附件正文：{counts}。在文献详情打开「正文覆盖检查」。"},
+  "notify.coverage.projection": {"compact": "索引", "full": "文献索引尚未通过完整性检查，请在「恢复」中查看诊断。"},
+  "notify.coverage.unavailable": {"compact": "索引", "full": "无法读取索引状态，请在「恢复」中查看诊断。"},
   "feedback.dismiss": {
     "compact": "关闭",
     "full": "关闭提示"

@@ -20,6 +20,7 @@ mod research_activity;
 mod research_results_ui;
 mod media_ui;
 mod native_sync_ui;
+mod coverage_notice;
 mod notify;
 mod notify_ui;
 mod ocr_ui;
@@ -322,6 +323,7 @@ struct Workbench {
     editing_note: Option<String>,
     job: Option<jobs::State>,
     index_status: Option<litshop_core::IndexStatus>,
+    coverage_notifications: coverage_notice::Observer,
     index_autocomplete: bool,
     plaintext_index: plaintext_index_ui::PlaintextIndexUi,
     reader: Option<reader::Reader>,
@@ -533,6 +535,7 @@ impl Workbench {
             editing_note: None,
             job: None,
             index_status: None,
+            coverage_notifications: Default::default(),
             plaintext_index: Default::default(),
             index_autocomplete: true,
             reader: None,
@@ -729,7 +732,7 @@ impl Workbench {
             return false;
         };
         match job.receiver.try_recv() {
-            Ok(done) => {
+            Ok((done, index_snapshot)) => {
                 let index_job = job.last_progress.contains("后台补全索引");
                 let package_control = job.control.clone();
                 self.finish_sync_modal_job(&package_control, &done.result);
@@ -738,7 +741,17 @@ impl Workbench {
                 self.job = None;
                 self.profiles.finish_transfer_job();
                 self.library = done.library;
-                self.index_status = self.library.as_ref().and_then(|l| l.index_status().ok());
+                self.index_status = index_snapshot.and_then(|snapshot| {
+                    if let Some(issue) = self.coverage_notifications.observe(snapshot.root, snapshot.observation) {
+                        let message = issue.message();
+                        if issue.is_error() {
+                            self.notifications.record(&message, true, Instant::now());
+                        } else {
+                            self.notifications.warn(&message, Instant::now());
+                        }
+                    }
+                    snapshot.status
+                });
                 match done.result {
                     Ok(mut outcome) => {
                         if let Some(id) = outcome.selected.take() {

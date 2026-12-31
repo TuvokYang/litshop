@@ -1,6 +1,14 @@
 {
   "notify.history": { "compact": "Notifications", "full": "Notifications" },
   "notify.empty": { "compact": "Empty", "full": "No notifications" },
+  "notify.coverage.pending": {"compact": "Index", "full": "Pending extraction {n}"},
+  "notify.coverage.partial": {"compact": "Index", "full": "Partial text {n}"},
+  "notify.coverage.unsupported": {"compact": "Index", "full": "Unsupported extraction {n}"},
+  "notify.coverage.integrity": {"compact": "Index", "full": "Source integrity failed {n}"},
+  "notify.coverage.metadata": {"compact": "Index", "full": "Metadata only {n}"},
+  "notify.coverage.detail": {"compact": "Index", "full": "Attachment text: {counts}. Open Source Coverage in item details."},
+  "notify.coverage.projection": {"compact": "Index", "full": "Library index checks are incomplete. See Recovery for diagnostics."},
+  "notify.coverage.unavailable": {"compact": "Index", "full": "Cannot read index status. See Recovery for diagnostics."},
   "feedback.dismiss": {
     "compact": "Close",
     "full": "Dismiss message"

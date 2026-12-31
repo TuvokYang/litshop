@@ -890,18 +890,6 @@ impl Workbench {
                     }),
                 ),
             )
-            .children(
-                self.index_status
-                    .as_ref()
-                    .filter(|s| !s.complete || !s.source_coverage_complete)
-                    .map(|_| {
-                        ds::action("desktop-index-warning", "warning", crate::i18n::action("desktop-index-warning"), false)
-                            .on_click(cx.listener(|this, _, window, cx| {
-                                if let Err(e)=this.open_service_dialog(ServiceTab::Recovery,window,cx){this.report(Err(e),"");}
-                                cx.notify();
-                            }))
-                    }),
-            )
             .child(menu);
         div().flex().flex_col().flex_shrink_0()
             .child(div().h(px(36.)).bg(rgb(0xF0F0F0)).border_b_1().border_color(rgb(ds::LINE)).flex().items_center().px_2().gap_1()

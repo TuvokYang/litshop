@@ -281,6 +281,23 @@ pub(super) fn insert(db: &Connection, records: &[SourceCoverage]) -> Result<()> 
 pub(super) fn incomplete_expected(db: &Connection) -> Result<bool> {
     Ok(db.query_row("SELECT EXISTS(SELECT 1 FROM source_coverage WHERE expected_fulltext=1 AND state!='complete')",[],|r|r.get(0))?)
 }
+pub(super) fn expected_gap_counts(db: &Connection) -> Result<Vec<(SourceCoverageState, u64)>> {
+    let mut stmt = db.prepare_cached("SELECT state, count(*) FROM source_coverage WHERE expected_fulltext=1 AND state!='complete' GROUP BY state")?;
+    let mut rows = stmt.query([])?;
+    let mut counts = Vec::new();
+    while let Some(row) = rows.next()? {
+        let state = match row.get::<_, String>(0)?.as_str() {
+            "partial" => SourceCoverageState::Partial,
+            "unsupported" => SourceCoverageState::Unsupported,
+            "source_corrupt" => SourceCoverageState::SourceCorrupt,
+            "extraction_pending" => SourceCoverageState::ExtractionPending,
+            "metadata_only" => SourceCoverageState::MetadataOnly,
+            _ => bail!("invalid incomplete source coverage state"),
+        };
+        counts.push((state, row.get(1)?));
+    }
+    Ok(counts)
+}
 pub(super) fn summary(db: &Connection) -> Result<SourceCoverageSummary> {
     with_search_snapshot(db, |db| {
         let g = generation(db)?;
@@ -885,6 +902,7 @@ mod tests {
             );
             assert!(!record(&rows, &media).expected_fulltext);
             assert!(!record(&rows, &media).verified_source);
+            assert_eq!(lib.index_expected_coverage_gaps()?, vec![(SourceCoverageState::ExtractionPending, 1)]);
             assert!(
                 lib.index_status()?.complete,
                 "pending PDF extraction is typed, not structural index failure"

@@ -306,7 +306,7 @@ pub struct Done {
 }
 pub struct State {
     pub control: Control,
-    pub receiver: mpsc::Receiver<Done>,
+    pub receiver: mpsc::Receiver<(Done, Option<crate::coverage_notice::Snapshot>)>,
     pub cancellable: bool,
     pub last_progress: String,
 }
@@ -325,7 +325,8 @@ impl State {
         // UI detects the disconnected completion channel and offers reopen.
         std::thread::spawn(move || {
             let result = f(library, worker);
-            let _ = tx.send(result);
+            let snapshot = result.library.as_ref().map(crate::coverage_notice::Snapshot::read);
+            let _ = tx.send((result, snapshot));
         });
         Self {
             control,
