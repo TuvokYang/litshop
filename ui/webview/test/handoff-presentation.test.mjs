@@ -1,10 +1,10 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
 import {decodeHandoffHistory,decodeHandoffDetail,matchHandoffDetail,matchHandoffNavigation} from '../dist/handoff-presentation.js';
-const source={kind:'task',id:'11111111-1111-4111-8111-111111111111',title:'证据整理',role:'researcher'};
-const target={kind:'task',id:'22222222-2222-4222-8222-222222222222',title:'实验验证',role:'verifier'};
+const source={kind:'task',id:'11111111-1111-4111-8111-111111111111',title:'证据整理',role:'researcher',location:'exact'};
+const target={kind:'task',id:'22222222-2222-4222-8222-222222222222',title:'实验验证',role:'verifier',location:'exact'};
 const scope={projectId:'33333333-3333-4333-8333-333333333333',generation:'3',viewRevision:34};
-const row={eventId:'44444444-4444-4444-8444-444444444444',sequence:'10',revision:'11',generation:'2',source,target,direction:'outgoing',kind:'verification',state:'api_admitted',summary:'只交接已核对证据',createdMs:1700000000000,updatedMs:1700000001000,attempts:1,referenceCount:1,artifactCount:1,todoCount:1};
+const row={eventId:'44444444-4444-4444-8444-444444444444',sequence:'10',revision:'11',generation:'3',source,target,direction:'outgoing',kind:'verification',state:'api_admitted',summary:'只交接已核对证据',createdMs:1700000000000,updatedMs:1700000001000,attempts:1,referenceCount:1,artifactCount:1,todoCount:1};
 const query=(endpoint)=>({...scope,participant:{kind:endpoint.kind,id:endpoint.id}});
 const outgoing={...query(source),rows:[row],hasMore:false};
 const incoming={...query(target),rows:[{...row,direction:'incoming'}],hasMore:false};
@@ -17,6 +17,7 @@ test('same journal event displayed once in each participant, no self or forged c
  assert.equal(matchHandoffNavigation(a,{...nav,target:{kind:source.kind,id:source.id}}),undefined);
  assert.equal(matchHandoffNavigation(a,{...nav,generation:'4'}),undefined);
  assert.equal(matchHandoffNavigation(a,{...nav,eventId:'55555555-5555-4555-8555-555555555555'}),undefined);
+ const historical=decodeHandoffHistory({...outgoing,rows:[{...row,target:{...target,role:undefined,location:'historical'}}]});assert.ok(historical);assert.equal(matchHandoffNavigation(historical,nav),undefined);assert.ok(matchHandoffDetail(historical,{...query(source),eventId:row.eventId}));assert.equal(decodeHandoffHistory({...outgoing,rows:[{...row,generation:'2'}]}),undefined);
  assert.equal(decodeHandoffHistory({...incoming,rows:[row]}),undefined);
  for(const r of [{...row,source:target},{...row,kind:'unknown'},{...row,state:'completed'},{...row,generation:'4'},{...row,revision:'9'},{...row,sequence:'35'},{...row,referenceCount:17},{...row,summary:'x\u0000y'}])assert.equal(decodeHandoffHistory({...outgoing,rows:[r]}),undefined);
  assert.equal(decodeHandoffHistory({...outgoing,rows:[row,row]}),undefined);

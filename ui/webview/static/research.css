@@ -295,3 +295,5 @@ button.handoff-endpoint{border-radius:3px}.handoff-endpoint .glyph,.handoff-arro
 .handoff-verification{font-size:12px;color:var(--muted)}.handoff-verification .handoff-text{color:var(--ink)}
 .handoff-meta{display:flex;align-items:center;gap:8px;padding:0 10px 6px;font-size:11px;color:var(--muted);font-variant-numeric:tabular-nums}
 @media(max-width:560px){.research-view .handoff-card{width:70%;max-width:90%;min-width:0}.research-view .handoff-card.handoff-wide{width:90%}.handoff-heading{flex-wrap:wrap}.handoff-meta{flex-wrap:wrap}}
+
+.handoff-historical{color:var(--muted);font-size:10px;font-weight:400;white-space:nowrap;flex:none}

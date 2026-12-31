@@ -54,6 +54,8 @@ pub(crate) struct DelegatedAdmissionFence{
 }
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub struct DelegatedRunScopeStatus{
+    /// Opaque native policy identity; never model/browser/UI-visible text.
+    pub policy_id:Uuid,
     pub coordinator_epoch:String,pub max_parallel:usize,pub effective_parallel:usize,pub role_count:usize,
 }
 pub(crate) struct DelegatedRunPolicy{
@@ -114,7 +116,7 @@ impl DelegatedRunPolicy{
     }
     pub(crate) fn status(&self,actor:&CoordinatorActor,runner_limit:usize)->Result<DelegatedRunScopeStatus>{
         self.current(actor)?;
-        Ok(DelegatedRunScopeStatus{coordinator_epoch:self.scope.actor.session_epoch.clone(),max_parallel:self.scope.max_parallel,
+        Ok(DelegatedRunScopeStatus{policy_id:self.id,coordinator_epoch:self.scope.actor.session_epoch.clone(),max_parallel:self.scope.max_parallel,
             effective_parallel:self.scope.max_parallel.min(runner_limit),role_count:self.roles.len()})
     }
     /// Called immediately before and inside the existing scheduler Claim

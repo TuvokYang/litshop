@@ -12,10 +12,10 @@ export function renderHandoffCard(row:HandoffRow,locale:'zh-CN'|'en-US',icons:UR
  const card=el('article','message handoff-card '+row.direction+(row.summary.length>72||((row.source.title?.length??0)+(row.target.title?.length??0))>32?' handoff-wide':''));card.setAttribute('aria-label',row.direction==='incoming'?t('传入交接','Incoming handoff'):t('传出交接','Outgoing handoff'));
  const head=el('div','handoff-heading');const other=counterpart(row);
  const endpoint=(e:HandoffEndpoint)=>{
-  const click=!!options.navigate&&!!e.title&&e.id===other.id;
+  const click=!!options.navigate&&!!e.title&&e.id===other.id&&e.location==='exact';
   const n=el(click?'button':'span','handoff-endpoint');if(n instanceof HTMLButtonElement){n.type='button';n.onclick=()=>options.navigate!(e);}
   if(e.role){const glyph=el('img','glyph');glyph.src=new URL('agent-'+e.role+'.svg',icons).href;glyph.alt='';glyph.setAttribute('aria-hidden','true');n.append(glyph)}
-  n.append(el('span','handoff-name',e.title??(e.kind==='coordinator'?t('协调器','Coordinator'):t('未加载任务','Task unavailable'))));return n;
+  n.append(el('span','handoff-name',e.title??(e.kind==='coordinator'?t('协调器','Coordinator'):t('未加载任务','Task unavailable'))));if(e.id===other.id&&!click&&(e.location==='historical'||e.location==='unavailable')){n.append(el('small','handoff-historical',t('原历史','Earlier record')));n.title=t('交接来自原历史会话；当前会话不是同一次执行。','This belongs to the original history, not the current execution.')}return n;
  };
  head.append(endpoint(row.source));const arrow=el('img','glyph handoff-arrow');arrow.src=new URL('chevron-right.svg',icons).href;arrow.alt=t('发往','to');head.append(arrow,endpoint(row.target),el('span','spacer'));
  const badge=el('span','handoff-state '+row.state,state[row.state][en]);head.append(badge);card.append(head);
