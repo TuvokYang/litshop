@@ -635,7 +635,7 @@ pub(crate) fn load_current(
 ) -> Result<UnitManifest> {
     Ok(load_current_digest(root, id, previous)?.0)
 }
-fn load_current_digest(
+pub(crate) fn load_current_digest(
     root: &Path,
     id: &str,
     previous: Option<ProjectionState>,

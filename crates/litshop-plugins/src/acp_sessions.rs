@@ -1465,6 +1465,34 @@ impl SessionManager{
         ensure!(s.queue.as_ref().is_none_or(QueueStore::permits_manual),"queued research work is waiting; pause the queue before sending another prompt");
         Self::send_locked(entry,&mut s,text,visible,attachments,None,None,true)
     }
+    /// Host-only exact first-turn scheduler actor fence. The journal owner
+    /// checks its durable attempt independently. This is never a tool grant.
+    pub fn task_handoff_ready(&self,id:&str,epoch:&str,scope:&TranscriptScope)->bool{
+        self.entries.get(id).is_some_and(|entry|entry.shared.lock().is_ok_and(|s|
+            scope.project_id.is_some()&&scope.project_revision.is_some()&&scope.task_id.is_some()&&scope.task_attempt_id.as_deref()==Some(id)
+            &&s.transcript_scope.as_ref()==Some(scope)&&s.status.session_epoch==epoch
+            &&s.runtime_idle()&&s.next_turn==1&&s.status.started_turn_count==Some(0)&&s.queue.is_none()))
+    }
+    /// Only the scheduler owner may call after consuming the durable claim.
+    /// Atomically recheck the exact actor under the same lock as send admission.
+    pub fn send_task_handoff_visible(&self,id:&str,epoch:&str,scope:&TranscriptScope,text:String,visible:String)->Result<u64>{
+        ensure!(!text.trim().is_empty()&&text.len()<=MAX_PROMPT&&!visible.trim().is_empty()&&visible.len()<=MAX_PROMPT,"Invalid reviewed handoff prompt");
+        let entry=self.entries.get(id).context("unknown conversation")?;let mut s=entry.shared.lock().unwrap();
+        ensure!(scope.project_id.is_some()&&scope.project_revision.is_some()&&scope.task_id.is_some()&&scope.task_attempt_id.as_deref()==Some(id)
+            &&s.transcript_scope.as_ref()==Some(scope)&&s.status.session_epoch==epoch
+            &&s.runtime_idle()&&s.next_turn==1&&s.status.started_turn_count==Some(0)&&s.queue.is_none(),"Stale handoff actor");
+        // Unlike ordinary pasted input, the approved immutable handoff must
+        // not silently change its data after review.
+        s.result_guard.check_bytes(text.as_bytes())?;
+        Self::send_locked(entry,&mut s,text,visible,vec![],None,None,true)
+    }
+    /// Exact host admission watermark. A fast peer may have already returned;
+    /// this does not assert delivery or successful completion.
+    pub fn task_handoff_admitted(&self,id:&str,epoch:&str,scope:&TranscriptScope,turn:u64)->bool{
+        self.entries.get(id).is_some_and(|entry|entry.shared.lock().is_ok_and(|s|
+            turn==1&&scope.task_attempt_id.as_deref()==Some(id)&&s.transcript_scope.as_ref()==Some(scope)
+            &&s.status.session_epoch==epoch&&s.next_turn==2&&s.status.started_turn_count==Some(1)))
+    }
     /// A local archive label, never a tool grant. Explicitly frozen before
     /// the first send; no retroactive reclassification of old turns.
     pub fn bind_transcript_scope(&self,id:&str,scope:&TranscriptScope)->Result<()>{
@@ -1688,6 +1716,15 @@ impl SessionManager{
         let scope=s.transcript_scope.as_ref()?;
         if scope.project_id.as_deref()!=Some(project)||scope.project_revision!=Some(generation)
             ||scope.task_id.is_some()||scope.task_attempt_id.is_some(){return None}
+        Some(s.status.clone())
+    }
+    /// Host-only exact scheduled actor observation. Ordinary sessions and
+    /// another task/attempt cannot be mistaken for this verifier.
+    pub fn project_task_status(&self,project:&str,generation:u64,task:&str,attempt:&str)->Option<SessionStatus>{
+        let entry=self.entries.get(attempt)?;let s=entry.shared.lock().ok()?;
+        let scope=s.transcript_scope.as_ref()?;
+        if scope.project_id.as_deref()!=Some(project)||scope.project_revision!=Some(generation)
+            ||scope.task_id.as_deref()!=Some(task)||scope.task_attempt_id.as_deref()!=Some(attempt){return None}
         Some(s.status.clone())
     }
     pub fn worker_reaped(&self,id:&str,epoch:&str)->bool{

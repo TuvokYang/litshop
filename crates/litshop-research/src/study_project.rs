@@ -1748,7 +1748,7 @@ mod tests {
         let two=AgentProfile::new("Second".into(),lib.join("peer"))?;
         registry.insert(one.clone())?;registry.insert(two.clone())?;registry.save(&path)?;
         let root=project.root().join("schedule");fs::create_dir(&root)?;let mut store=StudyStore::create(&root,"Roles","Test")?;
-        let spec=|n:&str|TaskSpec{title:n.into(),prompt:"Study".into(),parent_id:None,dependencies:vec![]};
+        let spec=|n:&str|TaskSpec{prompt_config:None, title:n.into(),prompt:"Study".into(),parent_id:None,dependencies:vec![]};
         let legacy=store.add_task_for_role(&project,&snapshot,&registry,StudyAgentRole::Executor,spec("Legacy"))?;
         let changes=StudyAgentRole::SELECTABLE.map(|r|(r,Some(one.clone())));
         let r=project.save_role_routing(&snapshot,0,&changes,&path)?;

@@ -1,0 +1,232 @@
+//! Trusted native research-owner host. Borrow the existing sole StudyStore
+//! through StudyRunner; do not open a second writer while children are active.
+//! Rust-native authority only. No browser token or server-side bool is an
+//! owner action; a native host must bind each review/control to real UI input.
+use anyhow::{ensure,Context,Result};
+use crate::{delegated_run_policy::{DelegatedRoleSelection,DelegatedRunScopeReview,DelegatedQuestionHandler,DelegatedRunPolicy,DelegatedCandidate,DelegatedAdmissionFence},study_project::StudyProject,
+    study_scheduler::{StudyStore,MainSessionReview,MainCoordinatorSession,MainWorkflowSelection,CoordinatorProgress,ReclaimRecord},
+    task_manual_session::{TaskManualRuntime,TaskManualLaunchReview,ManualSessionView,ManualAction,ManualControlReceipt,ManualReclaimUpdate}};
+use litshop_plugins::{acp::AcpAuthMethod,acp_sessions::{SessionManager,SessionPhase,SessionUpdate},
+    execution_result_guard::ResultGuard,agent_profiles::default_registry_path};
+use std::{collections::VecDeque,time::{Duration,Instant}};
+use uuid::Uuid;
+
+pub struct NativeMainLaunchReview{owner:Uuid,nonce:Uuid,review:MainSessionReview}
+impl NativeMainLaunchReview{
+    pub fn review(&self)->&MainSessionReview{&self.review}
+}
+#[derive(Clone,Debug,Eq,PartialEq)]
+struct MainFence{epoch:String,revision:u64,phase:SessionPhase,active_turn:Option<u64>,completed_turn:Option<u64>}
+pub struct NativeMainView{
+    owner:Uuid,nonce:Uuid,fence:MainFence,
+    pub progress:CoordinatorProgress,pub epoch:String,pub phase:SessionPhase,
+    pub active_turn:Option<u64>,pub completed_turn:Option<u64>,
+}
+impl NativeMainView{
+    fn admitted(&self)->bool{self.progress.phase==crate::study_scheduler::CoordinatorPhase::RecordedActive
+        &&self.progress.actor.as_ref().is_some_and(|a|a.session_epoch==self.epoch)}
+    pub fn can_send(&self)->bool{self.admitted()&&self.phase==SessionPhase::Ready&&self.active_turn.is_none()}
+    pub fn can_cancel(&self)->bool{self.admitted()&&self.phase==SessionPhase::Running&&self.active_turn.is_some()}
+    pub fn can_close(&self)->bool{matches!(self.phase,SessionPhase::Ready|SessionPhase::Running|SessionPhase::Opening)}
+}
+pub enum NativeMainAction{Send(String),Cancel,Close}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub enum NativeResearchNotice{
+    Reclaim(ManualReclaimUpdate),
+    /// Generic safe notification; don't surface raw paths or peer errors.
+    ReclaimUnavailable,
+    ManualUnavailable,
+    CoordinatorUnavailable,
+    DelegatedRunStarted{task_id:String,run_id:String},
+    DelegatedRunUnavailable{task_id:Option<String>},
+}
+pub(crate) struct NativeResearchOwnerRuntime{
+    id:Uuid,project:StudyProject,guard:ResultGuard,
+    coordinator_sessions:SessionManager,coordinator:Option<MainCoordinatorSession>,
+    manual:TaskManualRuntime,launch_review:Option<Uuid>,main_view:Option<Uuid>,
+    delegation_enabled:bool,delegated_review:Option<Uuid>,delegated_scope:Option<DelegatedRunPolicy>,
+    notices:VecDeque<NativeResearchNotice>,main_updates:VecDeque<SessionUpdate>,
+}
+impl NativeResearchOwnerRuntime{
+    pub(crate) fn new(project:&StudyProject,store:&StudyStore,guard:ResultGuard)->Result<Self>{
+        ensure!(store.root()==project.root().join("schedule"),"Native research owner needs exact sole scheduler");
+        project.revalidate()?;
+        let mut coordinator_sessions=SessionManager::new();coordinator_sessions.set_result_guard(guard.clone())?;
+        Ok(Self{id:Uuid::new_v4(),project:project.clone(),guard:guard.clone(),coordinator_sessions,
+            coordinator:None,manual:TaskManualRuntime::new(project,guard)?,launch_review:None,main_view:None,delegation_enabled:false,delegated_review:None,delegated_scope:None,notices:VecDeque::new(),main_updates:VecDeque::new()})
+    }
+    pub(crate) fn check(&self,project:&StudyProject,store:&StudyStore)->Result<()>{
+        self.project.revalidate()?;project.revalidate()?;
+        ensure!(self.project.root()==project.root()&&self.project.try_snapshot()?.id==project.try_snapshot()?.id&&store.root()==self.project.root().join("schedule"),
+            "Native research owner scope changed");Ok(())
+    }
+    fn notify(&mut self,notice:NativeResearchNotice){
+        if self.notices.len()==128{self.notices.pop_front();}
+        self.notices.push_back(notice);
+    }
+    pub(crate) fn notices(&mut self)->Vec<NativeResearchNotice>{self.notices.drain(..).collect()}
+    pub(crate) fn prepare_main(&mut self,store:&StudyStore,binding_id:&str,selection:MainWorkflowSelection)->Result<NativeMainLaunchReview>{
+        self.launch_review=None;
+        ensure!(self.coordinator.is_none(),"Coordinator still open");
+        let snapshot=self.project.try_snapshot()?;
+        let review=MainSessionReview::prepare(store,&self.project,&snapshot,&default_registry_path()?,binding_id,selection)?;
+        let nonce=Uuid::new_v4();self.launch_review=Some(nonce);
+        Ok(NativeMainLaunchReview{owner:self.id,nonce,review})
+    }
+    pub(crate) fn start_main(&mut self,store:&mut StudyStore,review:NativeMainLaunchReview,approved:bool)->Result<()>{
+        let exact=self.launch_review.take();
+        ensure!(approved&&review.owner==self.id&&exact==Some(review.nonce)&&self.coordinator.is_none(),"Exact native Coordinator launch approval required");
+        self.main_view=None;self.main_updates.clear();
+        self.delegated_review=None;self.delegated_scope=None;
+        self.delegation_enabled=review.review.tools().iter().any(|t|t["name"]==litshop_plugins::todo_wire::DELEGATE);
+        self.coordinator=Some(MainCoordinatorSession::start(store,&mut self.coordinator_sessions,review.review,true)?);
+        Ok(())
+    }
+    fn project_main(&self,store:&StudyStore,nonce:Uuid)->Result<NativeMainView>{
+        let c=self.coordinator.as_ref().context("No current Coordinator")?;
+        let status=c.status(&self.coordinator_sessions).context("Coordinator actor unavailable")?;
+        let progress=store.coordinator_progress()?.context("Coordinator journal unavailable")?;
+        ensure!(progress.conversation_id==c.id()&&progress.actor.as_ref().is_none_or(|a|a.session_epoch==status.session_epoch),"Coordinator epoch changed");
+        let fence=MainFence{epoch:status.session_epoch.clone(),revision:progress.revision,phase:status.phase,
+            active_turn:status.active_turn,completed_turn:status.completed_turn};
+        Ok(NativeMainView{owner:self.id,nonce,fence,progress,epoch:status.session_epoch,phase:status.phase,active_turn:status.active_turn,completed_turn:status.completed_turn})
+    }
+    pub(crate) fn main_status(&mut self,store:&StudyStore)->Result<Option<NativeMainView>>{
+        self.main_view=None;
+        if self.coordinator.is_none(){return Ok(None)}
+        let nonce=Uuid::new_v4();let view=self.project_main(store,nonce)?;self.main_view=Some(nonce);Ok(Some(view))
+    }
+    pub(crate) fn main_control(&mut self,store:&StudyStore,view:NativeMainView,action:NativeMainAction,approved:bool)->Result<Option<u64>>{
+        let expected=self.main_view.take();
+        ensure!(approved&&view.owner==self.id&&expected==Some(view.nonce),"Exact native Coordinator action required");
+        let current=self.project_main(store,view.nonce)?;
+        ensure!(view.fence==current.fence,"Coordinator view changed");
+        let coordinator=self.coordinator.as_mut().context("Coordinator unavailable")?;
+        match action{
+            NativeMainAction::Send(raw) if current.can_send()=>{
+                ensure!(!raw.trim().is_empty()&&raw.len()<=512*1024,"Invalid Coordinator prompt");
+                let text=self.guard.project_prompt(&raw)?;
+                Ok(Some(coordinator.send(&self.coordinator_sessions,text,true)?))
+            },
+            NativeMainAction::Cancel if current.can_cancel()=>{
+                self.coordinator_sessions.cancel(coordinator.id(),current.active_turn.context("No actual turn")?)?;Ok(None)
+            },
+            NativeMainAction::Close if current.can_close()=>{coordinator.close(&self.coordinator_sessions)?;Ok(None)},
+            _=>anyhow::bail!("Coordinator action unavailable")
+        }
+    }
+    pub(crate) fn main_updates(&mut self)->Result<Vec<SessionUpdate>>{
+        let mut updates:Vec<_>=self.main_updates.drain(..).collect();
+        if let Some(c)=&self.coordinator{updates.extend(self.coordinator_sessions.drain_updates(c.id())?);}
+        Ok(updates)
+    }
+    pub(crate) fn prepare_delegated_scope(&mut self,selected:Vec<DelegatedRoleSelection>,
+        max_parallel:usize,runner_limit:usize)->Result<DelegatedRunScopeReview>{
+        self.delegated_review=None;
+        ensure!(self.delegation_enabled,"Coordinator delegation capability not selected");
+        let actor=self.coordinator.as_ref().context("Actual Coordinator unavailable")?.live_reclaim_actor(&self.coordinator_sessions)?;
+        let nonce=Uuid::new_v4();
+        let review=DelegatedRunScopeReview::prepare(self.id,nonce,&self.project,actor,&default_registry_path()?,selected,max_parallel,runner_limit)?;
+        self.delegated_review=Some(nonce);Ok(review)
+    }
+    pub(crate) fn approve_delegated_scope(&mut self,review:DelegatedRunScopeReview,approved:bool,
+        questions:Option<DelegatedQuestionHandler>)->Result<()>{
+        let nonce=self.delegated_review.take().context("No exact group run review")?;
+        let actor=self.coordinator.as_ref().context("Actual Coordinator unavailable")?.live_reclaim_actor(&self.coordinator_sessions)?;
+        let scope=review.approve(&actor,self.id,nonce,approved,questions)?;
+        self.delegated_scope=Some(scope);Ok(())
+    }
+    pub(crate) fn revoke_delegated_scope(&mut self){self.delegated_review=None;self.delegated_scope=None;}
+    pub(crate) fn next_delegated_candidate(&mut self,store:&StudyStore,active:usize,runner_limit:usize)->Result<Option<DelegatedCandidate>>{
+        let Some(scope)=self.delegated_scope.as_mut()else{return Ok(None)};
+        let actor=match self.coordinator.as_ref().context("Actual Coordinator unavailable")
+            .and_then(|c|c.live_reclaim_actor(&self.coordinator_sessions)){
+            Ok(a)=>a,Err(_)=>{self.revoke_delegated_scope();self.notify(NativeResearchNotice::DelegatedRunUnavailable{task_id:None});return Ok(None)}
+        };
+        let progress=store.coordinator_progress()?.context("Coordinator journal unavailable")?;
+        let schedule=store.snapshot()?;
+        match scope.next(&actor,&progress,&schedule,active,runner_limit){
+            Ok(candidate)=>Ok(candidate),
+            Err(_)=>{self.revoke_delegated_scope();self.notify(NativeResearchNotice::DelegatedRunUnavailable{task_id:None});Ok(None)}
+        }
+    }
+    pub(crate) fn delegated_admission_current(&self,fence:&DelegatedAdmissionFence)->bool{
+        self.delegated_scope.as_ref().zip(self.coordinator.as_ref()).is_some_and(|(scope,c)|
+            c.live_reclaim_actor(&self.coordinator_sessions).is_ok_and(|actor|scope.admission_current(&actor,fence)))
+    }
+    pub(crate) fn delegated_notice(&mut self,task_id:String,run_id:Option<String>){
+        self.notify(match run_id{Some(run_id)=>NativeResearchNotice::DelegatedRunStarted{task_id,run_id},
+            None=>NativeResearchNotice::DelegatedRunUnavailable{task_id:Some(task_id)}});
+    }
+    pub(crate) fn prepare_manual(&mut self,task:&str,rev:u64,profile:&str,profile_rev:u64)->Result<TaskManualLaunchReview>{
+        self.manual.prepare(task,rev,profile,profile_rev)
+    }
+    pub(crate) fn start_manual(&mut self,review:TaskManualLaunchReview,approved:bool,
+        auth:impl FnOnce(&[AcpAuthMethod])->Option<String>+Send+'static)->Result<String>{self.manual.start(review,approved,auth)}
+    pub(crate) fn manual_status(&mut self)->Result<ManualSessionView>{self.manual.status()}
+    pub(crate) fn manual_control(&mut self,view:ManualSessionView,action:ManualAction,approved:bool)->Result<ManualControlReceipt>{self.manual.control(view,action,approved)}
+    pub(crate) fn request_reclaim(&mut self,store:&mut StudyStore,view:ManualSessionView,reason:String,approved:bool)->Result<ReclaimRecord>{
+        let coordinator=self.coordinator.as_ref().context("Actual Coordinator unavailable")?;
+        self.manual.request_reclaim(view,store,coordinator,&self.coordinator_sessions,reason,approved)
+    }
+    /// Native host ticks this alongside scheduled children on the sole
+    /// writer. No long waits, no extra approval for Coordinator tool decision.
+    pub(crate) fn poll(&mut self,store:&mut StudyStore)->Result<bool>{
+        let mut changed=false;
+        if let Some(c)=self.coordinator.as_mut(){
+            // Drain before a terminal actor is reaped/forgotten, preserve the
+            // bounded live UI events. Durable full history remains the ACP
+            // transcript archive, never reconstructed from this preview.
+            for update in self.coordinator_sessions.drain_updates(c.id())?{
+                if self.main_updates.len()==128{self.main_updates.pop_front();}
+                self.main_updates.push_back(update);changed=true;
+            }
+            match c.poll(store,&mut self.coordinator_sessions){
+                Ok(v)=>changed|=v,
+                Err(error)=>{
+                    let _=c.close(&self.coordinator_sessions);
+                    if store.snapshot().is_err(){return Err(error)}
+                    self.notify(NativeResearchNotice::CoordinatorUnavailable);changed=true;
+                }
+            }
+        }
+        if self.coordinator.as_ref().is_some_and(MainCoordinatorSession::finished){
+            self.coordinator=None;self.main_view=None;self.revoke_delegated_scope();changed=true;
+        }
+        if self.manual.live(){
+            if self.manual.tick().is_err(){let _=self.manual.request_close();self.notify(NativeResearchNotice::ManualUnavailable);changed=true;}
+            if let Some(c)=&self.coordinator{
+                match self.manual.poll_reclaim(store,c,&self.coordinator_sessions){
+                    Ok(Some(update))=>{self.notify(NativeResearchNotice::Reclaim(update));changed=true;},
+                    Ok(None)=>{},
+                    Err(error)=>{
+                        if store.snapshot().is_err(){return Err(error)}
+                        self.notify(NativeResearchNotice::ReclaimUnavailable);changed=true;
+                    }
+                }
+            }
+        }
+        Ok(changed)
+    }
+    pub(crate) fn live(&self)->bool{self.coordinator.is_some()||self.manual.live()}
+    pub(crate) fn request_close(&mut self)->Result<()>{
+        self.launch_review=None;self.main_view=None;self.revoke_delegated_scope();
+        let mut result=self.manual.request_close();
+        if let Some(c)=&mut self.coordinator{
+            if let Err(error)=c.close(&self.coordinator_sessions){result=Err(error);}
+        }
+        result
+    }
+    /// Background reaper only. On journal failure leave recovery to the
+    /// ordinary scheduler recovery path, never invent terminal state.
+    pub(crate) fn shutdown(&mut self,store:&mut StudyStore)->Result<()>{
+        self.request_close()?;
+        let deadline=Instant::now()+Duration::from_secs(10);
+        while self.live(){
+            self.poll(store)?;
+            ensure!(Instant::now()<deadline,"Native research actors not yet reaped");
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        Ok(())
+    }
+}

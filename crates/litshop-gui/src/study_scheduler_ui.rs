@@ -589,6 +589,7 @@ impl SchedulerUi {
                         )?;
                         self.grant_review = Some(grant);
                     }
+                    review=self.runner.as_ref().context("Study unavailable")?.review_pending_handoffs(review)?;
                     self.review = Some(review);
                     self.review_token = Some(Arc::new(()));
                     Ok(())
@@ -702,7 +703,7 @@ impl SchedulerUi {
         let project=self.assert_project()?;
         let f = self.form.as_ref().context("Task form unavailable")?;
         let spec = TaskSpec {
-            title: f.title.read(cx).value().to_string(),
+            prompt_config:None, title: f.title.read(cx).value().to_string(),
             prompt: f.prompt.read(cx).value().to_string(),
             dependencies: f.dependencies.iter().cloned().collect(),
             parent_id: f.parent.clone(),
@@ -2671,7 +2672,7 @@ mod tests {
         let s=p.declare_agent(original.generation,litshop_research::study_project::StudyAgentRole::Executor,"Analysis","profile-one","Local ACP").unwrap();
         board.project_generation=s.generation;board.role_bindings=s.agent_bindings.clone();
         board.initialize("Goal").unwrap();
-        let id=board.current_runner().unwrap().store_mut().unwrap().add_task(TaskSpec{title:"A".into(),prompt:"Evidence".into(),dependencies:vec![],parent_id:None}).unwrap();
+        let id=board.current_runner().unwrap().store_mut().unwrap().add_task(TaskSpec{prompt_config:None, title:"A".into(),prompt:"Evidence".into(),dependencies:vec![],parent_id:None}).unwrap();
         board.refresh().unwrap();
         assert!(board.select_tree_task(p.root(),&id));
         assert!(board.selected_role(&p).is_err());
@@ -2709,7 +2710,7 @@ mod tests {
             .store_mut()
             .unwrap()
             .add_task(TaskSpec {
-                title: "Source".into(),
+                prompt_config:None, title: "Source".into(),
                 prompt: "Find evidence".into(),
                 dependencies: vec![],
                 parent_id: None,
@@ -2721,7 +2722,7 @@ mod tests {
             .store_mut()
             .unwrap()
             .add_task(TaskSpec {
-                title: "Review".into(),
+                prompt_config:None, title: "Review".into(),
                 prompt: "Summarize evidence".into(),
                 dependencies: vec![parent.clone()],
                 parent_id: Some(parent.clone()),
