@@ -11,6 +11,7 @@
 #include <iostream>
 #include <limits>
 #include <map>
+#include <memory>
 #include <optional>
 #include <set>
 #include <sstream>
@@ -26,6 +27,8 @@
 #include <fcntl.h>
 #include <linux/fs.h>
 #include <sys/ioctl.h>
+#include <sys/file.h>
+#include <sys/wait.h>
 #include <sys/stat.h>
 #include <sys/vfs.h>
 #include <unistd.h>
@@ -184,6 +187,23 @@ public:
             O_RDWR | O_CREAT | O_EXCL | O_NOFOLLOW | O_CLOEXEC, 0600), "exclusive create"));
         verify_file(f);
         return f;
+    }
+    bool child_exists(const Path& name) const {
+        auto p = parent(name);
+        int n = ::openat(p.dir.get(), p.name.c_str(), O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC);
+        if (n < 0 && errno == ENOENT) return false;
+        Fd f(checked(n, "probe fixture child"));
+        verify_dir(f);
+        return true;
+    }
+    void move_to(const Path& from, const Root& target, const Path& to) const {
+        require(device_ == target.device_, "cross-device publication");
+        require(open(from).has_value(), "move source missing");
+        static_cast<void>(target.open(to));
+        auto f = parent(from), t = target.parent(to);
+        checked(::renameat(f.dir.get(), f.name.c_str(), t.dir.get(), t.name.c_str()), "publish renameat");
+        checked(::fsync(f.dir.get()), "fsync publication source parent");
+        checked(::fsync(t.dir.get()), "fsync publication target parent");
     }
     void rename_file(const Path& from, const Path& to) const {
         auto source = open(from);
@@ -365,11 +385,13 @@ class Versions {
     Root root_;
     Copier& copy_;
     std::map<VersionId, Version> entries_;
+    VersionId next_id_ = 1;
     static Path name(VersionId id) { return "v-" + std::to_string(id); }
 public:
     Versions(Root root, Copier& copy) : root_(std::move(root)), copy_(copy) {}
     VersionId capture(const Fd& source) {
-        auto id = static_cast<U64>(entries_.size()) + 1;
+        VersionId id = next_id_++;
+        while (root_.open(name(id))) id = next_id_++; // safe orphan skip on restart
         auto m = metadata(source);
         auto out = root_.create(name(id));
         copy_.duplicate(source, out);
@@ -389,6 +411,15 @@ public:
         return std::move(*f);
     }
     Metadata describe(VersionId id) const { return entries_.at(id).metadata; }
+    const Version& record(VersionId id) const { return entries_.at(id); }
+    void register_known(VersionId id, Version value) {
+        require(id > 0 && id < (1ULL << 63), "invalid persisted version");
+        auto [it, inserted] = entries_.emplace(id, value);
+        require(inserted || (it->second.metadata == value.metadata && it->second.sealed == value.sealed),
+                "persisted version identity mismatch");
+        static_cast<void>(open_verified(id));
+        next_id_ = std::max(next_id_, id + 1);
+    }
     bool equal(VersionRef id, const std::optional<Fd>& file) const {
         if (!id) return !file;
         if (!file) return false;
@@ -567,6 +598,7 @@ struct Event {
     std::optional<U64> reversal_of;
     std::chrono::system_clock::time_point at;
 };
+#include "wte_durable.inc"
 class Engine {
     Root live_;
     Root views_;
@@ -578,6 +610,26 @@ class Engine {
     std::vector<Event> events_;
     U64 generation_ = 0, next_view_ = 0, next_operation_ = 0, next_stage_ = 0;
     bool recovery_required_ = false;
+    std::unique_ptr<Journal> journal_;
+    std::optional<Publication> prepared_;
+    Fault fault_ = Fault::None;
+    const Root& stage_root() const { return journal_ ? journal_->storage() : live_; }
+    static U64 now_ms() {
+        return static_cast<U64>(std::chrono::duration_cast<std::chrono::milliseconds>(
+            std::chrono::system_clock::now().time_since_epoch()).count());
+    }
+    void memory_event(U64 id,U64 generation,std::string_view actor,std::string_view action,
+                      std::string_view state,std::optional<U64> reversal,U64 at) {
+        require(at<=static_cast<U64>(std::numeric_limits<std::int64_t>::max()/1000000),"journal event time invalid");
+        events_.push_back({id,generation,std::string(actor),std::string(action),std::string(state),
+                           reversal,std::chrono::system_clock::time_point(std::chrono::milliseconds(at))});
+    }
+    static std::optional<U64> get_id(Wire& w) {
+        auto id=w.get(); if(id) return id; return std::nullopt;
+    }
+    void ensure_fault(Fault point) const {
+        if(fault_==point) ::_exit(77); // fixture child process termination, no destructor
+    }
     std::optional<Stamp> current(const Path& path) const {
         auto f = live_.open(path);
         return f ? std::optional<Stamp>(stamp(*f)) : std::nullopt;
@@ -602,79 +654,307 @@ class Engine {
     }
     void event(U64 id, std::string_view actor, std::string_view action, std::string_view state,
                std::optional<U64> reversal_of = std::nullopt) {
-        events_.push_back({id, generation_, std::string(actor), std::string(action), std::string(state),
-                           reversal_of, std::chrono::system_clock::now()});
+        auto at=now_ms();
+        if(journal_) {
+            Wire w; w.put(static_cast<U64>(Record::SimpleEvent)); w.put(id); w.put(generation_);
+            w.str(actor); w.str(action); w.str(state); w.put(reversal_of.value_or(0)); w.put(at);
+            try { journal_->append(std::move(w)); } catch(...) { recovery_required_=true;throw; }
+        }
+        memory_event(id,generation_,actor,action,state,reversal_of,at);
     }
     bool validate(const std::vector<Delta>& changes) const {
         return std::all_of(changes.begin(), changes.end(),
             [&](const Delta& d) { return still(d.path, d.before); });
     }
-    static Path stage_name(const Path& path, U64 id) {
-        auto s = path.rfind('/');
-        return (s == std::string::npos ? "" : path.substr(0, s + 1)) + ".wte-stage-" + std::to_string(id);
+    Path stage_name(const Path& path) {
+        Path candidate;
+        do {
+            auto s=path.rfind('/');
+            candidate=journal_ ? "stage-"+std::to_string(++next_stage_)
+                : (s==std::string::npos ? "" : path.substr(0,s+1))+".wte-stage-"+std::to_string(++next_stage_);
+        } while(stage_root().open(candidate));
+        return candidate;
     }
-    bool apply(U64 id, const std::vector<Delta>& changes, std::string_view actor, std::string_view action,
-               std::optional<U64> reversal_of = std::nullopt) {
-        if (recovery_required_ || !validate(changes)) { event(id, actor, action, "conflict", reversal_of); return false; }
-        std::map<Path, Path> staged;
-        auto discard = [&] {
-            for (const auto& [target, temporary] : staged) {
-                static_cast<void>(target);
-                if (live_.open(temporary)) live_.erase(temporary);
+    void put_prepared(const Publication& p) {
+        auto at=now_ms();
+        if(journal_) {
+            Wire w; w.put(static_cast<U64>(Record::Prepared)); w.put(p.operation); w.put(p.base);
+            w.put(static_cast<U64>(p.intent)); w.str(p.actor); w.str(p.action);
+            w.put(p.reversal_of.value_or(0)); w.put(at); w.put(p.receipts.size());
+            for(const auto& r:p.receipts) {
+                w.str(r.delta.path); put_ref(w,r.delta.before,versions_); put_ref(w,r.delta.after,versions_);
+                put_optional_stamp(w,r.before_stamp); w.str(r.staging); put_stamp(w,r.move_stamp);
             }
-        };
-        // Pre-materialize all post images before any live mutation. This
-        // can fail without pretending that a partial commit succeeded.
+            journal_->append(std::move(w));
+        }
+        memory_event(p.operation,p.base,p.actor,p.action,"prepared",p.reversal_of,at);
+    }
+    static std::vector<Delta> deltas(const Publication& p) {
+        std::vector<Delta> result;
+        for(const auto& r:p.receipts) result.push_back(r.delta);
+        return result;
+    }
+    void advance_original(const Publication& p) {
+        if(p.action=="operation") {
+            require(!p.reversal_of && originals_.emplace(p.operation,
+                Operation{p.operation,p.intent,generation_,deltas(p)}).second,"duplicate original");
+        } else {
+            require(p.reversal_of.has_value(),"reversal lacks original");
+            auto& o=originals_.at(*p.reversal_of);
+            if(p.action=="undo") {
+                require(!o.undone,"undo replayed");
+                o.undone=true; o.undo_generation=generation_;
+            } else {
+                require(p.action=="redo" && o.undone,"invalid redo");
+                o.undone=false; o.committed_generation=generation_;
+            }
+        }
+    }
+    enum class Position { Before, After, Conflict };
+    Position position(const PathReceipt& r) const {
+        // Classify the exact staged inode/receipt, not merely equal bytes.
+        // Delete publishes by moving original inode into isolated journal
+        // staging so missing target alone never proves our deletion.
         try {
-            for (const auto& d : changes) if (d.after) {
-                Path temporary = stage_name(d.path, ++next_stage_);
-                // Stage identity entered only after successful exclusive
-                // create/materialize. Any remaining private fixture partial
-                // file on I/O failure is intentionally not advertised.
-                versions_.materialize(*d.after, live_, temporary);
-                staged.emplace(d.path, temporary);
+            auto live=live_.open(r.delta.path), stage=stage_root().open(r.staging);
+            auto live_stamp=live ? std::optional<Stamp>(stamp(*live)) : std::nullopt;
+            if(live_stamp==r.before_stamp && versions_.equal(r.delta.before,live)) {
+                if(r.delta.after && stage && stamp(*stage)==r.move_stamp && versions_.equal(r.delta.after,stage))
+                    return Position::Before;
+                if(!r.delta.after && !stage) return Position::Before;
             }
-            if (!validate(changes)) { discard(); event(id, actor, action, "conflict", reversal_of); return false; }
-        } catch (...) {
-            discard();
-            event(id, actor, action, "prepare_failed", reversal_of);
+            if(r.delta.after && live && !stage && same_renamed_inode(r.move_stamp,*live_stamp)
+                && versions_.equal(r.delta.after,live)) return Position::After;
+            if(!r.delta.after && !live && stage && same_renamed_inode(r.move_stamp,stamp(*stage))
+                && versions_.equal(r.delta.before,stage)) return Position::After;
+        } catch(const std::exception&) {}
+        return Position::Conflict;
+    }
+    void clean_committed_staging(const Publication& p) const {
+        // Terminal record already durable. Only exact delete receipt data
+        // is disposable; unexpected artifacts are kept for investigation.
+        for(const auto& r:p.receipts) if(!r.delta.after) {
+            try {
+                auto f=stage_root().open(r.staging);
+                if(f && same_renamed_inode(r.move_stamp,stamp(*f)) && versions_.equal(r.delta.before,f))
+                    stage_root().erase(r.staging);
+            } catch(const std::exception&) { /* never convert committed to failed */ }
+        }
+    }
+    bool finish_prepared() {
+        require(prepared_.has_value() && prepared_->base==generation_,"invalid pending publication");
+        auto& p=*prepared_;
+        // Entire batch is inspected first; no mutation if any before/after
+        // proof is missing, tampered, unsafe, or unexpectedly concurrent.
+        for(const auto& r:p.receipts) if(position(r)==Position::Conflict) {
+            recovery_required_=true;
+            event(p.operation,p.actor,p.action,"recovery_required",p.reversal_of);
+            return false;
+        }
+        recovery_required_=true;
+        try {
+            std::size_t published=0;
+            for(const auto& r:p.receipts) {
+                auto where=position(r);
+                require(where!=Position::Conflict,"path drift during publication");
+                if(where==Position::Before) {
+                    if(r.delta.after) stage_root().move_to(r.staging,live_,r.delta.path);
+                    else live_.move_to(r.delta.path,stage_root(),r.staging);
+                    require(position(r)==Position::After,"post image or receipt differs");
+                }
+                ++published;
+                if(published==1) ensure_fault(Fault::AfterFirstPublish);
+                if(published==2) ensure_fault(Fault::AfterSecondPublish);
+            }
+            ensure_fault(Fault::AfterAllPublish);
+            // Recheck every path including previously published paths before
+            // recording a terminal receipt. Do not invoke operation producer.
+            std::map<Path,Head> post;
+            for(const auto& r:p.receipts) {
+                require(position(r)==Position::After,"path drift before terminal record");
+                post.emplace(r.delta.path,Head{r.delta.after,current(r.delta.path)});
+            }
+            auto at=now_ms();
+            if(journal_) {
+                Wire w; w.put(static_cast<U64>(Record::Committed)); w.put(p.operation); w.put(generation_+1);
+                w.put(at); w.put(post.size());
+                for(const auto& [path,head]:post) {
+                    w.str(path); w.put(head.version.value_or(0)); put_optional_stamp(w,head.live);
+                }
+                journal_->append(std::move(w)); // no acknowledged commit before fsync
+            }
+            ensure_fault(Fault::AfterCommit);
+            for(const auto& [path,head]:post) heads_[path]=head;
+            ++generation_; advance_original(p);
+            memory_event(p.operation,generation_,p.actor,p.action,"committed",p.reversal_of,at);
+            clean_committed_staging(p);
+            prepared_.reset(); recovery_required_=false;
+            return true;
+        } catch(...) {
+            // A failed journal append may have torn the tail. Do not try
+            // appending another record or guess the terminal state.
+            recovery_required_=true;
             throw;
         }
-        event(id, actor, action, "prepared", reversal_of); // in-memory intent, NOT durable crash journal
-        bool began = false;
-        try {
-            for (const auto& d : changes) {
-                // This prototype has a single cooperating publisher and no
-                // concurrent writer. Recheck immediately before mutation.
-                if (!still(d.path, d.before)) {
-                    if (!began) { discard(); event(id, actor, action, "conflict", reversal_of); return false; }
-                    throw std::runtime_error("path changed after publication began");
-                }
-                began = true;
-                if (d.after) live_.rename_file(staged.at(d.path), d.path);
-                else live_.erase(d.path);
-                require(versions_.equal(d.after, live_.open(d.path)), "post image differs");
-                heads_[d.path] = Head{d.after, current(d.path)};
+    }
+    bool apply(U64 id, const std::vector<Delta>& changes, std::string_view actor, std::string_view action,
+               Intent intent, std::optional<U64> reversal_of = std::nullopt) {
+        if (recovery_required_ || !validate(changes)) { event(id, actor, action, "conflict", reversal_of); return false; }
+        Publication p{id,generation_,intent,std::string(actor),std::string(action),reversal_of,{}};
+        auto discard=[&] {
+            for(const auto& r:p.receipts) if(r.delta.after) {
+                auto f=stage_root().open(r.staging);
+                if(f && stamp(*f)==r.move_stamp) stage_root().erase(r.staging);
             }
-            ++generation_;
-            event(id, actor, action, "committed", reversal_of);
-            return true;
-        } catch (...) {
-            recovery_required_ = true;
-            event(id, actor, action, "recovery_required", reversal_of);
-            throw; // no false commit, no improvised re-execution or rollback
+        };
+        try {
+            for(const auto& d:changes) {
+                auto temporary=stage_name(d.path);
+                auto before_stamp=current(d.path);
+                require(d.before.has_value()==before_stamp.has_value(),"before image disappeared");
+                if(d.after) {
+                    versions_.materialize(*d.after,stage_root(),temporary);
+                    auto f=stage_root().open(temporary);
+                    require(f.has_value(),"stage vanished");
+                    p.receipts.push_back({d,before_stamp,temporary,stamp(*f)});
+                } else {
+                    require(before_stamp.has_value(),"empty deletion");
+                    p.receipts.push_back({d,before_stamp,temporary,*before_stamp});
+                }
+            }
+            if(!validate(changes)) { discard(); event(id,actor,action,"conflict",reversal_of);return false; }
+        } catch(...) {
+            discard(); event(id,actor,action,"prepare_failed",reversal_of); throw;
         }
+        recovery_required_=true;
+        put_prepared(p);
+        prepared_=std::move(p);
+        ensure_fault(Fault::AfterPrepare);
+        return finish_prepared();
+    }
+    void write_init() {
+        if(!journal_) return;
+        Wire w;w.put(static_cast<U64>(Record::Init));
+        for(const auto& identity:{live_.identity(),views_.identity(),journal_->storage().identity()}) {
+            w.put(identity.first);w.put(identity.second);
+        }
+        w.put(heads_.size());
+        for(const auto& [path,head]:heads_) {
+            w.str(path);put_ref(w,head.version,versions_);put_optional_stamp(w,head.live);
+        }
+        journal_->append(std::move(w));
+    }
+    void replay() {
+        auto frames=journal_->load();
+        bool initialized=false;
+        for(auto& w:frames) {
+            auto record=static_cast<Record>(w.get());
+            require(initialized || record==Record::Init,"journal lacks initial state");
+            if(record==Record::Init) {
+                require(!initialized,"duplicate initial record");
+                for(const auto& identity:{live_.identity(),views_.identity(),journal_->storage().identity()}) {
+                    auto dev=w.get(),ino=w.get();
+                    require(dev==identity.first && ino==identity.second,"journal root identity changed");
+                }
+                auto count=w.get();require(count>0 && count<=4096,"initial path count");
+                for(U64 i=0;i<count;++i) {
+                    auto path=w.path();auto id=get_ref(w,versions_);auto live=get_optional_stamp(w);
+                    require(id && live && heads_.emplace(path,Head{id,live}).second,"invalid initial head");
+                }
+                initialized=true;
+            } else if(record==Record::Prepared) {
+                require(!prepared_,"overlapping publication intents");
+                Publication p{};p.operation=w.get();p.base=w.get();auto mode=w.get();
+                require(mode<=static_cast<U64>(Intent::ExecNet),"invalid journal intent");
+                p.intent=static_cast<Intent>(mode);p.actor=w.str();p.action=w.str();p.reversal_of=get_id(w);
+                auto at=w.get(),count=w.get();
+                require(p.operation>next_operation_ && p.base==generation_ && count>0 && count<=4096,
+                        "invalid prepared generation/sequence");
+                std::set<Path> paths, stages;
+                for(U64 i=0;i<count;++i) {
+                    auto path=w.path();auto before=get_ref(w,versions_),after=get_ref(w,versions_);
+                    auto before_stamp=get_optional_stamp(w);auto stage=w.path();auto move_stamp=get_stamp(w);
+                    auto known=heads_.contains(path)?heads_.at(path):Head{};
+                    require(paths.insert(path).second && stages.insert(stage).second
+                            && stage.starts_with("stage-") && stage.find('/')==Path::npos
+                            && before==known.version && before_stamp==known.live && before!=after,
+                            "prepared identity mismatch");
+                    p.receipts.push_back({{path,before,after},before_stamp,stage,move_stamp});
+                }
+                if(p.action=="operation") require(!p.reversal_of,"unexpected reversal");
+                else {
+                    require((p.action=="undo" || p.action=="redo") && p.reversal_of && originals_.contains(*p.reversal_of),
+                            "unknown reversal");
+                    auto& o=originals_.at(*p.reversal_of);
+                    require(p.intent==o.intent && (p.action=="undo"?!o.undone:o.undone),
+                            "invalid original state");
+                    auto expected=o.changes;
+                    if(p.action=="undo") for(auto& d:expected) std::swap(d.before,d.after);
+                    auto actual=deltas(p);
+                    require(expected.size()==actual.size(),"reversal size mismatch");
+                    for(std::size_t i=0;i<expected.size();++i)
+                        require(expected[i].path==actual[i].path && expected[i].before==actual[i].before
+                            && expected[i].after==actual[i].after,"reversal delta mismatch");
+                }
+                next_operation_=p.operation;
+                memory_event(p.operation,p.base,p.actor,p.action,"prepared",p.reversal_of,at);
+                prepared_=std::move(p);
+            } else if(record==Record::Committed) {
+                auto id=w.get(),generation=w.get(),at=w.get(),count=w.get();
+                require(prepared_ && id==prepared_->operation && generation==generation_+1
+                    && count==prepared_->receipts.size(),"terminal record mismatch");
+                auto& p=*prepared_;
+                std::set<Path> seen;
+                for(U64 i=0;i<count;++i) {
+                    auto path=w.path(); auto after=get_id(w);auto st=get_optional_stamp(w);
+                    auto found=std::find_if(p.receipts.begin(),p.receipts.end(),
+                        [&](const PathReceipt& r){return r.delta.path==path;});
+                    require(found!=p.receipts.end() && seen.insert(path).second && found->delta.after==after
+                        && after.has_value()==st.has_value(),"terminal path mismatch");
+                    if(st) require(same_renamed_inode(found->move_stamp,*st),"terminal inode mismatch");
+                    heads_[path]={after,st};
+                }
+                generation_=generation;advance_original(p);
+                memory_event(p.operation,generation_,p.actor,p.action,"committed",p.reversal_of,at);
+                prepared_.reset();
+            } else if(record==Record::SimpleEvent) {
+                auto id=w.get(),generation=w.get();auto actor=w.str(),action=w.str(),state=w.str();
+                auto reversal=get_id(w);auto at=w.get();
+                require(generation==generation_ && id>0 && (id>next_operation_
+                    || (prepared_ && id==prepared_->operation && state=="recovery_required")),
+                    "invalid event sequence");
+                next_operation_=std::max(next_operation_,id);
+                memory_event(id,generation,actor,action,state,reversal,at);
+            } else throw std::runtime_error("unknown journal record");
+            w.end();
+        }
+        require(initialized,"empty journal");
+        recovery_required_=prepared_.has_value();
     }
 public:
-    Engine(Root live, Root views, Root versions, Copier& copier, const std::vector<Path>& initial)
+    Engine(Root live, Root views, Root versions, Copier& copier, const std::vector<Path>& initial,
+            std::optional<Root> durable_root=std::nullopt, bool reopen_journal=false)
         : live_(std::move(live)), views_(std::move(views)),
           versions_(std::move(versions), copier), copy_(copier) {
+        if(durable_root) journal_=std::make_unique<Journal>(std::move(*durable_root),reopen_journal);
+        if(reopen_journal) {
+            require(journal_ && initial.empty(),"restart must use durable recorded initial state");
+            replay();return;
+        }
         for (const auto& path : initial) {
             auto f = live_.open(path);
             require(f.has_value(), "initial protected file missing");
             heads_[path] = Head{versions_.capture(*f), stamp(*f)};
         }
+        write_init();
     }
+    void fixture_fault(Fault f) { require(journal_!=nullptr,"fault requires durable journal");fault_=f; }
+    bool needs_recovery() const { return recovery_required_; }
+    bool recover_pending() {
+        require(journal_ && prepared_ && recovery_required_,"no durable pending publication");
+        return finish_prepared(); // explicit host recovery, no producer or user command
+    }
+    U64 journal_bytes() const { return journal_ ? journal_->size() : 0; }
     const Root& live() const { return live_; }
     U64 generation() const { return generation_; }
     U64 version_count() const { return versions_.count(); }
@@ -687,7 +967,7 @@ public:
             ++view_stats_.baseline_checks;
             require(stamp_still(path, head), "protected base changed externally");
         }
-        Path name = "view-" + std::to_string(++next_view_);
+        Path name; do { name="view-"+std::to_string(++next_view_); } while(views_.child_exists(name));
         auto tree = views_.child(name);
         ++view_stats_.opens;
         return View(std::move(tree), name, versions_, view_stats_, generation_, intent, heads_);
@@ -810,8 +1090,7 @@ public:
         U64 id = ++next_operation_;
         if (p.base != generation_ || recovery_required_) { event(id, actor, "operation", "conflict"); return std::nullopt; }
         if (p.changes.empty()) { event(id, actor, "checkpoint", "conversation_only"); return std::nullopt; }
-        if (!apply(id, p.changes, actor, "operation")) return std::nullopt;
-        originals_.emplace(id, Operation{id, p.intent, generation_, std::move(p.changes)});
+        if (!apply(id, p.changes, actor, "operation",p.intent)) return std::nullopt;
         return id;
     }
     bool undo(U64 original, std::string_view actor) {
@@ -824,16 +1103,14 @@ public:
         }
         std::vector<Delta> backwards;
         for (const auto& d : o.changes) backwards.push_back({d.path, d.after, d.before});
-        if (!apply(id, backwards, actor, "undo", original)) return false;
-        o.undone = true; o.undo_generation = generation_;
+        if (!apply(id, backwards, actor, "undo",o.intent,original)) return false;
         return true;
     }
     bool redo(U64 original, std::string_view actor) {
         U64 id = ++next_operation_;
         auto& o = originals_.at(original);
         if (!o.undone || o.undo_generation != generation_) { event(id, actor, "redo", "conflict", original); return false; }
-        if (!apply(id, o.changes, actor, "redo", original)) return false;
-        o.undone = false; o.committed_generation = generation_;
+        if (!apply(id, o.changes, actor, "redo",o.intent,original)) return false;
         return true;
     }
     void ordinary_output(const View& view, const Path& name) {
@@ -854,7 +1131,188 @@ public:
 
 namespace {
 using namespace wte;
-void run(bool force_copy) {
+void crash_recovery_case(Fault point, std::string_view corruption) {
+    Fixture fixture;
+    auto root=fixture.get();
+    auto live=root.child("live");
+    static_cast<void>(root.child("views"));
+    static_cast<void>(root.child("versions"));
+    static_cast<void>(root.child("journal-storage"));
+    write_new(live,"a.txt","before-a");
+    write_new(live,"b.txt","before-b");
+    write_new(live,"c.txt","before-c");
+    write_new(live,"d.txt","before-d");
+    const auto original_a=metadata(*live.open("a.txt"));
+    const auto expected_a_inode=stamp(*live.open("a.txt")).ino;
+    pid_t child=::fork();
+    if(child<0) sysfail("fork fixture producer");
+    if(child==0) {
+        try {
+            Copier copy(true);
+            Engine engine(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,
+                {"a.txt","b.txt","c.txt","d.txt"},root.reopen_child("journal-storage"));
+            // The only producer invocation. This ordinary generated product
+            // witnesses that recovery and Undo/Redo do not invoke it again.
+            write_new(engine.live(),"producer-count.txt","one invocation");
+            auto view=engine.begin(Intent::Typed);
+            view.replace("a.txt","after-a");
+            view.erase("b.txt");
+            view.rename("c.txt","d.txt");
+            auto pending=engine.seal(view);
+            require(pending.changes.size()==4,"crash fixture delta");
+            engine.fixture_fault(point);
+            static_cast<void>(engine.commit(std::move(pending),"executor-crash"));
+            ::_exit(78); // must have hit designated crash point instead
+        } catch(const std::exception& e) {
+            std::cerr<<"child fixture failure: "<<e.what()<<'\n'; ::_exit(79);
+        }
+    }
+    int status{};
+    while(::waitpid(child,&status,0)<0) { if(errno!=EINTR) sysfail("waitpid"); }
+    require(WIFEXITED(status) && WEXITSTATUS(status)==77,"fault injection did not terminate at designated boundary");
+    if(point==Fault::AfterPrepare) {
+        require(stamp(*live.open("a.txt")).ino==expected_a_inode && read_text(live,"a.txt")=="before-a"
+            && read_text(live,"b.txt")=="before-b","prepare mutated live bytes");
+    }
+    if(point==Fault::AfterFirstPublish) require(read_text(live,"a.txt")=="after-a"
+        && read_text(live,"b.txt")=="before-b","partial receipt layout");
+    if(point==Fault::AfterSecondPublish) require(read_text(live,"a.txt")=="after-a"
+        && !live.open("b.txt") && read_text(live,"c.txt")=="before-c","deletion receipt layout");
+    if(corruption=="competing_before") overwrite(live,"c.txt","external competitor");
+    if(corruption=="missing_delete") live.erase("b.txt");
+    if(corruption=="competing_after") {
+        // Bytes and ordinary metadata match staged after-image, but this
+        // is a different inode; not evidence of our earlier publication.
+        auto post=metadata(*live.open("a.txt"));
+        auto prior_inode=stamp(*live.open("a.txt")).ino;
+        write_new(live,"competitor.txt","after-a");
+        { auto f=live.open("competitor.txt",true);apply_metadata(*f,post); checked(::fsync(f->get()),"sync competitor"); }
+        live.rename_file("competitor.txt","a.txt");
+        require(stamp(*live.open("a.txt")).ino!=prior_inode,"competitor must have independent inode");
+    }
+    if(corruption=="torn_log" || corruption=="bad_crc") {
+        auto store=root.reopen_child("journal-storage");
+        auto f=store.open("journal",true);require(f.has_value(),"fault journal missing");
+        if(corruption=="torn_log") {
+            require(::lseek(f->get(),0,SEEK_END)>=0,"seek journal tail");
+            write_all(*f,"x",1);
+        } else {
+            char value{};require(read_at(*f,&value,1,24)==1,"read CRC test byte");
+            value^=1;require(::pwrite(f->get(),&value,1,24)==1,"mutate CRC test byte");
+        }
+        checked(::fsync(f->get()),"sync fixture journal damage");
+    }
+    Copier copy(true);
+    auto reopen=[&] {
+        return Engine(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,
+                      {},root.reopen_child("journal-storage"),true);
+    };
+    if(corruption=="torn_log" || corruption=="bad_crc") {
+        bool refused=false;
+        try { static_cast<void>(reopen()); } catch(const std::exception&) { refused=true; }
+        require(refused && read_text(live,"b.txt")=="before-b","damaged journal did not fail closed");
+        std::cout<<"PASS recovery "<<corruption<<": journal rejected before mutation\n";
+        return;
+    }
+    {
+        auto engine=reopen();
+        if(corruption!="") {
+            require(engine.needs_recovery() && engine.generation()==0,"conflicted transaction incorrectly committed");
+            require(!engine.recover_pending() && engine.needs_recovery() && engine.generation()==0,
+                    "unproven partial transaction recovered");
+            require(read_text(live,"d.txt")=="before-d"
+                && (corruption=="missing_delete"?!live.open("b.txt"):read_text(live,"b.txt")=="before-b")
+                && (corruption=="competing_before"?read_text(live,"c.txt")=="external competitor":read_text(live,"c.txt")=="before-c"),
+                "partial conflict caused another write");
+            std::cout<<"PASS recovery "<<corruption<<": no overwrite, stopped pending\n";
+            return;
+        }
+        if(point==Fault::AfterCommit)
+            require(engine.generation()==1 && !engine.needs_recovery(),"durable terminal record did not replay");
+        else
+            require(engine.generation()==0 && engine.needs_recovery() && engine.recover_pending(),
+                    "explicit recovery did not finish exact saved deltas");
+        require(engine.generation()==1 && !engine.needs_recovery()
+            && read_text(live,"a.txt")=="after-a" && !live.open("b.txt") && !live.open("c.txt")
+            && read_text(live,"d.txt")=="before-c","recovered after image differs");
+        require(engine.events().back().state=="committed" && engine.events().back().operation==1,
+            "terminal original operation identity lost");
+        // Log-backed original ID now supports exact Undo after child death.
+        require(engine.undo(1,"owner-undo") && engine.generation()==2
+            && read_text(live,"a.txt")=="before-a" && metadata(*live.open("a.txt"))==original_a
+            && read_text(live,"b.txt")=="before-b" && read_text(live,"c.txt")=="before-c"
+            && read_text(live,"d.txt")=="before-d","durable undo differs");
+    }
+    {
+        auto engine=reopen(); // fresh reconstruction of undo + original
+        require(engine.generation()==2 && !engine.needs_recovery() && engine.redo(1,"owner-redo"),
+            "persisted original/undo relationship not replayed");
+        require(engine.generation()==3 && engine.events().back().reversal_of==1
+            && read_text(live,"a.txt")=="after-a" && !live.open("b.txt") && !live.open("c.txt")
+            && read_text(live,"d.txt")=="before-c" && read_text(live,"producer-count.txt")=="one invocation",
+            "durable redo differed or touched ordinary product");
+        std::cout<<"PASS recovery fault="<<static_cast<int>(point)
+                 <<" generation="<<engine.generation()<<" events="<<engine.events().size()
+                 <<" journal_bytes="<<engine.journal_bytes()
+                 <<" reopened_versions="<<engine.version_count()<<'\n';
+    }
+}
+void reversal_crash_case(bool redo) {
+    Fixture fixture;auto root=fixture.get();auto live=root.child("live");
+    static_cast<void>(root.child("views"));static_cast<void>(root.child("versions"));
+    static_cast<void>(root.child("journal-storage"));
+    write_new(live,"a.txt","before-a");write_new(live,"b.txt","before-b");
+    auto child=::fork();if(child<0) sysfail("fork reversal");
+    if(child==0) {
+        try {
+            Copier copy(true);
+            Engine engine(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,
+                {"a.txt","b.txt"},root.reopen_child("journal-storage"));
+            auto v=engine.begin(Intent::Typed);v.replace("a.txt","after-a");v.erase("b.txt");
+            require(engine.commit(engine.seal(v),"executor").value_or(0)==1,"original commit");
+            if(redo) require(engine.undo(1,"owner"),"initial undo");
+            engine.fixture_fault(Fault::AfterFirstPublish);
+            if(redo) static_cast<void>(engine.redo(1,"owner"));else static_cast<void>(engine.undo(1,"owner"));
+            ::_exit(78);
+        }catch(const std::exception& e){std::cerr<<e.what()<<'\n';::_exit(79);}
+    }
+    int status{};
+    while(::waitpid(child,&status,0)<0){if(errno!=EINTR)sysfail("wait reversal");}
+    require(WIFEXITED(status)&&WEXITSTATUS(status)==77,"reversal fault missed");
+    Copier copy(true);
+    Engine engine(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,
+                  {},root.reopen_child("journal-storage"),true);
+    require(engine.needs_recovery()&&engine.recover_pending()&&engine.events().back().reversal_of==1,
+            "reversal intent did not recover");
+    require(redo?(read_text(live,"a.txt")=="after-a"&&!live.open("b.txt"))
+                :(read_text(live,"a.txt")=="before-a"&&read_text(live,"b.txt")=="before-b"),
+             "recovered reversal images differ");
+    require(redo?engine.undo(1,"owner"):engine.redo(1,"owner"),"reversal relationship not restored");
+    require(engine.version_count()==3&&copy.stats.logical_bytes>0,"reversal must reuse existing versions");
+    // A resumed engine may now start a new logical view, and must allocate
+    // new safe private IDs without colliding with old fixture files.
+    auto v=engine.begin(Intent::Typed);
+    v.replace("a.txt","new committed branch");
+    require(engine.commit(engine.seal(v),"executor-next").has_value()&&engine.version_count()==4,
+            "reopened journal failed to allocate fresh version");
+    std::cout<<"PASS recovery crash_during_"<<(redo?"redo":"undo")
+             <<": original link retained, new operation after restart\n";
+}
+void run_recovery() {
+    crash_recovery_case(Fault::AfterPrepare,"");
+    crash_recovery_case(Fault::AfterFirstPublish,"");
+    crash_recovery_case(Fault::AfterSecondPublish,"");
+    crash_recovery_case(Fault::AfterAllPublish,"");
+    crash_recovery_case(Fault::AfterCommit,"");
+    crash_recovery_case(Fault::AfterFirstPublish,"competing_before");
+    crash_recovery_case(Fault::AfterFirstPublish,"missing_delete");
+    crash_recovery_case(Fault::AfterFirstPublish,"competing_after");
+    crash_recovery_case(Fault::AfterFirstPublish,"torn_log");
+    crash_recovery_case(Fault::AfterFirstPublish,"bad_crc");
+    reversal_crash_case(false);
+    reversal_crash_case(true);
+}
+void run(bool force_copy, bool small=false) {
     auto started = std::chrono::steady_clock::now();
     Fixture fixture;
     auto root = fixture.get();
@@ -870,7 +1328,7 @@ void run(bool force_copy) {
     write_new(live, "target.txt", "original target");
     write_new(live, "notes.txt", "notes baseline");
     write_new(live, "execstate.txt", "old existing state");
-    std::string binary(4 * 1024 * 1024, '\0');
+    std::string binary((small?64:4096) * 1024, '\0');
     for (std::size_t i = 0; i < binary.size(); ++i) binary[i] = static_cast<char>((i * 31 + 17) & 0xff);
     write_new(live, ".venv/dep.bin", binary);
     {
@@ -882,8 +1340,9 @@ void run(bool force_copy) {
     }
     // 64 untouched dependencies; these are created and sealed ONCE.
     // Opening views must not repeatedly materialize or scan payload bytes.
-    const std::string small_dep(256 * 1024, 'd');
-    for (unsigned i = 0; i < 64; ++i) {
+    const unsigned dep_count=small?4:64;
+    const std::string small_dep((small?16:256) * 1024, 'd');
+    for (unsigned i = 0; i < dep_count; ++i) {
         Path p = "node_modules/pkg-" + std::to_string(i) + ".bin";
         write_new(live, p, small_dep);
         paths.push_back(p);
@@ -1081,7 +1540,7 @@ void run(bool force_copy) {
         "multi-path conflict partly published or overwrote editor");
 
     require(read_text(engine.live(), "node_modules/pkg-0.bin") == small_dep
-        && read_text(engine.live(), "node_modules/pkg-63.bin") == small_dep,
+        && read_text(engine.live(), "node_modules/pkg-"+std::to_string(dep_count-1)+".bin") == small_dep,
         "untouched dependency tree changed");
     // A view checkpoint occupies only bounded manifest metadata
     // (lower and upper identity receipts) not another dependency tree.
@@ -1090,7 +1549,7 @@ void run(bool force_copy) {
               << " copyups=" << engine.view_stats().copyups
               << " copyup_logical_bytes=" << engine.view_stats().copyup_bytes
               << " lower_reads=" << engine.view_stats().lower_reads
-              << " untouched_dependency_bytes=" << 64ULL * small_dep.size()
+              << " untouched_dependency_bytes=" << static_cast<U64>(dep_count) * small_dep.size()
               << " checkpoint_manifest_bytes=" << checkpoint_bytes << '\n';
     const auto took = std::chrono::duration_cast<std::chrono::milliseconds>(
         std::chrono::steady_clock::now() - started).count();
@@ -1113,8 +1572,14 @@ int main(int argc, char** argv) {
     try {
         // No path, process, script or network arguments are accepted. Only a
         // deterministic test mode for the copy fallback can be selected.
+        if(argc==2 && std::string_view(argv[1])=="--recovery-only") {
+            run_recovery();return 0;
+        }
+        if(argc==2 && (std::string_view(argv[1])=="--small" || std::string_view(argv[1])=="--small-force-copy")) {
+            run(std::string_view(argv[1])=="--small-force-copy",true);return 0;
+        }
         if (argc > 2 || (argc == 2 && std::string_view(argv[1]) != "--force-copy")) {
-            std::cerr << "usage: wte_fixture [--force-copy]\n"; return 2;
+            std::cerr << "usage: wte_fixture [--force-copy|--small|--small-force-copy|--recovery-only]\n"; return 2;
         }
         run(argc == 2);
         return 0;

@@ -1,0 +1,152 @@
+// Included inside namespace wte, after the shared Delta/Operation/Event
+// definitions. Research-only binary append log; not the SQLite product store.
+// Explicit little-endian integers and bounded strings; CRC detects damage,
+// not a malicious same-owner rewrite. One private journal writer via flock.
+constexpr U64 JOURNAL_FRAME_LIMIT = 1024 * 1024;
+struct Wire {
+    std::string bytes;
+    std::size_t cursor{};
+    void put(U64 x) { for (unsigned i=0; i<8; ++i) bytes.push_back(static_cast<char>((x >> (8*i)) & 0xff)); }
+    U64 get() {
+        require(cursor <= bytes.size() && bytes.size()-cursor >= 8, "short journal integer");
+        U64 x=0;
+        for (unsigned i=0; i<8; ++i) x |= static_cast<U64>(static_cast<unsigned char>(bytes[cursor++])) << (8*i);
+        return x;
+    }
+    void str(std::string_view x) { require(x.size() <= 4096, "journal string bound"); put(x.size()); bytes.append(x); }
+    std::string str() {
+        U64 n=get();
+        require(n <= 4096 && n <= bytes.size()-cursor, "short journal string");
+        auto x=bytes.substr(cursor, static_cast<std::size_t>(n)); cursor += static_cast<std::size_t>(n); return x;
+    }
+    Path path() { auto p=str(); static_cast<void>(components(p)); return p; }
+    void end() const { require(cursor==bytes.size(), "trailing journal data"); }
+};
+U64 crc32(std::string_view bytes) {
+    std::uint32_t crc=0xffffffffU;
+    for (unsigned char b:bytes) {
+        crc ^= b;
+        for (int i=0;i<8;++i) crc=(crc>>1) ^ ((crc&1U) ? 0xedb88320U : 0U);
+    }
+    return crc ^ 0xffffffffU;
+}
+void put_time(Wire& w, timespec t) { w.put(static_cast<U64>(t.tv_sec)); w.put(static_cast<U64>(t.tv_nsec)); }
+timespec get_time(Wire& w) {
+    auto seconds=w.get(), nanos=w.get();
+    require(seconds <= static_cast<U64>(std::numeric_limits<time_t>::max()) && nanos < 1000000000, "invalid fixture time");
+    return {static_cast<time_t>(seconds),static_cast<long>(nanos)};
+}
+void put_stamp(Wire& w, const Stamp& s) {
+    w.put(static_cast<U64>(s.dev)); w.put(static_cast<U64>(s.ino)); w.put(s.mode);
+    w.put(static_cast<U64>(s.size)); put_time(w,s.modified); put_time(w,s.changed);
+}
+Stamp get_stamp(Wire& w) {
+    auto dev=w.get(), ino=w.get(), mode=w.get(), size=w.get();
+    require(dev <= std::numeric_limits<dev_t>::max() && ino > 0 && ino <= std::numeric_limits<ino_t>::max()
+            && mode <= 0777 && size <= FILE_LIMIT, "invalid persisted stamp");
+    auto modified=get_time(w), changed=get_time(w);
+    return {static_cast<dev_t>(dev),static_cast<ino_t>(ino),static_cast<mode_t>(mode),
+            static_cast<off_t>(size),modified,changed};
+}
+void put_optional_stamp(Wire& w, const std::optional<Stamp>& s) {
+    w.put(s ? 1 : 0); if(s) put_stamp(w,*s);
+}
+std::optional<Stamp> get_optional_stamp(Wire& w) {
+    auto exists=w.get(); require(exists <= 1,"invalid stamp flag");
+    if(exists) return get_stamp(w);
+    return std::nullopt;
+}
+void put_ref(Wire& w, VersionRef id, const Versions& versions) {
+    w.put(id.value_or(0));
+    if (!id) return;
+    auto v=versions.record(*id);
+    w.put(v.metadata.mode); put_time(w,v.metadata.modified); w.put(v.metadata.size); put_stamp(w,v.sealed);
+}
+VersionRef get_ref(Wire& w, Versions& versions) {
+    auto id=w.get(); if(!id) return std::nullopt;
+    auto mode=w.get(); auto modified=get_time(w); auto size=w.get(); auto sealed=get_stamp(w);
+    require(mode <= 0777 && size <= FILE_LIMIT && size==static_cast<U64>(sealed.size),
+            "invalid persisted version metadata");
+    versions.register_known(id,{{static_cast<mode_t>(mode),modified,size},sealed});
+    return id;
+}
+bool same_renamed_inode(const Stamp& original,const Stamp& now) {
+    // A same-volume rename may alter ctime. It must preserve original
+    // device/inode, mode, size, mtime and verified content.
+    return original.dev==now.dev && original.ino==now.ino && original.mode==now.mode
+        && original.size==now.size && same_time(original.modified,now.modified);
+}
+struct PathReceipt {
+    Delta delta;
+    std::optional<Stamp> before_stamp;
+    Path staging;
+    Stamp move_stamp;
+};
+struct Publication {
+    U64 operation, base;
+    Intent intent;
+    std::string actor, action;
+    std::optional<U64> reversal_of;
+    std::vector<PathReceipt> receipts;
+};
+enum class Record : U64 { Init=1, Prepared=2, Committed=3, SimpleEvent=5 };
+enum class Fault { None, AfterPrepare, AfterFirstPublish, AfterSecondPublish, AfterAllPublish, AfterCommit };
+class Journal {
+    Root root_;
+    Fd file_;
+    off_t valid_size_{};
+    U64 sequence_{};
+    bool poisoned_{};
+public:
+    Journal(Root dir,bool reopen):root_(std::move(dir)),
+        file_(reopen ? ([&] {
+            auto f=root_.open("journal",true); require(f.has_value(),"journal missing"); return std::move(*f);
+        })() : root_.create("journal")) {
+        checked(::flock(file_.get(),LOCK_EX|LOCK_NB),"exclusive journal lease");
+        if(!reopen) {
+            checked(::fsync(file_.get()),"new journal sync");
+            root_.flush_parent("journal");
+        }
+    }
+    const Root& storage() const { return root_; }
+    std::vector<Wire> load() {
+        auto before=stamp(file_);
+        require(before.size > 0 && static_cast<U64>(before.size)<=FILE_LIMIT,"journal missing or bound exceeded");
+        std::vector<Wire> frames;
+        off_t offset=0;
+        while(offset<before.size) {
+            std::string header(24,'\0');
+            require(read_at(file_,header.data(),header.size(),offset)==header.size(),"torn journal header");
+            Wire h{std::move(header)};
+            auto len=h.get(), expected=h.get(), seq=h.get();
+            require(seq==sequence_+1 && len>0 && len<=JOURNAL_FRAME_LIMIT
+                && before.size-offset>=24 && len<=static_cast<U64>(before.size-offset-24),
+                "torn or invalid journal frame");
+            std::string payload(static_cast<std::size_t>(len),'\0');
+            require(read_at(file_,payload.data(),payload.size(),offset+24)==payload.size()
+                && crc32(payload)==expected,"journal checksum mismatch");
+            offset+=24+static_cast<off_t>(len);
+            ++sequence_;
+            frames.push_back({std::move(payload)});
+        }
+        require(stamp(file_)==before,"journal drift during read");
+        valid_size_=offset;
+        return frames;
+    }
+    void append(Wire&& w) {
+        require(!poisoned_ && !w.bytes.empty() && w.bytes.size()<=JOURNAL_FRAME_LIMIT
+                && valid_size_+24+static_cast<off_t>(w.bytes.size()) <= static_cast<off_t>(FILE_LIMIT),
+                "bounded journal full");
+        require(stat_fd(file_).st_size==valid_size_,"journal changed externally");
+        require(::lseek(file_.get(),valid_size_,SEEK_SET)==valid_size_,"seek append");
+        Wire header; header.put(w.bytes.size()); header.put(crc32(w.bytes)); header.put(sequence_+1);
+        poisoned_=true; // uncertain partial frame must never be followed by another append
+        write_all(file_,header.bytes.data(),header.bytes.size());
+        write_all(file_,w.bytes.data(),w.bytes.size());
+        checked(::fsync(file_.get()),"durable frame sync");
+        poisoned_=false;
+        valid_size_+=24+static_cast<off_t>(w.bytes.size());
+        ++sequence_;
+    }
+    U64 size() const { return static_cast<U64>(valid_size_); }
+};
