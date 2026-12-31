@@ -98,7 +98,8 @@ mod tests {
             format!("{:x}", Sha256::digest(b"exact scientific artifact"))
         );
         assert_eq!(fs::read(&external).unwrap(), b"outside evidence");
-        for name in ["data/link", "data/hard", ".env"] {
+        assert!(RelativePath::new(".env").is_err());
+        for name in ["data/link", "data/hard"] {
             assert!(
                 prepare_workspace_snapshot(
                     &lease,

@@ -287,6 +287,14 @@ impl StudyAttemptReview {
         self.prompt=lifecycle_prompt(self.prompt,Some(&lifecycle))?;
         self.lifecycle=Some(lifecycle);Ok(self)
     }
+    /// An actual application owner secure-input callback may be included in
+    /// the exact scheduled lifecycle review. This does not grant execution.
+    pub fn with_execution_secret_request(mut self)->Result<Self>{
+        let control=self.lifecycle.as_mut().context("Reviewed lifecycle required")?;
+        ensure!(!control.definitions.iter().any(|d|d["name"]==litshop_plugins::execution_secret_wire::TOOL),"Secret request already reviewed");
+        control.definitions.push(litshop_plugins::execution_secret_wire::definition());
+        control.definitions.sort_by(|a,b|a["name"].as_str().cmp(&b["name"].as_str()));Ok(self)
+    }
     /// Explicit native same-attempt descriptor review, not the independent
     /// summary worker. The previously committed permanent title is pinned
     /// again against the sole journal at actual approval.
@@ -464,6 +472,7 @@ struct Active {
     live_text:String,
     xml:bool,
     xml_job:Option<std::thread::JoinHandle<Result<Option<String>>>>,
+    security_alerts:Option<Arc<crate::execution_security_alerts::SecurityAlertLedger>>,
 }
 impl Active {
     fn current(&self,store:&StudyStore,run:&str)->bool{
@@ -529,6 +538,7 @@ struct RunnerState {
     sessions: SessionManager,
     active: BTreeMap<String, Active>, // exact run token -> owned local child
     statistics:BTreeMap<String,TaskRunStatistics>, // exact run and turn, observed only
+    security_archive:std::collections::VecDeque<crate::execution_security_alerts::SecurityAlertReceipt>,
     owner: Arc<()>,
     max_active: usize,
     faulted: bool,
@@ -602,6 +612,15 @@ impl RunnerState {
                     }
                 }
                 finish_terminal(&mut self.store, active, run, terminal)?;
+                if let Some(ledger)=&active.security_alerts{
+                    ledger.retire();
+                    if let Ok(receipt)=ledger.receipt(){
+                        if !receipt.alerts.is_empty()||receipt.saturated{
+                            if self.security_archive.len()>=16{self.security_archive.pop_front();}
+                            self.security_archive.push_back(receipt);
+                        }
+                    }
+                }
                 self.active.remove(run);
                 return Ok(true);
             }
@@ -787,12 +806,16 @@ impl RunnerState {
 pub struct StudyRunner { state: Option<RunnerState> }
 impl StudyRunner {
     pub fn new(store: StudyStore, max_active: usize) -> Result<Self> {
+        Self::new_with_result_guard(store,max_active,Default::default())
+    }
+    pub fn new_with_result_guard(store:StudyStore,max_active:usize,guard:litshop_plugins::execution_result_guard::ResultGuard)->Result<Self>{
         ensure!((1..=MAX_ACTIVE).contains(&max_active), "Invalid scheduled ACP concurrency");
         ensure!(!store.snapshot()?.tasks.iter().any(|t| t.status.is_active()),
             "Study has active attempts; reopen to recover abandoned attempts before scheduling");
         let checkpoint_writer = Some(LiveCheckpointWriter::register(&store)?);
+        let mut sessions=SessionManager::new();sessions.set_result_guard(guard)?;
         Ok(Self { state: Some(RunnerState {
-            checkpoint_writer, store, summaries:Default::default(), sessions: SessionManager::new(), active: BTreeMap::new(), statistics:BTreeMap::new(),
+            checkpoint_writer, store, summaries:Default::default(), sessions, active: BTreeMap::new(), statistics:BTreeMap::new(),security_archive:Default::default(),
             owner: Arc::new(()), max_active, faulted: false,
         }) })
     }
@@ -831,6 +854,17 @@ impl StudyRunner {
     }
     pub fn live_task_text(&self,id:&str)->Option<String>{
         self.state().active.values().find(|a|a.task_id==id).map(|a|a.live_text.clone()).filter(|s|!s.is_empty())
+    }
+    /// Owner-local bounded report of actual observed security denials.
+    /// Retired attempts keep one summarized receipt in this runtime; no raw
+    /// output, prompt, path, credentials or automatic approval is returned.
+    /// This report is not an operating-system audit log.
+    pub fn security_alert_receipts(&self)->Vec<crate::execution_security_alerts::SecurityAlertReceipt>{
+        let state=self.state();
+        let mut reports=state.security_archive.iter().cloned().collect::<Vec<_>>();
+        reports.extend(state.active.values().filter_map(|active|active.security_alerts.as_ref()?.receipt().ok())
+            .filter(|r|!r.alerts.is_empty()||r.saturated));
+        reports
     }
     pub fn task_statistics(&self)->BTreeMap<String,TaskRunStatistics>{
         let s=self.state();
@@ -1003,11 +1037,29 @@ impl StudyRunner {
             Ok(grant)=>grant,
             Err(error)=>{s.store.finish(&task.id,&run,TaskStatus::Interrupted,"Reviewed lifecycle authority unavailable; no process started")?;return Err(error);}
         };
+        let alert_scope=review.role.as_ref().map(|r|(r.project_id.as_str(),r.generation))
+            .or_else(||review.executor.as_ref().map(|r|(r.project_id.as_str(),r.generation)))
+            .or_else(||review.lifecycle.as_ref().map(|r|(r.project_id.as_str(),r.generation)));
+        let security_alerts=match alert_scope.map(|(project,generation)|
+            crate::execution_security_alerts::SecurityAlertScope::new(project,generation,&task.id,&run)
+                .map(crate::execution_security_alerts::SecurityAlertLedger::new)).transpose(){
+            Ok(ledger)=>ledger,
+            Err(error)=>{
+                s.store.finish(&task.id,&run,TaskStatus::Interrupted,"Security observation scope unavailable; no process started")?;
+                return Err(error);
+            }
+        };
         let setup=(||->Result<AcpSessionSetup>{
             let mut setup=if let Some(grant)=&grant{grant.setup(xml_prompt,review.role.clone(),review.executor.clone(),task.id.clone(),run.clone())?}else{AcpSessionSetup::default()};
             if review.lifecycle.is_some(){
                 let control=review.lifecycle.as_ref().unwrap();
                 setup=setup.for_task(litshop_plugins::agent_loop::TaskAttemptBinding{project_id:control.project_id.clone(),project_revision:control.generation,task_id:task.id.clone(),task_revision:task.revision,run_id:run.clone()})?;
+            }
+            if let Some(ledger)=&security_alerts{
+                // Stock production ACP does not prove dedicated Reviewer OS
+                // isolation. A configured role is not proof; record the
+                // held/unavailable observation rather than a fake approval.
+                setup=setup.with_security_alerts(ledger.channel(false))?;
             }
             if let Some(role)=review.role.clone(){setup=setup.with_session_authority_guard(move||role.current());}
             if let Some(executor)=review.executor.clone(){setup=setup.with_session_authority_guard(move||executor.current());}
@@ -1056,7 +1108,7 @@ impl StudyRunner {
             })
         }else{Ok(())};
         s.active.insert(run.clone(), Active { task_id: task.id.clone(), task, dependencies:deps, grant, role:review.role,executor:review.executor,
-            phase: Phase::Opening { prompt: review.prompt }, live_text:String::new(),xml,xml_job:None });
+            phase: Phase::Opening { prompt: review.prompt }, live_text:String::new(),xml,xml_job:None,security_alerts });
         if bound.is_err(){s.close(&run,Terminal::failed("Exact task transcript scope unavailable; no prompt dispatched"))?;return Err(anyhow!("Exact task transcript scope unavailable"));}
         Ok(run)
     }

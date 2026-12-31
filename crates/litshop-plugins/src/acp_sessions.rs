@@ -393,6 +393,7 @@ pub struct EnvironmentDelivery {
     pub acknowledge: Box<dyn FnOnce() + Send>,
 }
 struct State{
+    result_guard:crate::execution_result_guard::ResultGuard,
     lazy_view:Option<Arc<dyn crate::acp::LazyNativeView>>,
     environment: Option<Arc<dyn TurnEnvironment>>,
     logical:SessionLoop,
@@ -655,9 +656,15 @@ struct Entry{shared:Arc<Mutex<State>>,tx:mpsc::SyncSender<Command>,worker:thread
     #[cfg(target_os="linux")] guard:std::sync::Weak<LaunchGuard>,
 }
 #[derive(Default)]
-pub struct SessionManager{entries:BTreeMap<String,Entry>}
+pub struct SessionManager{entries:BTreeMap<String,Entry>,result_guard:crate::execution_result_guard::ResultGuard}
 impl SessionManager{
     pub fn new()->Self{Self::default()}
+    /// Install the owner-held guard before opening sessions. Its shared
+    /// matcher may then rotate without replacing the guard or an actor.
+    pub fn set_result_guard(&mut self,guard:crate::execution_result_guard::ResultGuard)->Result<()> {
+        ensure!(self.entries.is_empty(),"Set the execution guard before opening sessions");self.result_guard=guard;Ok(())
+    }
+    pub fn result_guard(&self)->crate::execution_result_guard::ResultGuard{self.result_guard.clone()}
     pub fn open_new(&mut self,local_id:String,review:AgentLaunchReview,choices:Vec<AcpConfigChoice>,approved:bool,auth:impl FnOnce(&[AcpAuthMethod])->Option<String>+Send+'static)->Result<()>{
         self.open_new_with_setup(local_id,review,choices,AcpSessionSetup::default(),approved,auth)
     }
@@ -743,6 +750,23 @@ impl SessionManager{
                 scope.task_id=Some(attempt.task_id.clone());scope.task_attempt_id=Some(attempt.run_id.clone());scope.validate()?;
             }
         }
+        // The host's per-attempt alert channel follows exactly this owned
+        // session, never the manager-wide shared credential policy.
+        let result_guard=if let Some(channel)=setup.security_alerts.clone(){
+            let scope=channel.scope();
+            ensure!(scope.attempt_id()==local_id,"Security observation attempt mismatch");
+            let launch_scope=project_launch.as_mut().context("Security observation project missing")?;
+            ensure!(launch_scope.project_id.as_deref()==Some(scope.project_id())
+                &&launch_scope.project_revision==Some(scope.generation())
+                &&launch_scope.task_id.as_deref().is_none_or(|id|id==scope.task_id())
+                &&launch_scope.task_attempt_id.as_deref().is_none_or(|id|id==scope.attempt_id()),
+                "Security observation launch scope mismatch");
+            launch_scope.task_id=Some(scope.task_id().into());
+            launch_scope.task_attempt_id=Some(scope.attempt_id().into());
+            ensure!(crate::execution_security_signal::SecurityAlertScope::from_transcript(launch_scope)?==*scope,
+                "Security observation launch scope mismatch");
+            self.result_guard.for_attempt(channel)?
+        }else{self.result_guard.clone()};
         ensure!((project_launch.is_none()&&!review.profile().is_agy())||review.cwd().is_none()||guard.has_managed_lease(),
             "Project and AGY sessions require private temporary or reviewed managed workspace; fixed profile working directory was not disclosed");
         let history=saved.as_ref().map(|h|h.turns.clone()).unwrap_or_default();
@@ -754,7 +778,7 @@ impl SessionManager{
         let cumulative_tool_calls=saved.is_none().then_some(0u64);
         let next_turn=history.last().map_or(1,|t|t.turn.saturating_add(1));
         ensure!(next_turn<u64::MAX,"conversation turn limit");
-        let shared=Arc::new(Mutex::new(State{lazy_view:setup.lazy_view(),environment:None,logical:SessionLoop::new(setup.xml_catalog.clone(),setup.native_loop_names(),setup.task_attempt.clone(),setup.xml_guard()),status:SessionStatus{local_id:local_id.clone(),session_epoch:uuid::Uuid::new_v4().to_string(),binding,phase:SessionPhase::Opening,active_turn:None,completed_turn:history.last().map(|t|t.turn),started_turn_count,cumulative_tool_calls,remote_id:None,error:None,connection_failure:None,updates_truncated:false,negotiated:None,config_revision:0,runtime_revision:0,config_pending:false,quota_pending:false,
+        let shared=Arc::new(Mutex::new(State{result_guard:result_guard.clone(),lazy_view:setup.lazy_view(),environment:None,logical:SessionLoop::new(setup.xml_catalog.clone(),setup.native_loop_names(),setup.task_attempt.clone(),setup.xml_guard()),status:SessionStatus{local_id:local_id.clone(),session_epoch:uuid::Uuid::new_v4().to_string(),binding,phase:SessionPhase::Opening,active_turn:None,completed_turn:history.last().map(|t|t.turn),started_turn_count,cumulative_tool_calls,remote_id:None,error:None,connection_failure:None,updates_truncated:false,negotiated:None,config_revision:0,runtime_revision:0,config_pending:false,quota_pending:false,
             supports_account_quota:false,host_context_budget:review.profile().context_budget,usage:Arc::new(SessionUsageSnapshot::default()),turn_statistics:None,last_turn_telemetry:None,telemetry_persist_failed:false,transcript_persist_failed:false,runtime_error:None},cancel:None,cancel_requested:false,next_turn,queue:None,turn_observer:None,completed_tool_calls:cumulative_tool_calls,transcript_scope:project_launch,transcript_scope_frozen:false,fallback_prompt:None,last_turn:history.last().cloned(),history:history.into(),history_truncated:saved.as_ref().is_some_and(|h|h.truncated),updates:VecDeque::new(),update_bytes:0,#[cfg(target_os="linux")] verification_job:None}));
         if setup.native_loop_names().is_some(){setup.native_loop=Some(Arc::new(session_logical::NativeHost(Arc::downgrade(&shared))));}
         let (tx,rx)=mpsc::sync_channel(1);
@@ -767,6 +791,7 @@ impl SessionManager{
                 ensure!(setup.session_authorized(),"Reviewed research session authority unavailable");
                 if worker_state.lock().unwrap().status.phase==SessionPhase::Closing{return Ok(())}
                 let mut client=AcpClient::spawn_reviewed(&review,approved).context(AcpConnectFailure::Launch)?;
+                client.set_result_guard(result_guard.clone());
                 client.restrict_to_research_controls();
                 {let mut s=worker_state.lock().unwrap();if s.status.phase==SessionPhase::Closing{return Ok(())}s.cancel=Some(client.cancel_handle());}
                 client.initialize().context(AcpConnectFailure::Handshake)?;
@@ -990,6 +1015,12 @@ impl SessionManager{
                                     }
                                     client.renew_lifecycle_turn()?;
                                 }
+                                // Recheck after queue claim and policy rotation, before
+                                // the local transcript write or provider dispatch.
+                                result_guard.check_bytes(visible.as_bytes())?;
+                                result_guard.check_bytes(wire_text.as_bytes())?;
+                                if let Some(data)=environment_data{result_guard.check_bytes(data.as_bytes())?;}
+                                result_guard.check_json(&serde_json::to_value(&attachments)?)?;
                                 // Publish the owner-facing request before any wire dispatch.
                                 let (local,epoch,scope)={let s=worker_state.lock().unwrap();
                                     ensure!(s.status.phase==SessionPhase::Running&&s.status.active_turn==Some(turn)&&!s.cancel_requested,"turn stopped before sending");
@@ -1273,6 +1304,10 @@ impl SessionManager{
         ensure!(s.status.phase==SessionPhase::Running&&s.status.active_turn==Some(expected_active_turn)&&!s.cancel_requested,"active queue boundary changed");
         let scope=s.queue.as_ref().context("queue not configured")?.scope().clone();let owner=s.queue_owner(scope)?;
         if !attachments.is_empty(){prompt_content::blocks(&prompt,&attachments,s.status.negotiated.as_ref().context("Session capabilities unavailable")?.prompt_capabilities)?;}
+        let project=s.transcript_scope.as_ref().and_then(|p|p.project_id.as_deref()).and_then(|id|uuid::Uuid::parse_str(id).ok());
+        let prompt=s.result_guard.project_prompt_for_scope(&prompt,project)?;
+        let display=s.result_guard.project_prompt_for_scope(&display,project)?;
+        s.result_guard.check_json(&serde_json::to_value(&attachments)?)?;
         let result=s.queue.as_mut().unwrap().enqueue_with_attachments(owner,expected_active_turn,prompt,display,attachments);
         s.runtime_changed();result
     }
@@ -1357,6 +1392,11 @@ impl SessionManager{
     }
     fn send_locked(entry:&Entry,s:&mut State,text:String,visible:String,attachments:Vec<PromptAttachment>,queue_claim:Option<String>,continuation:Option<u64>,fresh:bool)->Result<u64>{
         ensure!(s.runtime_idle(),"conversation is not idle and ready");
+        let project=s.transcript_scope.as_ref().and_then(|p|p.project_id.as_deref()).and_then(|id|uuid::Uuid::parse_str(id).ok());
+        let (text,visible)=if fresh{(s.result_guard.project_prompt_for_scope(&text,project)?,s.result_guard.project_prompt_for_scope(&visible,project)?)}else{
+            s.result_guard.check_bytes(text.as_bytes())?;s.result_guard.check_bytes(visible.as_bytes())?;(text,visible)
+        };
+        s.result_guard.check_json(&serde_json::to_value(&attachments)?)?;
         #[cfg(target_os="linux")] ensure!(s.verification_job.is_none(),"verification in progress");
         let turn=s.next_turn;ensure!(turn<u64::MAX,"conversation turn limit");
         let delivery = if fresh { s.environment.as_ref().map(|e|e.prepare(&s.status.usage)).transpose()? }else{None};
@@ -1365,6 +1405,7 @@ impl SessionManager{
         let caps=s.status.negotiated.as_ref().context("Session capabilities unavailable")?.prompt_capabilities;
         ensure!(continuation.is_none()||attachments.is_empty(),"Tool continuation cannot inject attachments");
         let bound=prompt_content::scoped_binding(wire.as_deref().unwrap_or(&text),&attachments,caps,environment_data)?;
+        s.result_guard.check_bytes(bound.as_bytes())?;
         let reported=s.status.usage.context.as_ref().map(|v|(v.used,v.size));
         s.status.host_context_budget.admit(reported,bound.len())?;
         let (status,scope)=(s.status.clone(),s.transcript_scope.clone());
