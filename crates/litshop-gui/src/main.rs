@@ -52,6 +52,8 @@ mod maintenance_ui;
 mod trash_ui;
 mod workbench_ui;
 mod desktop_ui;
+mod library_split;
+mod library_split_ui;
 mod duplicate_merge_ui;
 mod tag_facets_ui;
 mod operation_dialog;
@@ -2412,7 +2414,7 @@ impl Workbench {
 
     fn workspace_shell(&self, body: impl IntoElement, window:&Window,cx: &mut Context<Self>) -> Div {
         let nav = div()
-            .w(px(64.))
+            .w(px(library_split::NAV_RAIL))
             .h_full()
             .flex_shrink_0()
             .flex()
@@ -2515,7 +2517,8 @@ impl Render for Workbench {
         self.schedule_desktop_cells(cx);
         self.schedule_tag_facets(cx);
         let busy = self.job.is_some();
-        let left = self.render_desktop_navigation(cx);
+        let (panes, split_total, rail_width) = self.library_split_metrics(window);
+        let left = self.render_desktop_navigation(cx).w(px(panes.left)).overflow_hidden();
         let reading = self.reader.is_some() || self.publication.is_some() || self.media.is_some();
         let show_left = self.note_citation_picker || (self.reader.is_none() && (!reading || self.desktop.reader_sidebar));
         let inspector_open=self.reader.as_ref().map_or(self.desktop.inspector_visible,|r|r.right_open);
@@ -3032,7 +3035,7 @@ impl Render for Workbench {
             .flex_col()
             .bg(rgb(BG))
             .text_color(rgb(INK))
-            .child(self.render_desktop_toolbar(reading,cx))
+            .child(self.render_desktop_toolbar(reading,panes,cx))
             .children((self.rich_note.is_some() && !self.rich_visible && !self.trash.open && !tombstone_selected).then(|| {
                 button("restore-rich-draft", crate::i18n::action("restore-rich-draft")).on_click(cx.listener(
                     |this, _, _, cx| {
@@ -3071,10 +3074,15 @@ impl Render for Workbench {
                     .flex()
                     .flex_1()
                     .min_h_0()
+                    .relative()
+                    .min_w_0()
+                    .on_drag_move(cx.listener(Self::library_drag_move))
                     .children(show_left.then_some(left))
-                    .child(middle)
-                    .children(inspector_open.then_some(right))
-                    .children((!self.trash.open && (self.reader.is_none()||inspector_open)).then(||self.desktop_inspector_rail(cx))),
+                    .child(div().flex_1().min_w_0().h_full().flex().overflow_hidden().child(middle))
+                    .children(inspector_open.then_some(right.w(px(panes.right)).overflow_hidden()))
+                    .children((!self.trash.open && (self.reader.is_none()||inspector_open)).then(||self.desktop_inspector_rail(cx)))
+                    .children(show_left.then(||self.library_split_handle(library_split::Edge::Left,panes,split_total,rail_width,cx)))
+                    .children(inspector_open.then(||self.library_split_handle(library_split::Edge::Right,panes,split_total,rail_width,cx))),
             )
             .child(
                 div()

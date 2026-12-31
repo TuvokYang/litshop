@@ -147,9 +147,11 @@ impl Workbench {
     /// Called from the native window render before composing the reader.
     /// Default opens at actual available fit width; tab revisit retains reviewed zoom.
     pub(super) fn reader_fit_initial(&mut self,window:&Window,cx:&mut Context<Self>){
+        if self.reader.is_none() || cx.has_active_drag() { return; }
+        let (panes, total, _) = self.library_split_metrics(window);
         let Some(r)=self.reader.as_mut() else{return;};
         if !r.fit_pending || r.loading||r.selection.is_some()||r.region_loading||!self.reader_comment_input.read(cx).value().trim().is_empty(){return;}
-        let width=(f32::from(window.bounds().size.width)-40.-if r.sidebar_open{240.}else{0.}-if r.right_open{356.}else{0.}).max(220.);
+        let width=(total-panes.left-panes.right-40.-if r.sidebar_open{240.}else{0.}).max(220.);
         let page=r.visible_page;let fraction=(f32::from(r.list.logical_scroll_top().offset_in_item)/r.page_size(page).1.max(1.)).clamp(0.,1.);
         let desired=((width/620.*100.).floor() as u32).clamp(35,250);
         let changed=r.zoom_percent!=desired;
