@@ -19,6 +19,7 @@ pub mod approval_policy;
 pub mod agent_runtime_options;
 mod agent_home;
 mod workspace_wire;
+pub mod execution_result_guard;
 pub use workspace_wire::validate_workspace_relative_path;
 pub mod todo_wire;
 pub mod reference_wire;

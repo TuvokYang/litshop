@@ -33,6 +33,9 @@ pub struct AcpConfig {
     /// Must be set only after the user understands the executable is trusted
     /// and can access resources at their OS permission level.
     pub trusted_external_process: bool,
+    /// Independent fail-closed constraint for legacy/native callers. Never
+    /// satisfied by trusted executable consent, temporary CWD or proxy.
+    pub require_os_isolation: bool,
     /// False by default: child receives only basic platform variables and
     /// the isolated session workspace. Enable only with explicit approval.
     pub inherit_environment: bool,
@@ -44,6 +47,7 @@ impl AcpConfig {
             args,
             timeout: Duration::from_secs(180),
             trusted_external_process: false,
+            require_os_isolation: false,
             inherit_environment: false,
         }
     }
@@ -771,6 +775,7 @@ pub struct AcpClient {
     session_states: HashMap<String, Value>,
     next_id: u64,
     session_setup: AcpSessionSetup,
+    result_guard: crate::execution_result_guard::ResultGuard,
     setup_consumed: bool,
     agy_append_attached: bool,
     native_calls: HashSet<String>,
@@ -797,10 +802,13 @@ impl AcpClient {
     ) -> Result<Self> {
         ensure!(confirmed, "Explicit trust in the reviewed ACP process is required");
         let p = review.profile();
+        // Gate before even a vendor help/version command or managed home.
+        p.require_available_process_boundary()?;
         crate::agent_catalog::check_agy_runtime_options(review)?;
         let mut config = AcpConfig::new(review.program().to_path_buf(), p.launch_args()?);
         config.timeout = Duration::from_secs(p.timeout_seconds);
         config.trusted_external_process = true;
+        config.require_os_isolation=p.require_os_isolation;
         Self::spawn_inner(config, Some(review))
     }
 
@@ -808,6 +816,7 @@ impl AcpClient {
         config: AcpConfig,
         reviewed: Option<&crate::agent_profiles::AgentLaunchReview>,
     ) -> Result<Self> {
+        ensure!(!config.require_os_isolation,"Strict ACP workspace OS isolation unavailable; no trusted-process fallback");
         ensure!(
             config.trusted_external_process,
             "External ACP executable is not OS-sandboxed. Explicit trust is required."
@@ -976,6 +985,7 @@ impl AcpClient {
             session_states: HashMap::new(),
             next_id: 1,
             session_setup: AcpSessionSetup::default(),
+            result_guard: Default::default(),
             setup_consumed: false,
             agy_append_attached: false,
             native_calls: HashSet::new(),
@@ -992,6 +1002,9 @@ impl AcpClient {
             },
         })
     }
+
+    /// Trusted owner application only; a shared policy follows active sessions.
+    pub fn set_result_guard(&mut self, guard:crate::execution_result_guard::ResultGuard){self.result_guard=guard;}
 
     /// A locally recorded terminal report is distinct from provider success.
     pub fn lifecycle_completed(&self)->bool{self.lifecycle_terminal}
@@ -1058,7 +1071,7 @@ impl AcpClient {
                 ensure!(p.get("sessionId").and_then(Value::as_str)==Some(active) && p.get("turnId").and_then(Value::as_str)==Some(turn),"Native tool session or turn mismatch");
                 if request["method"]==RESEARCH_LIST {
                     ensure!(p.len()==2,"Unexpected list fields");
-                    return Ok(json!({"tools":native.visible()?}));
+                    let result=json!({"tools":native.visible()?});self.result_guard.check_json(&result)?;return Ok(result);
                 }
                 ensure!(p.len()==5 && ["sessionId","turnId","callId","name","arguments"].iter().all(|k|p.contains_key(*k)),"Unexpected native call fields");
                 let call_id=p["callId"].as_str().context("Native call ID required")?;
@@ -1066,6 +1079,10 @@ impl AcpClient {
                 let name=p["name"].as_str().context("Native tool name required")?;
                 let args=&p["arguments"];
                 let (name,args)=native.resolve(name,args)?;
+                // Before activity events, logical call records, approval or dispatch.
+                self.result_guard.check_bytes(call_id.as_bytes()).map_err(|_|native_research_denied())?;
+                self.result_guard.check_bytes(name.as_bytes()).map_err(|_|native_research_denied())?;
+                self.result_guard.check_json(args).map_err(|_|native_research_denied())?;
                 ensure!(self.native_calls.len()<256 && self.native_calls.insert(call_id.to_owned()),"Duplicate native call or call budget exhausted");
                 accepted=Some((call_id.to_owned(),name.to_owned()));
                 on_event(AcpEvent::NativeResearchTool {call_id:call_id.to_owned(),name:name.to_owned(),phase:NativeResearchPhase::Running});
@@ -1109,6 +1126,9 @@ impl AcpClient {
                 // A genuinely published local edit must still close the old
                 // generation, even if the logical attempt was just cancelled.
                 if let Ok(value)=&result{if let Some(r)=crate::reference_wire::terminal_receipt(name,args,value){self.reference_terminal=Some(r);}}
+                // Capture a real local terminal receipt first; a withheld
+                // output must never be reclassified as an unperformed mutation.
+                let result=result.and_then(|value|{self.result_guard.check_json(&value)?;Ok(value)});
                 if let (Some(host),Some(p))=(&self.session_setup.native_loop,&permit){
                     use crate::agent_loop::ToolResult;
                     let msg=match &result{Ok(v)=>ToolResult::Returned(v.clone()),Err(e) if e.is::<NativeResearchDenied>()=>ToolResult::Denied,Err(_)=>ToolResult::Uncertain};
@@ -1201,10 +1221,13 @@ impl AcpClient {
             if method != "session/prompt" && self.cancel.load(Ordering::Acquire) {
                 bail!("ACP non-prompt operation cancelled");
             }
+            self.result_guard.check_json(&params)?;
             self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))?;
             let deadline = Instant::now() + self.timeout;
             let mut cancellation_deadline = None;
             let mut output = String::new();
+            let mut deferred_text=Vec::new();
+            let mut user_echo=String::new();
             let mut events = 0usize;
             let mut events_bytes = 0usize;
             let mut rpc_messages = 0usize;
@@ -1332,6 +1355,7 @@ impl AcpClient {
                             {
                                 continue;
                             }
+                            self.result_guard.check_json(&serde_json::to_value(&event)?)?;
                             events += 1;
                             events_bytes =
                                 events_bytes.saturating_add(serde_json::to_vec(&event)?.len());
@@ -1345,7 +1369,12 @@ impl AcpClient {
                                     "ACP output exceeds configured safety limit"
                                 );
                                 output.push_str(chunk);
-                                on_chunk(chunk);
+                                deferred_text.push(event);continue;
+                            }
+                            if let AcpEvent::UserText{text:chunk}=&event{
+                                ensure!(user_echo.len().saturating_add(chunk.len())<=MAX_OUTPUT_BYTES,"ACP echo exceeds safety limit");
+                                user_echo.push_str(chunk);
+                                deferred_text.push(event);continue;
                             }
                             if let AcpEvent::ConfigOptions { options } = &event {
                                 config_update = Some(options.clone());
@@ -1435,6 +1464,21 @@ impl AcpClient {
                         }
                     }
                 }
+                // Check full joined text, including a credential split across
+                // arbitrary updates. Decode XML arguments before disclosure:
+                // entity encoding must not turn the display into a bypass.
+                if let Some((names,_))=&self.session_setup.xml_catalog{
+                    if output.contains("<tool_call"){
+                        let allowed=names.iter().map(String::as_str).collect::<Vec<_>>();
+                        let call=crate::research_xml::parse_tool_call(&output,&allowed).map_err(|_|crate::execution_result_guard::Withheld)?
+                            .ok_or(crate::execution_result_guard::Withheld)?;
+                        self.result_guard.check_json(&call.arguments)?;
+                    }
+                }
+                self.result_guard.check_json(&result)?;
+                self.result_guard.check_bytes(output.as_bytes())?;
+                self.result_guard.check_bytes(user_echo.as_bytes())?;
+                for event in deferred_text{if let AcpEvent::AgentText{text}=&event{on_chunk(text);}on_event(event);}
                 return Ok((result, output));
             }
         })();
@@ -1521,10 +1565,16 @@ impl AcpClient {
     }
     /// Install a freshly reviewed setup after initialization, before any
     /// attach. Unsupported direct tools fail closed.
-    pub fn set_session_setup(&mut self, setup: AcpSessionSetup) -> Result<()> {
+    pub fn set_session_setup(&mut self, mut setup: AcpSessionSetup) -> Result<()> {
         ensure!(self.initialized && !self.terminated && self.sessions.is_empty(),
             "ACP setup requires initialized connection without attached sessions");
         if setup.native.is_some() && !research_capability(&self.capabilities) { return Err(AcpConnectFailure::NativeToolsUnavailable.into()); }
+        if let Some(prompt)=setup.system_prompt.take(){
+            let project=setup.project_launch.as_ref().and_then(|p|p.project_id.as_deref()).and_then(|id|uuid::Uuid::parse_str(id).ok());
+            let projected=self.result_guard.project_prompt_for_scope(&prompt,project)?;
+            ensure!(projected.len()<=32*1024,"Projected prompt exceeds budget");
+            setup.system_prompt=Some(projected);
+        }
         self.session_setup=setup;
         self.setup_consumed=false;
         self.agy_append_attached=false;
@@ -1646,6 +1696,7 @@ impl AcpClient {
                 if self.handle_connection_telemetry(&value,&mut on_event){continue;}
                 if value["method"]!="session/update"||value["params"]["sessionId"].as_str()!=Some(id){continue;}
                 if let Some(event)=user_event(&value["params"]["update"],crate::agent_telemetry::context_breakdown_advertised(&self.capabilities)){
+                    self.result_guard.check_json(&serde_json::to_value(&event)?)?;
                     match &event {
                         AcpEvent::ConfigOptions{options}=>{
                             if let Some(state)=self.session_states.get_mut(id){replace_session_config(state,options.clone());}
@@ -2120,7 +2171,11 @@ impl AcpClient {
             });
         }
         ensure!(self.session_setup.session_authorized(),"Reviewed research session authority unavailable");
-        let prompt=crate::prompt_content::scoped_blocks(text,attachments,self.prompt_capabilities(),environment)?;
+        let project=self.session_setup.project_launch.as_ref().and_then(|p|p.project_id.as_deref()).and_then(|id|uuid::Uuid::parse_str(id).ok());
+        let projected=if self.session_setup.native_loop.is_some()||self.session_setup.xml_catalog.is_some(){
+            self.result_guard.check_bytes(text.as_bytes())?;text.to_owned()
+        }else{self.result_guard.project_prompt_for_scope(text,project)?};
+        let prompt=crate::prompt_content::scoped_blocks(&projected,attachments,self.prompt_capabilities(),environment)?;
         // No cancellation can admit a prompt while it is still being encoded.
         if self.cancel.load(Ordering::Acquire){self.cancel=Arc::new(AtomicBool::new(false));return Ok(PromptResult{text:String::new(),stop_reason:"cancelled".into()});}
         ensure!(self.session_setup.session_authorized(),"Reviewed research session authority unavailable");

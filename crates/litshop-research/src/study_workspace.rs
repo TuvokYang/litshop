@@ -358,6 +358,15 @@ impl WorkspaceLease {
             bail!("secure workspace operations unavailable")
         }
     }
+    /// Only the reviewed workspace's backing filesystem. No pathname,
+    /// mount table, drive list, or project content is returned.
+    pub(crate) fn disk_sample(&self)->Option<crate::workspace_resources::DiskSample>{
+        if self.allow(self.rights.read||self.rights.list).is_err(){return None}
+        #[cfg(any(target_os="linux",windows))]
+        {self.inner.disk_sample(self).ok()}
+        #[cfg(not(any(target_os="linux",windows)))]
+        {None}
+    }
     fn allow(&self, right: bool) -> Result<()> {
         ensure!(!self.is_revoked(), "workspace lease revoked");
         ensure!(right, "workspace permission denied");
@@ -687,6 +696,8 @@ use linux as platform;
 mod windows;
 #[cfg(windows)]
 use windows as platform;
+#[cfg(windows)]
+pub(crate) use windows::EnvironmentMetadataDir;
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -1352,6 +1363,18 @@ mod linux {
                 "project root binding changed"
             );
             Ok(())
+        }
+        pub(super) fn disk_sample(&self,lease:&WorkspaceLease)->Result<crate::workspace_resources::DiskSample>{
+            let _gate=self.gate.try_lock().map_err(|_|anyhow!("workspace busy"))?;
+            self.verify(lease)?;
+            let mut stat=std::mem::MaybeUninit::<libc::statvfs>::uninit();
+            ensure!(unsafe{libc::fstatvfs(self.binding.root.as_raw_fd(),stat.as_mut_ptr())}==0,"workspace disk unavailable");
+            let stat=unsafe{stat.assume_init()};
+            let unit=u64::try_from(stat.f_frsize)?;
+            let available=u64::try_from(stat.f_bavail)?.checked_mul(unit).context("workspace disk count overflow")?;
+            let total=u64::try_from(stat.f_blocks)?.checked_mul(unit).context("workspace disk count overflow")?;
+            self.verify(lease)?;
+            crate::workspace_resources::DiskSample::checked(available,total).context("invalid workspace disk count")
         }
         fn parent(&self, path: &RelativePath) -> Result<(File, String)> {
             let (parent, name) = path.parent_and_name();
@@ -2582,5 +2605,29 @@ mod tests {
                 .is_err());
             let _ = file.as_raw_fd();
         }
+    }
+}
+
+
+#[cfg(all(test,target_os="linux"))]
+mod resource_volume_tests {
+    use super::*;
+    use std::os::unix::fs::DirBuilderExt;
+    #[test]
+    fn actual_reviewed_volume_and_revocation()->Result<()>{
+        let temp=tempfile::tempdir_in(std::env::current_dir()?)?;
+        let workspace=temp.path().join("workspace");
+        let literature=temp.path().join("library");
+        for p in [&workspace,&literature]{std::fs::DirBuilder::new().mode(0o700).create(p)?;}
+        let id=Uuid::new_v4();
+        let lease=WorkspaceRootReview::new(id,&workspace,&literature)?.approve(true,WorkspaceRights::READ_ONLY)?;
+        let sample=lease.disk_sample().expect("actual reviewed volume");
+        assert!(sample.total_bytes>0&&sample.available_bytes<=sample.total_bytes);
+        assert_eq!(sample.low_space,sample.available_bytes<crate::workspace_resources::LOW_DISK_BYTES);
+        lease.revoke();assert!(lease.disk_sample().is_none());
+        drop(lease);
+        let denied=WorkspaceRootReview::new(id,&workspace,&literature)?.approve(true,WorkspaceRights{list:false,read:false,write:false,delete:false})?;
+        assert!(denied.disk_sample().is_none());
+        Ok(())
     }
 }

@@ -6925,7 +6925,7 @@
   },
   "agent.agy.sandbox": {
     "compact": "沙箱",
-    "full": "终端沙箱"
+    "full": "Agent 终端沙箱（非 OS 隔离保证）"
   },
   "agent.agy.telemetry": {
     "compact": "遥测",
@@ -7143,9 +7143,13 @@
     "compact": "审阅",
     "full": "审阅 Agent 启动配置"
   },
+  "agent.settings.require-os-isolation": {"compact": "严格隔离", "full": "要求操作系统隔离"},
+  "agent.settings.strict-unavailable": {"compact": "不可用", "full": "当前无已接受的严格 ACP 隔离，启用后禁止启动，不回退到普通进程。"},
+  "agent.settings.trusted-unconfined": {"compact": "未隔离", "full": "受信外部进程未隔离。项目权限仅限制 Litshop 工具，不限制程序自身的磁盘、删除和网络；无法保证研究 workspace/tmp 或完整访问审计。"},
+  "agent.settings.audit-unavailable": {"compact": "不可用", "full": "当前没有经验证的完整文件访问审计。"},
   "agent.trust-warning": {
     "compact": "警告",
-    "full": "仅运行可信程序。其拥有系统用户权限，可能访问磁盘和网络。"
+    "full": "此 Agent 没有操作系统隔离；程序可直接访问、修改或删除系统用户有权访问的文件并联网。Litshop 工具权限和临时目录无法约束程序本身。环境变量值也会提供给该程序。仅运行可信程序。"
   },
   "agent.connect": {
     "compact": "连接",
@@ -9737,7 +9741,7 @@
   },
   "study.task.granted-scope-value": {
     "compact": "范围",
-    "full": "只为本次任务授予精确审查的原生工具。文献只读；工作区变更和检查点需单独授权。禁止 ACP 直接文件、终端和 MCP；临时工作目录不是操作系统沙箱。"
+    "full": "只为本次任务授予精确审查的原生工具。文献只读；工作区变更和检查点需单独授权。ACP 协议不提供直接文件、终端或 MCP 方法；程序本身仍有系统用户权限，临时目录不是操作系统沙箱。"
   },
   "research.acquisition.search": {"compact": "检索缺失文献", "full": "检索缺失文献"},
   "research.acquisition.stage": {"compact": "暂存 PDF", "full": "暂存公开 PDF"},
@@ -10736,8 +10740,8 @@
   "agent.permission.write": {"compact": "写入", "full": "写入"},
   "agent.permission.execute": {"compact": "执行", "full": "执行"},
   "agent.permission.inside-tip": {"compact": "范围", "full": "仅限经独立审阅的项目工作区；勾选不授予新权限。"},
-  "agent.permission.outside-tip": {"compact": "外部", "full": "未绑定外部授权范围。项目外访问仍需单独授权。"},
-  "agent.permission.execute-tip": {"compact": "沙箱", "full": "执行须可用 MXC 沙箱和独立审阅；联网另行授权。"},
+  "agent.permission.outside-tip": {"compact": "外部", "full": "当前没有受控项目外文件工具。未隔离的 ACP 程序不受此设置约束。"},
+  "agent.permission.execute-tip": {"compact": "沙箱", "full": "当前 MXC 执行未启用，已保存偏好不代表执行授权；联网须另行审核。"},
   "agent.permission.locked": {"compact": "锁定", "full": "连接后策略锁定；断开并重新审阅后可修改。"},
   "agent.audio.filename": {"compact": "录音", "full": "录音.wav"},
   "agent.audio.unsupported": {"compact": "音频", "full": "当前 Agent 未声明支持音频输入。选择支持音频的 Agent 后再发送。"},
