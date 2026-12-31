@@ -3,7 +3,7 @@
 import {readFileSync} from 'node:fs';
 import path from 'node:path';
 import {create,toBinary} from '@bufbuild/protobuf';
-import {AgentSettingsProfilesSchema,ChangeAgentSettingsRoleSchema,AgentSettingsRole,AgentSettingsTransport,AgentSettingsApprovalMode,type ChangeAgentSettingsRole,type Frame} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
+import {AgentSettingsProfilesSchema,ChangeAgentSettingsRoleSchema,AgentSettingsRole,AgentSettingsTransport,AgentSettingsApprovalMode,AgentModelInformationSource,type ChangeAgentSettingsRole,type Frame} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 import {encode,FrameDecoder,MAX_FRAME} from '../src/rpc';
 const session='11111111-1111-4111-8111-111111111111',reviewId='22222222-2222-4222-8222-222222222222';
 const configIndex=process.argv.indexOf('--agent-settings-root'),root=configIndex>=0?process.argv[configIndex+1]:undefined;
@@ -13,7 +13,7 @@ let view=0,revision=1n,hostId=0n;
 const roles=new Set([AgentSettingsRole.COORDINATOR,AgentSettingsRole.EXECUTOR,AgentSettingsRole.VERIFIER,AgentSettingsRole.WRITER,AgentSettingsRole.REVIEWER,AgentSettingsRole.TRANSLATOR,AgentSettingsRole.ASSISTANT]);
 let pending:{id:bigint;request:ChangeAgentSettingsRole}|undefined;
 const same=(a:ChangeAgentSettingsRole,b:ChangeAgentSettingsRole)=>Buffer.from(toBinary(ChangeAgentSettingsRoleSchema,a)).equals(Buffer.from(toBinary(ChangeAgentSettingsRoleSchema,b)));
-const rows=()=>create(AgentSettingsProfilesSchema,{settingsSession:session,viewId:'33333333-3333-4333-8333-'+String(++view).padStart(12,'0'),roleReviewAvailable:allow,profiles:[{id:'synthetic',revision,name:'Synthetic native profile',enabled:true,roles:[...roles],contextBudget:128000,transport:AgentSettingsTransport.NATIVE,toolCount:0,edit:AgentSettingsApprovalMode.MANUAL,delete:AgentSettingsApprovalMode.MANUAL,execute:AgentSettingsApprovalMode.MANUAL,external:AgentSettingsApprovalMode.MANUAL}]});
+const rows=()=>create(AgentSettingsProfilesSchema,{settingsSession:session,viewId:'33333333-3333-4333-8333-'+String(++view).padStart(12,'0'),roleReviewAvailable:allow,profiles:[{id:'synthetic',revision,name:'Synthetic native profile',enabled:true,roles:[...roles],contextBudget:128000,modelOverview:{source:AgentModelInformationSource.CATALOG_REFERENCE,model:"gpt-5",contextWindow:200000n,contextSource:AgentModelInformationSource.CATALOG_REFERENCE,maxOutputTokens:32000n,maxOutputSource:AgentModelInformationSource.CATALOG_REFERENCE,capabilities:{image_input:true,audio_input:false,web_search:true,video_output:false},capabilitySource:AgentModelInformationSource.CATALOG_REFERENCE},transport:AgentSettingsTransport.NATIVE,toolCount:0,edit:AgentSettingsApprovalMode.MANUAL,delete:AgentSettingsApprovalMode.MANUAL,execute:AgentSettingsApprovalMode.MANUAL,external:AgentSettingsApprovalMode.MANUAL}]});
 let current=rows();
 function handle(frame:Frame){
  if(frame.direction.case==='applicationRequest'){

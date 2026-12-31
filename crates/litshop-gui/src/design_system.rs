@@ -53,6 +53,7 @@ const ASSETS: &[(&str, &[u8])] = &[
     ("lit/icons/pause.svg", include_bytes!("design/icons/pause.svg")),
     ("lit/icons/upload.svg", include_bytes!("design/icons/upload.svg")),
     ("lit/icons/add.svg", include_bytes!("design/icons/add.svg")),
+    ("lit/icons/agent-profile-add.svg", include_bytes!("design/icons/agent-profile-add.svg")),
     ("lit/icons/attachment.svg", include_bytes!("design/icons/attachment.svg")),
     ("lit/icons/backlink.svg", include_bytes!("design/icons/backlink.svg")),
     ("lit/icons/book.svg", include_bytes!("design/icons/book.svg")),

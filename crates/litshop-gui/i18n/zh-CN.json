@@ -7000,13 +7000,49 @@
     "compact": "来源",
     "full": "提供方"
   },
+  "agent.model.overview": {"compact": "模型概览", "full": "模型概览"},
+  "agent.model.source-acp": {"compact": "ACP 上报", "full": "ACP 上报"},
+  "agent.model.source-reference": {"compact": "参考", "full": "模型目录参考"},
+  "agent.model.source-mixed": {"compact": "ACP + 参考", "full": "ACP 上报及目录参考"},
+  "agent.model.context-window": {"compact": "上下文", "full": "上下文窗口（token）"},
+  "agent.model.max-input": {"compact": "输入上限", "full": "输入上限（token）"},
+  "agent.model.max-output": {"compact": "输出上限", "full": "输出上限（token）"},
+  "agent.model.acp-transport": {"compact": "ACP 输入", "full": "ACP 输入支持"},
+  "agent.model.reference-capabilities": {"compact": "参考能力", "full": "模型能力（参考）"},
+  "agent.model.text-input": {"compact": "文本输入", "full": "文本输入"},
+  "agent.model.text-output": {"compact": "文本输出", "full": "文本输出"},
+  "agent.model.image-input": {"compact": "图像输入", "full": "图像输入"},
+  "agent.model.image-output": {"compact": "图像输出", "full": "图像输出"},
+  "agent.model.audio-input": {"compact": "音频输入", "full": "音频输入"},
+  "agent.model.audio-output": {"compact": "音频输出", "full": "音频输出"},
+  "agent.model.video-input": {"compact": "视频输入", "full": "视频输入"},
+  "agent.model.pdf-input": {"compact": "PDF 输入", "full": "PDF 输入"},
+  "agent.model.tool-calling": {"compact": "工具调用", "full": "工具调用"},
+  "agent.model.structured-output": {"compact": "结构化输出", "full": "结构化输出"},
+  "agent.model.reasoning": {"compact": "推理", "full": "推理"},
+  "agent.model.prompt-cache": {"compact": "提示词缓存", "full": "提示词缓存"},
+  "agent.model.streaming": {"compact": "流式输出", "full": "流式输出"},
+  "agent.model.web-search": {"compact": "网页搜索", "full": "网页搜索"},
+  "agent.model.web-fetch": {"compact": "网页读取", "full": "网页读取"},
+  "agent.model.code-execution": {"compact": "代码执行", "full": "代码执行"},
+  "agent.model.asr": {"compact": "语音识别", "full": "语音识别"},
+  "agent.model.tts": {"compact": "语音合成", "full": "语音合成"},
+  "agent.model.realtime": {"compact": "实时交互", "full": "实时交互"},
+  "agent.model.parallel-tool-calling": {"compact": "并行工具", "full": "并行工具"},
+  "agent.model.cache-read": {"compact": "缓存读取", "full": "缓存读取"},
+  "agent.model.cache-write": {"compact": "缓存写入", "full": "缓存写入"},
+  "agent.model.embedding": {"compact": "向量嵌入", "full": "向量嵌入"},
+  "agent.model.rerank": {"compact": "重排序", "full": "重排序"},
+  "agent.model.video-output": {"compact": "视频输出", "full": "视频输出"},
+  "agent.model.pdf-output": {"compact": "PDF 输出", "full": "PDF 输出"},
+  "agent.model.embedded-context": {"compact": "内嵌文档", "full": "内嵌文档"},
   "agent.budget.heading": {
-    "compact": "上下",
-    "full": "上下文"
+    "compact": "宿主预算",
+    "full": "宿主预算（估算）"
   },
   "agent.budget.label": {
     "compact": "预算",
-    "full": "宿主预算"
+    "full": "发送预算"
   },
   "agent.budget.hint": {
     "compact": "示例",
@@ -7018,7 +7054,7 @@
   },
   "agent.budget.note": {
     "compact": "说明",
-    "full": "留空不限制。发送前按 UTF-8 字节估算新增文本，加上已上报的占用量；不更改模型窗口。"
+    "full": "留空不限制。待发文本按 UTF-8 字节保守估计，并结合已上报的 token 占用；不改变模型上下文或输出上限。"
   },
   "agent.agy.heading": {
     "compact": "代理",

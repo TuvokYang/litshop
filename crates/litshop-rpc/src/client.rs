@@ -45,6 +45,68 @@ impl SpawnOptions {
         }
     }
 }
+/// Strict display boundary; no unknown capabilities, raw profile selectors,
+/// unsafe offer locator, unbounded values or provenance mislabeling.
+pub(crate) fn valid_model_overview(o:&AgentModelOverview)->bool{
+    use AgentModelInformationSource as S;
+    const MAX_SAFE:u64=9_007_199_254_740_991;
+    let source=|v:i32|S::try_from(v).ok().filter(|s|*s!=S::Unspecified);
+    let Some(origin)=source(o.source)else{return false};
+    let allowed=|v:i32|source(v).is_some_and(|s|matches!(s,S::Acp|S::CatalogReference)
+        &&(origin==S::AcpWithCatalogReference||origin==s));
+    let count=|n:Option<u64>,src:Option<i32>|match(n,src){
+        (None,None)=>true,(Some(n),Some(src))=>n>0&&n<=MAX_SAFE&&allowed(src),_=>false,
+    };
+    let public_identity=|v:&str,max:usize|!v.is_empty()&&v.len()<=max&&!v.starts_with('/')&&!v.contains("..")&&!v.contains("://")&&
+        !(v.as_bytes().get(1)==Some(&b':')&&v.as_bytes().get(2)==Some(&b'/'))&&
+        v.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'-'|b'_'|b'.'|b'/'|b':'|b'+'|b'@'));
+    let reference=origin!=S::Acp;
+    o.model.as_ref().is_none_or(|v|litshop_plugins::agent_settings_projection::public_model_label(v))
+        &&count(o.context_window,o.context_source)&&count(o.max_input_tokens,o.max_input_source)&&count(o.max_output_tokens,o.max_output_source)
+        &&o.capabilities.len()<=litshop_plugins::agent_settings_projection::CATALOG_CAPABILITY_KEYS.len()
+        &&o.capabilities.keys().all(|k|litshop_plugins::agent_settings_projection::CATALOG_CAPABILITY_KEYS.contains(&k.as_str()))
+        &&match o.capability_source{None=>o.capabilities.is_empty(),Some(src)=>reference&&source(src)==Some(S::CatalogReference)}
+        &&(o.acp_prompt_capabilities.is_none()||origin!=S::CatalogReference)
+        &&o.offer_id.as_ref().is_none_or(|v|reference&&public_identity(&v.provider_id,128)&&public_identity(&v.api_model_id,256))
+        &&o.price_info.len()<=64&&(o.price_info.is_empty()||o.offer_id.is_some())
+        &&o.price_info.iter().all(|p| reference&&source(p.source)==Some(S::CatalogReference)
+            &&matches!(AgentModelPriceMeter::try_from(p.meter),Ok(AgentModelPriceMeter::Input|AgentModelPriceMeter::Output|AgentModelPriceMeter::CacheRead|AgentModelPriceMeter::CacheWrite))
+            &&p.rate_micros_per_million_tokens.is_none_or(|n|n<=MAX_SAFE)
+            &&p.currency.as_ref().is_none_or(|c|c.len()==3&&c.bytes().all(|b|b.is_ascii_uppercase()))
+            &&p.read_basis.is_none_or(|b|matches!(AgentModelReadTokenBasis::try_from(b),Ok(AgentModelReadTokenBasis::Fresh|AgentModelReadTokenBasis::Inclusive)))
+            &&p.context_min_tokens.is_none_or(|n|n<=MAX_SAFE)
+            &&p.context_max_tokens_exclusive.is_none_or(|n|n>0&&n<=MAX_SAFE&&p.context_min_tokens.is_none_or(|min|min<n))
+            &&p.time_start_minute.is_none_or(|n|n<1440)
+            &&p.time_end_minute.is_none_or(|n|n<=1440)
+            &&p.time_start_minute.is_some()==p.time_end_minute.is_some()
+            &&p.time_start_minute.is_none_or(|start|Some(start)!=p.time_end_minute)
+            &&p.weekday_mask.is_none_or(|n|n>0&&n<=127)
+            &&p.timezone.as_ref().is_none_or(|s|public_identity(s,64)))
+}
+#[cfg(test)]
+mod model_overview_validation_tests{
+    use super::*;
+    #[test]
+    fn model_provenance_and_price_scope_are_fail_closed(){
+        let reference=AgentModelInformationSource::CatalogReference as i32;
+        let acp=AgentModelInformationSource::Acp as i32;
+        let mut o=AgentModelOverview{model:Some("gpt-6.2-sol".into()),context_window:Some(100_000),context_source:Some(reference),source:reference,..Default::default()};
+        o.capabilities.insert("web_search".into(),true);
+        o.capabilities.insert("audio_input".into(),false);
+        o.capability_source=Some(reference);
+        assert!(valid_model_overview(&o));
+        let mut forged=o.clone();forged.context_source=Some(acp);assert!(!valid_model_overview(&forged));
+        let mut forged=o.clone();forged.capabilities.insert("arbitrary_private_field".into(),true);assert!(!valid_model_overview(&forged));
+        let mut forged=o.clone();forged.model=Some("opaque-private-model-name".into());assert!(!valid_model_overview(&forged));
+        let mut forged=o.clone();forged.acp_prompt_capabilities=Some(Default::default());assert!(!valid_model_overview(&forged));
+        let price=AgentModelPriceInfo{meter:AgentModelPriceMeter::Input as i32,currency:Some("USD".into()),rate_micros_per_million_tokens:Some(0),source:reference,..Default::default()};
+        o.price_info.push(price);
+        assert!(!valid_model_overview(&o));
+        o.offer_id=Some(AgentModelOfferIdentity{provider_id:"fixture".into(),api_model_id:"gpt-6.2-sol".into()});
+        assert!(valid_model_overview(&o));
+        o.offer_id.as_mut().unwrap().api_model_id="C:/private/model".into();assert!(!valid_model_overview(&o));
+    }
+}
 fn valid_agent_settings_view(view:&AgentSettingsProfiles,session:&str,can_review:bool)->bool{
     use std::collections::BTreeSet;
     let uuid=|v:&str|uuid::Uuid::parse_str(v).is_ok_and(|u|u.get_version_num()==4&&u.to_string()==v);
@@ -62,6 +124,7 @@ fn valid_agent_settings_view(view:&AgentSettingsProfiles,session:&str,can_review
             &&p.roles.iter().collect::<BTreeSet<_>>().len()==p.roles.len()
             &&p.declared_provider.as_ref().is_none_or(|v|safe(v,64))
             &&p.context_budget.is_none_or(|n|n>0)
+            &&p.model_overview.as_ref().is_none_or(valid_model_overview)
             &&p.model.as_ref().is_none_or(|v|p.model_configured==Some(true)&&litshop_plugins::agent_settings_projection::public_model_label(v))
             &&p.thinking.as_ref().is_none_or(|v|p.thinking_configured==Some(true)&&litshop_plugins::agent_settings_projection::public_thinking_label(v))
             &&p.connection.as_ref().is_none_or(|c|matches!(c.kind.as_str(),"managed"|"custom")

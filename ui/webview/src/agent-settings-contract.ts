@@ -18,10 +18,28 @@ export interface ScopeIdentity {projectId:string;generation:number;workspaceId?:
 export interface ProfileConnection {kind:'managed'|'custom';timeoutSeconds:number;workingDirectory:'temporary'|'configured';environmentRefCount:number;persistentAuth:boolean;requireOsIsolation:boolean;osIsolationAvailable:boolean}
 export interface ProfilePrompt {template:'none'|'deep_read'|'review'|'evidence'|'methods'|'gaps'|'verify'|'synthesis'|'reproduce';customConfigured:boolean}
 export interface ProfileNetwork {mode:'direct'|'system'|'explicit';source:'profile'|'agent_default'|'application_default'|'default'}
+export const modelCapabilityKeys=['text_input','text_output','image_input','image_output','audio_input','audio_output','video_input','pdf_input','tool_calling','structured_output','reasoning','prompt_cache','streaming','web_fetch','web_search','asr','tts','code_execution','realtime','parallel_tool_calling','cache_read','cache_write','embedding','rerank','video_output','pdf_output'] as const;
+export type ModelCapabilityKey=typeof modelCapabilityKeys[number];
+export const modelInformationSources=['acp','catalog_reference','acp_with_catalog_reference'] as const;
+export type ModelInformationSource=typeof modelInformationSources[number];
+export const modelPriceMeters=['input','output','cache_read','cache_write'] as const;
+export type ModelPriceMeter=typeof modelPriceMeters[number];
+export interface ModelPriceInfo {
+  meter:ModelPriceMeter;rateMicrosPerMillionTokens?:number;currency?:string;readBasis?:'fresh'|'inclusive';
+  contextMinTokens?:number;contextMaxTokensExclusive?:number;timeStartMinute?:number;timeEndMinute?:number;weekdayMask?:number;
+  timezone?:string;source:'catalog_reference';
+}
+export interface AgentModelOverview {
+  model?:string;contextWindow?:number;contextSource?:ModelInformationSource;
+  maxInputTokens?:number;maxInputSource?:ModelInformationSource;maxOutputTokens?:number;maxOutputSource?:ModelInformationSource;
+  source:ModelInformationSource;capabilities:Partial<Record<ModelCapabilityKey,boolean>>;capabilitySource?:ModelInformationSource;
+  acpPromptCapabilities?:{text:boolean;image:boolean;audio:boolean;embeddedContext:boolean};
+  offerId?:{providerId:string;apiModelId:string};priceInfo:ModelPriceInfo[];
+}
 export interface AgentProfileRow {
   id:string;revision:number;name:string;enabled:boolean;roles:AgentRole[];
   provider?:string;model?:string;thinking?:string;contextBudget?:number;
-  modelConfigured?:boolean;thinkingConfigured?:boolean;
+  modelConfigured?:boolean;thinkingConfigured?:boolean;modelOverview?:AgentModelOverview;
   connection?:ProfileConnection;prompt?:ProfilePrompt;network?:ProfileNetwork;
   capabilities?:string[];transport?:'native'|'xml'|'both';toolCount?:number;
   // These are owner-configured preferences, not discovered provider capability.
@@ -73,7 +91,30 @@ const connection=(v:unknown)=>only(v,['kind','timeoutSeconds','workingDirectory'
 const prompt=(v:unknown)=>only(v,['template','customConfigured'])&&one(v.template,['none','deep_read','review','evidence','methods','gaps','verify','synthesis','reproduce'])&&bool(v.customConfigured);
 const network=(v:unknown)=>only(v,['mode','source'])&&one(v.mode,['direct','system','explicit'])&&one(v.source,['profile','agent_default','application_default','default']);
 const profileLabel=(v:unknown,max:number)=>text(v,max)&&!/[\\/\u0000-\u001f\u007f]/.test(v as string);
-const profile=(v:unknown)=>only(v,['id','revision','name','enabled','roles','provider','model','thinking','contextBudget','capabilities','transport','toolCount','policies','connection','prompt','network','modelConfigured','thinkingConfigured'])&&id(v.id)&&pos(v.revision)&&text(v.name,256)&&bool(v.enabled)&&list(v.roles,7,x=>one(x,agentRoles))&&unique(v.roles,x=>x)&&opt(v.provider,x=>profileLabel(x,256))&&opt(v.model,x=>profileLabel(x,256))&&opt(v.thinking,x=>profileLabel(x,128))&&opt(v.contextBudget,pos)&&opt(v.capabilities,x=>list(x,16,y=>text(y,128))&&unique(x,y=>y))&&opt(v.transport,x=>one(x,['native','xml','both']))&&opt(v.toolCount,count)&&opt(v.policies,policies)&&opt(v.connection,connection)&&opt(v.prompt,prompt)&&opt(v.network,network)&&opt(v.modelConfigured,bool)&&opt(v.thinkingConfigured,bool);
+const publicIdentity=(v:unknown,max:number):v is string=>typeof v==='string'&&v.length>0&&v.length<=max&&!v.startsWith('/')&&!v.includes('..')&&!v.includes('://')&&!/^[A-Za-z]:\//.test(v)&&/^[A-Za-z0-9_.:/+@-]+$/.test(v);
+export const publicModelLabel=(v:unknown)=>typeof v==='string'&&v.length<=64&&/^[a-z0-9.-]+$/.test(v)&&
+  (()=>{const [family,...tokens]=v.split('-');return one(family,['gpt','claude','gemini','deepseek','grok','qwen','mistral','llama','o1','o3','o4'])&&
+    (tokens.length>0||one(family,['o1','o3','o4']))&&tokens.every(t=>{const version=t.replace(/^[vr]/,'');const dated=/^[0-9]{8}$/.test(t)&&Number(t.slice(0,4))>=2020&&Number(t.slice(0,4))<=2099&&Number(t.slice(4,6))>=1&&Number(t.slice(4,6))<=12&&Number(t.slice(6,8))>=1&&Number(t.slice(6,8))<=31;return version.length>0&&version.length<=10&&version.split('.').every(p=>/^[0-9]{1,4}$/.test(p))||dated||one(t,['mini','nano','codex','pro','astra','preview','turbo','chat','latest','max','medium','low','high','sonnet','haiku','opus','flash','lite','thinking','reasoner','large','small','instruct','sol','carbon','neon','helium','fable','transcribe','realtime','tts'])})})();
+const acpPromptOverview=(v:unknown)=>only(v,['text','image','audio','embeddedContext'])&&['text','image','audio','embeddedContext'].every(k=>bool(v[k]));
+const modelOffer=(v:unknown)=>only(v,['providerId','apiModelId'])&&publicIdentity(v.providerId,128)&&publicIdentity(v.apiModelId,256);
+const modelPrice=(v:unknown)=>only(v,['meter','rateMicrosPerMillionTokens','currency','readBasis','contextMinTokens','contextMaxTokensExclusive','timeStartMinute','timeEndMinute','weekdayMask','source','timezone'])&&
+  v.source==='catalog_reference'&&one(v.meter,modelPriceMeters)&&opt(v.rateMicrosPerMillionTokens,count)&&opt(v.currency,x=>typeof x==='string'&&/^[A-Z]{3}$/.test(x))&&opt(v.readBasis,x=>one(x,['fresh','inclusive']))&&
+  opt(v.contextMinTokens,count)&&opt(v.contextMaxTokensExclusive,x=>pos(x)&&(v.contextMinTokens===undefined||x>(v.contextMinTokens as number)))&&
+  opt(v.timeStartMinute,x=>count(x)&&x<1440)&&opt(v.timeEndMinute,x=>count(x)&&x<=1440)&&((v.timeStartMinute===undefined)===(v.timeEndMinute===undefined))&&(v.timeStartMinute===undefined||v.timeStartMinute!==v.timeEndMinute)&&
+  opt(v.weekdayMask,x=>pos(x)&&x<=127)&&opt(v.timezone,x=>publicIdentity(x,64));
+/** Owner display metadata only. Null/omitted is unknown, never a false
+ * capability or inferred token limit; lookup source must agree with value. */
+export function validAgentModelOverview(v:unknown):v is AgentModelOverview {
+  if(!only(v,['model','contextWindow','contextSource','maxInputTokens','maxInputSource','maxOutputTokens','maxOutputSource','source','capabilities','capabilitySource','acpPromptCapabilities','offerId','priceInfo'])||
+    !one(v.source,modelInformationSources)||!opt(v.model,publicModelLabel)||!only(v.capabilities,modelCapabilityKeys)||!Object.values(v.capabilities).every(bool)||
+    !opt(v.acpPromptCapabilities,acpPromptOverview)||!opt(v.offerId,modelOffer)||!list(v.priceInfo,64,modelPrice))return false;
+  const source=v.source,scalar=(value:unknown,origin:unknown)=>value===undefined?origin===undefined:pos(value)&&one(origin,['acp','catalog_reference'])&&(source==='acp_with_catalog_reference'||source===origin);
+  return scalar(v.contextWindow,v.contextSource)&&scalar(v.maxInputTokens,v.maxInputSource)&&scalar(v.maxOutputTokens,v.maxOutputSource)&&
+    (v.capabilitySource===undefined?Object.keys(v.capabilities).length===0:source!=='acp'&&v.capabilitySource==='catalog_reference')&&
+    (v.acpPromptCapabilities===undefined||source!=='catalog_reference')&&(v.offerId===undefined||source!=='acp')&&
+    ((v.priceInfo as unknown[]).length===0||v.offerId!==undefined&&source!=='acp');
+}
+const profile=(v:unknown)=>only(v,['id','revision','name','enabled','roles','provider','model','thinking','contextBudget','capabilities','transport','toolCount','policies','connection','prompt','network','modelConfigured','thinkingConfigured','modelOverview'])&&id(v.id)&&pos(v.revision)&&text(v.name,256)&&bool(v.enabled)&&list(v.roles,7,x=>one(x,agentRoles))&&unique(v.roles,x=>x)&&opt(v.provider,x=>profileLabel(x,256))&&opt(v.model,x=>profileLabel(x,256))&&opt(v.thinking,x=>profileLabel(x,128))&&opt(v.contextBudget,pos)&&opt(v.capabilities,x=>list(x,16,y=>text(y,128))&&unique(x,y=>y))&&opt(v.transport,x=>one(x,['native','xml','both']))&&opt(v.toolCount,count)&&opt(v.policies,policies)&&opt(v.connection,connection)&&opt(v.prompt,prompt)&&opt(v.network,network)&&opt(v.modelConfigured,bool)&&opt(v.thinkingConfigured,bool)&&opt(v.modelOverview,validAgentModelOverview);
 const resource=(v:unknown)=>only(v,['id','revision','name','level','module','selected','effective','applied','editable'])&&id(v.id)&&pos(v.revision)&&text(v.name,256)&&one(v.level,['global','workspace','task'])&&one(v.module,['skills','workflows','mcp','rules'])&&bool(v.selected)&&bool(v.effective)&&opt(v.applied,bool)&&bool(v.editable)&&(!v.effective||v.selected);
 const workspace=(v:unknown)=>only(v,['operation','inside','outside','insideEditable','outsideEditable','effectiveInside','effectiveOutside','reviewerAvailable','mode','allowedModes'])&&one(v.operation,policyOperations)&&['inside','outside','insideEditable','outsideEditable'].every(k=>bool(v[k]))&&['effectiveInside','effectiveOutside','reviewerAvailable'].every(k=>opt(v[k],bool))&&opt(v.mode,x=>one(x,policyModes))&&opt(v.allowedModes,x=>list(x,3,y=>one(y,policyModes))&&unique(x,y=>y))&&(!v.allowedModes||v.mode!==undefined);
 const roleBinding=(v:unknown)=>only(v,['id','revision','role','name','profileId','profileRevision','preferred','available'])&&id(v.id)&&pos(v.revision)&&one(v.role,researchAgentRoles)&&text(v.name,256)&&id(v.profileId)&&opt(v.profileRevision,pos)&&bool(v.preferred)&&bool(v.available)&&(!v.available||v.profileRevision!==undefined);

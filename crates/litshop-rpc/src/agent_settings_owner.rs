@@ -5,7 +5,8 @@ use crate::{roots::RootBinding, *};
 use anyhow::Result;
 use litshop_plugins::{
     agent_profiles::{AgentRegistry,AgentRoleKind,ResearchTransport},
-    agent_settings_projection::{profile_rows,network_rows,PreparedRoleChange},
+    agent_settings_projection::{profile_rows,profile_rows_with_catalog,open_existing_model_catalog,network_rows,PreparedRoleChange,
+        AgentModelOverview as ProjectedModelOverview,ModelInformationSource,PriceMeter,ReadTokenBasis,Catalog},
     approval_policy::ApprovalMode,
 };
 use sha2::{Digest,Sha256};
@@ -41,6 +42,33 @@ fn mode(m:ApprovalMode)->i32{
 fn transport(t:ResearchTransport)->i32{
     (match t{ResearchTransport::Native=>AgentSettingsTransport::Native,ResearchTransport::Xml=>AgentSettingsTransport::Xml,
         ResearchTransport::Both=>AgentSettingsTransport::Both}) as i32
+}
+fn model_source(s:ModelInformationSource)->i32{
+    (match s{ModelInformationSource::Acp=>AgentModelInformationSource::Acp,
+        ModelInformationSource::CatalogReference=>AgentModelInformationSource::CatalogReference,
+        ModelInformationSource::AcpWithCatalogReference=>AgentModelInformationSource::AcpWithCatalogReference}) as i32
+}
+fn model_overview_wire(value:ProjectedModelOverview)->Option<AgentModelOverview>{
+    let result=AgentModelOverview{
+        model:value.model,context_window:value.context_window,context_source:value.context_source.map(model_source),
+        max_input_tokens:value.max_input_tokens,max_input_source:value.max_input_source.map(model_source),
+        max_output_tokens:value.max_output_tokens,max_output_source:value.max_output_source.map(model_source),source:model_source(value.source),
+        capabilities:value.capabilities.into_iter().collect(),capability_source:value.capability_source.map(model_source),
+        acp_prompt_capabilities:value.acp_prompt_capabilities.map(|p|AgentModelPromptCapabilities{text:p.text,image:p.image,audio:p.audio,embedded_context:p.embedded_context}),
+        price_info:value.price_info.into_iter().map(|p|AgentModelPriceInfo{
+            meter:(match p.meter{PriceMeter::Input=>AgentModelPriceMeter::Input,PriceMeter::Output=>AgentModelPriceMeter::Output,PriceMeter::CacheRead=>AgentModelPriceMeter::CacheRead,PriceMeter::CacheWrite=>AgentModelPriceMeter::CacheWrite}) as i32,
+            rate_micros_per_million_tokens:p.rate_micros_per_million_tokens,currency:p.currency,
+            read_basis:p.read_basis.map(|v|(match v{ReadTokenBasis::Fresh=>AgentModelReadTokenBasis::Fresh,ReadTokenBasis::Inclusive=>AgentModelReadTokenBasis::Inclusive}) as i32),
+            context_min_tokens:p.context_min_tokens,context_max_tokens_exclusive:p.context_max_tokens_exclusive,
+            time_start_minute:p.time_start_minute.map(u32::from),time_end_minute:p.time_end_minute.map(u32::from),weekday_mask:p.weekday_mask.map(u32::from),source:model_source(p.source),timezone:p.timezone,
+        }).collect(),
+        offer_id:value.offer_id.map(|o|AgentModelOfferIdentity{provider_id:o.provider_id,api_model_id:o.api_model_id}),
+    };
+    // This separate settings daemon has no live SessionStatus. A reference
+    // cannot masquerade as a negotiated result, even if future projection
+    // changes accidentally produce one. Optional overview failure hides only
+    // model metadata rather than disabling unrelated owner settings.
+    (result.source==AgentModelInformationSource::CatalogReference as i32&&crate::client::valid_model_overview(&result)).then_some(result)
 }
 struct View{id:String,registry:AgentRegistry}
 pub(crate) struct PreparedReview{pub(crate) challenge:ReviewAgentSettingsRole,change:PreparedRoleChange}
@@ -85,7 +113,30 @@ impl AgentSettingsOwner{
     }
     fn issue_view(&mut self)->Wire<AgentSettingsProfiles>{
         let registry=self.read_registry().map_err(|_|changed())?;
-        let rows=profile_rows(&registry).map_err(|_|changed())?;
+        let rows=(||->Result<_>{
+            let verify=||->Result<()>{
+                for file in ["model-catalog.sqlite3","model-catalog.sqlite3-wal","model-catalog.sqlite3-shm","model-catalog.sqlite3-journal"]{
+                    self.root.verify_optional_plain_file(file)?;
+                }Ok(())
+            };
+            verify()?;
+            // Only this exact reviewed local configuration directory; no
+            // initialization, seed writes, provider calls, or arbitrary paths.
+            let path=self.root.path().join("model-catalog.sqlite3");
+            let missing=|p:&Path|matches!(std::fs::symlink_metadata(p),Err(e) if e.kind()==std::io::ErrorKind::NotFound);
+            let absent=||missing(&path)&&["model-catalog.sqlite3-wal","model-catalog.sqlite3-shm","model-catalog.sqlite3-journal"].iter().all(|f|missing(&self.root.path().join(f)));
+            let use_bundled=absent();
+            let catalog=if use_bundled{
+                // A true first run has no catalog or recovery sidecars;
+                // validated embedded seed remains an immutable reference in
+                // memory. Never create/change files in a reviewed read root.
+                Catalog::bundled_reference()?
+            }else{open_existing_model_catalog(&path)?};
+            let rows=profile_rows_with_catalog(&registry,Some(&catalog))?;
+            verify()?;
+            anyhow::ensure!(!use_bundled||absent(),"Catalog appeared during reference lookup");
+            Ok(rows)
+        })().or_else(|_|profile_rows(&registry)).map_err(|_|changed())?;
         let routes=(||->Result<_>{
             self.root.verify_optional_plain_file("network-routes.json")?;
             let routes=network_rows(&registry,&self.root.path().join("network-routes.json"))?;
@@ -119,7 +170,7 @@ impl AgentSettingsOwner{
                 working_directory:p.connection.working_directory.into(),environment_ref_count:u32::try_from(p.connection.environment_ref_count).map_err(|_|changed())?,
                 persistent_auth:p.connection.persistent_auth,require_os_isolation:p.connection.require_os_isolation,os_isolation_available:p.connection.os_isolation_available}),
             prompt:Some(AgentSettingsPrompt{template:p.prompt.template.into(),custom_configured:p.prompt.custom_configured}),
-            network,
+            network,model_overview:p.model_overview.and_then(model_overview_wire),
         })}).collect::<Wire<Vec<_>>>()?;
         let id=uuid();
         let reply=AgentSettingsProfiles{settings_session:self.session.clone(),view_id:id.clone(),

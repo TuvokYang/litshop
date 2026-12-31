@@ -1114,7 +1114,7 @@ impl AgentWindow {
                                             .flex().items_center().gap_1().cursor_pointer().px_1().py_1()
                                             .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
                                             .child(ds::icon("folder",if active{ds::ACCENT}else{ds::MUTED},16.))
-                                            .child(div().flex_1().min_w_0().truncate().text_sm().child(title))
+                                            .child(research_sidebar_title().flex_1().min_w_0().truncate().text_sm().child(title))
                                             .children(data.as_ref().map(|d|{let (done,total)=d.progress();muted(format!("{done}/{total}"))}))
                                             .on_click(cx.listener(move|this,_,_,cx|{
                                                 if !this.conversation_navigation_enabled(){return;}
@@ -1148,7 +1148,7 @@ impl AgentWindow {
                                                     state.current.as_ref().filter(|p|p.root==row.root&&p.snapshot.id==row.id)
                                                         .map(|p|p.snapshot.agent_bindings.as_slice()).unwrap_or_default())
                                                     .map(|glyph|ds::icon(glyph,ds::MUTED,18.)))
-                                                .child(div().flex_1().min_w_0().truncate().text_sm().child(approval_visible(&t.title)))
+                                                .child(research_sidebar_title().flex_1().min_w_0().truncate().text_sm().child(approval_visible(&t.title)))
                                                 .child(muted(format!("{done}/{total}")))
                                                 .on_click(cx.listener(move|this,_,_,cx|{
                                                     let r=this.select_tree_target(target.clone());

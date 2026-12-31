@@ -5,10 +5,10 @@ import {spawn,type ChildProcessWithoutNullStreams} from 'node:child_process';
 import {realpath,stat} from 'node:fs/promises';
 import path from 'node:path';
 import {create,toBinary,type MessageInitShape} from '@bufbuild/protobuf';
-import {ApplicationRequestSchema,FrameSchema,ChangeAgentSettingsRoleSchema,AgentSettingsProfilesSchema,AgentSettingsRole,AgentSettingsTransport,AgentSettingsApprovalMode,
-  type Frame,type ApplicationResponse,type AgentSettingsProfiles,type AgentSettingsRoleResult,type ChangeAgentSettingsRole,type ReviewAgentSettingsRole} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
+import {ApplicationRequestSchema,FrameSchema,ChangeAgentSettingsRoleSchema,AgentSettingsProfilesSchema,AgentSettingsRole,AgentSettingsTransport,AgentSettingsApprovalMode,AgentModelInformationSource,AgentModelPriceMeter,AgentModelReadTokenBasis,
+  type AgentModelOverview as WireModelOverview,type Frame,type ApplicationResponse,type AgentSettingsProfiles,type AgentSettingsRoleResult,type ChangeAgentSettingsRole,type ReviewAgentSettingsRole} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 import {canonicalScope,encode,FrameDecoder,MAX_FRAME,RpcProblem,type Scope} from './rpc';
-import type {AgentProfileRow,AgentRole,PolicyMode,ResourceRow,SettingsSnapshot} from '../../../ui/webview/src/agent-settings-contract';
+import {validAgentModelOverview,publicModelLabel,type AgentModelOverview,type ModelInformationSource,type ModelPriceMeter,type AgentProfileRow,type AgentRole,type PolicyMode,type ResourceRow,type SettingsSnapshot} from '../../../ui/webview/src/agent-settings-contract';
 type Method=NonNullable<MessageInitShape<typeof ApplicationRequestSchema>['method']>;
 type Response=ApplicationResponse['result'];
 export interface ReviewedAgentSettingsLaunch {executable:string;library:string;configRoot:string;roleWrites:boolean}
@@ -29,16 +29,31 @@ const transportFromWire=(v:AgentSettingsTransport)=>v===AgentSettingsTransport.N
 const wireEqual=(a:ChangeAgentSettingsRole,b:ChangeAgentSettingsRole)=>Buffer.from(toBinary(ChangeAgentSettingsRoleSchema,a)).equals(Buffer.from(toBinary(ChangeAgentSettingsRoleSchema,b)));
 const one=<T extends string>(value:string,choices:readonly T[]):value is T=>(choices as readonly string[]).includes(value);
 const publicThinking=(value:string)=>one(value,['none','off','minimal','low','medium','high','xhigh','max','auto','default','extra-high'] as const);
-const publicModel=(value:string)=>{
-  if(value.length>64||!/^[a-z0-9.-]+$/.test(value))return false;
-  const [family,...tokens]=value.split('-');
-  if(!one(family,['gpt','claude','gemini','deepseek','grok','qwen','mistral','llama','o1','o3','o4'] as const))return false;
-  return (tokens.length>0||one(family,['o1','o3','o4'] as const))&&tokens.every(t=>{
-    const version=t.replace(/^[vr]/,'');
-    return version.length>0&&version.length<=10&&version.split('.').every(p=>/^[0-9]{1,4}$/.test(p))||
-      one(t,['mini','nano','codex','pro','astra','preview','turbo','chat','latest','max','medium','low','high','sonnet','haiku','opus','flash','lite','thinking','reasoner','large','small','instruct'] as const);
-  });
+const modelSource=(v:AgentModelInformationSource|undefined):ModelInformationSource|undefined=>{
+  if(v===undefined)return undefined;
+  switch(v){case AgentModelInformationSource.ACP:return 'acp';case AgentModelInformationSource.CATALOG_REFERENCE:return 'catalog_reference';case AgentModelInformationSource.ACP_WITH_CATALOG_REFERENCE:return 'acp_with_catalog_reference';default:throw new RpcProblem('Invalid model information source')}
 };
+const modelMeter=(v:AgentModelPriceMeter):ModelPriceMeter=>{
+  switch(v){case AgentModelPriceMeter.INPUT:return 'input';case AgentModelPriceMeter.OUTPUT:return 'output';case AgentModelPriceMeter.CACHE_READ:return 'cache_read';case AgentModelPriceMeter.CACHE_WRITE:return 'cache_write';default:throw new RpcProblem('Invalid price meter')}
+};
+const readBasis=(v:AgentModelReadTokenBasis|undefined):'fresh'|'inclusive'|undefined=>{
+  if(v===undefined)return undefined;
+  switch(v){case AgentModelReadTokenBasis.FRESH:return 'fresh';case AgentModelReadTokenBasis.INCLUSIVE:return 'inclusive';default:throw new RpcProblem('Invalid read token basis')}
+};
+const numericModelValue=(v:bigint|undefined):number|undefined=>{
+  if(v===undefined)return undefined;demand(v>=0n&&v<=BigInt(Number.MAX_SAFE_INTEGER),'Invalid model numeric value');return Number(v);
+};
+function projectModelOverview(o:WireModelOverview):AgentModelOverview{
+  const value={model:o.model,contextWindow:numericModelValue(o.contextWindow),contextSource:modelSource(o.contextSource),
+    maxInputTokens:numericModelValue(o.maxInputTokens),maxInputSource:modelSource(o.maxInputSource),
+    maxOutputTokens:numericModelValue(o.maxOutputTokens),maxOutputSource:modelSource(o.maxOutputSource),source:modelSource(o.source),
+    capabilities:Object.fromEntries(Object.entries(o.capabilities)),capabilitySource:modelSource(o.capabilitySource),
+    acpPromptCapabilities:o.acpPromptCapabilities&&{text:o.acpPromptCapabilities.text,image:o.acpPromptCapabilities.image,audio:o.acpPromptCapabilities.audio,embeddedContext:o.acpPromptCapabilities.embeddedContext},
+    offerId:o.offerId&&{providerId:o.offerId.providerId,apiModelId:o.offerId.apiModelId},
+    priceInfo:o.priceInfo.map(p=>({meter:modelMeter(p.meter),rateMicrosPerMillionTokens:numericModelValue(p.rateMicrosPerMillionTokens),currency:p.currency,readBasis:readBasis(p.readBasis),
+      contextMinTokens:numericModelValue(p.contextMinTokens),contextMaxTokensExclusive:numericModelValue(p.contextMaxTokensExclusive),timeStartMinute:p.timeStartMinute,timeEndMinute:p.timeEndMinute,weekdayMask:p.weekdayMask,timezone:p.timezone,source:modelSource(p.source)}))};
+  demand(validAgentModelOverview(value),'Invalid exact model overview');return value;
+}
 export function settingsProjection(value:AgentSettingsProfiles,session:string,canReview:boolean,revision:number,locale:'zh-CN'|'en-US'):SettingsSnapshot{
   demand(value.settingsSession===session&&uuid(session)&&uuid(value.viewId)&&value.roleReviewAvailable===canReview&&value.profiles.length<=64&&Number.isSafeInteger(revision)&&revision>0,'Invalid native settings scope');
   const ids=new Set<string>(),profiles:AgentProfileRow[]=[];
@@ -47,7 +62,7 @@ export function settingsProjection(value:AgentSettingsProfiles,session:string,ca
     ids.add(p.id);
     const transport=transportFromWire(p.transport),edit=modeFromWire(p.edit),del=modeFromWire(p.delete),execute=modeFromWire(p.execute),external=modeFromWire(p.external);
     demand(transport&&edit&&del&&execute&&external&&Number.isSafeInteger(p.toolCount)&&p.toolCount>=0&&p.toolCount<=64&&(p.contextBudget===undefined||Number.isSafeInteger(p.contextBudget)&&p.contextBudget>0)&&(p.declaredProvider===undefined||['codex','antigravity','gemini','opencode'].includes(p.declaredProvider)),'Invalid actual agent settings');
-    demand((p.model===undefined||p.modelConfigured===true&&publicModel(p.model))&&(p.thinking===undefined||p.thinkingConfigured===true&&publicThinking(p.thinking)),'Invalid saved model display metadata');
+    demand((p.model===undefined||p.modelConfigured===true&&publicModelLabel(p.model))&&(p.thinking===undefined||p.thinkingConfigured===true&&publicThinking(p.thinking)),'Invalid saved model display metadata');
     const c=p.connection,pr=p.prompt,n=p.network;
     demand(!c||(one(c.kind,['managed','custom'] as const)&&one(c.workingDirectory,['temporary','configured'] as const)&&Number.isSafeInteger(c.timeoutSeconds)&&c.timeoutSeconds>=1&&c.timeoutSeconds<=3600&&Number.isSafeInteger(c.environmentRefCount)&&c.environmentRefCount>=0&&c.environmentRefCount<=32),'Invalid connection summary');
     demand(!pr||one(pr.template,['none','deep_read','review','evidence','methods','gaps','verify','synthesis','reproduce'] as const),'Invalid prompt summary');
@@ -59,7 +74,7 @@ export function settingsProjection(value:AgentSettingsProfiles,session:string,ca
     const network=n&&one(n.mode,['direct','system','explicit'] as const)&&one(n.source,['profile','agent_default','application_default','default'] as const)?{mode:n.mode,source:n.source}:undefined;
     // Pick only the explicit approved display projection; never spread raw
     // protobuf objects, unknown fields, runtime paths or provider metadata.
-    const details={modelConfigured:p.modelConfigured,thinkingConfigured:p.thinkingConfigured,connection,prompt,network};
+    const details={modelConfigured:p.modelConfigured,thinkingConfigured:p.thinkingConfigured,connection,prompt,network,modelOverview:p.modelOverview?projectModelOverview(p.modelOverview):undefined};
     profiles.push({id:p.id,revision:Number(p.revision),name:p.name,enabled:p.enabled,roles:p.roles.map(r=>roleFromWire(r)!),provider:p.declaredProvider,contextBudget:p.contextBudget,model:p.model,thinking:p.thinking,transport,toolCount:p.toolCount,policies:{edit,delete:del,execute,external},...details});
   }
   demand(value.globalResources.length<=16&&(value.globalResourcesAvailable||value.globalResources.length===0),'Invalid global resource summary');

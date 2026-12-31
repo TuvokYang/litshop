@@ -498,7 +498,7 @@ impl AgentWindow{
         for row in self.chat_filing.independent_rows.iter().filter(|r|r.is_independent()&&!self.conversations.contains_key(&r.id)){
             let id=row.id.clone();let label=header_label(row);
             rows=rows.child(div().id(SharedString::from(format!("independent-chat-{id}"))).tab_index(0).h(px(26.)).flex().items_center().gap_1().px_1().min_w_0().rounded_sm().cursor_pointer().hover(|s|s.bg(rgb(ds::HOVER)))
-                .child(ds::icon("chat",ds::MUTED,14.)).child(div().min_w_0().truncate().text_sm().child(label))
+                .child(ds::icon("chat",ds::MUTED,14.)).child(research_sidebar_title().min_w_0().truncate().text_sm().child(label))
                 .on_click(cx.listener(move|this,_,window,cx|{if this.conversation_navigation_enabled(){let r=this.open_independent_chat(&id,window,cx);this.report(r,cx);}})));
         }
         rows
@@ -511,7 +511,7 @@ impl AgentWindow{
         for record in self.chat_filing.rows.iter().filter(matches).skip(page*16).take(16){
             let key=record.id.clone();let label=header_label(record);
             rows=rows.child(div().id(SharedString::from(format!("archived-chat-{key}"))).tab_index(0).h(px(26.)).flex().items_center().gap_1().px_1().min_w_0().rounded_sm().cursor_pointer()
-                .hover(|s|s.bg(rgb(ds::HOVER))).child(ds::icon("chat",ds::MUTED,14.)).child(div().min_w_0().truncate().text_sm().child(label))
+                .hover(|s|s.bg(rgb(ds::HOVER))).child(ds::icon("chat",ds::MUTED,14.)).child(research_sidebar_title().min_w_0().truncate().text_sm().child(label))
                 .on_click(cx.listener(move|this,_,window,cx|{let r=this.open_catalog_chat(&key,window,cx);this.report(r,cx);})));
         }
         if count>16{rows=rows.child(div().flex().items_center()

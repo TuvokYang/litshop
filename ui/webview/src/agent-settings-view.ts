@@ -1,11 +1,11 @@
-import {agentRoles,settingsModules,decodeAgentSettings,matchSettingsIntent,type AgentSettingsHost,type SettingsSnapshot,type SettingsIntent,type SettingsCommand,type AgentProfileRow,type ResourceModule,type AgentRole,type PolicyOperation,type PolicyMode,type SettingsModule} from './agent-settings-contract.js';
+import {agentRoles,settingsModules,modelCapabilityKeys,decodeAgentSettings,matchSettingsIntent,type AgentSettingsHost,type SettingsSnapshot,type SettingsIntent,type SettingsCommand,type AgentProfileRow,type AgentModelOverview,type ModelInformationSource,type ModelCapabilityKey,type ModelPriceInfo,type ResourceModule,type AgentRole,type PolicyOperation,type PolicyMode,type SettingsModule} from './agent-settings-contract.js';
 
 type Lang='zh-CN'|'en-US';
 const profileTabs=['connection','capabilities','tools','prompt','advanced','network','logs'] as const;
 type ProfileTab=typeof profileTabs[number];
 const labels={
-  'zh-CN':{models:'模型配置',skills:'Skills',workflows:'Workflows',mcp:'MCP',rules:'Rules',profile:'模型配置',search:'搜索模型配置',noResults:'未找到配置',prompt:'提示',network:'网络',logs:'日志',roles:'角色',connection:'连接',provider:'提供者',installKind:'来源',capabilities:'能力',tools:'工具',advanced:'高级',policy:'权限',add:'添加',edit:'编辑',delete:'删除',global:'全局',workspace:'工作区',task:'任务',inside:'项目内',outside:'项目外',effective:'有效',applied:'已应用',available:'可用',unavailable:'不可用',unconfigured:'未配置',enabled:'启用',disabled:'禁用',hostBudget:'上下文预算',selected:'已选',preferred:'首选',review:'授权',mode:'审批',model:'模型',thinking:'思考',transport:'协议',configured:'已配置',managed:'托管',custom:'自定义',timeout:'超时',cwd:'工作目录',temporary:'临时',env:'环境变量引用',persistentAuth:'持久认证',isolationRequired:'要求隔离',isolationAvailable:'可用隔离',template:'科研模板',customPrompt:'自定义提示',none:'无',networkMode:'代理模式',networkSource:'配置来源'},
-  'en-US':{models:'Model settings',skills:'Skills',workflows:'Workflows',mcp:'MCP',rules:'Rules',profile:'Model settings',search:'Search model settings',noResults:'No matching profiles',prompt:'Prompt',network:'Network',logs:'Logs',roles:'Roles',connection:'Connection',provider:'Provider',installKind:'Source',capabilities:'Capabilities',tools:'Tools',advanced:'Advanced',policy:'Permissions',add:'Add',edit:'Edit',delete:'Delete',global:'Global',workspace:'Workspace',task:'Task',inside:'Inside',outside:'Outside',effective:'Effective',applied:'Applied',available:'Available',unavailable:'Unavailable',unconfigured:'Not configured',enabled:'Enabled',disabled:'Disabled',hostBudget:'Context budget',selected:'Selected',preferred:'Preferred',review:'Review',mode:'Approval',model:'Model',thinking:'Thinking',transport:'Transport',configured:'Configured',managed:'Managed',custom:'Custom',timeout:'Timeout',cwd:'Working directory',temporary:'Temporary',env:'Environment references',persistentAuth:'Persistent auth',isolationRequired:'Isolation required',isolationAvailable:'Isolation available',template:'Research template',customPrompt:'Custom prompt',none:'None',networkMode:'Proxy mode',networkSource:'Configuration source'},
+  'zh-CN':{models:'模型配置',skills:'Skills',workflows:'Workflows',mcp:'MCP',rules:'Rules',profile:'模型配置',search:'搜索模型配置',noResults:'未找到配置',prompt:'提示',network:'网络',logs:'日志',roles:'角色',connection:'连接',provider:'Agent 类型',installKind:'来源',capabilities:'能力',tools:'工具',advanced:'高级',policy:'权限',add:'添加',edit:'编辑',delete:'删除',global:'全局',workspace:'工作区',task:'任务',inside:'项目内',outside:'项目外',effective:'有效',applied:'已应用',available:'可用',unavailable:'不可用',unconfigured:'未配置',enabled:'启用',disabled:'禁用',hostBudget:'宿主预算（估算）',selected:'已选',preferred:'首选',review:'授权',mode:'审批',model:'模型',thinking:'思考',transport:'协议',configured:'已配置',managed:'托管',custom:'自定义',timeout:'超时',cwd:'工作目录',temporary:'临时',env:'环境变量引用',persistentAuth:'持久认证',isolationRequired:'要求隔离',isolationAvailable:'可用隔离',template:'科研模板',customPrompt:'自定义提示',none:'无',networkMode:'代理模式',networkSource:'配置来源'},
+  'en-US':{models:'Model settings',skills:'Skills',workflows:'Workflows',mcp:'MCP',rules:'Rules',profile:'Model settings',search:'Search model settings',noResults:'No matching profiles',prompt:'Prompt',network:'Network',logs:'Logs',roles:'Roles',connection:'Connection',provider:'Agent type',installKind:'Source',capabilities:'Capabilities',tools:'Tools',advanced:'Advanced',policy:'Permissions',add:'Add',edit:'Edit',delete:'Delete',global:'Global',workspace:'Workspace',task:'Task',inside:'Inside',outside:'Outside',effective:'Effective',applied:'Applied',available:'Available',unavailable:'Unavailable',unconfigured:'Not configured',enabled:'Enabled',disabled:'Disabled',hostBudget:'Host budget (estimate)',selected:'Selected',preferred:'Preferred',review:'Review',mode:'Approval',model:'Model',thinking:'Thinking',transport:'Transport',configured:'Configured',managed:'Managed',custom:'Custom',timeout:'Timeout',cwd:'Working directory',temporary:'Temporary',env:'Environment references',persistentAuth:'Persistent auth',isolationRequired:'Isolation required',isolationAvailable:'Isolation available',template:'Research template',customPrompt:'Custom prompt',none:'None',networkMode:'Proxy mode',networkSource:'Configuration source'},
 } as const;
 const templateNames={ 'zh-CN':{none:'无',deep_read:'精读',review:'综述',evidence:'证据',methods:'方法',gaps:'研究缺口',verify:'验证',synthesis:'综合',reproduce:'复现'},'en-US':{none:'None',deep_read:'Deep read',review:'Review',evidence:'Evidence',methods:'Methods',gaps:'Research gaps',verify:'Verify',synthesis:'Synthesis',reproduce:'Reproduce'}} as const;
 const networkNames={'zh-CN':{direct:'直连',system:'系统',explicit:'指定',profile:'模型配置',agent_default:'Agent 默认',application_default:'应用默认',default:'默认'},'en-US':{direct:'Direct',system:'System',explicit:'Explicit',profile:'Profile',agent_default:'Agent default',application_default:'Application default',default:'Default'}} as const;
@@ -16,6 +16,91 @@ function el<K extends keyof HTMLElementTagNameMap>(name:K,cls='',text?:string):H
 function btn(text:string,fn:()=>void,disabled=false):HTMLButtonElement{const b=el('button','agent-settings-button',text);b.type='button';b.disabled=disabled;b.addEventListener('click',fn);return b;}
 const compact=(n:number)=>n>=1000000000?(n/1e9).toFixed(2)+'B':n>=1000000?(n/1e6).toFixed(2)+'M':n>=1000?(n/1e3).toFixed(2)+'k':String(n);
 function metric(label:string,value:string){const row=el('div','agent-setting-metric');row.append(el('span','',label),el('span','',value));return row}
+const overviewLabels={
+  'zh-CN':{context:'上下文',maxInput:'最大输入',maxOutput:'最大输出',acp:'ACP 报告',catalog_reference:'目录参考',acp_with_catalog_reference:'ACP / 目录参考',reference:'参考',intrinsic:'模型能力',channels:'ACP 输入通道',yes:'支持',no:'不支持',text:'文本',image:'图像',audio:'音频',embedded:'资源',pricing:'价格参考',fresh:'非缓存输入',inclusive:'含缓存输入',input:'输入',output:'输出',cache_read:'缓存读取',cache_write:'缓存写入',hostNote:'保守估算：报告占用 + 待发送 UTF-8 字节；不是模型 token 限制。'},
+  'en-US':{context:'Context window',maxInput:'Max input',maxOutput:'Max output',acp:'ACP reported',catalog_reference:'Catalog reference',acp_with_catalog_reference:'ACP / Catalog reference',reference:'Ref',intrinsic:'Model capabilities',channels:'ACP input channels',yes:'Supported',no:'Unsupported',text:'Text',image:'Image',audio:'Audio',embedded:'Resource',pricing:'Price reference',fresh:'Fresh input',inclusive:'Inclusive input',input:'Input',output:'Output',cache_read:'Cache read',cache_write:'Cache write',hostNote:'Conservative estimate: reported usage plus pending UTF-8 bytes; not a model token limit.'},
+} as const;
+const capabilityNames:Record<Lang,Record<ModelCapabilityKey,string>>={
+ 'zh-CN':{text_input:'文本输入',text_output:'文本输出',image_input:'图像输入',image_output:'图像输出',audio_input:'音频输入',audio_output:'音频输出',video_input:'视频输入',pdf_input:'PDF 输入',tool_calling:'工具调用',structured_output:'结构化输出',reasoning:'推理',prompt_cache:'提示缓存',streaming:'流式输出',web_fetch:'网页获取',web_search:'网页搜索',asr:'语音识别',tts:'语音合成',code_execution:'代码执行',realtime:'实时交互',parallel_tool_calling:'并行工具调用',cache_read:'缓存读取',cache_write:'缓存写入',embedding:'向量嵌入',rerank:'重排',video_output:'视频输出',pdf_output:'PDF 输出'},
+ 'en-US':{text_input:'Text input',text_output:'Text output',image_input:'Image input',image_output:'Image output',audio_input:'Audio input',audio_output:'Audio output',video_input:'Video input',pdf_input:'PDF input',tool_calling:'Tool calling',structured_output:'Structured output',reasoning:'Reasoning',prompt_cache:'Prompt cache',streaming:'Streaming',web_fetch:'Web fetch',web_search:'Web search',asr:'Speech recognition',tts:'Speech synthesis',code_execution:'Code execution',realtime:'Realtime',parallel_tool_calling:'Parallel tool calling',cache_read:'Cache read',cache_write:'Cache write',embedding:'Embedding',rerank:'Rerank',video_output:'Video output',pdf_output:'PDF output'}
+};
+const shortCapabilityNames:Record<Lang,Partial<Record<ModelCapabilityKey,string>>>={
+ 'zh-CN':{image_input:'图像',image_output:'图像输出',audio_input:'音频',audio_output:'音频输出',video_input:'视频',pdf_input:'PDF',tool_calling:'工具',structured_output:'结构化',reasoning:'推理',prompt_cache:'缓存',streaming:'流式',web_fetch:'网页获取',web_search:'搜索',asr:'ASR',tts:'TTS',code_execution:'代码执行',realtime:'实时',parallel_tool_calling:'并行工具',cache_read:'缓存读取',cache_write:'缓存写入',embedding:'向量',rerank:'重排',video_output:'视频输出',pdf_output:'PDF 输出'},
+ 'en-US':{image_input:'Image',image_output:'Image out',audio_input:'Audio',audio_output:'Audio out',video_input:'Video',pdf_input:'PDF',tool_calling:'Tools',structured_output:'Structured',reasoning:'Reasoning',prompt_cache:'Cache',streaming:'Stream',web_fetch:'Web fetch',web_search:'Search',asr:'ASR',tts:'TTS',code_execution:'Code exec',realtime:'Realtime',parallel_tool_calling:'Parallel tools',cache_read:'Cache read',cache_write:'Cache write',embedding:'Embed',rerank:'Rerank',video_output:'Video out',pdf_output:'PDF out'}
+};
+function sourcedMetric(label:string,value:string,lang:Lang,source?:ModelInformationSource){
+  const row=el('div','agent-setting-metric'),end=el('div','agent-setting-sourced-value');end.append(el('span','',value));
+  if(source)end.append(el('small','agent-model-source',overviewLabels[lang][source]));row.append(el('span','',label),end);return row;
+}
+/** Explicit ACP channel evidence overrides the equivalent intrinsic reference
+ * in the condensed list. Other catalog positives remain visibly reference
+ * only. Missing/false never turns into a positive badge. */
+function modelBadges(o:AgentModelOverview,lang:Lang):HTMLElement[]{
+  const labels=overviewLabels[lang],nodes:HTMLElement[]=[];
+  const acp=o.acpPromptCapabilities;
+  const bySource={acp:[] as string[],catalog_reference:[] as string[]};
+  if(acp?.image)bySource.acp.push(labels.image);
+  if(acp?.audio)bySource.acp.push(labels.audio);
+  if(acp?.embeddedContext)bySource.acp.push(labels.embedded);
+  for(const key of modelCapabilityKeys){
+    const name=shortCapabilityNames[lang][key];if(!name||o.capabilities[key]!==true)continue;
+    if(acp&&(key==='image_input'||key==='audio_input'||key==='pdf_input'&&!acp.embeddedContext))continue;
+    bySource.catalog_reference.push(name);
+  }
+  for(const source of ['acp','catalog_reference'] as const){
+    if(!bySource[source].length)continue;
+    const group=el('div','agent-model-badge-group');
+    group.title=labels[source];group.setAttribute('aria-label',labels[source]);
+    group.append(el('small','agent-model-source',source==='acp'?'ACP':labels.reference));
+    const names=bySource[source];
+    for(const text of names.slice(0,6)){const b=el('span','agent-cap-tag agent-model-capability',text);b.title=labels[source];group.append(b)}
+    if(names.length>6){const more=el('span','agent-cap-tag agent-model-capability','+'+(names.length-6));more.title=labels[source]+': '+names.slice(6).join(' · ');more.setAttribute('aria-label',more.title);group.append(more)}
+    nodes.push(group);
+  }
+  return nodes;
+}
+function priceValue(p:ModelPriceInfo){
+  if(p.rateMicrosPerMillionTokens===undefined||p.currency===undefined)return undefined;
+  // Catalog micro-currency units are exact; don't round a nonzero price
+  // to zero. This is a rate, not a balance, invoice or current charge.
+  const whole=Math.floor(p.rateMicrosPerMillionTokens/1_000_000);
+  const fraction=String(p.rateMicrosPerMillionTokens%1_000_000).padStart(6,'0').replace(/0+$/,'').padEnd(2,'0');
+  const number=whole+'.'+fraction;
+  const symbol=p.currency==='CNY'?'¥':p.currency==='USD'?'$':p.currency+' ';
+  return symbol+number+' / 1M tokens';
+}
+function priceConditions(p:ModelPriceInfo,lang:Lang){
+  const fragments:string[]=[];if(p.readBasis)fragments.push(overviewLabels[lang][p.readBasis]);
+  if(p.contextMinTokens!==undefined||p.contextMaxTokensExclusive!==undefined)fragments.push((lang==='zh-CN'?'上下文 ':'Context ')+(p.contextMinTokens===undefined?'…':compact(p.contextMinTokens))+'–'+(p.contextMaxTokensExclusive===undefined?'…':'<'+compact(p.contextMaxTokensExclusive)));
+  const minute=(v:number)=>String(Math.floor(v/60)).padStart(2,'0')+':'+String(v%60).padStart(2,'0');
+  if(p.timeStartMinute!==undefined&&p.timeEndMinute!==undefined)fragments.push(minute(p.timeStartMinute)+'–'+minute(p.timeEndMinute)+(p.timezone?' '+p.timezone:''));
+  if(p.weekdayMask!==undefined){const days=lang==='zh-CN'?['一','二','三','四','五','六','日']:['Mon','Tue','Wed','Thu','Fri','Sat','Sun'];fragments.push(days.filter((_,i)=>!!(p.weekdayMask!&(1<<i))).join('/'));}
+  return fragments.join(' · ');
+}
+function modelOverviewRows(o:AgentModelOverview,lang:Lang):HTMLElement[]{
+  const label=overviewLabels[lang],rows:HTMLElement[]=[];
+  if(o.model)rows.push(sourcedMetric(labels[lang].model,o.model,lang,o.source));
+  for(const [key,value,source] of [[label.context,o.contextWindow,o.contextSource],[label.maxInput,o.maxInputTokens,o.maxInputSource],[label.maxOutput,o.maxOutputTokens,o.maxOutputSource]] as const){
+    if(value!==undefined&&source)rows.push(sourcedMetric(key,compact(value)+' tokens',lang,source));
+  }
+  const known=modelCapabilityKeys.filter(k=>o.capabilities[k]!==undefined);
+  if(known.length&&o.capabilitySource){
+    rows.push(el('div','agent-setting-label',label.intrinsic+' · '+label[o.capabilitySource]));
+    for(const key of known)rows.push(metric(capabilityNames[lang][key],o.capabilities[key]?label.yes:label.no));
+  }
+  if(o.acpPromptCapabilities){
+    rows.push(el('div','agent-setting-label',label.channels+' · '+label.acp));
+    for(const [key,value] of [[label.text,o.acpPromptCapabilities.text],[label.image,o.acpPromptCapabilities.image],[label.audio,o.acpPromptCapabilities.audio],[label.embedded,o.acpPromptCapabilities.embeddedContext]] as const)rows.push(metric(key,value?label.yes:label.no));
+  }
+  // Prices are never merged from an arbitrary provider's similarly named
+  // model. Only an exact reviewed offer with a known rate can display.
+  const prices=o.offerId?o.priceInfo.filter(p=>priceValue(p)!==undefined):[];
+  if(prices.length){
+    rows.push(el('div','agent-setting-label',label.pricing+' · '+label.catalog_reference));
+    for(const p of prices){const info=priceConditions(p,lang);const row=metric(label[p.meter],priceValue(p)!);if(info)row.title=info;rows.push(row);if(info)rows.push(el('small','agent-settings-muted agent-price-condition',info));}
+  }
+  return rows;
+}
 function checkbox(name:string,value:boolean,editable:boolean,onChange:()=>void){const input=el('input');input.type='checkbox';input.checked=value;input.disabled=!editable;input.setAttribute('aria-label',name);input.addEventListener('click',e=>{e.preventDefault();onChange()});return input}
 function section(title:string,children:Node[]):HTMLDetailsElement {const d=el('details','agent-settings-section');d.append(el('summary','',title),...children);return d;}
 
@@ -64,10 +149,11 @@ export class AgentSettingsView {
     left.append(el('div','agent-profile-name',p.name));
     const roleLine=el('div','agent-profile-roles');for(const role of p.roles)roleLine.append(el('span','agent-role-tag',roleNames[lang][role]));
     if(roleLine.children.length)left.append(roleLine);
-    const parts=[p.provider,p.model??(p.modelConfigured?t.model+': '+t.configured:undefined),p.thinking!==undefined?t.thinking+': '+p.thinking:p.thinkingConfigured?t.thinking+': '+t.configured:undefined].filter(Boolean);
+    const parts=[p.provider,p.modelOverview?.model??p.model??(p.modelConfigured?t.model+': '+t.configured:undefined),p.thinking!==undefined?t.thinking+': '+p.thinking:p.thinkingConfigured?t.thinking+': '+t.configured:undefined].filter(Boolean);
     if(parts.length)left.append(el('small','agent-profile-subtitle',parts.join(' · ')));
     const right=el('div','agent-profile-tags');
-    for(const badge of p.capabilities??[])right.append(el('span','agent-cap-tag',badge));
+    for(const badge of p.capabilities??[])if(!(badge==='ACP'&&p.modelOverview?.acpPromptCapabilities))right.append(el('span','agent-cap-tag',badge));
+    if(p.modelOverview)right.append(...modelBadges(p.modelOverview,lang));
     if(!p.enabled)right.append(el('span','agent-cap-tag muted',t.disabled));
     summary.append(left,right);d.append(summary);
     const content=el('div','agent-profile-details');
@@ -88,7 +174,10 @@ export class AgentSettingsView {
           rows.push(el('div','agent-setting-label',t.roles),roles);break;
         }
         case 'capabilities':
-          if(p.model||p.modelConfigured)rows.push(metric(t.model,p.model??t.configured));if(p.thinking||p.thinkingConfigured)rows.push(metric(t.thinking,p.thinking??t.configured));if(p.contextBudget!==undefined)rows.push(metric(t.hostBudget,compact(p.contextBudget)));
+          if(!p.modelOverview?.model&&(p.model||p.modelConfigured))rows.push(metric(t.model,p.model??t.configured));
+          if(p.thinking||p.thinkingConfigured)rows.push(metric(t.thinking,p.thinking??t.configured));
+          if(p.contextBudget!==undefined){const budget=metric(t.hostBudget,compact(p.contextBudget));budget.title=overviewLabels[lang].hostNote;rows.push(budget);}
+          if(p.modelOverview)rows.push(...modelOverviewRows(p.modelOverview,lang));
           for(const badge of p.capabilities??[])rows.push(metric(badge,t.available));break;
         case 'tools':if(p.toolCount!==undefined)rows.push(metric(t.tools,String(p.toolCount)));break;
         case 'prompt':if(p.prompt)rows.push(metric(t.template,templateNames[lang][p.prompt.template]),metric(t.customPrompt,p.prompt.customConfigured?t.configured:t.unconfigured));break;
@@ -224,7 +313,7 @@ export class AgentSettingsView {
       if(s?.capabilities.addProfile){
         const add=btn('',()=>this.request({kind:'add_profile'}),this.busy);
         add.classList.add('agent-settings-add');add.setAttribute('aria-label',t.add);add.title=t.add;
-        const icon=el('img','agent-settings-icon');icon.src=new URL('icons/add.svg',import.meta.url).href;icon.alt='';icon.setAttribute('aria-hidden','true');add.append(icon);
+        const icon=el('img','agent-settings-icon');icon.src=new URL('icons/model-add.svg',import.meta.url).href;icon.alt='';icon.setAttribute('aria-hidden','true');add.append(icon);
         // A normal last model row. It scrolls with its profiles, with no
         // fixed/sticky footer or artificial spacer when a list is short.
         list.append(add);

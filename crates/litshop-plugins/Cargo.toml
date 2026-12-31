@@ -6,6 +6,7 @@ edition = "2021"
 description = "First-party citation and ACP services for litshop"
 
 [dependencies]
+litshop-model-catalog = { path = "../litshop-model-catalog" }
 litshop-path-policy = { path = "../litshop-path-policy" }
 anyhow = "1"
 serde = { version = "1", features = ["derive"] }

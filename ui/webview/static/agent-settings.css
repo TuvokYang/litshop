@@ -12,6 +12,8 @@
   --agent-selected:var(--vscode-list-activeSelectionBackground,rgba(128,128,128,.18));
   --agent-muted:var(--vscode-descriptionForeground,#818181);
   --agent-control:var(--vscode-button-secondaryBackground,rgba(128,128,128,.12));
+  --agent-profile-background:rgba(128,128,128,.075);
+  --agent-profile-gap:4px;
 }
 .agent-settings-surface:lang(zh-CN){font-family:var(--agent-cjk-font)}
 .agent-settings-surface .agent-settings-mono{font-family:var(--agent-mono-font)}
@@ -33,7 +35,7 @@
 .agent-settings-add{display:grid;place-items:center;background:transparent;width:100%;height:var(--agent-control-height);min-height:var(--agent-control-height);padding:0;border:0;box-sizing:border-box;border-radius:4px;scroll-snap-align:start}
 .agent-settings-add .agent-settings-icon{width:20px;height:20px}
 .agent-settings-list[data-module="models"]{scroll-snap-type:y proximity;box-sizing:border-box;padding-bottom:var(--agent-list-tail,0px)}
-.agent-profile-row{min-width:0;scroll-snap-align:start}
+.agent-profile-row{min-width:0;scroll-snap-align:start;background:var(--agent-profile-background);border:0;border-radius:5px;margin-bottom:var(--agent-profile-gap)}
 .agent-settings-list[data-module="models"]>.agent-settings-section,
 .agent-settings-list[data-module="models"]>.agent-review-card{scroll-snap-align:start}
 /* Keep full layout/scroll height and keyboard focusability. No partial
@@ -52,6 +54,11 @@
 .agent-profile-tags{justify-content:flex-end;max-width:40%;flex:0 1 auto;transform:translateY(1px)}
 .agent-role-tag{font-size:.86em;line-height:16px;color:var(--agent-muted);white-space:nowrap}
 .agent-cap-tag{display:flex;align-items:center;font-size:.86em;line-height:16px;font-family:var(--agent-mono-font);overflow-wrap:anywhere;max-width:100%;min-height:18px;box-sizing:border-box;color:var(--agent-muted);padding:0 4px;border:1px solid var(--agent-border);border-radius:3px}
+.agent-model-badge-group{display:flex;align-items:center;justify-content:flex-end;gap:4px;flex-wrap:wrap;min-width:0}
+.agent-model-source{font-size:.84em;color:var(--agent-muted);line-height:16px;white-space:nowrap}
+.agent-model-capability{font-family:inherit}
+.agent-setting-sourced-value{display:flex;align-items:center;justify-content:flex-end;flex-wrap:wrap;gap:6px;min-width:0}
+.agent-price-condition{display:block;text-align:end;overflow-wrap:anywhere}
 .agent-profile-details{margin-inline-start:12px;padding:0 4px 8px;min-width:0}
 .agent-profile-tabs{display:flex;align-items:center;gap:3px;flex-wrap:wrap;border-bottom:1px solid var(--agent-border);padding:3px 0}
 .agent-profile-tabs .agent-profile-tab{padding:3px 8px;border:0;background:none;min-height:26px;white-space:nowrap;font-size:.93em}
