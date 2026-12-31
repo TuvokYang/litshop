@@ -75,7 +75,7 @@ impl Render for QuestionDialog{fn render(&mut self,_:&mut Window,cx:&mut Context
         .child(if enabled{button("lifecycle-answer",i18n::action(if self.recovery.is_some(){"lifecycle.recovery.record"}else{"lifecycle.answer"})).on_click(cx.listener(move|this,_,window,cx|{let text=this.answer.read(cx).value().to_string();let answer=if !text.trim().is_empty(){Some(OwnerAnswer::Text{text})}else{this.selected.clone().map(|id|OwnerAnswer::Option{id})};this.decide(answer,window,cx);}))}else{button("lifecycle-answer",i18n::action(if self.recovery.is_some(){"lifecycle.recovery.record"}else{"lifecycle.answer"})).opacity(0.45)}))
 }}
 impl AgentWindow{
-    fn lifecycle_question_current(&self,binding:&LifecycleBinding)->bool{
+    pub(super) fn lifecycle_question_current(&self,binding:&LifecycleBinding)->bool{
         if binding.task.is_some(){return self.scheduler_ui.active_lifecycle_binding(binding);}
         self.active==binding.conversation&&self.conversations.get(&binding.conversation).and_then(|c|c.research_lease.as_ref()).and_then(|l|l.lifecycle()).is_some_and(|l|l.is_live()&&l.current_binding().is_ok_and(|b|b==*binding))
     }
@@ -101,8 +101,13 @@ impl AgentWindow{
 
 }
 
-pub(super) struct LifecycleLaunch{pub extensions:Option<litshop_research::study_extensions::FrozenExtensions>,pub binding:LifecycleBinding,pub mode:ResearchMode,pub prompt:String,pub custom_prompt:Option<String>,pub filing:project_review::ProjectBinding,pub filing_review:litshop_research::study_tools::StudyToolReview}
-pub(super) fn definitions()->Vec<serde_json::Value>{let mut names=lifecycle_wire::TOOLS.to_vec();names.sort_unstable();names.into_iter().filter_map(lifecycle_wire::definition).collect()}
+pub(super) struct LifecycleLaunch{pub secret_requests:bool,pub extensions:Option<litshop_research::study_extensions::FrozenExtensions>,pub binding:LifecycleBinding,pub mode:ResearchMode,pub prompt:String,pub custom_prompt:Option<String>,pub filing:project_review::ProjectBinding,pub filing_review:litshop_research::study_tools::StudyToolReview}
+pub(super) fn definitions_with_secret(secret:bool)->Vec<serde_json::Value>{
+    let mut definitions=lifecycle_wire::TOOLS.iter().filter_map(|n|lifecycle_wire::definition(n)).collect::<Vec<_>>();
+    if secret{definitions.push(litshop_plugins::execution_secret_wire::definition());}
+    definitions.sort_by(|a,b|a["name"].as_str().cmp(&b["name"].as_str()));definitions
+}
+
 
 fn receipt_rows(snapshot:LifecycleSnapshot)->Vec<String>{
     // History presents the same human-readable content as a live report.

@@ -126,7 +126,7 @@ impl AcpNativeTools {
         // Old literature-only callers retain their exact behavior. Workspace
         // calls must explicitly pass the current turn guard into the typed
         // dispatcher (in particular after a blocking owner approval).
-        ensure!(!definitions.iter().any(|d|d["name"].as_str().is_some_and(|n|crate::ptc_wire::is_name(n)||crate::workspace_wire::is_workspace_tool(n)||crate::public_search_wire::is_public_search_tool(n)||crate::external_tool_wire::is_external_tool(n)||crate::todo_wire::is_todo_tool(n)||crate::reference_wire::is_reference_tool(n)||crate::acquisition_wire::is_tool(n)||crate::lifecycle_wire::is_tool(n))),
+        ensure!(!definitions.iter().any(|d|d["name"].as_str().is_some_and(|n|crate::ptc_wire::is_name(n)||crate::workspace_wire::is_workspace_tool(n)||crate::public_search_wire::is_public_search_tool(n)||crate::external_tool_wire::is_external_tool(n)||crate::todo_wire::is_todo_tool(n)||crate::reference_wire::is_reference_tool(n)||crate::acquisition_wire::is_tool(n)||n==crate::execution_secret_wire::TOOL||crate::lifecycle_wire::is_tool(n))),
             "Workspace, external and TODO tools require the guarded native dispatcher");
         Self::new_guarded(definitions,move |name,args,_guard|dispatch(name,args))
     }
@@ -1085,6 +1085,7 @@ impl AcpClient {
                 if crate::external_tool_wire::is_external_tool(name){crate::external_tool_wire::validate(name,args).map_err(|_|native_research_denied())?;}
                 if crate::todo_wire::is_todo_tool(name){crate::todo_wire::parse(name,args).map_err(|_|native_research_denied())?;}
                 if crate::acquisition_wire::is_tool(name){crate::acquisition_wire::parse(name,args).map_err(|_|native_research_denied())?;}
+                if name==crate::execution_secret_wire::TOOL{crate::execution_secret_wire::parse(args).map_err(|_|native_research_denied())?;}
                 if crate::reference_wire::is_reference_tool(name){crate::reference_wire::parse(name,args).map_err(|_|native_research_denied())?;}
                 if crate::lifecycle_wire::is_tool(name){crate::lifecycle_wire::parse(name,args).map_err(|_|native_research_denied())?;}
                 // This callback may be checked inside the provider's exact

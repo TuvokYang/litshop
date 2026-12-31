@@ -287,6 +287,14 @@ impl StudyAttemptReview {
         self.prompt=lifecycle_prompt(self.prompt,Some(&lifecycle))?;
         self.lifecycle=Some(lifecycle);Ok(self)
     }
+    /// An actual application owner secure-input callback may be included in
+    /// the exact scheduled lifecycle review. This does not grant execution.
+    pub fn with_execution_secret_request(mut self)->Result<Self>{
+        let control=self.lifecycle.as_mut().context("Reviewed lifecycle required")?;
+        ensure!(!control.definitions.iter().any(|d|d["name"]==litshop_plugins::execution_secret_wire::TOOL),"Secret request already reviewed");
+        control.definitions.push(litshop_plugins::execution_secret_wire::definition());
+        control.definitions.sort_by(|a,b|a["name"].as_str().cmp(&b["name"].as_str()));Ok(self)
+    }
     /// Explicit native same-attempt descriptor review, not the independent
     /// summary worker. The previously committed permanent title is pinned
     /// again against the sole journal at actual approval.

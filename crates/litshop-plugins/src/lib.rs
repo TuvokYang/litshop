@@ -23,6 +23,7 @@ pub use workspace_wire::validate_workspace_relative_path;
 pub mod todo_wire;
 pub mod reference_wire;
 pub mod acquisition_wire;
+pub mod execution_secret_wire;
 pub mod lifecycle_wire;
 pub mod evidence_wire;
 pub mod evidence_receipt_wire;

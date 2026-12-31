@@ -23,9 +23,14 @@ pub struct LifecycleSnapshot{pub binding:LifecycleBinding,pub events:Vec<Lifecyc
 /// This review is host-only; the owner result is returned to the same call.
 #[derive(Clone,Debug)]
 pub struct QuestionReview{pub binding:LifecycleBinding,pub review_id:String,pub request:QuestionRequest,pub deadline:Instant}
+#[derive(Clone,Debug)]
+pub struct SecretRequestReview{
+    pub binding:LifecycleBinding,pub review_id:String,pub request:litshop_plugins::execution_secret_wire::Request,pub deadline:Instant,
+}
+type SecretReviewer=dyn Fn(SecretRequestReview,&dyn Fn()->bool)->Result<Option<litshop_plugins::execution_secret_wire::Receipt>>+Send+Sync;
 type Reviewer=dyn Fn(QuestionReview,&dyn Fn()->bool)->Result<Option<OwnerAnswer>>+Send+Sync;
-struct State{journal:Option<crate::lifecycle_archive::AttemptJournal>,binding:LifecycleBinding,archived:Vec<LifecycleSnapshot>,events:Vec<LifecycleEvent>,completion:Option<CompletionReport>,pending:Option<String>,last_phase:bool}
-struct Shared{descriptor_title:Option<Option<String>>,archive:Option<crate::lifecycle_archive::LifecycleArchive>,binding:LifecycleBinding,names:Vec<String>,definitions:Vec<Value>,revoked:AtomicBool,dispatch:Mutex<()>,state:Mutex<State>,review:Arc<Reviewer>}
+struct State{journal:Option<crate::lifecycle_archive::AttemptJournal>,binding:LifecycleBinding,archived:Vec<LifecycleSnapshot>,events:Vec<LifecycleEvent>,completion:Option<CompletionReport>,pending:Option<String>,last_phase:bool,secret_calls:u8}
+struct Shared{descriptor_title:Option<Option<String>>,archive:Option<crate::lifecycle_archive::LifecycleArchive>,binding:LifecycleBinding,names:Vec<String>,definitions:Vec<Value>,revoked:AtomicBool,dispatch:Mutex<()>,state:Mutex<State>,review:Arc<Reviewer>,secret_review:Option<Arc<SecretReviewer>>}
 #[derive(Clone)]
 pub struct LifecycleLease(Arc<Shared>);
 impl LifecycleLease{
@@ -49,7 +54,19 @@ impl LifecycleLease{
         ensure!(names.contains(lifecycle_wire::TASK_DESCRIPTOR)==descriptor_title.is_some()&&(descriptor_title.is_none()||binding.task.is_some()),"Task descriptor requires explicit scheduled attempt review");
         let definitions=names.iter().map(|n|lifecycle_wire::definition(n).expect("known tool")).collect();
         let journal=archive.as_ref().map(|a|a.begin(binding.clone())).transpose()?;
-        Ok(Self(Arc::new(Shared{descriptor_title,archive,binding:binding.clone(),names:names.iter().cloned().collect(),definitions,revoked:AtomicBool::new(false),dispatch:Mutex::new(()),state:Mutex::new(State{journal,binding,archived:Vec::new(),events:Vec::new(),completion:None,pending:None,last_phase:false}),review:Arc::new(reviewer)})))
+        Ok(Self(Arc::new(Shared{descriptor_title,archive,binding:binding.clone(),names:names.iter().cloned().collect(),definitions,revoked:AtomicBool::new(false),dispatch:Mutex::new(()),state:Mutex::new(State{journal,binding,archived:Vec::new(),events:Vec::new(),completion:None,pending:None,last_phase:false,secret_calls:0}),review:Arc::new(reviewer),secret_review:None})))
+    }
+    /// Attach the owner-only modal callback to an already selected project
+    /// attempt before sharing the lease. Requesting or storing a secret is
+    /// never an execution or network authorization.
+    pub fn with_secret_requests(mut self,reviewer:impl Fn(SecretRequestReview,&dyn Fn()->bool)->Result<Option<litshop_plugins::execution_secret_wire::Receipt>>+Send+Sync+'static)->Result<Self>{
+        let shared=Arc::get_mut(&mut self.0).ok_or_else(native_research_denied)?;
+        ensure!(shared.binding.project.is_some()&&shared.secret_review.is_none(),"Project-scoped secret request unavailable");
+        shared.secret_review=Some(Arc::new(reviewer));
+        shared.names.push(litshop_plugins::execution_secret_wire::TOOL.into());shared.names.sort();
+        shared.definitions.push(litshop_plugins::execution_secret_wire::definition());
+        shared.definitions.sort_by(|a,b|a["name"].as_str().cmp(&b["name"].as_str()));
+        Ok(self)
     }
     pub fn binding(&self)->&LifecycleBinding{&self.0.binding}
     pub fn current_binding(&self)->Result<LifecycleBinding>{Ok(self.0.state.lock().map_err(|_|native_research_denied())?.binding.clone())}
@@ -72,7 +89,7 @@ impl LifecycleLease{
         let mut next=s.binding.clone();next.attempt=new_attempt;
         ensure!(self.is_live()&&s.binding.task.is_none()&&s.completion.is_some()&&s.pending.is_none()&&next.valid()&&next!=s.binding&&s.archived.len()<128&&!s.archived.iter().any(|a|a.binding==next),"attempt renewal denied");
         let journal=self.0.archive.as_ref().map(|a|a.begin(next.clone())).transpose()?;
-        let snapshot=LifecycleSnapshot{binding:s.binding.clone(),events:std::mem::take(&mut s.events),completion:s.completion.take(),pending_question:None,revoked:false};s.archived.push(snapshot);s.binding=next;s.journal=journal;s.last_phase=false;Ok(())
+        let snapshot=LifecycleSnapshot{binding:s.binding.clone(),events:std::mem::take(&mut s.events),completion:s.completion.take(),pending_question:None,revoked:false};s.archived.push(snapshot);s.binding=next;s.journal=journal;s.last_phase=false;s.secret_calls=0;Ok(())
     }
     /// Interrupted question remains pending for local owner review/recovery.
     /// Resolve exact retained request, without sending anything to a stale peer.
@@ -86,6 +103,24 @@ impl LifecycleLease{
     pub fn call(&self,name:&str,args:&Value,current:&dyn Fn()->bool)->Result<Value>{
         let live=||self.is_live()&&current();
         if !live()||!self.tool_names().iter().any(|n|n==name){return Err(native_research_denied());}
+        if name==litshop_plugins::execution_secret_wire::TOOL{
+            let review=self.0.secret_review.as_ref().ok_or_else(native_research_denied)?;
+            let request=litshop_plugins::execution_secret_wire::parse(args).map_err(|_|native_research_denied())?;
+            let mut state=self.0.state.lock().map_err(|_|native_research_denied())?;
+            ensure!(live()&&state.binding.project.is_some()&&state.completion.is_none()&&state.pending.is_none()&&state.secret_calls<4,"Secret request unavailable");
+            state.secret_calls+=1;
+            let binding=state.binding.clone();
+            drop(state);
+            let deadline=Instant::now()+Duration::from_secs(120);
+            let current=||live()&&Instant::now()<deadline;
+            let context=SecretRequestReview{binding,review_id:uuid::Uuid::new_v4().to_string(),request:request.clone(),deadline};
+            let answer=review(context,&current).map_err(|_|native_research_denied())?;
+            ensure!(current(),"Secret request expired");
+            return match answer{
+                Some(receipt)=>{receipt.validate(&request).map_err(|_|native_research_denied())?;Ok(serde_json::to_value(receipt)?)}
+                None=>Ok(json!({"status":"cancelled","available":false})),
+            };
+        }
         let call=lifecycle_wire::parse(name,args).map_err(|_|native_research_denied())?;
         let mut state=self.0.state.lock().map_err(|_|native_research_denied())?;
         if !live()||state.completion.is_some()||state.pending.is_some()||state.events.len()>=128{return Err(native_research_denied());}
@@ -130,4 +165,24 @@ impl LifecycleLease{
     let phase=json!({"phase":"read","report":"read A"});assert!(lease.call("phase_report",&phase,&||true).is_ok());assert!(lease.call("phase_report",&json!({"phase":"next","report":"spam"}),&||true).is_err());
     let q=json!({"question":"choose","options":[{"id":"a","label":"A"},{"id":"b","label":"B"}]});assert!(lease.call("ask_question",&q,&||true).is_ok());assert!(lease.call("ask_question",&q,&||true).is_err());
     let report=json!({"outcome":"blocked","report":"blocked","checklist":[{"item":"check","done":false}],"dependencies":[]});assert!(lease.call("complete",&report,&||true).is_ok());assert!(lease.is_terminal());assert!(lease.call("complete",&report,&||true).is_err());let s=lease.snapshot().unwrap();assert_eq!(s.binding,binding);assert!(!s.completion.unwrap().claimed_ready());
-}}
+}
+#[test]fn secret_request_is_private_scoped_bounded_and_metadata_only(){
+    use litshop_plugins::execution_secret_wire::{TOOL,Receipt};
+    let names=BTreeSet::from(["phase_report".into()]);
+    let project=uuid::Uuid::new_v4().to_string();let binding=LifecycleBinding::ordinary("chat".into(),Some(project));
+    let count=Arc::new(std::sync::atomic::AtomicUsize::new(0));let observed=count.clone();let expected=binding.clone();
+    let lease=LifecycleLease::new(binding,&names,|_,_|Ok(None)).unwrap().with_secret_requests(move|r,current|{
+        assert!(current());assert_eq!(r.binding,expected);let count=observed.fetch_add(1,Ordering::AcqRel);
+        if count==1{return Ok(None)}
+        Ok(Some(Receipt{alias:format!("secret:{}",uuid::Uuid::new_v4()),name:r.request.name,purpose:r.request.purpose,variable:r.request.variable,status:"available".into(),available:true}))
+    }).unwrap();
+    let args=json!({"name":"Fixture service","purpose":"Read papers","variable":"FIXTURE_API_KEY"});
+    let mut wrong=args.clone();wrong["value"]=json!("raw not permitted");
+    assert!(lease.call(TOOL,&wrong,&||true).is_err());assert_eq!(count.load(Ordering::Acquire),0);
+    let receipt=lease.call(TOOL,&args,&||true).unwrap();assert!(receipt["alias"].as_str().unwrap().starts_with("secret:"));assert!(receipt.get("value").is_none());
+    assert_eq!(lease.call(TOOL,&args,&||true).unwrap()["status"],"cancelled");
+    for _ in 0..2{assert!(lease.call(TOOL,&args,&||true).is_ok())}
+    assert!(lease.call(TOOL,&args,&||true).is_err());assert!(lease.snapshot().unwrap().events.is_empty());
+    lease.revoke();assert!(lease.call(TOOL,&args,&||true).is_err());
+}
+}

@@ -258,8 +258,9 @@ fn renew_completed_xml_attempt(c:&Conversation)->Result<()>{
     Ok(())
 }
 fn composer_message(c:&Conversation,cx:&App)->Result<(String,String)>{
-    let question=c.composer.read(cx).value().trim().to_owned();
-    let source=c.source.read(cx).value().to_string();
+    let project=c.owner_project.as_ref().map(|p|p.id.as_str());
+    let question=execution_secret_ui::project_prompt(c.composer.read(cx).value().trim(),project,cx)?;
+    let source=execution_secret_ui::project_prompt(c.source.read(cx).value().as_ref(),project,cx)?;
     anyhow::ensure!((!question.is_empty()||c.prompt_draft.has_files())&&question.len()<=32*1024&&source.len()<=448*1024,i18n::text("agent.input-limit"));
     anyhow::ensure!(c.transcript_bytes()<=MAX_TRANSCRIPT_BYTES-512*1024,i18n::text("agent.history-limit"));
     let references=c.prompt_draft.reference_context(c.owner_project.as_ref().map(|p|p.id.as_str()).unwrap_or(""))?;
@@ -272,7 +273,7 @@ fn composer_message(c:&Conversation,cx:&App)->Result<(String,String)>{
     anyhow::ensure!(prompt.len()<=512*1024,i18n::text("agent.input-limit"));
     let mut display=if source.is_empty(){question}else{format!("{question}\n\n[S1]\n{source}")};
     for title in c.prompt_draft.reference_titles(){display.push_str("\n@");display.push_str(&title);}
-    Ok((prompt,display))
+    Ok((execution_secret_ui::project_outgoing(&prompt,project,cx)?,execution_secret_ui::project_outgoing(&display,project,cx)?))
 }
 impl Conversation{
     fn new(id:String,source:&str,window:&mut Window,cx:&mut Context<AgentWindow>)->Self{
@@ -530,6 +531,7 @@ pub(super) struct AgentWindow{
     transcript_column:research_column::ColumnMeasure,
     study_column:research_column::ColumnMeasure,
     lifecycle_questions:lifecycle_review_ui::LifecycleQuestions,
+    secret_requests:execution_secret_ui::SecretRequests,
     lifecycle_launch:Option<lifecycle_review_ui::LifecycleLaunch>,
     reference_commit_tx:mpsc::Sender<litshop_research::study_reference_tools::StudyReferenceCommitNotice>,
     reference_commit_rx:mpsc::Receiver<litshop_research::study_reference_tools::StudyReferenceCommitNotice>,
@@ -618,11 +620,15 @@ impl AgentWindow{
         };
         let (auth_tx,auth_rx)=mpsc::channel();
         let (reference_commit_tx,reference_commit_rx)=mpsc::channel();
-        let mut this=Self{manager:SessionManager::new(),outbound_mcp_manager:crate::mcp_manager_ui::shared_manager(cx),research_control:None,research_context:ResearchContext::default(),grant_review:None,reviewed_workspace_policy:None,workspace_reviews:workspace_review_ui::WorkspaceReviewQueue::default(),workspace_policy_open:None,composer_policy_column:Default::default(),transcript_column:Default::default(),study_column:Default::default(),lifecycle_questions:Default::default(),lifecycle_launch:None,reference_commit_tx,reference_commit_rx,reference_refresh_pending:None,library_root,
+        let secret_requests=execution_secret_ui::SecretRequests::new(cx);
+        let mut session_manager=SessionManager::new();
+        session_manager.set_result_guard(secret_requests.guard()).expect("Fresh session manager accepts its host output guard");
+        let scheduler_guard=secret_requests.guard();
+        let mut this=Self{manager:session_manager,secret_requests,outbound_mcp_manager:crate::mcp_manager_ui::shared_manager(cx),research_control:None,research_context:ResearchContext::default(),grant_review:None,reviewed_workspace_policy:None,workspace_reviews:workspace_review_ui::WorkspaceReviewQueue::default(),workspace_policy_open:None,composer_policy_column:Default::default(),transcript_column:Default::default(),study_column:Default::default(),lifecycle_questions:Default::default(),lifecycle_launch:None,reference_commit_tx,reference_commit_rx,reference_refresh_pending:None,library_root,
             #[cfg(target_os="linux")] managed_preview:None,
             #[cfg(target_os="linux")] managed_restore_preview:None,
             #[cfg(target_os="linux")] verification:None,
-            #[cfg(target_os="linux")] managed_root_form:None,catalog:catalog_ui::CatalogUi::default(),chat_filing:Default::default(),project_ui:study_project_ui::ProjectUi::entry(!explicit_settings),scheduler_ui:study_scheduler_ui::SchedulerUi::default(),registry,registry_error,pending_delete:None,
+            #[cfg(target_os="linux")] managed_root_form:None,catalog:catalog_ui::CatalogUi::default(),chat_filing:Default::default(),project_ui:study_project_ui::ProjectUi::entry(!explicit_settings),scheduler_ui:study_scheduler_ui::SchedulerUi::with_result_guard(scheduler_guard),registry,registry_error,pending_delete:None,
             conversations:BTreeMap::from([(initial_id.clone(),conversation)]),active:initial_id,
             config_open:explicit_settings,add_profile_dialog:false,add_receipt:None,form,settings_page:SettingsPage::Connection,tools_group_open:None,profile_search,_profile_search_subscription:profile_search_subscription,profile_probes:BTreeMap::new(),settings_notice:None,floating,embedded:false,caption_minimizable:!floating,sidebar_collapsed:false,error:None,review:None,launch_review_job:None,auth_tx,auth_rx,auth_pending:VecDeque::new(),closing:Arc::new(AtomicBool::new(false)),reviewed_history:None,test_review:false,test_return:None,closing_conversations:BTreeSet::new()};
         this.catalog.opened();
@@ -950,7 +956,9 @@ impl AgentWindow{
         // Separate control lane: reviewed even when literature access is Off.
         let lifecycle_launch=if !self.test_review&&self.reviewed_history.is_none(){
             let control_mode=if mode!=ResearchMode::None{mode}else if p.research_transport==ResearchTransport::Native{ResearchMode::NativeRead}else{ResearchMode::XmlRead};
-            let mut defs=grant.as_ref().map(|g|g.definitions()).unwrap_or_default();defs.extend(lifecycle_review_ui::definitions());
+            let secret_requests=self.secret_requests.available();
+            let control_defs=lifecycle_review_ui::definitions_with_secret(secret_requests);
+            let mut defs=grant.as_ref().map(|g|g.definitions()).unwrap_or_default();defs.extend(control_defs.clone());
             let filing=c.owner_project.clone().context(i18n::text("study.choose"))?;
             anyhow::ensure!(self.project_ui.current_binding().as_ref()==Some(&filing),i18n::text("research.project.stale"));
             let project=litshop_research::study_project::StudyProject::open(&filing.root,&self.library_root)?;
@@ -959,8 +967,8 @@ impl AgentWindow{
             let binding=litshop_research::lifecycle_tools::LifecycleBinding::ordinary(self.active.clone(),Some(filing.id.clone()));
             data["filing_scope"]=serde_json::json!({"project_id":filing.id,"generation":filing.generation,"name":filing.name,"root":filing.root,"data_authority":false});
             let prompt=compose_research_prompt(control_mode,&defs,profile_prompt.as_deref())?;
-            data["lifecycle_control"]=serde_json::json!({"binding":binding,"transport":i18n::text(control_mode.key()),"tools":lifecycle_review_ui::definitions(),"prompt":prompt,"external_authority":false});
-            Some(lifecycle_review_ui::LifecycleLaunch{extensions,binding,mode:control_mode,prompt,custom_prompt:profile_prompt.clone(),filing,filing_review})
+            data["lifecycle_control"]=serde_json::json!({"binding":binding,"transport":i18n::text(control_mode.key()),"tools":control_defs,"prompt":prompt,"external_authority":false});
+            Some(lifecycle_review_ui::LifecycleLaunch{secret_requests,extensions,binding,mode:control_mode,prompt,custom_prompt:profile_prompt.clone(),filing,filing_review})
         }else{None};
         if lifecycle_launch.as_ref().is_some_and(|l|l.mode.xml()) {
             data["xml_session_delivery"]=serde_json::json!(i18n::text("research.delivery.policy"));
@@ -1049,7 +1057,8 @@ impl AgentWindow{
         let control=if let Some(l)=&lifecycle{
             anyhow::ensure!(l.binding.conversation==id&&l.binding.project.as_deref()==Some(l.filing.id.as_str())
                 &&c.owner_project.as_ref()==Some(&l.filing)&&current_project.as_ref()==Some(&l.filing),"lifecycle review changed");
-            Some(self.lifecycle_questions.lease(l.binding.clone())?)
+            let life=self.lifecycle_questions.lease(l.binding.clone())?;
+            Some(if l.secret_requests{self.secret_requests.attach(life)?}else{life})
         }else{None};
         let lease_setup=if let Some(grant)=self.grant_review.take(){
             let mode=grant.mode;
@@ -1402,6 +1411,8 @@ impl AgentWindow{
         changed|=self.workspace_reviews.poll();
         {let scheduler=&self.scheduler_ui;self.lifecycle_questions.prune_tasks(|b|scheduler.active_lifecycle_binding(b));}
         changed|=self.lifecycle_questions.poll();
+        changed|=self.secret_requests.poll();
+        self.scheduler_ui.set_secret_requests_available(self.secret_requests.available());
         changed|=self.invalidate_project_bindings();
         changed|=self.poll_launch_review();
         changed|=self.poll_artifact_docks();
@@ -2153,6 +2164,7 @@ impl Render for AgentWindow{
         self.ensure_prompt_draft(window,cx);
         self.open_selected_task_if_requested(window,cx);
         self.ensure_task_composer(window,cx);
+        self.maybe_open_secret_request(window,cx);
         let project_visible=self.project_ui.is_open()&&!self.project_navigation_blocked();
         let navigation_enabled=self.conversation_navigation_enabled();
         let weak=cx.weak_entity();
@@ -2211,6 +2223,7 @@ impl Render for AgentWindow{
          .children(self.conversations.get(&self.active).is_some_and(|c|c.archive_notice_until.is_some()).then(||div().px_3().py_2().text_sm().text_color(rgb(0xB42318)).child(i18n::text("agent.archive.persist-failed"))))
          .children(self.render_workspace_review(cx))
          .children(self.render_lifecycle_question(cx))
+         .children(self.render_secret_request(cx))
          .children(self.render_lifecycle_recovery(cx))
          .child(div().flex_1().min_h_0().flex().children((!self.sidebar_collapsed&&!self.config_open&&!self.project_navigation_blocked()).then_some(side))
             .child(div().flex_1().min_w_0().min_h_0().flex().child(body))
@@ -2269,6 +2282,8 @@ mod browser_review;
 mod artifact_dock;
 #[path="agent_lifecycle_review_ui.rs"]
 mod lifecycle_review_ui;
+#[path="execution_secret_ui.rs"]
+mod execution_secret_ui;
 #[path="agent_transcript_history_ui.rs"]
 mod transcript_history_ui;
 #[path="agent_workspace_review_ui.rs"]
