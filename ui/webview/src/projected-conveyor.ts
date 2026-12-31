@@ -1,11 +1,10 @@
 import {SlantedScrollbar} from './projected-scrollbar.js';
-import {applyProjection,boardReservation,ConveyorRoll,prepareAppend,projectConveyor,projectLive,ROW_HEIGHT,ROLL_MS,type ActualSource,type LiveProjection,type PlaneMetrics,type ProjectionFrame,type StreamRect} from './two-phase-conveyor.js';
+import {applyVisibleProjection,boardReservation,ConveyorRoll,prepareAppend,projectConveyor,projectLive,ROW_HEIGHT,ROLL_MS,type ActualSource,type LiveProjection,type PlaneMetrics,type ProjectionFrame,type StreamRect} from './two-phase-conveyor.js';
 export interface ActualRecord {id:string}
 /** plane = OUTER trapezoid viewport rect (excluding safety gap), metric
  * offsets locate actual scrolling content relative to that outer rect. */
 export interface ConveyorMeasurement {height:number;metrics:PlaneMetrics;plane:StreamRect}
 const sameRect=(a:StreamRect,b:StreamRect)=>Math.abs(a.left-b.left)<=1&&Math.abs(a.top-b.top)<=1&&Math.abs(a.width-b.width)<=1&&Math.abs(a.height-b.height)<=1;
-const sameSource=(a:ActualSource,b:ActualSource|undefined)=>!!b&&b.eventKey===a.eventKey&&sameRect(a.card,b.card)&&sameRect(a.graph,b.graph)&&sameRect(a.viewport,b.viewport);
 export interface ConveyorOptions<T extends ActualRecord> {
  renderRow(record:T):HTMLElement;
  measure():ConveyorMeasurement;
@@ -20,7 +19,7 @@ export interface ConveyorOptions<T extends ActualRecord> {
  * Historical baseline is not a new receipt; it may visually load actual
  * recent rows with no drop, or render immediately. */
 export class ProjectedConveyor<T extends ActualRecord>{
- private readonly track:HTMLElement;private readonly options:ConveyorOptions<T>;private readonly extent:HTMLElement;private readonly roller:ConveyorRoll;private readonly view:Window;private readonly nodes=new Map<string,HTMLElement>();private real:T[]=[];private presented:T[]=[];private queue:{record:T;allowDrop:boolean}[]=[];private running=false;private closed=false;private controller?:AbortController;private moving?:HTMLElement;private observer?:ResizeObserver;private generation=0;private programmatic=false;private wheelFrame?:number;private wheelTarget?:number;private lastSize?:string;private following=true;private ownerUntil=0;private scrollbar?:SlantedScrollbar;
+ private readonly track:HTMLElement;private readonly options:ConveyorOptions<T>;private readonly extent:HTMLElement;private readonly roller:ConveyorRoll;private readonly view:Window;private readonly nodes=new Map<string,HTMLElement>();private visible=new Set<string>();private real:T[]=[];private presented:T[]=[];private queue:{record:T;allowDrop:boolean}[]=[];private running=false;private closed=false;private controller?:AbortController;private moving?:HTMLElement;private observer?:ResizeObserver;private generation=0;private programmatic=false;private wheelFrame?:number;private wheelTarget?:number;private lastSize?:string;private following=true;private ownerUntil=0;private scrollbar?:SlantedScrollbar;
  constructor(track:HTMLElement,options:ConveyorOptions<T>){
   this.track=track;this.options=options;const view=track.ownerDocument.defaultView;if(!view)throw Error('Conveyor needs an attached document');this.view=view;this.roller=new ConveyorRoll({now:()=>view.performance.now(),requestFrame:cb=>view.requestAnimationFrame(cb),cancelFrame:id=>view.cancelAnimationFrame(id)});
   this.extent=track.ownerDocument.createElement('div');this.extent.className='projected-conveyor-extent';this.extent.setAttribute('aria-hidden','true');track.classList.add('projected-conveyor');track.tabIndex=0;track.setAttribute('role','log');track.setAttribute('aria-live','off');track.append(this.extent);
@@ -30,8 +29,8 @@ export class ProjectedConveyor<T extends ActualRecord>{
  }
  private reduced(){return this.options.reduceMotion?.()===true||this.view.matchMedia('(prefers-reduced-motion: reduce)').matches}
  private node(record:T){let row=this.nodes.get(record.id);if(row)return row;row=this.options.renderRow(record);row.classList.add('projected-conveyor-row');row.dataset.eventKey=record.id;this.nodes.set(record.id,row);this.track.append(row);return row}
- private returnMoving(){const row=this.moving;if(!row)return;this.moving=undefined;row.classList.remove('projected-conveyor-drop');row.removeAttribute('data-stream-phase');for(const k of ['left','top','width','height','opacity'])row.style.removeProperty(k);row.removeAttribute('aria-hidden');this.track.append(row)}
- private renderFrame(frame:ProjectionFrame,follow:boolean){this.programmatic=true;try{this.extent.style.height=frame.logicalExtent+'px';if(follow)this.track.scrollTop=this.track.scrollHeight;for(const row of frame.rows){const record=this.presented[row.index];if(record?.id===row.key)this.node(record)}applyProjection([...this.nodes.values()],frame,this.track.scrollTop);this.scrollbar?.refresh()}finally{this.programmatic=false}}
+ private returnMoving(){const row=this.moving;if(!row)return;this.moving=undefined;row.classList.remove('projected-conveyor-drop');row.removeAttribute('data-stream-phase');for(const k of ['left','top','width','height','opacity','--stream-drop-radius','--stream-drop-inset'])row.style.removeProperty(k);row.removeAttribute('aria-hidden');this.track.append(row)}
+ private renderFrame(frame:ProjectionFrame,follow:boolean){this.programmatic=true;try{this.extent.style.height=frame.logicalExtent+'px';if(follow)this.track.scrollTop=frame.logicalScrollTop;for(const row of frame.rows){const record=this.presented[row.index];if(record?.id===row.key)this.node(record)}this.visible=applyVisibleProjection(this.nodes,this.visible,frame,this.track.scrollTop);this.scrollbar?.refresh()}finally{this.programmatic=false}}
  private paint(follow:boolean){if(this.closed)return;if(follow)this.following=true;this.returnMoving();const m=this.options.measure(),records=this.presented.map(r=>r.id),top=follow?Math.max(0,records.length*ROW_HEIGHT-m.height):this.track.scrollTop;
   this.renderFrame(projectConveyor({records,height:m.height,metrics:m.metrics,logicalScrollTop:top}),follow);
  }
@@ -39,7 +38,7 @@ export class ProjectedConveyor<T extends ActualRecord>{
   this.track.dataset.streamOrigin=live?'live':'history';this.track.dataset.streamPhase=frame.motion;this.track.dataset.eventKey=record.id;this.renderFrame(frame,true);
   if(!frame.drop){if(this.moving){this.returnMoving();this.renderFrame(frame,true)}return}
   const d=frame.drop,row=this.node(record);if(this.moving!==row){this.returnMoving();this.moving=row;row.classList.add('projected-conveyor-drop');row.setAttribute('aria-hidden','true');this.track.ownerDocument.body.append(row)}
-  row.dataset.streamPhase=d.phase;row.style.left=d.left+'px';row.style.top=d.top+'px';row.style.width=d.width+'px';row.style.height=d.height+'px';row.style.opacity=String(d.opacity);row.style.setProperty('--stream-text-opacity',String(d.textOpacity));row.style.setProperty('--stream-font-size',d.fontSize+'px');row.style.setProperty('--stream-icon-size',d.iconSize+'px');row.style.setProperty('--stream-strip-percent',d.stripPercent+'%');row.style.setProperty('--stream-ink-percent',d.inkPercent+'%');row.style.setProperty('--stream-icon-opacity',String(d.iconOpacity));
+  row.dataset.streamPhase=d.phase;row.style.left=d.left+'px';row.style.top=d.top+'px';row.style.width=d.width+'px';row.style.height=d.height+'px';row.style.opacity=String(d.opacity);row.style.setProperty('--stream-text-opacity',String(d.textOpacity));row.style.setProperty('--stream-font-size',d.fontSize+'px');row.style.setProperty('--stream-icon-size',d.iconSize+'px');row.style.setProperty('--stream-strip-percent',d.stripPercent+'%');row.style.setProperty('--stream-ink-percent',d.inkPercent+'%');row.style.setProperty('--stream-icon-opacity',String(d.iconOpacity));row.style.setProperty('--stream-drop-radius',d.shapeRadius+'px');row.style.setProperty('--stream-drop-inset',d.stripInset+'px');
  }
  private reconcile(){const retained=new Set(this.real.map(r=>r.id));for(const [key,node] of this.nodes)if(!retained.has(key)){node.remove();this.nodes.delete(key)}}
  private nearBottom(){return this.track.scrollHeight-this.track.clientHeight-this.track.scrollTop<=2}
@@ -72,17 +71,20 @@ export class ProjectedConveyor<T extends ActualRecord>{
   const follow=this.following&&this.wheelFrame===undefined&&!this.scrollbar?.isDragging&&(!!this.controller||this.nearBottom());this.real.push(record);if(this.reduced()||this.view.document.visibilityState==='hidden'||!follow){this.interrupt(follow);return true}
   this.queue.push({record,allowDrop:true});void this.drain();return true;
  }
- private async drain(){if(this.running||this.closed)return;this.running=true;const generation=this.generation;try{
+ private async drain(){if(this.running||this.closed)return;this.running=true;const generation=this.generation;let carryIn=false;try{
   while(!this.closed&&generation===this.generation&&this.queue.length){if(this.view.document.visibilityState==='hidden'||this.reduced()){this.interrupt(this.following);break}const entry=this.queue.shift()!,record=entry.record,previous=this.presented,after=[...previous,record],plan=prepareAppend(previous.map(r=>r.id),after.map(r=>r.id),record.id);if(!plan){this.interrupt(false);break}
    const controller=new AbortController();this.controller=controller;this.presented=after;this.node(record);const m=this.options.measure(),source=entry.allowDrop?this.options.source?.(record):undefined;
-   await this.roller.run(plan,controller.signal,(_stage,_plan,elapsed)=>{
-    if(generation!==this.generation||this.closed){controller.abort();return}const current=this.options.measure();if(Math.abs(current.height-m.height)>1||!sameRect(current.plane,m.plane)||Math.abs(current.metrics.centerOffset-m.metrics.centerOffset)>1||Math.abs(current.metrics.topOffset-m.metrics.topOffset)>1||source&&!sameSource(source,this.options.source?.(record))){controller.abort();return}
-    this.paintLive(projectLive({records:plan.records,append:plan,height:m.height,metrics:m.metrics,logicalScrollTop:this.track.scrollTop},elapsed,m.plane,source),record,entry.allowDrop);
-   },this.reduced());if(controller.signal.aborted&&generation===this.generation){this.interrupt(this.following);break}
-   if(generation!==this.generation)break;this.returnMoving();this.paint(true);
+   // The admitted source is sampled once at departure. A refreshed task card
+   // may move or rerender while its real receipt is already in flight; only
+   // destination geometry invalidation, owner input or disposal interrupts it.
+   let carryOut=false;const completed=await this.roller.run(plan,controller.signal,(stage,_plan,elapsed)=>{
+    if(generation!==this.generation||this.closed){controller.abort();return}const current=this.options.measure();if(Math.abs(current.height-m.height)>1||!sameRect(current.plane,m.plane)||Math.abs(current.metrics.centerOffset-m.metrics.centerOffset)>1||Math.abs(current.metrics.topOffset-m.metrics.topOffset)>1||Math.abs(current.metrics.contentWidth-m.metrics.contentWidth)>1){controller.abort();return}
+    this.paintLive(projectLive({records:plan.records,append:plan,height:m.height,metrics:m.metrics,logicalScrollTop:this.track.scrollTop},elapsed,m.plane,source,stage),record,entry.allowDrop);carryOut=stage.carryOut===true;
+   },this.reduced(),{carryIn,hasNext:()=>this.queue.length>0});if((!completed||controller.signal.aborted)&&generation===this.generation){this.interrupt(this.following);break}
+   if(generation!==this.generation)break;carryIn=carryOut;this.returnMoving();
   }
   if(generation===this.generation&&!this.closed){this.presented=this.real.slice();this.reconcile();this.paint(true);this.track.removeAttribute('data-stream-phase');this.track.removeAttribute('data-stream-origin');this.track.removeAttribute('data-event-key')}
  }finally{this.running=false;this.controller=undefined;if(!this.closed&&this.queue.length)void this.drain()}}
- dispose(){if(this.closed)return;this.closed=true;this.cancelWheel();this.controller?.abort();this.observer?.disconnect();this.scrollbar?.dispose();this.returnMoving();this.track.removeEventListener('scroll',this.scroll);this.track.removeEventListener('wheel',this.wheel);this.track.removeEventListener('pointerdown',this.owner);this.track.removeEventListener('keydown',this.key);this.view.document.removeEventListener('visibilitychange',this.visibility);for(const n of this.nodes.values())n.remove();this.nodes.clear();this.extent.remove();this.track.classList.remove('projected-conveyor');this.track.removeAttribute('data-stream-phase');this.track.removeAttribute('data-stream-origin');this.track.removeAttribute('data-event-key')}
+ dispose(){if(this.closed)return;this.closed=true;this.cancelWheel();this.controller?.abort();this.observer?.disconnect();this.scrollbar?.dispose();this.returnMoving();this.track.removeEventListener('scroll',this.scroll);this.track.removeEventListener('wheel',this.wheel);this.track.removeEventListener('pointerdown',this.owner);this.track.removeEventListener('keydown',this.key);this.view.document.removeEventListener('visibilitychange',this.visibility);for(const n of this.nodes.values())n.remove();this.nodes.clear();this.visible.clear();this.extent.remove();this.track.classList.remove('projected-conveyor');this.track.removeAttribute('data-stream-phase');this.track.removeAttribute('data-stream-origin');this.track.removeAttribute('data-event-key')}
 }
 export {boardReservation,ROLL_MS};

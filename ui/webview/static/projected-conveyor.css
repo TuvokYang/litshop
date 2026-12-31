@@ -1,5 +1,5 @@
 /* Empty track and actual upper graph reserve disjoint space; no fake rows. */
-.projected-conveyor{position:relative;overflow:auto;scrollbar-gutter:auto;scrollbar-width:none;scroll-behavior:auto;scroll-snap-type:none;overscroll-behavior:contain;box-sizing:border-box;min-width:0;max-width:780px;width:100%;margin-inline:auto;isolation:isolate;touch-action:pan-y}
+.projected-conveyor{position:relative;overflow:auto;scrollbar-gutter:auto;scrollbar-width:none;scroll-behavior:auto;scroll-snap-type:none;overflow-anchor:none;overscroll-behavior:contain;box-sizing:border-box;min-width:0;max-width:780px;width:100%;margin-inline:auto;isolation:isolate;touch-action:pan-y}
 .projected-conveyor-extent{pointer-events:none;visibility:hidden;height:0;overflow:hidden}
 .projected-conveyor-row{position:absolute;left:50%;translate:-50% 0;top:var(--stream-row-top,0px);width:var(--stream-row-width,0px);height:var(--stream-row-height,0px);min-height:0;min-width:0;box-sizing:border-box;display:flex;align-items:center;gap:4px;padding:0 4px;overflow:hidden;white-space:nowrap;font-size:var(--stream-font-size,9px);line-height:1.1;isolation:isolate;visibility:hidden;opacity:var(--stream-row-opacity,1);pointer-events:none;touch-action:pan-y;background:transparent}
 .projected-conveyor-row[data-stream-depth]{visibility:visible;pointer-events:auto}
@@ -10,8 +10,7 @@
 /* Same real row object temporarily leaves the track while falling. It has no
    separate duplicated content. Final vertical descent unfolds inside slot. */
 .projected-conveyor-row.projected-conveyor-drop{position:fixed;translate:none;visibility:visible;pointer-events:none;z-index:1000;color:var(--ink,#222)}
-.projected-conveyor-drop[data-stream-phase=fall]::before{inset:0;border-radius:50%;background:color-mix(in srgb,var(--ink,#222) 65%,var(--surface,#fff))}
-.projected-conveyor-drop[data-stream-phase=unfold]::before{inset:1px 0;border-radius:3px;background:color-mix(in srgb,var(--ink,#222) var(--stream-strip-percent,10%),var(--surface,#fff))}
+.projected-conveyor-drop::before{inset:var(--stream-drop-inset,0px) 0;border-radius:var(--stream-drop-radius,4px)}
 @media(prefers-reduced-motion:reduce){.projected-conveyor-drop{visibility:hidden!important}}
 
 /* Hide the native rectangular gutter, but leave the real logical scroll box
