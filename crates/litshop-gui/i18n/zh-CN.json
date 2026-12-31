@@ -10338,6 +10338,10 @@
     "compact": "目录",
     "full": "研究 Agent 只使用临时目录或已验证的托管目录。请先清除这个配置中的固定工作目录。"
   },
+  "agent.chat.history-changed": {
+    "compact": "记录变更",
+    "full": "已保存的消息不可更改或移除，请重新载入对话。"
+  },
   "agent.chat.close-unsaved": {
     "compact": "未存",
     "full": "有研究对话未能保存。要放弃未保存的更改并关闭吗？"

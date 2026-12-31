@@ -39,6 +39,40 @@ pub struct ChatRecord {
     pub readonly: bool,
     pub body: ChatBody,
 }
+/// Lightweight owner-local receipt for an explicitly appended suffix. The
+/// immutable earlier messages are not returned or reloaded by this operation.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct ChatAppendReceipt{
+    pub id:String,
+    pub revision:u64,
+    pub project:Option<ChatProject>,
+    pub message_count:usize,
+}
+/// Owner-side lightweight metadata. No draft, message payload or agent grant
+/// is exposed just to list a conversation.
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct ChatHeader{
+    pub id:String,pub revision:u64,pub project:Option<ChatProject>,pub readonly:bool,
+    pub title:String,pub message_count:usize,
+}
+impl ChatHeader{
+    pub fn is_independent(&self)->bool{self.project.is_none()&&!self.readonly}
+    fn from_record(row:&ChatRecord)->Self{
+        Self{id:row.id.clone(),revision:row.revision,project:row.project.clone(),readonly:row.readonly,
+            title:row.body.title.clone(),message_count:row.body.messages.len()}
+    }
+}
+pub const MAX_CHAT_PAGE_CHUNKS:usize=32;
+pub const MAX_CHAT_CHUNK_BYTES:usize=32*1024;
+pub const MAX_CHAT_PAGE_BYTES:usize=128*1024;
+#[derive(Clone,Copy,Debug,Default,PartialEq,Eq)]
+pub struct ChatMessageCursor{pub message_index:usize,pub byte_offset:usize}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct ChatMessageChunk{
+    pub message_index:usize,pub byte_offset:usize,pub human:bool,pub text:String,pub message_complete:bool,
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub struct ChatMessagePage{pub header:ChatHeader,pub chunks:Vec<ChatMessageChunk>,pub next:Option<ChatMessageCursor>}
 impl ChatRecord {
     /// Writable ordinary conversation, not an unowned historical import.
     /// This record classification alone is never filesystem authority.
@@ -221,6 +255,33 @@ impl ChatCatalog {
         let value=Self::read(&tx,id)?;
         tx.commit()?;Ok(value)
     }
+    fn read_header(db:&Connection,id:&str)->Result<Option<ChatHeader>>{
+        if db.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0))?==3{
+            Ok(message_storage::page_header(db,id)?.map(|h|h.header))
+        }else{Ok(Self::read_legacy(db,id)?.as_ref().map(ChatHeader::from_record))}
+    }
+    pub fn get_header(&self,id:&str)->Result<Option<ChatHeader>>{
+        let tx=self.db.unchecked_transaction()?;
+        let value=Self::read_header(&tx,id)?;
+        tx.commit()?;Ok(value)
+    }
+    /// Bounded UTF-8 display page from the exact revision. Normalized
+    /// catalogs inspect only requested indexed rows, the preceding chain
+    /// boundary and the final tail fence, not the whole transcript. The old
+    /// readonly schema fallback is used only before the first owner migration.
+    pub fn read_message_page(&self,id:&str,expected_revision:u64,cursor:ChatMessageCursor,limit:usize)->Result<Option<ChatMessagePage>>{
+        ensure!((1..=MAX_CHAT_PAGE_CHUNKS).contains(&limit)&&expected_revision>0,"Invalid chat message page");
+        let tx=self.db.unchecked_transaction()?;
+        let result=if tx.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0))?==3{
+            message_storage::page_header(&tx,id)?
+                .filter(|h|h.header.revision==expected_revision)
+                .map(|h|message_storage::page(&tx,h,cursor,limit)).transpose()?
+        }else{
+            Self::read_legacy(&tx,id)?.filter(|r|r.revision==expected_revision)
+                .map(|row|message_storage::legacy_page(row,cursor,limit)).transpose()?
+        };
+        tx.commit()?;Ok(result)
+    }
     fn create(&mut self,id:&str,p:Option<&ChatProject>,readonly:bool,b:&ChatBody)->Result<ChatRecord> {
         let result=ChatRecord{id:id.to_string(),revision:1,project:p.cloned(),readonly,body:b.clone()};
         let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
@@ -293,7 +354,7 @@ impl ChatCatalog {
     /// a study retains its original files but loses standalone root access.
     pub fn independent_workspace(&self,id:&str)->Result<PathBuf>{
         let independent=if self.db.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0))?==3{
-            message_storage::header(&self.db,id)?.context("Conversation no longer exists")?.record.is_independent()
+            message_storage::page_header(&self.db,id)?.context("Conversation no longer exists")?.header.is_independent()
         }else{self.get(id)?.context("Conversation no longer exists")?.is_independent()};
         ensure!(independent,"Not an independent conversation");
         let (root,identity):(String,String)=self.db.query_row("SELECT root,identity FROM independent_workspace WHERE id=?",[id],|r|Ok((r.get(0)?,r.get(1)?)))?;
@@ -331,6 +392,17 @@ impl ChatCatalog {
         let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let next=message_storage::save(&tx,id,expected_revision,body)?;
         tx.commit()?;Ok(next)
+    }
+    /// Exact append-only owner operation for a previously loaded live chat.
+    /// Prior text is immutable and cannot be supplied or changed here. Count
+    /// and revision are fenced together under the same immediate transaction.
+    pub fn append_held(&mut self,p:&ChatPresence,expected_revision:u64,expected_count:usize,
+        title:&str,draft:&str,workspace_policy:Option<litshop_plugins::approval_policy::WorkspaceAccessPolicy>,
+        tail:&[(bool,String)])->Result<ChatAppendReceipt>{
+        self.require_presence(p)?;
+        let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let receipt=message_storage::save_delta(&tx,&p.id,expected_revision,expected_count,title,draft,workspace_policy,tail)?;
+        tx.commit()?;Ok(receipt)
     }
     pub fn associate(&mut self,id:&str,expected_revision:u64,expected_project:Option<&ChatProject>,target:&ChatProject,readonly:bool,body:&ChatBody)->Result<ChatRecord> {
         let lease=self.hold(id)?;
@@ -394,6 +466,40 @@ impl ChatCatalog {
         let mut q=self.db.prepare("SELECT id FROM chat ORDER BY changed DESC,id LIMIT ?")?;
         let ids=q.query_map([limit],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
         ids.iter().map(|id|self.get(id)?.context("Missing chat")).collect()
+    }
+    /// Same cursor and owner filtering as the full compatibility API, but
+    /// does not read any normalized message payload.
+    pub fn list_independent_headers_page(&self,before:Option<i64>,limit:usize)->Result<(Vec<ChatHeader>,Option<i64>)>{
+        ensure!((1..=MAX_ROWS).contains(&limit)&&before.is_none_or(|v|v>0),"Invalid page cursor");
+        let tx=self.db.unchecked_transaction()?;
+        if tx.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0))?==1{return Ok((vec![],None))}
+        let mut ids={
+            let mut q=tx.prepare("SELECT chat.id,changed FROM chat JOIN independent_workspace w ON w.id=chat.id WHERE owner IS NULL AND (?1 IS NULL OR changed<?1) ORDER BY changed DESC,chat.id LIMIT ?2")?;
+            let rows=q.query_map(params![before,limit+1],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?)))?.collect::<rusqlite::Result<Vec<_>>>()?;rows
+        };
+        let more=ids.len()>limit;ids.truncate(limit);
+        let next=if more{ids.last().map(|(_,stamp)|*stamp)}else{None};
+        let rows=ids.iter().map(|(id,_)|{let row=Self::read_header(&tx,id)?.context("Missing chat")?;
+            ensure!(row.is_independent(),"Invalid independent conversation");Ok(row)}).collect::<Result<Vec<_>>>()?;
+        tx.commit()?;Ok((rows,next))
+    }
+    pub fn list_project_headers_page(&self,p:&ChatProject,before:Option<i64>,limit:usize)->Result<(Vec<ChatHeader>,Option<i64>)>{
+        valid_project(p)?;
+        ensure!((1..=MAX_ROWS).contains(&limit)&&before.is_none_or(|v|v>0),"Invalid page cursor");
+        let tx=self.db.unchecked_transaction()?;
+        let mut ids={
+            let mut q=tx.prepare("SELECT id,changed FROM chat WHERE owner=?1 AND (?2 IS NULL OR changed<?2) ORDER BY changed DESC,id LIMIT ?3")?;
+            let rows=q.query_map(params![p.id,before,limit+1],|r|Ok((r.get::<_,String>(0)?,r.get::<_,i64>(1)?)))?
+                .collect::<rusqlite::Result<Vec<_>>>()?;rows
+        };
+        let more=ids.len()>limit;ids.truncate(limit);
+        let next=if more{ids.last().map(|(_,stamp)|*stamp)}else{None};
+        let mut headers=vec![];
+        for (id,_) in ids{
+            let row=Self::read_header(&tx,&id)?.context("Missing chat")?;
+            if row.project.as_ref().is_some_and(|x|x.root==p.root&&x.id==p.id){headers.push(row);}
+        }
+        tx.commit()?;Ok((headers,next))
     }
     pub fn list_independent(&self,limit:usize)->Result<Vec<ChatRecord>> {
         Ok(self.list_independent_page(None,limit)?.0)
@@ -497,14 +603,19 @@ mod tests {
             CREATE TRIGGER preserve_message_insert BEFORE INSERT ON chat_message WHEN NEW.seq<1024 BEGIN SELECT RAISE(ABORT,'prior message reinsertion'); END;")?;
         let held=db.hold(&id)?;
         body.draft="new draft".into();
-        let draft=db.save_held(&held,initial.revision,&body)?;
-        assert_eq!(draft.revision,initial.revision+1);
+        let receipt=db.append_held(&held,initial.revision,1024,&body.title,&body.draft,body.workspace_policy,&[])?;
+        assert_eq!(receipt.revision,initial.revision+1);
+        assert_eq!(receipt.message_count,1024);
+        let draft=db.get(&id)?.unwrap();
         assert_eq!(db.save_held(&held,draft.revision,&body)?.revision,draft.revision);
         let mut forged=body.clone();forged.messages[500].1.push_str(" revised");
         assert!(db.save_held(&held,draft.revision,&forged).is_err());
         assert_eq!(db.get(&id)?.unwrap(),draft);
         body.messages.push((false,"one actual append".into()));
-        let appended=db.save_held(&held,draft.revision,&body)?;
+        assert!(db.append_held(&held,draft.revision,1023,&body.title,&body.draft,body.workspace_policy,&body.messages[1024..]).is_err());
+        let receipt=db.append_held(&held,draft.revision,1024,&body.title,&body.draft,body.workspace_policy,&body.messages[1024..])?;
+        assert_eq!(receipt.message_count,1025);
+        let appended=db.get(&id)?.unwrap();
         assert!(db.save_held(&held,draft.revision,&body).is_err());
         let count:i64=db.db.query_row("SELECT count(*) FROM chat_message WHERE chat_id=?",[&id],|r|r.get(0))?;
         assert_eq!(count,1025);
@@ -518,6 +629,54 @@ mod tests {
         let exported=ChatCatalog::export_project_records(&path,&p)?.pop().unwrap();
         assert_eq!(exported.body.messages,body.messages);assert!(exported.project.is_none()&&exported.readonly);
         assert_eq!(message_storage::associated_record(&db.db,&id,1,1)?.unwrap(),initial);
+        Ok(())
+    }
+    #[test]
+    fn exact_indexed_utf8_message_pages_and_lightweight_headers()->Result<()>{
+        let d=tempfile::tempdir()?;let path=d.path().join("chat.db");
+        let p=project(&d.path().join("research"));let id=ChatCatalog::new_id();
+        let body=ChatBody{title:"UTF8 pages".into(),draft:"large draft".repeat(1000),messages:vec![
+            (true,format!("{}汉{}", "a".repeat(MAX_CHAT_CHUNK_BYTES-1),"研究🧪".repeat(15000))),
+            (false,"answer".into()),(true,String::new()),(false,"last".into()),
+        ],workspace_policy:None};
+        let mut db=ChatCatalog::open(&path)?;
+        let row=db.insert(&id,&p,&body)?;
+        let header=db.get_header(&id)?.unwrap();
+        assert_eq!(header,ChatHeader::from_record(&row));
+        assert_eq!(db.list_project_headers_page(&p,None,8)?.0,vec![header.clone()]);
+        let first=db.read_message_page(&id,row.revision,ChatMessageCursor::default(),1)?.unwrap();
+        assert_eq!(first.chunks[0].text.len(),MAX_CHAT_CHUNK_BYTES-1);
+        assert_eq!(first.next,Some(ChatMessageCursor{message_index:0,byte_offset:MAX_CHAT_CHUNK_BYTES-1}));
+        assert!(db.read_message_page(&id,row.revision,ChatMessageCursor{message_index:0,byte_offset:MAX_CHAT_CHUNK_BYTES},1).is_err());
+        let mut cursor=Some(ChatMessageCursor::default());let mut restored:Vec<(bool,String)>=vec![(false,String::new());body.messages.len()];
+        while let Some(at)=cursor{
+            let page=db.read_message_page(&id,row.revision,at,MAX_CHAT_PAGE_CHUNKS)?.unwrap();
+            assert_eq!(page.header,header);
+            assert!(page.chunks.len()<=MAX_CHAT_PAGE_CHUNKS);
+            assert!(page.chunks.iter().map(|c|c.text.len()).sum::<usize>()<=MAX_CHAT_PAGE_BYTES);
+            for c in page.chunks{
+                let recovered=&mut restored[c.message_index];
+                assert_eq!(recovered.1.len(),c.byte_offset);recovered.0=c.human;recovered.1.push_str(&c.text);
+                assert!(c.text.len()<=MAX_CHAT_CHUNK_BYTES);
+            }
+            cursor=page.next;
+        }
+        assert_eq!(restored,body.messages);
+        assert!(db.read_message_page(&id,row.revision+1,ChatMessageCursor::default(),1)?.is_none());
+        let end=db.read_message_page(&id,row.revision,ChatMessageCursor{message_index:body.messages.len(),byte_offset:0},1)?.unwrap();
+        assert!(end.chunks.is_empty()&&end.next.is_none());
+        assert!(db.read_message_page(&id,row.revision,ChatMessageCursor{message_index:body.messages.len(),byte_offset:1},1).is_err());
+        // Demonstrate the metadata and bounded late page do not decode an
+        // unrelated earlier payload. Full history and its own page still
+        // detect the corrupted row; we do not claim a full integrity scan
+        // on a metadata-only listing.
+        db.db.execute("UPDATE chat_message SET text='corrupted unrelated earlier row' WHERE chat_id=?1 AND seq=0",[&id])?;
+        assert_eq!(db.get_header(&id)?.unwrap(),header);
+        assert_eq!(db.list_project_headers_page(&p,None,8)?.0,vec![header]);
+        let late=db.read_message_page(&id,row.revision,ChatMessageCursor{message_index:3,byte_offset:0},1)?.unwrap();
+        assert_eq!(late.chunks[0].text,"last");
+        assert!(db.get(&id).is_err());
+        assert!(db.read_message_page(&id,row.revision,ChatMessageCursor::default(),1).is_err());
         Ok(())
     }
     #[test]
@@ -573,6 +732,8 @@ mod tests {
             assert!(db.independent_workspace(&historical).is_err());
             assert!(db.list_independent(10)?.iter().all(ChatRecord::is_independent));
             assert_eq!(db.list_independent(10)?.len(),2);
+            let headers=db.list_independent_headers_page(None,10)?.0;
+            assert_eq!(headers.len(),2);assert!(headers.iter().all(ChatHeader::is_independent));
             body.messages.push((true,"A standalone conversation".into()));
             db.save(&id,row.revision,&body)?;
         }

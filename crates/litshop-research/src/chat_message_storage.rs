@@ -1,7 +1,8 @@
 //! Device-local normalized message ledger. Public archive/wire ChatRecord
 //! remains unchanged. Ordinary draft saves never deserialize or update old
 //! messages; exact previously admitted content is fenced by a rolling hash.
-use super::{ChatBody,ChatProject,ChatRecord,MAX_BODY,uuid,valid_body,valid_project};
+use super::{ChatAppendReceipt,ChatBody,ChatHeader,ChatMessageChunk,ChatMessageCursor,ChatMessagePage,ChatProject,ChatRecord,
+    MAX_BODY,MAX_CHAT_CHUNK_BYTES,MAX_CHAT_PAGE_BYTES,uuid,valid_body,valid_project};
 use anyhow::{ensure,Context,Result};
 use litshop_plugins::approval_policy::{WorkspaceAccessFlags,WorkspaceAccessPolicy};
 use rusqlite::{Connection,OptionalExtension,params};
@@ -67,22 +68,13 @@ impl Header{
         Ok(Self{record:copy,count:record.body.messages.len(),bytes,head})
     }
     fn check_tail(&self,db:&Connection)->Result<()>{
-        let row:Option<(usize,Vec<u8>)>=db.query_row("SELECT seq,chain FROM chat_message WHERE chat_id=? ORDER BY seq DESC LIMIT 1",
-            [&self.record.id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
-        match row{
-            None=>ensure!(self.count==0,"Incomplete message ledger"),
-            Some((seq,digest))=>ensure!(seq+1==self.count&&digest==self.head.as_slice(),"Message ledger tail mismatch"),
-        }
-        Ok(())
+        check_tail(db,&self.record.id,self.count,self.head)
     }
     fn check_prefix(&self,body:&ChatBody)->Result<()>{
         ensure!(body.messages.len()>=self.count,"Previously saved messages cannot be removed or rewritten");
         let (bytes,head)=summarize(&body.messages[..self.count]);
         ensure!(bytes==self.bytes&&head==self.head,"Previously saved messages cannot be removed or rewritten");
         Ok(())
-    }
-    fn meta_matches(&self,body:&ChatBody)->bool{
-        self.record.body.title==body.title&&self.record.body.draft==body.draft&&self.record.body.workspace_policy==body.workspace_policy
     }
 }
 
@@ -125,6 +117,45 @@ pub(super) fn header(db:&Connection,id:&str)->Result<Option<Header>>{
     }
     Ok(value)
 }
+fn check_tail(db:&Connection,id:&str,count:usize,head:Chain)->Result<()>{
+    let row:Option<(usize,Vec<u8>)>=db.query_row("SELECT seq,chain FROM chat_message WHERE chat_id=? ORDER BY seq DESC LIMIT 1",
+        [id],|r|Ok((r.get(0)?,r.get(1)?))).optional()?;
+    match row{
+        None=>ensure!(count==0,"Incomplete message ledger"),
+        Some((seq,digest))=>ensure!(seq+1==count&&digest==head.as_slice(),"Message ledger tail mismatch"),
+    }
+    Ok(())
+}
+/// Lean read cursor header: does not fetch draft text, workspace policy or
+/// any message payload. It pins only the metadata needed for paging.
+pub(super) struct PageHeader{pub header:ChatHeader,bytes:usize,head:Chain}
+pub(super) fn page_header(db:&Connection,id:&str)->Result<Option<PageHeader>>{
+    uuid(id)?;
+    let value:Option<(String,u64,Option<String>,Option<String>,Option<u64>,i64,String,usize,usize,Vec<u8>)>=
+        db.query_row("SELECT id,revision,owner,project_root,project_generation,readonly,title,message_count,message_bytes,message_head FROM chat WHERE id=? AND length(record)=0",[id],
+            |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?,r.get(4)?,r.get(5)?,r.get(6)?,r.get(7)?,r.get(8)?,r.get(9)?))).optional()?;
+    let Some((key,revision,owner,root,generation,readonly,title,count,bytes,head))=value else{
+        let exists:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM chat WHERE id=?)",[id],|r|r.get(0))?;
+        ensure!(!exists,"Unmigrated or invalid chat record");return Ok(None)
+    };
+    ensure!(key==id&&revision>0&&matches!(readonly,0|1)&&title.len()<=4096&&count<=MAX_MESSAGES
+        &&bytes<=MAX_BODY&&title.len()+bytes<=MAX_BODY,"Invalid stored chat header");
+    let project=match(owner,root,generation){
+        (None,None,None)=>None,
+        (Some(id),Some(root),Some(generation))=>{
+            let p=ChatProject{id,root:PathBuf::from(root),generation};valid_project(&p)?;Some(p)
+        }
+        _=>anyhow::bail!("Chat ownership metadata mismatch"),
+    };
+    let head:Chain=head.try_into().map_err(|_|anyhow::anyhow!("Invalid message ledger digest"))?;
+    ensure!(count>0||bytes==0&&head==ZERO,"Invalid empty message ledger");
+    let header=ChatHeader{id:key,revision,project,readonly:readonly==1,title,message_count:count};
+    if header.is_independent(){
+        let bound:bool=db.query_row("SELECT EXISTS(SELECT 1 FROM independent_workspace WHERE id=?)",[id],|r|r.get(0))?;
+        ensure!(bound,"Independent conversation has no persisted workspace");
+    }
+    Ok(Some(PageHeader{header,bytes,head}))
+}
 fn checked_messages(db:&Connection,mut h:Header,complete:bool)->Result<ChatRecord>{
     let mut q=db.prepare("SELECT seq,owner,text,chain FROM chat_message WHERE chat_id=?1 ORDER BY seq LIMIT ?2")?;
     let limit=h.count.checked_add(usize::from(complete)).context("Message count overflow")?;
@@ -147,6 +178,67 @@ fn checked_messages(db:&Connection,mut h:Header,complete:bool)->Result<ChatRecor
 }
 pub(super) fn read(db:&Connection,id:&str)->Result<Option<ChatRecord>>{
     header(db,id)?.map(|h|checked_messages(db,h,true)).transpose()
+}
+fn cursor_shape(cursor:ChatMessageCursor,count:usize)->Result<()>{
+    ensure!(cursor.message_index<=count&&(cursor.message_index<count||cursor.byte_offset==0),"Invalid chat message cursor");
+    Ok(())
+}
+fn push_chunks(cursor:&mut ChatMessageCursor,human:bool,text:&str,limit:usize,bytes:&mut usize,chunks:&mut Vec<ChatMessageChunk>)->Result<()>{
+    ensure!(cursor.byte_offset<=text.len()&&text.is_char_boundary(cursor.byte_offset),"Invalid chat message byte cursor");
+    // A byte cursor at end-of-message also yields the same empty complete
+    // chunk as the legacy browser RPC, without silently skipping its identity.
+    while chunks.len()<limit&&*bytes<MAX_CHAT_PAGE_BYTES{
+        let offset=cursor.byte_offset;
+        let mut end=(offset+MAX_CHAT_CHUNK_BYTES.min(MAX_CHAT_PAGE_BYTES-*bytes)).min(text.len());
+        while !text.is_char_boundary(end){end-=1;}
+        if end==offset&&offset!=text.len(){break}
+        *bytes+=end-offset;let complete=end==text.len();
+        chunks.push(ChatMessageChunk{message_index:cursor.message_index,byte_offset:offset,human,text:text[offset..end].to_owned(),message_complete:complete});
+        if complete{cursor.message_index+=1;cursor.byte_offset=0;break}
+        cursor.byte_offset=end;
+    }
+    Ok(())
+}
+fn finish_page(header:ChatHeader,cursor:ChatMessageCursor,chunks:Vec<ChatMessageChunk>)->Result<ChatMessagePage>{
+    ensure!(!chunks.is_empty()||cursor.message_index==header.message_count,"Missing message page");
+    let next=(cursor.message_index<header.message_count).then_some(cursor);
+    Ok(ChatMessagePage{header,chunks,next})
+}
+pub(super) fn page(db:&Connection,h:PageHeader,mut cursor:ChatMessageCursor,limit:usize)->Result<ChatMessagePage>{
+    let count=h.header.message_count;
+    cursor_shape(cursor,count)?;check_tail(db,&h.header.id,count,h.head)?;
+    let mut chunks=vec![];let mut bytes=0;
+    if cursor.message_index==count{return finish_page(h.header,cursor,chunks)}
+    // This is an indexed prefix boundary, not a scan from the beginning.
+    // Full get/export additionally verify the entire immutable hash chain.
+    let mut head=if cursor.message_index==0{ZERO}else{
+        let old:Vec<u8>=db.query_row("SELECT chain FROM chat_message WHERE chat_id=?1 AND seq=?2",params![h.header.id,cursor.message_index-1],|r|r.get(0))?;
+        old.try_into().map_err(|_|anyhow::anyhow!("Invalid message ledger boundary"))?
+    };
+    let mut q=db.prepare("SELECT seq,owner,text,chain FROM chat_message WHERE chat_id=?1 AND seq>=?2 ORDER BY seq LIMIT ?3")?;
+    let mut rows=q.query(params![h.header.id,cursor.message_index,limit])?;
+    while chunks.len()<limit&&bytes<MAX_CHAT_PAGE_BYTES&&cursor.message_index<count{
+        let row=rows.next()?.context("Missing requested chat message")?;
+        let seq:usize=row.get(0)?;let owner:i64=row.get(1)?;
+        let text=row.get_ref(2)?.as_str()?;let digest=row.get_ref(3)?.as_blob()?;
+        ensure!(seq==cursor.message_index&&matches!(owner,0|1)&&text.len()<=h.bytes,"Message page identity mismatch");
+        head=next_hash(head,seq,owner==1,text);
+        ensure!(digest==head.as_slice(),"Message page digest mismatch");
+        push_chunks(&mut cursor,owner==1,text,limit,&mut bytes,&mut chunks)?;
+        if cursor.message_index==seq{break}
+    }
+    if cursor.message_index==count{ensure!(head==h.head,"Message page tail mismatch");}
+    finish_page(h.header,cursor,chunks)
+}
+pub(super) fn legacy_page(record:ChatRecord,mut cursor:ChatMessageCursor,limit:usize)->Result<ChatMessagePage>{
+    let header=ChatHeader::from_record(&record);cursor_shape(cursor,header.message_count)?;
+    let mut chunks=vec![];let mut bytes=0;
+    while cursor.message_index<header.message_count&&chunks.len()<limit&&bytes<MAX_CHAT_PAGE_BYTES{
+        let index=cursor.message_index;let (owner,text)=&record.body.messages[index];
+        push_chunks(&mut cursor,*owner,text,limit,&mut bytes,&mut chunks)?;
+        if index==cursor.message_index{break}
+    }
+    finish_page(header,cursor,chunks)
 }
 fn append(db:&Connection,id:&str,count:usize,head:Chain,tail:&[(bool,String)])->Result<Chain>{
     let mut head=head;
@@ -181,7 +273,11 @@ pub(super) fn replace(db:&Connection,previous:&Header,record:&ChatRecord,touch_c
     previous.check_prefix(&record.body)?;
     previous.check_tail(db)?;
     ensure!(append(db,&record.id,previous.count,previous.head,&record.body.messages[previous.count..])?==h.head,"Message append mismatch");
-    let (owner,root,generation)=project_values(&h);
+    update_header(db,previous,&h,touch_changed)
+}
+fn update_header(db:&Connection,previous:&Header,h:&Header,touch_changed:bool)->Result<()>{
+    let record=&h.record;
+    let (owner,root,generation)=project_values(h);
     let n=db.execute("UPDATE chat SET revision=?1,owner=?2,project_root=?3,project_generation=?4,readonly=?5,title=?6,draft=?7,
         workspace_policy=?8,message_count=?9,message_bytes=?10,message_head=?11,
         changed=CASE WHEN ?12 THEN (SELECT max(changed)+1 FROM chat) ELSE changed END
@@ -195,11 +291,30 @@ pub(super) fn save(db:&Connection,id:&str,revision:u64,body:&ChatBody)->Result<C
     let prior=header(db,id)?.context("Chat no longer exists")?;
     ensure!(!prior.record.readonly&&prior.record.revision==revision,"Chat changed or is read-only; reload");
     prior.check_prefix(body)?;
+    let count=prior.count;
+    let receipt=append_delta(db,prior,&body.title,&body.draft,body.workspace_policy,&body.messages[count..])?;
+    Ok(ChatRecord{id:receipt.id,revision:receipt.revision,project:receipt.project,readonly:false,body:body.clone()})
+}
+pub(super) fn save_delta(db:&Connection,id:&str,revision:u64,count:usize,title:&str,draft:&str,policy:Option<WorkspaceAccessPolicy>,tail:&[(bool,String)])->Result<ChatAppendReceipt>{
+    let prior=header(db,id)?.context("Chat no longer exists")?;
+    ensure!(!prior.record.readonly&&prior.record.revision==revision&&prior.count==count,"Chat changed or message cursor is stale; reload");
+    append_delta(db,prior,title,draft,policy,tail)
+}
+fn append_delta(db:&Connection,prior:Header,title:&str,draft:&str,policy:Option<WorkspaceAccessPolicy>,tail:&[(bool,String)])->Result<ChatAppendReceipt>{
     prior.check_tail(db)?;
-    let mut next=ChatRecord{id:prior.record.id.clone(),revision,project:prior.record.project.clone(),readonly:false,body:body.clone()};
-    if prior.count==body.messages.len()&&prior.meta_matches(body){return Ok(next)}
-    next.revision=revision.checked_add(1).context("Revision overflow")?;
-    replace(db,&prior,&next,true)?;Ok(next)
+    let count=prior.count.checked_add(tail.len()).context("Message count overflow")?;
+    let bytes=tail.iter().try_fold(prior.bytes,|n,(_,text)|n.checked_add(text.len())).context("Message bytes overflow")?;
+    ensure!(title.len()<=4096&&draft.len()<=512*1024&&count<=MAX_MESSAGES&&bytes<=MAX_BODY
+        &&title.len()+draft.len()+bytes<=MAX_BODY,"Conversation exceeds the local record limit");
+    let unchanged=tail.is_empty()&&prior.record.body.title==title&&prior.record.body.draft==draft&&prior.record.body.workspace_policy==policy;
+    if unchanged{return Ok(ChatAppendReceipt{id:prior.record.id,revision:prior.record.revision,project:prior.record.project,message_count:prior.count})}
+    let revision=prior.record.revision.checked_add(1).context("Revision overflow")?;
+    ensure!(revision<=i64::MAX as u64,"Unsupported chat revision");
+    let head=append(db,&prior.record.id,prior.count,prior.head,tail)?;
+    let next=Header{record:ChatRecord{id:prior.record.id.clone(),revision,project:prior.record.project.clone(),readonly:false,
+        body:ChatBody{title:title.to_owned(),draft:draft.to_owned(),messages:vec![],workspace_policy:policy}},count,bytes,head};
+    update_header(db,&prior,&next,true)?;
+    Ok(ChatAppendReceipt{id:next.record.id,revision,project:next.record.project,message_count:count})
 }
 
 // Historical association receipts refer to immutable admitted message prefix
