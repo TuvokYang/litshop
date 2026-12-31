@@ -105,3 +105,21 @@ reported fully indexed. The Core's bounded continuation step permits up
 to 32MiB to accommodate any supported whole semantic block or chapter.
 The source parser is re-run locally per continuation; original source
 bytes and exact SHA/attachment version are verified before and after.
+
+### Large standalone HTML snapshots
+
+The offline file reader and search index share one projection. The on-disk
+admission limit is 10,240 MiB (10 GiB). It is not a 10 GiB DOM allocation:
+files over 16 MiB are scanned in 64 KiB chunks. Long contiguous ASCII base64
+runs in inline media URLs are reduced in memory and accepted only if the HTML5
+tree confirms that the replaced spans are inert (media source attributes,
+direct head/body styles or scripts, or comments). Source files are never
+modified. Small inputs continue to use the unaltered HTML5 and encoding path.
+
+The compact UTF-8 markup still has to fit 16 MiB. Large semantic documents,
+legacy encodings, wrapped base64 or unrecognised embedding forms may therefore
+report incomplete coverage; they are never silently indexed from a prefix.
+Preserving native semantic layout means image labels, not arbitrary remote or
+embedded browser content. File reading is linear in raw source size. Index
+results report physical bytes read separately from compact markup charged to
+the caller's parser budget. The EPUB chapter size limit is unchanged.

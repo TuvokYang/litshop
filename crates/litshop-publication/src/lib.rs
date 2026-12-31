@@ -14,6 +14,9 @@ use std::{
 };
 use zip::ZipArchive;
 
+mod snapshot;
+pub use snapshot::MAX_HTML_SOURCE_BYTES;
+
 const MAX_MARKUP: usize = 16 * 1024 * 1024;
 const MAX_EPUB_ENTRIES: usize = 30_000;
 const MAX_EPUB_FILE_BYTES: u64 = 8 * 1024 * 1024 * 1024;
@@ -281,7 +284,7 @@ fn decode_markup(bytes: &[u8]) -> Result<String> {
     ensure!(!errors, "invalid encoded document");
     Ok(text.into_owned())
 }
-fn parse_html_tree(bytes: &[u8]) -> Result<Html> {
+fn parse_bounded_html_tree(bytes: &[u8]) -> Result<Html> {
     use ego_tree::iter::Edge;
     let content = decode_markup(bytes)?;
     let doc = Html::parse_document(&content);
@@ -369,7 +372,9 @@ fn metadata_from_html(doc: &Html) -> Result<PublicationMetadata> {
     Ok(metadata)
 }
 pub fn parse_html(bytes: &[u8]) -> Result<HtmlPublication> {
-    let doc = parse_html_tree(bytes)?;
+    html_from_tree(snapshot::tree_from_bytes(bytes)?)
+}
+fn html_from_tree(doc: Html) -> Result<HtmlPublication> {
     let mut metadata = metadata_from_html(&doc)?;
     let body = doc
         .select(&selector("body")?)
@@ -400,18 +405,7 @@ pub fn parse_html(bytes: &[u8]) -> Result<HtmlPublication> {
     })
 }
 pub fn read_html(path: &Path) -> Result<HtmlPublication> {
-    ensure!(
-        std::fs::metadata(path)?.is_file(),
-        "HTML is not a regular file"
-    );
-    let file = File::open(path)?;
-    ensure!(
-        file.metadata()?.len() <= MAX_MARKUP as u64,
-        "HTML exceeds reader budget"
-    );
-    let mut bytes = Vec::new();
-    file.take(MAX_MARKUP as u64 + 1).read_to_end(&mut bytes)?;
-    parse_html(&bytes)
+    html_from_tree(snapshot::tree_from_file(path)?)
 }
 
 fn xml(s: &str) -> Result<Document<'_>> {

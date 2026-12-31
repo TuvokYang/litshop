@@ -350,7 +350,10 @@ fn media_block(el: ElementRef<'_>, base: &str) -> Result<Option<LayoutBlock>> {
 /// Base is the document path inside an authorized folder/archive, not a URL.
 pub fn parse_html_layout(bytes: &[u8], base: &str) -> Result<PublicationLayout> {
     zip_name(base)?;
-    let doc = parse_html_tree(bytes)?;
+    layout_from_tree(snapshot::tree_from_bytes(bytes)?, base)
+}
+
+pub(super) fn layout_from_tree(doc: Html, base: &str) -> Result<PublicationLayout> {
     let mut metadata = metadata_from_html(&doc)?;
     let mut blocks = vec![];
     let mut current = new_block(LayoutKind::Paragraph, None);
@@ -604,20 +607,9 @@ pub fn parse_html_layout(bytes: &[u8], base: &str) -> Result<PublicationLayout> 
     })
 }
 pub fn read_html_layout(path: &Path) -> Result<PublicationLayout> {
-    ensure!(
-        std::fs::metadata(path)?.is_file(),
-        "HTML document is not a file"
-    );
-    let mut bytes = vec![];
-    File::open(path)?
-        .take(MAX_MARKUP as u64 + 1)
-        .read_to_end(&mut bytes)?;
-    parse_html_layout(
-        &bytes,
-        path.file_name()
-            .and_then(|s| s.to_str())
-            .context("HTML filename is not UTF-8")?,
-    )
+    let base = path.file_name().and_then(|s| s.to_str()).context("HTML filename is not UTF-8")?;
+    zip_name(base)?;
+    layout_from_tree(snapshot::tree_from_file(path)?, base)
 }
 fn raster_image(bytes: Vec<u8>) -> Result<PublicationImage> {
     let (media, w, h) = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {

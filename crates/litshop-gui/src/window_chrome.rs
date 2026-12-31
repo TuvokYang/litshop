@@ -5,7 +5,9 @@
 use crate::design_system as ds;
 use gpui::{div,px,Div,Pixels,SharedString,TitlebarOptions,Window};
 #[cfg(any(windows,test))]
-use gpui::{rgb,prelude::*};
+use gpui::{prelude::*};
+#[cfg(any(windows,test))]
+use crate::native_theme::rgb;
 
 const CONTENT_HEIGHT:f32=34.0;
 
@@ -72,7 +74,7 @@ impl CaptionCommand{
 fn caption_icon(command:CaptionCommand,maximized:bool)->gpui::Svg{
     ds::icon(command.icon_name(maximized),ds::INK,17.)
         .when(command==CaptionCommand::Close,|glyph|
-            glyph.group_hover(command.id(),|s|s.text_color(rgb(ds::SURFACE))))
+            glyph.group_hover(command.id(),|s|s.text_color(gpui::rgb(0xffffff))))
 }
 
 #[cfg(windows)]

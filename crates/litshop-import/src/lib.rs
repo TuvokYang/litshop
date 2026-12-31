@@ -46,6 +46,31 @@ pub struct ImportReport {
     #[serde(default)]
     pub unresolved_annotation_geometry: usize,
     pub diagnostics: Vec<String>,
+    /// Library-wide, verified-original derivation warnings at final reconciliation.
+    /// Empty does not imply that deferred extraction (e.g. OCR) has finished.
+    #[serde(default)]
+    pub index_warnings: Vec<ImportIndexWarning>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ImportIndexWarning {
+    pub unit_id: String,
+    pub attachment_id: String,
+    pub detail: String,
+}
+
+impl ImportIndexWarning {
+    fn from_verified_warning(raw: &str) -> Result<Self> {
+        let mut parts = raw.splitn(4, ' ');
+        let unit = parts.next().unwrap_or_default();
+        let tag = parts.next().unwrap_or_default();
+        let attachment = parts.next().and_then(|s| s.strip_suffix(':')).unwrap_or_default();
+        let detail = parts.next().unwrap_or_default();
+        anyhow::ensure!(matches!(tag, "[verified-derived-source]" | "[verified-derived-epub]")
+            && !unit.is_empty() && !attachment.is_empty() && !detail.trim().is_empty(),
+            "unclassified index or recovery warning: {raw}");
+        Ok(Self { unit_id: unit.into(), attachment_id: attachment.into(), detail: detail.into() })
+    }
 }
 
 /// External linked roots are not inferred from Zotero DB or raw attachment
@@ -1913,7 +1938,7 @@ pub enum ImportProgress {
         unresolved: usize,
     },
     Index,
-    /// Emitted only once the final local index rebuild has succeeded. Counts
+    /// Emitted after durable import and verified projection reconciliation. Counts
     /// come from the actual report, not estimates or file-copy percentages.
     Finished {
         imported: usize,
@@ -1923,6 +1948,7 @@ pub enum ImportProgress {
         annotations: usize,
         unresolved: usize,
         skipped_deleted: usize,
+        index_warning_count: usize,
     },
 }
 impl ImportProgress {
@@ -2029,22 +2055,28 @@ fn notify_progress(
         Ok(())
     }
 }
-/// Every published unit already has a full, durable projection. Reconcile
-/// current signatures and missing/pending units instead of unconditionally
-/// deleting the complete search index and extracting every attachment again.
-/// Fall back to the ordinary authoritative full rebuild on any inconsistency.
-fn finish_import_index(library: &mut Library) -> Result<()> {
-    let reconciled=(||->Result<()>{
-        let refresh=library.refresh_projection(false)?;
-        anyhow::ensure!(refresh.pending==0 && refresh.warnings.is_empty(),
-            "import index requires full reconciliation");
-        library.verify_index()
-    })();
-    if reconciled.is_err() {
-        library.rebuild_index()?;
+/// Finalize against durable unit heads; derived parser limits do not roll back
+/// publication. Never relax integrity, pending-recovery, or identity checks.
+fn finish_import_index(library: &mut Library) -> Result<Vec<ImportIndexWarning>> {
+    let mut refresh = library.refresh_projection(false)?;
+    // A broken projection or a pending unit can require a full reconciliation.
+    // Verified parser limitations alone never trigger an expensive second pass.
+    if refresh.pending != 0 || library.verify_index().is_err() {
+        refresh = library.refresh_projection(true)?;
         library.verify_index()?;
     }
-    Ok(())
+    anyhow::ensure!(refresh.pending == 0, "import index still has pending units");
+    if refresh.warnings.is_empty() {
+        return Ok(vec![]);
+    }
+    anyhow::ensure!(library.projection_has_only_verified_derived_source_warnings()?,
+        "some units could not be indexed: {}", refresh.warnings.join("; "));
+    // This public check includes the recovery journal guard and compares indexed
+    // IDs with the authoritative heads when derived warnings are present.
+    library.list_unit_ids()?;
+    // refresh may also carry recovery diagnostics outside the persisted index
+    // generation. Never downgrade those to an attachment parser warning.
+    refresh.warnings.iter().map(|w| ImportIndexWarning::from_verified_warning(w)).collect()
 }
 
 pub fn import_zotero_with_progress(
@@ -2182,7 +2214,7 @@ fn import_zotero_with_workers_impl(
     }
     check()?;
     notify_progress(&mut progress, ImportProgress::Index)?;
-    finish_import_index(library)?;
+    report.index_warnings = finish_import_index(library)?;
     notify_progress(
         &mut progress,
         ImportProgress::Finished {
@@ -2195,6 +2227,7 @@ fn import_zotero_with_workers_impl(
                 .unresolved_annotation_geometry
                 .saturating_add(report.unresolved_relations),
             skipped_deleted: report.skipped_deleted,
+            index_warning_count: report.index_warnings.len(),
         },
     )?;
     Ok(report)
@@ -2783,6 +2816,122 @@ Citation Key: Doe2024'),(6,'Opaque schema field');
         fs::write(html.parent().unwrap().join("resources/site.css"), b"body{}")?;
         Ok(db)
     }
+    // A committed Zotero group and its attachment survive an unavailable HTML
+    // text projection. Retry reads the identity receipt rather than cloning it.
+    fn verify_deferred_html_import(bytes: &[u8]) -> Result<()> {
+        let src = tempfile::tempdir()?;
+        let db = rich_progress_source(src.path())?;
+        let original = src.path().join("storage/HTML0001/page.html");
+        fs::write(&original, bytes)?;
+        let original_digest = hash(&original)?;
+        let original_db = hash(&db)?;
+        let dst = tempfile::tempdir()?;
+        let mut lib = Library::open(dst.path())?;
+        let mut last = None;
+        let report = import_zotero_with_progress(&mut lib, &db, &ImportOptions::default(), |event| {
+            last = Some(event);
+            Ok(())
+        })?;
+        assert_eq!((report.imported_units, report.skipped_units), (2, 0));
+        assert_eq!(report.index_warnings.len(), 1);
+        assert!(matches!(last, Some(ImportProgress::Finished { imported: 2, index_warning_count: 1, .. })));
+        let warning = &report.index_warnings[0];
+        let unit = lib.load(&warning.unit_id)?;
+        let attachment = unit.attachments.iter().find(|a| a.id == warning.attachment_id).unwrap();
+        let stored = lib.unit_path(&unit.id)?.join(&attachment.relative_path);
+        assert_eq!(attachment.sha256, original_digest);
+        assert_eq!(hash(&stored)?, original_digest);
+        assert!(lib.source_coverage(&unit.id)?.iter().any(|s| s.attachment_id == attachment.id && s.verified_source
+            && s.state != litshop_core::SourceCoverageState::Complete));
+        assert!(!lib.index_status()?.source_coverage_complete);
+        assert_eq!(lib.last_index_refresh().reindexed, 0, "must not force a second full extraction");
+        lib.verify_index()?;
+        lib.verify_unit(&unit.id)?;
+        let ids = lib.list_unit_ids()?;
+        drop(lib);
+        let mut lib = Library::open(dst.path())?;
+        let retry = import_zotero(&mut lib, &db)?;
+        assert_eq!((retry.imported_units, retry.skipped_units), (0, 2));
+        assert_eq!(lib.list_unit_ids()?, ids);
+        assert_eq!(lib.load(&unit.id)?.revision, unit.revision);
+        assert_eq!(retry.index_warnings, report.index_warnings);
+        assert_eq!(hash(&stored)?, original_digest);
+        assert_eq!(hash(&original)?, original_digest);
+        assert_eq!(hash(&db)?, original_db);
+        Ok(())
+    }
+
+    #[test]
+    fn unsupported_html_import_finishes_with_verified_index_warning() -> Result<()> {
+        verify_deferred_html_import(b"<p>\xff</p>")
+    }
+
+    #[test]
+    fn large_snapshot_import_preserves_units_on_index_warning() -> Result<()> {
+        // Exceeds the original 16 MiB markup limit; invalid encoding at the
+        // start keeps this an unsupported fixture even on a larger parser.
+        let mut html = vec![b' '; 16 * 1024 * 1024 + 1];
+        html[0] = 0xff;
+        verify_deferred_html_import(&html)
+    }
+
+    #[test]
+    fn large_valid_snapshot_import_indexes_tail_and_retry_preserves_original() -> Result<()> {
+        let src = tempfile::tempdir()?;
+        let db = rich_progress_source(src.path())?;
+        let original = src.path().join("storage/HTML0001/page.html");
+        let mut bytes = b"<html><body><p>initiallargecontent</p><img src=\"data:image/png;base64,".to_vec();
+        bytes.extend(std::iter::repeat_n(b'A', 17 * 1024 * 1024));
+        bytes.extend_from_slice(b"\" alt=\"original image\"><p>tailmarkerlargehtml</p></body></html>");
+        fs::write(&original, &bytes)?;
+        let digest = hash(&original)?;
+        let dst = tempfile::tempdir()?;
+        let mut lib = Library::open(dst.path())?;
+        let report = import_zotero(&mut lib, &db)?;
+        assert_eq!((report.imported_units, report.skipped_units), (2,0));
+        assert!(report.index_warnings.is_empty(), "{:?}",report.index_warnings);
+        let hits = lib.search_advanced(&litshop_core::SearchQuery {
+            text: "tailmarkerlargehtml".into(), kinds: vec![litshop_core::SearchKind::HtmlSection], ..Default::default()
+        })?;
+        assert_eq!(hits.len(),1);
+        let id = lib.search("Study A")?[0].id.clone();
+        let unit = lib.load(&id)?;
+        let attachment = unit.attachments.iter().find(|a| a.file_name.ends_with(".html")).unwrap();
+        let stored = lib.unit_path(&id)?.join(&attachment.relative_path);
+        assert_eq!(hash(&stored)?, digest);
+        let ids = lib.list_unit_ids()?;
+        drop(lib);
+        let mut lib = Library::open(dst.path())?;
+        let retry = import_zotero(&mut lib, &db)?;
+        assert_eq!((retry.imported_units,retry.skipped_units),(0,2));
+        assert!(retry.index_warnings.is_empty());
+        assert_eq!(lib.list_unit_ids()?,ids);
+        assert_eq!(lib.load(&id)?.revision,unit.revision);
+        assert_eq!(hash(&stored)?,digest);
+        assert_eq!(hash(&original)?,digest);
+        Ok(())
+    }
+
+    #[test]
+    fn import_never_relabels_authority_corruption_as_derived_warning() -> Result<()> {
+        let src = tempfile::tempdir()?;
+        let db = rich_progress_source(src.path())?;
+        let dst = tempfile::tempdir()?;
+        let mut lib = Library::open(dst.path())?;
+        let report = import_zotero(&mut lib, &db)?;
+        assert!(report.index_warnings.is_empty());
+        let id = lib.search("Study A")?[0].id.clone();
+        let unit = lib.load(&id)?;
+        let attachment = unit.attachments.iter().find(|a| a.file_name.ends_with(".html")).unwrap();
+        let stored = lib.unit_path(&id)?.join(&attachment.relative_path);
+        // Deliberate corruption only inside an ephemeral destination test library.
+        fs::write(stored, b"corrupt original")?;
+        assert!(lib.refresh_projection(true)?.warnings.len() > 0);
+        assert!(finish_import_index(&mut lib).is_err());
+        assert!(lib.verify_unit(&id).is_err());
+        Ok(())
+    }
+
     #[test]
     fn detailed_progress_reports_real_verified_staging_and_durable_counts() -> Result<()> {
         let src = tempfile::tempdir()?;

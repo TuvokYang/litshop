@@ -165,7 +165,7 @@ impl ImportUnitStage {
             let relative = relative_name(rel)?;
             let source = checked_file(source_root, &relative)?;
             let stored =
-                store_file_checked(&root, &format!("{prefix}/{relative}"), &source, check)?;
+                store_new_attachment_file(&root, &format!("{prefix}/{relative}"), &source, rel == entry, check)?;
             ensure!(
                 &stored.sha256 == sha,
                 "reviewed snapshot resource changed during copy"

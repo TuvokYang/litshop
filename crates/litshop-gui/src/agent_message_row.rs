@@ -4,7 +4,8 @@ use super::{
     CHAT_COLUMN_WIDTH,
     message_width::{self, MessageOrigin},
 };
-use gpui::{Div, SharedString, Window, div, prelude::*, px, rgb};
+use gpui::{Div, SharedString, Window, div, prelude::*, px};
+use crate::native_theme::rgb;
 
 pub(super) use message_width::MessageOrigin as Origin;
 
