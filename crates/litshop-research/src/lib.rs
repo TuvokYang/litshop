@@ -42,6 +42,7 @@ pub use research_session::ResearchSessionLease;
 pub mod study_workspace;
 pub mod workspace_cleanup;
 pub mod workspace_sync;
+pub mod workspace_snapshots;
 pub mod workspace_sync_service;
 pub mod study_workspace_tools;
 pub mod workspace_artifact;

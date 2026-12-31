@@ -98,6 +98,12 @@ pub struct WorkspaceRead {
     pub total_bytes: u64,
     pub sha256: String,
 }
+/// Exact owner-only metadata probe for checkpointing one known path. Unlike a
+/// general listing this does not enumerate or inspect unrelated sibling names.
+pub(crate) enum WorkspaceSnapshotStat{
+    Missing, Directory, File(u64),
+    DependencyLink(litshop_sync::workspace_webdav::WorkspaceDependencyLink),
+}
 /// Digest of the complete file actually streamed by a reviewed archive read.
 /// A caller must discard its entire staged archive if any read fails.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -374,6 +380,28 @@ impl WorkspaceLease {
         {
             bail!("secure workspace operations unavailable")
         }
+    }
+    /// Host-only snapshot storage must not overlap either live data root.
+    pub(crate) fn check_snapshot_storage(&self, path:&Path)->Result<()> {
+        self.check_current()?;
+        #[cfg(any(target_os="linux",windows))]
+        {self.inner.check_snapshot_storage(path)}
+        #[cfg(not(any(target_os="linux",windows)))]
+        {let _=path;bail!("secure snapshot storage unavailable")}
+    }
+    pub(crate) fn snapshot_entry(&self,path:&RelativePath)->Result<WorkspaceSnapshotStat>{
+        self.allow(self.rights.list)?;
+        #[cfg(any(target_os="linux",windows))]
+        {self.inner.snapshot_entry(self,path)}
+        #[cfg(not(any(target_os="linux",windows)))]
+        {let _=path;bail!("secure checkpoint metadata unavailable")}
+    }
+    /// Restore one missing, vetted internal dependency symlink using the same
+    /// pinned parent gate. No external target is ever loaded or recreated.
+    pub(crate) fn restore_snapshot_link(&self,link:&litshop_sync::workspace_webdav::WorkspaceDependencyLink,current:&dyn Fn()->bool)->Result<()> {
+        self.allow(self.rights.write)?;
+        #[cfg(target_os="linux")]{self.inner.restore_snapshot_link(self,link,current)}
+        #[cfg(not(target_os="linux"))]{let _=(link,current);bail!("internal link restoration is unavailable on this platform")}
     }
     /// Only the reviewed workspace's backing filesystem. No pathname,
     /// mount table, drive list, or project content is returned.
@@ -1449,6 +1477,64 @@ mod linux {
                 read_record::<ProjectBinding>(&self.control, PROJECT)? == self.project,
                 "project root binding changed"
             );
+            Ok(())
+        }
+        pub(super) fn check_snapshot_storage(&self,path:&Path)->Result<()> {
+            ensure!(path.is_absolute()&&!path.starts_with(&self.binding.path)&&!self.binding.path.starts_with(path)
+                &&!path.starts_with(&self.binding.literature)&&!self.binding.literature.starts_with(path),
+                "snapshot storage overlaps live data");
+            let present=match std::fs::symlink_metadata(path){
+                Ok(_)=>true,Err(e)if e.kind()==io::ErrorKind::NotFound=>false,Err(e)=>return Err(e.into()),
+            };
+            let existing=if present{path}else{path.parent().context("snapshot parent unavailable")?};
+            let current=absolute_dir(existing)?;local_fs(&current)?;
+            let identity=id(&current.metadata()?);
+            for (root,root_id) in [(&self.binding.path,self.binding.root_id),(&self.binding.literature,self.binding.library_id)] {
+                for ancestor in existing.ancestors(){ensure!(id(&std::fs::metadata(ancestor)?)!=root_id,"snapshot storage overlaps live data");}
+                if present{for ancestor in root.ancestors(){ensure!(id(&std::fs::metadata(ancestor)?)!=identity,"snapshot storage overlaps live data");}}
+            }
+            Ok(())
+        }
+        pub(super) fn snapshot_entry(&self,lease:&WorkspaceLease,path:&RelativePath)->Result<WorkspaceSnapshotStat>{
+            let _gate=self.gate.lock().map_err(|_|anyhow!("workspace gate unavailable"))?;
+            self.verify(lease)?;let (parent,name)=self.parent(path)?;
+            let result=match entry_at(&parent,&name){
+                Err(e)if e.kind()==io::ErrorKind::NotFound=>WorkspaceSnapshotStat::Missing,
+                Err(e)=>return Err(e.into()),
+                Ok(entry)=>{
+                    if let Ok(m)=ordinary_file(&entry){WorkspaceSnapshotStat::File(m.len())}
+                    else if ordinary_dir(&entry).is_ok(){WorkspaceSnapshotStat::Directory}
+                    else if litshop_sync::workspace_webdav::is_workspace_dependency_path(path.as_str()){
+                        WorkspaceSnapshotStat::DependencyLink(self.dependency_observation(&parent,&name,path,Some(&entry))?)
+                    }else{bail!("workspace checkpoint path is not an ordinary entry")}
+                }
+            };
+            self.verify_parent(path,&parent)?;self.verify(lease)?;
+            Ok(result)
+        }
+        pub(super) fn restore_snapshot_link(&self,lease:&WorkspaceLease,link:&litshop_sync::workspace_webdav::WorkspaceDependencyLink,current:&dyn Fn()->bool)->Result<()> {
+            use litshop_sync::workspace_webdav::{is_workspace_dependency_path,internal_dependency_target};
+            let _gate=self.gate.lock().map_err(|_|anyhow!("workspace gate unavailable"))?;
+            self.verify(lease)?;
+            let path=RelativePath::new(&link.relative_path)?;
+            ensure!(is_workspace_dependency_path(path.as_str())&&link.issue.is_none(),"invalid restored dependency link");
+            let target=RelativePath::new(link.target_path.as_ref().context("unresolved dependency target")?)?;
+            let (dir,leaf)=self.parent(&target)?;let file=entry_at(&dir,&leaf)?;
+            ensure!(ordinary_file(&file).is_ok()||ordinary_dir(&file).is_ok(),"dependency target not ordinary");
+            self.verify_parent(&target,&dir)?;
+            let (parent,name)=self.parent(&path)?;ensure_missing(&parent,&name)?;
+            let a:Vec<_>=path.parent_and_name().0.split('/').filter(|p|!p.is_empty()).collect();
+            let b:Vec<_>=target.as_str().split('/').collect();
+            let shared=a.iter().zip(&b).take_while(|(x,y)|x==y).count();
+            let spelling=std::iter::repeat_n("..",a.len()-shared).chain(b[shared..].iter().copied()).collect::<Vec<_>>().join("/");
+            ensure!(internal_dependency_target(path.as_str(),&spelling).as_deref()==Some(target.as_str()),"invalid internal link spelling");
+            self.verify(lease)?;self.verify_parent(&path,&parent)?;self.verify_parent(&target,&dir)?;
+            ensure!(current()&&!lease.is_revoked(),"workspace authorization revoked");
+            let name_c=CString::new(name.as_bytes())?;let target_c=CString::new(spelling)?;
+            ensure!(unsafe{libc::symlinkat(target_c.as_ptr(),parent.as_raw_fd(),name_c.as_ptr())}==0,"unable to restore internal dependency link");
+            parent.sync_all()?;
+            let linked=entry_at(&parent,&name)?;
+            ensure!(self.dependency_observation(&parent,&name,&path,Some(&linked))?==*link,"restored link changed");
             Ok(())
         }
         pub(super) fn disk_sample(&self,lease:&WorkspaceLease)->Result<crate::workspace_resources::DiskSample>{
