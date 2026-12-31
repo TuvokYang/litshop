@@ -70,7 +70,7 @@ html,body,#browser-root{width:100%;height:100%;min-width:0;overflow:hidden;margi
 .research-board-card:hover,.research-board-card:focus-visible{background:var(--selected)}.research-board-card:disabled{cursor:default}
 .research-board-card-title{display:flex;align-items:center;gap:5px;min-width:0;min-height:30px;flex:none}.research-board-name{flex:1;min-width:0;overflow:hidden;text-overflow:ellipsis;white-space:nowrap;font-size:15.5px;font-weight:500;line-height:1.25}
 .research-board-role-icon{width:18px;height:18px;display:inline-block;flex:none;background:currentColor;mask-size:contain;mask-repeat:no-repeat;mask-position:center;-webkit-mask-size:contain;-webkit-mask-repeat:no-repeat;-webkit-mask-position:center}
-.research-board-role-icon.role-coordinator{mask-image:url('icons/agent-coordinator.svg');-webkit-mask-image:url('icons/agent-coordinator.svg')}.research-board-role-icon.role-executor{mask-image:url('icons/agent-executor.svg');-webkit-mask-image:url('icons/agent-executor.svg')}.research-board-role-icon.role-reviewer{mask-image:url('icons/agent-reviewer.svg');-webkit-mask-image:url('icons/agent-reviewer.svg')}.research-board-role-icon.role-verifier{mask-image:url('icons/agent-verifier.svg');-webkit-mask-image:url('icons/agent-verifier.svg')}.research-board-role-icon.role-writer{mask-image:url('icons/agent-writer.svg');-webkit-mask-image:url('icons/agent-writer.svg')}
+.research-board-role-icon.role-coordinator{mask-image:url('icons/agent-coordinator.svg');-webkit-mask-image:url('icons/agent-coordinator.svg')}.research-board-role-icon.role-executor{mask-image:url('icons/agent-executor.svg');-webkit-mask-image:url('icons/agent-executor.svg')}.research-board-role-icon.role-reviewer{mask-image:url('icons/agent-reviewer.svg');-webkit-mask-image:url('icons/agent-reviewer.svg')}.research-board-role-icon.role-verifier{mask-image:url('icons/agent-verifier.svg');-webkit-mask-image:url('icons/agent-verifier.svg')}.research-board-role-icon.role-writer{mask-image:url('icons/agent-writer.svg');-webkit-mask-image:url('icons/agent-writer.svg')}.research-board-role-icon.role-researcher{mask-image:url('icons/agent-researcher.svg');-webkit-mask-image:url('icons/agent-researcher.svg')}
 .research-board-ring{flex:none;width:30px;height:30px;overflow:visible}.research-board-ring .track{stroke:var(--line)}.research-board-ring .value{stroke:var(--board-state);stroke-linecap:round}.research-board-ring text{font:9px var(--font-family,system-ui,sans-serif);fill:var(--muted);font-variant-numeric:tabular-nums}
 .research-board-card-state{display:flex;align-items:center;justify-content:space-between;min-width:0;gap:6px;flex:none}.research-board-state{font-size:13px;line-height:1.15;color:var(--board-state);white-space:nowrap;overflow:hidden;text-overflow:ellipsis}.research-board-metric-basis{font-size:10px;color:var(--muted);white-space:nowrap}
 .research-board-card.state-completed{--board-state:#278757}.research-board-card.state-failed{--board-state:var(--danger)}.research-board-card.state-running,.research-board-card.state-claimed{--board-state:var(--accent)}.research-board-card.state-pending{--board-state:#a37b18}.research-board-card.state-interrupted{--board-state:#a37b18}.research-board-card.state-cancelled,.research-board-card.state-invalidated{--board-state:var(--muted)}
@@ -164,3 +164,23 @@ html,body,#browser-root{width:100%;height:100%;min-width:0;overflow:hidden;margi
 .research-board-history-meta{display:flex;align-items:center;justify-content:space-between;gap:4px;min-width:0;font-size:11px;color:var(--muted);white-space:nowrap;line-height:14px}
 .research-board-history-state{font-size:11px;min-width:0;overflow:hidden;text-overflow:ellipsis}.research-board-history-state.completed{color:#39805b}.research-board-history-state.failed{color:var(--danger)}
 @media(max-width:560px){.research-board-history{width:104px;padding-inline:3px}.research-board-history-meta{flex-wrap:wrap;gap:1px}.research-board-history-row{padding-inline:3px}}
+
+/* Actual routed signal only; one transient smooth path and message capsule.
+   Existing dependency routes, card positions, hover and track remain unchanged. */
+.research-board-signal-motion{pointer-events:none;color:var(--muted)}
+.research-board-signal-path{stroke:currentColor;stroke-width:1.5;stroke-dasharray:5 3;stroke-opacity:.65;fill:none}
+.research-board-signal-dot{fill:var(--ink);stroke:var(--surface);stroke-width:1.4}
+.research-board-signal-bubble{position:absolute;width:144px;height:30px;box-sizing:border-box;padding:5px 7px;border-radius:5px;border:1px solid var(--line);background:var(--surface);color:var(--ink);font-size:11px;line-height:18px;white-space:nowrap;overflow:hidden;text-overflow:ellipsis;pointer-events:none;z-index:4}
+.research-board-title{overflow:hidden;text-overflow:ellipsis;white-space:nowrap}
+.research-board-graph-records{display:inline-flex;align-items:center;justify-content:center;margin-left:5px;width:27px;height:27px;background:transparent;color:var(--ink);border:0;border-radius:4px;padding:5px;cursor:pointer}
+.research-board-graph-records:hover{background:var(--hover)}
+.research-board-graph-records svg{width:17px;height:17px}
+.graph-records-dialog{border:1px solid var(--line);border-radius:7px;background:var(--surface);color:var(--ink);padding:0;width:min(520px,90vw);max-height:min(470px,75vh);overflow:hidden;box-shadow:none}
+.graph-records-dialog::backdrop{background:rgba(0,0,0,.15)}
+.graph-records-header,.graph-records-tabs{display:flex;align-items:center;gap:8px;padding:8px 14px}.graph-records-header{justify-content:space-between;font-size:14px}
+.graph-records-close,.graph-records-tab{border:0;background:transparent;color:inherit;padding:6px 10px;border-radius:4px;font:inherit;cursor:pointer}
+.graph-records-tab.selected,.graph-records-tab:hover,.graph-records-close:hover{background:var(--hover)}
+.graph-records-content{padding:8px 14px 14px;overflow:auto;max-height:340px;font-size:13px;line-height:1.5}
+.graph-records-row{display:flex;justify-content:space-between;gap:12px;align-items:center;padding:6px 2px}
+.graph-records-value{font-family:var(--mono,monospace);text-align:right}
+.graph-records-proposal{padding:7px 0}

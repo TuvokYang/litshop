@@ -4,7 +4,7 @@ import {
   ResearchTaskStatus,ResearchTodoStatus,ResearchRole,ResearchWorkCoverage,ResearchTurnOutcome,ResearchTokenBasis,
   type ResearchProgressHeader,type ResearchProgressPage,type ResearchTaskProjection,type ResearchTodoProjection,type ResearchAttemptProjection,type ResearchSummary,type ResearchTaskTimes,type ResearchMeasuredWork,type ResearchRecordedTurn,type ResearchObservedExecution,type ResearchToolCounts,type ResearchAgentReceipt,type ResearchProgressScope,
 } from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
-import {metadataUuid,metadataProfileId,metadataRevision,metadataText,legacySummaryText,observedExecution,type ObservedExecution,type ResearchSnapshot,type ProgressTaskRow,type TodoRow,type ProgressAttemptRow,type ProgressTimes,type EffectiveWork,type RecordedTurn,type ActualAgent,type AssignedRole,type CommittedSummary,type ToolCounts,type TaskState,type Role,type Statistics} from '../../../ui/webview/src/contracts';
+import {metadataUuid,metadataProfileId,metadataRevision,metadataText,legacySummaryText,observedExecution,type ObservedExecution,type ResearchSnapshot,type ProgressTaskRow,type TodoRow,type ProgressAttemptRow,type ProgressTimes,type EffectiveWork,type RecordedTurn,type ActualAgent,type AssignedRole,type CommittedSummary,type ToolCounts,type TaskState,type Role,type Statistics,type GraphPinSummary,type GraphControlSummary} from '../../../ui/webview/src/contracts';
 import {decodeTaskCardDetail,decodeTaskCardDetailQuery,type TaskCardDetail,type TaskCardDetailQuery} from '../../../ui/webview/src/task-card-details';
 import type {ProgressSelectionInput,ApplicationClient} from './rpc';
 import {decodeHandoffQuery,type HandoffQuery} from '../../../ui/webview/src/handoff-presentation';
@@ -37,7 +37,22 @@ function actualAgent(scope:ResearchProgressScope,a?:ResearchAgentReceipt):Actual
     &&revisionText(r.projectGeneration)!==undefined&&r.projectGeneration<=scope.projectGeneration
     &&metadataUuid(r.bindingId)&&revisionText(r.bindingRevision)!==undefined
     &&metadataProfileId(a.profileId)&&revisionText(a.profileRevision)!==undefined&&metadataText(r.name,128);
-  return exact?{name:a.profileName,role,roleName:r!.name}:{name:a.profileName};
+  return exact?{name:a.profileName,role,roleName:r!.name,...(revisionText(a.graphRevision)?{graphRevision:revisionText(a.graphRevision)}:{})}:{name:a.profileName};
+}
+function pinSummary(scope:ResearchProgressScope,row:ResearchTaskProjection):GraphPinSummary|undefined{
+  const p=row.graphPin;if(!p)return undefined;
+  if(!revisionText(p.projectGeneration)||p.projectGeneration>scope.projectGeneration||!revisionText(p.graphRevision))throw Error('Invalid saved graph pin');
+  return {projectGeneration:p.projectGeneration.toString(),graphRevision:p.graphRevision.toString()};
+}
+function controlSummary(scope:ResearchProgressScope,header:ResearchProgressHeader):GraphControlSummary|undefined{
+  const g=header.graphControl;if(!g)return undefined;
+  const savedRevision=revisionText(g.savedRevision),savedGeneration=revisionText(g.savedGeneration);
+  const childRoles=g.childRoles.map(r=>actualRole(r));
+  if((g.savedRevision!==undefined)!==(savedRevision!==undefined)||(g.savedGeneration!==undefined)!==(savedGeneration!==undefined)
+    ||(savedRevision===undefined)!==(savedGeneration===undefined)||(g.savedRevision!==undefined&&g.savedRevision>(scope.scheduleRevision??0n))
+    ||(g.savedGeneration!==undefined&&g.savedGeneration>scope.projectGeneration)||childRoles.length>32||childRoles.some(r=>!r||r==='coordinator')
+    ||g.pendingProposals.length>128||g.pendingProposals.some((p,i,rows)=>!revisionText(p.sequence)||!revisionText(p.sourceTurn)||p.sequence>(scope.scheduleRevision??0n)||p.editCount<1||p.editCount>64||p.pinCount>32||(i>0&&rows[i-1].sequence>=p.sequence))||(g.savedGrant?(!savedRevision||childRoles.length===0||!g.maxPins||g.maxPins>32||!(g.topology||g.taskRules||g.roleTemplate)):(g.topology||g.taskRules||g.roleTemplate||g.maxPins!==undefined||childRoles.length>0)))throw Error('Invalid saved graph scope');
+  return {savedRevision,savedGeneration,savedGrant:g.savedGrant,topology:g.topology,taskRules:g.taskRules,roleTemplate:g.roleTemplate,maxPins:g.maxPins,childRoles:childRoles as Role[],pendingProposals:g.pendingProposals.map(p=>({sequence:p.sequence.toString(),sourceTurn:p.sourceTurn.toString(),baseRevision:p.baseRevision.toString(),editCount:p.editCount,pinCount:p.pinCount}))};
 }
 function taskIdentity(scope:ResearchProgressScope,row:ResearchTaskProjection){
   if(!metadataUuid(scope.projectId)||!revisionText(scope.projectGeneration)||!metadataUuid(row.id)
@@ -118,7 +133,7 @@ function execution(r?:ResearchObservedExecution):ObservedExecution|undefined {
 }
 function count(c?:{done:number;total:number}){if(!c)throw Error('Research counts unavailable');return {done:c.done,total:c.total};}
 function projectTask(scope:ResearchProgressScope,row:ResearchTaskProjection):ProgressTaskRow{
-  return {id:row.id,title:row.title,status:taskStatus(row.status),parentId:row.parentId,todoCounts:count(row.todoProgress),times:times(row.times),actualAgent:actualAgent(scope,row.actualAttemptAgent),effectiveWork:work(row.effectiveWork),execution:execution(row.execution),latestTurn:recorded(row.latestRecordedTurn),dependencies:[...row.dependencies],blockedBy:[...row.blockedBy],resultUsable:row.resultUsable,...taskMetadata(scope,row)};
+  return {id:row.id,title:row.title,status:taskStatus(row.status),parentId:row.parentId,todoCounts:count(row.todoProgress),times:times(row.times),actualAgent:actualAgent(scope,row.actualAttemptAgent),effectiveWork:work(row.effectiveWork),execution:execution(row.execution),latestTurn:recorded(row.latestRecordedTurn),dependencies:[...row.dependencies],blockedBy:[...row.blockedBy],resultUsable:row.resultUsable,graphPin:pinSummary(scope,row),...taskMetadata(scope,row)};
 }
 function todo(row:ResearchTodoProjection):TodoRow{
   return {id:row.id,title:row.title,status:todoStatus(row.status),startMs:millis(row.startedMs),endMs:millis(row.endedMs),invalidatedMs:millis(row.invalidatedMs),effectiveWork:work(row.effectiveWork),reason:row.invalidatedReason};
@@ -133,9 +148,9 @@ export function projectSnapshot(header:ResearchProgressHeader,tasks:PageSet<Rese
   const revision=required(scope.scheduleRevision??scope.projectGeneration,'revision');
   // For project presentation taskId equals projectId ONLY for stale intent binding;
   // the shared renderer suppresses single-task status in project mode.
-  const progress={selection:task?'task' as const:'project' as const,projectTitle:header.projectName,projectGeneration:revisionText(scope.projectGeneration),taskCounts:count(header.taskProgress),todoCounts:count(task?task.todoProgress:header.todoProgress),transcriptAvailable:false,
+  const progress={selection:task?'task' as const:'project' as const,projectTitle:header.projectName,projectGeneration:revisionText(scope.projectGeneration),graphControl:controlSummary(scope,header),taskCounts:count(header.taskProgress),todoCounts:count(task?task.todoProgress:header.todoProgress),transcriptAvailable:false,
     hasMoreTodos:todos.rows.length<todos.total,
-    ...(task?{times:times(task.times),actualAgent:actualAgent(scope,task.actualAttemptAgent),effectiveWork:work(task.effectiveWork),execution:execution(task.execution),latestTurn:recorded(task.latestRecordedTurn),attempts:attempts?.rows.map(row=>attempt(scope,row)),hasMoreAttempts:attempts?attempts.rows.length<attempts.total:undefined,...taskMetadata(scope,task)}:{tasks:tasks.rows.map(row=>projectTask(scope,row)),canSelectTask:tasks.rows.length>0,hasMoreTasks:tasks.rows.length<tasks.total}),
+    ...(task?{graphPin:pinSummary(scope,task),times:times(task.times),actualAgent:actualAgent(scope,task.actualAttemptAgent),effectiveWork:work(task.effectiveWork),execution:execution(task.execution),latestTurn:recorded(task.latestRecordedTurn),attempts:attempts?.rows.map(row=>attempt(scope,row)),hasMoreAttempts:attempts?attempts.rows.length<attempts.total:undefined,...taskMetadata(scope,task)}:{tasks:tasks.rows.map(row=>projectTask(scope,row)),canSelectTask:tasks.rows.length>0,hasMoreTasks:tasks.rows.length<tasks.total}),
   };
   return {projectId:scope.projectId,taskId:task?.id??scope.projectId,revision,taskTitle:task?.title??header.projectName,status:task?taskStatus(task.status):'pending',role:task?actualAgent(scope,task.actualAttemptAgent)?.role:undefined,
     progress,todos:todos.rows.map(todo),messages:[],canSend:false,canStop:false,canAttach:false,queueModes:[],queue:[],attachments:[]};

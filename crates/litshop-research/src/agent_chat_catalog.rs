@@ -12,7 +12,7 @@ mod message_storage;
 #[path="task_manual_chat_storage.rs"]
 mod manual_storage;
 pub use manual_storage::{ManualTaskSource,ManualChatHeader,ManualEpochReceipt,ManualTurnReceipt};
-pub(crate) use manual_storage::ManualCatalog;
+pub(crate) use manual_storage::{ManualCatalog,ManualActivityLease,ManualArchiveLease,hold_manual_activity,export_manual_history,restore_manual_history,MAX_PORTABLE_MANUAL_BYTES};
 
 // Distinct admission, transport and compatibility budgets. The v3 SQL
 // constraints and full-record GPUI/portable v1 readers still require the
@@ -170,6 +170,11 @@ impl ChatCatalog {
     }
     pub fn hold(&self,id:&str) -> Result<ChatPresence> {
         ensure!(self.writable,"Read-only chat catalog");
+        self.hold_presence_file(id)
+    }
+    // Archive freeze only: lock the old per-chat writer lane while keeping
+    // the SQLite reader genuinely read-only. This never enables save APIs.
+    fn hold_presence_file(&self,id:&str)->Result<ChatPresence>{
         uuid(id)?;
         let path=self.path.with_extension(format!("chat-{id}.lock"));
         regular(&path)?;

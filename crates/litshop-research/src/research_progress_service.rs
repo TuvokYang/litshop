@@ -61,7 +61,19 @@ pub struct ProgressHeader{
     /// Bodies and original wire prompts/results require a separate,
     /// independently scoped owner-facing archive API; not implemented here.
     pub transcript_text_available:bool,
+    pub graph_control:Option<GraphControlSummary>,
 }
+/// Durable saved policy only; never infer a live owner-process grant.
+#[derive(Clone,Debug,PartialEq,Eq,Serialize)]
+pub struct GraphControlSummary {
+    pub saved_revision:Option<u64>,pub saved_generation:Option<u64>,
+    pub saved_grant:bool,pub topology:bool,pub task_rules:bool,pub role_template:bool,
+    pub max_pins:Option<u8>,pub child_roles:Vec<StudyAgentRole>,pub pending_proposals:Vec<GraphProposalSummary>,
+}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize)]
+pub struct GraphProposalSummary {pub sequence:u64,pub source_turn:u64,pub base_revision:u64,pub edit_count:usize,pub pin_count:usize}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize)]
+pub struct TaskGraphPinSummary {pub project_generation:u64,pub graph_revision:u64}
 #[derive(Clone,Debug,PartialEq,Eq,Serialize)]
 pub struct RoleReceipt{
     pub project_id:String,pub project_generation:u64,
@@ -75,11 +87,13 @@ pub struct AgentReceipt{
     /// Exact role receipt from the started attempt, never guessed from
     /// profile role flags, current role pool or task assignment.
     pub role:Option<RoleReceipt>,
+    pub graph_revision:Option<u64>,
 }
 fn agent_receipt(receipt:&AttemptAgentReceipt,project:&str)->AgentReceipt{
     AgentReceipt{profile_id:receipt.profile_id.clone(),profile_revision:receipt.profile_revision,
         profile_name:receipt.profile_name.clone(),executable_sha256:receipt.executable_sha256.clone(),
         prompt_sha256:receipt.prompt_sha256.clone(),
+        graph_revision:receipt.role.as_ref().filter(|r|r.project_id==project).and_then(|_|receipt.prompt_graph.as_ref().map(|g|g.revision)),
         role:receipt.role.as_ref().filter(|r|r.project_id==project).map(|r|RoleReceipt{
             project_id:r.project_id.clone(),project_generation:r.project_generation,binding_id:r.binding_id.clone(),
             binding_revision:r.binding_revision,role:r.role,name:r.name.clone(),
@@ -136,6 +150,7 @@ pub struct TaskProjection{
     pub effective_work:Option<MeasuredWork>,
     pub latest_recorded_turn:Option<RecordedTurnStatistics>,
     pub execution:Option<ObservedExecution>,
+    pub graph_pin:Option<TaskGraphPinSummary>,
 }
 #[derive(Clone,Debug,PartialEq,Eq,Serialize)]
 pub struct TodoProjection{
@@ -196,6 +211,11 @@ pub struct ResearchHandoffRow{
 pub struct ResearchHandoffPage{
     pub scope:ProgressScope,pub participant:String,pub rows:Vec<ResearchHandoffRow>,pub next_after_sequence:Option<u64>,
 }
+pub struct ResearchBoardSignalsPage {
+    pub scope:ProgressScope,pub after_sequence:u64,pub high_water_sequence:u64,
+    pub rows:Vec<ResearchHandoffRow>,pub next_after_sequence:Option<u64>,
+}
+
 
 // Intentionally not serializable, not Debug, and not a filesystem grant.
 // A server must hold it under the already authenticated owner's context,
@@ -330,14 +350,29 @@ impl ResearchProgressView{
                 project_generation:project_state.generation,schedule_revision:None,schedule_sha256:None},
             project_name:project_state.name.clone(),schedule_initialized:false,schedule_title:None,
             total_tasks:0,total_todos:0,total_attempts:0,task_progress:(0,0).into(),todo_progress:(0,0).into(),
-            effective_work_archive:ArchiveAvailability::Missing,telemetry_archive:ArchiveAvailability::Missing,transcript_text_available:false,
+            effective_work_archive:ArchiveAvailability::Missing,telemetry_archive:ArchiveAvailability::Missing,transcript_text_available:false,graph_control:None,
         },tasks:vec![],todos:vec![],attempts:vec![],events:vec![],events_discarded_through:0,coordinator:None,coordinator_history:None,task_history_attempts:vec![],task_history_archives:None,task_history:None,handoffs:vec![]};
         if !absent{
             let binding=unavailable(StudyScheduleBinding::open(&project.root().join("schedule")))?;
-            let ProgressCapture{dashboard,stamp,attempts,delegations,events,events_discarded_through,summary_source_revisions,coordinator,coordinator_actors,handoffs}=unavailable(binding.capture_progress())?;
+            let ProgressCapture{dashboard,stamp,attempts,delegations,events,events_discarded_through,summary_source_revisions,coordinator,coordinator_actors,handoffs,graph_pins,graph_scope,pending_graph_proposals}=unavailable(binding.capture_progress())?;
             view.events=events;view.events_discarded_through=events_discarded_through;
             ensure!(handoffs.iter().all(|r|r.project_id==project_state.id&&r.project_generation<=project_state.generation),"Handoff journal scope mismatch");
             view.handoffs=handoffs;
+            if let Some(record)=graph_scope.as_ref(){ensure!(record.project_id==project_state.id&&record.generation<=project_state.generation,"Graph scope journal mismatch");}
+            ensure!(pending_graph_proposals.keys().all(|(id,g)|id==&project_state.id&&*g<=project_state.generation),"Graph proposal journal mismatch");
+            let mut pending_graph_proposals=pending_graph_proposals.get(&(project_state.id.clone(),project_state.generation)).cloned().unwrap_or_default();
+            pending_graph_proposals.sort_unstable_by_key(|p|p.sequence);
+            if graph_scope.is_some()||!pending_graph_proposals.is_empty()||!graph_pins.is_empty(){
+                let policy=graph_scope.as_ref().and_then(|r|r.policy.as_ref());
+                view.header.graph_control=Some(GraphControlSummary{
+                    saved_revision:graph_scope.as_ref().map(|r|r.revision),saved_generation:graph_scope.as_ref().map(|r|r.generation),
+                    saved_grant:policy.is_some(),topology:policy.is_some_and(|p|p.topology),task_rules:policy.is_some_and(|p|p.task_rules),
+                    role_template:policy.is_some_and(|p|p.role_template),max_pins:policy.map(|p|p.max_pins),
+                    child_roles:policy.map(|p|p.children.iter().map(|b|b.role).collect()).unwrap_or_default(),
+                    pending_proposals:pending_graph_proposals,
+                });
+            }
+            ensure!(graph_pins.values().all(|p|p.project_id==project_state.id&&p.project_generation<=project_state.generation),"Graph pin journal mismatch");
             ensure!(coordinator.as_ref().is_none_or(|m|m.project_id==project_state.id),"Coordinator journal scope mismatch");
             view.coordinator=coordinator;
             ensure!(current(),"Progress request cancelled");
@@ -377,7 +412,8 @@ impl ResearchProgressView{
                     committed_summary:crate::task_projection_metadata::committed_summary(&project_state,t,timeline,
                         summary_source_revisions.get(&t.id).copied(),dashboard.task_summaries.get(&t.id)),
                     delegation:delegations.get(&t.id).map(Into::into),effective_work:lookup_work(&dashboard,&work,&t.id,None),
-                    latest_recorded_turn:statistics.get(&t.id).cloned(),execution:usage.tasks.get(&t.id).cloned()});
+                    latest_recorded_turn:statistics.get(&t.id).cloned(),execution:usage.tasks.get(&t.id).cloned(),
+                    graph_pin:graph_pins.get(&t.id).map(|p|TaskGraphPinSummary{project_generation:p.project_generation,graph_revision:p.graph.revision})});
             }
             view.todos=dashboard.todos.iter().map(|t|TodoProjection{id:t.id.clone(),task_id:t.task_id.clone(),title:t.title.clone(),
                 revision:t.revision,status:t.status,created_ms:t.created_ms,updated_ms:t.updated_ms,started_ms:t.started_ms,ended_ms:t.ended_ms,
@@ -486,6 +522,26 @@ impl ResearchProgressView{
         let next_after_sequence=if rows.next().is_some(){result.last().map(|r|r.summary.sequence)}else{None};
         self.check_current(current)?;
         Ok(ResearchHandoffPage{scope:scope.clone(),participant:participant.into(),rows:result,next_after_sequence})
+    }
+    /// Exact current-project graph signal enqueue events only. The immutable
+    /// retained handoff summaries are already captured with the journal head;
+    /// never reopen a scheduler, scan participants or retrieve a payload.
+    pub fn board_signals(&self,scope:&ProgressScope,after:u64,limit:usize,result_guard:&litshop_plugins::execution_result_guard::ResultGuard,current:&dyn Fn()->bool)->Result<ResearchBoardSignalsPage>{
+        ensure!(scope==&self.header.scope&&(1..=32).contains(&limit),"Invalid board signal scope or limit");
+        let high=scope.schedule_revision.context("Board signal journal unavailable")?;
+        ensure!(after<=high,"Board signal cursor exceeds current view");
+        self.check_current(current)?;
+        let offset=self.handoffs.partition_point(|row|row.sequence<=after);
+        let mut rows=self.handoffs[offset..].iter().filter(|r|r.route.is_some()&&r.project_id==scope.project_id&&r.project_generation==scope.project_generation);
+        let mut result=Vec::new();
+        for summary in rows.by_ref().take(limit){
+            ensure!(summary.sequence<=high&&summary.revision<=high,"Board signal outside captured journal");
+            result_guard.check_json(&serde_json::to_value(summary)?)?;
+            result.push(ResearchHandoffRow{direction:crate::study_scheduler::HandoffDirection::Outgoing,summary:summary.clone(),payload:None});
+        }
+        let next_after_sequence=if rows.next().is_some(){result.last().map(|r|r.summary.sequence)}else{None};
+        self.check_current(current)?;
+        Ok(ResearchBoardSignalsPage{scope:scope.clone(),after_sequence:after,high_water_sequence:high,rows:result,next_after_sequence})
     }
     pub fn header(&self,current:&dyn Fn()->bool)->Result<ProgressHeader>{
         self.check_current(current)?;Ok(self.header.clone())
@@ -624,7 +680,7 @@ mod tests{
         let first=running(&mut s,&parent,None)?;
         s.finish(&parent,&first,TaskStatus::Failed,"NEVER_PROJECT_OUTPUT")?;
         s.retry(&parent,task_revision(&s,&parent)?,"owner reviewed retry")?;
-        let actual=AttemptAgentReceipt{profile_id:"fixture-profile".into(),profile_revision:3,profile_name:"Fixture Agent".into(),
+        let actual=AttemptAgentReceipt{prompt_graph:None, profile_id:"fixture-profile".into(),profile_revision:3,profile_name:"Fixture Agent".into(),
             executable_sha256:"a".repeat(64),prompt_sha256:"b".repeat(64),
             role:Some(AttemptRoleReceipt{project_id:project.id.clone(),project_generation:project.generation,
                 binding_id:Uuid::new_v4().to_string(),binding_revision:2,role:StudyAgentRole::Coordinator,name:"Lead".into()})};
@@ -699,7 +755,7 @@ mod tests{
         let mut s=store(&p)?;
         let parent=s.add_task(task_spec("Parent",vec![],None))?;
         let other=s.add_task(task_spec("Another branch",vec![],None))?;
-        let agent=AttemptAgentReceipt{profile_id:lead,profile_revision:1,profile_name:"Lead profile".into(),
+        let agent=AttemptAgentReceipt{prompt_graph:None, profile_id:lead,profile_revision:1,profile_name:"Lead profile".into(),
             executable_sha256:"a".repeat(64),prompt_sha256:"b".repeat(64),role:Some(AttemptRoleReceipt{
                 project_id:project.id.clone(),project_generation:project.generation,binding_id:lead_binding.id.clone(),
                 binding_revision:lead_binding.revision,role:StudyAgentRole::Coordinator,name:lead_binding.name.clone(),
@@ -761,7 +817,7 @@ mod tests{
     fn persisted_turn_metrics_require_exact_attempt_profile_and_transcript_link()->Result<()>{
         let(tmp,p)=setup()?;let identity=p.snapshot()?;let mut s=store(&p)?;
         let task=s.add_task(task_spec("Metric",vec![],None))?;
-        let agent=AttemptAgentReceipt{profile_id:"fixture".into(),profile_revision:1,profile_name:"Fixture".into(),
+        let agent=AttemptAgentReceipt{prompt_graph:None, profile_id:"fixture".into(),profile_revision:1,profile_name:"Fixture".into(),
             executable_sha256:"a".repeat(64),prompt_sha256:"b".repeat(64),role:None};
         let run=running(&mut s,&task,Some(agent.clone()))?;
         let base=tmp.path().join("archive");fs::create_dir(&base)?;

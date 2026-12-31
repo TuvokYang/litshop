@@ -10,7 +10,7 @@ import type {CoordinatorSnapshot} from './coordinator-presentation.js';
 import {AgentSettingsView} from './agent-settings-view.js';
 import {ResearchBoardShell,projectBoardProjection} from './research-board-shell.js';
 import {createBoardGraphMount} from './research-board-graph.js';
-import {layoutTopologyForViewport,topologyFitScale} from './topology-layout.js';
+import {layoutTopologyForViewport,topologyFitScale,routeTopologyEdge,type TopologyLayout} from './topology-layout.js';
 import {createBoardTrackMount,projectBoardEvents,type BoardStreamRecord} from './research-board-events.js';
 import {taskDisplayTitle,type CommandEnvelope,type ResearchSnapshot} from './contracts.js';
 import {BrowserReadHost,previewErrorCategory,parsePreviewSelection,refreshedStylesheet,type AssetsVersion,type PreviewSelection,type BrowserCapabilities,type LibraryPage,type ProjectPage,type ResearchProject,type IndependentChatPage,type IndependentChatSummary} from './browser-host.js';
@@ -343,7 +343,7 @@ class BrowserWorkbench{
    const same=this.researchBoard&&this.boardScope?.projectId===board.projectId&&this.boardScope.generation===board.generation;
    if(same&&this.researchBoard!.update(board)){/* exact same journal scope; retain visual queue and graph coordinates */}
    else{this.researchBoard?.dispose();this.researchView.applyHostMessage({version:1,type:'research.clear'});
-    const mount=createBoardGraphMount({layout:(input,viewport)=>layoutTopologyForViewport(input,viewport),fit:topologyFitScale},()=>this.locale,this.caps?.researchTaskDetails===true?async(query,signal)=>{const p=this.project,s=this.projectSnapshot;if(!p||!s||!this.researchBoard||this.mode!=='research'||p.id!==query.projectId||p.generation!==query.generation||s.revision!==query.revision||signal.aborted)return;return this.backend.taskCardDetails(p,s,query,signal)}:undefined);
+    const mount=createBoardGraphMount({layout:(input,viewport)=>layoutTopologyForViewport(input,viewport),fit:topologyFitScale,routeCommunication:(layout,edge)=>routeTopologyEdge(layout as TopologyLayout,edge)},()=>this.locale,this.caps?.researchTaskDetails===true?async(query,signal)=>{const p=this.project,s=this.projectSnapshot;if(!p||!s||!this.researchBoard||this.mode!=='research'||p.id!==query.projectId||p.generation!==query.generation||s.revision!==query.revision||signal.aborted)return;return this.backend.taskCardDetails(p,s,query,signal)}:undefined);
     // Capability absence is real. Do not derive a fake event timeline from
     // current-state project tasks/checklists or create an inferred Coordinator.
     const track=this.caps?.researchProgressEvents===true?createBoardTrackMount(()=>this.researchBoard?.graph,()=>this.locale):undefined;

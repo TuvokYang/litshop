@@ -48,6 +48,9 @@ pub(crate) struct ProgressCapture {
     pub coordinator:Option<CoordinatorProgress>,
     pub coordinator_actors:Vec<CoordinatorActor>,
     pub handoffs:Vec<HandoffProgressSummary>,
+    pub graph_pins:BTreeMap<String,SavedTaskGraphPin>,
+    pub graph_scope:Option<GraphControlScopeRecord>,
+    pub pending_graph_proposals:BTreeMap<(String,u64),Vec<crate::research_progress_service::GraphProposalSummary>>,
 }
 impl StudyScheduleBinding {
     pub(super) fn read_only_connection(&self)->Result<Connection>{
@@ -121,7 +124,16 @@ impl StudyScheduleBinding {
         let (events,events_discarded_through)=events.finish();
         let summary_source_revisions=projection.tasks.iter().filter_map(|(id,record)|
             record.summary.as_ref().map(|_|(id.clone(),record.summary_source_revision))).collect();
-        Ok(ProgressCapture{dashboard:projection.dashboard(),stamp:(head.seq,head.digest),attempts,delegations,events,events_discarded_through,summary_source_revisions,coordinator:projection.coordinator.main.clone(),coordinator_actors,handoffs:projection.handoff_progress_summaries()?})
+        let graph_pins=projection.tasks.iter().filter_map(|(id,r)|r.graph_pin.clone().map(|pin|(id.clone(),pin))).collect();
+        let graph_scope=projection.graph_control_scope.clone();
+        let mut pending_graph_proposals=BTreeMap::new();
+        for r in projection.graph_proposals.values().filter(|r|r.state==GraphProposalState::Pending){
+            pending_graph_proposals.entry((r.project_id.clone(),r.project_generation)).or_insert_with(Vec::new).push(crate::research_progress_service::GraphProposalSummary{
+                sequence:r.sequence,source_turn:r.source_turn,base_revision:r.request.base_revision,
+                edit_count:r.request.edits.len(),pin_count:r.pin_requests.len(),
+            });
+        }
+        Ok(ProgressCapture{graph_pins,graph_scope,pending_graph_proposals,dashboard:projection.dashboard(),stamp:(head.seq,head.digest),attempts,delegations,events,events_discarded_through,summary_source_revisions,coordinator:projection.coordinator.main.clone(),coordinator_actors,handoffs:projection.handoff_progress_summaries()?})
     }
     /// Read exactly one selected completion event by its verified sequence.
     /// The general progress replay retained only a canonical fingerprint, not
@@ -170,10 +182,10 @@ impl StudyScheduleBinding {
             params![row.sequence,MAX_EVENT as u64],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
         ensure!(time==row.created_ms&&body.len()<=MAX_EVENT&&digest==hash(row.sequence,time,&previous,&body),"Handoff journal row changed");
         let action:Action=serde_json::from_str(&body)?;
-        let Action::Handoff{operation:handoff::HandoffEvent::Enqueue{id,project_id,project_generation,submission}}=action else{
+        let Action::Handoff{operation:handoff::HandoffEvent::Enqueue{id,project_id,project_generation,submission,route}}=action else{
             anyhow::bail!("Verified handoff source event unavailable")
         };
-        ensure!(id==row.event_id&&project_id==row.project_id&&project_generation==row.project_generation&&row.matches_payload(&submission)?,"Handoff source differs from captured record");
+        ensure!(id==row.event_id&&project_id==row.project_id&&project_generation==row.project_generation&&row.matches_payload(&submission,&route)?,"Handoff source differs from captured record");
         tx.commit()?;self.current()?;Ok(submission)
     }
     /// Lightweight publication fence against a newer committed journal head.
@@ -186,5 +198,58 @@ impl StudyScheduleBinding {
         tx.commit()?;
         self.current()?;
         Ok(head.seq==expected.0&&head.digest==expected.1)
+    }
+}
+
+impl StudyScheduleBinding{
+    /// Validate all detached historical manual source bindings in a single
+    /// full hash-chain read. Reconstruct only the needed historical prefix;
+    /// the source can predate a later retry/invalidated task revision.
+    pub(crate) fn verify_manual_sources(&self,project_id:&str,current_generation:u64,
+        sources:&[crate::agent_chat_catalog::ManualTaskSource])->Result<Vec<crate::archive_history::ManualEpochFence>>{
+        if sources.is_empty(){return Ok(vec![])}
+        ensure!(sources.len()<=4096,"Manual source archive count exceeds bound");
+        let mut needed=BTreeMap::<u64,Vec<&crate::agent_chat_catalog::ManualTaskSource>>::new();
+        for s in sources{
+            ensure!(s.project_id==project_id&&s.project_generation>0&&s.project_generation<=current_generation,
+                "Manual source project generation differs");
+            needed.entry(s.task_revision).or_default().push(s);
+        }
+        let max=*needed.keys().next_back().unwrap();
+        let mut prefix=Projection::default();
+        let mut claims=BTreeMap::<(String,String),u64>::new();
+        let mut epochs=vec![];
+        let mut db=self.read_only_connection()?;
+        let tx=db.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let (_,head)=load_projection_observing(&tx,|a,seq,time|{
+            if seq>max{return Ok(())}
+            prefix.apply(seq,a,false)?;prefix.observe_time(a,time);
+            if let Action::Claim{id,run,..}=a{claims.insert((id.clone(),run.clone()),seq);}
+            if let Some(rows)=needed.remove(&seq){
+                for s in rows{
+                    let r=prefix.tasks.get(&s.task_id).context("Archived manual task source missing")?;
+                    ensure!(r.task.revision==s.task_revision&&r.task.status==s.status&&r.task.active_run.is_none()
+                        &&matches!(s.status,TaskStatus::Succeeded|TaskStatus::Failed|TaskStatus::Cancelled|TaskStatus::Interrupted|TaskStatus::Invalidated)
+                        &&r.timeline.last_run==s.attempt_id,"Archived manual terminal source differs");
+                    let claim=s.attempt_id.as_ref().and_then(|id|claims.get(&(s.task_id.clone(),id.clone())).copied());
+                    ensure!(claim==s.attempt_claim_revision,"Archived manual source claim revision differs");
+                    if let Some(agent)=&r.timeline.last_agent{
+                        if let Some(role)=&agent.role{
+                            ensure!(role.project_id==s.project_id&&role.project_generation<=s.project_generation,"Manual source attempt has foreign scope");
+                        }
+                    }
+                    if s.source_epoch.is_some(){
+                        let started_ms=r.timeline.started_ms.context("Original manual source has no observed attempt start")?;
+                        let ended_ms=r.timeline.ended_ms.context("Original manual source has no observed attempt end")?;
+                        ensure!(ended_ms>=started_ms,"Invalid original task attempt window");
+                        let role_generation=r.timeline.last_agent.as_ref().and_then(|a|a.role.as_ref()).map(|r|r.project_generation);
+                        epochs.push(crate::archive_history::ManualEpochFence{source:(*s).clone(),started_ms,ended_ms,role_generation});
+                    }
+                }
+            }
+            Ok(())
+        })?;
+        ensure!(needed.is_empty()&&head.seq>=max,"Archived manual source revision missing");
+        tx.commit()?;self.current()?;Ok(epochs)
     }
 }

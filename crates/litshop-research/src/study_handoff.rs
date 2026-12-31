@@ -10,6 +10,9 @@ use litshop_plugins::execution_result_guard::ResultGuard;
 #[path="study_handoff_delivery.rs"]
 mod delivery;
 pub use delivery::*;
+#[path="study_handoff_signal.rs"]
+mod signal;
+pub use signal::*;
 
 pub const MAX_HANDOFFS:usize=1024;
 pub const MAX_HANDOFF_ATTEMPTS:u8=3;
@@ -148,6 +151,7 @@ impl HandoffState{fn pending(&self)->bool{matches!(self,Self::Queued|Self::Offer
 pub struct HandoffRecord{
     pub id:String,pub project_id:String,pub project_generation:u64,pub submission:HandoffSubmission,
     pub sequence:u64,pub revision:u64,pub created_ms:u64,pub updated_ms:u64,pub attempts:u8,pub state:HandoffState,
+    #[serde(default,skip_serializing_if="Option::is_none")] pub route:Option<RoutedHandoffReceipt>,
 }
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct HandoffReceipt{pub id:String,pub sequence:u64,pub duplicate:bool}
@@ -166,15 +170,16 @@ pub struct HandoffProgressSummary{
     pub source:HandoffEndpoint,pub target:HandoffEndpoint,pub kind:HandoffKind,pub summary:String,
     pub state:HandoffState,pub created_ms:u64,pub updated_ms:u64,pub attempts:u8,
     pub reference_count:u32,pub artifact_count:u32,pub todo_count:u32,pub payload_sha256:String,
+    #[serde(default,skip_serializing_if="Option::is_none")] pub route:Option<RoutedHandoffReceipt>,
 }
 impl HandoffProgressSummary{
     pub fn direction(&self,participant:&str)->Option<HandoffDirection>{
         if self.source.id()==participant{Some(HandoffDirection::Outgoing)}else if self.target.id()==participant{Some(HandoffDirection::Incoming)}else{None}
     }
-    pub(super) fn matches_payload(&self,submission:&HandoffSubmission)->Result<bool>{
+    pub(super) fn matches_payload(&self,submission:&HandoffSubmission,route:&Option<RoutedHandoffReceipt>)->Result<bool>{
         Ok(self.source==submission.source&&self.target==submission.target&&self.kind==submission.kind&&self.summary==submission.summary
             &&self.reference_count==submission.references.len() as u32&&self.artifact_count==submission.artifacts.len() as u32
-            &&self.todo_count==submission.remaining_todo_ids.len() as u32&&self.payload_sha256==format!("{:x}",Sha256::digest(serde_json::to_vec(submission)?)))
+            &&self.todo_count==submission.remaining_todo_ids.len() as u32&&self.route==*route&&self.payload_sha256==signal::handoff_payload_digest(submission,route.as_ref())?)
     }
 }
 #[derive(Clone,Default)]
@@ -182,11 +187,12 @@ pub(super) struct HandoffProjection{
     records:BTreeMap<String,HandoffRecord>,keys:BTreeMap<String,String>,project_id:Option<String>,offers:BTreeSet<String>,
     delivery_requests:BTreeMap<String,delivery::DeliveryRequest>,
     reclaims:BTreeMap<String,ReclaimRecord>,
+    signal_origins:BTreeMap<signal::SignalOriginKey,signal::RecordedSignalBatch>,
 }
 #[derive(Clone,Debug,Eq,PartialEq,Serialize,Deserialize)]
 #[serde(tag="operation",rename_all="snake_case",deny_unknown_fields)]
 pub(super) enum HandoffEvent{
-    Enqueue{id:String,project_id:String,project_generation:u64,submission:HandoffSubmission},
+    Enqueue{id:String,project_id:String,project_generation:u64,submission:HandoffSubmission,#[serde(default,skip_serializing_if="Option::is_none")]route:Option<RoutedHandoffReceipt>},
     Offer{id:String,expected:u64,offer_id:String},
     Resolve{id:String,expected:u64,offer_id:String,resolution:HandoffResolution},
     Delivery{ id:String, step:delivery::DeliveryEvent },
@@ -194,13 +200,16 @@ pub(super) enum HandoffEvent{
 }
 impl HandoffEvent{fn id(&self)->&str{match self{Self::Enqueue{id,..}|Self::Offer{id,..}|Self::Resolve{id,..}|Self::Delivery{id,..}|Self::Reclaim{id,..}=>id}}}
 impl Projection{
+    pub(super) fn pending_handoff_for_task_revision(&self,id:&str,revision:u64)->bool{
+        self.handoffs.records.values().any(|r|matches!(&r.submission.target,HandoffEndpoint::Task{task_id,revision:rev,attempt_id:None} if task_id==id&&*rev==revision)&&r.state.pending())
+    }
     pub(super) fn handoff_progress_summaries(&self)->Result<Vec<HandoffProgressSummary>>{
         let mut rows=self.handoffs.records.values().map(|r|Ok(HandoffProgressSummary{
             event_id:r.id.clone(),project_id:r.project_id.clone(),project_generation:r.project_generation,sequence:r.sequence,revision:r.revision,
             source:r.submission.source.clone(),target:r.submission.target.clone(),kind:r.submission.kind,summary:r.submission.summary.clone(),state:r.state.clone(),
             created_ms:r.created_ms,updated_ms:r.updated_ms,attempts:r.attempts,reference_count:r.submission.references.len() as u32,
             artifact_count:r.submission.artifacts.len() as u32,todo_count:r.submission.remaining_todo_ids.len() as u32,
-            payload_sha256:format!("{:x}",Sha256::digest(serde_json::to_vec(&r.submission)?)),
+            payload_sha256:signal::handoff_payload_digest(&r.submission,r.route.as_ref())?,route:r.route.clone(),
         })).collect::<Result<Vec<_>>>()?;
         rows.sort_by_key(|r|r.sequence);Ok(rows)
     }
@@ -241,19 +250,20 @@ impl Projection{
         match event{
             HandoffEvent::Delivery{id,step}=>self.apply_delivery(seq,id,step)?,
             HandoffEvent::Reclaim{id,step}=>self.apply_reclaim(seq,id,step)?,
-            HandoffEvent::Enqueue{id,project_id,project_generation,submission}=>{
+            HandoffEvent::Enqueue{id,project_id,project_generation,submission,route}=>{
                 submission.validate()?;
                 ensure!(handoff_id(id)&&handoff_id(project_id)&&*project_generation>0&&self.handoffs.project_id.as_ref().is_none_or(|x|x==project_id)&&!self.handoffs.records.contains_key(id)&&!self.handoffs.keys.contains_key(&submission.idempotency_key)&&self.handoffs.records.len()<MAX_HANDOFFS,"Invalid/replayed or excessive handoff");
                 self.validate_handoff_endpoint(&submission.source,project_id,*project_generation,true,true)?;
                 self.validate_handoff_endpoint(&submission.target,project_id,*project_generation,false,true)?;
                 self.validate_handoff_todos(&submission.source,&submission.remaining_todo_ids)?;
+                if let Some(provenance)=route{self.validate_routed_signal(project_id,*project_generation,submission,provenance,false)?;self.record_signal_origin(id,provenance)?;}
                 ensure!(self.handoffs.records.values().filter(|r|r.project_generation==*project_generation&&r.submission.target==submission.target&&r.state.pending()).count()<MAX_TARGET_PENDING,"Handoff inbox full");
                 self.handoffs.project_id=Some(project_id.clone());self.handoffs.keys.insert(submission.idempotency_key.clone(),id.clone());
-                self.handoffs.records.insert(id.clone(),HandoffRecord{id:id.clone(),project_id:project_id.clone(),project_generation:*project_generation,submission:submission.clone(),sequence:seq,revision:seq,created_ms:0,updated_ms:0,attempts:0,state:HandoffState::Queued});
+                self.handoffs.records.insert(id.clone(),HandoffRecord{id:id.clone(),project_id:project_id.clone(),project_generation:*project_generation,submission:submission.clone(),sequence:seq,revision:seq,created_ms:0,updated_ms:0,attempts:0,state:HandoffState::Queued,route:route.clone()});
             }
             HandoffEvent::Offer{id,expected,offer_id}=>{
                 let r=self.handoffs.records.get(id).context("Handoff missing")?;
-                ensure!(r.revision==*expected&&handoff_id(offer_id)&&!self.handoffs.offers.contains(offer_id)&&r.attempts<MAX_HANDOFF_ATTEMPTS&&matches!(r.state,HandoffState::Queued|HandoffState::RetryPending),"Stale, already offered, or exhausted handoff");
+                ensure!(r.route.is_none()&&r.revision==*expected&&handoff_id(offer_id)&&!self.handoffs.offers.contains(offer_id)&&r.attempts<MAX_HANDOFF_ATTEMPTS&&matches!(r.state,HandoffState::Queued|HandoffState::RetryPending),"Stale, already offered, or exhausted handoff");
                 self.validate_handoff_endpoint(&r.submission.source,&r.project_id,r.project_generation,true,false)?;
                 self.validate_handoff_endpoint(&r.submission.target,&r.project_id,r.project_generation,false,true)?;
                 let r=self.handoffs.records.get_mut(id).unwrap();r.attempts+=1;r.revision=seq;r.state=HandoffState::Offered{offer_id:offer_id.clone()};self.handoffs.offers.insert(offer_id.clone());
@@ -297,10 +307,10 @@ impl StudyStore{
             ensure!(current(),"Handoff review revoked");
             if let Some(id)=self.state.handoffs.keys.get(&submission.idempotency_key){
                 let old=self.current_handoff(snapshot,id)?;
-                ensure!(old.submission==submission,"Idempotency key reused with a different handoff");return Ok(HandoffReceipt{id:id.clone(),sequence:old.sequence,duplicate:true})
+                ensure!(old.route.is_none()&&old.submission==submission,"Idempotency key reused with a different handoff");return Ok(HandoffReceipt{id:id.clone(),sequence:old.sequence,duplicate:true})
             }
             let id=new_id();
-            self.append_guarded(vec![Action::Handoff{operation:HandoffEvent::Enqueue{id:id.clone(),project_id:snapshot.id.clone(),project_generation:snapshot.generation,submission}}],&current)?;
+            self.append_guarded(vec![Action::Handoff{operation:HandoffEvent::Enqueue{id:id.clone(),project_id:snapshot.id.clone(),project_generation:snapshot.generation,submission,route:None}}],&current)?;
             Ok(HandoffReceipt{id,sequence:self.head.seq,duplicate:false})
         })
     }
@@ -507,7 +517,7 @@ mod tests{
         let mut f=fixture()?;let guard=ResultGuard::default();
         f.store.finish(&f.source,&f.run,TaskStatus::Succeeded,"Archived work")?;
         let old=task(&f.store,&f.source);
-        let agent=AttemptAgentReceipt{profile_id:"synthetic".into(),profile_revision:1,profile_name:"Synthetic".into(),executable_sha256:"a".repeat(64),prompt_sha256:"b".repeat(64),
+        let agent=AttemptAgentReceipt{prompt_graph:None,profile_id:"synthetic".into(),profile_revision:1,profile_name:"Synthetic".into(),executable_sha256:"a".repeat(64),prompt_sha256:"b".repeat(64),
             role:Some(AttemptRoleReceipt{project_id:f.snapshot.id.clone(),project_generation:f.snapshot.generation,binding_id:new_id(),binding_revision:1,role:crate::study_project::StudyAgentRole::Coordinator,name:"Coordinator".into()})};
         let actor=CoordinatorActor{project_id:f.snapshot.id.clone(),project_generation:f.snapshot.generation,conversation_id:new_id(),session_epoch:new_id(),agent:agent.clone()};
         f.store.append(vec![Action::Coordinator{operation:CoordinatorEvent::Reserve{project:f.snapshot.id.clone(),conversation:actor.conversation_id.clone(),expected:None,agent,auxiliary_fingerprint:None}}])?;
@@ -578,7 +588,7 @@ mod tests{
     fn handoff_sqlite_terminal_reclaim_records_exact_coordinator_without_restart()->Result<()>{
         let mut f=fixture()?;let guard=ResultGuard::default();
         f.store.finish(&f.source,&f.run,TaskStatus::Succeeded,"Archived work")?;
-        let a=AttemptAgentReceipt{profile_id:"synthetic".into(),profile_revision:1,profile_name:"Synthetic".into(),executable_sha256:"a".repeat(64),prompt_sha256:"b".repeat(64),
+        let a=AttemptAgentReceipt{prompt_graph:None, profile_id:"synthetic".into(),profile_revision:1,profile_name:"Synthetic".into(),executable_sha256:"a".repeat(64),prompt_sha256:"b".repeat(64),
             role:Some(AttemptRoleReceipt{project_id:f.snapshot.id.clone(),project_generation:f.snapshot.generation,binding_id:new_id(),binding_revision:1,role:crate::study_project::StudyAgentRole::Coordinator,name:"Coordinator".into()})};
         let chat=new_id();
         f.store.append(vec![Action::Coordinator{operation:CoordinatorEvent::Reserve{project:f.snapshot.id.clone(),conversation:chat.clone(),expected:None,agent:a.clone(),auxiliary_fingerprint:None}}])?;

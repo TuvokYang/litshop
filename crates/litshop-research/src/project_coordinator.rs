@@ -267,7 +267,7 @@ impl StudyStore {
             "Invalid exact project Coordinator profile");
         let old=self.state.coordinator.main.as_ref();ensure!(old.is_none_or(|m|!m.phase.is_open()),"Main Coordinator already reserved or open");
         let conversation_id=old.map(|m|m.conversation_id.clone()).unwrap_or_else(new_id);
-        let agent=AttemptAgentReceipt{profile_id:review.profile().id.clone(),profile_revision:review.profile().revision,
+        let agent=AttemptAgentReceipt{prompt_graph:None, profile_id:review.profile().id.clone(),profile_revision:review.profile().revision,
             profile_name:review.profile().name.clone(),executable_sha256:review.sha256().into(),prompt_sha256,
             role:Some(AttemptRoleReceipt{project_id:snapshot.id.clone(),project_generation:snapshot.generation,binding_id:binding.id.clone(),
                 binding_revision:binding.revision,role:StudyAgentRole::Coordinator,name:binding.name.clone()})};agent.validate()?;
@@ -414,7 +414,7 @@ pub fn read_main_coordinator(project:&StudyProject,snapshot:&ProjectSnapshot)->R
 #[cfg(test)]
 mod tests{
     use super::*;
-    fn agent(project:&str)->AttemptAgentReceipt{AttemptAgentReceipt{profile_id:"coordinator".into(),profile_revision:1,profile_name:"Synthetic coordinator".into(),
+    fn agent(project:&str)->AttemptAgentReceipt{AttemptAgentReceipt{prompt_graph:None, profile_id:"coordinator".into(),profile_revision:1,profile_name:"Synthetic coordinator".into(),
         executable_sha256:"a".repeat(64),prompt_sha256:"b".repeat(64),role:Some(AttemptRoleReceipt{project_id:project.into(),project_generation:1,binding_id:new_id(),binding_revision:1,role:StudyAgentRole::Coordinator,name:"Coordinator".into()})}}
     #[test]
     fn main_reservation_unique_and_recovered_with_no_dummy_child()->Result<()>{

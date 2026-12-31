@@ -97,6 +97,7 @@ pub struct ReadScope {
     independent_chat:Option<crate::independent_chat_owner::Owner>,
     pub(crate) independent_agent:Option<crate::independent_agent_runtime::Runtime>,
     native_independent_agent:Option<crate::native_independent_agent::NativeIndependentAgent>,
+    native_research_owner:Option<crate::native_research_owner::NativeResearchOwner>,
     inbound_mcp:Option<crate::inbound_mcp_owner::InboundMcpOwner>,
     pub(crate) synthetic_agent:Option<crate::synthetic_agent_runtime::SyntheticAgentRuntime>,
 }
@@ -133,6 +134,7 @@ impl ReadScope {
             independent_chat:None,
             independent_agent:None,
             native_independent_agent:None,
+            native_research_owner:None,
             synthetic_agent:None,
         })
     }
@@ -192,6 +194,10 @@ impl ReadScope {
         self.native_independent_agent=Some(crate::native_independent_agent::NativeIndependentAgent::open(root,self.library.path())?);
         Ok(self)
     }
+    pub fn with_reviewed_native_research_root(mut self,project:&Path,config:&Path,project_id:&str,generation:u64)->Result<Self>{
+        ensure!(self.studies.is_none()&&self.writer.is_none()&&self.agent_settings.is_none()&&self.inbound_mcp.is_none()&&self.research_archive.is_none()&&self.synthetic_agent.is_none()&&self.independent_agent.is_none()&&self.native_independent_agent.is_none()&&self.independent_chat.is_none()&&self.native_research_owner.is_none(),"Native Research owner requires separate private daemon");
+        self.native_research_owner=Some(crate::native_research_owner::NativeResearchOwner::open(project,config,self.library.path(),project_id,generation)?);Ok(self)
+    }
     fn capabilities(&self, preview: PreviewAvailability) -> Capabilities {
         Capabilities {
             protocol_version: PROTOCOL_VERSION,
@@ -218,6 +224,8 @@ impl ReadScope {
             native_independent_agent_owner:self.native_independent_agent.as_ref().is_some_and(|r|r.active()),
             native_independent_agent_session:self.native_independent_agent.as_ref().map(|r|r.session().to_owned()).unwrap_or_default(),
             native_independent_agent_auth:self.native_independent_agent.as_ref().is_some_and(|r|r.auth_enabled()),
+            native_research_owner:self.native_research_owner.as_ref().is_some_and(|r|r.active()),
+            native_research_session:self.native_research_owner.as_ref().map(|r|r.session().to_owned()).unwrap_or_default(),
             desktop_cell_max_batch:MAX_DESKTOP_CELL_BATCH,
             max_frame_bytes: MAX_FRAME_BYTES as u32,
             max_page: MAX_PAGE,
@@ -236,6 +244,7 @@ impl ReadScope {
             research_coordinator_history:self.progress.as_ref().is_some_and(|p|p.has_reviewed_archive()),
             research_task_history:self.progress.as_ref().is_some_and(|p|p.has_reviewed_archive()),
             research_handoff_history:self.progress.is_some(),
+            research_board_signals:self.progress.is_some(),
             research_progress_session: self.progress.as_ref().map(|p|p.session().to_owned()).unwrap_or_default(),
             research_progress_max_views: self.progress.as_ref().map(|_|crate::progress::MAX_VIEWS).unwrap_or(0),
             research_progress_max_page: self.progress.as_ref().map(|_|crate::progress::MAX_PROGRESS_PAGE).unwrap_or(0),
@@ -270,6 +279,10 @@ impl ReadScope {
             Method::IndependentAgentControl(req)=>self.independent_agent.as_mut().ok_or_else(||RpcError::new(-32130,"Standalone ACP runtime unavailable"))?.control(req).map(Reply::IndependentAgentControlResult),
             Method::NativeIndependentProfiles(req)=>self.native_independent_agent.as_mut().ok_or_else(||RpcError::new(-32140,"Native independent Agent owner lane unavailable"))?.profiles(req).map(Reply::NativeIndependentProfiles),
             Method::NativeIndependentStatus(_)|Method::NativeIndependentControl(_)=>Err(RpcError::new(-32140,"Exact native owner review unavailable")),
+            Method::NativeResearchProfiles(req)=>self.native_research_owner.as_mut().filter(|o|o.active()).ok_or_else(||RpcError::new(-32150,"Native Research owner unavailable"))?.profiles(req).map(Reply::NativeResearchProfiles),
+            Method::NativeResearchStatus(req)=>self.native_research_owner.as_mut().filter(|o|o.active()).ok_or_else(||RpcError::new(-32150,"Native Research owner unavailable"))?.status(req).map(Reply::NativeResearchStatus),
+            Method::NativeResearchHistory(req)=>self.native_research_owner.as_ref().filter(|o|o.active()).ok_or_else(||RpcError::new(-32150,"Native Research owner unavailable"))?.history(req).map(Reply::NativeResearchHistory),
+            Method::NativeResearchControl(_)=>Err(RpcError::new(-32150,"Exact native Research owner review unavailable")),
             Method::ListLibrary(p) => {
                 let after = cursor(p.after, p.limit)?;
                 self.guarded(|| {
@@ -414,6 +427,8 @@ impl ReadScope {
                 .read_coordinator(&self.library,self.studies.as_ref(),req).map(Reply::CoordinatorProgressPage),
             Method::ReadTaskHistory(req)=>self.progress.as_mut().ok_or_else(||RpcError::new(-32003,"Research root was not authorized at startup"))?
                 .read_task_history(&self.library,self.studies.as_ref(),req).map(Reply::TaskHistoryPage),
+            Method::ReadBoardSignals(req)=>self.progress.as_mut().ok_or_else(||RpcError::new(-32003,"Research root was not authorized at startup"))?
+                .read_board_signals(&self.library,self.studies.as_ref(),req).map(Reply::BoardSignalsPage),
             Method::ReadHandoffHistory(req)=>self.progress.as_mut().ok_or_else(||RpcError::new(-32003,"Research root was not authorized at startup"))?
                 .read_handoff_history(&self.library,self.studies.as_ref(),req).map(Reply::HandoffHistoryPage),
             Method::ReadCoordinatorHistory(req)=>self.progress.as_mut().ok_or_else(||RpcError::new(-32003,"Research root was not authorized at startup"))?
@@ -560,6 +575,7 @@ pub fn serve(mut scope: ReadScope, mut input: impl Read, mut output: impl Write)
                         if let Some(chat)=scope.independent_chat.as_mut(){chat.activate(p.host.as_ref());}
                         if let Some(agent)=scope.independent_agent.as_mut(){agent.activate(p.host.as_ref());}
                         if let Some(agent)=scope.native_independent_agent.as_mut(){agent.activate(p.host.as_ref());}
+                        if let Some(owner)=scope.native_research_owner.as_mut(){owner.activate(p.host.as_ref())?;}
                         if p.host.as_ref().is_some_and(|h| h.preview_capability) {
                             host_id+=1;
                             // This is a daemon-originated Host request, not a
@@ -607,6 +623,19 @@ pub fn serve(mut scope: ReadScope, mut input: impl Read, mut output: impl Write)
                         -32002,
                         "Initialize application protocol first",
                     )),
+                }
+            } else if let Method::NativeResearchControl(request)=method {
+                match scope.native_research_owner.as_mut().filter(|o|o.active()){
+                    None=>Err(RpcError::new(-32150,"Native Research owner unavailable")),
+                    Some(owner)=>match owner.prepare(request){
+                        Err(e)=>Err(e),Ok(prepared)=>{
+                            host_id=host_id.checked_add(1).context("Reverse Host request ID exhausted")?;ensure!(host_id<=MAX_SAFE_ID,"Reverse Host request ID exhausted");
+                            write_frame(&mut output,&Frame{direction:Some(Direction::HostRequest(HostRequest{request_id:host_id,method:Some(HostMethod::ReviewNativeResearchAction(prepared.challenge.clone()))}))})?;
+                            let frame=read_frame(&mut input)?.context("Host disconnected during native research review")?;
+                            let Some(Direction::HostResponse(answer))=frame.direction else{anyhow::bail!("Unexpected Host RPC direction")};ensure!(answer.request_id==host_id,"Mismatched reverse Host review ID");
+                            match answer.result{Some(HostReply::NativeResearchActionDecision(decision))=>owner.finish(prepared,decision).map(Reply::NativeResearchControlResult),_=>Err(RpcError::new(-32152,"Exact native research owner review denied or unavailable"))}
+                        }
+                    }
                 }
             } else if let Method::NativeIndependentControl(request)=method {
                 match scope.native_independent_agent.as_mut(){
@@ -701,5 +730,6 @@ pub fn serve(mut scope: ReadScope, mut input: impl Read, mut output: impl Write)
     if let Some(agent)=scope.synthetic_agent.as_mut(){agent.shutdown()?;}
     if let Some(agent)=scope.independent_agent.as_mut(){agent.shutdown()?;}
     if let Some(agent)=scope.native_independent_agent.as_mut(){agent.shutdown()?;}
+    if let Some(owner)=scope.native_research_owner.as_mut(){owner.shutdown()?;}
     Ok(())
 }

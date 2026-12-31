@@ -22,6 +22,8 @@ const STATUS:&str="set_coordinator_todo";
 const MAX_QUEUE:usize=8;
 const LIST_RECLAIMS:&str="list_task_reclaims";
 const DECIDE_RECLAIM:&str="decide_task_reclaim";
+const INSPECT_GRAPH:&str="inspect_prompt_graph";
+const PROPOSE_GRAPH:&str="propose_prompt_graph";
 
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 pub struct MainWorkflowSelection{
@@ -47,6 +49,29 @@ impl MainWorkflowSelection{
             out.push(d(STATUS,"Set exact main checklist item state. Invalidation retains history.",json!({"expected_main_revision":rev,"id":id,"expected_item_revision":rev,"status":{"enum":["pending","running","done","invalidated"]},"reason":{"type":"string","maxLength":1024}}),&["expected_main_revision","id","expected_item_revision","status","reason"]));
         }
         if self.delegate{
+            out.push(d(INSPECT_GRAPH,"Inspect an explicitly numbered immutable prompt graph revision. Returns typed slots, ports and links.",json!({"revision":rev}),&["revision"]));
+            let op=|name:&str,fields:Value,required:&[&str]|{
+                let mut prop=fields.as_object().cloned().unwrap();
+                prop.insert("operation".into(),json!({"const":name}));
+                let mut keys=vec!["operation"];keys.extend_from_slice(required);
+                json!({"type":"object","properties":prop,"required":keys,"additionalProperties":false})
+            };
+            let port=json!({"type":"string","minLength":1,"maxLength":64});
+            let kind=json!({"enum":["experiment_plan","result","verification","note","verification_failed","verification_supported","verification_inconclusive"]});
+            let rules=json!({"type":"array","maxItems":8,"items":{"type":"string","maxLength":1024}});
+            let edits=vec![
+                op("include_task",json!({"task_id":id}),&["task_id"]),
+                op("remove_task",json!({"task_id":id}),&["task_id"]),
+                op("declare_input",json!({"task_id":id,"slot_id":port,"kind":kind}),&["task_id","slot_id","kind"]),
+                op("declare_output",json!({"task_id":id,"port_id":port,"kind":kind}),&["task_id","port_id","kind"]),
+                op("remove_input",json!({"task_id":id,"slot_id":port}),&["task_id","slot_id"]),
+                op("remove_output",json!({"task_id":id,"port_id":port}),&["task_id","port_id"]),
+                op("link",json!({"source_task":id,"output_port":port,"target_task":id,"input_slot":port}),&["source_task","output_port","target_task","input_slot"]),
+                op("unlink",json!({"source_task":id,"output_port":port,"target_task":id,"input_slot":port}),&["source_task","output_port","target_task","input_slot"]),
+                op("set_task_rules",json!({"task_id":id,"rules":rules}),&["task_id","rules"]),
+                op("set_role_prompt_override",json!({"task_id":id,"text":{"type":["string","null"],"maxLength":4096}}),&["task_id","text"]),
+            ];
+            out.push(d(PROPOSE_GRAPH,"Submit exact graph edits and pending task pins. Base revision zero means initial graph. Returns recorded outcome or pending proposal. Never launches, grants access or refreshes running prompts.",json!({"expected_main_revision":rev,"request":{"type":"object","properties":{"base_revision":{"type":"integer","minimum":0},"edits":{"type":"array","minItems":1,"maxItems":64,"items":{"oneOf":edits}},"pin_task_ids":{"type":"array","maxItems":32,"items":id,"uniqueItems":true}},"required":["base_revision","edits","pin_task_ids"],"additionalProperties":false}}),&["expected_main_revision","request"]));
             out.push(d(LIST_RECLAIMS,"List pending terminal-task reclaim requests addressed to this Coordinator.",json!({"after":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":16}}),&["after","limit"]));
             out.push(d(DECIDE_RECLAIM,"Approve or reject an exact pending reclaim request. Approval allows a fresh reviewed task assignment, not execution.",json!({"request_id":id,"expected_request_revision":rev,"expected_main_revision":rev,"approved":{"type":"boolean"},"reason":{"type":"string","maxLength":128}}),&["request_id","expected_request_revision","expected_main_revision","approved","reason"]));
             out.push(d(todo_wire::DELEGATE,"Create a pending child assigned to an exact reviewed project role candidate. Optional task-local rules and role_prompt_override replace only the default role text; never launch or grant tools.",json!({"expected_schedule_revision":rev,"title":{"type":"string","maxLength":128},"prompt":{"type":"string","maxLength":16384},"dependencies":{"type":"array","items":id,"maxItems":64},"candidate_id":id,"rules":{"type":"array","maxItems":8,"items":{"type":"string","maxLength":1024}},"role_prompt_override":{"type":"string","maxLength":4096}}),&["expected_schedule_revision","title","prompt","dependencies","candidate_id"]));
@@ -70,7 +95,14 @@ struct ReclaimListInput{after:u64,limit:usize}
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct ReclaimDecisionInput{request_id:String,expected_request_revision:u64,expected_main_revision:u64,approved:bool,reason:String}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GraphInspectInput{revision:u64}
+#[derive(Deserialize)]
+#[serde(deny_unknown_fields)]
+struct GraphProposeInput{expected_main_revision:u64,request:crate::prompt_framework::PromptGraphEditRequest}
 enum Operation{
+    GraphInspect(GraphInspectInput),GraphPropose(GraphProposeInput),
     ReclaimList(ReclaimListInput),ReclaimDecision(ReclaimDecisionInput),Read,Title(TitleInput),Summary(SummaryInput),Add(TitleInput),Status(StatusInput),Delegate(TodoInvocation),ProposeResult(crate::research_result_tools::ResultProposalRequest),
 }
 fn parse(selection:MainWorkflowSelection,name:&str,args:&Value)->Result<Operation>{
@@ -86,6 +118,10 @@ fn parse(selection:MainWorkflowSelection,name:&str,args:&Value)->Result<Operatio
             ensure!(i.expected_main_revision>0&&i.expected_item_revision>0&&valid_id(&i.id)&&i.reason.len()<=1024&&!i.reason.contains('\0')
                 &&(i.status!=TodoStatus::Invalidated||!i.reason.trim().is_empty()),"Invalid status");Operation::Status(i)},
         crate::research_result_tools::PROPOSE_TOOL if selection.result_proposal=>{let p:crate::research_result_tools::ResultProposalRequest=serde_json::from_value(args.clone())?;p.validate()?;Operation::ProposeResult(p)},
+        INSPECT_GRAPH if selection.delegate=>{let i:GraphInspectInput=serde_json::from_value(args.clone())?;
+            ensure!(i.revision>0,"Explicit graph revision required");Operation::GraphInspect(i)},
+        PROPOSE_GRAPH if selection.delegate=>{let i:GraphProposeInput=serde_json::from_value(args.clone())?;
+            ensure!(i.expected_main_revision>0,"Explicit Coordinator revision required");i.request.validate()?;Operation::GraphPropose(i)},
         LIST_RECLAIMS if selection.delegate=>{let i:ReclaimListInput=serde_json::from_value(args.clone())?;
             ensure!((1..=16).contains(&i.limit),"Invalid reclaim page");Operation::ReclaimList(i)},
         DECIDE_RECLAIM if selection.delegate=>{let i:ReclaimDecisionInput=serde_json::from_value(args.clone())?;
@@ -174,6 +210,7 @@ pub struct MainCoordinatorSession{
     actor:Option<CoordinatorActor>,closing:bool,finished:bool,
     connection_failure:Option<litshop_plugins::acp::AcpConnectFailure>,
     candidate_pool:Option<RoleCandidatePool>,
+    reclaim_enabled:bool,
 }
 impl MainCoordinatorSession{
     /// Trusted host only; the owner separately reviewed the exact launch.
@@ -212,7 +249,7 @@ impl MainCoordinatorSession{
         let (id,launch)=AgentRegistry::with_reviewed_profiles(&registry,std::slice::from_ref(&profile),||{
             store.reserve_main_coordinator(&project,review,true,&||live.load(Ordering::Acquire))
         })?;
-        let mut this=Self{project,snapshot,binding,registry,profile,id:id.clone(),receiver,live,actor:None,closing:false,finished:false,connection_failure:None,candidate_pool:None};
+        let mut this=Self{project,snapshot,binding,registry,profile,id:id.clone(),receiver,live,actor:None,closing:false,finished:false,connection_failure:None,candidate_pool:None,reclaim_enabled:selection.delegate};
         let choices=this.profile.config_choices.iter().map(|c|c.acp()).collect();
         if let Err(e)=sessions.open_new_with_setup(id,launch,choices,setup,true,|_|None){
             this.live.store(false,Ordering::Release);this.closing=true;
@@ -238,7 +275,7 @@ impl MainCoordinatorSession{
     /// Current native actor proof for terminal-task reclaim. A durable
     /// RecordedActive row alone is not proof the process is alive.
     pub(crate) fn live_reclaim_actor(&self,sessions:&SessionManager)->Result<CoordinatorActor>{
-        ensure!(!self.closing&&!self.finished&&self.current(),"Coordinator no longer live");
+        ensure!(self.reclaim_enabled&&!self.closing&&!self.finished&&self.current(),"Coordinator reclaim workflow not reviewed or no longer live");
         let actor=self.actor.as_ref().context("Coordinator actor not admitted")?;
         let status=sessions.project_main_status(&self.id,&self.snapshot.id,self.snapshot.generation)
             .context("Exact live Coordinator ACP unavailable")?;
@@ -294,6 +331,10 @@ impl MainCoordinatorSession{
         }
         let req=match self.receiver.try_recv(){Ok(r)=>r,Err(mpsc::TryRecvError::Empty)=>return Ok(false),Err(mpsc::TryRecvError::Disconnected)=>return Ok(false)};
         let result=self.execute(store,&status,&req,&sessions.result_guard());
+        #[cfg(test)]
+        if std::env::var_os("LITSHOP_COORDINATOR_FIXTURE_ROOT").is_some()&&matches!(&req.operation,Operation::GraphInspect(_)|Operation::GraphPropose(_)){
+            if let Err(error)=&result{eprintln!("controlled graph fixture host diagnostic: {error:#}");}
+        }
         let changed=result.is_ok();
         let _=req.reply.try_send(result);
         // If a durable mutation was uncertain, fail closed; never replay.
@@ -321,7 +362,8 @@ impl MainCoordinatorSession{
             let routes=self.project.role_routing()?;
             let pool=RoleCandidatePool::new(routes.revision,routes.candidates(&self.snapshot,&registry));
             let roles=crate::study_runner::subagent_directory(&pool,&registry)?;self.candidate_pool=Some(pool);
-            return Ok(json!({"main_revision":main.revision,"schedule_revision":snap.revision,"title":main.title.as_ref().map(|t|&t.value),"summary":main.summary.as_ref().map(|t|&t.value),
+            let graph_revision=crate::prompt_framework::PromptGraphRegistry::latest_revision(&self.project,&self.snapshot).ok();
+            return Ok(json!({"main_revision":main.revision,"schedule_revision":snap.revision,"graph_revision":graph_revision,"title":main.title.as_ref().map(|t|&t.value),"summary":main.summary.as_ref().map(|t|&t.value),
                 "items":main.checklist.values().collect::<Vec<_>>(),"tasks":tasks,"task_count":snap.tasks.len(),"candidates":roles,"data_is_untrusted":true}))
         }
         if let Operation::ReclaimList(i)=&req.operation{
@@ -359,6 +401,36 @@ impl MainCoordinatorSession{
                         main.revision,source(),i.approved,i.reason.clone(),result_guard,&guard)?;
                     json!({"request_id":record.request.request_id,"request_revision":record.revision,
                         "status":if i.approved{"approved"}else{"rejected"},"dispatched":false})
+                },
+                Operation::GraphInspect(i)=>{
+                    // Inspection is strictly read-only. A missing/stale graph
+                    // is a definite refusal, not an uncertain mutation; keep
+                    // the admitted provider turn alive for a valid proposal.
+                    let graph=crate::prompt_framework::PromptGraphRegistry::inspect_revision(&self.project,&self.snapshot,i.revision,result_guard)
+                        .map_err(|_|native_research_denied())?;
+                    ensure!(guard(),"Graph inspection revoked");
+                    json!({"graph":graph,"data_is_untrusted":true})
+                },
+                Operation::GraphPropose(i)=>{
+                    expected(i.expected_main_revision)?;
+                    let proposal=store.propose_graph_edits(&self.project,&self.snapshot,main.revision,source(),i.request.clone(),result_guard,&guard)?;
+                    let mut reply=json!({"proposal_id":proposal.id,"proposal_revision":proposal.revision,"digest":proposal.draft_digest,"status":"pending_owner_review","committed":false});
+                    match store.try_auto_apply_graph_proposal(&self.project,&self.snapshot,&proposal,result_guard,&guard){
+                        GraphAutoOutcome::PendingOwnerReview=>{},
+                        GraphAutoOutcome::Applied(GraphProposalApplyOutcome::Applied{graph_revision,digest,pinned_tasks})=>{
+                            reply["status"]=json!("applied");reply["committed"]=json!(true);reply["graph_revision"]=json!(graph_revision);
+                            reply["digest"]=json!(digest);reply["pinned_tasks"]=json!(pinned_tasks);
+                        },
+                        GraphAutoOutcome::Applied(GraphProposalApplyOutcome::GraphCommittedAwaitingPins{graph_revision,digest,journal_outcome_recorded})=>{
+                            reply["status"]=json!("graph_committed_awaiting_pins");reply["committed"]=json!(true);
+                            reply["graph_revision"]=json!(graph_revision);reply["digest"]=json!(digest);
+                            reply["journal_outcome_recorded"]=json!(journal_outcome_recorded);
+                        },
+                        GraphAutoOutcome::Unresolved|GraphAutoOutcome::Applied(GraphProposalApplyOutcome::Rejected)=>{
+                            reply["status"]=json!("review_or_commit_unresolved");reply["committed"]=Value::Null;
+                        },
+                    }
+                    reply
                 },
                 Operation::ProposeResult(proposal)=>{
                     expected(proposal.expected_main_revision)?;
@@ -399,6 +471,8 @@ def emit(v): print(json.dumps(v,ensure_ascii=False),flush=True)
 def call(turn,cid,name,args,ok=True):
     global call_number
     call_number+=1
+    # ACP accepts each callId only once per live session, not per turn.
+    cid='call-'+str(call_number)
     emit({'jsonrpc':'2.0','id':call_number,'method':'_litshop/research/call','params':{'sessionId':session,'turnId':turn,'callId':cid,'name':name,'arguments':args}})
     r=json.loads(sys.stdin.readline())
     assert r['id']==call_number
@@ -415,6 +489,10 @@ for line in sys.stdin:
         assert p.get('mcpServers',[])==[]
         r={'sessionId':session}
     elif len(sys.argv)>1 and m=='session/prompt':
+        if sys.argv[1]=='original peer':
+            joined='\n'.join(b.get('text','') for b in p['prompt'])
+            assert 'GRAPH_ROLE_REPLACEMENT' in joined and 'GRAPH_SCOPED_RULE' in joined
+            assert 'Carry out the assigned research task with reproducible methods' not in joined
         emit({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':session,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':sys.argv[1]}}}})
         r={'stopReason':'end_turn'}
     elif m=='session/new':
@@ -496,6 +574,53 @@ for line in sys.stdin:
             writer=delegate('writer','delegate5','Synthesize report',[verify['task_id'],review['task_id']],review['schedule_revision'])
             old_schedule=writer['schedule_revision']
             reply='Child pending independent review'
+        elif prompt=='Propose graph':
+            for op in ('inspect_prompt_graph','propose_prompt_graph'):
+                call(t,'load-'+op,'load',{'name':op})
+            a=call(t,'graph-progress','read_coordinator_progress',{})
+            tasks={r['title']:r['id'] for r in a['tasks']}
+            src=tasks['Analyze evidence'];dst=tasks['Verify analysis']
+            request={'base_revision':0,'edits':[
+                {'operation':'include_task','task_id':src},
+                {'operation':'include_task','task_id':dst},
+                {'operation':'declare_output','task_id':src,'port_id':'result_ready','kind':'result'},
+                {'operation':'declare_input','task_id':dst,'slot_id':'experiment_result','kind':'result'},
+                {'operation':'link','source_task':src,'output_port':'result_ready','target_task':dst,'input_slot':'experiment_result'}
+            ],'pin_task_ids':[src,dst]}
+            args={'expected_main_revision':a['main_revision'],'request':request}
+            call(t,'no-graph-yet','inspect_prompt_graph',{'revision':1},False)
+            call(t,'graph-bad-origin','propose_prompt_graph',{**args,'actor':'forged'},False)
+            call(t,'graph-bad-slot','propose_prompt_graph',{**args,'request':{**request,'edits':[request['edits'][0],request['edits'][1],{'operation':'declare_input','task_id':dst,'slot_id':'Bad Slot','kind':'result'}]}},False)
+            r=call(t,'graph-proposal','propose_prompt_graph',args)
+            assert r['status']=='pending_owner_review' and r['committed'] is False
+            call(t,'graph-stale','propose_prompt_graph',args,False)
+            reply='Graph awaiting review'
+        elif prompt=='Inspect graph':
+            r=call(t,'graph-inspected','inspect_prompt_graph',{'revision':1})['graph']
+            assert r['revision']==1 and len(r['links'])==1 and len(r['tasks'])==2
+            assert r['links'][0]['output_port']=='result_ready'
+            reply='Graph inspected'
+        elif prompt in ('Configure graph auto','Configure graph outside','Configure graph revoked'):
+            a=call(t,'scope-current','read_coordinator_progress',{})
+            tasks={r['title']:r['id'] for r in a['tasks']}
+            src=tasks['Extract evidence'];serial=tasks['Analyze evidence'];dst=tasks['Verify analysis']
+            if prompt=='Configure graph auto':
+                edits=[{'operation':'include_task','task_id':src},
+                    {'operation':'set_role_prompt_override','task_id':src,'text':'GRAPH_ROLE_REPLACEMENT Examine evidence under the exact test task.'},
+                    {'operation':'set_task_rules','task_id':src,'rules':['GRAPH_SCOPED_RULE Record source evidence.']}]
+                pins=[src,serial,dst];base=1
+            elif prompt=='Configure graph outside':
+                outsider=tasks['Review analysis']
+                edits=[{'operation':'include_task','task_id':outsider}];pins=[outsider];base=2
+            else:
+                edits=[{'operation':'set_task_rules','task_id':src,'rules':['REVOKED_RULE Must not apply.']}];pins=[src];base=2
+            r=call(t,'scope-proposal','propose_prompt_graph',{'expected_main_revision':a['main_revision'],'request':{'base_revision':base,'edits':edits,'pin_task_ids':pins}})
+            if prompt=='Configure graph auto':
+                assert r['status']=='applied' and r['committed'] is True and r['graph_revision']==2 and len(r['pinned_tasks'])==3,r
+                reply='Graph applied within scope'
+            else:
+                assert r['status']=='pending_owner_review' and r['committed'] is False,r
+                reply='Graph awaiting review'
         elif prompt=='Delegate again':
             call(t,'stale-before-refresh','delegate_study_task',{'expected_schedule_revision':old_schedule,'title':'Reject old candidate','prompt':'Invalid selection','dependencies':[],'candidate_id':old_executor},False)
             a=call(t,'listnew','read_coordinator_progress',{})
@@ -643,6 +768,62 @@ for line in sys.stdin:
         assert_eq!(serial.dependencies,vec![ex.id.clone()]);assert_eq!(verify.dependencies,vec![serial.id.clone()]);
         assert_eq!(review.dependencies,vec![serial.id.clone()]);assert_eq!(writer.dependencies,vec![verify.id.clone(),review.id.clone()]);
         assert_ne!(snap.tasks[0].id,id);assert!(store.dashboard()?.todos.is_empty());
+        // The actual same native Coordinator may propose graph configuration,
+        // never mutate the registry or choose a running Task's binding.
+        use crate::prompt_framework::PromptGraphRegistry;
+        let result_guard=sessions.result_guard();
+        for approved in [false,true]{
+            let turn=actor.send(&sessions,"Propose graph".into(),true)?;
+            until(&mut actor,&mut store,&mut sessions,|a,s|a.status(s).is_some_and(|v|v.phase==SessionPhase::Ready&&v.completed_turn==Some(turn)))?;
+            assert_eq!(sessions.last_turn(&id).unwrap().result.text,"Graph awaiting review");
+            assert_eq!(PromptGraphRegistry::latest_revision(&project,&p)?,0);
+            assert!(store.task_graph_pin(&serial.id)?.is_none());
+            let rows=store.graph_proposals(&project,&p,0,8,&result_guard,&||true)?;
+            let row=rows.last().unwrap();
+            let owner=store.review_graph_proposal(&project,&p,&row.id,row.revision,&result_guard,&||true)?;
+            assert_eq!(owner.config().contract_count(),2);assert_eq!(owner.config().links().len(),1);
+            let outcome=store.apply_graph_proposal(&project,owner,approved,&result_guard,&||true)?;
+            if approved{
+                assert!(matches!(outcome,GraphProposalApplyOutcome::Applied{graph_revision:1,ref pinned_tasks,..} if pinned_tasks.len()==2));
+            }else{assert_eq!(outcome,GraphProposalApplyOutcome::Rejected);}
+            assert!(store.review_graph_proposal(&project,&p,&row.id,row.revision,&result_guard,&||true).is_err());
+        }
+        assert_eq!(store.task_graph_pin(&serial.id)?.unwrap().graph.revision,1);
+        assert_eq!(store.task_graph_pin(&verify.id)?.unwrap().graph.revision,1);
+        assert!(store.task_graph_pin(&ex.id)?.is_none());
+        assert!(store.snapshot()?.tasks.iter().all(|t|t.status==TaskStatus::Pending&&t.active_run.is_none()));
+        let turn=actor.send(&sessions,"Inspect graph".into(),true)?;
+        until(&mut actor,&mut store,&mut sessions,|a,s|a.status(s).is_some_and(|v|v.phase==SessionPhase::Ready&&v.completed_turn==Some(turn)))?;
+        assert_eq!(sessions.last_turn(&id).unwrap().result.text,"Graph inspected");
+        let graph_selection=GraphControlSelection{coordinator_binding_id:binding.id.clone(),
+            child_binding_ids:vec![serial.assigned_agent.as_ref().unwrap().binding.as_ref().unwrap().0.clone(),verify.assigned_agent.as_ref().unwrap().binding.as_ref().unwrap().0.clone()],
+            topology:true,task_rules:true,role_template:true,max_pins:4};
+        let denied=store.review_graph_control_scope(&project,&p,None,Some(graph_selection.clone()))?;
+        assert!(store.apply_graph_control_scope(&project,denied,false,&||true).is_err());
+        assert!(store.graph_control_scope(&project,&p)?.is_none());
+        let owner=store.review_graph_control_scope(&project,&p,None,Some(graph_selection))?;
+        let scope=store.apply_graph_control_scope(&project,owner,true,&||true)?;
+        assert!(scope.policy.is_some());
+        for (message,expected) in [("Configure graph auto","Graph applied within scope"),("Configure graph outside","Graph awaiting review")]{
+            let turn=actor.send(&sessions,message.into(),true)?;
+            until(&mut actor,&mut store,&mut sessions,|a,s|a.status(s).is_some_and(|v|v.phase==SessionPhase::Ready&&v.completed_turn==Some(turn)))?;
+            assert_eq!(sessions.last_turn(&id).unwrap().result.text,expected);
+            assert_eq!(PromptGraphRegistry::latest_revision(&project,&p)?,2);
+            assert!(store.task_graph_pin(&review.id)?.is_none());
+        }
+        let records=store.graph_proposals(&project,&p,0,8,&result_guard,&||true)?;
+        assert!(records.iter().any(|r|matches!(&r.state,GraphProposalState::Applied{scope_revision:Some(v),graph_revision:2,pins_complete:true,..} if *v==scope.revision)));
+        assert_eq!(records.last().unwrap().state,GraphProposalState::Pending);
+        let pin=store.task_graph_pin(&ex.id)?.unwrap();assert_eq!(pin.graph.revision,2);
+        let frozen=PromptGraphRegistry::load_task(&project,&p,&store,2,&ex.id,&result_guard)?;
+        let fragment=frozen.prompt_fragment()?;assert!(fragment.contains("GRAPH_ROLE_REPLACEMENT")&&fragment.contains("GRAPH_SCOPED_RULE"));
+        let revoke=store.review_graph_control_scope(&project,&p,Some(scope.revision),None)?;
+        let revoked=store.apply_graph_control_scope(&project,revoke,true,&||true)?;assert!(revoked.policy.is_none());
+        let turn=actor.send(&sessions,"Configure graph revoked".into(),true)?;
+        until(&mut actor,&mut store,&mut sessions,|a,s|a.status(s).is_some_and(|v|v.phase==SessionPhase::Ready&&v.completed_turn==Some(turn)))?;
+        assert_eq!(sessions.last_turn(&id).unwrap().result.text,"Graph awaiting review");
+        assert_eq!(PromptGraphRegistry::latest_revision(&project,&p)?,2);
+        assert_eq!(store.task_graph_pin(&ex.id)?.unwrap(),pin);
         // Same canonical actual positive read-model scope, no first-child inference.
         let v=crate::research_progress_service::ResearchProgressView::open_reviewed_archive(&project,&p.id,p.generation,None,&||true)?;
         let h=v.header(&||true)?;let projected=v.coordinator(&h.scope,&||true)?.unwrap();
@@ -702,6 +883,9 @@ for line in sys.stdin:
                 let b=routes.find(&p,&a.binding.as_ref().unwrap().0).unwrap();
                 let profile=registry.profiles.iter().find(|e|e.id==a.profile_id&&e.revision==a.profile_revision).unwrap();
                 let reviewed=runner.review(&task.id,profile.review()?)?.with_agent_role(project.clone(),b.clone(),config.clone())?;
+                let reviewed=runner.review_saved_graph_binding(reviewed)?;
+                if task.title=="Extract evidence"{assert!(reviewed.prompt().contains("GRAPH_ROLE_REPLACEMENT")&&reviewed.prompt().contains("GRAPH_SCOPED_RULE"));
+                    assert!(!reviewed.prompt().contains("Carry out the assigned research task with reproducible methods"));}
                 runner.approve(reviewed,true)?;
             }
             let deadline=Instant::now()+Duration::from_secs(25);

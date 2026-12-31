@@ -5,7 +5,7 @@
 //! Native owner port only; do not expose launch authority to browser/Agent.
 use anyhow::{ensure,Context,Result};
 use crate::{
-    agent_chat_catalog::{ChatMessageCursor,ChatMessagePage,ChatPresence,ManualCatalog,
+    agent_chat_catalog::{ChatMessageCursor,ChatMessagePage,ChatPresence,ManualCatalog,ManualActivityLease,hold_manual_activity,
         ManualChatHeader,ManualEpochReceipt,ManualTaskSource,ManualTurnReceipt,
         MAX_CHAT_RECORD_BYTES,MAX_CHAT_RECORD_MESSAGES,MAX_CHAT_MESSAGE_BYTES},
     study_project::{StudyProject,StudySnapshot},
@@ -133,7 +133,7 @@ pub enum ManualAction{Send(String),Cancel,Close}
 #[derive(Debug,PartialEq,Eq)]
 pub struct ManualControlReceipt{pub admitted_turn:Option<u64>,pub history_persisted:bool}
 struct Actor{
-    header:ManualChatHeader,epoch:String,presence:ChatPresence,_profile:ProfileUseLease,
+    header:ManualChatHeader,epoch:String,presence:ChatPresence,_activity:ManualActivityLease,_profile:ProfileUseLease,
     authority:Arc<Authority>,bytes:usize,pending:Option<u64>,cancelling:bool,preview:String,
     truncated:bool,failed:bool,
 }
@@ -147,15 +147,16 @@ pub enum ManualReclaimUpdate{
 }
 pub struct TaskManualRuntime{
     owner:Uuid,project:StudyProject,registry:PathBuf,sessions:SessionManager,
-    actor:Option<Actor>,ended:Option<Ended>,review:Option<Uuid>,view:Option<Uuid>,reclaim:Option<ReclaimPermit>,closing:bool,
+    actor:Option<Actor>,orphan_activity:Option<ManualActivityLease>,ended:Option<Ended>,review:Option<Uuid>,view:Option<Uuid>,reclaim:Option<ReclaimPermit>,closing:bool,
 }
 impl TaskManualRuntime{
     pub fn new(project:&StudyProject,guard:ResultGuard)->Result<Self>{
         project.revalidate()?;
         let mut sessions=SessionManager::new();sessions.set_result_guard(guard)?;
         Ok(Self{owner:Uuid::new_v4(),project:project.clone(),registry:default_registry_path()?,sessions,
-            actor:None,ended:None,review:None,view:None,reclaim:None,closing:false})
+            actor:None,orphan_activity:None,ended:None,review:None,view:None,reclaim:None,closing:false})
     }
+    pub(crate) fn reclaim_available(&self)->bool{self.reclaim.is_none()&&self.actor.as_ref().is_some_and(|a|a.header.source.attempt_id.is_some()&&matches!(a.header.source.status,TaskStatus::Succeeded|TaskStatus::Failed|TaskStatus::Cancelled|TaskStatus::Interrupted)&&!a.failed&&a.pending.is_none())}
     pub fn prepare(&mut self,task:&str,revision:u64,profile_id:&str,profile_revision:u64)->Result<TaskManualLaunchReview>{
         self.review=None;self.observe()?;
         ensure!(!self.live(),"Manual ACP actor already open or not reaped");
@@ -196,6 +197,9 @@ impl TaskManualRuntime{
         ensure!(current.program()==review.launch.program()&&current.sha256()==review.launch.sha256()
             &&current.cwd()==review.launch.cwd()&&current.cwd_fingerprint()==review.launch.cwd_fingerprint()
             &&current.auxiliary_hashes()==review.launch.auxiliary_hashes()&&current.network_route()==review.launch.network_route(),"Manual launch review changed");
+        // Hold until the actual worker is joined, including archive
+        // failure/recovery. No new manual actor during portable capture.
+        let activity=hold_manual_activity(&self.project)?;
         let mut db=self.project.try_with_reviewed_snapshot(&review.snapshot,||ManualCatalog::open_write(&self.project,&review.snapshot,true))?;
         ensure!(db.find(&review.source)?==review.prior,"Manual history changed; review again");
         let id=review.prior.as_ref().map(|h|h.chat.id.clone()).unwrap_or_else(||Uuid::new_v4().to_string());
@@ -210,14 +214,21 @@ impl TaskManualRuntime{
         let setup=AcpSessionSetup::new(None,None)?.with_session_authority_guard(move||live.current());
         let choices=profile.config_choices.iter().map(ProfileChoice::acp).collect();
         let launch_receipt=review.launch.clone();
-        AgentRegistry::with_reviewed_profiles(&self.registry,&[profile],||{
+        let admission=AgentRegistry::with_reviewed_profiles(&self.registry,&[profile],||{
             ensure!(authority.current(),"Terminal task changed");
             self.sessions.open_new_with_setup(id.clone(),review.launch,choices,setup,true,auth)
-        })?;
-        let epoch=self.sessions.status(&id).context("Manual ACP actor missing")?.session_epoch;
+        });
+        if let Err(e)=admission{
+            if self.sessions.owned_worker_count()!=0{self.orphan_activity=Some(activity);self.sessions.request_owned_workers_close();}
+            return Err(e)
+        }
+        let epoch=match self.sessions.status(&id){Some(s)=>s.session_epoch,None=>{
+            if self.sessions.owned_worker_count()!=0{self.orphan_activity=Some(activity);self.sessions.request_owned_workers_close();}
+            anyhow::bail!("Manual ACP actor missing")
+        }};
         let stored=db.begin(&presence,&header,&epoch,&launch_receipt);
         self.ended=None;self.closing=false;
-        self.actor=Some(Actor{header,epoch:epoch.clone(),presence,_profile:profile_lease,authority,bytes,
+        self.actor=Some(Actor{header,epoch:epoch.clone(),presence,_activity:activity,_profile:profile_lease,authority,bytes,
             pending:None,cancelling:false,preview:String::new(),truncated:false,failed:stored.is_err()});
         if let Err(error)=stored{
             self.actor.as_ref().unwrap().authority.revoke();let _=self.sessions.request_owned_worker_close(&id);
@@ -470,6 +481,7 @@ impl TaskManualRuntime{
         self.sessions.request_owned_workers_close();
         let mut changed=self.sessions.reap_returned_owned_workers()>0;
         if self.sessions.owned_worker_count()==0{
+            self.orphan_activity.take();
             if let Some(a)=self.actor.take(){
                 self.ended=Some(Ended{header:a.header,epoch:a.epoch,phase:SessionPhase::Failed,failed:true,connection_failure:failure});
                 changed=true;
@@ -656,6 +668,11 @@ for line in sys.stdin:
         assert_eq!(history.list(&task,0,10)?[0].chat.message_count,4);
         assert_eq!(store.snapshot()?.tasks[0].status,TaskStatus::Invalidated);
 
+        let archived_task=task.clone();let archived_revision=revision;let archived_id=id.clone();
+        let original=history.list(&archived_task,0,10)?[0].clone();
+        let original_messages=history.page(&archived_id,original.chat.revision,ChatMessageCursor::default(),10)?.unwrap().chunks;
+        let original_epochs=history.epochs(&archived_id,10)?;let original_turns=history.turns(&archived_id,0,10)?;
+
         // A distinct eligible terminal task and actual live Coordinator.
         // The fixture now drives actual native ACP load/list/decision calls
         // and consumes the resulting accepted model receipt without a second
@@ -743,6 +760,35 @@ for line in sys.stdin:
         let deadline=Instant::now()+Duration::from_secs(15);
         while runner.native_owner_live(){runner.poll()?;
             ensure!(Instant::now()<deadline,"Fixture native research owner not reaped");std::thread::sleep(Duration::from_millis(20));}
+        drop(runner);
+        // Actual archive entry point, including manual history from a task
+        // which was invalidated and from an old project generation.
+        let mut lib=litshop_core::Library::open(&library)?;
+        let package=root.join("whole.research");
+        let freeze=crate::agent_chat_catalog::hold_manual_activity(&project)?;
+        assert!(crate::research_archive::export_research(&lib,&project,&package,&||true).is_err());
+        assert!(!package.exists());drop(freeze);
+        let review=crate::research_archive::export_research(&lib,&project,&package,&||true)?;
+        let mut zip=zip::ZipArchive::new(fs::File::open(&package)?)?;
+        let member=zip.by_name("control/manual-history.sqlite3")?;
+        let portable=root.join("inspect-manual.sqlite3");let mut out=fs::File::create_new(&portable)?;
+        std::io::copy(&mut {member},&mut out)?;drop(out);drop(zip);
+        let db=rusqlite::Connection::open(&portable)?;
+        let columns=db.prepare("PRAGMA table_info(epoch)")?.query_map([],|r|r.get::<_,String>(1))?.collect::<rusqlite::Result<Vec<_>>>()?;
+        assert_eq!(columns,vec!["id","epoch","state","opened_ms","ended_ms"]);drop(db);
+        let restored_device=root.join("restored-device");fs::create_dir(&restored_device)?;
+        let restored=crate::research_archive::restore_research_into_device(&mut lib,&package,&root.join("restored"),&review.sha256,&restored_device,&||true,&mut |_|{})?;
+        let restored_history=TaskManualHistory::open(&restored)?;
+        let recovered=restored_history.list(&archived_task,0,10)?[0].clone();
+        assert_eq!(recovered.source,original.source);assert_eq!(recovered.source.task_revision,archived_revision);
+        assert_eq!(recovered.chat.id,archived_id);assert_eq!(recovered.chat.revision,original.chat.revision);
+        assert_eq!(recovered.chat.project.as_ref().unwrap().root,restored.root());
+        assert_eq!(restored_history.page(&archived_id,recovered.chat.revision,ChatMessageCursor::default(),10)?.unwrap().chunks,original_messages);
+        assert_eq!(restored_history.epochs(&archived_id,10)?,original_epochs);
+        assert_eq!(restored_history.turns(&archived_id,0,10)?,original_turns);
+        let check=StudyStore::open(&restored.root().join("schedule"))?;
+        assert_eq!(check.snapshot()?.tasks.iter().find(|r|r.id==archived_task).unwrap().status,TaskStatus::Invalidated);
+        assert_eq!(check.snapshot()?.tasks.iter().find(|r|r.id==task).unwrap().status,TaskStatus::Pending);
         Ok(())
     }
 }

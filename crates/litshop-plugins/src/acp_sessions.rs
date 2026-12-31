@@ -1465,6 +1465,15 @@ impl SessionManager{
         ensure!(s.queue.as_ref().is_none_or(QueueStore::permits_manual),"queued research work is waiting; pause the queue before sending another prompt");
         Self::send_locked(entry,&mut s,text,visible,attachments,None,None,true)
     }
+    /// A separate opaque native/claimed XML invocation supplies the effect
+    /// proof. This host observation only checks its physical actor/turn scope.
+    pub fn task_signal_origin_matches(&self,id:&str,epoch:&str,scope:&TranscriptScope,turn:u64,xml:bool)->bool{
+        self.entries.get(id).is_some_and(|entry|entry.shared.lock().is_ok_and(|s|
+            scope.project_id.is_some()&&scope.project_revision.is_some()&&scope.task_id.is_some()&&scope.task_attempt_id.as_deref()==Some(id)
+            &&s.transcript_scope.as_ref()==Some(scope)&&s.status.session_epoch==epoch&&turn>0
+            &&if xml{s.status.phase==SessionPhase::Ready&&s.status.completed_turn==Some(turn)}
+              else{s.status.phase==SessionPhase::Running&&s.status.active_turn==Some(turn)}))
+    }
     /// Host-only exact first-turn scheduler actor fence. The journal owner
     /// checks its durable attempt independently. This is never a tool grant.
     pub fn task_handoff_ready(&self,id:&str,epoch:&str,scope:&TranscriptScope)->bool{

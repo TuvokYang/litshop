@@ -23,7 +23,7 @@ use std::{
     collections::{BTreeMap, BTreeSet},
     path::{Path, PathBuf},
     panic::{catch_unwind, AssertUnwindSafe},
-    sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}},
+    sync::{Arc, Mutex, mpsc, atomic::{AtomicBool, Ordering}},
     thread,
     time::{Duration,Instant},
 };
@@ -130,15 +130,19 @@ fn lifecycle_prompt(mut base:String,control:Option<&ReviewedLifecycle>)->Result<
 struct ActiveGrant {
     lease: Arc<ResearchSessionLease>,
     surface: Arc<LazyTransport>,
+    definitions:Vec<Value>,
+    signal:Option<crate::study_signal_runtime::SignalSubmitter>,
     /// Immediately fences child requests/results even while an approval
     /// callback is unwinding. Lease revocation separately fences mutations.
     gate: Arc<AtomicBool>,
 }
 impl ActiveGrant {
-    fn new(lease:ResearchSessionLease, task:&str, ext:Option<crate::study_extensions::FrozenExtensions>)->Result<Self> {
+    fn new(lease:ResearchSessionLease, task:&str, ext:Option<crate::study_extensions::FrozenExtensions>,signal_def:Option<Value>,signal:Option<crate::study_signal_runtime::SignalSubmitter>)->Result<Self> {
         let project=lease.project_binding().context("missing task project")?.0;
-        let surface=LazyTransport::new(uuid::Uuid::parse_str(project)?,Some(uuid::Uuid::parse_str(task)?),lease.tool_definitions(),ext)?;
-        Ok(Self{lease:Arc::new(lease),surface,gate:Arc::new(AtomicBool::new(true))})
+        ensure!(signal_def.is_some()==signal.is_some(),"Signal handler/schema mismatch");
+        let mut definitions=lease.tool_definitions().to_vec();if let Some(d)=signal_def{definitions.push(d);}
+        let surface=LazyTransport::new(uuid::Uuid::parse_str(project)?,Some(uuid::Uuid::parse_str(task)?),&definitions,ext)?;
+        Ok(Self{lease:Arc::new(lease),surface,definitions,signal,gate:Arc::new(AtomicBool::new(true))})
     }
     fn stop(&self) { self.gate.store(false,Ordering::Release); }
     fn revoke(&self)->Result<()> { self.stop(); self.lease.revoke() }
@@ -150,11 +154,12 @@ impl ActiveGrant {
             return Ok(AcpSessionSetup::new(None,Some(prompt))?.with_xml_loop(&self.surface.xml_names(),true)?.with_xml_lazy(self.surface.clone())?
                 .with_session_authority_guard(move||gate.load(Ordering::Acquire)&&live.authorized()));
         }
-        let prompt=scheduled_native_prompt(self.lease.tool_definitions(),role.as_ref(),executor.as_ref())?;
+        let prompt=scheduled_native_prompt(&self.definitions,role.as_ref(),executor.as_ref())?;
         ensure!(prompt==native_prompt,"Reviewed native system prompt changed");
         let dispatch=self.lease.clone();
         let call_gate=self.gate.clone();
-        let native=AcpNativeTools::new_guarded(self.lease.tool_definitions().to_vec(),move|name,args,turn_guard|{
+        let signal_gate=self.gate.clone();let signal_role=role.clone();let signal_executor=executor.clone();
+        let ordinary=move|name:&str,args:&Value,turn_guard:&dyn Fn()->bool|{
             // Provider may hold the project lock at this fence. Check
             // only the independently saved profile here; the scoped
             // provider itself checks the exact project generation.
@@ -176,7 +181,17 @@ impl ActiveGrant {
             }};
             ensure!(guard()&&dispatch.authorized(),"Scheduled native tool authority changed");
             Ok(result)
-        })?;
+        };
+        let native=if let Some(signal)=self.signal.clone(){
+            AcpNativeTools::new_invocation_guarded(self.definitions.clone(),move|name,args,turn_guard,invocation|{
+                if name==litshop_plugins::signal_wire::TOOL{
+                    let gate=signal_gate.clone();let role=signal_role.clone();let executor=signal_executor.clone();
+                    let guard:litshop_plugins::acp::OwnedTurnGuard=Arc::new(move||turn_guard()&&gate.load(Ordering::Acquire)
+                        &&role.as_ref().is_none_or(ReviewedStudyRole::profile_current)&&executor.as_ref().is_none_or(ReviewedExecutor::profile_current));
+                    signal.native(args,&invocation,guard)
+                }else{ordinary(name,args,turn_guard.as_ref())}
+            })?
+        }else{AcpNativeTools::new_guarded(self.definitions.clone(),ordinary)?};
         let live=self.lease.clone();
         let gate=self.gate.clone();
         Ok(AcpSessionSetup::new(Some(self.surface.native(native)?),prompt)?
@@ -259,7 +274,13 @@ fn reviewed_workspace_role(role:Option<&ReviewedStudyRole>,executor:Option<&Revi
     role.map(|r|r.binding.role).or_else(||executor.map(|_|StudyAgentRole::Executor))
 }
 fn scheduled_directory(defs:&[Value],role:Option<&ReviewedStudyRole>,executor:Option<&ReviewedExecutor>)->Result<String>{
-    role_allows_catalog(reviewed_workspace_role(role,executor),defs)?;
+    // The only additional host-owned control is emit_signal. It is not a
+    // legacy role capability or a generic tool grant: review.signal_definition
+    // requires a durable frozen graph and lifecycle, and the actual dispatch
+    // uses an accepted invocation plus sealed routes. Ordinary lease tools
+    // still pass the unchanged role ceiling.
+    let ordinary=defs.iter().filter(|d|d["name"]!=litshop_plugins::signal_wire::TOOL).cloned().collect::<Vec<_>>();
+    role_allows_catalog(reviewed_workspace_role(role,executor),&ordinary)?;
     let mut text=tool_directory(defs)?;
     if let Some(role_kind)=reviewed_workspace_role(role,executor){
         if !role.is_some_and(|r|r.role_template_overridden){crate::role_workspace_guidance::append(&mut text,role_kind);}
@@ -341,11 +362,17 @@ impl StudyAttemptReview {
         self.resident_verifier=true;Ok(self)
     }
     pub fn is_resident_literature_verifier(&self)->bool{self.resident_verifier}
+    pub fn prompt_graph_receipt(&self)->Option<&crate::prompt_framework::PromptGraphAttemptReceipt>{self.prompt_binding.as_ref().and_then(|b|b.durable_receipt())}
     pub fn lifecycle_definitions(&self)->Option<&[Value]>{self.lifecycle.as_ref().map(|c|c.definitions.as_slice())}
     pub fn with_prompt_binding(mut self,binding:crate::prompt_framework::FrozenTaskBinding)->Result<Self>{
         ensure!(self.prompt_binding.is_none()&&self.lifecycle.is_none(),"Prompt contract must be reviewed before lifecycle");
         let role=self.role.as_ref().context("Exact registered role required")?;
         validate_prompt_binding(&binding,self.schedule_revision,&self.task,role)?;
+        if binding.contract().role_prompt_override.is_some(){
+            let role=self.role.as_mut().expect("validated registered role");
+            role.role_template_overridden=true;
+            self.prompt=prompt_with_role(exact_prompt_with_role(&self.task,&self.dependencies,&self.launch,false)?,Some(role))?;
+        }
         self.prompt.push_str(&binding.prompt_fragment()?);ensure!(self.prompt.len()<=MAX_WIRE_PROMPT,"Reviewed task prompt exceeds budget");
         self.prompt_binding=Some(binding);Ok(self)
     }
@@ -391,10 +418,15 @@ impl StudyAttemptReview {
     /// Exact, deterministic native prompt from the frozen role and reviewed
     /// schema directory. Owner review and session startup use the same
     /// assembly; no provider model or environment path enters the template.
+    fn signal_definition(&self)->Option<Value>{
+        if self.lifecycle.is_none(){return None}
+        crate::study_signal_runtime::definition(self.prompt_binding.as_ref())
+    }
     pub fn native_system_prompt(&self)->Result<Option<String>>{
         if scheduled_xml(self.launch.profile()){return Ok(None)}
         let mut defs=self.research.as_ref().map(|r|r.definitions.clone()).unwrap_or_default();
         if let Some(lifecycle)=&self.lifecycle{defs.extend_from_slice(&lifecycle.definitions);}
+        if let Some(signal)=self.signal_definition(){defs.push(signal);}
         scheduled_native_prompt(&defs,self.role.as_ref(),self.executor.as_ref())
     }
     pub fn xml_system_prompt(&self)->Result<Option<String>>{
@@ -402,6 +434,7 @@ impl StudyAttemptReview {
         let lifecycle=self.lifecycle.as_ref().context("Scheduled XML requires reviewed lifecycle control")?;
         let names=self.research.as_ref().map(|r|r.definitions.as_slice()).unwrap_or(&[]);
         let mut definitions=names.to_vec();definitions.extend_from_slice(&lifecycle.definitions);
+        if let Some(signal)=self.signal_definition(){definitions.push(signal);}
         ensure!(definitions.iter().all(|d|d["name"].as_str().is_some_and(scheduled_xml_tool)),"XML tool outside safe scheduled catalogue");
         let prompt=format!("{}\n{}\nFor XML load a named tool first; complete once with the final report.",crate::prompt_framework::PromptAssembler::runtime(litshop_plugins::research_xml::XML_TOOL_PROMPT),scheduled_directory(&definitions,self.role.as_ref(),self.executor.as_ref())?);
         ensure!(prompt.len()<=32*1024,"Scheduled XML system prompt too large");Ok(Some(prompt))
@@ -482,6 +515,8 @@ fn validate_prompt_binding(binding:&crate::prompt_framework::FrozenTaskBinding,s
     let coordinator=routes.find(&snapshot,&scope.coordinator_binding_id.to_string()).filter(|c|c.role==StudyAgentRole::Coordinator&&!c.retired&&c.revision==scope.coordinator_binding_revision).context("Reviewed Coordinator binding changed")?;
     ensure!(coordinator.role==StudyAgentRole::Coordinator&&role.current(),"Prompt contract role or project changed");
     let dependencies=task.dependencies.iter().map(|id|uuid::Uuid::parse_str(id)).collect::<std::result::Result<BTreeSet<_>,_>>()?;
+    binding.validate_task_config(task)?;
+    if binding.durable_receipt().is_some(){crate::prompt_framework::PromptGraphRegistry::validate_frozen(&role.project,&snapshot,binding)?;}
     binding.validate_for(uuid::Uuid::parse_str(&role.project_id)?,role.generation,schedule_revision,uuid::Uuid::parse_str(&task.id)?,task.revision,role.binding.role,uuid::Uuid::parse_str(&role.binding.id)?,role.binding.revision,&dependencies)
 }
 
@@ -523,11 +558,14 @@ pub(crate) fn approve_launch_scope(review: &AgentLaunchReview, auth: bool) -> Re
 }
 
 fn exact_prompt(task: &StudyTask, deps: &DependencyFence, launch: &AgentLaunchReview) -> Result<String> {
+    exact_prompt_with_role(task,deps,launch,true)
+}
+fn exact_prompt_with_role(task:&StudyTask,deps:&DependencyFence,launch:&AgentLaunchReview,include_delegated_role:bool)->Result<String>{
     // Raw owner-reviewed task prompt comes first. The appended data envelope
     // is visible IN FULL in the review; no automatic task/project context,
     // paths, metadata or secrets are injected by the adapter.
     let mut prompt = task.prompt.clone();
-    if let Some(config)=&task.prompt_config{crate::prompt_framework::PromptAssembler::coordinator_config(&mut prompt,config)?;}
+    if let Some(config)=&task.prompt_config{crate::prompt_framework::PromptAssembler::coordinator_config_with_role(&mut prompt,config,include_delegated_role)?;}
     if let Some(instructions) = launch.profile().prompt() {
         crate::prompt_framework::PromptAssembler::owner_profile(&mut prompt,&instructions)?;
     }
@@ -580,6 +618,7 @@ struct Active {
     security_alerts:Option<Arc<crate::execution_security_alerts::SecurityAlertLedger>>,
     resident:Option<ResidentValidationRuntime>,
     handoffs:Option<ReviewedHandoffs>,
+    prompt_binding:Option<crate::prompt_framework::FrozenTaskBinding>,
 }
 impl Active {
     fn current(&self,store:&StudyStore,run:&str)->bool{
@@ -648,6 +687,8 @@ struct RunnerState {
     store: StudyStore,
     summaries:crate::task_summary::SummaryWorker,
     sessions: SessionManager,
+    signal_tx:mpsc::SyncSender<crate::study_signal_runtime::PendingSignal>,
+    signal_rx:mpsc::Receiver<crate::study_signal_runtime::PendingSignal>,
     active: BTreeMap<String, Active>, // exact run token -> owned local child
     statistics:BTreeMap<String,TaskRunStatistics>, // exact run and turn, observed only
     security_archive:std::collections::VecDeque<crate::execution_security_alerts::SecurityAlertReceipt>,
@@ -656,6 +697,27 @@ struct RunnerState {
     faulted: bool,
 }
 impl RunnerState {
+    fn poll_signals(&mut self)->bool{
+        let mut changed=false;
+        for _ in 0..8{
+            let request=match self.signal_rx.try_recv(){Ok(r)=>r,Err(_)=>break};
+            let reply=request.reply.clone();
+            let result=(||->Result<Value>{
+                let run=request.run.clone();
+                let active=self.active.get(&run).context("Signal source is not an owned task")?;
+                ensure!(active.grant.as_ref().is_some_and(|g|g.signal.is_some())&&!matches!(active.phase,Phase::Closing{..})&&active.current(&self.store,&run),"Signal source authority revoked");
+                let role=active.role.as_ref().context("Signal source has no registered role")?;
+                let binding=active.prompt_binding.as_ref().context("Signal source graph unavailable")?;
+                let scope=litshop_plugins::turn_transcript::TranscriptScope{project_id:Some(role.project_id.clone()),project_revision:Some(role.generation),task_id:Some(active.task_id.clone()),task_attempt_id:Some(run.clone())};
+                ensure!(self.sessions.task_signal_origin_matches(&run,request.origin.session_epoch(),&scope,request.origin.turn(),matches!(request.origin.protocol(),crate::study_scheduler::SignalProtocol::Xml)),"Signal invocation actor or turn changed");
+                let snapshot=role.project.snapshot()?;
+                let gate=active.grant.as_ref().unwrap().gate.clone();
+                crate::study_signal_runtime::commit(&mut self.store,&role.project,&snapshot,binding,request,&self.sessions.result_guard(),&||gate.load(Ordering::Acquire))
+            })();
+            changed|=result.is_ok();let _=reply.send(result);
+        }
+        changed
+    }
     fn close(&mut self, run: &str, terminal: Terminal) -> Result<()> {
         // The terminal decision is private until the actual worker has
         // finished and been joined. Closing kills the direct owned child
@@ -897,10 +959,13 @@ impl RunnerState {
             let grant=active.grant.as_ref().context("XML task lease missing")?;
             let lease=grant.lease.clone();let gate=grant.gate.clone();let surface=grant.surface.clone();let role=active.role.clone();let executor=active.executor.clone();
             let effect=match self.sessions.xml_authorize_tool(run,&call){Ok(e)=>e,Err(_)=>{self.close(run,Terminal::failed("XML task tool admission failed"))?;return Ok(true);}};
-            let permit=effect.guard();
+            let permit=effect.guard();let signal_permit=permit.clone();let signal=grant.signal.clone();
             let job=thread::Builder::new().name("lit-task-xml".into()).spawn(move||{
                 let guard:litshop_plugins::acp::OwnedTurnGuard=Arc::new(move||permit.guard_current()&&gate.load(Ordering::Acquire)&&role.as_ref().is_none_or(ReviewedStudyRole::profile_current)&&executor.as_ref().is_none_or(ReviewedExecutor::profile_current));
-                match surface.xml_call(&call.name,&call.arguments,||guard()&&lease.authorized(),||lease.call_tool_owned_guarded(&call.name,&call.arguments,guard.clone())){
+                match surface.xml_call(&call.name,&call.arguments,||guard()&&lease.authorized(),||{
+                    if call.name==litshop_plugins::signal_wire::TOOL{signal.as_ref().context("Signal handler unavailable")?.xml(&call,&signal_permit,guard.clone())}
+                    else{lease.call_tool_owned_guarded(&call.name,&call.arguments,guard.clone())}
+                }){
                     Ok(v)=>effect.finish(ToolResult::Returned(v)),
                     Err(e)=>{let result=if litshop_plugins::acp::is_definite_precommit_denial(&e){ToolResult::Denied}else{ToolResult::Uncertain};let _=effect.finish(result);Err(e)}
                 }
@@ -996,8 +1061,9 @@ impl StudyRunner {
             "Study has active attempts; reopen to recover abandoned attempts before scheduling");
         let checkpoint_writer = Some(LiveCheckpointWriter::register(&store)?);
         let mut sessions=SessionManager::new();sessions.set_result_guard(guard)?;
+        let (signal_tx,signal_rx)=mpsc::sync_channel(16);
         Ok(Self { state: Some(RunnerState {
-            native_owner:None,native_resident:None,checkpoint_writer, store, summaries:Default::default(), sessions, active: BTreeMap::new(), statistics:BTreeMap::new(),security_archive:Default::default(),
+            native_owner:None,native_resident:None,checkpoint_writer, store, summaries:Default::default(), sessions,signal_tx,signal_rx, active: BTreeMap::new(), statistics:BTreeMap::new(),security_archive:Default::default(),
             owner: Arc::new(()), max_active, faulted: false,
         }) })
     }
@@ -1086,6 +1152,13 @@ impl StudyRunner {
     pub fn native_owner_notices(&mut self)->Vec<crate::native_research_owner::NativeResearchNotice>{
         self.state_mut().native_owner.as_mut().map_or_else(Vec::new,|o|o.notices())
     }
+    pub fn native_coordinator_progress(&self)->Result<Option<crate::study_scheduler::CoordinatorProgress>>{self.state().store.coordinator_progress()}
+    pub fn native_reclaim_history(&self,project:&StudyProject,snapshot:&crate::study_project::StudySnapshot,task_id:&str)->Result<Vec<crate::study_scheduler::ReclaimRecord>>{
+        let s=self.state();s.store.task_reclaim_history(project,snapshot,task_id,&s.sessions.result_guard(),&||true)
+    }
+    pub fn native_reclaim_available(&self)->bool{self.state().native_owner.as_ref().is_some_and(|o|o.reclaim_available())}
+    pub fn native_manual_live(&self)->bool{self.state().native_owner.as_ref().is_some_and(|o|o.manual_live())}
+    pub fn native_coordinator_live(&self)->bool{self.state().native_owner.as_ref().is_some_and(|o|o.coordinator_live())}
     pub fn native_owner_live(&self)->bool{self.state().native_owner.as_ref().is_some_and(|o|o.live())}
     pub fn root(&self) -> &Path { self.state().store.root() }
     pub fn permanent_task_descriptor_title(&self,id:&str)->Result<Option<String>>{self.state().store.permanent_task_descriptor_title(id)}
@@ -1226,6 +1299,54 @@ impl StudyRunner {
     pub fn handoff_history(&self,project:&StudyProject,snapshot:&crate::study_project::StudySnapshot,participant:&str,after:u64,limit:usize,guard:&dyn Fn()->bool)->Result<HandoffHistoryPage>{
         let s=self.state();s.store.handoff_history_page(project,snapshot,participant,after,limit,&s.sessions.result_guard(),guard)
     }
+    /// Load only an explicitly saved exact immutable per-task graph pin,
+    /// after role review and before lifecycle checks. A newer registry
+    /// version never implicitly changes this selection.
+    pub fn review_saved_graph_binding(&self,review:StudyAttemptReview)->Result<StudyAttemptReview>{
+        let s=self.state();
+        let Some(pin)=s.store.task_graph_pin(&review.task.id)? else{return Ok(review)};
+        let role=review.role.as_ref().context("Saved graph requires an exact registered role")?;
+        ensure!(pin.project_id==role.project_id&&pin.project_generation==role.generation,"Saved graph project binding changed; explicit repin required");
+        if let Some(current)=review.prompt_graph_receipt(){ensure!(current==&pin.graph,"Selected graph differs from saved task pin");return Ok(review)}
+        let snapshot=role.project.snapshot()?;
+        let binding=crate::prompt_framework::PromptGraphRegistry::load_task(&role.project,&snapshot,&s.store,pin.graph.revision,&review.task.id,&s.sessions.result_guard())?;
+        ensure!(binding.durable_receipt()==Some(&pin.graph),"Saved task graph binding changed");
+        review.with_prompt_binding(binding)
+    }
+    pub fn review_graph_pins(&self,project:&StudyProject,snapshot:&crate::study_project::StudySnapshot,revision:u64,requests:Vec<crate::study_scheduler::GraphPinRequest>)->Result<crate::study_scheduler::ReviewedTaskGraphPins>{
+        let s=self.state();s.store.review_graph_pins(project,snapshot,revision,requests,&s.sessions.result_guard(),&||!s.faulted)
+    }
+    pub fn apply_graph_pins(&mut self,project:&StudyProject,review:crate::study_scheduler::ReviewedTaskGraphPins,approved:bool)->Result<Vec<crate::study_scheduler::GraphPinReceipt>>{
+        let s=self.state_mut();ensure!(!s.faulted&&s.checkpoint_writer.is_some(),"Scheduler unavailable");
+        s.store.apply_graph_pins(project,review,approved,&s.sessions.result_guard(),&||true)
+    }
+    pub fn graph_control_scope(&self,project:&StudyProject,snapshot:&crate::study_project::StudySnapshot)->Result<Option<crate::study_scheduler::GraphControlScopeRecord>>{
+        let s=self.state();s.store.graph_control_scope(project,snapshot)
+    }
+    pub fn graph_control_scope_active(&self,project:&StudyProject,snapshot:&crate::study_project::StudySnapshot)->Result<bool>{
+        let s=self.state();s.store.graph_control_scope_active(project,snapshot)
+    }
+    pub fn review_graph_control_scope(&self,project:&StudyProject,snapshot:&crate::study_project::StudySnapshot,expected:Option<u64>,selection:Option<crate::study_scheduler::GraphControlSelection>)->Result<crate::study_scheduler::ReviewedGraphControlScope>{
+        let s=self.state();ensure!(!s.faulted,"Scheduler unavailable");s.store.review_graph_control_scope(project,snapshot,expected,selection)
+    }
+    pub fn apply_graph_control_scope(&mut self,project:&StudyProject,review:crate::study_scheduler::ReviewedGraphControlScope,approved:bool)->Result<crate::study_scheduler::GraphControlScopeRecord>{
+        let s=self.state_mut();ensure!(!s.faulted&&s.checkpoint_writer.is_some(),"Scheduler unavailable");
+        s.store.apply_graph_control_scope(project,review,approved,&||true)
+    }
+    pub fn graph_proposals(&self,project:&StudyProject,snapshot:&crate::study_project::StudySnapshot,after:u64,limit:usize)->Result<Vec<crate::study_scheduler::GraphProposalRecord>>{
+        let s=self.state();s.store.graph_proposals(project,snapshot,after,limit,&s.sessions.result_guard(),&||!s.faulted)
+    }
+    pub fn review_graph_proposal(&self,project:&StudyProject,snapshot:&crate::study_project::StudySnapshot,id:&str,expected:u64)->Result<crate::study_scheduler::ReviewedGraphProposal>{
+        let s=self.state();s.store.review_graph_proposal(project,snapshot,id,expected,&s.sessions.result_guard(),&||!s.faulted)
+    }
+    pub fn dismiss_graph_proposal(&mut self,project:&StudyProject,snapshot:&crate::study_project::StudySnapshot,id:&str,expected:u64,approved:bool)->Result<()>{
+        let s=self.state_mut();ensure!(!s.faulted&&s.checkpoint_writer.is_some(),"Scheduler unavailable");
+        s.store.dismiss_graph_proposal(project,snapshot,id,expected,approved,&||true)
+    }
+    pub fn apply_graph_proposal(&mut self,project:&StudyProject,review:crate::study_scheduler::ReviewedGraphProposal,approved:bool)->Result<crate::study_scheduler::GraphProposalApplyOutcome>{
+        let s=self.state_mut();ensure!(!s.faulted&&s.checkpoint_writer.is_some(),"Scheduler unavailable");
+        s.store.apply_graph_proposal(project,review,approved,&s.sessions.result_guard(),&||true)
+    }
     /// Final step of the existing reviewed launch prompt, not a second
     /// approval. Must be called after role/lifecycle/prompt composition.
     pub fn review_pending_handoffs(&self,mut review:StudyAttemptReview)->Result<StudyAttemptReview>{
@@ -1233,6 +1354,7 @@ impl StudyRunner {
         if let Some(project)=review.role.as_ref().map(|r|&r.project).or_else(||review.executor.as_ref().map(|r|&r.project)){
             let snapshot=project.snapshot()?;
             if let Some(batch)=s.store.prepare_pending_handoffs(project,&snapshot,&review.task.id,review.task.revision,&s.sessions.result_guard(),&||true)?{
+                batch.validate_target_graph(review.prompt_graph_receipt())?;
                 let h=ReviewedHandoffs{project:project.clone(),snapshot,batch};
                 review.prompt=handoff_prompt(review.prompt,Some(&h))?;
                 s.sessions.result_guard().check_bytes(review.prompt.as_bytes())?;
@@ -1261,7 +1383,13 @@ impl StudyRunner {
         ensure!(s.active.len() < s.max_active, "Scheduled ACP concurrency limit reached");
         approve_launch_scope(&review.launch, review.allows_profile_auth)?;
         let snapshot=s.store.snapshot()?;let (task, deps) = reviewed_task(&snapshot, &review.task.id)?;
-        let mut expected_prompt=prompt_with_role(exact_prompt(&task,&deps,&review.launch)?,review.role.as_ref())?;
+        if let Some(pin)=s.store.task_graph_pin(&task.id)?{
+            ensure!(review.prompt_graph_receipt()==Some(&pin.graph)&&review.role.as_ref().is_some_and(|r|r.project_id==pin.project_id&&r.generation==pin.project_generation),
+                "Task requires its explicitly saved graph pin; review again");
+        }
+
+        let graph_role_override=review.prompt_binding.as_ref().is_some_and(|b|b.contract().role_prompt_override.is_some());
+        let mut expected_prompt=prompt_with_role(exact_prompt_with_role(&task,&deps,&review.launch,!graph_role_override)?,review.role.as_ref())?;
         if let Some(binding)=&review.prompt_binding{
             let role=review.role.as_ref().context("Exact registered role required")?;
             validate_prompt_binding(binding,snapshot.revision,&task,role)?;expected_prompt.push_str(&binding.prompt_fragment()?);
@@ -1291,6 +1419,7 @@ impl StudyRunner {
         if let Some(project)=review.role.as_ref().map(|r|&r.project).or_else(||review.executor.as_ref().map(|r|&r.project)){
             let snapshot=project.snapshot()?;
             let now=s.store.prepare_pending_handoffs(project,&snapshot,&task.id,task.revision,&s.sessions.result_guard(),&||true)?;
+            if let Some(batch)=&now{batch.validate_target_graph(review.prompt_graph_receipt())?;}
             ensure!(now.as_ref().map(ReviewedHandoffBatch::digest)==review.handoffs.as_ref().map(|h|h.batch.digest())
                 &&review.handoffs.as_ref().is_none_or(|h|h.snapshot==snapshot),"Pending handoff changed; review the exact task prompt again");
         }else{ensure!(review.handoffs.is_none(),"Handoff needs reviewed research scope");}
@@ -1327,7 +1456,7 @@ impl StudyRunner {
         let xml_prompt=if review.resident_verifier{None}else{review.xml_system_prompt()?};
         let native_prompt=if review.resident_verifier{None}else{review.native_system_prompt()?};
         let xml=xml_prompt.is_some();
-        let agent_receipt=AttemptAgentReceipt{profile_id:review.launch.profile().id.clone(),profile_revision:review.launch.profile().revision,profile_name:review.launch.profile().name.clone(),executable_sha256:review.launch.sha256().to_owned(),prompt_sha256:format!("{:x}",Sha256::digest(review.prompt.as_bytes())),role:review.role.as_ref().map(ReviewedStudyRole::receipt)};
+        let agent_receipt=AttemptAgentReceipt{prompt_graph:review.prompt_binding.as_ref().and_then(|b|b.durable_receipt()).cloned(), profile_id:review.launch.profile().id.clone(),profile_revision:review.launch.profile().revision,profile_name:review.launch.profile().name.clone(),executable_sha256:review.launch.sha256().to_owned(),prompt_sha256:format!("{:x}",Sha256::digest(review.prompt.as_bytes())),role:review.role.as_ref().map(ReviewedStudyRole::receipt)};
         ensure!(task.assigned_agent.as_ref().is_none_or(|a| a.matches(&agent_receipt)), "Task assignment changed; select the assigned profile");
         ensure!(review.executor.as_ref().is_none_or(ReviewedExecutor::current)&&review.role.as_ref().is_none_or(ReviewedStudyRole::current),"Reviewed Agent changed before claim");
         let allowed = BTreeMap::from([(task.id.clone(), task.revision)]);
@@ -1339,6 +1468,7 @@ impl StudyRunner {
         ensure!(claims.is_empty() && claim.task.id == task.id &&
             claim.dependency_outputs == review.dependency_outputs, "Scheduler claim changed");
         let run = claim.run_id;
+        let signal_def=review.signal_definition();let signal=signal_def.as_ref().map(|_|crate::study_signal_runtime::SignalSubmitter::new(run.clone(),s.signal_tx.clone()));
         let made=(||->Result<Option<ActiveGrant>>{
             let lease=match (&review.lifecycle,factory){
                 (Some(control),Some(make))=>{
@@ -1356,7 +1486,7 @@ impl StudyRunner {
             };
             lease.map(|l|{
                 l.bind_environment_writer(uuid::Uuid::parse_str(&task.id)?)?;
-                ActiveGrant::new(l,&task.id,review.role.as_ref().map(|r|r.extensions.clone()).or_else(||review.executor.as_ref().map(|e|e.extensions.clone())))
+                ActiveGrant::new(l,&task.id,review.role.as_ref().map(|r|r.extensions.clone()).or_else(||review.executor.as_ref().map(|e|e.extensions.clone())),signal_def,signal)
             }).transpose()
         })();
         let grant=match made{
@@ -1443,7 +1573,7 @@ impl StudyRunner {
             })
         }else{Ok(())};
         s.active.insert(run.clone(), Active { task_id: task.id.clone(), task, dependencies:deps, grant, role:review.role,executor:review.executor,
-            phase: Phase::Opening { prompt: review.prompt }, live_text:String::new(),xml,xml_job:None,security_alerts,resident,handoffs:review.handoffs });
+            phase: Phase::Opening { prompt: review.prompt }, live_text:String::new(),xml,xml_job:None,security_alerts,resident,handoffs:review.handoffs,prompt_binding:review.prompt_binding });
         if bound.is_err(){s.close(&run,Terminal::failed("Exact task transcript scope unavailable; no prompt dispatched"))?;return Err(anyhow!("Exact task transcript scope unavailable"));}
         Ok(run)
     }
@@ -1459,8 +1589,8 @@ impl StudyRunner {
         ensure!(review.task().revision==candidate.task_revision,"Delegated task revision changed");
         let checklist=self.dashboard()?.todos.into_iter().filter(|t|t.task_id==candidate.task_id&&t.status!=crate::study_scheduler::TodoStatus::Invalidated).collect();
         let xml=scheduled_xml(review.launch().profile());
-        let mut review=review.with_agent_role(candidate.project.clone(),candidate.binding,candidate.registry)?
-            .with_lifecycle(candidate.project,checklist)?;
+        let review=review.with_agent_role(candidate.project.clone(),candidate.binding,candidate.registry)?;
+        let mut review=self.review_saved_graph_binding(review)?.with_lifecycle(candidate.project,checklist)?;
         // Same reviewed completion/descriptor tool contract as normal native
         // task dispatch. XML keeps its existing explicit lifecycle surface.
         let title=if xml{None}else{
@@ -1523,12 +1653,20 @@ impl StudyRunner {
         if result.is_err(){self.state_mut().faulted=true;let _=self.state_mut().poll_faulted_reap();}
         result
     }
+    /// Dedicated native daemon exits only after its owned actors/reaper have
+    /// stopped; GPUI continues to use asynchronous Drop on its UI thread.
+    pub fn shutdown_blocking(mut self)->Result<()>{
+        let mut state=self.state.take().context("StudyRunner closed")?;state.checkpoint_writer.take();state.summaries.cancel_all();
+        let result=state.request_shutdown(Terminal::cancelled());
+        let owner=state.native_owner.as_mut().map_or(Ok(()),|o|o.shutdown(&mut state.store));
+        state.reap();result.and(owner)
+    }
     /// Nonblocking event-loop poll. May perform a bounded SQLite journal
     /// append; UI calls this on its background scheduler worker.
     pub fn poll(&mut self) -> Result<bool> {
         let s = self.state_mut();
         if s.faulted { return Ok(s.poll_faulted_reap()); }
-        let mut changed = false;
+        let mut changed = s.poll_signals();
         for run in s.active.keys().cloned().collect::<Vec<_>>() {
             let result = catch_unwind(AssertUnwindSafe(|| s.poll_one(&run)))
                 .unwrap_or_else(|_| Err(anyhow!("ACP worker state became unavailable")));
@@ -1919,6 +2057,96 @@ mod tests {
         let control=project.root().join("schedule");drop(runner);
         let store=StudyStore::open(&control)?;
         assert_eq!(store.handoff_history_page(&project,&snapshot,&target,0,32,&Default::default(),&||true)?,incoming);
+        Ok(())
+    }
+
+    #[cfg(unix)]
+    #[test]
+    #[ignore="requires isolated TMPDIR/XDG_CONFIG_HOME and Python real local native/XML ACP peers"]
+    fn actual_frozen_signal_native_xml_fanout_and_exact_recipient_graph()->Result<()>{
+        use crate::prompt_framework::{PromptGraphRegistry,TaskContract,TaskLink,TaskSlot,SignalPort,SignalSchema,SignalKind};
+        use crate::study_scheduler::{TaskAgentChoice,HandoffState,SignalProtocol};
+        use litshop_core::Library;
+        use litshop_plugins::agent_profiles::{AgentRegistry,ResearchTransport};
+        for (mode,failed) in [("native",false),("xml",true)]{
+            let source_role=if failed{StudyAgentRole::Verifier}else{StudyAgentRole::Researcher};
+            let output_port=if failed{"verification_failed"}else{"plan_ready"};let input_slot=if failed{"correction_input"}else{"experiment_plan"};
+            let tmp=tempfile::tempdir()?;let library=tmp.path().join("library");let _lib=Library::open(&library)?;
+            let project=StudyProject::create(&tmp.path().join("projects"),&library,"Signal fixture","")?;
+            let mut profile=executable_fixture(tmp.path(),include_bytes!("../tests/fixtures/owned_signal_agent.py"));
+            profile.args=vec![mode.into(),output_port.into()];profile.research_transport=if mode=="native"{ResearchTransport::Native}else{ResearchTransport::Xml};
+            let registry_path=tmp.path().join("profiles.json");let mut registry=AgentRegistry::default();registry.insert(profile)?;registry.save(&registry_path)?;
+            let profile=AgentRegistry::load(&registry_path)?.profiles[0].clone();
+            let mut p=project.snapshot()?;
+            for (role,name) in [(StudyAgentRole::Coordinator,"Coordinate"),(source_role,"Source"),(StudyAgentRole::Executor,"Execute")]{p=project.declare_agent(p.generation,role,name,&profile.id,&profile.name)?;}
+            let coord=p.agent_bindings.iter().find(|b|b.role==StudyAgentRole::Coordinator).unwrap().clone();
+            let src_role=p.agent_bindings.iter().find(|b|b.role==source_role).unwrap().clone();
+            let dst_role=p.agent_bindings.iter().find(|b|b.role==StudyAgentRole::Executor).unwrap().clone();
+            let mut runner=project_runner(&project);
+            let source=runner.store_mut()?.add_task(spec("Source",if failed{"Emit frozen verification"}else{"Emit frozen plan"},vec![]))?;
+            let target_a=runner.store_mut()?.add_task(spec("Target A","Consume plan A",vec![source.clone()]))?;
+            let target_b=runner.store_mut()?.add_task(spec("Target B","Consume plan B",vec![source.clone()]))?;
+            for (id,role) in [(&source,&src_role),(&target_a,&dst_role),(&target_b,&dst_role)]{
+                let revision=task(&runner,id).revision;
+                runner.assign_agent(id,revision,TaskAgentChoice{profile_id:profile.id.clone(),profile_revision:profile.revision,binding:Some((role.id.clone(),role.revision))})?;
+            }
+            let schema=SignalSchema::handoff(if failed{SignalKind::VerificationFailed}else{SignalKind::ExperimentPlan});
+            let contract=|runner:&StudyRunner,id:&str,role:&StudyAgentBinding,src:bool|->Result<TaskContract>{
+                Ok(TaskContract{task_id:uuid::Uuid::parse_str(id)?,task_revision:task(runner,id).revision,role:role.role,binding_id:uuid::Uuid::parse_str(&role.id)?,binding_revision:role.revision,
+                    inputs:if src{vec![]}else{vec![TaskSlot{id:input_slot.into(),schema:schema.clone()}]},
+                    outputs:if src{vec![SignalPort{id:output_port.into(),schema:schema.clone()}]}else{vec![]},rules:Default::default(),coordinator_rules:vec![],role_prompt_override:None})
+            };
+            let contracts=vec![contract(&runner,&source,&src_role,true)?,contract(&runner,&target_a,&dst_role,false)?,contract(&runner,&target_b,&dst_role,false)?];
+            let links=[&target_a,&target_b].into_iter().map(|id|Ok(TaskLink{source_task:uuid::Uuid::parse_str(&source)?,output_port:output_port.into(),target_task:uuid::Uuid::parse_str(id)?,input_slot:input_slot.into()})).collect::<Result<Vec<_>>>()?;
+            let guard=runner.state().sessions.result_guard();
+            let graph=PromptGraphRegistry::prepare(&project,&p,&runner.state().store,&coord.id,contracts,links.clone(),&guard)?;
+            let graph=PromptGraphRegistry::commit(&project,&p,&runner.state().store,graph,true,&guard,&||true)?;
+            assert_eq!(graph.revision,1);
+            let launch=|runner:&StudyRunner,id:&str,role:&StudyAgentBinding|->Result<StudyAttemptReview>{
+                let binding=PromptGraphRegistry::load_task(&project,&p,&runner.state().store,graph.revision,id,&guard)?;
+                runner.review_pending_handoffs(runner.review(id,profile.review()?)?.with_agent_role(project.clone(),role.clone(),registry_path.clone())?
+                    .with_prompt_binding(binding)?.with_lifecycle(project.clone(),vec![])?)
+            };
+            let factory=|binding|LifecycleLease::new(binding,&litshop_plugins::lifecycle_wire::TOOLS.iter().map(|s|s.to_string()).collect(),|_,_|Ok(None));
+            let review=launch(&runner,&source,&src_role)?;
+            assert!(review.signal_definition().is_some());
+            let run=runner.approve_with_lifecycle(review,None,true,factory)?;
+            poll_until(&mut runner,|r|r.active_count()==0);
+            let done=task(&runner,&source);assert_eq!(done.status,TaskStatus::Succeeded,"{mode}: {:?}",done.last_output);
+            let outgoing=runner.handoff_history(&project,&p,&source,0,32,&||true)?;
+            assert_eq!(outgoing.records.len(),2);
+            let first=outgoing.records[0].record.route.as_ref().unwrap();
+            assert_eq!(first.route.source_attempt,run);
+            assert_eq!(first.origin.protocol,if mode=="native"{SignalProtocol::Native}else{SignalProtocol::Xml});
+            assert_eq!(first.origin,outgoing.records[1].record.route.as_ref().unwrap().origin);
+            assert_ne!(outgoing.records[0].record.id,outgoing.records[1].record.id);
+            if failed{assert!(outgoing.records.iter().all(|v|v.record.submission.verification.as_ref().is_some_and(|f|f.outcome==crate::study_scheduler::VerificationFindingOutcome::NotSupported)));}
+            // A new independently reviewed configuration is not a replacement
+            // for the route's exact old pinned destination graph.
+            let mut newer=vec![contract(&runner,&source,&src_role,true)?,contract(&runner,&target_a,&dst_role,false)?,contract(&runner,&target_b,&dst_role,false)?];
+            newer[1].rules.task.push("A newer reviewed target rule".into());
+            let pending=PromptGraphRegistry::prepare(&project,&p,&runner.state().store,&coord.id,newer,links.clone(),&guard)?;
+            let newer=PromptGraphRegistry::commit(&project,&p,&runner.state().store,pending,true,&guard,&||true)?;
+            assert_eq!(newer.revision,2);
+            let wrong=PromptGraphRegistry::load_task(&project,&p,&runner.state().store,newer.revision,&target_a,&guard)?;
+            let wrong=runner.review(&target_a,profile.review()?)?.with_agent_role(project.clone(),dst_role.clone(),registry_path.clone())?.with_prompt_binding(wrong)?.with_lifecycle(project.clone(),vec![])?;
+            assert!(runner.review_pending_handoffs(wrong).is_err());
+            assert_eq!(task(&runner,&target_a).status,TaskStatus::Pending);
+
+            for id in [&target_a,&target_b]{
+                let review=launch(&runner,id,&dst_role)?;assert!(review.signal_definition().is_none());
+                assert_eq!(review.handoff_items().len(),1);
+                let expected=review.handoff_items()[0].event_id.clone();
+                let target_run=runner.approve_with_lifecycle(review,None,true,factory)?;
+                poll_until(&mut runner,|r|r.active_count()==0);
+                let done=task(&runner,id);assert_eq!(done.status,TaskStatus::Succeeded,"{mode}: {:?}",done.last_output);
+                assert_eq!(done.last_output.as_deref(),Some(format!("TARGET_SIGNAL:{expected}").as_str()));
+                let incoming=runner.handoff_history(&project,&p,id,0,32,&||true)?;
+                assert_eq!(incoming.records.len(),1);assert_eq!(incoming.records[0].record.id,expected);
+                assert!(matches!(&incoming.records[0].record.state,HandoffState::ApiAdmitted{claim,turn:1} if claim.recipient.attempt_id==target_run));
+            }
+            assert_eq!(runner.handoff_history(&project,&p,&source,0,32,&||true)?.records.len(),2);
+        }
         Ok(())
     }
 

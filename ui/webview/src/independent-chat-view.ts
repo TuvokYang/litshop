@@ -5,26 +5,11 @@ import type {IndependentChatCursor,IndependentChatHistory,IndependentChatSummary
 import {renderConversationBody} from './research-view.js';
 import {validNativeInput,type NativeIndependentState} from './native-independent-contract.js';
 const el=<K extends keyof HTMLElementTagNameMap>(tag:K,cls='',text?:string)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n};
-export type StandaloneMessage={messageIndex:number;human:boolean;text:string;complete:boolean};
-export interface StandaloneHistory {summary:IndependentChatSummary;messages:StandaloneMessage[];next?:IndependentChatCursor;byteLength:number}
+export {appendStandaloneHistory} from './chat-history-assembly.js';
+export type {StandaloneHistory,StandaloneMessage} from './chat-history-assembly.js';
+import type {StandaloneHistory} from './chat-history-assembly.js';
 const size=(s:string)=>new TextEncoder().encode(s).length;
 const validFixtureInput=(v:string)=>!!v.trim()&&size(v)<=4096&&!/[\u0000-\u0008\u000b\u000c\u000e-\u001f\u007f-\u009f]|[\uD800-\uDFFF]/u.test(v);
-export function appendStandaloneHistory(previous:StandaloneHistory|undefined,page:IndependentChatHistory):StandaloneHistory{
- if(previous&&(previous.summary.id!==page.summary.id||previous.summary.revision!==page.summary.revision||!previous.next))throw Error('Conversation revision changed');
- const messages=previous?.messages.map(m=>({...m}))??[];let byteLength=previous?.byteLength??0;
- for(const chunk of page.chunks){
-  const last=messages.at(-1);
-  if(chunk.byteOffset===0){
-   if(last&&(!last.complete||last.messageIndex+1!==chunk.messageIndex)||!last&&chunk.messageIndex!==0)throw Error('Conversation chunk sequence differs');
-   messages.push({messageIndex:chunk.messageIndex,human:chunk.human,text:chunk.text,complete:chunk.messageComplete});
-  }else{
-   if(!last||last.complete||last.messageIndex!==chunk.messageIndex||last.human!==chunk.human||size(last.text)!==chunk.byteOffset)throw Error('Conversation chunk continuation differs');
-   last.text+=chunk.text;last.complete=chunk.messageComplete;
-  }
-  byteLength+=size(chunk.text);if(byteLength>2*1024*1024||messages.length>8192)throw Error('Conversation history exceeds display limit');
- }
- return {summary:page.summary,messages,byteLength,...(page.next?{next:page.next}:{})};
-}
 export interface StandaloneLiveControls {state:NativeIndependentState;native?:boolean;busy:boolean;dispatch:(operation:'start'|'send'|'stop'|'close',text?:string)=>void}
 export class IndependentChatView{
  private draft='';

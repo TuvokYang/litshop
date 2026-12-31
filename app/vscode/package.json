@@ -27,6 +27,7 @@
       {"command": "litshop.revokeWriter", "title": "Litshop: Revoke Metadata Writer", "icon": "$(lock)"},
       {"command": "litshop.reconcileMutation", "title": "Litshop: Inspect Metadata Recovery"},
       {"command": "litshop.openResearchProgress", "title": "Litshop: Open Research Progress"},
+      {"command": "litshop.openNativeResearch", "title": "Litshop: Open Research Agent"},
       {"command": "litshop.openLibraryInspector", "title": "Litshop: Open Literature Details"},
       {"command": "litshop.openIndependentChat", "title": "Litshop: Standalone Conversation", "icon": "$(comment-discussion)"},
       {"command": "litshop.openAgentSettings", "title": "Litshop: Agent Settings", "icon": "$(settings-gear)"},
@@ -47,6 +48,7 @@
         {"command": "litshop.openAgentSettings", "when": "view == litshop.research && litshop.connected", "group": "navigation@3"}
       ],
       "view/item/context": [
+        {"command": "litshop.openNativeResearch", "when": "view == litshop.research && viewItem == litshop.study && litshop.connected", "group": "2_research"},
         {"command": "litshop.editItem", "when": "view == litshop.library && viewItem == litshop.item && litshop.writer", "group": "inline"}
       ],
       "commandPalette": [
@@ -57,6 +59,7 @@
         {"command": "litshop.revokeWriter", "when": "litshop.writer"},
         {"command": "litshop.reconcileMutation", "when": "litshop.writer"},
         {"command": "litshop.openResearchProgress", "when": "false"},
+        {"command": "litshop.openNativeResearch", "when": "false"},
         {"command": "litshop.openLibraryInspector", "when": "false"},
         {"command": "litshop.openIndependentChat", "when": "litshop.connected"},
         {"command": "litshop.openAgentSettings", "when": "litshop.connected"},
@@ -65,7 +68,7 @@
       ]
     }
   },
-  "scripts": { "build": "node build.mjs", "typecheck": "tsc -p tsconfig.json", "test": "node build.mjs --test && node --test dist/rpc.test.js dist/recovery_ledger.test.js dist/webview_security.test.js dist/library_inspector.test.js dist/agent_settings_native.test.js dist/inbound_mcp_native.test.js dist/native_independent_agent.test.js" },
+  "scripts": { "build": "node build.mjs", "typecheck": "tsc -p tsconfig.json", "test": "node build.mjs --test && node --test dist/rpc.test.js dist/recovery_ledger.test.js dist/webview_security.test.js dist/library_inspector.test.js dist/agent_settings_native.test.js dist/inbound_mcp_native.test.js dist/native_independent_agent.test.js dist/native_research_agent.test.js" },
   "dependencies": { "@bufbuild/protobuf": "2.2.5" },
   "devDependencies": { "@types/node": "22.10.0", "@types/vscode": "1.96.0", "esbuild": "0.24.2", "typescript": "5.7.3" }
 }

@@ -1060,7 +1060,7 @@ mod tests {
         let task=store.add_task(spec("Plan",vec![]))?;
         let claim=store.claim_ready(1,&BTreeMap::from([(task.clone(),store.snapshot()?.tasks[0].revision)]))?.remove(0);
         let bind=&s.agent_bindings[0];
-        store.mark_running_with_agent(&task,&claim.run_id,Some(AttemptAgentReceipt{profile_id:lead.id.clone(),profile_revision:lead.revision,
+        store.mark_running_with_agent(&task,&claim.run_id,Some(AttemptAgentReceipt{prompt_graph:None, profile_id:lead.id.clone(),profile_revision:lead.revision,
             profile_name:lead.name.clone(),executable_sha256:"a".repeat(64),prompt_sha256:"b".repeat(64),role:Some(AttemptRoleReceipt{
                 project_id:s.id.clone(),project_generation:s.generation,binding_id:bind.id.clone(),binding_revision:bind.revision,role:bind.role,name:bind.name.clone()
             })}))?;

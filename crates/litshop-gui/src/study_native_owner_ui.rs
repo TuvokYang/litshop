@@ -1,6 +1,7 @@
 //! Native owner controls, borrowed from the existing scheduler (one writer).
 //! Selecting a coordinator or historical task never launches it automatically.
 use super::*;
+#[path="native_graph_control_ui.rs"] mod graph_control_ui;
 use litshop_research::{
     native_research_owner::{NativeMainAction,NativeMainLaunchReview,NativeMainView,NativeResearchNotice},
     delegated_run_policy::{DelegatedRoleSelection,DelegatedRunScopeReview,DelegatedRunScopeStatus},
@@ -686,7 +687,7 @@ impl AgentWindow{
         let live=ui.main_live.as_ref().filter(|(epoch,turn,text)|follow&&!text.is_empty()&&ui.main.as_ref().is_some_and(|v|&v.epoch==epoch&&v.active_turn==Some(*turn))&&!ui.history.iter().any(|h|&h.session_epoch==epoch&&h.turn==*turn&&h.origin==HistoryOrigin::Assistant));
         div().flex_1().min_h_0().min_w_0().w_full().flex().flex_col().items_center()
             .child(div().w_full().max_w(px(CHAT_COLUMN_WIDTH)).flex().items_center().gap_2().py_2()
-                .child(ds::icon("agent-coordinator",ds::MUTED,24.)).child(div().flex_1().min_w_0().text_sm().truncate().child(title)).children(self.group_delegation_action(cx)))
+                .child(ds::icon("agent-coordinator",ds::MUTED,24.)).child(div().flex_1().min_w_0().text_sm().truncate().child(title)).children(self.group_delegation_action(cx)).children(self.graph_control_action(cx)))
             .children(self.render_coordinator_checklist(cx))
             .children(ui.progress.as_ref().and_then(|p|p.summary.as_ref()).map(|v|div().w_full().max_w(px(CHAT_COLUMN_WIDTH)).text_sm().text_color(rgb(ds::MUTED)).child(approval_visible(&v.value))))
             .child(div().id("native-coordinator-transcript").w_full().max_w(px(CHAT_COLUMN_WIDTH)).min_w_0().flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_3()

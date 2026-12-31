@@ -37,9 +37,12 @@ impl PromptAssembler{
         out.push_str("\n\nOwner profile rules (higher priority than delegated task rules):\n");out.push_str(rules);Ok(())
     }
     pub fn coordinator_config(out:&mut String,config:&PromptTaskConfig)->Result<()>{
+        Self::coordinator_config_with_role(out,config,true)
+    }
+    pub(crate) fn coordinator_config_with_role(out:&mut String,config:&PromptTaskConfig,include_role:bool)->Result<()>{
         config.validate()?;
         quoted_rules(out,"Coordinator delegated task rules (subordinate to owner and runtime rules)",&config.rules)?;
-        if let Some(text)=&config.role_prompt_override{out.push_str("\n\nCoordinator task-local role template (replaces the default role text only):\n");out.push_str(text);}
+        if let Some(text)=config.role_prompt_override.as_ref().filter(|_|include_role){out.push_str("\n\nCoordinator task-local role template (replaces the default role text only):\n");out.push_str(text);}
         Ok(())
     }
 }
@@ -75,29 +78,53 @@ impl PromptTaskConfig{
 }
 
 /// Only a host reviewed, same-project Coordinator may configure a graph.
-/// These DTOs are deliberately not Deserialize/model tool input.
-#[derive(Clone,Copy,PartialEq,Eq,Serialize)]
+/// These DTOs deserialize ONLY for validated local registry hydration,
+/// never as model-authored authority.
+#[derive(Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct PromptGraphScope{
     pub project_id:Uuid,pub project_generation:u64,pub schedule_revision:u64,
     pub coordinator_binding_id:Uuid,pub coordinator_binding_revision:u64,
 }
-#[derive(Clone,Copy,PartialEq,Eq,Serialize)]
+#[derive(Clone,Copy,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
-pub enum SignalKind{ExperimentPlan,Result,Verification,Note}
-#[derive(Clone,PartialEq,Eq,Serialize)]
+pub enum SignalKind{ExperimentPlan,Result,Verification,Note,VerificationFailed,VerificationSupported,VerificationInconclusive}
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SignalSchema{pub kind:SignalKind,pub version:u16,pub sha256:String}
-#[derive(Clone,PartialEq,Eq,Serialize)]
+impl SignalSchema{
+    /// Canonical typed payload contract supported by the existing Handoff
+    /// v1 adapter. Other declared schema hashes remain metadata only until
+    /// an explicit real validator is installed.
+    pub fn handoff(kind:SignalKind)->Self{
+        let name=match kind{SignalKind::ExperimentPlan=>"experiment_plan",SignalKind::Result=>"result",SignalKind::Verification=>"verification",SignalKind::Note=>"evidence_note",SignalKind::VerificationFailed=>"verification_failed",SignalKind::VerificationSupported=>"verification_supported",SignalKind::VerificationInconclusive=>"verification_inconclusive"};
+        let descriptor=format!("litshop.handoff/v1/{name};summary:bounded_text;references:retained_revision_and_locator;artifacts:relative_version_digest;remaining_todos:exact_ids;verification:typed_finding_iff_verification");
+        Self{kind,version:1,sha256:format!("{:x}",Sha256::digest(descriptor.as_bytes()))}
+    }
+}
+#[derive(Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TaskSlot{pub id:String,pub schema:SignalSchema}
-#[derive(Clone,PartialEq,Eq,Serialize)]
+#[derive(Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct SignalPort{pub id:String,pub schema:SignalSchema}
-#[derive(Clone,Default,PartialEq,Eq,Serialize)]
+#[derive(Clone,Default,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct OwnerRuleLayers{pub global:Vec<String>,pub research:Vec<String>,pub task:Vec<String>}
-#[derive(Clone,PartialEq,Eq,Serialize)]
+#[derive(Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TaskContract{
     pub task_id:Uuid,pub task_revision:u64,pub role:StudyAgentRole,pub binding_id:Uuid,pub binding_revision:u64,
     pub inputs:Vec<TaskSlot>,pub outputs:Vec<SignalPort>,pub rules:OwnerRuleLayers,
+    /// Coordinator-proposed rules cannot overwrite owner-authored rule layers.
+    #[serde(default,skip_serializing_if="Vec::is_empty")]
+    pub coordinator_rules:Vec<String>,
+    /// Full replacement for default/delegated role prose only.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub role_prompt_override:Option<String>,
 }
-#[derive(Clone,PartialEq,Eq,Serialize)]
+#[derive(Clone,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
 pub struct TaskLink{pub source_task:Uuid,pub output_port:String,pub target_task:Uuid,pub input_slot:String}
 fn port_id(s:&str)->bool{!s.is_empty()&&s.len()<=64&&s.starts_with(|c:char|c.is_ascii_lowercase())&&s.bytes().all(|b|b.is_ascii_lowercase()||b.is_ascii_digit()||b==b'_')}
 fn valid_schema(s:&SignalSchema)->bool{s.version>0&&s.sha256.len()==64&&s.sha256.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b'f').contains(&b))&&s.sha256.bytes().any(|b|b!=b'0')}
@@ -105,7 +132,8 @@ fn validate_contract(c:&TaskContract)->Result<()>{
     ensure!(!c.task_id.is_nil()&&!c.binding_id.is_nil()&&c.task_revision>0&&c.binding_revision>0&&c.inputs.len()<=MAX_PORTS&&c.outputs.len()<=MAX_PORTS,"Invalid task binding");
     let mut ids=BTreeSet::new();for p in &c.inputs{ensure!(port_id(&p.id)&&valid_schema(&p.schema)&&ids.insert(&p.id),"Invalid or duplicate TaskSlot");}
     ids.clear();for p in &c.outputs{ensure!(port_id(&p.id)&&valid_schema(&p.schema)&&ids.insert(&p.id),"Invalid or duplicate SignalPort");}
-    validate_rules(&c.rules.global)?;validate_rules(&c.rules.research)?;validate_rules(&c.rules.task)?;
+    validate_rules(&c.rules.global)?;validate_rules(&c.rules.research)?;validate_rules(&c.rules.task)?;validate_rules(&c.coordinator_rules)?;
+    ensure!(c.role_prompt_override.as_ref().is_none_or(|v|safe_text(v,MAX_ROLE_OVERRIDE)),"Invalid graph task role override");
     Ok(())
 }
 /// A frozen graph is owner-approved metadata only. Caller must use the
@@ -149,20 +177,24 @@ impl FrozenPromptGraph{
     pub fn for_task(&self,id:Uuid)->Result<FrozenTaskBinding>{
         let contract=self.contracts.get(&id).context("Unknown prompt task")?.clone();
         let links=self.links.iter().filter(|l|l.source_task==id||l.target_task==id).cloned().collect();
-        let binding=FrozenTaskBinding{scope:self.scope,contract,links,digest:self.digest.clone()};binding.prompt_fragment()?;Ok(binding)
+        let binding=FrozenTaskBinding{scope:self.scope,contract,links,digest:self.digest.clone(),durable:None};binding.prompt_fragment()?;Ok(binding)
     }
 }
 /// Immutable metadata for a single task. Reusing one task's binding for
 /// another role or project is rejected by validate_for and the launch fence.
 #[derive(Clone)]
-pub struct FrozenTaskBinding{scope:PromptGraphScope,contract:TaskContract,links:Vec<TaskLink>,digest:String}
+pub struct FrozenTaskBinding{scope:PromptGraphScope,contract:TaskContract,links:Vec<TaskLink>,digest:String,durable:Option<PromptGraphAttemptReceipt>}
 impl FrozenTaskBinding{
     pub fn scope(&self)->PromptGraphScope{self.scope}
     pub fn digest(&self)->&str{&self.digest}
+    pub fn durable_receipt(&self)->Option<&PromptGraphAttemptReceipt>{self.durable.as_ref()}
+    pub(crate) fn validate_task_config(&self,task:&crate::study_scheduler::StudyTask)->Result<()>{
+        if let Some(receipt)=&self.durable{ensure!(task.id==self.contract.task_id.to_string()&&registry::task_config_digest(task)?==receipt.task_config_digest,"Frozen task configuration changed");}Ok(())
+    }
     pub fn contract(&self)->&TaskContract{&self.contract}
     pub fn links(&self)->&[TaskLink]{&self.links}
     pub fn validate_for(&self,project:Uuid,generation:u64,schedule_revision:u64,task:Uuid,task_revision:u64,role:StudyAgentRole,binding:Uuid,binding_revision:u64,dependencies:&BTreeSet<Uuid>)->Result<()>{
-        ensure!(self.scope.project_id==project&&self.scope.project_generation==generation&&self.scope.schedule_revision==schedule_revision&&self.contract.task_id==task&&self.contract.task_revision==task_revision&&self.contract.role==role&&self.contract.binding_id==binding&&self.contract.binding_revision==binding_revision,"Reviewed task prompt contract changed");
+        ensure!(self.scope.project_id==project&&self.scope.project_generation==generation&&(if self.durable.is_some(){schedule_revision>=self.scope.schedule_revision}else{self.scope.schedule_revision==schedule_revision})&&self.contract.task_id==task&&(self.durable.is_some()||self.contract.task_revision==task_revision)&&self.contract.role==role&&self.contract.binding_id==binding&&self.contract.binding_revision==binding_revision,"Reviewed task prompt contract changed");
         ensure!(self.links.iter().filter(|l|l.target_task==task).all(|l|dependencies.contains(&l.source_task)),"TaskSlot source is outside reviewed dependency set");Ok(())
     }
     pub fn prompt_fragment(&self)->Result<String>{
@@ -170,16 +202,22 @@ impl FrozenTaskBinding{
         quoted_rules(&mut out,"Owner global rules",&self.contract.rules.global)?;
         quoted_rules(&mut out,"Owner research rules",&self.contract.rules.research)?;
         quoted_rules(&mut out,"Owner task rules",&self.contract.rules.task)?;
-        let projection=serde_json::json!({"inputs":self.contract.inputs,"outputs":self.contract.outputs,"links":self.links});
+        quoted_rules(&mut out,"Coordinator graph task rules (subordinate to owner and runtime rules)",&self.contract.coordinator_rules)?;
+        if let Some(text)=&self.contract.role_prompt_override{out.push_str("\n\nCoordinator graph role template (replaces default/delegated role prose only):\n");out.push_str(text);}
+        let projection=serde_json::json!({"graph_revision":self.durable.as_ref().map(|r|r.revision),"inputs":self.contract.inputs,"outputs":self.contract.outputs,"links":self.links});
         out.push_str("\n\nDeclared task slots and signal ports (metadata only, no message payloads): ");out.push_str(&serde_json::to_string(&projection)?);
         ensure!(out.len()<=MAX_STATIC_PROMPT,"Task prompt contract exceeds byte budget");Ok(out)
     }
 }
 
+#[path="prompt_graph_registry.rs"]mod registry;
+pub(crate) use registry::{portable_text_has_local_path,task_config_digest as registered_task_config_digest};
+pub use registry::{PromptGraphRegistry,ReviewedPromptGraphConfig,PromptGraphAttemptReceipt,PromptGraphRevision,SignalRouteReceipt,AuthorizedSignalRoute,PortablePromptGraphs,PortablePromptGraphRevision,MAX_PORTABLE_PROMPT_GRAPH_BYTES,PromptGraphEdit,PromptGraphEditRequest,PromptGraphInspection};
+
 #[cfg(test)]mod tests{
  use super::*;
  fn scope()->PromptGraphScope{PromptGraphScope{project_id:Uuid::new_v4(),project_generation:2,schedule_revision:5,coordinator_binding_id:Uuid::new_v4(),coordinator_binding_revision:1}}
- fn task(role:StudyAgentRole)->TaskContract{TaskContract{task_id:Uuid::new_v4(),task_revision:1,role,binding_id:Uuid::new_v4(),binding_revision:1,inputs:vec![],outputs:vec![],rules:Default::default()}}
+ fn task(role:StudyAgentRole)->TaskContract{TaskContract{task_id:Uuid::new_v4(),task_revision:1,role,binding_id:Uuid::new_v4(),binding_revision:1,inputs:vec![],outputs:vec![],rules:Default::default(),coordinator_rules:vec![],role_prompt_override:None}}
  fn schema()->SignalSchema{SignalSchema{kind:SignalKind::ExperimentPlan,version:1,sha256:"a".repeat(64)}}
  #[test]fn scoped_parallel_rules_and_exact_port_graph(){
   let scope=scope();let mut a=task(StudyAgentRole::Researcher);let mut b=task(StudyAgentRole::Executor);let mut c=task(StudyAgentRole::Writer);

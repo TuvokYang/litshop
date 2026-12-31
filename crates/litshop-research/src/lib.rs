@@ -24,6 +24,7 @@ pub mod delegated_run_policy;
 pub mod literature_verifier_port;
 pub mod resident_associations;
 pub mod study_runner;
+mod study_signal_runtime;
 pub mod environment_sources;
 pub mod python_environment;
 mod missing_literature_context;

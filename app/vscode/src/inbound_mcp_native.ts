@@ -133,8 +133,8 @@ export class NativeInboundMcpClient {
       const reply=await client.exchange({case:'initialize',value:{protocolVersion:1,clientName:'litshop-vscode-native-inbound-mcp',host:{inboundMcpReview:true}}});
       demand(reply.case==='capabilities','Native MCP owner capability missing');
       const v=reply.value;
-      demand(v.protocolVersion===1&&v.libraryRead&&!v.mutation&&!v.researchRead&&!v.ownerSession&&!v.committedEventPoll&&!v.metadataRecovery&&
-        !v.eventSubscription&&!v.workspaceBridge&&!v.agentRuntimeBridge&&!v.researchHandoffHistory&&!v.researchProgress&&!v.researchProgressEvents&&!v.researchCoordinatorProgress&&!v.researchCoordinatorHistory&&!v.researchTaskHistory&&
+      demand(v.protocolVersion===1&&!v.nativeResearchOwner&&!v.nativeResearchSession&&v.libraryRead&&!v.mutation&&!v.researchRead&&!v.ownerSession&&!v.committedEventPoll&&!v.metadataRecovery&&
+        !v.eventSubscription&&!v.workspaceBridge&&!v.agentRuntimeBridge&&!v.researchHandoffHistory&&!v.researchBoardSignals&&!v.researchProgress&&!v.researchProgressEvents&&!v.researchCoordinatorProgress&&!v.researchCoordinatorHistory&&!v.researchTaskHistory&&
         !v.syntheticAgentRuntime&&!v.syntheticAgentSession&&!v.nativeIndependentAgentOwner&&!v.nativeIndependentAgentSession&&!v.nativeIndependentAgentAuth&&!v.agentSettingsOwner&&!v.agentSettingsSession&&!v.agentRoleReview&&v.inboundMcpOwner&&uuid(v.inboundMcpSession)&&v.maxFrameBytes===MAX_FRAME&&v.maxPage===64&&!signal?.aborted,
         'Native MCP owner capability differs from reviewed startup');
       client.session=v.inboundMcpSession;return client;

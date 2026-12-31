@@ -586,6 +586,7 @@ impl SchedulerUi {
                     }else{
                         review=review.with_saved_executor(project.clone(),registry_path)?;
                     }
+                    review=self.runner.as_ref().context("Study unavailable")?.review_saved_graph_binding(review)?;
                     {
                         let checklist=self.runner.as_ref().context("Study unavailable")?.dashboard()?.todos.into_iter()
                             .filter(|t|t.task_id==p.task_id&&t.status!=TodoStatus::Invalidated).collect::<Vec<_>>();

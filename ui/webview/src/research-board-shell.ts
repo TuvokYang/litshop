@@ -1,14 +1,16 @@
 /** Read-only research board host for the recovered dev branch. Only actual,
  * host-decoded project progress enters the graph; no main agent or activity is
  * inferred from a task title, dependency or a mutable checklist snapshot. */
-import {taskDisplayTitle,type ProgressTaskRow,type ResearchSnapshot} from './contracts.js';
+import {taskDisplayTitle,type ProgressTaskRow,type ResearchSnapshot,type GraphControlSummary} from './contracts.js';
 import type {CoordinatorMain,CoordinatorSnapshot} from './coordinator-presentation.js';
 import type {ResearchProject} from './browser-host.js';
 import {boardReservation,RESERVE_MS} from './two-phase-conveyor.js';
+import type {BoardSignalVisual} from './research-board-events.js';
 import {ResearchTaskHistory} from './research-task-history.js';
+import {createGraphRecordsDialog} from './research-graph-records.js';
 export type BoardNodeInput={id:string;title:string;task:ProgressTaskRow;coordinator?:never}|{id:string;title:string;coordinator:CoordinatorMain;task?:never};
 export interface BoardEdgeInput {id:string;from:string;to:string;kind:'dependency'|'delegation'}
-export interface BoardGraphProjection {projectId:string;generation:string;revision:number;title:string;nodes:BoardNodeInput[];edges:BoardEdgeInput[];partial:boolean;canSelectTask:boolean;coordinatorId?:string}
+export interface BoardGraphProjection {projectId:string;generation:string;revision:number;title:string;nodes:BoardNodeInput[];edges:BoardEdgeInput[];partial:boolean;canSelectTask:boolean;coordinatorId?:string;graphControl?:GraphControlSummary}
 const nodeKey=(id:string)=>'task:'+id;
 export function projectBoardProjection(project:ResearchProject,snapshot:ResearchSnapshot,coordinator?:CoordinatorSnapshot):BoardGraphProjection|undefined{
  const progress=snapshot.progress;
@@ -23,7 +25,7 @@ export function projectBoardProjection(project:ResearchProject,snapshot:Research
    coordinatorId='coordinator:'+main.conversationId;nodes.unshift({id:coordinatorId,title:main.title??main.name,coordinator:main});partial||=main.hasMoreDelegations;
    for(const d of main.delegations){if(d.sourceConversationId!==main.conversationId||!ids.has(d.childTaskId)){partial=true;continue}const id='delegate:'+d.sequence+':'+d.childTaskId;if(seen.has(id))continue;seen.add(id);edges.push({id,from:coordinatorId,to:nodeKey(d.childTaskId),kind:'delegation'})}
  }
- return {projectId:project.id,generation:project.generation,revision:snapshot.revision,title:project.name,nodes,edges,partial,canSelectTask:progress.canSelectTask===true,...(coordinatorId?{coordinatorId}:{})};
+ return {projectId:project.id,generation:project.generation,revision:snapshot.revision,title:project.name,nodes,edges,partial,canSelectTask:progress.canSelectTask===true,graphControl:progress.graphControl,...(coordinatorId?{coordinatorId}:{})};
 }
 /** Bound the track to 20% of actual main content after its header. No row is
  * invented when the source is absent or the viewport cannot fit one safely. */
@@ -36,7 +38,7 @@ export function researchBoardReservation(totalHeight:number,headerHeight:number,
 export function researchBoardReservationFrame(from:number,to:number,progress:number):number{
  const p=Number.isFinite(progress)?Math.max(0,Math.min(1,progress)):0,eased=p*p*(3-2*p);return from+(to-from)*eased;
 }
-export interface BoardGraphHost {update(view:BoardGraphProjection):void;dispose():void}
+export interface BoardGraphHost {update(view:BoardGraphProjection):void;animateSignal?(signal:BoardSignalVisual,abort:AbortSignal):Promise<void>;dispose():void}
 export interface BoardTrackHost<Row extends {id:string}> {setBaseline(records:readonly Row[],options?:{animateEntrance?:boolean}):boolean|Promise<boolean>;append(record:Row,admittedEventKey:string):boolean|Promise<boolean>;dispose():void}
 export type BoardMountGraph=(root:HTMLElement,view:BoardGraphProjection,selectTask:(actualTaskId:string,kind?:'task'|'coordinator')=>void)=>BoardGraphHost;
 export type BoardMountTrack<Row extends {id:string}>=(root:HTMLElement)=>BoardTrackHost<Row>;
@@ -46,11 +48,11 @@ const node=<K extends keyof HTMLElementTagNameMap>(doc:Document,tag:K,className:
  * Only callers with an already validated journal may call baseline/append.
  * Existing recovered dev has no such journal endpoint and must leave the track
  * hidden, not fabricate events from its current-state progress snapshot. */
-export class ResearchBoardShell<Row extends {id:string}> {
+export class ResearchBoardShell<Row extends {id:string;signal?:BoardSignalVisual}> {
  readonly root:HTMLElement;readonly header:HTMLElement;readonly graph:HTMLElement;readonly track:HTMLElement;readonly trackContent:HTMLElement;
- private projection:BoardGraphProjection;private graphHost:BoardGraphHost;private history:ResearchTaskHistory;private trackHost?:BoardTrackHost<Row>;private closed=false;private sourceSeen=new Map<string,string>();private reserved=false;private hasRecords=false;private pending?:AbortController;private resize?:ResizeObserver;private chain:Promise<unknown>=Promise.resolve();
+ private recordsDialog?:HTMLDialogElement;private projection:BoardGraphProjection;private graphHost:BoardGraphHost;private history:ResearchTaskHistory;private trackHost?:BoardTrackHost<Row>;private closed=false;private sourceSeen=new Map<string,string>();private reserved=false;private hasRecords=false;private pending?:AbortController;private resize?:ResizeObserver;private chain:Promise<unknown>=Promise.resolve();
  constructor(parent:HTMLElement,projection:BoardGraphProjection,graphMount:BoardMountGraph,trackMount:BoardMountTrack<Row>|undefined,selectTask:(taskId:string,kind?:'task'|'coordinator')=>void){
-  const doc=parent.ownerDocument;this.projection=projection;this.root=node(doc,'section','browser-research-board');this.header=node(doc,'header','research-board-header');this.header.textContent=projection.title;
+  const doc=parent.ownerDocument;this.projection=projection;this.root=node(doc,'section','browser-research-board');this.header=node(doc,'header','research-board-header');this.renderHeader();
   this.graph=node(doc,'div','research-board-scroll');this.track=node(doc,'section','research-board-log');this.trackContent=node(doc,'div','research-board-log-lines');this.track.hidden=true;this.track.append(this.trackContent);
   const navigate=(id:string,kind:'task'|'coordinator'='task')=>{if(this.closed)return;if(kind==='coordinator'&&this.projection.nodes.some(n=>n.coordinator?.conversationId===id))selectTask(id,'coordinator');else if(kind==='task'&&this.projection.canSelectTask&&this.projection.nodes.some(n=>n.task?.id===id))selectTask(id,'task')};
   this.history=new ResearchTaskHistory(doc,()=>doc.documentElement?.lang??'zh-CN',navigate);this.history.update(projection);
@@ -58,7 +60,14 @@ export class ResearchBoardShell<Row extends {id:string}> {
   this.graphHost=graphMount(this.graph,projection,navigate);
   if(trackMount){this.trackHost=trackMount(this.trackContent);this.resize=new ResizeObserver(()=>{if(this.closed||!this.hasRecords||this.root.hasAttribute('data-board-reservation'))return;const stable=this.measure(true);this.writeHeight(stable.trackHeight,stable.bottomGap);this.reserved=stable.trackHeight>0});this.resize.observe(this.root);this.resize.observe(this.header)}
  }
- update(projection:BoardGraphProjection){if(this.closed||projection.projectId!==this.projection.projectId||projection.generation!==this.projection.generation||projection.revision<this.projection.revision)return false;this.projection=projection;this.header.textContent=projection.title;this.history.update(projection);this.graphHost.update(projection);return true}
+ update(projection:BoardGraphProjection){if(this.closed||projection.projectId!==this.projection.projectId||projection.generation!==this.projection.generation||projection.revision<this.projection.revision)return false;const key=(p:BoardGraphProjection)=>JSON.stringify([p.title,p.graphControl,p.nodes.flatMap(n=>n.task?[n.task.title,n.task.graphPin,n.task.actualAgent?.graphRevision]:[])]);const changed=key(projection)!==key(this.projection);this.projection=projection;if(changed)this.renderHeader();this.history.update(projection);this.graphHost.update(projection);return true}
+ private renderHeader(){
+  const doc=this.root.ownerDocument;this.recordsDialog?.close();this.recordsDialog?.remove();this.recordsDialog=undefined;
+  const label=node(doc,'span','research-board-title');label.textContent=this.projection.title;this.header.replaceChildren(label);
+  if(!this.projection.graphControl)return;const open=node(doc,'button','research-board-graph-records');open.type='button';open.title='研究图记录';open.setAttribute('aria-label','研究图记录');
+  const svg=doc.createElementNS('http://www.w3.org/2000/svg','svg');svg.setAttribute('viewBox','0 0 24 24');svg.setAttribute('aria-hidden','true');const path=doc.createElementNS(svg.namespaceURI,'path');path.setAttribute('d','M10 13.5l4-3m-6 6l-1 1a4 4 0 0 1-5.7-5.7l4-4a4 4 0 0 1 5.7 0m2 0 1-1a4 4 0 0 1 5.7 5.7l-4 4a4 4 0 0 1-5.7 0');path.setAttribute('fill','none');path.setAttribute('stroke','currentColor');path.setAttribute('stroke-width','1.6');path.setAttribute('stroke-linecap','round');svg.append(path);open.append(svg);
+  open.addEventListener('click',()=>{if(this.closed||!this.projection.graphControl)return;this.recordsDialog?.remove();const dialog=createGraphRecordsDialog(doc,this.projection.graphControl,this.projection.nodes.flatMap(n=>n.task?[n.task]:[]),this.projection.generation,this.projection.partial);this.recordsDialog=dialog;this.root.append(dialog);dialog.addEventListener('close',()=>{dialog.remove();if(this.recordsDialog===dialog)this.recordsDialog=undefined},{once:true});dialog.showModal();});this.header.append(open);
+ }
  private measure(hasRecords:boolean){return researchBoardReservation(this.root.clientHeight,this.header.getBoundingClientRect().height,hasRecords)}
  private writeHeight(height:number,gap:number){const safe=this.measure(true),h=Math.max(0,Math.min(safe.trackHeight,height));this.track.style.setProperty('--board-log-height',h+'px');this.track.style.setProperty('--board-log-gap',Math.min(h,gap)+'px');this.track.hidden=h===0;}
  /** This is the sole board compression phase. It animates actual available
@@ -104,6 +113,8 @@ export class ResearchBoardShell<Row extends {id:string}> {
     const seen=this.sourceSeen.get(admittedEventKey);if(seen!==undefined)return seen===fingerprint;
     if(this.sourceSeen.size>=8192)return false;
     const prior=this.hasRecords;this.hasRecords=true;await this.reserve(signal);if(signal.aborted){this.hasRecords=prior;if(!prior){this.reserved=false;this.writeHeight(0,0)}return false}
+    if(record.signal&&this.graphHost.animateSignal)try{await this.graphHost.animateSignal(record.signal,signal)}catch{/* Unrouted or hidden signal still has its actual journal row. */}
+    if(signal.aborted)return false;
     const accepted=await this.trackHost!.append(record,admittedEventKey);if(accepted!==true||signal.aborted){this.hasRecords=prior;if(!prior){this.reserved=false;this.writeHeight(0,0)}return false;}
     this.sourceSeen.set(admittedEventKey,fingerprint);return true;
   })

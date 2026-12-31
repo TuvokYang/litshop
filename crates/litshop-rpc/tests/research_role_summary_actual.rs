@@ -128,7 +128,7 @@ fn actual_daemon_projects_assigned_roles_and_current_summary_without_fabricating
     for claim in &claims {
         let (_,_,_,profile,binding)=researchers.iter().find(|(id,_,_,_,_)|id==&claim.task.id).context("Researcher binding missing")?;
         store.mark_running_with_agent(&claim.task.id,&claim.run_id,Some(AttemptAgentReceipt{
-            profile_id:profile.id.clone(),profile_revision:profile.revision,profile_name:profile.name.clone(),
+            prompt_graph:None, profile_id:profile.id.clone(),profile_revision:profile.revision,profile_name:profile.name.clone(),
             executable_sha256:"a".repeat(64),prompt_sha256:"b".repeat(64),
             role:Some(AttemptRoleReceipt{project_id:snapshot.id.clone(),project_generation:snapshot.generation,
                 binding_id:binding.id.clone(),binding_revision:binding.revision,role:StudyAgentRole::Researcher,name:binding.name.clone()}),
@@ -148,7 +148,7 @@ fn actual_daemon_projects_assigned_roles_and_current_summary_without_fabricating
     let (task, role, wire_role, agent, binding) = &task_choices[0];
     let run = store.claim_ready(1, &BTreeMap::from([(task.clone(), revision(&store, task)?)]))?.remove(0).run_id;
     store.mark_running_with_agent(task, &run, Some(AttemptAgentReceipt {
-        profile_id: agent.id.clone(), profile_revision: agent.revision, profile_name: agent.name.clone(),
+        prompt_graph:None, profile_id: agent.id.clone(), profile_revision: agent.revision, profile_name: agent.name.clone(),
         executable_sha256: "a".repeat(64), prompt_sha256: "b".repeat(64),
         role: Some(AttemptRoleReceipt {
             project_id: snapshot.id.clone(), project_generation: snapshot.generation,
