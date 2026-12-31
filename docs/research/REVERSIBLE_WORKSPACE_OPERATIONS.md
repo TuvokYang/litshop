@@ -219,7 +219,7 @@ UI 及 Agent 通过结构化操作卡片查看 actor role、名称、时间、�
 
 ## 8.1. 依赖层与工作区 Revert/Forward 的统一事务（21:51 CST 用户确认）
 
-**不得实现两套操作。** worktree 的依赖共享、版本存储与撤销/重做属于同一个 Workspace Transaction Engine；DependencyLayerProvider 只是内部物化/存储后端，不拥有独立的操作记录、版本游标或回滚按钮。也不将 Git 自身提交历史作为工作区撤销的第二套系统。
+**不得实现两套操作。** 21:54 CST 用户进一步明确：AI 所修改的文件和已有状态副作用才属于可恢复/快照作用域；通用文件系统增量的职责是低成本支持 Git worktree 的独立工作树，不是为执行产生的所有数据建立历史。worktree 的依赖共享、版本存储与撤销/重做属于同一个 Workspace Transaction Engine；DependencyLayerProvider 只是内部物化/存储后端，不拥有独立的操作记录、版本游标或回滚按钮。也不将 Git 自身提交历史作为工作区撤销的第二套系统。
 
 同一个操作提交包含受保护的文件副作用、lockfile、node_modules / .venv 等正式依赖目录的变更；新生成的计算/编译成果不自动成为回滚版本内容。若有依赖安装、删除、patch 或升级，其原始依赖层 ID、不可变基线、私有写层、变更的文件版本及相应 lockfile 都在**同一 operation_id、generation 和持久化提交意图**内；undo/redo 只重新物化已保存的状态，绝不重执行 npm/pnpm/pip install 或原命令。临时 tmp 仍按统一工作区策略处理。
 
