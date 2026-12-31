@@ -7,6 +7,7 @@ pub mod context_compaction;
 pub mod context_compaction_cli;
 pub mod acp_queue;
 pub mod agent_loop;
+pub mod execution_security_signal;
 pub mod prompt_content;
 pub mod agent_telemetry;
 pub mod turn_telemetry;

@@ -197,6 +197,7 @@ pub struct AcpSessionSetup {
     lifecycle_renewal:Option<Arc<dyn Fn()->Result<()>+Send+Sync>>,
     pub(crate) task_attempt:Option<crate::agent_loop::TaskAttemptBinding>,
     pub(crate) project_launch:Option<crate::turn_transcript::TranscriptScope>,
+    pub(crate) security_alerts:Option<crate::execution_security_signal::SecurityAlertChannel>,
     pub(crate) native_loop:Option<Arc<dyn NativeLoopHost>>,
     pub(crate) xml_lazy:Option<Arc<dyn LazyNativeView>>,
     pub(crate) xml_catalog:Option<(std::collections::BTreeSet<String>,bool)>,
@@ -213,7 +214,7 @@ impl AcpSessionSetup {
                 "Invalid bounded research prompt"
             );
         }
-        Ok(Self { native, system_prompt, guard: None, session_guard: None, lifecycle_renewal:None,xml_lazy:None,xml_catalog:None,native_loop:None,project_launch:None,task_attempt:None })
+        Ok(Self { native, system_prompt, guard: None, session_guard: None, lifecycle_renewal:None,xml_lazy:None,xml_catalog:None,native_loop:None,project_launch:None,task_attempt:None,security_alerts:None })
     }
 
     /// Bind an app-launched research conversation before any process spawn.
@@ -228,6 +229,20 @@ impl AcpSessionSetup {
         self=self.for_project(&attempt.project_id,attempt.project_revision)?;
         ensure!(attempt.task_revision>0&&uuid::Uuid::parse_str(&attempt.run_id).is_ok()&&uuid::Uuid::parse_str(&attempt.task_id).is_ok(),"Invalid task attempt");
         self.task_attempt=Some(attempt);Ok(self)
+    }
+    /// Bind a one-way security observation channel before launching a
+    /// scheduled actor. It grants neither tools nor networking, and is
+    /// independently checked against the actual local attempt at SessionManager.
+    pub fn with_security_alerts(mut self,channel:crate::execution_security_signal::SecurityAlertChannel)->Result<Self>{
+        ensure!(self.security_alerts.is_none(),"Security observation channel already bound");
+        let scope=channel.scope();
+        self=self.for_project(scope.project_id(),scope.generation())?;
+        if let Some(task)=&self.task_attempt{
+            ensure!(crate::execution_security_signal::SecurityAlertScope::from_task_attempt(task)?==*scope,
+                "Security observation task mismatch");
+        }
+        self.security_alerts=Some(channel);
+        Ok(self)
     }
     /// The host explicitly selects XML at launch. A system prompt or provider
     /// output that merely contains XML never enables this mode.
@@ -1078,7 +1093,17 @@ impl AcpClient {
                 ensure!((1..=64).contains(&call_id.len()) && call_id.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-')),"Invalid native call ID");
                 let name=p["name"].as_str().context("Native tool name required")?;
                 let args=&p["arguments"];
-                let (name,args)=native.resolve(name,args)?;
+                let (name,args)=match native.resolve(name,args){
+                    Ok(resolved)=>resolved,
+                    Err(error)=>{
+                        // Only fixed, registered external names can generate
+                        // an observation. Never forward the provider's raw
+                        // argument, URL, call ID or unexpected tool name.
+                        let candidate=if name=="call_loaded"{args.get("name").and_then(Value::as_str).unwrap_or("")}else{name};
+                        self.result_guard.report_denied_external_tool(candidate);
+                        return Err(error);
+                    }
+                };
                 // Before activity events, logical call records, approval or dispatch.
                 self.result_guard.check_bytes(call_id.as_bytes()).map_err(|_|native_research_denied())?;
                 self.result_guard.check_bytes(name.as_bytes()).map_err(|_|native_research_denied())?;
@@ -1478,8 +1503,17 @@ impl AcpClient {
                 if let Some((names,_))=&self.session_setup.xml_catalog{
                     if output.contains("<tool_call"){
                         let allowed=names.iter().map(String::as_str).collect::<Vec<_>>();
-                        let call=crate::research_xml::parse_tool_call(&output,&allowed).map_err(|_|crate::execution_result_guard::Withheld)?
-                            .ok_or(crate::execution_result_guard::Withheld)?;
+                        let call=match crate::research_xml::parse_tool_call(&output,&allowed){
+                            Ok(Some(call))=>call,
+                            _=>{
+                                // Revalidate only the exact structured XML
+                                // against known names, not arbitrary prose.
+                                if let Ok(Some(call))=crate::research_xml::parse_tool_call(&output,crate::research_xml::XML_RESEARCH_TOOLS){
+                                    self.result_guard.report_denied_external_tool(&call.name);
+                                }
+                                return Err(crate::execution_result_guard::Withheld.into());
+                            }
+                        };
                         self.result_guard.check_json(&call.arguments)?;
                     }
                 }
@@ -1575,6 +1609,9 @@ impl AcpClient {
     /// Install a freshly reviewed setup after initialization, before any
     /// attach. Unsupported direct tools fail closed.
     pub fn set_session_setup(&mut self, mut setup: AcpSessionSetup) -> Result<()> {
+        // A direct client cannot attach a stale/unscoped observation channel.
+        ensure!(setup.security_alerts.as_ref().map(|c|c.scope())==self.result_guard.alert_scope(),
+            "Security observation boundary unavailable");
         ensure!(self.initialized && !self.terminated && self.sessions.is_empty(),
             "ACP setup requires initialized connection without attached sessions");
         if setup.native.is_some() && !research_capability(&self.capabilities) { return Err(AcpConnectFailure::NativeToolsUnavailable.into()); }

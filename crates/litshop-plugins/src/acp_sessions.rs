@@ -750,6 +750,23 @@ impl SessionManager{
                 scope.task_id=Some(attempt.task_id.clone());scope.task_attempt_id=Some(attempt.run_id.clone());scope.validate()?;
             }
         }
+        // The host's per-attempt alert channel follows exactly this owned
+        // session, never the manager-wide shared credential policy.
+        let result_guard=if let Some(channel)=setup.security_alerts.clone(){
+            let scope=channel.scope();
+            ensure!(scope.attempt_id()==local_id,"Security observation attempt mismatch");
+            let launch_scope=project_launch.as_mut().context("Security observation project missing")?;
+            ensure!(launch_scope.project_id.as_deref()==Some(scope.project_id())
+                &&launch_scope.project_revision==Some(scope.generation())
+                &&launch_scope.task_id.as_deref().is_none_or(|id|id==scope.task_id())
+                &&launch_scope.task_attempt_id.as_deref().is_none_or(|id|id==scope.attempt_id()),
+                "Security observation launch scope mismatch");
+            launch_scope.task_id=Some(scope.task_id().into());
+            launch_scope.task_attempt_id=Some(scope.attempt_id().into());
+            ensure!(crate::execution_security_signal::SecurityAlertScope::from_transcript(launch_scope)?==*scope,
+                "Security observation launch scope mismatch");
+            self.result_guard.for_attempt(channel)?
+        }else{self.result_guard.clone()};
         ensure!((project_launch.is_none()&&!review.profile().is_agy())||review.cwd().is_none()||guard.has_managed_lease(),
             "Project and AGY sessions require private temporary or reviewed managed workspace; fixed profile working directory was not disclosed");
         let history=saved.as_ref().map(|h|h.turns.clone()).unwrap_or_default();
@@ -761,12 +778,11 @@ impl SessionManager{
         let cumulative_tool_calls=saved.is_none().then_some(0u64);
         let next_turn=history.last().map_or(1,|t|t.turn.saturating_add(1));
         ensure!(next_turn<u64::MAX,"conversation turn limit");
-        let shared=Arc::new(Mutex::new(State{result_guard:self.result_guard.clone(),lazy_view:setup.lazy_view(),environment:None,logical:SessionLoop::new(setup.xml_catalog.clone(),setup.native_loop_names(),setup.task_attempt.clone(),setup.xml_guard()),status:SessionStatus{local_id:local_id.clone(),session_epoch:uuid::Uuid::new_v4().to_string(),binding,phase:SessionPhase::Opening,active_turn:None,completed_turn:history.last().map(|t|t.turn),started_turn_count,cumulative_tool_calls,remote_id:None,error:None,connection_failure:None,updates_truncated:false,negotiated:None,config_revision:0,runtime_revision:0,config_pending:false,quota_pending:false,
+        let shared=Arc::new(Mutex::new(State{result_guard:result_guard.clone(),lazy_view:setup.lazy_view(),environment:None,logical:SessionLoop::new(setup.xml_catalog.clone(),setup.native_loop_names(),setup.task_attempt.clone(),setup.xml_guard()),status:SessionStatus{local_id:local_id.clone(),session_epoch:uuid::Uuid::new_v4().to_string(),binding,phase:SessionPhase::Opening,active_turn:None,completed_turn:history.last().map(|t|t.turn),started_turn_count,cumulative_tool_calls,remote_id:None,error:None,connection_failure:None,updates_truncated:false,negotiated:None,config_revision:0,runtime_revision:0,config_pending:false,quota_pending:false,
             supports_account_quota:false,host_context_budget:review.profile().context_budget,usage:Arc::new(SessionUsageSnapshot::default()),turn_statistics:None,last_turn_telemetry:None,telemetry_persist_failed:false,transcript_persist_failed:false,runtime_error:None},cancel:None,cancel_requested:false,next_turn,queue:None,turn_observer:None,completed_tool_calls:cumulative_tool_calls,transcript_scope:project_launch,transcript_scope_frozen:false,fallback_prompt:None,last_turn:history.last().cloned(),history:history.into(),history_truncated:saved.as_ref().is_some_and(|h|h.truncated),updates:VecDeque::new(),update_bytes:0,#[cfg(target_os="linux")] verification_job:None}));
         if setup.native_loop_names().is_some(){setup.native_loop=Some(Arc::new(session_logical::NativeHost(Arc::downgrade(&shared))));}
         let (tx,rx)=mpsc::sync_channel(1);
         let worker_state=shared.clone();
-        let result_guard=self.result_guard.clone();
         let guard=Arc::new(guard);
         #[cfg(target_os="linux")] let weak_guard=Arc::downgrade(&guard);
         let worker=thread::Builder::new().name("lit-acp-conversation".into()).spawn(move||{

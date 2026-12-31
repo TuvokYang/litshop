@@ -22,7 +22,23 @@ pub fn prepare_workspace_snapshot(
     directories: Vec<RelativePath>,
     chunk_size: usize,
 ) -> Result<PreparedWorkspaceSnapshot> {
+    prepare_workspace_snapshot_with_links(lease,files,directories,Vec::new(),chunk_size)
+}
+pub fn prepare_workspace_snapshot_with_links(
+    lease:&WorkspaceLease,files:Vec<RelativePath>,directories:Vec<RelativePath>,
+    links:Vec<litshop_sync::workspace_webdav::WorkspaceDependencyLink>,chunk_size:usize,
+)->Result<PreparedWorkspaceSnapshot>{
     lease.check_current()?;
+    // Exact owner-visible link records are re-observed without following the
+    // link, both before and after the regular-file snapshot.
+    let verify_links=||->Result<()>{
+        for link in &links{
+            let path=RelativePath::new(&link.relative_path)?;
+            ensure!(lease.inspect_dependency_link(&path)?==*link,"dependency link review changed");
+        }
+        Ok(())
+    };
+    verify_links()?;
     // Validate the complete requested scope before accessing any bytes.
     for path in files.iter().chain(&directories) {
         validate_workspace_snapshot_path(path.as_str())?;
@@ -31,11 +47,11 @@ pub fn prepare_workspace_snapshot(
         // Existing secure list operation proves the selected directory.
         lease.list(Some(dir), 1)?;
     }
-    let prepared = PreparedWorkspaceSnapshot::prepare(
+    let prepared = PreparedWorkspaceSnapshot::prepare_with_dependency_links(
         lease.project_id(),
         files.iter().map(|p| p.as_str().to_owned()).collect(),
         directories.iter().map(|p| p.as_str().to_owned()).collect(),
-        chunk_size,
+        links.clone(),chunk_size,
         |path| {
             let path = RelativePath::new(path)?;
             let read = lease.snapshot_read_file(&path)?;
@@ -48,6 +64,7 @@ pub fn prepare_workspace_snapshot(
             Ok(read.bytes)
         },
     )?;
+    verify_links()?;
     lease.check_current()?;
     Ok(prepared)
 }

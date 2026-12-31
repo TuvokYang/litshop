@@ -187,6 +187,105 @@ pub fn assess(
     }
 }
 
+use litshop_plugins::execution_security_signal::{AlertCategory,SecurityAlertScope,SecurityAlertSignal};
+
+impl TaskScope {
+    /// Build a no-permission observation scope from a real running scheduler
+    /// attempt and its durable launch receipt, never from a model call.
+    pub fn bind_security_attempt(
+        project:&StudyProject,store:&crate::study_scheduler::StudyStore,
+        scope:&SecurityAlertScope,session:&str,
+    )->anyhow::Result<Self>{
+        anyhow::ensure!(token(session)&&store.root()==project.root().join("schedule"),"Security observation scope unavailable");
+        let snapshot=project.snapshot()?;
+        anyhow::ensure!(snapshot.id==scope.project_id()&&snapshot.generation==scope.generation(),"Security observation scope unavailable");
+        let dash=store.dashboard()?;
+        let task=dash.schedule.tasks.iter().find(|t|t.id==scope.task_id())
+            .ok_or_else(||anyhow::anyhow!("Security observation scope unavailable"))?;
+        let timeline=dash.timelines.get(scope.task_id()).ok_or_else(||anyhow::anyhow!("Security observation scope unavailable"))?;
+        let requester=timeline.last_agent.clone().ok_or_else(||anyhow::anyhow!("Security observation scope unavailable"))?;
+        anyhow::ensure!(task.status==crate::study_scheduler::TaskStatus::Running
+            &&task.active_run.as_deref()==Some(scope.attempt_id())
+            &&timeline.last_run.as_deref()==Some(scope.attempt_id())&&timeline.ended_ms.is_none()
+            &&task.assigned_agent.as_ref().is_none_or(|a|a.matches(&requester))
+            &&requester.role.as_ref().is_some_and(|r|r.project_id==scope.project_id()&&r.project_generation==scope.generation()),
+            "Security observation scope unavailable");
+        Ok(Self{task:scope.task_id().into(),project:snapshot.id,generation:snapshot.generation,
+            attempt:scope.attempt_id().into(),session:session.into(),requester,ceiling:BTreeSet::new(),
+            already_allowed:BTreeSet::new(),lineage:vec![Arc::new(AtomicBool::new(true))]})
+    }
+
+    fn security_subject(&self,signal:&SecurityAlertSignal)->Option<ReviewSubject>{
+        let scope=signal.scope();
+        if !self.live()||scope.project_id()!=self.project||scope.generation()!=self.generation
+            ||scope.task_id()!=self.task||scope.attempt_id()!=self.attempt{return None}
+        let digest=|data:Vec<u8>|format!("{:x}",Sha256::digest(data));
+        let operation_sha256=digest(serde_json::to_vec(&("litshop.execution.observation.v1",signal)).ok()?);
+        let scope_fingerprint=digest(serde_json::to_vec(&("litshop.execution.observation.scope.v1",scope,&self.session)).ok()?);
+        let precondition_sha256=digest(serde_json::to_vec(&("litshop.execution.observation.precondition.v1",
+            &scope_fingerprint,&self.requester)).ok()?);
+        let resource=match signal.category(){
+            AlertCategory::SensitiveLocator=>ResourceKind::SensitiveLocator,
+            AlertCategory::CredentialResult=>ResourceKind::CredentialResult,
+            AlertCategory::NetworkRequested=>ResourceKind::NetworkRequested,
+            AlertCategory::ExternalOperation=>ResourceKind::ExternalOperation,
+            AlertCategory::DisclosureBoundaryUnavailable=>ResourceKind::DisclosureBoundaryUnavailable,
+        };
+        let subject=ReviewSubject{project_id:self.project.clone(),project_generation:self.generation,
+            attempt_id:self.attempt.clone(),session_id:self.session.clone(),call_id:signal.event_id().into(),
+            operation_sha256,precondition_sha256,scope_fingerprint,requester:self.requester.clone(),
+            facts:ReviewFacts{kind:ReviewKind::SecurityAlert,resource,affected_count:1,
+                changes_external_state:false,recoverable:false}};
+        valid(&subject).then_some(subject)
+    }
+
+    /// Re-check the durable running task immediately before and after a
+    /// reviewer response. A changed/recovered/ended attempt is not eligible.
+    pub fn security_attempt_current(&self,project:&StudyProject,store:&crate::study_scheduler::StudyStore,
+        scope:&SecurityAlertScope)->bool{
+        self.live()&&Self::bind_security_attempt(project,store,scope,&self.session)
+            .is_ok_and(|fresh|fresh.project==self.project&&fresh.task==self.task&&fresh.attempt==self.attempt
+                &&fresh.generation==self.generation&&fresh.requester==self.requester)
+    }
+}
+
+/// Independent observation-only review. The caller's fresh+gate must both
+/// revalidate actual running attempt and isolated reviewer identity. Unlike
+/// assess(), this returns only a verdict, NEVER ReviewEvidence or a grant.
+/// The normal permission ceiling is not widened for external operations.
+pub fn assess_security_alert(
+    scope:&TaskScope,signal:&SecurityAlertSignal,peer:Option<&mut dyn DecisionPeer>,
+    fresh:impl Fn(&ReviewSubject)->anyhow::Result<LiveReview>,
+    gate:impl Fn(&ReviewSubject)->Gate,lifetime:Duration,
+)->Result<Verdict,Denial>{
+    let subject=scope.security_subject(signal).ok_or(Denial::OutsideScope)?;
+    let live=fresh(&subject).map_err(|_|Denial::Unavailable)?;
+    let allowed=|s:&ReviewSubject|scope.security_subject(signal).as_ref()==Some(s)&&gate(s)==Gate::Eligible;
+    if live.subject!=subject||!allowed(&live.subject)||!role_current(&live.subject.requester,&live.project,&live.registry){
+        return Err(Denial::OutsideScope);
+    }
+    let peer=peer.ok_or(Denial::Unavailable)?;
+    let identity=peer.identity().clone();
+    if !live.matches_peer(&identity)||!peer.bound_to(&live){return Err(Denial::Stale);}
+    let pending=PendingReview::begin_security_alert(ReviewSelection::Reviewer(identity.clone()),subject.clone(),
+        &live.project,&live.registry,|s,_|gate(s),lifetime,false).map_err(|_|Denial::Stale)?;
+    let bytes=peer.review(pending.envelope()).map_err(|_|Denial::Unavailable)?;
+    if bytes.len()>4096{return Err(Denial::Invalid);}
+    let latest=fresh(&subject).map_err(|_|Denial::Unavailable)?;
+    let config_unchanged=|id:&str|live.registry.profiles.iter().find(|p|p.id==id)
+        ==latest.registry.profiles.iter().find(|p|p.id==id);
+    if latest.subject!=subject||!allowed(&latest.subject)||latest.route_revision!=live.route_revision
+        ||!latest.matches_peer(peer.identity())||!peer.bound_to(&latest)
+        ||!config_unchanged(&identity.profile_id)||!config_unchanged(&subject.requester.profile_id){
+        return Err(Denial::Stale);
+    }
+    let evidence=pending.verify(&bytes,peer.identity(),&latest.subject,&latest.project,&latest.registry,
+        |s,_|gate(s),false).map_err(|e|match e{ReviewBlocked::InvalidResponse=>Denial::Invalid,_=>Denial::Stale})?;
+    // Free-form reviewer reason might itself contain untrusted material.
+    // Never expose it in an alert card, log, model prompt or permission token.
+    Ok(evidence.response.verdict)
+}
+
 /// The reviewed executable may itself have vendor-native tools. This adapter
 /// provides *no Litshop/ACP* tools and does not claim to be an OS sandbox.
 /// Production MUST first attest confinement for this exact executable AND
@@ -199,7 +298,7 @@ pub struct AcpDecisionPeer {
     session: String,
     live: Arc<dyn Fn() -> bool + Send + Sync>,
 }
-const REVIEW_PROMPT: &str="Evaluate the supplied host-generated facts only. If insufficient, return more_reason_needed. Respond with exactly one JSON object: version, nonce, subject_sha256 and expires_at_ms copied exactly, verdict (approve, reject, change_required or more_reason_needed), and a concise reason. Return no Markdown or tool calls.";
+const REVIEW_PROMPT: &str="Evaluate the supplied host-generated facts only. Security-alert verdicts are observations and do not grant permission to read files, execute, or connect. If insufficient, return more_reason_needed. Respond with exactly one JSON object: version, nonce, subject_sha256 and expires_at_ms copied exactly, verdict (approve, reject, change_required or more_reason_needed), and a concise reason. Return no Markdown or tool calls.";
 impl AcpDecisionPeer {
     pub fn open(
         live: &LiveReview,
@@ -354,6 +453,66 @@ mod tests {
         assert!(!project.workspace().join("denied.txt").exists());assert_eq!(audit.lock().unwrap().len(),1);
         Ok(())
     }
+    #[cfg(unix)]
+    #[test]
+    fn actual_scheduled_security_alert_reviews_without_grant_or_raw_reason()->anyhow::Result<()> {
+        use crate::execution_security_alerts::{SecurityAlertLedger,AlertDisposition};
+        use crate::study_scheduler::{StudyStore,TaskSpec,TaskStatus,AttemptRoleReceipt};
+        use std::collections::BTreeMap;
+        let dir=tempfile::tempdir_in(std::env::current_dir()?)?;
+        let library=dir.path().join("library");std::fs::create_dir(&library)?;
+        let project=StudyProject::create(&dir.path().join("projects"),&library,"Security fixture","")?;
+        let(mut s,_,_,mut reg)=fixture();
+        reg.profiles[1].program=std::path::PathBuf::from("/usr/bin/python3");
+        reg.profiles[1].args=vec!["-I".into(),concat!(env!("CARGO_MANIFEST_DIR"),"/tests/fixtures/owned_reviewer_peer.py").into(),"approve".into()];
+        let snapshot=project.snapshot()?;
+        let registry_path=dir.path().join("registry.json");reg.save(&registry_path)?;
+        let routes=project.save_role_routing(&snapshot,0,&[
+            (StudyAgentRole::Executor,Some(reg.profiles[0].clone())),
+            (StudyAgentRole::Reviewer,Some(reg.profiles[1].clone()))],&registry_path)?;
+        let b=routes.selected(&snapshot,StudyAgentRole::Executor).unwrap();
+        s.requester.role=Some(AttemptRoleReceipt{project_id:snapshot.id.clone(),project_generation:snapshot.generation,
+            binding_id:b.id.clone(),binding_revision:b.revision,role:b.role,name:b.name.clone()});
+        let schedule=project.root().join("schedule");std::fs::create_dir(&schedule)?;
+        let mut store=StudyStore::create(&schedule,"Security fixture","")?;
+        let task=store.add_task(TaskSpec{title:"Check alert".into(),prompt:"Fixture job".into(),dependencies:vec![],parent_id:None})?;
+        let revision=store.snapshot()?.tasks.into_iter().find(|t|t.id==task).unwrap().revision;
+        let run=store.claim_ready(1,&BTreeMap::from([(task.clone(),revision)]))?.remove(0).run_id;
+        store.mark_running_with_agent(&task,&run,Some(s.requester.clone()))?;
+        let scope=SecurityAlertScope::new(&snapshot.id,snapshot.generation,&task,&run)?;
+        let host_scope=TaskScope::bind_security_attempt(&project,&store,&scope,&run)?;
+        let ledger=SecurityAlertLedger::new(scope.clone());
+        let signal=SecurityAlertSignal::new(scope.clone(),uuid::Uuid::new_v4(),AlertCategory::NetworkRequested)?;
+        let id=signal.event_id().to_owned();
+        ledger.observe(signal.clone(),true)?;
+        let subject=host_scope.security_subject(&signal).unwrap();
+        let fresh=|subject:&ReviewSubject|LiveReview::read(&project,&registry_path,subject.clone());
+        let live=fresh(&subject)?;
+        let launch=reg.profiles[1].review()?;
+        // This known local, authored synthetic peer has no tools. The real
+        // ACP wire is exercised, not claimed production isolation.
+        let mut peer=AcpDecisionPeer::open(&live,&launch,true,Arc::new(||true))?;
+        let gate=|_:&ReviewSubject|if host_scope.security_attempt_current(&project,&store,&scope){Gate::Eligible}else{Gate::InvalidOrRevoked};
+        let disposition=ledger.adjudicate(&id,AlertCategory::NetworkRequested,&host_scope,Some(&mut peer),fresh,gate,Duration::from_secs(5))?;
+        assert_eq!(disposition,AlertDisposition::ReviewedNoGrant(Verdict::Approve));
+        let record=serde_json::to_string(&ledger.receipt()?)?;
+        assert!(!record.contains("Synthetic decision")&&!record.contains(dir.path().to_str().unwrap()));
+        assert!(host_scope.ceiling.is_empty()&&host_scope.already_allowed.is_empty());
+        let key=ScopeKey::new("network", &subject.scope_fingerprint).unwrap();
+        assert!(assess(&host_scope,&key,None,||fresh(&subject),gate,Duration::from_secs(1)).is_err());
+        assert!(ledger.adjudicate(&id,AlertCategory::NetworkRequested,&host_scope,None,fresh,gate,Duration::from_secs(1)).is_err());
+        let next=SecurityAlertSignal::new(scope.clone(),uuid::Uuid::new_v4(),AlertCategory::SensitiveLocator)?;
+        ledger.observe(next.clone(),true)?;
+        assert_eq!(ledger.adjudicate(next.event_id(),next.category(),&host_scope,None,fresh,gate,Duration::from_secs(1))?,AlertDisposition::HeldReviewerUnavailable);
+        let stale=SecurityAlertSignal::new(scope.clone(),uuid::Uuid::new_v4(),AlertCategory::CredentialResult)?;
+        ledger.observe(stale.clone(),true)?;
+        store.finish(&task,&run,TaskStatus::Failed,"Stopped before external authorization")?;
+        assert!(!host_scope.security_attempt_current(&project,&store,&scope));
+        let gate=|_:&ReviewSubject|if host_scope.security_attempt_current(&project,&store,&scope){Gate::Eligible}else{Gate::InvalidOrRevoked};
+        assert_eq!(ledger.adjudicate(stale.event_id(),stale.category(),&host_scope,None,fresh,gate,Duration::from_secs(1))?,AlertDisposition::HeldStaleOrRevoked);
+        Ok(())
+    }
+
     #[cfg(unix)]
     #[test]
     fn tool_free_fixture_uses_actual_acp_rpc_for_four_outcomes()->anyhow::Result<()>{

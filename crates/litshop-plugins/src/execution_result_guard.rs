@@ -4,6 +4,7 @@
 use anyhow::{ensure, Result};
 use base64::{engine::general_purpose::{STANDARD, STANDARD_NO_PAD, URL_SAFE, URL_SAFE_NO_PAD}, Engine};
 use serde_json::Value;
+use crate::execution_security_signal::{AlertCategory,SecurityAlertChannel};
 use std::sync::{Arc,RwLock};
 
 type Matcher = Arc<dyn Fn(&[u8])->bool + Send + Sync>;
@@ -11,6 +12,8 @@ type Projector = Arc<dyn Fn(&str,Option<uuid::Uuid>)->Option<String> + Send + Sy
 #[derive(Clone,Default)]
 pub struct ResultGuard {
     state: Arc<RwLock<GuardState>>,
+    // Policy state is shared; the observer remains scoped to this attempt.
+    alerts:Option<SecurityAlertChannel>,
 }
 #[derive(Default)]
 struct GuardState{policy:Policy,revision:u64}
@@ -31,6 +34,29 @@ impl std::fmt::Display for Withheld {
 }
 impl std::error::Error for Withheld {}
 impl ResultGuard {
+    pub(crate) fn for_attempt(&self,alerts:SecurityAlertChannel)->Result<Self>{
+        ensure!(self.alerts.is_none(),"Security observation channel already scoped");
+        Ok(Self{state:self.state.clone(),alerts:Some(alerts)})
+    }
+    pub(crate) fn alert_scope(&self)->Option<&crate::execution_security_signal::SecurityAlertScope>{
+        self.alerts.as_ref().map(SecurityAlertChannel::scope)
+    }
+    /// Called only when an actual known native/XML external tool invocation
+    /// was rejected by its reviewed catalog. NOT an OS-level network audit.
+    pub(crate) fn report_denied_external_tool(&self,name:&str){
+        if crate::agent_profiles::permission_class(name)==Some(crate::agent_profiles::PermissionClass::External){
+            let category=if matches!(name,"search_public_literature"|"search_missing_reference"|"stage_reference_pdf"|"request_selected_browser_navigation"){
+                AlertCategory::NetworkRequested
+            }else{AlertCategory::ExternalOperation};
+            self.report_attempt(category);
+        }
+    }
+    pub(crate) fn report_attempt(&self,category:AlertCategory){
+        if let Some(channel)=&self.alerts{channel.report_attempt(category);}
+    }
+    fn deny<T>(&self,category:AlertCategory)->Result<T>{
+        self.report_attempt(category);Err(Withheld.into())
+    }
     pub fn replace_matcher(&self,matcher:Matcher) {
         self.replace(Policy::Managed(matcher,None,None));
     }
@@ -89,15 +115,20 @@ impl ResultGuard {
         !self.state.read().is_ok_and(|s|matches!(&s.policy,Policy::Baseline|Policy::Managed(_,_,Some(_))))
     }
     pub fn check_bytes(&self,bytes:&[u8])->Result<()> {
-        let state=self.state.read().map_err(|_|Withheld)?;
-        check_policy(&state.policy,bytes)
+        // The callback is never invoked while holding shared credential
+        // policy state. The typed report cannot turn a refusal into a grant.
+        let category=match self.state.read(){
+            Err(_)=>Some(AlertCategory::DisclosureBoundaryUnavailable),
+            Ok(state)=>classify_policy(&state.policy,bytes),
+        };
+        match category{Some(c)=>self.deny(c),None=>Ok(())}
     }
     pub(crate) fn stream(&self,force_defer:bool)->Result<TextStream>{
-        let state=self.state.read().map_err(|_|Withheld)?;
+        let state=match self.state.read(){Ok(s)=>s,Err(_)=>return self.deny(AlertCategory::DisclosureBoundaryUnavailable)};
         let max=match &state.policy{
             Policy::Baseline=>Some(0),
             Policy::Managed(_,_,bound)=>*bound,
-            Policy::Blocked=>return Err(Withheld.into()),
+            Policy::Blocked=>{drop(state);return self.deny(AlertCategory::DisclosureBoundaryUnavailable)},
         };
         Ok(TextStream{revision:state.revision,overlap:max.unwrap_or(0).saturating_sub(1),released:0,deferred:force_defer||max.is_none()})
     }
@@ -107,15 +138,15 @@ impl ResultGuard {
         let mut count=0usize;
         while let Some(v)=pending.pop(){
             count+=1;
-            ensure!(count<=65_536&&pending.len()<=65_536,Withheld);
+            if count>65_536||pending.len()>65_536{return self.deny(AlertCategory::DisclosureBoundaryUnavailable);}
             match v {
                 Value::String(s)=>self.check_bytes(s.as_bytes())?,
                 Value::Array(a)=>{
-                    ensure!(a.len().saturating_add(pending.len())<=65_536,Withheld);
+                    if a.len().saturating_add(pending.len())>65_536{return self.deny(AlertCategory::DisclosureBoundaryUnavailable);}
                     pending.extend(a);
                 }
                 Value::Object(o)=>{
-                    ensure!(o.len().saturating_add(pending.len())<=65_536,Withheld);
+                    if o.len().saturating_add(pending.len())>65_536{return self.deny(AlertCategory::DisclosureBoundaryUnavailable);}
                     for(k,v)in o {
                         self.check_bytes(k.as_bytes())?;
                         // An actual credential payload is not an ordinary tool
@@ -123,7 +154,7 @@ impl ResultGuard {
                         // not credentials, and an exact opaque alias is safe
                         // metadata, not permission or an execution grant.
                         if credential_key(k){
-                            ensure!(v.is_null()||v.as_str().is_some_and(|s|s.is_empty()||exact_alias(s))||v.as_array().is_some_and(Vec::is_empty)||v.as_object().is_some_and(serde_json::Map::is_empty),Withheld);
+                            if !(v.is_null()||v.as_str().is_some_and(|s|s.is_empty()||exact_alias(s))||v.as_array().is_some_and(Vec::is_empty)||v.as_object().is_some_and(serde_json::Map::is_empty)){return self.deny(AlertCategory::CredentialResult);}
                         }
                         pending.push(v);
                     }
@@ -134,8 +165,8 @@ impl ResultGuard {
                     for key in ["data_base64","blob","data"] {
                         if (key=="data_base64"||encoded&&key=="data"||o.get("mimeType").is_some()&&matches!(key,"data"|"blob"))&&o.get(key).and_then(Value::as_str).is_some(){
                             let s=o[key].as_str().unwrap();
-                            ensure!(s.len()<=16*1024*1024,Withheld);
-                            let decoded=STANDARD.decode(s).or_else(|_|STANDARD_NO_PAD.decode(s)).or_else(|_|URL_SAFE.decode(s)).or_else(|_|URL_SAFE_NO_PAD.decode(s)).map_err(|_|Withheld)?;
+                            if s.len()>16*1024*1024{return self.deny(AlertCategory::DisclosureBoundaryUnavailable);}
+                            let decoded=match STANDARD.decode(s).or_else(|_|STANDARD_NO_PAD.decode(s)).or_else(|_|URL_SAFE.decode(s)).or_else(|_|URL_SAFE_NO_PAD.decode(s)){Ok(data)=>data,Err(_)=>return self.deny(AlertCategory::DisclosureBoundaryUnavailable)};
                             self.check_bytes(&decoded)?;
                         }
                     }
@@ -146,14 +177,12 @@ impl ResultGuard {
         Ok(())
     }
 }
-fn check_policy(policy:&Policy,bytes:&[u8])->Result<()> {
+fn classify_policy(policy:&Policy,bytes:&[u8])->Option<AlertCategory>{
     match policy{
-        Policy::Blocked=>return Err(Withheld.into()),
-        Policy::Managed(matcher,_,_) if matcher(bytes)=>return Err(Withheld.into()),
-        _=>{}
+        Policy::Blocked=>Some(AlertCategory::DisclosureBoundaryUnavailable),
+        Policy::Managed(matcher,_,_) if matcher(bytes)=>Some(AlertCategory::CredentialResult),
+        _=>std::str::from_utf8(bytes).ok().and_then(sensitive_text),
     }
-    if let Ok(text)=std::str::from_utf8(bytes){ensure!(!sensitive_text(text),Withheld);}
-    Ok(())
 }
 
 /// A watermark over the single canonical joined response. It withholds an
@@ -164,9 +193,11 @@ pub(crate) struct TextStream{revision:u64,overlap:usize,released:usize,deferred:
 impl TextStream{
     pub(crate) fn defer(&mut self){self.deferred=true;}
     pub(crate) fn ready<'a>(&mut self,guard:&ResultGuard,joined:&'a str)->Result<&'a str>{
-        let state=guard.state.read().map_err(|_|Withheld)?;
-        ensure!(state.revision==self.revision&&!matches!(&state.policy,Policy::Blocked),Withheld);
-        let pending=joined.get(self.released..).ok_or(Withheld)?;
+        let state=match guard.state.read(){Ok(s)=>s,Err(_)=>return guard.deny(AlertCategory::DisclosureBoundaryUnavailable)};
+        if state.revision!=self.revision||matches!(&state.policy,Policy::Blocked){
+            drop(state);return guard.deny(AlertCategory::DisclosureBoundaryUnavailable);
+        }
+        let pending=match joined.get(self.released..){Some(p)=>p,None=>{drop(state);return guard.deny(AlertCategory::DisclosureBoundaryUnavailable)}};
         if self.deferred{return Ok("")}
         let lower=pending.to_ascii_lowercase();
         // Never release quoted assignments, multiline PEM, or bearer header
@@ -175,7 +206,7 @@ impl TextStream{
         if pending.contains('"')||lower.contains("authorization")||lower.contains("-----begin"){
             self.deferred=true;return Ok("")
         }
-        check_policy(&state.policy,pending.as_bytes())?;
+        if let Some(category)=classify_policy(&state.policy,pending.as_bytes()){drop(state);return guard.deny(category);}
         let limit=pending.len().saturating_sub(self.overlap);
         let mut end=0;
         let mut path_token=false;
@@ -192,10 +223,10 @@ impl TextStream{
         Ok(&joined[start..self.released])
     }
     pub(crate) fn finish<'a>(&mut self,guard:&ResultGuard,joined:&'a str)->Result<&'a str>{
-        let state=guard.state.read().map_err(|_|Withheld)?;
-        ensure!(state.revision==self.revision,Withheld);
-        check_policy(&state.policy,joined.as_bytes())?;
-        let rest=joined.get(self.released..).ok_or(Withheld)?;
+        let state=match guard.state.read(){Ok(s)=>s,Err(_)=>return guard.deny(AlertCategory::DisclosureBoundaryUnavailable)};
+        if state.revision!=self.revision{drop(state);return guard.deny(AlertCategory::DisclosureBoundaryUnavailable);}
+        if let Some(category)=classify_policy(&state.policy,joined.as_bytes()){drop(state);return guard.deny(category);}
+        let rest=match joined.get(self.released..){Some(p)=>p,None=>{drop(state);return guard.deny(AlertCategory::DisclosureBoundaryUnavailable)}};
         self.released=joined.len();Ok(rest)
     }
 }
@@ -257,14 +288,14 @@ fn contains_credential_assignment(text:&str)->bool{
     }
     false
 }
-fn sensitive_text(text:&str)->bool {
+fn sensitive_text(text:&str)->Option<AlertCategory> {
     let lower=text.to_ascii_lowercase();
     if lower.contains("-----begin private key-----")||lower.contains("-----begin openssh private key-----")||
         lower.contains("-----begin rsa private key-----")||lower.contains("-----begin ec private key-----")||
         lower.contains("-----begin encrypted private key-----")||
         lower.contains("authorization: bearer ")||lower.contains("authorization: basic ")||
         !potential_credential_spans(text).is_empty()||contains_credential_assignment(text) {
-        return true
+        return Some(AlertCategory::CredentialResult)
     }
     for token in text.split(|c:char|c.is_whitespace()||matches!(c,'"'|'\''|'<'|'>'|'('|')'|'['|']'|'{'|'}'|','|';'|'='|'\x60')) {
         let token=token.trim_matches(|c|matches!(c,'!'|'?'));
@@ -283,10 +314,10 @@ fn sensitive_text(text:&str)->bool {
             crate::sensitive_locator::SensitiveLocatorKind::CredentialDirectory|
             crate::sensitive_locator::SensitiveLocatorKind::CredentialFile|
             crate::sensitive_locator::SensitiveLocatorKind::PrivateKeyContainer)){
-            return true
+            return Some(AlertCategory::SensitiveLocator)
         }
     }
-    false
+    None
 }
 #[cfg(test)]
 mod tests {
