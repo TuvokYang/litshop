@@ -2402,9 +2402,11 @@ impl Workbench {
             }else{
                 let library_root = self.root.clone();
                 let host = self.native_research_host();
+                let archive_owner=cx.weak_entity();
                 let agent = cx.new(|cx| {
                     let mut agent = agent_ui::AgentWindow::embedded(library_root, window, cx);
                     agent.set_research_control(host);
+                    agent.bind_research_archive_owner(archive_owner);
                     agent.set_research_context(context);
                     agent
                 });

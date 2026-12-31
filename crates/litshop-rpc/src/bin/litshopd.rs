@@ -15,6 +15,7 @@ fn run() -> anyhow::Result<()> {
     let mut library = None;
     let mut research = None;
     let mut archive = None;
+    let mut research_archive = None;
     let mut agent_settings_root=None;
     let mut agent_role_writes=false;
     let mut write_metadata = false;
@@ -46,6 +47,7 @@ fn run() -> anyhow::Result<()> {
             v if v == OsStr::new("--library") => &mut library,
             v if v == OsStr::new("--research-base") => &mut research,
             v if v == OsStr::new("--research-progress-archive-base") => &mut archive,
+            v if v == OsStr::new("--research-archive-base") => &mut research_archive,
             v if v == OsStr::new("--agent-settings-root") => &mut agent_settings_root,
             v if v == OsStr::new("--inbound-mcp-owner-store") => &mut mcp_store,
             _ => anyhow::bail!("Unknown startup argument"),
@@ -65,6 +67,8 @@ fn run() -> anyhow::Result<()> {
     let scope=if let Some(base)=archive{scope.with_reviewed_progress_archive_base(&base)?}else{scope};
     anyhow::ensure!(!agent_role_writes||agent_settings_root.is_some(),"Reviewed settings root required");
     let scope=if let Some(root)=agent_settings_root{scope.with_reviewed_agent_settings_root(&root,agent_role_writes)?}else{scope};
+    anyhow::ensure!(research_archive.is_none()||(!write_metadata&&mcp_store.is_none()),"Research archive mode requires a separate owner daemon");
+    let scope=if let Some(base)=research_archive{scope.with_reviewed_research_archive_base(&base)?}else{scope};
     let scope=if let (Some(store),Some(port))=(mcp_store,mcp_port){scope.with_reviewed_inbound_mcp(&store,port)?}else{scope};
     serve(scope, io::stdin().lock(), io::stdout().lock())
 }

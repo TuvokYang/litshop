@@ -12,6 +12,7 @@ mod synthetic_acp_peer;
 #[doc(hidden)] pub use synthetic_acp_peer::run_synthetic_acp_peer;
 mod mutation;
 mod progress;
+mod research_archive_owner;
 mod roots;
 mod server;
 pub use framing::{read_frame, write_frame};

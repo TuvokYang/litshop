@@ -93,6 +93,7 @@ pub struct ReadScope {
     writer: Option<crate::mutation::Engine>,
     progress: Option<crate::progress::ProgressViews>,
     agent_settings:Option<crate::agent_settings_owner::AgentSettingsOwner>,
+    research_archive:Option<crate::research_archive_owner::Owner>,
     inbound_mcp:Option<crate::inbound_mcp_owner::InboundMcpOwner>,
     pub(crate) synthetic_agent:Option<crate::synthetic_agent_runtime::SyntheticAgentRuntime>,
 }
@@ -125,6 +126,7 @@ impl ReadScope {
             progress,
             agent_settings:None,
             inbound_mcp:None,
+            research_archive:None,
             synthetic_agent:None,
         })
     }
@@ -139,13 +141,20 @@ impl ReadScope {
     /// Independent of progress and metadata writer; ordinary launches never
     /// probe the device's default config or advertise this authority.
     pub fn with_reviewed_agent_settings_root(mut self,root:&Path,allow_role_writes:bool)->Result<Self>{
-        ensure!(self.inbound_mcp.is_none(),"Owner settings require a separate daemon from inbound MCP");
+        ensure!(self.inbound_mcp.is_none()&&self.research_archive.is_none(),"Owner settings require a separate daemon from inbound MCP");
         let binding=RootBinding::open(root)?;
         validate_disjoint(binding.path(),self.library.path())?;
         if let Some(studies)=&self.studies{validate_disjoint(binding.path(),studies.path())?;}
         let settings=crate::agent_settings_owner::AgentSettingsOwner::open(binding.path(),allow_role_writes)?;
         binding.verify()?;
         self.agent_settings=Some(settings);
+        Ok(self)
+    }
+    /// Explicit private local owner mode; never starts from an RPC path.
+    pub fn with_reviewed_research_archive_base(mut self,base:&Path)->Result<Self>{
+        ensure!(self.writer.is_none()&&self.agent_settings.is_none()&&self.inbound_mcp.is_none()&&self.research_archive.is_none(),"Archive operation requires a separate owner daemon");
+        let studies=self.studies.as_ref().context("Reviewed research base required")?;
+        self.research_archive=Some(crate::research_archive_owner::Owner::new(base,&self.library,studies)?);
         Ok(self)
     }
     /// Separate native owner-only mode. Neither network clients nor an
@@ -175,6 +184,8 @@ impl ReadScope {
             inbound_mcp_session:self.inbound_mcp.as_ref().map(|s|s.session().to_owned()).unwrap_or_default(),
             synthetic_agent_runtime:self.synthetic_agent.as_ref().is_some_and(|s|s.active()),
             synthetic_agent_session:self.synthetic_agent.as_ref().map(|s|s.session().to_owned()).unwrap_or_default(),
+            research_archive_owner:self.research_archive.is_some(),
+            research_archive_session:self.research_archive.as_ref().map(|w|w.session().to_owned()).unwrap_or_default(),
             max_frame_bytes: MAX_FRAME_BYTES as u32,
             max_page: MAX_PAGE,
             host_pdf_preview: preview as i32,
@@ -214,6 +225,10 @@ impl ReadScope {
             Method::InboundMcpControl(_)=>Err(RpcError::new(-32090,"Exact native inbound MCP owner review unavailable")),
             Method::SyntheticAgentStatus(request)=>self.synthetic_agent.as_mut().ok_or_else(||RpcError::new(-32100,"Synthetic ACP acceptance mode unavailable"))?.status(request).map(Reply::SyntheticAgentStatus),
             Method::SyntheticAgentControl(request)=>self.synthetic_agent.as_mut().ok_or_else(||RpcError::new(-32100,"Synthetic ACP acceptance mode unavailable"))?.control(request).map(Reply::SyntheticAgentControlResult),
+            Method::StartResearchArchive(req)=>self.research_archive.as_mut().ok_or_else(||RpcError::new(-32110,"Research archive owner mode unavailable"))?
+                .start(&self.library,self.studies.as_ref().ok_or_else(research)?,req).map(Reply::ResearchArchiveStatus),
+            Method::ReadResearchArchive(req)=>self.research_archive.as_ref().ok_or_else(||RpcError::new(-32110,"Research archive owner mode unavailable"))?.poll(req,false).map(Reply::ResearchArchiveStatus),
+            Method::CancelResearchArchive(req)=>self.research_archive.as_ref().ok_or_else(||RpcError::new(-32110,"Research archive owner mode unavailable"))?.poll(req,true).map(Reply::ResearchArchiveStatus),
             Method::ListLibrary(p) => {
                 let after = cursor(p.after, p.limit)?;
                 self.guarded(|| {

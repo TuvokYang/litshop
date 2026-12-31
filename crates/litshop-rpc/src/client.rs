@@ -87,16 +87,22 @@ impl Client {
         Self::connect_with_host_and_progress_archive(options,Box::new(NoHost),Some(archive_base))
     }
     pub fn connect_with_host_and_progress_archive(options: SpawnOptions, host: Box<dyn HostBridge>,archive_base:Option<PathBuf>) -> Result<Self> {
-        Self::connect_reviewed(options,host,archive_base,None)
+        Self::connect_reviewed(options,host,archive_base,None,None)
     }
     /// Native local host call only, after explicit owner selection of the
     /// configuration directory and optional exact role review capability.
     /// Ordinary/default clients always pass None and cannot advertise owner
     /// settings. No provider launch or program permissions are implied.
     pub fn connect_with_agent_settings(options:SpawnOptions,host:Box<dyn HostBridge>,settings_root:PathBuf,allow_role_writes:bool)->Result<Self>{
-        Self::connect_reviewed(options,host,None,Some((settings_root,allow_role_writes)))
+        Self::connect_reviewed(options,host,None,Some((settings_root,allow_role_writes)),None)
     }
-    fn connect_reviewed(options:SpawnOptions,host:Box<dyn HostBridge>,archive_base:Option<PathBuf>,settings:Option<(PathBuf,bool)>)->Result<Self>{
+    /// Explicit local owner directory for .research import/export, independent
+    /// from the read-only task history archive.
+    pub fn connect_with_research_archive(options:SpawnOptions,base:PathBuf)->Result<Self>{
+        Self::connect_reviewed(options,Box::new(NoHost),None,None,Some(base))
+    }
+    fn connect_reviewed(options:SpawnOptions,host:Box<dyn HostBridge>,archive_base:Option<PathBuf>,settings:Option<(PathBuf,bool)>,research_archive:Option<PathBuf>)->Result<Self>{
+        ensure!(research_archive.as_ref().is_none_or(|p|p.is_absolute()&&options.research_base.is_some()&&!options.metadata_writes&&settings.is_none()),"Explicit local research archive owner roots required");
         ensure!(archive_base.as_ref().is_none_or(|p|p.is_absolute()&&options.research_base.is_some()),"Explicit reviewed research and archive bases required");
         let declared=host.capabilities();
         ensure!(settings.as_ref().is_none_or(|(p,write)|p.is_absolute()&&declared.agent_settings_owner&&(!*write||declared.agent_role_review)),"Explicit reviewed native settings host required");
@@ -140,6 +146,7 @@ impl Client {
         if let Some(base)=archive_base.as_ref(){
             command.arg("--research-progress-archive-base").arg(base);
         }
+        if let Some(base)=research_archive.as_ref(){command.arg("--research-archive-base").arg(base);}
         if let Some((root,allow_role_writes))=&settings{
             command.arg("--agent-settings-root").arg(root);
             if *allow_role_writes{command.args(["--agent-role-writes","allow"]);}
@@ -237,6 +244,8 @@ impl Client {
                 })
                 && !caps.inbound_mcp_owner && caps.inbound_mcp_session.is_empty()
                 && !caps.synthetic_agent_runtime && caps.synthetic_agent_session.is_empty()
+                && caps.research_archive_owner==research_archive.is_some()
+                && (if caps.research_archive_owner {uuid::Uuid::parse_str(&caps.research_archive_session).is_ok()}else{caps.research_archive_session.is_empty()})
                 && !caps.event_subscription
                 && caps.agent_settings_owner==settings.is_some()
                 && caps.agent_role_review==settings.as_ref().is_some_and(|(_,allow)|*allow)
@@ -288,6 +297,19 @@ impl Client {
             Reply::ItemDetail(v) => Ok(v),
             _ => self.unexpected(),
         }
+    }
+    pub fn start_research_archive(&mut self,mut request:StartResearchArchive)->Result<ResearchArchiveStatus>{
+        ensure!(self.capabilities().research_archive_owner,"Research archive owner mode unavailable");
+        request.owner_session=self.capabilities().research_archive_session.clone();
+        match self.request(Method::StartResearchArchive(request))?{
+            Reply::ResearchArchiveStatus(s)=>Ok(s),_=>bail!("Expected research archive status")
+        }
+    }
+    pub fn poll_research_archive(&mut self,job_id:String,cancel:bool)->Result<ResearchArchiveStatus>{
+        ensure!(self.capabilities().research_archive_owner,"Research archive owner mode unavailable");
+        let req=ResearchArchiveJob{job_id,owner_session:self.capabilities().research_archive_session.clone()};
+        let method=if cancel{Method::CancelResearchArchive(req)}else{Method::ReadResearchArchive(req)};
+        match self.request(method)?{Reply::ResearchArchiveStatus(s)=>Ok(s),_=>bail!("Expected research archive status")}
     }
     pub fn research_list(&mut self, p: ListResearch) -> Result<ResearchPage> {
         match self.request(Method::ListResearch(p))? {

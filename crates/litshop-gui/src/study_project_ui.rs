@@ -9,6 +9,8 @@ use litshop_research::study_scheduler::{StudyDashboard, read_study_dashboard};
 use litshop_plugins::turn_telemetry::{TurnStatistics,TurnTelemetryRecord,TurnTelemetryStore};
 use litshop_plugins::turn_transcript::{TranscriptRecord,TurnTranscriptStore};
 use litshop_research::study_scheduler::TaskStatus;
+#[path="study_archive_dialog.rs"]
+mod archive_dialog;
 #[path="study_create_dialog.rs"]
 mod create_dialog;
 #[path="study_dashboard_ui.rs"]
@@ -123,6 +125,7 @@ impl TreeTaskTarget{
 }
 #[derive(Default)]
 pub(super) struct ProjectUi {
+    archive_owner: Option<gpui::WeakEntity<crate::Workbench>>,
     open: bool,
     loaded: bool,
     rows: Vec<ProjectRow>,
@@ -178,7 +181,6 @@ impl ProjectUi {
             self.project_page=index/PROJECTS_PAGE;
         }
     }
-    fn header_has_project(&self) -> bool { self.current.is_some() }
     pub(super) fn is_open(&self) -> bool {
         self.open
     }
@@ -705,6 +707,7 @@ fn field_title(key: &str) -> Div {
 }
 
 impl AgentWindow {
+    pub(crate) fn bind_research_archive_owner(&mut self,owner:gpui::WeakEntity<crate::Workbench>){self.project_ui.archive_owner=Some(owner);}
     /// Reviews and pending ACP callbacks always remain visible. Project
     /// switching never clears a pending consent or changes an existing lease.
     pub(super) fn project_navigation_blocked(&self) -> bool {
@@ -931,22 +934,19 @@ impl AgentWindow {
     pub(super) fn render_research_create_menu(&self, enabled: bool, cx: &mut Context<Self>) -> Div {
         let owner = cx.weak_entity();
         let selected = self.project_ui.current_binding();
+        let archive_available=self.project_ui.archive_owner.is_some();
         // current_binding() intentionally disappears during project I/O: it
         // is an authority check, not the identity of the visible toolbar.
         // Keep the selected-project control mounted, disabled, while loading.
-        if !self.project_ui.header_has_project() {
-            return research_header_action().child(compact(enabled,"study-new","folder-add","study.create").on_click(cx.listener(|this,_,window,cx| {
-                if this.conversation_navigation_enabled() { this.project_form(false,window,cx); }
-            })));
-        }
         research_header_action().child(Button::new("research-create-menu").ghost().small()
-            .w(px(RESEARCH_HEADER_HEIGHT)).h(px(RESEARCH_HEADER_HEIGHT)).disabled(!enabled || selected.is_none())
+            .w(px(RESEARCH_HEADER_HEIGHT)).h(px(RESEARCH_HEADER_HEIGHT)).disabled(!enabled)
             .child(ds::icon("add", ds::MUTED, 17.))
             .tooltip(i18n::compact("study.agent.add"))
             .dropdown_menu(move |menu, _, _| {
                 let chat = owner.clone();
                 let selected = selected.clone();
-                let menu = menu.item(PopupMenuItem::new(i18n::text("agent.new-chat")).disabled(!enabled).on_click(move |_, window, cx| {
+                let can_chat=selected.is_some();
+                let menu = menu.item(PopupMenuItem::new(i18n::text("agent.new-chat")).disabled(!enabled||!can_chat).on_click(move |_, window, cx| {
                     let _ = chat.update(cx, |this, cx| {
                         if selected.is_some() && this.conversation_navigation_enabled() && this.project_ui.current_binding()==selected {
                             let result = this.new_conversation(window, cx);
@@ -956,11 +956,16 @@ impl AgentWindow {
                     });
                 }));
                 let project = owner.clone();
+                let import=owner.clone(); let export=owner.clone();
                 let reload = owner.clone();
                 menu.item(PopupMenuItem::new(i18n::text("study.create")).disabled(!enabled).on_click(move |_, window, cx| {
                     let _ = project.update(cx, |this, cx| {
                         if this.conversation_navigation_enabled() { this.project_form(false, window, cx); }
                     });
+                })).item(PopupMenuItem::new(i18n::text("study.archive.import")).disabled(!enabled||!archive_available).on_click(move|_,window,cx|{
+                    let _=import.update(cx,|this,cx|{let r=archive_dialog::open(this,false,window,cx);this.report(r,cx);});
+                })).item(PopupMenuItem::new(i18n::text("study.archive.export")).disabled(!enabled||!archive_available||!can_chat).on_click(move|_,window,cx|{
+                    let _=export.update(cx,|this,cx|{let r=archive_dialog::open(this,true,window,cx);this.report(r,cx);});
                 })).item(PopupMenuItem::new(i18n::text("study.reload")).disabled(!enabled).on_click(move |_, _, cx| {
                     let _ = reload.update(cx, |this, cx| {
                         if this.conversation_navigation_enabled() { this.refresh_project_tree(); cx.notify(); }
