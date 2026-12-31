@@ -46,6 +46,7 @@ impl StudyStore{
         project.try_with_reviewed_snapshot(snapshot,||{
             let mut seen=BTreeSet::new();let mut items=Vec::new();
             for request in requests{
+                ensure!(!self.is_resident_task(&request.task_id)?,"Dedicated resident cannot have a task graph pin");
                 let task=&self.state.current(&request.task_id,request.expected_task_revision)?.task;
                 ensure!(seen.insert(request.task_id.clone())&&task.status==TaskStatus::Pending,"Graph pin target not pending or duplicate");
                 let binding=PromptGraphRegistry::load_task(project,snapshot,self,revision,&request.task_id,result_guard)?;
@@ -129,10 +130,11 @@ pub enum GraphProposalApplyOutcome{
     GraphCommittedAwaitingPins{graph_revision:u64,digest:String,journal_outcome_recorded:bool},
 }
 impl Projection{
-    pub(super) fn apply_graph_proposal(&mut self,seq:u64,event:&GraphProposalEvent)->Result<()>{
+    pub(super) fn apply_graph_proposal(&mut self,seq:u64,event:&GraphProposalEvent,current:bool)->Result<()>{
         match event{
             GraphProposalEvent::Create{id,expected_main,source,request,digest,pins}=>{
                 request.validate()?;
+                if let Some(id)=self.coordinator.main.as_ref().and_then(|m|m.resident_task_id()).filter(|id|self.resident_task(id,current)){ensure!(request.admits_resident_exclusion(id),"Dedicated resident cannot join task graph");}
                 ensure!(valid_id(id)&&(source.native.is_some()!=source.xml.is_some())&&self.graph_proposals.len()<MAX_GRAPH_PROPOSALS&&!self.graph_proposals.contains_key(id)
                     &&digest.len()==64&&digest.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))
                     &&pins.iter().map(|p|&p.task_id).eq(request.pin_task_ids.iter()),"Invalid/replayed graph proposal");

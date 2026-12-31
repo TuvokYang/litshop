@@ -98,7 +98,7 @@ impl TodoToolDescriptor {
             ),
             todo_wire::DELEGATE => (
                 json!({"expected_schedule_revision":revision,"title":{"type":"string","maxLength":512},"prompt":{"type":"string","maxLength":16384},
-                    "dependencies":{"type":"array","maxItems":64,"uniqueItems":true,"items":id},"candidate_id":id,"rules":{"type":"array","maxItems":8,"items":{"type":"string","maxLength":1024}},"role_prompt_override":{"type":"string","maxLength":4096}}),
+                    "dependencies":{"type":"array","maxItems":64,"uniqueItems":true,"items":id},"candidate_id":id,"rules":{"type":"array","maxItems":8,"items":{"type":"string","maxLength":1024}},"role_prompt_override":{"type":"string","maxLength":4096},"intent":{"type":"string","enum":["one_shot"]}}),
                 vec!["expected_schedule_revision","title","prompt","dependencies","candidate_id"]
             ),
             "add_study_task" | "update_study_task" => {
@@ -638,8 +638,9 @@ impl StudyTodoLease {
     pub(crate) fn delegate(&self,args:&Value,task:&str,run:&str,candidates:&crate::study_project::RoleCandidatePool,
         registry_path:&Path,turn:&dyn Fn()->bool,session:&dyn Fn()->bool)->Result<Value> {
         ensure!(self.names.iter().any(|n|n==todo_wire::DELEGATE) && turn() && session() && self.authorized(),"Delegation not approved");
-        let TodoInvocation::Delegate{expected_schedule,spec,candidate_id,rules,role_prompt_override}=todo_wire::parse(todo_wire::DELEGATE,args)?
+        let TodoInvocation::Delegate{expected_schedule,spec,candidate_id,rules,role_prompt_override,intent}=todo_wire::parse(todo_wire::DELEGATE,args)?
             else{anyhow::bail!("Invalid delegation")};
+        ensure!(intent.is_one_shot(),"Dedicated resident reservation requires distinct main Coordinator");
         let selected=candidates.resolve(&candidate_id)
             .context("Candidate is not in the reviewed role pool")?;
         let exact=||litshop_plugins::agent_profiles::AgentRegistry::load(registry_path).is_ok_and(|r|self.project.role_routing().is_ok_and(|routes|routes.revision==candidates.revision()&&routes.candidates(&self.snapshot,&r).contains(selected)));
@@ -722,6 +723,17 @@ fn task_summary(task: &StudyTask) -> Value {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn generic_delegation_schema_is_one_shot_only_and_matches_wire_keys(){
+        let definition=study_todo_tool_registry().iter().find(|d|d.name==todo_wire::DELEGATE).expect("Generic delegation definition").definition();
+        let properties=definition["inputSchema"]["properties"].as_object().unwrap();
+        let actual=properties.keys().map(String::as_str).collect::<BTreeSet<_>>();
+        let expected=todo_wire::allowed_keys(todo_wire::DELEGATE).unwrap().iter().copied().collect::<BTreeSet<_>>();
+        assert_eq!(actual,expected);
+        assert_eq!(properties["intent"]["enum"],json!(["one_shot"]));
+        assert!(!definition["inputSchema"]["required"].as_array().unwrap().iter().any(|x|x.as_str()==Some("intent")));
+    }
+
     use super::*;
     use crate::{
         study_scheduler::{StudyStore, TaskStatus},

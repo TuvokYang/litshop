@@ -218,6 +218,7 @@ fn role_matches(binding:&StudyAgentBinding,c:&TaskContract,t:&StudyTask)->bool{
 fn check_project_store(project:&StudyProject,snapshot:&StudySnapshot,store:&StudyStore)->Result<()>{ensure!(store.root()==project.root().join("schedule")&&canonical_uuid(&snapshot.id)&&snapshot.generation>0,"Prompt graph belongs to a different project schedule");Ok(())}
 fn check_doc(project:&StudyProject,snapshot:&StudySnapshot,store:&StudyStore,doc:&GraphDocument,require_coordinator:bool)->Result<()>{
     check_project_store(project,snapshot,store)?;
+    ensure!(store.resident_task_id()?.is_none_or(|id|!doc.contracts.keys().any(|key|key.to_string()==id)),"Dedicated resident is not a graph participant");
     ensure!(doc.scope.project_id.to_string()==snapshot.id&&doc.scope.project_generation==snapshot.generation,"Prompt graph project generation changed");
     let routes=project.role_routing()?;let current=store.snapshot()?;
     if require_coordinator{let c=routes.find(snapshot,&doc.scope.coordinator_binding_id.to_string()).context("Coordinator binding unavailable")?;ensure!(c.role==StudyAgentRole::Coordinator&&!c.retired&&c.revision==doc.scope.coordinator_binding_revision,"Coordinator binding changed");}
@@ -289,6 +290,7 @@ impl PromptGraphRegistry{
     }
     pub fn prepare(project:&StudyProject,snapshot:&StudySnapshot,store:&StudyStore,coordinator_binding_id:&str,contracts:Vec<TaskContract>,links:Vec<TaskLink>,result_guard:&ResultGuard)->Result<ReviewedPromptGraphConfig>{
         check_project_store(project,snapshot,store)?;
+        ensure!(store.resident_task_id()?.is_none_or(|id|!contracts.iter().any(|c|c.task_id.to_string()==id)),"Dedicated resident is not a graph participant");
         project.try_with_reviewed_snapshot(snapshot,||{
             let schedule=store.snapshot()?;let routes=project.role_routing()?;
             let coordinator=routes.find(snapshot,coordinator_binding_id).filter(|c|c.role==StudyAgentRole::Coordinator&&!c.retired).context("Current Coordinator binding required")?;
@@ -330,6 +332,7 @@ impl PromptGraphRegistry{
         project.try_with_reviewed_snapshot(snapshot,||{
             let db=open(project,false)?.context("Prompt graph catalog missing")?;latest(&db,&snapshot.id)?;let doc=read_admitted(&db,&snapshot.id,revision)?;
             ensure!(doc.scope.project_generation==snapshot.generation,"Prompt graph belongs to old project generation");
+            ensure!(store.resident_task_id()?.is_none_or(|id|!doc.contracts.keys().any(|key|key.to_string()==id)),"Graph contains a dedicated resident; explicit cleanup required");
             let binding=doc.bind(revision,Uuid::parse_str(task_id)?)?;
             let ct=store.snapshot()?;let t=task(&ct,binding.contract.task_id)?;binding.validate_task_config(t)?;
             let routes=project.role_routing()?;let role=routes.find(snapshot,&binding.contract.binding_id.to_string()).context("Registered graph role unavailable")?;
@@ -590,6 +593,15 @@ pub struct PromptGraphEditRequest{
     pub pin_task_ids:Vec<String>,
 }
 impl PromptGraphEditRequest{
+    /// Only removal/unlink cleanup of legacy historical graph references is
+    /// allowed. A final prepared/committed graph must exclude the resident.
+    pub(crate) fn admits_resident_exclusion(&self,id:&str)->bool{
+        !self.pin_task_ids.iter().any(|x|x==id)&&self.edits.iter().all(|e|match e{
+            PromptGraphEdit::RemoveTask{..}|PromptGraphEdit::RemoveInput{..}|PromptGraphEdit::RemoveOutput{..}|PromptGraphEdit::Unlink{..}=>true,
+            PromptGraphEdit::Link{source_task,target_task,..}=>source_task!=id&&target_task!=id,
+            PromptGraphEdit::IncludeTask{task_id}|PromptGraphEdit::DeclareInput{task_id,..}|PromptGraphEdit::DeclareOutput{task_id,..}|PromptGraphEdit::SetTaskRules{task_id,..}|PromptGraphEdit::SetRolePromptOverride{task_id,..}=>task_id!=id,
+        })
+    }
     pub fn validate(&self)->Result<()>{
         ensure!(self.base_revision<=MAX_REVISIONS&&(1..=64).contains(&self.edits.len())&&self.pin_task_ids.len()<=32
             &&self.pin_task_ids.iter().all(|id|canonical_uuid(id))
@@ -645,6 +657,7 @@ impl PromptGraphRegistry{
     /// No writes; owner Apply later commits the exact reviewed digest.
     pub fn prepare_edits(project:&StudyProject,snapshot:&StudySnapshot,store:&StudyStore,coordinator_binding_id:&str,request:&PromptGraphEditRequest,result_guard:&ResultGuard)->Result<ReviewedPromptGraphConfig>{
         request.validate()?;check_project_store(project,snapshot,store)?;
+        ensure!(store.resident_task_id()?.is_none_or(|id|request.admits_resident_exclusion(&id)),"Dedicated resident cannot join or be configured as a task graph participant");
         result_guard.check_json(&serde_json::to_value(request)?)?;
         let (mut contracts,mut links,mut base_fingerprints)=project.try_with_reviewed_snapshot(snapshot,||{
             let db=open(project,false)?;

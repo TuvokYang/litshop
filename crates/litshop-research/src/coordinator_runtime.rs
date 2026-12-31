@@ -78,7 +78,7 @@ impl MainWorkflowSelection{
             out.push(d(PROPOSE_GRAPH,"Submit exact graph edits and pending task pins. Base revision zero means initial graph. Returns recorded outcome or pending proposal. Never launches, grants access or refreshes running prompts.",json!({"expected_main_revision":rev,"request":{"type":"object","properties":{"base_revision":{"type":"integer","minimum":0},"edits":{"type":"array","minItems":1,"maxItems":64,"items":{"oneOf":edits}},"pin_task_ids":{"type":"array","maxItems":32,"items":id,"uniqueItems":true}},"required":["base_revision","edits","pin_task_ids"],"additionalProperties":false}}),&["expected_main_revision","request"]));
             out.push(d(LIST_RECLAIMS,"List pending terminal-task reclaim requests addressed to this Coordinator.",json!({"after":{"type":"integer","minimum":0},"limit":{"type":"integer","minimum":1,"maximum":16}}),&["after","limit"]));
             out.push(d(DECIDE_RECLAIM,"Approve or reject an exact pending reclaim request. Approval allows a fresh reviewed task assignment, not execution.",json!({"request_id":id,"expected_request_revision":rev,"expected_main_revision":rev,"approved":{"type":"boolean"},"reason":{"type":"string","maxLength":128}}),&["request_id","expected_request_revision","expected_main_revision","approved","reason"]));
-            out.push(d(todo_wire::DELEGATE,"Create a pending child assigned to an exact reviewed project role candidate. Optional task-local rules and role_prompt_override replace only the default role text; never launch or grant tools.",json!({"expected_schedule_revision":rev,"title":{"type":"string","maxLength":128},"prompt":{"type":"string","maxLength":16384},"dependencies":{"type":"array","items":id,"maxItems":64},"candidate_id":id,"rules":{"type":"array","maxItems":8,"items":{"type":"string","maxLength":1024}},"role_prompt_override":{"type":"string","maxLength":4096}}),&["expected_schedule_revision","title","prompt","dependencies","candidate_id"]));
+            out.push(d(todo_wire::DELEGATE,"Create a pending child assigned to an exact reviewed project role candidate. Optional one_shot (default) or resident_verifier intent; resident is a single independent Verifier reservation, not a launch or grant. Optional task-local rules and role_prompt_override replace only default role text.",json!({"expected_schedule_revision":rev,"title":{"type":"string","maxLength":128},"prompt":{"type":"string","maxLength":16384},"dependencies":{"type":"array","items":id,"maxItems":64},"candidate_id":id,"rules":{"type":"array","maxItems":8,"items":{"type":"string","maxLength":1024}},"role_prompt_override":{"type":"string","maxLength":4096},"intent":{"type":"string","enum":["one_shot","resident_verifier"]}}),&["expected_schedule_revision","title","prompt","dependencies","candidate_id"]));
         }
         if self.result_proposal{out.push(crate::research_result_tools::proposal_definition());}
         out
@@ -548,11 +548,11 @@ impl MainCoordinatorSession{
                     let id=store.propose_main_result(&self.project,&self.snapshot,source(),proposal.clone(),&guard)?;
                     json!({"proposal_id":id,"status":"pending_owner_review","published":false})
                 },
-                Operation::Delegate(TodoInvocation::Delegate{spec,rules,role_prompt_override,..})=>{
+                Operation::Delegate(TodoInvocation::Delegate{spec,rules,role_prompt_override,intent,..})=>{
                     let (b,p)=candidate.context("Missing exact child candidate")?;
-                    if spec.parent_id.is_some(){return Err(native_research_denied())}
-                    let child=store.delegate_main_task(&self.project,&self.snapshot,main.revision,source(),TaskSpec{prompt_config:crate::prompt_framework::PromptTaskConfig::coordinator(&self.snapshot.id,self.snapshot.generation,&main.conversation_id,b.role,&b.id,b.revision,rules.clone(),role_prompt_override.clone())?, title:spec.title.clone(),prompt:spec.prompt.clone(),dependencies:spec.dependencies.clone(),parent_id:None},b,p,&||guard()&&self.project.role_routing().is_ok_and(|now|now.revision==routes.revision))?;
-                    json!({"task_id":child,"status":"pending","dispatched":false})
+                    if spec.parent_id.is_some()||(!intent.is_one_shot()&&(b.role!=StudyAgentRole::Verifier||!spec.dependencies.is_empty()||store.resident_task_id()?.is_some())){return Err(native_research_denied())}
+                    let child=store.delegate_main_task_with_intent(&self.project,&self.snapshot,main.revision,source(),TaskSpec{prompt_config:crate::prompt_framework::PromptTaskConfig::coordinator(&self.snapshot.id,self.snapshot.generation,&main.conversation_id,b.role,&b.id,b.revision,rules.clone(),role_prompt_override.clone())?, title:spec.title.clone(),prompt:spec.prompt.clone(),dependencies:spec.dependencies.clone(),parent_id:None},b,p,*intent,&||guard()&&self.project.role_routing().is_ok_and(|now|now.revision==routes.revision))?;
+                    json!({"task_id":child,"status":"pending","dispatched":false,"intent":intent})
                 },
                 _=>return Err(native_research_denied()),
             };
@@ -896,7 +896,7 @@ for line in sys.stdin:
             for c in a['candidates']:
                 assert set(c)=={'role','candidate_id','alias','purpose','preferred','tools'},c
                 assert 'Controlled' not in json.dumps(c)
-            assert set(next(t for t in tools if t['name']=='delegate_study_task')['inputSchema']['properties'])=={'expected_schedule_revision','title','prompt','dependencies','candidate_id','rules','role_prompt_override'}
+            assert set(next(t for t in tools if t['name']=='delegate_study_task')['inputSchema']['properties'])=={'expected_schedule_revision','title','prompt','dependencies','candidate_id','rules','role_prompt_override','intent'}
             old_executor=candidates['executor']['candidate_id']
             def delegate(role,cid,title,deps,rev):
                 c=candidates[role]

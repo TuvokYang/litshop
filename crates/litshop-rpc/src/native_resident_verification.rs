@@ -30,7 +30,7 @@ fn current_actor(a:&NativeResidentActor,s:&NativeResearchScope)->bool{actor(a)&&
 fn actor_scope(a:&NativeResidentActorScope,s:&NativeResearchScope)->bool{sha(&a.association_revision)&&a.actor.as_ref().is_some_and(|a|current_actor(a,s))}
 fn provider(p:i32)->bool{matches!(NativeResidentDoiProvider::try_from(p),Ok(NativeResidentDoiProvider::Crossref|NativeResidentDoiProvider::Datacite))}
 fn selection(s:&NativeResidentSelection)->bool{uuid(&s.task_id)&&s.expected_task_revision>0&&uuid(&s.coordinator_epoch)&&s.reference_ids.len()<=256&&s.reference_ids.iter().all(|r|uuid(r))&&s.reference_ids.iter().collect::<BTreeSet<_>>().len()==s.reference_ids.len()}
-fn task(t:&NativeResidentTaskChoice,guard:&ResultGuard)->bool{uuid(&t.task_id)&&t.task_revision>0&&text(&t.title,256,guard)&&text(&t.profile_name,256,guard)&&(t.can_launch||t.can_renew)}
+fn task(t:&NativeResidentTaskChoice,guard:&ResultGuard)->bool{uuid(&t.task_id)&&t.task_revision>0&&text(&t.title,256,guard)&&text(&t.profile_name,256,guard)&&(t.can_launch||t.can_renew)&&(!t.reservation_rebind||t.can_renew&&!t.can_launch)}
 fn reference(r:&NativeResidentReference,reviewed:bool,guard:&ResultGuard)->bool{uuid(&r.reference_id)&&uuid(&r.unit_id)&&r.unit_revision>0&&r.manifest_sha256.as_ref().is_some_and(|d|sha(d))==reviewed&&r.manifest_sha256.is_some()==reviewed&&text(&r.title,1024,guard)}
 fn refs(rows:&[NativeResidentReference],reviewed:bool,guard:&ResultGuard)->bool{rows.len()<=256&&rows.iter().all(|r|reference(r,reviewed,guard))&&rows.iter().map(|r|&r.reference_id).collect::<BTreeSet<_>>().len()==rows.len()}
 fn source(s:&NativeResidentClaimSource)->bool{
@@ -45,7 +45,7 @@ fn valid_action(req:&NativeResidentControlRequest,guard:&ResultGuard)->bool{
     let Some(s)=req.scope.as_ref().filter(|s|scope_main(s))else{return false};
     uuid(&req.view_id)&&match req.action.as_ref(){
         Some(Action::Launch(v))=>v.selection.as_ref().is_some_and(selection),
-        Some(Action::Renew(v))=>v.selection.as_ref().is_some_and(selection),
+        Some(Action::Renew(v))=>v.selection.as_ref().is_some_and(|s|selection(s)&&(!v.reservation_rebind||s.reference_ids.is_empty())),
         Some(Action::DoiSource(v))=>provider(v.provider)&&v.scope.as_ref().is_some_and(|a|actor_scope(a,s)),
         Some(Action::LocalOnly(v))=>actor_scope(v,s),
         Some(Action::QueueClaim(v))=>v.scope.as_ref().is_some_and(|a|actor_scope(a,s))&&uuid(&v.reference_id)&&v.source.as_ref().is_some_and(|s|source(s)&&match s.locator.as_ref(){Some(native_resident_claim_source::Locator::Plaintext(p))=>p.byte_length as usize==v.selected_quote.len(),_=>true})&&text(&v.selected_quote,16384,guard)&&text(&v.claim,4096,guard)&&v.supersedes.as_ref().is_none_or(|id|uuid(id)),
@@ -69,17 +69,23 @@ fn claim(c:&NativeResidentClaimSummary,s:&NativeResearchScope)->bool{
         &&state.is_ok_and(|st|st!=NativeResidentClaimState::Unspecified)&&grade.is_ok_and(|g|g!=NativeResidentClaimGrade::Unspecified)
         &&(c.state==NativeResidentClaimState::Assessed as i32||c.grade==NativeResidentClaimGrade::Unassessed as i32)
 }
+fn reservation_view(v:&NativeResidentView,guard:&ResultGuard)->bool{
+    let Some(r)=v.reservation.as_ref()else{return !v.task_choices.iter().any(|t|t.reservation_rebind)};
+    uuid(&r.task_id)&&r.task_revision>0&&text(&r.title,256,guard)&&v.live.is_none()&&v.task_choices.len()<=1&&
+        v.task_choices.iter().all(|t|t.task_id==r.task_id&&t.task_revision==r.task_revision&&t.title==r.title)
+}
 fn reference_limit(req:&NativeResidentViewRequest)->usize{if req.reference_limit==0{64}else{req.reference_limit as usize}}
 pub(crate) fn valid_view(req:&NativeResidentViewRequest,v:&NativeResidentView)->bool{
     let guard=ResultGuard::default();let Some(s)=req.scope.as_ref().filter(|s|scope_main(s))else{return false};
     let limit=reference_limit(req);let Some(remaining)=v.eligible_reference_total.checked_sub(req.reference_offset)else{return false};let count=(remaining as usize).min(limit);let end=req.reference_offset+count as u32;
     req.claim_limit<=32&&limit<=256&&v.eligible_reference_total<=4096&&v.eligible_references.len()==count&&v.next_reference_offset==(end<v.eligible_reference_total).then_some(end)&&v.scope==req.scope&&uuid(&v.view_id)&&v.coordinator_epoch.as_ref().is_none_or(|id|uuid(id))&&v.task_choices.len()<=64&&v.task_choices.iter().all(|t|task(t,&guard))&&v.task_choices.iter().map(|t|&t.task_id).collect::<BTreeSet<_>>().len()==v.task_choices.len()&&
-        (v.task_choices.is_empty()||v.coordinator_epoch.is_some())&&refs(&v.eligible_references,false,&guard)&&v.live.as_ref().is_none_or(|l|live(l,s,&guard))&&v.live.as_ref().and_then(|l|l.actor.as_ref()).is_none_or(|a|v.coordinator_epoch.as_ref()==Some(&a.coordinator_epoch))&&v.claims.len()<=req.claim_limit as usize&&v.claims.iter().all(|c|claim(c,s)&&c.created_sequence>req.claim_after_sequence)&&v.claims.windows(2).all(|r|r[0].created_sequence<r[1].created_sequence)
+        reservation_view(v,&guard)&&(v.task_choices.is_empty()||v.coordinator_epoch.is_some())&&refs(&v.eligible_references,false,&guard)&&v.live.as_ref().is_none_or(|l|live(l,s,&guard))&&v.live.as_ref().and_then(|l|l.actor.as_ref()).is_none_or(|a|v.coordinator_epoch.as_ref()==Some(&a.coordinator_epoch))&&v.claims.len()<=req.claim_limit as usize&&v.claims.iter().all(|c|claim(c,s)&&c.created_sequence>req.claim_after_sequence)&&v.claims.windows(2).all(|r|r[0].created_sequence<r[1].created_sequence)
         &&v.next_claim_after.is_none_or(|n|v.claims.len()==req.claim_limit as usize&&v.claims.last().is_some_and(|r|r.created_sequence==n))
 }
 fn same_refs(a:&[NativeResidentReference],b:&[String])->bool{a.len()==b.len()&&a.iter().map(|r|&r.reference_id).collect::<BTreeSet<_>>()==b.iter().collect::<BTreeSet<_>>()}
 fn association(r:&NativeResidentAssociationReview,s:&NativeResidentSelection,is_launch:bool,guard:&ResultGuard)->bool{
-    r.task.as_ref().is_some_and(|t|task(t,guard)&&t.task_id==s.task_id&&t.task_revision==s.expected_task_revision&&(if is_launch{t.can_launch}else{t.can_renew}))&&sha(&r.association_revision)&&refs(&r.references,true,guard)&&same_refs(&r.references,&s.reference_ids)&&r.coordinator_epoch==s.coordinator_epoch&&
+    r.task.as_ref().is_some_and(|t|task(t,guard)&&t.task_id==s.task_id&&t.task_revision==s.expected_task_revision&&t.reservation_rebind==r.reservation_rebind&&(if is_launch{t.can_launch&&!t.reservation_rebind}else{t.can_renew}))&&
+        (!r.reservation_rebind||!is_launch&&s.reference_ids.is_empty()&&r.references.is_empty())&&sha(&r.association_revision)&&refs(&r.references,true,guard)&&same_refs(&r.references,&s.reference_ids)&&r.coordinator_epoch==s.coordinator_epoch&&
         if is_launch{r.launch.as_ref().is_some_and(|l|crate::native_research_owner::valid_launch(l,guard)&&r.task.as_ref().is_some_and(|t|l.profile_name==t.profile_name))&&r.reviewed_prompt.as_ref().is_some_and(|p|text(p,32*1024,guard))}
         else{r.launch.is_none()&&r.reviewed_prompt.is_none()}
 }
@@ -102,7 +108,7 @@ fn valid_review_with_guard(req:&NativeResidentControlRequest,v:&ReviewNativeResi
     let s=req.scope.as_ref().unwrap();
     match (req.action.as_ref(),v.preview.as_ref()){
         (Some(Action::Launch(a)),Some(Preview::Association(r)))=>a.selection.as_ref().is_some_and(|s|association(r,s,true,guard))&&r.launch.as_ref().is_some_and(|l|a.allow_profile_auth||l.environment_refs.is_empty()&&!l.persistent_auth_home),
-        (Some(Action::Renew(a)),Some(Preview::Association(r)))=>a.selection.as_ref().is_some_and(|s|association(r,s,false,guard)),
+        (Some(Action::Renew(a)),Some(Preview::Association(r)))=>a.reservation_rebind==r.reservation_rebind&&a.selection.as_ref().is_some_and(|s|association(r,s,false,guard)),
         (Some(Action::DoiSource(a)),Some(Preview::Doi(r)))=>valid_doi(r,a,guard),
         (Some(Action::LocalOnly(a)),Some(Preview::LocalOnly(r)))=>a==r,
         (Some(Action::QueueClaim(a)),Some(Preview::Claim(r)))=>valid_claim_review(r,a,guard),
@@ -135,7 +141,7 @@ use litshop_research::{
 };
 fn wire_actor(a:&ResearchValidationActor)->NativeResidentActor{NativeResidentActor{project_id:a.project_id.clone(),project_generation:a.project_generation,task_id:a.task_id.clone(),attempt_id:a.attempt_id.clone(),session_epoch:a.session_epoch.clone(),coordinator_epoch:a.coordinator_epoch.clone()}}
 fn wire_ref(r:&NativeResidentReferenceChoice)->NativeResidentReference{NativeResidentReference{reference_id:r.reference_id.clone(),title:r.title.clone(),unit_id:r.unit_id.clone(),unit_revision:r.revision,manifest_sha256:r.manifest_sha256.clone()}}
-fn wire_choice(t:&NativeResidentChoice)->NativeResidentTaskChoice{NativeResidentTaskChoice{task_id:t.task_id.clone(),task_revision:t.task_revision,title:t.title.clone(),profile_name:t.profile_name.clone(),can_launch:!t.renewal_required,can_renew:t.can_renew}}
+fn wire_choice(t:&NativeResidentChoice)->NativeResidentTaskChoice{NativeResidentTaskChoice{task_id:t.task_id.clone(),task_revision:t.task_revision,title:t.title.clone(),profile_name:t.profile_name.clone(),can_launch:!t.renewal_required,can_renew:t.can_renew,reservation_rebind:t.reservation_rebind}}
 fn wire_provider(p:DomainProvider)->Wire<i32>{Ok(match p{DomainProvider::Crossref=>NativeResidentDoiProvider::Crossref,DomainProvider::Datacite=>NativeResidentDoiProvider::Datacite,_=>return Err(denied())}as i32)}
 fn domain_provider(p:i32)->Wire<DomainProvider>{match NativeResidentDoiProvider::try_from(p){Ok(NativeResidentDoiProvider::Crossref)=>Ok(DomainProvider::Crossref),Ok(NativeResidentDoiProvider::Datacite)=>Ok(DomainProvider::Datacite),_=>Err(invalid())}}
 fn wire_live(v:&NativeResidentOwnerView)->Wire<NativeResidentLive>{
@@ -198,14 +204,23 @@ impl ResidentLane{
         if choices.len()>64||eligible.len()>4096{return Err(oversized())}
         let total=eligible.len();let after=req.reference_offset as usize;if after>total{return Err(invalid())}let end=total.min(after.saturating_add(limit));
         let eligible_ids=eligible.iter().map(|r|r.reference_id.clone()).collect::<BTreeSet<_>>();if eligible_ids.len()!=total||eligible_ids.iter().any(|id|!uuid(id)){return Err(denied())}
+        // Persisted first-launch reservation is separate from an observed
+        // live attempt and from currently eligible launch/rebind choices.
+        let reservation=if let Some(progress)=runner.native_coordinator_progress().map_err(|_|stale())?{
+            if progress.project_id!=scope.project_id{return Err(stale())}
+            if let Some(r)=progress.resident_reservation.filter(|_|progress.resident_verifier.is_none()){
+                let task=runner.snapshot().map_err(|_|stale())?.tasks.into_iter().find(|t|t.id==r.task_id&&t.revision==r.task_revision).ok_or_else(stale)?;
+                Some(NativeResidentReservationSummary{task_id:task.id,task_revision:task.revision,title:task.title})
+            }else{None}
+        }else{None};
         let mut response=NativeResidentView{scope:Some(scope.clone()),view_id:id(),task_choices:choices.iter().map(wire_choice).collect(),
-            eligible_references:eligible[after..end].iter().map(wire_ref).collect(),live:domain_live.as_ref().map(wire_live).transpose()?,claims:vec![],next_claim_after:None,scheduler_available:!runner.faulted(),coordinator_epoch,eligible_reference_total:total as u32,next_reference_offset:(end<total).then_some(end as u32)};
+            eligible_references:eligible[after..end].iter().map(wire_ref).collect(),live:domain_live.as_ref().map(wire_live).transpose()?,claims:vec![],next_claim_after:None,scheduler_available:!runner.faulted(),coordinator_epoch,eligible_reference_total:total as u32,next_reference_offset:(end<total).then_some(end as u32),reservation};
         if req.claim_limit>0{
             let limit=req.claim_limit as usize;let rows=runner.native_claim_history(project,req.claim_after_sequence,limit+1).map_err(|_|stale())?;
             response.next_claim_after=if rows.len()>limit{rows.get(limit-1).map(|r|r.created_seq)}else{None};
             response.claims=rows.into_iter().take(limit).map(|r|wire_claim(&r,domain_live.as_ref().and_then(|l|l.actor.as_ref()))).collect();
         }
-        if !refs(&response.eligible_references,false,guard)||response.live.as_ref().is_some_and(|v|!live(v,scope,guard))||response.task_choices.iter().any(|t|!task(t,guard))||!valid_view(&req,&response){return Err(denied())}
+        if !refs(&response.eligible_references,false,guard)||response.live.as_ref().is_some_and(|v|!live(v,scope,guard))||response.task_choices.iter().any(|t|!task(t,guard))||!reservation_view(&response,guard)||!valid_view(&req,&response){return Err(denied())}
         if response.encoded_len()+128>MAX_FRAME_BYTES{return Err(oversized())}
         self.view=Some(ResidentWitness{wire:response.clone(),eligible:eligible_ids});Ok(response)
     }
@@ -219,14 +234,15 @@ impl ResidentLane{
                 let s=a.selection.as_ref().unwrap();let choice=witnessed_selection(&view,&witness.eligible,s,true)?;
                 let r=runner.prepare_native_resident_launch(project,&s.task_id,s.expected_task_revision,s.reference_ids.clone(),a.allow_profile_auth).map_err(|_|stale())?;
                 if r.project_id()!=scope.project_id||r.project_generation()!=scope.project_generation||r.coordinator_epoch()!=s.coordinator_epoch||r.task().id!=choice.task_id||r.task().revision!=choice.task_revision||r.task().title!=choice.title||r.launch().profile().name!=choice.profile_name{return Err(stale())}
-                let preview=NativeResidentAssociationReview{task:Some(choice),association_revision:r.association_revision().into(),references:r.references().iter().map(wire_ref).collect(),coordinator_epoch:r.coordinator_epoch().into(),launch:Some(crate::native_research_owner::profile_config(r.launch(),project.root()).map_err(|_|denied())?),reviewed_prompt:Some(r.prompt().into())};
+                let preview=NativeResidentAssociationReview{task:Some(choice),association_revision:r.association_revision().into(),references:r.references().iter().map(wire_ref).collect(),coordinator_epoch:r.coordinator_epoch().into(),launch:Some(crate::native_research_owner::profile_config(r.launch(),project.root()).map_err(|_|denied())?),reviewed_prompt:Some(r.prompt().into()),reservation_rebind:false};
                 (Effect::Launch(r),Preview::Association(preview))
             },
             Action::Renew(a)=>{
                 let s=a.selection.as_ref().unwrap();let choice=witnessed_selection(&view,&witness.eligible,s,false)?;
+                if a.reservation_rebind!=choice.reservation_rebind||a.reservation_rebind&&!s.reference_ids.is_empty(){return Err(stale())}
                 let r=runner.prepare_native_resident_renewal(project,s.reference_ids.clone()).map_err(|_|stale())?;
-                if r.project_id()!=scope.project_id||r.project_generation()!=scope.project_generation||r.coordinator_epoch()!=s.coordinator_epoch||wire_choice(r.task())!=choice{return Err(stale())}
-                let preview=NativeResidentAssociationReview{task:Some(choice),association_revision:r.association_revision().into(),references:r.references().iter().map(wire_ref).collect(),coordinator_epoch:r.coordinator_epoch().into(),launch:None,reviewed_prompt:None};
+                if r.project_id()!=scope.project_id||r.project_generation()!=scope.project_generation||r.coordinator_epoch()!=s.coordinator_epoch||wire_choice(r.task())!=choice||r.is_reservation_rebind()!=a.reservation_rebind{return Err(stale())}
+                let preview=NativeResidentAssociationReview{task:Some(choice),association_revision:r.association_revision().into(),references:r.references().iter().map(wire_ref).collect(),coordinator_epoch:r.coordinator_epoch().into(),launch:None,reviewed_prompt:None,reservation_rebind:r.is_reservation_rebind()};
                 (Effect::Renew(r),Preview::Association(preview))
             },
             Action::DoiSource(a)=>{
@@ -337,12 +353,40 @@ mod tests{
         view.eligible_references[0].manifest_sha256=Some("a".repeat(64));assert!(!valid_view(&req,&view),"Unreviewed eligible display must not fabricate a reviewed digest");
     }
     #[test]
+    fn reservation_rebind_requires_explicit_actor_only_request_and_matching_durable_view(){
+        let s=scope();let epoch=id();let task_id=id();
+        let t=NativeResidentTaskChoice{task_id:task_id.clone(),task_revision:3,title:"Reserved verifier".into(),profile_name:"Verifier".into(),can_launch:false,can_renew:true,reservation_rebind:true};
+        let selection=NativeResidentSelection{task_id:task_id.clone(),expected_task_revision:3,reference_ids:vec![],coordinator_epoch:epoch.clone()};
+        let mut request=NativeResidentControlRequest{scope:Some(s.clone()),view_id:id(),action:Some(Action::Renew(NativeResidentRenew{selection:Some(selection.clone()),reservation_rebind:true}))};
+        let preview=NativeResidentAssociationReview{task:Some(t.clone()),association_revision:"b".repeat(64),references:vec![],coordinator_epoch:epoch.clone(),launch:None,reviewed_prompt:None,reservation_rebind:true};
+        let sealed=seal(request.clone(),Preview::Association(preview.clone()));assert!(valid_review(&request,&sealed));
+        let mut wrong=preview.clone();wrong.reservation_rebind=false;
+        assert!(!valid_review(&request,&seal(request.clone(),Preview::Association(wrong))),"Rehashed changed preview intent must not pass");
+        request.action=Some(Action::Renew(NativeResidentRenew{selection:Some(selection.clone()),reservation_rebind:false}));
+        assert!(!valid_review(&request,&seal(request.clone(),Preview::Association(preview.clone()))),"Old normal renewal cannot become actor rebind");
+        let mut nonempty=selection;nonempty.reference_ids.push(id());
+        request.action=Some(Action::Renew(NativeResidentRenew{selection:Some(nonempty),reservation_rebind:true}));
+        assert!(!valid_review(&request,&seal(request.clone(),Preview::Association(preview))),"Actor rebind must not include source references");
+        let req=NativeResidentViewRequest{scope:Some(s.clone()),claim_after_sequence:0,claim_limit:0,reference_offset:0,reference_limit:64};
+        let mut view=NativeResidentView{scope:Some(s),view_id:id(),task_choices:vec![t],coordinator_epoch:Some(epoch),scheduler_available:true,
+            reservation:Some(NativeResidentReservationSummary{task_id,task_revision:3,title:"Reserved verifier".into()}),..Default::default()};
+        assert!(valid_view(&req,&view));let summary=view.reservation.take().unwrap();assert!(!valid_view(&req,&view));
+        view.reservation=Some(summary);view.reservation.as_mut().unwrap().task_revision+=1;assert!(!valid_view(&req,&view));
+        view.reservation.as_mut().unwrap().task_revision-=1;view.task_choices.clear();view.coordinator_epoch=None;
+        assert!(valid_view(&req,&view),"Durable reservation is visible without a live Coordinator");
+        // The shared host matcher must also guard the persisted title when
+        // no live Coordinator/eligible task choice is available to check it.
+        let guard=ResultGuard::default();
+        guard.replace_matcher(std::sync::Arc::new(|b|b==b"Reserved verifier"));
+        assert!(!reservation_view(&view,&guard));
+    }
+    #[test]
     fn native_resident_review_cannot_hide_profile_auth_or_change_doi_disclosure(){
         let s=scope();let task_id=id();let coordinator_epoch=id();
         let selection=NativeResidentSelection{task_id:task_id.clone(),expected_task_revision:1,reference_ids:vec![],coordinator_epoch:coordinator_epoch.clone()};
         let mut request=NativeResidentControlRequest{scope:Some(s.clone()),view_id:id(),action:Some(Action::Launch(NativeResidentLaunch{selection:Some(selection.clone()),allow_profile_auth:false}))};
         let launch=NativeIndependentLaunchDetails{profile_name:"Verifier fixture".into(),profile_revision:1,program:"/usr/bin/python3".into(),executable_sha256:"a".repeat(64),workspace:"/project".into(),network_summary:"Direct".into(),environment_refs:vec!["TOKEN".into()],persistent_auth_home:true,timeout_seconds:10,..Default::default()};
-        let preview=Preview::Association(NativeResidentAssociationReview{task:Some(NativeResidentTaskChoice{task_id:task_id.clone(),task_revision:1,title:"Verifier fixture".into(),profile_name:"Verifier fixture".into(),can_launch:true,can_renew:false}),association_revision:"b".repeat(64),references:vec![],coordinator_epoch:coordinator_epoch.clone(),launch:Some(launch),reviewed_prompt:Some("Verify selected evidence".into())});
+        let preview=Preview::Association(NativeResidentAssociationReview{task:Some(NativeResidentTaskChoice{task_id:task_id.clone(),task_revision:1,title:"Verifier fixture".into(),profile_name:"Verifier fixture".into(),can_launch:true,can_renew:false,reservation_rebind:false}),association_revision:"b".repeat(64),references:vec![],coordinator_epoch:coordinator_epoch.clone(),launch:Some(launch),reviewed_prompt:Some("Verify selected evidence".into()),reservation_rebind:false});
         let r=seal(request.clone(),preview.clone());assert!(!valid_review(&request,&r),"Authentication wasn't selected");
         request.action=Some(Action::Launch(NativeResidentLaunch{selection:Some(selection),allow_profile_auth:true}));let r=seal(request.clone(),preview);assert!(valid_review(&request,&r));
         let actor=NativeResidentActorScope{actor:Some(NativeResidentActor{project_id:s.project_id.clone(),project_generation:s.project_generation,task_id,attempt_id:id(),session_epoch:id(),coordinator_epoch}),association_revision:"c".repeat(64)};

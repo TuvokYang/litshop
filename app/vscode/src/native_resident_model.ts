@@ -15,7 +15,20 @@ const hash=(v:string)=>createHash('sha256').update(v,'utf8').digest('hex');
 const same=(a:Uint8Array,b:Uint8Array)=>Buffer.from(a).equals(Buffer.from(b));
 const sameActor=(a:NativeResidentActor|undefined,b:NativeResidentActor|undefined)=>a===undefined?b===undefined:!!b&&a.projectId===b.projectId&&a.projectGeneration===b.projectGeneration&&a.taskId===b.taskId&&a.attemptId===b.attemptId&&a.sessionEpoch===b.sessionEpoch&&a.coordinatorEpoch===b.coordinatorEpoch;
 const actor=(a:NativeResidentActor|undefined,s:NativeResearchScope,exact=true)=>!!a&&a.projectId===s.projectId&&positive(a.projectGeneration)&&(exact?a.projectGeneration===s.projectGeneration:a.projectGeneration<=s.projectGeneration)&&[a.taskId,a.attemptId,a.sessionEpoch,a.coordinatorEpoch].every(id);
-const task=(t:NativeResidentTaskChoice)=>id(t.taskId)&&positive(t.taskRevision)&&safe(t.title,256)&&safe(t.profileName,256)&&(t.canLaunch||t.canRenew);
+const task=(t:NativeResidentTaskChoice)=>id(t.taskId)&&positive(t.taskRevision)&&safe(t.title,256)&&safe(t.profileName,256)&&(t.canLaunch||t.canRenew)&&(!t.reservationRebind||t.canRenew&&!t.canLaunch);
+/** Separate the actor-only rebind gesture from ordinary scope renewal. The
+ * wire reuses Renew, but its held task flag restricts the actual request. */
+export function residentChoiceAllows(t:NativeResidentTaskChoice,operation:'launch'|'renew'|'rebind'){
+ return operation==='rebind'?t.reservationRebind&&t.canRenew&&!t.canLaunch:!t.reservationRebind&&(operation==='launch'?t.canLaunch:t.canRenew);
+}
+export function residentReservationState(v:NativeResidentView):'ready'|'rebind'|'blocked'|undefined{
+ if(!v.reservation)return undefined;
+ if(v.schedulerAvailable&&v.coordinatorEpoch){
+  if(v.taskChoices.some(t=>residentChoiceAllows(t,'rebind')))return 'rebind';
+  if(v.taskChoices.some(t=>residentChoiceAllows(t,'launch')))return 'ready';
+ }
+ return 'blocked';
+}
 const ref=(r:NativeResidentReference,reviewed:boolean)=>id(r.referenceId)&&id(r.unitId)&&positive(r.unitRevision)&&safe(r.title,1024)&&(reviewed?sha(r.manifestSha256):r.manifestSha256===undefined);
 const refs=(rows:NativeResidentReference[],reviewed:boolean)=>rows.length<=256&&uniq(rows.map(r=>r.referenceId))&&rows.every(r=>ref(r,reviewed));
 const sameRef=(a:NativeResidentReference,b:NativeResidentReference,manifest=true)=>a.referenceId===b.referenceId&&a.unitId===b.unitId&&a.unitRevision===b.unitRevision&&a.title===b.title&&(!manifest||a.manifestSha256===b.manifestSha256);
@@ -34,6 +47,8 @@ function live(l:NativeResidentLive,s:NativeResearchScope){return id(l.taskId)&&p
 function claim(c:NativeResidentClaimSummary,s:NativeResearchScope){return id(c.claimId)&&positive(c.createdSequence)&&c.updatedSequence>=c.createdSequence&&id(c.referenceId)&&sha(c.claimSha256)&&sha(c.quoteSha256)&&actor(c.approvalActor,s,false)&&c.state>=S.PENDING&&c.state<=S.UNASSESSED&&c.grade>=G.SUPPORTED&&c.grade<=G.UNASSESSED&&(c.state===S.ASSESSED||c.grade===G.UNASSESSED)}
 export function validateResidentView(v:NativeResidentView,s:NativeResearchScope,after:bigint,limit:number,referenceOffset=0,referenceLimit=64){
  demand(id(v.viewId)&&(v.coordinatorEpoch===undefined||id(v.coordinatorEpoch))&&v.taskChoices.length<=64&&uniq(v.taskChoices.map(t=>t.taskId))&&v.taskChoices.every(task)&&(!v.taskChoices.length||v.coordinatorEpoch)&&refs(v.eligibleReferences,false)&&v.eligibleReferences.length<=referenceLimit&&v.eligibleReferenceTotal<=4096&&v.eligibleReferenceTotal>=referenceOffset+v.eligibleReferences.length&&(v.nextReferenceOffset===undefined?referenceOffset+v.eligibleReferences.length===v.eligibleReferenceTotal:v.nextReferenceOffset===referenceOffset+v.eligibleReferences.length&&v.eligibleReferences.length===referenceLimit&&v.nextReferenceOffset<v.eligibleReferenceTotal)&&(!v.live||live(v.live,s))&&(!v.live?.actor||v.live.actor.coordinatorEpoch===v.coordinatorEpoch)&&v.claims.length<=limit&&uniq(v.claims.map(c=>c.claimId)));
+ const reservation=v.reservation;
+ demand(reservation? id(reservation.taskId)&&positive(reservation.taskRevision)&&safe(reservation.title,256)&&!v.live&&v.taskChoices.length<=1&&(!v.taskChoices.length||v.schedulerAvailable)&&v.taskChoices.every(t=>t.taskId===reservation.taskId&&t.taskRevision===reservation.taskRevision&&t.title===reservation.title&&((residentChoiceAllows(t,'launch')&&!t.canRenew)||residentChoiceAllows(t,'rebind'))):!v.taskChoices.some(t=>t.reservationRebind));
  let prev=after;for(const c of v.claims){demand(claim(c,s)&&c.createdSequence>prev);if(c.state===S.RUNNING)demand(v.live?.actor&&sameActor(v.live.actor,c.approvalActor));prev=c.createdSequence}
  demand(v.nextClaimAfter===undefined||v.claims.length===limit&&v.claims.length>0&&v.nextClaimAfter===prev);return v;
 }
@@ -45,7 +60,9 @@ function sourceValid(a:NativeResidentClaimSource,quote:string){return id(a.unitI
 export function residentRequest(v:NativeResidentView,action:ResidentAction,known:readonly NativeResidentReference[]=v.eligibleReferences):NativeResidentControlRequest{
  demand(v.schedulerAvailable&&v.scope&&action.case);const req=create(NativeResidentControlRequestSchema,{scope:v.scope,viewId:v.viewId,action}),a=req.action,l=v.live,witness=residentActorScope(v);
  if(a.case==='launch'||a.case==='renew'){
-  const s=a.value.selection;demand(s&&v.coordinatorEpoch&&s.coordinatorEpoch===v.coordinatorEpoch&&s.referenceIds.length<=256&&uniq(s.referenceIds)&&s.referenceIds.every(id=>known.some(r=>r.referenceId===id))&&v.taskChoices.some(t=>t.taskId===s.taskId&&t.taskRevision===s.expectedTaskRevision&&(a.case==='launch'?t.canLaunch:t.canRenew)));
+  const s=a.value.selection;demand(s&&v.coordinatorEpoch&&s.coordinatorEpoch===v.coordinatorEpoch&&s.referenceIds.length<=256&&uniq(s.referenceIds)&&s.referenceIds.every(id=>known.some(r=>r.referenceId===id)));
+  const t=v.taskChoices.find(t=>t.taskId===s.taskId&&t.taskRevision===s.expectedTaskRevision);
+  demand(t&&(a.case==='launch'?residentChoiceAllows(t,'launch'):a.value.reservationRebind?residentChoiceAllows(t,'rebind')&&v.reservation?.taskId===t.taskId&&v.reservation.taskRevision===t.taskRevision&&v.reservation.title===t.title&&s.referenceIds.length===0:residentChoiceAllows(t,'renew')));
  }else if(a.case==='doiSource')demand(sameActorScope(a.value.scope,witness)&&l?.phase===P.NEEDS_SOURCE_REVIEW&&!l.localOnly&&l.doiProvider===D.UNSPECIFIED&&provider(a.value.provider));
  else if(a.case==='localOnly')demand(sameActorScope(a.value,witness)&&l&&!l.localOnly&&l.doiProvider===D.UNSPECIFIED);
  else if(a.case==='queueClaim'){const x=a.value;demand(sameActorScope(x.scope,witness)&&safe(x.selectedQuote,16384)&&safe(x.claim,4096)&&x.source&&sourceValid(x.source,x.selectedQuote)&&l?.references.some(r=>r.referenceId===x.referenceId&&r.unitId===x.source!.unitId&&r.unitRevision===x.source!.unitRevision)&&(x.supersedes===undefined||id(x.supersedes)));}
@@ -58,7 +75,7 @@ export function validateResidentReview(view:NativeResidentView,request:NativeRes
  const a=request.action,p=r.preview;
  if(a.case==='launch'||a.case==='renew'){
   const s=a.value.selection!,t=view.taskChoices.find(t=>t.taskId===s.taskId);
-  demand(p.case==='association'&&p.value.task&&t&&same(toBinary(NativeResidentTaskChoiceSchema,p.value.task),toBinary(NativeResidentTaskChoiceSchema,t))&&p.value.coordinatorEpoch===s.coordinatorEpoch&&sha(p.value.associationRevision)&&refs(p.value.references,true)&&p.value.references.length===s.referenceIds.length&&p.value.references.every(r=>s.referenceIds.includes(r.referenceId)&&known.some(x=>sameRef(x,r,false))));
+  demand(p.case==='association'&&p.value.task&&t&&same(toBinary(NativeResidentTaskChoiceSchema,p.value.task),toBinary(NativeResidentTaskChoiceSchema,t))&&p.value.coordinatorEpoch===s.coordinatorEpoch&&p.value.reservationRebind===t.reservationRebind&&p.value.reservationRebind===(a.case==='renew'&&a.value.reservationRebind)&&(!t.reservationRebind||a.case==='renew'&&view.reservation?.taskId===t.taskId&&view.reservation.taskRevision===t.taskRevision&&view.reservation.title===t.title&&s.referenceIds.length===0&&p.value.references.length===0)&&sha(p.value.associationRevision)&&refs(p.value.references,true)&&p.value.references.length===s.referenceIds.length&&p.value.references.every(r=>s.referenceIds.includes(r.referenceId)&&known.some(x=>sameRef(x,r,false))));
   demand(a.case==='launch'?p.value.launch?.profileName===t.profileName&&positive(p.value.launch.profileRevision)&&(a.value.allowProfileAuth||!p.value.launch.persistentAuthHome&&!p.value.launch.environmentRefs.length)&&safe(p.value.reviewedPrompt,32*1024):!p.value.launch&&p.value.reviewedPrompt===undefined);
  }else if(a.case==='doiSource')demand(p.case==='doi'&&sameActorScope(a.value.scope,p.value.scope)&&a.value.provider===p.value.provider&&safe(p.value.routeSummary,32*1024)&&safe(p.value.disclosure,1024)&&p.value.disclosure===RESIDENT_DOI_DISCLOSURE&&p.value.canonicalDois.length<=256&&p.value.canonicalDois.every(canonicalDoi));
  else if(a.case==='localOnly')demand(p.case==='localOnly'&&sameActorScope(a.value,p.value));

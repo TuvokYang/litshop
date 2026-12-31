@@ -153,9 +153,9 @@ impl DelegatedRunPolicy{
         // and reclaimed attempts require their own normal launch review.
         // Exact reviewed graph pins preserve delegation provenance only;
         // the latest pin and current revision are still checked on launch.
-        // The durable resident verifier has its separate exact owner launch;
-        // a group read/dispatch grant never acquires that persistent actor.
-        let mut candidates=progress.delegations.values().filter(|d|&d.origin.actor==actor&&!progress.resident_verifier.as_ref().is_some_and(|r|r.task_id==d.task_id)).collect::<Vec<_>>();
+        // Both Pending reservations and bound legacy resident tasks keep a
+        // separate exact owner launch; group grants never acquire them.
+        let mut candidates=progress.delegations.values().filter(|d|&d.origin.actor==actor&&progress.resident_task_id()!=Some(d.task_id.as_str())).collect::<Vec<_>>();
         candidates.sort_by_key(|d|d.sequence);
         let Some((task,role))=candidates.into_iter().find_map(|d|{
             let task=schedule.tasks.iter().find(|t|t.id==d.task_id&&store.delegation_revision_matches(&t.id,t.revision,d.sequence)&&t.status==TaskStatus::Pending

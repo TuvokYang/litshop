@@ -246,12 +246,13 @@ impl Projection{
         }
         Ok(())
     }
-    pub(super) fn apply_handoff(&mut self,seq:u64,event:&HandoffEvent)->Result<()>{
+    pub(super) fn apply_handoff(&mut self,seq:u64,event:&HandoffEvent,current:bool)->Result<()>{
         match event{
             HandoffEvent::Delivery{id,step}=>self.apply_delivery(seq,id,step)?,
-            HandoffEvent::Reclaim{id,step}=>self.apply_reclaim(seq,id,step)?,
+            HandoffEvent::Reclaim{id,step}=>self.apply_reclaim(seq,id,step,current)?,
             HandoffEvent::Enqueue{id,project_id,project_generation,submission,route}=>{
                 submission.validate()?;
+                ensure!(!self.resident_task(submission.source.id(),current)&&!self.resident_task(submission.target.id(),current),"Dedicated resident uses its exact reviewed validation lane, not ordinary handoff execution");
                 ensure!(handoff_id(id)&&handoff_id(project_id)&&*project_generation>0&&self.handoffs.project_id.as_ref().is_none_or(|x|x==project_id)&&!self.handoffs.records.contains_key(id)&&!self.handoffs.keys.contains_key(&submission.idempotency_key)&&self.handoffs.records.len()<MAX_HANDOFFS,"Invalid/replayed or excessive handoff");
                 self.validate_handoff_endpoint(&submission.source,project_id,*project_generation,true,true)?;
                 self.validate_handoff_endpoint(&submission.target,project_id,*project_generation,false,true)?;
