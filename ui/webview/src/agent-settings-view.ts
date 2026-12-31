@@ -224,7 +224,7 @@ export class AgentSettingsView {
       if(s?.capabilities.addProfile){
         const add=btn('',()=>this.request({kind:'add_profile'}),this.busy);
         add.classList.add('agent-settings-add');add.setAttribute('aria-label',t.add);add.title=t.add;
-        const icon=el('img','agent-settings-icon');icon.src=new URL('icons/add.svg',import.meta.url).href;icon.alt='';icon.setAttribute('aria-hidden','true');add.append(icon);
+        const icon=el('img','agent-settings-icon');icon.src=new URL('icons/model-add.svg',import.meta.url).href;icon.alt='';icon.setAttribute('aria-hidden','true');add.append(icon);
         // A normal last model row. It scrolls with its profiles, with no
         // fixed/sticky footer or artificial spacer when a list is short.
         list.append(add);

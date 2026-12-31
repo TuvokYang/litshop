@@ -17,9 +17,13 @@ html,body,#browser-root{width:100%;height:100%;min-width:0;overflow:hidden;margi
 .browser-nav .browser-nav-item:hover{background:#E9E9E9}
 .browser-nav .browser-nav-item:focus-visible{outline:0;border-color:var(--accent);background:var(--accent-hover)}
 .browser-sidebar{min-width:0;min-height:0;display:flex;flex-direction:column;gap:4px;background:var(--sidebar);border-right:1px solid var(--line);padding:4px}
+/* Research and library sidebars use a proportional system UI face; never
+   apply this token to the conversation, code, usage, or document content. */
+.browser-sidebar{font-family:"Segoe UI","Microsoft YaHei UI",system-ui,"PingFang SC","Noto Sans CJK SC",sans-serif;font-weight:400;letter-spacing:normal}
+.browser-sidebar .browser-row-title{font-family:inherit;font-weight:400;font-size:14px;letter-spacing:normal}
 .browser-shell[data-mode=research] .browser-sidebar{background:#F7F7F8;border-color:#EAEAEA;padding:8px}
 .browser-tree{min-height:0;overflow:auto;display:flex;flex-direction:column;gap:4px;flex:1}
-.browser-research-heading{font-size:14px;font-weight:600;padding:0 4px;margin-bottom:4px;line-height:28px}
+.browser-research-heading{font-size:14px;font-weight:400;padding:0 4px;margin-bottom:4px;line-height:28px}
 .browser-project-row{display:flex;align-items:center;gap:4px;min-width:0;border-radius:5px;height:27px;flex:none}
 .browser-tree-toggle{width:24px;height:27px;padding:0;display:flex;align-items:center;justify-content:center;flex:none;border-radius:5px}
 .browser-tree-toggle .browser-glyph{width:14px;height:14px}

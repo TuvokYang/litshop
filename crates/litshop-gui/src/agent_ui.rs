@@ -412,6 +412,13 @@ fn conversation_title(c:&Conversation)->String{
     }).unwrap_or_else(||i18n::compact("agent.chat").to_owned())
 }
 
+// Navigation text alone uses the platform's proportional UI family at
+// regular weight. Do not set this on the AgentWindow or transcript root:
+// code, statistics and conversation body retain their existing typography.
+const RESEARCH_SIDEBAR_FONT:&str=if cfg!(windows){"Segoe UI"}else{".SystemUIFont"};
+fn research_sidebar_title()->Div{
+    div().font_family(RESEARCH_SIDEBAR_FONT).font_weight(gpui::FontWeight::NORMAL)
+}
 /// Preserve the full display title in the tooltip; reserve space for a
 /// literal ellipsis rather than relying on platform clipping behavior.
 fn conversation_title_preview(title:&str,budget:u32)->String{
@@ -2497,7 +2504,7 @@ impl AgentWindow{
                 .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
                 .when(!ordinary,|el|el.on_drag(drag, |row, _, _, cx| cx.new(|_| row.clone())))
                 .child(ds::state_icon("chat", match state { "agent.running" => ds::ACCENT, "agent.failed" => ds::DANGER, _ => ds::MUTED }, 15.))
-                .child(div().flex_1().min_w_0().text_sm().truncate().child(row.label))
+                .child(research_sidebar_title().flex_1().min_w_0().text_sm().truncate().child(row.label))
                 .when(!navigation_enabled,|el|el.opacity(0.55))
                 .on_click(cx.listener(move|this,_,_,cx|{
                     if this.conversation_navigation_enabled()&&!this.closing_conversations.contains(&id){
@@ -2522,13 +2529,13 @@ impl Render for AgentWindow{
         let side=div().w(px(if self.floating{142.}else{228.})).h_full().min_h_0().flex_shrink_0()
           .bg(rgb(0xF7F7F8)).border_r_1().border_color(rgb(0xEAEAEA)).flex().flex_col().px_2().py_2().gap_2()
           .child(study_project_ui::research_sidebar_heading()
-              .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).px_1().child(i18n::compact("workspace.research")))
+              .child(research_sidebar_title().flex_1().min_w_0().truncate().text_sm().px_1().child(i18n::compact("workspace.research")))
               .child(self.render_research_create_menu(navigation_enabled, cx))
               .children((!project_visible).then(||ds::chat_action("agent-sidebar-collapse","sidebar",i18n::action("agent.collapse-sidebar"),true)
                 .on_click(cx.listener(|this,_,_,cx|{this.sidebar_collapsed=true;cx.notify();})))))
           .child(div().id("agent-research-tree").flex_1().min_h_0().overflow_y_scroll().flex().flex_col().gap_1()
             .child(self.render_project_sidebar(cx))
-            .child(study_project_ui::research_sidebar_heading().child(div().flex_1().min_w_0().px_1().text_sm().child(i18n::compact("agent.chats")))
+            .child(study_project_ui::research_sidebar_heading().child(research_sidebar_title().flex_1().min_w_0().px_1().text_sm().child(i18n::compact("agent.chats")))
                 .child(ds::chat_action("agent-independent-new","add",i18n::action("agent.independent.new"),navigation_enabled).on_click(cx.listener(|this,_,window,cx|{let r=this.new_independent_conversation(window,cx);this.report(r,cx);}))))
             .child(self.render_conversation_rows(None,cx)).child(self.render_independent_history(cx)))
           .child(div().flex().items_center().gap_1()
@@ -2960,3 +2967,17 @@ mod interaction_tests {
 
 #[path="study_ptc_tools_ui.rs"]
 mod ptc_tools_ui;
+
+#[cfg(test)]
+mod sidebar_typography_tests{
+    use super::*;
+    #[test]
+    fn research_sidebar_titles_are_proportional_and_regular_without_body_overrides(){
+        let mut title=research_sidebar_title();
+        let style=title.text_style().as_ref().expect("sidebar title typography");
+        assert_eq!(style.font_family.as_ref().map(|s|s.as_ref()),Some(RESEARCH_SIDEBAR_FONT));
+        assert_eq!(style.font_weight,Some(gpui::FontWeight::NORMAL));
+        assert!(style.font_size.is_none()&&style.line_height.is_none());
+        assert!(!RESEARCH_SIDEBAR_FONT.to_ascii_lowercase().contains("mono"));
+    }
+}

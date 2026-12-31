@@ -58,3 +58,10 @@ test('hot reload retains only opaque selection identities and fixed revision-qua
  assert.deepEqual(await host.assetsVersion(),{version:1,cssRevision:rev,jsRevision:'b'.repeat(64)});
  await assert.rejects(()=>new BrowserReadHost(async()=>Response.json({version:1,cssRevision:'bad',jsRevision:rev})).assetsVersion());
 });
+
+test('sidebar typography is independently scoped to proportional UI text, not research content',async()=>{
+ const css=await readFile(new URL('../dist/browser.css',import.meta.url),'utf8');
+ assert.match(css,/\.browser-sidebar\{font-family:"Segoe UI","Microsoft YaHei UI",system-ui,"PingFang SC","Noto Sans CJK SC",sans-serif;font-weight:400;letter-spacing:normal\}/);
+ assert.match(css,/\.browser-sidebar \.browser-row-title\{font-family:inherit;font-weight:400;font-size:14px;letter-spacing:normal\}/);
+ assert.ok(!/\.browser-content\{[^}]*font-family:/.test(css));
+});

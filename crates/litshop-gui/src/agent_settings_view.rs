@@ -67,6 +67,23 @@ const PROFILE_ROW_HEIGHT:f32=70.;
 const PROFILE_LIST_GAP:f32=8.;
 const PROFILE_LIST_PADDING:f32=32.;
 const PROFILE_ADD_HEIGHT:f32=36.;
+// Existing native chrome token: soft grey in light mode, neutral charcoal
+// in dark mode. Unlike a border, the fill covers the full expanded card.
+const PROFILE_CARD_BG:u32=0xF0F1F2;
+fn profile_card_surface(height:f32)->Div{
+    div().flex_shrink_0().min_w_0().min_h_0().flex().flex_col().overflow_hidden()
+        .rounded_md().bg(rgb(PROFILE_CARD_BG)).h(px(height))
+}
+fn profile_add_surface()->gpui::Stateful<Div>{
+    let tip=i18n::text("agent.new");
+    div().id("agent-profile-new").tab_index(0).w_full().h(px(PROFILE_ADD_HEIGHT))
+        .flex_shrink_0().flex().items_center().justify_center().rounded_md().cursor_pointer()
+        .hover(|s|s.bg(rgb(ds::HOVER)))
+        .focus(|s|s.border_1().border_color(rgb(ds::ACCENT)))
+        .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip).build(window,cx))
+        .child(ds::icon("agent-profile-add",ds::MUTED,22.))
+}
+
 const PROFILE_SEARCH_HEIGHT:f32=36.;
 #[derive(Clone,Copy)]
 struct ProfileRange{start:usize,end:usize,expanded:Option<f32>,max_start:usize}
@@ -223,8 +240,7 @@ impl AgentWindow{
             let model=profile_option_display(profile,caps,"model");
             let thinking=profile_option_display(profile,caps,"thought_level");
             let tip=format!("{}\n{}\n{}: {}\n{}: {}",approval_visible(&profile.name),role_labels,i18n::compact("agent.settings.model"),model,i18n::compact("agent.settings.thinking"),thinking);
-            let mut card=div().flex_shrink_0().min_w_0().min_h_0().flex().flex_col().overflow_hidden().rounded_md().bg(rgb(ds::SURFACE))
-                .h(px(if active{expanded_height.unwrap_or(PROFILE_ROW_HEIGHT)}else{PROFILE_ROW_HEIGHT}));
+            let mut card=profile_card_surface(if active{expanded_height.unwrap_or(PROFILE_ROW_HEIGHT)}else{PROFILE_ROW_HEIGHT});
             card=card.child(div().id(("agent-profile-select",i)).tab_index(0).w_full().h(px(PROFILE_ROW_HEIGHT)).flex_shrink_0().px_3().py_1().flex().items_center().gap_2().cursor_pointer()
                 .hover(|s|s.bg(rgb(ds::HOVER)))
                 .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
@@ -246,13 +262,11 @@ impl AgentWindow{
                     .child(self.render_profile_detail(rules_only,compact,cx)));}
             rows=rows.child(card);
         }
-        if draft&&start<=profiles.len()&&end>profiles.len(){rows=rows.child(div().flex_shrink_0().min_w_0().min_h_0().flex().flex_col().rounded_md().overflow_hidden()
-            .h(px(expanded_height.unwrap_or(PROFILE_ROW_HEIGHT)))
+        if draft&&start<=profiles.len()&&end>profiles.len(){rows=rows.child(profile_card_surface(expanded_height.unwrap_or(PROFILE_ROW_HEIGHT))
             .child(div().h(px(PROFILE_ROW_HEIGHT)).flex_shrink_0().px_3().flex().items_center().text_sm().child(i18n::text("agent.settings.new-profile")))
             .child(div().id("agent-new-profile-scroll").flex_1().min_h_0().overflow_y_scroll().child(self.render_profile_detail(rules_only,compact,cx))));}
         if add&&start<=profile_count&&end>profile_count{
-            rows=rows.child(ds::action("agent-profile-new","add",i18n::action("agent.new"),false)
-                .w_full().h(px(PROFILE_ADD_HEIGHT)).flex_shrink_0()
+            rows=rows.child(profile_add_surface()
                 .on_click(cx.listener(|this,_,window,cx|{let r=open_agent_add_owned(this.library_root.clone(),window,cx);this.report(r,cx);})));
         }
         if total==0{rows=rows.child(div().px_2().py_3().child(muted(i18n::text(if self.registry.profiles.is_empty(){"agent.picker.empty"}else{"agent.settings.no-matches"}))));}
@@ -675,6 +689,30 @@ impl AgentWindow{
 #[cfg(test)]
 mod profile_viewport_tests{
     use super::*;
+    #[test]fn profile_cards_are_filled_and_add_is_an_unfilled_svg_row(){
+        for height in [PROFILE_ROW_HEIGHT,340.]{
+            let mut card=profile_card_surface(height);
+            let style=card.style();
+            assert_eq!(style.size.height,Some(px(height).into()));
+            assert!(style.background.is_some());
+            assert!(style.border_color.is_none());
+        }
+        let mut add=profile_add_surface();
+        let style=add.style();
+        assert_eq!(style.size.height,Some(px(PROFILE_ADD_HEIGHT).into()));
+        assert_eq!(style.align_items,Some(gpui::AlignItems::Center));
+        assert!(style.background.is_none()&&style.border_color.is_none());
+        for dark in [false,true]{
+            let c=crate::native_palette::chrome(PROFILE_CARD_BG,dark);
+            assert_ne!(c,crate::native_palette::chrome(ds::SURFACE,dark));
+            assert_ne!(c,crate::native_palette::chrome(ds::HOVER,dark));
+        }
+        let bytes=gpui::AssetSource::load(&ds::DesignAssets,"lit/icons/agent-profile-add.svg").unwrap().unwrap();
+        let glyph=std::str::from_utf8(&bytes).unwrap();
+        assert!(glyph.contains("viewBox=\"0 0 24 24\"")&&glyph.contains("stroke=\"currentColor\""));
+        assert!(glyph.contains("M12 5v14M5 12h14"));
+    }
+
     fn used(range:ProfileRange,profiles:usize,add:bool)->f32{
         let count=range.end-range.start;
         PROFILE_LIST_PADDING+(range.start..range.end).map(|i|if add&&i==profiles{PROFILE_ADD_HEIGHT}else{PROFILE_ROW_HEIGHT}).sum::<f32>()

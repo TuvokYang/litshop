@@ -12,6 +12,8 @@
   --agent-selected:var(--vscode-list-activeSelectionBackground,rgba(128,128,128,.18));
   --agent-muted:var(--vscode-descriptionForeground,#818181);
   --agent-control:var(--vscode-button-secondaryBackground,rgba(128,128,128,.12));
+  --agent-profile-background:rgba(128,128,128,.075);
+  --agent-profile-gap:4px;
 }
 .agent-settings-surface:lang(zh-CN){font-family:var(--agent-cjk-font)}
 .agent-settings-surface .agent-settings-mono{font-family:var(--agent-mono-font)}
@@ -33,7 +35,7 @@
 .agent-settings-add{display:grid;place-items:center;background:transparent;width:100%;height:var(--agent-control-height);min-height:var(--agent-control-height);padding:0;border:0;box-sizing:border-box;border-radius:4px;scroll-snap-align:start}
 .agent-settings-add .agent-settings-icon{width:20px;height:20px}
 .agent-settings-list[data-module="models"]{scroll-snap-type:y proximity;box-sizing:border-box;padding-bottom:var(--agent-list-tail,0px)}
-.agent-profile-row{min-width:0;scroll-snap-align:start}
+.agent-profile-row{min-width:0;scroll-snap-align:start;background:var(--agent-profile-background);border:0;border-radius:5px;margin-bottom:var(--agent-profile-gap)}
 .agent-settings-list[data-module="models"]>.agent-settings-section,
 .agent-settings-list[data-module="models"]>.agent-review-card{scroll-snap-align:start}
 /* Keep full layout/scroll height and keyboard focusability. No partial
