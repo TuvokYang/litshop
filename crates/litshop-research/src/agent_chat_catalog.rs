@@ -7,6 +7,8 @@ use rusqlite::{Connection, OpenFlags, OptionalExtension, TransactionBehavior, pa
 use serde::{Deserialize, Serialize};
 use std::{fs, path::{Path, PathBuf}, time::Duration};
 use uuid::Uuid;
+#[path="chat_message_storage.rs"]
+mod message_storage;
 
 const MAX_BODY: usize = 2 * 1024 * 1024;
 const MAX_ROWS: usize = 128;
@@ -96,7 +98,7 @@ impl ChatPresence {
         db.busy_timeout(Duration::from_millis(350))?;
         db.pragma_update(None,"trusted_schema","OFF")?;
         ensure!(db.pragma_query_value(None,"application_id",|r|r.get::<_,i64>(0))?==1280525123
-            &&db.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0))?==2,"Invalid chat catalog");
+            &&matches!(db.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0))?,2|3),"Invalid chat catalog");
         let (bound,identity):(String,String)=db.query_row("SELECT root,identity FROM independent_workspace w JOIN chat c ON c.id=w.id WHERE c.id=? AND c.owner IS NULL",[&self.id],|r|Ok((r.get(0)?,r.get(1)?)))?;
         ensure!(Path::new(&bound)==root&&crate::study_project::independent_chat_workspace_identity(root,&self.id)?==identity,
             "Independent workspace scope changed");
@@ -163,12 +165,13 @@ impl ChatCatalog {
                 PRAGMA application_id=1280525123; PRAGMA user_version=2;")?;
         } else {
             let app:i64=tx.pragma_query_value(None,"application_id",|r|r.get(0))?;
-            ensure!(matches!(schema,1|2) && app==1280525123,"Unsupported chat catalog");
+            ensure!(matches!(schema,1|2|3) && app==1280525123,"Unsupported chat catalog");
             if schema==1{
                 tx.execute_batch("CREATE TABLE independent_workspace(id TEXT PRIMARY KEY NOT NULL REFERENCES chat(id), root TEXT NOT NULL, identity TEXT NOT NULL);
                     PRAGMA user_version=2;")?;
             }
         }
+        if schema<3{message_storage::migrate(&tx)?;}
         tx.commit()?;
         Ok(Self { db, path:fs::canonicalize(path)?, writable:true })
     }
@@ -185,10 +188,10 @@ impl ChatCatalog {
         db.pragma_update(None,"trusted_schema","OFF")?;
         let schema:i64=db.pragma_query_value(None,"user_version",|r|r.get(0))?;
         let app:i64=db.pragma_query_value(None,"application_id",|r|r.get(0))?;
-        ensure!(matches!(schema,1|2)&&app==1280525123,"Unsupported chat catalog");
+        ensure!(matches!(schema,1|2|3)&&app==1280525123,"Unsupported chat catalog");
         Ok(Self{db,path:fs::canonicalize(path)?,writable:false})
     }
-    fn read(db:&Connection,id:&str)->Result<Option<ChatRecord>> {
+    fn read_legacy(db:&Connection,id:&str)->Result<Option<ChatRecord>> {
         uuid(id)?;
         let raw:Option<(u64,Option<String>,Vec<u8>)>=db.query_row("SELECT revision,owner,record FROM chat WHERE id=?",[id],
             |r|Ok((r.get(0)?,r.get(1)?,r.get(2)?))).optional()?;
@@ -206,14 +209,23 @@ impl ChatCatalog {
             Ok(record)
         }).transpose()
     }
-    pub fn get(&self,id:&str)->Result<Option<ChatRecord>> {Self::read(&self.db,id)}
+    fn read(db:&Connection,id:&str)->Result<Option<ChatRecord>>{
+        if db.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0))?==3{
+            message_storage::read(db,id)
+        }else{Self::read_legacy(db,id)}
+    }
+    pub fn get(&self,id:&str)->Result<Option<ChatRecord>>{
+        // Multiple normalized rows form one coherent read generation.
+        // Existing owner transactions use Self::read directly.
+        let tx=self.db.unchecked_transaction()?;
+        let value=Self::read(&tx,id)?;
+        tx.commit()?;Ok(value)
+    }
     fn create(&mut self,id:&str,p:Option<&ChatProject>,readonly:bool,b:&ChatBody)->Result<ChatRecord> {
         let result=ChatRecord{id:id.to_string(),revision:1,project:p.cloned(),readonly,body:b.clone()};
-        let bytes=encode(&result)?;
         let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        tx.execute("INSERT INTO chat(id,revision,owner,changed,record) VALUES(?1,1,?2,(SELECT coalesce(max(changed),0)+1 FROM chat),?3)",
-            params![id,p.map(|p|p.id.as_str()),&bytes])?;
-        tx.execute("INSERT INTO association(id,revision,next) VALUES(?1,1,?2)",params![id,bytes])?;
+        message_storage::insert(&tx,&result)?;
+        message_storage::association(&tx,None,&result)?;
         tx.commit()?;Ok(result)
     }
     pub fn insert(&mut self,id:&str,p:&ChatProject,b:&ChatBody)->Result<ChatRecord> {self.create(id,Some(p),false,b)}
@@ -238,15 +250,14 @@ impl ChatCatalog {
         ensure!(self.writable,"Read-only chat catalog");
         uuid(id)?;valid_body(b)?;
         let result=ChatRecord{id:id.into(),revision:1,project:None,readonly:false,body:b.clone()};
-        let bytes=encode(&result)?;
         let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
         let exists:bool=tx.query_row("SELECT EXISTS(SELECT 1 FROM chat WHERE id=?)",[id],|r|r.get(0))?;
         ensure!(!exists,"Conversation already exists");
         let (workspace,identity)=crate::study_project::create_independent_chat_workspace(base,id,library)?;
         let root=workspace.to_str().context("Invalid independent workspace path")?;
-        tx.execute("INSERT INTO chat(id,revision,owner,changed,record) VALUES(?1,1,NULL,(SELECT coalesce(max(changed),0)+1 FROM chat),?2)",params![id,&bytes])?;
+        message_storage::insert(&tx,&result)?;
         tx.execute("INSERT INTO independent_workspace(id,root,identity) VALUES(?1,?2,?3)",params![id,root,identity])?;
-        tx.execute("INSERT INTO association(id,revision,next) VALUES(?1,1,?2)",params![id,bytes])?;
+        message_storage::association(&tx,None,&result)?;
         tx.commit()?;Ok(result)
     }
 
@@ -270,11 +281,10 @@ impl ChatCatalog {
         next.revision=next.revision.checked_add(1).context("Revision overflow")?;
         // A persisted request does not automatically become a live grant.
         next.body.workspace_policy=None;
-        let bytes=encode(&next)?;
+        let header=message_storage::header(&tx,id)?.context("Legacy conversation changed")?;
         tx.execute("INSERT INTO independent_workspace(id,root,identity) VALUES(?1,?2,?3)",params![id,root,identity])?;
-        let n=tx.execute("UPDATE chat SET revision=?1,changed=(SELECT max(changed)+1 FROM chat),record=?2 WHERE id=?3 AND revision=?4",params![next.revision,&bytes,id,expected_revision])?;
-        ensure!(n==1,"Legacy conversation changed");
-        tx.execute("INSERT INTO association(id,revision,prior,next) VALUES(?1,?2,?3,?4)",params![id,next.revision,encode(&prior)?,bytes])?;
+        message_storage::replace(&tx,&header,&next,true)?;
+        message_storage::association(&tx,Some(&prior),&next)?;
         tx.commit()?;Ok(next)
     }
 
@@ -282,8 +292,10 @@ impl ChatCatalog {
     /// or adopt replacements after restart. An independent record filed into
     /// a study retains its original files but loses standalone root access.
     pub fn independent_workspace(&self,id:&str)->Result<PathBuf>{
-        let record=self.get(id)?.context("Conversation no longer exists")?;
-        ensure!(record.is_independent(),"Not an independent conversation");
+        let independent=if self.db.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0))?==3{
+            message_storage::header(&self.db,id)?.context("Conversation no longer exists")?.record.is_independent()
+        }else{self.get(id)?.context("Conversation no longer exists")?.is_independent()};
+        ensure!(independent,"Not an independent conversation");
         let (root,identity):(String,String)=self.db.query_row("SELECT root,identity FROM independent_workspace WHERE id=?",[id],|r|Ok((r.get(0)?,r.get(1)?)))?;
         let root=PathBuf::from(root);
         ensure!(root.is_absolute(),"Invalid independent workspace binding");
@@ -317,14 +329,8 @@ impl ChatCatalog {
         let id=&p.id;
         valid_body(body)?;
         let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
-        let mut next=Self::read(&tx,id)?.context("Chat no longer exists")?;
-        ensure!(!next.readonly && next.revision==expected_revision,"Chat changed or is read-only; reload");
-        if next.body==*body {return Ok(next);}
-        ensure!(body.messages.starts_with(&next.body.messages),"Previously saved messages cannot be removed or rewritten");
-        next.revision+=1;next.body=body.clone();
-        let n=tx.execute("UPDATE chat SET revision=?1,changed=(SELECT max(changed)+1 FROM chat),record=?2 WHERE id=?3 AND revision=?4",
-            params![next.revision,encode(&next)?,id,expected_revision])?;
-        ensure!(n==1,"Chat changed; reload");tx.commit()?;Ok(next)
+        let next=message_storage::save(&tx,id,expected_revision,body)?;
+        tx.commit()?;Ok(next)
     }
     pub fn associate(&mut self,id:&str,expected_revision:u64,expected_project:Option<&ChatProject>,target:&ChatProject,readonly:bool,body:&ChatBody)->Result<ChatRecord> {
         let lease=self.hold(id)?;
@@ -342,11 +348,9 @@ impl ChatCatalog {
             "A prior transcript cannot be replaced during association");
         let next=ChatRecord{id:id.into(),revision:prior.revision+1,project:Some(target.clone()),
             readonly:readonly || prior.readonly || !body.messages.is_empty(),body:body.clone()};
-        let bytes=encode(&next)?;
-        let n=tx.execute("UPDATE chat SET revision=?1,owner=?2,changed=(SELECT max(changed)+1 FROM chat),record=?3 WHERE id=?4 AND revision=?5",
-            params![next.revision,target.id,&bytes,id,expected_revision])?;
-        ensure!(n==1,"Chat changed; reload");
-        tx.execute("INSERT INTO association(id,revision,prior,next) VALUES(?1,?2,?3,?4)",params![id,next.revision,encode(&prior)?,bytes])?;
+        let header=message_storage::header(&tx,id)?.context("Chat changed")?;
+        message_storage::replace(&tx,&header,&next,true)?;
+        message_storage::association(&tx,Some(&prior),&next)?;
         tx.commit()?;Ok(next)
     }
     /// Only the host-reviewed physical relocation calls this method. One
@@ -378,12 +382,9 @@ impl ChatCatalog {
             if p.root==to {continue;}
             let next=ChatRecord{id:id.clone(),revision:prior.revision.checked_add(1).context("revision overflow")?,
                 project:Some(ChatProject{id:project_id.into(),root:to.into(),generation}),readonly:prior.readonly,body:prior.body.clone()};
-            let bytes=encode(&next)?;
-            let n=tx.execute("UPDATE chat SET revision=?1,record=?2 WHERE id=?3 AND revision=?4 AND owner=?5",
-                params![next.revision,&bytes,id,prior.revision,project_id])?;
-            ensure!(n==1,"conversation changed during relocation");
-            tx.execute("INSERT INTO association(id,revision,prior,next) VALUES(?1,?2,?3,?4)",
-                params![id,next.revision,encode(&prior)?,bytes])?;
+            let header=message_storage::header(&tx,id)?.context("Missing conversation during relocation")?;
+            message_storage::replace(&tx,&header,&next,false)?;
+            message_storage::association(&tx,Some(&prior),&next)?;
             moved+=1;
         }
         tx.commit()?;Ok(moved)
@@ -442,7 +443,7 @@ impl ChatCatalog {
         let mut db=Connection::open_with_flags(path,OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
         db.pragma_update(None,"trusted_schema","OFF")?;
         ensure!(db.pragma_query_value(None,"application_id",|r|r.get::<_,i64>(0))?==1280525123
-            &&matches!(db.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0))?,1|2),"Invalid local chat catalog");
+            &&matches!(db.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0))?,1|2|3),"Invalid local chat catalog");
         let tx=db.transaction()?;
         let ids={let mut q=tx.prepare("SELECT id FROM chat WHERE owner=? LIMIT 1025")?;
             let rows=q.query_map([&project.id],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;rows};
@@ -466,10 +467,9 @@ impl ChatCatalog {
         for row in rows {
             let mut next=row.clone();next.project=Some(target.clone());
             if let Some(existing)=Self::read(&tx,&row.id)?{ensure!(existing==next,"Existing conversation conflicts with archive");continue}
-            let bytes=encode(&next)?;
             if apply{
-                tx.execute("INSERT INTO chat(id,revision,owner,changed,record) VALUES(?1,?2,?3,(SELECT coalesce(max(changed),0)+1 FROM chat),?4)",params![next.id,next.revision,target.id,&bytes])?;
-                tx.execute("INSERT INTO association(id,revision,next) VALUES(?1,?2,?3)",params![next.id,next.revision,bytes])?;
+                message_storage::insert(&tx,&next)?;
+                message_storage::association(&tx,None,&next)?;
             }
         }
         tx.commit()?;drop(held);Ok(())
@@ -480,6 +480,79 @@ impl ChatCatalog {
 mod tests {
     use super::*;
     fn project(root:&Path)->ChatProject { ChatProject{id:ChatCatalog::new_id(),root:root.into(),generation:1} }
+    #[test]
+    fn normalized_long_chat_updates_only_new_rows_and_draft_metadata()->Result<()>{
+        let d=tempfile::tempdir()?;
+        let path=d.path().join("chat.db");
+        let p=project(&d.path().join("research"));let id=ChatCatalog::new_id();
+        let mut body=ChatBody{title:"Long research".into(),
+            messages:(0..1024).map(|i|(i%2==0,format!("{i}:{}", "准确的证据".repeat(24)))).collect(),..Default::default()};
+        let mut db=ChatCatalog::open(&path)?;
+        let initial=db.insert(&id,&p,&body)?;
+        let old_chain:Vec<u8>=db.db.query_row("SELECT chain FROM chat_message WHERE chat_id=? AND seq=1023",[&id],|r|r.get(0))?;
+        // A physical database trigger makes this fail if the implementation
+        // rewrites, deletes, or reinserts any previously admitted message.
+        db.db.execute_batch("CREATE TRIGGER preserve_message_update BEFORE UPDATE ON chat_message BEGIN SELECT RAISE(ABORT,'message rewrite'); END;
+            CREATE TRIGGER preserve_message_delete BEFORE DELETE ON chat_message BEGIN SELECT RAISE(ABORT,'message deletion'); END;
+            CREATE TRIGGER preserve_message_insert BEFORE INSERT ON chat_message WHEN NEW.seq<1024 BEGIN SELECT RAISE(ABORT,'prior message reinsertion'); END;")?;
+        let held=db.hold(&id)?;
+        body.draft="new draft".into();
+        let draft=db.save_held(&held,initial.revision,&body)?;
+        assert_eq!(draft.revision,initial.revision+1);
+        assert_eq!(db.save_held(&held,draft.revision,&body)?.revision,draft.revision);
+        let mut forged=body.clone();forged.messages[500].1.push_str(" revised");
+        assert!(db.save_held(&held,draft.revision,&forged).is_err());
+        assert_eq!(db.get(&id)?.unwrap(),draft);
+        body.messages.push((false,"one actual append".into()));
+        let appended=db.save_held(&held,draft.revision,&body)?;
+        assert!(db.save_held(&held,draft.revision,&body).is_err());
+        let count:i64=db.db.query_row("SELECT count(*) FROM chat_message WHERE chat_id=?",[&id],|r|r.get(0))?;
+        assert_eq!(count,1025);
+        assert_eq!(db.db.query_row("SELECT length(record) FROM chat WHERE id=?",[&id],|r|r.get::<_,i64>(0))?,0);
+        assert_eq!(db.db.query_row("SELECT chain FROM chat_message WHERE chat_id=? AND seq=1023",[&id],|r|r.get::<_,Vec<u8>>(0))?,old_chain);
+        drop(held);drop(db);
+        let db=ChatCatalog::open_readonly(&path)?;
+        assert_eq!(db.get(&id)?.unwrap(),appended);
+        // Portable archive contract still returns the exact text, without
+        // owner binding or any workspace preferences.
+        let exported=ChatCatalog::export_project_records(&path,&p)?.pop().unwrap();
+        assert_eq!(exported.body.messages,body.messages);assert!(exported.project.is_none()&&exported.readonly);
+        assert_eq!(message_storage::associated_record(&db.db,&id,1,1)?.unwrap(),initial);
+        Ok(())
+    }
+    #[test]
+    fn normalized_migration_v2_retains_standalone_and_legacy_association_bytes()->Result<()>{
+        let d=tempfile::tempdir()?;let path=d.path().join("old.db");
+        let library=d.path().join("library");fs::create_dir(&library)?;
+        let id=ChatCatalog::new_id();let base=d.path().join("standalone");
+        let (workspace,identity)=crate::study_project::create_independent_chat_workspace(&base,&id,&library)?;
+        let row=ChatRecord{id:id.clone(),revision:5,project:None,readonly:false,
+            body:ChatBody{title:"Legacy".into(),draft:"draft".into(),messages:vec![(true,"旧消息".into()),(false,"保留".into())],
+                workspace_policy:Some(litshop_plugins::approval_policy::WorkspaceAccessPolicy::new_session())}};
+        let original=encode(&row)?;
+        {
+            let db=Connection::open(&path)?;
+            db.execute_batch("CREATE TABLE chat(id TEXT PRIMARY KEY NOT NULL,revision INTEGER NOT NULL CHECK(revision>0),owner TEXT,changed INTEGER NOT NULL,record BLOB NOT NULL);
+                CREATE INDEX chat_by_owner ON chat(owner,changed DESC);
+                CREATE TABLE association(seq INTEGER PRIMARY KEY,id TEXT NOT NULL,revision INTEGER NOT NULL,prior BLOB,next BLOB NOT NULL,UNIQUE(id,revision));
+                CREATE TABLE independent_workspace(id TEXT PRIMARY KEY NOT NULL REFERENCES chat(id),root TEXT NOT NULL,identity TEXT NOT NULL);
+                PRAGMA application_id=1280525123; PRAGMA user_version=2;")?;
+            db.execute("INSERT INTO chat VALUES(?1,5,NULL,1,?2)",params![id,&original])?;
+            db.execute("INSERT INTO association(id,revision,next) VALUES(?1,5,?2)",params![id,&original])?;
+            db.execute("INSERT INTO independent_workspace VALUES(?1,?2,?3)",params![id,workspace.to_str().unwrap(),identity])?;
+        }
+        {let read=ChatCatalog::open_readonly(&path)?;assert_eq!(read.get(&id)?.unwrap(),row);}
+        let mut db=ChatCatalog::open(&path)?;
+        assert_eq!(db.db.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0))?,3);
+        assert_eq!(db.get(&id)?.unwrap(),row);
+        assert_eq!(db.independent_workspace(&id)?,workspace);
+        assert_eq!(db.db.query_row("SELECT next FROM association WHERE id=? AND revision=5",[&id],|r|r.get::<_,Vec<u8>>(0))?,original);
+        let mut changed=row.body.clone();changed.messages.push((true,"append after migration".into()));
+        db.save(&id,5,&changed)?;
+        assert_eq!(db.get(&id)?.unwrap().body,changed);
+        assert_eq!(message_storage::associated_record(&db.db,&id,5,1)?.unwrap(),row);
+        Ok(())
+    }
     #[test]
     fn standalone_chat_persists_private_root_messages_and_catalog_scope()->Result<()> {
         let d=tempfile::tempdir()?;let library=d.path().join("library");fs::create_dir(&library)?;
@@ -537,10 +610,19 @@ mod tests {
         let body=ChatBody{title:"Archived".into(),messages:vec![(true,"Original".into())],..Default::default()};
         let study=project(&d.path().join("study"));
         {
-            let mut db=ChatCatalog::open(&path)?;
-            db.import_legacy(&id,&body)?;
-            db.insert(&ChatCatalog::new_id(),&study,&body)?;
-            db.db.execute_batch("DROP TABLE independent_workspace; PRAGMA user_version=1;")?;
+            let db=Connection::open(&path)?;
+            db.execute_batch("CREATE TABLE chat(id TEXT PRIMARY KEY NOT NULL, revision INTEGER NOT NULL CHECK(revision>0), owner TEXT, changed INTEGER NOT NULL, record BLOB NOT NULL);
+                CREATE INDEX chat_by_owner ON chat(owner,changed DESC);
+                CREATE TABLE association(seq INTEGER PRIMARY KEY, id TEXT NOT NULL, revision INTEGER NOT NULL, prior BLOB, next BLOB NOT NULL, UNIQUE(id,revision));
+                PRAGMA application_id=1280525123; PRAGMA user_version=1;")?;
+            for row in [
+                ChatRecord{id:id.clone(),revision:1,project:None,readonly:true,body:body.clone()},
+                ChatRecord{id:ChatCatalog::new_id(),revision:1,project:Some(study.clone()),readonly:false,body:body.clone()}
+            ]{
+                let raw=encode(&row)?;
+                db.execute("INSERT INTO chat(id,revision,owner,changed,record) VALUES(?1,1,?2,(SELECT coalesce(max(changed),0)+1 FROM chat),?3)",params![row.id,row.project.as_ref().map(|p|p.id.as_str()),&raw])?;
+                db.execute("INSERT INTO association(id,revision,next) VALUES(?1,1,?2)",params![row.id,raw])?;
+            }
         }
         assert_eq!(ChatCatalog::export_project_records(&path,&study)?.len(),1);
         {let mut readonly=ChatCatalog::open_readonly(&path)?;
@@ -559,8 +641,8 @@ mod tests {
         assert!(now.is_independent());assert_eq!(now.body,prior.body);
         assert!(db.activate_legacy_at(&lease,prior.revision,&base,&library).is_err());
         drop(lease);
-        let stored:Vec<u8>=db.db.query_row("SELECT prior FROM association WHERE id=? AND revision=2",[&id],|r|r.get(0))?;
-        assert_eq!(serde_json::from_slice::<ChatRecord>(&stored)?,prior);
+        let stored=message_storage::associated_record(&db.db,&id,2,0)?.unwrap();
+        assert_eq!(stored,prior);
         assert_eq!(ChatCatalog::export_project_records(&path,&study)?.len(),1);
         Ok(())
     }
@@ -639,8 +721,8 @@ mod tests {
         let record=db.list_project(&p)?.pop().unwrap();
         assert_eq!(record.id,id);assert_eq!(record.body,body);
         assert!(db.save(&id,2,&body).is_err());
-        let raw_record:Vec<u8>=db.db.query_row("SELECT prior FROM association WHERE revision=2 AND id=?",[&id],|r|r.get(0))?;
-        assert_eq!(serde_json::from_slice::<ChatRecord>(&raw_record)?.project,None);
+        let prior=message_storage::associated_record(&db.db,&id,2,0)?.unwrap();
+        assert_eq!(prior.project,None);
         assert_eq!(fs::read(old)?,raw);
         Ok(())
     }
