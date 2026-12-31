@@ -178,19 +178,24 @@ impl SummaryProposal{
     pub(crate) fn accept(self,store:&TurnTranscriptStore,reviewed_digest:&str,approve:bool)->Result<AcceptedCompaction>{
         ensure!(approve&&reviewed_digest==self.digest(),"Exact summary confirmation required");self.plan.recheck(store)?;
         store.persist_compaction(&self.plan.epoch,&self.record.id,&self.record)?;
-        Ok(AcceptedCompaction{plan:self.plan,receipt:self.record.id})
+        Ok(AcceptedCompaction{plan:self.plan,receipt:self.record.id,preload:Default::default()})
     }
 }
 /// Receipt is not active remote context. Explicit fresh-session handoff only.
-pub struct AcceptedCompaction{plan:ManualCompactionPlan,receipt:String}
+pub struct AcceptedCompaction{plan:ManualCompactionPlan,receipt:String,preload:std::sync::Mutex<Option<Box<dyn std::any::Any+Send+Sync>>>}
 impl AcceptedCompaction{
+    pub(crate) fn bind_preload(&mut self,ticket:Box<dyn std::any::Any+Send+Sync>){self.preload=std::sync::Mutex::new(Some(ticket));}
     /// Freeze the *new* setup only at the owner's explicit refresh boundary;
     /// no watchers, ACP event, summary text or registry edit calls this closure.
     /// The caller still owns normal native-tool / grant review at launch.
     pub fn reassemble_for_new_session(&self,store:&TurnTranscriptStore,expected_receipt:&str,approved:bool,
         build:impl FnOnce()->Result<crate::acp::AcpSessionSetup>)->Result<crate::acp::AcpSessionSetup>{
         ensure!(approved&&expected_receipt==self.receipt,"Explicit receipt-bound reassembly required");
-        let _=self.handoff_text(store)?;build()
+        let _=self.handoff_text(store)?;let mut setup=build()?;
+        if let Some(ticket)=self.preload.lock().map_err(|_|anyhow::anyhow!("handoff unavailable"))?.take(){
+            if setup.lazy_view().is_some(){setup.restore_preload(ticket)?;}
+        }
+        Ok(setup)
     }
     pub fn receipt(&self)->&str{&self.receipt}
     pub fn plan(&self)->&ManualCompactionPlan{&self.plan}
@@ -199,7 +204,7 @@ impl AcceptedCompaction{
         ensure!(r.version==1&&r.id==receipt&&r.epoch==epoch,"Invalid compact receipt");
         let plan=ManualCompactionPlan::capture(store,&r.local,epoch,&r.scope,r.through,r.keep)?;
         ensure!(plan.source_sha==r.source_sha&&plan.covered_turns()==r.covered,"Stale compaction receipt");
-        Ok(Self{plan,receipt:receipt.into()})
+        Ok(Self{plan,receipt:receipt.into(),preload:Default::default()})
     }
     /// Summary is USER-level quoted context, never elevated to system/skill
     /// instructions. New tools/prompt must be assembled separately after review.

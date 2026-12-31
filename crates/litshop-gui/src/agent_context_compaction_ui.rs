@@ -120,7 +120,8 @@ impl CompactionDialog {
         let Phase::Candidate(p)=std::mem::replace(&mut self.phase,Phase::Failed)else{unreachable!()};
         let digest=p.digest();
         let result=self.owner.update_entity(cx,move|owner,_|{
-            owner.manager.accept_context_compaction(p,&digest,true).map(|_|())
+            let accepted=owner.manager.accept_context_compaction(p,&digest,true)?;
+            owner.conversations.get_mut(&owner.active).context("conversation changed")?.accepted_compaction=Some(accepted);Ok(())
         }).and_then(|r|r);
         match result{Ok(())=>{self.phase=Phase::Saved;self.error=None;cx.notify();},Err(e)=>self.fail(e,cx)}
     }
