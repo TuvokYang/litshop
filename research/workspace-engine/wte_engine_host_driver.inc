@@ -116,6 +116,14 @@ public:
         auto id=pin.view;open_views_.erase(id); // consumed; no further writes/read-through alias
         require(guard()&&sealed_views_.emplace(id,SealedView{receipt,std::move(sealed)}).second,"typed sealed view replay");return receipt;
     }
+    Engine::ReviewedHostRecovery fixture_prepare_recovery(const host::Id& request,U64 operation,const host::Guard& guard){
+        return engine_.fixture_review_host_recovery(binding_,request,operation,guard);
+    }
+    Engine::RecoveryResult fixture_apply_recovery(Engine::ReviewedHostRecovery&& review,const host::Approval& approval,const host::Guard& guard,const std::function<U64()>& clock){
+        auto result=engine_.fixture_approve_host_recovery(std::move(review),approval,binding_,guard,clock);
+        if(std::exchange(drop_reply_,false)&&result.authority)return {host::Outcome::TransportUnknown,{}}; // same inspection identity, no new file action
+        return result;
+    }
     void fixture_drop_next_reply(){drop_reply_=true;}
     host::Preview prepare(const host::Request& request,const host::Guard& guard)override{
         require(host::valid(request)&&request.binding==binding_&&guard()&&request.base_generation==engine_.generation(),"typed driver review scope changed");

@@ -143,6 +143,44 @@ struct PathReceipt {
 };
 struct TerminalStageReceipt { PathReceipt original; Stamp terminal_stamp; };
 #include "wte_host_journal.inc"
+// Owner-authorized resumption is a separate admission event in the same
+// pending operation, NOT a new file operation or standing permission.
+struct RecoveryOwner {
+    std::string workspace,subject_kind,subject,actor,task,session,lease;
+    U64 project_revision{},policy_revision{},writer_epoch{};
+    bool operator==(const RecoveryOwner&)const=default;
+};
+struct RecoveryPathObservation {
+    Path path;bool applied{};
+    std::optional<Stamp> live,stage;
+    std::string live_sha,stage_sha;
+    bool operator==(const RecoveryPathObservation&)const=default;
+};
+struct RecoveryAdmission {
+    U64 operation{},base{},prefix_bytes{};
+    std::string request_id,prepared_digest,head_digest,review_id,review_digest;
+    RecoveryOwner owner;
+    std::vector<RecoveryPathObservation> observations;
+    bool operator==(const RecoveryAdmission&)const=default;
+};
+void put_recovery(Wire& w,const RecoveryAdmission& a){
+    w.put(a.operation);w.put(a.base);w.put(a.prefix_bytes);w.str(a.request_id);w.str(a.prepared_digest);w.str(a.head_digest);w.str(a.review_id);w.str(a.review_digest);
+    const auto& o=a.owner;w.str(o.workspace);w.str(o.subject_kind);w.str(o.subject);w.str(o.actor);w.str(o.task);w.str(o.session);w.str(o.lease);
+    w.put(o.project_revision);w.put(o.policy_revision);w.put(o.writer_epoch);w.put(a.observations.size());
+    for(const auto& p:a.observations){w.str(p.path);w.put(p.applied?1:0);put_optional_stamp(w,p.live);put_optional_stamp(w,p.stage);w.str(p.live_sha);w.str(p.stage_sha);}
+}
+std::string recovery_review_digest(RecoveryAdmission a){a.review_digest.clear();Wire w;w.str("wte:owner-recovery-review:v1");put_recovery(w,a);require(w.bytes.size()<=JOURNAL_FRAME_LIMIT,"recovery review bound");return sha256_bytes(w.bytes);}
+RecoveryAdmission get_recovery(Wire& w){
+    RecoveryAdmission a;a.operation=w.get();a.base=w.get();a.prefix_bytes=w.get();a.request_id=w.str();a.prepared_digest=w.str();a.head_digest=w.str();a.review_id=w.str();a.review_digest=w.str();
+    auto& o=a.owner;o.workspace=w.str();o.subject_kind=w.str();o.subject=w.str();o.actor=w.str();o.task=w.str();o.session=w.str();o.lease=w.str();o.project_revision=w.get();o.policy_revision=w.get();o.writer_epoch=w.get();
+    require(a.operation>0&&a.prefix_bytes>0&&host_id(a.request_id)&&hash_shape(a.prepared_digest)&&hash_shape(a.head_digest)&&host_id(a.review_id)&&hash_shape(a.review_digest)&&
+        host_id(o.workspace)&&host_id(o.subject)&&host_id(o.actor)&&host_id(o.session)&&host_id(o.lease)&&(o.task.empty()||host_id(o.task))&&(o.subject_kind=="study"||o.subject_kind=="chat")&&o.writer_epoch>0,"invalid recovery binding");
+    auto count=w.get();require(count>0&&count<=4096,"recovery observation count");std::set<Path> paths;
+    for(U64 i=0;i<count;++i){RecoveryPathObservation p;p.path=w.path();auto applied=w.get();require(applied<=1&&paths.insert(p.path).second,"invalid recovery position");p.applied=applied!=0;
+        p.live=get_optional_stamp(w);p.stage=get_optional_stamp(w);p.live_sha=w.str();p.stage_sha=w.str();
+        require((p.live?hash_shape(p.live_sha):p.live_sha.empty())&&(p.stage?hash_shape(p.stage_sha):p.stage_sha.empty()),"invalid recovery observed bytes");a.observations.push_back(std::move(p));}
+    require(a.review_digest==recovery_review_digest(a),"recovery review digest mismatch");return a;
+}
 struct Publication {
     U64 operation, base;
     Intent intent;
@@ -153,8 +191,9 @@ struct Publication {
     std::optional<NativeEvidence> native;
     std::map<Path,AdoptedBefore> adopted={}; // same transaction; never a separate creation/baseline event
     std::optional<HostRequest> host=std::nullopt;
+    std::string prepared_digest={}; // exact durable wrapped PREPARED frame
 };
-enum class Record : U64 { Init=1, Prepared=2, Committed=3, SimpleEvent=5, PreparedRebase=6, PreparedNative=7, NativeCheckpoint=8, CommittedWithStaging=9, PreparedExisting=10 };
+enum class Record : U64 { Init=1, Prepared=2, Committed=3, SimpleEvent=5, PreparedRebase=6, PreparedNative=7, NativeCheckpoint=8, CommittedWithStaging=9, PreparedExisting=10, RecoveryAdmission=12 };
 enum class Fault { None, AfterPrepare, AfterFirstPublish, AfterSecondPublish, AfterAllPublish, AfterCommit, BeforeSqliteCommit };
 enum class JournalKind { Binary, Sqlite };
 class JournalPort {

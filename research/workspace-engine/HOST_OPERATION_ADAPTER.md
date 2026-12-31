@@ -153,3 +153,25 @@
 | 实际 fork `_exit` 于 SQLite COMMIT 之前 | 新 no-effect event 与 host index/table 原子回滚；重开只能看到 baseline frame，不篡改普通结果、不出现伪造 receipt、不自动重试。 |
 
 同一严格编译回归：typed driver 4/4、typed view 3/3、host request identity 7/7、host reversal 6/6、SQLite recovery 15/15、existing-output 原 binary 7/7 与 SQLite 7/7，共 **49/49 PASS 回归**。运行限自建小型临时 fixture，构建目录清理；不涉及用户文件、挂载、原生 provider、MXC、Windows/macOS 或 dev。
+
+## 10. 显式 fresh owner recovery（P0-b 实际修正）
+
+本节替代前面 Host `recover_pending()` 可直接继续的研究入口描述。实际 Host typed pending 现在**拒绝原无 guard recovery**；仅旧 isolated、非 Host 的 synthetic tests 保留 legacy `recover_pending()`，该入口拒绝任何带 HostRequest 的 pending，绝非生产回退。新增 `FixtureEngineOperationPort::fixture_prepare_recovery / fixture_apply_recovery` 与 move-only Engine review。重开仍只重建本来的 prepared 状态及其观察/历史，没有自动继续，无 producer 或旧 Agent 执行授权恢复。
+
+- Review 绑定当前宿主已知的真实 pending original request、原 operation/base、原 wrapped PREPARED frame 完整 SHA-256、当前 logical head commitment、精确 journal prefix bytes，以及当前 **fresh owner actor/task/session/lease/project/policy/writer epoch**。原 workspace/Study-or-Chat subject 和项目 revision 必须一致，policy revision 不得降级；需新 lease 和高于原、每次先前 durable recovery admission 的 writer epoch。对于无法验证的 project revision 演进，保守拒绝。`Guard` / current binding / nonce 是真实本地 fixture 的宿主输入，不是生产身份认证协议。
+- 每个 pending path 获取实际状态 Before 或 After、live 与 staging 文件存在性、确切 inode/stamp（含 ctime）、内容 SHA，必须与原 before/after versions 及 moved-staging receipt 相符。其余已知受保护路径及选定依赖也必须保持。缺失、链接、冲突、异物或证据不全不提供可继续的审查。批准必须匹配此 exact original/nonce/digest/当前作用域/有效期限；取消/拒绝/失效的 move-only review 不能重复发送。应用前再次核验完整原证据和当前物理观察；即使之前已发表的同一个 inode、相同 bytes/mode/mtime，只要实际 ctime 观察变了，旧审查也拒绝继续剩余路径。
+- 宿主明确继续后，先将新的 `Record::RecoveryAdmission=12`（独立于旧 HostEnvelope schema1–4）持久写入**同一原 operation journal**；SQLite 更新同一 `journal_state` CAS，在原 pending operation/base 与精确 prefix 上前进 frame seq，不增加 file generation、operation ID、host request row 或版本。Admission 记录独立 fresh 恢复操作者和审查见证，原 PREPARED/HostRequest/execution actor 仍不改写；同一原 terminal 仍使用原 HostRequest，审计通过同一 operation 与按序 recovery admission 关联。重放重新核验 pending frame、head、prefix、owner epoch、完整路径/版本与 digest，不能把以前的物理观察当今天的授权。未知旧 reader 应拒绝 tag12；旧格式仍可读并可由 fresh recovery review 继续。
+- 持久 admission 后才尝试剩余发表。继续过程中核验当前 guard 和所有已知/选定未变化路径、实际 reviewed Before/After 观察；真正移动一个文件后更新该路径的真实观察，在后续检查及 terminal 检查中仍验证。发生撤销、漂移、故障或不确定提交，保持未决或传输结果未知，可用原 request Inspect 查询真正 terminal；不得依靠既往 admission 自动恢复。实际新尝试需重新发运行时 review，若已有 durable admission 则需要新 lease/epoch。预 COMMIT 中断且未留下 admission，不会被虚构为曾获得 durable 审批。仅实现**继续**原持久 intent；未证明的回滚方向不执行。
+- 本阶段不修正 [Host/View 对抗审查](HOST_VIEW_ACCEPTANCE.md) 中的 namespace check/rename 竞争：现有 `position`、反复物理核验及原 `renameat` 仍不能原子排除不合作外部 writer。故仍仅限受控本地夹具；真实 host auth/secure nonce、进程生命周期、设备和 scope 独占、恢复 GUI/RPC、Windows/macOS、原生 MXC 都未纳入/验收。不把 SQLite WAL 或角色 label 当授权或文件系统排他证明。
+
+实际 Linux 严格 GCC C++20 + 已锁定 SQLite 3.46.0，新增 `--host-owner-recovery-sqlite` **5/5 PASS**：
+
+| 实测组 | 结果 |
+|---|---|
+| 原 host operation 在第一项 publish 后实际进程退出；旧授权及不匹配 review | 原 `recover_pending`、旧 lease、foreign scope、错误原 operation/request、cancel、伪造 digest、到期、撤销、重复 token 均拒绝；已发表文件同 inode/bytes/mode/mtime 的 ctime 漂移使旧真实观察失效，另一项不移动；重新 fresh review 才可继续。 |
+| 完成第一处恢复，真实 reopen | 原一项 request/operation 的真实唯一 terminal，恢复操作者独立 audit frame；exact 原 receipt 和普通结果保持，仅一个新 admission，原 before/after version count 不增。 |
+| 真实进程 `_exit` 于 recovery admission SQLite COMMIT 之前 | 原 pending 与 2 原 frames 保持，未新增 admission/新版本或移动文件。 |
+| 真正 durable admission 后授权撤销；第二次 fresh recovery 进程在第一项 publish 后再次退出；第三次 fresh owner 重新审查 | 首次无移动并保持 recovery_required；第二次留下实际 partial layout，重开不自动继续；该次旧 lease/epoch 拒绝；第三次重新匹配 actual Before/After 才继续。人为丢掉实际终端回复后原 request Inspect 返回真正 committed 和原 origin，而非再执行。 |
+| 第三次恢复完成后再关闭重开 | 保留原一条 host request/operation 与原 generation=1、精确 3 条恢复操作者 admission 含真实审查 digest、共 7 原 journal frames（baseline、prepared、3 admissions、recovery_required、terminal），没有第二操作表；前/后像及普通无关输出正确，version count 不增。 |
+
+同次编译回归：no-effect 5/5、typed driver 4/4、typed view 3/3、host identity 7/7、host reversal 6/6、SQLite recovery 15/15、existing-output SQLite 7/7、旧非 Host binary recovery 13/13，共 **60/60 PASS 回归**。所有临时 fixture/build cleanup。未修改发布 namespace、未运行真实目录/外部科研程序、未 mount/提权或合入 dev。

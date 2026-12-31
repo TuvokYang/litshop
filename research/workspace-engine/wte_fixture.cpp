@@ -946,6 +946,10 @@ template<std::size_t N> std::array<std::uint8_t,N> host_unhex(std::string_view v
 host::Id host_version_id(VersionId id){
     require(id>0,"unknown engine version identity");host::Id result{};result[0]='W';result[1]='T';result[2]='E';result[3]='V';for(unsigned i=0;i<8;++i)result[8+i]=static_cast<std::uint8_t>((id>>(8*i))&255);return result;
 }
+RecoveryOwner recovery_owner(const host::Binding& b){
+    require(host::valid(b),"invalid current recovery owner");return {host_hex(b.workspace),b.subject==host::Subject::Study?"study":"chat",host_hex(b.subject_id),host_hex(b.actor),
+        b.task?host_hex(*b.task):"",host_hex(b.session),host_hex(b.lease),b.project_revision,b.policy_revision,b.writer_epoch};
+}
 class Engine {
     Root live_;
     Root views_;
@@ -963,6 +967,8 @@ class Engine {
     std::unique_ptr<JournalPort> journal_;
     std::optional<Publication> prepared_;
     std::vector<TerminalStageReceipt> committed_stage_receipts_; // exact durable terminal delete receipts only
+    std::vector<RecoveryAdmission> recovery_admissions_; // read-only projection of actual same-journal admission events
+    U64 next_recovery_review_{};
     Fault fault_ = Fault::None;
     const Root& stage_root() const { return journal_ ? journal_->storage() : live_; }
     static U64 now_ms() {
@@ -1226,7 +1232,7 @@ class Engine {
         } while(stage_root().open(candidate));
         return candidate;
     }
-    void put_prepared(const Publication& p) {
+    void put_prepared(Publication& p) {
         // Conservatively retain every referenced version BEFORE possibly
         // uncertain fsync. Pending/durable/revert history is never GC'd.
         for(const auto& r:p.receipts){versions_.retain(r.delta.before);versions_.retain(r.delta.after);}
@@ -1250,7 +1256,7 @@ class Engine {
             if(!p.adopted.empty()){
                 w.put(p.adopted.size());for(const auto& [path,proof]:p.adopted){w.str(path);w.str(proof.sha256);}
             }
-            journal_->append(with_host(std::move(w),p.host));
+            auto frame=with_host(std::move(w),p.host);p.prepared_digest=sha256_bytes(frame.bytes);journal_->append(std::move(frame));
         }
         if(p.host){project_host(host_requests_,*p.host,p.operation,p.base,"prepared");remember_host_changes(p);}
         memory_event(p.operation,p.base,p.actor,p.action,"prepared",p.reversal_of,at,original_base_of(p),p.native);
@@ -1296,6 +1302,49 @@ class Engine {
         } catch(const std::exception&) {}
         return Position::Conflict;
     }
+    RecoveryPathObservation observe_recovery_path(const PathReceipt& r)const {
+        const auto where=position(r);require(where!=Position::Conflict,"unproved pending path position");
+        RecoveryPathObservation o;o.path=r.delta.path;o.applied=where==Position::After;
+        auto inspect=[&](const Root& root,const Path& path,std::optional<Stamp>& st,std::string& digest){
+            auto f=root.open(path);if(f){st=stamp(*f);digest=sha256_fd(*f);require(stamp(*f)==*st,"recovery observation changed during read");}
+            auto again=root.open(path);require((again?std::optional<Stamp>{stamp(*again)}:std::nullopt)==st,"recovery observed path identity changed");
+        };
+        inspect(live_,r.delta.path,o.live,o.live_sha);inspect(stage_root(),r.staging,o.stage,o.stage_sha);
+        require(position(r)==where,"pending position changed while observing");return o;
+    }
+    std::vector<RecoveryPathObservation> observe_recovery(const Publication& p)const {
+        std::set<Path> publishing;for(const auto& r:p.receipts)publishing.insert(r.delta.path);
+        require(p.host&&native_heads_current(publishing)&&host_dependency_current(p.host,publishing),"recovery protected/dependency state changed");
+        std::vector<RecoveryPathObservation> observations;observations.reserve(p.receipts.size());
+        for(const auto& r:p.receipts)observations.push_back(observe_recovery_path(r));
+        require(native_heads_current(publishing)&&host_dependency_current(p.host,publishing),"recovery unchanged protected/dependency state drift");return observations;
+    }
+    bool recovery_positions_current(const Publication& p,const std::vector<RecoveryPathObservation>& expected)const {
+        try{return journal_&&journal_->unchanged()&&observe_recovery(p)==expected;}
+        catch(const std::exception&){return false;}
+    }
+    void recovery_owner_scope(const Publication& p,const RecoveryOwner& owner)const {
+        require(p.host&&p.intent==Intent::Typed&&!p.rebase&&!p.native,"only host typed pending recovery is supported");
+        const auto& h=*p.host;
+        require(owner.workspace==h.workspace&&owner.subject_kind==h.subject_kind&&owner.subject==h.subject&&owner.project_revision==h.project_revision&&
+            owner.policy_revision>=h.policy_revision&&owner.lease!=h.lease&&owner.writer_epoch>h.writer_epoch,"fresh recovery owner scope required");
+        for(const auto& old:recovery_admissions_)if(old.operation==p.operation)require(owner.lease!=old.owner.lease&&owner.writer_epoch>old.owner.writer_epoch,"recovery requires a new owner lease/epoch after prior admission");
+    }
+    void verify_recovery(const RecoveryAdmission& a,const Publication& p,U64 prefix){
+        recovery_owner_scope(p,a.owner);auto original=host_requests_.find(a.request_id);
+        require(p.host&&a.request_id==p.host->request_id&&original!=host_requests_.end()&&original->second.request==*p.host&&original->second.operation==p.operation&&
+            (original->second.state=="prepared"||original->second.state=="recovery_required")&&a.operation==p.operation&&a.base==p.base&&a.base==generation_&&
+            a.prefix_bytes==prefix&&hash_shape(p.prepared_digest)&&a.prepared_digest==p.prepared_digest&&a.head_digest==typed_view_base_digest(heads_,generation_)&&
+            a.review_digest==recovery_review_digest(a)&&a.observations.size()==p.receipts.size(),"recovery binding differs from current pending authority");
+        for(const auto& old:recovery_admissions_)require(old.review_id!=a.review_id,"duplicate recovery review identity");
+        auto sha=[&](VersionRef v){return v?sha256_fd(versions_.open_verified(*v)):std::string{};};
+        for(std::size_t i=0;i<p.receipts.size();++i){const auto& r=p.receipts[i];const auto& o=a.observations[i];
+            require(o.path==r.delta.path,"recovery position path mismatch");const auto prior=sha(r.delta.before),after=sha(r.delta.after);
+            if(!o.applied)require(o.live==r.before_stamp&&o.live_sha==prior&&o.stage==(r.delta.after?std::optional<Stamp>{r.move_stamp}:std::nullopt)&&o.stage_sha==after,"recovery before position differs from journal");
+            else if(r.delta.after)require(o.live&&same_renamed_inode(r.move_stamp,*o.live)&&o.live_sha==after&&!o.stage&&o.stage_sha.empty(),"recovery applied replacement evidence differs");
+            else require(!o.live&&o.live_sha.empty()&&o.stage&&same_renamed_inode(r.move_stamp,*o.stage)&&o.stage_sha==prior,"recovery applied deletion evidence differs");
+        }
+    }
     void clean_committed_staging(const std::vector<TerminalStageReceipt>& receipts) const {
         // Exact terminal stage stamp was captured after successful delete
         // move, before durable COMMIT. Do not infer it from pre-rename ctime.
@@ -1308,12 +1357,14 @@ class Engine {
             } catch(const std::exception&) { /* never convert committed to failed */ }
         }
     }
-    bool finish_prepared(const std::function<bool()>& guard={}) {
+    bool finish_prepared(const std::function<bool()>& guard={},const RecoveryAdmission* recovery=nullptr) {
         require(prepared_.has_value() && prepared_->base==generation_,"invalid pending publication");
         auto& p=*prepared_;
         std::set<Path> publishing;
         for(const auto& r:p.receipts)publishing.insert(r.delta.path);
-        if((p.rebase&&!rebase_checks(*p.rebase,publishing))||(p.native&&!native_heads_current(publishing))||!host_dependency_current(p.host,publishing)||(guard&&!guard())) {
+        auto expected=recovery?recovery->observations:std::vector<RecoveryPathObservation>{};
+        auto recovery_current=[&]{return !recovery||recovery_positions_current(p,expected);};
+        if((p.rebase&&!rebase_checks(*p.rebase,publishing))||(p.native&&!native_heads_current(publishing))||!host_dependency_current(p.host,publishing)||(guard&&!guard())||!recovery_current()) {
             recovery_required_=true;event(p.operation,p.actor,p.action,"recovery_required",p.reversal_of,std::nullopt,p.host);return false;
         }
         // Entire batch is inspected first; no mutation if any before/after
@@ -1329,13 +1380,14 @@ class Engine {
             for(const auto& r:p.receipts) {
                 require(!p.rebase||rebase_checks(*p.rebase,publishing),"rebase dependency drift during publication");
                 require(!p.native||native_heads_current(publishing),"native protected state drift during publication");
-                require(host_dependency_current(p.host,publishing)&&(!guard||guard()),"host dependency or guard changed during publication");
+                require(host_dependency_current(p.host,publishing)&&(!guard||guard())&&recovery_current(),"host dependency, recovery observation or guard changed during publication");
                 auto where=position(r);
                 require(where!=Position::Conflict,"path drift during publication");
                 if(where==Position::Before) {
                     if(r.delta.after) stage_root().move_to(r.staging,live_,r.delta.path);
                     else live_.move_to(r.delta.path,stage_root(),r.staging);
                     require(position(r)==Position::After,"post image or receipt differs");
+                    if(recovery){auto actual=observe_recovery_path(r);require(actual.applied,"recovery moved path lacks after observation");expected.at(published)=std::move(actual);}
                 }
                 ++published;
                 if(published==1) ensure_fault(Fault::AfterFirstPublish);
@@ -1346,7 +1398,7 @@ class Engine {
             // recording a terminal receipt. Do not invoke operation producer.
             require(!p.rebase||rebase_checks(*p.rebase,publishing),"rebase dependency drift before terminal");
             require(!p.native||native_heads_current(publishing),"native protected state drift before terminal");
-            require(host_dependency_current(p.host,publishing)&&(!guard||guard()),"host dependency or guard changed before terminal");
+            require(host_dependency_current(p.host,publishing)&&(!guard||guard())&&recovery_current(),"host dependency, recovery observation or guard changed before terminal");
             std::map<Path,Head> post;std::vector<TerminalStageReceipt> terminal_staging;
             for(const auto& r:p.receipts) {
                 require(position(r)==Position::After,"path drift before terminal record");
@@ -1454,8 +1506,9 @@ class Engine {
     }
     void replay() {
         auto frames=journal_->load();
-        bool initialized=false;
+        bool initialized=false;U64 prefix=0;
         for(auto& w:frames) {
+            const auto prefix_before=prefix;prefix+=24+w.bytes.size();const auto frame_digest=sha256_bytes(w.bytes);
             auto host=unwrap_host(w);auto record=static_cast<Record>(w.get());
             require(initialized || record==Record::Init,"journal lacks initial state");
             if(record==Record::Init) {
@@ -1472,7 +1525,7 @@ class Engine {
                 initialized=true;
             } else if(record==Record::Prepared||record==Record::PreparedRebase||record==Record::PreparedNative||record==Record::PreparedExisting) {
                 require(!prepared_,"overlapping publication intents");
-                Publication p{};p.host=host;p.operation=w.get();p.base=w.get();auto mode=w.get();
+                Publication p{};p.host=host;p.prepared_digest=frame_digest;p.operation=w.get();p.base=w.get();auto mode=w.get();
                 require(mode<=static_cast<U64>(Intent::ExecNet),"invalid journal intent");
                 p.intent=static_cast<Intent>(mode);p.actor=w.str();p.action=w.str();p.reversal_of=get_id(w);
                 auto at=w.get(),count=w.get();
@@ -1584,6 +1637,9 @@ class Engine {
                 } // legacy terminal has no exact after-stage stamp, retain orphan conservatively
                 memory_event(p.operation,generation_,p.actor,p.action,"committed",p.reversal_of,at,original_base_of(p),p.native);
                 prepared_.reset();
+            } else if(record==Record::RecoveryAdmission) {
+                require(!host&&prepared_,"orphan owner recovery admission");auto a=get_recovery(w);auto at=w.get();
+                verify_recovery(a,*prepared_,prefix_before);memory_event(a.operation,a.base,a.owner.actor,"recover_continue","recovery_admitted",std::nullopt,at);recovery_admissions_.push_back(std::move(a));
             } else if(record==Record::SimpleEvent||record==Record::NativeCheckpoint) {
                 auto id=w.get(),generation=w.get();auto actor=w.str(),action=w.str(),state=w.str();
                 auto reversal=get_id(w);auto at=w.get();
@@ -1666,10 +1722,54 @@ public:
     }
 #endif
     bool needs_recovery() const { return recovery_required_; }
+    // Compatibility ONLY for the older isolated synthetic non-host tests.
+    // A host-bound PREPARED can NEVER continue via this unguarded entry.
     bool recover_pending() {
-        require(journal_ && prepared_ && recovery_required_,"no durable pending publication");
-        return finish_prepared(); // explicit host recovery, no producer or user command
+        require(journal_&&prepared_&&recovery_required_&&!prepared_->host,"legacy fixture recovery is not a host owner approval");
+        return finish_prepared();
     }
+    class ReviewedHostRecovery {
+        friend class Engine;
+        const Engine* engine_{};RecoveryAdmission review_;
+        ReviewedHostRecovery(const Engine& e,RecoveryAdmission a):engine_(&e),review_(std::move(a)){}
+    public:
+        ReviewedHostRecovery(const ReviewedHostRecovery&)=delete;ReviewedHostRecovery& operator=(const ReviewedHostRecovery&)=delete;
+        ReviewedHostRecovery(ReviewedHostRecovery&& o)noexcept:engine_(std::exchange(o.engine_,nullptr)),review_(std::move(o.review_)){}
+        const RecoveryAdmission& preview()const{require(engine_,"consumed recovery review");return review_;}
+    };
+    struct RecoveryResult {host::Outcome outcome;std::optional<HostIndexEntry> authority;};
+    ReviewedHostRecovery fixture_review_host_recovery(const host::Binding& current_scope,const host::Id& request,U64 operation,const host::Guard& guard){
+        require(journal_&&journal_->unchanged()&&recovery_required_&&prepared_&&prepared_->host&&
+            prepared_->operation==operation&&prepared_->host->request_id==host_hex(request)&&guard(),"pending host recovery unavailable");
+        auto owner=recovery_owner(current_scope);auto& p=*prepared_;recovery_owner_scope(p,owner);
+        require(next_recovery_review_<std::numeric_limits<U64>::max(),"recovery review counter exhausted");RecoveryAdmission a;
+        a.operation=p.operation;a.base=generation_;a.prefix_bytes=journal_->size();a.request_id=p.host->request_id;a.prepared_digest=p.prepared_digest;a.head_digest=typed_view_base_digest(heads_,generation_);
+        a.owner=std::move(owner);a.observations=observe_recovery(p);Wire nonce;nonce.str("wte:fixture:recovery-review:v1");nonce.str(a.owner.lease);nonce.put(a.owner.writer_epoch);nonce.str(a.prepared_digest);nonce.put(a.prefix_bytes);nonce.put(++next_recovery_review_);
+        a.review_id=sha256_bytes(nonce.bytes).substr(0,32);a.review_digest=recovery_review_digest(a);verify_recovery(a,p,journal_->size());
+        require(guard()&&recovery_positions_current(p,a.observations),"recovery preview became stale");return ReviewedHostRecovery(*this,std::move(a));
+    }
+    RecoveryResult fixture_approve_host_recovery(ReviewedHostRecovery&& review,const host::Approval& approval,const host::Binding& current_scope,const host::Guard& guard,const std::function<U64()>& clock){
+        require(std::exchange(review.engine_,nullptr)==this,"foreign or consumed owner recovery review");auto a=std::move(review.review_);
+        auto authorized=[&]{try{return approval.allowed&&approval.binding==current_scope&&recovery_owner(current_scope)==a.owner&&
+            approval.request_id==host_unhex<16>(a.request_id)&&approval.review_id==host_unhex<16>(a.review_id)&&approval.exact_review_digest==host_unhex<32>(a.review_digest)&&guard()&&clock()<approval.deadline_tick;}
+            catch(const std::exception&){return false;}};
+        if(!authorized())return {host::Outcome::Denied,{}};
+        if(!journal_||!journal_->unchanged()||!prepared_||!recovery_required_||a.prefix_bytes!=journal_->size())return {host::Outcome::Conflict,{}};
+        try{verify_recovery(a,*prepared_,journal_->size());}
+        catch(const std::exception&){return {host::Outcome::Conflict,{}};}
+        if(!authorized())return {host::Outcome::Denied,{}};
+        if(!recovery_positions_current(*prepared_,a.observations))return {host::Outcome::Conflict,{}};
+        // Admission must itself be durable before moving another file. A
+        // crash here cannot create a standing grant: reopen requires a new
+        // fresh owner review, and only the original receipt can become terminal.
+        try{
+            Wire w;w.put(static_cast<U64>(Record::RecoveryAdmission));put_recovery(w,a);auto at=now_ms();w.put(at);journal_->append(std::move(w));
+            recovery_admissions_.push_back(a);memory_event(a.operation,a.base,a.owner.actor,"recover_continue","recovery_admitted",std::nullopt,at);
+            auto done=finish_prepared(authorized,&a);auto row=host_requests_.at(a.request_id);
+            return {done?host::Outcome::Committed:host::Outcome::RecoveryRequired,std::move(row)};
+        }catch(...){recovery_required_=true;return {host::Outcome::TransportUnknown,{}};}
+    }
+    const std::vector<RecoveryAdmission>& fixture_recovery_admissions()const{return recovery_admissions_;}
     U64 journal_bytes() const { return journal_ ? journal_->size() : 0; }
     U64 journal_file_bytes() const { return journal_ ? journal_->file_bytes() : 0; }
     const Root& live() const { return live_; }
@@ -3295,6 +3395,16 @@ host::Id typed_fixture_id(char c){return host_unhex<16>(std::string(32,c));}
 host::Digest typed_fixture_digest(std::string_view v){return host_unhex<32>(sha256_bytes(v));}
 host::Binding typed_fixture_binding(){return {host::Subject::Study,typed_fixture_id('1'),typed_fixture_id('2'),typed_fixture_id('3'),typed_fixture_id('4'),typed_fixture_id('5'),typed_fixture_id('6'),7,8,9};}
 host::Approval typed_fixture_approve(const host::Preview& p){return {p.request.binding,p.request.request_id,p.review_id,p.exact_review_digest,100,true};}
+host::Binding fixture_fresh_recovery_owner(const HostRequest& original,char lease,U64 increment=1){
+    auto current=host_origin_binding(original);current.actor=typed_fixture_id('e');current.session=typed_fixture_id('f');current.lease=typed_fixture_id(lease);current.writer_epoch+=increment;return current;
+}
+host::Approval fixture_approve_recovery(const Engine::ReviewedHostRecovery& token,const host::Binding& owner){
+    const auto& a=token.preview();return {owner,host_unhex<16>(a.request_id),host_unhex<16>(a.review_id),host_unhex<32>(a.review_digest),100,true};
+}
+Engine::RecoveryResult fixture_owner_resume(Engine& e,const HostIndexEntry& pending,const host::Guard& guard){
+    auto owner=fixture_fresh_recovery_owner(pending.request,'a');FixtureEngineOperationPort port(e,owner);auto token=port.fixture_prepare_recovery(host_unhex<16>(pending.request.request_id),pending.operation,guard);
+    auto approval=fixture_approve_recovery(token,owner);return port.fixture_apply_recovery(std::move(token),approval,guard,[]{return U64{10};});
+}
 void sqlite_typed_view_bridge_case(){
     Fixture fixture;auto root=fixture.get();auto live=root.child("live");static_cast<void>(root.child("views"));static_cast<void>(root.child("versions"));static_cast<void>(root.child("journal-storage"));
     for(const auto& p:{"source",".venv/dep",".venv/fixed",".venv/remove","lock.yml"})write_new(live,p,"before");
@@ -3527,6 +3637,81 @@ void sqlite_host_no_effect_precommit_case(){
     Db db(root.reopen_child("journal-storage"),true);require(db.scalar("SELECT count(*) FROM frames")==1&&db.scalar("SELECT count(*) FROM sqlite_master WHERE name='host_requests'")==0,"uncommitted observation frame/index not atomically rolled back");
     std::cout<<"PASS fault before SQLite COMMIT rolls back no-effect event/index together; no file mutation/version or replay\n";
 }
+// Exact owner review tests: two real path changes, controlled process exit,
+// no automatic resume, no external/native workload. Only fresh fixtures.
+void sqlite_host_owner_recovery_case(bool interrupted){
+    Fixture fixture;auto root=fixture.get();auto live=root.child("live");static_cast<void>(root.child("views"));static_cast<void>(root.child("versions"));static_cast<void>(root.child("journal-storage"));
+    write_new(live,"a","before-a");write_new(live,"b","before-b");write_new(live,"ordinary","keep");Copier copy(true);auto guard=[](){return true;};auto now=[](){return U64{10};};const auto request=fixture_host_request('a',0);const auto request_id=host_unhex<16>(request.request_id);
+    {Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,{"a","b"},root.reopen_child("journal-storage"),false,JournalKind::Sqlite);}
+    auto run_child=[&](const std::function<void(Engine&)>& fn){pid_t child=::fork();checked(child,"fork recovery fixture fault");
+        if(child==0){try{Copier local(true);Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),local,{},root.reopen_child("journal-storage"),true,JournalKind::Sqlite);fn(e);::_exit(78);}catch(...){::_exit(79);}}
+        int status{};while(::waitpid(child,&status,0)<0){if(errno!=EINTR)sysfail("wait recovery child");}require(WIFEXITED(status)&&WEXITSTATUS(status)==77,"recovery fault did not reach actual boundary");};
+    auto inspect=[&](Engine& e){return e.fixture_inspect_host(request.workspace,request.subject_kind,request.subject,request.request_id,guard).value();};
+    run_child([&](Engine& e){auto v=e.begin(Intent::Typed);v.replace("a","after-a");v.erase("b");auto p=e.seal(v);auto h=e.fixture_review_host_request(request,p);
+        e.fixture_fault(interrupted?Fault::AfterPrepare:Fault::AfterFirstPublish);static_cast<void>(e.fixture_submit_host(h,[&]{return std::move(p);},guard));});
+    HostIndexEntry original;U64 baseline_versions{};
+    auto refuse=[&](auto&& call){bool denied=false;try{call();}catch(const std::exception&){denied=true;}require(denied,"unsafe owner recovery accepted");};
+    {
+        Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,{},root.reopen_child("journal-storage"),true,JournalKind::Sqlite);
+        original=inspect(e);baseline_versions=e.version_count();require(e.needs_recovery()&&original.state=="prepared"&&e.generation()==0&&e.fixture_recovery_admissions().empty(),"original pending recovery unexpectedly resumed");
+        require(read_text(live,"a")== (interrupted?"before-a":"after-a")&&read_text(live,"b")=="before-b","pending first path position differs");
+        refuse([&]{static_cast<void>(e.recover_pending());});auto old=host_origin_binding(original.request);FixtureEngineOperationPort lost(e,old);refuse([&]{static_cast<void>(lost.fixture_prepare_recovery(request_id,1,guard));});
+        auto owner=fixture_fresh_recovery_owner(original.request,'b');FixtureEngineOperationPort port(e,owner);auto wrong=owner;wrong.subject_id=typed_fixture_id('9');FixtureEngineOperationPort other(e,wrong);
+        refuse([&]{static_cast<void>(other.fixture_prepare_recovery(request_id,1,guard));});refuse([&]{static_cast<void>(port.fixture_prepare_recovery(request_id,2,guard));});refuse([&]{static_cast<void>(port.fixture_prepare_recovery(typed_fixture_id('f'),1,guard));});
+        auto make=[&]{return port.fixture_prepare_recovery(request_id,1,guard);};auto token=make();const auto& preview=token.preview();require(preview.observations.size()==2&&preview.observations[0].applied==!interrupted&&!preview.observations[1].applied&&preview.owner.actor!=original.request.actor&&preview.prepared_digest.size()==64,"review lacks exact physical positions/current recovery actor");
+        auto approval=fixture_approve_recovery(token,owner);approval.allowed=false;require(port.fixture_apply_recovery(std::move(token),approval,guard,now).outcome==host::Outcome::Denied,"owner cancellation approved recovery");
+        refuse([&]{static_cast<void>(port.fixture_apply_recovery(std::move(token),approval,guard,now));});
+        auto forged=make();approval=fixture_approve_recovery(forged,owner);approval.exact_review_digest=typed_fixture_digest("forged approval");require(port.fixture_apply_recovery(std::move(forged),approval,guard,now).outcome==host::Outcome::Denied,"forged approval resumed");
+        auto expired=make();approval=fixture_approve_recovery(expired,owner);approval.deadline_tick=10;require(port.fixture_apply_recovery(std::move(expired),approval,guard,now).outcome==host::Outcome::Denied,"expired approval resumed");
+        auto revoked=make();approval=fixture_approve_recovery(revoked,owner);require(port.fixture_apply_recovery(std::move(revoked),approval,[]{return false;},now).outcome==host::Outcome::Denied,"revoked owner resumed");
+        require(e.fixture_recovery_admissions().empty()&&inspect(e)==original&&e.generation()==0&&read_text(live,"b")=="before-b","denied recovery altered authority or live data");
+        if(!interrupted){
+            // Same published inode, bytes, mode and mtime: only ctime changes.
+            // Position remains recognizable, but the approved fresh observation
+            // no longer matches and MUST NOT move the second file.
+            auto stale=make();approval=fixture_approve_recovery(stale,owner);auto prior=stamp(*live.open("a"));
+            {auto f=live.open("a",true);checked(::fchmod(f->get(),0400),"alter applied metadata");checked(::fchmod(f->get(),prior.mode),"restore applied mode");checked(::fsync(f->get()),"sync applied metadata");}
+            require(stamp(*live.open("a"))!=prior&&read_text(live,"a")=="after-a","stale observation setup");
+            require(port.fixture_apply_recovery(std::move(stale),approval,guard,now).outcome==host::Outcome::Conflict&&e.fixture_recovery_admissions().empty()&&read_text(live,"b")=="before-b","stale applied path review caused partial publish");
+            std::cout<<"PASS fresh exact owner review: old legacy/foreign scope/operation/nonce/expiry/revocation/cancel/replay denied; stale same-inode after observation refuses all remaining moves\n";
+            auto retry=make();auto exact=retry.preview();approval=fixture_approve_recovery(retry,owner);auto done=port.fixture_apply_recovery(std::move(retry),approval,guard,now);
+            require(done.outcome==host::Outcome::Committed&&done.authority&&done.authority->request==original.request&&e.generation()==1&&e.fixture_recovery_admissions()==std::vector<RecoveryAdmission>{exact}&&read_text(live,"a")=="after-a"&&!live.open("b"),"owner-reviewed partial recovery did not complete original receipt");
+        }
+    }
+    if(interrupted){
+        auto first=fixture_fresh_recovery_owner(original.request,'b');
+        auto resume_child=[&](Fault fault,const host::Binding& owner){run_child([&](Engine& e){FixtureEngineOperationPort port(e,owner);auto token=port.fixture_prepare_recovery(request_id,1,guard);auto approval=fixture_approve_recovery(token,owner);e.fixture_fault(fault);static_cast<void>(port.fixture_apply_recovery(std::move(token),approval,guard,now));});};
+        resume_child(Fault::BeforeSqliteCommit,first);
+        {
+            Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,{},root.reopen_child("journal-storage"),true,JournalKind::Sqlite);Db db(root.reopen_child("journal-storage"),true);
+            require(e.fixture_recovery_admissions().empty()&&inspect(e)==original&&db.scalar("SELECT count(*) FROM frames")==2&&read_text(live,"a")=="before-a"&&read_text(live,"b")=="before-b","precommit recovery approval escaped or moved a file");
+            std::cout<<"PASS crash before recovery admission SQLite COMMIT rolls back review + frame, original PREPARED remains and no moves\n";
+            FixtureEngineOperationPort port(e,first);auto token=port.fixture_prepare_recovery(request_id,1,guard);auto approval=fixture_approve_recovery(token,first);unsigned calls=0;
+            // Two owner checks before durable admission; revoke upon the very
+            // first post-admission publication guard. Persisted review is not
+            // a standing authority, and no path can be moved on this attempt.
+            auto revoking=[&]{return ++calls<=2;};auto stopped=port.fixture_apply_recovery(std::move(token),approval,revoking,now);
+            require(stopped.outcome==host::Outcome::RecoveryRequired&&e.fixture_recovery_admissions().size()==1&&read_text(live,"a")=="before-a"&&read_text(live,"b")=="before-b","revocation after durable admission moved path");
+        }
+        auto second=fixture_fresh_recovery_owner(original.request,'c',2);resume_child(Fault::AfterFirstPublish,second);
+        {
+            Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,{},root.reopen_child("journal-storage"),true,JournalKind::Sqlite);
+            require(e.needs_recovery()&&e.generation()==0&&e.fixture_recovery_admissions().size()==2&&read_text(live,"a")=="after-a"&&read_text(live,"b")=="before-b","second admission was treated as standing permission");
+            FixtureEngineOperationPort stale(e,second);refuse([&]{static_cast<void>(stale.fixture_prepare_recovery(request_id,1,guard));});
+            auto third=fixture_fresh_recovery_owner(original.request,'d',3);FixtureEngineOperationPort port(e,third);host::Bridge bridge(port);auto token=port.fixture_prepare_recovery(request_id,1,guard);require(token.preview().observations[0].applied&&!token.preview().observations[1].applied,"new review did not recapture partial publication");
+            auto approval=fixture_approve_recovery(token,third);port.fixture_drop_next_reply();auto unknown=port.fixture_apply_recovery(std::move(token),approval,guard,now);require(unknown.outcome==host::Outcome::TransportUnknown&&!unknown.authority,"lost actual recovery commit fabricated receipt");
+            auto actual=bridge.inspect(third,request_id,guard);require(actual&&actual->outcome==host::Outcome::Committed&&actual->binding==host_origin_binding(original.request)&&actual->journal_operation==1,"lost recovery reply lost or changed original origin");
+            std::cout<<"PASS revoked durable admission + second recovery crash; stale owner refused, third fresh review recaptures positions, lost commit reply queries exact original receipt\n";
+        }
+    }
+    {
+        Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,{},root.reopen_child("journal-storage"),true,JournalKind::Sqlite);auto terminal=inspect(e);Db db(root.reopen_child("journal-storage"),true);
+        require(terminal.request==original.request&&terminal.operation==1&&terminal.generation==1&&terminal.state=="committed"&&e.generation()==1&&!e.needs_recovery()&&e.version_count()==baseline_versions&&
+            read_text(live,"a")=="after-a"&&!live.open("b")&&read_text(live,"ordinary")=="keep"&&e.fixture_recovery_admissions().size()==(interrupted?3U:1U)&&db.scalar("SELECT count(*) FROM host_requests")==1&&db.scalar("SELECT count(*) FROM frames")== (interrupted?7U:4U),"reopened recovery history split operation, wrong original scope/paths or extra versions");
+        for(const auto& a:e.fixture_recovery_admissions())require(a.request_id==request.request_id&&a.operation==1&&a.owner.actor!=original.request.actor&&a.review_digest==recovery_review_digest(a),"recovery actor or exact evidence lost");
+        std::cout<<"PASS reopened original one operation/receipt and separate owner-admission evidence in same journal; no producer rerun, no unrelated output changes\n";
+    }
+}
 HostRequest fixture_host_reverse_request(char key,U64 base,const HostIndexEntry& original,std::string direction){
     auto h=fixture_host_request(key,base);h.actor=std::string(32,'7');h.task=std::string(32,'8');h.session=std::string(32,'9');
     h.reversal=HostReversal{original.request.request_id,std::move(direction),original.operation};return h;
@@ -3633,7 +3818,7 @@ void sqlite_host_reversal_fault_case(){
         Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,{},root.reopen_child("journal-storage"),true,JournalKind::Sqlite);
         auto q=fixture_host_request('b',1);auto pending=e.fixture_inspect_host(q.workspace,q.subject_kind,q.subject,q.request_id,guard);
         require(pending&&pending->state=="prepared"&&pending->request.reversal&&pending->request.reversal->original_operation==original.operation&&e.needs_recovery()&&e.fixture_submit_host_reversal(pending->request,guard)==*pending,"host undo pending identity lost");
-        require(e.recover_pending()&&read_text(live,"data")=="before"&&read_text(live,".venv/dep")=="before dep","host undo recovery failed");
+        require(fixture_owner_resume(e,*pending,guard).outcome==host::Outcome::Committed&&read_text(live,"data")=="before"&&read_text(live,".venv/dep")=="before dep","host undo recovery failed");
         undo=e.fixture_inspect_host(q.workspace,q.subject_kind,q.subject,q.request_id,guard).value();require(undo.state=="committed"&&undo.operation==2&&undo.generation==2,"host recovery lost undo identity");
     }
     fault(Fault::AfterCommit,'c',"redo");
@@ -3641,7 +3826,7 @@ void sqlite_host_reversal_fault_case(){
         Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,{},root.reopen_child("journal-storage"),true,JournalKind::Sqlite);
         auto q=fixture_host_request('c',2);redo=e.fixture_inspect_host(q.workspace,q.subject_kind,q.subject,q.request_id,guard).value();Db check(root.reopen_child("journal-storage"),true);
         require(redo.state=="committed"&&redo.operation==3&&redo.generation==3&&e.fixture_submit_host_reversal(redo.request,guard)==redo&&!e.needs_recovery()&&e.generation()==3&&
-            check.scalar("SELECT count(*) FROM frames")==7&&check.scalar("SELECT count(*) FROM host_requests")==3&&read_text(live,"data")=="after"&&read_text(live,".venv/dep")=="after dep"&&read_text(live,"ordinary")=="untouched","lost reversal reply duplicated or mixed state");
+            check.scalar("SELECT count(*) FROM frames")==8&&check.scalar("SELECT count(*) FROM host_requests")==3&&read_text(live,"data")=="after"&&read_text(live,".venv/dep")=="after dep"&&read_text(live,"ordinary")=="untouched","lost reversal reply duplicated or mixed state");
     }
     std::cout<<"PASS preCOMMIT host reversal rollback, durable undo-PREPARED recovery and redo-terminal lost reply; same request/roots/history, no re-execution\n";
 }
@@ -3742,10 +3927,10 @@ void sqlite_host_fault_case(Fault fault){
     require(e.fixture_submit_host(found->request,never,guard)==*found,"duplicate past fault lost idempotency");
     if(fault==Fault::AfterPrepare){
         require(found->state=="prepared"&&e.needs_recovery()&&read_text(live,"data")=="before","pending host state fabricated");
-        require(e.recover_pending(),"host recovery failed");auto done=e.fixture_inspect_host(query.workspace,query.subject_kind,query.subject,query.request_id,guard);
+        require(fixture_owner_resume(e,*found,guard).outcome==host::Outcome::Committed,"host recovery failed");auto done=e.fixture_inspect_host(query.workspace,query.subject_kind,query.subject,query.request_id,guard);
         require(done&&done->state=="committed"&&done->request==found->request&&e.fixture_submit_host(done->request,never,guard)==*done,"recovery lost host identity");
     }else require(found->state=="committed"&&!e.needs_recovery(),"terminal lost reply not committed");
-    require(e.generation()==1&&check.scalar("SELECT count(*) FROM frames")==3&&check.scalar("SELECT count(*) FROM host_requests")==1&&read_text(live,"data")=="after"&&read_text(live,"ordinary")=="untouched","host recovery duplicated publication or ordinary output changed");
+    require(e.generation()==1&&check.scalar("SELECT count(*) FROM frames")== (fault==Fault::AfterPrepare?4:3)&&check.scalar("SELECT count(*) FROM host_requests")==1&&read_text(live,"data")=="after"&&read_text(live,"ordinary")=="untouched","host recovery duplicated publication or ordinary output changed");
     std::cout<<"PASS lost host reply at "<<(fault==Fault::AfterPrepare?"durable PREPARED + explicit recovery":"durable terminal")<<"; exact request returned, producer not repeated\n";
 }
 void sqlite_index_pin_gc_case(){
@@ -4230,6 +4415,13 @@ int main(int argc, char** argv) {
             std::cerr<<"SQLite journal not compiled\n";return 2;
 #endif
         }
+        if(argc==2 && std::string_view(argv[1])=="--host-owner-recovery-sqlite") {
+#ifdef WTE_WITH_SQLITE
+            std::cout<<"SQLite runtime "<<sqlite3_libversion()<<'\n';sqlite_host_owner_recovery_case(false);sqlite_host_owner_recovery_case(true);return 0;
+#else
+            std::cerr<<"SQLite journal not compiled\n";return 2;
+#endif
+        }
         if(argc==2 && std::string_view(argv[1])=="--host-no-effect-sqlite") {
 #ifdef WTE_WITH_SQLITE
             std::cout<<"SQLite runtime "<<sqlite3_libversion()<<'\n';sqlite_host_no_effect_witness_case();sqlite_host_no_effect_precommit_case();return 0;
@@ -4289,7 +4481,7 @@ int main(int argc, char** argv) {
             run(std::string_view(argv[1])=="--small-force-copy",true);return 0;
         }
         if (argc > 2 || (argc == 2 && std::string_view(argv[1]) != "--force-copy")) {
-            std::cerr << "usage: wte_fixture [--force-copy|--small|--small-force-copy|--recovery-only|--recovery-sqlite|--index-pages-sqlite|--index-pins-sqlite|--host-requests-sqlite|--host-reversal-sqlite|--typed-host-driver-sqlite|--host-no-effect-sqlite|--typed-view-bridge-sqlite|--fs-capability-only|--parallel-merge-binary|--parallel-merge-sqlite|--native-effects-binary|--native-effects-sqlite|--native-deps-binary|--native-deps-sqlite|--storage-pressure-binary|--storage-pressure-sqlite|--existing-outputs-binary|--existing-outputs-sqlite]\n"; return 2;
+            std::cerr << "usage: wte_fixture [--force-copy|--small|--small-force-copy|--recovery-only|--recovery-sqlite|--index-pages-sqlite|--index-pins-sqlite|--host-requests-sqlite|--host-reversal-sqlite|--typed-host-driver-sqlite|--host-no-effect-sqlite|--host-owner-recovery-sqlite|--typed-view-bridge-sqlite|--fs-capability-only|--parallel-merge-binary|--parallel-merge-sqlite|--native-effects-binary|--native-effects-sqlite|--native-deps-binary|--native-deps-sqlite|--storage-pressure-binary|--storage-pressure-sqlite|--existing-outputs-binary|--existing-outputs-sqlite]\n"; return 2;
         }
         run(argc == 2);
         return 0;

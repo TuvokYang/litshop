@@ -66,6 +66,7 @@ struct FrameMeta {
     std::string actor,action,state;
     std::map<U64,IndexedVersion> versions;
     std::optional<HostRequest> host;
+    std::optional<RecoveryAdmission> recovery;
 };
 void index_ref(Wire& w,FrameMeta& m) {
     auto begin=w.cursor;
@@ -118,6 +119,9 @@ FrameMeta frame_meta(const Wire& source) {
             auto n=w.get();require(n>0&&n<=4096,"terminal staging metadata bound");
             for(U64 i=0;i<n;++i){static_cast<void>(w.path());static_cast<void>(get_stamp(w));}
         }
+    } else if(record==Record::RecoveryAdmission) {
+        require(!m.host,"recovery admission may not replace original host descriptor");m.recovery=get_recovery(w);const auto& a=*m.recovery;
+        m.operation=a.operation;m.generation=a.base;m.actor=a.owner.actor;m.action="recover_continue";m.state="recovery_admitted";m.at=w.get();
     } else if(record==Record::SimpleEvent||record==Record::NativeCheckpoint) {
         m.operation=w.get();m.generation=w.get();m.actor=w.str();m.action=w.str();m.state=w.str();
         m.reversal=w.get();m.at=w.get();if(record==Record::NativeCheckpoint)static_cast<void>(get_native(w));
@@ -148,6 +152,8 @@ struct SqlState {
         case Record::CommittedWithStaging:
             require(seq>0&&pending==m.operation&&pending&&m.generation==generation+1,"sqlite terminal CAS mismatch");
             n.generation=m.generation;n.pending=0;break;
+        case Record::RecoveryAdmission:
+            require(seq>0&&pending==m.operation&&pending&&m.generation==generation&&m.recovery&&m.recovery->prefix_bytes==bytes,"recovery admission CAS mismatch");break;
         case Record::SimpleEvent:
         case Record::NativeCheckpoint:
             require(seq>0&&m.generation==generation&&(m.operation>last

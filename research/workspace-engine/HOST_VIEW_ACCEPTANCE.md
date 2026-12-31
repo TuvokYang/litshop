@@ -13,7 +13,7 @@
 
 ## 阻断项（按正确性优先）
 
-状态更新：首项 direct Host typed no-effect witness 已按原日志 schema4 实际补证，见 [宿主合同 §9](HOST_OPERATION_ADAPTER.md#9-直接-typed-replace-的无文件变更见证p0-a-实际修正)；新增 5/5、49/49 回归通过。以下行号保留原审查基线；namespace、显式恢复授权及其余 gate 仍未关闭，生产仍禁用。
+状态更新：首项 direct Host typed no-effect witness 已按原日志 schema4 实际补证（宿主合同 §9，新增 5/5、49/49 回归）。Host typed fresh owner recovery 已实现受控原 pending 的显式继续、同一日志 admission 证据及旧无 guard Host 入口拒绝（[宿主合同](HOST_OPERATION_ADAPTER.md) §10，新增 5/5、60/60 回归）；真实生产恢复权限与 namespace gate 并未落实。以下行号保留原审查基线；namespace 等 gate 尚未关闭，生产仍禁用。
 
 | 优先级 / 缺口 | 源码证据（审查基线行号） | 必须达成的验收 |
 |---|---|---|
