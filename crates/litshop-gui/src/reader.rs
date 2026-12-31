@@ -126,6 +126,11 @@ pub struct Source {
     pub sha256: String,
     pub bytes: u64,
 }
+pub fn parse_reader_page(value:&str,pages:u32)->Result<u32>{
+    let page=value.parse::<u32>().map_err(|_|anyhow::anyhow!("页码无效"))?;
+    ensure!((1..=pages).contains(&page),"页码超出范围：1–{pages}");
+    Ok(page)
+}
 /// Rebind before creating a sidecar: add_annotation binds the current
 /// attachment version. A stale reader must not mark up a replacement version.
 pub fn current_annotation_source(source:&Source, manifest:&litshop_core::UnitManifest)->bool {
@@ -248,6 +253,35 @@ mod sidebar_tests{
         assert!((sidebar_anchor_fraction(&rows[0]) - 0.36).abs() < 0.0001);
         assert!((sidebar_anchor_fraction(&rows[2]) - 0.26).abs() < 0.0001);
         assert_eq!(sidebar_anchor_fraction(&rows[3]), 0.);
+    }
+    #[test]
+    fn page_submission_is_one_based_and_never_silently_clamped() {
+        assert_eq!(parse_reader_page("4",15).unwrap(),4);
+        for (value,pages) in [("0",15),("16",15),("",15),("1.2",15),("1",0)] {
+            assert!(parse_reader_page(value,pages).is_err());
+        }
+    }
+    #[test]
+    fn tools_preserve_color_and_disarm_without_saving_plain_text() {
+        let src=Source{unit_id:"u".into(),attachment_id:"a".into(),attachment_version:1,
+            delta_id:None,path:PathBuf::new(),display_name:"PDF".into(),sha256:"x".into(),bytes:1};
+        let mut reader=Reader::new(src,1,1);
+        assert!(!reader.markup_armed);
+        reader.annotation_color=0x228844;
+        for style in AnnotationStyle::TEXT {
+            reader.toggle_markup(style);
+            assert!(reader.markup_armed && !reader.select_region);
+            assert_eq!(reader.annotation_kind,style.kind());
+            assert_eq!(reader.annotation_color,0x228844);
+            reader.saved_markup=Some("stable".into());
+            let token=reader.selection_token;
+            reader.toggle_markup(style);
+            assert!(!reader.markup_armed && reader.saved_markup.is_none());
+            assert_ne!(reader.selection_token,token);
+        }
+        reader.toggle_markup(AnnotationStyle::Region);
+        assert!(reader.markup_armed && reader.select_region);
+        assert_eq!(reader.annotation_kind,"square");
     }
     #[test]
     fn stale_reader_cannot_bind_annotation_to_replacement() {
@@ -519,6 +553,7 @@ pub struct Reader {
     pub page: u32,
     pub pages: u32,
     pub zoom_percent: u32,
+    pub view_history: crate::pdf_view_history::History,
     pub image: Option<PageImage>,
     pub text: String,
     pub selected_text: String,
@@ -568,6 +603,10 @@ pub struct Reader {
     pub region_loading: bool,
     pub search_loading: bool,
     pub exporting: bool,
+    /// None of the persistent markup tools is armed when the reader first opens.
+    pub markup_armed: bool,
+    /// Stable ID for the current gesture, cleared by page/tool/source/selection change.
+    pub saved_markup: Option<String>,
     pub annotation_kind: String,
     pub annotation_color: u32,
     cache: std::collections::VecDeque<(u32, u32, PageImage, String)>,
@@ -585,6 +624,7 @@ impl Reader {
             page: page.max(1),
             pages: 0,
             zoom_percent: 100,
+            view_history: Default::default(),
             image: None,
             text: String::new(),
             selected_text: String::new(),
@@ -606,6 +646,8 @@ impl Reader {
             region_loading: false,
             search_loading: false,
             exporting: false,
+            markup_armed: false,
+            saved_markup: None,
             annotation_kind: "highlight".into(),
             annotation_color: 0xF6CB38,
             cache: std::collections::VecDeque::new(),
@@ -616,6 +658,11 @@ impl Reader {
             serial,
         }
     }
+    pub fn view(&self)->crate::pdf_view_history::View {
+        let page = self.visible_page.max(1);
+        let fraction = (f32::from(self.list.logical_scroll_top().offset_in_item) / self.page_size(page).1.max(1.)).clamp(0.,1.);
+        crate::pdf_view_history::View { page,offset_millionths:(fraction*1_000_000.).round() as u32,zoom:self.zoom_percent,fit:self.auto_fit }
+    }
     pub fn logical_width(&self) -> f32 {
         620.0 * self.zoom_percent as f32 / 100.0
     }
@@ -623,7 +670,15 @@ impl Reader {
         (self.logical_width() * 1.5).round() as u32
     }
     pub fn source_matches(&self, source:&Source) -> bool { self.source==*source }
+    pub fn toggle_markup(&mut self, style: AnnotationStyle) {
+        let armed = !(self.markup_armed && self.annotation_kind == style.kind());
+        self.clear_selection();
+        self.markup_armed = armed;
+        self.select_region = armed && style == AnnotationStyle::Region;
+        self.annotation_kind = if armed { style.kind() } else { "highlight" }.into();
+    }
     pub fn clear_selection(&mut self) {
+        self.saved_markup = None;
         self.selection = None;
         self.selection_rects.clear();
         self.selection_token = self.selection_token.wrapping_add(1);

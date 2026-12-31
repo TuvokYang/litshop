@@ -778,8 +778,16 @@ impl Library {
     }
 
     pub fn add_annotation(&mut self, id: &str, input: AnnotationInput) -> Result<()> {
-        let root = self.unit_path(id)?;
-        let mut m = self.load_live_for_edit(id)?;
+        self.add_annotation_with_id(id, input).map(|_| ())
+    }
+
+    /// Return the committed stable ID, not a list offset or guessed last item.
+    fn add_annotation_with_id(&mut self, id: &str, input: AnnotationInput) -> Result<String> {
+        let m = self.load_live_for_edit(id)?;
+        self.append_reader_annotation(m, input)
+    }
+    fn append_reader_annotation(&mut self, mut m: UnitManifest, input: AnnotationInput) -> Result<String> {
+        let root = self.unit_path(&m.id)?;
         let attachment = m
             .attachments
             .iter()
@@ -793,7 +801,7 @@ impl Library {
             &serde_json::to_vec_pretty(&input)?,
         )?;
         m.annotations.push(Annotation {
-            id: aid,
+            id: aid.clone(),
             attachment_id: input.attachment_id,
             attachment_version: av,
             kind: input.kind,
@@ -807,7 +815,30 @@ impl Library {
             sha256: f.sha256,
             size: f.size,
         });
-        self.commit(m)
+        self.commit(m)?;
+        Ok(aid)
+    }
+
+    /// Insert a completed gesture, or edit the same sidecar ID without rebinding
+    /// its quote, geometry or original attachment version. Check the painted
+    /// source against the *same manifest* that is committed, not a stale UI copy.
+    pub fn save_reader_markup(&mut self, id: &str, existing: Option<&str>, input: AnnotationInput,
+        source_matches: impl FnOnce(&UnitManifest) -> bool) -> Result<String> {
+        let m = self.load_live_for_edit(id)?;
+        ensure!(source_matches(&m), "PDF annotation source has changed");
+        let Some(existing) = existing else { return self.append_reader_annotation(m, input) };
+        let a = m.annotations.iter().find(|a|a.id==existing).context("PDF annotation has been removed")?;
+        ensure!(a.attachment_id==input.attachment_id && a.page==input.page
+            && a.anchor.get("delta_id")==input.anchor.get("delta_id")
+            && m.attachments.iter().any(|t|t.id==a.attachment_id && t.version==a.attachment_version),
+            "PDF annotation target has changed");
+        let comment=if input.comment.is_empty(){a.comment.clone()}else{input.comment};
+        if a.color==input.color && a.comment==comment{return Ok(existing.into());}
+        let update=AnnotationInput{attachment_id:a.attachment_id.clone(),kind:a.kind.clone(),
+            text:a.text.clone(),comment,page:a.page,timestamp_ms:a.timestamp_ms,
+            anchor:a.anchor.clone(),color:input.color};
+        self.update_annotation_in_manifest(m,existing,update,&||true)?;
+        Ok(existing.into())
     }
 
     /// Edit a stable annotation ID; write a new immutable annotation record.
@@ -821,9 +852,12 @@ impl Library {
     }
     fn update_annotation_guarded(&mut self,id:&str,annotation_id:&str,input:AnnotationInput,guard:&dyn Fn()->bool)->Result<()> {
         ensure!(guard(),"reviewed annotation edit revoked");
-        let root = self.unit_path(id)?;
-        let mut m = self.load(id)?;
+        let m = self.load(id)?;
         ensure!(!m.deleted, "unit is deleted");
+        self.update_annotation_in_manifest(m,annotation_id,input,guard)
+    }
+    fn update_annotation_in_manifest(&mut self,mut m:UnitManifest,annotation_id:&str,input:AnnotationInput,guard:&dyn Fn()->bool)->Result<()> {
+        let root = self.unit_path(&m.id)?;
         let av = m
             .attachments
             .iter()

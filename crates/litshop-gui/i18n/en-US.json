@@ -1,4 +1,6 @@
 {
+  "reader-view-back": {"compact":"Previous view","full":"Previous view"},
+  "reader-view-forward": {"compact":"Next view","full":"Next view"},
   "notify.history": { "compact": "Notifications", "full": "Notifications" },
   "notify.clear-all": { "compact": "Clear", "full": "Clear all notifications" },
   "notify.remove": { "compact": "Clear", "full": "Clear this notification" },
