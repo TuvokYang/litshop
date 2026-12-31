@@ -7,6 +7,7 @@ import xml.etree.ElementTree as ET
 
 mode=sys.argv[1]
 failed=sys.argv[2]=="verification_failed"
+stale_target=len(sys.argv)>3 and sys.argv[3]=="stale_target"
 port="verification_failed" if failed else "plan_ready"
 slot="correction_input" if failed else "experiment_plan"
 summary="Actual failed verification" if failed else "Actual frozen plan"
@@ -49,14 +50,19 @@ else:
     assert item["route"]["origin"]["turn"]>0
     answer="TARGET_SIGNAL:"+item["event_id"]
 n=0
-def call(name,args):
+def call(name,args,allowed=True):
     global r,n
     n+=1
     if mode=="native":
         turn=r["params"]["_meta"][CAP]["turnId"]
         emit(dict(id="call-"+str(n),method="_litshop/research/call",params=dict(sessionId=SESSION,turnId=turn,callId="sig-"+str(n),name=name,arguments=args)))
-        result=read();assert result["id"]=="call-"+str(n) and "result" in result
+        result=read();assert result["id"]=="call-"+str(n)
+        if not allowed:
+            assert "error" in result and "result" not in result,result
+            return None
+        assert "result" in result,result
         return result["result"]["value"]
+    assert allowed,"The stale target negative fixture uses Native only"
     text='<tool_call name="'+name+'" id="sig-'+str(n)+'"><arguments>'+html.escape(json.dumps(args),quote=True)+'</arguments></tool_call>'
     chunk(text);reply(r,{"stopReason":"end_turn"})
     if name=="complete":return None
@@ -68,12 +74,16 @@ def call(name,args):
 if source:
     definition=call("load",{"name":"emit_signal"})
     assert definition["tool"]["inputSchema"]["properties"]["output_port"]["enum"]==[port]
-    receipt=call("emit_signal",{"output_port":port,"data":data})
-    assert receipt["committed"] and len(receipt["events"])==2
-    assert len({x["event_id"] for x in receipt["events"]})==2
-    assert len({x["task_id"] for x in receipt["events"]})==2
+    if stale_target:
+        call("emit_signal",{"output_port":port,"data":data},False)
+        answer="STALE_SIGNAL_DENIED"
+    else:
+        receipt=call("emit_signal",{"output_port":port,"data":data})
+        assert receipt["committed"] and len(receipt["events"])==2
+        assert len({x["event_id"] for x in receipt["events"]})==2
+        assert len({x["task_id"] for x in receipt["events"]})==2
 call("load",{"name":"complete"})
-report={"outcome":"completed","report":answer,"checklist":[],"dependencies":[{"id":d,"resolved":True} for d in deps]}
+report={"outcome":"blocked" if stale_target else "completed","report":answer,"checklist":[],"dependencies":[{"id":d,"resolved":True} for d in deps]}
 if mode=="native":
     assert call("complete",report)["report_recorded"]
     chunk(answer);reply(r,{"stopReason":"end_turn"})

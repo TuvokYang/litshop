@@ -6,7 +6,14 @@ export interface LibraryItemSummary {id:string;title:string;revision:string}
 export const metadataFields=['title','creators','date','publication','itemType','doi','url','abstractText','tags','collections'] as const;
 export type MetadataField=typeof metadataFields[number];
 export interface EditableMetadata {title:string;creators:string[];tags:string[];collections:string[];doi?:string;date?:string;publication?:string;itemType?:string;url?:string;abstractText?:string}
-export interface LibraryItemDetail {summary:LibraryItemSummary;creators:string[];doi?:string;date?:string;publication?:string;itemType?:string;attachments:number;notes:number;annotations:number;editable?:EditableMetadata;manifestSha256?:string;verification?:VerificationSummary}
+export const resultFileRoles=['final_report','source','script','dependency_manifest','input','output','evidence'] as const;
+export type ResultFileRole=typeof resultFileRoles[number];
+export interface SealedResearchResultSummary {
+ itemRevision:string;completedTasks:number;invalidatedTasks:number;doneTodos:number;invalidatedTodos:number;pendingTodos:number;runningTodos:number;
+ fileRoles:{role:ResultFileRole;count:number}[];attachedRefs:number;missingRefs:number;detachedRefs:number;referenceVersions:number;remoteWorkspaceSnapshotRecorded:boolean;
+ residentService?:{status:'pending'|'cancelled'|'interrupted'|'failed';attemptCount:string;reservedBeforeFirstLaunch:boolean};
+}
+export interface LibraryItemDetail {summary:LibraryItemSummary;creators:string[];doi?:string;date?:string;publication?:string;itemType?:string;attachments:number;notes:number;annotations:number;editable?:EditableMetadata;manifestSha256?:string;verification?:VerificationSummary;researchResult?:SealedResearchResultSummary}
 export interface LibrarySnapshot {
   viewRevision:number;locale:Locale;mode:'detail'|'list_detail';items:LibraryItemSummary[];
   selectedItemId?:string;detail?:LibraryItemDetail;canSelect:boolean;canSearch:boolean;hasMore:boolean;query?:string;canReviewMetadata:boolean;
@@ -28,6 +35,20 @@ const bool=(x:unknown)=>typeof x==='boolean';
 const uuid=(x:unknown):x is string=>typeof x==='string'&&/^[0-9a-f]{8}-(?:[0-9a-f]{4}-){3}[0-9a-f]{12}$/.test(x)&&x!=='00000000-0000-0000-0000-000000000000';
 const digest=(x:unknown):x is string=>typeof x==='string'&&/^[a-f0-9]{64}$/.test(x);
 export const isItemRevision=(x:unknown):x is string=>typeof x==='string'&&/^[1-9][0-9]{0,19}$/.test(x)&&BigInt(x)<=18446744073709551615n;
+const unsignedDecimal=(x:unknown):x is string=>x==='0'||isItemRevision(x);
+/** Same bounded counts as the native sealed-result projection. No display
+ * identity, file path, hash or claim body can enter this closed DTO. */
+export function validResearchResult(x:unknown,revision:string,attachments:number):x is SealedResearchResultSummary{
+ if(!record(x)||!Object.keys(x).every(k=>['itemRevision','completedTasks','invalidatedTasks','doneTodos','invalidatedTodos','pendingTodos','runningTodos','fileRoles','attachedRefs','missingRefs','detachedRefs','referenceVersions','remoteWorkspaceSnapshotRecorded','residentService'].includes(k))||!isItemRevision(x.itemRevision)||x.itemRevision!==revision||BigInt(x.itemRevision)<=1n||!bool(x.remoteWorkspaceSnapshotRecorded)||!Array.isArray(x.fileRoles)||x.fileRoles.length>7)return false;
+ const r=x as unknown as SealedResearchResultSummary,n=[r.completedTasks,r.invalidatedTasks,r.doneTodos,r.invalidatedTodos,r.pendingTodos,r.runningTodos,r.attachedRefs,r.missingRefs,r.detachedRefs,r.referenceVersions];
+ if(n.some(v=>!uint(v)||v>16384)||r.completedTasks===0||r.completedTasks+r.invalidatedTasks+(r.residentService?1:0)>4096||r.doneTodos+r.invalidatedTodos+r.pendingTodos+r.runningTodos>16384||((r.pendingTodos>0||r.runningTodos>0)&&r.invalidatedTasks===0))return false;
+ const refs=r.attachedRefs+r.missingRefs+r.detachedRefs;if(refs>4096||r.referenceVersions<refs||(refs===0&&r.referenceVersions!==0))return false;
+ let last=-1,files=0,finalReport=0;for(const f of r.fileRoles){if(!record(f)||Object.keys(f).some(k=>!['role','count'].includes(k))||!uint(f.count)||f.count<1||f.count>128)return false;const index=resultFileRoles.indexOf(f.role);if(index<=last)return false;last=index;files+=f.count;if(f.role==='final_report')finalReport=f.count;}
+ if(!uint(attachments)||files!==attachments||files>128||finalReport!==1)return false;
+ const service=r.residentService;
+ if(service!==undefined){if(!record(service)||Object.keys(service).some(k=>!['status','attemptCount','reservedBeforeFirstLaunch'].includes(k))||!['pending','cancelled','interrupted','failed'].includes(service.status)||!unsignedDecimal(service.attemptCount)||!bool(service.reservedBeforeFirstLaunch)||service.reservedBeforeFirstLaunch&&(service.status!=='pending'||service.attemptCount!=='0')||(['interrupted','failed'].includes(service.status)&&service.attemptCount==='0'))return false;}
+ return true;
+}
 const summary=(x:unknown):x is LibraryItemSummary=>record(x)&&Object.keys(x).every(k=>['id','title','revision'].includes(k))&&uuid(x.id)&&text(x.title,8192)&&isItemRevision(x.revision);
 const list=(x:unknown):x is string[]=>array(x,256,y=>text(y,8192));
 const scalarKeys=['doi','date','publication','itemType'] as const;
@@ -35,9 +56,10 @@ const editable=(x:unknown):x is EditableMetadata=>record(x)&&Object.keys(x).ever
 const sameStrings=(a:string[],b:string[])=>a.length===b.length&&a.every((s,i)=>s===b[i]);
 const sameSummary=(a:LibraryItemSummary,b:LibraryItemSummary)=>a.id===b.id&&a.revision===b.revision&&a.title===b.title;
 function detail(x:unknown):x is LibraryItemDetail{
- if(!record(x)||!Object.keys(x).every(k=>['summary','creators',...scalarKeys,'attachments','notes','annotations','editable','manifestSha256','verification'].includes(k))||!summary(x.summary)||!list(x.creators)||!scalarKeys.every(k=>optional(x[k],y=>text(y)))||!uint(x.attachments)||!uint(x.notes)||!uint(x.annotations)||!optional(x.editable,editable)||!optional(x.manifestSha256,digest))return false;
+ if(!record(x)||!Object.keys(x).every(k=>['summary','creators',...scalarKeys,'attachments','notes','annotations','editable','manifestSha256','verification','researchResult'].includes(k))||!summary(x.summary)||!list(x.creators)||!scalarKeys.every(k=>optional(x[k],y=>text(y)))||!uint(x.attachments)||!uint(x.notes)||!uint(x.annotations)||!optional(x.editable,editable)||!optional(x.manifestSha256,digest))return false;
  const d=x as unknown as LibraryItemDetail;
  if(d.verification!==undefined&&!validVerification(d.verification,d.summary.revision,true))return false;
+ if(d.researchResult!==undefined&&(!validResearchResult(d.researchResult,d.summary.revision,d.attachments)||d.itemType!=='researchResult'||d.editable!==undefined||d.manifestSha256!==undefined||d.notes!==0||d.annotations!==0||d.verification!==undefined))return false;
  return !d.editable||(digest(d.manifestSha256)&&d.editable.title===d.summary.title&&sameStrings(d.editable.creators,d.creators)&&scalarKeys.every(k=>d.editable![k]===d[k]));
 }
 const isLocale=(x:unknown)=>x==='zh-CN'||x==='en-US';
@@ -56,6 +78,23 @@ export function decodeLibraryHostMessage(value:unknown):LibraryHostMessage|undef
  if(typed.canReviewMetadata&&(!typed.detail?.editable||!digest(typed.detail.manifestSha256)))return undefined;
  const bytes=new TextEncoder().encode(JSON.stringify(typed)).length;if(bytes>512*1024)return undefined;
  return {version:1,type:'library.snapshot',snapshot:typed};
+}
+/** Human-readable sealed metadata only. Publication state does not prove
+ * current source availability, payload integrity or scientific assessment. */
+export function researchResultRows(r:SealedResearchResultSummary,locale:Locale):{label:string;value:string}[]{
+ const t=(zh:string,en:string)=>locale==='zh-CN'?zh:en;
+ const roles:Record<ResultFileRole,string>={final_report:t('最终报告','Final report'),source:t('源文件','Source'),script:t('脚本','Script'),dependency_manifest:t('依赖清单','Dependencies'),input:t('输入','Input'),output:t('输出','Output'),evidence:t('证据','Evidence')};
+ const rows=[{label:t('普通任务','Ordinary tasks'),value:t('完成 ','Completed ')+r.completedTasks+' · '+t('失效 ','Invalidated ')+r.invalidatedTasks}];
+ const service=r.residentService;if(service){
+  const status=service.reservedBeforeFirstLaunch?t('已预留，未启动','Reserved, not started'):({pending:t('待启动','Pending'),cancelled:t('已取消','Cancelled'),interrupted:t('已中断','Interrupted'),failed:t('失败','Failed')})[service.status];
+  rows.push({label:t('常驻校验器','Resident verifier'),value:status+' · '+t('执行尝试 ','Attempts ')+service.attemptCount+'\n'+t('保留服务状态，不计普通成果完成，不代表科学验证通过。','Retained service state; not a completed ordinary deliverable or scientific validation.')});
+ }
+ rows.push({label:t('事项','Checklist'),value:[t('完成 ','Done ')+r.doneTodos,t('失效 ','Invalidated ')+r.invalidatedTodos,...(r.pendingTodos?[t('待处理 ','Pending ')+r.pendingTodos]:[]),...(r.runningTodos?[t('未结束运行记录 ','Unfinished running records ')+r.runningTodos]:[])].join(' · ')});
+ rows.push({label:t('关联文献','References'),value:[t('关联 ','Attached ')+r.attachedRefs,t('失联 ','Missing ')+r.missingRefs,t('脱离 ','Detached ')+r.detachedRefs,t('历史版本 ','Historical versions ')+r.referenceVersions].join(' · ')});
+ rows.push({label:t('工作区','Workspace'),value:t('仅封存选定文件；其他工作区状态未知。','Only selected files were archived; remaining workspace state is unknown.')});
+ rows.push({label:t('文件角色','File roles'),value:r.fileRoles.map(f=>roles[f.role]+' '+f.count).join(' · ')});
+ rows.push({label:t('远程快照','Remote snapshot'),value:r.remoteWorkspaceSnapshotRecorded?t('归档记录有快照指针，不表示当前可用。','A snapshot pointer was recorded; current availability is unknown.'):t('未记录远程快照指针。','No remote snapshot pointer recorded.')});
+ return rows;
 }
 export type MetadataValue=string|string[];
 function values(d:LibraryItemDetail,field:MetadataField):MetadataValue|undefined{

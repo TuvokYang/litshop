@@ -360,7 +360,8 @@ impl ReadScope {
                     } else {
                         (None, String::new())
                     };
-                    let verification=litshop_research::research_evidence_view::library_verification(&self.reader,&m).ok().flatten().map(|v|crate::evidence_wire::verification(v,m.revision));
+                    let research_result=crate::result_wire::project(&m).map_err(|_|RpcError::new(-32004,"Sealed research result could not be verified"))?;
+                    let verification=if research_result.is_some(){None}else{litshop_research::research_evidence_view::library_verification(&self.reader,&m).ok().flatten().map(|v|crate::evidence_wire::verification(v,m.revision))};
                     let summary = bounded_summary(litshop_core::ItemSummary {
                         id: m.id,
                         title: m.title,
@@ -380,7 +381,7 @@ impl ReadScope {
                     {
                         return Err(size_error());
                     }
-                    Ok(Reply::ItemDetail(ItemDetail {
+                    let detail=ItemDetail {
                         summary: Some(summary),
                         creators: metadata.creators,
                         doi: opt(metadata.doi),
@@ -393,7 +394,10 @@ impl ReadScope {
                         editable,
                         manifest_sha256,
                         verification,
-                    }))
+                        research_result,
+                    };
+                    if !crate::result_wire::valid_detail(&detail){return Err(size_error())}
+                    Ok(Reply::ItemDetail(detail))
                 })
             }
             Method::ListResearch(p) => {

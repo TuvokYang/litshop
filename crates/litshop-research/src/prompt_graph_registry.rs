@@ -392,6 +392,14 @@ impl PromptGraphRegistry{
             ensure!(b.dependencies.contains(&a.id),"Signal target dependency changed");
             let schema=src.contract.outputs.iter().find(|p|p.id==route.output_port).context("SignalPort missing")?.schema.clone();
             let target_receipt=target.durable_receipt().context("Missing target graph receipt")?;
+            // The source's immutable attempt does not acquire a new route
+            // when a pending recipient is explicitly repinned. An unpinned
+            // recipient can still review the exact old routed graph; an
+            // already pinned recipient cannot, so do not create an orphan
+            // handoff that would also prevent any subsequent repin.
+            if store.task_graph_pin(target_task)?.as_ref().is_some_and(|pin|pin.project_id!=snapshot.id||pin.project_generation!=snapshot.generation||&pin.graph!=target_receipt){
+                return Err(litshop_plugins::acp::native_research_denied());
+            }
             let receipt=SignalRouteReceipt{project_id:snapshot.id.clone(),project_generation:snapshot.generation,graph_revision:frozen.revision,graph_digest:frozen.graph_digest.clone(),source_task:source_task.into(),source_attempt:source_attempt.into(),output_port:output_port.into(),schema,target_task:target_task.into(),input_slot:input_slot.into(),source_config_digest:frozen.task_config_digest.clone(),target_config_digest:target_receipt.task_config_digest.clone()};
             receipt.validate_source_agent(agent)?;
             if b.status==TaskStatus::Running{let actual=board.timelines.get(target_task).and_then(|t|t.last_agent.as_ref()).context("Target attempt not admitted")?;receipt.validate_target_agent(actual)?;}
@@ -475,6 +483,16 @@ impl AuthorizedSignalRoute{pub fn receipt(&self)->&SignalRouteReceipt{&self.rece
         assert!(before.prompt_fragment()?.contains("original executor rule")&&!before.prompt_fragment()?.contains("new executor rule"));
         assert!(after.prompt_fragment()?.contains("new executor rule"));
         assert!(seal.receipt().validate_target_config(before.durable_receipt().unwrap()).is_ok());assert!(seal.receipt().validate_target_config(after.durable_receipt().unwrap()).is_err());
+        // Explicit saved pin matching the source is eligible, as was the
+        // unpinned old target above. Repinning to graph2 before enqueue
+        // refuses a stale source route without replacing the frozen graph.
+        use crate::study_scheduler::GraphPinRequest;
+        let request=|s:&StudyStore|->Result<GraphPinRequest>{Ok(GraphPinRequest{task_id:target.clone(),expected_task_revision:task(&s.snapshot()?,Uuid::parse_str(&target)?)?.revision})};
+        let pins=store.review_graph_pins(&project,&snapshot,1,vec![request(&store)?],&guard,&||true)?;store.apply_graph_pins(&project,pins,true,&guard,&||true)?;
+        assert_eq!(PromptGraphRegistry::authorize_signal(&project,&snapshot,&store,&source,&claim.run_id,"plan_ready",&target,"experiment_plan",&||true)?.receipt(),seal.receipt());
+        let pins=store.review_graph_pins(&project,&snapshot,2,vec![request(&store)?],&guard,&||true)?;store.apply_graph_pins(&project,pins,true,&guard,&||true)?;
+        let denied=PromptGraphRegistry::authorize_signal(&project,&snapshot,&store,&source,&claim.run_id,"plan_ready",&target,"experiment_plan",&||true).err().context("Stale saved target pin was accepted")?;
+        assert!(litshop_plugins::acp::is_definite_precommit_denial(&denied));assert!(PromptGraphRegistry::authorize_signal_fanout(&project,&snapshot,&store,&source,&claim.run_id,"plan_ready",&||true).is_err());
         let receipt=seal.into_receipt();drop(store);let store=StudyStore::open(&control)?;assert_eq!(PromptGraphRegistry::latest_revision(&project,&snapshot)?,2);
         // Reopening after interruption cannot authorize an expired source
         // attempt; nevertheless immutable graph revisions remain readable.

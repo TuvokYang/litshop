@@ -34,6 +34,14 @@ impl SessionLoop {
             scope.project_id.as_deref()==Some(task.project_id.as_str())&&scope.project_revision==Some(task.project_revision)
             &&scope.task_id.as_deref()==Some(task.task_id.as_str())&&scope.task_attempt_id.as_deref()==Some(task.run_id.as_str()))
     }
+    /// Independent compaction may only observe a real independently launched
+    /// actor. Merely filing an unrelated transcript with the empty scope
+    /// cannot manufacture the workspace identity of a reviewed launch.
+    pub(super) fn reviewed_independent_idle(&self,chat:&str)->bool{
+        self.independent_workspace_id.as_deref()==Some(chat)&&self.task_attempt.is_none()
+            &&self.permits_new_attempt()&&!self.awaiting_worker&&self.provider.is_none()
+            &&self.review.is_none()&&self.disclosure.is_none()
+    }
     pub(super) fn enabled(&self)->bool{self.catalog.is_some()}
     pub(super) fn authorized(&self)->bool{self.live.as_ref().is_none_or(|g|g())}
     // Snapshot the existing host authority only; an observer must call it
@@ -236,5 +244,22 @@ impl Drop for XmlExecution{
             if s.logical.machine.as_ref().is_some_and(|m|m.phase()==LoopPhase::Stopping){let _=s.logical.apply(LoopEvent::StopAcknowledged{uncertain:true});}
             s.publish_logical();
         }
+    }
+}
+
+
+#[cfg(test)]
+mod independent_compaction_scope_tests{
+    use super::*;
+    #[test]
+    fn independent_idle_requires_exact_launch_marker_and_no_local_effect(){
+        let chat=uuid::Uuid::new_v4().to_string();let other=uuid::Uuid::new_v4().to_string();
+        let generic=SessionLoop::new(None,None,None,None,None);
+        assert!(!generic.reviewed_independent_idle(&chat));
+        let mut actual=SessionLoop::new(Some((BTreeSet::from(["load".into()]),false)),None,None,Some(chat.clone()),Some(Arc::new(||true)));
+        assert!(actual.reviewed_independent_idle(&chat));
+        assert!(!actual.reviewed_independent_idle(&other));
+        actual.awaiting_worker=true;
+        assert!(!actual.reviewed_independent_idle(&chat));
     }
 }

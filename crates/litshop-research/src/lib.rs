@@ -4,6 +4,7 @@ pub mod tool_runtime;
 pub mod tool_registry;
 pub mod lazy_capabilities;
 pub mod lazy_transport;
+pub mod independent_compaction_owner;
 mod lazy_mcp_catalog;
 pub mod study_project;
 pub mod role_workspace_guidance;

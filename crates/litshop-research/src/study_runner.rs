@@ -2189,18 +2189,25 @@ mod tests {
     #[cfg(unix)]
     #[test]
     #[ignore="requires isolated TMPDIR/XDG_CONFIG_HOME and Python real local native/XML ACP peers"]
-    fn actual_frozen_signal_native_xml_fanout_and_exact_recipient_graph()->Result<()>{
+    fn actual_frozen_signal_native_xml_fanout_and_exact_recipient_graph()->Result<()>{actual_frozen_signal_cases(false)}
+    #[cfg(unix)]
+    #[test]
+    #[ignore="requires isolated TMPDIR/XDG_CONFIG_HOME and Python actual local ACP stale repin peer"]
+    fn actual_signal_fanout_refuses_explicitly_repinned_pending_recipient_before_enqueue()->Result<()>{actual_frozen_signal_cases(true)}
+    #[cfg(unix)]
+    fn actual_frozen_signal_cases(stale_target:bool)->Result<()>{
         use crate::prompt_framework::{PromptGraphRegistry,TaskContract,TaskLink,TaskSlot,SignalPort,SignalSchema,SignalKind};
         use crate::study_scheduler::{TaskAgentChoice,HandoffState,SignalProtocol};
         use litshop_core::Library;
         use litshop_plugins::agent_profiles::{AgentRegistry,ResearchTransport};
-        for (mode,failed) in [("native",false),("xml",true)]{
+        let cases=if stale_target{vec![("native",false)]}else{vec![("native",false),("xml",true)]};
+        for (mode,failed) in cases{
             let source_role=if failed{StudyAgentRole::Verifier}else{StudyAgentRole::Researcher};
             let output_port=if failed{"verification_failed"}else{"plan_ready"};let input_slot=if failed{"correction_input"}else{"experiment_plan"};
             let tmp=tempfile::tempdir()?;let library=tmp.path().join("library");let _lib=Library::open(&library)?;
             let project=StudyProject::create(&tmp.path().join("projects"),&library,"Signal fixture","")?;
             let mut profile=executable_fixture(tmp.path(),include_bytes!("../tests/fixtures/owned_signal_agent.py"));
-            profile.args=vec![mode.into(),output_port.into()];profile.research_transport=if mode=="native"{ResearchTransport::Native}else{ResearchTransport::Xml};
+            profile.args=vec![mode.into(),output_port.into()];if stale_target{profile.args.push("stale_target".into());}profile.research_transport=if mode=="native"{ResearchTransport::Native}else{ResearchTransport::Xml};
             let registry_path=tmp.path().join("profiles.json");let mut registry=AgentRegistry::default();registry.insert(profile)?;registry.save(&registry_path)?;
             let profile=AgentRegistry::load(&registry_path)?.profiles[0].clone();
             let mut p=project.snapshot()?;
@@ -2228,6 +2235,18 @@ mod tests {
             let graph=PromptGraphRegistry::prepare(&project,&p,&runner.state().store,&coord.id,contracts,links.clone(),&guard)?;
             let graph=PromptGraphRegistry::commit(&project,&p,&runner.state().store,graph,true,&guard,&||true)?;
             assert_eq!(graph.revision,1);
+            let repin=if stale_target{
+                use crate::study_scheduler::GraphPinRequest;
+                // Begin with exact same-graph source and recipients. Prepare
+                // another immutable graph without changing any Running prompt.
+                let requests=[&source,&target_a,&target_b].into_iter().map(|id|GraphPinRequest{task_id:id.clone(),expected_task_revision:task(&runner,id).revision}).collect();
+                let pins=runner.review_graph_pins(&project,&p,graph.revision,requests)?;
+                assert_eq!(runner.apply_graph_pins(&project,pins,true)?.len(),3);
+                let mut next_contracts=vec![contract(&runner,&source,&src_role,true)?,contract(&runner,&target_a,&dst_role,false)?,contract(&runner,&target_b,&dst_role,false)?];
+                next_contracts[1].coordinator_rules.push("New exact recipient graph".into());
+                let next=PromptGraphRegistry::prepare(&project,&p,&runner.state().store,&coord.id,next_contracts,links.clone(),&guard)?;
+                let next=PromptGraphRegistry::commit(&project,&p,&runner.state().store,next,true,&guard,&||true)?;assert_eq!(next.revision,2);Some(next.revision)
+            }else{None};
             let launch=|runner:&StudyRunner,id:&str,role:&StudyAgentBinding|->Result<StudyAttemptReview>{
                 let binding=PromptGraphRegistry::load_task(&project,&p,&runner.state().store,graph.revision,id,&guard)?;
                 runner.review_pending_handoffs(runner.review(id,profile.review()?)?.with_agent_role(project.clone(),role.clone(),registry_path.clone())?
@@ -2237,6 +2256,29 @@ mod tests {
             let review=launch(&runner,&source,&src_role)?;
             assert!(review.signal_definition().is_some());
             let run=runner.approve_with_lifecycle(review,None,true,factory)?;
+            if let Some(revision)=repin{
+                use crate::study_scheduler::GraphPinRequest;
+                // The actual initial ACP turn is admitted. poll_signals is
+                // processed before poll_one; hold the sole scheduler here
+                // until the explicit recipient repin commits, avoiding a
+                // timing-dependent synthetic sleep or a fabricated invocation.
+                poll_until(&mut runner,|r|r.state().active.get(&run).is_some_and(|a|matches!(a.phase,Phase::Waiting{..})));
+                assert_eq!(task(&runner,&source).status,TaskStatus::Running);
+                let req=GraphPinRequest{task_id:target_a.clone(),expected_task_revision:task(&runner,&target_a).revision};
+                let pins=runner.review_graph_pins(&project,&p,revision,vec![req])?;
+                let saved=runner.apply_graph_pins(&project,pins,true)?;assert_eq!(saved.len(),1);assert_eq!(saved[0].pin.graph.revision,revision);
+                assert_eq!(runner.native_saved_task_graph_pin(&source)?.unwrap().graph.revision,graph.revision);
+                assert_eq!(runner.native_saved_task_graph_pin(&target_b)?.unwrap().graph.revision,graph.revision);
+                poll_until(&mut runner,|r|r.active_count()==0);
+                assert_eq!(task(&runner,&source).status,TaskStatus::Failed,"Peer must report its actual blocked signal, not successful delivery");
+                // The real native peer asserts the JSON-RPC response is a
+                // definite error and records a blocked lifecycle result.
+                let events=runner.state().store.history(0,128)?;
+                assert!(events.iter().any(|e|e.task_id.as_deref()==Some(source.as_str())&&e.kind=="lifecycle"&&e.payload.to_string().contains("STALE_SIGNAL_DENIED")),"No actual peer denial report");
+                for id in [&source,&target_a,&target_b]{assert!(runner.handoff_history(&project,&p,id,0,32,&||true)?.records.is_empty(),"Stale fanout must not commit even the unchanged recipient");}
+                assert_eq!(task(&runner,&target_a).status,TaskStatus::Pending);assert_eq!(task(&runner,&target_b).status,TaskStatus::Pending);
+                continue;
+            }
             poll_until(&mut runner,|r|r.active_count()==0);
             let done=task(&runner,&source);assert_eq!(done.status,TaskStatus::Succeeded,"{mode}: {:?}",done.last_output);
             let outgoing=runner.handoff_history(&project,&p,&source,0,32,&||true)?;

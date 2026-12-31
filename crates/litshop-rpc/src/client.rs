@@ -456,8 +456,10 @@ impl Client {
         }
     }
     pub fn get(&mut self, p: GetItem) -> Result<ItemDetail> {
+        let expected=p.id.clone();
         match self.request(Method::GetItem(p))? {
-            Reply::ItemDetail(v) if v.verification.as_ref().is_none_or(|r|v.summary.as_ref().is_some_and(|s|crate::evidence_wire::valid_verification(r,s.revision,true))) => Ok(v),
+            Reply::ItemDetail(v) if v.summary.as_ref().is_some_and(|s|s.id==expected)&&crate::result_wire::valid_detail(&v)
+                &&v.verification.as_ref().is_none_or(|r|v.summary.as_ref().is_some_and(|s|crate::evidence_wire::valid_verification(r,s.revision,true))) => Ok(v),
             _ => self.unexpected(),
         }
     }

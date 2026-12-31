@@ -127,6 +127,41 @@ message ItemDetail {
   EditableMetadata editable = 10;
   string manifest_sha256 = 11;
   LiteratureVerificationSummary verification = 12; // exact current persisted library record only
+  ResearchResultSummary research_result = 13; // only a fully validated sealed research result
+}
+// Immutable archive facts at publication, not a live workspace inventory,
+// scientific assessment, or restoration capability. No UUID/path/hash/body.
+enum ResearchResultFileRole {
+  RESEARCH_RESULT_FILE_ROLE_UNSPECIFIED = 0;
+  RESEARCH_RESULT_FILE_ROLE_FINAL_REPORT = 1;
+  RESEARCH_RESULT_FILE_ROLE_SOURCE = 2;
+  RESEARCH_RESULT_FILE_ROLE_SCRIPT = 3;
+  RESEARCH_RESULT_FILE_ROLE_DEPENDENCY_MANIFEST = 4;
+  RESEARCH_RESULT_FILE_ROLE_INPUT = 5;
+  RESEARCH_RESULT_FILE_ROLE_OUTPUT = 6;
+  RESEARCH_RESULT_FILE_ROLE_EVIDENCE = 7;
+}
+message ResearchResultFileCount { ResearchResultFileRole role = 1; uint32 count = 2; }
+message ResearchResultResidentSummary {
+  ResearchTaskStatus status = 1; // Pending, Cancelled, Interrupted or Failed; not scientific success
+  uint64 attempt_count = 2;
+  bool reserved_before_first_launch = 3; // no reviewed assignment existed at publication
+}
+message ResearchResultSummary {
+  uint64 item_revision = 1;
+  uint32 completed_tasks = 2; // ordinary only
+  uint32 invalidated_tasks = 3;
+  uint32 done_todos = 4;
+  uint32 invalidated_todos = 5;
+  uint32 pending_todos = 6; // retained history on invalidated tasks
+  uint32 running_todos = 7;
+  repeated ResearchResultFileCount file_roles = 8; // exact selected attachments, sorted, nonzero
+  uint32 attached_refs = 9; // latest status at publication, not current local availability
+  uint32 missing_refs = 10;
+  uint32 detached_refs = 11;
+  uint32 reference_versions = 12;
+  bool remote_workspace_snapshot_recorded = 13; // pointer recorded, not currently available/verified
+  ResearchResultResidentSummary resident_service = 14;
 }
 // Exact revision-bound desktop cells. These are read-only display metadata,
 // not editable manifests, attachment paths, full text or writer grants.
