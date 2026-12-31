@@ -3913,8 +3913,8 @@
     "full": "浏览文件/目录"
   },
   "package-path-cancel": {
-    "compact": "关闭",
-    "full": "关闭"
+    "compact": "取消",
+    "full": "取消"
   },
   "palette-excerpt": {
     "compact": "摘录",
@@ -9013,6 +9013,10 @@
   "package.dialog.attachments": {
     "compact": "附件",
     "full": "已提交附件"
+  },
+  "package.dialog.background": {
+    "compact": "后台",
+    "full": "后台导入"
   },
   "package.dialog.running": {
     "compact": "处理",

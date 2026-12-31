@@ -13,7 +13,7 @@ use litshop_core::{
     LibraryTransferReview,
 };
 /// Compact chooser; existing libraries get a separate merge review.
-pub(super) const LOCATION_CHOOSER_HEIGHT: f32 = 176.;
+pub(super) const LOCATION_CHOOSER_HEIGHT: f32 = 166.;
 pub(super) const LOCATION_REVIEW_HEIGHT: f32 = 440.;
 pub struct Profiles {
     pub show: bool,
@@ -753,7 +753,7 @@ impl Workbench {
                     .child(
                         ds::action(
                             "library-transfer-browse",
-                            "folder",
+                            "folder-open",
                             crate::i18n::action("library.transfer.browse"),
                             false,
                         )

@@ -57,6 +57,8 @@ mod tag_facets_ui;
 mod operation_dialog;
 mod design_system;
 mod window_chrome;
+#[cfg(windows)]
+mod windows_identity;
 mod owned_dialog;
 mod i18n;
 
@@ -2072,9 +2074,9 @@ impl Workbench {
     fn import_package(&mut self, path: PathBuf, cx: &mut Context<Self>) -> Result<()> {
         self.start_job(
             crate::i18n::text("package.dialog.import-working"),
-            false,
-            move |lib, _| {
-                let id = lib.import_lit(&path)?;
+            true,
+            move |lib, control| {
+                let id = lib.import_lit_with_cancel(&path, || control.check())?;
                 Ok(jobs::Outcome::select(crate::i18n::text("status.imported-lit"), id))
             },
             cx,
@@ -2439,9 +2441,7 @@ impl Workbench {
         // Linux/macOS retain their native OS title bars. The navigation rail
         // sits entirely below the dedicated brand/menu/caption row.
         let header = div()
-            .h(crate::window_chrome::header_height(window))
-            .pt(crate::window_chrome::header_inset(window))
-            .pr(crate::window_chrome::header_inset(window))
+            .h(crate::window_chrome::header_height())
             .w_full()
             .flex_shrink_0()
             .flex()
@@ -3091,6 +3091,7 @@ impl Render for Workbench {
                         .child(design_system::icon("library",ACCENT,13.))
                         .child(format!("{} · {}",self.root.file_name().and_then(|n|n.to_str()).unwrap_or(crate::i18n::text("footer.library")),self.visible_unit_count_label())))
                     .child(div().flex_1().min_w_0())
+                    .children(self.background_import_button(cx))
                     .children(self.operation_review_button(cx))
                     .children(self.index_status.as_ref().map(|s|div().text_color(rgb(if s.complete&&s.source_coverage_complete{ACCENT}else{design_system::WARN})).child(if s.complete&&s.source_coverage_complete{crate::i18n::text("footer.index-ready")}else if s.pending>0{crate::i18n::text("footer.indexing")}else{crate::i18n::text("footer.coverage-incomplete")}))),
             );
@@ -3099,6 +3100,10 @@ impl Render for Workbench {
 }
 
 fn main() -> ExitCode {
+    #[cfg(windows)]
+    if let Err(hr) = windows_identity::establish() {
+        gpui::write_windows_startup_diagnostic("app-identity", &anyhow!("HRESULT 0x{:08X}", hr as u32));
+    }
     if let Some(code)=file_picker::maybe_run_helper(){return code;}
     let argument = i18n::startup(env::args_os().skip(1));
     let (root_result, startup) = match argument {

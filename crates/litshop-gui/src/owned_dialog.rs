@@ -15,6 +15,7 @@ use std::collections::{HashMap, HashSet};
 #[derive(Clone)]
 pub(crate) struct DialogSpec {
     title: SharedString,
+    icon: &'static str,
     width: f32,
     height: f32,
     min_width: f32,
@@ -24,11 +25,16 @@ impl DialogSpec {
     pub(crate) fn new(title: impl Into<SharedString>, width: f32, height: f32) -> Self {
         Self {
             title: title.into(),
+            icon: "app-mark",
             width,
             height,
             min_width: width.min(440.),
             min_height: height.min(320.),
         }
+    }
+    pub(crate) fn icon(mut self, icon: &'static str) -> Self {
+        self.icon = icon;
+        self
     }
     pub(crate) fn min_size(mut self, width: f32, height: f32) -> Self {
         self.min_width = width;
@@ -340,6 +346,7 @@ pub(crate) fn prepare_child_close(window: &Window, cx: &mut App) -> bool {
 struct Frame<D: Render + 'static> {
     binding: Binding,
     title: SharedString,
+    icon: &'static str,
     body: Entity<D>,
 }
 impl<D: Render + 'static> Render for Frame<D> {
@@ -352,9 +359,10 @@ impl<D: Render + 'static> Render for Frame<D> {
             .size_full()
             .flex()
             .flex_col()
-            .child(crate::window_chrome::standalone_header(
+            .child(crate::window_chrome::standalone_header_with_icon(
                 window,
                 self.title.clone(),
+                self.icon,
                 false,
                 false,
             ))
@@ -437,6 +445,7 @@ pub(crate) fn open<T: 'static, D: Render + 'static>(
     };
     let display = parent.display(cx).map(|d| d.id());
     let title = spec.title.clone();
+    let icon = spec.icon;
     let bounds = Bounds::centered(display, size(px(spec.width), px(spec.height)), cx);
     let child_result = cx.open_window(
         WindowOptions {
@@ -459,6 +468,7 @@ pub(crate) fn open<T: 'static, D: Render + 'static>(
             let frame = cx.new(|_| Frame {
                 binding,
                 title,
+                icon,
                 body,
             });
             cx.new(|cx| Root::new(frame, window, cx))
