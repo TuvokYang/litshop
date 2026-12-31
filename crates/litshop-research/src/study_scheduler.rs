@@ -1863,6 +1863,11 @@ impl StudyStore {
         max_active: usize,
         allowed: &BTreeMap<String, u64>,
     ) -> Result<Vec<StudyClaim>> {
+        self.claim_ready_guarded(max_active,allowed,&||true)
+    }
+    /// Same exact normal scheduler claim; group native approval may supply
+    /// a live owner/Coordinator scope guard checked inside durable commit.
+    pub(crate) fn claim_ready_guarded(&mut self,max_active:usize,allowed:&BTreeMap<String,u64>,guard:&dyn Fn()->bool)->Result<Vec<StudyClaim>>{
         self.healthy()?;
         ensure!(
             max_active > 0
@@ -1913,7 +1918,7 @@ impl StudyStore {
                 _ => None,
             })
             .collect();
-        self.append(actions)?;
+        self.append_guarded(actions,guard)?;
         Ok(identifiers
             .into_iter()
             .map(|(id, run_id)| {

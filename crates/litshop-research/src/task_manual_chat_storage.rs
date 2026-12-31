@@ -132,6 +132,15 @@ impl ManualCatalog {
             params![&source.project_id,source.project_generation,&source.task_id,source.task_revision],|r|r.get(0)).optional()?;
         id.map(|id|self.get(&id)).transpose()
     }
+    /// Indexed, generation-bound lookup; never search only one page of older
+    /// incarnations or select another generation's similarly numbered task.
+    pub(crate) fn current(&self,generation:u64,task:&str,revision:u64)->Result<Option<ManualChatHeader>>{
+        uuid(task)?;ensure!(generation>0&&revision>0,"Invalid manual source revision");
+        let id:Option<String>=self.inner.db.query_row(
+            "SELECT id FROM manual_source WHERE project_id=?1 AND project_generation=?2 AND task_id=?3 AND task_revision=?4",
+            params![&self.project_id,generation,task,revision],|r|r.get(0)).optional()?;
+        id.map(|id|self.get(&id)).transpose()
+    }
     pub(crate) fn list(&self,task:&str,after:u64,limit:usize)->Result<Vec<ManualChatHeader>>{
         uuid(task)?;ensure!((1..=128).contains(&limit),"Invalid manual history page");
         let mut statement=self.inner.db.prepare("SELECT id FROM manual_source WHERE task_id=?1 ORDER BY task_revision,project_generation,id LIMIT ?2 OFFSET ?3")?;

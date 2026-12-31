@@ -521,6 +521,7 @@ impl SchedulerUi {
         self.refresh_owner_inputs()?;
         self.refresh_handoff_history(None)
     }
+    pub(super) fn notification_error(&self)->Option<&str>{self.error.as_deref()}
     fn report(&mut self, result: Result<()>) {
         self.error = result.err().map(|e| format!("{e:#}"));
     }
@@ -777,6 +778,19 @@ fn handoff_counterpart<'a>(item:&'a HandoffHistoryItem,participant:&str)->Option
     let (source,target)=(&item.record.submission.source,&item.record.submission.target);
     if identity(source)==identity(target){return None;}
     match item.direction{HandoffDirection::Incoming if identity(target)==participant=>Some(source),HandoffDirection::Outgoing if identity(source)==participant=>Some(target),_=>None}
+}
+fn handoff_task_current(endpoint:&HandoffEndpoint,record:&litshop_research::study_scheduler::HandoffRecord,task:&StudyTask,timeline:Option<&litshop_research::study_scheduler::TaskTimeline>)->bool{
+    let HandoffEndpoint::Task{task_id,revision,attempt_id}=endpoint else{return false};
+    if task_id!=&task.id||task.revision<*revision{return false}
+    let last=timeline.and_then(|t|t.last_run.as_deref());
+    if let Some(attempt)=attempt_id{return last==Some(attempt.as_str())}
+    // A pending recipient becomes a concrete run only through the same
+    // journal's exact claim, never through whichever run happens to be latest.
+    let claim=match &record.state{HandoffState::ApiClaimed{claim}|HandoffState::ApiAdmitted{claim,..}|HandoffState::ApiUncertain{claim}=>Some(claim),_=>None};
+    if let Some(claim)=claim.filter(|c|c.recipient.task_id==*task_id&&c.recipient.pending_revision==*revision){
+        return task.revision>=claim.recipient.task_revision&&last==Some(claim.recipient.attempt_id.as_str())
+    }
+    task.revision==*revision&&task.status==TaskStatus::Pending&&task.active_run.is_none()
 }
 fn handoff_status(state:&HandoffState)->&'static str{match state{
     HandoffState::Queued|HandoffState::Offered{..}|HandoffState::RetryPending=>"study.handoff.pending",
@@ -1267,7 +1281,12 @@ impl AgentWindow {
     }
     pub(super) fn render_scheduler_board(&self,window:&Window,cx: &mut Context<Self>) -> Div {
         let state = &self.scheduler_ui;
-        if state.native_owner.main_selected{return self.render_native_coordinator(window,cx)}
+        if state.native_owner.main_selected{
+            return div().flex_1().min_h_0().min_w_0().flex().flex_col().items_center().px_3()
+                .child(div().relative().w_full().max_w(px(CHAT_COLUMN_WIDTH)).flex_1().min_w_0().min_h_0().flex().flex_col()
+                    .child(self.study_column.observe(cx)).child(self.render_native_coordinator(window,cx))
+                    .children((!self.embedded).then_some(state.error.as_ref()).flatten().map(|error|div().text_sm().text_color(rgb(ds::DANGER)).child(full_text(error)))))
+        }
         let header = div()
             .h(px(42.)).flex_shrink_0().px_1().flex().items_center().gap_2().border_b_1().border_color(rgb(ds::LINE))
             .child(div().min_w_0().truncate().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).child(state.selected_task().map(|t|approval_visible(&t.title)).unwrap_or_else(||approval_visible(&state.project_name))))
@@ -1328,7 +1347,7 @@ impl AgentWindow {
             .child(self.study_column.observe(cx))
             .child(header)
             .child(body)
-            .children(state.error.as_ref().map(|error| {
+            .children((!self.embedded).then_some(state.error.as_ref()).flatten().map(|error| {
                 div()
                     .id("study-task-error")
                     .max_h(px(100.))
@@ -1442,12 +1461,15 @@ impl AgentWindow {
         let dashboard=state.runner.as_ref().and_then(|r|r.dashboard().ok());
         let cards=page.records.iter().filter_map(|item|{
             let endpoint=handoff_counterpart(item,&scope.task)?;
+            let same_generation=item.record.project_generation==generation;
             let (title,icon,target)=match endpoint{
                 HandoffEndpoint::Task{task_id,..}=>{
                     let other=state.snapshot.as_ref()?.tasks.iter().find(|other|&other.id==task_id)?;
-                    (approval_visible(&other.title),super::study_agent_roles_ui::task_role_icon(other,dashboard.as_ref(),&state.role_bindings).unwrap_or("agent"),Some((task_id.clone(),false)))
+                    let exact=same_generation&&handoff_task_current(endpoint,&item.record,other,dashboard.as_ref().and_then(|d|d.timelines.get(task_id)));
+                    let icon=if exact{super::study_agent_roles_ui::task_role_icon(other,dashboard.as_ref(),&state.role_bindings).unwrap_or("agent")}else{"agent"};
+                    (approval_visible(&other.title),icon,exact.then(||endpoint.clone()))
                 }
-                HandoffEndpoint::Coordinator{conversation_id,..}=>(state.native_owner.main_title().unwrap_or_else(||i18n::text("study.agent.coordinator").to_string()),"agent-coordinator",Some((conversation_id.clone(),true)))
+                HandoffEndpoint::Coordinator{..}=>(state.native_owner.main_title().unwrap_or_else(||i18n::text("study.agent.coordinator").to_string()),"agent-coordinator",same_generation.then(||endpoint.clone()))
             };
             let direction=i18n::text(match item.direction{HandoffDirection::Incoming=>"study.handoff.incoming",HandoffDirection::Outgoing=>"study.handoff.outgoing"});
             let status=i18n::compact(handoff_status(&item.record.state));
@@ -1459,16 +1481,26 @@ impl AgentWindow {
                 .child(muted(direction)).child(muted(status));
             let row=div().id(SharedString::from(format!("task-handoff-{}",entry.id))).w_full().min_w_0().rounded_lg().border_1().border_color(rgb(ds::LINE)).px_3().py_2().flex().flex_col().gap_1()
                 .child(title_row)
+                .children(target.is_none().then(||muted(i18n::text("study.handoff.historical"))))
                 .child(div().text_sm().whitespace_normal().child(approval_visible(&entry.submission.summary)))
                 .children(entry.submission.verification.as_ref().map(|v|div().text_sm().child(approval_visible(&v.summary))))
                 .children((!detail.is_empty()).then(||div().text_xs().text_color(rgb(ds::MUTED)).whitespace_normal().child(detail.join(" · "))))
                 .children((!entry.submission.remaining_todo_ids.is_empty()).then(||muted(format!("{} {}",i18n::compact("study.progress.table"),entry.submission.remaining_todo_ids.len()))));
-            Some(if let Some((target,main))=target{row.cursor_pointer().hover(|s|s.bg(rgb(ds::HOVER))).on_click(cx.listener(move|this,_,window,cx|{
+            Some(if let Some(target)=target{row.cursor_pointer().hover(|s|s.bg(rgb(ds::HOVER))).on_click(cx.listener(move|this,_,window,cx|{
                 let current=this.scheduler_ui.handoff_history.as_ref().is_some_and(|(s,g,j,_,p)|s==&click_scope&&*g==generation&&*j==journal&&this.scheduler_ui.snapshot.as_ref().is_some_and(|r|r.revision==journal)&&this.scheduler_ui.project_generation==generation&&((this.scheduler_ui.native_owner.main_selected&&this.scheduler_ui.native_owner.main_id()==Some(s.task.as_str()))||(!this.scheduler_ui.native_owner.main_selected&&this.scheduler_ui.selected.as_deref()==Some(s.task.as_str())))&&p.records.iter().any(|i|i.record==entry));
-                if current&&main{
-                    let verified=this.scheduler_ui.assert_project().and_then(|p|{let snapshot=p.snapshot()?;litshop_research::study_scheduler::read_main_coordinator(&p,&snapshot).map(|r|r.main.is_some_and(|m|m.conversation_id==target))}).unwrap_or(false);
-                    if verified{let name=this.scheduler_ui.project_name.clone();this.project_ui.clear_local_task_selection();this.select_native_coordinator(click_scope.root.clone(),name,generation,window,cx);}
-                }else if current&&this.scheduler_ui.select_tree_task(&click_scope.root,&target){this.project_ui.confirm_local_task_selection(&target);cx.notify();}
+                if !current||entry.project_generation!=generation{return}
+                match &target{
+                    HandoffEndpoint::Coordinator{conversation_id,revision,session_epoch}=>{
+                        let verified=this.scheduler_ui.assert_project().and_then(|p|{let snapshot=p.snapshot()?;litshop_research::study_scheduler::read_main_coordinator(&p,&snapshot).map(|r|r.main.is_some_and(|m|m.conversation_id==*conversation_id&&m.revision>=*revision&&m.actor.as_ref().is_some_and(|a|a.session_epoch==*session_epoch)))}).unwrap_or(false);
+                        if verified{let name=this.scheduler_ui.project_name.clone();this.project_ui.clear_local_task_selection();this.select_native_coordinator(click_scope.root.clone(),name,generation,window,cx);}
+                        else{this.report(Err(anyhow!(i18n::text("study.handoff.historical"))),cx);}
+                    }
+                    HandoffEndpoint::Task{task_id,..}=>{
+                        let verified=this.scheduler_ui.runner.as_ref().and_then(|r|r.dashboard().ok()).is_some_and(|d|d.schedule.tasks.iter().find(|t|&t.id==task_id).is_some_and(|other|handoff_task_current(&target,&entry,other,d.timelines.get(task_id))));
+                        if verified&&this.scheduler_ui.select_tree_task(&click_scope.root,task_id){this.project_ui.confirm_local_task_selection(task_id);cx.notify();}
+                        else{this.report(Err(anyhow!(i18n::text("study.handoff.historical"))),cx);}
+                    }
+                }
             }))}else{row})
         }).collect::<Vec<_>>();
         let back_scope=scope.clone();let more_scope=scope.clone();let more=page.next_after;
@@ -1528,7 +1560,7 @@ impl AgentWindow {
                     .child(muted(i18n::text("agent.archive.error")))
                     .child(ds::chat_action("task-archive-tail-retry","refresh",i18n::action("agent.refresh"),true).on_click(cx.listener(move|this,_,_,cx|{if let Some(a)=this.scheduler_ui.archive.as_mut().filter(|a|a.scope==retry_scope){a.retry();}cx.notify();})))))
                 .children(self.render_task_handoffs(&t.id,cx))
-                .children(self.render_native_manual_history(t,window))
+                .children(self.render_native_manual_history(t,window,cx))
                 .children((!pending_archived&&run.is_some()&&archive.started()).then(||task_prompt(t.prompt.clone())))
                 .children((!current_archive_complete).then(||live.clone()).flatten().map(assistant_text))
                 .children((live.is_none()&&!current_archive_complete).then(||t.last_output.clone()).flatten().map(assistant_text))

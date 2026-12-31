@@ -329,6 +329,7 @@ pub struct StudyAttemptReview {
     schedule_revision:u64,
     prompt_binding:Option<crate::prompt_framework::FrozenTaskBinding>,
     handoffs:Option<ReviewedHandoffs>,
+    delegated_admission:Option<crate::delegated_run_policy::DelegatedAdmissionFence>,
 }
 impl StudyAttemptReview {
     /// Explicit owner reviewed persistent literature role. A normal Verifier
@@ -504,7 +505,7 @@ fn dependency_fence(snapshot:&StudySnapshot,task:&StudyTask)->Result<DependencyF
     Ok(deps)
 }
 
-fn approve_launch_scope(review: &AgentLaunchReview, auth: bool) -> Result<()> {
+pub(crate) fn approve_launch_scope(review: &AgentLaunchReview, auth: bool) -> Result<()> {
     let profile = review.profile();
     ensure!(review.cwd().is_none() && profile.cwd.is_none(),
         "Scheduled tasks require a disposable ACP directory, not a fixed path");
@@ -1005,6 +1006,26 @@ impl StudyRunner {
     pub fn native_coordinator_updates(&mut self)->Result<Vec<litshop_plugins::acp_sessions::SessionUpdate>>{
         match &mut self.state_mut().native_owner{Some(owner)=>owner.main_updates(),None=>Ok(vec![])}
     }
+    /// A single explicit native owner review fixes the exact current role
+    /// profiles, program hashes, provider credential reference policy and
+    /// concurrency for this Coordinator epoch. It grants only lifecycle run
+    /// admission; no filesystem/command/external connector authority.
+    pub fn prepare_native_delegated_runs(&mut self,project:&crate::study_project::StudyProject,
+        selected:Vec<crate::delegated_run_policy::DelegatedRoleSelection>,max_parallel:usize)->Result<crate::delegated_run_policy::DelegatedRunScopeReview>{
+        let s=self.native_owner(project)?;
+        s.native_owner.as_mut().unwrap().prepare_delegated_scope(selected,max_parallel,s.max_active)
+    }
+    pub fn approve_native_delegated_runs(&mut self,review:crate::delegated_run_policy::DelegatedRunScopeReview,approved:bool,
+        questions:Option<crate::delegated_run_policy::DelegatedQuestionHandler>)->Result<()>{
+        let s=self.state_mut();ensure!(!s.faulted,"Research scheduler unavailable");
+        s.native_owner.as_mut().context("Native research owner unavailable")?.approve_delegated_scope(review,approved,questions)
+    }
+    /// Revoke future group launches only. Already admitted children retain
+    /// their own exact independent scopes; explicit task cancellation is
+    /// unchanged. Shutdown closes all actors.
+    pub fn revoke_native_delegated_runs(&mut self){
+        if let Some(o)=self.state_mut().native_owner.as_mut(){o.revoke_delegated_scope();}
+    }
     pub fn prepare_native_manual(&mut self,project:&crate::study_project::StudyProject,task:&str,rev:u64,profile:&str,profile_rev:u64)->Result<crate::task_manual_session::TaskManualLaunchReview>{
         self.native_owner(project)?.native_owner.as_mut().unwrap().prepare_manual(task,rev,profile,profile_rev)
     }
@@ -1155,7 +1176,7 @@ impl StudyRunner {
         let prompt = exact_prompt(&task, &dependencies, &launch)?;
         let outputs = dependencies.iter().map(|(id, _, text)| (id.clone(), text.clone())).collect();
         Ok(StudyAttemptReview { owner: s.owner.clone(), task, dependencies,
-            dependency_outputs: outputs, launch, prompt, allows_profile_auth: allow_profile_auth, research:None,role:None,executor:None,lifecycle:None,schedule_revision:snapshot.revision,prompt_binding:None,handoffs:None,resident_verifier:false })
+            dependency_outputs: outputs, launch, prompt, allows_profile_auth: allow_profile_auth, research:None,role:None,executor:None,lifecycle:None,schedule_revision:snapshot.revision,prompt_binding:None,handoffs:None,resident_verifier:false,delegated_admission:None })
     }
     /// Owner/coordinator adapter accepted event, not direct model arguments.
     /// Existing source attempt/project validators and the guard remain the
@@ -1270,7 +1291,10 @@ impl StudyRunner {
         ensure!(task.assigned_agent.as_ref().is_none_or(|a| a.matches(&agent_receipt)), "Task assignment changed; select the assigned profile");
         ensure!(review.executor.as_ref().is_none_or(ReviewedExecutor::current)&&review.role.as_ref().is_none_or(ReviewedStudyRole::current),"Reviewed Agent changed before claim");
         let allowed = BTreeMap::from([(task.id.clone(), task.revision)]);
-        let mut claims = s.store.claim_ready(s.max_active, &allowed)?;
+        let native_owner=&s.native_owner;
+        let admission=||review.delegated_admission.as_ref().is_none_or(|f|
+            f.task_id==task.id&&f.task_revision==task.revision&&native_owner.as_ref().is_some_and(|owner|owner.delegated_admission_current(f)));
+        let mut claims = s.store.claim_ready_guarded(s.max_active, &allowed,&admission)?;
         let claim = claims.pop().context("Reviewed task is no longer ready or capacity unavailable")?;
         ensure!(claims.is_empty() && claim.task.id == task.id &&
             claim.dependency_outputs == review.dependency_outputs, "Scheduler claim changed");
@@ -1390,6 +1414,67 @@ impl StudyRunner {
             "Stale or already closing attempt");
         s.close(run, Terminal::cancelled())
     }
+    fn dispatch_delegated_candidate(&mut self,candidate:crate::delegated_run_policy::DelegatedCandidate)->Result<String>{
+        let review=self.review_with_profile_auth(&candidate.task_id,candidate.launch,candidate.allow_profile_auth)?;
+        ensure!(review.task().revision==candidate.task_revision,"Delegated task revision changed");
+        let checklist=self.dashboard()?.todos.into_iter().filter(|t|t.task_id==candidate.task_id&&t.status!=crate::study_scheduler::TodoStatus::Invalidated).collect();
+        let xml=scheduled_xml(review.launch().profile());
+        let mut review=review.with_agent_role(candidate.project.clone(),candidate.binding,candidate.registry)?
+            .with_lifecycle(candidate.project,checklist)?;
+        // Same reviewed completion/descriptor tool contract as normal native
+        // task dispatch. XML keeps its existing explicit lifecycle surface.
+        let title=if xml{None}else{
+            let title=self.permanent_task_descriptor_title(&candidate.task_id)?;
+            review=review.with_attempt_descriptor(title.clone())?;Some(title)
+        };
+        let mut review=self.review_pending_handoffs(review)?;
+        review.delegated_admission=Some(candidate.fence);
+        let names=review.lifecycle_definitions().context("Delegated lifecycle review missing")?.iter()
+            .map(|d|d["name"].as_str().context("Invalid delegated lifecycle tool").map(str::to_owned)).collect::<Result<BTreeSet<String>>>()?;
+        let questions=candidate.questions;
+        // No ResearchSessionLease, workspace tool, external connector,
+        // execution secret or grant is supplied. Existing typed scheduler
+        // claim/attempt/lifecycle admission is still the only launch path.
+        self.approve_with_lifecycle(review,None,true,move|scope|{
+            let q=questions.clone();
+            match &title{
+                Some(expected)=>LifecycleLease::new_task_descriptor(scope,&names,expected.clone(),move|r,g|q(r,g)),
+                None=>LifecycleLease::new(scope,&names,move|r,g|q(r,g))
+            }
+        })
+    }
+    fn poll_delegated_runs(&mut self)->Result<bool>{
+        let mut changed=false;
+        // Existing MAX_ACTIVE bounds one tick's work even when several
+        // dependencies become ready together.
+        for _ in 0..MAX_ACTIVE {
+            let candidate={
+                let s=self.state_mut();
+                if s.faulted||s.active.len()>=s.max_active{return Ok(changed)}
+                let Some(owner)=s.native_owner.as_mut()else{return Ok(changed)};
+                owner.next_delegated_candidate(&s.store,s.active.len(),s.max_active)?
+            };
+            let Some(candidate)=candidate else{break};
+            let task=candidate.task_id.clone();
+            let result=self.dispatch_delegated_candidate(candidate);
+            let s=self.state_mut();
+            match result{
+                Ok(run)=>{if let Some(owner)=s.native_owner.as_mut(){owner.delegated_notice(task,Some(run));}changed=true;}
+                Err(error)=>{
+                    if let Some(owner)=s.native_owner.as_mut(){owner.delegated_notice(task,None);}
+                    if s.faulted||s.store.snapshot().is_err(){
+                        s.faulted=true;let _=s.request_shutdown(Terminal::interrupted());
+                        if let Some(owner)=s.native_owner.as_mut(){let _=owner.request_close();}
+                        return Err(error.context("Delegated launch outcome unavailable; inspect scheduler"));
+                    }
+                    // Definite precommit/recorded interruption is not an
+                    // automatic retry. Task/revision marked attempted.
+                    changed=true;
+                }
+            }
+        }
+        Ok(changed)
+    }
     pub fn shutdown(&mut self) -> Result<()> {
         self.state_mut().summaries.cancel_all();
         let owner=self.state_mut().native_owner.as_mut().map_or(Ok(()),|o|o.request_close());
@@ -1429,7 +1514,8 @@ impl StudyRunner {
                 }
             }
         }
-        Ok(changed)
+        let delegated=self.poll_delegated_runs()?;
+        Ok(changed||delegated)
     }
 }
 impl Drop for StudyRunner {
@@ -2684,6 +2770,141 @@ for line in sys.stdin:
         assert_eq!(checked.len(),2);assert_eq!(runner.active_count(),0);
         let final_tasks=runner.snapshot()?.tasks;
         assert!(final_tasks.iter().all(|t|t.status==TaskStatus::Succeeded));
+        Ok(())
+    }
+
+    /// Same real native owner/StudyRunner entry path intended for GPUI and
+    /// native host bridge. Isolated registry avoids reading owner settings.
+    #[cfg(unix)]
+    #[test]
+    fn actual_native_group_delegation_auto_dispatch_two_children()->Result<()>{
+        let temp=tempfile::tempdir()?;
+        let root=temp.path().canonicalize()?.join(format!("litshop-native-delegation-{}",uuid::Uuid::new_v4()));
+        for x in ["config/litshop","home","cache","data","tmp"]{fs::create_dir_all(root.join(x))?;}
+        let result=std::process::Command::new(std::env::current_exe()?)
+            .args(["--exact","study_runner::actual_child_runtime::isolated_native_group_delegation_worker","--ignored","--nocapture"])
+            .env_clear().env("PATH","/usr/bin:/bin").env("HOME",root.join("home"))
+            .env("XDG_CONFIG_HOME",root.join("config")).env("XDG_CACHE_HOME",root.join("cache"))
+            .env("XDG_DATA_HOME",root.join("data")).env("TMPDIR",root.join("tmp"))
+            .env("LITSHOP_NATIVE_DELEGATION_TEST",&root).output()?;
+        let stdout=String::from_utf8_lossy(&result.stdout);
+        ensure!(result.status.success()&&stdout.contains("test study_runner::actual_child_runtime::isolated_native_group_delegation_worker ... ok"),
+            "Actual native group fixture failed:
+{}
+{}",stdout,String::from_utf8_lossy(&result.stderr));
+        Ok(())
+    }
+    #[cfg(unix)]
+    #[test]
+    #[ignore="isolated synthetic ACP group dispatch fixture"]
+    fn isolated_native_group_delegation_worker()->Result<()>{
+        use crate::{delegated_run_policy::{DelegatedRoleSelection,DelegatedQuestionHandler},native_research_owner::{NativeMainAction,NativeResearchNotice}};
+        let base=PathBuf::from(std::env::var_os("LITSHOP_NATIVE_DELEGATION_TEST").context("Isolated fixture root required")?);
+        let suffix=base.file_name().and_then(|n|n.to_str()).and_then(|n|n.strip_prefix("litshop-native-delegation-")).context("Invalid fixture root")?;
+        ensure!(uuid::Uuid::parse_str(suffix)?.get_version_num()==4&&base.canonicalize()?==base&&!base.join("library").exists(),"Refusing nonfresh fixture");
+        let library=base.join("library");drop(litshop_core::Library::open(&library)?);
+        let project=StudyProject::create(&base.join("studies"),&library,"Native parallel research","Synthetic actual ACP")?;
+        let root=project.root().join("schedule");fs::create_dir(&root)?;
+        let mut store=StudyStore::create(&root,"Parallel group","Synthetic validation")?;
+        let main_script=base.join("coordinator.py");fs::write(&main_script,crate::study_scheduler::COORDINATOR_TEST_PEER)?;
+        // Same verified native child fixture, but no manually injected TODO:
+        // delegated auto admission has exactly the empty actual checklist.
+        let child=CHILD_PEER.replace("assert len(items)==1 and items[0]['status']=='pending'","assert len(items)==0")
+            .replace("'checklist':[{'item':items[0]['id'],'done':True}]","'checklist':[]");
+        assert_ne!(child,CHILD_PEER);
+        let child_script=base.join("child.py");fs::write(&child_script,child)?;
+        let python=PathBuf::from("/usr/bin/python3").canonicalize()?;
+        let registry_path=litshop_plugins::agent_profiles::default_registry_path()?;
+        let mut registry=AgentRegistry::load(&registry_path)?;
+        let mut main=AgentProfile::new("Actual synthetic Coordinator".into(),python.clone())?;
+        main.args=vec![main_script.to_str().context("Fixture path")?.into()];
+        main.roles=exact_roles(StudyAgentRole::Coordinator);main.research_access=ResearchAccess::ReadWrite;
+        main.research_transport=ResearchTransport::Native;main.research_tools=Some(BTreeSet::from([litshop_plugins::todo_wire::DELEGATE.into()]));
+        main.timeout_seconds=15;registry.insert(main.clone())?;
+        let mut p=project.snapshot()?;p=project.declare_agent(p.generation,StudyAgentRole::Coordinator,"Coordinator",&main.id,&main.name)?;
+        for n in 1..=2{
+            let mut profile=AgentProfile::new(format!("Synthetic researcher {n}"),python.clone())?;
+            profile.args=vec![child_script.to_str().context("Fixture path")?.into(),"Researcher".into(),"0".into()];
+            profile.roles=exact_roles(StudyAgentRole::Researcher);profile.research_access=ResearchAccess::Off;
+            profile.research_transport=ResearchTransport::Native;profile.timeout_seconds=15;registry.insert(profile.clone())?;
+            p=project.declare_agent(p.generation,StudyAgentRole::Researcher,&format!("Researcher {n}"),&profile.id,&profile.name)?;
+        }
+        registry.save(&registry_path)?;
+        let main_binding=p.agent_bindings.iter().find(|b|b.role==StudyAgentRole::Coordinator).unwrap();
+        let roles=p.agent_bindings.iter().filter(|b|b.role==StudyAgentRole::Researcher).map(|b|DelegatedRoleSelection{binding_id:b.id.clone(),allow_profile_auth:false}).collect::<Vec<_>>();
+        assert_eq!(roles.len(),2);
+        // An unrelated owner-authored Pending task using an approved role is
+        // NOT automatically eligible: only actual Coordinator delegations.
+        let other=store.add_task(crate::study_scheduler::TaskSpec{prompt_config:None,title:"Owner pending task".into(),prompt:"Must not auto dispatch".into(),dependencies:vec![],parent_id:None})?;
+        let other_rev=store.snapshot()?.tasks.iter().find(|t|t.id==other).unwrap().revision;
+        let first_role=p.agent_bindings.iter().find(|b|b.id==roles[0].binding_id).unwrap();
+        let profile=registry.profiles.iter().find(|a|a.id==first_role.profile_id).unwrap();
+        store.assign_agent(&other,other_rev,crate::study_scheduler::TaskAgentChoice{profile_id:profile.id.clone(),profile_revision:profile.revision,binding:Some((first_role.id.clone(),first_role.revision))})?;
+        let mut runner=StudyRunner::new_with_result_guard(store,2,Default::default())?;
+        let selection=MainWorkflowSelection{metadata:true,checklist:true,delegate:true,result_proposal:false};
+        let launch=runner.prepare_native_coordinator(&project,&main_binding.id,selection)?;
+        runner.start_native_coordinator(launch,true)?;
+        let deadline=Instant::now()+Duration::from_secs(20);
+        let ready=loop{
+            runner.poll()?;
+            if let Some(v)=runner.native_coordinator_status()?.filter(|v|v.can_send()){break v}
+            ensure!(Instant::now()<deadline,"Actual Coordinator not ready");thread::sleep(Duration::from_millis(20));
+        };
+        let turn=runner.native_coordinator_control(ready,NativeMainAction::Send("Organize researchers".into()),true)?.context("Actual Coordinator turn unavailable")?;
+        let deadline=Instant::now()+Duration::from_secs(20);
+        loop{
+            runner.poll()?;
+            if runner.native_coordinator_status()?.is_some_and(|s|s.completed_turn==Some(turn)&&s.can_send()){break}
+            ensure!(Instant::now()<deadline,"Actual Coordinator delegation did not finish");thread::sleep(Duration::from_millis(20));
+        }
+        let before=runner.snapshot()?;
+        assert_eq!(before.tasks.len(),3);
+        assert!(before.tasks.iter().all(|t|t.status==TaskStatus::Pending));
+        assert_eq!(runner.active_count(),0);
+        let denied=runner.prepare_native_delegated_runs(&project,roles.clone(),2)?;
+        assert!(runner.approve_native_delegated_runs(denied,false,None).is_err());
+        runner.poll()?;assert_eq!(runner.snapshot()?,before);
+        let (tx,rx)=mpsc::sync_channel::<Question>(4);
+        let questions:DelegatedQuestionHandler=Arc::new(move|review,guard|{
+            let (reply,answer)=mpsc::sync_channel(1);
+            tx.try_send(Question{review,answer:reply}).map_err(|_|anyhow!("Fixture owner question queue full"))?;
+            loop{match answer.recv_timeout(Duration::from_millis(50)){
+                Ok(response)=>return Ok(response),Err(mpsc::RecvTimeoutError::Timeout) if guard()=>continue,Err(_)=>return Ok(None),
+            }}
+        });
+        // One group approval, no per-child run authorization.
+        let reviewed=runner.prepare_native_delegated_runs(&project,roles,2)?;
+        assert_eq!(reviewed.max_parallel(),2);assert!(reviewed.lifecycle_only());
+        assert_eq!(reviewed.roles().len(),2);
+        runner.approve_native_delegated_runs(reviewed,true,Some(questions))?;
+        let mut admitted=BTreeMap::new();let mut waiting=vec![];
+        let deadline=Instant::now()+Duration::from_secs(20);
+        while waiting.len()<2{
+            runner.poll()?;
+            for notice in runner.native_owner_notices(){
+                match notice{
+                    NativeResearchNotice::DelegatedRunStarted{task_id,run_id}=>{assert!(admitted.insert(task_id,run_id).is_none());}
+                    other=>anyhow::bail!("Unexpected native group notice: {:?}",other),
+                }
+            }
+            while let Ok(question)=rx.try_recv(){waiting.push(question);}
+            ensure!(Instant::now()<deadline,"Both actual delegated children did not run concurrently");
+            thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(runner.active_count(),2);assert_eq!(admitted.len(),2);
+        assert!(!admitted.contains_key(&other));
+        assert!(waiting.iter().all(|q|q.review.binding.task.as_ref().is_some_and(|t|admitted.get(t)==Some(&q.review.binding.attempt))));
+        for question in waiting{question.answer.send(Some(OwnerAnswer::Option{id:"checked".into()}))?;}
+        let deadline=Instant::now()+Duration::from_secs(20);
+        while runner.active_count()>0{
+            runner.poll()?;ensure!(Instant::now()<deadline,"Actual delegated tasks did not reap");thread::sleep(Duration::from_millis(20));
+        }
+        let after=runner.snapshot()?;assert_eq!(after.tasks.iter().find(|t|t.id==other).unwrap().status,TaskStatus::Pending);
+        assert!(after.tasks.iter().filter(|t|t.id!=other).all(|t|t.status==TaskStatus::Succeeded));
+        runner.revoke_native_delegated_runs();
+        runner.shutdown()?;
+        let deadline=Instant::now()+Duration::from_secs(15);
+        while runner.native_owner_live(){runner.poll()?;ensure!(Instant::now()<deadline,"Native research owner not reaped");thread::sleep(Duration::from_millis(20));}
         Ok(())
     }
 

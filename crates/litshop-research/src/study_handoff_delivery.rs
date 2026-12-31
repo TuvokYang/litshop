@@ -85,6 +85,10 @@ pub enum ReclaimState {
 pub struct ReclaimRecord {
     pub project_id:String,pub generation:u64,pub request:ReclaimRequest,
     pub sequence:u64,pub revision:u64,pub created_ms:u64,pub updated_ms:u64,pub state:ReclaimState,
+    /// New explicit request from another actual manual epoch retires this
+    /// receipt without changing its original decision or approval revision.
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub superseded_by:Option<String>,
 }
 #[derive(Clone,Debug,Eq,PartialEq)]
 pub struct ReclaimHistoryPage { pub records:Vec<ReclaimRecord>,pub next_after:Option<u64> }
@@ -158,14 +162,26 @@ impl Projection{
                 self.validate_handoff_endpoint(&request.coordinator,project_id,*generation,false,true)?;
                 ensure!(!self.handoffs.reclaims.values().any(|r|r.project_id==*project_id&&r.generation==*generation&&r.request.task_id==request.task_id
                     &&r.request.terminal_revision==request.terminal_revision&&same_coordinator_epoch(&r.request.coordinator,&request.coordinator)
-                    &&matches!(r.state,ReclaimState::Requested|ReclaimState::Approved{..})),"Task reclaim already requested or approved for this Coordinator epoch");
+                    &&r.request.manual_session_epoch==request.manual_session_epoch&&r.superseded_by.is_none()
+                    &&matches!(r.state,ReclaimState::Requested|ReclaimState::Approved{..})),"Task reclaim already requested or approved for this manual/Coordinator epoch");
+                // Same terminal source and Coordinator, but a genuinely new
+                // manual epoch (verified by the native owner port): do not
+                // let the previous aborted/expired request permanently lock
+                // this task. Old decision evidence stays immutable, while
+                // the new Request event makes the prior receipt unusable.
+                for r in self.handoffs.reclaims.values_mut().filter(|r|r.project_id==*project_id&&r.generation==*generation
+                    &&r.request.task_id==request.task_id&&r.request.terminal_revision==request.terminal_revision
+                    &&same_coordinator_epoch(&r.request.coordinator,&request.coordinator)&&r.superseded_by.is_none()
+                    &&matches!(r.state,ReclaimState::Requested|ReclaimState::Approved{..})){
+                    r.superseded_by=Some(id.into());
+                }
                 self.handoffs.project_id=Some(project_id.clone());
                 self.handoffs.reclaims.insert(id.into(),ReclaimRecord{project_id:project_id.clone(),generation:*generation,request:request.clone(),
-                    sequence:seq,revision:seq,created_ms:0,updated_ms:0,state:ReclaimState::Requested});
+                    sequence:seq,revision:seq,created_ms:0,updated_ms:0,state:ReclaimState::Requested,superseded_by:None});
             }
             ReclaimEvent::Decide{expected,coordinator_revision,control,approved,reason}=>{
                 let record=self.handoffs.reclaims.get(id).context("Task reclaim request missing")?;
-                ensure!(record.revision==*expected&&record.state==ReclaimState::Requested&&text_128(reason)
+                ensure!(record.revision==*expected&&record.state==ReclaimState::Requested&&record.superseded_by.is_none()&&text_128(reason)
                     &&control.actor.project_id==record.project_id&&control.actor.project_generation==record.generation
                     &&matches!(&record.request.coordinator,HandoffEndpoint::Coordinator{conversation_id,session_epoch,..}
                     if conversation_id==&control.actor.conversation_id&&session_epoch==&control.actor.session_epoch),"Stale/replayed or foreign reclaim decision");
@@ -182,7 +198,7 @@ impl Projection{
                 let ReclaimState::Approved{coordinator_epoch:approved_epoch,control_id,turn,reason}=&record.state else{
                     anyhow::bail!("Reclaim not approved or already consumed")
                 };
-                ensure!(record.revision==*expected&&approved_epoch==coordinator_epoch
+                ensure!(record.revision==*expected&&record.superseded_by.is_none()&&approved_epoch==coordinator_epoch
                     &&record.request.manual_session_epoch==*manual_session_epoch
                     &&*pending_revision==seq.checked_add(1).context("Reclaim revision overflow")?
                     &&record.updated_ms>0&&*consumed_ms>=record.updated_ms
@@ -285,7 +301,7 @@ impl StudyStore{
     }
     /// Owner/runtime adapter must independently verify the current manually
     /// opened session's exact conversation/epoch. A request is not a grant.
-    pub fn request_task_reclaim(&mut self,project:&StudyProject,snapshot:&ProjectSnapshot,request:ReclaimRequest,result_guard:&ResultGuard,guard:&dyn Fn()->bool)->Result<ReclaimRecord>{
+    pub(crate) fn request_task_reclaim(&mut self,project:&StudyProject,snapshot:&ProjectSnapshot,request:ReclaimRequest,result_guard:&ResultGuard,guard:&dyn Fn()->bool)->Result<ReclaimRecord>{
         self.handoff_scope(project,snapshot)?;let payload=serde_json::to_value(&request)?;result_guard.check_json(&payload)?;
         let current=||guard()&&result_guard.check_json(&payload).is_ok();
         project.try_with_reviewed_snapshot(snapshot,||{
@@ -298,7 +314,7 @@ impl StudyStore{
         })
     }
     /// Existing accepted CoordinatorControl only; no permission is conferred.
-    pub fn decide_task_reclaim(&mut self,project:&StudyProject,snapshot:&ProjectSnapshot,id:&str,expected:u64,coordinator_revision:u64,control:CoordinatorControl,approved:bool,reason:String,result_guard:&ResultGuard,guard:&dyn Fn()->bool)->Result<ReclaimRecord>{
+    pub(crate) fn decide_task_reclaim(&mut self,project:&StudyProject,snapshot:&ProjectSnapshot,id:&str,expected:u64,coordinator_revision:u64,control:CoordinatorControl,approved:bool,reason:String,result_guard:&ResultGuard,guard:&dyn Fn()->bool)->Result<ReclaimRecord>{
         self.handoff_scope(project,snapshot)?;
         let payload=serde_json::json!({"reason":reason});result_guard.check_json(&payload)?;
         let current=||guard()&&result_guard.check_json(&payload).is_ok();
@@ -320,7 +336,7 @@ impl StudyStore{
             ensure!(guard()&&main.phase==CoordinatorPhase::RecordedActive&&main.actor.as_ref()==Some(actor),"Coordinator scope changed");
             let mut records=vec![];
             let mut rows=self.state.handoffs.reclaims.values().filter(|r|r.project_id==snapshot.id&&r.generation==snapshot.generation&&r.sequence>after
-                &&r.state==ReclaimState::Requested&&matches!(&r.request.coordinator,HandoffEndpoint::Coordinator{conversation_id,session_epoch,..} if conversation_id==&actor.conversation_id&&session_epoch==&actor.session_epoch)
+                &&r.state==ReclaimState::Requested&&r.superseded_by.is_none()&&matches!(&r.request.coordinator,HandoffEndpoint::Coordinator{conversation_id,session_epoch,..} if conversation_id==&actor.conversation_id&&session_epoch==&actor.session_epoch)
                 &&self.state.validate_reclaim_task(&r.request).is_ok()).collect::<Vec<_>>();
             rows.sort_by_key(|r|r.sequence);let more=rows.len()>limit;rows.truncate(limit);
             for r in &rows{
@@ -338,7 +354,7 @@ impl StudyStore{
         let m=self.coordinator_progress()?.context("Coordinator missing")?;
         let r=self.state.handoffs.reclaims.get(id).context("Reclaim missing")?;
         ensure!(m.phase==CoordinatorPhase::RecordedActive&&m.actor.as_ref()==Some(actor)&&r.revision==expected
-            &&r.project_id==snapshot.id&&r.generation==snapshot.generation&&r.state==ReclaimState::Requested
+            &&r.project_id==snapshot.id&&r.generation==snapshot.generation&&r.state==ReclaimState::Requested&&r.superseded_by.is_none()
             &&matches!(&r.request.coordinator,HandoffEndpoint::Coordinator{conversation_id,session_epoch,..} if conversation_id==&actor.conversation_id&&session_epoch==&actor.session_epoch),"Reclaim no longer pending for this Coordinator");
         self.state.validate_reclaim_task(&r.request)?;Ok(r.clone())
     }
@@ -359,7 +375,7 @@ impl StudyStore{
         self.handoff_scope(project,snapshot)?;
         let id=&reviewed.request.request_id;let expected=reviewed.revision;
         let r=self.state.handoffs.reclaims.get(id).context("Reclaim missing")?.clone();
-        ensure!(&r==reviewed&&r.project_id==snapshot.id&&r.generation==snapshot.generation&&r.revision==expected
+        ensure!(&r==reviewed&&r.superseded_by.is_none()&&r.project_id==snapshot.id&&r.generation==snapshot.generation&&r.revision==expected
             &&source.project_id==r.project_id&&source.project_generation==r.generation&&source.task_id==r.request.task_id
             &&source.task_revision==r.request.terminal_revision&&source.attempt_id.as_deref()==Some(r.request.terminal_attempt_id.as_str())
             &&manual_epoch==r.request.manual_session_epoch&&actor.project_id==r.project_id&&actor.project_generation==r.generation,

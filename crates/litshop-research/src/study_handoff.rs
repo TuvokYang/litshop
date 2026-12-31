@@ -535,6 +535,19 @@ mod tests{
             manual_session_epoch:request.manual_session_epoch.clone(),consumed_ms:approved.updated_ms+300_001,pending_revision:before.revision+2};
         assert!(f.store.append(vec![Action::Handoff{operation:HandoffEvent::Reclaim{id:request.request_id.clone(),step:expired}}]).is_err());
         assert_eq!(f.store.snapshot()?,before);
+        // New actual manual epoch can make an explicit fresh request under
+        // the *same* Coordinator. Preserve prior approval evidence and
+        // durably supersede it rather than leaving a permanent lock.
+        let mut request2=request.clone();request2.request_id=new_id();request2.manual_session_epoch=new_id();
+        let r2=f.store.request_task_reclaim(&f.project,&f.snapshot,request2.clone(),&guard,&||true)?;
+        let old_receipt=f.store.task_reclaim_history(&f.project,&f.snapshot,&f.source,&guard,&||true)?.remove(0);
+        assert_eq!(old_receipt.superseded_by.as_deref(),Some(request2.request_id.as_str()));
+        assert_eq!(old_receipt.state,approved.state);
+        assert_eq!(old_receipt.revision,approved.revision);
+        assert!(f.store.consume_reviewed_task_reclaim(&f.project,&f.snapshot,&old_receipt,&source,&request.manual_session_epoch,&actor,&guard,&||true).is_err());
+        let approved=f.store.decide_task_reclaim(&f.project,&f.snapshot,&request2.request_id,r2.revision,m.revision,
+            CoordinatorControl{actor:actor.clone(),turn:2,request_id:new_id(),native:None},true,"Fresh manual epoch review".into(),&guard,&||true)?;
+        let request=request2;
         // Existing Retry policy rejects an active downstream consumer. The
         // Consume action must roll back too; approval remains untouched.
         let dependent=f.store.add_task(TaskSpec{prompt_config:None,title:"Dependent".into(),prompt:"Existing work".into(),dependencies:vec![f.source.clone()],parent_id:None})?;
@@ -544,7 +557,7 @@ mod tests{
         let blocked=f.store.snapshot()?;
         assert!(f.store.consume_reviewed_task_reclaim(&f.project,&f.snapshot,&approved,&source,&request.manual_session_epoch,&actor,&guard,&||true).is_err());
         assert_eq!(f.store.snapshot()?,blocked);
-        assert_eq!(f.store.task_reclaim_history(&f.project,&f.snapshot,&f.source,&guard,&||true)?,vec![approved.clone()]);
+        assert_eq!(f.store.task_reclaim_history(&f.project,&f.snapshot,&f.source,&guard,&||true)?,vec![old_receipt.clone(),approved.clone()]);
         f.store.finish(&dependent,&claimed.run_id,TaskStatus::Succeeded,"Dependent complete")?;
         let consumed=f.store.consume_reviewed_task_reclaim(&f.project,&f.snapshot,&approved,&source,&request.manual_session_epoch,&actor,&guard,&||true)?;
         let pending=task(&f.store,&f.source);
@@ -557,7 +570,7 @@ mod tests{
         f.store.append(vec![Action::Coordinator{operation:CoordinatorEvent::Close{expected:live.revision}}])?;
         let control=f.project.root().join("schedule");let Fixture{_temp,project,snapshot,store,source,target:_,run:_}=f;drop(store);
         let reopened=StudyStore::open(&control)?;
-        assert_eq!(reopened.task_reclaim_history(&project,&snapshot,&source,&guard,&||true)?,vec![consumed]);
+        assert_eq!(reopened.task_reclaim_history(&project,&snapshot,&source,&guard,&||true)?,vec![old_receipt,consumed]);
         assert_eq!(task(&reopened,&source),pending);
         Ok(())
     }

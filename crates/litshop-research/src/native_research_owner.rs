@@ -3,7 +3,7 @@
 //! Rust-native authority only. No browser token or server-side bool is an
 //! owner action; a native host must bind each review/control to real UI input.
 use anyhow::{ensure,Context,Result};
-use crate::{study_project::StudyProject,
+use crate::{delegated_run_policy::{DelegatedRoleSelection,DelegatedRunScopeReview,DelegatedQuestionHandler,DelegatedRunPolicy,DelegatedCandidate,DelegatedAdmissionFence},study_project::StudyProject,
     study_scheduler::{StudyStore,MainSessionReview,MainCoordinatorSession,MainWorkflowSelection,CoordinatorProgress,ReclaimRecord},
     task_manual_session::{TaskManualRuntime,TaskManualLaunchReview,ManualSessionView,ManualAction,ManualControlReceipt,ManualReclaimUpdate}};
 use litshop_plugins::{acp::AcpAuthMethod,acp_sessions::{SessionManager,SessionPhase,SessionUpdate},
@@ -37,11 +37,14 @@ pub enum NativeResearchNotice{
     ReclaimUnavailable,
     ManualUnavailable,
     CoordinatorUnavailable,
+    DelegatedRunStarted{task_id:String,run_id:String},
+    DelegatedRunUnavailable{task_id:Option<String>},
 }
 pub(crate) struct NativeResearchOwnerRuntime{
     id:Uuid,project:StudyProject,guard:ResultGuard,
     coordinator_sessions:SessionManager,coordinator:Option<MainCoordinatorSession>,
     manual:TaskManualRuntime,launch_review:Option<Uuid>,main_view:Option<Uuid>,
+    delegation_enabled:bool,delegated_review:Option<Uuid>,delegated_scope:Option<DelegatedRunPolicy>,
     notices:VecDeque<NativeResearchNotice>,main_updates:VecDeque<SessionUpdate>,
 }
 impl NativeResearchOwnerRuntime{
@@ -50,7 +53,7 @@ impl NativeResearchOwnerRuntime{
         project.revalidate()?;
         let mut coordinator_sessions=SessionManager::new();coordinator_sessions.set_result_guard(guard.clone())?;
         Ok(Self{id:Uuid::new_v4(),project:project.clone(),guard:guard.clone(),coordinator_sessions,
-            coordinator:None,manual:TaskManualRuntime::new(project,guard)?,launch_review:None,main_view:None,notices:VecDeque::new(),main_updates:VecDeque::new()})
+            coordinator:None,manual:TaskManualRuntime::new(project,guard)?,launch_review:None,main_view:None,delegation_enabled:false,delegated_review:None,delegated_scope:None,notices:VecDeque::new(),main_updates:VecDeque::new()})
     }
     pub(crate) fn check(&self,project:&StudyProject,store:&StudyStore)->Result<()>{
         self.project.revalidate()?;project.revalidate()?;
@@ -74,6 +77,8 @@ impl NativeResearchOwnerRuntime{
         let exact=self.launch_review.take();
         ensure!(approved&&review.owner==self.id&&exact==Some(review.nonce)&&self.coordinator.is_none(),"Exact native Coordinator launch approval required");
         self.main_view=None;self.main_updates.clear();
+        self.delegated_review=None;self.delegated_scope=None;
+        self.delegation_enabled=review.review.tools().iter().any(|t|t["name"]==litshop_plugins::todo_wire::DELEGATE);
         self.coordinator=Some(MainCoordinatorSession::start(store,&mut self.coordinator_sessions,review.review,true)?);
         Ok(())
     }
@@ -115,6 +120,44 @@ impl NativeResearchOwnerRuntime{
         if let Some(c)=&self.coordinator{updates.extend(self.coordinator_sessions.drain_updates(c.id())?);}
         Ok(updates)
     }
+    pub(crate) fn prepare_delegated_scope(&mut self,selected:Vec<DelegatedRoleSelection>,
+        max_parallel:usize,runner_limit:usize)->Result<DelegatedRunScopeReview>{
+        self.delegated_review=None;
+        ensure!(self.delegation_enabled,"Coordinator delegation capability not selected");
+        let actor=self.coordinator.as_ref().context("Actual Coordinator unavailable")?.live_reclaim_actor(&self.coordinator_sessions)?;
+        let nonce=Uuid::new_v4();
+        let review=DelegatedRunScopeReview::prepare(self.id,nonce,&self.project,actor,&default_registry_path()?,selected,max_parallel,runner_limit)?;
+        self.delegated_review=Some(nonce);Ok(review)
+    }
+    pub(crate) fn approve_delegated_scope(&mut self,review:DelegatedRunScopeReview,approved:bool,
+        questions:Option<DelegatedQuestionHandler>)->Result<()>{
+        let nonce=self.delegated_review.take().context("No exact group run review")?;
+        let actor=self.coordinator.as_ref().context("Actual Coordinator unavailable")?.live_reclaim_actor(&self.coordinator_sessions)?;
+        let scope=review.approve(&actor,self.id,nonce,approved,questions)?;
+        self.delegated_scope=Some(scope);Ok(())
+    }
+    pub(crate) fn revoke_delegated_scope(&mut self){self.delegated_review=None;self.delegated_scope=None;}
+    pub(crate) fn next_delegated_candidate(&mut self,store:&StudyStore,active:usize,runner_limit:usize)->Result<Option<DelegatedCandidate>>{
+        let Some(scope)=self.delegated_scope.as_mut()else{return Ok(None)};
+        let actor=match self.coordinator.as_ref().context("Actual Coordinator unavailable")
+            .and_then(|c|c.live_reclaim_actor(&self.coordinator_sessions)){
+            Ok(a)=>a,Err(_)=>{self.revoke_delegated_scope();self.notify(NativeResearchNotice::DelegatedRunUnavailable{task_id:None});return Ok(None)}
+        };
+        let progress=store.coordinator_progress()?.context("Coordinator journal unavailable")?;
+        let schedule=store.snapshot()?;
+        match scope.next(&actor,&progress,&schedule,active,runner_limit){
+            Ok(candidate)=>Ok(candidate),
+            Err(_)=>{self.revoke_delegated_scope();self.notify(NativeResearchNotice::DelegatedRunUnavailable{task_id:None});Ok(None)}
+        }
+    }
+    pub(crate) fn delegated_admission_current(&self,fence:&DelegatedAdmissionFence)->bool{
+        self.delegated_scope.as_ref().zip(self.coordinator.as_ref()).is_some_and(|(scope,c)|
+            c.live_reclaim_actor(&self.coordinator_sessions).is_ok_and(|actor|scope.admission_current(&actor,fence)))
+    }
+    pub(crate) fn delegated_notice(&mut self,task_id:String,run_id:Option<String>){
+        self.notify(match run_id{Some(run_id)=>NativeResearchNotice::DelegatedRunStarted{task_id,run_id},
+            None=>NativeResearchNotice::DelegatedRunUnavailable{task_id:Some(task_id)}});
+    }
     pub(crate) fn prepare_manual(&mut self,task:&str,rev:u64,profile:&str,profile_rev:u64)->Result<TaskManualLaunchReview>{
         self.manual.prepare(task,rev,profile,profile_rev)
     }
@@ -148,7 +191,7 @@ impl NativeResearchOwnerRuntime{
             }
         }
         if self.coordinator.as_ref().is_some_and(MainCoordinatorSession::finished){
-            self.coordinator=None;self.main_view=None;changed=true;
+            self.coordinator=None;self.main_view=None;self.revoke_delegated_scope();changed=true;
         }
         if self.manual.live(){
             if self.manual.tick().is_err(){let _=self.manual.request_close();self.notify(NativeResearchNotice::ManualUnavailable);changed=true;}
@@ -167,7 +210,7 @@ impl NativeResearchOwnerRuntime{
     }
     pub(crate) fn live(&self)->bool{self.coordinator.is_some()||self.manual.live()}
     pub(crate) fn request_close(&mut self)->Result<()>{
-        self.launch_review=None;self.main_view=None;
+        self.launch_review=None;self.main_view=None;self.revoke_delegated_scope();
         let mut result=self.manual.request_close();
         if let Some(c)=&mut self.coordinator{
             if let Err(error)=c.close(&self.coordinator_sessions){result=Err(error);}

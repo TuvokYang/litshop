@@ -64,3 +64,12 @@ once without a second owner modal. No automatic retry after uncertainty or
 restart. GPUI/VSCode still must mount the native actions; no browser approval
 endpoint is introduced. Invalidated tasks remain manual-history-only, not
 reclaimable.
+
+An explicit close of the manual session withdraws the in-memory undelivered
+request permit. Reopening creates a fresh actual manual epoch. A new request
+for the same terminal source and Coordinator supersedes the old pending or
+approved receipt; its original journal/decision remains visible with
+`superseded_by`, but it is no longer eligible for native decision or consumption.
+Same-epoch duplicate requests are still refused. These internal request/decision
+mutators are crate-private; native owner and actual Coordinator invocation
+ports are the only production entry paths.

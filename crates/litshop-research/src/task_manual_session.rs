@@ -12,7 +12,7 @@ use crate::{
     study_scheduler::{StudyScheduleBinding,ProgressCapture,TaskStatus,StudyStore,MainCoordinatorSession,CoordinatorPhase,HandoffEndpoint,ReclaimRequest,ReclaimRecord,ReclaimState},
 };
 use litshop_plugins::{
-    acp::{AcpAuthMethod,AcpEvent,AcpSessionSetup},acp_sessions::{SessionManager,SessionPhase},
+    acp::{AcpAuthMethod,AcpConnectFailure,AcpEvent,AcpSessionSetup},acp_sessions::{SessionManager,SessionPhase},
     agent_profiles::{AgentLaunchReview,AgentRegistry,ProfileChoice,ProfileUseLease,default_registry_path},
     execution_result_guard::ResultGuard,
     turn_telemetry::TurnTelemetryStore,turn_transcript::TurnTranscriptStore,
@@ -79,6 +79,17 @@ impl TaskManualHistory{
         let snapshot=self.project.try_snapshot()?;
         match ManualCatalog::open_existing(&self.project,&snapshot)?{Some(db)=>db.list(task_id,offset,limit),None=>Ok(vec![])}
     }
+    /// Lookup only the current exact terminal task incarnation; old manual
+    /// records remain independently readable through the paginated list.
+    pub fn current(&self,task_id:&str,task_revision:u64)->Result<Option<ManualChatHeader>>{
+        let snapshot=self.project.try_snapshot()?;
+        let result=match ManualCatalog::open_existing(&self.project,&snapshot)?{
+            Some(db)=>db.current(snapshot.generation,task_id,task_revision)?,
+            None=>None,
+        };
+        ensure!(self.project.try_snapshot()?==snapshot,"Manual history project changed");
+        Ok(result)
+    }
     pub fn page(&self,id:&str,revision:u64,cursor:ChatMessageCursor,limit:usize)->Result<Option<ChatMessagePage>>{
         let snapshot=self.project.try_snapshot()?;
         match ManualCatalog::open_existing(&self.project,&snapshot)?{Some(db)=>db.page(id,revision,cursor,limit),None=>Ok(None)}
@@ -111,6 +122,7 @@ pub struct ManualSessionView{
     owner:Uuid,nonce:Uuid,fence:Fence,
     pub header:ManualChatHeader,pub epoch:String,pub phase:SessionPhase,pub active_turn:Option<u64>,
     pub preview:String,pub preview_truncated:bool,pub archive_failed:bool,pub worker_reaped:bool,
+    pub connection_failure:Option<AcpConnectFailure>,
 }
 impl ManualSessionView{
     pub fn can_send(&self)->bool{self.fence.can_send}
@@ -125,7 +137,7 @@ struct Actor{
     authority:Arc<Authority>,bytes:usize,pending:Option<u64>,cancelling:bool,preview:String,
     truncated:bool,failed:bool,
 }
-struct Ended{header:ManualChatHeader,epoch:String,phase:SessionPhase,failed:bool}
+struct Ended{header:ManualChatHeader,epoch:String,phase:SessionPhase,failed:bool,connection_failure:Option<AcpConnectFailure>}
 struct ReclaimPermit{request:ReclaimRequest,attempted_delivery:bool}
 #[derive(Clone,Debug,PartialEq,Eq)]
 pub enum ManualReclaimUpdate{
@@ -223,7 +235,7 @@ impl TaskManualRuntime{
                 let _=self.sessions.close(&id);
                 if self.sessions.worker_reaped(&id,&a.epoch)&&self.sessions.forget_closed(&id).is_ok(){
                     let a=self.actor.take().expect("observed actor");
-                    self.ended=Some(Ended{header:a.header,epoch:a.epoch,phase:SessionPhase::Failed,failed:true});
+                    self.ended=Some(Ended{header:a.header,epoch:a.epoch,phase:SessionPhase::Failed,failed:true,connection_failure:None});
                 }
             }
         }
@@ -278,12 +290,12 @@ impl TaskManualRuntime{
             actor.failed|=marked.is_err();
             self.sessions.forget_closed(&id)?;
             let actor=self.actor.take().unwrap();actor.authority.revoke();self.reclaim=None;
-            self.ended=Some(Ended{header:actor.header,epoch:actor.epoch,phase:status.phase,failed:actor.failed});
+            self.ended=Some(Ended{header:actor.header,epoch:actor.epoch,phase:status.phase,failed:actor.failed,connection_failure:status.connection_failure});
         }
         Ok(())
     }
     fn projection(&self,nonce:Uuid)->Result<ManualSessionView>{
-        let (header,epoch,phase,turn,preview,truncated,failed,reaped,send,cancel,close)=if let Some(a)=&self.actor{
+        let (header,epoch,phase,turn,preview,truncated,failed,reaped,send,cancel,close,connection_failure)=if let Some(a)=&self.actor{
             let status=self.sessions.status(&a.header.chat.id).context("Manual ACP actor unavailable")?;
             let active=a.authority.current();
             let valid=status.session_epoch==a.epoch;ensure!(valid,"Manual epoch changed");
@@ -292,14 +304,14 @@ impl TaskManualRuntime{
                 if safe{a.preview.clone()}else{String::new()},a.truncated||!safe,a.failed,false,
                 active&&!a.failed&&status.phase==SessionPhase::Ready&&a.pending.is_none()&&a.header.chat.message_count+2<=MAX_CHAT_RECORD_MESSAGES,
                 status.phase==SessionPhase::Running&&a.pending.is_some()&&!a.cancelling,
-                !matches!(status.phase,SessionPhase::Closing|SessionPhase::Closed|SessionPhase::Failed))
+                !matches!(status.phase,SessionPhase::Closing|SessionPhase::Closed|SessionPhase::Failed),status.connection_failure)
         }else{
             let e=self.ended.as_ref().context("No manual ACP session")?;
-            (e.header.clone(),e.epoch.clone(),e.phase,None,String::new(),false,e.failed,true,false,false,false)
+            (e.header.clone(),e.epoch.clone(),e.phase,None,String::new(),false,e.failed,true,false,false,false,e.connection_failure)
         };
         let fence=Fence{manual_id:header.chat.id.clone(),revision:header.chat.revision,epoch:epoch.clone(),phase,turn,can_send:send,can_cancel:cancel,can_close:close};
         Ok(ManualSessionView{owner:self.owner,nonce,fence,header,epoch,phase,active_turn:turn,preview,
-            preview_truncated:truncated,archive_failed:failed,worker_reaped:reaped})
+            preview_truncated:truncated,archive_failed:failed,worker_reaped:reaped,connection_failure})
     }
     pub fn status(&mut self)->Result<ManualSessionView>{
         self.view=None;self.observe()?;let nonce=Uuid::new_v4();let view=self.projection(nonce)?;self.view=Some(nonce);Ok(view)
@@ -333,7 +345,7 @@ impl TaskManualRuntime{
                 if result.is_err(){actor.failed=true;actor.authority.revoke();receipt.history_persisted=false;let _=self.sessions.close(&id);}
             }
             ManualAction::Cancel if now.can_cancel()=>{self.sessions.cancel(&id,now.active_turn.context("No active turn")?)?;actor.cancelling=true;}
-            ManualAction::Close if now.can_close()=>{self.sessions.close(&id)?;}
+            ManualAction::Close if now.can_close()=>{self.reclaim=None;self.sessions.close(&id)?;}
             _=>anyhow::bail!("Manual owner action unavailable"),
         }
         Ok(receipt)
@@ -395,10 +407,11 @@ impl TaskManualRuntime{
             if conversation_id==&actor.conversation_id&&session_epoch==&actor.session_epoch),"Coordinator epoch changed; request revoked");
         ensure!(permit.request.manual_session_epoch==manual.epoch&&manual.authority.current(),"Manual source no longer current");
         let record=store.exact_reclaim(&self.project,&manual.authority.snapshot,&permit.request.request_id)?;
-        ensure!(record.request==permit.request,"Reclaim request changed");
+        ensure!(record.request==permit.request&&record.superseded_by.is_none(),"Reclaim request changed or superseded");
         match &record.state{
             ReclaimState::Requested=>{
                 if !permit.attempted_delivery&&manual.pending.is_none()&&!manual.failed
+                    &&self.sessions.status(&manual.header.chat.id).is_some_and(|s|s.phase==SessionPhase::Ready&&s.session_epoch==manual.epoch)
                     &&coordinator.status(coordinator_sessions).is_some_and(|s|s.phase==SessionPhase::Ready){
                     // The task message, title and reason are read from the
                     // scoped list tool. Send only the host-generated request
@@ -475,6 +488,29 @@ mod tests{
             ensure!(Instant::now()<deadline,"Manual fixture timed out");
             std::thread::sleep(Duration::from_millis(20));
         }
+    }
+    #[test]
+    fn exact_manual_history_lookup_does_not_scan_first_sixteen_old_rows()->Result<()>{
+        let temp=tempfile::tempdir()?;let root=temp.path().canonicalize()?;
+        let library=root.join("library");drop(litshop_core::Library::open(&library)?);
+        let project=StudyProject::create(&root.join("studies"),&library,"Manual research","Exact history")?;
+        let snapshot=project.snapshot()?;let task=Uuid::new_v4().to_string();
+        let mut db=ManualCatalog::open_write(&project,&snapshot,true)?;
+        let mut expected=None;
+        for rev in 1..=20{
+            let source=ManualTaskSource{project_id:snapshot.id.clone(),project_generation:snapshot.generation,task_id:task.clone(),task_revision:rev,status:TaskStatus::Cancelled,attempt_id:None,attempt_claim_revision:None,source_epoch:None};
+            let header=db.create(&source,&Uuid::new_v4().to_string(),&project,"Manual fixture")?;
+            if rev==20{expected=Some(header);}
+        }
+        assert!(db.list(&task,0,16)?.iter().all(|r|r.source.task_revision<20));
+        assert!(db.current(snapshot.generation+1,&task,20)?.is_none());drop(db);
+        let history=TaskManualHistory::open(&project)?;
+        assert_eq!(history.current(&task,20)?,expected);
+        assert!(history.current(&task,21)?.is_none());
+        let header=expected.unwrap();
+        let page=history.page(&header.chat.id,header.chat.revision,ChatMessageCursor::default(),8)?.unwrap();
+        assert!(page.chunks.is_empty()&&page.next.is_none());
+        Ok(())
     }
     #[test]
     fn actual_terminal_task_manual_session_then_reopen_without_dag_mutation()->Result<()>{
@@ -575,6 +611,7 @@ for line in sys.stdin:
         assert!(receipt.history_persisted&&receipt.admitted_turn.is_some());
         let complete=wait(&mut runtime,|v|v.can_send()&&v.header.chat.message_count==2)?;
         let id=complete.header.chat.id.clone();assert!(complete.preview.is_empty());
+        assert_eq!(history.current(&task,revision)?,Some(complete.header.clone()));
         let page=history.page(&id,complete.header.chat.revision,ChatMessageCursor::default(),8)?.unwrap();
         assert_eq!(page.chunks[0].text,"真实手工对话");assert!(page.chunks[1].text.contains("actual response"));
         let turns=history.turns(&id,0,8)?;assert_eq!(turns[0].epoch,epoch);assert_eq!(turns[0].outcome,"completed");
@@ -631,8 +668,28 @@ for line in sys.stdin:
             if view.can_send(){break view}
             ensure!(Instant::now()<deadline,"Fixture manual actor not Ready");std::thread::sleep(Duration::from_millis(20));
         };
+        let abandoned=runner.native_manual_request_reclaim(manual,"Abandoned old manual epoch request".into(),true)?;
+        let view=runner.native_manual_status()?;
+        runner.native_manual_control(view,ManualAction::Close,true)?;
+        let deadline=Instant::now()+Duration::from_secs(15);
+        loop{
+            runner.poll()?;
+            assert!(runner.native_owner_notices().is_empty(),"Cancelled old reclaim must not auto-deliver");
+            if runner.native_manual_status()?.worker_reaped{break}
+            ensure!(Instant::now()<deadline,"Old manual actor not reaped");std::thread::sleep(Duration::from_millis(20));
+        }
+        let review=runner.prepare_native_manual(&project,&task,revision,&profile.id,profile.revision)?;
+        let new_epoch=runner.start_native_manual(review,true,|_|None)?;
+        assert_ne!(new_epoch,manual_epoch);
+        let deadline=Instant::now()+Duration::from_secs(15);
+        let manual=loop{
+            runner.poll()?;let view=runner.native_manual_status()?;
+            if view.can_send(){break view}
+            ensure!(Instant::now()<deadline,"New manual actor not Ready");std::thread::sleep(Duration::from_millis(20));
+        };
         let requested=runner.native_manual_request_reclaim(manual,"Revisit prior task".into(),true)?;
-        assert_eq!(requested.request.manual_session_epoch,manual_epoch);
+        assert_eq!(requested.request.manual_session_epoch,new_epoch);
+        assert_ne!(requested.request.request_id,abandoned.request.request_id);
         let deadline=Instant::now()+Duration::from_secs(15);
         let mut admitted=false;
         let consumed=loop{
