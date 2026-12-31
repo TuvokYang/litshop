@@ -2439,9 +2439,7 @@ impl Workbench {
         // Linux/macOS retain their native OS title bars. The navigation rail
         // sits entirely below the dedicated brand/menu/caption row.
         let header = div()
-            .h(crate::window_chrome::header_height(window))
-            .pt(crate::window_chrome::header_inset(window))
-            .pr(crate::window_chrome::header_inset(window))
+            .h(crate::window_chrome::header_height())
             .w_full()
             .flex_shrink_0()
             .flex()
