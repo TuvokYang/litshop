@@ -1075,3 +1075,5 @@ pub mod prompt_attachments;
 pub mod study_ptc;
 pub mod study_ptc_runtime;
 pub mod study_ptc_pins;
+
+pub mod workspace_snapshot_owner;
