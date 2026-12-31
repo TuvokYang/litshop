@@ -1219,6 +1219,36 @@ mod tests {
             Ok(())
         }
         #[test]
+        fn actual_agent_checkpoint_rejects_registered_secret_before_any_mutation()->Result<()>{
+            use crate::workspace_snapshots::{SnapshotStore,NativeSnapshotBackend};
+            let f=Fixture::new()?;
+            let store_path=f._temp.path().canonicalize()?.join("snapshots");
+            let target=f.project.workspace().join("scientific-input.txt");
+            // This deliberately does not look like a conventional key and
+            // crosses an ordinary 64 KiB stream read boundary.
+            const KNOWN:&[u8]=b"owner-specific-secret-42";
+            let mut previous=vec![b'x';64*1024-4];
+            previous.extend_from_slice(KNOWN);previous.extend_from_slice(b"tail");
+            fs::write(&target,&previous)?;
+            let owner_guard=litshop_plugins::execution_result_guard::ResultGuard::default();
+            owner_guard.replace_matcher_and_projector_with_bound(
+                Arc::new(|bytes:&[u8]|bytes.windows(KNOWN.len()).any(|v|v==KNOWN)),
+                Arc::new(|_,_|None),KNOWN.len()
+            );
+            let lease=f.tool_review(&["delete_workspace_file"])?.approve(true,|_|Ok(true))?;
+            lease.bind_snapshot_guard(owner_guard)?;
+            // Internal read/list rights did not add any model-visible reader.
+            assert!(!lease.rights().read);
+            assert!(lease.call_tool("read_workspace_file",&json!({"path":"scientific-input.txt","encoding":"utf8"})).is_err());
+            let err=lease.call_tool("delete_workspace_file",&json!({"path":"scientific-input.txt","expected_sha256":sha_bytes(&previous)})).unwrap_err();
+            assert!(err.is::<litshop_plugins::acp::WorkspaceCheckpointBlocked>());
+            assert!(!err.to_string().contains(std::str::from_utf8(KNOWN)?));
+            assert_eq!(fs::read(&target)?,previous);
+            let store=SnapshotStore::<NativeSnapshotBackend>::open_native(&store_path,&lease.lease)?;
+            assert!(store.versions(None,8)?.is_empty(),"secret-containing capture never published");
+            Ok(())
+        }
+        #[test]
         fn workspace_artifact_actual_receipt_scope_revision_and_revoke() -> Result<()> {
             use litshop_plugins::acp::WorkspaceArtifactReceipt;
             let f=Fixture::new()?;

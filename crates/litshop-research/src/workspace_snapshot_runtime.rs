@@ -31,11 +31,22 @@ pub(crate) fn grant_capture_rights(mut rights:WorkspaceRights)->WorkspaceRights{
 
 /// Device-local store location. This is owner-host configuration, not a
 /// workspace filename or an Agent-visible tool parameter.
-pub fn default_snapshot_store_path(scope_id:Uuid)->Result<PathBuf>{
+#[derive(Clone,Copy)]
+enum OwnerKind{Research,IndependentChat}
+fn owner_snapshot_store_path(kind:OwnerKind,scope_id:Uuid)->Result<PathBuf>{
     ensure!(!scope_id.is_nil(),"Invalid snapshot owner identity");
+    let namespace=match kind{OwnerKind::Research=>"research",OwnerKind::IndependentChat=>"chat"};
     Ok(litshop_plugins::agent_profiles::default_registry_path()?
         .parent().context("Snapshot storage unavailable")?
-        .join("workspace-snapshots").join(scope_id.to_string()))
+        .join("workspace-snapshots").join(namespace).join(scope_id.to_string()))
+}
+/// A study UUID and chat UUID are not interchangeable, even if an imported
+/// research archive deliberately happens to use the same value.
+pub fn default_snapshot_store_path(scope_id:Uuid)->Result<PathBuf>{
+    owner_snapshot_store_path(OwnerKind::Research,scope_id)
+}
+pub fn default_chat_snapshot_store_path(chat_id:Uuid)->Result<PathBuf>{
+    owner_snapshot_store_path(OwnerKind::IndependentChat,chat_id)
 }
 
 // The native store deliberately requires an existing parent and validates
@@ -75,10 +86,16 @@ fn ensure_snapshot_parent(path:&Path,lease:&WorkspaceLease,depth:usize)->Result<
 
 /// Owner UI and runtime use the identical device-local store. Its exclusive
 /// writer lock must be released before launching a competing mutation.
-pub fn prepare_default_snapshot_store_path(lease:&WorkspaceLease)->Result<PathBuf>{
-    let path=default_snapshot_store_path(lease.project_id())?;
+fn prepare_owner_store_path(kind:OwnerKind,lease:&WorkspaceLease)->Result<PathBuf>{
+    let path=owner_snapshot_store_path(kind,lease.project_id())?;
     ensure_snapshot_parent(path.parent().context("Snapshot parent unavailable")?,lease,0)?;
     Ok(path)
+}
+pub fn prepare_default_snapshot_store_path(lease:&WorkspaceLease)->Result<PathBuf>{
+    prepare_owner_store_path(OwnerKind::Research,lease)
+}
+pub fn prepare_default_chat_snapshot_store_path(lease:&WorkspaceLease)->Result<PathBuf>{
+    prepare_owner_store_path(OwnerKind::IndependentChat,lease)
 }
 pub fn open_default_snapshot_store(lease:&WorkspaceLease)->Result<SnapshotStore<Box<dyn SnapshotBackend>>>{
     let path=prepare_default_snapshot_store_path(lease)?;
@@ -146,14 +163,20 @@ fn capture_target<B:SnapshotBackend>(
     store.capture_paths(lease,std::slice::from_ref(target),guard)
 }
 
-pub(crate) fn checkpoint_mutation(
-    lease:&WorkspaceLease,workspace_root:&Path,literature_root:&Path,receipt:&MutationReceipt,
-    guard:&dyn Fn()->bool,
-)->Result<()>{
-    checkpoint_mutation_scoped(lease,workspace_root,literature_root,receipt,guard,None,None)
-}
 pub(crate) fn checkpoint_mutation_scoped(
     lease:&WorkspaceLease,workspace_root:&Path,literature_root:&Path,receipt:&MutationReceipt,
+    guard:&dyn Fn()->bool,task_id:Option<Uuid>,result_guard:Option<&ResultGuard>,
+)->Result<()>{
+    checkpoint_owner_mutation(OwnerKind::Research,lease,workspace_root,literature_root,receipt,guard,task_id,result_guard)
+}
+pub(crate) fn checkpoint_independent_mutation(
+    lease:&WorkspaceLease,workspace_root:&Path,literature_root:&Path,receipt:&MutationReceipt,
+    guard:&dyn Fn()->bool,result_guard:Option<&ResultGuard>,
+)->Result<()>{
+    checkpoint_owner_mutation(OwnerKind::IndependentChat,lease,workspace_root,literature_root,receipt,guard,None,result_guard)
+}
+fn checkpoint_owner_mutation(
+    kind:OwnerKind,lease:&WorkspaceLease,workspace_root:&Path,literature_root:&Path,receipt:&MutationReceipt,
     guard:&dyn Fn()->bool,task_id:Option<Uuid>,result_guard:Option<&ResultGuard>,
 )->Result<()>{
     (||{
@@ -162,7 +185,24 @@ pub(crate) fn checkpoint_mutation_scoped(
             ensure!(guard()&&!lease.is_revoked()&&lease.project_id()==receipt.project_id,"Scratch authority retired");
             return Ok(())
         }
-        let store=default_snapshot_store_path(lease.project_id())?;
+        let store=owner_snapshot_store_path(kind,lease.project_id())?;
         checkpoint_impl(lease,workspace_root,literature_root,receipt,guard,&store,task_id,result_guard,false)
     })().map_err(|_error|WorkspaceCheckpointBlocked.into())
+}
+
+#[cfg(test)]
+mod tests{
+    use super::*;
+    #[test]
+    fn matching_research_and_chat_uuid_never_share_snapshot_catalog()->Result<()>{
+        let id=Uuid::new_v4();
+        let research=default_snapshot_store_path(id)?;
+        let chat=default_chat_snapshot_store_path(id)?;
+        assert_ne!(research,chat);
+        assert_eq!(research.parent().unwrap().file_name().unwrap(),"research");
+        assert_eq!(chat.parent().unwrap().file_name().unwrap(),"chat");
+        assert_eq!(research.file_name(),chat.file_name());
+        assert!(default_snapshot_store_path(Uuid::nil()).is_err());
+        Ok(())
+    }
 }

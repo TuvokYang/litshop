@@ -237,7 +237,7 @@ impl IndependentWorkspaceToolLease{
                 let receipt = crate::effective_work::measure(crate::effective_work::WorkKind::WorkspaceCommit,||{
                     self.current()?;
                     ensure!(Instant::now()<deadline&&grant()&&session(),"Workspace mutation approval expired");
-                    crate::workspace_snapshot_runtime::checkpoint_mutation_scoped(&self.lease,&self.root,&self.library,mutation.receipt(),&||Instant::now()<deadline&&grant()&&session()&&self.is_locally_live(),None,self.snapshot_guard.get())?;
+                    crate::workspace_snapshot_runtime::checkpoint_independent_mutation(&self.lease,&self.root,&self.library,mutation.receipt(),&||Instant::now()<deadline&&grant()&&session()&&self.is_locally_live(),self.snapshot_guard.get())?;
                     self.current()?;
                     mutation.apply(&self.lease,&||Instant::now()<deadline&&grant()&&session()&&self.is_locally_live())
                 })?;

@@ -1091,6 +1091,11 @@ impl StudyRunner {
             if review.lifecycle.is_some(){
                 let control=review.lifecycle.as_ref().unwrap();
                 setup=setup.for_task(litshop_plugins::agent_loop::TaskAttemptBinding{project_id:control.project_id.clone(),project_revision:control.generation,task_id:task.id.clone(),task_revision:task.revision,run_id:run.clone()})?;
+            }else if let Some(control)=review.research.as_ref(){
+                // Older explicitly reviewed scheduler launches without
+                // completion lifecycle still carry their real project
+                // identity, not a forged independent chat catalogue.
+                setup=setup.for_project(&control.project_id,control.project_generation)?;
             }
             if let Some(ledger)=&security_alerts{
                 // Stock production ACP does not prove dedicated Reviewer OS
