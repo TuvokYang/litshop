@@ -5,6 +5,7 @@ pub mod tool_registry;
 pub mod study_project;
 pub mod recent_studies;
 pub mod study_extensions;
+pub mod study_ptc_compiler;
 pub mod task_summary;
 pub mod environment_awareness;
 pub mod reviewer_policy;
