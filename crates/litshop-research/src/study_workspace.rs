@@ -321,6 +321,15 @@ impl DirectoryReview {
     }
 }
 
+/// Host-only observed identity of the fixed private workspace/tmp directory.
+/// This is neither a path nor an authorization to execute a process. A
+/// process launch also needs its independently enforceable sandbox.
+pub struct TemporaryDirectoryProof {
+    lease_id:Uuid,
+    #[cfg(any(target_os="linux",windows))]
+    identity:platform::Identity,
+}
+
 /// Non-clonable and process-local. Revocation prevents new operations and
 /// commits not yet started; it cannot undo an already-started atomic rename.
 pub struct WorkspaceLease {
@@ -358,11 +367,68 @@ impl WorkspaceLease {
             bail!("secure workspace operations unavailable")
         }
     }
+    /// Only the reviewed workspace's backing filesystem. No pathname,
+    /// mount table, drive list, or project content is returned.
+    pub(crate) fn disk_sample(&self)->Option<crate::workspace_resources::DiskSample>{
+        if self.allow(self.rights.read||self.rights.list).is_err(){return None}
+        #[cfg(any(target_os="linux",windows))]
+        {self.inner.disk_sample(self).ok()}
+        #[cfg(not(any(target_os="linux",windows)))]
+        {None}
+    }
     fn allow(&self, right: bool) -> Result<()> {
         ensure!(!self.is_revoked(), "workspace lease revoked");
         ensure!(right, "workspace permission denied");
         Ok(())
     }
+    /// Verify the one fixed scratch directory without listing it or creating
+    /// anything. No fallback to the global temp directory or another path.
+    pub fn temporary_directory_proof(&self)->Result<TemporaryDirectoryProof>{
+        self.allow(self.rights.read||self.rights.list||self.rights.write)?;
+        #[cfg(any(target_os="linux",windows))]
+        {
+            let identity=self.inner.temporary_identity(self)?.ok_or_else(||anyhow::anyhow!("workspace/tmp is absent"))?;
+            Ok(TemporaryDirectoryProof{lease_id:self.lease_id,identity})
+        }
+        #[cfg(not(any(target_os="linux",windows)))]
+        bail!("secure temporary directory unavailable on this platform")
+    }
+
+    /// Owner-approved scratch preparation; only a reviewed WRITE lease may
+    /// create a missing fixed directory. Existing data is never moved/deleted.
+    /// An unsafe existing name fails closed rather than being replaced.
+    pub fn prepare_temporary_directory(&self,approved:bool,current:&dyn Fn()->bool)->Result<TemporaryDirectoryProof>{
+        self.allow(self.rights.write)?;
+        ensure!(approved&&current(),"temporary directory preparation not approved");
+        #[cfg(any(target_os="linux",windows))]
+        {
+            if self.inner.temporary_identity(self)?.is_none(){
+                let path=RelativePath::new("tmp")?;
+                let review=self.review_create_dir(&path)?;
+                self.apply_create_dir_guarded(review,true,current)?;
+            }
+            let proof=self.temporary_directory_proof()?;
+            ensure!(current(),"temporary directory preparation revoked");
+            self.revalidate_temporary_directory(&proof)?;
+            Ok(proof)
+        }
+        #[cfg(not(any(target_os="linux",windows)))]
+        bail!("secure temporary directory unavailable on this platform")
+    }
+
+    pub fn revalidate_temporary_directory(&self,proof:&TemporaryDirectoryProof)->Result<()>{
+        self.allow(self.rights.read||self.rights.list||self.rights.write)?;
+        ensure!(proof.lease_id==self.lease_id,"temporary directory proof belongs to another lease");
+        #[cfg(any(target_os="linux",windows))]
+        {
+            ensure!(self.inner.temporary_identity(self)?==Some(proof.identity),
+                "workspace/tmp identity changed");
+            Ok(())
+        }
+        #[cfg(not(any(target_os="linux",windows)))]
+        bail!("secure temporary directory unavailable on this platform")
+    }
+
     pub fn list(&self, dir: Option<&RelativePath>, limit: usize) -> Result<WorkspaceList> {
         self.list_after(dir, None, limit)
     }
@@ -687,6 +753,8 @@ use linux as platform;
 mod windows;
 #[cfg(windows)]
 use windows as platform;
+#[cfg(windows)]
+pub(crate) use windows::EnvironmentMetadataDir;
 
 #[cfg(target_os = "linux")]
 mod linux {
@@ -1353,6 +1421,18 @@ mod linux {
             );
             Ok(())
         }
+        pub(super) fn disk_sample(&self,lease:&WorkspaceLease)->Result<crate::workspace_resources::DiskSample>{
+            let _gate=self.gate.try_lock().map_err(|_|anyhow!("workspace busy"))?;
+            self.verify(lease)?;
+            let mut stat=std::mem::MaybeUninit::<libc::statvfs>::uninit();
+            ensure!(unsafe{libc::fstatvfs(self.binding.root.as_raw_fd(),stat.as_mut_ptr())}==0,"workspace disk unavailable");
+            let stat=unsafe{stat.assume_init()};
+            let unit=u64::try_from(stat.f_frsize)?;
+            let available=u64::try_from(stat.f_bavail)?.checked_mul(unit).context("workspace disk count overflow")?;
+            let total=u64::try_from(stat.f_blocks)?.checked_mul(unit).context("workspace disk count overflow")?;
+            self.verify(lease)?;
+            crate::workspace_resources::DiskSample::checked(available,total).context("invalid workspace disk count")
+        }
         fn parent(&self, path: &RelativePath) -> Result<(File, String)> {
             let (parent, name) = path.parent_and_name();
             let parent = dir_at(&self.binding.root, parent)?;
@@ -1365,6 +1445,22 @@ mod linux {
                 "workspace parent changed"
             );
             Ok(())
+        }
+        pub(super) fn temporary_identity(&self,lease:&WorkspaceLease)->Result<Option<Identity>>{
+            let _gate=self.gate.lock().map_err(|_|anyhow!("workspace gate unavailable"))?;
+            self.verify(lease)?;
+            let entry=match entry_at(&self.binding.root,"tmp"){
+                Err(e) if e.kind()==io::ErrorKind::NotFound=>{self.verify(lease)?;return Ok(None)}
+                Err(e)=>return Err(e.into()),
+                Ok(entry)=>entry,
+            };
+            let expected=id(&private_dir(&entry)?);
+            let dir=dir_at(&self.binding.root,"tmp")?;
+            ensure!(id(&private_dir(&dir)?)==expected,"workspace/tmp identity changed");
+            self.verify(lease)?;
+            let reopened=dir_at(&self.binding.root,"tmp")?;
+            ensure!(id(&private_dir(&reopened)?)==expected,"workspace/tmp identity changed");
+            Ok(Some(expected))
         }
         pub(super) fn list(
             &self,
@@ -2128,6 +2224,39 @@ mod tests {
         }
 
         #[test]
+        fn owner_tmp_preparation_is_private_fixed_and_identity_fenced(){
+            let f=Fixture::new();
+            let sentinel=f.library.join("outside-sentinel");
+            fs::write(&sentinel,b"outside").unwrap();
+            let readonly=f.lease(WorkspaceRights::READ_ONLY);
+            assert!(readonly.prepare_temporary_directory(true,&||true).is_err());
+            assert!(!f.root.join("tmp").exists());
+            drop(readonly);
+            let lease=f.lease(WorkspaceRights::ALL);
+            assert!(lease.prepare_temporary_directory(false,&||true).is_err());
+            assert!(!f.root.join("tmp").exists());
+            assert!(lease.prepare_temporary_directory(true,&||false).is_err());
+            let proof=lease.prepare_temporary_directory(true,&||true).unwrap();
+            lease.revalidate_temporary_directory(&proof).unwrap();
+            f.write("tmp/live.log",b"preserve running file");
+            lease.prepare_temporary_directory(true,&||true).unwrap();
+            assert_eq!(fs::read(f.root.join("tmp/live.log")).unwrap(),b"preserve running file");
+            let retained=f.root.join("retained-original-tmp");
+            fs::rename(f.root.join("tmp"),&retained).unwrap();
+            std::os::unix::fs::symlink(&f.library,f.root.join("tmp")).unwrap();
+            assert!(lease.revalidate_temporary_directory(&proof).is_err());
+            assert!(lease.prepare_temporary_directory(true,&||true).is_err());
+            assert_eq!(fs::read(&sentinel).unwrap(),b"outside");
+            assert_eq!(fs::read(retained.join("live.log")).unwrap(),b"preserve running file");
+            // Explicitly chosen existing directory with an unrelated name at
+            // tmp is never replaced, even after owner setup approval.
+            fs::remove_file(f.root.join("tmp")).unwrap();
+            fs::write(f.root.join("tmp"),b"existing data").unwrap();
+            assert!(lease.prepare_temporary_directory(true,&||true).is_err());
+            assert_eq!(fs::read(f.root.join("tmp")).unwrap(),b"existing data");
+        }
+
+        #[test]
         fn archive_stream_large_file_keeps_agent_limit_and_exact_digest() {
             use std::io::Write;
             let f = Fixture::new();
@@ -2582,5 +2711,29 @@ mod tests {
                 .is_err());
             let _ = file.as_raw_fd();
         }
+    }
+}
+
+
+#[cfg(all(test,target_os="linux"))]
+mod resource_volume_tests {
+    use super::*;
+    use std::os::unix::fs::DirBuilderExt;
+    #[test]
+    fn actual_reviewed_volume_and_revocation()->Result<()>{
+        let temp=tempfile::tempdir_in(std::env::current_dir()?)?;
+        let workspace=temp.path().join("workspace");
+        let literature=temp.path().join("library");
+        for p in [&workspace,&literature]{std::fs::DirBuilder::new().mode(0o700).create(p)?;}
+        let id=Uuid::new_v4();
+        let lease=WorkspaceRootReview::new(id,&workspace,&literature)?.approve(true,WorkspaceRights::READ_ONLY)?;
+        let sample=lease.disk_sample().expect("actual reviewed volume");
+        assert!(sample.total_bytes>0&&sample.available_bytes<=sample.total_bytes);
+        assert_eq!(sample.low_space,sample.available_bytes<crate::workspace_resources::LOW_DISK_BYTES);
+        lease.revoke();assert!(lease.disk_sample().is_none());
+        drop(lease);
+        let denied=WorkspaceRootReview::new(id,&workspace,&literature)?.approve(true,WorkspaceRights{list:false,read:false,write:false,delete:false})?;
+        assert!(denied.disk_sample().is_none());
+        Ok(())
     }
 }

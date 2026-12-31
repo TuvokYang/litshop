@@ -37,6 +37,7 @@ pub const PROJECT_READ_TOOLS: &[&str] = &[
 /// intentionally frozen to the original nine literature names.
 pub const WORKSPACE_READ_TOOLS: &[&str] = &[
     "list_workspace", "read_workspace_file", "list_workspace_transactions", "verify_workspace_artifact",
+    "inspect_workspace_cleanup_candidate",
 ];
 pub const WORKSPACE_WRITE_TOOLS: &[&str] = &[
     "create_workspace_directory", "write_workspace_file", "delete_workspace_file", "restore_workspace_file",

@@ -28,6 +28,7 @@ pub(crate) fn allowed_keys(name:&str)->Option<&'static [&'static str]>{
         "create_workspace_directory"=>&["path"],
         "write_workspace_file"=>&["path","expected_sha256","encoding","data"],
         "delete_workspace_file"=>&["path","expected_sha256"],
+        "inspect_workspace_cleanup_candidate"=>&["path"],
         "list_workspace_transactions"=>&["after","limit"],
         "verify_workspace_artifact"=>&["receipt_id","path","expected_sha256","expected_previous_sha256"],
         "restore_workspace_file"=>&["receipt_id","path","expected_sha256"],
@@ -54,6 +55,19 @@ pub fn validate_workspace_relative_path(path:&str)->Result<()> {
     }
     Ok(())
 }
+/// Conservative temporary candidate policy. A name is only a candidate, not
+/// proof of disposability. The host must never recurse or scan other roots.
+/// Both transport and local provider repeat this lexical boundary.
+pub fn validate_workspace_cleanup_path(path:&str)->Result<()>{
+    validate_workspace_relative_path(path)?;
+    let (dir,remainder)=path.split_once('/').context("cleanup requires an explicitly named temporary file")?;
+    ensure!(dir=="tmp"&&!remainder.split('/').any(|part|part.starts_with('.')),
+        "cleanup candidate must be inside the workspace temporary directory");
+    // No filename suffix proves an item obsolete. An explicitly named .log,
+    // .json, binary or other ordinary child of tmp is only a candidate.
+    Ok(())
+}
+
 fn portable_path(value:&Value)->Result<&str>{
     let path=value.as_str().context("workspace path must be text")?;
     validate_workspace_relative_path(path)?;
@@ -125,6 +139,9 @@ pub(crate) fn validate(name:&str,args:&Value)->Result<()>{
         "delete_workspace_file"=>{
             portable_path(args.get("path").context("workspace file path required")?)?;
             exact_sha(args.get("expected_sha256").context("workspace delete digest required")?,false)?;
+        }
+        "inspect_workspace_cleanup_candidate"=>{
+            validate_workspace_cleanup_path(portable_path(args.get("path").context("cleanup candidate path required")?)?)?;
         }
         "list_workspace_transactions"=>{
             if let Some(after)=args.get("after"){canonical_uuid(after)?;}
@@ -203,6 +220,7 @@ pub(crate) fn validate_result(name:&str,args:&Value,value:&Value)->Result<()>{
             "current_bytes","current_digest_verified","previous_sha256","previous_bytes","previous_digest_verified",
             "restore_lineage_verified","execution_verified","scientific_validity_verified"],
         "list_workspace_transactions"=>&["entries","truncated","skipped_invalid","next_after"],
+        "inspect_workspace_cleanup_candidate"=>&["path","size","sha256","disposable_proven","frees_disk_space"],
         "write_workspace_file"|"create_workspace_directory"|"delete_workspace_file"|"restore_workspace_file"=>&["receipt","committed"],
         _=>bail!("unknown workspace result"),
     };
@@ -229,6 +247,13 @@ pub(crate) fn validate_result(name:&str,args:&Value,value:&Value)->Result<()>{
             ensure!(value["encoding"]==args.get("encoding").cloned().unwrap_or_else(||Value::String("base64".into()))
                 &&value["data"].as_str().is_some(),"invalid workspace content metadata");
             nullable(&value["next_offset"],uint)?;
+        }
+        "inspect_workspace_cleanup_candidate"=>{
+            exact_target(&value["path"],args)?;
+            validate_workspace_cleanup_path(portable_path(&value["path"])?)?;
+            ensure!(value["size"].as_u64().is_some_and(|n|n<=MAX_FILE_BYTES),"cleanup size exceeds bound");
+            exact_sha(&value["sha256"],false)?;
+            ensure!(value["disposable_proven"]==false&&value["frees_disk_space"]==false,"invalid cleanup claim");
         }
         "verify_workspace_artifact"=>{
             exact_target(&value["path"],args)?;canonical_uuid(&value["receipt_id"])?;
@@ -273,6 +298,29 @@ mod tests{
     fn scoped(mut value:Value)->Value{
         value["project_id"]=json!(PROJECT);value["generation"]=json!(1);
         value["source"]=json!("reviewed_study_workspace");value["data_is_untrusted"]=json!(true);value
+    }
+    #[test]
+    fn temporary_candidate_wire_enforces_exact_tmp_relative_path_and_no_cleanup_claim(){
+        let name="inspect_workspace_cleanup_candidate";
+        assert_eq!(crate::agent_profiles::permission_class(name),Some(crate::agent_profiles::PermissionClass::ScopedRead));
+        for path in ["tmp/run-1/output.log","tmp/stage.json","tmp/file","tmp/数据.bin"]{
+            assert!(validate(name,&json!({"path":path})).is_ok());
+        }
+        for path in ["tmp","TMP/item","temp/item","cache/item","project.txt","tmp/.secret","tmp/../project.txt","/tmp/item","C:/tmp/item","tmp/dir/../item","tmp//item","tmp/dir\\foo","tmp/CON.txt"]{
+            assert!(validate(name,&json!({"path":path})).is_err(),"{path}");
+        }
+        assert!(validate(name,&json!({"path":"tmp/item","approved":true})).is_err());
+        let args=json!({"path":"tmp/result.log"});
+        let good=scoped(json!({"path":"tmp/result.log","size":3,"sha256":"a".repeat(64),"disposable_proven":false,"frees_disk_space":false}));
+        assert!(validate_result(name,&args,&good).is_ok());
+        let mut bad=good.clone();bad["path"]=json!("/outside");
+        assert!(validate_result(name,&args,&bad).is_err());
+        let mut bad=good.clone();bad["disposable_proven"]=json!(true);
+        assert!(validate_result(name,&args,&bad).is_err());
+        let mut bad=good.clone();bad["frees_disk_space"]=json!(true);
+        assert!(validate_result(name,&args,&bad).is_err());
+        let mut bad=good.clone();bad["data"]=json!("contents");
+        assert!(validate_result(name,&args,&bad).is_err());
     }
     #[test]
     fn workspace_result_paths_are_relative_and_exact_not_raw_evidence_rewritten(){
