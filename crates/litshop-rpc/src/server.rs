@@ -95,6 +95,7 @@ pub struct ReadScope {
     agent_settings:Option<crate::agent_settings_owner::AgentSettingsOwner>,
     research_archive:Option<crate::research_archive_owner::Owner>,
     independent_chat:Option<crate::independent_chat_owner::Owner>,
+    pub(crate) independent_agent:Option<crate::independent_agent_runtime::Runtime>,
     inbound_mcp:Option<crate::inbound_mcp_owner::InboundMcpOwner>,
     pub(crate) synthetic_agent:Option<crate::synthetic_agent_runtime::SyntheticAgentRuntime>,
 }
@@ -129,6 +130,7 @@ impl ReadScope {
             inbound_mcp:None,
             research_archive:None,
             independent_chat:None,
+            independent_agent:None,
             synthetic_agent:None,
         })
     }
@@ -198,6 +200,8 @@ impl ReadScope {
             independent_chat_read:self.independent_chat.as_ref().is_some_and(|c|c.active()),
             independent_chat_create:self.independent_chat.as_ref().is_some_and(|c|c.writable()),
             independent_chat_session:self.independent_chat.as_ref().map(|c|c.session().to_owned()).unwrap_or_default(),
+            independent_agent_runtime:self.independent_agent.as_ref().is_some_and(|r|r.active()),
+            independent_agent_session:self.independent_agent.as_ref().map(|r|r.session().to_owned()).unwrap_or_default(),
             max_frame_bytes: MAX_FRAME_BYTES as u32,
             max_page: MAX_PAGE,
             host_pdf_preview: preview as i32,
@@ -244,6 +248,8 @@ impl ReadScope {
             Method::ListIndependentChats(req)=>self.independent_chat.as_ref().ok_or_else(||RpcError::new(-32120,"Standalone conversation owner scope unavailable"))?.list(req).map(Reply::IndependentChatPage),
             Method::ReadIndependentChat(req)=>self.independent_chat.as_ref().ok_or_else(||RpcError::new(-32120,"Standalone conversation owner scope unavailable"))?.read(req).map(Reply::IndependentChatHistory),
             Method::CreateIndependentChat(req)=>self.independent_chat.as_ref().ok_or_else(||RpcError::new(-32120,"Standalone conversation owner scope unavailable"))?.create(&self.library,req).map(Reply::IndependentChatCreated),
+            Method::IndependentAgentStatus(req)=>self.independent_agent.as_mut().ok_or_else(||RpcError::new(-32130,"Standalone ACP runtime unavailable"))?.status(req).map(Reply::IndependentAgentStatus),
+            Method::IndependentAgentControl(req)=>self.independent_agent.as_mut().ok_or_else(||RpcError::new(-32130,"Standalone ACP runtime unavailable"))?.control(req).map(Reply::IndependentAgentControlResult),
             Method::ListLibrary(p) => {
                 let after = cursor(p.after, p.limit)?;
                 self.guarded(|| {
@@ -516,6 +522,7 @@ pub fn serve(mut scope: ReadScope, mut input: impl Read, mut output: impl Write)
                         if let Some(mcp)=scope.inbound_mcp.as_mut(){mcp.activate(p.host.as_ref());}
                         if let Some(agent)=scope.synthetic_agent.as_mut(){agent.activate(p.host.as_ref());}
                         if let Some(chat)=scope.independent_chat.as_mut(){chat.activate(p.host.as_ref());}
+                        if let Some(agent)=scope.independent_agent.as_mut(){agent.activate(p.host.as_ref());}
                         if p.host.as_ref().is_some_and(|h| h.preview_capability) {
                             host_id+=1;
                             // This is a daemon-originated Host request, not a
@@ -613,5 +620,6 @@ pub fn serve(mut scope: ReadScope, mut input: impl Read, mut output: impl Write)
     // Drop still attempts cancellation/reap on an unexpected transport
     // error, but a failed synthetic close must not report clean exit.
     if let Some(agent)=scope.synthetic_agent.as_mut(){agent.shutdown()?;}
+    if let Some(agent)=scope.independent_agent.as_mut(){agent.shutdown()?;}
     Ok(())
 }

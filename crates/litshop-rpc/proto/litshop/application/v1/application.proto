@@ -66,6 +66,10 @@ message Capabilities {
   bool independent_chat_read = 120;
   bool independent_chat_create = 121;
   string independent_chat_session = 122;
+  // Fixture-only real native ACP runtime. Ordinary reviewed catalog owners
+  // and browser preview never receive this permission.
+  bool independent_agent_runtime = 123;
+  string independent_agent_session = 124;
 }
 message HostCapabilities {
   bool preview_capability = 1;
@@ -79,6 +83,7 @@ message HostCapabilities {
   bool inbound_mcp_review = 90;
   bool synthetic_agent_owner = 100;
   bool independent_chat_owner = 120;
+  bool independent_agent_owner = 123;
 }
 message ItemCursor { string title = 1; string id = 2; }
 message ListItems { ItemCursor after = 1; uint32 limit = 2; }
@@ -147,6 +152,8 @@ message ApplicationRequest {
     ListIndependentChats list_independent_chats = 120;
     ReadIndependentChat read_independent_chat = 121;
     CreateIndependentChat create_independent_chat = 122;
+    IndependentAgentStatusRequest independent_agent_status = 123;
+    IndependentAgentControlRequest independent_agent_control = 124;
   }
 }
 message ApplicationResponse {
@@ -180,6 +187,8 @@ message ApplicationResponse {
     IndependentChatPage independent_chat_page = 120;
     IndependentChatHistory independent_chat_history = 121;
     IndependentChatSummary independent_chat_created = 122;
+    IndependentAgentStatus independent_agent_status = 123;
+    IndependentAgentControlResult independent_agent_control_result = 124;
   }
 }
 
@@ -1283,4 +1292,70 @@ message IndependentChatHistory {
 message CreateIndependentChat {
   string owner_session = 1;
   string chat_id = 2;
+}
+
+// The current acceptance implementation is fixed to one compiled-in local
+// synthetic peer. No profile, executable, argv, CWD, MCP, task or role fields.
+enum IndependentAgentPhase {
+  INDEPENDENT_AGENT_PHASE_UNSPECIFIED = 0;
+  INDEPENDENT_AGENT_PHASE_DISCONNECTED = 1;
+  INDEPENDENT_AGENT_PHASE_OPENING = 2;
+  INDEPENDENT_AGENT_PHASE_READY = 3;
+  INDEPENDENT_AGENT_PHASE_RUNNING = 4;
+  INDEPENDENT_AGENT_PHASE_CLOSING = 5;
+  INDEPENDENT_AGENT_PHASE_CLOSED = 6;
+  INDEPENDENT_AGENT_PHASE_FAILED = 7;
+}
+enum IndependentAgentOperation {
+  INDEPENDENT_AGENT_OPERATION_UNSPECIFIED = 0;
+  INDEPENDENT_AGENT_OPERATION_START = 1;
+  INDEPENDENT_AGENT_OPERATION_SEND = 2;
+  INDEPENDENT_AGENT_OPERATION_STOP = 3;
+  INDEPENDENT_AGENT_OPERATION_CLOSE = 4;
+}
+enum IndependentAgentOutcome {
+  INDEPENDENT_AGENT_OUTCOME_UNSPECIFIED = 0;
+  INDEPENDENT_AGENT_OUTCOME_COMPLETED = 1;
+  INDEPENDENT_AGENT_OUTCOME_CANCELLED = 2;
+  INDEPENDENT_AGENT_OUTCOME_INTERRUPTED = 3;
+  INDEPENDENT_AGENT_OUTCOME_FAILED = 4;
+}
+message IndependentAgentStatusRequest {
+  string owner_session = 1;
+  string chat_id = 2;
+}
+message IndependentAgentStatus {
+  string owner_session = 1;
+  string view_id = 2;
+  string chat_id = 3;
+  uint64 catalog_revision = 4;
+  uint32 message_count = 5;
+  IndependentAgentPhase phase = 6;
+  optional string session_epoch = 7;
+  optional uint64 active_turn = 8;
+  optional string active_agent_text = 9;
+  bool can_start = 10;
+  bool can_send = 11;
+  bool can_stop = 12;
+  bool can_close = 13;
+  bool archive_failed = 14;
+  IndependentAgentOutcome last_outcome = 15;
+  bool worker_reaped = 16;
+}
+message IndependentAgentControlRequest {
+  string owner_session = 1;
+  string view_id = 2;
+  string chat_id = 3;
+  uint64 expected_catalog_revision = 4;
+  optional string session_epoch = 5;
+  optional uint64 active_turn = 6;
+  IndependentAgentOperation operation = 7;
+  optional string text = 8;
+}
+message IndependentAgentControlResult {
+  bool accepted = 1;
+  optional uint64 admitted_turn = 2;
+  // False reports an actual uncertain/failed append after transport admission.
+  // Never retry an already admitted prompt on the basis of this flag.
+  bool history_persisted = 3;
 }
