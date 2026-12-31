@@ -743,6 +743,9 @@ impl SessionManager{
     fn open(&mut self,local_id:String,binding:SessionBinding,review:AgentLaunchReview,attach:AcpAttach,saved:Option<SavedConversation>,mut setup:AcpSessionSetup,approved:bool,auth:impl FnOnce(&[AcpAuthMethod])->Option<String>+Send+'static,guard:LaunchGuard)->Result<()>{
         ensure!(approved,"explicit native trust and session approval required");
         binding.validate()?;ensure!(valid_id(&local_id)&&self.entries.len()<MAX_SESSIONS&&!self.entries.contains_key(&local_id),"conversation ID or capacity invalid");
+        // Reject the entire forged research ceiling before the ACP child
+        // opens or a lazy discovery response reaches the model.
+        setup.validate_workload_catalog()?;
         let mut project_launch=setup.project_launch.clone();
         if let Some(attempt)=&setup.task_attempt {
             ensure!(attempt.run_id==local_id,"Task launch does not match attempt");
