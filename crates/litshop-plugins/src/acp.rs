@@ -130,7 +130,7 @@ impl AcpNativeTools {
         // Old literature-only callers retain their exact behavior. Workspace
         // calls must explicitly pass the current turn guard into the typed
         // dispatcher (in particular after a blocking owner approval).
-        ensure!(!definitions.iter().any(|d|d["name"].as_str().is_some_and(|n|crate::ptc_wire::is_name(n)||crate::workspace_wire::is_workspace_tool(n)||crate::public_search_wire::is_public_search_tool(n)||crate::external_tool_wire::is_external_tool(n)||crate::todo_wire::is_todo_tool(n)||crate::reference_wire::is_reference_tool(n)||crate::acquisition_wire::is_tool(n)||n==crate::execution_secret_wire::TOOL||crate::lifecycle_wire::is_tool(n))),
+        ensure!(!definitions.iter().any(|d|d["name"].as_str().is_some_and(|n|crate::ptc_wire::is_name(n)||crate::workspace_wire::is_workspace_tool(n)||crate::public_search_wire::is_public_search_tool(n)||crate::external_tool_wire::is_external_tool(n)||crate::todo_wire::is_todo_tool(n)||crate::reference_wire::is_reference_tool(n)||crate::acquisition_wire::is_tool(n)||n==crate::execution_secret_wire::TOOL||crate::lifecycle_wire::is_tool(n)||n=="run_subagent")),
             "Workspace, external and TODO tools require the guarded native dispatcher");
         Self::new_guarded(definitions,move |name,args,_guard|dispatch(name,args))
     }
@@ -197,6 +197,7 @@ pub struct AcpSessionSetup {
     lifecycle_renewal:Option<Arc<dyn Fn()->Result<()>+Send+Sync>>,
     pub(crate) task_attempt:Option<crate::agent_loop::TaskAttemptBinding>,
     pub(crate) project_launch:Option<crate::turn_transcript::TranscriptScope>,
+    pub(crate) independent_workspace_id:Option<String>,
     pub(crate) security_alerts:Option<crate::execution_security_signal::SecurityAlertChannel>,
     pub(crate) native_loop:Option<Arc<dyn NativeLoopHost>>,
     pub(crate) xml_lazy:Option<Arc<dyn LazyNativeView>>,
@@ -214,15 +215,30 @@ impl AcpSessionSetup {
                 "Invalid bounded research prompt"
             );
         }
-        Ok(Self { native, system_prompt, guard: None, session_guard: None, lifecycle_renewal:None,xml_lazy:None,xml_catalog:None,native_loop:None,project_launch:None,task_attempt:None,security_alerts:None })
+        Ok(Self { native, system_prompt, guard: None, session_guard: None, lifecycle_renewal:None,xml_lazy:None,xml_catalog:None,native_loop:None,project_launch:None,independent_workspace_id:None,task_attempt:None,security_alerts:None })
     }
 
     /// Bind an app-launched research conversation before any process spawn.
     /// This labels ownership; it grants no library or workspace access.
     pub fn for_project(mut self,project_id:&str,project_revision:u64)->Result<Self>{
+        ensure!(self.independent_workspace_id.is_none(),"Independent workspace cannot acquire a research launch scope");
         let scope=crate::turn_transcript::TranscriptScope{project_id:Some(project_id.to_owned()),project_revision:Some(project_revision),task_id:None,task_attempt_id:None};
         scope.validate()?;ensure!(self.project_launch.as_ref().is_none_or(|p|*p==scope),"Project launch already bound");
         self.project_launch=Some(scope);Ok(self)
+    }
+    /// Bind an actual independent chat workspace owner. This is a label on
+    /// a host-reviewed lease, never a grant or a synthetic research project.
+    pub fn for_independent_workspace(self,chat_id:&str)->Result<Self>{
+        self.for_independent_chat(chat_id)
+    }
+    pub fn for_independent_chat(mut self,chat_id:&str)->Result<Self>{
+        let id=uuid::Uuid::parse_str(chat_id)?;
+        ensure!(!id.is_nil()&&id.to_string()==chat_id&&id.get_version_num()==4
+            &&self.project_launch.is_none()&&self.task_attempt.is_none()
+            &&self.independent_workspace_id.as_deref().is_none_or(|old|old==chat_id),
+            "Invalid independent workspace binding");
+        self.independent_workspace_id=Some(chat_id.to_owned());
+        Ok(self)
     }
     /// Scheduler binds the exact durable task attempt before any child launch.
     pub fn for_task(mut self,attempt:crate::agent_loop::TaskAttemptBinding)->Result<Self>{
@@ -274,7 +290,14 @@ impl AcpSessionSetup {
     /// profile capability flag. Both raw and lazy native names are checked
     /// against the full immutable ceiling; XML checks its full reviewed list.
     pub(crate) fn validate_workload_catalog(&self)->Result<()> {
-        if self.project_launch.is_some(){return Ok(())}
+        let has_child=self.native.as_ref().is_some_and(|n|n.names.contains("run_subagent"))
+            ||self.xml_catalog.as_ref().is_some_and(|(n,_)|n.contains("run_subagent"));
+        ensure!(!has_child||(self.independent_workspace_id.is_some()&&self.project_launch.is_none()&&self.task_attempt.is_none()),
+            "Temporary subagent requires an independent parent conversation");
+        if self.project_launch.is_some(){
+            ensure!(self.independent_workspace_id.is_none(),"Independent workspace cannot be a research project");
+            return Ok(())
+        }
         let is_research_control=|name:&str|{
             crate::todo_wire::is_todo_tool(name)
                 || name==crate::lifecycle_wire::TASK_DESCRIPTOR
@@ -286,6 +309,12 @@ impl AcpSessionSetup {
             &&self.xml_catalog.as_ref().is_none_or(|(names,_)|!names.iter().any(|name|is_research_control(name))),
             "Independent conversation cannot use research scheduler tools");
         Ok(())
+    }
+    pub(crate) fn manager_workspace_binding_current(&self,local:&str)->bool{
+        let workspace=self.native.as_ref().is_some_and(|n|n.names.iter().any(|v|crate::workspace_wire::is_workspace_tool(v)))
+            ||self.xml_catalog.as_ref().is_some_and(|(names,_)|names.iter().any(|v|crate::workspace_wire::is_workspace_tool(v)));
+        self.independent_workspace_id.as_deref().is_none_or(|id|id==local)
+            &&(!workspace||self.project_launch.is_some()||self.independent_workspace_id.is_some())
     }
     pub(crate) fn native_loop_names(&self)->Option<std::collections::BTreeSet<String>>{self.native.as_ref().map(|n|n.names.iter().cloned().collect())}
     pub(crate) fn xml_guard(&self)->Option<Arc<dyn Fn()->bool+Send+Sync>>{self.session_guard.clone()}
@@ -545,6 +574,24 @@ impl std::fmt::Display for NativeResearchDenied{
 }
 impl std::error::Error for NativeResearchDenied{}
 pub fn native_research_denied()->anyhow::Error{anyhow::Error::new(NativeResearchDenied)}
+
+/// Exact local precondition failure. Never construct after a mutation may
+/// have started. No path, provider output or backend diagnostic is retained
+/// in the model-visible error.
+#[derive(Debug)]
+pub struct WorkspaceCheckpointBlocked;
+impl std::fmt::Display for WorkspaceCheckpointBlocked{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{
+        f.write_str(WORKSPACE_CHECKPOINT_BLOCKED_MESSAGE)
+    }
+}
+impl std::error::Error for WorkspaceCheckpointBlocked{}
+pub const WORKSPACE_CHECKPOINT_BLOCKED_MESSAGE:&str =
+    "Workspace checkpoint unavailable or stale; no requested file change was attempted. Ask the user to check snapshot storage and explicitly retry.";
+pub fn is_definite_precommit_denial(error:&anyhow::Error)->bool{
+    error.is::<NativeResearchDenied>()||error.is::<WorkspaceCheckpointBlocked>()
+}
+
 
 #[derive(Debug,Clone,Copy,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(rename_all="snake_case")]
@@ -1148,6 +1195,10 @@ impl AcpClient {
                 if name==crate::execution_secret_wire::TOOL{crate::execution_secret_wire::parse(args).map_err(|_|native_research_denied())?;}
                 if crate::reference_wire::is_reference_tool(name){crate::reference_wire::parse(name,args).map_err(|_|native_research_denied())?;}
                 if crate::lifecycle_wire::is_tool(name){crate::lifecycle_wire::parse(name,args).map_err(|_|native_research_denied())?;}
+                if name==crate::subagent_wire::TOOL{
+                    if self.session_setup.independent_workspace_id.is_none(){return Err(native_research_denied())}
+                    crate::subagent_wire::parse(args).map_err(|_|native_research_denied())?;
+                }
                 // This callback may be checked inside the provider's exact
                 // project commit lock. Never take a project/session lock or
                 // do disk-backed authorization in the borrowed turn guard.
@@ -1163,7 +1214,15 @@ impl AcpClient {
                 let invocation=permit.as_ref().map(|p|NativeInvocation::admitted(p,call_id));
                 let result=if let Some(view)=native.lazy.as_ref().filter(|_|name=="load"){view.load(args)}else{(native.dispatch)(name,args,tool_guard,invocation)}.and_then(|value|{
                     if crate::workspace_wire::is_workspace_tool(name){
-                        crate::workspace_wire::validate_result(name,args,&value)?;
+                        if let Some(id)=self.session_setup.independent_workspace_id.as_deref(){
+                            crate::workspace_wire::validate_independent_result(name,args,&value,id)?;
+                        }else{
+                            crate::workspace_wire::validate_result(name,args,&value)?;
+                        }
+                    }
+                    if name==crate::subagent_wire::TOOL{
+                        let owner=self.session_setup.independent_workspace_id.as_deref().context("Independent parent unavailable")?;
+                        crate::subagent_wire::validate_result(args,&value,owner)?;
                     }
                     Ok(value)
                 });
@@ -1175,7 +1234,7 @@ impl AcpClient {
                 let result=result.and_then(|value|{self.result_guard.check_json(&value)?;Ok(value)});
                 if let (Some(host),Some(p))=(&self.session_setup.native_loop,&permit){
                     use crate::agent_loop::ToolResult;
-                    let msg=match &result{Ok(v)=>ToolResult::Returned(v.clone()),Err(e) if e.is::<NativeResearchDenied>()=>ToolResult::Denied,Err(_)=>ToolResult::Uncertain};
+                    let msg=match &result{Ok(v)=>ToolResult::Returned(v.clone()),Err(e) if is_definite_precommit_denial(e)=>ToolResult::Denied,Err(_)=>ToolResult::Uncertain};
                     logical_reply=Some(host.returned(p,msg)?);
                 }
                 let value=result?;
@@ -1197,13 +1256,14 @@ impl AcpClient {
                 Ok(json!({"value":value}))
             })();
             let success=response.is_ok();
-            let definite_denial=response.as_ref().err().is_some_and(|e|e.is::<NativeResearchDenied>());
+            let definite_denial=response.as_ref().err().is_some_and(is_definite_precommit_denial);
             let sent=match response {
                 Ok(result)=>self.send(json!({"jsonrpc":"2.0","id":id,"result":result})),
                 // A cancelled turn after confirmed publication cannot send
                 // its receipt, but should not tell the child to retry a
                 // mutation that is already committed. Close instead.
                 Err(_) if self.reference_terminal.is_some()=>Ok(()),
+                Err(error) if error.is::<WorkspaceCheckpointBlocked>()=>self.send(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":WORKSPACE_CHECKPOINT_BLOCKED_MESSAGE}})),
                 Err(_)=>self.send(json!({"jsonrpc":"2.0","id":id,"error":{"code":-32000,"message":"Native tool denied, unavailable or outcome uncertain; inspect current state before retrying"}}))
             };
             if sent.is_ok()&&(success||definite_denial){if let (Some(host),Some(p))=(&self.session_setup.native_loop,&logical_reply){host.sent(p)?;}}

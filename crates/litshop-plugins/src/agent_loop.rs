@@ -199,6 +199,7 @@ impl State {
 }
 pub struct LoopMachine {
     binding:LoopBinding,key:LoopKey,policy:LoopPolicy,state:State,
+    independent_workspace_id:Option<String>,
     created:Instant,deadline:Instant,last_time:Instant,sequence:u64,
     origin:Option<StartOrigin>,initial_turn:Option<u64>,last_turn:Option<u64>,
     rounds:u32,calls:u32,bytes:u64,seen:BTreeSet<String>,
@@ -208,9 +209,24 @@ impl LoopMachine {
     pub fn new(binding:LoopBinding,policy:LoopPolicy,now:Instant)->Result<Self>{
         binding.validate()?;policy.validate()?;
         let deadline=now.checked_add(policy.attempt_timeout).ok_or_else(||anyhow!("Invalid attempt deadline"))?;
-        Ok(Self{key:LoopKey{session_epoch:binding.session_epoch.clone(),logical_id:uuid::Uuid::new_v4().to_string()},binding,policy,state:State::Idle,
+        Ok(Self{key:LoopKey{session_epoch:binding.session_epoch.clone(),logical_id:uuid::Uuid::new_v4().to_string()},binding,policy,state:State::Idle,independent_workspace_id:None,
             created:now,deadline,last_time:now,sequence:0,origin:None,initial_turn:None,last_turn:None,rounds:0,calls:0,bytes:0,
             seen:BTreeSet::new(),report:None,local_reference_committed:false,provider_end_turn_verified:false})
+    }
+    pub(crate) fn with_independent_workspace(mut self,identity:Option<String>)->Result<Self>{
+        if let Some(id)=identity.as_ref(){
+            ensure!(uuid(id)&&self.binding.task_attempt.is_none()&&self.binding.local_id==*id,
+                "Invalid independent workspace attempt binding");
+        }
+        self.independent_workspace_id=identity;
+        Ok(self)
+    }
+    fn validate_workspace_result(&self,call:&XmlToolCall,value:&Value)->Result<()>{
+        if let Some(id)=self.independent_workspace_id.as_deref(){
+            crate::workspace_wire::validate_independent_result(&call.name,&call.arguments,value,id)
+        }else{
+            crate::workspace_wire::validate_result(&call.name,&call.arguments,value)
+        }
     }
     pub fn key(&self)->&LoopKey{&self.key}
     pub fn binding(&self)->&LoopBinding{&self.binding}
@@ -256,6 +272,9 @@ impl LoopMachine {
             return Err(TerminalReason::Denied);
         }
         if self.calls>=self.policy.max_tool_calls||!self.add_bytes(bytes){return Err(TerminalReason::BudgetExceeded);}
+        if call.name==crate::subagent_wire::TOOL&&(self.independent_workspace_id.is_none()||crate::subagent_wire::parse(&call.arguments).is_err()){
+            return Err(TerminalReason::Denied);
+        }
         self.calls+=1;self.seen.insert(call.id.clone());Ok(())
     }
     fn begin_provider(&mut self,turn:u64,digest:String,input_bytes:usize,continuation:Option<String>)->Vec<LoopEffect>{
@@ -379,7 +398,11 @@ impl LoopMachine {
         let reply=match result{
             ToolResult::Returned(value)=>{
                 if crate::workspace_wire::is_workspace_tool(&call.name)&&
-                    crate::workspace_wire::validate_result(&call.name,&call.arguments,&value).is_err(){
+                    self.validate_workspace_result(&call,&value).is_err(){
+                    return Ok(self.stop(TerminalReason::Interrupted));
+                }
+                if call.name==crate::subagent_wire::TOOL&&
+                    self.independent_workspace_id.as_deref().is_none_or(|id|crate::subagent_wire::validate_result(&call.arguments,&value,id).is_err()){
                     return Ok(self.stop(TerminalReason::Interrupted));
                 }
                 self.record_receipt(&call,&value)?;
@@ -440,7 +463,11 @@ impl LoopMachine {
             ToolResult::Uncertain=>return Ok(self.stop(TerminalReason::Interrupted)),
         };
         if crate::workspace_wire::is_workspace_tool(&call.name)&&
-            crate::workspace_wire::validate_result(&call.name,&call.arguments,&value).is_err(){
+            self.validate_workspace_result(&call,&value).is_err(){
+            return Ok(self.stop(TerminalReason::Interrupted));
+        }
+        if call.name==crate::subagent_wire::TOOL&&
+            self.independent_workspace_id.as_deref().is_none_or(|id|crate::subagent_wire::validate_result(&call.arguments,&value,id).is_err()){
             return Ok(self.stop(TerminalReason::Interrupted));
         }
         self.record_receipt(&call,&value)?;
@@ -448,7 +475,7 @@ impl LoopMachine {
         let bytes=serde_json::to_vec(&value)?.len();
         if !self.add_bytes(bytes){return Ok(self.finish(TerminalReason::BudgetExceeded));}
         if self.report.is_some(){return Ok(self.finish(self.completed_reason()));}
-        let wire=match research_xml::encode_tool_result(&call,&value){Ok(v)=>v,Err(_)=>return Ok(self.finish(TerminalReason::Failed))};
+        let wire=match research_xml::encode_scoped_tool_result(&call,&value,self.independent_workspace_id.as_deref()){Ok(v)=>v,Err(_)=>return Ok(self.finish(TerminalReason::Failed))};
         let deadline=self.checked_review_deadline(now);let ticket=self.ticket(ticket.turn);
         self.state=State::Disclosure(Disclosure{ticket:ticket.clone(),wire:wire.clone(),deadline});
         Ok(vec![LoopEffect::ReviewXmlResult{ticket,value,wire}])
@@ -522,6 +549,36 @@ mod tests {
         let mut effects=event(m,n,LoopEvent::XmlResult{ticket:permit.token().clone(),result:ToolResult::Returned(json!({"evidence":"local"}))});
         let LoopEffect::ReviewXmlResult{ticket,value,wire}=effects.remove(0)else{panic!()};
         assert_eq!(value["evidence"],"local");assert!(wire.contains("untrusted_json"));(ticket,wire)
+    }
+    #[test]
+    fn independent_xml_loop_requires_exact_workspace_and_child_owner(){
+        let owner=uuid::Uuid::new_v4().to_string();
+        let foreign=uuid::Uuid::new_v4().to_string();
+        let candidate=uuid::Uuid::new_v4().to_string();
+        for (tool,args,valid) in [
+            ("read_workspace_file",json!({"path":"sample.txt","encoding":"utf8"}),json!({
+                "chat_id":owner,"source":"reviewed_chat_workspace","data_is_untrusted":true,
+                "path":"sample.txt","offset":0,"total_bytes":1,"sha256":"a".repeat(64),
+                "encoding":"utf8","data":"a","next_offset":null
+            })),
+            (crate::subagent_wire::TOOL,json!({"candidate_id":candidate,"instruction":"Review the findings"}),
+                json!({"chat_id":owner,"candidate_id":candidate,"invocation_id":uuid::Uuid::new_v4(),"status":"completed","report":"Findings","elapsed_ms":10,"worker_reaped":true}))
+        ]{
+            for valid_scope in [true,false]{
+                let mut b=binding(LoopProtocol::Xml,&[tool]);b.local_id=owner.clone();
+                let n=Instant::now();
+                let mut m=LoopMachine::new(b,LoopPolicy::default(),n).unwrap().with_independent_workspace(Some(owner.clone())).unwrap();
+                start(&mut m,n,StartOrigin::OwnerReviewed);
+                let mut e=provider(&mut m,n,1,xml_call("invocation",tool,&args));
+                let LoopEffect::ReviewXmlTool{ticket,..}=e.remove(0)else{panic!("missing owner review")};
+                let p=execute(&mut m,n,ticket);
+                let mut value=valid.clone();
+                if !valid_scope{value["chat_id"]=json!(foreign);}
+                let effects=event(&mut m,n,LoopEvent::XmlResult{ticket:p.token().clone(),result:ToolResult::Returned(value)});
+                assert_eq!(effects.iter().any(|e|matches!(e,LoopEffect::ReviewXmlResult{..})),valid_scope);
+                if !valid_scope{assert!(!effects.iter().any(|e|matches!(e,LoopEffect::DispatchProvider{..})));}
+            }
+        }
     }
     #[test]
     fn physical_xml_end_turn_is_not_logical_queue_completion(){
