@@ -21,6 +21,7 @@
 #include <string_view>
 #include <utility>
 #include <vector>
+#include "wte_fs_capability.hpp"
 
 #if !defined(__linux__)
 #error "This research fixture has only a Linux implementation; do not claim native Windows/macOS support."
@@ -81,6 +82,11 @@ struct Stamp {
             && same_time(modified, o.modified) && same_time(changed, o.changed);
     }
 };
+fs::FileStamp portable_stamp(const Stamp& s) {
+    return {{fs::Host::Linux,{static_cast<U64>(s.dev),0},{static_cast<U64>(s.ino),0}},
+        static_cast<U64>(s.size),s.mode,
+        {s.modified.tv_sec,s.modified.tv_nsec},{s.changed.tv_sec,s.changed.tv_nsec}};
+}
 Stamp stamp(const Fd& f) {
     auto s = stat_fd(f);
     return {s.st_dev, s.st_ino, s.st_mode & 0777, s.st_size, s.st_mtim, s.st_ctim};
@@ -357,46 +363,77 @@ void overwrite(const Root& r, const Path& path, std::string_view data) {
     write_all(*f, data.data(), data.size());
     checked(::fsync(f->get()), "fsync overwritten fixture");
 }
-struct CopyStats { U64 attempted{}, reflinked{}, fallback{}, physical_bytes{}, logical_bytes{}; };
+using CopyStats=fs::CopyStats;
+class LinuxCopyPrimitive {
+public:
+    using Handle=Fd;
+    struct Target { const Root& root;const Path& path; };
+    fs::Proof inspect(const Fd& fd) const {
+        auto actual=stat_fd(fd);
+        auto valid=S_ISREG(actual.st_mode)&&actual.st_size>=0
+            &&static_cast<U64>(actual.st_size)<=FILE_LIMIT;
+        Stamp raw{actual.st_dev,actual.st_ino,actual.st_mode&0777,actual.st_size,actual.st_mtim,actual.st_ctim};
+        return {portable_stamp(raw),static_cast<U64>(actual.st_nlink),valid,
+            actual.st_uid==::geteuid()&&!(actual.st_mode&(S_ISUID|S_ISGID)),valid};
+    }
+    fs::Strategy plan(const Target& target,const fs::Proof& source) const {
+        auto volume=target.root.identity().first;
+        fs::CapabilityFacts facts{fs::Host::Linux};facts.host_admitted=true;
+        facts.local_same_volume=source.stamp.id.volume[0]==static_cast<U64>(volume);
+        facts.checked_ordinary_metadata=source.safe();return fs::choose(facts);
+    }
+    bool bound(const Target& target,const Fd& fd) const {
+        auto opened=target.root.open(target.path);
+        return opened&&inspect(*opened).stamp.id==inspect(fd).stamp.id;
+    }
+    fs::CloneAttempt<Fd> try_clone(const Fd& src,const Target& target,const fs::Proof& before,fs::Strategy strategy) const {
+        require(strategy==fs::Strategy::LinuxFiclone,"unexpected Linux strategy");
+        auto dst=target.root.create(target.path);
+        auto proof=inspect(dst);fs::validate_fresh(before,proof);
+        require(bound(target,dst)&&inspect(src)==before,"target/source changed before clone");
+        auto outcome=fs::CloneOutcome::Success;
+        if(::ioctl(dst.get(),FICLONE,src.get())!=0) {
+            // Known not-supported replies only. EINVAL may be malformed or
+            // unsupported; do not hide an ambiguous failure as fallback.
+            int e=errno;
+            outcome=(e==EOPNOTSUPP||e==ENOTTY||e==EXDEV||e==ENOSYS)
+                ?fs::CloneOutcome::Unsupported:fs::CloneOutcome::Failed;
+        }
+        return {outcome,std::move(dst),proof.stamp.id};
+    }
+    Fd stream_target(const Target& target,fs::CloneAttempt<Fd>&& attempt,const fs::Proof& before) const {
+        if(!attempt.owned_target) {
+            require(!attempt.owned_identity,"missing owned clone handle");
+            return target.root.create(target.path);
+        }
+        auto dst=std::move(*attempt.owned_target);auto proof=inspect(dst);
+        require(attempt.owned_identity&&proof.safe()&&proof.stamp.id==*attempt.owned_identity
+            &&proof.stamp.id!=before.stamp.id&&bound(target,dst),
+            "unsupported clone left untrusted target");
+        checked(::ftruncate(dst.get(),0),"reset owned failed clone");
+        return dst;
+    }
+    U64 stream(const Fd& src,const Fd& dst,U64 bytes) const {
+        require(::lseek(dst.get(),0,SEEK_SET)==0,"stream destination seek");
+        std::array<char,64*1024> buffer{};
+        for(U64 off=0;off<bytes;) {
+            auto n=static_cast<std::size_t>(std::min<U64>(bytes-off,buffer.size()));
+            require(read_at(src,buffer.data(),n,static_cast<off_t>(off))==n,"source changed during stream");
+            write_all(dst,buffer.data(),n);off+=n;
+        }
+        return bytes;
+    }
+    void flush(const Fd& dst) const { checked(::fsync(dst.get()),"fsync verified copy"); }
+    bool equal_bytes(const Fd& a,const Fd& b) const { return bytes_equal(a,b); }
+};
 class Copier {
     bool force_copy_;
+    LinuxCopyPrimitive primitive_;
 public:
     CopyStats stats;
-    explicit Copier(bool force_copy) : force_copy_(force_copy) {}
-    void duplicate(const Fd& src, const Fd& dst) {
-        auto before = stamp(src);
-        auto out = stamp(dst);
-        require(before.dev == out.dev && before.ino != out.ino
-            && out.size == 0 && before.size >= 0, "destination must be a fresh independent inode");
-        bool clone = false;
-        if (!force_copy_) {
-            ++stats.attempted;
-            if (::ioctl(dst.get(), FICLONE, src.get()) == 0) {
-                clone = true;
-                ++stats.reflinked;
-            } else {
-                // Only known unsupported combinations fall back. Disk-full,
-                // I/O and other failures must not masquerade as success.
-                int e = errno;
-                require(e == EOPNOTSUPP || e == ENOTTY || e == EINVAL ||
-                        e == EXDEV || e == ENOSYS, "FICLONE failed beyond supported fallback");
-            }
-        }
-        if (!clone) {
-            ++stats.fallback;
-            checked(::ftruncate(dst.get(), 0), "reset failed clone");
-            std::array<char, 64 * 1024> buffer{};
-            for (off_t off = 0; off < before.size;) {
-                auto n = static_cast<std::size_t>(std::min<off_t>(before.size - off, buffer.size()));
-                require(read_at(src, buffer.data(), n, off) == n, "source changed during copy");
-                write_all(dst, buffer.data(), n);
-                off += static_cast<off_t>(n);
-                stats.physical_bytes += n; // userspace copied bytes, not device allocation
-            }
-        }
-        checked(::fsync(dst.get()), "fsync cloned or copied bytes");
-        require(stamp(src) == before && bytes_equal(src, dst), "copy verification failed");
-        stats.logical_bytes += static_cast<U64>(before.size);
+    explicit Copier(bool force_copy):force_copy_(force_copy){}
+    Fd duplicate(const Fd& src,const Root& root,const Path& target) {
+        return fs::verified_copy(primitive_,src,LinuxCopyPrimitive::Target{root,target},force_copy_,stats);
     }
 };
 using VersionId = U64;
@@ -414,8 +451,7 @@ public:
         VersionId id = next_id_++;
         while (root_.open(name(id))) id = next_id_++; // safe orphan skip on restart
         auto m = metadata(source);
-        auto out = root_.create(name(id));
-        copy_.duplicate(source, out);
+        auto out = copy_.duplicate(source, root_, name(id));
         require(metadata(source)==m,"source metadata changed while sealing");
         // Read-only by this API; the ordinary owner is not a containment
         // boundary. Production needs separate inaccessible host storage.
@@ -451,8 +487,7 @@ public:
     }
     void materialize(VersionId id, const Root& target, const Path& path) {
         auto source = open_verified(id);
-        auto out = target.create(path);
-        copy_.duplicate(source, out);
+        auto out = copy_.duplicate(source,target,path);
         apply_metadata(out, entries_.at(id).metadata);
         checked(::fsync(out.get()), "fsync materialized version");
         target.flush_parent(path);
@@ -1146,8 +1181,7 @@ public:
         auto slot = view.resolve(name);
         require(slot.kind == Slot::Kind::Upper, "ordinary upper output missing");
         auto source = view.upper_file(slot);
-        auto target = live_.create(name);
-        copy_.duplicate(source, target);
+        auto target = copy_.duplicate(source,live_,name);
         apply_metadata(target, metadata(source));
         checked(::fsync(target.get()), "fsync ordinary output");
         live_.flush_parent(name);
@@ -1158,6 +1192,140 @@ public:
 
 namespace {
 using namespace wte;
+// Pure policy/contract tests use in-memory handles, never claim native
+// Windows/macOS I/O or actual reflink performance.
+class FakeCopyPrimitive {
+public:
+    using Handle=unsigned;
+    using Target=unsigned;
+    enum Mode { Clone, UnsupportedAbsent, UnsupportedOwned, Failed, Conflict, Alias, Drift, ShortStream };
+    Mode mode;
+    std::string data[2]{"portable receipt payload",""};
+    fs::Proof proof[2]{
+        {{{fs::Host::Darwin,{1,0},{0x40,0x10}},23,0600,{1,2},{3,4}},1,true,true,true},
+        {{{fs::Host::Darwin,{1,0},{0x40,0x11}},0,0600,{1,2},{3,4}},1,true,true,true}
+    };
+    unsigned stream_calls=0;
+    explicit FakeCopyPrimitive(Mode choice):mode(choice){proof[0].stamp.bytes=data[0].size();}
+    fs::Proof inspect(Handle h) const{return proof[h];}
+    fs::Strategy plan(Target,const fs::Proof&)const{return fs::Strategy::DarwinCloneChild;}
+    fs::CloneAttempt<Handle> try_clone(Handle src,Target dst,const fs::Proof&,fs::Strategy) {
+        if(mode==Failed)return {fs::CloneOutcome::Failed,std::nullopt,std::nullopt};
+        if(mode==Conflict)return {fs::CloneOutcome::Conflict,std::nullopt,std::nullopt};
+        if(mode==UnsupportedAbsent||mode==Drift||mode==ShortStream)
+            return {fs::CloneOutcome::Unsupported,std::nullopt,std::nullopt};
+        if(mode==UnsupportedOwned)return {fs::CloneOutcome::Unsupported,dst,proof[dst].stamp.id};
+        if(mode==Alias)return {fs::CloneOutcome::Success,src,proof[src].stamp.id};
+        data[dst]=data[src];proof[dst].stamp.bytes=proof[src].stamp.bytes;
+        return {fs::CloneOutcome::Success,dst,proof[dst].stamp.id};
+    }
+    Handle stream_target(Target dst,fs::CloneAttempt<Handle>&& a,const fs::Proof&) {
+        if(a.owned_target)require(*a.owned_target==dst&&a.owned_identity==proof[dst].stamp.id,"fake invalid owned target");
+        data[dst].clear();proof[dst].stamp.bytes=0;return dst;
+    }
+    U64 stream(Handle src,Handle dst,U64 n) {
+        ++stream_calls;data[dst]=data[src];proof[dst].stamp.bytes=n;
+        if(mode==Drift)++proof[src].stamp.changed[0];
+        return mode==ShortStream?n-1:n;
+    }
+    void flush(Handle)const{}
+    bool bound(Target target,Handle h)const{return target==h;}
+    bool equal_bytes(Handle a,Handle b)const{return data[a]==data[b];}
+};
+void run_fs_capability() {
+    fs::CapabilityFacts refs{fs::Host::Windows,fs::Volume::ReFS};
+    refs.local_same_volume=true;refs.checked_ordinary_metadata=true;
+    refs.block_refcounts=true;refs.integrity_match=true;refs.sparse_plain=true;refs.cluster_bytes=4096;
+    require(fs::choose(refs)==fs::Strategy::Disabled,"unadmitted Windows candidate active");
+    refs.host_admitted=true; // synthetic planning ONLY
+    require(fs::choose(refs)==fs::Strategy::RefsExtents,"ReFS plan failed");
+    auto ntfs=refs;ntfs.volume=fs::Volume::NTFS;
+    require(fs::choose(ntfs)==fs::Strategy::Stream,"NTFS misreported block clone");
+    auto unsupported=refs;unsupported.block_refcounts=false;
+    require(fs::choose(unsupported)==fs::Strategy::Stream,"refcount missing clone fallback");
+    unsupported=refs;unsupported.integrity_match=false;
+    require(fs::choose(unsupported)==fs::Strategy::Stream,"integrity mismatch attempted native clone");
+    unsupported=refs;unsupported.sparse_plain=false;
+    require(fs::choose(unsupported)==fs::Strategy::Disabled,"unverified sparse metadata flattened");
+    unsupported=refs;unsupported.local_same_volume=false;
+    require(fs::choose(unsupported)==fs::Strategy::Disabled,"cross-volume plan admitted");
+    fs::RefsRanges ranges((5ULL<<30)+123,4096);
+    U64 cursor=0;unsigned count=0;
+    while(auto next=ranges.next(cursor)) {
+        require(next->offset==cursor&&next->length>0&&next->length<(1ULL<<32)
+            &&next->length%4096==0,"unsafe ReFS extent plan");
+        cursor+=next->length;++count;
+    }
+    require(count==2&&cursor==(5ULL<<30)&&ranges.streamed_tail().length==123
+        &&ranges.streamed_tail().offset==cursor&&ranges.eof()==cursor+123,"ReFS tail plan");
+    fs::RefsRanges tiny(123,65536);
+    require(!tiny.next(0)&&tiny.streamed_tail().length==123,"short ReFS file not streamed");
+    fs::CapabilityFacts apfs{fs::Host::Darwin,fs::Volume::APFS};
+    apfs.local_same_volume=true;apfs.checked_ordinary_metadata=true;apfs.clone_volume_flag=true;apfs.absent_leaf=true;
+    require(fs::choose(apfs)==fs::Strategy::Disabled,"unadmitted Darwin candidate active");
+    apfs.host_admitted=true;
+    require(fs::choose(apfs)==fs::Strategy::DarwinCloneChild,"Darwin absent-child plan");
+    apfs.absent_leaf=false;
+    require(fs::choose(apfs)==fs::Strategy::Disabled,"Darwin clone target collision allowed");
+    apfs.absent_leaf=true;apfs.clone_volume_flag=false;
+    require(fs::choose(apfs)==fs::Strategy::Stream,"Darwin missing volume capability misreported");
+    fs::FileStamp a{{fs::Host::Windows,{1,0},{100,1}},3,0,{1,2},{3,4}};
+    auto renamed=a;renamed.changed={10,20};
+    require(fs::same_renamed_object(a,renamed),"rename change stamp misclassified");
+    renamed.id.object[1]=2;
+    require(!fs::same_renamed_object(a,renamed),"128-bit ReFS identity truncated");
+    renamed=a;renamed.modified={9,9};
+    require(!fs::same_renamed_object(a,renamed),"mtime drift accepted");
+    for(auto mode:{FakeCopyPrimitive::Clone,FakeCopyPrimitive::UnsupportedAbsent,FakeCopyPrimitive::UnsupportedOwned,
+        FakeCopyPrimitive::Failed,FakeCopyPrimitive::Conflict,FakeCopyPrimitive::Alias,FakeCopyPrimitive::Drift,FakeCopyPrimitive::ShortStream}) {
+        FakeCopyPrimitive fake(mode);CopyStats stats;
+        bool ok=true;
+        try{static_cast<void>(fs::verified_copy(fake,0,1,false,stats));}
+        catch(const std::exception&){ok=false;}
+        bool expect=mode==FakeCopyPrimitive::Clone||mode==FakeCopyPrimitive::UnsupportedAbsent||mode==FakeCopyPrimitive::UnsupportedOwned;
+        require(ok==expect,"portable receipt/failure case differs");
+        if(mode==FakeCopyPrimitive::Failed||mode==FakeCopyPrimitive::Conflict||mode==FakeCopyPrimitive::Alias)
+            require(fake.stream_calls==0,"fatal clone/alias incorrectly fell back");
+        if(expect) {
+            require(stats.logical_bytes==fake.data[0].size(),"copy receipt size");
+            require(stats.reflinked==(mode==FakeCopyPrimitive::Clone?1:0),"synthetic clone state");
+        }
+    }
+    // Real Linux in private fixture. Existing handles cannot be used after
+    // someone adds a hardlink; no clone or fallback is permitted.
+    Fixture fixture;auto root=fixture.get();
+    write_new(root,"source","actual independent source");
+    Copier copier(false);auto src=root.open("source");
+    auto dst=copier.duplicate(*src,root,"dest");
+    require(stamp(*src).ino!=stamp(dst).ino,"Linux primitive produced alias");
+    overwrite(root,"dest","modified independent destination");
+    require(read_text(root,"source")=="actual independent source","clone/copy write touched source");
+    auto attempts=copier.stats.attempted,bytes=copier.stats.logical_bytes;
+    root.fixture_hardlink("link","source");
+    bool rejected=false;
+    try{static_cast<void>(copier.duplicate(*src,root,"rejected"));}
+    catch(const std::exception&){rejected=true;}
+    require(rejected&&!root.open("rejected")&&copier.stats.attempted==attempts
+        &&copier.stats.logical_bytes==bytes,"open-handle hardlink not rejected before operation");
+    root.fixture_remove_link("link");
+    rejected=false;
+    try{static_cast<void>(copier.duplicate(*src,root,"dest"));}
+    catch(const std::exception&){rejected=true;}
+    require(rejected&&read_text(root,"dest")=="modified independent destination","existing destination overwritten");
+    root.fixture_symlink("redirect","source");
+    rejected=false;
+    try{static_cast<void>(copier.duplicate(*src,root,"redirect"));}
+    catch(const std::exception&){rejected=true;}
+    require(rejected&&read_text(root,"source")=="actual independent source","symlink followed");
+    root.fixture_remove_link("redirect");
+    Copier forced(true);static_cast<void>(forced.duplicate(*src,root,"forced"));
+    require(forced.stats.attempted==0&&forced.stats.fallback==1&&read_text(root,"forced")==read_text(root,"source"),
+        "actual forced stream failure");
+    std::cout<<"PASS portable candidate planner and 8 contract cases (synthetic Windows/Darwin only); "
+        "Linux handle proof, hardlink, collision, symlink, independent bytes\n"
+        <<"Linux actual materialization clone_success="<<copier.stats.reflinked
+        <<" stream_copies="<<copier.stats.fallback<<" force_stream_copies="<<forced.stats.fallback<<'\n';
+}
 void crash_recovery_case(Fault point, std::string_view corruption,JournalKind kind) {
     Fixture fixture;
     auto root=fixture.get();
@@ -1695,6 +1863,7 @@ int main(int argc, char** argv) {
     try {
         // No path, process, script or network arguments are accepted. Only a
         // deterministic test mode for the copy fallback can be selected.
+        if(argc==2 && std::string_view(argv[1])=="--fs-capability-only") {run_fs_capability();return 0;}
         if(argc==2 && std::string_view(argv[1])=="--recovery-sqlite") {
 #ifdef WTE_WITH_SQLITE
             std::cout<<"SQLite runtime "<<sqlite3_libversion()<<'\n';
@@ -1712,7 +1881,7 @@ int main(int argc, char** argv) {
             run(std::string_view(argv[1])=="--small-force-copy",true);return 0;
         }
         if (argc > 2 || (argc == 2 && std::string_view(argv[1]) != "--force-copy")) {
-            std::cerr << "usage: wte_fixture [--force-copy|--small|--small-force-copy|--recovery-only|--recovery-sqlite]\n"; return 2;
+            std::cerr << "usage: wte_fixture [--force-copy|--small|--small-force-copy|--recovery-only|--recovery-sqlite|--fs-capability-only]\n"; return 2;
         }
         run(argc == 2);
         return 0;

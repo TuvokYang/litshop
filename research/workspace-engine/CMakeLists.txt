@@ -10,6 +10,7 @@ enable_testing()
 add_test(NAME automatic_clone_or_copy COMMAND wte_fixture)
 add_test(NAME forced_stream_copy COMMAND wte_fixture --force-copy)
 add_test(NAME durable_crash_recovery COMMAND wte_fixture --recovery-only)
+add_test(NAME filesystem_capability_contract COMMAND wte_fixture --fs-capability-only)
 
 # Research-only optional dependency; never downloads or vendors SQLite.
 set(WTE_SQLITE_INCLUDE_DIR "" CACHE PATH "Explicit existing directory containing sqlite3.h")

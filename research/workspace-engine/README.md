@@ -123,6 +123,48 @@ GCC 14.2.0 Debian，C++20，-O2/-Wall/-Wextra/-Wpedantic/-Werror。工作区 sta
 
 同一轮 12 cases 单次 wall clock：SQLite 955 ms；带 SQLite 的程序走 binary 1,708 ms；独立无 SQLite 构建走 binary 941 ms。包含 fork/fixture 创建/销毁/fsync，非吞吐基准，不从一次测时推断快慢结论。比较的是逻辑记录量与文件表观长度，不是物理磁盘分配、总 I/O 或大规模 DB 性能。SQLite 两个“日志损坏”场景为已提交 SQL 内对 application frame 的缺行/CRC破坏，拒绝恢复；不假称实测物理 torn SQLite 页。另真实 SQLite COMMIT 前子进程退出，事务被 WAL 丢弃，live 未发表，已存无关普通产物不受影响。全部小夹具结束清理。
 
+## 平台文件 primitive 与 receipt 合约
+
+研究目录现有独立、无 OS header 的 C++20 wte_fs_capability.hpp。它定义 Identity（完整 128 bit volume 和 object 两个域、Host 标签）、FileStamp、Proof、CloneAttempt、Strategy，以及 verified_copy 统一算法和 ReFS extent planner。实际 LinuxCopyPrimitive 接受由已有 Root 固定的 relative leaf 与持有的 Fd，Engine、版本存储、Delta、SQLite/binary journal、undo/redo 全部继续用同一机制。原 Linux journal 的 dev/inode/stamp 编码保持不变，rename receipt 比对投影到同一 portable identity 契约。
+
+- 所有平台候选必须经过可信 host probe/owner lease 许可和普通、同卷、单链接、已核验元数据的证明。仅 OS 名称、文件系统名、可用 flag 或相同内容不是权限，也不证明真实共享块。
+- 源始终使用不可变 lower 或确切只读受控句柄；目标必须独立、新建并绑定到受审查父目录。Backend 接口的 try_clone 可创建目标或向已经 exclusive-create 的目标写入。返回 Success、Unsupported、Failed 或 Conflict；只有明确 Unsupported 且确认候选未产生外部/未知目标，才允许创建或重置自己持有的独立目标进行 streaming。
+- Clone 成功也须核验完整独立对象身份、长度、单 link、源未变化、文件内容、目标路径仍绑定同一 inode/ID、flush。不可将硬链接、外部换入的 byte-identical 文件、截断写入当成功。文件修改时间和普通 mode 等在现有版本层恢复，未验证的 ACL/ADS/xattr/稀疏/云占位文件必须视为不支持完整元数据证明。Rename 后 change time 可能改变；同一对象、size、mtime、普通属性和实际内容都要核验，不能靠路径名判定。
+- Identity/Proof 是 provider-specific 的稳定证据，而非全局跨设备 UUID。生产实现仍需绑定实际 root/volume 身份与 lease，保证元数据/路径验证与 OS 句柄安全；不能把同卷、同 ID 的历史数据跨磁盘或平台直接信任。
+
+### Linux：已执行的真实后端
+
+使用 O_NOFOLLOW/O_EXCL 的目标、fstat、fd-relative 父路径核验，以及实际 FICLONE -> 明确不支持时逐块 pread/write。EOPNOTSUPP、ENOTTY、EXDEV、ENOSYS 才进入已拥有目标的流复制；含义不明确的 EINVAL、ENOSPC、I/O failure、目标冲突都拒绝，不盲目掩盖为 fallback。来源：[FICLONE(2const)](https://man7.org/linux/man-pages/man2/FICLONE.2const.html)。Linux 当前 ext 家族实测 FICLONE 失败但 streaming 成功；真实 Btrfs/XFS reflink 或 overlay/mount 不在本阶段保证。保留 lazy copy-up，不为任意 exec 提供真实 native paths。
+
+### Windows ReFS/NTFS：接口候选，默认 disabled，未编译/执行 Win32
+
+需要独立 Windows 原生 backend 首先实现不跟随 junction/reparse point 的逐级可信目录句柄，使用 FILE_ID_INFO 完整 128 bit file ID 和 VolumeSerialNumber，FILE_STANDARD_INFO 的 NumberOfLinks/Directory、FileAttributeTagInfo、FileBasicInfo、GetFileType 等实际验证，不得用 ReFS 上可能不唯一的旧 64 bit FileIndex。参考 [FILE_ID_INFO](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_id_info)、[FILE_STANDARD_INFO](https://learn.microsoft.com/en-us/windows/win32/api/winbase/ns-winbase-file_standard_info)、[BY_HANDLE_FILE_INFORMATION](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/ns-fileapi-by_handle_file_information)。
+
+候选 Target 是经 host 独占 CREATE_NEW 的普通文件 Handle，禁止已有目标、ADS、重解析点及未核验完整性或属性；只在实际本地 ReFS volume 支持 FILE_SUPPORTS_BLOCK_REFCOUNTING、源/目标同卷、普通非 sparse 文件和已验证 integrity setting 相容时选择 ReFS extent clone。用该 volume 的真实簇大小（当前候选只接 4 KiB/64 KiB）规划：
+1. 先 SetEndOfFile 设置目标的确切 EOF。
+2. 通过 DeviceIoControl(FSCTL_DUPLICATE_EXTENTS_TO_FILE, DUPLICATE_EXTENTS_DATA)，每段偏移和长度按簇对齐且小于 4 GiB，源/目标不同 ID；不能超过 EOF。
+3. 不足完整簇的尾部用安全 positional ReadFile/WriteFile 逐字节流复制，禁止填零越过实际长度。任意一段不明错误、权限或并发冲突须失败关闭；已写 partial stage 不得算成功。只允许明确 unsupported 后复核本次拥有的文件 ID，再流复制全部数据。
+4. NTFS 默认走经过同样 proven handle/metadata 契约的独立流复制，不宣称 CoW。未验证稀疏/ACL/ADS/压缩/云占位文件直接未准入。FlushFileBuffers、精确句柄相对 rename 和目录持久性/崩溃故障仍须独立原生验收；仅普通 CopyFile 或路径重查不可代替它。
+
+来源：[Microsoft Block Cloning](https://learn.microsoft.com/en-us/windows/win32/fileio/block-cloning)、[FSCTL_DUPLICATE_EXTENTS_TO_FILE](https://learn.microsoft.com/windows/win32/api/winioctl/ni-winioctl-fsctl_duplicate_extents_to_file)、[GetVolumeInformationW](https://learn.microsoft.com/en-us/windows/win32/api/fileapi/nf-fileapi-getvolumeinformationw)。目前只是可编译的便携 planner/interface，**没有执行 DeviceIoControl，也没有测得 ReFS 或 NTFS 速度/空间收益**。
+
+### macOS APFS：接口候选，默认 disabled，未编译/执行 Darwin
+
+源为已审查 FD，目标为已固定同卷父目录 FD + 不存在的安全 leaf。不能在先创建普通目标后盲目调用 clonefile；fclonefileat 原生调用应自己创建新 leaf，成功后以 no-follow exclusive-directory binding 打开、核验 distinct inode 与内容/元数据、flush。查看真实 volume 的 ATTR_VOL_CAPABILITIES/VOL_CAP_INT_CLONE 及有效 bits，不从 macOS 系统名猜能力。仅 ENOTSUP 等明确不支持且目标仍不占用时才创建新独立文件 streaming；EEXIST 为竞争冲突，EXDEV 不在本研究同卷准入范围，EINVAL/EIO/ENOSPC/权限失败不能静默回退。未审查 resource fork、ACL、xattrs、dataless 文件或特殊节点不能宣称完整还原。
+
+使用 Apple XNU 官方 [clonefile/fclonefileat man page](https://github.com/apple-oss-distributions/xnu/blob/main/bsd/man/man2/clonefile.2) 和 [APFS API 指南](https://developer.apple.com/library/archive/documentation/FileManagement/Conceptual/APFS_Guide/ToolsandAPIs/ToolsandAPIs.html)。本阶段没有 macOS SDK 或设备，不执行 clonefileat，不使用目录批量 clone 或 mount，不承诺 APFS 真实速度。
+
+### 接口与回归实测
+
+以 GCC C++20 strict 编译 wte_fs_capability.hpp 单独 TU（不含 Linux/Win/Darwin OS headers），实际运行小 range planner，退出 0；这不是 MSVC/Apple Clang 编译证明。
+
+新增 ./wte_fixture --fs-capability-only：
+
+- 合成 planner：未准入 Windows/Darwin 候选不可选；ReFS 5 GiB + 123 bytes 产生两个合法对齐段加 123-byte tail，4/64 KiB 规则，NTFS stream，APFS 只在 absent leaf + volume clone flag 才规划 clone；相同低位不同高位 file ID 不能相等。
+- 8 个内存 handle 契约用例：合成独立克隆成功、Unsupported 无目标/已拥有目标可回退，hard failure/collision/alias 禁止回退，source drift/截断写入不能发出成功 receipt。它们仅测试 portable 控制流，不是 Win/mac native I/O。
+- 实际 Linux 私有 fixture：普通物化 FICLONE 成功 0、stream 1，强制 stream 1；改目标不影响源，打开源后另加 hardlink 直接拒绝且无创建目标、已存在目标/符号链接冲突不覆盖。两次小 lazy 模式均通过（54次自动尝试均不支持/54次 forced stream，590,573 流复制 bytes、10代25事件），binary 13/13 和 SQLite 15/15 原 crash-recovery/cas/reader/ordinary event 回归均通过。全部小 fixture 清理完毕。
+- 真机验收阶段必须在各自平台重复：两视图隔离、完整 file ID、symlink/junction/ADS/稀疏/ACL/mtime/Unicode/文件锁、同卷/跨卷、被换 inode 与内容冲突、真实写/flush/断电恢复、原 journal 与回滚/重做测试。没有这些证据，不增加原生 provider admission、不加入 dev，更不能将 clone 能力作为 exec 隔离或安全权限。
+
 ## 明确尚未验收
 
 - **非生产事务引擎**：一条进程内、受控、单发布者 fixture，外部编辑只在确定的测试时点注入。路径验证和 FD 比对不是原子 compare-and-swap，不能保证外部 VS Code、旧句柄或不合作 writer 在核验与 rename 之间不会竞争；多个路径发布不是瞬时原子。出错后保留 recovery_required；本次只验收进程终止且已 fsync 的 journal/stage 恢复。尚未实测真实断电/存储控制器持久性、fsync/ENOSPC 的任意时点和文件系统重启；已验证可选 SQLite 研究事务适配器，尚未接入生产、版本回收或大规模阈值管理。相同 inode 的不合作写者如果复原完全相同内容与 mtime，不能靠 rename 后 ctime 模糊窗口证明确切来源；需要生产独立不可写 stage 与 OS 级独占/授权边界。

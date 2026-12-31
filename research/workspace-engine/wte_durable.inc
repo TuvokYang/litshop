@@ -73,8 +73,7 @@ VersionRef get_ref(Wire& w, Versions& versions) {
 bool same_renamed_inode(const Stamp& original,const Stamp& now) {
     // A same-volume rename may alter ctime. It must preserve original
     // device/inode, mode, size, mtime and verified content.
-    return original.dev==now.dev && original.ino==now.ino && original.mode==now.mode
-        && original.size==now.size && same_time(original.modified,now.modified);
+    return fs::same_renamed_object(portable_stamp(original),portable_stamp(now));
 }
 struct PathReceipt {
     Delta delta;
