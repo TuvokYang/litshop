@@ -5,6 +5,7 @@ pub mod tool_registry;
 pub mod study_project;
 pub mod study_extensions;
 pub mod task_summary;
+pub mod environment_awareness;
 pub mod reviewer_policy;
 pub mod study_scheduler;
 pub mod study_runner;
