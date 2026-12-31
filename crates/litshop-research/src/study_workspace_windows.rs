@@ -615,6 +615,79 @@ fn absolute_dir(path: &Path, private: bool) -> Result<Directory> {
     }
     Ok(root)
 }
+/// Host-only secure configuration directory. Uses the same held no-reparse
+/// local NTFS directory and owner/private DACL checks as workspace storage;
+/// no Agent path or filesystem permission is created.
+pub(crate) struct SecretHostDirectory(Directory);
+impl SecretHostDirectory{
+    pub(crate) fn open(path:&Path)->Result<Self>{Ok(Self(absolute_dir(path,true)?))}
+    pub(crate) fn create_child(&self,name:&str)->Result<Self>{
+        self.0.check_private()?;
+        let directory=match dir_child(&self.0,name,true,true,true){
+            Ok(dir)=>dir,
+            Err(e)if e.kind()==io::ErrorKind::AlreadyExists=>dir_child(&self.0,name,false,true,true)?,
+            Err(e)=>return Err(e.into()),
+        };
+        Ok(Self(directory))
+    }
+    pub(crate) fn verify(&self,path:&Path)->Result<()>{
+        self.0.check_private()?;
+        let current=absolute_dir(path,true)?;
+        ensure!(ids(&current)?==ids(&self.0)?,"Secure directory changed");
+        Ok(())
+    }
+    pub(crate) fn verify_file(&self,name:&str)->Result<()>{
+        self.0.check_private()?;
+        let file=match relative_open(&self.0.file,name,FILE_GENERIC_READ,FILE_SHARE_READ|FILE_SHARE_WRITE|FILE_SHARE_DELETE,FILE_OPEN,FILE_NON_DIRECTORY_FILE){
+            Ok(f)=>f,
+            Err(e)if e.kind()==io::ErrorKind::NotFound=>return Ok(()),
+            Err(e)=>return Err(e.into()),
+        };
+        plain(&file,false)?;check_name(&file,name)?;private_acl(&file)?;
+        Ok(())
+    }
+}
+/// Exact owner-selected file, held without write/delete sharing. The
+/// current directory ancestors and file are retained across approval; all
+/// path components, DACL, ordinary-file identity, length and timestamp are
+/// reverified before and after each bounded host read. No raw path or bytes
+/// are exposed to an Agent tool by this helper.
+pub(crate) struct SecretHostFile{
+    path:PathBuf,
+    directory:Directory,
+    name:String,
+    file:File,
+    stamp:(Identity,u64,i64,i64),
+}
+impl SecretHostFile{
+    pub(crate) fn prepare(path:&Path)->Result<Self>{
+        let directory=absolute_dir(path.parent().context("Secret file parent unavailable")?,true)?;
+        let name=path.file_name().and_then(|v|v.to_str()).context("Secret filename unavailable")?.to_owned();
+        let file=relative_open(&directory.file,&name,FILE_GENERIC_READ,FILE_SHARE_READ,FILE_OPEN,FILE_NON_DIRECTORY_FILE)?;
+        check_name(&file,&name)?;private_acl(&file)?;
+        let stamp=attrs(&file)?;
+        ensure!((4..=16*1024).contains(&stamp.1),"Secret file exceeds supported size");
+        Ok(Self{path:path.to_owned(),directory,name,file,stamp})
+    }
+    fn verify(&self)->Result<()>{
+        self.directory.check_private()?;
+        let current=absolute_dir(self.path.parent().context("Secret file parent unavailable")?,true)?;
+        ensure!(ids(&current)?==ids(&self.directory)?,"Secret file parent changed");
+        let file=relative_open(&current.file,&self.name,FILE_GENERIC_READ,FILE_SHARE_READ,FILE_OPEN,FILE_NON_DIRECTORY_FILE)?;
+        check_name(&file,&self.name)?;private_acl(&file)?;private_acl(&self.file)?;
+        ensure!(attrs(&file)?==self.stamp&&attrs(&self.file)?==self.stamp,"Reviewed secret file changed");
+        Ok(())
+    }
+    pub(crate) fn read_checked(&mut self)->Result<zeroize::Zeroizing<Vec<u8>>>{
+        self.verify()?;
+        self.file.seek(SeekFrom::Start(0))?;
+        let mut bytes=zeroize::Zeroizing::new(Vec::with_capacity(self.stamp.1 as usize));
+        (&mut self.file).take(16*1024+1).read_to_end(&mut bytes)?;
+        ensure!(bytes.len() as u64==self.stamp.1,"Reviewed secret file changed");
+        self.verify()?;
+        Ok(bytes)
+    }
+}
 fn ids(dir: &Directory) -> Result<Vec<Identity>> {
     dir.ancestors
         .iter()
