@@ -2310,6 +2310,24 @@ impl StudyScheduleBinding {
             events,
         })
     }
+    /// Hold the scheduler writer's existing lifetime lease, and verify its
+    /// journal without recovery or auto-dispatch. Drop the SQLite read handle
+    /// before an offline relocation begins.
+    pub(crate) fn relocation_fence(&self) -> Result<File> {
+        self.current()?;
+        let path=self.root.join(LOCK);
+        let file=OpenOptions::new().read(true).write(true).open(&path)?;
+        ensure!(file_identity(&file)?==self.lock_id,"scheduler lease changed");
+        file.try_lock().map_err(|_|anyhow!("research scheduler is still in use"))?;
+        self.current()?;
+        ensure!(matches!(fs::symlink_metadata(self.root.join(format!("{DB}-journal"))),Err(e) if e.kind()==std::io::ErrorKind::NotFound),
+            "scheduler requires explicit recovery before relocation");
+        let view=self.read(None)?;
+        ensure!(!view.state.tasks.values().any(|r|r.task.status.is_active())
+            && !view.state.coordinator.main.as_ref().is_some_and(|m|m.phase.is_open()),
+            "research has active or interrupted attempts requiring recovery");
+        Ok(file)
+    }
     pub(crate) fn open_idle_for_review(&self) -> Result<StudyStore> {
         self.current()?;
         let store = StudyStore::connect(&self.root, None, false)?;

@@ -23,6 +23,8 @@ const LOCK_FILE: &str = ".study.lock";
 const WORKSPACE_DIR: &str = "workspace";
 #[path = "study_workspace_selection.rs"]
 mod workspace_selection;
+#[path="study_relocation.rs"] mod relocation;
+pub use relocation::{StudyRelocation, StudyRelocationReceipt, StudyRelocationTicket, RelocationState};
 const SCHEMA: u32 = 1;
 pub const MAX_PROJECT_STATE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_PROJECT_REFERENCES: usize = 4096;

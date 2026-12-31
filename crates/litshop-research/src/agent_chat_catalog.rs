@@ -205,6 +205,45 @@ impl ChatCatalog {
         tx.execute("INSERT INTO association(id,revision,prior,next) VALUES(?1,?2,?3,?4)",params![id,next.revision,encode(&prior)?,bytes])?;
         tx.commit()?;Ok(next)
     }
+    /// Only the host-reviewed physical relocation calls this method. One
+    /// bounded transaction updates roots and records the historical association
+    /// with messages and readonly semantics unchanged. Presence lease retries
+    /// never rewrite the transcript.
+    pub(crate) fn relocate_project(&mut self,project_id:&str,from:&Path,to:&Path,generation:u64)->Result<usize>{
+        uuid(project_id)?;
+        ensure!(from.is_absolute()&&to.is_absolute()&&from!=to
+            &&from.file_name().and_then(|s|s.to_str())==Some(project_id)
+            &&to.file_name().and_then(|s|s.to_str())==Some(project_id)
+            &&generation>0,"invalid relocated project scope");
+        const MAX_CHATS:usize=4096;
+        let ids= {
+            let mut q=self.db.prepare("SELECT id FROM chat WHERE owner=?1 ORDER BY id LIMIT ?2")?;
+            let rows=q.query_map(params![project_id,MAX_CHATS+1],|r|r.get::<_,String>(0))?.collect::<rusqlite::Result<Vec<_>>>()?;
+            ensure!(rows.len()<=MAX_CHATS,"too many project conversations for one relocation");
+            rows
+        };
+        let _presence=ids.iter().map(|id|self.hold(id)).collect::<Result<Vec<_>>>()?;
+        let tx=self.db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let count:usize=tx.query_row("SELECT count(*) FROM chat WHERE owner=?1",[project_id],|r|r.get(0))?;
+        ensure!(count==ids.len(),"conversation ownership changed; retry");
+        let mut moved=0;
+        for id in &ids{
+            let prior=Self::read(&tx,id)?.context("missing conversation")?;
+            let p=prior.project.as_ref().context("unowned conversation")?;
+            ensure!(p.id==project_id && p.generation<=generation && (p.root==from || p.root==to),"conflicting project conversation; inspect ownership");
+            if p.root==to {continue;}
+            let next=ChatRecord{id:id.clone(),revision:prior.revision.checked_add(1).context("revision overflow")?,
+                project:Some(ChatProject{id:project_id.into(),root:to.into(),generation}),readonly:prior.readonly,body:prior.body.clone()};
+            let bytes=encode(&next)?;
+            let n=tx.execute("UPDATE chat SET revision=?1,record=?2 WHERE id=?3 AND revision=?4 AND owner=?5",
+                params![next.revision,&bytes,id,prior.revision,project_id])?;
+            ensure!(n==1,"conversation changed during relocation");
+            tx.execute("INSERT INTO association(id,revision,prior,next) VALUES(?1,?2,?3,?4)",
+                params![id,next.revision,encode(&prior)?,bytes])?;
+            moved+=1;
+        }
+        tx.commit()?;Ok(moved)
+    }
     pub fn list_recent(&self,limit:usize)->Result<Vec<ChatRecord>> {
         ensure!((1..=MAX_ROWS).contains(&limit),"Invalid page size");
         let mut q=self.db.prepare("SELECT id FROM chat ORDER BY changed DESC,id LIMIT ?")?;
