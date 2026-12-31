@@ -43,7 +43,7 @@ export async function previewScope(root:string,daemon:string,history=false){
 }
 const headers=(res:ServerResponse)=>{
   res.setHeader('Cache-Control','no-store');res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('Referrer-Policy','no-referrer');res.setHeader('X-Frame-Options','DENY');
-  res.setHeader('Content-Security-Policy',"default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; connect-src 'self'; font-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'");
+  res.setHeader('Content-Security-Policy',"default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'");
   res.setHeader('Cross-Origin-Resource-Policy','same-origin');
 };
 const json=(res:ServerResponse,status:number,body:unknown)=>{const b=Buffer.from(JSON.stringify(body));if(b.length>MAX_JSON)throw unavailable();res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Content-Length':b.length});res.end(b);};

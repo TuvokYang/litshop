@@ -8,6 +8,7 @@ From the repository root:
 
 ```sh
 cargo build --locked -p litshop-rpc --bin litshopd
+npm --prefix ui/webview ci --ignore-scripts
 cd app/vscode
 npm ci --ignore-scripts
 npm run typecheck

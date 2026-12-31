@@ -180,6 +180,22 @@ fn history_cursor_from_wire(p:CoordinatorHistoryCursor)->WireResult<domain::Hist
     };
     Ok(domain::HistoryCursor{turn_index:p.turn_index as usize,origin,byte_offset:p.byte_offset as usize})
 }
+fn task_completion(p:domain::TaskCompletionReceipt)->WireResult<TaskCompletionReceipt>{
+    use litshop_plugins::lifecycle_wire::CompletionOutcome as Outcome;
+    let outcome=match p.report.outcome{
+        Outcome::Completed=>TaskCompletionOutcome::Completed,
+        Outcome::Failed=>TaskCompletionOutcome::Failed,
+        Outcome::Blocked=>TaskCompletionOutcome::Blocked,
+    } as i32;
+    Ok(TaskCompletionReceipt{tool_name:p.tool_name,task_id:p.task_id,attempt_id:p.attempt_id,claim_revision:p.claim_revision,
+        journal_sequence:p.journal_sequence,committed_ms:p.committed_ms,outcome,report:p.report.report,
+        checklist:p.report.checklist.into_iter().map(|c|TaskCompletionCheckItem{item:c.item,done:c.done}).collect(),
+        dependencies:p.report.dependencies.into_iter().map(|d|TaskCompletionDependency{id:d.id,resolved:d.resolved}).collect(),
+        duplicate_assistant_epoch:p.duplicate_assistant_epoch,duplicate_assistant_turn:p.duplicate_assistant_turn,
+        // Exact physical invocation witness only; never journal commit time.
+        actual_timing:p.actual_timing.map(|t|TaskCompletionTiming{session_epoch:t.session_epoch,turn:t.turn,call_sha256:t.call_sha256,
+            started_ms:t.started_ms,ended_ms:Some(t.ended_ms),elapsed_ms:Some(t.elapsed_ms),outcome:"returned".into()})})
+}
 fn history_chunk(p:domain::HistoryChunk)->WireResult<CoordinatorHistoryChunk>{
     use domain::TurnOutcome;
     Ok(CoordinatorHistoryChunk{turn_index:count(p.turn_index)?,session_epoch:p.session_epoch,turn:p.turn,project_generation:p.project_generation,
@@ -445,7 +461,8 @@ impl ProgressViews{
         let page=entry.view.task_history(&scope,&req.task_id,&req.attempt_id,req.expected_claim_revision,cursor,req.limit as usize,&current).map_err(|_|stale())?;
         let reply=TaskHistoryPage{scope:Some(scope_to_wire(scope)),task_id:page.task_id,attempt_id:page.attempt_id,
             claim_revision:page.claim_revision,availability:archive(page.availability),total_turns:count(page.total_turns)?,
-            chunks:page.chunks.into_iter().map(history_chunk).collect::<WireResult<_>>()?,next:page.next.clone().map(history_cursor).transpose()?,session_epoch:page.session_epoch};
+            chunks:page.chunks.into_iter().map(history_chunk).collect::<WireResult<_>>()?,next:page.next.clone().map(history_cursor).transpose()?,session_epoch:page.session_epoch,
+            completion:page.completion.map(task_completion).transpose()?};
         if reply.encoded_len()>domain::MAX_PROGRESS_PAGE_BYTES{return Err(RpcError::new(-32012,"Task history page exceeds budget"))}
         entry.task_history_next=page.next.map(|next|(req.task_id,req.attempt_id,req.expected_claim_revision,next));
         entry.touched=Instant::now();Ok(reply)

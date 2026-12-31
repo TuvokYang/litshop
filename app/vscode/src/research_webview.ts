@@ -26,7 +26,7 @@ export class SharedResearchViewProvider implements vscode.WebviewViewProvider,vs
     // Only packaged source-built assets. No library/workspace roots, network,
     // command: URIs, or preview fixture scripts are available to this view.
     view.webview.options={enableScripts:true,enableCommandUris:false,localResourceRoots:[root]};
-    const asset=(name:'index.js'|'gallery.css'|'research.css')=>view.webview.asWebviewUri(vscode.Uri.joinPath(root,name)).toString();
+    const asset=(name:'index.js'|'gallery.css'|'research.css'|'rich-content.css'|'api-statistics.css')=>view.webview.asWebviewUri(vscode.Uri.joinPath(root,name)).toString();
     const bridge=new SharedResearchBridge(message=>{void view.webview.postMessage(message);},selection=>{void this.selectTask(selection);},query=>{if(this.active?.view!==view||this.disposed||!this.client()?.canReadProgress)return Promise.resolve(undefined);return this.model.inspectTaskCard(query)},reply=>{void view.webview.postMessage(reply)},async selection=>{
       const client=this.client(),held=this.model.reviewedBoardProject(selection.projectId,selection.viewRevision);if(!client?.canReadCoordinatorProgress||!held||this.active?.view!==view)return;
       const main=await readCoordinatorSnapshot(client,held.header,selection.viewRevision);if(main.main?.conversationId!==selection.conversationId||main.main.revision!==selection.mainRevision||this.client()!==client||this.model.snapshot!==held.snapshot||this.active?.view!==view)return;
@@ -44,7 +44,7 @@ export class SharedResearchViewProvider implements vscode.WebviewViewProvider,vs
       if(this.disposed||token.isCancellationRequested||generation!==this.generation||this.active?.view!==view)return;
       const template=new TextDecoder('utf-8',{fatal:true}).decode(htmlBytes);
       view.webview.html=productionWebviewHtml(template,{
-        cspSource:view.webview.cspSource,scriptUri:asset('index.js'),styles:{'gallery.css':asset('gallery.css'),'research.css':asset('research.css')},
+        cspSource:view.webview.cspSource,scriptUri:asset('index.js'),styles:{'gallery.css':asset('gallery.css'),'research.css':asset('research.css'),'rich-content.css':asset('rich-content.css'),'api-statistics.css':asset('api-statistics.css')},
       });
       this.refresh();
       if(this.model.snapshot&&!bridge.publish(this.model.snapshot))throw Error("Progress presentation invalid");void this.offerMain();void this.publishTaskHistory();

@@ -8,6 +8,7 @@ pub mod agent_loop;
 pub mod prompt_content;
 pub mod agent_telemetry;
 pub mod turn_telemetry;
+pub mod native_tool_timing;
 pub mod turn_transcript;
 mod research_controls;
 pub mod agent_profiles;

@@ -1,6 +1,7 @@
 import {test} from 'node:test';
+import {createHash} from 'node:crypto';
 import assert from 'node:assert/strict';
-import {mkdtemp,mkdir,writeFile,rm,readFile,cp,realpath} from 'node:fs/promises';
+import {mkdtemp,mkdir,writeFile,rm,readFile,cp,realpath,symlink} from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import http from 'node:http';
@@ -99,7 +100,8 @@ test('actual local hot reload: CSS-only and compiled JS publish atomically; same
   const scratch=await realpath(await mkdtemp(path.join(os.tmpdir(),'litshop-hot-reload-test-')));
   const shared=path.resolve(__dirname,'../../../ui/webview');
   const compiler=path.resolve(__dirname,'../../vscode/node_modules/typescript/lib/tsc.js');
-  for(const name of ['src','static','tsconfig.json'])await cp(path.join(shared,name),path.join(scratch,name),{recursive:true});
+  for(const name of ['src','static','tsconfig.json','build.mjs','package.json','package-lock.json'])await cp(path.join(shared,name),path.join(scratch,name),{recursive:true});
+  await symlink(path.join(shared,'node_modules'),path.join(scratch,'node_modules'),'junction');
   const events:boolean[]=[];
   const server=await openPreview({root:root!,daemon:daemon!,assets,port:0,watchSource:{root:scratch,compiler,onBuild:v=>events.push(v)}});
   const {port}=server,origin='http://127.0.0.1:'+port,header={'X-Litshop-Preview':'1'};
@@ -193,7 +195,7 @@ test('actual reaped child title metadata becomes the visible graph title without
       const selected=(await ok(post('research/task',{projectId:project.id,revision:scoped.revision,taskId:child.id}))).snapshot;
       const attempt=selected.progress.attempts.find((a:any)=>a.id===child.run);assert(attempt);
       const query={projectId:project.id,generation:project.generation,revision:selected.revision,taskId:child.id,attemptId:child.run};
-      const history=await ok(post('research/task-history',query));assert.equal(history.availability,'available');assert.equal(history.totalTurns,1);assert.equal(history.turns.length,1);assert.equal(history.taskId,child.id);assert.equal(history.attemptId,child.run);assert.equal(history.turns[0].userText,'Validate method');assert(history.turns[0].assistantText.startsWith('SYNTHETIC-RESULT-'));assert.equal(history.turns[0].outcome,'completed');assert(history.turns[0].metrics);assert.equal(history.hasMore,false);const {taskReference,taskHeaderMetrics}=await import('../../../ui/webview/src/research-view');const ref=taskReference(selected);assert(ref&&ref.kind==='task');assert.equal(ref.taskId,child.id);assert.equal(ref.title,child.titleCommitted);assert.equal(ref.taskRevision,selected.progress.taskRevision);const m=taskHeaderMetrics(selected,history);assert(m.metrics.some(metric=>metric.label==='轮次'&&metric.value==='1'));
+      const history=await ok(post('research/task-history',query));assert.equal(history.availability,'available');assert.equal(history.totalTurns,1);assert.equal(history.turns.length,1);assert.equal(history.taskId,child.id);assert.equal(history.attemptId,child.run);assert.equal(history.turns[0].userText,'Validate method');if(expected.richWriter?.taskId===child.id){const actual=expected.richWriter;assert.equal(actual.run,child.run);assert.equal(createHash('sha256').update(history.turns[0].assistantText).digest('hex'),actual.reportSha256);assert.equal(Buffer.byteLength(history.turns[0].assistantText),actual.utf8Bytes);assert.equal(history.completion.toolName,'complete');assert.equal(history.completion.report,history.turns[0].assistantText);assert.equal(history.completion.duplicateTurnIndex,0);assert.deepEqual(history.completion.actualTiming,{startedMs:actual.completionTiming.startedMs,endedMs:actual.completionTiming.endedMs,elapsedMs:actual.completionTiming.elapsedMs});}else{assert(history.turns[0].assistantText.startsWith('SYNTHETIC-RESULT-'));}assert.equal(history.turns[0].outcome,'completed');assert(history.turns[0].metrics);assert.equal(history.hasMore,false);const {taskReference,taskHeaderMetrics}=await import('../../../ui/webview/src/research-view');const ref=taskReference(selected);assert(ref&&ref.kind==='task');assert.equal(ref.taskId,child.id);assert.equal(ref.title,child.titleCommitted);assert.equal(ref.taskRevision,selected.progress.taskRevision);const m=taskHeaderMetrics(selected,history);assert(m.metrics.some(metric=>metric.label==='轮次'&&metric.value==='1'));
       const other=expected.children.find((x:any)=>x.id!==child.id);assert.equal((await post('research/task-history',{...query,attemptId:other.run})).status,409);assert.equal((await post('research/task-history',{...query,generation:(BigInt(project.generation)+1n).toString()})).status,409);assert.equal((await post('research/task-history',{...query,claimRevision:'1'})).status,400);
     }
   }

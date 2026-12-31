@@ -1964,6 +1964,74 @@ for line in sys.stdin:
     else: raise ValueError(m)
     if i is not None: emit({'jsonrpc':'2.0','id':i,'result':r})
 "#;
+    const RICH_WRITER_REPORT:&str=include_str!("../tests/fixtures/rich_writer_report.md");
+    fn child_fixture_source(rich:bool)->Result<String>{
+        if !rich{return Ok(CHILD_PEER.to_owned());}
+        // Serialize a fixed inert string into the test script. Every other
+        // role, native tool, permission and dependency remains unchanged.
+        // No runtime file selection, eval, external image or network request.
+        ensure!(!RICH_WRITER_REPORT.is_empty()&&RICH_WRITER_REPORT.len()<=8192,"Synthetic report exceeds native completion budget");
+        let original="result='SYNTHETIC-RESULT-'+stage";
+        ensure!(CHILD_PEER.matches(original).count()==1,"Synthetic peer source changed");
+        let replacement=format!("result={} if stage=='write' else 'SYNTHETIC-RESULT-'+stage",serde_json::to_string(RICH_WRITER_REPORT)?);
+        Ok(CHILD_PEER.replacen(original,&replacement,1))
+    }
+    // Opt-in protocol samples only. These counts are deliberately authored,
+    // not measured tokens, commercial-provider usage, account quota or cost.
+    // The actual ACP transport/reducers/archive must retain them normally.
+    const MOCK_USAGE_LABEL:&str="Synthetic mock reported counters; noncommercial";
+    const MOCK_USAGE_MODEL:&str="synthetic-mock-noncommercial";
+    fn mock_usage_peer_source(source:&str,scale_expr:&str,enabled:bool)->Result<String>{
+        if !enabled{return Ok(source.to_owned());}
+        let marker="for line in sys.stdin:";
+        let turn_end="        r={'stopReason':'end_turn'}";
+        ensure!(source.matches(marker).count()==1&&source.matches(turn_end).count()==1,
+            "Synthetic peer source changed");
+        // Same helper runs both main and child local ACP processes. No
+        // direct archive write, provider account, cost or quota notification.
+        let helper=r#"def emit_mock_usage(scale):
+    assert 1 <= scale <= 7
+    for i,o,read_cache,write_cache in ((1200,100,300,100),(1800,200,600,200)):
+        usage={'totalTokens':(i+o)*scale,'inputTokens':i*scale,'outputTokens':o*scale,'cachedReadTokens':read_cache*scale,'cachedWriteTokens':write_cache*scale}
+        emit({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':session,'update':{'sessionUpdate':'token_usage','model':'synthetic-mock-noncommercial','usage':usage}}})
+    emit({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':session,'update':{'sessionUpdate':'usage_update','used':20000+1000*scale,'size':200000}}})
+"#;
+        Ok(source.replacen(marker,&format!("{helper}{marker}"),1).replacen(turn_end,
+            &format!("        emit_mock_usage({scale_expr})\n{turn_end}"),1))
+    }
+    fn verify_mock_usage(receipt:&litshop_plugins::turn_telemetry::TurnTelemetryRecord,scale:u64)->Result<serde_json::Value>{
+        use litshop_plugins::agent_telemetry::{CanonicalTokens,TokenUsage};
+        assert_eq!(receipt.statistics.token_basis,TokenBasis::ObservedModelCalls);
+        assert_eq!(receipt.statistics.observed_model_calls,2);
+        assert!(!receipt.model_calls_truncated);
+        assert_eq!(receipt.model_calls.len(),2);
+        for (call,(i,o,r,w)) in receipt.model_calls.iter().zip([(1200,100,300,100),(1800,200,600,200)]){
+            assert_eq!(call.model.as_deref(),Some(MOCK_USAGE_MODEL));
+            assert_eq!(call.counts,TokenUsage{total_tokens:(i+o)*scale,input_tokens:Some(i*scale),
+                output_tokens:Some(o*scale),cached_read_tokens:Some(r*scale),cached_write_tokens:Some(w*scale),thought_tokens:None});
+        }
+        let stats=&receipt.statistics;
+        assert_eq!(stats.tokens,CanonicalTokens{read:Some(1800*scale),write:Some(300*scale),
+            read_cache:Some(900*scale),write_cache:Some(300*scale),input_total:Some(3000*scale)});
+        assert_eq!(stats.cache_hit_percent,Some(30.));
+        assert!(stats.max_tps.is_none(),"No generation-only timing emitted");
+        if stats.elapsed_ms>0{
+            let wall_secs=stats.elapsed_ms as f64/1000.;
+            // Archived JSON rates can differ from the recomputed value by one ULP.
+            // Inputs, outputs, cache counts, and timestamps above remain exact.
+            for (actual,expected) in [(stats.average_tps,300.*scale as f64/wall_secs),(stats.rpm,120./wall_secs)] {
+                let actual=actual.context("Missing archived rate")?;
+                assert!(actual.is_finite() && (actual-expected).abs()<=2.*f64::EPSILON*expected.abs(),
+                    "archived rate {actual} does not match {expected}");
+            }
+        }
+        let context=receipt.context_after.as_ref().context("Mock peer context notification missing")?;
+        assert_eq!((context.used,context.size),(20000+1000*scale,200000));
+        assert!(receipt.reported_turn.is_none()&&receipt.cost_after.is_none()&&receipt.quota_after.is_none()
+            &&!receipt.quota_after_observed&&receipt.cumulative_after.is_none());
+        Ok(json!({"telemetryId":receipt.id,"physicalTurn":receipt.turn,"model":MOCK_USAGE_MODEL,
+            "scale":scale,"statistics":stats,"context":context}))
+    }
     fn exact_roles(role:StudyAgentRole)->AgentRoles{AgentRoles{
         coordinator:role==StudyAgentRole::Coordinator,executor:role==StudyAgentRole::Executor,
         verifier:role==StudyAgentRole::Verifier,reviewer:role==StudyAgentRole::Reviewer,writer:role==StudyAgentRole::Writer,
@@ -2134,6 +2202,18 @@ for line in sys.stdin:
             _=>anyhow::bail!("Explicit live fixture flag must be 0 or 1"),
         };
         ensure!(!live||fixture.is_some(),"Live fixture requires an explicit fresh persistent synthetic root");
+        let rich=match std::env::var("LITSHOP_TASK_RUNTIME_RICH"){
+            Ok(v) if v=="1"=>true,Ok(v) if v=="0"=>false,
+            Err(std::env::VarError::NotPresent)=>false,
+            _=>anyhow::bail!("Explicit rich fixture flag must be 0 or 1"),
+        };
+        ensure!(!rich||fixture.is_some(),"Rich fixture requires an explicit fresh persistent synthetic root");
+        let mock_usage=match std::env::var("LITSHOP_TASK_RUNTIME_MOCK_USAGE"){
+            Ok(v) if v=="1"=>true,Ok(v) if v=="0"=>false,
+            Err(std::env::VarError::NotPresent)=>false,
+            _=>anyhow::bail!("Explicit mock usage fixture flag must be 0 or 1"),
+        };
+        ensure!(!mock_usage||fixture.is_some(),"Mock usage requires an explicit fresh persistent synthetic root");
         let delay_ms=match std::env::var("LITSHOP_TASK_RUNTIME_PEER_DELAY_MS"){
             Ok(value)=>value.parse::<u64>().context("Invalid synthetic peer delay")?,
             Err(std::env::VarError::NotPresent)=>if live{1000}else{0},
@@ -2146,11 +2226,16 @@ for line in sys.stdin:
         }
         let base=fixture.as_deref().unwrap_or(temporary.path());
         let library=base.join("library");drop(litshop_core::Library::open(&library)?);
-        let project=StudyProject::create(&base.join("studies"),&library,"Actual controlled research DAG","Synthetic local ACP peer evidence only")?;
+        let (project_name,project_description)=if mock_usage{(MOCK_USAGE_LABEL,
+            "Synthetic authored token counters transmitted over local ACP for chart testing, not real model measurements or commercial usage.")}
+            else{("Actual controlled research DAG","Synthetic local ACP peer evidence only")};
+        let project=StudyProject::create(&base.join("studies"),&library,project_name,project_description)?;
         let root=project.root().join("schedule");fs::create_dir(&root)?;
         let mut store=StudyStore::create(&root,"Actual controlled DAG","Synthetic validation")?;
-        let main_script=base.join("coordinator.py");fs::write(&main_script,crate::study_scheduler::COORDINATOR_TEST_PEER)?;
-        let child_script=base.join("child.py");fs::write(&child_script,CHILD_PEER)?;
+        let main_script=base.join("coordinator.py");fs::write(&main_script,mock_usage_peer_source(
+            crate::study_scheduler::COORDINATOR_TEST_PEER,"1 if prompt=='Direct question' else 2",mock_usage)?)?;
+        let child_script=base.join("child.py");fs::write(&child_script,mock_usage_peer_source(
+            &child_fixture_source(rich)?,"{'extract':3,'analyze':4,'verify':5,'review':6,'write':7}[stage]",mock_usage)?)?;
         let python=PathBuf::from("/usr/bin/python3").canonicalize()?;
         let registry_path=base.join("registry.json");let mut registry=AgentRegistry::load(&registry_path)?;
         let mut main=AgentProfile::new("Synthetic native Coordinator".into(),python.clone())?;
@@ -2211,7 +2296,25 @@ for line in sys.stdin:
         let dashboard=runner.dashboard()?;let journal=runner.history(0,1000)?;
         let metrics=runner.task_statistics();let telemetry=TurnTelemetryStore::device_existing()?.context("Actual telemetry unavailable")?;
         let transcripts=TurnTranscriptStore::device_existing()?.context("Actual transcript unavailable")?;
-        let mut children=Vec::new();
+        let mut children=Vec::new();let mut rich_writer_timing=None;let mut mock_samples=Vec::new();
+        if mock_usage{
+            let mut main_turns=transcripts.list_session(&main_id,10)?;
+            main_turns.sort_by_key(|turn|turn.turn);
+            assert_eq!(main_turns.len(),2,"Expected exactly two real main prompt turns");
+            for (i,turn) in main_turns.iter().enumerate(){
+                let scale=i as u64+1;
+                assert_eq!(turn.turn,scale);
+                assert_eq!(turn.scope.project_id.as_deref(),Some(p.id.as_str()));
+                assert_eq!(turn.scope.project_revision,Some(p.generation));
+                assert!(turn.scope.task_id.is_none()&&turn.scope.task_attempt_id.is_none());
+                assert_eq!(turn.outcome,Some(TurnOutcome::Completed));
+                let receipt=telemetry.read_exact(turn.telemetry_id.as_deref().context("Main mock receipt missing")?,&turn.session_epoch,turn.turn)?;
+                assert_eq!(receipt.local_session_id,main_id);assert_eq!(receipt.profile_id,main.id);
+                let mut sample=verify_mock_usage(&receipt,scale)?;
+                sample["source"]=json!("coordinator");
+                mock_samples.push(sample);
+            }
+        }
         for t in &dashboard.schedule.tasks{
             assert_eq!(t.status,TaskStatus::Succeeded,"actual peer {}",t.title);
             assert!(t.active_run.is_none()&&t.result_usable);
@@ -2231,8 +2334,35 @@ for line in sys.stdin:
             assert_eq!(terminal.outcome,TurnOutcome::Completed);
             let receipt=telemetry.read_exact(terminal.telemetry_id.as_ref().context("Actual telemetry receipt missing")?,&m.epoch,m.turn)?;
             assert_eq!(receipt.local_session_id,*run);assert_eq!(receipt.profile_id,agent.profile_id);
-            assert_eq!(receipt.statistics.token_basis,TokenBasis::Unreported); // fixture never emits token numbers
+            if mock_usage{
+                let scale=if &t.id==extract{3}else if &t.id==analyze{4}else if &t.id==verify{5}else if &t.id==review{6}else{assert_eq!(&t.id,writer);7};
+                let mut sample=verify_mock_usage(&receipt,scale)?;
+                sample["source"]=json!("task");sample["taskId"]=json!(t.id);sample["run"]=json!(run);
+                mock_samples.push(sample);
+            }else{
+                assert_eq!(receipt.statistics.token_basis,TokenBasis::Unreported); // default fixture never emits token numbers
+            }
             assert_eq!(terminal.assistant_text,t.last_output.as_ref().unwrap().as_str());
+            if &t.id==writer{
+                let expected=if rich{RICH_WRITER_REPORT}else{"SYNTHETIC-RESULT-write"};
+                assert_eq!(terminal.assistant_text,expected);
+                let completion=actual.iter().find(|e|e.payload["event"]["kind"]=="completion").context("Actual Writer native completion missing")?;
+                assert_eq!(completion.payload["event"]["report"]["report"].as_str(),Some(expected));
+                if !mock_usage{assert_eq!(receipt.statistics.token_basis,TokenBasis::Unreported);}
+            }
+            if rich{
+                use litshop_plugins::native_tool_timing::{complete_report_sha256,NativeToolTimingOutcome};
+                let event=actual.iter().find(|e|e.payload["event"]["kind"]=="completion").context("Actual native completion event missing")?;
+                let report:litshop_plugins::lifecycle_wire::CompletionReport=serde_json::from_value(event.payload["event"]["report"].clone())?;
+                let digest=complete_report_sha256(&report)?;
+                let timing=receipt.native_tool_timing.as_ref().context("Actual scoped native timing missing")?;
+                let calls=timing.calls.iter().filter(|call|call.name=="complete"&&call.outcome==NativeToolTimingOutcome::Returned
+                    &&call.complete_report_sha256.as_deref()==Some(digest.as_str())).collect::<Vec<_>>();
+                assert_eq!(calls.len(),1,"exact accepted completion must have one matching timing receipt");
+                let call=calls[0];assert!(call.ended_at_unix_ms.is_some_and(|end|end>=call.started_at_unix_ms)&&call.elapsed_ms.is_some());
+                if &t.id==writer{rich_writer_timing=Some(json!({"digest":digest,"observationSha256":call.call_sha256,
+                    "startedMs":call.started_at_unix_ms,"endedMs":call.ended_at_unix_ms,"elapsedMs":call.elapsed_ms}));}
+            }
             children.push(json!({"id":t.id,"title":t.title,"status":t.status,"dependencies":t.dependencies,"role":role.role,"run":run,
                 "titleCommitted":descriptor.title,"summary":descriptor.overview,"telemetryId":receipt.id,"toolCallsObserved":receipt.statistics.tools.native.started,"physicalTurn":receipt.turn}));
         }
@@ -2245,10 +2375,26 @@ for line in sys.stdin:
         let h=view.header(&||true)?;assert_eq!(h.total_tasks,5);assert_eq!(h.task_progress.done,5);
         assert_eq!(view.coordinator(&h.scope,&||true)?.unwrap().delegations.len(),5);
         drop(runner);let reopened=StudyStore::open(&root)?;
-        assert_eq!(reopened.snapshot()?.tasks.len(),5);assert_eq!(reopened.dashboard()?.task_summaries.len(),5);
+        let restored=reopened.snapshot()?;
+        assert_eq!(restored.tasks.len(),5);assert_eq!(reopened.dashboard()?.task_summaries.len(),5);
+        let stored_writer=restored.tasks.iter().find(|t|&t.id==writer).context("Reopened durable Writer missing")?;
+        assert_eq!(stored_writer.last_output.as_deref(),Some(if rich{RICH_WRITER_REPORT}else{"SYNTHETIC-RESULT-write"}));
         if fixture.is_some(){
-            publish_new_fixture_file(&base.join("fixture.json"),&serde_json::to_vec_pretty(&json!({"syntheticTestOnly":true,"actualLocalAcp":true,"actualChildProcessesReaped":true,
-                "projectId":p.id,"projectGeneration":p.generation,"mainConversationId":main_id,"ownTodoCount":actual_main.checklist.len(),"childCount":5,"peakConcurrency":peak,"children":children}))?)?;
+            let mut fixture_receipt=json!({"syntheticTestOnly":true,"actualLocalAcp":true,"actualChildProcessesReaped":true,
+                "projectId":p.id,"projectGeneration":p.generation,"mainConversationId":main_id,"ownTodoCount":actual_main.checklist.len(),"childCount":5,"peakConcurrency":peak,"children":children});
+            if rich{
+                fixture_receipt["richWriter"]=json!({"taskId":writer,"run":runs[writer],
+                    "actualCompletionAndTranscriptVerified":true,"reportSha256":format!("{:x}",Sha256::digest(RICH_WRITER_REPORT.as_bytes())),
+                    "utf8Bytes":RICH_WRITER_REPORT.len(),"contentKinds":["markdown_table","latex","svg","png_data","html"],
+                    "completionTiming":rich_writer_timing.context("Rich Writer completion timing proof missing")?});
+            }
+            if mock_usage{
+                mock_samples.sort_by_key(|v|v["scale"].as_u64().unwrap());
+                assert_eq!(mock_samples.len(),7);
+                fixture_receipt["mockUsage"]=json!({"label":MOCK_USAGE_LABEL,"dataOrigin":"authored local ACP notifications, not actual model token measurements",
+                    "noncommercial":true,"actualTransportArchiveVerified":true,"samples":mock_samples});
+            }
+            publish_new_fixture_file(&base.join("fixture.json"),&serde_json::to_vec_pretty(&fixture_receipt)?)?;
             if let Some(gate)=live_gate.as_mut(){gate.finish()?;}
             else{publish_new_fixture_file(&base.join(".litshop-preview.json"),br#"{"version":1,"purpose":"litshop-dev-preview"}"#)?;}
         }

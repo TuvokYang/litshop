@@ -460,6 +460,21 @@ test('RPC79 synthetic held actual-attempt selection and independent cursor', {sk
     }finally{await c.dispose();}
   });
 });
+test('RPC79 exact completion projection binds initial page and suppresses only a verified fully assembled duplicate', {skip:process.platform==='win32'},async()=>{
+  const {readTaskHistorySnapshot}=await import('../src/coordinator_history_model');
+  for(const mode of ['progress-task-history-completion','progress-task-history-completion-foreign','progress-task-history-completion-replay'])await fixture(mode,async scope=>{
+    const c=await ApplicationClient.connect(scope,noPdf);
+    try{const header=await c.openResearchProgress((await c.studies()).projects[0]);
+      const first=await c.readResearchProgress(header,{case:'tasks',value:{}});assert(first.rows.case==='tasks'&&first.next);
+      const second=await c.readResearchProgress(header,{case:'tasks',value:{}},first.next);assert(second.rows.case==='tasks');const task=second.rows.value.rows[0].id;
+      const attempts=await c.readResearchProgress(header,{case:'attempts',value:{taskId:task}});assert(attempts.rows.case==='attempts');const a=attempts.rows.value.rows[0];
+      const read=()=>readTaskHistorySnapshot(c,header,task,a.attemptId,a.claimRevision,Number(header.scope!.scheduleRevision));
+      if(mode==='progress-task-history-completion'){
+        const history=await read();assert.equal(history.completion?.toolName,'complete');assert.equal(history.completion?.duplicateTurnIndex,0);assert.equal(history.completion?.report,history.turns[0].assistantText);assert.equal(history.completion?.committedMs,history.turns[0].endedMs!+10);assert.deepEqual(history.completion?.actualTiming,{startedMs:history.turns[0].startedMs+1,endedMs:history.turns[0].startedMs+11,elapsedMs:10});assert.equal(history.turns[0].metrics?.providerTools?.started,2);assert.equal(history.turns[0].metrics?.nativeTools?.started,1);
+      }else await assert.rejects(read,/completion|receipt/i);
+    }finally{await c.dispose()}
+  });
+});
 test('RPC79 synthetic mismatched actor epoch rejected', {skip:process.platform==='win32'},async()=>{
   await fixture('progress-task-history-bad',async scope=>{
     const c=await ApplicationClient.connect(scope,noPdf);

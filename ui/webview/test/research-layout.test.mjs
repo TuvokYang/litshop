@@ -13,7 +13,7 @@ test('ordinary user, actual coordinator directive, and API output remain distinc
  assert.equal(messagePresentation('user'),'message human');
  assert.equal(messagePresentation('coordinator_input'),'message agent task-instruction');
  assert.equal(messagePresentation('api_result'),'message api-result');
- assert.equal(messagePresentation('tool'),'message agent');
+ assert.equal(messagePresentation('tool'),'message api-result');
 });
 test('observed cumulative header never replaces missing usage with zeros or latest-turn totals',async()=>{
  const {observedUsageLabels}=await import('../dist/research-view.js');assert.deepEqual(observedUsageLabels(undefined).values,[]);
