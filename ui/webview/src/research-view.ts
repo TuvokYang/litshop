@@ -1,4 +1,4 @@
-import {decodeHostMessage,taskDisplayTitle,formatTokens,formatBalance,progressLabels,isWorkspaceFileRef,visibleArtifactActions,type ArtifactRef,type Command,type ResearchHost,type ResearchSnapshot,type ChoiceGroup,type TodoRow,type Statistics,type Role,type TaskState,type ProgressCounts,type ProgressTimes,type EffectiveWork,type RecordedTurn,type ActualAgent,type ProgressTaskRow,type ToolCounts,type ObservedExecution} from './contracts.js';
+import {decodeHostMessage,taskDisplayTitle,formatTokens,formatBalance,progressLabels,isWorkspaceFileRef,visibleArtifactActions,type ArtifactRef,type Command,type CommandEnvelope,type ResearchHost,type ResearchSnapshot,type ChoiceGroup,type TodoRow,type Statistics,type Role,type TaskState,type ProgressCounts,type ProgressTimes,type EffectiveWork,type RecordedTurn,type ActualAgent,type ProgressTaskRow,type ToolCounts,type ObservedExecution} from './contracts.js';
 import {decodeCoordinatorHistory,decodeTaskHistory,type CoordinatorHistorySnapshot,type TaskHistorySnapshot} from './coordinator-history-presentation.js';
 import {decodeCoordinatorSnapshot,type CoordinatorSnapshot} from './coordinator-presentation.js';
 import {ArtifactTabPanel,validateArtifactDocument} from './artifact-tab-panel.js';
@@ -159,6 +159,14 @@ export class ResearchView {
     const requestId='webview-'+(++this.request);beforeSend?.(requestId);
     this.host.send({version:1,type:'research.intent',projectId:s.projectId,taskId:s.taskId,expectedRevision:s.revision,requestId,command});
   }
+  /** A host that definitively did not dispatch this exact draft can release
+   * its local pending marker. Never use this for an uncertain transport. */
+  rejectUnsent(intent:CommandEnvelope):boolean{
+    const s=this.snapshot;if(!s||intent.command.kind!=='submit'||intent.projectId!==s.projectId||intent.taskId!==s.taskId)return false;
+    const key=this.key(s),pending=this.pendingSubmissions.get(key);
+    if(!pending||pending.requestId!==intent.requestId||pending.text!==intent.command.text)return false;
+    this.pendingSubmissions.delete(key);this.render();return true;
+  }
   private glyph(name:string){const img=el('img','glyph');img.alt='';img.setAttribute('aria-hidden','true');img.src=new URL(name+'.svg',this.iconBase).href;return img}
   private iconButton(name:string,label:string,action:()=>void,disabled=false){const b=button('','iconbtn',action);b.title=label;b.setAttribute('aria-label',label);b.disabled=disabled;b.append(this.glyph(name));return b}
   private toggle(panel:typeof this.panel){this.panel=this.panel===panel?undefined:panel;this.render()}
@@ -233,7 +241,7 @@ export class ResearchView {
     }const artifacts=this.artifacts(s);if(artifacts)section.append(artifacts);return section;
   }
   private choiceControl(field:'agent'|'model'|'thinking',group:ChoiceGroup|undefined,iconName:string,label:string,isCurrent:()=>boolean){
-    const enabled=isCurrent()&&!!group?.choices.length,current=group?.choices.find(c=>c.id===group.currentId);
+    const enabled=isCurrent()&&group?.selectable!==false&&!!group?.choices.length,current=group?.choices.find(c=>c.id===group.currentId);
     const b=button('','meta-control menu-trigger',()=>{if(enabled&&isCurrent())this.toggle(field)});b.disabled=!enabled;b.dataset.field=field;b.title=label+'：'+(current?.label??(enabled?'未选':'不可用'));b.setAttribute('aria-label',label);b.setAttribute('aria-expanded',String(enabled&&this.panel===field));
     b.append(el('span','wide-value',current?.label??label+' —'));const narrow=el('span','narrow-value');narrow.append(this.glyph(iconName));b.append(narrow);
     const wrap=el('div','dropdown up');wrap.append(b);if(enabled&&this.panel===field){const menu=el('div','popup');menu.setAttribute('role','menu');for(const c of group!.choices)menu.append(button(c.label,'ghost',()=>{if(!isCurrent())return;this.panel=undefined;this.intent({kind:'choose',field,id:c.id});this.render()}));wrap.append(menu)}return wrap;

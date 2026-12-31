@@ -48,7 +48,7 @@ export interface ConversationItem { id:string; kind:'user'|'coordinator_input'|'
 export interface ContextUsage { used:number; size:number; systemPrompt?:number; conversation?:number; tools?:number; mcp?:number }
 export interface Statistics { read?:number; write?:number; readCache?:number; writeCache?:number; rounds?:number; toolCalls?:number; averageTps?:number; currentTps?:number; peakTps?:number; cacheHitPercent?:number; rpm?:number; context?:ContextUsage; quotaRemainingPercent?:number; balance?:{amount:number; currency:string} }
 export interface Choice { id:string; label:string }
-export interface ChoiceGroup { currentId?:string; choices:Choice[] }
+export interface ChoiceGroup { currentId?:string; choices:Choice[]; selectable?:boolean }
 export interface PermissionPolicy { mode:PermissionMode; allowedModes:PermissionMode[]; rows:{ operation:Operation; inside:boolean; outside:boolean; editable:boolean }[] }
 export interface PendingPermission { id:string; title:string; description?:string; options:{id:string; label:string}[] }
 export interface QueueEntry { id:string; text:string; when:QueueWhen }
@@ -106,7 +106,7 @@ const operations=['read','edit','delete','execute','external','network'] as cons
 const queueModes=['next_turn','after_completion'] as const;
 const array=(v:unknown,cap:number,test:(x:unknown)=>boolean):v is unknown[]=>Array.isArray(v)&&v.length<=cap&&v.every(test);
 const optionalNumber=(obj:Record<string,unknown>,fields:string[],test:(v:unknown)=>boolean=uint)=>fields.every(k=>opt(obj[k],test));
-const choices=(v:unknown):v is ChoiceGroup=>isRecord(v)&&opt(v.currentId,id)&&array(v.choices,128,c=>isRecord(c)&&id(c.id)&&validText(c.label,256));
+const choices=(v:unknown):v is ChoiceGroup=>isRecord(v)&&opt(v.currentId,id)&&opt(v.selectable,x=>typeof x==='boolean')&&array(v.choices,128,c=>isRecord(c)&&id(c.id)&&validText(c.label,256));
 // A portable relative identifier, never a URL or resolved absolute path.
 // NFC/NFKC are validation fences only: do not rewrite opaque file spellings.
 export function isWorkspaceRelativePath(path:unknown):path is string{
