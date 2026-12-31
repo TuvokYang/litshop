@@ -98,9 +98,8 @@ impl TodoToolDescriptor {
             ),
             todo_wire::DELEGATE => (
                 json!({"expected_schedule_revision":revision,"title":{"type":"string","maxLength":512},"prompt":{"type":"string","maxLength":16384},
-                    "dependencies":{"type":"array","maxItems":64,"uniqueItems":true,"items":id},"binding_id":id,"binding_revision":{"type":"integer","minimum":1},
-                    "profile_id":{"type":"string","maxLength":64},"profile_revision":{"type":"integer","minimum":1}}),
-                vec!["expected_schedule_revision","title","prompt","dependencies","binding_id","binding_revision","profile_id","profile_revision"]
+                    "dependencies":{"type":"array","maxItems":64,"uniqueItems":true,"items":id},"candidate_id":id}),
+                vec!["expected_schedule_revision","title","prompt","dependencies","candidate_id"]
             ),
             "add_study_task" | "update_study_task" => {
                 let mut p = json!({"expected_schedule_revision":revision,"title":{"type":"string","maxLength":512},"prompt":{"type":"string","maxLength":16384},
@@ -406,7 +405,12 @@ impl StudyTodoLease {
                         scanned = event.seq;
                         continue;
                     }
-                    let value = serde_json::to_value(&event)?;
+                    let mut value = serde_json::to_value(&event)?;
+                    // History is model-facing; omit owner-only identity receipts.
+                    if let Some(payload)=value.get_mut("payload").and_then(Value::as_object_mut) {
+                        payload.remove("agent");
+                        if let Some(summary)=payload.get_mut("summary").and_then(Value::as_object_mut){summary.remove("profile");}
+                    }
                     let size = serde_json::to_vec(&value)?.len();
                     ensure!(
                         size <= MAX_RESULT - 4096,
@@ -628,18 +632,18 @@ impl StudyTodoLease {
         }
         Ok(())
     }
-    pub(crate) fn delegate(&self,args:&Value,task:&str,run:&str,candidates:&[crate::study_project::RoleCandidate],
+    pub(crate) fn delegate(&self,args:&Value,task:&str,run:&str,candidates:&crate::study_project::RoleCandidatePool,
         registry_path:&Path,turn:&dyn Fn()->bool,session:&dyn Fn()->bool)->Result<Value> {
         ensure!(self.names.iter().any(|n|n==todo_wire::DELEGATE) && turn() && session() && self.authorized(),"Delegation not approved");
-        let TodoInvocation::Delegate{expected_schedule,spec,binding_id,binding_revision,profile_id,profile_revision}=todo_wire::parse(todo_wire::DELEGATE,args)?
+        let TodoInvocation::Delegate{expected_schedule,spec,candidate_id}=todo_wire::parse(todo_wire::DELEGATE,args)?
             else{anyhow::bail!("Invalid delegation")};
-        let selected=candidates.iter().find(|b|b.binding_id==binding_id && b.binding_revision==binding_revision && b.profile_id==profile_id && b.profile_revision==profile_revision)
+        let selected=candidates.resolve(&candidate_id)
             .context("Candidate is not in the reviewed role pool")?;
-        let exact=||litshop_plugins::agent_profiles::AgentRegistry::load(registry_path).is_ok_and(|r|self.project.role_routing().is_ok_and(|routes|routes.candidates(&self.snapshot,&r).contains(selected)));
+        let exact=||litshop_plugins::agent_profiles::AgentRegistry::load(registry_path).is_ok_and(|r|self.project.role_routing().is_ok_and(|routes|routes.revision==candidates.revision()&&routes.candidates(&self.snapshot,&r).contains(selected)));
         ensure!(exact(),"Delegation target changed");
         let mut spec=to_spec(spec);spec.parent_id=Some(task.into());
         self.edit(expected_schedule,TodoEdit::Delegate{spec,parent_run:run.into(),agent:crate::study_scheduler::TaskAgentChoice{
-            profile_id,profile_revision,binding:Some((binding_id,binding_revision))}},&||turn()&&exact(),session)
+            profile_id:selected.profile_id.clone(),profile_revision:selected.profile_revision,binding:Some((selected.binding_id.clone(),selected.binding_revision))}},&||turn()&&exact(),session)
     }
     fn edit(
         &self,
@@ -709,7 +713,7 @@ fn summary_with_checkpoints(view: &StudyScheduleView, task: &StudyTask) -> Resul
 }
 fn task_summary(task: &StudyTask) -> Value {
     json!({"id":task.id,"title":task.title,"status":task.status,"revision":task.revision,"dependencies":task.dependencies,
-        "parent_id":task.parent_id,"assigned_agent":task.assigned_agent,"blocked_by":task.blocked_by,"result_usable":task.result_usable,"has_output":task.last_output.is_some(),"active_attempt":task.active_run.is_some()})
+        "parent_id":task.parent_id,"assigned":task.assigned_agent.is_some(),"blocked_by":task.blocked_by,"result_usable":task.result_usable,"has_output":task.last_output.is_some(),"active_attempt":task.active_run.is_some()})
 }
 
 #[cfg(test)]
@@ -1057,16 +1061,19 @@ mod tests {
                 project_id:s.id.clone(),project_generation:s.generation,binding_id:bind.id.clone(),binding_revision:bind.revision,role:bind.role,name:bind.name.clone()
             })}))?;
         let mut writer=LiveCheckpointWriter::register(&store)?;
-        let pool=delegation_candidates(&s,&registry);let recipient=&pool[0];
+        let pool=crate::study_project::RoleCandidatePool::new(0,delegation_candidates(&s,&registry));let recipient=pool.model_view().remove(0);
         let names=BTreeSet::from([todo_wire::DELEGATE.to_owned()]);
         let lease=StudyTodoReview::prepare(&project,"coord",&names)?.approve(true,|r|{
             assert_eq!(r.payload()["todo"]["event"]["kind"],"delegate");assert_eq!(r.payload()["todo"]["writer"],"live_board");
             assert_eq!(r.payload()["no_execution"],true);Ok(true)
         })?;
         let args=json!({"expected_schedule_revision":store.snapshot()?.revision,"title":"Review data","prompt":"Repeat measurement",
-            "dependencies":[task],"binding_id":recipient.binding_id,"binding_revision":recipient.binding_revision,"profile_id":recipient.profile_id,"profile_revision":recipient.profile_revision});
+            "dependencies":[task],"candidate_id":recipient["candidate_id"]});
         assert!(lease.call_tool(todo_wire::DELEGATE,&args).is_err(),"ordinary caller cannot impersonate a coordinator");
-        let mut wrong=args.clone();wrong["profile_revision"]=json!(777);
+        let mut legacy=args.clone();legacy["profile_id"]=json!(checker.id);
+        assert!(todo_wire::parse(todo_wire::DELEGATE,&legacy).is_err(),"legacy profile field must not be accepted");
+        assert!(todo_wire::parse(todo_wire::DELEGATE,&args).is_ok());
+        let mut wrong=args.clone();wrong["candidate_id"]=json!(uuid::Uuid::new_v4().to_string());
         assert!(lease.delegate(&wrong,&task,&claim.run_id,&pool,&registry_path,&||true,&||true).is_err());
         let (tx,rx)=mpsc::channel();
         let parent=task.clone();let run=claim.run_id.clone();
@@ -1075,10 +1082,23 @@ mod tests {
         let data=loop{writer.poll(&mut store)?;if let Ok(result)=rx.try_recv(){break result?;}
             ensure!(Instant::now()<deadline,"delegation did not commit");thread::sleep(Duration::from_millis(5));};
         assert_eq!(data["event_kind"],"delegate");assert_eq!(data["task"]["status"],"pending");
-        assert_eq!(data["task"]["parent_id"],task);assert_eq!(data["task"]["assigned_agent"]["profile_id"],checker.id);
+        assert_eq!(data["task"]["parent_id"],task);assert_eq!(data["task"]["assigned"],true);assert!(data["task"].get("assigned_agent").is_none());
+        assert_eq!(store.snapshot()?.tasks.iter().find(|t|t.parent_id.as_deref()==Some(&task)).unwrap().assigned_agent.as_ref().unwrap().profile_id,checker.id);
         assert_eq!(data["task"]["blocked_by"],json!([task]));
         assert_eq!(store.dashboard()?.timelines.values().filter(|t|t.started_ms.is_some()).count(),1);
         store.finish(&task,&claim.run_id,TaskStatus::Succeeded,"plan ready")?;
+        let read=StudyTodoReview::prepare(&project,"read",&self::names(false))?.approve(true,|_|panic!("reads do not require write review"))?;
+        let snap=store.snapshot()?;
+        let history=read.call_tool("list_study_task_history",&json!({"after":0,"limit":32,"expected_schedule_revision":snap.revision}))?;
+        for result in [history,list(&read)?] {
+            let json=result.to_string();
+            for secret in [&lead.id,&checker.id,&lead.name,&checker.name] {
+                assert!(!json.contains(&format!("\"{}\"",secret)),"model-facing query leaked profile metadata");
+            }
+            for field in ["profile_id","profile_revision","profile_name","binding_id","executable_sha256","prompt_sha256"]{
+                assert!(!json.contains(field),"model-facing query leaked receipt field");
+            }
+        }
         let expected=store.snapshot()?;let path=store.root().to_owned();drop(writer);drop(store);
         assert_eq!(StudyStore::open(&path)?.snapshot()?,expected);
         Ok(())

@@ -39,7 +39,9 @@ impl CreateRequest {
             self.workspace.as_deref(), &self.roles)?;
         // New projects have no scheduler history; don't do any telemetry or
         // catalogue scans after publication.
-        opened_without_stats(&project)
+        let created=opened_without_stats(&project)?;
+        crate::reader_research_link::note_open(library,&created.root,&created.snapshot);
+        Ok(created)
     }
 }
 

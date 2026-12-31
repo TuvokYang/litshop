@@ -212,12 +212,40 @@ pub struct StudyAgentBinding {
     pub preferred:bool,
 }
 fn is_false(b:&bool)->bool{!*b}
-/// Display/proposal metadata only. Never send program paths, environment,
-/// credentials or other runtime permissions when presenting candidate agents.
-#[derive(Clone, Debug, PartialEq, Eq, Serialize)]
+/// Host-only exact binding. Deliberately not serializable.
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub struct RoleCandidate {
     pub binding_id:String, pub binding_revision:u64, pub profile_id:String, pub profile_revision:u64,
     pub role:StudyAgentRole, pub name:String, pub purpose:String, pub preferred:bool,
+}
+/// Model-facing role choices are deliberately separate from exact receipts.
+#[derive(Clone, Debug)]
+pub struct RoleCandidatePool {
+    route_revision: u64,
+    candidates: Vec<(String, RoleCandidate)>,
+}
+impl RoleCandidatePool {
+    pub(crate) fn new(route_revision:u64,candidates:Vec<RoleCandidate>)->Self {
+        Self {route_revision,candidates:candidates.into_iter().map(|c|(Uuid::new_v4().to_string(),c)).collect()}
+    }
+    pub(crate) fn revision(&self)->u64 {self.route_revision}
+    pub(crate) fn resolve(&self,id:&str)->Option<&RoleCandidate>{
+        self.candidates.iter().find(|(token,_)|token==id).map(|(_,c)|c)
+    }
+    /// Never emit arbitrary owner aliases or profile-derived names as capabilities.
+    /// No stable infrastructure identifiers are exposed.
+    pub(crate) fn model_view(&self)->Vec<serde_json::Value>{
+        self.candidates.iter().enumerate().map(|(n,(id,c))|serde_json::json!({
+            "candidate_id":id,"role":c.role,"alias":format!("{:?} {}",c.role,n+1),
+            "purpose":match c.role {
+                StudyAgentRole::Executor=>"Perform reproducible research tasks",
+                StudyAgentRole::Verifier=>"Independently verify evidence and results",
+                StudyAgentRole::Reviewer=>"Review assumptions, evidence and limitations",
+                StudyAgentRole::Writer=>"Prepare evidence-based writing and reports",
+                _=>"Research assistance",
+            },"preferred":c.preferred
+        })).collect()
+    }
 }
 pub fn delegation_candidates(snapshot:&StudySnapshot,registry:&litshop_plugins::agent_profiles::AgentRegistry)->Vec<RoleCandidate> {
     candidates_from_bindings(snapshot.agent_bindings.iter(),registry)

@@ -440,7 +440,7 @@ impl ResearchSessionLease {
 
     /// Host-only: the ACP adapter provides attempt identity and a previously
     /// reviewed candidate pool; these are never accepted from Agent input.
-    pub fn delegate_scheduled(&self,args:&Value,task:&str,run:&str,candidates:&[crate::study_project::RoleCandidate],
+    pub fn delegate_scheduled(&self,args:&Value,task:&str,run:&str,candidates:&crate::study_project::RoleCandidatePool,
         registry:&std::path::Path,guard:&dyn Fn()->bool)->Result<Value>{
         let _dispatch=self.lifecycle.as_ref().map(|l|l.try_dispatch()).transpose()?;
         ensure!(guard() && self.lifecycle.as_ref().is_none_or(|l|l.may_dispatch()) && self.authorized(),"Delegation unavailable");

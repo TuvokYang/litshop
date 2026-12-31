@@ -19,6 +19,7 @@ pub(crate) struct DialogSpec {
     height: f32,
     min_width: f32,
     min_height: f32,
+    top_offset: Option<f32>,
 }
 impl DialogSpec {
     pub(crate) fn new(title: impl Into<SharedString>, width: f32, height: f32) -> Self {
@@ -29,12 +30,16 @@ impl DialogSpec {
             height,
             min_width: width.min(440.),
             min_height: height.min(320.),
+            top_offset:None,
         }
     }
     pub(crate) fn icon(mut self, icon: &'static str) -> Self {
         self.icon = icon;
         self
     }
+    /// Anchor quick-pick style owned windows beneath the owner chrome rather
+    /// than at the monitor centre. Other modal dialogs retain their placement.
+    pub(crate) fn under_titlebar(mut self)->Self {self.top_offset=Some(34.);self}
     pub(crate) fn min_size(mut self, width: f32, height: f32) -> Self {
         self.min_width = width;
         self.min_height = height;
@@ -445,7 +450,14 @@ pub(crate) fn open<T: 'static, D: Render + 'static>(
     let display = parent.display(cx).map(|d| d.id());
     let title = spec.title.clone();
     let icon = spec.icon;
-    let bounds = Bounds::centered(display, size(px(spec.width), px(spec.height)), cx);
+    let mut bounds = Bounds::centered(display, size(px(spec.width), px(spec.height)), cx);
+    if let (Some(offset),Some(monitor))=(spec.top_offset,parent.display(cx)){
+        let screen=monitor.bounds();let host=parent.bounds();
+        let x=host.center().x - bounds.size.width/2.;
+        let y=host.origin.y + px(offset);
+        bounds.origin.x=x.max(screen.origin.x).min((screen.origin.x+screen.size.width-bounds.size.width).max(screen.origin.x));
+        bounds.origin.y=y.max(screen.origin.y).min((screen.origin.y+screen.size.height-bounds.size.height).max(screen.origin.y));
+    }
     let child_result = cx.open_window(
         WindowOptions {
             titlebar: Some(crate::window_chrome::titlebar(spec.title.clone())),
