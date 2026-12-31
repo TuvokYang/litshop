@@ -1243,7 +1243,7 @@ fn hash(seq: u64, time: u64, previous: &str, body: &str) -> String {
     h.update(body.as_bytes());
     format!("{:x}", h.finalize())
 }
-#[derive(Clone)]
+#[derive(Clone, PartialEq, Eq)]
 struct Head {
     seq: u64,
     digest: String,
@@ -1415,6 +1415,28 @@ impl StudyStore {
         };
         Projection::default().apply(1, &initial,true)?;
         Self::connect(control_dir, Some(initial), true)
+    }
+    /// Acquire the existing idle scheduler for an exact archive copy. Do not
+    /// run crash recovery or re-dispatch any attempt as a side effect of export.
+    pub(crate) fn archive_quiescent(control_dir:&Path)->Result<Self>{
+        let store=Self::connect(control_dir,None,false)?;
+        ensure!(!store.state.tasks.values().any(|r|r.task.active_run.is_some())
+            && !store.state.coordinator.main.as_ref().is_some_and(|m|m.phase.is_open()),
+            "Stop the running research before archiving");
+        Ok(store)
+    }
+    /// Copy from the scheduler's retained checked identity, under its
+    /// exclusive lifetime lease. A changed file, head or lock invalidates
+    /// the entire larger archive rather than producing a partial DB.
+    pub(crate) fn archive_sqlite<T>(&self,copy:impl FnOnce(&mut File)->Result<T>)->Result<T>{
+        self.healthy()?;
+        let p=self.root.join(DB);
+        let mut file=File::open(&p)?;
+        ensure!(file_identity(&file)?==self.db_id && self.read_head()?==self.head,"scheduler snapshot changed");
+        let result=copy(&mut file)?;
+        self.healthy()?;
+        ensure!(file_identity(&file)?==self.db_id && self.read_head()?==self.head,"scheduler snapshot changed");
+        Ok(result)
     }
     pub fn open(control_dir: &Path) -> Result<Self> {
         let mut store = Self::connect(control_dir, None, true)?;

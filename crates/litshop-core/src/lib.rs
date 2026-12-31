@@ -23,6 +23,8 @@ pub use evidence_note::{EvidenceNoteReceipt, VerifiedSourceReceipt, EvidenceSour
 mod attachment_resources;
 mod attachment_ingest;
 mod import_unit;
+mod strict_lit_restore;
+pub use strict_lit_restore::StrictLitRestore;
 mod import_recovery;
 pub use import_recovery::{ImportRecoveryReview,ImportRecoveryReceiptKind,ImportRecoveryItem,ImportRecoveryState,ImportRecoverySummary};
 mod writer_lock;
@@ -1096,6 +1098,11 @@ impl Library {
         self.import_lit_checked(path, Some(expected_id), &mut || Ok(()))
     }
     fn import_lit_checked(&mut self, path: &Path, expected_id: Option<&str>, check: &mut dyn FnMut() -> Result<()>) -> Result<String> {
+        let (stage, latest, inventory) = self.stage_lit_checked(path,expected_id,check)?;
+        check()?; // last cancellation boundary, before any unit/index mutation
+        self.install_stage(stage, latest, inventory)
+    }
+    fn stage_lit_checked(&self, path: &Path, expected_id: Option<&str>, check: &mut dyn FnMut() -> Result<()>) -> Result<(Stage,UnitManifest,BTreeMap<String,StoredFile>)> {
         check()?;
         let stage = Stage::new(&self.root)?;
         let mut source = File::open(path)?;
@@ -1188,8 +1195,8 @@ impl Library {
             actual_files == expected,
             "package contains undeclared or missing files"
         );
-        check()?; // last cancellation boundary, before any unit/index mutation
-        self.install_stage(stage, latest, inventory)
+        check()?;
+        Ok((stage,latest,inventory))
     }
 
     /// Recover directly from an intact self-contained unit directory (or .lit via import_lit).

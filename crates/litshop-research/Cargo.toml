@@ -5,6 +5,7 @@ version = "0.1.0"
 edition = "2021"
 [dependencies]
 anyhow = "1"
+zip = { version = "2.2", default-features = false, features = ["deflate"] }
 base64 = "0.22.1"
 litshop-capture = { path = "../litshop-capture" }
 litshop-plugins = { path = "../litshop-plugins" }

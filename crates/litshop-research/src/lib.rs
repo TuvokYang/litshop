@@ -35,6 +35,8 @@ pub mod study_workspace_tools;
 pub mod workspace_artifact;
 pub mod artifact_preview;
 pub mod research_result;
+pub mod research_archive;
+pub mod literature_restore;
 pub mod research_result_service;
 pub mod research_result_controller;
 pub mod effective_work;
@@ -1005,6 +1007,7 @@ mod tests{
 }
 
 pub mod agent_chat_catalog;
+pub mod archive_history;
 
 pub mod prompt_attachments;
 pub mod study_ptc;

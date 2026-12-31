@@ -703,6 +703,7 @@ fn private_dir(path: &Path) -> std::io::Result<()> {
     builder.create(path)
 }
 
+pub(crate) fn archive_create_base(path:&Path,library:&Path)->Result<PathBuf>{create_base(path,library)}
 fn create_base(path: &Path, library: &Path) -> Result<PathBuf> {
     validate_disjoint(path, library)?;
     let mut prefix = PathBuf::new();
@@ -930,6 +931,14 @@ impl StudyProject {
         })
     }
 
+    /// Initialize only local locking and validate the already extracted state;
+    /// the archive never carries the original device's workspace binding.
+    pub(crate) fn archive_bind(root:&Path,library:&Path)->Result<Self>{
+        let lock=new_lock(&root.join(LOCK_FILE))?;
+        let project=Self::bind(root,library,lock)?;
+        project.snapshot()?;
+        Ok(project)
+    }
     pub fn root(&self) -> &Path {
         &self.root
     }
@@ -1415,6 +1424,15 @@ impl StudyProject{
         self.publish_guarded(&edit.after,Some(previous),guard)?;
         Ok(edit.after)
     }
+}
+
+/// Serialize only the validated research metadata envelope rather than opening
+/// its mutable on-disk pathname again during a snapshot.
+pub(crate) fn archive_metadata(state:&StudySnapshot)->Result<Vec<u8>>{
+    validate_state(state)?;
+    let bytes=serde_json::to_vec(&Envelope{schema:SCHEMA,sha256:digest(state)?,data:state.clone()})?;
+    ensure!(bytes.len()<=MAX_PROJECT_STATE_BYTES,"study metadata exceeds bound");
+    Ok(bytes)
 }
 
 #[cfg(unix)]

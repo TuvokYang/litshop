@@ -497,6 +497,17 @@ impl TurnTelemetryStore{
         ensure!(receipt.id==id&&receipt.session_epoch.as_deref()==Some(epoch)&&receipt.turn==turn,"Telemetry receipt identity mismatch");
         Ok(receipt)
     }
+    /// Import an inert, sanitized historical receipt only. No profile/account
+    /// binding exists, and exact collision mismatches never overwrite.
+    pub fn restore_archived_record(&self,r:&TurnTelemetryRecord,apply:bool)->Result<()>{
+        validate(r)?;
+        ensure!(r.profile_id=="archived"&&r.profile_revision==1&&r.executable_sha256=="0".repeat(64)
+            &&r.quota_before.is_none()&&r.quota_after.is_none()&&!r.quota_after_observed
+            &&r.config_before.options.is_empty()&&r.config_after.options.is_empty(),"Nonportable telemetry");
+        let p=self.root.join(format!("{}.json",r.id));
+        if p.try_exists()?{ensure!(read_record(&p)?==*r,"Existing telemetry conflicts");return Ok(())}
+        if apply{self.append(r)?;}Ok(())
+    }
     /// Bounded newest-first local history. Invalid records fail rather than
     /// silently deleting or hiding corrupt evidence. No private paths returned.
     pub fn list(&self,limit:usize)->Result<Vec<TurnTelemetryRecord>>{
