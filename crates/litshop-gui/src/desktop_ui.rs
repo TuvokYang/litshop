@@ -124,7 +124,7 @@ fn tree_children(m: &UnitManifest) -> Vec<TreeChild> {
     m.attachments.iter().map(|a| TreeChild {
         kind: TreeKind::Attachment, id: a.id.clone(), title: a.file_name.chars().take(500).collect(),
         icon: if a.media_type == "application/pdf" { "pdf" }
-            else if a.media_type == "text/html" || a.media_type == "application/epub+zip" { "document" }
+            else if crate::html_attachment::is_html(&a.media_type, &a.file_name) || a.media_type == "application/epub+zip" { "document" }
             else { "attachment" },
         sha: a.sha256.clone(), version: a.version,
     }).chain(m.notes.iter().map(|n| TreeChild {
@@ -1603,18 +1603,15 @@ impl Workbench {
         a: litshop_core::Attachment,
         cx: &mut Context<Self>,
     ) -> Result<()> {
-        if a.media_type == "application/pdf" {
+        if crate::html_attachment::is_html(&a.media_type, &a.file_name) {
+            self.open_publication(a.id, a.file_name, false, cx)
+        } else if a.media_type == "application/pdf" {
             self.desktop.inspector = Inspector::Annotations;
             self.open_pdf(a.id, None, 1, cx)
         } else if a.media_type == "application/epub+zip"
             || a.file_name.to_lowercase().ends_with(".epub")
         {
             self.open_publication(a.id, a.file_name, true, cx)
-        } else if a.media_type == "text/html"
-            || a.file_name.to_lowercase().ends_with(".html")
-            || a.file_name.to_lowercase().ends_with(".htm")
-        {
-            self.open_publication(a.id, a.file_name, false, cx)
         } else if a.media_type.starts_with("audio/") || a.media_type.starts_with("video/") {
             self.open_media(a.id, a.file_name, cx)
         } else {
@@ -1724,6 +1721,7 @@ impl Workbench {
                     .child(div()
                         .flex_1().min_w_0()
                         .id(SharedString::from(format!("desktop-attach-{}", a.id)))
+                        .tab_index(0)
                         .p_2()
                         .rounded_md()
                         .bg(rgb(ds::SURFACE))
@@ -1756,7 +1754,9 @@ impl Workbench {
                                 ),
                         )
                         .child(ds::icon("chevron-right", ds::MUTED, 14.))
-                        .on_click(cx.listener(move |this, _, _, cx| {
+                        .on_click(cx.listener(move |this, event: &gpui::ClickEvent, _, cx| {
+                            if crate::html_attachment::is_html(&attachment.media_type, &attachment.file_name)
+                                && event.click_count() != 2 && !matches!(event, gpui::ClickEvent::Keyboard(_)) { return; }
                             if let Err(e) = this.desktop_open_attachment(attachment.clone(), cx) {
                                 this.report(Err(e), "");
                             }

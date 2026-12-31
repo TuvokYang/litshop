@@ -28,6 +28,7 @@ mod plaintext_index_ui;
 mod plugin_ui;
 mod plugin_menu_ui;
 mod profiles_ui;
+mod html_attachment;
 mod publication_ui;
 mod reader;
 mod reader_tabs;
@@ -2606,13 +2607,14 @@ impl Render for Workbench {
                         let reader_id=id.clone();
                         let external_id=id.clone();
                         let name = a.file_name.clone();
-                        let clickable = Self::safe_external_type(&name) && a.media_type != "application/pdf";
+                        let html = html_attachment::is_html(&a.media_type, &name);
+                        let clickable = !html && Self::safe_external_type(&name) && a.media_type != "application/pdf";
                         let mut row = div().flex().items_center().flex_wrap().gap_2().p_2()
                             .border_b_1().border_color(rgb(BORDER))
                             .child(div().flex_1().min_w_0().flex().flex_col()
                                 .child(name)
                                 .child(muted(crate::i18n::format_text("dynamic.library.size-type",&[("bytes",format!("{}",a.size)),("type",format!("{}",a.media_type))]))));
-                        if a.media_type=="application/pdf"{
+                        if !html && a.media_type=="application/pdf"{
                             row=row.child(button(SharedString::from(format!("native-read-{reader_id}")),crate::i18n::action("native-read")).on_click(cx.listener(move|this,_,_,cx|{
                                 let res=this.open_pdf(reader_id.clone(),None,1,cx);if let Err(e)=res{this.report(Err(e),"");}cx.notify();
                             })))
@@ -2620,14 +2622,14 @@ impl Render for Workbench {
                                 let res=this.review_external_attachment(&external_id,window,cx);if let Err(e)=res{this.report(Err(e),"");}cx.notify();
                             })));
                         }
-                        let epub = a.media_type=="application/epub+zip" || a.file_name.to_lowercase().ends_with(".epub");
-                        if epub || a.media_type=="text/html" || a.file_name.to_lowercase().ends_with(".html") || a.file_name.to_lowercase().ends_with(".htm"){
+                        let epub = !html && (a.media_type=="application/epub+zip" || a.file_name.to_lowercase().ends_with(".epub"));
+                        if epub || html{
                             let id=id.clone();let name=a.file_name.clone();
                             row=row.child(button(SharedString::from(format!("read-pub-{id}")),crate::i18n::action("read-pub")).on_click(cx.listener(move|this,_,_,cx|{
                                 if let Err(e)=this.open_publication(id.clone(),name.clone(),epub,cx){this.report(Err(e),"");}cx.notify();
                             })));
                         }
-                        if a.media_type.starts_with("video/") || a.media_type.starts_with("audio/") || [".mp4",".mkv",".webm",".mov",".mp3",".m4a",".flac",".wav",".ogg"].iter().any(|ext|a.file_name.to_lowercase().ends_with(ext)){
+                        if !html && (a.media_type.starts_with("video/") || a.media_type.starts_with("audio/") || [".mp4",".mkv",".webm",".mov",".mp3",".m4a",".flac",".wav",".ogg"].iter().any(|ext|a.file_name.to_lowercase().ends_with(ext))){
                             let id=id.clone();let name=a.file_name.clone();
                             row=row.child(button(SharedString::from(format!("media-{id}")),crate::i18n::action("media")).on_click(cx.listener(move|this,_,_,cx|{if let Err(e)=this.open_media(id.clone(),name.clone(),cx){this.report(Err(e),"");}cx.notify();})));
                         }

@@ -2,7 +2,6 @@ use super::*;
 use gpui::{AnyElement, ClipboardItem, img};
 use litshop_pdf::publication::{
     EpubLinkTarget, EpubNavigation, EpubReader, LayoutBlock, LayoutKind, read_html_image,
-    read_html_layout,
 };
 use std::collections::BTreeMap;
 #[derive(Clone)]
@@ -79,7 +78,7 @@ impl Publication {
         } else {
             self.count = 1;
             self.page = 1;
-            read_html_layout(&self.path)?
+            crate::html_attachment::load(&self.path)?
         };
         self.fragments = Arc::new(layout.fragment_targets);
         self.blocks = Arc::new(layout.blocks);
@@ -425,7 +424,7 @@ impl Workbench {
                     let attachment = m
                         .attachments
                         .iter()
-                        .find(|a| a.id == current.attachment_id)
+                        .find(|a| a.id == current.attachment_id && a.version == current.version)
                         .context("附件不存在")?;
                     let root = current.path.parent().context("网页没有父目录")?;
                     let path = Path::new(&attachment.relative_path)
