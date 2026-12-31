@@ -18,6 +18,8 @@ use uuid::Uuid;
 pub const MAX_READ_BYTES: usize = 128 * 1024;
 pub const MAX_WRITE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_FILE_BYTES: u64 = 64 * 1024 * 1024;
+/// The owner-only archive limit is distinct from the bounded Agent file API.
+pub const MAX_ARCHIVE_FILE_BYTES: u64 = 10 * 1024 * 1024 * 1024;
 pub const MAX_LIST_ENTRIES: usize = 256;
 const CONTROL: &str = ".litshop-workspace";
 
@@ -88,6 +90,52 @@ pub struct WorkspaceRead {
     pub total_bytes: u64,
     pub sha256: String,
 }
+/// Digest of the complete file actually streamed by a reviewed archive read.
+/// A caller must discard its entire staged archive if any read fails.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WorkspaceArchiveRead {
+    pub total_bytes: u64,
+    pub sha256: String,
+}
+
+/// Copy only the confirmed length, in bounded blocks, with no whole-file
+/// allocation. The platform still verifies pinned handle/path/parent identity
+/// and metadata after this copy before the receipt may be returned.
+#[cfg(any(target_os = "linux", windows))]
+fn copy_archive_bytes(
+    input: &mut dyn std::io::Read,
+    out: &mut dyn std::io::Write,
+    expected: u64,
+    current: &dyn Fn() -> bool,
+) -> Result<WorkspaceArchiveRead> {
+    ensure!(current(), "workspace archive read canceled or revoked");
+    ensure!(expected <= MAX_ARCHIVE_FILE_BYTES, "workspace archive file exceeds 10 GiB");
+    let mut digest = Sha256::new();
+    let mut buffer = [0u8; 64 * 1024];
+    let mut total = 0u64;
+    loop {
+        ensure!(current(), "workspace archive read canceled or revoked");
+        let n = match input.read(&mut buffer) {
+            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
+            result => result?,
+        };
+        ensure!(current(), "workspace archive read canceled or revoked");
+        if n == 0 {
+            break;
+        }
+        total += n as u64;
+        ensure!(total <= expected, "workspace archive source grew during read");
+        digest.update(&buffer[..n]);
+        out.write_all(&buffer[..n])?;
+    }
+    ensure!(total == expected, "workspace archive source shrank during read");
+    ensure!(current(), "workspace archive read canceled or revoked");
+    Ok(WorkspaceArchiveRead {
+        total_bytes: total,
+        sha256: format!("{:x}", digest.finalize()),
+    })
+}
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum MutationKind {
@@ -380,6 +428,30 @@ impl WorkspaceLease {
         {
             let _ = path;
             bail!("secure workspace operations unavailable")
+        }
+    }
+
+    /// Owner-only large-file read for a transactionally staged workspace
+    /// archive. The existing reviewed lease and read right are mandatory.
+    /// Not exposed by Agent tools. The output may be partial on error and
+    /// MUST NOT be published; the archive transaction owns its cleanup.
+    pub fn archive_stream(
+        &self,
+        path: &RelativePath,
+        out: &mut dyn std::io::Write,
+        guard: &dyn Fn() -> bool,
+    ) -> Result<WorkspaceArchiveRead> {
+        self.allow(self.rights.read)?;
+        let current = || !self.is_revoked() && guard();
+        ensure!(current(), "workspace archive read canceled or revoked");
+        #[cfg(any(target_os = "linux", windows))]
+        {
+            self.inner.archive_stream(self, path, out, &current)
+        }
+        #[cfg(not(any(target_os = "linux", windows)))]
+        {
+            let _ = (path, out);
+            bail!("secure workspace archive operations unavailable")
         }
     }
 
@@ -1386,6 +1458,36 @@ mod linux {
                 sha256: snapshot.sha256,
             })
         }
+        pub(super) fn archive_stream(
+            &self,
+            lease: &WorkspaceLease,
+            path: &RelativePath,
+            out: &mut dyn Write,
+            current: &dyn Fn() -> bool,
+        ) -> Result<WorkspaceArchiveRead> {
+            let _gate = self
+                .gate
+                .lock()
+                .map_err(|_| anyhow!("workspace gate unavailable"))?;
+            ensure!(current(), "workspace archive read canceled or revoked");
+            self.verify(lease)?;
+            let (parent, name) = self.parent(path)?;
+            let mut file = file_at(&parent, &name)?;
+            let before = ordinary_file(&file)?;
+            let read = copy_archive_bytes(&mut file, out, before.len(), current)?;
+            let after = ordinary_file(&file)?;
+            ensure!(unchanged(&before, &after), "workspace archive file changed during read");
+            self.verify_parent(path, &parent)?;
+            let reopened = file_at(&parent, &name)?;
+            ensure!(
+                unchanged(&after, &ordinary_file(&reopened)?),
+                "workspace archive file changed during verification"
+            );
+            self.verify_parent(path, &parent)?;
+            self.verify(lease)?;
+            ensure!(current(), "workspace archive read canceled or revoked");
+            Ok(read)
+        }
         pub(super) fn review_write(
             &self,
             lease: &WorkspaceLease,
@@ -2023,6 +2125,151 @@ mod tests {
             lease.revoke();
             assert!(lease.apply_write(review, true).is_err());
             assert!(!f.root.join("b").exists());
+        }
+
+        #[test]
+        fn archive_stream_large_file_keeps_agent_limit_and_exact_digest() {
+            use std::io::Write;
+            let f = Fixture::new();
+            let path = p("large.bin");
+            let file_path = f.root.join(path.as_str());
+            let block: Vec<_> = (0..64 * 1024).map(|i| (i % 251) as u8).collect();
+            let mut file = fs::File::create(&file_path).unwrap();
+            let mut expected = Sha256::new();
+            // A real >64 MiB file, generated in small blocks; no whole-file
+            // allocation on either side of the archive stream.
+            for _ in 0..1025 {
+                file.write_all(&block).unwrap();
+                expected.update(&block);
+            }
+            drop(file);
+            let expected = format!("{:x}", expected.finalize());
+            let lease = f.lease(WorkspaceRights::READ_ONLY);
+            assert!(lease.read(&path, 0, 1).is_err());
+            assert!(lease.snapshot_read_file(&path).is_err());
+            struct DigestWriter {
+                digest: Sha256,
+                count: u64,
+                largest_write: usize,
+            }
+            impl Write for DigestWriter {
+                fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                    self.digest.update(b);
+                    self.count += b.len() as u64;
+                    self.largest_write = self.largest_write.max(b.len());
+                    Ok(b.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+            }
+            let mut writer = DigestWriter {digest: Sha256::new(), count: 0, largest_write: 0};
+            let receipt = lease.archive_stream(&path, &mut writer, &|| true).unwrap();
+            assert_eq!(receipt.total_bytes, MAX_FILE_BYTES + 64 * 1024);
+            assert_eq!(receipt.total_bytes, writer.count);
+            assert_eq!(receipt.sha256, expected);
+            assert_eq!(format!("{:x}", writer.digest.finalize()), expected);
+            assert!(writer.largest_write <= 64 * 1024);
+            assert_eq!(fs::metadata(&file_path).unwrap().len(), receipt.total_bytes);
+        }
+
+        #[test]
+        fn archive_stream_checks_scope_cancellation_and_revoke() {
+            use std::{cell::Cell, io::Write};
+            let f = Fixture::new();
+            f.write("a", &vec![42; 2 * 64 * 1024]);
+            let path = p("a");
+            let mut sink = Vec::new();
+            let lease = f.lease(WorkspaceRights {read: false, ..WorkspaceRights::READ_ONLY});
+            assert!(lease.archive_stream(&path, &mut sink, &|| true).is_err());
+            drop(lease);
+            let lease = f.lease(WorkspaceRights::READ_ONLY);
+            assert!(lease.archive_stream(&path, &mut sink, &|| false).is_err());
+            assert!(sink.is_empty());
+            struct StopWriter<'a> { live: &'a Cell<bool>, lease: Option<&'a WorkspaceLease>, bytes: usize }
+            impl Write for StopWriter<'_> {
+                fn write(&mut self, b: &[u8]) -> std::io::Result<usize> {
+                    self.bytes += b.len();
+                    if let Some(lease) = self.lease {
+                        lease.revoke();
+                    } else {
+                        self.live.set(false);
+                    }
+                    Ok(b.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+            }
+            let live = Cell::new(true);
+            let mut writer = StopWriter {live: &live, lease: None, bytes: 0};
+            assert!(lease.archive_stream(&path, &mut writer, &|| live.get()).is_err());
+            assert_eq!(writer.bytes, 64 * 1024);
+            live.set(true);
+            let mut writer = StopWriter {live: &live, lease: Some(&lease), bytes: 0};
+            assert!(lease.archive_stream(&path, &mut writer, &|| live.get()).is_err());
+            assert_eq!(writer.bytes, 64 * 1024);
+            assert!(lease.archive_stream(&path, &mut sink, &|| true).is_err());
+            assert_eq!(fs::metadata(f.root.join("a")).unwrap().len(), 128 * 1024);
+        }
+
+        #[test]
+        fn archive_stream_rejects_links_special_files_and_oversize_before_output() {
+            let f = Fixture::new();
+            let secret = f.library.join("secret");
+            fs::write(&secret, b"outside").unwrap();
+            symlink(&secret, f.root.join("symlink")).unwrap();
+            symlink(&f.library, f.root.join("linkdir")).unwrap();
+            fs::hard_link(&secret, f.root.join("hard")).unwrap();
+            let fifo = std::ffi::CString::new(f.root.join("fifo").as_os_str().as_encoded_bytes()).unwrap();
+            assert_eq!(unsafe { libc::mkfifo(fifo.as_ptr(), 0o600) }, 0);
+            fs::File::create(f.root.join("huge")).unwrap()
+                .set_len(MAX_ARCHIVE_FILE_BYTES + 1).unwrap();
+            let lease = f.lease(WorkspaceRights::READ_ONLY);
+            for path in ["symlink", "linkdir/secret", "hard", "fifo", "huge"] {
+                let mut sink = Vec::new();
+                assert!(lease.archive_stream(&p(path), &mut sink, &|| true).is_err(), "{path}");
+                assert!(sink.is_empty(), "{path}");
+            }
+        }
+
+        #[test]
+        fn archive_stream_rejects_midstream_content_and_path_replacement() {
+            use std::io::Write;
+            let f = Fixture::new();
+            fs::DirBuilder::new().mode(0o700).create(f.root.join("data")).unwrap();
+            let file = f.root.join("data/a");
+            let lease = f.lease(WorkspaceRights::READ_ONLY);
+            let path = p("data/a");
+            let original = vec![17; 128 * 1024];
+            struct ModifyWriter<F: FnOnce()> { action: Option<F>, bytes: usize }
+            impl<F: FnOnce()> Write for ModifyWriter<F> {
+                fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
+                    if let Some(action) = self.action.take() { action(); }
+                    self.bytes += bytes.len();
+                    Ok(bytes.len())
+                }
+                fn flush(&mut self) -> std::io::Result<()> { Ok(()) }
+            }
+            fs::write(&file, &original).unwrap();
+            let mut writer = ModifyWriter {action: Some(|| {
+                // Same length, different contents; metadata changed.
+                fs::write(&file, vec![93; 128 * 1024]).unwrap();
+            }), bytes: 0};
+            assert!(lease.archive_stream(&path, &mut writer, &|| true).is_err());
+            assert!(writer.bytes > 0);
+            fs::write(&file, &original).unwrap();
+            let mut writer = ModifyWriter {action: Some(|| {
+                // A new inode at the same path and with identical bytes
+                // must not satisfy the original handle identity proof.
+                fs::rename(&file, f.root.join("displaced")).unwrap();
+                fs::write(&file, &original).unwrap();
+            }), bytes: 0};
+            assert!(lease.archive_stream(&path, &mut writer, &|| true).is_err());
+            assert_eq!(fs::read(f.root.join("displaced")).unwrap(), original);
+            let mut writer = ModifyWriter {action: Some(|| {
+                fs::rename(f.root.join("data"), f.root.join("old-data")).unwrap();
+                fs::DirBuilder::new().mode(0o700).create(f.root.join("data")).unwrap();
+                fs::write(&file, &original).unwrap();
+            }), bytes: 0};
+            assert!(lease.archive_stream(&path, &mut writer, &|| true).is_err());
+            assert_eq!(fs::read(f.root.join("old-data/a")).unwrap(), original);
         }
 
         #[test]

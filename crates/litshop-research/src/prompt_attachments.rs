@@ -364,6 +364,77 @@ impl AttachmentStore {
     pub fn list_turn(&self,conversation_id:&str,turn_id:&str)->Result<Vec<SentAttachment>>{self.history(conversation_id,Some(turn_id))}
     pub fn list_history(&self,conversation_id:&str)->Result<Vec<SentAttachment>>{self.history(conversation_id,None)}
 }
+#[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct ArchivedAttachment {
+    pub meta:DraftAttachment,pub bytes:Option<Vec<u8>>,pub state:i64,
+    pub turn:Option<String>,pub message:Option<u64>,pub queue:Option<String>
+}
+impl ArchivedAttachment {
+    pub fn validate(&self,conversation:&str)->Result<()>{
+        let m=decode_meta(&serde_json::to_vec(&self.meta)?,conversation,&self.meta.id)?;
+        ensure!(m==self.meta,"Attachment metadata mismatch");
+        match self.state{
+            0=>ensure!(self.bytes.is_some()&&self.turn.is_none()&&self.message.is_none()&&self.queue.is_none(),"Invalid draft attachment"),
+            1=>ensure!(self.bytes.is_some()&&self.turn.is_some(),"Invalid sent attachment"),
+            2=>ensure!(self.bytes.is_none()&&self.turn.is_none()&&self.message.is_none()&&self.queue.is_none(),"Invalid removed attachment"),
+            _=>anyhow::bail!("Unknown attachment state"),
+        }
+        if let Some(t)=&self.turn{id(t)?;}if let Some(q)=&self.queue{id(q)?;}
+        if let Some(b)=&self.bytes{validate_bytes(&m,b)?;}
+        Ok(())
+    }
+}
+impl AttachmentStore {
+    pub(crate) fn export_conversation(root:&Path,conversation:&str)->Result<Vec<ArchivedAttachment>>{
+        id(conversation)?;
+        if !root.try_exists()?{return Ok(vec![])}
+        let meta=fs::symlink_metadata(root)?;
+        ensure!(meta.is_dir()&&!meta.file_type().is_symlink(),"Invalid attachment source root");
+        let p=root.join(format!("{conversation}.sqlite3"));
+        if !p.try_exists()?{return Ok(vec![])}
+        regular(&p,true)?;
+        for ext in ["-journal","-wal","-shm"]{let mut side=p.as_os_str().to_os_string();side.push(ext);regular(Path::new(&side),false)?;}
+        let db=Connection::open_with_flags(p,OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
+        db.pragma_update(None,"trusted_schema","OFF")?;
+        ensure!(db.pragma_query_value(None,"application_id",|r|r.get::<_,i64>(0))?==APP_ID
+            &&db.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0))?==SCHEMA
+            &&db.query_row("SELECT id FROM owner",[],|r|r.get::<_,String>(0))?==conversation,"Invalid attachment archive");
+        Self::archive_rows(&db,conversation)
+    }
+    fn archive_rows(db:&Connection,conversation:&str)->Result<Vec<ArchivedAttachment>>{
+        let mut q=db.prepare("SELECT id,metadata,payload,state,turn_id,message_index,queue_id FROM attachment ORDER BY seq LIMIT ?1")?;
+        let mut rows=q.query([MAX_RECORDS+1])?;let mut out=vec![];let mut total=0u64;
+        while let Some(r)=rows.next()?{
+            let aid:String=r.get(0)?;
+            let meta=decode_meta(r.get_ref(1)?.as_blob()?,conversation,&aid)?;
+            let bytes=match r.get_ref(2)?{rusqlite::types::ValueRef::Null=>None,v=>{
+                let b=v.as_blob()?;ensure!(b.len() as u64<=MAX_FILE_BYTES,"Attachment oversized");
+                total+=b.len() as u64;ensure!(total<=MAX_CONVERSATION_BYTES,"Attachment export budget");Some(b.to_vec())
+            }};
+            let item=ArchivedAttachment{meta,bytes,state:r.get(3)?,turn:r.get(4)?,message:r.get(5)?,queue:r.get(6)?};
+            item.validate(conversation)?;out.push(item);
+        }
+        ensure!(out.len()<=MAX_RECORDS,"Attachment export count budget");Ok(out)
+    }
+    pub(crate) fn restore_conversation(&self,conversation:&str,rows:&[ArchivedAttachment],apply:bool)->Result<()>{
+        id(conversation)?;let mut seen=std::collections::BTreeSet::new();let mut total=0u64;
+        ensure!(rows.len()<=MAX_RECORDS,"Attachment archive budget");
+        for a in rows{a.validate(conversation)?;ensure!(seen.insert(&a.meta.id),"Duplicate attachment");total+=a.meta.size;}
+        ensure!(total<=MAX_CONVERSATION_BYTES,"Attachment byte budget");
+        if rows.is_empty(){return Ok(())}
+        let path=self.root.join(format!("{conversation}.sqlite3"));
+        if !apply&&!path.try_exists()?{return Ok(())}
+        let mut db=self.connect(conversation)?;
+        let tx=db.transaction_with_behavior(TransactionBehavior::Immediate)?;
+        let actual=Self::archive_rows(&tx,conversation)?;
+        if !actual.is_empty(){ensure!(actual==rows,"Existing attachment history conflicts");return Ok(())}
+        if apply{for a in rows{tx.execute("INSERT INTO attachment(id,metadata,payload,state,turn_id,message_index,queue_id) VALUES(?1,?2,?3,?4,?5,?6,?7)",
+            params![a.meta.id,serde_json::to_vec(&a.meta)?,a.bytes,a.state,a.turn,a.message,a.queue])?;}}
+        tx.commit()?;Ok(())
+    }
+}
+
 // Avoid accidentally using caller-supplied file names as paths.
 fn name_validate(s:&str)->Result<()>{name(s)}
 

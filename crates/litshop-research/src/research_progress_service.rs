@@ -425,7 +425,8 @@ impl ResearchProgressView{
         self.check_current(current)?;
         let main=self.coordinator.as_ref().context("Coordinator missing")?;
         ensure!(main.conversation_id==conversation&&main.revision==expected_revision,"Coordinator history identity changed");
-        let page=unavailable(self.coordinator_history.as_mut().context("Coordinator archive unavailable")?.page(main,cursor,limit))?;
+        let mut page=unavailable(self.coordinator_history.as_mut().context("Coordinator archive unavailable")?.page(main,cursor,limit))?;
+        crate::archive_history::enrich_coordinator_history(&self.project,&mut page)?;
         self.check_current(current)?;
         Ok(page)
     }
@@ -435,6 +436,13 @@ impl ResearchProgressView{
         self.check_current(current)?;
         let attempt=self.task_history_attempts.iter().find(|a|a.task_id==task_id&&a.attempt_id==attempt_id&&a.claim_revision==claim_revision)
             .context("Task/attempt selection is not in this canonical view")?;
+        if self.project.root().join("history.sqlite3").try_exists()?{
+            let (schedule,stamp)=self.schedule.as_ref().context("Task history schedule unavailable")?;
+            let completion=unavailable(schedule.task_completion(attempt,stamp))?;
+            if let Some(page)=crate::archive_history::portable_task_page(&self.project,attempt,completion,cursor.clone(),limit)?{
+                self.check_current(current)?;return Ok(page)
+            }
+        }
         if self.task_history.as_ref().is_none_or(|h|h.key()!=(task_id,attempt_id,claim_revision)){
             ensure!(cursor.is_none(),"Task history continuation selection changed");
             let archives=self.task_history_archives.clone().context("Task history archive unavailable");

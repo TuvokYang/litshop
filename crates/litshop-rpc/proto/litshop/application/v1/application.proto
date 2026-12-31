@@ -60,6 +60,8 @@ message Capabilities {
   // Only a freshly created, isolated synthetic ACP acceptance fixture.
   bool synthetic_agent_runtime = 100;
   string synthetic_agent_session = 101;
+  bool research_archive_owner = 110;
+  string research_archive_session = 111;
 }
 message HostCapabilities {
   bool preview_capability = 1;
@@ -134,6 +136,9 @@ message ApplicationRequest {
     InboundMcpControlRequest inbound_mcp_control = 91;
     SyntheticAgentStatusRequest synthetic_agent_status = 100;
     SyntheticAgentControlRequest synthetic_agent_control = 101;
+    StartResearchArchive start_research_archive = 110;
+    ResearchArchiveJob read_research_archive = 111;
+    ResearchArchiveJob cancel_research_archive = 112;
   }
 }
 message ApplicationResponse {
@@ -163,6 +168,7 @@ message ApplicationResponse {
     InboundMcpControlResult inbound_mcp_control_result = 91;
     SyntheticAgentStatus synthetic_agent_status = 100;
     SyntheticAgentControlResult synthetic_agent_control_result = 101;
+    ResearchArchiveStatus research_archive_status = 110;
   }
 }
 
@@ -1160,4 +1166,55 @@ message SyntheticAgentControlRequest {
 message SyntheticAgentControlResult {
   bool accepted = 1;
   optional uint64 admitted_turn = 2; // returned only by actual SessionManager.send
+}
+
+// Explicit local owner mode. File names are simple basenames within a startup-
+// bound directory, not paths. Import requires the exact prior review digest.
+enum ResearchArchiveOperation {
+  RESEARCH_ARCHIVE_OPERATION_UNSPECIFIED = 0;
+  RESEARCH_ARCHIVE_OPERATION_EXPORT = 1;
+  RESEARCH_ARCHIVE_OPERATION_REVIEW = 2;
+  RESEARCH_ARCHIVE_OPERATION_RESTORE = 3;
+}
+enum ResearchArchiveState {
+  RESEARCH_ARCHIVE_STATE_UNSPECIFIED = 0;
+  RESEARCH_ARCHIVE_STATE_RUNNING = 1;
+  RESEARCH_ARCHIVE_STATE_SUCCEEDED = 2;
+  RESEARCH_ARCHIVE_STATE_FAILED = 3;
+}
+message StartResearchArchive {
+  string owner_session = 1;
+  ResearchArchiveOperation operation = 2;
+  string filename = 3;
+  string project_id = 4; // export only
+  string reviewed_sha256 = 5; // restore only
+}
+message ResearchArchiveJob {
+  string owner_session = 1;
+  string job_id = 2;
+}
+message ResearchArchiveReview {
+  string project_id = 1;
+  string name = 2;
+  string sha256 = 3;
+  uint64 files = 4;
+  uint64 bytes = 5;
+  repeated string linked_literature = 6;
+  repeated string excluded = 7;
+  repeated string limitations = 8;
+}
+message ResearchArchiveStatus {
+  string job_id = 1;
+  ResearchArchiveOperation operation = 2;
+  ResearchArchiveState state = 3;
+  string phase = 4;
+  uint64 files_done = 5;
+  uint64 bytes_done = 6;
+  optional uint64 files_total = 7;
+  optional uint64 bytes_total = 8;
+  ResearchArchiveReview review = 9;
+  string restored_project_id = 10;
+  string error = 11;
+  bool cancellation_requested = 12;
+  uint64 collection_conflicts = 13; // completed import with unresolved virtual collection names
 }

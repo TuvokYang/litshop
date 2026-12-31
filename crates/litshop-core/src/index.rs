@@ -4026,6 +4026,46 @@ impl Library {
     }
 }
 impl LibraryReader {
+    /// Host-side immutable historical metadata projection. This does not
+    /// prove identical attachments, nor authorize agent source access.
+    pub fn historical_manifest(&self,id:&str,revision:u64)->Result<UnitManifest>{
+        validate_id(id)?;
+        import_recovery::guard_unit(&self.root,id)?;
+        let current=self.load(id)?;
+        ensure!(revision>0&&revision<=current.revision,"Reference revision is absent");
+        let unit=self.root.join("units").join(id);
+        let m:UnitManifest=read_unit_json(&unit,&revision_path(revision))?;
+        ensure!(m.id==id&&m.revision==revision,"Reference revision identity differs");
+        validate_manifest(&m)?;
+        Ok(m)
+    }
+    /// A missing direct UUID is not equivalent to an unavailable recovery
+    /// unit or lost library volume. Canonical root and guard are checked first.
+    pub fn reference_unit(&self,id:&str)->Result<Option<UnitManifest>>{
+        validate_id(id)?;
+        checked_dir(&self.root)?;
+        checked_dir(&self.root.join("units"))?;
+        import_recovery::guard_unit(&self.root,id)?;
+        match fs::symlink_metadata(self.root.join("units").join(id)){
+            Ok(_)=>{checked_dir(&self.root.join("units").join(id))?;Ok(Some(self.load(id)?))},
+            Err(e) if e.kind()==io::ErrorKind::NotFound=>Ok(None),
+            Err(e)=>Err(e.into()),
+        }
+    }
+    /// Bind an indexed candidate pass to an exact clean library generation.
+    /// Never implicitly reconstruct the entire library or claim absence from
+    /// stale/missing SQLite metadata. This is a derived index, not authority.
+    pub fn reference_lookup_generation(&self)->Result<String>{
+        let db=read_only_db(&self.root)?;
+        import_recovery::guard_sync(&self.root)?;
+        let g=generation(&db)?;
+        ensure!(g.pending==0&&!g.dirty&&g.warnings.is_empty()&&!import_retry_needs_reconciliation(&db,&self.root)?,
+            "Library reference lookup index is unavailable or requires reconciliation");
+        Ok(g.generation)
+    }
+}
+
+impl LibraryReader {
     pub fn list_page(&self, after: Option<&ListCursor>, limit: usize) -> Result<ItemPage> {
         self.search_page("", after, limit)
     }
