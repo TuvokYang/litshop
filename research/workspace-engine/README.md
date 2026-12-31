@@ -2,6 +2,8 @@
 
 仅供 feature/reversible-operations 长期研究。此目录不是 Litshop 的 Cargo crate、运行时依赖、RPC 服务、Agent 工具或安装目标；不加入 dev。它验证 [可逆工作区选择方案](../../docs/research/REVERSIBLE_WORKSPACE_OPERATIONS.md) 中的第一批语义，而非宣告产品具有可逆 exec。
 
+跨平台生产候选的模块边界、native interception 最小路线及不含时变结果的 benchmark/验收协议见 [生产候选验收方案](PRODUCTION_ACCEPTANCE.md)。
+
 ## 可重复运行
 
 目前只支持 Linux 的研究夹具，C++20、GNU/Linux 系统调用，无新增第三方库。测试程序不接受用户工作区、任意路径、命令或网络参数；它只在**调用进程的当前目录内**创建自己唯一的 0700 临时目录，结束后按该目录的身份清理。建议在专用临时构建目录内运行。
