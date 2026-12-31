@@ -1,0 +1,33 @@
+import {test} from 'node:test';
+import assert from 'node:assert/strict';
+import {decodeHandoffHistory,decodeHandoffDetail,matchHandoffDetail,matchHandoffNavigation} from '../dist/handoff-presentation.js';
+const source={kind:'task',id:'11111111-1111-4111-8111-111111111111',title:'证据整理',role:'researcher'};
+const target={kind:'task',id:'22222222-2222-4222-8222-222222222222',title:'实验验证',role:'verifier'};
+const scope={projectId:'33333333-3333-4333-8333-333333333333',generation:'3',viewRevision:34};
+const row={eventId:'44444444-4444-4444-8444-444444444444',sequence:'10',revision:'11',generation:'2',source,target,direction:'outgoing',kind:'verification',state:'api_admitted',summary:'只交接已核对证据',createdMs:1700000000000,updatedMs:1700000001000,attempts:1,referenceCount:1,artifactCount:1,todoCount:1};
+const query=(endpoint)=>({...scope,participant:{kind:endpoint.kind,id:endpoint.id}});
+const outgoing={...query(source),rows:[row],hasMore:false};
+const incoming={...query(target),rows:[{...row,direction:'incoming'}],hasMore:false};
+test('same journal event displayed once in each participant, no self or forged cross-project navigation',()=>{
+ const a=decodeHandoffHistory(outgoing),b=decodeHandoffHistory(incoming);
+ assert.ok(a&&b);assert.equal(a.rows[0].eventId,b.rows[0].eventId);
+ assert.equal(a.rows[0].direction,'outgoing');assert.equal(b.rows[0].direction,'incoming');
+ const nav={...query(source),eventId:row.eventId,target:{kind:target.kind,id:target.id}};
+ assert.deepEqual(matchHandoffNavigation(a,nav),nav);
+ assert.equal(matchHandoffNavigation(a,{...nav,target:{kind:source.kind,id:source.id}}),undefined);
+ assert.equal(matchHandoffNavigation(a,{...nav,generation:'4'}),undefined);
+ assert.equal(matchHandoffNavigation(a,{...nav,eventId:'55555555-5555-4555-8555-555555555555'}),undefined);
+ assert.equal(decodeHandoffHistory({...incoming,rows:[row]}),undefined);
+ for(const r of [{...row,source:target},{...row,kind:'unknown'},{...row,state:'completed'},{...row,generation:'4'},{...row,revision:'9'},{...row,sequence:'35'},{...row,referenceCount:17},{...row,summary:'x\u0000y'}])assert.equal(decodeHandoffHistory({...outgoing,rows:[r]}),undefined);
+ assert.equal(decodeHandoffHistory({...outgoing,rows:[row,row]}),undefined);
+});
+test('lazy detail carries display-safe actual refs and relative files only with exact row witness',()=>{
+ const h=decodeHandoffHistory(outgoing),q={...query(source),eventId:row.eventId};
+ assert.deepEqual(matchHandoffDetail(h,q),q);
+ const d={...q,references:[{status:'attached',doi:'10.1000/example',page:3}],artifacts:['results/table.csv'],todoCount:1,verification:{category:'experiment_reproduction',outcome:'supported',summary:'核验通过',referenceCount:1,artifactCount:1}};
+ assert.ok(decodeHandoffDetail(d,q,row));
+ assert.equal(decodeHandoffDetail({...d,artifacts:['../secret.txt']},q,row),undefined);
+ assert.equal(decodeHandoffDetail({...d,artifacts:['/absolute/private']},q,row),undefined);
+ assert.equal(decodeHandoffDetail({...d,references:[{...d.references[0],unitId:'not-for-render'}]},q,row),undefined);
+ assert.equal(decodeHandoffDetail({...d,verification:{...d.verification,referenceCount:2}},q,row),undefined);
+});

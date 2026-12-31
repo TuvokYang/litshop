@@ -4,12 +4,12 @@ import { createHash, randomUUID } from 'node:crypto';
 import { realpath, stat } from 'node:fs/promises';
 import { create, fromBinary, toBinary, type MessageInitShape } from '@bufbuild/protobuf';
 import {
-  ApplicationRequestSchema, FrameSchema, HostResponseSchema, EditableMetadataSchema, MutationReviewSchema, ReviewMetadataMutationSchema, InspectMetadataRecoverySchema, RecoveryStatusSchema, RecoveryReviewSchema, ResearchProgressScopeSchema, ResearchProgressHeaderSchema, ResearchProgressSelectionSchema, ResearchProgressCursorSchema, ResearchProgressEventKind, ResearchTaskStatus, ResearchTodoStatus, ResearchRole, CoordinatorPageKind, CoordinatorRecordedPhase, CoordinatorHistoryCursorSchema, CoordinatorHistoryOrigin, ResearchArchiveAvailability, ResearchTurnOutcome, PreviewAvailability, DocumentKind, MutationDisposition, RecoveryState, RecoveryAction,
+  ApplicationRequestSchema, FrameSchema, HostResponseSchema, EditableMetadataSchema, MutationReviewSchema, ReviewMetadataMutationSchema, InspectMetadataRecoverySchema, RecoveryStatusSchema, RecoveryReviewSchema, ResearchProgressScopeSchema, ResearchProgressHeaderSchema, ResearchProgressSelectionSchema, ResearchProgressCursorSchema, ResearchProgressEventKind, ResearchHandoffDirection, ResearchHandoffEndpointKind, ResearchHandoffKind, ResearchHandoffState, ResearchHandoffReferenceStatus, ResearchHandoffVerificationCategory, ResearchHandoffVerificationOutcome, ResearchTaskStatus, ResearchTodoStatus, ResearchRole, CoordinatorPageKind, CoordinatorRecordedPhase, CoordinatorHistoryCursorSchema, CoordinatorHistoryOrigin, ResearchArchiveAvailability, ResearchTurnOutcome, PreviewAvailability, DocumentKind, MutationDisposition, RecoveryState, RecoveryAction,
   type ApplicationResponse, type Capabilities, type Frame, type ItemCursor, type ItemPage, type ItemDetail, type ResearchPage,
   type EditableMetadata, type MutationReview, type MutationReceipt, type EventCursor, type CommittedEvents,
   type InspectMetadataRecovery, type RecoveryStatus, type RecoveryReview, type RecoveryOutcome,
   IndependentWorkspaceState, type IndependentChatSummary, type IndependentChatPage, type IndependentChatHistory, type IndependentChatCursor,
-  type ResearchSummary, type ResearchProgressHeader, type ResearchProgressScope, type ResearchProgressPage, type ResearchProgressEventsPage, type CoordinatorProgressPage, type CoordinatorHistoryPage, type TaskHistoryPage, type CoordinatorHistoryCursor, type ResearchRoleReceipt, type CoordinatorRecordedText, type ResearchProgressSelection, type ResearchProgressCursor,
+  type ResearchSummary, type ResearchProgressHeader, type ResearchProgressScope, type ResearchProgressPage, type ResearchProgressEventsPage, type HandoffHistoryPage, type ResearchHandoffEndpoint, type CoordinatorProgressPage, type CoordinatorHistoryPage, type TaskHistoryPage, type CoordinatorHistoryCursor, type ResearchRoleReceipt, type CoordinatorRecordedText, type ResearchProgressSelection, type ResearchProgressCursor,
 } from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 
 export const MAX_FRAME = 512 * 1024;
@@ -17,7 +17,7 @@ const MAX_ID = BigInt(Number.MAX_SAFE_INTEGER);
 const MAX_PENDING = 16;
 type Method = NonNullable<MessageInitShape<typeof ApplicationRequestSchema>['method']>;
 type Result = ApplicationResponse['result'];
-type ResponseValues = { itemPage:ItemPage; itemDetail:ItemDetail; researchPage:ResearchPage; mutationReview:MutationReview; mutationReceipt:MutationReceipt; completed:object; committedEvents:CommittedEvents; recoveryStatus:RecoveryStatus; recoveryReview:RecoveryReview; recoveryOutcome:RecoveryOutcome; researchProgressOpened:ResearchProgressHeader; researchProgressPage:ResearchProgressPage; researchProgressEventsPage:ResearchProgressEventsPage; coordinatorProgressPage:CoordinatorProgressPage; coordinatorHistoryPage:CoordinatorHistoryPage; taskHistoryPage:TaskHistoryPage; independentChatPage:IndependentChatPage; independentChatHistory:IndependentChatHistory; independentChatCreated:IndependentChatSummary };
+type ResponseValues = { itemPage:ItemPage; itemDetail:ItemDetail; researchPage:ResearchPage; mutationReview:MutationReview; mutationReceipt:MutationReceipt; completed:object; committedEvents:CommittedEvents; recoveryStatus:RecoveryStatus; recoveryReview:RecoveryReview; recoveryOutcome:RecoveryOutcome; researchProgressOpened:ResearchProgressHeader; researchProgressPage:ResearchProgressPage; researchProgressEventsPage:ResearchProgressEventsPage; coordinatorProgressPage:CoordinatorProgressPage; coordinatorHistoryPage:CoordinatorHistoryPage; taskHistoryPage:TaskHistoryPage; handoffHistoryPage:HandoffHistoryPage; independentChatPage:IndependentChatPage; independentChatHistory:IndependentChatHistory; independentChatCreated:IndependentChatSummary };
 export type MetadataInput=MessageInitShape<typeof EditableMetadataSchema>;
 export type ProgressSelectionInput=NonNullable<MessageInitShape<typeof ResearchProgressSelectionSchema>['kind']>;
 export type RecoveryTarget={operationId:string;reviewSha256:string;original?:MutationOperation};
@@ -340,6 +340,7 @@ export class ApplicationClient {
       demand(!c.inboundMcpOwner&&!c.inboundMcpSession,'Inbound MCP owner unavailable on ordinary connection');
       demand(!c.syntheticAgentRuntime&&!c.syntheticAgentSession,'Synthetic ACP acceptance unavailable on ordinary connection');
       demand(!c.researchCoordinatorHistory||!!scope.progressArchiveBase&&c.researchCoordinatorProgress,'Unexpected Coordinator archive capability');
+      demand(!c.researchHandoffHistory||c.researchProgress,'Unexpected handoff history scope');
       demand(!c.researchTaskHistory||!!scope.progressArchiveBase&&c.researchProgress,'Unexpected task archive capability');
       demand((!c.researchProgressEvents||c.researchProgress)&&(!c.researchCoordinatorProgress||c.researchProgress)&&(!c.researchProgressCoordinatorEvents||c.researchProgressEvents&&c.researchCoordinatorProgress),'Unsupported research progress event capability');
       demand(c.researchProgress?c.researchRead&&!!scope.researchBase&&canonicalUuid(c.researchProgressSession)&&c.researchProgressMaxViews>0&&c.researchProgressMaxViews<=2&&c.researchProgressMaxPage>0&&c.researchProgressMaxPage<=32&&c.researchProgressIdleMs>0&&c.researchProgressIdleMs<=300000:!c.researchProgressSession&&!c.researchProgressMaxViews&&!c.researchProgressMaxPage&&!c.researchProgressIdleMs,'Unsupported research progress capability');
@@ -353,6 +354,7 @@ export class ApplicationClient {
   get canRecover(){return this.canWrite&&!!this.caps?.metadataRecovery;}
   get canReadProgress(){return !this.closed&&!!this.caps?.researchProgress;}
   get canReadCoordinatorProgress(){return this.canReadProgress&&!!this.caps?.researchCoordinatorProgress;}
+  get canReadHandoffHistory(){return this.canReadProgress&&!!this.caps?.researchHandoffHistory;}
   get canReadTaskHistory(){return this.canReadProgress&&!!this.caps?.researchTaskHistory;}
   get canReadCoordinatorHistory(){return this.canReadCoordinatorProgress&&!!this.caps?.researchCoordinatorHistory;}
   get canReadCoordinatorEvents(){return this.canReadProgressEvents&&this.canReadCoordinatorProgress&&!!this.caps?.researchProgressCoordinatorEvents;}
@@ -608,6 +610,30 @@ export class ApplicationClient {
       if(e instanceof RpcProblem&&e.code===-32031)throw new RpcProblem('Research progress changed or expired; refresh to open a new snapshot.',e.code);
       if(!(e instanceof RpcProblem&&e.code!==undefined))await this.dispose();throw e;
     }finally{held.busy=false;}
+  }
+  /** One bounded page from the same owner-reviewed journal, no actor
+   * operations, arbitrary paths or provider runtime authority. */
+  async readHandoffHistory(header:ResearchProgressHeader,participantId:string,afterSequence=0n,limit=32,eventId?:string):Promise<HandoffHistoryPage>{
+    const caps=this.requireProgress(),scope=header.scope,held=scope?this.progressViews.get(scope.viewId):undefined;
+    const id=(v:string)=>/^[a-f0-9]{8}-[a-f0-9]{4}-4[a-f0-9]{3}-[89ab][a-f0-9]{3}-[a-f0-9]{12}$/.test(v);
+    demand(this.canReadHandoffHistory&&held&&held.header===header&&scope&&!held.busy&&exactBytes(held.headerWire,toBinary(ResearchProgressHeaderSchema,header))&&exactBytes(held.scopeWire,toBinary(ResearchProgressScopeSchema,scope)),'Handoff scope changed');
+    const high=held.scope.scheduleRevision??0n;
+    demand(id(participantId)&&typeof afterSequence==='bigint'&&afterSequence>=0n&&afterSequence<=high&&Number.isSafeInteger(limit)&&limit>=1&&limit<=32&&(!eventId||id(eventId)&&afterSequence===0n&&limit===1),'Invalid handoff cursor');
+    const endpoint=(e:ResearchHandoffEndpoint)=>id(e.participantId)&&e.revision>0n&&(e.kind===ResearchHandoffEndpointKind.TASK?e.sessionEpoch===undefined&&(e.attemptId===undefined||id(e.attemptId)):e.kind===ResearchHandoffEndpointKind.COORDINATOR&&e.attemptId===undefined&&e.sessionEpoch!==undefined&&id(e.sessionEpoch));
+    const safe=(v:string,max:number)=>!!v.trim()&&Array.from(v).length<=max&&!/[\u0000-\u001f\u007f-\u009f]/u.test(v);
+    held.busy=true;
+    try{
+      const page=this.expected(await this.request({case:'readHandoffHistory',value:{progressSession:caps.researchProgressSession,scope:held.scope,participantId,afterSequence,limit,eventId}}),'handoffHistoryPage');
+      demand(page.scope&&exactBytes(held.scopeWire,toBinary(ResearchProgressScopeSchema,page.scope))&&page.participantId===participantId&&page.rows.length<=limit&&(!eventId||page.rows.length===1)&&(!page.nextAfterSequence||page.rows.length===limit),'Handoff page scope changed');
+      let previous=afterSequence;const seen=new Set<string>();
+      for(const r of page.rows){
+        const a=r.source,b=r.target,claimed=[ResearchHandoffState.API_CLAIMED,ResearchHandoffState.API_ADMITTED,ResearchHandoffState.API_UNCERTAIN].includes(r.state),admitted=r.state===ResearchHandoffState.API_ADMITTED;
+        demand(a&&b&&endpoint(a)&&endpoint(b)&&a.participantId!==b.participantId&&id(r.eventId)&&!seen.has(r.eventId)&&(!eventId||r.eventId===eventId)&&r.sequence>previous&&r.revision>=r.sequence&&r.revision<=high&&r.projectGeneration>0n&&r.projectGeneration<=scope.projectGeneration&&(a.participantId===participantId?r.direction===ResearchHandoffDirection.OUTGOING:b.participantId===participantId&&r.direction===ResearchHandoffDirection.INCOMING)&&r.kind>=ResearchHandoffKind.EVIDENCE&&r.kind<=ResearchHandoffKind.PHASE_REPORT&&r.state>=ResearchHandoffState.QUEUED&&r.state<=ResearchHandoffState.API_UNCERTAIN&&safe(r.summary,128)&&r.createdMs>0n&&r.updatedMs>=r.createdMs&&r.attempts<=3&&r.referenceCount<=16&&r.artifactCount<=16&&r.todoCount<=32&&claimed===(r.receiveAttemptId!==undefined)&&claimed===(r.receiveSessionEpoch!==undefined)&&(r.receiveAttemptId===undefined||id(r.receiveAttemptId))&&(r.receiveSessionEpoch===undefined||id(r.receiveSessionEpoch))&&admitted===(r.admittedTurn!==undefined)&&(r.admittedTurn===undefined||r.admittedTurn>0n)&&!!eventId===!!r.detail,'Invalid actual handoff journal row');
+        if(r.detail){const d=r.detail;demand(d.references.length===r.referenceCount&&d.artifacts.length===r.artifactCount&&d.remainingTodoIds.length===r.todoCount&&d.remainingTodoIds.every(id)&&d.references.every(v=>id(v.referenceId)&&id(v.unitId)&&v.referenceGeneration>0n&&v.unitRevision>0n&&v.status>=ResearchHandoffReferenceStatus.ATTACHED&&v.status<=ResearchHandoffReferenceStatus.DETACHED&&(v.doi===undefined||safe(v.doi,512))&&(v.locator.case===undefined||v.locator.case==='pdfPage'&&v.locator.value>0&&v.locator.value<=1000000||v.locator.case==='sectionTitle'&&safe(v.locator.value,128)))&&d.artifacts.every(v=>/^[0-9a-f]{64}$/.test(v.sha256)&&safe(v.relativePath,4096)&&!v.relativePath.includes('\\')&&!v.relativePath.includes(':')&&!v.relativePath.split('/').some(c=>!c||c==='.'||c==='..'))&&(r.kind===ResearchHandoffKind.VERIFICATION)===!!d.verification&&(!d.verification||d.verification.category>=ResearchHandoffVerificationCategory.LITERATURE_AUTHENTICITY&&d.verification.category<=ResearchHandoffVerificationCategory.CODE_REPRODUCTION&&d.verification.outcome>=ResearchHandoffVerificationOutcome.SUPPORTED&&d.verification.outcome<=ResearchHandoffVerificationOutcome.INCONCLUSIVE&&safe(d.verification.summary,128)&&d.verification.referenceIds.length<=16&&d.verification.artifactPaths.length<=16&&d.verification.referenceIds.every(id=>d.references.some(v=>v.referenceId===id))&&d.verification.artifactPaths.every(p=>d.artifacts.some(v=>v.relativePath===p))),'Invalid actual handoff detail');}
+        previous=r.sequence;seen.add(r.eventId);
+      }
+      demand(page.nextAfterSequence===undefined||!eventId&&page.nextAfterSequence===previous,'Handoff cursor differs');return page;
+    }catch(e){if(!(e instanceof RpcProblem&&e.code!==undefined))await this.dispose();throw e}finally{held.busy=false}
   }
   /** Main progress from the same verified held view. recordedPhase is a
    * durable observation, never a claim that a process is running now. */

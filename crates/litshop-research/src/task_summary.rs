@@ -781,13 +781,13 @@ mod tests {
         fs::create_dir(&control)?;
         let mut store = StudyStore::create(&control, "Study", "Goal")?;
         let task = store.add_task(TaskSpec {
-            title: "Evidence".into(),
+            prompt_config:None, title: "Evidence".into(),
             prompt: "PRIVATE prompt".into(),
             dependencies: vec![],
             parent_id: None,
         })?;
         let other = store.add_task(TaskSpec {
-            title: "PRIVATE other task".into(),
+            prompt_config:None, title: "PRIVATE other task".into(),
             prompt: "PRIVATE other prompt".into(),
             dependencies: vec![],
             parent_id: None,
@@ -873,7 +873,7 @@ mod tests {
         fs::create_dir(&control)?;
         let mut store = StudyStore::create(&control, "Study", "Goal")?;
         let task = store.add_task(TaskSpec {
-            title: "Evidence".into(),
+            prompt_config:None, title: "Evidence".into(),
             prompt: "task".into(),
             dependencies: vec![],
             parent_id: None,
@@ -969,7 +969,7 @@ mod tests {
         fs::create_dir(&control)?;
         let mut store = StudyStore::create(&control, "Study", "Goal")?;
         let task = store.add_task(TaskSpec {
-            title: "Evidence".into(),
+            prompt_config:None, title: "Evidence".into(),
             prompt: "PRIVATE prompt".into(),
             dependencies: vec![],
             parent_id: None,

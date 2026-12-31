@@ -39,6 +39,8 @@ fn public_description(name:&str)->String{
         "read_research_result"=>"Read an archived result section or exact file byte range.",
         "link_research_result"=>"Associate one exact archived result as evidence.",
         "prepare_research_result"=>"Record a candidate final report and evidence files for later result publication.",
+        "list_task_reclaims"=>"List terminal-task reclaim requests addressed to this Coordinator.",
+        "decide_task_reclaim"=>"Approve or reject an exact reclaim request; a new attempt is not launched.",
         "get_study_reference"=>"Read the bibliographic identity of one linked reference.",
         "list_workspace"=>"List entries in a workspace directory.",
         "write_workspace_file"=>"Write content to a workspace-relative file.",

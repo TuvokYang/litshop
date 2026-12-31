@@ -509,3 +509,24 @@ test('actual Rust daemon read-only study progress mapped into shared WebView pre
     await model.clear();assert.equal(model.snapshot,undefined);
   }finally{await c.dispose();}
 });
+
+test('actual framed native handoff RPC checks held view, same event, cursor and lazy detail',async()=>{
+ await fixture('progress-handoff',async scope=>{
+  const c=await ApplicationClient.connect(scope,noPdf);try{
+   assert(c.canReadHandoffHistory);const view=await c.openResearchProgress((await c.studies()).projects[0]);
+   const a='00000000-0000-4000-8000-000000000021',b='00000000-0000-4000-8000-000000000022';
+   await assert.rejects(c.readHandoffHistory({...view},a),/Handoff scope changed/);
+   const outgoing=await c.readHandoffHistory(view,a),incoming=await c.readHandoffHistory(view,b);
+   assert.equal(outgoing.rows[0].eventId,incoming.rows[0].eventId);assert.equal(outgoing.rows[0].direction,2);assert.equal(incoming.rows[0].direction,1);
+   assert.equal(outgoing.rows[0].detail,undefined);
+   const detail=await c.readHandoffHistory(view,a,0n,1,outgoing.rows[0].eventId);assert.deepEqual(detail.rows[0].detail?.artifacts.map(x=>x.relativePath),['results/data.csv']);
+   assert.equal((await c.readHandoffHistory(view,a,10n)).rows.length,0);
+   await c.releaseResearchProgress(view);await assert.rejects(c.readHandoffHistory(view,a),/Handoff scope changed/);
+  }finally{await c.dispose()}
+ });
+ await fixture('progress-handoff-malformed',async scope=>{
+  const c=await ApplicationClient.connect(scope,noPdf);try{
+   const view=await c.openResearchProgress((await c.studies()).projects[0]);await assert.rejects(c.readHandoffHistory(view,'00000000-0000-4000-8000-000000000021'),/Invalid actual handoff journal row/);assert(c.isClosed);
+  }finally{await c.dispose()}
+ });
+});

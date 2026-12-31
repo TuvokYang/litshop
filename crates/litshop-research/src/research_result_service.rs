@@ -263,7 +263,7 @@ mod application_tests{
         Ok((dir,library,project,store))
     }
     fn complete(store:&mut StudyStore)->Result<()>{
-        let id=store.add_task(TaskSpec{title:"Verify fixture".into(),prompt:"Synthetic".into(),dependencies:vec![],parent_id:None})?;
+        let id=store.add_task(TaskSpec{prompt_config:None, title:"Verify fixture".into(),prompt:"Synthetic".into(),dependencies:vec![],parent_id:None})?;
         let snap=store.snapshot()?;let task=snap.tasks.iter().find(|t|t.id==id).unwrap();
         let todo=store.add_todo(snap.revision,&id,task.revision,None,"Inspect evidence",&||true)?;
         let run=store.claim_ready(1,&BTreeMap::from([(id.clone(),task.revision)]))?.remove(0).run_id;

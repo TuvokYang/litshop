@@ -144,6 +144,7 @@ pub(super) struct ProjectUi {
     graph_project: Option<PathBuf>,
     selected_tree_task: Option<String>,
     open_task_requested:Option<TreeTaskTarget>,
+    open_coordinator_requested:Option<(PathBuf,String,u64)>,
     todo_collapsed: bool,
     work_current:WorkCache,
     work_graph:WorkCache,
@@ -155,6 +156,8 @@ pub(super) enum AgentRoleOp{
     Retire{id:String},
 }
 impl ProjectUi {
+    pub(super) fn clear_local_task_selection(&mut self){self.selected_tree_task=None;self.open_task_requested=None;self.open_coordinator_requested=None;}
+    pub(super) fn confirm_local_task_selection(&mut self,task:&str){self.selected_tree_task=Some(task.to_owned());self.open_task_requested=None;self.open_coordinator_requested=None;}
     pub(super) fn current_effective_work(&self,library:&Path,binding:&project_review::ProjectBinding,lookup:&WorkLookup)->Option<&litshop_research::effective_work::EffectiveWorkSummary>{
         let p=self.current.as_ref()?;
         if self.busy()||!self.open||self.form.is_some()||p.root!=binding.root||p.snapshot.id!=binding.id||p.snapshot.generation!=binding.generation{return None}
@@ -752,7 +755,7 @@ impl AgentWindow {
         self.chat_filing.cancel_open();
         self.project_ui.open = false;
         self.project_ui.selected_tree_task=None;
-        self.project_ui.open_task_requested=None;
+        self.project_ui.open_task_requested=None;self.project_ui.open_coordinator_requested=None;
     }
     fn project_form(&mut self, edit: bool, window: &mut Window, cx: &mut Context<Self>) {
         if self.project_navigation_blocked()
@@ -942,13 +945,13 @@ impl AgentWindow {
             && self.scheduler_ui.select_tree_task(&target.root,&target.task_id){
             self.project_ui.open=true;
             self.project_ui.selected_tree_task=Some(target.task_id);
-            self.project_ui.open_task_requested=None;
+            self.project_ui.open_task_requested=None;self.project_ui.open_coordinator_requested=None;
             return Ok(());
         }
         self.project_ui.select(self.library_root.clone(),target.root.clone())?;
         self.project_ui.open=true;
         self.project_ui.selected_tree_task=None;
-        self.project_ui.open_task_requested=Some(target);
+        self.project_ui.open_task_requested=Some(target);self.project_ui.open_coordinator_requested=None;
         Ok(())
     }
     /// Host-only identity for transferring the existing right graph view.
@@ -1120,7 +1123,7 @@ impl AgentWindow {
                                                 if !this.conversation_navigation_enabled(){return;}
                                                 this.chat_filing.cancel_open();
                                                 let r=this.project_ui.select(this.library_root.clone(),root_select.clone());
-                                                if r.is_ok(){this.project_ui.open=true;this.project_ui.selected_tree_task=None;this.project_ui.open_task_requested=None;}
+                                                if r.is_ok(){this.project_ui.open=true;this.project_ui.selected_tree_task=None;this.project_ui.open_task_requested=None;this.project_ui.open_coordinator_requested=None;this.scheduler_ui.select_group_overview(&root_select);}
                                                 this.project_ui.report(r);cx.notify();
                                             })))
                                         .child(compact(true,("study-tree-graph",index),"grid","study.task.board")
@@ -1133,7 +1136,20 @@ impl AgentWindow {
                                             }))))
                                     .children(expanded.then(|| {
                                         let tasks=data.as_ref().map(|d|d.schedule.tasks.as_slice()).unwrap_or_default();
-                                        div().flex().flex_col().pl_3().gap_1().children(tasks.iter().map(|t|{
+                                        let coordinator_root=root.clone();let coordinator_id=row.id.clone();let coordinator_gen=row.generation;
+                                        let coordinator_title=self.scheduler_ui.coordinator_tree_title(&root).unwrap_or_else(||i18n::text("study.agent.coordinator").into());
+                                        div().flex().flex_col().pl_3().gap_1()
+                                            .child(div().id(("study-tree-coordinator",index)).h(px(27.)).min_w_0().flex().items_center().gap_1().pl_1().rounded_md().cursor_pointer().tab_index(0)
+                                                .when(active&&self.scheduler_ui.coordinator_tree_selected(&root),|d|d.bg(rgb(0xE6E7E9)))
+                                                .child(ds::icon("agent-coordinator",ds::MUTED,18.))
+                                                .child(research_sidebar_title().flex_1().min_w_0().truncate().text_sm().child(coordinator_title))
+                                                .on_click(cx.listener(move|this,_,_,cx|{
+                                                    if !this.conversation_navigation_enabled(){return}
+                                                    let result=this.project_ui.select(this.library_root.clone(),coordinator_root.clone());
+                                                    if result.is_ok(){this.project_ui.open=true;this.project_ui.selected_tree_task=None;this.project_ui.open_task_requested=None;this.project_ui.open_coordinator_requested=Some((coordinator_root.clone(),coordinator_id.clone(),coordinator_gen));}
+                                                    this.project_ui.report(result);cx.notify();
+                                                })))
+                                            .children(tasks.iter().map(|t|{
                                             let task_id=t.id.clone();
                                             let target=TreeTaskTarget{root:root.clone(),project_id:row.id.clone(),task_id:task_id.clone(),from_graph:false};
                                             let chosen=active&&(state.selected_tree_task.as_ref()==Some(&task_id)||self.scheduler_ui.tree_selection(&root)==Some(task_id.as_str()));
@@ -1213,6 +1229,12 @@ impl AgentWindow {
     }
     pub(super) fn open_selected_task_if_requested(&mut self,window:&mut Window,cx:&mut Context<Self>){
         if self.project_ui.busy()||!self.conversation_navigation_enabled(){return;}
+        if let Some((root,id,generation))=self.project_ui.open_coordinator_requested.take(){
+            if let Some(project)=self.project_ui.current.as_ref().filter(|p|p.root==root&&p.snapshot.id==id&&p.snapshot.generation==generation){
+                let name=project.snapshot.name.clone();self.select_native_coordinator(root,name,generation,window,cx);
+            }
+            return;
+        }
         let Some(target)=self.project_ui.open_task_requested.take()else{return;};
         let Some(project)=self.project_ui.current.as_ref()else{return;};
         // The background project read must still identify the same root and
@@ -1224,7 +1246,7 @@ impl AgentWindow {
         self.scheduler_ui.select_tree_task(&root,&target.task_id);
     }
     pub(super) fn render_study_projects(&self, window:&Window, cx: &mut Context<Self>) -> Div {
-        if self.project_ui.form.is_none() && self.project_ui.current.as_ref().is_some_and(|p|self.scheduler_ui.owns_project(&p.root)){return self.render_scheduler_board(cx);}
+        if self.project_ui.form.is_none() && !self.scheduler_ui.group_overview() && self.project_ui.current.as_ref().is_some_and(|p|self.scheduler_ui.owns_project(&p.root)){return self.render_scheduler_board(window,cx);}
         let state = &self.project_ui;
         let detail = if let Some(form) = &state.form {
             self.render_project_form(form, cx)
@@ -2082,7 +2104,7 @@ mod tests {
         assert!(!target.matches_project(Path::new("a"),"project-b"));
         assert!(!target.matches_project(other,"project-a"));
         let mut data=StudyDashboard{task_summaries:Default::default(),schedule:StudySnapshot{title:"study".into(),goal:String::new(),revision:1,tasks:vec![
-            StudyTask{id:"task-a".into(),title:"Evidence".into(),prompt:String::new(),dependencies:vec![],parent_id:None,status:TaskStatus::Pending,
+            StudyTask{prompt_config:None, id:"task-a".into(),title:"Evidence".into(),prompt:String::new(),dependencies:vec![],parent_id:None,status:TaskStatus::Pending,
                 revision:1,last_output:None,active_run:None,blocked_by:vec![],result_usable:false,assigned_agent:None}
         ]},timelines:Default::default(),todos:vec![]};
         assert!(target.exists_in(Some(&data)));
@@ -2116,7 +2138,7 @@ mod tests {
     fn graph_metrics_never_reuse_previous_run_during_retry_or_active_unreported(){
         use litshop_research::study_scheduler::{StudySnapshot,StudyTask,TaskTimeline};
         let mut data=StudyDashboard{task_summaries:Default::default(),schedule:StudySnapshot{title:"study".into(),goal:String::new(),revision:1,tasks:vec![
-            StudyTask{id:"task".into(),title:"task".into(),prompt:String::new(),dependencies:vec![],parent_id:None,status:TaskStatus::Succeeded,
+            StudyTask{prompt_config:None, id:"task".into(),title:"task".into(),prompt:String::new(),dependencies:vec![],parent_id:None,status:TaskStatus::Succeeded,
                 revision:1,last_output:None,active_run:None,blocked_by:vec![],result_usable:true,assigned_agent:None}
         ]},timelines:BTreeMap::from([("task".into(),TaskTimeline{last_run:Some("old".into()),..Default::default()})]),todos:vec![]};
         let old=TaskRunStatistics{run:"old".into(),epoch:"old-epoch".into(),turn:1,terminal:true,live_elapsed_ms:None,statistics:sample_metrics(10)};

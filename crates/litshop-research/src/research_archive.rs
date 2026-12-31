@@ -208,6 +208,13 @@ fn export_research_inner(library:&Library,project:&StudyProject,destination:&Pat
     let parent=plain_dir(destination.parent().context("missing destination")?)?;
     ensure!(![project.root(),project.workspace(),library.root()].iter().any(|p|parent.starts_with(p)),"destination inside source data");
     ensure!(!destination.exists(),"archive already exists");
+    // An older archive schema has no normalized manual-task ledger yet.
+    // Refuse an incomplete whole-research export rather than silently losing
+    // handoff/reclaim provenance or copying device-local profile/root data.
+    ensure!(!project.root().join("task-manual-chats.sqlite3").try_exists()?,
+        "Manual task conversation archive support is pending; no incomplete research package was created");
+    ensure!(!project.root().join("prompt-graphs.sqlite3").try_exists()?,
+        "Prompt graph archive support is pending; no incomplete research package was created");
     let stage=tempfile::tempdir_in(&parent)?;
     let tmp=stage.path().join("package");
     let snapshot=project.snapshot()?;
@@ -598,7 +605,7 @@ mod tests{
         let p=project.link(project.snapshot()?.generation,LiteratureSnapshot::from_manifest(&lib.load(&id)?)?)?;
         private_dir(&project.root().join("schedule"))?;
         let mut store=StudyStore::create(&project.root().join("schedule"),"Test archive","Stable metadata")?;
-        let task=store.add_task(crate::study_scheduler::TaskSpec{title:"Read paper".into(),prompt:"Study source".into(),dependencies:vec![],parent_id:None})?;
+        let task=store.add_task(crate::study_scheduler::TaskSpec{prompt_config:None, title:"Read paper".into(),prompt:"Study source".into(),dependencies:vec![],parent_id:None})?;
         let schedule=store.snapshot()?;
         drop(store);
         let target=temp.path().join("export.research");

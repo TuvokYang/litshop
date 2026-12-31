@@ -149,6 +149,8 @@ impl AcpNativeTools {
         definitions: Vec<Value>,
         dispatch: impl Fn(&str, &Value, OwnedTurnGuard) -> Result<Value> + Send + Sync + 'static,
     ) -> Result<Self> {
+        ensure!(!definitions.iter().any(|d|matches!(d["name"].as_str(),Some("list_task_reclaims"|"decide_task_reclaim"))),
+            "Main Coordinator reclaim requires exact native invocation");
         Self::build(definitions,move|name,args,guard,_|dispatch(name,args,guard))
     }
     /// Requires the SessionManager-owned claimed logical permit; a direct
@@ -301,6 +303,12 @@ impl AcpSessionSetup {
         ensure!(!has_result||self.project_launch.is_some(),"Result tools require reviewed project scope");
         ensure!(!has_proposal||(self.project_launch.is_some()&&self.task_attempt.is_none()&&self.independent_workspace_id.is_none()),"Result preparation requires main Coordinator scope");
         ensure!(self.xml_catalog.as_ref().is_none_or(|(n,_)|!n.contains("prepare_research_result")),"Main Coordinator proposal transport unavailable in XML");
+        let reclaim=|name:&str|matches!(name,"list_task_reclaims"|"decide_task_reclaim");
+        let native_reclaim=self.native.as_ref().is_some_and(|n|n.names.iter().any(|name|reclaim(name)));
+        ensure!(!native_reclaim||(self.project_launch.is_some()&&self.task_attempt.is_none()&&self.independent_workspace_id.is_none()),
+            "Reclaim tools require exact main Coordinator scope");
+        ensure!(self.xml_catalog.as_ref().is_none_or(|(n,_)|!n.iter().any(|name|reclaim(name))),
+            "Reclaim tools require main Coordinator native transport");
         if self.project_launch.is_some(){
             ensure!(self.independent_workspace_id.is_none(),"Independent workspace cannot be a research project");
             return Ok(())
