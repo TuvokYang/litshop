@@ -18,6 +18,7 @@ fn run() -> anyhow::Result<()> {
     let mut research_archive = None;
     let mut research_history = None;
     let mut agent_settings_root=None;
+    let mut independent_chat_root=None;let mut independent_workspace_base=None;
     let mut agent_role_writes=false;
     let mut write_metadata = false;
     let mut mcp_store=None;
@@ -51,6 +52,8 @@ fn run() -> anyhow::Result<()> {
             v if v == OsStr::new("--research-archive-base") => &mut research_archive,
             v if v == OsStr::new("--research-history-root") => &mut research_history,
             v if v == OsStr::new("--agent-settings-root") => &mut agent_settings_root,
+            v if v == OsStr::new("--independent-chat-root") => &mut independent_chat_root,
+            v if v == OsStr::new("--independent-chat-workspace-base") => &mut independent_workspace_base,
             v if v == OsStr::new("--inbound-mcp-owner-store") => &mut mcp_store,
             _ => anyhow::bail!("Unknown startup argument"),
         };
@@ -73,6 +76,8 @@ fn run() -> anyhow::Result<()> {
     anyhow::ensure!(research_archive.is_some()==research_history.is_some(),"Research archive owner requires an explicit history root");
     let scope=if let (Some(base),Some(history))=(research_archive,research_history){scope.with_reviewed_research_archive_base(&base,&history)?}else{scope};
     let scope=if let (Some(store),Some(port))=(mcp_store,mcp_port){scope.with_reviewed_inbound_mcp(&store,port)?}else{scope};
+    anyhow::ensure!(independent_workspace_base.is_none()||independent_chat_root.is_some(),"Standalone catalog root required");
+    let scope=if let Some(root)=independent_chat_root{scope.with_reviewed_independent_chat_root(&root,independent_workspace_base.as_deref())?}else{scope};
     serve(scope, io::stdin().lock(), io::stdout().lock())
 }
 fn main() {

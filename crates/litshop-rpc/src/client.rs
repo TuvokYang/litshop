@@ -232,6 +232,7 @@ impl Client {
             Reply::Capabilities(c) => c,
             _ => bail!("Expected application capabilities"),
         };
+        ensure!(!caps.independent_chat_read&&!caps.independent_chat_create&&caps.independent_chat_session.is_empty(),"Unexpected standalone owner scope");
         ensure!(
             caps.protocol_version == PROTOCOL_VERSION
                 && caps.library_read

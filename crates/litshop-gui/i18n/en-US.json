@@ -1,4 +1,33 @@
 {
+  "snapshot.settings.title": {"compact": "Snapshots", "full": "Workspace snapshots"},
+  "snapshot.settings.backend": {"compact": "Backend", "full": "Default backend"},
+  "snapshot.settings.future-only": {"compact": "Scope", "full": "Applies to future operations only. Existing workspaces and snapshots are unchanged."},
+  "snapshot.settings.not-windows": {"compact": "Native", "full": "WSL2 not required"},
+  "snapshot.settings.wsl": {"compact": "WSL2", "full": "WSL2"},
+  "snapshot.settings.wsl-missing": {"compact": "Missing", "full": "WSL2 not installed"},
+  "snapshot.settings.wsl-ready": {"compact": "Ready", "full": "WSL2 distributions found"},
+  "snapshot.settings.wsl-restart": {"compact": "Restart", "full": "WSL2 installation requires a restart"},
+  "snapshot.settings.wsl-no-distro": {"compact": "Missing", "full": "No WSL2 distribution found"},
+  "snapshot.settings.wsl-failed": {"compact": "Failed", "full": "Could not verify WSL2 status"},
+  "snapshot.settings.wsl-unchecked": {"compact": "Unchecked", "full": "WSL2 has not been checked"},
+  "snapshot.settings.wsl-install": {"compact": "Install", "full": "Install WSL2"},
+  "snapshot.settings.checking": {"compact": "Checking", "full": "Checking or saving…"},
+  "snapshot.settings.recheck": {"compact": "Recheck", "full": "Recheck WSL2"},
+  "snapshot.settings.check": {"compact": "Check", "full": "Verify selected LayerFS"},
+  "snapshot.settings.distro": {"compact": "Distribution", "full": "WSL2 distribution"},
+  "snapshot.settings.choose-distro": {"compact": "Select", "full": "Select a distribution"},
+  "snapshot.settings.home": {"compact": "Home", "full": "Private Linux directory"},
+  "snapshot.settings.executable": {"compact": "Executable", "full": "LayerFS executable"},
+  "snapshot.settings.verified": {"compact": "Verified", "full": "Executable verified"},
+  "snapshot.settings.admission": {"compact": "Pending", "full": "Saves a backend preference only. Actual use requires separate validation; the current backend does not switch."},
+  "snapshot.settings.load-failed": {"compact": "Failed", "full": "Could not load the snapshot settings."},
+  "snapshot.settings.help-failed": {"compact": "Failed", "full": "Could not open installation help."},
+  "snapshot.settings.probe-failed": {"compact": "Failed", "full": "LayerFS verification failed. Check the environment and version."},
+  "snapshot.settings.invalid": {"compact": "Invalid", "full": "Choose a detected environment and enter absolute paths."},
+  "snapshot.settings.save-failed": {"compact": "Failed", "full": "Settings were not saved. The prior configuration is retained. Reopen and check."},
+  "snapshot.settings.install-manual": {"compact": "Manual", "full": "Follow the official instructions; this version does not launch installation automatically."},
+  "snapshot.settings.install-recheck": {"compact": "Recheck", "full": "Administrator approval or a restart may be required. Recheck after installation."},
+  "snapshot.settings.docs": {"compact": "Guide", "full": "Open Microsoft’s official installation guide"},
   "secret.dotenv": {"compact": ".env", "full": ".env"},
   "secret.empty": {"compact": "Empty", "full": "Empty"},
   "secret.existing": {"compact": "Existing", "full": "Existing"},
@@ -7547,6 +7576,14 @@
   "agent.browse-folder": {
     "compact": "Browse",
     "full": "Choose a working directory"
+  },
+  "agent.independent.move-workspace": {
+    "compact": "Move",
+    "full": "Move the standalone workspace explicitly before filing this conversation into a research project."
+  },
+  "agent.independent.new": {
+    "compact": "New",
+    "full": "New standalone conversation"
   },
   "agent.new-chat": {
     "compact": "New",

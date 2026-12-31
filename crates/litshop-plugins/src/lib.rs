@@ -205,6 +205,7 @@ pub fn dispatch(request: ServiceRequest) -> ServiceResponse {
 
 mod strict_json;
 pub mod research_xml;
+pub mod subagent_wire;
 
 // Owner-reviewed research artifact receipts (no code execution).
 pub mod research_verification;

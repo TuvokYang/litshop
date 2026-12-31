@@ -62,6 +62,10 @@ message Capabilities {
   string synthetic_agent_session = 101;
   bool research_archive_owner = 110;
   string research_archive_session = 111;
+  // Explicit reviewed standalone catalog scope; never a live ACP grant.
+  bool independent_chat_read = 120;
+  bool independent_chat_create = 121;
+  string independent_chat_session = 122;
 }
 message HostCapabilities {
   bool preview_capability = 1;
@@ -74,6 +78,7 @@ message HostCapabilities {
   bool agent_role_review = 81;
   bool inbound_mcp_review = 90;
   bool synthetic_agent_owner = 100;
+  bool independent_chat_owner = 120;
 }
 message ItemCursor { string title = 1; string id = 2; }
 message ListItems { ItemCursor after = 1; uint32 limit = 2; }
@@ -139,6 +144,9 @@ message ApplicationRequest {
     StartResearchArchive start_research_archive = 110;
     ResearchArchiveJob read_research_archive = 111;
     ResearchArchiveJob cancel_research_archive = 112;
+    ListIndependentChats list_independent_chats = 120;
+    ReadIndependentChat read_independent_chat = 121;
+    CreateIndependentChat create_independent_chat = 122;
   }
 }
 message ApplicationResponse {
@@ -169,6 +177,9 @@ message ApplicationResponse {
     SyntheticAgentStatus synthetic_agent_status = 100;
     SyntheticAgentControlResult synthetic_agent_control_result = 101;
     ResearchArchiveStatus research_archive_status = 110;
+    IndependentChatPage independent_chat_page = 120;
+    IndependentChatHistory independent_chat_history = 121;
+    IndependentChatSummary independent_chat_created = 122;
   }
 }
 
@@ -1217,4 +1228,59 @@ message ResearchArchiveStatus {
   string error = 11;
   bool cancellation_requested = 12;
   uint64 collection_conflicts = 13; // completed import with unresolved virtual collection names
+}
+
+
+// An ordinary local conversation, explicitly distinct from research/task
+// authorities. Identity and revision are opaque; no workspace path, profile,
+// remote session identifier, tool or execution capability is serialized.
+enum IndependentWorkspaceState {
+  INDEPENDENT_WORKSPACE_STATE_UNSPECIFIED = 0;
+  INDEPENDENT_WORKSPACE_STATE_READY = 1;
+  INDEPENDENT_WORKSPACE_STATE_UNAVAILABLE = 2;
+}
+message IndependentChatSummary {
+  string chat_id = 1;
+  uint64 revision = 2;
+  string title = 3;
+  uint32 message_count = 4;
+  IndependentWorkspaceState workspace_state = 5;
+}
+message ListIndependentChats {
+  string owner_session = 1;
+  optional uint64 before = 2;
+  uint32 limit = 3;
+}
+message IndependentChatPage {
+  repeated IndependentChatSummary chats = 1;
+  optional uint64 next_before = 2;
+}
+message IndependentChatCursor {
+  uint32 message_index = 1;
+  uint32 byte_offset = 2;
+}
+message ReadIndependentChat {
+  string owner_session = 1;
+  string chat_id = 2;
+  uint64 expected_revision = 3;
+  IndependentChatCursor cursor = 4;
+  uint32 limit = 5;
+}
+message IndependentChatText {
+  uint32 message_index = 1;
+  uint32 byte_offset = 2;
+  bool human = 3;
+  string text = 4;
+  bool message_complete = 5;
+}
+message IndependentChatHistory {
+  IndependentChatSummary summary = 1;
+  repeated IndependentChatText chunks = 2;
+  IndependentChatCursor next = 3;
+}
+// Creation only in startup-reviewed standalone workspace base, never
+// accepts a file path, model choice, prompt, role or execution instruction.
+message CreateIndependentChat {
+  string owner_session = 1;
+  string chat_id = 2;
 }

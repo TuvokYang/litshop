@@ -1193,6 +1193,38 @@ fn receipt(
     }
 }
 impl Lease {
+    pub(super) fn check_snapshot_storage(&self,path:&Path)->Result<()> {
+        let present=match std::fs::symlink_metadata(path){
+            Ok(_)=>true,Err(e)if e.kind()==io::ErrorKind::NotFound=>false,Err(e)=>return Err(e.into()),
+        };
+        let existing=if present{path}else{path.parent().context("snapshot parent unavailable")?};
+        let directory=absolute_dir(existing,present)?;
+        for root in [&self.binding.root,&self.binding.library] {
+            ensure!(!ids(&directory)?.contains(&root.id)&&(!present||!ids(root)?.contains(&directory.id)),
+                "snapshot storage overlaps live data");
+        }
+        Ok(())
+    }
+    pub(super) fn snapshot_entry(&self,lease:&WorkspaceLease,path:&RelativePath)->Result<WorkspaceSnapshotStat>{
+        let _gate=self.gate()?;self.verify(lease)?;
+        let (parent,name)=self.parent(path)?;
+        let stat=match entry_at(&parent,&name){
+            Err(e)if e.kind()==io::ErrorKind::NotFound=>WorkspaceSnapshotStat::Missing,
+            Err(e)=>return Err(e.into()),
+            Ok(entry)=>{
+                check_name(&entry,&name)?;
+                ensure!(identity(&entry)?.volume==parent.id.volume,"workspace volume changed");
+                let std:FILE_STANDARD_INFO=query(&entry,FileStandardInfo)?;
+                if std.Directory&&private_directory(&entry).is_ok(){WorkspaceSnapshotStat::Directory}
+                else if let Ok(m)=checked_file(&entry){WorkspaceSnapshotStat::File(m.EndOfFile as u64)}
+                else if litshop_sync::workspace_webdav::is_workspace_dependency_path(path.as_str()){
+                    WorkspaceSnapshotStat::DependencyLink(self.dependency_observation(path,Some(&entry))?)
+                }else{bail!("workspace checkpoint path is not an ordinary entry")}
+            }
+        };
+        self.verify_parent(path,&parent)?;self.verify(lease)?;
+        Ok(stat)
+    }
     pub(super) fn verify(&self, lease: &WorkspaceLease) -> Result<()> {
         ensure!(!lease.is_revoked(), "workspace lease revoked");
         self.binding.verify()?;

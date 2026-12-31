@@ -8,6 +8,7 @@ import {
   type ApplicationResponse, type Capabilities, type Frame, type ItemCursor, type ItemPage, type ItemDetail, type ResearchPage,
   type EditableMetadata, type MutationReview, type MutationReceipt, type EventCursor, type CommittedEvents,
   type InspectMetadataRecovery, type RecoveryStatus, type RecoveryReview, type RecoveryOutcome,
+  IndependentWorkspaceState, type IndependentChatSummary, type IndependentChatPage, type IndependentChatHistory, type IndependentChatCursor,
   type ResearchSummary, type ResearchProgressHeader, type ResearchProgressScope, type ResearchProgressPage, type ResearchProgressEventsPage, type CoordinatorProgressPage, type CoordinatorHistoryPage, type TaskHistoryPage, type CoordinatorHistoryCursor, type ResearchRoleReceipt, type CoordinatorRecordedText, type ResearchProgressSelection, type ResearchProgressCursor,
 } from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 
@@ -16,13 +17,13 @@ const MAX_ID = BigInt(Number.MAX_SAFE_INTEGER);
 const MAX_PENDING = 16;
 type Method = NonNullable<MessageInitShape<typeof ApplicationRequestSchema>['method']>;
 type Result = ApplicationResponse['result'];
-type ResponseValues = { itemPage:ItemPage; itemDetail:ItemDetail; researchPage:ResearchPage; mutationReview:MutationReview; mutationReceipt:MutationReceipt; completed:object; committedEvents:CommittedEvents; recoveryStatus:RecoveryStatus; recoveryReview:RecoveryReview; recoveryOutcome:RecoveryOutcome; researchProgressOpened:ResearchProgressHeader; researchProgressPage:ResearchProgressPage; researchProgressEventsPage:ResearchProgressEventsPage; coordinatorProgressPage:CoordinatorProgressPage; coordinatorHistoryPage:CoordinatorHistoryPage; taskHistoryPage:TaskHistoryPage };
+type ResponseValues = { itemPage:ItemPage; itemDetail:ItemDetail; researchPage:ResearchPage; mutationReview:MutationReview; mutationReceipt:MutationReceipt; completed:object; committedEvents:CommittedEvents; recoveryStatus:RecoveryStatus; recoveryReview:RecoveryReview; recoveryOutcome:RecoveryOutcome; researchProgressOpened:ResearchProgressHeader; researchProgressPage:ResearchProgressPage; researchProgressEventsPage:ResearchProgressEventsPage; coordinatorProgressPage:CoordinatorProgressPage; coordinatorHistoryPage:CoordinatorHistoryPage; taskHistoryPage:TaskHistoryPage; independentChatPage:IndependentChatPage; independentChatHistory:IndependentChatHistory; independentChatCreated:IndependentChatSummary };
 export type MetadataInput=MessageInitShape<typeof EditableMetadataSchema>;
 export type ProgressSelectionInput=NonNullable<MessageInitShape<typeof ResearchProgressSelectionSchema>['kind']>;
 export type RecoveryTarget={operationId:string;reviewSha256:string;original?:MutationOperation};
 export type MutationOperation = {kind:"create";operationId:string;after:EditableMetadata}|{kind:"edit";operationId:string;detail:ItemDetail;after:EditableMetadata};
 export type HostProbe = { preview(kind: DocumentKind): PreviewAvailability };
-export type Scope = { executable: string; library: string; researchBase?: string; progressArchiveBase?:string; metadataWrites?: true };
+export type Scope = { executable: string; library: string; researchBase?: string; progressArchiveBase?:string; independentChatRoot?:string; independentChatWorkspaceBase?:string; metadataWrites?: true };
 export { DocumentKind, PreviewAvailability, MutationDisposition, RecoveryState, RecoveryAction };
 export class RpcProblem extends Error {
   constructor(message: string, readonly code?: number) { super(message); }
@@ -120,7 +121,9 @@ export async function canonicalScope(scope: Scope): Promise<Scope> {
   demand(path.basename(executable).toLowerCase() === (process.platform === 'win32' ? 'litshopd.exe' : 'litshopd'), 'Choose the native Litshop daemon executable');
   demand(scope.metadataWrites===undefined||scope.metadataWrites===true, "Invalid metadata writer opt-in");
   demand(!scope.progressArchiveBase||!!scope.researchBase,'Choose a research root before its separately reviewed archive');
-  return { executable, library: await clean(scope.library,'directory'), researchBase: scope.researchBase ? await clean(scope.researchBase,'directory') : undefined, ...(scope.progressArchiveBase?{progressArchiveBase:await clean(scope.progressArchiveBase,'directory')}:{}), ...(scope.metadataWrites===true?{metadataWrites:true as const}:{}) };
+  demand(!scope.independentChatWorkspaceBase||!!scope.independentChatRoot,'Choose the standalone catalog first');
+  demand(!scope.independentChatRoot||!scope.metadataWrites,'Standalone owner mode is separate from metadata writes');
+  return { executable, library: await clean(scope.library,'directory'), researchBase: scope.researchBase ? await clean(scope.researchBase,'directory') : undefined, ...(scope.progressArchiveBase?{progressArchiveBase:await clean(scope.progressArchiveBase,'directory')}:{}), ...(scope.independentChatRoot?{independentChatRoot:await clean(scope.independentChatRoot,'directory')}:{}), ...(scope.independentChatWorkspaceBase?{independentChatWorkspaceBase:await clean(scope.independentChatWorkspaceBase,'directory')}:{}), ...(scope.metadataWrites===true?{metadataWrites:true as const}:{}) };
 }
 const canonicalUuid=(s:string)=>/^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/.test(s);
 const digest=(s:string)=>/^[0-9a-f]{64}$/.test(s);
@@ -315,16 +318,19 @@ export class ApplicationClient {
     const argv = ['--library',scope.library];
     if (scope.researchBase) argv.push('--research-base',scope.researchBase);
     if(scope.progressArchiveBase)argv.push('--research-progress-archive-base',scope.progressArchiveBase);
+    if(scope.independentChatRoot)argv.push('--independent-chat-root',scope.independentChatRoot);
+    if(scope.independentChatWorkspaceBase)argv.push('--independent-chat-workspace-base',scope.independentChatWorkspaceBase);
     if(scope.metadataWrites===true)argv.push('--metadata-writes','allow');
     const child = spawn(scope.executable,argv,{cwd:path.dirname(scope.executable),env,stdio:['pipe','pipe','pipe'],shell:false,windowsHide:true});
     const client = new ApplicationClient(child,host,timeout);
     try {
-      const r = await client.exchange({case:'initialize',value:{protocolVersion:1,clientName:'litshop-vscode',host:{previewCapability:true}}}, signal);
+      const r = await client.exchange({case:'initialize',value:{protocolVersion:1,clientName:'litshop-vscode',host:{previewCapability:true,independentChatOwner:!!scope.independentChatRoot}}}, signal);
       demand(r.case === 'capabilities', 'Expected application capabilities');
       const c = r.value;
       demand(c.protocolVersion === 1 && c.libraryRead && !c.eventSubscription && !c.workspaceBridge && !c.agentRuntimeBridge && c.maxFrameBytes === MAX_FRAME && c.maxPage === 64, 'Unsupported application daemon capabilities');
       demand(scope.metadataWrites===true ? c.mutation && c.committedEventPoll && opaque(c.ownerSession) : !c.mutation && !c.committedEventPoll && !c.ownerSession && !c.metadataRecovery, 'Writer capability differs from exact owner-reviewed connection');
       demand(!c.agentSettingsOwner&&!c.agentSettingsSession&&!c.agentRoleReview,'Owner settings unavailable on ordinary connection');
+      demand(c.independentChatRead===!!scope.independentChatRoot&&c.independentChatCreate===!!scope.independentChatWorkspaceBase&&(c.independentChatRead?canonicalUuid(c.independentChatSession):!c.independentChatSession),'Unexpected standalone catalog scope');
       demand(!c.inboundMcpOwner&&!c.inboundMcpSession,'Inbound MCP owner unavailable on ordinary connection');
       demand(!c.syntheticAgentRuntime&&!c.syntheticAgentSession,'Synthetic ACP acceptance unavailable on ordinary connection');
       demand(!c.researchCoordinatorHistory||!!scope.progressArchiveBase&&c.researchCoordinatorProgress,'Unexpected Coordinator archive capability');
@@ -361,6 +367,42 @@ export class ApplicationClient {
     demand(this.capabilities.researchRead,'No reviewed research root');
     const r = await this.request({case:'listResearch',value:{limit:64,after:after === undefined ? undefined : {value:after}}},signal);
     return this.expected(r,'researchPage');
+  }
+  get canReadIndependentChats(){return !this.closed&&!!this.caps?.independentChatRead;}
+  get canCreateIndependentChat(){return this.canReadIndependentChats&&!!this.caps?.independentChatCreate;}
+  private independentSummary(s:IndependentChatSummary){
+    demand(canonicalUuid(s.chatId)&&s.chatId!=='00000000-0000-0000-0000-000000000000'&&s.revision>0n&&s.title.length<=4096&&s.messageCount<=8192&&
+      [IndependentWorkspaceState.READY,IndependentWorkspaceState.UNAVAILABLE].includes(s.workspaceState),'Invalid standalone conversation summary');
+    return s;
+  }
+  async independentChats(before?:bigint,signal?:AbortSignal){
+    demand(this.canReadIndependentChats,'No reviewed standalone catalog');
+    const ownerSession=this.capabilities.independentChatSession;
+    const page=this.expected(await this.request({case:'listIndependentChats',value:{ownerSession,before,limit:32}},signal),'independentChatPage');
+    demand(page.chats.length<=32&&new Set(page.chats.map(r=>this.independentSummary(r).chatId)).size===page.chats.length&&(!page.nextBefore||page.nextBefore>0n&&(!before||page.nextBefore<before)),'Invalid independent chat page');
+    return page;
+  }
+  async readIndependentChat(row:IndependentChatSummary,cursor?:Pick<IndependentChatCursor,'messageIndex'|'byteOffset'>,signal?:AbortSignal){
+    demand(this.canReadIndependentChats,'No reviewed standalone catalog');this.independentSummary(row);
+    const ownerSession=this.capabilities.independentChatSession;
+    const page=this.expected(await this.request({case:'readIndependentChat',value:{ownerSession,chatId:row.chatId,expectedRevision:row.revision,cursor,limit:32}},signal),'independentChatHistory');
+    const s=page.summary;demand(s&&this.independentSummary(s).chatId===row.chatId&&s.revision===row.revision&&s.messageCount===row.messageCount&&s.title===row.title&&page.chunks.length<=32,'Standalone conversation revision changed');
+    let index=cursor?.messageIndex??0,offset=cursor?.byteOffset??0,total=0;
+    for(const c of page.chunks){
+      const size=Buffer.byteLength(c.text);
+      demand(c.messageIndex===index&&c.byteOffset===offset&&index<s.messageCount&&size<=32*1024&&Boolean(size||c.messageComplete),'Invalid standalone message chunk');
+      total+=size;demand(total<=224*1024,'Standalone message page too large');
+      if(c.messageComplete){index++;offset=0;}else offset+=size;
+    }
+    demand(page.next?page.chunks.length>0&&page.next.messageIndex===index&&page.next.byteOffset===offset&&index<s.messageCount:index===s.messageCount&&offset===0,'Invalid standalone message cursor');
+    return page;
+  }
+  async createIndependentChat(chatId:string,signal?:AbortSignal){
+    demand(this.canCreateIndependentChat&&canonicalUuid(chatId),'Standalone creation not authorized');
+    const ownerSession=this.capabilities.independentChatSession;
+    const row=this.independentSummary(this.expected(await this.request({case:'createIndependentChat',value:{ownerSession,chatId}},signal),'independentChatCreated'));
+    demand(row.chatId===chatId&&row.workspaceState===IndependentWorkspaceState.READY,'Standalone creation receipt differs');
+    return row;
   }
   private requireWriter(){demand(this.canWrite&&this.writerSession,'Metadata writer not authorized');return this.writerSession;}
   /** Review only; no implicit write or retry. Keep the authoritative exact response token private. */
