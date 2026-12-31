@@ -65,12 +65,17 @@ impl AgentWindow {
                        let id=id.clone();
                        let tip=i18n::text(if !enabled{"agent.permission.locked"}else if !inside{"agent.permission.outside-tip"}
                            else if matches!(permission,Permission::Execute){"agent.permission.execute-tip"}else{"agent.permission.inside-tip"});
-                       let checked=permission.get(&flags);
+                       // No production external-path or program execution
+                       // admission exists. Display only an inside execution
+                       // preference, with the control disabled; never imply
+                       // an enabled outside grant from a saved preference.
+                       let editable=enabled&&inside&&!matches!(permission,Permission::Execute);
+                       let checked=inside&&permission.get(&flags);
                        let state=if checked{"agent.permission.checked"}else{"agent.permission.unchecked"};
                        let tooltip=SharedString::from(format!("{} · {} · {}\n{}",i18n::text(permission.key()),i18n::text(if inside{"agent.permission.inside"}else{"agent.permission.outside"}),i18n::text(state),tip));
                        div().flex_1().min_w_0().flex().justify_center().child(ds::neutral_checkbox(
-                           SharedString::from(format!("agent-policy-{inside}-{}",permission.key())),checked,enabled,tooltip,cx)
-                           .when(enabled,|el|el.on_click(cx.listener(move|this,_,_,cx|{
+                           SharedString::from(format!("agent-policy-{inside}-{}",permission.key())),checked,editable,tooltip,cx)
+                           .when(editable,|el|el.on_click(cx.listener(move|this,_,_,cx|{
                                let result=(||->Result<()>{
                                    anyhow::ensure!(this.active==id,i18n::text("agent.review-expired"));
                                    this.require_active_project()?;

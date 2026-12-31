@@ -6925,7 +6925,7 @@
   },
   "agent.agy.sandbox": {
     "compact": "Sandbox",
-    "full": "Terminal sandbox"
+    "full": "Agent terminal sandbox (not verified OS containment)"
   },
   "agent.agy.telemetry": {
     "compact": "Telemetry",
@@ -7143,9 +7143,13 @@
     "compact": "Review",
     "full": "Review Agent launch"
   },
+  "agent.settings.require-os-isolation": {"compact": "Strict isolation", "full": "Require OS isolation"},
+  "agent.settings.strict-unavailable": {"compact": "Unavailable", "full": "Strict ACP containment is not accepted on this build. Enabling this preference blocks launch without a trusted-process fallback."},
+  "agent.settings.trusted-unconfined": {"compact": "Unconfined", "full": "Trusted external process is not confined. Project permissions restrict Litshop tools, not the process itself; workspace/tmp and complete access auditing are not enforced."},
+  "agent.settings.audit-unavailable": {"compact": "Unavailable", "full": "Complete verified file access auditing is unavailable."},
   "agent.trust-warning": {
     "compact": "Warning",
-    "full": "Run trusted programs only. They have your OS permissions and may access disk and network."
+    "full": "This Agent is not OS-confined. It can directly read, change or delete files and use the network with your OS permissions. Litshop tools and temporary directories cannot contain the process itself; selected environment values are passed to it. Run only trusted executables."
   },
   "agent.connect": {
     "compact": "Connect",
@@ -9737,7 +9741,7 @@
   },
   "study.task.granted-scope-value": {
     "compact": "Scope",
-    "full": "Only these exact reviewed native tools are granted for one attempt. Literature is read-only; workspace mutations and checkpoints require separate approval. Direct ACP filesystem, terminal and MCP are disabled. Temporary working directory is not an OS sandbox."
+    "full": "Only these exact reviewed native tools are granted for one attempt. Literature is read-only; workspace mutations and checkpoints require separate approval. The ACP protocol does not expose direct filesystem, terminal or MCP methods. The executable still has user OS permissions; a temporary directory is not a sandbox."
   },
   "research.acquisition.search": {"compact": "Find missing", "full": "Find missing reference"},
   "research.acquisition.stage": {"compact": "Stage PDF", "full": "Stage public PDF"},
@@ -10736,8 +10740,8 @@
   "agent.permission.write": {"compact": "Write", "full": "Write"},
   "agent.permission.execute": {"compact": "Run", "full": "Execute"},
   "agent.permission.inside-tip": {"compact": "Scope", "full": "Within an independently reviewed project workspace only; checking grants no new access."},
-  "agent.permission.outside-tip": {"compact": "Outside", "full": "No external path scope is bound. Outside access still requires separate approval."},
-  "agent.permission.execute-tip": {"compact": "Sandbox", "full": "Execution requires an available MXC sandbox and separate review. Network needs separate approval."},
+  "agent.permission.outside-tip": {"compact": "Outside", "full": "Controlled outside-workspace file access is unavailable. This setting does not contain an unconfined ACP process."},
+  "agent.permission.execute-tip": {"compact": "Sandbox", "full": "MXC execution is unavailable. A saved preference is not an execution grant; network execution requires separate review."},
   "agent.permission.locked": {"compact": "Locked", "full": "Connected policy is locked. Disconnect and review again to change it."},
   "agent.audio.filename": {"compact": "Audio", "full": "Recording.wav"},
   "agent.audio.unsupported": {"compact": "Audio", "full": "The Agent has not declared audio input support. Choose an audio-capable Agent before sending."},
