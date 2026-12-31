@@ -35,7 +35,7 @@ fn sha(s:&str)->bool{s.len()==64&&s.bytes().all(|b|b.is_ascii_digit()||(b'a'..=b
 impl LoopBinding {
     fn validate(&self)->Result<()>{
         ensure!(ident(&self.local_id,128)&&uuid(&self.session_epoch)&&ident(&self.profile_id,64)&&self.profile_revision>0&&self.config_revision>0&&sha(&self.authority_fingerprint),"Invalid logical attempt binding");
-        ensure!(self.allowed_tools.len()<=64&&self.allowed_tools.iter().all(|n|ident(n,64)),"Invalid logical tool ceiling");
+        ensure!(self.allowed_tools.len()<=64+usize::from(self.allowed_tools.contains("load"))&&self.allowed_tools.iter().all(|n|ident(n,64)),"Invalid logical tool ceiling");
         ensure!(self.protocol!=LoopProtocol::Plain||self.allowed_tools.is_empty(),"Plain loop cannot grant tools");
         if self.protocol==LoopProtocol::Xml{ensure!(self.allowed_tools.iter().all(|n|research_xml::is_xml_research_tool(n)),"XML tool not supported");}
         if self.requires_completion_report{ensure!(self.allowed_tools.contains("complete"),"Completion report not granted");}

@@ -1171,34 +1171,16 @@ impl AgentWindow {
         );
         anyhow::ensure!(review.lifecycle_definitions().is_some(),"Scheduled attempt lacks host lifecycle");
         if let Some(grant) = grant {
-            let workspace = grant.owner_workspace()?.is_some();
-            let todo = grant.has_todo();
-            let id = review.task().id.clone();
-            let label = format!("Research task-{}-r{}", id, review.task().revision);
-            // Queue gate is unique for this exact attempt review. If issuing
-            // a lease or dispatch fails, deny every late card for this label.
-            let result = (|| {
-                let reviewer = self.workspace_reviews.reviewer_for_session(&label);
-                let todo_reviewer = todo.then(|| self.workspace_reviews.external_reviewer_for_session(&label,"research.todo.action"));
-                let lease = grant.approve_with_todo_reviewer(self.research_control.as_ref(),Some(reviewer),None,None,None,todo_reviewer)?;
-                let questions=&mut self.lifecycle_questions;
-                self.scheduler_ui.current_runner()?.approve_with_lifecycle(review,Some(lease),true,|binding|questions.lease(binding))
-            })();
-            match result {
-                Ok(run) => {
-                    if workspace || todo {
-                        self.scheduler_ui
-                            .workspace_sessions
-                            .insert(run, (id, label));
-                    } else {
-                        self.workspace_reviews.deny_session(&label);
-                    }
-                }
-                Err(e) => {
-                    self.workspace_reviews.deny_session(&label);
-                    return Err(e);
-                }
-            }
+            // Scheduled agent effects never fall back to a human modal.
+            // The device has no attested isolated reviewer launcher yet.
+            // The explicit project/launch consent stays intact; scoped reads
+            // and the task lifecycle continue, unapproved effects are denied.
+            let reviewer:workspace_review_ui::WorkspaceReviewer=Arc::new(|_|Ok(false));
+            let todo_reviewer:Option<workspace_review_ui::ExternalReviewer>=grant.has_todo()
+                .then(||Arc::new(|_:&str,_:serde_json::Value,_:std::time::Instant|Ok(false)) as workspace_review_ui::ExternalReviewer);
+            let lease=grant.approve_with_todo_reviewer(self.research_control.as_ref(),Some(reviewer),None,None,None,todo_reviewer)?;
+            let questions=&mut self.lifecycle_questions;
+            self.scheduler_ui.current_runner()?.approve_with_lifecycle(review,Some(lease),true,|binding|questions.lease(binding))?;
         }else{
             let questions=&mut self.lifecycle_questions;
             self.scheduler_ui.current_runner()?.approve_with_lifecycle(review,None,true,|binding|questions.lease(binding))?;

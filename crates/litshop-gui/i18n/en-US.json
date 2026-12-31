@@ -8728,7 +8728,7 @@
     "compact": "Missing",
     "full": "Literature source unavailable or no longer current"
   },
-  "study.create.default-workspace": { "compact": "Default", "full": "Automatic · {base}" },
+  "study.create.default-workspace": { "compact": "Default", "full": "Research directory · {base}" },
   "study.create.no-assignment": { "compact": "Unset", "full": "Not assigned" },
   "study.create.bad-workspace": { "compact": "Path", "full": "Enter an absolute workspace path" },
   "study.create.workspace-text": { "compact": "Path", "full": "This directory path cannot be displayed without loss" },

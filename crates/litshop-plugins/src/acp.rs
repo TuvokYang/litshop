@@ -81,13 +81,44 @@ impl NativeInvocation{
 }
 type NativeDispatch = dyn Fn(&str, &Value, OwnedTurnGuard, Option<NativeInvocation>) -> Result<Value> + Send + Sync;
 
+/// Host-owned dynamic view over an immutable dispatch ceiling. The peer can
+/// discover schemas, but cannot edit the ceiling, install code or grant access.
+pub trait LazyNativeView: Send + Sync {
+    fn visible_definitions(&self) -> Result<Vec<Value>>;
+    fn is_active(&self,name:&str)->bool;
+    fn load(&self,args:&Value)->Result<Value>;
+    fn record_return(&self,name:&str,value:&Value);
+    fn make_preload(&self)->Result<Box<dyn std::any::Any+Send+Sync>>;
+    fn restore_preload(&self,receipt:Box<dyn std::any::Any+Send+Sync>)->Result<Vec<String>>;
+
+}
 /// Local callback, never serialized into ACP history or delivered to the agent.
 pub struct AcpNativeTools {
     definitions: Vec<Value>,
     names: HashSet<String>,
     dispatch: Arc<NativeDispatch>,
+    lazy: Option<Arc<dyn LazyNativeView>>,
 }
 impl AcpNativeTools {
+    pub fn with_lazy_view(mut self,view:Arc<dyn LazyNativeView>)->Result<Self>{
+        ensure!(!self.names.contains("load") && !self.names.contains("call_loaded") && self.names.len()<=64,"invalid dynamic catalog");
+        self.names.insert("load".to_owned());
+        self.definitions=view.visible_definitions()?;
+        self.lazy=Some(view);Ok(self)
+    }
+    fn visible(&self)->Result<Vec<Value>> {
+        match &self.lazy {Some(view)=>view.visible_definitions(),None=>Ok(self.definitions.clone())}
+    }
+    fn resolve<'a>(&self,wire:&'a str,args:&'a Value)->Result<(&'a str,&'a Value)> {
+        let (name,args)=if wire=="call_loaded" && self.lazy.is_some() {
+            ensure!(args.as_object().is_some_and(|o|o.len()==2) && args["arguments"].is_object(),"invalid dynamic invocation");
+            let name=args["name"].as_str().context("tool name required")?;
+            ensure!(!matches!(name,"load"|"call_loaded"),"invalid dynamic target");
+            (name,&args["arguments"])
+        }else{(wire,args)};
+        if !self.names.contains(name)||self.lazy.as_ref().is_some_and(|v|!v.is_active(name)){return Err(native_research_denied())}
+        Ok((name,args))
+    }
     pub fn new(
         definitions: Vec<Value>,
         dispatch: impl Fn(&str, &Value) -> Result<Value> + Send + Sync + 'static,
@@ -139,6 +170,7 @@ impl AcpNativeTools {
         Ok(Self {
             definitions,
             names,
+            lazy: None,
             dispatch: Arc::new(dispatch),
         })
     }
@@ -162,6 +194,7 @@ pub struct AcpSessionSetup {
     pub(crate) task_attempt:Option<crate::agent_loop::TaskAttemptBinding>,
     pub(crate) project_launch:Option<crate::turn_transcript::TranscriptScope>,
     pub(crate) native_loop:Option<Arc<dyn NativeLoopHost>>,
+    pub(crate) xml_lazy:Option<Arc<dyn LazyNativeView>>,
     pub(crate) xml_catalog:Option<(std::collections::BTreeSet<String>,bool)>,
 }
 impl AcpSessionSetup {
@@ -176,7 +209,7 @@ impl AcpSessionSetup {
                 "Invalid bounded research prompt"
             );
         }
-        Ok(Self { native, system_prompt, guard: None, session_guard: None, lifecycle_renewal:None,xml_catalog:None,native_loop:None,project_launch:None,task_attempt:None })
+        Ok(Self { native, system_prompt, guard: None, session_guard: None, lifecycle_renewal:None,xml_lazy:None,xml_catalog:None,native_loop:None,project_launch:None,task_attempt:None })
     }
 
     /// Bind an app-launched research conversation before any process spawn.
@@ -196,8 +229,26 @@ impl AcpSessionSetup {
     /// output that merely contains XML never enables this mode.
     pub fn with_xml_loop(mut self,names:&[String],requires_complete:bool)->Result<Self>{
         let catalog:std::collections::BTreeSet<String>=names.iter().filter(|n|crate::research_xml::is_xml_research_tool(n)).cloned().collect();
-        ensure!(self.native.is_none()&&!catalog.is_empty()&&catalog.len()<=64&&(!requires_complete||catalog.contains("complete")),"Invalid reviewed XML loop setup");
+        ensure!(self.native.is_none()&&!catalog.is_empty()&&catalog.len()<=64+usize::from(catalog.contains("load"))&&(!requires_complete||catalog.contains("complete")),"Invalid reviewed XML loop setup");
         self.xml_catalog=Some((catalog,requires_complete));Ok(self)
+    }
+    pub fn with_xml_lazy(mut self,view:Arc<dyn LazyNativeView>)->Result<Self>{
+        ensure!(self.xml_catalog.is_some()&&self.native.is_none(),"not XML");self.xml_lazy=Some(view);Ok(self)
+    }
+    pub(crate) fn lazy_view(&self)->Option<Arc<dyn LazyNativeView>>{
+        self.xml_lazy.clone().or_else(||self.native.as_ref()?.lazy.clone())
+    }
+    pub(crate) fn restore_preload(&mut self,receipt:Box<dyn std::any::Any+Send+Sync>)->Result<()>{
+        ensure!(self.authorized(),"fresh capability scope no longer live");
+        let view=self.lazy_view().context("fresh catalog unavailable")?;
+        let names=view.restore_preload(receipt)?;
+        if !names.is_empty(){
+            let definitions=view.visible_definitions()?.into_iter().filter(|d|d["name"].as_str().is_some_and(|n|names.iter().any(|s|s==n))).collect::<Vec<_>>();
+            let prompt=self.system_prompt.get_or_insert_with(String::new);
+            prompt.push_str("\nAlready loaded in this context: ");prompt.push_str(&serde_json::to_string(&definitions)?);
+            ensure!(prompt.len()<=32*1024,"restored prompt exceeds budget");
+        }
+        Ok(())
     }
     pub(crate) fn native_loop_names(&self)->Option<std::collections::BTreeSet<String>>{self.native.as_ref().map(|n|n.names.iter().cloned().collect())}
     pub(crate) fn xml_guard(&self)->Option<Arc<dyn Fn()->bool+Send+Sync>>{self.session_guard.clone()}
@@ -241,7 +292,7 @@ impl AcpSessionSetup {
         if let Some(native) = &self.native {
             ensure!(research_capability(caps), "Agent lacks direct native research tool extension");
             params["_meta"] = json!({(RESEARCH_EXTENSION): {
-                "version": 1, "tools": native.definitions
+                "version": 1, "tools": native.visible()?
             }});
         }
         if let Some(prompt) = &self.system_prompt {
@@ -1007,14 +1058,14 @@ impl AcpClient {
                 ensure!(p.get("sessionId").and_then(Value::as_str)==Some(active) && p.get("turnId").and_then(Value::as_str)==Some(turn),"Native tool session or turn mismatch");
                 if request["method"]==RESEARCH_LIST {
                     ensure!(p.len()==2,"Unexpected list fields");
-                    return Ok(json!({"tools":native.definitions}));
+                    return Ok(json!({"tools":native.visible()?}));
                 }
                 ensure!(p.len()==5 && ["sessionId","turnId","callId","name","arguments"].iter().all(|k|p.contains_key(*k)),"Unexpected native call fields");
                 let call_id=p["callId"].as_str().context("Native call ID required")?;
                 ensure!((1..=64).contains(&call_id.len()) && call_id.bytes().all(|b|b.is_ascii_alphanumeric()||matches!(b,b'_'|b'-')),"Invalid native call ID");
                 let name=p["name"].as_str().context("Native tool name required")?;
                 let args=&p["arguments"];
-                ensure!(native.names.contains(name),"Unauthorized native tool");
+                let (name,args)=native.resolve(name,args)?;
                 ensure!(self.native_calls.len()<256 && self.native_calls.insert(call_id.to_owned()),"Duplicate native call or call budget exhausted");
                 accepted=Some((call_id.to_owned(),name.to_owned()));
                 on_event(AcpEvent::NativeResearchTool {call_id:call_id.to_owned(),name:name.to_owned(),phase:NativeResearchPhase::Running});
@@ -1048,7 +1099,7 @@ impl AcpClient {
                 })).transpose()?;
                 let tool_guard=if let Some(p)=permit.clone(){let g=grant_current.clone();Arc::new(move||p.guard_current()&&g()) as OwnedTurnGuard}else{grant_current.clone()};
                 let invocation=permit.as_ref().map(|p|NativeInvocation::admitted(p,call_id));
-                let result=(native.dispatch)(name,args,tool_guard,invocation).and_then(|value|{
+                let result=if let Some(view)=native.lazy.as_ref().filter(|_|name=="load"){view.load(args)}else{(native.dispatch)(name,args,tool_guard,invocation)}.and_then(|value|{
                     if crate::workspace_wire::is_workspace_tool(name){
                         crate::workspace_wire::validate_result(name,args,&value)?;
                     }
@@ -1075,6 +1126,7 @@ impl AcpClient {
                 }else{
                     ensure!(grant_current() && self.session_setup.authorized() && result_bytes<=2*1024*1024,"Native result unavailable or outcome uncertain");
                 }
+                if let Some(view)=&native.lazy{view.record_return(name,&value);}
                 receipt=NativeResearchReceipt::from_value(name,&value,result_bytes);
                 if crate::lifecycle_wire::is_tool(name){lifecycle_args=Some(args.clone());}
                 Ok(json!({"value":value}))
