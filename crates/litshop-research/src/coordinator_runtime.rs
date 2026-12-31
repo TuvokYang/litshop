@@ -294,7 +294,7 @@ impl MainCoordinatorSession{
             let ticket=self.candidate_pool.as_ref().filter(|pool|pool.revision()==routes.revision)
                 .and_then(|pool|pool.resolve(candidate_id)).ok_or_else(native_research_denied)?;
             if !routes.candidates(&self.snapshot,&registry).contains(ticket){return Err(native_research_denied())}
-            let b=routes.find(&self.snapshot,&ticket.binding_id).filter(|b|b.revision==ticket.binding_revision&&!b.retired&&b.profile_id==ticket.profile_id&&matches!(b.role,StudyAgentRole::Executor|StudyAgentRole::Reviewer|StudyAgentRole::Verifier|StudyAgentRole::Writer)).ok_or_else(native_research_denied)?;
+            let b=routes.find(&self.snapshot,&ticket.binding_id).filter(|b|b.revision==ticket.binding_revision&&!b.retired&&b.profile_id==ticket.profile_id&&b.role.is_delegatable()).ok_or_else(native_research_denied)?;
             let p=registry.profiles.iter().find(|p|p.id==ticket.profile_id&&p.revision==ticket.profile_revision&&p.enabled&&b.role.allows_profile(p)).ok_or_else(native_research_denied)?;
             profiles.push(p.clone());candidate=Some((b,p));
         }
@@ -397,6 +397,19 @@ for line in sys.stdin:
             assert result['published'] is False and result['status']=='pending_owner_review'
             call(t,'stale-proposal','prepare_research_result',args,False)
             reply='Proposal pending'
+        elif prompt=='Organize researchers':
+            for op in ('read_coordinator_progress','delegate_study_task'):
+                call(t,'research-load-'+op,'load',{'name':op})
+            a=call(t,'research-options','read_coordinator_progress',{})
+            candidates=[c for c in a['candidates'] if c['role']=='researcher']
+            assert len(candidates)==2 and candidates[0]['candidate_id']!=candidates[1]['candidate_id'],candidates
+            rev=a['schedule_revision']
+            for n,c in enumerate(candidates):
+                assert not any(x in c['tools'] for x in ('run_program','background_exec','run_subagent','delegate_study_task','request_execution_secret','call_reviewed_mcp_tool'))
+                d=call(t,'research-delegate-'+str(n),'delegate_study_task',{'expected_schedule_revision':rev,'title':'Research plan '+str(n+1),'prompt':'Organize literature and propose a hypothesis','dependencies':[],'candidate_id':c['candidate_id']})
+                assert d['status']=='pending' and d['dispatched'] is False
+                rev=d['schedule_revision']
+            reply='Two research plans delegated'
         elif prompt=='Organize research':
             call(t,'cold-read','read_coordinator_progress',{},False)
             tools=[call(t,'load-'+op,'load',{'name':op})['tool'] for op in ('read_coordinator_progress','set_coordinator_title','report_coordinator_progress','add_coordinator_todo','set_coordinator_todo','delegate_study_task')]

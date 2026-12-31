@@ -358,6 +358,40 @@ pub(super) fn publication_ready(d:&StudyDashboard)->bool{
     total>0&&tasks==total&&todos==todo_total&&d.schedule.tasks.iter().all(|t|t.active_run.is_none()&&
         (t.status==TaskStatus::Invalidated||t.status==TaskStatus::Succeeded&&t.result_usable&&t.blocked_by.is_empty()))
 }
+/// Timeline rows are kept independent of the graph topology. Every stored
+/// task remains selectable through the exact same project/task navigation,
+/// including stopped/invalidated tasks. Selection is never an execution grant.
+fn history_order(data:&StudyDashboard)->Vec<&StudyTask>{
+    let mut rows=data.schedule.tasks.iter().enumerate().collect::<Vec<_>>();
+    rows.sort_by_key(|(i,t)|(std::cmp::Reverse(data.timelines.get(&t.id).map(|v|v.created_ms).filter(|v|*v>0)),*i));
+    rows.into_iter().map(|(_,t)|t).collect()
+}
+fn render_graph_task_history(data:&StudyDashboard,root:&std::path::Path,project_id:&str,bindings:&[litshop_research::study_project::StudyAgentBinding],selected:Option<&str>,enabled:bool,cx:&mut Context<AgentWindow>)->Div{
+    let rows=history_order(data);
+    div().w(px(204.)).flex_shrink_0().min_h_0().flex().flex_col().gap_1().px_2().py_1()
+        .child(div().h(px(26.)).flex_shrink_0().flex().items_center().px_1().text_sm().text_color(rgb(ds::MUTED)).child(format!("{} {}",i18n::compact("study.graph.task-history"),rows.len())))
+        .child(div().id("study-graph-task-history").min_h_0().flex_1().overflow_y_scroll().flex().flex_col().gap_1()
+            .children(rows.into_iter().map(|task|{
+                let created=data.timelines.get(&task.id).map(|t|t.created_ms).filter(|v|*v>0);
+                let ended=data.timelines.get(&task.id).and_then(|t|t.ended_ms.or(t.invalidated_ms));
+                let title=approval_visible(&task.title);
+                let status=i18n::compact(task_status_key(task));
+                let tip:SharedString=format!("{} · {}\n{} {}\n{} {}",title,status,i18n::text("study.todo.history.created"),created.map(stamp).unwrap_or_else(||"—".into()),i18n::text("study.task.ended-at"),ended.map(stamp).unwrap_or_else(||"—".into())).into();
+                let target=super::TreeTaskTarget{root:root.to_path_buf(),project_id:project_id.to_owned(),task_id:task.id.clone(),from_graph:true};
+                let keyboard_target=target.clone();
+                div().id(SharedString::from(format!("study-graph-history-{}",task.id))).w_full().h(px(43.)).flex_shrink_0().flex().flex_col().gap(px(2.)).rounded_md().px_1().py_1()
+                    .when(enabled,|d|d.cursor_pointer().tab_index(0).hover(|s|s.bg(rgb(ds::HOVER))))
+                    .when(selected==Some(task.id.as_str()),|d|d.bg(rgb(ds::SELECTED)))
+                    .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(tip.clone()).build(window,cx))
+                    .child(div().w_full().min_w_0().h(px(18.)).flex().items_center().gap_1()
+                        .children(super::super::study_agent_roles_ui::task_role_icon(task,Some(data),bindings).map(|glyph|ds::icon(glyph,ds::MUTED,15.)))
+                        .child(div().min_w_0().flex_1().truncate().text_sm().font_weight(gpui::FontWeight::NORMAL).child(title)))
+                    .child(div().w_full().h(px(15.)).flex().items_center().justify_between().gap_1().text_xs().text_color(rgb(ds::MUTED))
+                        .child(compact_stamp(created)).child(div().min_w_0().truncate().text_color(rgb(task_color(task))).child(status)))
+                    .on_click(cx.listener(move|this,_,_,cx|{if enabled{let result=this.select_tree_target(target.clone());this.project_ui.report(result);cx.notify();}}))
+                    .on_key_down(cx.listener(move|this,event:&gpui::KeyDownEvent,_,cx|{if enabled&&matches!(event.keystroke.key.as_str(),"enter"|"space"){let result=this.select_tree_target(keyboard_target.clone());this.project_ui.report(result);cx.notify();cx.stop_propagation();}}))
+            })))
+}
 pub(super) fn render_graph_body(data:Option<&StudyDashboard>,statistics:&BTreeMap<String,super::TaskRunStatistics>,root:&std::path::Path,project_id:&str,bindings:&[litshop_research::study_project::StudyAgentBinding],work_cache:&WorkCache,work_owner:&WorkOwner,selected:Option<&str>,enabled:bool,publish:Option<crate::research_results_ui::PublicationTarget>,cx:&mut Context<AgentWindow>)->Div{
     let mut shell=div().flex_1().min_w_0().min_h_0().h_full().flex().flex_col()
         .child({
@@ -415,7 +449,7 @@ pub(super) fn render_graph_body(data:Option<&StudyDashboard>,statistics:&BTreeMa
             }
         }
     }).absolute().top(px(0.)).left(px(0.)).w(px(width)).h(px(height));
-    shell=shell.child(div().id("study-graph-scroll").min_h_0().flex_1().overflow_scroll()
+    shell=shell.child(div().flex().flex_1().min_h_0().min_w_0().child(render_graph_task_history(data,root,project_id,bindings,selected,enabled,cx)).child(div().id("study-graph-scroll").min_h_0().min_w_0().flex_1().overflow_scroll()
         .child(div().relative().w(px(width)).h(px(height)).child(arrows)
             .children(data.schedule.tasks.iter().map(|task|{
                 let (x,y)=points[&task.id];
@@ -468,7 +502,7 @@ pub(super) fn render_graph_body(data:Option<&StudyDashboard>,statistics:&BTreeMa
                     .children(current.map(|todo|div().h(px(TODO_H)).line_height(px(TODO_H)).flex_shrink_0().text_xs().truncate().text_color(rgb(ds::MUTED)).child(todo)))
                     .children(metrics.map(metric_grid))
             }))
-        ));
+        )));
     shell
 }
 
@@ -478,6 +512,14 @@ mod tests{
     fn task(id:&str,deps:&[&str])->StudyTask{
         StudyTask{id:id.into(),title:id.into(),prompt:String::new(),dependencies:deps.iter().map(|d|d.to_string()).collect(),parent_id:None,
             status:TaskStatus::Pending,revision:1,last_output:None,active_run:None,blocked_by:vec![],result_usable:false,assigned_agent:None}
+    }
+    #[test]
+    fn history_order_uses_committed_creation_and_includes_terminal_tasks() {
+        use litshop_research::study_scheduler::{StudySnapshot,TaskTimeline};
+        let mut old=task("old",&[]);old.status=TaskStatus::Succeeded;
+        let mut stopped=task("stopped",&[]);stopped.status=TaskStatus::Invalidated;
+        let data=StudyDashboard{schedule:StudySnapshot{title:String::new(),goal:String::new(),revision:3,tasks:vec![old,task("unknown",&[]),stopped]},timelines:BTreeMap::from([("old".to_owned(),TaskTimeline{created_ms:5,..Default::default()}),("stopped".to_owned(),TaskTimeline{created_ms:10,..Default::default()})]),todos:vec![],task_summaries:Default::default()};
+        assert_eq!(history_order(&data).iter().map(|t|t.id.as_str()).collect::<Vec<_>>(),vec!["stopped","old","unknown"]);
     }
     #[test]
     fn stale_historical_success_is_never_a_green_current_result(){

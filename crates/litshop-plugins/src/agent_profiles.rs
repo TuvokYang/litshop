@@ -100,7 +100,7 @@ fn is_false(value:&bool)->bool{!*value}
 /// authentication, a tool or any project/workspace permission.
 #[derive(Debug,Clone,Copy,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(rename_all="snake_case")]
-pub enum AgentRoleKind { Coordinator, Executor, Verifier, Writer, Reviewer, Translator, Assistant }
+pub enum AgentRoleKind { Coordinator, Executor, Verifier, Writer, Reviewer, Translator, Assistant, Researcher }
 #[derive(Debug,Clone,Copy,Serialize,Deserialize,PartialEq,Eq)]
 #[serde(deny_unknown_fields)]
 pub struct AgentRoles {
@@ -118,21 +118,25 @@ pub struct AgentRoles {
     pub translator:bool,
     #[serde(default="default_true")]
     pub assistant:bool,
+    /// Eligibility for evidence research and experiment planning only. Old
+    /// profiles keep their existing choices; absence does not grant tools.
+    #[serde(default="default_true")]
+    pub researcher:bool,
 }
 impl Default for AgentRoles{
-    fn default()->Self{Self{coordinator:true,executor:true,verifier:true,writer:true,reviewer:true,translator:true,assistant:true}}
+    fn default()->Self{Self{coordinator:true,executor:true,verifier:true,writer:true,reviewer:true,translator:true,assistant:true,researcher:true}}
 }
 impl AgentRoles{
-    pub const fn legacy()->Self{Self{coordinator:true,executor:true,verifier:false,writer:false,reviewer:true,translator:true,assistant:true}}
+    pub const fn legacy()->Self{Self{coordinator:true,executor:true,verifier:false,writer:false,reviewer:true,translator:true,assistant:true,researcher:true}}
     /// Only these roles may appear in research task scheduling.
-    pub const RESEARCH:[AgentRoleKind;5]=[AgentRoleKind::Coordinator,AgentRoleKind::Executor,AgentRoleKind::Verifier,AgentRoleKind::Writer,AgentRoleKind::Reviewer];
+    pub const RESEARCH:[AgentRoleKind;6]=[AgentRoleKind::Coordinator,AgentRoleKind::Executor,AgentRoleKind::Verifier,AgentRoleKind::Writer,AgentRoleKind::Reviewer,AgentRoleKind::Researcher];
     /// Complete profile eligibility switches, not a research DAG role list.
-    pub const ALL:[AgentRoleKind;7]=[AgentRoleKind::Coordinator,AgentRoleKind::Executor,AgentRoleKind::Verifier,AgentRoleKind::Writer,AgentRoleKind::Reviewer,AgentRoleKind::Translator,AgentRoleKind::Assistant];
+    pub const ALL:[AgentRoleKind;8]=[AgentRoleKind::Coordinator,AgentRoleKind::Executor,AgentRoleKind::Verifier,AgentRoleKind::Writer,AgentRoleKind::Reviewer,AgentRoleKind::Translator,AgentRoleKind::Assistant,AgentRoleKind::Researcher];
     pub fn allows(self,kind:AgentRoleKind)->bool{
-        match kind{AgentRoleKind::Coordinator=>self.coordinator,AgentRoleKind::Executor=>self.executor,AgentRoleKind::Verifier=>self.verifier,AgentRoleKind::Writer=>self.writer,AgentRoleKind::Reviewer=>self.reviewer,AgentRoleKind::Translator=>self.translator,AgentRoleKind::Assistant=>self.assistant}
+        match kind{AgentRoleKind::Coordinator=>self.coordinator,AgentRoleKind::Executor=>self.executor,AgentRoleKind::Verifier=>self.verifier,AgentRoleKind::Writer=>self.writer,AgentRoleKind::Reviewer=>self.reviewer,AgentRoleKind::Translator=>self.translator,AgentRoleKind::Assistant=>self.assistant,AgentRoleKind::Researcher=>self.researcher}
     }
     pub fn set(&mut self,kind:AgentRoleKind,eligible:bool){match kind{
-        AgentRoleKind::Coordinator=>self.coordinator=eligible,AgentRoleKind::Executor=>self.executor=eligible,AgentRoleKind::Verifier=>self.verifier=eligible,AgentRoleKind::Writer=>self.writer=eligible,AgentRoleKind::Reviewer=>self.reviewer=eligible,AgentRoleKind::Translator=>self.translator=eligible,AgentRoleKind::Assistant=>self.assistant=eligible,
+        AgentRoleKind::Coordinator=>self.coordinator=eligible,AgentRoleKind::Executor=>self.executor=eligible,AgentRoleKind::Verifier=>self.verifier=eligible,AgentRoleKind::Writer=>self.writer=eligible,AgentRoleKind::Reviewer=>self.reviewer=eligible,AgentRoleKind::Translator=>self.translator=eligible,AgentRoleKind::Assistant=>self.assistant=eligible,AgentRoleKind::Researcher=>self.researcher=eligible,
     }}
 }
 #[derive(Debug, Clone, Copy, Default, Serialize, Deserialize, PartialEq, Eq)]
@@ -856,7 +860,7 @@ mod tests {
             if schema==3{assert!(p.tool_ceiling().is_empty(),"v3 missing ceiling must not expand during role migration");}
         }
         let mut registry=AgentRegistry::load(&path)?;
-        let mut p=registry.profiles[0].clone();p.revision+=1;p.roles=AgentRoles{coordinator:false,executor:true,verifier:false,writer:false,reviewer:false,translator:false,assistant:false};
+        let mut p=registry.profiles[0].clone();p.revision+=1;p.roles=AgentRoles{coordinator:false,executor:true,verifier:false,writer:false,reviewer:false,translator:false,assistant:false,researcher:false};
         registry.update(p.clone(),p.revision-1)?;registry.save(&path)?;
         let mut registry=AgentRegistry::load(&path)?;
         assert_eq!(registry.profiles[0],p);

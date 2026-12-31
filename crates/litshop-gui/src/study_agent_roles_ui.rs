@@ -17,6 +17,7 @@ pub(super) fn role_key(role: StudyAgentRole) -> &'static str {
         StudyAgentRole::Verifier => "study.agent.verifier",
         StudyAgentRole::Writer => "study.agent.writer",
         StudyAgentRole::Reviewer => "study.agent.reviewer",
+        StudyAgentRole::Researcher => "study.agent.researcher",
         StudyAgentRole::Custom => "study.agent.custom",
     }
 }
@@ -24,7 +25,7 @@ pub(super) fn role_key(role: StudyAgentRole) -> &'static str {
 /// grants a role or changes whether a selected profile can dispatch work.
 pub(super) fn profile_role_icon_name(role:litshop_plugins::agent_profiles::AgentRoleKind)->&'static str {
     use litshop_plugins::agent_profiles::AgentRoleKind::*;
-    match role {Coordinator=>"agent-coordinator",Executor=>"agent-executor",Verifier=>"agent-verifier",Writer=>"agent-writer",Reviewer=>"agent-reviewer",Translator=>"agent-translator",Assistant=>"agent-assistant"}
+    match role {Coordinator=>"agent-coordinator",Executor=>"agent-executor",Verifier=>"agent-verifier",Writer=>"agent-writer",Reviewer=>"agent-reviewer",Translator=>"agent-translator",Assistant=>"agent-assistant",Researcher=>"agent-researcher"}
 }
 pub(super) fn role_icon_name(role:StudyAgentRole)->&'static str{
     role.profile_role().map(profile_role_icon_name).unwrap_or("agent")
@@ -718,9 +719,9 @@ impl AgentWindow {
 mod eligibility_tests{
     use super::*;
     #[test]
-    fn all_five_role_glyphs_are_distinct_embedded_and_neutral(){
+    fn all_six_role_glyphs_are_distinct_embedded_and_neutral(){
         let glyphs=StudyAgentRole::SELECTABLE.map(role_icon_name);
-        assert_eq!(glyphs,["agent-coordinator","agent-executor","agent-verifier","agent-writer","agent-reviewer"]);
+        assert_eq!(glyphs,["agent-coordinator","agent-executor","agent-verifier","agent-writer","agent-reviewer","agent-researcher"]);
         let mut figures=std::collections::BTreeSet::new();
         for name in glyphs {
             let bytes=gpui::AssetSource::load(&ds::DesignAssets,&format!("lit/icons/{name}.svg")).unwrap().unwrap();

@@ -96,6 +96,7 @@ pub struct ReadScope {
     research_archive:Option<crate::research_archive_owner::Owner>,
     independent_chat:Option<crate::independent_chat_owner::Owner>,
     pub(crate) independent_agent:Option<crate::independent_agent_runtime::Runtime>,
+    native_independent_agent:Option<crate::native_independent_agent::NativeIndependentAgent>,
     inbound_mcp:Option<crate::inbound_mcp_owner::InboundMcpOwner>,
     pub(crate) synthetic_agent:Option<crate::synthetic_agent_runtime::SyntheticAgentRuntime>,
 }
@@ -131,6 +132,7 @@ impl ReadScope {
             research_archive:None,
             independent_chat:None,
             independent_agent:None,
+            native_independent_agent:None,
             synthetic_agent:None,
         })
     }
@@ -179,6 +181,17 @@ impl ReadScope {
         self.independent_chat=Some(crate::independent_chat_owner::Owner::new(root,workspace_base,&self.library,self.studies.as_ref())?);
         Ok(self)
     }
+    /// A separate private native owner session, bound only by local startup.
+    /// This is not the browser fixture and never enables an HTTP listener.
+    pub fn with_reviewed_native_independent_agent_root(mut self,root:&Path,workspace_base:Option<&Path>)->Result<Self>{
+        ensure!(self.studies.is_none()&&self.writer.is_none()&&self.agent_settings.is_none()
+            &&self.inbound_mcp.is_none()&&self.research_archive.is_none()&&self.synthetic_agent.is_none()
+            &&self.independent_agent.is_none()&&self.native_independent_agent.is_none()&&self.independent_chat.is_none(),
+            "Native independent Agent owner requires a separate private daemon");
+        self=self.with_reviewed_independent_chat_root(root,workspace_base)?;
+        self.native_independent_agent=Some(crate::native_independent_agent::NativeIndependentAgent::open(root,self.library.path())?);
+        Ok(self)
+    }
     fn capabilities(&self, preview: PreviewAvailability) -> Capabilities {
         Capabilities {
             protocol_version: PROTOCOL_VERSION,
@@ -202,6 +215,10 @@ impl ReadScope {
             independent_chat_session:self.independent_chat.as_ref().map(|c|c.session().to_owned()).unwrap_or_default(),
             independent_agent_runtime:self.independent_agent.as_ref().is_some_and(|r|r.active()),
             independent_agent_session:self.independent_agent.as_ref().map(|r|r.session().to_owned()).unwrap_or_default(),
+            native_independent_agent_owner:self.native_independent_agent.as_ref().is_some_and(|r|r.active()),
+            native_independent_agent_session:self.native_independent_agent.as_ref().map(|r|r.session().to_owned()).unwrap_or_default(),
+            native_independent_agent_auth:self.native_independent_agent.as_ref().is_some_and(|r|r.auth_enabled()),
+            desktop_cell_max_batch:MAX_DESKTOP_CELL_BATCH,
             max_frame_bytes: MAX_FRAME_BYTES as u32,
             max_page: MAX_PAGE,
             host_pdf_preview: preview as i32,
@@ -250,6 +267,8 @@ impl ReadScope {
             Method::CreateIndependentChat(req)=>self.independent_chat.as_ref().ok_or_else(||RpcError::new(-32120,"Standalone conversation owner scope unavailable"))?.create(&self.library,req).map(Reply::IndependentChatCreated),
             Method::IndependentAgentStatus(req)=>self.independent_agent.as_mut().ok_or_else(||RpcError::new(-32130,"Standalone ACP runtime unavailable"))?.status(req).map(Reply::IndependentAgentStatus),
             Method::IndependentAgentControl(req)=>self.independent_agent.as_mut().ok_or_else(||RpcError::new(-32130,"Standalone ACP runtime unavailable"))?.control(req).map(Reply::IndependentAgentControlResult),
+            Method::NativeIndependentProfiles(req)=>self.native_independent_agent.as_mut().ok_or_else(||RpcError::new(-32140,"Native independent Agent owner lane unavailable"))?.profiles(req).map(Reply::NativeIndependentProfiles),
+            Method::NativeIndependentStatus(_)|Method::NativeIndependentControl(_)=>Err(RpcError::new(-32140,"Exact native owner review unavailable")),
             Method::ListLibrary(p) => {
                 let after = cursor(p.after, p.limit)?;
                 self.guarded(|| {
@@ -276,6 +295,20 @@ impl ReadScope {
                             )
                             .map_err(|_| storage())?,
                     )?))
+                })
+            }
+            Method::ReadDesktopCells(p)=>{
+                if p.items.len()>MAX_DESKTOP_CELL_BATCH as usize{return Err(invalid());}
+                let mut seen=std::collections::BTreeSet::new();
+                if p.items.iter().any(|i|!uuid(&i.id)||i.revision==0||!seen.insert(i.id.clone())){return Err(invalid());}
+                let expected=p.items.into_iter().map(|i|(i.id,i.revision)).collect::<Vec<_>>();
+                self.guarded(||{
+                    let manifests=self.reader.load_many_exact(&expected,None,None).map_err(|_|storage())?;
+                    let rows=manifests.iter().map(crate::native_read::project_cell).collect::<Result<Vec<_>>>().map_err(|_|size_error())?;
+                    let page=DesktopCells{rows};
+                    if !crate::native_read::valid_cell_batch(&expected,&page.rows)
+                        ||page.encoded_len()>MAX_FRAME_BYTES.saturating_sub(128){return Err(size_error());}
+                    Ok(Reply::DesktopCells(page))
                 })
             }
             Method::GetItem(p) => {
@@ -523,6 +556,7 @@ pub fn serve(mut scope: ReadScope, mut input: impl Read, mut output: impl Write)
                         if let Some(agent)=scope.synthetic_agent.as_mut(){agent.activate(p.host.as_ref());}
                         if let Some(chat)=scope.independent_chat.as_mut(){chat.activate(p.host.as_ref());}
                         if let Some(agent)=scope.independent_agent.as_mut(){agent.activate(p.host.as_ref());}
+                        if let Some(agent)=scope.native_independent_agent.as_mut(){agent.activate(p.host.as_ref());}
                         if p.host.as_ref().is_some_and(|h| h.preview_capability) {
                             host_id+=1;
                             // This is a daemon-originated Host request, not a
@@ -570,6 +604,48 @@ pub fn serve(mut scope: ReadScope, mut input: impl Read, mut output: impl Write)
                         -32002,
                         "Initialize application protocol first",
                     )),
+                }
+            } else if let Method::NativeIndependentControl(request)=method {
+                match scope.native_independent_agent.as_mut(){
+                    None=>Err(RpcError::new(-32140,"Native independent Agent owner lane unavailable")),
+                    Some(agent)=>match agent.prepare(request){
+                        Err(error)=>Err(error),
+                        Ok(prepared)=>{
+                            host_id=host_id.checked_add(1).context("Reverse Host request ID exhausted")?;
+                            ensure!(host_id<=MAX_SAFE_ID,"Reverse Host request ID exhausted");
+                            write_frame(&mut output,&Frame{direction:Some(Direction::HostRequest(HostRequest{
+                                request_id:host_id,method:Some(HostMethod::ReviewNativeIndependentAction(prepared.challenge.clone()))}))})?;
+                            let frame=read_frame(&mut input)?.context("Host disconnected during native Agent review")?;
+                            let Some(Direction::HostResponse(answer))=frame.direction else{anyhow::bail!("Unexpected Host RPC direction")};
+                            ensure!(answer.request_id==host_id,"Mismatched reverse Host review ID");
+                            match answer.result{
+                                Some(HostReply::NativeIndependentActionDecision(decision))=>agent.finish(prepared,decision).map(Reply::NativeIndependentControlResult),
+                                _=>Err(RpcError::new(-32142,"Exact native owner review denied or unavailable")),
+                            }
+                        }
+                    }
+                }
+            } else if let Method::NativeIndependentStatus(request)=method {
+                match scope.native_independent_agent.as_mut(){
+                    None=>Err(RpcError::new(-32140,"Native independent Agent owner lane unavailable")),
+                    Some(agent)=>match agent.status(&request){
+                        Err(error)=>Err(error),
+                        Ok(status)=>match agent.prepare_auth(&request){
+                            Err(error)=>Err(error),
+                            Ok(None)=>Ok(Reply::NativeIndependentStatus(status)),
+                            Ok(Some(prepared))=>{
+                                host_id=host_id.checked_add(1).context("Reverse Host request ID exhausted")?;
+                                ensure!(host_id<=MAX_SAFE_ID,"Reverse Host request ID exhausted");
+                                write_frame(&mut output,&Frame{direction:Some(Direction::HostRequest(HostRequest{
+                                    request_id:host_id,method:Some(HostMethod::ReviewNativeIndependentAuth(prepared.challenge.clone()))}))})?;
+                                let frame=read_frame(&mut input)?.context("Host disconnected during native Agent auth review")?;
+                                let Some(Direction::HostResponse(answer))=frame.direction else{anyhow::bail!("Unexpected Host RPC direction")};
+                                ensure!(answer.request_id==host_id,"Mismatched reverse Host review ID");
+                                let decision=match answer.result{Some(HostReply::NativeIndependentAuthDecision(v))=>Some(v),_=>None};
+                                agent.finish_auth(prepared,decision).and_then(|()|agent.status(&request)).map(Reply::NativeIndependentStatus)
+                            }
+                        }
+                    }
                 }
             } else if let Method::InboundMcpControl(request)=method {
                 match scope.inbound_mcp.as_mut(){
@@ -621,5 +697,6 @@ pub fn serve(mut scope: ReadScope, mut input: impl Read, mut output: impl Write)
     // error, but a failed synthetic close must not report clean exit.
     if let Some(agent)=scope.synthetic_agent.as_mut(){agent.shutdown()?;}
     if let Some(agent)=scope.independent_agent.as_mut(){agent.shutdown()?;}
+    if let Some(agent)=scope.native_independent_agent.as_mut(){agent.shutdown()?;}
     Ok(())
 }

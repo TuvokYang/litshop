@@ -99,6 +99,7 @@ fn role(p:StudyAgentRole)->i32{
         StudyAgentRole::Coordinator=>ResearchRole::Coordinator,StudyAgentRole::Executor=>ResearchRole::Executor,
         StudyAgentRole::Verifier=>ResearchRole::Verifier,StudyAgentRole::Writer=>ResearchRole::Writer,
         StudyAgentRole::Reviewer=>ResearchRole::Reviewer,StudyAgentRole::Custom=>ResearchRole::Custom,
+        StudyAgentRole::Researcher=>ResearchRole::Researcher,
     }) as i32
 }
 fn choice(p:TaskAgentChoice)->ResearchAgentChoice{

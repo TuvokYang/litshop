@@ -1,10 +1,11 @@
 // Standalone owner settings channel. Not a ResearchSnapshot extension and not
 // an authorization grant. Only a trusted local host can supply the capability;
 // the ordinary HTTP progress browser must not create or forward this channel.
-export const researchAgentRoles=['coordinator','executor','verifier','writer','reviewer'] as const;
+const originalResearchRoles=['coordinator','executor','verifier','writer','reviewer'] as const;
+export const researchAgentRoles=[...originalResearchRoles,'researcher'] as const;
 export type ResearchAgentRole=typeof researchAgentRoles[number];
 // Reader capabilities belong to profile eligibility only, not research DAGs.
-export const agentRoles=[...researchAgentRoles,'translator','assistant'] as const;
+export const agentRoles=[...originalResearchRoles,'translator','assistant','researcher'] as const;
 export type AgentRole=typeof agentRoles[number];
 export const policyOperations=['read','edit','delete','execute','external','network'] as const;
 export type PolicyOperation=typeof policyOperations[number];
@@ -114,7 +115,7 @@ export function validAgentModelOverview(v:unknown):v is AgentModelOverview {
     (v.acpPromptCapabilities===undefined||source!=='catalog_reference')&&(v.offerId===undefined||source!=='acp')&&
     ((v.priceInfo as unknown[]).length===0||v.offerId!==undefined&&source!=='acp');
 }
-const profile=(v:unknown)=>only(v,['id','revision','name','enabled','roles','provider','model','thinking','contextBudget','capabilities','transport','toolCount','policies','connection','prompt','network','modelConfigured','thinkingConfigured','modelOverview'])&&id(v.id)&&pos(v.revision)&&text(v.name,256)&&bool(v.enabled)&&list(v.roles,7,x=>one(x,agentRoles))&&unique(v.roles,x=>x)&&opt(v.provider,x=>profileLabel(x,256))&&opt(v.model,x=>profileLabel(x,256))&&opt(v.thinking,x=>profileLabel(x,128))&&opt(v.contextBudget,pos)&&opt(v.capabilities,x=>list(x,16,y=>text(y,128))&&unique(x,y=>y))&&opt(v.transport,x=>one(x,['native','xml','both']))&&opt(v.toolCount,count)&&opt(v.policies,policies)&&opt(v.connection,connection)&&opt(v.prompt,prompt)&&opt(v.network,network)&&opt(v.modelConfigured,bool)&&opt(v.thinkingConfigured,bool)&&opt(v.modelOverview,validAgentModelOverview);
+const profile=(v:unknown)=>only(v,['id','revision','name','enabled','roles','provider','model','thinking','contextBudget','capabilities','transport','toolCount','policies','connection','prompt','network','modelConfigured','thinkingConfigured','modelOverview'])&&id(v.id)&&pos(v.revision)&&text(v.name,256)&&bool(v.enabled)&&list(v.roles,8,x=>one(x,agentRoles))&&unique(v.roles,x=>x)&&opt(v.provider,x=>profileLabel(x,256))&&opt(v.model,x=>profileLabel(x,256))&&opt(v.thinking,x=>profileLabel(x,128))&&opt(v.contextBudget,pos)&&opt(v.capabilities,x=>list(x,16,y=>text(y,128))&&unique(x,y=>y))&&opt(v.transport,x=>one(x,['native','xml','both']))&&opt(v.toolCount,count)&&opt(v.policies,policies)&&opt(v.connection,connection)&&opt(v.prompt,prompt)&&opt(v.network,network)&&opt(v.modelConfigured,bool)&&opt(v.thinkingConfigured,bool)&&opt(v.modelOverview,validAgentModelOverview);
 const resource=(v:unknown)=>only(v,['id','revision','name','level','module','selected','effective','applied','editable'])&&id(v.id)&&pos(v.revision)&&text(v.name,256)&&one(v.level,['global','workspace','task'])&&one(v.module,['skills','workflows','mcp','rules'])&&bool(v.selected)&&bool(v.effective)&&opt(v.applied,bool)&&bool(v.editable)&&(!v.effective||v.selected);
 const workspace=(v:unknown)=>only(v,['operation','inside','outside','insideEditable','outsideEditable','effectiveInside','effectiveOutside','reviewerAvailable','mode','allowedModes'])&&one(v.operation,policyOperations)&&['inside','outside','insideEditable','outsideEditable'].every(k=>bool(v[k]))&&['effectiveInside','effectiveOutside','reviewerAvailable'].every(k=>opt(v[k],bool))&&opt(v.mode,x=>one(x,policyModes))&&opt(v.allowedModes,x=>list(x,3,y=>one(y,policyModes))&&unique(x,y=>y))&&(!v.allowedModes||v.mode!==undefined);
 const roleBinding=(v:unknown)=>only(v,['id','revision','role','name','profileId','profileRevision','preferred','available'])&&id(v.id)&&pos(v.revision)&&one(v.role,researchAgentRoles)&&text(v.name,256)&&id(v.profileId)&&opt(v.profileRevision,pos)&&bool(v.preferred)&&bool(v.available)&&(!v.available||v.profileRevision!==undefined);

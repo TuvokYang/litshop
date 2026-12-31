@@ -54,7 +54,7 @@ impl Entry {
 #[derive(Serialize)]
 pub struct SubagentCapability { role: &'static str, tools: Vec<String> }
 #[derive(Clone,Copy,Debug)]
-pub enum Role { Coordinator, Executor, Verifier, Reviewer, Writer }
+pub enum Role { Coordinator, Executor, Verifier, Reviewer, Writer, Researcher }
 impl SubagentCapability {
     /// The host maps the role binding to a tool surface; this list is descriptive,
     /// not a credential and never grants child tasks the parent's authorizations.
@@ -65,7 +65,7 @@ impl SubagentCapability {
             sorted.insert(name);
             ensure!(sorted.len()<=MAX_ENTRIES,"too many subagent tools");
         }
-        let role=match role {Role::Coordinator=>"coordinator",Role::Executor=>"executor",Role::Verifier=>"verifier",Role::Reviewer=>"reviewer",Role::Writer=>"writer"};
+        let role=match role {Role::Coordinator=>"coordinator",Role::Executor=>"executor",Role::Verifier=>"verifier",Role::Reviewer=>"reviewer",Role::Writer=>"writer",Role::Researcher=>"researcher"};
         Ok(Self{role,tools:sorted.into_iter().collect()})
     }
 }

@@ -461,7 +461,7 @@ mod tests{
         let data=row.to_string();
         assert!(!data.contains("private")&&!data.contains("PRIVATE_SYSTEM_PROMPT")&&!data.contains("program")&&!data.contains("configChoices")&&!data.contains("provider")&&!data.contains("\"model\""));
         assert_eq!(row[0]["contextBudget"],128000);
-        assert_eq!(row[0]["roles"],serde_json::json!(["coordinator","executor","reviewer","translator","assistant"]));
+        assert_eq!(row[0]["roles"],serde_json::json!(["coordinator","executor","reviewer","translator","assistant","researcher"]));
         Ok(())
     }
     #[test]

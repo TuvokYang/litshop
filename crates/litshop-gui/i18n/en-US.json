@@ -78,15 +78,39 @@
   },
   "agent.compact.candidate": {
     "compact": "Summary",
-    "full": "{passes} summary requests. Review the text below; applying only saves a receipt."
+    "full": "{passes} summary requests. Review and apply the summary, then confirm the rebuilt prompt."
   },
   "agent.compact.saved": {
-    "compact": "Saved",
-    "full": "Summary saved; active session unchanged."
+    "compact": "Complete",
+    "full": "Compaction complete; new session is ready."
   },
   "agent.compact.handoff": {
-    "compact": "Handoff",
-    "full": "Original conversation and active context remain unchanged. Fresh-session handoff is not yet available in this interface; context usage has not been reduced."
+    "compact": "Continue",
+    "full": "Original conversation and history are preserved. The next explicit send carries the reviewed context once, without replay. Usage requires a subsequent provider report."
+  },
+  "agent.compact.prepare-continuation": {
+    "compact": "Prepare",
+    "full": "Preparing the rebuilt prompt…"
+  },
+  "agent.compact.review-continuation": {
+    "compact": "Review",
+    "full": "Summary saved. Review the new session model configuration and prompt, then apply to switch."
+  },
+  "agent.compact.scope-unchanged": {
+    "compact": "Scope",
+    "full": "Existing valid authorization is retained. Literature, workspace, tool and external connection scope are not expanded."
+  },
+  "agent.compact.connecting": {
+    "compact": "Connecting",
+    "full": "Initializing the new session. Cancellation or failure retains the original session."
+  },
+  "agent.compact.connect-failed": {
+    "compact": "Failed",
+    "full": "New session initialization failed; original session unchanged."
+  },
+  "agent.compact.continue-apply": {
+    "compact": "Apply",
+    "full": "Apply the reviewed prompt and switch session"
   },
   "agent.compact.failed": {
     "compact": "Failed",
@@ -9554,6 +9578,7 @@
     "full": "Reopen"
   },
   "study.graph.observed-interval": {"compact": "Observed", "full": "Observed statistics interval"},
+  "study.graph.task-history": {"compact": "Tasks", "full": "Task history"},
   "study.graph.tools-order": {"compact": "N/P", "full": "Native / provider observed tool calls"},
   "study.graph.tools-truncated": {"compact": "Partial", "full": "Tool observations truncated; counts are lower bounds"},
   "study.task.tool-calls": {
@@ -10110,6 +10135,7 @@
     "compact": "Executor"
   },
   "study.agent.verifier": {"compact": "Verify", "full": "Verifier"},
+  "study.agent.researcher": {"compact": "Research", "full": "Researcher"},
   "study.agent.reviewer": {
     "full": "Reviewer",
     "compact": "Reviewer"
