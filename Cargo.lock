@@ -4133,6 +4133,7 @@ dependencies = [
  "litshop-plugins",
  "litshop-publication",
  "litshop-sync",
+ "memchr",
  "resvg",
  "roxmltree 0.20.0",
  "rusqlite",
@@ -4145,6 +4146,7 @@ dependencies = [
  "uuid",
  "windows-sys 0.61.2",
  "zip",
+ "zeroize",
 ]
 
 [[package]]

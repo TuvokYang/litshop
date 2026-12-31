@@ -686,6 +686,8 @@ use linux as platform;
 #[path = "study_workspace_windows.rs"]
 mod windows;
 #[cfg(windows)]
+pub(crate) use windows::{SecretHostDirectory,SecretHostFile};
+#[cfg(windows)]
 use windows as platform;
 
 #[cfg(target_os = "linux")]
