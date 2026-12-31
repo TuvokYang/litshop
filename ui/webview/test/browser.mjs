@@ -107,5 +107,32 @@ try{
   await evaluate("document.querySelector('.browser-app-menu .menu-trigger').click()");assert.ok(await evaluate("[...document.querySelectorAll('.browser-app-menu .popup button')].every(b=>b.disabled)"));
   const transportCategory=await evaluate("(async()=>{const {BrowserReadHost,previewErrorCategory}=await import('./browser-host.js');try{await new BrowserReadHost().capabilities();return 'unexpected-success'}catch(e){return previewErrorCategory(e)}})()");
   assert.equal(transportCategory,'http-unavailable');assert.ok(network.includes(base+'/api/preview/capabilities'));
+  // Real production browser page currently runs against a static-only local
+  // server. The actual failed HTTP request (not a synthetic inbox row) must
+  // enter the single native-style footer and retain its initiating source.
+  await wait("document.querySelector('.browser-notification').dataset.severity==='error'");
+  await evaluate("document.querySelector('.browser-notification').click()");await wait("document.querySelector('.browser-notification-row')");
+  const initial=await evaluate("({message:document.querySelector('.browser-notification-message').textContent,source:document.querySelector('.browser-notification-meta span').textContent,count:document.querySelector('.browser-notification-title').textContent,transient:!document.querySelector('.browser-status').hidden,w:document.querySelector('.browser-notification-history').offsetWidth,h:document.querySelector('.browser-notification-history').offsetHeight})");
+  assert.deepEqual(initial,{message:'预览服务无法完成此请求。',source:'文献库',count:'通知 (1)',transient:false,w:420,h:196});
+  // Dispatch from ordinary keyboard input (not a pointer outside the inbox)
+  // to check incoming rows while the panel is still open.
+  await evaluate("document.querySelector('.browser-nav-item[aria-label=研究]').click()");
+  await wait("document.querySelectorAll('.browser-notification-row').length===2");
+  assert.equal(await evaluate("document.querySelector('.browser-notification-meta span').textContent"),'研究');
+  assert.equal(await evaluate("document.querySelector('.browser-status').hidden"),true);
+  await capture('notification-inbox.png');
+  await evaluate("document.querySelector('.browser-notification-action[aria-pressed]').click()");
+  assert.equal(await evaluate("document.querySelector('.browser-notification-action[aria-pressed]').getAttribute('aria-pressed')"),'true');
+  await evaluate("document.querySelector('[aria-label=关闭通知记录]').click()");
+  await evaluate("document.querySelector('.browser-nav-item[aria-label=文献]').click()");await wait("document.querySelector('.browser-notification').dataset.severity==='error'");
+  assert.equal(await evaluate("document.querySelector('.browser-status').hidden"),true);
+  await evaluate("document.querySelector('.browser-notification').click()");await wait("document.querySelectorAll('.browser-notification-row').length===3");
+  await evaluate("document.querySelector('[aria-label=移除此条通知]').click()");assert.equal(await evaluate("document.querySelectorAll('.browser-notification-row').length"),2);
+  await evaluate("document.querySelector('[aria-label=清除全部通知]').click()");assert.equal(await evaluate("document.querySelector('.browser-notification-title').textContent"),'通知 (0)');
+  assert.equal(await evaluate("document.querySelector('.browser-notification').dataset.severity"),'normal');await capture('notification-cleared.png');
+  await call('Emulation.setDeviceMetricsOverride',{width:360,height:660,deviceScaleFactor:1,mobile:false});await delay(100);
+  const popup=await evaluate("(()=>{const r=document.querySelector('.browser-notification-history').getBoundingClientRect();return {left:r.left,right:r.right,width:document.documentElement.clientWidth}})()");
+  assert(popup.left>=0&&popup.right<=popup.width,JSON.stringify(popup));await capture('notification-narrow.png');
+
   assert.ok(!errors.length,errors.join('\n'));console.log(JSON.stringify({desktop:bounds,overlay,narrow,productionEmpty:true,evidence},null,2));
 }finally{try{ws?.close()}catch{};browser?.kill();server.kill();await delay(500);if(evidence!==temporary)await rm(temporary,{recursive:true,force:true})}

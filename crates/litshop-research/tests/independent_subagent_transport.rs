@@ -291,6 +291,91 @@ fn actual_native_parent_loads_runs_and_reaps_temporary_child()->Result<()>{proof
 #[test]
 fn actual_xml_parent_claims_runs_and_discloses_temporary_child()->Result<()>{proof("xml")}
 
+// A genuine independent workspace actor with an observed model and persisted
+// physical turns. This only proves the prospective owner binding; no summary
+// generation, context handoff, new actor or compaction activation is allowed.
+const COMPACTION_OBSERVER_PEER:&str=r#"#!/usr/bin/python3
+import json,sys,xml.etree.ElementTree as ET
+kind=sys.argv[1];sid="independent-observer";cap="litshop.researchTools"
+def send(v): print(json.dumps(dict(jsonrpc="2.0",**v)),flush=True)
+for line in sys.stdin:
+ r=json.loads(line);m=r.get("method");p=r.get("params",{});i=r.get("id")
+ if m=="initialize":
+  caps={"sessionCapabilities":{"systemPrompt":{}}}
+  if kind=="native":caps["_meta"]={cap:{"version":1}}
+  out={"protocolVersion":1,"agentCapabilities":caps,"authMethods":[]}
+ elif m=="session/new":
+  model="fixture-observed-model"
+  out={"sessionId":sid,"configOptions":[{"id":"model","name":"Model","category":"model","type":"select","currentValue":model,"options":[{"value":model,"name":"Fixture model"}]}]}
+ elif m=="session/prompt":
+  t=p["prompt"][0]["text"]
+  if kind=="xml" and t=="Read exact fixture":
+   text='<tool_call name="read_workspace_file" id="observer-read"><arguments>{"path":"observer.txt","encoding":"utf8"}</arguments></tool_call>'
+  elif t.startswith("<tool_result"):
+   assert json.loads(ET.fromstring(t).find("untrusted_json").text)["data"]=="controlled observer evidence"
+   text="Verified controlled XML terminal"
+  else:text="Verified controlled terminal"
+  send({"method":"session/update","params":{"sessionId":sid,"update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":text}}}})
+  out={"stopReason":"end_turn"}
+ elif m=="session/close":out={}
+ else:raise ValueError(m)
+ if i is not None:send({"id":i,"result":out})
+"#;
+#[test]
+fn actual_independent_compaction_owner_observes_exact_idle_native_and_xml_actors_without_enabling_compaction()->Result<()>{
+    use litshop_plugins::turn_transcript::TranscriptScope;
+    use litshop_research::independent_compaction_owner::IndependentCompactionOwnerReview;
+    for kind in ["native","xml"]{
+        let t=tempfile::tempdir()?;let library=t.path().join("library");fs::create_dir(&library)?;
+        let mut catalog=ChatCatalog::open(&t.path().join("chats.sqlite3"))?;let chat=ChatCatalog::new_id();
+        let saved=catalog.insert_independent_at(&chat,&ChatBody::default(),&t.path().join("chats"),&library,true)?;
+        let presence=Arc::new(catalog.hold(&chat)?);let root=catalog.independent_workspace(&chat)?;
+        fs::write(root.join("observer.txt"),b"controlled observer evidence")?;
+        let workspace=Arc::new(IndependentWorkspaceToolReview::prepare(&catalog,presence.clone(),&library,"Independent source witness",&BTreeSet::from(["read_workspace_file".into()]))?.approve(true,|_|Ok(false))?);
+        let surface=IndependentLazyTools::new(workspace.clone(),None)?;
+        let program=executable(t.path(),"observer-acp",COMPACTION_OBSERVER_PEER)?;
+        let mut profile=AgentProfile::new("Actual independent observer fixture".into(),program)?;profile.args=vec![kind.into()];profile.timeout_seconds=10;
+        profile.research_transport=if kind=="native"{ResearchTransport::Native}else{ResearchTransport::Xml};
+        let launch=profile.review()?;let setup=surface.setup(launch.effective_tool_transport()?,"Reviewed independent observer".into())?;
+        let mut manager=SessionManager::new();manager.set_result_guard(ResultGuard::default())?;
+        manager.open_new_with_setup(chat.clone(),launch,vec![],setup,true,|_|None)?;
+        let ready=wait(&manager,&chat,|s|s.phase==SessionPhase::Ready)?;let epoch=ready.session_epoch;
+        manager.bind_transcript_scope(&chat,&TranscriptScope::default())?;
+        assert!(manager.independent_compaction_source(&chat,&epoch).is_err()); // no history
+        let first=manager.send(&chat,"First ordinary prompt".into(),true)?;
+        wait(&manager,&chat,|s|s.phase==SessionPhase::Ready&&s.completed_turn==Some(first))?;
+        assert!(manager.independent_compaction_source(&chat,&epoch).is_err()); // too few turns
+        let second=manager.send(&chat,if kind=="xml"{"Read exact fixture".into()}else{"Second ordinary prompt".into()},true)?;
+        wait(&manager,&chat,|s|s.phase==SessionPhase::Ready&&s.completed_turn==Some(second))?;
+        let final_turn=if kind=="xml"{
+            assert!(manager.independent_compaction_source(&chat,&epoch).is_err(),"Physical Ready before XML result disclosure is not logical idle");
+            let (turn,read)=finish_xml(&manager,&chat,second,"read_workspace_file",&surface)?;
+            assert_eq!(read["data"],"controlled observer evidence");turn
+        }else{second};
+        wait(&manager,&chat,|s|s.phase==SessionPhase::Ready&&s.completed_turn==Some(final_turn))?;
+        let observed=manager.independent_compaction_source(&chat,&epoch)?;
+        assert_eq!(observed.chat_id(),chat);assert_eq!(observed.epoch(),epoch);assert_eq!(observed.through_turn(),final_turn);
+        assert!(manager.independent_compaction_source(&chat,"foreign-epoch").is_err());
+        assert!(manager.independent_compaction_source(&ChatCatalog::new_id(),&epoch).is_err());
+        // The new observer does not silently activate existing project-only
+        // summary or continuation operations for independent conversations.
+        assert!(!manager.ordinary_compaction_available(&chat));assert!(manager.prepare_context_compaction(&chat,&epoch,1).is_err());
+        let review=IndependentCompactionOwnerReview::prepare(&catalog,presence.clone(),&library,saved.revision,&manager,&epoch)?;
+        assert_eq!(review.revision(),saved.revision);assert_eq!(review.through_turn(),final_turn);review.revalidate(&catalog,&library,&manager)?;
+        let next=manager.send(&chat,"Another ordinary prompt".into(),true)?;
+        wait(&manager,&chat,|s|s.phase==SessionPhase::Ready&&s.completed_turn==Some(next))?;
+        assert!(review.revalidate(&catalog,&library,&manager).is_err(),"New completed turn invalidates old owner proof");
+        let fresh=IndependentCompactionOwnerReview::prepare(&catalog,presence.clone(),&library,saved.revision,&manager,&epoch)?;
+        let changed=catalog.save_held(&presence,saved.revision,&ChatBody{title:"Updated local chat".into(),..ChatBody::default()})?;
+        assert!(fresh.revalidate(&catalog,&library,&manager).is_err(),"Chat revision change invalidates the exact proof");
+        let fresh=IndependentCompactionOwnerReview::prepare(&catalog,presence.clone(),&library,changed.revision,&manager,&epoch)?;
+        workspace.revoke()?;assert!(fresh.revalidate(&catalog,&library,&manager).is_err());assert!(manager.independent_compaction_source(&chat,&epoch).is_err());
+        manager.close(&chat)?;let deadline=Instant::now()+Duration::from_secs(15);
+        while manager.forget_closed(&chat).is_err(){ensure!(Instant::now()<deadline,"Actual independent observer was not reaped");thread::sleep(Duration::from_millis(10))}
+    }
+    Ok(())
+}
+
 #[test]
 fn explicit_denial_profile_drift_and_cancellation_do_not_publish_fake_report()->Result<()>{
     use serde_json::json;

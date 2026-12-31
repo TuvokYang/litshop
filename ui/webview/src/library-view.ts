@@ -1,5 +1,5 @@
 import {verificationLabels} from './research-evidence-presentation.js';
-import {decodeLibraryHostMessage,metadataRows,writableFields,displayItemType,type LibrarySnapshot,type LibraryHost,type LibraryCommand,type MetadataField,type Locale,type LibraryItemDetail} from './library-contracts.js';
+import {decodeLibraryHostMessage,metadataRows,writableFields,displayItemType,researchResultRows,type LibrarySnapshot,type LibraryHost,type LibraryCommand,type MetadataField,type Locale,type LibraryItemDetail} from './library-contracts.js';
 const el=<K extends keyof HTMLElementTagNameMap>(tag:K,cls='',text?:string)=>{const n=document.createElement(tag);if(cls)n.className=cls;if(text!==undefined)n.textContent=text;return n};
 const btn=(label:string,cls:string,action?:()=>void)=>{const b=el('button',cls,label);b.type='button';if(action)b.onclick=action;return b};
 const labels:Record<Locale,Record<MetadataField,string>&{info:string;add:string;edit:string;attachments:string;notes:string;annotations:string;search:string;more:string}>={
@@ -72,6 +72,8 @@ export class LibraryView {
    details.append(el('div','library-verification-line',labels.original),el('div','library-verification-line muted',(en?'Official receipts ':'官方依据 ')+v.officialReceipts+' / '+(en?'HTML originals ':'HTML 原件 ')+v.htmlOriginals));
    if(v.updatedMs!==undefined)details.append(el('div','library-verification-line muted',(en?'Recorded ':'记录时间 ')+new Date(v.updatedMs).toLocaleString()));
    inspector.append(details);}
+  if(d.researchResult){const section=el('section','library-verification library-result-summary');section.append(el('div','',s.locale==='zh-CN'?'封存成果（归档记录）':'Sealed result (at publication)'));
+   const facts=el('dl');for(const row of researchResultRows(d.researchResult,s.locale)){facts.append(el('dt','',row.label),el('dd','library-value',row.value))}section.append(facts);inspector.append(section);}
   const counts=this.counts(s,d);if(counts)inspector.append(counts);return inspector;
  }
  private render(){

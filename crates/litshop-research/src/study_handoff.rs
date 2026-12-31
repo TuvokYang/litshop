@@ -257,7 +257,18 @@ impl Projection{
                 self.validate_handoff_endpoint(&submission.source,project_id,*project_generation,true,true)?;
                 self.validate_handoff_endpoint(&submission.target,project_id,*project_generation,false,true)?;
                 self.validate_handoff_todos(&submission.source,&submission.remaining_todo_ids)?;
-                if let Some(provenance)=route{self.validate_routed_signal(project_id,*project_generation,submission,provenance,false)?;self.record_signal_origin(id,provenance)?;}
+                if let Some(provenance)=route{
+                    self.validate_routed_signal(project_id,*project_generation,submission,provenance,false)?;
+                    // New enqueue must match the target's explicit saved pin
+                    // at the sole journal commit boundary. Existing histories
+                    // remain readable even if older versions recorded a
+                    // now-undeliverable route; never silently rewrite them.
+                    if current{if let Some(pin)=self.task(&provenance.route.target_task)?.graph_pin.as_ref(){
+                        ensure!(pin.project_id==*project_id&&pin.project_generation==*project_generation,"Signal target project pin changed");
+                        provenance.route.validate_target_config(&pin.graph)?;
+                    }}
+                    self.record_signal_origin(id,provenance)?;
+                }
                 ensure!(self.handoffs.records.values().filter(|r|r.project_generation==*project_generation&&r.submission.target==submission.target&&r.state.pending()).count()<MAX_TARGET_PENDING,"Handoff inbox full");
                 self.handoffs.project_id=Some(project_id.clone());self.handoffs.keys.insert(submission.idempotency_key.clone(),id.clone());
                 self.handoffs.records.insert(id.clone(),HandoffRecord{id:id.clone(),project_id:project_id.clone(),project_generation:*project_generation,submission:submission.clone(),sequence:seq,revision:seq,created_ms:0,updated_ms:0,attempts:0,state:HandoffState::Queued,route:route.clone()});

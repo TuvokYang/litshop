@@ -13,6 +13,7 @@ import {createBoardGraphMount} from './research-board-graph.js';
 import {layoutTopologyForViewport,topologyFitScale,routeTopologyEdge,type TopologyLayout} from './topology-layout.js';
 import {createBoardTrackMount,projectBoardEvents,type BoardStreamRecord} from './research-board-events.js';
 import {taskDisplayTitle,type CommandEnvelope,type ResearchSnapshot} from './contracts.js';
+import {BrowserNotificationInbox,notificationText,notificationSource} from './browser-notifications.js';
 import {BrowserReadHost,previewErrorCategory,parsePreviewSelection,refreshedStylesheet,type AssetsVersion,type PreviewSelection,type BrowserCapabilities,type LibraryPage,type ProjectPage,type ResearchProject,type IndependentChatPage,type IndependentChatSummary} from './browser-host.js';
 type Mode='library'|'research';
 // Exact native desktop_app_menu order and full i18n labels; no invented
@@ -22,7 +23,7 @@ type Menu={zh:string;en:string;entries:MenuEntry[]};
 const menus:Menu[]=[
  {zh:'文件',en:'File',entries:[{zh:'新建文献',en:'New literature item'},{zh:'导入文献包…',en:'Import literature package…'},{zh:'导出文献包…',en:'Export literature package…'},{zh:'从 Zotero 导入…',en:'Import from Zotero…'},{zh:'文献库配置',en:'Library configuration'}]},
  {zh:'编辑',en:'Edit',entries:[{zh:'查找',en:'Find'},{zh:'高级搜索',en:'Advanced search'},{zh:'批量编辑',en:'Batch edit'},{zh:'重复文献',en:'Find duplicate literature'},{zh:'设置',en:'Settings'}]},
- {zh:'视图',en:'View',entries:[{zh:'文献库',en:'Library',action:'library'},{zh:'研究成果',en:'Research results'},{zh:'显示 / 隐藏右侧栏',en:'Toggle inspector',action:'inspector'},{zh:'更多 / 默认列',en:'More / default columns'},{zh:'显示 / 隐藏阅读导航',en:'Toggle reader navigation'}]},
+ {zh:'视图',en:'View',entries:[{zh:'文献库',en:'Library',action:'library'},{zh:'显示 / 隐藏右侧栏',en:'Toggle inspector',action:'inspector'},{zh:'更多 / 默认列',en:'More / default columns'},{zh:'显示 / 隐藏阅读导航',en:'Toggle reader navigation'}]},
  {zh:'工具',en:'Tools',entries:[{zh:'同步',en:'Synchronization'},{zh:'备份与恢复',en:'Backup and recovery'},{zh:'插件',en:'Plugins'},{zh:'引用',en:'Citations'},{zh:'文献获取',en:'Literature capture'},{zh:'研究工作台',en:'Research workspace',action:'research'},{zh:'打开浮动 Agent 对话',en:'Open floating Agent chat'},{zh:'Agent 配置',en:'Agent settings',action:'agent-settings'},{zh:'高级操作',en:'Advanced operations'}]},
  {zh:'帮助',en:'Help',entries:[{zh:'关于 litshop',en:'About litshop'}]},
 ];
@@ -45,7 +46,7 @@ class BrowserWorkbench{
  private content=el('main','browser-content');
  private status=el('div','browser-status');
  private statusFooter=el('footer','browser-global-status');
- private notifications: {time:number;read:boolean}[]=[];
+ private notifications=new BrowserNotificationInbox();
  private notificationButton?: HTMLButtonElement;
  private notificationPopover?:HTMLElement;
  private notificationTimer?:number;
@@ -78,11 +79,11 @@ class BrowserWorkbench{
  constructor(root:HTMLElement,private readonly backend:BrowserReadHost){
   const header=el('header','browser-header');const mark=el('div','browser-mark');mark.append(this.glyph('app-mark'));header.append(mark,this.menuBar);this.menuBar.setAttribute('role','menubar');
   this.status.setAttribute('role','status');this.status.hidden=true;
-  const surface=el('div','browser-surface');surface.append(this.content,this.status);this.tree.addEventListener('scroll',()=>this.closeRowTooltip(),{passive:true});this.sidebar.append(this.tree);const body=el('div','browser-workbench-body');const splitter=el('div','browser-sidebar-splitter');splitter.setAttribute('role','separator');splitter.setAttribute('aria-orientation','vertical');splitter.setAttribute('aria-label','侧栏宽度');splitter.tabIndex=0;
+  const surface=el('div','browser-surface');surface.append(this.content);this.tree.addEventListener('scroll',()=>this.closeRowTooltip(),{passive:true});this.sidebar.append(this.tree);const body=el('div','browser-workbench-body');const splitter=el('div','browser-sidebar-splitter');splitter.setAttribute('role','separator');splitter.setAttribute('aria-orientation','vertical');splitter.setAttribute('aria-label','侧栏宽度');splitter.tabIndex=0;
   this.installSplitter(splitter,body);body.append(this.nav,this.sidebar,splitter,surface);
-  const bell=button('',()=>this.toggleNotifications(),'browser-notification');bell.setAttribute('aria-label','通知');bell.setAttribute('aria-expanded','false');bell.append(this.glyph('bell'));this.notificationButton=bell;this.statusFooter.append(el('span','spacer'),bell);this.shell.append(header,body,this.statusFooter);root.replaceChildren(this.shell);this.renderNav();this.renderMenu();
-  document.addEventListener('pointerdown',event=>{if(this.openMenu!==undefined&&!this.menuBar.contains(event.target as Node)){this.openMenu=undefined;this.renderMenu()}});
-  document.addEventListener('keydown',event=>{if(event.key==='Escape'&&this.openMenu!==undefined){event.preventDefault();const index=this.openMenu;this.openMenu=undefined;this.renderMenu();this.menuBar.querySelectorAll<HTMLButtonElement>('.menu-trigger')[index]?.focus()}});
+  const bell=button('',()=>this.toggleNotifications(),'browser-notification');bell.setAttribute('aria-label',this.locale==='en-US'?'Notifications':'通知');bell.setAttribute('aria-expanded','false');this.notificationButton=bell;this.statusFooter.append(el('span','spacer'),this.status,bell);this.updateNotification();this.shell.append(header,body,this.statusFooter);root.replaceChildren(this.shell);this.renderNav();this.renderMenu();
+  document.addEventListener('pointerdown',event=>{if(this.notifications.open&&!this.notificationPopover?.contains(event.target as Node)&&!this.notificationButton?.contains(event.target as Node))this.closeNotifications();if(this.openMenu!==undefined&&!this.menuBar.contains(event.target as Node)){this.openMenu=undefined;this.renderMenu()}});
+  document.addEventListener('keydown',event=>{if(event.key==='Escape'&&this.notifications.open){event.preventDefault();this.closeNotifications();this.notificationButton?.focus();return}if(event.key==='Escape'&&this.openMenu!==undefined){event.preventDefault();const index=this.openMenu;this.openMenu=undefined;this.renderMenu();this.menuBar.querySelectorAll<HTMLButtonElement>('.menu-trigger')[index]?.focus()}});
  }
  private glyph(name:string){const image=el('img','browser-glyph');image.src=new URL('icons/'+name+'.svg',import.meta.url).href;image.alt='';image.setAttribute('aria-hidden','true');return image}
  private renderMenu(){
@@ -121,20 +122,49 @@ class BrowserWorkbench{
   }
  }
  private current(controller:AbortController){return this.active===controller&&!controller.signal.aborted}
- private showError(){
-  this.status.textContent='连接失败';this.status.hidden=false;
-  window.clearTimeout(this.notificationTimer);this.notificationTimer=window.setTimeout(()=>{this.status.hidden=true;this.status.textContent=''},5000);
-  if(this.notifications.length>=100){const read=this.notifications.findIndex(n=>n.read);if(read>=0)this.notifications.splice(read,1)}if(this.notifications.length<100)this.notifications.push({time:Date.now(),read:false});this.updateNotification();
+ private showError(category:ReturnType<typeof previewErrorCategory>,source:Mode|'workbench'){
+  this.notifications.record(category,source,Date.now());this.renderTransient();this.updateNotification();
  }
- private resetError(){window.clearTimeout(this.notificationTimer);this.status.hidden=true;this.status.textContent=''}
- private updateNotification(){if(!this.notificationButton)return;this.notificationButton.classList.toggle('unread',this.notifications.some(n=>!n.read))}
- private toggleNotifications(){
+ private resetError(){this.notifications.dismissTransient();this.renderTransient()}
+ private renderTransient(){
+  window.clearTimeout(this.notificationTimer);
+  const entry=this.notifications.transient(Date.now());this.status.hidden=!entry;
+  this.status.textContent=entry?notificationText(entry,this.locale):'';
+  if(entry){this.status.dataset.severity=entry.severity;this.notificationTimer=window.setTimeout(()=>this.renderTransient(),entry.severity==='error'?20_000:8_000)}
+ }
+ private updateNotification(){
   const bell=this.notificationButton;if(!bell)return;
-  if(this.notificationPopover){this.notificationPopover.remove();this.notificationPopover=undefined;bell.setAttribute('aria-expanded','false');return}
-  const pop=el('div','browser-notification-history');pop.setAttribute('role','region');pop.setAttribute('aria-label','通知记录');
-  if(!this.notifications.length)pop.append(el('span','browser-notification-empty','暂无通知'));
-  for(const n of [...this.notifications].reverse()){const row=el('div','browser-notification-row');row.append(el('span','','连接失败'),el('time','',new Date(n.time).toLocaleTimeString(this.locale,{hour12:false})));pop.append(row);n.read=true}
-  this.statusFooter.append(pop);this.notificationPopover=pop;bell.setAttribute('aria-expanded','true');this.updateNotification();
+  bell.dataset.severity=this.notifications.badge;bell.setAttribute('aria-expanded',String(this.notifications.open));
+  const icon=this.notifications.muted?'bell-off':'bell';if(bell.dataset.icon!==icon){bell.dataset.icon=icon;bell.replaceChildren(this.glyph(icon))}
+  if(this.notifications.open)this.renderNotificationHistory();
+ }
+ private closeNotifications(){
+  this.notifications.hide();this.notificationPopover?.remove();this.notificationPopover=undefined;this.updateNotification();
+ }
+ private toggleNotifications(){
+  if(this.notifications.open){this.closeNotifications();return}
+  this.notifications.show();this.renderTransient();this.updateNotification();
+ }
+ private renderNotificationHistory(){
+  const n=this.notifications,isEn=this.locale==='en-US';const t=(zh:string,en:string)=>isEn?en:zh;
+  let pop=this.notificationPopover;
+  if(!pop){pop=el('div','browser-notification-history');pop.setAttribute('role','region');pop.setAttribute('aria-label',t('通知记录','Notification history'));this.statusFooter.append(pop);this.notificationPopover=pop}
+  const before=pop.querySelector('.browser-notification-list')?.scrollTop??0;
+  const header=el('div','browser-notification-header');header.append(this.glyph('bell'),el('span','browser-notification-title',t('通知','Notifications')+' ('+n.history.length+')'));
+  const action=(glyph:string,label:string,doIt:()=>void)=>{const b=button('',doIt,'browser-notification-action');b.title=label;b.setAttribute('aria-label',label);b.append(this.glyph(glyph));return b};
+  const mute=action('bell-off',n.muted?t('恢复通知','Unmute notifications'):t('不通知','Mute notifications'),()=>{n.toggleMuted();this.renderTransient();this.updateNotification();pop?.querySelector<HTMLButtonElement>('[aria-pressed]')?.focus()});mute.setAttribute('aria-pressed',String(n.muted));
+  const clear=action('trash',t('清除全部通知','Clear all notifications'),()=>{n.clear();this.renderTransient();this.updateNotification()});clear.disabled=n.history.length===0;
+  header.append(mute,clear,action('close',t('关闭通知记录','Close notification history'),()=>{this.closeNotifications();this.notificationButton?.focus()}));
+  const list=el('div','browser-notification-list');
+  if(!n.history.length)list.append(el('span','browser-notification-empty',t('暂无通知','No notifications')));
+  for(const entry of n.history){
+   const row=el('div','browser-notification-row'),dot=el('span','browser-notification-severity');dot.dataset.severity=entry.severity;dot.setAttribute('aria-hidden','true');
+   const details=el('div','browser-notification-details'),meta=el('div','browser-notification-meta'),date=new Date(entry.time);
+   meta.append(el('span','',notificationSource(entry.source,this.locale)),el('time','',date.toLocaleString(this.locale,{month:'2-digit',day:'2-digit',hour:'2-digit',minute:'2-digit',second:'2-digit',hour12:false})));
+   details.append(el('div','browser-notification-message',notificationText(entry,this.locale)),meta);
+   row.append(dot,details,action('close',t('移除此条通知','Remove notification'),()=>{n.remove(entry.id);this.updateNotification()}));list.append(row);
+  }
+  pop.replaceChildren(header,list);list.scrollTop=before;
  }
  private installSplitter(splitter:HTMLElement,body:HTMLElement){
   const setWidth=(width:number)=>{this.sidebarWidth=Math.max(144,Math.min(420,body.clientWidth>0?Math.max(144,body.clientWidth-320):420,Math.round(width)));this.shell.style.setProperty('--browser-sidebar-width',this.sidebarWidth+'px');splitter.setAttribute('aria-valuenow',String(this.sidebarCollapsed?0:this.sidebarWidth))};
@@ -189,8 +219,8 @@ class BrowserWorkbench{
   },1500);
  }
  private async work(operation:(signal:AbortSignal,controller:AbortController)=>Promise<void>){
-  this.active?.abort();const c=new AbortController();this.active=c;this.busy=true;this.resetError();
-  try{await operation(c.signal,c)}catch(error){if(this.current(c)){console.warn('[litshop-preview]',previewErrorCategory(error));this.showError()}}finally{if(this.current(c))this.busy=false}
+  this.active?.abort();const c=new AbortController(),source=this.mode??'workbench';this.active=c;this.busy=true;this.resetError();
+  try{await operation(c.signal,c)}catch(error){if(this.current(c)){const category=previewErrorCategory(error);console.warn('[litshop-preview]',category);this.showError(category,source)}}finally{if(this.current(c))this.busy=false}
  }
  async switchMode(mode:Mode,restore?:PreviewSelection){
   const previous=this.mode;
@@ -260,7 +290,7 @@ class BrowserWorkbench{
     toggle.append(this.glyph(expanded?'chevron-down':'chevron-right'));toggle.title=expanded?'折叠':'展开';toggle.setAttribute('aria-label',toggle.title+' '+p.name);toggle.setAttribute('aria-expanded',String(expanded));row.append(toggle);
    }
    const item=this.caps?.researchProgress?button('',()=>void this.selectProject(p),'browser-tree-row'):el('div','browser-tree-row static');
-   item.setAttribute('aria-label',p.name);item.append(this.glyph('folder'),el('span','browser-row-title',p.name));
+   item.setAttribute('aria-label',p.name);item.append(this.glyph('research'),el('span','browser-row-title',p.name));
    if(active&&this.projectSnapshot?.progress){const counts=this.projectSnapshot.progress.taskCounts;item.append(el('small','browser-count',counts.done+'/'+counts.total))}row.append(item);this.tree.append(row);
    const main=this.coordinatorSnapshot?.projectId===p.id&&this.coordinatorSnapshot.generation===p.generation?this.coordinatorSnapshot.main:undefined;
    if(expanded&&main){const entry=button('',()=>void this.selectCoordinator(p),'browser-tree-row task coordinator');entry.style.paddingInlineStart='32px';entry.setAttribute('aria-label',main.title??main.name);entry.append(this.glyph('agent-coordinator'),el('span','browser-row-title',main.title??main.name),el('small','browser-count',main.todoCounts.done+'/'+main.todoCounts.total));entry.classList.toggle('selected',this.coordinatorSelected);this.tree.append(entry)}

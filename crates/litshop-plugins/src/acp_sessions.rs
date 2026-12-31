@@ -702,6 +702,19 @@ struct Entry{shared:Arc<Mutex<State>>,tx:mpsc::SyncSender<Command>,worker:thread
     worker_liveness:std::sync::Weak<()>,
     #[cfg(target_os="linux")] guard:std::sync::Weak<LaunchGuard>,
 }
+/// Host-only observed source identity for the future independent compaction
+/// owner lane. Not an accepted summary, launch review or turn authority.
+/// No raw binding/remote/profile data is serialized or exposed to a model.
+#[derive(Clone,PartialEq,Eq)]
+pub struct IndependentCompactionSource {
+    local:String,epoch:String,through:u64,config_revision:u64,binding:SessionBinding,
+    remote:String,negotiated:Arc<NegotiatedCapabilities>,
+}
+impl IndependentCompactionSource {
+    pub fn chat_id(&self)->&str{&self.local}
+    pub fn epoch(&self)->&str{&self.epoch}
+    pub fn through_turn(&self)->u64{self.through}
+}
 /// Move-only host preview of the *actual* continuation setup including any
 /// restored schemas. It cannot open a provider session or execute a tool.
 pub struct PreparedCompactionSetup{
@@ -1747,6 +1760,41 @@ impl SessionManager{
         ensure!(compaction_model(&caps).is_some(),"Source model identity unavailable");
         Ok(caps.options.iter().filter(|o|o.legacy.is_none()&&o.research_control_allowed())
             .map(|o|crate::agent_profiles::ProfileChoice{id:o.id.clone(),value:o.current.clone()}.acp()).collect())
+    }
+    /// Observation only. Independent compaction is not yet enabled; this
+    /// proof cannot stage a session, send a prompt, or grant a tool. Require
+    /// an actual idle launch-bound independent actor and exact committed
+    /// archive cursor. Do not confuse an XML intermediate physical Ready
+    /// state or a generic empty transcript scope with an independent chat.
+    pub fn independent_compaction_source(&self,chat:&str,epoch:&str)->Result<IndependentCompactionSource>{
+        ensure!(uuid::Uuid::parse_str(chat).is_ok_and(|id|id.get_version_num()==4&&id.to_string()==chat),"Invalid independent chat identity");
+        let e=self.entries.get(chat).context("Unknown independent actor")?;
+        let observe=||->Result<(IndependentCompactionSource,crate::acp::OwnedTurnGuard)>{
+            ensure!(!e.worker.is_finished(),"Independent worker unavailable");
+            let s=e.shared.try_lock().map_err(|_|anyhow::anyhow!("Independent actor busy"))?;
+            let through=s.status.completed_turn.context("Independent source has no completed turn")?;
+            ensure!(s.status.local_id==chat&&s.status.session_epoch==epoch&&s.runtime_idle()&&!s.cancel_requested
+                &&s.logical.reviewed_independent_idle(chat)&&s.transcript_scope.as_ref()==Some(&TranscriptScope::default())
+                &&through>=2&&through.checked_add(1)==Some(s.next_turn)&&s.status.binding.managed.is_none()
+                &&!s.status.transcript_persist_failed&&!s.compacted_pending
+                &&s.queue.as_ref().is_none_or(|q|q.snapshot().entries.is_empty()&&q.permits_manual())
+                &&!e.worker.is_finished(),"Independent actor scope or idle cursor unavailable");
+            #[cfg(target_os="linux")]
+            ensure!(s.verification_job.is_none(),"Independent actor verification pending");
+            let negotiated=s.status.negotiated.clone().context("Independent negotiated configuration unavailable")?;
+            ensure!(compaction_model(&negotiated).is_some(),"Independent source model identity unavailable");
+            let remote=s.status.remote_id.clone().filter(|id|!id.is_empty()).context("Independent actor not attached")?;
+            let authority=s.logical.authority_guard().context("Independent launch authority unavailable")?;
+            Ok((IndependentCompactionSource{local:chat.into(),epoch:epoch.into(),through,config_revision:s.status.config_revision,
+                binding:s.status.binding.clone(),remote,negotiated},authority))
+        };
+        // The live workspace guard can inspect the catalog/filesystem. Never
+        // invoke it while holding State or make this observation a new grant.
+        let (first,authority)=observe()?;
+        ensure!(authority(),"Independent launch authority revoked");
+        let (now,current)=observe()?;
+        ensure!(Arc::ptr_eq(&authority,&current)&&first==now,"Independent actor changed during observation");
+        Ok(first)
     }
     pub fn ordinary_compaction_available(&self,local:&str)->bool{
         let Some(entry)=self.entries.get(local)else{return false;};

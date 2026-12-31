@@ -690,7 +690,10 @@ fn sealed_published_and_imported_results_are_read_only_even_in_writer_session()-
         let detail=c.get(GetItem{id:id.clone()})?;
         assert_eq!(detail.summary.as_ref().unwrap().revision,before.revision);
         assert!(detail.editable.is_none()&&detail.manifest_sha256.is_empty());
-        assert!(c.get(GetItem{id:ordinary})?.editable.is_some());
+        let result=detail.research_result.as_ref().ok_or_else(||anyhow::anyhow!("Missing verified result projection"))?;
+        assert_eq!(result.item_revision,before.revision);assert_eq!(result.completed_tasks,1);assert!(result.resident_service.is_none());
+        assert_eq!(result.file_roles,vec![ResearchResultFileCount{role:ResearchResultFileRole::FinalReport as i32,count:1}]);
+        let lookalike=c.get(GetItem{id:ordinary})?;assert!(lookalike.editable.is_some()&&lookalike.research_result.is_none());
         // Direct native caller even with the independently known exact digest
         // receives no approval token. No operation journal can be committed.
         let attempt=Operation::Edit(EditMetadata{item_id:id.clone(),expected_revision:before.revision,expected_manifest_sha256:exact_digest,after:Some(EditableMetadata{title:"Illicit edit".into(),..Default::default()})});
