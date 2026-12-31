@@ -10,7 +10,7 @@ import {SyntheticAgentSessionModel} from '../../vscode/src/synthetic_agent_sessi
 import {decodeSyntheticControl} from '../../../ui/webview/src/synthetic-agent-contract';
 import {RpcProblem} from '../../vscode/src/rpc';
 const MAX_JSON=512*1024,MAX_BODY=16384;
-const scripts=['synthetic-agent.html','synthetic-agent-preview.js','synthetic-agent-contract.js','research-view.js','contracts.js','coordinator-presentation.js','coordinator-history-presentation.js','artifact-tab-panel.js','artifact-document.js','task-card-hover.js','task-card-details.js','gallery.css','research.css','synthetic-agent.css'];
+const scripts=['synthetic-agent.html','synthetic-agent-preview.js','synthetic-agent-contract.js','research-view.js','rich-content.js','contracts.js','coordinator-presentation.js','coordinator-history-presentation.js','artifact-tab-panel.js','artifact-document.js','task-card-hover.js','task-card-details.js','gallery.css','research.css','rich-content.css','synthetic-agent.css'];
 const contentType=(name:string)=>name.endsWith('.html')?'text/html; charset=utf-8':name.endsWith('.js')?'text/javascript; charset=utf-8':name.endsWith('.css')?'text/css; charset=utf-8':'image/svg+xml';
 async function fixedAssets(root:string){
  await plainPath(root,'directory');const icons=await readdir(await plainPath(path.join(root,'icons'),'directory'));if(icons.length>256||icons.some(n=>!/^[A-Za-z0-9_-]+\.svg$/.test(n)))throw Error('Invalid synthetic preview assets');
@@ -20,7 +20,7 @@ async function fixedAssets(root:string){
 }
 const headers=(res:ServerResponse)=>{
  res.setHeader('Cache-Control','no-store');res.setHeader('X-Content-Type-Options','nosniff');res.setHeader('Referrer-Policy','no-referrer');res.setHeader('X-Frame-Options','DENY');res.setHeader('Cross-Origin-Resource-Policy','same-origin');
- res.setHeader('Content-Security-Policy',"default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self'; connect-src 'self'; font-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'");
+ res.setHeader('Content-Security-Policy',"default-src 'none'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data:; connect-src 'self'; font-src 'self'; form-action 'none'; frame-ancestors 'none'; base-uri 'none'; object-src 'none'");
 };
 function json(res:ServerResponse,status:number,value:unknown){const body=Buffer.from(JSON.stringify(value));if(body.length>MAX_JSON)throw Error('Synthetic projection exceeds bound');res.writeHead(status,{'Content-Type':'application/json; charset=utf-8','Content-Length':body.length});res.end(body)}
 function oneHeader(req:IncomingMessage,name:string){let count=0;for(let i=0;i<req.rawHeaders.length;i+=2)if(req.rawHeaders[i].toLowerCase()===name)count++;return count===1&&typeof req.headers[name]==='string'}

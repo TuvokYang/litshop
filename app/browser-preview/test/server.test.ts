@@ -1,6 +1,6 @@
 import {test} from 'node:test';
 import assert from 'node:assert/strict';
-import {mkdtemp,mkdir,writeFile,rm,readFile,cp,realpath} from 'node:fs/promises';
+import {mkdtemp,mkdir,writeFile,rm,readFile,cp,realpath,symlink} from 'node:fs/promises';
 import path from 'node:path';
 import os from 'node:os';
 import http from 'node:http';
@@ -99,7 +99,8 @@ test('actual local hot reload: CSS-only and compiled JS publish atomically; same
   const scratch=await realpath(await mkdtemp(path.join(os.tmpdir(),'litshop-hot-reload-test-')));
   const shared=path.resolve(__dirname,'../../../ui/webview');
   const compiler=path.resolve(__dirname,'../../vscode/node_modules/typescript/lib/tsc.js');
-  for(const name of ['src','static','tsconfig.json'])await cp(path.join(shared,name),path.join(scratch,name),{recursive:true});
+  for(const name of ['src','static','tsconfig.json','build.mjs','package.json','package-lock.json'])await cp(path.join(shared,name),path.join(scratch,name),{recursive:true});
+  await symlink(path.join(shared,'node_modules'),path.join(scratch,'node_modules'),'junction');
   const events:boolean[]=[];
   const server=await openPreview({root:root!,daemon:daemon!,assets,port:0,watchSource:{root:scratch,compiler,onBuild:v=>events.push(v)}});
   const {port}=server,origin='http://127.0.0.1:'+port,header={'X-Litshop-Preview':'1'};

@@ -1,12 +1,12 @@
 import { test } from 'node:test';
 import assert from 'node:assert/strict';
 import { productionWebviewHtml } from '../src/webview_security';
-const template='<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="default-src \'none\';"><title>Litshop</title><link rel="stylesheet" href="gallery.css"><link rel="stylesheet" href="research.css"></head><body><main id="workspace"></main><script type="module" src="index.js"></script></body></html>';
-const base={cspSource:'https://*.vscode-cdn.net',scriptUri:'https://webview.vscode-cdn.net/assets/index.js',styles:{'gallery.css':'https://webview.vscode-cdn.net/assets/gallery.css','research.css':'https://webview.vscode-cdn.net/assets/research.css'},nonce:'syntheticNonceForTest12'};
+const template='<!doctype html><html><head><meta http-equiv="Content-Security-Policy" content="default-src \'none\';"><title>Litshop</title><link rel="stylesheet" href="gallery.css"><link rel="stylesheet" href="research.css"><link rel="stylesheet" href="rich-content.css"></head><body><main id="workspace"></main><script type="module" src="index.js"></script></body></html>';
+const base={cspSource:'https://*.vscode-cdn.net',scriptUri:'https://webview.vscode-cdn.net/assets/index.js',styles:{'gallery.css':'https://webview.vscode-cdn.net/assets/gallery.css','research.css':'https://webview.vscode-cdn.net/assets/research.css','rich-content.css':'https://webview.vscode-cdn.net/assets/rich-content.css'},nonce:'syntheticNonceForTest12'};
 test('shared production document keeps component mount, has nonce local-module CSP, no network or inline scripts',()=>{
   const page=productionWebviewHtml(template,base);
   assert.match(page,/Content-Security-Policy/);
-  assert.match(page,/connect-src &#39;none&#39;/);
+  assert.match(page,/connect-src &#39;none&#39;/);assert.match(page,/img-src https:\/\/\*\.vscode-cdn\.net data:/);assert.match(page,/frame-src &#39;none&#39;/);
   assert.match(page,/script-src https:\/\/\*\.vscode-cdn\.net &#39;nonce-syntheticNonceForTest12&#39;/);
   assert.match(page,/<main id="workspace"><\/main>/);
   assert.match(page,/<script type="module" nonce="syntheticNonceForTest12" src="https:\/\/webview.vscode-cdn.net\/assets\/index.js"><\/script>/);
@@ -40,7 +40,7 @@ import path from 'node:path';
 test('actual packaged shared production component is loaded; fixture and separate visual are absent',async()=>{
   const root=path.join(__dirname,'webview');
   const assets=await readdir(root);
-  assert.deepEqual(assets.sort(),['agent-settings-contract.js','agent-settings-index.js','agent-settings-view.js','agent-settings.css','artifact-document.js','artifact-tab-panel.js','contracts.js','coordinator-history-presentation.js','coordinator-presentation.js','gallery.css','icons','index.html','index.js','library-contracts.js','library-index.js','library-view.js','library.css','library.html','research-view.js','research.css','task-card-client.js','task-card-details.js','task-card-hover.js']);
+  assert.deepEqual(assets.sort(),['agent-settings-contract.js','agent-settings-index.js','agent-settings-view.js','agent-settings.css','artifact-document.js','artifact-tab-panel.js','contracts.js','coordinator-history-presentation.js','coordinator-presentation.js','gallery.css','icons','index.html','index.js','library-contracts.js','library-index.js','library-view.js','library.css','library.html','research-view.js','research.css','rich-content.css','rich-content.js','task-card-client.js','task-card-details.js','task-card-hover.js']);
   const real=await readFile(path.join(root,'index.html'),'utf8');
   assert(!real.includes('preview.js'));
   const rendered=productionWebviewHtml(real,base);
@@ -55,7 +55,7 @@ test('actual packaged shared production component is loaded; fixture and separat
   assert(excludes.includes('dist/agent_settings_native.test.js')&&excludes.includes('dist/agent_settings_peer.js'));
   const library=await readFile(path.join(root,'library.html'),'utf8');
   const renderedLibrary=productionWebviewHtml(library,{variant:'library',cspSource:base.cspSource,scriptUri:'https://host/library-index.js',styles:{'gallery.css':'https://host/gallery.css','library.css':'https://host/library.css'},nonce:base.nonce});
-  assert.match(renderedLibrary,/<main id="workspace"><\/main>/);assert(!renderedLibrary.includes('library-preview'));
+  assert(!/img-src[^;]+data:/.test(renderedLibrary));assert.match(renderedLibrary,/<main id="workspace"><\/main>/);assert(!renderedLibrary.includes('library-preview'));
   const libScript=await readFile(path.join(root,'library-index.js'),'utf8');assert.match(libScript,/library\.ready/);assert.match(libScript,/LibraryView/);assert(!libScript.includes('library-preview'));
   const icons=await readdir(path.join(root,'icons'));
   assert(icons.some(name=>name.endsWith('.svg')));

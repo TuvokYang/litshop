@@ -25,7 +25,7 @@ export function parsePreviewSelection(raw:unknown):PreviewSelection|undefined{
  if(raw.mode==='research'&&Object.keys(raw).every(k=>k==='mode'||k==='projectId'||k==='taskId'||k==='coordinatorId')&&(raw.projectId===undefined||uuid(raw.projectId))&&(raw.taskId===undefined||(uuid(raw.projectId)&&uuid(raw.taskId)))&&(raw.coordinatorId===undefined||(raw.taskId===undefined&&uuid(raw.projectId)&&uuid(raw.coordinatorId)&&raw.coordinatorId!==raw.projectId)))return {mode:'research',...(raw.projectId?{projectId:raw.projectId}:{}),...(raw.taskId?{taskId:raw.taskId}:{}),...(raw.coordinatorId?{coordinatorId:raw.coordinatorId}:{})};
  return undefined;
 }
-const cssAssets=['gallery.css','research.css','library.css','browser.css','projected-conveyor.css','agent-settings.css'];
+const cssAssets=['gallery.css','research.css','library.css','browser.css','projected-conveyor.css','agent-settings.css','rich-content.css'];
 // Only the four already-loaded static style assets at the same exact base
 // origin may be refreshed, with the server's exact revision hash query.
 export function refreshedStylesheet(href:string,base:string,revision:string):string|undefined{

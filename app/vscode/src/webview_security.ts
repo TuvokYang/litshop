@@ -3,10 +3,10 @@
 // transport and CSP; the shared component owns all visual DOM.
 import { randomBytes } from 'node:crypto';
 const escapeAttr=(value:string)=>value.replace(/[&<>"']/g,c=>({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]!));
-const researchStyles=['gallery.css','research.css'] as const;
+const researchStyles=['gallery.css','research.css','rich-content.css'] as const;
 const libraryStyles=['gallery.css','library.css'] as const;
 export type ProductionResources={
-  cspSource:string;scriptUri:string;styles:Record<'gallery.css'|'research.css',string>|Record<'gallery.css'|'library.css',string>;nonce?:string;variant?:'research'|'library';
+  cspSource:string;scriptUri:string;styles:Record<'gallery.css'|'research.css'|'rich-content.css',string>|Record<'gallery.css'|'library.css',string>;nonce?:string;variant?:'research'|'library';
 };
 /** Rewrite only the exact production bundle's three static resource references.
  * LocalResourceRoots in the provider additionally fence all ES module/icon
@@ -27,7 +27,7 @@ export function productionWebviewHtml(template:string,resources:ProductionResour
   if(policies.length!==1)throw new Error('Shared production CSP missing');
   const source=resources.cspSource;
   const policy=["default-src 'none'","base-uri 'none'","object-src 'none'","connect-src 'none'","form-action 'none'",
-    "frame-src 'none'","worker-src 'none'",`img-src ${source}`,`font-src ${source}`,
+    "frame-src 'none'","worker-src 'none'",`img-src ${source}${resources.variant==='library'?'':' data:'}`,`font-src ${source}`,
     `style-src ${source} 'unsafe-inline'`,`script-src ${source} 'nonce-${nonce}'`].join('; ');
   let result=template.replace(policies[0][0],'<meta http-equiv="Content-Security-Policy" content="'+escapeAttr(policy)+'">');
   for(const name of styles){const uri=(resources.styles as Partial<Record<string,string>>)[name];if(!uri)throw new Error('Missing local stylesheet');result=result.replace('href="'+name+'"','href="'+escapeAttr(uri)+'"');}

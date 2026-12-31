@@ -18,6 +18,6 @@ if(built.status!==0)process.exit(built.status??1);
 const destination=path.join(here,'dist','webview');
 rmSync(destination,{recursive:true,force:true});
 mkdirSync(destination,{recursive:true});
-for(const name of ['index.html','index.js','research-view.js','contracts.js','coordinator-presentation.js','coordinator-history-presentation.js','artifact-tab-panel.js','artifact-document.js','task-card-details.js','task-card-hover.js','task-card-client.js','gallery.css','research.css','library.html','library-index.js','library-view.js','library-contracts.js','library.css','agent-settings-index.js','agent-settings-view.js','agent-settings-contract.js','agent-settings.css','icons']){
+for(const name of ['index.html','index.js','research-view.js','rich-content.js','contracts.js','coordinator-presentation.js','coordinator-history-presentation.js','artifact-tab-panel.js','artifact-document.js','task-card-details.js','task-card-hover.js','task-card-client.js','gallery.css','research.css','rich-content.css','library.html','library-index.js','library-view.js','library-contracts.js','library.css','agent-settings-index.js','agent-settings-view.js','agent-settings-contract.js','agent-settings.css','icons']){
   cpSync(path.join(shared,'dist',name),path.join(destination,name),{recursive:true});
 }
