@@ -8790,6 +8790,38 @@
     "compact": "Detached",
     "full": "Detached"
   },
+  "study.ref.new-version": {
+    "compact": "New version",
+    "full": "A newer revision of the same item exists"
+  },
+  "study.ref.candidate": {
+    "compact": "Candidate",
+    "full": "Unconfirmed reference candidate"
+  },
+  "study.ref.ambiguous": {
+    "compact": "Ambiguous",
+    "full": "Multiple identity candidates"
+  },
+  "study.ref.deleted": {
+    "compact": "Deleted",
+    "full": "Original item has been deleted"
+  },
+  "study.ref.deleted-candidate": {
+    "compact": "Replacement",
+    "full": "Original item deleted; replacement candidate needs confirmation"
+  },
+  "study.ref.offline": {
+    "compact": "Offline",
+    "full": "Literature library unavailable"
+  },
+  "study.ref.index-unavailable": {
+    "compact": "Index unavailable",
+    "full": "Index unavailable for verification"
+  },
+  "study.ref.unverified": {
+    "compact": "Unverified",
+    "full": "Local reference has not been verified"
+  },
   "study.event.link": {
     "compact": "Linked",
     "full": "Literature linked"

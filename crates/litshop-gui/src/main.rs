@@ -18,6 +18,7 @@ mod mcp_manager_ui;
 mod native_research_review;
 mod research_activity;
 mod research_results_ui;
+mod reference_sync_ui;
 mod media_ui;
 mod native_sync_ui;
 mod coverage_notice;
@@ -770,6 +771,9 @@ impl Workbench {
                 });
                 match done.result {
                     Ok(mut outcome) => {
+                        if outcome.skip_refresh && outcome.index_changed {
+                            crate::reference_sync_ui::library_changed(&self.root);
+                        }
                         if let Some(id) = outcome.selected.take() {
                             self.trash.close();
                             self.close_active_view();
@@ -1961,6 +1965,10 @@ impl Workbench {
         Ok(())
     }
     fn refresh(&mut self) -> Result<()> {
+        // This host entry point follows committed writes and job completions,
+        // not frame rendering. A generation check in the research observer
+        // discards unchanged pulses; don't mask a durable commit on UI error.
+        crate::reference_sync_ui::library_changed(&self.root);
         self.refresh_facets()?;
         self.refresh_stable_org()?;
         if self

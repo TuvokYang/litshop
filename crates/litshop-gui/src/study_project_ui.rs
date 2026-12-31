@@ -135,6 +135,7 @@ pub(super) struct ProjectUi {
     reference_page: usize,
     project_page: usize,
     history_page: usize,
+    reference_sync:crate::reference_sync_ui::ReferenceUi,
     expanded: Option<String>,
     expanded_projects: BTreeSet<PathBuf>,
     graph_project: Option<PathBuf>,
@@ -223,6 +224,16 @@ impl ProjectUi {
     pub(super) fn busy(&self) -> bool {
         self.pending.is_some()
     }
+    pub(super) fn poll_reference_sync(&mut self,library:&Path)->bool {
+        let owner=if self.open&&!self.busy()&&self.form.is_none(){
+            self.current.as_ref().filter(|p|!p.snapshot.references.is_empty()).map(|p|{
+                let ids=p.snapshot.references.iter().skip(self.reference_page*REFERENCES_PAGE)
+                    .take(REFERENCES_PAGE).map(|r|r.id.clone()).collect();
+                crate::reference_sync_ui::Owner::new(&p.root,library,&p.snapshot.id,p.snapshot.generation,ids)
+            })
+        }else{None};
+        self.reference_sync.poll(owner)
+    }
     fn upsert(&mut self, project: OpenProject) {
         let row = ProjectRow {
             root: project.root.clone(),
@@ -254,6 +265,7 @@ impl ProjectUi {
         work: impl FnOnce() -> Result<ProjectReply> + Send + 'static,
     ) -> Result<()> {
         anyhow::ensure!(!self.busy(), i18n::text("study.busy"));
+        self.reference_sync.invalidate();
         self.generation = self
             .generation
             .checked_add(1)
@@ -1638,7 +1650,13 @@ impl AgentWindow {
         let weak = cx.weak_entity();
         let menu_root = root.clone();
         let menu_id = id.clone();
-        let status_label = i18n::compact(status_key(status));
+        let observation=self.project_ui.reference_sync.row(&project.root,&self.library_root,&project.snapshot.id,generation,&reference.id)
+            .filter(|row|row.original_unit_id==citation.unit_id&&row.original_revision==citation.revision);
+        let badge=crate::reference_sync_ui::Badge::for_ref(status,observation);
+        let status_label=i18n::compact(badge.key());
+        let status_tip:SharedString=i18n::text(badge.key()).into();
+        let classification=observation.and_then(|_|self.project_ui.reference_sync.path(
+            &project.root,&self.library_root,&project.snapshot.id,generation,&reference.id));
         let tip: SharedString = approval_visible(&citation.title).into();
         div()
             .min_w_0()
@@ -1677,7 +1695,9 @@ impl AgentWindow {
                             .child(citation_fields(
                                 &format!("current-{}", reference.id),
                                 citation,
-                            )),
+                            ))
+                            .children(classification.map(|value|citation_line(
+                                &format!("current-{}",reference.id),i18n::text("field.collections"),value))),
                     )
                     .child(
                         div()
@@ -1687,8 +1707,10 @@ impl AgentWindow {
                             .py_1()
                             .text_xs()
                             .border_1()
-                            .border_color(rgb(status_color(status)))
-                            .text_color(rgb(status_color(status)))
+                            .border_color(rgb(badge.color()))
+                            .text_color(rgb(badge.color()))
+                            .id(("study-reference-state",index))
+                            .tooltip(move|window,cx|gpui_component::tooltip::Tooltip::new(status_tip.clone()).build(window,cx))
                             .child(status_label),
                     )
                     .child(

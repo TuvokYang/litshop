@@ -1393,6 +1393,7 @@ impl AgentWindow{
             }
         }
         changed|=self.project_ui.poll();
+        changed|=self.project_ui.poll_reference_sync(&self.library_root);
         changed|=self.scheduler_ui.poll();
         changed|=self.poll_effective_work();
         for label in self.scheduler_ui.drain_finished_workspace_sessions(){self.workspace_reviews.deny_session(&label);changed=true;}
