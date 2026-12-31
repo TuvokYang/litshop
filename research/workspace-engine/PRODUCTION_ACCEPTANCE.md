@@ -104,3 +104,31 @@ VersionStore 支持 exact-byte/metadata 相等后的不可变引用共享；持�
 3. 增加持久共享 path/version 与引用索引，做大依赖/百万文件 metadata 压测与真实 storage fault 验收。单机普通目录安全 fallback 应可单独运行。
 4. 保持 MXC 独立，选择无需新增系统驱动的 actual sandbox execution root 先做普通 selected input 固定进程树用例，通过拒绝边界、mmap/后台任务静止、Seal/普通结果分类/崩溃恢复后，再谈小范围 native exec。若实机无法证明不逃逸、不后台继续写，**停止该 backend 的 native reversible lane**，保留已通过 typed 功能选项。
 5. 最后才研究 Linux overlay / 已有 Windows ProjFS 的真正 lazy native namespace、APFS/NTFS 的成本优化。禁止自动安装内核组件、系统级监控或为了快绕过权限。能够证明真实视图完整、持久状态与冲突规则的 backend 才可被提议生产合并；当前所有新增研究仅保存在 feature/reversible-operations。
+
+
+## 8. 生成成果与随后独立修改：保护从何时开始
+
+重新只读核对 Litshop alpha55 集成 e360be4：现有 `crates/litshop-mxc/src/lib.rs::workload_backend_accepted` 对所有后端保持 false；`runtime.rs::capability_probe` 即使旧 offline containment 自检通过也只返回 unavailable；`Runtime::execute` 有独立 admission fence，绝不能通过 WTE 绕开。MXC SDK 固定 1.3.0；产品目前计划使用 `workspace/tmp/run-*` 独立 staged copy，最多 64 个选定输入、单文件 64 MiB、总输入 256 MiB；只允许该 run 目录写入，正式研究/文献库禁止写。结果 DTO 原本仅含 review_id、输出目录、退出类别、stdout/stderr 及截断标志，既没有完整成功文件效果收据，也没有冻结后的 working tree。待真实沙箱解除 hold 以后，仍须独立验收可逆发布，不能把一次退出或目录列表解释为成功撤销。macOS 仍无当前 Native MXC workload lane。无网络、未运行该后端或安装组件。
+
+### 保护边界应由原始命名空间和明确的操作决定
+
+| 先前状态 | 本次实际操作 | 保存规则 |
+|---|---|---|
+| 原来不存在，执行中新建普通结果 | 并非显式 typed create；无可证明的 protected move | 不进入文件历史，只保存普通成果及必要的对话/checkpoint。Undo 不删除。 |
+| 普通结果已经实际存在，但尚未跟踪 | **后来一次独立、明确审查的 typed edit/delete/rename** | 在该次操作才采集已存在原件的 before-image；只在真实净变化且 durable PREPARED 后持有历史，撤销恢复当时的原件，而非撤销其最初生成。 |
+| 原先不存在，但明确的 typed create 或已证明从受保护源移动 | 明确操作／可信原对象身份 | 进入这一操作的 after-image；撤销只保真移除/还原确切对象，不凭同内容判断 rename。 |
+| 前次普通结果与本次操作无关 | 任何其他路径或依赖修改 | 不扫描晋升它，更不因文件扩展名、时间、相同内容、自动清理或 Git 差异而自动归入保护。 |
+| 源实际存在但版本/身份/哈希与确切审查不同，或者目标是没有前像审查的已有普通文件 | 任意写、删除、重命名 | 冲突冻结，不触碰正式文件；须独立复审。已存在未跟踪目标不能冒充“新增”。 |
+| 未跟踪普通文件本次无净变化 | 明确同内容替换且验证原字节/身份不变、没有新的文件动作 | 仅 checkpoint，无基线晋升、无版本、无 generation 增加；真实 metadata/mtime 改动仍须保真。 |
+| 不清楚是哪些文件的 native exec | 仅知道参数、退出码或 watcher | 不推断目录作用范围和历史；只有经真实隔离封存的完整选定既有基线及完整比较才能决定净变化。未知或越界拒绝发布。 |
+| 用户明确要求永久清理已证实 disposable 产物 | 另一个独立、不可逆的专门操作，未来可选 | 不与默认删除/撤销混为一谈、不借清理节省额度删除历史；当前 proof 不提供该新能力。 |
+
+### 共享 journal 的 PreparedExisting 小夹具
+
+不新增第二套日志或独立“文件晋升”事务。C++ research-only `Engine::review_existing` 在相对路径、安全逐层打开的普通文件上观察完整来源对象 stamp + SHA-256。令牌与同一 Engine/generation 绑定且 move-only；`prepare_existing` 消费它，重验当前路径、完整字节 digest、stamp、版本存储捕获和 exact-byte/metadata，按已有 typed view 处理明确的 delete/replace/rename (目的地必须不存在或已跟踪，未审查的既有普通目标拒绝)。内存临时 before-image 使用既有 draft pin；尚无历史引用，未提交或冲突之后只由既有显式安全 GC 回收。相同字节的确切 replace 是 no-op checkpoint，不采集版本。
+
+唯一新 journal frame `PreparedExisting = 10` 仍遵循既有 PREPARED→(COMMITTED / recovery_required)；与其它变更使用相同 receipt、actor、相对路径、base generation、before/after version、原对象 stamp、发布程序和 terminal stage proof。额外存确切此次首次纳入前像的路径及原字节 SHA-256；它必须与每一项未跟踪但真实已存在的 receipt 一一对应。重开历史从原 INIT/终态重建 heads，新 frame 只在 typed operation、非 rebase/exec/reversal、相同 generation、原 ledger 确无该路径、已封存 before-image 哈希匹配时接受。SQLite 使用相同 CAS/transaction、versions index 和 frame payload；不是第二个存储。只有终态修改 heads 和 generation，Undo/Redo 继续沿用上一实际操作 delta。历史 tombstone 后外部重建同名文件不能走该首次纳入路线，需另行明确处理，禁止掩盖旧 lineage。
+
+SHA-256 夹具实现仅为零新增依赖的验证；以标准空文本、abc 和跨 block 向量自检，32 MiB 上限下读取有界私有 FD 数据，核验 source stamp 前后。生产使用已有 Rust SHA-256 并按流读取，不能将该小算法或完整内存读取视为跨平台生产能力。当前排查仅有限普通文件、相对路径、同一受控 writer，无法证明不合作 VS Code/旧句柄新的任意 OS 竞态安全；需要严格平台写隔离/原始身份与 publication 原子能力。新 frame 暂只为显式 typed operation 证明；native exec 若要覆盖以前未跟踪而当前选定的既有文件，须在启动前取得同样 exact reviewed before-image 和 sealed private view witness，由同一事务持有 changed-path 子集，不可从运行后结果推测旧状态，不得在当前 MXC hold 下启用。后来的显式修改不会改变最初 ordinary output 的生成记录。
+
+补充：当前固定 native fixture seal 也在构造后像之前检查所有新名字是否与正式树中未选的既有普通文件碰撞，即使文本完全相同也拒绝，不把它分类成普通“新”输出。后续真实 native 后端必须在发布边界继续验证这些名称的实际缺失证明；若普通成果有独立提前发布，则须核验属于该次审查的真实独立 publication receipt。本次 proof 仍保留原有普通成果独立发布/恢复，不承诺未知进程的全目录读写冲突原子性。

@@ -150,8 +150,9 @@ struct Publication {
     std::vector<PathReceipt> receipts;
     std::optional<RebaseWitness> rebase;
     std::optional<NativeEvidence> native;
+    std::map<Path,AdoptedBefore> adopted={}; // same transaction; never a separate creation/baseline event
 };
-enum class Record : U64 { Init=1, Prepared=2, Committed=3, SimpleEvent=5, PreparedRebase=6, PreparedNative=7, NativeCheckpoint=8, CommittedWithStaging=9 };
+enum class Record : U64 { Init=1, Prepared=2, Committed=3, SimpleEvent=5, PreparedRebase=6, PreparedNative=7, NativeCheckpoint=8, CommittedWithStaging=9, PreparedExisting=10 };
 enum class Fault { None, AfterPrepare, AfterFirstPublish, AfterSecondPublish, AfterAllPublish, AfterCommit, BeforeSqliteCommit };
 enum class JournalKind { Binary, Sqlite };
 class JournalPort {

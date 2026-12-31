@@ -15,6 +15,7 @@ add_test(NAME parallel_reviewed_merge_binary COMMAND wte_fixture --parallel-merg
 add_test(NAME native_file_effects_binary COMMAND wte_fixture --native-effects-binary)
 add_test(NAME native_dependencies_binary COMMAND wte_fixture --native-deps-binary)
 add_test(NAME storage_pressure_binary COMMAND wte_fixture --storage-pressure-binary)
+add_test(NAME existing_output_ops_binary COMMAND wte_fixture --existing-outputs-binary)
 
 # Research-only optional dependency; never downloads or vendors SQLite.
 set(WTE_SQLITE_INCLUDE_DIR "" CACHE PATH "Explicit existing directory containing sqlite3.h")
@@ -32,4 +33,5 @@ if(WTE_SQLITE_INCLUDE_DIR OR WTE_SQLITE_LIBRARY)
   add_test(NAME native_file_effects_sqlite COMMAND wte_fixture --native-effects-sqlite)
   add_test(NAME native_dependencies_sqlite COMMAND wte_fixture --native-deps-sqlite)
   add_test(NAME storage_pressure_sqlite COMMAND wte_fixture --storage-pressure-sqlite)
+  add_test(NAME existing_output_ops_sqlite COMMAND wte_fixture --existing-outputs-sqlite)
 endif()

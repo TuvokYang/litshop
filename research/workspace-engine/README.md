@@ -320,3 +320,10 @@ Version GC 不遍历正式 worktree、.venv、node_modules、普通结果、其�
 | macOS APFS | 无原生编译、执行或驱动测试 | Clang 原生夹具；fclonefileat/fcopyfile、case sensitivity/Unicode、资源叉、ACL/xattr、mtime；隔离与进程树能力另行审查。 |
 
 下一阶段优先共享持久 metadata index/增量版本索引，细化日志 fsync 失败/ENOSPC、终态垃圾识别与可信 lease，独立平台 backend 及真实存储崩溃故障注入；跨进程恢复不得仅凭 view manifest 推定活跃 lease、当前代、权限或事务已提交。当前已验证通过显式路径使用已有锁定 SQLite 头文件/静态库；不重复引入依赖或另造第二套产品事务协议。不先扩展生产执行工具或设计新内核驱动。
+
+
+## 普通生成成果的后续明确修改（独立研究）
+
+最初生成的普通文件不进入 protected 版本；下一次明确的 AI typed 删除、编辑或移动可以对该当前已存在文件建立独立 before-image，而不伪造其历史创建。具体语义及当前 MXC 限制见 [生产候选边界 §8](PRODUCTION_ACCEPTANCE.md#8-生成成果与随后独立修改保护从何时开始)。`--existing-outputs-binary` / `--existing-outputs-sqlite` 用同一 Engine、VersionStore、JournalPort、CAS、Undo/Redo 与恢复代码验证：初次普通生成仅 checkpoint；后续已有文件正式修改才纳入保护；无净变化不新增版本；同内容异 inode/审查后变化、链接和未审查已有 rename 目标拒绝；native seal 对未选既有普通同名文件也拒绝（即使字节相同）；进程在 durable prepare/第一路径发布之后终止可从相同 receipt 恢复，不重新运行程序。普通未相关成果完整保留。没有改变产品、运行 MXC、下载或安装新依赖。
+
+本轮 Linux 普通文件实测：GCC C++20 strict `-O1 -Wall -Wextra -Wpedantic -Werror`，复用既有 SQLite 3.46.0（不下载、不安装）。新增模式在 binary 和 SQLite 均通过 5 个独立 fixture / 7 条 PASS 检查；更新后的 native effects 各 3/3、native dependency 各 6/6；同一变更前的 durable recovery binary 13/13、SQLite 15/15、reviewed merge SQLite 3/3、storage/GC SQLite 5/5。保护中立、普通成果生成不计入历史的断言及 fork fault 均实际执行；没有真实 MXC/Windows/macOS、reflink 命中或断电验收。

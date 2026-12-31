@@ -86,7 +86,7 @@ FrameMeta frame_meta(const Wire& source) {
             static_cast<void>(w.path());index_ref(w,m);static_cast<void>(get_optional_stamp(w));
         }
         m.state="initial";
-    } else if(record==Record::Prepared||record==Record::PreparedRebase||record==Record::PreparedNative) {
+    } else if(record==Record::Prepared||record==Record::PreparedRebase||record==Record::PreparedNative||record==Record::PreparedExisting) {
         m.operation=w.get();m.generation=w.get();static_cast<void>(w.get());
         m.actor=w.str();m.action=w.str();m.reversal=w.get();m.at=w.get();m.state="prepared";
         auto count=w.get();require(count>0&&count<=4096,"receipt index bound");
@@ -102,6 +102,10 @@ FrameMeta frame_meta(const Wire& source) {
             }
         }
         if(record==Record::PreparedNative)static_cast<void>(get_native(w));
+        if(record==Record::PreparedExisting){
+            auto n=w.get();require(n>0&&n<=count,"existing before-image index bound");
+            for(U64 i=0;i<n;++i){static_cast<void>(w.path());require(hash_shape(w.str()),"invalid existing before-image hash");}
+        }
     } else if(record==Record::Committed||record==Record::CommittedWithStaging) {
         m.operation=w.get();m.generation=w.get();m.at=w.get();m.state="committed";
         auto count=w.get();require(count>0&&count<=4096,"terminal index bound");
@@ -129,6 +133,7 @@ struct SqlState {
         case Record::Prepared:
         case Record::PreparedRebase:
         case Record::PreparedNative:
+        case Record::PreparedExisting:
             require(seq>0&&!pending&&m.operation>last&&m.generation==generation,"sqlite prepared CAS mismatch");
             n.pending=n.last=m.operation;break;
         case Record::Committed:

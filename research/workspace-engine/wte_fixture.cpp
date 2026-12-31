@@ -2,6 +2,7 @@
 // external path, driver, network endpoint, or credential. See README.md.
 #include <algorithm>
 #include <array>
+#include <bit>
 #include <cerrno>
 #include <chrono>
 #include <charconv>
@@ -505,6 +506,55 @@ public:
         return fs::verified_copy(primitive_,src,LinuxCopyPrimitive::Target{root,target},force_copy_,stats);
     }
 };
+// Standard SHA-256 for the isolated byte-proof fixture. Production should use
+// its maintained crypto provider; the test uses a bounded existing FD only.
+std::string sha256_bytes(std::string_view input) {
+    constexpr std::array<std::uint32_t,64> k{
+        0x428a2f98,0x71374491,0xb5c0fbcf,0xe9b5dba5,0x3956c25b,0x59f111f1,0x923f82a4,0xab1c5ed5,
+        0xd807aa98,0x12835b01,0x243185be,0x550c7dc3,0x72be5d74,0x80deb1fe,0x9bdc06a7,0xc19bf174,
+        0xe49b69c1,0xefbe4786,0x0fc19dc6,0x240ca1cc,0x2de92c6f,0x4a7484aa,0x5cb0a9dc,0x76f988da,
+        0x983e5152,0xa831c66d,0xb00327c8,0xbf597fc7,0xc6e00bf3,0xd5a79147,0x06ca6351,0x14292967,
+        0x27b70a85,0x2e1b2138,0x4d2c6dfc,0x53380d13,0x650a7354,0x766a0abb,0x81c2c92e,0x92722c85,
+        0xa2bfe8a1,0xa81a664b,0xc24b8b70,0xc76c51a3,0xd192e819,0xd6990624,0xf40e3585,0x106aa070,
+        0x19a4c116,0x1e376c08,0x2748774c,0x34b0bcb5,0x391c0cb3,0x4ed8aa4a,0x5b9cca4f,0x682e6ff3,
+        0x748f82ee,0x78a5636f,0x84c87814,0x8cc70208,0x90befffa,0xa4506ceb,0xbef9a3f7,0xc67178f2};
+    std::array<std::uint32_t,8> h{0x6a09e667,0xbb67ae85,0x3c6ef372,0xa54ff53a,0x510e527f,0x9b05688c,0x1f83d9ab,0x5be0cd19};
+    require(input.size()<=FILE_LIMIT,"hash input bound");
+    const auto bits=static_cast<U64>(input.size())*8;
+    const auto blocks=(input.size()+9+63)/64;
+    auto byte=[&](std::size_t i)->std::uint32_t{
+        if(i<input.size())return static_cast<unsigned char>(input[i]);
+        if(i==input.size())return 0x80;
+        if(i>=blocks*64-8)return (bits>>((blocks*64-1-i)*8))&255;
+        return 0;
+    };
+    for(std::size_t block=0;block<blocks;++block){
+        std::array<std::uint32_t,64> w{};
+        for(std::size_t i=0;i<16;++i){const auto off=block*64+i*4;
+            w[i]=(byte(off)<<24)|(byte(off+1)<<16)|(byte(off+2)<<8)|byte(off+3);}
+        for(std::size_t i=16;i<64;++i){auto a=w[i-15],b=w[i-2];
+            w[i]=w[i-16]+(std::rotr(a,7)^std::rotr(a,18)^(a>>3))+w[i-7]+(std::rotr(b,17)^std::rotr(b,19)^(b>>10));}
+        auto a=h[0],b=h[1],c=h[2],d=h[3],e=h[4],f=h[5],g=h[6],z=h[7];
+        for(std::size_t i=0;i<64;++i){
+            auto t1=z+(std::rotr(e,6)^std::rotr(e,11)^std::rotr(e,25))+((e&f)^(~e&g))+k[i]+w[i];
+            auto t2=(std::rotr(a,2)^std::rotr(a,13)^std::rotr(a,22))+((a&b)^(a&c)^(b&c));
+            z=g;g=f;f=e;e=d+t1;d=c;c=b;b=a;a=t1+t2;
+        }
+        h[0]+=a;h[1]+=b;h[2]+=c;h[3]+=d;h[4]+=e;h[5]+=f;h[6]+=g;h[7]+=z;
+    }
+    constexpr char hex[]="0123456789abcdef";std::string out;out.reserve(64);
+    for(auto n:h)for(int shift=28;shift>=0;shift-=4)out.push_back(hex[(n>>shift)&15]);
+    return out;
+}
+std::string sha256_fd(const Fd& source){
+    auto before=stamp(source);auto size=metadata(source).size;
+    require(size<=FILE_LIMIT,"hash FD bound");std::string bytes(static_cast<std::size_t>(size),'\0');
+    require(read_at(source,bytes.data(),bytes.size(),0)==bytes.size()&&stamp(source)==before,"hash source changed");
+    auto digest=sha256_bytes(bytes);require(stamp(source)==before,"hash source drift");return digest;
+}
+bool hash_shape(std::string_view hash){
+    return hash.size()==64&&std::all_of(hash.begin(),hash.end(),[](char c){return (c>='0'&&c<='9')||(c>='a'&&c<='f');});
+}
 using VersionId = U64;
 using VersionRef = std::optional<VersionId>;
 struct Version { Metadata metadata; Stamp sealed; };
@@ -680,6 +730,24 @@ struct Head {
     bool operator==(const Head&)const=default;
 };
 struct RebaseWitness { U64 original_base{};std::map<Path,Head> dependencies; };
+struct AdoptedBefore {Head head;std::string sha256;};
+class Engine;
+class ExistingReview {
+    friend class Engine;
+    const Engine* owner;
+    U64 base;
+    Path path;
+    Stamp expected;
+    std::string sha256;
+    ExistingReview(const Engine* o,U64 g,Path p,Stamp s,std::string digest):
+        owner(o),base(g),path(std::move(p)),expected(s),sha256(std::move(digest)){}
+public:
+    ExistingReview(const ExistingReview&)=delete;
+    ExistingReview& operator=(const ExistingReview&)=delete;
+    ExistingReview(ExistingReview&& o)noexcept:
+        owner(std::exchange(o.owner,nullptr)),base(o.base),path(std::move(o.path)),expected(o.expected),sha256(std::move(o.sha256)){}
+};
+enum class ExistingAction {Delete,Replace,Rename};
 struct Delta { Path path; VersionRef before, after; };
 enum class Intent { Typed, ExecNet };
 // The view exposes typed logical operations, NOT ordinary filesystem paths.
@@ -852,6 +920,7 @@ struct Pending {
     std::vector<Delta> changes;
     std::optional<NativeEvidence> native=std::nullopt;
     std::shared_ptr<DraftHold> drafts={};
+    std::map<Path,AdoptedBefore> adopted={}; // explicit later mutation only, never an ordinary creation
 };
 struct Operation {
     U64 id;
@@ -989,9 +1058,21 @@ class Engine {
         }
         memory_event(id,generation_,actor,action,state,reversal_of,at,std::nullopt,std::move(native));
     }
-    bool validate(const std::vector<Delta>& changes) const {
-        return std::all_of(changes.begin(), changes.end(),
-            [&](const Delta& d) { return still(d.path, d.before); });
+    bool validate(const std::vector<Delta>& changes,const std::map<Path,AdoptedBefore>& adopted={}) const {
+        try{
+            std::set<Path> checked_adoptions;
+            for(const auto& d:changes){
+                auto it=adopted.find(d.path);
+                if(it==adopted.end()){if(!still(d.path,d.before))return false;continue;}
+                const auto& proof=it->second;
+                auto live=live_.open(d.path);
+                if(heads_.contains(d.path)||!d.before||d.before!=proof.head.version||!proof.head.live||!live
+                    ||stamp(*live)!=*proof.head.live||!hash_shape(proof.sha256)||!versions_.equal(d.before,live)
+                    ||sha256_fd(*live)!=proof.sha256||sha256_fd(versions_.open_verified(*d.before))!=proof.sha256
+                    ||stamp(*live)!=*proof.head.live||!checked_adoptions.insert(d.path).second)return false;
+            }
+            return checked_adoptions.size()==adopted.size();
+        }catch(const std::exception&){return false;}
     }
     Path stage_name(const Path& path) {
         Path candidate;
@@ -1009,7 +1090,7 @@ class Engine {
         if(p.rebase)for(const auto& [path,head]:p.rebase->dependencies){static_cast<void>(path);versions_.retain(head.version);}
         auto at=now_ms();
         if(journal_) {
-            Wire w; w.put(static_cast<U64>(p.rebase?Record::PreparedRebase:p.native?Record::PreparedNative:Record::Prepared)); w.put(p.operation); w.put(p.base);
+            Wire w; w.put(static_cast<U64>(p.rebase?Record::PreparedRebase:p.native?Record::PreparedNative:!p.adopted.empty()?Record::PreparedExisting:Record::Prepared)); w.put(p.operation); w.put(p.base);
             w.put(static_cast<U64>(p.intent)); w.str(p.actor); w.str(p.action);
             w.put(p.reversal_of.value_or(0)); w.put(at); w.put(p.receipts.size());
             for(const auto& r:p.receipts) {
@@ -1023,6 +1104,9 @@ class Engine {
                 }
             }
             if(p.native)put_native(w,*p.native);
+            if(!p.adopted.empty()){
+                w.put(p.adopted.size());for(const auto& [path,proof]:p.adopted){w.str(path);w.str(proof.sha256);}
+            }
             journal_->append(std::move(w));
         }
         memory_event(p.operation,p.base,p.actor,p.action,"prepared",p.reversal_of,at,original_base_of(p),p.native);
@@ -1158,8 +1242,10 @@ class Engine {
     }
     bool apply(U64 id, const std::vector<Delta>& changes, std::string_view actor, std::string_view action,
                Intent intent, std::optional<U64> reversal_of = std::nullopt,
-               std::optional<RebaseWitness> rebase=std::nullopt,std::optional<NativeEvidence> native=std::nullopt) {
-        if (recovery_required_ || !validate(changes) || (rebase&&!rebase_checks(*rebase)) || (native&&!native_heads_current())) { event(id, actor, action, "conflict", reversal_of); return false; }
+               std::optional<RebaseWitness> rebase=std::nullopt,std::optional<NativeEvidence> native=std::nullopt,
+               std::map<Path,AdoptedBefore> adopted={}) {
+        require(adopted.empty()||(intent==Intent::Typed&&action=="operation"&&!reversal_of&&!rebase&&!native),"existing baseline only for explicit typed operation");
+        if (recovery_required_ || !validate(changes,adopted) || (rebase&&!rebase_checks(*rebase)) || (native&&!native_heads_current())) { event(id, actor, action, "conflict", reversal_of); return false; }
         if(native) {
             require(intent==Intent::ExecNet&&action=="operation"&&!rebase&&!reversal_of,"native evidence attached to wrong action");
             verify_native_evidence(*native,changes);require(native_scope_current(*native),"native selected scope does not bind current heads");
@@ -1172,7 +1258,7 @@ class Engine {
         }
         try{versions_.check_stage(stage_root(),staged_bytes);}
         catch(const StorageDenied&){event(id,actor,action,"storage_blocked",reversal_of);return false;}
-        Publication p{id,generation_,intent,std::string(actor),std::string(action),reversal_of,{},std::move(rebase),std::move(native)};
+        Publication p{id,generation_,intent,std::string(actor),std::string(action),reversal_of,{},std::move(rebase),std::move(native),std::move(adopted)};
         auto discard=[&] {
             for(const auto& r:p.receipts) if(r.delta.after) {
                 auto f=stage_root().open(r.staging);
@@ -1184,6 +1270,8 @@ class Engine {
                 auto temporary=stage_name(d.path);
                 auto before_stamp=current(d.path);
                 require(d.before.has_value()==before_stamp.has_value(),"before image disappeared");
+                if(auto proof=p.adopted.find(d.path);proof!=p.adopted.end())
+                    require(before_stamp==proof->second.head.live,"reviewed existing source stamp changed");
                 if(d.after) {
                     versions_.materialize(*d.after,stage_root(),temporary);
                     auto f=stage_root().open(temporary);
@@ -1194,7 +1282,7 @@ class Engine {
                     p.receipts.push_back({d,before_stamp,temporary,*before_stamp});
                 }
             }
-            if(!validate(changes)||(p.rebase&&!rebase_checks(*p.rebase))||(p.native&&!native_heads_current())) { discard(); event(id,actor,action,"conflict",reversal_of);return false; }
+            if(!validate(changes,p.adopted)||(p.rebase&&!rebase_checks(*p.rebase))||(p.native&&!native_heads_current())) { discard(); event(id,actor,action,"conflict",reversal_of);return false; }
         } catch(...) {
             discard(); event(id,actor,action,"prepare_failed",reversal_of); throw;
         }
@@ -1234,7 +1322,7 @@ class Engine {
                     require(id && live && heads_.emplace(path,Head{id,live}).second,"invalid initial head");
                 }
                 initialized=true;
-            } else if(record==Record::Prepared||record==Record::PreparedRebase||record==Record::PreparedNative) {
+            } else if(record==Record::Prepared||record==Record::PreparedRebase||record==Record::PreparedNative||record==Record::PreparedExisting) {
                 require(!prepared_,"overlapping publication intents");
                 Publication p{};p.operation=w.get();p.base=w.get();auto mode=w.get();
                 require(mode<=static_cast<U64>(Intent::ExecNet),"invalid journal intent");
@@ -1242,14 +1330,16 @@ class Engine {
                 auto at=w.get(),count=w.get();
                 require(p.operation>next_operation_ && p.base==generation_ && count>0 && count<=4096,
                         "invalid prepared generation/sequence");
-                std::set<Path> paths, stages;
+                std::set<Path> paths, stages;std::map<Path,Head> newly_reviewed;
                 for(U64 i=0;i<count;++i) {
                     auto path=w.path();auto before=get_ref(w,versions_),after=get_ref(w,versions_);
                     auto before_stamp=get_optional_stamp(w);auto stage=w.path();auto move_stamp=get_stamp(w);
                     auto known=heads_.contains(path)?heads_.at(path):Head{};
+                    const bool adopt=record==Record::PreparedExisting&&!heads_.contains(path)&&before&&before_stamp;
+                    if(adopt)newly_reviewed.emplace(path,Head{before,before_stamp,p.base});
                     require(paths.insert(path).second && stages.insert(stage).second
                             && stage.starts_with("stage-") && stage.find('/')==Path::npos
-                            && before==known.version && before_stamp==known.live && before!=after,
+                            && (adopt||(before==known.version&&before_stamp==known.live))&&before!=after,
                             "prepared identity mismatch");
                     U64 number{};auto suffix=std::string_view(stage).substr(6);
                     auto parsed=std::from_chars(suffix.data(),suffix.data()+suffix.size(),number);
@@ -1275,6 +1365,15 @@ class Engine {
                     require(p.intent==Intent::ExecNet&&p.action=="operation"&&!p.reversal_of,"native journal action");
                     p.native=get_native(w);verify_native_evidence(*p.native,deltas(p));
                     require(native_scope_current(*p.native),"native scope replay mismatch");
+                }
+                if(record==Record::PreparedExisting){
+                    require(p.intent==Intent::Typed&&p.action=="operation"&&!p.reversal_of&&!p.native&&!p.rebase&&!newly_reviewed.empty(),
+                        "invalid existing baseline scope");
+                    auto count=w.get();require(count==newly_reviewed.size(),"existing baseline receipt count");
+                    for(U64 i=0;i<count;++i){auto path=w.path();auto digest=w.str();auto it=newly_reviewed.find(path);
+                        require(it!=newly_reviewed.end()&&hash_shape(digest)&&it->second.version
+                            &&sha256_fd(versions_.open_verified(*it->second.version))==digest
+                            &&p.adopted.emplace(path,AdoptedBefore{it->second,digest}).second,"existing before-image proof mismatch");}
                 }
                 if(p.action=="operation") require(!p.reversal_of,"unexpected reversal");
                 else {
@@ -1557,6 +1656,46 @@ private:
         return result;
     }
 public:
+    ExistingReview review_existing(const Path& path) const {
+        require(!recovery_required_&&!heads_.contains(path),"existing path is already tracked or recovery required");
+        auto f=live_.open(path);require(f.has_value(),"explicit existing target missing");
+        auto expected=stamp(*f);auto digest=sha256_fd(*f);
+        require(stamp(*f)==expected&&current(path)==expected,"existing review identity changed");
+        return ExistingReview(this,generation_,path,expected,std::move(digest));
+    }
+    Pending prepare_existing(ExistingReview&& review,ExistingAction action,std::string_view data={},const Path& destination={}) {
+        auto owner=std::exchange(review.owner,nullptr);
+        require(owner==this&&review.base==generation_&&!recovery_required_&&!heads_.contains(review.path)&&hash_shape(review.sha256),"invalid/stale explicit existing review");
+        auto f=live_.open(review.path);require(f&&stamp(*f)==review.expected&&sha256_fd(*f)==review.sha256
+            &&current(review.path)==review.expected,"reviewed existing source changed");
+        require(action!=ExistingAction::Replace||data.size()<=FILE_LIMIT,"replacement exceeds fixture bound");
+        if(action==ExistingAction::Replace&&metadata(*f).size==data.size()&&sha256_bytes(data)==review.sha256){
+            std::string before(data.size(),'\0');require(read_at(*f,before.data(),before.size(),0)==before.size()
+                &&before==data&&current(review.path)==review.expected,"no-op exact source changed");
+            return Pending{generation_,Intent::Typed,{}}; // no snapshots, no file effects
+        }
+        if(action==ExistingAction::Rename){
+            require(review.path!=destination&&!destination.empty(),"invalid existing rename destination");
+            // An untracked occupied destination requires its own explicit
+            // reviewed before-image. This fixture does not guess/adopt it.
+            require(heads_.contains(destination)||!live_.open(destination),"rename destination needs separate existing review");
+        }
+        auto view=begin(Intent::Typed);
+        auto before=versions_.capture(*f);auto held=versions_.hold();held->add(before);
+        require(stamp(*f)==review.expected&&current(review.path)==review.expected&&sha256_fd(versions_.open_verified(before))==review.sha256
+            &&versions_.equal(before,f),"existing source changed during capture");
+        Head witness{before,review.expected,generation_};
+        view.expected.emplace(review.path,witness); // private draft baseline only
+        switch(action){
+            case ExistingAction::Delete:view.erase(review.path);break;
+            case ExistingAction::Replace:view.replace(review.path,data);break;
+            case ExistingAction::Rename:view.rename(review.path,destination);break;
+        }
+        auto pending=build_pending(view,{},generation_);
+        require(!pending.changes.empty()&&pending.drafts,"explicit mutation yielded no ordinary file effect");
+        pending.drafts->add(before);pending.adopted.emplace(review.path,AdoptedBefore{witness,review.sha256});
+        return pending;
+    }
     Pending seal(View& view,const std::vector<Path>& explicit_creates={}) {
         return build_pending(view,explicit_creates,view.base);
     }
@@ -1605,10 +1744,11 @@ public:
         if (p.base != generation_ || recovery_required_) { event(id, actor, "operation", "conflict"); return std::nullopt; }
         if(p.native&&(!native_heads_current()||!native_scope_current(*p.native))){event(id,actor,"operation","conflict");return std::nullopt;}
         if (p.changes.empty()) {
+            require(p.adopted.empty(),"no-op may not adopt a baseline");
             if(p.native){require(p.intent==Intent::ExecNet,"invalid native checkpoint");verify_native_evidence(*p.native,{});}
             event(id, actor, "checkpoint", "conversation_only",std::nullopt,std::move(p.native)); return std::nullopt;
         }
-        if (!apply(id, p.changes, actor, "operation",p.intent,std::nullopt,std::nullopt,std::move(p.native))) return std::nullopt;
+        if (!apply(id, p.changes, actor, "operation",p.intent,std::nullopt,std::nullopt,std::move(p.native),std::move(p.adopted))) return std::nullopt;
         return id;
     }
     bool undo(U64 original, std::string_view actor) {
@@ -1682,6 +1822,11 @@ public:
             auto it=view.expected.find(path);
             require(it==view.expected.end()||!it->second.version||stage.pins_.contains(path),
                 "native child wrote unselected existing protected input");
+            // A currently occupied ordinary output path is also an existing
+            // file, not a new generated name. No selected before-image means
+            // the entire native seal is incomplete, even with equal bytes.
+            if(!stage.pins_.contains(path))
+                require(!live_.open(path),"native new path collides with an unreviewed existing file");
         }
         for(const auto& [path,pin]:stage.pins_) {
             static_cast<void>(pin);const auto& head=view.expected.at(path);
@@ -2091,6 +2236,127 @@ void run_storage_pressure(JournalKind kind){
     stage_gc_crash_case(kind,Fault::AfterCommit,true);
     stage_gc_crash_case(kind,Fault::AfterFirstPublish,false);
     gc_journal_drift_case(kind);
+}
+// Ordinary outputs are not protected on creation. A subsequent explicit
+// tool mutation may obtain an exact before-image in its own operation.
+void existing_output_case(JournalKind kind){
+    require(sha256_bytes("")=="e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855"&&
+        sha256_bytes("abc")=="ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"&&
+        sha256_bytes(std::string(1000,'a'))=="41edece42d63e8d9bf515a9ba6932e1c20cbc9f5a5d134645adb5db1b9737ea3",
+        "SHA-256 fixture vectors differ");
+    Fixture fixture;auto root=fixture.get();auto live=root.child("live");
+    static_cast<void>(root.child("views"));static_cast<void>(root.child("versions"));static_cast<void>(root.child("journal-storage"));
+    write_new(live,"input.txt","original input");Copier copy(true);U64 deletion{};
+    Metadata original{};U64 final_generation{};
+    {
+        Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,
+            {"input.txt"},root.reopen_child("journal-storage"),false,kind);
+        auto outputs=e.begin(Intent::ExecNet);
+        outputs.create("result.txt","generated result");outputs.create("comparison.txt","other result");
+        outputs.create("move.txt","renamed result");outputs.create("untouched.txt","ordinary unrelated");
+        for(const auto& path:{"result.txt","comparison.txt","move.txt","untouched.txt"})e.ordinary_output(outputs,path);
+        require(!e.commit(e.seal(outputs),"generator")&&e.generation()==0&&e.version_count()==1
+            &&e.events().back().state=="conversation_only","ordinary initial output recorded as history");
+        original=metadata(*live.open("result.txt"));
+        auto reviewed=e.review_existing("result.txt");
+        auto pending=e.prepare_existing(std::move(reviewed),ExistingAction::Delete);
+        require(e.generation()==0&&e.storage_stats().retained_versions==1&&e.storage_stats().pinned_drafts==1
+            &&pending.adopted.size()==1&&pending.changes.size()==1&&live.open("result.txt"),"before-image admitted as standalone history");
+        bool denied=false;try{static_cast<void>(e.prepare_existing(std::move(reviewed),ExistingAction::Delete));}catch(const std::exception&){denied=true;}
+        require(denied,"existing source review replayed");
+        deletion=e.commit(std::move(pending),"explicit-delete").value();
+        require(!live.open("result.txt")&&e.storage_stats().retained_versions==2&&e.generation()==1,"explicit later deletion not protected");
+        require(e.undo(deletion,"undo")&&read_text(live,"result.txt")=="generated result"&&metadata(*live.open("result.txt"))==original,
+            "undo later deletion lost original output bytes/metadata");
+        require(e.redo(deletion,"redo")&&!live.open("result.txt"),"redo later deletion failed");
+        std::cout<<"PASS ordinary creations unversioned; explicit later deletion retained exact before-image and undo/redo\n";
+        auto n=e.version_count();auto g=e.generation();
+        auto no_op=e.prepare_existing(e.review_existing("comparison.txt"),ExistingAction::Replace,"other result");
+        require(no_op.changes.empty()&&no_op.adopted.empty()&&e.version_count()==n&&!e.commit(std::move(no_op),"no-op")
+            &&e.generation()==g&&e.version_count()==n,"no-op enrolled ordinary output in history");
+        auto edited=e.commit(e.prepare_existing(e.review_existing("comparison.txt"),ExistingAction::Replace,"updated result"),"explicit-edit").value();
+        require(read_text(live,"comparison.txt")=="updated result"&&e.undo(edited,"undo")&&read_text(live,"comparison.txt")=="other result"
+            &&e.redo(edited,"redo")&&read_text(live,"comparison.txt")=="updated result","existing edit/reversal mismatch");
+        denied=false;try{static_cast<void>(e.prepare_existing(e.review_existing("move.txt"),ExistingAction::Rename,{},"untouched.txt"));}catch(const std::exception&){denied=true;}
+        require(denied&&read_text(live,"untouched.txt")=="ordinary unrelated","unreviewed occupied target overwritten");
+        auto moved=e.commit(e.prepare_existing(e.review_existing("move.txt"),ExistingAction::Rename,{},"moved.txt"),"explicit-rename").value();
+        require(!live.open("move.txt")&&read_text(live,"moved.txt")=="renamed result"
+            &&e.undo(moved,"undo")&&!live.open("moved.txt")&&read_text(live,"move.txt")=="renamed result"
+            &&e.redo(moved,"redo")&&!live.open("move.txt")&&read_text(live,"moved.txt")=="renamed result","existing rename lineage mismatch");
+        require(read_text(live,"untouched.txt")=="ordinary unrelated","unrelated ordinary output changed");
+        final_generation=e.generation();
+        std::cout<<"PASS no-op no history, explicit edit/rename reversible, unreviewed existing destination refused\n";
+    }
+    Engine reopened(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,
+        {},root.reopen_child("journal-storage"),true,kind);
+    require(reopened.generation()==final_generation&&reopened.storage_stats().retained_versions==5
+        &&!live.open("result.txt")&&read_text(live,"comparison.txt")=="updated result"
+        &&read_text(live,"moved.txt")=="renamed result"&&read_text(live,"untouched.txt")=="ordinary unrelated",
+        "existing protection replay did not preserve exact operation state");
+    require(reopened.undo(deletion,"later undo")&&metadata(*live.open("result.txt"))==original
+        &&read_text(live,"result.txt")=="generated result","reopened typed undo over unrelated committed writes failed");
+    std::cout<<"PASS journal reopen preserves later-existing receipt and independent ordinary files\n";
+}
+void existing_conflict_case(JournalKind kind){
+    Fixture fixture;auto root=fixture.get();auto live=root.child("live");
+    static_cast<void>(root.child("views"));static_cast<void>(root.child("versions"));static_cast<void>(root.child("journal-storage"));
+    write_new(live,"input.txt","input");write_new(live,"result.txt","old generated");Copier copy(true);
+    Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,
+        {"input.txt"},root.reopen_child("journal-storage"),false,kind);
+    auto review=e.review_existing("result.txt");auto old=metadata(*live.open("result.txt"));
+    // Same bytes and mtime in a different inode must not replay the owner review.
+    write_new(live,"competing.txt","old generated");auto f=live.open("competing.txt",true);apply_metadata(*f,old);checked(::fsync(f->get()),"fixture competitor fsync");f.reset();
+    live.rename_file("competing.txt","result.txt");
+    bool denied=false;try{static_cast<void>(e.prepare_existing(std::move(review),ExistingAction::Delete));}catch(const std::exception&){denied=true;}
+    require(denied&&e.version_count()==1&&read_text(live,"result.txt")=="old generated","source identity ABA accepted");
+    auto pending=e.prepare_existing(e.review_existing("result.txt"),ExistingAction::Delete);
+    overwrite(live,"result.txt","competing writer");
+    require(!e.commit(std::move(pending),"stale-delete")&&e.generation()==0&&read_text(live,"result.txt")=="competing writer"
+        &&e.storage_stats().retained_versions==1,"competing writer overwritten or baseline retained");
+    auto gc=e.collect_unreferenced();require(gc.draft_files==1&&e.version_count()==1,"conflict draft was not separately collectable");
+    live.fixture_symlink("link.txt","result.txt");
+    denied=false;try{static_cast<void>(e.review_existing("link.txt"));}catch(const std::exception&){denied=true;}
+    require(denied&&e.generation()==0&&read_text(live,"result.txt")=="competing writer","unsafe linked existing target admitted");
+    std::cout<<"PASS existing source stamp ABA, post-review drift, linked path denied; only abandoned draft collected\n";
+}
+void existing_crash_case(JournalKind kind,Fault point){
+    Fixture fixture;auto root=fixture.get();auto live=root.child("live");
+    static_cast<void>(root.child("views"));static_cast<void>(root.child("versions"));static_cast<void>(root.child("journal-storage"));
+    write_new(live,"input.txt","input");write_new(live,"result.txt","prior generated artifact");write_new(live,"other.txt","unrelated ordinary");
+    Copier copy(true);auto original=metadata(*live.open("result.txt"));
+    {Engine init(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,
+        {"input.txt"},root.reopen_child("journal-storage"),false,kind);}
+    auto child=::fork();if(child<0)sysfail("existing crash child");
+    if(child==0){try{
+        Copier child_copy(true);Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),child_copy,
+            {},root.reopen_child("journal-storage"),true,kind);
+        e.fixture_fault(point);auto pending=e.prepare_existing(e.review_existing("result.txt"),ExistingAction::Delete);
+        static_cast<void>(e.commit(std::move(pending),"fault"));::_exit(76);
+    }catch(...){::_exit(81);}}
+    int status{};while(::waitpid(child,&status,0)<0){if(errno!=EINTR)sysfail("wait existing crash child");}
+    require(WIFEXITED(status)&&WEXITSTATUS(status)==77,"fault injection did not reach existing durable boundary");
+    Engine reopened(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,
+        {},root.reopen_child("journal-storage"),true,kind);
+    require(reopened.needs_recovery()&&reopened.recover_pending()&&reopened.generation()==1&&!live.open("result.txt")&&
+        reopened.undo(1,"undo-recovered")&&read_text(live,"result.txt")=="prior generated artifact"&&metadata(*live.open("result.txt"))==original
+        &&read_text(live,"other.txt")=="unrelated ordinary","existing crash recovery replay or reversal differed");
+    std::cout<<"PASS existing before-image survives process fault and recovery without rerunning producer\n";
+}
+void native_unreviewed_ordinary_collision(JournalKind kind){
+    Fixture fixture;auto root=fixture.get();auto live=root.child("live");
+    static_cast<void>(root.child("views"));static_cast<void>(root.child("versions"));static_cast<void>(root.child("journal-storage"));
+    write_new(live,"input.txt","known");write_new(live,"only-output.txt","ordinary-only");
+    Copier copy(true);Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,
+        {"input.txt"},root.reopen_child("journal-storage"),false,kind);
+    auto native=e.fixture_begin_native();native.start(NativeCase::OutputsOnly);require(native.wait(),"native fixture failed");
+    bool denied=false;try{static_cast<void>(e.fixture_seal_native(native));}catch(const std::exception&){denied=true;}
+    require(denied&&e.generation()==0&&e.version_count()==1&&read_text(live,"only-output.txt")=="ordinary-only"
+        &&read_text(live,"input.txt")=="known","unreviewed existing ordinary output treated as new");
+    std::cout<<"PASS native seal refused preexisting unselected ordinary name, even identical bytes\n";
+}
+void run_existing_outputs(JournalKind kind){
+    existing_output_case(kind);existing_conflict_case(kind);existing_crash_case(kind,Fault::AfterPrepare);
+    existing_crash_case(kind,Fault::AfterFirstPublish);native_unreviewed_ordinary_collision(kind);
 }
 void native_effect_case(JournalKind kind) {
     Fixture fixture;auto root=fixture.get();auto live=root.child("live");
@@ -3012,6 +3278,14 @@ int main(int argc, char** argv) {
     try {
         // No path, process, script or network arguments are accepted. Only a
         // deterministic test mode for the copy fallback can be selected.
+        if(argc==2 && std::string_view(argv[1])=="--existing-outputs-binary"){run_existing_outputs(JournalKind::Binary);return 0;}
+        if(argc==2 && std::string_view(argv[1])=="--existing-outputs-sqlite"){
+#ifdef WTE_WITH_SQLITE
+            run_existing_outputs(JournalKind::Sqlite);return 0;
+#else
+            std::cerr<<"SQLite not compiled\n";return 2;
+#endif
+        }
         if(argc==2 && std::string_view(argv[1])=="--storage-pressure-binary"){run_storage_pressure(JournalKind::Binary);return 0;}
         if(argc==2 && std::string_view(argv[1])=="--storage-pressure-sqlite"){
 #ifdef WTE_WITH_SQLITE
@@ -3062,7 +3336,7 @@ int main(int argc, char** argv) {
             run(std::string_view(argv[1])=="--small-force-copy",true);return 0;
         }
         if (argc > 2 || (argc == 2 && std::string_view(argv[1]) != "--force-copy")) {
-            std::cerr << "usage: wte_fixture [--force-copy|--small|--small-force-copy|--recovery-only|--recovery-sqlite|--fs-capability-only|--parallel-merge-binary|--parallel-merge-sqlite|--native-effects-binary|--native-effects-sqlite|--native-deps-binary|--native-deps-sqlite|--storage-pressure-binary|--storage-pressure-sqlite]\n"; return 2;
+            std::cerr << "usage: wte_fixture [--force-copy|--small|--small-force-copy|--recovery-only|--recovery-sqlite|--fs-capability-only|--parallel-merge-binary|--parallel-merge-sqlite|--native-effects-binary|--native-effects-sqlite|--native-deps-binary|--native-deps-sqlite|--storage-pressure-binary|--storage-pressure-sqlite|--existing-outputs-binary|--existing-outputs-sqlite]\n"; return 2;
         }
         run(argc == 2);
         return 0;
