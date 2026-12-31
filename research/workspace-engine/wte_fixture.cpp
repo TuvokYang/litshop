@@ -696,6 +696,13 @@ struct Head {
 };
 struct RebaseWitness { U64 original_base{};std::map<Path,Head> dependencies; };
 struct AdoptedBefore {Head head;std::string sha256;};
+// An exact typed replacement found bytes already equal. Existing file
+// identity remains a prerequisite until the no-file-effect observation is
+// recorded; an ordinary untracked file is not adopted into version history.
+struct NoEffectWitness {
+    Path path;Head before;std::string sha256;
+    bool operator==(const NoEffectWitness&)const=default;
+};
 class Engine;
 class ExistingReview {
     friend class Engine;
@@ -886,6 +893,7 @@ struct Pending {
     std::optional<NativeEvidence> native=std::nullopt;
     std::shared_ptr<DraftHold> drafts={};
     std::map<Path,AdoptedBefore> adopted={}; // explicit later mutation only, never an ordinary creation
+    std::optional<NoEffectWitness> no_effect=std::nullopt;
 };
 struct Operation {
     U64 id;
@@ -1143,11 +1151,29 @@ class Engine {
         for(const auto& path:host_selected_paths(*host))if(!publishing.contains(path)&&!stamp_still(path,known_head(path)))return false;
         return true;
     }
+    bool no_effect_logical(const NoEffectWitness& proof)const {
+        try {
+            if(!proof.before.live||!hash_shape(proof.sha256))return false;
+            static_cast<void>(components(proof.path));
+            if(!proof.before.version)return proof.before.revision==0&&!heads_.contains(proof.path);
+            return known_head(proof.path)==proof.before&&sha256_fd(versions_.open_verified(*proof.before.version))==proof.sha256;
+        }catch(const std::exception&){return false;}
+    }
+    bool no_effect_current(const NoEffectWitness& proof)const {
+        // Historical replay checks only the logical evidence above. This
+        // physical check belongs at review/admission and final event release.
+        try {
+            if(!no_effect_logical(proof))return false;
+            auto f=live_.open(proof.path);
+            return f&&stamp(*f)==*proof.before.live&&sha256_fd(*f)==proof.sha256&&stamp(*f)==*proof.before.live&&current(proof.path)==proof.before.live;
+        }catch(const std::exception&){return false;}
+    }
     std::string host_review_digest(HostRequest h,const std::vector<Delta>& changes,const std::map<Path,AdoptedBefore>& adopted){
         // Actual sealed protected refs, exact prior logical/physical proof and
         // scope metadata bind the owner review. No user-supplied after image.
         validate_host(h,false);require(h.base==generation_&&h.checkpoint==changes.empty()&&changes.size()<=4096,"host review base/action mismatch");
         verify_host_view(h,changes,adopted);
+        if(h.no_effect)require(adopted.empty()&&no_effect_logical(*h.no_effect),"no-effect logical identity differs");
         if(h.dependency){auto roots=host_dependency_roots(*h.dependency,changes,adopted);require(h.dependency->root_before==roots.first&&h.dependency->root_after==roots.second,"dependency reviewed roots differ");}
         h.review_digest.clear();Wire w;w.str("wte:host:exact-review:v1");put_host(w,h);w.put(changes.size());Path previous;
         for(const auto& d:changes){
@@ -1161,6 +1187,10 @@ class Engine {
     }
     void event(U64 id, std::string_view actor, std::string_view action, std::string_view state,
                std::optional<U64> reversal_of = std::nullopt,std::optional<NativeEvidence> native=std::nullopt,std::optional<HostRequest> host=std::nullopt) {
+        // Final observation before append, never a filesystem mutation. A
+        // competing writer changing the source since admission is a conflict,
+        // not conversation_only. Does not assert future external immutability.
+        if(host&&host->no_effect&&state=="conversation_only"&&!no_effect_current(*host->no_effect))state="conflict";
         auto at=now_ms();
         if(journal_) {
             Wire w; w.put(static_cast<U64>(native?Record::NativeCheckpoint:Record::SimpleEvent)); w.put(id); w.put(generation_);
@@ -1568,7 +1598,7 @@ class Engine {
                 }
                 if(prepared_&&id==prepared_->operation)require(host==prepared_->host,"pending host recovery event mismatch");
                 if(host){host_scope(*host);require(!native&&reversal.value_or(0)==host_original(*host)&&actor==host->actor&&action==host_action(*host),"host event mismatch");
-                    if(host->checkpoint)require(state=="conversation_only"&&host->review_digest==host_review_digest(*host,{},{}),"host checkpoint digest mismatch");
+                    if(host->checkpoint)require((state=="conversation_only"||(host->no_effect&&state=="conflict"))&&host->review_digest==host_review_digest(*host,{},{}),"host checkpoint digest mismatch");
                     project_host(host_requests_,*host,id,generation_,state);}
                 memory_event(id,generation,actor,action,state,reversal,at,std::nullopt,std::move(native));
             } else throw std::runtime_error("unknown journal record");
@@ -1836,7 +1866,9 @@ public:
         if(action==ExistingAction::Replace&&metadata(*f).size==data.size()&&sha256_bytes(data)==review.sha256){
             std::string before(data.size(),'\0');require(read_at(*f,before.data(),before.size(),0)==before.size()
                 &&before==data&&current(review.path)==review.expected,"no-op exact source changed");
-            return Pending{generation_,Intent::Typed,{}}; // no snapshots, no file effects
+            Pending no_op{generation_,Intent::Typed,{}};
+            no_op.no_effect=NoEffectWitness{review.path,Head{std::nullopt,review.expected,0},review.sha256};
+            require(no_effect_current(*no_op.no_effect),"no-op source identity changed");return no_op; // no snapshots, no file effects
         }
         if(action==ExistingAction::Rename){
             require(review.path!=destination&&!destination.empty(),"invalid existing rename destination");
@@ -1909,6 +1941,7 @@ public:
         if(p.native&&(!native_heads_current()||!native_scope_current(*p.native))){event(id,actor,"operation","conflict");return std::nullopt;}
         if (p.changes.empty()) {
             require(p.adopted.empty(),"no-op may not adopt a baseline");
+            if(p.no_effect&&!no_effect_current(*p.no_effect)){event(id,actor,"checkpoint","conflict");return std::nullopt;}
             if(p.native){require(p.intent==Intent::ExecNet,"invalid native checkpoint");verify_native_evidence(*p.native,{});}
             event(id, actor, "checkpoint", "conversation_only",std::nullopt,std::move(p.native)); return std::nullopt;
         }
@@ -1952,8 +1985,16 @@ public:
             auto review=review_existing(path);require(host_unhex<32>(review.sha256)==*mutation.expected_before,"typed existing review drift");
             return prepare_existing(std::move(review),mutation.action==host::TypedAction::Replace?ExistingAction::Replace:ExistingAction::Delete,bytes);
         }
-        require(known_head(path).version&&stamp_still(path,known_head(path))&&versions_.equal(known_head(path).version,current_file),"typed known prior differs");
-        auto view=begin(Intent::Typed);if(mutation.action==host::TypedAction::Replace)view.replace(path,bytes);else view.erase(path);return seal(view);
+        const auto prior=known_head(path);
+        require(prior.version&&stamp_still(path,prior)&&versions_.equal(prior.version,current_file),"typed known prior differs");
+        // Plain Replace has no metadata request. Avoid physically rewriting
+        // identical bytes just to manufacture a new mtime/version.
+        if(mutation.action==host::TypedAction::Replace&&mutation.after->sha256==*mutation.expected_before){
+            Pending no_op{generation_,Intent::Typed,{}};no_op.no_effect=NoEffectWitness{path,prior,host_hex(*mutation.expected_before)};
+            require(no_effect_current(*no_op.no_effect),"tracked no-op source identity changed");return no_op;
+        }
+        auto view=begin(Intent::Typed);if(mutation.action==host::TypedAction::Replace)view.replace(path,bytes);else view.erase(path);auto p=seal(view);
+        require(!p.changes.empty(),"explicit typed mutation lost exact effect witness");return p;
     }
     std::vector<host::Change> fixture_typed_driver_preview(const HostRequest& h,const Pending& p){
         require(h.review_digest==host_review_digest(h,p.changes,p.adopted),"typed driver preview digest mismatch");return typed_change_projection(h,p.changes,p.adopted);
@@ -1966,7 +2007,9 @@ public:
     }
     HostRequest fixture_review_host_request(HostRequest host,const Pending& p){
         require(journal_&&journal_->unchanged()&&!recovery_required_&&!host.reversal&&p.intent==Intent::Typed&&!p.native&&p.base==generation_&&host.base==p.base,"host review unavailable");
-        host.checkpoint=p.changes.empty();validate_host(host,false);require(validate(p.changes,p.adopted),"host review before images changed");
+        host.checkpoint=p.changes.empty();
+        require(!host.no_effect||host.no_effect==p.no_effect,"foreign no-effect witness");host.no_effect=p.no_effect;
+        validate_host(host,false);require(validate(p.changes,p.adopted)&&(!host.no_effect||no_effect_current(*host.no_effect)),"host review before images changed");
         if(host.dependency){auto roots=host_dependency_roots(*host.dependency,p.changes,p.adopted);host.dependency->root_before=roots.first;host.dependency->root_after=roots.second;}
         host.review_digest=host_review_digest(host,p.changes,p.adopted);host_scope(host);return host;
     }
@@ -1990,12 +2033,13 @@ public:
         if(found!=host_requests_.end()){require(found->second.request==host&&guard(),"host request id already bound to different review");return found->second;}
         require(!recovery_required_&&!prepared_&&journal_->unchanged()&&host.base==generation_&&guard(),"host submit needs current authority");
         auto p=produce();auto pins=std::move(p.drafts);
-        require(p.intent==Intent::Typed&&!p.native&&p.base==host.base&&host.checkpoint==p.changes.empty()&&
+        require(p.intent==Intent::Typed&&!p.native&&p.base==host.base&&host.checkpoint==p.changes.empty()&&host.no_effect==p.no_effect&&
             host.review_digest==host_review_digest(host,p.changes,p.adopted)&&guard(),"host request differs from reviewed content");
         auto id=++next_operation_;
         if(p.changes.empty()){
             require(p.adopted.empty()&&!host.dependency&&host_dependency_current(host)&&guard(),"checkpoint cannot change dependency or files or use stale view");
-            event(id,host.actor,"checkpoint","conversation_only",std::nullopt,std::nullopt,host);
+            const bool intact=!host.no_effect||no_effect_current(*host.no_effect); // admit only this exact before image
+            event(id,host.actor,"checkpoint",intact?"conversation_only":"conflict",std::nullopt,std::nullopt,host); // final recheck in event()
         }else static_cast<void>(apply(id,p.changes,host.actor,"operation",Intent::Typed,std::nullopt,std::nullopt,std::nullopt,std::move(p.adopted),host,guard));
         return host_requests_.at(host.request_id);
     }
@@ -3407,6 +3451,82 @@ HostRequest fixture_host_request(char key,U64 base){
     h.workspace=std::string(32,'1');h.subject_kind="study";h.subject=std::string(32,'2');h.actor=std::string(32,'3');h.task=std::string(32,'4');
     h.session=std::string(32,'5');h.lease=std::string(32,'6');h.project_revision=7;h.policy_revision=8;h.writer_epoch=9;h.base=base;return h;
 }
+void sqlite_host_no_effect_witness_case(){
+    Fixture fixture;auto root=fixture.get();auto live=root.child("live");static_cast<void>(root.child("views"));static_cast<void>(root.child("versions"));static_cast<void>(root.child("journal-storage"));
+    for(const auto* name:{"tracked","ordinary","changed","replaced","removed","metadata","late"})write_new(live,name,"same");
+    write_new(live,"untouched","ordinary keep");Copier copy(true);auto binding=typed_fixture_binding();auto guard=[](){return true;};auto now=[](){return U64{10};};
+    std::map<char,HostIndexEntry> observed;
+    auto inspect=[&](Engine& e,char id){return e.fixture_inspect_host(host_hex(binding.workspace),"study",host_hex(binding.subject_id),host_hex(typed_fixture_id(id)),guard);};
+    {
+        Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,{"tracked"},root.reopen_child("journal-storage"),false,JournalKind::Sqlite);
+        // A schema1 conversation-only event has no direct-file witness, and
+        // remains readable as such when mixed with schema4 observations.
+        auto v=e.begin(Intent::Typed);auto p=e.seal(v);auto old=e.fixture_review_host_request(fixture_host_request('a',e.generation()),p);
+        observed.emplace('a',e.fixture_submit_host(old,[&]{return std::move(p);},guard));
+        FixtureEngineOperationPort port(e,binding);host::Bridge bridge(port);auto blob=port.fixture_stage(typed_fixture_id('1'),"same");
+        auto run=[&](char key,Path path,bool tracked,const std::function<void()>& drift){
+            auto stamp_before=stamp(*live.open(path));const auto versions=e.version_count();host::Request request{binding,typed_fixture_id(key),e.generation(),host::TypedFile{host::TypedAction::Replace,path,typed_fixture_digest("same"),blob}};
+            auto p=bridge.prepare(request,guard);require(p.preview().verified_no_file_effect&&p.preview().changes.empty(),"exact typed no-effect preview unavailable");
+            auto approval=typed_fixture_approve(p.preview());if(drift)drift();
+            auto receipt=bridge.apply(std::move(p),approval,guard,now);require(receipt.outcome==(drift?host::Outcome::Conflict:host::Outcome::NoFileEffect)&&receipt.current_generation==0&&receipt.changes.empty(),"changed source incorrectly accepted as no-effect");
+            auto row=inspect(e,key);require(row&&row->request.no_effect&&row->request.no_effect->path==path&&row->request.no_effect->before.live==stamp_before&&row->request.no_effect->sha256==sha256_bytes("same")&&
+                row->request.no_effect->before.version.has_value()==tracked&&row->state==(drift?"conflict":"conversation_only")&&e.version_count()==versions&&e.generation()==0,"durable exact no-effect witness/state mismatch");
+            // The same durable descriptor has the same review digest; duplicate
+            // submission returns only that row, never re-evaluates a producer.
+            require(parse_host_descriptor(host_descriptor(row->request))==row->request&&e.fixture_submit_host(row->request,[]()->Pending{throw std::runtime_error("no-effect duplicate producer called");},guard)==*row,"no-effect descriptor/replay differs");
+            if(!drift)require(stamp(*live.open(path))==stamp_before,"intact no-effect changed original metadata or inode");
+            observed.emplace(key,*row);
+        };
+        run('b',"tracked",true,{});run('c',"ordinary",false,{});
+        std::cout<<"PASS tracked and previously ordinary exact no-effect: same inode/metadata, schema4 witness, no new generation/version; schema1 coexistence\n";
+        run('d',"changed",false,[&]{overwrite(live,"changed","external edit");});
+        run('e',"replaced",false,[&]{auto original=stamp(*live.open("replaced"));write_new(live,"competitor","same");live.rename_file("competitor","replaced");require(stamp(*live.open("replaced")).ino!=original.ino,"need different inode");});
+        run('f',"removed",false,[&]{live.erase("removed");});
+        run('7',"metadata",false,[&]{auto f=live.open("metadata",true);checked(::fchmod(f->get(),0400),"change ordinary metadata only");checked(::fsync(f->get()),"sync metadata drift");});
+        run('8',"tracked",true,[&]{overwrite(live,"tracked","external touched protected data");});
+        require(read_text(live,"changed")=="external edit"&&read_text(live,"replaced")=="same"&&!live.open("removed")&&metadata(*live.open("metadata")).mode==0400&&
+            read_text(live,"tracked")=="external touched protected data"&&read_text(live,"untouched")=="ordinary keep","no-effect conflict mutated external or unrelated file");
+        std::cout<<"PASS changed bytes, equal-byte replacement inode, missing input, mode-only drift, tracked before drift: durable conflict, not conversation_only\n";
+        // Direct Engine admission guard can report further external change on
+        // its final guard invocation; terminal observation must still refuse.
+        host::TypedFile late{host::TypedAction::Replace,"late",typed_fixture_digest("same"),blob};auto pending=e.fixture_prepare_typed_driver(late,"same");
+        auto reviewed=e.fixture_review_host_request(fixture_host_request('9',e.generation()),pending);unsigned calls=0;
+        auto late_guard=[&]{if(++calls==4)overwrite(live,"late","arrival during final admission");return true;};
+        auto result=e.fixture_submit_host(reviewed,[&]{return std::move(pending);},late_guard);
+        require(calls>=4&&result.state=="conflict"&&read_text(live,"late")=="arrival during final admission"&&e.generation()==0,"late before drift not fenced");observed.emplace('9',result);
+        std::cout<<"PASS before drift at final host guard does not become a no-effect terminal\n";
+    }
+    // A later physical edit is not grounds for rewriting a genuine earlier
+    // historical observation; the old stamp/digest survives the same replay.
+    overwrite(live,"ordinary","later edit after valid checkpoint");
+    {
+        Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,{},root.reopen_child("journal-storage"),true,JournalKind::Sqlite);
+        for(const auto& [id,old]:observed){auto row=inspect(e,id);require(row&&*row==old,"historical no-effect/conflict witness changed on reopen");}
+        auto old=inspect(e,'a');require(old&&!old->request.no_effect&&old->state=="conversation_only","legacy observation upgraded or lost");
+        Db db(root.reopen_child("journal-storage"),true);require(db.scalar("SELECT count(*) FROM host_requests")==observed.size()&&db.scalar("SELECT count(*) FROM frames")==observed.size()+1&&
+            db.scalar("SELECT count(*) FROM versions")==1&&read_sql_state(db).generation==0&&read_sql_state(db).pending==0&&e.version_count()==1,"no-effect added separate journal/version or unpublished state");
+        std::cout<<"PASS reopen exact historical schema1/4 observations and conflicts after physical drift; original single frame/index and baseline version only\n";
+    }
+}
+void sqlite_host_no_effect_precommit_case(){
+    Fixture fixture;auto root=fixture.get();auto live=root.child("live");static_cast<void>(root.child("views"));static_cast<void>(root.child("versions"));static_cast<void>(root.child("journal-storage"));
+    write_new(live,"tracked","baseline");write_new(live,"ordinary","same");Copier copy(true);auto original=stamp(*live.open("ordinary"));auto binding=typed_fixture_binding();auto guard=[](){return true;};auto now=[](){return U64{10};};
+    {Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,{"tracked"},root.reopen_child("journal-storage"),false,JournalKind::Sqlite);}
+    pid_t child=::fork();checked(child,"fork no-effect receipt fault");
+    if(child==0){
+        try{Copier local(true);Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),local,{},root.reopen_child("journal-storage"),true,JournalKind::Sqlite);
+            FixtureEngineOperationPort port(e,binding);host::Bridge bridge(port);auto blob=port.fixture_stage(typed_fixture_id('1'),"same");
+            host::Request req{binding,typed_fixture_id('a'),0,host::TypedFile{host::TypedAction::Replace,"ordinary",typed_fixture_digest("same"),blob}};auto p=bridge.prepare(req,guard);auto approval=typed_fixture_approve(p.preview());
+            e.fixture_fault(Fault::BeforeSqliteCommit);static_cast<void>(bridge.apply(std::move(p),approval,guard,now));::_exit(78);
+        }catch(...){::_exit(79);}
+    }
+    int status{};while(::waitpid(child,&status,0)<0){if(errno!=EINTR)sysfail("wait no-effect precommit child");}
+    require(WIFEXITED(status)&&WEXITSTATUS(status)==77,"no-effect fault missed SQLite COMMIT boundary");
+    Engine e(root.reopen_child("live"),root.reopen_child("views"),root.reopen_child("versions"),copy,{},root.reopen_child("journal-storage"),true,JournalKind::Sqlite);
+    FixtureEngineOperationPort port(e,binding);host::Bridge bridge(port);require(!bridge.inspect(binding,typed_fixture_id('a'),guard)&&e.generation()==0&&!e.needs_recovery()&&e.events().empty()&&e.version_count()==1&&stamp(*live.open("ordinary"))==original,"uncommitted no-effect witness appeared durable or mutated ordinary original");
+    Db db(root.reopen_child("journal-storage"),true);require(db.scalar("SELECT count(*) FROM frames")==1&&db.scalar("SELECT count(*) FROM sqlite_master WHERE name='host_requests'")==0,"uncommitted observation frame/index not atomically rolled back");
+    std::cout<<"PASS fault before SQLite COMMIT rolls back no-effect event/index together; no file mutation/version or replay\n";
+}
 HostRequest fixture_host_reverse_request(char key,U64 base,const HostIndexEntry& original,std::string direction){
     auto h=fixture_host_request(key,base);h.actor=std::string(32,'7');h.task=std::string(32,'8');h.session=std::string(32,'9');
     h.reversal=HostReversal{original.request.request_id,std::move(direction),original.operation};return h;
@@ -4110,6 +4230,13 @@ int main(int argc, char** argv) {
             std::cerr<<"SQLite journal not compiled\n";return 2;
 #endif
         }
+        if(argc==2 && std::string_view(argv[1])=="--host-no-effect-sqlite") {
+#ifdef WTE_WITH_SQLITE
+            std::cout<<"SQLite runtime "<<sqlite3_libversion()<<'\n';sqlite_host_no_effect_witness_case();sqlite_host_no_effect_precommit_case();return 0;
+#else
+            std::cerr<<"SQLite journal not compiled\n";return 2;
+#endif
+        }
         if(argc==2 && std::string_view(argv[1])=="--typed-host-driver-sqlite") {
 #ifdef WTE_WITH_SQLITE
             std::cout<<"SQLite runtime "<<sqlite3_libversion()<<'\n';sqlite_typed_host_driver_case();return 0;
@@ -4162,7 +4289,7 @@ int main(int argc, char** argv) {
             run(std::string_view(argv[1])=="--small-force-copy",true);return 0;
         }
         if (argc > 2 || (argc == 2 && std::string_view(argv[1]) != "--force-copy")) {
-            std::cerr << "usage: wte_fixture [--force-copy|--small|--small-force-copy|--recovery-only|--recovery-sqlite|--index-pages-sqlite|--index-pins-sqlite|--host-requests-sqlite|--host-reversal-sqlite|--typed-host-driver-sqlite|--typed-view-bridge-sqlite|--fs-capability-only|--parallel-merge-binary|--parallel-merge-sqlite|--native-effects-binary|--native-effects-sqlite|--native-deps-binary|--native-deps-sqlite|--storage-pressure-binary|--storage-pressure-sqlite|--existing-outputs-binary|--existing-outputs-sqlite]\n"; return 2;
+            std::cerr << "usage: wte_fixture [--force-copy|--small|--small-force-copy|--recovery-only|--recovery-sqlite|--index-pages-sqlite|--index-pins-sqlite|--host-requests-sqlite|--host-reversal-sqlite|--typed-host-driver-sqlite|--host-no-effect-sqlite|--typed-view-bridge-sqlite|--fs-capability-only|--parallel-merge-binary|--parallel-merge-sqlite|--native-effects-binary|--native-effects-sqlite|--native-deps-binary|--native-deps-sqlite|--storage-pressure-binary|--storage-pressure-sqlite|--existing-outputs-binary|--existing-outputs-sqlite]\n"; return 2;
         }
         run(argc == 2);
         return 0;

@@ -13,6 +13,8 @@
 
 ## 阻断项（按正确性优先）
 
+状态更新：首项 direct Host typed no-effect witness 已按原日志 schema4 实际补证，见 [宿主合同 §9](HOST_OPERATION_ADAPTER.md#9-直接-typed-replace-的无文件变更见证p0-a-实际修正)；新增 5/5、49/49 回归通过。以下行号保留原审查基线；namespace、显式恢复授权及其余 gate 仍未关闭，生产仍禁用。
+
 | 优先级 / 缺口 | 源码证据（审查基线行号） | 必须达成的验收 |
 |---|---|---|
 | P0：单文件 no-effect 见证丢失 | `wte_fixture.cpp:1830–1839` 精确比较既有普通文件后返回空 Pending；`1794–1811` tracked 等价项也不生成 delta；`1993–1998` 无 view/dep 的 checkpoint 仅复核空 delta 与 guard，没有原件物理证明。 | 在同一 host request / journal 增加明确 no-effect 分类和原件存在性、规范路径身份、版本或实测 stamp+SHA/metadata 见证；不因 no-effect 建新文件版本。prepare 后外部同代修改、替换 inode、移除原件、内核可见属性变化均不得给出经验证的 no-effect 成功；稳定无差异方可 checkpoint。区分“内容一致但元数据真实改变”与完全无文件副作用。旧无见证 checkpoint 只保留历史观察，不升级为更强的保证。 |

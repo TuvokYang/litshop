@@ -24,6 +24,7 @@ struct HostRequest {
     std::optional<HostDependency> dependency;
     std::optional<HostReversal> reversal;
     std::optional<HostViewWitness> view;
+    std::optional<NoEffectWitness> no_effect;
     bool operator==(const HostRequest&)const=default;
 };
 bool host_id(std::string_view s){return s.size()==32&&std::all_of(s.begin(),s.end(),[](char c){return (c>='0'&&c<='9')||(c>='a'&&c<='f');})&&std::any_of(s.begin(),s.end(),[](char c){return c!='0';});}
@@ -36,6 +37,9 @@ void validate_host(const HostRequest& h,bool complete=true){
     if(h.view){const auto& v=*h.view;require(!h.reversal&&host_id(v.view_id)&&hash_shape(v.base_digest)&&hash_shape(v.compatibility)&&hash_shape(v.dependency_root)&&hash_shape(v.sealed_effect)&&!v.selected.empty()&&v.selected.size()<=256,"invalid sealed view witness");
         Path previous;for(const auto& p:v.selected){static_cast<void>(components(p));require(previous.empty()||previous<p,"view selection not unique/sorted");previous=p;}
         if(h.dependency)require(h.dependency->selected==v.selected&&h.dependency->compatibility_before==v.compatibility&&h.dependency->root_before==v.dependency_root,"view dependency origin mismatch");}
+    if(h.no_effect){const auto& n=*h.no_effect;static_cast<void>(components(n.path));
+        require(h.checkpoint&&!h.reversal&&!h.view&&!h.dependency&&n.before.live&&hash_shape(n.sha256)&&n.before.revision<=h.base&&
+            (n.before.version?*n.before.version>0:n.before.revision==0),"invalid direct no-effect witness");}
     if(h.dependency){const auto& d=*h.dependency;require(!h.checkpoint&&!d.selected.empty()&&d.selected.size()<=256&&
         hash_shape(d.compatibility_before)&&hash_shape(d.compatibility_after)&&(!complete||(hash_shape(d.root_before)&&hash_shape(d.root_after)&&d.root_before!=d.root_after)),"invalid dependency transition");
         Path previous;for(const auto& p:d.selected){static_cast<void>(components(p));require(previous.empty()||previous<p,"dependency selection not unique/sorted");previous=p;}}
@@ -46,10 +50,11 @@ void put_host(Wire& w,const HostRequest& h){
     w.put(h.project_revision);w.put(h.policy_revision);w.put(h.writer_epoch);w.put(h.base);w.put(h.checkpoint?1:0);w.put(h.dependency?1:0);
     if(h.dependency){const auto& d=*h.dependency;w.str(d.compatibility_before);w.str(d.compatibility_after);w.str(d.root_before);w.str(d.root_after);
         w.put(d.selected.size());for(const auto& p:d.selected)w.str(p);}
-    // Existing schema-1 descriptor is byte-identical, including its review
-    // digest. Only reversal schema 2 appends the explicit extension marker.
+    // Preserve exact old schema-1/2/3 bytes and digest. Schema 4 explicitly
+    // records the direct typed no-effect before proof, not a new version.
     if(h.reversal){w.put(2);w.str(h.reversal->original_request);w.put(h.reversal->original_operation);w.str(h.reversal->direction);}
     if(h.view){const auto& v=*h.view;w.put(3);w.str(v.view_id);w.str(v.base_digest);w.str(v.compatibility);w.str(v.dependency_root);w.str(v.sealed_effect);w.put(v.selected.size());for(const auto& p:v.selected)w.str(p);}
+    if(h.no_effect){const auto& n=*h.no_effect;w.put(4);w.str(n.path);w.put(n.before.version.value_or(0));put_optional_stamp(w,n.before.live);w.put(n.before.revision);w.str(n.sha256);}
 }
 HostRequest get_host(Wire& w,U64 schema=1,bool descriptor=false){
     HostRequest h;h.request_id=w.str();h.request_digest=w.str();h.review_id=w.str();h.review_digest=w.str();
@@ -59,27 +64,29 @@ HostRequest get_host(Wire& w,U64 schema=1,bool descriptor=false){
     if(dependency){HostDependency d;d.compatibility_before=w.str();d.compatibility_after=w.str();d.root_before=w.str();d.root_after=w.str();
         auto count=w.get();require(count>0&&count<=256,"host dependency count bound");for(U64 i=0;i<count;++i)d.selected.push_back(w.path());h.dependency=std::move(d);}
     if(schema>1||(descriptor&&w.cursor<w.bytes.size())){
-        auto extension=w.get();require((descriptor||extension==schema)&&(extension==2||extension==3),"invalid host extension");
+        auto extension=w.get();require((descriptor||extension==schema)&&(extension==2||extension==3||extension==4),"invalid host extension");
         if(extension==2){HostReversal r;r.original_request=w.str();r.original_operation=w.get();r.direction=w.str();h.reversal=std::move(r);}
-        else{HostViewWitness v;v.view_id=w.str();v.base_digest=w.str();v.compatibility=w.str();v.dependency_root=w.str();v.sealed_effect=w.str();auto count=w.get();require(count>0&&count<=256,"view selection bound");for(U64 i=0;i<count;++i)v.selected.push_back(w.path());h.view=std::move(v);}
+        else if(extension==3){HostViewWitness v;v.view_id=w.str();v.base_digest=w.str();v.compatibility=w.str();v.dependency_root=w.str();v.sealed_effect=w.str();auto count=w.get();require(count>0&&count<=256,"view selection bound");for(U64 i=0;i<count;++i)v.selected.push_back(w.path());h.view=std::move(v);}
+        else{NoEffectWitness n;n.path=w.path();auto id=w.get();if(id)n.before.version=id;n.before.live=get_optional_stamp(w);n.before.revision=w.get();n.sha256=w.str();h.no_effect=std::move(n);}
     }
     validate_host(h);return h;
 }
 constexpr U64 HOST_ENVELOPE_RECORD=11;
 Wire with_host(Wire&& inner,const std::optional<HostRequest>& h){
     if(!h)return std::move(inner);
-    validate_host(*h);Wire outer;outer.put(HOST_ENVELOPE_RECORD);outer.put(h->view?3:h->reversal?2:1);put_host(outer,*h);outer.put(inner.bytes.size());
+    validate_host(*h);Wire outer;outer.put(HOST_ENVELOPE_RECORD);outer.put(h->no_effect?4:h->view?3:h->reversal?2:1);put_host(outer,*h);outer.put(inner.bytes.size());
     require(inner.bytes.size()<=JOURNAL_FRAME_LIMIT&&outer.bytes.size()<=JOURNAL_FRAME_LIMIT-inner.bytes.size(),"host journal frame bound");outer.bytes+=inner.bytes;return outer;
 }
 std::optional<HostRequest> unwrap_host(Wire& wire){
     auto record=wire.get();if(record!=HOST_ENVELOPE_RECORD){wire.cursor=0;return {};}
-    auto schema=wire.get();require(schema==1||schema==2||schema==3,"unsupported host envelope schema");auto host=get_host(wire,schema);auto len=wire.get();
+    auto schema=wire.get();require(schema==1||schema==2||schema==3||schema==4,"unsupported host envelope schema");auto host=get_host(wire,schema);auto len=wire.get();
     require(len>0&&len<=JOURNAL_FRAME_LIMIT&&wire.bytes.size()-wire.cursor==len,"torn host envelope");
     auto bytes=wire.bytes.substr(wire.cursor);wire=Wire{std::move(bytes)};auto inner=wire.get();wire.cursor=0;
     // Version 1 permits only exact ordinary typed prepared/terminal/event.
     // Existing numeric frame tags are stable; no recursive envelopes.
     require(inner==2||inner==10||inner==3||inner==9||inner==5,"unsupported host inner record");
-    require((!host.reversal&&!host.view)||inner!=10,"host reversal/view cannot create an adopted baseline");return host;
+    require((!host.reversal&&!host.view)||inner!=10,"host reversal/view cannot create an adopted baseline");
+    require(!host.no_effect||inner==5,"no-effect witness requires one checkpoint event");return host;
 }
 struct HostIndexEntry {
     HostRequest request;U64 operation{},generation{};std::string state;
@@ -92,7 +99,7 @@ std::string_view host_action(const HostRequest& h){return h.reversal?std::string
 U64 host_original(const HostRequest& h){return h.reversal?h.reversal->original_operation:0;}
 std::optional<HostIndexEntry> host_index_next(const std::optional<HostIndexEntry>& prior,const HostRequest& h,U64 operation,U64 gen,std::string_view state){
     require(operation>0&&gen>=h.base,"invalid host operation association");
-    if(!prior){require(gen==h.base&&((h.checkpoint&&state=="conversation_only")||(!h.checkpoint&&(state=="prepared"||state=="conflict"||state=="storage_blocked"||state=="prepare_failed"))),"host request first frame invalid");}
+    if(!prior){require(gen==h.base&&((h.checkpoint&&(state=="conversation_only"||(h.no_effect&&state=="conflict")))||(!h.checkpoint&&(state=="prepared"||state=="conflict"||state=="storage_blocked"||state=="prepare_failed"))),"host request first frame invalid");}
     else{
         require(prior->request==h&&prior->operation==operation&&(prior->state=="prepared"||prior->state=="recovery_required")&&!h.checkpoint,"host request reused or state mismatch");
         require((state=="committed"&&h.base<std::numeric_limits<U64>::max()&&gen==h.base+1)||(state=="recovery_required"&&gen==h.base),"invalid host terminal");

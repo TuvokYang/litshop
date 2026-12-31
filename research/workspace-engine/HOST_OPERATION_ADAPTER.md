@@ -133,3 +133,23 @@
 | source-only view 只读依赖、无 transition | 实际 source-only commit 保留 schema3 read witness 但无 dependency transition；兼容性-only 更改拒绝；后来另一 actor 改又还原未触及的 selected dependency，restart 从同一 journal 派生原末次 revision witness 仍拒绝旧 Undo，source/ordinary 保持。 |
 
 严格区分实测与产品空缺：当前 `Engine::begin` 仍全 known metadata scan 与 map clone，base digest 与 selected root 核验也有全量 metadata/selected content hash 成本；**零 open/read 内容 copy 不是零 metadata/CPU/RSS、成功物理 reflink 或原生 namespace 证明**。前面 persistent AVL/SQLite page/pin 研究尚未作为这一 actual View 的高性能底座融合。scope/lease/compatibility/selection 为 fixture host 已明确提供；真实完整平台包环境/目录链接闭包、auth/PEM/凭据、GUI/ACP/dline/IPC 接入、Windows/macOS/native MXC 全未验收。本阶段无持久私有 View 自动恢复或新的磁盘权限，不把新 generated outputs 纳入历史。独立 feature、不合 dev、不挂载/安装、不运行外部程序或真实用户工作区。
+
+## 9. 直接 typed Replace 的无文件变更见证（P0-a 实际修正）
+
+针对 [Host/View 对抗审查](HOST_VIEW_ACCEPTANCE.md) 首项，仅修复直接 typed Replace 的无效果路径。相同 bytes 的替换不实际写回、不人为制造 mtime 变化；对于已有受保护文件，引用已知 immutable version/revision，对于尚未入历史的普通既有结果，仍不收编。`Pending.no_effect` 保存 canonical relative path、当时存在的实际普通原件完整 `Stamp`（device/inode/mode/size/mtime/ctime）、SHA-256 与已跟踪 version/revision 或明确 untracked 身份。明确的 metadata operation 另论，不能把真实元数据改变归为 no-op。
+
+- 实际 Host driver 的空 delta preview 必须具备该原件见证，并核对 typed request 的确切 path/before SHA；见证并入原 review digest 和 single `HostEnvelope=11, schema=4`，只允许原 `SimpleEvent` 的 checkpoint。不存在新文件版本、额外 PREPARED 写意图、第二个日志或 schema migration。prepare/submit 的逻辑证明必须一致；物理存在性、真实当前 stamp/hash、被替换 inode、当前路径再次打开等在审查、最终 admission 和 event append 前重新核验。发生已观测漂移时记录同一 request 的 `conflict`，无冒充 `conversation_only` 或修改文件；相同 ID 只返回原 receipt。
+- 历史 replay 依据同一 authority 的逻辑基线、已知 sealed version/hash（tracked 时）、当时固定的 witnessed stamp/SHA 与 review digest；不拿已经变化的今日 live 文件倒推过去观察无效。保留旧 schema1/2/3 编码及 review digest，旧无专有证据的 checkpoint 不自动升级为 schema4。当前旧 reader 对未识别的新 schema 拒绝；不声称已部署双版本迁移。legacy 非宿主普通 conversation checkpoint 和 selected-view read witness 不改变格式。非宿主旧 fixture 的明确 ordinary no-op 也在 commit 前核验现有 witness，但本阶段强化的 durable evidence 是 Host typed 路径。
+- 记录的是确切原件在 terminal append admission 最后见证时无文件副作用，不保证其在此之后永远不被外部修改。此操作不会执行任何文件 publish。对非合作 writer 的检查/rename/SQLite 最终提交间 namespace 竞争以及实际恢复的 fresh owner 绑定仍是独立 P0 blocker；本节没有改变原生写入或恢复授权，不能据此启用生产/native/MXC。
+
+实际 Linux GCC C++20 严格 `-Wall -Wextra -Wpedantic -Werror` + 使用已有锁定 SQLite 3.46.0，新增 `--host-no-effect-sqlite` **5/5 PASS**：
+
+| 实测组 | 结果 |
+|---|---|
+| tracked + untracked 已存在文件同内容 Replace | 原 inode、mode、mtime/ctime、内容不变；原日志内 schema4 witness，未增加 version/generation。旧 schema1 conversation event 仍可共存；exact descriptor/重复 ID 返回原记录，不 rerun。 |
+| prepare 后外部漂移 | 改 bytes、相同 bytes 的不同 inode 替换、删除、只改 mode、tracked before 漂移分别记录 durable conflict，不写文件、不增加代/版本，也保留竞争者和无关普通结果。 |
+| 最后一次 host admission guard 调用期间改变原件 | 同一请求拒绝生成 no-effect 成功，外部字节保留。 |
+| 真正关闭重开 | 混合 schema1/4 的原观察、冲突及 witness 精确保持；后来外部编辑不改写真实旧历史。实际原 baseline version 总数 1，generation 0，无 pending；每个 request 对应原 single event + 同一 index row。 |
+| 实际 fork `_exit` 于 SQLite COMMIT 之前 | 新 no-effect event 与 host index/table 原子回滚；重开只能看到 baseline frame，不篡改普通结果、不出现伪造 receipt、不自动重试。 |
+
+同一严格编译回归：typed driver 4/4、typed view 3/3、host request identity 7/7、host reversal 6/6、SQLite recovery 15/15、existing-output 原 binary 7/7 与 SQLite 7/7，共 **49/49 PASS 回归**。运行限自建小型临时 fixture，构建目录清理；不涉及用户文件、挂载、原生 provider、MXC、Windows/macOS 或 dev。

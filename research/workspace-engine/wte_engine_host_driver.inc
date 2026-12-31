@@ -123,7 +123,10 @@ public:
         auto actual=origin(request);std::optional<Pending> pending;std::vector<host::Change> changes;
         if(auto* typed=std::get_if<host::TypedFile>(&request.intent)){
             std::string_view bytes;if(typed->after)bytes=stage_bytes(*typed->after);
-            pending=engine_.fixture_prepare_typed_driver(*typed,bytes);actual=engine_.fixture_review_host_request(std::move(actual),*pending);changes=engine_.fixture_typed_driver_preview(actual,*pending);
+            pending=engine_.fixture_prepare_typed_driver(*typed,bytes);
+            if(pending->changes.empty())require(pending->no_effect&&pending->no_effect->path==typed->relative_path&&typed->expected_before&&
+                host_unhex<32>(pending->no_effect->sha256)==*typed->expected_before,"direct no-effect requires exact original witness");
+            actual=engine_.fixture_review_host_request(std::move(actual),*pending);changes=engine_.fixture_typed_driver_preview(actual,*pending);
         }else if(auto* published=std::get_if<host::PublishView>(&request.intent)){
             auto it=sealed_views_.find(published->view.view);require(it!=sealed_views_.end()&&it->second.receipt==*published&&guard(),"unknown/changed or consumed sealed view");
             auto sealed=std::move(it->second.sealed);sealed_views_.erase(it); // review consumes the exact private seal once
