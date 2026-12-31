@@ -175,6 +175,7 @@ impl ProjectUi {
             self.project_page=index/PROJECTS_PAGE;
         }
     }
+    fn header_has_project(&self) -> bool { self.current.is_some() }
     pub(super) fn is_open(&self) -> bool {
         self.open
     }
@@ -667,6 +668,16 @@ fn apply_reference(
     }
 }
 
+// Keep native navigation geometry stable as the project catalog switches
+// from an empty view to a selection or refreshes its authority snapshot.
+pub(super) const RESEARCH_HEADER_HEIGHT:f32 = 34.;
+pub(super) fn research_sidebar_heading() -> Div {
+    div().h(px(RESEARCH_HEADER_HEIGHT)).flex_none().min_w_0().flex().items_center().gap_1()
+}
+fn research_header_action() -> Div {
+    div().size(px(RESEARCH_HEADER_HEIGHT)).flex_none().flex().items_center().justify_center()
+}
+
 fn compact(
     enabled: bool,
     id: impl Into<ElementId>,
@@ -926,12 +937,16 @@ impl AgentWindow {
     pub(super) fn render_research_create_menu(&self, enabled: bool, cx: &mut Context<Self>) -> Div {
         let owner = cx.weak_entity();
         let selected = self.project_ui.current_binding();
-        if selected.is_none() {
-            return div().child(compact(enabled,"study-new","folder-add","study.create").on_click(cx.listener(|this,_,window,cx| {
+        // current_binding() intentionally disappears during project I/O: it
+        // is an authority check, not the identity of the visible toolbar.
+        // Keep the selected-project control mounted, disabled, while loading.
+        if !self.project_ui.header_has_project() {
+            return research_header_action().child(compact(enabled,"study-new","folder-add","study.create").on_click(cx.listener(|this,_,window,cx| {
                 if this.conversation_navigation_enabled() { this.project_form(false,window,cx); }
             })));
         }
-        div().child(Button::new("research-create-menu").ghost().small()
+        research_header_action().child(Button::new("research-create-menu").ghost().small()
+            .w(px(RESEARCH_HEADER_HEIGHT)).h(px(RESEARCH_HEADER_HEIGHT)).disabled(!enabled || selected.is_none())
             .child(ds::icon("add", ds::MUTED, 17.))
             .tooltip(i18n::compact("study.agent.add"))
             .dropdown_menu(move |menu, _, _| {
@@ -939,7 +954,7 @@ impl AgentWindow {
                 let selected = selected.clone();
                 let menu = menu.item(PopupMenuItem::new(i18n::text("agent.new-chat")).disabled(!enabled).on_click(move |_, window, cx| {
                     let _ = chat.update(cx, |this, cx| {
-                        if this.conversation_navigation_enabled() && this.project_ui.current_binding()==selected {
+                        if selected.is_some() && this.conversation_navigation_enabled() && this.project_ui.current_binding()==selected {
                             let result = this.new_conversation(window, cx);
                             if result.is_ok() { this.leave_project_view(); }
                             this.report(result, cx);
@@ -1930,6 +1945,33 @@ impl AgentWindow {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn research_header_keeps_its_size_and_selection_while_worker_is_pending() {
+        let mut heading=research_sidebar_heading();
+        let mut action=research_header_action();
+        let height=Some(px(RESEARCH_HEADER_HEIGHT).into());
+        assert_eq!(heading.style().size.height,height);
+        assert_eq!(action.style().size.height,height);
+        assert_eq!(action.style().size.width,height);
+        assert_eq!(heading.style().flex_shrink,Some(0.));
+        assert_eq!(action.style().flex_shrink,Some(0.));
+        let td=tempfile::tempdir().unwrap();
+        let library=td.path().join("lib");
+        let _library=litshop_core::Library::open(&library).unwrap();
+        let store=StudyProject::create(&td.path().join("studies"),&library,"Header","").unwrap();
+        let mut ui=ProjectUi::entry(true);
+        assert!(!ui.header_has_project());
+        ui.upsert(opened(&store).unwrap());
+        let binding=ui.current_binding().unwrap();
+        assert!(ui.header_has_project());
+        let (_tx,rx)=mpsc::channel();
+        ui.pending=Some(Pending{generation:0,close_form:false,rx});
+        assert!(ui.header_has_project());
+        assert!(ui.current_binding().is_none());
+        ui.pending=None;
+        assert_eq!(ui.current_binding().as_ref(),Some(&binding));
+    }
 
     fn sample_metrics(value:u64)->TurnStatistics{
         use litshop_plugins::turn_telemetry::{TokenBasis,ToolObservation};

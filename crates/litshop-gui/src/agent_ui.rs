@@ -630,7 +630,7 @@ impl AgentWindow{
         cx.spawn(async move|weak,cx|loop{
             executor.timer(Duration::from_millis(100)).await;
             if weak.update(cx,|this,cx|{
-                let filing_dirty=this.chat_filing.polling();this.update_filing(cx);
+                let filing_dirty=this.update_filing(cx);
                 if this.poll()||filing_dirty{cx.notify();}
             }).is_err(){break;}
         }).detach();
@@ -1307,7 +1307,7 @@ impl AgentWindow{
         Ok(())
     }
     fn poll(&mut self)->bool{
-        let mut changed=self.catalog.poll()||self.chat_filing.polling();
+        let mut changed=self.catalog.poll();
         for c in self.conversations.values_mut(){if let Some(r)=c.prompt_draft.poll_receipts(){changed=true;if let Err(e)=r{self.error=Some(format!("{e:#}"));}}}
         // The durable receipt arrives independently of stale project grants
         // or a cancelled ACP/XML transport. Never silently rebind an agent.
@@ -2077,7 +2077,6 @@ impl Render for AgentWindow{
         if !self.config_open && !self.sidebar_collapsed && !self.project_navigation_blocked() {
             self.ensure_project_catalog();
         }
-        self.update_filing(cx);
         self.ensure_prompt_draft(window,cx);
         self.open_selected_task_if_requested(window,cx);
         self.ensure_task_composer(window,cx);
@@ -2086,8 +2085,8 @@ impl Render for AgentWindow{
         let weak=cx.weak_entity();
         let side=div().w(px(if self.floating{142.}else{228.})).h_full().min_h_0().flex_shrink_0()
           .bg(rgb(0xF7F7F8)).border_r_1().border_color(rgb(0xEAEAEA)).flex().flex_col().px_2().py_2().gap_2()
-          .child(div().flex().items_center().gap_1()
-              .child(div().flex_1().min_w_0().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).px_1().child(i18n::compact("workspace.research")))
+          .child(study_project_ui::research_sidebar_heading()
+              .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).px_1().child(i18n::compact("workspace.research")))
               .child(self.render_research_create_menu(navigation_enabled, cx))
               .children((!project_visible).then(||ds::chat_action("agent-sidebar-collapse","sidebar",i18n::action("agent.collapse-sidebar"),true)
                 .on_click(cx.listener(|this,_,_,cx|{this.sidebar_collapsed=true;cx.notify();})))))
