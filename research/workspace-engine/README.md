@@ -345,3 +345,5 @@ Version GC 不遍历正式 worktree、.venv、node_modules、普通结果、其�
 Linux OverlayFS/FICLONE、macOS APFS clone/VM、Windows NTFS/ReFS/ProjFS 与卷快照的官方证据和当前准入差异见 [原生增量工作视图平台矩阵](NATIVE_VIEW_PLATFORM_MATRIX.md)。仅只读调研，没有实机挂载或安装。
 
 独立宿主适配与候选 protobuf IPC 合同见 [Host operation adapter](HOST_OPERATION_ADAPTER.md)；`wte_host_adapter_test.cpp` 是无文件 I/O 的纯 transport 合同测试，非实际 Engine 接通或生产 API。原 operation journal 保持唯一权威。
+
+实际同一 SQLite operation journal 的 host request 唯一身份/lookup/恢复入口 `./wte_fixture --host-requests-sqlite`；原有 PREPARED/terminal 原子 frame 扩展、选定依赖前后 closure digest、请求幂等与丢响应查找均限研究夹具。无实际生产 sidecar/IPC 或 host-bound reversal，详见 [Host operation adapter](HOST_OPERATION_ADAPTER.md#5-后续实际宿主请求身份同一-enginesqlite-frame-验证)。

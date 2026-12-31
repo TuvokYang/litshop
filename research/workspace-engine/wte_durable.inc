@@ -142,6 +142,7 @@ struct PathReceipt {
     Stamp move_stamp;
 };
 struct TerminalStageReceipt { PathReceipt original; Stamp terminal_stamp; };
+#include "wte_host_journal.inc"
 struct Publication {
     U64 operation, base;
     Intent intent;
@@ -151,6 +152,7 @@ struct Publication {
     std::optional<RebaseWitness> rebase;
     std::optional<NativeEvidence> native;
     std::map<Path,AdoptedBefore> adopted={}; // same transaction; never a separate creation/baseline event
+    std::optional<HostRequest> host=std::nullopt;
 };
 enum class Record : U64 { Init=1, Prepared=2, Committed=3, SimpleEvent=5, PreparedRebase=6, PreparedNative=7, NativeCheckpoint=8, CommittedWithStaging=9, PreparedExisting=10 };
 enum class Fault { None, AfterPrepare, AfterFirstPublish, AfterSecondPublish, AfterAllPublish, AfterCommit, BeforeSqliteCommit };

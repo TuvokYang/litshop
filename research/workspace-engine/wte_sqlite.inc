@@ -65,6 +65,7 @@ struct FrameMeta {
     U64 kind{},operation{},generation{},reversal{},at{};
     std::string actor,action,state;
     std::map<U64,IndexedVersion> versions;
+    std::optional<HostRequest> host;
 };
 void index_ref(Wire& w,FrameMeta& m) {
     auto begin=w.cursor;
@@ -76,7 +77,7 @@ void index_ref(Wire& w,FrameMeta& m) {
     auto [it,inserted]=m.versions.emplace(id,v);require(inserted||it->second==v,"version descriptor mismatch");
 }
 FrameMeta frame_meta(const Wire& source) {
-    Wire w{source.bytes};FrameMeta m;
+    Wire w{source.bytes};FrameMeta m;m.host=unwrap_host(w);
     m.kind=w.get();
     auto record=static_cast<Record>(m.kind);
     if(record==Record::Init) {
@@ -87,7 +88,8 @@ FrameMeta frame_meta(const Wire& source) {
         }
         m.state="initial";
     } else if(record==Record::Prepared||record==Record::PreparedRebase||record==Record::PreparedNative||record==Record::PreparedExisting) {
-        m.operation=w.get();m.generation=w.get();static_cast<void>(w.get());
+        m.operation=w.get();m.generation=w.get();auto mode=w.get();
+        if(m.host)require(mode==static_cast<U64>(Intent::Typed),"host journal typed intent required");
         m.actor=w.str();m.action=w.str();m.reversal=w.get();m.at=w.get();m.state="prepared";
         auto count=w.get();require(count>0&&count<=4096,"receipt index bound");
         for(U64 i=0;i<count;++i) {
@@ -120,7 +122,13 @@ FrameMeta frame_meta(const Wire& source) {
         m.operation=w.get();m.generation=w.get();m.actor=w.str();m.action=w.str();m.state=w.str();
         m.reversal=w.get();m.at=w.get();if(record==Record::NativeCheckpoint)static_cast<void>(get_native(w));
     } else throw std::runtime_error("sqlite unknown frame kind");
-    w.end();return m;
+    w.end();
+    if(m.host){
+        const auto& h=*m.host;
+        require(m.operation>0&&!m.reversal,"initial host envelope does not support reversal");
+        if(record!=Record::Committed&&record!=Record::CommittedWithStaging)require(m.actor==h.actor&&m.action==(h.checkpoint?"checkpoint":"operation"),"host actor/action mismatch");
+    }
+    return m;
 }
 struct SqlState {
     U64 seq{},generation{},pending{},last{},bytes{};
@@ -161,6 +169,42 @@ void bind_state(Statement& q,int i,const SqlState& s) {
     q.integer(i+3,s.last);q.integer(i+4,s.bytes);
 }
 #include "wte_sqlite_index_pages.inc"
+void create_host_index_schema(Db& db){
+    db.exec("CREATE TABLE IF NOT EXISTS host_requests(request_id TEXT PRIMARY KEY,operation INTEGER NOT NULL UNIQUE,"
+        "generation INTEGER NOT NULL,state TEXT NOT NULL,descriptor BLOB NOT NULL) STRICT;");
+}
+std::optional<HostIndexEntry> read_host_index_row(Db& db,const std::string& request){
+    Statement q(db.get(),"SELECT operation,generation,state,descriptor FROM host_requests WHERE request_id=?");q.text(1,request);
+    if(!q.row())return {};
+    HostIndexEntry e{parse_host_descriptor(q.string(3,true)),q.number(0),q.number(1),q.string(2)};
+    require(e.request.request_id==request&&!q.row(),"host index identity mismatch");return e;
+}
+void update_host_index(Db& db,const FrameMeta& frame){
+    if(!frame.host)return;
+    create_host_index_schema(db);const auto& host=*frame.host;
+    Statement scope(db.get(),"SELECT descriptor FROM host_requests LIMIT 1");
+    if(scope.row()){auto known=parse_host_descriptor(scope.string(0,true));require(known.workspace==host.workspace&&known.subject_kind==host.subject_kind&&known.subject==host.subject,"foreign host SQL scope");require(!scope.row(),"unexpected host index scope rows");}
+    auto old=read_host_index_row(db,host.request_id);auto next=host_index_next(old,host,frame.operation,frame.generation,frame.state).value();
+    if(old){
+        Statement q(db.get(),"UPDATE host_requests SET generation=?,state=? WHERE request_id=? AND operation=? AND generation=? AND state=? AND descriptor=?");
+        q.integer(1,next.generation);q.text(2,next.state);q.text(3,host.request_id);q.integer(4,old->operation);q.integer(5,old->generation);q.text(6,old->state);q.blob(7,host_descriptor(host));q.done();
+    }else{
+        Statement q(db.get(),"INSERT INTO host_requests VALUES(?,?,?,?,?)");q.text(1,host.request_id);q.integer(2,next.operation);q.integer(3,next.generation);q.text(4,next.state);q.blob(5,host_descriptor(host));q.done();
+    }
+    require(sqlite3_changes(db.get())==1,"host index CAS failed");
+}
+void verify_host_index(Db& db,const HostIndex& expected){
+    // Backward-readable old research databases may lack derived host table;
+    // only valid if their complete verified journal had no host envelope.
+    if(db.scalar("SELECT count(*) FROM sqlite_master WHERE type='table' AND name='host_requests'")==0){require(expected.empty(),"missing host index");return;}
+    Statement q(db.get(),"SELECT request_id,operation,generation,state,descriptor FROM host_requests ORDER BY request_id");
+    auto want=expected.begin();while(q.row()){
+        require(want!=expected.end()&&want->first==q.string(0),"unexpected host SQL index row");
+        HostIndexEntry actual{parse_host_descriptor(q.string(4,true)),q.number(1),q.number(2),q.string(3)};
+        require(actual==want->second,"host SQL index differs from authoritative frames");++want;
+    }
+    require(want==expected.end(),"missing host SQL index row");
+}
 class SqliteJournal final : public JournalPort {
     Root root_;
     Fd lock_;
@@ -212,13 +256,14 @@ public:
     }
     const Root& storage() const override{return root_;}
     std::vector<Wire> load() override {
-        db_->exec("BEGIN");SqlState derived{};std::vector<Wire> frames;std::map<U64,IndexedVersion> versions;
+        db_->exec("BEGIN");SqlState derived{};std::vector<Wire> frames;std::map<U64,IndexedVersion> versions;HostIndex hosts;
         try {
             auto persisted=read_sql_state(*db_);
             Statement q(db_->get(),"SELECT seq,kind,operation,generation,actor,action,state,reversal,event_at,payload,crc FROM frames ORDER BY seq");
             while(q.row()) {
                 Wire w{q.string(9,true)};require(crc32(w.bytes)==q.number(10),"sqlite frame CRC mismatch");
                 auto meta=frame_meta(w);derived=derived.next(meta,w.bytes.size());
+                if(meta.host)project_host(hosts,*meta.host,meta.operation,meta.generation,meta.state);
                 require(derived.seq==q.number(0)&&meta.kind==q.number(1)&&meta.operation==q.number(2)
                     &&meta.generation==q.number(3)&&meta.actor==q.string(4)&&meta.action==q.string(5)
                     &&meta.state==q.string(6)&&meta.reversal==q.number(7)&&meta.at==q.number(8),"sqlite frame index mismatch");
@@ -236,6 +281,7 @@ public:
                 versions.erase(hit);
             }
             require(versions.empty(),"sqlite version index missing");
+            verify_host_index(*db_,hosts);
             db_->exec("COMMIT");state_=derived;data_version_=db_->scalar("PRAGMA data_version");return frames;
         }catch(...){try{db_->exec("ROLLBACK");}catch(...){}throw;}
     }
@@ -262,6 +308,7 @@ public:
                     &&verify.number(2)==v.mtime_s&&verify.number(3)==v.mtime_ns&&verify.string(4,true)==v.descriptor
                     &&!verify.row(),"sqlite immutable version index collision");
             }
+            update_host_index(*db_,m);
             if(abort_next_) ::_exit(77); // real uncommitted SQLite transaction crash injection
             db_->exec("COMMIT");
             // SQLite WAL/FULL syncs the transaction; also persist the
