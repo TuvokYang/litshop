@@ -141,7 +141,16 @@ impl AgentWindow{
             if !self.chat_filing.force_flush&&saved.is_some_and(|row|row.body.messages.len()==marker.count)
                 && now.duration_since(*self.chat_filing.dirty.entry(id.clone()).or_insert(now))<Duration::from_millis(300){continue;}
             self.chat_filing.dirty.remove(id);
-            let existing=self.chat_filing.leases.get(id).cloned();let rev=saved.map(|r|r.revision);let p=owner.map(project);let mut payload=body(c,&marker);let key=id.clone();let library=self.library_root.clone();
+            // The already loaded record is the immutable in-memory prefix.
+            // File writes only submit its new suffix plus editable metadata.
+            // Never pretend an edited old message is a legitimate append.
+            if saved.is_some_and(|row|!c.messages.starts_with(&row.body.messages)){
+                changed=true;self.chat_filing.failed.insert(id.clone());
+                self.error=Some(i18n::text("agent.chat.history-changed").into());continue;
+            }
+            let existing=self.chat_filing.leases.get(id).cloned();
+            let cursor=saved.map(|r|(r.revision,r.body.messages.len()));
+            let p=owner.map(project);let mut payload=body(c,&marker);let key=id.clone();let library=self.library_root.clone();
             // Drafts remain unmodified in the editor. Persist only a projected
             // copy, never an unregistered raw key while the owner is typing.
             if c.independent{
@@ -152,7 +161,12 @@ impl AgentWindow{
             if let Err(e)=self.chat_filing.start(id,marker,None,move||{
                 let mut db=ChatCatalog::device()?;
                 let lease=match existing{Some(lease)=>lease,None=>Arc::new(db.hold(&key)?)};
-                let row=if let Some(rev)=rev{db.save_held(&lease,rev,&payload)?}else if let Some(p)=p.as_ref(){db.insert(&key,p,&payload)?}else{db.insert_independent_in(&key,&payload,&library)?};
+                let row=if let Some((rev,count))=cursor{
+                    let tail=payload.messages.get(count..).context("Saved conversation cursor changed")?;
+                    let receipt=db.append_held(&lease,rev,count,&payload.title,&payload.draft,payload.workspace_policy,tail)?;
+                    anyhow::ensure!(receipt.message_count==payload.messages.len(),"Saved conversation cursor differs");
+                    ChatRecord{id:receipt.id,revision:receipt.revision,project:receipt.project,readonly:false,body:payload}
+                }else if let Some(p)=p.as_ref(){db.insert(&key,p,&payload)?}else{db.insert_independent_in(&key,&payload,&library)?};
                 let workspace=if row.is_independent(){Some(db.independent_workspace(&key)?)}else{None};
                 Ok((row,Some(lease),workspace))
             }){changed=true;self.chat_filing.failed.insert(id.clone());self.error=Some(format!("{e:#}"));}

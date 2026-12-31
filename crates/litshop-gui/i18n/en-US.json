@@ -10338,6 +10338,10 @@
     "compact": "Folder",
     "full": "Research agents use a temporary or verified managed folder. Remove the fixed working folder from this profile."
   },
+  "agent.chat.history-changed": {
+    "compact": "History changed",
+    "full": "Previously saved messages cannot be removed or rewritten. Reload the conversation."
+  },
   "agent.chat.close-unsaved": {
     "compact": "Unsaved",
     "full": "A research conversation could not be saved. Close without these unsaved changes?"
