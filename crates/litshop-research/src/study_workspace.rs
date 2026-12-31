@@ -81,6 +81,10 @@ pub struct WorkspaceList {
     pub entries: Vec<WorkspaceEntry>,
     pub truncated: bool,
     pub skipped_unsafe: usize,
+    /// Host-only count. No sensitive path names enter tool output or archive
+    /// inventories. Distinguish deliberate exclusions from damaged entries.
+    #[serde(skip)]
+    pub skipped_sensitive: usize,
 }
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct WorkspaceRead {
@@ -751,6 +755,8 @@ use linux as platform;
 #[cfg(windows)]
 #[path = "study_workspace_windows.rs"]
 mod windows;
+#[cfg(windows)]
+pub(crate) use windows::{SecretHostDirectory,SecretHostFile};
 #[cfg(windows)]
 use windows as platform;
 #[cfg(windows)]
@@ -1480,6 +1486,8 @@ mod linux {
             )?;
             let mut entries = Vec::new();
             let mut skipped = 0;
+            let mut skipped_sensitive=0;
+            let mut sensitive_before_page_end=0;
             for name in names(&f, MAX_SCAN)? {
                 if name.eq_ignore_ascii_case(CONTROL) {
                     continue;
@@ -1487,11 +1495,17 @@ mod linux {
                 let path = dir
                     .map(|p| format!("{}/{name}", p.as_str()))
                     .unwrap_or_else(|| name.clone());
-                if RelativePath::new(&path).is_err() {
-                    skipped += 1;
+                if after.is_some_and(|cursor| path.as_str() <= cursor.as_str()) {
                     continue;
                 }
-                if after.is_some_and(|cursor| path.as_str() <= cursor.as_str()) {
+                // Do not open or stat a classified credential entry, even
+                // where a directory is otherwise within the reviewed root.
+                use litshop_plugins::sensitive_locator::{classify,SensitiveLocatorKind};
+                if classify(&path).is_some_and(|v|v.kind()!=SensitiveLocatorKind::InvalidLocator){
+                    skipped_sensitive+=1;continue;
+                }
+                if RelativePath::new(&path).is_err() {
+                    skipped += 1;
                     continue;
                 }
                 let Ok(entry) = entry_at(&f, &name) else {
@@ -1508,6 +1522,7 @@ mod linux {
                     continue;
                 };
                 entries.push(WorkspaceEntry { path, kind, size });
+                if entries.len()<=limit{sensitive_before_page_end=skipped_sensitive;}
                 if entries.len() > limit {
                     break;
                 }
@@ -1528,6 +1543,7 @@ mod linux {
                 entries,
                 truncated,
                 skipped_unsafe: skipped,
+                skipped_sensitive:if truncated{sensitive_before_page_end}else{skipped_sensitive},
             })
         }
         pub(super) fn read(
@@ -2254,6 +2270,30 @@ mod tests {
             fs::write(f.root.join("tmp"),b"existing data").unwrap();
             assert!(lease.prepare_temporary_directory(true,&||true).is_err());
             assert_eq!(fs::read(f.root.join("tmp")).unwrap(),b"existing data");
+        }
+
+        #[test]
+        fn credential_locations_do_not_enter_listings_or_workspace_access(){
+            let f=Fixture::new();
+            fs::DirBuilder::new().mode(0o700).create(f.root.join(".ssh")).unwrap();
+            f.write(".ssh/id_ed25519",b"private fixture");
+            f.write(".env.example",b"KEY=not-safe-by-name");
+            f.write("credentials.rs",b"pub struct Credentials;");
+            f.write("z.txt",b"safe");
+            let lease=f.lease(WorkspaceRights::READ_ONLY);
+            for name in [".ssh",".ssh/id_ed25519",".env.example","nested/.AWS/config"]{
+                assert!(RelativePath::new(name).is_err());
+            }
+            let first=lease.list(None,1).unwrap();
+            assert_eq!(first.entries[0].path,"credentials.rs");
+            assert_eq!(first.skipped_sensitive,2);
+            assert!(first.truncated);
+            assert_eq!(first.skipped_unsafe,0);
+            let next=lease.list_after(None,Some(&p("credentials.rs")),1).unwrap();
+            assert_eq!(next.entries[0].path,"z.txt");
+            assert_eq!(next.skipped_sensitive,0);
+            assert!(!next.truncated);
+            assert_eq!(lease.read(&p("credentials.rs"),0,128).unwrap().bytes,b"pub struct Credentials;");
         }
 
         #[test]

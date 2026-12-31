@@ -47,7 +47,7 @@ pub const XML_RESEARCH_TOOLS: &[&str] = &[
     "add_study_task","update_study_task","invalidate_study_task",
     "list_study_reference_candidates","link_study_reference","replace_study_reference",
     "list_study_task_checkpoints","append_study_task_checkpoint","inspect_study_task_dependencies",
-    "complete","ask_question","phase_report","load",
+    "complete","ask_question","phase_report","load","request_execution_secret",
 ];
 pub fn is_xml_research_tool(name: &str) -> bool { XML_RESEARCH_TOOLS.contains(&name) || crate::ptc_wire::is_name(name) }
 /// Launch-reviewed local disclosure policy shared by interactive cards and
@@ -61,7 +61,7 @@ pub fn session_read(name:&str)->bool{
     // included even when its operation is named "read".
     is_xml_research_tool(name)&&crate::agent_profiles::permission_class(name)==Some(crate::agent_profiles::PermissionClass::ScopedRead)
 }
-pub fn session_control(name:&str)->bool{matches!(name,"phase_report"|"complete"|"ask_question")}
+pub fn session_control(name:&str)->bool{matches!(name,"phase_report"|"complete"|"ask_question"|"request_execution_secret")}
 
 
 
@@ -222,6 +222,7 @@ pub fn parse_tool_call(response: &str, allowed: &[&str]) -> Result<Option<XmlToo
         "list_study_references"=>&["offset","limit"],
         "get_study_reference"=>&["id","offset","limit"],
         "search_public_literature"=>&["query","limit"],
+        "request_execution_secret"=>&["name","purpose","variable"],
         "call_reviewed_mcp_tool"=>&["selection_id","arguments"],
         "read_reviewed_mcp_resource"=>&["selection_id"],
         "list_selected_browser_page"|"list_selected_browser_links"|"find_selected_browser_identifiers"=>&[],
@@ -259,6 +260,7 @@ pub fn parse_tool_call(response: &str, allowed: &[&str]) -> Result<Option<XmlToo
         crate::public_search_wire::validate(&arguments)?;
     }
     if crate::acquisition_wire::is_tool(name){crate::acquisition_wire::parse(name,&arguments)?;}
+    if name==crate::execution_secret_wire::TOOL{crate::execution_secret_wire::parse(&arguments)?;}
     if crate::reference_wire::is_reference_tool(name){crate::reference_wire::parse(name,&arguments)?;}
     if crate::todo_wire::is_todo_tool(name){crate::todo_wire::parse(name,&arguments)?;}
     if crate::external_tool_wire::is_external_tool(name){crate::external_tool_wire::validate(name,&arguments)?;}

@@ -115,6 +115,10 @@ impl Builder<'_>{
             current(self.guard)?;
             let page=lease.list_after(dir,after.as_ref(),MAX_LIST_ENTRIES)?;
             ensure!(page.skipped_unsafe==0,"workspace contains unsafe or unreadable entries");
+            if capture&&page.skipped_sensitive>0{
+                let notice="敏感位置已排除，须通过授权凭据别名访问。";
+                if !self.manifest.limitations.iter().any(|v|v==notice){self.manifest.limitations.push(notice.into());}
+            }
             let more=page.truncated;
             ensure!(!more||!page.entries.is_empty(),"workspace listing did not advance");
             for e in page.entries {
@@ -156,13 +160,16 @@ impl Builder<'_>{
 }
 fn review_from(m:&Manifest,sha:String)->ArchiveReview{
     let mut limitations=m.limitations.clone();
+    if m.excluded.iter().any(|p|litshop_plugins::sensitive_locator::is_sensitive_locator(p)){
+        limitations.push("旧包中的敏感位置标记已隐藏。".into());
+    }
     if m.items.keys().chain(m.directories.iter()).any(|name|legacy_tmp_payload(name)){
         limitations.push("旧包中的临时工作目录将被校验但不恢复。".into());
     }
     if !m.missing_literature.is_empty(){limitations.push(format!("{} 篇关联文献缺少原件，仍保留文献索引以供定位。",m.missing_literature.len()));}
     ArchiveReview{project_id:m.project_id.clone(),name:m.name.clone(),sha256:sha,files:m.items.len() as u64,bytes:m.items.values().map(|r|r.bytes).sum(),
         linked_literature:m.items.keys().filter_map(|n|n.strip_prefix("literature/")?.strip_suffix(".lit").map(str::to_owned)).collect(),
-        excluded:m.excluded.clone(),limitations}
+        excluded:m.excluded.iter().filter(|p|!litshop_plugins::sensitive_locator::is_sensitive_locator(p)).cloned().collect(),limitations}
 }
 pub fn export_research(library:&Library,project:&StudyProject,destination:&Path,guard:&dyn Fn()->bool)->Result<ArchiveReview>{
     export_research_with_progress(library,project,destination,guard,&mut |_|{})
@@ -275,7 +282,7 @@ fn inspect(source:&Path,stage:Option<&Path>,guard:&dyn Fn()->bool,progress:&mut 
     for snap in m.results.iter().chain(&m.result_references){snap.validate()?;}
     crate::archive_collections::validate(&m.collections)?;
     ensure!(m.items.contains_key(STATE)&&m.items.contains_key(HISTORY),"incomplete research archive");
-    ensure!(m.excluded.len()<=MAX_ENTRIES&&m.excluded.iter().all(|p|RelativePath::new(p).is_ok()&&!allow_workspace(p))&&m.missing_literature.iter().all(|s|uuid(s).is_ok())&&m.limitations.len()<=20&&m.limitations.iter().all(|s|s.len()<=2048),"invalid archive metadata");
+    ensure!(m.excluded.len()<=MAX_ENTRIES&&m.excluded.iter().all(|p|litshop_plugins::validate_workspace_path_shape(p).is_ok()&&!allow_workspace(p))&&m.missing_literature.iter().all(|s|uuid(s).is_ok())&&m.limitations.len()<=20&&m.limitations.iter().all(|s|s.len()<=2048),"invalid archive metadata");
     let total=m.items.values().try_fold(0u64,|a,b|a.checked_add(b.bytes)).context("archive size overflow")?;
     ensure!(total<=MAX_TOTAL&&m.items.len()+1==z.len(),"archive inventory mismatch");
     for name in m.items.keys().chain(m.directories.iter()){
@@ -540,7 +547,7 @@ mod tests{
         drop(store);
         let target=temp.path().join("export.research");
         let expected=export_research(&lib,&project,&target,&||true)?;
-        assert_eq!(expected.project_id,p.id);assert!(expected.excluded.contains(&".env".into()));assert!(expected.excluded.contains(&"tmp".into()));assert_eq!(expected.linked_literature,[id.clone()]);
+        assert_eq!(expected.project_id,p.id);assert!(!expected.excluded.contains(&".env".into()));assert!(expected.limitations.iter().any(|v|v.contains("敏感位置已排除")));assert!(expected.excluded.contains(&"tmp".into()));assert_eq!(expected.linked_literature,[id.clone()]);
         assert!(export_research(&lib,&project,&target,&||true).is_err());
         let read=review_research(&target)?;assert_eq!(read.sha256,expected.sha256);
         let target_lib=temp.path().join("target-lib");let mut other=Library::open(&target_lib)?;

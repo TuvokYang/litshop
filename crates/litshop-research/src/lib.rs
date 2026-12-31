@@ -53,6 +53,7 @@ pub mod research_result_service;
 pub mod research_result_controller;
 pub mod effective_work;
 pub mod execution_availability;
+pub mod execution_secrets;
 use tool_runtime::{ToolId,ToolSelection,LiteratureInvocation};
 mod scope;
 pub use scope::{ResearchScopeRequest,MAX_RESEARCH_SCOPE_ITEMS,MAX_RESEARCH_SCOPE_COLLECTIONS};

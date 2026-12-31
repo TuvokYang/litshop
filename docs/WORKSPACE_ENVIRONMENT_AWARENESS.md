@@ -124,3 +124,51 @@ authorized environment binding or controlled credential handle only for a
 verified execution. The actual value, original sensitive path and arbitrary
 contents are not returned. An unregistered denied location receives a
 generic denial, never an automatically created secret or guessed alias.
+
+### Conversation send and alert semantics
+
+Ordinary composer editing remains unchanged: never mask while the owner
+types, shift a selection or rewrite the local live input. The send boundary
+creates a separate projected API message and a safe persistent transcript.
+Known credentials become scope-bound aliases; common token prefixes receive
+a fixed mask plus an opaque alias if registered. An unregistered detected
+credential can be retained in local session-only manager storage after
+owner-confirmed registration, otherwise its placeholder has no resolution.
+Never guess a credential from its mask, infer a permanent grant from sending
+a message, or register provider-generated text as an owner credential.
+
+Sensitive locator calls route to an explicit owner-reviewed credential-read
+broker rather than to unrestricted workspace file reading. A manager can
+read the exact chosen regular private file using retained no-follow identity
+and bounded bytes and return an alias. Refusal, unsafe identity or unavailable
+platform is a generic denial. A dotenv import is parsed as data, not sourced,
+and produces one separate scoped alias per selected variable. The original
+owner file is never edited or removed by the import.
+
+The owner does not require an impossible guarantee against every arbitrary
+encoding or a deliberately compromised provider/API. The enforceable
+boundary is ordinary managed credential values before model serialization,
+structured tool logging and result emission. Explicit execution environment
+injection requires actual reviewed OS containment. Deny networking by
+default, require separate exact network authorization, and emit bounded
+nonsecret alerts for detected sensitive-access attempts, suspicious
+credential output or network requests. If a configured verified reviewer is
+available, route the alert for independent review. A warning or reviewer
+observation cannot by itself grant networking. With no review authority,
+unapproved sensitive/external operations are refused. Audit coverage is
+reported honestly and is not a promise of complete arbitrary exfiltration
+detection.
+
+### Dependency environments are persistent workspace data
+
+The owner explicitly distinguishes workspace dependency directories
+`.venv/` and `node_modules/` from root `tmp/`. They are not cleanup
+candidates and must not be silently discarded during relocation,
+`.research` portability or WebDAV workspace synchronization. Preserve
+ordinary files, empty directories and dependency lockfiles using bounded
+streaming and existing reviewed storage rules. Known sensitive content
+remains excluded. A symlink to an external system interpreter is not
+authority to package the external system; preserve an explicit safe or
+unresolved link record and restore only a validated internal relative
+link or prompt the owner to rebuild the missing external environment.
+Never follow arbitrary package links outside the reviewed workspace.

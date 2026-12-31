@@ -107,7 +107,7 @@ impl SessionManager{
     }
     pub fn xml_pending_call(&self,id:&str,turn:u64)->Option<XmlToolCall>{
         let s=self.entries.get(id)?.shared.lock().ok()?;
-        let(t,c)=s.logical.review.as_ref()?;(t.turn()==turn).then(||c.clone())
+        let(t,c)=s.logical.review.as_ref()?;(t.turn()==turn&&s.result_guard.check_json(&c.arguments).is_ok()).then(||c.clone())
     }
     pub fn xml_authorize_tool(&self,id:&str,call:&XmlToolCall)->Result<XmlExecution>{
         let entry=self.entries.get(id).context("Unknown conversation")?;
@@ -115,10 +115,11 @@ impl SessionManager{
         ensure!(s.runtime_idle()&&s.logical.authorized()&&s.logical.config_current(s.status.config_revision),"XML authority changed");
         let(ticket,expected)=s.logical.review.as_ref().context("No XML tool pending")?;
         ensure!(expected==call,"XML call changed");
+        s.result_guard.check_json(&call.arguments).map_err(|_|crate::acp::native_research_denied())?;
         let t=ticket.clone();let result=s.logical.apply(LoopEvent::DecideXmlTool{ticket:t,approved:true});
         s.publish_logical();let permit=result?.context("XML tool not admitted")?;permit.claim_tool(call)?;
         s.xml_tool_admitted();
-        Ok(XmlExecution{permit,state:entry.shared.clone(),returned:false})
+        Ok(XmlExecution{permit,state:entry.shared.clone(),call:call.clone(),returned:false})
     }
     pub fn send_xml_continuation(&self,id:&str,turn:u64,wire:&str,visible:String,approved:bool)->Result<u64>{
         ensure!(approved&&!visible.trim().is_empty()&&visible.len()<=MAX_PROMPT&&wire.len()<=MAX_PROMPT,"Explicit bounded result disclosure required");
@@ -160,19 +161,26 @@ impl crate::acp::NativeLoopHost for NativeHost{
 
 /// The exact effect follows the worker, not its view: record a completion or
 /// uncertainty even if the dialog closes or its response channel is dropped.
-pub struct XmlExecution{permit:LoopPermit,state:Arc<Mutex<State>>,returned:bool}
+pub struct XmlExecution{permit:LoopPermit,state:Arc<Mutex<State>>,call:XmlToolCall,returned:bool}
 impl XmlExecution{
     pub fn guard(&self)->LoopPermit{self.permit.clone()}
     pub fn finish(mut self,result:ToolResult)->Result<Option<String>>{
         self.returned=true;
         let mut s=self.state.lock().unwrap();s.logical.awaiting_worker=false;
         if !s.logical.authorized()||!s.logical.config_current(s.status.config_revision){let _=s.logical.apply(LoopEvent::AuthorityRevoked);}
+        // Preserve exact, locally committed terminal identity. All other
+        // blocked results stay local and must not be rendered by the GUI
+        // caller (finish returns an error, not a fake successful receipt).
+        let withheld=match &result{ToolResult::Returned(v)=>s.result_guard.check_json(v).is_err(),_=>false};
+        let terminal=matches!(&result,ToolResult::Returned(v) if crate::reference_wire::terminal_receipt(&self.call.name,&self.call.arguments,v).is_some());
+        let result=if withheld&&!terminal{ToolResult::Uncertain}else{result};
         let result=s.logical.apply(LoopEvent::XmlResult{ticket:self.permit.token().clone(),result});
         if s.logical.machine.as_ref().is_some_and(|m|m.phase()==LoopPhase::Stopping){
             // This API receives a returned tool-worker result, not a cancel-button event.
             let _=s.logical.apply(LoopEvent::StopAcknowledged{uncertain:true});
         }
         s.publish_logical();result?;
+        if withheld{return Err(crate::execution_result_guard::Withheld.into());}
         Ok(s.logical.disclosure.as_ref().map(|(_,wire)|wire.clone()))
     }
 }
