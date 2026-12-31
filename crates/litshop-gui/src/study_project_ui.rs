@@ -351,7 +351,9 @@ impl ProjectUi {
         );
         self.launch(false, move || {
             let store = StudyProject::open(&root, &library)?;
-            Ok(ProjectReply::Selected(opened(&store)?))
+            let selected=opened(&store)?;
+            crate::reader_research_link::note_open(&library,&root,&selected.snapshot);
+            Ok(ProjectReply::Selected(selected))
         })
     }
     fn submit(&mut self, library: PathBuf, cx: &Context<AgentWindow>) -> Result<()> {

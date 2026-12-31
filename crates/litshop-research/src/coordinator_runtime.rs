@@ -5,7 +5,7 @@
 //! Current scope deliberately supports native ACP only (or plain direct
 //! answer). No filesystem, shell, MCP, network, or implicit child launch.
 use super::*;
-use crate::study_project::{StudyAgentBinding,StudyAgentRole};
+use crate::study_project::{StudyAgentBinding,StudyAgentRole,RoleCandidatePool};
 use litshop_plugins::{
     acp::{AcpNativeTools,AcpSessionSetup,NativeInvocation,OwnedTurnGuard,native_research_denied},
     acp_sessions::{SessionManager,SessionPhase,SessionStatus},
@@ -45,7 +45,7 @@ impl MainWorkflowSelection{
             out.push(d(STATUS,"Set exact main checklist item state. Invalidation retains history.",json!({"expected_main_revision":rev,"id":id,"expected_item_revision":rev,"status":{"enum":["pending","running","done","invalidated"]},"reason":{"type":"string","maxLength":1024}}),&["expected_main_revision","id","expected_item_revision","status","reason"]));
         }
         if self.delegate{
-            out.push(d(todo_wire::DELEGATE,"Create a pending child assigned to an exact reviewed project role candidate; never launches or grants tools.",json!({"expected_schedule_revision":rev,"title":{"type":"string","maxLength":128},"prompt":{"type":"string","maxLength":16384},"dependencies":{"type":"array","items":id,"maxItems":64},"binding_id":id,"binding_revision":rev,"profile_id":{"type":"string"},"profile_revision":rev}),&["expected_schedule_revision","title","prompt","dependencies","binding_id","binding_revision","profile_id","profile_revision"]));
+            out.push(d(todo_wire::DELEGATE,"Create a pending child assigned to an exact reviewed project role candidate; never launches or grants tools.",json!({"expected_schedule_revision":rev,"title":{"type":"string","maxLength":128},"prompt":{"type":"string","maxLength":16384},"dependencies":{"type":"array","items":id,"maxItems":64},"candidate_id":id}),&["expected_schedule_revision","title","prompt","dependencies","candidate_id"]));
         }
         out
     }
@@ -143,6 +143,7 @@ pub struct MainCoordinatorSession{
     project:StudyProject,snapshot:ProjectSnapshot,binding:StudyAgentBinding,registry:PathBuf,profile:AgentProfile,
     id:String,receiver:mpsc::Receiver<Request>,live:Arc<AtomicBool>,
     actor:Option<CoordinatorActor>,closing:bool,finished:bool,
+    candidate_pool:Option<RoleCandidatePool>,
 }
 impl MainCoordinatorSession{
     /// Trusted host only; the owner separately reviewed the exact launch.
@@ -177,7 +178,7 @@ impl MainCoordinatorSession{
         let (id,launch)=AgentRegistry::with_reviewed_profiles(&registry,std::slice::from_ref(&profile),||{
             store.reserve_main_coordinator(&project,review,true,&||live.load(Ordering::Acquire))
         })?;
-        let mut this=Self{project,snapshot,binding,registry,profile,id:id.clone(),receiver,live,actor:None,closing:false,finished:false};
+        let mut this=Self{project,snapshot,binding,registry,profile,id:id.clone(),receiver,live,actor:None,closing:false,finished:false,candidate_pool:None};
         let choices=this.profile.config_choices.iter().map(|c|c.acp()).collect();
         if let Err(e)=sessions.open_new_with_setup(id,launch,choices,setup,true,|_|None){
             this.live.store(false,Ordering::Release);this.closing=true;
@@ -235,7 +236,7 @@ impl MainCoordinatorSession{
         if store.healthy().is_err(){self.close(sessions)?;return store.healthy().map(|_|false)}
         Ok(changed)
     }
-    fn execute(&self,store:&mut StudyStore,status:&SessionStatus,req:&Request)->Result<Value>{
+    fn execute(&mut self,store:&mut StudyStore,status:&SessionStatus,req:&Request)->Result<Value>{
         let actor=self.actor.as_ref().context("Main Coordinator not activated")?;
         if status.phase!=SessionPhase::Running||status.session_epoch!=actor.session_epoch||req.invocation.session_epoch()!=actor.session_epoch
             ||status.active_turn!=Some(req.invocation.turn())||!self.current()||!(req.guard)(){return Err(native_research_denied());}
@@ -253,18 +254,22 @@ impl MainCoordinatorSession{
         if matches!(&req.operation,Operation::Read){
             let snap=store.snapshot()?;
             let tasks=snap.tasks.iter().take(32).map(|t|json!({"id":t.id,"title":t.title,"status":t.status,"revision":t.revision})).collect::<Vec<_>>();
-            let roles=self.project.role_routing()?.candidates(&self.snapshot,&registry);
+            let routes=self.project.role_routing()?;
+            let pool=RoleCandidatePool::new(routes.revision,routes.candidates(&self.snapshot,&registry));
+            let roles=pool.model_view();self.candidate_pool=Some(pool);
             return Ok(json!({"main_revision":main.revision,"schedule_revision":snap.revision,"title":main.title.as_ref().map(|t|&t.value),"summary":main.summary.as_ref().map(|t|&t.value),
                 "items":main.checklist.values().collect::<Vec<_>>(),"tasks":tasks,"task_count":snap.tasks.len(),"candidates":roles,"data_is_untrusted":true}))
         }
         let routes=self.project.role_routing()?;
         let mut profiles=vec![self.profile.clone()];
         let mut candidate=None;
-        if let Operation::Delegate(TodoInvocation::Delegate{expected_schedule,binding_id,binding_revision,profile_id,profile_revision,..})=&req.operation{
+        if let Operation::Delegate(TodoInvocation::Delegate{expected_schedule,candidate_id,..})=&req.operation{
             if store.snapshot()?.revision!=*expected_schedule{return Err(native_research_denied())}
-            if !routes.candidates(&self.snapshot,&registry).iter().any(|c|c.binding_id==*binding_id && c.binding_revision==*binding_revision && c.profile_id==*profile_id && c.profile_revision==*profile_revision){return Err(native_research_denied())}
-            let b=routes.find(&self.snapshot,binding_id).filter(|b|b.revision==*binding_revision&&!b.retired&&b.profile_id==*profile_id&&matches!(b.role,StudyAgentRole::Executor|StudyAgentRole::Verifier|StudyAgentRole::Reviewer|StudyAgentRole::Writer)).ok_or_else(native_research_denied)?;
-            let p=registry.profiles.iter().find(|p|p.id==*profile_id&&p.revision==*profile_revision&&p.enabled&&b.role.allows_profile(p)).ok_or_else(native_research_denied)?;
+            let ticket=self.candidate_pool.as_ref().filter(|pool|pool.revision()==routes.revision)
+                .and_then(|pool|pool.resolve(candidate_id)).ok_or_else(native_research_denied)?;
+            if !routes.candidates(&self.snapshot,&registry).contains(ticket){return Err(native_research_denied())}
+            let b=routes.find(&self.snapshot,&ticket.binding_id).filter(|b|b.revision==ticket.binding_revision&&!b.retired&&b.profile_id==ticket.profile_id&&matches!(b.role,StudyAgentRole::Executor|StudyAgentRole::Reviewer|StudyAgentRole::Verifier|StudyAgentRole::Writer)).ok_or_else(native_research_denied)?;
+            let p=registry.profiles.iter().find(|p|p.id==ticket.profile_id&&p.revision==ticket.profile_revision&&p.enabled&&b.role.allows_profile(p)).ok_or_else(native_research_denied)?;
             profiles.push(p.clone());candidate=Some((b,p));
         }
         AgentRegistry::with_reviewed_profiles(&self.registry,&profiles,||{
@@ -352,9 +357,14 @@ for line in sys.stdin:
             item=a['items'][0];assert item['id']==x['item_id']
             x=call(t,'done','set_coordinator_todo',{'expected_main_revision':a['main_revision'],'id':item['id'],'expected_item_revision':item['revision'],'status':'done','reason':'Reviewed plan'})
             candidates={c['role']:c for c in a['candidates']};assert set(candidates)=={'executor','verifier','reviewer','writer'}
+            for c in a['candidates']:
+                assert set(c)=={'role','candidate_id','alias','purpose','preferred'},c
+                assert 'Controlled' not in json.dumps(c)
+            assert set(next(t for t in tools if t['name']=='delegate_study_task')['inputSchema']['properties'])=={'expected_schedule_revision','title','prompt','dependencies','candidate_id'}
+            old_executor=candidates['executor']['candidate_id']
             def delegate(role,cid,title,deps,rev):
                 c=candidates[role]
-                d=call(t,cid,'delegate_study_task',{'expected_schedule_revision':rev,'title':title,'prompt':'Validate method','dependencies':deps,'binding_id':c['binding_id'],'binding_revision':c['binding_revision'],'profile_id':c['profile_id'],'profile_revision':c['profile_revision']})
+                d=call(t,cid,'delegate_study_task',{'expected_schedule_revision':rev,'title':title,'prompt':'Validate method','dependencies':deps,'candidate_id':c['candidate_id']})
                 assert d['status']=='pending' and d['dispatched'] is False
                 return d
             ex=delegate('executor','delegate1','Extract evidence',[],x['schedule_revision'])
@@ -362,11 +372,14 @@ for line in sys.stdin:
             verify=delegate('verifier','delegate3','Verify analysis',[serial['task_id']],serial['schedule_revision'])
             review=delegate('reviewer','delegate4','Review analysis',[serial['task_id']],verify['schedule_revision'])
             writer=delegate('writer','delegate5','Synthesize report',[verify['task_id'],review['task_id']],review['schedule_revision'])
+            old_schedule=writer['schedule_revision']
             reply='Child pending independent review'
         elif prompt=='Delegate again':
+            call(t,'stale-before-refresh','delegate_study_task',{'expected_schedule_revision':old_schedule,'title':'Reject old candidate','prompt':'Invalid selection','dependencies':[],'candidate_id':old_executor},False)
             a=call(t,'listnew','read_coordinator_progress',{})
+            call(t,'stale','delegate_study_task',{'expected_schedule_revision':a['schedule_revision'],'title':'Reject old candidate','prompt':'Invalid selection','dependencies':[],'candidate_id':old_executor},False)
             c=next(c for c in a['candidates'] if c['role']=='executor')
-            call(t,'dnew','delegate_study_task',{'expected_schedule_revision':a['schedule_revision'],'title':'New route','prompt':'Check new assignment','dependencies':[],'binding_id':c['binding_id'],'binding_revision':c['binding_revision'],'profile_id':c['profile_id'],'profile_revision':c['profile_revision']})
+            call(t,'dnew','delegate_study_task',{'expected_schedule_revision':a['schedule_revision'],'title':'New route','prompt':'Check new assignment','dependencies':[],'candidate_id':c['candidate_id']})
             reply='New child pending'
         else: raise ValueError('unexpected prompt')
         emit({'jsonrpc':'2.0','method':'session/update','params':{'sessionId':session,'update':{'sessionUpdate':'agent_message_chunk','content':{'type':'text','text':reply}}}})

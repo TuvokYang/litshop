@@ -1517,6 +1517,13 @@
     "compact": "返回",
     "full": "返回文献"
   },
+  "reader.tabs.link-research": {"compact": "添加到研究", "full": "添加到研究"},
+  "reader.tabs.more": {"compact": "更多", "full": "更多"},
+  "reader.tabs.close": {"compact": "关闭", "full": "关闭"},
+  "reader.tabs.close-others": {"compact": "关闭其它", "full": "关闭其它"},
+  "reader.tabs.close-all": {"compact": "全部关闭", "full": "全部关闭"},
+  "reader.tabs.close-left": {"compact": "关闭左侧", "full": "关闭左侧"},
+  "reader.tabs.close-right": {"compact": "关闭右侧", "full": "关闭右侧"},
   "close-reader-tab": {
     "compact": "关闭",
     "full": "×"
@@ -8725,6 +8732,11 @@
   "study.create.no-assignment": { "compact": "未指定", "full": "未指定" },
   "study.create.bad-workspace": { "compact": "路径", "full": "请输入工作区的绝对路径" },
   "study.create.workspace-text": { "compact": "路径", "full": "无法无损显示此目录的路径" },
+  "reader.research.review-again": { "compact": "研究关联已更新。要读取新文献的内容，请在新会话中重新授权文献工具。", "full": "研究关联已更新。要读取新文献的内容，请在新会话中重新授权文献工具。" },
+  "reader.research.link": { "compact": "添加到研究", "full": "添加到研究" },
+  "reader.research.apply": { "compact": "应用", "full": "应用" },
+  "reader.research.search": { "compact": "搜索研究", "full": "搜索研究" },
+  "reader.research.linked": { "compact": "已关联到研究", "full": "已关联到研究" },
   "study.create.apply": { "compact": "应用", "full": "创建研究项目" },
   "study.create": {
     "compact": "新建",

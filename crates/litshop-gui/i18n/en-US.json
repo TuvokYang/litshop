@@ -1517,6 +1517,13 @@
     "compact": "Back",
     "full": "Return to the literature item"
   },
+  "reader.tabs.link-research": {"compact": "Add to research", "full": "Add to research"},
+  "reader.tabs.more": {"compact": "More", "full": "More"},
+  "reader.tabs.close": {"compact": "Close", "full": "Close"},
+  "reader.tabs.close-others": {"compact": "Close others", "full": "Close others"},
+  "reader.tabs.close-all": {"compact": "Close all", "full": "Close all"},
+  "reader.tabs.close-left": {"compact": "Close to the left", "full": "Close to the left"},
+  "reader.tabs.close-right": {"compact": "Close to the right", "full": "Close to the right"},
   "close-reader-tab": {
     "compact": "Close",
     "full": "Close this tab"
@@ -8725,6 +8732,11 @@
   "study.create.no-assignment": { "compact": "Unset", "full": "Not assigned" },
   "study.create.bad-workspace": { "compact": "Path", "full": "Enter an absolute workspace path" },
   "study.create.workspace-text": { "compact": "Path", "full": "This directory path cannot be displayed without loss" },
+  "reader.research.review-again": { "compact": "The project references changed. Review literature tool access in a new session to read the linked content.", "full": "The project references changed. Review literature tool access in a new session to read the linked content." },
+  "reader.research.link": { "compact": "Add to research", "full": "Add to research" },
+  "reader.research.apply": { "compact": "Apply", "full": "Apply" },
+  "reader.research.search": { "compact": "Search research projects", "full": "Search research projects" },
+  "reader.research.linked": { "compact": "Document linked to research", "full": "Document linked to research" },
   "study.create.apply": { "compact": "Apply", "full": "Create research project" },
   "study.create": {
     "compact": "Create",
