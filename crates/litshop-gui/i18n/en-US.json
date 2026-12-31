@@ -1,4 +1,11 @@
 {
+  "study.extensions": {"compact": "Extensions", "full": "Extensions"},
+  "study.extensions.apply": {"compact": "Apply", "full": "Apply"},
+  "study.extensions.builtin": {"compact": "Built-in", "full": "Built-in"},
+  "study.extensions.global": {"compact": "Global", "full": "Global"},
+  "study.extensions.workspace": {"compact": "Workspace", "full": "Workspace"},
+  "study.extensions.task": {"compact": "Task", "full": "Task"},
+  "study.extensions.retry": {"compact": "Extensions changed or are unavailable. Reopen to review.", "full": "Extensions changed or are unavailable. Reopen to review."},
   "notify.history": { "compact": "Notifications", "full": "Notifications" },
   "notify.empty": { "compact": "Empty", "full": "No notifications" },
   "feedback.dismiss": {

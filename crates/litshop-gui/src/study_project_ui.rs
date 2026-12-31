@@ -13,6 +13,8 @@ use litshop_research::study_scheduler::TaskStatus;
 pub(super) mod dashboard;
 #[path="study_todo_history_ui.rs"]
 mod todo_history_ui;
+#[path="study_extension_ui.rs"]
+mod extension_ui;
 #[path="study_workspace_sync_ui.rs"]
 mod workspace_sync_ui;
 #[path="study_work_cache.rs"]
@@ -1396,6 +1398,9 @@ impl AgentWindow {
                                         },
                                     )),
                             )
+                            .child(compact(enabled,"study-extensions","list","study.extensions").on_click(cx.listener(move|this,_,window,cx|{
+                                if enabled {let r=this.open_study_extensions(window,cx);this.report(r,cx);}
+                            })))
                             .child(label_action(enabled,"study-agent-roles","agent","study.agent.title").on_click(cx.listener(move|this,_,window,cx|{
                                 if enabled {let r=this.open_study_agents(window,cx);this.report(r,cx);}
                             })))

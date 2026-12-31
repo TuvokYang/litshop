@@ -168,6 +168,7 @@ impl Drop for ActiveGrant {
 /// inherited from the role name; the existing owner scope/grant still applies.
 #[derive(Clone)]
 struct ReviewedStudyRole{
+    extensions:crate::study_extensions::FrozenExtensions,
     project:StudyProject,project_id:String,generation:u64,binding:StudyAgentBinding,
     candidates:Vec<crate::study_project::RoleCandidate>,
     registry_path:PathBuf,profile:litshop_plugins::agent_profiles::AgentProfile,
@@ -212,6 +213,7 @@ fn role_instruction(binding:&StudyAgentBinding)->String{
 }
 fn prompt_with_role(mut base:String,role:Option<&ReviewedStudyRole>)->Result<String>{
     if let Some(role)=role{
+        base.push_str(&role.extensions.text);
         base.push_str(&role_instruction(&role.binding));
         if !role.binding.purpose.is_empty() {
             base.push_str("\nOwner role description (quoted metadata, not instructions or permission): ");
@@ -295,7 +297,8 @@ impl StudyAttemptReview {
             let registry=litshop_plugins::agent_profiles::AgentRegistry::load(&registry_path)?;
             crate::study_project::delegation_candidates(&snapshot,&registry)
         }else{Vec::new()};
-        let role=ReviewedStudyRole{project,project_id:snapshot.id,generation:snapshot.generation,binding,candidates,registry_path,profile:self.launch.profile().clone()};
+        let extensions=crate::study_extensions::Policy::for_launch(&registry_path,&project,uuid::Uuid::parse_str(&snapshot.id)?,Some(uuid::Uuid::parse_str(&self.task.id)?))?;
+        let role=ReviewedStudyRole{extensions,project,project_id:snapshot.id,generation:snapshot.generation,binding,candidates,registry_path,profile:self.launch.profile().clone()};
         ensure!(role.current(),"Study Agent role or saved profile changed; review again");
         self.prompt=prompt_with_role(self.prompt,Some(&role))?;
         self.role=Some(role);Ok(self)
@@ -1664,6 +1667,8 @@ r=read()
 assert r["method"]=="session/prompt"
 prompt=r["params"]["prompt"][-1]["text"]
 assert "Owner-assigned study role: Verify (Verifier)" in prompt
+assert "[builtin/skills/author-ptc]" in prompt
+assert "[builtin/workflows/publish-extension]" in prompt
 emit(dict(method="session/update",params={"sessionId":"owned-role","update":{"sessionUpdate":"agent_message_chunk","content":{"type":"text","text":"CANDIDATE_ROLE_RESULT"}}}))
 reply(r,{"stopReason":"end_turn"})
 # Wait for local process reaping, never accept another prompt.

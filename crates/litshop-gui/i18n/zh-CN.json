@@ -1,4 +1,11 @@
 {
+  "study.extensions": {"compact": "扩展", "full": "扩展"},
+  "study.extensions.apply": {"compact": "应用", "full": "应用"},
+  "study.extensions.builtin": {"compact": "内置", "full": "内置"},
+  "study.extensions.global": {"compact": "全局", "full": "全局"},
+  "study.extensions.workspace": {"compact": "工作区", "full": "工作区"},
+  "study.extensions.task": {"compact": "任务", "full": "任务"},
+  "study.extensions.retry": {"compact": "扩展已更改或不可用，请重新打开。", "full": "扩展已更改或不可用，请重新打开。"},
   "notify.history": { "compact": "通知", "full": "通知" },
   "notify.empty": { "compact": "暂无", "full": "暂无通知" },
   "feedback.dismiss": {

@@ -9,6 +9,21 @@ use std::path::{Path, PathBuf};
 
 #[derive(Subcommand)]
 pub(crate) enum StudyCommand {
+    /// Discover authoring skills/workflows and approved workspace documents.
+    Extensions {
+        project: PathBuf,
+        #[arg(long)] task: Option<String>,
+        /// Show the exact document for fingerprinted local owner review.
+        #[arg(long)] inspect: Option<String>,
+    },
+    /// Set an extension selection without changing any active session.
+    ExtensionSet {
+        project: PathBuf, id: String,
+        #[arg(long)] digest: String,
+        #[arg(long,value_enum)] scope: ExtensionLevel,
+        #[arg(long)] task: Option<String>,
+        #[arg(long,action=clap::ArgAction::Set,required=true)] enabled: bool,
+    },
     /// Inspect implemented native literature tool definitions (not a grant).
     ToolCatalog,
     /// Create an independent study project outside the literature library.
@@ -107,6 +122,9 @@ pub(crate) enum StudyCommand {
     TaskHistory { project: PathBuf, #[arg(long, default_value_t = 0)] after: u64, #[arg(long, default_value_t = 100)] limit: usize },
 }
 
+#[derive(Clone,Copy,clap::ValueEnum)]
+pub(crate) enum ExtensionLevel{Global,Workspace,Task}
+
 fn print<T: serde::Serialize>(value: &T) -> Result<()> {
     println!("{}", serde_json::to_string_pretty(value)?);
     Ok(())
@@ -141,6 +159,29 @@ fn spec(title: &str, prompt: &str, dependencies: &[String], parent: &Option<Stri
 
 pub(crate) fn run(library: &Path, command: &StudyCommand) -> Result<()> {
     match command {
+        StudyCommand::Extensions{project:path,task,inspect}=>{
+            use litshop_research::{study_extensions::*,study_workspace::WorkspaceRights};
+            let p=project(library,path)?;
+            let lease=p.review_workspace()?.approve(true,WorkspaceRights::READ_ONLY)?;
+            let catalog=discover(&lease)?;
+            if let Some(id)=inspect{
+                let doc=catalog.entries.iter().find(|e|&e.id==id).ok_or_else(||anyhow::anyhow!("unknown extension"))?;
+                return print(&serde_json::json!({"document":doc,"content":doc.content()}))
+            }
+            let policy=Policy::device()?;
+            let rows=catalog.entries.iter().map(|r|Ok(serde_json::json!({"document":r,"enabled":policy.enabled(r,lease.project_id(),task.as_deref().map(str::parse).transpose()?)?}))).collect::<Result<Vec<_>>>()?;
+            print(&serde_json::json!({"resources":rows,"skipped":catalog.skipped}))
+        }
+        StudyCommand::ExtensionSet{project:path,id,digest,scope,task,enabled}=>{
+            use litshop_research::{study_extensions::*,study_workspace::WorkspaceRights};
+            let p=project(library,path)?;
+            let lease=p.review_workspace()?.approve(true,WorkspaceRights::READ_ONLY)?;
+            let catalog=discover(&lease)?;
+            let scope=match (scope,task){(ExtensionLevel::Global,None)=>Scope::Global,(ExtensionLevel::Workspace,None)=>Scope::Workspace(lease.project_id()),(ExtensionLevel::Task,Some(t))=>Scope::Task(lease.project_id(),t.parse()?),_=>anyhow::bail!("--task is required only for task scope")};
+            let policy=Policy::device()?;
+            policy.set(&catalog,id,scope,*enabled,digest)?;
+            print(&serde_json::json!({"id":id,"enabled":enabled,"live_sessions_changed":false}))
+        }
         StudyCommand::ToolCatalog => {
             use litshop_research::tool_runtime::tool_registry;
             let tools = tool_registry().iter().map(|d| serde_json::json!({
