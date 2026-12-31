@@ -38,7 +38,7 @@
 - 第二步在**真实受控 writer namespace** 内替换原 Engine publication receipt/position 和 recovery 跨状态协议；模拟 syscall 成功、sync 未完成、各路径步骤之间退出、保留槽冲突、父目录移动和写入句柄变化。用户可见恢复必须从同一 PREPARED/retention evidence 出发，支持安全终止或明确 hold，不扩大数据删除范围。还需独立测试真实断电持久性和并行 reader 可见性；过程退出不是断电证明。
 - 最后按各平台及真实具备 admission 的卷逐一测试全部语义：若该平台没有实际排他/原件保全/路径安全/终端持久性，拒绝可逆发表。native process isolation、普通结果发布、typed host 权限与原始数据版本依然是独立 gate，MXC 不因此启用。
 
-此方案只选择底层发布原语；未关闭 P0 namespace 的生产准入项，不发布 dev，不声称已支持任意程序副作用的可逆性。
+此方案只选择底层发布原语；未关闭 P0 namespace 的生产准入项，不发布 dev，不声称已支持任意程序副作用的可逆性。 具体如何接入同一个 PREPARED/TERMINAL 与 fresh owner recovery 的候选状态机、步骤收据和纯映射验证，见 [保留槽日志集成](RETENTION_JOURNAL_INTEGRATION.md)。
 
 ## 实际局部原语证据
 
