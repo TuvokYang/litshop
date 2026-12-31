@@ -151,17 +151,21 @@ impl NativeResearchOwnerRuntime{
     }
     pub(crate) fn prepare_delegated_scope(&mut self,selected:Vec<DelegatedRoleSelection>,
         max_parallel:usize,runner_limit:usize)->Result<DelegatedRunScopeReview>{
+        self.prepare_delegated_scope_with_reads(selected,vec![],max_parallel,runner_limit)
+    }
+    pub(crate) fn prepare_delegated_scope_with_reads(&mut self,selected:Vec<DelegatedRoleSelection>,
+        reads:Vec<crate::delegated_run_policy::DelegatedRoleReadSelection>,max_parallel:usize,runner_limit:usize)->Result<DelegatedRunScopeReview>{
         self.delegated_review=None;
         ensure!(!self.closing&&self.delegation_enabled,"Coordinator delegation capability not selected or owner closing");
-        let actor=self.coordinator.as_ref().context("Actual Coordinator unavailable")?.live_reclaim_actor(&self.coordinator_sessions)?;
+        let actor=self.coordinator.as_ref().context("Actual Coordinator unavailable")?.live_delegation_actor(&self.coordinator_sessions)?;
         let nonce=Uuid::new_v4();
-        let review=DelegatedRunScopeReview::prepare(self.id,nonce,&self.project,actor,&default_registry_path()?,selected,max_parallel,runner_limit)?;
+        let review=DelegatedRunScopeReview::prepare(self.id,nonce,&self.project,actor,&default_registry_path()?,selected,reads,max_parallel,runner_limit)?;
         self.delegated_review=Some(nonce);Ok(review)
     }
     pub(crate) fn approve_delegated_scope(&mut self,review:DelegatedRunScopeReview,approved:bool,
         questions:Option<DelegatedQuestionHandler>)->Result<()>{
         let nonce=self.delegated_review.take().context("No exact group run review")?;
-        let actor=self.coordinator.as_ref().context("Actual Coordinator unavailable")?.live_reclaim_actor(&self.coordinator_sessions)?;
+        let actor=self.coordinator.as_ref().context("Actual Coordinator unavailable")?.live_delegation_actor(&self.coordinator_sessions)?;
         let scope=review.approve(&actor,self.id,nonce,approved,questions)?;
         self.delegated_scope=Some(scope);Ok(())
     }
@@ -169,12 +173,12 @@ impl NativeResearchOwnerRuntime{
     pub(crate) fn next_delegated_candidate(&mut self,store:&StudyStore,active:usize,runner_limit:usize)->Result<Option<DelegatedCandidate>>{
         let Some(scope)=self.delegated_scope.as_mut()else{return Ok(None)};
         let actor=match self.coordinator.as_ref().context("Actual Coordinator unavailable")
-            .and_then(|c|c.live_reclaim_actor(&self.coordinator_sessions)){
+            .and_then(|c|c.live_delegation_actor(&self.coordinator_sessions)){
             Ok(a)=>a,Err(_)=>{self.revoke_delegated_scope();self.notify(NativeResearchNotice::DelegatedRunUnavailable{task_id:None});return Ok(None)}
         };
         let progress=store.coordinator_progress()?.context("Coordinator journal unavailable")?;
         let schedule=store.snapshot()?;
-        match scope.next(&actor,&progress,&schedule,active,runner_limit){
+        match scope.next(&actor,&progress,&schedule,store,active,runner_limit){
             Ok(candidate)=>Ok(candidate),
             Err(_)=>{self.revoke_delegated_scope();self.notify(NativeResearchNotice::DelegatedRunUnavailable{task_id:None});Ok(None)}
         }
@@ -184,14 +188,14 @@ impl NativeResearchOwnerRuntime{
         // consume its one-use nonce just because no policy is approved yet.
         self.delegated_scope.as_ref()?;
         let result=self.delegated_scope.as_ref().and_then(|scope|
-            self.coordinator.as_ref().and_then(|c|c.live_reclaim_actor(&self.coordinator_sessions).ok())
+            self.coordinator.as_ref().and_then(|c|c.live_delegation_actor(&self.coordinator_sessions).ok())
                 .and_then(|actor|scope.status(&actor,runner_limit).ok()));
         if result.is_none(){self.revoke_delegated_scope();}
         result
     }
     pub(crate) fn delegated_admission_current(&self,fence:&DelegatedAdmissionFence)->bool{
         self.delegated_scope.as_ref().zip(self.coordinator.as_ref()).is_some_and(|(scope,c)|
-            c.live_reclaim_actor(&self.coordinator_sessions).is_ok_and(|actor|scope.admission_current(&actor,fence)))
+            c.live_delegation_actor(&self.coordinator_sessions).is_ok_and(|actor|scope.admission_current(&actor,fence)))
     }
     pub(crate) fn delegated_notice(&mut self,task_id:String,run_id:Option<String>){
         self.notify(match run_id{Some(run_id)=>NativeResearchNotice::DelegatedRunStarted{task_id,run_id},

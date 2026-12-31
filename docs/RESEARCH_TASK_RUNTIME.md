@@ -69,3 +69,45 @@ ACP clients receive messages at a negotiated safe boundary (native inbox tools d
 Keep the durable domain project, literature, workspace and result ownership in Litshop. Use an interchangeable provider/runtime adapter and host-native tool registry, not a new provider-specific model loop. Dline standalone eventually owns task execution, A2A, coordination, model configuration and reusable sessions. During transition, exactly one scheduler/router is authoritative for any study; stop/quiesce existing local attempts, export pinned identities/cursors and reconcile the destination before switching writers. Litshop receives committed execution projections via protobuf RPC and supplies authorized domain tools via the host bridge. No dual writes, silent fallback or duplicated approval authority.
 
 Acceptance gates: real same-group A->B request/reply and group delivery receipts; self/cross-group refusal; stale epoch/replay rejection; recovered inbox without duplicate committed effect; pending-to-ready DAG dispatch; nested spawn under bounded capacity; persistent task resumes and one-shot stays off sidebar; profile default changes do not alter existing attempts; coordinator uniqueness; real RPC board paths and receipts; provider disconnect/uncertain delivery explicitly reported. Use synthetic ACP peers first, then actual eligible providers.
+
+### Owner-reviewed automatic child read scopes
+
+The native group admission review remains lifecycle-only by default. The
+additive `prepare_native_delegated_runs_with_reads` entry can explicitly
+select read tools and exact currently attached literature IDs for each selected
+delegated role. The role/profile/transport ceiling and canonical provider
+schemas are checked before owner approval. The owner-visible disclosure retains
+the selected literature metadata/revision and the complete retained project
+metadata/history that an explicitly enabled project tool may return. Never put
+owner authorization details in a model-facing tool description.
+
+One approval is sufficient for subsequent exact Coordinator-delegated,
+dependency-ready children under that unchanged group policy and role. Every
+actual child receives a new independently revocable ResearchSessionLease
+using the existing reviewed scheduler claim/lifecycle path. Project generation,
+role/profile and selected immutable manifest evidence are checked again at
+the actual claim boundary. A selected literature version change denies future
+admission and any subsequent literature read in an admitted attempt; the
+before/after read verification prevents release of stale results. A retained
+project-only metadata read remains scoped to the unchanged reviewed project
+snapshot. Group revoke still stops future launches, whereas cancelling/closing
+an admitted task independently revokes its own lease. No workspace, arbitrary
+library, write, execution, network, secret or connector permission is inherited.
+
+For actual data transmission, a selected read is fenced once more by the
+native host immediately after the result-content guard and again after encoding
+at the actual ACP writer admission. The first refusal is a definite read denial; a
+later refusal after the logical return receipt does not falsely acknowledge
+that old value as transmitted. For XML the queued continuation carries its
+exact tool identity and a host-only release guard. It is revalidated before
+queue admission, by the command worker before journaling, and again after
+encoding at the next provider prompt writer admission, outside session-state
+and prompt-admission locks. A failed final check prevents enqueueing the old
+wire. The writer thread and OS pipe are asynchronous: no atomic physical
+transmission guarantee is implied against external mutation or revocation
+*after* the final admission check.
+
+The native scoped read method and actual synthetic ACP regression fixture are
+separate from the owner configuration UI. The new feature must pass actual
+two-child admission, selected/unselected/unrelated source reads, stale revision,
+association invalidation, and independent lease revocation tests before release.

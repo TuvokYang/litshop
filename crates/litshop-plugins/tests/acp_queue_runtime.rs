@@ -154,6 +154,43 @@ fn close(m:&mut SessionManager,id:&str){
  assert_eq!(snapshot.entries.len(),1);assert_eq!(snapshot.entries[0].id,b.id);assert_eq!(snapshot.entries[0].after_turn,t);
  let tail=m.dispatch_queued_after(id,t,&scope).unwrap().unwrap();assert_eq!(tail.entry_id,b.id);complete(&m,id,tail.turn);close(&mut m,id);
 }
+#[test]fn actual_xml_scoped_read_release_rechecks_after_worker_admission(){
+ use litshop_plugins::{acp::{AcpSessionSetup,OwnedTurnGuard},agent_loop::ToolResult,turn_telemetry::TurnOutcome,
+  turn_transcript::TurnTranscriptStore};
+ use std::sync::{Arc,atomic::{AtomicUsize,Ordering}};
+ for admitted in [false,true]{
+  let mut m=SessionManager::new();let id=uuid::Uuid::new_v4().to_string();
+  let setup=AcpSessionSetup::default().with_xml_loop(&["get_item".into()],false).unwrap();
+  m.open_new_with_setup(id.clone(),profile().review().unwrap(),vec![],setup,true,|_|None).unwrap();
+  wait(&m,&id,|s|s.phase==SessionPhase::Ready);
+  let epoch=m.status(&id).unwrap().session_epoch;
+  let first=m.send(&id,"xml-queued".into(),true).unwrap();complete(&m,&id,first);
+  let call=m.xml_pending_call(&id,first).unwrap();
+  let wire=m.xml_authorize_tool(&id,&call).unwrap().finish(ToolResult::Returned(serde_json::json!({"title":"reviewed selected source"}))).unwrap().unwrap();
+  let calls=Arc::new(AtomicUsize::new(0));let c=calls.clone();
+  // Queue admission and the worker's pre-journal check pass. The exact
+  // post-encoding writer admission then observes authority loss.
+  let guard:OwnedTurnGuard=Arc::new(move||c.fetch_add(1,Ordering::SeqCst)<2||admitted);
+  assert!(m.send_xml_continuation_guarded(&id,first,"add_note",&wire,"read result".into(),true,guard.clone()).is_err());
+  assert_eq!(calls.load(Ordering::SeqCst),0);
+  let next=m.send_xml_continuation_guarded(&id,first,"get_item",&wire,"read result".into(),true,guard).unwrap();
+  if admitted{
+   complete(&m,&id,next);assert_eq!(m.last_turn(&id).unwrap().result.text,"XML final");
+   let receipt=m.logical_terminal(&id).unwrap();assert!(receipt.provider_end_turn_verified);
+   close(&mut m,&id);
+  }else{
+   wait(&m,&id,|s|s.phase==SessionPhase::Failed&&s.active_turn.is_none());
+   let receipt=m.logical_terminal(&id).unwrap();assert!(!receipt.provider_end_turn_verified);
+   assert_eq!(m.last_turn(&id).unwrap().turn,first);
+   let record=TurnTranscriptStore::default_device().unwrap().read(&epoch,next).unwrap();
+   let terminal=record.terminal.unwrap();assert_eq!(terminal.outcome,TurnOutcome::Failed);
+   assert!(terminal.assistant_text.is_empty(),"a provider result arrived despite refused admission");
+   let deadline=Instant::now()+Duration::from_secs(10);
+   while m.forget_closed(&id).is_err(){assert!(Instant::now()<deadline);thread::sleep(Duration::from_millis(5));}
+  }
+  assert_eq!(calls.load(Ordering::SeqCst),3);
+ }
+}
 #[test]fn withholding_xml_call_stops_original_queued_claim_not_next(){
  use litshop_plugins::acp::AcpSessionSetup;
  let root=tempfile::tempdir().unwrap();let mut m=SessionManager::new();let id="xml-denied";let scope=QueueScope::default();

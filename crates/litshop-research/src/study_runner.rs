@@ -59,7 +59,7 @@ pub struct StudyAttemptResearch {
     pub system_prompt: String,
 }
 
-fn scheduled_operation_writes(name:&str)->Option<bool>{
+pub(crate) fn scheduled_operation_writes(name:&str)->Option<bool>{
     match name {
             "search_library"|"get_item"|"get_verified_excerpt"|"get_attachment_info"|"get_attachment_excerpt"|litshop_plugins::evidence_wire::TOOL|"verify_evidence_note"|"read_evidence_receipt_quote"|"read_pdf_region"|
             "get_study_project"|"list_study_references"|"get_study_reference"|
@@ -78,7 +78,7 @@ fn role_allows_catalog(role:Option<StudyAgentRole>,definitions:&[Value])->Result
     }
     Ok(())
 }
-fn profile_allows_catalog(launch:&AgentLaunchReview, definitions:&[Value]) -> Result<()> {
+pub(crate) fn profile_allows_catalog(launch:&AgentLaunchReview, definitions:&[Value]) -> Result<()> {
     ensure!(!definitions.is_empty() && definitions.len() <= 64 &&
         serde_json::to_vec(definitions)?.len() <= 128*1024, "Empty or oversized reviewed native tools");
     let ceiling=launch.profile().tool_ceiling();
@@ -159,6 +159,7 @@ impl ActiveGrant {
         let dispatch=self.lease.clone();
         let call_gate=self.gate.clone();
         let signal_gate=self.gate.clone();let signal_role=role.clone();let signal_executor=executor.clone();
+        let result_gate=self.gate.clone();let result_role=role.clone();let result_executor=executor.clone();let result_lease=self.lease.clone();
         let ordinary=move|name:&str,args:&Value,turn_guard:&dyn Fn()->bool|{
             // Provider may hold the project lock at this fence. Check
             // only the independently saved profile here; the scoped
@@ -192,6 +193,14 @@ impl ActiveGrant {
                 }else{ordinary(name,args,turn_guard.as_ref())}
             })?
         }else{AcpNativeTools::new_guarded(self.definitions.clone(),ordinary)?};
+        let native=if let Some(names)=self.lease.delegated_read_tool_names(){
+            native.with_scoped_read_result_guard(names.clone(),move|name|{
+                let current=||result_gate.load(Ordering::Acquire)
+                    &&result_role.as_ref().is_none_or(ReviewedStudyRole::current)
+                    &&result_executor.as_ref().is_none_or(ReviewedExecutor::current);
+                current()&&result_lease.delegated_read_result_current(name)&&current()
+            })?
+        }else{native};
         let live=self.lease.clone();
         let gate=self.gate.clone();
         Ok(AcpSessionSetup::new(Some(self.surface.native(native)?),prompt)?
@@ -614,7 +623,7 @@ struct Active {
     phase: Phase,
     live_text:String,
     xml:bool,
-    xml_job:Option<std::thread::JoinHandle<Result<Option<String>>>>,
+    xml_job:Option<(String,std::thread::JoinHandle<Result<Option<String>>>)>,
     security_alerts:Option<Arc<crate::execution_security_alerts::SecurityAlertLedger>>,
     resident:Option<ResidentValidationRuntime>,
     handoffs:Option<ReviewedHandoffs>,
@@ -768,8 +777,8 @@ impl RunnerState {
                 // Provider and local XML tool are separate owned workers.
                 // Even an unexpectedly reaped provider cannot make a live
                 // local effect safe to publish or abandon.
-                if active.xml_job.as_ref().is_some_and(|j|!j.is_finished()){return Ok(observation);}
-                if let Some(j)=self.active.get_mut(run).unwrap().xml_job.take(){let _=j.join();}
+                if active.xml_job.as_ref().is_some_and(|(_,j)|!j.is_finished()){return Ok(observation);}
+                if let Some((_,j))=self.active.get_mut(run).unwrap().xml_job.take(){let _=j.join();}
                 if !joined {
                     if self.sessions.forget_closed(run).is_err() { return Ok(observation); }
                     self.active.get_mut(run).unwrap().phase = Phase::Closing { terminal, joined: true };
@@ -929,12 +938,34 @@ impl RunnerState {
     }
     fn poll_xml(&mut self,run:&str,turn:u64,observation:bool)->Result<bool>{
         use litshop_plugins::agent_loop::{TerminalReason,ToolResult};
-        if self.active[run].xml_job.as_ref().is_some_and(|j|!j.is_finished()){return Ok(observation);}
-        if let Some(job)=self.active.get_mut(run).unwrap().xml_job.take(){
+        if self.active[run].xml_job.as_ref().is_some_and(|(_,j)|!j.is_finished()){return Ok(observation);}
+        if let Some((name,job))=self.active.get_mut(run).unwrap().xml_job.take(){
             match job.join(){
                 Ok(Ok(Some(wire)))=>{
-                    if !self.active[run].current(&self.store,run){self.close(run,Terminal::stale())?;return Ok(true);}
-                    match self.sessions.send_xml_continuation(run,turn,&wire,"Reviewed task tool result".into(),true){
+                    // The queued wire was created on a separate worker.
+                    // Recheck the exact read scope at actual API admission,
+                    // including a revision changed after worker completion.
+                    if !self.active[run].current(&self.store,run)
+                        ||self.active[run].grant.as_ref().is_some_and(|g|{
+                            g.lease.delegated_read_tool_names().is_some_and(|names|names.contains(&name))
+                                &&(!g.lease.delegated_read_result_current(&name)||!self.active[run].current(&self.store,run))
+                        }){
+                        self.close(run,Terminal::stale())?;return Ok(true);
+                    }
+                    let active=&self.active[run];
+                    let release=active.grant.as_ref().filter(|g|g.lease.delegated_read_tool_names().is_some_and(|names|names.contains(&name))).map(|g|{
+                        let gate=g.gate.clone();let lease=g.lease.clone();
+                        let role=active.role.clone();let executor=active.executor.clone();let name=name.clone();
+                        Arc::new(move||{
+                            let current=||gate.load(Ordering::Acquire)&&role.as_ref().is_none_or(ReviewedStudyRole::current)
+                                &&executor.as_ref().is_none_or(ReviewedExecutor::current);
+                            current()&&lease.delegated_read_result_current(&name)&&current()
+                        }) as litshop_plugins::acp::OwnedTurnGuard
+                    });
+                    let sent=if let Some(release)=release{
+                        self.sessions.send_xml_continuation_guarded(run,turn,&name,&wire,"Reviewed task tool result".into(),true,release)
+                    }else{self.sessions.send_xml_continuation(run,turn,&wire,"Reviewed task tool result".into(),true)};
+                    match sent{
                         Ok(next)=>{let a=self.active.get_mut(run).unwrap();a.live_text.clear();a.phase=Phase::Waiting{turn:next};},
                         Err(_)=>self.close(run,Terminal::failed("XML task continuation rejected"))?,
                     }
@@ -960,18 +991,26 @@ impl RunnerState {
             let lease=grant.lease.clone();let gate=grant.gate.clone();let surface=grant.surface.clone();let role=active.role.clone();let executor=active.executor.clone();
             let effect=match self.sessions.xml_authorize_tool(run,&call){Ok(e)=>e,Err(_)=>{self.close(run,Terminal::failed("XML task tool admission failed"))?;return Ok(true);}};
             let permit=effect.guard();let signal_permit=permit.clone();let signal=grant.signal.clone();
+            let result_name=call.name.clone();
             let job=thread::Builder::new().name("lit-task-xml".into()).spawn(move||{
                 let guard:litshop_plugins::acp::OwnedTurnGuard=Arc::new(move||permit.guard_current()&&gate.load(Ordering::Acquire)&&role.as_ref().is_none_or(ReviewedStudyRole::profile_current)&&executor.as_ref().is_none_or(ReviewedExecutor::profile_current));
                 match surface.xml_call(&call.name,&call.arguments,||guard()&&lease.authorized(),||{
                     if call.name==litshop_plugins::signal_wire::TOOL{signal.as_ref().context("Signal handler unavailable")?.xml(&call,&signal_permit,guard.clone())}
                     else{lease.call_tool_owned_guarded(&call.name,&call.arguments,guard.clone())}
                 }){
-                    Ok(v)=>effect.finish(ToolResult::Returned(v)),
+                    Ok(v)=>{
+                        if lease.delegated_read_tool_names().is_some_and(|names|names.contains(&call.name))
+                            &&(!guard()||!lease.delegated_read_result_current(&call.name)){
+                            let _=effect.finish(ToolResult::Denied);
+                            return Err(litshop_plugins::acp::native_research_denied());
+                        }
+                        effect.finish(ToolResult::Returned(v))
+                    },
                     Err(e)=>{let result=if litshop_plugins::acp::is_definite_precommit_denial(&e){ToolResult::Denied}else{ToolResult::Uncertain};let _=effect.finish(result);Err(e)}
                 }
             });
             let job=match job{Ok(j)=>j,Err(_)=>{self.close(run,Terminal::failed("Could not start XML tool worker"))?;return Ok(true);}};
-            self.active.get_mut(run).unwrap().xml_job=Some(job);
+            self.active.get_mut(run).unwrap().xml_job=Some((result_name,job));
             return Ok(true);
         }
         // Ready without a logical terminal or pending call is ambiguous.
@@ -1001,8 +1040,8 @@ impl RunnerState {
         if let Some(owner)=self.native_owner.as_mut(){changed|=owner.force_reap_tick();}
         for a in self.active.values_mut(){
             if let Some(grant)=&a.grant{grant.stop();let _=grant.revoke();}
-            if a.xml_job.as_ref().is_some_and(|job|job.is_finished()){
-                if let Some(job)=a.xml_job.take(){let _=job.join();changed=true;}
+            if a.xml_job.as_ref().is_some_and(|(_,job)|job.is_finished()){
+                if let Some((_,job))=a.xml_job.take(){let _=job.join();changed=true;}
             }
         }
         self.sessions.request_owned_workers_close();
@@ -1018,7 +1057,7 @@ impl RunnerState {
         let _ = self.request_shutdown(Terminal::interrupted());
         if let Some(owner)=self.native_owner.as_mut(){let _=owner.shutdown(&mut self.store);}
         for run in self.active.keys().cloned().collect::<Vec<_>>() {
-            if let Some(job)=self.active.get_mut(&run).and_then(|a|a.xml_job.take()){let _=job.join();}
+            if let Some((_,job))=self.active.get_mut(&run).and_then(|a|a.xml_job.take()){let _=job.join();}
             let Some(a) = self.active.get(&run) else { continue };
             let (mut terminal, joined) = match &a.phase {
                 Phase::Closing { terminal, joined } => (terminal.clone(), *joined),
@@ -1110,6 +1149,15 @@ impl StudyRunner {
         selected:Vec<crate::delegated_run_policy::DelegatedRoleSelection>,max_parallel:usize)->Result<crate::delegated_run_policy::DelegatedRunScopeReview>{
         let s=self.native_owner(project)?;
         s.native_owner.as_mut().unwrap().prepare_delegated_scope(selected,max_parallel,s.max_active)
+    }
+    /// Same explicit native owner review, optionally extending selected
+    /// roles with independently validated project/attached-literature READ
+    /// tools. No caller may supply a different library or external scope.
+    pub fn prepare_native_delegated_runs_with_reads(&mut self,project:&crate::study_project::StudyProject,
+        selected:Vec<crate::delegated_run_policy::DelegatedRoleSelection>,
+        reads:Vec<crate::delegated_run_policy::DelegatedRoleReadSelection>,max_parallel:usize)->Result<crate::delegated_run_policy::DelegatedRunScopeReview>{
+        let s=self.native_owner(project)?;
+        s.native_owner.as_mut().unwrap().prepare_delegated_scope_with_reads(selected,reads,max_parallel,s.max_active)
     }
     pub fn approve_native_delegated_runs(&mut self,review:crate::delegated_run_policy::DelegatedRunScopeReview,approved:bool,
         questions:Option<crate::delegated_run_policy::DelegatedQuestionHandler>)->Result<()>{
@@ -1463,7 +1511,9 @@ impl StudyRunner {
         let allowed = BTreeMap::from([(task.id.clone(), task.revision)]);
         let native_owner=&s.native_owner;
         let admission=||review.delegated_admission.as_ref().is_none_or(|f|
-            f.task_id==task.id&&f.task_revision==task.revision&&native_owner.as_ref().is_some_and(|owner|owner.delegated_admission_current(f)));
+            f.task_id==task.id&&f.task_revision==task.revision
+                &&review.role.as_ref().is_some_and(|r|r.binding.id==f.binding_id)
+                &&native_owner.as_ref().is_some_and(|owner|owner.delegated_admission_current(f)));
         let mut claims = s.store.claim_ready_guarded(s.max_active, &allowed,&admission)?;
         let claim = claims.pop().context("Reviewed task is no longer ready or capacity unavailable")?;
         ensure!(claims.is_empty() && claim.task.id == task.id &&
@@ -1591,22 +1641,33 @@ impl StudyRunner {
         let checklist=self.dashboard()?.todos.into_iter().filter(|t|t.task_id==candidate.task_id&&t.status!=crate::study_scheduler::TodoStatus::Invalidated).collect();
         let xml=scheduled_xml(review.launch().profile());
         let review=review.with_agent_role(candidate.project.clone(),candidate.binding,candidate.registry)?;
-        let mut review=self.review_saved_graph_binding(review)?.with_lifecycle(candidate.project,checklist)?;
+        let mut review=self.review_saved_graph_binding(review)?.with_lifecycle(candidate.project.clone(),checklist)?;
         // Same reviewed completion/descriptor tool contract as normal native
         // task dispatch. XML keeps its existing explicit lifecycle surface.
         let title=if xml{None}else{
             let title=self.permanent_task_descriptor_title(&candidate.task_id)?;
             review=review.with_attempt_descriptor(title.clone())?;Some(title)
         };
+        let grant=match candidate.reads{
+            Some(reads)=>{
+                let snapshot=candidate.project.try_snapshot()?;
+                let lease=reads.issue(&candidate.project,&snapshot,&candidate.task_id)?;
+                review=review.with_research(candidate.project.root().to_owned(),snapshot.id,snapshot.generation,
+                    reads.tool_definitions().to_vec(),reads.owner_scope().clone(),Some(reads.owner_project().clone()))?;
+                Some(lease)
+            },
+            None=>None,
+        };
         let mut review=self.review_pending_handoffs(review)?;
         review.delegated_admission=Some(candidate.fence);
         let names=review.lifecycle_definitions().context("Delegated lifecycle review missing")?.iter()
             .map(|d|d["name"].as_str().context("Invalid delegated lifecycle tool").map(str::to_owned)).collect::<Result<BTreeSet<String>>>()?;
         let questions=candidate.questions;
-        // No ResearchSessionLease, workspace tool, external connector,
-        // execution secret or grant is supplied. Existing typed scheduler
-        // claim/attempt/lifecycle admission is still the only launch path.
-        self.approve_with_lifecycle(review,None,true,move|scope|{
+        // The optional read lease was issued from the exact owner-approved
+        // group role. No workspace, write, execute, network, secret or
+        // arbitrary connector grant. Existing reviewed claim remains sole
+        // launch path; each admitted child revokes its own lease on close.
+        self.approve_with_lifecycle(review,grant,true,move|scope|{
             let q=questions.clone();
             match &title{
                 Some(expected)=>LifecycleLease::new_task_descriptor(scope,&names,expected.clone(),move|r,g|q(r,g)),
@@ -3062,11 +3123,151 @@ for line in sys.stdin:
         Ok(())
     }
 
+    /// A real XML main Coordinator creates and pins a graph; one separately
+    /// reviewed group run grant then dispatches its native children through
+    /// the existing scheduler and delivers their actual signal exactly once.
+    #[cfg(target_os="linux")]
+    #[test]
+    #[ignore="actual isolated XML main/native child ACP group graph fixture"]
+    fn actual_xml_coordinator_group_dispatch_uses_exact_graph_pins_and_signal()->Result<()>{actual_coordinator_pinned_group(true)}
+    #[cfg(target_os="linux")]
+    #[test]
+    #[ignore="actual isolated native main/native child ACP group graph fixture"]
+    fn actual_native_coordinator_group_dispatch_uses_exact_graph_pins_and_signal()->Result<()>{actual_coordinator_pinned_group(false)}
+    #[cfg(target_os="linux")]
+    fn actual_coordinator_pinned_group(xml:bool)->Result<()>{
+        use crate::{delegated_run_policy::DelegatedRoleSelection,native_research_owner::{NativeMainAction,NativeResearchNotice},
+            study_scheduler::{GraphControlSelection,HandoffState,SignalProtocol}};
+        use litshop_plugins::agent_loop::TerminalReason;
+        let temp=tempfile::tempdir()?;let base=temp.path();
+        let library=base.join("library");drop(litshop_core::Library::open(&library)?);
+        let project=StudyProject::create(&base.join("studies"),&library,"XML group research","Actual controlled transport")?;
+        let root=project.root().join("schedule");fs::create_dir(&root)?;
+        let store=StudyStore::create(&root,"XML group graph","Synthetic actual ACP")?;
+        let main_script=base.join("graph-main.py");fs::write(&main_script,if xml{crate::study_scheduler::COORDINATOR_XML_GRAPH_TEST_PEER}
+            else{include_str!("../tests/fixtures/owned_native_graph_coordinator.py")})?;
+        // Start from the existing native signal transport peer; adapt only
+        // fixture-specific semantic payload, one receiver and descriptor.
+        let child=include_str!("../tests/fixtures/owned_signal_agent.py")
+            .replace("port=\"verification_failed\" if failed else \"plan_ready\"","port=\"result_ready\"")
+            .replace("slot=\"correction_input\" if failed else \"experiment_plan\"","slot=\"result_data\"")
+            .replace("summary=\"Actual failed verification\" if failed else \"Actual frozen plan\"","summary=\"Actual XML coordinator group result\"")
+            .replace("source=\"Emit frozen\" in prompt.splitlines()[0]","source=\"XML_ROLE_TEMPLATE_REPLACEMENT\" in prompt")
+            .replace("assert not deps and MARKER not in prompt","assert not deps and MARKER not in prompt\n    assert 'XML_GRAPH_SCOPED_RULE' in prompt and 'Carry out the assigned research task with reproducible methods' not in prompt")
+            .replace("(\"verification\" if failed else \"experiment_plan\")","\"result\"")
+            .replace("len(receipt[\"events\"])==2","len(receipt[\"events\"])==1")
+            .replace("len({x[\"event_id\"] for x in receipt[\"events\"]})==2","len({x[\"event_id\"] for x in receipt[\"events\"]})==1")
+            .replace("len({x[\"task_id\"] for x in receipt[\"events\"]})==2","len({x[\"task_id\"] for x in receipt[\"events\"]})==1")
+            .replace("if source:\n    definition=call", "call(\"load\",{\"name\":\"task_descriptor\"})\ncall(\"task_descriptor\",{\"title\":\"XML source\" if source else \"XML receiver\",\"summary\":\"Synthetic owned graph task.\"})\nif source:\n    definition=call");
+        assert!(child.contains("XML_GRAPH_SCOPED_RULE")&&child.contains("task_descriptor"));
+        let child_script=base.join("owned-child.py");fs::write(&child_script,child)?;
+        let python=PathBuf::from("/usr/bin/python3").canonicalize()?;
+        let registry_path=litshop_plugins::agent_profiles::default_registry_path()?;
+        ensure!(!registry_path.exists(),"Fresh isolated test-agent registry required");
+        let mut registry=AgentRegistry::load(&registry_path)?;
+        let mut main=AgentProfile::new("Actual synthetic XML Coordinator".into(),python.clone())?;
+        main.args=vec![main_script.to_str().context("Fixture path")?.into()];main.roles=exact_roles(StudyAgentRole::Coordinator);
+        main.research_access=ResearchAccess::ReadWrite;main.research_transport=if xml{ResearchTransport::Xml}else{ResearchTransport::Native};
+        main.research_tools=Some(BTreeSet::from([litshop_plugins::todo_wire::DELEGATE.into()]));main.timeout_seconds=15;
+        registry.insert(main.clone())?;
+        let mut p=project.snapshot()?;p=project.declare_agent(p.generation,StudyAgentRole::Coordinator,"Coordinator",&main.id,&main.name)?;
+        for role in [StudyAgentRole::Executor,StudyAgentRole::Verifier,StudyAgentRole::Reviewer]{
+            let mut profile=AgentProfile::new(format!("Synthetic graph {role:?}"),python.clone())?;
+            profile.args=vec![child_script.to_str().context("Fixture path")?.into(),"native".into(),"result_ready".into()];
+            profile.roles=exact_roles(role);profile.research_access=ResearchAccess::Off;profile.research_transport=ResearchTransport::Native;
+            profile.timeout_seconds=15;registry.insert(profile.clone())?;
+            p=project.declare_agent(p.generation,role,&format!("{role:?}"),&profile.id,&profile.name)?;
+        }
+        registry.save(&registry_path)?;
+        let main_binding=p.agent_bindings.iter().find(|b|b.role==StudyAgentRole::Coordinator).unwrap();
+        let roles=p.agent_bindings.iter().filter(|b|matches!(b.role,StudyAgentRole::Executor|StudyAgentRole::Verifier))
+            .map(|b|DelegatedRoleSelection{binding_id:b.id.clone(),allow_profile_auth:false}).collect::<Vec<_>>();
+        let mut runner=StudyRunner::new_with_result_guard(store,2,Default::default())?;
+        let config=runner.review_graph_control_scope(&project,&p,None,Some(GraphControlSelection{coordinator_binding_id:main_binding.id.clone(),
+            child_binding_ids:roles.iter().map(|r|r.binding_id.clone()).collect(),topology:true,task_rules:true,role_template:true,max_pins:4}))?;
+        runner.apply_graph_control_scope(&project,config,true)?;
+        let launch=runner.prepare_native_coordinator(&project,&main_binding.id,MainWorkflowSelection{metadata:true,checklist:false,delegate:true,result_proposal:false})?;
+        assert_eq!(launch.review().uses_xml(),xml);runner.start_native_coordinator(launch,true)?;
+        let deadline=Instant::now()+Duration::from_secs(20);
+        let ready=loop{
+            runner.poll()?;
+            if let Some(view)=runner.native_coordinator_status()?.filter(|v|v.can_send()){break view}
+            ensure!(Instant::now()<deadline,"Actual XML main unavailable");thread::sleep(Duration::from_millis(10));
+        };
+        let turn=runner.native_coordinator_control(ready,NativeMainAction::Send("Build XML graph".into()),true)?.context("XML user prompt not admitted")?;
+        let deadline=Instant::now()+Duration::from_secs(20);
+        loop{
+            runner.poll()?;
+            if !xml&&runner.native_coordinator_status()?.is_some_and(|s|s.completed_turn==Some(turn)&&s.can_send()){break}
+            let terminal=runner.state().native_owner.as_ref().and_then(|owner|{
+                let main=runner.native_coordinator_progress().ok().flatten()?;
+                owner.coordinator_sessions().logical_terminal(&main.conversation_id)
+            }).filter(|receipt|receipt.final_turn.is_some_and(|t|t>=turn));
+            if let Some(receipt)=terminal{
+                ensure!(receipt.reason==TerminalReason::Completed,"XML group logical graph terminal: {:?}",receipt.reason);
+                break
+            }
+            ensure!(Instant::now()<deadline,"XML graph logical attempt did not finish");thread::sleep(Duration::from_millis(10));
+        }
+        let before=runner.snapshot()?;
+        assert_eq!(before.tasks.len(),3);
+        let source=before.tasks.iter().find(|t|t.title=="XML source").unwrap().id.clone();
+        let target=before.tasks.iter().find(|t|t.title=="XML receiver").unwrap().id.clone();
+        let outside=before.tasks.iter().find(|t|t.title=="XML excluded").unwrap().id.clone();
+        assert!(before.tasks.iter().all(|t|t.status==TaskStatus::Pending)&&runner.active_count()==0);
+        assert_eq!(runner.state().store.task_graph_pin(&source)?.unwrap().graph.revision,1);
+        assert_eq!(runner.state().store.task_graph_pin(&target)?.unwrap().graph.revision,1);
+        assert!(runner.state().store.task_graph_pin(&outside)?.is_none());
+        // XML group delegation is real, but optional reclaim is still off.
+        if xml{assert!(!runner.state().native_owner.as_ref().unwrap().reclaim_available());}
+        let denied=runner.prepare_native_delegated_runs(&project,roles.clone(),2)?;
+        assert!(runner.approve_native_delegated_runs(denied,false,None).is_err());
+        runner.poll()?;assert_eq!(runner.snapshot()?,before);
+        let reviewed=runner.prepare_native_delegated_runs(&project,roles,2)?;
+        assert!(reviewed.lifecycle_only()&&reviewed.roles().len()==2);
+        runner.approve_native_delegated_runs(reviewed,true,None)?;
+        let mut admitted=BTreeMap::new();let deadline=Instant::now()+Duration::from_secs(30);
+        loop{
+            runner.poll()?;
+            for notice in runner.native_owner_notices(){
+                match notice{
+                    NativeResearchNotice::DelegatedRunStarted{task_id,run_id}=>{assert!(admitted.insert(task_id,run_id).is_none());}
+                    other=>anyhow::bail!("Unexpected XML group notice: {:?}",other),
+                }
+            }
+            let snapshot=runner.snapshot()?;
+            let state=|id:&str|snapshot.tasks.iter().find(|t|t.id==id).unwrap().status;
+            if state(&source)==TaskStatus::Succeeded&&state(&target)==TaskStatus::Succeeded&&runner.active_count()==0{break}
+            ensure!(!matches!(state(&source),TaskStatus::Failed|TaskStatus::Interrupted)&&!matches!(state(&target),TaskStatus::Failed|TaskStatus::Interrupted),"Actual group child failed");
+            ensure!(Instant::now()<deadline,"Actual graph children did not finish; source {:?}, target {:?}, admitted {}",state(&source),state(&target),admitted.len());thread::sleep(Duration::from_millis(10));
+        }
+        assert_eq!(admitted.len(),2);assert!(admitted.contains_key(&source)&&admitted.contains_key(&target)&&!admitted.contains_key(&outside));
+        let final_tasks=runner.snapshot()?.tasks;
+        assert_eq!(final_tasks.iter().find(|t|t.id==outside).unwrap().status,TaskStatus::Pending);
+        let incoming=runner.handoff_history(&project,&p,&target,0,16,&||true)?;
+        assert_eq!(incoming.records.len(),1);
+        let delivered=&incoming.records[0].record;let route=delivered.route.as_ref().context("Typed graph signal receipt missing")?;
+        assert_eq!(route.origin.protocol,SignalProtocol::Native);assert_eq!(route.route.graph_revision,1);
+        assert_eq!(route.route.source_task,source);assert_eq!(route.route.target_task,target);
+        assert_eq!(route.route.source_attempt,admitted[&source]);
+        assert!(matches!(&delivered.state,HandoffState::ApiAdmitted{claim,turn:1} if claim.recipient.attempt_id==admitted[&target]&&claim.event_id==delivered.id));
+        assert_eq!(final_tasks.iter().find(|t|t.id==target).unwrap().last_output.as_deref(),Some(format!("TARGET_SIGNAL:{}",delivered.id).as_str()));
+        runner.revoke_native_delegated_runs();runner.shutdown()?;
+        let deadline=Instant::now()+Duration::from_secs(15);
+        while runner.native_owner_live(){runner.poll()?;ensure!(Instant::now()<deadline,"XML group owner not reaped");thread::sleep(Duration::from_millis(10));}
+        Ok(())
+    }
+
     /// Same real native owner/StudyRunner entry path intended for GPUI and
     /// native host bridge. Isolated registry avoids reading owner settings.
     #[cfg(unix)]
     #[test]
-    fn actual_native_group_delegation_auto_dispatch_two_children()->Result<()>{
+    fn actual_native_group_delegation_auto_dispatch_two_children()->Result<()>{run_native_group_fixture(false)}
+    #[cfg(unix)]
+    #[test]
+    fn actual_native_group_delegation_read_scope_two_children()->Result<()>{run_native_group_fixture(true)}
+    #[cfg(unix)]
+    fn run_native_group_fixture(with_reads:bool)->Result<()>{
         let temp=tempfile::tempdir()?;
         let root=temp.path().canonicalize()?.join(format!("litshop-native-delegation-{}",uuid::Uuid::new_v4()));
         for x in ["config/litshop","home","cache","data","tmp"]{fs::create_dir_all(root.join(x))?;}
@@ -3075,7 +3276,7 @@ for line in sys.stdin:
             .env_clear().env("PATH","/usr/bin:/bin").env("HOME",root.join("home"))
             .env("XDG_CONFIG_HOME",root.join("config")).env("XDG_CACHE_HOME",root.join("cache"))
             .env("XDG_DATA_HOME",root.join("data")).env("TMPDIR",root.join("tmp"))
-            .env("LITSHOP_NATIVE_DELEGATION_TEST",&root).output()?;
+            .env("LITSHOP_NATIVE_DELEGATION_TEST",&root).env("LITSHOP_NATIVE_DELEGATION_READ_TEST",if with_reads{"1"}else{"0"}).output()?;
         let stdout=String::from_utf8_lossy(&result.stdout);
         ensure!(result.status.success()&&stdout.contains("test study_runner::actual_child_runtime::isolated_native_group_delegation_worker ... ok"),
             "Actual native group fixture failed:
@@ -3087,20 +3288,65 @@ for line in sys.stdin:
     #[test]
     #[ignore="isolated synthetic ACP group dispatch fixture"]
     fn isolated_native_group_delegation_worker()->Result<()>{
-        use crate::{delegated_run_policy::{DelegatedRoleSelection,DelegatedQuestionHandler},native_research_owner::{NativeMainAction,NativeResearchNotice}};
+        use crate::{delegated_run_policy::{DelegatedRoleSelection,DelegatedRoleReadSelection,DelegatedQuestionHandler},native_research_owner::{NativeMainAction,NativeResearchNotice}};
         let base=PathBuf::from(std::env::var_os("LITSHOP_NATIVE_DELEGATION_TEST").context("Isolated fixture root required")?);
         let suffix=base.file_name().and_then(|n|n.to_str()).and_then(|n|n.strip_prefix("litshop-native-delegation-")).context("Invalid fixture root")?;
         ensure!(uuid::Uuid::parse_str(suffix)?.get_version_num()==4&&base.canonicalize()?==base&&!base.join("library").exists(),"Refusing nonfresh fixture");
-        let library=base.join("library");drop(litshop_core::Library::open(&library)?);
+        let with_reads=std::env::var("LITSHOP_NATIVE_DELEGATION_READ_TEST").as_deref()==Ok("1");
+        let library=base.join("library");let mut lib=litshop_core::Library::open(&library)?;
         let project=StudyProject::create(&base.join("studies"),&library,"Native parallel research","Synthetic actual ACP")?;
+        let mut literature=vec![];
+        if with_reads{
+            for (title,attached) in [("fixture approved source",true),("fixture unselected source",true),("fixture unrelated source",false)]{
+                let id=lib.create(title)?;
+                if attached{let snapshot=project.snapshot()?;project.link(snapshot.generation,crate::study_project::LiteratureSnapshot::from_manifest(&lib.load(&id)?)?)?;}
+                literature.push(id);
+            }
+        }
+        drop(lib);
         let root=project.root().join("schedule");fs::create_dir(&root)?;
         let mut store=StudyStore::create(&root,"Parallel group","Synthetic validation")?;
         let main_script=base.join("coordinator.py");fs::write(&main_script,crate::study_scheduler::COORDINATOR_TEST_PEER)?;
         // Same verified native child fixture, but no manually injected TODO:
         // delegated auto admission has exactly the empty actual checklist.
-        let child=CHILD_PEER.replace("assert len(items)==1 and items[0]['status']=='pending'","assert len(items)==0")
+        let mut child=CHILD_PEER.replace("assert len(items)==1 and items[0]['status']=='pending'","assert len(items)==0")
             .replace("'checklist':[{'item':items[0]['id'],'done':True}]","'checklist':[]");
         assert_ne!(child,CHILD_PEER);
+        if with_reads{
+            let marker="        assert 'Reviewed same-attempt descriptor' in text";
+            ensure!(child.matches(marker).count()==1,"Group child fixture changed");
+            let reads=r#"        if sys.argv[3]=='read':
+            selected,unselected,foreign=sys.argv[4:7]
+            for op in ('get_item','search_library','get_study_project','list_study_references'):
+                assert call(t,'load-'+op,'load',{'name':op})['tool']['name']==op
+            result=call(t,'scoped-item','get_item',{'id':selected})
+            assert result['title']=='fixture approved source',result
+            call(t,'unselected-associated','get_item',{'id':unselected},False)
+            call(t,'outside-study','get_item',{'id':foreign},False)
+            found=call(t,'scoped-query','search_library',{'query':'fixture'})
+            assert {x['id'] for x in found['items']}=={selected},found
+            project=call(t,'project-metadata','get_study_project',{})
+            assert project['name']=='Native parallel research',project
+            refs=call(t,'project-references','list_study_references',{})
+            assert len(refs['references'])==2,refs
+            for op in ('add_note','update_item','read_workspace_file','run_program','search_public_literature'):
+                call(t,'no-'+op,'load',{'name':op},False)
+        else:
+            for op in ('get_item','search_library','get_study_project','list_study_references'):
+                call(t,'no-'+op,'load',{'name':op},False)
+"#;
+            child=child.replacen(marker,&format!("{reads}{marker}"),1);
+            let after_question="        assert question['owner_answer']=={'kind':'option','id':'checked'}";
+            ensure!(child.matches(after_question).count()==1,"Group child question fixture changed");
+            let post=r#"        if sys.argv[3]=='read':
+            # Group owner stops future admission while this question was
+            # waiting. Existing child's separately approved read survives.
+            final=call(t,'after-group-revoke','get_item',{'id':selected})
+            assert final['title']=='fixture approved source',final
+            call(t,'after-revoke-outside','get_item',{'id':foreign},False)
+"#;
+            child=child.replacen(after_question,&format!("{after_question}\n{post}"),1);
+        }
         let child_script=base.join("child.py");fs::write(&child_script,child)?;
         let python=PathBuf::from("/usr/bin/python3").canonicalize()?;
         let registry_path=litshop_plugins::agent_profiles::default_registry_path()?;
@@ -3115,6 +3361,13 @@ for line in sys.stdin:
             let mut profile=AgentProfile::new(format!("Synthetic researcher {n}"),python.clone())?;
             profile.args=vec![child_script.to_str().context("Fixture path")?.into(),"Researcher".into(),"0".into()];
             profile.roles=exact_roles(StudyAgentRole::Researcher);profile.research_access=ResearchAccess::Off;
+            if with_reads{
+                if n==1{
+                    profile.args.push("read".into());profile.args.extend(literature.clone());
+                    profile.research_access=ResearchAccess::Read;
+                    profile.research_tools=Some(["get_item","search_library","get_study_project","list_study_references"].map(str::to_owned).into_iter().collect());
+                }else{profile.args.push("off".into());}
+            }
             profile.research_transport=ResearchTransport::Native;profile.timeout_seconds=15;registry.insert(profile.clone())?;
             p=project.declare_agent(p.generation,StudyAgentRole::Researcher,&format!("Researcher {n}"),&profile.id,&profile.name)?;
         }
@@ -3162,10 +3415,30 @@ for line in sys.stdin:
             }}
         });
         // One group approval, no per-child run authorization.
-        let reviewed=runner.prepare_native_delegated_runs(&project,roles,2)?;
-        assert_eq!(reviewed.max_parallel(),2);assert!(reviewed.lifecycle_only());
+        let reviewed=if with_reads{
+            let read_role=p.agent_bindings.iter().find(|b|b.name=="Researcher 1").context("Missing fixture read role")?;
+            let selected=DelegatedRoleReadSelection{binding_id:read_role.id.clone(),
+                project_tools:["get_study_project","list_study_references"].map(str::to_owned).into_iter().collect(),
+                literature_tools:["get_item","search_library"].map(str::to_owned).into_iter().collect(),
+                literature_ids:BTreeSet::from([literature[0].clone()])};
+            let mut denied=selected.clone();denied.literature_ids.insert(literature[2].clone());
+            assert!(runner.prepare_native_delegated_runs_with_reads(&project,roles.clone(),vec![denied],2).is_err());
+            let mut denied=selected.clone();denied.literature_tools.insert("add_note".into());
+            assert!(runner.prepare_native_delegated_runs_with_reads(&project,roles.clone(),vec![denied],2).is_err());
+            let rejected=runner.prepare_native_delegated_runs_with_reads(&project,roles.clone(),vec![selected.clone()],2)?;
+            assert!(runner.approve_native_delegated_runs(rejected,false,None).is_err());
+            assert_eq!(runner.snapshot()?,before);
+            let review=runner.prepare_native_delegated_runs_with_reads(&project,roles,vec![selected],2)?;
+            assert_eq!(review.roles().iter().filter(|r|r.read_scope().is_some()).count(),1);
+            let scope=review.roles().iter().find_map(|r|r.read_scope()).unwrap();
+            assert_eq!(scope.owner_scope()["library_scope"]["approved_ids"],json!([literature[0]]));
+            assert_eq!(scope.tool_definitions().len(),4);
+            review
+        }else{runner.prepare_native_delegated_runs(&project,roles,2)?};
+        assert_eq!(reviewed.max_parallel(),2);assert_eq!(reviewed.lifecycle_only(),!with_reads);
         assert_eq!(reviewed.roles().len(),2);
         runner.approve_native_delegated_runs(reviewed,true,Some(questions))?;
+        assert_eq!(runner.native_delegated_runs_status().context("Missing active group scope")?.read_role_count,usize::from(with_reads));
         let mut admitted=BTreeMap::new();let mut waiting=vec![];
         let deadline=Instant::now()+Duration::from_secs(20);
         while waiting.len()<2{
@@ -3183,14 +3456,36 @@ for line in sys.stdin:
         assert_eq!(runner.active_count(),2);assert_eq!(admitted.len(),2);
         assert!(!admitted.contains_key(&other));
         assert!(waiting.iter().all(|q|q.review.binding.task.as_ref().is_some_and(|t|admitted.get(t)==Some(&q.review.binding.attempt))));
+        // Explicitly stop future admission even while both child actors
+        // are active. Their independent reviewed per-attempt read scopes
+        // remain bounded and cannot grant anything to a future delegation.
+        runner.revoke_native_delegated_runs();
+        assert!(runner.native_delegated_runs_status().is_none());assert_eq!(runner.active_count(),2);
+        if with_reads{
+            let ready=runner.native_coordinator_status()?.context("Coordinator unavailable after group revoke")?;
+            ensure!(ready.can_send(),"Coordinator must stay connected after revoke future launches");
+            let turn=runner.native_coordinator_control(ready,NativeMainAction::Send("Organize researchers".into()),true)?.context("Second delegation unavailable")?;
+            let deadline=Instant::now()+Duration::from_secs(20);
+            loop{
+                runner.poll()?;
+                if runner.native_coordinator_status()?.is_some_and(|s|s.completed_turn==Some(turn)&&s.can_send()){break}
+                ensure!(Instant::now()<deadline,"Post-revoke Coordinator delegation did not finish");
+                thread::sleep(Duration::from_millis(20));
+            }
+            let s=runner.snapshot()?;
+            assert_eq!(s.tasks.len(),5);assert_eq!(runner.active_count(),2);
+            assert!(s.tasks.iter().filter(|t|!admitted.contains_key(&t.id)).all(|t|t.status==TaskStatus::Pending));
+        }
         for question in waiting{question.answer.send(Some(OwnerAnswer::Option{id:"checked".into()}))?;}
         let deadline=Instant::now()+Duration::from_secs(20);
         while runner.active_count()>0{
             runner.poll()?;ensure!(Instant::now()<deadline,"Actual delegated tasks did not reap");thread::sleep(Duration::from_millis(20));
         }
         let after=runner.snapshot()?;assert_eq!(after.tasks.iter().find(|t|t.id==other).unwrap().status,TaskStatus::Pending);
-        assert!(after.tasks.iter().filter(|t|t.id!=other).all(|t|t.status==TaskStatus::Succeeded));
-        runner.revoke_native_delegated_runs();
+        assert!(after.tasks.iter().filter(|t|admitted.contains_key(&t.id)).all(|t|t.status==TaskStatus::Succeeded));
+        assert!(after.tasks.iter().filter(|t|!admitted.contains_key(&t.id)).all(|t|t.status==TaskStatus::Pending));
+        assert_eq!(after.tasks.len(),if with_reads{5}else{3});
+        assert!(!runner.native_delegated_runs_active());
         runner.shutdown()?;
         let deadline=Instant::now()+Duration::from_secs(15);
         while runner.native_owner_live(){runner.poll()?;ensure!(Instant::now()<deadline,"Native research owner not reaped");thread::sleep(Duration::from_millis(20));}

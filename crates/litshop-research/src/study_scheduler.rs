@@ -37,6 +37,7 @@ pub use graph_controls::*;
 #[path="coordinator_runtime.rs"] mod coordinator_runtime;
 pub use coordinator_runtime::*;
 #[cfg(test)] pub(crate) use coordinator_runtime::tests::PEER as COORDINATOR_TEST_PEER;
+#[cfg(all(test,target_os="linux"))] pub(crate) use coordinator_runtime::tests::XML_GRAPH_PEER as COORDINATOR_XML_GRAPH_TEST_PEER;
 pub(crate) use progress_replay::{ProgressCapture, ProgressAttempt, RecordedDelegation};
 
 const DB: &str = "study-scheduler.sqlite3";
@@ -567,6 +568,10 @@ struct TaskRecord {
     /// Pending revision consumed by the current attempt; replay-derived.
     claim_from_revision:Option<u64>,
     graph_pin:Option<SavedTaskGraphPin>,
+    /// Replay-derived revision of the last task change other than an exact
+    /// reviewed graph pin. A graph-only revision chain may retain original
+    /// delegation provenance; every other task revision invalidates it.
+    last_non_graph_pin_revision:u64,
     /// The exact dependency results consumed by the latest attempt. Preserved
     /// when it succeeds; reset on explicit retry. Prior fences live in history.
     consumed: Vec<DependencyFence>,
@@ -809,6 +814,7 @@ impl Projection {
         let record = self.tasks.get_mut(id).expect("validated task");
         f(record);
         record.task.revision = seq;
+        record.last_non_graph_pin_revision = seq;
     }
     fn dashboard(&self) -> StudyDashboard {
         StudyDashboard { schedule:self.snapshot(), timelines:self.tasks.iter().map(|(id,record)|(id.clone(),record.timeline.clone())).collect(),
@@ -953,6 +959,7 @@ impl Projection {
                         },
                         claim_from_revision:None,
                         graph_pin:None,
+                        last_non_graph_pin_revision:seq,
                         consumed: vec![],
                         created: seq,
                         checkpoints: 0,
@@ -1736,6 +1743,14 @@ impl StudyStore {
     pub fn snapshot(&self) -> Result<StudySnapshot> {
         self.healthy()?;
         Ok(self.state.snapshot())
+    }
+    /// Internal group admission check against the same verified scheduler
+    /// projection used for candidate selection. Caller supplies the original
+    /// delegation journal sequence plus the exact currently observed task
+    /// revision; the latter remains the actual scheduler claim fence.
+    pub(crate) fn delegation_revision_matches(&self,id:&str,revision:u64,delegation_sequence:u64)->bool{
+        !self.faulted&&self.state.tasks.get(id).is_some_and(|r|r.task.revision==revision
+            &&r.last_non_graph_pin_revision==delegation_sequence)
     }
     pub fn dashboard(&self) -> Result<StudyDashboard> {
         self.healthy()?;
@@ -2745,6 +2760,40 @@ mod tests {
             .into_iter()
             .map(|t| (t.id, t.revision))
             .collect()
+    }
+    #[test]
+    fn reviewed_graph_only_revisions_preserve_delegation_fence_on_replay()->Result<()>{
+        let (dir,mut store)=setup();let id=store.add_task(spec("Graph child",&[]))?;
+        let agent=TaskAgentChoice{profile_id:"worker".into(),profile_revision:1,binding:Some((new_id(),1))};
+        store.assign_agent(&id,task(&store,&id).revision,agent.clone())?;
+        // Use the canonical journal reducer to exercise the exact replay
+        // property. Real native/XML group fixtures cover genuine delegation
+        // and owner-scoped graph approval through the public entry path.
+        let original=task(&store,&id).revision;let project_id=new_id();
+        fn pin(store:&mut StudyStore,id:&str,project_id:&str,revision:u64)->Result<u64>{
+            let t=task(store,id);
+            let pin=SavedTaskGraphPin{project_id:project_id.into(),project_generation:1,
+                graph:crate::prompt_framework::PromptGraphAttemptReceipt{revision,graph_digest:format!("{:064x}",revision),
+                    task_config_digest:crate::prompt_framework::registered_task_config_digest(&t)?}};
+            store.append(vec![Action::PromptGraphPin{id:id.into(),expected:t.revision,pin}])?;
+            Ok(task(store,id).revision)
+        }
+        let first=pin(&mut store,&id,&project_id,1)?;
+        let second=pin(&mut store,&id,&project_id,2)?;
+        assert!(store.delegation_revision_matches(&id,second,original));
+        assert!(!store.delegation_revision_matches(&id,first,original));
+        drop(store);let mut store=StudyStore::open(dir.path())?;
+        assert!(store.delegation_revision_matches(&id,second,original));
+        let mut changed=spec("Graph child",&[]);changed.prompt="Owner changed the prompt".into();
+        store.edit_task(&id,second,changed)?;
+        let after_edit=pin(&mut store,&id,&project_id,3)?;
+        assert!(!store.delegation_revision_matches(&id,after_edit,original));
+        let mut other=agent;other.profile_revision=2;
+        store.assign_agent(&id,after_edit,other)?;
+        let after_assign=pin(&mut store,&id,&project_id,4)?;
+        assert!(!store.delegation_revision_matches(&id,after_assign,original));
+        drop(store);let store=StudyStore::open(dir.path())?;
+        assert!(!store.delegation_revision_matches(&id,after_assign,original));Ok(())
     }
     #[test]
     fn independent_task_roles_persist_and_match_the_actual_dispatch_receipt() -> Result<()> {

@@ -2,10 +2,12 @@
 //! Selecting a coordinator or historical task never launches it automatically.
 use super::*;
 #[path="native_graph_control_ui.rs"] mod graph_control_ui;
+#[path="native_group_read_scope_ui.rs"] mod group_read_ui;
+use group_read_ui::{GroupReadDraft,attached_literature,reviewed_read_text,READ_PAGE};
 use litshop_research::{
     native_research_owner::{NativeMainAction,NativeMainLaunchReview,NativeMainView,NativeResearchNotice},
-    delegated_run_policy::{DelegatedRoleSelection,DelegatedRunScopeReview,DelegatedRunScopeStatus},
-    study_project::StudyAgentBinding,
+    delegated_run_policy::{DelegatedRoleSelection,DelegatedRunScopeReview,DelegatedRunScopeStatus,delegated_read_tool_choices},
+    study_project::{StudyAgentBinding,LiteratureSnapshot},
     study_scheduler::{CoordinatorProgress,MainWorkflowSelection,read_main_coordinator},
     task_manual_session::{ManualAction,ManualSessionView,TaskManualHistory,TaskManualLaunchReview},
     agent_chat_catalog::{ChatMessageCursor,ChatMessageChunk},
@@ -205,7 +207,7 @@ fn push_back_cursor<T>(stack:&mut Vec<T>,cursor:T){if stack.len()>=128{stack.rem
 #[derive(Clone,Copy,Debug,PartialEq,Eq)]
 enum NativeComposerIntent{Send,Cancel}
 #[derive(Clone)]
-struct GroupRoleChoice{binding:StudyAgentBinding,profile:AgentProfile,selected:bool,allow_auth:bool}
+struct GroupRoleChoice{binding:StudyAgentBinding,profile:AgentProfile,selected:bool,allow_auth:bool,reads:GroupReadDraft}
 impl GroupRoleChoice{
     fn needs_auth(&self)->bool{!self.profile.environment_refs.is_empty()||self.profile.persistent_auth_home}
     fn selectable(&self)->bool{self.profile.enabled&&self.binding.role.is_delegatable()&&!self.binding.retired}
@@ -213,13 +215,14 @@ impl GroupRoleChoice{
 struct GroupScopeDialog{
     owner:DialogOwner<AgentWindow>,selection:NativeSelectionStamp,epoch:String,
     rows:Vec<GroupRoleChoice>,limit:usize,parallel:usize,
+    read_attached:Vec<LiteratureSnapshot>,read_attached_ids:BTreeSet<String>,read_open:Option<usize>,read_search:Entity<InputState>,read_limit:usize,
     review:Option<DelegatedRunScopeReview>,details:Vec<String>,
     active:Option<DelegatedRunScopeStatus>,error:Option<String>,settled:bool,
 }
 impl GroupScopeDialog{
     fn ready(&self)->bool{
         let selected=self.rows.iter().filter(|row|row.selected).collect::<Vec<_>>();
-        !self.settled&&!selected.is_empty()&&selected.len()<=64&&selected.iter().all(|row|row.selectable()&&(!row.needs_auth()||row.allow_auth))
+        !self.settled&&!selected.is_empty()&&selected.len()<=64&&selected.iter().all(|row|row.selectable()&&(!row.needs_auth()||row.allow_auth)&&row.reads.valid(&self.read_attached_ids))
             &&(1..=self.limit).contains(&self.parallel)
     }
     fn close(&mut self,window:&mut Window,cx:&mut Context<Self>){
@@ -237,22 +240,34 @@ impl GroupScopeDialog{
         let selection=self.selection.clone();let epoch=self.epoch.clone();let parallel=self.parallel;
         let result=self.owner.update_entity(cx,move|owner,_|{
             let s=&mut owner.scheduler_ui;selection.check(s)?;anyhow::ensure!(s.native_owner.group_epoch()==Some(epoch.as_str()),"Coordinator actor changed");
-            let project=s.assert_project()?;
+            let project=s.assert_project()?;let snapshot=project.snapshot()?;
             let requested=selected.iter().map(|r|DelegatedRoleSelection{binding_id:r.binding.id.clone(),allow_profile_auth:r.allow_auth}).collect();
-            let review=s.current_runner()?.prepare_native_delegated_runs(&project,requested,parallel)?;
+            let reads=selected.iter().filter_map(|r|r.reads.selection(&r.binding.id)).collect::<Vec<_>>();
+            let lifecycle_only=reads.is_empty();
+            let review=if lifecycle_only{s.current_runner()?.prepare_native_delegated_runs(&project,requested,parallel)?}
+                else{s.current_runner()?.prepare_native_delegated_runs_with_reads(&project,requested,reads,parallel)?};
             anyhow::ensure!(review.project_id()==selection.project&&review.project_generation()==selection.generation&&review.coordinator_epoch()==epoch
-                &&review.max_parallel()==parallel&&review.lifecycle_only()&&review.roles().len()==selected.len(),"Group launch review changed");
-            anyhow::ensure!(review.roles().iter().all(|r|selected.iter().any(|p|r.binding()==&p.binding&&r.launch().profile()==&p.profile&&r.allows_profile_auth()==p.allow_auth)),
-                "Role or model profile changed; reopen this review");
-            let details=review.roles().iter().map(|r|{
+                &&review.max_parallel()==parallel&&review.lifecycle_only()==lifecycle_only&&review.roles().len()==selected.len(),"Group launch review changed");
+            anyhow::ensure!(review.roles().iter().all(|r|selected.iter().any(|p|r.binding()==&p.binding&&r.launch().profile()==&p.profile&&r.allows_profile_auth()==p.allow_auth
+                &&r.read_scope().map(|s|s.selection())==p.reads.selection(&p.binding.id).as_ref())),
+                "Role, read scope or model profile changed; reopen this review");
+            let details=review.roles().iter().map(|r|->Result<String>{
                 let binding=r.binding();let launch=r.launch();
                 // Only names of auth references, never resolve secret values.
                 let auth=i18n::text(if r.allows_profile_auth(){"study.native.group-auth-allowed"}else{"study.native.group-auth-denied"});
                 let args=launch.profile().launch_args().ok().and_then(|a|serde_json::to_string(&a).ok()).and_then(|v|s.result_guard.project_prompt(&v).ok()).unwrap_or_else(||i18n::text("study.native.group-args-unavailable").into());
                 let auxiliary=launch.auxiliary_hashes().iter().map(|(p,sha)|format!("{}: {}",approval_visible(&p.to_string_lossy()),sha)).collect::<Vec<_>>().join("\n");
-                format!("{} · {}\n{}\n{}: {}\n{}\n{}: {}\n{}",i18n::text(study_agent_roles_ui::role_key(binding.role)),approval_visible(&binding.name),
-                    launch_summary(launch),i18n::text("study.native.group-argv"),approval_visible(&args),auth,i18n::text("study.native.group-auth-home"),i18n::text(if launch.profile().persistent_auth_home{"study.native.group-auth-allowed"}else{"study.native.group-auth-denied"}),auxiliary)
-            }).collect::<Vec<_>>();
+                let base=format!("{} · {}\n{}\n{}: {}\n{}\n{}: {}\n{}",i18n::text(study_agent_roles_ui::role_key(binding.role)),approval_visible(&binding.name),
+                    launch_summary(launch),i18n::text("study.native.group-argv"),approval_visible(&args),auth,i18n::text("study.native.group-auth-home"),i18n::text(if launch.profile().persistent_auth_home{"study.native.group-auth-allowed"}else{"study.native.group-auth-denied"}),auxiliary);
+                let read=match r.read_scope(){
+                    Some(read)=>{
+                        let requested=selected.iter().find(|p|p.binding==*binding).and_then(|p|p.reads.selection(&p.binding.id)).context("Group read selection changed")?;
+                        reviewed_read_text(read,&snapshot,&requested)?
+                    }
+                    None=>i18n::text("study.native.group-lifecycle-only").into(),
+                };
+                Ok(format!("{base}\n{read}"))
+            }).collect::<Result<Vec<_>>>()?;
             Ok::<_,anyhow::Error>((review,details))
         }).and_then(|r|r);
         match result{
@@ -263,6 +278,7 @@ impl GroupScopeDialog{
     }
     fn approve(&mut self,window:&mut Window,cx:&mut Context<Self>){
         let Some(review)=self.review.take()else{return;};let selection=self.selection.clone();let epoch=self.epoch.clone();let details=self.details.clone();
+        let expected_read_roles=review.roles().iter().filter(|r|r.read_scope().is_some()).count();
         let result=self.owner.update_entity(cx,move|owner,cx|{
             selection.check(&owner.scheduler_ui)?;
             anyhow::ensure!(owner.scheduler_ui.native_owner.group_epoch()==Some(epoch.as_str()),"Coordinator actor changed");
@@ -273,7 +289,7 @@ impl GroupScopeDialog{
             let status=s.current_runner()?.native_delegated_runs_status();
             s.native_owner.group_reviewed_summary=status.as_ref().map(|v|(v.coordinator_epoch.clone(),details));
             s.native_owner.group_status=status;
-            anyhow::ensure!(s.native_owner.group_status.as_ref().is_some_and(|v|v.coordinator_epoch==epoch),"Approved group policy unavailable");
+            anyhow::ensure!(s.native_owner.group_status.as_ref().is_some_and(|v|v.coordinator_epoch==epoch&&v.read_role_count==expected_read_roles),"Approved group policy unavailable");
             cx.notify();Ok(())
         }).and_then(|r|r);
         match result{Ok(())=>{self.settled=true;self.close(window,cx);},Err(_)=>{self.error=Some(i18n::text("study.native.group-review-expired").into());cx.notify();}}
@@ -296,7 +312,7 @@ impl Render for GroupScopeDialog{
     fn render(&mut self,_:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
         let choosing=self.review.is_none()&&self.active.is_none()&&!self.settled;
         let ready=self.ready();let parallel=self.parallel;let limit=self.limit;
-        let header=if let Some(active)=&self.active{format!("{} · {} {} · {} {}/{}",i18n::text("study.native.group-enabled"),i18n::text("study.native.group-role-count"),active.role_count,i18n::text("study.native.group-parallel"),active.effective_parallel,active.max_parallel)}
+        let header=if let Some(active)=&self.active{format!("{} · {} {} · {} {} · {} {}/{}",i18n::text("study.native.group-enabled"),i18n::text("study.native.group-role-count"),active.role_count,i18n::text("study.native.group-read-role-count"),active.read_role_count,i18n::text("study.native.group-parallel"),active.effective_parallel,active.max_parallel)}
             else{format!("{} {}",i18n::text("study.native.group-parallel"),parallel)};
         div().size_full().min_h_0().flex().flex_col().gap_3().p_4()
             .child(div().text_sm().child(header))
@@ -314,7 +330,7 @@ impl Render for GroupScopeDialog{
                     div().w_full().min_w_0().rounded_md().bg(rgb(ds::SURFACE)).p_2().flex().flex_col().gap_2()
                         .child(div().flex().items_center().gap_2()
                             .child(ds::neutral_checkbox(("group-role",index),selected,eligible,i18n::text("study.native.group-role-count").into(),cx)
-                                .when(eligible,|d|d.on_click(cx.listener(move|this,_,_,cx|{if this.review.is_none()&&this.active.is_none(){if let Some(r)=this.rows.get_mut(index).filter(|r|r.selectable()){r.selected=!r.selected;cx.notify();}}}))))
+                                .when(eligible,|d|d.on_click(cx.listener(move|this,_,_,cx|{if this.review.is_none()&&this.active.is_none(){if let Some(r)=this.rows.get_mut(index).filter(|r|r.selectable()){r.selected=!r.selected;if !r.selected{r.reads.clear();if this.read_open==Some(index){this.read_open=None;}}cx.notify();}}}))))
                             .child(ds::icon(study_agent_roles_ui::role_icon_name(row.binding.role),ds::MUTED,22.))
                             .child(div().flex_1().min_w_0().flex().flex_col()
                                 .child(div().text_sm().child(approval_visible(&row.binding.name)))
@@ -323,6 +339,7 @@ impl Render for GroupScopeDialog{
                             .child(ds::neutral_checkbox(("group-profile-auth",index),auth,true,i18n::text("study.native.group-auth-opt-in").into(),cx)
                                 .on_click(cx.listener(move|this,_,_,cx|{if this.review.is_none()&&this.active.is_none(){if let Some(r)=this.rows.get_mut(index).filter(|r|r.selected&&r.needs_auth()){r.allow_auth=!r.allow_auth;cx.notify();}}})))
                             .child(div().flex_1().min_w_0().text_sm().child(i18n::text("study.native.group-auth-opt-in")))))
+                        .children(selected.then(||self.render_role_reads(index,row,cx)))
                 }).collect::<Vec<_>>()).into_iter().flatten())
                 .children((!choosing).then(||self.details.iter().map(|detail|div().w_full().min_w_0().p_2().rounded_md().bg(rgb(ds::SURFACE)).text_sm().whitespace_normal().child(detail.clone())).collect::<Vec<_>>()).into_iter().flatten())
                 .children((choosing&&self.rows.is_empty()).then(||muted(i18n::text("study.native.group-no-roles")))))
@@ -492,17 +509,25 @@ impl AgentWindow{
         let rows=project.role_routing()?.bindings(&snapshot).into_iter().filter_map(|binding|{
             if binding.retired||!binding.role.is_delegatable(){return None}
             let profile=registry.profiles.iter().find(|p|p.id==binding.profile_id&&p.enabled&&binding.role.allows_profile(p))?.clone();
-            Some(GroupRoleChoice{binding,profile,selected:false,allow_auth:false})
+            let choices=delegated_read_tool_choices(&binding,&profile).unwrap_or_default();
+            let reads=GroupReadDraft::new(choices.project_tools,choices.literature_tools);
+            Some(GroupRoleChoice{binding,profile,selected:false,allow_auth:false,reads})
         }).collect::<Vec<_>>();
         let mut details=Vec::new();
         if let Some(active)=status.as_ref(){if active.coordinator_epoch==epoch{
             details=s.native_owner.group_reviewed_summary.as_ref().filter(|(e,_)|e==epoch).map(|(_,rows)|rows.clone()).unwrap_or_default();
         }}
+        let read_attached=attached_literature(&snapshot);
+        let read_attached_ids=read_attached.iter().map(|r|r.unit_id.clone()).collect();
         let selection=selection.clone();let epoch=epoch.to_owned();s.native_owner.group_status=status.clone();
         owned_dialog::open(window,cx,DialogSpec::new(i18n::text("study.native.group-title"),680.,520.).min_size(440.,360.),
             move|owner,window,cx|{
                 window.on_window_should_close(cx,|w,cx|owned_dialog::prepare_child_close(w,cx));
-                GroupScopeDialog{owner,selection,epoch,rows,limit,parallel:limit,review:None,details,active:status,error:None,settled:false}
+                let read_search=cx.new(|cx|InputState::new(window,cx).placeholder(i18n::text("study.native.group-read-search")));
+                cx.subscribe(&read_search,|this:&mut GroupScopeDialog,_,event,cx|{
+                    if matches!(event,gpui_component::input::InputEvent::Change){this.read_limit=READ_PAGE;cx.notify();}
+                }).detach();
+                GroupScopeDialog{owner,selection,epoch,rows,limit,parallel:limit,read_attached,read_attached_ids,read_open:None,read_search,read_limit:READ_PAGE,review:None,details,active:status,error:None,settled:false}
             })?;
         Ok(())
     }
@@ -523,8 +548,15 @@ impl AgentWindow{
         let p=state.assert_project()?;let snapshot=p.snapshot()?;
         let (review,title,summary)=if main{
             anyhow::ensure!(state.native_owner.main_selected,"Select Coordinator");
-            let binding=p.role_routing()?.selected(&snapshot,litshop_research::study_project::StudyAgentRole::Coordinator).context(i18n::text("study.native.choose-coordinator"))?.id.clone();
-            let r=state.current_runner()?.prepare_native_coordinator(&p,&binding,MainWorkflowSelection{metadata:true,checklist:true,delegate:true,result_proposal:true})?;
+            let routing=p.role_routing()?;
+            let binding=routing.selected(&snapshot,litshop_research::study_project::StudyAgentRole::Coordinator).context(i18n::text("study.native.choose-coordinator"))?.clone();
+            let profiles=AgentRegistry::load(&litshop_plugins::agent_profiles::default_registry_path()?)?;
+            let profile=profiles.profiles.iter().find(|v|v.id==binding.profile_id&&v.enabled).context("Coordinator profile unavailable")?;
+            let xml=profile.research_transport==litshop_plugins::agent_profiles::ResearchTransport::Xml;
+            // Offer only actual reviewed workflow features; native-only
+            // result publication and reclaim are not implied by XML.
+            let r=state.current_runner()?.prepare_native_coordinator(&p,&binding.id,MainWorkflowSelection{metadata:true,checklist:true,delegate:true,result_proposal:!xml})?;
+            anyhow::ensure!(r.review().uses_xml()==xml,"Coordinator transport changed; review again");
             let title=i18n::text("study.agent.coordinator").to_string();
             let detail=format!("{}\n\n{}\n\n{}",launch_summary(r.review().launch()),i18n::text("study.native.main-scope"),approval_visible(r.review().prompt()));
             (LaunchChoice::Main(r),title,detail)

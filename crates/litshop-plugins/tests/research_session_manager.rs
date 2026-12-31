@@ -121,7 +121,7 @@ fn independent_session_rejects_scheduler_ceiling_before_process_launch()->anyhow
     let marker=dir.path().join("launched");
     let script=dir.path().join("must_not_launch.py");
     fs::write(&script,"import pathlib,sys\npathlib.Path(sys.argv[1]).write_text('launched')\n")?;
-    let mut profile=AgentProfile::new("Independent chat",PathBuf::from("/usr/bin/python3").canonicalize()?)?;
+    let mut profile=AgentProfile::new("Independent chat".into(),PathBuf::from("/usr/bin/python3").canonicalize()?)?;
     profile.args=vec![script.to_str().unwrap().to_owned(),marker.to_str().unwrap().to_owned()];
     let mut manager=SessionManager::new();
     for name in ["list_study_tasks","delegate_study_task","read_coordinator_progress","task_descriptor"] {
@@ -135,6 +135,33 @@ fn independent_session_rejects_scheduler_ceiling_before_process_launch()->anyhow
     let err=manager.open_new_with_setup(uuid::Uuid::new_v4().to_string(),profile.review()?,vec![],bad,true,|_|None)
         .expect_err("research-only XML catalog must be rejected before launching");
     assert!(err.to_string().contains("Independent conversation"));
+    assert!(!marker.exists());
+    Ok(())
+}
+
+#[test]
+fn main_xml_graph_rejects_generic_project_and_wrong_local_owner_before_launch()->anyhow::Result<()>{
+    let dir=tempfile::tempdir()?;
+    let marker=dir.path().join("launched");
+    let script=dir.path().join("must_not_launch_xml.py");
+    // The witness exists solely to catch an incorrect process launch.
+    fs::write(&script,"import pathlib,sys\npathlib.Path(sys.argv[1]).write_text('launched')\n")?;
+    let mut profile=AgentProfile::new("Controlled XML Coordinator witness".into(),PathBuf::from("/usr/bin/python3").canonicalize()?)?;
+    profile.args=vec![script.to_str().unwrap().into(),marker.to_str().unwrap().into()];
+    profile.research_transport=litshop_plugins::agent_profiles::ResearchTransport::Xml;
+    let project=uuid::Uuid::new_v4().to_string();
+    let coordinator=uuid::Uuid::new_v4().to_string();
+    let other=uuid::Uuid::new_v4().to_string();
+    let names=vec!["load".into(),"inspect_prompt_graph".into(),"propose_prompt_graph".into()];
+    let mut manager=SessionManager::new();
+    let generic=AcpSessionSetup::default().for_project(&project,1)?.with_xml_loop(&names,false)?;
+    let error=manager.open_new_with_setup(coordinator.clone(),profile.review()?,vec![],generic,true,|_|None)
+        .expect_err("Generic project XML catalogue is not a main Coordinator launch");
+    assert!(error.to_string().contains("Main XML workflow requires exact reviewed local Coordinator binding"));
+    let exact=AcpSessionSetup::default().for_project(&project,1)?.with_xml_loop(&names,false)?.with_xml_main_coordinator(&coordinator)?;
+    let error=manager.open_new_with_setup(other,profile.review()?,vec![],exact,true,|_|None)
+        .expect_err("Mismatched local main Coordinator ID must not launch");
+    assert!(error.to_string().contains("XML main Coordinator requires exact"));
     assert!(!marker.exists());
     Ok(())
 }

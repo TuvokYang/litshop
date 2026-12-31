@@ -145,6 +145,21 @@ impl SessionManager{
         let r=Self::send_locked(entry,&mut s,wire.into(),visible,vec![],None,Some(turn),false);
         s.publish_logical();r
     }
+    /// Additional host-only release fence for an exact reviewed read result.
+    /// The command worker rechecks this outside state locks and again after
+    /// encoding at the actual ACP writer admission. It cannot admit a new
+    /// tool, fresh prompt, different logical turn or arbitrary wire.
+    pub fn send_xml_continuation_guarded(&self,id:&str,turn:u64,name:&str,wire:&str,visible:String,approved:bool,release:crate::acp::OwnedTurnGuard)->Result<u64>{
+        ensure!(crate::agent_profiles::permission_class(name)==Some(crate::agent_profiles::PermissionClass::ScopedRead)
+            &&crate::research_xml::session_read(name)&&wire.starts_with(&format!("<tool_result name=\"{name}\" id=\"")),
+            "Only an exact scoped read result can carry a release guard");
+        ensure!(approved&&!visible.trim().is_empty()&&visible.len()<=MAX_PROMPT&&wire.len()<=MAX_PROMPT&&release(),"Scoped read result disclosure unavailable");
+        let entry=self.entries.get(id).context("Unknown conversation")?;let mut s=entry.shared.lock().unwrap();
+        // Never evaluate a disk-backed host guard while holding this lock.
+        // The existing logical admission binds exact wire bytes and turn.
+        let r=Self::send_locked_reviewed(entry,&mut s,wire.into(),visible,vec![],None,Some(turn),false,false,Some(release));
+        s.publish_logical();r
+    }
     pub fn xml_withhold(&self,id:&str,turn:u64)->Result<()>{
         let entry=self.entries.get(id).context("Unknown conversation")?;let mut s=entry.shared.lock().unwrap();
         let e=if let Some((t,_))=&s.logical.review{

@@ -48,6 +48,9 @@ pub const XML_RESEARCH_TOOLS: &[&str] = &[
     "list_study_reference_candidates","link_study_reference","replace_study_reference","search_research_results","read_research_result","link_research_result",
     "list_study_task_checkpoints","append_study_task_checkpoint","inspect_study_task_dependencies",
     "complete","ask_question","phase_report","load","request_execution_secret","run_subagent",crate::signal_wire::TOOL,
+    // Host-owned main Coordinator XML workflow. Names alone grant nothing.
+    "read_coordinator_progress","set_coordinator_title","report_coordinator_progress","add_coordinator_todo","set_coordinator_todo",
+    crate::todo_wire::DELEGATE,"inspect_prompt_graph","propose_prompt_graph",
 ];
 pub fn is_xml_research_tool(name: &str) -> bool { XML_RESEARCH_TOOLS.contains(&name) || crate::ptc_wire::is_name(name) }
 /// Launch-reviewed local disclosure policy shared by interactive cards and
@@ -218,6 +221,12 @@ pub fn parse_tool_call(response: &str, allowed: &[&str]) -> Result<Option<XmlToo
         "update_item"=>&["id","expected_revision","title","doi","date","publication","item_type","abstract_text","tags"],
         "update_tags"=>&["id","expected_revision","tags"],
         "add_item"=>&["title","doi","date","publication","item_type","abstract_text","tags"],
+        "read_coordinator_progress"=>&[],
+        "set_coordinator_title"|"add_coordinator_todo"=>&["expected_main_revision","title"],
+        "report_coordinator_progress"=>&["expected_main_revision","summary"],
+        "set_coordinator_todo"=>&["expected_main_revision","id","expected_item_revision","status","reason"],
+        "inspect_prompt_graph"=>&["revision"],
+        "propose_prompt_graph"=>&["expected_main_revision","request"],
         "get_study_project"=>&[],
         "list_study_references"=>&["offset","limit"],
         "get_study_reference"=>&["id","offset","limit"],
@@ -306,6 +315,18 @@ mod tests {
         "get_attachment_info","get_attachment_excerpt"];
     fn frame(name:&str,id:&str,args:&str)->String{
         format!("<tool_call name=\"{name}\" id=\"{id}\"><arguments>{args}</arguments></tool_call>")
+    }
+    #[test]
+    fn xml_main_graph_names_require_allowlist_and_reject_forged_origin_fields(){
+        let exact=frame("inspect_prompt_graph","one",r#"{"revision":1}"#);
+        assert!(parse_tool_call(&exact,&["inspect_prompt_graph"]).unwrap().is_some());
+        assert!(parse_tool_call(&exact,&["get_item"]).is_err());
+        let invalid=frame("propose_prompt_graph","two",r#"{"expected_main_revision":1,"request":{},"xml_origin":{}}"#);
+        assert!(parse_tool_call(&invalid,&["propose_prompt_graph"]).is_err());
+        let invalid=frame("inspect_prompt_graph","three",r#"{"revision":1,"permit_sequence":2}"#);
+        assert!(parse_tool_call(&invalid,&["inspect_prompt_graph"]).is_err());
+        assert!(!is_xml_research_tool("list_task_reclaims"));
+        assert!(!is_xml_research_tool("prepare_research_result"));
     }
     #[test]
     fn workspace_xml_whole_frame_and_duplicate_keys_are_strict(){

@@ -30,7 +30,11 @@ impl Projection{
         pin.graph.validate()?;
         ensure!(registered_task_config_digest(&r.task)?==pin.graph.task_config_digest,"Pinned task structural configuration differs");
         ensure!(!self.pending_handoff_for_task_revision(id,expected),"Pending handoff already targets this exact task revision; cannot change graph");
-        self.update(id,seq,|r|r.graph_pin=Some(pin.clone()));Ok(())
+        // Graph configuration has its own reviewed commit; it neither
+        // edits the assigned Task nor replaces its original work admission
+        // provenance. The actual claim still uses this new exact revision.
+        let record=self.tasks.get_mut(id).expect("validated pending graph pin");
+        record.graph_pin=Some(pin.clone());record.task.revision=seq;Ok(())
     }
 }
 impl StudyStore{
@@ -92,6 +96,10 @@ pub enum GraphProposalState{
 pub struct GraphProposalRecord{
     pub id:String,pub project_id:String,pub project_generation:u64,pub coordinator_id:String,pub coordinator_epoch:String,
     pub source_turn:u64,pub coordinator_binding_id:String,pub coordinator_binding_revision:u64,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub native_origin:Option<CoordinatorNativeReceipt>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub xml_origin:Option<CoordinatorXmlReceipt>,
     pub request:PromptGraphEditRequest,pub draft_digest:String,pub pin_requests:Vec<GraphPinRequest>,
     pub sequence:u64,pub revision:u64,pub created_ms:u64,pub updated_ms:u64,pub state:GraphProposalState,
 }
@@ -125,7 +133,7 @@ impl Projection{
         match event{
             GraphProposalEvent::Create{id,expected_main,source,request,digest,pins}=>{
                 request.validate()?;
-                ensure!(valid_id(id)&&source.native.is_some()&&self.graph_proposals.len()<MAX_GRAPH_PROPOSALS&&!self.graph_proposals.contains_key(id)
+                ensure!(valid_id(id)&&(source.native.is_some()!=source.xml.is_some())&&self.graph_proposals.len()<MAX_GRAPH_PROPOSALS&&!self.graph_proposals.contains_key(id)
                     &&digest.len()==64&&digest.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))
                     &&pins.iter().map(|p|&p.task_id).eq(request.pin_task_ids.iter()),"Invalid/replayed graph proposal");
                 let role=source.actor.agent.role.as_ref().context("Graph Coordinator role unavailable")?;
@@ -136,7 +144,7 @@ impl Projection{
                 self.coordinator.main.as_mut().expect("accepted control").revision=seq;
                 self.graph_proposals.insert(id.clone(),GraphProposalRecord{id:id.clone(),project_id:source.actor.project_id.clone(),project_generation:source.actor.project_generation,
                     coordinator_id:source.actor.conversation_id.clone(),coordinator_epoch:source.actor.session_epoch.clone(),source_turn:source.turn,
-                    coordinator_binding_id:role.binding_id.clone(),coordinator_binding_revision:role.binding_revision,request:request.clone(),draft_digest:digest.clone(),pin_requests:pins.clone(),
+                    coordinator_binding_id:role.binding_id.clone(),coordinator_binding_revision:role.binding_revision,native_origin:source.native.clone(),xml_origin:source.xml.clone(),request:request.clone(),draft_digest:digest.clone(),pin_requests:pins.clone(),
                     sequence:seq,revision:seq,created_ms:0,updated_ms:0,state:GraphProposalState::Pending});
             }
             GraphProposalEvent::Resolve{id,expected,state}=>{
@@ -171,16 +179,34 @@ impl StudyStore{
     /// no graph registry write, task pin, permission or provider action.
     pub(crate) fn propose_graph_edits(&mut self,project:&StudyProject,snapshot:&ProjectSnapshot,expected_main:u64,source:CoordinatorControl,request:PromptGraphEditRequest,
         result_guard:&ResultGuard,guard:&dyn Fn()->bool)->Result<GraphProposalRecord>{
-        self.healthy()?;ensure!(self.root==project.root().join("schedule")&&guard(),"Graph proposal scope unavailable");
-        let role=source.actor.agent.role.as_ref().context("Coordinator binding unavailable")?;
-        let config=PromptGraphRegistry::prepare_edits(project,snapshot,self,&role.binding_id,&request,result_guard)?;
-        let pins=request.pin_task_ids.iter().map(|id|Ok(GraphPinRequest{task_id:id.clone(),expected_task_revision:self.state.task(id)?.task.revision})).collect::<Result<Vec<_>>>()?;
-        let id=new_id();let data=serde_json::to_value(&request)?;result_guard.check_json(&data)?;
+        self.healthy()?;
+        // All of these operations are read-only. Rejection before entering
+        // append is definite; a failure after durable append starts is not.
+        let (id,action,data)=(||->Result<_>{
+            ensure!(self.root==project.root().join("schedule")&&guard(),"Graph proposal scope unavailable");
+            let role=source.actor.agent.role.as_ref().context("Coordinator binding unavailable")?;
+            let config=PromptGraphRegistry::prepare_edits(project,snapshot,self,&role.binding_id,&request,result_guard)?;
+            let pins=request.pin_task_ids.iter().map(|id|Ok(GraphPinRequest{task_id:id.clone(),expected_task_revision:self.state.task(id)?.task.revision})).collect::<Result<Vec<_>>>()?;
+            let id=new_id();let data=serde_json::to_value(&request)?;result_guard.check_json(&data)?;
+            let action=Action::GraphProposal{operation:GraphProposalEvent::Create{id:id.clone(),expected_main,source,request,digest:config.digest().into(),pins}};
+            // Actor, revision, receipt reuse, and pending pin conflicts are
+            // checked on a disposable projection before a transaction exists.
+            let mut projected=self.state.clone();
+            projected.apply(self.head.seq.checked_add(1).context("Graph proposal sequence exhausted")?,&action,true)?;
+            Ok((id,action,data))
+        })().map_err(|_|litshop_plugins::acp::native_research_denied())?;
         let current=||guard()&&result_guard.check_json(&data).is_ok();
-        project.try_with_reviewed_snapshot(snapshot,||{
-            self.append_guarded(vec![Action::GraphProposal{operation:GraphProposalEvent::Create{id:id.clone(),expected_main,source,request,digest:config.digest().into(),pins}}],&current)?;
+        let mut entered_append=false;
+        let result=project.try_with_reviewed_snapshot(snapshot,||{
+            ensure!(current(),"Graph proposal scope revoked before append");
+            entered_append=true;
+            self.append_guarded(vec![action],&current)?;
             Ok(self.state.graph_proposals[&id].clone())
-        })
+        });
+        if entered_append{result}else{result.map_err(|_|litshop_plugins::acp::native_research_denied())}
+    }
+    pub(crate) fn graph_proposal_revision(&self,id:&str)->Result<Option<u64>>{
+        self.healthy()?;Ok(self.state.graph_proposals.get(id).map(|row|row.revision))
     }
     pub fn graph_proposals(&self,project:&StudyProject,snapshot:&ProjectSnapshot,after:u64,limit:usize,result_guard:&ResultGuard,guard:&dyn Fn()->bool)->Result<Vec<GraphProposalRecord>>{
         self.healthy()?;ensure!(self.root==project.root().join("schedule")&&(1..=32).contains(&limit),"Invalid graph proposal page");

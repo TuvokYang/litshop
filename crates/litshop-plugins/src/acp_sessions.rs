@@ -663,7 +663,7 @@ impl<T> VerificationJob<T>{
 impl<T> Drop for VerificationJob<T>{fn drop(&mut self){self.state.cancel();}}
 #[cfg(target_os="linux")]
 type VerificationCommand=Box<dyn FnOnce(&LaunchGuard,&Arc<Mutex<State>>)+Send>;
-enum Command{Turn{environment:Option<EnvironmentDelivery>,turn:u64,text:String,visible:String,wire:Option<String>,attachments:Vec<PromptAttachment>,queue_claim:Option<String>},Close,
+enum Command{Turn{environment:Option<EnvironmentDelivery>,turn:u64,text:String,visible:String,wire:Option<String>,attachments:Vec<PromptAttachment>,queue_claim:Option<String>,release:Option<crate::acp::OwnedTurnGuard>},Close,
     SetConfig{expected_revision:u64,choice:AcpConfigChoice,legacy:Option<LegacySelector>},
     RefreshQuota,
     #[cfg(target_os="linux")] Verification(VerificationCommand),
@@ -808,7 +808,7 @@ impl SessionManager{
         // opens or a lazy discovery response reaches the model.
         setup.validate_workload_catalog()?;
         ensure!(setup.manager_workspace_binding_current(&local_id),
-            "Workspace requires exact project or independent conversation binding");
+            "Workspace or XML main Coordinator requires exact project or independent conversation binding");
         let mut project_launch=setup.project_launch.clone();
         if let Some(attempt)=&setup.task_attempt {
             ensure!(attempt.run_id==local_id,"Task launch does not match attempt");
@@ -1045,7 +1045,7 @@ impl SessionManager{
                             s.runtime_changed();
                         }
                         #[cfg(target_os="linux")] Command::Verification(job)=>{job(&guard,&worker_state);if worker_state.lock().unwrap().status.phase==SessionPhase::Closing{break;}},
-                        Command::Turn{environment,turn,text,visible,wire,attachments,queue_claim}=>{
+                        Command::Turn{environment,turn,text,visible,wire,attachments,queue_claim,release}=>{
                             // The exact claim was persisted before command
                             // admission. Recheck after idle provider updates,
                             // immediately before any prompt can cross the wire.
@@ -1081,6 +1081,9 @@ impl SessionManager{
                                 result_guard.check_bytes(wire_text.as_bytes())?;
                                 if let Some(data)=environment_data{result_guard.check_bytes(data.as_bytes())?;}
                                 result_guard.check_json(&serde_json::to_value(&attachments)?)?;
+                                // This optional exact XML read-result fence is
+                                // host-owned. It runs outside worker state locks.
+                                ensure!(release.as_ref().is_none_or(|guard|guard()),"Reviewed read result became stale before ACP prompt journaling");
                                 // Publish the owner-facing request before any wire dispatch.
                                 let (local,epoch,scope)={let s=worker_state.lock().unwrap();
                                     ensure!(matches!(s.status.phase,SessionPhase::Running|SessionPhase::Closing)&&s.status.active_turn==Some(turn),"Admitted turn identity changed before journaling");
@@ -1120,7 +1123,7 @@ impl SessionManager{
                                     ensure!(s.status.phase==SessionPhase::Running&&s.status.active_turn==Some(turn),"Admitted turn identity changed before provider claim");
                                     s.logical.claim_provider(turn,&bound)?;
                                 }
-                                client.prompt_with_environment(&id,wire_text,&attachments,environment_data,|event|{
+                                client.prompt_with_environment(&id,wire_text,&attachments,environment_data,release.as_deref(),|event|{
                                 if let AcpEvent::AgentText{text:chunk}=&event{
                                     if chunk.len()<=8*1024*1024-partial.len()&&!partial_truncated{partial.push_str(chunk);}else{partial_truncated=true;}
                                 }
@@ -1530,12 +1533,13 @@ impl SessionManager{
         ensure!(!text.trim().is_empty()&&text.len()<=MAX_PROMPT&&!visible.trim().is_empty()&&visible.len()<=MAX_PROMPT,"Invalid reviewed evidence prompt");
         let entry=self.entries.get(id).context("unknown conversation")?;let mut s=entry.shared.lock().unwrap();
         ensure!(scope.project_id.is_some()&&scope.project_revision.is_some()&&scope.task_id.is_some()&&scope.task_attempt_id.as_deref()==Some(id)&&s.transcript_scope.as_ref()==Some(scope)&&s.status.session_epoch==epoch&&s.runtime_idle()&&s.queue.is_none()&&!s.compacted_pending,"Reviewed evidence actor changed");
-        Self::send_locked_reviewed(entry,&mut s,text,visible,vec![],None,None,true,true)
+        Self::send_locked_reviewed(entry,&mut s,text,visible,vec![],None,None,true,true,None)
     }
     fn send_locked(entry:&Entry,s:&mut State,text:String,visible:String,attachments:Vec<PromptAttachment>,queue_claim:Option<String>,continuation:Option<u64>,fresh:bool)->Result<u64>{
-        Self::send_locked_reviewed(entry,s,text,visible,attachments,queue_claim,continuation,fresh,false)
+        Self::send_locked_reviewed(entry,s,text,visible,attachments,queue_claim,continuation,fresh,false,None)
     }
-    fn send_locked_reviewed(entry:&Entry,s:&mut State,text:String,visible:String,attachments:Vec<PromptAttachment>,queue_claim:Option<String>,continuation:Option<u64>,fresh:bool,exact:bool)->Result<u64>{
+    fn send_locked_reviewed(entry:&Entry,s:&mut State,text:String,visible:String,attachments:Vec<PromptAttachment>,queue_claim:Option<String>,continuation:Option<u64>,fresh:bool,exact:bool,release:Option<crate::acp::OwnedTurnGuard>)->Result<u64>{
+        ensure!(release.is_none()||continuation.is_some()&&!fresh&&attachments.is_empty()&&queue_claim.is_none(),"Read result release guard requires an exact continuation");
         ensure!(s.runtime_idle(),"conversation is not idle and ready");
         let project=s.transcript_scope.as_ref().and_then(|p|p.project_id.as_deref()).and_then(|id|uuid::Uuid::parse_str(id).ok());
         let (text,visible)=if fresh{
@@ -1572,7 +1576,7 @@ impl SessionManager{
         s.status.cumulative_tool_calls=s.completed_tool_calls;
         {let usage=Arc::make_mut(&mut s.status.usage);usage.model_call=None;usage.turn=None;}
         s.status.runtime_error=None;s.runtime_changed();
-        if entry.tx.try_send(Command::Turn{environment:delivery,turn,text,visible,wire,attachments,queue_claim}).is_err(){s.logical.session_ended();s.publish_logical();s.status.phase=SessionPhase::Failed;s.status.active_turn=None;anyhow::bail!("conversation worker unavailable");}
+        if entry.tx.try_send(Command::Turn{environment:delivery,turn,text,visible,wire,attachments,queue_claim,release}).is_err(){s.logical.session_ended();s.publish_logical();s.status.phase=SessionPhase::Failed;s.status.active_turn=None;anyhow::bail!("conversation worker unavailable");}
         // Only admitted, actual worker turns increment this count. Queue
         // staging, config refusal and idle provider/tool events never do.
         s.status.started_turn_count=s.status.started_turn_count.and_then(|n|n.checked_add(1));
