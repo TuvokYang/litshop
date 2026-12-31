@@ -519,3 +519,66 @@ impl AgentWindow{
         assert!(b.append("abcd"));assert!(b.take().is_ok());assert!(!b.ready());
     }
 }
+
+// Dedicated native-only literature API credential acquisition. Reuses the
+// private input buffer and single owner-held SecretManager; never an ordinary
+// text field or a model-facing tool credential.
+#[derive(Clone)]
+pub(crate) struct LiteratureApiAccess(SharedSecrets);
+impl LiteratureApiAccess {
+    pub(crate) fn new(cx:&mut App)->Self{Self(SharedSecrets::global(cx))}
+    pub(crate) fn prepare(&self,query:litshop_capture::literature_search::LiteratureQuery,route:litshop_network::ResolvedRoute)->Result<litshop_research::execution_secrets::LiteratureApiReview>{
+        anyhow::ensure!(self.0.ready(),i18n::text("acquisition.api.unavailable"));
+        self.0.read(|m|m.prepare_literature_search(query,route)).map_err(|_|anyhow!(i18n::text("acquisition.api.unavailable")))
+    }
+    pub(crate) fn execute(&self,review:litshop_research::execution_secrets::LiteratureApiReview,cancel:&AtomicBool)->Result<litshop_capture::literature_search::SearchPage>{
+        anyhow::ensure!(self.0.ready()&&!cancel.load(Ordering::Acquire),i18n::text("acquisition.cancelled"));
+        let grant=self.0.read(|m|m.approve_literature_search(review,true))?;
+        let page=grant.execute(cancel)?;
+        self.0.guard.check_json(&serde_json::to_value(&page)?)?;Ok(page)
+    }
+}
+pub(crate) fn open_literature_api_key<T:'static>(provider:litshop_capture::literature_search::SearchProvider,library:PathBuf,window:&mut Window,cx:&mut Context<T>)->Result<()> {
+    anyhow::ensure!(provider.requires_api_key(),"Provider credential not required");
+    let shared=SharedSecrets::global(cx);
+    owned_dialog::open(window,cx,DialogSpec::new(i18n::text("acquisition.api.credential"),470.,285.).min_size(390.,250.).icon("shield"),move|_,w,cx|LiteratureCredentialDialog::new(provider,library,shared,w,cx))?;Ok(())
+}
+struct LiteratureCredentialDialog{
+    provider:litshop_capture::literature_search::SearchProvider,library:PathBuf,shared:SharedSecrets,field:Entity<SecretField>,storage:StorageMode,busy:bool,error:bool,
+}
+impl LiteratureCredentialDialog{
+    fn new(provider:litshop_capture::literature_search::SearchProvider,library:PathBuf,shared:SharedSecrets,window:&mut Window,cx:&mut Context<Self>)->Self{
+        let field=cx.new(|cx|SecretField::new(window,cx));cx.observe(&field,|_,_,cx|cx.notify()).detach();field.read(cx).focus.focus(window);
+        let weak=cx.weak_entity();window.on_window_should_close(cx,move|w,cx|weak.update(cx,|d,_|!d.busy).unwrap_or(false)&&owned_dialog::prepare_child_close(w,cx));
+        Self{provider,library,shared,field,storage:StorageMode::SessionOnly,busy:false,error:false}
+    }
+    fn save(&mut self,window:&mut Window,cx:&mut Context<Self>){
+        if self.busy||!self.field.read(cx).ready(){return}let Ok(value)=self.field.update(cx,|f,cx|f.take(cx))else{self.error=true;cx.notify();return};
+        self.busy=true;self.error=false;let provider=self.provider;let shared=self.shared.clone();let storage=self.storage;
+        self.field.update(cx,|f,cx|f.set_enabled(false,cx));
+        let task=cx.background_executor().spawn(async move{shared.write(|m|m.register_literature_api_key(provider,value,storage,true).map(|_|()))});
+        cx.spawn_in(window,async move|weak,cx|{let result=task.await;let _=cx.update(|window,app|weak.update(app,|d,cx|{
+            d.busy=false;d.field.update(cx,|f,cx|f.set_enabled(true,cx));if result.is_ok(){window.defer(cx,|w,cx|{if owned_dialog::prepare_child_close(w,cx){w.remove_window();}})}else{d.error=true;cx.notify();}
+        }));}).detach();cx.notify();
+    }
+    fn manage(&mut self,window:&mut Window,cx:&mut Context<Self>){
+        if self.busy{return}let shared=self.shared.clone();let library=self.library.clone();self.field.update(cx,|f,cx|f.clear(cx));
+        let _=owned_dialog::open(window,cx,DialogSpec::new(i18n::text("secret.manager"),520.,420.).min_size(420.,340.).icon("shield"),move|_,w,cx|SecretListDialog::new(shared,None,library,w,cx));
+    }
+}
+impl Render for LiteratureCredentialDialog{
+    fn render(&mut self,_window:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
+        div().size_full().flex().flex_col().gap_2().p_3().bg(rgb(ds::SURFACE))
+            .child(div().text_sm().child(self.provider.label()))
+            .child(div().text_xs().text_color(rgb(ds::MUTED)).child(self.provider.endpoint()))
+            .child(div().text_sm().child(i18n::text("acquisition.api.credential.help")))
+            .child(self.field.clone())
+            .child(storage_controls(self.storage,self.shared.os_vault.load(Ordering::Acquire),self.busy,|d:&mut LiteratureCredentialDialog,mode,cx|{d.storage=mode;cx.notify();},cx))
+            .children(self.error.then(||div().text_xs().text_color(rgb(ds::DANGER)).child(i18n::text("acquisition.api.unavailable"))))
+            .child(div().flex_1())
+            .child(div().flex().items_center().justify_end().gap_2()
+                .child(Button::new("literature-api-manage").small().outline().disabled(self.busy).label(i18n::compact("secret.manager")).on_click(cx.listener(|d,_,w,cx|d.manage(w,cx))))
+                .child(Button::new("literature-api-cancel").small().outline().disabled(self.busy).label(i18n::compact("study.cancel")).on_click(cx.listener(|d,_,w,cx|{if !d.busy{w.defer(cx,|w,cx|{if owned_dialog::prepare_child_close(w,cx){w.remove_window();}});}})))
+                .child(Button::new("literature-api-apply").small().outline().disabled(self.busy||!self.field.read(cx).ready()).label(i18n::compact("study.create.apply")).on_click(cx.listener(|d,_,w,cx|d.save(w,cx)))))
+    }
+}

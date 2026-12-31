@@ -100,7 +100,7 @@ pub fn probe_reference_availability(project:&StudyProject,snapshot:&StudySnapsho
     Ok(result)
 }
 pub fn provider_tool_names(provider:SearchProvider)->&'static [&'static str]{
-    if provider==SearchProvider::Arxiv{acquisition_wire::TOOLS}else{&[SEARCH]}
+    if provider.requires_api_key(){&[]}else if provider==SearchProvider::Arxiv{acquisition_wire::TOOLS}else{&[SEARCH]}
 }
 fn query_for(old:&LiteratureSnapshot,provider:SearchProvider)->Result<LiteratureQuery>{
     // arXiv's fixed search quotes terms; use preserved title rather than
@@ -134,6 +134,7 @@ impl AcquisitionReview{
         Self::prepare_route(project,snapshot,provider,session_label,literature_search::resolve_literature_route()?)
     }
     fn prepare_route(project:&StudyProject,snapshot:&StudySnapshot,provider:SearchProvider,label:&str,route:ResolvedRoute)->Result<Self>{
+        ensure!(!provider.requires_api_key(), "Authenticated provider requires an owner-bound literature credential review");
         ensure!(project.try_snapshot()?==*snapshot&& !label.trim().is_empty()&&label.len()<=128&&!label.chars().any(char::is_control),"Invalid acquisition review scope");
         project.revalidate()?;
         let availability=probe_reference_availability(project,snapshot)?;

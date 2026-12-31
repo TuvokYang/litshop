@@ -39,6 +39,7 @@ impl PublicSearchReview {
         Self::prepare_with_route(provider,label,resolve_literature_route()?)
     }
     fn prepare_with_route(provider:SearchProvider,label:&str,route:ResolvedRoute)->Result<Self> {
+        ensure!(!provider.requires_api_key(),"Authenticated provider is available only through owner-approved literature search");
         ensure!(!label.trim().is_empty() && label.len()<=128 && !label.chars().any(char::is_control),"invalid public search session label");
         Ok(Self{provider,route,label:label.into(),deadline:Instant::now()+Duration::from_secs(300)})
     }

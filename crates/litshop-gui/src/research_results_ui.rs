@@ -22,6 +22,7 @@ use litshop_research::{
 
 const RESULT_PAGE: usize = 48;
 const REFERENCE_PAGE: usize = 24;
+const PUBLISHED_PREVIEW_BYTES:u64=2*1024*1024;
 fn label(key: &str) -> &'static str {
     i18n::text(key)
 }
@@ -106,15 +107,62 @@ enum Reply {
     Committed(ArchiveCommitOutcome),
     Results(usize, ResultPage),
     Detail(ResultSelection),
+    PublishedPreview{unit_id:String,revision:u64,review_sha256:String,path:String,bytes:Vec<u8>},
     Plan(ResultRestorePlan),
 }
 struct Pending {
     writer: bool,
     rx: mpsc::Receiver<std::result::Result<Reply, String>>,
 }
-struct Dialog {
-    owner: DialogOwner<Workbench>,
+/// The exact same published result list/detail is used for the virtual
+/// library folder and the owner archive workflow. The embedded view cannot
+/// discover unpublished studies, launch archive writes, or dismiss a window.
+enum ResultOwner {
+    Modal(DialogOwner<Workbench>),
+    Embedded{parent:gpui::WeakEntity<Workbench>,binding:Arc<()>,library:PathBuf},
+}
+impl ResultOwner {
+    fn embedded(&self)->bool{matches!(self,Self::Embedded{..})}
+    fn weak_entity(&self)->gpui::WeakEntity<Workbench>{
+        match self{Self::Modal(owner)=>owner.weak_entity(),Self::Embedded{parent,..}=>parent.clone()}
+    }
+    fn is_current(&self,cx:&App)->bool{
+        match self{
+            Self::Modal(owner)=>owner.is_current(cx),
+            Self::Embedded{parent,binding,library}=>parent.upgrade().is_some_and(|entity|{
+                let parent=entity.read(cx);
+                parent.library_results.as_ref().is_some_and(|r|Arc::ptr_eq(&r.binding,binding))
+                    &&parent.library.as_ref().is_some_and(|l|l.root()==library)
+            })
+        }
+    }
+    fn update_entity<R>(&self,cx:&mut App,update:impl FnOnce(&mut Workbench,&mut Context<Workbench>)->R)->Result<R>{
+        match self{
+            Self::Modal(owner)=>owner.update_entity(cx,update),
+            Self::Embedded{parent,binding,library}=>parent.update(cx,|parent,cx|{
+                anyhow::ensure!(parent.library_results.as_ref().is_some_and(|r|Arc::ptr_eq(&r.binding,binding))
+                    &&parent.library.as_ref().is_some_and(|l|l.root()==library),"Result library view no longer current");
+                Ok(update(parent,cx))
+            })?
+        }
+    }
+}
+#[derive(Clone,Debug,PartialEq,Eq)]
+pub(crate) struct PublicationTarget{
+    pub(crate) root:PathBuf,
+    pub(crate) id:String,
+    pub(crate) generation:u64,
+    pub(crate) schedule_revision:u64,
+}
+pub(super) struct EmbeddedResults {
+    pub(super) view:Entity<Dialog>,
+    binding:Arc<()>,
+}
+
+pub(super) struct Dialog {
+    owner: ResultOwner,
     library: PathBuf,
+    publication_target:Option<PublicationTarget>,
     lifetime: ArchiveLifetime,
     publishing: Arc<AtomicBool>,
     pending: Option<Pending>,
@@ -136,15 +184,19 @@ struct Dialog {
 }
 impl Dialog {
     fn new(
-        owner: DialogOwner<Workbench>,
+        owner: ResultOwner,
         library: PathBuf,
+        publication_target:Option<PublicationTarget>,
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
         let publishing = Arc::new(AtomicBool::new(false));
-        let active = publishing.clone();
-        // Never dismiss a possible publication after the durable rename.
-        window.on_window_should_close(cx, move |_, _| !active.load(Ordering::Acquire));
+        let embedded=owner.embedded();
+        if !embedded{
+            let active = publishing.clone();
+            // Never dismiss a possible publication after the durable rename.
+            window.on_window_should_close(cx, move |_, _| !active.load(Ordering::Acquire));
+        }
         let timer = cx.background_executor().clone();
         cx.spawn(async move |weak, cx| {
             loop {
@@ -158,10 +210,11 @@ impl Dialog {
         let mut this = Self {
             owner,
             library,
+            publication_target,
             lifetime: Default::default(),
             publishing,
             pending: None,
-            screen: Screen::Projects,
+            screen: if embedded{Screen::Results}else{Screen::Projects},
             error: None,
             projects: vec![],
             unavailable: 0,
@@ -177,7 +230,15 @@ impl Dialog {
             detail: None,
             plan: None,
         };
-        this.discover(cx);
+        if embedded {
+            // Workbench is still constructing/installing this entity. Delay
+            // the exact owner-bound read job until the parent lease ends.
+            let timer=cx.background_executor().clone();
+            cx.spawn(async move|weak,cx|{
+                timer.timer(Duration::from_millis(16)).await;
+                let _=weak.update(cx,|this,cx|this.list_results(0,cx));
+            }).detach();
+        }else{this.discover(cx);}
         this
     }
     fn busy(&self) -> bool {
@@ -268,7 +329,7 @@ impl Dialog {
         }
     }
     fn discover(&mut self, cx: &mut Context<Self>) {
-        if self.busy() {
+        if self.owner.embedded()||self.busy() {
             return;
         }
         self.discard_review();
@@ -282,9 +343,17 @@ impl Dialog {
         self.plan = None;
         let root = self.library.clone();
         let guard = self.lifetime.guard();
+        let target=self.publication_target.clone();
         self.background(
             "result-discovery",
             move || {
+                if let Some(target)=target{
+                    let p=ArchiveProject::inspect(&root,&target.root,&guard)?;
+                    anyhow::ensure!(p.project_root==target.root&&p.snapshot.id==target.id&&p.snapshot.generation==target.generation&&p.dashboard.schedule.revision==target.schedule_revision,
+                        "Research changed; reopen the current publish action");
+                    let files=p.list(None,None,true,&guard)?;
+                    return Ok(Reply::Opened(p,files));
+                }
                 let base = default_project_base()?;
                 let mut rows = Vec::new();
                 let mut unavailable = 0;
@@ -370,7 +439,7 @@ impl Dialog {
         }
     }
     fn prepare(&mut self, cx: &mut Context<Self>) {
-        if self.busy() || self.screen != Screen::Files {
+        if self.owner.embedded()||self.busy() || self.screen != Screen::Files {
             return;
         }
         let Some(project) = self.project.clone() else {
@@ -418,7 +487,7 @@ impl Dialog {
         }
     }
     fn confirm(&mut self, expected: ArchiveConfirmation, cx: &mut Context<Self>) {
-        if self.busy() || self.screen != Screen::Review {
+        if self.owner.embedded()||self.busy() || self.screen != Screen::Review {
             return;
         }
         let Some(stage) = self.review.take() else {
@@ -477,7 +546,7 @@ impl Dialog {
                 })?;
                 Ok((
                     Reply::Results(offset, page),
-                    jobs::Outcome::message(label("result.title")),
+                    jobs::Outcome {skip_refresh:true,..Default::default()},
                 ))
             },
             cx,
@@ -495,6 +564,7 @@ impl Dialog {
             return;
         }
         let guard = self.lifetime.guard();
+        let embedded=self.owner.embedded();
         self.writer(
             "result.verifying",
             move |lib, control| {
@@ -505,7 +575,7 @@ impl Dialog {
                     selection.summary.revision == revision,
                     "Archive changed; refresh"
                 );
-                let outcome = jobs::Outcome::select(label("result.verified"), id.clone());
+                let outcome = if embedded{jobs::Outcome {skip_refresh:true,..Default::default()}}else{jobs::Outcome::select(label("result.verified"), id.clone())};
                 Ok((Reply::Detail(selection), outcome))
             },
             cx,
@@ -534,11 +604,29 @@ impl Dialog {
                 );
                 Ok((
                     Reply::Plan(plan),
-                    jobs::Outcome::message(label("result.plan")),
+                    jobs::Outcome {skip_refresh:true,..Default::default()},
                 ))
             },
             cx,
         );
+    }
+    fn preview_published_file(&mut self,path:String,cx:&mut Context<Self>){
+        if self.busy()||self.screen!=Screen::Detail{return;}
+        let Some(d)=self.detail.as_ref()else{return;};
+        let Some(file)=d.manifest.contents.files.iter().find(|f|f.path==path)else{return;};
+        if file.size>PUBLISHED_PREVIEW_BYTES {return;}
+        let id=d.selected_unit_id.clone();let revision=d.summary.revision;let digest=d.summary.review_sha256.clone();
+        let guard=self.lifetime.guard();self.preview=None;
+        self.writer("result.verifying",move|lib,control|{
+            let current=||guard.current()&&!control.cancelled();
+            let selected=service::select_result(lib,&id,true,&current)?;
+            anyhow::ensure!(selected.summary.revision==revision&&selected.summary.review_sha256==digest,"Result changed; refresh");
+            let file=selected.manifest.contents.files.iter().find(|f|f.path==path).context("Archive file changed")?;
+            anyhow::ensure!(file.size<=PUBLISHED_PREVIEW_BYTES&&current(),"Preview too large or cancelled");
+            let bytes=litshop_research::research_result::read_archived_file(lib,&id,&path,true)?;
+            anyhow::ensure!(current()&&lib.load(&id)?.revision==revision,"Result changed during preview");
+            Ok((Reply::PublishedPreview{unit_id:id,revision,review_sha256:digest,path,bytes},jobs::Outcome{skip_refresh:true,..Default::default()}))
+        },cx);
     }
     fn open_library(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if self.busy() || self.screen != Screen::Detail {
@@ -547,25 +635,23 @@ impl Dialog {
         let Some(detail) = &self.detail else { return };
         let id = detail.selected_unit_id.clone();
         let rev = detail.summary.revision;
-        let result = self
-            .owner
-            .update(cx, move |parent, window, cx| -> Result<()> {
-                anyhow::ensure!(
-                    parent.selected.as_deref() == Some(&id)
-                        && parent
-                            .item
-                            .as_ref()
-                            .is_some_and(|i| i.id == id && i.revision == rev),
-                    "Archive selection changed; refresh"
-                );
-                parent.show_workspace(WorkbenchMode::Library, window, cx);
-                cx.notify();
-                Ok(())
+        if self.owner.embedded(){
+            let outcome=self.owner.update_entity(cx,move|parent,cx|->Result<()>{
+                let item=parent.lib()?.load(&id)?;
+                anyhow::ensure!(item.revision==rev&&!item.deleted,"Archive selection changed; refresh");
+                parent.select_loaded(item)?;
+                parent.desktop.details=true;cx.notify();Ok(())
             });
-        match result {
-            Ok(Ok(())) => window.remove_window(),
-            Ok(Err(e)) | Err(e) => self.fail(e, cx),
+            match outcome{Ok(Ok(()))=>{},Ok(Err(e))|Err(e)=>self.fail(e,cx)}
+            return;
         }
+        let ResultOwner::Modal(owner)=&self.owner else{return;};
+        let result=owner.update(cx,move|parent,window,cx|->Result<()>{
+            anyhow::ensure!(parent.selected.as_deref()==Some(&id)&&parent.item.as_ref().is_some_and(|i|i.id==id&&i.revision==rev),"Archive selection changed; refresh");
+            parent.show_workspace(WorkbenchMode::Library,window,cx);
+            cx.notify();Ok(())
+        });
+        match result{Ok(Ok(()))=>window.remove_window(),Ok(Err(e))|Err(e)=>self.fail(e,cx)}
     }
     fn poll(&mut self, cx: &mut Context<Self>) {
         let Some(pending) = &self.pending else { return };
@@ -671,9 +757,20 @@ impl Dialog {
             }
             Ok(Reply::Detail(d)) => {
                 self.detail = Some(d);
+                self.preview=None;
                 self.plan = None;
                 self.reference_page = 0;
                 self.screen = Screen::Detail;
+            }
+            Ok(Reply::PublishedPreview{unit_id,revision,review_sha256,path,bytes})=>{
+                if self.screen==Screen::Detail&&self.detail.as_ref().is_some_and(|d|d.selected_unit_id==unit_id&&d.summary.revision==revision&&d.summary.review_sha256==review_sha256){
+                    let text=match std::str::from_utf8(&bytes){
+                        Ok(text)=>{let mut end=text.len().min(8192);while !text.is_char_boundary(end){end-=1;}format!("{}{}",safe_multiline(&text[..end]),if end<text.len(){"
+…"}else{""})},
+                        Err(_)=>format!("{} · {} B",label("result.binary"),bytes.len()),
+                    };
+                    self.preview=Some((path,text));
+                }
             }
             Ok(Reply::Plan(p)) => self.plan = Some(p),
             Err(err) => {
@@ -1041,11 +1138,15 @@ impl Dialog {
                                 safe(&f.path)
                             )))
                             .children(preview.then(|| {
+                                let path=path.clone();
                                 small(("result-preview-file", n), "result.preview", !busy).on_click(
                                     cx.listener(move |this, _, _, cx| {
                                         this.preview_file(path.clone(), cx)
                                     }),
                                 )
+                            }))
+                            .children((!preview&&self.screen==Screen::Detail&&f.size<=PUBLISHED_PREVIEW_BYTES).then(||{
+                                small(("result-preview-published-file",n),"result.preview",!busy).on_click(cx.listener(move|this,_,_,cx|this.preview_published_file(path.clone(),cx)))
                             })),
                     )
                     .child(muted(format!("{} B · SHA-256 {}", f.size, f.sha256)))
@@ -1213,13 +1314,10 @@ impl Dialog {
             .flex_col()
             .gap_2()
             .child(heading(safe(&detail.summary.title)))
-            .child(muted(format!(
-                "{} · {}",
-                label("result.verified"),
-                detail.selected_unit_id
-            )))
-            .child(field("result.hash", detail.summary.review_sha256.clone()))
+            .child(muted(label("result.verified")))
+            .children((!self.owner.embedded()).then(||field("result.hash",detail.summary.review_sha256.clone())))
             .child(self.contents(&detail.manifest.contents, false, cx))
+            .children(self.preview.as_ref().map(|(path,text)|div().border_1().border_color(rgb(BORDER)).p_2().flex().flex_col().gap_1().child(muted(safe(path))).child(div().text_sm().child(text.clone()))))
             .children(self.plan.as_ref().map(|p| {
                 let mut body = div()
                     .border_1()
@@ -1252,6 +1350,7 @@ impl Dialog {
                     .flex()
                     .justify_end()
                     .gap_2()
+                    .children(self.owner.embedded().then(||small("result-back-list","result.back-list",!self.busy()).on_click(cx.listener(|this,_,_,cx|this.list_results(this.result_offset,cx)))))
                     .child(
                         small("result-plan", "result.plan", !self.busy())
                             .on_click(cx.listener(|this, _, _, cx| this.restore_plan(cx))),
@@ -1274,10 +1373,12 @@ impl Render for Dialog {
     fn render(&mut self, _: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let busy = self.busy();
         let can_close = !self.publishing.load(Ordering::Acquire);
+        let embedded=self.owner.embedded();
         let main = match self.screen {
-            Screen::Projects => self.projects_view(cx),
-            Screen::Files => self.files_view(cx),
-            Screen::Review => self.review_view(cx),
+            Screen::Projects if !embedded => self.projects_view(cx),
+            Screen::Files if !embedded => self.files_view(cx),
+            Screen::Review if !embedded => self.review_view(cx),
+            Screen::Projects|Screen::Files|Screen::Review=>div(),
             Screen::Results => self.results_view(cx),
             Screen::Detail => self.detail_view(cx),
         };
@@ -1289,12 +1390,10 @@ impl Render for Dialog {
             .flex_col()
             .p_3()
             .gap_2()
-            .child(
-                div()
+            .children((!embedded&&self.publication_target.is_none()).then(||div()
                     .flex()
                     .items_center()
                     .gap_2()
-                    .child(div().flex_1().child(heading(label("result.title"))))
                     .child(
                         small("result-tab-archive", "result.archive", !busy)
                             .on_click(cx.listener(|this, _, _, cx| this.discover(cx))),
@@ -1303,7 +1402,7 @@ impl Render for Dialog {
                         small("result-tab-library", "result.title", !busy)
                             .on_click(cx.listener(|this, _, _, cx| this.list_results(0, cx))),
                     ),
-            )
+            ))
             .children(busy.then(|| {
                 muted(label(if can_close {
                     "result.loading"
@@ -1325,20 +1424,45 @@ impl Render for Dialog {
                     .text_color(rgb(0xB42318))
                     .child(safe_multiline(e))
             }))
-            .child(div().flex().justify_end().child(
+            .children((!embedded).then(||div().w_full().flex_shrink_0().flex().justify_end().pt_2().border_t_1().border_color(rgb(BORDER)).child(
                 small("result-close", "result.close", can_close).on_click(cx.listener(
-                    move |this, _, window, _| {
+                    move |this, _, window, cx| {
                         if !this.publishing.load(Ordering::Acquire) {
                             this.lifetime.cancel();
                             this.discard_review();
-                            window.remove_window();
+                            window.defer(cx,|w,cx|if owned_dialog::prepare_child_close(w,cx){w.remove_window()});
                         }
                     },
                 )),
-            ))
+            )))
     }
 }
 impl Workbench {
+    pub(super) fn open_library_research_results(&mut self,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        self.profiles.require_current()?;
+        anyhow::ensure!(self.guard_switch(cx),"Finish current operation before changing library selection");
+        let library=self.library.as_ref().context("Library writer unavailable")?.root().to_owned();
+        if self.library_results.is_some(){return Ok(());}
+        self.trash.close();self.close_active_view();self.close_note_backlinks();
+        self.services.open=false;self.organization.management=false;self.note_source_view=None;
+        self.desktop.details=false;self.selected=None;self.item=None;
+        self.stable_org.active_collection=None;self.stable_org.active_saved=None;self.search_hits=None;
+        self.search_generation=self.search_generation.wrapping_add(1);self.search_pending=false;
+        self.tag_facets.clear();self.typed_query_baseline=None;
+        let binding=Arc::new(());let owner=ResultOwner::Embedded{parent:cx.weak_entity(),binding:binding.clone(),library:library.clone()};
+        let view=cx.new(|cx|Dialog::new(owner,library,None,window,cx));
+        self.library_results=Some(EmbeddedResults{view,binding});
+        cx.notify();Ok(())
+    }
+    pub(crate) fn open_research_results_for_project(&mut self,target:PublicationTarget,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        self.profiles.require_current()?;
+        anyhow::ensure!(self.job.is_none(),"Library writer is busy");
+        let library=self.library.as_ref().context("Library writer unavailable")?.root().to_owned();
+        owned_dialog::open(window,cx,
+            DialogSpec::new(label("result.publish-action"),760.,690.).min_size(560.,460.),
+            move|owner,window,cx|Dialog::new(ResultOwner::Modal(owner),library,Some(target),window,cx))?;
+        Ok(())
+    }
     pub(super) fn open_research_results(
         &mut self,
         window: &mut Window,
@@ -1356,7 +1480,7 @@ impl Workbench {
             window,
             cx,
             DialogSpec::new(label("result.title"), 760., 690.).min_size(560., 460.),
-            move |owner, window, cx| Dialog::new(owner, library, window, cx),
+            move |owner, window, cx| Dialog::new(ResultOwner::Modal(owner), library, None, window, cx),
         )?;
         Ok(())
     }

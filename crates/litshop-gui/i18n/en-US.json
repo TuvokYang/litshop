@@ -1,4 +1,5 @@
 {
+  "agent.cancelled-before-dispatch": {"compact": "Cancelled before dispatch", "full": "Cancelled before dispatch"},
   "agent.subagent.profile": {"compact": "Local Agent configuration", "full": "Local Agent configuration"},
   "agent.subagent.program": {"compact": "Executable", "full": "Executable"},
   "agent.subagent.hash": {"compact": "Executable digest", "full": "Executable digest"},
@@ -533,8 +534,56 @@
     "full": "Confirm exact operation"
   },
   "acquisition.open": {
-    "compact": "Acquire",
+    "compact": "Search",
+    "full": "Literature search"
+  },
+  "acquisition.section.search": {
+    "compact": "Search",
     "full": "Search and acquire literature"
+  },
+  "acquisition.section.capture": {
+    "compact": "Capture",
+    "full": "Identifier, feed, and browser capture"
+  },
+  "acquisition.provider.wos.api": {
+    "compact": "Web of Science · API",
+    "full": "Web of Science · API"
+  },
+  "acquisition.provider.xplore.api": {
+    "compact": "IEEE Xplore · API",
+    "full": "IEEE Xplore · API"
+  },
+  "acquisition.provider.scholar": {
+    "compact": "Google Scholar · Browser",
+    "full": "Google Scholar · Browser"
+  },
+  "acquisition.provider.wos.browser": {
+    "compact": "Web of Science · Browser",
+    "full": "Web of Science · Browser"
+  },
+  "acquisition.api.credential": {
+    "compact": "API credential",
+    "full": "API credential"
+  },
+  "acquisition.api.credential.help": {
+    "compact": "Only for this literature service. Remove an existing or expired credential in the credential manager before adding a new one.",
+    "full": "Only for this literature service. Remove an existing or expired credential in the credential manager before adding a new one."
+  },
+  "acquisition.api.unavailable": {
+    "compact": "Service credential unavailable. Check or configure the API credential.",
+    "full": "Service credential unavailable. Check or configure the API credential."
+  },
+  "acquisition.api.review": {
+    "compact": "Review bibliographic request",
+    "full": "Review bibliographic request"
+  },
+  "acquisition.api.confirm": {
+    "compact": "Confirm search",
+    "full": "Confirm search"
+  },
+  "acquisition.api.manual.fulltext": {
+    "compact": "Open the full text with your existing browser access and review its capture. Restricted full text is never downloaded automatically.",
+    "full": "Open the full text with your existing browser access and review its capture. Restricted full text is never downloaded automatically."
   },
   "acquisition.provider.crossref": {
     "compact": "Crossref",
@@ -5806,6 +5855,10 @@
     "compact": "Authorize",
     "full": "Authorizations"
   },
+  "text.backup": {
+    "compact": "Backup",
+    "full": "Backup"
+  },
   "text.backup-and-recovery": {
     "compact": "Recovery",
     "full": "Backup and recovery"
@@ -5950,6 +6003,10 @@
     "compact": "Config",
     "full": "Library configuration"
   },
+  "text.capture-tools": {
+    "compact": "Capture",
+    "full": "Literature capture"
+  },
   "text.literature-capture": {
     "compact": "Capture",
     "full": "Literature capture"
@@ -6057,6 +6114,10 @@
   "text.settings": {
     "compact": "Settings",
     "full": "Settings"
+  },
+  "text.sync-and-backup": {
+    "compact": "Sync",
+    "full": "Sync and backup"
   },
   "text.synchronization": {
     "compact": "Sync",
@@ -6929,6 +6990,10 @@
   "agent.picker.custom": {
     "compact": "Custom",
     "full": "Custom"
+  },
+  "agent.picker.program-folder": {
+    "compact": "Folder",
+    "full": "Choose Agent installation folder"
   },
   "agent.picker.provider": {
     "compact": "Provider",
@@ -7898,6 +7963,10 @@
     "compact": "Tested",
     "full": "Connection test passed"
   },
+  "agent.settings.saved-choice": {
+    "compact": "Saved",
+    "full": "Saved configuration; not yet probed again"
+  },
   "agent.settings.not-tested": {
     "compact": "Untested",
     "full": "Not tested"
@@ -8446,6 +8515,10 @@
   "agent.catalog.review-hint": {
     "compact": "Review",
     "full": "Approve only this exact executable and arguments for ACP initialization probing. No literature permission is granted."
+  },
+  "agent.catalog.selected-path-invalid": {
+    "compact": "Invalid",
+    "full": "Unable to recognize or verify this Agent path. Check the executable or installation folder."
   },
   "agent.catalog.review-failed": {
     "compact": "Failed",
@@ -10948,5 +11021,143 @@
   "ptc.unavailable": {"compact": "Missing", "full": "Tool source unavailable. Disable the selection if necessary."},
   "ptc.enable": {"compact": "Enable", "full": "Enable this reviewed version"},
   "ptc.disable": {"compact": "Disable", "full": "Disable this tool"},
-  "ptc.apply": {"compact": "Apply", "full": "Apply selection"}
+  "ptc.apply": {"compact": "Apply", "full": "Apply selection"},
+  "agent.settings.models": {"compact": "Model profiles", "full": "Model profiles"},
+  "agent.settings.mcp": {"compact": "MCP", "full": "MCP"},
+  "agent.settings.skills": {"compact": "Skills", "full": "Skills"},
+  "agent.settings.workflows": {"compact": "Workflows", "full": "Workflows"},
+  "agent.settings.rules": {"compact": "Rules", "full": "Rules"},
+  "agent.settings.thinking": {"compact": "Thinking level", "full": "Thinking level"},
+  "agent.settings.no-matches": {"compact": "No matching profiles", "full": "No matching profiles"},
+  "agent.settings.profile-rules": {"compact": "Edit saved rules and instructions per Agent profile.", "full": "Edit saved rules and instructions per Agent profile."},
+  "agent.settings.mcp-owner-unavailable": {"compact": "Library MCP owner unavailable. Open Agent settings from the current library.", "full": "Library MCP owner unavailable. Open Agent settings from the current library."},
+  "agent.settings.close-owner-unavailable": {"compact": "Could not restore the owning settings window. Try closing again. A saved profile will not be saved twice.", "full": "Could not restore the owning settings window. Try closing again. A saved profile will not be saved twice."},
+  "reader.assistant.open": {
+    "full": "Reading assistant",
+    "compact": "Assistant"
+  },
+  "reader.assistant.block": {
+    "full": "Reading assistant for this block",
+    "compact": "Assistant"
+  },
+  "reader.assistant.markdown-source": {
+    "full": "Markdown source (select individual lines)",
+    "compact": "Markdown"
+  },
+  "reader.assistant.history": {
+    "full": "Reading assistant history",
+    "compact": "History"
+  },
+  "reader.assistant.refresh": {
+    "full": "Refresh reading records",
+    "compact": "Refresh"
+  },
+  "reader.assistant.close": {
+    "full": "Close",
+    "compact": "Close"
+  },
+  "reader.assistant.back": {
+    "full": "Back to records",
+    "compact": "Back"
+  },
+  "reader.assistant.delete": {
+    "full": "Delete reading record",
+    "compact": "Delete"
+  },
+  "reader.assistant.cancel": {
+    "full": "Cancel",
+    "compact": "Cancel"
+  },
+  "reader.assistant.locate": {
+    "full": "Locate reading record",
+    "compact": "Locate"
+  },
+  "reader.assistant.loading": {
+    "full": "Working…",
+    "compact": "Working"
+  },
+  "reader.assistant.unavailable": {
+    "full": "Reading assistant unavailable",
+    "compact": "Unavailable"
+  },
+  "reader.assistant.empty": {
+    "full": "No records",
+    "compact": "No records"
+  },
+  "reader.assistant.question": {
+    "full": "Reading question",
+    "compact": "Question"
+  },
+  "reader.assistant.answer": {
+    "full": "Answer",
+    "compact": "Answer"
+  },
+  "reader.assistant.translate": {
+    "full": "Translate",
+    "compact": "Translate"
+  },
+  "reader.assistant.chat": {
+    "full": "Discuss",
+    "compact": "Discuss"
+  },
+  "reader.assistant.launch-review": {
+    "full": "Review executable and provider connection. This is a trusted process, not an OS sandbox. No library, workspace or tool authority is granted.",
+    "compact": "Connect"
+  },
+  "reader.assistant.auth-review": {
+    "full": "Use configured isolated authentication home",
+    "compact": "Auth"
+  },
+  "reader.assistant.prompt-review": {
+    "full": "Review the exact selected text and prompt sent to the provider",
+    "compact": "Review"
+  },
+  "reader.assistant.allow": {
+    "full": "Confirm",
+    "compact": "Confirm"
+  },
+  "reader.assistant.cached": {
+    "full": "Local cache",
+    "compact": "Cache"
+  },
+  "reader.assistant.incomplete": {
+    "full": "Incomplete response; not saved as reusable translation",
+    "compact": "Incomplete"
+  },
+  "reader.assistant.save": {
+    "full": "Save reading record",
+    "compact": "Save"
+  },
+  "reader.assistant.saved": {
+    "full": "Saved",
+    "compact": "Saved"
+  },
+  "reader.assistant.stop": {
+    "full": "Stop",
+    "compact": "Stop"
+  },
+  "reader.assistant.markdown-layout": {
+    "full": "Markdown reader",
+    "compact": "Markdown"
+  },
+  "reader.assistant.selection-unavailable": {
+    "full": "Selection is empty, too large or unavailable.",
+    "compact": "Selection unavailable"
+  },
+  "reader.assistant.saving": {
+    "full": "Saving…",
+    "compact": "Saving"
+  },
+  "reader.assistant.retry": {
+    "full": "Retry saving reading record",
+    "compact": "Retry"
+  },
+  "result.back-list": {
+    "full": "Back to published results",
+    "compact": "Back"
+  },
+  "result.publish-action": {
+    "full": "Publish research results",
+    "compact": "Publish"
+  }
 }

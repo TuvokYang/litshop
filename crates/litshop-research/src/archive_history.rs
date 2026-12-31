@@ -5,7 +5,7 @@ use rusqlite::{Connection,OpenFlags,params};
 use serde::{Deserialize,Serialize};
 use sha2::{Sha256,Digest};
 use std::{collections::BTreeSet,path::{Path,PathBuf},fs};
-use crate::{study_project::StudyProject,agent_chat_catalog::{ChatCatalog,ChatProject,ChatRecord},
+use crate::{study_project::StudyProject,agent_chat_catalog::{ChatCatalog,ChatProject,ChatRecord,MAX_CHAT_V1_JSON_BYTES},
     prompt_attachments::{AttachmentStore,ArchivedAttachment}};
 use litshop_plugins::{turn_transcript::{TranscriptRecord,TranscriptStart,TranscriptTerminal,TurnTranscriptStore},
     turn_telemetry::{TurnTelemetryRecord,TurnTelemetryStore}};
@@ -44,7 +44,6 @@ pub fn export_history_from_device(project:&StudyProject,destination:&Path,base:&
 }
 fn export_from(p:&ChatProject,base:&Path,path:&Path,guard:&dyn Fn()->bool)->Result<()>{
     owner_uuid(&p.id)?;ensure!(guard()&&!path.try_exists()?,"History destination unavailable");
-    let chats=ChatCatalog::export_project_records(&base.join("research-chats.sqlite3"),p)?;
     let transcripts=match TurnTranscriptStore::open_existing(base)?{Some(s)=>s.export_project_exact(&p.id)?,None=>vec![]};
     let telemetry=TurnTelemetryStore::open_existing(base)?;
     let tmp=tempfile::NamedTempFile::new_in(path.parent().context("Missing history parent")?)?;
@@ -56,17 +55,21 @@ fn export_from(p:&ChatProject,base:&Path,path:&Path,guard:&dyn Fn()->bool)->Resu
     db.pragma_update(None,"application_id",APPLICATION)?;
     let tx=db.transaction()?;tx.execute("INSERT INTO owner VALUES(?1)",[&p.id])?;
     let mut used=0u64;
-    for chat in &chats{
-        ensure!(guard(),"History export cancelled");
-        let body=serde_json::to_vec(chat)?;used+=body.len() as u64;
-        tx.execute("INSERT INTO chat VALUES(?1,?2)",params![chat.id,body])?;
-        for (seq,mut a) in AttachmentStore::export_conversation(&base.join("prompt-attachments"),&chat.id)?.into_iter().enumerate(){
+    // Stage each checked conversation into the destination transaction
+    // immediately. A later source integrity failure drops the complete
+    // temporary archive instead of publishing an incomplete prefix.
+    ChatCatalog::visit_project_archive_records(&base.join("research-chats.sqlite3"),p,guard,&mut |id,body|{
+        used=used.checked_add(body.len() as u64).context("Research history byte overflow")?;
+        ensure!(guard()&&used<=LIMIT,"History export cancelled or byte budget exceeded");
+        tx.execute("INSERT INTO chat VALUES(?1,?2)",params![id,body])?;
+        for (seq,mut a) in AttachmentStore::export_conversation(&base.join("prompt-attachments"),id)?.into_iter().enumerate(){
             let bytes=a.bytes.take();let body=serde_json::to_vec(&a)?;
             used+=body.len() as u64+bytes.as_ref().map_or(0,|b|b.len() as u64);
-            ensure!(used<=LIMIT,"Research history byte budget");
-            tx.execute("INSERT INTO attachment VALUES(?1,?2,?3,?4)",params![chat.id,seq,body,bytes])?;
+            ensure!(guard()&&used<=LIMIT,"History export cancelled or byte budget exceeded");
+            tx.execute("INSERT INTO attachment VALUES(?1,?2,?3,?4)",params![id,seq,body,bytes])?;
         }
-    }
+        Ok(())
+    })?;
     for r in transcripts{
         ensure!(guard(),"History export cancelled");
         let mut source_hash=None;let statistics=if let Some(id)=r.terminal.as_ref().and_then(|t|t.telemetry_id.as_deref()){
@@ -83,7 +86,11 @@ fn export_from(p:&ChatProject,base:&Path,path:&Path,guard:&dyn Fn()->bool)->Resu
     tmp.persist_noclobber(path).map_err(|_|anyhow::anyhow!("History export destination changed"))?.sync_all()?;Ok(())
 }
 struct Contents{chats:Vec<ChatRecord>,turns:Vec<Turn>,attachments:Vec<(String,Vec<ArchivedAttachment>)>}
-fn load(id:&str,path:&Path)->Result<Contents>{
+fn load(id:&str,path:&Path)->Result<Contents>{read_history(id,path,true)}
+// Validate a portable v1 database without retaining its entire payload.
+// Restore still explicitly materializes Contents, and remains bounded by
+// the v1 archive cap. Validation must not weaken any of the original checks.
+fn read_history(id:&str,path:&Path,retain:bool)->Result<Contents>{
     owner_uuid(id)?;size_guard(path)?;
     let db=Connection::open_with_flags(path,OpenFlags::SQLITE_OPEN_READ_ONLY|OpenFlags::SQLITE_OPEN_NOFOLLOW)?;
     db.pragma_update(None,"trusted_schema","OFF")?;
@@ -94,16 +101,21 @@ fn load(id:&str,path:&Path)->Result<Contents>{
     ensure!(db.query_row("SELECT count(*) FROM sqlite_schema WHERE name NOT LIKE 'sqlite_%'",[],|r|r.get::<_,u64>(0))?==4
         &&db.query_row("SELECT count(*) FROM sqlite_schema WHERE type='table' AND name IN ('owner','chat','turn','attachment')",[],|r|r.get::<_,u64>(0))?==4,"Invalid portable history database schema");
     ensure!(db.query_row("PRAGMA quick_check",[],|r|r.get::<_,String>(0))?=="ok","Research history corrupt");
-    let mut chats=vec![];let mut ids=BTreeSet::new();
+    let mut chats=vec![];let mut ids=BTreeSet::new();let mut chat_ids=vec![];
     let mut q=db.prepare("SELECT id,body FROM chat LIMIT 1025")?;let mut rows=q.query([])?;
     while let Some(r)=rows.next()?{
         let key:String=r.get(0)?;owner_uuid(&key)?;
-        let chat:ChatRecord=serde_json::from_slice(r.get_ref(1)?.as_blob()?)?;
-        ensure!(chat.id==key&&chat.project.is_none()&&chat.readonly&&chat.body.workspace_policy.is_none()&&ids.insert(key),"Invalid archived chat");
-        crate::agent_chat_catalog::validate_archived_chat(&chat)?;chats.push(chat);
+        let bytes=r.get_ref(1)?.as_blob()?;
+        ensure!(bytes.len()<=MAX_CHAT_V1_JSON_BYTES,"Oversize archived chat record");
+        let chat:ChatRecord=serde_json::from_slice(bytes)?;
+        ensure!(chat.id==key&&chat.project.is_none()&&chat.readonly&&chat.body.workspace_policy.is_none()&&ids.insert(key.clone()),"Invalid archived chat");
+        crate::agent_chat_catalog::validate_archived_chat(&chat)?;
+        chat_ids.push(key);
+        if retain{chats.push(chat);}
     }
-    ensure!(chats.len()<=1024,"History chat budget");
-    let mut turns=vec![];let mut q=db.prepare("SELECT epoch,number,body FROM turn LIMIT 1025")?;let mut rows=q.query([])?;
+    ensure!(chat_ids.len()<=1024,"History chat budget");
+    let mut turns=vec![];let mut turn_count=0usize;
+    let mut q=db.prepare("SELECT epoch,number,body FROM turn LIMIT 1025")?;let mut rows=q.query([])?;
     while let Some(r)=rows.next()?{
         let t:Turn=serde_json::from_slice(r.get_ref(2)?.as_blob()?)?;
         ensure!(t.start.session_epoch==r.get::<_,String>(0)?&&t.start.turn==r.get::<_,u64>(1)?,"History turn identity mismatch");
@@ -115,23 +127,26 @@ fn load(id:&str,path:&Path)->Result<Contents>{
                 &&s.session_epoch.as_deref()==Some(&t.start.session_epoch)&&s.turn==t.start.turn&&s.local_session_id==t.start.local_id
                 &&t.terminal.as_ref().and_then(|x|x.telemetry_id.as_deref())==Some(&s.id),"Invalid archived telemetry");
         }else{ensure!(t.telemetry_source_sha256.is_none()&&t.telemetry_safe_sha256.is_none()&&t.terminal.as_ref().and_then(|x|x.telemetry_id.as_ref()).is_none(),"Missing archive telemetry proof");}
-        turns.push(t);
-    }ensure!(turns.len()<=1024,"History turn budget");
+        turn_count+=1;
+        if retain{turns.push(t);}
+    }ensure!(turn_count<=1024,"History turn budget");
     let mut attachments=vec![];let mut count=0u64;
-    for chat in &chats{
+    for chat_id in chat_ids{
         let mut q=db.prepare("SELECT body,payload FROM attachment WHERE chat=?1 ORDER BY seq LIMIT 4097")?;
-        let mut rows=q.query([&chat.id])?;let mut a=vec![];let mut seen=BTreeSet::new();
+        let mut rows=q.query([&chat_id])?;let mut a=vec![];let mut seen=BTreeSet::new();
         while let Some(r)=rows.next()?{
             let mut item:ArchivedAttachment=serde_json::from_slice(r.get_ref(0)?.as_blob()?)?;
             ensure!(item.bytes.is_none(),"Unexpected embedded attachment data");
-            item.bytes=r.get(1)?;item.validate(&chat.id)?;
-            ensure!(seen.insert(item.meta.id.clone()),"Duplicate archived attachment");a.push(item);count+=1;
-        }ensure!(a.len()<=4096,"Attachment count budget");attachments.push((chat.id.clone(),a));
+            item.bytes=r.get(1)?;item.validate(&chat_id)?;
+            ensure!(seen.insert(item.meta.id.clone()),"Duplicate archived attachment");count+=1;
+            if retain{a.push(item);}
+        }ensure!(seen.len()<=4096,"Attachment count budget");
+        if retain{attachments.push((chat_id,a));}
     }
     ensure!(count==db.query_row("SELECT count(*) FROM attachment",[],|r|r.get::<_,u64>(0))?,"Foreign attachment records");
     Ok(Contents{chats,turns,attachments})
 }
-pub fn validate_history(project_id:&str,path:&Path)->Result<()> {load(project_id,path).map(|_|())}
+pub fn validate_history(project_id:&str,path:&Path)->Result<()> {read_history(project_id,path,false).map(|_|())}
 /// Read-only portable projection for a research history view. No profile
 /// identifiers, credentials, options, or account balances enter the UI layer.
 #[derive(Serialize)]
@@ -300,6 +315,53 @@ mod tests{
     use litshop_plugins::turn_transcript::TranscriptScope;
     use litshop_plugins::turn_telemetry::{TurnOutcome,TurnStatistics,TurnConfigSnapshot,TokenBasis,ToolObservation};
     fn uuid()->String{uuid::Uuid::new_v4().to_string()}
+    #[test]
+    fn streamed_v1_export_exact_and_incomplete_stage_never_publishes()->Result<()>{
+        let origin=tempfile::tempdir()?;let dest=tempfile::tempdir()?;
+        let p=ChatProject{id:uuid(),generation:2,root:origin.path().join("study")};
+        let source=origin.path().join("research-chats.sqlite3");
+        let mut catalog=ChatCatalog::open(&source)?;
+        // Canonical ids give a known order, so later corruption must fail
+        // after at least one successfully staged record.
+        let ids=["00000000-0000-4000-8000-000000000001","00000000-0000-4000-8000-000000000002"];
+        let body=ChatBody{title:"多记录\"".into(),draft:"草稿".into(),
+            messages:vec![(true,"研究\n\t🧪".repeat(50000)),(false,String::new())],
+            workspace_policy:Some(litshop_plugins::approval_policy::WorkspaceAccessPolicy::new_session())};
+        let first=catalog.insert(ids[0],&p,&body)?;
+        let second=catalog.insert(ids[1],&p,&body)?;
+        let mut exported=vec![];
+        ChatCatalog::visit_project_archive_records(&source,&p,&||true,&mut |id,blob|{
+            let mut expected=if id==ids[0]{first.clone()}else{second.clone()};
+            expected.project=None;expected.readonly=true;expected.body.workspace_policy=None;
+            assert_eq!(blob,serde_json::to_vec(&expected)?);
+            exported.push(id.to_owned());Ok(())
+        })?;
+        assert_eq!(exported,ids);
+        let good=dest.path().join("good.sqlite3");
+        export_from(&p,origin.path(),&good,&||true)?;
+        let verified=read_history(&p.id,&good,false)?;
+        assert!(verified.chats.is_empty()&&verified.turns.is_empty()&&verified.attachments.is_empty());
+        assert_eq!(load(&p.id,&good)?.chats.len(),2);
+        let raw=Connection::open(&good)?;
+        assert_eq!(raw.pragma_query_value(None,"user_version",|r|r.get::<_,i64>(0))?,1);
+        assert_eq!(raw.query_row("SELECT count(*) FROM chat",[],|r|r.get::<_,usize>(0))?,2);
+        drop(raw);
+        // Cancellation stops at a record boundary. No archive is published.
+        let calls=std::cell::Cell::new(0);
+        let aborted=dest.path().join("cancelled.sqlite3");
+        assert!(export_from(&p,origin.path(),&aborted,&||{let n=calls.get();calls.set(n+1);n<5}).is_err());
+        assert!(!aborted.exists());
+        // A bad final record must also leave no published partial output.
+        Connection::open(&source)?.execute("UPDATE chat_message SET text='corrupt' WHERE chat_id=?1 AND seq=0",[ids[1]])?;
+        let mut staged=0;
+        assert!(ChatCatalog::visit_project_archive_records(&source,&p,&||true,&mut |_,_|{staged+=1;Ok(())}).is_err());
+        assert_eq!(staged,1);
+        let bad=dest.path().join("bad.sqlite3");
+        assert!(export_from(&p,origin.path(),&bad,&||true).is_err());
+        assert!(!bad.exists());
+        assert_eq!(catalog.get(ids[0])?.unwrap(),first);
+        Ok(())
+    }
     #[test]
     fn exact_cross_device_history_and_collision()->Result<()>{
         let origin=tempfile::tempdir()?;let target=tempfile::tempdir()?;let package=tempfile::tempdir()?;

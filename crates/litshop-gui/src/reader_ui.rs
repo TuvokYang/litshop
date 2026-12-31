@@ -173,7 +173,7 @@ impl Workbench {
         let page = reader::parse_reader_page(self.reader_page_input.read(cx).value().trim(),pages)?;
         self.request_page(page,cx)
     }
-    fn request_page(&mut self,page:u32,cx:&mut Context<Self>)->Result<()>{
+    pub(super) fn request_page(&mut self,page:u32,cx:&mut Context<Self>)->Result<()>{
         anyhow::ensure!(!self.ocr_editing,"{}",crate::i18n::text("reader-label.reader.ocr-draft"));
         anyhow::ensure!(self.reader_comment_input.read(cx).value().trim().is_empty(),"{}",crate::i18n::text("reader-label.reader.save-annotation"));
         let r=self.reader.as_mut().context(crate::i18n::text("reader-label.reader.no-pdf"))?;
@@ -876,7 +876,12 @@ impl Workbench {
                         })))))
                         .child(div().flex().gap_1().items_center().justify_center()
                             .children(reader::AnnotationStyle::TEXT.into_iter().filter(|_|r.saved_markup.is_none()).enumerate().map(|(i,style)|ds::action(("palette-style",i),style.icon(),crate::i18n::action(style.label()),false).bg(rgb(if r.annotation_kind==style.kind(){ds::SELECTED}else{ds::APP_BG})).on_click(cx.listener(move|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.annotation_kind=style.kind().into();}cx.notify();}))))
-                            .children((!r.selected_text.is_empty()).then(||ds::action("palette-excerpt","quote",crate::i18n::action("palette-excerpt"),false).on_click(cx.listener(|this,_,window,cx|{let res=this.note_from_selection(window,cx);this.report(res,crate::i18n::text("status.excerpt-and-source-added-to-note-draft"));cx.notify();}))))));
+                            .children((!r.selected_text.is_empty()).then(||ds::action("palette-excerpt","quote",crate::i18n::action("palette-excerpt"),false).on_click(cx.listener(|this,_,window,cx|{let res=this.note_from_selection(window,cx);this.report(res,crate::i18n::text("status.excerpt-and-source-added-to-note-draft"));cx.notify();}))))
+                            .children(crate::reader_assistant_selection::pdf_selection(r).map(|selection|ds::action("reader-assistant-selection","chat",crate::i18n::action("reader.assistant.open"),false).on_click(cx.listener(move|this,_,window,cx|{
+                                let current=this.reader.as_ref().filter(|r|(r.open_serial,r.selection_token,r.page)==palette_source).and_then(crate::reader_assistant_selection::pdf_selection);
+                                if current.as_ref()==Some(&selection){if let Err(e)=this.open_reader_assistant(selection.clone(),window,cx){this.report(Err(e),"");}}
+                                cx.notify();
+                            }))))));
                 }
             }
         }else{paper=paper.child(div().size_full().flex().items_center().justify_center().text_sm().text_color(gpui::rgb(0x707070)).child(format!("{page}")));}
@@ -1102,14 +1107,14 @@ impl Workbench {
                 .child(ds::action("selection-mode","region",crate::i18n::action("reader.annotation.region"),false).bg(rgb(if r.select_region{ds::SELECTED}else{ds::APP_BG})).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.toggle_markup(reader::AnnotationStyle::Region);}cx.notify();})))
                 .child(ds::action("reader-comment","note",crate::i18n::action("reader-comment"),false).bg(rgb(if r.composer_open{ds::SELECTED}else{ds::APP_BG})).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.composer_open=!r.composer_open;}cx.notify();})))
                 .child(div().flex_1())
-                .child(ds::action("reader-agent","quote",crate::i18n::action("agent.selection"),false).on_click(cx.listener(|this,_,window,cx|{let source=this.reader.as_ref().map(|r|r.selected_text.clone()).unwrap_or_default();if let Err(e)=crate::agent_ui::open_floating_agent_window_with_control(source,this.root.clone(),window,this.native_research_host(),this.research_context(),cx){this.report(Err(e),"");}cx.notify();})))
+                .child(ds::action("reader-assistant-history","list",crate::i18n::action("reader.assistant.history"),false).on_click(cx.listener(|this,_,_,cx|this.toggle_reader_assistant_history(cx))))
                 .child(ds::action("reader-search-toggle","search",crate::i18n::action("reader-search-toggle"),false).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.search_open=!r.search_open;}cx.notify();})))
                 .child(ds::action("reader-external-pdf","popout",crate::i18n::action("pdf.external.open"),false).when(r.loading||r.exporting,|d|d.opacity(0.4)).on_click(cx.listener(|this,_,window,cx|{let res=this.review_external_reader(window,cx);this.report(res,"");cx.notify();})))
                 .child(ds::action("reader-export-annotated","export",crate::i18n::action("annotated-export"),false).when(r.loading||r.exporting,|d|d.opacity(0.4)).on_click(cx.listener(|this,_,window,cx|{
                     if let Err(e)=this.review_save_annotated(window,cx){this.report(Err(e),"");}cx.notify();
                 })))
                 .child(ds::action("reader-tools-toggle","more",crate::i18n::action("reader-tools-toggle"),false).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.tools_expanded=!r.tools_expanded;}cx.notify();})))
-                .child(ds::action("reader-right-toggle","info",crate::i18n::action("reader-right-toggle"),false).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.right_open=!r.right_open;r.fit_pending=r.auto_fit;}this.desktop.inspector=crate::desktop_ui::Inspector::Info;cx.notify();}))))
+                .child(ds::action("reader-right-toggle","info",crate::i18n::action("reader-right-toggle"),false).on_click(cx.listener(|this,_,_,cx|{if let Some(r)=this.reader.as_mut(){r.right_open=!r.right_open;r.fit_pending=r.auto_fit;}this.reader_assistant.history_visible=false;this.desktop.inspector=crate::desktop_ui::Inspector::Info;cx.notify();}))))
             .children((r.search_open || r.tools_expanded || r.search_loading).then(|| {
                 div()
                     .flex()

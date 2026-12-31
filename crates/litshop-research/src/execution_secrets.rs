@@ -3,6 +3,8 @@
 //! Current MXC execution is deliberately unavailable, so new credentials
 //! cannot be injected into a real command by this build.
 use anyhow::{anyhow,ensure,Result};
+use litshop_capture::literature_search::{LiteratureQuery,SearchProvider,SearchPage};
+use litshop_network::ResolvedRoute;
 use rusqlite::{Connection,OpenFlags,params};
 use serde::{Serialize,Deserialize};
 use std::{collections::{BTreeMap,BTreeSet},fs,path::{Path,PathBuf},time::{Instant,Duration}};
@@ -55,6 +57,7 @@ impl DisplayMask{pub fn as_str(&self)->&str{&self.0}}
 pub struct SecretDescriptor{
     pub id:Uuid,pub alias:String,pub revision:u64,pub name:String,pub purpose:String,pub variable:String,
     pub projects:Vec<Uuid>,pub enabled:bool,pub storage:StorageMode,pub status:SecretStatus,
+    #[serde(skip_serializing_if="Option::is_none")] pub literature_service:Option<SearchProvider>,
 }
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -67,6 +70,7 @@ struct Entry{
     id:Uuid,revision:u64,name:String,purpose:String,variable:String,
     projects:Vec<Uuid>,enabled:bool,storage:StorageMode,
     #[serde(default)] locator_hash:Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")] literature_service:Option<SearchProvider>,
 }
 fn variable_valid(name:&str)->bool{
     let mut iter=name.bytes();
@@ -89,7 +93,8 @@ impl Entry{
     fn validate(&self)->Result<()>{
         ensure!(!self.id.is_nil()&&self.revision>0&&clean_text(&self.name,96)&&clean_text(&self.purpose,1024)&&variable_valid(&self.variable),"Invalid non-secret metadata");
         ensure!(self.name.chars().all(|c|c.is_alphanumeric()||matches!(c,' '|'-'|'_'|'.')),"Invalid secret name");
-        ensure!(!self.projects.is_empty()&&self.projects.len()<=MAX_PROJECTS&&self.projects.iter().all(|p|!p.is_nil())&&self.projects.iter().copied().collect::<BTreeSet<_>>().len()==self.projects.len(),"Invalid project scope");
+        if let Some(provider)=self.literature_service{ensure!(provider.requires_api_key()&&self.projects.is_empty()&&self.locator_hash.is_none(),"Invalid literature credential scope");}
+        else{ensure!(!self.projects.is_empty()&&self.projects.len()<=MAX_PROJECTS&&self.projects.iter().all(|p|!p.is_nil())&&self.projects.iter().copied().collect::<BTreeSet<_>>().len()==self.projects.len(),"Invalid project scope");}
         ensure!(self.locator_hash.as_ref().is_none_or(|h|h.len()==64&&h.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f'))),"Invalid private alias binding");
         Ok(())
     }
@@ -522,7 +527,7 @@ impl SecretManager{
     }
     fn descriptor(&self,e:Entry)->SecretDescriptor{
         let status=if !e.enabled{SecretStatus::Disabled}else{match self.value(&e){Ok(Some(_))=>SecretStatus::Available,Ok(None)=>SecretStatus::Missing,Err(_)=>SecretStatus::BackendUnavailable}};
-        SecretDescriptor{id:e.id,alias:format!("secret:{}",e.id),revision:e.revision,name:e.name,purpose:e.purpose,variable:e.variable,projects:e.projects,enabled:e.enabled,storage:e.storage,status}
+        SecretDescriptor{id:e.id,alias:format!("secret:{}",e.id),revision:e.revision,name:e.name,purpose:e.purpose,variable:e.variable,projects:e.projects,enabled:e.enabled,storage:e.storage,status,literature_service:e.literature_service}
     }
     pub fn descriptors(&self)->Result<Vec<SecretDescriptor>>{
         let entries=self.entries()?;
@@ -548,7 +553,7 @@ impl SecretManager{
     pub fn validate_draft(&self,draft:&SecretDraft)->Result<()>{
         let mut entries=self.entries()?;
         ensure!(entries.len()<MAX_SECRETS&&!entries.iter().any(|x|x.name.to_lowercase()==draft.name.to_lowercase()),"Secret name exists or capacity reached");
-        let e=Entry{id:Uuid::new_v4(),revision:1,name:draft.name.clone(),purpose:draft.purpose.clone(),variable:draft.variable.clone(),projects:draft.projects.clone(),enabled:true,storage:StorageMode::SessionOnly,locator_hash:None};
+        let e=Entry{id:Uuid::new_v4(),revision:1,name:draft.name.clone(),purpose:draft.purpose.clone(),variable:draft.variable.clone(),projects:draft.projects.clone(),enabled:true,storage:StorageMode::SessionOnly,locator_hash:None,literature_service:None};
         e.validate()?;entries.push(e);self.check_metadata(&entries,None)
     }
     /// Owner-local display only. Short values and multiline/file contents
@@ -641,7 +646,7 @@ impl SecretManager{
             let draft=review.draft;
             self.validate_draft(&draft)?;
             let value=review.file.read_checked()?;
-            self.insert_inner(draft,value,storage,Some(review.locator_hash))
+            self.insert_inner(draft,value,storage,Some(review.locator_hash),None)
         }
         #[cfg(not(any(target_os="linux",target_os="macos",windows)))]{
             let _=(review,storage);Err(anyhow!("Reviewed secret file import is unavailable on this platform"))
@@ -660,15 +665,15 @@ impl SecretManager{
         let entries=self.entries()?;
         Ok(entries.into_iter().find(|e|e.enabled&&e.projects.contains(&project)&&e.locator_hash.as_deref()==Some(&hash)).map(|e|format!("secret:{}",e.id)))
     }
-    pub fn insert(&mut self,draft:SecretDraft,value:SecretValue,storage:StorageMode)->Result<SecretDescriptor>{self.insert_inner(draft,value,storage,None)}
-    fn insert_inner(&mut self,draft:SecretDraft,value:SecretValue,storage:StorageMode,locator_hash:Option<String>)->Result<SecretDescriptor>{
+    pub fn insert(&mut self,draft:SecretDraft,value:SecretValue,storage:StorageMode)->Result<SecretDescriptor>{self.insert_inner(draft,value,storage,None,None)}
+    fn insert_inner(&mut self,draft:SecretDraft,value:SecretValue,storage:StorageMode,locator_hash:Option<String>,literature_service:Option<SearchProvider>)->Result<SecretDescriptor>{
         ensure!(self.storage_available(storage),"OS vault unavailable; select session-only storage explicitly");
         let mut entries=self.entries()?;
         ensure!(entries.len()<MAX_SECRETS&&!entries.iter().any(|x|x.name.to_lowercase()==draft.name.to_lowercase()),"Secret name exists or capacity reached");
         if let Some(hash)=locator_hash.as_deref(){
             ensure!(!entries.iter().any(|e|e.locator_hash.as_deref()==Some(hash)&&e.projects.iter().any(|p|draft.projects.contains(p))),"Secret file already has an alias in this research");
         }
-        let e=Entry{id:Uuid::new_v4(),revision:1,name:draft.name,purpose:draft.purpose,variable:draft.variable,projects:draft.projects,enabled:true,storage,locator_hash};
+        let e=Entry{id:Uuid::new_v4(),revision:1,name:draft.name,purpose:draft.purpose,variable:draft.variable,projects:draft.projects,enabled:true,storage,locator_hash,literature_service};
         e.validate()?;entries.push(e.clone());self.check_metadata(&entries,Some(&value))?;
         let body=serde_json::to_vec(&e).map_err(|_|invalid())?;
         // Publish value first; failed catalog creation cannot silently expose
@@ -683,6 +688,31 @@ impl SecretManager{
         if storage==StorageMode::SessionOnly{self.session.insert(e.id,value);}
         self.secure.verify().map_err(|_|invalid())?;
         Ok(self.descriptor(e))
+    }
+    /// Dedicated global service credential: never grants process environment,
+    /// project access or arbitrary HTTP. One credential per provider; normal
+    /// owner vault management can disable/remove it before replacement.
+    pub fn register_literature_api_key(&mut self,provider:SearchProvider,value:SecretValue,storage:StorageMode,approved:bool)->Result<SecretDescriptor>{
+        ensure!(approved&&provider.requires_api_key()&&(4..=4096).contains(&value.0.len())&&value.bytes().iter().all(|b|b.is_ascii_graphic()),"Literature API credential review unavailable");
+        ensure!(!self.entries()?.iter().any(|e|e.literature_service==Some(provider)),"Literature provider credential already exists; remove or replace in owner vault");
+        let (name,variable)=match provider{SearchProvider::WebOfScience=>("Web of Science API","WOS_API_KEY"),SearchProvider::IeeeXplore=>("IEEE Xplore API","IEEE_XPLORE_API_KEY"),_=>return Err(invalid())};
+        self.insert_inner(SecretDraft{name:name.into(),purpose:"Owner approved bibliographic service requests".into(),variable:variable.into(),projects:vec![]},value,storage,None,Some(provider))
+    }
+    pub fn prepare_literature_search(&self,query:LiteratureQuery,route:ResolvedRoute)->Result<LiteratureApiReview>{
+        ensure!(query.provider().requires_api_key(),"Literature API credential is not needed for this provider");
+        let entries=self.entries()?;let found:Vec<_>=entries.iter().filter(|e|e.literature_service==Some(query.provider())&&e.enabled).collect();
+        ensure!(found.len()==1,"Configure an enabled credential for this literature provider");
+        let e=found[0];ensure!(self.value(e)?.is_some(),"Literature provider credential unavailable");
+        let matcher=self.matcher_for_host()?;ensure!(!matcher.contains_bytes(query.text().as_bytes()),"Literature query contains a protected value");
+        litshop_plugins::execution_result_guard::ResultGuard::default().check_bytes(query.text().as_bytes())?;
+        Ok(LiteratureApiReview{manager:self.manager_id,id:e.id,revision:e.revision,query,route,credential_name:e.name.clone(),deadline:Instant::now()+Duration::from_secs(180)})
+    }
+    pub fn approve_literature_search(&self,review:LiteratureApiReview,approved:bool)->Result<LiteratureApiGrant>{
+        ensure!(approved&&review.manager==self.manager_id&&Instant::now()<review.deadline,"Literature API review expired or refused");
+        let e=self.entries()?.into_iter().find(|e|e.id==review.id&&e.revision==review.revision&&e.enabled&&e.literature_service==Some(review.query.provider())).ok_or_else(invalid)?;
+        let value=self.value(&e)?.ok_or_else(invalid)?;let matcher=self.matcher_for_host()?;
+        ensure!(!matcher.contains_bytes(review.query.text().as_bytes()),"Literature query contains a protected value");
+        Ok(LiteratureApiGrant{review,value,matcher})
     }
     pub fn set_enabled(&mut self,id:Uuid,expected_revision:u64,enabled:bool)->Result<SecretDescriptor>{
         let mut e=self.entries()?.into_iter().find(|e|e.id==id&&e.revision==expected_revision).ok_or_else(invalid)?;
@@ -735,6 +765,29 @@ impl SecretManager{
         Ok(SecretEnvironment{pairs})
     }
 }
+/// Exact native owner request. Never serialized, no API key getter. One
+/// move-only approval consumes the reviewed credential revision and route.
+pub struct LiteratureApiReview{manager:Uuid,id:Uuid,revision:u64,query:LiteratureQuery,route:ResolvedRoute,credential_name:String,deadline:Instant}
+impl LiteratureApiReview{
+    pub fn query(&self)->&LiteratureQuery{&self.query}
+    pub fn endpoint(&self)->&'static str{self.query.provider().endpoint()}
+    pub fn route_summary(&self)->String{self.route.summary()}
+    pub fn credential_name(&self)->&str{&self.credential_name}
+}
+pub struct LiteratureApiGrant{review:LiteratureApiReview,value:SecretValue,matcher:SecretMatcher}
+impl LiteratureApiGrant{
+    pub fn execute(self,cancel:&std::sync::atomic::AtomicBool)->Result<SearchPage>{
+        ensure!(Instant::now()<self.review.deadline&&!cancel.load(std::sync::atomic::Ordering::Acquire),"Literature API approval expired or cancelled");
+        // Recheck route in the same bounded host lane. Neither credentials nor
+        // result provenance leave this adapter as request URLs or raw JSON.
+        ensure!(litshop_capture::literature_search::resolve_literature_route()?==self.review.route,"Reviewed literature network route changed");
+        let page=litshop_capture::literature_search::search_literature_authenticated(&self.review.query,&self.review.route,cancel,self.value.0.as_str())?;
+        let projected=serde_json::to_value(&page)?;
+        ensure!(!self.matcher.contains_json(&projected),"Literature provider response withheld by credential boundary");
+        litshop_plugins::execution_result_guard::ResultGuard::default().check_json(&projected)?;
+        Ok(page)
+    }
+}
 /// The host computes this digest from the actual reviewed program, argument
 /// vector, working directory and isolation policy. No model can mint a permit.
 #[derive(Clone,PartialEq,Eq)]
@@ -770,6 +823,29 @@ mod tests{
         SecretDraft{name:name.into(),purpose:"Research service".into(),variable:"RESEARCH_API_KEY".into(),projects:vec![project]}
     }
     fn secret(s:&str)->SecretValue{SecretValue::from_owned(s.to_owned()).unwrap()}
+    #[test]
+    fn literature_api_credentials_are_provider_scoped_and_never_execution_aliases()->Result<()>{
+        let (_tmp,p)=private_temp()?;let mut m=manager(&p)?;let raw="Synthetic-Literature-Service-Credential";
+        let provider=SearchProvider::WebOfScience;let query=||LiteratureQuery::new(provider,"synthetic paper",3);
+        assert!(m.prepare_literature_search(query()?,ResolvedRoute::direct()).is_err());
+        assert!(m.register_literature_api_key(provider,secret(raw),StorageMode::SessionOnly,false).is_err());
+        let desc=m.register_literature_api_key(provider,secret(raw),StorageMode::SessionOnly,true)?;
+        assert!(desc.projects.is_empty());assert_eq!(desc.literature_service,Some(provider));
+        assert!(m.descriptor_for_alias(Uuid::new_v4(),&desc.alias).is_err());
+        assert!(m.prepare_literature_search(LiteratureQuery::new(SearchProvider::IeeeXplore,"synthetic",2)?,ResolvedRoute::direct()).is_err());
+        assert!(m.prepare_literature_search(LiteratureQuery::new(provider,raw,2)?,ResolvedRoute::direct()).is_err());
+        let review=m.prepare_literature_search(query()?,ResolvedRoute::direct())?;assert_eq!(review.endpoint(),provider.endpoint());
+        assert!(m.approve_literature_search(review,false).is_err());
+        let review=m.prepare_literature_search(query()?,ResolvedRoute::direct())?;
+        let disabled=m.set_enabled(desc.id,desc.revision,false)?;assert!(m.approve_literature_search(review,true).is_err());
+        m.set_enabled(desc.id,disabled.revision,true)?;
+        let review=m.prepare_literature_search(query()?,ResolvedRoute::direct())?;let grant=m.approve_literature_search(review,true)?;
+        // Cancellation before execution must not contact a real provider.
+        assert!(grant.execute(&std::sync::atomic::AtomicBool::new(true)).is_err());
+        assert!(!serde_json::to_string(&m.descriptors()?)?.contains(raw));
+        let out=m.matcher_for_host()?.project_text_for_scope(raw,Some(Uuid::new_v4())).unwrap();assert!(!out.contains(raw)&&!out.contains(&desc.alias));
+        assert!(!fs::read(p.join(DB))?.windows(raw.len()).any(|v|v==raw.as_bytes()));Ok(())
+    }
     #[test]
     fn ephemeral_catalog_no_plaintext_and_owner_scope()->Result<()>{
         let (_tmp,p)=private_temp()?;let project=Uuid::new_v4();let mut m=manager(&p)?;

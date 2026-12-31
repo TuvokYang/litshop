@@ -351,12 +351,22 @@ fn speed_color(tps:Option<f64>)->u32{
     // Color is merely a visualization of actual measured wall-turn TPS.
     match tps{Some(v) if v>=60.=>0x8655CF,Some(v) if v>=20.=>0x1596B9,_=>0x497FE7}
 }
-pub(super) fn render_graph_body(data:Option<&StudyDashboard>,statistics:&BTreeMap<String,super::TaskRunStatistics>,root:&std::path::Path,project_id:&str,bindings:&[litshop_research::study_project::StudyAgentBinding],work_cache:&WorkCache,work_owner:&WorkOwner,selected:Option<&str>,enabled:bool,cx:&mut Context<AgentWindow>)->Div{
+/// Presentation-only readiness. The real ArchiveProject inspection repeats
+/// the same durable completion proof before creating a reviewed stage.
+pub(super) fn publication_ready(d:&StudyDashboard)->bool{
+    let(tasks,total)=d.task_progress();let(todos,todo_total)=d.todo_progress(None);
+    total>0&&tasks==total&&todos==todo_total&&d.schedule.tasks.iter().all(|t|t.active_run.is_none()&&
+        (t.status==TaskStatus::Invalidated||t.status==TaskStatus::Succeeded&&t.result_usable&&t.blocked_by.is_empty()))
+}
+pub(super) fn render_graph_body(data:Option<&StudyDashboard>,statistics:&BTreeMap<String,super::TaskRunStatistics>,root:&std::path::Path,project_id:&str,bindings:&[litshop_research::study_project::StudyAgentBinding],work_cache:&WorkCache,work_owner:&WorkOwner,selected:Option<&str>,enabled:bool,publish:Option<crate::research_results_ui::PublicationTarget>,cx:&mut Context<AgentWindow>)->Div{
     let mut shell=div().flex_1().min_w_0().min_h_0().h_full().flex().flex_col()
         .child({
             let root=root.to_owned();let id=project_id.to_owned();
             div().flex().flex_shrink_0().justify_end().items_center().gap_1().p_2()
                 .children(data.map(|d|{let(done,total)=d.progress();div().flex().items_center().gap_1().child(ring(done,total)).child(muted(format!("{done}/{total}")))}))
+                .children(publish.map(|target|Button::new("board-publish-results").small().ghost().label(i18n::compact("result.publish-action")).disabled(!enabled).on_click(cx.listener(move|this,_,window,cx|{
+                    if enabled{let result=this.publish_board_result(&target,window,cx);this.report(result,cx);}
+                }))))
                 .child(ds::chat_action("board-role-settings","settings",i18n::action("study.agent.routing"),enabled)
                     .on_click(cx.listener(move|this,_,window,cx|{
                         if enabled {let result=this.open_board_role_routing(&root,&id,window,cx);this.report(result,cx);}
@@ -479,6 +489,33 @@ mod tests{
         t.result_usable=true;
         assert_eq!(task_status_key(&t),"study.task.succeeded");
         assert_eq!(task_color(&t),0x278757);
+    }
+    #[test]
+    fn publication_action_requires_current_completed_tasks_and_checklist(){
+        use litshop_research::study_scheduler::{StudySnapshot,StudyTodo};
+        let mut accepted=task("coordinator",&[]);
+        accepted.status=TaskStatus::Succeeded;
+        accepted.result_usable=true;
+        let mut d=StudyDashboard{schedule:StudySnapshot{title:"Study".into(),goal:"Research".into(),revision:1,tasks:vec![accepted]},
+            timelines:Default::default(),todos:vec![],task_summaries:Default::default()};
+        assert!(publication_ready(&d));
+        d.schedule.tasks[0].result_usable=false;
+        assert!(!publication_ready(&d));
+        d.schedule.tasks[0].result_usable=true;
+        d.schedule.tasks.push(task("executor",&["coordinator"]));
+        assert!(!publication_ready(&d));
+        d.schedule.tasks[1].status=TaskStatus::Succeeded;
+        d.schedule.tasks[1].result_usable=true;
+        d.todos.push(StudyTodo{id:"todo".into(),task_id:"executor".into(),title:"Verify evidence".into(),status:TodoStatus::Pending,
+            revision:1,created_ms:1,updated_ms:1,started_ms:None,ended_ms:None,invalidated_ms:None,invalidated_reason:None});
+        assert!(!publication_ready(&d));
+        d.todos[0].status=TodoStatus::Done;
+        assert!(publication_ready(&d));
+        d.schedule.tasks[1].blocked_by.push("coordinator".into());
+        assert!(!publication_ready(&d));
+        d.schedule.tasks[1].blocked_by.clear();
+        d.schedule.tasks[1].active_run=Some("run".into());
+        assert!(!publication_ready(&d));
     }
     #[test]
     fn layered_graph_geometry_reserves_metrics_and_current_todo_without_overlap(){

@@ -274,7 +274,7 @@ impl Render for ImportRecoveryDialog{
                 // This separate acknowledgment lives AFTER the entire
                 // exact receipt and notice, not at the Verify location.
                 // A narrow/short window requires scrolling to review it.
-                .child(div().flex().child(button("import-recovery-confirm",i18n::selected(
+                .child(div().flex().child(design_system::dialog_button("import-recovery-confirm",i18n::selected(
                     i18n::action(if self.acknowledged{"import-recovery.confirmed"}else{"import-recovery.confirm"}),
                     self.acknowledged)).on_click(cx.listener(|this,_,_,cx|this.acknowledge(cx)))));
         } else if let Some(item)=self.item(){
@@ -290,25 +290,26 @@ impl Render for ImportRecoveryDialog{
                 .children((item.state==ImportRecoveryState::Unpublished).then(||muted(i18n::text("import-recovery.not-published"))))
                 .children((item.state==ImportRecoveryState::Resolved).then(||muted(i18n::text("import-recovery.evidence-retained"))));
         }
-        let mut footer=div().flex().items_center().gap_2().border_t_1().border_color(rgb(BORDER)).pt_2();
+        let mut footer=div().w_full().flex_shrink_0().flex().items_center().gap_2().border_t_1().border_color(rgb(BORDER)).pt_2();
         if !busy{
-            footer=footer.child(button("import-recovery-refresh",i18n::action("import-recovery.refresh")).on_click(cx.listener(|this,_,_,cx|{let result=this.refresh(cx);this.attempt(result,cx);})));
+            footer=footer.child(design_system::dialog_button("import-recovery-refresh",i18n::action("import-recovery.refresh")).on_click(cx.listener(|this,_,_,cx|{let result=this.refresh(cx);this.attempt(result,cx);})));
             if self.review.is_none()&&self.item().is_some_and(|item|item.can_review_current){
-                footer=footer.child(button("import-recovery-review",i18n::action("import-recovery.review")).on_click(cx.listener(|this,_,_,cx|{let result=this.verify(cx);this.attempt(result,cx);})));
+                footer=footer.child(design_system::dialog_button("import-recovery-review",i18n::action("import-recovery.review")).on_click(cx.listener(|this,_,_,cx|{let result=this.verify(cx);this.attempt(result,cx);})));
             }
         }
         footer=footer.child(div().flex_1());
         // Adopt is distinctly placed at the right, never underneath Verify;
         // even an immediate double-click on Verify cannot authorize it.
         if !busy&&self.review.is_some(){
-            let submit=button("import-recovery-accept",i18n::action("import-recovery.accept"));
+            let submit=design_system::dialog_button("import-recovery-accept",i18n::action("import-recovery.accept"));
             footer=footer.child(if self.acknowledged{
                 submit.on_click(cx.listener(|this,_,_,cx|{let result=this.accept(cx);this.attempt(result,cx);}))
             }else{submit.opacity(0.45)});
         }
-        footer=footer.children((!self.applying).then(||button("import-recovery-close",i18n::action("import-recovery.close")).on_click(cx.listener(|_,_,window,_|window.remove_window()))));
+        footer=footer.children((!self.applying).then(||design_system::dialog_button("import-recovery-close",i18n::action("import-recovery.close")).on_click(cx.listener(|this,_,window,cx|{
+            if !this.applying{window.defer(cx,|w,cx|if owned_dialog::prepare_child_close(w,cx){w.remove_window()});}
+        }))));
         div().size_full().flex().flex_col().p_3().gap_2().bg(rgb(design_system::SURFACE))
-            .child(heading(i18n::text("import-recovery.title")))
             .children(busy.then(||muted(i18n::text(if self.applying{"import-recovery.applying"}else if self.verifying{"import-recovery.verifying"}else{"import-recovery.scanning"}))))
             .children(self.applied.then(||muted(i18n::text("import-recovery.applied"))))
             .children(self.error.map(|error|div().text_sm().text_color(rgb(0xB42318)).child(error)))

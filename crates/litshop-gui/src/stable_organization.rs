@@ -334,6 +334,10 @@ impl Workbench {
         cx: &mut Context<Self>,
     ) -> Result<()> {
         let key = collection_membership_key(&id)?;
+        if self.library_results.is_some(){
+            anyhow::ensure!(self.guard_switch(cx),"Finish current library operation");
+            self.library_results=None;
+        }
         self.select_managed_collection(id.clone(), window, cx);
         self.stable_org.active_collection = Some(id);
         self.stable_org.active_saved = None;

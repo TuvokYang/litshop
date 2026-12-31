@@ -178,7 +178,9 @@ impl ExternalPdfDialog {
             })
             .and_then(|r| r);
         match result {
-            Ok(()) => window.remove_window(),
+            Ok(()) => window.defer(cx,|w,cx| {
+                if owned_dialog::prepare_child_close(w,cx){w.remove_window();}
+            }),
             Err(e) => {
                 self.error = Some(format!("{e:#}"));
                 cx.notify();
@@ -189,13 +191,9 @@ impl ExternalPdfDialog {
 impl Render for ExternalPdfDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let marked = self.review.reader_serial.is_some() && !self.review.annotations.is_empty();
-        div()
-            .size_full()
-            .bg(rgb(ds::SURFACE))
-            .p_3()
-            .flex()
-            .flex_col()
-            .gap_2()
+        let body=div().id("external-pdf-body")
+            .flex_1().min_h_0().min_w_0().overflow_y_scroll()
+            .p_3().flex().flex_col().gap_2()
             .child(
                 div()
                     .flex()
@@ -234,41 +232,27 @@ impl Render for ExternalPdfDialog {
                     .text_color(rgb(ds::DANGER))
                     .child(display_untrusted(s, 300))
             }))
-            .child(div().flex_1())
+            ;
+        div().size_full().min_h_0().min_w_0().bg(rgb(ds::SURFACE)).flex().flex_col()
+            .child(body)
             .child(
-                div()
-                    .flex()
-                    .items_center()
+                div().w_full().flex_shrink_0().flex().items_center().justify_end()
+                    .px_3().py_2().border_t_1().border_color(rgb(ds::LINE))
                     .gap_2()
                     .child(
-                        ds::action(
-                            "external-pdf-cancel",
-                            "close",
-                            crate::i18n::action("pdf.external.cancel"),
-                            true,
-                        )
-                        .on_click(cx.listener(|_, _, window, _| window.remove_window())),
+                        ds::dialog_button("external-pdf-cancel",crate::i18n::action("pdf.external.cancel"))
+                        .on_click(cx.listener(|_, _, window, cx| {
+                            window.defer(cx,|w,cx|if owned_dialog::prepare_child_close(w,cx){w.remove_window()});
+                        })),
                     )
-                    .child(div().flex_1())
                     .child(
-                        ds::action(
-                            "external-pdf-source",
-                            "popout",
-                            crate::i18n::action("pdf.external.source"),
-                            true,
-                        )
+                        ds::dialog_button("external-pdf-source",crate::i18n::action("pdf.external.source"))
                         .on_click(
                             cx.listener(|this, _, window, cx| this.approve(false, window, cx)),
                         ),
                     )
                     .children(marked.then(|| {
-                        ds::action(
-                            "external-pdf-marked",
-                            "highlight",
-                            crate::i18n::action("pdf.external.marked"),
-                            true,
-                        )
-                        .bg(rgb(ds::SELECTED))
+                        ds::dialog_button("external-pdf-marked",crate::i18n::action("pdf.external.marked"))
                         .on_click(cx.listener(|this, _, window, cx| this.approve(true, window, cx)))
                     })),
             )
@@ -332,7 +316,9 @@ impl SaveAnnotatedDialog {
             })
             .and_then(|r| r);
         match result {
-            Ok(()) => window.remove_window(),
+            Ok(()) => window.defer(cx,|w,cx| {
+                if owned_dialog::prepare_child_close(w,cx){w.remove_window();}
+            }),
             Err(e) => {
                 self.error = Some(format!("{e:#}"));
                 cx.notify();
@@ -342,13 +328,9 @@ impl SaveAnnotatedDialog {
 }
 impl Render for SaveAnnotatedDialog {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
-        div()
-            .size_full()
-            .bg(rgb(ds::SURFACE))
-            .p_3()
-            .flex()
-            .flex_col()
-            .gap_2()
+        let body=div().id("save-annotated-body")
+            .flex_1().min_h_0().min_w_0().overflow_y_scroll()
+            .p_3().flex().flex_col().gap_2()
             .child(
                 div()
                     .flex()
@@ -383,11 +365,10 @@ impl Render for SaveAnnotatedDialog {
                     .gap_1()
                     .child(div().flex_1().min_w_0().child(Input::new(&self.input)))
                     .child(
-                        ds::action(
+                        ds::dialog_field_icon(
                             "save-annotated-browse",
                             "folder",
                             crate::i18n::action("pdf.external.browse"),
-                            false,
                         )
                         .when(self.browsing, |d| d.opacity(0.4))
                         .on_click(cx.listener(|this, _, window, cx| this.browse(window, cx))),
@@ -399,33 +380,22 @@ impl Render for SaveAnnotatedDialog {
                     .text_color(rgb(ds::DANGER))
                     .child(display_untrusted(s, 300))
             }))
-            .child(div().flex_1())
+            ;
+        div().size_full().min_h_0().min_w_0().bg(rgb(ds::SURFACE)).flex().flex_col()
+            .child(body)
             .child(
-                div()
-                    .flex()
-                    .items_center()
+                div().w_full().flex_shrink_0().flex().items_center().justify_end()
+                    .px_3().py_2().border_t_1().border_color(rgb(ds::LINE))
                     .gap_2()
                     .child(
-                        ds::action(
-                            "save-annotated-cancel",
-                            "close",
-                            crate::i18n::action("pdf.external.cancel"),
-                            true,
-                        )
-                        .on_click(cx.listener(|_, _, window, _| {
+                        ds::dialog_button("save-annotated-cancel",crate::i18n::action("pdf.external.cancel"))
+                        .on_click(cx.listener(|_, _, window, cx| {
                             crate::file_picker::cancel(window);
-                            window.remove_window();
+                            window.defer(cx,|w,cx|if owned_dialog::prepare_child_close(w,cx){w.remove_window()});
                         })),
                     )
-                    .child(div().flex_1())
                     .child(
-                        ds::action(
-                            "save-annotated-confirm",
-                            "export",
-                            crate::i18n::action("pdf.external.save"),
-                            true,
-                        )
-                        .bg(rgb(ds::SELECTED))
+                        ds::dialog_button("save-annotated-confirm",crate::i18n::action("pdf.external.save"))
                         .when(
                             self.browsing || self.input.read(cx).value().is_empty(),
                             |d| d.opacity(0.4),

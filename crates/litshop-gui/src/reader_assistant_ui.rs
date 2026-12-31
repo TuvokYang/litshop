@@ -1,0 +1,442 @@
+//! Owner-scoped reading assistant. The worker owns the ACP adapter; the
+//! document pane never executes a model or accepts an unreviewed prompt.
+use super::*;
+use crate::reader_assistant_selection::Selection;
+use gpui_component::{Disableable,Sizable,button::Button};
+use crate::{design_system as ds,i18n,owned_dialog};
+use litshop_core::reader_assistant::{ReaderAssistantAnchor,ReaderAssistantDescriptor,ReaderAssistantKind,ReaderAssistantKey,ReaderAssistantMessage,ReaderAssistantRecord,ReaderAssistantRole,ReaderAssistantSource};
+use litshop_research::reader_assistant_runtime::{ReaderAction,ReaderAssistantLaunch,ReaderAssistantRuntime,ReaderDisposition,ReaderPhase,ReaderPromptReview,ReaderRequestId,ReaderTerminal};
+use litshop_plugins::{agent_profiles::{AgentRegistry,ConfigValue},execution_result_guard::ResultGuard};
+
+#[derive(Default)]
+pub(crate) struct ReaderAssistantUi {
+    pub history_visible:bool,
+    source:Option<ReaderAssistantSource>,
+    rows:Vec<ReaderAssistantDescriptor>,
+    record:Option<ReaderAssistantRecord>,
+    pending_delete:Option<(String,u64)>,
+    epoch:u64,
+    loading:bool,
+    error:bool,
+}
+impl ReaderAssistantUi{
+    pub(super) fn clear(&mut self){let epoch=self.epoch.wrapping_add(1);*self=Self::default();self.epoch=epoch;}
+}
+fn source_current(root:&Path,source:&ReaderAssistantSource)->bool{
+    let Ok(reader)=litshop_core::LibraryReader::open(root)else{return false;};
+    let Ok(m)=reader.load(&source.unit_id)else{return false;};
+    if m.deleted||m.id!=source.unit_id{return false;}
+    let Some(a)=m.attachments.iter().find(|a|a.id==source.attachment_id&&a.version==source.attachment_version)else{return false;};
+    match source.delta_id.as_deref(){
+        None=>a.sha256==source.sha256,
+        Some(id)=>m.deltas.iter().any(|d|d.id==id&&d.attachment_id==a.id&&d.attachment_version==a.version&&d.sha256==source.sha256),
+    }
+}
+
+impl Workbench {
+    pub(super) fn reader_assistant_current_source(&self)->Option<ReaderAssistantSource>{
+        if let Some(r)=self.reader.as_ref(){
+            let s=&r.source;return Some(ReaderAssistantSource{unit_id:s.unit_id.clone(),attachment_id:s.attachment_id.clone(),attachment_version:s.attachment_version,delta_id:s.delta_id.clone(),sha256:s.sha256.clone()});
+        }
+        self.publication.as_ref().and_then(|p|p.assistant_source())
+    }
+    pub(super) fn open_reader_assistant(&mut self,selection:Selection,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        anyhow::ensure!(self.reader_assistant_current_source().as_ref()==Some(&selection.source),"Selection has expired");
+        // Retain the precise source under a modal owner. Provider and prompt
+        // review are completed in the small independent child, not implied by
+        // picking an annotation or opening this window.
+        let root=self.root.clone();let guard=crate::agent_ui::shared_reader_result_guard(cx);
+        let spec=owned_dialog::DialogSpec::new(i18n::text("reader.assistant.open"),490.,500.).icon("chat").min_size(420.,380.);
+        owned_dialog::open(window,cx,spec,move|owner,w,cx|Dialog::new(owner,root,selection,guard,w,cx))?;
+        Ok(())
+    }
+    pub(super) fn toggle_reader_assistant_history(&mut self,cx:&mut Context<Self>){
+        if self.reader_assistant.history_visible {
+            self.reader_assistant.history_visible=false;cx.notify();return;
+        }
+        self.reader_assistant.history_visible=true;
+        if let Some(r)=self.reader.as_mut(){r.right_open=true;r.fit_pending=r.auto_fit;}else{self.desktop.inspector_visible=true;}
+        self.refresh_reader_assistant_history(cx);
+    }
+    fn refresh_reader_assistant_history(&mut self,cx:&mut Context<Self>){
+        let Some(source)=self.reader_assistant_current_source()else{return;};
+        let epoch=self.reader_assistant.epoch.wrapping_add(1);
+        self.reader_assistant.epoch=epoch;self.reader_assistant.source=Some(source.clone());
+        self.reader_assistant.rows.clear();self.reader_assistant.record=None;self.reader_assistant.error=false;
+        self.reader_assistant.pending_delete=None;self.reader_assistant.loading=true;
+        let root=self.root.clone();let executor=cx.background_executor().clone();
+        cx.spawn(async move|weak,cx|{
+            let source_for_job=source.clone();let root_for_job=root.clone();
+            let rows=executor.spawn(async move{litshop_core::LibraryReader::open(root_for_job)?.list_reader_assistant(&source_for_job)}).await;
+            let _=weak.update(cx,|this,cx|{
+                if this.root!=root||this.reader_assistant.epoch!=epoch||this.reader_assistant_current_source().as_ref()!=Some(&source){return;}
+                let view=&mut this.reader_assistant;view.loading=false;
+                match rows{Ok(rows)=>view.rows=rows,Err(_)=>view.error=true}cx.notify();
+            });
+        }).detach();cx.notify();
+    }
+    fn open_reader_assistant_record(&mut self,id:String,revision:u64,cx:&mut Context<Self>){
+        let Some(source)=self.reader_assistant_current_source()else{return;};
+        if !self.reader_assistant.rows.iter().any(|r|r.id==id&&r.revision==revision&&r.key.source==source){return;}
+        let expected=self.reader_assistant.epoch;let root=self.root.clone();
+        let executor=cx.background_executor().clone();
+        cx.spawn(async move|weak,cx|{
+            let source_for_job=source.clone();let root_for_job=root.clone();let id_for_job=id.clone();
+            let result=executor.spawn(async move{litshop_core::LibraryReader::open(root_for_job)?.load_reader_assistant(&source_for_job.unit_id,&id_for_job)}).await;
+            let _=weak.update(cx,|this,cx|{
+                if this.root!=root||this.reader_assistant.epoch!=expected||this.reader_assistant_current_source().as_ref()!=Some(&source){return;}
+                match result{Ok(record) if record.key.source==source && record.id==id && record.revision==revision=>this.reader_assistant.record=Some(record),_=>this.reader_assistant.error=true}
+                cx.notify();
+            });
+        }).detach();
+    }
+    fn jump_reader_assistant_record(&mut self,key:&ReaderAssistantKey,cx:&mut Context<Self>)->Result<()>{
+        anyhow::ensure!(self.reader_assistant_current_source().as_ref()==Some(&key.source),"Reader source has changed");
+        match &key.anchor{
+            ReaderAssistantAnchor::Pdf{page,rects}=>{
+                let r=self.reader.as_ref().context("Reader closed")?;
+                anyhow::ensure!(*page>=1&&*page<=r.pages,"Invalid stored page");
+                let serial=r.open_serial;
+                let y=rects.iter().map(|r|r.y).min().unwrap_or(0) as f32/1_000_000.0;
+                self.request_page(*page,cx)?;
+                if let Some(r)=self.reader.as_mut().filter(|r|r.open_serial==serial){
+                    r.list.scroll_to(gpui::ListOffset{item_ix:(page-1) as usize,offset_in_item:px((y-0.04).max(0.)*r.page_size(*page).1)});
+                }
+            }
+            _=>self.publication.as_mut().context("Reader closed")?.assistant_jump(key)?,
+        }
+        cx.notify();Ok(())
+    }
+    fn remove_reader_assistant_record(&mut self,id:String,revision:u64,cx:&mut Context<Self>)->Result<()>{
+        let source=self.reader_assistant_current_source().context("Reader closed")?;
+        anyhow::ensure!(self.reader_assistant.pending_delete.as_ref()==Some(&(id.clone(),revision))&&self.reader_assistant.rows.iter().any(|r|r.id==id&&r.revision==revision&&r.key.source==source),"Reader record review expired");
+        let unit=source.unit_id.clone();let source_for_job=source.clone();let (tx,rx)=futures::channel::oneshot::channel();
+        self.start_job(i18n::text("reader.assistant.delete"),true,move|lib,control|{
+            let result=lib.load_reader_assistant(&unit,&id).and_then(|r|{anyhow::ensure!(r.key.source==source_for_job&&r.revision==revision,"Reading record changed");lib.remove_reader_assistant(&unit,&id,revision,&||!control.cancelled())});
+            let _=tx.send(result.is_ok());
+            result?;Ok(jobs::Outcome::default())
+        },cx)?;
+        self.reader_assistant.pending_delete=None;
+        let root=self.root.clone();cx.spawn(async move|weak,cx|{
+            let ok=rx.await.unwrap_or(false);let _=weak.update(cx,|this,cx|{
+                if this.root==root&&this.reader_assistant_current_source().as_ref()==Some(&source){
+                    this.refresh_reader_assistant_history(cx);if !ok{this.reader_assistant.error=true;}
+                }
+            });
+        }).detach();
+        Ok(())
+    }
+    pub(super) fn render_reader_assistant_history(&self,cx:&mut Context<Self>)->Div{
+        let v=&self.reader_assistant;let current=self.reader_assistant_current_source();
+        let valid=v.source.as_ref()==current.as_ref();
+        let mut out=div().size_full().min_w_0().flex().flex_col().bg(rgb(ds::SIDEBAR)).border_l_1().border_color(rgb(ds::LINE))
+            .child(div().h(px(34.)).px_2().flex().items_center().gap_1().child(div().flex_1().text_sm().child(i18n::text("reader.assistant.history")))
+                .child(ds::action("reader-assistant-refresh","refresh",i18n::action("reader.assistant.refresh"),false).on_click(cx.listener(|this,_,_,cx|this.refresh_reader_assistant_history(cx))))
+                .child(ds::action("reader-assistant-close-history","close",i18n::action("reader.assistant.close"),false).on_click(cx.listener(|this,_,_,cx|{this.reader_assistant.history_visible=false;cx.notify();}))));
+        let mut body=div().id("reader-assistant-history-list").flex_1().min_h_0().overflow_y_scroll().p_2().flex().flex_col().gap_2();
+        if v.loading&&valid{body=body.child(muted(i18n::text("reader.assistant.loading")));}
+        else if !valid||v.error{body=body.child(muted(i18n::text("reader.assistant.unavailable")));}
+        else if v.rows.is_empty(){body=body.child(muted(i18n::text("reader.assistant.empty")));}
+        else if let Some(record)=v.record.as_ref().filter(|r|Some(&r.key.source)==current.as_ref()){
+            body=body.child(button("reader-assistant-back",i18n::action("reader.assistant.back")).on_click(cx.listener(|this,_,_,cx|{this.reader_assistant.record=None;cx.notify();})))
+                .child(div().text_xs().text_color(rgb(ds::MUTED)).child(record.selected_text.clone()))
+                .children(record.messages.iter().map(|m|div().flex().flex_col().gap_1().p_1()
+                    .child(muted(i18n::text(match m.role{ReaderAssistantRole::User=>"reader.assistant.question",ReaderAssistantRole::Assistant=>"reader.assistant.answer"})))
+                    .child(div().text_sm().child(m.text.clone()))));
+        }else{
+            body=body.children(v.rows.iter().filter(|r|Some(&r.key.source)==current.as_ref()).enumerate().map(|(i,r)|{
+                let id=r.id.clone();let revision=r.revision;let key=r.key.clone();
+                let delete_id=id.clone();let confirm_id=id.clone();
+                let confirm=v.pending_delete.as_ref()==Some(&(id.clone(),revision));
+                div().min_w_0().flex().flex_col().gap_1().p_1().border_b_1().border_color(rgb(ds::LINE))
+                    .child(div().flex().items_center().gap_1()
+                        .child(div().text_xs().flex_1().child(i18n::text(if r.key.kind==ReaderAssistantKind::Translation{"reader.assistant.translate"}else{"reader.assistant.chat"})))
+                        .child(ds::action(("read-assistant-jump",i),"search",i18n::action("reader.assistant.locate"),false).on_click(cx.listener(move|this,_,_,cx|{let result=this.jump_reader_assistant_record(&key,cx);this.report(result,"");})))
+                        .child(ds::action(("read-assistant-delete",i),"trash",i18n::action("reader.assistant.delete"),false).on_click(cx.listener(move|this,_,_,cx|{this.reader_assistant.pending_delete=Some((delete_id.clone(),revision));cx.notify();}))))
+                    .child(div().id(("reader-assistant-open-record",i)).cursor_pointer().text_sm().hover(|s|s.bg(rgb(ds::HOVER))).child(r.selection_preview.clone()).on_click(cx.listener(move|this,_,_,cx|this.open_reader_assistant_record(id.clone(),revision,cx))))
+                    .children(confirm.then(||div().flex().justify_end().gap_2()
+                        .child(button(("reader-assistant-delete-cancel",i),i18n::action("reader.assistant.cancel")).on_click(cx.listener(|this,_,_,cx|{this.reader_assistant.pending_delete=None;cx.notify();})))
+                        .child(button(("reader-assistant-delete-confirm",i),i18n::action("reader.assistant.delete")).on_click(cx.listener(move|this,_,_,cx|{let res=this.remove_reader_assistant_record(confirm_id.clone(),revision,cx);this.report(res,"");cx.notify();})))))
+            }));
+        }
+        out=out.child(body);out
+    }
+}
+
+#[derive(Clone)]
+struct ProfileChoice {id:String,revision:u64,name:String,model:Option<String>}
+struct LaunchSummary {name:String,program:String,route:String,digest:String,args:Vec<String>,persistent_auth:bool,auxiliaries:Vec<String>,model:Option<String>}
+enum Command {PrepareLaunch(ProfileChoice,ReaderAction),Launch(bool),Prepare(ReaderAction),Submit(bool),Stop,Shutdown}
+enum Event {Profiles(Vec<ProfileChoice>),Launch(LaunchSummary),Prompt(String),Phase(ReaderPhase),Chunk(String),Terminal(ReaderTerminal),Cache(ReaderAssistantRecord),Error}
+fn spawn_worker(root:PathBuf,selection:Selection,guard:ResultGuard,live:Arc<AtomicBool>)->(mpsc::Sender<Command>,mpsc::Receiver<Event>){
+    let (sender,rx)=mpsc::channel();let (tx,receiver)=mpsc::channel();
+    std::thread::spawn(move||{
+        let result=(||->Result<()>{
+            let registry=litshop_plugins::agent_profiles::default_registry_path()?;
+            let profiles=AgentRegistry::load(&registry)?.profiles.into_iter().filter(|p|p.enabled&&p.cwd.is_none()&&!p.require_os_isolation&&p.environment_refs.iter().all(|n|n.eq_ignore_ascii_case("CODEX_PATH"))).map(|p|{
+                let models=p.config_choices.iter().filter(|c|matches!(c.id.as_str(),"model"|"model_id"|"modelId")).filter_map(|c|if let ConfigValue::Select(s)=&c.value{Some(s.clone())}else{None}).collect::<Vec<_>>();
+                ProfileChoice{id:p.id,revision:p.revision,name:p.name,model:if models.len()==1{models.into_iter().next()}else{None}}
+            }).collect::<Vec<_>>();
+            tx.send(Event::Profiles(profiles))?;
+            let mut runtime=ReaderAssistantRuntime::new(guard)?;
+            let mut launch=None::<ReaderAssistantLaunch>;let mut request=None::<ReaderPromptReview>;
+            let mut session=None::<uuid::Uuid>;let mut current=None::<ReaderRequestId>;let mut phase=None::<ReaderPhase>;let mut pending_action=None::<ReaderAction>;
+            let run=(||->Result<()>{
+                while live.load(Ordering::Acquire){
+                    match rx.recv_timeout(Duration::from_millis(60)){
+                        Ok(Command::Shutdown)|Err(mpsc::RecvTimeoutError::Disconnected)=>break,
+                        Err(mpsc::RecvTimeoutError::Timeout)=>{},
+                        Ok(command)=>{
+                            let effect=(||->Result<()>{
+                                match command{
+                                    Command::PrepareLaunch(p,action)=>{
+                                        anyhow::ensure!(session.is_none()&&source_current(&root,&selection.source),"Reading source changed");
+                                        let l=ReaderAssistantLaunch::prepare(&registry,&p.id,selection.source.clone(),selection.anchor.clone(),selection.text.clone(),p.model.as_deref())?;
+                                        anyhow::ensure!(l.launch().profile().revision==p.revision,"Agent profile changed");
+                                        if let ReaderAction::Translate{target_language}=&action{
+                                            if let Some(record)=runtime.cached_translation(&l,target_language,&litshop_core::LibraryReader::open(&root)?,&||live.load(Ordering::Acquire)&&source_current(&root,&selection.source))?{
+                                                tx.send(Event::Cache(record))?;return Ok(());
+                                            }
+                                        }
+                                        let review=l.launch();
+                                        let summary=LaunchSummary{name:review.profile().name.clone(),program:crate::path_display::visible_path(review.program()),digest:review.sha256().to_owned(),args:review.profile().args.clone(),route:review.network_summary(),persistent_auth:review.profile().persistent_auth_home,auxiliaries:review.auxiliary_hashes().iter().map(|(path,sha)|format!("{} · {}",crate::path_display::visible_path(path),sha)).collect(),model:p.model.clone()};
+                                        launch=Some(l);pending_action=Some(action);tx.send(Event::Launch(summary))?;
+                                    }
+                                    Command::Launch(approved)=>{
+                                        let l=launch.take().context("Launch review expired")?;
+                                        if approved{
+                                            anyhow::ensure!(source_current(&root,&selection.source),"Reading source changed");
+                                            let current=live.clone();
+                                            session=Some(runtime.open(l,true,Arc::new(move||current.load(Ordering::Acquire)))?);
+                                        }else{pending_action=None;tx.send(Event::Phase(ReaderPhase::Closed))?;}
+                                    }
+                                    Command::Prepare(action)=>{
+                                        anyhow::ensure!(source_current(&root,&selection.source),"Reading source changed");
+                                        let r=runtime.prepare_request(session.context("Model not connected")?,action)?;
+                                        tx.send(Event::Prompt(r.user_text().to_owned()))?;request=Some(r);
+                                    }
+                                    Command::Submit(approved)=>{
+                                        let r=request.take().context("Prompt review expired")?;
+                                        if approved{
+                                            anyhow::ensure!(source_current(&root,&selection.source),"Reading source changed");
+                                            current=Some(runtime.submit(r,true)?);
+                                        }else{tx.send(Event::Phase(ReaderPhase::Ready))?;}
+                                    }
+                                    Command::Stop=>{if let (Some(id),Some(r))=(session,current){runtime.stop(id,r)?;}}
+                                    Command::Shutdown=>{}
+                                }Ok(())
+                            })();if effect.is_err(){let _=tx.send(Event::Error);}
+                        }
+                    }
+                    if let Some(id)=session{
+                        let poll=runtime.poll(id)?;
+                        if phase!=Some(poll.phase){phase=Some(poll.phase);tx.send(Event::Phase(poll.phase))?;}
+                        for chunk in poll.text_chunks{tx.send(Event::Chunk(chunk))?;}
+                        if let Some(terminal)=poll.terminal{current=None;tx.send(Event::Terminal(terminal))?;}
+                        if poll.phase==ReaderPhase::Ready{
+                            if let Some(action)=pending_action.take(){
+                                if source_current(&root,&selection.source){
+                                    match runtime.prepare_request(id,action){Ok(r)=>{tx.send(Event::Prompt(r.user_text().to_owned()))?;request=Some(r);},Err(_)=>{let _=tx.send(Event::Error);}}
+                                }else{let _=tx.send(Event::Error);}
+                            }
+                        }
+                    }
+                }
+                Ok(())
+            })();
+            if let Some(id)=session{
+                let _=runtime.close(id);
+                // Exact actor stays owned by this thread until shutdown; the
+                // GUI does not block waiting for an external process.
+                let deadline=Instant::now()+Duration::from_secs(10);
+                while Instant::now()<deadline{
+                    if runtime.reap_closed(id).unwrap_or(false){break;}std::thread::sleep(Duration::from_millis(100));
+                }
+            }
+            run
+        })();
+        if result.is_err(){let _=tx.send(Event::Error);}
+    });(sender,receiver)
+}
+
+struct Dialog {
+    owner:owned_dialog::DialogOwner<Workbench>,
+    root:PathBuf,selection:Selection,
+    live:Arc<AtomicBool>,sender:mpsc::Sender<Command>,receiver:mpsc::Receiver<Event>,
+    profiles:Vec<ProfileChoice>,selected:Option<usize>,lang:Entity<InputState>,question:Entity<InputState>,
+    preparing:bool,launch:Option<LaunchSummary>,prompt:Option<String>,phase:Option<ReaderPhase>,error:bool,
+    result_guard:ResultGuard,stream:String,terminal:Option<ReaderTerminal>,cached:Option<ReaderAssistantRecord>,thread_record:Option<ReaderAssistantRecord>,pending_record:Option<(ReaderAssistantRecord,Option<u64>)>,saved:bool,saving:bool,
+}
+impl Drop for Dialog {fn drop(&mut self){self.live.store(false,Ordering::Release);let _=self.sender.send(Command::Shutdown);}}
+impl Dialog {
+    fn new(owner:owned_dialog::DialogOwner<Workbench>,root:PathBuf,selection:Selection,guard:ResultGuard,w:&mut Window,cx:&mut Context<Self>)->Self{
+        let live=Arc::new(AtomicBool::new(true));let (sender,receiver)=spawn_worker(root.clone(),selection.clone(),guard.clone(),live.clone());
+        let lang=cx.new(|cx|InputState::new(w,cx).default_value(if i18n::locale()==i18n::Locale::ZhCn{"zh-CN"}else{"en"}));
+        let question=cx.new(|cx|InputState::new(w,cx).placeholder(i18n::text("reader.assistant.question")));
+        let executor=cx.background_executor().clone();
+        cx.spawn(async move|weak,cx|{
+            loop{executor.timer(Duration::from_millis(80)).await;let keep=weak.update(cx,|this,cx|this.poll(cx));if !keep.unwrap_or(false){break;}}
+        }).detach();
+        Self{owner,root,selection,live,sender,receiver,profiles:vec![],selected:None,lang,question,preparing:true,launch:None,prompt:None,phase:None,error:false,result_guard:guard,stream:String::new(),terminal:None,cached:None,thread_record:None,pending_record:None,saved:false,saving:false}
+    }
+    fn poll(&mut self,cx:&mut Context<Self>)->bool{
+        let mut changed=false;
+        for _ in 0..128{match self.receiver.try_recv(){
+            Ok(event)=>{changed=true;match event{
+                Event::Profiles(rows)=>{self.profiles=rows;self.preparing=false;},
+                Event::Launch(review)=>{self.launch=Some(review);self.preparing=false;},
+                Event::Prompt(p)=>{self.prompt=Some(p);self.preparing=false;},
+                Event::Phase(p)=>{self.phase=Some(p);self.preparing=p==ReaderPhase::Opening||p==ReaderPhase::Running;if p==ReaderPhase::Failed{self.error=true;}},
+                Event::Chunk(chunk)=>{if self.stream.len().saturating_add(chunk.len())<=256*1024{self.stream.push_str(&chunk);}},
+                Event::Terminal(t)=>{
+                    // An explicitly requested completed reply belongs in the
+                    // selected literature unit. Persist automatically; no
+                    // extra Save required. Keep the exact retry candidate if
+                    // the sole writer is busy, fails, or reports conflict.
+                    let completed=t.disposition==ReaderDisposition::Completed&&t.answer.is_some();
+                    self.terminal=Some(t);self.preparing=false;self.saved=false;self.pending_record=None;
+                    if completed{self.save(cx);}
+                },
+                Event::Cache(record)=>{self.cached=Some(record);self.preparing=false;self.saved=true;},
+                Event::Error=>{self.error=true;self.preparing=false;self.launch=None;self.prompt=None;}
+            }},
+            Err(mpsc::TryRecvError::Empty)=>break,
+            Err(mpsc::TryRecvError::Disconnected)=>{self.preparing=false;cx.notify();return false;}
+        }}
+        if changed{cx.notify();}true
+    }
+    fn action(&mut self,translate:bool,cx:&mut Context<Self>){
+        if self.preparing||self.saving||self.launch.is_some()||self.prompt.is_some(){return;}
+        if self.terminal.as_ref().is_some_and(|t|t.disposition==ReaderDisposition::Completed&&t.answer.is_some())&&!self.saved{return;}
+        let action=if translate{ReaderAction::Translate{target_language:self.lang.read(cx).value().trim().to_owned()}}else{ReaderAction::Chat{question:self.question.read(cx).value().trim().to_owned()}};
+        let cmd=match self.phase{
+            Some(ReaderPhase::Ready)=>Command::Prepare(action),
+            None|Some(ReaderPhase::Closed)=>{let Some(profile)=self.selected.and_then(|i|self.profiles.get(i)).cloned()else{return;};Command::PrepareLaunch(profile,action)},
+            _=>return,
+        };
+        self.preparing=true;self.error=false;self.stream.clear();self.cached=None;self.terminal=None;self.pending_record=None;self.saved=false;
+        if self.sender.send(cmd).is_err(){self.preparing=false;self.error=true;}cx.notify();
+    }
+    fn confirm_launch(&mut self,approved:bool,cx:&mut Context<Self>){
+        if self.launch.take().is_none(){return;}self.preparing=approved;let _=self.sender.send(Command::Launch(approved));cx.notify();
+    }
+    fn confirm_prompt(&mut self,approved:bool,cx:&mut Context<Self>){
+        if self.prompt.take().is_none(){return;}self.preparing=approved;let _=self.sender.send(Command::Submit(approved));cx.notify();
+    }
+    fn save(&mut self,cx:&mut Context<Self>){
+        if self.saved||self.saving{return;}
+        let Some(t)=self.terminal.as_ref().filter(|t|t.disposition==ReaderDisposition::Completed)else{return;};
+        let Some(answer)=t.answer.clone()else{return;};
+        let mut messages=vec![];
+        if t.key.kind==ReaderAssistantKind::Conversation{messages.push(ReaderAssistantMessage{role:ReaderAssistantRole::User,text:t.user_text.clone(),created_at_ms:t.admitted_at_ms});}
+        messages.push(ReaderAssistantMessage{role:ReaderAssistantRole::Assistant,text:answer,created_at_ms:t.finished_at_ms});
+        if self.result_guard.check_bytes(t.selected_text.as_bytes()).is_err()||messages.iter().any(|m|self.result_guard.check_bytes(m.text.as_bytes()).is_err()){self.error=true;cx.notify();return;}
+        if self.pending_record.is_none(){
+            let (candidate,expected)=match self.thread_record.as_ref().filter(|r|t.key.kind==ReaderAssistantKind::Conversation&&r.key==t.key){
+                Some(previous)=>{let mut next=previous.clone();let expected=next.revision;(next.append_messages(messages).map(|_|next),Some(expected))},
+                None=>(ReaderAssistantRecord::new(t.key.clone(),t.selected_text.clone(),messages),None)
+            };
+            let Ok(record)=candidate else{self.error=true;cx.notify();return;};
+            self.pending_record=Some((record,expected));
+        }
+        let (record,expected)=self.pending_record.as_ref().expect("prepared record").clone();
+        let retained=record.clone();let source=self.selection.source.clone();let root=self.root.clone();let live=self.live.clone();let guard=self.result_guard.clone();
+        let (tx,rx)=futures::channel::oneshot::channel();
+        let started=self.owner.update_entity(cx,move|this,cx|{
+            anyhow::ensure!(this.root==root&&this.reader_assistant_current_source().as_ref()==Some(&source),"Reader selection expired");
+            this.start_job(i18n::text("reader.assistant.save"),true,move|lib,control|{
+                let r=guard.check_bytes(record.selected_text.as_bytes()).and_then(|_|{
+                    for m in &record.messages{guard.check_bytes(m.text.as_bytes())?;}
+                    // The exact same stable ID and immutable body may already
+                    // have committed before an interrupted completion signal.
+                    // A retry recognizes the identical receipt, never creates
+                    // a duplicate record or replaces a conflicting revision.
+                    if lib.load_reader_assistant(&record.key.source.unit_id,&record.id).is_ok_and(|prior|prior==record){return Ok(());}
+                    lib.save_reader_assistant(&record,expected,&||live.load(Ordering::Acquire)&&!control.cancelled())
+                });let _=tx.send(r.is_ok());
+                r?;Ok(jobs::Outcome::default())
+            },cx)
+        });
+        if !matches!(started,Ok(Ok(()))){self.error=true;cx.notify();return;}
+        self.saving=true;
+        cx.spawn(async move|weak,cx|{
+            let saved=rx.await.unwrap_or(false);let _=weak.update(cx,|this,cx|{
+                this.saving=false;this.saved=saved;this.error=!saved;
+                if saved{this.pending_record=None;if retained.key.kind==ReaderAssistantKind::Conversation{this.thread_record=Some(retained);}}
+                if saved{let _=this.owner.update_entity(cx,|owner,cx|{
+                    owner.reader_assistant.history_visible=true;
+                    if let Some(r)=owner.reader.as_mut(){r.right_open=true;r.fit_pending=r.auto_fit;}else{owner.desktop.inspector_visible=true;}
+                    owner.refresh_reader_assistant_history(cx);
+                });}cx.notify();
+            });
+        }).detach();cx.notify();
+    }
+    fn close(&mut self,w:&mut Window,cx:&mut Context<Self>){
+        self.live.store(false,Ordering::Release);let _=self.sender.send(Command::Shutdown);
+        w.defer(cx,|w,cx|if owned_dialog::prepare_child_close(w,cx){w.remove_window()});
+    }
+}
+impl Render for Dialog{
+    fn render(&mut self,_:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
+        let busy=self.preparing||self.saving;
+        let mut body=div().id("reader-assistant-dialog-body").flex_1().min_h_0().overflow_y_scroll().px_3().py_2().flex().flex_col().gap_2()
+            .child(div().text_xs().text_color(rgb(ds::MUTED)).child(self.selection.text.clone()));
+        if self.phase.is_none()||self.phase==Some(ReaderPhase::Closed){
+            body=body.children(self.profiles.iter().enumerate().map(|(i,p)|{
+                div().id(("reader-assistant-profile",i)).h(px(28.)).px_2().flex().items_center().gap_2().rounded_sm()
+                    .when(self.selected==Some(i),|d|d.bg(rgb(ds::SELECTED))).hover(|d|d.bg(rgb(ds::HOVER)))
+                    .child(div().flex_1().text_sm().child(p.name.clone()))
+                    .children(p.model.as_ref().map(|m|muted(m.clone())))
+                    .when(!busy&&self.launch.is_none(),|d|d.cursor_pointer().on_click(cx.listener(move|this,_,_,cx|{this.selected=Some(i);cx.notify();})))
+            }));
+        }
+        if let Some(review)=self.launch.as_ref(){
+            body=body.child(muted(i18n::text("reader.assistant.launch-review")))
+                .child(div().text_sm().child(review.name.clone())).child(muted(review.program.clone()))
+                .child(muted(review.args.join(" "))).child(muted(review.digest.clone())).child(muted(review.route.clone()))
+                .children(review.auxiliaries.iter().map(|s|muted(s.clone())))
+                .children(review.model.as_ref().map(|s|muted(s.clone())))
+                .children(review.persistent_auth.then(||muted(i18n::text("reader.assistant.auth-review"))))
+                .child(div().flex().justify_end().gap_2()
+                    .child(Button::new("reader-assistant-deny-launch").small().label(i18n::compact("reader.assistant.cancel")).on_click(cx.listener(|this,_,_,cx|this.confirm_launch(false,cx))))
+                    .child(Button::new("reader-assistant-allow-launch").small().label(i18n::compact("reader.assistant.allow")).on_click(cx.listener(|this,_,_,cx|this.confirm_launch(true,cx)))));
+        }else if let Some(prompt)=self.prompt.as_ref(){
+            body=body.child(muted(i18n::text("reader.assistant.prompt-review"))).child(div().text_sm().child(prompt.clone()))
+                .child(div().flex().justify_end().gap_2()
+                    .child(Button::new("reader-assistant-deny-prompt").small().label(i18n::compact("reader.assistant.cancel")).on_click(cx.listener(|this,_,_,cx|this.confirm_prompt(false,cx))))
+                    .child(Button::new("reader-assistant-allow-prompt").small().label(i18n::compact("reader.assistant.allow")).on_click(cx.listener(|this,_,_,cx|this.confirm_prompt(true,cx)))));
+        }else{
+            if let Some(record)=self.cached.as_ref(){
+                body=body.child(muted(i18n::text("reader.assistant.cached"))).children(record.messages.iter().map(|m|div().text_sm().child(m.text.clone())));
+            }else if let Some(t)=self.terminal.as_ref(){
+                if let Some(record)=self.thread_record.as_ref().filter(|r|r.key.kind==ReaderAssistantKind::Conversation){
+                    body=body.children(record.messages.iter().map(|m|div().flex().flex_col().gap_1().child(muted(i18n::text(match m.role{ReaderAssistantRole::User=>"reader.assistant.question",ReaderAssistantRole::Assistant=>"reader.assistant.answer"}))).child(div().text_sm().child(m.text.clone()))));
+                }
+                if !self.saved||self.thread_record.as_ref().is_none_or(|r|r.key!=t.key){
+                    if t.key.kind==ReaderAssistantKind::Conversation{body=body.child(div().text_sm().child(t.user_text.clone()));}
+                    body=body.children(t.answer.as_ref().map(|answer|div().text_sm().child(answer.clone())));
+                }
+                if t.disposition==ReaderDisposition::Completed&&t.answer.is_some(){
+                    if self.saved||self.saving{
+                        body=body.child(muted(i18n::text(if self.saved{"reader.assistant.saved"}else{"reader.assistant.saving"})));
+                    }else{
+                        body=body.child(div().flex().justify_end().child(Button::new("reader-assistant-retry").small().label(i18n::compact("reader.assistant.retry")).on_click(cx.listener(|this,_,_,cx|this.save(cx)))));
+                    }
+                }else{body=body.child(muted(i18n::text("reader.assistant.incomplete")));}
+            }else if !self.stream.is_empty(){body=body.child(div().text_sm().child(self.stream.clone()));}
+            if busy{body=body.child(muted(i18n::text("reader.assistant.loading")));}
+            if self.error{body=body.child(muted(i18n::text("reader.assistant.unavailable")));}
+        }
+        let enable=!busy&&self.launch.is_none()&&self.prompt.is_none()&&(self.terminal.as_ref().is_none_or(|t|t.disposition!=ReaderDisposition::Completed||t.answer.is_none())||self.saved)&&
+            (self.phase==Some(ReaderPhase::Ready)||((self.phase.is_none()||self.phase==Some(ReaderPhase::Closed))&&self.selected.is_some()));
+        div().size_full().min_w_0().min_h_0().flex().flex_col().bg(rgb(ds::SURFACE)).child(body)
+            .child(div().flex().flex_col().gap_1().p_2().border_t_1().border_color(rgb(ds::LINE))
+                .child(div().flex().items_center().gap_2().child(div().flex_1().child(Input::new(&self.lang).disabled(!enable)))
+                    .child(Button::new("reader-assistant-translate").small().disabled(!enable).label(i18n::compact("reader.assistant.translate")).on_click(cx.listener(|this,_,_,cx|this.action(true,cx)))))
+                .child(div().flex().items_center().gap_2().child(div().flex_1().child(Input::new(&self.question).disabled(!enable)))
+                    .child(Button::new("reader-assistant-chat").small().disabled(!enable).label(i18n::compact("reader.assistant.chat")).on_click(cx.listener(|this,_,_,cx|this.action(false,cx)))))
+                .child(div().flex().justify_end().gap_2()
+                    .children((self.phase==Some(ReaderPhase::Running)).then(||Button::new("reader-assistant-stop").small().label(i18n::compact("reader.assistant.stop")).on_click(cx.listener(|this,_,_,_|{let _=this.sender.send(Command::Stop);}))))
+                    .child(Button::new("reader-assistant-close").small().label(i18n::compact("reader.assistant.close")).on_click(cx.listener(|this,_,w,cx|this.close(w,cx))))))
+    }
+}

@@ -905,7 +905,26 @@ impl AgentWindow {
             .map(|p|p.snapshot.agent_bindings.as_slice()).unwrap_or_default();
         let owner=WorkOwner::new(root,&self.library_root,&row.id,row.generation);
         let work=self.project_ui.graph_work_cache(root,&row.id,row.generation);
-        Some(dashboard::render_graph_body(data.as_ref(),&stats,root,&row.id,bindings,work,&owner,selected,self.conversation_navigation_enabled(),cx))
+        let publish=data.as_ref().filter(|d|self.embedded&&self.project_ui.archive_owner.is_some()&&dashboard::publication_ready(d))
+            .map(|d|crate::research_results_ui::PublicationTarget{root:row.root.clone(),id:row.id.clone(),generation:row.generation,schedule_revision:d.schedule.revision});
+        Some(dashboard::render_graph_body(data.as_ref(),&stats,root,&row.id,bindings,work,&owner,selected,self.conversation_navigation_enabled(),publish,cx))
+    }
+    pub(super) fn publish_board_result(&mut self,target:&crate::research_results_ui::PublicationTarget,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
+        anyhow::ensure!(self.embedded&&self.conversation_navigation_enabled()&&self.project_ui.graph_project.as_ref()==Some(&target.root),i18n::text("study.stale"));
+        let row=self.project_ui.rows.iter().find(|r|r.root==target.root&&r.id==target.id&&r.generation==target.generation)
+            .ok_or_else(||anyhow!(i18n::text("study.stale")))?;
+        let dashboard=self.project_dashboard(row).ok_or_else(||anyhow!(i18n::text("study.stale")))?;
+        // UI readiness only; ArchiveProject rechecks exact durable generation,
+        // task/TODO success, result evidence and immutable archive stage.
+        anyhow::ensure!(dashboard.schedule.revision==target.schedule_revision&&dashboard::publication_ready(&dashboard),i18n::text("study.stale"));
+        anyhow::ensure!(!self.conversations.values().any(|c|c.sidebar_project().is_some_and(|p|p.id==target.id&&p.root==target.root)&&(c.busy||c.connected)),i18n::text("study.archive.stop-active"));
+        let writer=self.project_ui.archive_owner.clone().ok_or_else(||anyhow!(i18n::text("study.archive.unavailable")))?;
+        self.scheduler_ui.release_idle_for_archive(&target.root)?;
+        let library=self.library_root.clone();let target=target.clone();
+        writer.update(cx,move|wb,cx|{
+            anyhow::ensure!(wb.root==library,i18n::text("study.stale"));
+            wb.open_research_results_for_project(target,window,cx)
+        })?
     }
     /// Both the existing left tree and the graph use the same navigation.
     /// Re-check the exact target; this never grants Agent access, dispatches
@@ -931,6 +950,13 @@ impl AgentWindow {
         self.project_ui.selected_tree_task=None;
         self.project_ui.open_task_requested=Some(target);
         Ok(())
+    }
+    /// Host-only identity for transferring the existing right graph view.
+    /// A missing row cannot create an empty floating pane. Project metadata
+    /// revision changes are checked independently of graph layout updates.
+    pub(super) fn research_graph_binding(&self)->Option<(PathBuf,String,u64)>{
+        let root=self.project_ui.graph_project.as_ref()?;
+        self.project_ui.rows.iter().find(|r|&r.root==root).map(|r|(r.root.clone(),r.id.clone(),r.generation))
     }
     pub(super) fn research_graph_title(&self)->Option<String>{
         let root=self.project_ui.graph_project.as_ref()?;

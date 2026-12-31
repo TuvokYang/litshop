@@ -1,6 +1,6 @@
 #![cfg(feature="test-agent")]
 use anyhow::Result;
-use litshop_plugins::{agent_catalog::{discover_agents,probe_reviewed,AgentKind,AgentStatus}, agent_profiles::AgentProfile, acp::AcpClient};
+use litshop_plugins::{agent_catalog::{discover_agents,discover_selected_agent,probe_reviewed,AgentKind,AgentStatus}, agent_profiles::AgentProfile, acp::AcpClient};
 use std::{fs,path::PathBuf};
 
 fn executable(stem:&str)->String{
@@ -45,6 +45,37 @@ fn real_subprocess_handshake_requires_review_and_distinguishes_legacy_flag()->Re
     let prog=ready.candidate.program;
     fs::write(&prog,b"not an agent")?;
     assert!(probe_reviewed(&reviewed,true).is_err());
+    Ok(())
+}
+
+#[test]
+fn manually_selected_gemini_desktop_cli_uses_actual_reviewed_acp_handshake()->Result<()>{
+    let td=tempfile::tempdir()?;
+    let managed=td.path().join("managed");
+    let apps=td.path().join("Google/Gemini");
+    let old=apps.join("app-1.9.3");
+    let latest=apps.join("app-1.29.3");
+    let bin=latest.join("resources/bin");
+    fs::create_dir_all(&old)?;
+    fs::create_dir_all(&bin)?;
+    let fixture=PathBuf::from(env!("CARGO_BIN_EXE_lit-acp-fixture"));
+    fs::copy(&fixture,old.join(executable("agy")))?;
+    let selected=bin.join(executable("agy"));
+    fs::copy(&fixture,&selected)?;
+    for path in [&apps,&latest,&selected]{
+        let candidate=discover_selected_agent(AgentKind::Antigravity,path,&managed)?;
+        assert_eq!(candidate.program,selected.canonicalize()?);
+        assert_eq!(candidate.args,["acp"]);
+    }
+    let review=discover_selected_agent(AgentKind::Antigravity,&latest,&managed)?.review()?;
+    assert!(probe_reviewed(&review,false).is_err());
+    let probe=probe_reviewed(&review,true)?;
+    assert_eq!(probe.status,AgentStatus::Ready);
+    assert_eq!(probe.protocol_version,Some(1));
+    assert_eq!(probe.version.as_deref(),Some("0.99.1"));
+    // Replaced version must not be executed using the previous review.
+    fs::write(&selected,b"replaced after review")?;
+    assert!(probe_reviewed(&review,true).is_err());
     Ok(())
 }
 

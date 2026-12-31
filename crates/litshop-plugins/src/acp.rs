@@ -12,7 +12,7 @@ use std::{
     process::{Child, Command, Stdio},
     sync::{
         atomic::{AtomicBool, Ordering},
-        mpsc, Arc,
+        mpsc, Arc, Mutex,
     },
     thread,
     time::{Duration, Instant},
@@ -815,13 +815,31 @@ pub struct SummaryDraft {
     pub requires_review: bool,
 }
 
+/// Admission evidence refers to the exact prompt's local transport writer
+/// queue. It does not imply provider receipt, execution or response.
 #[derive(Clone)]
-pub struct CancelHandle(Arc<AtomicBool>);
+pub struct CancelHandle {
+    flag:Arc<AtomicBool>,
+    enqueued:Arc<Mutex<bool>>,
+}
 impl CancelHandle {
     pub fn cancel(&self) {
-        self.0.store(true, Ordering::Release);
+        // Serialize cancellation against the final bounded writer admission.
+        // If cancel wins, no session/prompt bytes may enter the writer. If
+        // admission wins, the normal ACP session/cancel protocol is required.
+        let _admission=self.enqueued.lock().unwrap_or_else(|e|e.into_inner());
+        self.flag.store(true, Ordering::Release);
+    }
+    pub(crate) fn prompt_enqueued(&self)->bool{
+        self.enqueued.lock().map(|state|*state).unwrap_or(true)
     }
 }
+#[derive(Debug)]
+struct CancelledBeforeWriterAdmission;
+impl std::fmt::Display for CancelledBeforeWriterAdmission{
+    fn fmt(&self,f:&mut std::fmt::Formatter<'_>)->std::fmt::Result{f.write_str("Local ACP prompt cancelled before writer admission")}
+}
+impl std::error::Error for CancelledBeforeWriterAdmission{}
 
 pub struct AcpClient {
     child: Child,
@@ -834,6 +852,7 @@ pub struct AcpClient {
     workspace_path: String,
     timeout: Duration,
     cancel: Arc<AtomicBool>,
+    prompt_enqueued:Arc<Mutex<bool>>,
     initialized: bool,
     terminated: bool,
     sessions: HashSet<String>,
@@ -1044,6 +1063,7 @@ impl AcpClient {
             workspace_path,
             timeout: config.timeout,
             cancel: Arc::new(AtomicBool::new(false)),
+            prompt_enqueued:Arc::new(Mutex::new(false)),
             initialized: false,
             terminated: false,
             sessions: HashSet::new(),
@@ -1086,22 +1106,43 @@ impl AcpClient {
     /// Handle for this next/current prompt only. It can be acquired before
     /// sending a prompt; a completed or cancelled turn retires the handle.
     pub fn cancel_handle(&self) -> CancelHandle {
-        CancelHandle(self.cancel.clone())
+        CancelHandle{flag:self.cancel.clone(),enqueued:self.prompt_enqueued.clone()}
+    }
+    fn retire_cancel_handle(&mut self) {
+        self.cancel=Arc::new(AtomicBool::new(false));
+        self.prompt_enqueued=Arc::new(Mutex::new(false));
+    }
+    /// The host observed cancellation before calling the prompt encoder.
+    /// Retire only an exact cancelled, never-enqueued generation.
+    pub(crate) fn finish_unsent_cancel(&mut self)->Result<PromptResult>{
+        ensure!(self.cancel.load(Ordering::Acquire)&&!self.cancel_handle().prompt_enqueued(),"No definite unsent ACP cancellation");
+        self.retire_cancel_handle();
+        Ok(PromptResult{text:String::new(),stop_reason:"cancelled".into()})
     }
     pub fn cancel(&self) {
         self.cancel_handle().cancel();
     }
 
-    fn send(&mut self, value: Value) -> Result<()> {
+    fn encode_request(value:Value)->Result<Vec<u8>> {
         let mut line = serde_json::to_vec(&value)?;
         ensure!(
             line.len() < MAX_LINE_BYTES,
             "ACP request exceeds size limit"
         );
         line.push(b'\n');
-        self.writer
-            .try_send(line)
-            .map_err(|_| anyhow!("ACP input queue unavailable"))?;
+        Ok(line)
+    }
+    fn send(&mut self, value: Value) -> Result<()> {
+        self.writer.try_send(Self::encode_request(value)?).map_err(|_| anyhow!("ACP input queue unavailable"))?;
+        Ok(())
+    }
+    fn send_prompt(&mut self,value:Value)->Result<()>{
+        let line=Self::encode_request(value)?;
+        let mut admission=self.prompt_enqueued.lock().map_err(|_|anyhow!("ACP prompt admission unavailable"))?;
+        ensure!(!*admission,"ACP prompt generation already enqueued");
+        if self.cancel.load(Ordering::Acquire){return Err(CancelledBeforeWriterAdmission.into());}
+        self.writer.try_send(line).map_err(|_|anyhow!("ACP input queue unavailable"))?;
+        *admission=true;
         Ok(())
     }
     fn stop(&mut self) {
@@ -1312,7 +1353,8 @@ impl AcpClient {
                 bail!("ACP non-prompt operation cancelled");
             }
             self.result_guard.check_json(&params)?;
-            self.send(json!({"jsonrpc":"2.0","id":id,"method":method,"params":params}))?;
+            let envelope=json!({"jsonrpc":"2.0","id":id,"method":method,"params":params});
+            if method=="session/prompt"{self.send_prompt(envelope)?;}else{self.send(envelope)?;}
             let deadline = Instant::now() + self.timeout;
             let mut cancellation_deadline = None;
             let mut output = String::new();
@@ -1592,7 +1634,7 @@ impl AcpClient {
         if result
             .as_ref()
             .err()
-            .map(|e| e.downcast_ref::<AcpRemoteError>().is_none())
+            .map(|e| e.downcast_ref::<AcpRemoteError>().is_none()&&e.downcast_ref::<CancelledBeforeWriterAdmission>().is_none())
             .unwrap_or(false)
         {
             self.stop();
@@ -1851,7 +1893,7 @@ impl AcpClient {
         self.exchange("logout", json!({}), None, &mut |_| {})?;
         self.sessions.clear();
         self.session_states.clear();
-        self.cancel = Arc::new(AtomicBool::new(false));
+        self.retire_cancel_handle();
         Ok(())
     }
     pub fn session_options(&mut self, session_id: Option<&str>) -> Result<Value> {
@@ -2204,7 +2246,7 @@ impl AcpClient {
         )?;
         self.sessions.remove(id);
         self.session_states.remove(id);
-        self.cancel = Arc::new(AtomicBool::new(false));
+        self.retire_cancel_handle();
         Ok(())
     }
     pub fn list_sessions(&mut self, cursor: Option<&str>) -> Result<Value> {
@@ -2274,22 +2316,20 @@ impl AcpClient {
         );
         // Cancellation may be requested while the UI queues this prompt.
         // Do not send even the first byte of approved source text in that case.
-        if self.cancel.load(Ordering::Acquire) {
-            self.cancel = Arc::new(AtomicBool::new(false));
-            return Ok(PromptResult {
-                text: String::new(),
-                stop_reason: "cancelled".into(),
-            });
-        }
-        ensure!(self.session_setup.session_authorized(),"Reviewed research session authority unavailable");
+        if self.cancel.load(Ordering::Acquire) {return self.finish_unsent_cancel();}
+        let authorized=self.session_setup.session_authorized();
+        if self.cancel.load(Ordering::Acquire){return self.finish_unsent_cancel();}
+        ensure!(authorized,"Reviewed research session authority unavailable");
         let project=self.session_setup.project_launch.as_ref().and_then(|p|p.project_id.as_deref()).and_then(|id|uuid::Uuid::parse_str(id).ok());
         let projected=if self.session_setup.native_loop.is_some()||self.session_setup.xml_catalog.is_some(){
             self.result_guard.check_bytes(text.as_bytes())?;text.to_owned()
         }else{self.result_guard.project_prompt_for_scope(text,project)?};
         let prompt=crate::prompt_content::scoped_blocks(&projected,attachments,self.prompt_capabilities(),environment)?;
         // No cancellation can admit a prompt while it is still being encoded.
-        if self.cancel.load(Ordering::Acquire){self.cancel=Arc::new(AtomicBool::new(false));return Ok(PromptResult{text:String::new(),stop_reason:"cancelled".into()});}
-        ensure!(self.session_setup.session_authorized(),"Reviewed research session authority unavailable");
+        if self.cancel.load(Ordering::Acquire){return self.finish_unsent_cancel();}
+        let authorized=self.session_setup.session_authorized();
+        if self.cancel.load(Ordering::Acquire){return self.finish_unsent_cancel();}
+        ensure!(authorized,"Reviewed research session authority unavailable");
         let mut params=json!({"sessionId":session_id,"prompt":prompt});
         if self.session_setup.native.is_some() && self.setup_consumed {
             params["_meta"]=json!({(RESEARCH_EXTENSION):{"turnId":uuid::Uuid::new_v4().to_string()}});
@@ -2303,8 +2343,10 @@ impl AcpClient {
         );
         // Retire this handle even after a remote error or protocol failure.
         // A late cancel from the previous UI task cannot cancel a new turn.
+        let cancelled_before=exchanged.as_ref().err().is_some_and(|e|e.downcast_ref::<CancelledBeforeWriterAdmission>().is_some());
         let cancelled_while_running=self.cancel.load(Ordering::Acquire);
-        self.cancel = Arc::new(AtomicBool::new(false));
+        self.retire_cancel_handle();
+        if cancelled_before{return Ok(PromptResult{text:String::new(),stop_reason:"cancelled".into()});}
         if self.reference_terminal.is_some(){
             self.stop();
             // The local commit is authoritative even if the child exited

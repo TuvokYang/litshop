@@ -95,6 +95,15 @@ impl SessionLoop {
             let _=self.apply(LoopEvent::StopAcknowledged{uncertain:true});
         }
     }
+    /// The current provider command never entered its transport writer.
+    /// This acknowledges only the local stop; it cannot attest a model reply.
+    pub(super) fn cancel_before_dispatch(&mut self){
+        if !self.enabled(){return;}
+        self.stop();
+        if !self.awaiting_worker&&self.machine.as_ref().is_some_and(|m|m.phase()==LoopPhase::Stopping){
+            let _=self.apply(LoopEvent::StopAcknowledged{uncertain:false});
+        }
+    }
     pub(super) fn idle_tick(&mut self){if self.enabled(){let _=self.apply(LoopEvent::Tick);}}
     pub(super) fn revoke(&mut self){if self.enabled(){let _=self.apply(LoopEvent::AuthorityRevoked);}}
     pub(super) fn stop(&mut self){if self.enabled(){let _=self.apply(LoopEvent::Stop);}}

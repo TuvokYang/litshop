@@ -1,7 +1,7 @@
 //! Actual local daemon subprocess. Only synthetic owner-config paths and
 //! mock native human decisions; no provider installation/auth/network.
 use anyhow::Result;
-use litshop_plugins::agent_profiles::{AgentProfile,AgentRegistry};
+use litshop_plugins::agent_profiles::{AgentProfile,AgentRegistry,ProfileChoice,ConfigValue,ResearchTemplate};
 use litshop_rpc::{
     application_request::Method,application_response::Result as Reply,client::{Client,SpawnOptions},
     frame::Direction,*,
@@ -37,6 +37,13 @@ fn fixture()->Result<(tempfile::TempDir,PathBuf,PathBuf,AgentProfile)>{
     let mut profile=AgentProfile::new("Synthetic owner profile".into(),std::env::current_exe()?)?;
     profile.context_budget=litshop_plugins::agent_runtime_options::ContextBudget::parse("128k")?;
     profile.custom_prompt="PRIVATE_PROMPT_NEVER_ON_WIRE".into();
+    profile.research_template=ResearchTemplate::Verify;
+    profile.environment_refs=vec!["PRIVATE_TOKEN_ENV".into()];
+    profile.config_choices=vec![
+        ProfileChoice{id:"model".into(),value:ConfigValue::Select("gpt-5.2-codex".into())},
+        ProfileChoice{id:"thinking".into(),value:ConfigValue::Select("high".into())},
+        ProfileChoice{id:"other".into(),value:ConfigValue::Select("PRIVATE_CONFIG_VALUE".into())},
+    ];
     registry.insert(profile.clone())?;registry.save(&path)?;
     Ok((tmp,lib,config,profile))
 }
@@ -61,7 +68,14 @@ fn native_owner_read_role_review_deny_approve_and_stale_view()->Result<()>{
     assert_eq!(rows.profiles.len(),1);let row=&rows.profiles[0];
     assert_eq!(row.id,profile.id);assert_eq!(row.revision,1);assert_eq!(row.context_budget,Some(128000));
     assert_eq!(row.roles.len(),5);assert!(row.declared_provider.is_none());
-    assert!(!format!("{rows:?}").contains("PRIVATE_PROMPT_NEVER_ON_WIRE"));
+    assert_eq!(row.model.as_deref(),Some("gpt-5.2-codex"));assert_eq!(row.thinking.as_deref(),Some("high"));
+    assert_eq!(row.connection.as_ref().unwrap().environment_ref_count,1);
+    assert_eq!(row.prompt.as_ref().unwrap().template,"verify");
+    assert!(row.prompt.as_ref().unwrap().custom_configured);
+    assert_eq!(row.network.as_ref().unwrap().source,"default");
+    assert!(rows.global_resources_available&&rows.global_resources.len()==5&&rows.global_resources.iter().all(|r|r.selected));
+    assert!(!config.join("study-extensions.sqlite3").exists()&&!config.join("network-routes.json").exists());
+    assert!(!format!("{rows:?}").contains("PRIVATE_"));
     assert!(!format!("{rows:?}").contains(&profile.program.to_string_lossy().to_string()));
     assert!(read.change_agent_settings_role(change(&rows)).is_err());read.stop();
     assert_eq!(std::fs::read(&registry)?,before);assert_eq!(calls.load(Ordering::SeqCst),0);
@@ -128,4 +142,19 @@ fn changed_catalog_or_replaced_physical_root_never_rebinds()->Result<()>{
     assert_eq!(std::fs::read(&registry_path)?,after);assert_eq!(std::fs::read(old.join("agent-profiles.json"))?,after);
     assert_eq!(calls.load(Ordering::SeqCst),0);
     client.stop();Ok(())
+}
+
+#[test]
+fn unavailable_optional_categories_do_not_create_or_repair_settings()->Result<()>{
+    let (_tmp,lib,config,_)=fixture()?;
+    std::fs::write(config.join("study-extensions.sqlite3"),b"bad extension catalog")?;
+    std::fs::write(config.join("network-routes.json"),b"bad private routes")?;
+    let calls=Arc::new(AtomicUsize::new(0));let approve=Arc::new(AtomicBool::new(false));
+    let mut c=Client::connect_with_agent_settings(opts(&lib),owner(&calls,&approve),config.clone(),false)?;
+    let rows=c.list_agent_settings_profiles()?;
+    assert_eq!(rows.profiles.len(),1);assert!(rows.profiles[0].network.is_none());
+    assert!(!rows.global_resources_available&&rows.global_resources.is_empty());
+    assert_eq!(std::fs::read(config.join("study-extensions.sqlite3"))?,b"bad extension catalog");
+    assert_eq!(std::fs::read(config.join("network-routes.json"))?,b"bad private routes");
+    c.stop();Ok(())
 }
