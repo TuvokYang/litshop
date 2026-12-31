@@ -3,7 +3,7 @@
 use crate::{roots::RootBinding, *};
 use litshop_core::Library;
 use prost::Message;
-use litshop_research::{study_project::{StudyProject, validate_disjoint}, research_archive::{ArchiveProgress, ArchiveReview, export_research_with_progress, review_research_guarded_with_progress, restore_research_with_progress}};
+use litshop_research::{study_project::{StudyProject, validate_disjoint}, research_archive::{ArchiveProgress, ArchiveReview, export_research_from_device, review_research_guarded_with_progress, restore_research_into_device}};
 use std::{path::Path, sync::{Arc, Mutex, atomic::{AtomicBool, Ordering}}, thread::JoinHandle};
 use uuid::Uuid;
 
@@ -42,18 +42,37 @@ impl Drop for Job {
     fn drop(&mut self){self.cancel.store(true,Ordering::Release);if let Some(w)=self.worker.take(){let _=w.join();}}
 }
 
+fn verify_history(root:&RootBinding)->anyhow::Result<()>{
+    root.verify()?;
+    for name in ["research-chats.sqlite3","research-chats.sqlite3-wal","research-chats.sqlite3-shm","research-chats.sqlite3-journal"]{root.verify_optional_plain_file(name)?;}
+    // Existing store implementations verify individual records and sidecars.
+    // Fence their top-level directory names too; no unchecked aliases.
+    for name in ["turn-transcripts-v1","turn-telemetry-v1","prompt-attachments"]{
+        let dir=root.path().join(name);
+        match std::fs::symlink_metadata(&dir){
+            Ok(_)=>{RootBinding::open(&dir)?.verify()?;}
+            Err(e) if e.kind()==std::io::ErrorKind::NotFound=>{},
+            Err(e)=>return Err(e.into()),
+        }
+    }
+    Ok(())
+}
 pub(crate) struct Owner {
     archive:RootBinding,
+    history:RootBinding,
     session:String,
     job:Option<Job>,
 }
 impl Owner {
-    pub(crate) fn new(base:&Path,library:&RootBinding,studies:&RootBinding)->anyhow::Result<Self>{
-        let archive=RootBinding::open(base)?;
+    pub(crate) fn new(base:&Path,history_root:&Path,library:&RootBinding,studies:&RootBinding)->anyhow::Result<Self>{
+        let archive=RootBinding::open(base)?;let history=RootBinding::open(history_root)?;
         validate_disjoint(archive.path(),library.path())?;
         validate_disjoint(archive.path(),studies.path())?;
-        archive.verify()?;
-        Ok(Self{archive,session:Uuid::new_v4().to_string(),job:None})
+        validate_disjoint(history.path(),archive.path())?;
+        validate_disjoint(history.path(),library.path())?;
+        validate_disjoint(history.path(),studies.path())?;
+        archive.verify()?;verify_history(&history)?;
+        Ok(Self{archive,history,session:Uuid::new_v4().to_string(),job:None})
     }
     pub(crate) fn session(&self)->&str{&self.session}
     pub(crate) fn start(&mut self,library:&RootBinding,studies:&RootBinding,req:StartResearchArchive)->Wire<ResearchArchiveStatus>{
@@ -75,7 +94,8 @@ impl Owner {
         self.archive.verify_optional_plain_file(&req.filename).map_err(|_|denied())?;
         library.verify_write().map_err(|_|denied())?;
         studies.verify().map_err(|_|denied())?;
-        let archive=self.archive.clone();let library=library.clone();let studies=studies.clone();
+        verify_history(&self.history).map_err(|_|denied())?;
+        let history=self.history.clone();let archive=self.archive.clone();let library=library.clone();let studies=studies.clone();
         let filename=req.filename.clone();
         let path=archive.path().join(&filename);
         let initial=ResearchArchiveStatus{job_id:Uuid::new_v4().to_string(),operation:req.operation,
@@ -84,7 +104,7 @@ impl Owner {
         let cancel=Arc::new(AtomicBool::new(false));
         let state=status.clone();let stop=cancel.clone();
         let worker=std::thread::Builder::new().name("research-archive".into()).spawn(move||{
-            let verify=||!stop.load(Ordering::Acquire)&&archive.verify().is_ok()&&library.verify_write().is_ok()&&studies.verify().is_ok();
+            let verify=||!stop.load(Ordering::Acquire)&&archive.verify().is_ok()&&library.verify_write().is_ok()&&studies.verify().is_ok()&&verify_history(&history).is_ok();
             let mut progress=|p:ArchiveProgress|{if let Ok(mut s)=state.lock(){s.phase=p.phase.into();s.files_done=p.files_done;s.bytes_done=p.bytes_done;s.files_total=p.files_total;s.bytes_total=p.bytes_total;}};
             let result=std::panic::catch_unwind(std::panic::AssertUnwindSafe(||->anyhow::Result<(Option<ResearchArchiveReview>,String,u64)>{
                 anyhow::ensure!(verify(),"Archive owner roots unavailable");
@@ -98,12 +118,12 @@ impl Owner {
                         let lib=Library::open_metadata_ready(library.path())?;
                         let p=StudyProject::open(&studies.path().join(&req.project_id),library.path())?;
                         anyhow::ensure!(p.snapshot()?.id.to_string()==req.project_id,"Study identity changed");
-                        let r=export_research_with_progress(&lib,&p,&path,&verify,&mut progress)?;
+                        let r=export_research_from_device(&lib,&p,&path,history.path(),&verify,&mut progress)?;
                         Ok((Some(wire_review(r)),String::new(),0))
                     }
                     ResearchArchiveOperation::Restore=>{
                         let mut lib=Library::open_metadata_ready(library.path())?;
-                        let p=restore_research_with_progress(&mut lib,&path,studies.path(),&req.reviewed_sha256,&verify,&mut progress)?;
+                        let p=restore_research_into_device(&mut lib,&path,studies.path(),&req.reviewed_sha256,history.path(),&verify,&mut progress)?;
                         Ok((None,p.snapshot()?.id.to_string(),litshop_research::research_archive::restore_warnings(&p)?.len() as u64))
                     }
                     _=>anyhow::bail!("Invalid archive operation"),

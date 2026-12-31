@@ -155,6 +155,18 @@ pub fn export_research(library:&Library,project:&StudyProject,destination:&Path,
     export_research_with_progress(library,project,destination,guard,&mut |_|{})
 }
 pub fn export_research_with_progress(library:&Library,project:&StudyProject,destination:&Path,guard:&dyn Fn()->bool,progress:&mut dyn FnMut(ArchiveProgress))->Result<ArchiveReview>{
+    export_research_inner(library,project,destination,None,guard,progress)
+}
+/// The host chooses and retains the explicit history root. The default GUI
+/// wrapper continues to resolve its own device configuration locally.
+pub fn export_research_from_device(library:&Library,project:&StudyProject,destination:&Path,history_base:&Path,guard:&dyn Fn()->bool,progress:&mut dyn FnMut(ArchiveProgress))->Result<ArchiveReview>{
+    let base=plain_dir(history_base)?;
+    crate::study_project::validate_disjoint(&base,library.root())?;
+    crate::study_project::validate_disjoint(&base,project.root())?;
+    crate::study_project::validate_disjoint(&base,project.workspace())?;
+    export_research_inner(library,project,destination,Some(&base),guard,progress)
+}
+fn export_research_inner(library:&Library,project:&StudyProject,destination:&Path,history_base:Option<&Path>,guard:&dyn Fn()->bool,progress:&mut dyn FnMut(ArchiveProgress))->Result<ArchiveReview>{
     ensure!(destination.extension().is_some_and(|e|e=="research"),".research suffix required");
     let parent=plain_dir(destination.parent().context("missing destination")?)?;
     ensure!(![project.root(),project.workspace(),library.root()].iter().any(|p|parent.starts_with(p)),"destination inside source data");
@@ -171,7 +183,7 @@ pub fn export_research_with_progress(library:&Library,project:&StudyProject,dest
         b.add(STATE,&mut crate::study_project::archive_metadata(&snapshot)?.as_slice(),MAX_MANIFEST)?;
         if let Some(store)=&scheduler{store.archive_sqlite(|file|b.add(SCHED,file,MAX_TOTAL))?;}
         let history=stage.path().join(HISTORY);
-        crate::archive_history::export_history(project,&history,guard)?;
+        match history_base{Some(base)=>crate::archive_history::export_history_from_device(project,&history,base,guard)?,None=>crate::archive_history::export_history(project,&history,guard)?}
         b.add(HISTORY,&mut File::open(&history)?,MAX_TOTAL)?;
         b.walk(&lease,None,true)?;
         let mut ids=referenced_ids(&snapshot);
@@ -290,6 +302,15 @@ pub fn restore_research(library:&mut Library,source:&Path,studies_base:&Path,exp
     restore_research_with_progress(library,source,studies_base,expected_sha256,guard,&mut |_|{})
 }
 pub fn restore_research_with_progress(library:&mut Library,source:&Path,studies_base:&Path,expected_sha256:&str,guard:&dyn Fn()->bool,progress:&mut dyn FnMut(ArchiveProgress))->Result<StudyProject>{
+    restore_research_inner(library,source,studies_base,expected_sha256,None,guard,progress)
+}
+pub fn restore_research_into_device(library:&mut Library,source:&Path,studies_base:&Path,expected_sha256:&str,history_base:&Path,guard:&dyn Fn()->bool,progress:&mut dyn FnMut(ArchiveProgress))->Result<StudyProject>{
+    let base=plain_dir(history_base)?;
+    crate::study_project::validate_disjoint(&base,library.root())?;
+    crate::study_project::validate_disjoint(studies_base,&base)?;
+    restore_research_inner(library,source,studies_base,expected_sha256,Some(&base),guard,progress)
+}
+fn restore_research_inner(library:&mut Library,source:&Path,studies_base:&Path,expected_sha256:&str,history_base:Option<&Path>,guard:&dyn Fn()->bool,progress:&mut dyn FnMut(ArchiveProgress))->Result<StudyProject>{
     let base=crate::study_project::archive_create_base(studies_base,library.root())?;
     let stage=tempfile::tempdir_in(&base)?;
     let extracted=stage.path().join("extracted");private_dir(&extracted)?;
@@ -321,7 +342,7 @@ pub fn restore_research_with_progress(library:&mut Library,source:&Path,studies_
     ensure!(result_ids.iter().all(|id|packages.contains_key(id)),"archived research result missing");
     let history=extracted.join(HISTORY);
     crate::archive_history::validate_history(&s.id,&history)?;
-    crate::archive_history::preflight_history(&s.id,&target,s.generation,&history,guard)?;
+    match history_base{Some(base)=>crate::archive_history::preflight_history_from_device(&s.id,&target,s.generation,&history,base,guard)?,None=>crate::archive_history::preflight_history(&s.id,&target,s.generation,&history,guard)?}
     let collection_plan=crate::archive_collections::prepare(library,&m.collections)?;
     let warnings=collection_plan.warnings().to_vec();
     current(guard)?;
@@ -338,19 +359,22 @@ pub fn restore_research_with_progress(library:&mut Library,source:&Path,studies_
     fs::rename(history,root.join(HISTORY))?;
     // Commit the retry receipt with the root itself. A process interruption
     // after the rename can never lose the only pointer to unfinished work.
-    write_history_pending(&root,&s,&m.items[HISTORY].sha256)?;
+    write_history_pending_bound(&root,&s,&m.items[HISTORY].sha256,history_base)?;
     for d in ["workspace",&m.project_id]{let p=if d=="workspace"{root.join(d)}else{root.clone()};sync_dir(&p)?;}
     current(guard)?;rename_new(&root,&target)?;sync_dir(&base)?;
     let result=StudyProject::open(&target,library.root())?;
-    retry_history(&result,guard)
+    retry_history_inner(&result,history_base,guard)
         .context("研究根已安全恢复。历史索引恢复未完成，可在研究菜单中恢复历史。")?;
     Ok(result)
 }
 #[derive(Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
-struct HistoryPending{version:u32,project_id:String,generation:u64,sha256:String}
-fn write_history_pending(root:&Path,state:&StudySnapshot,sha256:&str)->Result<()>{
-    let row=HistoryPending{version:1,project_id:state.id.clone(),generation:state.generation,sha256:sha256.to_owned()};
+struct HistoryPending{version:u32,project_id:String,generation:u64,sha256:String,#[serde(default)] device_root_sha256:Option<String>}
+#[cfg(test)]
+fn write_history_pending(root:&Path,state:&StudySnapshot,sha256:&str)->Result<()>{write_history_pending_bound(root,state,sha256,None)}
+fn history_base_digest(base:&Path)->String{format!("{:x}",Sha256::digest(base.as_os_str().as_encoded_bytes()))}
+fn write_history_pending_bound(root:&Path,state:&StudySnapshot,sha256:&str,history_base:Option<&Path>)->Result<()>{
+    let row=HistoryPending{version:1,project_id:state.id.clone(),generation:state.generation,sha256:sha256.to_owned(),device_root_sha256:history_base.map(history_base_digest)};
     let path=root.join(HISTORY_PENDING);
     let mut opts=fs::OpenOptions::new();opts.create_new(true).write(true);
     #[cfg(unix)]{use std::os::unix::fs::OpenOptionsExt;opts.mode(0o600);}
@@ -366,7 +390,15 @@ pub fn history_retry_pending_at(root:&Path)->bool{
 /// exclusive scheduler lease and shared project-generation fence throughout;
 /// immutable transcript/device-index insertions retain their own no-clobber
 /// and per-conversation presence checks.
-pub fn retry_history(project:&StudyProject,guard:&dyn Fn()->bool)->Result<()>{
+pub fn retry_history(project:&StudyProject,guard:&dyn Fn()->bool)->Result<()>{retry_history_inner(project,None,guard)}
+pub fn retry_history_into_device(project:&StudyProject,history_base:&Path,guard:&dyn Fn()->bool)->Result<()>{
+    let base=plain_dir(history_base)?;
+    crate::study_project::validate_disjoint(&base,project.root())?;
+    crate::study_project::validate_disjoint(&base,project.workspace())?;
+    crate::study_project::validate_disjoint(&base,project.bound_library())?;
+    retry_history_inner(project,Some(&base),guard)
+}
+fn retry_history_inner(project:&StudyProject,history_base:Option<&Path>,guard:&dyn Fn()->bool)->Result<()>{
     current(guard)?;let s=project.snapshot()?;let root=project.root();
     let marker=root.join(HISTORY_PENDING);
     let mut f=open_archive(&marker)?;
@@ -374,6 +406,12 @@ pub fn retry_history(project:&StudyProject,guard:&dyn Fn()->bool)->Result<()>{
     let mut bytes=Vec::new();(&mut f).take(8193).read_to_end(&mut bytes)?;
     ensure!(bytes.len()<=8192,"Invalid history retry receipt");
     let pending:HistoryPending=serde_json::from_slice(&bytes)?;
+    let resolved_default=if history_base.is_none()&&pending.device_root_sha256.is_some(){
+        let registry=litshop_plugins::agent_profiles::default_registry_path()?;
+        Some(plain_dir(registry.parent().context("History device root unavailable")?)?)
+    }else{None};
+    let history_base=history_base.or(resolved_default.as_deref());
+    ensure!(pending.device_root_sha256==history_base.map(history_base_digest),"History retry belongs to a different reviewed device");
     ensure!(pending.version==1&&pending.project_id==s.id&&pending.generation==s.generation
         &&pending.sha256.len()==64&&pending.sha256.bytes().all(|b|b.is_ascii_digit()||matches!(b,b'a'..=b'f')),
         "Research changed or history restoration receipt is invalid");
@@ -393,7 +431,7 @@ pub fn retry_history(project:&StudyProject,guard:&dyn Fn()->bool)->Result<()>{
             "History recovery file changed");
         file.as_file().sync_all()?;
         file.persist_noclobber(&staged).map_err(|e|e.error)?;
-        crate::archive_history::restore_history(project,&staged,guard)?;
+        match history_base {Some(base)=>crate::archive_history::restore_history_into_device(project,&staged,base,guard)?,None=>crate::archive_history::restore_history(project,&staged,guard)?}
         current(guard)?;
         ensure!(digest_copy(&mut open_archive(&history)?,&mut std::io::sink(),512*1024*1024,guard)?.sha256==pending.sha256,
             "History recovery file changed during restoration");

@@ -33,8 +33,13 @@ fn size_guard(path:&Path)->Result<()> {
     ensure!(m.is_file()&&!m.file_type().is_symlink()&&m.len()<=LIMIT,"Invalid research history file");Ok(())
 }
 pub fn export_history(project:&StudyProject,destination:&Path,guard:&dyn Fn()->bool)->Result<()>{
+    export_history_from_device(project,destination,&device()?,guard)
+}
+/// Trusted local host only; never a model or wire supplied path.
+pub fn export_history_from_device(project:&StudyProject,destination:&Path,base:&Path,guard:&dyn Fn()->bool)->Result<()>{
+    ensure!(base.is_absolute()&&guard(),"Unreviewed history root");
     project.revalidate()?;let p=binding(project)?;
-    export_from(&p,&device()?,destination,guard)?;
+    export_from(&p,base,destination,guard)?;
     project.revalidate()?;ensure!(binding(project)?==p,"Research changed during history export");Ok(())
 }
 fn export_from(p:&ChatProject,base:&Path,path:&Path,guard:&dyn Fn()->bool)->Result<()>{
@@ -221,9 +226,12 @@ pub(crate) fn enrich_coordinator_history(project:&StudyProject,page:&mut crate::
 /// no-clobber/idempotent, but not a distributed transaction.
 /// Preflight the exact prospective new root BEFORE publishing the research.
 pub fn preflight_history(project_id:&str,root:&Path,generation:u64,path:&Path,guard:&dyn Fn()->bool)->Result<()> {
-    ensure!(root.is_absolute()&&generation>0,"Invalid prospective research root");
+    preflight_history_from_device(project_id,root,generation,path,&device()?,guard)
+}
+pub fn preflight_history_from_device(project_id:&str,root:&Path,generation:u64,path:&Path,base:&Path,guard:&dyn Fn()->bool)->Result<()> {
+    ensure!(root.is_absolute()&&base.is_absolute()&&generation>0&&guard(),"Invalid prospective research root");
     let p=ChatProject{id:project_id.to_owned(),root:root.to_owned(),generation};
-    let data=load(project_id,path)?;preflight_into(&p,&device()?,&data,guard)
+    let data=load(project_id,path)?;preflight_into(&p,base,&data,guard)
 }
 fn preflight_into(p:&ChatProject,base:&Path,data:&Contents,guard:&dyn Fn()->bool)->Result<()>{
     ensure!(guard(),"History restore cancelled");
@@ -245,12 +253,23 @@ fn preflight_into(p:&ChatProject,base:&Path,data:&Contents,guard:&dyn Fn()->bool
     }Ok(())
 }
 pub fn restore_history(project:&StudyProject,path:&Path,guard:&dyn Fn()->bool)->Result<()> {
-    project.revalidate()?;let p=binding(project)?;let base=device()?;
+    let base=device()?;
+    restore_history_inner(project,path,&base,true,guard)
+}
+pub fn restore_history_into_device(project:&StudyProject,path:&Path,base:&Path,guard:&dyn Fn()->bool)->Result<()> {
+    // Explicitly bound host roots must exist. Never fall back to, create,
+    // or inspect the process's ambient user home in this mode.
+    ensure!(base.is_absolute()&&base.is_dir()&&guard(),"Reviewed history root unavailable");
+    restore_history_inner(project,path,base,false,guard)
+}
+fn restore_history_inner(project:&StudyProject,path:&Path,base:&Path,default_device:bool,guard:&dyn Fn()->bool)->Result<()> {
+    ensure!(guard(),"History restore cancelled");
+    project.revalidate()?;let p=binding(project)?;
     let data=load(&p.id,path)?;
     if data.chats.is_empty()&&data.turns.is_empty(){return Ok(())}
-    preflight_into(&p,&base,&data,guard)?;
-    if !base.try_exists()?{let _=ChatCatalog::device()?;}
-    restore_into(&p,&base,path,guard)?;
+    preflight_into(&p,base,&data,guard)?;
+    if !base.try_exists()?{ensure!(default_device,"Reviewed history root disappeared");let _=ChatCatalog::device()?;}
+    restore_into(&p,base,path,guard)?;
     project.revalidate()?;ensure!(binding(project)?==p,"Research changed during history restore");Ok(())
 }
 fn restore_into(p:&ChatProject,base:&Path,path:&Path,guard:&dyn Fn()->bool)->Result<()> {

@@ -151,10 +151,10 @@ impl ReadScope {
         Ok(self)
     }
     /// Explicit private local owner mode; never starts from an RPC path.
-    pub fn with_reviewed_research_archive_base(mut self,base:&Path)->Result<Self>{
+    pub fn with_reviewed_research_archive_base(mut self,base:&Path,history_root:&Path)->Result<Self>{
         ensure!(self.writer.is_none()&&self.agent_settings.is_none()&&self.inbound_mcp.is_none()&&self.research_archive.is_none(),"Archive operation requires a separate owner daemon");
         let studies=self.studies.as_ref().context("Reviewed research base required")?;
-        self.research_archive=Some(crate::research_archive_owner::Owner::new(base,&self.library,studies)?);
+        self.research_archive=Some(crate::research_archive_owner::Owner::new(base,history_root,&self.library,studies)?);
         Ok(self)
     }
     /// Separate native owner-only mode. Neither network clients nor an

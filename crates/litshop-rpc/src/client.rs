@@ -98,11 +98,11 @@ impl Client {
     }
     /// Explicit local owner directory for .research import/export, independent
     /// from the read-only task history archive.
-    pub fn connect_with_research_archive(options:SpawnOptions,base:PathBuf)->Result<Self>{
-        Self::connect_reviewed(options,Box::new(NoHost),None,None,Some(base))
+    pub fn connect_with_research_archive(options:SpawnOptions,base:PathBuf,history_root:PathBuf)->Result<Self>{
+        Self::connect_reviewed(options,Box::new(NoHost),None,None,Some((base,history_root)))
     }
-    fn connect_reviewed(options:SpawnOptions,host:Box<dyn HostBridge>,archive_base:Option<PathBuf>,settings:Option<(PathBuf,bool)>,research_archive:Option<PathBuf>)->Result<Self>{
-        ensure!(research_archive.as_ref().is_none_or(|p|p.is_absolute()&&options.research_base.is_some()&&!options.metadata_writes&&settings.is_none()),"Explicit local research archive owner roots required");
+    fn connect_reviewed(options:SpawnOptions,host:Box<dyn HostBridge>,archive_base:Option<PathBuf>,settings:Option<(PathBuf,bool)>,research_archive:Option<(PathBuf,PathBuf)>)->Result<Self>{
+        ensure!(research_archive.as_ref().is_none_or(|(p,h)|p.is_absolute()&&h.is_absolute()&&options.research_base.is_some()&&!options.metadata_writes&&settings.is_none()),"Explicit local research archive owner roots required");
         ensure!(archive_base.as_ref().is_none_or(|p|p.is_absolute()&&options.research_base.is_some()),"Explicit reviewed research and archive bases required");
         let declared=host.capabilities();
         ensure!(settings.as_ref().is_none_or(|(p,write)|p.is_absolute()&&declared.agent_settings_owner&&(!*write||declared.agent_role_review)),"Explicit reviewed native settings host required");
@@ -146,7 +146,7 @@ impl Client {
         if let Some(base)=archive_base.as_ref(){
             command.arg("--research-progress-archive-base").arg(base);
         }
-        if let Some(base)=research_archive.as_ref(){command.arg("--research-archive-base").arg(base);}
+        if let Some((base,history))=research_archive.as_ref(){command.arg("--research-archive-base").arg(base).arg("--research-history-root").arg(history);}
         if let Some((root,allow_role_writes))=&settings{
             command.arg("--agent-settings-root").arg(root);
             if *allow_role_writes{command.args(["--agent-role-writes","allow"]);}
