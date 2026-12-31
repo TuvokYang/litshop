@@ -22,6 +22,7 @@ mod native_independent_agent;
 mod native_research_owner;
 mod native_graph_control;
 mod native_resident_verification;
+mod native_resident_original;
 #[doc(hidden)] pub use independent_agent_runtime::serve_independent_agent_fixture;
 mod roots;
 mod server;

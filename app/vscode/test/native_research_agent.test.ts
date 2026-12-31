@@ -1,8 +1,10 @@
-import test from 'node:test';import assert from 'node:assert/strict';import path from 'node:path';import os from 'node:os';import {mkdtemp,mkdir,writeFile,readFile,rm} from 'node:fs/promises';import {randomUUID} from 'node:crypto';import {create} from '@bufbuild/protobuf';
+import test from 'node:test';import assert from 'node:assert/strict';import path from 'node:path';import os from 'node:os';import {mkdtemp,mkdir,writeFile,readFile,lstat,rm} from 'node:fs/promises';import {randomUUID} from 'node:crypto';import {create} from '@bufbuild/protobuf';
 import {NativeResearchAgentClient,canonicalNativeResearchLaunch,type NativeResearchSelection} from '../src/native_research_agent';
+import {captureNativeOriginalEditor,deriveOriginalUtf8Selection} from '../src/native_resident_selection';
+import {pathToFileURL} from 'node:url';
 import {residentActorScope} from '../src/native_resident_model';
 import {NativeResearchBridge} from '../src/native_research_bridge';
-import {NativeResearchWorkflowSchema,ResearchRole,NativeGraphProposalState,NativeResidentPhase,NativeResidentDoiProvider,NativeResidentClaimState,NativeResidentClaimGrade,ResearchEvidenceSelection} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
+import {NativeResearchWorkflowSchema,ResearchRole,NativeGraphProposalState,NativeResidentPhase,NativeResidentDoiProvider,NativeResidentClaimState,NativeResidentClaimGrade,NativeResidentOriginalKind,ResearchEvidenceSelection} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 import type {NativeResearchView} from '../../../ui/webview/src/native-research-contract';
 async function fixture(mode='normal'){
  const dir=await mkdtemp(path.join(os.tmpdir(),'litshop-native-research-')),library=path.join(dir,'library'),researchBase=path.join(dir,'research'),projectRoot=path.join(researchBase,'exact-study'),configRoot=path.join(dir,'litshop'),executable=path.join(dir,'litshopd');
@@ -51,7 +53,7 @@ const actual=process.env.LITSHOP_TEST_NATIVE_RESEARCH_DAEMON;
 const delay=(ms:number)=>new Promise(r=>setTimeout(r,ms));
 test('actual native research daemon runs main and manual ACP from VS Code exact owner transport',{skip:!actual,timeout:90000},async()=>{
  const env=(suffix:string)=>{const s=process.env['LITSHOP_TEST_NATIVE_RESEARCH_'+suffix];assert(s,'missing isolated Rust fixture field '+suffix);return s};
- const graphMode=process.env.LITSHOP_TEST_NATIVE_RESEARCH_GRAPH,residentMode=process.env.LITSHOP_TEST_NATIVE_RESEARCH_RESIDENT==='1';
+ const graphMode=process.env.LITSHOP_TEST_NATIVE_RESEARCH_GRAPH,residentMode=process.env.LITSHOP_TEST_NATIVE_RESEARCH_RESIDENT==='1',originalMode=process.env.LITSHOP_TEST_NATIVE_RESEARCH_ORIGINAL==='1';assert(!originalMode||residentMode);
  const library=env('LIBRARY'),researchBase=env('BASE'),projectRoot=env('ROOT'),configRoot=env('CONFIG'),project={id:env('PROJECT'),generation:BigInt(env('GENERATION'))},taskId=env('TASK'),taskRevision=BigInt(env('TASK_REVISION')),reclaim=process.env.LITSHOP_TEST_NATIVE_RESEARCH_RECLAIM==='1';
  const launch=await canonicalNativeResearchLaunch({executable:actual!,library,researchBase},projectRoot,configRoot);
  let c:NativeResearchAgentClient|undefined,read:ApplicationClient|undefined;
@@ -62,7 +64,7 @@ test('actual native research daemon runs main and manual ACP from VS Code exact 
   const projects=await read.studies();const selected=projects.projects.find(p=>p.id===project.id&&p.generation===project.generation);assert(selected,'exact fixture project');
   let allowed=false,launches=0,graphAllowed=false,graphReviews=0,residentAllowed=false,residentReviews=0;
   c=await NativeResearchAgentClient.connect(launch,researchBase,project,{
-   confirmResident:async r=>{residentReviews++;assert(r.request?.action.case!==undefined);return residentAllowed},
+   nativeOriginalEditor:originalMode,confirmResident:async r=>{residentReviews++;assert(r.request?.action.case!==undefined);return residentAllowed},
    confirmGraph:async r=>{graphReviews++;assert(r.request?.action.case!==undefined);return graphAllowed},
    confirmLaunch:async r=>{launches++;assert.equal(r.launch?.workspace,projectRoot);assert.equal(r.launch?.workingDirectory,undefined);assert.equal(r.launch?.osContained,false);return allowed},chooseWorkflow:async()=>create(NativeResearchWorkflowSchema,{delegate:reclaim||graphMode==='2'||residentMode}),
    readMainHistory:async status=>{
@@ -80,7 +82,31 @@ test('actual native research daemon runs main and manual ACP from VS Code exact 
    let view=await waitResident(v=>v.taskChoices.some(t=>t.title==='Verify evidence'&&t.canLaunch));const makeLaunch=(v:typeof view)=>{const t=v.taskChoices.find(t=>t.title==='Verify evidence'&&t.canLaunch);assert(t&&v.coordinatorEpoch&&v.eligibleReferences.some(r=>r.referenceId===reference&&r.unitId===unit&&r.unitRevision===unitRevision));return {case:'launch' as const,value:{selection:{taskId:t.taskId,expectedTaskRevision:t.taskRevision,referenceIds:[reference],coordinatorEpoch:v.coordinatorEpoch},allowProfileAuth:false}}};
    const first=makeLaunch(view);await assert.rejects(c.residentControl(view,first));assert.equal(residentReviews,1);await assert.rejects(c.residentControl(view,first));residentAllowed=true;view=await c.residentView();const launched=await c.residentControl(view,makeLaunch(view));assert(launched.outcome.case==='launched');
    view=await waitResident(v=>v.live?.phase===NativeResidentPhase.NEEDS_SOURCE_REVIEW);const actorScope=residentActorScope(view);assert(actorScope);
-   const exactSource={unitId:unit,unitRevision,attachmentId:source('ATTACHMENT'),attachmentVersion:BigInt(source('ATTACHMENT_VERSION')),attachmentSha256:source('ATTACHMENT_SHA256'),locator:{case:'plaintext' as const,value:{byteOffset:0n,byteLength:Buffer.byteLength(quote,'utf8')}}};
+   let exactSource:ReturnType<typeof deriveOriginalUtf8Selection>['source']={unitId:unit,unitRevision,attachmentId:source('ATTACHMENT'),attachmentVersion:BigInt(source('ATTACHMENT_VERSION')),attachmentSha256:source('ATTACHMENT_SHA256'),locator:{case:'plaintext',value:{byteOffset:0n,byteLength:Buffer.byteLength(quote,'utf8')}}};
+   let displayFile:string|undefined;
+   if(originalMode){
+    assert(c.canOpenOriginalSource&&!read.capabilities.nativeResidentOriginalSelection);
+    const prior=await c.residentOriginalList(view,reference),list=await c.residentOriginalList(view,reference);assert.notEqual(prior.listId,list.listId);
+    const attachment=list.choices.find(x=>x.attachmentId===source('ATTACHMENT'));assert(attachment&&list.unitId===unit&&list.unitRevision===unitRevision);
+    const kind=source('ORIGINAL_KIND');assert(kind==='plaintext'||kind==='markdown');assert.equal(attachment.kind,kind==='markdown'?NativeResidentOriginalKind.MARKDOWN:NativeResidentOriginalKind.PLAINTEXT);
+    assert.equal(attachment.attachmentVersion,BigInt(source('ATTACHMENT_VERSION')));assert.equal(attachment.attachmentSha256,source('ATTACHMENT_SHA256'));assert.equal(attachment.byteLength,BigInt(source('ORIGINAL_BYTE_LENGTH')));
+    await assert.rejects(c.residentOriginalOpen(prior,prior.choices[0].selectionId));
+    const copy=await c.residentOriginalOpen(list,attachment.selectionId);assert(copy.choice&&copy.source);displayFile=copy.displayFile;
+    await assert.rejects(c.residentOriginalOpen(list,attachment.selectionId));
+    const file=await lstat(displayFile),bytes=await readFile(displayFile);assert(file.isFile()&&!file.isSymbolicLink()&&(file.mode&0o222)===0&&BigInt(bytes.length)===attachment.byteLength);
+    assert(displayFile.startsWith(configRoot+path.sep)&&!displayFile.startsWith(library+path.sep));const bom=Number(source('UTF8_BOM_BYTES'));assert((bom===0||bom===3)&&copy.utf8BomBytes===bom);
+    const byteOffset=Number(source('SOURCE_BYTE_OFFSET'));assert(Number.isSafeInteger(byteOffset)&&byteOffset>=bom&&byteOffset+Buffer.byteLength(quote)<=bytes.length);
+    const utf8=new TextDecoder('utf-8',{fatal:true}),rawPrefix=new TextDecoder('utf-8',{fatal:true,ignoreBOM:true}).decode(bytes.subarray(bom,byteOffset)),text=utf8.decode(bytes);
+    const start=rawPrefix.length,end=start+quote.length;assert.equal(text.slice(start,end),quote);
+    // Controlled document facade over bytes read from the real daemon COPY.
+    // Native TextEditor conversion is exercised, not a claim of physical VS Code.
+    const starts=[0];for(const m of text.matchAll(/\r\n|\n|\r/g))starts.push(m.index!+m[0].length);
+    const positionAt=(offset:number)=>{let line=0;while(line+1<starts.length&&starts[line+1]<=offset)line++;return {line,character:offset-starts[line]}};
+    const uri=pathToFileURL(displayFile).href;
+    const editor={document:{uri:{scheme:'file',authority:'',toString:()=>uri},isClosed:false,isDirty:false,version:1,lineCount:starts.length,getText:()=>text,lineAt:()=>({range:{end:positionAt(text.length)}}),offsetAt:(p:{line:number;character:number})=>starts[p.line]+p.character},selections:[{start:positionAt(start),end:positionAt(end)}]} as unknown as Parameters<typeof captureNativeOriginalEditor>[1];
+    const derived=captureNativeOriginalEditor({displayUri:uri,documentVersion:1,referenceId:copy.source.referenceId,unitId:copy.unitId,unitRevision:copy.unitRevision,attachmentId:copy.choice.attachmentId,attachmentVersion:copy.choice.attachmentVersion,originalSha256:copy.choice.attachmentSha256,originalByteLength:Number(copy.choice.byteLength),utf8BomBytes:bom,mediaType:kind==='markdown'?'text/markdown':'text/plain'},editor);
+    assert.equal(derived.referenceId,reference);assert.equal(derived.selectedQuote,quote);assert(derived.source.locator?.case==='plaintext'&&derived.source.locator.value?.byteOffset===BigInt(byteOffset)&&derived.source.locator.value.byteLength===Buffer.byteLength(quote));exactSource=derived.source;
+   }
    // Pending claims cannot be dispatched until source policy is reviewed;
    // cancellation is a distinct reviewed action on the exact journal row.
    const pending=await c.residentControl(view,{case:'queueClaim',value:{scope:actorScope,referenceId:reference,source:exactSource,selectedQuote:quote,claim:'Pending cancelled claim'}});
@@ -105,6 +131,7 @@ test('actual native research daemon runs main and manual ACP from VS Code exact 
    }finally{await read.releaseResearchProgress(h)}
    await assert.rejects(read.readResearchEvidence(h,ResearchEvidenceSelection.CLAIMS));
    assert(view.live?.actor&&view.live.attemptId);const stop=await c.residentControl(view,{case:'stop',value:{taskId:view.live.taskId,expectedTaskRevision:view.live.taskRevision,attemptId:view.live.attemptId,actor:view.live.actor}});assert(stop.outcome.case==='stopAccepted');await waitResident(v=>v.live?.phase===NativeResidentPhase.STOPPED);
+   if(displayFile)await assert.rejects(lstat(displayFile),{code:'ENOENT'});
    await wait(s=>s.state.canClose);await c.control('close');await wait(s=>s.state.workerReaped);await c.dispose();await c.whenExited();return;
   }
   if(graphMode==='2'){
@@ -174,4 +201,19 @@ test('native resident forged DOI disclosure with valid recomputed digest never r
  try{let reviews=0;c=await NativeResearchAgentClient.connect(f.launch,f.researchBase,f.project,{confirmResident:async()=>{reviews++;return true},confirmLaunch:async()=>true,chooseWorkflow:async()=>create(NativeResearchWorkflowSchema,{}),readMainHistory:async()=>({messages:[]})});c.select(main);const v=await c.residentView(),scope=residentActorScope(v);assert(scope);
   await assert.rejects(c.residentControl(v,{case:'doiSource',value:{scope,provider:NativeResidentDoiProvider.CROSSREF}}));assert.equal(reviews,0);assert(c.isClosed);
  }finally{await c?.dispose();await rm(f.dir,{recursive:true,force:true})}
+});
+
+test('actual framed native original list/open has one-use aliases, exact copy receipt and no forged path',{skip:process.platform==='win32'},async()=>{
+ for(const mode of ['resident-original','resident-original-forged']){
+  const f=await fixture(mode);let c:NativeResearchAgentClient|undefined;
+  try{c=await NativeResearchAgentClient.connect(f.launch,f.researchBase,f.project,{nativeOriginalEditor:true,confirmResident:async()=>true,confirmLaunch:async()=>true,chooseWorkflow:async()=>create(NativeResearchWorkflowSchema,{}),readMainHistory:async()=>({messages:[]})});c.select(main);assert(c.canOpenOriginalSource);
+   const v=await c.residentView(),ref=v.live!.references[0];assert(ref.manifestSha256);await assert.rejects(c.residentOriginalList(v,randomUUID()));
+   const old=await c.residentOriginalList(v,ref.referenceId),fresh=await c.residentOriginalList(v,ref.referenceId);await assert.rejects(c.residentOriginalOpen(old,old.choices[0].selectionId));
+   if(mode.endsWith('forged')){await assert.rejects(c.residentOriginalOpen(fresh,fresh.choices[0].selectionId));continue}
+   const copy=await c.residentOriginalOpen(fresh,fresh.choices[0].selectionId);assert(copy.choice&&copy.source);await assert.rejects(c.residentOriginalOpen(fresh,fresh.choices[0].selectionId));
+   const text=await readFile(copy.displayFile,'utf8'),selection='重复 evidence',start=text.lastIndexOf(selection),uri=pathToFileURL(copy.displayFile).href;
+   const exact=deriveOriginalUtf8Selection({displayUri:uri,documentVersion:1,referenceId:copy.source.referenceId,unitId:copy.unitId,unitRevision:copy.unitRevision,attachmentId:copy.choice.attachmentId,attachmentVersion:copy.choice.attachmentVersion,originalSha256:copy.choice.attachmentSha256,originalByteLength:Number(copy.choice.byteLength),utf8BomBytes:0,mediaType:'text/markdown'},{uri,version:1,dirty:false,closed:false,text,ranges:[{startUtf16:start,endUtf16:start+selection.length}]});
+   assert.equal(exact.selectedQuote,selection);assert(exact.source.locator?.case==='plaintext'&&exact.source.locator.value.byteOffset===BigInt(Buffer.byteLength(text.slice(0,start))));c.select(historical);assert(!c.canOpenOriginalSource);await assert.rejects(c.residentOriginalList(v,ref.referenceId));
+  }finally{await c?.dispose();await rm(f.dir,{recursive:true,force:true})}
+ }
 });

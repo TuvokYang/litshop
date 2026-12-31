@@ -2,7 +2,7 @@
 // then verify one exact daemon reverse review. The shared WebView sees only
 // a single affordance, never the owner protocol.
 import * as vscode from 'vscode';
-import {NativeResidentPhase as P,NativeResidentDoiProvider as D,NativeResidentClaimState as S,NativeResidentClaimGrade as G,type NativeResidentView,type ReviewNativeResidentAction,type NativeResidentReference,type NativeResidentControlResult} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
+import {NativeResidentPhase as P,NativeResidentDoiProvider as D,NativeResidentClaimState as S,NativeResidentClaimGrade as G,type NativeResidentView,type ReviewNativeResidentAction,type NativeResidentReference,type NativeResidentControlResult,type NativeResidentOriginalDisplay} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 import type {NativeResearchAgentClient} from './native_research_agent';
 import {residentActorScope,type ResidentAction} from './native_resident_model';
 const local=(zh:boolean)=>(a:string,b:string)=>zh?a:b;
@@ -31,16 +31,17 @@ export async function confirmNativeResident(review:Readonly<ReviewNativeResident
  }else return false;
  const choice=await vscode.window.showWarningMessage(title,{modal:true,detail},accept);return alive()&&choice===accept;
 }
-export async function showNativeResidentConfiguration(client:NativeResearchAgentClient,zh:boolean,alive:()=>boolean){
+export async function showNativeResidentConfiguration(client:NativeResearchAgentClient,zh:boolean,alive:()=>boolean,openOriginal?:(display:NativeResidentOriginalDisplay)=>Promise<void>){
  const t=local(zh);if(!alive()||!client.canControlResident)return;let view=await client.residentView();if(!alive())return;const l=view.live,witness=residentActorScope(view);
  const actions:{label:string;description?:string;key:string}[]=[{label:t('状态','Status'),description:l?phase(l.phase,zh):t('未启动','Not started'),key:'status'}];
  if(view.schedulerAvailable){if(view.taskChoices.some(x=>x.canLaunch))actions.push({label:t('启动','Start'),key:'launch'});if(view.taskChoices.some(x=>x.canRenew))actions.push({label:t('更新文献范围','Renew reference scope'),key:'renew'});
  if(witness&&l?.phase===P.NEEDS_SOURCE_REVIEW&&!l.localOnly&&l.doiProvider===D.UNSPECIFIED)actions.push({label:t('审核 DOI 来源','Review DOI source'),key:'doi'});
  if(witness&&l&&!l.localOnly&&l.doiProvider===D.UNSPECIFIED)actions.push({label:t('仅本地题录','Local bibliography only'),key:'local'});
  if(l?.attemptId&&![P.STOPPED,P.STOPPING,P.STARTUP_FAILED].includes(l.phase))actions.push({label:t('停止并撤销来源','Stop and revoke source'),key:'stop'});}
+ if(openOriginal&&client.canOpenOriginalSource&&witness&&l?.references.length)actions.push({label:t('打开审核原文','Open reviewed original'),key:'original'});
  actions.push({label:t('主张核验记录','Claim assessment history'),key:'claims'});
  const selected=await vscode.window.showQuickPick(actions,{title:t('常驻验证器','Resident verifier')});if(!selected||!alive())return;let action:ResidentAction|undefined;
- if(selected.key==='status'){void vscode.window.showInformationMessage(l?.title??t('常驻验证器','Resident verifier'),{modal:true,detail:[l?phase(l.phase,zh):t('未启动','Not started'),...(l?[l.localOnly?t('本地题录','Local bibliography'):provider(l.doiProvider)||t('尚未授权来源','Source not authorized'),t('已审核文献：','Reviewed references: ')+l.references.length,...l.references.map(refLabel)]:[]),t('当前 VS Code 无精确原文选区接口；请在原生文献阅读器提交主张。','Exact original selection is not available in VS Code; submit claims in the native literature reader.')].join('\n')});return}
+ if(selected.key==='status'){void vscode.window.showInformationMessage(l?.title??t('常驻验证器','Resident verifier'),{modal:true,detail:[l?phase(l.phase,zh):t('未启动','Not started'),...(l?[l.localOnly?t('本地题录','Local bibliography'):provider(l.doiProvider)||t('尚未授权来源','Source not authorized'),t('已审核文献：','Reviewed references: ')+l.references.length,...l.references.map(refLabel)]:[]),client.canOpenOriginalSource?t('可选择已审核 UTF-8 文本或 Markdown 原文；PDF 仍使用原生文献阅读器。','Reviewed UTF-8 text or Markdown originals are available; use the native literature reader for PDF.'):t('当前 VS Code 无精确原文选区接口；请在原生文献阅读器提交主张。','Exact original selection is not available in VS Code; submit claims in the native literature reader.')].join('\n')});return}
  if(selected.key==='launch'||selected.key==='renew'){
   const launch=selected.key==='launch',choices=view.taskChoices.filter(x=>launch?x.canLaunch:x.canRenew);
   const task=await vscode.window.showQuickPick(choices.map(x=>({label:x.title,description:x.profileName,task:x})),{title:t('选择验证任务','Choose verifier task')});if(!task||!alive()||!view.coordinatorEpoch)return;
@@ -62,10 +63,20 @@ export async function showNativeResidentConfiguration(client:NativeResearchAgent
   const p=await vscode.window.showQuickPick([{label:'Crossref',value:D.CROSSREF},{label:'DataCite',value:D.DATACITE}],{title:t('选择 DOI 权威来源','Choose DOI metadata source')});if(!p||!alive())return;action={case:'doiSource',value:{scope:witness,provider:p.value}};
  }else if(selected.key==='local'&&witness)action={case:'localOnly',value:witness};
  else if(selected.key==='stop'&&l)action={case:'stop',value:{taskId:l.taskId,expectedTaskRevision:l.taskRevision,attemptId:l.attemptId,actor:l.actor}};
+ else if(selected.key==='original'&&openOriginal&&witness&&l&&client.canOpenOriginalSource){
+  const ref=await vscode.window.showQuickPick(l.references.map(r=>({label:r.title,description:'v'+r.unitRevision,reference:r})),{title:t('选择已审核文献','Select reviewed reference')});if(!ref||!alive())return;
+  let offset=0;for(let page=0;page<256&&alive();page++){
+   const list=await client.residentOriginalList(view,ref.reference.referenceId,offset);if(!list.choices.length){void vscode.window.showInformationMessage(t('此文献没有可用的 UTF-8 原文附件。','No eligible UTF-8 original attachment.'));return}
+   const options=[...list.choices.map(c=>({label:c.displayName,description:'v'+c.attachmentVersion,source:c})),...(list.nextOffset!==undefined?[{label:t('下一页','Next page'),description:undefined,source:undefined}]:[])];
+   const chosen=await vscode.window.showQuickPick(options,{title:t('选择原始文本或 Markdown','Choose original text or Markdown')});if(!chosen||!alive())return;
+   if(!chosen.source){if(list.nextOffset===undefined)return;offset=list.nextOffset;continue}
+   const display=await client.residentOriginalOpen(list,chosen.source.selectionId);if(alive())await openOriginal(display);return;
+  }return;
+ }
  else if(selected.key==='claims'){
   for(let page=0;page<32&&alive();page++){
    const rows=view.claims.map(c=>({label:state(c.state,zh)+' · '+(view.live?.references.find(r=>r.referenceId===c.referenceId)?.title??view.eligibleReferences.find(r=>r.referenceId===c.referenceId)?.title??t('历史文献','Historical reference')),description:c.state===S.ASSESSED?grade(c.grade,zh):undefined,claim:c}));
-   if(!rows.length){void vscode.window.showInformationMessage(t('暂无主张核验记录。VS Code 暂不支持提交精确原文选区。','No claim records. Exact original selection submission is unavailable in VS Code.'));return}
+   if(!rows.length){void vscode.window.showInformationMessage(client.canOpenOriginalSource?t('暂无主张核验记录。','No claim records.'):t('暂无主张核验记录。VS Code 暂不支持提交精确原文选区。','No claim records. Exact original selection submission is unavailable in VS Code.'));return}
    const row=await vscode.window.showQuickPick([...rows,...(view.nextClaimAfter?[{label:t('下一页','Next page'),claim:undefined}]:[])],{title:t('主张核验记录','Claim assessment history')});if(!row||!alive())return;
    if(!row.claim){view=await client.residentView(view.nextClaimAfter);continue}
    const c=row.claim,scope=residentActorScope(view),canCancel=view.schedulerAvailable&&scope?.actor&&c.state===S.PENDING&&c.approvalActor?.sessionEpoch===scope.actor.sessionEpoch&&c.approvalActor?.attemptId===scope.actor.attemptId&&c.approvalActor?.taskId===scope.actor.taskId;

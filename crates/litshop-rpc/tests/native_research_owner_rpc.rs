@@ -58,7 +58,7 @@ fn native_research_owner_one_writer_review_main_and_manual_actual_actors()->Resu
 #[test]
 fn research_owner_startup_or_claim_alone_does_not_open_writer()->Result<()>{
     let f=fixture()?;for (startup,claim) in [(false,true),(true,false)]{let mut command=Command::new(daemon());command.arg("--library").arg(&f.library);if startup{command.arg("--native-research-root").arg(&f.root).arg("--native-research-config-root").arg(&f.config).arg("--native-research-project-id").arg(&f.project_id).arg("--native-research-project-generation").arg(f.generation.to_string());}let mut child=command.env_clear().env("XDG_CONFIG_HOME",f.config.parent().unwrap()).stdin(Stdio::piped()).stdout(Stdio::piped()).stderr(Stdio::null()).spawn()?;let mut input=child.stdin.take().unwrap();let mut output=child.stdout.take().unwrap();let mut exchange=|id,method|->Result<Reply>{write_frame(&mut input,&Frame{direction:Some(Direction::ApplicationRequest(ApplicationRequest{request_id:id,method:Some(method)}))})?;let frame=read_frame(&mut output)?.context("missing response")?;let Some(Direction::ApplicationResponse(r))=frame.direction else{panic!("Unexpected reverse review")};assert_eq!(r.request_id,id);r.result.context("Missing RPC result")};
-        let Reply::Capabilities(v)=exchange(1,Method::Initialize(Initialize{protocol_version:1,client_name:"forged native research claim".into(),host:Some(HostCapabilities{native_research_review:claim,native_graph_review:true,native_resident_review:true,..Default::default()})}))? else{panic!("Capabilities missing")};assert!(!v.native_research_owner&&!v.native_graph_control&&!v.native_resident_verification&&v.native_research_session.is_empty());assert!(StudyStore::open(&f.root.join("schedule")).is_ok());for (id,method) in [(2,Method::NativeResearchProfiles(NativeResearchProfilesRequest{scope:None})),(3,Method::NativeResearchStatus(NativeResearchStatusRequest{scope:None})),(4,Method::NativeResearchHistory(NativeResearchHistoryRequest::default())),(5,Method::NativeResearchControl(NativeResearchControlRequest::default()))]{assert!(matches!(exchange(id,method)?,Reply::Error(e) if e.code==-32150),"Native capability gate must deny before parsing or reverse review");}for (id,method) in [(6,Method::NativeGraphView(NativeGraphViewRequest::default())),(7,Method::NativeGraphControl(NativeGraphControlRequest::default()))]{assert!(matches!(exchange(id,method)?,Reply::Error(e) if e.code==-32160));}for (id,method) in [(8,Method::NativeResidentView(NativeResidentViewRequest::default())),(9,Method::NativeResidentControl(NativeResidentControlRequest::default()))]{assert!(matches!(exchange(id,method)?,Reply::Error(e) if e.code==-32164));}drop(exchange);drop(input);assert!(child.wait()?.success());}
+        let Reply::Capabilities(v)=exchange(1,Method::Initialize(Initialize{protocol_version:1,client_name:"forged native research claim".into(),host:Some(HostCapabilities{native_research_review:claim,native_graph_review:true,native_resident_review:true,native_resident_original_editor:true,..Default::default()})}))? else{panic!("Capabilities missing")};assert!(!v.native_research_owner&&!v.native_graph_control&&!v.native_resident_verification&&!v.native_resident_original_selection&&v.native_research_session.is_empty());assert!(StudyStore::open(&f.root.join("schedule")).is_ok());for (id,method) in [(2,Method::NativeResearchProfiles(NativeResearchProfilesRequest{scope:None})),(3,Method::NativeResearchStatus(NativeResearchStatusRequest{scope:None})),(4,Method::NativeResearchHistory(NativeResearchHistoryRequest::default())),(5,Method::NativeResearchControl(NativeResearchControlRequest::default()))]{assert!(matches!(exchange(id,method)?,Reply::Error(e) if e.code==-32150),"Native capability gate must deny before parsing or reverse review");}for (id,method) in [(6,Method::NativeGraphView(NativeGraphViewRequest::default())),(7,Method::NativeGraphControl(NativeGraphControlRequest::default()))]{assert!(matches!(exchange(id,method)?,Reply::Error(e) if e.code==-32160));}for (id,method) in [(8,Method::NativeResidentView(NativeResidentViewRequest::default())),(9,Method::NativeResidentControl(NativeResidentControlRequest::default())),(10,Method::NativeResidentOriginalList(NativeResidentOriginalListRequest::default())),(11,Method::NativeResidentOriginalOpen(NativeResidentOriginalOpenRequest::default()))]{assert!(matches!(exchange(id,method)?,Reply::Error(e) if e.code==-32164));}drop(exchange);drop(input);assert!(child.wait()?.success());}
     Ok(())
 }
 
@@ -199,7 +199,7 @@ fn native_research_vscode_cross_language()->Result<()>{
             .env("LITSHOP_TEST_NATIVE_RESEARCH_BASE",f.root.parent().unwrap()).env("LITSHOP_TEST_NATIVE_RESEARCH_ROOT",&f.root)
             .env("LITSHOP_TEST_NATIVE_RESEARCH_CONFIG",&f.config).env("LITSHOP_TEST_NATIVE_RESEARCH_PROJECT",&f.project_id)
             .env("LITSHOP_TEST_NATIVE_RESEARCH_GENERATION",f.generation.to_string()).env("LITSHOP_TEST_NATIVE_RESEARCH_TASK",&f.task_id)
-            .env("LITSHOP_TEST_NATIVE_RESEARCH_TASK_REVISION",f.task_revision.to_string()).env("LITSHOP_TEST_NATIVE_RESEARCH_RECLAIM",if reclaim{"1"}else{"0"}).env("LITSHOP_TEST_NATIVE_RESEARCH_GRAPH",graph.to_string()).env("LITSHOP_TEST_NATIVE_RESEARCH_RESIDENT","0").status()?;
+            .env("LITSHOP_TEST_NATIVE_RESEARCH_TASK_REVISION",f.task_revision.to_string()).env("LITSHOP_TEST_NATIVE_RESEARCH_RECLAIM",if reclaim{"1"}else{"0"}).env("LITSHOP_TEST_NATIVE_RESEARCH_GRAPH",graph.to_string()).env("LITSHOP_TEST_NATIVE_RESEARCH_RESIDENT","0").env("LITSHOP_TEST_NATIVE_RESEARCH_ORIGINAL","0").status()?;
         assert!(status.success(),"Actual VS Code native Research client fixture failed");
         let store=StudyStore::open(&f.root.join("schedule"))?;
         if graph==1{let project=StudyProject::open(&f.root,&f.library)?;let p=project.snapshot()?;let scope=store.graph_control_scope(&project,&p)?.context("Expected actual revoked GraphControl receipt")?;assert!(scope.policy.is_none()&&!store.graph_control_scope_active(&project,&p)?);}
@@ -211,7 +211,14 @@ fn native_research_vscode_cross_language()->Result<()>{
     }
     // Actual resident verification transport through the same compiled
     // native TypeScript client and exact protobuf daemon, not a framed mock.
-    let (f,source,quote,reference)=resident_fixture()?;
+    // Mode 5 directly submits the retained plaintext range. Mode 6 first
+    // opens the actual owner-issued disposable Markdown source, then submits
+    // the exact editor-style selection proof at a nonzero UTF-8 offset.
+    for original_mode in [false,true]{
+    let (f,source,quote,reference)=resident_fixture_with_original_markdown(original_mode)?;
+    let Some(native_resident_claim_source::Locator::Plaintext(locator))=source.locator.as_ref()else{panic!("Exact fixture plaintext locator")};
+    let manifest=litshop_core::LibraryReader::open(&f.library)?.load(&source.unit_id)?;
+    let attachment=manifest.attachments.iter().find(|a|a.id==source.attachment_id).context("Exact retained fixture attachment")?;
     let status=Command::new("node").arg("--test").arg("--test-name-pattern=actual native research daemon").arg(&entry)
         .env("LITSHOP_TEST_NATIVE_RESEARCH_DAEMON",daemon()).env("LITSHOP_TEST_NATIVE_RESEARCH_LIBRARY",&f.library)
         .env("LITSHOP_TEST_NATIVE_RESEARCH_BASE",f.root.parent().unwrap()).env("LITSHOP_TEST_NATIVE_RESEARCH_ROOT",&f.root)
@@ -219,6 +226,11 @@ fn native_research_vscode_cross_language()->Result<()>{
         .env("LITSHOP_TEST_NATIVE_RESEARCH_GENERATION",f.generation.to_string()).env("LITSHOP_TEST_NATIVE_RESEARCH_TASK",&f.task_id)
         .env("LITSHOP_TEST_NATIVE_RESEARCH_TASK_REVISION",f.task_revision.to_string()).env("LITSHOP_TEST_NATIVE_RESEARCH_RECLAIM","0")
         .env("LITSHOP_TEST_NATIVE_RESEARCH_GRAPH","0").env("LITSHOP_TEST_NATIVE_RESEARCH_RESIDENT","1")
+        .env("LITSHOP_TEST_NATIVE_RESEARCH_ORIGINAL",if original_mode{"1"}else{"0"})
+        .env("LITSHOP_TEST_NATIVE_RESIDENT_SOURCE_BYTE_OFFSET",locator.byte_offset.to_string())
+        .env("LITSHOP_TEST_NATIVE_RESIDENT_UTF8_BOM_BYTES",if original_mode{"3"}else{"0"})
+        .env("LITSHOP_TEST_NATIVE_RESIDENT_ORIGINAL_BYTE_LENGTH",attachment.size.to_string())
+        .env("LITSHOP_TEST_NATIVE_RESIDENT_ORIGINAL_KIND",if original_mode{"markdown"}else{"plaintext"})
         .env("LITSHOP_TEST_NATIVE_RESIDENT_REFERENCE",&reference).env("LITSHOP_TEST_NATIVE_RESIDENT_UNIT",&source.unit_id)
         .env("LITSHOP_TEST_NATIVE_RESIDENT_UNIT_REVISION",source.unit_revision.to_string()).env("LITSHOP_TEST_NATIVE_RESIDENT_ATTACHMENT",&source.attachment_id)
         .env("LITSHOP_TEST_NATIVE_RESIDENT_ATTACHMENT_VERSION",source.attachment_version.to_string()).env("LITSHOP_TEST_NATIVE_RESIDENT_ATTACHMENT_SHA256",&source.attachment_sha256)
@@ -231,8 +243,17 @@ fn native_research_vscode_cross_language()->Result<()>{
     assert_eq!(board.tasks.iter().filter(|t|t.title=="Verify evidence").count(),1);assert!(board.tasks.iter().any(|t|t.id==resident.task_id&&t.title=="Verify evidence"));
     let project=StudyProject::open(&f.root,&f.library)?;let runner=litshop_research::study_runner::StudyRunner::new(store,2)?;
     let records=runner.native_claim_history(&project,0,16)?;
-    assert!(records.iter().any(|r|r.request.reference_id==reference&&r.request.claim=="Measurement reported was 42."&&r.grade()==litshop_research::claim_assessment::ClaimGrade::Supported&&r.request.approval_actor.task_id==resident.task_id),"Actual Node claim receipt missing");
+    let assessed=records.iter().find(|r|r.request.reference_id==reference&&r.request.claim=="Measurement reported was 42."&&r.grade()==litshop_research::claim_assessment::ClaimGrade::Supported&&r.request.approval_actor.task_id==resident.task_id).context("Actual Node supported claim receipt missing")?;
+    let litshop_research::claim_assessment::ClaimSource::Plaintext{selection}= &assessed.request.source else{panic!("Actual claim must retain plaintext source locator")};
+    assert_eq!(selection.offset,locator.byte_offset);
+    assert_eq!(selection.length,locator.byte_length);
+    // The actual native source copy is private and revocable, not an opened
+    // authoritative unit. The daemon has finished/reaped before this check.
+    if original_mode{
+        assert!(!std::fs::read_dir(&f.config)?.filter_map(|e|e.ok()).any(|e|e.file_name().to_string_lossy().starts_with("resident-display-")),"Owner-issued display copy not revoked");
+    }
     runner.shutdown_blocking()?;
+    }
     Ok(())
 }
 
@@ -438,6 +459,9 @@ fn actual_board_signal_rpc_pages_native_fanout_without_payload_or_writer()->Resu
 /// synthetic library, so approving Crossref proves the exact source-worker
 /// edge without issuing a network query.
 fn resident_fixture()->Result<(Fixture,NativeResidentClaimSource,String,String)>{
+    resident_fixture_with_original_markdown(false)
+}
+fn resident_fixture_with_original_markdown(markdown:bool)->Result<(Fixture,NativeResidentClaimSource,String,String)>{
     use litshop_plugins::agent_profiles::{ResearchAccess,ResearchTransport};
     use litshop_core::Metadata;
     let mut f=fixture()?;let peer=f._temp.path().join("resident.py");
@@ -475,9 +499,17 @@ for line in sys.stdin:
 "#)?;
     let mut library=Library::open(&f.library)?;
     let unit=library.create_with_metadata("No DOI fixture",Metadata{creators:vec!["Fixture Author".into()],date:Some("2024".into()),publication:Some("Synthetic Journal".into()),..Default::default()})?;
-    let quote="The synthetic measurement was 42.".to_owned();let original=f._temp.path().join("excerpt.txt");std::fs::write(&original,&quote)?;library.add_attachment(&unit,&original)?;
+    let quote="The synthetic measurement was 42.".to_owned();
+    // Repeated quote, BOM, CJK, emoji and CRLF prevent a successful proof
+    // from relying on first substring, byte/UTF-16 equality or normalized EOL.
+    let (original,bytes,offset)=if markdown{
+        let prefix=format!("\u{feff}# 原始证据 🧪\r\n{quote}\r\n选中这一次：");
+        (f._temp.path().join("excerpt.md"),format!("{prefix}{quote}\r\n末尾").into_bytes(),prefix.len() as u64)
+    }else{(f._temp.path().join("excerpt.txt"),quote.as_bytes().to_vec(),0)};
+    std::fs::write(&original,&bytes)?;library.add_attachment(&unit,&original)?;
     let manifest=library.load(&unit)?;let a=&manifest.attachments[0];
-    let source=NativeResidentClaimSource{unit_id:unit,unit_revision:manifest.revision,attachment_id:a.id.clone(),attachment_version:a.version,attachment_sha256:a.sha256.clone(),locator:Some(native_resident_claim_source::Locator::Plaintext(NativeResidentClaimPlaintext{byte_offset:0,byte_length:quote.len() as u32}))};
+    assert_eq!(a.size,bytes.len() as u64);assert_eq!(&bytes[offset as usize..offset as usize+quote.len()],quote.as_bytes());
+    let source=NativeResidentClaimSource{unit_id:unit,unit_revision:manifest.revision,attachment_id:a.id.clone(),attachment_version:a.version,attachment_sha256:a.sha256.clone(),locator:Some(native_resident_claim_source::Locator::Plaintext(NativeResidentClaimPlaintext{byte_offset:offset,byte_length:quote.len() as u32}))};
     let project=StudyProject::open(&f.root,&f.library)?;let mut p=project.link(project.snapshot()?.generation,litshop_research::study_project::LiteratureSnapshot::from_manifest(&manifest)?)?;
     let reference=p.references.iter().find(|r|r.current().is_some_and(|v|v.literature.unit_id==manifest.id)).unwrap().id.clone();
     let mut registry=AgentRegistry::load(&f.config.join("agent-profiles.json"))?;let python=PathBuf::from("/usr/bin/python3").canonicalize()?;
@@ -642,4 +674,55 @@ fn forged_resident_reverse_digest_and_replayed_view_never_start_verifier()->Resu
     assert!(v.live.is_none()&&v.task_choices.iter().any(|t|t.can_launch));
     drop(exchange);assert_eq!(reverse_count,3,"Only two Main approvals and one forged resident review");drop(input);assert!(child.wait()?.success());
     let store=StudyStore::open(&f.root.join("schedule"))?;assert!(store.coordinator_progress()?.unwrap().resident_verifier.is_none());assert!(store.snapshot()?.tasks.iter().any(|t|t.title=="Verify evidence"&&t.status==TaskStatus::Pending&&t.active_run.is_none()));Ok(())
+}
+
+/// Future owner-only original editor lane, actual daemon -> resident ACP.
+/// No network, user files, browser, fake path or second scheduler writer.
+struct OriginalHost;
+impl HostBridge for OriginalHost{
+    fn capabilities(&self)->HostCapabilities{HostCapabilities{native_research_review:true,native_resident_review:true,native_resident_original_editor:true,..Default::default()}}
+    fn preview_capability(&mut self,_:DocumentKind)->PreviewAvailability{PreviewAvailability::Unsupported}
+    fn review_native_research_action(&mut self,_:&ReviewNativeResearchAction)->bool{true}
+    fn review_native_resident_action(&mut self,_:&ReviewNativeResidentAction)->bool{true}
+}
+#[test]
+fn actual_native_resident_original_display_is_exact_one_use_and_revoked_on_stop_or_source_revision()->Result<()>{
+    use native_resident_control_request::Action as A;
+    for change_source in [false,true]{
+    let (f,source,quote,reference)=resident_fixture()?;
+    let mut c=Client::connect_with_native_research_owner(SpawnOptions::new(daemon(),f.library.clone(),"actual native original display"),Box::new(OriginalHost),f.root.clone(),f.config.clone(),f.project_id.clone(),f.generation)?;
+    assert!(c.capabilities().native_resident_original_selection);let main=scope(&f,&c,false);
+    let mut profiles=c.native_research_profiles(main.clone())?;profiles.profiles.retain(|p|p.name=="Resident fixture Coordinator");
+    let st=c.native_research_status(main.clone())?;c.native_research_control(ctl(&st,NativeResearchOperation::Start,None,Some(selected(&profiles)),Some(NativeResearchWorkflow{delegate:true,..Default::default()})))?;
+    let st=wait(&mut c,&main,|s|s.can_send)?;c.native_research_control(ctl(&st,NativeResearchOperation::Send,Some("Delegate verifier".into()),None,None))?;wait(&mut c,&main,|s|s.can_send)?;
+    let v=resident_view(&mut c,&main)?;let selection=resident_selection(&v,&reference,false);
+    c.native_resident_control(resident_ctl(&v,A::Launch(NativeResidentLaunch{selection:Some(selection),allow_profile_auth:false})))?;
+    let v=resident_wait(&mut c,&main,|v|v.live.as_ref().is_some_and(|l|l.phase==NativeResidentPhase::NeedsSourceReview as i32))?;
+    let r=v.live.as_ref().unwrap().references.iter().find(|r|r.reference_id==reference).unwrap();
+    let source_scope=NativeResidentOriginalScope{scope:Some(main.clone()),actor:Some(resident_actor(&v)),reference_id:reference.clone(),manifest_sha256:r.manifest_sha256.clone().unwrap()};
+    let list_request=NativeResidentOriginalListRequest{source:Some(source_scope.clone()),offset:0,limit:16};
+    let mut wrong=list_request.clone();wrong.source.as_mut().unwrap().manifest_sha256="a".repeat(64);assert!(c.native_resident_original_list(wrong).is_err());
+    let old=c.native_resident_original_list(list_request.clone())?;let choice=old.choices[0].clone();assert_eq!(choice.attachment_sha256,source.attachment_sha256);assert_eq!(choice.attachment_version,source.attachment_version);assert_eq!(choice.byte_length,quote.len() as u64);assert_eq!(choice.kind,NativeResidentOriginalKind::Plaintext as i32);assert_eq!(old.total,1);
+    let newer=c.native_resident_original_list(list_request.clone())?;let invalidated=NativeResidentOriginalOpenRequest{source:Some(source_scope.clone()),list_id:old.list_id.clone(),selection_id:choice.selection_id.clone()};assert!(c.native_resident_original_open(invalidated,&old).is_err());
+    // Even a stale open consumes the held page. Obtain a new exact page.
+    let list=c.native_resident_original_list(list_request.clone())?;assert_ne!(newer.list_id,list.list_id);
+    let request=NativeResidentOriginalOpenRequest{source:Some(source_scope.clone()),list_id:list.list_id.clone(),selection_id:list.choices[0].selection_id.clone()};
+    let display=c.native_resident_original_open(request.clone(),&list)?;let path=PathBuf::from(&display.display_file);assert!(path.starts_with(&f.config)&&!path.starts_with(&f.library));assert_eq!(std::fs::read(&path)?,quote.as_bytes());assert!(std::fs::metadata(&path)?.permissions().readonly());assert_eq!(display.utf8_bom_bytes,0);
+    assert!(c.native_resident_original_open(request,&list).is_err());
+    let mut read=Client::connect(SpawnOptions::new(daemon(),f.library.clone(),"ordinary read-only"))?;assert!(!read.capabilities().native_resident_original_selection);read.stop();
+    if change_source{
+        // The project's retained association does NOT change, only the
+        // library's exact unit revision. Poll must drop the old copy anyway.
+        let mut library=Library::open(&f.library)?;library.set_title(&source.unit_id,"Changed exact original fixture metadata")?;drop(library);
+        let _=resident_view(&mut c,&main); // old actor may now be blocked
+        assert!(!path.exists(),"Owned display must revoke on source revision, even without a project-generation change");
+    }else{
+        let v=resident_view(&mut c,&main)?;let l=v.live.as_ref().unwrap();c.native_resident_control(resident_ctl(&v,A::Stop(NativeResidentStop{task_id:l.task_id.clone(),expected_task_revision:l.task_revision,attempt_id:l.attempt_id.clone(),actor:l.actor.clone()})))?;
+        resident_wait(&mut c,&main,|v|v.live.as_ref().is_some_and(|l|l.phase==NativeResidentPhase::Stopped as i32))?;
+        assert!(!path.exists(),"Owned display is revoked on actual actor stop");
+    }
+    assert!(c.native_resident_original_list(list_request).is_err());
+    c.stop();let m=litshop_core::LibraryReader::open(&f.library)?.load(&source.unit_id)?;let original=m.attachments.iter().find(|a|a.id==source.attachment_id).unwrap();assert_eq!(std::fs::read(f.library.join("units").join(&source.unit_id).join(&original.relative_path))?,quote.as_bytes());
+    }
+    Ok(())
 }

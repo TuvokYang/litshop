@@ -68,40 +68,50 @@ struct View{status:NativeResearchStatus,live:LiveView}
 enum Effect{MainStart(NativeMainLaunchReview),ManualStart(TaskManualLaunchReview),Main(NativeMainView,NativeMainAction),Manual(ManualSessionView,ManualAction),Reclaim(ManualSessionView,String)}
 pub(crate) struct Prepared{pub challenge:ReviewNativeResearchAction,effect:Effect}
 pub(crate) struct NativeResearchOwner{
-    root:RootBinding,config:RootBinding,project:StudyProject,reviewed_project:StudySnapshot,session:String,runner:Option<StudyRunner>,profiles:Option<Profiles>,view:Option<View>,guard:ResultGuard,
+    root:RootBinding,config:RootBinding,library:RootBinding,project:StudyProject,reviewed_project:StudySnapshot,session:String,runner:Option<StudyRunner>,profiles:Option<Profiles>,view:Option<View>,guard:ResultGuard,
     preview_epoch:Option<String>,preview_turn:Option<u64>,preview:String,truncated:bool,
     graph:crate::native_graph_control::GraphLane,
     resident:crate::native_resident_verification::ResidentLane,
+    originals:crate::native_resident_original::OriginalLane,
 }
 impl NativeResearchOwner{
     pub(crate) fn open(root:&Path,config:&Path,library:&Path,expected_project:&str,expected_generation:u64)->Result<Self>{
         ensure!(uuid(expected_project)&&expected_generation>0,"Exact selected research identity required");
-        let root_binding=RootBinding::open(root)?;let config_binding=RootBinding::open(config)?;ensure!(root_binding.path()==root&&config_binding.path()==config,"Canonical owner roots required");let root=root_binding;let config=config_binding;
+        let root_binding=RootBinding::open(root)?;let config_binding=RootBinding::open(config)?;let library_binding=RootBinding::open(library)?;ensure!(root_binding.path()==root&&config_binding.path()==config&&library_binding.path()==library,"Canonical owner roots required");let root=root_binding;let config=config_binding;let library=library_binding;
         ensure!(config.path().file_name().is_some_and(|s|s=="litshop")&&default_registry_path()?.parent()==Some(config.path()),"Explicit native research configuration root required");
-        litshop_research::study_project::validate_disjoint(root.path(),config.path())?;litshop_research::study_project::validate_disjoint(config.path(),library)?;
-        config.verify_optional_plain_file("agent-profiles.json")?;let project=StudyProject::open(root.path(),library)?;
+        litshop_research::study_project::validate_disjoint(root.path(),config.path())?;litshop_research::study_project::validate_disjoint(config.path(),library.path())?;
+        config.verify_optional_plain_file("agent-profiles.json")?;let project=StudyProject::open(root.path(),library.path())?;library.verify()?;
         let reviewed_project=project.snapshot()?;ensure!(reviewed_project.id==expected_project&&reviewed_project.generation==expected_generation,"Selected research identity differs from reviewed root");
-        Ok(Self{root,config,project,reviewed_project,session:id(),runner:None,profiles:None,view:None,guard:ResultGuard::default(),preview_epoch:None,preview_turn:None,preview:String::new(),truncated:false,graph:Default::default(),resident:Default::default()})
+        Ok(Self{root,config,library,project,reviewed_project,session:id(),runner:None,profiles:None,view:None,guard:ResultGuard::default(),preview_epoch:None,preview_turn:None,preview:String::new(),truncated:false,graph:Default::default(),resident:Default::default(),originals:Default::default()})
     }
     pub(crate) fn activate(&mut self,host:Option<&HostCapabilities>)->Result<()>{
-        if host.is_some_and(|h|h.native_research_review){self.root.verify()?;self.config.verify()?;self.project.revalidate()?;
+        if host.is_some_and(|h|h.native_research_review){self.root.verify()?;self.config.verify()?;self.library.verify()?;self.project.revalidate()?;
             // Explicit local owner stdio admission obtains the sole writer;
             // ordinary read clients never open/recover a scheduler.
             self.runner=Some(StudyRunner::new_with_result_guard(self.project.open_reviewed_native_schedule(&self.reviewed_project)?,8,self.guard.clone())?);
             self.graph.enable(host.is_some_and(|h|h.native_graph_review));
             self.resident.enable(host.is_some_and(|h|h.native_resident_review));
+            self.originals.enable(host.is_some_and(|h|h.native_resident_review&&h.native_resident_original_editor));
         }Ok(())
     }
     pub(crate) fn active(&self)->bool{self.runner.is_some()}
     pub(crate) fn session(&self)->&str{if self.active(){&self.session}else{""}}
     fn authorize(&self,scope:&NativeResearchScope)->Wire<StudySnapshot>{
         if !self.active()||scope.owner_session!=self.session{return Err(unavailable())}target(scope)?;
-        self.root.verify().map_err(|_|unavailable())?;self.config.verify().map_err(|_|unavailable())?;self.config.verify_optional_plain_file("agent-profiles.json").map_err(|_|unavailable())?;self.project.revalidate().map_err(|_|stale())?;
+        self.root.verify().map_err(|_|unavailable())?;self.config.verify().map_err(|_|unavailable())?;self.library.verify().map_err(|_|unavailable())?;self.config.verify_optional_plain_file("agent-profiles.json").map_err(|_|unavailable())?;self.project.revalidate().map_err(|_|stale())?;
         let snapshot=self.project.snapshot().map_err(|_|stale())?;if snapshot!=self.reviewed_project||snapshot.id!=scope.project_id||snapshot.generation!=scope.project_generation{return Err(stale())}Ok(snapshot)
+    }
+    /// On a failed request from the actual pinned owner/project, discard
+    /// disposable source copies. A foreign or malformed scope is not itself
+    /// evidence that the true owner changed.
+    fn authorize_current(&mut self,scope:&NativeResearchScope)->Wire<StudySnapshot>{
+        let result=self.authorize(scope);
+        if result.as_ref().is_err_and(|e|e.code!=-32602)&&scope.owner_session==self.session&&scope.project_id==self.reviewed_project.id&&scope.project_generation==self.reviewed_project.generation{self.originals.clear();}
+        result
     }
     fn runner(&self)->Wire<&StudyRunner>{self.runner.as_ref().ok_or_else(unavailable)}
     fn runner_mut(&mut self)->Wire<&mut StudyRunner>{self.runner.as_mut().ok_or_else(unavailable)}
-    fn poll(&mut self)->Wire<()>{self.runner_mut()?.poll().map_err(|_|stale())?;self.runner_mut()?.native_owner_notices();Ok(())}
+    fn poll(&mut self)->Wire<()>{if self.runner_mut()?.poll().is_err(){self.originals.clear();return Err(stale())}self.runner_mut()?.native_owner_notices();if let Some(runner)=self.runner.as_ref(){self.originals.reconcile(&self.project,runner,&self.library);}Ok(())}
     fn exact_terminal(&self,scope:&NativeResearchScope)->Wire<bool>{let board=self.runner()?.dashboard().map_err(|_|stale())?;Ok(board.schedule.tasks.iter().any(|t|Some(t.id.as_str())==scope.task_id.as_deref()&&Some(t.revision)==scope.task_revision&&terminal(t.status)&&t.active_run.is_none()&&board.timelines.get(&t.id).is_some_and(|l|l.last_run.is_some())))}
     fn history_header(&self,scope:&NativeResearchScope,conversation:Option<&str>)->Wire<Option<ManualChatHeader>>{
         let task=scope.task_id.as_deref().ok_or_else(invalid)?;let h=TaskManualHistory::open(&self.project).map_err(|_|stale())?;
@@ -127,7 +137,7 @@ impl NativeResearchOwner{
         Ok(())
     }
     pub(crate) fn status(&mut self,request:NativeResearchStatusRequest)->Wire<NativeResearchStatus>{
-        self.view=None;let scope=request.scope.ok_or_else(invalid)?;let snapshot=self.authorize(&scope)?;self.poll()?;let faulted=self.runner()?.faulted();let kind=target(&scope)?;let mut status=NativeResearchStatus{scope:Some(scope.clone()),view_id:id(),revision:self.runner()?.snapshot().map_err(|_|stale())?.revision,phase:IndependentAgentPhase::Disconnected as i32,worker_reaped:true,..Default::default()};
+        self.view=None;let scope=request.scope.ok_or_else(invalid)?;let snapshot=self.authorize_current(&scope)?;self.poll()?;let faulted=self.runner()?.faulted();let kind=target(&scope)?;let mut status=NativeResearchStatus{scope:Some(scope.clone()),view_id:id(),revision:self.runner()?.snapshot().map_err(|_|stale())?.revision,phase:IndependentAgentPhase::Disconnected as i32,worker_reaped:true,..Default::default()};
         let live=if kind==NativeResearchTarget::Main{
             let main=self.runner_mut()?.native_coordinator_status().map_err(|_|stale())?;self.main_preview(main.as_ref())?;
             match main{Some(v)=>{status.revision=v.progress.revision;status.conversation_id=Some(v.progress.conversation_id.clone());status.phase=phase(v.phase);status.session_epoch=Some(v.epoch.clone());status.active_turn=v.active_turn;status.completed_turn=v.completed_turn;status.can_send=!faulted&&v.can_send();status.can_stop=!faulted&&v.can_cancel();status.can_close=!faulted&&v.can_close();status.worker_reaped=false;status.archive_failed=faulted;status.connection_failure=connection_failure(v.connection_failure);let active_preview=v.phase==SessionPhase::Running&&v.active_turn.is_some()&&self.preview_turn==v.active_turn;status.preview_text=(active_preview&&!self.preview.is_empty()).then(||self.preview.clone());status.preview_truncated=active_preview&&self.truncated;LiveView::Main(v)},None=>{if let Some(v)=self.runner()?.native_coordinator_progress().map_err(|_|stale())?{status.revision=v.revision;status.conversation_id=Some(v.conversation_id);}let failure=self.runner()?.native_coordinator_connection_failure();status.connection_failure=connection_failure(failure);status.worker_reaped=!self.runner()?.native_coordinator_live();status.archive_failed=faulted;if failure.is_some()||faulted{status.phase=IndependentAgentPhase::Failed as i32;}else if !status.worker_reaped{status.phase=IndependentAgentPhase::Closing as i32;}status.can_start=status.worker_reaped&&!faulted;LiveView::None}}
@@ -199,21 +209,40 @@ impl NativeResearchOwner{
         self.graph.finish(&self.project,&snapshot,runner,prepared,decision)
     }
     pub(crate) fn resident_enabled(&self)->bool{self.active()&&self.resident.enabled()}
+    pub(crate) fn resident_original_enabled(&self)->bool{self.resident_enabled()&&self.originals.enabled()}
+    pub(crate) fn resident_original_list(&mut self,request:NativeResidentOriginalListRequest)->Wire<NativeResidentOriginalList>{
+        if !self.resident_original_enabled(){return Err(RpcError::new(-32164,"Native original source unavailable"))}
+        let scope=request.source.as_ref().and_then(|s|s.scope.as_ref()).ok_or_else(invalid)?;
+        self.authorize_current(scope).map_err(resident_scope_error)?;
+        self.poll().map_err(resident_scope_error)?;let runner=self.runner.as_ref().ok_or_else(unavailable)?;
+        self.originals.list(&self.project,runner,&self.library,request,&self.guard)
+    }
+    pub(crate) fn resident_original_open(&mut self,request:NativeResidentOriginalOpenRequest)->Wire<NativeResidentOriginalDisplay>{
+        if !self.resident_original_enabled(){return Err(RpcError::new(-32164,"Native original source unavailable"))}
+        let scope=request.source.as_ref().and_then(|s|s.scope.as_ref()).ok_or_else(invalid)?.clone();
+        self.authorize_current(&scope).map_err(resident_scope_error)?;
+        self.poll().map_err(resident_scope_error)?;let runner=self.runner.as_ref().ok_or_else(unavailable)?;
+        let prepared=self.originals.prepare(&self.project,runner,&self.library,&self.config,request,&self.guard)?;
+        // Actor may have changed during the bounded original copy. Poll,
+        // reauthorize and verify exact source/manifest before exposing URI.
+        self.authorize_current(&scope).map_err(resident_scope_error)?;self.poll().map_err(resident_scope_error)?;
+        let runner=self.runner.as_ref().ok_or_else(unavailable)?;self.originals.finish(&self.project,runner,&self.library,prepared)
+    }
     pub(crate) fn resident_view(&mut self,request:NativeResidentViewRequest)->Wire<NativeResidentView>{
         if !self.resident_enabled(){return Err(RpcError::new(-32164,"Native resident verification unavailable"))}let scope=request.scope.as_ref().ok_or_else(invalid)?;if target(scope)?!=NativeResearchTarget::Main{return Err(invalid())}
-        self.authorize(scope).map_err(resident_scope_error)?;self.poll().map_err(resident_scope_error)?;let runner=self.runner.as_ref().ok_or_else(unavailable)?;
+        self.authorize_current(scope).map_err(resident_scope_error)?;self.poll().map_err(resident_scope_error)?;let runner=self.runner.as_ref().ok_or_else(unavailable)?;
         self.resident.view(&self.project,runner,request,&self.guard)
     }
     pub(crate) fn resident_prepare(&mut self,request:NativeResidentControlRequest)->Wire<crate::native_resident_verification::PreparedResident>{
         if !self.resident_enabled(){return Err(RpcError::new(-32164,"Native resident verification unavailable"))}let scope=request.scope.as_ref().ok_or_else(invalid)?;if target(scope)?!=NativeResearchTarget::Main{return Err(invalid())}
-        self.authorize(scope).map_err(resident_scope_error)?;self.poll().map_err(resident_scope_error)?;let runner=self.runner.as_mut().ok_or_else(unavailable)?;
+        self.authorize_current(scope).map_err(resident_scope_error)?;self.poll().map_err(resident_scope_error)?;let runner=self.runner.as_mut().ok_or_else(unavailable)?;
         self.resident.prepare(&self.project,runner,request,&self.guard)
     }
     pub(crate) fn resident_finish(&mut self,prepared:crate::native_resident_verification::PreparedResident,decision:NativeResidentActionDecision)->Wire<NativeResidentControlResult>{
         if !self.resident_enabled(){return Err(RpcError::new(-32164,"Native resident verification unavailable"))}let scope=prepared.challenge.request.as_ref().and_then(|r|r.scope.as_ref()).ok_or_else(invalid)?;
-        self.authorize(scope).map_err(resident_scope_error)?;self.poll().map_err(resident_scope_error)?;let runner=self.runner.as_mut().ok_or_else(unavailable)?;
+        self.authorize_current(scope).map_err(resident_scope_error)?;self.poll().map_err(resident_scope_error)?;let runner=self.runner.as_mut().ok_or_else(unavailable)?;
         self.resident.finish(&self.project,runner,prepared,decision,&self.guard)
     }
-    pub(crate) fn shutdown(&mut self)->Result<()>{self.graph.enable(false);self.resident.enable(false);self.view=None;self.profiles=None;if let Some(runner)=self.runner.take(){runner.shutdown_blocking()?;}Ok(())}
+    pub(crate) fn shutdown(&mut self)->Result<()>{self.graph.enable(false);self.resident.enable(false);self.originals.enable(false);self.view=None;self.profiles=None;if let Some(runner)=self.runner.take(){runner.shutdown_blocking()?;}Ok(())}
 }
 impl Drop for NativeResearchOwner{fn drop(&mut self){let _=self.shutdown();}}

@@ -37,6 +37,13 @@ export class NativeResearchBridge<T extends NativeResearchChoice>{
   if(this.disposed||this.active)return;this.active=true;this.stopTimer();
   try{await this.read();this.publish(false)}catch{this.fail('unavailable')}finally{this.active=false;this.schedule()}
  }
+ /** A real native editor command shares the same poll/control serialization.
+  * No WebView can call this or supply a source. Do not silently retry. */
+ async runNativeExclusive(work:()=>Promise<void>):Promise<boolean>{
+  if(this.disposed||this.active||!this.ready||!this.current||this.current.kind!=='coordinator'||!this.current.canControlResident||this.client.isClosed)return false;
+  this.active=true;this.stopTimer();this.publish(true);
+  try{await work();await this.read();return true}finally{this.active=false;this.publish(false);this.schedule()}
+ }
  async receive(raw:unknown){
   if(this.disposed||this.client.isClosed)return;const i=decodeNativeResearchIntent(raw);if(!i)return;
   if(i.type==='nativeResearch.ready'){if(this.ready)return;this.ready=true;await this.refresh();return}
