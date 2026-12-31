@@ -1,4 +1,6 @@
 {
+  "snapshot.settings.layerfs-docs": {"compact": "指南", "full": "打开 LayerFS 官方安装指南"},
+  "snapshot.settings.admitted": {"compact": "就绪", "full": "私有存储已验证"},
   "snapshot.settings.title": {"compact": "快照", "full": "工作区快照"},
   "snapshot.settings.backend": {"compact": "后端", "full": "默认后端"},
   "snapshot.settings.future-only": {"compact": "说明", "full": "仅影响后续操作，不改变现有工作区或快照。"},
@@ -19,7 +21,7 @@
   "snapshot.settings.home": {"compact": "目录", "full": "Linux 私有目录"},
   "snapshot.settings.executable": {"compact": "路径", "full": "LayerFS 程序"},
   "snapshot.settings.verified": {"compact": "已检", "full": "程序检测通过"},
-  "snapshot.settings.admission": {"compact": "待用", "full": "保存的是后端偏好。实际启用需通过独立验证；现有后端不会切换。"},
+  "snapshot.settings.admission": {"compact": "启用", "full": "应用将核验并初始化独立的私有存储，不迁移现有工作区或快照。"},
   "snapshot.settings.load-failed": {"compact": "失败", "full": "无法加载快照配置。"},
   "snapshot.settings.help-failed": {"compact": "失败", "full": "无法打开安装提示。"},
   "snapshot.settings.probe-failed": {"compact": "失败", "full": "LayerFS 检测失败，请核对环境与程序版本。"},

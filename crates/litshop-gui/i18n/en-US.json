@@ -1,4 +1,6 @@
 {
+  "snapshot.settings.layerfs-docs": {"compact": "Guide", "full": "Open the official LayerFS installation guide"},
+  "snapshot.settings.admitted": {"compact": "Ready", "full": "Private storage verified"},
   "snapshot.settings.title": {"compact": "Snapshots", "full": "Workspace snapshots"},
   "snapshot.settings.backend": {"compact": "Backend", "full": "Default backend"},
   "snapshot.settings.future-only": {"compact": "Scope", "full": "Applies to future operations only. Existing workspaces and snapshots are unchanged."},
@@ -19,7 +21,7 @@
   "snapshot.settings.home": {"compact": "Home", "full": "Private Linux directory"},
   "snapshot.settings.executable": {"compact": "Executable", "full": "LayerFS executable"},
   "snapshot.settings.verified": {"compact": "Verified", "full": "Executable verified"},
-  "snapshot.settings.admission": {"compact": "Pending", "full": "Saves a backend preference only. Actual use requires separate validation; the current backend does not switch."},
+  "snapshot.settings.admission": {"compact": "Apply", "full": "Apply verifies and initializes private storage. Existing workspaces and snapshots are not migrated."},
   "snapshot.settings.load-failed": {"compact": "Failed", "full": "Could not load the snapshot settings."},
   "snapshot.settings.help-failed": {"compact": "Failed", "full": "Could not open installation help."},
   "snapshot.settings.probe-failed": {"compact": "Failed", "full": "LayerFS verification failed. Check the environment and version."},

@@ -5,19 +5,12 @@ use anyhow::{ensure, Result};
 use gpui::{div, px, Context, Div, Entity, IntoElement, Render, Window, prelude::*};
 use gpui_component::{button::Button, input::{Input, InputState}, menu::{DropdownMenu, PopupMenuItem}, Disableable, Sizable};
 use litshop_research::{
-    layerfs_snapshot_backend::{self as layerfs, Candidate, WslStatus, WSL_INSTALL_URL},
+    layerfs_snapshot_backend::{self as layerfs, WslStatus, WSL_INSTALL_URL},
+    workspace_snapshot_routing::{activate_preference,probe_preference},
     workspace_snapshot_settings::{LayerFsEndpoint, SnapshotPreference, SnapshotSettings},
 };
 use std::{cell::Cell, path::PathBuf, rc::Rc};
 
-fn candidate(endpoint: &LayerFsEndpoint) -> Candidate {
-    match endpoint {
-        LayerFsEndpoint::Native { executable } => Candidate::Native { executable: executable.clone() },
-        LayerFsEndpoint::Wsl { distro, executable, linux_home } => Candidate::Wsl {
-            distro: distro.clone(), executable: executable.clone(), linux_home: linux_home.clone(),
-        },
-    }
-}
 fn status_key(status: &WslStatus) -> &'static str {
     match status {
         WslStatus::NotWindows => "snapshot.settings.not-windows",
@@ -40,7 +33,7 @@ pub(crate) fn open<T: 'static>(window: &mut Window, cx: &mut Context<T>) -> Resu
 struct SettingsDialog<T: 'static> {
     owner: DialogOwner<T>, loaded: Option<SnapshotSettings>, layerfs: bool,
     executable: Entity<InputState>, home: Entity<InputState>, distro: String,
-    wsl: Option<WslStatus>, verified: Option<(LayerFsEndpoint,String)>,
+    wsl: Option<WslStatus>, verified: Option<(LayerFsEndpoint,String,bool)>,
     busy: bool, saving: Rc<Cell<bool>>, notice: Option<&'static str>,
 }
 impl<T: 'static> SettingsDialog<T> {
@@ -150,12 +143,12 @@ impl<T: 'static> SettingsDialog<T> {
         let Ok(endpoint)=self.endpoint(cx)else{self.notice=Some("snapshot.settings.invalid");cx.notify();return};
         self.busy=true;self.notice=None;self.verified=None;
         let job_endpoint=endpoint.clone();
-        let job=cx.background_executor().spawn(async move{layerfs::probe(&candidate(&job_endpoint)).map(|p|p.version)});
+        let job=cx.background_executor().spawn(async move{probe_preference(&SnapshotPreference::LayerFs{endpoint:job_endpoint})});
         cx.spawn_in(window,async move|weak,cx|{
             let result=job.await;
             let _=cx.update(|_,app|{let _=weak.update(app,|this,cx|{
                 this.busy=false;
-                match result{Ok(version) if this.endpoint(cx).ok().as_ref()==Some(&endpoint)=>this.verified=Some((endpoint,version)),_=>this.notice=Some("snapshot.settings.probe-failed")};cx.notify();
+                match result{Ok(admission) if this.endpoint(cx).ok().as_ref()==Some(&endpoint)=>this.verified=Some((endpoint,admission.version.unwrap_or_default(),admission.operation_ready)),_=>this.notice=Some("snapshot.settings.probe-failed")};cx.notify();
             });});
         }).detach();cx.notify();
     }
@@ -164,16 +157,16 @@ impl<T: 'static> SettingsDialog<T> {
         let Some(old)=self.loaded.clone()else{return};
         let preference=if self.layerfs{
             let Ok(endpoint)=self.endpoint(cx)else{return};
-            if !self.verified.as_ref().is_some_and(|(verified,_)|verified==&endpoint){return}
+            if !self.verified.as_ref().is_some_and(|(verified,_,_)|verified==&endpoint){return}
             SnapshotPreference::LayerFs{endpoint}
         }else{SnapshotPreference::Native};
-        if old.preference==preference{self.close(window,cx);return}
+        if matches!(&preference,SnapshotPreference::Native)&&old.preference==preference{self.close(window,cx);return}
         self.busy=true;self.saving.set(true);self.notice=None;
         let job=cx.background_executor().spawn(async move{
-            // Recheck the exact owner-reviewed executable, not a PATH lookup,
-            // before persisting that preference. Probe ≠ execution admission.
-            if let SnapshotPreference::LayerFs{endpoint}=&preference{layerfs::probe(&candidate(endpoint))?;}
-            old.save_device(preference)
+            // Explicit owner Apply performs genuine storage admission before
+            // the CAS preference publication. A verified binary alone is not
+            // enough, including when re-applying an earlier saved preference.
+            activate_preference(&old,preference)
         });
         cx.spawn_in(window,async move|weak,cx|{
             let result=job.await;let _=cx.update(|window,app|{let _=weak.update(app,|this,cx|{
@@ -191,7 +184,7 @@ fn field(label:&'static str,value:impl IntoElement)->Div{
 impl<T:'static> Render for SettingsDialog<T>{
     fn render(&mut self,_window:&mut Window,cx:&mut Context<Self>)->impl IntoElement{
         let busy=self.busy||self.loaded.is_none();
-        let applicable=!busy&&(!self.layerfs||self.endpoint(cx).ok().is_some_and(|v|self.verified.as_ref().is_some_and(|(r,_)|r==&v)));
+        let applicable=!busy&&(!self.layerfs||self.endpoint(cx).ok().is_some_and(|v|self.verified.as_ref().is_some_and(|(r,_,_)|r==&v)));
         let choices=div().flex().gap_2().items_center().children([false,true].into_iter().map(|selected|{
             let active=selected==self.layerfs;
             div().id(if selected{"snapshot-backend-layerfs"}else{"snapshot-backend-native"}).h(px(30.)).px_3().flex().items_center().gap_2().rounded_md().border_1().border_color(rgb(if active{ds::MUTED}else{ds::LINE}))
@@ -226,11 +219,11 @@ impl<T:'static> Render for SettingsDialog<T>{
                     .child(div().flex_1().min_w_0().child(Input::new(&self.executable).disabled(busy)))
                     .children((!cfg!(windows)).then(||Button::new("snapshot-executable-browse").small().outline().label(i18n::compact("agent.browse")).disabled(busy).on_click(cx.listener(|this,_,w,cx|this.browse(w,cx)))))))
                     .child(div().flex().items_center().justify_end().gap_2()
-                        .children(self.verified.as_ref().map(|(_,version)|div().text_xs().text_color(rgb(ds::MUTED)).child(format!("{} · {version}",i18n::text("snapshot.settings.verified")))))
-                        .child(Button::new("snapshot-layerfs-guide").small().outline().label(i18n::compact("snapshot.settings.docs")).on_click(cx.listener(|_,_,_,cx|cx.open_url(layerfs::INSTALL_GUIDE_URL))))
+                        .children(self.verified.as_ref().map(|(_,version,ready)|div().text_xs().text_color(rgb(ds::MUTED)).child(format!("{} · {version}",i18n::text(if *ready{"snapshot.settings.admitted"}else{"snapshot.settings.verified"})))))
+                        .child(Button::new("snapshot-layerfs-guide").small().outline().label(i18n::compact("snapshot.settings.layerfs-docs")).on_click(cx.listener(|_,_,_,cx|cx.open_url(layerfs::INSTALL_GUIDE_URL))))
                         .child(Button::new("snapshot-probe").small().outline().disabled(busy).label(i18n::compact("snapshot.settings.check")).on_click(cx.listener(|this,_,w,cx|this.check(w,cx)))));
             }
-            // Do not label a binary probe or saved preference as a mounted backend.
+            // Never equate a binary probe with actual storage admission.
             form=form.child(div().text_xs().text_color(rgb(ds::MUTED)).child(i18n::text("snapshot.settings.admission")));
         }
         form=form.children(self.notice.map(|key|div().text_xs().text_color(rgb(ds::DANGER)).child(i18n::text(key))))
