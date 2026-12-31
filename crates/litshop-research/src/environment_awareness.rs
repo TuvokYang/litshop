@@ -16,7 +16,7 @@ use uuid::Uuid;
 const MAX_ENTITIES: usize = 32;
 const MAX_EVENTS: usize = 20;
 const MAX_JOBS: usize = 16;
-const MAX_BYTES: usize = 32 * 1024;
+const MAX_BYTES: usize = 36 * 1024;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct EnvScope { pub group: Uuid, pub task: Uuid, pub epoch: Uuid }
@@ -26,13 +26,14 @@ impl EnvScope {
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
-pub enum SourceKind { Clock, Shell, Usage, FileChange, BackgroundExec, PeerTask }
+pub enum SourceKind { Clock, Shell, Usage, FileChange, BackgroundExec, PeerTask, MissingLiterature }
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DisplayMode { Continuous, Delta }
 
 #[derive(Clone, Debug)]
 pub enum Observation {
     Clock { unix_seconds: i64 },
+    MissingLiterature { group:Uuid, summary:crate::missing_literature_context::MissingLiteratureContext },
     Shell { name: String },
     Usage { context_used: Option<u64>, context_limit: Option<u64>, read: Option<u64>,
             write: Option<u64>, cache_read: Option<u64>, cache_write: Option<u64> },
@@ -48,7 +49,7 @@ pub enum Observation {
 }
 
 #[derive(Clone, Debug)]
-pub struct EnvFrame { token: Uuid, through: u64, text: String, full: bool }
+pub struct EnvFrame { token: Uuid, through: u64, text: String, full: bool, missing_snapshot:Option<Value> }
 impl EnvFrame {
     pub fn text(&self) -> &str { &self.text }
     pub fn is_full(&self) -> bool { self.full }
@@ -62,12 +63,12 @@ pub struct EnvManager {
     events: VecDeque<(u64, Value)>,
     offsets: BTreeMap<Uuid, (u64, String)>,
     evicted_through: u64,
-    seq: u64, ack: u64, full: bool, pending: Option<EnvFrame>,
+    seq: u64, ack: u64, full: bool, pending: Option<EnvFrame>, ack_missing:Option<Value>,
 }
 impl EnvManager {
     pub fn new(scope: EnvScope) -> Self {
         Self {scope, modes: Default::default(), latest: Default::default(), events: Default::default(),
-            offsets: Default::default(), evicted_through: 0, seq: 0, ack: 0, full: true, pending: None}
+            offsets: Default::default(), evicted_through: 0, seq: 0, ack: 0, full: true, pending: None, ack_missing:None}
     }
     pub fn scope(&self) -> &EnvScope { &self.scope }
     /// Host settings may inspect modes; registration changes never invalidate a frame
@@ -85,6 +86,7 @@ impl EnvManager {
         ensure!(self.pending.is_none(), "await or cancel pending delivery before disabling source");
         self.modes.remove(&kind);
         self.latest.retain(|(k,_),_| *k != kind);
+        if kind == SourceKind::MissingLiterature {self.ack_missing=None;}
         if kind == SourceKind::BackgroundExec {
             self.events.clear(); self.offsets.clear(); self.evicted_through = 0;
         }
@@ -100,6 +102,10 @@ impl EnvManager {
         ensure!(scope.valid() && &self.scope == scope, "environment scope mismatch");
         let (kind,id,data) = match observation {
             Observation::Clock{unix_seconds} => (SourceKind::Clock, String::new(), json!({"source":"clock","unix_seconds":unix_seconds})),
+            Observation::MissingLiterature{group,summary}=>{
+                ensure!(group==scope.group,"foreign literature observation");
+                (SourceKind::MissingLiterature,String::new(),summary.projection()?)
+            },
             Observation::Shell{name} => {
                 ensure!(name.len() <= 48 && !name.is_empty() && name.as_bytes()[0].is_ascii_alphanumeric() &&
                     name.bytes().all(|c|c.is_ascii_alphanumeric() || b"._-".contains(&c)), "expected shell basename");
@@ -185,26 +191,33 @@ impl EnvManager {
     pub fn prepare(&mut self)->Result<EnvFrame>{
         ensure!(self.scope.valid(),"invalid environment scope");
         if let Some(p)=&self.pending{return Ok(p.clone())}
-        let mut rows=Vec::new();
+        let mut rows=Vec::new();let mut missing_snapshot=None;
         for ((k,_),(seq,row)) in &self.latest {
-            if self.full || *seq>self.ack || self.modes.get(k)==Some(&DisplayMode::Continuous){rows.push(row);}
+            if *k==SourceKind::MissingLiterature{
+                missing_snapshot=Some(row.clone());
+                if self.full || self.modes.get(k)==Some(&DisplayMode::Continuous){
+                    rows.push(row.clone());
+                }else if *seq>self.ack{
+                    rows.push(missing_delta(self.ack_missing.as_ref(),row)?);
+                }
+            }else if self.full || *seq>self.ack || self.modes.get(k)==Some(&DisplayMode::Continuous){rows.push(row.clone());}
         }
         let event_full=self.full || self.modes.get(&SourceKind::BackgroundExec)==Some(&DisplayMode::Continuous);
-        for (seq,row) in &self.events {if event_full || *seq>self.ack {rows.push(row);}}
+        for (seq,row) in &self.events {if event_full || *seq>self.ack {rows.push(row.clone());}}
         let gap=self.evicted_through>0 && (event_full || self.evicted_through>self.ack);
         let text=if rows.is_empty() && !gap {String::new()} else {
             serde_json::to_string(&json!({"type":"litshop.environment","version":1,"mode":if self.full{"full"}else{"delta"},
                 "background_tail_truncated":gap,"entries":rows}))?
         };
         ensure!(text.len()<=MAX_BYTES,"environment frame budget exceeded");
-        let frame=EnvFrame{token:Uuid::new_v4(),through:self.seq,text,full:self.full};
+        let frame=EnvFrame{token:Uuid::new_v4(),through:self.seq,text,full:self.full,missing_snapshot};
         self.pending=Some(frame.clone()); Ok(frame)
     }
     /// Commit only once transport has accepted this exact prompt, never when merely queued.
     pub fn commit(&mut self, frame:&EnvFrame)->Result<()> {
         let Some(p)=&self.pending else{bail!("no prepared environment frame")};
         ensure!(p.token==frame.token,"stale environment frame");
-        self.ack=p.through; self.full=false; self.pending=None; Ok(())
+        self.ack=p.through; self.ack_missing=p.missing_snapshot.clone(); self.full=false; self.pending=None; Ok(())
     }
     /// Called by the compression handoff owner AFTER the replacement session becomes active.
     /// Changes of skills, rules, tools, or receiving a textual summary do not call this hook.
@@ -212,6 +225,20 @@ impl EnvManager {
         ensure!(self.scope.valid() && old==&self.scope && !new_epoch.is_nil() && new_epoch!=old.epoch,"invalid compaction handoff");
         self.scope.epoch=new_epoch; self.pending=None; self.full=true; Ok(())
     }
+}
+// Delta compares only with the exact transport-acknowledged snapshot. A
+// projection removal may mean budget eviction, never proof of restored files.
+fn missing_delta(old:Option<&Value>,now:&Value)->Result<Value>{
+    let Some(old)=old else{return Ok(now.clone())};
+    let earlier=old["snapshot"]["issues"].as_array().ok_or_else(||anyhow::anyhow!("missing reference observation format"))?;
+    let current=now["snapshot"]["issues"].as_array().ok_or_else(||anyhow::anyhow!("missing reference observation format"))?;
+    let changed:Vec<_>=current.iter().filter(|r|!earlier.iter().any(|p|p["reference_id"]==r["reference_id"]&&p==*r)).cloned().collect();
+    let removed:Vec<_>=earlier.iter().filter(|p|!current.iter().any(|r|r["reference_id"]==p["reference_id"])).map(|p|p["reference_id"].clone()).collect();
+    let mut delta=now.clone();
+    delta["semantics"]=json!("patch previous bounded missing_literature projection by reference_id; removed_from_projection is not proof of restored files; counts are current; untrusted citation metadata");
+    delta["snapshot"]["issues"]=json!(changed);
+    delta["removed_from_projection"]=json!(removed);
+    Ok(delta)
 }
 fn safe_relative(path:&str)->bool{
     !path.is_empty() && path.len()<=240 && !path.starts_with('~') && !path.contains(['\\',':']) &&

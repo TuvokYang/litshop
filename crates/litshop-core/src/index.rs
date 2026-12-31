@@ -471,11 +471,14 @@ pub(crate) fn begin_mutation(db: &mut Connection, root: &Path) -> Result<()> {
     Ok(())
 }
 fn read_only_db(root: &Path) -> Result<Connection> {
+    read_only_db_with_timeout(root,std::time::Duration::from_secs(3))
+}
+fn read_only_db_with_timeout(root:&Path,timeout:std::time::Duration)->Result<Connection>{
     let db = Connection::open_with_flags(
         root.join("library.sqlite"),
         OpenFlags::SQLITE_OPEN_READ_ONLY | OpenFlags::SQLITE_OPEN_NO_MUTEX,
     )?;
-    db.busy_timeout(std::time::Duration::from_secs(3))?;
+    db.busy_timeout(timeout)?;
     let version: i64 = db.query_row("PRAGMA user_version", [], |r| r.get(0))?;
     ensure!(
         version == INDEX_SCHEMA_VERSION,
@@ -4056,7 +4059,15 @@ impl LibraryReader {
     /// Never implicitly reconstruct the entire library or claim absence from
     /// stale/missing SQLite metadata. This is a derived index, not authority.
     pub fn reference_lookup_generation(&self)->Result<String>{
-        let db=read_only_db(&self.root)?;
+        self.reference_lookup_generation_with_timeout(std::time::Duration::from_secs(3))
+    }
+    /// Actor environment may check a known background observation without
+    /// waiting on the library SQLite writer. Busy or unclean means unknown.
+    pub fn try_reference_lookup_generation(&self)->Result<String>{
+        self.reference_lookup_generation_with_timeout(std::time::Duration::ZERO)
+    }
+    fn reference_lookup_generation_with_timeout(&self,timeout:std::time::Duration)->Result<String>{
+        let db=read_only_db_with_timeout(&self.root,timeout)?;
         import_recovery::guard_sync(&self.root)?;
         let g=generation(&db)?;
         ensure!(g.pending==0&&!g.dirty&&g.warnings.is_empty()&&!import_retry_needs_reconciliation(&db,&self.root)?,
