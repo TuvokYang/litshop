@@ -500,7 +500,7 @@ impl State{
     fn event(&mut self,turn:Option<u64>,event:AcpEvent){
         // Only actual prompt events feed statistics; idle telemetry remains
         // session-local and cannot be counted as a new prompt.
-        if turn.is_some()&&turn==self.status.active_turn&&matches!(&event,AcpEvent::Telemetry{..}|AcpEvent::ToolStatus{..}|AcpEvent::NativeResearchTool{..}|AcpEvent::NativeResearchReceipt{..}){
+        if turn.is_some()&&turn==self.status.active_turn&&matches!(&event,AcpEvent::Telemetry{..}|AcpEvent::ToolStatus{..}|AcpEvent::NativeResearchTool{..}|AcpEvent::NativeResearchReceipt{..}|AcpEvent::NativeLifecycleReport{..}){
             if let Some(observer)=self.turn_observer.as_mut(){
                 observer.observe(&event);
                 let stats=observer.statistics();

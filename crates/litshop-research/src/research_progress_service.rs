@@ -17,7 +17,7 @@ use litshop_plugins::{
 pub use litshop_plugins::turn_telemetry::{TurnStatistics,TurnOutcome,TokenBasis,ToolCounts};
 pub use crate::task_projection_metadata::{AssignedRole,CommittedTaskSummary};
 pub use crate::task_usage::ObservedExecution;
-pub use crate::task_history::TaskHistoryPage;
+pub use crate::task_history::{TaskHistoryPage,TaskCompletionReceipt};
 pub use crate::coordinator_history::{CoordinatorHistoryPage,HistoryCursor,HistoryOrigin,HistoryChunk,HistoryTelemetry,MAX_HISTORY_PAGE};
 use serde::{Serialize,Deserialize};
 use std::{collections::{BTreeMap,BTreeSet},fs};
@@ -438,7 +438,9 @@ impl ResearchProgressView{
         if self.task_history.as_ref().is_none_or(|h|h.key()!=(task_id,attempt_id,claim_revision)){
             ensure!(cursor.is_none(),"Task history continuation selection changed");
             let archives=self.task_history_archives.clone().context("Task history archive unavailable");
-            self.task_history=Some(crate::task_history::TaskHistory::new(&scope.project_id,scope.project_generation,attempt.clone(),archives));
+            let (schedule,stamp)=self.schedule.as_ref().context("Task history schedule unavailable")?;
+            let completion=unavailable(schedule.task_completion(attempt,stamp))?;
+            self.task_history=Some(crate::task_history::TaskHistory::new(&scope.project_id,scope.project_generation,attempt.clone(),archives,completion));
         }
         let page=unavailable(self.task_history.as_ref().context("Task history unavailable")?.page(cursor,limit))?;
         self.check_current(current)?;Ok(page)
@@ -732,7 +734,7 @@ mod tests{
             turn:1,started_at_unix_ms:100,ended_at_unix_ms:500,outcome:TurnOutcome::Completed,config_before:TurnConfigSnapshot::default(),
             config_after:TurnConfigSnapshot::default(),context_before:None,context_after:None,cumulative_before:None,cumulative_after:None,
             cost_before:None,cost_after:None,quota_before:None,quota_after:None,quota_after_observed:false,reported_turn:None,
-            model_calls:vec![],model_calls_truncated:false,statistics:stats};
+            model_calls:vec![],model_calls_truncated:false,statistics:stats,native_tool_timing:None};
         telemetry.append(&record)?;
         let capture=||ResearchProgressView::capture(&p,&identity.id,identity.generation,&||true,
             ||Ok((Some(telemetry.clone()),Some(transcripts.clone()))));

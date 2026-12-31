@@ -361,6 +361,68 @@ fn actual_coordinator_journal_rpc75_opt_in_structural_events_exact_and_legacy_sa
 }
 
 #[test]
+fn actual_rpc79_completion_requires_exact_lifecycle_not_finish_output()->Result<()>{
+    use litshop_research::lifecycle_tools::{LifecycleBinding,LifecycleLease};
+    use std::collections::BTreeSet;
+    let mut f=fixture()?;let p=f.project.snapshot()?;
+    let binding=LifecycleBinding{project:Some(p.id.clone()),task:Some(f.task.clone()),conversation:f.run.clone(),attempt:f.run.clone()};
+    let lease=LifecycleLease::new(binding,&BTreeSet::from(["complete".to_owned()]),|_,_|Ok(None))?;
+    let report="Actual retained blocked report **with Markdown**";
+    let result=lease.call("complete",&serde_json::json!({"outcome":"blocked","report":report,"checklist":[{"item":f.todo,"done":false}],"dependencies":[]}),&||true)?;
+    assert_eq!(result["report_recorded"],true);
+    f.store.record_lifecycle(&f.task,&f.run,&lease.snapshot()?)?;
+    f.store.finish(&f.task,&f.run,TaskStatus::Failed,"PRIVATE_TERMINAL_OUTPUT_NOT_COMPLETE")?;
+    let expected=f.store.history(0,128)?.into_iter().find(|event|event.kind=="lifecycle"&&event.payload["run"]==f.run).context("actual completion journal event")?;
+    let mut c=Client::connect_with_progress_archive(opts(&f,true),f.archive.clone())?;
+    let scope=c.open_research_progress(p.id,p.generation)?.scope.unwrap();
+    let page=c.read_research_progress_page(scope.clone(),attempts(f.task.clone()),None,8)?;
+    let Some(Rows::Attempts(rows))=page.rows else{panic!("actual attempts missing")};
+    assert_eq!(rows.rows.len(),2);
+    let old=rows.rows.iter().find(|a|a.attempt_id!=f.run).unwrap();
+    let prior=c.read_task_history(scope.clone(),f.task.clone(),old.attempt_id.clone(),old.claim_revision,None,8)?;
+    // Ordinary Finish with output, even an actual durable terminal event,
+    // never turns into a complete tool receipt.
+    assert!(prior.completion.is_none());
+    let current=rows.rows.iter().find(|a|a.attempt_id==f.run).unwrap();
+    let history=c.read_task_history(scope.clone(),f.task.clone(),f.run.clone(),current.claim_revision,None,8)?;
+    assert_eq!(history.availability,ResearchArchiveAvailability::Missing as i32);assert!(history.chunks.is_empty());
+    let receipt=history.completion.context("exact committed lifecycle receipt missing")?;
+    assert_eq!(receipt.tool_name,"complete");assert_eq!(receipt.task_id,f.task);assert_eq!(receipt.attempt_id,f.run);
+    assert_eq!(receipt.claim_revision,current.claim_revision);assert_eq!(receipt.journal_sequence,expected.seq);assert_eq!(receipt.committed_ms,expected.time);
+    assert_eq!(receipt.outcome,TaskCompletionOutcome::Blocked as i32);assert_eq!(receipt.report,report);
+    assert_eq!(receipt.checklist.len(),1);assert_eq!(receipt.checklist[0].item,f.todo);assert!(!receipt.checklist[0].done);
+    assert!(receipt.duplicate_assistant_epoch.is_none()&&receipt.duplicate_assistant_turn.is_none()&&receipt.actual_timing.is_none());
+    assert!(!format!("{receipt:?}").contains("PRIVATE_TERMINAL_OUTPUT_NOT_COMPLETE"));
+    typed_error(c.read_task_history(scope.clone(),f.child.clone(),f.run.clone(),current.claim_revision,None,8),-32031);
+    c.release_research_progress(scope)?;Ok(())
+}
+
+#[test]
+fn actual_rpc79_ambiguous_retained_completions_do_not_pick_one()->Result<()>{
+    use litshop_research::lifecycle_tools::{LifecycleBinding,LifecycleLease};
+    use std::collections::BTreeSet;
+    let mut f=fixture()?;let p=f.project.snapshot()?;
+    let binding=LifecycleBinding{project:Some(p.id.clone()),task:Some(f.task.clone()),conversation:f.run.clone(),attempt:f.run.clone()};
+    let lease=LifecycleLease::new(binding,&BTreeSet::from(["complete".to_owned()]),|_,_|Ok(None))?;
+    lease.call("complete",&serde_json::json!({"outcome":"blocked","report":"First actual receipt","checklist":[],"dependencies":[]}),&||true)?;
+    let mut snapshot=lease.snapshot()?;
+    // Adversarial synthetic journal input. The real lifecycle handler will
+    // not issue a second completion. The reader must fail closed even when
+    // a structurally valid historical prefix contains duplicates.
+    snapshot.events.push(snapshot.events[0].clone());
+    f.store.record_lifecycle(&f.task,&f.run,&snapshot)?;
+    f.store.finish(&f.task,&f.run,TaskStatus::Failed,"PRIVATE_TERMINAL_OUTPUT")?;
+    let mut c=Client::connect_with_progress_archive(opts(&f,true),f.archive.clone())?;
+    let scope=c.open_research_progress(p.id,p.generation)?.scope.unwrap();
+    let page=c.read_research_progress_page(scope.clone(),attempts(f.task.clone()),None,8)?;
+    let Some(Rows::Attempts(rows))=page.rows else{panic!("actual attempts missing")};
+    let current=rows.rows.iter().find(|a|a.attempt_id==f.run).unwrap();
+    let history=c.read_task_history(scope.clone(),f.task.clone(),f.run.clone(),current.claim_revision,None,8)?;
+    assert!(history.completion.is_none());
+    c.release_research_progress(scope)?;Ok(())
+}
+
+#[test]
 #[ignore="actual successful isolated child fixture, read-only"]
 fn actual_child_task_history_rpc79_exact_attempt_visible_turn_and_cursor()->Result<()>{
     let root=PathBuf::from(std::env::var_os("LITSHOP_TASK_RUNTIME_FIXTURE_ROOT").context("Missing exact controlled child fixture")?);
@@ -384,13 +446,41 @@ fn actual_child_task_history_rpc79_exact_attempt_visible_turn_and_cursor()->Resu
         assert_eq!(first.total_turns,1);let epoch=first.session_epoch.as_ref().unwrap();assert!(epochs.insert(epoch.clone()));
         assert_eq!(first.chunks.len(),1);let input=&first.chunks[0];assert_eq!(input.origin,CoordinatorHistoryOrigin::Human as i32);
         assert_eq!(input.text,"Validate method");assert!(!input.text.contains("Reviewed task lifecycle"));assert!(input.telemetry.is_none());
+        let actual_completion=first.completion.as_ref().context("Actual native lifecycle completion missing")?;
+        assert_eq!(actual_completion.tool_name,"complete");assert_eq!(actual_completion.task_id,task);assert_eq!(actual_completion.attempt_id,run);
+        assert_eq!(actual_completion.claim_revision,a.claim_revision);assert!(actual_completion.journal_sequence>a.claim_revision&&actual_completion.committed_ms>0);
+        assert_eq!(actual_completion.outcome,TaskCompletionOutcome::Completed as i32);
+        assert_eq!(actual_completion.duplicate_assistant_epoch.as_ref(),Some(epoch));
+        assert_eq!(actual_completion.duplicate_assistant_turn,Some(input.turn));
+        // Fresh rich fixture proves actual native timing on every child.
+        // The original legacy fixture must remain readable without timing.
+        if let Some(rich)=receipt.get("richWriter"){
+            let actual=actual_completion.actual_timing.as_ref().context("Actual unique native completion timing missing")?;
+            assert_eq!(&actual.session_epoch,epoch);assert_eq!(actual.turn,input.turn);
+            assert_eq!(actual.outcome,"returned");assert!(actual.started_ms>0&&actual.ended_ms.is_some_and(|end|end>=actual.started_ms)&&actual.elapsed_ms.is_some());
+            assert!(actual.started_ms>=input.started_ms&&actual.ended_ms<=input.ended_ms);
+            if rich["taskId"]==task{
+                use sha2::{Digest,Sha256};
+                assert_eq!(rich["run"],run);assert_eq!(rich["actualCompletionAndTranscriptVerified"],true);
+                assert_eq!(actual_completion.report.len(),rich["utf8Bytes"].as_u64().unwrap() as usize);
+                assert_eq!(format!("{:x}",Sha256::digest(actual_completion.report.as_bytes())),rich["reportSha256"].as_str().unwrap());
+                let timing=&rich["completionTiming"];
+                assert_eq!(actual.call_sha256,timing["observationSha256"].as_str().unwrap());
+                assert_eq!(actual.started_ms,timing["startedMs"].as_u64().unwrap());
+                assert_eq!(actual.ended_ms,timing["endedMs"].as_u64());assert_eq!(actual.elapsed_ms,timing["elapsedMs"].as_u64());
+            }else{assert!(actual_completion.report.starts_with("SYNTHETIC-RESULT-"));}
+        }else{
+            assert!(actual_completion.report.starts_with("SYNTHETIC-RESULT-"));
+        }
         let cursor=first.next.clone().context("Actual assistant continuation missing")?;
         let alien=children.iter().find(|v|v["id"]!=child["id"]).unwrap()["id"].as_str().unwrap().to_owned();
         typed_error(c.read_task_history(scope.clone(),alien,run.clone(),a.claim_revision,Some(cursor.clone()),1),-32602);
         let second=c.read_task_history(scope.clone(),task.clone(),run.clone(),a.claim_revision,Some(cursor.clone()),1)?;
         assert_eq!(second.session_epoch.as_ref(),Some(epoch));assert!(second.next.is_none());
         let output=&second.chunks[0];assert_eq!(output.origin,CoordinatorHistoryOrigin::Assistant as i32);
-        assert!(output.text.starts_with("SYNTHETIC-RESULT-"));assert_eq!(output.outcome,Some(ResearchTurnOutcome::Completed as i32));
+        assert_eq!(actual_completion.report,output.text);
+        assert!(second.completion.is_none(),"Completion must not repeat on a continuation page");
+        assert_eq!(output.outcome,Some(ResearchTurnOutcome::Completed as i32));
         assert_eq!(output.telemetry.as_ref().unwrap().receipt_id,child["telemetryId"].as_str().unwrap());
         typed_error(c.read_task_history(scope.clone(),task.clone(),run.clone(),a.claim_revision,Some(cursor),1),-32602);
         let wrong=Uuid::new_v4().to_string();
@@ -448,6 +538,7 @@ fn actual_child_task_history_rpc79_missing_pair_never_complete()->Result<()>{
     let assert_unavailable=|page:TaskHistoryPage|{
         assert_eq!(page.availability,ResearchArchiveAvailability::Unavailable as i32);
         assert_eq!(page.total_turns,0);assert!(page.chunks.is_empty()&&page.next.is_none()&&page.session_epoch.is_none());
+        if let Some(c)=page.completion{assert!(c.duplicate_assistant_epoch.is_none()&&c.duplicate_assistant_turn.is_none()&&c.actual_timing.is_none());}
     };
     // Adversarial-only extra immutable record models loss of one whole pair
     // in a multi-turn archive. This is NOT a provider call or user fixture.

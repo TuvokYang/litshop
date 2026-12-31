@@ -19,6 +19,22 @@ pub(crate) struct ProgressAttempt {
     pub ended_ms:Option<u64>,
     pub status:TaskStatus,
     pub agent:Option<AttemptAgentReceipt>,
+    // Retain only bounded identity/fingerprint in the general dashboard
+    // freeze. Never collect every attempt's report body in a progress view.
+    completion:Option<CompletionIndex>,
+    completion_conflict:bool,
+}
+#[derive(Clone)]
+struct CompletionIndex { sequence:u64,committed_ms:u64,event_index:u32,action_sha256:String }
+fn completion_fingerprint(action:&Action)->Result<String>{
+    Ok(format!("{:x}",Sha256::digest(serde_json::to_vec(action)?)))
+}
+fn checked_completion(report:&litshop_plugins::lifecycle_wire::CompletionReport)->Result<()>{
+    let value=serde_json::to_value(report)?;
+    ensure!(serde_json::to_vec(&value)?.len()<=32*1024,"Completion receipt exceeds bound");
+    ensure!(matches!(litshop_plugins::lifecycle_wire::parse("complete",&value)?,
+        litshop_plugins::lifecycle_wire::LifecycleCall::Complete(r) if r==*report),"Invalid retained lifecycle completion");
+    Ok(())
 }
 pub(crate) struct ProgressCapture {
     pub dashboard:StudyDashboard,
@@ -67,13 +83,25 @@ impl StudyScheduleBinding {
                 }
                 Action::Claim{id,run,..}=>{
                     ensure!(attempts.insert(run.clone(),ProgressAttempt{task_id:id.clone(),attempt_id:run.clone(),
-                        claim_revision:seq,claimed_ms:time,started_ms:None,ended_ms:None,status:TaskStatus::Claimed,agent:None
+                        claim_revision:seq,claimed_ms:time,started_ms:None,ended_ms:None,status:TaskStatus::Claimed,agent:None,completion:None,completion_conflict:false
                     }).is_none(),"Duplicate attempt provenance");
                 }
                 Action::Running{id,run,agent,..}=>{
                     let attempt=attempts.get_mut(run).context("Attempt claim unavailable")?;
                     ensure!(&attempt.task_id==id&&attempt.status==TaskStatus::Claimed,"Attempt start differs from claim");
                     attempt.started_ms=Some(time);attempt.status=TaskStatus::Running;attempt.agent=agent.clone();
+                }
+                Action::Lifecycle{id,run,index,event:crate::lifecycle_tools::LifecycleEvent::Completion{report}}=>{
+                    let attempt=attempts.get_mut(run).context("Completion attempt claim unavailable")?;
+                    ensure!(&attempt.task_id==id&&attempt.status==TaskStatus::Running,"Completion source differs from running attempt");
+                    // The normal handler records at most one terminal
+                    // completion. Do not choose a plausible one from an
+                    // ambiguous or malformed historical prefix.
+                    if attempt.completion.is_some()||attempt.completion_conflict||checked_completion(report).is_err(){
+                        attempt.completion=None;attempt.completion_conflict=true;
+                    }else{
+                        attempt.completion=Some(CompletionIndex{sequence:seq,committed_ms:time,event_index:*index,action_sha256:completion_fingerprint(action)?});
+                    }
                 }
                 Action::Finish{id,run,..}|Action::Recover{id,run}=>{
                     let attempt=attempts.get_mut(run).context("Attempt claim unavailable")?;
@@ -93,6 +121,40 @@ impl StudyScheduleBinding {
         let summary_source_revisions=projection.tasks.iter().filter_map(|(id,record)|
             record.summary.as_ref().map(|_|(id.clone(),record.summary_source_revision))).collect();
         Ok(ProgressCapture{dashboard:projection.dashboard(),stamp:(head.seq,head.digest),attempts,delegations,events,events_discarded_through,summary_source_revisions,coordinator:projection.coordinator.main.clone(),coordinator_actors})
+    }
+    /// Read exactly one selected completion event by its verified sequence.
+    /// The general progress replay retained only a canonical fingerprint, not
+    /// the report or unrelated journal payloads. Read in one query-only
+    /// transaction with the same captured head, and compare the exact action
+    /// fingerprint and row checksum to the verified immutable witness.
+    pub(crate) fn task_completion(&self,attempt:&ProgressAttempt,stamp:&(u64,String))->Result<Option<crate::task_history::TaskCompletionReceipt>>{
+        if attempt.completion_conflict||attempt.started_ms.is_none()||attempt.ended_ms.is_none()||
+            !matches!(attempt.status,TaskStatus::Succeeded|TaskStatus::Failed|TaskStatus::Cancelled|TaskStatus::Interrupted){
+            return Ok(None);
+        }
+        let Some(index)=&attempt.completion else{return Ok(None)};
+        ensure!(index.sequence>attempt.claim_revision&&index.sequence<=stamp.0&&index.committed_ms>0,"Completion witness sequence unavailable");
+        let mut connection=self.read_only_connection()?;
+        let tx=connection.transaction_with_behavior(TransactionBehavior::Deferred)?;
+        let head=read_head(&tx)?;
+        ensure!(head.seq==stamp.0&&head.digest==stamp.1,"Completion journal head changed");
+        let (time,body,previous,digest):(u64,String,String,String)=tx.query_row(
+            "SELECT time,body,previous,digest FROM scheduler_events WHERE seq=?1 AND length(CAST(body AS BLOB))<=?2",
+            params![index.sequence,MAX_EVENT as u64],|r|Ok((r.get(0)?,r.get(1)?,r.get(2)?,r.get(3)?)))?;
+        ensure!(time==index.committed_ms&&body.len()<=MAX_EVENT&&digest==hash(index.sequence,time,&previous,&body),"Completion journal row changed");
+        let action:Action=serde_json::from_str(&body)?;
+        ensure!(completion_fingerprint(&action)?==index.action_sha256,"Completion action changed since canonical replay");
+        let Action::Lifecycle{id,run,index:event_index,event:crate::lifecycle_tools::LifecycleEvent::Completion{report}}=action else{
+            anyhow::bail!("Verified completion action no longer available")
+        };
+        ensure!(id==attempt.task_id&&run==attempt.attempt_id&&event_index==index.event_index,"Completion attempt identity changed");
+        checked_completion(&report)?;
+        tx.commit()?;self.current()?;
+        Ok(Some(crate::task_history::TaskCompletionReceipt{
+            tool_name:"complete".into(),task_id:id,attempt_id:run,claim_revision:attempt.claim_revision,
+            journal_sequence:index.sequence,committed_ms:time,report,
+            duplicate_assistant_epoch:None,duplicate_assistant_turn:None,actual_timing:None,
+        }))
     }
     /// Lightweight publication fence against a newer committed journal head.
     /// The actual frozen rows were verified by capture_progress. A changed

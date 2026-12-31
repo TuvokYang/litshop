@@ -1,0 +1,45 @@
+/* Load after the shared theme. No globals, inline styles or third-party assets. */
+.api-statistics{position:absolute;z-index:16;inset:100% 0 auto auto;box-sizing:border-box;width:min(590px,100%);max-height:min(72vh,530px);overflow:auto;padding:14px 16px 12px;background:var(--surface,#fff);color:var(--ink,#26282b);border:1px solid var(--line,#d8dade);border-radius:7px;outline:none;text-align:left;line-height:1.4;font-family:ui-monospace,SFMono-Regular,Consolas,monospace,system-ui;font-size:13px;font-weight:400;font-variant-numeric:tabular-nums}
+.api-statistics *{box-sizing:border-box}
+.api-statistics .aps-heading,.api-statistics .aps-controls,.api-statistics .aps-group,.api-statistics .aps-legend,.api-statistics .aps-key{display:flex;align-items:center}
+.api-statistics .aps-heading{justify-content:space-between;gap:8px}
+.api-statistics h3{margin:0;font:inherit;font-size:16px;font-weight:400}
+.api-statistics .aps-caption,.api-statistics .aps-point,.api-statistics .aps-partial{color:var(--muted,#656b73);font-size:12px;margin:3px 0 8px}
+.api-statistics .aps-controls,.api-statistics .aps-legend{gap:6px;flex-wrap:wrap}
+.api-statistics .aps-controls{margin:11px 0 8px}
+.api-statistics .aps-controls .aps-group:last-child{margin-inline-start:auto}
+.api-statistics .aps-group{border:1px solid var(--line,#d8dade);border-radius:5px;overflow:hidden}
+.api-statistics button,.api-statistics select{font:inherit;font-size:12px;color:inherit;min-height:26px;border:0;background:transparent;cursor:pointer;border-radius:3px;padding:3px 7px}
+.api-statistics select{border:1px solid var(--line,#d8dade);border-radius:4px;background:var(--surface,#fff)}
+.api-statistics button:hover,.api-statistics button[aria-pressed=true]:not(.aps-key){background:var(--com-hover,#eaecef)}
+.api-statistics button:focus-visible,.api-statistics select:focus-visible,.api-statistics .aps-hit:focus-visible{outline:1.5px solid currentColor;outline-offset:-2px}
+.api-statistics .aps-icon{width:28px;display:grid;place-items:center;padding:2px}
+.api-statistics .aps-legend{column-gap:4px;row-gap:0;margin:0 0 5px}
+.api-statistics .aps-key{gap:4px;font-size:11px;padding:2px 4px}
+.api-statistics [data-series=input]{--aps-color:#407bae}
+.api-statistics [data-series=output]{--aps-color:#45855e}
+.api-statistics [data-series=readCache]{--aps-color:#b97938}
+.api-statistics [data-series=writeCache]{--aps-color:#a76374}
+.api-statistics [data-series=hit]{--aps-color:#8a69ad}
+.api-statistics [data-series=tpm]{--aps-color:#407bae}
+.api-statistics [data-series=rpm]{--aps-color:#a66d35}
+.api-statistics .aps-key i{width:11px;height:0;border-top:2px solid var(--aps-color)}
+.api-statistics .aps-key[data-series=hit] i,.api-statistics .aps-key[data-series=rpm] i{border-top-style:dashed}
+.api-statistics .aps-key[aria-pressed=false]{opacity:.58}
+.api-statistics .aps-key[aria-pressed=false] i{border-top-color:var(--muted,#656b73)}
+.api-statistics .aps-chart{overflow:hidden}
+.api-statistics .aps-chart>svg{display:block;width:100%;height:auto}
+.api-statistics .aps-grid{stroke:var(--line,#d8dade);stroke-width:1}
+.api-statistics .aps-chart text{fill:var(--muted,#656b73);font:10px ui-monospace,SFMono-Regular,Consolas,monospace}
+.api-statistics .aps-series{fill:var(--aps-color)}
+.api-statistics .aps-series path{fill:none;stroke:var(--aps-color);stroke-width:2}
+.api-statistics .aps-series[data-series=hit] path,.api-statistics .aps-series[data-series=rpm] path{stroke-dasharray:4 3}
+.api-statistics .aps-hit{fill:transparent;cursor:crosshair}
+.api-statistics .aps-hit:hover,.api-statistics .aps-hit:focus{fill:currentColor;fill-opacity:.055}
+.api-statistics .aps-empty{min-height:104px;margin:0;display:grid;place-items:center;color:var(--muted,#656b73)}
+.api-statistics .aps-point{min-height:1.4em;margin:4px 0 0;overflow-wrap:anywhere}
+.api-statistics .aps-summary{display:flex;gap:4px 7px;flex-wrap:wrap;margin:6px 0 0;font-size:12px}
+.api-statistics .aps-summary dt{color:var(--muted,#656b73)}
+.api-statistics .aps-summary dd{margin:0 6px 0 0}
+
+.api-statistics [data-series=total]{--aps-color:#a38a41}

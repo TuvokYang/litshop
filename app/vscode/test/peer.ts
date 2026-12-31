@@ -2,7 +2,7 @@
 import path from 'node:path';
 import {createHash} from 'node:crypto';
 import {create,toBinary} from '@bufbuild/protobuf';
-import {ReviewMetadataMutationSchema, ResearchProgressEventKind, CoordinatorPageKind, CoordinatorRecordedPhase, CoordinatorHistoryOrigin, ResearchArchiveAvailability, ResearchTaskStatus, ResearchTodoStatus, ResearchRole, ResearchWorkCoverage, ResearchTurnOutcome, ResearchTokenBasis} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
+import {ReviewMetadataMutationSchema, ResearchProgressEventKind, CoordinatorPageKind, CoordinatorRecordedPhase, CoordinatorHistoryOrigin, ResearchArchiveAvailability, ResearchTaskStatus, ResearchTodoStatus, ResearchRole, ResearchWorkCoverage, ResearchTurnOutcome, ResearchTokenBasis, TaskCompletionOutcome} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 import { FrameDecoder, encode, PreviewAvailability, DocumentKind, MutationDisposition, RecoveryState, RecoveryAction } from '../src/rpc';
 const args=process.argv.slice(2);
 if(args.length<2||args[0]!=='--library'||!path.isAbsolute(args[1]))process.exit(91);
@@ -109,11 +109,17 @@ const decoder=new FrameDecoder(frame=>{
     if(!archive||!progressOpen||!mode.startsWith('progress-task-history')||v.progressSession!==progressSession||v.scope?.viewId!==scope.viewId||v.taskId!==taskB||v.attemptId!==attemptId||v.expectedClaimRevision!==2n)process.exit(125);
     const epoch=turn.sessionEpoch;
     const common={turnIndex:0,sessionEpoch:mode.endsWith('bad')?progressSession:epoch,turn:1n,projectGeneration:5n,profileName:'Actual profile',startedMs:times.startedMs,endedMs:times.endedMs,outcome:ResearchTurnOutcome.COMPLETED,messageComplete:true,byteOffset:0};
-    const chunks=[{...common,origin:CoordinatorHistoryOrigin.HUMAN,text:'Synthetic visible task instruction'},
-      {...common,origin:CoordinatorHistoryOrigin.ASSISTANT,text:'Synthetic terminal reply',telemetry:{receiptId:turn.telemetryId,statistics:turn.statistics}}];
-    const start=v.cursor?1:0,page=chunks.slice(start,start+v.limit);
+    const complete=mode.startsWith('progress-task-history-completion');
+    const st=complete?{...turn.statistics,tools:{provider:{started:2n,completed:1n,failed:1n,denied:0n,unresolved:0n},native:{started:1n,completed:1n,failed:0n,denied:0n,unresolved:0n},rounds:1n,truncated:false}}:turn.statistics;
+    const incoming='Synthetic visible task instruction';
+    // For the completion projection force a legitimate full first page
+    // (eight UTF-8 chunks), so continuation starts at assistant offset 0.
+    const human=complete?Array.from({length:8},(_,i)=>({...common,origin:CoordinatorHistoryOrigin.HUMAN,text:i<7?incoming[i]!:incoming.slice(i),byteOffset:i,messageComplete:i===7})): [{...common,origin:CoordinatorHistoryOrigin.HUMAN,text:incoming}];
+    const chunks=[...human,{...common,origin:CoordinatorHistoryOrigin.ASSISTANT,text:'Synthetic terminal reply',telemetry:{receiptId:turn.telemetryId,statistics:st}}];
+    const start=v.cursor?human.length:0,page=chunks.slice(start,start+v.limit);
+    const completion=complete&&(!v.cursor||mode.endsWith('replay'))?{toolName:'complete',taskId:mode.endsWith('foreign')?taskA:taskB,attemptId,claimRevision:2n,journalSequence:7n,committedMs:times.endedMs+10n,outcome:TaskCompletionOutcome.COMPLETED,report:'Synthetic terminal reply',checklist:[],dependencies:[],duplicateAssistantEpoch:epoch,duplicateAssistantTurn:1n,actualTiming:{sessionEpoch:epoch,turn:1n,callSha256:'a'.repeat(64),startedMs:times.startedMs+1n,endedMs:times.startedMs+11n,elapsedMs:10n,outcome:'returned'}}:undefined;
     reply('taskHistoryPage',{scope,taskId:taskB,attemptId,claimRevision:2n,availability:ResearchArchiveAvailability.AVAILABLE,totalTurns:1,sessionEpoch:epoch,
-      chunks:page,next:start+page.length<2?{turnIndex:0,origin:CoordinatorHistoryOrigin.ASSISTANT,byteOffset:0}:undefined});return;
+      chunks:page,next:start+page.length<chunks.length?{turnIndex:0,origin:CoordinatorHistoryOrigin.ASSISTANT,byteOffset:0}:undefined,completion});return;
   }
   if(method.case==='readResearchProgressPage'){
     const v=method.value;

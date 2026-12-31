@@ -2021,7 +2021,7 @@ mod tests {
             profile_revision:1,executable_sha256:"hash".into(),turn:2,started_at_unix_ms:1,ended_at_unix_ms:2,outcome:TurnOutcome::Completed,
             config_before:TurnConfigSnapshot::default(),config_after:TurnConfigSnapshot::default(),context_before:None,context_after:None,cumulative_before:None,
             cumulative_after:None,cost_before:None,cost_after:None,quota_before:None,quota_after:None,quota_after_observed:false,reported_turn:None,
-            model_calls:vec![],model_calls_truncated:false,statistics:sample_metrics(12)};
+            model_calls:vec![],model_calls_truncated:false,statistics:sample_metrics(12),native_tool_timing:None};
         let t=TranscriptRecord{start:TranscriptStart{local_id:"run".into(),session_epoch:"epoch".into(),turn:2,
             scope:TranscriptScope{project_id:Some("project".into()),project_revision:Some(1),task_id:Some("task".into()),task_attempt_id:Some("run".into())},
             started_at_unix_ms:1,user_text:"prompt".into()},
