@@ -107,3 +107,27 @@ fn study_todo_dependency_controls_and_invalidated_history_via_cli() {
     assert!(history.as_array().unwrap().iter().any(|e| e["payload"]["output"] == "owner-supplied comparison"));
     assert_eq!(run(&library, &["tasks", &p]), invalidated);
 }
+
+#[test]
+fn study_create_selects_workspace_without_rewriting_existing_files() {
+    let tmp = tempdir().unwrap();
+    let library = tmp.path().join("literature");
+    drop(Library::open(&library).unwrap());
+    let base = tmp.path().join("studies");
+    let ws = tmp.path().join("owner workspace");
+    std::fs::create_dir(&ws).unwrap();
+    std::fs::write(ws.join("existing.txt"), b"original").unwrap();
+    let output = run(&library, &["create", "Selected workspace", "--base",
+        base.to_str().unwrap(), "--workspace", ws.to_str().unwrap()]);
+    let root = Path::new(output["root"].as_str().unwrap());
+    assert_eq!(std::fs::canonicalize(output["workspace"].as_str().unwrap()).unwrap(),
+        std::fs::canonicalize(&ws).unwrap());
+    let p = litshop_research::study_project::StudyProject::open(root, &library).unwrap();
+    assert_eq!(std::fs::canonicalize(p.workspace()).unwrap(), std::fs::canonicalize(&ws).unwrap());
+    assert_eq!(std::fs::read(ws.join("existing.txt")).unwrap(), b"original");
+    deny(&library, &["create", "Invalid library workspace", "--base",
+        base.to_str().unwrap(), "--workspace", library.to_str().unwrap()]);
+    let default = run(&library, &["create", "Managed workspace", "--base", base.to_str().unwrap()]);
+    assert_eq!(Path::new(default["workspace"].as_str().unwrap()),
+        Path::new(default["root"].as_str().unwrap()).join("workspace"));
+}

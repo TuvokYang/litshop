@@ -15,10 +15,14 @@ use std::{
     time::{Duration, Instant},
 };
 use uuid::Uuid;
+#[path="study_role_routing.rs"] mod role_routing;
+pub use role_routing::StudyRoleRouting;
 
 const STATE_FILE: &str = "study.json";
 const LOCK_FILE: &str = ".study.lock";
 const WORKSPACE_DIR: &str = "workspace";
+#[path = "study_workspace_selection.rs"]
+mod workspace_selection;
 const SCHEMA: u32 = 1;
 pub const MAX_PROJECT_STATE_BYTES: usize = 16 * 1024 * 1024;
 pub const MAX_PROJECT_REFERENCES: usize = 4096;
@@ -216,7 +220,10 @@ pub struct RoleCandidate {
     pub role:StudyAgentRole, pub name:String, pub purpose:String, pub preferred:bool,
 }
 pub fn delegation_candidates(snapshot:&StudySnapshot,registry:&litshop_plugins::agent_profiles::AgentRegistry)->Vec<RoleCandidate> {
-    let mut members=snapshot.agent_bindings.iter().filter(|b|!b.retired && matches!(b.role,StudyAgentRole::Executor|StudyAgentRole::Reviewer|StudyAgentRole::Verifier|StudyAgentRole::Writer))
+    candidates_from_bindings(snapshot.agent_bindings.iter(),registry)
+}
+fn candidates_from_bindings<'a>(bindings:impl Iterator<Item=&'a StudyAgentBinding>,registry:&litshop_plugins::agent_profiles::AgentRegistry)->Vec<RoleCandidate>{
+    let mut members=bindings.filter(|b|!b.retired && matches!(b.role,StudyAgentRole::Executor|StudyAgentRole::Reviewer|StudyAgentRole::Verifier|StudyAgentRole::Writer))
         .filter_map(|b|registry.profiles.iter().find(|p|p.id==b.profile_id && b.role.allows_profile(p))
             .map(|p|RoleCandidate{binding_id:b.id.clone(),binding_revision:b.revision,profile_id:p.id.clone(),profile_revision:p.revision,
                 role:b.role,name:b.name.clone(),purpose:b.purpose.clone(),preferred:b.preferred})).collect::<Vec<_>>();
@@ -260,7 +267,7 @@ struct Envelope {
     data: StudySnapshot,
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 struct Identity(u64, u64);
 
 /// A host-side store with reviewed directory identities and no live Library handle.
@@ -271,6 +278,7 @@ pub struct StudyProject {
     library: PathBuf,
     root_id: Identity,
     workspace_id: Identity,
+    selection_file_id: Option<Identity>,
     library_id: Identity,
     lock_id: Identity,
 }
@@ -815,29 +823,47 @@ impl StudyProject {
     /// The base is an owner-selected local path. Creating a new project never
     /// reuses an existing directory, even if it contains an interrupted create.
     pub fn create(base: &Path, library: &Path, name: &str, description: &str) -> Result<Self> {
-        check_project_metadata(name, description)?;
-        let library = canonical_directory(library)?;
-        let base = create_base(base, &library)?;
+        Self::create_with_workspace(base, library, name, description, None)
+    }
+
+    pub fn create_with_workspace(
+        base: &Path, library: &Path, name: &str, description: &str, workspace: Option<&Path>,
+    ) -> Result<Self> {
+        Self::create_configured(base, library, name, description, workspace, &[])
+    }
+
+    /// Persist the initial settings in the first committed generation. An explicit
+    /// local directory is a host binding only; neither a selection nor a role
+    /// preference grants filesystem access, starts a process or mutates a profile.
+    pub fn create_configured(
+        base: &Path, library: &Path, name: &str, description: &str, workspace: Option<&Path>,
+        roles: &[(StudyAgentRole, litshop_plugins::agent_profiles::AgentProfile)],
+    ) -> Result<Self> {
         let id = Uuid::new_v4().to_string();
+        let state = StudySnapshot {
+            id: id.clone(), name: name.to_owned(), description: description.to_owned(),
+            generation: 1, references: Vec::new(),
+            agent_bindings: workspace_selection::initial_bindings(roles)?, summary_settings: None,
+        };
+        validate_state(&state)?;
+        let library = canonical_directory(library)?;
+        if let Some(path) = workspace {
+            workspace_selection::preflight(path, base, &library)?;
+        }
+        let base = create_base(base, &library)?;
         let root = base.join(&id);
         validate_disjoint(&root, &library)?;
+        let selected = workspace.map(|p| workspace_selection::select(p, &base, &library)).transpose()?;
         private_dir(&root)?;
         sync_directory(&base)?;
-        let workspace = root.join(WORKSPACE_DIR);
-        private_dir(&workspace)?;
         let lock_id = new_lock(&root.join(LOCK_FILE))?;
+        match selected {
+            Some(selected) => selected.record(&root, lock_id)?,
+            None => private_dir(&root.join(WORKSPACE_DIR))?,
+        }
         sync_directory(&root)?;
         let project = Self::bind(&root, &library, lock_id)?;
         let _locked = project.lock()?;
-        let state = StudySnapshot {
-            id,
-            name: name.to_owned(),
-            description: description.to_owned(),
-            generation: 1,
-            references: Vec::new(),
-            agent_bindings: Vec::new(),
-            summary_settings:None,
-        };
         project.publish(&state, None)?;
         Ok(project)
     }
@@ -863,8 +889,7 @@ impl StudyProject {
             .and_then(|s| s.to_str())
             .context("study directory has no project identifier")?;
         check_uuid(id)?;
-        let workspace = root.join(WORKSPACE_DIR);
-        let workspace_id = path_identity(&workspace, true)?;
+        let (workspace, workspace_id, selection_file_id) = workspace_selection::resolve(&root, library, lock_id)?;
         Ok(Self {
             root_id: path_identity(&root, true)?,
             library_id: path_identity(library, true)?,
@@ -872,6 +897,7 @@ impl StudyProject {
             workspace,
             library: library.to_owned(),
             workspace_id,
+            selection_file_id,
             lock_id,
         })
     }
@@ -887,16 +913,12 @@ impl StudyProject {
         &self.workspace
     }
 
-    /// Prepare the review for this exact managed workspace only. The Agent
+    /// Prepare the review for this exact owner-bound workspace only. The Agent
     /// must not supply its own root, project control directory, or library
     /// path. This grants no authority until a separate owner approval.
     pub fn review_workspace(&self) -> Result<crate::study_workspace::WorkspaceRootReview> {
         self.revalidate()?;
         let snapshot = self.snapshot()?;
-        ensure!(
-            self.workspace == self.root.join(WORKSPACE_DIR),
-            "study workspace is not the managed child directory"
-        );
         let id = Uuid::parse_str(&snapshot.id)?;
         let review =
             crate::study_workspace::WorkspaceRootReview::new(id, &self.workspace, &self.library)?;
@@ -908,6 +930,10 @@ impl StudyProject {
     /// separate workspace grant. Returning a path alone is not a sandbox.
     pub fn revalidate(&self) -> Result<()> {
         validate_disjoint(&self.root, &self.library)?;
+        if let Some(id) = self.selection_file_id {
+            workspace_selection::boundaries(&self.workspace, self.root.parent().context("missing project base")?, &self.library)?;
+            ensure!(path_identity(&self.root.join(WORKSPACE_DIR), false)? == id, "study workspace binding changed");
+        }
         ensure!(
             path_identity(&self.root, true)? == self.root_id
                 && path_identity(&self.library, true)? == self.library_id
@@ -1052,7 +1078,7 @@ impl StudyProject {
     /// Local run guard; fail closed immediately on busy storage, deleted or
     /// altered role, or any mismatch of the exact reviewed project generation.
     pub fn is_agent_binding_current(&self,project_id:&str,generation:u64,binding:&StudyAgentBinding)->bool{
-        !binding.retired&&self.try_snapshot().is_ok_and(|s|s.id==project_id&&s.generation==generation&&s.agent_bindings.iter().any(|b|b==binding&&!b.retired))
+        !binding.retired&&self.try_snapshot().is_ok_and(|s|s.id==project_id&&s.generation==generation&&(s.agent_bindings.iter().any(|b|b==binding&&!b.retired)||self.role_routing().is_ok_and(|r|r.find(&s,&binding.id)==Some(binding))))
     }
 
     /// Legacy project without named declarations may use an explicitly
@@ -1571,6 +1597,52 @@ mod tests {
         assert!(project.try_snapshot().is_err(),"writer must exclude guard");
         drop(exclusive);
         assert_eq!(project.try_snapshot()?,expected);
+        Ok(())
+    }
+    #[test]
+    fn project_role_defaults_survive_reopen_and_only_assign_future_tasks()->Result<()>{
+        use crate::study_scheduler::{StudyStore,TaskSpec};
+        use litshop_plugins::agent_profiles::{AgentProfile,AgentRegistry};
+        let(td,lib,base)=setup()?;let project=StudyProject::create(&base,&lib,"Roles","")?;
+        let snapshot=project.snapshot()?;assert!(snapshot.agent_bindings.is_empty());
+        let path=td.path().join("registry.json");let mut registry=AgentRegistry::load(&path)?;
+        let one=AgentProfile::new("First".into(),lib.join("peer"))?;
+        let two=AgentProfile::new("Second".into(),lib.join("peer"))?;
+        registry.insert(one.clone())?;registry.insert(two.clone())?;registry.save(&path)?;
+        let root=project.root().join("schedule");fs::create_dir(&root)?;let mut store=StudyStore::create(&root,"Roles","Test")?;
+        let spec=|n:&str|TaskSpec{title:n.into(),prompt:"Study".into(),parent_id:None,dependencies:vec![]};
+        let legacy=store.add_task_for_role(&project,&snapshot,&registry,StudyAgentRole::Executor,spec("Legacy"))?;
+        let changes=StudyAgentRole::SELECTABLE.map(|r|(r,Some(one.clone())));
+        let r=project.save_role_routing(&snapshot,0,&changes,&path)?;
+        let original=r.selected(&snapshot,StudyAgentRole::Executor).unwrap();
+        let old=store.add_task_for_role(&project,&snapshot,&registry,StudyAgentRole::Executor,spec("Before"))?;
+        let r2=project.save_role_routing(&snapshot,r.revision,&[(StudyAgentRole::Executor,Some(two.clone()))],&path)?;
+        let new=store.add_task_for_role(&project,&snapshot,&registry,StudyAgentRole::Executor,spec("After"))?;
+        assert!(project.is_agent_binding_current(&snapshot.id,snapshot.generation,original));
+        drop(store);let store=StudyStore::open(&root)?;let tasks=store.snapshot()?.tasks;
+        assert!(tasks.iter().find(|t|t.id==legacy).unwrap().assigned_agent.is_none());
+        let previous=tasks.iter().find(|t|t.id==old).unwrap().assigned_agent.as_ref().unwrap();
+        assert_eq!(previous.profile_id,one.id);assert_eq!(previous.binding.as_ref().unwrap().0,original.id);
+        assert_eq!(tasks.iter().find(|t|t.id==new).unwrap().assigned_agent.as_ref().unwrap().profile_id,two.id);
+        let fresh=StudyProject::open(project.root(),&lib)?;assert_eq!(fresh.snapshot()?,snapshot);
+        let read=fresh.role_routing()?;assert_eq!(read.revision,r2.revision);
+        assert!(StudyAgentRole::SELECTABLE.into_iter().all(|role|read.new_assignment(&snapshot,&registry,role).unwrap().is_some()));
+        let mut unavailable=registry.clone();unavailable.profiles.retain(|p|p.id!=two.id);
+        assert!(read.new_assignment(&snapshot,&unavailable,StudyAgentRole::Executor).is_err());
+        assert!(!read.candidates(&snapshot,&unavailable).iter().any(|p|p.role==StudyAgentRole::Executor));
+        assert!(project.save_role_routing(&snapshot,r.revision,&[],&path).is_err());
+        let mut next_revision=r2.revision;
+        let start=std::sync::Barrier::new(2);
+        std::thread::scope(|scope|->Result<()>{
+            let reader=scope.spawn(|| {start.wait();for _ in 0..120{
+                assert!(project.is_agent_binding_current(&snapshot.id,snapshot.generation,original));
+            }});
+            start.wait();for n in 0..12{
+                let p=if n%2==0{&one}else{&two};
+                next_revision=project.save_role_routing(&snapshot,next_revision,&[(StudyAgentRole::Executor,Some(p.clone()))],&path)?.revision;
+            }
+            reader.join().unwrap();Ok(())
+        })?;
         Ok(())
     }
     #[test]

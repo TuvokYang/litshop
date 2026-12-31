@@ -189,6 +189,8 @@ struct Conversation{
     profile_id:Option<String>,
     profile_revision:Option<u64>,
     profile_name:Option<String>,
+    // Frozen at explicit draft creation; a preference is never a launch receipt.
+    suggested_coordinator:Option<(String,u64)>,
     test_only:bool,
     composer:Entity<InputState>,
     source:Entity<InputState>,
@@ -275,7 +277,7 @@ impl Conversation{
         let subscriptions=[&composer,&source_input].map(|input|cx.subscribe(input,|_,_,event,cx|{
             if matches!(event,gpui_component::input::InputEvent::Change|gpui_component::input::InputEvent::Focus|gpui_component::input::InputEvent::Blur){cx.notify();}
         }));
-        Self{id,profile_id:None,profile_revision:None,profile_name:None,test_only:false,composer,
+        Self{id,profile_id:None,profile_revision:None,profile_name:None,suggested_coordinator:None,test_only:false,composer,
             source:source_input,queue_config_attempted:false,_input_subscriptions:subscriptions,source_open:!source.is_empty(),prompt_draft:Default::default(),voice:Default::default(),messages:vec![],scroll:ChatScroll::default(),local_history:None,catalog_readonly:false,response:String::new(),
             status:String::new(),busy:false,connected:false,turn:None,last_completed_normal_turn:None,xml_complete_candidate_turn:None,runtime_revision:0,live_notice_until:None,archive_failure_seen:false,archive_notice_until:None,research_mode:ResearchMode::None,research_scope:ResearchScopeChoice::Library,project_binding:None,owner_project:None,workspace_grant:false,public_search:None,public_context:None,mcp_selections:vec![],mcp_context:None,browser_share:None,browser_context:None,research_lease:None,workspace_auto:None,workspace_policy:litshop_plugins::approval_policy::WorkspaceAccessPolicy::new_session(),xml_pending:None,xml_result:None,activity:ActivityStore::default(),artifacts:artifact_dock::ArtifactDock::default(),active_xml_card:None,xml_worker:None,xml_seen:BTreeSet::new()}
     }
@@ -630,12 +632,14 @@ impl AgentWindow{
         cx.spawn(async move|weak,cx|loop{
             executor.timer(Duration::from_millis(100)).await;
             if weak.update(cx,|this,cx|{
-                let filing_dirty=this.chat_filing.polling();this.update_filing(cx);
+                let filing_dirty=this.update_filing(cx);
                 if this.poll()||filing_dirty{cx.notify();}
             }).is_err(){break;}
         }).detach();
         this
     }
+    /// Embedded errors are routed into the workbench notification inbox.
+    pub(super) fn notification_error(&self)->Option<&str>{self.error.as_deref()}
     fn report(&mut self,result:Result<()>,cx:&mut Context<Self>){
         self.error=result.err().map(|e|format!("{e:#}"));cx.notify();
     }
@@ -666,7 +670,14 @@ impl AgentWindow{
     }
     fn new_conversation(&mut self,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
         let owner=self.project_ui.current_binding().context(i18n::text("study.choose"))?;
-        self.new_conversation_in(Some(owner),window,cx)
+        use litshop_research::study_project::{StudyProject,StudyAgentRole};
+        let project=StudyProject::open(&owner.root,&self.library_root)?;
+        let snapshot=project.snapshot()?;
+        anyhow::ensure!(snapshot.id==owner.id&&snapshot.generation==owner.generation,i18n::text("study.stale"));
+        let choice=project.role_routing()?.new_assignment(&snapshot,&self.registry,StudyAgentRole::Coordinator)?;
+        self.new_conversation_in(Some(owner),window,cx)?;
+        self.conversations.get_mut(&self.active).context("Conversation missing")?.suggested_coordinator=choice.map(|p|(p.profile_id,p.profile_revision));
+        Ok(())
     }
     fn new_conversation_in(&mut self,owner:Option<project_review::ProjectBinding>,window:&mut Window,cx:&mut Context<Self>)->Result<()>{
         // Consume the nonpersistent window placeholder, including source material
@@ -1307,7 +1318,7 @@ impl AgentWindow{
         Ok(())
     }
     fn poll(&mut self)->bool{
-        let mut changed=self.catalog.poll()||self.chat_filing.polling();
+        let mut changed=self.catalog.poll();
         for c in self.conversations.values_mut(){if let Some(r)=c.prompt_draft.poll_receipts(){changed=true;if let Err(e)=r{self.error=Some(format!("{e:#}"));}}}
         // The durable receipt arrives independently of stale project grants
         // or a cancelled ACP/XML transport. Never silently rebind an agent.
@@ -1642,9 +1653,12 @@ impl AgentWindow{
         let composer_focused=c.composer.read(cx).focus_handle(cx).is_focused(window)||c.source.read(cx).focus_handle(cx).is_focused(window);
         let compact_composer=session_controls::composer_is_compact(f32::from(viewport.width)-self.research_dock_width(f32::from(viewport.width)).unwrap_or(0.),self.embedded,self.floating,self.sidebar_collapsed);
         let weak=cx.weak_entity();
-        let picker=agent_picker_choices(&self.registry);
+        let suggested=c.suggested_coordinator.as_ref().and_then(|(id,revision)|self.registry.profiles.iter().find(|p| &p.id==id&&p.revision==*revision&&litshop_research::study_project::StudyAgentRole::Coordinator.allows_profile(p)));
+        let mut picker=agent_picker_choices(&self.registry);
+        if let Some(p)=suggested{picker.sort_by_key(|v|!matches!(v,AgentPickerChoice::Profile{id,..} if id==&p.id));}
+        let suggested_id=suggested.map(|p|p.id.clone());
         let picker_chat=c.id.clone();
-        let profile_title=c.profile_name.clone().unwrap_or_else(||"Agent".to_owned());
+        let profile_title=c.profile_name.clone().or_else(||suggested.map(|p|p.name.clone())).unwrap_or_else(||"Agent".to_owned());
         let owner_current=self.writable_chat(c)&&same_project(c.owner_project.as_ref(),self.project_ui.current_binding().as_ref());
         let can_queue=owner_current&&c.busy&&c.connected&&c.turn.is_some()&&c.local_history.is_none();
         let editable=owner_current&&(!c.busy||can_queue)&&c.local_history.is_none()&&!c.prompt_draft.busy&&c.voice.state()==agent_voice_ui::VoiceState::Idle;
@@ -1714,7 +1728,7 @@ impl AgentWindow{
                         }));
                     }
                     let weak=weak.clone();let chat=picker_chat.clone();
-                    menu=menu.item(PopupMenuItem::new(name).on_click(move|_,_,cx|{
+                    menu=menu.item(PopupMenuItem::new(name).checked(suggested_id.as_ref()==Some(&id)).on_click(move|_,_,cx|{
                         let _=weak.update(cx,|this,cx|{if this.active==chat{let r=this.review_profile(&id);this.report(r,cx);}});
                     }));
                 }
@@ -2077,7 +2091,6 @@ impl Render for AgentWindow{
         if !self.config_open && !self.sidebar_collapsed && !self.project_navigation_blocked() {
             self.ensure_project_catalog();
         }
-        self.update_filing(cx);
         self.ensure_prompt_draft(window,cx);
         self.open_selected_task_if_requested(window,cx);
         self.ensure_task_composer(window,cx);
@@ -2086,8 +2099,8 @@ impl Render for AgentWindow{
         let weak=cx.weak_entity();
         let side=div().w(px(if self.floating{142.}else{228.})).h_full().min_h_0().flex_shrink_0()
           .bg(rgb(0xF7F7F8)).border_r_1().border_color(rgb(0xEAEAEA)).flex().flex_col().px_2().py_2().gap_2()
-          .child(div().flex().items_center().gap_1()
-              .child(div().flex_1().min_w_0().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).px_1().child(i18n::compact("workspace.research")))
+          .child(study_project_ui::research_sidebar_heading()
+              .child(div().flex_1().min_w_0().truncate().text_sm().font_weight(gpui::FontWeight::SEMIBOLD).px_1().child(i18n::compact("workspace.research")))
               .child(self.render_research_create_menu(navigation_enabled, cx))
               .children((!project_visible).then(||ds::chat_action("agent-sidebar-collapse","sidebar",i18n::action("agent.collapse-sidebar"),true)
                 .on_click(cx.listener(|this,_,_,cx|{this.sidebar_collapsed=true;cx.notify();})))))
@@ -2143,7 +2156,7 @@ impl Render for AgentWindow{
          .child(div().flex_1().min_h_0().flex().children((!self.sidebar_collapsed&&!self.config_open&&!self.project_navigation_blocked()).then_some(side))
             .child(div().flex_1().min_w_0().min_h_0().flex().child(body))
             .children((!self.floating&&!self.config_open&&!self.project_navigation_blocked()).then(||self.render_artifact_dock(f32::from(window.viewport_size().width),cx)).flatten()))
-         .children(self.error.as_ref().map(|e|div().max_h(px(100.)).id("agent-error").overflow_y_scroll().p_2().text_sm().text_color(rgb(0xB42318)).child(e.clone())));
+         .children(self.error.as_ref().filter(|_|!self.embedded).map(|e|div().max_h(px(100.)).id("agent-error").overflow_y_scroll().p_2().text_sm().text_color(rgb(0xB42318)).child(e.clone())));
         if self.embedded{shell}else{crate::owned_dialog::guard_content(shell,window,cx)}
     }
 }

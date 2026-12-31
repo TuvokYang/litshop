@@ -1,6 +1,22 @@
 {
   "notify.history": { "compact": "通知", "full": "通知" },
+  "notify.clear-all": { "compact": "全部", "full": "清空全部通知" },
+  "notify.remove": { "compact": "清除", "full": "清除此条通知" },
+  "notify.mute": { "compact": "静音", "full": "静音通知" },
+  "notify.unmute": { "compact": "恢复", "full": "取消通知静音" },
+  "notify.source-library": { "compact": "文献库", "full": "文献库" },
+  "notify.source-research": { "compact": "研究", "full": "研究" },
+  "notify.source-index": { "compact": "索引", "full": "索引" },
+  "notify.source-workbench": { "compact": "工作台", "full": "工作台" },
   "notify.empty": { "compact": "暂无", "full": "暂无通知" },
+  "notify.coverage.pending": {"compact": "索引", "full": "待提取 {n}"},
+  "notify.coverage.partial": {"compact": "索引", "full": "部分正文 {n}"},
+  "notify.coverage.unsupported": {"compact": "索引", "full": "不支持提取 {n}"},
+  "notify.coverage.integrity": {"compact": "索引", "full": "原件校验失败 {n}"},
+  "notify.coverage.metadata": {"compact": "索引", "full": "仅元数据 {n}"},
+  "notify.coverage.detail": {"compact": "索引", "full": "附件正文：{counts}。在文献详情打开「正文覆盖检查」。"},
+  "notify.coverage.projection": {"compact": "索引", "full": "文献索引尚未通过完整性检查，请在「恢复」中查看诊断。"},
+  "notify.coverage.unavailable": {"compact": "索引", "full": "无法读取索引状态，请在「恢复」中查看诊断。"},
   "feedback.dismiss": {
     "compact": "关闭",
     "full": "关闭提示"
@@ -8620,6 +8636,11 @@
     "compact": "缺失",
     "full": "文献源不可用或不再是当前版本"
   },
+  "study.create.default-workspace": { "compact": "默认", "full": "自动创建 · {base}" },
+  "study.create.no-assignment": { "compact": "未指定", "full": "未指定" },
+  "study.create.bad-workspace": { "compact": "路径", "full": "请输入工作区的绝对路径" },
+  "study.create.workspace-text": { "compact": "路径", "full": "无法无损显示此目录的路径" },
+  "study.create.apply": { "compact": "应用", "full": "创建研究项目" },
   "study.create": {
     "compact": "新建",
     "full": "新建研究项目"
@@ -9763,6 +9784,8 @@
   "study.chat.move": { "full": "关联会话", "compact": "关联" },
   "study.chat.move-detail": { "full": "将「{chat}」关联到「{project}」？不会授予工具权限，也不会改写原始记录。", "compact": "关联" },
   "study.agent.purpose": { "full": "能力与适用范围", "compact": "用途" },
+  "study.agent.routing": { "full": "角色配置", "compact": "角色配置" },
+  "study.agent.routing.manual": { "full": "手动", "compact": "手动" },
   "study.agent.preferred": { "full": "此角色的首选配置", "compact": "首选" },
   "study.task.delegate": { "full": "委派研究子任务", "compact": "委派" },
   "study.agent.role": {
