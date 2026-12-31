@@ -153,7 +153,7 @@ fn sealed_result_must_be_from_the_source_research() -> Result<()> {
     let a=&m.attachments[0];
     let preview=ArchivePreview{schema:1,unit_id:m.id.clone(),unit_revision:m.revision+1,contents:ArchiveContents{
         title:title.into(),project_id:project_id.clone(),workspace_id:project_id.clone(),project_generation:1,schedule_revision:1,
-        references:vec![],todos:vec![],remote_workspace_snapshot:None,proposal_id:None,
+        references:vec![],todos:vec![],remote_workspace_snapshot:None,proposal_id:None,resident_service:None,
         tasks:vec![ArchivedTask{id:Uuid::new_v4().to_string(),title:"Verify".into(),revision:1,dependencies:vec![],
             status:TaskStatus::Succeeded,run_id:Some(Uuid::new_v4().to_string()),ended_ms:Some(1),result_sha256:Some("a".repeat(64))}],
         files:vec![ArchivedFile{path:"report.md".into(),role:ResultFileRole::FinalReport,attachment_id:a.id.clone(),size:a.size,sha256:a.sha256.clone()}],

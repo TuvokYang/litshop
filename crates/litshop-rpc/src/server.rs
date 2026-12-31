@@ -228,6 +228,7 @@ impl ReadScope {
             native_research_session:self.native_research_owner.as_ref().map(|r|r.session().to_owned()).unwrap_or_default(),
             native_graph_control:self.native_research_owner.as_ref().is_some_and(|r|r.graph_enabled()),
             native_resident_verification:self.native_research_owner.as_ref().is_some_and(|r|r.resident_enabled()),
+            native_resident_original_selection:self.native_research_owner.as_ref().is_some_and(|r|r.resident_original_enabled()),
             desktop_cell_max_batch:MAX_DESKTOP_CELL_BATCH,
             max_frame_bytes: MAX_FRAME_BYTES as u32,
             max_page: MAX_PAGE,
@@ -288,6 +289,8 @@ impl ReadScope {
             Method::NativeResearchControl(_)=>Err(RpcError::new(-32150,"Exact native Research owner review unavailable")),
             Method::NativeGraphView(req)=>self.native_research_owner.as_mut().filter(|o|o.graph_enabled()).ok_or_else(||RpcError::new(-32160,"Native GraphControl unavailable"))?.graph_view(req).map(Reply::NativeGraphView),
             Method::NativeGraphControl(_)=>Err(RpcError::new(-32160,"Exact native GraphControl owner review unavailable")),
+            Method::NativeResidentOriginalList(req)=>self.native_research_owner.as_mut().filter(|o|o.resident_original_enabled()).ok_or_else(||RpcError::new(-32164,"Native original source unavailable"))?.resident_original_list(req).map(Reply::NativeResidentOriginalList),
+            Method::NativeResidentOriginalOpen(req)=>self.native_research_owner.as_mut().filter(|o|o.resident_original_enabled()).ok_or_else(||RpcError::new(-32164,"Native original source unavailable"))?.resident_original_open(req).map(Reply::NativeResidentOriginalDisplay),
             Method::NativeResidentView(req)=>self.native_research_owner.as_mut().filter(|o|o.resident_enabled()).ok_or_else(||RpcError::new(-32164,"Native resident verification unavailable"))?.resident_view(req).map(Reply::NativeResidentView),
             Method::NativeResidentControl(_)=>Err(RpcError::new(-32164,"Exact native resident owner review unavailable")),
             Method::ListLibrary(p) => {

@@ -269,9 +269,9 @@ test('native task history accepts only the exact current issued last attempt and
 });
 
 import {decodeHandoffHistory,type HandoffHistory,type HandoffNavigation} from '../../../ui/webview/src/handoff-presentation';
-import {handoffRow} from '../src/handoff_history_model';
+import {handoffRow,readHandoffSnapshot} from '../src/handoff_history_model';
 import {create as createProto} from '@bufbuild/protobuf';
-import {ResearchHandoffRowSchema,ResearchHandoffEndpointKind,ResearchHandoffDirection,ResearchHandoffKind,ResearchHandoffState} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
+import {ResearchHandoffRowSchema,ResearchHandoffRouteSchema,ResearchHandoffEndpointKind,ResearchHandoffDirection,ResearchHandoffKind,ResearchHandoffState,ResearchArchiveAvailability,ResearchProgressPageSchema,TaskHistoryPageSchema,HandoffHistoryPageSchema} from '../../../crates/litshop-rpc/proto/generated/ts/litshop/application/v1/application_pb';
 test('native Handoff row projection resolves both endpoint titles/icons from same verified tasks and navigation cannot select arbitrary id',async()=>{
  const src='11111111-1111-4111-8111-111111111111',dst='22222222-2222-4222-8222-222222222222',project='33333333-3333-4333-8333-333333333333',event='44444444-4444-4444-8444-444444444444';
  const raw=createProto(ResearchHandoffRowSchema,{eventId:event,projectGeneration:3n,sequence:10n,revision:11n,source:{kind:ResearchHandoffEndpointKind.TASK,participantId:src,revision:3n},target:{kind:ResearchHandoffEndpointKind.TASK,participantId:dst,revision:4n},direction:ResearchHandoffDirection.OUTGOING,kind:ResearchHandoffKind.RESULT,state:ResearchHandoffState.API_ADMITTED,summary:'真实交接',createdMs:1700000000000n,updatedMs:1700000001000n});
@@ -279,15 +279,45 @@ test('native Handoff row projection resolves both endpoint titles/icons from sam
  const row=handoffRow(raw,tasks);assert.equal(row.source.title,'旧任务');assert.equal(row.target.title,'新任务');assert.equal(row.target.location,'exact');
  const epoch='55555555-5555-4555-8555-555555555555',attempt='66666666-6666-4666-8666-666666666666';
  const physical=createProto(ResearchHandoffRowSchema,{...raw,target:{...raw.target!,attemptId:attempt,sessionEpoch:epoch}}),physicalTasks=[tasks[0],{...tasks[1],lastAttemptId:attempt,actualAgent:{name:'Current',role:'verifier' as const}}];
- assert.equal(handoffRow(physical,physicalTasks).target.location,'historical');assert.equal(handoffRow(physical,physicalTasks).target.role,undefined);
- const verified=handoffRow(physical,physicalTasks,undefined,'3',new Map([[dst+':'+attempt,epoch]]));assert.equal(verified.target.location,'exact');assert.equal(verified.target.role,'verifier');
- assert.equal(handoffRow(physical,physicalTasks,undefined,'3',new Map([[dst+':'+attempt,src]])).target.location,'historical');
+ const archivedTasks=[physicalTasks[0],{...physicalTasks[1],status:'completed' as const,taskRevision:'6'}];
+ const witness=new Map([[dst+':'+attempt,{sessionEpoch:epoch,claimRevision:4n}]]);
+ const wrongEpoch=new Map([[dst+':'+attempt,{sessionEpoch:src,claimRevision:4n}]]);
+ assert.equal(handoffRow(physical,physicalTasks,undefined,'3',witness).target.location,'historical'); // active, never jump into a different conversation
+ assert.equal(handoffRow(physical,archivedTasks).target.location,'historical');
+ const verified=handoffRow(physical,archivedTasks,undefined,'3',witness);assert.equal(verified.target.location,'exact');assert.equal(verified.target.role,'verifier');
+ assert.equal(handoffRow(physical,archivedTasks,undefined,'3',wrongEpoch).target.location,'historical');
+ assert.equal(handoffRow(physical,[tasks[0],{...archivedTasks[1],lastAttemptId:src}],undefined,'3',witness).target.location,'historical'); // retried task
+ assert.equal(handoffRow(physical,[tasks[0],{...archivedTasks[1],taskRevision:'3'}],undefined,'3',witness).target.location,'historical'); // impossible backwards revision
+ assert.equal(handoffRow(physical,archivedTasks,undefined,'3',new Map([[dst+':'+attempt,{sessionEpoch:epoch,claimRevision:5n}]])).target.location,'historical'); // event before its physical claim
  const inferred=createProto(ResearchHandoffRowSchema,{...physical,target:{...physical.target!,sessionEpoch:undefined},receiveAttemptId:attempt,receiveSessionEpoch:epoch,admittedTurn:7n});
- assert.equal(handoffRow(inferred,physicalTasks,undefined,'3',new Map([[dst+':'+attempt,epoch]])).target.location,'exact');
- assert.equal(handoffRow(inferred,physicalTasks,undefined,'3',new Map([[dst+':'+attempt,src]])).target.location,'historical');
- assert.equal(handoffRow(inferred,physicalTasks,undefined,'3').target.location,'historical');
+ assert.equal(handoffRow(inferred,archivedTasks,undefined,'3',witness).target.location,'exact');
+ assert.equal(handoffRow(inferred,archivedTasks,undefined,'3',wrongEpoch).target.location,'historical');
+ assert.equal(handoffRow(inferred,archivedTasks,undefined,'3').target.location,'historical');
+ const pendingRecipient=createProto(ResearchHandoffRowSchema,{...inferred,target:{...inferred.target!,attemptId:undefined}});
+ const pendingWitness=new Map([[dst+':'+attempt,{sessionEpoch:epoch,claimRevision:5n}]]);
+ assert.equal(handoffRow(pendingRecipient,archivedTasks,undefined,'3',pendingWitness).target.location,'exact');
+ assert.equal(handoffRow(pendingRecipient,archivedTasks,undefined,'3',witness).target.location,'historical'); // claim must follow original pending revision
+ assert.equal(handoffRow({...pendingRecipient,state:ResearchHandoffState.QUEUED},archivedTasks,undefined,'3',pendingWitness).target.location,'historical');
+ assert.equal(handoffRow(physical,archivedTasks,undefined,'4',witness).target.location,'historical');assert.notEqual(row.endpointWitness,verified.endpointWitness);
+ const signal=createProto(ResearchHandoffRowSchema,{...pendingRecipient,source:{...pendingRecipient.source!,revision:3n,attemptId:attempt},route:createProto(ResearchHandoffRouteSchema,{outputPort:'result',inputSlot:'evidence',graphRevision:1n,schemaKind:2,schemaVersion:1,sourceTurn:1n,originProtocol:1,sourceSessionEpoch:epoch})});
+ const sourceArchive=[{...archivedTasks[0],taskRevision:'7',lastAttemptId:attempt,actualAgent:{name:'Archived',role:'researcher' as const}},archivedTasks[1]];
+ const sourceProof=new Map([[src+':'+attempt,{sessionEpoch:epoch,claimRevision:2n}]]);
+ assert.equal(handoffRow(signal,sourceArchive,undefined,'3',sourceProof).source.location,'exact');assert.equal(handoffRow(signal,sourceArchive,undefined,'3',sourceProof).source.role,'researcher');
+ assert.equal(handoffRow({...signal,route:undefined},sourceArchive,undefined,'3',sourceProof).source.location,'historical'); // ordinary handoff has no source epoch; never infer one
 
- assert.equal(handoffRow(physical,[tasks[0],{...physicalTasks[1],taskRevision:'6'}],undefined,'3',new Map([[dst+':'+attempt,epoch]])).target.location,'historical');assert.equal(handoffRow(physical,physicalTasks,undefined,'4',new Map([[dst+':'+attempt,epoch]])).target.location,'historical');assert.notEqual(row.endpointWitness,verified.endpointWitness);
+ // Use the actual production reader instead of merely injecting a map; both
+ // held attempt projection and archived history page must prove the target.
+ const header=createProto(ResearchProgressHeaderSchema,{scope:{projectId:project,projectGeneration:3n,scheduleRevision:34n}});
+ const q={projectId:project,generation:'3',viewRevision:34,participant:{kind:'task' as const,id:src}};
+ const page=createProto(HandoffHistoryPageSchema,{scope:header.scope,participantId:src,rows:[pendingRecipient]});
+ const attemptPage=createProto(ResearchProgressPageSchema,{scope:header.scope,rows:{case:'attempts',value:{rows:[{taskId:dst,attemptId:attempt,claimRevision:5n,status:ResearchTaskStatus.SUCCEEDED}]}}});
+ const archivedPage=createProto(TaskHistoryPageSchema,{scope:header.scope,taskId:dst,attemptId:attempt,claimRevision:5n,availability:ResearchArchiveAvailability.AVAILABLE,sessionEpoch:epoch});
+ const reads:string[]=[];
+ const reader={canReadHandoffHistory:true,canReadTaskHistory:true,readHandoffHistory:async()=>page,readResearchProgress:async()=>attemptPage,readTaskHistory:async(_h:unknown,id:string,a:string,c:bigint)=>{reads.push(id+':'+a+':'+c);return archivedPage}};
+ const read=await readHandoffSnapshot(reader,header,q,archivedTasks);assert.equal(read.rows[0]?.target.location,'exact');assert.deepEqual(reads,[dst+':'+attempt+':5']);
+ for(const mismatched of [{...archivedPage,sessionEpoch:src},{...archivedPage,attemptId:src},{...archivedPage,claimRevision:4n},{...archivedPage,availability:ResearchArchiveAvailability.UNAVAILABLE}])assert.equal((await readHandoffSnapshot({...reader,readTaskHistory:async()=>mismatched},header,q,archivedTasks)).rows[0]?.target.location,'historical');
+ assert.equal((await readHandoffSnapshot(reader,header,q,physicalTasks)).rows[0]?.target.location,'historical');
+
  const task=(id:string,title:string):ResearchSnapshot=>({projectId:project,taskId:id,revision:34,taskTitle:title,status:'completed',progress:{selection:'task',projectTitle:'测试研究',projectGeneration:'3',taskCounts:{done:1,total:2},todoCounts:{done:0,total:0},transcriptAvailable:false},todos:[],messages:[],canSend:false,canStop:false,canAttach:false,queueModes:[],queue:[],attachments:[]});
  const source=task(src,'旧任务'),target=task(dst,'新任务'),history=decodeHandoffHistory({projectId:project,generation:'3',viewRevision:34,participant:{kind:'task',id:src},rows:[row],hasMore:false})!;
  const other=decodeHandoffHistory({...history,participant:{kind:'task',id:dst},rows:[{...row,direction:'incoming'}]})!;

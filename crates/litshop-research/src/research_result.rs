@@ -4,7 +4,7 @@
 //! workspace/server synchronization operation.
 use crate::{
     study_project::{StudyProject, StudyReference, StudySnapshot},
-    study_scheduler::{StudyDashboard, StudyStore, TaskStatus, TodoStatus},
+    study_scheduler::{ResidentResultWitness,ResultCompletion,StudyStore,TaskStatus,TodoStatus},
     study_workspace::{RelativePath, WorkspaceLease, WorkspaceRights, MAX_READ_BYTES},
 };
 use anyhow::{ensure, Context, Result};
@@ -77,6 +77,8 @@ pub struct ArchiveContents{
     pub files:Vec<ArchivedFile>,
     #[serde(default,skip_serializing_if="Option::is_none")]
     pub proposal_id:Option<String>,
+    #[serde(default,skip_serializing_if="Option::is_none")]
+    pub resident_service:Option<ResidentResultWitness>,
 }
 #[derive(Clone,Debug,PartialEq,Eq,Serialize,Deserialize)]
 #[serde(deny_unknown_fields)]
@@ -105,10 +107,33 @@ impl ArchivePreview{
         ensure!(size<=MAX_RESULT_TOTAL_BYTES as u64,"Result archive exceeds total evidence budget");
         ensure!(!c.tasks.is_empty()&&c.tasks.len()<=crate::study_scheduler::MAX_STUDY_TASKS
             &&c.tasks.iter().any(|t|t.status==TaskStatus::Succeeded),"Research has no completed active task");
+        if let Some(service)=&c.resident_service{
+            ensure!(service.project_id==c.project_id&&uuid(&service.task_id)&&uuid(&service.coordinator_epoch)
+                &&is_hash(&service.schedule_sha256)&&service.authority_generation>0&&service.authority_generation<=c.project_generation
+                &&service.delegation_sequence>0&&service.delegation_sequence<=service.task_revision
+                &&service.task_revision<=c.schedule_revision
+                &&service.reservation_sequence.is_none_or(|s|s>=service.delegation_sequence&&s<=service.task_revision)
+                &&service.assignment_sequence.is_none_or(|s|s>service.reservation_sequence.unwrap_or(service.delegation_sequence)&&s<=c.schedule_revision)
+                &&(service.assignment_sequence.is_some()||service.reservation_sequence==Some(service.task_revision)&&service.status==TaskStatus::Pending&&service.attempt_count==0)
+                &&matches!(service.status,TaskStatus::Pending|TaskStatus::Cancelled|TaskStatus::Interrupted|TaskStatus::Failed),
+                "Invalid quiescent resident proof");
+            let task=c.tasks.iter().find(|t|t.id==service.task_id).context("Missing archived resident task")?;
+            ensure!(task.revision==service.task_revision&&task.status==service.status&&task.dependencies.is_empty()
+                &&task.run_id.as_ref().is_none_or(|id|uuid(id))
+                &&task.result_sha256.as_ref().is_none_or(|s|is_hash(s))
+                &&task.ended_ms.is_none_or(|m|m>0)
+                &&(task.status!=TaskStatus::Pending||task.run_id.is_none()&&task.ended_ms.is_none()&&task.result_sha256.is_none())
+                &&(task.run_id.is_none()||service.attempt_count>0&&task.ended_ms.is_some())
+                &&(!matches!(task.status,TaskStatus::Interrupted|TaskStatus::Failed)||task.run_id.is_some()&&task.ended_ms.is_some()&&service.attempt_count>0)
+                &&(task.status!=TaskStatus::Cancelled||task.run_id.is_some()||service.reservation_sequence.is_none()&&task.ended_ms.is_none())
+                &&!c.tasks.iter().any(|t|t.status!=TaskStatus::Invalidated&&t.dependencies.contains(&service.task_id)),
+                "Archived resident state or dependency differs");
+        }
+        let is_service=|id:&str|c.resident_service.as_ref().is_some_and(|r|r.task_id==id);
         let mut ids=BTreeSet::new();
         for t in &c.tasks{
             ensure!(uuid(&t.id)&&ids.insert(t.id.as_str())&&text(&t.title,512)&&t.revision>0&&
-                (t.status==TaskStatus::Invalidated||t.status==TaskStatus::Succeeded&&t.run_id.as_deref().is_some_and(uuid)
+                (is_service(&t.id)||t.status==TaskStatus::Invalidated||t.status==TaskStatus::Succeeded&&t.run_id.as_deref().is_some_and(uuid)
                     &&t.ended_ms.is_some_and(|v|v>0)&&t.result_sha256.as_deref().is_some_and(is_hash)),
                 "Research task is not completed or lacks exact attempt evidence");
         }
@@ -133,7 +158,7 @@ impl ArchivePreview{
         let mut todo_ids=BTreeSet::new();
         for t in &c.todos{
             ensure!(uuid(&t.id)&&todo_ids.insert(t.id.as_str())&&ids.contains(t.task_id.as_str())&&text(&t.title,512)&&t.revision>0&&
-                (!active.contains(t.task_id.as_str())||matches!(t.status,TodoStatus::Done|TodoStatus::Invalidated)),
+                (!active.contains(t.task_id.as_str())&&!is_service(&t.task_id)||matches!(t.status,TodoStatus::Done|TodoStatus::Invalidated)),
                 "Active task has unresolved checklist");
         }
         ensure!(c.references.len()<=crate::study_project::MAX_PROJECT_REFERENCES,"Too many references");
@@ -212,18 +237,12 @@ pub struct ArchiveRecoveryPlan{
 /// Opaque owner review. Holding it never makes a canonical unit visible.
 /// Drop/deny destroys only the private disposable import stage.
 pub struct ResearchArchiveReview{
-    origin:StudyProject,project:StudySnapshot,dashboard:StudyDashboard,workspace:WorkspaceLease,
+    origin:StudyProject,project:StudySnapshot,completion:ResultCompletion,workspace:WorkspaceLease,
     stage:ImportUnitStage,preview:ArchivePreview,
 }
-fn complete_dashboard(store:&StudyStore,project:&StudyProject)->Result<StudyDashboard>{
+fn completed_review(store:&StudyStore,project:&StudyProject,snapshot:&StudySnapshot)->Result<ResultCompletion>{
     ensure!(store.root()==project.root().join("schedule"),"Scheduler belongs to another project");
-    let dash=store.dashboard()?;
-    let (done,total)=dash.task_progress();
-    let (todo_done,todo_total)=dash.todo_progress(None);
-    ensure!(total>0&&done==total&&todo_done==todo_total&&dash.schedule.tasks.iter().all(|t|t.active_run.is_none()&&
-        (t.status==TaskStatus::Invalidated||t.status==TaskStatus::Succeeded&&t.result_usable&&t.blocked_by.is_empty())),
-        "Research still has incomplete, stale or running tasks/TODOs");
-    Ok(dash)
+    store.result_completion(&snapshot.id,snapshot.generation)
 }
 fn read_exact(lease:&WorkspaceLease,path:&RelativePath,current:&dyn Fn()->bool)->Result<(Vec<u8>,String)>{
     ensure!(current(),"Archive evidence read cancelled");
@@ -256,7 +275,7 @@ impl ResearchArchiveReview{
         ensure!(!selected.is_empty()&&selected.len()<=MAX_RESULT_FILES&&selected.iter().filter(|f|f.role==ResultFileRole::FinalReport).count()==1,"Select exactly one final report");
         let mut selected_paths=BTreeSet::new();
         for f in &selected{reviewed_path(&f.path)?;ensure!(selected_paths.insert(f.path.to_lowercase()),"Duplicate result path");}
-        let p=project.snapshot()?;let dashboard=complete_dashboard(store,project)?;
+        let p=project.snapshot()?;let completion=completed_review(store,project,&p)?;let dashboard=&completion.dashboard;
         let workspace=project.review_workspace()?.approve(read_approved,WorkspaceRights::READ_ONLY)?;
         ensure!(workspace.project_id().to_string()==p.id,"Workspace belongs to another project");
         let mut stage=library.begin_import_unit(title)?;
@@ -285,10 +304,10 @@ impl ResearchArchiveReview{
         let todos=dashboard.todos.iter().map(|t|ArchivedTodo{id:t.id.clone(),task_id:t.task_id.clone(),title:t.title.clone(),revision:t.revision,status:t.status,ended_ms:t.ended_ms.or(t.invalidated_ms)}).collect();
         let preview=ArchivePreview{schema:1,unit_id:stage.id().into(),unit_revision:stage.load()?.revision.checked_add(1).context("Archive revision overflow")?,
             contents:ArchiveContents{title:title.into(),project_id:p.id.clone(),workspace_id:p.id.clone(),project_generation:p.generation,schedule_revision:dashboard.schedule.revision,
-                references:p.references.clone(),tasks,todos,files,remote_workspace_snapshot,proposal_id:None}};
+                references:p.references.clone(),tasks,todos,files,remote_workspace_snapshot,proposal_id:None,resident_service:completion.resident_service.clone()}};
         preview.validate()?;
-        ensure!(current()&&project.snapshot()?==p&&complete_dashboard(store,project)?==dashboard,"Research changed during review");
-        Ok(Self{origin:project.clone(),project:p,dashboard,workspace,stage,preview})
+        ensure!(current()&&project.snapshot()?==p&&completed_review(store,project,&p)?==completion,"Research changed during review");
+        Ok(Self{origin:project.clone(),project:p,completion,workspace,stage,preview})
     }
     pub fn preview(&self)->&ArchivePreview{&self.preview}
     /// Only the reviewed owner-proposal service can attach this ID. It is
@@ -315,7 +334,7 @@ impl ResearchArchiveReview{
     /// Core recovery if the canonical rename may already have committed.
     pub fn archive(self,library:&mut Library,project:&StudyProject,store:&StudyStore,expected_review_sha256:&str,approved:bool,current:&dyn Fn()->bool)->Result<String>{
         ensure!(approved&&current()&&self.preview.review_sha256()?==expected_review_sha256&&library.root()==project.bound_library()&&self.origin.root()==project.root(),"Explicit exact reviewed archive approval required");
-        ensure!(complete_dashboard(store,project)?==self.dashboard,"Research scheduler changed after review");
+        ensure!(completed_review(store,project,&self.project)?==self.completion,"Research scheduler changed after review");
         if let Some(id)=&self.preview.contents.proposal_id{
             let p=crate::research_result_tools::proposal_current(project,store,id)?;
             ensure!(crate::research_result_tools::proposal_matches(&p,&self.preview),"Result proposal changed after review");

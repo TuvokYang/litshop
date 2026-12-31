@@ -10981,6 +10981,7 @@
   "result.workspace": {"compact": "Workspace", "full": "Workspace"},
   "result.workspace-id": {"compact": "ID", "full": "Workspace ID"},
   "result.project": {"compact": "Study", "full": "Study ID"},
+  "result.resident-service": {"compact": "Resident verifier: retained service state, not a completed deliverable or scientific validation.", "full": "Resident verifier: retained service state, not a completed deliverable or scientific validation."},
   "result.tasks": {"compact": "Tasks", "full": "Tasks"},
   "result.parent": {"compact": "Up", "full": "Parent directory"},
   "result.first": {"compact": "First", "full": "First page"},

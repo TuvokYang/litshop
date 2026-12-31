@@ -53,12 +53,35 @@ fn retained_profile(registry:&AgentRegistry,role:Option<StudyAgentRole>,selected
     role.is_some_and(|r|r.allows_profile(selected))
         &&registry.profiles.iter().any(|p|p==selected)
 }
-fn profile_label(profile: &AgentProfile) -> String {
-    format!(
-        "{} · {}",
-        approval_visible(&profile.name),
-        profile.id.chars().take(8).collect::<String>()
-    )
+/// A list-scoped display label, never an authority selector. Manual names
+/// can collide (including after sanitization); if they do, prefix each visible
+/// name with its stable saved-list ordinal. Distinct prefixes remain unique
+/// even for a user-authored name that already resembles an ordinal label.
+pub(in crate::agent_ui) fn profile_picker_labels(profiles:&[AgentProfile])->std::collections::BTreeMap<String,String>{
+    let names=profiles.iter().map(|p|approval_visible(&p.name)).collect::<Vec<_>>();
+    let ambiguous=names.iter().map(|n|n.to_lowercase()).collect::<std::collections::BTreeSet<_>>().len()!=names.len();
+    profiles.iter().zip(names).enumerate().map(|(i,(p,name))|
+        (p.id.clone(),if ambiguous{format!("{} · {name}",i+1)}else{name})).collect()
+}
+pub(in crate::agent_ui) fn profile_picker_label(labels:&std::collections::BTreeMap<String,String>,profile:&AgentProfile)->String{
+    labels.get(&profile.id).cloned().unwrap_or_else(||approval_visible(&profile.name))
+}
+pub(in crate::agent_ui) fn profile_picker_enabled(busy:bool,has_candidates:bool,can_clear:bool)->bool{
+    !busy&&(has_candidates||can_clear)
+}
+/// Preserve the existing role alias convention, but disambiguate newly
+/// generated aliases without copying a private profile-ID prefix into the
+/// persistent/member-facing name. Existing aliases are never rewritten.
+fn default_member_name<'a>(profile_name:&str,role_label:&str,existing:impl IntoIterator<Item=&'a str>)->String{
+    let mut base=format!("{profile_name} · {role_label}");
+    if base.len()>112{let mut end=112;while !base.is_char_boundary(end){end-=1;}base.truncate(end);}
+    let names=existing.into_iter().map(str::to_lowercase).collect::<std::collections::BTreeSet<_>>();
+    if !names.contains(&base.to_lowercase()){return base;}
+    for ordinal in 2..{
+        let name=format!("{base} · {ordinal}");
+        if !names.contains(&name.to_lowercase()){return name;}
+    }
+    unreachable!("bounded member aliases")
 }
 #[derive(Clone)]
 struct Draft {
@@ -297,14 +320,8 @@ impl StudyAgentsDialog {
         // A saved profile is sufficient. A user-supplied role alias is
         // optional; default to its actual name plus role, never an empty entry.
         let name=if name.is_empty() {
-            let mut base=format!("{} · {}", profile.name, i18n::compact(role_key(role)));
-            if base.len()>112 {
-                let mut end=112;while !base.is_char_boundary(end){end-=1;}base.truncate(end);
-            }
-            if self.snapshot.agent_bindings.iter().any(|b|!b.retired && Some(&b.id)!=d.id.as_ref() && b.name.eq_ignore_ascii_case(&base)) {
-                base.push(' ');base.push_str(&profile.id.chars().take(8).collect::<String>());
-            }
-            base
+            default_member_name(&profile.name,i18n::compact(role_key(role)),self.snapshot.agent_bindings.iter()
+                .filter(|b|!b.retired&&Some(&b.id)!=d.id.as_ref()).map(|b|b.name.as_str()))
         }else{name};
         if !self.refresh.ready||!retained_profile(&self.registry,Some(role),&profile){
             self.error=Some(i18n::text("study.agent.ineligible").into());cx.notify();return;
@@ -374,19 +391,20 @@ impl StudyAgentsDialog {
         let weak = cx.weak_entity();
         let candidates=if self.refresh.ready{eligible_profiles(&self.registry,d.role)}else{vec![]};
         let have_candidates=!candidates.is_empty();
+        let labels=profile_picker_labels(&self.registry.profiles);
         let profile_menu = Button::new("study-role-profile")
             .small()
             .disabled(!have_candidates||self.pending)
             .label(
                 d.profile.as_ref().filter(|p|self.refresh.ready&&retained_profile(&self.registry,d.role,p))
-                    .map(profile_label)
+                    .map(|p|profile_picker_label(&labels,p))
                     .unwrap_or_else(||i18n::compact(if d.profile.is_some(){"study.agent.profile-stale"}else if expected_role.is_some()&&!have_candidates{"study.agent.no-eligible-profiles"}else{"study.agent.choose-profile"}).into()),
             )
             .dropdown_menu(move |menu, _, _| {
                 let mut m=menu;
                 for profile in candidates.clone(){
                     let w=weak.clone();
-                    m=m.item(PopupMenuItem::new(profile_label(&profile)).on_click(move|_,_,cx|{
+                    m=m.item(PopupMenuItem::new(profile_picker_label(&labels,&profile)).on_click(move|_,_,cx|{
                         let _=w.update(cx,|this,cx|{
                             if this.pending||!this.refresh.ready{return;}
                             if let Some(d)=this.draft.as_mut().filter(|d|d.name.entity_id()==draft_id&&d.role==expected_role){
@@ -467,6 +485,7 @@ impl Render for StudyAgentsDialog {
         // Retiring an existing membership does not depend on the registry.
         // Keep that action available even if the catalog reader fails.
         let editable = !self.pending && self.draft.is_none() && self.retire.is_none();
+        let labels=profile_picker_labels(&self.registry.profiles);
         div()
             .size_full()
             .bg(rgb(ds::SURFACE))
@@ -585,7 +604,7 @@ impl Render for StudyAgentsDialog {
                                     }
                                 };
                                 let name = profile
-                                    .map(|p| approval_visible(&p.name))
+                                    .map(|p| profile_picker_label(&labels,p))
                                     .unwrap_or_else(|| approval_visible(&b.profile_name_hint));
                                 div()
                                     .rounded_md()
@@ -761,6 +780,37 @@ mod eligibility_tests{
         refresh.next=Instant::now()+REGISTRY_POLL;
         assert!(!refresh.due(Instant::now()));
         assert!(refresh.due(refresh.next));
+    }
+    #[test]
+    fn duplicate_picker_labels_are_human_readable_and_exact_selection_stays_private(){
+        let dir=tempfile::tempdir().unwrap();
+        let first=AgentProfile::new("同名模型".into(),dir.path().join("first")).unwrap();
+        let mut second=AgentProfile::new("同名模型".into(),dir.path().join("second")).unwrap();
+        let third=AgentProfile::new("1 · 同名模型".into(),dir.path().join("third")).unwrap();
+        second.roles.verifier=false;
+        let mut registry=AgentRegistry::default();registry.profiles.extend([first.clone(),second.clone(),third.clone()]);
+        let labels=profile_picker_labels(&registry.profiles);
+        assert_eq!(profile_picker_label(&labels,&first),"1 · 同名模型");
+        assert_eq!(profile_picker_label(&labels,&second),"2 · 同名模型");
+        assert_eq!(profile_picker_label(&labels,&third),"3 · 1 · 同名模型");
+        assert_eq!(labels.values().collect::<std::collections::BTreeSet<_>>().len(),3);
+        assert!(labels.values().all(|label|!registry.profiles.iter().any(|p|label.contains(p.id.as_str())||label.contains(&p.id[..8]))));
+        assert!(retained_profile(&registry,Some(StudyAgentRole::Executor),&second));
+        assert!(!retained_profile(&registry,Some(StudyAgentRole::Verifier),&second));
+        assert_eq!(eligible_profiles(&registry,Some(StudyAgentRole::Verifier)),vec![first.clone(),third]);
+        let unique=profile_picker_labels(&[first.clone()]);assert_eq!(profile_picker_label(&unique,&first),"同名模型");
+        // An unavailable old assignment may be cleared even when no new
+        // profile can be selected. No candidate and no assignment is inert.
+        assert!(!profile_picker_enabled(false,false,false));
+        assert!(profile_picker_enabled(false,false,true));
+        assert!(profile_picker_enabled(false,true,false));
+        assert!(!profile_picker_enabled(true,true,true));
+        // Existing aliases and case differences are respected, with a bounded,
+        // human-readable suffix and no generated profile identifier.
+        assert_eq!(default_member_name("Same","执行",["same · 执行","Same · 执行 · 2"]),"Same · 执行 · 3");
+        let long="研究".repeat(100);
+        let base=default_member_name(&long,"执行",[]);let next=default_member_name(&long,"执行",[base.as_str()]);
+        assert!(base.len()<=112&&next.len()<=128&&next.ends_with(" · 2"));
     }
     #[test]
     fn role_picker_uses_only_exact_enabled_matching_profiles(){
