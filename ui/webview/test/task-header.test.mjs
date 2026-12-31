@@ -42,19 +42,19 @@ test('production shared header renderer has separate compact operation row and t
  assert.equal(title.children[0].src.split('/').at(-1),'agent-coordinator.svg');assert.equal(title.children[1].textContent,'实证协调');assert.equal(summary.textContent,'实际规划与委派');assert.equal(disclosure.children[0].attributes['aria-expanded'],'false');
  stats.onclick();const open=ctx.taskHeader(coordinator,main.main.todoCounts,main.main.summary,main).head;assert(open.children.some(x=>x.className==='api-statistics'));assert.equal(ctx.overlay,undefined);
  ctx.headerExpanded=false;const collapsed=ctx.taskHeader(coordinator,main.main.todoCounts,main.main.summary,main).head;assert(!collapsed.children.some(x=>x.className==='summary-overview'));assert(collapsed.children.some(x=>x.className==='task-title'));assert(collapsed.children.some(x=>x.className==='task-progress-disclosure'));
- const empty=ctx.taskHeader({...child,progress:{selection:'project'}}).head.children[0];assert.equal(empty.children[1].disabled,true);assert.notEqual(empty.children.at(-1).disabled,true);assert.equal(empty.children.at(-1).children[1].textContent,'输入:—  输出:—  缓存:—  RPM:—  TPM:—');
+ const empty=ctx.taskHeader({...child,progress:{selection:'project'}}).head.children[0];assert.equal(empty.children[1].disabled,true);assert.notEqual(empty.children.at(-1).disabled,true);assert.equal(empty.children.at(-1).children[1].textContent,'输入:—  输出:—  缓存:—  RPM:—  TPM:—  金额:—');
  }finally{if(previous===undefined)delete globalThis.document;else globalThis.document=previous}
 });
 
 test('compact task title header preserves all provider fields without substituting rounds or guessing TPM',()=>{
- assert.deepEqual(compactHeaderUsage({}),['输入:—','输出:—','缓存:—','RPM:—','TPM:—']);
- assert.deepEqual(compactHeaderUsage({stats:{read:1000,write:0,cacheHitPercent:98.3,rpm:1,averageTps:100,balance:{amount:2,currency:'USD'}}}),['输入:—','输出:0.00','缓存:98.30%','RPM:1.00','TPM:—']);
- const e={inputTotal:710020000,write:1390000,cacheHitPercent:98.3,observedWallRpm:1};assert.deepEqual(compactHeaderUsage({progress:{execution:e}}),['输入:710.02M','输出:1.39M','缓存:98.30%','RPM:1.00','TPM:—']);
+ assert.deepEqual(compactHeaderUsage({}),['输入:—','输出:—','缓存:—','RPM:—','TPM:—','金额:—']);
+ assert.deepEqual(compactHeaderUsage({stats:{read:1000,write:0,cacheHitPercent:98.3,rpm:1,averageTps:100,balance:{amount:2,currency:'USD'}}}),['输入:—','输出:0.00','缓存:98.30%','RPM:1.00','TPM:—','金额:—']);
+ const e={inputTotal:710020000,write:1390000,cacheHitPercent:98.3,observedWallRpm:1};assert.deepEqual(compactHeaderUsage({progress:{execution:e}}),['输入:710.02M','输出:1.39M','缓存:98.30%','RPM:1.00','TPM:—','金额:—']);
 });
 
 test('header TPM only with full actual comparable token and measured duration; partial/unknown remain absent',()=>{
  const history={availability:'available',hasMore:false,totalTurns:1,turns:[{startedMs:1000,endedMs:2000,metrics:{inputTotal:100,write:20,elapsedMs:1000,tokenBasis:'provider_turn',observedModelCalls:1}}]};
- assert.equal(compactHeaderUsage({},history).at(-1),'TPM:7.20k');assert.equal(compactHeaderUsage({},{...history,hasMore:true}).at(-1),'TPM:—');
- assert.equal(compactHeaderUsage({},{...history,turns:[{...history.turns[0],metrics:{...history.turns[0].metrics,elapsedMs:undefined}}]}).at(-1),'TPM:—');
- assert.equal(compactHeaderUsage({},{...history,turns:[{...history.turns[0],metrics:{...history.turns[0].metrics,tokenBasis:'legacy_response_unknown_scope'}}]}).at(-1),'TPM:—');
+ assert.equal(compactHeaderUsage({},history).at(-2),'TPM:7.20k');assert.equal(compactHeaderUsage({},{...history,hasMore:true}).at(-2),'TPM:—');
+ assert.equal(compactHeaderUsage({},{...history,turns:[{...history.turns[0],metrics:{...history.turns[0].metrics,elapsedMs:undefined}}]}).at(-2),'TPM:—');
+ assert.equal(compactHeaderUsage({},{...history,turns:[{...history.turns[0],metrics:{...history.turns[0].metrics,tokenBasis:'legacy_response_unknown_scope'}}]}).at(-2),'TPM:—');
 });

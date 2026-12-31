@@ -164,7 +164,9 @@ export function compactHeaderUsage(s:Pick<ResearchSnapshot,'stats'|'progress'>,h
    const total=(sum('inputTotal')??NaN)+(sum('write')??NaN),wall=turns.reduce((n,t)=>n+t.metrics!.elapsedMs!,0);
    if(Number.isSafeInteger(total)&&Number.isSafeInteger(wall)&&wall>0)tpm=total*60000/wall;
  }
- return ['输入:'+v(input),'输出:'+v(output),'缓存:'+v(cache,n=>n.toFixed(2)+'%'),'RPM:'+v(rpm),'TPM:'+v(tpm)];
+ // Keep the sixth slot from the approved header. Account balance is
+ // separate from billed task cost, which the current RPC does not report.
+ return ['输入:'+v(input),'输出:'+v(output),'缓存:'+v(cache,n=>n.toFixed(2)+'%'),'RPM:'+v(rpm),'TPM:'+v(tpm),'金额:—'];
 
 }
 export function recordedHistoryAvailabilityLabel(availability:CoordinatorHistorySnapshot['availability']|undefined):string|undefined{
@@ -426,7 +428,7 @@ export class ResearchView {
     toolbar.append(collapse,copy,reassemble,remove,el('span','spacer'));
     const history=main?this.coordinatorHistory:this.taskHistory,observed=taskHeaderMetrics(s,history),compact=compactHeaderUsage(s,history);
     const stat=button('','task-header-stat-button',()=>{this.headerStatsExpanded=!this.headerStatsExpanded;this.overlay=undefined;this.render()});
-    stat.title=compact.join('  ')+(observed.coverage?' · '+observed.coverage:'')+(compact[4]!=='TPM:—'?' · TPM = 已报告轮次输入及输出 Token / 关联实际历时（分钟）':'');stat.setAttribute('aria-label','查看 API 速率历史');stat.setAttribute('aria-expanded',String(this.headerStatsExpanded));stat.append(this.glyph('chart'),el('span','task-header-usage',compact.join('  ')));
+    stat.title=compact.join('  ')+(observed.coverage?' · '+observed.coverage:'')+(compact[4]!=='TPM:—'?' · TPM = 已报告轮次输入及输出 Token / 关联实际历时（分钟）':'')+' · 金额未报告；账户余额不计入任务消费';stat.setAttribute('aria-label','查看 API 速率历史');stat.setAttribute('aria-expanded',String(this.headerStatsExpanded));stat.append(this.glyph('chart'),el('span','task-header-usage',compact.join('  ')));
     toolbar.append(stat);head.append(toolbar,feedback);
     if(this.headerStatsExpanded){
       head.append(createApiStatisticsPanel({turns:history?.availability==='available'?history.turns:[],hasMore:history?.hasMore,onClose:()=>{this.headerStatsExpanded=false;this.render()}}));
